@@ -118,15 +118,7 @@ impl<G: GameDll> Server<G> {
         let cfg = cfg.sanitized();
         let usermsgs = game.usermsgs();
         let edicts = EdictPool::new(cfg.max_clients, DEFAULT_MAX_EDICTS);
-        let precache = PrecacheTables::new(&map.path, map.submodel_count);
-        let last_submodel = map.submodel_count.saturating_sub(1);
-        if last_submodel > 0 && precache.model_index(&format!("*{last_submodel}")).is_none() {
-            tracing::error!(
-                map = %map.name,
-                submodels = map.submodel_count,
-                "brush models do not fit the model precache table"
-            );
-        }
+        let precache = Self::map_precache(&map);
         let usercmd_schema = deltas.get("usercmd_t").cloned();
         if usercmd_schema.is_none() {
             tracing::error!("delta registry has no usercmd_t; client messages cannot be parsed");
@@ -157,10 +149,30 @@ impl<G: GameDll> Server<G> {
             farewells: Vec::new(),
             next_pings_at: 0.0,
         };
-        server.with_game(|game, eng| game.server_activate(eng));
-        server.precache.lock();
-        server.compute_baselines();
+        server.activate_map();
         server
+    }
+
+    /// Fresh precache tables for `map`, before the game activates it.
+    pub(crate) fn map_precache(map: &ServerMap) -> PrecacheTables {
+        let precache = PrecacheTables::new(&map.path, map.submodel_count);
+        let last_submodel = map.submodel_count.saturating_sub(1);
+        if last_submodel > 0 && precache.model_index(&format!("*{last_submodel}")).is_none() {
+            tracing::error!(
+                map = %map.name,
+                submodels = map.submodel_count,
+                "brush models do not fit the model precache table"
+            );
+        }
+        precache
+    }
+
+    /// Lets the game activate the current map, then locks the precache tables and computes
+    /// the spawn baselines.
+    pub(crate) fn activate_map(&mut self) {
+        self.with_game(|game, eng| game.server_activate(eng));
+        self.precache.lock();
+        self.compute_baselines();
     }
 
     /// One server frame: handles every waiting datagram, frees clients that timed out, queues
@@ -205,6 +217,14 @@ impl<G: GameDll> Server<G> {
             .get(usize::from(slot))
             .filter(|c| !c.is_free())
             .map(|c| c.userid)
+    }
+
+    /// Updates kept as delta bases for the client in `slot`; `None` for a free slot.
+    pub fn client_frame_count(&self, slot: u8) -> Option<usize> {
+        self.clients
+            .get(usize::from(slot))
+            .filter(|c| !c.is_free())
+            .map(|c| c.frames.stored())
     }
 
     pub fn net_stats(&self) -> NetStats {
