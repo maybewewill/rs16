@@ -9,7 +9,7 @@ use cs_proto48::info::InfoString;
 use cs_proto48::messages::ENTITY_NORMAL;
 use cs_proto48::usermsg::UserMsgRegistry;
 
-use crate::edict::{EdictPool, EntVars};
+use crate::edict::{EdictId, EdictPool, EntVars};
 use crate::map::ServerMap;
 use crate::precache::PrecacheTables;
 
@@ -49,13 +49,17 @@ pub(crate) struct ClientView {
     pub(crate) userinfo_dirty: bool,
 }
 
-/// Engine services available to the game during one call.
+/// Engine services available to the game during one call. Everything the game does to the
+/// engine goes through its methods (entities, resources and cvars in `api_entities.rs`, clients
+/// and messages here), so each can later be wrapped by a mod hook.
 pub struct EngineApi<'a> {
-    pub edicts: &'a mut EdictPool,
-    pub precache: &'a mut PrecacheTables,
-    pub cvars: &'a mut CVarRegistry,
-    pub map: &'a ServerMap,
-    pub time: f64,
+    pub(crate) edicts: &'a mut EdictPool,
+    pub(crate) precache: &'a mut PrecacheTables,
+    pub(crate) cvars: &'a mut CVarRegistry,
+    pub(crate) map: &'a ServerMap,
+    pub(crate) time: f64,
+    /// Real seconds of the current server frame; 0 outside a frame.
+    pub(crate) frametime: f32,
     pub(crate) outbox: &'a mut Outbox,
     pub(crate) clients: &'a mut [ClientView],
     /// Handed out for out-of-range slots; its contents are discarded.
@@ -63,12 +67,14 @@ pub struct EngineApi<'a> {
 }
 
 impl<'a> EngineApi<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         edicts: &'a mut EdictPool,
         precache: &'a mut PrecacheTables,
         cvars: &'a mut CVarRegistry,
         map: &'a ServerMap,
         time: f64,
+        frametime: f32,
         outbox: &'a mut Outbox,
         clients: &'a mut [ClientView],
     ) -> Self {
@@ -80,6 +86,7 @@ impl<'a> EngineApi<'a> {
             cvars,
             map,
             time,
+            frametime,
             outbox,
             clients,
             scratch: MsgWriter::new(),
@@ -153,6 +160,19 @@ pub trait GameDll {
     fn usermsgs(&self) -> UserMsgRegistry;
     fn server_activate(&mut self, eng: &mut EngineApi<'_>);
     fn server_deactivate(&mut self, eng: &mut EngineApi<'_>);
+    /// An entry of the map's entity lump, offered before `server_activate`. `id` is a fresh
+    /// edict (the world for the first `worldspawn` entry) whose variables the engine has already
+    /// filled from `keys`, and `model` is set when it was precached; `keys` are the
+    /// `(key, value)` pairs, at most `MAX_ENTITY_KEYS` of them, `classname` first. Return
+    /// `false` to refuse the entry: the engine frees the edict (the world is never removed).
+    /// A game may remove the entity itself and then return `false`.
+    fn spawn_entity(
+        &mut self,
+        eng: &mut EngineApi<'_>,
+        id: EdictId,
+        classname: &str,
+        keys: &[(String, String)],
+    ) -> bool;
     /// A client asks to connect; `Err(text)` refuses it with `text`. A client that never
     /// finishes sign-on gets no `client_disconnect` afterwards (that is only called for clients
     /// that were put in the server), so a game must not allocate per-client state here; do it
@@ -221,7 +241,7 @@ pub fn entity_state_from_vars(index: u16, v: &EntVars) -> GoldSrcEntityState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::edict::{DEFAULT_MAX_EDICTS, EdictId};
+    use crate::edict::DEFAULT_MAX_EDICTS;
     use glam::Vec3;
 
     #[test]
@@ -346,6 +366,7 @@ mod tests {
                 &mut self.cvars,
                 &self.map,
                 1.0,
+                0.0,
                 &mut self.outbox,
                 &mut self.clients,
             )

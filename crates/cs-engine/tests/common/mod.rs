@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use cs_cvar::CVarRegistry;
-use cs_engine::{EngineApi, GameDll, PrecacheError, Server, ServerConfig, ServerMap};
+use cs_engine::{EdictId, EngineApi, GameDll, PrecacheError, Server, ServerConfig, ServerMap};
 use cs_probe::{ProbeClient, ProbeConfig};
 use cs_proto48::crypto::md5_hex;
 use cs_proto48::delta::{DeltaRegistry, GoldSrcClientData, GoldSrcEntityState, GoldSrcUserCmd};
@@ -37,9 +37,14 @@ impl Harness {
     }
 
     pub fn with_config(cfg: ServerConfig, game: TestGame) -> Self {
+        Self::with_map(cfg, ServerMap::stub("test"), game)
+    }
+
+    /// A harness whose server starts on `map`.
+    pub fn with_map(cfg: ServerConfig, map: ServerMap, game: TestGame) -> Self {
         let server = Server::new(
             cfg,
-            ServerMap::stub("test"),
+            map,
             game,
             DeltaRegistry::cs16_default(),
             CVarRegistry::new_with_defaults(),
@@ -178,6 +183,17 @@ pub struct TestGame {
     /// The `msec` of every command `run_usercmd` received, in call order.
     pub usercmd_msecs: Vec<u8>,
 
+    /// `(classname, keys)` of every `spawn_entity` call, in call order.
+    pub spawned: Vec<(String, Vec<(String, String)>)>,
+    /// `"spawn:<classname>"` for every `spawn_entity` call and `"activate"` for every
+    /// `server_activate`, in call order.
+    pub call_order: Vec<String>,
+    /// Result of the `precache_model` that `spawn_entity` made for each accepted entity with a
+    /// `model` key.
+    pub spawn_precache: Vec<Result<u16, PrecacheError>>,
+    /// `eng.time()` of every `spawn_entity` call.
+    pub spawn_times: Vec<f64>,
+
     pub server_activate_calls: usize,
     pub server_deactivate_calls: usize,
     pub client_connect_calls: usize,
@@ -198,15 +214,14 @@ impl GameDll for TestGame {
 
     fn server_activate(&mut self, eng: &mut EngineApi<'_>) {
         self.server_activate_calls += 1;
+        self.call_order.push("activate".to_string());
         self.active_at_activate = (0..32).filter(|&s| eng.is_client_active(s)).collect();
         // Lands at model index 2 on a stub map.
-        eng.precache
-            .precache_model("models/test.mdl")
+        eng.precache_model("models/test.mdl")
             .expect("precache before lock");
         for n in 1..=self.extra_entities {
-            let id = eng.edicts.alloc(eng.time).expect("free edict");
-            let vars = &mut eng.edicts.get_mut(id).expect("just allocated").vars;
-            vars.classname = "test_extra".to_string();
+            let id = eng.create_entity("test_extra").expect("free edict");
+            let vars = eng.ent_mut(id).expect("just allocated");
             vars.modelindex = 2;
             vars.origin = Vec3::new(0.0, 0.0, 16.0 * n as f32);
             vars.skin = self.extra_skin;
@@ -214,6 +229,35 @@ impl GameDll for TestGame {
                 vars.effects |= EF_NODRAW;
             }
         }
+    }
+
+    fn spawn_entity(
+        &mut self,
+        eng: &mut EngineApi<'_>,
+        id: EdictId,
+        classname: &str,
+        keys: &[(String, String)],
+    ) -> bool {
+        self.spawned.push((classname.to_string(), keys.to_vec()));
+        self.call_order.push(format!("spawn:{classname}"));
+        self.spawn_times.push(eng.time());
+        if classname == "test_selfremove" {
+            // Removes the entity itself and still refuses it.
+            eng.remove_entity(id);
+            return false;
+        }
+        if !classname.starts_with("test_keep") {
+            return false;
+        }
+        let model = keys.iter().find(|(k, _)| k == "model").map(|(_, v)| v);
+        if let Some(model) = model
+            && eng.ent(id).is_some_and(|v| v.model.is_empty())
+        {
+            let result = eng.precache_model(model);
+            self.spawn_precache.push(result);
+            eng.set_model(id, model);
+        }
+        true
     }
 
     fn server_deactivate(&mut self, eng: &mut EngineApi<'_>) {
@@ -241,13 +285,13 @@ impl GameDll for TestGame {
 
     fn client_put_in_server(&mut self, eng: &mut EngineApi<'_>, slot: u8) {
         self.client_put_in_server_calls += 1;
-        let id = eng.edicts.client(slot);
-        if let Some(edict) = eng.edicts.get_mut(id) {
-            edict.vars.origin = Vec3::new(64.0 * f32::from(slot), 0.0, 0.0);
-            edict.vars.modelindex = 2;
-            edict.vars.health = 100.0;
+        let id = eng.client_edict(slot);
+        if let Some(vars) = eng.ent_mut(id) {
+            vars.origin = Vec3::new(64.0 * f32::from(slot), 0.0, 0.0);
+            vars.modelindex = 2;
+            vars.health = 100.0;
         }
-        self.late_precache = Some(eng.precache.precache_model("models/late.mdl"));
+        self.late_precache = Some(eng.precache_model("models/late.mdl"));
         if self.shout_on_put_in_server {
             write_svc_print(eng.reliable_all(), SHOUT);
         }
@@ -313,9 +357,9 @@ impl GameDll for TestGame {
             // `svc_nop` bytes.
             eng.reliable(slot).write_bytes(&vec![svc::NOP; self.flood_per_usercmd]);
         }
-        let id = eng.edicts.client(slot);
-        if let Some(edict) = eng.edicts.get_mut(id) {
-            edict.vars.origin.x += cmd.forwardmove * f32::from(cmd.msec) / 1000.0;
+        let id = eng.client_edict(slot);
+        if let Some(vars) = eng.ent_mut(id) {
+            vars.origin.x += cmd.forwardmove * f32::from(cmd.msec) / 1000.0;
         }
     }
 
@@ -333,12 +377,8 @@ impl GameDll for TestGame {
         if self.churn_extras {
             churn_extras(eng, self.update_client_data_calls);
         }
-        let id = eng.edicts.client(slot);
-        let vars = eng
-            .edicts
-            .get(id)
-            .map(|e| e.vars.clone())
-            .unwrap_or_default();
+        let id = eng.client_edict(slot);
+        let vars = eng.ent(id).cloned().unwrap_or_default();
         GoldSrcClientData {
             origin: vars.origin,
             health: vars.health,
@@ -388,16 +428,14 @@ pub const EF_NODRAW: u32 = 128;
 
 /// Gives every `test_extra` entity values derived from its index and `call`.
 fn churn_extras(eng: &mut EngineApi<'_>, call: usize) {
-    let ids: Vec<_> = eng
-        .edicts
-        .iter_live()
-        .filter(|(_, e)| e.vars.classname == "test_extra")
-        .map(|(id, _)| id)
-        .collect();
+    let mut ids = Vec::new();
+    while let Some(id) = eng.find_by_classname(ids.last().copied(), "test_extra") {
+        ids.push(id);
+    }
     let k = call as f32;
     for id in ids {
         let n = f32::from(id.index);
-        let vars = &mut eng.edicts.get_mut(id).expect("live").vars;
+        let vars = eng.ent_mut(id).expect("live");
         vars.origin = Vec3::new(8.0 * n + k, -4.0 * n - k, 16.0 * n + 0.5 * k);
         vars.angles = Vec3::new((n + k) % 90.0, (3.0 * n + k) % 360.0, (n * 7.0) % 180.0);
         vars.frame = (n + k) % 200.0;

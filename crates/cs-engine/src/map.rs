@@ -1,11 +1,13 @@
 //! What the server needs from a BSP map: name, checksum, brush-model count,
-//! entity list and visibility (PVS) queries.
+//! entity list, visibility (PVS) queries and hull collision.
 
 use std::sync::Arc;
 
 use cs_assets::bsp::{BspMap, Entity};
 use cs_proto48::crypto::crc_map_bsp;
 use glam::Vec3;
+
+use crate::collision::WorldCollision;
 
 pub struct ServerMap {
     pub name: String,
@@ -14,6 +16,7 @@ pub struct ServerMap {
     pub submodel_count: usize,
     pub entities: Vec<Entity>,
     vis: Option<Arc<BspMap>>,
+    collision: Option<WorldCollision>,
 }
 
 impl ServerMap {
@@ -27,12 +30,13 @@ impl ServerMap {
             crc,
             submodel_count: bsp.models.len(),
             entities: bsp.entities.clone(),
+            collision: Some(WorldCollision::from_bsp(&bsp)),
             vis: Some(bsp),
         })
     }
 
     /// Map without geometry: checksum 0, only the world model, sees
-    /// everything.
+    /// everything, no collision.
     pub fn stub(name: &str) -> Self {
         Self {
             name: name.to_string(),
@@ -41,7 +45,22 @@ impl ServerMap {
             submodel_count: 1,
             entities: Vec::new(),
             vis: None,
+            collision: None,
         }
+    }
+
+    /// A [`stub`](Self::stub) map whose entity lump is `entities`, spawned in vector order when
+    /// the map is activated.
+    pub fn stub_with_entities(name: &str, entities: Vec<Entity>) -> Self {
+        Self {
+            entities,
+            ..Self::stub(name)
+        }
+    }
+
+    /// The map's hull collision; `None` for the stub map.
+    pub fn collision(&self) -> Option<&WorldCollision> {
+        self.collision.as_ref()
     }
 
     /// Whether a box with absolute corners `mins`/`maxs` is potentially
@@ -111,9 +130,7 @@ mod tests {
         let Ok(vfs) = Vfs::discover(None, VfsConfig::default()) else {
             return;
         };
-        let Ok(raw) = vfs.read_bytes("maps/de_dust2.bsp") else {
-            return;
-        };
+        let raw = vfs.read_bytes("maps/de_dust2.bsp").expect("de_dust2 reads");
         let bsp = Arc::new(BspMap::load(&vfs, "de_dust2").expect("de_dust2 parses"));
         let map = ServerMap::from_bsp("de_dust2", &raw, bsp.clone()).expect("valid BSP header");
         assert_eq!(map.path, "maps/de_dust2.bsp");
