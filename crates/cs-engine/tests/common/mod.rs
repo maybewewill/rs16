@@ -1,10 +1,76 @@
-//! Test game shared by the engine's integration tests.
+//! Test game and harness shared by the engine's integration tests.
 #![allow(dead_code)]
 
-use cs_engine::{EngineApi, GameDll, PrecacheError};
-use cs_proto48::delta::{GoldSrcClientData, GoldSrcUserCmd};
+use cs_cvar::CVarRegistry;
+use cs_engine::{EngineApi, GameDll, PrecacheError, Server, ServerConfig, ServerMap};
+use cs_probe::{ProbeClient, ProbeConfig};
+use cs_proto48::crypto::md5_hex;
+use cs_proto48::delta::{DeltaRegistry, GoldSrcClientData, GoldSrcEntityState, GoldSrcUserCmd};
+use cs_proto48::messages::svc;
 use cs_proto48::usermsg::UserMsgRegistry;
+use cs_transport::{LoopbackEndpoint, LoopbackHub, PeerAddr};
 use glam::Vec3;
+
+/// Seconds of one harness frame.
+pub const FRAME: f64 = 0.01;
+
+/// A `Server<TestGame>` on a stub map plus a loopback hub the probes connect through.
+pub struct Harness {
+    pub server: Server<TestGame>,
+    pub hub: LoopbackHub,
+    pub now: f64,
+}
+
+impl Harness {
+    pub fn new(max_clients: u8) -> Self {
+        Self::with_game(max_clients, TestGame::default())
+    }
+
+    pub fn with_game(max_clients: u8, game: TestGame) -> Self {
+        let cfg = ServerConfig {
+            max_clients,
+            ..ServerConfig::default()
+        };
+        let server = Server::new(
+            cfg,
+            ServerMap::stub("test"),
+            game,
+            DeltaRegistry::cs16_default(),
+            CVarRegistry::new_with_defaults(),
+        );
+        Self {
+            server,
+            hub: LoopbackHub::new(),
+            now: 0.0,
+        }
+    }
+
+    /// A probe on a new loopback endpoint; `connect()` was already called.
+    pub fn add_probe(&mut self, name: &str) -> ProbeClient<LoopbackEndpoint> {
+        let endpoint = self.hub.connect();
+        let cfg = ProbeConfig {
+            name: name.to_string(),
+            steam_id: 76_561_197_960_265_728 + u64::from(endpoint.id()),
+            cdkey_md5_hex: md5_hex(format!("probe {}", endpoint.id()).as_bytes()),
+        };
+        let mut probe = ProbeClient::new(endpoint, PeerAddr::Loopback(0), cfg);
+        probe.connect();
+        probe
+    }
+
+    /// Advances `frames` frames of [`FRAME`] seconds: each pumps every listed probe, then
+    /// runs one server frame. Probes not listed are not pumped.
+    pub fn step(&mut self, probes: &mut [&mut ProbeClient<LoopbackEndpoint>], frames: usize) {
+        for _ in 0..frames {
+            // Counted in whole frames so the clock does not drift.
+            self.now = ((self.now / FRAME).round() + 1.0) * FRAME;
+            for probe in probes.iter_mut() {
+                probe.pump(self.now);
+            }
+            self.server.frame(&mut self.hub, self.now);
+        }
+    }
+}
 
 /// Minimal game: places players on a line, moves them forward by
 /// `forwardmove`, and records every call.
@@ -12,12 +78,24 @@ use glam::Vec3;
 pub struct TestGame {
     /// Reason `client_connect` refuses with, if any.
     pub refuse: Option<String>,
+    /// Reason `client_connect` kicks the connecting slot with (and then accepts), if any.
+    pub kick_on_connect: Option<String>,
+    /// Bytes `client_command("flood")` writes into that client's reliable buffer.
+    pub flood_bytes: usize,
+    /// When set, `client_connect` also writes `flood_bytes` into the connecting slot's
+    /// reliable buffer.
+    pub flood_on_connect: bool,
+    /// When set, `update_client_data` (called every frame for each active client) writes an
+    /// `svc_nop` to `reliable_all` and sets a userinfo key on that client.
+    pub broadcast_every_frame: bool,
     /// Entities with `modelindex = 2` that `server_activate` creates.
     pub extra_entities: usize,
     /// Result of `precache_model("models/late.mdl")` in `client_put_in_server`.
     pub late_precache: Option<Result<u16, PrecacheError>>,
     /// Every `argv` received by `client_command`.
     pub commands: Vec<Vec<String>>,
+    /// Every `random_seed` received by `run_usercmd`, in call order.
+    pub random_seeds: Vec<u32>,
 
     pub server_activate_calls: usize,
     pub server_deactivate_calls: usize,
@@ -29,6 +107,7 @@ pub struct TestGame {
     pub run_usercmd_calls: usize,
     pub start_frame_calls: usize,
     pub update_client_data_calls: usize,
+    pub add_to_full_pack_calls: usize,
 }
 
 impl GameDll for TestGame {
@@ -55,8 +134,14 @@ impl GameDll for TestGame {
         self.server_deactivate_calls += 1;
     }
 
-    fn client_connect(&mut self, _eng: &mut EngineApi<'_>, _slot: u8) -> Result<(), String> {
+    fn client_connect(&mut self, eng: &mut EngineApi<'_>, slot: u8) -> Result<(), String> {
         self.client_connect_calls += 1;
+        if let Some(reason) = &self.kick_on_connect {
+            eng.kick(slot, reason);
+        }
+        if self.flood_on_connect {
+            eng.reliable(slot).write_bytes(&vec![1; self.flood_bytes]);
+        }
         match &self.refuse {
             Some(text) => Err(text.clone()),
             None => Ok(()),
@@ -78,8 +163,12 @@ impl GameDll for TestGame {
         self.client_disconnect_calls += 1;
     }
 
-    fn client_command(&mut self, _eng: &mut EngineApi<'_>, _slot: u8, argv: &[String]) {
+    fn client_command(&mut self, eng: &mut EngineApi<'_>, slot: u8, argv: &[String]) {
         self.client_command_calls += 1;
+        if argv.first().is_some_and(|c| c == "flood") {
+            // `svc_nop` bytes: harmless if they ever reached the client.
+            eng.reliable(slot).write_bytes(&vec![1; self.flood_bytes]);
+        }
         self.commands.push(argv.to_vec());
     }
 
@@ -92,9 +181,10 @@ impl GameDll for TestGame {
         eng: &mut EngineApi<'_>,
         slot: u8,
         cmd: &GoldSrcUserCmd,
-        _random_seed: u32,
+        random_seed: u32,
     ) {
         self.run_usercmd_calls += 1;
+        self.random_seeds.push(random_seed);
         let id = eng.edicts.client(slot);
         if let Some(edict) = eng.edicts.get_mut(id) {
             edict.vars.origin.x += cmd.forwardmove * f32::from(cmd.msec) / 1000.0;
@@ -107,6 +197,11 @@ impl GameDll for TestGame {
 
     fn update_client_data(&mut self, eng: &mut EngineApi<'_>, slot: u8) -> GoldSrcClientData {
         self.update_client_data_calls += 1;
+        if self.broadcast_every_frame {
+            eng.reliable_all().write_u8(svc::NOP);
+            let frame = self.update_client_data_calls.to_string();
+            eng.set_client_key(slot, "frame", &frame);
+        }
         let id = eng.edicts.client(slot);
         let vars = eng
             .edicts
@@ -119,5 +214,16 @@ impl GameDll for TestGame {
             maxspeed: 250.0,
             ..Default::default()
         }
+    }
+
+    fn add_to_full_pack(
+        &mut self,
+        _eng: &mut EngineApi<'_>,
+        _viewer: u8,
+        _ent: u16,
+        _state: &mut GoldSrcEntityState,
+    ) -> bool {
+        self.add_to_full_pack_calls += 1;
+        true
     }
 }
