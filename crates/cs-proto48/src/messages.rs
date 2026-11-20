@@ -1294,6 +1294,11 @@ pub fn write_svc_time(w: &mut MsgWriter, server_time: f32) {
     w.write_f32(server_time);
 }
 
+/// `svc_choke`: tells the client the server held back an update to keep within its rate.
+pub fn write_svc_choke(w: &mut MsgWriter) {
+    w.write_u8(svc::CHOKE);
+}
+
 pub fn write_svc_setview(w: &mut MsgWriter, entindex: u16) {
     w.write_u8(svc::SETVIEW);
     w.write_u16(entindex);
@@ -1764,15 +1769,21 @@ pub fn write_svc_sound(w: &mut MsgWriter, s: &SoundMsg) {
     w.end_bit_writing();
 }
 
-/// Write `svc_pings` (`SV_WritePingsToClient`): `(slot, ping ms, loss %)` per player.
+/// Largest ping, in milliseconds, `svc_pings` can carry (12 bits).
+pub const MAX_WIRE_PING: u16 = 4095;
+/// Largest loss, in percent, `svc_pings` can carry (7 bits).
+pub const MAX_WIRE_LOSS: u8 = 127;
+
+/// Write `svc_pings` (`SV_WritePingsToClient`): `(slot, ping ms, loss %)` per player. Pings
+/// above [`MAX_WIRE_PING`] and losses above [`MAX_WIRE_LOSS`] are written as those limits.
 pub fn write_svc_pings(w: &mut MsgWriter, pings: &[(u8, u16, u8)]) {
     w.write_u8(svc::PINGS);
     w.start_bit_writing();
     for &(slot, ping, loss) in pings {
         w.write_one_bit(true);
         w.write_bits(slot as u32, 5);
-        w.write_bits(ping as u32, 12);
-        w.write_bits(loss as u32, 7);
+        w.write_bits(u32::from(ping.min(MAX_WIRE_PING)), 12);
+        w.write_bits(u32::from(loss.min(MAX_WIRE_LOSS)), 7);
     }
     w.write_one_bit(false);
     w.end_bit_writing();
@@ -2596,6 +2607,22 @@ mod tests {
     }
 
     #[test]
+    fn pings_are_clamped_to_their_bit_widths() {
+        let mut w = MsgWriter::new();
+        write_svc_pings(&mut w, &[(1, 4096, 128), (2, u16::MAX, u8::MAX), (3, 4095, 127)]);
+        let mut ctx = SvcParseContext::new();
+        let parsed = parse_svc_stream(w.as_slice(), &mut ctx).unwrap();
+        assert_eq!(
+            parsed,
+            vec![SvcMessage::Pings(vec![
+                (1, MAX_WIRE_PING, MAX_WIRE_LOSS),
+                (2, MAX_WIRE_PING, MAX_WIRE_LOSS),
+                (3, 4095, 127),
+            ])]
+        );
+    }
+
+    #[test]
     fn sound_pings_and_clc_resourcelist_roundtrip() {
         let sound = SoundMsg {
             flags: (SND_FL_VOLUME | SND_FL_ATTENUATION | SND_FL_LARGE_INDEX | SND_FL_PITCH) as u16,
@@ -2653,6 +2680,18 @@ mod tests {
                 ClcMessage::ResourceList(resources),
                 ClcMessage::FileConsistency(consistency.to_vec()),
             ]
+        );
+    }
+
+    #[test]
+    fn svc_choke_roundtrips() {
+        let mut w = MsgWriter::new();
+        write_svc_choke(&mut w);
+        assert_eq!(w.as_slice(), &[svc::CHOKE]);
+        let mut ctx = SvcParseContext::new();
+        assert_eq!(
+            parse_svc_stream(w.as_slice(), &mut ctx).unwrap(),
+            vec![SvcMessage::Choke]
         );
     }
 

@@ -1,12 +1,14 @@
 //! Test game and harness shared by the engine's integration tests.
 #![allow(dead_code)]
 
+use std::collections::BTreeSet;
+
 use cs_cvar::CVarRegistry;
 use cs_engine::{EngineApi, GameDll, PrecacheError, Server, ServerConfig, ServerMap};
 use cs_probe::{ProbeClient, ProbeConfig};
 use cs_proto48::crypto::md5_hex;
 use cs_proto48::delta::{DeltaRegistry, GoldSrcClientData, GoldSrcEntityState, GoldSrcUserCmd};
-use cs_proto48::messages::svc;
+use cs_proto48::messages::{svc, write_svc_print, write_svc_updateuserinfo};
 use cs_proto48::usermsg::UserMsgRegistry;
 use cs_transport::{LoopbackEndpoint, LoopbackHub, PeerAddr};
 use glam::Vec3;
@@ -31,6 +33,10 @@ impl Harness {
             max_clients,
             ..ServerConfig::default()
         };
+        Self::with_config(cfg, game)
+    }
+
+    pub fn with_config(cfg: ServerConfig, game: TestGame) -> Self {
         let server = Server::new(
             cfg,
             ServerMap::stub("test"),
@@ -82,14 +88,31 @@ pub struct TestGame {
     pub kick_on_connect: Option<String>,
     /// Bytes `client_command("flood")` writes into that client's reliable buffer.
     pub flood_bytes: usize,
+    /// While non-zero, every `run_usercmd` writes this many bytes into that client's reliable
+    /// buffer.
+    pub flood_per_usercmd: usize,
     /// When set, `client_connect` also writes `flood_bytes` into the connecting slot's
     /// reliable buffer.
     pub flood_on_connect: bool,
-    /// When set, `update_client_data` (called every frame for each active client) writes an
-    /// `svc_nop` to `reliable_all` and sets a userinfo key on that client.
+    /// When set, `update_client_data` (called for every update sent to an active client)
+    /// writes an `svc_nop` to `reliable_all` and sets a userinfo key on that client.
     pub broadcast_every_frame: bool,
+    /// When set, `client_put_in_server` writes an `svc_print` of [`SHOUT`] to `reliable_all`.
+    pub shout_on_put_in_server: bool,
     /// Entities with `modelindex = 2` that `server_activate` creates.
     pub extra_entities: usize,
+    /// When set, the extra entities get `EF_NODRAW` in `effects`.
+    pub nodraw_extras: bool,
+    /// When set, every `update_client_data` call gives each extra entity field values that
+    /// differ from its spawn baseline, from the other extras and from the previous call.
+    pub churn_extras: bool,
+    /// When set, `client_put_in_server` gives each extra entity field values that differ from
+    /// its spawn baseline and from the other extras, once.
+    pub scatter_extras: bool,
+    /// Entity numbers `add_to_full_pack` was called for.
+    pub add_to_full_pack_ents: BTreeSet<u16>,
+    /// `(viewer slot, entity number)` of every `add_to_full_pack` call.
+    pub add_to_full_pack_pairs: BTreeSet<(u8, u16)>,
     /// Result of `precache_model("models/late.mdl")` in `client_put_in_server`.
     pub late_precache: Option<Result<u16, PrecacheError>>,
     /// Every `argv` received by `client_command`.
@@ -127,6 +150,9 @@ impl GameDll for TestGame {
             vars.classname = "test_extra".to_string();
             vars.modelindex = 2;
             vars.origin = Vec3::new(0.0, 0.0, 16.0 * n as f32);
+            if self.nodraw_extras {
+                vars.effects |= EF_NODRAW;
+            }
         }
     }
 
@@ -157,6 +183,12 @@ impl GameDll for TestGame {
             edict.vars.health = 100.0;
         }
         self.late_precache = Some(eng.precache.precache_model("models/late.mdl"));
+        if self.shout_on_put_in_server {
+            write_svc_print(eng.reliable_all(), SHOUT);
+        }
+        if self.scatter_extras {
+            churn_extras(eng, 0);
+        }
     }
 
     fn client_disconnect(&mut self, _eng: &mut EngineApi<'_>, _slot: u8) {
@@ -168,6 +200,18 @@ impl GameDll for TestGame {
         if argv.first().is_some_and(|c| c == "flood") {
             // `svc_nop` bytes: harmless if they ever reached the client.
             eng.reliable(slot).write_bytes(&vec![1; self.flood_bytes]);
+        }
+        if argv.first().is_some_and(|c| c == "kickme") {
+            eng.kick(slot, GAME_KICK_REASON);
+        }
+        if argv.first().is_some_and(|c| c == "rekey") {
+            // A new value on every call, so every call is a real change.
+            let value = (self.client_command_calls).to_string();
+            eng.set_client_key(slot, "rekey", &value);
+        }
+        if argv.first().is_some_and(|c| c == "biginfo") {
+            // A userinfo update of slot 15 whose text is `BIG_INFO`.
+            write_svc_updateuserinfo(eng.reliable(slot), 15, 99, &big_info(), &[0; 16]);
         }
         self.commands.push(argv.to_vec());
     }
@@ -185,6 +229,10 @@ impl GameDll for TestGame {
     ) {
         self.run_usercmd_calls += 1;
         self.random_seeds.push(random_seed);
+        if self.flood_per_usercmd > 0 {
+            // `svc_nop` bytes.
+            eng.reliable(slot).write_bytes(&vec![svc::NOP; self.flood_per_usercmd]);
+        }
         let id = eng.edicts.client(slot);
         if let Some(edict) = eng.edicts.get_mut(id) {
             edict.vars.origin.x += cmd.forwardmove * f32::from(cmd.msec) / 1000.0;
@@ -201,6 +249,9 @@ impl GameDll for TestGame {
             eng.reliable_all().write_u8(svc::NOP);
             let frame = self.update_client_data_calls.to_string();
             eng.set_client_key(slot, "frame", &frame);
+        }
+        if self.churn_extras {
+            churn_extras(eng, self.update_client_data_calls);
         }
         let id = eng.edicts.client(slot);
         let vars = eng
@@ -219,11 +270,50 @@ impl GameDll for TestGame {
     fn add_to_full_pack(
         &mut self,
         _eng: &mut EngineApi<'_>,
-        _viewer: u8,
-        _ent: u16,
+        viewer: u8,
+        ent: u16,
         _state: &mut GoldSrcEntityState,
     ) -> bool {
         self.add_to_full_pack_calls += 1;
+        self.add_to_full_pack_ents.insert(ent);
+        self.add_to_full_pack_pairs.insert((viewer, ent));
         true
+    }
+}
+
+/// Reason of the kick `client_command("kickme")` issues.
+pub const GAME_KICK_REASON: &str = "Kicked by the game";
+
+/// Text of the `svc_print` that `shout_on_put_in_server` broadcasts.
+pub const SHOUT: &str = "shout\n";
+
+/// Text of the userinfo update `client_command("biginfo")` sends: about 1900 bytes.
+pub fn big_info() -> String {
+    (0..95).map(|i| format!("\\key{i:03}\\{i:012}")).collect()
+}
+
+/// `EF_NODRAW` in `EntVars::effects`.
+pub const EF_NODRAW: u32 = 128;
+
+/// Gives every `test_extra` entity values derived from its index and `call`.
+fn churn_extras(eng: &mut EngineApi<'_>, call: usize) {
+    let ids: Vec<_> = eng
+        .edicts
+        .iter_live()
+        .filter(|(_, e)| e.vars.classname == "test_extra")
+        .map(|(id, _)| id)
+        .collect();
+    let k = call as f32;
+    for id in ids {
+        let n = f32::from(id.index);
+        let vars = &mut eng.edicts.get_mut(id).expect("live").vars;
+        vars.origin = Vec3::new(8.0 * n + k, -4.0 * n - k, 16.0 * n + 0.5 * k);
+        vars.angles = Vec3::new((n + k) % 90.0, (3.0 * n + k) % 360.0, (n * 7.0) % 180.0);
+        vars.frame = (n + k) % 200.0;
+        vars.framerate = 1.0 + (n % 7.0) * 0.25;
+        vars.sequence = id.index % 50;
+        vars.skin = (id.index % 13) as i16;
+        vars.body = (id.index % 11) as u8;
+        vars.renderamt = (id.index % 251) as u8;
     }
 }
