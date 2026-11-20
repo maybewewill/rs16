@@ -1,0 +1,28 @@
+[[item]]
+id = "client_consistency_stop"
+status = "implemented"
+evidence = "crates/cs-probe/src/lib.rs::tests::consistency_list_disconnects; unverified against a real server, see docs/dev/reference-stand.md"
+
+[[item]]
+id = "client_lan_ticket_connect"
+status = "implemented"
+evidence = "crates/cs-probe/src/lib.rs::tests::scripted_handshake_reaches_signon_and_sends_new; unverified against a real server, see docs/dev/reference-stand.md"
+
+[[item]]
+id = "client_signon_order"
+status = "implemented"
+evidence = "crates/cs-probe/src/lib.rs::tests::signon_chain_reaches_in_game; unverified against a real server, see docs/dev/reference-stand.md"
+
+[[item]]
+id = "client_spawn_crc_munge"
+status = "implemented"
+evidence = "crates/cs-probe/src/lib.rs::tests::signon_chain_reaches_in_game; unverified against a real server, see docs/dev/reference-stand.md"
+
+[[item]]
+id = "pvs_leaf_list"
+status = "missing"
+
+[[item]]
+id = "pvs_points"
+status = "tested"
+evidence = "crates/cs-engine/src/map.rs::tests::real_map_pvs_hides_far_spawn; approximation: box centre and 8 corners, not the entity's full leaf list"

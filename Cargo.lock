@@ -576,6 +576,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cs-engine"
+version = "0.1.0"
+dependencies = [
+ "cs-assets",
+ "cs-cvar",
+ "cs-proto48",
+ "cs-vfs",
+ "glam",
+]
+
+[[package]]
 name = "cs-net"
 version = "0.1.0"
 dependencies = [
@@ -592,6 +603,16 @@ dependencies = [
 [[package]]
 name = "cs-platform"
 version = "0.1.0"
+
+[[package]]
+name = "cs-probe"
+version = "0.1.0"
+dependencies = [
+ "cs-platform",
+ "cs-proto48",
+ "cs-transport",
+ "glam",
+]
 
 [[package]]
 name = "cs-proto48"
