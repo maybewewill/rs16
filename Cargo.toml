@@ -4,6 +4,8 @@ members = [
     "crates/cs-cvar",
     "crates/cs-assets",
     "crates/cs-proto48",
+    "crates/cs-platform",
+    "crates/cs-transport",
     "crates/cs-sim",
     "crates/cs-net",
     "crates/cs-server",
@@ -20,6 +22,7 @@ rust-version = "1.95"
 
 [workspace.dependencies]
 bytemuck = { version = "1", features = ["derive"] }
+bzip2-rs = "0.1.2"
 egui = "0.37"
 egui-wgpu = "0.37"
 egui-winit = "0.37"
@@ -39,6 +42,8 @@ cs-vfs = { path = "crates/cs-vfs" }
 cs-cvar = { path = "crates/cs-cvar" }
 cs-assets = { path = "crates/cs-assets" }
 cs-proto48 = { path = "crates/cs-proto48" }
+cs-platform = { path = "crates/cs-platform" }
+cs-transport = { path = "crates/cs-transport" }
 cs-sim = { path = "crates/cs-sim" }
 cs-net = { path = "crates/cs-net" }
 
