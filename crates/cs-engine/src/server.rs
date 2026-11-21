@@ -323,6 +323,15 @@ impl<G: GameDll> Server<G> {
             .map(|c| c.frames.stored())
     }
 
+    /// `(records, distinct records)` held by the updates kept for the client in `slot`: the
+    /// number of entity records in its frame ring and how many of them are separate
+    /// allocations (records of unchanged entities are shared). Test aid.
+    #[doc(hidden)]
+    pub fn client_frame_records(&self, slot: u8) -> Option<(usize, usize)> {
+        let client = self.clients.get(usize::from(slot)).filter(|c| !c.is_free())?;
+        Some(client.frames.record_counts())
+    }
+
     /// Bytes in the init buffer: what the game sent to `MsgDest::Init` while activating the
     /// current map, at most [`INIT_BUFFER_BUDGET`](crate::INIT_BUFFER_BUDGET).
     pub fn init_buffer_len(&self) -> usize {
@@ -970,7 +979,8 @@ mod tests {
             CVarRegistry::new_with_defaults(),
         );
         assert_eq!(server.init_buffer_len(), INIT_BUFFER_BUDGET);
-        assert!(server.baselines.len() <= entities);
+        // The map entities and the world (edict 0, which has a model).
+        assert!(server.baselines.len() <= entities + 1);
         // Every slot connected, each with a userinfo of the longest a connect may carry.
         let info = format!("\\k\\{}", "v".repeat(MAX_INFO_STRING - 3));
         assert_eq!(info.len(), MAX_INFO_STRING);
