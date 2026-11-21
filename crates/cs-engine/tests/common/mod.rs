@@ -316,6 +316,21 @@ pub struct TestGame {
     /// When set, a `touch` by an `other` of class `mover` links every entity of this class,
     /// asking for its touches.
     pub touch_links_class: Option<String>,
+    /// `(toucher index, origin, velocity, flags)` of the toucher at every `touch` call whose
+    /// toucher is a `test_mover`.
+    pub mover_touch_states: Vec<(u16, Vec3, Vec3, u32)>,
+    /// When set, a `touch` by a `test_mover` gives it this velocity.
+    pub mover_touch_velocity: Option<Vec3>,
+    /// When set, a `touch` by a `test_mover` removes it.
+    pub mover_touch_removes: bool,
+    /// `(pusher index, blocker index)` of every `blocked` call, in call order.
+    pub blocked_log: Vec<(u16, u16)>,
+    /// When set, every `blocked` removes the pusher.
+    pub blocked_removes_pusher: bool,
+    /// When set, every `blocked` stops the pusher (zero velocity and angular velocity).
+    pub blocked_stops_pusher: bool,
+    /// When set, every `blocked` removes the entity that blocked the pusher.
+    pub blocked_removes_other: bool,
 }
 
 impl TestGame {
@@ -617,6 +632,16 @@ impl GameDll for TestGame {
 
     fn touch(&mut self, eng: &mut EngineApi<'_>, toucher: EdictId, other: EdictId) {
         self.touch_log.push((toucher.index, other.index));
+        if let Some(v) = eng.ent(toucher).filter(|v| v.classname == "test_mover") {
+            self.mover_touch_states
+                .push((toucher.index, v.origin, v.velocity, v.flags));
+            if let Some(velocity) = self.mover_touch_velocity {
+                eng.ent_mut(toucher).unwrap().velocity = velocity;
+            }
+            if self.mover_touch_removes {
+                eng.remove_entity(toucher);
+            }
+        }
         self.touch_update_marks.push(self.update_client_data_calls);
         if let Some(skin) = self.touch_sets_other_skin {
             eng.ent_mut(other).unwrap().skin = skin;
@@ -642,6 +667,22 @@ impl GameDll for TestGame {
                 eng.link_entity(id, true);
                 linked = Some(id);
             }
+        }
+    }
+
+    fn blocked(&mut self, eng: &mut EngineApi<'_>, pusher: EdictId, other: EdictId) {
+        self.blocked_log.push((pusher.index, other.index));
+        if self.blocked_stops_pusher
+            && let Some(v) = eng.ent_mut(pusher)
+        {
+            v.velocity = Vec3::ZERO;
+            v.avelocity = Vec3::ZERO;
+        }
+        if self.blocked_removes_pusher {
+            eng.remove_entity(pusher);
+        }
+        if self.blocked_removes_other {
+            eng.remove_entity(other);
         }
     }
 
