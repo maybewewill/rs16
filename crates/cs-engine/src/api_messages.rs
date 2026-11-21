@@ -5,7 +5,7 @@
 
 use cs_proto48::bitbuf::MsgWriter;
 use cs_proto48::messages::{
-    SND_FL_ATTENUATION, SND_FL_PITCH, SND_FL_VOLUME, SoundMsg, write_svc_centerprint,
+    SND_FL_ATTENUATION, SND_FL_PITCH, SND_FL_STOP, SND_FL_VOLUME, SoundMsg, write_svc_centerprint,
     write_svc_lightstyle, write_svc_print, write_svc_sound, write_svc_stufftext,
     write_svc_temp_entity, write_svc_usermsg,
 };
@@ -36,6 +36,8 @@ fn sound_entity_fits(index: u16) -> bool {
 
 /// Highest sound channel (3 bits on the wire).
 const MAX_SOUND_CHANNEL: u8 = 7;
+/// `CHAN_STATIC`: a sound on this channel is broadcast, not limited to the PAS.
+const CHAN_STATIC: u8 = 6;
 /// Highest sound attenuation (the byte on the wire is `attenuation * 64`).
 const MAX_ATTENUATION: f32 = 3.98;
 /// Volume byte of a sound at full volume, the default on the wire.
@@ -54,9 +56,19 @@ pub enum MsgDest {
     All,
     /// The unreliable queue of every `Active` client.
     Broadcast,
-    /// The unreliable queue of every `Active` client whose eye (its edict's `origin +
-    /// view_ofs`) can potentially see the box of half-size 1 around the point.
+    /// The unreliable queue of every `Active` client in the potentially visible set of the
+    /// point, as `SV_Multicast` with `MSG_FL_PVS` (ReHLDS `sv_main.cpp`, read 2026-11-21): a
+    /// client gets it when the leaf of its edict's `origin` (not the eye) is in the PVS of the
+    /// leaf of the point. A non-finite point reaches no one; a point in solid or outside the world, a map without visibility
+    /// data and a single-client server reach every `Active` client.
     Pvs(Vec3),
+    /// The unreliable queue of every `Active` client in the potentially audible set of the
+    /// point, as `SV_Multicast` with `MSG_FL_PAS` (ReHLDS `sv_main.cpp`, read 2026-11-21): a
+    /// client hears it when the leaf of its edict's `origin` (not the eye) is in the PAS row of
+    /// the leaf of the point. A non-finite point reaches no one; a point in solid or outside the world, and a map without PAS
+    /// (no visibility data, a single-client server, a map over the PAS caps), reach every
+    /// `Active` client. The PAS reaches beyond the PVS.
+    Pas(Vec3),
     /// The init buffer: stored, and replayed to every client that enters the server (in its
     /// `spawn` stage, after the light styles). Only while the map is being activated (in
     /// `spawn_entity` and `server_activate`) and while it fits
@@ -118,18 +130,29 @@ impl EngineApi<'_> {
                     }
                 }
             }
-            MsgDest::Pvs(point) => {
-                let (mins, maxs) = (point - Vec3::ONE, point + Vec3::ONE);
+            MsgDest::Pvs(point) => self.send_in_pvs(point, bytes),
+            MsgDest::Pas(point) => {
+                // `SV_Multicast` with `MSG_FL_PAS` (`rehlds/engine/sv_main.cpp`, read
+                // 2026-11-21): the PAS row of the leaf of the point against the leaf of each
+                // client's origin (not its eye). A point in solid or outside the world and a
+                // map without PAS (visibility data missing, one client, over the caps) reach
+                // everyone; a client whose edict is gone is not sent to.
+                if !point.is_finite() {
+                    return;
+                }
+                let row = self.map.pas_row(point);
                 for slot in 0..self.clients.len() {
                     if self.clients[slot].state != ClientState::Active {
                         continue;
                     }
-                    // Active clients have an edict; one without is not sent to.
-                    let eye = self
+                    let origin = self
                         .edicts
                         .get(self.edicts.client(slot as u8))
-                        .map(|e| e.vars.origin + e.vars.view_ofs);
-                    if eye.is_some_and(|eye| self.can_see(eye, mins, maxs)) {
+                        .map(|e| e.vars.origin);
+                    let hears = origin.is_some_and(|origin| {
+                        row.is_none_or(|row| self.map.pas_row_contains(row, origin))
+                    });
+                    if hears {
                         self.outbox.push_unreliable(slot, bytes);
                     }
                 }
@@ -142,6 +165,43 @@ impl EngineApi<'_> {
                 } else {
                     self.send(MsgDest::All, bytes);
                 }
+            }
+        }
+    }
+
+    /// `SV_Multicast` with `MSG_FL_PVS`: the PVS row of the leaf of `point` against the leaf of
+    /// each `Active` client's edict origin; see [`MsgDest::Pvs`]. A client whose edict is gone
+    /// is not sent to.
+    fn send_in_pvs(&mut self, point: Vec3, bytes: &[u8]) {
+        if !point.is_finite() {
+            return;
+        }
+        let row = if self.clients.len() > 1 { self.map.pvs_row(point) } else { None };
+        for slot in 0..self.clients.len() {
+            if self.clients[slot].state != ClientState::Active {
+                continue;
+            }
+            let origin = self
+                .edicts
+                .get(self.edicts.client(slot as u8))
+                .map(|e| e.vars.origin);
+            let hears = origin.is_some_and(|origin| {
+                row.as_ref().is_none_or(|row| self.map.pvs_row_contains(row, origin))
+            });
+            if hears {
+                self.outbox.push_unreliable(slot, bytes);
+            }
+        }
+    }
+
+    /// `SV_Multicast` with `MSG_FL_BROADCAST` and `reliable` set (`SV_StartSound_internal` for
+    /// `CHAN_STATIC` and `SND_STOP` sounds in multiplayer): the reliable stream of every client
+    /// with `client->active`, which `SV_Spawn_f` sets (`sv_main.cpp`, read 2026-11-21) and
+    /// which is our `Active` state, not the wider "past `new`" of [`MsgDest::All`].
+    fn send_reliable_to_active(&mut self, bytes: &[u8]) {
+        for slot in 0..self.clients.len() {
+            if self.clients[slot].state == ClientState::Active {
+                self.outbox.push_reliable(slot, bytes);
             }
         }
     }
@@ -192,16 +252,17 @@ impl EngineApi<'_> {
     }
 
     /// Plays the precached sound `sample` on `channel` (0 to 7) from the centre of `ent`'s
-    /// bounds, `origin + (mins + maxs) * 0.5`, to every client that can see that point
-    /// (`MsgDest::Pvs`), with `volume` clamped to 0.0..=1.0, `attenuation` to 0.0..=3.98 and
+    /// bounds, `origin + (mins + maxs) * 0.5`, to every client that can hear that point
+    /// (`MsgDest::Pas`), with `volume` clamped to 0.0..=1.0, `attenuation` to 0.0..=3.98 and
     /// `pitch` as is (100 is normal). The wire origin is that same point, so a brush entity
     /// (origin zero, bounds around its model) sounds from the middle of the brush.
     ///
     /// ReHLDS `SV_StartSound_internal` (`rehlds/engine/sv_main.cpp`, read 2026-11-21) computes
-    /// `origin[i] = (maxs[i] + mins[i]) * 0.5 + entity origin[i]` the same way, but multicasts
-    /// the sound with `MSG_FL_PAS` (potentially audible set). We have no PAS and use the
-    /// potentially visible set, so on a map where the PAS reaches beyond the PVS our audience
-    /// is narrower than HLDS's (assumption: PAS contains PVS).
+    /// `origin[i] = (maxs[i] + mins[i]) * 0.5 + entity origin[i]` the same way and multicasts
+    /// the sound with `MSG_FL_PAS` (potentially audible set), as this does, with the audience
+    /// rule of `SV_Multicast` (see [`MsgDest::Pas`]). A sound on `CHAN_STATIC` (6) goes to
+    /// every `Active` client instead, on their reliable stream (unreliable on a single-client
+    /// server), as `SV_StartSound_internal` does (see [`stop_sound`](Self::stop_sound)).
     ///
     /// Returns `false`, sending nothing, for a stale entity or one whose index does not fit the
     /// 11-bit wire field (2048 and up), a non-finite position, a sample that is not in the
@@ -215,6 +276,30 @@ impl EngineApi<'_> {
         volume: f32,
         attenuation: f32,
         pitch: u8,
+    ) -> bool {
+        self.start_sound(ent, channel, sample, volume, attenuation, pitch, 0)
+    }
+
+    /// Stops the sound `sample` on `channel` of `ent` (`svc_sound` with `SND_STOP`), for
+    /// every `Active` client: such a message is never limited to the PAS
+    /// (`SV_StartSound_internal` sends PAS only for `channel != CHAN_STATIC && !(flags &
+    /// SND_STOP)`). Refused like [`emit_sound`](Self::emit_sound).
+    pub fn stop_sound(&mut self, ent: crate::edict::EdictId, channel: u8, sample: &str) -> bool {
+        self.start_sound(ent, channel, sample, 1.0, 1.0, NORMAL_PITCH, SND_FL_STOP)
+    }
+
+    /// `SV_StartSound_internal`: builds the message and picks the audience; `extra_flags` is
+    /// added to the `svc_sound` flags.
+    #[allow(clippy::too_many_arguments)]
+    fn start_sound(
+        &mut self,
+        ent: crate::edict::EdictId,
+        channel: u8,
+        sample: &str,
+        volume: f32,
+        attenuation: f32,
+        pitch: u8,
+        extra_flags: u32,
     ) -> bool {
         if channel > MAX_SOUND_CHANNEL
             || !sound_entity_fits(ent.index)
@@ -236,7 +321,7 @@ impl EngineApi<'_> {
         };
         let volume = (volume.clamp(0.0, 1.0) * f32::from(FULL_VOLUME)).round() as u8;
         let attenuation = attenuation.clamp(0.0, MAX_ATTENUATION);
-        let mut flags = 0u32;
+        let mut flags = extra_flags;
         if volume != FULL_VOLUME {
             flags |= SND_FL_VOLUME;
         }
@@ -260,7 +345,13 @@ impl EngineApi<'_> {
                 pitch,
             },
         );
-        self.send(MsgDest::Pvs(origin), w.as_slice());
+        if channel != CHAN_STATIC && extra_flags & SND_FL_STOP == 0 {
+            self.send(MsgDest::Pas(origin), w.as_slice());
+        } else if self.clients.len() > 1 {
+            self.send_reliable_to_active(w.as_slice());
+        } else {
+            self.send(MsgDest::Broadcast, w.as_slice());
+        }
         true
     }
 

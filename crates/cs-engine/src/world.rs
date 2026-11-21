@@ -327,6 +327,8 @@ pub(crate) struct WorldLinks {
     pub(crate) dispatching: bool,
     /// The game's `force_retouch` global (see `EngineApi::set_force_retouch`).
     pub(crate) force_retouch: f32,
+    /// The engine's random numbers (`RandomLong` replacement), restarted with every map's world.
+    pub(crate) rng: crate::rng::EngineRng,
 }
 
 impl WorldLinks {
@@ -340,6 +342,7 @@ impl WorldLinks {
             touches_dropped: 0,
             dispatching: false,
             force_retouch: 0.0,
+            rng: crate::rng::EngineRng::new(),
         };
         world.create_node(0, bounds.0, bounds.1);
         world
@@ -747,7 +750,7 @@ impl EngineApi<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use cs_assets::bsp::{BspMap, BspModel, Leaf, LightmapAtlas, Node};
