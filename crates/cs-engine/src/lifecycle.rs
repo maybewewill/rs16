@@ -13,9 +13,11 @@ use cs_proto48::messages::{
 use cs_transport::PacketTransport;
 
 use crate::client::{Client, ClientState};
+use crate::edict::MAX_EDICTS_WIRE;
 use crate::game::{ClientView, GameDll};
 use crate::map::ServerMap;
 use crate::server::{Server, ServerConfig};
+use crate::world::WorldLinks;
 
 /// Seconds between the `svc_pings` messages sent to active clients.
 pub const PINGS_INTERVAL_SECS: f64 = 2.0;
@@ -36,7 +38,7 @@ const PING_SAMPLES: usize = 16;
 /// Sequences whose send times are kept per client.
 const PING_SEND_HISTORY: usize = 64;
 /// Most client slots a server may have.
-const MAX_CLIENT_SLOTS: u8 = 32;
+pub(crate) const MAX_CLIENT_SLOTS: u8 = 32;
 /// Lowest `min_rate` a server may be configured with.
 const MIN_RATE_FLOOR: u32 = 1000;
 
@@ -99,8 +101,8 @@ impl PingTracker {
 impl ServerConfig {
     /// The configuration with unusable values replaced: `min_rate` at least 1000, `max_rate`
     /// at least `min_rate`, `min_update_rate` at least 1, `max_update_rate` at least
-    /// `min_update_rate`, `max_clients` within 1..=32, and timeouts that are not positive and
-    /// finite set to the defaults.
+    /// `min_update_rate`, `max_clients` within 1..=32, `max_edicts` at most
+    /// [`MAX_EDICTS_WIRE`], and timeouts that are not positive and finite set to the defaults.
     pub(crate) fn sanitized(mut self) -> Self {
         let defaults = ServerConfig::default();
         self.min_rate = self.min_rate.max(MIN_RATE_FLOOR);
@@ -108,6 +110,7 @@ impl ServerConfig {
         self.min_update_rate = self.min_update_rate.max(1);
         self.max_update_rate = self.max_update_rate.max(self.min_update_rate);
         self.max_clients = self.max_clients.clamp(1, MAX_CLIENT_SLOTS);
+        self.max_edicts = self.max_edicts.min(MAX_EDICTS_WIRE);
         let usable = |secs: f64| secs.is_finite() && secs > 0.0;
         if !usable(self.timeout_secs) {
             self.timeout_secs = defaults.timeout_secs;
@@ -122,12 +125,12 @@ impl ServerConfig {
 impl<G: GameDll> Server<G> {
     /// Switches to `map` without dropping anyone: the game deactivates the old map and every
     /// client is taken out of the server, the spawn count goes up, the edicts (with serials no
-    /// old id can match) and precache tables are rebuilt for `map` and the game activates it;
-    /// then every connected client restarts its sign-on, its old reliable data discarded and
+    /// old id can match), the area tree and the precache tables are rebuilt for `map` and the
+    /// game activates it; then every connected client restarts its sign-on, its old reliable data discarded and
     /// `reconnect` sent through the reliable stream. The init buffer and the light styles of
     /// the old map are cleared (the new map's activation refills them). Clients are not reported
-    /// to the game as disconnected: its `server_deactivate` owns that state. Call it between [`frame`]
-    /// calls.
+    /// to the game as disconnected: its `server_deactivate` owns that state. Call it between
+    /// [`frame`] calls.
     ///
     /// [`frame`]: Server::frame
     pub fn change_map(&mut self, map: ServerMap) {
@@ -142,6 +145,7 @@ impl<G: GameDll> Server<G> {
             .edicts
             .successor(self.cfg.max_clients, self.cfg.max_edicts, self.time);
         self.precache = Self::map_precache(&map);
+        self.world = WorldLinks::new(map.world_bounds());
         self.map = map;
         self.activate_map();
         let mut reconnect = MsgWriter::new();
@@ -163,7 +167,7 @@ impl<G: GameDll> Server<G> {
     /// Sends every connected client `svc_disconnect(reason)` and releases it (the game hears
     /// `client_disconnect` for those it had put in), then lets the game deactivate the map
     /// (`server_deactivate`, once: a repeated shutdown does not call it again); from then on
-    /// connects are refused (queries are still answered).
+    /// [`frame`](Self::frame) does nothing, so no connect or query is read.
     pub fn shutdown(&mut self, net: &mut dyn PacketTransport, reason: &str) {
         let first = !self.shutting_down;
         self.shutting_down = true;
@@ -202,6 +206,7 @@ impl<G: GameDll> Server<G> {
             self.call_game(|game, eng| game.client_disconnect(eng, slot));
         }
         self.edicts.reset_client(slot);
+        self.world.forget(u16::from(slot) + 1);
         // The userid stays for the removal broadcast.
         let userid = self.clients[index].userid;
         self.clients[index] = Client {
