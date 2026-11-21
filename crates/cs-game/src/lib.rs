@@ -7,16 +7,20 @@
 //! players are in [`player`]: their lifecycle, damage, death and movement; [`teams`] and [`menus`]
 //! take them from the team menu into the game, and [`rules`] runs the rounds, the match and the
 //! map cycle (`CHalfLifeMultiplay`); [`chat`] carries what the players say to each other, their
-//! names and the text messages of the HUD.
+//! names and the text messages of the HUD; [`hud_misc`] has the radio, the radar, the status bar
+//! and the night vision. The dead and the spectators watch through [`observer`].
 
 pub mod chat;
 pub mod entity;
+pub mod hud_misc;
 pub mod mapcycle;
 pub mod menus;
 mod messages;
 pub mod money;
+pub mod observer;
 pub mod player;
 pub mod rules;
+mod score;
 pub mod teams;
 pub mod world;
 
@@ -203,6 +207,45 @@ impl CsGame {
         player::take_damage(&mut self.state, eng, slot, attacker, attacker, damage, bits)
     }
 
+    /// Sets the hit group the player of `slot` was last hit in (`m_LastHitGroup`; 1 is the
+    /// head). For tests only (cargo feature `test-hooks`).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn set_last_hit_group(&mut self, slot: u8, group: i32) {
+        if let Some(p) = self.state.players.get_mut(usize::from(slot)).and_then(Option::as_mut) {
+            p.last_hit_group = group;
+        }
+    }
+
+    /// Hurts the player of `slot` as `TakeDamage` with the given attacker and inflictor edicts
+    /// (either may be `None`, the world). For tests only (cargo feature `test-hooks`).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn damage_player_by(
+        &mut self,
+        eng: &mut EngineApi<'_>,
+        slot: u8,
+        attacker: Option<EdictId>,
+        inflictor: Option<EdictId>,
+        damage: f32,
+        bits: u32,
+    ) -> bool {
+        player::take_damage(&mut self.state, eng, slot, inflictor, attacker, damage, bits)
+    }
+
+    /// Gives the player of `slot` night vision (`m_bHasNightVision`, which the buy menu sets).
+    /// `false` when nobody is in that slot. For tests only (cargo feature `test-hooks`).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn grant_night_vision(&mut self, slot: u8) -> bool {
+        let Some(p) = self.state.players.get_mut(usize::from(slot)).and_then(Option::as_mut)
+        else {
+            return false;
+        };
+        p.has_night_vision = true;
+        true
+    }
+
     /// Puts the movement of the player of `slot` at `origin`, stopped, to place a player
     /// mid-air or elsewhere in tests. `false` when nobody is in that slot. For tests only
     /// (cargo feature `test-hooks`).
@@ -323,5 +366,10 @@ impl GameDll for CsGame {
 
     fn update_client_data(&mut self, eng: &mut EngineApi<'_>, slot: u8) -> GoldSrcClientData {
         player::client_data(&mut self.state, eng, slot)
+    }
+
+    /// `SetupVisibility`: an observer sees what the player it follows sees.
+    fn setup_visibility(&mut self, eng: &mut EngineApi<'_>, slot: u8) -> Option<Vec3> {
+        observer::setup_visibility(&self.state, eng, slot)
     }
 }

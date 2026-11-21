@@ -522,6 +522,8 @@ pub(crate) fn on_disconnect(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8
     {
         p.alive = false;
     }
+    // `SetScoreboardAttributes()` right after `deadflag = DEAD_DEAD`.
+    messages::set_scoreboard_attributes(g, eng, usize::from(slot));
     check_win_conditions(g, eng);
 }
 
@@ -959,6 +961,7 @@ pub(crate) fn player_think(g: &mut GameState, slot: u8, buttons: u16) {
     };
     let pressed = buttons & !p.last_buttons;
     p.last_buttons = buttons;
+    p.buttons_pressed = pressed;
     if g.rules.game_over && pressed & INTERMISSION_BUTTONS != 0 {
         g.rules.end_intermission_button_hit = true;
     }

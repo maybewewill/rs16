@@ -140,7 +140,12 @@ pub(crate) fn link_user_messages() -> UserMsgRegistry {
 /// Sends the message `name` of [`USER_MESSAGES`] with `payload` as its bytes. `false`, nothing
 /// sent, for a name that is not registered, a payload of the wrong size for a fixed-size
 /// message, or one over 255 bytes for a variable one.
-fn send_raw(eng: &mut EngineApi<'_>, dest: MsgDest, name: &str, payload: &[u8]) -> bool {
+pub(crate) fn send_raw(
+    eng: &mut EngineApi<'_>,
+    dest: MsgDest,
+    name: &str,
+    payload: &[u8],
+) -> bool {
     let Some(i) = USER_MESSAGES.iter().position(|&(n, _)| n == name) else {
         return false;
     };
@@ -345,7 +350,7 @@ fn set_bomb_icon(g: &GameState, eng: &mut EngineApi<'_>, slot: u8) {
 
 /// `CBasePlayer::SetScoreboardAttributes()` for the player of `slot`: `ScoreAttrib` to every
 /// player in the game.
-fn set_scoreboard_attributes(g: &GameState, eng: &mut EngineApi<'_>, slot: usize) {
+pub(crate) fn set_scoreboard_attributes(g: &GameState, eng: &mut EngineApi<'_>, slot: usize) {
     let Some(p) = g.players.get(slot).and_then(Option::as_ref) else {
         return;
     };
@@ -585,6 +590,8 @@ pub(crate) fn update_client_data(g: &mut GameState, eng: &mut EngineApi<'_>, slo
     }
     // Cached last, so the weapon updates can see that the field of view changed.
     p.client_fov = p.fov;
+    crate::hud_misc::update_status_bar(g, eng, slot);
+    crate::hud_misc::update_radar(g, eng, slot);
 }
 
 #[cfg(test)]
