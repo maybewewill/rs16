@@ -92,11 +92,14 @@ fn frame_order_is_packets_then_physics_then_time() {
     let seen = *game.think_player_x.last().unwrap();
     assert!((seen - (x_before + 2.5)).abs() < 1e-3, "{seen} vs {x_before}");
 
-    // It ran at the simulation time, which the frame advances only after the physics: the
-    // frame's `start_frame` had the same time.
+    // It ran before the frame's time advance, but at the client's `svtimebase`: the frame's
+    // simulation time plus the frame time minus the duration of the commands, plus the
+    // command's own 10 ms (`SV_EstablishTimeBase`, `SV_RunCmd`). That frame is 10 ms long
+    // and the command 10 ms, so the command's time is the end of the frame, and the frame's
+    // `start_frame` (at the simulation time before the advance) is one frame earlier.
     let at_cmd = *game.usercmd_times.last().unwrap();
     let at_start = *game.start_frame_times.last().unwrap();
-    assert_eq!(at_cmd, at_start);
+    assert!((at_cmd - at_start - FRAME).abs() < EPS, "{at_cmd} vs {at_start}");
     h.step(&mut [&mut probe], 1);
     let next_start = *h.server.game().start_frame_times.last().unwrap();
     assert!((next_start - at_start - FRAME).abs() < EPS, "{next_start}");
@@ -303,6 +306,42 @@ fn noclip_entity_stays_visible_to_a_probe_while_it_crosses_the_world() {
     assert!(last > 2900.0, "{last}");
 }
 
+/// `NOCLIP`, `FOLLOW` and `PUSH` never run `SV_CheckVelocity`: a NaN or overflowing velocity
+/// must not poison the origin or the angles (nor those of a follower).
+#[test]
+fn non_finite_and_huge_velocities_keep_noclip_follow_and_push_finite() {
+    for bad in [f32::NAN, f32::INFINITY, 3e38] {
+        let mut h = harness(1, TestGame::default());
+        let (noclip, follower, pusher) = run(&mut h, move |eng| {
+            let noclip = spawn_box(eng, Vec3::new(10.0, 20.0, 30.0));
+            let v = eng.ent_mut(noclip).unwrap();
+            v.movetype = MOVETYPE_NOCLIP;
+            v.velocity = Vec3::new(bad, 1.0, bad);
+            v.avelocity = Vec3::new(bad, bad, 0.0);
+            let follower = eng.create_entity("test_follower").expect("free edict");
+            let v = eng.ent_mut(follower).unwrap();
+            v.movetype = MOVETYPE_FOLLOW;
+            v.aiment = Some(noclip);
+            v.v_angle = Vec3::new(bad, 0.0, 0.0);
+            let pusher = spawn_box(eng, Vec3::new(500.0, 0.0, 0.0));
+            let v = eng.ent_mut(pusher).unwrap();
+            v.movetype = MOVETYPE_PUSH;
+            v.velocity = Vec3::new(bad, bad, 0.0);
+            v.avelocity = Vec3::new(0.0, bad, 0.0);
+            v.nextthink = 1000.0;
+            (noclip, follower, pusher)
+        });
+        // Enough frames for 3e38 per second to overflow an f32 origin.
+        h.step(&mut [], 40);
+        for id in [noclip, follower, pusher] {
+            let v = vars(&h, id);
+            assert!(v.origin.is_finite(), "{bad}: {:?} {:?}", id, v.origin);
+            assert!(v.angles.is_finite(), "{bad}: {:?} {:?}", id, v.angles);
+            assert!(v.velocity.is_finite() && v.avelocity.is_finite(), "{bad}: {id:?}");
+        }
+    }
+}
+
 #[test]
 fn players_are_skipped_by_the_entity_pass() {
     let mut h = harness(1, TestGame::default());
@@ -315,29 +354,30 @@ fn players_are_skipped_by_the_entity_pass() {
         v.movetype = MOVETYPE_NOCLIP;
         v.velocity = Vec3::new(1000.0, 0.0, 0.0);
         v.nextthink = t;
-        // The world is not a player: its think runs.
-        let world = eng.world();
-        eng.ent_mut(world).unwrap().nextthink = t;
+        // An entity that is not a player: its think runs. (The world is a `PUSH` entity on its
+        // own clock `ltime`, as in HLDS, so it is no control for this.)
+        let other = eng.create_entity("control").unwrap();
+        eng.ent_mut(other).unwrap().nextthink = t;
     });
     h.step(&mut [], 5);
     assert_eq!(vars(&h, player).origin, before);
     let log = &h.server.game().think_log;
     assert!(log.iter().all(|(index, _)| *index != 1), "{log:?}");
-    assert!(log.iter().any(|(index, _)| *index == 0), "{log:?}");
+    assert!(log.iter().any(|(index, _)| *index > 1), "{log:?}");
     assert!(vars(&h, player).nextthink > 0.0, "left alone");
 }
 
 #[test]
-fn movetypes_not_ported_yet_only_think() {
-    // 1 and 2 and 99 are movetypes HLDS refuses; PUSH is not ported yet. All think.
+fn movetypes_hlds_refuses_only_think() {
+    // 1 and 2 and 99 are movetypes HLDS refuses. They only think.
     let game = TestGame {
-        extra_entities: 4,
+        extra_entities: 3,
         ..TestGame::default()
     };
     let mut h = harness(1, game);
     schedule_extra_thinks(&mut h, 0.01, Vec::new());
     run(&mut h, |eng| {
-        for (index, movetype) in [(2, 1), (3, 2), (4, 99), (5, MOVETYPE_PUSH)] {
+        for (index, movetype) in [(2, 1), (3, 2), (4, 99)] {
             let id = eng.entity_ids()[index];
             assert_eq!(id.index, index as u16);
             let v = eng.ent_mut(id).unwrap();
@@ -347,8 +387,8 @@ fn movetypes_not_ported_yet_only_think() {
     });
     h.step(&mut [], 2);
     let log = &h.server.game().think_log;
-    assert_eq!(log.len(), 4, "{log:?}");
-    for index in 2..=5 {
+    assert_eq!(log.len(), 3, "{log:?}");
+    for index in 2..=4 {
         let (id, _) = h.server.edicts().by_index(index).unwrap();
         assert_eq!(vars(&h, id).origin.x, 0.0, "entity {index} did not move");
     }

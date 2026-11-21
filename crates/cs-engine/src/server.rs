@@ -21,6 +21,7 @@ use crate::map::ServerMap;
 use crate::oob::{ChallengeIssuer, OOB_GLOBAL_REPLIES_PER_SEC, OobLimiter};
 use crate::precache::PrecacheTables;
 use crate::world::WorldLinks;
+use crate::world::consts::{MOVETYPE_WALK, SOLID_SLIDEBOX};
 use crate::signon::{
     MAX_SIGNON_BUFFER, SPAWN_TAIL_MAX, UserInfoEntry, move_vars, munged_map_crc, write_new_stage,
     write_sendres_stage,
@@ -116,8 +117,6 @@ pub struct Server<G: GameDll> {
     pub(crate) warned_movetypes: BTreeSet<u16>,
     /// Warnings given for such entities since the server started.
     pub(crate) movetype_warnings: u64,
-    /// State of the generator that picks a wade sound (`RandomLong` of `PF_WaterMove`).
-    pub(crate) phys_rng: u32,
     /// The cvars the movement physics reads, read once per physics pass.
     pub(crate) phys_cvars: crate::physics_move::PhysCvars,
     pub(crate) net_stats: NetStats,
@@ -211,7 +210,6 @@ impl<G: GameDll> Server<G> {
             sv_time: SV_TIME_AT_MAP_START,
             frametime: 0.0,
             warned_movetypes: BTreeSet::new(),
-            phys_rng: 0x9E37_79B9,
             phys_cvars: crate::physics_move::PhysCvars::default(),
             movetype_warnings: 0,
             net_stats: NetStats::default(),
@@ -342,12 +340,14 @@ impl<G: GameDll> Server<G> {
     }
 
     /// Entities a `movetype` that HLDS rejects was reported for (one warning per entity per
-    /// map), counted since the server started.
+    /// map), counted since the server started. Test aid.
+    #[doc(hidden)]
     pub fn movetype_warnings(&self) -> u64 {
         self.movetype_warnings
     }
 
-    /// Touches found by linking and not yet dispatched (`(trigger, other)` pairs).
+    /// Touches found by linking and not yet dispatched (`(trigger, other)` pairs). Test aid.
+    #[doc(hidden)]
     pub fn pending_touch_count(&self) -> usize {
         self.world.pending_touch_count()
     }
@@ -366,6 +366,13 @@ impl<G: GameDll> Server<G> {
 
     pub fn edicts(&self) -> &EdictPool {
         &self.edicts
+    }
+
+    /// How entity `id` is linked into the world (its leaves and area node); `None` when it is
+    /// not linked. Test aid.
+    #[doc(hidden)]
+    pub fn link_snapshot(&self, id: crate::edict::EdictId) -> Option<crate::world::LinkSnapshot> {
+        self.world.link_snapshot(id)
     }
 
     /// Calls into the game, then drains what it queued.
@@ -792,11 +799,20 @@ impl<G: GameDll> Server<G> {
         );
         self.clients[index].chan.write_reliable(w.as_slice());
 
+        // A player is a sliding box that walks unless the game says otherwise; the game's
+        // `ClientPutInServer` sets what it wants, then the edict is linked as `SV_LinkEdict`
+        // would from its `SET_ORIGIN`.
+        let player = self.edicts.client(slot);
+        if let Some(edict) = self.edicts.get_mut(player) {
+            edict.vars.solid = SOLID_SLIDEBOX;
+            edict.vars.movetype = MOVETYPE_WALK;
+        }
         self.with_game(|game, eng| game.client_put_in_server(eng, slot));
         if self.clients[index].is_free() {
             // Kicked while being put in.
             return;
         }
+        self.with_engine(|eng| eng.link_entity(player, false));
         self.clients[index].put_in_server = true;
         self.views[index].active = true;
 

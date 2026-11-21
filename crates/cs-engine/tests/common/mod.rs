@@ -151,6 +151,24 @@ impl std::fmt::Debug for Actions {
     }
 }
 
+/// A call the test game makes at the end of every `run_usercmd`, with the slot of the command.
+#[derive(Default)]
+pub struct UsercmdHook(Option<Hook>);
+
+type Hook = Box<dyn FnMut(&mut EngineApi<'_>, u8)>;
+
+impl std::fmt::Debug for UsercmdHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "UsercmdHook({})", self.0.is_some())
+    }
+}
+
+impl UsercmdHook {
+    pub fn set(&mut self, f: impl FnMut(&mut EngineApi<'_>, u8) + 'static) {
+        self.0 = Some(Box::new(f));
+    }
+}
+
 /// Sends `bytes` to `dest` in messages the engine accepts (each at most `MAX_MSGLEN` bytes).
 /// Only for filler such as `svc_nop` bytes, which stay valid when cut anywhere.
 pub fn send_chunked(eng: &mut EngineApi<'_>, dest: MsgDest, bytes: &[u8]) {
@@ -264,6 +282,10 @@ pub struct TestGame {
     pub start_frame_times: Vec<f64>,
     /// `eng.time()` of every `run_usercmd` call.
     pub usercmd_times: Vec<f64>,
+    /// `eng.frametime()` of every `run_usercmd` call.
+    pub usercmd_frametimes: Vec<f32>,
+    /// Entities every `run_usercmd` reports to `EngineApi::player_touched` for its player.
+    pub usercmd_touches: Vec<EdictId>,
     /// `eng.time()` of every `server_activate` call.
     pub activate_times: Vec<f64>,
 
@@ -294,6 +316,8 @@ pub struct TestGame {
     pub message_flood: bool,
     /// Calls queued by the test, run at the start of the next frame.
     pub actions: Actions,
+    /// Called at the end of every `run_usercmd`.
+    pub usercmd_hook: UsercmdHook,
 
     /// `(toucher index, other index)` of every `touch` call, in call order.
     pub touch_log: Vec<(u16, u16)>,
@@ -307,6 +331,9 @@ pub struct TestGame {
     /// of extra 2, which stands inside a new trigger: the follower's first physics step
     /// touches it.
     pub follow_into_trigger: bool,
+    /// When non-zero, `server_activate` creates a trigger holding this many boxes and sets
+    /// `force_retouch`, so every settle pass touches each box.
+    pub activate_crowd: usize,
     /// When set, every `touch` marks the toucher `FL_KILLME`.
     pub touch_kills_toucher: bool,
     /// When set, every `touch` makes the toucher `SOLID_NOT`.
@@ -323,6 +350,8 @@ pub struct TestGame {
     pub mover_touch_velocity: Option<Vec3>,
     /// When set, a `touch` by a `test_mover` removes it.
     pub mover_touch_removes: bool,
+    /// When set, a `touch` by a `test_mover` gives it this `movetype`.
+    pub mover_touch_movetype: Option<u8>,
     /// `(pusher index, blocker index)` of every `blocked` call, in call order.
     pub blocked_log: Vec<(u16, u16)>,
     /// When set, every `blocked` removes the pusher.
@@ -396,6 +425,19 @@ impl GameDll for TestGame {
                 vars.solid = 1 + (n % 4) as u8;
                 vars.movetype = 1 + (n % 12) as u8;
             }
+        }
+        if self.activate_crowd > 0 {
+            let trigger = eng.create_entity("crowd_trigger").expect("free edict");
+            eng.ent_mut(trigger).unwrap().solid = consts::SOLID_TRIGGER;
+            eng.set_size(trigger, Vec3::splat(-64.0), Vec3::splat(64.0));
+            eng.set_origin(trigger, Vec3::new(0.0, 0.0, 500.0));
+            for _ in 0..self.activate_crowd {
+                let id = eng.create_entity("crowd").expect("free edict");
+                eng.ent_mut(id).unwrap().solid = consts::SOLID_BBOX;
+                eng.set_size(id, Vec3::splat(-8.0), Vec3::splat(8.0));
+                eng.set_origin(id, Vec3::new(0.0, 0.0, 500.0));
+            }
+            eng.set_force_retouch(100.0);
         }
         if self.follow_into_trigger {
             let mut extras = Vec::new();
@@ -558,6 +600,7 @@ impl GameDll for TestGame {
     ) {
         self.run_usercmd_calls += 1;
         self.usercmd_times.push(eng.time());
+        self.usercmd_frametimes.push(eng.frametime());
         self.random_seeds.push(random_seed);
         self.usercmd_msecs.push(cmd.msec);
         if self.flood_per_usercmd > 0 {
@@ -571,6 +614,12 @@ impl GameDll for TestGame {
         let id = eng.client_edict(slot);
         if let Some(vars) = eng.ent_mut(id) {
             vars.origin.x += cmd.forwardmove * f32::from(cmd.msec) / 1000.0;
+        }
+        for &other in &self.usercmd_touches {
+            eng.player_touched(id, other);
+        }
+        if let Some(hook) = self.usercmd_hook.0.as_mut() {
+            hook(eng, slot);
         }
     }
 
@@ -637,6 +686,9 @@ impl GameDll for TestGame {
                 .push((toucher.index, v.origin, v.velocity, v.flags));
             if let Some(velocity) = self.mover_touch_velocity {
                 eng.ent_mut(toucher).unwrap().velocity = velocity;
+            }
+            if let Some(movetype) = self.mover_touch_movetype {
+                eng.ent_mut(toucher).unwrap().movetype = movetype;
             }
             if self.mover_touch_removes {
                 eng.remove_entity(toucher);
