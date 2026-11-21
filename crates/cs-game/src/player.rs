@@ -7,9 +7,10 @@
 //!
 //! A player lives in [`GameState::players`], by slot, from `client_put_in_server` to
 //! `client_disconnect`. A fresh player is [`Team::Unassigned`]: invisible, not solid, taking no
-//! damage, until the team task spawns it with [`spawn`]. The movement is `cs_sim::pmove` over
-//! the engine's traces (`EngineWorld`); the rest of `pm_shared` is not ported (a dying player
-//! moves like a walking one with no input, where the original runs `PM_Physics_Toss`).
+//! damage, until it has picked a team and an appearance ([`crate::teams`]) and spawns with
+//! [`spawn`]. The movement is `cs_sim::pmove` over the engine's traces (`EngineWorld`); the rest
+//! of `pm_shared` is not ported (a dying player moves like a walking one with no input, where
+//! the original runs `PM_Physics_Toss`).
 //!
 //! A player that joins stands at the counter-terrorists' spawn point as in `ClientPutInServer`
 //! (without the telefrag the vanilla join path would do); the `trigger_camera` intro path (the
@@ -23,7 +24,7 @@
 //! ## Known gaps
 //!
 //! Not ported yet, each a later task: weapons and the active item, the economy rewards
-//! (`AddAccount`), team selection and `m_iJoiningState`, rounds (`CheckWinConditions`,
+//! (`AddAccount`), rounds (`CheckWinConditions`,
 //! `FPlayerCanRespawn`, the freeze period), the observer camera of the dead (`StartDeathCam`),
 //! `Pain` sounds, flinch, the momentum block of `TakeDamage` (see [`take_damage`]), the blast
 //! branch of `TakeDamage`, the HUD damage message, armor (`Battery`, `ArmorType`) messages,
@@ -53,7 +54,9 @@ use cs_sim::walk_game::{EngineWorld, usercmd_to_move_input};
 use glam::Vec3;
 
 use crate::GameState;
+use crate::menus::{self, Menu};
 use crate::messages;
+use crate::teams::{self, JoinState};
 use crate::world::{select_join_spawn_point, select_spawn_point};
 
 /// Most players a server holds (the slots of [`GameState::players`]).
@@ -75,6 +78,14 @@ pub mod dmg {
     pub const DROWN: u32 = 1 << 14;
     /// Counter-Strike's `DMG_EXPLOSION` (`dlls/util.h`).
     pub const EXPLOSION: u32 = 1 << 24;
+    /// The kinds of damage the HUD has art for (`DMG_SHOWNHUD`: poison, acid, freeze, slow
+    /// freeze, drown, burn, slow burn, nerve gas, radiation, shock). Values of the Half-Life
+    /// SDK's `damage.h` (assumption: not fetched for this task).
+    pub const SHOWNHUD: u32 =
+        (1 << 17) | (1 << 20) | (1 << 4) | (1 << 22) | (1 << 14) | (1 << 3) | (1 << 21) | (1 << 16)
+            | (1 << 18) | (1 << 8);
+    /// `DMG_TIMEBASED`: the kinds that last (Half-Life SDK, assumption as above).
+    pub const TIMEBASED: u32 = !0x3fff;
 }
 
 /// Hit groups (`common/const.h`).
@@ -98,6 +109,12 @@ const ARMOR_RATIO: f32 = 0.5;
 const ARMOR_BONUS: f32 = 0.5;
 /// `AIRTIME`: seconds a player can stay under water.
 const AIRTIME: f64 = 12.0;
+/// `HIDEHUD_*` (`cdll_dll.h`; values of the Half-Life SDK, assumption).
+const HIDEHUD_WEAPONS: i32 = 1 << 0;
+const HIDEHUD_HEALTH: i32 = 1 << 3;
+const HIDEHUD_TIMER: i32 = 1 << 4;
+const HIDEHUD_MONEY: i32 = 1 << 5;
+const HIDEHUD_CROSSHAIR: i32 = 1 << 6;
 /// `CONTENTS_EMPTY` and `CONTENTS_WATER`.
 const CONTENT_EMPTY: i32 = -1;
 const CONTENT_WATER: i32 = -3;
@@ -219,6 +236,8 @@ pub struct Player {
     pub(crate) client_health: i32,
     /// `m_LastHitGroup`.
     pub(crate) last_hit_group: i32,
+    /// `m_bitsDamageType`: the kinds of damage since the HUD was last told.
+    pub(crate) damage_bits: u32,
     /// `pev->weapons`: only the suit bit for now.
     pub(crate) weapons: u32,
     /// `PFLAG_OBSERVER` as far as `PlayerDeathThink` is concerned: the corpse was sent and
@@ -228,12 +247,45 @@ pub struct Player {
     pub(crate) dead_time: f64,
     /// Server time of the next `PlayerDeathThink`.
     next_death_think: f64,
+    /// `m_iJoiningState`: where the player is on its way into the game ([`crate::teams`]).
+    pub joining: JoinState,
+    /// `m_iMenu`: the menu the player is looking at.
+    pub menu: Menu,
+    /// `m_bTeamChanged`: the player has picked a team since it entered the server.
+    pub team_changed: bool,
+    /// `m_bVGUIMenus`: the client's `_vgui_menus` (VGUI menus, else text ones).
+    pub vgui_menus: bool,
+    /// `m_fInitHUD`: the next client data update starts the HUD over (`ResetHUD`, the money, the
+    /// team scores, and, once per entry, `InitHUD` and the rules' welcome).
+    pub(crate) init_hud: bool,
+    /// `m_fGameHUDInitialized`: `CHalfLifeMultiplay::InitHUD` has run for this entry.
+    pub(crate) game_hud_initialized: bool,
+    /// `m_iClientBattery`: the armor the client was last told.
+    pub(crate) client_battery: i32,
+    /// `m_bitsHUDDamage`: the damage kinds the client was last told.
+    pub(crate) hud_damage: i32,
+    /// `pev->dmg_take`: health lost since the HUD was last told.
+    pub(crate) dmg_take: f32,
+    /// `pev->dmg_save`: never set by the game (ReGameDLL `basemonster.cpp`), so always 0.
+    pub(crate) dmg_save: f32,
+    /// `pev->dmg_inflictor`: what last hurt the player.
+    pub(crate) dmg_inflictor: Option<EdictId>,
+    /// `m_iHideHUD`: the HUD elements hidden (`HIDEHUD_*`).
+    pub(crate) hide_hud: i32,
+    /// `m_iClientHideHUD`: what the client was last told.
+    pub(crate) client_hide_hud: i32,
+    /// `m_iFOV`.
+    pub(crate) fov: u8,
+    /// `m_iClientFOV`.
+    pub(crate) client_fov: u8,
+    /// `m_iTrain & TRAIN_NEW`: the train HUD has not been sent yet.
+    pub(crate) train_new: bool,
 }
 
 impl Player {
     /// A player as `ClientPutInServer` leaves it: no team, nothing earned, `money` in the
     /// account.
-    fn new(money: i32) -> Self {
+    pub(crate) fn new(money: i32) -> Self {
         Self {
             team: Team::Unassigned,
             class: 0,
@@ -251,11 +303,51 @@ impl Player {
             next_suicide_time: 0.0,
             client_health: -1,
             last_hit_group: HITGROUP_GENERIC,
+            damage_bits: 0,
             weapons: 0,
             death_cam: false,
             dead_time: 0.0,
             next_death_think: 0.0,
+            joining: JoinState::ShowLText,
+            menu: Menu::Off,
+            team_changed: false,
+            vgui_menus: true,
+            init_hud: true,
+            game_hud_initialized: false,
+            client_battery: -1,
+            hud_damage: -1,
+            dmg_take: 0.0,
+            dmg_save: 0.0,
+            dmg_inflictor: None,
+            hide_hud: 0,
+            client_hide_hud: 0,
+            fov: 90,
+            client_fov: 0,
+            train_new: true,
         }
+    }
+
+    /// Whether the player has joined the game with a team that plays: the stand-in for
+    /// `m_iJoiningState == JOINED` with a team that spawns.
+    pub(crate) fn in_play(&self) -> bool {
+        self.joining == JoinState::Joined && self.team.plays()
+    }
+
+    /// What `CBasePlayer::Spawn` and `Precache` reset about what the client knows, so the next
+    /// client data update sends it all again (`m_fInitHUD`, `m_iClientBattery`,
+    /// `m_bitsHUDDamage`, `m_iClientFOV`, `m_iFOV`, `m_iClientHideHUD`, `m_iTrain`).
+    fn reset_hud_state(&mut self) {
+        self.init_hud = true;
+        self.client_health = -1;
+        self.client_battery = -1;
+        self.hud_damage = -1;
+        self.damage_bits = 0;
+        self.dmg_take = 0.0;
+        self.dmg_save = 0.0;
+        self.dmg_inflictor = None;
+        self.fov = 90;
+        self.client_fov = 0;
+        self.train_new = true;
     }
 
     /// `CBasePlayer::IsArmored`.
@@ -300,8 +392,9 @@ pub(crate) fn put_in_server(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8
         return;
     }
     // `CheckStartMoney`: `mp_startmoney` clamped to the account's limits.
-    let money = (eng.cvar_f32("mp_startmoney") as i32).clamp(0, MAX_MONEY);
-    g.players[index] = Some(Player::new(money));
+    let mut player = Player::new(start_money(eng));
+    player.vgui_menus = prefers_vgui_menus(eng, slot);
+    g.players[index] = Some(player);
     let id = eng.client_edict(slot);
     let (origin, angles) = match select_join_spawn_point(g, eng, id, SpawnTeam::CounterTerrorist) {
         Some(spot) => {
@@ -335,12 +428,40 @@ pub(crate) fn put_in_server(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8
     eng.set_origin(id, origin);
 }
 
+/// `CheckStartMoney`: `mp_startmoney` clamped to the account's limits.
+pub(crate) fn start_money(eng: &EngineApi<'_>) -> i32 {
+    (eng.cvar_f32("mp_startmoney") as i32).clamp(0, MAX_MONEY)
+}
+
+/// `SetPrefsFromUserinfo`: whether the client wants VGUI menus (`_vgui_menus`, on when the
+/// key is missing or empty).
+fn prefers_vgui_menus(eng: &EngineApi<'_>, slot: u8) -> bool {
+    match eng.client_key(slot, "_vgui_menus") {
+        Some(v) if !v.is_empty() => menus::atoi(v) != 0,
+        _ => true,
+    }
+}
+
+/// `ClientUserInfoChanged`: the part that concerns the menus.
+pub(crate) fn userinfo_changed(g: &mut GameState, eng: &EngineApi<'_>, slot: u8) {
+    let vgui = prefers_vgui_menus(eng, slot);
+    if let Some(p) = g
+        .players
+        .get_mut(usize::from(slot))
+        .and_then(Option::as_mut)
+    {
+        p.vgui_menus = vgui;
+    }
+}
+
 /// `ClientDisconnect`: the slot's player is gone and its edict inert.
 pub(crate) fn disconnect(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     let Some(entry) = g.players.get_mut(usize::from(slot)) else {
         return;
     };
-    *entry = None;
+    if entry.take().is_some() {
+        teams::announce_departure(eng, slot);
+    }
     let id = eng.client_edict(slot);
     let Some(v) = eng.ent_mut(id) else {
         return;
@@ -365,11 +486,29 @@ fn model_name(team: Team, class: u8) -> &'static str {
     }
 }
 
+/// `SetClientUserInfoModel` and `SetNewPlayerModel` of `HandleMenu_ChooseAppearance`: the player
+/// of `slot` wears appearance `class` of `team` (the userinfo `model` key the clients render it
+/// by) on the team's default model file; a player on no team gets the plain `player.mdl`.
+pub(crate) fn apply_model(eng: &mut EngineApi<'_>, slot: u8, team: Team, class: u8) {
+    let file = match team {
+        Team::Terrorist => {
+            eng.set_client_key(slot, "model", model_name(team, class));
+            "models/player/terror/terror.mdl"
+        }
+        Team::Ct => {
+            eng.set_client_key(slot, "model", model_name(team, class));
+            "models/player/urban/urban.mdl"
+        }
+        Team::Unassigned | Team::Spectator => "models/player.mdl",
+    };
+    let id = eng.client_edict(slot);
+    eng.set_model(id, file);
+}
+
 /// Spawns the player of `slot` on `team` with appearance `class`: `CBasePlayer::Spawn` of a
 /// joined player, including `GetPlayerSpawnSpot` (the spawn point may kill the players standing
 /// at it) and the team's model. `false` for a team that does not spawn or a slot with no
 /// player.
-#[allow(dead_code)] // Called by the team selection, which comes after this task (tests use it).
 pub(crate) fn spawn(
     g: &mut GameState,
     eng: &mut EngineApi<'_>,
@@ -406,16 +545,22 @@ pub(crate) fn spawn(
     if !p.not_killed {
         p.armor = 0.0;
         p.kevlar = ArmorType::None;
+        // `Spawn` (player.cpp:6030-6039) starts the client's cached `m_iClientHideHUD` over
+        // only for a player killed before (or under `REGAMEDLL_FIXES`, not vanilla), so a
+        // joiner's first update sends no `HideWeapon`.
+        p.client_hide_hud = -1;
     }
+    p.hide_hud &=
+        !(HIDEHUD_WEAPONS | HIDEHUD_HEALTH | HIDEHUD_TIMER | HIDEHUD_MONEY | HIDEHUD_CROSSHAIR);
     p.alive = true;
     p.takes_damage = true;
     p.not_killed = true;
     p.fall_velocity = 0.0;
-    p.client_health = -1;
     p.last_hit_group = HITGROUP_GENERIC;
     p.death_cam = false;
     // `PlayerSpawn`: `pev->weapons |= (1 << WEAPON_SUIT)`.
     p.weapons |= 1 << WEAPON_SUIT;
+    p.reset_hud_state();
     p.mv = PlayerMoveState::at_spawn(origin);
 
     if eng.ent(id).is_some_and(|v| v.modelindex == 0) {
@@ -457,6 +602,9 @@ pub(crate) fn spawn(
     if let Some(p) = g.players[index].as_ref() {
         messages::score_info(eng, id.index, p);
     }
+    // `PlayerSpawn` takes the items away and starts the weapons over; no weapons exist yet, so
+    // the ammo HUD is told there is none (`RemoveAllItems`).
+    messages::cur_weapon_none(eng, slot);
     true
 }
 
@@ -487,6 +635,14 @@ pub(crate) fn run_usercmd(
     slot: u8,
     cmd: &GoldSrcUserCmd,
 ) {
+    if g.players
+        .get(usize::from(slot))
+        .is_none_or(Option::is_none)
+    {
+        return;
+    }
+    // `PlayerPreThink`: the way into the game advances with the player's commands.
+    teams::pre_think(g, eng, slot);
     let Some(p) = g
         .players
         .get_mut(usize::from(slot))
@@ -494,7 +650,7 @@ pub(crate) fn run_usercmd(
     else {
         return;
     };
-    if cmd.msec == 0 || !p.team.plays() {
+    if cmd.msec == 0 || !p.in_play() {
         return;
     }
     let alive = p.alive;
@@ -724,6 +880,15 @@ pub(crate) fn take_damage(
     // `CBaseMonster::TakeDamage` gets the damage as an integer: a player with half a point of
     // health would look dead to the client.
     p.health -= damage.trunc();
+    p.damage_bits |= bits;
+    // What the `Damage` message reports (`CBaseMonster::TakeDamage`, ReGameDLL
+    // `basemonster.cpp:430-441`, as reviewed): for a player, the inflictor when there is one
+    // (the old one stays otherwise) and the health lost. Nothing sets `dmg_save`, so the
+    // message's armor byte is always 0.
+    if inflictor.is_some() {
+        p.dmg_inflictor = inflictor;
+    }
+    p.dmg_take += damage.trunc();
     let health = p.health;
     let id = eng.client_edict(slot);
     if let Some(v) = eng.ent_mut(id) {
@@ -737,7 +902,7 @@ pub(crate) fn take_damage(
 }
 
 /// `CBasePlayer::Kill`: the player kills itself. `false` when it cannot (it has not joined).
-fn kill(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) -> bool {
+pub(crate) fn kill(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) -> bool {
     let id = eng.client_edict(slot);
     let Some(p) = g
         .players
@@ -746,7 +911,8 @@ fn kill(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) -> bool {
     else {
         return false;
     };
-    if !p.team.plays() {
+    // Only a player in the game, and alive (an observer is not killed).
+    if !p.in_play() || !p.alive {
         return false;
     }
     p.last_hit_group = HITGROUP_GENERIC;
@@ -845,6 +1011,8 @@ fn killed(
     if let Some(victim) = g.players[index].as_mut() {
         victim.deaths += 1;
         victim.not_killed = false;
+        // `StartObserver` (player.cpp) hides the weapons and the health.
+        victim.hide_hud = HIDEHUD_WEAPONS | HIDEHUD_HEALTH;
     }
     if let Some(k) = killer {
         let teammate = g.players[k].as_ref().map(|p| p.team) == Some(victim_team);
@@ -968,8 +1136,8 @@ fn start_death_cam(p: &mut Player) {
     p.death_cam = true;
 }
 
-/// `UpdateClientData` (ReGameDLL `client.cpp`, `CBasePlayer::UpdateClientData`): the player's
-/// state for its own client, and the health message when the health changed.
+/// `UpdateClientData` (ReGameDLL `player.cpp`, `CBasePlayer::UpdateClientData`): the player's
+/// state for its own client, and the HUD messages for what changed ([`messages::update_client_data`]).
 pub(crate) fn client_data(
     g: &mut GameState,
     eng: &mut EngineApi<'_>,
@@ -995,37 +1163,43 @@ pub(crate) fn client_data(
         iuser3: v.iuser3,
         ..Default::default()
     };
-    let health = v.health;
     let mut data = data;
     if let Some(p) = g.players.get(usize::from(slot)).and_then(Option::as_ref) {
         data.weapons = p.weapons;
     }
-    if let Some(p) = g
-        .players
-        .get_mut(usize::from(slot))
-        .and_then(Option::as_mut)
-        && health as i32 != p.client_health
-    {
-        let mut shown = (health as i32).clamp(0, 255) as u8;
-        if health > 0.0 && health <= 1.0 {
-            shown = 1;
-        }
-        p.client_health = health as i32;
-        messages::health(eng, slot, shown);
-    }
+    messages::update_client_data(g, eng, slot);
     data
 }
 
-/// What a player's `client_command` does: `kill`.
+/// What a player's `client_command` does: `kill`, and the team and menu commands (`ClientCommand_`
+/// of ReGameDLL `client.cpp`). Nothing happens for a slot with no player or an unknown command.
 pub(crate) fn client_command(
     g: &mut GameState,
     eng: &mut EngineApi<'_>,
     slot: u8,
     argv: &[String],
 ) {
-    // Console commands are not case sensitive.
-    if argv.first().is_some_and(|c| c.eq_ignore_ascii_case("kill")) {
+    let Some(command) = argv.first() else {
+        return;
+    };
+    if g.players
+        .get(usize::from(slot))
+        .is_none_or(Option::is_none)
+    {
+        return;
+    }
+    // `kill` is the engine's command, which the engine matches without regard to case.
+    if command.eq_ignore_ascii_case("kill") {
         client_kill(g, eng, slot);
+        return;
+    }
+    // The game compares the rest exactly (`FStrEq`).
+    match command.as_str() {
+        "menuselect" => menus::menuselect(g, eng, slot, argv),
+        "chooseteam" => teams::choose_team(g, eng, slot),
+        "jointeam" => teams::join_team(g, eng, slot, argv),
+        "joinclass" => teams::join_class(g, eng, slot, argv),
+        _ => {}
     }
 }
 

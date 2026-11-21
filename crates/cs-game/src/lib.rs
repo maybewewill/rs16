@@ -4,11 +4,14 @@
 //!
 //! This is the foundation: the entity registry ([`entity`]), the world and the static entities
 //! of a map ([`world`]) and [`CsGame`], which dispatches the engine's calls to the entities. The
-//! players are in [`player`]: their lifecycle, damage, death and movement.
+//! players are in [`player`]: their lifecycle, damage, death and movement; [`teams`] and [`menus`]
+//! take them from the team menu into the game.
 
 pub mod entity;
+pub mod menus;
 mod messages;
 pub mod player;
+pub mod teams;
 pub mod world;
 
 use cs_engine::{EdictId, EngineApi, GameDll};
@@ -34,6 +37,13 @@ pub struct GameState {
     pub move_params: MoveParams,
     /// The players, by slot, from `client_put_in_server` to `client_disconnect`.
     pub players: [Option<Player>; MAX_PLAYERS],
+    /// The message of the day, the bytes of `motd.txt` (`motdfile`): empty for none. See
+    /// [`CsGame::load_motd`].
+    pub motd: Vec<u8>,
+    /// `m_iNumTerroristWins`: the rounds the terrorists have won, for `TeamScore`.
+    pub num_terrorist_wins: i32,
+    /// `m_iNumCTWins`: the rounds the counter-terrorists have won, for `TeamScore`.
+    pub num_ct_wins: i32,
     /// State of the game's own random numbers (`RANDOM_LONG`).
     rng: u32,
     /// Every call the dispatch delivered to a `test_dispatch` entity. For tests only (feature
@@ -51,6 +61,9 @@ impl GameState {
             last_t_spawn: None,
             move_params: MoveParams::default(),
             players: std::array::from_fn(|_| None),
+            motd: Vec::new(),
+            num_terrorist_wins: 0,
+            num_ct_wins: 0,
             rng: 0x2545_f491,
             #[cfg(feature = "test-hooks")]
             dispatch_log: Vec::new(),
@@ -95,6 +108,21 @@ impl CsGame {
         }
     }
 
+    /// Reads the message of the day, `motd.txt` of the game directories (`LOAD_FILE_FOR_ME` of
+    /// the `motdfile` cvar, which is not read: the name is fixed at its default), through
+    /// `vfs`. A missing file means no
+    /// message of the day, as in `SendMOTDToClient`, which then sends the server name alone.
+    pub fn load_motd(&mut self, vfs: &cs_vfs::Vfs) {
+        self.state.motd = match vfs.read_bytes("motd.txt") {
+            Ok(bytes) => bytes,
+            Err(cs_vfs::VfsError::NotFound(_)) => Vec::new(),
+            Err(err) => {
+                tracing::warn!(%err, "motd.txt could not be read");
+                Vec::new()
+            }
+        };
+    }
+
     pub fn state(&self) -> &GameState {
         &self.state
     }
@@ -115,6 +143,14 @@ impl CsGame {
         team: player::Team,
         class: u8,
     ) -> bool {
+        if let Some(p) = self
+            .state
+            .players
+            .get_mut(usize::from(slot))
+            .and_then(Option::as_mut)
+        {
+            teams::mark_joined(p);
+        }
         player::spawn(&mut self.state, eng, slot, team, class)
     }
 
@@ -167,7 +203,7 @@ impl CsGame {
 
 impl GameDll for CsGame {
     fn usermsgs(&self) -> UserMsgRegistry {
-        UserMsgRegistry::cs16_default()
+        messages::link_user_messages()
     }
 
     /// Every entity of the map has spawned: finds the ladders.
@@ -218,7 +254,9 @@ impl GameDll for CsGame {
         player::client_command(&mut self.state, eng, slot, argv);
     }
 
-    fn client_userinfo_changed(&mut self, _eng: &mut EngineApi<'_>, _slot: u8) {}
+    fn client_userinfo_changed(&mut self, eng: &mut EngineApi<'_>, slot: u8) {
+        player::userinfo_changed(&mut self.state, eng, slot);
+    }
 
     fn run_usercmd(
         &mut self,
