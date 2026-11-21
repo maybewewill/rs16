@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 use cs_cvar::CVarRegistry;
 use cs_engine::{
+    consts,
     EdictId, EngineApi, GameDll, MsgDest, PrecacheError, Server, ServerConfig, ServerMap,
 };
 use cs_probe::{ProbeClient, ProbeConfig};
@@ -15,6 +16,7 @@ use cs_proto48::messages::{svc, write_svc_print, write_svc_updateuserinfo};
 use cs_proto48::netchan::MAX_MSGLEN;
 use cs_proto48::usermsg::UserMsgRegistry;
 use cs_transport::{LoopbackEndpoint, LoopbackHub, PacketTransport, PeerAddr, TransportError};
+use cs_engine::consts::FL_KILLME;
 use glam::Vec3;
 
 /// Seconds of one harness frame.
@@ -237,6 +239,14 @@ pub struct TestGame {
     pub think_reschedules: bool,
     /// When set, every `think` removes the entity itself.
     pub think_removes_self: bool,
+    /// When set, every `think` precaches this model and records the result.
+    pub think_precaches: Option<String>,
+    /// Result of every precache a `think` made, in call order.
+    pub think_precache_results: Vec<Result<u16, PrecacheError>>,
+    /// When set, every `think` sets `FL_KILLME` on the entity.
+    pub think_kills_self: bool,
+    /// When set, every `think` sets the entity's `skin` to this value.
+    pub think_sets_skin: Option<i16>,
     /// When set, every `think` removes the live entity with this index.
     pub think_removes_index: Option<u16>,
     /// `nextthink` of the n-th extra entity (0-based) where it overrides `extra_nextthink`.
@@ -248,6 +258,14 @@ pub struct TestGame {
     pub children: Vec<u16>,
     /// `(entity index, eng.time())` of every `think` call, in call order.
     pub think_log: Vec<(u16, f64)>,
+    /// `origin.x` of player slot 0 at every `think` call, in call order.
+    pub think_player_x: Vec<f32>,
+    /// `eng.time()` of every `start_frame` call.
+    pub start_frame_times: Vec<f64>,
+    /// `eng.time()` of every `run_usercmd` call.
+    pub usercmd_times: Vec<f64>,
+    /// `eng.time()` of every `server_activate` call.
+    pub activate_times: Vec<f64>,
 
     pub server_activate_calls: usize,
     pub server_deactivate_calls: usize,
@@ -276,6 +294,28 @@ pub struct TestGame {
     pub message_flood: bool,
     /// Calls queued by the test, run at the start of the next frame.
     pub actions: Actions,
+
+    /// `(toucher index, other index)` of every `touch` call, in call order.
+    pub touch_log: Vec<(u16, u16)>,
+    /// When set, every `touch` removes both entities.
+    pub touch_removes_both: bool,
+    /// `update_client_data_calls` at the time of every `touch` call.
+    pub touch_update_marks: Vec<usize>,
+    /// When set, every `touch` gives `other` this `skin`.
+    pub touch_sets_other_skin: Option<i16>,
+    /// When set (with at least two extras), `server_activate` makes extra 1 a `FOLLOW` entity
+    /// of extra 2, which stands inside a new trigger: the follower's first physics step
+    /// touches it.
+    pub follow_into_trigger: bool,
+    /// When set, every `touch` marks the toucher `FL_KILLME`.
+    pub touch_kills_toucher: bool,
+    /// When set, every `touch` makes the toucher `SOLID_NOT`.
+    pub touch_unsolids_toucher: bool,
+    /// When set, every `touch` links `other` again, asking for its touches.
+    pub touch_relinks_other: bool,
+    /// When set, a `touch` by an `other` of class `mover` links every entity of this class,
+    /// asking for its touches.
+    pub touch_links_class: Option<String>,
 }
 
 impl TestGame {
@@ -292,6 +332,7 @@ impl GameDll for TestGame {
 
     fn server_activate(&mut self, eng: &mut EngineApi<'_>) {
         self.server_activate_calls += 1;
+        self.activate_times.push(eng.time());
         self.call_order.push("activate".to_string());
         self.active_at_activate = (0..32).filter(|&s| eng.is_client_active(s)).collect();
         // Lands at model index 2 on a stub map.
@@ -340,6 +381,23 @@ impl GameDll for TestGame {
                 vars.solid = 1 + (n % 4) as u8;
                 vars.movetype = 1 + (n % 12) as u8;
             }
+        }
+        if self.follow_into_trigger {
+            let mut extras = Vec::new();
+            while let Some(id) = eng.find_by_classname(extras.last().copied(), "test_extra") {
+                extras.push(id);
+            }
+            let (follower, parent) = (extras[0], extras[1]);
+            let trigger = eng.create_entity("test_trigger").expect("free edict");
+            eng.ent_mut(trigger).unwrap().solid = consts::SOLID_TRIGGER;
+            eng.set_size(trigger, Vec3::splat(-64.0), Vec3::splat(64.0));
+            eng.set_origin(trigger, Vec3::new(0.0, 0.0, 500.0));
+            eng.set_origin(parent, Vec3::new(0.0, 0.0, 500.0));
+            let v = eng.ent_mut(follower).unwrap();
+            v.solid = consts::SOLID_BBOX;
+            v.movetype = consts::MOVETYPE_FOLLOW;
+            v.aiment = Some(parent);
+            eng.set_size(follower, Vec3::splat(-8.0), Vec3::splat(8.0));
         }
     }
 
@@ -484,6 +542,7 @@ impl GameDll for TestGame {
         random_seed: u32,
     ) {
         self.run_usercmd_calls += 1;
+        self.usercmd_times.push(eng.time());
         self.random_seeds.push(random_seed);
         self.usercmd_msecs.push(cmd.msec);
         if self.flood_per_usercmd > 0 {
@@ -502,6 +561,7 @@ impl GameDll for TestGame {
 
     fn start_frame(&mut self, eng: &mut EngineApi<'_>, _frametime: f32) {
         self.start_frame_calls += 1;
+        self.start_frame_times.push(eng.time());
         for action in std::mem::take(&mut self.actions.0) {
             action(eng);
         }
@@ -517,6 +577,9 @@ impl GameDll for TestGame {
     fn think(&mut self, eng: &mut EngineApi<'_>, id: EdictId) {
         let now = eng.time();
         self.think_log.push((id.index, now));
+        let player = eng.client_edict(0);
+        self.think_player_x
+            .push(eng.ent(player).map_or(f32::NAN, |v| v.origin.x));
         if self.think_reschedules
             && let Some(vars) = eng.ent_mut(id)
         {
@@ -536,8 +599,49 @@ impl GameDll for TestGame {
             }
             self.children.push(child.index);
         }
+        if let Some(vars) = eng.ent_mut(id) {
+            if self.think_kills_self {
+                vars.flags |= FL_KILLME;
+            }
+            if let Some(skin) = self.think_sets_skin {
+                vars.skin = skin;
+            }
+        }
         if self.think_removes_self {
             eng.remove_entity(id);
+        }
+        if let Some(model) = &self.think_precaches {
+            self.think_precache_results.push(eng.precache_model(model));
+        }
+    }
+
+    fn touch(&mut self, eng: &mut EngineApi<'_>, toucher: EdictId, other: EdictId) {
+        self.touch_log.push((toucher.index, other.index));
+        self.touch_update_marks.push(self.update_client_data_calls);
+        if let Some(skin) = self.touch_sets_other_skin {
+            eng.ent_mut(other).unwrap().skin = skin;
+        }
+        if self.touch_removes_both {
+            eng.remove_entity(toucher);
+            eng.remove_entity(other);
+        }
+        if self.touch_kills_toucher {
+            eng.ent_mut(toucher).unwrap().flags |= consts::FL_KILLME;
+        }
+        if self.touch_unsolids_toucher {
+            eng.ent_mut(toucher).unwrap().solid = consts::SOLID_NOT;
+        }
+        if self.touch_relinks_other {
+            eng.link_entity(other, true);
+        }
+        if let Some(class) = &self.touch_links_class
+            && eng.ent(other).is_some_and(|v| v.classname == "mover")
+        {
+            let mut linked = None;
+            while let Some(id) = eng.find_by_classname(linked, class) {
+                eng.link_entity(id, true);
+                linked = Some(id);
+            }
         }
     }
 
@@ -573,6 +677,21 @@ impl GameDll for TestGame {
         self.add_to_full_pack_pairs.insert((viewer, ent));
         true
     }
+}
+
+/// Sets the `nextthink` of the `test_extra` entities at the start of the next frame, after the
+/// settle passes of activation (which run thinks due before about `sv_time + 0.1`): the n-th
+/// gets `overrides[n]` where there is one, `default` otherwise.
+pub fn schedule_extra_thinks(h: &mut Harness, default: f64, overrides: Vec<f64>) {
+    h.server.game_mut().act(move |eng| {
+        let mut after = None;
+        let mut n = 0;
+        while let Some(id) = eng.find_by_classname(after, "test_extra") {
+            eng.ent_mut(id).expect("live").nextthink = overrides.get(n).copied().unwrap_or(default);
+            after = Some(id);
+            n += 1;
+        }
+    });
 }
 
 /// Reason of the kick `client_command("kickme")` issues.

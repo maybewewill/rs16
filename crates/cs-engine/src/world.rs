@@ -1,7 +1,7 @@
 //! Entities in the world: the area tree, absolute bounds and the leaves an entity touches.
 //!
 //! Ported from ReHLDS `rehlds/engine/world.cpp` (read 2026-11-21): `SV_ClearWorld`,
-//! `SV_CreateAreaNode`, `SV_UnlinkEdict`, `SV_LinkEdict`, `SV_TouchLinks` (the box part only)
+//! `SV_CreateAreaNode`, `SV_UnlinkEdict`, `SV_LinkEdict`, `SV_TouchLinks` (box test; the hull test of brush triggers is in `touch.rs`)
 //! and `SV_FindTouchedLeafs`. Links are kept by edict index, not by pointer: every area node
 //! holds a list of trigger entities and a list of solid ones.
 //!
@@ -11,17 +11,21 @@
 //!   through `pfnSetAbsBox`. That function widens every box by 1 and, for a rotated `SOLID_BSP`
 //!   entity, uses the cube of its largest coordinate; it has no `FL_ITEM` case (that is Quake's
 //!   `SV_LinkEdict`), so none is made here.
-//! - Brush triggers are touched by their box here; the exact hull test is not made yet.
-//! - Touches are queued, not dispatched (see [`WorldLinks::take_pending_touches`]).
+//! - Touches are queued here and dispatched by the server after the current game call
+//!   returns (`touch.rs`), not synchronously inside `SV_LinkEdict`. `SV_TouchLinks` (box test,
+//!   then the exact hull test for brush triggers) runs at link time, as in HLDS.
 //! - `BOX_ON_PLANE_SIDE` is written from memory of the Quake macro (not in the ReHLDS tree).
 //! - `ent->groupinfo` is not modelled.
 
 use cs_assets::bsp::{BspMap, Plane};
+use std::collections::VecDeque;
+
 use glam::Vec3;
 
 use crate::collision::{CONTENTS_SOLID, MAX_WORLD_COORD};
 use crate::edict::{EdictId, EdictPool, EntVars};
 use crate::game::EngineApi;
+use crate::touch::MAX_TOUCHES_PER_FRAME;
 
 /// Constants of `rehlds/common/const.h` (read 2026-11-21) that entity code uses.
 pub mod consts {
@@ -84,9 +88,6 @@ pub const AREA_DEPTH: usize = 4;
 /// Leaves an entity keeps (`MAX_ENT_LEAFS` in `rehlds/public/rehlds/edict.h`, read 2026-11-21).
 /// An entity touching more leaves keeps the top node of its box instead.
 pub const MAX_ENT_LEAFS: usize = 48;
-
-/// Pending touches kept; more are dropped (private cap, HLDS has none).
-const MAX_PENDING_TOUCHES: usize = 4096;
 
 /// What a linked entity touches in the BSP, for the visibility test: `num_leafs`,
 /// `leafnums` and `headnode` of the HLDS edict. A leaf number `n` stands for leaf `n + 1` of
@@ -284,13 +285,48 @@ struct Link {
     area: Option<(usize, bool)>,
 }
 
+/// `ED_Free` for the engine: takes `id` out of the area tree and frees its slot at server time
+/// `now`. A stale id, the world and the player slots are left alone.
+pub(crate) fn free_entity(edicts: &mut EdictPool, world: &mut WorldLinks, id: EdictId, now: f64) {
+    if id.index > u16::from(edicts.max_clients()) && edicts.get(id).is_some() {
+        world.forget(id.index);
+    }
+    edicts.free(id, now);
+}
+
+/// Where a queued touch came from; decides what is re-checked when it is dispatched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TouchKind {
+    /// `SV_TouchLinks`: `toucher` is a trigger, which must still be `SOLID_TRIGGER`.
+    Trigger,
+    /// `SV_Impact`.
+    Impact,
+}
+
+/// A touch waiting for dispatch.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PendingTouch {
+    pub(crate) toucher: EdictId,
+    pub(crate) other: EdictId,
+    pub(crate) kind: TouchKind,
+}
+
 /// The area tree and what each linked entity touches, plus the touches found by linking.
 pub(crate) struct WorldLinks {
     nodes: Vec<AreaNode>,
     /// By edict index.
     links: Vec<Option<Link>>,
-    pending_touches: Vec<(EdictId, EdictId)>,
-    touches_dropped: bool,
+    /// `(toucher, other)` pairs waiting for the server to dispatch them, oldest first.
+    pending_touches: VecDeque<PendingTouch>,
+    /// Touches queued since the frame began (dispatched or not); bounded by
+    /// [`MAX_TOUCHES_PER_FRAME`].
+    frame_touches: usize,
+    /// Touches refused this frame because the bound was reached.
+    touches_dropped: usize,
+    /// The server is inside its touch dispatch loop (`touch.rs`).
+    pub(crate) dispatching: bool,
+    /// The game's `force_retouch` global (see `EngineApi::set_force_retouch`).
+    pub(crate) force_retouch: f32,
 }
 
 impl WorldLinks {
@@ -299,8 +335,11 @@ impl WorldLinks {
         let mut world = Self {
             nodes: Vec::with_capacity((1 << (AREA_DEPTH + 1)) - 1),
             links: Vec::new(),
-            pending_touches: Vec::new(),
-            touches_dropped: false,
+            pending_touches: VecDeque::new(),
+            frame_touches: 0,
+            touches_dropped: 0,
+            dispatching: false,
+            force_retouch: 0.0,
         };
         world.create_node(0, bounds.0, bounds.1);
         world
@@ -479,32 +518,49 @@ impl WorldLinks {
             .map(|l| &l.leaves)
     }
 
-    /// Takes the touches queued by `link_entity(_, true)`: `(trigger, other)` pairs in the
-    /// order they were found.
-    #[allow(dead_code)] // The dispatch of touches comes with the physics.
-    pub(crate) fn take_pending_touches(&mut self) -> Vec<(EdictId, EdictId)> {
-        self.touches_dropped = false;
-        std::mem::take(&mut self.pending_touches)
+    /// Takes the oldest queued touch.
+    pub(crate) fn pop_touch(&mut self) -> Option<PendingTouch> {
+        self.pending_touches.pop_front()
     }
 
-    /// The touches queued and not yet taken.
-    #[allow(dead_code)] // Read by tests; the physics takes them with `take_pending_touches`.
-    pub(crate) fn pending_touches(&self) -> &[(EdictId, EdictId)] {
-        &self.pending_touches
+    /// How many touches are queued and not yet taken.
+    pub(crate) fn pending_touch_count(&self) -> usize {
+        self.pending_touches.len()
     }
 
-    fn queue_touch(&mut self, trigger: EdictId, other: EdictId) {
-        if self.pending_touches.len() >= MAX_PENDING_TOUCHES {
-            if !self.touches_dropped {
-                self.touches_dropped = true;
-                tracing::warn!(
-                    cap = MAX_PENDING_TOUCHES,
-                    "pending touches over the cap; the rest are dropped"
-                );
-            }
+    /// The touches queued and not yet taken, as `(toucher, other)`.
+    #[cfg(test)]
+    pub(crate) fn pending_touches(&self) -> Vec<(EdictId, EdictId)> {
+        self.pending_touches
+            .iter()
+            .map(|t| (t.toucher, t.other))
+            .collect()
+    }
+
+    /// Queues `touches` together, or none of them when fewer than `touches.len()` are left of
+    /// this frame's [`MAX_TOUCHES_PER_FRAME`]; the refused ones are counted.
+    pub(crate) fn queue_touches(&mut self, touches: &[PendingTouch]) {
+        if self.frame_touches + touches.len() > MAX_TOUCHES_PER_FRAME {
+            self.touches_dropped += touches.len();
             return;
         }
-        self.pending_touches.push((trigger, other));
+        self.frame_touches += touches.len();
+        self.pending_touches.extend(touches.iter().copied());
+    }
+
+    /// [`queue_touches`](Self::queue_touches) for one trigger touch.
+    pub(crate) fn queue_touch(&mut self, trigger: EdictId, other: EdictId) {
+        self.queue_touches(&[PendingTouch {
+            toucher: trigger,
+            other,
+            kind: TouchKind::Trigger,
+        }]);
+    }
+
+    /// Starts a new frame's touch budget; returns the touches refused during the last one.
+    pub(crate) fn reset_touch_budget(&mut self) -> usize {
+        self.frame_touches = 0;
+        std::mem::take(&mut self.touches_dropped)
     }
 }
 
@@ -573,8 +629,9 @@ impl EngineApi<'_> {
     /// `SV_LinkEdict`: recomputes the absolute box of entity `id`, the leaves it touches and
     /// its place in the area tree. An entity that is `SOLID_NOT` (with `skin >= -1`) is not
     /// put in the tree; a `SOLID_BSP` entity without a model is not either. With
-    /// `touch_triggers` the `SOLID_TRIGGER` entities whose box meets the entity's are queued
-    /// as pending touches (nothing dispatches them yet). The world, a stale id and an entity
+    /// `touch_triggers` the `SOLID_TRIGGER` entities whose box meets the entity's (and, for a
+    /// brush trigger, whose hull holds its origin) are queued as touches, which the server
+    /// dispatches after the current game call (see `touch.rs`). The world, a stale id and an entity
     /// whose box is not finite are left out of the tree; such an entity gets a zero box.
     pub fn link_entity(&mut self, id: EdictId, touch_triggers: bool) {
         let Some(v) = self.edicts.get(id).map(|e| &e.vars) else {
@@ -585,6 +642,7 @@ impl EngineApi<'_> {
         let has_model = v.modelindex != 0;
         let no_model = !has_model && v.model.is_empty();
         let killed = v.flags & FL_KILLME != 0;
+        let (ent_origin, ent_mins, ent_maxs) = (v.origin, v.mins, v.maxs);
 
         // Whatever the entity was linked as is gone.
         self.world.unlink(id.index);
@@ -621,7 +679,11 @@ impl EngineApi<'_> {
                 let Some(t) = self.edicts.get(touch).map(|e| &e.vars) else {
                     continue;
                 };
-                if touch.index != id.index && t.flags & FL_KILLME == 0 && t.solid == SOLID_TRIGGER {
+                if touch.index != id.index
+                    && t.flags & FL_KILLME == 0
+                    && t.solid == SOLID_TRIGGER
+                    && self.brush_trigger_holds(t, ent_origin, ent_mins, ent_maxs)
+                {
                     self.world.queue_touch(touch, id);
                 }
             }
@@ -679,7 +741,7 @@ impl EngineApi<'_> {
     /// The touches `link_entity(_, true)` found and nothing has taken yet, as
     /// `(trigger, other)`.
     #[cfg(test)]
-    pub(crate) fn pending_touches(&self) -> &[(EdictId, EdictId)] {
+    pub(crate) fn pending_touches(&self) -> Vec<(EdictId, EdictId)> {
         self.world.pending_touches()
     }
 }
@@ -959,7 +1021,7 @@ mod tests {
     }
 
     #[test]
-    fn touch_queue_is_capped() {
+    fn touch_queue_is_capped_per_frame() {
         let mut f = Fixture::on(ServerMap::stub("cap"));
         let mut eng = f.api();
         let trigger = eng.create_entity("trigger").unwrap();
@@ -968,13 +1030,14 @@ mod tests {
         let ball = eng.create_entity("ball").unwrap();
         eng.ent_mut(ball).unwrap().solid = SOLID_BBOX;
         eng.set_size(ball, Vec3::splat(-1.0), Vec3::splat(1.0));
-        for _ in 0..MAX_PENDING_TOUCHES + 10 {
+        for _ in 0..MAX_TOUCHES_PER_FRAME + 10 {
             eng.link_entity(ball, true);
         }
-        assert_eq!(eng.pending_touches().len(), MAX_PENDING_TOUCHES);
-        assert!(f.world.touches_dropped);
-        assert_eq!(f.world.take_pending_touches().len(), MAX_PENDING_TOUCHES);
-        assert!(!f.world.touches_dropped);
+        assert_eq!(eng.pending_touches().len(), MAX_TOUCHES_PER_FRAME);
+        assert_eq!(f.world.reset_touch_budget(), 10);
+        // The budget is back; the queue itself is not touched by the reset.
+        assert_eq!(f.world.pending_touches().len(), MAX_TOUCHES_PER_FRAME);
+        assert_eq!(f.world.reset_touch_budget(), 0);
     }
 
     #[test]
