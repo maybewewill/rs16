@@ -11,9 +11,10 @@
 //! [`spawn`]. The movement is `cs_sim::pm`, the port of `pm_shared`, run by [`crate::pmove`] in the
 //! order of `SV_RunCmd` (`PlayerPreThink`, `PM_Move`, `PlayerPostThink`).
 //!
-//! A player that joins stands at the counter-terrorists' spawn point as in `ClientPutInServer`
-//! (without the telefrag the vanilla join path would do); the `trigger_camera` intro path (the
-//! player looks through the map's camera until it picks a team) is not ported.
+//! A player that joins looks through the map's first `trigger_camera` at its target until it picks
+//! a team ([`crate::intro`]: the next camera every six seconds); a map with no camera that has a
+//! target puts it at the counter-terrorists' spawn point as in `ClientPutInServer` (without the
+//! telefrag the vanilla join path would do).
 //!
 //! The dead leave a corpse: `PlayerDeathThink` sends `ClCorpse` once the player has been dead
 //! for `DEATH_ANIMATION_TIME`, then calls `StartDeathCam` ([`observer::start_death_cam`]): the
@@ -59,6 +60,7 @@ use glam::Vec3;
 use crate::GameState;
 use crate::bullets;
 use crate::menus::{self, Menu};
+use crate::intro;
 use crate::weapons::core as weapon_core;
 use crate::weapons::{MAX_AMMO_SLOTS, MAX_ITEM_TYPES, WeaponId, WeaponSlotItem};
 use crate::messages;
@@ -358,6 +360,11 @@ pub struct Player {
     next_death_think: f64,
     /// `m_iJoiningState`: where the player is on its way into the game ([`crate::teams`]).
     pub joining: JoinState,
+    /// `m_pIntroCamera`: the `trigger_camera` whose view the joining player has
+    /// ([`crate::intro`]); `None` once it picked a team, or when the map has none to look through.
+    pub intro_camera: Option<EdictId>,
+    /// `m_fIntroCamTime`: server time of the next camera (0 until a camera sets it).
+    pub intro_cam_time: f64,
     /// `m_iMenu`: the menu the player is looking at.
     pub menu: Menu,
     /// `m_bTeamChanged`: the player has picked a team since the round began (the round restart
@@ -473,6 +480,8 @@ impl Player {
             dead_time: 0.0,
             next_death_think: 0.0,
             joining: JoinState::ShowLText,
+            intro_camera: None,
+            intro_cam_time: 0.0,
             menu: Menu::Off,
             team_changed: false,
             num_spawns: 0,
@@ -574,13 +583,59 @@ pub(crate) fn player_slot(g: &GameState, eng: &EngineApi<'_>, id: EdictId) -> Op
     slot_of(eng, id).filter(|&s| g.players[s].is_some())
 }
 
+/// The `pPlayer->Spawn()` that `ClientPutInServer` runs for a player that has only connected
+/// (`m_bJustConnected`, `m_bNotKilled` true; ReGameDLL `player.cpp` `Spawn`, read 2026-11-22),
+/// what survives of it once `ClientPutInServer` has overwritten the player's state:
+/// - `GetPlayerSpawnSpot` for a player on no team (`EntSelectSpawnPoint`: the first
+///   `info_player_deathmatch`, which becomes `g_pLastCTSpawn`), which puts the player there;
+/// - `m_fInitHUD` (a new [`Player`] has it set) and the `m_iHideHUD` clears (nothing to clear);
+/// - the messages, in the order of `Spawn`: `SVC_ROOMTYPE`, `NVGToggle 0`, then (after
+///   `PlayerSpawn`, which returns at once for `m_bJustConnected`: no suit bit, no equipment, no
+///   model) `SetProgressBarTime(0)` (`BarTime 0`), `SetScoreboardAttributes`, `TeamInfo` and
+///   `ScoreInfo` to everyone (team `UNASSIGNED`), `UTIL_ScreenFade(0.001)` and `SyncRoundTimer`.
+///   (No `Flashlight` message: `Spawn` only sets `m_iFlashBattery = 99`.) `UpdateLocation` sends nothing (no bots, the player is `DEAD_NO` only
+///   for the length of `Spawn`).
+fn spawn_on_connect(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
+    crate::world::get_player_spawn_spot(g, eng, slot);
+    send_room_type(eng, slot);
+    crate::hud_misc::on_spawn(g, eng, slot);
+    eng.send_usermsg(MsgDest::One(slot), &CsUserMsg::BarTime(0));
+    messages::set_scoreboard_attributes_alive(g, eng, usize::from(slot));
+    let id = eng.client_edict(slot);
+    if let Some(p) = g.players[usize::from(slot)].as_ref() {
+        eng.send_usermsg(
+            MsgDest::All,
+            &CsUserMsg::TeamInfo {
+                player_id: id.index as u8,
+                team_name: teams::team_name(p.team).to_string(),
+            },
+        );
+        messages::score_info(eng, id.index, p);
+    }
+    observer::screen_fade(eng, slot, 0.001, 0.0, 0, observer::FFADE_IN);
+    messages::sync_round_timer(g, eng, slot);
+}
+
+/// `SVC_ROOMTYPE` with the `room_type` cvar (`Spawn`).
+fn send_room_type(eng: &mut EngineApi<'_>, slot: u8) {
+    let room_type = eng.cvar_f32("room_type") as i32 as i16 as u16;
+    let [lo, hi] = room_type.to_le_bytes();
+    eng.send(MsgDest::One(slot), &[svc::ROOMTYPE, lo, hi]);
+}
+
 /// `ClientPutInServer` of a multiplayer game (ReGameDLL `client.cpp`, read 2026-11-22): the
 /// player enters with no team, invisible, not solid and taking no damage, until it is spawned.
-/// It stands at the counter-terrorists' spawn point (the `GetPlayerSpawnSpot` of the original's
-/// no-camera path; the `trigger_camera` intro path is not ported) with `v_angle` zero and the
-/// spot's angles, and keeps the view offset `VEC_VIEW`. The original keeps the player as a
-/// `MOVETYPE_NOCLIP` spectator with `models/player.mdl` while it looks at the menus; with no
-/// menus yet, this is `MOVETYPE_NONE` and no model.
+/// With a `trigger_camera` that has a target it stands at the camera, looking at the target, with
+/// no view offset ([`intro::join_view`]); else it stands at the counter-terrorists' spawn point
+/// (the `GetPlayerSpawnSpot` of the original's no-camera path) with `v_angle` zero and the
+/// spot's angles, and keeps the view offset `VEC_VIEW`. It begins with the `Spawn()` of the
+/// original ([`spawn_on_connect`]).
+///
+/// Known gaps: the original's no-camera path ends with `pev->angles = gpGlobals->v_forward`, a
+/// stale global (the last `MakeVectors`, a direction vector used as angles), which is not
+/// reproduced; the spot's angles stand. The original keeps the player as a `MOVETYPE_NOCLIP`
+/// spectator with `models/player.mdl` while it looks at the menus; here it is `MOVETYPE_NONE`
+/// with no model.
 pub(crate) fn put_in_server(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     let index = usize::from(slot);
     if index >= MAX_PLAYERS {
@@ -592,24 +647,43 @@ pub(crate) fn put_in_server(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8
     player.chat = crate::chat::ChatState::entered(eng.client_key(slot, "name").unwrap_or(""));
     g.join_counter += 1;
     player.join_order = g.join_counter;
+    // `m_pIntroCamera = UTIL_FindEntityByClassname(nullptr, "trigger_camera")`; with a target to
+    // look at the player takes the camera's view for six seconds ([`intro`]); with no camera, or
+    // none with a target (the vanilla `else`), it stands at the CT spawn point.
+    let (camera, view) = intro::join_view(eng);
+    player.intro_camera = camera;
+    let time = eng.time();
+    let intro_view = view.is_some();
+    if intro_view {
+        player.intro_cam_time = time + intro::INTRO_CAM_INTERVAL;
+    }
     g.players[index] = Some(player);
     let id = eng.client_edict(slot);
-    let (origin, angles) = match select_join_spawn_point(g, eng, id, SpawnTeam::CounterTerrorist) {
-        Some(spot) => {
-            let v = eng.ent(spot);
-            (
-                v.map_or(Vec3::ZERO, |v| v.origin) + Vec3::new(0.0, 0.0, 1.0),
-                v.map_or(Vec3::ZERO, |v| v.angles),
-            )
+    spawn_on_connect(g, eng, slot);
+    let (origin, angles, view_ofs) = match view {
+        Some((origin, angles)) => (origin, angles, Vec3::ZERO),
+        None => {
+            let (origin, angles) =
+                match select_join_spawn_point(g, eng, id, SpawnTeam::CounterTerrorist) {
+                    Some(spot) => {
+                        let v = eng.ent(spot);
+                        (
+                            v.map_or(Vec3::ZERO, |v| v.origin) + Vec3::new(0.0, 0.0, 1.0),
+                            v.map_or(Vec3::ZERO, |v| v.angles),
+                        )
+                    }
+                    None => (Vec3::new(0.0, 0.0, 1.0), Vec3::ZERO),
+                };
+            (origin, angles, Vec3::new(0.0, 0.0, VEC_VIEW))
         }
-        None => (Vec3::new(0.0, 0.0, 1.0), Vec3::ZERO),
     };
     let Some(v) = eng.ent_mut(id) else {
         return;
     };
     v.origin = origin;
     v.angles = angles;
-    v.v_angle = Vec3::ZERO;
+    // The camera's `v_angle` is its angles; the spawn point's path leaves it zero.
+    v.v_angle = if intro_view { angles } else { Vec3::ZERO };
     v.flags = FL_CLIENT | FL_SPECTATOR;
     v.solid = SOLID_NOT;
     v.movetype = MOVETYPE_NONE;
@@ -622,7 +696,7 @@ pub(crate) fn put_in_server(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8
     v.fixangle = 1;
     v.max_speed = 1.0;
     v.fov = DEFAULT_FOV;
-    v.view_ofs = Vec3::new(0.0, 0.0, VEC_VIEW);
+    v.view_ofs = view_ofs;
     eng.set_origin(id, origin);
     // The end of `ClientPutInServer` (client.cpp:735-749, read 2026-11-22): everyone is told the
     // player connected, `%` of the name made a space (the text is a format string).
@@ -865,9 +939,7 @@ pub(crate) fn spawn(
     // `UTIL_ScreenFade(this, Vector(0, 0, 0), 0.001)` that clears a fade left from the death
     // (6132), and `SyncRoundTimer` (6133). (`UpdateLocation` is not ported.) The first client
     // data update (`m_fInitHUD`) sends the round timer again, as `UpdateClientData` does.
-    let room_type = eng.cvar_f32("room_type") as i32 as i16 as u16;
-    let [lo, hi] = room_type.to_le_bytes();
-    eng.send(MsgDest::One(slot), &[svc::ROOMTYPE, lo, hi]);
+    send_room_type(eng, slot);
     if lost_items {
         crate::buy::send_item_status(eng, slot, false);
     }
