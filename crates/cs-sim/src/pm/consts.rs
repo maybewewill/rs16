@@ -34,8 +34,9 @@ pub const WJ_HEIGHT: f32 = 8.0;
 pub const STOP_EPSILON: f64 = 0.1;
 /// `MAX_CLIMB_SPEED`.
 pub const MAX_CLIMB_SPEED: f32 = 200.0;
-/// `PLAYER_DUCKING_MULTIPLIER`.
-pub const PLAYER_DUCKING_MULTIPLIER: f32 = 0.333;
+/// `PLAYER_DUCKING_MULTIPLIER` (a `double` literal in C). `PM_Duck` first stores it in a
+/// `real_t` (`float`) local; `PM_LadderMove` multiplies a `float` by it in `double`.
+pub const PLAYER_DUCKING_MULTIPLIER: f64 = 0.333;
 /// `PM_CHECKSTUCK_MINTIME` seconds (a `double` literal in C).
 pub const PM_CHECKSTUCK_MINTIME: f64 = 0.05;
 /// `TIME_TO_DUCK` seconds.
@@ -54,8 +55,9 @@ pub const PM_PLAYER_MIN_BOUNCE_SPEED: i32 = 350;
 pub const PM_PLAYER_FALL_PUNCH_THRESHHOLD: i32 = 250;
 /// `BUNNYJUMP_MAX_SPEED_FACTOR`.
 pub const BUNNYJUMP_MAX_SPEED_FACTOR: f32 = 1.2;
-/// `HalfHumanHeight` (HL SDK).
-pub const HALF_HUMAN_HEIGHT: i32 = 32;
+/// `HalfHumanHeight`: `const float HalfHumanHeight = 36.0f;` in ReGameDLL `game_shared/bot/nav.h:145`
+/// (read 2026-11-22). The source loop `for (i = 0; i < HalfHumanHeight; i++)` runs 36 times.
+pub const HALF_HUMAN_HEIGHT: i32 = 36;
 
 // pm_defs.h
 /// `MAX_PHYSENTS`, `MAX_MOVEENTS`, `MAX_CLIP_PLANES`.
