@@ -558,6 +558,15 @@ impl<T: PacketTransport> ProbeClient<T> {
                     .cloned()
                     .unwrap_or_default();
             }
+            // The client takes the view the server forces (`svc_setangle`), as the engine's
+            // client does: the commands it sends from then on look that way.
+            SvcMessage::SetAngle(angles) => {
+                self.last_cmd.viewangles = angles;
+            }
+            // `svc_addangle` turns the view by a yaw.
+            SvcMessage::AddAngle(yaw) => {
+                self.last_cmd.viewangles.y += yaw;
+            }
             SvcMessage::UpdateUserInfo { slot, userinfo, .. } => {
                 self.userinfos.insert(slot, userinfo);
             }

@@ -54,7 +54,7 @@ use cs_engine::{EdictId, EngineApi, EntTrace, MsgDest};
 use cs_proto48::delta::{GoldSrcClientData, GoldSrcUserCmd};
 use cs_proto48::messages::svc;
 use cs_proto48::usermsg::CsUserMsg;
-use cs_sim::pm::consts::PM_VEC_VIEW;
+use cs_sim::pm::consts::{IN_ATTACK, PM_VEC_VIEW};
 use glam::Vec3;
 
 use crate::GameState;
@@ -312,6 +312,9 @@ pub struct Player {
     /// 1 to 5; 0 is not used). Each list is the linked list `m_pNext` makes in C: the head
     /// (the weapon picked up last) first.
     pub(crate) items: [Vec<WeaponSlotItem>; MAX_ITEM_TYPES],
+    /// `m_bHasPrimary`: the player carries (or carried since it last lost its items) a primary
+    /// weapon; the armoury hands out no gun to such a player.
+    pub(crate) has_primary: bool,
     /// `m_pActiveItem`, by weapon id.
     pub(crate) active_item: Option<WeaponId>,
     /// `m_pLastItem`.
@@ -420,6 +423,18 @@ pub struct Player {
     /// `m_flLastCommandTime[CMD_LISTMAPS]`: `listmaps` answers when the server time reaches
     /// this.
     pub(crate) next_listmaps: f64,
+    /// `m_blindUntilTime`: server time the flashbang's blindness counts as over, for the status
+    /// bar (`UpdateStatusBar` names no target while it lasts). `Blind` sets it, `Spawn` clears
+    /// it (`player.cpp` 5894, 8259, read 2026-11-22).
+    pub(crate) blind_until_time: f32,
+    /// `m_blindStartTime`: server time of the last flash that hit the player.
+    pub(crate) blind_start_time: f32,
+    /// `m_blindHoldTime`: seconds the screen stays white.
+    pub(crate) blind_hold_time: f32,
+    /// `m_blindFadeTime`: seconds the white takes to fade out.
+    pub(crate) blind_fade_time: f32,
+    /// `m_blindAlpha`: the opacity (0 to 255) of the white.
+    pub(crate) blind_alpha: i32,
 }
 
 impl Player {
@@ -458,6 +473,7 @@ impl Player {
             tbd_prev: 0.0,
             weapons: 0,
             items: Default::default(),
+            has_primary: false,
             active_item: None,
             last_item: None,
             client_active_item: None,
@@ -507,7 +523,32 @@ impl Player {
             next_handle_signals: 0.0,
             time_check_allowed: 0,
             next_listmaps: 0.0,
+            blind_until_time: 0.0,
+            blind_start_time: 0.0,
+            blind_hold_time: 0.0,
+            blind_fade_time: 0.0,
+            blind_alpha: 0,
         }
+    }
+
+    /// `CBasePlayer::Blind(duration, holdTime, fadeTime, alpha)` (`player.cpp` 8257, read
+    /// 2026-11-22): remembers the flash that hit the player, `now` being `gpGlobals->time`. (The
+    /// `m_RadiusFlash` hook chain of `REGAMEDLL_API` has no default but this.)
+    pub(crate) fn blind(&mut self, now: f32, duration: f32, hold_time: f32, fade_time: f32, alpha: i32) {
+        self.blind_until_time = now + duration;
+        self.blind_start_time = now;
+        self.blind_hold_time = hold_time;
+        self.blind_fade_time = fade_time;
+        self.blind_alpha = alpha;
+    }
+
+    /// The reset of `Spawn` (`player.cpp` 5894-5898): no flash is left on the player.
+    fn clear_blindness(&mut self) {
+        self.blind_until_time = 0.0;
+        self.blind_start_time = 0.0;
+        self.blind_hold_time = 0.0;
+        self.blind_fade_time = 0.0;
+        self.blind_alpha = 0;
     }
 
     /// `m_bHasNightVision`. For tests only (cargo feature `test-hooks`).
@@ -541,9 +582,16 @@ impl Player {
     /// What `CBasePlayer::Spawn` and `Precache` reset about what the client knows, so the next
     /// client data update sends it all again (`m_fInitHUD`, `m_iClientBattery`,
     /// `m_bitsHUDDamage`, `m_iClientFOV`, `m_iFOV`, `m_iClientHideHUD`, `m_iTrain`).
-    fn reset_hud_state(&mut self) {
+    fn reset_hud_state(&mut self, init_hud_global: bool) {
+        // `Precache` (player.cpp:6178, called by `Spawn` first): `if (gInitHUD) m_fInitHUD = TRUE`.
+        // `Spawn` then sets it whatever `gInitHUD` is (6030), so it matters to nobody that
+        // spawns; kept as the source has it.
+        if init_hud_global {
+            self.init_hud = true;
+        }
         self.init_hud = true;
-        self.client_health = -1;
+        // `m_iClientHealth` is not part of it: `Spawn` leaves it, so a respawn that finds the
+        // client already knows the health (a joiner's 100) does not send `Health` again.
         self.client_battery = -1;
         self.hud_damage = -1;
         self.damage_bits = 0;
@@ -597,6 +645,22 @@ pub(crate) fn player_slot(g: &GameState, eng: &EngineApi<'_>, id: EdictId) -> Op
 ///   for the length of `Spawn`).
 fn spawn_on_connect(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     crate::world::get_player_spawn_spot(g, eng, slot);
+    // `Spawn` (player.cpp:5849, read 2026-11-22): `SET_PHYSICS_KEY_VALUE(edict(), "slj", "0")` and
+    // `"hl", "1"`: the client's physics info, which goes to it with its client data.
+    set_physics_keys(eng, slot);
+    // `Spawn` (player.cpp:6036-6058, read 2026-11-22): `ClientPutInServer` sets `m_bNotKilled`
+    // before it, so the player keeps what it has and `m_rgAmmoLast[i] = -1` makes the first
+    // `SendAmmoUpdate` tell the client every ammo count, zeros included (32 `AmmoX`).
+    let init_global = g.init_hud_global;
+    if let Some(p) = g.players[usize::from(slot)].as_mut() {
+        p.ammo_last = [-1; crate::weapons::MAX_AMMO_SLOTS];
+        // `Precache` and `Spawn` (player.cpp:6178, 6030): `m_fInitHUD = TRUE`.
+        if init_global {
+            p.init_hud = true;
+        }
+        p.init_hud = true;
+    }
+    eng.set_view(eng.client_edict(slot), eng.client_edict(slot));
     send_room_type(eng, slot);
     crate::hud_misc::on_spawn(g, eng, slot);
     eng.send_usermsg(MsgDest::One(slot), &CsUserMsg::BarTime(0));
@@ -616,6 +680,12 @@ fn spawn_on_connect(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     messages::sync_round_timer(g, eng, slot);
 }
 
+/// The physics keys of `Spawn` (`slj` off, `hl` on).
+fn set_physics_keys(eng: &mut EngineApi<'_>, slot: u8) {
+    eng.set_physics_key(slot, "slj", "0");
+    eng.set_physics_key(slot, "hl", "1");
+}
+
 /// `SVC_ROOMTYPE` with the `room_type` cvar (`Spawn`).
 fn send_room_type(eng: &mut EngineApi<'_>, slot: u8) {
     let room_type = eng.cvar_f32("room_type") as i32 as i16 as u16;
@@ -633,9 +703,9 @@ fn send_room_type(eng: &mut EngineApi<'_>, slot: u8) {
 ///
 /// Known gaps: the original's no-camera path ends with `pev->angles = gpGlobals->v_forward`, a
 /// stale global (the last `MakeVectors`, a direction vector used as angles), which is not
-/// reproduced; the spot's angles stand. The original keeps the player as a `MOVETYPE_NOCLIP`
-/// spectator with `models/player.mdl` while it looks at the menus; here it is `MOVETYPE_NONE`
-/// with no model.
+/// reproduced; the spot's angles stand. Like the original it keeps the player as a
+/// `MOVETYPE_NOCLIP` spectator with `models/player.mdl` while it looks at the menus (the golden
+/// capture of HLDS: `spectator`, `movetype 8` and the model index in its entity state).
 pub(crate) fn put_in_server(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     let index = usize::from(slot);
     if index >= MAX_PLAYERS {
@@ -686,18 +756,20 @@ pub(crate) fn put_in_server(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8
     v.v_angle = if intro_view { angles } else { Vec3::ZERO };
     v.flags = FL_CLIENT | FL_SPECTATOR;
     v.solid = SOLID_NOT;
-    v.movetype = MOVETYPE_NONE;
+    v.movetype = MOVETYPE_NOCLIP;
     v.effects = EF_NODRAW | EF_NOINTERP;
-    v.modelindex = 0;
     v.deadflag = DEAD_DEAD;
     v.health = 100.0;
     v.velocity = Vec3::ZERO;
     v.punchangle = Vec3::ZERO;
     v.fixangle = 1;
+    // `SET_CLIENT_MAXSPEED(ENT(pev), 1)`. No `fov`: `Spawn` leaves `pev->fov` as the engine
+    // cleared it, the first `UpdateClientData` sets it with `SetFOV`.
     v.max_speed = 1.0;
-    v.fov = DEFAULT_FOV;
     v.view_ofs = view_ofs;
     eng.set_origin(id, origin);
+    // `SET_MODEL(ENT(pev), "models/player.mdl")`: the player has a model, though it is not drawn.
+    eng.set_model(id, "models/player.mdl");
     // The end of `ClientPutInServer` (client.cpp:735-749, read 2026-11-22): everyone is told the
     // player connected, `%` of the name made a space (the text is a format string).
     let name = eng
@@ -841,6 +913,7 @@ pub(crate) fn spawn(
     p.team = team;
     p.class = class;
     p.health = 100.0;
+    set_physics_keys(eng, slot);
     // A player killed before starts with nothing (`Spawn`: armor, kevlar and the goggles).
     let lost_items = !p.not_killed;
     if lost_items {
@@ -851,6 +924,12 @@ pub(crate) fn spawn(
         // only for a player killed before (or under `REGAMEDLL_FIXES`, not vanilla), so a
         // joiner's first update sends no `HideWeapon`.
         p.client_hide_hud = -1;
+        // `Spawn` (player.cpp 6036-6048): nothing is left of the ammo or the primary weapon.
+        p.ammo = [0; crate::weapons::MAX_AMMO_SLOTS];
+        p.has_primary = false;
+    } else {
+        // A survivor keeps its ammo, but the client is told all of it again.
+        p.ammo_last = [-1; crate::weapons::MAX_AMMO_SLOTS];
     }
     p.hide_hud &=
         !(HIDEHUD_WEAPONS | HIDEHUD_HEALTH | HIDEHUD_TIMER | HIDEHUD_MONEY | HIDEHUD_CROSSHAIR);
@@ -869,13 +948,14 @@ pub(crate) fn spawn(
     p.velocity_modifier = 1.0;
     p.last_hit_group = HITGROUP_GENERIC;
     p.high_damage = false;
+    p.clear_blindness();
     observer::on_spawn(p);
     // `m_tmHandleSignals = 0`: the zones are looked at again with the first client data update.
     p.next_handle_signals = 0.0;
     p.chat.on_spawn();
     // `PlayerSpawn`: `pev->weapons |= (1 << WEAPON_SUIT)`.
     p.weapons |= 1 << WEAPON_SUIT;
-    p.reset_hud_state();
+    p.reset_hud_state(g.init_hud_global);
     // `Spawn` (player.cpp 6026-6028, read 2026-11-22): the weapon HUD starts over.
     p.last_item = None;
     p.f_weapon = false;
@@ -939,12 +1019,20 @@ pub(crate) fn spawn(
     // `UTIL_ScreenFade(this, Vector(0, 0, 0), 0.001)` that clears a fade left from the death
     // (6132), and `SyncRoundTimer` (6133). (`UpdateLocation` is not ported.) The first client
     // data update (`m_fInitHUD`) sends the round timer again, as `UpdateClientData` does.
+    // `SET_VIEW(ENT(pev), ENT(pev))` (5882): the view is the player's own again.
+    eng.set_view(id, id);
     send_room_type(eng, slot);
     if lost_items {
         crate::buy::send_item_status(eng, slot, false);
     }
     crate::hud_misc::on_spawn(g, eng, slot);
-    messages::cur_weapon_none(eng, slot);
+    // `PlayerSpawn` -> `OnSpawnEquip`: a player that lost its items gets the default ones; the
+    // `RemoveAllItems` in it sends the HUD update and the empty `CurWeapon`.
+    crate::inventory::on_spawn_equip(g, eng, slot, lost_items);
+    // `m_bNotKilled = true; m_bIsDefusing = false;` and "get rid of the progress bar":
+    // `SetProgressBarTime(0)` (player.cpp:6085-6092, read 2026-11-22), before `ResetMaxSpeed`.
+    eng.send_usermsg(MsgDest::One(slot), &CsUserMsg::BarTime(0));
+    reset_max_speed(g, eng, slot);
     if let Some(p) = g.players[index].as_mut() {
         p.num_spawns += 1;
     }
@@ -1096,9 +1184,6 @@ fn run_cmd_body(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, cmd: &Gold
         // `ItemPreFrame; WaterMove` come before the velocity modifier.
         weapon_core::player_item_pre_frame(g, eng, slot);
         water_move(g, eng, slot);
-        // `PreThink` (player.cpp:4825, read 2026-11-22): the flashlight is hidden from the HUD
-        // unless `mp_flashlight` allows it (`FAllowFlashlight`), before `UpdateClientData`.
-        let allow = eng.cvar_f32("mp_flashlight") != 0.0;
         let on_ground = eng.ent(id).is_some_and(|v| v.flags & FL_ONGROUND != 0);
         let Some(p) = g
             .players
@@ -1107,11 +1192,6 @@ fn run_cmd_body(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, cmd: &Gold
         else {
             return;
         };
-        if allow {
-            p.hide_hud &= !HIDEHUD_FLASHLIGHT;
-        } else {
-            p.hide_hud |= HIDEHUD_FLASHLIGHT;
-        }
         // `PreThink` (player.cpp:4774-4786): on the ground the velocity modifier slows the
         // player down and climbs back to 1. `real_t modvel = m_flVelocityModifier + 0.01` adds
         // a double and stores a float.
@@ -1127,8 +1207,22 @@ fn run_cmd_body(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, cmd: &Gold
                 p.velocity_modifier = 1.0;
             }
         }
-        // `UpdateClientData` (the `Damage` message) comes first in the source; the time-based
-        // damage check follows it.
+        // `PreThink` (player.cpp:4825, read 2026-11-22): the flashlight is hidden from the HUD
+        // unless `mp_flashlight` allows it (`FAllowFlashlight`), before `UpdateClientData`. (The
+        // idle check before it, `DropIdlePlayer`, is not ported.)
+        let allow = eng.cvar_f32("mp_flashlight") != 0.0;
+        if allow {
+            p.hide_hud &= !HIDEHUD_FLASHLIGHT;
+        } else {
+            p.hide_hud |= HIDEHUD_FLASHLIGHT;
+        }
+        // `UpdateClientData` (player.cpp:4831, read 2026-11-22): "JOHN: checks if new client data
+        // (for HUD and view control) needs to be sent to the client", on every command, before
+        // that command's movement and touches, and not once the match is over (`PreThink` has
+        // returned). Not the engine's `UpdateClientData` export ([`client_data`]), which only
+        // fills the structure of the update.
+        messages::update_client_data(g, eng, slot);
+        // The time-based damage check follows it.
         check_time_based_damage(g, eng, slot);
     }
     let Some(p) = g.players.get(usize::from(slot)).and_then(Option::as_ref) else {
@@ -1385,7 +1479,9 @@ fn weapon_player_think(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
 /// `CBasePlayer::ImpulseCommands` (`player.cpp` 6816), what is ported: `pev->impulse` is
 /// consumed (set to 0) once the weapons have had their turn. Not ported: `PlayerUse` (the use
 /// key), impulse 100 (the flashlight), 201 (the spray) and the cheat impulses (they need
-/// `sv_cheats`-like `g_flWeaponCheat`, off on a server).
+/// `sv_cheats`-like `g_flWeaponCheat`, off on a server). DEFERRED (Task 12 review): impulse 100 and
+/// 201 belong to the flashlight and spray tasks, not to the weapons; impulse 101 and the other cheat
+/// impulses are not ported.
 pub(crate) fn impulse_commands(_g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     let id = eng.client_edict(slot);
     if let Some(v) = eng.ent_mut(id) {
@@ -1739,8 +1835,8 @@ pub(crate) fn take_damage(
 /// In the source's order: a blast, an explosion or a fall sets the hit group to generic, a bullet
 /// at the shield's hit group is refused. An explosion (`DMG_EXPLOSION` or `DMG_BLAST`) has its
 /// own branch: a grenade of the victim's team hurts it only with friendly fire or if the victim
-/// threw it (assumption: the grenade's `m_iTeam` is the thrower's team, grenades are a later
-/// task), armor takes its share with the explosion formula, there are two pain sounds, and it
+/// threw it (assumption: the grenade's `m_iTeam` is the thrower's team, which [`crate::grenade`]
+/// stores but this reads from the attacker), armor takes its share with the explosion formula, there are two pain sounds, and it
 /// returns before `m_bitsHUDDamage`. QUIRK: the `flBonus *= 2` for `DMG_BLAST` further down is
 /// unreachable in the source, because `DMG_BLAST` is caught by the explosion branch first.
 ///
@@ -1757,7 +1853,7 @@ pub(crate) fn take_damage(
 /// Left out: the VIP's halved ratio and the shield's added 0.2 (VIP and shield tasks), the
 /// teammate-attack hints and `m_flLastAttackedTeammate`, `SetAnimation(PLAYER_FLINCH)` (the
 /// player animation task), `m_lastDamageAmount`, `m_bKilledByBomb`/`m_bKilledByGrenade`
-/// (bomb and grenade tasks), `LogAttack`, bots, the career tasks and the director/`HLTV`
+/// (only the death animation reads them: the player animation task, with the bomb), `LogAttack`, bots, the career tasks and the director/`HLTV`
 /// messages.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn take_damage_with(
@@ -2052,6 +2148,9 @@ fn killed(
     score::player_killed(g, eng, slot, attacker, inflictor, attacker_weapon);
     // `NVGToggle 0` to the player and to the observers that watch it in first person.
     observer::killed_night_vision(g, eng, slot);
+    // `Killed` (player.cpp 2365-2411, vanilla): a player that dies holding a grenade and the
+    // fire button throws it.
+    throw_grenade_on_death(g, eng, slot);
 
     // CBasePlayer::Killed.
     if let Some(p) = g.players[index].as_mut() {
@@ -2099,12 +2198,46 @@ fn killed(
     eng.emit_sound(id, CHAN_VOICE, sample, 1.0, ATTN_NORM, PITCH_NORM);
 }
 
+/// The grenade switch of `CBasePlayer::Killed` (`player.cpp` 2365-2411, read 2026-11-22): a
+/// player whose active item is a grenade (HE, flashbang, smoke) and who holds the fire button
+/// while it has one throws it, from its eyes, with its `pev->angles` as the velocity (QUIRK: a
+/// vector of a few degrees, so the grenade drops at its feet), a fuse of 1.5 seconds. The ammo
+/// is not taken (`REGAMEDLL_FIXES` does).
+fn throw_grenade_on_death(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
+    let id = eng.client_edict(slot);
+    let Some(p) = g.players[usize::from(slot)].as_ref() else {
+        return;
+    };
+    let Some(weapon) = p.active_item.filter(|w| {
+        matches!(w, WeaponId::HeGrenade | WeaponId::Flashbang | WeaponId::SmokeGrenade)
+    }) else {
+        return;
+    };
+    let ammo_type = p
+        .active_item
+        .and_then(|w| p.find_item(w))
+        .map_or(-1, |(s, i)| p.items[s][i].weapon.primary_ammo_type);
+    let has_ammo = usize::try_from(ammo_type).ok().and_then(|i| p.ammo.get(i)).is_some_and(|&a| a != 0);
+    let Some(v) = eng.ent(id) else {
+        return;
+    };
+    if v.button & IN_ATTACK == 0 || !has_ammo {
+        return;
+    }
+    let (src, angles) = (v.origin + v.view_ofs, v.angles);
+    crate::grenade::throw_grenade(g, eng, slot, weapon, src, angles, 1.5);
+}
+
 /// `CBasePlayer::PlayerDeathThink` for a dead player, every `DEATH_THINK_INTERVAL`: a body on
 /// the ground slows down; once it is on the ground (or after `DYING_MAX_SECONDS` in the air)
 /// it stops moving and is `DEAD_DEAD`. Becoming respawnable is the round rules' business.
 fn death_think(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     let now = eng.time();
     let id = eng.client_edict(slot);
+    // `PlayerDeathThink`: "we drop the guns here" (`if (HasWeapons()) PackDeadPlayerItems()`).
+    if g.players[usize::from(slot)].as_ref().is_some_and(|p| now >= p.next_death_think) {
+        crate::inventory::death_think_pack(g, eng, slot);
+    }
     let Some(p) = g
         .players
         .get_mut(usize::from(slot))
@@ -2215,7 +2348,9 @@ pub(crate) fn client_data(
         health: v.health,
         maxspeed: v.max_speed,
         fov: v.fov,
-        deadflag: own.deadflag,
+        // `deadflag` is not filled: the `UpdateClientData` export (client.cpp:5020, read
+        // 2026-11-22) leaves it as the engine cleared it, and the golden capture of HLDS sends 0
+        // for a player that is dead or not yet in the game.
         punchangle: v.punchangle,
         iuser1: own.iuser1,
         iuser2: own.iuser2,
@@ -2224,6 +2359,7 @@ pub(crate) fn client_data(
         // the followed player's for an observer in first person. `waterjumptime` is
         // `int(teleport_time)`; `watertype` has no field in the client data. `fuser4` and
         // `iuser4` are not sent.
+        physinfo: eng.physics_info(slot),
         b_in_duck: i32::from(v.b_in_duck),
         fl_duck_time: v.fl_duck_time,
         fl_time_step_sound: v.fl_time_step_sound,
@@ -2243,7 +2379,6 @@ pub(crate) fn client_data(
     {
         data.weapons = p.weapons;
     }
-    messages::update_client_data(g, eng, slot);
     data
 }
 
@@ -2285,6 +2420,7 @@ pub(crate) fn client_command(
             // commands, then the living player's) does not matter.
             if !observer::command(g, eng, slot, argv)
                 && !crate::hud_misc::client_command(g, eng, slot, argv)
+                && !crate::inventory::client_command(g, eng, slot, argv)
                 && crate::buy::is_buy_command(command)
             {
                 crate::buy::client_command(g, eng, slot, argv);

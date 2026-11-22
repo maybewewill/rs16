@@ -15,8 +15,10 @@ pub mod bullets;
 pub mod buy;
 pub mod chat;
 pub mod entity;
+pub mod grenade;
 pub mod hud_misc;
 pub mod intro;
+pub mod inventory;
 pub mod mapcycle;
 pub mod menus;
 mod messages;
@@ -63,6 +65,10 @@ pub struct GameState {
     /// How many players have entered the server since the game started (the user id the team
     /// balance orders by).
     pub(crate) join_counter: u32,
+    /// `gInitHUD` (player.cpp:31): true until the first `UpdateClientData` that starts a HUD over
+    /// has run, in the life of the game module (it is not reset with the map). `Precache` makes a
+    /// player start its HUD over while it is set; `Spawn` does so whatever it is.
+    pub init_hud_global: bool,
     /// State of the game's own random numbers (`RANDOM_LONG`).
     rng: u32,
     /// The statics of `pm_shared` (the stuck table, the texture materials, the wade-step skip
@@ -87,6 +93,7 @@ impl GameState {
             rules: rules::Rules::default(),
             map_cycle: mapcycle::MapCycle::default(),
             join_counter: 0,
+            init_hud_global: true,
             rng: 0x2545_f491,
             pm_shared: pm_init(None),
             #[cfg(feature = "test-hooks")]
@@ -332,6 +339,57 @@ impl CsGame {
         Some(&mut p.items[s][i].weapon)
     }
 
+    /// The weapons the player of `slot` carries, by inventory slot (primary first), the newest
+    /// of a slot first. For tests only (cargo feature `test-hooks`).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn carried_weapons(&self, slot: u8) -> Vec<weapons::WeaponId> {
+        self.state
+            .players
+            .get(usize::from(slot))
+            .and_then(Option::as_ref)
+            .map(|p| p.items.iter().flatten().map(|i| i.weapon.id).collect())
+            .unwrap_or_default()
+    }
+
+    /// Sets `m_pLastItem` of the player of `slot`. For tests only (cargo feature `test-hooks`).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn set_last_item(&mut self, slot: u8, id: Option<weapons::WeaponId>) {
+        if let Some(p) = self.state.players.get_mut(usize::from(slot)).and_then(Option::as_mut) {
+            p.last_item = id;
+        }
+    }
+
+    /// Drops weapon `id` of the player of `slot` in a box that lives `life` seconds (`DropPlayerItem`
+    /// makes it `ITEM_KILL_DELAY`). The box's edict. For tests only (cargo feature `test-hooks`).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn drop_weapon_with_life(
+        &mut self,
+        eng: &mut EngineApi<'_>,
+        slot: u8,
+        id: weapons::WeaponId,
+        life: f32,
+    ) -> Option<EdictId> {
+        let model = inventory::cs_model_name(id)?;
+        let ent = eng.client_edict(slot);
+        let v = eng.ent(ent)?;
+        let (origin, angles) = (v.origin, v.angles);
+        inventory::create_weapon_box(
+            &mut self.state, eng, Some(slot), id, model, origin, angles, Vec3::ZERO, life, false,
+        )
+    }
+
+    /// `pev->weapons` and `m_bHasPrimary` of the player of `slot`. For tests only (cargo feature
+    /// `test-hooks`).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn weapons_mask(&self, slot: u8) -> Option<(u32, bool)> {
+        let p = self.state.players.get(usize::from(slot))?.as_ref()?;
+        Some((p.weapons, p.has_primary))
+    }
+
     /// `(m_flNextAttack, m_bCanShoot, the active weapon, m_iFOV, m_iClientFOV)` of the player of
     /// `slot`. For tests only (cargo feature `test-hooks`).
     #[cfg(feature = "test-hooks")]
@@ -474,6 +532,8 @@ impl GameDll for CsGame {
     /// (the freeze period before the first round).
     fn server_activate(&mut self, eng: &mut EngineApi<'_>) {
         self.state.rules = rules::Rules::new(eng);
+        // `WriteSigonMessages`, after `LinkUserMessages`: the HUD's weapon table.
+        inventory::write_sigon_messages(eng);
     }
 
     fn server_deactivate(&mut self, _eng: &mut EngineApi<'_>) {

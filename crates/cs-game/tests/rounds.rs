@@ -214,8 +214,8 @@ fn freeze_time_holds_players_then_round_starts() {
     b.probe.clear_messages();
     b.step(frames(2.3));
     assert!(!rules(&b).is_freeze_period());
-    assert_eq!(max_speed(&mut b, 0), 240.0);
-    assert_eq!(max_speed(&mut b, 1), 240.0);
+    assert_eq!(max_speed(&mut b, 0), 250.0);
+    assert_eq!(max_speed(&mut b, 1), 250.0);
     b.step(3);
     // The new clock is the round time (`mp_roundtime`, 2 minutes).
     let timer = b
@@ -560,7 +560,10 @@ fn leaving_players_end_the_round_as_regamedll() {
     assert!(said(&b, 4, "#CTs_Win"));
     // `ClientDisconnect`/`ClientDisconnected` order: the notice, the leaver's `ScoreAttrib`
     // (dead), the emptied scoreboard line and team, and only then `CheckWinConditions`, whose
-    // messages (the win's audio and text) come last.
+    // messages (the win's audio and text) come last. The `ScoreAttrib` goes to each client alone
+    // (`MSG_ONE`) and the rest to everyone (`MSG_ALL`), which the engine delivers at the end of
+    // the frame, after what went to single clients (`SV_UpdateToReliableMessages`): so the
+    // `ScoreAttrib` is the first of them.
     let notice = position(&b, "#Game_disconnected", |m| {
         matches!(m, CsUserMsg::TextMsg { message, params, .. }
             if message == "#Game_disconnected" && params.len() == 1)
@@ -580,7 +583,7 @@ fn leaving_players_end_the_round_as_regamedll() {
     let win_text = position(&b, "#CTs_Win", |m| {
         matches!(m, CsUserMsg::TextMsg { message, .. } if message == "#CTs_Win")
     });
-    assert!(notice < attrib && attrib < info && info < team, "{notice} {attrib} {info} {team}");
+    assert!(attrib < notice && notice < info && info < team, "{notice} {attrib} {info} {team}");
     assert!(team < win_audio && team < win_text, "{team} {win_audio} {win_text}");
 
     // The last counter-terrorist leaves in the middle of a round: it is dormant, so the
