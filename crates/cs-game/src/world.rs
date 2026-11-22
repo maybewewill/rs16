@@ -3,7 +3,8 @@
 
 use cs_assets::bsp::SpawnTeam;
 use cs_engine::consts::{
-    FL_CLIENT, FL_WORLDBRUSH, MOVETYPE_NOCLIP, MOVETYPE_NONE, MOVETYPE_PUSH, SOLID_BSP, SOLID_NOT,
+    FL_CLIENT, FL_WORLDBRUSH, MOVETYPE_NOCLIP, MOVETYPE_NONE, MOVETYPE_PUSH, SOLID_BSP,
+    SOLID_NOT, SOLID_TRIGGER,
 };
 use cs_engine::{EdictId, EngineApi};
 use glam::Vec3;
@@ -41,6 +42,76 @@ const PLAYER_MODELS: [&str; 10] = [
     "models/player/sas/sas.mdl",
     "models/player/terror/terror.mdl",
     "models/player/urban/urban.mdl",
+];
+
+/// The `PRECACHE_MODEL` calls of `ClientPrecache` that follow the player models (ReGameDLL
+/// `client.cpp` 4095-4140, read 2026-11-22): the third-person models of the weapons and their
+/// shield variants, and a few world models. `pev->weaponmodel` is a model index looked up by
+/// name (`MODEL_INDEX(STRING(pev->weaponmodel))` in `AddToFullPack`), so a weapon whose
+/// `p_*.mdl` is not here has no model in the hands of the player on the other clients.
+const CLIENT_WEAPON_MODELS: [&str; 44] = [
+    "models/p_ak47.mdl",
+    "models/p_aug.mdl",
+    "models/p_awp.mdl",
+    "models/p_c4.mdl",
+    "models/w_c4.mdl",
+    "models/p_deagle.mdl",
+    "models/shield/p_shield_deagle.mdl",
+    "models/p_flashbang.mdl",
+    "models/shield/p_shield_flashbang.mdl",
+    "models/p_hegrenade.mdl",
+    "models/shield/p_shield_hegrenade.mdl",
+    "models/p_glock18.mdl",
+    "models/shield/p_shield_glock18.mdl",
+    "models/p_p228.mdl",
+    "models/shield/p_shield_p228.mdl",
+    "models/p_smokegrenade.mdl",
+    "models/shield/p_shield_smokegrenade.mdl",
+    "models/p_usp.mdl",
+    "models/shield/p_shield_usp.mdl",
+    "models/p_fiveseven.mdl",
+    "models/shield/p_shield_fiveseven.mdl",
+    "models/p_knife.mdl",
+    "models/shield/p_shield_knife.mdl",
+    "models/w_flashbang.mdl",
+    "models/w_hegrenade.mdl",
+    "models/p_sg550.mdl",
+    "models/p_g3sg1.mdl",
+    "models/p_m249.mdl",
+    "models/p_m3.mdl",
+    "models/p_m4a1.mdl",
+    "models/p_mac10.mdl",
+    "models/p_mp5.mdl",
+    "models/p_ump45.mdl",
+    "models/p_p90.mdl",
+    "models/p_scout.mdl",
+    "models/p_sg552.mdl",
+    "models/w_smokegrenade.mdl",
+    "models/p_tmp.mdl",
+    "models/p_elite.mdl",
+    "models/p_xm1014.mdl",
+    "models/p_galil.mdl",
+    "models/p_famas.mdl",
+    "models/p_shield.mdl",
+    "models/w_shield.mdl",
+];
+
+/// The sprites `ClientPrecache` precaches after the shadow (client.cpp 4342-4358, vanilla).
+const CLIENT_SMOKE_SPRITES: [&str; 14] = [
+    "sprites/wall_puff1.spr",
+    "sprites/wall_puff2.spr",
+    "sprites/wall_puff3.spr",
+    "sprites/wall_puff4.spr",
+    "sprites/black_smoke1.spr",
+    "sprites/black_smoke2.spr",
+    "sprites/black_smoke3.spr",
+    "sprites/black_smoke4.spr",
+    "sprites/fast_wallpuff1.spr",
+    "sprites/pistol_smoke1.spr",
+    "sprites/pistol_smoke2.spr",
+    "sprites/rifle_smoke1.spr",
+    "sprites/rifle_smoke2.spr",
+    "sprites/rifle_smoke3.spr",
 ];
 
 /// The `PRECACHE_SOUND` calls of `ClientPrecache` (ReGameDLL `client.cpp`, read 2026-11-22),
@@ -255,9 +326,9 @@ impl World {
         }
     }
 
-    /// `CWorld::Precache` without the weapons (`WeaponsPrecache`), the bots (`BotPrecache`),
-    /// the sentences, the texture types and the sound entity: the server settings, the common
-    /// resources, the player's (`ClientPrecache`) and the light styles.
+    /// `CWorld::Precache` without the bots (`BotPrecache`), the sentences and the texture types:
+    /// the server settings, the sound entity, the weapons (`WeaponsPrecache`), the player's
+    /// (`ClientPrecache`), the common resources and the light styles.
     /// ReGameDLL `world.cpp`, `client.cpp`, read 2026-11-22.
     fn precache(eng: &mut EngineApi<'_>, id: EdictId) {
         eng.set_cvar("sv_gravity", "800");
@@ -265,16 +336,36 @@ impl World {
         eng.set_cvar("sv_stepsize", "18");
         eng.set_cvar("room_type", "0");
 
+        // The sound entity (`GetClassPtr<CCSSoundEnt>` then `Spawn`, world.cpp 299-308, which makes
+        // it `SOLID_NOT`), made right after the game rules and before the precaches: an edict
+        // with no model that the original keeps, so the map entities that follow have the same
+        // numbers. Its think (the sound list of the monsters) is not ported.
+        if let Some(sound_ent) = eng.create_entity("soundent")
+            && let Some(v) = eng.ent_mut(sound_ent)
+        {
+            v.solid = SOLID_NOT;
+        }
+        // `CWorld::Precache` (world.cpp 277-365): `WeaponsPrecache()` comes before
+        // `ClientPrecache()`, which comes before the world's own sounds and gibs, so the weapons'
+        // models have the low indices and the third-person ones follow the player models.
+        crate::inventory::weapons_precache(eng);
         for name in CLIENT_SOUNDS {
             precache_sound(eng, name);
         }
         for name in PLAYER_MODELS {
             precache_model(eng, name);
         }
+        for name in CLIENT_WEAPON_MODELS {
+            precache_model(eng, name);
+        }
         // `g_iShadowSprite`, which `InitHUD` sends in `ShadowIdx`.
         precache_model(eng, "sprites/shadow_circle.spr");
-        // `g_sModelIndexRadio` of `W_Precache`: the icon over a player that used the radio.
-        precache_model(eng, crate::hud_misc::RADIO_SPRITE);
+        // The end of `ClientPrecache` (client.cpp 4340-4364): the smoke sprites of the bullets
+        // (`REGAMEDLL_FIXES`' `gas_puff_01.spr` is not vanilla) and the reset of the decals.
+        for name in CLIENT_SMOKE_SPRITES {
+            precache_model(eng, name);
+        }
+        eng.precache_event("events/decal_reset.sc");
         for name in WORLD_SOUNDS {
             precache_sound(eng, name);
         }
@@ -285,8 +376,6 @@ impl World {
             precache_model(eng, "models/hgibs.mdl");
             precache_model(eng, "models/agibs.mdl");
         }
-        // `WeaponsPrecache`.
-        crate::inventory::weapons_precache(eng);
         for (index, pattern) in LIGHT_STYLES {
             eng.light_style(index, pattern);
         }
@@ -419,6 +508,45 @@ impl GameEntity for FuncLadder {
     }
 }
 
+/// `func_bomb_target` (`CBombTarget`, ReGameDLL `triggers.cpp`, read 2026-11-22): a trigger
+/// brush that marks a bomb site. `Spawn` is `InitTrigger` (a non-solid trigger of the brush
+/// model, invisible unless `showtriggers` is set, `angles` cleared as for [`BuyZone`]) and the
+/// touch and use callbacks.
+///
+/// Not ported (gap): `BombTargetTouch` (signals `SIGNAL_BOMB` to a player that carries the C4
+/// and remembers the site) and `BombTargetUse` (`SUB_UseTargets`), both for the bomb phase;
+/// until then the entity only exists, which the baselines, the entity numbering and
+/// `map_has_bomb_target` need.
+///
+/// [`BuyZone`]: crate::buy::BuyZone
+pub(crate) struct BombTarget;
+
+impl GameEntity for BombTarget {
+    fn classname(&self) -> &'static str {
+        "func_bomb_target"
+    }
+
+    fn spawn(&mut self, eng: &mut EngineApi<'_>, id: EdictId, _keys: &[(String, String)]) -> bool {
+        let showtriggers = eng.cvar_f32("showtriggers") != 0.0;
+        let Some(v) = eng.ent_mut(id) else {
+            return false;
+        };
+        v.angles = Vec3::ZERO;
+        v.solid = SOLID_TRIGGER;
+        v.movetype = MOVETYPE_NONE;
+        let (model, origin) = (v.model.clone(), v.origin);
+        if !showtriggers {
+            v.effects |= EF_NODRAW;
+        }
+        if model.is_empty() {
+            eng.set_origin(id, origin);
+        } else if !eng.set_model(id, &model) {
+            tracing::warn!(model = %model, "func_bomb_target model could not be set");
+        }
+        true
+    }
+}
+
 /// How a [`StaticBrush`] behaves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BrushKind {
@@ -531,6 +659,13 @@ impl GameEntity for StaticBrush {
                 v.movetype = MOVETYPE_PUSH;
             }
             BrushKind::Illusionary => {
+                // `CFuncIllusionary::KeyValue`: `skin` is the contents of the brush (the maps
+                // give -1, `CONTENTS_EMPTY`), which the entity state carries.
+                if let Some((_, value)) = keys.iter().rev().find(|(k, _)| k == "skin") {
+                    v.skin =
+                        crate::menus::atoi(value).clamp(i32::from(i16::MIN), i32::from(i16::MAX))
+                            as i16;
+                }
                 v.angles = Vec3::ZERO;
                 v.movetype = MOVETYPE_NONE;
                 v.solid = SOLID_NOT;

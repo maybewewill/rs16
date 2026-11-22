@@ -40,9 +40,9 @@
 //!   (`NOXREF`), `DetonateUse`/`PreDetonate` (nothing sets them), `Explode2`/`Detonate2` and
 //!   `ShootSatchelCharge` (the C4, phase 2E) and `RadiusDamage2` (`CBaseMonster::RadiusDamage`
 //!   uses it for a damage of 80 or less; the HE grenade's is 100).
-//! - The grenade's `m_iTeam` is the team of the thrower while it is a player; the explosion
-//!   branch of `CBasePlayer::TakeDamage` takes the attacker's own team (see its docs), which
-//!   differs only when the thrower has left the team or the game since the throw.
+//! - `m_iTeam` (the thrower's team, set by `ShootTimed2`) travels with the damage: the explosion
+//!   passes it down [`radius_damage`] to `CBasePlayer::TakeDamage`, which compares it with the
+//!   victim's team (the entity is checked out of its edict while it explodes).
 
 use cs_engine::collision::CONTENTS_WATER;
 use cs_engine::consts::{FL_ONGROUND, MOVETYPE_BOUNCE, SOLID_BBOX, SOLID_NOT};
@@ -57,7 +57,8 @@ use crate::bullets::{decal_trace, random_float};
 use crate::entity::{GameEntity, attach};
 use crate::observer::{FADETOBLACK_STAY, FFADE_IN, screen_fade_color};
 use crate::player::{
-    ATTN_NORM, CHAN_VOICE, DEAD_NO, EF_NODRAW, PITCH_NORM, dmg, player_slot, take_damage,
+    ATTN_NORM, CHAN_VOICE, DEAD_NO, EF_NODRAW, PITCH_NORM, dmg, player_slot,
+    take_damage_from_grenade,
 };
 use crate::weapons::core::CHAN_WEAPON;
 use crate::weapons::WeaponId;
@@ -125,9 +126,8 @@ pub struct Grenade {
     sg_smoke: i32,
     /// `m_angle`: the turn of the next puff, degrees.
     angle: i32,
-    /// `m_iTeam`: the team of the thrower (HE only). `CBasePlayer::TakeDamage` reads it in the
-    /// source; ours takes the attacker's own team (see the module notes), so nothing reads it.
-    #[allow(dead_code)]
+    /// `m_iTeam`: the team id of the thrower when it threw (HE only), what
+    /// `CBasePlayer::TakeDamage` compares with the victim's team.
     team: i32,
 }
 
@@ -324,6 +324,7 @@ impl Grenade {
             return;
         };
         let (origin, owner, damage) = (v.origin, v.owner, v.dmg);
+        let team = self.team;
         // The first fireball, then a second one at a random place near it.
         let te = tempent::explosion(
             Vec3::new(origin.x, origin.y, origin.z + 20.0),
@@ -348,7 +349,7 @@ impl Grenade {
         if let Some(v) = eng.ent_mut(id) {
             v.owner = None;
         }
-        grenade_radius_damage(g, eng, origin, id, owner, damage, bits);
+        grenade_radius_damage(g, eng, origin, id, owner, damage, team, bits);
         Self::scorch(g, eng, tr);
         // `flRndSound = RANDOM_FLOAT(0, 1)`: unused, but it draws a number.
         let _ = random_float(g, 0.0, 1.0);
@@ -906,6 +907,7 @@ pub(crate) fn shoot_smoke_grenade(
 /// bitsDamageType)` (`basemonster.cpp` 553, read 2026-11-22) as the grenade calls it from
 /// `origin`: a damage over 80 is [`radius_damage`] with the radius `flDamage * 3.5` (a
 /// `double` product). The other branch (`RadiusDamage2`) is not ported: no grenade has it.
+#[allow(clippy::too_many_arguments)]
 fn grenade_radius_damage(
     g: &mut GameState,
     eng: &mut EngineApi<'_>,
@@ -913,10 +915,11 @@ fn grenade_radius_damage(
     inflictor: EdictId,
     attacker: Option<EdictId>,
     damage: f32,
+    team: i32,
     bits: u32,
 ) {
     let radius = (f64::from(damage) * 3.5) as f32;
-    radius_damage(g, eng, origin, Some(inflictor), attacker, damage, radius, bits);
+    radius_damage(g, eng, origin, Some(inflictor), Some(team), attacker, damage, radius, bits);
 }
 
 /// `RadiusDamage(vecSrc, pevInflictor, pevAttacker, flDamage, flRadius, iClassIgnore,
@@ -934,6 +937,7 @@ pub(crate) fn radius_damage(
     eng: &mut EngineApi<'_>,
     src: Vec3,
     inflictor: Option<EdictId>,
+    inflictor_team: Option<i32>,
     attacker: Option<EdictId>,
     damage: f32,
     radius: f32,
@@ -967,7 +971,7 @@ pub(crate) fn radius_damage(
         if adjusted < 0.0 {
             adjusted = 0.0;
         }
-        take_damage(g, eng, slot as u8, inflictor, attacker, adjusted, bits);
+        take_damage_from_grenade(g, eng, slot as u8, inflictor, inflictor_team, attacker, adjusted, bits);
     }
 }
 
@@ -1138,6 +1142,9 @@ pub fn create_spark_shower(g: &mut GameState, eng: &mut EngineApi<'_>, origin: V
         v.effects |= EF_NODRAW;
         v.speed = speed;
         v.angles = Vec3::ZERO;
+        // `DispatchSpawn` gives the box around the origin before the entity is linked.
+        v.absmin = origin - Vec3::ONE;
+        v.absmax = origin + Vec3::ONE;
     }
     schedule(eng, id, 0.1);
     // Need a model, just use the grenade, we don't draw it anyway.
@@ -1204,19 +1211,31 @@ impl crate::CsGame {
         found
     }
 
-    /// `RadiusDamage(src, inflictor, attacker, damage, radius, CLASS_NONE, bits)`.
+    /// `RadiusDamage(src, inflictor, attacker, damage, radius, CLASS_NONE, bits)`, the inflictor
+    /// being a grenade of `inflictor_team` (a team id).
     #[allow(clippy::too_many_arguments)]
     pub fn test_radius_damage(
         &mut self,
         eng: &mut EngineApi<'_>,
         src: Vec3,
         inflictor: Option<EdictId>,
+        inflictor_team: Option<i32>,
         attacker: Option<EdictId>,
         damage: f32,
         radius: f32,
         bits: u32,
     ) {
-        radius_damage(&mut self.state, eng, src, inflictor, attacker, damage, radius, bits);
+        radius_damage(
+            &mut self.state,
+            eng,
+            src,
+            inflictor,
+            inflictor_team,
+            attacker,
+            damage,
+            radius,
+            bits,
+        );
     }
 
     /// `RadiusFlash(src, inflictor, attacker, damage, CLASS_NONE, DMG_BLAST)`.
