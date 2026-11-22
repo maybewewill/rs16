@@ -79,7 +79,7 @@ pub(crate) fn calc_unlag_fraction(older_sent: f64, newer_sent: f64, target: f64)
 }
 
 /// C's `atoi` on a userinfo value: the leading integer, 0 for a missing or non-numeric one.
-fn info_atoi(value: Option<&str>) -> i64 {
+pub(crate) fn info_atoi(value: Option<&str>) -> i64 {
     let s = value.unwrap_or("").trim_start();
     let (negative, digits) = match s.as_bytes().first() {
         Some(b'-') => (true, &s[1..]),
@@ -93,6 +93,12 @@ fn info_atoi(value: Option<&str>) -> i64 {
             n.saturating_mul(10).saturating_add(i64::from(d - b'0'))
         });
     if negative { -n } else { n }
+}
+
+/// `cl->lw` of ReHLDS (`SV_ExtractFromUserinfo`): `cl_lw` read as `atoi(..) != 0`, false when
+/// the key is missing or empty. The one place `cl_lw` is read.
+pub(crate) fn userinfo_lw(info: &cs_proto48::info::InfoString) -> bool {
+    info_atoi(info.get("cl_lw")) != 0
 }
 
 /// The frames a rewind interpolates between, and the players it must not move.
@@ -119,7 +125,7 @@ impl<G: GameDll> Server<G> {
         self.unlag_cvar("sv_unlag") != 0.0
             && self.cfg.max_clients > 1
             && self.clients[index].state == ClientState::Active
-            && info_atoi(info.get("cl_lw")) != 0
+            && userinfo_lw(info)
             && info_atoi(info.get("cl_lc")) != 0
     }
 

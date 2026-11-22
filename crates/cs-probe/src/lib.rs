@@ -13,13 +13,13 @@ use std::collections::{BTreeMap, VecDeque};
 use cs_proto48::CONNECTIONLESS_HEADER;
 use cs_proto48::bitbuf::MsgWriter;
 use cs_proto48::crypto::com_munge2;
-use cs_proto48::delta::{GoldSrcClientData, GoldSrcEntityState, GoldSrcUserCmd};
+use cs_proto48::delta::{GoldSrcClientData, GoldSrcEntityState, GoldSrcUserCmd, GoldSrcWeaponData};
 use cs_proto48::handshake::{
     OobPacket, default_cs16_protinfo, default_cs16_userinfo, encode_connect_48,
     encode_getchallenge, lan_steam_auth_ticket, parse_oob_packet,
 };
 use cs_proto48::messages::{
-    PacketEntitiesMsg, ServerInfoMsg, SvcMessage, SvcParseContext, entity_schema_name,
+    PacketEntitiesMsg, ServerInfoMsg, SvcMessage, SvcParseContext, WeaponRecords, entity_schema_name,
     parse_svc_stream, write_clc_delta, write_clc_move, write_clc_resourcelist, write_clc_stringcmd,
 };
 use cs_proto48::netchan::{FRAGMENT_C2S_SIZE, NetChan, SplitPacketAssembler};
@@ -104,6 +104,8 @@ pub struct ProbeClient<T: PacketTransport> {
     server_info: Option<ServerInfoMsg>,
     entities: BTreeMap<u16, GoldSrcEntityState>,
     client_data: Option<GoldSrcClientData>,
+    /// The `weapon_data_t` list of the last `svc_clientdata` received.
+    weapon_records: WeaponRecords,
     userinfos: BTreeMap<u8, String>,
     opcode_log: Vec<u8>,
     /// The last [`MESSAGE_LOG_CAPACITY`] messages received, without the per-update ones.
@@ -152,6 +154,7 @@ impl<T: PacketTransport> ProbeClient<T> {
             server_info: None,
             entities: BTreeMap::new(),
             client_data: None,
+            weapon_records: WeaponRecords::new(),
             userinfos: BTreeMap::new(),
             opcode_log: Vec::new(),
             messages: VecDeque::new(),
@@ -334,6 +337,18 @@ impl<T: PacketTransport> ProbeClient<T> {
 
     pub fn client_data(&self) -> Option<&GoldSrcClientData> {
         self.client_data.as_ref()
+    }
+
+    /// The `weapon_data_t` list of the last `svc_clientdata` the server sent, as the client
+    /// rebuilds it from the deltas, by weapon index; an index not listed is all zero.
+    pub fn weapon_data(&self) -> BTreeMap<u8, GoldSrcWeaponData> {
+        let Some(schema) = self.ctx.deltas.get("weapon_data_t") else {
+            return BTreeMap::new();
+        };
+        self.weapon_records
+            .iter()
+            .map(|(&index, record)| (index, GoldSrcWeaponData::from_delta(record, schema)))
+            .collect()
     }
 
     pub fn userinfos(&self) -> &BTreeMap<u8, String> {
@@ -530,7 +545,15 @@ impl<T: PacketTransport> ProbeClient<T> {
             }
             SvcMessage::SignonNum(1) if signon => self.send_stringcmd("sendents"),
             SvcMessage::PacketEntities(update) => self.apply_entities(&update, now),
-            SvcMessage::ClientData { parsed, .. } => self.client_data = Some(parsed),
+            SvcMessage::ClientData { parsed, .. } => {
+                self.client_data = Some(parsed);
+                self.weapon_records = self
+                    .ctx
+                    .weapondata_history
+                    .get(&self.ctx.last_incoming_seq)
+                    .cloned()
+                    .unwrap_or_default();
+            }
             SvcMessage::UpdateUserInfo { slot, userinfo, .. } => {
                 self.userinfos.insert(slot, userinfo);
             }
@@ -570,6 +593,8 @@ impl<T: PacketTransport> ProbeClient<T> {
         self.ctx.instance_baselines.clear();
         self.ctx.entity_frames.clear();
         self.ctx.clientdata_history.clear();
+        self.ctx.weapondata_history.clear();
+        self.weapon_records.clear();
         self.server_info = None;
         self.client_data = None;
         self.sent_cmds.clear();

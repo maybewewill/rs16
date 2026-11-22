@@ -7,6 +7,7 @@ pub mod collision;
 mod connect;
 pub mod console;
 pub mod edict;
+pub mod events;
 pub mod frame;
 pub mod game;
 mod lifecycle;
@@ -36,6 +37,7 @@ pub use console::{ConsoleOutcome, MAX_CONSOLE_LINE, valid_map_name};
 pub use edict::{
     DEFAULT_MAX_EDICTS, EDICT_REUSE_DELAY, Edict, EdictId, EdictPool, EntVars, MAX_EDICTS_WIRE,
 };
+pub use events::{MAX_EVENT_QUEUE, event_flags};
 pub use frame::{
     ClientFrame, FramePlayer, FrameRing, MAX_DATAGRAM, MAX_PACKET_ENTITIES, UPDATE_BACKUP, clamp_rate,
     update_interval,
@@ -69,7 +71,7 @@ pub use touch::MAX_TOUCHES_PER_FRAME;
 pub use trace_ents::{EntTrace, MoveFilter};
 pub use usercmd::{
     MAX_BANKED_MS, MAX_CONSECUTIVE_BAD_MOVES, MAX_DROPPED_REPLAY, MAX_USERCMD_STEP_MS, MsecBudget,
-    STRINGCMD_BURST, STRINGCMD_RATE_PER_SEC, select_cmds_to_run, split_usercmd, usercmd_is_finite,
+    STRINGCMD_BURST, STRINGCMD_RATE_PER_SEC, select_cmds_to_run, select_cmds_with_seeds, split_usercmd, usercmd_is_finite,
 };
 #[doc(hidden)]
 pub use world::LinkSnapshot;

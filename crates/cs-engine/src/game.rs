@@ -4,7 +4,7 @@
 
 use cs_cvar::CVarRegistry;
 use cs_proto48::bitbuf::MsgWriter;
-use cs_proto48::delta::{GoldSrcClientData, GoldSrcEntityState, GoldSrcUserCmd};
+use cs_proto48::delta::{GoldSrcClientData, GoldSrcEntityState, GoldSrcUserCmd, GoldSrcWeaponData};
 use cs_proto48::info::InfoString;
 use cs_proto48::messages::ENTITY_NORMAL;
 use cs_proto48::usermsg::UserMsgRegistry;
@@ -43,6 +43,11 @@ pub(crate) struct Outbox {
     /// The map the game asked to change to (`EngineApi::change_level`); the server's owner takes
     /// it between frames (`Server::take_pending_change_level`).
     pub(crate) change_level: Option<String>,
+    /// The events queued for each client, waiting for its next update (see `events.rs`).
+    pub(crate) events: Vec<crate::events::EventQueue>,
+    /// The `event_t` delta schema `svc_event_reliable` is encoded with; `None` where the
+    /// server has not set it (a reliable event is then not sent).
+    pub(crate) event_schema: Option<cs_proto48::delta::DeltaSchema>,
 }
 
 impl Outbox {
@@ -58,7 +63,15 @@ impl Outbox {
             light_styles: default_light_styles(),
             dropped: 0,
             change_level: None,
+            events: vec![crate::events::EventQueue::default(); slots],
+            event_schema: None,
         }
+    }
+
+    /// `self` with the `event_t` schema reliable events are encoded with.
+    pub(crate) fn with_event_schema(mut self, schema: Option<cs_proto48::delta::DeltaSchema>) -> Self {
+        self.event_schema = schema;
+        self
     }
 
     /// Appends `bytes` to the reliable buffer of `slot`, unless it already holds more than
@@ -277,6 +290,19 @@ pub trait GameDll {
     /// `pusher` or `other`; what is left of the moved entities is put back all the same.
     fn blocked(&mut self, _eng: &mut EngineApi<'_>, _pusher: EdictId, _other: EdictId) {}
     fn update_client_data(&mut self, eng: &mut EngineApi<'_>, slot: u8) -> GoldSrcClientData;
+    /// `pfnGetWeaponData`: fills `out`, the `weapon_data_t` list of `slot`'s player (index =
+    /// weapon id, 64 entries, entries the game does not set stay as they are: default), for the
+    /// `svc_clientdata` of the client's next update. The engine asks only for a client whose
+    /// `cl_lw` is on (see [`EngineApi::client_lw`]), after [`update_client_data`](Self::update_client_data)
+    /// of the same update. Return `false` to send no weapon data (the default).
+    fn get_weapon_data(
+        &mut self,
+        _eng: &mut EngineApi<'_>,
+        _slot: u8,
+        _out: &mut [GoldSrcWeaponData; 64],
+    ) -> bool {
+        false
+    }
     /// A server console command no engine command or cvar claims, with `argv[0]` the command
     /// name as typed (never empty). Return the text to print, or `None` if the game does not
     /// know the command (the console then reports it unknown). The engine replaces control
