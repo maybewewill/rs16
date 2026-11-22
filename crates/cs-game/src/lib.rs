@@ -14,8 +14,11 @@
 pub mod bullets;
 pub mod buy;
 pub mod chat;
+pub mod encoders;
 pub mod entity;
+pub mod fullpack;
 pub mod grenade;
+mod hint;
 pub mod hud_misc;
 pub mod intro;
 pub mod inventory;
@@ -29,12 +32,14 @@ mod player_anim;
 mod pmove;
 pub mod rules;
 mod score;
+pub mod spray;
+mod suit;
 pub mod teams;
 pub mod weapons;
 pub mod world;
 
 use cs_engine::{EdictId, EngineApi, GameDll};
-use cs_proto48::delta::{GoldSrcClientData, GoldSrcUserCmd};
+use cs_proto48::delta::{DeltaMarks, GoldSrcClientData, GoldSrcEntityState, GoldSrcUserCmd};
 use cs_proto48::usermsg::UserMsgRegistry;
 use cs_sim::pm::{PmShared, pm_init};
 use glam::Vec3;
@@ -70,6 +75,10 @@ pub struct GameState {
     /// has run, in the life of the game module (it is not reset with the map). `Precache` makes a
     /// player start its HUD over while it is set; `Spawn` does so whatever it is.
     pub init_hud_global: bool,
+    /// The map briefings that exist and are not empty: `maps/<map>.txt` and `maps/default.txt`
+    /// (`CWorld::Spawn` loads one with `LOAD_FILE_FOR_ME` and precaches it as a generic file).
+    /// Read by [`CsGame::load_motd`]; assumption: a file that exists is not empty.
+    briefings: std::collections::BTreeSet<String>,
     /// State of the game's own random numbers (`RANDOM_LONG`).
     rng: u32,
     /// The statics of `pm_shared` (the stuck table, the texture materials, the wade-step skip
@@ -95,6 +104,7 @@ impl GameState {
             map_cycle: mapcycle::MapCycle::default(),
             join_counter: 0,
             init_hud_global: true,
+            briefings: std::collections::BTreeSet::new(),
             rng: 0x2545_f491,
             pm_shared: pm_init(None),
             #[cfg(feature = "test-hooks")]
@@ -130,6 +140,8 @@ pub(crate) fn random_in(state: &mut u32, lo: i32, hi: i32) -> i32 {
 /// edicts).
 pub struct CsGame {
     state: GameState,
+    /// `g_PVSStatus`: when each client last saw each entity ([`fullpack`]).
+    pvs_history: fullpack::PvsHistory,
 }
 
 impl Default for CsGame {
@@ -144,6 +156,7 @@ impl CsGame {
     pub fn new() -> Self {
         Self {
             state: GameState::new(),
+            pvs_history: fullpack::PvsHistory::default(),
         }
     }
 
@@ -156,6 +169,11 @@ impl CsGame {
     /// materials of the textures). A missing file gives an empty table, every texture concrete.
     pub fn load_motd(&mut self, vfs: &cs_vfs::Vfs) {
         self.state.pm_shared = pm_init(vfs.read_bytes("sound/materials.txt").ok().as_deref());
+        self.state.briefings = vfs
+            .list_dir("maps", Some("txt"))
+            .into_iter()
+            .map(|name| format!("maps/{name}"))
+            .collect();
         self.state.motd = match vfs.read_bytes("motd.txt") {
             Ok(bytes) => bytes,
             Err(cs_vfs::VfsError::NotFound(_)) => Vec::new(),
@@ -558,6 +576,41 @@ impl CsGame {
         eng.set_origin(id, origin);
         true
     }
+
+    /// `m_iFlashBattery` of the player of `slot`. For tests only (cargo feature `test-hooks`).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn flash_battery(&self, slot: u8) -> Option<i32> {
+        self.state.players.get(usize::from(slot)).and_then(Option::as_ref).map(|p| p.flash_battery)
+    }
+
+    /// Sets `m_iFlashBattery` of the player of `slot`. For tests only (cargo feature
+    /// `test-hooks`).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn set_flash_battery(&mut self, slot: u8, battery: i32) {
+        if let Some(p) = self.state.players.get_mut(usize::from(slot)).and_then(Option::as_mut) {
+            p.flash_battery = battery;
+        }
+    }
+
+    /// Sets `m_flDisplayHistory` of the player of `slot`. For tests only (cargo feature
+    /// `test-hooks`).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn set_display_history(&mut self, slot: u8, history: u32) {
+        if let Some(p) = self.state.players.get_mut(usize::from(slot)).and_then(Option::as_mut) {
+            p.display_history = history;
+        }
+    }
+
+    /// `m_flDisplayHistory` (`DHF_*`) of the player of `slot`. For tests only (cargo feature
+    /// `test-hooks`).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn display_history(&self, slot: u8) -> Option<u32> {
+        self.state.players.get(usize::from(slot)).and_then(Option::as_ref).map(|p| p.display_history)
+    }
 }
 
 impl GameDll for CsGame {
@@ -576,6 +629,7 @@ impl GameDll for CsGame {
     fn server_deactivate(&mut self, _eng: &mut EngineApi<'_>) {
         self.state.players = std::array::from_fn(|_| None);
         self.state.reset_map();
+        self.pvs_history.clear();
     }
 
     /// Makes the entity of class `classname` (see [`create_entity`]) and spawns it. A class the
@@ -596,6 +650,9 @@ impl GameDll for CsGame {
             return false;
         }
         attach(eng, id, entity);
+        if classname == "worldspawn" {
+            world::precache_briefing(eng, &self.state.briefings);
+        }
         true
     }
 
@@ -642,6 +699,11 @@ impl GameDll for CsGame {
     }
 
     fn think(&mut self, eng: &mut EngineApi<'_>, id: EdictId) {
+        // A player's own think is `PlayerDeathThink` (set by `Killed`).
+        if let Some(slot) = player::player_slot(&self.state, eng, id) {
+            player::death_think_entity(&mut self.state, eng, slot as u8);
+            return;
+        }
         with_entity(&mut self.state, eng, id, |entity, g, eng| {
             entity.think(g, eng, id);
         });
@@ -678,5 +740,27 @@ impl GameDll for CsGame {
     /// `SetupVisibility`: an observer sees what the player it follows sees.
     fn setup_visibility(&mut self, eng: &mut EngineApi<'_>, slot: u8) -> Option<Vec3> {
         observer::setup_visibility(&self.state, eng, slot)
+    }
+
+    /// `AddToFullPack`: the filters of [`fullpack`].
+    fn add_to_full_pack(
+        &mut self,
+        eng: &mut EngineApi<'_>,
+        ctx: &cs_engine::FullPackCtx<'_>,
+        _state: &mut GoldSrcEntityState,
+    ) -> bool {
+        fullpack::add_to_full_pack(&mut self.pvs_history, eng, ctx)
+    }
+
+    /// `Entity_Encode`, `Player_Encode` and `Custom_Encode` (`RegisterEncoders`).
+    fn delta_encode(
+        &mut self,
+        encoder: &str,
+        current_player: u8,
+        from: &GoldSrcEntityState,
+        to: &GoldSrcEntityState,
+        marks: &mut DeltaMarks<'_>,
+    ) {
+        encoders::delta_encode(encoder, current_player, from, to, marks);
     }
 }
