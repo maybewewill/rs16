@@ -171,6 +171,19 @@ impl<G: GameDll> Server<G> {
                 _ => "connecting",
             };
             let name = self.views[index].userinfo.get("name").unwrap_or("");
+            if client.fake {
+                // `Host_Status_f` (ReHLDS `host_cmd.cpp` 625-635, read 2026-11-23) prints `BOT`
+                // where a client's unique id is and still prints the ping (0, `SV_CalcPing`);
+                // here the address column, which a bot has none of, reads `BOT`.
+                text.push_str(&format!(
+                    "{} {} \"{}\" {} 0ms BOT\n",
+                    index + 1,
+                    client.userid,
+                    clean(name),
+                    state,
+                ));
+                continue;
+            }
             let addr = client.addr.map_or_else(String::new, |a| a.to_string());
             text.push_str(&format!(
                 "{} {} \"{}\" {} {}ms {}\n",
