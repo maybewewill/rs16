@@ -225,6 +225,26 @@ impl<G: GameDll> Server<G> {
         server
     }
 
+    /// Sets the decal list `EngineApi::decal_index` answers from (`Decal_Init` in the original,
+    /// once at start). Build it with [`decal_names_from_wads`](crate::decal_names_from_wads)
+    /// from the lump names of the `decals.wad` files; it is kept across map changes.
+    pub fn set_decals(&mut self, names: Vec<String>) {
+        self.precache.set_decals(names);
+    }
+
+    /// `PF_DecalIndex` for the host: the index of decal `name`, or -1 (see
+    /// [`EngineApi::decal_index`]).
+    pub fn decal_index(&self, name: &str) -> i32 {
+        self.precache.decal_index(name)
+    }
+
+    /// Gives the engine the way to read game files, so that the studio models the game
+    /// precaches (players, above all) are traced by their hitboxes. Models precached already
+    /// are read now; the setting survives a map change. Without it every entity is a box.
+    pub fn set_model_loader(&mut self, loader: crate::precache::ModelLoader) {
+        self.precache.set_model_loader(Some(loader));
+    }
+
     /// Fresh precache tables for `map`, before the game activates it.
     pub(crate) fn map_precache(map: &ServerMap) -> PrecacheTables {
         let precache = PrecacheTables::new(&map.path, map.submodel_count);
