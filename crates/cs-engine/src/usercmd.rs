@@ -212,7 +212,12 @@ impl<G: GameDll> Server<G> {
                 continue;
             }
             let msec = self.clients[index].budget.take(cmd.msec);
-            if msec == 0 {
+            // A command that asked for time and got none is the budget's refusal (the speedhack
+            // bound) and does not run. A command of 0 ms is not special to `SV_RunCmd` (ReHLDS
+            // `rehlds/engine/sv_user.cpp`, read 2026-11-22): it reaches the game with a frame
+            // time of 0 (the client sends one every frame it has no movement to send), and the
+            // budget gives it nothing and takes nothing.
+            if msec == 0 && cmd.msec != 0 {
                 continue;
             }
             let granted = GoldSrcUserCmd {
@@ -260,20 +265,40 @@ impl<G: GameDll> Server<G> {
     /// One step of `SV_RunCmd`: the game's `run_usercmd` at the client's `svtimebase` (the time
     /// at the end of this step) with the step's own frame time, `EngineApi::time` and
     /// `EngineApi::frametime` of the call; then `SV_ProcessImpacts`, see
-    /// [`finish_player_cmd`](Self::finish_player_cmd).
+    /// [`finish_player_cmd`](Self::finish_player_cmd), then the game's `post_usercmd`.
     fn run_player_cmd(&mut self, slot: u8, step: &GoldSrcUserCmd, random_seed: u32, time: f64) {
         let host_frametime = std::mem::replace(&mut self.frametime, f64::from(step.msec) * 0.001);
         // Touches reported outside a command are not this command's.
         self.world.player_impacts.clear();
         self.sync_views();
+        // `SV_RunCmd` (ReHLDS `rehlds/engine/sv_user.cpp`, read 2026-11-22), before the game
+        // runs: `v.button` is the command's buttons, then `SV_CheckMovingGround` with the
+        // command's frame time, `(float)(ucmd->msec * 0.001)`: a conveyor under the player's
+        // feet sets its `basevelocity`, and a base velocity nothing renewed is folded into the
+        // `velocity`. Not ported here: `impulse` and `clbasevelocity` (no `EntVars` field for
+        // them), and the `v_angle` / `pmove->oldangles` update, which the game does itself (the
+        // engine has no `pmove` to hand the old angles to: cs-game owns `SV_SetupPMove`, and
+        // Task 8 of the pm_shared plan takes the angles).
+        let player = self.edicts.client(slot);
+        if let Some(v) = self.edicts.get_mut(player).map(|e| &mut e.vars) {
+            v.button = i32::from(step.buttons);
+        }
+        self.check_moving_ground(player, (f64::from(step.msec) * 0.001) as f32);
         // `SV_RunCmd`: the other players are where this client saw them for the command, and
         // are put back after `SV_ProcessImpacts`.
         self.setup_move(slot);
         self.call_game_synced_at(time, |game, eng| {
             game.run_usercmd(eng, slot, step, random_seed)
         });
-        self.frametime = host_frametime;
+        // After `pfnPM_Move`, before `SV_FinishPMove` (`SV_RunCmd`): the movevars the client
+        // holds against the server's.
+        self.sync_client_movevars(slot);
         self.finish_player_cmd(slot);
+        // `PlayerPostThink` and `CmdEnd` come after `SV_ProcessImpacts` (the relink and the
+        // touches), still inside the lag-compensation window, with the command's time and frame
+        // time (`gGlobalVariables.frametime = frametime`).
+        self.call_game_synced_at(time, |game, eng| game.post_usercmd(eng, slot, step));
+        self.frametime = host_frametime;
         self.restore_move();
     }
 

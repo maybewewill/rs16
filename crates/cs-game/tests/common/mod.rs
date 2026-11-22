@@ -70,6 +70,9 @@ impl GameDll for Rig {
     ) {
         self.game.run_usercmd(eng, slot, cmd, random_seed);
     }
+    fn post_usercmd(&mut self, eng: &mut EngineApi<'_>, slot: u8, cmd: &GoldSrcUserCmd) {
+        self.game.post_usercmd(eng, slot, cmd);
+    }
     fn start_frame(&mut self, eng: &mut EngineApi<'_>, frametime: f32) {
         for action in std::mem::take(&mut self.actions) {
             action(&mut self.game, eng);
@@ -119,6 +122,22 @@ impl Bench {
     /// Like [`with_slots`](Self::with_slots), the probe's `connect` userinfo carrying `userinfo`
     /// in place of its defaults.
     pub fn with_userinfo(map: ServerMap, max_clients: u8, userinfo: &[(&str, &str)]) -> Self {
+        Self::with_probe_moves(map, max_clients, userinfo, true)
+    }
+
+    /// A stub-map server whose probe sends no `clc_move` at all (so the game runs no command
+    /// of it) until `probe.suppress_moves(false)`.
+    pub fn stub_without_moves(entities: Vec<Entity>) -> Self {
+        let map = ServerMap::stub_with_entities("test", entities);
+        Self::with_probe_moves(map, 2, &[], false)
+    }
+
+    fn with_probe_moves(
+        map: ServerMap,
+        max_clients: u8,
+        userinfo: &[(&str, &str)],
+        send_moves: bool,
+    ) -> Self {
         let cfg = ServerConfig {
             max_clients,
             max_edicts: 256,
@@ -146,6 +165,7 @@ impl Bench {
         for (key, value) in userinfo {
             probe.set_userinfo(key, value);
         }
+        probe.suppress_moves(!send_moves);
         probe.connect();
         let mut now = 0.0;
         for _ in 0..300 {
@@ -163,6 +183,37 @@ impl Bench {
             probe,
             now,
             idle_cmds: false,
+        }
+    }
+
+    /// Connects a second probe client (the next free slot) and pumps both until it is in the
+    /// game. The bench's own `step` pumps only the first probe: use
+    /// [`step_both`](Self::step_both) from then on.
+    pub fn add_probe(&mut self, name: &str) -> ProbeClient<LoopbackEndpoint> {
+        let endpoint = self.hub.connect();
+        let cfg = ProbeConfig {
+            name: name.to_string(),
+            steam_id: 76_561_197_960_265_728 + u64::from(endpoint.id()),
+            cdkey_md5_hex: md5_hex(name.as_bytes()),
+        };
+        let mut probe = ProbeClient::new(endpoint, PeerAddr::Loopback(0), cfg);
+        probe.connect();
+        for _ in 0..400 {
+            self.step_both(&mut probe, 1);
+            if probe.state() == &ProbeState::InGame {
+                return probe;
+            }
+        }
+        panic!("the second probe did not get into the game");
+    }
+
+    /// Like [`step`](Self::step) with `other` pumped as well.
+    pub fn step_both(&mut self, other: &mut ProbeClient<LoopbackEndpoint>, frames: usize) {
+        for _ in 0..frames {
+            self.probe.pump(self.now);
+            other.pump(self.now);
+            self.now = ((self.now / 0.01).round() + 1.0) * 0.01;
+            self.server.frame(&mut self.hub, self.now);
         }
     }
 
@@ -277,9 +328,25 @@ pub fn discover() -> Option<Vfs> {
 }
 
 pub fn dust2(vfs: &Vfs) -> ServerMap {
-    let bsp = BspMap::load(vfs, "de_dust2").expect("load de_dust2");
-    let raw = vfs.read_bytes("maps/de_dust2.bsp").expect("read de_dust2");
-    ServerMap::from_bsp("de_dust2", &raw, Arc::new(bsp)).expect("BSP header")
+    map_named(vfs, "de_dust2")
+}
+
+/// The stock map `name` as a server map.
+pub fn map_named(vfs: &Vfs, name: &str) -> ServerMap {
+    let bsp = BspMap::load(vfs, name).unwrap_or_else(|e| panic!("load {name}: {e:?}"));
+    let raw = vfs
+        .read_bytes(&format!("maps/{name}.bsp"))
+        .unwrap_or_else(|e| panic!("read {name}: {e:?}"));
+    ServerMap::from_bsp(name, &raw, Arc::new(bsp)).expect("BSP header")
+}
+
+/// The first installed map (in name order) whose entity lump has an entity of class `class`:
+/// scanned with `cs-assets`, not guessed.
+pub fn find_map_with_entity(vfs: &Vfs, class: &str) -> Option<String> {
+    vfs.list_maps().into_iter().find(|name| {
+        BspMap::load(vfs, name)
+            .is_ok_and(|bsp| bsp.entities.iter().any(|e| e.classname() == class))
+    })
 }
 
 /// Runs the console command `line` as the player of `slot`, at the start of the next frame, with
@@ -302,7 +369,7 @@ pub fn commands_of(game: &mut CsGame, eng: &mut EngineApi<'_>, slot: u8, n: usiz
             msec: 10,
             ..Default::default()
         };
-        game.run_usercmd(eng, slot, &cmd, 0);
+        run_cmd(game, eng, slot, &cmd, 0);
     }
 }
 
@@ -321,4 +388,16 @@ pub fn join(b: &mut Bench, slot: u8, team_choice: u8, class: u8) {
     command(b, slot, &format!("jointeam {team_choice}"));
     command(b, slot, &format!("joinclass {class}"));
     b.step(2);
+}
+
+/// One command as the engine runs it: `run_usercmd`, then (the touches left out) `post_usercmd`.
+pub fn run_cmd(
+    game: &mut CsGame,
+    eng: &mut EngineApi<'_>,
+    slot: u8,
+    cmd: &GoldSrcUserCmd,
+    random_seed: u32,
+) {
+    game.run_usercmd(eng, slot, cmd, random_seed);
+    game.post_usercmd(eng, slot, cmd);
 }
