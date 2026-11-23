@@ -276,6 +276,9 @@ pub(crate) fn pre_think(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
 /// The team-menu part of `CHalfLifeMultiplay::PlayerThink`: a player about to pick a team gets
 /// the menu, unless `humans_join_team` says which team humans join: then it joins it.
 fn player_think(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
+    if eng.is_fake_client(slot) {
+        return;
+    }
     let Some(p) = g
         .players
         .get_mut(usize::from(slot))
@@ -351,7 +354,7 @@ fn joining_think(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
                     color: None,
                 },
             );
-            crate::buy::send_item_status(eng, slot, p.has_night_vision);
+            crate::buy::send_item_status(eng, slot, p.has_night_vision, p.has_defuser);
         }
         // There is no level text to read.
         JoinState::ReadingLText => p.joining = JoinState::ShowTeamSelect,
@@ -379,9 +382,24 @@ fn get_into_game(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     p.chat.ignore = crate::chat::IgnoreMsg::None;
     p.joining = JoinState::Joined;
     let (team, class) = (p.team, p.class);
+    if g.rules.map_has_escape_zone() && team == Team::Ct {
+        p.money = 0;
+        let start = money::check_start_money(eng);
+        money::add_account(g, eng, slot, start, true);
+    }
     if rules::can_respawn(g, eng, slot) {
         spawn(g, eng, slot, team, class);
         rules::check_win_conditions(g, eng);
+        if g.rules.restart_round_time() == 0.0
+            && g.rules.map_has_bomb_target()
+            && !rules::is_there_a_bomber(g)
+            && !rules::is_there_a_bomb(eng)
+        {
+            rules::give_c4_to_terrorists(g, eng);
+        }
+        if team == Team::Terrorist {
+            g.rules.num_escapers += 1;
+        }
         return;
     }
     // Watching until the next round.
@@ -480,7 +498,7 @@ pub(crate) fn handle_menu_choose_team(
     } else {
         None
     };
-    if human_team.is_some_and(|t| t != team) {
+    if !eng.is_fake_client(slot) && human_team.is_some_and(|t| t != team) {
         let text = if is_terrorist {
             "#Humans_Join_Team_CT"
         } else {
@@ -521,7 +539,7 @@ pub(crate) fn handle_menu_choose_team(
         }
         // `m_bHasNightVision = false; SendItemStatus()`.
         p.has_night_vision = false;
-        crate::buy::send_item_status(eng, slot, false);
+        crate::buy::send_item_status(eng, slot, false, p.has_defuser);
         apply_model(eng, slot, Team::Unassigned, 0);
     }
 
@@ -529,24 +547,26 @@ pub(crate) fn handle_menu_choose_team(
     let vgui = p.vgui_menus;
     let alive = p.alive;
     p.menu = Menu::ChooseAppearance;
-    if is_terrorist {
-        menus::show_vgui_menu(
-            eng,
-            slot,
-            vgui,
-            VGUI_MENU_CLASS_T,
-            MENU_KEY_1 | MENU_KEY_2 | MENU_KEY_3 | MENU_KEY_4 | MENU_KEY_5,
-            "#Terrorist_Select",
-        );
-    } else {
-        menus::show_vgui_menu(
-            eng,
-            slot,
-            vgui,
-            VGUI_MENU_CLASS_CT,
-            MENU_KEY_1 | MENU_KEY_2 | MENU_KEY_3 | MENU_KEY_4 | MENU_KEY_5,
-            "#CT_Select",
-        );
+    if !eng.is_fake_client(slot) {
+        if is_terrorist {
+            menus::show_vgui_menu(
+                eng,
+                slot,
+                vgui,
+                VGUI_MENU_CLASS_T,
+                MENU_KEY_1 | MENU_KEY_2 | MENU_KEY_3 | MENU_KEY_4 | MENU_KEY_5,
+                "#Terrorist_Select",
+            );
+        } else {
+            menus::show_vgui_menu(
+                eng,
+                slot,
+                vgui,
+                VGUI_MENU_CLASS_CT,
+                MENU_KEY_1 | MENU_KEY_2 | MENU_KEY_3 | MENU_KEY_4 | MENU_KEY_5,
+                "#CT_Select",
+            );
+        }
     }
     if alive {
         // A suicide: it costs a frag and counts as a death, and the others see it under the

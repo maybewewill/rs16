@@ -11,6 +11,7 @@
 //! and the night vision; [`buy`] has the buy zones and the purchase of the equipment. The dead
 //! and the spectators watch through [`observer`].
 
+pub mod bots;
 pub mod bullets;
 pub mod buy;
 pub mod chat;
@@ -19,6 +20,8 @@ pub mod entity;
 pub mod fullpack;
 pub mod grenade;
 mod hint;
+pub mod hostage;
+pub mod hostage_localnav;
 pub mod hud_misc;
 pub mod intro;
 pub mod inventory;
@@ -92,6 +95,12 @@ pub struct GameState {
     /// (`CBaseDelay::m_flDelay`, `m_iszKillTarget`), by edict: what [`targets::use_targets`]
     /// reads for the entity that is being used up, which is out of its edict at the time.
     pub(crate) delay_keys: std::collections::HashMap<EdictId, targets::DelayKeys>,
+    /// Global `CLocalNav` state (`node_value` CPU budget, FIFO queue, registered hostages).
+    pub(crate) hostage_nav: hostage_localnav::LocalNavManager,
+    /// `g_iHostageNumber`: 1-based counter incremented as each hostage spawns on the map.
+    pub(crate) next_hostage_number: u8,
+    /// Server-side engine bots (`BotManager`).
+    pub(crate) bots: bots::BotManager,
     /// Every call the dispatch delivered to a `test_dispatch` entity. For tests only (feature
     /// `test-hooks`).
     #[cfg(feature = "test-hooks")]
@@ -117,6 +126,9 @@ impl GameState {
             rng: 0x2545_f491,
             pm_shared: pm_init(None),
             delay_keys: std::collections::HashMap::new(),
+            hostage_nav: hostage_localnav::LocalNavManager::default(),
+            next_hostage_number: 0,
+            bots: bots::BotManager::default(),
             #[cfg(feature = "test-hooks")]
             dispatch_log: Vec::new(),
         }
@@ -136,6 +148,9 @@ impl GameState {
         self.rules = rules::Rules::default();
         self.delay_keys.clear();
         self.map_info = None;
+        self.hostage_nav.reset();
+        self.next_hostage_number = 0;
+        self.bots.reset();
     }
 }
 
@@ -170,6 +185,12 @@ impl CsGame {
             state: GameState::new(),
             pvs_history: fullpack::PvsHistory::default(),
         }
+    }
+
+    /// Enables automatic `bot_quota` maintenance (used by `--proto48` dedicated servers; disabled
+    /// by default because `cs-cvar` defaults `bot_quota` to `"9"` for the legacy offline client).
+    pub fn enable_cvar_bot_quota(&mut self) {
+        self.state.bots.quota_enabled = true;
     }
 
     /// Reads the message of the day, `motd.txt` of the game directories (`LOAD_FILE_FOR_ME` of
@@ -558,6 +579,50 @@ impl CsGame {
         }
     }
 
+    /// Gives `weapon_c4` to `slot` and marks `has_c4 = true` / backpack body = 1. For tests
+    /// only (cargo feature `test-hooks`).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn test_give_c4(&mut self, eng: &mut EngineApi<'_>, slot: u8) -> bool {
+        let already = self
+            .state
+            .players
+            .get(usize::from(slot))
+            .and_then(Option::as_ref)
+            .is_some_and(|p| p.find_item(weapons::WeaponId::C4).is_some());
+        if !already && !inventory::give_named_item(&mut self.state, eng, slot, "weapon_c4") {
+            return false;
+        }
+        if let Some(p) = self.state.players.get_mut(usize::from(slot)).and_then(Option::as_mut) {
+            p.has_c4 = true;
+            if let Ok(i) = usize::try_from(weapons::ammo_index("C4")) {
+                p.ammo[i] = 1;
+            }
+        }
+        if let Some(v) = eng.ent_mut(eng.client_edict(slot)) {
+            v.body = 1;
+        }
+        buy::set_bomb_icon(&self.state, eng, slot, false);
+        true
+    }
+
+    /// Gives `weapon_c4` to `slot` via `CBasePlayer::MakeBomber` (`rules::give_c4`). For tests
+    /// only (cargo feature `test-hooks`).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn give_c4(&mut self, eng: &mut EngineApi<'_>, slot: u8) -> bool {
+        rules::give_c4(&mut self.state, eng, slot)
+    }
+
+    /// Sets `m_bHasDefuser` of the player of `slot`. For tests only (cargo feature `test-hooks`).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn test_set_defuser(&mut self, slot: u8, has: bool) {
+        if let Some(p) = self.state.players.get_mut(usize::from(slot)).and_then(Option::as_mut) {
+            p.has_defuser = has;
+        }
+    }
+
     /// Runs `ResetMaxSpeed` of the player of `slot`. For tests only (cargo feature `test-hooks`).
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
@@ -680,6 +745,14 @@ impl GameDll for CsGame {
             targets::note_keys(&mut self.state, id, keys);
         }
         attach(eng, id, entity);
+        if classname == "hostage_entity" || classname == "monster_scientist" {
+            self.state.next_hostage_number = self.state.next_hostage_number.saturating_add(1);
+            let hostage_index = self.state.next_hostage_number;
+            with_entity(&mut self.state, eng, id, |ent, _, _| {
+                ent.set_hostage_index(hostage_index);
+            });
+            self.state.hostage_nav.register_hostage(id);
+        }
         if classname == "info_map_parameters" {
             zones::register_map_info(&mut self.state, keys);
         }
@@ -699,6 +772,7 @@ impl GameDll for CsGame {
     }
 
     fn client_disconnect(&mut self, eng: &mut EngineApi<'_>, slot: u8) {
+        bots::on_disconnect(&mut self.state, slot);
         player::disconnect(&mut self.state, eng, slot);
     }
 
@@ -728,7 +802,13 @@ impl GameDll for CsGame {
 
     /// `CHalfLifeMultiplay::Think`: the clock of the round and the match.
     fn start_frame(&mut self, eng: &mut EngineApi<'_>, _frametime: f32) {
+        hostage_localnav::think(&mut self.state, eng);
+        bots::start_frame(&mut self.state, eng);
         rules::think(&mut self.state, eng);
+    }
+
+    fn server_command(&mut self, eng: &mut EngineApi<'_>, argv: &[String]) -> Option<String> {
+        bots::server_command(&mut self.state, eng, argv)
     }
 
     fn think(&mut self, eng: &mut EngineApi<'_>, id: EdictId) {

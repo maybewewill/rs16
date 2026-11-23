@@ -116,8 +116,8 @@ pub(crate) const HITGROUP_CHEST: i32 = 2;
 pub(crate) const HITGROUP_STOMACH: i32 = 3;
 pub(crate) const HITGROUP_LEFTARM: i32 = 4;
 pub(crate) const HITGROUP_RIGHTARM: i32 = 5;
-const HITGROUP_LEFTLEG: i32 = 6;
-const HITGROUP_RIGHTLEG: i32 = 7;
+pub(crate) const HITGROUP_LEFTLEG: i32 = 6;
+pub(crate) const HITGROUP_RIGHTLEG: i32 = 7;
 pub(crate) const HITGROUP_SHIELD: i32 = 8;
 
 /// `MAX_PLAYER_FATAL_FALL_SPEED`, `MAX_PLAYER_SAFE_FALL_SPEED`, `DAMAGE_FOR_FALL_SPEED` and
@@ -333,8 +333,16 @@ pub struct Player {
     pub(crate) next_attack: f32,
     /// `m_bCanShoot`.
     pub(crate) can_shoot: bool,
-    /// `m_bIsDefusing` (the bomb is phase 2E).
-    pub(crate) is_defusing: bool,
+    /// `m_bIsDefusing`.
+    pub is_defusing: bool,
+    /// `m_progressStart`: server time the current progress bar started.
+    pub(crate) progress_start: f32,
+    /// `m_progressEnd`: server time the current progress bar finishes.
+    pub(crate) progress_end: f32,
+    /// `m_bKilledByBomb`: killed by a planted C4 explosion (`DMG_BLAST`).
+    pub(crate) killed_by_bomb: bool,
+    /// `m_bKilledByGrenade`: killed by an HE grenade (`DMG_EXPLOSION`).
+    pub(crate) killed_by_grenade: bool,
     /// `m_bOwnsShield` (the shield is Task 12).
     pub(crate) owns_shield: bool,
     /// `m_bShieldDrawn`.
@@ -417,9 +425,10 @@ pub struct Player {
     pub(crate) signals: crate::buy::Signals,
     /// `m_tmHandleSignals`: server time `HandleSignals` runs next.
     pub(crate) next_handle_signals: f64,
-    /// `m_bHasC4`: the player carries the bomb (the C4 weapon and its handing out are 2E,
-    /// tasks 4 and 5; the zones and the icons already read the flag).
+    /// `m_bHasC4`: the player carries the bomb.
     pub has_c4: bool,
+    /// `m_bHasDefuser`: the player carries a defusal kit (`item_thighpack`).
+    pub has_defuser: bool,
     /// `m_pentCurBombTarget`: the `func_bomb_target` the player's last touch was in (set by
     /// [`crate::zones::BombTarget`]'s touch, cleared by `Spawn`).
     pub cur_bomb_target: Option<EdictId>,
@@ -464,6 +473,8 @@ pub struct Player {
     pub(crate) geiger_range_prev: i32,
     /// `m_flNextDecalTime`: server time the player may spray again ([`crate::spray`]).
     pub(crate) next_decal_time: f32,
+    /// `m_iHostagesKilled`: hostages killed on this map (`mp_hostagepenalty`).
+    pub hostages_killed: i32,
 }
 
 impl Player {
@@ -513,6 +524,10 @@ impl Player {
             next_attack: 0.0,
             can_shoot: false,
             is_defusing: false,
+            progress_start: 0.0,
+            progress_end: 0.0,
+            killed_by_bomb: false,
+            killed_by_grenade: false,
             owns_shield: false,
             shield_drawn: false,
             resume_zoom: false,
@@ -552,6 +567,7 @@ impl Player {
             signals: Default::default(),
             next_handle_signals: 0.0,
             has_c4: false,
+            has_defuser: false,
             cur_bomb_target: None,
             escaped: false,
             is_vip: false,
@@ -571,6 +587,7 @@ impl Player {
             geiger_delay: 0.0,
             geiger_range_prev: 1000,
             next_decal_time: 0.0,
+            hostages_killed: 0,
         }
     }
 
@@ -726,7 +743,7 @@ fn spawn_on_connect(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     eng.set_view(eng.client_edict(slot), eng.client_edict(slot));
     send_room_type(eng, slot);
     crate::hud_misc::on_spawn(g, eng, slot);
-    eng.send_usermsg(MsgDest::One(slot), &CsUserMsg::BarTime(0));
+    set_progress_bar_time(g, eng, slot, 0);
     messages::set_scoreboard_attributes_alive(g, eng, usize::from(slot));
     let id = eng.client_edict(slot);
     if let Some(p) = g.players[usize::from(slot)].as_ref() {
@@ -1005,6 +1022,7 @@ pub(crate) fn spawn(
         p.armor = 0.0;
         p.kevlar = ArmorType::None;
         p.has_night_vision = false;
+        p.has_defuser = false;
         // `Spawn` (player.cpp:6030-6039) starts the client's cached `m_iClientHideHUD` over
         // only for a player killed before (or under `REGAMEDLL_FIXES`, not vanilla), so a
         // joiner's first update sends no `HideWeapon`.
@@ -1042,6 +1060,11 @@ pub(crate) fn spawn(
     p.cur_bomb_target = None;
     p.has_c4 = false;
     p.escaped = false;
+    p.is_defusing = false;
+    p.progress_start = 0.0;
+    p.progress_end = 0.0;
+    p.killed_by_bomb = false;
+    p.killed_by_grenade = false;
     p.chat.on_spawn();
     // `PlayerSpawn`: `pev->weapons |= (1 << WEAPON_SUIT)`.
     p.weapons |= 1 << WEAPON_SUIT;
@@ -1057,6 +1080,7 @@ pub(crate) fn spawn(
     // `Spawn` (player.cpp 5841-5843): a player without a shield has `HITGROUP_SHIELD_DISABLED`
     // (1) in `gamestate`, so the engine's studio traces skip the shield's hit box.
     let shield_state = if p.owns_shield { HITGROUP_SHIELD_ENABLED } else { HITGROUP_SHIELD_DISABLED };
+    let body = u8::from(p.has_defuser);
 
     if eng.ent(id).is_some_and(|v| v.modelindex == 0) {
         eng.set_model(id, "models/player.mdl");
@@ -1072,6 +1096,7 @@ pub(crate) fn spawn(
         v.dmg = 2.0;
         v.effects = 0;
         v.deadflag = DEAD_NO;
+        v.body = body;
         // Vanilla `CBasePlayer::Spawn` (ReGameDLL `player.cpp` 5827-5831, read 2026-11-22) resets
         // `watertype`, `waterlevel` and `basevelocity` only under `REGAMEDLL_FIXES`, which the
         // target is not: they keep what the last movement left until the next `pm` run
@@ -1115,7 +1140,7 @@ pub(crate) fn spawn(
     eng.set_view(id, id);
     send_room_type(eng, slot);
     if lost_items {
-        crate::buy::send_item_status(eng, slot, false);
+        crate::buy::send_item_status(eng, slot, false, false);
     }
     crate::hud_misc::on_spawn(g, eng, slot);
     // `PlayerSpawn` -> `OnSpawnEquip`: a player that lost its items gets the default ones; the
@@ -1123,7 +1148,7 @@ pub(crate) fn spawn(
     crate::inventory::on_spawn_equip(g, eng, slot, lost_items);
     // `m_bNotKilled = true; m_bIsDefusing = false;` and "get rid of the progress bar":
     // `SetProgressBarTime(0)` (player.cpp:6085-6092, read 2026-11-22), before `ResetMaxSpeed`.
-    eng.send_usermsg(MsgDest::One(slot), &CsUserMsg::BarTime(0));
+    set_progress_bar_time(g, eng, slot, 0);
     reset_max_speed(g, eng, slot);
     if let Some(p) = g.players[index].as_mut() {
         p.num_spawns += 1;
@@ -1172,6 +1197,146 @@ pub(crate) fn apply_max_speed(g: &GameState, eng: &mut EngineApi<'_>, slot: u8, 
         } else {
             item.unwrap_or(NO_ITEM_MAX_SPEED)
         };
+    }
+}
+
+/// `SET_CLIENT_MAXSPEED(edict, 1.0)`: freezes the player while planting or defusing.
+pub(crate) fn freeze_max_speed(eng: &mut EngineApi<'_>, slot: u8) {
+    let id = eng.client_edict(slot);
+    if let Some(v) = eng.ent_mut(id) {
+        v.max_speed = FROZEN_MAX_SPEED;
+    }
+}
+
+/// `CBasePlayer::GiveDefuser` (`player.cpp` 10596-10614, vanilla): sets `m_bHasDefuser`, updates
+/// the player model's backpack bodygroup (`pev->body = 1`), shows the green `defuser` HUD icon,
+/// and sends `ItemStatus`. (Vanilla does not call `SetScoreboardAttributes` here.)
+pub(crate) fn give_defuser(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
+    let Some(p) = g.players.get_mut(usize::from(slot)).and_then(Option::as_mut) else {
+        return;
+    };
+    p.has_defuser = true;
+    let has_nvg = p.has_night_vision;
+    let id = eng.client_edict(slot);
+    if let Some(v) = eng.ent_mut(id) {
+        v.body = 1;
+    }
+    eng.send_usermsg(
+        MsgDest::One(slot),
+        &CsUserMsg::StatusIcon {
+            status: 1,
+            sprite_name: "defuser".to_string(),
+            color: Some([0, 160, 0]),
+        },
+    );
+    crate::buy::send_item_status(eng, slot, has_nvg, true);
+}
+
+/// `CBasePlayer::RemoveDefuser` (`player.cpp` 10616-10637, vanilla): clears `m_bHasDefuser`,
+/// resets `pev->body`, hides the `defuser` icon, updates `ItemStatus`, and unconditionally clears
+/// the progress bar (`SetProgressBarTime(0)`).
+pub(crate) fn remove_defuser(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
+    let Some(p) = g.players.get_mut(usize::from(slot)).and_then(Option::as_mut) else {
+        return;
+    };
+    p.has_defuser = false;
+    let has_nvg = p.has_night_vision;
+    let id = eng.client_edict(slot);
+    if let Some(v) = eng.ent_mut(id) {
+        v.body = 0;
+    }
+    eng.send_usermsg(
+        MsgDest::One(slot),
+        &CsUserMsg::StatusIcon {
+            status: 0,
+            sprite_name: "defuser".to_string(),
+            color: None,
+        },
+    );
+    crate::buy::send_item_status(eng, slot, has_nvg, false);
+    set_progress_bar_time(g, eng, slot, 0);
+}
+
+/// `CBasePlayer::MakeBomber` (`player.cpp` 10718-10739, vanilla): gives `weapon_c4`, marks
+/// `m_bHasC4`, turns on the backpack bodygroup (`pev->body = 1`), shows the bomb HUD icon and
+/// scoreboard attribute, sends `#Hint_you_have_the_bomb` (`bOverride = TRUE`), and clears
+/// `m_bBombDropped`.
+pub(crate) fn make_bomber(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) -> bool {
+    if !crate::inventory::give_named_item(g, eng, slot, "weapon_c4") {
+        return false;
+    }
+    if let Some(p) = g.players.get_mut(usize::from(slot)).and_then(Option::as_mut) {
+        p.has_c4 = true;
+        p.display_history |= crate::hint::dhf::BOMB_RETRIEVED;
+    }
+    let id = eng.client_edict(slot);
+    if let Some(v) = eng.ent_mut(id) {
+        v.body = 1;
+    }
+    crate::buy::set_bomb_icon(g, eng, slot, false);
+    crate::hint::hint_message(g, eng, slot, "#Hint_you_have_the_bomb", false, true);
+    g.rules.bomb_dropped = false;
+    true
+}
+
+/// `CBasePlayer::SetProgressBarTime(int time)` (`player.cpp` 1958-1995): sets the progress
+/// bar countdown and sends `BarTime` to the player and every first-person observer (`OBS_IN_EYE`).
+pub(crate) fn set_progress_bar_time(
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+    slot: u8,
+    time: i32,
+) {
+    let now = eng.time() as f32;
+    if let Some(p) = g.players.get_mut(usize::from(slot)).and_then(Option::as_mut) {
+        if time != 0 {
+            p.progress_start = now;
+            p.progress_end = time as f32 + now;
+        } else {
+            p.progress_start = 0.0;
+            p.progress_end = 0.0;
+        }
+    }
+    let bar = time.clamp(0, i32::from(u16::MAX)) as u16;
+    eng.send_usermsg(MsgDest::One(slot), &CsUserMsg::BarTime(bar));
+    for observer in crate::hud_misc::followers(g, eng, slot) {
+        eng.send_usermsg(MsgDest::One(observer), &CsUserMsg::BarTime(bar));
+    }
+}
+
+/// `CBasePlayer::SetProgressBarTime2(int time, float timeElapsed)` (`player.cpp` 1997-2039).
+#[allow(dead_code)]
+pub(crate) fn set_progress_bar_time2(
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+    slot: u8,
+    time: i32,
+    elapsed: f32,
+) {
+    let now = eng.time() as f32;
+    let mut time_elapsed = elapsed;
+    let (start, end) = if time != 0 {
+        (now - time_elapsed, time as f32 + now - time_elapsed)
+    } else {
+        time_elapsed = 0.0;
+        (0.0, 0.0)
+    };
+    if let Some(p) = g.players.get_mut(usize::from(slot)).and_then(Option::as_mut) {
+        p.progress_start = start;
+        p.progress_end = end;
+    }
+    let pct = if end != start {
+        (f64::from(time_elapsed) * 100.0 / f64::from(end - start)) as i16
+    } else {
+        0
+    };
+    let msg = CsUserMsg::BarTime2 {
+        duration: time.clamp(0, i32::from(u16::MAX)) as u16,
+        start_percent: pct as u16,
+    };
+    eng.send_usermsg(MsgDest::One(slot), &msg);
+    for observer in crate::hud_misc::followers(g, eng, slot) {
+        eng.send_usermsg(MsgDest::One(observer), &msg);
     }
 }
 
@@ -2202,6 +2367,12 @@ pub(crate) fn take_damage_with(
         if g.players[index].as_ref().is_some_and(|p| p.health > damage) {
             player_anim::set_animation(g, eng, slot, PlayerAnim::Flinch);
             pain(g, eng, slot, hit_group, false);
+        } else if let Some(p) = g.players[index].as_mut() {
+            if bits & dmg::BLAST != 0 {
+                p.killed_by_bomb = true;
+            } else if bits & dmg::EXPLOSION != 0 {
+                p.killed_by_grenade = true;
+            }
         }
         let took = monster_take_damage(
             g,
@@ -2421,12 +2592,19 @@ pub(crate) fn disappear(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     // `SendFOV(0)`.
     messages::set_fov(eng, slot, 0);
     rules::check_win_conditions(g, eng);
-    if let Some(p) = g.players[index].as_mut() {
+    let (has_c4, has_defuser) = g.players[index].as_mut().map_or((false, false), |p| {
         p.not_killed = false;
+        (p.has_c4, p.has_defuser)
+    });
+    if has_c4 {
+        crate::inventory::drop_player_item(g, eng, slot, Some("weapon_c4"));
+        // Vanilla (`!REGAMEDLL_FIXES`): clears progress bar a second time.
+        set_progress_bar_time(g, eng, slot, 0);
+    } else if has_defuser {
+        remove_defuser(g, eng, slot);
+        let origin = eng.ent(id).map_or(Vec3::ZERO, |v| v.origin);
+        crate::inventory::spawn_thighpack(eng, origin);
     }
-    // (`if (m_bHasC4) DropPlayerItem("weapon_c4")` and `else if (m_bHasDefuser)
-    // RemoveDefuser(); GiveNamedItem("item_thighpack")` go here: the bomb and the defuser are
-    // tasks 4 and 5.)
     crate::buy::buy_zone_icon_clear(g, eng, slot);
     // `SetThink(&CBasePlayer::PlayerDeathThink); pev->nextthink = time + 0.1`, and the angles
     // lose their pitch and roll.
@@ -2464,7 +2642,11 @@ fn killed(
         return;
     }
     // `PlayerKilled` with `DeathNotice`: the death notice, deaths, frags, money, scoreboard.
-    score::player_killed(g, eng, slot, attacker, inflictor, attacker_weapon);
+    // Vanilla (`player.cpp:2317`): a player killed by the C4 blast gets no `PlayerKilled`.
+    let killed_by_bomb = g.players[index].as_ref().is_some_and(|p| p.killed_by_bomb);
+    if !killed_by_bomb {
+        score::player_killed(g, eng, slot, attacker, inflictor, attacker_weapon);
+    }
     // `NVGToggle 0` to the player and to the observers that watch it in first person.
     observer::killed_night_vision(g, eng, slot);
     // `SetAnimation(PLAYER_DIE)` (player.cpp:2360): the death sequence, and (vanilla) a first
@@ -2514,6 +2696,22 @@ fn killed(
     messages::set_fov(eng, slot, 0);
     // A team may be out of players now (`CheckWinConditions` of `Killed`).
     rules::check_win_conditions(g, eng);
+    let (has_c4, has_defuser) = g.players[index].as_mut().map_or((false, false), |p| {
+        p.not_killed = false;
+        (p.has_c4, p.has_defuser)
+    });
+    if has_c4 {
+        crate::inventory::drop_player_item(g, eng, slot, Some("weapon_c4"));
+        // Vanilla (`!REGAMEDLL_FIXES`): clears progress bar a second time.
+        set_progress_bar_time(g, eng, slot, 0);
+    } else if has_defuser {
+        remove_defuser(g, eng, slot);
+        let origin = eng.ent(id).map_or(Vec3::ZERO, |v| v.origin);
+        crate::inventory::spawn_thighpack(eng, origin);
+    }
+    if let Some(p) = g.players[index].as_mut() {
+        p.is_defusing = false;
+    }
     // The buy zone icon goes (and a buy menu that is open closes).
     crate::buy::buy_zone_icon_clear(g, eng, slot);
     // `DeathSound`: one of four, `RANDOM_LONG(1, 4)`.
