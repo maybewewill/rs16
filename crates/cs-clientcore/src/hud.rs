@@ -264,7 +264,6 @@ pub struct HudState {
     pub night_vision: bool,
     /// `ClCorpse`: the bodies the shell draws.
     pub corpses: Vec<CsUserMsg>,
-    /// The last `svc_weaponanim` and `svc_crosshairangle`.
     pub server_weapon_anim: Option<ViewAnim>,
     /// Messages nothing here models, in order of arrival.
     pub unknown_messages: VecDeque<UnknownUserMsg>,
@@ -337,12 +336,18 @@ impl HudState {
                 weapon_id,
                 clip_ammo,
             } => {
-                self.current_weapon = Some(CurrentWeapon {
-                    is_active: *is_active,
-                    weapon_id: *weapon_id,
-                    clip: *clip_ammo,
-                });
-                self.clips.insert(*weapon_id, *clip_ammo);
+                if *weapon_id != 0xFF {
+                    self.clips.insert(*weapon_id, *clip_ammo);
+                }
+                if *is_active {
+                    self.current_weapon = Some(CurrentWeapon {
+                        is_active: *is_active,
+                        weapon_id: *weapon_id,
+                        clip: *clip_ammo,
+                    });
+                } else if *weapon_id == 0 || (*weapon_id == 0xFF && *clip_ammo == -1) {
+                    self.current_weapon = None;
+                }
             }
             CsUserMsg::AmmoX { ammo_id, amount } => {
                 self.ammo.insert(*ammo_id, *amount);
@@ -551,6 +556,13 @@ impl HudState {
                             text: truncated(text, MAX_MENU_BYTES),
                         });
                     }
+                }
+                if self
+                    .menu
+                    .as_ref()
+                    .is_some_and(|m| !m.multipart && (m.keys == 0 || m.text.is_empty()))
+                {
+                    self.menu = None;
                 }
             }
             CsUserMsg::VguiMenu {
@@ -1348,5 +1360,100 @@ mod tests {
             &env,
         );
         assert_eq!(fx.tempents.active().len(), 1);
+    }
+
+    #[test]
+    fn inactive_cur_weapon_does_not_clobber_active_weapon() {
+        let mut h = HudState::default();
+        h.handle(
+            &um(
+                "CurWeapon",
+                CsUserMsg::CurWeapon {
+                    is_active: true,
+                    weapon_id: 16,
+                    clip_ammo: 12,
+                },
+            ),
+            0.0,
+        );
+        h.handle(
+            &um(
+                "CurWeapon",
+                CsUserMsg::CurWeapon {
+                    is_active: false,
+                    weapon_id: 29,
+                    clip_ammo: -1,
+                },
+            ),
+            0.0,
+        );
+        assert_eq!(
+            h.current_weapon,
+            Some(CurrentWeapon {
+                is_active: true,
+                weapon_id: 16,
+                clip: 12,
+            })
+        );
+        assert_eq!(h.clips.get(&29), Some(&-1));
+
+        h.handle(
+            &um(
+                "CurWeapon",
+                CsUserMsg::CurWeapon {
+                    is_active: false,
+                    weapon_id: 0,
+                    clip_ammo: 0,
+                },
+            ),
+            0.0,
+        );
+        assert!(h.current_weapon.is_none());
+    }
+
+    #[test]
+    fn reset_menu_clears_open_menu_while_multipart_prefix_stays_open() {
+        let mut h = HudState::default();
+        h.handle(
+            &um(
+                "ShowMenu",
+                CsUserMsg::ShowMenu {
+                    keys_bitmask: 0b11,
+                    display_time: 10,
+                    multipart: false,
+                    text: "1. CT\n2. T\n".to_string(),
+                },
+            ),
+            0.0,
+        );
+        assert!(h.menu.is_some());
+
+        h.handle(
+            &um(
+                "ShowMenu",
+                CsUserMsg::ShowMenu {
+                    keys_bitmask: 0,
+                    display_time: 0,
+                    multipart: false,
+                    text: String::new(),
+                },
+            ),
+            0.0,
+        );
+        assert!(h.menu.is_none());
+
+        h.handle(
+            &um(
+                "ShowMenu",
+                CsUserMsg::ShowMenu {
+                    keys_bitmask: 0b11,
+                    display_time: 10,
+                    multipart: true,
+                    text: String::new(),
+                },
+            ),
+            0.0,
+        );
+        assert!(h.menu.as_ref().is_some_and(|m| m.multipart));
     }
 }

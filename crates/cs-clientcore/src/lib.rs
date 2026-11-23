@@ -1,11 +1,11 @@
 //! `cs-clientcore`: the platform-free core of a Protocol 48 client.
 //!
-//! This part holds the connection (handshake, netchan, sign-on), the client cvars and console
-//! commands that steer it, the resource list with its precache tables, file consistency and
-//! downloads. Entity storage, interpolation, prediction and the HUD state come in later tasks
-//! of phase 3. Nothing here reads a clock, a file or a socket: time is an argument, packets go
-//! through `cs_transport::PacketTransport` and game files through [`ResourceFiles`], so the
-//! crate builds for `wasm32-unknown-unknown`.
+//! This crate holds the connection (handshake, netchan, sign-on), client cvars and console
+//! commands, the resource list with its precache tables, file consistency and downloads, entity
+//! storage and interpolation, movement prediction, and client-side effects / HUD state. Nothing
+//! here reads a clock, a file or a socket: time is an argument, packets go through
+//! `cs_transport::PacketTransport` and game files through [`ResourceFiles`], so the crate
+//! builds for `wasm32-unknown-unknown`.
 
 pub mod commands;
 pub mod connection;
@@ -25,6 +25,7 @@ pub use commands::{CMD_FILTERABLE, CMD_PRIVILEGED, CMD_STUFFTEXT_OK, CommandRegi
 pub use connection::{
     CONSISTENCY_REASON, ConnState, ConnStats, Connection, ConnectionConfig, ConsistencyPolicy,
     DatagramTap, MAX_CMDRATE, MESSAGE_LOG_CAPACITY, MIN_CMDRATE, NO_SERVERINFO_REASON,
+    ViewAngleUpdate,
 };
 pub use cvars::{ClientCvars, Cvar};
 pub use entities::{ClientEntity, EntityStore, ModelKind};
