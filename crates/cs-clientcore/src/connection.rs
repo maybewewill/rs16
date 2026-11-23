@@ -29,7 +29,7 @@ use cs_proto48::handshake::{
 use cs_proto48::info::InfoString;
 use cs_proto48::messages::{
     MoveVarsMsg, PacketEntitiesMsg, ServerInfoMsg, SvcMessage, SvcParseContext, WeaponRecords, clc,
-    entity_schema_name, parse_svc_stream, write_clc_cvarvalue2, write_clc_delta,
+    entity_schema_name, parse_svc_stream_partial, write_clc_cvarvalue2, write_clc_delta,
     write_clc_fileconsistency, write_clc_move, write_clc_resourcelist, write_clc_stringcmd,
 };
 use cs_proto48::netchan::{FRAGMENT_C2S_SIZE, NetChan, SplitPacketAssembler};
@@ -37,12 +37,23 @@ use cs_transport::{PacketTransport, PeerAddr};
 
 use crate::commands::{CommandRegistry, ConsoleCommand, split_lines, tokenize};
 use crate::cvars::{CVAR_PRIVILEGED, CVAR_PROTECTED, CVAR_USERINFO, ClientCvars};
+use crate::frames::{ClientFrames, FrameOutcome};
 use crate::precache::PrecacheTables;
 use crate::resources::{AllFilesPresent, ResourceFiles, ResourceManager, parse_file_stream};
 
-/// Sign-on stages (`SIGNONS` in Xash `client.h`): after `svc_signonnum` 1 and the first
-/// entity frame the client is active.
-pub const SIGNONS: u8 = 2;
+/// Reliable bytes the connection lets pile up unacknowledged before it gives the server up:
+/// stuffed commands forwarded to a server that does not answer, mostly.
+pub const MAX_RELIABLE_BACKLOG: usize = 64 * 1024;
+/// Console commands waiting for the shell before the connection gives up on it.
+pub const MAX_SHELL_COMMANDS: usize = 1024;
+/// Opcodes [`Connection::opcode_log`] keeps at least (it drops the oldest half past twice this).
+pub const OPCODE_LOG_CAPACITY: usize = 65536;
+/// Seconds a sign-on may go without the server taking a step (server info, resource list,
+/// sign-on number, a file) before the client leaves; any datagram counts while a download
+/// is pending.
+pub const SIGNON_TIMEOUT: f64 = 30.0;
+/// Seconds the downloads of one sign-on may take in all, however many bytes keep coming.
+pub const DOWNLOAD_TIMEOUT: f64 = 300.0;
 /// A connectionless handshake packet is resent when no answer arrived within this time.
 const HANDSHAKE_RESEND: f64 = 1.0;
 /// Previously sent commands repeated in every `clc_move` as backups.
@@ -157,6 +168,8 @@ pub struct Connection<T: PacketTransport> {
     next_send_at: f64,
     server_info: Option<ServerInfoMsg>,
     entities: BTreeMap<u16, GoldSrcEntityState>,
+    /// Task 4 hook: frame ring, entity store and interpolation (`frames.rs`).
+    frames: ClientFrames,
     client_data: Option<GoldSrcClientData>,
     /// The `weapon_data_t` list of the last `svc_clientdata` received.
     weapon_records: WeaponRecords,
@@ -182,6 +195,12 @@ pub struct Connection<T: PacketTransport> {
     awaiting_resources: bool,
     console: VecDeque<String>,
     shell_commands: VecDeque<ConsoleCommand>,
+    /// When the sign-on last advanced; `None` until the next pump stamps it.
+    signon_progress: Option<f64>,
+    /// When the downloads of this sign-on started waiting; `None` when none wait.
+    download_started: Option<f64>,
+    /// Bytes the netchan had buffered of unfinished fragment streams at the last packet.
+    buffered_fragments: usize,
     full_server_info: String,
     tap: Option<Box<dyn DatagramTap>>,
     tap_error: Option<std::io::Error>,
@@ -218,6 +237,7 @@ impl<T: PacketTransport> Connection<T> {
             next_send_at: f64::NEG_INFINITY,
             server_info: None,
             entities: BTreeMap::new(),
+            frames: ClientFrames::new(),
             client_data: None,
             weapon_records: WeaponRecords::new(),
             userinfos: BTreeMap::new(),
@@ -236,6 +256,9 @@ impl<T: PacketTransport> Connection<T> {
             awaiting_resources: false,
             console: VecDeque::new(),
             shell_commands: VecDeque::new(),
+            signon_progress: None,
+            download_started: None,
+            buffered_fragments: 0,
             full_server_info: String::new(),
             tap: None,
             tap_error: None,
@@ -306,6 +329,24 @@ impl<T: PacketTransport> Connection<T> {
                 }
             }
             ConnState::Signon | ConnState::InGame => {
+                if self.state == ConnState::Signon {
+                    if self
+                        .download_started
+                        .is_some_and(|t| self.awaiting_resources && now - t > DOWNLOAD_TIMEOUT)
+                    {
+                        self.disconnect_with(format!(
+                            "downloads did not finish within {DOWNLOAD_TIMEOUT} seconds"
+                        ));
+                        return;
+                    }
+                    let since = *self.signon_progress.get_or_insert(now);
+                    if now - since > SIGNON_TIMEOUT {
+                        self.disconnect_with(format!(
+                            "signon timed out after {SIGNON_TIMEOUT} seconds without progress"
+                        ));
+                        return;
+                    }
+                }
                 if now >= self.next_send_at {
                     self.send_netchan_packet(now);
                     self.next_send_at = now + self.command_interval();
@@ -346,8 +387,20 @@ impl<T: PacketTransport> Connection<T> {
     }
 
     fn queue_reliable(&mut self, bytes: &[u8]) {
-        if let Some(chan) = self.chan.as_mut() {
-            chan.write_reliable(bytes);
+        let Some(chan) = self.chan.as_mut() else {
+            return;
+        };
+        if chan.pending_reliable_bytes() + bytes.len() > MAX_RELIABLE_BACKLOG {
+            self.disconnect_with("reliable message queue overflow".to_string());
+            return;
+        }
+        chan.write_reliable(bytes);
+    }
+
+    /// Ends the connection with `reason` unless it already ended.
+    fn disconnect_with(&mut self, reason: String) {
+        if !self.state.is_terminal() {
+            self.state = ConnState::Disconnected(reason);
         }
     }
 
@@ -364,6 +417,8 @@ impl<T: PacketTransport> Connection<T> {
         if self.cvars.set(name, value).is_none() {
             return;
         }
+        // Task 4 hook: ex_interp / cl_nointerp / cl_updaterate may have changed.
+        self.frames.apply_cvars(&self.cvars);
         let Some(var) = self.cvars.find(name) else {
             return;
         };
@@ -489,7 +544,13 @@ impl<T: PacketTransport> Connection<T> {
                 _ => self.print("Usage: fullserverinfo <complete info string>"),
             },
             "setinfo" | "userinfo" => self.setinfo(&cmd),
-            _ => self.shell_commands.push_back(cmd),
+            _ => {
+                if self.shell_commands.len() >= MAX_SHELL_COMMANDS {
+                    self.disconnect_with("console command flood: the shell does not take them".to_string());
+                } else {
+                    self.shell_commands.push_back(cmd);
+                }
+            }
         }
     }
 
@@ -611,6 +672,16 @@ impl<T: PacketTransport> Connection<T> {
 
     pub fn entities(&self) -> &BTreeMap<u16, GoldSrcEntityState> {
         &self.entities
+    }
+
+    /// Task 4 hook: the frame ring, the entity store and the clock.
+    pub fn frames(&self) -> &ClientFrames {
+        &self.frames
+    }
+
+    /// Task 4 hook: advance the clock (`advance`) and list the visible entities (`emit`).
+    pub fn frames_mut(&mut self) -> &mut ClientFrames {
+        &mut self.frames
     }
 
     /// Spawn baselines received for the current map, decoded, by entity number.
@@ -787,25 +858,34 @@ impl<T: PacketTransport> Connection<T> {
         };
         self.ctx.last_incoming_seq = (incoming.sequence & 0xFF) as u8;
 
+        // While a download is pending, progress is fragment bytes arriving (or a finished
+        // file), not just any datagram: a server that sends nothing useful times out.
+        let buffered = self.chan.as_ref().map_or(0, |c| c.incoming_buffered_bytes());
+        if self.resources.pending_downloads() > 0 && buffered > self.buffered_fragments {
+            self.signon_progress = Some(now);
+        }
+        self.buffered_fragments = buffered;
+        // A stream that does not parse to its end still yields the messages before the bad
+        // one; the rest of that stream is lost (no message boundary), the connection goes on.
         let mut failed = false;
         let streams = std::iter::once(incoming.payload).chain(incoming.completed_normal_stream);
         for stream in streams {
-            match parse_svc_stream(&stream, &mut self.ctx) {
-                Ok(messages) => {
-                    for message in messages {
-                        self.opcode_log.push(message.opcode());
-                        self.log_message(&message);
-                        self.handle_svc(message, now);
-                    }
-                }
-                Err(_) => failed = true,
+            let (messages, error) = parse_svc_stream_partial(&stream, &mut self.ctx);
+            failed |= error.is_some();
+            for message in messages {
+                self.opcode_log.push(message.opcode());
+                self.log_message(&message);
+                self.handle_svc(message, now);
             }
+        }
+        if self.opcode_log.len() > 2 * OPCODE_LOG_CAPACITY {
+            self.opcode_log.drain(..OPCODE_LOG_CAPACITY);
         }
         if failed {
             self.stats.parse_errors += 1;
         }
         if let Some(file) = incoming.completed_file_stream {
-            self.on_file_stream(&file);
+            self.on_file_stream(&file, now);
         }
     }
 
@@ -828,11 +908,20 @@ impl<T: PacketTransport> Connection<T> {
 
     fn handle_svc(&mut self, message: SvcMessage, now: f64) {
         let signon = self.state == ConnState::Signon;
+        // Task 4 hook: every parsed message goes to the frame store first.
+        if matches!(message, SvcMessage::PacketEntities(_)) {
+            self.frames.apply_cvars(&self.cvars);
+        }
+        let sequence = self.chan.as_ref().map_or(0, |c| c.incoming_sequence);
+        let frame_outcome =
+            self.frames
+                .handle(&message, &self.ctx, &self.precache, sequence, now);
         match message {
             SvcMessage::Disconnect(reason) if !self.state.is_terminal() => {
                 self.state = ConnState::Disconnected(reason.trim_end_matches('\n').to_string());
             }
             SvcMessage::ServerInfo(info) => {
+                self.signon_progress = Some(now);
                 self.server_info = Some(*info);
                 if signon {
                     self.send_stringcmd("sendres");
@@ -848,13 +937,26 @@ impl<T: PacketTransport> Connection<T> {
             SvcMessage::ResourceList {
                 resources,
                 consistency_indices,
-            } if signon => self.on_resource_list(&resources, &consistency_indices),
-            SvcMessage::ResourceLocation(text) => self.resources.add_download_locations(&text),
+            } if signon => {
+                self.signon_progress = Some(now);
+                self.on_resource_list(&resources, &consistency_indices, now);
+            }
+            SvcMessage::ResourceLocation(text) => {
+                if let Err(reason) = self.resources.add_download_locations(&text) {
+                    self.disconnect_with(reason);
+                }
+            }
             SvcMessage::SignonNum(n) => {
+                self.signon_progress = Some(now);
                 self.signon_num = n;
                 if signon && n == 1 {
                     self.send_stringcmd("sendents");
                 }
+            }
+            // Task 4 hook: an update the frame store refused is not acknowledged (the server
+            // then sends a full one).
+            SvcMessage::PacketEntities(_) if matches!(frame_outcome, FrameOutcome::Refused(_)) => {
+                self.last_entity_seq = None;
             }
             SvcMessage::PacketEntities(update) => self.apply_entities(&update, now),
             SvcMessage::ClientData { parsed, .. } => {
@@ -909,7 +1011,9 @@ impl<T: PacketTransport> Connection<T> {
         &mut self,
         resources: &[cs_proto48::messages::ResourceEntry],
         consistency_indices: &[u16],
+        now: f64,
     ) {
+        self.download_started = Some(now);
         if self.cfg.consistency == ConsistencyPolicy::Refuse && !consistency_indices.is_empty() {
             self.state = ConnState::Disconnected(CONSISTENCY_REASON.to_string());
             return;
@@ -919,7 +1023,8 @@ impl<T: PacketTransport> Connection<T> {
             return;
         }
         self.precache.add(resources);
-        if let Err(reason) = self.resources.begin(resources, consistency_indices) {
+        let spawn_count = self.server_info.as_ref().map_or(0, |i| i.spawn_count);
+        if let Err(reason) = self.resources.begin(resources, consistency_indices, spawn_count) {
             self.state = ConnState::Disconnected(reason);
             return;
         }
@@ -932,6 +1037,9 @@ impl<T: PacketTransport> Connection<T> {
     fn request_missing(&mut self) {
         let allow = self.cvars.float("cl_allowdownload") > 0.0;
         let outcome = self.resources.batch_request(allow);
+        for line in outcome.skipped {
+            self.print(line);
+        }
         if let Some(path) = outcome.fatal {
             self.state = ConnState::Disconnected(format!(
                 "missing required file {path} (the server does not allow it to be fetched, or downloads are off)"
@@ -965,17 +1073,23 @@ impl<T: PacketTransport> Connection<T> {
         self.send_spawn();
     }
 
-    /// A file arrived through the file stream (`CL_ProcessFile`).
-    fn on_file_stream(&mut self, stream: &[u8]) {
+    /// A file arrived through the file stream (`CL_ProcessFile`). Only a file this client asked
+    /// for with `dlfile` is kept: the name must match a pending request, which settles it
+    /// before anything is stored. Anything else a server sends is dropped.
+    fn on_file_stream(&mut self, stream: &[u8], now: f64) {
         let Some(file) = parse_file_stream(stream) else {
-            self.print("file fragment received with a bad header or path, ignoring");
+            self.print("file fragment received with a bad header, name or size, ignoring");
             return;
         };
+        if !self.resources.file_received(&file.name) {
+            self.print(format!("unrequested file {} ignored", file.name));
+            return;
+        }
+        self.signon_progress = Some(now);
         if !self.files.store(&file.name, &file.data) && !self.files.exists(&file.name) {
             self.print(format!("could not keep downloaded file {}", file.name));
         }
-        let matched = self.resources.file_received(&file.name);
-        if matched && self.awaiting_resources && self.state == ConnState::Signon {
+        if self.awaiting_resources && self.state == ConnState::Signon {
             self.request_missing();
         }
     }
@@ -1003,6 +1117,7 @@ impl<T: PacketTransport> Connection<T> {
     /// channel, user infos, stats, opcode log, cvars and the caller's `force_delta_seq` stay.
     fn forget_map(&mut self) {
         self.entities.clear();
+        self.frames.reset();
         self.ctx.baselines.clear();
         self.ctx.instance_baselines.clear();
         self.ctx.entity_frames.clear();
@@ -1017,6 +1132,8 @@ impl<T: PacketTransport> Connection<T> {
         self.precache.clear();
         self.awaiting_resources = false;
         self.signon_num = 0;
+        self.signon_progress = None;
+        self.download_started = None;
     }
 
     /// Replaces the entity view with the complete frame the parser rebuilt from this update.

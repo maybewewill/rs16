@@ -37,6 +37,118 @@ pub struct MdlDrawInstance<'a> {
     pub attached_model: Option<&'a str>,
 }
 
+/// A studio entity of the scene API.
+pub struct StudioInstance<'a> {
+    pub model_path: &'a str,
+    pub transform: Mat4,
+    pub sequence: i32,
+    /// `entity_state_t::frame`.
+    pub frame: f32,
+    pub animtime: f32,
+    pub framerate: f32,
+    /// Client time in seconds.
+    pub now: f32,
+    pub body: i32,
+    pub light_rgb: Vec3,
+}
+
+enum SeqSel<'a> {
+    Name(&'a str),
+    Index(usize),
+}
+
+enum FrameSel {
+    /// Seconds since the animation start (legacy path), multiplied by the sequence fps.
+    TimeSec(f32),
+    Entity {
+        frame: f32,
+        animtime: f32,
+        framerate: f32,
+        now: f32,
+    },
+}
+
+struct InnerInst<'a> {
+    model_path: &'a str,
+    transform: Mat4,
+    seq: SeqSel<'a>,
+    frame: FrameSel,
+    loop_anim: bool,
+    light_rgb: Vec3,
+    flip_winding: bool,
+    attached_model: Option<&'a str>,
+    body: i32,
+}
+
+/// `STUDIO_LOOPING` sequence flag.
+pub const STUDIO_LOOPING: i32 = 1;
+
+/// Animation frame of a studio entity: port of `R_StudioEstimateFrame` (Xash3D FWGS
+/// `ref/gl/gl_studio.c:565-590`, read 2026-11-23, interpolation on).
+///
+/// `frame` is the 0..255 entity frame byte scaled to `numframes - 1` (0 when the sequence has at
+/// most one frame); the time since `animtime` advances it at `framerate * fps`. Looping
+/// sequences wrap modulo `numframes - 1`, others clamp to `numframes - 1.001`.
+pub fn studio_frame(
+    frame: f32,
+    animtime: f32,
+    framerate: f32,
+    now: f32,
+    fps: f32,
+    numframes: usize,
+    looping: bool,
+) -> f32 {
+    // C computes `dfdt` in double and the frame in float.
+    let dfdt = if now < animtime {
+        0.0
+    } else {
+        f64::from(now - animtime) * f64::from(framerate) * f64::from(fps)
+    };
+    let span = numframes.saturating_sub(1) as f64;
+    let mut f = if numframes <= 1 {
+        0.0
+    } else {
+        f64::from(frame * span as f32 / 256.0)
+    };
+    f += dfdt;
+    if looping {
+        if numframes > 1 {
+            f -= ((f / span) as i64) as f64 * span;
+        }
+        if f < 0.0 {
+            f += span;
+        }
+    } else {
+        if f >= span - 1.001 {
+            f = span - 1.001;
+        }
+        if f < 0.0 {
+            f = 0.0;
+        }
+    }
+    f as f32
+}
+
+/// Submodel of body part `index` selected by the entity's `body` value:
+/// `(body / base) % submodel_count`, where `base` is the product of the submodel counts of the
+/// earlier body parts (assumption: the studio compiler's layout, first part varies fastest).
+pub fn bodypart_submodel(
+    parts: &[cs_assets::mdl::MdlBodyPart],
+    index: usize,
+    body: i32,
+) -> Option<&cs_assets::mdl::MdlSubModel> {
+    let part = parts.get(index)?;
+    let count = part.submodels.len() as i64;
+    if count == 0 {
+        return None;
+    }
+    let base: i64 = parts[..index]
+        .iter()
+        .try_fold(1i64, |acc, p| acc.checked_mul((p.submodels.len() as i64).max(1)))?;
+    let pick = (i64::from(body.max(0)) / base) % count;
+    part.submodels.get(pick as usize)
+}
+
 struct CachedGpuModel {
     mdl: StudioModel,
     tex_bgs: Vec<(wgpu::BindGroup, bool)>, // (bind_group, alpha_test)
@@ -323,6 +435,69 @@ impl MdlRenderer {
         gamma: f32,
         brightness: f32,
     ) -> PreparedMdlPass {
+        let inner: Vec<InnerInst<'_>> = instances
+            .iter()
+            .map(|i| InnerInst {
+                model_path: i.model_path,
+                transform: i.transform,
+                seq: SeqSel::Name(i.sequence_hint),
+                frame: FrameSel::TimeSec(i.anim_time_sec),
+                loop_anim: i.loop_anim,
+                light_rgb: i.light_rgb,
+                flip_winding: i.flip_winding,
+                attached_model: i.attached_model,
+                body: 0,
+            })
+            .collect();
+        self.prepare_inner(device, queue, vfs, &inner, view_proj, gamma, brightness)
+    }
+
+    /// Skin and upload studio model entities of the scene API (sequence index, entity frame,
+    /// body group), for one render pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_studio(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        vfs: &Vfs,
+        instances: &[StudioInstance<'_>],
+        view_proj: Mat4,
+        gamma: f32,
+        brightness: f32,
+    ) -> PreparedMdlPass {
+        let inner: Vec<InnerInst<'_>> = instances
+            .iter()
+            .map(|i| InnerInst {
+                model_path: i.model_path,
+                transform: i.transform,
+                seq: SeqSel::Index(i.sequence.max(0) as usize),
+                frame: FrameSel::Entity {
+                    frame: i.frame,
+                    animtime: i.animtime,
+                    framerate: i.framerate,
+                    now: i.now,
+                },
+                loop_anim: true,
+                light_rgb: i.light_rgb,
+                flip_winding: false,
+                attached_model: None,
+                body: i.body,
+            })
+            .collect();
+        self.prepare_inner(device, queue, vfs, &inner, view_proj, gamma, brightness)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_inner(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        vfs: &Vfs,
+        instances: &[InnerInst<'_>],
+        view_proj: Mat4,
+        gamma: f32,
+        brightness: f32,
+    ) -> PreparedMdlPass {
         let mut all_verts: Vec<MdlGpuVertex> = Vec::new();
         let mut draws: Vec<PreparedDraw> = Vec::new();
         let mut uniform_bytes: Vec<u8> = Vec::new();
@@ -339,22 +514,44 @@ impl MdlRenderer {
                 continue;
             };
 
-            let seq_idx = cached
-                .mdl
-                .find_sequence(inst.sequence_hint)
-                .unwrap_or(0);
+            let seq_idx = match inst.seq {
+                SeqSel::Name(name) => cached.mdl.find_sequence(name).unwrap_or(0),
+                SeqSel::Index(i) if i < cached.mdl.sequences.len() => i,
+                SeqSel::Index(_) => 0,
+            };
             let fps = cached
                 .mdl
                 .sequences
                 .get(seq_idx)
                 .map(|s| s.fps)
                 .unwrap_or(30.0);
-            let frame = inst.anim_time_sec * fps;
-            let bones = cached.mdl.evaluate_bones_ex(seq_idx, frame, inst.loop_anim);
+            let (frame, loop_anim) = match inst.frame {
+                FrameSel::TimeSec(t) => (t * fps, inst.loop_anim),
+                FrameSel::Entity {
+                    frame,
+                    animtime,
+                    framerate,
+                    now,
+                } => {
+                    let (numframes, looping) = cached
+                        .mdl
+                        .sequences
+                        .get(seq_idx)
+                        .map(|s| (s.num_frames, s.flags & STUDIO_LOOPING != 0))
+                        .unwrap_or((1, false));
+                    // The estimate already wrapped or clamped the frame.
+                    (
+                        studio_frame(frame, animtime, framerate, now, fps, numframes, looping),
+                        false,
+                    )
+                }
+            };
+            let bones = cached.mdl.evaluate_bones_ex(seq_idx, frame, loop_anim);
 
             let mut push_model = |m_key: &str, cached_m: &CachedGpuModel, m_bones: &[Mat4]| {
-                for bp in &cached_m.mdl.bodyparts {
-                    let Some(sub) = bp.submodels.first() else {
+                for bi in 0..cached_m.mdl.bodyparts.len() {
+                    let Some(sub) = bodypart_submodel(&cached_m.mdl.bodyparts, bi, inst.body)
+                    else {
                         continue;
                     };
                     for mesh in &sub.meshes {
@@ -512,4 +709,58 @@ pub fn viewmodel_transform(
 pub fn player_model_transform(origin: Vec3, yaw_deg: f32, _crouched: bool) -> Mat4 {
     let rot = Quat::from_rotation_z(yaw_deg.to_radians());
     Mat4::from_rotation_translation(rot, origin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cs_assets::mdl::{MdlBodyPart, MdlSubModel};
+
+    fn part(n: usize) -> MdlBodyPart {
+        MdlBodyPart {
+            name: String::new(),
+            submodels: (0..n)
+                .map(|i| MdlSubModel {
+                    name: format!("s{i}"),
+                    meshes: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn body_selects_submodels_per_part() {
+        let parts = [part(3), part(2)];
+        let name = |i, body| bodypart_submodel(&parts, i, body).map(|s| s.name.clone());
+        assert_eq!(name(0, 0).as_deref(), Some("s0"));
+        assert_eq!(name(0, 4).as_deref(), Some("s1"));
+        assert_eq!(name(1, 0).as_deref(), Some("s0"));
+        // base of part 1 is 3: body 3..5 -> second submodel.
+        assert_eq!(name(1, 3).as_deref(), Some("s1"));
+        assert_eq!(name(1, 5).as_deref(), Some("s1"));
+        assert_eq!(name(0, -7).as_deref(), Some("s0"));
+        assert!(bodypart_submodel(&parts, 2, 0).is_none());
+        assert!(bodypart_submodel(&[part(0)], 0, 0).is_none());
+    }
+
+    #[test]
+    fn studio_frame_follows_estimate_frame() {
+        // frame byte 128 of a 41-frame sequence: 128 * 40 / 256 = 20.
+        assert_eq!(studio_frame(128.0, 10.0, 1.0, 10.0, 30.0, 41, false), 20.0);
+        // one second at fps 30 advances 30 frames: 20 + 30 = 50 wraps modulo 40 -> 10.
+        assert_eq!(studio_frame(128.0, 10.0, 1.0, 11.0, 30.0, 41, true), 10.0);
+        // non-looping clamps to numframes - 1.001.
+        assert_eq!(
+            studio_frame(128.0, 10.0, 1.0, 11.0, 30.0, 41, false),
+            (40.0f64 - 1.001) as f32
+        );
+        // framerate 0 freezes the animation at the scaled frame byte.
+        assert_eq!(studio_frame(64.0, 10.0, 0.0, 15.0, 30.0, 41, true), 10.0);
+        // animtime in the future: no negative advance.
+        assert_eq!(studio_frame(0.0, 12.0, 1.0, 11.0, 30.0, 41, true), 0.0);
+        // single-frame sequences: the frame term is 0; the engine still adds the time term when
+        // looping (bone evaluation ignores it for one-frame sequences) and clamps otherwise.
+        assert_eq!(studio_frame(200.0, 0.0, 1.0, 5.0, 30.0, 1, true), 150.0);
+        assert_eq!(studio_frame(200.0, 0.0, 1.0, 5.0, 30.0, 1, false), 0.0);
+    }
 }

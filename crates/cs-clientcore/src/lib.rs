@@ -10,14 +10,20 @@
 pub mod commands;
 pub mod connection;
 pub mod cvars;
+pub mod entities;
+pub mod frames;
+pub mod interp;
 pub mod precache;
 pub mod resources;
 
-pub use commands::{CMD_FILTERABLE, CMD_PRIVILEGED, CommandRegistry, ConsoleCommand};
+pub use commands::{CMD_FILTERABLE, CMD_PRIVILEGED, CMD_STUFFTEXT_OK, CommandRegistry, ConsoleCommand};
 pub use connection::{
     CONSISTENCY_REASON, ConnState, ConnStats, Connection, ConnectionConfig, ConsistencyPolicy,
-    DatagramTap, MAX_CMDRATE, MESSAGE_LOG_CAPACITY, MIN_CMDRATE, NO_SERVERINFO_REASON, SIGNONS,
+    DatagramTap, MAX_CMDRATE, MESSAGE_LOG_CAPACITY, MIN_CMDRATE, NO_SERVERINFO_REASON,
 };
 pub use cvars::{ClientCvars, Cvar};
+pub use entities::{ClientEntity, EntityStore, ModelKind};
+pub use frames::{ClientClock, ClientFrames, DeltaRefusal, Frame, FrameOutcome, FrameRing};
+pub use interp::{EmitInputs, EmitResult, EntityKind, InterpSettings, VisibleEntity};
 pub use precache::{PrecacheEntry, PrecacheTables};
 pub use resources::{AllFilesPresent, ResourceFiles, ResourceManager, res_type};
