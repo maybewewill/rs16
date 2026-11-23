@@ -569,6 +569,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cs-clientcore"
+version = "0.1.0"
+dependencies = [
+ "cs-cvar",
+ "cs-engine",
+ "cs-proto48",
+ "cs-transport",
+ "glam",
+]
+
+[[package]]
 name = "cs-cvar"
 version = "0.1.0"
 
@@ -579,6 +590,7 @@ dependencies = [
  "cs-assets",
  "cs-cvar",
  "cs-engine",
+ "cs-pm",
  "cs-probe",
  "cs-proto48",
  "cs-transport",
@@ -623,9 +635,19 @@ name = "cs-platform"
 version = "0.1.0"
 
 [[package]]
+name = "cs-pm"
+version = "0.1.0"
+dependencies = [
+ "cs-assets",
+ "cs-vfs",
+ "glam",
+]
+
+[[package]]
 name = "cs-probe"
 version = "0.1.0"
 dependencies = [
+ "cs-clientcore",
  "cs-platform",
  "cs-proto48",
  "cs-transport",
@@ -667,6 +689,7 @@ dependencies = [
  "cs-assets",
  "cs-cvar",
  "cs-engine",
+ "cs-pm",
  "cs-probe",
  "cs-proto48",
  "cs-sim",
