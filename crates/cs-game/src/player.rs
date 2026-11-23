@@ -23,8 +23,8 @@
 //!
 //! ## Known gaps
 //!
-//! Not ported yet, each a later task: the flinch animations, the shield, the
-//! bomb and grenade flags of `TakeDamage`, and the VIP. Bullets and the damage they do
+//! Not ported yet, each a later task: the flinch animations, the shield, and the
+//! bomb and grenade flags of `TakeDamage`. Bullets and the damage they do
 //! (`TraceAttack`, `TakeDamage`, `Pain`) are in [`crate::bullets`] and here.
 //!
 //! The flashlight (`impulse 100`, the battery and its `Flashlight`/`FlashBat` messages), the
@@ -905,7 +905,11 @@ pub(crate) fn userinfo_changed(g: &mut GameState, eng: &mut EngineApi<'_>, slot:
     };
     p.vgui_menus = vgui;
     p.show_hints = hints;
-    let model = model_name(p.team, p.class);
+    let model = if p.is_vip {
+        "vip"
+    } else {
+        model_name(p.team, p.class)
+    };
     if eng.client_key(slot, "model") != Some(model) {
         eng.set_client_key(slot, "model", model);
     }
@@ -944,7 +948,7 @@ pub(crate) fn disconnect(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
 }
 
 /// The model name of a team and appearance choice (`CBasePlayer::SetPlayerModel`).
-fn model_name(team: Team, class: u8) -> &'static str {
+pub(crate) fn model_name(team: Team, class: u8) -> &'static str {
     match (team, class) {
         (Team::Ct, 2) => "gsg9",
         (Team::Ct, 3) => "sas",
@@ -994,10 +998,16 @@ pub(crate) fn spawn(
     if g.players.get(index).is_none_or(Option::is_none) {
         return false;
     }
+    let is_vip = g.players[index].as_ref().is_some_and(|p| p.is_vip);
     let id = eng.client_edict(slot);
     set_player_classname(eng, slot);
     // `GetPlayerSpawnSpot`.
-    let (origin, angles) = match select_spawn_point(g, eng, id, spawn_team) {
+    let spot = if is_vip {
+        crate::world::select_vip_spawn_point(g, eng, id)
+    } else {
+        select_spawn_point(g, eng, id, spawn_team)
+    };
+    let (origin, angles) = match spot {
         Some(spot) => {
             let v = eng.ent(spot);
             (
@@ -1022,7 +1032,8 @@ pub(crate) fn spawn(
         p.armor = 0.0;
         p.kevlar = ArmorType::None;
         p.has_night_vision = false;
-        p.has_defuser = false;
+        // `m_bHasDefuser` is not touched here: `RemoveAllItems` (through `GiveDefaultItems`)
+        // takes the kit with `RemoveDefuser`, which tells the client (player.cpp 1854, 10618).
         // `Spawn` (player.cpp:6030-6039) starts the client's cached `m_iClientHideHUD` over
         // only for a player killed before (or under `REGAMEDLL_FIXES`, not vanilla), so a
         // joiner's first update sends no `HideWeapon`.
@@ -1080,12 +1091,16 @@ pub(crate) fn spawn(
     // `Spawn` (player.cpp 5841-5843): a player without a shield has `HITGROUP_SHIELD_DISABLED`
     // (1) in `gamestate`, so the engine's studio traces skip the shield's hit box.
     let shield_state = if p.owns_shield { HITGROUP_SHIELD_ENABLED } else { HITGROUP_SHIELD_DISABLED };
-    let body = u8::from(p.has_defuser);
+    let body = if is_vip { 0 } else { u8::from(p.has_defuser) };
 
     if eng.ent(id).is_some_and(|v| v.modelindex == 0) {
         eng.set_model(id, "models/player.mdl");
     }
-    eng.set_client_key(slot, "model", model_name(team, class));
+    eng.set_client_key(
+        slot,
+        "model",
+        if is_vip { "vip" } else { model_name(team, class) },
+    );
     if let Some(v) = eng.ent_mut(id) {
         v.solid = SOLID_SLIDEBOX;
         v.movetype = MOVETYPE_WALK;
@@ -1150,6 +1165,13 @@ pub(crate) fn spawn(
     // `SetProgressBarTime(0)` (player.cpp:6085-6092, read 2026-11-22), before `ResetMaxSpeed`.
     set_progress_bar_time(g, eng, slot, 0);
     reset_max_speed(g, eng, slot);
+    if is_vip {
+        if let Some(p) = g.players[index].as_mut() {
+            p.kevlar = ArmorType::VestHelm;
+            p.armor = crate::vip::VIP_ARMOR;
+        }
+        crate::hint::hint_message(g, eng, slot, "#Hint_you_are_the_vip", true, true);
+    }
     if let Some(p) = g.players[index].as_mut() {
         p.num_spawns += 1;
     }
@@ -1173,8 +1195,8 @@ pub(crate) fn spawn(
 }
 
 /// `CBasePlayer::ResetMaxSpeed`: 900 for an observer, 1 while the round is in its freeze period
-/// (nobody moves), else the active item's `GetMaxSpeed()`, or [`NO_ITEM_MAX_SPEED`] with none.
-/// (The VIP's 227 is not ported.)
+/// (nobody moves), 227 for the VIP, else the active item's `GetMaxSpeed()`, or
+/// [`NO_ITEM_MAX_SPEED`] with none.
 pub(crate) fn reset_max_speed(g: &GameState, eng: &mut EngineApi<'_>, slot: u8) {
     let item = g
         .players
@@ -1189,11 +1211,18 @@ pub(crate) fn reset_max_speed(g: &GameState, eng: &mut EngineApi<'_>, slot: u8) 
 pub(crate) fn apply_max_speed(g: &GameState, eng: &mut EngineApi<'_>, slot: u8, item: Option<f32>) {
     let id = eng.client_edict(slot);
     let freeze = g.rules.is_freeze_period();
+    let is_vip = g
+        .players
+        .get(usize::from(slot))
+        .and_then(Option::as_ref)
+        .is_some_and(|p| p.is_vip);
     if let Some(v) = eng.ent_mut(id) {
         v.max_speed = if v.iuser1 != 0 {
             OBSERVER_MAX_SPEED
         } else if freeze {
             FROZEN_MAX_SPEED
+        } else if is_vip {
+            crate::vip::VIP_MAX_SPEED
         } else {
             item.unwrap_or(NO_ITEM_MAX_SPEED)
         };
@@ -2263,11 +2292,10 @@ pub(crate) fn take_damage_from_grenade(
 /// rest of the damage goes through at `armor / bonus`. Then `Pain`, `int(flDamage)` goes to
 /// [`monster_take_damage`], and the time-based damage counters of the hit's kinds reset.
 ///
-/// Left out: the VIP's halved ratio and the shield's added 0.2 (VIP and shield tasks), the
-/// teammate-attack message (`#Game_teammate_attack`) and `m_flLastAttackedTeammate`, `m_lastDamageAmount`,
-/// `m_bKilledByBomb`/`m_bKilledByGrenade` (bomb task), `LogAttack`, bots, the career tasks and
-/// the director/`HLTV`
-/// messages.
+/// The VIP's halved armor ratio and `m_bKilledByBomb`/`m_bKilledByGrenade` (the bomb and grenade
+/// death flags) are ported. Left out: the shield's added 0.2 (no shield), the teammate-attack
+/// message (`#Game_teammate_attack`) and `m_flLastAttackedTeammate`, `m_lastDamageAmount`,
+/// `LogAttack`, bots, the career tasks and the director/`HLTV` messages.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn take_damage_with(
     g: &mut GameState,
@@ -2305,6 +2333,9 @@ pub(crate) fn take_damage_with(
         .is_some_and(|v| v.classname == "grenade");
 
     let mut ratio = ARMOR_RATIO;
+    if g.players[index].as_ref().is_some_and(|p| p.is_vip) {
+        ratio *= 0.5;
+    }
     let bonus = ARMOR_BONUS;
     let mut damage = damage;
 
@@ -2524,6 +2555,11 @@ pub(crate) fn kill(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) -> bool
     }
     // `Killed(pev, GIB_NEVER)`: no inflictor was set, so the death notice names the world.
     killed(g, eng, slot, Some(id), None, None);
+    // `if (m_pVIP == this) m_iConsecutiveVIP = 10` (`player.cpp` 10979, read 2026-11-23): a VIP's
+    // suicide forces a new VIP next round.
+    if g.rules.vip_slot == Some(slot) {
+        g.rules.consecutive_vip = 10;
+    }
     true
 }
 
@@ -2556,8 +2592,12 @@ pub(crate) fn client_kill(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) 
 /// animating on the plain player model, lies down (`view_ofs` -8, `DEAD_DYING`, not solid, off
 /// the ground), its HUD health and weapon go, the field of view resets, the rules look at the
 /// teams again, it counts as not killed, the buy zone icon goes and `PlayerDeathThink` takes it
-/// over. A player that carries the C4 drops it and one with a defuser loses it
-/// (`DropPlayerItem("weapon_c4")`, `RemoveDefuser`: tasks 4 and 5, so nothing happens yet).
+/// over. A player that carries the C4 drops it (`DropPlayerItem("weapon_c4")`); one with a
+/// defuser loses it (`RemoveDefuser`) and `GiveNamedItem("item_thighpack")` spawns a kit at its
+/// feet. Quirk kept: `GiveNamedItem` also dispatches the kit's touch to the player, but
+/// `CItem::ItemTouch` refuses a player whose `deadflag != DEAD_NO` (`items.cpp` 111, read
+/// 2026-11-23) and `Disappear` has just set `DEAD_DYING`, so the kit lies on the floor for the
+/// other CTs and the escaped CT does not get it back.
 ///
 /// Not ported: `DetachTank` (there is no `func_tank`), the `CSound` reset of the player's sound
 /// slot (the game has no sound entity), `SetSuitUpdate(nullptr, ...)` (no suit sentence queue).
@@ -2569,6 +2609,7 @@ pub(crate) fn disappear(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     }
     let player_model = eng.model_index("models/player.mdl");
     if let Some(p) = g.players[index].as_mut() {
+        p.alive = false;
         // `m_fSequenceFinished = TRUE`.
         p.anim.sequence_finished = true;
         // `m_iClientHealth = 0`, and `SendFOV(0)`: `m_iClientFOV = m_iFOV = 0`.
@@ -3179,6 +3220,7 @@ pub(crate) fn client_command(
         "ignoremsg" => crate::chat::ignore_msg_command(g, eng, slot),
         "timeleft" => rules::timeleft_command(g, eng, slot),
         "listmaps" => rules::listmaps_command(g, eng, slot),
+        "become_vip" => crate::vip::become_vip_command(g, eng, slot),
         _ => {
             // Distinct commands, so the order of `ClientCommand_` (`ignorerad`, the observer
             // commands, then the living player's) does not matter.
