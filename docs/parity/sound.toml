@@ -1,6 +1,8 @@
 # GoldSrc audio engine parity (weight 4).
-# Closed in Phase 9 across `crates/cs-client/src/audio/`, `crates/cs-web/src/state.rs`, `web/audio.js`,
+# Implemented in Phase 9 across `crates/cs-client/src/audio/`, `crates/cs-web/src/state.rs`, `web/audio.js`,
 # `crates/cs-proto48`, `crates/cs-engine`, `crates/cs-game`, and `crates/cs-clientcore`.
+# `tested` means our own tests assert the behaviour. The phase-9 exit check (a blind comparison of
+# recordings with the original on three scenes) has not been done, so no item is `verified`.
 
 [[item]]
 id = "sound_wav_2d_playback"
@@ -60,7 +62,7 @@ evidence = "crates/cs-game/src/env.rs (volstart/pitch/fadein/fadeout/spinup/spin
 [[item]]
 id = "sound_soundfade_and_stopsound"
 status = "tested"
-evidence = "crates/cs-client/src/audio/mixer.rs::SoundFadeState; crates/cs-proto48/src/messages.rs::tests::voice_roomtype_stopsound_roundtrip; crates/cs-client/tests/phase9_sound.rs::soundfade_cdtrack_mp3_commands_and_real_mp3_decode, channels_priorities_alter_and_stopsound"
+evidence = "crates/cs-client/src/audio/mixer.rs (SoundFadeState, stop_channel, stop_all); crates/cs-proto48/src/messages.rs::tests::voice_roomtype_stopsound_roundtrip; crates/cs-client/tests/phase9_sound.rs::soundfade_cdtrack_mp3_commands_and_real_mp3_decode, channels_priorities_alter_and_stopsound"
 
 [[item]]
 id = "sound_cdtrack_and_mp3_commands"
