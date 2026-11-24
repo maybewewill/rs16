@@ -2188,6 +2188,7 @@ pub(crate) fn is_hitting_shield(
     dot < -0.87
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn trace_attack(
     g: &mut GameState,
     eng: &mut EngineApi<'_>,
@@ -3347,6 +3348,8 @@ pub(crate) fn client_command(
         "ignoremsg" => crate::chat::ignore_msg_command(g, eng, slot),
         "timeleft" => rules::timeleft_command(g, eng, slot),
         "listmaps" => rules::listmaps_command(g, eng, slot),
+        "votemap" => rules::votemap_command(g, eng, slot, argv),
+        "vote" => rules::vote_command(g, eng, slot, argv),
         "become_vip" => crate::vip::become_vip_command(g, eng, slot),
         _ => {
             // Distinct commands, so the order of `ClientCommand_` (`ignorerad`, the observer
