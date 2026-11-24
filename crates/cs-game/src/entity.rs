@@ -446,18 +446,33 @@ pub fn create_entity(classname: &str) -> Option<Box<dyn GameEntity>> {
         #[cfg(feature = "test-hooks")]
         "test_use_counter" => Box::new(crate::zones::UseCounter),
         "func_wall" => Box::new(StaticBrush::new("func_wall", BrushKind::Solid)),
-        "func_door" => Box::new(StaticBrush::new("func_door", BrushKind::Door)),
-        "func_water" => Box::new(StaticBrush::new("func_water", BrushKind::Door)),
-        "func_door_rotating" => {
-            Box::new(StaticBrush::new("func_door_rotating", BrushKind::RotatingDoor))
-        }
-        "func_breakable" => Box::new(StaticBrush::new("func_breakable", BrushKind::Solid)),
-        "func_button" => Box::new(StaticBrush::new("func_button", BrushKind::Solid)),
+        "func_door" => Box::new(crate::doors::FuncDoor::new("func_door")),
+        "func_water" => Box::new(crate::doors::FuncDoor::new("func_water")),
+        "func_door_rotating" => Box::new(crate::doors::FuncDoorRotating::default()),
+        "momentary_door" => Box::new(crate::doors::MomentaryDoor::default()),
+        "func_button" => Box::new(crate::buttons::FuncButton::default()),
+        "func_rot_button" => Box::new(crate::buttons::FuncRotButton::default()),
+        "momentary_rot_button" => Box::new(crate::buttons::MomentaryRotButton::default()),
+        "button_target" => Box::new(crate::buttons::ButtonTarget::default()),
+        "func_breakable" => Box::new(crate::breakables::FuncBreakable::default()),
+        "func_wall_toggle" => Box::new(crate::breakables::FuncWallToggle::default()),
+        "func_friction" => Box::new(crate::breakables::FuncFriction::default()),
+        "func_rotating" => Box::new(crate::breakables::FuncRotating::default()),
+        "func_pendulum" => Box::new(crate::breakables::FuncPendulum::default()),
+        "func_grencatch" => Box::new(crate::breakables::FuncGrenCatch::default()),
+        "func_weaponcheck" => Box::new(crate::breakables::FuncWeaponCheck::default()),
+        "func_guntarget" => Box::new(crate::breakables::FuncGunTarget::default()),
         "func_plat" => Box::new(crate::movers::FuncPlat::default()),
+        "func_platrot" => Box::new(crate::movers::FuncPlatRot::default()),
         "func_train" => Box::new(crate::movers::FuncTrain::default()),
+        "func_tracktrain" => Box::new(crate::movers::FuncTrackTrain::default()),
+        "func_traincontrols" => Box::new(crate::movers::FuncTrainControls::default()),
+        "func_vehicle" => Box::new(crate::movers::FuncVehicle::default()),
+        "func_vehiclecontrols" => Box::new(crate::movers::FuncVehicleControls::default()),
         "func_pushable" => Box::new(crate::movers::FuncPushable::default()),
         "func_conveyor" => Box::new(crate::movers::FuncConveyor::default()),
         "path_corner" => Box::new(crate::movers::PathCorner::default()),
+        "path_track" => Box::new(crate::movers::PathTrack::default()),
         "func_illusionary" => Box::new(StaticBrush::new("func_illusionary", BrushKind::Illusionary)),
         #[cfg(feature = "test-hooks")]
         "test_dispatch" => Box::new(DispatchProbe(ProbeMode::Plain)),
@@ -509,7 +524,50 @@ pub fn create_entity(classname: &str) -> Option<Box<dyn GameEntity>> {
         "grenade" => Box::new(crate::grenade::Grenade::default()),
         "spark_shower" => Box::new(crate::grenade::SparkShower),
         "spraycan" => Box::new(crate::spray::SprayCan),
-        other => Box::new(crate::inventory::WorldWeapon::of_class(other)?),
+        "env_sprite" => Box::new(crate::env::EnvSprite::default()),
+        "env_glow" => Box::new(crate::env::EnvGlow),
+        "env_bombglow" => Box::new(crate::env::EnvBombGlow::default()),
+        "cycler" => Box::new(crate::env::Cycler::new("cycler")),
+        "cycler_sprite" => Box::new(crate::env::Cycler::new("cycler_sprite")),
+        "bodyque" => Box::new(crate::env::BodyQue),
+        "beam" => Box::new(crate::env::BeamEntity::new("beam")),
+        "env_beam" => Box::new(crate::env::BeamEntity::new("env_beam")),
+        "env_lightning" => Box::new(crate::env::BeamEntity::new("env_lightning")),
+        "env_laser" => Box::new(crate::env::BeamEntity::new("env_laser")),
+        "env_spark" => Box::new(crate::env::EnvSpark::default()),
+        "env_shake" => Box::new(crate::env::EnvShake::default()),
+        "env_fade" => Box::new(crate::env::EnvFade::default()),
+        "env_explosion" => Box::new(crate::env::EnvExplosion::default()),
+        "env_render" => Box::new(crate::env::EnvRender::default()),
+        "env_message" => Box::new(crate::env::EnvMessage::default()),
+        "env_shooter" => Box::new(crate::env::EnvShooter::new("env_shooter")),
+        "gibshooter" => Box::new(crate::env::EnvShooter::new("gibshooter")),
+        "env_debris" => Box::new(crate::env::EnvShooter::new("env_debris")),
+        "env_blood" => Box::new(crate::env::EnvBlood::default()),
+        "env_bubbles" => Box::new(crate::env::EnvBubbles::default()),
+        "env_funnel" => Box::new(crate::env::EnvFunnel),
+        "env_fog" => Box::new(crate::env::EnvFog::default()),
+        "env_rain" => Box::new(crate::env::EnvWeather::new("env_rain")),
+        "func_rain" => Box::new(crate::env::EnvWeather::new("func_rain")),
+        "env_snow" => Box::new(crate::env::EnvWeather::new("env_snow")),
+        "func_snow" => Box::new(crate::env::EnvWeather::new("func_snow")),
+        "light" => Box::new(crate::env::Light::new("light")),
+        "light_spot" => Box::new(crate::env::Light::new("light_spot")),
+        "light_environment" => Box::new(crate::env::LightEnvironment),
+        "ambient_generic" => Box::new(crate::env::AmbientGeneric::default()),
+        "env_sound" => Box::new(crate::env::EnvSound::default()),
+        "speaker" => Box::new(crate::env::Speaker::default()),
+        "soundent" => Box::new(crate::env::SoundEnt),
+        "item_kevlar" => Box::new(crate::items::ItemArmor::new(false)),
+        "item_assaultsuit" => Box::new(crate::items::ItemArmor::new(true)),
+        "item_generic" => Box::new(crate::items::ItemGeneric),
+        other => {
+            if let Some(ammo) = crate::items::AmmoPickupEntity::for_class(other) {
+                Box::new(ammo)
+            } else {
+                Box::new(crate::inventory::WorldWeapon::of_class(other)?)
+            }
+        }
     };
     Some(entity)
 }
@@ -788,7 +846,7 @@ mod tests {
             create_entity("monster_scientist").unwrap().classname(),
             "hostage_entity"
         );
-        for unknown in ["", "light", "FUNC_WALL", "func_buyzones", "worldspawn "] {
+        for unknown in ["", "nonexistent_class", "FUNC_WALL", "func_buyzones", "worldspawn "] {
             assert!(create_entity(unknown).is_none(), "{unknown:?}");
         }
     }

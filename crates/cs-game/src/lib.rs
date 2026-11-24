@@ -12,11 +12,15 @@
 //! and the spectators watch through [`observer`].
 
 pub mod bots;
+pub mod breakables;
 pub mod bullets;
+pub mod buttons;
 pub mod buy;
 pub mod chat;
+pub mod doors;
 pub mod encoders;
 pub mod entity;
+pub mod env;
 pub mod fullpack;
 pub mod grenade;
 mod hint;
@@ -26,6 +30,7 @@ pub mod hud_misc;
 pub mod intro;
 pub mod inventory;
 pub mod io;
+pub mod items;
 pub mod mapcycle;
 pub mod menus;
 mod messages;
@@ -699,6 +704,20 @@ impl CsGame {
         });
     }
 
+    /// Damages entity `id` as `TakeDamage` for tests (`test-hooks`).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn test_damage_entity(
+        &mut self,
+        eng: &mut EngineApi<'_>,
+        id: EdictId,
+        attacker: Option<EdictId>,
+        damage: f32,
+        bits: u32,
+    ) -> bool {
+        entity::take_damage_of(&mut self.state, eng, id, attacker, attacker, damage, bits)
+    }
+
     /// Uses the entity `id` with `activator` (`USE_USE`). For tests only (cargo feature
     /// `test-hooks`).
     #[cfg(feature = "test-hooks")]
@@ -728,7 +747,9 @@ impl CsGame {
         let id = eng.client_edict(slot);
         if let Some(v) = eng.ent_mut(id) {
             v.velocity = Vec3::ZERO;
-            v.flags &= !cs_engine::consts::FL_ONGROUND;
+            v.basevelocity = Vec3::ZERO;
+            v.friction = 1.0;
+            v.flags &= !(cs_engine::consts::FL_ONGROUND | cs_engine::consts::FL_BASEVELOCITY);
         }
         eng.set_origin(id, origin);
         true
@@ -826,6 +847,25 @@ impl GameDll for CsGame {
         }
         if classname == "worldspawn" {
             world::precache_briefing(eng, &self.state.briefings);
+        }
+        match classname {
+            "env_fog" => {
+                let color = keys
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("rendercolor"))
+                    .map_or([128, 128, 128], |(_, v)| env::parse_rgb(v));
+                let density = keys
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("density"))
+                    .map_or(0.001, |(_, v)| world::atof(v));
+                self.state.map_fog = Some((color, density));
+            }
+            "env_rain" | "func_rain" => self.state.weather = 1,
+            "env_snow" | "func_snow" => self.state.weather = 2,
+            "bodyque" => self.state.bodyque.push(id),
+            _ => {}
         }
         true
     }
