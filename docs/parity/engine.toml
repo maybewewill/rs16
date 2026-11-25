@@ -1,7 +1,7 @@
 [[item]]
 id = "a2s_queries"
 status = "tested"
-evidence = "crates/cs-engine/src/oob.rs::tests::a2s_without_challenge_gets_nine_byte_challenge, a2s_with_accepted_challenge_returns_server_info, server_to_client_packets_are_ignored (A2A_PING); crates/cs-engine/tests/lifecycle.rs::frame_after_shutdown_does_nothing (after Server::shutdown a frame reads no datagram, so a query is not answered; queries are answered through Server::frame before that, not asserted by a test of their own); challenge rule and reply contents unverified against the original server browser, see docs/parity/checklists/phase1-original-client.md table row 7"
+evidence = "crates/cs-engine/src/oob.rs::tests::a2s_without_challenge_gets_nine_byte_challenge, a2s_with_accepted_challenge_returns_server_info, server_to_client_packets_are_ignored, query_rate_limiter_enforces_per_ip_and_global_windows (A2A_PING & retail max_queries_* sliding window); crates/cs-engine/tests/lifecycle.rs::frame_after_shutdown_does_nothing (after Server::shutdown a frame reads no datagram, so a query is not answered; queries are answered through Server::frame before that, not asserted by a test of their own); challenge rule and reply contents unverified against the original server browser, see docs/parity/checklists/phase1-original-client.md table row 7"
 
 [[item]]
 id = "changelevel"
@@ -66,7 +66,7 @@ evidence = "crates/cs-engine/src/usercmd.rs::tests::budget_grants_only_accrued_t
 [[item]]
 id = "oob_rate_limit"
 status = "tested"
-evidence = "crates/cs-engine/src/oob.rs::tests::limiter_caps_burst, limiter_evicts_least_recently_touched_address, random_and_truncated_datagrams_never_panic_or_amplify; crates/cs-engine/tests/connectionless.rs::random_connectionless_datagrams_from_many_addresses, challenge_burst_from_one_address_is_limited (fails without the per-address limiter), challenges_from_many_addresses_share_a_global_budget (OOB_GLOBAL_REPLIES_PER_SEC); accepted deviation from the plan: a reply to a datagram without a valid challenge can be larger than the datagram (a 23-byte getchallenge gets up to 32 bytes); the rule is at most 64 bytes before a valid challenge, roughly twice the request; burst, refill rate and the global budget are working assumptions, unverified against a real server"
+evidence = "crates/cs-engine/src/oob.rs::tests::limiter_caps_burst, limiter_evicts_least_recently_touched_address, random_and_truncated_datagrams_never_panic_or_amplify, query_rate_limiter_enforces_per_ip_and_global_windows, connect_with_bad_or_missing_challenge_is_rejected, connect_with_wrong_protocol_is_rejected; crates/cs-engine/src/server.rs::tests::rejects_more_than_five_pending_connections_from_same_ip; crates/cs-engine/tests/connectionless.rs::random_connectionless_datagrams_from_many_addresses, challenge_burst_from_one_address_is_limited, challenges_from_many_addresses_share_a_global_budget; retail query limits (max_queries_sec=3.0, max_queries_sec_global=30, max_queries_window=60) and per-IP pending connection cap (5) match swds.dll:FUN_1020b250/FUN_10205640/FUN_10206040"
 
 [[item]]
 id = "pings"
@@ -273,7 +273,7 @@ evidence = "900+ delta updates of the original HLDS parsed with 0 errors and 20 
 [[item]]
 id = "clientcore_interpolation"
 status = "tested"
-evidence = "crates/cs-clientcore/tests/frames.rs::interpolates_between_two_frames, angles_are_interpolated_along_the_short_way, nointerp_snaps, a_teleport_snaps_and_ef_nointerp_resets_the_latched_state, local_player_is_not_interpolated; ran on the original HLDS stream without errors (Part A of docs/parity/checklists/phase3-clientcore.md), not compared with the original client's picture"
+evidence = "crates/cs-clientcore/src/interp.rs::tests::apply_cvars_quantizes_min_ms_resets_low_updaterate_and_caps_spectator; crates/cs-clientcore/tests/frames.rs::interpolates_between_two_frames, angles_are_interpolated_along_the_short_way, nointerp_snaps, a_teleport_snaps_and_ef_nointerp_resets_the_latched_state, local_player_is_not_interpolated; ran on the original HLDS stream without errors (Part A of docs/parity/checklists/phase3-clientcore.md), not compared with the original client's picture"
 
 [[item]]
 id = "clientcore_move_prediction"
@@ -384,3 +384,25 @@ evidence = "crates/cs-amxx/src/amxxfile.rs::tests::parse_compressed_amxx_contain
 id = "hltv_proxy"
 status = "tested"
 evidence = "crates/cs-hltv/src/delay.rs::tests::withholds_frames_until_delay_expires_and_releases_in_order, late_join_signon_replays_headers_and_time_aligned_userinfo, bounded_capacity_evicts_oldest_and_preserves_state, negative_or_nan_delay_clamps_to_zero; crates/cs-hltv/src/proxy.rs::tests::upstream_hltv_handshake_a2s_info_director_delay_and_demo_recording, password_and_capacity_limits_reject_unauthorized_spectators; crates/cs-hltv/src/main.rs::tests::parses_cli_flags_and_defaults, rejects_invalid_cli_flags"
+
+# Phase 13 ("Beyond Original") engine & operations items
+
+[[item]]
+id = "beyond_web_admin_and_rcon_http"
+status = "tested"
+evidence = "crates/cs-server/src/admin_http.rs::tests::constant_time_compare_and_auth_guards, routes_status_players_replays_rcon_and_invite, reads_http_post_with_content_length_and_caps_oversized; crates/cs-server/src/proto48.rs::tests::parses_phase13_admin_replay_and_embed_flags, admin_http_endpoints_replays_stats_rcon_and_servers_work_over_ws_transport"
+
+[[item]]
+id = "beyond_round_replays_and_match_stats"
+status = "tested"
+evidence = "crates/cs-server/src/replays.rs::tests::records_valid_hldemo_v5_per_round_and_enforces_ring_buffer, match_stats_tracker_computes_adr_hs_assists_objectives_mvp_and_json; crates/cs-server/src/proto48.rs::tests::admin_http_endpoints_replays_stats_rcon_and_servers_work_over_ws_transport"
+
+[[item]]
+id = "beyond_xdg_macos_steamdeck_discovery"
+status = "tested"
+evidence = "crates/cs-platform/src/xdg.rs::tests::resolves_xdg_and_platform_config_and_data_dirs, detects_steam_deck_from_env_gamescope_and_steamos_release, discovers_linux_flatpak_deck_sd_and_macos_steam_half_life_dirs; crates/cs-vfs/src/lib.rs::tests::xdg_discovery_preserves_cs16_gamedir_priority_and_resolves_configs"
+
+[[item]]
+id = "beyond_perf_bench_harness"
+status = "tested"
+evidence = "xtask/src/bench.rs::tests::parses_bench_flags_and_rejects_invalid, bench_smoke_measures_32_player_ticks_and_delta_packets"

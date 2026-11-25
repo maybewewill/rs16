@@ -2324,8 +2324,18 @@ fn monster_take_damage(
         return false;
     }
     // Do the damage.
+    let attacker_slot = attacker
+        .and_then(|a| player_slot(g, eng, a))
+        .map(|s| s as u8);
     let Some(p) = g.players[index].as_mut() else { return false };
     p.health -= damage;
+    if damage > 0.0 {
+        eng.emit_stat_event(cs_engine::GameStatEvent::Damage {
+            attacker_slot,
+            victim_slot: slot,
+            damage: damage as u32,
+        });
+    }
     // `m_bitsDamageType |= bitsDamageType` is the first thing `CBaseMonster::TakeDamage` does.
     p.damage_bits |= bits;
     // What the `Damage` message reports (`CBaseMonster::TakeDamage`, ReGameDLL
@@ -2814,6 +2824,7 @@ fn killed(
     if !killed_by_bomb {
         score::player_killed(g, eng, slot, attacker, inflictor, attacker_weapon);
     }
+    crate::bots::on_player_killed(g, eng, slot);
     // `NVGToggle 0` to the player and to the observers that watch it in first person.
     observer::killed_night_vision(g, eng, slot);
     // `SetAnimation(PLAYER_DIE)` (player.cpp:2360): the death sequence, and (vanilla) a first
