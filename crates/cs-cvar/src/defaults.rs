@@ -141,6 +141,7 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     reg.register("room_off", "0", arch, "Disable EAX/DSP room reverb presets (0 or 1)");
     reg.register("s_show", "0", CVarFlags::NONE, "Show active mixer sound channels (0 or 1)");
     reg.register("s_occfactor", "0", arch, "Wall sound occlusion attenuation factor (0..1; 0 = classic unmuffled GoldSrc)");
+    reg.register("snd_occlusion", "0", arch, "Enable wall-occlusion audio low-pass filtering (0 = classic retail GoldSrc unmuffled, 1 = on)");
     reg.register("s_lerping", "1", arch, "Linear interpolation of sound samples during resampling (0 or 1)");
     reg.register("suitvolume", "0.25", arch, "HEV suit/VOX speech volume multiplier (0..1)");
     reg.register("voice_enable", "1", arch, "Enable incoming/outgoing voice chat (0 or 1)");
@@ -523,7 +524,7 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     reg.register("r_detailtextures", "0", arch, "Enable detail textures on BSP surfaces");
     reg.register("r_lighting_modulate", "0.6", CVarFlags::NONE, "Studio lighting modulation scale");
     reg.register("r_prefertexturefiltering", "1", arch, "Prefer linear texture filtering");
-    reg.register("r_refdll", "gl", arch, "[compat] Renderer backend DLL selector");
+    reg.register("r_refdll", "auto", arch, "Renderer GPU backend selector (auto/vulkan/dx12/metal/gl)");
     reg.register("r_showtree", "0", CVarFlags::NONE, "Debug show BSP tree traversal");
     reg.register("r_sprite_lerping", "1", arch, "Interpolate sprite animation frames");
     reg.register("r_sprite_lighting", "1", arch, "Apply world lighting to sprites");
