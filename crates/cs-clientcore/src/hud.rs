@@ -389,8 +389,12 @@ pub struct HudState {
     pub scenario_received_at: f64,
     /// `Geiger` radiation distance byte (`range / 4`; `0` or `>= 250` = silent).
     pub geiger_range: u8,
-    /// `Train` HUD gear indicator (`0` off, `1..=5` speed gear).
+    /// `Train` message byte (`0` off, `n` draws frame `n - 1` of `sprites/%d_train.spr`).
     pub train_speed: u8,
+    /// `BotProgress` bar (`CSProgressBar`), `None` while hidden.
+    pub bot_progress: Option<crate::cz_hud::BotProgress>,
+    /// `Tutor*` window state (gated off in stock cstrike, see [`crate::cz_hud::TutorHud`]).
+    pub tutor: crate::cz_hud::TutorHud,
     pub night_vision: bool,
     pub flashlight_on: bool,
     pub flash_battery: u8,
@@ -479,6 +483,8 @@ impl Default for HudState {
             scenario_received_at: 0.0,
             geiger_range: 0,
             train_speed: 0,
+            bot_progress: None,
+            tutor: crate::cz_hud::TutorHud::default(),
             night_vision: false,
             flashlight_on: false,
             flash_battery: 100,
@@ -1124,7 +1130,8 @@ impl HudState {
                 self.screen_shake = None;
                 self.status_icons.clear();
                 self.geiger_range = 0;
-                self.train_speed = 0;
+                // `CHudTrain::Reset` is an empty slot and `VidInit` only drops the sprite
+                // handle: `ResetHUD` does not clear the train indicator (client.dll 0x10069b50).
             }
             CsUserMsg::InitHud => self.initialized = true,
             // `HLTV(0, 0)` is CS 1.6's `NewRound` broadcast; clear round-scoped corpses cleanly.
@@ -1155,6 +1162,13 @@ impl HudState {
                         self.train_speed = gear;
                     }
                 }
+                "BotProgress" => {
+                    crate::cz_hud::apply_bot_progress(&mut self.bot_progress, payload);
+                }
+                "TutorText" => self.tutor.text(payload),
+                "TutorLine" => self.tutor.line(payload),
+                "TutorState" => self.tutor.state(payload),
+                "TutorClose" => self.tutor.close(payload),
                 _ => {
                     self.unknown_total = self.unknown_total.saturating_add(1);
                     if self.unknown_messages.len() >= UNKNOWN_CAPACITY {
@@ -1428,7 +1442,7 @@ impl ClientEffects {
                 EventFx::CreateExplo | EventFx::Unhandled => {}
             }
         }
-        self.step_geiger(env);
+        self.step_geiger_at(env.time, env.local_player, env.local_origin);
         self.hud.prune_corpses(env.time, self.corpse_stay);
         let frametime = self
             .last_update
@@ -1447,14 +1461,20 @@ impl ClientEffects {
         fired
     }
 
+    /// Public tick entry for `CHudGeiger::Think` (`cl_dll/geiger.cpp`), throttled by
+    /// `geiger_next_time` so calling alongside [`ClientEffects::update`] never double-emits.
+    pub fn step_geiger(&mut self, now: f64) {
+        self.step_geiger_at(now, 0, Vec3::ZERO);
+    }
+
     /// `CHudGeiger::Think` (`cl_dll/geiger.cpp`): emits `player/geiger1..6.wav` clicks whose
     /// frequency and volume increase as radiation distance (`geiger_range * 4`) decreases.
-    fn step_geiger(&mut self, env: &FxEnv) {
+    fn step_geiger_at(&mut self, now: f64, local_player: u16, local_origin: Vec3) {
         let range = u32::from(self.hud.geiger_range) * 4;
-        if range == 0 || range >= 800 || env.time < self.geiger_next_time {
+        if range == 0 || range >= 800 || now < self.geiger_next_time {
             return;
         }
-        self.geiger_next_time = env.time + 0.08;
+        self.geiger_next_time = now + 0.08;
         let (pct, vol, pool): (i32, f32, &[&str]) = if range > 600 {
             (2, 0.40, &["player/geiger1.wav", "player/geiger2.wav"])
         } else if range > 500 {
@@ -1528,9 +1548,9 @@ impl ClientEffects {
             let pick = self.rng.long(0, pool.len() as i32 - 1) as usize;
             self.sounds.push(SoundCommand::Start(SoundStart::by_name(
                 pool[pick],
-                env.local_player,
+                local_player,
                 chan::STATIC,
-                env.local_origin,
+                local_origin,
                 vol,
                 ATTN_NORM,
                 PITCH_NORM,

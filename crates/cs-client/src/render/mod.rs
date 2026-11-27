@@ -4,11 +4,13 @@
 
 pub mod bsp_renderer;
 pub mod decal_renderer;
+pub mod fsr;
 pub mod fx_renderer;
 pub mod gamma;
 pub mod lighting;
 pub mod mdl_renderer;
 pub mod particles;
+pub mod rtx;
 pub mod scene;
 pub mod skybox;
 pub mod sprite_renderer;
@@ -20,9 +22,11 @@ use std::sync::Arc;
 
 use cs_assets::bsp::{BspDlight, BspMap};
 use cs_assets::gamma::GoldSrcGammaConfig;
+use cs_assets::materials::MaterialTable;
 use cs_assets::scheme::SkyboxTextures;
 use cs_clientcore::hud::CustomDecalInfo;
 use cs_clientcore::tempents::DynamicLight;
+use cs_cvar::CVarRegistry;
 use cs_pm::collision::WorldCollision;
 use cs_vfs::Vfs;
 use egui_wgpu::ScreenDescriptor;
@@ -36,9 +40,11 @@ use crate::render::bsp_renderer::{
     BspDrawParams, BspRenderStats, BspRenderer, PreparedBrushEntity,
 };
 use crate::render::decal_renderer::{DecalRenderer, DecalSpawn};
+use crate::render::fsr::{FsrConfig, FsrQuality, FsrRenderer};
 use crate::render::fx_renderer::{FxBeam, FxDrawParams, FxPoint, FxRenderer};
 use crate::render::lighting::{GpuLightsUniform, TextureFilterMode, TextureUploadConfig};
 use crate::render::mdl_renderer::{DEFAULT_SKY_VEC, MdlPassParams, MdlRenderer, StudioInstance};
+use crate::render::rtx::{RtxConfig, RtxFrameParams, RtxRenderer};
 use crate::render::scene::{
     DrawLists, EntRenderMode, FxFadeTracker, ModelKind, ModelRegistry, SceneFrame, StudioDraw,
     build_draw_lists_tracked, collect_opaque_brush_colliders,
@@ -89,6 +95,15 @@ pub const DEFAULT_PREWARM_SPRITES: &[&str] = &[
     "sprites/muzzleflash1.spr",
     "sprites/muzzleflash2.spr",
     "sprites/muzzleflash3.spr",
+    "sprites/muzzleflash4.spr",
+    "sprites/wall_puff1.spr",
+    "sprites/wall_puff2.spr",
+    "sprites/wall_puff3.spr",
+    "sprites/wall_puff4.spr",
+    "sprites/black_smoke1.spr",
+    "sprites/black_smoke2.spr",
+    "sprites/black_smoke3.spr",
+    "sprites/black_smoke4.spr",
     "sprites/gas_puff_01.spr",
     "sprites/smokepuff.spr",
     "sprites/blood.spr",
@@ -100,7 +115,7 @@ pub const DEFAULT_PREWARM_SPRITES: &[&str] = &[
     "sprites/zerogxplode.spr",
 ];
 
-/// Common player, shell-casing, and grenade models pre-warmed at map load.
+/// Common player, shell-casing, gib, and grenade models pre-warmed at map load.
 pub const DEFAULT_PREWARM_MDLS: &[&str] = &[
     "models/player/urban/urban.mdl",
     "models/player/gsg9/gsg9.mdl",
@@ -114,6 +129,10 @@ pub const DEFAULT_PREWARM_MDLS: &[&str] = &[
     "models/rshell.mdl",
     "models/rshell_big.mdl",
     "models/shotgunshell.mdl",
+    "models/hgibs.mdl",
+    "models/glassgibs.mdl",
+    "models/woodgibs.mdl",
+    "models/metalplategibs.mdl",
     "models/w_hegrenade.mdl",
     "models/w_flashbang.mdl",
     "models/w_smokegrenade.mdl",
@@ -209,6 +228,9 @@ pub struct RenderSettings<'a> {
     pub gl_round_down: i32,
     pub fov_deg: f32,
     pub viewmodel_fov: f32,
+    /// `gl_widescreen_yfov`: `true` = Hor+ (`4:3` vertical FOV preserved, Build 10210 default),
+    /// `false` = classic Vert- (horizontal FOV fixed).
+    pub gl_widescreen_yfov: bool,
     pub aspect_mode: &'a str,
     pub texture_mode: TextureFilterMode,
     pub anisotropy: u16,
@@ -236,6 +258,7 @@ impl Default for RenderSettings<'static> {
             gl_round_down: 3,
             fov_deg: 90.0,
             viewmodel_fov: 90.0,
+            gl_widescreen_yfov: true,
             aspect_mode: "widescreen",
             texture_mode: TextureFilterMode::LinearMipmapLinear,
             anisotropy: 1,
@@ -355,6 +378,12 @@ pub struct Renderer {
     sky_vec: Vec3,
     sky_color: Option<[f32; 3]>,
     pub fx: FxRenderer,
+    pub fsr: FsrRenderer,
+    pub rtx: RtxRenderer,
+    fsr_config: FsrConfig,
+    rtx_config: RtxConfig,
+    material_table: Option<MaterialTable>,
+    last_render_dimensions: (u32, u32),
     pub egui_renderer: egui_wgpu::Renderer,
     pub adapter_name: String,
     pub backend_name: String,
@@ -485,6 +514,7 @@ impl Renderer {
             supported_present_modes,
             adapter_info.name,
             backend_name,
+            adapter_info.backend,
         )
     }
 
@@ -542,6 +572,7 @@ impl Renderer {
             vec![wgpu::PresentMode::Fifo],
             adapter_info.name,
             backend_name,
+            adapter_info.backend,
         )
     }
 
@@ -555,6 +586,7 @@ impl Renderer {
         supported_present_modes: Vec<wgpu::PresentMode>,
         adapter_name: String,
         backend_name: String,
+        backend: wgpu::Backend,
     ) -> Result<Self, String> {
         let format = config.format;
         let msaa_samples = 1;
@@ -566,6 +598,8 @@ impl Renderer {
         let mdl_scene = MdlRenderer::new(&device, format);
         let sprites = SpriteRenderer::new(&device, format);
         let fx = FxRenderer::new(&device, format);
+        let fsr = FsrRenderer::new(&device, format);
+        let rtx = RtxRenderer::new(&device, &queue, backend, format);
         let egui_renderer = egui_wgpu::Renderer::new(
             &device,
             format,
@@ -575,6 +609,7 @@ impl Renderer {
                 ..Default::default()
             },
         );
+        let init_dims = (config.width, config.height);
 
         Ok(Self {
             surface,
@@ -601,6 +636,12 @@ impl Renderer {
             sky_vec: DEFAULT_SKY_VEC,
             sky_color: None,
             fx,
+            fsr,
+            rtx,
+            fsr_config: FsrConfig::default(),
+            rtx_config: RtxConfig::default(),
+            material_table: None,
+            last_render_dimensions: init_dims,
             egui_renderer,
             adapter_name,
             backend_name,
@@ -717,6 +758,7 @@ impl Renderer {
         self.sky_color = sky_color;
         self.loaded_map = Some(map.clone());
         self.world_collision = Some(WorldCollision::from_bsp(map));
+        self.rtx.on_map_loaded(sky);
     }
 
     pub fn unload_map(&mut self) {
@@ -729,6 +771,170 @@ impl Renderer {
         self.sky_color = None;
         self.loaded_map = None;
         self.world_collision = None;
+        self.rtx.on_map_unloaded();
+    }
+
+    /// Configures AMD FidelityFX Super Resolution 1.0 (`r_fsr`, `r_fsr_quality`, `r_fsr_sharpness`).
+    pub fn set_fsr_config(&mut self, config: FsrConfig) {
+        self.fsr_config = config;
+        if !config.enabled {
+            self.fsr.release_targets();
+        }
+    }
+
+    pub fn fsr_config(&self) -> FsrConfig {
+        self.fsr_config
+    }
+
+    /// Configures real-time GPU BVH ray tracing (`r_rtx`, `r_rtx_shadows`, `r_rtx_reflections`, `r_rtx_gi`).
+    pub fn set_rtx_config(&mut self, config: RtxConfig) {
+        self.rtx_config = config;
+        if !config.is_enabled() {
+            self.rtx.release_screen_targets();
+        }
+    }
+
+    pub fn rtx_config(&self) -> RtxConfig {
+        self.rtx_config
+    }
+
+    /// Synchronizes both FSR 1.0 and RTX BVH settings directly from `CVarRegistry`.
+    pub fn sync_modern_graphics(&mut self, cvars: &CVarRegistry) {
+        let fsr_sharp = cvars.get_f32("r_fsr_sharpness");
+        self.set_fsr_config(FsrConfig {
+            enabled: cvars.get_bool("r_fsr"),
+            quality: FsrQuality::from_cvar(cvars.get_i32("r_fsr_quality")),
+            sharpness: if fsr_sharp.is_finite() {
+                fsr_sharp.clamp(0.0, 2.0)
+            } else {
+                0.2
+            },
+        });
+        self.set_rtx_config(RtxConfig {
+            mode: cvars.get_i32("r_rtx").clamp(0, 2),
+            shadows: cvars.get_bool("r_rtx_shadows"),
+            reflections: cvars.get_bool("r_rtx_reflections"),
+            gi: cvars.get_bool("r_rtx_gi"),
+        });
+    }
+
+    /// Returns whether the active GPU adapter supports real-time BVH ray tracing (`r_rtx`).
+    pub fn rtx_supported(&self) -> bool {
+        self.rtx.is_supported()
+    }
+
+    /// Human-readable reason when [`Self::rtx_supported`] is `false` (for `Options -> Video` tooltip).
+    pub fn rtx_unavailable_reason(&self) -> Option<&str> {
+        self.rtx.unavailable_reason()
+    }
+
+    /// Actual internal 3D scene resolution rendered during the most recent frame
+    /// (equals scaled FSR resolution when `r_fsr 1`, or native display size when `r_fsr 0`).
+    pub fn last_render_dimensions(&self) -> (u32, u32) {
+        self.last_render_dimensions
+    }
+
+    /// Duration (in milliseconds) of the most recent SAH BVH build.
+    pub fn last_rtx_bvh_build_ms(&self) -> f32 {
+        self.rtx.last_build_ms()
+    }
+
+    /// `(node_count, tri_count, max_depth, water_tri_count, glossy_tri_count)` of the uploaded BVH.
+    pub fn rtx_bvh_stats(&self) -> Option<(u32, u32, usize, usize, usize)> {
+        self.rtx.bvh_stats()
+    }
+
+    /// Lazily builds and uploads the RTX SAH BVH for the currently loaded map (also runs
+    /// automatically on the first rendered frame with `r_rtx > 0`).
+    pub fn ensure_rtx_bvh_built(&mut self, vfs: Option<&Vfs>) -> bool {
+        if !self.rtx.is_supported() {
+            return false;
+        }
+        let Some(ref map) = self.loaded_map else {
+            return false;
+        };
+        if self.material_table.is_none()
+            && let Some(v) = vfs
+        {
+            self.material_table = Some(MaterialTable::load(v));
+        }
+        let default_mats = MaterialTable::default();
+        let mats = self.material_table.as_ref().unwrap_or(&default_mats);
+        let lm_view = self.bsp.lightmap_texture_view();
+        self.rtx
+            .ensure_scene_uploaded(&self.device, &self.queue, map, lm_view.as_ref(), mats)
+    }
+
+    /// Reads back the headless offscreen color target as tightly packed RGBA8 pixels
+    /// `(width, height, rgba_bytes)` for GPU parity & visual-diff verification tests.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn readback_offscreen_rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
+        let tex = self.offscreen_tex.as_ref()?;
+        let w = self.config.width.max(1);
+        let h = self.config.height.max(1);
+        let unpadded_bpr = w * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cs16_readback_staging"),
+            size: (padded_bpr as u64) * (h as u64),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("cs16_readback_encoder"),
+            });
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(enc.finish()));
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().ok()?.ok()?;
+        let mapped = slice.get_mapped_range().ok()?;
+        let is_bgra = matches!(
+            self.config.format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            let row_start = (y * padded_bpr) as usize;
+            let row = &mapped[row_start..row_start + (w * 4) as usize];
+            for px in row.as_chunks::<4>().0 {
+                if is_bgra {
+                    rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                } else {
+                    rgba.extend_from_slice(px);
+                }
+            }
+        }
+        drop(mapped);
+        staging.unmap();
+        Some((w, h, rgba))
     }
 
     /// Override map-level `WaveHeight` (e.g. from `worldspawn` or server `sv_wateramp`).
@@ -743,6 +949,47 @@ impl Renderer {
     /// Map-level `WaveHeight` parsed from `worldspawn` (or overridden via [`Self::set_wave_height`]).
     pub fn map_wave_height(&self) -> f32 {
         self.map_wave_height
+    }
+
+    /// Compute a scenic camera overlooking the largest water surface in the currently loaded BSP
+    /// (used by `--ui aztec:water` headless visual-parity captures).
+    pub fn first_water_camera_view(&self) -> Option<Camera> {
+        let map = self.loaded_map.as_ref()?;
+        let mut best_center = None;
+        let mut best_area = 0.0f32;
+        for batch in &map.batches {
+            let first = batch.first_index as usize;
+            let end = first
+                .saturating_add(batch.index_count as usize)
+                .min(map.render_indices.len());
+            let mut idx = first;
+            while idx + 2 < end {
+                let v0 = map.render_vertices[map.render_indices[idx] as usize];
+                let v1 = map.render_vertices[map.render_indices[idx + 1] as usize];
+                let v2 = map.render_vertices[map.render_indices[idx + 2] as usize];
+                idx += 3;
+                if (v0.flags & cs_assets::bsp::SURF_FLAG_WATER) == 0 {
+                    continue;
+                }
+                let p0 = Vec3::from_array(v0.position);
+                let p1 = Vec3::from_array(v1.position);
+                let p2 = Vec3::from_array(v2.position);
+                let area = (p1 - p0).cross(p2 - p0).length() * 0.5;
+                if area > best_area {
+                    best_area = area;
+                    best_center = Some((p0 + p1 + p2) / 3.0);
+                }
+            }
+        }
+        let wc = best_center?;
+        let cam_pos = wc + Vec3::new(-140.0, -90.0, 95.0);
+        let dir = (wc - cam_pos).normalize();
+        Some(Camera {
+            position: cam_pos,
+            yaw_deg: dir.y.atan2(dir.x).to_degrees(),
+            pitch_deg: (-dir.z).asin().to_degrees().clamp(-60.0, 60.0),
+            roll_deg: 0.0,
+        })
     }
 
     /// Set sun lighting vector (`sv_skyvec`) and optional sun color (`sv_skycolor_r/g/b`, normalized 0..1)
@@ -949,14 +1196,42 @@ impl Renderer {
             &screen_desc,
         );
 
-        let (vx, vy, vw, vh) = compute_viewport(
-            self.config.width as f32,
-            self.config.height as f32,
-            settings.aspect_mode,
-        );
+        let use_fsr = self.fsr_config.enabled;
+        let want_rtx =
+            self.rtx_config.is_enabled() && self.rtx.is_supported() && self.bsp.has_map();
+        let use_rtx = if want_rtx {
+            self.ensure_rtx_bvh_built(scene.vfs)
+        } else {
+            self.rtx.release_screen_targets();
+            false
+        };
 
-        // Prepare dynamic 3D world models, FX, decals, lighting, MSAA and viewmodel
-        self.ensure_msaa_targets(settings.msaa_samples);
+        // When `r_rtx` is active, resolve 3D world to single-sampled color+depth for BVH depth reads;
+        // when `r_rtx == 0`, honor `gl_msaa` identically to vanilla GoldSrc.
+        let effective_msaa = if use_rtx { 1 } else { settings.msaa_samples };
+        self.ensure_msaa_targets(effective_msaa);
+
+        let (render_w, render_h) = if use_fsr {
+            self.fsr.ensure_targets(
+                &self.device,
+                self.config.width,
+                self.config.height,
+                self.fsr_config.quality,
+                effective_msaa,
+            )
+        } else {
+            self.fsr.release_targets();
+            (self.config.width.max(1), self.config.height.max(1))
+        };
+        self.last_render_dimensions = (render_w, render_h);
+
+        if use_rtx {
+            self.rtx
+                .ensure_screen_targets(&self.device, render_w, render_h);
+        }
+
+        let (vx, vy, vw, vh) =
+            compute_viewport(render_w as f32, render_h as f32, settings.aspect_mode);
 
         // Reset per-frame upload counters before preparing this frame.
         let _ = self.bsp.take_upload_bytes();
@@ -972,7 +1247,7 @@ impl Renderer {
         let mut prepared_scene_studio = None;
         let mut prepared_sprites = None;
 
-        let draw_lists: Option<DrawLists> = self.entity_scene.as_ref().map(|frame| {
+        let mut draw_lists: Option<DrawLists> = self.entity_scene.as_ref().map(|frame| {
             build_draw_lists_tracked(frame, &self.models, Some(&mut self.fx_fade_tracker))
         });
         self.bsp.set_skip_submodels(draw_lists.is_some());
@@ -1045,7 +1320,13 @@ impl Renderer {
             );
             self.bsp
                 .prepare_world_pvs(&self.device, &self.queue, camera.position, settings.r_vis);
-            let proj = camera.proj_matrix(vw, vh, settings.fov_deg, settings.aspect_mode);
+            let proj = camera.proj_matrix_yfov(
+                vw,
+                vh,
+                settings.fov_deg,
+                settings.aspect_mode,
+                settings.gl_widescreen_yfov,
+            );
             let view_mat = camera.view_matrix();
             let view_proj = proj * view_mat;
 
@@ -1081,12 +1362,14 @@ impl Renderer {
                 Some(&self.models),
             );
 
+            let mut vm_muzzle_atts: Option<[Vec3; 4]> = None;
             if let (Some(vfs), Some(vm)) = (scene.vfs, scene.viewmodel.as_ref()) {
-                let vm_proj = camera.viewmodel_proj_matrix_fov(
+                let vm_proj = camera.viewmodel_proj_matrix_yfov(
                     vw,
                     vh,
                     settings.viewmodel_fov,
                     settings.aspect_mode,
+                    settings.gl_widescreen_yfov,
                 );
                 let vm_vp = vm_proj * view_mat;
                 let vm_inst = StudioInstance {
@@ -1144,6 +1427,7 @@ impl Renderer {
                     std::slice::from_ref(&vm_inst),
                     &vm_params,
                 ));
+                vm_muzzle_atts = self.query_viewmodel_attachments(&vm_inst);
             }
 
             if let (Some(lists), Some(_)) = (&draw_lists, &self.entity_scene) {
@@ -1159,42 +1443,53 @@ impl Renderer {
             }
 
             if let (Some(lists), Some(frame), Some(vfs)) =
-                (&draw_lists, &self.entity_scene, scene.vfs)
+                (&mut draw_lists, &self.entity_scene, scene.vfs)
             {
-                let to_instance = |d: &StudioDraw| -> Option<StudioInstance<'_>> {
+                let to_instance = |d: &StudioDraw| -> Option<(u16, StudioInstance<'_>)> {
                     let entry = self.models.get(d.model)?;
-                    (entry.kind == ModelKind::Studio).then(|| StudioInstance {
-                        model_path: entry.name.as_str(),
-                        transform: d.matrix,
-                        sequence: d.sequence,
-                        frame: d.frame,
-                        animtime: d.animtime,
-                        framerate: d.framerate,
-                        now: frame.time,
-                        body: d.body,
-                        skin: d.skin,
-                        controllers: d.controllers,
-                        mouth: d.mouth,
-                        blending: d.blending,
-                        gait: d.gait,
-                        prev_sequence: d.prev_sequence,
-                        prev_seq_blending: d.prev_seq_blending,
-                        light_rgb: sample_light_at(d.origin),
-                        rendermode: d.mode,
-                        renderfx: d.renderfx,
-                        rendercolor: d.rendercolor,
-                        renderamt: d.renderamt,
-                        blend: d.blend,
-                        flip_winding: false,
-                        attached_model: d
-                            .attached
-                            .and_then(|h| self.models.get(h))
-                            .map(|e| e.name.as_str()),
-                        xray_color: d.xray_color,
+                    (entry.kind == ModelKind::Studio).then(|| {
+                        (
+                            d.entity_index,
+                            StudioInstance {
+                                model_path: entry.name.as_str(),
+                                transform: d.matrix,
+                                sequence: d.sequence,
+                                frame: d.frame,
+                                animtime: d.animtime,
+                                framerate: d.framerate,
+                                now: frame.time,
+                                body: d.body,
+                                skin: d.skin,
+                                controllers: d.controllers,
+                                mouth: d.mouth,
+                                blending: d.blending,
+                                gait: d.gait,
+                                prev_sequence: d.prev_sequence,
+                                prev_seq_blending: d.prev_seq_blending,
+                                light_rgb: sample_light_at(d.origin),
+                                rendermode: d.mode,
+                                renderfx: d.renderfx,
+                                rendercolor: d.rendercolor,
+                                renderamt: d.renderamt,
+                                blend: d.blend,
+                                flip_winding: false,
+                                attached_model: d
+                                    .attached
+                                    .and_then(|h| self.models.get(h))
+                                    .map(|e| e.name.as_str()),
+                                xray_color: d.xray_color,
+                            },
+                        )
                     })
                 };
-                let studio: Vec<StudioInstance<'_>> =
-                    lists.studio.iter().filter_map(to_instance).collect();
+                let mut studio_entity_ids: Vec<u16> = Vec::with_capacity(lists.studio.len());
+                let mut studio: Vec<StudioInstance<'_>> = Vec::with_capacity(lists.studio.len());
+                for d in &lists.studio {
+                    if let Some((eid, inst)) = to_instance(d) {
+                        studio_entity_ids.push(eid);
+                        studio.push(inst);
+                    }
+                }
                 let scene_params = MdlPassParams {
                     view_proj,
                     camera_pos: camera.position,
@@ -1230,6 +1525,30 @@ impl Renderer {
                     &frame.shadows,
                     &scene_params,
                 );
+
+                // Snap muzzleflash sprites (`5001..5031` viewmodel & 3P `EF_MUZZLEFLASH`) to
+                // exact posed studio attachment barrel tips via `query_*_attachments`.
+                for spr in &mut lists.sprites {
+                    let Some((src_ent, att_idx)) = spr.attachment_anchor else {
+                        continue;
+                    };
+                    let idx = usize::from(att_idx).min(3);
+                    let pos = if src_ent == 0 {
+                        vm_muzzle_atts.map(|atts| atts[idx])
+                    } else {
+                        studio_entity_ids
+                            .iter()
+                            .position(|&eid| eid == src_ent)
+                            .and_then(|pos| studio.get(pos))
+                            .and_then(|inst| self.mdl_scene.query_instance_attachments(inst))
+                            .map(|atts| atts[idx])
+                    };
+                    if let Some(p) = pos
+                        && p.is_finite()
+                    {
+                        spr.origin = p;
+                    }
+                }
 
                 if !lists.sprites.is_empty() {
                     let spr_params = SpritePassParams {
@@ -1286,11 +1605,33 @@ impl Renderer {
         };
         let mut frame_stats = RenderFrameStats::default();
         let mut sky_upload_bytes = 0u64;
-        let (world_color_view, world_resolve) = match &self.msaa_color_view {
-            Some(msaa) => (msaa, Some(&view)),
-            None => (&view, None),
-        };
+        let world_proj = camera.proj_matrix_yfov(
+            vw,
+            vh,
+            settings.fov_deg,
+            settings.aspect_mode,
+            settings.gl_widescreen_yfov,
+        );
+        let world_view_proj = world_proj * camera.view_matrix();
+        let world_sky_view_proj = world_proj * camera.sky_view_matrix();
+
         {
+            let (world_color_view, world_resolve, world_depth_view) = if use_rtx
+                && let Some((rtx_col, rtx_dep)) = self.rtx.scene_input_views()
+            {
+                (rtx_col, None, rtx_dep)
+            } else if use_fsr && let Some((fsr_col, fsr_msaa, fsr_dep)) = self.fsr.scene_views() {
+                match fsr_msaa {
+                    Some(msaa) => (msaa, Some(fsr_col), fsr_dep),
+                    None => (fsr_col, None, fsr_dep),
+                }
+            } else {
+                match &self.msaa_color_view {
+                    Some(msaa) => (msaa, Some(&view), &self.depth_view),
+                    None => (&view, None, &self.depth_view),
+                }
+            };
+
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("cs16_3d_world_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1308,7 +1649,7 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_view,
+                    view: world_depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
@@ -1322,12 +1663,8 @@ impl Renderer {
                 pass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
                 pass.set_scissor_rect(vx as u32, vy as u32, vw as u32, vh as u32);
 
-                let proj = camera.proj_matrix(vw, vh, settings.fov_deg, settings.aspect_mode);
-                let view_proj = proj * camera.view_matrix();
-                let sky_view_proj = proj * camera.sky_view_matrix();
-
                 let bsp_params = BspDrawParams {
-                    view_proj,
+                    view_proj: world_view_proj,
                     camera_pos: camera.position,
                     gamma: settings.gamma,
                     texgamma: settings.texgamma,
@@ -1369,7 +1706,7 @@ impl Renderer {
                 let (sky_calls, sky_bytes) = self.skybox.draw_counted(
                     &self.queue,
                     &mut pass,
-                    sky_view_proj,
+                    world_sky_view_proj,
                     settings.gamma,
                     settings.texgamma,
                     settings.brightness,
@@ -1401,12 +1738,64 @@ impl Renderer {
             }
         }
 
+        // 2b. Optional real-time GPU BVH ray-tracing & edge-stopping à-trous denoising pass (`r_rtx > 0`).
+        // Runs BEFORE Viewmodel & HUD so world depth is intact and viewmodel/HUD remain 100% crisp.
+        if use_rtx {
+            let mut hidden_models = [0u32; 4];
+            if let (Some(lists), Some(map)) = (&draw_lists, &self.loaded_map) {
+                let mut visible_mask = [0u32; 4];
+                for d in lists.solid_brush.iter().chain(lists.trans_brush.iter()) {
+                    let mid = d.submodel as usize;
+                    if mid > 0 && mid < 128 {
+                        visible_mask[mid >> 5] |= 1u32 << (mid & 31);
+                    }
+                }
+                for batch in &map.batches {
+                    let mid = batch.model_index;
+                    if mid > 0 && mid < 128 {
+                        let word = mid >> 5;
+                        let bit = 1u32 << (mid & 31);
+                        if (visible_mask[word] & bit) == 0 {
+                            hidden_models[word] |= bit;
+                        }
+                    }
+                }
+            }
+            let rtx_dst_view = if use_fsr && let Some((fsr_col, _, _)) = self.fsr.scene_views() {
+                fsr_col
+            } else {
+                &view
+            };
+            let rtx_params = RtxFrameParams {
+                inv_view_proj: world_view_proj.inverse(),
+                camera_pos: camera.position,
+                time_sec: settings.time_sec,
+                sky_vec: self.sky_vec,
+                sky_color: self.sky_color,
+                gl_overbright: settings.gl_overbright,
+                viewport: (vx, vy, vw, vh),
+                lights: &scene.lights,
+                hidden_models,
+                config: self.rtx_config,
+            };
+            self.rtx
+                .execute(&self.queue, &mut encoder, rtx_dst_view, &rtx_params);
+        }
+
         // 3. Dedicated depth-cleared Viewmodel pass (weapons never clip through walls!)
         if let Some(ref vm_pass_data) = prepared_viewmodel {
-            let (vm_color_view, vm_resolve) = match &self.msaa_color_view {
-                Some(msaa) => (msaa, Some(&view)),
-                None => (&view, None),
-            };
+            let (vm_color_view, vm_resolve, vm_depth_view) =
+                if use_fsr && let Some((fsr_col, fsr_msaa, fsr_dep)) = self.fsr.scene_views() {
+                    match fsr_msaa {
+                        Some(msaa) => (msaa, Some(fsr_col), fsr_dep),
+                        None => (fsr_col, None, fsr_dep),
+                    }
+                } else {
+                    match &self.msaa_color_view {
+                        Some(msaa) => (msaa, Some(&view), &self.depth_view),
+                        None => (&view, None, &self.depth_view),
+                    }
+                };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("cs16_viewmodel_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1419,7 +1808,7 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_view,
+                    view: vm_depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
@@ -1432,6 +1821,14 @@ impl Renderer {
             pass.set_viewport(vx, vy, vw, vh, 0.0, 0.3);
             pass.set_scissor_rect(vx as u32, vy as u32, vw as u32, vh as u32);
             frame_stats.mdl_draw_calls += self.mdl_view.draw_counted(&mut pass, vm_pass_data);
+        }
+
+        // 3b. Optional AMD FidelityFX Super Resolution 1.0 (EASU + RCAS) upscale pass (`r_fsr 1`).
+        // Upscales the scaled 3D scene directly onto the native swapchain target BEFORE the 2D HUD/VGUI2 pass
+        // so all HUD sprites and hinted `skrifa` fonts remain razor-sharp at native `1.0x`.
+        if use_fsr {
+            self.fsr
+                .execute_upscale(&self.queue, &mut encoder, &view, self.fsr_config);
         }
 
         frame_stats.draw_calls = frame_stats.bsp_draw_calls

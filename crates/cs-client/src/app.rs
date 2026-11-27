@@ -200,6 +200,7 @@ pub struct Cs16App {
     loc: Option<LocalizationTable>,
     audio: AudioEngine,
     audio_precache_warmed: bool,
+    render_precache_warmed: bool,
     buy_scripts_synced: bool,
     runtime: Option<WindowRuntime>,
 
@@ -256,6 +257,7 @@ pub struct Cs16App {
     exit_after_screenshot: bool,
     recorded_frames: u32,
     headless_fixed_dt: Option<f32>,
+    headless_camera_override: Option<Camera>,
     config_path: PathBuf,
     recording_demo: Option<String>,
     pending_rcon: Option<PendingRcon>,
@@ -421,6 +423,7 @@ impl Cs16App {
             loc,
             audio,
             audio_precache_warmed: false,
+            render_precache_warmed: false,
             buy_scripts_synced: false,
             runtime: None,
             session: Session::none(),
@@ -477,6 +480,7 @@ impl Cs16App {
             exit_after_screenshot,
             recorded_frames: 0,
             headless_fixed_dt: None,
+            headless_camera_override: None,
             config_path,
             recording_demo: None,
             pending_rcon: None,
@@ -753,9 +757,11 @@ impl Cs16App {
             .audio
             .warmup_precache(vfs, &cs_clientcore::PrecacheTables::default());
         self.audio_precache_warmed = false;
+        self.render_precache_warmed = false;
         if let Some(rt) = &mut self.runtime {
             rt.renderer.set_model_registry(ModelRegistry::default());
             rt.renderer.clear_model_caches();
+            let _ = rt.renderer.prewarm_default_combat_assets(vfs);
         }
         self.cvars.info(format!(
             "Loaded {} in {:.0} ms ({} faces, {} batches, sky: {})",
@@ -985,6 +991,7 @@ impl Cs16App {
         }
         self.audio.stop_all();
         self.audio_precache_warmed = false;
+        self.render_precache_warmed = false;
         self.buy_scripts_synced = false;
         self.feeds = HudFeeds::default();
         self.hud_anim = HudAnimState::default();
@@ -2582,6 +2589,30 @@ impl Cs16App {
                     }
                 }
             }
+            if !self.render_precache_warmed {
+                self.render_precache_warmed = true;
+                if let (Some(vfs), Some(rt)) = (self.vfs.as_ref(), self.runtime.as_mut()) {
+                    let (mdl_owned, spr_owned): (Vec<String>, Vec<String>) = self
+                        .session
+                        .with_precache(|precache| {
+                            let mut mdls = Vec::new();
+                            let mut sprs = Vec::new();
+                            for entry in precache.models.values() {
+                                let lower = entry.name.to_ascii_lowercase();
+                                if lower.ends_with(".mdl") {
+                                    mdls.push(entry.name.clone());
+                                } else if lower.ends_with(".spr") {
+                                    sprs.push(entry.name.clone());
+                                }
+                            }
+                            (mdls, sprs)
+                        })
+                        .unwrap_or_default();
+                    let mdl_refs: Vec<&str> = mdl_owned.iter().map(String::as_str).collect();
+                    let spr_refs: Vec<&str> = spr_owned.iter().map(String::as_str).collect();
+                    let _ = rt.renderer.prewarm_assets(vfs, &mdl_refs, &spr_refs, &[]);
+                }
+            }
             if !self.buy_scripts_synced {
                 self.buy_scripts_synced = true;
                 if let Some(vfs) = self.vfs.as_ref() {
@@ -2652,9 +2683,15 @@ impl Cs16App {
                     }
                 } else if matches!(
                     m.as_str(),
-                    "ak47" | "m4a1:silenced" | "awp:scope" | "aug:zoom" | "blood:bot" | "preview"
+                    "ak47"
+                        | "drop:ak47"
+                        | "m4a1:silenced"
+                        | "awp:scope"
+                        | "aug:zoom"
+                        | "blood:bot"
+                        | "preview"
                 ) {
-                    let is_t = matches!(m.as_str(), "ak47" | "preview");
+                    let is_t = matches!(m.as_str(), "ak47" | "drop:ak47" | "preview");
                     if self.in_game_frames == 1 {
                         let _ = self.session.server_console("mp_startmoney 16000");
                         let _ = self.session.server_console("mp_freezetime 0");
@@ -2678,7 +2715,7 @@ impl Cs16App {
                             h.menu = None;
                         });
                         match m.as_str() {
-                            "ak47" => self.session.send_stringcmd("ak47"),
+                            "ak47" | "drop:ak47" => self.session.send_stringcmd("ak47"),
                             "m4a1:silenced" | "blood:bot" => self.session.send_stringcmd("m4a1"),
                             "awp:scope" => self.session.send_stringcmd("awp"),
                             "aug:zoom" => self.session.send_stringcmd("aug"),
@@ -2851,6 +2888,70 @@ impl Cs16App {
                         }
                     } else if m == "ak47" && self.in_game_frames == 65 {
                         self.startup_ui_applied = true;
+                    } else if m == "drop:ak47" {
+                        if self.in_game_frames == 24 {
+                            let mut chosen_yaw = self.camera.yaw_deg;
+                            let mut best_dist = 0.0f32;
+                            let coll_opt = self.session.collision().cloned();
+                            let _ = self.session.with_local_game_mut(|local| {
+                                let local_pos = {
+                                    let srv = local.server();
+                                    let local_id = srv.edicts().client(0);
+                                    srv.edicts()
+                                        .get(local_id)
+                                        .map(|e| e.vars.origin)
+                                        .unwrap_or(Vec3::ZERO)
+                                };
+                                if let Some(coll) = coll_opt.as_deref() {
+                                    for deg in (0..360).step_by(15) {
+                                        let r = (deg as f32).to_radians();
+                                        let d = Vec3::new(r.cos(), r.sin(), 0.0);
+                                        let tr = coll.trace_world(
+                                            local_pos + Vec3::new(0.0, 0.0, 18.0),
+                                            local_pos + d * 220.0 + Vec3::new(0.0, 0.0, 18.0),
+                                            cs_pm::collision::Hull::Standing,
+                                        );
+                                        let dist = tr.fraction * 220.0;
+                                        if dist > best_dist {
+                                            best_dist = dist;
+                                            chosen_yaw = deg as f32;
+                                        }
+                                    }
+                                }
+                            });
+                            self.camera.yaw_deg = chosen_yaw;
+                            self.camera.pitch_deg = 22.0;
+                        } else if self.in_game_frames == 28 {
+                            self.session.send_stringcmd("drop");
+                        } else if (55..=90).contains(&self.in_game_frames) {
+                            let mut aim_wb: Option<(f32, f32)> = None;
+                            let _ = self.session.with_local_game_mut(|local| {
+                                let srv = local.server();
+                                let local_id = srv.edicts().client(0);
+                                let eye = srv
+                                    .edicts()
+                                    .get(local_id)
+                                    .map(|e| e.vars.origin + Vec3::new(0.0, 0.0, 17.0))
+                                    .unwrap_or(Vec3::ZERO);
+                                for (_, ent) in srv.edicts().iter_live() {
+                                    if ent.vars.classname == "weaponbox" {
+                                        let delta = (ent.vars.origin + Vec3::new(0.0, 0.0, 4.0)) - eye;
+                                        let horiz = (delta.x * delta.x + delta.y * delta.y).sqrt().max(1.0);
+                                        let yaw = delta.y.atan2(delta.x).to_degrees();
+                                        let pitch = (-delta.z).atan2(horiz).to_degrees().clamp(-60.0, 75.0);
+                                        aim_wb = Some((yaw, pitch));
+                                        break;
+                                    }
+                                }
+                            });
+                            if let Some((yaw, pitch)) = aim_wb {
+                                self.camera.yaw_deg = yaw;
+                                self.camera.pitch_deg = pitch;
+                            }
+                            if self.in_game_frames == 90 {
+                                self.startup_ui_applied = true;
+                            }
+                        }
                     } else if m == "m4a1:silenced" {
                         if self.in_game_frames == 75 {
                             self.input_state.apply_action_input("attack2", true);
@@ -3004,6 +3105,38 @@ impl Cs16App {
                         self.startup_ui_applied = true;
                         self.sync_cursor_capture();
                     }
+                } else if m == "aztec:water" {
+                    if self.in_game_frames == 2 {
+                        self.session.send_stringcmd("jointeam 2");
+                    } else if self.in_game_frames == 6 {
+                        self.session.send_stringcmd("joinclass 1");
+                    } else if self.in_game_frames >= 12 {
+                        self.motd_ui.open = false;
+                        self.feeds.motd_open = false;
+                        self.buy_team_class_ui.close();
+                        self.session.with_hud_mut(|h| {
+                            h.vgui_menu = None;
+                            h.menu = None;
+                        });
+                        if self.headless_camera_override.is_none()
+                            && let Some(wcam) = self
+                                .runtime
+                                .as_ref()
+                                .and_then(|rt| rt.renderer.first_water_camera_view())
+                        {
+                            self.headless_camera_override = Some(wcam);
+                        }
+                        if let Some(wcam) = self.headless_camera_override.clone() {
+                            self.camera = wcam.clone();
+                            let _ = self.session.with_local_game_mut(|local| {
+                                local.server_mut().set_client_origin(0, wcam.position);
+                            });
+                        }
+                        if self.in_game_frames >= 28 {
+                            self.startup_ui_applied = true;
+                        }
+                        self.sync_cursor_capture();
+                    }
                 } else if m == "none" && self.in_game_frames == 8 {
                     self.motd_ui.open = false;
                     self.feeds.motd_open = false;
@@ -3016,8 +3149,13 @@ impl Cs16App {
                     self.sync_cursor_capture();
                 }
             }
+            let corpsestay = finite_or(self.cvars.get_f32("cl_corpsestay"), 600.0).max(0.0);
+            let sess_now_pre = self.session.now();
+            self.session.set_corpse_stay(f64::from(corpsestay));
+            self.session.step_geiger(sess_now_pre);
+            let cl_weather_i = self.cvars.get_i32("cl_weather").clamp(0, 3);
             let inputs = ViewInputs {
-                now: self.session.now(),
+                now: sess_now_pre,
                 frametime: f64::from(dt),
                 right_hand: self.cvars.get_bool("cl_righthand"),
                 draw_viewmodel: self.cvars.get_bool("r_drawviewmodel"),
@@ -3030,11 +3168,17 @@ impl Cs16App {
                 cl_rollangle: finite_or(self.cvars.get_f32("cl_rollangle"), 2.0),
                 cl_rollspeed: finite_or(self.cvars.get_f32("cl_rollspeed"), 200.0),
                 cl_viewmodel_lag: finite_or(self.cvars.get_f32("cl_viewmodel_lag"), 0.0),
-                cl_weather: self.cvars.get_bool("cl_weather"),
+                cl_weather: cl_weather_i > 0,
+                cl_weather_density: cl_weather_i.max(1) as u8,
                 sv_cheats: self.cvars.get_bool("sv_cheats"),
                 sv_showimpacts: self.cvars.get_i32("sv_showimpacts"),
                 sv_showhitboxes: self.cvars.get_bool("sv_showhitboxes"),
                 spec_xray: self.cvars.get_bool("spec_xray"),
+                cl_time: None,
+                view_entity: self.session.view_entity(),
+                predicted_view_anims: self.session.drain_view_anims(),
+                cl_lw: self.cvars.get_bool("cl_lw"),
+                corpsestay,
             };
             let angles = Vec3::new(
                 finite_or(self.camera.pitch_deg, 0.0),
@@ -3627,6 +3771,19 @@ impl Cs16App {
                 );
             }
             if show_scores {
+                let (sb_health, sb_money) = self
+                    .session
+                    .with_hud(|h| {
+                        let mut hp = h.player_health.clone();
+                        let mut acct = h.player_money.clone();
+                        if let Some(local_slot0) = self.session.local_slot() {
+                            let pid1 = local_slot0.saturating_add(1);
+                            hp.entry(pid1).or_insert_with(|| i32::from(h.health));
+                            acct.entry(pid1).or_insert(h.money);
+                        }
+                        (hp, acct)
+                    })
+                    .unwrap_or_default();
                 let sb_ctx = ScoreboardRenderCtx {
                     vfs: self.vfs.as_ref(),
                     loc: self.loc.as_ref(),
@@ -3637,6 +3794,10 @@ impl Cs16App {
                     players: &score_rows,
                     local_slot: self.session.local_slot(),
                     short_headers: self.cvars.get_bool("scoreboard_shortheaders"),
+                    show_health: self.cvars.get_bool("scoreboard_showhealth"),
+                    show_money: self.cvars.get_bool("scoreboard_showmoney"),
+                    player_health: Some(&sb_health),
+                    player_money: Some(&sb_money),
                     fallback_palette: rt.vgui_bank.client_palette,
                 };
                 show_scoreboard_vgui(&rt.egui_ctx, &mut self.vgui_rt, &sb_ctx);
@@ -3743,6 +3904,10 @@ impl Cs16App {
         }
         self.options_ui
             .set_gpu_info(&rt.renderer.adapter_name, &rt.renderer.backend_name);
+        self.options_ui.set_rtx_capability(
+            rt.renderer.rtx_supported(),
+            rt.renderer.rtx_unavailable_reason(),
+        );
         self.options_ui.show(
             &rt.egui_ctx,
             &mut self.vgui_rt,
@@ -3944,6 +4109,8 @@ impl Cs16App {
         // 4. The 3D frame: sync swapchain latency controls (`gl_vsync` / `gl_lowlatency`).
         let gl_vsync = self.cvars.get_bool("gl_vsync");
         let gl_lowlatency = self.cvars.get_bool("gl_lowlatency");
+        let movevars_wave_height = self.session.movevars_wave_height();
+        let movevars_sky = self.session.movevars_sky_lighting();
         let scene_for_frame = has_view.then(|| self.frame_view.take_scene());
         let Some(rt) = &mut self.runtime else {
             if let Some(prev_scene) = scene_for_frame {
@@ -3951,7 +4118,16 @@ impl Cs16App {
             }
             return false;
         };
+        if let Some((sky_vec, sky_color)) = movevars_sky {
+            rt.renderer.set_sky_lighting(sky_vec, sky_color);
+        }
+        let _ = self.session.with_custom_sprays(|sprays| {
+            if !sprays.is_empty() {
+                rt.renderer.decals.sync_custom_spray_wads(sprays);
+            }
+        });
         rt.renderer.sync_swapchain_latency(gl_vsync, gl_lowlatency);
+        rt.renderer.sync_modern_graphics(&self.cvars);
         rt.renderer.set_entity_scene(scene_for_frame);
 
         let mut render_cam = self.camera.clone();
@@ -3977,33 +4153,39 @@ impl Cs16App {
             let idle = calc_view_idle(time_sec, v_idlescale);
             // Retail CS 1.6 keeps the world camera eye steady during walking (`cl_bob` applies
             // exclusively to the first-person viewmodel, NEVER to `render_cam.position.z`).
-            render_cam.position.z += finite_or(v.shake_z, 0.0);
-            render_cam.pitch_deg = (finite_or(render_cam.pitch_deg, 0.0)
-                + punch_x
-                + finite_or(v.shake_angles.x, 0.0)
-                + idle.pitch)
-                .clamp(-89.0, 89.0);
-            render_cam.yaw_deg = (finite_or(render_cam.yaw_deg, 0.0)
-                + punch_y
-                + finite_or(v.shake_angles.y, 0.0)
-                + idle.yaw)
-                .rem_euclid(360.0);
-            let death_roll = if !alive
-                && observer_mode == 0
-                && local_has_team
-                && in_game
-                && finite_or(v.roll_deg, 0.0).abs() < 1.0
-            {
-                80.0
+            if let Some(ang) = v.view_angles_override {
+                render_cam.pitch_deg = finite_or(ang.x, 0.0).clamp(-89.0, 89.0);
+                render_cam.yaw_deg = finite_or(ang.y, 0.0).rem_euclid(360.0);
+                render_cam.roll_deg = finite_or(ang.z, 0.0).clamp(-90.0, 90.0);
             } else {
-                0.0
-            };
-            render_cam.roll_deg = (punch_z
-                + finite_or(v.roll_deg, 0.0)
-                + death_roll
-                + finite_or(v.shake_angles.z, 0.0)
-                + idle.roll)
-                .clamp(-90.0, 90.0);
+                render_cam.position.z += finite_or(v.shake_z, 0.0);
+                render_cam.pitch_deg = (finite_or(render_cam.pitch_deg, 0.0)
+                    + punch_x
+                    + finite_or(v.shake_angles.x, 0.0)
+                    + idle.pitch)
+                    .clamp(-89.0, 89.0);
+                render_cam.yaw_deg = (finite_or(render_cam.yaw_deg, 0.0)
+                    + punch_y
+                    + finite_or(v.shake_angles.y, 0.0)
+                    + idle.yaw)
+                    .rem_euclid(360.0);
+                let death_roll = if !alive
+                    && observer_mode == 0
+                    && local_has_team
+                    && in_game
+                    && finite_or(v.roll_deg, 0.0).abs() < 1.0
+                {
+                    80.0
+                } else {
+                    0.0
+                };
+                render_cam.roll_deg = (punch_z
+                    + finite_or(v.roll_deg, 0.0)
+                    + death_roll
+                    + finite_or(v.shake_angles.z, 0.0)
+                    + idle.roll)
+                    .clamp(-90.0, 90.0);
+            }
             let base_fov = finite_or(v.fov, default_fov).clamp(10.0, 120.0);
             fov = (base_fov + finite_or(v.underwater_fov_delta, 0.0)).clamp(10.0, 120.0);
             let zoom_ratio = finite_or(self.cvars.get_f32("zoom_sensitivity_ratio"), 1.2).max(0.0);
@@ -4102,6 +4284,10 @@ impl Cs16App {
             .get_i32("mp_decals")
             .min(self.cvars.get_i32("r_decals"))
             .max(0) as usize;
+        let gl_wateramp = finite_or(self.cvars.get_f32("gl_wateramp"), 0.0).max(0.0);
+        let wave_height = movevars_wave_height
+            .max(rt.renderer.map_wave_height())
+            .max(gl_wateramp);
         let settings = RenderSettings {
             gamma: finite_or(self.cvars.get_f32("gamma"), 2.5).clamp(1.8, 3.0),
             texgamma: finite_or(self.cvars.get_f32("texgamma"), 2.0).clamp(1.8, 3.0),
@@ -4114,6 +4300,7 @@ impl Cs16App {
             gl_round_down: self.cvars.get_i32("gl_round_down").clamp(0, 3),
             fov_deg: fov,
             viewmodel_fov,
+            gl_widescreen_yfov: self.cvars.get_bool("gl_widescreen_yfov"),
             aspect_mode: self.cvars.get_str("vid_aspect_mode"),
             texture_mode,
             anisotropy,
@@ -4121,11 +4308,15 @@ impl Cs16App {
             software_mode: self.cvars.get_bool("r_software_mode"),
             r_vis: self.cvars.get_bool("r_vis"),
             r_decals: decal_limit,
-            wave_height: 0.0,
+            wave_height,
             debug_mode,
             time_sec,
             fog,
         };
+        if let Some(ov) = &self.headless_camera_override {
+            render_cam = ov.clone();
+            viewmodel_inst = None;
+        }
         let vm_ref =
             viewmodel_inst.map(
                 |(path, xf, seq, body, started, right_hand)| StudioInstance {
@@ -4402,6 +4593,8 @@ impl Cs16App {
                         {
                             let sky = SkyboxTextures::load(vfs, &bsp.skyname);
                             new_renderer.load_map(&bsp, &sky);
+                            let _ = new_renderer.prewarm_default_combat_assets(vfs);
+                            self.render_precache_warmed = false;
                         }
                         self.cvars.info(format!(
                             "Switched GPU renderer backend to {} ({})",
@@ -4484,7 +4677,7 @@ impl Cs16App {
                     self.cvars.set("bot_quota", "0");
                     self.cvars.set("mp_startmoney", "16000");
                 }
-                "ak47" | "m4a1:silenced" | "awp:scope" | "aug:zoom" => {
+                "ak47" | "drop:ak47" | "aztec:water" | "m4a1:silenced" | "awp:scope" | "aug:zoom" => {
                     self.cvars.set("bot_quota", "0");
                     self.cvars.set("mp_startmoney", "16000");
                     self.cvars.set("mp_freezetime", "0");
@@ -4533,6 +4726,9 @@ impl Cs16App {
                         self.menu_ui.server_browser.open = true;
                     }
                     "console" => self.console_ui.open(),
+                    "console:autocomplete" => {
+                        self.console_ui.seed_autocomplete_preview("cl_b", Some(0));
+                    }
                     "playerlist" => self.player_list_ui.open = true,
                     "demo" => self.demo_player_ui.open = true,
                     _ => {
