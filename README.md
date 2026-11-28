@@ -34,7 +34,7 @@
     <img src=".github/assets/gameplay-preview.gif" alt="cs16-rs real-time Vulkan gameplay preview on de_dust2 with backface-culled AK-47, ZBot combat, crimson blood, 1:1 GoldSrc HUD, and net_graph 1" width="100%">
   </picture>
   <br>
-  <sub><i>Live 800×450 22 FPS <code>--release</code> LTO <code>wgpu</code> Vulkan capture on <code>de_dust2</code> — live ZBot combat, crimson blood sprays &amp; decals, backface-culled AK-47 viewmodel with BSP lighting, 1:1 physical-pixel GoldSrc HUD, radar, and <code>net_graph 1</code>.</i></sub>
+  <sub><i>Live 1280×720 30 FPS (supersampled from 1920×1080) <code>--release</code> <code>wgpu</code> Vulkan capture on <code>de_dust2</code> — live ZBot combat, crimson blood sprays &amp; decals, backface-culled AK-47 viewmodel with BSP lighting, 1:1 physical-pixel GoldSrc HUD, radar, and <code>net_graph 1</code>.</i></sub>
 </div>
 
 <br>
@@ -43,7 +43,7 @@
 
 | | |
 |---|---|
-| <img src=".github/assets/shot-dust2-hud.jpg" alt="de_dust2 Vulkan 1280x720" width="100%"><br><sub><b>de_dust2 (1280×720)</b> — 1:1 physical-pixel HUD, backface-culled AK-47 with live BSP lighting &amp; <code>net_graph 1</code></sub> | <img src=".github/assets/shot-instant-demo.jpg" alt="dm_rusthouse Instant Demo" width="100%"><br><sub><b>▶ Instant Demo (<code>dm_rusthouse</code>)</b> — Zero Steam files, procedural clean-room 5v5 ZBots &amp; HUD</sub> |
+| <img src=".github/assets/shot-dust2-hud.jpg" alt="de_dust2 Vulkan 1920x1080" width="100%"><br><sub><b>de_dust2 (1920×1080 Full HD)</b> — 1:1 physical-pixel HUD, backface-culled AK-47 with live BSP lighting &amp; <code>net_graph 1</code></sub> | <img src=".github/assets/shot-instant-demo.jpg" alt="dm_rusthouse Instant Demo 1920x1080" width="100%"><br><sub><b>▶ Instant Demo (<code>dm_rusthouse</code>, 1920×1080)</b> — Zero Steam files, procedural clean-room 5v5 ZBots &amp; HUD</sub> |
 | <img src=".github/assets/shot-main-menu.jpg" alt="Main Menu" width="100%"><br><sub><b>Main Menu</b> — 1:1 <code>GameMenu.res</code> + transparent <code>cs16-rs</code> emblem</sub> | <img src=".github/assets/shot-buy-menu.jpg" alt="VGUI2 Buy Menu" width="100%"><br><sub><b>VGUI2 Buy Menu</b> — <code>BuyRifles_CT.res</code> with matching <code>.tga</code> preview &amp; <code>ItemInfo</code> stats</sub> |
 | <img src=".github/assets/shot-inferno-hud.jpg" alt="de_inferno gameplay" width="100%"><br><sub><b>de_inferno</b> — Silenced M4A1 viewmodel, BSP lightmaps, skybox &amp; 1:1 HUD</sub> | <img src=".github/assets/shot-nuke-hud.jpg" alt="de_nuke gameplay" width="100%"><br><sub><b>de_nuke</b> — Classic GoldSrc geometry, 3P ZBots &amp; 1:1 HUD rendering</sub> |
 | <img src=".github/assets/shot-scoreboard.jpg" alt="Scoreboard" width="100%"><br><sub><b>TAB Scoreboard &amp; 5v5 ZBots</b> — <code>ScoreBoard.res</code> live match state</sub> | <img src=".github/assets/shot-console.jpg" alt="Developer Console" width="100%"><br><sub><b>Developer Console</b> — Steam 2003 <code>TrackerScheme.res</code> chrome</sub> |
@@ -332,16 +332,16 @@ flowchart TD
 
 ## Parity Status & Verification
 
-Tracked honestly across 15 TOML ledgers via `cargo run -p xtask -- parity`:
+Tracked honestly across 15 TOML ledgers via `cargo xtask parity` (`v1.0.0`):
 
-- **Implemented:** **`100.0%`** (`1,784 / 1,784` tracked items across bots, cvars, delta, engine, entities, mods, movement, render, sound, tempents, ui, usermsg, weapons, web, wire — **`0` missing items**).
-- **Automated Test Coverage:** **`96.6%`** (`2,232` passing workspace tests across 194 test suites, zero warnings across `clippy --workspace --all-targets -- -D warnings`, full `wasm32-unknown-unknown` `-D warnings` clean check).
+- **Implemented:** **`100.0%`** (`1,774 / 1,774` tracked items across bots, cvars, delta, engine, entities, mods, movement, render, sound, tempents, ui, usermsg, weapons, web, wire — **`0` missing items**; **`304 / 304`** exhaustive zero-gap Steam Build 10210 audit items closed as **`291 VERIFIED`** + **`13 INVALID-CONFIRMED`** against retail Build 10210 DLLs and `cstrike/delta.lst`).
+- **Automated Test Coverage:** **`96.6%`** (`3,315` passing workspace tests across `265` test suites under `CS16_REQUIRE_RETAIL=1`, `0` failed, `4` ignored; zero warnings across `cargo clippy --workspace --all-targets -- -D warnings` and `cargo check -p cs-web --target wasm32-unknown-unknown`).
 - **Live Steam Build 10210 `hlds.exe` Differential Verification:** Verified `cs_office` (`218/218` edicts), `de_dust2` (`51/51` edicts, C4 plant/drop), `as_oilrig` (VIP), 25-map baseline audit (`24/25` exact), 65 s `cs-pm` movement trace (`0.00446 u` mean error), live head-to-head `hlds.exe` Build 10210 startup/RAM/tick/interop audit, and headless `--release` LTO `de_dust2` RGB visual parity (`(-0.4, -0.8, +0.0)` vs retail `(113, 96, 65) +/- 4`). Manual owner live-play sign-off checklists live in [`docs/parity/checklists/`](docs/parity/checklists/).
 
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo run -p xtask -- parity
+cargo xtask parity
 cargo run --release -p xtask -- bench --suite all --gpu
 ```
 
@@ -353,5 +353,5 @@ cargo run --release -p xtask -- bench --suite all --gpu
 - [`docs/REWRITE_ADVANTAGES.md`](docs/REWRITE_ADVANTAGES.md) — Quantitative C/C++ GoldSrc (`hlds.exe` Build 10210) vs Safe Rust (`dev` & `--release` LTO) architecture & benchmark report
 - [`docs/MODDING.md`](docs/MODDING.md) — 5-language modding guide (Python 3, Rust, C++20, Go/WASI, AMX Mod X) & 15 built-in plugins
 - [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — Dedicated server, Docker, TLS, Web Admin API & 2D replay guide
-- [`CHANGELOG.md`](CHANGELOG.md) — Release notes (`v0.4.0`)
+- [`CHANGELOG.md`](CHANGELOG.md) — Release notes (`v1.0.0`)
 - [`docs/LICENSING.md`](docs/LICENSING.md) & [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) — **GPL-3.0-or-later** license and upstream reference attribution (`ReHLDS`, `ReGameDLL_CS`, `Xash3D FWGS`, `cs16-client`, `AMX Mod X`, `ReAPI`)
