@@ -1,13 +1,16 @@
 export class WebInputController {
-  constructor(canvas, cs16Web, { onGesture } = {}) {
+  constructor(canvas, cs16Web, { onGesture, onPointerLockChange, onFullscreenChange } = {}) {
     this.canvas = canvas;
     this.cs16Web = cs16Web;
     this.onGesture = onGesture || (() => {});
+    this.onPointerLockChange = onPointerLockChange || (() => {});
+    this.onFullscreenChange = onFullscreenChange || (() => {});
     this.touchMove = { lx: 0, ly: 0 };
     this.touchLookDelta = { dx: 0, dy: 0 };
     this.touchButtons = 0;
     this._wasLocked = false;
     this._lastWantedCapture = false;
+    this._keyboardLocked = false;
     this._bindEvents();
   }
 
@@ -41,7 +44,44 @@ export class WebInputController {
     }
   }
 
+  _lockEscapeKey() {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.keyboard && typeof navigator.keyboard.lock === 'function') {
+        const maybePromise = navigator.keyboard.lock(['Escape']);
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          maybePromise
+            .then(() => {
+              if (document.pointerLockElement === this.canvas) {
+                this._keyboardLocked = true;
+              } else {
+                try {
+                  navigator.keyboard?.unlock?.();
+                } catch {}
+                this._keyboardLocked = false;
+              }
+            })
+            .catch(() => {});
+        }
+      }
+    } catch {}
+  }
+
+  _unlockEscapeKey() {
+    try {
+      if (
+        this._keyboardLocked &&
+        typeof navigator !== 'undefined' &&
+        navigator.keyboard &&
+        typeof navigator.keyboard.unlock === 'function'
+      ) {
+        navigator.keyboard.unlock();
+      }
+    } catch {}
+    this._keyboardLocked = false;
+  }
+
   exitPointerLock() {
+    this._unlockEscapeKey();
     if (document.pointerLockElement === this.canvas && typeof document.exitPointerLock === 'function') {
       try {
         document.exitPointerLock();
@@ -70,17 +110,71 @@ export class WebInputController {
   }
 
   _bindEvents() {
+    const handleBlur = () => {
+      this.touchButtons = 0;
+      this.touchMove = { lx: 0, ly: 0 };
+      this.touchLookDelta = { dx: 0, dy: 0 };
+      this._wasLocked = false;
+      this._unlockEscapeKey();
+      this.exitPointerLock();
+      this.cs16Web.onBlur?.();
+    };
+
+    window.addEventListener('blur', handleBlur);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        handleBlur();
+      }
+    });
+
     document.addEventListener('pointerlockchange', () => {
       const locked = document.pointerLockElement === this.canvas;
-      if (this._wasLocked && !locked && this._wantsCapture()) {
-        this.cs16Web.onPointerLockLost?.();
+      if (locked) {
+        this._lockEscapeKey();
+      } else {
+        this._unlockEscapeKey();
+        if (this._wasLocked) {
+          if (this._wantsCapture()) {
+            this.cs16Web.onPointerLockLost?.();
+          } else {
+            this.cs16Web.onBlur?.();
+          }
+        }
       }
       this._wasLocked = locked;
       this._lastWantedCapture = this._wantsCapture();
+      this.onPointerLockChange(locked);
     });
+
+    const handleFullscreenChange = () => {
+      const active = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+      this.onFullscreenChange(active);
+    };
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
 
     this.canvas.addEventListener('contextmenu', (e) => {
       e.preventDefault();
+    });
+
+    const suppressSideMouse = (e) => {
+      const locked = document.pointerLockElement === this.canvas;
+      if (
+        (e.button === 3 || e.button === 4) &&
+        (locked || this._wantsCapture() || e.target === this.canvas)
+      ) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener('mousedown', suppressSideMouse);
+    window.addEventListener('mouseup', suppressSideMouse);
+    window.addEventListener('auxclick', (e) => {
+      const locked = document.pointerLockElement === this.canvas;
+      if (
+        (e.button === 3 || e.button === 4 || (e.button >= 1 && (locked || e.target === this.canvas)))
+      ) {
+        e.preventDefault();
+      }
     });
 
     this.canvas.addEventListener('pointerdown', (e) => {
@@ -109,6 +203,9 @@ export class WebInputController {
 
     window.addEventListener('pointerup', (e) => {
       if (document.pointerLockElement === this.canvas) {
+        if (e.button === 3 || e.button === 4) {
+          e.preventDefault();
+        }
         this.cs16Web.onMouseButton?.(e.button, false);
       } else if (!this._wantsCapture()) {
         const [x, y] = this._canvasPos(e);
@@ -141,6 +238,22 @@ export class WebInputController {
       }
     });
 
+    const SUPPRESSED_GAME_KEYS = new Set([
+      'Tab',
+      'Backquote',
+      'F1',
+      'F2',
+      'F3',
+      'F4',
+      'F5',
+      'F6',
+      'F7',
+      'F8',
+      'F9',
+      'F10',
+      'F12'
+    ]);
+
     window.addEventListener('keydown', (e) => {
       if (document.activeElement && ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName)) {
         return;
@@ -151,13 +264,11 @@ export class WebInputController {
         this.toggleFullscreen();
         return;
       }
+      const locked = document.pointerLockElement === this.canvas;
       const wantCapture = this._wantsCapture();
       if (
-        e.code === 'Tab' ||
-        e.code === 'Backquote' ||
-        e.code === 'F1' ||
-        e.code === 'F2' ||
-        (wantCapture &&
+        SUPPRESSED_GAME_KEYS.has(e.code) ||
+        ((wantCapture || locked) &&
           (e.code === 'Space' ||
             e.code === 'ArrowUp' ||
             e.code === 'ArrowDown' ||
@@ -165,7 +276,8 @@ export class WebInputController {
             e.code === 'ArrowRight' ||
             e.code === 'AltLeft' ||
             e.code === 'AltRight' ||
-            e.code === 'Slash'))
+            e.code === 'Slash' ||
+            e.code === 'Escape'))
       ) {
         e.preventDefault();
       }

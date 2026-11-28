@@ -26,6 +26,8 @@
       border-right: 1px solid #282e22; border-bottom: 1px solid #282e22;
       padding: 4px 8px; font-size: 12px;
     }
+    #topbar.hidden { display: none; }
+    body.fullscreen #topbar, body.fullscreen #control-panel { display: none; }
     .brand-logo {
       width: 24px; height: 24px; display: block; background: transparent; border: none;
       object-fit: contain;
@@ -140,8 +142,10 @@
       <div class="row">
         <button id="btn-pick-dir" class="primary">Mount Steam Half-Life Folder (Full CS 1.6)</button>
         <button id="btn-pick-fallback">Folder Fallback</button>
+        <button id="btn-pick-zip">Import .zip</button>
         <button id="btn-clear-cache">Clear Cache</button>
         <input id="webkit-dir-input" type="file" webkitdirectory multiple hidden>
+        <input id="zip-file-input" type="file" accept=".zip" hidden>
       </div>
     </div>
 
