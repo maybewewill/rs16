@@ -197,7 +197,10 @@ pub fn install_cs16_module(vm: &mut PyVm) -> Result<(), PyError> {
             ("THINK", PyVal::Int(HookId::Think as i64)),
             ("TOUCH", PyVal::Int(HookId::Touch as i64)),
             ("BLOCKED", PyVal::Int(HookId::Blocked as i64)),
+            ("UPDATE_CLIENT_DATA", PyVal::Int(HookId::UpdateClientData as i64)),
+            ("GET_WEAPON_DATA", PyVal::Int(HookId::GetWeaponData as i64)),
             ("SERVER_COMMAND", PyVal::Int(HookId::ServerCommand as i64)),
+            ("ADD_TO_FULL_PACK", PyVal::Int(HookId::AddToFullPack as i64)),
             ("PLAYER_DEATH", PyVal::Int(HookId::PlayerDeath as i64)),
             ("ROUND_START", PyVal::Int(HookId::RoundStart as i64)),
             ("PLAYER_SPAWN", PyVal::Int(HookId::PlayerSpawn as i64)),
@@ -858,6 +861,25 @@ pub fn set_native_attr(
                     }
                     "should_collide" => {
                         ev.mutated_should_collide = Some(bool_val);
+                    }
+                    "fov" => {
+                        if let Some(f) = float_val {
+                            ev.fields.insert("__mutated_fov".to_string(), PyVal::Float(f));
+                        }
+                    }
+                    "viewmodel" => {
+                        if let Some(i) = int_val {
+                            ev.fields
+                                .insert("__mutated_viewmodel".to_string(), PyVal::Int(i));
+                        }
+                    }
+                    "included" => {
+                        ev.fields
+                            .insert("__mutated_included".to_string(), PyVal::Bool(bool_val));
+                    }
+                    "has_data" => {
+                        ev.fields
+                            .insert("__mutated_has_data".to_string(), PyVal::Bool(bool_val));
                     }
                     _ => {}
                 }
@@ -3775,6 +3797,57 @@ pub fn build_hook_event(
         HookId::Touch | HookId::Blocked => {
             fields.insert("ent_a".to_string(), PyVal::Int(i64::from(ev.i32_args[0])));
             fields.insert("ent_b".to_string(), PyVal::Int(i64::from(ev.i32_args[1])));
+        }
+        HookId::UpdateClientData => {
+            if let Ok(s) = u8::try_from(ev.i32_args[0]) {
+                single_player_slot = Some(s);
+            }
+            fields.insert("slot".to_string(), PyVal::Int(i64::from(ev.i32_args[0])));
+            fields.insert("player".to_string(), make_player(vm, ev.i32_args[0])?);
+            fields.insert(
+                "send_weapons".to_string(),
+                PyVal::Bool(ev.i32_args[1] != 0),
+            );
+            fields.insert(
+                "viewmodel".to_string(),
+                PyVal::Int(i64::from(ev.i32_args[2])),
+            );
+            fields.insert("fov".to_string(), PyVal::Float(f64::from(ev.f32_args[0])));
+        }
+        HookId::GetWeaponData => {
+            if let Ok(s) = u8::try_from(ev.i32_args[0]) {
+                single_player_slot = Some(s);
+            }
+            fields.insert("slot".to_string(), PyVal::Int(i64::from(ev.i32_args[0])));
+            fields.insert("player".to_string(), make_player(vm, ev.i32_args[0])?);
+            fields.insert(
+                "send_weapons".to_string(),
+                PyVal::Bool(ev.i32_args[1] != 0),
+            );
+            fields.insert("has_data".to_string(), PyVal::Bool(ev.i32_args[2] != 0));
+        }
+        HookId::AddToFullPack => {
+            if let Ok(s) = u8::try_from(ev.i32_args[0]) {
+                single_player_slot = Some(s);
+            }
+            fields.insert("slot".to_string(), PyVal::Int(i64::from(ev.i32_args[0])));
+            fields.insert("viewer".to_string(), PyVal::Int(i64::from(ev.i32_args[0])));
+            fields.insert("player".to_string(), make_player(vm, ev.i32_args[0])?);
+            fields.insert(
+                "ent_index".to_string(),
+                PyVal::Int(i64::from(ev.i32_args[1])),
+            );
+            fields.insert(
+                "hostflags".to_string(),
+                PyVal::Int(i64::from(ev.i32_args[2])),
+            );
+            fields.insert(
+                "send_weapons".to_string(),
+                PyVal::Bool((ev.i32_args[2] & 1) != 0),
+            );
+            fields.insert("in_pvs".to_string(), PyVal::Bool(ev.i32_args[3] != 0));
+            fields.insert("is_self".to_string(), PyVal::Bool(ev.i32_args[4] != 0));
+            fields.insert("included".to_string(), PyVal::Bool(ev.i32_args[5] != 0));
         }
         _ => {
             fields.insert("arg0".to_string(), PyVal::Int(i64::from(ev.i32_args[0])));

@@ -153,6 +153,13 @@ pub trait ModInstance: Send {
         ctx: &ModExecContext<'_>,
     ) -> Result<ModCallOutcome, RuntimeError>;
     fn memory_bytes(&self) -> usize;
+    /// Seeds this guest instance's deterministic PRNG before the next invocation (used for
+    /// per-call live seeding and exact offline fault-dump replay).
+    fn set_rng_seed(&mut self, _seed: u64) {}
+    /// Returns this guest instance's current deterministic PRNG state.
+    fn rng_seed(&self) -> u64 {
+        crate::crash_dump::DEFAULT_RNG_SEED
+    }
 }
 
 /// Pluggable execution runtime seam (`wasmi` interpreter in v1/v2, Python VM, future JIT later).
@@ -538,6 +545,18 @@ impl ModInstance for WasmiInstance {
         self.instance
             .get_memory(&self.store, "memory")
             .map_or(0, |m| m.data_size(&self.store))
+    }
+
+    fn set_rng_seed(&mut self, seed: u64) {
+        self.store.data_mut().wasi_rng = if seed == 0 {
+            crate::crash_dump::DEFAULT_RNG_SEED
+        } else {
+            seed
+        };
+    }
+
+    fn rng_seed(&self) -> u64 {
+        self.store.data().wasi_rng
     }
 }
 
@@ -3706,13 +3725,26 @@ fn register_wasi_preview1(linker: &mut Linker<HostCallState>) -> Result<(), wasm
         WASI_PREVIEW1_MODULE,
         "clock_time_get",
         |mut caller: Caller<'_, HostCallState>,
-         _clock_id: i32,
+         clock_id: i32,
          _precision: i64,
          out_ptr: i32|
          -> i32 {
-            // Go wasip1 runtime requires monotonic clock_time_get > 0 during `_initialize`.
-            let ns = ((caller.data().snapshot.time_secs.max(0.0) * 1_000_000_000.0) as u64)
-                .max(1_000_000);
+            // WASI `clockid`: 0 = REALTIME (wall-clock Unix epoch), 1+ = MONOTONIC (server uptime).
+            // Go wasip1 runtime requires clock_time_get > 0 during `_initialize`.
+            let ns = if clock_id == 0 {
+                let ms = crate::crash_dump::current_timestamp_unix_ms(
+                    caller.data().snapshot.time_secs,
+                );
+                if ms > 0 {
+                    ms.saturating_mul(1_000_000)
+                } else {
+                    ((caller.data().snapshot.time_secs.max(0.0) * 1_000_000_000.0) as u64)
+                        .max(1_000_000)
+                }
+            } else {
+                ((caller.data().snapshot.time_secs.max(0.0) * 1_000_000_000.0) as u64)
+                    .max(1_000_000)
+            };
             if write_guest_u64(&mut caller, out_ptr, ns) {
                 WASI_ESUCCESS
             } else {
