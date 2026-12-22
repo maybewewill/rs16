@@ -804,6 +804,20 @@ impl VguiFontAtlas {
         Vec2::new(w, tier.line_height)
     }
 
+    /// Height of a font as `ISurface::GetFontTall` gives it: the line with its shadow and outline.
+    pub fn font_tall(
+        &mut self,
+        vfs: Option<&Vfs>,
+        scheme_fonts: &SchemeFontSet,
+        scheme_tag: &str,
+        font_name: &str,
+        screen_h: u32,
+    ) -> Option<f32> {
+        let tier = self.ensure_tier(vfs, scheme_fonts, scheme_tag, font_name, screen_h, false)?;
+        let extra = i32::from(tier.opts.dropshadow) + 2 * i32::from(tier.opts.outline);
+        Some(tier.line_height + extra as f32)
+    }
+
     /// Paint integer-snapped scheme text inside `rect`, returning rendered `(width, height)`.
     #[allow(clippy::too_many_arguments)]
     pub fn paint_text(

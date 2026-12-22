@@ -74,13 +74,15 @@ fn resolve_token<'a>(
     }
     // Text messages look into `titles.txt` first (client.dll 0x10069560). Its texts have names of
     // their own, which a translation may lack while it has the short name.
-    if let Some(entry) = titles.and_then(|t| t.get(trimmed.trim_start_matches('#')))
-        && let Some(l) = loc
-        && entry.text.starts_with('#')
-    {
-        let resolved = l.resolve_with_titles(&entry.text, None);
-        if resolved != entry.text {
-            return resolved;
+    if let Some(entry) = titles.and_then(|t| t.get(trimmed.trim_start_matches('#'))) {
+        if !entry.text.starts_with('#') {
+            return &entry.text;
+        }
+        if let Some(l) = loc {
+            let resolved = l.resolve_with_titles(&entry.text, None);
+            if resolved != entry.text {
+                return resolved;
+            }
         }
     }
     if let Some(l) = loc {
@@ -347,6 +349,19 @@ mod tests {
         let text = |titles| format_message_with_titles("#Spec_Mode1", &[], Some(&loc), titles);
         assert_eq!(text(Some(&titles)), "Locked Chase Cam");
         assert_eq!(text(None), "Short");
+    }
+
+    #[test]
+    fn a_radio_line_takes_the_uncoloured_text_of_titles_txt() {
+        let mut loc = LocalizationTable::default();
+        loc.insert_text(
+            "\"lang\"\n{\n\"Tokens\"\n{\n\"Game_radio\" \"\u{2}%s1 (RADIO): %s2\"\n}\n}\n",
+        );
+        let titles = TitlesTable::parse("Game_radio\n{\n%s (RADIO): %s\n}\n");
+        let args = p(&["#Game_radio", "Bob", "#Cover_me"]);
+        let text = |titles| format_saytext_with_titles("3", &args, Some(&loc), titles);
+        assert_eq!(text(Some(&titles)), "Bob (RADIO): Cover Me!");
+        assert_eq!(text(None), "\u{2}Bob (RADIO): Cover Me!");
     }
 
     fn p(items: &[&str]) -> Vec<String> {

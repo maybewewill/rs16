@@ -395,6 +395,12 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         "Host simulation time scale multiplier",
     );
     reg.register(
+        "host_limitlocal",
+        "0",
+        CVarFlags::NONE,
+        "Hold the player of a local server to cl_cmdrate and cl_updaterate (0 or 1)",
+    );
+    reg.register(
         "sv_use_steam_networking",
         "1",
         arch,

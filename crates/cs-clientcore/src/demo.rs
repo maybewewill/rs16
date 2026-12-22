@@ -919,6 +919,7 @@ impl DemoPlayer {
         }
         let scaled = dt * f64::from(self.speed);
         let target = (self.state.playback_time + scaled).min(self.total_duration + 0.001);
+        self.state.frames.advance(scaled);
         while self.state.cursor < self.timeline.len() {
             let frame_time = self.timeline[self.state.cursor].time;
             if frame_time > target {
@@ -934,7 +935,6 @@ impl DemoPlayer {
         if self.state.cursor >= self.timeline.len() {
             self.state.finished = true;
         }
-        self.state.frames.advance(scaled);
         self.update_effects(target)
     }
 
@@ -946,6 +946,7 @@ impl DemoPlayer {
         }
         let entry = self.timeline[self.state.cursor].clone();
         let dt = (entry.time - self.state.playback_time).max(0.0);
+        self.state.frames.advance(dt.max(1.0 / 100.0));
         self.state.playback_time = entry.time;
         self.apply_demo_frame(&entry.frame, entry.time, true);
         self.state.cursor += 1;
@@ -953,7 +954,6 @@ impl DemoPlayer {
             self.state.finished = true;
         }
         self.maybe_store_keyframe();
-        self.state.frames.advance(dt.max(1.0 / 100.0));
         self.update_effects(entry.time)
     }
 

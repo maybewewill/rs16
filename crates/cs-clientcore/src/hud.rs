@@ -465,6 +465,9 @@ pub struct HudState {
     pub hud_texts: VecDeque<HudTextEntry>,
     pub allow_spec: bool,
     pub spec_health: Option<(u8, u8)>,
+    /// Counts `SpecHealth`, `SpecHealth2` and `StatusText`: they make client.dll fill the
+    /// spectator bars anew (0x10051d60, 0x10051d10, 0x10065c00).
+    pub spectator_updates: u32,
     /// `HealthInfo` (build 10210): per-player health keyed by 1-based `player_id`.
     pub player_health: BTreeMap<u8, i32>,
     /// `Account` (build 10210): per-player money keyed by 1-based `player_id`.
@@ -574,6 +577,7 @@ impl Default for HudState {
             hud_texts: VecDeque::new(),
             allow_spec: false,
             spec_health: None,
+            spectator_updates: 0,
             player_health: BTreeMap::new(),
             player_money: BTreeMap::new(),
             force_cam: None,
@@ -912,6 +916,7 @@ impl HudState {
                 }
             }
             CsUserMsg::StatusText { line, text } => {
+                self.spectator_updates = self.spectator_updates.wrapping_add(1);
                 self.status_text.insert(*line, text.clone());
             }
             CsUserMsg::StatusValue { index, value } => {
@@ -1160,10 +1165,12 @@ impl HudState {
                 self.allow_spec = *allow;
             }
             CsUserMsg::SpecHealth(health) => {
+                self.spectator_updates = self.spectator_updates.wrapping_add(1);
                 let prev_target = self.spec_health.map_or(0, |(_, t)| t);
                 self.spec_health = Some((*health, prev_target));
             }
             CsUserMsg::SpecHealth2 { health, target } => {
+                self.spectator_updates = self.spectator_updates.wrapping_add(1);
                 self.spec_health = Some((*health, *target));
             }
             CsUserMsg::HealthInfo { player_id, health } => {
@@ -1285,10 +1292,18 @@ impl HudState {
                 self.screen_shake = ScreenShake::default();
                 self.status_icons.clear();
                 self.geiger_range = 0;
+                // `CHudMessage::Reset` (client.dll 0x100378f0) empties every slot. The centre
+                // text of `TextMsg` is another element and stays.
+                self.hud_texts.clear();
+                self.te_text_messages.clear();
                 // `CHudTrain::Reset` is an empty slot and `VidInit` only drops the sprite
                 // handle: `ResetHUD` does not clear the train indicator (client.dll 0x10069b50).
             }
-            CsUserMsg::InitHud => self.initialized = true,
+            CsUserMsg::InitHud => {
+                self.initialized = true;
+                self.hud_texts.clear();
+                self.te_text_messages.clear();
+            }
             // `HLTV(0, 0)` is CS 1.6's `NewRound` broadcast; clear round-scoped corpses cleanly.
             CsUserMsg::Hltv {
                 client: 0,
@@ -2081,7 +2096,14 @@ mod tests {
             0.0,
         );
         h.handle(&SvcMessage::CenterPrint("hello".into()), 0.0);
+        let hint = CsUserMsg::HudTextPro {
+            text: "#Spec_Duck".into(),
+            style: 1,
+        };
+        h.handle(&um("HudTextPro", hint), 0.0);
+        assert_eq!(h.hud_texts.len(), 1);
         h.handle(&um("ResetHUD", CsUserMsg::ResetHud), 0.0);
+        assert!(h.hud_texts.is_empty());
         assert!(h.bar.is_none() && h.radar.is_empty() && h.center_print.is_none());
         assert_eq!((h.health, h.money), (100, 0));
         assert_eq!(h.hud_resets, 1);

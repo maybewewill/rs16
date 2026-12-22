@@ -127,6 +127,86 @@ fn a_silent_server_is_a_connection_problem_after_15_s_and_left_after_cl_timeout(
     );
 }
 
+/// Walks on while the server is silent: the view goes on for the commands `CL_PredictMovement`
+/// allows, then stands, and the warning does not throw it back to the last frame's origin.
+#[test]
+fn prediction_stops_after_61_unanswered_commands_and_stays_there() {
+    let (map, world) = server_map(map_entities(None));
+    let mut l = Loop::new(map, world);
+    let mut chan = NetChan::new(FRAGMENT_S2C_MAX_SIZE);
+    let cmd = || walk(10, IN_FORWARD, 250.0, 0.0, 90.0);
+    for _ in 0..40 {
+        l.step(Some(cmd()));
+    }
+    // From here on the server does not run; its last answer is read in the first frame.
+    l.now += 0.01;
+    l.conn.queue_cmd(cmd());
+    l.conn.pump(l.now);
+    let origin = |l: &Loop| l.conn.predictor().prediction().simorg;
+    let start = origin(&l);
+    let (mut last, mut frames_moved, mut stopped) = (start, 1, false);
+    for _ in 0..200 {
+        l.now += 0.01;
+        l.conn.queue_cmd(cmd());
+        l.conn.pump(l.now);
+        if origin(&l) == last {
+            stopped = true;
+        } else {
+            assert!(!stopped, "the view stands once it has stopped");
+            frames_moved += 1;
+        }
+        last = origin(&l);
+    }
+    // hw.dll `0x101ab760`: outgoing - acknowledged + 1 < 63 before the number goes up.
+    assert_eq!(frames_moved, 61);
+    assert!((last - start).length() > 100.0);
+    assert_eq!(l.conn.notify_lines().count(), 0);
+
+    for _ in 0..160 {
+        frame_without_the_server(&mut l, &mut chan, 0.1);
+    }
+    let lines: Vec<_> = l.conn.notify_lines().collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].0, 0);
+    assert_eq!(lines[0].1.text, "WARNING:  Connection Problem");
+    assert_eq!(lines[0].1.color, [1.0, 0.2, 0.0]);
+    assert_eq!(origin(&l), last);
+    assert!(l.conn.predictor().prediction().predicted);
+}
+
+#[test]
+fn cl_showerror_prints_errors_over_half_a_unit() {
+    for (on, printed) in [("0", 0), ("1", 1)] {
+        let (map, world) = server_map(map_entities(None));
+        let mut l = Loop::new(map, world);
+        l.conn.set_cvar("cl_showerror", on);
+        for _ in 0..20 {
+            l.step(Some(idle(10)));
+        }
+        assert_eq!(l.conn.notify_lines().count(), 0);
+        // Moved by the server alone, so the client cannot have predicted it.
+        l.server.game_mut().actions.push(Box::new(|_, eng| {
+            eng.ent_mut(eng.client_edict(0)).unwrap().origin.x += 8.0;
+        }));
+        for _ in 0..4 {
+            l.step(Some(idle(10)));
+        }
+        let lines: Vec<_> = l.conn.notify_lines().collect();
+        assert_eq!(lines.len(), printed);
+        if let Some((slot, line)) = lines.first() {
+            assert_eq!(*slot, 11);
+            assert!(line.text.starts_with("pred. error "), "{}", line.text);
+            assert!(line.text.ends_with(" units"), "{}", line.text);
+            assert_eq!(line.color, [1.0; 3]);
+        }
+        // `Con_NPrintf`: 4 s.
+        for _ in 0..401 {
+            l.step(Some(idle(10)));
+        }
+        assert_eq!(l.conn.notify_lines().count(), 0);
+    }
+}
+
 #[test]
 fn a_long_frame_does_not_time_out_when_the_answer_is_waiting() {
     let (map, world) = server_map(map_entities(None));

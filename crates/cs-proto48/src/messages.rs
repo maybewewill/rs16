@@ -3057,8 +3057,9 @@ pub fn clc_move_body_len(
 ///
 /// `cmds_newest_first` must be ordered **newest-first** (`cmds[0]` is most recent); on the wire
 /// GoldSrc transmits oldest-first and delta-compresses each command against the previous one.
-/// Because the wire length header is one byte, batches exceeding 255 bytes are trimmed (backup
-/// commands first, then oldest new commands) so the length byte, CRC, and header counts always match.
+/// A body longer than the length byte can say goes out whole under the length 255, and only its
+/// first 255 bytes are munged (hw.dll `0x101a3a40`, `0x101b8ad0`): the server does not need the
+/// length to find the end.
 pub fn write_clc_move(
     w: &mut MsgWriter,
     usercmd_schema: &DeltaSchema,
@@ -3082,6 +3083,9 @@ pub fn write_clc_move(
 /// (`swds.dll`: `total > 0x3E` -> "CMD_MAXBACKUP hit").
 pub const MAX_CLC_MOVE_CMDS: usize = 62;
 
+/// The largest length a `clc_move` can name; its body may be longer.
+const MAX_MOVE_LENGTH: usize = 255;
+
 /// Disconnect reason retail uses when a `clc_move` carries too many commands.
 pub const CMD_MAXBACKUP_HIT: &str = "CMD_MAXBACKUP hit";
 
@@ -3098,33 +3102,20 @@ pub fn write_clc_move_ex(
     cmds_newest_first: &[GoldSrcUserCmd],
 ) {
     let total = cmds_newest_first.len().min(MAX_CLC_MOVE_CMDS);
-    let cmds_newest_first = &cmds_newest_first[..total];
-    let mut backups = usize::from(num_backup).min(total);
-    let mut new_count = total - backups;
-    let mut body_bytes = loop {
-        let end = new_count + backups;
-        let bytes = encode_clc_move_body(
-            usercmd_schema,
-            packet_loss,
-            voice_loopback,
-            backups as u8,
-            &cmds_newest_first[..end],
-        );
-        if bytes.len() <= 255 || end == 0 {
-            break bytes;
-        }
-        if backups > 0 {
-            backups -= 1;
-        } else {
-            new_count -= 1;
-        }
-    };
+    let mut body_bytes = encode_clc_move_body(
+        usercmd_schema,
+        packet_loss,
+        voice_loopback,
+        usize::from(num_backup).min(total) as u8,
+        &cmds_newest_first[..total],
+    );
+    let length = body_bytes.len().min(MAX_MOVE_LENGTH);
 
     let crc = com_block_sequence_crc_byte(&body_bytes, outgoing_sequence);
-    com_munge(&mut body_bytes, outgoing_sequence as i32);
+    com_munge(&mut body_bytes[..length], outgoing_sequence as i32);
 
     w.write_u8(clc::MOVE);
-    w.write_u8(body_bytes.len() as u8);
+    w.write_u8(length as u8);
     w.write_u8(crc);
     w.write_bytes(&body_bytes);
 }
@@ -3151,14 +3142,26 @@ pub fn parse_clc_stream(
             clc::MOVE => {
                 let mlen = r.read_u8()? as usize;
                 let expected_crc = r.read_u8()?;
-                let mut payload = r.read_bytes(mlen)?.to_vec();
-                com_unmunge(&mut payload, incoming_sequence as i32);
-                let actual_crc = com_block_sequence_crc_byte(&payload, incoming_sequence);
-                if actual_crc != expected_crc {
-                    return Err(ProtoError::InvalidPayload(format!(
+                // The length 255 also stands for a longer body, which ends with its last command.
+                let open_ended = mlen == MAX_MOVE_LENGTH;
+                let mut payload = if open_ended && r.remaining() > mlen {
+                    r.remaining_slice().to_vec()
+                } else {
+                    r.read_bytes(mlen)?.to_vec()
+                };
+                let whole = payload.len() == mlen;
+                com_unmunge(&mut payload[..mlen], incoming_sequence as i32);
+                let check_crc = |body: &[u8]| {
+                    let actual_crc = com_block_sequence_crc_byte(body, incoming_sequence);
+                    if actual_crc == expected_crc {
+                        return Ok(());
+                    }
+                    Err(ProtoError::InvalidPayload(format!(
                         "clc_move CRC mismatch: expected 0x{expected_crc:02X}, got 0x{actual_crc:02X}"
-                    )));
-                }
+                    )))
+                };
+                // The checksum covers 60 bytes at most, so it needs no end for a long body.
+                check_crc(&payload)?;
                 let mut br = MsgReader::new(&payload);
                 let loss_byte = br.read_u8()?;
                 let num_backup = br.read_u8()?;
@@ -3174,6 +3177,9 @@ pub fn parse_clc_stream(
                     read_struct_delta_into(&mut br, usercmd_schema, &mut cur, 0.0)?;
                     br.end_bit_reading()?;
                     cmds_oldest_first.push(cur.clone());
+                }
+                if !whole {
+                    r.read_bytes(br.pos().max(mlen))?;
                 }
                 cmds_oldest_first.reverse();
                 out.push(ClcMessage::Move {
@@ -4877,7 +4883,7 @@ mod client_reader_tests {
     }
 
     #[test]
-    fn write_clc_move_caps_body_at_255_bytes_without_corrupting_stream() {
+    fn write_clc_move_sends_a_body_over_255_bytes_whole() {
         let reg = DeltaRegistry::cs16_default();
         let schema = reg.get("usercmd_t").unwrap();
         let cmds: Vec<GoldSrcUserCmd> = (0..18)
@@ -4895,19 +4901,31 @@ mod client_reader_tests {
                 ..Default::default()
             })
             .collect();
-        assert!(clc_move_body_len(schema, 2, &cmds) > 255);
+        let body = clc_move_body_len(schema, 2, &cmds);
+        assert!(body > 255);
         let mut w = MsgWriter::new();
         write_clc_move(&mut w, schema, 42, 0, 2, &cmds);
+        w.write_u8(clc::DELTA);
+        w.write_u8(7);
         let bytes = w.into_bytes();
-        assert!(usize::from(bytes[1]) <= 255);
-        assert_eq!(bytes.len(), 3 + usize::from(bytes[1]));
+        assert_eq!(bytes[1], 255);
+        assert_eq!(bytes.len(), 3 + body + 2);
         let parsed = parse_clc_stream(&bytes, schema, 42).expect("valid clc_move");
+        assert_eq!(parsed.len(), 2);
         match &parsed[0] {
-            ClcMessage::Move { cmds: out, .. } => {
-                assert!(!out.is_empty() && out.len() < cmds.len())
+            ClcMessage::Move {
+                cmds: out,
+                num_backup,
+                ..
+            } => {
+                assert_eq!(*num_backup, 2);
+                assert_eq!(out.len(), cmds.len());
+                assert_eq!(out[0].msec, cmds[0].msec);
+                assert_eq!(out[17].msec, cmds[17].msec);
             }
             other => panic!("unexpected: {other:?}"),
         }
+        assert!(matches!(parsed[1], ClcMessage::Delta(7)));
     }
 
     #[test]

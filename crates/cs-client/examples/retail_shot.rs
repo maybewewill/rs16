@@ -138,6 +138,35 @@ fn hud_scene(name: &str) -> HudScene {
     }
 }
 
+/// `--chat "say hello there|radio #Cover_me|* No Time Limit *"`: the chat, oldest first, by a
+/// Counter-Terrorist with the name `retail` or by the server.
+fn chat_lines(
+    loc: &cs_assets::scheme::LocalizationTable,
+    titles: &cs_assets::vgui_scripts::TitlesTable,
+) -> Vec<cs_client::ui::hud::HudChatEntry> {
+    use cs_client::hudtext::format_saytext_with_titles;
+    let args: Vec<String> = std::env::args().collect();
+    let line = |text: &str| {
+        let (token, said) = match text.split_once(' ') {
+            Some(("say", said)) => ("#Cstrike_Chat_All", said),
+            Some(("radio", said)) => ("#Game_radio", said),
+            _ => {
+                return cs_client::ui::hud::HudChatEntry {
+                    text: text.into(),
+                    ..Default::default()
+                };
+            }
+        };
+        let params = ["retail".to_string(), said.to_string()];
+        cs_client::ui::hud::HudChatEntry {
+            text: format_saytext_with_titles(token, &params, Some(loc), Some(titles)),
+            team: Some("CT".into()),
+            sender: Some("retail".into()),
+        }
+    };
+    arg(&args, "--chat").map_or_else(Vec::new, |chat| chat.split('|').map(line).collect())
+}
+
 /// `--feed ct:Ann/t:Bob/ak47/hs,...`: the kills to show, newest last.
 fn kill_feed(
     state: &mut cs_clientcore::hud::HudState,
@@ -292,9 +321,12 @@ fn spawn_hud(
         ammo_fade: if fov < 45 { 200.0 } else { 0.0 },
         ..HudAnimState::default()
     };
+    let chat = chat_lines(&loc, &titles);
     let extras = HudExtrasContext {
         hud_draw: true,
         anim: Some(&anim),
+        chat_entries: Some(&chat),
+        chat_over_bar: spectating,
         pickup_history: pickups.slots(),
         titles: Some(&titles),
         loc: Some(&loc),

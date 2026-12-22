@@ -28,8 +28,6 @@ pub const MAX_ENTITIES: u16 = 2048;
 /// `HISTORY_MAX` (`common/cl_entity.h:62`, Xash3D FWGS): the number of positions an entity remembers.
 pub const HISTORY_MAX: usize = 64;
 pub const HISTORY_MASK: u32 = HISTORY_MAX as u32 - 1;
-/// `GAME_FPS` (`common.h`): the update rate `CL_EntityTeleported` measures a jump against.
-pub const GAME_FPS: f32 = 20.0;
 
 /// `entity_state_t::effects` bits (`const.h`).
 pub mod ef {
@@ -204,12 +202,10 @@ impl ClientEntity {
         self.ph[0] = store;
     }
 
-    /// `CL_EntityTeleported`: the entity moved further than `maxvelocity` allows in one update.
-    pub fn teleported(&self, max_velocity: f32) -> bool {
-        let d = self.curstate.origin - self.prevstate.origin;
-        let maxlen = max_velocity * (1.0f32 / GAME_FPS);
-        let len = (d.x * d.x + d.y * d.y + d.z * d.z).sqrt();
-        len > maxlen
+    /// `CL_EntityTeleported` (hw.dll `0x1019d840`): the entity moved more than 128 units along
+    /// an axis in one update. Quirk kept: only a move in the positive direction counts.
+    pub fn teleported(&self) -> bool {
+        (self.curstate.origin - self.prevstate.origin).max_element() > 128.0
     }
 
     /// `CL_ResetLatchedVars` (studio models only: the source returns early for the others).
@@ -255,11 +251,12 @@ impl ClientEntity {
     }
 }
 
-/// `CL_CompareTimestamps`: whether two animtimes are the same to within a millisecond.
+/// `CL_CompareTimestamps` (in hw.dll `0x1019fd20`): whether two animtimes are the same to within
+/// a millisecond.
 fn compare_timestamps(t1: f32, t2: f32) -> bool {
     let i1 = (t1 * 1000.0) as i32;
     let i2 = (t2 * 1000.0) as i32;
-    (i1.wrapping_sub(i2)) <= 1
+    i1.wrapping_sub(i2).wrapping_abs() <= 1
 }
 
 /// `CL_EntityIgnoreLerp`: `cl_nointerp`, or an entity that never moves by itself.
@@ -449,6 +446,7 @@ fn process_entity_update(
 
     if is_new
         || !compare_timestamps(ent.curstate.animtime, ent.prevstate.animtime)
+        || ent.curstate.movetype == movetype::NONE
         || entity_ignore_lerp(ent, cx.settings)
     {
         ent.update_latched_vars();
@@ -572,8 +570,9 @@ mod tests {
         assert!(compare_timestamps(1.0, 1.0));
         assert!(compare_timestamps(1.001, 1.0));
         assert!(!compare_timestamps(1.05, 1.0));
-        // The test is one-sided: an older time on the left is always "equal".
-        assert!(compare_timestamps(0.5, 1.0));
+        // Also when the time goes back: hw.dll takes the absolute difference.
+        assert!(!compare_timestamps(0.5, 1.0));
+        assert!(compare_timestamps(1.0, 1.001));
     }
 
     #[test]

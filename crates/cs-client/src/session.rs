@@ -30,13 +30,15 @@ use cs_client::view::{FrameView, MapFxWorld, ViewBuilder, ViewInputs};
 /// The port a server listens on when the address has none.
 pub const DEFAULT_PORT: u16 = 27015;
 /// The shell cvars [`Session::sync_cvars`] copies to the connection besides the userinfo.
-const MIRRORED_CVARS: [&str; 23] = [
+const MIRRORED_CVARS: [&str; 25] = [
     "cl_cmdrate",
     "cl_cmdbackup",
     "cl_timeout",
     "cl_nopred",
     "cl_nosmooth",
     "cl_smoothtime",
+    "cl_showerror",
+    "host_limitlocal",
     "ex_interp",
     "r_bmodelinterp",
     "cl_fixmodelinterpolationartifacts",
@@ -781,6 +783,14 @@ impl Session {
         f: impl FnOnce(&cs_clientcore::NetGraphTelemetry) -> R,
     ) -> Option<R> {
         with_conn!(self, c => Some(f(c.net_graph())), else None)
+    }
+
+    /// Runs `f` on the lines of `Con_NPrintf` now on the screen (empty without a connection).
+    pub fn with_notify_lines<R>(
+        &self,
+        f: impl FnOnce(&mut dyn Iterator<Item = (usize, &cs_clientcore::NotifyLine)>) -> R,
+    ) -> Option<R> {
+        with_conn!(self, c => Some(f(&mut c.notify_lines())), else None)
     }
 
     /// Active `svc_setview` camera entity (`None` or local player entity uses 1st-person eye).

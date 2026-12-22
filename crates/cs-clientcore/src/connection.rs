@@ -75,11 +75,21 @@ pub const OPCODE_LOG_CAPACITY: usize = 65536;
 pub const SIGNON_TIMEOUT: f64 = 30.0;
 /// `#GameUI_ServerConnectionTimeout`: why a server silent for `cl_timeout` seconds is left.
 pub const SERVER_TIMEOUT_REASON: &str = "Connection to server timed out.";
-/// What retail prints at the top left, in the colour (1.0, 0.2, 0.0), while
-/// [`Connection::connection_problem`] (hw.dll `0x101a3a40`).
+/// What retail prints at the top right while [`Connection::connection_problem`] (hw.dll
+/// `0x101a3a40`).
 pub const CONNECTION_PROBLEM_TEXT: &str = "WARNING:  Connection Problem";
+/// Printed when an entity update cannot be used (hw.dll `0x1019d8e0`).
+const FLUSH_TEXT: &str = "WARNING:  CL_FlushEntityPacket";
+/// The colour of both.
+const WARNING_COLOR: [f32; 3] = [1.0, 0.2, 0.0];
+/// Lines of `Con_NPrintf`.
+const NOTIFY_SLOTS: usize = 32;
 /// Seconds of silence before that, with 63 commands unanswered.
 const CONNECTION_PROBLEM_SECS: f64 = 15.0;
+/// The longest frame, in seconds (hw.dll `0x101d43d0`).
+const MAX_FRAMETIME: f64 = 0.25;
+/// The smallest error `cl_showerror` prints.
+const SHOWN_ERROR: f32 = 0.5;
 /// `CL_UPDATE_MASK`: the commands that may be unanswered.
 const UPDATE_MASK: u32 = 63;
 /// Seconds the downloads of one sign-on may take in all, however many bytes keep coming.
@@ -206,6 +216,16 @@ pub trait DatagramTap: Send {
     fn record(&mut self, sent: bool, time: f64, data: &[u8]) -> std::io::Result<()>;
 }
 
+/// A line of `Con_NPrintf`, at the top right of the screen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NotifyLine {
+    pub text: String,
+    /// Red, green and blue, 0 to 1.
+    pub color: [f32; 3],
+    /// When it goes, on the clock of [`Connection::pump`].
+    pub until: f64,
+}
+
 /// Client connection over any [`PacketTransport`].
 pub struct Connection<T: PacketTransport> {
     transport: T,
@@ -231,8 +251,10 @@ pub struct Connection<T: PacketTransport> {
     cleartime: f64,
     /// `chan.last_received`: when the last packet of the server was accepted.
     last_received: f64,
-    /// Until when "WARNING:  Connection Problem" is on the screen.
-    connection_problem_until: f64,
+    /// The lines of `Con_NPrintf` and `Con_NXPrintf`, by slot.
+    notify: BTreeMap<usize, NotifyLine>,
+    /// Counts the lines of `cl_showerror`, which take turns in four slots.
+    error_lines: usize,
     /// `cl.packet_loss`, counted once a second, and when it is due again.
     packet_loss: u8,
     packet_loss_at: f64,
@@ -257,6 +279,8 @@ pub struct Connection<T: PacketTransport> {
     stats: ConnStats,
     /// The time of the last [`pump`](Self::pump), for what is sent between two of them.
     now: f64,
+    /// `host_frametime` of that pump, until its packets are read.
+    frametime: f64,
     /// Arrival times of entity updates within the last second.
     frame_times: VecDeque<f64>,
     cmd_queue: VecDeque<GoldSrcUserCmd>,
@@ -355,7 +379,8 @@ impl<T: PacketTransport> Connection<T> {
             next_send_at: f64::NEG_INFINITY,
             cleartime: f64::NEG_INFINITY,
             last_received: f64::NEG_INFINITY,
-            connection_problem_until: f64::NEG_INFINITY,
+            notify: BTreeMap::new(),
+            error_lines: 0,
             packet_loss: 0,
             packet_loss_at: f64::NEG_INFINITY,
             cvar_resets: Vec::new(),
@@ -388,6 +413,7 @@ impl<T: PacketTransport> Connection<T> {
             console: VecDeque::new(),
             pending_console: VecDeque::new(),
             now: 0.0,
+            frametime: 0.0,
             shell_commands: VecDeque::new(),
             stuffed_cvars: Vec::new(),
             view_angle_updates: Vec::new(),
@@ -466,7 +492,7 @@ impl<T: PacketTransport> Connection<T> {
         self.challenge = 0;
         self.next_send_at = f64::NEG_INFINITY;
         self.cleartime = f64::NEG_INFINITY;
-        self.connection_problem_until = f64::NEG_INFINITY;
+        self.notify.clear();
         self.packet_loss = 0;
         self.packet_loss_at = f64::NEG_INFINITY;
         self.state = ConnState::AwaitChallenge;
@@ -524,6 +550,7 @@ impl<T: PacketTransport> Connection<T> {
     }
 
     fn begin_frame(&mut self, now: f64) {
+        self.frametime = (now - self.now).clamp(0.0, MAX_FRAMETIME);
         self.now = now;
         // `Cbuf_Execute` of the new frame: a `wait` of the last one ends here.
         self.cbuf_wait = false;
@@ -533,6 +560,7 @@ impl<T: PacketTransport> Connection<T> {
     }
 
     fn receive(&mut self, now: f64) {
+        self.frames.advance(std::mem::take(&mut self.frametime));
         while let Some((from, data)) = self.transport.recv() {
             if from != self.server {
                 continue;
@@ -651,7 +679,15 @@ impl<T: PacketTransport> Connection<T> {
             remote_is_local: frames.settings.remote_is_local,
             intermission: false,
         };
-        self.predict.update(&inputs);
+        let checked = self.predict.update(&inputs);
+        // `CL_CheckPredictionError` (hw.dll `0x101ac270`).
+        if let Some(error) = checked.filter(|e| *e > SHOWN_ERROR)
+            && self.cvars.float("cl_showerror") != 0.0
+        {
+            self.error_lines += 1;
+            let slot = (self.error_lines & 3) + 10;
+            self.notify(slot, format!("pred. error {error:.3} units"), 4.0, [1.0; 3]);
+        }
         if self.predict.take_smoothtime_reset() {
             self.correct_cvar("cl_smoothtime", "0.1");
         }
@@ -768,7 +804,26 @@ impl<T: PacketTransport> Connection<T> {
     /// Whether "WARNING:  Connection Problem" ([`CONNECTION_PROBLEM_TEXT`]) is to be shown: the
     /// server has been silent for over 15 s.
     pub fn connection_problem(&self) -> bool {
-        self.state == ConnState::InGame && self.now < self.connection_problem_until
+        self.state == ConnState::InGame
+            && self
+                .notify_lines()
+                .any(|(_, l)| l.text == CONNECTION_PROBLEM_TEXT)
+    }
+
+    /// The lines at the top right of the screen now, by slot: slot `n` is `n` lines down.
+    pub fn notify_lines(&self) -> impl Iterator<Item = (usize, &NotifyLine)> {
+        self.notify
+            .iter()
+            .filter(|(_, l)| l.until > self.now)
+            .map(|(&slot, l)| (slot, l))
+    }
+
+    /// `Con_NXPrintf` (hw.dll `0x101bbfa0`).
+    fn notify(&mut self, slot: usize, text: String, seconds: f64, color: [f32; 3]) {
+        if slot < NOTIFY_SLOTS {
+            let until = self.now + seconds;
+            self.notify.insert(slot, NotifyLine { text, color, until });
+        }
     }
 
     /// Whether a packet can carry a `clc_move`: the server described `usercmd_t`.
@@ -1998,6 +2053,7 @@ impl<T: PacketTransport> Connection<T> {
             // then sends a full one).
             SvcMessage::PacketEntities(_) if matches!(frame_outcome, FrameOutcome::Refused(_)) => {
                 self.last_entity_seq = None;
+                self.notify(0, FLUSH_TEXT.to_string(), 1.0, WARNING_COLOR);
                 self.net_graph.mark_invalid_delta(sequence);
             }
             SvcMessage::Choke => {
@@ -2392,10 +2448,13 @@ impl<T: PacketTransport> Connection<T> {
             && now - self.last_received > CONNECTION_PROBLEM_SECS
         {
             // No update to ask a delta from any more: the next one comes whole.
-            self.connection_problem_until = now + 1.0;
             self.last_entity_seq = None;
             self.frames.valid_sequence = 0;
+            self.notify(0, CONNECTION_PROBLEM_TEXT.to_string(), 1.0, WARNING_COLOR);
         }
+        let Some(chan) = self.chan.as_mut() else {
+            return;
+        };
         let mut unreliable = MsgWriter::new();
 
         if let Some(schema) = self

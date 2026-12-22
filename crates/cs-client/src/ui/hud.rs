@@ -35,12 +35,8 @@ const TEAM_T_COLOR: Color32 = Color32::from_rgb(255, 64, 64);
 const CHAT_SPEC_COLOR: Color32 = Color32::from_rgb(204, 204, 204);
 const CHAT_GREEN_COLOR: Color32 = Color32::from_rgb(0, 204, 0);
 
-/// A formatted chat line with its sender's team for `CHudSayText` `\x02`/`\x03` team color lookup.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HudChatEntry {
-    pub text: String,
-    pub team: Option<String>,
-}
+pub use super::say_text::HudChatEntry;
+use super::say_text::{CHAT_LEFT, CHAT_LINES, SayTextSpan, chat_top, say_text_spans, wrap_spans};
 
 /// Team color used for `CHudSayText` (`\x02` / `\x03`) spans: CT blue, T red, Spectator/other gray.
 pub fn chat_team_color(team: Option<&str>) -> Color32 {
@@ -338,35 +334,6 @@ pub fn filter_active_death_notices<'a>(
             },
         )
         .take(4)
-        .map(|(_, entry)| entry)
-        .collect();
-    kept.reverse();
-    kept
-}
-
-/// Filter active chat lines by `hud_saytext_time` (`client.dll` `FUN_10064340`),
-/// returning at most 5 newest entries in chronological order (empty when `max_age <= 0.0`).
-pub fn filter_active_chat_entries<'a>(
-    entries: &'a [HudChatEntry],
-    times: Option<&[f64]>,
-    now: f64,
-    max_age: f32,
-) -> Vec<&'a HudChatEntry> {
-    if !max_age.is_finite() || max_age <= 0.0 {
-        return Vec::new();
-    }
-    let limit = f64::from(max_age);
-    let mut kept: Vec<&'a HudChatEntry> = entries
-        .iter()
-        .enumerate()
-        .rev()
-        .filter(
-            |(idx, _)| match times.and_then(|ts| ts.get(*idx).copied()) {
-                Some(t) => now >= t && (now - t) <= limit,
-                None => true,
-            },
-        )
-        .take(5)
         .map(|(_, entry)| entry)
         .collect();
     kept.reverse();
@@ -1203,6 +1170,8 @@ pub struct HudAnimState {
     pub money_blink_next: f64,
     pub timer_panic_color: bool,
     pub timer_panic_next: f64,
+    /// `HudState::round_time_at` of the last frame.
+    pub last_round_time_at: f64,
     pub status_flash_on: bool,
     pub status_flash_next: f64,
     pub last_scenario_seq: u32,
@@ -1268,6 +1237,8 @@ impl HudAnimState {
             self.money_fade = 0.0;
             self.money_delta_fade = 0.0;
             self.money_blink_amt = 0;
+            self.timer_panic_color = false;
+            self.timer_panic_next = 0.0;
         }
         if self.last_money != hud.money {
             self.money_delta = hud.money - self.last_money;
@@ -1287,9 +1258,15 @@ impl HudAnimState {
             self.money_blink_next = now + 0.1;
         }
 
-        let rem = hud.round_seconds_left(now);
-        let secs = rem as i32;
-        if rem <= 0.0 || secs < 1 {
+        // `ResetHUD` (above) and every `RoundTime` make the clock amber again (client.dll
+        // 0x1004fc10, 0x10050060); above 30 seconds the colour stays as it is (0x1004dd80).
+        if self.last_round_time_at != hud.round_time_at {
+            self.last_round_time_at = hud.round_time_at;
+            self.timer_panic_color = false;
+            self.timer_panic_next = 0.0;
+        }
+        let secs = hud.round_seconds_left(now) as i32;
+        if secs < 1 {
             self.timer_panic_color = true;
         } else if secs < 31 {
             let iv = if secs < 3 {
@@ -1307,9 +1284,6 @@ impl HudAnimState {
                 self.timer_panic_color = !self.timer_panic_color;
                 self.timer_panic_next = now + iv;
             }
-        } else {
-            self.timer_panic_color = false;
-            self.timer_panic_next = 0.0;
         }
 
         if now > self.status_flash_next {
@@ -1459,13 +1433,13 @@ pub struct HudExtrasContext<'a> {
     pub anim: Option<&'a HudAnimState>,
     pub chat_entries: Option<&'a [HudChatEntry]>,
     pub death_times: Option<&'a [f64]>,
-    pub chat_times: Option<&'a [f64]>,
+    /// The chat stands above the bottom bar of a spectator.
+    pub chat_over_bar: bool,
     pub chat_input_open: bool,
     pub pickup_history: &'a [Option<PickupHistoryEntry>],
     pub hud_draw: bool,
     pub hud_centerid: bool,
     pub hud_saytext_internal: bool,
-    pub hud_saytext_time: f32,
     pub hud_deathnotice_time: f32,
     /// The kill feed is not drawn while the scoreboard is open.
     pub scoreboard_open: bool,
@@ -1491,13 +1465,12 @@ impl Default for HudExtrasContext<'_> {
             anim: None,
             chat_entries: None,
             death_times: None,
-            chat_times: None,
+            chat_over_bar: false,
             chat_input_open: false,
             pickup_history: &[],
             hud_draw: true,
             hud_centerid: true,
             hud_saytext_internal: true,
-            hud_saytext_time: 5.0,
             hud_deathnotice_time: 6.0,
             scoreboard_open: false,
             cl_radartype: false,
@@ -1518,10 +1491,6 @@ impl HudExtrasContext<'_> {
         self.hud_draw = cvars.get_bool("hud_draw");
         self.hud_centerid = cvars.get_bool("hud_centerid");
         self.hud_saytext_internal = cvars.get_bool("hud_saytext_internal");
-        let stt = cvars.get_f32("hud_saytext_time");
-        if stt.is_finite() {
-            self.hud_saytext_time = stt;
-        }
         let dnt = cvars.get_f32("hud_deathnotice_time");
         if dnt.is_finite() {
             self.hud_deathnotice_time = dnt;
@@ -1592,6 +1561,51 @@ pub fn draw_cs16_hud_with_runtime(
             screen_h,
         }),
     );
+}
+
+/// The lines of `Con_NPrintf` (`Con_DrawNotify`, hw.dll `0x101bba50`): each ends 10 pixels from
+/// the right edge, slot `n` is `n` font heights below 20; none in the lowest 20 pixels. The shadow
+/// belongs to the font.
+pub fn draw_notify_lines(
+    ctx: &egui::Context,
+    lines: &mut dyn Iterator<Item = (usize, &cs_clientcore::NotifyLine)>,
+    runtime: &mut VguiRuntime,
+    vfs: Option<&Vfs>,
+) {
+    const FONT: &str = "EngineFont";
+    const FALLBACK: f32 = 14.0;
+    let screen = ctx.content_rect();
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::unique("cs16_con_nprintf"),
+    ));
+    let tracker_fonts = runtime.tracker_scheme.fonts.clone();
+    let mut font_ctx = Some(HudFontCtx {
+        runtime,
+        vfs,
+        tracker_fonts,
+        screen_h: screen.height().round().max(480.0) as u32,
+    });
+    for (slot, line) in lines {
+        let size = hud_measure_font(ctx, &mut font_ctx, FONT, &line.text, FALLBACK);
+        let y = 20.0 + slot as f32 * size.y;
+        if y > screen.height() - 20.0 {
+            continue;
+        }
+        let at = screen.min + Vec2::new((screen.width() - size.x - 10.0).trunc(), y);
+        let [r, g, b] = line.color.map(|c| (c * 255.0) as u8);
+        hud_paint_font(
+            ctx,
+            &painter,
+            &mut font_ctx,
+            FONT,
+            egui::Align2::LEFT_TOP,
+            at,
+            &line.text,
+            FALLBACK,
+            Color32::from_rgb(r, g, b),
+        );
+    }
 }
 
 fn draw_cs16_hud_impl(
@@ -2643,68 +2657,58 @@ fn draw_cs16_hud_impl(
         );
     }
 
-    // 12. Chat, bottom-left above the health.
-    let eng_line_h = hud_measure_text(ctx, &painter, &mut font_ctx, "Ay", 13.0 * scale)
-        .y
-        .max(14.0);
+    // 12. Chat at the lower left.
     if extras.hud_saytext_internal {
         let normal_col = Color32::from_rgb(
             extras.con_color[0],
             extras.con_color[1],
             extras.con_color[2],
         );
-        let green_col = CHAT_GREEN_COLOR;
-        let mut cy = if !hud.alive || extras.observer_mode != 0 {
-            screen.bottom() - 60.0 * scale
-        } else {
-            screen.bottom() - 66.0 * scale
-        };
-        let fallback_lines: Vec<HudChatEntry>;
-        let chat_iter: &[HudChatEntry] = if let Some(entries) = extras.chat_entries {
+        let fallback = 13.0 * scale;
+        let plain_lines: Vec<HudChatEntry>;
+        let entries: &[HudChatEntry] = if let Some(entries) = extras.chat_entries {
             entries
         } else {
-            fallback_lines = hud
+            plain_lines = hud
                 .chat
                 .iter()
                 .map(|line| HudChatEntry {
                     text: line.clone(),
-                    team: Some("CT".to_string()),
+                    ..HudChatEntry::default()
                 })
                 .collect();
-            &fallback_lines
+            &plain_lines
         };
-        let shown_chat = filter_active_chat_entries(
-            chat_iter,
-            extras.chat_times,
-            hud.now,
-            extras.hud_saytext_time,
-        );
-        let chat_stride = (17.0 * scale).max(eng_line_h + 3.0);
-        for entry in shown_chat.into_iter().rev() {
+        let max_width = screen.width() - 40.0 - CHAT_LEFT;
+        let mut blocks: Vec<Vec<Vec<SayTextSpan>>> = Vec::new();
+        for entry in entries {
             let team_col = chat_team_color(entry.team.as_deref());
-            let mut sx = 10.0 * scale;
-            let mut cur_col = normal_col;
-            for seg in parse_saytext_spans(&entry.text, normal_col, team_col, green_col) {
-                if seg.text.is_empty() {
-                    cur_col = seg.color;
-                    continue;
-                }
-                cur_col = seg.color;
+            let spans = say_text_spans(entry, normal_col, team_col, CHAT_GREEN_COLOR);
+            let mut width = |t: &str| hud_measure_text(ctx, &painter, &mut font_ctx, t, fallback).x;
+            blocks.push(wrap_spans(spans, normal_col, max_width, &mut width));
+        }
+        // The parts of a broken line leave together.
+        while blocks.len() > 1 && blocks.iter().map(Vec::len).sum::<usize>() > CHAT_LINES {
+            blocks.remove(0);
+        }
+        let line_h = hud_line_height(ctx, &mut font_ctx, fallback);
+        let mut y = screen.top() + chat_top(screen.height(), num_h, line_h, extras.chat_over_bar);
+        for line in blocks.iter().flatten().take(CHAT_LINES) {
+            let mut x = screen.left() + CHAT_LEFT;
+            for span in line {
                 hud_paint_text(
                     ctx,
                     &painter,
                     &mut font_ctx,
-                    egui::Align2::LEFT_BOTTOM,
-                    Pos2::new(sx, cy),
-                    &seg.text,
-                    13.0 * scale,
-                    cur_col,
+                    egui::Align2::LEFT_TOP,
+                    Pos2::new(x, y),
+                    &span.text,
+                    fallback,
+                    span.color,
                 );
-                let sz = hud_measure_text(ctx, &painter, &mut font_ctx, &seg.text, 13.0 * scale);
-                sx += sz.x;
+                x += hud_measure_text(ctx, &painter, &mut font_ctx, &span.text, fallback).x;
             }
-            let _ = cur_col;
-            cy -= chat_stride;
+            y += line_h;
         }
     }
 
@@ -2748,106 +2752,6 @@ fn draw_cs16_hud_impl(
     // Spectator bars are drawn exclusively by `SpectatorVguiUi` (`Spectator.res`).
 }
 
-struct SayTextSpan {
-    color: Color32,
-    text: String,
-}
-
-/// Split CS 1.6 `SayText` control codes (`\x01` normal/`con_color`, `\x02` author-name team
-/// prefix, `\x03` team, `\x04` green location) token-by-token without `\x02` swallowing
-/// embedded color switches.
-fn parse_saytext_spans(
-    line: &str,
-    normal_col: Color32,
-    team_col: Color32,
-    green_col: Color32,
-) -> Vec<SayTextSpan> {
-    let mut spans = Vec::new();
-    let mut tail = line;
-
-    // Leading `\x02` colors only the author name prefix up to `(RADIO):` / ` : ` / `:`
-    // (unless an explicit `\x01`/`\x03`/`\x04` control code appears first), then continues
-    // token-by-token parsing for the remainder so embedded `\x04` green locations etc. work!
-    if let Some(rest) = line.strip_prefix('\x02') {
-        let first_ctrl = rest.find(['\x01', '\x03', '\x04']);
-        let delim = rest
-            .find(" (RADIO):")
-            .or_else(|| rest.find(" :  "))
-            .or_else(|| rest.find(" : "))
-            .or_else(|| rest.find(':'));
-        if let Some(idx) = delim
-            && idx > 0
-            && first_ctrl.is_none_or(|c| idx < c)
-        {
-            spans.push(SayTextSpan {
-                color: team_col,
-                text: rest[..idx].to_string(),
-            });
-            tail = &rest[idx..];
-        } else {
-            let mut cur_col = team_col;
-            let mut buf = String::new();
-            for ch in rest.chars() {
-                let next = match ch {
-                    '\x01' => Some(normal_col),
-                    '\x03' => Some(team_col),
-                    '\x04' => Some(green_col),
-                    '\x02' => continue,
-                    _ => None,
-                };
-                if let Some(col) = next {
-                    if !buf.is_empty() {
-                        spans.push(SayTextSpan {
-                            color: cur_col,
-                            text: std::mem::take(&mut buf),
-                        });
-                    }
-                    cur_col = col;
-                } else {
-                    buf.push(ch);
-                }
-            }
-            if !buf.is_empty() {
-                spans.push(SayTextSpan {
-                    color: cur_col,
-                    text: buf,
-                });
-            }
-            return spans;
-        }
-    }
-
-    let mut cur_col = normal_col;
-    let mut buf = String::new();
-    for ch in tail.chars() {
-        let next = match ch {
-            '\x01' => Some(normal_col),
-            '\x03' => Some(team_col),
-            '\x04' => Some(green_col),
-            '\x02' => continue,
-            _ => None,
-        };
-        if let Some(col) = next {
-            if !buf.is_empty() {
-                spans.push(SayTextSpan {
-                    color: cur_col,
-                    text: std::mem::take(&mut buf),
-                });
-            }
-            cur_col = col;
-        } else {
-            buf.push(ch);
-        }
-    }
-    if !buf.is_empty() {
-        spans.push(SayTextSpan {
-            color: cur_col,
-            text: buf,
-        });
-    }
-    spans
-}
-
 fn hud_measure_text(
     ctx: &egui::Context,
     _painter: &egui::Painter,
@@ -2856,6 +2760,27 @@ fn hud_measure_text(
     fallback_size: f32,
 ) -> Vec2 {
     hud_measure_font(ctx, font_ctx, "EngineFont", text, fallback_size)
+}
+
+/// Distance of the lines of `EngineFont` text.
+fn hud_line_height(
+    ctx: &egui::Context,
+    font_ctx: &mut Option<HudFontCtx<'_>>,
+    fallback_size: f32,
+) -> f32 {
+    font_ctx
+        .as_mut()
+        .filter(|fc| fc.vfs.is_some())
+        .and_then(|fc| {
+            fc.runtime.font_atlas.font_tall(
+                fc.vfs,
+                &fc.tracker_fonts,
+                "tracker",
+                "EngineFont",
+                fc.screen_h,
+            )
+        })
+        .unwrap_or_else(|| hud_measure_font(ctx, font_ctx, "EngineFont", "Ay", fallback_size).y)
 }
 
 fn hud_measure_font(
@@ -2996,7 +2921,7 @@ fn hud_paint_font(
 }
 
 /// Centre print of a `TextMsg` (client.dll 0x10058d60): lines from 35 % of the height down, each
-/// centred by itself, over a black copy one pixel lower and to the right.
+/// centred by itself. The shadow belongs to the font.
 fn paint_center_text(
     ctx: &egui::Context,
     painter: &egui::Painter,
@@ -3007,24 +2932,23 @@ fn paint_center_text(
     const FONT: &str = "EngineFont";
     let fallback = 16.0 * (screen.height() / 768.0).clamp(0.85, 1.45);
     let (origin, color) = center_print_layout(screen);
+    let line_h = hud_line_height(ctx, font_ctx, fallback);
     let mut y = origin.y.floor();
     for line in text.trim_end_matches(['\r', '\n']).split('\n') {
         let size = hud_measure_font(ctx, font_ctx, FONT, line, fallback);
         let x = (screen.width() * 0.5 - size.x * 0.5).trunc() + screen.left();
-        for (offset, color) in [(1.0, Color32::BLACK), (0.0, color)] {
-            hud_paint_font(
-                ctx,
-                painter,
-                font_ctx,
-                FONT,
-                egui::Align2::LEFT_TOP,
-                Pos2::new(x + offset, y + offset),
-                line,
-                fallback,
-                color,
-            );
-        }
-        y += size.y;
+        hud_paint_font(
+            ctx,
+            painter,
+            font_ctx,
+            FONT,
+            egui::Align2::LEFT_TOP,
+            Pos2::new(x, y),
+            line,
+            fallback,
+            color,
+        );
+        y += line_h;
     }
 }
 
@@ -3956,60 +3880,13 @@ mod tests {
     }
 
     #[test]
-    fn saytext_spans_apply_valve_stx_team_and_inline_controls() {
-        let normal = Color32::from_rgb(255, 180, 30);
+    fn chat_names_have_the_colour_of_the_team() {
         let ct = chat_team_color(Some("CT"));
         let t = chat_team_color(Some("TERRORIST"));
         let spec = chat_team_color(None);
         assert_eq!(ct, TEAM_CT_COLOR);
         assert_eq!(t, TEAM_T_COLOR);
         assert_eq!(spec, CHAT_SPEC_COLOR);
-
-        // Leading \x02 colors author up to " :  " or " (RADIO):" and resets to normal,
-        // without swallowing subsequent inline \x01 / \x03 / \x04 color switches.
-        let all = parse_saytext_spans("\x02Alice :  hi \x04green", normal, ct, CHAT_GREEN_COLOR);
-        assert_eq!(all.len(), 3);
-        assert_eq!(all[0].color, ct);
-        assert_eq!(all[0].text, "Alice");
-        assert_eq!(all[1].color, normal);
-        assert_eq!(all[1].text, " :  hi ");
-        assert_eq!(all[2].color, CHAT_GREEN_COLOR);
-        assert_eq!(all[2].text, "green");
-
-        let radio = parse_saytext_spans(
-            "\x02Bob (RADIO): \x04Bombsite A\x01 Go go go!",
-            normal,
-            t,
-            CHAT_GREEN_COLOR,
-        );
-        assert_eq!(radio.len(), 4);
-        assert_eq!(radio[0].color, t);
-        assert_eq!(radio[0].text, "Bob");
-        assert_eq!(radio[1].color, normal);
-        assert_eq!(radio[1].text, " (RADIO): ");
-        assert_eq!(radio[2].color, CHAT_GREEN_COLOR);
-        assert_eq!(radio[2].text, "Bombsite A");
-        assert_eq!(radio[3].color, normal);
-        assert_eq!(radio[3].text, " Go go go!");
-
-        // Inline \x01 / \x03 / \x04 switches cleanly, while stray \x02 does not.
-        let inline = parse_saytext_spans(
-            "\x01(CT) \x03Bob\x01 :  \x04green\x02still_green",
-            normal,
-            ct,
-            CHAT_GREEN_COLOR,
-        );
-        assert_eq!(inline.len(), 4);
-        assert_eq!(
-            (inline[0].color, inline[0].text.as_str()),
-            (normal, "(CT) ")
-        );
-        assert_eq!((inline[1].color, inline[1].text.as_str()), (ct, "Bob"));
-        assert_eq!((inline[2].color, inline[2].text.as_str()), (normal, " :  "));
-        assert_eq!(
-            (inline[3].color, inline[3].text.as_str()),
-            (CHAT_GREEN_COLOR, "greenstill_green")
-        );
     }
 
     #[test]
@@ -4320,9 +4197,11 @@ mod tests {
     /// client.dll 0x1004dd80 and 0x10043690, and the retail team and class menus.
     #[test]
     fn clock_and_money_stand_higher_before_the_player_joins() {
-        let mut state = HudState::default();
-        state.round_time = 300;
-        state.money = 800;
+        let state = HudState {
+            round_time: 300,
+            money: 800,
+            ..HudState::default()
+        };
         let names = BTreeMap::new();
         let owned = HashSet::new();
         let painted = |alive: bool, observer_mode: i32, scoreboard_open: bool| {
@@ -4511,6 +4390,21 @@ mod tests {
         hud.scenario_seq = 2;
         anim.step(0.016, &hud, 1.6);
         assert_eq!(anim.scenario_alpha, 0);
+
+        // A new `RoundTime` or `ResetHUD` makes the clock amber; above 30 seconds it keeps the
+        // colour it has.
+        anim.step(0.1, &hud, 1.7);
+        assert!(anim.timer_panic_color);
+        hud.round_time = 90;
+        hud.round_time_at = 1.75;
+        anim.step(0.016, &hud, 1.75);
+        assert!(!anim.timer_panic_color);
+        anim.timer_panic_color = true;
+        anim.step(0.016, &hud, 1.8);
+        assert!(anim.timer_panic_color);
+        hud.hud_resets += 1;
+        anim.step(0.016, &hud, 1.85);
+        assert!(!anim.timer_panic_color);
     }
 
     #[test]
@@ -4529,7 +4423,7 @@ mod tests {
     }
 
     #[test]
-    fn deathnotice_and_saytext_expire_and_respect_zero_cvar() {
+    fn deathnotice_expires_and_respects_zero_cvar() {
         let feed = vec![
             DeathNotice {
                 killer: 1,
@@ -4549,22 +4443,6 @@ mod tests {
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].weapon, "usp");
         assert!(filter_active_death_notices(&feed, Some(&times), 10.0, 0.0).is_empty());
-
-        let chat = vec![
-            HudChatEntry {
-                text: "old".into(),
-                team: None,
-            },
-            HudChatEntry {
-                text: "fresh".into(),
-                team: None,
-            },
-        ];
-        let chat_times = [2.0, 7.0];
-        let active_chat = filter_active_chat_entries(&chat, Some(&chat_times), 10.0, 5.0);
-        assert_eq!(active_chat.len(), 1);
-        assert_eq!(active_chat[0].text, "fresh");
-        assert!(filter_active_chat_entries(&chat, Some(&chat_times), 10.0, -1.0).is_empty());
     }
 
     fn radar_fill_colors(hud: &mut HudState, local_team: &str, eye: Vec3) -> Vec<Color32> {
@@ -4765,29 +4643,6 @@ mod tests {
         assert_eq!(killfeed_sprite_name("world"), "d_skull");
         assert_eq!(killfeed_sprite_name("worldspawn"), "d_skull");
         assert_eq!(killfeed_sprite_name("trigger_hurt"), "d_skull");
-
-        // Leading `\x02` must NOT swallow subsequent `\x04` green location / `\x01` switches.
-        let spans = parse_saytext_spans(
-            "\x02Player @ \x04Bombsite A\x01 (RADIO): Fire in the hole!",
-            HUD_AMBER,
-            TEAM_CT_COLOR,
-            CHAT_GREEN_COLOR,
-        );
-        assert!(
-            spans
-                .iter()
-                .any(|s| s.color == TEAM_CT_COLOR && s.text.contains("Player"))
-        );
-        assert!(
-            spans
-                .iter()
-                .any(|s| s.color == CHAT_GREEN_COLOR && s.text.contains("Bombsite A"))
-        );
-        assert!(
-            spans
-                .iter()
-                .any(|s| s.color == HUD_AMBER && s.text.contains("Fire in the hole!"))
-        );
     }
 
     #[test]

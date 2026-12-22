@@ -219,22 +219,23 @@ impl ClientClock {
         }
     }
 
-    /// `CL_ReadPackets`: the clock runs by the frame time, unless the game is paused.
-    pub fn advance(&mut self, frametime: f64, paused: bool) {
+    /// `CL_ReadPackets` (hw.dll `0x101a4d50`): the clock runs by the frame time, before the
+    /// packets of the frame are read.
+    pub fn advance(&mut self, frametime: f64) {
         self.oldtime = self.time;
-        if !paused && frametime.is_finite() {
+        if frametime.is_finite() {
             self.time += frametime;
         }
     }
 
-    /// `CL_AdjustClock`: moves the clock a little towards the server's, so lag does not
-    /// stretch it.
+    /// `CL_AdjustClock` (hw.dll `0x101a9350`): moves the clock a little towards the server's,
+    /// by whole milliseconds unless [`FIX_TIME_RATE`] is less, so lag does not stretch it.
     pub fn adjust(&mut self) {
         if self.timedelta == 0.0 {
             return;
         }
         if self.timedelta.abs() >= 0.001 {
-            let msec = self.timedelta * 1000.0;
+            let msec = (self.timedelta * 1000.0).trunc();
             let sign = if msec < 0.0 { 1.0 } else { -1.0 };
             let msec = FIX_TIME_RATE.min(msec.abs());
             let adjust = sign * (msec / 1000.0);
@@ -307,11 +308,12 @@ impl ClientFrames {
         self.settings.remote_is_local = local;
     }
 
-    /// The client's frame step: advances the clock by `frametime` seconds and eases it
-    /// towards the server's (`CL_ReadPackets`, `CL_AdjustClock`).
+    /// The client's frame step, before the packets of the frame are read: eases the clock
+    /// towards the server's, which is the end of the last frame (`CL_AdjustClock`), and advances
+    /// it by `frametime` seconds.
     pub fn advance(&mut self, frametime: f64) {
-        self.clock.advance(frametime, self.paused);
         self.clock.adjust();
+        self.clock.advance(frametime);
     }
 
     /// Takes one parsed server message of the packet with the netchan sequence
@@ -467,16 +469,20 @@ impl ClientFrames {
         FrameOutcome::Refused(why)
     }
 
-    /// `CL_EmitEntities`: interpolates the newest frame and lists what the renderer draws.
-    /// Empty while paused, before the first good update or when the newest packet had no
+    /// `CL_EmitEntities` (hw.dll `0x1019d660`): interpolates the newest frame and lists what the
+    /// renderer draws. Empty before the first good update or when the newest packet had no
     /// entity update.
     pub fn emit(&mut self, inputs: &EmitInputs) -> EmitResult {
-        if self.paused || self.valid_sequence == 0 {
+        if self.valid_sequence == 0 {
             return EmitResult::default();
         }
         let Some(frame) = self.ring.get(self.parsecount).filter(|f| f.valid) else {
             return EmitResult::default();
         };
+        // The server's time stands still, as in a paused game: so does the client's.
+        if self.clock.mtime[0] == self.clock.mtime[1] {
+            self.clock.time = self.clock.mtime[0];
+        }
         crate::interp::emit_entities(
             &mut self.entities,
             frame,
@@ -521,18 +527,33 @@ mod tests {
         // Moves back by at most 7.5 ms.
         assert!((c.time - 10.0425).abs() < 1e-9);
         assert!((c.timedelta - 0.0425).abs() < 1e-9);
+        // Whole milliseconds of a smaller gap.
+        c.timedelta = 0.0035;
+        c.adjust();
+        assert!((c.time - 10.0395).abs() < 1e-9);
+        assert!((c.timedelta - 0.0005).abs() < 1e-9);
+        c.adjust();
+        assert!((c.time - 10.0395).abs() < 1e-9);
     }
 
     #[test]
     fn a_paused_clock_stands_still() {
-        let mut c = ClientClock {
-            time: 5.0,
-            ..ClientClock::default()
-        };
-        c.advance(0.01, true);
-        assert_eq!(c.time, 5.0);
-        c.advance(0.01, false);
-        assert!((c.time - 5.01).abs() < 1e-12);
+        let mut f = ClientFrames::new();
+        f.valid_sequence = 1;
+        f.parsecount = 1;
+        f.ring.begin(1).valid = true;
+        f.clock.on_server_time(4.99, 8);
+        f.clock.on_server_time(5.0, 8);
+        f.advance(0.01);
+        f.emit(&EmitInputs::default());
+        assert!((f.clock.time - 5.0).abs() < 0.02 && f.clock.time != 5.0);
+        // A paused server keeps sending the same time.
+        for _ in 0..5 {
+            f.advance(0.01);
+            f.clock.on_server_time(5.0, 8);
+            f.emit(&EmitInputs::default());
+            assert_eq!(f.clock.time, 5.0);
+        }
     }
 
     #[test]
@@ -545,7 +566,7 @@ mod tests {
         let mut c = ClientClock::default();
         c.on_server_time(5.0, 8);
         c.on_server_time(f32::NAN, 8);
-        c.advance(f64::INFINITY, false);
+        c.advance(f64::INFINITY);
         assert!(c.time.is_finite() && c.mtime[0].is_finite());
     }
 }

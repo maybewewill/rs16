@@ -49,13 +49,14 @@ use cs_client::render::{RenderSettings, Renderer, SceneDynamicData};
 use cs_client::ui::chat::ChatInputUi;
 use cs_client::ui::console::{ConsoleRenderCtx, ConsoleUi};
 use cs_client::ui::hud::{
-    HudAnimState, HudChatEntry, HudExtrasContext, HudSprites, HudView, PickupHistory,
-    compute_hud_visibility, draw_cs16_hud_with_runtime, draw_voice_speakers_retail,
+    HudAnimState, HudExtrasContext, HudSprites, HudView, PickupHistory, compute_hud_visibility,
+    draw_cs16_hud_with_runtime, draw_notify_lines, draw_voice_speakers_retail,
 };
 use cs_client::ui::hud_extras::{OverviewMapTex, PausedPlaque, draw_overview_map};
 use cs_client::ui::main_menu::{MainMenuRenderCtx, MainMenuUi};
 use cs_client::ui::mod_hud::{draw_mod_approval_prompt, draw_mod_hud};
 use cs_client::ui::options::{OptionsRenderCtx, OptionsUi, VideoApplyRequest};
+use cs_client::ui::say_text::{ChatLines, HudChatEntry};
 use cs_client::ui::scoreboard::{ScoreRow, ScoreboardRenderCtx, show_scoreboard_vgui};
 use cs_client::ui::screens::{
     BuyClassTeamMenuUi, BuyMenuRenderCtx, CommandMenuUi, DemoPlayerUi, DemoUiAction,
@@ -197,7 +198,7 @@ struct WindowRuntime {
 #[derive(Default)]
 struct HudFeeds {
     deaths: Vec<(DeathNotice, f64)>,
-    chat: Vec<(HudChatEntry, f64)>,
+    chat: ChatLines,
     pickups: PickupHistory,
     last_hud_resets: u32,
     center: Option<(String, f64)>,
@@ -235,16 +236,11 @@ impl HudFeeds {
         }
     }
 
-    fn expire(&mut self, now: f64, feed_life: f64, chat_life: f64, center_life: f64) {
+    fn expire(&mut self, now: f64, feed_life: f64, center_life: f64) {
         if feed_life <= 0.0 {
             self.deaths.clear();
         } else {
             self.deaths.retain(|(_, t)| now - t <= feed_life);
-        }
-        if chat_life <= 0.0 {
-            self.chat.clear();
-        } else {
-            self.chat.retain(|(_, t)| now - t <= chat_life);
         }
         if self
             .center
@@ -1661,6 +1657,11 @@ impl Cs16App {
         let feeds = &mut self.feeds;
         let mut printed = Vec::new();
         let mut intermission = false;
+        let watching = self.frame_view.observer_mode != 0;
+        let chat_life = f64::from(finite_or(self.cvars.get_f32("hud_saytext_time"), 5.0));
+        if self.cvars.get_bool("hud_saytext_internal") {
+            printed.extend(feeds.chat.step(now, chat_life));
+        }
         let _ = self.session.with_hud_mut(|hud| {
             intermission = hud.intermission;
             let local_team = local_slot1
@@ -1671,6 +1672,18 @@ impl Cs16App {
             for d in hud.deaths.drain(..) {
                 feeds.deaths.push((d, now));
             }
+            let mut say = |players: &BTreeMap<u8, cs_clientcore::hud::PlayerScore>,
+                           slot: u8,
+                           text: String| {
+                let entry = HudChatEntry {
+                    text,
+                    team: players.get(&slot).map(|p| p.team.clone()),
+                    sender: slot
+                        .checked_sub(1)
+                        .and_then(|slot| names.get(&slot).cloned()),
+                };
+                feeds.chat.push(entry, now, chat_life, watching)
+            };
             for line in hud.chat.drain(..) {
                 let team = hud.players.get(&line.sender).map(|p| p.team.clone());
                 if mute_enemy
@@ -1682,7 +1695,7 @@ impl Cs16App {
                 }
                 let text = format_saytext_with_titles(&line.text, &line.params, loc, titles);
                 if !text.is_empty() {
-                    feeds.chat.push((HudChatEntry { text, team }, now));
+                    printed.extend(say(&hud.players, line.sender, text));
                 }
             }
             if hud.hud_resets != feeds.last_hud_resets {
@@ -1708,27 +1721,13 @@ impl Cs16App {
                         feeds.center = Some((text, now));
                         got_dest4 = true;
                     }
+                    // Only a radio message names a sender, by slot (client.dll 0x10069560).
                     3 | 5 => {
-                        // On GoldSrc radio `TextMsg` (`dest == 5`), `line.message` holds the
-                        // 1-based sender entity index while `line.params` holds
-                        // `["#Game_radio", sender_name, ...]`. Resolve by entity slot first, then
-                        // search all params against `names` so radio messages keep sender team color.
-                        let team = (line.dest == 5)
+                        let slot = (line.dest == 5)
                             .then(|| line.message.trim().parse::<u8>().ok())
                             .flatten()
-                            .and_then(|slot1| hud.players.get(&slot1))
-                            .map(|p| p.team.clone())
-                            .or_else(|| {
-                                line.params.iter().find_map(|param| {
-                                    names
-                                        .iter()
-                                        .find(|(_, n)| *n == param)
-                                        .and_then(|(slot0, _)| slot0.checked_add(1))
-                                        .and_then(|slot1| hud.players.get(&slot1))
-                                        .map(|p| p.team.clone())
-                                })
-                            });
-                        feeds.chat.push((HudChatEntry { text, team }, now));
+                            .unwrap_or(0);
+                        printed.extend(say(&hud.players, slot, text));
                     }
                     // `HUD_PRINTNOTIFY` and `HUD_PRINTCONSOLE` (client.dll 0x10069560).
                     1 | 2 => printed.push(text),
@@ -1775,11 +1774,9 @@ impl Cs16App {
             self.queue_snapshot(None);
         }
         trim_feed(&mut self.feeds.deaths);
-        trim_feed(&mut self.feeds.chat);
         let feed_life = f64::from(finite_or(self.cvars.get_f32("hud_deathnotice_time"), 6.0));
-        let chat_life = f64::from(finite_or(self.cvars.get_f32("hud_saytext_time"), 5.0));
         let center_life = f64::from(finite_or(self.cvars.get_f32("scr_centertime"), 2.0).max(0.5));
-        self.feeds.expire(now, feed_life, chat_life, center_life);
+        self.feeds.expire(now, feed_life, center_life);
 
         // The MOTD pops up once, when it is whole.
         if !self.feeds.motd_shown
@@ -2954,7 +2951,11 @@ impl Cs16App {
         FramePacer::target(fps, self.timescale())
     }
 
+    /// Scales the time of a frame. A server elsewhere keeps its own time, so it is 1 there.
     fn timescale(&self) -> f32 {
+        if self.session.remote_udp_addr().is_some() {
+            return 1.0;
+        }
         finite_or(self.cvars.get_f32("host_timescale"), 1.0).clamp(0.05, 10.0)
     }
 
@@ -2963,7 +2964,7 @@ impl Cs16App {
         let elapsed = now.saturating_duration_since(self.last_frame);
         let raw_dt = elapsed.as_secs_f32();
         // `f64` up to the usercmd: `msec` carries its remainder.
-        let real_dt = frame_seconds(elapsed);
+        let real_dt = frame_seconds(elapsed, self.timescale());
         let frame_dt = if self.last_connect_addr.is_none() {
             self.headless_fixed_dt.map_or(real_dt, f64::from)
         } else {
@@ -3034,7 +3035,7 @@ impl Cs16App {
         }
         self.think_third_person_camera();
         self.queue_usercmd(frame_dt);
-        self.session.advance(frame_dt * f64::from(self.timescale()));
+        self.session.advance(frame_dt);
         self.apply_view_angle_updates();
         self.drift_pitch(dt);
 
@@ -4010,9 +4011,8 @@ impl Cs16App {
         let sess_now = self.session.now();
         let deaths: Vec<DeathNotice> = self.feeds.deaths.iter().map(|(d, _)| d.clone()).collect();
         let death_times: Vec<f64> = self.feeds.deaths.iter().map(|(_, t)| *t).collect();
-        let chat_entries: Vec<HudChatEntry> =
-            self.feeds.chat.iter().map(|(c, _)| c.clone()).collect();
-        let chat_times: Vec<f64> = self.feeds.chat.iter().map(|(_, t)| *t).collect();
+        let chat_entries = self.feeds.chat.entries().to_vec();
+        let chat_over_bar = self.feeds.chat.over_bar();
         let chat: Vec<String> = chat_entries.iter().map(|c| c.text.clone()).collect();
         let pickups = self.feeds.pickups.clone();
         let center = self.feeds.center.as_ref().map(|(c, _)| c.clone());
@@ -4270,7 +4270,7 @@ impl Cs16App {
                 anim: Some(&self.hud_anim),
                 chat_entries: Some(&chat_entries),
                 death_times: Some(&death_times),
-                chat_times: Some(&chat_times),
+                chat_over_bar,
                 chat_input_open: self.chat_ui.open,
                 pickup_history: pickups.slots(),
                 observer_mode,
@@ -4497,6 +4497,9 @@ impl Cs16App {
             let show_spec_gui = (!alive && observer_mode != 0) || forced_spectator;
             let show_spec_bars =
                 self.cvars.get_bool("spec_hud_bars") && (self.session.is_demo() || show_spec_gui);
+            if !show_spec_gui {
+                self.spectator_ui.closed();
+            }
             if in_game && !modal_menu_open && (show_spec_gui || show_spec_bars) {
                 let player_weapons = &v.player_weapons;
                 let observed_target = v.observed_target;
@@ -4563,6 +4566,9 @@ impl Cs16App {
                 draw_calls: self.last_stats.draw_calls,
                 triangles: self.last_stats.triangles,
             };
+            self.session.with_notify_lines(|lines| {
+                draw_notify_lines(&rt.egui_ctx, lines, &mut self.vgui_rt, self.vfs.as_ref());
+            });
             draw_showpos(&rt.egui_ctx, &self.cvars, &telemetry);
             draw_r_speeds(&rt.egui_ctx, &self.cvars, &telemetry);
             if in_game {
@@ -6414,9 +6420,10 @@ fn command_angles(last_alive: &mut Option<Vec3>, health: u8, view: Vec3) -> Vec3
     }
 }
 
-/// The frame time the game sees for a frame that took `elapsed`.
-fn frame_seconds(elapsed: Duration) -> f64 {
-    elapsed.as_secs_f64().clamp(0.0001, MAX_FRAME_SECS)
+/// The frame time the game sees for a frame that took `elapsed` (`host_frametime`, hw.dll
+/// `0x101d43d0`): scaled first, then capped.
+fn frame_seconds(elapsed: Duration, timescale: f32) -> f64 {
+    (elapsed.as_secs_f64() * f64::from(timescale)).clamp(0.0001, MAX_FRAME_SECS)
 }
 
 /// The part of the connection state the frame rate rules look at.
@@ -6957,12 +6964,15 @@ mod tests {
         assert_eq!(app.frame_target(), Duration::from_nanos(9_950_249));
         app.cvars.set("host_timescale", "2");
         assert_eq!(app.frame_target(), Duration::from_nanos(19_900_498));
-        assert_eq!(frame_seconds(Duration::from_millis(200)), 0.2);
-        assert_eq!(frame_seconds(Duration::from_secs(1)), 0.25);
+        assert_eq!(frame_seconds(Duration::from_millis(200), 1.0), 0.2);
+        // `host_frametime`: scaled first, then capped, and it is what a command's `msec` counts.
+        assert_eq!(frame_seconds(Duration::from_millis(20), 2.0), 0.04);
+        assert_eq!(frame_seconds(Duration::from_millis(200), 2.0), 0.25);
+        assert_eq!(frame_seconds(Duration::from_secs(1), 1.0), 0.25);
     }
 
     #[test]
-    fn hud_feeds_expire_respects_zero_deathnotice_and_saytext() {
+    fn hud_feeds_expire_respects_zero_deathnotice() {
         let mut feeds = HudFeeds::default();
         feeds.deaths.push((
             DeathNotice {
@@ -6973,16 +6983,8 @@ mod tests {
             },
             1.0,
         ));
-        feeds.chat.push((
-            HudChatEntry {
-                text: "hi".into(),
-                team: None,
-            },
-            1.0,
-        ));
-        feeds.expire(1.1, 0.0, 0.0, 2.0);
+        feeds.expire(1.1, 0.0, 2.0);
         assert!(feeds.deaths.is_empty());
-        assert!(feeds.chat.is_empty());
     }
 
     #[test]
@@ -7243,7 +7245,7 @@ mod tests {
     /// timeout follows.
     #[test]
     fn a_long_hold_is_one_capped_frame_afterwards() {
-        let held = frame_seconds(Duration::from_secs(5));
+        let held = frame_seconds(Duration::from_secs(5), 1.0);
         assert_eq!(held, 0.25);
         assert_eq!(CmdClock::default().msec(held), 250);
         let Some(mut app) = gap_regress_d4_app::try_new_headless_demo_app(320, 240) else {

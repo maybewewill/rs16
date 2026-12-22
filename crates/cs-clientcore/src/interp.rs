@@ -551,7 +551,6 @@ fn link_players(
     out: &mut EmitResult,
 ) {
     let local_number = store.local_entity_number();
-    let max_velocity = store.max_velocity;
 
     // Apply the muzzle flash to the weapon model.
     if let Some(local) = store.ents.get(&local_number)
@@ -585,7 +584,7 @@ fn link_players(
         if ent.curstate.effects & ef::NOINTERP != 0 {
             ent.reset_latched_vars(false, clock.mtime[0]);
         }
-        if ent.teleported(max_velocity) {
+        if ent.teleported() {
             ent.latched.prevorigin = ent.curstate.origin;
             ent.latched.prevangles = ent.curstate.angles;
             ent.reset_positions();
@@ -620,7 +619,6 @@ fn link_packet_entities(
     out: &mut EmitResult,
 ) {
     let max_clients = store.max_clients;
-    let max_velocity = store.max_velocity;
 
     for fe in &frame.entities {
         let state = &fe.state;
@@ -746,7 +744,7 @@ fn link_packet_entities(
         if ent.curstate.effects & ef::NOINTERP != 0 {
             ent.reset_latched_vars(false, clock.mtime[0]);
         }
-        if ent.teleported(max_velocity) {
+        if ent.teleported() {
             ent.latched.prevorigin = ent.curstate.origin;
             ent.latched.prevangles = ent.curstate.angles;
             ent.reset_positions();

@@ -169,7 +169,7 @@ pub fn spectator_bottom_label(
     loc: Option<&LocalizationTable>,
     target: Option<&SpectatorTarget>,
 ) -> String {
-    let Some(target) = target else {
+    let Some(target) = target.filter(|t| !t.name.is_empty()) else {
         return String::new();
     };
     let (token, stock) = if target.health > 0 {
@@ -376,6 +376,8 @@ pub struct SpectatorVguiUi {
     hinted_map: Option<String>,
     /// The text of `extrainfo` in the top bar.
     extra_info: String,
+    /// `HudState::spectator_updates` when the bars opened.
+    updates_at_open: Option<u32>,
 }
 
 impl Default for SpectatorVguiUi {
@@ -391,6 +393,7 @@ impl Default for SpectatorVguiUi {
             cam_menu_tree: None,
             hinted_map: None,
             extra_info: String::new(),
+            updates_at_open: None,
         }
     }
 }
@@ -408,7 +411,18 @@ impl SpectatorVguiUi {
         map: &str,
         now: f64,
     ) -> (Option<SpectatorTarget>, Option<i32>) {
-        let target = SpectatorTarget::from_hud(hud, names, observed);
+        let mut target = SpectatorTarget::from_hud(hud, names, observed);
+        // Opening the bars empties the name (client.dll 0x100afc30), and the server's change to
+        // the own body after death does not fill it: that takes one of the messages counted in
+        // `spectator_updates`, which come with every other player.
+        let updates = hud.spectator_updates;
+        let at_open = *self.updates_at_open.get_or_insert(updates);
+        if at_open == updates
+            && local_slot.is_some_and(|slot| slot + 1 == observed)
+            && let Some(target) = &mut target
+        {
+            target.name.clear();
+        }
         let money = local_slot
             .and_then(|slot| hud.players.get(&(slot + 1)))
             .filter(|p| matches!(p.team.as_str(), "CT" | "TERRORIST"))
@@ -425,6 +439,11 @@ impl SpectatorVguiUi {
             });
         }
         (target, money)
+    }
+
+    /// The bars are not shown.
+    pub fn closed(&mut self) {
+        self.updates_at_open = None;
     }
 
     /// Retail fills the bars only while it watches a player (client.dll 0x100ABAE0, never in free
@@ -1413,6 +1432,27 @@ mod tests {
         target.health = 0;
         assert_eq!(spectator_bottom_label(None, Some(&target)), "feel");
         assert_eq!(spectator_bottom_label(None, None), "");
+    }
+
+    #[test]
+    fn the_own_body_has_no_name_until_the_server_updates_the_bars() {
+        let mut ui = SpectatorVguiUi::default();
+        let mut hud = HudState::default();
+        let names = BTreeMap::from([(0, "me".to_string()), (1, "feel".to_string())]);
+        hud.spectator_updates = 3;
+        let mut label = |hud: &mut HudState, observed, reopen| {
+            if reopen {
+                ui.closed();
+            }
+            let (target, _) = ui.observe(hud, &names, observed, Some(0), "de_dust2", 1.0);
+            spectator_bottom_label(None, target.as_ref())
+        };
+        assert_eq!(label(&mut hud, 1, false), "");
+        assert_eq!(label(&mut hud, 2, false), "feel");
+        assert_eq!(label(&mut hud, 1, false), "");
+        hud.spectator_updates += 1;
+        assert_eq!(label(&mut hud, 1, false), "me");
+        assert_eq!(label(&mut hud, 1, true), "");
     }
 
     #[test]

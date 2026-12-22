@@ -1203,3 +1203,50 @@ fn gap_227_outdoor_weather_clips_indoor_roofs_and_emits_wsplash3_on_ground_and_w
         );
     }
 }
+
+/// `Con_DrawNotify` (hw.dll `0x101bba50`), against a picture of retail at 1280x800: the red
+/// letters go from x 1043 to 1268 and y 22 to 31, over a shadow one pixel lower and to the right.
+/// That game runs in Russian, which makes the font a tenth smaller (`vgui2.dll:0x1000b160`).
+#[test]
+fn connection_problem_is_drawn_where_retail_draws_it() {
+    let Some(vfs) = open_retail_vfs() else {
+        return;
+    };
+    let mut runtime = cs_client::ui::vgui2::VguiRuntime::new();
+    runtime.load_scheme_fonts(&vfs);
+    let line = |text: &str| cs_clientcore::NotifyLine {
+        text: text.to_string(),
+        color: [1.0, 0.2, 0.0],
+        until: 1.0,
+    };
+    let warning = line(cs_clientcore::CONNECTION_PROBLEM_TEXT);
+    let mut draw = |slot: usize| {
+        let ctx = egui::Context::default();
+        ctx.begin_pass(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        });
+        let mut lines = [(slot, &warning)].into_iter();
+        cs_client::ui::hud::draw_notify_lines(&ctx, &mut lines, &mut runtime, Some(&vfs));
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+        out.shapes
+            .iter()
+            .map(|s| s.shape.visual_bounding_rect())
+            .filter(|r| r.is_positive())
+            .reduce(egui::Rect::union)
+    };
+    cs_assets::vgui_font::set_font_language("russian");
+    let (first, third) = (draw(0), draw(2));
+    cs_assets::vgui_font::set_font_language("");
+    let (first, third) = (first.expect("drawn"), third.expect("drawn"));
+    eprintln!("{first:?}");
+    assert!((first.min.x - 1043.0).abs() <= 2.0, "{first:?}");
+    assert!((first.max.x - 1270.0).abs() <= 2.0, "{first:?}");
+    assert!(first.min.y >= 20.0 && first.min.y <= 22.0, "{first:?}");
+    // `GetTextExtentPoint32` of Verdana 14: 14 pixels high.
+    assert_eq!(third.min.y - first.min.y, 28.0);
+}

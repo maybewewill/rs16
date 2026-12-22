@@ -617,7 +617,6 @@ fn the_connection_feeds_the_frame_store() {
         now += 0.01;
         conn.pump(now);
         server.frame(&mut hub, now);
-        conn.frames_mut().advance(0.01);
         if conn.state() == &ConnState::InGame && conn.stats().delta_updates >= 3 {
             break;
         }

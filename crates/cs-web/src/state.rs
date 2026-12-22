@@ -30,13 +30,14 @@ use cs_client::resource_files::VfsResourceFiles;
 use cs_client::ui::chat::ChatInputUi;
 use cs_client::ui::console::{ConsoleRenderCtx, ConsoleUi};
 use cs_client::ui::hud::{
-    HudAnimState, HudChatEntry, HudExtrasContext, HudSprites, HudView, PickupHistory,
-    compute_hud_visibility, draw_cs16_hud_with_runtime, draw_voice_speakers_retail,
+    HudAnimState, HudExtrasContext, HudSprites, HudView, PickupHistory, compute_hud_visibility,
+    draw_cs16_hud_with_runtime, draw_notify_lines, draw_voice_speakers_retail,
 };
 use cs_client::ui::hud_extras::{OverviewMapTex, PausedPlaque, draw_overview_map};
 use cs_client::ui::main_menu::{MainMenuRenderCtx, MainMenuUi};
 use cs_client::ui::mod_hud::{draw_mod_approval_prompt, draw_mod_hud};
 use cs_client::ui::options::{OptionsRenderCtx, OptionsUi};
+use cs_client::ui::say_text::{ChatLines, HudChatEntry};
 use cs_client::ui::scoreboard::{ScoreRow, ScoreboardRenderCtx, show_scoreboard_vgui};
 use cs_client::ui::screens::buy_team_class::{
     BuyClassTeamMenuUi, BuyMenuRenderCtx, VguiMenuKind, find_button_by_hotkey,
@@ -513,7 +514,7 @@ pub struct WebClientState {
     pending_python_plugins: BTreeMap<String, (String, PythonReloadReport)>,
     mod_log_queue: Vec<ModLogEntry>,
     hud_deaths: Vec<(DeathNotice, f64)>,
-    hud_chat: Vec<(HudChatEntry, f64)>,
+    hud_chat: ChatLines,
     hud_center: Option<(String, f64)>,
     hud_pickups: PickupHistory,
     last_hud_resets: u32,
@@ -643,7 +644,7 @@ impl WebClientState {
             pending_python_plugins: BTreeMap::new(),
             mod_log_queue: Vec::new(),
             hud_deaths: Vec::new(),
-            hud_chat: Vec::new(),
+            hud_chat: ChatLines::default(),
             hud_center: None,
             hud_pickups: PickupHistory::default(),
             last_hud_resets: 0,
@@ -1293,12 +1294,15 @@ impl WebClientState {
             return;
         }
         // No userinfo cvar: setting one again would move it to the end of the userinfo.
-        const MIRROR_NAMES: [&str; 20] = [
+        const MIRROR_NAMES: [&str; 23] = [
             "cl_cmdrate",
+            "cl_cmdbackup",
             "cl_timeout",
             "cl_nopred",
             "cl_nosmooth",
             "cl_smoothtime",
+            "cl_showerror",
+            "host_limitlocal",
             "ex_interp",
             "cl_allowdownload",
             "cl_allowupload",
@@ -3451,21 +3455,11 @@ impl WebClientState {
         let center_life = f64::from(self.cvar_f32_clamped("scr_centertime", 2.0, 0.5, 15.0));
         let in_game = self.is_in_game();
         let local_slot1 = self.local_slot().map(|s| s + 1);
+        let named = |hud: &HudState| !hud.chat.is_empty() || hud.text.iter().any(|l| l.dest == 5);
         let need_names = match &self.session {
             SessionMode::Idle => return,
-            SessionMode::Local { game, .. } => game
-                .connection()
-                .fx()
-                .hud
-                .text
-                .iter()
-                .any(|l| l.dest == 3 || l.dest == 5),
-            SessionMode::Remote { conn, .. } => conn
-                .fx()
-                .hud
-                .text
-                .iter()
-                .any(|l| l.dest == 3 || l.dest == 5),
+            SessionMode::Local { game, .. } => named(&game.connection().fx().hud),
+            SessionMode::Remote { conn, .. } => named(&conn.fx().hud),
         };
         let names = if need_names {
             match &self.session {
@@ -3476,6 +3470,12 @@ impl WebClientState {
         } else {
             BTreeMap::new()
         };
+        let watching = match &self.session {
+            SessionMode::Idle => None,
+            SessionMode::Local { game, .. } => game.connection().client_data(),
+            SessionMode::Remote { conn, .. } => conn.client_data(),
+        }
+        .is_some_and(|d| d.iuser1 != 0);
         let hud = match &mut self.session {
             SessionMode::Idle => return,
             SessionMode::Local { game, .. } => &mut game.connection_mut().fx_mut().hud,
@@ -3490,6 +3490,21 @@ impl WebClientState {
         for d in hud.deaths.drain(..) {
             self.hud_deaths.push((d, now));
         }
+        let mut printed = Vec::new();
+        if self.cvars.get_bool("hud_saytext_internal") {
+            printed.extend(self.hud_chat.step(now, chat_life));
+        }
+        let mut say =
+            |players: &BTreeMap<u8, cs_clientcore::hud::PlayerScore>, slot: u8, text: String| {
+                let entry = HudChatEntry {
+                    text,
+                    team: players.get(&slot).map(|p| p.team.clone()),
+                    sender: slot
+                        .checked_sub(1)
+                        .and_then(|slot| names.get(&slot).cloned()),
+                };
+                self.hud_chat.push(entry, now, chat_life, watching)
+            };
         for line in hud.chat.drain(..) {
             let team = hud.players.get(&line.sender).map(|p| p.team.clone());
             if mute_enemy
@@ -3501,7 +3516,7 @@ impl WebClientState {
             }
             let text = format_saytext_with_titles(&line.text, &line.params, loc, titles);
             if !text.is_empty() {
-                self.hud_chat.push((HudChatEntry { text, team }, now));
+                printed.extend(say(&hud.players, line.sender, text));
             }
         }
         let mut got_dest4 = false;
@@ -3520,28 +3535,21 @@ impl WebClientState {
                     self.hud_center = Some((text, now));
                     got_dest4 = true;
                 }
+                // Only a radio message names a sender, by slot (client.dll 0x10069560).
                 3 | 5 => {
-                    let team = (line.dest == 5)
+                    let slot = (line.dest == 5)
                         .then(|| line.message.trim().parse::<u8>().ok())
                         .flatten()
-                        .and_then(|slot1| hud.players.get(&slot1))
-                        .map(|p| p.team.clone())
-                        .or_else(|| {
-                            line.params.iter().find_map(|param| {
-                                names
-                                    .iter()
-                                    .find(|(_, n)| *n == param)
-                                    .and_then(|(slot0, _)| slot0.checked_add(1))
-                                    .and_then(|slot1| hud.players.get(&slot1))
-                                    .map(|p| p.team.clone())
-                            })
-                        });
-                    self.hud_chat.push((HudChatEntry { text, team }, now));
+                        .unwrap_or(0);
+                    printed.extend(say(&hud.players, slot, text));
                 }
                 // `HUD_PRINTNOTIFY` and `HUD_PRINTCONSOLE` (client.dll 0x10069560).
-                1 | 2 => self.cvars.info(text.trim_end_matches('\n')),
+                1 | 2 => printed.push(text),
                 _ => {}
             }
+        }
+        for text in printed {
+            self.cvars.info(text.trim_end_matches('\n'));
         }
         if let Some(text) = hud.center_print.take()
             && !got_dest4
@@ -3577,19 +3585,10 @@ impl WebClientState {
             let excess = self.hud_deaths.len() - 8;
             self.hud_deaths.drain(..excess);
         }
-        if self.hud_chat.len() > 10 {
-            let excess = self.hud_chat.len() - 10;
-            self.hud_chat.drain(..excess);
-        }
         if feed_life <= 0.0 {
             self.hud_deaths.clear();
         } else {
             self.hud_deaths.retain(|(_, t)| now - *t <= feed_life);
-        }
-        if chat_life <= 0.0 {
-            self.hud_chat.clear();
-        } else {
-            self.hud_chat.retain(|(_, t)| now - *t <= chat_life);
         }
         if self
             .hud_center
@@ -4696,9 +4695,8 @@ impl WebClientState {
 
             let deaths: Vec<DeathNotice> = self.hud_deaths.iter().map(|(d, _)| d.clone()).collect();
             let death_times: Vec<f64> = self.hud_deaths.iter().map(|(_, t)| *t).collect();
-            let chat_entries: Vec<HudChatEntry> =
-                self.hud_chat.iter().map(|(c, _)| c.clone()).collect();
-            let chat_times: Vec<f64> = self.hud_chat.iter().map(|(_, t)| *t).collect();
+            let chat_entries = self.hud_chat.entries().to_vec();
+            let chat_over_bar = self.hud_chat.over_bar();
             let chat: Vec<String> = chat_entries.iter().map(|c| c.text.clone()).collect();
             let center = self.hud_center.as_ref().map(|(c, _)| c.as_str());
 
@@ -4729,7 +4727,7 @@ impl WebClientState {
                     anim: Some(&self.hud_anim),
                     chat_entries: Some(&chat_entries),
                     death_times: Some(&death_times),
-                    chat_times: Some(&chat_times),
+                    chat_over_bar,
                     chat_input_open: self.chat_ui.open,
                     pickup_history: self.hud_pickups.slots(),
                     observer_mode,
@@ -4922,6 +4920,9 @@ impl WebClientState {
             }
             let show_spec_gui = !alive && observer_mode != 0;
             let show_spec_bars = self.cvars.get_bool("spec_hud_bars") && show_spec_gui;
+            if !show_spec_gui {
+                self.spectator_ui.closed();
+            }
             if in_game && !modal_menu_open && (show_spec_gui || show_spec_bars) {
                 let spec_players: Vec<(u8, String)> =
                     names.iter().map(|(&k, v)| (k + 1, v.clone())).collect();
@@ -4996,6 +4997,17 @@ impl WebClientState {
                 draw_calls: self.last_render_stats.draw_calls,
                 triangles: self.last_render_stats.triangles,
             };
+            let vfs = self.vfs.as_ref();
+            match &self.session {
+                SessionMode::Local { game, .. } => {
+                    let mut lines = game.connection().notify_lines();
+                    draw_notify_lines(ctx, &mut lines, &mut self.vgui_rt, vfs);
+                }
+                SessionMode::Remote { conn, .. } => {
+                    draw_notify_lines(ctx, &mut conn.notify_lines(), &mut self.vgui_rt, vfs);
+                }
+                SessionMode::Idle => {}
+            }
             draw_showpos(ctx, &self.cvars, &telemetry);
             draw_r_speeds(ctx, &self.cvars, &telemetry);
             if in_game {

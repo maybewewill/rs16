@@ -114,6 +114,7 @@ impl ClientCvars {
             ("voice_modenable", "1", CVAR_ARCHIVE),
             ("cl_nosmooth", "0", CVAR_ARCHIVE),
             ("cl_smoothtime", "0.1", CVAR_ARCHIVE),
+            ("cl_showerror", "0", 0),
             ("cl_solid_players", "1", 0),
             ("cl_shadows", "1", CVAR_ARCHIVE),
             // `client.dll` `V_Init`: read by the view set-up.

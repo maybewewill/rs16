@@ -1974,7 +1974,6 @@ impl ViewBuilder {
         inputs: &ViewInputs,
     ) -> Option<ModelRegistry> {
         let now = inputs.now;
-        conn.frames_mut().advance(inputs.frametime.clamp(0.0, 0.25));
         let (weapon_state, holding_shield) = {
             let p = conn.predictor().prediction();
             let ws = p
@@ -2020,7 +2019,6 @@ impl ViewBuilder {
         );
         self.capture_vm_path(conn.precache(), viewmodel_index);
 
-        let conn_cl_time = (conn.frames().clock.time > 0.0).then_some(conn.frames().clock.time);
         let emitted = conn.frames_mut().emit(&EmitInputs {
             simorg: pred_snap
                 .predicted
@@ -2028,6 +2026,8 @@ impl ViewBuilder {
                 .or_else(|| cd_snap.map(|c| c.origin)),
             standing_on: pred_snap.standing_on,
         });
+        // The entities may have set the clock back.
+        let conn_cl_time = (conn.frames().clock.time > 0.0).then_some(conn.frames().clock.time);
         let added_tempent_model = self.build_parts_into_inner(
             out,
             conn.fx_mut(),
@@ -2051,8 +2051,8 @@ impl ViewBuilder {
         registry_changed.then(|| self.models.clone())
     }
 
-    /// Takes the frame of connection `conn` at session time `inputs.now`: advances the client
-    /// clock, fires the due events, steps the temp entities, interpolates the entities.
+    /// Takes the frame of connection `conn` at session time `inputs.now`: fires the due events,
+    /// steps the temp entities, interpolates the entities at the clock of the last pump.
     ///
     /// Returns the registry too when it changed, so the renderer can install it.
     pub fn build<T: PacketTransport>(

@@ -161,7 +161,6 @@ impl Player {
         r.ingame_at.get_or_insert(now);
 
         // Frames, effects and the entities the renderer would draw.
-        conn.frames_mut().advance(0.01);
         let weapon_state = {
             let p = conn.predictor().prediction();
             p.weapon

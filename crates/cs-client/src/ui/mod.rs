@@ -9,6 +9,7 @@ pub mod hud_message;
 pub mod main_menu;
 pub mod mod_hud;
 pub mod options;
+pub mod say_text;
 pub mod scoreboard;
 pub mod screens;
 pub mod server_menu;
@@ -912,12 +913,12 @@ pub fn draw_net_graph_with_telemetry_held(
         }
     }
 
-    // Right-side rate labels matching `NetGraph_DrawTextFields` (`cl_netgraph.c:422-425`).
-    let cmdrate = cvars.get_f32("cl_cmdrate").clamp(10.0, 100.0);
-    let updaterate = cvars.get_f32("cl_updaterate").clamp(10.0, 102.0);
+    // The rates at the right are the cvars, cut to whole numbers (hw.dll `0x101de000`).
+    let cmdrate = cvars.get_f32("cl_cmdrate") as i32;
+    let updaterate = cvars.get_f32("cl_updaterate") as i32;
     let rate_x = x + (w as f32) - 26.0;
-    let upd_label = format!("{updaterate:.0}/s");
-    let cmd_label = format!("{cmdrate:.0}/s");
+    let upd_label = format!("{updaterate}/s");
+    let cmd_label = format!("{cmdrate}/s");
     let upd_pos = Pos2::new(rate_x, ping_bottom - (ping_height as f32));
     let cmd_pos = Pos2::new(rate_x, graph_bottom - (LERP_HEIGHT as f32));
     painter.hinted_text(

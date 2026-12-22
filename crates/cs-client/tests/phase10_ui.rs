@@ -1917,10 +1917,12 @@ fn screen5_hud_saytext_and_pickup_history_with_retail_weapon_cards() {
         HudChatEntry {
             text: "\x02Alice :  hi".into(),
             team: Some("CT".into()),
+            sender: None,
         },
         HudChatEntry {
             text: "\x01*DEAD*(Terrorist) \x03Bob\x01 :  \x04A site".into(),
             team: Some("TERRORIST".into()),
+            sender: None,
         },
     ];
     let card = |kind, end_time| Some(PickupHistoryEntry { kind, end_time });

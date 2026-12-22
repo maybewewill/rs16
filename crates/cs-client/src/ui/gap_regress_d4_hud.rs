@@ -245,74 +245,23 @@ fn gap_180_target_id_team_colors_health_label_and_multiline_centerid() {
     );
 }
 
+/// client.dll 0x10063640: after a leading `\x02` only the name has a colour of its own.
 #[test]
-fn gap_183_saytext_leading_x02_preserves_x01_x03_x04_green_tags() {
+fn gap_183_saytext_leading_x02_colours_the_name_only() {
     let normal = Color32::from_rgb(255, 180, 30);
-    let team = TEAM_CT_COLOR;
-    let green = CHAT_GREEN_COLOR;
-
-    // 1. Leading \x02 with \x04 green location tag and \x01 normal radio body.
-    let radio = parse_saytext_spans(
-        "\x02Alice \x04@ Bombsite A\x01 (RADIO): Fire in the hole!",
-        normal,
-        team,
-        green,
-    );
+    let entry = HudChatEntry {
+        text: "\x02Alice @ \x04Bombsite A\x01 (RADIO): Fire in the hole!".to_string(),
+        team: Some("CT".to_string()),
+        sender: Some("Alice".to_string()),
+    };
+    let spans = say_text_spans(&entry, normal, TEAM_CT_COLOR, CHAT_GREEN_COLOR);
+    let got: Vec<_> = spans.iter().map(|s| (s.text.as_str(), s.color)).collect();
     assert_eq!(
-        radio.len(),
-        3,
-        "GAP-183: leading \\x02 must not swallow \\x04/\\x01 tags"
-    );
-    assert_eq!(radio[0].text, "Alice ");
-    assert_eq!(radio[0].color, team);
-    assert_eq!(radio[1].text, "@ Bombsite A");
-    assert_eq!(radio[1].color, green);
-    assert_eq!(radio[2].text, " (RADIO): Fire in the hole!");
-    assert_eq!(radio[2].color, normal);
-
-    // 2. Leading \x02 + author delimiter (" :  ") + embedded \x04 green + \x03 team + \x01 normal.
-    let chat = parse_saytext_spans(
-        "\x02Bob :  \x01push \x04Bombsite B \x03now\x01!",
-        normal,
-        team,
-        green,
-    );
-    assert!(
-        chat.iter().any(|s| s.text == "Bob" && s.color == team),
-        "GAP-183: author 'Bob' must get team color"
-    );
-    assert!(
-        chat.iter()
-            .any(|s| s.text == "Bombsite B " && s.color == green),
-        "GAP-183: '\\x04Bombsite B ' must get green color"
-    );
-    assert!(
-        chat.iter().any(|s| s.text == "now" && s.color == team),
-        "GAP-183: '\\x03now' must get team color"
-    );
-    assert!(
-        chat.iter().any(|s| s.text == "!" && s.color == normal),
-        "GAP-183: '\\x01!' must restore normal color"
-    );
-
-    // 3. Leading \x02 with no colon delimiter still processes \x01, \x04, \x03 token-by-token.
-    let no_delim = parse_saytext_spans("\x02Team\x01Msg\x04Loc\x03End", normal, team, green);
-    assert_eq!(no_delim.len(), 4);
-    assert_eq!(
-        (no_delim[0].text.as_str(), no_delim[0].color),
-        ("Team", team)
-    );
-    assert_eq!(
-        (no_delim[1].text.as_str(), no_delim[1].color),
-        ("Msg", normal)
-    );
-    assert_eq!(
-        (no_delim[2].text.as_str(), no_delim[2].color),
-        ("Loc", green)
-    );
-    assert_eq!(
-        (no_delim[3].text.as_str(), no_delim[3].color),
-        ("End", team)
+        got,
+        [
+            ("Alice", TEAM_CT_COLOR),
+            (" @ Bombsite A (RADIO): Fire in the hole!", normal)
+        ]
     );
 }
 
@@ -379,18 +328,20 @@ fn gap_184_hud_chat_killfeed_stride_no_overlap_at_1080p_1440p() {
         HudChatEntry {
             text: "ChatLineOne".to_string(),
             team: Some("CT".to_string()),
+            sender: None,
         },
         HudChatEntry {
             text: "ChatLineTwo".to_string(),
             team: Some("TERRORIST".to_string()),
+            sender: None,
         },
         HudChatEntry {
             text: "ChatLineThree".to_string(),
             team: Some("CT".to_string()),
+            sender: None,
         },
     ];
     let death_times = [9.5, 9.6, 9.7];
-    let chat_times = [9.5, 9.6, 9.7];
     let owned = HashSet::new();
 
     for (w, h) in [(1920.0f32, 1080.0f32), (2560.0f32, 1440.0f32)] {
@@ -422,7 +373,6 @@ fn gap_184_hud_chat_killfeed_stride_no_overlap_at_1080p_1440p() {
             hud_saytext_internal: true,
             chat_entries: Some(&chat_entries),
             death_times: Some(&death_times),
-            chat_times: Some(&chat_times),
             ..HudExtrasContext::default()
         };
         draw_cs16_hud_with_runtime(&ctx, None, &hud_view, &extras, &mut runtime, vfs.as_ref());

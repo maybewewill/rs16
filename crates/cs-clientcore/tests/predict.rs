@@ -1601,8 +1601,6 @@ fn two_player_head_stack_boost_and_runboost_over_50ms_rtt() {
         let t = clock.get();
         conn_top.queue_cmd(idle(10));
         conn_bot.queue_cmd(idle(10));
-        conn_top.frames_mut().advance(FRAME);
-        conn_bot.frames_mut().advance(FRAME);
         conn_top.pump(t);
         conn_bot.pump(t);
         server.frame(&mut hub, t);
@@ -1622,8 +1620,6 @@ fn two_player_head_stack_boost_and_runboost_over_50ms_rtt() {
         let t = clock.get();
         conn_top.queue_cmd(top_cmd);
         conn_bot.queue_cmd(idle(10));
-        conn_top.frames_mut().advance(FRAME);
-        conn_bot.frames_mut().advance(FRAME);
         conn_top.pump(t);
         conn_bot.pump(t);
         server.frame(&mut hub, t);
@@ -1650,8 +1646,6 @@ fn two_player_head_stack_boost_and_runboost_over_50ms_rtt() {
         let t = clock.get();
         conn_top.queue_cmd(idle(10));
         conn_bot.queue_cmd(idle(10));
-        conn_top.frames_mut().advance(FRAME);
-        conn_bot.frames_mut().advance(FRAME);
         conn_top.pump(t);
         conn_bot.pump(t);
         server.frame(&mut hub, t);
@@ -1662,8 +1656,6 @@ fn two_player_head_stack_boost_and_runboost_over_50ms_rtt() {
         let t = clock.get();
         conn_top.queue_cmd(walk(10, IN_FORWARD, 250.0, 0.0, 0.0));
         conn_bot.queue_cmd(walk(10, IN_FORWARD, 250.0, 0.0, 0.0));
-        conn_top.frames_mut().advance(FRAME);
-        conn_bot.frames_mut().advance(FRAME);
         conn_top.pump(t);
         conn_bot.pump(t);
         server.frame(&mut hub, t);
@@ -1679,8 +1671,6 @@ fn two_player_head_stack_boost_and_runboost_over_50ms_rtt() {
     for _ in 0..10 {
         clock.set(clock.get() + FRAME);
         let t = clock.get();
-        conn_top.frames_mut().advance(FRAME);
-        conn_bot.frames_mut().advance(FRAME);
         conn_top.pump(t);
         conn_bot.pump(t);
         server.frame(&mut hub, t);

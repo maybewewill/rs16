@@ -366,7 +366,6 @@ fn differential_60s_movement_trace_against_hlds() {
         conn.pump(now);
 
         if conn.state() == &ConnState::InGame {
-            conn.frames_mut().advance(0.01);
             let _ = conn.update_effects(now);
             if let Some(text) = conn.fx().hud.menu.as_ref().map(|m| m.text.clone())
                 && last_menu.as_deref() != Some(text.as_str())

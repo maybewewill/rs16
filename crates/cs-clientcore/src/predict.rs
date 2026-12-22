@@ -958,7 +958,7 @@ impl Predictor {
 
     /// One frame: checks the server's newest frame against the earlier prediction, then replays
     /// the unacknowledged commands on it (`CL_CheckPredictionError`, `CL_PredictMovement`).
-    pub fn update(&mut self, inp: &PredictInputs<'_>) {
+    pub fn update(&mut self, inp: &PredictInputs<'_>) -> Option<f32> {
         let raw_dt = inp.now - self.last_update;
         let frametime = if raw_dt.is_finite() {
             raw_dt.clamp(0.0, 0.25) as f32
@@ -967,30 +967,32 @@ impl Predictor {
         };
         self.last_update = inp.now;
         self.now = inp.now;
-        let Some(frame) = inp.frame else {
-            self.out.predicted = false;
-            return;
-        };
+        // Without a usable frame (`!cl.validsequence`) the last prediction stands (hw.dll
+        // `0x101ab760`): a lost connection does not throw the view back.
+        let frame = inp.frame?;
+        let mut error = None;
         if frame.sequence != self.last_frame {
-            self.on_new_frame(inp, frame);
+            error = self.on_new_frame(inp, frame);
             self.last_frame = frame.sequence;
         }
         self.predict(inp, frame, frametime);
+        error
     }
 
     /// A newer frame arrived: the error check of the old prediction against it, what survives
     /// (`TxferPredictionData`), and the commands it acknowledged are done with.
-    fn on_new_frame(&mut self, inp: &PredictInputs<'_>, frame: &Frame) {
+    fn on_new_frame(&mut self, inp: &PredictInputs<'_>, frame: &Frame) -> Option<f32> {
         let ack = inp.incoming_acknowledged;
         let predicted_state = match &self.predicted[(ack & UPDATE_MASK) as usize] {
             Some((s, st)) if *s == ack => Some(st.clone()),
             _ => None,
         };
+        let mut error = None;
         if let (Some(cd), true) = (
             frame.clientdata.as_ref(),
             self.is_predicted(inp.intermission),
         ) {
-            self.check_prediction_error(ack, cd.origin, cd.velocity, inp.max_clients);
+            error = self.check_prediction_error(ack, cd.origin, cd.velocity, inp.max_clients);
         }
         // `HUD_TxferPredictionData`: what the server never sends is kept from the prediction.
         // If `ack` is not in the prediction ring (e.g. packet loss or initial frames), retain
@@ -1010,19 +1012,18 @@ impl Predictor {
                 _ => break,
             }
         }
+        error
     }
 
-    /// `CL_CheckPredictionError`.
+    /// `CL_CheckPredictionError`: the error, unless it was a teleport.
     fn check_prediction_error(
         &mut self,
         ack: u32,
         server_origin: Vec3,
         server_velocity: Vec3,
         max_clients: u8,
-    ) {
-        let Some(predicted) = self.predicted_origin(ack) else {
-            return;
-        };
+    ) -> Option<f32> {
+        let predicted = self.predicted_origin(ack)?;
         let velocity_error = self
             .predicted_velocity(ack)
             .map_or(0.0, |v| (server_velocity - v).length());
@@ -1049,6 +1050,7 @@ impl Predictor {
             velocity_error,
             teleport,
         });
+        (!teleport).then_some(dist)
     }
 
     /// `CL_PredictMovement(repredicting = false)`.
