@@ -1,0 +1,28 @@
+team t
+sync 1200
+goto -640 -960
+park -928 -720
+expect weapon 29
+
+look 0 0
+wait 150
+weapon knife
+wait 150                 # deploy
+press attack 3           # slash
+wait 80
+press attack 3
+wait 80
+hold attack
+wait 200
+release attack
+wait 100
+press attack2 3          # stab
+wait 150
+hold attack2
+wait 250
+release attack2
+wait 100
+cmd lastinv
+wait 80
+cmd lastinv
+wait 120

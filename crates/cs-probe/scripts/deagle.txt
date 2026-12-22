@@ -1,0 +1,44 @@
+team t
+sync 1200
+goto -640 -960
+park -928 -720
+expect weapon 26
+
+look 0 0
+wait 150
+cmd deagle
+wait 20
+cmd secammo
+wait 8
+cmd secammo
+wait 8
+cmd secammo
+wait 8
+cmd secammo
+wait 8
+
+wait 100
+
+repeat 4                 # tap fire
+press attack 3
+wait 30
+end
+wait 50
+repeat 8                 # fast fire
+press attack 3
+wait 8
+end
+wait 80
+press reload 2
+wait 250
+repeat 24                # empty the magazine and click
+press attack 3
+wait 14
+end
+wait 30
+press reload 2
+wait 250
+cmd lastinv
+wait 80
+cmd lastinv
+wait 100

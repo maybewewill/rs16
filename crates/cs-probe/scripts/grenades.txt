@@ -1,0 +1,29 @@
+team t
+sync 1200
+goto -640 -960 1
+park -928 -720
+expect weapon 4
+expect weapon 25
+expect weapon 9
+
+look 0 0
+wait 150
+cmd hegren
+wait 20
+cmd flash
+wait 20
+cmd sgren
+wait 40
+weapon hegrenade
+wait 120
+look -15 0
+press attack 50          # pull the pin, hold, throw
+wait 300
+weapon flashbang
+wait 120
+press attack 30
+wait 300
+weapon smokegrenade
+wait 120
+press attack 30
+wait 350

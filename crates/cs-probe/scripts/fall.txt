@@ -1,0 +1,24 @@
+# Walk to the 240-unit ledge of the CT side and step off it: fall damage and landing punch.
+team ct
+sync 2350
+goto 400 2180
+goto 1312 2240
+# Along the top of the wall (origin z 164), 48 units wide: hence the radius of 8.
+goto 1312 2752
+goto 1290 2752 5
+goto 1290 2680 5
+goto 1290 2600 5
+goto 1290 2520 5
+goto 1284 2448 8
+goto 1268 2432 8
+goto 1268 2300 8
+goto 1012 2300 8
+goto 1012 2400 8
+goto 532 2400 8
+goto 532 2240 1
+expect damage
+
+look 0 0
+wait 150
+press forward 90         # over the edge
+wait 200

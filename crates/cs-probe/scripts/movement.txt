@@ -1,0 +1,56 @@
+# Run, stop, back, strafe, walk key, jump, air strafe, bunnyhop chain, duck, duck-jump.
+# On CT ground along y=2112, which is open for 500 units either way.
+team ct
+sync 900
+goto 256 2180
+goto -64 2112
+park 384 2420
+
+look 0 0
+wait 150
+press forward 100        # run
+wait 60                  # stop
+press back 100
+wait 60
+look 0 90
+press right 70           # strafe
+press left 70
+wait 40
+look 0 0
+press forward walk 80    # walk key
+wait 40
+press jump 2             # standing jump
+wait 90
+hold forward
+wait 40
+press jump 2             # running jump with air strafe
+release forward
+hold left
+turn 0 1.2
+wait 30
+release left
+hold right
+turn 0 -1.2
+wait 30
+release right
+turn 0 0
+wait 60
+look 0 180
+hold forward             # bunnyhop chain back
+wait 40
+repeat 4
+press jump 2
+wait 64
+end
+release forward
+wait 70
+press duck 60            # duck
+wait 50
+hold duck                # duck-walk
+press forward 50
+release duck
+wait 50
+press jump 2             # duck-jump
+press jump duck 20
+press duck 40
+wait 80

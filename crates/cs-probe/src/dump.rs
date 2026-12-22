@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use cs_proto48::CONNECTIONLESS_HEADER;
-use cs_proto48::delta::{DeltaFieldDesc, DeltaRecord, DeltaSchema, DeltaValue};
+use cs_proto48::delta::{DeltaFieldDesc, DeltaRecord, DeltaSchema, DeltaValue, GoldSrcUserCmd};
 use cs_proto48::messages::{
     ClcMessage, SvcMessage, SvcParseContext, entity_schema_name, parse_clc_stream, parse_svc_stream,
 };
@@ -92,6 +92,19 @@ impl DumpLine {
     }
 }
 
+/// One usercmd as it was first sent: the new commands of a `clc_move`, not its backups.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SentCmd {
+    /// Time of the datagram that carried it.
+    pub time: f64,
+    /// Netchan sequence of that datagram.
+    pub sequence: u32,
+    /// The seed the server runs it with: `sequence` less the number of newer commands in the
+    /// same move (`SV_ParseMove`).
+    pub random_seed: u32,
+    pub cmd: GoldSrcUserCmd,
+}
+
 /// A capture decoded into lines, with the counts a report needs.
 #[derive(Debug, Clone, Default)]
 pub struct Decoded {
@@ -107,6 +120,8 @@ pub struct Decoded {
     pub names: BTreeSet<String>,
     /// Records that could not be decoded.
     pub errors: Vec<String>,
+    /// Every usercmd the client sent, oldest first.
+    pub cmds: Vec<SentCmd>,
 }
 
 /// Which lines [`format_dump`] prints.
@@ -253,6 +268,7 @@ pub fn decode_capture(records: &[CaptureRecord]) -> Decoded {
                     match parse_clc_stream(&stream, schema, incoming.sequence) {
                         Ok(messages) => {
                             for msg in &messages {
+                                collect_cmds(&mut out.cmds, msg, record.time, incoming.sequence);
                                 out.lines.push(clc_line(msg, record.time, i));
                             }
                         }
@@ -263,6 +279,69 @@ pub fn decode_capture(records: &[CaptureRecord]) -> Decoded {
         }
     }
     out
+}
+
+/// Appends the new commands of a move, oldest first.
+fn collect_cmds(out: &mut Vec<SentCmd>, msg: &ClcMessage, time: f64, sequence: u32) {
+    let ClcMessage::Move {
+        num_backup, cmds, ..
+    } = msg
+    else {
+        return;
+    };
+    // `cmds` is newest first: the new ones lead, the backups follow.
+    let new = cmds.len().saturating_sub(usize::from(*num_backup));
+    for (age, cmd) in cmds.iter().enumerate().take(new).rev() {
+        out.push(SentCmd {
+            time,
+            sequence,
+            random_seed: sequence.wrapping_sub(age as u32),
+            cmd: cmd.clone(),
+        });
+    }
+}
+
+/// The usercmds of `decoded` inside `[from, to]` as tab-separated values under a header line,
+/// floats in full precision. Returns the text and the number of commands.
+pub fn format_cmds(decoded: &Decoded, from: Option<f64>, to: Option<f64>) -> (String, usize) {
+    let mut out = String::from(
+        "time\tsequence\trandom_seed\tmsec\tlerp_msec\tpitch\tyaw\troll\tforwardmove\tsidemove\t\
+         upmove\tbuttons\timpulse\tweaponselect\tlightlevel\timpact_index\timpact_x\timpact_y\t\
+         impact_z\n",
+    );
+    let mut count = 0;
+    for sent in &decoded.cmds {
+        if from.is_some_and(|from| sent.time < from) || to.is_some_and(|to| sent.time > to) {
+            continue;
+        }
+        let c = &sent.cmd;
+        let (a, i) = (c.viewangles, c.impact_position);
+        let _ = writeln!(
+            out,
+            "{:?}\t{}\t{}\t{}\t{}\t{:?}\t{:?}\t{:?}\t{:?}\t{:?}\t{:?}\t0x{:x}\t{}\t{}\t{}\t{}\t{:?}\t{:?}\t{:?}",
+            sent.time,
+            sent.sequence,
+            sent.random_seed,
+            c.msec,
+            c.lerp_msec,
+            a.x,
+            a.y,
+            a.z,
+            c.forwardmove,
+            c.sidemove,
+            c.upmove,
+            c.buttons,
+            c.impulse,
+            c.weaponselect,
+            c.lightlevel,
+            c.impact_index,
+            i.x,
+            i.y,
+            i.z,
+        );
+        count += 1;
+    }
+    (out, count)
 }
 
 fn is_connectionless(data: &[u8]) -> bool {
@@ -909,5 +988,46 @@ mod tests {
             "split C2S packet must be reassembled and decoded: {:?}",
             decoded.lines
         );
+    }
+}
+
+#[cfg(test)]
+mod cmd_tests {
+    use super::*;
+
+    fn cmd(msec: u8) -> GoldSrcUserCmd {
+        GoldSrcUserCmd {
+            msec,
+            buttons: 0x801,
+            forwardmove: 250.5,
+            ..GoldSrcUserCmd::default()
+        }
+    }
+
+    #[test]
+    fn new_commands_come_oldest_first_and_backups_are_left_out() {
+        let msg = ClcMessage::Move {
+            packet_loss: 0,
+            voice_loopback: false,
+            num_backup: 1,
+            // Newest first, as the parser gives them.
+            cmds: vec![cmd(12), cmd(11), cmd(10)],
+        };
+        let mut decoded = Decoded::default();
+        collect_cmds(&mut decoded.cmds, &msg, 1.5, 40);
+        let got: Vec<_> = decoded
+            .cmds
+            .iter()
+            .map(|c| (c.cmd.msec, c.sequence, c.random_seed))
+            .collect();
+        assert_eq!(got, [(11, 40, 39), (12, 40, 40)]);
+
+        let (text, count) = format_cmds(&decoded, None, None);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!((count, lines.len()), (2, 3));
+        assert_eq!(lines[0].split('\t').count(), lines[1].split('\t').count());
+        assert!(lines[1].starts_with("1.5\t40\t39\t11\t0\t0.0\t"));
+        assert!(lines[1].contains("\t250.5\t0.0\t0.0\t0x801\t"));
+        assert_eq!(format_cmds(&decoded, Some(2.0), None).1, 0);
     }
 }

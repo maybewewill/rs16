@@ -1,0 +1,40 @@
+team t
+sync 1200
+goto -640 -960
+park -928 -720
+expect weapon 19
+
+look 0 0
+wait 150
+cmd mp5
+wait 20
+cmd primammo
+wait 8
+cmd primammo
+wait 8
+cmd primammo
+wait 8
+cmd primammo
+wait 8
+
+wait 120                 # deploy
+
+repeat 3                 # tap fire
+press attack 3
+wait 45
+end
+wait 60
+press attack 100         # spray
+wait 100
+press reload 2
+wait 340
+hold attack              # empty the magazine and click
+wait 300
+release attack
+wait 40
+press reload 2
+wait 60
+cmd lastinv              # switch away during the reload
+wait 80
+cmd lastinv
+wait 120

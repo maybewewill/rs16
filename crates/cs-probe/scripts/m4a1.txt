@@ -1,0 +1,46 @@
+team ct
+sync 1200
+goto 256 2180
+goto -64 2112
+park 384 2420
+expect weapon 22
+
+look 0 0
+wait 150
+cmd m4a1
+wait 20
+cmd primammo
+wait 8
+cmd primammo
+wait 8
+cmd primammo
+wait 8
+cmd primammo
+wait 8
+
+wait 120                 # deploy
+
+press attack2 2          # silencer on
+wait 205
+press attack2 2          # silencer off
+wait 205
+
+repeat 3                 # tap fire
+press attack 3
+wait 45
+end
+wait 60
+press attack 100         # spray
+wait 60
+press reload 2
+wait 320
+hold attack              # empty the magazine and click
+wait 300
+release attack
+wait 40
+press reload 2
+wait 60
+cmd lastinv              # switch away during the reload
+wait 80
+cmd lastinv
+wait 80

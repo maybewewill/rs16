@@ -9,10 +9,17 @@
 //! sequence is verified against stock HLDS build 10210 (`docs/dev/reference-stand.md`).
 
 pub mod capture;
+pub mod compare;
 pub mod diff;
 pub mod dump;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod feel;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod run;
+pub mod script;
 #[cfg(test)]
 mod test_support;
+pub mod trace;
 
 use std::collections::{BTreeMap, VecDeque};
 

@@ -1,0 +1,38 @@
+team ct
+sync 1200
+goto 256 2180
+goto -64 2112
+park 384 2420
+expect weapon 16
+
+look 0 0
+wait 150
+weapon usp
+wait 60
+
+press attack2 2          # silencer on
+wait 320
+
+repeat 4                 # tap fire
+press attack 3
+wait 30
+end
+wait 50
+repeat 8                 # fast fire
+press attack 3
+wait 8
+end
+wait 60
+press reload 2
+wait 280
+repeat 24                # empty the magazine and click
+press attack 3
+wait 14
+end
+wait 30
+press reload 2
+wait 280
+cmd lastinv
+wait 60
+cmd lastinv
+wait 60

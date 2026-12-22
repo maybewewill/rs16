@@ -1,0 +1,41 @@
+team ct
+sync 1200
+goto 256 2180
+goto -64 2112
+park 384 2420
+expect weapon 18
+
+look 0 0
+wait 150
+cmd awp
+wait 20
+cmd primammo
+wait 8
+cmd primammo
+wait 8
+cmd primammo
+wait 8
+
+wait 120
+press attack2 2          # zoom 1
+wait 50
+press attack2 2          # zoom 2
+wait 50
+press attack 3           # zoomed shot, bolt, re-zoom
+wait 180
+cmd lastinv              # quick switch
+wait 10
+cmd lastinv
+wait 120
+press attack 3           # unscoped shot
+wait 180
+press attack2 2
+wait 50
+press attack 3
+wait 20
+cmd lastinv              # quick switch out of the bolt
+wait 10
+cmd lastinv
+wait 150
+press reload 2
+wait 280

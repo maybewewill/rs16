@@ -109,7 +109,51 @@ entity updates. The padding `svc_nop` is not shown.
 
 Both modes only read files. A dump or a report holds Valve-server output: do not commit it.
 
-## 4. Optional: ReHLDS + ReGameDLL_CS
+## 4. Measure our server against retail with scripted input
+
+`cs-probe --feel` sends the same user commands to retail HLDS and to `cs-server` and reports
+every difference a player could feel:
+
+```sh
+export CS16_GAMEDIR=/path/to/Half-Life
+cargo build -p cs-server --bin cs-server && cargo build -p cs-probe
+cs-probe --feel --retail 127.0.0.1:27016 --ours 127.0.0.1:27017 --out <dir> \
+         --rcon-file <file with the retail rcon password> \
+         --server-exe target/debug/cs-server [--only ak47,movement] [--retail-runs 2]
+```
+
+Start retail with `+rcon_password`. `--feel` starts and stops its own `cs-server`, sets the same
+cvars on both (`sys_ticrate 1000`, `sv_maxupdaterate 101` so that most commands are answered,
+`mp_buytime 9` and others, listed in `crates/cs-probe/src/feel.rs`) and restarts the round
+before every run.
+
+- Scripts are in `crates/cs-probe/scripts/`; the format is described in `src/script.rs`. Time
+  is counted in user commands (10 ms), and command 0 always goes out in the same netchan
+  sequence, so both servers get the same `random_seed` for it.
+- Each run has the scripted player and a second client on its team, the observer: the sounds and
+  events a `cl_lw 1` player predicts are only sent to others.
+- Retail runs twice. What differs between the two is reported as noisy and judged against that
+  range (`src/compare.rs`).
+- Output per script: `<name>.diff.txt`, `<name>.diff.json`, the captures and `summary.txt`.
+  Do not commit any of them.
+- Exit status: 0 no difference, 1 differences, 2 something was not checked.
+- The whole set takes about 15 minutes (each script runs retail twice, one after the other).
+  `--reuse-retail` keeps the retail captures already in `--out`, `--only a,b` picks scripts.
+- A run that does not reach its place before the sync is tried three times. Read
+  `start positions N units apart` at the top of a report first: `origin` is compared relative
+  to the start, and a different start can move a fall or a wall by a command. A `goto X Y R`
+  with `R` of 2 or less makes the player stand still within `R`, as `fall.txt` needs.
+- `origin` of a grenade and other rows marked `noisy in retail` still deserve a look: noise
+  only says that two retail runs differ too.
+
+`cs-probe --cmds CAPTURE [--from S] [--to S]` lists every user command a capture sent, one
+tab-separated line each.
+
+Single steps: `cs-probe --script FILE --connect <ip:port> --capture X.cs48cap` records one run
+(plus `X.obs.cs48cap` and `X.meta`), `cs-probe --compare A B --noise A2 [--json F]
+[--script FILE]` compares.
+
+## 5. Optional: ReHLDS + ReGameDLL_CS
 
 ReHLDS (<https://github.com/dreamstalker/rehlds>) and ReGameDLL_CS
 (<https://github.com/s1lentq/ReGameDLL_CS>) are reimplementations of the engine and the game

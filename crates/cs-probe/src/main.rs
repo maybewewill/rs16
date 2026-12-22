@@ -12,7 +12,18 @@
 //! Offline, on capture files:
 //!
 //! - `cs-probe --dump CAPTURE [--from S] [--to S] [--no-entities]` prints one line per message.
+//! - `cs-probe --cmds CAPTURE [--from S] [--to S]` prints one tab-separated line per new usercmd
+//!   the client sent (backups left out), oldest first, with the seed the server runs it with.
 //! - `cs-probe --diff A B [--no-entities]` prints what differs between two captures.
+//!
+//! Measuring our server against retail with scripted input (`docs/dev/reference-stand.md`):
+//!
+//! - `cs-probe --script FILE --connect <ip:port> --capture FILE` runs a script and records it.
+//! - `cs-probe --compare A B [--noise A2]... [--json FILE] [--script FILE]` reports every
+//!   difference a player could feel; exit 0 none, 1 differences, 2 something not checked.
+//! - `cs-probe --feel --retail <ip:port> --ours <ip:port> --out DIR --rcon-file FILE
+//!   [--scripts DIR] [--server-exe PATH] [--only a,b] [--retail-runs N] [--reuse-retail]` does
+//!   all of it for every script.
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> std::process::ExitCode {
@@ -43,7 +54,10 @@ mod native {
 
     pub const USAGE: &str = "usage: cs-probe --connect <ip:port> [--name N] [--seconds S] [--capture FILE] [--walk] \
          [--cmd \"<line>\"]... [--cmd-gap N]\n       cs-probe --dump CAPTURE [--from S] [--to S] \
-         [--no-entities]\n       cs-probe --diff A B [--no-entities]";
+         [--no-entities]\n       cs-probe --cmds CAPTURE [--from S] [--to S]\n       cs-probe --diff A B [--no-entities]\n       cs-probe --script FILE \
+         --connect <ip:port> --capture FILE\n       cs-probe --compare A B [--noise A2]... [--json FILE] \
+         [--script FILE]\n       cs-probe --feel --retail <ip:port> --ours <ip:port> --out DIR \
+         --rcon-file FILE [--scripts DIR] [--server-exe PATH] [--only a,b] [--retail-runs N] [--reuse-retail]";
 
     /// Steam ID sent in the LAN auth ticket (`sv_lan 1` does not check it).
     const LAN_STEAM_ID: u64 = 76_561_197_960_265_729;
@@ -147,6 +161,11 @@ mod native {
             to: Option<f64>,
             entities: bool,
         },
+        Cmds {
+            path: PathBuf,
+            from: Option<f64>,
+            to: Option<f64>,
+        },
         Diff {
             a: PathBuf,
             b: PathBuf,
@@ -154,10 +173,10 @@ mod native {
         },
     }
 
-    /// `Some` when `args` ask for `--dump` or `--diff`.
+    /// `Some` when `args` ask for `--dump`, `--cmds` or `--diff`.
     pub fn parse_offline(args: &[String]) -> Option<Result<Offline, String>> {
         let mode = args.first()?.as_str();
-        if mode != "--dump" && mode != "--diff" {
+        if mode != "--dump" && mode != "--diff" && mode != "--cmds" {
             return None;
         }
         Some(parse_offline_mode(mode, &args[1..]))
@@ -177,8 +196,8 @@ mod native {
             };
             match arg.as_str() {
                 "--no-entities" => entities = false,
-                "--from" if mode == "--dump" => from = Some(seconds("--from")?),
-                "--to" if mode == "--dump" => to = Some(seconds("--to")?),
+                "--from" if mode != "--diff" => from = Some(seconds("--from")?),
+                "--to" if mode != "--diff" => to = Some(seconds("--to")?),
                 other if other.starts_with("--") => {
                     return Err(format!("{mode}: unknown argument `{other}`"));
                 }
@@ -200,7 +219,12 @@ mod native {
                     entities,
                 })
             }
-            ("--dump", _) => Err("--dump needs one capture file".to_string()),
+            ("--cmds", 1) => Ok(Offline::Cmds {
+                path: files.remove(0),
+                from,
+                to,
+            }),
+            ("--dump" | "--cmds", _) => Err(format!("{mode} needs one capture file")),
             _ => Err("--diff needs two capture files".to_string()),
         }
     }
@@ -210,6 +234,12 @@ mod native {
         let records = cs_probe::read_capture(&bytes)
             .map_err(|e| format!("{}: unreadable capture: {e}", path.display()))?;
         Ok(cs_probe::dump::decode_capture(&records))
+    }
+
+    /// Writes to standard output; a reader that stopped early (`| head`) is not an error.
+    fn write_out(text: &str) {
+        use std::io::Write as _;
+        let _ = std::io::stdout().write_all(text.as_bytes());
     }
 
     fn run_offline(mode: Offline) -> Result<ExitCode, String> {
@@ -222,7 +252,18 @@ mod native {
             } => {
                 let decoded = load(&path)?;
                 let opts = cs_probe::dump::DumpOptions { from, to, entities };
-                print!("{}", cs_probe::dump::format_dump(&decoded, &opts));
+                write_out(&cs_probe::dump::format_dump(&decoded, &opts));
+            }
+            Offline::Cmds { path, from, to } => {
+                let decoded = load(&path)?;
+                let (text, count) = cs_probe::dump::format_cmds(&decoded, from, to);
+                write_out(&text);
+                for error in &decoded.errors {
+                    eprintln!("error: {error}");
+                }
+                if count == 0 {
+                    return Err("no usercmds in the capture".to_string());
+                }
             }
             Offline::Diff { a, b, entities } => {
                 let report = cs_probe::diff::diff_captures(
@@ -236,8 +277,214 @@ mod native {
         Ok(ExitCode::SUCCESS)
     }
 
+    /// The scripted modes.
+    pub enum Measure {
+        Script {
+            server: std::net::SocketAddr,
+            script: PathBuf,
+            capture: PathBuf,
+        },
+        Compare {
+            a: PathBuf,
+            b: PathBuf,
+            noise: Vec<PathBuf>,
+            json: Option<PathBuf>,
+            script: Option<PathBuf>,
+        },
+        Feel(Box<cs_probe::feel::Options>),
+    }
+
+    /// The flags of a scripted mode: each takes its values from what follows.
+    struct Flags<'a> {
+        rest: &'a [String],
+    }
+
+    impl Flags<'_> {
+        fn all(&self, flag: &str) -> Vec<String> {
+            self.rest
+                .windows(2)
+                .filter(|w| w[0] == flag)
+                .map(|w| w[1].clone())
+                .collect()
+        }
+
+        fn one(&self, flag: &str) -> Option<String> {
+            self.all(flag).pop()
+        }
+
+        fn need(&self, flag: &str) -> Result<String, String> {
+            self.one(flag).ok_or(format!("{flag} <value> is required"))
+        }
+
+        fn address(&self, flag: &str) -> Result<std::net::SocketAddr, String> {
+            let v = self.need(flag)?;
+            v.parse().map_err(|_| format!("{flag}: bad address {v}"))
+        }
+
+        /// Refuses a flag that is not in `known`, and a flag without its values.
+        fn check(&self, known: &[(&str, usize)]) -> Result<(), String> {
+            let mut at = 0;
+            while let Some(flag) = self.rest.get(at) {
+                let (_, values) = known
+                    .iter()
+                    .find(|(k, _)| k == flag)
+                    .ok_or(format!("unknown argument `{flag}`"))?;
+                at += 1 + values;
+                if at > self.rest.len() {
+                    return Err(format!("{flag} needs a value"));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// `Some` when `args` ask for `--script`, `--compare` or `--feel`.
+    pub fn parse_measure(args: &[String]) -> Option<Result<Measure, String>> {
+        let has = |f: &str| args.iter().any(|a| a == f);
+        let mode = ["--feel", "--compare", "--script"]
+            .into_iter()
+            .find(|m| has(m))?;
+        Some(parse_measure_mode(mode, Flags { rest: args }))
+    }
+
+    fn parse_measure_mode(mode: &str, f: Flags<'_>) -> Result<Measure, String> {
+        match mode {
+            "--script" => {
+                f.check(&[("--script", 1), ("--connect", 1), ("--capture", 1)])?;
+                Ok(Measure::Script {
+                    server: f.address("--connect")?,
+                    script: f.need("--script")?.into(),
+                    capture: f.need("--capture")?.into(),
+                })
+            }
+            "--compare" => {
+                f.check(&[
+                    ("--compare", 2),
+                    ("--noise", 1),
+                    ("--json", 1),
+                    ("--script", 1),
+                ])?;
+                let at = f.rest.iter().position(|a| a == "--compare").unwrap_or(0);
+                Ok(Measure::Compare {
+                    a: f.rest[at + 1].clone().into(),
+                    b: f.rest[at + 2].clone().into(),
+                    noise: f.all("--noise").into_iter().map(Into::into).collect(),
+                    json: f.one("--json").map(Into::into),
+                    script: f.one("--script").map(Into::into),
+                })
+            }
+            _ => {
+                f.check(&[
+                    ("--feel", 0),
+                    ("--retail", 1),
+                    ("--ours", 1),
+                    ("--scripts", 1),
+                    ("--out", 1),
+                    ("--rcon-file", 1),
+                    ("--server-exe", 1),
+                    ("--only", 1),
+                    ("--retail-runs", 1),
+                    ("--reuse-retail", 0),
+                ])?;
+                let runs = match f.one("--retail-runs") {
+                    None => cs_probe::feel::DEFAULT_RETAIL_RUNS,
+                    Some(v) => v
+                        .parse()
+                        .ok()
+                        .filter(|n| *n >= 1)
+                        .ok_or(format!("--retail-runs: not a positive number: {v}"))?,
+                };
+                let gamedir = std::env::var_os("CS16_GAMEDIR")
+                    .map(PathBuf::from)
+                    .ok_or("set CS16_GAMEDIR to the Half-Life directory")?;
+                Ok(Measure::Feel(Box::new(cs_probe::feel::Options {
+                    retail: f.address("--retail")?,
+                    ours: f.address("--ours")?,
+                    scripts: f
+                        .one("--scripts")
+                        .unwrap_or_else(|| {
+                            concat!(env!("CARGO_MANIFEST_DIR"), "/scripts").to_string()
+                        })
+                        .into(),
+                    out: f.need("--out")?.into(),
+                    rcon_file: f.need("--rcon-file")?.into(),
+                    server_exe: f.one("--server-exe").map(Into::into),
+                    gamedir,
+                    only: f
+                        .one("--only")
+                        .map(|v| v.split(',').map(String::from).collect())
+                        .unwrap_or_default(),
+                    retail_runs: runs,
+                    reuse_retail: f.rest.iter().any(|a| a == "--reuse-retail"),
+                })))
+            }
+        }
+    }
+
+    fn read_script(path: &std::path::Path) -> Result<cs_probe::script::Script, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        cs_probe::script::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    fn run_measure(mode: Measure) -> Result<ExitCode, String> {
+        match mode {
+            Measure::Script {
+                server,
+                script,
+                capture,
+            } => {
+                let name = script
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("script")
+                    .to_string();
+                let meta = cs_probe::run::record(server, &read_script(&script)?, &name, &capture)?;
+                println!(
+                    "recorded {} commands to {}",
+                    meta.commands,
+                    capture.display()
+                );
+                Ok(ExitCode::SUCCESS)
+            }
+            Measure::Compare {
+                a,
+                b,
+                noise,
+                json,
+                script,
+            } => {
+                let load = |p: &std::path::Path| cs_probe::run::load_trace(p).map(|t| t.0);
+                let (a, b) = (load(&a)?, load(&b)?);
+                let noise = noise
+                    .iter()
+                    .map(|p| load(p))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let noise: Vec<_> = noise.iter().collect();
+                let mut report = cs_probe::compare::compare(&a, &b, &noise);
+                if let Some(script) = script {
+                    let expect = read_script(&script)?.expect;
+                    for (side, trace) in [("A", &a), ("B", &b)] {
+                        for why in cs_probe::compare::unmet(trace, &expect) {
+                            report.not_checked.push(format!("{side}: {why}"));
+                        }
+                    }
+                }
+                print!("{}", cs_probe::compare::format(&report));
+                if let Some(path) = json {
+                    std::fs::write(&path, cs_probe::compare::to_json(&report))
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                }
+                Ok(ExitCode::from(report.exit_code()))
+            }
+            Measure::Feel(options) => cs_probe::feel::run(&options).map(ExitCode::from),
+        }
+    }
+
     pub fn run(args: impl Iterator<Item = String>) -> Result<ExitCode, String> {
         let args: Vec<String> = args.collect();
+        if let Some(measure) = parse_measure(&args) {
+            return run_measure(measure?);
+        }
         if let Some(offline) = parse_offline(&args) {
             return run_offline(offline?);
         }

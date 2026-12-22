@@ -1,0 +1,40 @@
+team t
+sync 1200
+goto -640 -960
+park -928 -720
+expect weapon 21
+
+look 0 0
+wait 150
+cmd m3
+wait 20
+cmd primammo
+wait 8
+cmd primammo
+wait 8
+cmd primammo
+wait 8
+cmd primammo
+wait 8
+cmd primammo
+wait 8
+
+wait 120
+repeat 4
+press attack 3
+wait 100
+end
+press reload 2           # reload, interrupted by a shot
+wait 120
+press attack 3
+wait 120
+press reload 2           # reload to full
+wait 300
+press attack 100         # held fire
+wait 100
+press reload 2
+wait 60
+cmd lastinv
+wait 80
+cmd lastinv
+wait 120
