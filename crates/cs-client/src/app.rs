@@ -3818,6 +3818,19 @@ impl Cs16App {
                 right_hand: self.cvars.get_bool("cl_righthand"),
                 // `V_CalcIntermissionRefdef` clears the view model during the intermission.
                 draw_viewmodel: self.cvars.get_bool("r_drawviewmodel") && !self.hud_intermission(),
+                aspect: self
+                    .runtime
+                    .as_ref()
+                    .and_then(|rt| rt.window.as_ref())
+                    .map_or(4.0 / 3.0, |win| {
+                        let size = win.inner_size();
+                        cs_client::camera::view_aspect(
+                            size.width as f32,
+                            size.height as f32,
+                            self.cvars.get_str("vid_aspect_mode"),
+                        )
+                    }),
+                widescreen_yfov: self.cvars.get_bool("gl_widescreen_yfov"),
                 trace_glow: self.cvars.get_bool("r_traceglow"),
                 third_person: self.third_cam.third_person,
                 default_fov,
@@ -5223,6 +5236,7 @@ impl Cs16App {
             render_cam = ov.clone();
             viewmodel_inst = None;
         }
+        let local_entity_number = self.session.local_slot().map_or(1, |s| u16::from(s) + 1);
         let vm_ref =
             viewmodel_inst.map(
                 |(path, xf, seq, body, started, right_hand)| StudioInstance {
@@ -5237,6 +5251,8 @@ impl Cs16App {
                     light_rgb: Vec3::splat(0.95),
                     flip_winding: right_hand,
                     attached_model: None,
+                    // The gun carries the number of its player (`hw.dll` `0x1023192b`).
+                    entity_index: local_entity_number,
                     ..StudioInstance::default()
                 },
             );

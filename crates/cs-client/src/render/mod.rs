@@ -1853,6 +1853,10 @@ impl Renderer {
         for mdl in [&mut self.mdl_view, &mut self.mdl_scene] {
             mdl.sync_gamma_and_tex_cfg(&self.device, &self.queue, gamma_cfg, tex_cfg);
         }
+        if let Some(vfs) = scene.vfs {
+            self.sprites
+                .sync_gamma(&self.device, &self.queue, vfs, gamma_cfg);
+        }
         let (bsp_dlight_buf, bsp_dlight_count) = lights_to_bsp_dlights(&scene.lights);
         let bsp_dlights = &bsp_dlight_buf[..bsp_dlight_count];
 
@@ -1960,7 +1964,7 @@ impl Renderer {
                     flip_winding: vm.flip_winding,
                     attached_model: vm.attached_model,
                     xray_color: None,
-                    entity_index: 0,
+                    entity_index: vm.entity_index,
                 };
                 let vm_params = MdlPassParams {
                     view_proj: vm_vp,
@@ -2041,7 +2045,12 @@ impl Renderer {
                                     .and_then(|h| self.models.get(h))
                                     .map(|e| e.name.as_str()),
                                 xray_color: d.xray_color,
-                                entity_index: d.entity_index,
+                                // Temp entities have index 0 in the original.
+                                entity_index: if d.entity_index < crate::view::FIRST_TEMPENT {
+                                    d.entity_index
+                                } else {
+                                    0
+                                },
                             },
                         )
                     })

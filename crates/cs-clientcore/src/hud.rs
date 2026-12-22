@@ -26,7 +26,8 @@ use crate::sound::{
     ATTN_NORM, PITCH_NORM, SoundCommand, SoundQueue, SoundStart, VoiceEvent, VoiceQueue, chan,
 };
 use crate::tempents::{
-    FxRandom, ModelRef, RenderEffect, SmokeCloudConfig, TeTextMessage, TempEntClock, TempEnts,
+    FxRandom, FxTrace, FxWorld, ModelRef, RenderEffect, SmokeCloudConfig, TeTextMessage,
+    TempEntClock, TempEnts,
 };
 
 /// `FFADE_*` flags (`screenfade.h`).
@@ -1340,6 +1341,34 @@ impl HudState {
     }
 }
 
+/// The effects' world with the entities of the latest update, for the entries that stay with one.
+struct EntityWorld<'a>(&'a FxEnv<'a>);
+
+impl FxWorld for EntityWorld<'_> {
+    fn frame_count(&self, model: &ModelRef) -> u32 {
+        self.0.world.frame_count(model)
+    }
+
+    fn trace_line(&self, from: Vec3, to: Vec3) -> Option<FxTrace> {
+        self.0.world.trace_line(from, to)
+    }
+
+    fn is_sprite(&self, model: &ModelRef) -> bool {
+        self.0.world.is_sprite(model)
+    }
+
+    fn entity_origin(&self, entity: u16) -> Option<Vec3> {
+        if entity == self.0.local_player {
+            return Some(self.0.local_origin);
+        }
+        self.0.entities.get(&entity).map(|e| e.origin)
+    }
+
+    fn point_solid(&self, point: Vec3) -> bool {
+        self.0.world.point_solid(point)
+    }
+}
+
 /// The state the effect modules build up from the svc stream.
 #[derive(Debug, Clone)]
 pub struct ClientEffects {
@@ -1355,6 +1384,14 @@ pub struct ClientEffects {
     pub max_smokepuffs: usize,
     /// `fastsprites` CVar value (default `0`).
     pub fastsprites: u8,
+    /// `max_shells` CVar value (default `120`): with this many shells in the last two seconds
+    /// the other players' guns eject no more.
+    pub max_shells: usize,
+    /// When each of those shells was made.
+    shell_times: VecDeque<f64>,
+    /// The attachments of the local player's view model as it was last drawn. The shell of the
+    /// next shot leaves from one of them.
+    pub gun_attachments: Option<[Vec3; 4]>,
     /// `cl_corpsestay` lifetime in seconds (default `600.0`).
     pub corpse_stay: f64,
     /// Earliest client time for the next Geiger counter click.
@@ -1375,6 +1412,9 @@ impl Default for ClientEffects {
             shake_last: 0.0,
             max_smokepuffs: 120,
             fastsprites: 0,
+            max_shells: 120,
+            shell_times: VecDeque::new(),
+            gun_attachments: None,
             corpse_stay: 600.0,
             geiger_next_time: 0.0,
             last_update: None,
@@ -1513,10 +1553,10 @@ impl ClientEffects {
                     rotation,
                     model_index,
                     sound_type,
-                    life,
                     player_id,
                     ..
                 } = decoded
+                    && self.count_shell(env.time)
                 {
                     self.tempents.spawn_brass(
                         *origin,
@@ -1525,7 +1565,6 @@ impl ClientEffects {
                         *rotation,
                         *model_index,
                         *sound_type,
-                        *life,
                         *player_id,
                         env.local_player,
                         env.right_hand,
@@ -1541,9 +1580,10 @@ impl ClientEffects {
         }
     }
 
-    /// `CL_FireEvents` and `CL_TempEntUpdate`, which the engine runs right before drawing a
-    /// frame: fires the events whose time has come, applies what they do to the temp entities
-    /// and the sound queue, then steps the temp entities by the time since the last call.
+    /// `CL_TempEntUpdate` and `CL_FireEvents`, which the engine runs in this order right before
+    /// drawing a frame (`hw.dll` `0x1019d660`): steps the temp entities by the time since the
+    /// last call, then fires the events whose time has come and applies what they do to the temp
+    /// entities and the sound queue. An entity an event makes is first drawn in the next frame.
     /// Returns the events that fired, for the shell to play the view-model animation, the muzzle
     /// flash and the bullets' impacts.
     pub fn update(&mut self, env: &FxEnv, gravity: f32) -> Vec<FiredEvent> {
@@ -1558,22 +1598,27 @@ impl ClientEffects {
             .screen_shake
             .update(env.time, shake_frametime, &mut self.rng);
 
+        let frametime = self
+            .last_update
+            .map_or(0.0, |t| (env.time - t).max(0.0) as f32);
+        self.last_update = Some(env.time);
+        self.tempents.update(
+            TempEntClock {
+                time: env.time,
+                frametime,
+                gravity,
+            },
+            &EntityWorld(env),
+            &mut self.rng,
+            &mut self.sounds,
+        );
+
         let fired = self.events.fire_due(env, &mut self.rng);
         for ev in &fired {
             match &ev.fx {
                 EventFx::Weapon(fx) => {
                     if let Some(shell) = &fx.shell {
-                        self.tempents.spawn_temp_model(
-                            shell.origin,
-                            shell.velocity,
-                            Vec3::new(0.0, shell.yaw, 0.0),
-                            2.5,
-                            ModelRef::Client(shell.model),
-                            shell.kind,
-                            env.world,
-                            &mut self.rng,
-                            env.time,
-                        );
+                        self.eject(shell, env);
                     }
                     if let Some(sound) = &fx.sound {
                         self.sounds.push(SoundCommand::Start(sound.clone()));
@@ -1617,21 +1662,37 @@ impl ClientEffects {
         }
         self.step_geiger_at(env.time, env.local_player, env.local_origin);
         self.hud.prune_corpses(env.time, self.corpse_stay);
-        let frametime = self
-            .last_update
-            .map_or(0.0, |t| (env.time - t).max(0.0) as f32);
-        self.last_update = Some(env.time);
-        self.tempents.update(
-            TempEntClock {
-                time: env.time,
-                frametime,
-                gravity,
-            },
-            env.world,
-            &mut self.rng,
-            &mut self.sounds,
-        );
         fired
+    }
+
+    /// Counts a shell made now; `false` when there are `max_shells` of the last two seconds.
+    fn count_shell(&mut self, now: f64) -> bool {
+        while self
+            .shell_times
+            .front()
+            .is_some_and(|t| !(0.0..=2.0).contains(&(now - t)))
+        {
+            self.shell_times.pop_front();
+        }
+        let room = self.shell_times.len() < self.max_shells;
+        if room {
+            self.shell_times.push_back(now);
+        }
+        room
+    }
+
+    /// `EV_EjectBrass`: the local player's shells are always made, and count like the others.
+    fn eject(&mut self, shell: &crate::events::ShellEject, env: &FxEnv) {
+        if !self.count_shell(env.time) && shell.attachment.is_none() {
+            return;
+        }
+        let origin = shell
+            .attachment
+            .zip(self.gun_attachments)
+            .and_then(|(i, at)| at.get(i).copied())
+            .unwrap_or(shell.origin);
+        self.tempents
+            .spawn_shell(shell, origin, env.world, &mut self.rng, env.time);
     }
 
     /// Public tick entry for `CHudGeiger::Think` (`cl_dll/geiger.cpp`), throttled by
@@ -2114,8 +2175,81 @@ mod tests {
         assert!(shell.has(ftent::GRAVITY));
         assert_eq!(shell.model, ModelRef::Client("models/rshell.mdl"));
         assert_eq!(fx.sounds.pending().len(), 1);
-        // The shell lives 2.5 seconds, as `EV_EjectBrass` asks.
-        assert_eq!(shell.die, 7.5);
+        // The shell lives two seconds, as `EV_EjectBrass` asks.
+        assert_eq!(shell.die, 7.0);
+        // The entities were moved before the event fired, so the next frame draws it first.
+        assert_eq!(fx.tempents.render_list().count(), 0);
+        fx.update(&FxEnv::new(5.01, &precache, &entities, &NoWorld), 800.0);
+        assert_eq!(fx.tempents.render_list().count(), 1);
+    }
+
+    fn shell(attachment: Option<usize>) -> crate::events::ShellEject {
+        crate::events::ShellEject {
+            origin: Vec3::new(1.0, 2.0, 3.0),
+            velocity: Vec3::ZERO,
+            yaw: 90.0,
+            spin: 9.0,
+            attachment,
+            model: "models/rshell.mdl",
+            kind: crate::tempents::te_bounce::SHELL,
+        }
+    }
+
+    #[test]
+    fn the_local_shell_leaves_from_the_view_model() {
+        let precache = crate::precache::PrecacheTables::default();
+        let entities = BTreeMap::new();
+        let env = FxEnv::new(5.0, &precache, &entities, &NoWorld);
+        let mut fx = ClientEffects::with_seed(1);
+        fx.eject(&shell(Some(2)), &env);
+        fx.gun_attachments = Some([Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z]);
+        fx.eject(&shell(Some(2)), &env);
+        fx.eject(&shell(None), &env);
+        let at: Vec<Vec3> = fx.tempents.active().iter().map(|t| t.origin).collect();
+        // No view model drawn yet, attachment 2, another player's.
+        let own = Vec3::new(1.0, 2.0, 3.0);
+        assert_eq!(at, [own, Vec3::Y, own]);
+        let spins: Vec<Vec3> = fx
+            .tempents
+            .active()
+            .iter()
+            .map(|t| t.angular_velocity)
+            .collect();
+        assert!(
+            spins.iter().any(|s| s.abs().max_element() > 512.0),
+            "{spins:?}"
+        );
+        assert!(
+            spins
+                .iter()
+                .all(|s| s.x.abs() <= 512.0 * 9.0 && s.y.abs() <= 256.0 * 9.0)
+        );
+    }
+
+    #[test]
+    fn max_shells_stops_only_the_other_players() {
+        let precache = crate::precache::PrecacheTables::default();
+        let entities = BTreeMap::new();
+        let mut fx = ClientEffects::with_seed(1);
+        fx.max_shells = 3;
+        let env = FxEnv::new(5.0, &precache, &entities, &NoWorld);
+        for _ in 0..5 {
+            fx.eject(&shell(None), &env);
+        }
+        assert_eq!(fx.tempents.active().len(), 3);
+        fx.eject(&shell(Some(1)), &env);
+        assert_eq!(fx.tempents.active().len(), 4);
+        // They count for two seconds.
+        fx.eject(
+            &shell(None),
+            &FxEnv::new(7.0, &precache, &entities, &NoWorld),
+        );
+        assert_eq!(fx.tempents.active().len(), 4);
+        fx.eject(
+            &shell(None),
+            &FxEnv::new(7.01, &precache, &entities, &NoWorld),
+        );
+        assert_eq!(fx.tempents.active().len(), 5);
     }
 
     fn server_info() -> SvcMessage {

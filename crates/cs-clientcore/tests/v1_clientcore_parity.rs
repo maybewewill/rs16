@@ -994,7 +994,7 @@ fn build_10210_brass_sg_smoke_25s_decals_and_shot_attenuations() {
     env.right_hand = true;
     let mut fx = ClientEffects::with_seed(5);
 
-    // 1. Build 10210 25-byte `Brass` UserMsg spawns shell with exact velocity & right-hand offset.
+    // 1. Build 10210 25-byte `Brass` UserMsg spawns a shell 9 units to the right of the yaw, pushed left.
     let brass_msg = SvcMessage::UserMsg {
         id: 133,
         name: "Brass".into(),
@@ -1014,9 +1014,9 @@ fn build_10210_brass_sg_smoke_25s_decals_and_shot_attenuations() {
     assert_eq!(fx.tempents.active().len(), 1);
     let shell = &fx.tempents.active()[0];
     assert_eq!(shell.model, ModelRef::Precached(2));
-    assert!((shell.origin - Vec3::new(100.0, 9.0, 50.0)).length() < 0.25);
-    assert!((shell.velocity - Vec3::new(25.0, 60.0, 125.0)).length() < 0.25);
-    assert!((shell.die - 12.5).abs() < 1e-4);
+    assert!((shell.origin - Vec3::new(109.0, 0.0, 50.0)).length() < 1e-2);
+    assert!((shell.velocity - Vec3::new(-95.0, 60.0, 125.0)).length() < 1e-2);
+    assert!((shell.die - 12.0).abs() < 1e-4);
 
     // 2. `SG_Smoke`: BOTH `first: true` AND `first: false` spawn puffs; cloud stays opaque past 25s!
     fx.events.queue(

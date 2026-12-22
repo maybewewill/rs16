@@ -9,12 +9,8 @@
 //! - the dispatch of `CL_ParseTempEntity`, with the wire layouts read by
 //!   `cs_proto48::tempent::TempEffect`;
 //!
-//! In Xash3D the per-frame update belongs to the game DLL, which this crate does not port.
-//! [`TempEnts::update`] is a clean-room design, not the original client's code; behaviour
-//! tuned to look like the original: gravity, a swept move against [`FxWorld`], a bounce that
-//! keeps `bounce_factor` of the speed, a settle on near-horizontal floors, a hit sound at most
-//! once per bounce, a fade-out and the sprite animation. The constants of the physics (settle
-//! speed, fade window, sound throttle) are our own.
+//! The recipes' numbers and the per-frame update follow the behaviour of build 10210: `hw.dll`
+//! `0x101b1f70`..`0x101b4660` and `HUD_TempEntUpdate` (`client.dll` `0x10048c90`).
 //!
 //! Decals, dynamic lights, beams and particle bursts are not entities of the pool: they leave as
 //! [`RenderEffect`]s for the shell. Sprites and models need a frame count and a trace against
@@ -59,6 +55,11 @@ pub mod ftent {
     pub const SPARKSHOWER: u32 = 0x0002_0000;
     pub const NOMODEL: u32 = 0x0004_0000;
     pub const CLIENTCUSTOM: u32 = 0x0008_0000;
+    /// `HUD_TempEntUpdate` treats an entry with this bit as a special one: its animation wraps
+    /// for ever and a bounce keeps its angles.
+    pub const SPECIAL: u32 = 0x0010_0000;
+    /// No collision and no gravity whatever the other bits say.
+    pub const NOPHYSICS: u32 = 0x0020_0000;
 }
 
 /// `BOUNCE_*` / `BREAK_*` (`common/const.h`): what a tempent sounds like when it hits the world.
@@ -108,8 +109,8 @@ pub mod renderfx {
     pub const NONE: u8 = 0;
     /// `kRenderFxFadeSlow`.
     pub const FADE_SLOW: u8 = 5;
-    pub const NO_DISSIPATION: u8 = 7;
-    pub const CLAMP_MIN_SCALE: u8 = 21;
+    pub const NO_DISSIPATION: u8 = 14;
+    pub const CLAMP_MIN_SCALE: u8 = 20;
 }
 
 /// The model of a temp entity.
@@ -155,6 +156,16 @@ pub trait FxWorld {
 
     /// The first thing a point travelling from `from` to `to` hits, or `None` if it is free.
     fn trace_line(&self, _from: Vec3, _to: Vec3) -> Option<FxTrace> {
+        None
+    }
+
+    /// Whether the model is a sprite: a random piece of it is a frame, not a body.
+    fn is_sprite(&self, _model: &ModelRef) -> bool {
+        false
+    }
+
+    /// Where an entity stands (`GetEntityByIndex()->origin`), for the entries attached to it.
+    fn entity_origin(&self, _entity: u16) -> Option<Vec3> {
         None
     }
 
@@ -228,8 +239,10 @@ pub struct TempEnt {
     pub born: f64,
     pub die: f64,
     pub model: ModelRef,
-    /// The last frame number (`frameMax`).
+    /// The last frame number.
     pub frame_max: u32,
+    /// The frame an animation ends or starts over at (`frameMax`): the frame count for most.
+    pub frame_end: f32,
     pub frame: f32,
     pub framerate: f32,
     pub origin: Vec3,
@@ -252,17 +265,22 @@ pub struct TempEnt {
     pub bounce_factor: f32,
     /// A `bounce::*` value: the sound it makes on a hit.
     pub hit_sound: u8,
-    /// A fade that starts late: from this client time the opacity falls by the second number
-    /// per second (the smoke grenade's clouds, `events/createsmoke.sc`).
-    pub late_fade: Option<(f64, f32)>,
     /// Removed when a new round starts (`events/decal_reset.sc`).
     pub round_scoped: bool,
     /// Bounces so far (our own bookkeeping).
     pub bounces: u32,
+    /// The last update drew it. An entry made by an event waits for the next update.
+    pub drawn: bool,
+    /// Client time a spark shower throws sparks next.
+    pub next_think: f64,
+    /// The number of the piece in its burst: a flickering piece lights up one frame in 32.
+    pub piece: u8,
+    /// Where a sine wave entry would be without the wave (`TEMPENTITY::x`, `y`).
+    pub wave_origin: glam::Vec2,
     /// Attached entity index (`FTENT_PLYRATTACHMENT`).
     pub client_entity: u16,
-    /// Vertical offset for `FTENT_PLYRATTACHMENT`.
-    pub attachment_offset_z: f32,
+    /// Offset from the entity for `FTENT_PLYRATTACHMENT`.
+    pub attachment_offset: Vec3,
     /// A ParticleMan smoke grenade puff (`CPartSmokeGrenade`): moved and faded by its own
     /// retail think instead of the generic temp entity motion.
     pub smoke: Option<SmokePuff>,
@@ -375,6 +393,7 @@ impl TempEnt {
             die: now + DEFAULT_LIFE,
             model,
             frame_max: frame_count.saturating_sub(1),
+            frame_end: frame_count as f32,
             frame: 0.0,
             framerate: 0.0,
             origin: Vec3::ZERO,
@@ -392,13 +411,16 @@ impl TempEnt {
             fade_speed: 0.5,
             bounce_factor: 1.0,
             hit_sound: bounce::NONE,
-            late_fade: None,
             round_scoped: false,
             smoke: None,
             retail_puff: None,
             bounces: 0,
+            drawn: false,
+            next_think: 0.0,
+            piece: 0,
+            wave_origin: glam::Vec2::ZERO,
             client_entity: 0,
-            attachment_offset_z: 0.0,
+            attachment_offset: Vec3::ZERO,
         }
     }
 
@@ -657,6 +679,8 @@ pub struct TempEnts {
     smoke_cfg: SmokeCloudConfig,
     /// The wobble globals of client.dll `0x10003030`.
     puff_wobble: PuffWobble,
+    /// Counts the updates, 0 to 31 (`gTempEntFrame`).
+    frame: u8,
 }
 
 impl Default for TempEnts {
@@ -681,6 +705,7 @@ impl TempEnts {
             capacity,
             smoke_cfg: SmokeCloudConfig::default(),
             puff_wobble: PuffWobble::default(),
+            frame: 0,
             effects: VecDeque::new(),
             overflows: 0,
             missing_models: 0,
@@ -692,9 +717,11 @@ impl TempEnts {
         &self.active
     }
 
-    /// The entries the shell draws: those with a model.
+    /// The entries the shell draws: those with a model that the last update showed.
     pub fn render_list(&self) -> impl Iterator<Item = &TempEnt> {
-        self.active.iter().filter(|t| t.model != ModelRef::None)
+        self.active
+            .iter()
+            .filter(|t| t.drawn && t.model != ModelRef::None)
     }
 
     /// Takes the decals, lights, beams and particle bursts asked for since the last call.
@@ -772,7 +799,8 @@ impl TempEnts {
 
     // ---- the recipes -------------------------------------------------------------------
 
-    /// `R_TempModel`: a shell or a gib with gravity, a bounce sound and a fade. `kind` is a
+    /// `R_TempModel`: a shell or a gib with gravity and a bounce sound. It keeps all its speed in
+    /// a bounce off a wall and half of it off anything while it falls. `kind` is a
     /// `te_bounce::*` value. Returns whether an entry was allocated.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_temp_model(
@@ -787,12 +815,54 @@ impl TempEnts {
         rng: &mut FxRandom,
         now: f64,
     ) -> bool {
-        let Some(t) = self.alloc(position, model, world, now) else {
-            return false;
-        };
+        self.temp_model(
+            position, velocity, angles, life, model, kind, world, rng, now,
+        )
+        .is_some()
+    }
+
+    /// `EV_EjectBrass` (`client.dll` `0x10049af0`): a shell that lives two seconds and spins as
+    /// fast as its weapon says.
+    pub fn spawn_shell(
+        &mut self,
+        shell: &crate::events::ShellEject,
+        position: Vec3,
+        world: &dyn FxWorld,
+        rng: &mut FxRandom,
+        now: f64,
+    ) {
+        let angles = Vec3::new(0.0, shell.yaw, 0.0);
+        let model = ModelRef::Client(shell.model);
+        if let Some(t) = self.temp_model(
+            position,
+            shell.velocity,
+            angles,
+            2.0,
+            model,
+            shell.kind,
+            world,
+            rng,
+            now,
+        ) {
+            t.angular_velocity *= shell.spin;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn temp_model(
+        &mut self,
+        position: Vec3,
+        velocity: Vec3,
+        angles: Vec3,
+        life: f32,
+        model: ModelRef,
+        kind: u8,
+        world: &dyn FxWorld,
+        rng: &mut FxRandom,
+        now: f64,
+    ) -> Option<&mut TempEnt> {
+        let t = self.alloc(position, model, world, now)?;
         t.flags = ftent::COLLIDEWORLD | ftent::GRAVITY;
-        // Ours: a brass shell keeps half its speed in a bounce.
-        t.bounce_factor = SHELL_BOUNCE_FACTOR;
         t.velocity = velocity;
         t.angles = angles;
         match kind {
@@ -816,11 +886,9 @@ impl TempEnts {
             }
             _ => {}
         }
-        // A studio model picks a body; the sprite branch of the original picks a frame. The
-        // model type is not known here, so the body is the one that is set (assumption).
-        t.body = rng.long(0, t.frame_max as i32) as u32;
+        random_piece(t, world, rng);
         t.die = now + f64::from(life);
-        true
+        Some(t)
     }
 
     /// Removes what a new round clears (`events/decal_reset.sc`).
@@ -856,7 +924,6 @@ impl TempEnts {
         rotation: f32,
         model_index: u16,
         sound_type: u8,
-        life: u8,
         player_id: u8,
         local_player: u16,
         right_hand: bool,
@@ -865,15 +932,22 @@ impl TempEnts {
         world: &dyn FxWorld,
         rng: &mut FxRandom,
     ) -> bool {
-        // `EjectBrassLate` sends `left = right * -9.0`; apply `+left` for a left-handed local
-        // viewmodel and `-left` (`+9.0 * right`) for right-handed / remote shooters.
-        let pos = if left == Vec3::ZERO {
-            origin
-        } else if local_player != 0 && u16::from(player_id) == local_player && !right_hand {
-            origin + left
-        } else {
-            origin - left
-        };
+        // `client.dll` `0x100530d0` works out the side from the yaw; the vector on the wire and
+        // the life are not looked at. Only the short form of the message has no side at all.
+        // The original has the rounded constant.
+        #[allow(clippy::approx_constant)]
+        let turn = f64::from(rotation) * 3.1416 / 180.0;
+        let to_left = Vec3::new(-turn.sin() as f32, turn.cos() as f32, 0.0);
+        let mut pos = origin;
+        let mut velocity = velocity;
+        if left != Vec3::ZERO {
+            if local_player != 0 && u16::from(player_id) == local_player && !right_hand {
+                pos += to_left * 9.0;
+            } else {
+                pos -= to_left * 9.0;
+                velocity += to_left * 120.0;
+            }
+        }
         let mref = if model_index != 0 && precache.models.contains_key(&model_index) {
             ModelRef::Precached(model_index)
         } else if sound_type == te_bounce::SHOTSHELL {
@@ -884,8 +958,9 @@ impl TempEnts {
         self.spawn_temp_model(
             pos,
             velocity,
-            Vec3::new(0.0, rotation, 0.0),
-            f32::from(life.max(1)) * 0.1,
+            // The original hands on the radians it just made as the yaw in degrees.
+            Vec3::new(0.0, turn as f32, 0.0),
+            2.0,
             mref,
             sound_type,
             world,
@@ -911,7 +986,6 @@ impl TempEnts {
             rotation,
             model_index,
             sound_type,
-            life,
             player_id,
             ..
         }) = cs_proto48::usermsg::decode_cs_usermsg("Brass", payload)
@@ -923,7 +997,6 @@ impl TempEnts {
                 rotation,
                 model_index,
                 sound_type,
-                life,
                 player_id,
                 0,
                 true,
@@ -975,8 +1048,7 @@ impl TempEnts {
                 rng,
                 sounds: &mut sounds,
             };
-            self.spark_shower(&mut s, position);
-            self.push_effect(RenderEffect::Particles(ParticleEffect::Sparks { position }));
+            self.spark_effect(&mut s, position);
         }
         spec
     }
@@ -1258,7 +1330,7 @@ impl TempEnts {
             spec.framerate
         };
         t.framerate = framerate;
-        t.die = now + f64::from(t.frame_max as f32 / framerate);
+        t.die = now + f64::from(t.frame_end / framerate);
         t.frame = 0.0;
         t.scale = spec.scale + rng.float(0.0, spec.scale * 0.5);
         let mut max_scale = 0.0;
@@ -1333,7 +1405,7 @@ impl TempEnts {
         t.flags |= ftent::SPRANIMATE;
         let framerate = if framerate == 0.0 { 10.0 } else { framerate };
         t.framerate = framerate;
-        t.die = now + f64::from(t.frame_max as f32 / framerate);
+        t.die = now + f64::from(t.frame_end / framerate);
         t.frame = 0.0;
         Some(self.active.len() - 1)
     }
@@ -1365,36 +1437,53 @@ impl TempEnts {
         t.render_mode = mode;
         t.render_fx = fx;
         t.scale = scale;
-        t.base_render_amt = alpha * 255.0;
-        t.render_amt = alpha * 255.0;
+        t.base_render_amt = (alpha * 255.0).trunc();
+        t.render_amt = t.base_render_amt;
         t.flags |= flags;
         t.velocity = direction;
         t.die = if life != 0.0 {
             now + f64::from(life)
         } else {
-            now + f64::from(t.frame_max as f32 * 0.1) + 1.0
+            now + f64::from(t.frame_end * 0.1) + 1.0
         };
         t.frame = 0.0;
     }
 
-    /// `R_SparkShower`.
-    fn spark_shower(&mut self, s: &mut Spawn, position: Vec3) {
-        let now = s.now;
-        let Some(t) = self.alloc(position, ModelRef::None, s.world, now) else {
+    /// `R_RicochetSprite` (`hw.dll` `0x101b3a10`): a glow turned by a multiple of 45 degrees
+    /// that is gone after an eighth of a second.
+    fn ricochet_sprite(
+        &mut self,
+        position: Vec3,
+        scale: f32,
+        world: &dyn FxWorld,
+        rng: &mut FxRandom,
+        now: f64,
+    ) {
+        let model = ModelRef::Client("sprites/richo1.spr");
+        let Some(t) = self.alloc(position, model, world, now) else {
             return;
         };
-        t.velocity = Vec3::new(
-            s.rng.float(-300.0, 300.0),
-            s.rng.float(-300.0, 300.0),
-            s.rng.float(-200.0, 200.0),
-        );
-        t.flags |= ftent::SLOWGRAVITY | ftent::COLLIDEWORLD | ftent::SPARKSHOWER;
-        t.framerate = s.rng.float(0.5, 1.5);
-        t.scale = now as f32;
-        t.die = now + 0.5;
+        t.render_mode = RenderMode::Glow;
+        t.render_fx = renderfx::NO_DISSIPATION;
+        t.render_amt = 200.0;
+        t.base_render_amt = 200.0;
+        t.scale = scale;
+        t.flags = ftent::FADEOUT;
+        t.fade_speed = 8.0;
+        t.die = now;
+        t.frame = 0.0;
+        t.angles.z = 45.0 * rng.long(0, 7) as f32;
     }
 
-    /// `R_BloodSprite`: one large high priority sprite and a spatter of drops.
+    /// `R_SparkEffect` (`TE_SPARKS`): eight streaks and a glow.
+    fn spark_effect(&mut self, s: &mut Spawn, position: Vec3) {
+        self.push_effect(RenderEffect::Particles(ParticleEffect::Sparks { position }));
+        let scale = s.rng.float(0.5, 1.0);
+        self.ricochet_sprite(position, scale, s.world, s.rng, s.now);
+    }
+
+    /// `R_BloodSprite` (`hw.dll` `0x101b13b0`): a spatter of drops and one large high priority
+    /// sprite.
     fn blood_sprite(
         &mut self,
         s: &mut Spawn,
@@ -1405,88 +1494,70 @@ impl TempEnts {
         size: f32,
     ) {
         let color = color.wrapping_add(s.rng.long(1, 3) as u8);
-        let impact_index = color;
-        let spatter_index = color.wrapping_sub(1);
+        let drop_color = color.wrapping_sub(1);
         let now = s.now;
 
-        if s.precache.models.contains_key(&sprite) {
-            let mut pos = position;
-            pos.z += s.rng.float(2.0, 4.0);
-            let scale = s.rng.float(size / 25.0, size / 35.0);
-            let angle = s.rng.long(0, 360) as f32;
-            if let Some(t) = self.alloc_high(pos, ModelRef::Precached(sprite), s.world, now) {
-                t.render_mode = RenderMode::TransTexture;
+        if s.precache.models.contains_key(&drop_sprite) {
+            let drops = (s.rng.long(1, 8) as f32 + s.rng.long(1, 8) as f32 + size) as i32;
+            for _ in 0..drops {
+                let model = ModelRef::Precached(drop_sprite);
+                let Some(t) = self.alloc(position, model, s.world, now) else {
+                    break;
+                };
+                t.render_mode = RenderMode::Normal;
                 t.render_fx = renderfx::CLAMP_MIN_SCALE;
-                t.scale = scale;
-                t.flags = ftent::SPRANIMATE;
-                t.palette_color = Some(impact_index);
-                t.render_color = goldsrc_palette_rgb(impact_index);
                 t.base_render_amt = 250.0;
                 t.render_amt = 250.0;
-                t.framerate = t.frame_max as f32 * 4.0;
-                // The original divides by the frame rate even when it is 0; a single frame
-                // sprite then has no life at all (assumption: a quarter second instead).
-                t.die = if t.framerate > 0.0 {
-                    now + f64::from(t.frame_max as f32 / t.framerate)
-                } else {
-                    now + 0.25
-                };
-                t.frame = 0.0;
-                t.bounce_factor = 0.0;
-                t.angles.z = angle;
-            }
-        } else if sprite != 0 {
-            self.missing_models = self.missing_models.saturating_add(1);
-        }
-
-        if s.precache.models.contains_key(&drop_sprite) {
-            let splatter = size as i32 + s.rng.long(1, 8) + s.rng.long(1, 8);
-            for _ in 0..splatter {
-                let velocity = Vec3::new(
+                t.palette_color = Some(drop_color);
+                t.render_color = goldsrc_palette_rgb(drop_color);
+                t.scale = s.rng.float(size / 15.0, size / 25.0);
+                t.flags = ftent::ROTATE | ftent::SLOWGRAVITY | ftent::COLLIDEWORLD;
+                t.velocity = Vec3::new(
                     s.rng.float(-96.0, 95.0),
                     s.rng.float(-96.0, 95.0),
                     s.rng.float(-32.0, 95.0),
                 );
-                // hw.dll `R_BloodSprite` (`0x101b13b0`) really calls `RandomFloat(-256, -255)`
-                // for the three avelocity components (GAP-120: not a typo of ours).
-                let avelocity = Vec3::new(
+                // Really `RandomFloat(-256, -255)`, not a typo of ours.
+                t.angular_velocity = Vec3::new(
                     s.rng.float(-256.0, -255.0),
                     s.rng.float(-256.0, -255.0),
                     s.rng.float(-256.0, -255.0),
                 );
-                let scale = s.rng.float(size / 15.0, size / 25.0);
-                let life = s.rng.float(1.0, 3.0);
-                let angle = s.rng.float(0.0, 360.0);
-                let frame_max = s
-                    .world
-                    .frame_count(&ModelRef::Precached(drop_sprite))
-                    .saturating_sub(1);
-                let frame_pick = s.rng.long(1, frame_max as i32);
-                let Some(t) = self.alloc(position, ModelRef::Precached(drop_sprite), s.world, now)
-                else {
-                    break;
-                };
-                t.render_mode = RenderMode::TransTexture;
-                t.render_fx = renderfx::CLAMP_MIN_SCALE;
-                t.scale = scale;
-                t.flags = ftent::ROTATE | ftent::SLOWGRAVITY | ftent::COLLIDEWORLD;
-                t.palette_color = Some(spatter_index);
-                t.render_color = goldsrc_palette_rgb(spatter_index);
-                t.base_render_amt = 250.0;
-                t.render_amt = 250.0;
-                t.velocity = velocity;
-                t.angular_velocity = avelocity;
-                t.die = now + f64::from(life);
-                // `COM_RandomLong( 1, frameMax )`, and the last frame past frame 8.
-                t.frame = if frame_pick > 8 {
+                t.framerate = 0.0;
+                t.die = now + f64::from(s.rng.float(1.0, 2.0));
+                // Any frame but the first; past frame 8 the last one.
+                let frame = s.rng.long(1, t.frame_max as i32);
+                t.frame = if frame > 8 {
                     t.frame_max as f32
                 } else {
-                    frame_pick as f32
+                    frame as f32
                 };
-                t.angles.z = angle;
+                t.angles.z = s.rng.long(0, 360) as f32;
                 t.bounce_factor = 0.0;
             }
         } else if drop_sprite != 0 {
+            self.missing_models = self.missing_models.saturating_add(1);
+        }
+
+        if s.precache.models.contains_key(&sprite) {
+            let model = ModelRef::Precached(sprite);
+            if let Some(t) = self.alloc_high(position, model, s.world, now) {
+                t.render_mode = RenderMode::Normal;
+                t.render_fx = renderfx::CLAMP_MIN_SCALE;
+                t.base_render_amt = 250.0;
+                t.render_amt = 250.0;
+                t.palette_color = Some(color);
+                t.render_color = goldsrc_palette_rgb(color);
+                t.scale = s.rng.float(size / 25.0, size / 35.0);
+                t.flags = ftent::SPRANIMATE;
+                // The whole animation in a quarter of a second.
+                t.framerate = t.frame_end * 4.0;
+                t.die = now + 0.25;
+                t.frame = 0.0;
+                t.angles.z = s.rng.long(0, 360) as f32;
+                t.bounce_factor = 0.0;
+            }
+        } else if sprite != 0 {
             self.missing_models = self.missing_models.saturating_add(1);
         }
     }
@@ -1520,23 +1591,12 @@ impl TempEnts {
         count = count.min(100);
         let now = s.now;
         for _ in 0..count {
-            let mut spot = None;
-            for _ in 0..32 {
-                let candidate = position
-                    + Vec3::new(
-                        s.rng.float(-0.5, 0.5) * size.x,
-                        s.rng.float(-0.5, 0.5) * size.y,
-                        s.rng.float(-0.5, 0.5) * size.z,
-                    );
-                if !s.world.point_solid(candidate) {
-                    spot = Some(candidate);
-                    break;
-                }
-            }
-            // A piece completely stuck in the wall is dropped.
-            let Some(spot) = spot else {
-                continue;
-            };
+            let spot = position
+                + Vec3::new(
+                    s.rng.float(-0.5, 0.5) * size.x,
+                    s.rng.float(-0.5, 0.5) * size.y,
+                    s.rng.float(-0.5, 0.5) * size.z,
+                );
             let rotates = s.rng.long(0, 255) < 200;
             let avelocity = Vec3::new(
                 s.rng.float(-256.0, 255.0),
@@ -1550,18 +1610,12 @@ impl TempEnts {
                 direction.z + s.rng.float(0.0, random),
             );
             let extra_life = s.rng.float(0.0, 1.0);
-            let body_max = s
-                .world
-                .frame_count(&ModelRef::Precached(model))
-                .saturating_sub(1);
-            let body = s.rng.long(0, body_max as i32) as u32;
             let Some(t) = self.alloc(spot, ModelRef::Precached(model), s.world, now) else {
                 return;
             };
             // Keeps the kind so the bounce sound is the right one.
             t.hit_sound = kind;
-            // Frame of a sprite, body of a studio model: see `spawn_temp_model`.
-            t.body = body;
+            random_piece(t, s.world, s.rng);
             t.flags |= ftent::COLLIDEWORLD | ftent::FADEOUT | ftent::SLOWGRAVITY;
             if rotates {
                 t.flags |= ftent::ROTATE;
@@ -1601,14 +1655,9 @@ impl TempEnts {
                 t.scale = scale;
                 t.velocity.z = 8.0;
                 t.origin.z += 10.0;
-                if flags & explflag::ROTATE != 0 {
-                    t.angles.z = s.rng.float(0.0, 360.0);
-                }
                 let no_additive = flags & explflag::NOADDITIVE != 0;
                 t.render_mode = if no_additive {
                     RenderMode::Normal
-                } else if flags & explflag::DRAWALPHA != 0 {
-                    RenderMode::TransAlpha
                 } else {
                     RenderMode::TransAdd
                 };
@@ -1655,6 +1704,128 @@ impl TempEnts {
                 0.3,
                 PITCH_NORM,
             )));
+        }
+    }
+
+    /// `R_FunnelSprite` (`hw.dll` `0x101b2680`): a grid of glows that fall into `position`, or
+    /// rise from it (`reverse`).
+    fn funnel_sprite(&mut self, s: &mut Spawn, position: Vec3, sprite: u16, reverse: bool) {
+        for i in -4..=4 {
+            for j in -4..=4 {
+                let height = s.rng.float(100.0, 800.0) + position.z;
+                let far = Vec3::new(
+                    position.x + (i * 64) as f32,
+                    position.y + (j * 64) as f32,
+                    height,
+                );
+                let (from, to) = if reverse {
+                    (position, far)
+                } else {
+                    (far, position)
+                };
+                let model = ModelRef::Precached(sprite);
+                let Some(t) = self.alloc(from, model, s.world, s.now) else {
+                    return;
+                };
+                t.flags = ftent::FADEOUT | ftent::ROTATE;
+                t.render_mode = RenderMode::Glow;
+                t.render_fx = renderfx::NO_DISSIPATION;
+                t.render_amt = 200.0;
+                t.base_render_amt = 200.0;
+                t.framerate = s.rng.float(0.1, 0.4);
+                t.fade_speed = 2.0;
+                let speed = (height * 0.125).max(64.0) + s.rng.float(64.0, 128.0);
+                let way = to - from;
+                t.velocity = way.normalize_or_zero() * speed;
+                t.die = s.now + f64::from(way.length() / speed) - 0.5;
+            }
+        }
+    }
+
+    /// One bubble of `R_Bubbles` / `R_BubbleTrail` (`hw.dll` `0x101b1c80`, `0x101b1a70`).
+    fn bubble(
+        &mut self,
+        s: &mut Spawn,
+        position: Vec3,
+        bottom: f32,
+        height: f32,
+        model: u16,
+        speed: f32,
+    ) {
+        let model = ModelRef::Precached(model);
+        let Some(t) = self.alloc(position, model, s.world, s.now) else {
+            return;
+        };
+        t.flags |= ftent::SINEWAVE;
+        t.wave_origin = position.truncate();
+        let angle = s.rng.long(-3, 3) as f32;
+        let rise = s.rng.long(80, 140) as f32;
+        t.velocity = Vec3::new(angle.cos() * speed, angle.sin() * speed, rise);
+        t.die = s.now + f64::from((height - (position.z - bottom)) / rise) - 0.1;
+        t.frame = s.rng.long(0, t.frame_max as i32) as f32;
+        t.render_mode = RenderMode::TransAlpha;
+        t.render_amt = 255.0;
+        t.scale = 1.0 / s.rng.float(2.0, 5.0);
+    }
+
+    /// `R_FireField` (`hw.dll` `0x101b2120`).
+    #[allow(clippy::too_many_arguments)]
+    fn fire_field(
+        &mut self,
+        s: &mut Spawn,
+        position: Vec3,
+        radius: f32,
+        model: u16,
+        count: i32,
+        flags: u8,
+        life: f32,
+    ) {
+        const ALL_FLOAT: u8 = 1;
+        const SOME_FLOAT: u8 = 2;
+        const LOOP: u8 = 4;
+        const ALPHA: u8 = 8;
+        const PLANAR: u8 = 16;
+        const ADDITIVE: u8 = 32;
+        for _ in 0..count {
+            let mut at = position;
+            at.x += s.rng.float(-radius, radius);
+            at.y += s.rng.float(-radius, radius);
+            if flags & PLANAR == 0 {
+                at.z += s.rng.float(-radius, radius);
+            }
+            let model = ModelRef::Precached(model);
+            let Some(t) = self.alloc(at, model, s.world, s.now) else {
+                return;
+            };
+            if flags & ALPHA != 0 {
+                t.render_mode = RenderMode::TransAlpha;
+                t.render_fx = renderfx::NO_DISSIPATION;
+                t.render_amt = 128.0;
+                t.base_render_amt = 128.0;
+            } else if flags & ADDITIVE != 0 {
+                t.render_mode = RenderMode::TransAdd;
+                t.render_amt = 180.0;
+            } else {
+                t.render_fx = renderfx::NO_DISSIPATION;
+                t.render_amt = 255.0;
+                t.base_render_amt = 255.0;
+            }
+            t.framerate = s.rng.float(0.75, 1.25);
+            let life = s.rng.float(-0.25, 0.5) + life;
+            t.die = s.now + f64::from(life);
+            t.frame_end = t.frame_max as f32;
+            if t.frame_max > 1 {
+                t.flags |= ftent::SPRANIMATE;
+                if flags & LOOP != 0 {
+                    t.flags |= ftent::SPRANIMATELOOP;
+                    t.framerate = 15.0;
+                } else {
+                    t.framerate = t.frame_end / life;
+                }
+            }
+            if flags & ALL_FLOAT != 0 || (flags & SOME_FLOAT != 0 && s.rng.long(0, 1) == 0) {
+                t.velocity.z = s.rng.float(10.0, 30.0);
+            }
         }
     }
 
@@ -1715,13 +1886,14 @@ impl TempEnts {
                     let t = &mut self.active[i];
                     t.render_mode = RenderMode::TransAlpha;
                     t.render_fx = renderfx::NONE;
+                    t.render_amt = 255.0;
                     t.velocity.z = 30.0;
                     t.render_color = [grey; 3];
                     t.origin.z += 20.0;
                     t.scale = f32::from(*scale) * 0.1;
                 }
             }
-            TempEffect::Sparks { position } => self.spark_shower(&mut s, *position),
+            TempEffect::Sparks { position } => self.spark_effect(&mut s, *position),
             TempEffect::Explosion2 {
                 position,
                 color,
@@ -1813,23 +1985,10 @@ impl TempEnts {
                 decal,
             } => {
                 let eff = decal_effect(precache, *position, u16::from(*decal), *entity, 0, false);
-                let is_bproof = matches!(
-                    &eff,
-                    RenderEffect::Decal {
-                        decal_name: Some(name),
-                        ..
-                    } if name.eq_ignore_ascii_case("{bproof1")
-                );
                 self.push_effect(eff);
                 self.push_effect(RenderEffect::Particles(ParticleEffect::BulletImpact {
                     position: *position,
                 }));
-                if is_bproof {
-                    self.spark_shower(&mut s, *position);
-                    self.push_effect(RenderEffect::Particles(ParticleEffect::Sparks {
-                        position: *position,
-                    }));
-                }
                 // `flags = COM_RandomLong( 0, 0x7fff ); if( flags < 0x3fff ) ...`: about half
                 // of the hits ricochet, with the sound `flags % count`.
                 let roll = s.rng.long(0, 0x7fff);
@@ -2038,27 +2197,38 @@ impl TempEnts {
                 if !s.precache.models.contains_key(sprite) {
                     self.missing_models = self.missing_models.saturating_add(1);
                 } else {
+                    // `R_Sprite_Trail` (`hw.dll` `0x101b4380`).
                     let dir = (*end - *start).normalize_or_zero();
-                    let spd = f32::from(*speed) * 10.0;
-                    let noise_f = f32::from(*noise) * 10.0;
-                    let life_s = f32::from((*life).max(1)) * 0.1;
-                    for _ in 0..(*count).min(64) {
-                        let Some(t) =
-                            self.alloc(*start, ModelRef::Precached(*sprite), s.world, now)
-                        else {
+                    let spread = f32::from(*noise) * 10.0 / 256.0;
+                    let life = f64::from(*life) * 0.1;
+                    let last = (f32::from(*count) - 1.0).max(1.0);
+                    for i in 0..*count {
+                        let at = start.lerp(*end, f32::from(i) / last);
+                        let model = ModelRef::Precached(*sprite);
+                        let Some(t) = self.alloc(at, model, s.world, now) else {
                             break;
                         };
-                        t.velocity = dir * spd
+                        t.flags |= ftent::COLLIDEWORLD
+                            | ftent::SPRCYCLE
+                            | ftent::FADEOUT
+                            | ftent::SLOWGRAVITY;
+                        t.velocity = dir * f32::from(*speed) * 10.0
                             + Vec3::new(
-                                s.rng.float(-noise_f, noise_f),
-                                s.rng.float(-noise_f, noise_f),
-                                s.rng.float(-noise_f, noise_f),
-                            );
-                        t.scale = (f32::from(*scale) * 0.1).max(0.1);
-                        t.render_mode = RenderMode::TransAdd;
-                        t.flags |= ftent::FADEOUT | ftent::SPRANIMATE | ftent::SPRANIMATELOOP;
-                        t.framerate = 10.0;
-                        t.die = now + f64::from(life_s) + f64::from(s.rng.float(0.0, 0.3));
+                                s.rng.long(-127, 128) as f32,
+                                s.rng.long(-127, 128) as f32,
+                                s.rng.long(-127, 128) as f32,
+                            ) * spread;
+                        t.render_mode = RenderMode::Glow;
+                        t.render_fx = renderfx::NO_DISSIPATION;
+                        t.render_amt = 255.0;
+                        t.base_render_amt = 255.0;
+                        t.scale = if *scale == 0 {
+                            1.0
+                        } else {
+                            f32::from(*scale) * 0.1
+                        };
+                        t.die = now + life + f64::from(s.rng.float(0.0, 4.0));
+                        t.frame = s.rng.long(0, t.frame_max as i32) as f32;
                     }
                 }
             }
@@ -2118,18 +2288,7 @@ impl TempEnts {
                 flags,
             } => {
                 if s.precache.models.contains_key(sprite) {
-                    self.temp_sprite(
-                        &mut s,
-                        *position,
-                        Vec3::ZERO,
-                        1.0,
-                        *sprite,
-                        RenderMode::TransAdd,
-                        renderfx::NONE,
-                        1.0,
-                        1.0,
-                        ftent::SPRANIMATE | ftent::FADEOUT,
-                    );
+                    self.funnel_sprite(&mut s, *position, *sprite, *flags != 0);
                 }
                 self.push_effect(RenderEffect::Particles(ParticleEffect::LargeFunnel {
                     position: *position,
@@ -2171,7 +2330,7 @@ impl TempEnts {
                         *position,
                         *velocity,
                         Vec3::new(0.0, yaw, 0.0),
-                        f32::from((*life).max(1)) * 0.1,
+                        f32::from(*life) * 0.1,
                         ModelRef::Precached(*model),
                         *sound_type,
                         s.world,
@@ -2190,25 +2349,39 @@ impl TempEnts {
                 if !s.precache.models.contains_key(model) {
                     self.missing_models = self.missing_models.saturating_add(1);
                 } else {
-                    let n = (*count).min(64);
-                    let life_s = f32::from((*life).max(1)) * 0.1;
-                    for _ in 0..n {
-                        let vel = Vec3::new(
-                            s.rng.float(-*velocity, *velocity),
-                            s.rng.float(-*velocity, *velocity),
-                            s.rng.float(0.0, (*velocity).abs()),
-                        );
-                        self.spawn_temp_model(
-                            *position,
-                            vel,
-                            Vec3::new(0.0, s.rng.float(0.0, 360.0), 0.0),
-                            life_s,
-                            ModelRef::Precached(*model),
-                            te_bounce::NULL,
-                            s.world,
-                            s.rng,
-                            now,
-                        );
+                    // `R_TempSphereModel` (`hw.dll` `0x101b4820`).
+                    for i in 0..*count {
+                        let model = ModelRef::Precached(*model);
+                        let Some(t) = self.alloc(*position, model, s.world, now) else {
+                            break;
+                        };
+                        t.body = s.rng.long(0, t.frame_max as i32) as u32;
+                        t.flags |= ftent::COLLIDEWORLD | ftent::FLICKER;
+                        t.flags |= if s.rng.long(0, 255) < 10 {
+                            ftent::SLOWGRAVITY
+                        } else {
+                            ftent::GRAVITY
+                        };
+                        if s.rng.long(0, 255) < 220 {
+                            t.flags |= ftent::ROTATE;
+                            t.angular_velocity = Vec3::new(
+                                s.rng.float(-256.0, -255.0),
+                                s.rng.float(-256.0, -255.0),
+                                s.rng.float(-256.0, -255.0),
+                            );
+                        }
+                        if s.rng.long(0, 255) < 100 {
+                            t.flags |= ftent::SMOKETRAIL;
+                        }
+                        t.piece = (i & 31) as u8;
+                        t.velocity = Vec3::new(
+                            s.rng.float(-1.0, 1.0),
+                            s.rng.float(-1.0, 1.0),
+                            s.rng.float(-1.0, 1.0),
+                        )
+                        .normalize_or_zero()
+                            * *velocity;
+                        t.die = now + f64::from(*life) * 0.1;
                     }
                 }
             }
@@ -2223,41 +2396,32 @@ impl TempEnts {
                 if !s.precache.models.contains_key(sprite) {
                     self.missing_models = self.missing_models.saturating_add(1);
                 } else {
-                    let dir = direction.normalize_or_zero();
-                    let spd = f32::from(*speed);
-                    let noise_f = f32::from(*noise);
-                    for _ in 0..(*count).min(64) {
-                        let vel = dir * spd
-                            + Vec3::new(
-                                s.rng.float(-noise_f, noise_f),
-                                s.rng.float(-noise_f, noise_f),
-                                s.rng.float(-noise_f, noise_f),
-                            );
-                        if let Some(t) =
-                            self.alloc(*position, ModelRef::Precached(*sprite), s.world, now)
-                        {
-                            t.velocity = vel;
-                            t.render_mode = RenderMode::TransAdd;
-                            t.flags |= ftent::FADEOUT | ftent::SPRANIMATE;
-                            t.framerate = 10.0;
-                            t.die = now + 0.6;
-                        }
+                    // `R_Sprite_Spray` (`hw.dll` `0x101b4160`).
+                    for _ in 0..*count {
+                        let model = ModelRef::Precached(*sprite);
+                        let Some(t) = self.alloc(*position, model, s.world, now) else {
+                            break;
+                        };
+                        t.flags |= ftent::FADEOUT | ftent::SLOWGRAVITY;
+                        t.render_mode = RenderMode::TransAlpha;
+                        t.render_fx = renderfx::NO_DISSIPATION;
+                        t.render_amt = 255.0;
+                        t.base_render_amt = 255.0;
+                        t.framerate = 0.5;
+                        t.fade_speed = 2.0;
+                        t.velocity = spray_velocity(
+                            *direction,
+                            f32::from(*speed) * 2.0,
+                            f32::from(*noise) / 100.0,
+                            s.rng,
+                        );
+                        t.die = now + 0.35;
+                        t.frame = s.rng.long(0, t.frame_max as i32) as f32;
                     }
                 }
             }
             TempEffect::ArmorRicochet { position, scale } => {
-                if let Some(t) = self.alloc(
-                    *position,
-                    ModelRef::Client("sprites/richo1.spr"),
-                    s.world,
-                    now,
-                ) {
-                    t.scale = (f32::from(*scale) * 0.1).max(0.2);
-                    t.render_mode = RenderMode::TransAdd;
-                    t.flags |= ftent::SPRANIMATE | ftent::FADEOUT;
-                    t.framerate = 20.0;
-                    t.die = now + 0.2;
-                }
+                self.ricochet_sprite(*position, f32::from(*scale) * 0.1, s.world, s.rng, now);
                 ricochet_sound(&mut s, *position);
             }
             TempEffect::PlayerDecal {
@@ -2284,19 +2448,13 @@ impl TempEnts {
                 if !s.precache.models.contains_key(model) {
                     self.missing_models = self.missing_models.saturating_add(1);
                 } else {
-                    for _ in 0..(*count).min(64) {
+                    for _ in 0..*count {
                         let pos = Vec3::new(
-                            s.rng.float(mins.x, maxs.x),
-                            s.rng.float(mins.y, maxs.y),
-                            s.rng.float(mins.z, maxs.z),
+                            s.rng.long(mins.x as i32, maxs.x as i32) as f32,
+                            s.rng.long(mins.y as i32, maxs.y as i32) as f32,
+                            s.rng.long(mins.z as i32, maxs.z as i32) as f32,
                         );
-                        if let Some(t) = self.alloc(pos, ModelRef::Precached(*model), s.world, now)
-                        {
-                            t.velocity = Vec3::new(0.0, 0.0, speed.max(20.0));
-                            t.render_mode = RenderMode::TransAdd;
-                            t.flags |= ftent::SINEWAVE | ftent::FADEOUT;
-                            t.die = now + f64::from((*height / speed.max(20.0)).clamp(0.2, 4.0));
-                        }
+                        self.bubble(&mut s, pos, mins.z, *height, *model, *speed);
                     }
                 }
             }
@@ -2311,17 +2469,9 @@ impl TempEnts {
                 if !s.precache.models.contains_key(model) {
                     self.missing_models = self.missing_models.saturating_add(1);
                 } else {
-                    let n = (*count).clamp(1, 64);
-                    for i in 0..n {
-                        let frac = i as f32 / n as f32;
-                        let pos = mins.lerp(*maxs, frac);
-                        if let Some(t) = self.alloc(pos, ModelRef::Precached(*model), s.world, now)
-                        {
-                            t.velocity = Vec3::new(0.0, 0.0, speed.max(20.0));
-                            t.render_mode = RenderMode::TransAdd;
-                            t.flags |= ftent::SINEWAVE | ftent::FADEOUT;
-                            t.die = now + f64::from((*height / speed.max(20.0)).clamp(0.2, 4.0));
-                        }
+                    for _ in 0..*count {
+                        let pos = mins.lerp(*maxs, s.rng.float(0.0, 1.0));
+                        self.bubble(&mut s, pos, mins.z, *height, *model, *speed);
                     }
                 }
             }
@@ -2337,9 +2487,10 @@ impl TempEnts {
                 } else if let Some(t) =
                     self.alloc(*position, ModelRef::Precached(*model), s.world, now)
                 {
+                    // `R_Projectile`; the owner it may pass through is not looked at.
                     t.velocity = *velocity;
-                    t.flags |= ftent::COLLIDEWORLD | ftent::COLLIDEKILL;
-                    t.die = now + f64::from((*life).max(1)) * 0.1;
+                    t.flags |= ftent::COLLIDEALL | ftent::PERSIST | ftent::COLLIDEKILL;
+                    t.die = now + f64::from(*life) * 0.1;
                 }
             }
             TempEffect::Spray {
@@ -2362,24 +2513,31 @@ impl TempEnts {
                         5 => RenderMode::TransAdd,
                         _ => RenderMode::Normal,
                     };
-                    let dir = direction.normalize_or_zero();
-                    let spd = f32::from(*speed);
-                    let noise_f = f32::from(*noise);
-                    for _ in 0..(*count).min(64) {
-                        let vel = dir * spd
-                            + Vec3::new(
-                                s.rng.float(-noise_f, noise_f),
-                                s.rng.float(-noise_f, noise_f),
-                                s.rng.float(-noise_f, noise_f),
-                            );
-                        if let Some(t) =
-                            self.alloc(*position, ModelRef::Precached(*model), s.world, now)
-                        {
-                            t.velocity = vel;
-                            t.render_mode = mode;
-                            t.flags |= ftent::GRAVITY | ftent::FADEOUT;
-                            t.die = now + 0.8;
+                    // `R_Spray` (`hw.dll` `0x101b3ce0`).
+                    for _ in 0..*count {
+                        let model = ModelRef::Precached(*model);
+                        let Some(t) = self.alloc(*position, model, s.world, now) else {
+                            break;
+                        };
+                        t.flags |= ftent::SLOWGRAVITY | ftent::COLLIDEWORLD;
+                        t.render_mode = mode;
+                        t.render_fx = renderfx::NO_DISSIPATION;
+                        t.render_amt = 255.0;
+                        t.base_render_amt = 255.0;
+                        t.framerate = 1.0;
+                        t.die = now + 0.35;
+                        if t.frame_max > 1 {
+                            t.flags |= ftent::SPRANIMATE;
+                            t.framerate = 10.0;
+                            t.die = now + f64::from(t.frame_max) * 0.1;
                         }
+                        t.frame_end = t.frame_max as f32;
+                        t.velocity = spray_velocity(
+                            *direction,
+                            f32::from(*speed),
+                            f32::from(*noise) / 100.0,
+                            s.rng,
+                        );
                     }
                 }
             }
@@ -2392,22 +2550,38 @@ impl TempEnts {
                 if !s.precache.models.contains_key(model) {
                     self.missing_models = self.missing_models.saturating_add(1);
                 } else {
-                    let v = f32::from(*variance);
-                    for _ in 0..(*count).min(32) {
-                        if let Some(t) =
-                            self.alloc(Vec3::ZERO, ModelRef::Precached(*model), s.world, now)
-                        {
+                    // `R_PlayerSprites` (`hw.dll` `0x101b3420`): the first piece flies off, the
+                    // others stay with the player.
+                    for i in 0..*count {
+                        let offset = Vec3::new(
+                            s.rng.float(-10.0, 10.0),
+                            s.rng.float(-10.0, 10.0),
+                            s.rng.float(-20.0, 36.0),
+                        );
+                        let model = ModelRef::Precached(*model);
+                        let at = s.world.entity_origin(*entity).unwrap_or(Vec3::ZERO) + offset;
+                        let Some(t) = self.alloc(at, model, s.world, now) else {
+                            break;
+                        };
+                        t.attachment_offset = offset;
+                        if i == 0 {
+                            t.velocity = offset.normalize_or_zero() * 60.0;
+                            t.velocity.z = s.rng.float(20.0, 60.0);
+                        } else {
+                            t.flags |= ftent::PLYRATTACHMENT;
                             t.client_entity = *entity;
-                            t.attachment_offset_z = 36.0;
-                            t.velocity = Vec3::new(
-                                s.rng.float(-v, v),
-                                s.rng.float(-v, v),
-                                s.rng.float(10.0, 10.0 + v),
-                            );
-                            t.render_mode = RenderMode::TransAdd;
-                            t.flags |= ftent::PLYRATTACHMENT | ftent::FADEOUT;
-                            t.die = now + 1.0;
                         }
+                        t.render_amt = 255.0;
+                        t.base_render_amt = 255.0;
+                        t.render_fx = renderfx::NO_DISSIPATION;
+                        t.framerate = s.rng.float(1.0 - f32::from(*variance) / 100.0, 1.0);
+                        t.die = now + 0.35;
+                        if t.frame_max > 1 {
+                            t.flags |= ftent::SPRANIMATE;
+                            t.framerate = 20.0;
+                            t.die = now + f64::from(t.frame_max) * 0.05;
+                        }
+                        t.frame_end = t.frame_max as f32;
                     }
                 }
             }
@@ -2429,30 +2603,21 @@ impl TempEnts {
                 radius,
                 model,
                 count,
-                flags: _,
+                flags,
                 life,
             } => {
                 if !s.precache.models.contains_key(model) {
                     self.missing_models = self.missing_models.saturating_add(1);
                 } else {
-                    let r = f32::from(*radius);
-                    let life_s = f32::from((*life).max(1)) * 0.1;
-                    for _ in 0..(*count).min(64) {
-                        let pos = *position
-                            + Vec3::new(
-                                s.rng.float(-r, r),
-                                s.rng.float(-r, r),
-                                s.rng.float(0.0, r * 0.5),
-                            );
-                        if let Some(t) = self.alloc(pos, ModelRef::Precached(*model), s.world, now)
-                        {
-                            t.velocity = Vec3::new(0.0, 0.0, s.rng.float(15.0, 45.0));
-                            t.render_mode = RenderMode::TransAdd;
-                            t.flags |= ftent::SPRANIMATE | ftent::SPRANIMATELOOP | ftent::FADEOUT;
-                            t.framerate = 12.0;
-                            t.die = now + f64::from(life_s);
-                        }
-                    }
+                    self.fire_field(
+                        &mut s,
+                        *position,
+                        f32::from(*radius),
+                        *model,
+                        i32::from(*count),
+                        *flags,
+                        f32::from(*life) * 0.1,
+                    );
                 }
             }
             TempEffect::PlayerAttachment {
@@ -2466,11 +2631,19 @@ impl TempEnts {
                 } else if let Some(t) =
                     self.alloc(Vec3::ZERO, ModelRef::Precached(*model), s.world, now)
                 {
+                    // `R_AttachTentToPlayer`.
                     t.client_entity = u16::from(*entity);
-                    t.attachment_offset_z = *offset_z;
-                    t.render_mode = RenderMode::TransAdd;
-                    t.flags |= ftent::PLYRATTACHMENT;
-                    t.die = now + f64::from((*life).max(1)) * 0.1;
+                    t.attachment_offset = Vec3::new(0.0, 0.0, *offset_z);
+                    t.render_amt = 255.0;
+                    t.base_render_amt = 255.0;
+                    t.render_fx = renderfx::NO_DISSIPATION;
+                    t.framerate = 1.0;
+                    t.flags |= ftent::PLYRATTACHMENT | ftent::PERSIST;
+                    if s.world.is_sprite(&t.model) {
+                        t.flags |= ftent::SPRANIMATE | ftent::SPRANIMATELOOP;
+                        t.framerate = 10.0;
+                    }
+                    t.die = now + f64::from(*life) * 0.1;
                 }
             }
             TempEffect::KillPlayerAttachments { entity } => {
@@ -2542,8 +2715,7 @@ impl TempEnts {
 
     // ---- the per-frame update ----------------------------------------------------------
 
-    /// One step of every live entry (clean-room design, not the original client's code;
-    /// behaviour tuned to look like the original).
+    /// `HUD_TempEntUpdate` (`client.dll` `0x10048c90`): one step of every live entry.
     pub fn update(
         &mut self,
         clock: TempEntClock,
@@ -2551,72 +2723,276 @@ impl TempEnts {
         rng: &mut FxRandom,
         sounds: &mut SoundQueue,
     ) {
-        let TempEntClock {
-            time,
-            frametime,
-            gravity,
-        } = clock;
-        let dt = if frametime.is_finite() {
-            frametime.max(0.0)
-        } else {
-            0.0
+        self.frame = (self.frame + 1) & 31;
+        if clock.frametime.is_nan() || clock.frametime <= 0.0 {
+            // The game stands still: everything is drawn where it is.
+            for t in &mut self.active {
+                t.drawn = true;
+            }
+            return;
+        }
+        let mut step = Step {
+            time: clock.time,
+            dt: clock.frametime,
+            gravity: if clock.gravity.is_finite() {
+                clock.gravity
+            } else {
+                800.0
+            },
+            frame: self.frame,
+            world,
+            rng,
+            sounds,
+            wobble: &mut self.puff_wobble,
+            emitted: Vec::new(),
+            sparks: Vec::new(),
         };
-        let gravity = if gravity.is_finite() { gravity } else { 800.0 };
-        let mut emitted: Vec<RenderEffect> = Vec::new();
         let mut second_rings: Vec<Vec3> = Vec::new();
-        let wobble = &mut self.puff_wobble;
         self.active.retain_mut(|t| {
             if t.smoke.is_some() {
-                return smoke_think(t, time, dt, world, &mut second_rings);
+                t.drawn = true;
+                return smoke_think(t, step.time, step.dt, world, &mut second_rings);
             }
-            if !t.has(ftent::PERSIST) && t.die < time {
-                return false;
-            }
-            if (t.has(ftent::SPRANIMATE) || t.has(ftent::SPRCYCLE)) && t.frame_max > 0 {
-                let rate = if t.framerate > 0.0 { t.framerate } else { 10.0 };
-                t.frame += dt * rate;
-                if t.frame >= t.frame_max as f32 {
-                    if t.has(ftent::SPRANIMATELOOP) || t.has(ftent::SPRCYCLE) {
-                        t.frame = t.frame.rem_euclid((t.frame_max + 1) as f32);
-                    } else {
-                        return false;
-                    }
-                }
-            }
-            if let Some(puff) = t.retail_puff {
-                puff_callback(t, puff, wobble, rng);
-            }
-            if t.has(ftent::ROTATE) {
-                t.angles += t.angular_velocity * dt;
-            }
-            if t.has(ftent::FLICKER) && rng.long(0, 7) == 0 {
-                emitted.push(RenderEffect::Particles(ParticleEffect::Flicker {
-                    position: t.origin,
-                }));
-            }
-            if t.has(ftent::SPARKSHOWER) && t.velocity != Vec3::ZERO && rng.long(0, 2) == 0 {
-                emitted.push(RenderEffect::Particles(ParticleEffect::Sparks {
-                    position: t.origin,
-                }));
-            }
-            let start = t.origin;
-            step_motion(t, time, dt, gravity, world, rng, sounds);
-            if t.has(ftent::SMOKETRAIL) {
-                emitted.push(RenderEffect::Particles(ParticleEffect::SmokeTrail {
-                    start,
-                    end: t.origin,
-                }));
-            }
-            step_fade(t, time, dt);
-            true
+            t.drawn = false;
+            step.entry(t)
         });
+        let Step {
+            emitted, sparks, ..
+        } = step;
         for fx in emitted {
             self.push_effect(fx);
         }
+        for position in sparks {
+            self.push_effect(RenderEffect::Particles(ParticleEffect::Sparks { position }));
+            let scale = rng.float(0.5, 1.0);
+            self.ricochet_sprite(position, scale, world, rng, clock.time);
+        }
         for origin in second_rings {
-            self.spawn_smoke_second_ring(origin, self.smoke_cfg, world, rng, time);
+            self.spawn_smoke_second_ring(origin, self.smoke_cfg, world, rng, clock.time);
         }
     }
+}
+
+/// What one update of the pool works with.
+struct Step<'a> {
+    time: f64,
+    dt: f32,
+    gravity: f32,
+    frame: u8,
+    world: &'a dyn FxWorld,
+    rng: &'a mut FxRandom,
+    sounds: &'a mut SoundQueue,
+    wobble: &'a mut PuffWobble,
+    emitted: Vec<RenderEffect>,
+    sparks: Vec<Vec3>,
+}
+
+impl Step<'_> {
+    /// Moves one entry; `false` removes it.
+    fn entry(&mut self, t: &mut TempEnt) -> bool {
+        let (time, dt) = (self.time, self.dt);
+        // A fading entry lives on after its time: it loses `fade_speed` of its opacity a second.
+        let life = (t.die - time) as f32;
+        if life < 0.0 {
+            if !t.has(ftent::FADEOUT) {
+                return false;
+            }
+            if t.render_mode == RenderMode::Normal {
+                t.render_mode = RenderMode::TransTexture;
+            }
+            t.render_amt = (t.base_render_amt * (1.0 + life * t.fade_speed)).trunc();
+            if t.render_amt <= 0.0 {
+                return false;
+            }
+        }
+        let prev = t.origin;
+        self.travel(t);
+        // An animation that ends hides the entry in the same frame.
+        if t.has(ftent::SPRANIMATE) {
+            t.frame += dt * t.framerate;
+            if t.frame >= t.frame_end {
+                t.frame -= t.frame.trunc();
+                if t.has(ftent::SPECIAL) {
+                    return true;
+                }
+                if !t.has(ftent::SPRANIMATELOOP) {
+                    t.die = time;
+                    return true;
+                }
+            }
+        } else if t.has(ftent::SPRCYCLE) {
+            t.frame += dt * 10.0;
+            if t.frame >= t.frame_end {
+                t.frame -= t.frame.trunc();
+            }
+        }
+        if t.has(ftent::ROTATE) {
+            t.angles += t.angular_velocity * dt;
+        }
+        self.collide(t, prev);
+        if t.has(ftent::FLICKER) && self.frame == t.piece {
+            self.emitted.push(RenderEffect::Light(DynamicLight {
+                key: 0,
+                entity_light: false,
+                origin: t.origin,
+                radius: 60.0,
+                color: [255, 120, 0],
+                die: time + 0.01,
+                decay: 0.0,
+            }));
+        }
+        if t.has(ftent::SMOKETRAIL) {
+            self.emitted
+                .push(RenderEffect::Particles(ParticleEffect::SmokeTrail {
+                    start: prev,
+                    end: t.origin,
+                }));
+        }
+        if !t.has(ftent::NOPHYSICS) {
+            if t.has(ftent::GRAVITY) {
+                t.velocity.z -= dt * self.gravity;
+            } else if t.has(ftent::SLOWGRAVITY) {
+                t.velocity.z -= dt * self.gravity * 0.5;
+            }
+        }
+        if let Some(puff) = t.retail_puff {
+            puff_callback(t, puff, self.wobble, self.rng);
+        }
+        if t.render_fx == renderfx::FADE_SLOW {
+            // `CL_FxBlend` takes one step of opacity in every frame it draws the entry.
+            t.render_amt = (t.render_amt - 1.0).max(0.0);
+        }
+        t.drawn = true;
+        true
+    }
+
+    /// The entry's own motion, before it looks for something to hit.
+    fn travel(&mut self, t: &mut TempEnt) {
+        let (time, dt) = (self.time, self.dt);
+        if t.has(ftent::SPARKSHOWER) {
+            // It stays where it is and throws sparks every tenth of a second.
+            if time > t.next_think {
+                self.sparks.push(t.origin);
+                t.framerate -= 0.1;
+                if t.framerate > 0.0 {
+                    t.die = time + 0.5;
+                    t.next_think = time + 0.1;
+                } else {
+                    t.die = time;
+                }
+            }
+        } else if t.has(ftent::PLYRATTACHMENT) {
+            if let Some(origin) = self.world.entity_origin(t.client_entity) {
+                t.origin = origin + t.attachment_offset;
+            }
+        } else if t.has(ftent::SINEWAVE) {
+            t.wave_origin += t.velocity.truncate() * dt;
+            let phase = f64::from(t.velocity.z);
+            // The first wave has the rate `prevstate.frame`, which nothing sets.
+            let sway = Vec3::new(
+                phase.sin() as f32 * (t.framerate * 10.0),
+                (phase + time * 5.5 + 0.7).sin() as f32 * (t.framerate * 8.0),
+                0.0,
+            );
+            t.origin = t.wave_origin.extend(t.origin.z + t.velocity.z * dt) + sway;
+        } else {
+            t.origin += t.velocity * dt;
+            if t.has(ftent::SPIRAL) {
+                // The original adds the entry's address to the phase.
+                let phase = f64::from(t.piece);
+                t.origin.x += 8.0 * (time * 20.0 + phase).sin() as f32;
+                t.origin.y += 4.0 * (time * 30.0 + phase).sin() as f32;
+            }
+        }
+    }
+
+    /// The part of the update for an entry that hits something on the way from `prev`.
+    fn collide(&mut self, t: &mut TempEnt, prev: Vec3) {
+        if !t.has(ftent::COLLIDEWORLD | ftent::COLLIDEALL) || t.has(ftent::NOPHYSICS) {
+            return;
+        }
+        let to = if t.has(ftent::SPECIAL) && !t.has(ftent::COLLIDEALL) {
+            prev + t.velocity.normalize_or_zero() * 36.0
+        } else {
+            t.origin
+        };
+        let Some(hit) = self
+            .world
+            .trace_line(prev, to)
+            .filter(|h| h.fraction != 1.0)
+        else {
+            return;
+        };
+        let normal = hit.normal;
+        if t.has(ftent::SPARKSHOWER) && !t.has(ftent::COLLIDEALL) {
+            t.velocity *= 0.6;
+            if t.velocity.length() < 10.0 {
+                t.framerate = 0.0;
+            }
+        }
+        if t.retail_puff.is_some() {
+            t.velocity = puff_hit_velocity(t.velocity, normal);
+        }
+        // The entry stops where it hit; the rest of the frame's way is lost.
+        t.origin = prev + t.velocity * (hit.fraction * self.dt);
+        t.bounces += 1;
+        let mut damp = t.bounce_factor;
+        if t.has(ftent::GRAVITY | ftent::SLOWGRAVITY) {
+            damp *= 0.5;
+            let rest = -self.dt * self.gravity * 3.0;
+            if normal.z > 0.9 && t.velocity.z <= 0.0 && t.velocity.z >= rest {
+                // It comes to rest on the floor, flat.
+                damp = 0.0;
+                t.flags &= !(ftent::ROTATE
+                    | ftent::GRAVITY
+                    | ftent::SLOWGRAVITY
+                    | ftent::SMOKETRAIL
+                    | ftent::COLLIDEWORLD);
+                t.angles.x = 0.0;
+                t.angles.z = 0.0;
+            }
+        }
+        if damp > 0.0 {
+            play_hit_sound(t, self.rng, self.sounds);
+        }
+        if t.has(ftent::COLLIDEKILL) {
+            t.flags &= !ftent::FADEOUT;
+            t.die = self.time;
+            return;
+        }
+        if damp != 0.0 {
+            t.velocity -= normal * (2.0 * t.velocity.dot(normal));
+            t.angles.y = -t.angles.y;
+        }
+        if damp != 1.0 {
+            t.velocity *= damp;
+            if !t.has(ftent::SPECIAL) {
+                t.angles *= 0.9;
+            }
+        }
+    }
+}
+
+/// The random frame (a sprite) or body (a studio model) of a piece.
+fn random_piece(t: &mut TempEnt, world: &dyn FxWorld, rng: &mut FxRandom) {
+    let piece = rng.long(0, t.frame_max as i32);
+    if world.is_sprite(&t.model) {
+        t.frame = piece as f32;
+    } else {
+        t.body = piece as u32;
+    }
+}
+
+/// The velocity of one piece of `R_Sprite_Spray` / `R_Spray`.
+fn spray_velocity(direction: Vec3, speed: f32, noise: f32, rng: &mut FxRandom) -> Vec3 {
+    let up = (noise * 1.5).min(1.0);
+    let way = direction
+        + Vec3::new(
+            rng.float(-noise, noise),
+            rng.float(-noise, noise),
+            rng.float(0.0, up),
+        );
+    way * rng.float(speed * 0.8, speed * 1.2)
 }
 
 /// The `0.6` of particleman.dll `0x10003840` (a puff that hit the world keeps this much speed).
@@ -2721,7 +3097,7 @@ fn puff_callback(t: &mut TempEnt, puff: RetailPuff, wobble: &mut PuffWobble, rng
     }
     // The y axis is rolled first, then x.
     for axis in [1usize, 0] {
-        if rng.long(0, 9) == 0 && wobble.amount[axis] > 3.0 {
+        if rng.long(0, 10) == 0 && wobble.amount[axis] > 3.0 {
             wobble.amount[axis] = 0.0;
             wobble.dir[axis] = 1 - wobble.dir[axis];
         }
@@ -2739,107 +3115,6 @@ fn puff_hit_velocity(velocity: Vec3, normal: Vec3) -> Vec3 {
     let u = velocity / speed;
     let c = u.cross(normal);
     c.cross(normal) * (speed.min(2000.0) * 1.5)
-}
-
-/// Seconds before `die` over which `FTENT_FADEOUT` ramps the opacity to 0 (ours).
-pub const FADE_WINDOW: f64 = 0.5;
-/// The share of speed a shell keeps in a bounce (ours).
-pub const SHELL_BOUNCE_FACTOR: f32 = 0.5;
-/// A floor needs at least this normal.z to hold a resting entry (ours; about 45 degrees).
-const FLOOR_NORMAL_Z: f32 = 0.7;
-/// Below this speed after a bounce on a floor, the entry settles (ours).
-const SETTLE_SPEED: f32 = 40.0;
-/// How far off the plane a bounced entry is put, so the next trace does not start inside it.
-const SURFACE_PUSH: f32 = 0.05;
-
-fn step_fade(t: &mut TempEnt, time: f64, dt: f32) {
-    if t.has(ftent::FADEOUT) {
-        let remaining = (t.die - time).max(0.0);
-        if remaining < FADE_WINDOW {
-            let base = if t.base_render_amt > 0.0 {
-                t.base_render_amt
-            } else {
-                255.0
-            };
-            let target = base * (remaining / FADE_WINDOW) as f32;
-            t.render_amt = t.render_amt.min(target).max(0.0);
-        }
-    }
-    if let Some((start, rate)) = t.late_fade
-        && time >= start
-    {
-        t.render_amt = (t.render_amt - rate * dt).max(0.0);
-    }
-}
-
-fn step_motion(
-    t: &mut TempEnt,
-    time: f64,
-    dt: f32,
-    sv_gravity: f32,
-    world: &dyn FxWorld,
-    rng: &mut FxRandom,
-    sounds: &mut SoundQueue,
-) {
-    if dt <= 0.0 {
-        return;
-    }
-    if t.has(ftent::SINEWAVE) {
-        let phase = (time - t.born) as f32 * 6.0;
-        t.origin.x += phase.sin() * 8.0 * dt;
-        t.origin.y += phase.cos() * 8.0 * dt;
-    }
-    if t.has(ftent::SPIRAL) {
-        let phase = (time - t.born) as f32 * 10.0;
-        t.origin.x += phase.cos() * 14.0 * dt;
-        t.origin.y += phase.sin() * 14.0 * dt;
-    }
-    if t.has(ftent::GRAVITY) {
-        t.velocity.z -= sv_gravity * dt;
-    } else if t.has(ftent::SLOWGRAVITY) {
-        t.velocity.z -= sv_gravity * 0.5 * dt;
-    }
-    if t.velocity == Vec3::ZERO {
-        return;
-    }
-    let target = t.origin + t.velocity * dt;
-    if !t.has(ftent::COLLIDEWORLD) {
-        t.origin = target;
-        return;
-    }
-    let Some(hit) = world.trace_line(t.origin, target) else {
-        t.origin = target;
-        return;
-    };
-    let normal = hit.normal.try_normalize().unwrap_or(Vec3::Z);
-    let fraction = hit.fraction.clamp(0.0, 1.0);
-    // `HUD_TempEntUpdate`: a piece coming to rest on a floor gets a bounce factor of 0, and
-    // the sound call of a factor of 0 is silent.
-    let falling = t.has(ftent::GRAVITY) || t.has(ftent::SLOWGRAVITY);
-    let settles =
-        falling && normal.z > 0.9 && (-3.0 * dt * sv_gravity..=0.0).contains(&t.velocity.z);
-    if t.bounce_factor > 0.0 && !settles {
-        play_hit_sound(t, rng, sounds);
-    }
-    t.origin = (t.origin + (target - t.origin) * fraction) + normal * SURFACE_PUSH;
-    if t.has(ftent::COLLIDEKILL) {
-        t.die = time;
-        return;
-    }
-    let before_hit = t.velocity;
-    let into = t.velocity.dot(normal);
-    let reflected = t.velocity - normal * (2.0 * into);
-    t.velocity = reflected * t.bounce_factor.max(0.0);
-    if t.retail_puff.is_some() {
-        t.velocity = puff_hit_velocity(before_hit, hit.normal);
-    }
-    t.angular_velocity *= t.bounce_factor.clamp(0.0, 1.0);
-    t.bounces += 1;
-    if normal.z >= FLOOR_NORMAL_Z && t.velocity.length() < SETTLE_SPEED {
-        t.velocity = Vec3::ZERO;
-        t.angular_velocity = Vec3::ZERO;
-        t.flags &= !(ftent::GRAVITY | ftent::SLOWGRAVITY | ftent::ROTATE);
-    }
 }
 
 /// The files of each hit sound type are the stock game's (assumption).
@@ -3078,14 +3353,15 @@ mod tests {
 
         let mut rng = FxRandom::new(1);
         let mut sounds = SoundQueue::default();
-        // Alive until `die`.
+        // Opaque until `die`.
         ents.update(clock(100.9), &world, &mut rng, &mut sounds);
-        assert_eq!(ents.active().len(), 1);
-        // The last half second fades the glow.
-        assert!(ents.active()[0].render_amt < 255.0);
-        assert!(ents.active()[0].render_amt > 0.0);
-        // Past `die` it is gone.
+        assert_eq!(ents.active()[0].render_amt, 255.0);
+        // Then it loses half of its opacity a second: int(255 * (1 - 0.1 * 0.5)).
         ents.update(clock(101.1), &world, &mut rng, &mut sounds);
+        assert_eq!(ents.active()[0].render_amt, 242.0);
+        ents.update(clock(102.9), &world, &mut rng, &mut sounds);
+        assert_eq!(ents.active()[0].render_amt, 12.0);
+        ents.update(clock(103.0), &world, &mut rng, &mut sounds);
         assert!(ents.active().is_empty());
     }
 
@@ -3171,7 +3447,7 @@ mod tests {
     }
 
     #[test]
-    fn persistent_entries_outlive_their_time() {
+    fn persist_does_not_keep_an_entry_past_its_time() {
         let world = NoWorld;
         let mut ents = TempEnts::default();
         let t = ents
@@ -3184,7 +3460,7 @@ mod tests {
             &mut FxRandom::default(),
             &mut SoundQueue::default(),
         );
-        assert_eq!(ents.active().len(), 1);
+        assert!(ents.active().is_empty());
     }
 
     #[test]
@@ -3259,8 +3535,8 @@ mod tests {
         assert_eq!(t.scale, 1.0);
         assert!((t.render_amt - 128.0).abs() < 1e-3);
         assert_eq!(t.frame_max, 1);
-        // `R_TempSprite` with no life: the animation, plus a second.
-        assert!((t.die - (0.1 + 1.0)).abs() < 1e-6);
+        // `R_TempSprite` with no life: a tenth of a second for each frame, plus a second.
+        assert!((t.die - (0.2 + 1.0)).abs() < 1e-6);
     }
 
     #[test]
@@ -3287,7 +3563,7 @@ mod tests {
         assert_eq!(t.origin.z, 110.0);
         assert_eq!(t.velocity.z, 8.0);
         assert_eq!(t.scale, 3.0);
-        assert!((t.die - (5.0 + 9.0 / 15.0)).abs() < 1e-6);
+        assert!((t.die - (5.0 + 10.0 / 15.0)).abs() < 1e-6);
         let effects = ents.take_effects();
         let lights = effects
             .iter()
@@ -3341,12 +3617,16 @@ mod tests {
         assert!((20..=35).contains(&t.render_color[0]));
         let mut rng = FxRandom::default();
         let mut sounds = SoundQueue::default();
-        // Four frames to play at 10 per second: 0.4 s.
-        for step in 1..=7 {
+        // Five frames at 10 per second: the last one shows until 0.5 s.
+        for step in 1..=9 {
             ents.update(clock(f64::from(step) * 0.05), &world, &mut rng, &mut sounds);
         }
-        assert_eq!(ents.active().len(), 1);
+        assert_eq!(ents.active()[0].frame, 4.5);
+        assert_eq!(ents.render_list().count(), 1);
+        // The frame it ends in hides it, the next one frees it.
         ents.update(clock(0.5), &world, &mut rng, &mut sounds);
+        assert_eq!(ents.render_list().count(), 0);
+        ents.update(clock(0.55), &world, &mut rng, &mut sounds);
         assert!(ents.active().is_empty());
     }
 
@@ -3367,9 +3647,11 @@ mod tests {
             &mut rng,
             0.0,
         ));
+        // It moves with the old speed first, so the first frame leaves it where it was made.
         ents.update(clock(1.0), &world, &mut rng, &mut sounds);
-        assert!(ents.active()[0].origin.z < 100.0);
-        assert!(ents.active()[0].origin.z > 0.0);
+        assert_eq!(ents.active()[0].origin.z, 100.0);
+        ents.update(clock(1.05), &world, &mut rng, &mut sounds);
+        assert!((ents.active()[0].origin.z - 98.0).abs() < 1e-4);
         assert!(sounds.pending().is_empty());
         ents.update(clock(2.6), &world, &mut rng, &mut sounds);
         assert!(ents.active().is_empty());
@@ -3399,7 +3681,9 @@ mod tests {
             .filter(|t| t.priority == Priority::High)
             .collect();
         assert_eq!(big.len(), 1);
-        assert_eq!(big[0].render_mode, RenderMode::TransTexture);
+        assert_eq!(big[0].render_mode, RenderMode::Normal);
+        assert_eq!(big[0].origin, Vec3::new(0.0, 0.0, 10.0));
+        assert_eq!(big[0].framerate, 24.0);
         assert_eq!(big[0].bounce_factor, 0.0);
         assert!((248..=250).contains(&big[0].palette_color.unwrap()));
         assert!((big[0].die - 0.25).abs() < 1e-6);
@@ -3413,6 +3697,9 @@ mod tests {
             .unwrap();
         assert!(d.has(ftent::ROTATE | ftent::SLOWGRAVITY | ftent::COLLIDEWORLD));
         assert!(d.frame >= 1.0 && d.frame <= 5.0);
+        assert_eq!(d.render_mode, RenderMode::Normal);
+        assert_eq!(d.palette_color, big[0].palette_color.map(|c| c - 1));
+        assert!((1.0..2.0).contains(&d.die), "{}", d.die);
     }
 
     #[test]
@@ -3448,7 +3735,7 @@ mod tests {
     }
 
     #[test]
-    fn sparks_are_a_modelless_shower() {
+    fn sparks_are_streaks_and_a_glow() {
         let mut ents = TempEnts::default();
         spawn(
             &mut ents,
@@ -3457,12 +3744,212 @@ mod tests {
             },
             2.0,
             &PrecacheTables::default(),
-            &NoWorld,
+            &Floor { frames: 1 },
         );
+        assert!(matches!(
+            ents.take_effects()[..],
+            [RenderEffect::Particles(ParticleEffect::Sparks { .. })]
+        ));
         let t = &ents.active()[0];
-        assert!(t.has(ftent::SPARKSHOWER | ftent::NOMODEL | ftent::SLOWGRAVITY));
-        assert_eq!(t.die, 2.5);
+        assert_eq!(t.model, ModelRef::Client("sprites/richo1.spr"));
+        assert_eq!((t.render_mode, t.render_fx), (RenderMode::Glow, 14));
+        assert_eq!((t.render_amt, t.fade_speed, t.die), (200.0, 8.0, 2.0));
+        assert!((0.5..1.0).contains(&t.scale));
+        assert_eq!(t.angles.z % 45.0, 0.0);
+        // int(200 * (1 - 8 * 0.0625)), and nothing after an eighth of a second.
+        let (mut rng, mut sounds) = (FxRandom::new(1), SoundQueue::default());
+        ents.update(clock(2.0625), &NoWorld, &mut rng, &mut sounds);
+        assert_eq!(ents.active()[0].render_amt, 100.0);
+        ents.update(clock(2.125), &NoWorld, &mut rng, &mut sounds);
+        assert!(ents.active().is_empty());
+    }
+
+    /// An entry of a client model with these flags that lives for 100 s.
+    fn entry(flags: u32, position: Vec3, velocity: Vec3) -> TempEnts {
+        let mut ents = TempEnts::default();
+        let t = ents
+            .alloc(position, ModelRef::Client("models/x.mdl"), &NoWorld, 0.0)
+            .unwrap();
+        t.flags = flags;
+        t.velocity = velocity;
+        t.die = 100.0;
+        ents
+    }
+
+    #[test]
+    fn a_shell_of_the_brass_message_follows_the_yaw() {
+        // The shooter looks along +y: left is -x.
+        for (player, right_hand, side, push) in [
+            (1, true, 9.0, -120.0),
+            (2, false, 9.0, -120.0),
+            (1, false, -9.0, 0.0),
+        ] {
+            let mut ents = TempEnts::default();
+            assert!(ents.spawn_brass(
+                Vec3::new(10.0, 20.0, 30.0),
+                Vec3::X,
+                Vec3::new(1.0, 2.0, 3.0),
+                90.0,
+                0,
+                te_bounce::SHELL,
+                player,
+                1,
+                right_hand,
+                5.0,
+                &PrecacheTables::default(),
+                &NoWorld,
+                &mut FxRandom::new(1),
+            ));
+            let t = &ents.active()[0];
+            let at = Vec3::new(10.0 + side, 20.0, 30.0);
+            assert!((t.origin - at).length() < 1e-4, "{:?}", t.origin);
+            // 3.1416 is not quite pi.
+            let speed = Vec3::new(1.0 + push, 2.0, 3.0);
+            assert!((t.velocity - speed).length() < 1e-3, "{:?}", t.velocity);
+            #[allow(clippy::approx_constant)]
+            let turn = 90.0 * 3.1416 / 180.0;
+            assert!((t.angles.y - turn).abs() < 1e-6);
+            assert_eq!(t.die, 7.0);
+        }
+    }
+
+    /// A shell from 20 units over the floor at 100 frames a second. The numbers are a separate
+    /// evaluation of `HUD_TempEntUpdate`'s formula in single precision.
+    #[test]
+    fn a_shell_follows_retails_bounce_path() {
+        let world = Floor { frames: 1 };
+        let mut ents = entry(
+            ftent::GRAVITY | ftent::COLLIDEWORLD | ftent::ROTATE,
+            Vec3::new(0.0, 0.0, 20.0),
+            Vec3::new(30.0, 0.0, 50.0),
+        );
+        ents.active[0].angles = Vec3::new(0.0, 90.0, 0.0);
+        ents.active[0].angular_velocity = Vec3::new(100.0, -200.0, 50.0);
+        // Frame, origin, velocity, angles.
+        type Step = (usize, [f32; 3], [f32; 3], [f32; 3]);
+        let want: [Step; 6] = [
+            (1, [0.3, 0.0, 20.5], [30.0, 0.0, 42.0], [1.0, 88.0, 0.5]),
+            (30, [9.0, 0.0, 0.2], [30.0, 0.0, -190.0], [30.0, 30.0, 15.0]),
+            (
+                31,
+                [9.031_582, 0.0, 0.0],
+                [15.0, 0.0, 87.0],
+                [27.9, -25.2, 13.95],
+            ),
+            (
+                40,
+                [10.381_578, 0.0, 4.95],
+                [15.0, 0.0, 15.0],
+                [36.9, -43.2, 18.45],
+            ),
+            (
+                60,
+                [12.892_808, 0.0, 0.99],
+                [7.5, 0.0, -11.5],
+                [51.81, 52.08, 25.905],
+            ),
+            (
+                120,
+                [13.365_812, 0.0, 0.0],
+                [0.0; 3],
+                [0.0, -43.084_79, 0.0],
+            ),
+        ];
+        let (mut rng, mut sounds) = (FxRandom::new(1), SoundQueue::default());
+        let mut next = want.iter();
+        let mut w = next.next();
+        for i in 1..=120 {
+            let step = TempEntClock {
+                time: i as f64 * 0.01,
+                frametime: 0.01,
+                gravity: 800.0,
+            };
+            ents.update(step, &world, &mut rng, &mut sounds);
+            if let Some((n, origin, velocity, angles)) = w
+                && *n == i
+            {
+                let t = &ents.active()[0];
+                for (got, want) in [
+                    (t.origin, origin),
+                    (t.velocity, velocity),
+                    (t.angles, angles),
+                ] {
+                    let off = (got - Vec3::from(*want)).abs().max_element();
+                    assert!(off < 1e-4, "frame {i}: {got} for {want:?}");
+                }
+                w = next.next();
+            }
+        }
+        assert!(w.is_none());
+        // At rest it neither falls nor turns.
+        assert!(!ents.active()[0].has(ftent::GRAVITY | ftent::ROTATE | ftent::COLLIDEWORLD));
+    }
+
+    #[test]
+    fn an_entry_waits_for_an_update_to_be_drawn() {
+        let mut ents = entry(ftent::GRAVITY, Vec3::ZERO, Vec3::ZERO);
         assert_eq!(ents.render_list().count(), 0);
+        ents.update(
+            clock(0.05),
+            &NoWorld,
+            &mut FxRandom::new(1),
+            &mut SoundQueue::default(),
+        );
+        assert_eq!(ents.render_list().count(), 1);
+    }
+
+    #[test]
+    fn a_spark_shower_throws_sparks_each_tenth_of_a_second() {
+        let mut ents = entry(ftent::SPARKSHOWER, Vec3::ZERO, Vec3::new(300.0, 0.0, 0.0));
+        ents.active[0].model = ModelRef::None;
+        ents.active[0].framerate = 0.25;
+        ents.active[0].die = 0.5;
+        let (mut rng, mut sounds) = (FxRandom::new(1), SoundQueue::default());
+        let mut thrown = Vec::new();
+        for i in 1..=100 {
+            let step = TempEntClock {
+                time: f64::from(i) * 0.01,
+                frametime: 0.01,
+                gravity: 800.0,
+            };
+            ents.update(step, &NoWorld, &mut rng, &mut sounds);
+            for fx in ents.take_effects() {
+                let RenderEffect::Particles(ParticleEffect::Sparks { position }) = fx else {
+                    panic!("{fx:?}");
+                };
+                assert_eq!(position, Vec3::ZERO, "the shower itself does not move");
+                thrown.push(i);
+            }
+        }
+        // 0.25, 0.15, 0.05 and then the rate is used up.
+        assert_eq!(thrown.len(), 3, "{thrown:?}");
+        assert!(
+            thrown
+                .windows(2)
+                .all(|w| (10..=11).contains(&(w[1] - w[0])))
+        );
+        assert!(ents.active().is_empty());
+    }
+
+    #[test]
+    fn a_flickering_piece_lights_one_frame_in_32() {
+        let mut ents = entry(ftent::FLICKER, Vec3::ZERO, Vec3::ZERO);
+        ents.active[0].piece = 5;
+        let (mut rng, mut sounds) = (FxRandom::new(1), SoundQueue::default());
+        let mut lit = Vec::new();
+        for i in 1..=64 {
+            let now = f64::from(i) * 0.01;
+            ents.update(clock(now), &NoWorld, &mut rng, &mut sounds);
+            for fx in ents.take_effects() {
+                let RenderEffect::Light(l) = fx else {
+                    panic!("{fx:?}");
+                };
+                assert_eq!((l.radius, l.color, l.decay), (60.0, [255, 120, 0], 0.0));
+                assert!((l.die - now - 0.01).abs() < 1e-9);
+                lit.push(i);
+            }
+        }
+        assert_eq!(lit, [5, 37]);
     }
 
     #[test]
@@ -4217,21 +4704,29 @@ mod tests {
     }
 
     #[test]
-    fn fade_reaches_zero_at_die() {
+    fn a_fade_starts_at_die() {
         let world = NoWorld;
         let mut ents = TempEnts::default();
         let t = ents.alloc(Vec3::ZERO, ModelRef::None, &world, 0.0).unwrap();
         t.flags |= ftent::FADEOUT;
         t.die = 2.0;
+        t.base_render_amt = 255.0;
         let mut rng = FxRandom::new(1);
         let mut sounds = SoundQueue::default();
-        ents.update(clock(1.0), &world, &mut rng, &mut sounds);
-        assert_eq!(ents.active()[0].render_amt, 255.0);
-        ents.update(clock(1.75), &world, &mut rng, &mut sounds);
-        let mid = ents.active()[0].render_amt;
-        assert!(mid > 0.0 && mid < 255.0);
-        ents.update(clock(2.0), &world, &mut rng, &mut sounds);
-        assert_eq!(ents.active()[0].render_amt, 0.0);
+        // An opaque entry becomes a translucent one when the fade starts.
+        for (time, amt, mode) in [
+            (1.0, 255.0, RenderMode::Normal),
+            (2.0, 255.0, RenderMode::Normal),
+            (2.5, 191.0, RenderMode::TransTexture),
+            (3.0, 127.0, RenderMode::TransTexture),
+            (3.75, 31.0, RenderMode::TransTexture),
+        ] {
+            ents.update(clock(time), &world, &mut rng, &mut sounds);
+            let t = &ents.active()[0];
+            assert_eq!((t.render_amt, t.render_mode), (amt, mode), "at {time}");
+        }
+        ents.update(clock(4.0), &world, &mut rng, &mut sounds);
+        assert!(ents.active().is_empty());
     }
 
     #[test]

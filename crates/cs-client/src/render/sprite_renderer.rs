@@ -6,7 +6,8 @@
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
-use cs_assets::spr::{GoldSrcSprite, SpriteType};
+use cs_assets::gamma::{GammaTables, GoldSrcGammaConfig};
+use cs_assets::spr::{GoldSrcSprite, SpriteTexFormat, SpriteType};
 use cs_vfs::Vfs;
 use glam::Mat4;
 use tracing::warn;
@@ -98,6 +99,21 @@ pub(crate) fn explicit_quad_vertices(corners: [glam::Vec3; 4]) -> [(glam::Vec3, 
     ]
 }
 
+/// The texels retail uploads for a frame (`GL_Upload8`, `hw.dll` `0x1023cfa0`): the palette goes
+/// through the texture gamma table, and an additive frame is opaque. The brightness that
+/// `cs_assets` keeps in the alpha of additive frames is for the 2D interface; blended here it
+/// would dim every texel by itself.
+fn sprite_texels(format: SpriteTexFormat, rgba: &[u8], gamma: &GammaTables) -> Vec<u8> {
+    let mut out = rgba.to_vec();
+    gamma.apply_texgamma_rgba(&mut out);
+    if format == SpriteTexFormat::Additive {
+        for px in out.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+    }
+    out
+}
+
 struct GpuFrame {
     left: f32,
     right: f32,
@@ -183,6 +199,8 @@ pub struct SpriteRenderer {
     sprites: Vec<Option<GpuSprite>>,
     exact_path_to_id: HashMap<String, u32>,
     lower_path_to_id: HashMap<String, u32>,
+    /// The tables the loaded sprites were uploaded with.
+    gamma: GammaTables,
     scratch_verts: Vec<SpriteVertex>,
     prepared_batches: Vec<PreparedSpriteBatch>,
     frame_upload_bytes: u64,
@@ -377,6 +395,7 @@ impl SpriteRenderer {
             sprites: Vec::new(),
             exact_path_to_id: HashMap::new(),
             lower_path_to_id: HashMap::new(),
+            gamma: GammaTables::build(GoldSrcGammaConfig::default()),
             scratch_verts: Vec::new(),
             prepared_batches: Vec::new(),
             frame_upload_bytes: 0,
@@ -433,6 +452,28 @@ impl SpriteRenderer {
         self.exact_path_to_id.clear();
         self.lower_path_to_id.clear();
         self.prepared_batches.clear();
+    }
+
+    /// Uploads the loaded sprites again when `gamma` or `texgamma` changed, as the studio models
+    /// do. (Retail keeps the textures it has until they are loaded again.)
+    pub fn sync_gamma(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        vfs: &Vfs,
+        cfg: GoldSrcGammaConfig,
+    ) {
+        let cfg = cfg.validated();
+        let have = self.gamma.config;
+        if (have.gamma, have.texgamma) == (cfg.gamma, cfg.texgamma) {
+            return;
+        }
+        self.gamma = GammaTables::build(cfg);
+        let paths: Vec<String> = self.lower_path_to_id.keys().cloned().collect();
+        self.clear_cache();
+        for path in &paths {
+            self.ensure_loaded(device, queue, vfs, path);
+        }
     }
 
     /// Number of sprites currently uploaded in GPU cache.
@@ -494,7 +535,7 @@ impl SpriteRenderer {
                             &lower,
                             f.width.max(1),
                             f.height.max(1),
-                            &f.rgba,
+                            &sprite_texels(spr.tex_format, &f.rgba, &self.gamma),
                         );
                         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                             label: Some(&lower),
@@ -599,6 +640,16 @@ impl SpriteRenderer {
         view: &ViewBasis,
         params: &SpritePassParams,
     ) -> PreparedSprites {
+        self.sync_gamma(
+            device,
+            queue,
+            vfs,
+            GoldSrcGammaConfig {
+                gamma: params.gamma,
+                texgamma: params.texgamma,
+                ..GoldSrcGammaConfig::default()
+            },
+        );
         self.scratch_verts.clear();
         self.prepared_batches.clear();
         let mut sprite_count = 0usize;
@@ -965,6 +1016,31 @@ mod gap_143_tests {
         assert_eq!(sprite_fog_uniform(Some(([0.6, 0.6, 0.6], 0.004))), [0.0; 4]);
     }
 
+    /// `trunc(pow(i / 255, texgamma / gamma) * 255)`, evaluated outside this code base.
+    #[test]
+    fn sprite_texels_go_through_the_texture_gamma_table_and_additive_ones_are_opaque() {
+        let rgba = [0, 16, 40, 40, 64, 128, 200, 200, 255, 0, 0, 255];
+        let at = |gamma: f32| {
+            GammaTables::build(GoldSrcGammaConfig {
+                gamma,
+                ..GoldSrcGammaConfig::default()
+            })
+        };
+        assert_eq!(
+            sprite_texels(SpriteTexFormat::Additive, &rgba, &at(2.5)),
+            [0, 27, 57, 255, 84, 146, 209, 255, 255, 0, 0, 255]
+        );
+        assert_eq!(
+            sprite_texels(SpriteTexFormat::Additive, &rgba, &at(2.2)),
+            [0, 20, 47, 255, 72, 136, 204, 255, 255, 0, 0, 255]
+        );
+        // The palette index stays the alpha of an index-alpha frame.
+        assert_eq!(
+            sprite_texels(SpriteTexFormat::IndexAlpha, &rgba, &at(2.5)),
+            [0, 27, 57, 40, 84, 146, 209, 200, 255, 0, 0, 255]
+        );
+    }
+
     /// A synthetic `.spr`: single frame (index 0), a 3-image group with intervals 0.1 / 0.3 / 0.6
     /// (indices 1..=3), then a single frame (index 4). Three top-level frames in total.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1079,6 +1155,15 @@ mod gap_143_tests {
         assert_eq!(shown(1.0, 0.2), 2);
         assert_eq!(shown(1.0, 0.45), 3);
         assert_eq!(shown(1.0, 0.65), 1, "the group wraps at its full interval");
+        // `prepare` took over the pass's gamma; another one uploads the loaded sprites again.
+        assert_eq!(renderer.gamma.config.gamma, 2.5);
+        let cfg = GoldSrcGammaConfig {
+            gamma: 1.9,
+            ..GoldSrcGammaConfig::default()
+        };
+        renderer.sync_gamma(&device, &queue, &vfs, cfg);
+        assert_eq!(renderer.gamma.config.gamma, 1.9);
+        assert_eq!(renderer.cached_sprite_count(), 1);
     }
 
     #[test]

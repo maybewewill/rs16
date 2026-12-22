@@ -15,9 +15,9 @@
 //!
 //! Handlers: the 30 weapon events of cs16-client `cl_dll/events/event_*.cpp` (GPL-2.0-or-later,
 //! read 2026-11-23), whose per-weapon constants - the sounds, the animation numbers, the shell
-//! offsets, the bullet type and the penetration - are the table [`WEAPONS`]. The helpers those
-//! files call live in Valve-licensed files that may not be ported, so the shell's placement and
-//! ejection and the gun position are our own clean-room design (`gun_position`, `eject_shell`). The impacts of the bullets (decals, smoke,
+//! offsets, the bullet type and the penetration - are the table [`WEAPONS`]. How a shell leaves
+//! (`eject_shell`) follows the behaviour of build 10210's `client.dll`; the gun position
+//! (`gun_position`) is our own design. The impacts of the bullets (decals, smoke,
 //! penetration) need a trace against the map and the players, which is the shell's: [`BulletFire`] carries the call's arguments.
 
 use std::collections::BTreeMap;
@@ -550,8 +550,13 @@ pub struct BulletFire {
 pub struct ShellEject {
     pub origin: Vec3,
     pub velocity: Vec3,
-    /// The yaw the shell model starts with.
+    /// The yaw the shell model starts with: the event's.
     pub yaw: f32,
+    /// What its random spin is multiplied with.
+    pub spin: f32,
+    /// The local player's shell leaves from this attachment (`1..=3`) of the view model as it
+    /// was last drawn, in place of `origin`.
+    pub attachment: Option<usize>,
     pub model: &'static str,
     /// A `te_bounce::*` value.
     pub kind: u8,
@@ -621,6 +626,12 @@ struct Shell {
     /// (forward, up, right) offsets for the local player, left- and right-handed.
     left: [f32; 3],
     right: [f32; 3],
+    /// Pushed to the side of the offset, not away from it (`bReverse`).
+    reverse: bool,
+    /// `[speed factor, added upward speed, spin factor]`; the first two for the local player only.
+    fly: [f32; 3],
+    /// The attachment of the view model it leaves from.
+    attachment: usize,
 }
 
 const RSHELL: &str = "models/rshell.mdl";
@@ -667,12 +678,28 @@ impl Aim {
     }
 }
 
-const fn shell(model: &'static str, left: [f32; 3], right: [f32; 3]) -> Option<Shell> {
-    Some(Shell { model, left, right })
+const fn shell(model: &'static str, left: [f32; 3], right: [f32; 3], fly: [f32; 3]) -> Shell {
+    Shell {
+        model,
+        left,
+        right,
+        reverse: false,
+        fly,
+        attachment: 1,
+    }
 }
 
-const fn std_shell(model: &'static str, forward: f32, up: f32, right: f32) -> Option<Shell> {
-    shell(model, [forward, up, -right], [forward, up, right])
+const fn std_shell(model: &'static str, offsets: [f32; 3], fly: [f32; 3]) -> Option<Shell> {
+    let [forward, up, right] = offsets;
+    Some(shell(model, [forward, up, -right], offsets, fly))
+}
+
+const fn reverse_shell(model: &'static str, offsets: [f32; 3], fly: [f32; 3]) -> Option<Shell> {
+    let [forward, up, right] = offsets;
+    Some(Shell {
+        reverse: true,
+        ..shell(model, [forward, up, -right], offsets, fly)
+    })
 }
 
 macro_rules! weapon {
@@ -700,7 +727,7 @@ static WEAPONS: &[Weapon] = &[
         "ak47",
         &["weapons/ak47-1.wav"],
         Anim::Random(3, 5),
-        std_shell(RSHELL, 20.0, -8.0, 10.0),
+        std_shell(RSHELL, [20.0, -8.0, 10.0], [1.0, -75.0, 9.0]),
         BulletType::Mm762,
         2
     ),
@@ -708,7 +735,7 @@ static WEAPONS: &[Weapon] = &[
         "aug",
         &["weapons/aug-1.wav"],
         Anim::Random(3, 5),
-        std_shell(RSHELL, 17.0, -8.0, 14.0),
+        reverse_shell(RSHELL, [17.0, -8.0, 14.0], [1.25, -122.0, 8.0]),
         BulletType::Mm556,
         2
     ),
@@ -727,7 +754,7 @@ static WEAPONS: &[Weapon] = &[
             shoot: (1, 2),
             empty: 3
         },
-        std_shell(PSHELL, 35.0, -11.0, 16.0),
+        std_shell(PSHELL, [35.0, -11.0, 16.0], [0.75, 25.0, 5.0]),
         BulletType::Ae50,
         2
     ),
@@ -737,7 +764,15 @@ static WEAPONS: &[Weapon] = &[
         anim: Anim::Elite,
         // Retail `client.dll:0x100054f8` (`EV_FireEliteLeft`): eject left (`-16.0`),
         // `0x100056a0`/`0x10005813`: penetration power `60` (`0x3c`) and distance `1000.0` (`Ae50`).
-        shell: shell(PSHELL, [35.0, -11.0, -16.0], [35.0, -11.0, -16.0]),
+        shell: Some(Shell {
+            attachment: 2,
+            ..shell(
+                PSHELL,
+                [35.0, -11.0, -16.0],
+                [35.0, -11.0, -16.0],
+                [0.75, 25.0, 5.0],
+            )
+        }),
         spread: Spread::Elite,
         aim: Aim::Keep,
         ..weapon!("elite_left", &[], Anim::Elite, None, BulletType::Ae50, 2)
@@ -748,7 +783,15 @@ static WEAPONS: &[Weapon] = &[
         anim: Anim::Elite,
         // Retail `client.dll:0x10005d68` (`EV_FireEliteRight`): eject right (`+16.0`),
         // penetration power `60` (`0x3c`) and distance `1000.0` (`Ae50`).
-        shell: shell(PSHELL, [35.0, -11.0, 16.0], [35.0, -11.0, 16.0]),
+        shell: Some(Shell {
+            attachment: 3,
+            ..shell(
+                PSHELL,
+                [35.0, -11.0, 16.0],
+                [35.0, -11.0, 16.0],
+                [0.75, 25.0, 5.0],
+            )
+        }),
         spread: Spread::Elite,
         aim: Aim::Keep,
         ..weapon!("elite_right", &[], Anim::Elite, None, BulletType::Ae50, 2)
@@ -759,7 +802,7 @@ static WEAPONS: &[Weapon] = &[
             "famas",
             &["weapons/famas-1.wav", "weapons/famas-2.wav"],
             Anim::Random(3, 5),
-            std_shell(RSHELL, 17.0, -8.0, 14.0),
+            reverse_shell(RSHELL, [17.0, -8.0, 14.0], [1.25, -122.0, 8.0]),
             BulletType::Mm556,
             2
         )
@@ -771,7 +814,7 @@ static WEAPONS: &[Weapon] = &[
             shoot: (1, 2),
             empty: 3
         },
-        std_shell(PSHELL, 36.0, -14.0, 14.0),
+        std_shell(PSHELL, [36.0, -14.0, 14.0], [0.75, 35.0, 4.0]),
         BulletType::Mm57,
         2
     ),
@@ -779,7 +822,12 @@ static WEAPONS: &[Weapon] = &[
         "g3sg1",
         &["weapons/g3sg1-1.wav"],
         Anim::Random(1, 2),
-        shell(RSHELL, [20.0, -8.0, -10.0], [17.0, -8.0, 10.0]),
+        Some(shell(
+            RSHELL,
+            [20.0, -8.0, -10.0],
+            [17.0, -8.0, 10.0],
+            [1.5, -50.0, 17.0]
+        )),
         BulletType::Mm762,
         2
     ),
@@ -789,7 +837,7 @@ static WEAPONS: &[Weapon] = &[
             "galil",
             &["weapons/galil-1.wav", "weapons/galil-2.wav"],
             Anim::Random(3, 5),
-            std_shell(RSHELL, 20.0, -8.0, 10.0),
+            std_shell(RSHELL, [20.0, -8.0, 10.0], [1.0, -75.0, 9.0]),
             // client.dll `0x10007c20`: `EV_FireGalil` passes penetration power 78 (the 7.62 row).
             BulletType::Mm762,
             2
@@ -803,7 +851,7 @@ static WEAPONS: &[Weapon] = &[
             // for every shot; `glock18-1.wav` appears only in the precache routine.
             &["weapons/glock18-2.wav"],
             Anim::Glock,
-            std_shell(PSHELL, 36.0, -14.0, 14.0),
+            std_shell(PSHELL, [36.0, -14.0, 14.0], [0.65, 25.0, 4.0]),
             BulletType::Nine,
             2
         )
@@ -816,7 +864,7 @@ static WEAPONS: &[Weapon] = &[
         "m249",
         &["weapons/m249-1.wav"],
         Anim::Random(1, 2),
-        std_shell(RSHELL, 20.0, -10.0, 13.0),
+        reverse_shell(RSHELL, [20.0, -10.0, 13.0], [1.2, -75.0, 10.0]),
         BulletType::Mm556,
         2
     ),
@@ -843,7 +891,7 @@ static WEAPONS: &[Weapon] = &[
                 "weapons/m4a1_unsil-2.wav"
             ],
             Anim::M4a1,
-            std_shell(RSHELL, 20.0, -8.0, 10.0),
+            std_shell(RSHELL, [20.0, -8.0, 10.0], [1.0, -45.0, 10.0]),
             BulletType::Mm556,
             2
         )
@@ -852,7 +900,7 @@ static WEAPONS: &[Weapon] = &[
         "mac10",
         &["weapons/mac10-1.wav"],
         Anim::Random(3, 5),
-        std_shell(PSHELL, 32.0, -9.0, 11.0),
+        std_shell(PSHELL, [32.0, -9.0, 11.0], [0.75, -65.0, 7.0]),
         // client.dll `0x1000ca90`: `EV_FireMAC10` passes penetration power 42 (the 9mm row).
         BulletType::Nine,
         2
@@ -861,7 +909,7 @@ static WEAPONS: &[Weapon] = &[
         "mp5n",
         &["weapons/mp5-1.wav"],
         Anim::Random(3, 5),
-        std_shell(PSHELL, 34.0, -10.0, 11.0),
+        std_shell(PSHELL, [34.0, -10.0, 11.0], [1.0, -50.0, 13.0]),
         BulletType::Nine,
         2
     ),
@@ -869,7 +917,7 @@ static WEAPONS: &[Weapon] = &[
         "p228",
         &["weapons/p228-1.wav"],
         Anim::P228,
-        std_shell(PSHELL, 36.0, -14.0, 14.0),
+        std_shell(PSHELL, [36.0, -14.0, 14.0], [0.75, 35.0, 4.0]),
         BulletType::Sig357,
         2
     ),
@@ -877,7 +925,7 @@ static WEAPONS: &[Weapon] = &[
         "p90",
         &["weapons/p90-1.wav"],
         Anim::Random(3, 5),
-        std_shell(RSHELL, 35.0, -16.0, 22.0),
+        reverse_shell(RSHELL, [35.0, -16.0, 22.0], [1.25, -50.0, 10.0]),
         BulletType::Mm57,
         2
     ),
@@ -896,7 +944,12 @@ static WEAPONS: &[Weapon] = &[
         "sg550",
         &["weapons/sg550-1.wav"],
         Anim::Random(1, 2),
-        shell(RSHELL, [20.0, -8.0, -10.0], [17.0, -8.0, 10.0]),
+        Some(shell(
+            RSHELL,
+            [20.0, -8.0, -10.0],
+            [17.0, -8.0, 10.0],
+            [1.5, -50.0, 17.0]
+        )),
         BulletType::Mm556,
         2
     ),
@@ -904,7 +957,7 @@ static WEAPONS: &[Weapon] = &[
         "sg552",
         &["weapons/sg552-1.wav"],
         Anim::Random(3, 5),
-        std_shell(RSHELL, 20.0, -8.0, 10.0),
+        std_shell(RSHELL, [20.0, -8.0, 10.0], [1.65, -120.0, 15.0]),
         BulletType::Mm556,
         2
     ),
@@ -913,7 +966,7 @@ static WEAPONS: &[Weapon] = &[
         // Retail `client.dll:0x10010634` (`EV_FireTMP`): unconditionally plays `tmp-1.wav`.
         &["weapons/tmp-1.wav"],
         Anim::Random(3, 5),
-        std_shell(PSHELL, 32.0, -6.0, 11.0),
+        std_shell(PSHELL, [32.0, -6.0, 11.0], [1.2, -50.0, 8.0]),
         BulletType::Nine,
         2
     ),
@@ -921,7 +974,7 @@ static WEAPONS: &[Weapon] = &[
         "ump45",
         &["weapons/ump45-1.wav"],
         Anim::Random(3, 5),
-        std_shell(PSHELL, 34.0, -10.0, 11.0),
+        std_shell(PSHELL, [34.0, -10.0, 11.0], [1.0, -50.0, 13.0]),
         BulletType::Acp45,
         2
     ),
@@ -933,7 +986,7 @@ static WEAPONS: &[Weapon] = &[
             "usp",
             &["weapons/usp1.wav", "weapons/usp_unsil-1.wav"],
             Anim::Usp,
-            std_shell(PSHELL, 36.0, -14.0, 14.0),
+            std_shell(PSHELL, [36.0, -14.0, 14.0], [0.5, 45.0, 5.0]),
             BulletType::Acp45,
             2
         )
@@ -946,7 +999,7 @@ static WEAPONS: &[Weapon] = &[
             "xm1014",
             &["weapons/xm1014-1.wav"],
             Anim::Random(1, 2),
-            std_shell(SHOTGUN_SHELL, 22.0, -9.0, 11.0),
+            std_shell(SHOTGUN_SHELL, [22.0, -9.0, 11.0], [1.25, -50.0, 3.0]),
             BulletType::Buckshot,
             1
         )
@@ -1134,36 +1187,53 @@ pub fn gun_position(origin: Vec3, local: bool, ducking: bool, env: &FxEnv) -> Ve
     }
 }
 
-/// The ejection of a shell, clean-room: it starts at `eye` moved by the weapon's
-/// `[forward, up, right]` offsets (from the GPL-2+ event files) and leaves with the player's
-/// velocity plus a push of our own choosing, to the side of the offset (right for a right-hand
-/// gun), upwards and a little along the aim: side 50..100, up 100..150, forward -20..20 units
-/// per second.
+/// `EV_GetDefaultShellInfo` (`client.dll` `0x10049bf0`) and what each handler does with its
+/// answer. The shell takes half of the player's speed and is pushed 75 to 175 units a second up,
+/// 25 to 150 along the aim and 50 to 90 to the side: to the left for an offset to the right,
+/// unless the weapon turns that around.
+#[allow(clippy::too_many_arguments)]
 fn eject_shell(
     shell: &Shell,
-    offsets: [f32; 3],
-    eye: Vec3,
+    origin: Vec3,
+    yaw: f32,
+    view_height: Vec3,
     (forward, right, up): (Vec3, Vec3, Vec3),
     env: &FxEnv,
     local: bool,
     rng: &mut FxRandom,
 ) -> ShellEject {
-    let [f, u, r] = offsets;
-    let side = if r < 0.0 { -1.0 } else { 1.0 };
-    let origin = eye + forward * f + up * u + right * r;
+    // Another player's shell always leaves from the fixed third-person offsets of every
+    // handler's non-local branch, with none of the weapon's own numbers.
+    let [f, u, r] = if !local {
+        NON_LOCAL_SHELL_OFFSETS
+    } else if env.right_hand {
+        shell.right
+    } else {
+        shell.left
+    };
+    let mut side = rng.float(50.0, 90.0) * if r > 0.0 { -1.0 } else { 1.0 };
+    let upward = rng.float(75.0, 175.0);
+    let onward = rng.float(25.0, 150.0);
+    if local && shell.reverse {
+        side = -side;
+    }
     let base = if local {
-        env.local_velocity
+        env.local_velocity * 0.5
     } else {
         Vec3::ZERO
     };
-    let velocity = base
-        + right * (side * rng.float(50.0, 100.0))
-        + up * rng.float(100.0, 150.0)
-        + forward * rng.float(-20.0, 20.0);
+    let mut velocity = base + right * side + up * upward + forward * onward;
+    let [speed, lift, spin] = shell.fly;
+    if local {
+        velocity *= speed;
+        velocity.z += lift;
+    }
     ShellEject {
-        origin,
+        origin: base / 5.0 + origin + view_height + up * u + forward * f + right * r,
         velocity,
-        yaw: rng.float(0.0, 360.0),
+        yaw,
+        spin,
+        attachment: local.then_some(shell.attachment),
         model: shell.model,
         kind: if shell.model == SHOTGUN_SHELL {
             te_bounce::SHOTSHELL
@@ -1202,16 +1272,8 @@ fn fire(w: &Weapon, ev: &QueuedEvent, env: &FxEnv, rng: &mut FxRandom) -> Weapon
     };
 
     let shell = w.shell.map(|s| {
-        // Another player's shell always leaves from the fixed third-person offsets
-        // `EV_GetDefaultShellInfo(.., 20, -12, 4)` of every handler's non-local branch.
-        let offsets = if !local {
-            NON_LOCAL_SHELL_OFFSETS
-        } else if env.right_hand {
-            s.right
-        } else {
-            s.left
-        };
-        eject_shell(&s, offsets, eye, (forward, right, up), env, local, rng)
+        let axes = (forward, right, up);
+        eject_shell(&s, origin, angles.y, eye - origin, axes, env, local, rng)
     });
 
     let silenced = match w.pick {
@@ -1951,12 +2013,56 @@ mod tests {
         let shell = fx.shell.unwrap();
         let (_, right, _) = angle_vectors(Vec3::new(0.0, 90.0, 0.0));
         assert!(shell.origin.dot(right) > 5.0);
-        assert!(shell.velocity.dot(right) > 40.0);
-        assert!(shell.velocity.z > 90.0);
+        // Away from the offset: across the view.
+        assert!((-90.0..=-50.0).contains(&shell.velocity.dot(right)));
+        assert!((0.0..=100.0).contains(&shell.velocity.z));
         // A left-handed view mirrors it.
         env.right_hand = false;
         let fx = fire(w, &ev, &env, &mut rng);
-        assert!(fx.shell.unwrap().velocity.dot(right) < -40.0);
+        assert!((50.0..=90.0).contains(&fx.shell.unwrap().velocity.dot(right)));
+    }
+
+    /// `EV_GetDefaultShellInfo` and the handlers' own numbers, for a player who runs forward.
+    #[test]
+    fn a_shell_leaves_with_retails_speed() {
+        let precache = PrecacheTables::default();
+        let entities = BTreeMap::new();
+        let mut env = FxEnv::new(0.0, &precache, &entities, &NoWorld);
+        env.right_hand = true;
+        env.local_velocity = Vec3::new(200.0, 0.0, 0.0);
+        let axes = angle_vectors(Vec3::ZERO);
+        let eye = Vec3::new(0.0, 0.0, 28.0);
+        // weapon, local, side sign, speed factor, lift, spin, origin with an eye at (0, 0, 28)
+        for (name, local, sign, speed, lift, spin, origin) in [
+            ("ak47", true, -1.0, 1.0, -75.0, 9.0, [40.0, -10.0, 20.0]),
+            ("aug", true, 1.0, 1.25, -122.0, 8.0, [37.0, -14.0, 20.0]),
+            ("usp", true, -1.0, 0.5, 45.0, 5.0, [56.0, -14.0, 14.0]),
+            ("elite_left", true, 1.0, 0.75, 25.0, 5.0, [55.0, 16.0, 17.0]),
+            ("g3sg1", true, -1.0, 1.5, -50.0, 17.0, [37.0, -10.0, 20.0]),
+            ("xm1014", true, -1.0, 1.25, -50.0, 3.0, [42.0, -11.0, 19.0]),
+            ("aug", false, -1.0, 1.0, 0.0, 8.0, [20.0, -4.0, 16.0]),
+        ] {
+            let w = WEAPONS.iter().find(|w| w.name == name).unwrap();
+            let mut rng = FxRandom::new(11);
+            let mut twin = rng.clone();
+            let shell = w.shell.unwrap();
+            let got = eject_shell(&shell, Vec3::ZERO, 33.0, eye, axes, &env, local, &mut rng);
+            let side = twin.float(50.0, 90.0) * sign;
+            let up = twin.float(75.0, 175.0);
+            let base = if local { 100.0 } else { 0.0 };
+            let forward = twin.float(25.0, 150.0) + base;
+            // With no angles the right is -y.
+            let want = Vec3::new(forward * speed, -side * speed, up * speed + lift);
+            assert!((got.velocity - want).length() < 1e-4, "{name}: {got:?}");
+            assert!((got.origin - Vec3::from(origin)).length() < 1e-4, "{name}");
+            assert_eq!((got.spin, got.yaw), (spin, 33.0), "{name}");
+            assert_eq!(got.attachment.is_some(), local, "{name}");
+        }
+        let at = |name| {
+            let w = WEAPONS.iter().find(|w| w.name == name).unwrap();
+            w.shell.unwrap().attachment
+        };
+        assert_eq!((at("m4a1"), at("elite_left"), at("elite_right")), (1, 2, 3));
     }
 
     #[test]

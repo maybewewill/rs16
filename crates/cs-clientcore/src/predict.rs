@@ -1298,13 +1298,14 @@ impl Predictor {
         lastground: &mut i32,
     ) -> LocalState {
         let mut state = from.clone();
-        for (idx, step) in split_usercmd(cmd).into_iter().enumerate() {
+        // `hw.dll` `0x101ac460` hands `runfuncs` to both halves.
+        for step in split_usercmd(cmd) {
             state = self.run_step(
                 ctx,
                 &state,
                 &step,
                 cmd_seq,
-                runfuncs && idx == 0,
+                runfuncs,
                 random_seed,
                 time,
                 lastground,
@@ -2460,6 +2461,48 @@ mod tests {
             batches: Vec::new(),
         };
         Arc::new(WorldCollision::from_bsp(&bsp))
+    }
+
+    #[test]
+    fn both_halves_of_a_long_command_fire() {
+        let physents = PmPhysEnts::default();
+        let coll = flat_floor_world();
+        let ctx = RunCtx {
+            coll: &coll,
+            physents: &physents,
+            player_index: 0,
+            multiplayer: true,
+            movevars: MoveVars::default(),
+            server_origin: Vec3::ZERO,
+        };
+        let ak47 = crate::weapons_predict::weapon_id::AK47;
+        let mut from = LocalState {
+            health: 100.0,
+            ..LocalState::default()
+        };
+        from.weapon.weapon_id = ak47;
+        from.weapon.weapons.insert(
+            ak47 as u8,
+            GoldSrcWeaponData {
+                m_i_id: ak47,
+                m_i_clip: 30,
+                ..GoldSrcWeaponData::default()
+            },
+        );
+        let long = GoldSrcUserCmd {
+            msec: 200,
+            buttons: crate::weapons_predict::IN_ATTACK,
+            ..GoldSrcUserCmd::default()
+        };
+        // Four steps of 50 ms; the rifle fires again after 95.5 ms, in the second half.
+        for (runfuncs, shots) in [(true, 2), (false, 0)] {
+            let mut p = Predictor::default();
+            let (mut time, mut ground) = (1.0, 0);
+            let to = p.run_usercmd(&ctx, &from, &long, 1, runfuncs, 7, &mut time, &mut ground);
+            assert_eq!(to.weapon.weapons[&(ak47 as u8)].m_i_clip, 28);
+            assert_eq!(p.take_weapon_events().len(), shots, "runfuncs {runfuncs}");
+            assert!((time - 1.2).abs() < 1e-9);
+        }
     }
 
     #[test]

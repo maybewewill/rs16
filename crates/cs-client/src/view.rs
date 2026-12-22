@@ -20,7 +20,7 @@ use cs_clientcore::events::{BulletType, EventFx, FiredEvent, ViewAnim};
 use cs_clientcore::hud::{CorpseRecord, CustomDecalInfo, evaluate_lightstyles};
 use cs_clientcore::tempents::{
     DynamicLight, FxRandom, FxTrace, FxWorld, ModelRef, RenderEffect, RenderMode, TempEnt, ftent,
-    goldsrc_palette_rgb,
+    goldsrc_palette_rgb, renderfx,
 };
 use cs_clientcore::{
     ClientEffects, Connection, DemoPlayer, EmitInputs, EntityKind, ModelKind as CoreModelKind,
@@ -69,6 +69,9 @@ fn goldsrc_max_edicts(max_clients: u8) -> usize {
     let clients = usize::from(max_clients.max(1));
     (900 + 15 * (clients - 1)).clamp(DEFAULT_MAX_EDICTS, 2048)
 }
+
+/// The scene numbers temp entities from here on, above every entity of the server.
+pub const FIRST_TEMPENT: u16 = 4096;
 
 /// Retail CS 1.6 additive muzzleflash sprites (`R_MuzzleFlash` knows three).
 const MUZZLEFLASH_SPRITES: [&str; 3] = [
@@ -163,6 +166,11 @@ impl FxWorld for MapFxWorld {
         count
     }
 
+    fn is_sprite(&self, model: &ModelRef) -> bool {
+        self.path_of(model)
+            .is_some_and(|p| p.to_ascii_lowercase().ends_with(".spr"))
+    }
+
     fn trace_line(&self, from: Vec3, to: Vec3) -> Option<FxTrace> {
         let tr = self.collision.as_ref()?.trace_world(from, to, Hull::Point);
         (tr.fraction < 1.0).then_some(FxTrace {
@@ -209,6 +217,9 @@ pub struct ViewInputs {
     pub right_hand: bool,
     /// `r_drawviewmodel`.
     pub draw_viewmodel: bool,
+    /// Width over height of the picture, and `gl_widescreen_yfov`.
+    pub aspect: f32,
+    pub widescreen_yfov: bool,
     /// `r_traceglow`: glow sprites are occluded by studio models as well.
     pub trace_glow: bool,
     /// `CL_IsThirdPerson`: the camera is behind the player, who is drawn (with the `p_` weapon).
@@ -255,6 +266,8 @@ impl Default for ViewInputs {
             frametime: 0.016,
             right_hand: true,
             draw_viewmodel: true,
+            aspect: 4.0 / 3.0,
+            widescreen_yfov: true,
             trace_glow: false,
             third_person: false,
             default_fov: 90.0,
@@ -1030,6 +1043,8 @@ pub struct ViewBuilder {
     puff_clock: f64,
     /// When the smoke puffs of the last second started, oldest first.
     puff_times: VecDeque<f64>,
+    /// The view model's attachments when it was last drawn (`ClientEffects::gun_attachments`).
+    gun_attachments: Option<[Vec3; 4]>,
     /// `max_smokepuffs`: no more puffs than this in a second.
     max_smokepuffs: usize,
     // Persistent scratch buffers reused across frames (zero steady-state heap allocations).
@@ -1553,6 +1568,7 @@ impl ViewBuilder {
             puff_rng: FxRandom::new(0x57A1_1B0F),
             puff_clock: 0.0,
             puff_times: VecDeque::new(),
+            gun_attachments: None,
             max_smokepuffs: 120,
             shadow_origins_scratch: Vec::new(),
             player_model_handles: [None; 32],
@@ -1869,15 +1885,19 @@ impl ViewBuilder {
                 });
             (ws, shield)
         };
-        let (max_smokepuffs, fastsprites, cvar_snap) = {
+        let (max_smokepuffs, max_shells, fastsprites, cvar_snap) = {
             let cv = conn.cvars();
             (
                 cv.float("max_smokepuffs").max(0.0) as usize,
+                cv.float("max_shells").max(0.0) as usize,
                 cv.float("fastsprites").clamp(0.0, 2.0) as u8,
                 ViewCvarSnapshot::from_cvars(Some(cv)),
             )
         };
-        conn.fx_mut().set_smoke_cvars(max_smokepuffs, fastsprites);
+        let fx = conn.fx_mut();
+        fx.set_smoke_cvars(max_smokepuffs, fastsprites);
+        fx.max_shells = max_shells;
+        fx.gun_attachments = self.gun_attachments;
         conn.set_fx_local(weapon_state, holding_shield, inputs.right_hand);
         let fired = conn.update_effects(now);
         let cd_snap = conn.client_data().map(ClientDataSnapshot::from_cd);
@@ -2715,6 +2735,7 @@ impl ViewBuilder {
 
         // Temp entities: shells, sprites, gibs (zero TempEnt cloning!).
         let anim_clock_offset = entity_time - local_time;
+        let first_tempent = out.scene.entities.len();
         for t in fx.tempents.render_list() {
             if let Some(r) =
                 self.render_tempent(t, out.scene.entities.len() as u16, anim_clock_offset)
@@ -2723,6 +2744,13 @@ impl ViewBuilder {
                 out.scene.entities.push(r);
             }
         }
+        self.move_lights_to_tempents(
+            &out.scene.entities[first_tempent..],
+            &refdef,
+            fov,
+            inputs,
+            now,
+        );
         let mut added_tempent_client_model = self.client_models.len() != prev_client_models;
         // client.dll `0x10067440`: the ground shadow is the `ShadowIdx` sprite on a quad; with
         // no `ShadowIdx` yet (or `cl_shadows 0`) nothing is drawn.
@@ -3630,40 +3658,50 @@ impl ViewBuilder {
             .clone()
     }
 
-    fn resolve_viewmodel_muzzle_pos(
+    /// The attachments of the view model as it is drawn, and how many of them its model has.
+    fn viewmodel_attachments(
         &mut self,
         vm: &ViewmodelView,
         cur_frame: f32,
         looping: bool,
         view: &RefdefView,
+    ) -> Option<([Vec3; 4], usize)> {
+        let gun = view.gun_angles;
+        let mdl = self.load_studio_model_cached(&vm.path)?;
+        if mdl.sequences.is_empty() || mdl.attachments.is_empty() {
+            return None;
+        }
+        let seq_idx = (vm.sequence.max(0) as usize).min(mdl.sequences.len() - 1);
+        let bones = mdl.evaluate_bones_full(&cs_assets::mdl::BoneEvalParams {
+            sequence: seq_idx,
+            frame: cur_frame,
+            loop_anim: looping,
+            ..Default::default()
+        });
+        let vm_xf = viewmodel_transform_with_angles(
+            view.gun_origin,
+            gun.y,
+            gun.x,
+            gun.z,
+            Vec3::ZERO,
+            vm.right_hand,
+        );
+        let at = mdl.evaluate_attachments(vm_xf, &bones);
+        at.iter()
+            .all(|p| p.is_finite())
+            .then_some((at, mdl.attachments.len().min(4)))
+    }
+
+    fn resolve_viewmodel_muzzle_pos(
+        vm: &ViewmodelView,
+        at: Option<([Vec3; 4], usize)>,
+        view: &RefdefView,
         attachment: usize,
     ) -> Vec3 {
-        let gun = view.gun_angles;
-        if let Some(mdl) = self.load_studio_model_cached(&vm.path)
-            && !mdl.sequences.is_empty()
-            && !mdl.attachments.is_empty()
-        {
-            let seq_idx = (vm.sequence.max(0) as usize).min(mdl.sequences.len() - 1);
-            let bones = mdl.evaluate_bones_full(&cs_assets::mdl::BoneEvalParams {
-                sequence: seq_idx,
-                frame: cur_frame,
-                loop_anim: looping,
-                ..Default::default()
-            });
-            let vm_xf = viewmodel_transform_with_angles(
-                view.gun_origin,
-                gun.y,
-                gun.x,
-                gun.z,
-                Vec3::ZERO,
-                vm.right_hand,
-            );
-            let atts = mdl.evaluate_attachments(vm_xf, &bones);
-            let pos = atts[attachment.min(3)];
-            if pos.is_finite() {
-                return pos;
-            }
+        if let Some((at, _)) = at {
+            return at[attachment.min(3)];
         }
+        let gun = view.gun_angles;
         let (fwd, right, up) = crate::render::scene::angle_vectors(gun);
         let side = if vm.right_hand { 1.0 } else { -1.0 };
         let att_side = if attachment == 1 { -side } else { side };
@@ -3892,6 +3930,56 @@ impl ViewBuilder {
             die: now + 0.05,
             decay: 320.0,
         });
+    }
+
+    /// A quirk of `R_StudioEntityLight` (`hw.dll` `0x101f1860`): it moves every light with the
+    /// key of the drawn model to that model, for good. Muzzle lights have key 0, and so have the
+    /// temp entities. Each shell that is drawn takes the light along, and the gun, drawn last, is
+    /// lit from the last of them: from the new shell, or hardly at all from an older one that is
+    /// still on the screen.
+    fn move_lights_to_tempents(
+        &mut self,
+        tempents: &[RenderEntity],
+        view: &RefdefView,
+        fov: f32,
+        inputs: &ViewInputs,
+        now: f64,
+    ) {
+        let muzzle = |l: &DynamicLight| l.key & 0x0FFF == 0 && l.radius > 0.0 && l.die > now;
+        if !self.dlights.elights.iter().any(muzzle) {
+            return;
+        }
+        // The box of a model without one of its own, which is every shell and gib.
+        let half = Vec3::splat(16.0);
+        let drawn = |e: &&RenderEntity| {
+            self.models
+                .get(e.model)
+                .is_some_and(|m| m.kind == ModelKind::Studio)
+                && crate::camera::box_in_frustum(
+                    view.eye,
+                    view.angles,
+                    fov,
+                    inputs.aspect,
+                    inputs.widescreen_yfov,
+                    e.origin - half,
+                    e.origin + half,
+                )
+        };
+        // Drawn last: the nearest see-through model, else the oldest one (retail's list starts
+        // with the newest entry, ours with the oldest).
+        let far = |e: &RenderEntity| (e.origin - view.eye).length_squared();
+        let last = tempents
+            .iter()
+            .filter(drawn)
+            .filter(|e| e.rendermode != EntRenderMode::Normal)
+            .min_by(|a, b| far(a).total_cmp(&far(b)))
+            .or_else(|| tempents.iter().find(drawn))
+            .map(|e| e.origin);
+        if let Some(origin) = last {
+            for l in self.dlights.elights.iter_mut().filter(|l| muzzle(l)) {
+                l.origin = origin;
+            }
+        }
     }
 
     /// `R_MuzzleFlash` (`hw.dll` `0x101b3150`): a sprite at a fixed place with a random frame and
@@ -4227,13 +4315,18 @@ impl ViewBuilder {
             // `EV_MuzzleFlash` marks the gun itself with `EF_MUZZLEFLASH`.
             self.gun_flash = true;
         }
+        let attachments = self.viewmodel_attachments(vm, cur_frame, looping, view);
+        if let Some((at, count)) = attachments {
+            // Those the model does not have keep what the last model left there.
+            let kept = self.gun_attachments.get_or_insert(at);
+            kept[..count].copy_from_slice(&at[..count]);
+        }
         if clock.moved && std::mem::take(&mut self.gun_flash) {
-            let at = self.resolve_viewmodel_muzzle_pos(vm, cur_frame, looping, view, 0);
+            let at = Self::resolve_viewmodel_muzzle_pos(vm, attachments, view, 0);
             self.add_muzzle_elight(at, clock.now);
         }
         for (attachment, sprite_path, scale) in muzzle_events {
-            let muzzle_pos =
-                self.resolve_viewmodel_muzzle_pos(vm, cur_frame, looping, view, attachment);
+            let muzzle_pos = Self::resolve_viewmodel_muzzle_pos(vm, attachments, view, attachment);
             self.add_muzzle_flash(sprite_path, scale, muzzle_pos, clock.client);
         }
     }
@@ -4391,7 +4484,7 @@ impl ViewBuilder {
             return None;
         }
         let model = self.handle_of(&t.model)?;
-        let mut r = RenderEntity::new(index.wrapping_add(4096), model, t.origin);
+        let mut r = RenderEntity::new(index.wrapping_add(FIRST_TEMPENT), model, t.origin);
         r.angles = t.angles;
         r.frame = t.frame;
         r.animtime = t.born as f32 + anim_clock_offset;
@@ -4410,7 +4503,12 @@ impl ViewBuilder {
             Some(idx) => self.resolve_palette_color(idx),
             None => t.render_color,
         };
-        r.renderfx = t.render_fx;
+        // The pool already takes the slow fade's step of opacity per frame.
+        r.renderfx = if t.render_fx == renderfx::FADE_SLOW {
+            renderfx::NONE
+        } else {
+            t.render_fx
+        };
         r.scale = t.scale;
         Some(r)
     }
@@ -5730,6 +5828,18 @@ mod tests {
         assert_ne!(v_air.bob, v_ground.bob);
     }
 
+    /// The pool's step of a frame, which shows the entries: none of them moves in no time.
+    fn step_tempents(fx: &mut ClientEffects, world: &MapFxWorld, time: f64) {
+        let clock = cs_clientcore::tempents::TempEntClock {
+            time,
+            frametime: 0.0,
+            gravity: 800.0,
+        };
+        let sounds = &mut cs_clientcore::sound::SoundQueue::default();
+        fx.tempents
+            .update(clock, world, &mut FxRandom::new(1), sounds);
+    }
+
     #[test]
     fn occluded_glow_entity_and_te_glowsprite_are_suppressed_while_unoccluded_remains() {
         use cs_assets::bsp::{BspMap, BspModel, Leaf, LightmapAtlas, Node, Plane};
@@ -5938,6 +6048,7 @@ mod tests {
             ..Default::default()
         };
 
+        step_tempents(&mut fx, &fx_world, 1.05);
         let (frame_view, _) = builder.build_parts(
             &precache,
             &mut fx,
@@ -6479,6 +6590,7 @@ mod tests {
                 &mut rng,
                 &mut sounds,
             );
+            step_tempents(&mut fx, &fx_world, 1.01);
             let (fv, _) = builder.build_parts(
                 &precache,
                 &mut fx,
@@ -7759,6 +7871,151 @@ mod tests {
             assert_eq!(played[0], first, "{start} {frametime} {back}");
             assert_eq!(played[1], second, "{start} {frametime} {back}");
         }
+    }
+
+    #[test]
+    fn a_muzzle_light_follows_the_last_shell_that_is_drawn() {
+        let mut vb = ViewBuilder::new();
+        vb.models = ModelRegistry::from_precache(&["maps/a.bsp", "models/pshell.mdl"]);
+        let model = vb.models.resolve(1).unwrap();
+        let view = RefdefView::default();
+        let inputs = ViewInputs::default();
+        let muzzle = Vec3::new(30.0, -6.0, -5.0);
+        let shell =
+            |x: f32, y: f32, z: f32| RenderEntity::new(FIRST_TEMPENT, model, Vec3::new(x, y, z));
+        let (fresh, flying) = (shell(13.0, -4.7, -3.8), shell(30.0, 40.0, -14.0));
+        // On the floor just in front of the player, below the picture.
+        let floor = shell(30.0, 20.0, -53.0);
+        // Oldest first, like the pool. Expected: where the light is afterwards.
+        for (shells, at) in [
+            (vec![], muzzle),
+            (vec![floor.clone()], muzzle),
+            (vec![fresh.clone()], fresh.origin),
+            (vec![floor, fresh.clone()], fresh.origin),
+            (vec![flying.clone(), fresh.clone()], flying.origin),
+        ] {
+            vb.dlights.clear();
+            let light = |key: u16| DynamicLight {
+                key,
+                entity_light: true,
+                origin: muzzle,
+                radius: 16.0,
+                color: [255, 192, 64],
+                die: 1.05,
+                decay: 320.0,
+            };
+            vb.dlights.add_light(light(0));
+            vb.dlights.add_light(light(7));
+            vb.move_lights_to_tempents(&shells, &view, 90.0, &inputs, 1.0);
+            let of = |key: u16| vb.dlights.elights.iter().find(|l| l.key == key).unwrap();
+            assert_eq!(of(0).origin, at);
+            assert_eq!(of(7).origin, muzzle, "a light of another entity stays");
+            // The move is for good: the light stays there when the shells are gone.
+            vb.move_lights_to_tempents(&[], &view, 90.0, &inputs, 1.01);
+            let still = vb.dlights.elights.iter().find(|l| l.key == 0).unwrap();
+            assert_eq!(still.origin, at);
+        }
+        // See-through shells are drawn after the solid ones, the nearest last.
+        let mut fading = flying;
+        fading.rendermode = EntRenderMode::TransTexture;
+        vb.move_lights_to_tempents(&[fresh, fading.clone()], &view, 90.0, &inputs, 1.0);
+        let moved = vb.dlights.elights.iter().find(|l| l.key == 0).unwrap();
+        assert_eq!(moved.origin, fading.origin);
+    }
+
+    /// Ten USP shots of a standing player at 100 frames a second, with the shells of the pool.
+    /// The recordings of the original show the gun lit by every shot when they come 2.5 s apart,
+    /// which is longer than a shell lives, and by the first one only when they come 0.7 s apart.
+    #[test]
+    fn an_older_shell_in_the_picture_keeps_the_gun_dark() {
+        use cs_clientcore::events::ShellEject;
+        use cs_clientcore::sound::SoundQueue;
+        use cs_clientcore::tempents::{
+            FxRandom, FxTrace, FxWorld, TempEntClock, TempEnts, te_bounce,
+        };
+        // The eye of a standing player is 53 units over the floor.
+        struct Floor;
+        impl FxWorld for Floor {
+            fn trace_line(&self, from: Vec3, to: Vec3) -> Option<FxTrace> {
+                (from.z > -53.0 && to.z <= -53.0).then(|| {
+                    let fraction = (from.z + 53.0) / (from.z - to.z);
+                    FxTrace {
+                        fraction,
+                        end: from.lerp(to, fraction),
+                        normal: Vec3::Z,
+                    }
+                })
+            }
+        }
+        // How strongly the light falls on the gun one frame after each shot.
+        let shots = |seed: u64, gap: u64| -> Vec<f32> {
+            let mut vb = ViewBuilder::new();
+            vb.models = ModelRegistry::from_precache(&["maps/a.bsp", "models/pshell.mdl"]);
+            let model = vb.models.resolve(1).unwrap();
+            let (mut rng, mut sounds) = (FxRandom::new(seed), SoundQueue::default());
+            let (view, mut pool) = (RefdefView::default(), TempEnts::default());
+            let inputs = ViewInputs {
+                aspect: 1.6,
+                ..ViewInputs::default()
+            };
+            let mut lit = Vec::new();
+            for frame in 0..gap * 9 + 2 {
+                let now = 1.0 + frame as f64 * 0.01;
+                pool.update(
+                    TempEntClock {
+                        time: now,
+                        frametime: 0.01,
+                        gravity: 800.0,
+                    },
+                    &Floor,
+                    &mut rng,
+                    &mut sounds,
+                );
+                vb.dlights.step(now, 0.01);
+                if frame % gap == 0 {
+                    let shell = ShellEject {
+                        origin: Vec3::ZERO,
+                        velocity: Vec3::new(
+                            rng.float(25.0, 150.0) * 0.5,
+                            rng.float(50.0, 90.0) * 0.5,
+                            rng.float(75.0, 175.0) * 0.5 + 45.0,
+                        ),
+                        yaw: 0.0,
+                        spin: 1.0,
+                        attachment: Some(1),
+                        model: "models/pshell.mdl",
+                        kind: te_bounce::SHELL,
+                    };
+                    let port = Vec3::new(12.9, -4.7, -3.8);
+                    pool.spawn_shell(&shell, port, &Floor, &mut rng, now);
+                    vb.add_muzzle_elight(Vec3::new(30.0, -6.0, -5.0), now);
+                    continue;
+                }
+                let drawn: Vec<RenderEntity> = pool
+                    .active()
+                    .iter()
+                    .map(|t| RenderEntity::new(FIRST_TEMPENT, model, t.origin))
+                    .collect();
+                vb.move_lights_to_tempents(&drawn, &view, 90.0, &inputs, now);
+                if frame % gap == 1 {
+                    let l = vb.dlights.elights.last().unwrap();
+                    lit.push((l.radius * l.radius / l.origin.length_squared()).min(1.0));
+                }
+            }
+            lit
+        };
+        let (mut dark, mut all) = (0, 0);
+        for seed in 1..=50 {
+            let slow = shots(seed, 250);
+            assert_eq!(slow.len(), 10);
+            assert!(slow.iter().all(|&s| s > 0.5), "{slow:?}");
+            let fast = shots(seed, 70);
+            assert!(fast[0] > 0.5, "{fast:?}");
+            dark += fast[1..].iter().filter(|&&s| s < 0.1).count();
+            all += fast.len() - 1;
+        }
+        println!("{dark} of {all} later shots leave the gun dark");
+        assert!(dark * 10 >= all * 9, "{dark} of {all}");
     }
 
     #[test]

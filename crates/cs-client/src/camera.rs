@@ -167,15 +167,7 @@ impl Camera {
     ) -> Mat4 {
         let safe_fov = if fov_deg.is_finite() { fov_deg } else { 90.0 };
         let fov_clamped = safe_fov.clamp(10.0, 150.0);
-        let aspect = if aspect_mode.eq_ignore_ascii_case("4:3_stretch") {
-            4.0 / 3.0
-        } else if aspect_mode.eq_ignore_ascii_case("16:10") {
-            16.0 / 10.0
-        } else if viewport_w.is_finite() && viewport_h.is_finite() {
-            (viewport_w.max(1.0) / viewport_h.max(1.0)).max(0.1)
-        } else {
-            4.0 / 3.0
-        };
+        let aspect = view_aspect(viewport_w, viewport_h, aspect_mode);
         let vfov = calc_vertical_fov_rad(fov_clamped, aspect, gl_widescreen_yfov);
         perspective_rh_zo(vfov, aspect, z_near.max(0.5), z_far.max(z_near + 1.0))
     }
@@ -278,6 +270,19 @@ impl Camera {
     }
 }
 
+/// Width over height of the picture for `vid_aspect_mode`.
+pub fn view_aspect(viewport_w: f32, viewport_h: f32, aspect_mode: &str) -> f32 {
+    if aspect_mode.eq_ignore_ascii_case("4:3_stretch") {
+        4.0 / 3.0
+    } else if aspect_mode.eq_ignore_ascii_case("16:10") {
+        16.0 / 10.0
+    } else if viewport_w.is_finite() && viewport_h.is_finite() {
+        (viewport_w.max(1.0) / viewport_h.max(1.0)).max(0.1)
+    } else {
+        4.0 / 3.0
+    }
+}
+
 /// Vertical FOV in radians for a horizontal `fov_deg` and a viewport `aspect` (`hw.dll`
 /// `0x10244d90`): `tan(hfov / 2) / aspect`, except that `gl_widescreen_yfov` first widens the
 /// horizontal FOV by `aspect * 3/4` when `aspect > 1.5`, which keeps the 4:3 vertical FOV.
@@ -289,6 +294,29 @@ pub fn calc_vertical_fov_rad(fov_deg: f32, aspect: f32, gl_widescreen_yfov: bool
         aspect.max(0.1)
     };
     2.0 * (half_tan / denom).atan()
+}
+
+/// `R_CullBox` with the four side planes of `R_SetFrustum` (`hw.dll` `0x102424d0`, `0x10244d90`):
+/// false when the box lies behind one of them. There is no near or far plane.
+pub fn box_in_frustum(
+    eye: Vec3,
+    angles: Vec3,
+    fov_deg: f32,
+    aspect: f32,
+    gl_widescreen_yfov: bool,
+    mins: Vec3,
+    maxs: Vec3,
+) -> bool {
+    let (forward, right, up) = crate::render::scene::angle_vectors(angles);
+    let v = calc_vertical_fov_rad(fov_deg, aspect, gl_widescreen_yfov) * 0.5;
+    let h = (v.tan() * aspect.max(0.1)).atan();
+    let (center, half) = ((mins + maxs) * 0.5 - eye, (maxs - mins) * 0.5);
+    [(h, right), (h, -right), (v, up), (v, -up)]
+        .into_iter()
+        .all(|(angle, side)| {
+            let normal = forward * angle.sin() + side * angle.cos();
+            center.dot(normal) + half.dot(normal.abs()) >= 0.0
+        })
 }
 
 /// Right-handed look-to view matrix mapping `dir` to `-Z` and `up` to `+Y` in view space.
@@ -485,6 +513,29 @@ mod tests {
                 assert!(rel(1.0 / p.y_axis.y, across * h / w) < 1e-4, "{w}x{h}");
             }
         }
+    }
+
+    #[test]
+    fn a_box_is_culled_by_the_four_side_planes_only() {
+        let at = |angles: Vec3, x: f32, y: f32, z: f32, half: f32| {
+            let c = Vec3::new(x, y, z);
+            let h = Vec3::splat(half);
+            box_in_frustum(Vec3::ZERO, angles, 90.0, 16.0 / 9.0, true, c - h, c + h)
+        };
+        let ahead = Vec3::ZERO;
+        // 16:9 with the 4:3 vertical FOV: the slopes of the planes are 4/3 and 3/4.
+        assert!(at(ahead, 100.0, 133.0, 0.0, 0.0));
+        assert!(!at(ahead, 100.0, 134.0, 0.0, 0.0));
+        assert!(at(ahead, 100.0, 0.0, -74.9, 0.0));
+        assert!(!at(ahead, 100.0, 0.0, -75.1, 0.0));
+        // A box counts as soon as one corner is inside: 0.75 * (x + 16) against 53 - 16.
+        assert!(at(ahead, 33.4, 0.0, -53.0, 16.0));
+        assert!(!at(ahead, 33.2, 0.0, -53.0, 16.0));
+        // No far plane, nothing behind, and the planes turn with the view.
+        assert!(at(ahead, 1.0e5, 0.0, 0.0, 0.0));
+        assert!(!at(ahead, -100.0, 0.0, 0.0, 16.0));
+        assert!(at(Vec3::new(0.0, 90.0, 0.0), 0.0, 100.0, 0.0, 0.0));
+        assert!(at(Vec3::new(60.0, 0.0, 0.0), 30.0, 0.0, -53.0, 0.0));
     }
 
     #[test]

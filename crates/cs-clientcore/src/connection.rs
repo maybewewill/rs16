@@ -2596,21 +2596,24 @@ mod fx_tests {
 
     #[test]
     fn the_shells_world_gives_sprites_their_frames() {
-        // Without a world every sprite has one frame and its animation is over at once.
+        // `hw.dll` `R_DefaultSprite`: a sprite of n frames lives n / framerate seconds, and the
+        // update after the one its animation ends in frees it (`HUD_TempEntUpdate`).
+        // Without a world every sprite has one frame: a tenth of a second here.
         let mut bare = connection();
         bare.handle_svc(smoke(), 0.0);
         assert_eq!(bare.fx().tempents.active().len(), 1);
         bare.update_effects(0.05);
+        bare.update_effects(0.15);
         assert!(bare.fx().tempents.active().is_empty());
 
-        // With a world that reports five frames the smoke lives its 0.4 seconds.
+        // With a world that reports five frames the smoke lives its 0.5 seconds.
         let mut conn = connection();
         conn.set_fx_world(Box::new(Frames(5)));
         conn.handle_svc(smoke(), 0.0);
         conn.update_effects(0.05);
         assert_eq!(conn.fx().tempents.active().len(), 1);
         assert_eq!(conn.fx().tempents.active()[0].frame_max, 4);
-        conn.update_effects(0.5);
+        conn.update_effects(0.55);
         assert!(conn.fx().tempents.active().is_empty());
     }
 

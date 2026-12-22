@@ -661,30 +661,36 @@ fn gap_119_brass_usermsg_9_coord_decodes_models_velocities_and_righthand_flip() 
     );
     let entities = BTreeMap::new();
 
-    for (model_idx, sound_type, right_hand, shooter_id, expected_pos) in [
-        // Local player (1) right-handed: `origin - left` = (100, 9, 50)
+    // `client.dll` `0x100530d0`: 9 units to the side of the yaw (45 degrees here), whatever the
+    // `left` on the wire says, and 120 units/s to the left unless the shell leaves on that side.
+    let across = Vec3::new(-84.852_8, 84.852_8, 0.0);
+    for (model_idx, sound_type, right_hand, shooter_id, expected_pos, push) in [
+        // Local player (1) right-handed: 9 units to the right
         (
             11u16,
             te_bounce::SHELL,
             true,
             1u8,
-            Vec3::new(100.0, 9.0, 50.0),
+            Vec3::new(106.364, -6.364, 50.0),
+            across,
         ),
-        // Local player (1) left-handed: `origin + left` = (100, -9, 50)
+        // Local player (1) left-handed: 9 units to the left
         (
             12u16,
             te_bounce::SHOTSHELL,
             false,
             1u8,
-            Vec3::new(100.0, -9.0, 50.0),
+            Vec3::new(93.636, 6.364, 50.0),
+            Vec3::ZERO,
         ),
-        // Remote shooter (2) while local is left-handed: always `origin - left`
+        // Remote shooter (2) while local is left-handed: always to the right
         (
             11u16,
             te_bounce::SHELL,
             false,
             2u8,
-            Vec3::new(100.0, 9.0, 50.0),
+            Vec3::new(106.364, -6.364, 50.0),
+            across,
         ),
     ] {
         let brass = CsUserMsg::Brass {
@@ -719,16 +725,16 @@ fn gap_119_brass_usermsg_9_coord_decodes_models_velocities_and_righthand_flip() 
         let shell = &fx.tempents.active()[0];
         assert_eq!(shell.model, ModelRef::Precached(model_idx));
         assert!(
-            (shell.origin - expected_pos).length() < 0.25,
+            (shell.origin - expected_pos).length() < 1e-2,
             "right_hand={right_hand} shooter={shooter_id}: expected {expected_pos:?}, got {:?}",
             shell.origin
         );
         assert!(
-            (shell.velocity - Vec3::new(30.0, 55.0, 130.0)).length() < 0.25,
-            "velocity must be preserved, got {:?}",
+            (shell.velocity - Vec3::new(30.0, 55.0, 130.0) - push).length() < 1e-2,
+            "velocity is the wire's plus {push:?}, got {:?}",
             shell.velocity
         );
-        assert!((shell.die - 12.5).abs() < 1e-4, "2.5s lifetime");
+        assert!((shell.die - 12.0).abs() < 1e-4, "2 s, not the wire's life");
         let expected_hit_sound = if sound_type == te_bounce::SHOTSHELL {
             bounce::SHOTSHELL
         } else {

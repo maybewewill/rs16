@@ -128,6 +128,7 @@ impl ClientCvars {
             ("room_off", "0", CVAR_ARCHIVE),
             ("fastsprites", "0", CVAR_ARCHIVE),
             ("max_smokepuffs", "120", CVAR_ARCHIVE),
+            ("max_shells", "120", CVAR_ARCHIVE),
             ("cl_timeout", "60", CVAR_ARCHIVE),
             ("cl_allowdownload", "1", CVAR_ARCHIVE),
             ("cl_allowupload", "1", CVAR_ARCHIVE),
