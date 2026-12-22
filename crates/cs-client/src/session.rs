@@ -30,7 +30,7 @@ use cs_client::view::{FrameView, MapFxWorld, ViewBuilder, ViewInputs};
 /// The port a server listens on when the address has none.
 pub const DEFAULT_PORT: u16 = 27015;
 /// The shell cvars [`Session::sync_cvars`] copies to the connection besides the userinfo.
-const MIRRORED_CVARS: [&str; 19] = [
+const MIRRORED_CVARS: [&str; 21] = [
     "cl_cmdrate",
     "cl_cmdbackup",
     "cl_timeout",
@@ -44,6 +44,8 @@ const MIRRORED_CVARS: [&str; 19] = [
     "cl_allowdownload",
     "cl_allowupload",
     "cl_shadows",
+    "cl_waterdist",
+    "cl_vsmoothing",
     "cl_minmodels",
     "cl_min_ct",
     "cl_min_t",

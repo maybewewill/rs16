@@ -82,15 +82,12 @@ fn step(
 
 #[test]
 fn cl_lw_1_predicts_shot_recoil_clip_event_and_sound_before_server_reply() {
-    // 1. Immediate AK47 shot updates clip, recoil punch, and emits exactly 1 event when runfuncs=true.
+    // 1. Immediate AK47 shot updates the clip and emits exactly 1 event when runfuncs=true.
     let (mut state, mut extras) = setup_weapon_state(weapon_id::AK47, 30);
     let (events, sounds) = step(&mut state, &mut extras, IN_ATTACK, 0, 42, 10, true, true);
     assert_eq!(state.weapon.weapons[&(weapon_id::AK47 as u8)].m_i_clip, 29);
-    assert!(
-        state.punchangle.x < -0.5,
-        "expected recoil punch, got {:?}",
-        state.punchangle
-    );
+    // The client's `KickBack` is empty (`client.dll` `0x10012540`): the server sends the kick.
+    assert_eq!(state.punchangle, Vec3::ZERO);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].event_name, "events/ak47.sc");
     assert!(sounds.is_empty());
@@ -327,16 +324,17 @@ fn client_prediction_matches_server_spread_and_recoil_with_same_seed() {
         );
     }
 
-    // 2. Verify spread + first-shot recoil parity with cs-game constants across representative weapons.
+    // 2. Verify spread parity with cs-game constants and the client's own first-shot kick (only
+    //    some weapons have one) across representative weapons.
     let seed = 1337_u32;
     let weapons = [
-        (weapon_id::AK47, WeaponId::Ak47, 0.0275 * 0.2_f32, -1.0_f32),
-        (weapon_id::M4A1, WeaponId::M4a1, 0.02 * 0.2_f32, -0.65_f32),
+        (weapon_id::AK47, WeaponId::Ak47, 0.0275 * 0.2_f32, 0.0_f32),
+        (weapon_id::M4A1, WeaponId::M4a1, 0.02 * 0.2_f32, 0.0_f32),
         (
             weapon_id::USP,
             WeaponId::Usp,
             0.1 * (1.0 - 0.2_f32),
-            -2.0_f32,
+            0.0_f32,
         ),
         (
             weapon_id::DEAGLE,
@@ -497,27 +495,20 @@ fn smg_and_rifle_silenced_m4a1_famas_burst_kick_scale_and_decay() {
     assert_eq!(ev_fam.len(), 3, "famas burst must fire 3 rounds");
     assert_eq!(famas.weapon.weapons[&(weapon_id::FAMAS as u8)].m_i_clip, 22);
 
-    // MP5N (Mp5SquaredF64) and AK47 trigger-release decay (0.4s + 0.0225s/step).
+    // Releasing the trigger adds four to the shot count, once, up to sixteen; nothing lowers it
+    // but the server's update (`client.dll` `0x10012930`).
     let (mut ak, mut ak_ex) = setup_weapon_state(weapon_id::AK47, 30);
-    for s in 0..3 {
-        for _ in 0..10 {
+    for expected in [5, 10, 15, 16, 17] {
+        for _ in 0..5 {
             step(
-                &mut ak,
-                &mut ak_ex,
-                IN_ATTACK,
-                IN_ATTACK,
-                10 + s,
-                10,
-                true,
-                true,
+                &mut ak, &mut ak_ex, IN_ATTACK, IN_ATTACK, 10, 10, true, true,
             );
         }
+        for _ in 0..50 {
+            step(&mut ak, &mut ak_ex, 0, 0, 0, 10, true, true);
+        }
+        assert_eq!(ak_ex[&weapon_id::AK47].shots_fired, expected);
     }
-    assert!(ak_ex[&weapon_id::AK47].shots_fired > 0);
-    for _ in 0..50 {
-        step(&mut ak, &mut ak_ex, 0, 0, 0, 10, true, true);
-    }
-    assert_eq!(ak_ex[&weapon_id::AK47].shots_fired, 0);
 }
 
 #[test]

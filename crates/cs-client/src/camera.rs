@@ -36,16 +36,20 @@ impl Camera {
         .normalize()
     }
 
-    /// The up vector of the view: world up turned about the view direction by the roll.
+    /// The up vector of the view (`AngleVectors`), good past straight up and down: the punch angle
+    /// can carry the pitch beyond 90 degrees.
     fn view_up(&self) -> Vec3 {
-        if !self.roll_deg.is_finite() || self.roll_deg == 0.0 {
-            return Vec3::Z;
-        }
-        let fwd = self.forward();
-        if !fwd.is_finite() || fwd.length_squared() < 1e-6 {
-            return Vec3::Z;
-        }
-        glam::Quat::from_axis_angle(fwd.normalize(), self.roll_deg.to_radians()) * Vec3::Z
+        let radians = |deg: f32| {
+            if deg.is_finite() {
+                deg.to_radians()
+            } else {
+                0.0
+            }
+        };
+        let (sp, cp) = radians(self.pitch_deg).sin_cos();
+        let (sy, cy) = radians(self.yaw_deg).sin_cos();
+        let (sr, cr) = radians(self.roll_deg).sin_cos();
+        Vec3::new(cr * sp * cy + sr * sy, cr * sp * sy - sr * cy, cr * cp)
     }
 
     pub fn right(&self) -> Vec3 {
@@ -145,9 +149,9 @@ impl Camera {
     }
 
     /// Projection matrix honoring `gl_widescreen_yfov`:
-    /// - `gl_widescreen_yfov = true` (Build 10210 Hor+ default): anchors vertical FOV to the
-    ///   4:3 vertical FOV corresponding to `fov_deg` (~73.74 deg at 90 deg), expanding horizontal
-    ///   FOV on widescreen viewports (~106.26 deg at 16:9).
+    /// - `gl_widescreen_yfov = true` (Build 10210 default): on viewports wider than 3:2 the
+    ///   vertical FOV is the 4:3 one for `fov_deg` (~73.74 deg at 90 deg) and the horizontal FOV
+    ///   grows (~106.26 deg at 16:9). Narrower viewports are left alone.
     /// - `gl_widescreen_yfov = false` (classic GoldSrc Vert-): keeps horizontal FOV fixed at
     ///   `fov_deg` across all aspect ratios, narrowing vertical FOV on widescreen viewports.
     #[allow(clippy::too_many_arguments)]
@@ -162,7 +166,7 @@ impl Camera {
         z_far: f32,
     ) -> Mat4 {
         let safe_fov = if fov_deg.is_finite() { fov_deg } else { 90.0 };
-        let fov_clamped = safe_fov.clamp(10.0, 120.0);
+        let fov_clamped = safe_fov.clamp(10.0, 150.0);
         let aspect = if aspect_mode.eq_ignore_ascii_case("4:3_stretch") {
             4.0 / 3.0
         } else if aspect_mode.eq_ignore_ascii_case("16:10") {
@@ -231,8 +235,8 @@ impl Camera {
         self.proj_matrix_yfov(viewport_w, viewport_h, fov_deg, aspect_mode, true)
     }
 
-    /// Projection matrix with `z_near = 1.0`, configurable `viewmodel_fov`, and
-    /// `gl_widescreen_yfov` for first-person weapons.
+    /// The projection of the first-person weapon: the world's, near plane (4 units) included, with
+    /// its own `viewmodel_fov` and a short far plane.
     pub fn viewmodel_proj_matrix_yfov(
         &self,
         viewport_w: f32,
@@ -247,12 +251,12 @@ impl Camera {
             viewmodel_fov,
             aspect_mode,
             gl_widescreen_yfov,
-            1.0,
+            4.0,
             256.0,
         )
     }
 
-    /// Projection matrix with `z_near = 1.0` and configurable `viewmodel_fov` for first-person weapons.
+    /// [`Self::viewmodel_proj_matrix_yfov`] with `gl_widescreen_yfov` on.
     pub fn viewmodel_proj_matrix_fov(
         &self,
         viewport_w: f32,
@@ -263,7 +267,7 @@ impl Camera {
         self.viewmodel_proj_matrix_yfov(viewport_w, viewport_h, viewmodel_fov, aspect_mode, true)
     }
 
-    /// Projection matrix with `z_near = 1.0` for first-person weapon viewmodels.
+    /// [`Self::viewmodel_proj_matrix_yfov`] at 90 degrees with `gl_widescreen_yfov` on.
     pub fn viewmodel_proj_matrix(
         &self,
         viewport_w: f32,
@@ -274,12 +278,12 @@ impl Camera {
     }
 }
 
-/// Computes vertical FOV in radians from horizontal `fov_deg` and viewport `aspect`:
-/// - `gl_widescreen_yfov = true` (Hor+): preserves 4:3 vertical FOV (`tan(hfov/2) * 3/4`).
-/// - `gl_widescreen_yfov = false` (Vert-): preserves horizontal FOV (`tan(hfov/2) / aspect`).
+/// Vertical FOV in radians for a horizontal `fov_deg` and a viewport `aspect` (`hw.dll`
+/// `0x10244d90`): `tan(hfov / 2) / aspect`, except that `gl_widescreen_yfov` first widens the
+/// horizontal FOV by `aspect * 3/4` when `aspect > 1.5`, which keeps the 4:3 vertical FOV.
 pub fn calc_vertical_fov_rad(fov_deg: f32, aspect: f32, gl_widescreen_yfov: bool) -> f32 {
-    let half_tan = (fov_deg.clamp(10.0, 120.0).to_radians() * 0.5).tan();
-    let denom = if gl_widescreen_yfov {
+    let half_tan = (fov_deg.clamp(10.0, 150.0).to_radians() * 0.5).tan();
+    let denom = if gl_widescreen_yfov && aspect > 1.5 {
         4.0 / 3.0
     } else {
         aspect.max(0.1)
@@ -458,5 +462,46 @@ mod tests {
         let vm_vert = cam.viewmodel_proj_matrix_yfov(1920.0, 1080.0, 90.0, "widescreen", false);
         assert!((vm_hor.x_axis.x - p_169_hor.x_axis.x).abs() < 1e-5);
         assert!((vm_vert.x_axis.x - p_169_vert.x_axis.x).abs() < 1e-5);
+    }
+
+    #[test]
+    fn widescreen_fov_starts_above_three_to_two_as_in_retail() {
+        // (aspect, corrected): 5:4, 4:3 and 3:2 stay at the plain horizontal FOV.
+        for (w, h, widened) in [
+            (1280.0f32, 1024.0f32, false),
+            (1024.0, 768.0, false),
+            (1440.0, 960.0, false),
+            (1280.0, 800.0, true),
+            (1366.0, 768.0, true),
+            (1920.0, 1080.0, true),
+            (2560.0, 1080.0, true),
+        ] {
+            for fov in [90.0f32, 55.0, 40.0, 15.0, 10.0, 150.0] {
+                let p = Camera::default().proj_matrix_yfov(w, h, fov, "widescreen", true);
+                let half = (fov.to_radians() * 0.5).tan();
+                let across = if widened { half * (w / h) * 0.75 } else { half };
+                let rel = |a: f32, b: f32| (a / b - 1.0).abs();
+                assert!(rel(1.0 / p.x_axis.x, across) < 1e-4, "{w}x{h} fov {fov}");
+                assert!(rel(1.0 / p.y_axis.y, across * h / w) < 1e-4, "{w}x{h}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_punch_past_straight_up_tips_the_view_over_like_angle_vectors() {
+        let cam = |pitch_deg: f32, roll_deg: f32| Camera {
+            pitch_deg,
+            yaw_deg: 30.0,
+            roll_deg,
+            position: Vec3::ZERO,
+        };
+        for (pitch, roll) in [(-95.0, 0.0), (92.0, 3.0), (-89.0, 80.0), (20.0, -7.0)] {
+            let c = cam(pitch, roll);
+            let (f, r, u) = crate::render::scene::angle_vectors(Vec3::new(pitch, c.yaw_deg, roll));
+            let m = c.view_matrix();
+            assert!((m.transform_vector3(f) - Vec3::NEG_Z).length() < 1e-4);
+            assert!((m.transform_vector3(r) - Vec3::X).length() < 1e-4);
+            assert!((m.transform_vector3(u) - Vec3::Y).length() < 1e-4);
+        }
     }
 }

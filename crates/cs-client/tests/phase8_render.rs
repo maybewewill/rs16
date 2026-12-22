@@ -716,7 +716,11 @@ fn view_bob_roll_punch_and_viewmodel_lag() {
     let mut max_step_delta = 0.0f32;
     for step in 0..300 {
         let t = (step as f32) / 300.0;
-        let b = calc_bob(t, Vec3::new(250.0, 0.0, 0.0), true, &BobParams::default());
+        let b = calc_bob(
+            f64::from(t),
+            Vec3::new(250.0, 0.0, 0.0),
+            &BobParams::default(),
+        );
         if step > 0 {
             max_step_delta = max_step_delta.max((b - prev_bob).abs());
         }

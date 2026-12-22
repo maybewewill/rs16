@@ -24,7 +24,7 @@
 //!   next frame, which the prediction restarts from, is exact again. Accepted transient,
 //!   tested by `prediction_recovers_from_loss`.
 //! - `TxferPredictionData`: what the prediction carries across a server frame (`oldbuttons`,
-//!   `flFallVelocity`, `iStepLeft`, `fuser2`, `flDuckTime`, `bInDuck`, and `weapon_extras`).
+//!   `flFallVelocity`, `iStepLeft`, `fuser2`, `flDuckTime` and `bInDuck`).
 //!   `fuser2` keeps exact float stamina across `DT_FLOAT(14, 1.0)` wire truncation while
 //!   respecting genuine server resets (`|cd - carried| > 1.5`).
 //!   `maxspeed`, `deadflag`, and weapon state follow the server's `clientdata`.
@@ -57,12 +57,13 @@ use glam::Vec3;
 
 use crate::cvars::ClientCvars;
 use crate::entities::{EntityStore, ModelKind};
+use crate::events::angle_vectors;
 use crate::frames::{ClientFrames, Frame, UPDATE_BACKUP, UPDATE_MASK};
 use crate::interp::compute_player_origin;
 use crate::precache::PrecacheTables;
 use crate::weapons_predict::{
     PLAYER_HOLDING_SHIELD, PredictWeaponExtras, PredictedViewAnim, PredictedWeaponEvent,
-    predict_weapon_step_ex,
+    run_weapon_step, weapon_step_punch,
 };
 
 /// `MAX_PREDICTION_ERROR`: a larger error is a teleport (or a pause): nothing is smoothed.
@@ -314,7 +315,6 @@ pub struct LocalState {
     pub vuser: [Vec3; 4],
     pub prev_weapon_id: i32,
     pub weapon: WeaponState,
-    pub weapon_extras: BTreeMap<i32, PredictWeaponExtras>,
 }
 
 impl Default for LocalState {
@@ -352,7 +352,6 @@ impl Default for LocalState {
             vuser: [Vec3::ZERO; 4],
             prev_weapon_id: 0,
             weapon: WeaponState::default(),
-            weapon_extras: BTreeMap::new(),
         }
     }
 }
@@ -370,7 +369,6 @@ pub struct Carried {
     pub fl_duck_time: i32,
     pub b_in_duck: bool,
     pub prev_weapon_id: i32,
-    pub weapon_extras: BTreeMap<i32, PredictWeaponExtras>,
     /// `pmove->movedir`: the server never sends it, and `HUD_TxferPredictionData`
     /// (client.dll `0x100498a0`) does not copy it either, so it lives on in the client's
     /// persistent `playermove_t` from one command to the next. A water jump
@@ -443,17 +441,6 @@ impl LocalState {
             ),
         };
         let carried = carried.cloned().unwrap_or_default();
-        // Reconcile the extras the server packs into `weapon_data_t` (shots fired, last fire,
-        // grenade pin/release, knife swing) so the replay starts from the acknowledged state.
-        let mut weapon_extras = carried.weapon_extras;
-        for server in frame.weapon_data.values() {
-            if server.m_i_id != 0 {
-                weapon_extras
-                    .entry(server.m_i_id)
-                    .or_insert_with(|| PredictWeaponExtras::for_weapon(server.m_i_id))
-                    .reconcile_from_server(server);
-            }
-        }
         Some(Self {
             origin: cd.origin,
             velocity: cd.velocity,
@@ -496,7 +483,6 @@ impl LocalState {
                 fov: cd.fov,
                 weapons: frame.weapon_data.clone(),
             },
-            weapon_extras,
         })
     }
 
@@ -510,7 +496,6 @@ impl LocalState {
             fl_duck_time: self.fl_duck_time,
             b_in_duck: self.b_in_duck,
             prev_weapon_id: self.prev_weapon_id,
-            weapon_extras: self.weapon_extras.clone(),
             movedir: self.movedir,
         }
     }
@@ -683,6 +668,11 @@ pub struct Predictor {
     rng: u32,
     sounds: Vec<PredictedSound>,
     weapon_events: Vec<PredictedWeaponEvent>,
+    /// The client's weapon objects, by weapon id: like the original's they belong to no state,
+    /// so what the server does not send carries over from one replayed command to the next.
+    weapon_objects: BTreeMap<i32, PredictWeaponExtras>,
+    /// The angles of the last view that was drawn.
+    view_angles: Option<Vec3>,
     view_anims: Vec<PredictedViewAnim>,
     /// Next monotonic local command sequence number assigned in [`push_cmd`](Self::push_cmd).
     next_cmd_seq: u64,
@@ -729,6 +719,8 @@ impl Predictor {
             rng: 0x2545_f491,
             sounds: Vec::new(),
             weapon_events: Vec::new(),
+            weapon_objects: BTreeMap::new(),
+            view_angles: None,
             view_anims: Vec::new(),
             next_cmd_seq: 1,
             last_processed_cmd_seq: 0,
@@ -868,6 +860,12 @@ impl Predictor {
     /// The sounds of the commands run for the first time since the last call.
     pub fn take_sounds(&mut self) -> Vec<PredictedSound> {
         std::mem::take(&mut self.sounds)
+    }
+
+    /// The angles of the view just drawn, punch and roll included. The shots of the next commands
+    /// leave along them, not along the command's own (`client.dll` `0x10047b70`).
+    pub fn set_view_angles(&mut self, angles: Vec3) {
+        self.view_angles = angles.is_finite().then_some(angles);
     }
 
     /// Local weapon events emitted for `runfuncs && cl_lw` steps since the last call.
@@ -1104,6 +1102,7 @@ impl Predictor {
             player_index: i32::from(inp.playernum),
             multiplayer: inp.max_clients > 1,
             movevars: inp.movevars,
+            server_origin: base.origin,
         };
 
         let mut time = frame.time;
@@ -1361,13 +1360,29 @@ impl Predictor {
                 .map_or(pm.onground, |p| p.info),
             _ => pm.onground,
         };
+        to.punchangle = weapon_step_punch(from, &to);
         if to.deadflag == 0 && to.health > 0.0 && to.iuser[0] == 0 {
             let on_ground = to.flags & FL_ONGROUND != 0;
             let ducking = to.flags & FL_DUCKING != 0;
-            let mut weapon_extras = std::mem::take(&mut to.weapon_extras);
-            predict_weapon_step_ex(
+            let first_new = self.weapon_events.len();
+            // `client.dll` `0x10014b50`: from the server's last position and the eye height on
+            // screen along the drawn view, and with the hull of a standing player, not a line.
+            let eye = ctx.server_origin + self.out.viewheight;
+            let aim = self.view_angles.unwrap_or(cmd.viewangles + from.punchangle);
+            let forward = angle_vectors(aim).0;
+            let mut knife_trace = |range: f32| {
+                let end = eye + forward * range;
+                if !in_world(eye) || !in_world(end) {
+                    return 1.0;
+                }
+                let physents = ctx.physents.physents_slice();
+                physent::player_trace(ctx.coll, physents, eye, end, 0, 0, -1).fraction
+            };
+            run_weapon_step(
                 &mut to,
-                &mut weapon_extras,
+                &mut self.weapon_objects,
+                *time,
+                &mut knife_trace,
                 cmd,
                 old_buttons,
                 random_seed,
@@ -1379,7 +1394,11 @@ impl Predictor {
                 &mut self.sounds,
                 &mut self.view_anims,
             );
-            to.weapon_extras = weapon_extras;
+            if let Some(angles) = self.view_angles {
+                for ev in &mut self.weapon_events[first_new..] {
+                    ev.args.angles = angles;
+                }
+            }
         }
         // `pfnPostRunCmd`: decay timers after `ItemPostFrame`.
         to.weapon.post_run_cmd(cmd.msec);
@@ -1395,6 +1414,8 @@ struct RunCtx<'a> {
     player_index: i32,
     multiplayer: bool,
     movevars: MoveVars,
+    /// Where the server had the player in the frame the replay starts from.
+    server_origin: Vec3,
 }
 
 /// The last command moved the player over [`TELEPORT_DISTANCE`] along an axis (hw.dll
@@ -2069,6 +2090,7 @@ mod tests {
             player_index: 0,
             multiplayer: true,
             movevars: MoveVars::default(),
+            server_origin: Vec3::ZERO,
         };
         let from = LocalState {
             movedir: Vec3::new(0.25, -0.5, 0.75),
@@ -2093,6 +2115,7 @@ mod tests {
             player_index: 0,
             multiplayer: true,
             movevars: MoveVars::default(),
+            server_origin: Vec3::ZERO,
         };
         let from = LocalState {
             basevelocity: Vec3::new(100.0, 0.0, 0.0),
@@ -2563,6 +2586,7 @@ mod tests {
                         player_index: 0,
                         multiplayer: true,
                         movevars: mv,
+                        server_origin: Vec3::ZERO,
                     };
                     let mut pm = setup_pmove(&ctx, &srv_state, &srv_cmd, true, ack_time);
                     {

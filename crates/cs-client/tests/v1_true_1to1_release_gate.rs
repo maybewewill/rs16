@@ -1096,7 +1096,7 @@ fn gate_2_dropped_weapon_g_and_cl_bob_on_dust2() {
 
     let run_angles = Vec3::new(0.0, flat_yaw, 0.0);
     let mut cam_z_samples = Vec::new();
-    let mut max_vm_delta_z = 0.0f32;
+    let mut bobs = (f32::MAX, f32::MIN);
     for step in 0..90 {
         let (fv, _) = step_view(
             &mut game,
@@ -1105,20 +1105,15 @@ fn gate_2_dropped_weapon_g_and_cl_bob_on_dust2() {
             make_cmd(run_angles, 250.0, 0.0, button::FORWARD, 10),
         );
         if (15..=65).contains(&step) {
-            // Mirror `app.rs:4090-4109`: `render_cam.position.z` NEVER adds `cl_bob`, while
-            // `vm_eye.z` applies `fv.bob` + `fov_z - 1.0` + `view_fwd * (fv.bob * 0.4)` + lag!
-            let render_cam_z = fv.eye.z;
-            cam_z_samples.push(render_cam_z);
-            let b = fv.bob;
-            let fov_z = if (fv.fov - 90.0).abs() < 0.5 {
-                1.0
-            } else {
-                0.0
-            };
-            let (view_fwd, _, _) = angle_vectors(run_angles);
-            let vm_eye_z =
-                render_cam_z + (b - 1.0 + fov_z) + view_fwd.z * (b * 0.4) + fv.viewmodel_lag.z;
-            max_vm_delta_z = max_vm_delta_z.max((vm_eye_z - render_cam_z).abs());
+            // Retail moves the eye and the gun together with the bob (`client.dll` `0x1006ab20`):
+            // without it the eye is steady, and the gun stays 1 + 1/32 below the camera.
+            let view = fv.refdef;
+            cam_z_samples.push(fv.eye.z);
+            bobs = (bobs.0.min(fv.bob), bobs.1.max(fv.bob));
+            assert!((view.eye.z - fv.eye.z - fv.bob).abs() < 1e-3);
+            let (forward, _, _) = angle_vectors(run_angles);
+            let gun_z = view.gun_origin.z - view.eye.z - forward.z * (fv.bob * 0.4);
+            assert!((gun_z + 1.031_25).abs() < 1e-3, "gun at {gun_z}");
         }
     }
     let mean_z = cam_z_samples.iter().copied().sum::<f32>() / cam_z_samples.len() as f32;
@@ -1129,11 +1124,11 @@ fn gate_2_dropped_weapon_g_and_cl_bob_on_dust2() {
         / cam_z_samples.len() as f32;
     assert!(
         var_z < 1e-6,
-        "render_cam.position.z must stay rock-steady (variance == 0.0) on flat ground, got var={var_z}"
+        "the eye without bob must stay steady on flat ground, got var={var_z}"
     );
     assert!(
-        max_vm_delta_z > 0.3,
-        "cl_bob must move vm_eye.z relative to render_cam.position.z by > 0.3u while running, got {max_vm_delta_z}"
+        bobs.1 - bobs.0 > 1.0,
+        "running must bob the camera, got {bobs:?}"
     );
 }
 
@@ -1459,6 +1454,8 @@ fn gate_3_third_person_and_first_person_mdl_animations_and_cl_corpse() {
             &[
                 ("mp_freezetime", "0"),
                 ("mp_startmoney", "16000"),
+                // The list takes longer than the default buy time.
+                ("mp_buytime", "10"),
                 ("bot_quota", "0"),
             ],
         );
@@ -1536,22 +1533,39 @@ fn gate_3_third_person_and_first_person_mdl_animations_and_cl_corpse() {
             );
 
             // Reload and assert reload animation triggers & clip refills!
+            // `ItemPostFrame` refuses `+reload` until the last shot's cycle is over.
+            let mut base_seq = None;
+            for _ in 0..200 {
+                let (fv, _) = step_view(
+                    &mut game,
+                    &mut view,
+                    Vec3::ZERO,
+                    make_cmd(Vec3::ZERO, 0.0, 0.0, 0, 10),
+                );
+                base_seq = fv.viewmodel.map(|v| v.sequence);
+                let weapon = &game.connection().predictor().prediction().weapon;
+                let ready = u8::try_from(weapon.weapon_id)
+                    .ok()
+                    .and_then(|id| weapon.weapons.get(&id))
+                    .is_some_and(|w| w.m_fl_next_primary_attack < 0.0);
+                if ready && weapon.next_attack <= 0.0 {
+                    break;
+                }
+            }
             let clip_before_reload = game
                 .connection()
                 .fx()
                 .hud
                 .current_weapon
                 .map_or(-1, |w| i32::from(w.clip));
-            let mut reload_anim_changed = false;
-            let base_seq = {
-                let (fv, _) = step_view(
-                    &mut game,
-                    &mut view,
-                    Vec3::ZERO,
-                    make_cmd(Vec3::ZERO, 0.0, 0.0, button::RELOAD, 10),
-                );
-                fv.viewmodel.map(|v| v.sequence)
-            };
+            let (fv, _) = step_view(
+                &mut game,
+                &mut view,
+                Vec3::ZERO,
+                make_cmd(Vec3::ZERO, 0.0, 0.0, button::RELOAD, 10),
+            );
+            // The prediction shows the reload with the command itself.
+            let mut reload_anim_changed = fv.viewmodel.map(|v| v.sequence) != base_seq;
             for _ in 0..420 {
                 let (fv, _) = step_view(
                     &mut game,

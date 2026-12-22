@@ -1,7 +1,7 @@
 //! GoldSrc client particle, weather (`ReceiveW`), and beam (`TE_BEAM*` / `TE_KILLBEAM`)
 //! simulation systems emitting geometry batches for [`FxRenderer`].
 
-use cs_clientcore::tempents::ParticleEffect;
+use cs_clientcore::tempents::{FxRandom, ParticleEffect};
 use cs_pm::collision::{
     CONTENTS_EMPTY, CONTENTS_SKY, CONTENTS_SOLID, CONTENTS_WATER, Hull, WorldCollision,
 };
@@ -13,31 +13,12 @@ use crate::render::beam_geom::{
 };
 use crate::render::fx_renderer::{FxBeam, FxPoint, FxTex};
 
-const MAX_PARTICLES: usize = 4096;
+pub mod retail;
 
-/// GoldSrc / Quake 256-entry RGB palette (normalized 0..1) for `color: u8` particle effects.
-pub fn goldsrc_palette_rgb(idx: u8) -> [f32; 3] {
-    let g = f32::from(idx & 15) / 15.0;
-    let ramp = idx >> 4;
-    match ramp {
-        0 => [0.06 + g * 0.85, 0.06 + g * 0.85, 0.06 + g * 0.85], // gray
-        1 => [0.22 + g * 0.55, 0.14 + g * 0.35, 0.08 + g * 0.22], // brown
-        2 => [0.18 + g * 0.55, 0.22 + g * 0.62, 0.32 + g * 0.65], // steel blue
-        3 => [0.12 + g * 0.35, 0.28 + g * 0.55, 0.10 + g * 0.28], // olive green
-        4 => [0.45 + g * 0.55, 0.08 + g * 0.25, 0.05 + g * 0.15], // red / blood
-        5 => [0.55 + g * 0.45, 0.42 + g * 0.45, 0.12 + g * 0.25], // gold / brass
-        6 => [0.65 + g * 0.35, 0.25 + g * 0.55, 0.04 + g * 0.30], // fire orange
-        7 => [0.48 + g * 0.42, 0.28 + g * 0.38, 0.18 + g * 0.30], // peach / skin
-        8 => [0.42 + g * 0.45, 0.26 + g * 0.40, 0.48 + g * 0.45], // lavender
-        9 => [0.45 + g * 0.45, 0.20 + g * 0.40, 0.38 + g * 0.45], // purple
-        10 => [0.35 + g * 0.45, 0.22 + g * 0.35, 0.14 + g * 0.28], // tan
-        11 => [0.15 + g * 0.40, 0.45 + g * 0.45, 0.48 + g * 0.48], // cyan
-        12 => [0.25 + g * 0.70, 0.25 + g * 0.70, 0.10 + g * 0.20], // yellow
-        13 => [0.10 + g * 0.35, 0.25 + g * 0.65, 0.65 + g * 0.35], // electric blue
-        14 => [0.85 + g * 0.15, 0.35 + g * 0.60, 0.08 + g * 0.35], // bright ember
-        _ => [0.85 + g * 0.15, 0.78 + g * 0.22, 0.55 + g * 0.45], // bright spark
-    }
-}
+use retail::{ParticleFrame, RetailParticles};
+
+/// Rain, snow and debug lines kept at once.
+const MAX_PARTICLES: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct Particle {
@@ -67,32 +48,6 @@ pub struct WeatherSplash {
     pub on_water: bool,
 }
 
-#[derive(Debug, Clone)]
-struct ParticleRng(u64);
-
-impl ParticleRng {
-    fn next_f32(&mut self) -> f32 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        ((x >> 40) as f32) / ((1u32 << 24) as f32)
-    }
-
-    fn range(&mut self, lo: f32, hi: f32) -> f32 {
-        lo + (hi - lo) * self.next_f32()
-    }
-
-    fn vec3(&mut self, half: f32) -> Vec3 {
-        Vec3::new(
-            self.range(-half, half),
-            self.range(-half, half),
-            self.range(-half, half),
-        )
-    }
-}
-
 fn push_particle(particles: &mut Vec<Particle>, p: Particle) {
     if particles.len() >= MAX_PARTICLES {
         particles.remove(0);
@@ -100,28 +55,19 @@ fn push_particle(particles: &mut Vec<Particle>, p: Particle) {
     particles.push(p);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn fx_particle(
-    origin: Vec3,
-    vel: Vec3,
-    accel: Vec3,
-    color: [f32; 4],
-    size: f32,
-    born: f64,
-    die: f64,
-    additive: bool,
-    streak_len: f32,
-) -> Particle {
+/// A line drawn for `life` seconds at full brightness (`TE_LINE`, `TE_BOX`).
+fn debug_line(start: Vec3, end: Vec3, color: [u8; 3], now: f64, life: f32) -> Particle {
+    let c = color.map(|v| f32::from(v) / 255.0);
     Particle {
-        origin,
-        vel,
-        accel,
-        color,
-        size,
-        born,
-        die,
-        additive,
-        streak_len,
+        origin: start,
+        vel: end - start,
+        accel: Vec3::ZERO,
+        color: [c[0], c[1], c[2], 1.0],
+        size: 1.2,
+        born: now,
+        die: now + f64::from(life.max(0.1)),
+        additive: true,
+        streak_len: 1.0,
         kill_z: f32::NEG_INFINITY,
         weather_kind: 0,
         hits_water: false,
@@ -251,8 +197,16 @@ pub fn clip_outdoor_weather_column(
 
 #[derive(Debug, Clone)]
 pub struct ParticleSystem {
+    /// Rain, snow and debug lines.
     particles: Vec<Particle>,
-    rng: ParticleRng,
+    /// Everything a shot, a hit or an explosion throws.
+    retail: RetailParticles,
+    tracer: TracerParams,
+    /// Where the last frame was seen from: an impact far away throws fewer grains.
+    eye: Vec3,
+    /// Client time of the last [`Self::draw_retail`].
+    last_drawn: Option<f64>,
+    rng: FxRandom,
     weather_accum: f32,
     pending_splashes: Vec<WeatherSplash>,
 }
@@ -267,7 +221,11 @@ impl ParticleSystem {
     pub fn new() -> Self {
         Self {
             particles: Vec::new(),
-            rng: ParticleRng(0x5EED_C516_9E37_79B9),
+            retail: RetailParticles::default(),
+            tracer: TracerParams::default(),
+            eye: Vec3::ZERO,
+            last_drawn: None,
+            rng: FxRandom::new(0x5EED_C516_9E37_79B9),
             weather_accum: 0.0,
             pending_splashes: Vec::new(),
         }
@@ -275,6 +233,8 @@ impl ParticleSystem {
 
     pub fn clear(&mut self) {
         self.particles.clear();
+        self.retail.clear();
+        self.last_drawn = None;
         self.weather_accum = 0.0;
         self.pending_splashes.clear();
     }
@@ -298,562 +258,89 @@ impl ParticleSystem {
     }
 
     pub fn len(&self) -> usize {
-        self.particles.len()
+        self.particles.len() + self.retail.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.particles.is_empty()
+        self.particles.is_empty() && self.retail.is_empty()
     }
 
-    /// Spawn GoldSrc particle burst/trail matching any `ParticleEffect` from `cs-clientcore::tempents`.
+    /// The dots and streaks of shots, hits and explosions.
+    pub fn retail(&self) -> &RetailParticles {
+        &self.retail
+    }
+
+    /// The tracer cvars; streaks of colour 4 follow them while they fly.
+    pub fn set_tracer_params(&mut self, params: TracerParams) {
+        self.tracer = params;
+    }
+
+    /// Where the frame just built is seen from.
+    pub fn set_eye(&mut self, eye: Vec3) {
+        self.eye = eye;
+    }
+
+    /// Starts a [`ParticleEffect`].
     pub fn spawn_effect(&mut self, now: f64, effect: &ParticleEffect) {
-        let rng = &mut self.rng;
-        let particles = &mut self.particles;
         match *effect {
-            ParticleEffect::Gunshot { position, count } => {
-                let n = usize::from(count.clamp(4, 32));
-                for _ in 0..n {
-                    let vel = rng.vec3(90.0) + Vec3::new(0.0, 0.0, rng.range(20.0, 90.0));
-                    let col = if rng.next_f32() < 0.45 {
-                        [1.0, 0.78, 0.35, 0.9]
-                    } else {
-                        [0.55, 0.52, 0.48, 0.7]
-                    };
-                    push_particle(
-                        particles,
-                        fx_particle(
-                            position + rng.vec3(3.0),
-                            vel,
-                            Vec3::new(0.0, 0.0, -400.0),
-                            col,
-                            1.6,
-                            now,
-                            now + f64::from(rng.range(0.15, 0.4)),
-                            col[0] > 0.9,
-                            0.02,
-                        ),
-                    );
-                }
-            }
-            ParticleEffect::BulletImpact { position } => {
-                for _ in 0..10 {
-                    let vel = rng.vec3(110.0) + Vec3::new(0.0, 0.0, 40.0);
-                    push_particle(
-                        particles,
-                        fx_particle(
-                            position,
-                            vel,
-                            Vec3::new(0.0, 0.0, -320.0),
-                            [0.85, 0.72, 0.42, 0.85],
-                            1.5,
-                            now,
-                            now + f64::from(rng.range(0.12, 0.3)),
-                            true,
-                            0.025,
-                        ),
-                    );
-                }
-            }
-            ParticleEffect::Sparks { position } | ParticleEffect::ArmorRicochet { position } => {
-                for _ in 0..14 {
-                    let vel = rng.vec3(160.0) + Vec3::new(0.0, 0.0, 70.0);
-                    push_particle(
-                        particles,
-                        fx_particle(
-                            position,
-                            vel,
-                            Vec3::new(0.0, 0.0, -480.0),
-                            [1.0, 0.88, 0.48, 1.0],
-                            1.4,
-                            now,
-                            now + f64::from(rng.range(0.2, 0.5)),
-                            true,
-                            0.035,
-                        ),
-                    );
-                }
-            }
-            ParticleEffect::Flicker { position } => {
-                for _ in 0..12 {
-                    let vel = rng.vec3(32.0) + Vec3::new(0.0, 0.0, 28.0);
-                    push_particle(
-                        particles,
-                        fx_particle(
-                            position + rng.vec3(8.0),
-                            vel,
-                            Vec3::new(0.0, 0.0, 20.0),
-                            [1.0, 0.65, 0.25, 0.9],
-                            2.2,
-                            now,
-                            now + 0.25,
-                            true,
-                            0.0,
-                        ),
-                    );
-                }
-            }
-            ParticleEffect::Explosion2 {
-                position,
-                color,
-                count,
-            } => {
-                let n = usize::from(count).clamp(8, 128);
-                for i in 0..n {
-                    let c = goldsrc_palette_rgb(color.wrapping_add((i & 7) as u8));
-                    let vel = rng.vec3(220.0) + Vec3::new(0.0, 0.0, 60.0);
-                    push_particle(
-                        particles,
-                        fx_particle(
-                            position + rng.vec3(8.0),
-                            vel,
-                            Vec3::new(0.0, 0.0, -300.0),
-                            [c[0], c[1], c[2], 0.95],
-                            2.4,
-                            now,
-                            now + f64::from(rng.range(0.35, 0.85)),
-                            false,
-                            0.0,
-                        ),
-                    );
-                }
-            }
-            ParticleEffect::SvcParticle {
-                origin: position,
-                color,
-                count,
-                ..
-            } => {
-                let n = (count as usize).clamp(8, 128);
-                for i in 0..n {
-                    let c = goldsrc_palette_rgb(color.wrapping_add((i & 7) as u8));
-                    let vel = rng.vec3(220.0) + Vec3::new(0.0, 0.0, 60.0);
-                    push_particle(
-                        particles,
-                        fx_particle(
-                            position + rng.vec3(8.0),
-                            vel,
-                            Vec3::new(0.0, 0.0, -300.0),
-                            [c[0], c[1], c[2], 0.95],
-                            2.4,
-                            now,
-                            now + f64::from(rng.range(0.35, 0.85)),
-                            false,
-                            0.0,
-                        ),
-                    );
-                }
-            }
-            ParticleEffect::BloodStream {
-                origin,
-                direction,
-                color,
-                count,
-            } => {
-                let c = goldsrc_palette_rgb(color);
-                let dir = direction.normalize_or_zero();
-                let n = usize::from(count.clamp(8, 48));
-                for _ in 0..n {
-                    let speed = rng.range(80.0, 220.0);
-                    let vel = dir * speed + rng.vec3(45.0);
-                    push_particle(
-                        particles,
-                        fx_particle(
-                            origin,
-                            vel,
-                            Vec3::new(0.0, 0.0, -520.0),
-                            [c[0].max(0.55), c[1] * 0.25, c[2] * 0.25, 0.92],
-                            2.0,
-                            now,
-                            now + f64::from(rng.range(0.3, 0.7)),
-                            false,
-                            0.015,
-                        ),
-                    );
-                }
-            }
-            ParticleEffect::Blood {
-                origin,
-                direction,
-                color,
-                speed,
-            } => {
-                let c = goldsrc_palette_rgb(color);
-                let dir = direction.normalize_or_zero();
-                let base_speed = f32::from(speed).max(30.0);
-                for _ in 0..16 {
-                    let vel = dir * base_speed + rng.vec3(50.0);
-                    push_particle(
-                        particles,
-                        fx_particle(
-                            origin,
-                            vel,
-                            Vec3::new(0.0, 0.0, -450.0),
-                            [c[0].max(0.5), c[1] * 0.3, c[2] * 0.25, 0.9],
-                            1.8,
-                            now,
-                            now + f64::from(rng.range(0.25, 0.6)),
-                            false,
-                            0.0,
-                        ),
-                    );
-                }
-            }
-            ParticleEffect::StreakSplash {
-                start,
-                direction,
-                color,
-                count,
-                speed,
-                random_velocity,
-            } => {
-                let c = goldsrc_palette_rgb(color);
-                let dir = direction.normalize_or_zero();
-                let base = f32::from(speed).max(40.0);
-                let jitter = f32::from(random_velocity).max(20.0);
-                let n = usize::from(count.clamp(4, 64));
-                for _ in 0..n {
-                    let vel = dir * base + rng.vec3(jitter);
-                    push_particle(
-                        particles,
-                        fx_particle(
-                            start,
-                            vel,
-                            Vec3::new(0.0, 0.0, -600.0),
-                            [c[0], c[1], c[2], 1.0],
-                            1.3,
-                            now,
-                            now + f64::from(rng.range(0.25, 0.55)),
-                            true,
-                            0.04,
-                        ),
-                    );
-                }
-            }
-            ParticleEffect::TarExplosion { position } => {
-                for _ in 0..48 {
-                    let vel = rng.vec3(180.0) + Vec3::new(0.0, 0.0, 90.0);
-                    let ember = rng.next_f32() < 0.35;
-                    push_particle(
-                        particles,
-                        fx_particle(
-                            position + rng.vec3(6.0),
-                            vel,
-                            Vec3::new(0.0, 0.0, -400.0),
-                            if ember {
-                                [1.0, 0.5, 0.15, 0.95]
-                            } else {
-                                [0.18, 0.16, 0.18, 0.9]
-                            },
-                            2.5,
-                            now,
-                            now + f64::from(rng.range(0.4, 1.0)),
-                            ember,
-                            0.0,
-                        ),
-                    );
-                }
-            }
-            ParticleEffect::LavaSplash { position } => {
-                for _ in 0..48 {
-                    let vel = rng.vec3(120.0) + Vec3::new(0.0, 0.0, rng.range(120.0, 260.0));
-                    push_particle(
-                        particles,
-                        fx_particle(
-                            position
-                                + Vec3::new(rng.range(-24.0, 24.0), rng.range(-24.0, 24.0), 0.0),
-                            vel,
-                            Vec3::new(0.0, 0.0, -350.0),
-                            [1.0, rng.range(0.25, 0.7), 0.08, 0.95],
-                            2.6,
-                            now,
-                            now + f64::from(rng.range(0.6, 1.4)),
-                            true,
-                            0.02,
-                        ),
-                    );
-                }
-            }
-            ParticleEffect::Teleport { position } => {
-                for _ in 0..40 {
-                    let angle = rng.range(0.0, std::f32::consts::TAU);
-                    let r = rng.range(12.0, 32.0);
-                    let origin = position
-                        + Vec3::new(angle.cos() * r, angle.sin() * r, rng.range(-24.0, 24.0));
-                    let vel = Vec3::new(
-                        angle.cos() * 40.0,
-                        angle.sin() * 40.0,
-                        rng.range(-20.0, 40.0),
-                    );
-                    push_particle(
-                        particles,
-                        fx_particle(
-                            origin,
-                            vel,
-                            Vec3::ZERO,
-                            [0.45, 0.85, 1.0, 0.9],
-                            2.2,
-                            now,
-                            now + f64::from(rng.range(0.3, 0.65)),
-                            true,
-                            0.0,
-                        ),
-                    );
-                }
-            }
-            ParticleEffect::Implosion {
-                position,
-                radius,
-                count,
-                life,
-            } => {
-                let rad = f32::from(radius).max(16.0);
-                let dur = life.max(0.2);
-                let n = usize::from(count.clamp(8, 128));
-                for _ in 0..n {
-                    let dir = rng.vec3(1.0).normalize_or(Vec3::X);
-                    let origin = position + dir * rad;
-                    let vel = (position - origin) / dur;
-                    push_particle(
-                        particles,
-                        fx_particle(
-                            origin,
-                            vel,
-                            Vec3::ZERO,
-                            [0.65, 0.9, 1.0, 0.95],
-                            2.0,
-                            now,
-                            now + f64::from(dur),
-                            true,
-                            0.03,
-                        ),
-                    );
-                }
-            }
-            ParticleEffect::LargeFunnel { position, flags } => {
-                let reverse = flags != 0;
-                for _ in 0..48 {
-                    let angle = rng.range(0.0, std::f32::consts::TAU);
-                    let rad = rng.range(8.0, 64.0);
-                    let origin = position
-                        + Vec3::new(angle.cos() * rad, angle.sin() * rad, rng.range(0.0, 64.0));
-                    let dir = if reverse {
-                        origin - position
-                    } else {
-                        position - origin
-                    };
-                    let vel = dir.normalize_or_zero() * 90.0;
-                    push_particle(
-                        particles,
-                        fx_particle(
-                            origin,
-                            vel,
-                            Vec3::ZERO,
-                            [0.25, 0.95, 0.4, 0.9],
-                            2.2,
-                            now,
-                            now + 0.8,
-                            true,
-                            0.02,
-                        ),
-                    );
-                }
-            }
-            ParticleEffect::ParticleBurst {
-                position,
-                radius,
-                color,
-                duration,
-            } => {
-                let c = goldsrc_palette_rgb(color);
-                let rad = f32::from(radius).max(8.0);
-                let dur = f64::from(duration.max(0.2));
-                for _ in 0..48 {
-                    let dir = rng.vec3(1.0).normalize_or(Vec3::Z);
-                    push_particle(
-                        particles,
-                        fx_particle(
-                            position + dir * rng.range(0.0, rad * 0.25),
-                            dir * (rad * 1.6),
-                            Vec3::new(0.0, 0.0, -120.0),
-                            [c[0], c[1], c[2], 0.95],
-                            2.4,
-                            now,
-                            now + dur,
-                            false,
-                            0.0,
-                        ),
-                    );
-                }
-            }
-            ParticleEffect::UserTracer {
-                origin,
-                velocity,
-                life,
-                color,
-                ..
-            } => {
-                let c = goldsrc_palette_rgb(color);
-                push_particle(
-                    particles,
-                    fx_particle(
-                        origin,
-                        velocity,
-                        Vec3::ZERO,
-                        [c[0].max(0.65), c[1].max(0.55), c[2], 0.95],
-                        1.5,
-                        now,
-                        now + f64::from(life.max(0.05)),
-                        true,
-                        0.06,
-                    ),
-                );
-            }
-            ParticleEffect::MultiGunshot {
-                origin,
-                direction,
-                x_noise,
-                y_noise,
-                count,
-            } => {
-                let dir = direction.normalize_or(Vec3::X);
-                let n = usize::from(count.clamp(1, 24));
-                for _ in 0..n {
-                    let spread = dir
-                        + Vec3::new(
-                            rng.range(-x_noise, x_noise),
-                            rng.range(-y_noise, y_noise),
-                            rng.range(-x_noise, x_noise),
-                        );
-                    push_particle(
-                        particles,
-                        fx_particle(
-                            origin,
-                            spread.normalize_or_zero() * 900.0,
-                            Vec3::ZERO,
-                            [1.0, 0.85, 0.45, 0.85],
-                            1.3,
-                            now,
-                            now + 0.14,
-                            true,
-                            0.04,
-                        ),
-                    );
-                }
-            }
             ParticleEffect::Line {
                 start,
                 end,
                 life,
                 color,
-            } => {
-                let col = [
-                    f32::from(color[0]) / 255.0,
-                    f32::from(color[1]) / 255.0,
-                    f32::from(color[2]) / 255.0,
-                    1.0,
-                ];
-                push_particle(
-                    particles,
-                    fx_particle(
-                        start,
-                        end - start,
-                        Vec3::ZERO,
-                        col,
-                        1.2,
-                        now,
-                        now + f64::from(life.max(0.1)),
-                        true,
-                        1.0,
-                    ),
-                );
-            }
-            ParticleEffect::ShowLine { start, end } => {
-                push_particle(
-                    particles,
-                    fx_particle(
-                        start,
-                        end - start,
-                        Vec3::ZERO,
-                        [1.0, 0.35, 0.35, 0.9],
-                        1.2,
-                        now,
-                        now + 1.0,
-                        true,
-                        1.0,
-                    ),
-                );
-            }
+            } => push_particle(
+                &mut self.particles,
+                debug_line(start, end, color, now, life),
+            ),
             ParticleEffect::Box {
                 min,
                 max,
                 life,
                 color,
             } => {
-                let col = [
-                    f32::from(color[0]) / 255.0,
-                    f32::from(color[1]) / 255.0,
-                    f32::from(color[2]) / 255.0,
-                    1.0,
-                ];
-                let die = now + f64::from(life.max(0.1));
-                let corners = [
-                    Vec3::new(min.x, min.y, min.z),
-                    Vec3::new(max.x, min.y, min.z),
-                    Vec3::new(max.x, max.y, min.z),
-                    Vec3::new(min.x, max.y, min.z),
-                    Vec3::new(min.x, min.y, max.z),
-                    Vec3::new(max.x, min.y, max.z),
-                    Vec3::new(max.x, max.y, max.z),
-                    Vec3::new(min.x, max.y, max.z),
-                ];
-                let edges = [
-                    (0, 1),
-                    (1, 2),
-                    (2, 3),
-                    (3, 0),
-                    (4, 5),
-                    (5, 6),
-                    (6, 7),
-                    (7, 4),
-                    (0, 4),
-                    (1, 5),
-                    (2, 6),
-                    (3, 7),
-                ];
-                for (a, b) in edges {
-                    push_particle(
-                        particles,
-                        fx_particle(
-                            corners[a],
-                            corners[b] - corners[a],
-                            Vec3::ZERO,
-                            col,
-                            1.1,
-                            now,
-                            die,
-                            true,
-                            1.0,
-                        ),
-                    );
+                let corner = |i: usize| {
+                    Vec3::new(
+                        if i & 1 == 0 { min.x } else { max.x },
+                        if i & 2 == 0 { min.y } else { max.y },
+                        if i & 4 == 0 { min.z } else { max.z },
+                    )
+                };
+                for a in 0..8usize {
+                    for bit in [1, 2, 4] {
+                        if a & bit == 0 {
+                            push_particle(
+                                &mut self.particles,
+                                debug_line(corner(a), corner(a | bit), color, now, life),
+                            );
+                        }
+                    }
                 }
             }
-            ParticleEffect::SmokeTrail { position } => {
-                push_particle(
-                    particles,
-                    fx_particle(
-                        position + rng.vec3(3.0),
-                        rng.vec3(10.0) + Vec3::new(0.0, 0.0, rng.range(16.0, 32.0)),
-                        Vec3::new(0.0, 0.0, 12.0),
-                        [0.58, 0.58, 0.58, 0.45],
-                        4.5,
-                        now,
-                        now + f64::from(rng.range(0.4, 0.9)),
-                        false,
-                        0.0,
-                    ),
-                );
-            }
+            _ => self
+                .retail
+                .spawn(now, effect, self.eye, &self.tracer, &mut self.rng),
         }
+    }
+
+    /// One frame of the dots and streaks: what died goes, the rest is drawn and then moved.
+    pub fn draw_retail(
+        &mut self,
+        now: f64,
+        gravity: f32,
+        palette: &dyn Fn(u8) -> [u8; 3],
+        beams: &mut Vec<FxBeam>,
+        points: &mut Vec<FxPoint>,
+    ) {
+        let dt = self.last_drawn.map_or(0.0, |last| (now - last).max(0.0)) as f32;
+        self.last_drawn = Some(now);
+        let frame = ParticleFrame {
+            now,
+            dt,
+            gravity,
+            tracer: &self.tracer,
+        };
+        self.retail
+            .frame(frame, &mut self.rng, palette, beams, points);
     }
 
     /// Spawn client-side weather particles around the camera from `ReceiveW` (`0` off, `1` rain, `2` snow).
@@ -897,9 +384,9 @@ impl ParticleSystem {
         let particles = &mut self.particles;
 
         for _ in 0..count {
-            let ox = rng.range(-384.0, 384.0);
-            let oy = rng.range(-384.0, 384.0);
-            let oz = rng.range(64.0, 256.0);
+            let ox = rng.float(-384.0, 384.0);
+            let oy = rng.float(-384.0, 384.0);
+            let oz = rng.float(64.0, 256.0);
             let x = camera_pos.x + ox;
             let y = camera_pos.y + oy;
             let mut spawn_z = camera_pos.z + oz;
@@ -918,8 +405,8 @@ impl ParticleSystem {
             }
 
             if !is_snow {
-                let vx = rng.range(-18.0, 18.0);
-                let vy = rng.range(-18.0, 18.0);
+                let vx = rng.float(-18.0, 18.0);
+                let vy = rng.float(-18.0, 18.0);
                 let vz = -650.0f32;
                 let max_life = if kill_z.is_finite() {
                     ((spawn_z - kill_z) / (-vz) + 0.05).clamp(0.05, 1.5)
@@ -944,8 +431,8 @@ impl ParticleSystem {
                     },
                 );
             } else {
-                let vx = rng.range(-28.0, 28.0);
-                let vy = rng.range(-28.0, 28.0);
+                let vx = rng.float(-28.0, 28.0);
+                let vy = rng.float(-28.0, 28.0);
                 let vz = -75.0f32;
                 let max_life = if kill_z.is_finite() {
                     ((spawn_z - kill_z) / (-vz) + 0.1).clamp(0.1, 4.0)
@@ -973,6 +460,7 @@ impl ParticleSystem {
         }
     }
 
+    /// Moves the rain, the snow and the debug lines.
     pub fn step(&mut self, now: f64, dt: f32) {
         let step_dt = dt.max(0.0);
         let mut new_splashes = Vec::new();
@@ -1046,6 +534,7 @@ impl ParticleSystem {
                     size: p.size,
                     color,
                     additive: p.additive,
+                    dot: false,
                 });
             }
         }
@@ -1567,6 +1056,7 @@ impl BeamSystem {
                 end,
                 width: b.width,
                 color,
+                color_end: color,
                 additive: b.additive,
                 tex,
                 frame,
@@ -1634,6 +1124,8 @@ impl BeamSystem {
                     };
                     let mut beam = mk(*org, *org + *vel * dt, 0.0, 1.0, color);
                     beam.tex = FxTex::Dot;
+                    // The tail is black: an additive streak fades in towards its head.
+                    beam.color = [0.0, 0.0, 0.0, 1.0];
                     out.push(beam);
                 }
             }
@@ -1667,18 +1159,26 @@ mod tests {
         ps.spawn_effect(
             1.0,
             &ParticleEffect::SmokeTrail {
-                position: Vec3::ZERO,
+                start: Vec3::ZERO,
+                end: Vec3::X,
             },
         );
+        // 10 grains, 12 streaks and one puff of smoke.
+        assert_eq!(ps.len(), 23);
         ps.step_weather(1.0, 0.1, 1, Vec3::ZERO);
-        assert!(ps.len() >= 22);
+        assert!(ps.weather_particle_count() > 0);
 
+        let grey = |i: u8| [i; 3];
         let mut beams = Vec::new();
         let mut points = Vec::new();
+        ps.draw_retail(1.0, 800.0, &grey, &mut beams, &mut points);
+        assert_eq!((beams.len(), points.len()), (12, 11));
+        beams.clear();
         ps.emit_fx(1.1, &mut beams, &mut points);
-        assert!(!beams.is_empty() && !points.is_empty());
+        assert!(!beams.is_empty());
 
         ps.step(5.0, 0.1);
+        ps.draw_retail(5.0, 800.0, &grey, &mut beams, &mut points);
         assert!(ps.is_empty());
     }
 
@@ -1874,8 +1374,10 @@ mod gap_152_tests {
         // Streak: tracerlength * 0.1 s * speed = 480 units ahead of the particle.
         assert!((b.end.x - b.start.x - 480.0).abs() < 1e-2);
         // Colour is tracer rgb * traceralpha at alpha 1.
-        assert!((b.color[0] - 0.4).abs() < 1e-6 && (b.color[2] - 0.2).abs() < 1e-6);
-        assert_eq!(b.color[3], 1.0);
+        assert!((b.color_end[0] - 0.4).abs() < 1e-6 && (b.color_end[2] - 0.2).abs() < 1e-6);
+        assert_eq!(b.color_end[3], 1.0);
+        // The tail adds nothing.
+        assert_eq!(b.color, [0.0, 0.0, 0.0, 1.0]);
         // After 0.5 s the particle is 3000 units further on.
         bs.step(10.5, &mut |_, _| None);
         out.clear();

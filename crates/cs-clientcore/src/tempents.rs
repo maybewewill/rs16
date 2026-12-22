@@ -489,7 +489,7 @@ pub enum ParticleEffect {
         direction: Vec3,
         color: u8,
         count: u16,
-        speed: u16,
+        speed: f32,
         random_velocity: u16,
     },
     /// `R_BulletImpactParticles`, from `TE_GUNSHOTDECAL`.
@@ -511,8 +511,6 @@ pub enum ParticleEffect {
     },
     /// `TE_LARGEFUNNEL`.
     LargeFunnel { position: Vec3, flags: u16 },
-    /// `TE_ARMOR_RICOCHET`.
-    ArmorRicochet { position: Vec3 },
     /// `TE_PARTICLEBURST`.
     ParticleBurst {
         position: Vec3,
@@ -527,14 +525,6 @@ pub enum ParticleEffect {
         life: f32,
         color: u8,
         length: u8,
-    },
-    /// `TE_MULTIGUNSHOT`.
-    MultiGunshot {
-        origin: Vec3,
-        direction: Vec3,
-        x_noise: f32,
-        y_noise: f32,
-        count: u8,
     },
     /// `TE_LINE`.
     Line {
@@ -559,8 +549,8 @@ pub enum ParticleEffect {
         count: u32,
         color: u8,
     },
-    /// `FTENT_SMOKETRAIL` smoke puff particle.
-    SmokeTrail { position: Vec3 },
+    /// `FTENT_SMOKETRAIL`: smoke along the way a piece took in one frame.
+    SmokeTrail { start: Vec3, end: Vec3 },
 }
 
 /// A dynamic light (`dlight_t`): a point light that decays.
@@ -1903,7 +1893,7 @@ impl TempEnts {
                 direction: *direction,
                 color: *color,
                 count: *count,
-                speed: *speed,
+                speed: f32::from(*speed),
                 random_velocity: *random_velocity,
             })),
             TempEffect::Dlight {
@@ -2269,9 +2259,6 @@ impl TempEnts {
                     t.die = now + 0.2;
                 }
                 ricochet_sound(&mut s, *position);
-                self.push_effect(RenderEffect::Particles(ParticleEffect::ArmorRicochet {
-                    position: *position,
-                }));
             }
             TempEffect::PlayerDecal {
                 player,
@@ -2497,10 +2484,14 @@ impl TempEnts {
                 count,
                 decal,
             } => {
-                // `R_MultiGunshot`: every shot is a circular-gaussian pellet traced 2048 units
-                // out of `origin`; each one that hits the world paints the message's decal.
-                let (right, up) = vector_vectors(*direction);
-                for _ in 0..*count {
+                // `R_MultiGunshot`: every shot is a circular-gaussian pellet traced 4096 units
+                // out of `origin`; each one that hits the world throws impact particles and
+                // paints the message's decal, and two in four whine. The message carries the
+                // direction in tenths and the spread in hundredths.
+                let direction = *direction / 10.0;
+                let (x_noise, y_noise) = (*x_noise / 100.0, *y_noise / 100.0);
+                let (right, up) = vector_vectors(direction);
+                for i in 0..*count {
                     let (x, y) = loop {
                         let x = s.rng.float(-0.5, 0.5) + s.rng.float(-0.5, 0.5);
                         let y = s.rng.float(-0.5, 0.5) + s.rng.float(-0.5, 0.5);
@@ -2508,11 +2499,17 @@ impl TempEnts {
                             break (x, y);
                         }
                     };
-                    let dir = *direction + right * (x * *x_noise) + up * (y * *y_noise);
-                    let end = *origin + dir * 2048.0;
+                    let dir = direction + right * (x * x_noise) + up * (y * y_noise);
+                    let end = *origin + dir * 4096.0;
                     if let Some(hit) = s.world.trace_line(*origin, end)
                         && hit.fraction < 1.0
                     {
+                        if i & 2 != 0 {
+                            ricochet_sound(&mut s, hit.end);
+                        }
+                        self.push_effect(RenderEffect::Particles(ParticleEffect::BulletImpact {
+                            position: hit.end,
+                        }));
                         self.push_effect(decal_effect(
                             s.precache,
                             hit.end,
@@ -2523,13 +2520,6 @@ impl TempEnts {
                         ));
                     }
                 }
-                self.push_effect(RenderEffect::Particles(ParticleEffect::MultiGunshot {
-                    origin: *origin,
-                    direction: *direction,
-                    x_noise: *x_noise,
-                    y_noise: *y_noise,
-                    count: *count,
-                }));
             }
             TempEffect::UserTracer {
                 origin,
@@ -2604,17 +2594,19 @@ impl TempEnts {
                     position: t.origin,
                 }));
             }
-            if t.has(ftent::SMOKETRAIL) && rng.long(0, 3) == 0 {
-                emitted.push(RenderEffect::Particles(ParticleEffect::SmokeTrail {
-                    position: t.origin,
-                }));
-            }
             if t.has(ftent::SPARKSHOWER) && t.velocity != Vec3::ZERO && rng.long(0, 2) == 0 {
                 emitted.push(RenderEffect::Particles(ParticleEffect::Sparks {
                     position: t.origin,
                 }));
             }
+            let start = t.origin;
             step_motion(t, time, dt, gravity, world, rng, sounds);
+            if t.has(ftent::SMOKETRAIL) {
+                emitted.push(RenderEffect::Particles(ParticleEffect::SmokeTrail {
+                    start,
+                    end: t.origin,
+                }));
+            }
             step_fade(t, time, dt);
             true
         });
@@ -3491,9 +3483,9 @@ mod tests {
         // Shooting straight down at a floor 100 units below.
         let effect = TempEffect::MultiGunshot {
             origin: Vec3::new(0.0, 0.0, 100.0),
-            direction: Vec3::NEG_Z,
-            x_noise: 0.2,
-            y_noise: 0.2,
+            direction: Vec3::NEG_Z * 10.0,
+            x_noise: 20.0,
+            y_noise: 20.0,
             count: 6,
             decal: 9,
         };

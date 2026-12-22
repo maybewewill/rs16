@@ -274,6 +274,7 @@ pub fn entity_beam_fx(
             end: p.end,
             width: e.state.scale,
             color: c,
+            color_end: c,
             additive: true,
             tex,
             frame: e.frame,

@@ -80,7 +80,6 @@ use cs_client::ui::{
     draw_showspeed, draw_top_left_console_overlays, should_draw_dynamic_crosshair,
 };
 use cs_client::view::{FrameView, ViewInputs, ViewStats};
-use cs_client::view_effects::{calc_view_idle, calc_viewmodel_angles};
 use cs_pm::collision::Hull;
 
 const MAX_FEED: usize = 5;
@@ -5126,45 +5125,16 @@ impl Cs16App {
             elights_slice,
         ) = if has_view {
             let v = &self.frame_view;
-            let punch_x = finite_or(v.punch.x, 0.0);
-            let punch_y = finite_or(v.punch.y, 0.0);
-            let punch_z = finite_or(v.punch.z, 0.0);
-            let v_idlescale = finite_or(self.cvars.get_f32("v_idlescale"), 0.0);
-            let idle = calc_view_idle(time_sec, v_idlescale);
-            // Retail CS 1.6 keeps the world camera eye steady during walking (`cl_bob` applies
-            // exclusively to the first-person viewmodel, NEVER to `render_cam.position.z`).
-            if let Some(ang) = v.view_angles_override {
-                render_cam.pitch_deg = finite_or(ang.x, 0.0).clamp(-89.0, 89.0);
-                render_cam.yaw_deg = finite_or(ang.y, 0.0).rem_euclid(360.0);
-                render_cam.roll_deg = finite_or(ang.z, 0.0).clamp(-90.0, 90.0);
-            } else {
-                render_cam.position += Vec3::new(
-                    finite_or(v.shake_origin.x, 0.0),
-                    finite_or(v.shake_origin.y, 0.0),
-                    finite_or(v.shake_origin.z, 0.0),
-                );
-                render_cam.pitch_deg =
-                    (finite_or(render_cam.pitch_deg, 0.0) + punch_x + idle.pitch)
-                        .clamp(-89.0, 89.0);
-                render_cam.yaw_deg =
-                    (finite_or(render_cam.yaw_deg, 0.0) + punch_y + idle.yaw).rem_euclid(360.0);
-                let death_roll = if !alive
-                    && observer_mode == 0
-                    && local_has_team
-                    && in_game
-                    && finite_or(v.roll_deg, 0.0).abs() < 1.0
-                {
-                    80.0
-                } else {
-                    0.0
-                };
-                render_cam.roll_deg = (punch_z
-                    + finite_or(v.roll_deg, 0.0)
-                    + death_roll
-                    + finite_or(v.shake_roll, 0.0)
-                    + idle.roll)
-                    .clamp(-90.0, 90.0);
+            // The first-person view set-up is finished in the view builder: the eye with bob, water,
+            // stairs, movers and shake, the angles with punch, roll and idle. Retail does not limit
+            // the angles after the punch.
+            let place = v.refdef;
+            if place.eye.is_finite() {
+                render_cam.position = place.eye;
             }
+            render_cam.pitch_deg = finite_or(place.angles.x, render_cam.pitch_deg);
+            render_cam.yaw_deg = finite_or(place.angles.y, render_cam.yaw_deg).rem_euclid(360.0);
+            render_cam.roll_deg = finite_or(place.angles.z, 0.0);
             if self.third_cam.third_person && v.view_angles_override.is_none() {
                 // `CL_CameraOffset`: the view sits `cam_ofs[2]` behind the eye along the camera
                 // angles and looks along them (no world trace: the camera can clip walls).
@@ -5175,43 +5145,17 @@ impl Cs16App {
                 render_cam.yaw_deg = angles[1].rem_euclid(360.0);
                 render_cam.roll_deg = 0.0;
             }
-            let base_fov = finite_or(v.fov, default_fov).clamp(10.0, 120.0);
-            fov = (base_fov + finite_or(v.underwater_fov_delta, 0.0)).clamp(10.0, 120.0);
+            let base_fov = finite_or(v.fov, default_fov).clamp(10.0, 150.0);
+            fov = (base_fov + finite_or(v.underwater_fov_delta, 0.0)).clamp(10.0, 150.0);
             let zoom_ratio = finite_or(self.cvars.get_f32("zoom_sensitivity_ratio"), 1.2).max(0.0);
             sensitivity_scale = compute_zoom_sens_scale(base_fov, default_fov, zoom_ratio);
             if let Some(vm) = &v.viewmodel {
-                let b = finite_or(v.bob, 0.0);
-                let fov_z = if (fov - 90.0).abs() < 0.5 || (fov - 110.0).abs() < 0.5 {
-                    1.0
-                } else if (fov - 100.0).abs() < 0.5 {
-                    2.0
-                } else if (fov - 80.0).abs() < 0.5 {
-                    0.5
-                } else {
-                    0.0
-                };
-                // `client.dll` `0x1006b52f..1006b7a0`: project `bob * 0.4` along full 3D view forward.
-                let (view_fwd, _, _) = cs_client::render::scene::angle_vectors(Vec3::new(
-                    render_cam.pitch_deg,
-                    render_cam.yaw_deg,
-                    render_cam.roll_deg,
-                ));
-                let vm_eye = render_cam.position
-                    + Vec3::new(0.0, 0.0, b - 1.0 + fov_z)
-                    + view_fwd * (b * 0.4)
-                    + v.viewmodel_lag;
-                let (vm_yaw, vm_pitch, vm_roll) = calc_viewmodel_angles(
-                    render_cam.yaw_deg,
-                    render_cam.pitch_deg,
-                    render_cam.roll_deg,
-                    b,
-                    idle,
-                );
+                let gun = place.gun_angles;
                 let xf = viewmodel_transform_with_angles(
-                    vm_eye,
-                    vm_yaw,
-                    vm_pitch,
-                    vm_roll,
+                    place.gun_origin + v.viewmodel_lag,
+                    gun.y,
+                    gun.x,
+                    gun.z,
                     Vec3::ZERO,
                     vm.right_hand,
                 );
@@ -5263,7 +5207,13 @@ impl Cs16App {
             1
         };
         let base_vm_fov = finite_or(self.cvars.get_f32("viewmodel_fov"), 90.0).clamp(50.0, 120.0);
-        let viewmodel_fov = (base_vm_fov * (fov / default_fov.max(1.0))).clamp(10.0, 120.0);
+        // Retail draws the gun with the world's projection; `viewmodel_fov` is ours, and its
+        // default 90 means exactly that.
+        let viewmodel_fov = if base_vm_fov == 90.0 {
+            fov
+        } else {
+            (base_vm_fov * (fov / default_fov.max(1.0))).clamp(10.0, 150.0)
+        };
         let decal_limit = self
             .cvars
             .get_i32("mp_decals")

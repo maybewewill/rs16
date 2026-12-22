@@ -152,7 +152,7 @@ fn viewmodel_mask_stats(with_vm: &[u8], without_vm: &[u8], width: usize) -> (usi
 }
 
 #[test]
-fn gap_216_app_render_cam_ignores_bob_while_viewmodel_moves_with_bob() {
+fn gap_216_app_camera_and_gun_ride_the_walk_bob() {
     let _gpu = cs_client::render::headless_gpu_test_lock();
     let (w, h) = (256u32, 192u32);
 
@@ -196,7 +196,7 @@ fn gap_216_app_render_cam_ignores_bob_while_viewmodel_moves_with_bob() {
     );
     assert!(
         (app_zero.frame_view.eye - app_bob.frame_view.eye).length() < 1e-4,
-        "deterministic lockstep apps must share identical camera eye: {:?} vs {:?}",
+        "deterministic lockstep apps must share the eye without bob: {:?} vs {:?}",
         app_zero.frame_view.eye,
         app_bob.frame_view.eye
     );
@@ -207,7 +207,7 @@ fn gap_216_app_render_cam_ignores_bob_while_viewmodel_moves_with_bob() {
     app_bob.headless_fixed_dt = Some(0.0);
 
     // 1. World-only render (`r_drawviewmodel 0`) uses `render_cam` directly.
-    //    If `render_cam.position.z` received `v.bob`, the world image would shift vertically.
+    //    Retail's eye rides the bob, so the world image shifts with it.
     //    Also verify wall-clock jitter (100 ms sleep between captures) does not perturb frozen
     //    headless captures (`headless_time_sec` stays deterministic).
     app_zero.cvars.set("r_drawviewmodel", "0");
@@ -222,22 +222,22 @@ fn gap_216_app_render_cam_ignores_bob_while_viewmodel_moves_with_bob() {
     );
     let world_bob = capture_frame_rgba(&mut app_bob);
     let world_diff = diff_pixel_count(&world_zero, &world_bob);
-    assert_eq!(
-        world_diff, 0,
-        "GAP-216: render_cam.position.z must NOT be affected by v.bob (world diff = {world_diff} px, bob = {})",
+    assert!(
+        world_diff > 1000,
+        "the camera must ride v.bob (world diff = {world_diff} px, bob = {})",
         app_bob.frame_view.bob
     );
 
-    // 2. Viewmodel render (`r_drawviewmodel 1`) applies `v.bob` to `vm_eye` + `calc_viewmodel_angles`.
-    //    The rendered frame must visibly move when bob is non-zero.
+    // 2. Viewmodel render (`r_drawviewmodel 1`) draws the gun at `refdef.gun_origin`.
+    //    The gun's own pixels must move too, so more of the frame changes than the world alone.
     app_zero.cvars.set("r_drawviewmodel", "1");
     app_bob.cvars.set("r_drawviewmodel", "1");
     let vm_zero = capture_frame_rgba(&mut app_zero);
     let vm_bob = capture_frame_rgba(&mut app_bob);
     let vm_diff = diff_pixel_count(&vm_zero, &vm_bob);
     assert!(
-        vm_diff > 100,
-        "GAP-216: viewmodel vm_eye must move with v.bob (diff = {vm_diff} px, bob = {})",
+        vm_diff > 100 && vm_diff != world_diff,
+        "GAP-216: the gun must move with v.bob (diff = {vm_diff} px, bob = {})",
         app_bob.frame_view.bob
     );
 }

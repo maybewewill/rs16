@@ -1,5 +1,5 @@
 //! Client-side weapon prediction (`cl_lw 1`), matching ReGameDLL_CS / HL client weapon
-//! state progression (`ItemPostFrame`, shared random spread, recoil punch, scope zoom,
+//! state progression (`ItemPostFrame`, shared random spread, the few client-side view kicks, scope zoom,
 //! silencer/burst toggles, reload, dryfire, and tactical shield draw/undraw).
 //!
 //! State transitions (`clip`, timers, `punchangle`, `fov`, `weapon_state`, `weaponanim`) run on
@@ -92,12 +92,10 @@ pub struct PredictedViewAnim {
 pub struct PredictWeaponExtras {
     pub accuracy: f32,
     pub shots_fired: i32,
-    pub direction: i32,
     pub last_fire: f32,
     pub has_fired: bool,
     pub time_since_fire: f32,
     pub delay_fire: bool,
-    pub decrease_shots_timer: f32,
     pub burst_shots_fired: i32,
     pub burst_timer: f32,
     pub burst_spread: f32,
@@ -116,6 +114,15 @@ pub struct PredictWeaponExtras {
     pub c4_drop_anim_sent: bool,
     /// Knife `m_iSwing` (`weapon_data_t.iuser1`): alternates the predicted slash sequence.
     pub swing: i32,
+    /// How far this command's slash and stab would get, 0 to 1 ([`run_weapon_step`] traces them).
+    pub knife_reach: [f32; 2],
+    /// How far the last knife attack of a new command got. A replayed attack takes this one, it
+    /// does not trace (`client.dll` `0x10014b50`).
+    pub knife_fraction: f32,
+    /// The time the next shot of a burst is due at ([`run_weapon_step`] keeps it).
+    pub burst_due: f32,
+    /// The time the bomb began to arm at ([`run_weapon_step`] keeps it).
+    pub c4_arm_start: f32,
 }
 
 impl Default for PredictWeaponExtras {
@@ -123,12 +130,10 @@ impl Default for PredictWeaponExtras {
         Self {
             accuracy: 0.2,
             shots_fired: 0,
-            direction: 0,
             last_fire: 0.0,
             has_fired: false,
             time_since_fire: 0.0,
             delay_fire: false,
-            decrease_shots_timer: 0.0,
             burst_shots_fired: 0,
             burst_timer: 0.0,
             burst_spread: 0.0,
@@ -141,6 +146,10 @@ impl Default for PredictWeaponExtras {
             c4_arm_elapsed: 0.0,
             c4_drop_anim_sent: false,
             swing: 0,
+            knife_reach: [1.0; 2],
+            knife_fraction: 1.0,
+            burst_due: 0.0,
+            c4_arm_start: 0.0,
         }
     }
 }
@@ -151,6 +160,8 @@ impl PredictWeaponExtras {
         let accuracy = weapon_spec(wid).map_or(0.2, |s| s.initial_accuracy());
         Self {
             accuracy,
+            // `CM4A1::Deploy` is the only one that sets it.
+            delay_fire: wid == weapon_id::M4A1,
             ..Self::default()
         }
     }
@@ -288,17 +299,6 @@ pub fn fire_bullets3_spread_offset(spread: f32, random_seed: u32) -> (f32, f32) 
     (x * spread, y * spread)
 }
 
-#[derive(Debug, Clone, Copy)]
-struct KickParams {
-    up_base: f32,
-    lateral_base: f32,
-    up_modifier: f32,
-    lateral_modifier: f32,
-    up_max: f32,
-    lateral_max: f32,
-    direction_change: i32,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AccFormula {
     CubedInt,
@@ -332,7 +332,6 @@ enum WeaponKind {
         acc_formula: AccFormula,
         deploy_accuracy: f32,
         reload_accuracy: f32,
-        kick_air_first: bool,
         cycle_time: f32,
         zoom_cycle_time: Option<f32>,
         silencer_bit: Option<i32>,
@@ -346,10 +345,6 @@ enum WeaponKind {
         air_base: f64,
         move_speed_thresh: f32,
         punch_scale: f32,
-        kick_stand: KickParams,
-        kick_duck: KickParams,
-        kick_move: KickParams,
-        kick_air: KickParams,
     },
     Sniper {
         cycle_time: f32,
@@ -579,7 +574,6 @@ fn weapon_spec(id: i32) -> Option<WeaponSpec> {
                 acc_formula: AccFormula::CubedInt,
                 deploy_accuracy: 0.15,
                 reload_accuracy: 0.0,
-                kick_air_first: true,
                 cycle_time: 0.07,
                 zoom_cycle_time: None,
                 silencer_bit: None,
@@ -593,42 +587,6 @@ fn weapon_spec(id: i32) -> Option<WeaponSpec> {
                 air_base: 0.0,
                 move_speed_thresh: 140.0,
                 punch_scale: 100.0,
-                kick_stand: KickParams {
-                    up_base: 0.775,
-                    lateral_base: 0.425,
-                    up_modifier: 0.2,
-                    lateral_modifier: 0.03,
-                    up_max: 3.0,
-                    lateral_max: 2.75,
-                    direction_change: 9,
-                },
-                kick_duck: KickParams {
-                    up_base: 0.75,
-                    lateral_base: 0.4,
-                    up_modifier: 0.175,
-                    lateral_modifier: 0.03,
-                    up_max: 2.75,
-                    lateral_max: 2.5,
-                    direction_change: 10,
-                },
-                kick_move: KickParams {
-                    up_base: 0.9,
-                    lateral_base: 0.45,
-                    up_modifier: 0.25,
-                    lateral_modifier: 0.035,
-                    up_max: 3.5,
-                    lateral_max: 2.75,
-                    direction_change: 7,
-                },
-                kick_air: KickParams {
-                    up_base: 1.3,
-                    lateral_base: 0.55,
-                    up_modifier: 0.4,
-                    lateral_modifier: 0.05,
-                    up_max: 4.75,
-                    lateral_max: 3.75,
-                    direction_change: 5,
-                },
             },
         },
         TMP => WeaponSpec {
@@ -646,7 +604,6 @@ fn weapon_spec(id: i32) -> Option<WeaponSpec> {
                 acc_formula: AccFormula::CubedInt,
                 deploy_accuracy: 0.2,
                 reload_accuracy: 0.2,
-                kick_air_first: true,
                 cycle_time: 0.07,
                 zoom_cycle_time: None,
                 silencer_bit: None,
@@ -660,42 +617,6 @@ fn weapon_spec(id: i32) -> Option<WeaponSpec> {
                 air_base: 0.0,
                 move_speed_thresh: 140.0,
                 punch_scale: 100.0,
-                kick_stand: KickParams {
-                    up_base: 0.725,
-                    lateral_base: 0.375,
-                    up_modifier: 0.15,
-                    lateral_modifier: 0.025,
-                    up_max: 2.75,
-                    lateral_max: 2.25,
-                    direction_change: 9,
-                },
-                kick_duck: KickParams {
-                    up_base: 0.7,
-                    lateral_base: 0.35,
-                    up_modifier: 0.125,
-                    lateral_modifier: 0.025,
-                    up_max: 2.5,
-                    lateral_max: 2.0,
-                    direction_change: 10,
-                },
-                kick_move: KickParams {
-                    up_base: 0.8,
-                    lateral_base: 0.4,
-                    up_modifier: 0.2,
-                    lateral_modifier: 0.03,
-                    up_max: 3.0,
-                    lateral_max: 2.5,
-                    direction_change: 7,
-                },
-                kick_air: KickParams {
-                    up_base: 1.1,
-                    lateral_base: 0.5,
-                    up_modifier: 0.35,
-                    lateral_modifier: 0.045,
-                    up_max: 4.5,
-                    lateral_max: 3.5,
-                    direction_change: 6,
-                },
             },
         },
         MP5N => WeaponSpec {
@@ -713,7 +634,6 @@ fn weapon_spec(id: i32) -> Option<WeaponSpec> {
                 acc_formula: AccFormula::Mp5SquaredF64,
                 deploy_accuracy: 0.0,
                 reload_accuracy: 0.0,
-                kick_air_first: true,
                 cycle_time: 0.075,
                 zoom_cycle_time: None,
                 silencer_bit: None,
@@ -727,42 +647,6 @@ fn weapon_spec(id: i32) -> Option<WeaponSpec> {
                 air_base: 0.0,
                 move_speed_thresh: 140.0,
                 punch_scale: 100.0,
-                kick_stand: KickParams {
-                    up_base: 0.25,
-                    lateral_base: 0.175,
-                    up_modifier: 0.125,
-                    lateral_modifier: 0.02,
-                    up_max: 2.25,
-                    lateral_max: 1.25,
-                    direction_change: 10,
-                },
-                kick_duck: KickParams {
-                    up_base: 0.225,
-                    lateral_base: 0.15,
-                    up_modifier: 0.1,
-                    lateral_modifier: 0.015,
-                    up_max: 2.0,
-                    lateral_max: 1.0,
-                    direction_change: 10,
-                },
-                kick_move: KickParams {
-                    up_base: 0.5,
-                    lateral_base: 0.275,
-                    up_modifier: 0.2,
-                    lateral_modifier: 0.03,
-                    up_max: 3.0,
-                    lateral_max: 2.0,
-                    direction_change: 10,
-                },
-                kick_air: KickParams {
-                    up_base: 0.9,
-                    lateral_base: 0.475,
-                    up_modifier: 0.35,
-                    lateral_modifier: 0.0425,
-                    up_max: 5.0,
-                    lateral_max: 3.0,
-                    direction_change: 6,
-                },
             },
         },
         UMP45 => WeaponSpec {
@@ -780,7 +664,6 @@ fn weapon_spec(id: i32) -> Option<WeaponSpec> {
                 acc_formula: AccFormula::SquaredInt,
                 deploy_accuracy: 0.0,
                 reload_accuracy: 0.0,
-                kick_air_first: true,
                 cycle_time: 0.1,
                 zoom_cycle_time: None,
                 silencer_bit: None,
@@ -794,42 +677,6 @@ fn weapon_spec(id: i32) -> Option<WeaponSpec> {
                 air_base: 0.0,
                 move_speed_thresh: 140.0,
                 punch_scale: 100.0,
-                kick_stand: KickParams {
-                    up_base: 0.275,
-                    lateral_base: 0.2,
-                    up_modifier: 0.15,
-                    lateral_modifier: 0.0225,
-                    up_max: 2.5,
-                    lateral_max: 1.5,
-                    direction_change: 10,
-                },
-                kick_duck: KickParams {
-                    up_base: 0.25,
-                    lateral_base: 0.175,
-                    up_modifier: 0.125,
-                    lateral_modifier: 0.02,
-                    up_max: 2.25,
-                    lateral_max: 1.25,
-                    direction_change: 10,
-                },
-                kick_move: KickParams {
-                    up_base: 0.55,
-                    lateral_base: 0.3,
-                    up_modifier: 0.225,
-                    lateral_modifier: 0.03,
-                    up_max: 3.5,
-                    lateral_max: 2.5,
-                    direction_change: 10,
-                },
-                kick_air: KickParams {
-                    up_base: 0.125,
-                    lateral_base: 0.65,
-                    up_modifier: 0.55,
-                    lateral_modifier: 0.0475,
-                    up_max: 5.5,
-                    lateral_max: 4.0,
-                    direction_change: 10,
-                },
             },
         },
         P90 => WeaponSpec {
@@ -847,7 +694,6 @@ fn weapon_spec(id: i32) -> Option<WeaponSpec> {
                 acc_formula: AccFormula::SquaredInt,
                 deploy_accuracy: 0.2,
                 reload_accuracy: 0.2,
-                kick_air_first: true,
                 cycle_time: 0.066,
                 zoom_cycle_time: None,
                 silencer_bit: None,
@@ -861,42 +707,6 @@ fn weapon_spec(id: i32) -> Option<WeaponSpec> {
                 air_base: 0.0,
                 move_speed_thresh: 170.0,
                 punch_scale: 100.0,
-                kick_stand: KickParams {
-                    up_base: 0.3,
-                    lateral_base: 0.225,
-                    up_modifier: 0.125,
-                    lateral_modifier: 0.02,
-                    up_max: 3.25,
-                    lateral_max: 1.25,
-                    direction_change: 8,
-                },
-                kick_duck: KickParams {
-                    up_base: 0.275,
-                    lateral_base: 0.2,
-                    up_modifier: 0.125,
-                    lateral_modifier: 0.02,
-                    up_max: 3.0,
-                    lateral_max: 1.0,
-                    direction_change: 9,
-                },
-                kick_move: KickParams {
-                    up_base: 0.45,
-                    lateral_base: 0.3,
-                    up_modifier: 0.2,
-                    lateral_modifier: 0.0275,
-                    up_max: 4.0,
-                    lateral_max: 2.25,
-                    direction_change: 7,
-                },
-                kick_air: KickParams {
-                    up_base: 0.9,
-                    lateral_base: 0.45,
-                    up_modifier: 0.35,
-                    lateral_modifier: 0.04,
-                    up_max: 5.25,
-                    lateral_max: 3.5,
-                    direction_change: 4,
-                },
             },
         },
         GALIL => WeaponSpec {
@@ -914,7 +724,6 @@ fn weapon_spec(id: i32) -> Option<WeaponSpec> {
                 acc_formula: AccFormula::CubedInt,
                 deploy_accuracy: 0.2,
                 reload_accuracy: 0.2,
-                kick_air_first: false,
                 cycle_time: 0.0875,
                 zoom_cycle_time: None,
                 silencer_bit: None,
@@ -928,42 +737,6 @@ fn weapon_spec(id: i32) -> Option<WeaponSpec> {
                 air_base: 0.04,
                 move_speed_thresh: 140.0,
                 punch_scale: 10_000_000.0,
-                kick_stand: KickParams {
-                    up_base: 0.65,
-                    lateral_base: 0.35,
-                    up_modifier: 0.25,
-                    lateral_modifier: 0.015,
-                    up_max: 3.5,
-                    lateral_max: 2.25,
-                    direction_change: 7,
-                },
-                kick_duck: KickParams {
-                    up_base: 0.6,
-                    lateral_base: 0.3,
-                    up_modifier: 0.2,
-                    lateral_modifier: 0.0125,
-                    up_max: 3.25,
-                    lateral_max: 2.0,
-                    direction_change: 7,
-                },
-                kick_move: KickParams {
-                    up_base: 1.0,
-                    lateral_base: 0.45,
-                    up_modifier: 0.28,
-                    lateral_modifier: 0.045,
-                    up_max: 3.75,
-                    lateral_max: 3.0,
-                    direction_change: 7,
-                },
-                kick_air: KickParams {
-                    up_base: 1.2,
-                    lateral_base: 0.5,
-                    up_modifier: 0.23,
-                    lateral_modifier: 0.15,
-                    up_max: 5.5,
-                    lateral_max: 3.5,
-                    direction_change: 6,
-                },
             },
         },
         FAMAS => WeaponSpec {
@@ -981,7 +754,6 @@ fn weapon_spec(id: i32) -> Option<WeaponSpec> {
                 acc_formula: AccFormula::CubedInt,
                 deploy_accuracy: 0.2,
                 reload_accuracy: 0.0,
-                kick_air_first: false,
                 cycle_time: 0.0825,
                 zoom_cycle_time: None,
                 silencer_bit: None,
@@ -995,42 +767,6 @@ fn weapon_spec(id: i32) -> Option<WeaponSpec> {
                 air_base: 0.03,
                 move_speed_thresh: 140.0,
                 punch_scale: 10_000_000.0,
-                kick_stand: KickParams {
-                    up_base: 0.625,
-                    lateral_base: 0.375,
-                    up_modifier: 0.25,
-                    lateral_modifier: 0.0125,
-                    up_max: 3.5,
-                    lateral_max: 2.25,
-                    direction_change: 8,
-                },
-                kick_duck: KickParams {
-                    up_base: 0.575,
-                    lateral_base: 0.325,
-                    up_modifier: 0.2,
-                    lateral_modifier: 0.011,
-                    up_max: 3.25,
-                    lateral_max: 2.0,
-                    direction_change: 8,
-                },
-                kick_move: KickParams {
-                    up_base: 1.0,
-                    lateral_base: 0.45,
-                    up_modifier: 0.275,
-                    lateral_modifier: 0.05,
-                    up_max: 4.0,
-                    lateral_max: 2.5,
-                    direction_change: 7,
-                },
-                kick_air: KickParams {
-                    up_base: 1.25,
-                    lateral_base: 0.45,
-                    up_modifier: 0.22,
-                    lateral_modifier: 0.18,
-                    up_max: 5.5,
-                    lateral_max: 4.0,
-                    direction_change: 5,
-                },
             },
         },
         AK47 => WeaponSpec {
@@ -1048,7 +784,6 @@ fn weapon_spec(id: i32) -> Option<WeaponSpec> {
                 acc_formula: AccFormula::CubedInt,
                 deploy_accuracy: 0.2,
                 reload_accuracy: 0.2,
-                kick_air_first: false,
                 cycle_time: 0.0955,
                 zoom_cycle_time: None,
                 silencer_bit: None,
@@ -1062,42 +797,6 @@ fn weapon_spec(id: i32) -> Option<WeaponSpec> {
                 air_base: 0.04,
                 move_speed_thresh: 140.0,
                 punch_scale: 100.0,
-                kick_stand: KickParams {
-                    up_base: 1.0,
-                    lateral_base: 0.375,
-                    up_modifier: 0.175,
-                    lateral_modifier: 0.0375,
-                    up_max: 5.75,
-                    lateral_max: 1.75,
-                    direction_change: 8,
-                },
-                kick_duck: KickParams {
-                    up_base: 0.9,
-                    lateral_base: 0.35,
-                    up_modifier: 0.15,
-                    lateral_modifier: 0.025,
-                    up_max: 5.5,
-                    lateral_max: 1.5,
-                    direction_change: 9,
-                },
-                kick_move: KickParams {
-                    up_base: 1.5,
-                    lateral_base: 0.45,
-                    up_modifier: 0.225,
-                    lateral_modifier: 0.05,
-                    up_max: 6.5,
-                    lateral_max: 2.5,
-                    direction_change: 7,
-                },
-                kick_air: KickParams {
-                    up_base: 2.0,
-                    lateral_base: 1.0,
-                    up_modifier: 0.5,
-                    lateral_modifier: 0.35,
-                    up_max: 9.0,
-                    lateral_max: 6.0,
-                    direction_change: 5,
-                },
             },
         },
         M4A1 => WeaponSpec {
@@ -1115,7 +814,6 @@ fn weapon_spec(id: i32) -> Option<WeaponSpec> {
                 acc_formula: AccFormula::CubedInt,
                 deploy_accuracy: 0.2,
                 reload_accuracy: 0.2,
-                kick_air_first: false,
                 cycle_time: 0.0875,
                 zoom_cycle_time: None,
                 silencer_bit: Some(WPNSTATE_M4A1_SILENCED),
@@ -1129,42 +827,6 @@ fn weapon_spec(id: i32) -> Option<WeaponSpec> {
                 air_base: 0.035,
                 move_speed_thresh: 140.0,
                 punch_scale: 100.0,
-                kick_stand: KickParams {
-                    up_base: 0.65,
-                    lateral_base: 0.35,
-                    up_modifier: 0.25,
-                    lateral_modifier: 0.015,
-                    up_max: 3.5,
-                    lateral_max: 2.25,
-                    direction_change: 7,
-                },
-                kick_duck: KickParams {
-                    up_base: 0.6,
-                    lateral_base: 0.3,
-                    up_modifier: 0.2,
-                    lateral_modifier: 0.0125,
-                    up_max: 3.25,
-                    lateral_max: 2.0,
-                    direction_change: 7,
-                },
-                kick_move: KickParams {
-                    up_base: 1.0,
-                    lateral_base: 0.45,
-                    up_modifier: 0.28,
-                    lateral_modifier: 0.045,
-                    up_max: 3.75,
-                    lateral_max: 3.0,
-                    direction_change: 7,
-                },
-                kick_air: KickParams {
-                    up_base: 1.2,
-                    lateral_base: 0.5,
-                    up_modifier: 0.23,
-                    lateral_modifier: 0.15,
-                    up_max: 5.5,
-                    lateral_max: 3.5,
-                    direction_change: 6,
-                },
             },
         },
         AUG => WeaponSpec {
@@ -1182,7 +844,6 @@ fn weapon_spec(id: i32) -> Option<WeaponSpec> {
                 acc_formula: AccFormula::CubedInt,
                 deploy_accuracy: 0.2,
                 reload_accuracy: 0.0,
-                kick_air_first: false,
                 cycle_time: 0.0825,
                 zoom_cycle_time: Some(0.135),
                 silencer_bit: None,
@@ -1196,42 +857,6 @@ fn weapon_spec(id: i32) -> Option<WeaponSpec> {
                 air_base: 0.035,
                 move_speed_thresh: 140.0,
                 punch_scale: 100.0,
-                kick_stand: KickParams {
-                    up_base: 0.625,
-                    lateral_base: 0.375,
-                    up_modifier: 0.25,
-                    lateral_modifier: 0.0125,
-                    up_max: 3.5,
-                    lateral_max: 2.25,
-                    direction_change: 8,
-                },
-                kick_duck: KickParams {
-                    up_base: 0.575,
-                    lateral_base: 0.325,
-                    up_modifier: 0.2,
-                    lateral_modifier: 0.011,
-                    up_max: 3.25,
-                    lateral_max: 2.0,
-                    direction_change: 8,
-                },
-                kick_move: KickParams {
-                    up_base: 1.0,
-                    lateral_base: 0.45,
-                    up_modifier: 0.275,
-                    lateral_modifier: 0.05,
-                    up_max: 4.0,
-                    lateral_max: 2.5,
-                    direction_change: 7,
-                },
-                kick_air: KickParams {
-                    up_base: 1.25,
-                    lateral_base: 0.45,
-                    up_modifier: 0.22,
-                    lateral_modifier: 0.18,
-                    up_max: 5.5,
-                    lateral_max: 4.0,
-                    direction_change: 5,
-                },
             },
         },
         SG552 => WeaponSpec {
@@ -1249,7 +874,6 @@ fn weapon_spec(id: i32) -> Option<WeaponSpec> {
                 acc_formula: AccFormula::CubedInt,
                 deploy_accuracy: 0.2,
                 reload_accuracy: 0.2,
-                kick_air_first: false,
                 cycle_time: 0.0825,
                 zoom_cycle_time: Some(0.135),
                 silencer_bit: None,
@@ -1263,42 +887,6 @@ fn weapon_spec(id: i32) -> Option<WeaponSpec> {
                 air_base: 0.035,
                 move_speed_thresh: 140.0,
                 punch_scale: 100.0,
-                kick_stand: KickParams {
-                    up_base: 0.625,
-                    lateral_base: 0.375,
-                    up_modifier: 0.25,
-                    lateral_modifier: 0.0125,
-                    up_max: 4.0,
-                    lateral_max: 2.25,
-                    direction_change: 9,
-                },
-                kick_duck: KickParams {
-                    up_base: 0.6,
-                    lateral_base: 0.35,
-                    up_modifier: 0.2,
-                    lateral_modifier: 0.0125,
-                    up_max: 3.7,
-                    lateral_max: 2.0,
-                    direction_change: 10,
-                },
-                kick_move: KickParams {
-                    up_base: 1.0,
-                    lateral_base: 0.45,
-                    up_modifier: 0.28,
-                    lateral_modifier: 0.04,
-                    up_max: 4.25,
-                    lateral_max: 2.5,
-                    direction_change: 7,
-                },
-                kick_air: KickParams {
-                    up_base: 1.25,
-                    lateral_base: 0.45,
-                    up_modifier: 0.22,
-                    lateral_modifier: 0.18,
-                    up_max: 6.0,
-                    lateral_max: 4.0,
-                    direction_change: 5,
-                },
             },
         },
         M249 => WeaponSpec {
@@ -1316,7 +904,6 @@ fn weapon_spec(id: i32) -> Option<WeaponSpec> {
                 acc_formula: AccFormula::CubedInt,
                 deploy_accuracy: 0.2,
                 reload_accuracy: 0.2,
-                kick_air_first: true,
                 cycle_time: 0.1,
                 zoom_cycle_time: None,
                 silencer_bit: None,
@@ -1330,42 +917,6 @@ fn weapon_spec(id: i32) -> Option<WeaponSpec> {
                 air_base: 0.045,
                 move_speed_thresh: 140.0,
                 punch_scale: 100.0,
-                kick_stand: KickParams {
-                    up_base: 0.8,
-                    lateral_base: 0.35,
-                    up_modifier: 0.3,
-                    lateral_modifier: 0.03,
-                    up_max: 3.75,
-                    lateral_max: 3.0,
-                    direction_change: 9,
-                },
-                kick_duck: KickParams {
-                    up_base: 0.75,
-                    lateral_base: 0.325,
-                    up_modifier: 0.25,
-                    lateral_modifier: 0.025,
-                    up_max: 3.5,
-                    lateral_max: 2.5,
-                    direction_change: 9,
-                },
-                kick_move: KickParams {
-                    up_base: 1.1,
-                    lateral_base: 0.5,
-                    up_modifier: 0.3,
-                    lateral_modifier: 0.06,
-                    up_max: 4.0,
-                    lateral_max: 3.0,
-                    direction_change: 8,
-                },
-                kick_air: KickParams {
-                    up_base: 1.8,
-                    lateral_base: 0.65,
-                    up_modifier: 0.45,
-                    lateral_modifier: 0.125,
-                    up_max: 5.0,
-                    lateral_max: 3.5,
-                    direction_change: 8,
-                },
             },
         },
         SCOUT => WeaponSpec {
@@ -1628,7 +1179,16 @@ pub fn apply_weapon_deploy_ex(
         ex.c4_arm_elapsed = 0.0;
         ex.c4_drop_anim_sent = false;
     }
-    extras.insert(new_wid, PredictWeaponExtras::for_weapon(new_wid));
+    let old = extras.get(&new_wid).copied().unwrap_or_default();
+    extras.insert(
+        new_wid,
+        PredictWeaponExtras {
+            last_fire: old.last_fire,
+            has_fired: old.has_fired,
+            time_since_fire: old.time_since_fire,
+            ..PredictWeaponExtras::for_weapon(new_wid)
+        },
+    );
     for w in state.weapon.weapons.values_mut() {
         w.m_f_in_reload = 0;
         w.m_f_in_special_reload = 0;
@@ -1668,7 +1228,8 @@ pub fn apply_weapon_deploy_ex(
     }
 }
 
-/// Runs one client-predicted weapon step (`cl_lw`) on `state` for `cmd` at `random_seed`.
+/// Runs one client-predicted weapon step (`cl_lw`) on `state` for `cmd` at `random_seed`, with the
+/// zoom and speed limit the step works with left in `state` ([`predict_weapon_step_ex`] drops them).
 /// Must run after `pm_move` and before `WeaponState::post_run_cmd(cmd.msec)` so timer checks
 /// match ReGameDLL_CS `PlayerPostThink -> ItemPostFrame -> decay_timers`.
 #[allow(clippy::too_many_arguments)]
@@ -1686,7 +1247,7 @@ pub fn predict_weapon_step(
     out_sounds: &mut Vec<PredictedSound>,
 ) {
     let mut ignored = Vec::new();
-    predict_weapon_step_ex(
+    predict_weapon_step_inner(
         state,
         extras,
         cmd,
@@ -1700,6 +1261,89 @@ pub fn predict_weapon_step(
         out_sounds,
         &mut ignored,
     );
+    sync_weapon_data_from_extras(state, extras);
+}
+
+/// What the weapon step of a command starts from and writes back (`HUD_PostRunCmd`, `client.dll`
+/// `0x10014c20`): the punch from before the command, so the decay the movement code gave it is
+/// lost and the view holds the server's kick until the next update. Without a weapon the step does
+/// not run and the decay stays.
+pub fn weapon_step_punch(before: &LocalState, moved: &LocalState) -> glam::Vec3 {
+    if weapon_spec(before.weapon.weapon_id).is_some() {
+        before.punchangle
+    } else {
+        moved.punchangle
+    }
+}
+
+/// The client's weapon step of one command as `HUD_PostRunCmd` (`client.dll` `0x10014c20`) runs
+/// it. `weapons` are the weapon objects of the client: every command, a replayed one too, loads
+/// the members `weapon_data_t` carries from the state it starts from, and all others (accuracy,
+/// the pending release, the burst, ...) stay as the last command that ran left them. `time` is
+/// the command's time, in the clock of the server's `m_flLastFire`. `knife_trace` gives how far a
+/// knife attack of a length gets before it meets something, 0 to 1.
+#[allow(clippy::too_many_arguments)]
+pub fn run_weapon_step(
+    state: &mut LocalState,
+    weapons: &mut BTreeMap<i32, PredictWeaponExtras>,
+    time: f64,
+    knife_trace: &mut dyn FnMut(f32) -> f32,
+    cmd: &GoldSrcUserCmd,
+    old_buttons: u16,
+    random_seed: u32,
+    on_ground: bool,
+    ducking: bool,
+    runfuncs: bool,
+    cl_lw: bool,
+    out_events: &mut Vec<PredictedWeaponEvent>,
+    out_sounds: &mut Vec<PredictedSound>,
+    out_view_anims: &mut Vec<PredictedViewAnim>,
+) {
+    let time = time as f32;
+    let dt = f32::from(cmd.msec) / 1000.0;
+    for slot in state.weapon.weapons.values().filter(|w| w.m_i_id != 0) {
+        weapons
+            .entry(slot.m_i_id)
+            .or_insert_with(|| PredictWeaponExtras::for_weapon(slot.m_i_id))
+            .reconcile_from_server(slot);
+    }
+    // The step counts spans and adds the command's length to them first; the original compares
+    // times, which do not run on while commands are replayed.
+    for ex in weapons.values_mut() {
+        ex.has_fired = ex.last_fire != 0.0;
+        ex.time_since_fire = time - ex.last_fire - dt;
+        ex.burst_timer = ex.burst_due - time + dt;
+        ex.c4_arm_elapsed = time - ex.c4_arm_start - dt;
+    }
+    if runfuncs
+        && cmd.buttons & (IN_ATTACK | IN_ATTACK2) != 0
+        && let Some(knife) = weapons.get_mut(&weapon_id::KNIFE)
+        && state.weapon.weapon_id == weapon_id::KNIFE
+    {
+        knife.knife_reach = [KNIFE_SLASH_RANGE, KNIFE_STAB_RANGE].map(knife_trace);
+    }
+    predict_weapon_step_ex(
+        state,
+        weapons,
+        cmd,
+        old_buttons,
+        random_seed,
+        on_ground,
+        ducking,
+        runfuncs,
+        cl_lw,
+        out_events,
+        out_sounds,
+        out_view_anims,
+    );
+    if let Some(ex) = weapons.get_mut(&state.weapon.weapon_id) {
+        if ex.has_fired && ex.time_since_fire == 0.0 {
+            ex.last_fire = time;
+        }
+        ex.burst_due = time + ex.burst_timer;
+        ex.c4_arm_start = time - ex.c4_arm_elapsed;
+    }
+    sync_weapon_data_from_extras(state, weapons);
 }
 
 /// Full client-predicted weapon step (`cl_lw`) that also records predicted viewmodel animations
@@ -1719,6 +1363,9 @@ pub fn predict_weapon_step_ex(
     out_sounds: &mut Vec<PredictedSound>,
     out_view_anims: &mut Vec<PredictedViewAnim>,
 ) {
+    // `HUD_PostRunCmd` writes neither back: the scope zoom and the speed limit of the gun change
+    // with the server's update.
+    let (fov, maxspeed) = (state.weapon.fov, state.maxspeed);
     predict_weapon_step_inner(
         state,
         extras,
@@ -1733,6 +1380,7 @@ pub fn predict_weapon_step_ex(
         out_sounds,
         out_view_anims,
     );
+    (state.weapon.fov, state.maxspeed) = (fov, maxspeed);
     sync_weapon_data_from_extras(state, extras);
 }
 
@@ -1800,9 +1448,6 @@ fn predict_weapon_step_inner(
     if extra.has_fired {
         extra.time_since_fire += dt;
     }
-    if extra.shots_fired > 0 {
-        extra.decrease_shots_timer = (extra.decrease_shots_timer - dt).max(-1.0);
-    }
     if extra.c4_arming {
         extra.c4_arm_elapsed += dt;
         state.maxspeed = 1.0;
@@ -1830,12 +1475,13 @@ fn predict_weapon_step_inner(
     // FireRemaining (Glock18 / FAMAS 3-round burst shots 2 & 3).
     if extra.burst_shots_fired > 0 {
         extra.burst_timer -= dt;
-        while extra.burst_shots_fired > 0 && extra.burst_timer <= 0.0 {
-            if w.m_i_clip <= 0 {
-                extra.burst_shots_fired = 0;
-                extra.burst_timer = 0.0;
-                break;
-            }
+        // One shot per command at most. `client.dll` (`0x10012930`) only tests the Glock's burst
+        // time against zero, so its last two rounds follow on the next two commands.
+        let due = wid == weapon_id::GLOCK18 || extra.burst_timer < 0.0;
+        if due && w.m_i_clip <= 0 {
+            extra.burst_shots_fired = 0;
+            extra.burst_timer = 0.0;
+        } else if due {
             w.m_i_clip -= 1;
             let spread = if wid == weapon_id::GLOCK18 {
                 0.05_f32
@@ -1845,11 +1491,8 @@ fn predict_weapon_step_inner(
             let (dx, dy) = fire_bullets3_spread_offset(spread, random_seed);
             if emit_fx {
                 let pre_punch = state.punchangle;
-                let punch_scale = if wid == weapon_id::GLOCK18 {
-                    100.0_f32
-                } else {
-                    10_000_000.0_f32
-                };
+                // `FireRemaining` (`0x100136c0`) scales the punch by 1e7 for both guns.
+                let punch_scale = 10_000_000.0_f32;
                 out_events.push(PredictedWeaponEvent {
                     event_name: spec.event_name,
                     args: EventArgs {
@@ -1871,7 +1514,8 @@ fn predict_weapon_step_inner(
                 extra.burst_shots_fired = 0;
                 extra.burst_timer = 0.0;
             } else {
-                extra.burst_timer += 0.1;
+                // A hair less, as the original compares rounded times.
+                extra.burst_timer = 0.1;
             }
         }
     }
@@ -2027,12 +1671,18 @@ fn predict_weapon_step_inner(
                 return;
             }
             WeaponKind::Knife => {
-                // `v_knife.mdl`: seq 5 = `stab_miss` (server overrides to 4 = `stab` on hit);
-                // `CKnife::Stab` miss waits 1.0s on both primary and secondary timers.
-                let stab_seq = 5;
-                // `CKnife::Stab` leaves `m_flTimeWeaponIdle` alone (vanilla).
-                w.m_fl_next_primary_attack = 1.0;
-                w.m_fl_next_secondary_attack = 1.0;
+                // `CKnife::Stab` (`client.dll` `0x1001c740`): `v_knife.mdl` 4 = `stab`, 5 =
+                // `stab_miss`. It leaves `m_flTimeWeaponIdle` alone.
+                if runfuncs {
+                    extra.knife_fraction = extra.knife_reach[1];
+                }
+                let (stab_seq, next) = if extra.knife_fraction < 1.0 {
+                    (4, 1.1)
+                } else {
+                    (5, 1.0)
+                };
+                w.m_fl_next_primary_attack = next;
+                w.m_fl_next_secondary_attack = next;
                 emit_view_anim(state, stab_seq, 0, emit_fx, out_view_anims);
                 if emit_fx {
                     out_events.push(PredictedWeaponEvent {
@@ -2072,7 +1722,15 @@ fn predict_weapon_step_inner(
     }
 
     // Primary attack.
-    if can_shoot && pressed_attack && !shield_drawn && w.m_fl_next_primary_attack <= 0.0 {
+    // An empty XM1014 goes on loading shells while the trigger is held.
+    let loading_shells =
+        wid == weapon_id::XM1014 && w.m_i_clip == 0 && w.m_f_in_special_reload != 0;
+    if can_shoot
+        && pressed_attack
+        && !shield_drawn
+        && !loading_shells
+        && w.m_fl_next_primary_attack <= 0.0
+    {
         match spec.kind {
             WeaponKind::Grenade => {
                 // `PrimaryAttack` pulls the pin (`seq 1 = pullpin`, 0.5s windup before release),
@@ -2127,13 +1785,22 @@ fn predict_weapon_step_inner(
                 return;
             }
             WeaponKind::Knife => {
-                // `v_knife.mdl`: alternates 6 (`midslash1`) / 7 (`midslash2`), miss 0.35s / 0.5s.
+                // `CKnife::Swing` (`client.dll` `0x1001ca10`), `v_knife.mdl`: alternates 6
+                // (`midslash1`) / 7 (`midslash2`), 0.4 s after a hit, 0.35 s after a miss.
+                if runfuncs {
+                    extra.knife_fraction = extra.knife_reach[0];
+                }
                 // `v_shield_knife.mdl`: `KNIFE_SHIELD_ATTACKHIT (2)`, 1.0s / 1.2s (`knife.rs:270-272`).
                 let (slash_seq, next_primary, next_secondary) = if holding_shield {
                     (2, 1.0, 1.2)
                 } else {
                     let seq = if extra.swing % 2 == 0 { 6 } else { 7 };
-                    (seq, 0.35, 0.5)
+                    let next = if extra.knife_fraction < 1.0 {
+                        0.4
+                    } else {
+                        0.35
+                    };
+                    (seq, next, 0.5)
                 };
                 extra.swing = extra.swing.wrapping_add(1);
                 w.m_fl_next_primary_attack = next_primary;
@@ -2164,6 +1831,9 @@ fn predict_weapon_step_inner(
                     w.m_fl_next_primary_attack = 1.0;
                     if w.m_f_in_special_reload == 0 && reserve > 0 {
                         w.m_f_in_special_reload = 1;
+                        if wid == weapon_id::XM1014 {
+                            w.m_fl_next_primary_attack = spec.reload_time;
+                        }
                         state.weapon.next_attack = spec.reload_time;
                         w.m_fl_next_secondary_attack = spec.reload_time;
                         w.m_fl_time_weapon_idle = spec.reload_time;
@@ -2197,7 +1867,6 @@ fn predict_weapon_step_inner(
                 state.punchangle.x -=
                     shared_random_long(random_seed.wrapping_add(1), lo, hi) as f32;
                 if emit_fx {
-                    // Shotguns have `aim_div == 0.0` in `events.rs`, so pass full `2.0 * pre_punch`.
                     // What the server's own `PLAYBACK_EVENT_FULL` carries: the M3 nothing, the
                     // XM1014 `m_vVecAiming` (never set: zero), `7`, `0` and "clip empty".
                     let xm1014 = wid == weapon_id::XM1014;
@@ -2205,7 +1874,7 @@ fn predict_weapon_step_inner(
                         event_name: spec.event_name,
                         args: EventArgs {
                             origin: state.origin,
-                            angles: cmd.viewangles + pre_punch * 2.0,
+                            angles: cmd.viewangles + pre_punch,
                             ducking: i32::from(ducking),
                             iparam1: if xm1014 { 7 } else { 0 },
                             bparam1: i32::from(xm1014 && w.m_i_clip == 0),
@@ -2236,7 +1905,14 @@ fn predict_weapon_step_inner(
                         return;
                     }
                 }
-                let time_diff = extra.time_since_fire;
+                // Before the first shot the last one lies at time zero, long ago.
+                let time_diff = if extra.has_fired {
+                    extra.time_since_fire
+                } else {
+                    NEVER_FIRED
+                };
+                // The attack function works the spread out before the fire function updates it.
+                let accuracy = extra.accuracy;
                 if extra.has_fired {
                     extra.accuracy -= (acc_decay_base - time_diff) * acc_decay_k;
                     if extra.accuracy > acc_high {
@@ -2266,7 +1942,7 @@ fn predict_weapon_step_inner(
                 } else {
                     coeffs[3]
                 };
-                let spread = (k * f64::from(1.0_f32 - extra.accuracy)) as f32;
+                let spread = (k * f64::from(1.0_f32 - accuracy)) as f32;
                 let eff_cycle = if is_burst {
                     burst_cycle_time.unwrap_or(cycle_time)
                 } else {
@@ -2293,10 +1969,10 @@ fn predict_weapon_step_inner(
                 let pre_punch = state.punchangle;
                 if emit_fx {
                     let args = if wid == weapon_id::ELITE {
-                        // Dual Elites have `aim_div == 0.0` in `events.rs`, so pass full `2.0 * pre_punch`.
+                        // Their handlers add no punch of their own to the angles.
                         EventArgs {
                             origin: state.origin,
-                            angles: cmd.viewangles + pre_punch * 2.0,
+                            angles: cmd.viewangles + pre_punch,
                             ducking: i32::from(ducking),
                             fparam1: time_diff,
                             fparam2: dx,
@@ -2307,9 +1983,7 @@ fn predict_weapon_step_inner(
                             ..Default::default()
                         }
                     } else {
-                        // `events.rs` divides `iparam1/2` by `100.0` and adds to `angles`, so
-                        // passing `cmd.viewangles + pre_punch` + `pre_punch * 100.0` matches
-                        // server `FireBullets3` `v_angle + 2.0 * punchangle` 1:1 (including Glock18!).
+                        // The handler adds these to the angles, which hold the punch once already.
                         EventArgs {
                             origin: state.origin,
                             angles: cmd.viewangles + pre_punch,
@@ -2330,9 +2004,14 @@ fn predict_weapon_step_inner(
                     };
                     out_events.push(PredictedWeaponEvent { event_name, args });
                 }
-                if wid != weapon_id::GLOCK18 {
+                // The USP, P228 and Glock leave the kick to the server.
+                if matches!(
+                    wid,
+                    weapon_id::DEAGLE | weapon_id::FIVESEVEN | weapon_id::ELITE
+                ) {
                     state.punchangle.x -= 2.0;
-                } else if is_burst {
+                }
+                if wid == weapon_id::GLOCK18 && is_burst {
                     extra.burst_shots_fired = 1;
                     extra.burst_timer = 0.1;
                     extra.burst_spread = 0.05;
@@ -2344,7 +2023,6 @@ fn predict_weapon_step_inner(
                 acc_base,
                 acc_cap,
                 acc_formula,
-                kick_air_first,
                 cycle_time,
                 zoom_cycle_time,
                 silencer_bit,
@@ -2358,10 +2036,6 @@ fn predict_weapon_step_inner(
                 air_base,
                 move_speed_thresh,
                 punch_scale,
-                kick_stand,
-                kick_duck,
-                kick_move,
-                kick_air,
                 ..
             } => {
                 let is_silenced = silencer_bit.is_some_and(|b| w.m_i_weapon_state & b != 0);
@@ -2451,26 +2125,7 @@ fn predict_weapon_step_inner(
                     });
                 }
 
-                let params = if kick_air_first {
-                    if !on_ground {
-                        kick_air
-                    } else if speed_2d > 0.0 {
-                        kick_move
-                    } else if ducking {
-                        kick_duck
-                    } else {
-                        kick_stand
-                    }
-                } else if speed_2d > 0.0 {
-                    kick_move
-                } else if !on_ground {
-                    kick_air
-                } else if ducking {
-                    kick_duck
-                } else {
-                    kick_stand
-                };
-                apply_kick_back(state, extra, params, random_seed);
+                // `KickBack` is empty in the client: the view kick comes with the server's update.
                 if wid == weapon_id::FAMAS && is_burst {
                     extra.burst_shots_fired = 1;
                     extra.burst_timer = 0.05;
@@ -2590,7 +2245,12 @@ fn predict_weapon_step_inner(
                             fparam1: fp1,
                             fparam2: fp2,
                             iparam1: (pre_punch.x * 100.0) as i32,
-                            iparam2: (pre_punch.y * 100.0) as i32,
+                            // `CAWP::AWPFire` sends the pitch twice.
+                            iparam2: if wid == weapon_id::AWP {
+                                (pre_punch.x * 100.0) as i32
+                            } else {
+                                (pre_punch.y * 100.0) as i32
+                            },
                             bparam1: i32::from(wid == weapon_id::SG550),
                             ..Default::default()
                         },
@@ -2621,19 +2281,14 @@ fn predict_weapon_step_inner(
     } else if !pressed_attack {
         if extra.delay_fire {
             extra.delay_fire = false;
-            if extra.shots_fired > 15 {
-                extra.shots_fired = 15;
+            // The client's `ItemPostFrame` (`client.dll` `0x10012930`) adds four on release and
+            // never counts down: only the server's next update lowers the number again.
+            if extra.shots_fired < 16 {
+                extra.shots_fired += 4;
             }
-            extra.decrease_shots_timer = 0.4;
         }
         if spec.is_pistol {
             extra.shots_fired = 0;
-        } else if !matches!(spec.kind, WeaponKind::Knife)
-            && extra.shots_fired > 0
-            && extra.decrease_shots_timer <= 0.0
-        {
-            extra.decrease_shots_timer = 0.0225;
-            extra.shots_fired -= 1;
         }
         extra.play_empty_sound = true;
     }
@@ -2641,7 +2296,13 @@ fn predict_weapon_step_inner(
     // Reload (`IN_RELOAD`).
     // `ItemPostFrame` refuses to reload mid-burst, and `DefaultReload`/`DefaultShotgunReload` with
     // no reserve ammo (`clientdata.vuser4.y`): no fake reloads at 0 reserve.
-    if pressed_reload
+    // An empty gun reloads by itself once the trigger is up.
+    let reload_empty = !pressed_attack
+        && !pressed_attack2
+        && w.m_i_clip == 0
+        && w.m_fl_next_primary_attack < 0.0
+        && !shield_drawn;
+    if (pressed_reload || reload_empty)
         && spec.max_clip > 0
         && w.m_i_clip < spec.max_clip
         && w.m_f_in_reload == 0
@@ -2672,7 +2333,14 @@ fn predict_weapon_step_inner(
                 }
                 state.weapon.next_attack = spec.reload_time;
                 w.m_fl_time_weapon_idle = spec.reload_time + 0.5;
-                let rel_seq = reload_anim_for_weapon(wid, w.m_i_weapon_state, holding_shield);
+                let mut rel_seq = reload_anim_for_weapon(wid, w.m_i_weapon_state, holding_shield);
+                // `CGlock18::Reload` draws one of two sequences (`reload`, `reload2`).
+                if wid == weapon_id::GLOCK18
+                    && !holding_shield
+                    && shared_random_long(random_seed, 0, 1) == 0
+                {
+                    rel_seq = 12;
+                }
                 emit_view_anim(state, rel_seq, 0, emit_fx, out_view_anims);
                 return;
             }
@@ -2684,7 +2352,10 @@ fn predict_weapon_step_inner(
         WeaponKind::Shotgun {
             reload_step_anim, ..
         } => {
-            if w.m_fl_time_weapon_idle <= 0.0 {
+            // `CXM1014::WeaponIdle` waits until the time is below zero.
+            if w.m_fl_time_weapon_idle < 0.0
+                || (wid != weapon_id::XM1014 && w.m_fl_time_weapon_idle == 0.0)
+            {
                 let insert_time = if wid == weapon_id::M3 { 0.45 } else { 0.30 };
                 if w.m_i_clip == 0
                     && w.m_f_in_special_reload == 0
@@ -2712,7 +2383,8 @@ fn predict_weapon_step_inner(
                 } else if w.m_f_in_special_reload == 2 {
                     w.m_i_clip = (w.m_i_clip + 1).min(spec.max_clip);
                     state.vuser[3].y = (state.vuser[3].y - 1.0).max(0.0);
-                    if w.m_i_clip < spec.max_clip {
+                    // The XM1014 notices the full tube one command later.
+                    if w.m_i_clip < spec.max_clip || wid == weapon_id::XM1014 {
                         w.m_f_in_special_reload = 1;
                     } else {
                         w.m_f_in_special_reload = 0;
@@ -2798,15 +2470,52 @@ fn predict_weapon_step_inner(
     // `WeaponIdle` across all remaining weapons (every retail `v_*.mdl` idle sequence has
     // `flags == 0` non-looping one-shot triggered when `m_fl_time_weapon_idle <= 0`).
     if w.m_f_in_reload == 0 && w.m_f_in_special_reload == 0 && w.m_fl_time_weapon_idle <= 0.0 {
+        let light_pistol = matches!(
+            wid,
+            weapon_id::P228 | weapon_id::FIVESEVEN | weapon_id::GLOCK18
+        ) && !holding_shield;
+        if light_pistol && w.m_i_clip == 0 {
+            return;
+        }
+        if light_pistol && wid == weapon_id::GLOCK18 {
+            let (seq, seconds) = match shared_random_float(random_seed, 0.0, 1.0) {
+                r if r <= 0.3 => (2, 3.0625),
+                r if r <= 0.6 => (0, 3.75),
+                _ => (1, 2.5),
+            };
+            w.m_fl_time_weapon_idle = seconds;
+            emit_view_anim(state, seq, 0, emit_fx, out_view_anims);
+            return;
+        }
         let idle_seq = if wid == weapon_id::ELITE && w.m_i_clip == 1 {
             1 // `ELITE_IDLE_LEFTEMPTY`
         } else {
             idle_anim_for_weapon(wid, w.m_i_weapon_state, holding_shield)
         };
-        w.m_fl_time_weapon_idle = if wid == weapon_id::USP { 60.0 } else { 20.0 };
+        w.m_fl_time_weapon_idle = match wid {
+            _ if light_pistol => 3.0625,
+            weapon_id::USP
+            | weapon_id::ELITE
+            | weapon_id::SCOUT
+            | weapon_id::AWP
+            | weapon_id::G3SG1
+            | weapon_id::SG550 => 60.0,
+            _ => 20.0,
+        };
+        // `CDEAGLE::WeaponIdle` only plays the drawn shield.
+        if wid == weapon_id::DEAGLE && !holding_shield {
+            return;
+        }
         emit_view_anim(state, idle_seq, 0, emit_fx, out_view_anims);
     }
 }
+
+/// Seconds since the last shot of a gun that has not fired yet.
+const NEVER_FIRED: f32 = 100.0;
+
+/// How far the client's knife reaches from the eyes.
+const KNIFE_SLASH_RANGE: f32 = 48.0;
+const KNIFE_STAB_RANGE: f32 = 32.0;
 
 /// `m_flTimeWeaponIdle` a shot leaves (the last assignment of each `wpn_*.cpp` fire function).
 fn fire_idle_time(wid: i32) -> f32 {
@@ -2817,7 +2526,7 @@ fn fire_idle_time(wid: i32) -> f32 {
         weapon_id::M4A1 => 1.5,
         weapon_id::M249 => 1.6,
         weapon_id::GLOCK18 => 2.5,
-        weapon_id::DEAGLE | weapon_id::AWP | weapon_id::G3SG1 | weapon_id::SG550 => 1.8,
+        weapon_id::DEAGLE | weapon_id::SCOUT | weapon_id::G3SG1 | weapon_id::SG550 => 1.8,
         _ => 2.0,
     }
 }
@@ -2829,41 +2538,6 @@ fn no_fire_underwater(wid: i32) -> bool {
         wid,
         weapon_id::GALIL | weapon_id::FAMAS | weapon_id::M3 | weapon_id::XM1014
     )
-}
-
-fn apply_kick_back(
-    state: &mut LocalState,
-    extra: &mut PredictWeaponExtras,
-    p: KickParams,
-    random_seed: u32,
-) {
-    let shots = extra.shots_fired as f32;
-    let (kick_up, kick_lateral) = if extra.shots_fired == 1 {
-        (p.up_base, p.lateral_base)
-    } else {
-        (
-            shots * p.up_modifier + p.up_base,
-            shots * p.lateral_modifier + p.lateral_base,
-        )
-    };
-    state.punchangle.x -= kick_up;
-    if state.punchangle.x < -p.up_max {
-        state.punchangle.x = -p.up_max;
-    }
-    if extra.direction == 1 {
-        state.punchangle.y += kick_lateral;
-        if state.punchangle.y > p.lateral_max {
-            state.punchangle.y = p.lateral_max;
-        }
-    } else {
-        state.punchangle.y -= kick_lateral;
-        if state.punchangle.y < -p.lateral_max {
-            state.punchangle.y = -p.lateral_max;
-        }
-    }
-    if shared_random_long(random_seed, 0, p.direction_change) == 0 {
-        extra.direction = i32::from(extra.direction == 0);
-    }
 }
 
 #[cfg(test)]
@@ -2933,6 +2607,206 @@ mod tests {
             w.m_fl_time_weapon_idle = 0.0;
         }
         (state, extras)
+    }
+
+    /// Every gun and mode held down for 260 commands, against the numbers the original
+    /// `HUD_PostRunCmd` (`client.dll` `0x10014c20`) gave in an emulator for the same buttons and
+    /// seeds. The movement code's decayed punch (here a made-up one) must never survive the step.
+    #[test]
+    fn the_view_kick_matches_the_original_weapon_step_shot_by_shot() {
+        let mut lines = include_str!("../tests/data/weapon_kick_series.txt").lines();
+        let (mut runs, mut shots) = (0, 0);
+        while let Some(head) = lines.next() {
+            let h: Vec<i32> = head
+                .strip_prefix("W ")
+                .expect("a run starts here")
+                .split(' ')
+                .map(|n| n.parse().unwrap())
+                .collect();
+            let (wid, weapon_state, on_ground, clip) = (h[0], h[1], h[2] != 0, h[3]);
+            let mut expected = Vec::new();
+            let end = loop {
+                let line = lines.next().expect("a run has an end");
+                if let Some(end) = line.strip_prefix("E ") {
+                    break end;
+                }
+                expected.push(line);
+            };
+            let (mut state, mut extras) = init_weapon_state(wid, clip, false);
+            state
+                .weapon
+                .weapons
+                .get_mut(&(wid as u8))
+                .unwrap()
+                .m_i_weapon_state = weapon_state;
+            state.punchangle = glam::Vec3::new(-3.0, 1.0, 0.0);
+            let single = matches!(wid, 1 | 10 | 11 | 16 | 17 | 26);
+            let (mut got, mut old_buttons) = (Vec::new(), 0);
+            for i in 0..260_u32 {
+                let mut to = state.clone();
+                to.punchangle = glam::Vec3::new(-9.0, 9.0, 9.0);
+                to.punchangle = weapon_step_punch(&state, &to);
+                let cmd = GoldSrcUserCmd {
+                    msec: 10,
+                    buttons: if single && i % 2 == 1 { 0 } else { IN_ATTACK },
+                    ..Default::default()
+                };
+                let mut events = Vec::new();
+                predict_weapon_step(
+                    &mut to,
+                    &mut extras,
+                    &cmd,
+                    old_buttons,
+                    100 + i,
+                    on_ground,
+                    false,
+                    true,
+                    true,
+                    &mut events,
+                    &mut Vec::new(),
+                );
+                to.weapon.post_run_cmd(10);
+                old_buttons = cmd.buttons;
+                state = to;
+                for e in events.iter().filter(|_| wid != weapon_id::KNIFE) {
+                    got.push((i, state.punchangle, e.args.iparam1, e.args.iparam2));
+                }
+            }
+            let what = format!("weapon {wid} state {weapon_state} on ground {on_ground}");
+            assert_eq!(got.len(), expected.len(), "{what}: shots {got:?}");
+            for ((i, punch, i1, i2), line) in got.into_iter().zip(expected) {
+                let v: Vec<f32> = line.split(' ').map(|n| n.parse().unwrap()).collect();
+                // The FAMAS times its burst with rounded sums of the clock, which starts elsewhere
+                // here: one 10 ms command of play.
+                let slack = u32::from(wid == weapon_id::FAMAS && weapon_state != 0);
+                assert!(
+                    i.abs_diff(v[0] as u32) <= slack,
+                    "{what}: {i} against {line}"
+                );
+                assert!(
+                    (punch.x - v[1]).abs() < 1e-4 && (punch.y - v[2]).abs() < 1e-4,
+                    "{what}, command {i}: {punch:?} against {line}"
+                );
+                assert_eq!((i1 as f32, i2 as f32), (v[3], v[4]), "{what}, command {i}");
+                shots += 1;
+            }
+            let end: Vec<f32> = end.split(' ').map(|n| n.parse().unwrap()).collect();
+            assert!(
+                (state.punchangle.x - end[0]).abs() < 1e-4,
+                "{what}: at the end"
+            );
+            assert!(
+                (state.punchangle.y - end[1]).abs() < 1e-4,
+                "{what}: at the end"
+            );
+            runs += 1;
+        }
+        assert_eq!(runs, 66);
+        assert!(shots > 900, "{shots}");
+    }
+
+    /// A client that repeats its last six commands every frame, as with 60 ms of latency, against
+    /// `HUD_PostRunCmd` run the same way in an emulator: when each gun shoots and with which
+    /// spread. Accuracy is no part of the state a replay starts from, so a repeated pistol shot
+    /// costs accuracy again.
+    #[test]
+    fn replayed_commands_leave_the_accuracy_the_original_has() {
+        const LAG: usize = 6;
+        let mut lines = include_str!("../tests/data/weapon_replay_shots.txt")
+            .lines()
+            .peekable();
+        let (mut runs, mut shots) = (0, 0);
+        while let Some(head) = lines.next() {
+            let h: Vec<f64> = head
+                .strip_prefix("W ")
+                .expect("a run starts here")
+                .split(' ')
+                .map(|n| n.parse().unwrap())
+                .collect();
+            let (wid, weapon_state, on_ground) = (h[0] as i32, h[1] as i32, h[2] != 0.0);
+            let what = format!("weapon {wid} state {weapon_state} on ground {on_ground}");
+            let (mut state, _) = init_weapon_state(wid, h[3] as i32, false);
+            let slot = state.weapon.weapons.get_mut(&(wid as u8)).unwrap();
+            slot.m_i_weapon_state = weapon_state;
+            slot.m_f_in_zoom = h[5] as i32;
+            let single = matches!(wid, 1 | 10 | 11 | 16 | 17 | 26);
+            let buttons = |i: usize| {
+                if single && i % 2 == 1 { 0 } else { IN_ATTACK }
+            };
+            let step = |state: &mut LocalState,
+                        weapons: &mut BTreeMap<i32, PredictWeaponExtras>,
+                        i: usize,
+                        runfuncs: bool| {
+                let cmd = GoldSrcUserCmd {
+                    msec: 10,
+                    buttons: buttons(i),
+                    ..Default::default()
+                };
+                let mut events = Vec::new();
+                run_weapon_step(
+                    state,
+                    weapons,
+                    h[4] + i as f64 * 0.01,
+                    &mut |_| 1.0,
+                    &cmd,
+                    if i == 0 { 0 } else { buttons(i - 1) },
+                    100 + i as u32,
+                    on_ground,
+                    false,
+                    runfuncs,
+                    true,
+                    &mut events,
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                );
+                state.weapon.post_run_cmd(10);
+                events
+            };
+            // The gun was drawn long before, so the pause after the draw is over.
+            let drawn = || {
+                let mut ex = PredictWeaponExtras::for_weapon(wid);
+                ex.delay_fire = false;
+                BTreeMap::from([(wid, ex)])
+            };
+            // What the server acknowledges: each command run once.
+            let (mut acked, mut server) = (vec![state.clone()], drawn());
+            for i in 0..240 {
+                step(&mut state, &mut server, i, false);
+                acked.push(state.clone());
+            }
+            let mut weapons = drawn();
+            for i in 0..240 {
+                let from = i.max(LAG) - LAG;
+                let mut state = acked[from].clone();
+                for old in from..i {
+                    step(&mut state, &mut weapons, old, false);
+                }
+                for e in step(&mut state, &mut weapons, i, true) {
+                    let line = lines.next().unwrap_or_default();
+                    let v: Vec<f32> = line.split(' ').filter_map(|n| n.parse().ok()).collect();
+                    assert_eq!(v.len(), 5, "{what}: a shot too many at {i}, {line}");
+                    assert_eq!(i, v[0] as usize, "{what}: {line}");
+                    // The first shot of the Elites: a long time after none at all.
+                    let long = |t: f32| t.min(NEVER_FIRED);
+                    assert!(
+                        (long(e.args.fparam1) - long(v[1])).abs() < 2e-5
+                            && (e.args.fparam2 - v[2]).abs() < 2e-5,
+                        "{what}, command {i}: {} {} against {line}",
+                        e.args.fparam1,
+                        e.args.fparam2
+                    );
+                    shots += 1;
+                }
+            }
+            assert!(
+                lines.peek().is_none_or(|l| l.starts_with("W ")),
+                "{what}: a shot is missing, {:?}",
+                lines.peek()
+            );
+            runs += 1;
+        }
+        assert_eq!(runs, 56);
+        assert_eq!(shots, 1040);
     }
 
     fn gap_114_fire_once(
@@ -3069,8 +2943,8 @@ mod tests {
             (weapon_id::GLOCK18, 2.5),
             (weapon_id::USP, 2.0),
             (weapon_id::P228, 2.0),
-            (weapon_id::AWP, 1.8),
-            (weapon_id::SCOUT, 2.0),
+            (weapon_id::AWP, 2.0),
+            (weapon_id::SCOUT, 1.8),
             (weapon_id::G3SG1, 1.8),
             (weapon_id::SG550, 1.8),
         ];

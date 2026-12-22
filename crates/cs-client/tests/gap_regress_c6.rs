@@ -99,42 +99,33 @@ fn gap_130_client_reload_sound_path_matches_retail_polarity_and_wavs() {
 }
 
 #[test]
-fn gap_216_bob_state_accumulates_grounded_only_and_freezes_airborne() {
+fn gap_216_bob_clock_runs_airborne_and_holds_while_the_client_time_stands() {
+    // `client.dll` `0x1006ab20` only stops the clock for `onground == -1`, and `hw.dll`
+    // `0x10231a59` hands it 0 or 1, so a jump does not stop the bob.
     let mut bob = BobState::default();
     let params = BobParams::default();
     let vel = Vec3::new(250.0, 0.0, 0.0);
 
-    let b1 = bob.calc(0.10, vel, true, &params);
+    let b1 = bob.calc(0.10, 1.10, vel, &params);
     assert!(b1 > 0.0);
     assert!((bob.bobtime() - 0.10).abs() < 1e-6);
 
-    // Airborne: `bobtime` must NOT advance and `last_bob` stays frozen (no phase snap).
-    let b_air1 = bob.calc(0.25, vel, false, &params);
-    let b_air2 = bob.calc(0.50, vel, false, &params);
-    assert_eq!(b_air1, b1);
-    assert_eq!(b_air2, b1);
-    assert!(
-        (bob.bobtime() - 0.10).abs() < 1e-6,
-        "airborne frames must not advance bobtime: {}",
-        bob.bobtime()
-    );
+    // The same client time (paused): the last value, the clock stands.
+    assert_eq!(bob.calc(0.10, 1.10, vel, &params), b1);
+    assert!((bob.bobtime() - 0.10).abs() < 1e-6);
 
-    // Zero/negative dt paused frame also freezes bob.
-    assert_eq!(bob.calc(0.0, vel, true, &params), b1);
-
-    // Landing continues from the frozen `bobtime` (0.10 + 0.05 = 0.15) with no wall-clock snap.
-    let _b_land = bob.calc(0.05, vel, true, &params);
+    // The next frame goes on from there, on the ground or not.
+    assert_ne!(bob.calc(0.05, 1.15, vel, &params), b1);
     assert!((bob.bobtime() - 0.15).abs() < 1e-6);
 }
 
 #[test]
-fn gap_216_view_builder_keeps_bob_off_camera_eye_tracks_simorg_stairs_and_lag_defaults_zero() {
+fn gap_216_view_builder_bobs_camera_and_gun_tracks_simorg_stairs_and_lag_defaults_zero() {
     // 1. `cl_viewmodel_lag` defaults to `"0"`.
     let cvars = CVarRegistry::new_with_defaults();
     assert_eq!(cvars.get_str("cl_viewmodel_lag"), "0");
 
-    // 2. `ViewBuilder::build_parts` places bob in `FrameView.bob` without adding it to
-    // `FrameView.eye` (no world-camera double-bob cancellation).
+    // 2. `FrameView.eye` is the steady eye; the camera (`refdef.eye`) and the gun both ride the bob.
     let mut builder = ViewBuilder::new();
     let precache = PrecacheTables::default();
     let mut fx = ClientEffects::default();
@@ -169,10 +160,17 @@ fn gap_216_view_builder_keeps_bob_off_camera_eye_tracks_simorg_stairs_and_lag_de
     assert!(v1.bob > 0.0);
     assert!((v1.eye.z - (36.0 + 12.0 + 0.03125)).abs() < 1e-4);
 
-    // Viewmodel angles receive bob counter-offset cleanly.
+    let view = v1.refdef;
+    assert!((view.eye.z - (v1.eye.z + v1.bob)).abs() < 1e-4);
+    assert!((view.gun_origin.z - (36.0 + 12.0 + v1.bob - 1.0)).abs() < 1e-4);
+    assert!((view.gun_origin.x - v1.bob * 0.4).abs() < 1e-4);
+    assert_eq!((view.angles.x, view.angles.y), (0.0, 0.0));
+
+    // The gun turns right, tips down and rolls with the bob.
     let (vm_yaw, vm_pitch, vm_roll) =
         calc_viewmodel_angles(90.0, 0.0, 0.0, v1.bob, ViewIdleAngles::default());
-    assert!(vm_yaw < 90.0 && vm_pitch < 0.0 && vm_roll < 0.0);
+    assert!(vm_yaw < 90.0 && vm_pitch > 0.0 && vm_roll < 0.0);
+    assert!((view.gun_angles.x - vm_pitch).abs() < 1e-5);
 
     // 3. `StairSmoothState` tracks foot `simorg.z`, NOT `eye.z`:
     // Unduck on flat ground (`viewheight.z` 12 -> 28, `simorg.z` unchanged at 36.0) must NOT smooth!
@@ -215,12 +213,13 @@ fn gap_216_view_builder_keeps_bob_off_camera_eye_tracks_simorg_stairs_and_lag_de
         v_stair.eye.z
     );
 
-    // Direct `StairSmoothState` unit verification: >18u step or airborne resets immediately.
+    // `StairSmoothState` alone: 150 units per second, 18 units behind at most, no reset for a
+    // large rise, none left in the air.
     let mut stair = StairSmoothState::default();
-    assert_eq!(stair.offset_ex(0.0, true, false, 0.016), 0.0);
-    assert!(stair.offset_ex(12.0, true, false, 0.016) < 0.0);
-    assert_eq!(stair.offset_ex(32.0, true, false, 0.016), 0.0);
-    assert_eq!(stair.offset_ex(42.0, false, false, 0.016), 0.0);
+    assert_eq!(stair.offset(0.0, true, false, 0.016), 0.0);
+    assert!((stair.offset(12.0, true, false, 0.032) + 9.6).abs() < 1e-4);
+    assert!((stair.offset(32.0, true, false, 0.048) + 18.0).abs() < 1e-4);
+    assert_eq!(stair.offset(42.0, false, false, 0.064), 0.0);
 }
 
 #[test]

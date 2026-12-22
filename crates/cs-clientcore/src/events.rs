@@ -641,10 +641,30 @@ struct Weapon {
     distance: f32,
     penetration: i32,
     spread: Spread,
-    /// The divisor that turns `iparam1/2` (the punch the server sends) into degrees added to
-    /// the aim: 100 for most guns, 1e7 for the Famas and the Galil (whose events the server
-    /// fills with `punchangle * 10000000`, `cs-game` `weapons/rifles.rs`); 0 for none.
-    aim_div: f32,
+    /// How `iparam1/2` (the punch the server sends) turn the aim.
+    aim: Aim,
+}
+
+/// The degrees a handler adds to the aim for `iparam1/2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Aim {
+    /// None.
+    Keep,
+    /// A hundredth of them.
+    Hundredths,
+    /// The Famas (`0x100063e0`) and the Galil (`0x10007c20`), whose events carry
+    /// `punchangle * 10000000`: an integer division, which leaves whole degrees.
+    WholeDegrees,
+}
+
+impl Aim {
+    fn turn(self, iparam: i32, angle: f32) -> f32 {
+        match self {
+            Self::Keep => angle,
+            Self::Hundredths => (f64::from(iparam as f32) / 100.0 + f64::from(angle)) as f32,
+            Self::WholeDegrees => (iparam / 10_000_000) as f32 + angle,
+        }
+    }
 }
 
 const fn shell(model: &'static str, left: [f32; 3], right: [f32; 3]) -> Option<Shell> {
@@ -668,7 +688,7 @@ macro_rules! weapon {
             distance: 8192.0,
             penetration: $pen,
             spread: Spread::Args,
-            aim_div: 100.0,
+            aim: Aim::Hundredths,
         }
     };
 }
@@ -719,7 +739,7 @@ static WEAPONS: &[Weapon] = &[
         // `0x100056a0`/`0x10005813`: penetration power `60` (`0x3c`) and distance `1000.0` (`Ae50`).
         shell: shell(PSHELL, [35.0, -11.0, -16.0], [35.0, -11.0, -16.0]),
         spread: Spread::Elite,
-        aim_div: 0.0,
+        aim: Aim::Keep,
         ..weapon!("elite_left", &[], Anim::Elite, None, BulletType::Ae50, 2)
     },
     Weapon {
@@ -730,11 +750,11 @@ static WEAPONS: &[Weapon] = &[
         // penetration power `60` (`0x3c`) and distance `1000.0` (`Ae50`).
         shell: shell(PSHELL, [35.0, -11.0, 16.0], [35.0, -11.0, 16.0]),
         spread: Spread::Elite,
-        aim_div: 0.0,
+        aim: Aim::Keep,
         ..weapon!("elite_right", &[], Anim::Elite, None, BulletType::Ae50, 2)
     },
     Weapon {
-        aim_div: 1.0e7,
+        aim: Aim::WholeDegrees,
         ..weapon!(
             "famas",
             &["weapons/famas-1.wav", "weapons/famas-2.wav"],
@@ -764,7 +784,7 @@ static WEAPONS: &[Weapon] = &[
         2
     ),
     Weapon {
-        aim_div: 1.0e7,
+        aim: Aim::WholeDegrees,
         ..weapon!(
             "galil",
             &["weapons/galil-1.wav", "weapons/galil-2.wav"],
@@ -789,7 +809,7 @@ static WEAPONS: &[Weapon] = &[
         )
     },
     Weapon {
-        aim_div: 0.0,
+        aim: Aim::Keep,
         ..weapon!("knife", &[], Anim::Knife, None, BulletType::Nine, 0)
     },
     weapon!(
@@ -803,7 +823,7 @@ static WEAPONS: &[Weapon] = &[
     Weapon {
         shots: 9,
         spread: Spread::Fixed(0.0675),
-        aim_div: 0.0,
+        aim: Aim::Keep,
         ..weapon!(
             "m3",
             &["weapons/m3-1.wav"],
@@ -921,7 +941,7 @@ static WEAPONS: &[Weapon] = &[
     Weapon {
         shots: 6,
         spread: Spread::Fixed(0.0725),
-        aim_div: 0.0,
+        // `0x10011bd0` adds them although the game sends 7, no punch: 0.07 degrees.
         ..weapon!(
             "xm1014",
             &["weapons/xm1014-1.wav"],
@@ -1159,15 +1179,11 @@ fn fire(w: &Weapon, ev: &QueuedEvent, env: &FxEnv, rng: &mut FxRandom) -> Weapon
     let idx = a.entindex;
     let local = env.is_local(idx);
     let origin = a.origin;
-    let angles = if w.aim_div != 0.0 {
-        Vec3::new(
-            a.iparam1 as f32 / w.aim_div + a.angles.x,
-            a.iparam2 as f32 / w.aim_div + a.angles.y,
-            a.angles.z,
-        )
-    } else {
-        a.angles
-    };
+    let angles = Vec3::new(
+        w.aim.turn(a.iparam1, a.angles.x),
+        w.aim.turn(a.iparam2, a.angles.y),
+        a.angles.z,
+    );
     let (forward, right, up) = angle_vectors(angles);
 
     let eye = gun_position(origin, local, a.ducking != 0, env);
@@ -1849,7 +1865,7 @@ mod tests {
         entities.insert(1, state(1, Vec3::ZERO, Vec3::ZERO));
         let mut env = FxEnv::new(0.0, &precache, &entities, &NoWorld);
         env.local_player = 1;
-        let punch = Vec3::new(-2.0, 0.5, 0.0);
+        let punch = Vec3::new(-2.75, 1.5, 0.0);
         let x1e7 = |v: f32| (v * 10_000_000.0) as i32;
         let x100 = |v: f32| (v * 100.0) as i32;
         let spread = (0.03_f32, -0.02_f32);
@@ -1883,8 +1899,12 @@ mod tests {
             };
             let b = fx.bullets.as_ref().unwrap();
             // The aim is the punch itself, not the punch times 100000.
-            let y = if index == 3 { 0.0 } else { punch.y };
-            let (expect, ..) = angle_vectors(Vec3::new(punch.x, y, 0.0));
+            let expect = match index {
+                1 | 2 => Vec3::new(-2.0, 1.0, 0.0),
+                3 => Vec3::new(punch.x, 0.0, 0.0),
+                _ => punch,
+            };
+            let (expect, ..) = angle_vectors(expect);
             assert!(
                 (b.forward - expect).length() < 1e-3,
                 "event {index}: {:?} vs {expect:?}",

@@ -8,7 +8,7 @@
 //! - Track 2.5: `ClCorpse` `CorpseRecord` scaling, pruning, and `NewRound` clearing
 //! - Track 3.1.c/d: `2.0x` recoil parity across rifles/pistols/Glock18(`100.0`)/shotguns/Elites/
 //!   snipers, remote shooter pitch unpacking, M3/XM1014 mid-reload `+attack` abort & auto-pump,
-//!   SG552 zoomed `maxspeed = 200.0`, C4 plant `maxspeed = 1.0`, GoldSrc `prediction_error` decay
+//!   zoom and C4 plant leave `fov` and `maxspeed` to the server, GoldSrc `prediction_error` decay
 //! - Tracks 3.2/3.3/4.5/5.1: Build 10210 25B `Brass`, 25s `SG_Smoke` multi-puff retention on
 //!   `first: false`, `{bproof1` + `TE_SPARKS`, `{bigshot1..5`, `TE_PLAYERDECAL`, per-weapon
 //!   Build 10210 shot attenuations, `Geiger`/`Train`/`Scenario`, `SetView`, `DemoFrameData::Event`.
@@ -302,9 +302,10 @@ fn all_28_weapons_emit_predicted_view_anims_only_on_first_prediction() {
             "weapon {wid} replay (runfuncs=false) must NEVER emit view anims"
         );
 
-        // First-time prediction (`runfuncs = true`) emits `WeaponIdle` for EVERY weapon!
+        // First-time prediction (`runfuncs = true`) emits `WeaponIdle` for every weapon but the
+        // Deagle, whose `WeaponIdle` only plays the drawn shield.
         if let Some(w) = state.weapon.weapons.get_mut(&(wid as u8)) {
-            w.m_fl_time_weapon_idle = 0.0;
+            w.m_fl_time_weapon_idle = -0.001; // where the timer comes to rest
         }
         predict_weapon_step_ex(
             &mut state,
@@ -322,7 +323,7 @@ fn all_28_weapons_emit_predicted_view_anims_only_on_first_prediction() {
         );
         assert_eq!(
             anims.len(),
-            1,
+            usize::from(wid != weapon_id::DEAGLE),
             "weapon {wid} must emit WeaponIdle PredictedViewAnim when idle timer expires"
         );
     }
@@ -577,7 +578,7 @@ fn grenade_c4_sg552_and_knife_prediction_parity() {
     }
     assert!(anims.contains(&PredictedViewAnim { seq: 2, body: 0 })); // throw
 
-    // C4: plant in bomb zone freezes `maxspeed = 1.0`, emits pressbutton (3) then drop (2) at 2.25s.
+    // C4: plant in bomb zone leaves the speed to the server, emits pressbutton (3) then drop (2) at 2.25s.
     let mut c4 = LocalState::default();
     c4.iuser[2] = PLAYER_CAN_SHOOT | PLAYER_IN_BOMB_ZONE;
     let mut c4_ex = BTreeMap::new();
@@ -602,7 +603,7 @@ fn grenade_c4_sg552_and_knife_prediction_parity() {
         &mut events,
         &mut sounds,
     );
-    assert_eq!(c4.maxspeed, 1.0, "C4 plant must freeze maxspeed = 1.0");
+    assert_eq!(c4.maxspeed, 250.0, "the server freezes the planter");
     assert_eq!(c4_anims, vec![PredictedViewAnim { seq: 3, body: 0 }]); // pressbutton
     for _ in 0..55 {
         step(
@@ -618,7 +619,8 @@ fn grenade_c4_sg552_and_knife_prediction_parity() {
     }
     assert!(c4_anims.contains(&PredictedViewAnim { seq: 2, body: 0 })); // drop
 
-    // SG552: zoomed maxspeed = 200.0; reload resets FOV = 90.0 and maxspeed = 235.0.
+    // SG552: the client predicts neither the zoom nor its speed limit (`client.dll` `0x10014c20`
+    // writes neither back); the timer of the second attack shows that it ran.
     let mut sg = LocalState::default();
     sg.vuser[3] = glam::Vec3::new(1.0, 90.0, 0.0);
     sg.iuser[2] = PLAYER_CAN_SHOOT;
@@ -651,8 +653,10 @@ fn grenade_c4_sg552_and_knife_prediction_parity() {
         &mut events,
         &mut sounds,
     );
-    assert_eq!(sg.weapon.fov, 55.0);
-    assert_eq!(sg.maxspeed, 200.0, "SG552 zoomed maxspeed must be 200.0");
+    assert_eq!(sg.weapon.fov, DEFAULT_FOV);
+    assert_eq!(sg.maxspeed, 235.0, "the server sets the zoomed speed");
+    let next = sg.weapon.weapons[&(weapon_id::SG552 as u8)].m_fl_next_secondary_attack;
+    assert!((next - 0.3).abs() < 0.0101, "{next}");
     step(
         &mut sg,
         &mut sg_ex,
@@ -666,7 +670,7 @@ fn grenade_c4_sg552_and_knife_prediction_parity() {
     assert_eq!(sg.weapon.fov, DEFAULT_FOV);
     assert_eq!(
         sg.maxspeed, 235.0,
-        "SG552 reload must restore unzoomed maxspeed 235.0"
+        "SG552 reload must leave maxspeed at 235.0"
     );
 
     // Knife: miss timers 0.35s slash / 1.0s stab; shield slash 1.0s / 1.2s seq 2.
@@ -714,7 +718,7 @@ fn grenade_c4_sg552_and_knife_prediction_parity() {
 // =========================================================================
 
 #[test]
-fn bullet_recoil_2x_parity_glock_scale_and_remote_pitch_unpack() {
+fn bullet_recoil_parity_glock_scale_and_remote_pitch_unpack() {
     let precache = precache_models_and_events(
         &[],
         &[
@@ -787,7 +791,9 @@ fn bullet_recoil_2x_parity_glock_scale_and_remote_pitch_unpack() {
             assert_eq!(args.iparam2, (pre_punch.y * 100.0) as i32);
         }
 
-        // Fire through `EventQueue` and verify bullet `forward` matches `viewangles + 2.0 * pre_punch`!
+        // Fire through `EventQueue`: the angles are the view's, punch included, and most handlers
+        // add the punch of the event again. Those of the M3 (`client.dll` `0x1000ab80`) and the
+        // Elites (`0x10005310`) do not read one.
         let mut entities = BTreeMap::new();
         entities.insert(
             1,
@@ -805,10 +811,14 @@ fn bullet_recoil_2x_parity_glock_scale_and_remote_pitch_unpack() {
             panic!("expected weapon fx");
         };
         let b = wfx.bullets.as_ref().unwrap();
-        let (expected_fwd, _, _) = angle_vectors(viewangles + pre_punch * 2.0);
+        let times = match wid {
+            weapon_id::M3 | weapon_id::ELITE => 1.0,
+            _ => 2.0,
+        };
+        let (expected_fwd, _, _) = angle_vectors(viewangles + pre_punch * times);
         assert!(
             (b.forward - expected_fwd).length() < 1e-3,
-            "wid {wid} (burst={is_glock_burst}) bullet forward {:?} != 2x punch {:?}",
+            "wid {wid} (burst={is_glock_burst}) bullet forward {:?} != {times}x punch {:?}",
             b.forward,
             expected_fwd
         );

@@ -2266,6 +2266,12 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     reg.register("cl_viewbob", "1", arch, "Enable first-person view bobbing");
     reg.register("cl_vsmoothing", "0.05", arch, "View smoothing window");
     reg.register(
+        "cl_waterdist",
+        "4",
+        CVarFlags::NONE,
+        "Eye distance kept from the water surface",
+    );
+    reg.register(
         "cmd_scripting",
         "0",
         arch,

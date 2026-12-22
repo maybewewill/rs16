@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use cs_assets::bsp::Entity;
 use cs_clientcore::{LocalState, PredictInputs, Predictor, split_usercmd};
-use cs_proto48::delta::GoldSrcUserCmd;
+use cs_proto48::delta::{GoldSrcUserCmd, GoldSrcWeaponData};
 use glam::Vec3;
 use predict_support::*;
 
@@ -356,6 +356,135 @@ mod bare {
             remote_is_local,
         ));
     }
+}
+
+/// The numbers of the live comparison: an M4A1 spray at `cl_updaterate 10` shows the server's kick
+/// unchanged until the next update. Without a weapon the movement code's decay is what is left.
+#[test]
+fn a_gun_in_hand_holds_the_servers_punch_until_the_next_update() {
+    let kick = Vec3::new(-1.72, 0.54, 0.0);
+    for (weapon, held) in [(22, true), (0, false)] {
+        let mut frame = bare::frame(1, Vec3::new(0.0, 0.0, 36.03125), vec![bare::local_state(1)]);
+        let cd = frame.clientdata.as_mut().unwrap();
+        cd.punchangle = kick;
+        cd.m_i_id = weapon;
+        let precache = bare::precache();
+        let mut p = Predictor::new();
+        p.set_world(Some(bare::world()));
+        bare::run_walk(&mut p, 10, &frame, &precache, false);
+        let punch = p.prediction().punchangle;
+        assert!(p.prediction().predicted);
+        if held {
+            assert_eq!(punch, kick);
+        } else {
+            // `PM_DropPunchAngle`: ten times 10 ms at 10 + half the length a second.
+            let mut len = kick.length();
+            for _ in 0..10 {
+                len = (len - (10.0 + len * 0.5) * 0.01).max(0.0);
+            }
+            assert!((punch.length() - len).abs() < 0.12, "{punch:?} {len}");
+        }
+    }
+}
+
+/// `client.dll` `0x10047b70`: a predicted shot gets the angles of the last view that was drawn,
+/// not those of its command.
+#[test]
+fn a_predicted_shot_leaves_along_the_view_that_was_drawn() {
+    let shoot = |drawn: Option<Vec3>| {
+        let mut frame = bare::frame(1, Vec3::new(0.0, 0.0, 36.03125), vec![bare::local_state(1)]);
+        let cd = frame.clientdata.as_mut().unwrap();
+        cd.punchangle = Vec3::new(-2.0, 1.0, 0.0);
+        cd.m_i_id = 28;
+        cd.iuser3 = 1;
+        frame.weapon_data.insert(
+            28,
+            GoldSrcWeaponData {
+                m_i_id: 28,
+                m_i_clip: 30,
+                ..Default::default()
+            },
+        );
+        let precache = bare::precache();
+        let mut p = Predictor::new();
+        p.set_world(Some(bare::world()));
+        if let Some(angles) = drawn {
+            p.set_view_angles(angles);
+        }
+        p.set_now(0.01);
+        p.push_cmd(walk(10, 1, 0.0, 0.0, 40.0));
+        p.packet_sent(1, 1, None);
+        p.update(&bare::inputs(
+            0.01,
+            0,
+            2,
+            Some(&frame),
+            &precache,
+            &[],
+            false,
+        ));
+        let events = p.take_weapon_events();
+        assert_eq!(events.len(), 1, "one shot");
+        events[0].args.angles
+    };
+    let drawn = Vec3::new(3.25, 170.5, 0.75);
+    assert_eq!(shoot(Some(drawn)), drawn);
+    // Before the first picture: the command's own, with the punch a picture would have.
+    assert_eq!(shoot(None), Vec3::new(-2.0, 41.0, 0.0));
+}
+
+/// `client.dll` `0x1001ca10` and `0x1001c740`: the client's knife traces with the hull of a
+/// standing player, so a slash meets a wall 48 + 16 units away and a stab one 32 + 16 away.
+#[test]
+fn a_predicted_knife_meets_the_world() {
+    const ATTACK: u16 = 1;
+    const ATTACK2: u16 = 1 << 11;
+    let attack = |distance: f32, buttons: u16, yaw: f32| {
+        let origin = Vec3::new(WALL_X - distance, 0.0, 36.03125);
+        let mut frame = bare::frame(1, origin, vec![bare::local_state(1)]);
+        let cd = frame.clientdata.as_mut().unwrap();
+        cd.m_i_id = 29;
+        cd.iuser3 = 1;
+        frame.weapon_data.insert(
+            29,
+            GoldSrcWeaponData {
+                m_i_id: 29,
+                m_i_clip: -1,
+                ..Default::default()
+            },
+        );
+        let precache = bare::precache();
+        let mut p = Predictor::new();
+        p.set_world(Some(bare::world()));
+        p.set_view_angles(Vec3::new(0.0, yaw, 0.0));
+        let mut out = Vec::new();
+        // The second update replays the command: the timers must come out the same.
+        for run in 1..=2 {
+            p.set_now(f64::from(run) * 0.01);
+            if run == 1 {
+                p.push_cmd(walk(10, buttons, 0.0, 0.0, 0.0));
+                p.packet_sent(1, 1, None);
+            }
+            p.update(&bare::inputs(
+                f64::from(run) * 0.01,
+                0,
+                2,
+                Some(&frame),
+                &precache,
+                &[],
+                false,
+            ));
+            let next = p.prediction().weapon.weapons[&29].m_fl_next_primary_attack + 0.01;
+            out.push((next * 100.0).round() / 100.0);
+        }
+        assert_eq!(out[0], out[1], "{distance} {buttons}");
+        (p.take_view_anims()[0].seq, out[0])
+    };
+    assert_eq!(attack(63.0, ATTACK, 0.0), (6, 0.4));
+    assert_eq!(attack(65.0, ATTACK, 0.0), (6, 0.35));
+    assert_eq!(attack(63.0, ATTACK, 180.0), (6, 0.35), "the other way");
+    assert_eq!(attack(47.0, ATTACK2, 0.0), (4, 1.1));
+    assert_eq!(attack(49.0, ATTACK2, 0.0), (5, 1.0));
 }
 
 #[test]

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use bytemuck::{Pod, Zeroable};
 use cs_assets::spr::GoldSrcSprite;
 use cs_vfs::Vfs;
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 use wgpu::util::DeviceExt;
 
 use crate::render::lighting::{TextureFilterMode, create_sampler, upload_rgba_texture_mipmapped};
@@ -30,7 +30,8 @@ pub enum FxTex {
     /// The sprite of the precache model with this index (`BeamParams::sprite`, `ET_BEAM`
     /// `modelindex`).
     Model(u16),
-    /// `sprites/dot.spr`, the retail tracer texture.
+    /// `sprites/dot.spr`, the retail tracer texture. Such a beam is a streak: it is widened
+    /// across its direction on the screen, see [`streak_quad`].
     Dot,
 }
 
@@ -66,8 +67,10 @@ pub struct FxBeam {
     pub end: Vec3,
     /// Full width in world units.
     pub width: f32,
-    /// Straight (not premultiplied) RGBA.
+    /// Straight (not premultiplied) RGBA at `start`.
     pub color: [f32; 4],
+    /// The same at `end`.
+    pub color_end: [f32; 4],
     pub additive: bool,
     pub tex: FxTex,
     /// Sprite frame (`start_frame + age * frame_rate`), wrapped by the frame count.
@@ -85,6 +88,7 @@ impl FxBeam {
             end,
             width,
             color,
+            color_end: color,
             additive,
             tex: FxTex::White,
             frame: 0.0,
@@ -100,14 +104,16 @@ impl Default for FxBeam {
     }
 }
 
-/// A camera-facing square.
+/// A camera-facing square, or the triangle of a particle.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FxPoint {
     pub origin: Vec3,
-    /// Half the side in world units.
+    /// Half the side in world units; of a `dot` the two short sides up close.
     pub size: f32,
     pub color: [f32; 4],
     pub additive: bool,
+    /// A particle: see [`dot_triangle`].
+    pub dot: bool,
 }
 
 impl Default for FxPoint {
@@ -117,6 +123,7 @@ impl Default for FxPoint {
             size: 1.0,
             color: [1.0; 4],
             additive: false,
+            dot: false,
         }
     }
 }
@@ -131,6 +138,12 @@ pub struct FxDraw {
     pub count: u32,
 }
 
+/// One quad or triangle: additive, `(slot, frame)`, its corners and how many of them it uses.
+type FxPrim = (bool, (usize, usize), [FxVertex; 6], u32);
+
+/// The texture slot of the particle disc.
+const DOT_SLOT: usize = 1;
+
 pub struct FxRenderer {
     color_format: wgpu::TextureFormat,
     msaa_samples: u32,
@@ -142,7 +155,7 @@ pub struct FxRenderer {
     uniform_bg: wgpu::BindGroup,
     tex_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    /// Slot 0 is the 1x1 white texture; a `None` slot is a sprite that failed to load.
+    /// Slot 0 is the 1x1 white texture, [`DOT_SLOT`] the particle disc; a `None` slot is a sprite that failed to load.
     textures: Vec<Option<Vec<wgpu::BindGroup>>>,
     path_to_slot: HashMap<String, usize>,
     vertex_buf: wgpu::Buffer,
@@ -228,6 +241,65 @@ pub fn beam_quad(b: &FxBeam, cam_pos: Vec3) -> [Vec3; 4] {
     let to_cam = (cam_pos - b.start).normalize_or_zero();
     let side = dir.cross(to_cam).normalize_or_zero() * (b.width * 0.5);
     [b.start - side, b.start + side, b.end + side, b.end - side]
+}
+
+/// The triangle of a particle: a corner at the particle, one side up and one to the right, both
+/// 0.4 % longer for each unit of distance so that a far one does not vanish (`hw.dll`
+/// `0x101ebd80`). The texture is a small disc in that corner.
+pub fn dot_triangle(p: &FxPoint, view: &FxDrawParams) -> [Vec3; 3] {
+    let forward = view.cam_up.cross(view.cam_right);
+    let distance = (p.origin - view.cam_pos).dot(forward);
+    let size = if distance < 20.0 {
+        p.size
+    } else {
+        p.size * (1.0 + 0.004 * distance)
+    };
+    [
+        p.origin,
+        p.origin + view.cam_up * size,
+        p.origin + view.cam_right * size,
+    ]
+}
+
+/// The corners `(start + side, end + side, end - side, start - side)` of a streak, widened across
+/// the way it runs on the screen; `None` when none of it can be seen (`hw.dll` `0x101ef930`).
+///
+/// The screen here is the square of -1 to 1 on both axes, so on a wide picture a slanted streak
+/// is not quite a rectangle, as in the original.
+pub fn streak_quad(b: &FxBeam, view: &FxDrawParams) -> Option<[Vec3; 4]> {
+    let forward = view.cam_up.cross(view.cam_right);
+    let d0 = (b.start - view.cam_pos).dot(forward);
+    let d1 = (b.end - view.cam_pos).dot(forward);
+    let mut start = b.start;
+    if d0 <= 0.0 || d1 <= 0.0 {
+        // One end is behind the eye. Only a streak that flies away is still drawn, with its tail
+        // moved along its own line.
+        if d1 <= 0.0 || d1 - d0 < 0.01 {
+            return None;
+        }
+        start += (b.end - b.start) * (d0 / (d1 - d0));
+    }
+    let project = |p: Vec3| {
+        let c = view.view_proj * p.extend(1.0);
+        let k = if c.w != 0.0 { 1.0 / c.w } else { 1.0 };
+        Vec2::new(c.x * k, c.y * k)
+    };
+    let along = (project(b.end) - project(start)).normalize_or_zero();
+    let side = (view.cam_up * along.x - view.cam_right * along.y) * (b.width * 0.5);
+    Some([start + side, b.end + side, b.end - side, start - side])
+}
+
+/// The 8x8 particle texture: white, with a disc of three to four texels in one corner.
+fn dot_texels() -> [u8; 256] {
+    const ROWS: [u8; 4] = [0b0110, 0b1111, 0b1111, 0b0110];
+    let mut out = [255u8; 256];
+    for y in 0..8 {
+        for x in 0..8 {
+            let on = ROWS.get(y).is_some_and(|row| x < 4 && row >> x & 1 == 1);
+            out[(y * 8 + x) * 4 + 3] = if on { 255 } else { 0 };
+        }
+    }
+    out
 }
 
 /// Orders the frame's primitives into draw calls: alpha first (submission order), then additive
@@ -355,6 +427,43 @@ impl FxRenderer {
             ],
         });
 
+        // One level only: the original loads it without smaller copies.
+        let dot_view = device
+            .create_texture_with_data(
+                queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("fx_dot"),
+                    size: wgpu::Extent3d {
+                        width: 8,
+                        height: 8,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                &dot_texels(),
+            )
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let dot_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fx_dot_bg"),
+            layout: &tex_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&dot_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+
         let vertex_cap = 8192;
         let vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("fx_vbuf"),
@@ -374,7 +483,7 @@ impl FxRenderer {
             uniform_bg,
             tex_bgl,
             sampler,
-            textures: vec![Some(vec![white_bg])],
+            textures: vec![Some(vec![white_bg]), Some(vec![dot_bg])],
             path_to_slot: HashMap::new(),
             vertex_buf,
             vertex_cap,
@@ -475,8 +584,7 @@ impl FxRenderer {
         beams: &[FxBeam],
         points: &[FxPoint],
     ) {
-        // (additive, (slot, frame), vertices) in submission order.
-        let mut prims: Vec<(bool, (usize, usize), [FxVertex; 6])> = Vec::new();
+        let mut prims: Vec<FxPrim> = Vec::new();
 
         for b in beams {
             let tex = match (b.tex, vfs) {
@@ -497,17 +605,44 @@ impl FxRenderer {
                 let frames = self.textures[tex.0].as_ref().map_or(1, Vec::len).max(1);
                 (tex.0, (b.frame.max(0.0) as usize) % frames)
             };
-            let q = beam_quad(b, params.cam_pos);
-            let uv = [[0.0, b.v0], [1.0, b.v0], [1.0, b.v1], [0.0, b.v1]];
+            // Corner, colour and texture position; the first and the last corner are at `start`.
+            let (q, uv, ends) = if b.tex == FxTex::Dot {
+                let Some(q) = streak_quad(b, params) else {
+                    continue;
+                };
+                (
+                    q,
+                    [[0.0, b.v0], [0.0, b.v1], [1.0, b.v1], [1.0, b.v0]],
+                    [b.color, b.color_end, b.color_end, b.color],
+                )
+            } else {
+                (
+                    beam_quad(b, params.cam_pos),
+                    [[0.0, b.v0], [1.0, b.v0], [1.0, b.v1], [0.0, b.v1]],
+                    [b.color, b.color, b.color_end, b.color_end],
+                )
+            };
             let v = |i: usize| FxVertex {
                 position: q[i].to_array(),
-                color: b.color,
+                color: ends[i],
                 uv: uv[i],
             };
-            prims.push((b.additive, tex, [v(0), v(1), v(2), v(0), v(2), v(3)]));
+            prims.push((b.additive, tex, [v(0), v(1), v(2), v(0), v(2), v(3)], 6));
         }
 
         for p in points {
+            if p.dot {
+                let corners = dot_triangle(p, params);
+                let uv = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+                let v = |i: usize| FxVertex {
+                    position: corners[i].to_array(),
+                    color: p.color,
+                    uv: uv[i],
+                };
+                let (a, b, c) = (v(0), v(1), v(2));
+                prims.push((p.additive, (DOT_SLOT, 0), [a, b, c, a, b, c], 3));
+                continue;
+            }
             let right = params.cam_right * p.size;
             let up = params.cam_up * p.size;
             let c = p.origin;
@@ -523,17 +658,18 @@ impl FxRenderer {
                 color: p.color,
                 uv: uv[i],
             };
-            prims.push((p.additive, (0, 0), [v(0), v(1), v(2), v(0), v(2), v(3)]));
+            prims.push((p.additive, (0, 0), [v(0), v(1), v(2), v(0), v(2), v(3)], 6));
         }
 
         let items: Vec<(bool, (usize, usize), u32)> =
-            prims.iter().map(|&(a, t, _)| (a, t, 6)).collect();
+            prims.iter().map(|&(a, t, _, n)| (a, t, n)).collect();
         self.scratch_verts.clear();
         self.draws.clear();
         for (additive, tex, idxs) in plan_fx_draws(&items) {
             let first = self.scratch_verts.len() as u32;
             for i in idxs {
-                self.scratch_verts.extend_from_slice(&prims[i].2);
+                let (_, _, verts, n) = &prims[i];
+                self.scratch_verts.extend_from_slice(&verts[..*n as usize]);
             }
             self.draws.push(FxDraw {
                 additive,
@@ -660,6 +796,91 @@ mod tests {
         assert!((q[0].y.abs() - 2.0).abs() < 1e-5 && (q[1].y.abs() - 2.0).abs() < 1e-5);
         assert!((q[0].y + q[1].y).abs() < 1e-5);
         assert_eq!(q[3].x, 100.0);
+    }
+
+    /// An eye at the origin that looks along +X: 90 degrees wide, 4:3.
+    fn eye() -> FxDrawParams {
+        let mut p = params(None);
+        p.cam_right = Vec3::NEG_Y;
+        // Clip x is -y, clip y is z / 0.75 and w is x.
+        p.view_proj = Mat4::from_cols_array_2d(&[
+            [0.0, 0.0, 1.0, 1.0],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 4.0 / 3.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+        ]);
+        p
+    }
+
+    fn streak(start: Vec3, end: Vec3) -> FxBeam {
+        FxBeam {
+            tex: FxTex::Dot,
+            ..FxBeam::flat(start, end, 1.0, [1.0; 4], true)
+        }
+    }
+
+    fn near(a: Vec3, b: Vec3) {
+        assert!((a - b).abs().max_element() < 1e-4, "{a:?} is not {b:?}");
+    }
+
+    #[test]
+    fn a_streak_widens_across_its_way_on_the_screen() {
+        let at = Vec3::new(100.0, 0.0, 0.0);
+        // Straight to the right: half a unit up at both ends.
+        let q = streak_quad(&streak(at, Vec3::new(100.0, -50.0, 0.0)), &eye()).unwrap();
+        near(q[0], Vec3::new(100.0, 0.0, 0.5));
+        near(q[1], Vec3::new(100.0, -50.0, 0.5));
+        near(q[3], Vec3::new(100.0, 0.0, -0.5));
+        // 3 right and 3 up is (0.03, 0.04) on the 4:3 screen, so the sides are 0.6 and 0.8.
+        let q = streak_quad(&streak(at, Vec3::new(100.0, -3.0, 3.0)), &eye()).unwrap();
+        near(q[0] - at, Vec3::new(0.0, 0.4, 0.3));
+        // Straight away from the eye it has no direction and no width.
+        let q = streak_quad(&streak(at, Vec3::new(200.0, 0.0, 0.0)), &eye()).unwrap();
+        near(q[0], q[3]);
+    }
+
+    #[test]
+    fn a_streak_from_behind_the_eye_is_drawn_only_when_it_flies_away() {
+        let (behind, ahead) = (Vec3::new(-10.0, 5.0, 0.0), Vec3::new(30.0, 5.0, 0.0));
+        assert!(streak_quad(&streak(ahead, behind), &eye()).is_none());
+        // -10 / 40 of the way further back.
+        let q = streak_quad(&streak(behind, ahead), &eye()).unwrap();
+        near((q[0] + q[3]) * 0.5, Vec3::new(-20.0, 5.0, 0.0));
+        near((q[1] + q[2]) * 0.5, ahead);
+    }
+
+    #[test]
+    fn a_particle_is_a_corner_triangle_that_grows_with_distance() {
+        let tri = |x: f32| {
+            dot_triangle(
+                &FxPoint {
+                    origin: Vec3::new(x, 7.0, 0.0),
+                    size: 1.5,
+                    dot: true,
+                    ..Default::default()
+                },
+                &eye(),
+            )
+        };
+        for (x, side) in [(19.0, 1.5), (20.0, 1.62), (100.0, 2.1), (1000.0, 7.5)] {
+            let t = tri(x);
+            near(t[0], Vec3::new(x, 7.0, 0.0));
+            near(t[1] - t[0], Vec3::new(0.0, 0.0, side));
+            near(t[2] - t[0], Vec3::new(0.0, -side, 0.0));
+        }
+    }
+
+    #[test]
+    fn the_particle_disc_fills_twelve_texels_of_the_corner() {
+        let t = dot_texels();
+        let on: Vec<(usize, usize)> = (0..64)
+            .filter(|i| t[i * 4 + 3] == 255)
+            .map(|i| (i % 8, i / 8))
+            .collect();
+        assert_eq!(on.len(), 12);
+        assert!(on.iter().all(|&(x, y)| x < 4 && y < 4));
+        assert!(!on.contains(&(0, 0)) && !on.contains(&(3, 3)));
+        assert!(t.as_chunks::<4>().0.iter().all(|p| p[..3] == [255; 3]));
     }
 
     #[test]

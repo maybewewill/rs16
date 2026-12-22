@@ -438,9 +438,10 @@ fn gap_113_c4_arming_freezes_speed_plays_anims_and_cancels_on_release_or_zone_ex
         s.weapon.post_run_cmd(ms);
     };
 
-    // Start arming inside bomb zone on ground -> maxspeed = 1.0, pressbutton (seq 3).
+    // Start arming inside bomb zone on ground -> pressbutton (seq 3).
     step(&mut c4, &mut ex, IN_ATTACK, 0, 50, true, &mut anims);
-    assert_eq!(c4.maxspeed, 1.0);
+    // `HUD_PostRunCmd` leaves the speed limit alone: the server's update freezes the planter.
+    assert_eq!(c4.maxspeed, 250.0);
     assert_eq!(anims, vec![PredictedViewAnim { seq: 3, body: 0 }]);
 
     // Hold for 2.6s -> emits drop (seq 2) once `c4_arm_elapsed >= 2.25s`.
@@ -453,27 +454,28 @@ fn gap_113_c4_arming_freezes_speed_plays_anims_and_cancels_on_release_or_zone_ex
         "C4 must emit drop (seq 2) at >= 2.25s, got {anims:?}"
     );
 
-    // Release +attack mid-plant -> cancels arming, restores maxspeed = 250.0, emits cancel seq 1.
+    // Release +attack mid-plant -> cancels arming, emits cancel seq 1.
     anims.clear();
     step(&mut c4, &mut ex, 0, IN_ATTACK, 50, true, &mut anims);
     assert_eq!(c4.maxspeed, 250.0);
     assert_eq!(anims, vec![PredictedViewAnim { seq: 1, body: 0 }]);
 
-    // Leaving bomb zone mid-plant also cancels arming and restores maxspeed = 250.0.
+    // Leaving bomb zone mid-plant also cancels arming.
     c4.weapon.next_attack = 0.0;
     for w in c4.weapon.weapons.values_mut() {
         w.m_fl_next_primary_attack = 0.0;
     }
     anims.clear();
     step(&mut c4, &mut ex, IN_ATTACK, 0, 50, true, &mut anims);
-    assert_eq!(c4.maxspeed, 1.0);
+    // `HUD_PostRunCmd` leaves the speed limit alone: the server's update freezes the planter.
+    assert_eq!(c4.maxspeed, 250.0);
     c4.iuser[2] &= !PLAYER_IN_BOMB_ZONE;
     for _ in 0..7 {
         step(&mut c4, &mut ex, IN_ATTACK, IN_ATTACK, 50, true, &mut anims);
     }
     assert_eq!(
         c4.maxspeed, 250.0,
-        "exiting bomb zone mid-plant must restore maxspeed"
+        "exiting bomb zone mid-plant must leave maxspeed alone"
     );
 }
 
@@ -562,7 +564,8 @@ fn gap_113_c4_plant_completion_cancel_before_drop_idle_and_zone_refusal() {
         .unwrap()
         .m_fl_next_primary_attack = 0.0;
     step(&mut c4, &mut ex, IN_ATTACK, 0, 50, true, &mut anims);
-    assert_eq!(c4.maxspeed, 1.0);
+    // `HUD_PostRunCmd` leaves the speed limit alone: the server's update freezes the planter.
+    assert_eq!(c4.maxspeed, 250.0);
     assert_eq!(anims, vec![PredictedViewAnim { seq: 3, body: 0 }]);
     anims.clear();
     for _ in 0..16 {
@@ -573,7 +576,7 @@ fn gap_113_c4_plant_completion_cancel_before_drop_idle_and_zone_refusal() {
     step(&mut c4, &mut ex, 0, IN_ATTACK, 50, true, &mut anims);
     assert_eq!(
         c4.maxspeed, 250.0,
-        "cancel-before-drop must restore maxspeed"
+        "cancel-before-drop must leave maxspeed alone"
     );
     assert_eq!(
         anims,
@@ -600,7 +603,7 @@ fn gap_113_c4_plant_completion_cancel_before_drop_idle_and_zone_refusal() {
         "C4 idle must reset m_fl_time_weapon_idle to 20.0s (got {idle_after})"
     );
 
-    // 5. Drive C4 arming all the way past 3.0s to plant completion -> restores maxspeed = 250.0.
+    // 5. Drive C4 arming all the way past 3.0s to plant completion.
     c4.weapon
         .weapons
         .get_mut(&c4_key)
@@ -608,7 +611,8 @@ fn gap_113_c4_plant_completion_cancel_before_drop_idle_and_zone_refusal() {
         .m_fl_next_primary_attack = 0.0;
     anims.clear();
     step(&mut c4, &mut ex, IN_ATTACK, 0, 50, true, &mut anims);
-    assert_eq!(c4.maxspeed, 1.0);
+    // `HUD_PostRunCmd` leaves the speed limit alone: the server's update freezes the planter.
+    assert_eq!(c4.maxspeed, 250.0);
     assert_eq!(anims, vec![PredictedViewAnim { seq: 3, body: 0 }]);
 
     anims.clear();
@@ -627,7 +631,7 @@ fn gap_113_c4_plant_completion_cancel_before_drop_idle_and_zone_refusal() {
     );
     assert_eq!(
         c4.maxspeed, 250.0,
-        "C4 plant completion at >= 3.0s must restore maxspeed to 250.0"
+        "C4 plant completion at >= 3.0s must leave maxspeed at 250.0"
     );
     assert!(
         anims.contains(&PredictedViewAnim { seq: 2, body: 0 }),
@@ -746,8 +750,10 @@ fn gap_217_weapon_idle_emits_non_looping_idle_for_all_weapons() {
         (weapon_id::USP, 12, 1, false, 0, 60.0), // silenced USP
         (weapon_id::M4A1, 30, 0, false, 7, 20.0),
         (weapon_id::M4A1, 30, 4, false, 0, 20.0), // silenced M4A1
-        (weapon_id::ELITE, 2, 0, false, 0, 20.0),
-        (weapon_id::ELITE, 1, 0, false, 1, 20.0), // ELITE_IDLE_LEFTEMPTY
+        (weapon_id::ELITE, 2, 0, false, 0, 60.0),
+        (weapon_id::ELITE, 1, 0, false, 1, 60.0), // ELITE_IDLE_LEFTEMPTY
+        (weapon_id::P228, 13, 0, false, 0, 3.0625),
+        (weapon_id::AWP, 10, 0, false, 0, 60.0),
         (weapon_id::KNIFE, 0, 0, false, 0, 20.0),
         (weapon_id::DEAGLE, 7, 0, true, 0, 20.0),
     ] {
