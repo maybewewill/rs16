@@ -7,7 +7,7 @@ struct MdlUniforms {
     gamma_params: vec4<f32>,        // x = gamma, y = texgamma, z = brightness, w = software_mode
     light_color: vec4<f32>,         // rgb = normalized entity lightcolor, a = alpha_test_flag
     render_color: vec4<f32>,        // rgb = entity rendercolor, a = entity blend/alpha
-    flags_params: vec4<f32>,        // x = ent_mode (0=Normal,1=TransColor,2=TransAdd,3=TransAlpha,4=Blend,5=GlowShell,6=XRay), y = tex_flags, z = shell_offset
+    flags_params: vec4<f32>,        // x = ent_mode (0=Normal,1=TransColor,2=TransAdd,3=TransAlpha,4=Blend,5=GlowShell,6=XRay), y = tex_flags, z = shell_offset, w = what entity lights multiply Y of a bone-space normal with
     studio_light_vec: vec4<f32>,    // xyz = plightvec (normalized), w = ambientlight
     studio_light_params: vec4<f32>, // x = shadelight, yzw = glow-shell chrome origin (world)
     elight_pos: array<vec4<f32>, 3>, // xyz = entity light origin (world), w = radius^2
@@ -194,7 +194,9 @@ fn vs_main(in: VsIn) -> VsOut {
     // `sub_101F4B60` runs the elight routine on chrome and plain meshes alike; only the glow
     // shell (its own chrome pass at constant colour) skips it.
     if !is_shell {
-        out.color = apply_elights(out.color, wp, n);
+        let turned = in.normal * vec3<f32>(1.0, u.flags_params.w, 1.0);
+        let elight_n = normalize_or_zero(skin_vector(in.norm_bone, turned));
+        out.color = apply_elights(out.color, wp, elight_n);
     }
     if (tex_flags & TEX_FLAG_CHROME) != 0u || is_shell {
         // GoldSrc `R_StudioChrome`: build per-bone spherical reflection basis around

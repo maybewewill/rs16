@@ -223,6 +223,7 @@ pub struct StudioModel {
 pub struct BoneEvalParams {
     pub sequence: usize,
     pub frame: f32,
+    /// Not read: `frame` is already wrapped by the time a pose is made.
     pub loop_anim: bool,
     pub blending: [u8; 2],
     pub controller: [u8; 4],
@@ -231,6 +232,37 @@ pub struct BoneEvalParams {
     pub prev_sequence: Option<(usize, f32, bool, f32)>,
     /// Optional lower-body player gait sequence `(gait_seq, gait_frame)`.
     pub gait: Option<(usize, f32)>,
+}
+
+/// The poses of the sequences that make up a pose, kept to use their memory again.
+#[derive(Default)]
+pub struct PoseScratch {
+    pose: Vec<(Vec3, Quat)>,
+    other: Vec<(Vec3, Quat)>,
+}
+
+/// Sequence `walk` of the player models.
+const GAIT_WALK: usize = 3;
+
+/// Whether the legs of a player come from the gait: not for swimming (8, 9) and dying (101 up).
+fn has_gait_legs(sequence: usize) -> bool {
+    sequence < 101 && !matches!(sequence, 8 | 9)
+}
+
+/// `StudioSlerpBones`: `a` blended towards `b` by `s`.
+fn blend_bones(a: (Vec3, Quat), b: (Vec3, Quat), s: f32) -> (Vec3, Quat) {
+    (a.0.lerp(b.0, s), a.1.slerp(b.1, s))
+}
+
+/// The first of the two columns (or rows) of a 3x3 grid that a blend lies between, and the share
+/// of the second one. The middle is at 127.
+fn nine_blend_axis(blend: u8) -> (usize, f32) {
+    let (cell, rest) = if blend > 127 {
+        (1, blend - 127)
+    } else {
+        (0, blend)
+    };
+    (cell, (2.0 * f32::from(rest) / 255.0).min(1.0))
 }
 
 impl Default for BoneEvalParams {
@@ -893,138 +925,91 @@ impl StudioModel {
             .position(|b| b.name.eq_ignore_ascii_case("Bip01 Pelvis"))
     }
 
-    /// Returns `true` when `seq_idx` carries root horizontal motion (`STUDIO_LX | STUDIO_LY`)
-    /// or is a horizontal locomotion gait on a `Bip01`/`Bip02` rig whose root X/Y must be zeroed
-    /// while preserving Z (crouch pelvis height).
-    pub fn root_motion_zero_axes(
-        &self,
-        seq_idx: usize,
-        is_gait: bool,
-    ) -> Option<(usize, bool, bool)> {
-        if self.bones.is_empty() {
-            return None;
-        }
-        if is_gait && self.bones[0].name.eq_ignore_ascii_case("Bip01") {
-            return Some((0, true, true));
-        }
-        if let Some(meta) = self.sequence_motion_meta(seq_idx) {
-            let zx = (meta.motiontype & STUDIO_LX) != 0;
-            let zy = (meta.motiontype & STUDIO_LY) != 0;
-            if zx || zy {
-                let bone = usize::try_from(meta.motionbone)
-                    .ok()
-                    .filter(|&b| b < self.bones.len())
-                    .unwrap_or(0);
-                // GoldSrc root motion (`STUDIO_LX` on player/hostage `walk`/`run`/`crouchrun`)
-                // zeroes both X and Y displacement on the root motion bone while preserving Z.
-                return Some((bone, true, true));
-            }
-        }
-        None
+    /// The bone whose position a sequence sets to 0 and on which axes: `STUDIO_X`, `STUDIO_Y` and
+    /// `STUDIO_Z` only (`client.dll` `0x10066910`). The walks of the players have `STUDIO_LX`:
+    /// their root stays where the animation puts it.
+    pub fn motion_zero_axes(&self, seq_idx: usize) -> Option<(usize, [bool; 3])> {
+        let meta = self.sequence_motion_meta(seq_idx)?;
+        let axes = [STUDIO_X, STUDIO_Y, STUDIO_Z].map(|axis| meta.motiontype & axis != 0);
+        let bone = usize::try_from(meta.motionbone).ok()?;
+        (axes.contains(&true) && bone < self.bones.len()).then_some((bone, axes))
     }
 
-    /// Evaluate hierarchical bone matrices with full GoldSrc features: controllers, multi-blends
-    /// (1D / 9-way aim / 2D grid), `"Bip01 Spine"` upper/lower gait split (`Bip01 Pelvis` pos
-    /// from gait, quat from upper), zeroed horizontal root motion, and upper-body-only sequence
-    /// crossfade.
+    /// [`StudioModel::evaluate_bones_into`] for all bones.
     pub fn evaluate_bones_full(&self, params: &BoneEvalParams) -> Vec<Mat4> {
         self.evaluate_bones_full_ex(params, None)
     }
 
-    /// Extended [`StudioModel::evaluate_bones_full`] allowing an explicit `prev_seq_blending`
-    /// (`e.latched.prevseqblending`) for sequence crossfade transitions.
+    /// [`StudioModel::evaluate_bones_into`] for all bones.
     pub fn evaluate_bones_full_ex(
         &self,
         params: &BoneEvalParams,
         prev_seq_blending: Option<[u8; 2]>,
     ) -> Vec<Mat4> {
-        let n = self.bones.len();
-        let mut world = vec![Mat4::IDENTITY; n];
-        if n == 0 {
-            return world;
-        }
-        let adj = self.compute_controller_adj(&params.controller, params.mouth);
-        let mut upper_pose = self.eval_sequence_pose(
-            params.sequence,
-            params.frame,
-            params.loop_anim,
-            params.blending,
-            &adj,
+        let mut world = vec![Mat4::IDENTITY; self.bones.len()];
+        self.evaluate_bones_into(
+            params,
+            prev_seq_blending,
+            &mut PoseScratch::default(),
+            &mut world,
         );
-        if let Some((rb, zx, zy)) = self.root_motion_zero_axes(params.sequence, false) {
-            if zx {
-                upper_pose[rb].0.x = 0.0;
+        world
+    }
+
+    /// The matrices of as many bones as `world` holds, and their number: `StudioSetupBones` of
+    /// the game's own player renderer (`client.dll` `0x1004bf00`) when `gait` is set, of the base
+    /// class (`0x10068ab0`) otherwise.
+    ///
+    /// `prev_seq_blending` is what `prev_sequence` is blended with, `params.blending` if `None`.
+    /// A player always uses the current one: `0x1004aed0` writes it to both places.
+    pub fn evaluate_bones_into(
+        &self,
+        params: &BoneEvalParams,
+        prev_seq_blending: Option<[u8; 2]>,
+        scratch: &mut PoseScratch,
+        world: &mut [Mat4],
+    ) -> usize {
+        let n = self.bones.len().min(world.len());
+        let adj = self.compute_controller_adj(&params.controller, params.mouth);
+        let mut blending = params.blending;
+        let mut prev_blending = prev_seq_blending.unwrap_or(blending);
+        if let Some((gait, _)) = params.gait {
+            if gait == GAIT_WALK {
+                blending[0] = blending[0].saturating_sub(26);
             }
-            if zy {
-                upper_pose[rb].0.y = 0.0;
+            prev_blending = blending;
+        }
+        let PoseScratch { pose, other } = scratch;
+        self.eval_sequence_pose(params.sequence, params.frame, blending, &adj, n, pose);
+        if let Some((sequence, frame, _, weight)) = params.prev_sequence
+            && weight > 0.0
+        {
+            self.eval_sequence_pose(sequence, frame, prev_blending, &adj, n, other);
+            for (bone, prev) in pose.iter_mut().zip(other.iter()) {
+                *bone = blend_bones(*bone, *prev, weight.min(1.0));
             }
         }
-        let prev_blend_bytes = prev_seq_blending.unwrap_or(params.blending);
-        let prev_pose = params
-            .prev_sequence
-            .map(|(p_seq, p_frame, p_loop, weight)| {
-                let mut pose =
-                    self.eval_sequence_pose(p_seq, p_frame, p_loop, prev_blend_bytes, &adj);
-                if let Some((rb, zx, zy)) = self.root_motion_zero_axes(p_seq, false) {
-                    if zx {
-                        pose[rb].0.x = 0.0;
-                    }
-                    if zy {
-                        pose[rb].0.y = 0.0;
-                    }
+        if let Some((gait, frame)) = params.gait
+            && has_gait_legs(params.sequence)
+        {
+            self.eval_sequence_pose(gait, frame, [0, 0], &adj, n, other);
+            let mut copy = true;
+            for (i, bone) in self.bones.iter().take(n).enumerate() {
+                if bone.name == "Bip01 Spine" {
+                    copy = false;
+                    continue;
                 }
-                (pose, weight.clamp(0.0, 1.0))
-            });
-        let gait_info = params.gait.map(|(g_seq, g_frame)| {
-            let mask = self.upper_body_bone_mask();
-            let pelvis = self.pelvis_bone_index();
-            let g_loop = self
-                .sequences
-                .get(g_seq)
-                .is_some_and(|s| (s.flags & 1) != 0);
-            let mut g_pose = self.eval_sequence_pose(g_seq, g_frame, g_loop, [0, 0], &adj);
-            if let Some((rb, zx, zy)) = self.root_motion_zero_axes(g_seq, true) {
-                if zx {
-                    g_pose[rb].0.x = 0.0;
-                }
-                if zy {
-                    g_pose[rb].0.y = 0.0;
+                copy |= usize::try_from(bone.parent)
+                    .ok()
+                    .and_then(|parent| self.bones.get(parent))
+                    .is_some_and(|parent| parent.name == "Bip01 Pelvis");
+                if copy {
+                    pose[i] = other[i];
                 }
             }
-            (mask, pelvis, g_pose)
-        });
-
-        for (i, bone) in self.bones.iter().enumerate() {
-            let (mut pos, mut quat) = if let Some((ref mask, pelvis, ref g_pose)) = gait_info {
-                if mask[i] {
-                    upper_pose[i]
-                } else if pelvis == Some(i) {
-                    // `GameStudioModelRenderer::StudioSetupBones`: `Bip01 Pelvis` takes position
-                    // from gait (vertical stride bob / crouch height) and rotation from upper body.
-                    (g_pose[i].0, upper_pose[i].1)
-                } else {
-                    g_pose[i]
-                }
-            } else {
-                upper_pose[i]
-            };
-
-            // Apply `prev_sequence` crossfade ONLY to upper-body bones when `gait` is active so
-            // running lower-body legs (`Bip01`, `Pelvis`, `Thigh`/`Calf`/`Foot`) are never
-            // clobbered by upper-body shoot/reload transitions.
-            let apply_prev = match &gait_info {
-                Some((mask, _, _)) => mask[i],
-                None => true,
-            };
-            if apply_prev
-                && let Some((ref p_pose, weight)) = prev_pose
-                && weight > 0.0
-            {
-                let (p_pos, p_quat) = p_pose[i];
-                let t = 1.0 - weight;
-                pos = p_pos.lerp(pos, t);
-                quat = p_quat.slerp(quat, t);
-            }
+        }
+        for (i, bone) in self.bones.iter().take(n).enumerate() {
+            let (pos, quat) = pose[i];
             let local = Mat4::from_rotation_translation(quat, pos);
             world[i] = if bone.parent >= 0 && (bone.parent as usize) < i {
                 world[bone.parent as usize] * local
@@ -1032,7 +1017,7 @@ impl StudioModel {
                 local
             };
         }
-        world
+        n
     }
 
     /// Transform the model's up to 4 attachment points into world space given `entity_transform`
@@ -1045,26 +1030,6 @@ impl StudioModel {
             out[i] = (entity_transform * bm).transform_point3(att.org);
         }
         out
-    }
-
-    fn upper_body_bone_mask(&self) -> Vec<bool> {
-        let mut mask = vec![false; self.bones.len()];
-        let Some(spine_idx) = self
-            .bones
-            .iter()
-            .position(|b| b.name.eq_ignore_ascii_case("Bip01 Spine"))
-        else {
-            mask.fill(true);
-            return mask;
-        };
-        mask[spine_idx] = true;
-        for i in (spine_idx + 1)..self.bones.len() {
-            let p = self.bones[i].parent;
-            if p >= 0 && (p as usize) < i && mask[p as usize] {
-                mask[i] = true;
-            }
-        }
-        mask
     }
 
     /// Compute per-controller-slot (`0..controllers.len()`) bone controller adjustments matching
@@ -1103,135 +1068,97 @@ impl StudioModel {
         adj
     }
 
+    /// `StudioCalcRotations` (`client.dll` `0x10066910`) of the first `n` bones, with the blends
+    /// of the sequence: 3x3 for nine of them (`0x1004bf00`), else the first two, or two pairs of
+    /// four (`0x10068ab0`).
     fn eval_sequence_pose(
         &self,
         seq_idx: usize,
-        frame_time: f32,
-        loop_anim: bool,
+        frame: f32,
         blending: [u8; 2],
         adj: &[f32; 8],
-    ) -> Vec<(Vec3, Quat)> {
-        let n = self.bones.len();
+        n: usize,
+        out: &mut Vec<(Vec3, Quat)>,
+    ) {
         let seq = self.sequences.get(seq_idx);
-        let (f0, f1, frac) = if let Some(s) = seq {
-            let nf = s.num_frames.max(1);
-            if nf <= 1 {
-                (0, 0, 0.0)
-            } else if loop_anim {
-                let period = (nf - 1) as f32;
-                let f_wrapped = frame_time.rem_euclid(period);
-                let i0 = (f_wrapped.floor() as usize).min(nf - 2);
-                (i0, i0 + 1, f_wrapped - f_wrapped.floor())
-            } else {
-                let f_clamped = frame_time.clamp(0.0, (nf - 1) as f32);
-                let i0 = (f_clamped.floor() as usize).min(nf - 1);
-                let i1 = (i0 + 1).min(nf - 1);
-                (i0, i1, f_clamped - f_clamped.floor())
-            }
+        let last = seq.map_or(0, |s| s.num_frames.saturating_sub(1));
+        // A frame past the end is frame 0; the caller has wrapped it.
+        let frame = if (0.0..=last as f32).contains(&frame) {
+            frame
         } else {
-            (0, 0, 0.0)
+            0.0
         };
+        let f0 = frame as usize;
+        let f1 = (f0 + 1).min(last);
+        let frac = frame - f0 as f32;
 
-        let sample_blend = |blend: &[MdlBoneAnim], i: usize, bone: &MdlBone| -> (Vec3, Quat) {
-            let mut p0 = bone.default_pos;
-            let mut p1 = bone.default_pos;
-            let mut r0 = bone.default_rot;
-            let mut r1 = bone.default_rot;
-            let has_anim = if let Some(anim) = blend.get(i)
-                && !anim.frames.is_empty()
-            {
-                let v0 = anim.frames[f0.min(anim.frames.len() - 1)];
-                let v1 = anim.frames[f1.min(anim.frames.len() - 1)];
-                p0 += Vec3::new(v0[0], v0[1], v0[2]) * bone.pos_scale;
-                p1 += Vec3::new(v1[0], v1[1], v1[2]) * bone.pos_scale;
-                r0 += Vec3::new(v0[3], v0[4], v0[5]) * bone.rot_scale;
-                r1 += Vec3::new(v1[3], v1[4], v1[5]) * bone.rot_scale;
-                true
-            } else {
-                false
+        let sample_blend = |blend: &[MdlBoneAnim], i: usize| -> (Vec3, Quat) {
+            let bone = &self.bones[i];
+            let mut adjust = [0.0; 6];
+            for (value, &controller) in adjust.iter_mut().zip(&bone.bonecontroller) {
+                if let Some(&a) = usize::try_from(controller).ok().and_then(|c| adj.get(c)) {
+                    *value = a;
+                }
+            }
+            let [x, y, z, rx, ry, rz] = adjust;
+            let pos = bone.default_pos + Vec3::new(x, y, z);
+            let rot = bone.default_rot + Vec3::new(rx, ry, rz);
+            let Some(frames) = blend
+                .get(i)
+                .map(|anim| &anim.frames)
+                .filter(|frames| !frames.is_empty())
+            else {
+                return (pos, goldsrc_angle_quat(rot));
             };
-            for c in 0..3 {
-                let ci = bone.bonecontroller[c];
-                if (0..8).contains(&ci) {
-                    let a = adj[ci as usize];
-                    p0[c] += a;
-                    p1[c] += a;
-                }
-            }
-            for c in 0..3 {
-                let ci = bone.bonecontroller[c + 3];
-                if (0..8).contains(&ci) {
-                    let a = adj[ci as usize];
-                    r0[c] += a;
-                    r1[c] += a;
-                }
-            }
-            if has_anim {
+            let at = |frame: usize| {
+                let [x, y, z, rx, ry, rz] = frames[frame.min(frames.len() - 1)];
                 (
-                    p0.lerp(p1, frac),
-                    goldsrc_angle_quat(r0).slerp(goldsrc_angle_quat(r1), frac),
+                    pos + Vec3::new(x, y, z) * bone.pos_scale,
+                    goldsrc_angle_quat(rot + Vec3::new(rx, ry, rz) * bone.rot_scale),
                 )
-            } else {
-                (p0, goldsrc_angle_quat(r0))
-            }
+            };
+            blend_bones(at(f0), at(f1), frac)
         };
 
-        let mut out = Vec::with_capacity(n);
+        out.clear();
         let blends = seq.map(|s| s.blends.as_slice()).unwrap_or(&[]);
-        let nb = blends.len();
-        if nb <= 1 {
-            let b0 = blends
-                .first()
-                .map(Vec::as_slice)
-                .or_else(|| seq.map(|s| s.bone_anims.as_slice()))
-                .unwrap_or(&[]);
-            for (i, bone) in self.bones.iter().enumerate() {
-                out.push(sample_blend(b0, i, bone));
+        let one = |blend: usize, i: usize| {
+            let blend = blends
+                .get(blend)
+                .or_else(|| seq.map(|s| &s.bone_anims))
+                .map_or(&[][..], Vec::as_slice);
+            sample_blend(blend, i)
+        };
+        let share = |b: u8| f32::from(b) / 255.0;
+        match blends.len() {
+            0 | 1 => out.extend((0..n).map(|i| one(0, i))),
+            9 => {
+                let [(column, x), (row, y)] = blending.map(nine_blend_axis);
+                let first = column + 3 * row;
+                let pair = |b: usize, i: usize| blend_bones(one(b, i), one(b + 1, i), x);
+                out.extend((0..n).map(|i| blend_bones(pair(first, i), pair(first + 3, i), y)));
             }
-            return out;
-        }
-        let blend_type1 = seq.map_or(0, |s| s.blend_type[1]);
-        // CS 1.6 player models encode 9-way (3x3 yaw x pitch) aim grids with `num_blends == 9`
-        // even when `blend_type[1] == 0` (`blending[0]` = yaw column, `blending[1]` = pitch row).
-        let use_2d = nb == 9 || (nb >= 4 && blend_type1 != 0);
-        if !use_2d {
-            let x = (f32::from(blending[0]) / 255.0) * ((nb - 1) as f32);
-            let i0 = (x.floor() as usize).min(nb - 1);
-            let i1 = (i0 + 1).min(nb - 1);
-            let t = (x - i0 as f32).clamp(0.0, 1.0);
-            for (i, bone) in self.bones.iter().enumerate() {
-                let (p0, q0) = sample_blend(&blends[i0], i, bone);
-                let (p1, q1) = sample_blend(&blends[i1], i, bone);
-                out.push((p0.lerp(p1, t), q0.slerp(q1, t)));
-            }
-        } else {
-            let cols = if nb == 9 {
-                3
-            } else {
-                (nb as f32).sqrt().round().max(1.0) as usize
-            };
-            let rows = (nb / cols).max(1);
-            let fx = (f32::from(blending[0]) / 255.0) * (cols.saturating_sub(1) as f32);
-            let fy = (f32::from(blending[1]) / 255.0) * (rows.saturating_sub(1) as f32);
-            let x0 = (fx.floor() as usize).min(cols - 1);
-            let x1 = (x0 + 1).min(cols - 1);
-            let y0 = (fy.floor() as usize).min(rows.saturating_sub(1));
-            let y1 = (y0 + 1).min(rows.saturating_sub(1));
-            let tx = (fx - x0 as f32).clamp(0.0, 1.0);
-            let ty = (fy - y0 as f32).clamp(0.0, 1.0);
-            for (i, bone) in self.bones.iter().enumerate() {
-                let (p00, q00) = sample_blend(&blends[(y0 * cols + x0).min(nb - 1)], i, bone);
-                let (p10, q10) = sample_blend(&blends[(y0 * cols + x1).min(nb - 1)], i, bone);
-                let (p01, q01) = sample_blend(&blends[(y1 * cols + x0).min(nb - 1)], i, bone);
-                let (p11, q11) = sample_blend(&blends[(y1 * cols + x1).min(nb - 1)], i, bone);
-                let pa = p00.lerp(p10, tx);
-                let pb = p01.lerp(p11, tx);
-                let qa = q00.slerp(q10, tx);
-                let qb = q01.slerp(q11, tx);
-                out.push((pa.lerp(pb, ty), qa.slerp(qb, ty)));
+            count => {
+                let [x, y] = blending.map(share);
+                let pair = |b: usize, i: usize| blend_bones(one(b, i), one(b + 1, i), x);
+                out.extend((0..n).map(|i| {
+                    if count == 4 {
+                        blend_bones(pair(0, i), pair(2, i), y)
+                    } else {
+                        pair(0, i)
+                    }
+                }));
             }
         }
-        out
+        if let Some((bone, axes)) = self.motion_zero_axes(seq_idx)
+            && let Some((pos, _)) = out.get_mut(bone)
+        {
+            for (axis, zero) in axes.into_iter().enumerate() {
+                if zero {
+                    pos[axis] = 0.0;
+                }
+            }
+        }
     }
 
     /// Authentic GoldSrc `EF_BONEMERGE`: attach a `p_*.mdl` weapon directly to matching bone names
@@ -2685,8 +2612,176 @@ mod tests {
         assert!(bbmax[2] > bbmin[2] + 20.0);
     }
 
+    /// A model whose bone `b` is at `10 * sequence + blend + frame / 8` on X in every sequence,
+    /// from its parent; `blends` and `frames` are the same for all sequences.
+    fn stepped_model(
+        bones: &[(&str, i32)],
+        sequences: usize,
+        blends: usize,
+        frames: usize,
+    ) -> StudioModel {
+        let bones: Vec<_> = bones
+            .iter()
+            .map(|&(name, parent)| MdlBone {
+                name: name.into(),
+                parent,
+                bonecontroller: [-1; 6],
+                default_pos: Vec3::ZERO,
+                default_rot: Vec3::ZERO,
+                pos_scale: Vec3::ONE,
+                rot_scale: Vec3::ONE,
+            })
+            .collect();
+        let sequence = |index: usize| {
+            let blend = |blend: usize| {
+                let x = |frame: usize| 10.0 * index as f32 + blend as f32 + frame as f32 / 8.0;
+                let frames = (0..frames)
+                    .map(|frame| [x(frame), 0.0, 0.0, 0.0, 0.0, 0.0])
+                    .collect();
+                vec![MdlBoneAnim { frames }; bones.len()]
+            };
+            MdlSequence {
+                label: format!("seq{index}"),
+                fps: 30.0,
+                flags: 0,
+                num_frames: frames,
+                num_blends: blends,
+                blend_type: [0, 0],
+                blend_start: [0.0, 0.0],
+                blend_end: [0.0, 0.0],
+                seqgroup: 0,
+                anim_index: index,
+                events: Vec::new(),
+                bone_anims: blend(0),
+                blends: (0..blends).map(blend).collect(),
+            }
+        };
+        StudioModel {
+            name: "stepped.mdl".into(),
+            sequences: (0..sequences).map(sequence).collect(),
+            bones,
+            controllers: Vec::new(),
+            attachments: Vec::new(),
+            hitboxes: Vec::new(),
+            seq_groups: Vec::new(),
+            textures: Vec::new(),
+            skin_families: Vec::new(),
+            bodyparts: Vec::new(),
+        }
+    }
+
+    /// X of every bone from its parent.
+    fn local_x(mdl: &StudioModel, params: &BoneEvalParams, prev: Option<[u8; 2]>) -> Vec<f32> {
+        let world = mdl.evaluate_bones_full_ex(params, prev);
+        let parent_x = |bone: &MdlBone| match usize::try_from(bone.parent) {
+            Ok(parent) => world[parent].w_axis.x,
+            Err(_) => 0.0,
+        };
+        let bones = mdl.bones.iter().zip(&world);
+        bones.map(|(b, m)| m.w_axis.x - parent_x(b)).collect()
+    }
+
+    /// `client.dll` `0x1004c8ef..0x1004cb0c`.
     #[test]
-    fn synthetic_bip01_pelvis_takes_gait_pos_upper_quat_and_prev_seq_skips_legs() {
+    fn a_player_takes_every_bone_but_the_ones_from_the_spine_to_the_legs_from_the_gait() {
+        let mdl = stepped_model(
+            &[
+                ("Bip01", -1),
+                ("Bip01 Pelvis", 0),
+                ("Bip01 Spine", 1),
+                ("Bip01 Head", 2),
+                ("Bip01 L Thigh", 1),
+                ("Bip01 L Calf", 4),
+                ("Bomb", 2),
+            ],
+            102,
+            1,
+            1,
+        );
+        let pose = |sequence: usize| {
+            let params = BoneEvalParams {
+                sequence,
+                gait: Some((4, 0.0)),
+                ..BoneEvalParams::default()
+            };
+            local_x(&mdl, &params, None)
+        };
+        let split = |body: f32| vec![40.0, 40.0, body, body, 40.0, 40.0, 40.0];
+        assert_eq!(pose(2), split(20.0));
+        assert_eq!(pose(7), split(70.0));
+        assert_eq!(pose(100), split(1000.0));
+        for whole in [8, 9, 101] {
+            assert_eq!(pose(whole), vec![10.0 * whole as f32; 7], "{whole}");
+        }
+    }
+
+    /// `client.dll` `0x1004bf00` for nine blends, `0x10068ab0` for the others.
+    #[test]
+    fn blends_lie_on_the_grid_of_the_sequence() {
+        assert_eq!(nine_blend_axis(0), (0, 0.0));
+        assert_eq!(nine_blend_axis(127), (0, 254.0 / 255.0));
+        assert_eq!(nine_blend_axis(128), (1, 2.0 / 255.0));
+        assert_eq!(nine_blend_axis(255), (1, 1.0));
+        let x = |blends: usize, blending: [u8; 2]| {
+            let mdl = stepped_model(&[("a", -1)], 1, blends, 1);
+            let params = BoneEvalParams {
+                blending,
+                ..BoneEvalParams::default()
+            };
+            local_x(&mdl, &params, None)[0]
+        };
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-4, "{a} {b}");
+        near(x(9, [0, 0]), 0.0);
+        near(x(9, [255, 0]), 2.0);
+        near(x(9, [0, 255]), 6.0);
+        near(x(9, [51, 178]), 0.4 + 3.0 + 3.0 * 0.4);
+        near(x(4, [51, 0]), 0.2);
+        near(x(4, [51, 255]), 2.2);
+        near(x(2, [51, 255]), 0.2);
+        near(x(3, [255, 255]), 1.0);
+    }
+
+    /// `client.dll` `0x1004bf5c..0x1004bfb4` and `0x1004aed0`.
+    #[test]
+    fn a_walking_player_turns_the_body_and_blends_both_sequences_alike() {
+        let mdl = stepped_model(&[("Bip01 Spine", -1)], 5, 9, 1);
+        let pose = |gait: Option<usize>, blending, prev: Option<f32>, prev_blending| {
+            let params = BoneEvalParams {
+                blending: [blending, 0],
+                gait: gait.map(|g| (g, 0.0)),
+                prev_sequence: prev.map(|weight| (1, 0.0, true, weight)),
+                ..BoneEvalParams::default()
+            };
+            local_x(&mdl, &params, prev_blending)[0]
+        };
+        assert_eq!(
+            pose(Some(3), 126, None, None),
+            pose(Some(4), 100, None, None)
+        );
+        assert_eq!(pose(Some(3), 20, None, None), 0.0);
+        let whole = Some(1.0);
+        let old = Some([0, 0]);
+        assert_eq!(pose(Some(4), 255, whole, old), 12.0);
+        assert_eq!(pose(None, 255, whole, old), 10.0);
+    }
+
+    /// `client.dll` `0x10066910`.
+    #[test]
+    fn a_frame_after_the_last_one_is_the_first() {
+        let mdl = stepped_model(&[("a", -1)], 1, 1, 9);
+        let x = |frame| {
+            let params = BoneEvalParams {
+                frame,
+                ..BoneEvalParams::default()
+            };
+            local_x(&mdl, &params, None)[0]
+        };
+        assert_eq!([x(0.0), x(2.5), x(8.0)], [0.0, 0.3125, 1.0]);
+        assert_eq!([x(8.1), x(20.0), x(-0.5), x(f32::NAN)], [0.0; 4]);
+    }
+
+    #[test]
+    fn a_gait_gives_the_root_the_pelvis_and_the_legs_whole() {
         // 4-bone rig: 0=Bip01, 1=Bip01 Pelvis, 2=Bip01 Spine, 3=Bip01 L Calf
         let bone = |name: &str, parent: i32, default_pos: Vec3| MdlBone {
             name: name.to_string(),
@@ -2798,26 +2893,13 @@ mod tests {
             ..BoneEvalParams::default()
         });
 
-        // 1. Bip01 root X/Y displacement must be zeroed while preserving Z (-16u crouch).
+        // 1. The root stands where the gait puts it.
         let root_pos = no_prev[0].w_axis.truncate();
-        assert!(
-            root_pos.x.abs() < 1e-4 && root_pos.y.abs() < 1e-4,
-            "root XY={root_pos:?}"
-        );
-        assert!(
-            (root_pos.z - (-16.0)).abs() < 1e-4,
-            "root Z must preserve crouch: {root_pos:?}"
-        );
+        assert!(root_pos.abs_diff_eq(Vec3::new(80.0, 25.0, -16.0), 1e-4));
 
-        // 2. Bip01 Pelvis takes pos from gait (36 - 14 - 16 = 6) and quat from upper-body (35° > 20°).
-        let pelvis_pos = no_prev[1].w_axis.truncate();
-        assert!((pelvis_pos.z - 6.0).abs() < 1e-3, "pelvis Z={pelvis_pos:?}");
-        let pelvis_x = no_prev[1].x_axis.truncate();
-        let pelvis_yaw_deg = pelvis_x.y.atan2(pelvis_x.x).to_degrees().abs();
-        assert!(
-            pelvis_yaw_deg > 20.0 && (pelvis_yaw_deg - 35.0).abs() < 1.0,
-            "pelvis must keep upper-body rifle yaw > 20 deg, got {pelvis_yaw_deg:.2} deg"
-        );
+        // 2. The pelvis has the position (36 - 14 - 16) and the rotation of the gait.
+        let pelvis = Mat4::from_translation(Vec3::new(80.0, 25.0, 6.0));
+        assert!(no_prev[1].abs_diff_eq(pelvis, 1e-4), "{:?}", no_prev[1]);
 
         // 3. Bip01 L Calf must be completely untouched by upper-body `prev_sequence` crossfade,
         // while `Bip01 Spine` MUST crossfade toward `prev_sequence`.
@@ -2874,7 +2956,6 @@ mod tests {
                 .position(|s| s.label == "ref_shoot_ak47")
                 .unwrap();
 
-            // Root X/Y must be strictly 0.0 across walk/run/crouchrun while crouch Z is preserved.
             let walk_bones = mdl.evaluate_bones_full(&BoneEvalParams {
                 sequence: aim,
                 gait: Some((walk, 10.0)),
@@ -2890,20 +2971,18 @@ mod tests {
                 gait: Some((crouchrun, 10.0)),
                 ..BoneEvalParams::default()
             });
-            for (tag, b) in [
-                ("walk", &walk_bones),
-                ("run", &run_bones),
-                ("crouchrun", &crouch_bones),
+            // The root of these keeps its X and Y: the crouched body sits behind the origin.
+            for (tag, b, x) in [
+                ("walk", &walk_bones, -2.1..0.6),
+                ("run", &run_bones, -3.0..0.6),
+                ("crouchrun", &crouch_bones, -14.2..-11.7),
             ] {
-                let p = b[0].w_axis.truncate();
-                assert!(
-                    p.x.abs() < 1e-4 && p.y.abs() < 1e-4,
-                    "{rel} {tag}: Bip01 root XY must be 0.0, got {p:?}"
-                );
+                let at = b[0].w_axis.x;
+                assert!(x.contains(&at), "{rel} {tag}: root x = {at}");
             }
             // Standing hull center is +36u above floor (`Bip01.z` ~ -3u), while crouched hull
             // center is +18u above floor (`Bip01.z` ~ +9.8u in `crouchrun`); `pos.z` MUST be
-            // preserved (never zeroed alongside root X/Y)!
+            // preserved.
             assert!(
                 crouch_bones[0].w_axis.z > walk_bones[0].w_axis.z + 6.0
                     && crouch_bones[0].w_axis.z > 5.0,
@@ -2994,7 +3073,7 @@ mod tests {
             }
         }
 
-        // Verify hostage.mdl Bip02 root X/Y zeroing + Bip02 Head controller rotation!
+        // Of hostage.mdl only the deaths have an axis of the root (X) set to 0.
         if let Ok(hostage) = StudioModel::load(&vfs, "models/hostage.mdl") {
             let walk = hostage
                 .sequences
@@ -3007,10 +3086,20 @@ mod tests {
                 ..BoneEvalParams::default()
             });
             let root_p = h_bones[0].w_axis.truncate();
-            assert!(
-                root_p.x.abs() < 1e-4 && root_p.y.abs() < 1e-4,
-                "hostage.mdl Bip02 walk root XY must be 0.0, got {root_p:?}"
-            );
+            assert!((1.6..2.9).contains(&root_p.x), "walk root {root_p:?}");
+            let die = hostage
+                .sequences
+                .iter()
+                .position(|s| s.label == "dieforward1")
+                .expect("dieforward1");
+            let dying = hostage.evaluate_bones(die, 0.0)[0].w_axis;
+            let posed = hostage.evaluate_bones_full(&BoneEvalParams {
+                sequence: die,
+                ..BoneEvalParams::default()
+            })[0]
+                .w_axis;
+            assert_eq!(posed.x, 0.0);
+            assert!((posed.y - dying.y).abs() < 1e-4 && (posed.z - dying.z).abs() < 1e-4);
             assert!(
                 root_p.z > 15.0,
                 "hostage.mdl Bip02 walk must preserve Z height, got {root_p:?}"

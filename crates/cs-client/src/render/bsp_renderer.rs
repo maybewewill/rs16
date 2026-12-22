@@ -20,6 +20,7 @@ use crate::render::lighting::{
     upload_rgba_texture_mipmapped_with_config,
 };
 use crate::render::scene::{BrushDraw, EntRenderMode};
+use crate::render::sky_bounds::{Frustum, WorldWater};
 
 /// GoldSrc / Xash3D FWGS `TURBSCALE` (`ref/gl/gl_rsurf.c`, GPL-3.0-or-later, read 2026-11-25).
 pub const TURBSCALE: f32 = 256.0 / std::f32::consts::TAU;
@@ -339,6 +340,17 @@ pub struct LightmapUploadMetrics {
     pub uploaded_bytes: u64,
 }
 
+/// The box hw.dll 0x10249960 tests for a brush entity: moved with it, or as large as its radius on
+/// every side when it is turned.
+fn placed_box(mins: Vec3, maxs: Vec3, matrix: Mat4) -> (Vec3, Vec3) {
+    let origin = matrix.w_axis.truncate();
+    if glam::Mat3::from_mat4(matrix).abs_diff_eq(glam::Mat3::IDENTITY, 1e-6) {
+        return (mins + origin, maxs + origin);
+    }
+    let radius = mins.abs().max(maxs.abs()).length();
+    (origin - radius, origin + radius)
+}
+
 pub(super) struct BspPvsData {
     pub(super) head_node: i32,
     planes: Vec<Plane>,
@@ -350,6 +362,11 @@ pub(super) struct BspPvsData {
 }
 
 impl BspPvsData {
+    pub(super) fn leaf_box(&self, leaf: usize) -> Option<(Vec3, Vec3)> {
+        let v = |a: [i16; 3]| Vec3::from(a.map(f32::from));
+        self.leafs.get(leaf).map(|l| (v(l.mins), v(l.maxs)))
+    }
+
     pub(super) fn from_map(map: &BspMap) -> Self {
         let head_node = map.models.first().map_or(0, |m| m.head_nodes[0]);
         let vis_leafs = map
@@ -457,8 +474,9 @@ impl BspPvsData {
 }
 
 struct UploadedMap {
-    /// `RenderBatch::water_fog` of each water texture.
-    water_fogs: std::collections::HashMap<usize, [u8; 4]>,
+    world_water: Option<WorldWater>,
+    /// Box of each brush model as the original keeps it.
+    model_boxes: Vec<(Vec3, Vec3)>,
     vertex_buf: wgpu::Buffer,
     index_buf: wgpu::Buffer,
     batches: Vec<RenderBatch>,
@@ -1148,14 +1166,21 @@ impl BspRenderer {
         });
 
         let dlight_infos = map.build_face_dlight_infos();
+        let water_fogs = map
+            .batches
+            .iter()
+            .filter_map(|b| Some((b.texture_index, b.water_fog?)))
+            .collect();
         self.uploaded = Some(UploadedMap {
             vertex_buf,
             index_buf,
             batches: map.batches.clone(),
-            water_fogs: map
-                .batches
+            world_water: WorldWater::from_map(map, &water_fogs),
+            // hw.dll 0x1023f060 makes every box one unit larger.
+            model_boxes: map
+                .models
                 .iter()
-                .filter_map(|b| Some((b.texture_index, b.water_fog?)))
+                .map(|m| (m.mins - 1.0, m.maxs + 1.0))
                 .collect(),
             global_bg,
             lightmap_tex,
@@ -1327,6 +1352,17 @@ impl BspRenderer {
         }
     }
 
+    /// Tells the dynamic lights where the brush entities of this frame are. Call it before
+    /// [`Self::sync_gamma_and_lighting`].
+    pub fn place_brush_models<'a>(&mut self, draws: impl Iterator<Item = &'a BrushDraw>) {
+        if let Some(map) = &mut self.uploaded {
+            for draw in draws {
+                map.dlight_infos
+                    .place_model(draw.submodel as usize, draw.matrix.w_axis.truncate());
+            }
+        }
+    }
+
     pub fn set_skip_submodels(&mut self, skip: bool) {
         self.skip_submodels = skip;
     }
@@ -1345,6 +1381,7 @@ impl BspRenderer {
             draws.iter().copied(),
             draws.len(),
             time_sec,
+            None,
             |e| {
                 prepared.push(e);
             },
@@ -1360,6 +1397,7 @@ impl BspRenderer {
         solid_draws: &[BrushDraw],
         trans_draws: &[BrushDraw],
         time_sec: f32,
+        view_proj: Mat4,
         out_solid: &mut Vec<PreparedBrushEntity>,
         out_trans: &mut Vec<PreparedBrushEntity>,
     ) {
@@ -1372,6 +1410,7 @@ impl BspRenderer {
             solid_draws.iter().chain(trans_draws.iter()),
             total,
             time_sec,
+            Some(Frustum::new(view_proj)),
             |e| {
                 if e.is_opaque() {
                     out_solid.push(e);
@@ -1382,6 +1421,8 @@ impl BspRenderer {
         );
     }
 
+    /// Entities outside `frustum` are left out, as in hw.dll 0x10249960.
+    #[allow(clippy::too_many_arguments)]
     fn prepare_entities_iter<'a>(
         &mut self,
         device: &wgpu::Device,
@@ -1389,6 +1430,7 @@ impl BspRenderer {
         draws: impl Iterator<Item = &'a BrushDraw>,
         count_hint: usize,
         time_sec: f32,
+        frustum: Option<Frustum>,
         mut emit: impl FnMut(PreparedBrushEntity),
     ) {
         let Some(map) = &self.uploaded else {
@@ -1414,6 +1456,13 @@ impl BspRenderer {
                 .is_none_or(|b| b.is_empty() || submodel == 0)
             {
                 continue;
+            }
+            if let (Some(frustum), Some(&(mins, maxs))) = (&frustum, map.model_boxes.get(submodel))
+            {
+                let (mins, maxs) = placed_box(mins, maxs, d.matrix);
+                if frustum.culls_box(mins, maxs) {
+                    continue;
+                }
             }
             let (color, mode) = entity_shader_params(d.mode, d.blend, d.amt, d.color);
             let scroll = d.scroll_speed * time_sec;
@@ -1455,6 +1504,14 @@ impl BspRenderer {
             );
             self.frame_upload_bytes += upload_len as u64;
         }
+    }
+
+    /// Remember the fog of the world's water in view. Call it once per picture, before the brush
+    /// entities are drawn.
+    pub(crate) fn note_world_water(&mut self, eye: Vec3, view_proj: Mat4) {
+        let water = self.uploaded.as_mut().and_then(|m| m.world_water.as_mut());
+        let fog = water.and_then(|w| w.last_drawn(eye, view_proj));
+        self.note_water(fog);
     }
 
     /// Remember the fog of a drawn water surface.
@@ -1761,7 +1818,6 @@ impl BspRenderer {
                 if let Some(bg) = map.tex_bgs.get(resolved_tex) {
                     pass.set_bind_group(1, bg, &[]);
                     pass.draw_indexed(first..first + count, 0, 0..1);
-                    self.note_water(map.water_fogs.get(&tex_idx).copied());
                     calls += 1;
                     indices += count as usize;
                 }
@@ -1788,7 +1844,6 @@ impl BspRenderer {
                 .tex_anim
                 .resolve(batch.texture_index, params.time_sec, 0.0);
             if let Some(bg) = map.tex_bgs.get(resolved_tex) {
-                self.note_water(batch.water_fog);
                 pass.set_bind_group(1, bg, &[]);
                 pass.draw_indexed(
                     batch.first_index..batch.first_index + batch.index_count,
@@ -2589,12 +2644,31 @@ mod gap_137_tests {
     }
 
     #[test]
+    fn a_turned_brush_is_tested_with_its_radius() {
+        let (mins, maxs) = (Vec3::new(-10.0, -20.0, 0.0), Vec3::new(10.0, 20.0, 5.0));
+        let at = Vec3::new(100.0, 0.0, 50.0);
+        assert_eq!(
+            placed_box(mins, maxs, Mat4::from_translation(at)),
+            (mins + at, maxs + at)
+        );
+        let radius = Vec3::new(10.0, 20.0, 5.0).length();
+        assert_eq!(
+            placed_box(
+                mins,
+                maxs,
+                Mat4::from_translation(at) * Mat4::from_rotation_z(1.0)
+            ),
+            (at - radius, at + radius)
+        );
+    }
+
+    #[test]
     fn gap_137_transalpha_uses_gl_alphamin_not_the_half_cutout() {
         let src = include_str!("shaders/bsp.wgsl");
-        // The `{` 0.5 discard is skipped for TransAlpha (ent_mode 3), which tests `gl_alphamin`
-        // (misc_params.w, default 0.25) and writes opaque pixels (blending is off in retail).
+        // TransAlpha (ent_mode 3) tests `gl_alphamin` (misc_params.w, default 0.25) and writes
+        // opaque pixels (blending is off in retail). Nothing else has holes.
         assert!(src.contains("albedo.a <= u.misc_params.w"));
-        assert!(src.contains("} else if (in.flags & FLAG_ALPHATEST) != 0u && albedo.a < 0.5"));
+        assert_eq!(src.matches("discard").count(), 1);
         assert_eq!(
             entity_shader_params(EntRenderMode::TransAlpha, 0.5, 0.5, [1.0; 3]).1,
             ENT_MODE_TRANS_ALPHA

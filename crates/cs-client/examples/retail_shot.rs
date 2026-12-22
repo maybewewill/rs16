@@ -11,7 +11,14 @@
 //!             [--decal NAME,PIXEL_X,PIXEL_Y[/NAME,...]]
 //!             [--entities]
 //!             [--feed ct:NAME/t:NAME/WEAPON[/hs],...]
+//!             [--player MODEL,WEAPON_MODEL,X,Y,Z,PITCH,YAW,GAIT_YAW,SEQUENCE,GAIT,GAIT_FRAME]
+//!             [--muzzle-light RADIUS,RED,GREEN,BLUE]
+//!             [--fit X0,Y0,X1,Y1] [--refine] [--near X0,Y0,X1,Y1[/X0,...]]
 //! ```
+//! `--refine` moves the eye (`--turn`: and turns it) until the parts of the picture named by `--near` are nearest to the
+//! reference.
+//! `--player` draws a player who holds still and looks along PITCH and YAW; `--fit` moves the turn
+//! and the frame of the legs until that part of the picture is nearest to the reference.
 //! `--entities` also draws the map's sprites, and its brush entities with their render modes.
 //! X Y Z is the eye. `--search` tries every spawn point of the map instead and keeps the best
 //! match. The game folder comes from `CS16_GAMEDIR`.
@@ -27,6 +34,8 @@ use cs_client::render::scene::{
     EntRenderMode, ModelHandle, ModelRegistry, RenderEntity, SceneFrame, ViewBasis,
 };
 use cs_client::render::{RenderSettings, Renderer, SceneDynamicData};
+use cs_client::view::studio_player_blend;
+use cs_clientcore::tempents::DynamicLight;
 use cs_pm::collision::{Hull, WorldCollision};
 use cs_vfs::{Vfs, VfsConfig};
 use glam::Vec3;
@@ -42,6 +51,12 @@ const AREAS: [(&str, u32, u32, u32, u32); 4] = [
 fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     let at = args.iter().position(|a| a == name)?;
     args.get(at + 1).map(String::as_str)
+}
+
+/// `X0,Y0,X1,Y1` of an option.
+fn rectangle(text: &str) -> (u32, u32, u32, u32) {
+    let v: Vec<u32> = text.split(',').map(|v| v.parse().expect("pixel")).collect();
+    (v[0], v[1], v[2], v[3])
 }
 
 /// `(exact %, within 3 %, mean signed retail - ours, mean difference)` over a rectangle.
@@ -528,8 +543,7 @@ fn show_dialog(
 }
 
 /// The sprites and brushes of the entity list as they are at the start of the map.
-fn map_entities(map: &BspMap) -> (ModelRegistry, Vec<RenderEntity>) {
-    let mut names = vec![String::new(), format!("maps/{}.bsp", map.name)];
+fn map_entities(map: &BspMap, names: &mut Vec<String>) -> Vec<RenderEntity> {
     let mut entities = Vec::new();
     for e in &map.entities {
         let num = |key: &str| e.get(key).and_then(|v| v.trim().parse::<f32>().ok());
@@ -579,10 +593,24 @@ fn map_entities(map: &BspMap) -> (ModelRegistry, Vec<RenderEntity>) {
         out.solid = if sprite { 0 } else { 4 };
         entities.push(out);
     }
-    let mut models = ModelRegistry::from_precache(&names);
-    let bounds: Vec<_> = map.models.iter().map(|m| (m.mins, m.maxs)).collect();
-    models.set_brush_bounds(&bounds);
-    (models, entities)
+    entities
+}
+
+/// A player who holds still, from the numbers of `--player` after the two models.
+fn still_player(models: [ModelHandle; 2], numbers: &[f32]) -> RenderEntity {
+    let &[x, y, z, pitch, yaw, gait_yaw, sequence, gait, gait_frame] = numbers else {
+        panic!("--player needs 9 numbers, got {}", numbers.len());
+    };
+    let mut out = RenderEntity::new(40, models[0], Vec3::new(x, y, z));
+    let turn = ((yaw - gait_yaw) / 90.0 * 128.0 + 127.0).clamp(0.0, 255.0);
+    out.player = true;
+    out.attached = Some(models[1]);
+    out.angles = Vec3::new(0.0, gait_yaw, 0.0);
+    out.blending = [(255.0 - turn) as u8, studio_player_blend(-pitch / 3.0)];
+    out.sequence = sequence as i32;
+    out.gait = Some((gait as i32, gait_frame));
+    out.controllers = [127; 4];
+    out
 }
 
 fn main() {
@@ -620,13 +648,30 @@ fn main() {
         ..RenderSettings::default()
     };
     let collision = WorldCollision::from_bsp(&map);
-    let entities = args.iter().any(|a| a == "--entities").then(|| {
-        let (models, entities) = map_entities(&map);
-        renderer.set_model_registry(models);
-        entities
+    let mut names = vec![String::new(), format!("maps/{}.bsp", map.name)];
+    let mut entities = args
+        .iter()
+        .any(|a| a == "--entities")
+        .then(|| map_entities(&map, &mut names));
+    let player = arg(&args, "--player").map(|player| {
+        let mut parts = player.split(',');
+        let models = [(); 2].map(|()| {
+            names.push(parts.next().expect("model").to_lowercase());
+            ModelHandle(names.len() as u16 - 1)
+        });
+        let numbers: Vec<f32> = parts.map(|v| v.parse().expect("number")).collect();
+        (models, numbers)
     });
+    if player.is_some() {
+        entities.get_or_insert_default();
+    }
+    let mut models = ModelRegistry::from_precache(&names);
+    let bounds: Vec<_> = map.models.iter().map(|m| (m.mins, m.maxs)).collect();
+    models.set_brush_bounds(&bounds);
+    renderer.set_model_registry(models);
     let mut decals_placed = false;
-    let mut shoot = |eye: Vec3, pitch: f32, yaw: f32| -> image::RgbImage {
+    let player_legs = player.as_ref().map_or([0.0; 2], |(_, n)| [n[5], n[8]]);
+    let mut shoot = |eye: Vec3, pitch: f32, yaw: f32, legs: [f32; 2]| -> image::RgbImage {
         let cam = Camera {
             position: eye,
             yaw_deg: yaw,
@@ -651,6 +696,25 @@ fn main() {
             flip_winding: mirrored,
             ..StudioInstance::default()
         });
+        // The light of a shot sits at the first attachment of the gun, key 0x1000.
+        let elights: Vec<DynamicLight> = arg(&args, "--muzzle-light")
+            .map(|light| {
+                let v: Vec<f32> = light
+                    .split(',')
+                    .map(|v| v.parse().expect("number"))
+                    .collect();
+                DynamicLight {
+                    key: 0x1000,
+                    entity_light: true,
+                    origin: eye,
+                    radius: v[0],
+                    color: [v[1] as u8, v[2] as u8, v[3] as u8],
+                    die: f64::MAX,
+                    decay: 0.0,
+                }
+            })
+            .into_iter()
+            .collect();
         // The point of the world behind each pixel.
         let behind = (cam.proj_matrix(w as f32, h as f32, settings.fov_deg, settings.aspect_mode)
             * cam.view_matrix())
@@ -682,7 +746,15 @@ fn main() {
             renderer.set_entity_scene(Some(SceneFrame {
                 time: settings.time_sec,
                 view: ViewBasis::from_angles(eye, Vec3::new(pitch, yaw, 0.0)),
-                entities: entities.clone(),
+                entities: entities
+                    .iter()
+                    .cloned()
+                    .chain(player.as_ref().map(|(models, numbers)| {
+                        let mut numbers = numbers.clone();
+                        (numbers[5], numbers[8]) = (legs[0], legs[1]);
+                        still_player(*models, &numbers)
+                    }))
+                    .collect(),
                 shadows: Vec::new(),
                 quads: Vec::new(),
             }));
@@ -691,6 +763,7 @@ fn main() {
             vfs: Some(&vfs),
             decals: &decals,
             viewmodel,
+            elights: &elights,
             ..SceneDynamicData::default()
         };
         if hud || settings.underwater {
@@ -714,6 +787,7 @@ fn main() {
             .to_rgb8()
     };
 
+    let mut legs = player_legs;
     let (mut eye, mut pitch, mut yaw) = (Vec3::new(num(1), num(2), num(3)), num(4), num(5));
     if args.iter().any(|a| a == "--search") {
         let reference = reference.as_ref().expect("--search needs --ref");
@@ -722,7 +796,7 @@ fn main() {
             // An entity on the floor of a spawn point: try the heights a drop can end at.
             for dz in [17.0, 17.03125, 16.0, 16.03125, 18.0, 18.03125, 1.03125, 0.0] {
                 let e = s.position + Vec3::new(0.0, 0.0, dz) + Vec3::splat(opt("--eps", 0.0));
-                let img = shoot(e, 0.0, s.yaw_deg);
+                let img = shoot(e, 0.0, s.yaw_deg, legs);
                 let near: f32 = AREAS[..3]
                     .iter()
                     .map(|a| compare(reference, &img, (a.1, a.2, a.3, a.4)).0)
@@ -736,25 +810,35 @@ fn main() {
         }
     }
     if args.iter().any(|a| a == "--refine") {
-        // Coordinate descent on the eye height and position, 4 units down to 1/64.
+        // Coordinate descent, 4 units and degrees down to 1/64.
         let reference = reference.as_ref().expect("--refine needs --ref");
-        let mut score = |e: Vec3| -> f32 {
-            let img = shoot(e, pitch, yaw);
-            AREAS[..3]
-                .iter()
-                .map(|a| compare(reference, &img, (a.1, a.2, a.3, a.4)).3)
+        let near: Vec<_> = arg(&args, "--near").map_or_else(
+            || AREAS[..3].iter().map(|a| (a.1, a.2, a.3, a.4)).collect(),
+            |list| list.split('/').map(rectangle).collect(),
+        );
+        let mut score = |v: [f32; 5]| -> f32 {
+            let img = shoot(Vec3::new(v[0], v[1], v[2]), v[3], v[4], legs);
+            near.iter()
+                .map(|&area| compare(reference, &img, area).3)
                 .sum()
         };
-        let mut best = score(eye);
+        let axes: &[usize] = if args.iter().any(|a| a == "--turn") {
+            &[4, 3, 2, 0, 1]
+        } else {
+            &[2, 0, 1]
+        };
+        let mut view = [eye.x, eye.y, eye.z, pitch, yaw];
+        let mut best = score(view);
         let mut step = 4.0;
         while step >= 1.0 / 64.0 {
             let mut moved = false;
-            for axis in [Vec3::Z, Vec3::X, Vec3::Y] {
-                for dir in [step, -step] {
-                    let s = score(eye + axis * dir);
+            for &axis in axes {
+                for by in [step, -step] {
+                    let mut to = view;
+                    to[axis] += by;
+                    let s = score(to);
                     if s < best {
-                        (best, moved) = (s, true);
-                        eye += axis * dir;
+                        (best, view, moved) = (s, to, true);
                     }
                 }
             }
@@ -762,9 +846,40 @@ fn main() {
                 step *= 0.5;
             }
         }
-        println!("refined {eye} yaw {yaw}: mean difference {:.3}", best / 3.0);
+        let [x, y, z, up, turn] = view;
+        (eye, pitch, yaw) = (Vec3::new(x, y, z), up, turn);
+        let mean = best / near.len() as f32;
+        println!("refined {eye} angles {pitch} {yaw}: mean difference {mean:.3}");
     }
-    let img = shoot(eye, pitch, yaw);
+    if let Some(area) = arg(&args, "--fit") {
+        let reference = reference.as_ref().expect("--fit needs --ref");
+        let area = rectangle(area);
+        let mut score = |legs| compare(reference, &shoot(eye, pitch, yaw, legs), area).3;
+        let mut best = score(legs);
+        for step in [[8.0, 8.0], [2.0, 4.0], [0.5, 1.0], [0.1, 0.25]] {
+            let mut moved = true;
+            while moved {
+                moved = false;
+                for by in [
+                    [step[0], 0.0],
+                    [-step[0], 0.0],
+                    [0.0, step[1]],
+                    [0.0, -step[1]],
+                ] {
+                    let to = [legs[0] + by[0], legs[1] + by[1]];
+                    let s = score(to);
+                    if s < best {
+                        (best, legs, moved) = (s, to, true);
+                    }
+                }
+            }
+        }
+        println!(
+            "legs turned to {} at frame {}: mean difference {best:.3}",
+            legs[0], legs[1]
+        );
+    }
+    let img = shoot(eye, pitch, yaw, legs);
     if let Some(reference) = &reference {
         for (name, x0, y0, x1, y1) in AREAS {
             let (e, n, s, m) = compare(reference, &img, (x0, y0, x1, y1));

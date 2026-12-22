@@ -280,6 +280,7 @@ pub struct FaceDlightInfo {
     pub t_shift: f32,
     pub lm_min_s: f32,
     pub lm_min_t: f32,
+    /// Box of the face where the map puts its model; [`FaceDlights::place_model`] leaves it.
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
 }
@@ -294,13 +295,23 @@ struct DlightNode {
     num_faces: u32,
 }
 
+/// A drawn brush model for the dynamic lights.
+#[derive(Debug, Clone)]
+struct DlightModel {
+    /// The `N` of `*N`; 0 is the world.
+    index: usize,
+    root: i32,
+    origin: Vec3,
+    /// Its entries of `FaceDlights::infos`.
+    infos: std::ops::Range<usize>,
+}
+
 /// The lightmapped faces and the node tree that decides which of them a light reaches.
 #[derive(Debug, Clone, Default)]
 pub struct FaceDlights {
     infos: Vec<FaceDlightInfo>,
     nodes: Vec<DlightNode>,
-    /// Root node and place of each drawn brush model.
-    roots: Vec<(i32, Vec3)>,
+    models: Vec<DlightModel>,
     /// Index into `infos` per face of the map; `u32::MAX` for a face without a lightmap.
     info_of_face: Vec<u32>,
     /// Entries of `infos` that no node holds (maps without nodes): every light tries them.
@@ -316,6 +327,19 @@ impl std::ops::Deref for FaceDlights {
 }
 
 impl FaceDlights {
+    /// Puts brush model `*index` where its entity is now. A light falls on a door or lift at its
+    /// present origin (hw.dll 0x10249960 and 0x102473a0 subtract it); the angles do not count.
+    pub fn place_model(&mut self, index: usize, origin: Vec3) {
+        for model in self.models.iter_mut().filter(|m| m.index == index) {
+            if model.origin != origin {
+                model.origin = origin;
+                for info in &mut self.infos[model.infos.clone()] {
+                    info.model_origin = origin;
+                }
+            }
+        }
+    }
+
     /// `R_MarkLights` (hw.dll 0x10241b10) for every light: a bit per light and face.
     fn mark_lights(&self, dlights: &[BspDlight]) -> Vec<u32> {
         let mut marks = vec![0u32; self.infos.len()];
@@ -330,9 +354,9 @@ impl FaceDlights {
             for &info in &self.outside_nodes {
                 mark(info);
             }
-            for &(root, origin) in &self.roots {
-                let light = dl.origin - origin;
-                let mut open = vec![root];
+            for model in &self.models {
+                let light = dl.origin - model.origin;
+                let mut open = vec![model.root];
                 // A damaged map may hold a loop.
                 let mut left = self.nodes.len();
                 while let Some(index) = open.pop() {
@@ -1241,9 +1265,11 @@ impl BspMap {
         let mut packer = ShelfPacker::new(LIGHTMAP_ATLAS_SIZE, LIGHTMAP_ATLAS_SIZE);
         let _ = packer.alloc_rect(2, 2);
         let mut out = Vec::new();
+        let mut models = Vec::with_capacity(draw_models.len());
         for brush in &draw_models {
             let model = &self.models[brush.model_index];
             let model_origin = brush.origin + model.origin;
+            let first_info = out.len();
             let first = model.first_face.max(0) as usize;
             let count = model.num_faces.max(0) as usize;
             let end = first.saturating_add(count).min(self.faces.len());
@@ -1325,6 +1351,12 @@ impl BspMap {
                     bounds_max,
                 });
             }
+            models.push(DlightModel {
+                index: brush.model_index,
+                root: model.head_nodes[0],
+                origin: model_origin,
+                infos: first_info..out.len(),
+            });
         }
         let nodes: Vec<DlightNode> = self
             .nodes
@@ -1358,13 +1390,7 @@ impl BspMap {
         FaceDlights {
             infos: out,
             nodes,
-            roots: draw_models
-                .iter()
-                .map(|b| {
-                    let model = &self.models[b.model_index];
-                    (model.head_nodes[0], b.origin + model.origin)
-                })
-                .collect(),
+            models,
             info_of_face,
             outside_nodes,
         }
@@ -3774,8 +3800,13 @@ mod tests {
     }
 
     fn light_quad(map: &mut BspMap, light: &BspDlight) -> usize {
-        let faces = map.build_face_dlight_infos();
+        light_quad_at(map, light, Vec3::ZERO)
+    }
+
+    fn light_quad_at(map: &mut BspMap, light: &BspDlight, origin: Vec3) -> usize {
+        let mut faces = map.build_face_dlight_infos();
         assert_eq!(faces.len(), 1);
+        faces.place_model(0, origin);
         let styles = [1.0; 64];
         map.lightmap_atlas = LightmapAtlas {
             width: LIGHTMAP_ATLAS_SIZE,
@@ -3814,6 +3845,24 @@ mod tests {
         assert!(front == map.lightmap_atlas.rgba, "same light on both sides");
         assert_eq!(light_quad(&mut map, &light(100.5)), 0);
         assert_eq!(light_quad(&mut map, &light(-100.5)), 0);
+    }
+
+    /// hw.dll 0x10249960 and 0x102473a0 subtract the origin the entity has in this frame.
+    #[test]
+    fn a_light_falls_on_a_moved_brush_model_where_it_is_now() {
+        let light = |z: f32| BspDlight {
+            origin: Vec3::new(32.0, 32.0, z),
+            radius: 100.0,
+            minlight: 0.0,
+            color: [255; 3],
+        };
+        let mut map = lit_quad();
+        assert_eq!(light_quad(&mut map, &light(40.0)), 1);
+        let at_rest = map.lightmap_atlas.rgba.clone();
+        let down = Vec3::new(0.0, 0.0, -160.0);
+        assert_eq!(light_quad_at(&mut map, &light(40.0), down), 0);
+        assert_eq!(light_quad_at(&mut map, &light(-120.0), down), 1);
+        assert!(at_rest == map.lightmap_atlas.rgba, "same light on it there");
     }
 
     #[test]

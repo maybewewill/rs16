@@ -148,18 +148,28 @@ fn gap_187_pickup_history_life_follows_hud_drawhistory_time() {
 fn gap_158_snapshot_names_are_sequential_map_prefixed_bmp() {
     let dir = std::env::temp_dir().join(format!("cs16_gap158_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let first = next_snapshot_path(&dir, "de_dust2");
+    let first = next_snapshot_path(&dir, "de_dust2").unwrap();
     assert_eq!(first.file_name().unwrap(), "de_dust20000.bmp");
     std::fs::write(&first, b"x").unwrap();
     std::fs::write(dir.join("de_dust20001.bmp"), b"x").unwrap();
     assert_eq!(
-        next_snapshot_path(&dir, "de_dust2").file_name().unwrap(),
+        next_snapshot_path(&dir, "de_dust2")
+            .unwrap()
+            .file_name()
+            .unwrap(),
         "de_dust20002.bmp"
     );
     assert_eq!(
-        next_snapshot_path(&dir, "Snapshot").file_name().unwrap(),
+        next_snapshot_path(&dir, "Snapshot")
+            .unwrap()
+            .file_name()
+            .unwrap(),
         "Snapshot0000.bmp"
     );
+    for n in 0..1000 {
+        std::fs::write(dir.join(format!("full{n:04}.bmp")), b"").unwrap();
+    }
+    assert_eq!(next_snapshot_path(&dir, "full"), None);
     let _ = std::fs::remove_dir_all(&dir);
 
     // The F5 key issues `snapshot`, which queues a sequential `.bmp` capture.
@@ -272,4 +282,41 @@ fn gap_158_game_flag_switches_the_mounted_game_directory() {
     let app = Cs16App::new(launch);
     assert_eq!(app.vfs.as_ref().unwrap().game_dir(), "cstrike");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn host_framerate_fixes_the_frame_time_of_a_demo() {
+    let _gpu = cs_client::render::headless_gpu_test_lock();
+    let Some(mut app) = try_new_headless_demo_app(320, 240) else {
+        return;
+    };
+    // Not a demo: no movie, and the clock decides with more than one player slot.
+    app.start_movie("run", 50.0);
+    assert!(app.movie.is_none());
+    assert_eq!(app.cvars.get_f32("host_framerate"), 0.0);
+    assert_eq!(app.fixed_frame_seconds(), None);
+    app.end_movie();
+
+    let mut rec = cs_clientcore::DemoRecorder::new("de_dust2", "cstrike", 1, 48);
+    rec.mark_signon_complete(0.0);
+    app.session = Session::start_demo(None, &rec.finish().unwrap()).unwrap();
+    app.start_movie("../run", 50.0);
+    assert!(app.movie.is_none(), "outside the game directory");
+    app.start_movie("run", 50.0);
+    assert!(app.movie.is_some());
+    assert_eq!(app.fixed_frame_seconds(), Some(f64::from(1.0f32 / 50.0)));
+    assert_eq!(app.frame_target(), Duration::ZERO, "no waiting");
+
+    // The clock moves by the fixed time, however long the frame took.
+    app.headless_fixed_dt = None;
+    app.last_frame = Instant::now();
+    let before = app.host_seconds();
+    std::thread::sleep(Duration::from_millis(60));
+    app.movie = None;
+    app.render_and_step(None);
+    assert!((app.host_seconds() - before - 0.02).abs() < 1e-4);
+    app.movie = Movie::start("run");
+    app.end_movie();
+    assert!(app.movie.is_none());
+    assert_eq!(app.fixed_frame_seconds(), None);
 }

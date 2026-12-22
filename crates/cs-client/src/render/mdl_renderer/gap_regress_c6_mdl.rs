@@ -1,12 +1,12 @@
 //! C6 fix-round-2 regression tests for `mdl_renderer.rs` production pose evaluation:
-//! - GAP-123: `eval_bones_into` / `eval_sequence_pose_into` bone controller slot indexing,
-//!   deg->rad conversion without `rot_scale` attenuation, `STUDIO_RLOOP`, and mouth/linear offsets.
-//! - GAP-126: `eval_bones_into` (`apply_prev = !has_gait || upper_body_mask[i]`) masks
-//!   `prev_sequence` crossfade to upper-body bones only when gait is active.
+//! - GAP-123: bone controller slot indexing, deg->rad conversion without `rot_scale`
+//!   attenuation, `STUDIO_RLOOP`, and mouth/linear offsets.
+//! - GAP-126: `prev_sequence` does not reach the bones that a gait gives.
 
 use super::*;
 use cs_assets::mdl::{
-    MdlBoneController, MdlSequence, STUDIO_RLOOP, STUDIO_X, STUDIO_XR, STUDIO_YR, STUDIO_ZR,
+    MdlBone, MdlBoneAnim, MdlBoneController, MdlSequence, STUDIO_RLOOP, STUDIO_X, STUDIO_XR,
+    STUDIO_YR, STUDIO_ZR,
 };
 use cs_vfs::{Vfs, VfsConfig};
 
@@ -165,9 +165,8 @@ fn gap_123_mdl_renderer_eval_bones_into_controller_slots_and_deg_to_rad_no_rot_s
         gait: None,
         prev_sequence: None,
     };
-    let mask = compute_upper_body_mask(&mdl);
     let mut scratch = BoneEvalScratch::new();
-    let count = eval_bones_into(&mdl, &mask, None, &params, None, &mut scratch);
+    let count = scratch.evaluate(&mdl, &params, None);
     assert_eq!(count, 6);
 
     // Spine slots 0..4 must each rotate by their own slot's full radian angle (15, 30, 45, 60 deg),
@@ -219,7 +218,6 @@ fn gap_123_mdl_renderer_eval_bones_into_controller_slots_and_deg_to_rad_no_rot_s
             .read_bytes("models/player/urban/urban.mdl")
             .expect("retail urban.mdl");
         let urban = StudioModel::parse(&data).expect("parse urban.mdl");
-        let urban_mask = compute_upper_body_mask(&urban);
         let jaw_idx = urban
             .bones
             .iter()
@@ -227,27 +225,21 @@ fn gap_123_mdl_renderer_eval_bones_into_controller_slots_and_deg_to_rad_no_rot_s
             .expect("urban.mdl mouth bonecontroller");
         let mut s_lo = BoneEvalScratch::new();
         let mut s_hi = BoneEvalScratch::new();
-        eval_bones_into(
+        s_lo.evaluate(
             &urban,
-            &urban_mask,
-            None,
             &BoneEvalParams {
                 mouth: 0,
                 ..BoneEvalParams::default()
             },
             None,
-            &mut s_lo,
         );
-        eval_bones_into(
+        s_hi.evaluate(
             &urban,
-            &urban_mask,
-            None,
             &BoneEvalParams {
                 mouth: 255,
                 ..BoneEvalParams::default()
             },
             None,
-            &mut s_hi,
         );
         let jaw_angle = Quat::from_mat4(&s_lo.bones[jaw_idx])
             .angle_between(Quat::from_mat4(&s_hi.bones[jaw_idx]))
@@ -259,33 +251,26 @@ fn gap_123_mdl_renderer_eval_bones_into_controller_slots_and_deg_to_rad_no_rot_s
 
         if let Ok(hdata) = vfs.read_bytes("models/hostage.mdl") {
             let hostage = StudioModel::parse(&hdata).expect("parse hostage.mdl");
-            let h_mask = compute_upper_body_mask(&hostage);
             let head_idx = hostage
                 .bones
                 .iter()
                 .position(|b| b.bonecontroller.iter().any(|&c| c >= 0))
                 .expect("hostage.mdl head bonecontroller");
-            eval_bones_into(
+            s_lo.evaluate(
                 &hostage,
-                &h_mask,
-                None,
                 &BoneEvalParams {
                     controller: [0, 127, 127, 127],
                     ..BoneEvalParams::default()
                 },
                 None,
-                &mut s_lo,
             );
-            eval_bones_into(
+            s_hi.evaluate(
                 &hostage,
-                &h_mask,
-                None,
                 &BoneEvalParams {
                     controller: [255, 127, 127, 127],
                     ..BoneEvalParams::default()
                 },
                 None,
-                &mut s_hi,
             );
             let head_span = Quat::from_mat4(&s_lo.bones[head_idx])
                 .angle_between(Quat::from_mat4(&s_hi.bones[head_idx]))
@@ -301,10 +286,10 @@ fn gap_123_mdl_renderer_eval_bones_into_controller_slots_and_deg_to_rad_no_rot_s
 #[test]
 fn gap_126_mdl_renderer_eval_bones_into_prev_sequence_masked_to_upper_body_when_gait_active() {
     // Bone hierarchy matching CS 1.6 player skeleton split at `Bip01 Spine`:
-    // 0: Bip01 Pelvis   (lower body -> upper_body_mask[0] == false)
-    // 1: Bip01 L Thigh  (lower body -> upper_body_mask[1] == false)
-    // 2: Bip01 Spine    (upper body -> upper_body_mask[2] == true)
-    // 3: Bip01 R UpperArm (child of Spine -> upper_body_mask[3] == true)
+    // 0: Bip01 Pelvis   (from the gait)
+    // 1: Bip01 L Thigh  (from the gait)
+    // 2: Bip01 Spine    (from the sequence)
+    // 3: Bip01 R UpperArm (from the sequence)
     let bones = vec![
         empty_bone("Bip01 Pelvis", -1, [-1; 6], Vec3::ONE),
         empty_bone("Bip01 L Thigh", 0, [-1; 6], Vec3::ONE),
@@ -353,10 +338,6 @@ fn gap_126_mdl_renderer_eval_bones_into_prev_sequence_masked_to_upper_body_when_
         bodyparts: Vec::new(),
     };
 
-    let mask = compute_upper_body_mask(&mdl);
-    assert!(!mask[0] && !mask[1], "pelvis and thigh must be lower body");
-    assert!(mask[2] && mask[3], "spine and arm must be upper body");
-
     // 1. With gait active: `prev_sequence` MUST NOT touch leg bone (1), MUST crossfade spine (2) & arm (3).
     let p_gait_no_prev = BoneEvalParams {
         sequence: 0,
@@ -372,15 +353,8 @@ fn gap_126_mdl_renderer_eval_bones_into_prev_sequence_masked_to_upper_body_when_
     };
     let mut s_no_prev = BoneEvalScratch::new();
     let mut s_with_prev = BoneEvalScratch::new();
-    eval_bones_into(&mdl, &mask, Some(0), &p_gait_no_prev, None, &mut s_no_prev);
-    eval_bones_into(
-        &mdl,
-        &mask,
-        Some(0),
-        &p_gait_with_prev,
-        None,
-        &mut s_with_prev,
-    );
+    s_no_prev.evaluate(&mdl, &p_gait_no_prev, None);
+    s_with_prev.evaluate(&mdl, &p_gait_with_prev, None);
 
     assert!(
         mat_diff(s_no_prev.bones[1], s_with_prev.bones[1]) < 1e-5,
@@ -395,8 +369,7 @@ fn gap_126_mdl_renderer_eval_bones_into_prev_sequence_masked_to_upper_body_when_
         "mdl_renderer eval_bones_into must crossfade upper-body arm with prev_sequence"
     );
 
-    // 2. Without gait (`has_gait == false`): `apply_prev = !has_gait || upper_body_mask[i]` is true
-    //    for all bones, so leg bone (1) DOES crossfade toward `prev_sequence`.
+    // 2. Without gait the leg bone (1) DOES crossfade toward `prev_sequence`.
     let p_nogait_no_prev = BoneEvalParams {
         sequence: 0,
         gait: None,
@@ -409,22 +382,8 @@ fn gap_126_mdl_renderer_eval_bones_into_prev_sequence_masked_to_upper_body_when_
         prev_sequence: Some((1, 0.0, true, 0.8)),
         ..BoneEvalParams::default()
     };
-    eval_bones_into(
-        &mdl,
-        &mask,
-        Some(0),
-        &p_nogait_no_prev,
-        None,
-        &mut s_no_prev,
-    );
-    eval_bones_into(
-        &mdl,
-        &mask,
-        Some(0),
-        &p_nogait_with_prev,
-        None,
-        &mut s_with_prev,
-    );
+    s_no_prev.evaluate(&mdl, &p_nogait_no_prev, None);
+    s_with_prev.evaluate(&mdl, &p_nogait_with_prev, None);
     assert!(
         mat_diff(s_no_prev.bones[1], s_with_prev.bones[1]) > 0.4,
         "when gait is None, prev_sequence must crossfade lower-body bones too"
@@ -436,11 +395,10 @@ fn gap_126_mdl_renderer_eval_bones_into_prev_sequence_masked_to_upper_body_when_
             .read_bytes("models/player/urban/urban.mdl")
             .expect("retail urban.mdl");
         let urban = StudioModel::parse(&data).expect("parse urban.mdl");
-        let urban_mask = compute_upper_body_mask(&urban);
-        let pelvis = urban
-            .bones
-            .iter()
-            .position(|b| b.name.eq_ignore_ascii_case("Bip01 Pelvis"));
+        // Behind the legs there is one more bone that hangs on the spine.
+        let at = |name: &str| urban.bones.iter().position(|b| b.name == name).expect(name);
+        let above = at("Bip01 Spine")..at("-- R Butt");
+        let legs = at("-- R Butt")..at("-- R Knee") + 1;
         let run_seq = urban
             .sequences
             .iter()
@@ -458,10 +416,8 @@ fn gap_126_mdl_renderer_eval_bones_into_prev_sequence_masked_to_upper_body_when_
             .unwrap_or(2);
         let mut r_base = BoneEvalScratch::new();
         let mut r_blend = BoneEvalScratch::new();
-        let n = eval_bones_into(
+        let n = r_base.evaluate(
             &urban,
-            &urban_mask,
-            pelvis,
             &BoneEvalParams {
                 sequence: ref_aim,
                 frame: 2.0,
@@ -470,12 +426,9 @@ fn gap_126_mdl_renderer_eval_bones_into_prev_sequence_masked_to_upper_body_when_
                 ..BoneEvalParams::default()
             },
             None,
-            &mut r_base,
         );
-        eval_bones_into(
+        r_blend.evaluate(
             &urban,
-            &urban_mask,
-            pelvis,
             &BoneEvalParams {
                 sequence: ref_aim,
                 frame: 2.0,
@@ -484,15 +437,14 @@ fn gap_126_mdl_renderer_eval_bones_into_prev_sequence_masked_to_upper_body_when_
                 ..BoneEvalParams::default()
             },
             None,
-            &mut r_blend,
         );
         let mut max_lower_diff = 0.0f32;
         let mut max_upper_diff = 0.0f32;
         for i in 0..n {
             let d = mat_diff(r_base.bones[i], r_blend.bones[i]);
-            if urban_mask[i] {
+            if above.contains(&i) {
                 max_upper_diff = max_upper_diff.max(d);
-            } else {
+            } else if i < above.start || legs.contains(&i) {
                 max_lower_diff = max_lower_diff.max(d);
             }
         }

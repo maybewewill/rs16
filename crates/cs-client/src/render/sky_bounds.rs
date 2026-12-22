@@ -124,54 +124,54 @@ fn add_polygon(poly: &[Vec3], stage: usize, bounds: &mut [SideBounds; 6]) {
     add_polygon(&far, stage + 1, bounds);
 }
 
-struct SkyNode {
+struct SurfaceNode {
     normal: Vec3,
     dist: f32,
     children: [i32; 2],
     mins: Vec3,
     maxs: Vec3,
-    /// Indices into [`SkyBounds::faces`] of the sky faces on this node's plane.
+    /// Places in the list given to [`SurfaceTree::new`] of the faces on this node's plane.
     faces: Vec<usize>,
 }
 
-struct SkyFace {
-    back: bool,
-    points: Vec<Vec3>,
+/// The four sides of the view (`hw.dll` `0x10dc55c0`); retail has no near and far plane here.
+#[derive(Debug, Clone, Copy)]
+pub struct Frustum([(Vec3, f32); 4]);
+
+impl Frustum {
+    /// `view_proj` maps the world to clip space.
+    pub fn new(view_proj: Mat4) -> Self {
+        let (x, y, w) = (view_proj.row(0), view_proj.row(1), view_proj.row(3));
+        Self([w + x, w - x, w + y, w - y].map(|p| (p.truncate(), p.w)))
+    }
+
+    /// `R_CullBox` (`hw.dll` `0x102424d0`): the box lies wholly outside one of the sides.
+    pub fn culls_box(&self, mins: Vec3, maxs: Vec3) -> bool {
+        self.0.iter().any(|&(n, d)| {
+            let far = Vec3::select(n.cmpge(Vec3::ZERO), maxs, mins);
+            n.dot(far) + d < 0.0
+        })
+    }
 }
 
-/// The sky surfaces of a map with the tree that decides which ones are drawn.
-pub struct SkyBounds {
+/// `R_RecursiveWorldNode` (`hw.dll` `0x1024b9b0`) for some of the world's faces.
+pub(super) struct SurfaceTree {
     pvs: BspPvsData,
-    nodes: Vec<SkyNode>,
+    nodes: Vec<SurfaceNode>,
     leaf_faces: Vec<Vec<usize>>,
-    faces: Vec<SkyFace>,
+    /// The face looks against the normal of its plane.
+    back: Vec<bool>,
     cached_leaf: Option<usize>,
     /// Leafs the eye may see; empty = all of them.
     visible: Vec<bool>,
     marked: Vec<bool>,
 }
 
-struct Walk<'a> {
-    eye: Vec3,
-    frustum: [(Vec3, f32); 4],
-    bounds: &'a mut [SideBounds; 6],
-}
-
-impl SkyBounds {
-    /// `None` when the map has no sky.
-    pub fn from_map(map: &BspMap) -> Option<Self> {
-        let mut by_map_face = std::collections::HashMap::new();
-        let mut faces = Vec::new();
-        for (index, points) in map.sky_face_polygons() {
-            by_map_face.insert(index, faces.len());
-            faces.push(SkyFace {
-                back: map.faces[index].plane_side != 0,
-                points,
-            });
-        }
-        if faces.is_empty() {
-            return None;
-        }
+impl SurfaceTree {
+    /// `faces` are indices into [`BspMap::faces`].
+    pub(super) fn new(map: &BspMap, faces: &[usize]) -> Self {
+        let by_map_face: std::collections::HashMap<usize, usize> =
+            faces.iter().enumerate().map(|(i, &f)| (f, i)).collect();
         let v = |a: [i16; 3]| Vec3::from(a.map(f32::from));
         let nodes = map
             .nodes
@@ -179,7 +179,7 @@ impl SkyBounds {
             .map(|n| {
                 let plane = map.planes.get(n.plane as usize);
                 let first = usize::from(n.first_face);
-                SkyNode {
+                SurfaceNode {
                     normal: plane.map_or(Vec3::Z, |p| p.normal),
                     dist: plane.map_or(0.0, |p| p.dist),
                     children: n.children.map(i32::from),
@@ -205,19 +205,22 @@ impl SkyBounds {
                     .collect()
             })
             .collect();
-        Some(Self {
+        Self {
             pvs: BspPvsData::from_map(map),
             nodes,
             leaf_faces,
-            marked: vec![false; faces.len()],
-            faces,
+            back: faces
+                .iter()
+                .map(|&f| map.faces[f].plane_side != 0)
+                .collect(),
             cached_leaf: None,
             visible: Vec::new(),
-        })
+            marked: vec![false; faces.len()],
+        }
     }
 
-    /// The visible part of every side for an eye and its `clip = view_proj * world` matrix.
-    pub fn visible_sides(&mut self, eye: Vec3, view_proj: Mat4) -> [SideBounds; 6] {
+    /// Calls `draw` with the place in the list of every face that is drawn, near to far.
+    pub(super) fn visit(&mut self, eye: Vec3, view_proj: Mat4, draw: &mut dyn FnMut(usize)) {
         let leaf = self.pvs.find_leaf(eye);
         if self.cached_leaf != Some(leaf) {
             self.cached_leaf = Some(leaf);
@@ -229,25 +232,28 @@ impl SkyBounds {
             }
         }
         self.marked.fill(false);
-        let (x, y, w) = (view_proj.row(0), view_proj.row(1), view_proj.row(3));
-        let mut bounds = [SideBounds::EMPTY; 6];
-        let mut walk = Walk {
-            eye,
-            frustum: [w + x, w - x, w + y, w - y].map(|p| (p.truncate(), p.w)),
-            bounds: &mut bounds,
-        };
-        self.walk(self.pvs.head_node, 0, &mut walk);
-        bounds
+        self.walk(self.pvs.head_node, 0, eye, &Frustum::new(view_proj), draw);
     }
 
-    /// `R_RecursiveWorldNode`: the near side marks its surfaces first, then the node adds the ones
-    /// that face the eye, then the far side follows.
-    fn walk(&mut self, index: i32, depth: usize, w: &mut Walk) {
+    /// The near side marks its surfaces first, then the node adds the ones that face the eye, then
+    /// the far side follows.
+    fn walk(
+        &mut self,
+        index: i32,
+        depth: usize,
+        eye: Vec3,
+        frustum: &Frustum,
+        draw: &mut dyn FnMut(usize),
+    ) {
         if index < 0 {
             let leaf = (-index - 1) as usize;
             let seen = leaf > 0
                 && (self.visible.is_empty()
-                    || self.visible.get(leaf - 1).copied().unwrap_or(false));
+                    || self.visible.get(leaf - 1).copied().unwrap_or(false))
+                && self
+                    .pvs
+                    .leaf_box(leaf)
+                    .is_some_and(|(mins, maxs)| !frustum.culls_box(mins, maxs));
             if seen && let Some(faces) = self.leaf_faces.get(leaf) {
                 for &f in faces {
                     self.marked[f] = true;
@@ -258,30 +264,239 @@ impl SkyBounds {
         let Some(node) = self.nodes.get(index as usize) else {
             return;
         };
-        let outside = |&(n, d): &(Vec3, f32)| {
-            let far = Vec3::select(n.cmpge(Vec3::ZERO), node.maxs, node.mins);
-            n.dot(far) + d < 0.0
-        };
         // A broken map may loop; no real tree is as deep as it has nodes.
-        if depth > self.nodes.len() || w.frustum.iter().any(outside) {
+        if depth > self.nodes.len() || frustum.culls_box(node.mins, node.maxs) {
             return;
         }
-        let back = node.normal.dot(w.eye) - node.dist < 0.0;
+        let back = node.normal.dot(eye) - node.dist < 0.0;
         let children = node.children;
-        self.walk(children[usize::from(back)], depth + 1, w);
+        self.walk(children[usize::from(back)], depth + 1, eye, frustum, draw);
         for &f in &self.nodes[index as usize].faces {
-            if self.marked[f] && self.faces[f].back == back {
-                let poly: Vec<Vec3> = self.faces[f].points.iter().map(|p| *p - w.eye).collect();
-                add_polygon(&poly, 0, w.bounds);
+            if self.marked[f] && self.back[f] == back {
+                draw(f);
             }
         }
-        self.walk(children[usize::from(!back)], depth + 1, w);
+        self.walk(children[usize::from(!back)], depth + 1, eye, frustum, draw);
+    }
+}
+
+/// The sky surfaces of a map with the tree that decides which ones are drawn.
+pub struct SkyBounds {
+    tree: SurfaceTree,
+    polygons: Vec<Vec<Vec3>>,
+}
+
+impl SkyBounds {
+    /// `None` when the map has no sky.
+    pub fn from_map(map: &BspMap) -> Option<Self> {
+        let (faces, polygons): (Vec<_>, Vec<_>) = map.sky_face_polygons().into_iter().unzip();
+        (!faces.is_empty()).then(|| Self {
+            tree: SurfaceTree::new(map, &faces),
+            polygons,
+        })
+    }
+
+    /// The visible part of every side for an eye and its `clip = view_proj * world` matrix.
+    pub fn visible_sides(&mut self, eye: Vec3, view_proj: Mat4) -> [SideBounds; 6] {
+        let mut bounds = [SideBounds::EMPTY; 6];
+        let polygons = &self.polygons;
+        self.tree.visit(eye, view_proj, &mut |f| {
+            let poly: Vec<Vec3> = polygons[f].iter().map(|p| *p - eye).collect();
+            add_polygon(&poly, 0, &mut bounds);
+        });
+        bounds
+    }
+}
+
+/// The water of the world, to know which of it a picture draws last.
+pub(super) struct WorldWater {
+    tree: SurfaceTree,
+    /// Texture index and [`cs_assets::bsp::RenderBatch::water_fog`] of each face.
+    faces: Vec<(usize, [u8; 4])>,
+}
+
+impl WorldWater {
+    /// `None` when the world has no water; `fogs` holds the fog of each water texture.
+    pub(super) fn from_map(
+        map: &BspMap,
+        fogs: &std::collections::HashMap<usize, [u8; 4]>,
+    ) -> Option<Self> {
+        let world = map.models.first()?;
+        let first = world.first_face.max(0) as usize;
+        let end = first
+            .saturating_add(world.num_faces.max(0) as usize)
+            .min(map.faces.len());
+        let (indices, faces): (Vec<_>, Vec<_>) = (first.min(end)..end)
+            .filter_map(|index| {
+                let texinfo = map.texinfos.get(map.faces[index].texinfo as usize)?;
+                let texture = usize::try_from(texinfo.miptex).ok()?;
+                Some((index, (texture, *fogs.get(&texture)?)))
+            })
+            .unzip();
+        (!indices.is_empty()).then(|| Self {
+            tree: SurfaceTree::new(map, &indices),
+            faces,
+        })
+    }
+
+    /// The fog of the water that is drawn last: retail goes through the textures of the map in
+    /// order (`hw.dll` `0x1024ac90`). `None` when no water is in view.
+    pub(super) fn last_drawn(&mut self, eye: Vec3, view_proj: Mat4) -> Option<[u8; 4]> {
+        let mut last: Option<(usize, [u8; 4])> = None;
+        let faces = &self.faces;
+        self.tree.visit(eye, view_proj, &mut |f| {
+            if last.is_none_or(|l| l.0 < faces[f].0) {
+                last = Some(faces[f]);
+            }
+        });
+        last.map(|l| l.1)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Looks level from `eye` to `to`, 90 degrees wide and high.
+    fn view(eye: Vec3, to: Vec3) -> Mat4 {
+        let dir = to - eye;
+        let camera = crate::camera::Camera {
+            position: eye,
+            yaw_deg: dir.y.atan2(dir.x).to_degrees(),
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
+        };
+        camera.proj_matrix(512.0, 512.0, 90.0, "widescreen") * camera.view_matrix()
+    }
+
+    #[test]
+    fn a_box_is_culled_only_when_one_side_has_all_of_it() {
+        let f = Frustum::new(view(Vec3::ZERO, Vec3::X));
+        let culls = |x: f32, y: f32| {
+            let c = Vec3::new(x, y, 0.0);
+            f.culls_box(c - 10.0, c + 10.0)
+        };
+        assert!(!culls(100.0, 0.0));
+        assert!(!culls(100.0, 115.0), "touches the side of the view");
+        assert!(culls(100.0, 125.0));
+        assert!(culls(-100.0, 0.0), "behind the eye");
+    }
+
+    /// Water with texture 1 at x > 0 and with texture 5 at x < 0, both at z = 0.
+    fn two_waters() -> BspMap {
+        use cs_assets::bsp::{BspModel, Face, Leaf, LightmapAtlas, Node, Plane, TexInfo};
+        let node = |plane, children, mins, maxs, first_face, num_faces| Node {
+            plane,
+            children,
+            mins,
+            maxs,
+            first_face,
+            num_faces,
+        };
+        let leaf = |mins, maxs, first_mark_surface, num_mark_surfaces| Leaf {
+            contents: -1,
+            vis_offset: -1,
+            mins,
+            maxs,
+            first_mark_surface,
+            num_mark_surfaces,
+            ambient_levels: [0; 4],
+        };
+        let face = |texinfo| Face {
+            plane: 1,
+            plane_side: 0,
+            first_edge: 0,
+            num_edges: 4,
+            texinfo,
+            styles: [255; 4],
+            lightmap_offset: -1,
+        };
+        let texinfo = |miptex| TexInfo {
+            s_vec: Vec3::X,
+            s_shift: 0.0,
+            t_vec: Vec3::Y,
+            t_shift: 0.0,
+            miptex,
+            flags: 1,
+        };
+        let plane = |normal, plane_type| Plane {
+            normal,
+            dist: 0.0,
+            plane_type,
+        };
+        BspMap {
+            name: "waters".into(),
+            skyname: String::new(),
+            entities: Vec::new(),
+            spawns: Vec::new(),
+            hostage_spawns: Vec::new(),
+            brush_entities: Vec::new(),
+            planes: vec![plane(Vec3::X, 0), plane(Vec3::Z, 2)],
+            vertices_raw: Vec::new(),
+            visibility: Vec::new(),
+            nodes: vec![
+                node(0, [1, 2], [-500; 3], [500; 3], 0, 0),
+                node(1, [-2, -3], [0, -500, -500], [500; 3], 0, 1),
+                node(1, [-4, -5], [-500; 3], [0, 500, 500], 1, 1),
+            ],
+            texinfos: vec![texinfo(1), texinfo(5)],
+            faces: vec![face(0), face(1)],
+            lighting: Vec::new(),
+            clipnodes: Vec::new(),
+            leafs: vec![
+                leaf([0; 3], [0; 3], 0, 0),
+                leaf([0, -500, 0], [500; 3], 0, 1),
+                leaf([0, -500, -500], [500, 500, 0], 0, 1),
+                leaf([-500, -500, 0], [0, 500, 500], 1, 1),
+                leaf([-500; 3], [0, 500, 0], 1, 1),
+            ],
+            mark_surfaces: vec![0, 1],
+            edges: Vec::new(),
+            surf_edges: Vec::new(),
+            models: vec![BspModel {
+                mins: Vec3::splat(-500.0),
+                maxs: Vec3::splat(500.0),
+                origin: Vec3::ZERO,
+                head_nodes: [0; 4],
+                vis_leafs: 4,
+                first_face: 0,
+                num_faces: 2,
+            }],
+            textures: Vec::new(),
+            lightmap_atlas: LightmapAtlas {
+                width: 1,
+                height: 1,
+                rgba: vec![0; 4],
+                packed_faces: 0,
+            },
+            render_vertices: Vec::new(),
+            render_indices: Vec::new(),
+            batches: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_fog_comes_from_the_last_water_in_view() {
+        let (one, five) = ([1; 4], [5; 4]);
+        let map = two_waters();
+        let mut water =
+            WorldWater::from_map(&map, &[(1, one), (5, five)].into()).expect("the map has water");
+        let mut last = |eye: [f32; 3], dir: Vec3| {
+            let eye = Vec3::from(eye);
+            water.last_drawn(eye, view(eye, eye + dir))
+        };
+        // One side of these views is the plane between the two.
+        let (right, left) = (Vec3::new(1.0, 1.0, 0.0), Vec3::new(-1.0, 1.0, 0.0));
+        assert_eq!(last([50.0, 0.0, 100.0], right), Some(one));
+        assert_eq!(last([-50.0, 0.0, 100.0], left), Some(five));
+        // Both in view: the later texture of the map wins, from either side.
+        assert_eq!(last([50.0, -400.0, 100.0], Vec3::Y), Some(five));
+        assert_eq!(last([-50.0, -400.0, 100.0], Vec3::Y), Some(five));
+        assert_eq!(last([50.0, 0.0, 100.0], Vec3::NEG_X), Some(five));
+        assert_eq!(last([600.0, 0.0, 100.0], right), None, "looks away");
+        assert_eq!(last([50.0, 0.0, -100.0], Vec3::X), None, "from the back");
+        assert!(WorldWater::from_map(&map, &[(2, one)].into()).is_none());
+    }
 
     #[test]
     fn a_whole_side_keeps_half_a_texel_from_the_edge_and_a_part_only_at_the_edge() {

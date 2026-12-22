@@ -45,7 +45,6 @@ struct EntityUniforms {
 @group(2) @binding(0)
 var<uniform> ent: EntityUniforms;
 
-const FLAG_ALPHATEST: u32 = 1u;
 const FLAG_WATER: u32 = 2u;
 const FLAG_NO_LIGHTMAP: u32 = 4u;
 const FLAG_SCROLL: u32 = 8u;
@@ -188,13 +187,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ent_mode = i32(ent.params.x);
     let ent_flags = u32(ent.params.w + 0.5);
     if ent_mode == 3 {
-        // `kRenderTransAlpha` brush: retail `glAlphaFunc(GL_GREATER, gl_alphamin)` replaces the
-        // 0.5 cut-out of `{` textures (a fence drawn as a TransAlpha entity keeps its soft edge).
+        // Only `kRenderTransAlpha` brushes have holes (hw.dll 0x1024c2c0). A `{` texture on the
+        // world or on a brush without a render mode is drawn solid.
         if albedo.a <= u.misc_params.w {
             discard;
         }
-    } else if (in.flags & FLAG_ALPHATEST) != 0u && albedo.a < 0.5 {
-        discard;
     }
 
     let debug_mode = u.misc_params.y;
@@ -244,7 +241,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // Alpha-tested, blending disabled: the cut-out writes opaque pixels.
         return vec4<f32>(final_rgb, 1.0);
     }
-    return vec4<f32>(final_rgb, albedo.a * in.alpha);
+    return vec4<f32>(final_rgb, in.alpha);
 }
 
 // Retail detail-texture pass (`r_detailtextures`, `<map>_detail.txt`): drawn over the lit base

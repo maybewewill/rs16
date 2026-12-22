@@ -16,9 +16,9 @@ use std::ops::Range;
 use bytemuck::{Pod, Zeroable};
 use cs_assets::gamma::{GammaTables, GoldSrcGammaConfig};
 use cs_assets::mdl::{
-    BoneEvalParams, MAXSTUDIOBONES, MdlBone, MdlBoneAnim, MdlSeqEvent, STUDIO_NF_ADDITIVE,
-    STUDIO_NF_CHROME, STUDIO_NF_FLATSHADE, STUDIO_NF_FULLBRIGHT, STUDIO_NF_MASKED,
-    STUDIO_NF_TWOSIDE, StudioModel, goldsrc_angle_quat,
+    BoneEvalParams, MAXSTUDIOBONES, MdlSeqEvent, PoseScratch, STUDIO_NF_ADDITIVE, STUDIO_NF_CHROME,
+    STUDIO_NF_FLATSHADE, STUDIO_NF_FULLBRIGHT, STUDIO_NF_MASKED, STUDIO_NF_TWOSIDE, StudioModel,
+    goldsrc_angle_quat,
 };
 use cs_vfs::Vfs;
 use glam::{Mat4, Quat, Vec3};
@@ -318,7 +318,8 @@ pub struct StudioInstance<'a> {
     pub rendercolor: [f32; 3],
     pub renderamt: f32,
     pub blend: f32,
-    /// Mirror the model (the left-handed view model, `cl_righthand 0`).
+    /// The gun or the body of the own player while `cl_righthand` is on. Its back faces are drawn
+    /// too, and entity lights see its normals with Y turned round (`hw.dll` `0x101f4b60`).
     pub flip_winding: bool,
     /// A studio model merged onto this one's bones (`EF_BONEMERGE`).
     pub attached_model: Option<&'a str>,
@@ -463,28 +464,6 @@ struct CachedGpuModel {
     model_bone_count: usize,
     gpu_bone_slots: usize,
     fallback_bone_slot: Option<u32>,
-    upper_body_mask: [bool; MAX_GPU_BONES],
-    pelvis_bone_idx: Option<usize>,
-}
-
-fn compute_upper_body_mask(mdl: &StudioModel) -> [bool; MAX_GPU_BONES] {
-    let n = mdl.bones.len().min(MAX_GPU_BONES);
-    let mut mask = [false; MAX_GPU_BONES];
-    let Some(spine_idx) = mdl.bones[..n]
-        .iter()
-        .position(|b| b.name.eq_ignore_ascii_case("Bip01 Spine"))
-    else {
-        mask[..n].fill(true);
-        return mask;
-    };
-    mask[spine_idx] = true;
-    for i in (spine_idx + 1)..n {
-        let p = mdl.bones[i].parent;
-        if p >= 0 && (p as usize) < i && mask[p as usize] {
-            mask[i] = true;
-        }
-    }
-    mask
 }
 
 fn upload_mdl_textures(
@@ -629,10 +608,6 @@ fn build_cached_gpu_model(
         bodyparts.push(CachedBodyPartGpu { submodels });
     }
 
-    let upper_body_mask = compute_upper_body_mask(&mdl);
-    let pelvis_bone_idx = mdl
-        .pelvis_bone_index()
-        .filter(|&idx| idx < model_bone_count);
     CachedGpuModel {
         mdl,
         textures,
@@ -640,8 +615,6 @@ fn build_cached_gpu_model(
         model_bone_count,
         gpu_bone_slots,
         fallback_bone_slot,
-        upper_body_mask,
-        pelvis_bone_idx,
     }
 }
 
@@ -656,8 +629,9 @@ enum MdlPipelineKind {
 
 /// Face-culling & winding mode matching GoldSrc `gl_studio.c`:
 /// - `BackCcw`: standard world/player/left-hand viewmodels (`det >= 0`)
-/// - `BackCw`: right-hand mirrored viewmodels (`cl_righthand 1`, `det < 0`)
-/// - `TwoSided`: meshes explicitly marked `STUDIO_NF_TWOSIDE`
+/// - `BackCw`: other mirrored models (`det < 0`)
+/// - `TwoSided`: meshes explicitly marked `STUDIO_NF_TWOSIDE` and the own player's models with
+///   `cl_righthand 1`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MdlCullMode {
     BackCcw = 0,
@@ -672,8 +646,8 @@ impl MdlCullMode {
     }
 
     #[inline]
-    fn for_draw(mirrored: bool, tex_flags: i32) -> Self {
-        if (tex_flags & STUDIO_NF_TWOSIDE) != 0 {
+    fn for_draw(right_handed: bool, mirrored: bool, tex_flags: i32) -> Self {
+        if right_handed || (tex_flags & STUDIO_NF_TWOSIDE) != 0 {
             Self::TwoSided
         } else if mirrored {
             Self::BackCw
@@ -718,6 +692,17 @@ struct PreparedDraw {
     cull_mode: MdlCullMode,
     /// Bind the `sprites/shellchrome.spr` texture instead of the mesh skin.
     shell: bool,
+}
+
+/// What entity lights multiply Y of a normal with, in the space of its bone. The original turns it
+/// round for the own player's models with `cl_righthand 1`, but not on chrome (`hw.dll`
+/// `0x101f4b60`).
+fn elight_normal_y(right_handed: bool, tex_flags: i32) -> f32 {
+    if right_handed && (tex_flags & STUDIO_NF_CHROME) == 0 {
+        -1.0
+    } else {
+        1.0
+    }
 }
 
 /// Per-draw uniform slots of the selected entity lights.
@@ -826,9 +811,7 @@ impl PreparedMdlPass {
 struct BoneEvalScratch {
     bones: Box<[Mat4; MAX_GPU_BONES]>,
     merged_bones: Box<[Mat4; MAX_GPU_BONES]>,
-    pose_upper: Box<[(Vec3, Quat); MAX_GPU_BONES]>,
-    pose_prev: Box<[(Vec3, Quat); MAX_GPU_BONES]>,
-    pose_gait: Box<[(Vec3, Quat); MAX_GPU_BONES]>,
+    pose: PoseScratch,
 }
 
 impl BoneEvalScratch {
@@ -836,262 +819,24 @@ impl BoneEvalScratch {
         Self {
             bones: Box::new([Mat4::IDENTITY; MAX_GPU_BONES]),
             merged_bones: Box::new([Mat4::IDENTITY; MAX_GPU_BONES]),
-            pose_upper: Box::new([(Vec3::ZERO, Quat::IDENTITY); MAX_GPU_BONES]),
-            pose_prev: Box::new([(Vec3::ZERO, Quat::IDENTITY); MAX_GPU_BONES]),
-            pose_gait: Box::new([(Vec3::ZERO, Quat::IDENTITY); MAX_GPU_BONES]),
+            pose: PoseScratch::default(),
         }
     }
-}
 
-fn compute_controller_adj(mdl: &StudioModel, controller: &[u8; 4], mouth: u8) -> [f32; 8] {
-    mdl.compute_controller_adj(controller, mouth)
-}
-
-fn eval_sequence_pose_into(
-    mdl: &StudioModel,
-    seq_idx: usize,
-    frame_time: f32,
-    loop_anim: bool,
-    blending: [u8; 2],
-    adj: &[f32; 8],
-    out: &mut [(Vec3, Quat); MAX_GPU_BONES],
-) {
-    let n = mdl.bones.len().min(MAX_GPU_BONES);
-    let seq = mdl.sequences.get(seq_idx);
-    let (f0, f1, frac) = if let Some(s) = seq {
-        let nf = s.num_frames.max(1);
-        if nf <= 1 {
-            (0, 0, 0.0)
-        } else if loop_anim {
-            let period = (nf - 1) as f32;
-            let f_wrapped = frame_time.rem_euclid(period);
-            let i0 = (f_wrapped.floor() as usize).min(nf - 2);
-            (i0, i0 + 1, f_wrapped - f_wrapped.floor())
-        } else {
-            let f_clamped = frame_time.clamp(0.0, (nf - 1) as f32);
-            let i0 = (f_clamped.floor() as usize).min(nf - 1);
-            let i1 = (i0 + 1).min(nf - 1);
-            (i0, i1, f_clamped - f_clamped.floor())
-        }
-    } else {
-        (0, 0, 0.0)
-    };
-
-    let sample_blend = |blend: &[MdlBoneAnim], i: usize, bone: &MdlBone| -> (Vec3, Quat) {
-        let mut p0 = bone.default_pos;
-        let mut p1 = bone.default_pos;
-        let mut r0 = bone.default_rot;
-        let mut r1 = bone.default_rot;
-        let has_anim = if let Some(anim) = blend.get(i)
-            && !anim.frames.is_empty()
-        {
-            let v0 = anim.frames[f0.min(anim.frames.len() - 1)];
-            let v1 = anim.frames[f1.min(anim.frames.len() - 1)];
-            p0 += Vec3::new(v0[0], v0[1], v0[2]) * bone.pos_scale;
-            p1 += Vec3::new(v1[0], v1[1], v1[2]) * bone.pos_scale;
-            r0 += Vec3::new(v0[3], v0[4], v0[5]) * bone.rot_scale;
-            r1 += Vec3::new(v1[3], v1[4], v1[5]) * bone.rot_scale;
-            true
-        } else {
-            false
-        };
-        for c in 0..3 {
-            let ci = bone.bonecontroller[c];
-            if (0..8).contains(&ci) {
-                let a = adj[ci as usize];
-                p0[c] += a;
-                p1[c] += a;
-            }
-        }
-        for c in 0..3 {
-            let ci = bone.bonecontroller[c + 3];
-            if (0..8).contains(&ci) {
-                let a = adj[ci as usize];
-                r0[c] += a;
-                r1[c] += a;
-            }
-        }
-        if has_anim {
-            (
-                p0.lerp(p1, frac),
-                goldsrc_angle_quat(r0).slerp(goldsrc_angle_quat(r1), frac),
-            )
-        } else {
-            (p0, goldsrc_angle_quat(r0))
-        }
-    };
-
-    let blends = seq.map(|s| s.blends.as_slice()).unwrap_or(&[]);
-    let nb = blends.len();
-    if nb <= 1 {
-        let b0 = blends
-            .first()
-            .map(Vec::as_slice)
-            .or_else(|| seq.map(|s| s.bone_anims.as_slice()))
-            .unwrap_or(&[]);
-        for (i, bone) in mdl.bones.iter().take(n).enumerate() {
-            out[i] = sample_blend(b0, i, bone);
-        }
-        return;
+    /// Poses `mdl` into `bones`; returns how many bones it has.
+    fn evaluate(
+        &mut self,
+        mdl: &StudioModel,
+        params: &BoneEvalParams,
+        prev_seq_blending: Option<[u8; 2]>,
+    ) -> usize {
+        mdl.evaluate_bones_into(
+            params,
+            prev_seq_blending,
+            &mut self.pose,
+            &mut self.bones[..],
+        )
     }
-    let blend_type1 = seq.map_or(0, |s| s.blend_type[1]);
-    let use_2d = nb == 9 || (nb >= 4 && blend_type1 != 0);
-    if !use_2d {
-        let x = (f32::from(blending[0]) / 255.0) * ((nb - 1) as f32);
-        let i0 = (x.floor() as usize).min(nb - 1);
-        let i1 = (i0 + 1).min(nb - 1);
-        let t = (x - i0 as f32).clamp(0.0, 1.0);
-        for (i, bone) in mdl.bones.iter().take(n).enumerate() {
-            let (p0, q0) = sample_blend(&blends[i0], i, bone);
-            let (p1, q1) = sample_blend(&blends[i1], i, bone);
-            out[i] = (p0.lerp(p1, t), q0.slerp(q1, t));
-        }
-    } else {
-        let cols = if nb == 9 {
-            3
-        } else {
-            (nb as f32).sqrt().round().max(1.0) as usize
-        };
-        let rows = (nb / cols).max(1);
-        let fx = (f32::from(blending[0]) / 255.0) * (cols.saturating_sub(1) as f32);
-        let fy = (f32::from(blending[1]) / 255.0) * (rows.saturating_sub(1) as f32);
-        let x0 = (fx.floor() as usize).min(cols - 1);
-        let x1 = (x0 + 1).min(cols - 1);
-        let y0 = (fy.floor() as usize).min(rows.saturating_sub(1));
-        let y1 = (y0 + 1).min(rows.saturating_sub(1));
-        let tx = (fx - x0 as f32).clamp(0.0, 1.0);
-        let ty = (fy - y0 as f32).clamp(0.0, 1.0);
-        for (i, bone) in mdl.bones.iter().take(n).enumerate() {
-            let (p00, q00) = sample_blend(&blends[(y0 * cols + x0).min(nb - 1)], i, bone);
-            let (p10, q10) = sample_blend(&blends[(y0 * cols + x1).min(nb - 1)], i, bone);
-            let (p01, q01) = sample_blend(&blends[(y1 * cols + x0).min(nb - 1)], i, bone);
-            let (p11, q11) = sample_blend(&blends[(y1 * cols + x1).min(nb - 1)], i, bone);
-            let pa = p00.lerp(p10, tx);
-            let pb = p01.lerp(p11, tx);
-            let qa = q00.slerp(q10, tx);
-            let qb = q01.slerp(q11, tx);
-            out[i] = (pa.lerp(pb, ty), qa.slerp(qb, ty));
-        }
-    }
-}
-
-/// Zero-allocation hierarchical bone evaluation matching [`StudioModel::evaluate_bones_full_ex`].
-fn eval_bones_into(
-    mdl: &StudioModel,
-    upper_body_mask: &[bool; MAX_GPU_BONES],
-    pelvis_bone_idx: Option<usize>,
-    params: &BoneEvalParams,
-    prev_seq_blending: Option<[u8; 2]>,
-    scratch: &mut BoneEvalScratch,
-) -> usize {
-    let n = mdl.bones.len().min(MAX_GPU_BONES);
-    if n == 0 {
-        return 0;
-    }
-    let adj = compute_controller_adj(mdl, &params.controller, params.mouth);
-    eval_sequence_pose_into(
-        mdl,
-        params.sequence,
-        params.frame,
-        params.loop_anim,
-        params.blending,
-        &adj,
-        &mut scratch.pose_upper,
-    );
-    if let Some((rb, zx, zy)) = mdl.root_motion_zero_axes(params.sequence, false)
-        && rb < n
-    {
-        if zx {
-            scratch.pose_upper[rb].0.x = 0.0;
-        }
-        if zy {
-            scratch.pose_upper[rb].0.y = 0.0;
-        }
-    }
-    let prev_blend_bytes = prev_seq_blending.unwrap_or(params.blending);
-    let prev_weight = params
-        .prev_sequence
-        .map(|(p_seq, p_frame, p_loop, weight)| {
-            eval_sequence_pose_into(
-                mdl,
-                p_seq,
-                p_frame,
-                p_loop,
-                prev_blend_bytes,
-                &adj,
-                &mut scratch.pose_prev,
-            );
-            if let Some((rb, zx, zy)) = mdl.root_motion_zero_axes(p_seq, false)
-                && rb < n
-            {
-                if zx {
-                    scratch.pose_prev[rb].0.x = 0.0;
-                }
-                if zy {
-                    scratch.pose_prev[rb].0.y = 0.0;
-                }
-            }
-            weight.clamp(0.0, 1.0)
-        });
-    let has_gait = if let Some((g_seq, g_frame)) = params.gait {
-        let g_loop = mdl
-            .sequences
-            .get(g_seq)
-            .is_some_and(|s| (s.flags & STUDIO_LOOPING) != 0);
-        eval_sequence_pose_into(
-            mdl,
-            g_seq,
-            g_frame,
-            g_loop,
-            [0, 0],
-            &adj,
-            &mut scratch.pose_gait,
-        );
-        if let Some((rb, zx, zy)) = mdl.root_motion_zero_axes(g_seq, true)
-            && rb < n
-        {
-            if zx {
-                scratch.pose_gait[rb].0.x = 0.0;
-            }
-            if zy {
-                scratch.pose_gait[rb].0.y = 0.0;
-            }
-        }
-        true
-    } else {
-        false
-    };
-
-    for (i, bone) in mdl.bones.iter().take(n).enumerate() {
-        let (mut pos, mut quat) = if has_gait {
-            if upper_body_mask[i] {
-                scratch.pose_upper[i]
-            } else if pelvis_bone_idx == Some(i) {
-                (scratch.pose_gait[i].0, scratch.pose_upper[i].1)
-            } else {
-                scratch.pose_gait[i]
-            }
-        } else {
-            scratch.pose_upper[i]
-        };
-        let apply_prev = !has_gait || upper_body_mask[i];
-        if apply_prev
-            && let Some(weight) = prev_weight
-            && weight > 0.0
-        {
-            let (p_pos, p_quat) = scratch.pose_prev[i];
-            let t = 1.0 - weight;
-            pos = p_pos.lerp(pos, t);
-            quat = p_quat.slerp(quat, t);
-        }
-        let local = Mat4::from_rotation_translation(quat, pos);
-        scratch.bones[i] = if bone.parent >= 0 && (bone.parent as usize) < i {
-            scratch.bones[bone.parent as usize] * local
-        } else {
-            local
-        };
-    }
-    n
 }
 
 /// Zero-allocation `EF_BONEMERGE` evaluation matching [`StudioModel::evaluate_bones_merged`].
@@ -2068,14 +1813,9 @@ impl MdlRenderer {
                 prev_sequence,
                 gait,
             };
-            let bone_count = eval_bones_into(
-                &cached.mdl,
-                &cached.upper_body_mask,
-                cached.pelvis_bone_idx,
-                &eval_params,
-                inst.prev_seq_blending,
-                &mut self.bone_scratch,
-            );
+            let bone_count =
+                self.bone_scratch
+                    .evaluate(&cached.mdl, &eval_params, inst.prev_seq_blending);
 
             let explode_scale = if inst.renderfx == RENDERFX_EXPLODE {
                 Vec3::splat(1.12)
@@ -2083,7 +1823,7 @@ impl MdlRenderer {
                 Vec3::ONE
             };
             let base_xf = inst.transform * Mat4::from_scale(explode_scale);
-            let mirrored = inst.flip_winding || base_xf.determinant() < 0.0;
+            let mirrored = base_xf.determinant() < 0.0;
             // `kRenderFxLightMultiplier` multiplies by `iuser4 / 10`, which the scene does not
             // carry; 10 is the neutral value.
             let (ambient_light, shade_light, light_color, plight_vec) = entity_lighting(
@@ -2206,7 +1946,7 @@ impl MdlRenderer {
                                         | STUDIO_NF_ADDITIVE
                                         | STUDIO_NF_MASKED)) as f32,
                                 shell_offset,
-                                1.0,
+                                elight_normal_y(inst.flip_winding, tex_flags),
                             ],
                             studio_light_vec: [
                                 plight_vec.x,
@@ -2228,7 +1968,8 @@ impl MdlRenderer {
                         let raw = bytemuck::bytes_of(&u);
                         self.scratch_uniform_bytes[start..start + raw.len()].copy_from_slice(raw);
 
-                        let cull_mode = MdlCullMode::for_draw(mirrored, tex_flags);
+                        let cull_mode =
+                            MdlCullMode::for_draw(inst.flip_winding, mirrored, tex_flags);
                         self.prepared_draws.push(PreparedDraw {
                             instance,
                             model_id: m_id,
@@ -2704,7 +2445,7 @@ pub fn viewmodel_transform(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cs_assets::mdl::{MdlBodyPart, MdlMesh, MdlSubModel, MdlTexture, MdlVertexRef};
+    use cs_assets::mdl::{MdlBodyPart, MdlBone, MdlMesh, MdlSubModel, MdlTexture, MdlVertexRef};
 
     fn part(n: usize) -> MdlBodyPart {
         MdlBodyPart {
@@ -3051,16 +2792,8 @@ mod tests {
         let cam_up = Vec3::Z;
         let eval_params = BoneEvalParams::default();
         let ref_bones = mdl.evaluate_bones_full(&eval_params);
-        let mask = compute_upper_body_mask(&mdl);
         let mut scratch = BoneEvalScratch::new();
-        let n = eval_bones_into(
-            &mdl,
-            &mask,
-            mdl.pelvis_bone_index(),
-            &eval_params,
-            None,
-            &mut scratch,
-        );
+        let n = scratch.evaluate(&mdl, &eval_params, None);
         assert_eq!(n, ref_bones.len());
         for i in 0..n {
             assert!((scratch.bones[i] - ref_bones[i]).abs_diff_eq(Mat4::ZERO, 1e-6));
@@ -3201,16 +2934,8 @@ mod tests {
                             xf: Mat4|
          -> (usize, usize) {
             let ref_bones = mdl.evaluate_bones_full(eval_params);
-            let mask = compute_upper_body_mask(mdl);
             let mut scratch = BoneEvalScratch::new();
-            let n = eval_bones_into(
-                mdl,
-                &mask,
-                mdl.pelvis_bone_index(),
-                eval_params,
-                None,
-                &mut scratch,
-            );
+            let n = scratch.evaluate(mdl, eval_params, None);
             assert_eq!(n, ref_bones.len(), "{label}: bone count");
             for i in 0..n {
                 assert!(
@@ -3578,16 +3303,16 @@ mod tests {
 
     #[test]
     fn cull_mode_mirror_winding_and_normal_lighting_parity() {
-        assert_eq!(MdlCullMode::for_draw(false, 0), MdlCullMode::BackCcw);
-        assert_eq!(MdlCullMode::for_draw(true, 0), MdlCullMode::BackCw);
-        assert_eq!(
-            MdlCullMode::for_draw(false, STUDIO_NF_TWOSIDE),
-            MdlCullMode::TwoSided
-        );
-        assert_eq!(
-            MdlCullMode::for_draw(true, STUDIO_NF_TWOSIDE),
-            MdlCullMode::TwoSided
-        );
+        let for_draw = MdlCullMode::for_draw;
+        assert_eq!(for_draw(false, false, 0), MdlCullMode::BackCcw);
+        assert_eq!(for_draw(false, true, 0), MdlCullMode::BackCw);
+        for mirrored in [false, true] {
+            assert_eq!(for_draw(true, mirrored, 0), MdlCullMode::TwoSided);
+            assert_eq!(
+                for_draw(false, mirrored, STUDIO_NF_TWOSIDE),
+                MdlCullMode::TwoSided
+            );
+        }
 
         let xf_left = viewmodel_transform_with_angles(Vec3::ZERO, 0.0, 0.0, 0.0, Vec3::ZERO, false);
         let xf_right = viewmodel_transform_with_angles(Vec3::ZERO, 0.0, 0.0, 0.0, Vec3::ZERO, true);
@@ -3922,6 +3647,15 @@ mod gap_146_elight_tests {
     use super::*;
     use crate::render::elights::StudioElight;
 
+    /// `hw.dll` `0x101f4b60`: `(x, -y, z)` in the plain branch only.
+    #[test]
+    fn entity_lights_turn_y_of_the_normals_of_a_right_handed_gun() {
+        assert_eq!(elight_normal_y(true, 0), -1.0);
+        assert_eq!(elight_normal_y(true, STUDIO_NF_FLATSHADE), -1.0);
+        assert_eq!(elight_normal_y(true, STUDIO_NF_CHROME), 1.0);
+        assert_eq!(elight_normal_y(false, 0), 1.0);
+    }
+
     #[test]
     fn gap_146_packed_gamma_rows_carry_light_linear_and_screen_tables() {
         let t = GammaTables::build(GoldSrcGammaConfig::default().validated());
@@ -3964,7 +3698,7 @@ mod gap_146_elight_tests {
         assert!(none.iter().all(|c| c[3] == 0.0));
         // The shader applies them to every non-chrome vertex.
         let src = include_str!("shaders/mdl.wgsl");
-        assert!(src.contains("apply_elights(out.color, wp, n)"));
+        assert!(src.contains("apply_elights(out.color, wp, elight_n)"));
         assert!(
             !src.contains(
                 "(tex_flags & TEX_FLAG_CHROME) == 0u {

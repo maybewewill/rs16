@@ -492,6 +492,7 @@ pub struct Renderer {
     sky_color: Option<[f32; 3]>,
     /// `r_glowshellfreq`.
     glow_shell_freq: f32,
+    right_handed_player: Option<u16>,
     pub fx: FxRenderer,
     /// The engine `ScreenFade` quad (wgpu blend states), drawn before the HUD pass.
     screen_fade: screen_fade::ScreenFadeRenderer,
@@ -940,6 +941,7 @@ impl Renderer {
             sky_vec: DEFAULT_SKY_VEC,
             sky_color: None,
             glow_shell_freq: 2.2,
+            right_handed_player: None,
             fx,
             screen_fade,
             pending_fade: None,
@@ -1488,6 +1490,12 @@ impl Renderer {
         self.bsp.set_alpha_min(alpha_min);
     }
 
+    /// The own player's entity number while `cl_righthand` is on: the body in third person is then
+    /// drawn like the gun (see [`StudioInstance::flip_winding`]).
+    pub fn set_right_handed_player(&mut self, entity: Option<u16>) {
+        self.right_handed_player = entity;
+    }
+
     /// `r_glowshellfreq`: how fast the glow-shell chrome origin circles the model.
     pub fn set_glow_shell_freq(&mut self, freq: f32) {
         self.glow_shell_freq = if freq.is_finite() { freq } else { 2.2 };
@@ -1908,6 +1916,16 @@ impl Renderer {
         let cam_fwd = camera.forward();
         let cam_right = camera.right();
         let cam_up = cam_right.cross(cam_fwd).normalize_or_zero();
+        let world_proj = camera.proj_matrix_ex_yfov(
+            vw,
+            vh,
+            settings.fov_deg,
+            settings.aspect_mode,
+            settings.gl_widescreen_yfov,
+            crate::world_range::Z_NEAR,
+            self.z_far,
+        );
+        let world_view_proj = world_proj * camera.view_matrix();
         let default_sprays = HashMap::new();
         let custom_sprays = scene.custom_decals.unwrap_or(&default_sprays);
 
@@ -1948,6 +1966,10 @@ impl Renderer {
         };
 
         if self.bsp.has_map() {
+            if let Some(lists) = &draw_lists {
+                self.bsp
+                    .place_brush_models(lists.solid_brush.iter().chain(&lists.trans_brush));
+            }
             self.bsp.sync_gamma_and_lighting(
                 &self.device,
                 &self.queue,
@@ -2070,6 +2092,7 @@ impl Renderer {
                 vm_muzzle_atts = self.query_viewmodel_attachments(&vm_inst);
             }
 
+            self.bsp.note_world_water(camera.position, world_view_proj);
             if let (Some(lists), Some(_)) = (&draw_lists, &self.entity_scene) {
                 self.bsp.prepare_entities_split_into(
                     &self.device,
@@ -2077,6 +2100,7 @@ impl Renderer {
                     &lists.solid_brush,
                     &lists.trans_brush,
                     settings.time_sec,
+                    world_view_proj,
                     &mut self.scratch_solid_brushes,
                     &mut self.scratch_trans_brushes,
                 );
@@ -2114,7 +2138,7 @@ impl Renderer {
                                 rendercolor: d.rendercolor,
                                 renderamt: d.renderamt,
                                 blend: d.blend,
-                                flip_winding: false,
+                                flip_winding: self.right_handed_player == Some(d.entity_index),
                                 attached_model: d
                                     .attached
                                     .and_then(|h| self.models.get(h))
@@ -2249,16 +2273,6 @@ impl Renderer {
         };
         let mut frame_stats = RenderFrameStats::default();
         let mut sky_upload_bytes = 0u64;
-        let world_proj = camera.proj_matrix_ex_yfov(
-            vw,
-            vh,
-            settings.fov_deg,
-            settings.aspect_mode,
-            settings.gl_widescreen_yfov,
-            crate::world_range::Z_NEAR,
-            self.z_far,
-        );
-        let world_view_proj = world_proj * camera.view_matrix();
         let world_sky_view_proj = world_proj * camera.sky_view_matrix();
         let sky_sides = self
             .sky_bounds

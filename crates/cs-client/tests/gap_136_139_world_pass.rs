@@ -3,12 +3,13 @@
 //! scene pass uses, and the pixels are inspected.
 //!
 //! * GAP-136: a wall that sits behind a `sky` roof must not bleed through it; the skybox shows.
+//! * A `{` texture on the world is drawn solid.
 //!
 //! Skipped (with a note) when the machine has no GPU adapter unless `CS16_REQUIRE_RETAIL=1`.
 
 use cs_assets::bsp::{
     BspMap, BspModel, BspVertex, Face, LightmapAtlas, Plane, RenderBatch, RenderMode,
-    SURF_FLAG_NO_LIGHTMAP, TexInfo,
+    SURF_FLAG_ALPHATEST, SURF_FLAG_NO_LIGHTMAP, TexInfo,
 };
 use cs_assets::scheme::{RgbaImageData, SkyboxTextures};
 use cs_assets::wad::DecodedTexture;
@@ -254,5 +255,33 @@ fn gap_136_sky_roof_occludes_pvs_geometry_behind_it() {
     assert!(
         r > 200 && g < 60,
         "wall beside the roof must stay visible: {r},{g}"
+    );
+}
+
+/// hw.dll 0x1024c2c0 turns the alpha test on for brushes with render mode 4 only: the clear part of
+/// a `{` texture on the world hides what is behind it (as_oilrig, the steps at 478 -989 -334).
+#[test]
+fn a_brace_texture_on_the_world_has_no_holes() {
+    let Some((device, queue)) = headless() else {
+        assert!(!require(), "CS16_REQUIRE_RETAIL=1 but no GPU adapter");
+        eprintln!("SKIPPED brace texture GPU test: no adapter");
+        return;
+    };
+    let mut map = fixture(false, [255, 0, 0]);
+    let wall = &mut map.textures[0];
+    wall.name = "{wall".into();
+    wall.alpha_test = true;
+    for texel in wall.rgba.as_chunks_mut::<4>().0 {
+        texel[3] = 0;
+    }
+    map.batches[0].render_mode = RenderMode::AlphaTest;
+    for v in &mut map.render_vertices {
+        v.flags |= SURF_FLAG_ALPHATEST;
+    }
+    let px = render(&device, &queue, &map, Default::default());
+    let [r, g, b, _] = pixel(&px, W / 2, H / 2);
+    assert!(
+        r > 200 && g < 60 && b < 60,
+        "the sky shows through the wall: {r},{g},{b}"
     );
 }

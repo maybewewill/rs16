@@ -40,6 +40,7 @@ use cs_client::input::{
     CmdClock, CmdParams, ConsoleRoute, FramePacer, InputActionState, KeyboardLookParams,
     MoveSpeeds, Pace, build_usercmd, route_unknown,
 };
+use cs_client::movie::{Movie, fixed_frame_seconds};
 use cs_client::pitch_drift::{DriftFrame, PitchDrift, ideal_pitch};
 use cs_client::render::bsp_renderer::BspRenderStats;
 use cs_client::render::lighting::{GpuLightsUniform, TextureFilterMode};
@@ -341,6 +342,10 @@ pub struct Cs16App {
     frame_ms_smooth: f32,
     frame_count: u64,
     pending_screenshot: Option<PathBuf>,
+    /// `startmovie` is running: every frame goes to a picture.
+    movie: Option<Movie>,
+    /// How far `host_framerate` has moved the game's clock away from the real one.
+    clock_shift: f64,
     exit_after_screenshot: bool,
     recorded_frames: u32,
     headless_fixed_dt: Option<f32>,
@@ -641,6 +646,8 @@ impl Cs16App {
             frame_ms_smooth: 10.0,
             frame_count: 0,
             pending_screenshot: None,
+            movie: None,
+            clock_shift: 0.0,
             exit_after_screenshot,
             recorded_frames: 0,
             headless_fixed_dt: None,
@@ -1003,22 +1010,70 @@ impl Cs16App {
     /// `snapshot` / `screenshot` (F5): the next free `<map>NNNN.bmp` in the game directory
     /// (retail `hw.dll` `"%s%04d.bmp"`), or the explicit path the command was given.
     fn queue_snapshot(&mut self, custom_path: Option<String>) {
-        let path = custom_path.map(PathBuf::from).unwrap_or_else(|| {
-            let map = self
-                .session
-                .loaded_map()
-                .map(str::to_string)
-                .unwrap_or_else(|| "Snapshot".to_string());
-            let dir = self
-                .vfs
-                .as_ref()
-                .map(|v| v.root().join("cstrike"))
-                .filter(|d| d.is_dir())
-                .unwrap_or_else(|| PathBuf::from("."));
-            next_snapshot_path(&dir, &map)
-        });
-        self.cvars.info(format!("Wrote {}", path.display()));
-        self.pending_screenshot = Some(path);
+        if let Some(path) = custom_path {
+            self.cvars.info(format!("Wrote {path}"));
+            self.pending_screenshot = Some(PathBuf::from(path));
+            return;
+        }
+        let map = self.session.loaded_map().unwrap_or("Snapshot");
+        self.pending_screenshot = next_snapshot_path(&self.picture_dir(), map);
+        if self.pending_screenshot.is_none() {
+            self.cvars.info("Unable to take a screenshot.");
+        }
+    }
+
+    /// Where `snapshot` and `startmovie` write: the game directory.
+    fn picture_dir(&self) -> PathBuf {
+        self.vfs
+            .as_ref()
+            .map(|v| v.root().join("cstrike"))
+            .filter(|d| d.is_dir())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    /// `startmovie <filename> <fps>`. The original also saves the frame already on screen as
+    /// number 1; here number 1 is the frame about to be drawn.
+    fn start_movie(&mut self, name: &str, fps: f32) {
+        if !self.session.is_demo() {
+            self.cvars
+                .info("startmovie only allowed during demo playback.");
+            return;
+        }
+        let Some(movie) = Movie::start(name) else {
+            self.cvars.info(format!(
+                "Couldn't open {name} (contains illegal characters)."
+            ));
+            return;
+        };
+        self.movie = Some(movie);
+        self.cvars.set("host_framerate", (1.0 / fps).to_string());
+        self.cvars.info("Started recording movie...");
+    }
+
+    /// `endmovie`.
+    fn end_movie(&mut self) {
+        if self.movie.take().is_none() {
+            self.cvars.info("No movie started.");
+            return;
+        }
+        self.cvars.set("host_framerate", "0");
+        self.cvars.info("Stopped recording movie...");
+    }
+
+    /// The frame time `host_framerate` asks for, if it applies now.
+    fn fixed_frame_seconds(&self) -> Option<f64> {
+        fixed_frame_seconds(
+            self.cvars.get_f32("host_framerate"),
+            self.timescale(),
+            self.session.max_clients(),
+            self.session.is_demo(),
+        )
+    }
+
+    /// The game's clock at the current frame, in seconds since the start.
+    fn host_seconds(&self) -> f64 {
+        let real = self.last_frame.saturating_duration_since(self.start_time);
+        real.as_secs_f64() + self.clock_shift
     }
 
     /// Lets go of the mouse as soon as a menu, another program or `m_rawinput` asks for it.
@@ -2272,6 +2327,8 @@ impl Cs16App {
                         self.session.delta_clear();
                         self.cvars.info("Delta frame history cleared.");
                     }
+                    EngineAction::StartMovie(name, fps) => self.start_movie(&name, fps),
+                    EngineAction::EndMovie => self.end_movie(),
                     EngineAction::DemoTimescale(scale) => {
                         if let Some(p) = self.session.demo_player_mut() {
                             let s = scale.clamp(0.1, 4.0);
@@ -2954,6 +3011,9 @@ impl Cs16App {
 
     /// The shortest frame the current cvars allow.
     fn frame_target(&self) -> Duration {
+        if self.fixed_frame_seconds().is_some() {
+            return Duration::ZERO;
+        }
         let fps = effective_fps_limit(
             finite_or(self.cvars.get_f32("fps_max"), 100.0),
             self.cvars.get_bool("fps_override"),
@@ -2977,7 +3037,11 @@ impl Cs16App {
         let elapsed = now.saturating_duration_since(self.last_frame);
         let raw_dt = elapsed.as_secs_f32();
         // `f64` up to the usercmd: `msec` carries its remainder.
-        let real_dt = frame_seconds(elapsed, self.timescale());
+        let fixed = self.fixed_frame_seconds();
+        let real_dt = fixed.unwrap_or_else(|| frame_seconds(elapsed, self.timescale()));
+        if fixed.is_some() {
+            self.clock_shift += real_dt - elapsed.as_secs_f64();
+        }
         let frame_dt = if self.last_connect_addr.is_none() {
             self.headless_fixed_dt.map_or(real_dt, f64::from)
         } else {
@@ -3170,7 +3234,7 @@ impl Cs16App {
         let time_sec = if self.headless_fixed_dt.is_some() {
             self.headless_time_sec
         } else {
-            self.start_time.elapsed().as_secs_f32()
+            self.host_seconds() as f32
         };
         let total_logs = self.cvars.log_lines().len();
         if total_logs > self.last_log_seen {
@@ -4160,6 +4224,7 @@ impl Cs16App {
         let mut cmdmenu_exec: Option<String> = None;
         let mut cancel_loading = false;
 
+        let host_seconds = self.host_seconds();
         let Some(rt) = &mut self.runtime else {
             return false;
         };
@@ -4184,7 +4249,7 @@ impl Cs16App {
                 time: Some(if self.headless_fixed_dt.is_some() {
                     f64::from(self.headless_time_sec)
                 } else {
-                    self.start_time.elapsed().as_secs_f64()
+                    host_seconds
                 }),
                 predicted_dt: dt,
                 viewports: std::iter::once((
@@ -5085,6 +5150,7 @@ impl Cs16App {
             .apply(&mut self.cvars, movevars_world);
         let movevars_sky = self.session.movevars_sky_lighting();
         let scene_for_frame = has_view.then(|| self.frame_view.take_scene());
+        let movie_dir = self.movie.is_some().then(|| self.picture_dir());
         let Some(rt) = &mut self.runtime else {
             if let Some(prev_scene) = scene_for_frame {
                 self.frame_view.restore_scene(prev_scene);
@@ -5096,6 +5162,9 @@ impl Cs16App {
         }
         rt.renderer
             .set_glow_shell_freq(self.cvars.get_f32("r_glowshellfreq"));
+        let own = self.session.local_slot().map(|s| u16::from(s) + 1);
+        rt.renderer
+            .set_right_handed_player(own.filter(|_| self.cvars.get_f32("cl_righthand") > 0.0));
         rt.renderer
             .set_gl_alphamin(self.cvars.get_f32("gl_alphamin"));
         let _ = self.session.with_custom_sprays(|sprays| {
@@ -5346,6 +5415,8 @@ impl Cs16App {
                 .record_dir
                 .as_ref()
                 .map(|dir| dir.join(format!("frame_{:04}.png", self.recorded_frames)))
+        } else if let (Some(movie), Some(dir)) = (&mut self.movie, &movie_dir) {
+            Some(movie.next_path(dir))
         } else {
             self.pending_screenshot.take()
         };
@@ -6053,13 +6124,12 @@ fn mouse_button_to_goldsrc(button: MouseButton) -> Option<&'static str> {
     }
 }
 
-/// First `<dir>/<prefix>NNNN.bmp` (`NNNN` = `0000..=9999`) that does not exist yet; after
-/// `9999` the last name is reused (retail refuses to take more).
-fn next_snapshot_path(dir: &Path, prefix: &str) -> PathBuf {
-    (0..10_000u32)
+/// First `<dir>/<prefix>NNNN.bmp` that does not exist yet. hw.dll `0x101a5be0` tries the
+/// numbers 0 to 999 and then takes no picture.
+fn next_snapshot_path(dir: &Path, prefix: &str) -> Option<PathBuf> {
+    (0..1000u32)
         .map(|n| dir.join(format!("{prefix}{n:04}.bmp")))
         .find(|p| !p.exists())
-        .unwrap_or_else(|| dir.join(format!("{prefix}9999.bmp")))
 }
 
 /// `-freq <hz>`: the exclusive video mode of `monitor` at `w x h` closest to `hz`.

@@ -395,6 +395,12 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         "Host simulation time scale multiplier",
     );
     reg.register(
+        "host_framerate",
+        "0",
+        CVarFlags::NONE,
+        "Fixed seconds per frame with one player slot or during demo playback (0 = real time)",
+    );
+    reg.register(
         "host_limitlocal",
         "0",
         CVarFlags::NONE,

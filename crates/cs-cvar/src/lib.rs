@@ -259,7 +259,7 @@ pub enum EngineAction {
     ToggleScores,
     /// `playerlist`: opens VGUI2 PlayerListDialog (mute players).
     OpenPlayerList,
-    /// `viewdemo` / `playdemo` [path]: opens VGUI2 DemoPlayerDialog.
+    /// `viewdemo` [path]: opens VGUI2 DemoPlayerDialog.
     OpenDemoPlayer(Option<String>),
     /// `spec_mode <Main Mode> [<Inset Mode>]`: raw arguments, parsed like `client.dll` (`0x10058380`).
     SpecMode(Vec<String>),
@@ -275,6 +275,10 @@ pub enum EngineAction {
     PlayDemo(String),
     /// `timedemo <name>`: benchmark playback of a `.dem` file.
     TimeDemo(String),
+    /// `startmovie <filename> <fps>`: write every frame of the playing demo as a picture.
+    StartMovie(String, f32),
+    /// `endmovie`: stop writing pictures.
+    EndMovie,
     /// `dem_jump <seconds>` (DemoPlayer module): seek to the time, then pause.
     DemoJump(f64),
     /// `dem_forcehltv <0|1>` (DemoPlayer module): force HLTV-style playback of the demo.
@@ -579,6 +583,11 @@ const KNOWN_COMMANDS: &[(&str, &str)] = &[
     ("stop", "Stop recording the active demo file"),
     ("stopdemo", "Stop recording or playing the active demo file"),
     ("timedemo", "Benchmark playback of a .dem demo file"),
+    (
+        "startmovie",
+        "Write every frame of the playing demo to <filename>NNNNN.bmp at <fps>",
+    ),
+    ("endmovie", "Stop writing the frames of the playing demo"),
     ("dem_jump", "Jump to a time (seconds) in the viewed demo"),
     (
         "dem_forcehltv",
@@ -2078,14 +2087,23 @@ impl CVarRegistry {
             }
             "togglescores" => actions.push(EngineAction::ToggleScores),
             "playerlist" => actions.push(EngineAction::OpenPlayerList),
-            "viewdemo" | "playdemo" => {
-                actions.push(EngineAction::OpenDemoPlayer(args.first().cloned()));
-                if cmd == "playdemo"
-                    && let Some(path) = args.first()
-                {
-                    actions.push(EngineAction::PlayDemo(path.clone()));
+            "viewdemo" => actions.push(EngineAction::OpenDemoPlayer(args.first().cloned())),
+            // hw.dll 0x10199890: no window, and an optional speed (too small a one counts as 1).
+            "playdemo" => match args {
+                [name] | [name, _] => {
+                    actions.push(EngineAction::PlayDemo(name.clone()));
+                    if let Some(raw) = args.get(1) {
+                        let speed = raw.parse::<f32>().ok().filter(|s| s.is_finite());
+                        let speed = speed.filter(|&s| s > 0.001).unwrap_or(1.0);
+                        self.info(format!("Playdemo:  Time scale {speed:.6}"));
+                        actions.push(EngineAction::DemoTimescale(speed));
+                    }
                 }
-            }
+                _ => {
+                    self.info("playdemo <demoname> <replayspeed>: plays a demo");
+                    self.info("replayspeed == 1.0 default");
+                }
+            },
             "record" => {
                 if let Some(name) = args.first() {
                     actions.push(EngineAction::RecordDemo(name.clone()));
@@ -2101,6 +2119,18 @@ impl CVarRegistry {
                     self.info("Usage: timedemo <demoname>");
                 }
             }
+            // hw.dll 0x101a5b00.
+            "startmovie" => match args {
+                [name, fps] => {
+                    let fps = fps.parse::<f32>().ok().filter(|f| f.is_finite());
+                    match fps.filter(|&f| f > 0.0) {
+                        Some(fps) => actions.push(EngineAction::StartMovie(name.clone(), fps)),
+                        None => self.info("startmovie <filename> <fps>"),
+                    }
+                }
+                _ => self.info("startmovie <filename> <fps>"),
+            },
+            "endmovie" => actions.push(EngineAction::EndMovie),
             // The DemoPlayer module's commands (retail `DemoPlayer.dll`, registered by `viewdemo`).
             "dem_jump" => match args.first().and_then(|a| a.parse::<f64>().ok()) {
                 Some(secs) if secs.is_finite() => actions.push(EngineAction::DemoJump(secs)),
@@ -3122,6 +3152,37 @@ mod tests {
         );
         assert_eq!(reg.execute_script("stop"), vec![EngineAction::StopDemo]);
         assert_eq!(reg.execute_script("stopdemo"), vec![EngineAction::StopDemo]);
+        // `playdemo` shows no window; the speed is optional.
+        assert_eq!(
+            reg.execute_script("playdemo bench"),
+            vec![EngineAction::PlayDemo("bench".into())]
+        );
+        assert_eq!(
+            reg.execute_script("playdemo bench 0.5"),
+            vec![
+                EngineAction::PlayDemo("bench".into()),
+                EngineAction::DemoTimescale(0.5)
+            ]
+        );
+        assert_eq!(
+            reg.execute_script("playdemo bench 0"),
+            vec![
+                EngineAction::PlayDemo("bench".into()),
+                EngineAction::DemoTimescale(1.0)
+            ]
+        );
+        assert_eq!(reg.execute_script("playdemo"), vec![]);
+        assert_eq!(
+            reg.execute_script("startmovie run 50"),
+            vec![EngineAction::StartMovie("run".into(), 50.0)]
+        );
+        assert_eq!(reg.execute_script("startmovie run 0"), vec![]);
+        assert_eq!(reg.execute_script("startmovie run"), vec![]);
+        assert_eq!(reg.execute_script("endmovie"), vec![EngineAction::EndMovie]);
+        assert_eq!(
+            reg.execute_script("viewdemo bench"),
+            vec![EngineAction::OpenDemoPlayer(Some("bench".into()))]
+        );
         assert_eq!(
             reg.execute_script("timedemo bench"),
             vec![EngineAction::TimeDemo("bench".into())]
