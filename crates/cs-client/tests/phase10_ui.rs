@@ -19,8 +19,7 @@ use cs_client::ui::hud::{
     PickupKind, draw_cs16_hud_with_extras, draw_cs16_hud_with_runtime, hud_fade_alpha,
 };
 use cs_client::ui::hud_extras::{
-    WeaponBucketState, compute_damage_quadrants, damage_hazard_slots, format_hud_text_entry,
-    format_status_bar,
+    compute_damage_quadrants, damage_hazard_slots, format_hud_text_entry, format_status_bar,
 };
 use cs_client::ui::hud_message::HudMessage;
 use cs_client::ui::main_menu::{MainMenuRenderCtx, MainMenuUi};
@@ -46,8 +45,8 @@ use cs_client::ui::vgui2::controls::{
     ListSortDir, VguiControlState, VguiSliderState, align_to_egui,
 };
 use cs_client::ui::vgui2::{
-    HtmlBlock, VguiEvent, VguiRuntime, client_ui_viewport,
-    install_marlett_into_egui, install_scheme_fonts_into_egui, paint_html_doc_vgui, parse_html_doc,
+    HtmlBlock, VguiEvent, VguiRuntime, client_ui_viewport, install_marlett_into_egui,
+    install_scheme_fonts_into_egui, paint_html_doc_vgui, parse_html_doc,
 };
 use cs_client::ui::{
     CrosshairInputs, CrosshairState, FrameTelemetry, draw_crosshair, draw_crosshair_vgui,
@@ -417,7 +416,6 @@ fn ui_hud_health_armor_ammo_money_timer_renders_hud_state() {
             owned: &owned,
             feed: &[],
             chat: &[],
-            notify: &[],
             center: None,
             weapon_switch_timer: 0.0,
             alive: true,
@@ -451,7 +449,6 @@ fn ui_hud_crosshair_and_awp_scope_adjusts_color_and_renders() {
             owned: &owned,
             feed: &[],
             chat: &[],
-            notify: &[],
             center: None,
             weapon_switch_timer: 0.0,
             alive: true,
@@ -498,7 +495,6 @@ fn ui_hud_radar_and_nvg_overlay_renders_teammates_and_radartype() {
             owned: &owned,
             feed: &[],
             chat: &[],
-            notify: &[],
             center: None,
             weapon_switch_timer: 0.0,
             alive: true,
@@ -544,7 +540,6 @@ fn ui_hud_killfeed_chat_radio_netgraph_respects_con_color_and_saytext() {
             owned: &owned,
             feed: &feed,
             chat: &chat,
-            notify: &[],
             center: None,
             weapon_switch_timer: 0.0,
             alive: true,
@@ -1351,38 +1346,6 @@ fn ui_hud_hudtext_and_amx_dhud_evaluates_titles_and_fx_0_1_2() {
 }
 
 #[test]
-fn ui_hud_weapon_selection_buckets_supports_fastswitch_and_two_step() {
-    let mut hud = HudState::default();
-    register_hud_msg(&mut hud, 77, "WeaponList", -1);
-    push_usermsg(
-        &mut hud,
-        77,
-        "WeaponList",
-        CsUserMsg::WeaponList {
-            name: "weapon_ak47".into(),
-            ammo1_type: 2,
-            ammo1_max: 90,
-            ammo2_type: u8::MAX,
-            ammo2_max: u8::MAX,
-            slot: 0,
-            position: 1,
-            weapon_id: 28,
-            flags: 0,
-        },
-        1.0,
-    );
-    let owned = HashSet::from([28u8]);
-    let mut b = WeaponBucketState::default();
-    assert_eq!(b.on_slot_press(&hud, &owned, 1, false), None);
-    assert_eq!(b.active_slot, Some(1));
-    assert_eq!(b.confirm_selection(&hud).as_deref(), Some("weapon_ak47"));
-    assert_eq!(
-        b.on_slot_press(&hud, &owned, 1, true).as_deref(),
-        Some("weapon_ak47")
-    );
-}
-
-#[test]
 fn ui_hud_damage_direction_and_type_icons_computes_quadrants_and_dmg_sprites() {
     let mut hud = HudState::default();
     register_hud_msg(&mut hud, 78, "Damage", 12);
@@ -1548,7 +1511,6 @@ fn ui_hud_with_runtime_renders_engine_font_lines() {
         weapon: "ak47".to_string(),
     }];
     let chat = vec!["Alpha : rush b".to_string()];
-    let notify = vec!["Player connected".to_string()];
     let view = HudView {
         hud: &hud,
         now: 1.2,
@@ -1557,7 +1519,6 @@ fn ui_hud_with_runtime_renders_engine_font_lines() {
         owned: &owned,
         feed: &feed,
         chat: &chat,
-        notify: &notify,
         center: Some("Bomb has been planted!"),
         weapon_switch_timer: 0.0,
         alive: true,
@@ -2006,7 +1967,6 @@ fn screen5_hud_saytext_and_pickup_history_with_retail_weapon_cards() {
             owned: &owned,
             feed: &[],
             chat: &[],
-            notify: &[],
             center: None,
             weapon_switch_timer: 0.0,
             alive: true,

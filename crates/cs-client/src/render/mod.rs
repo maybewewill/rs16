@@ -4,6 +4,7 @@
 
 pub mod beam_geom;
 pub mod bsp_renderer;
+pub mod decal_place;
 pub mod decal_renderer;
 pub mod elights;
 pub mod fog;
@@ -1164,7 +1165,8 @@ impl Renderer {
         self.upload_sky();
         self.sky_bounds = sky_bounds::SkyBounds::from_map(map);
         self.decals.clear();
-        self.decals.set_map(map);
+        let lightmap = self.bsp.lightmap_texture_view();
+        self.decals.set_map(&self.device, map, lightmap.as_ref());
         self.fx_fade_tracker.clear();
         self.map_wave_height = extract_map_wave_height(map);
         let (sky_vec, sky_color) = extract_map_sky_lighting(map);
@@ -1962,35 +1964,33 @@ impl Renderer {
             let view_proj = proj * view_mat;
 
             self.decals.sync_gamma(gamma_cfg, tex_cfg);
-            let scene_entities = self.entity_scene.as_ref().map(|s| s.entities.as_slice());
-            if let Some(vfs) = scene.vfs
+            let brushes = self
+                .entity_scene
+                .as_ref()
+                .map(|s| (s.entities.as_slice(), &self.models));
+            if let (Some(vfs), Some(map)) = (scene.vfs, &self.loaded_map)
                 && !scene.decals.is_empty()
             {
-                self.decals.spawn_decals_with_scene_lit(
+                self.decals.spawn_decals(
                     &self.device,
                     &self.queue,
                     vfs,
-                    self.loaded_map.as_ref(),
+                    map,
                     scene.decals,
                     settings.r_decals,
                     custom_sprays,
-                    scene_entities,
-                    Some(&self.models),
-                    scene.lightstyles,
+                    brushes,
                 );
             }
-            self.decals.prepare_with_scene(
+            self.decals.prepare(
                 &self.device,
                 &self.queue,
                 view_proj,
                 camera.position,
-                settings.gamma,
-                settings.texgamma,
-                settings.brightness,
+                settings.gl_overbright,
                 settings.software_mode,
                 settings.fog,
-                scene_entities,
-                Some(&self.models),
+                brushes,
             );
 
             let mut vm_muzzle_atts: Option<[Vec3; 4]> = None;

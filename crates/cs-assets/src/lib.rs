@@ -240,8 +240,12 @@ mod tests {
             assert!(lit.is_finite() && lit.min_element() >= 0.12);
             styles[0] = 0.0;
             let _ = map.build_texture_anim_table();
-            let near = map.query_faces_in_sphere(map.spawns[0].position, 64.0);
-            assert!(!near.is_empty(), "expected floor/wall faces near spawn");
+            let hull = map.models[0].head_nodes[0];
+            let near = (0..64).any(|down| {
+                let point = map.spawns[0].position - glam::Vec3::new(0.0, 0.0, down as f32);
+                !map.decal_faces(hull, point, 8.0).is_empty()
+            });
+            assert!(near, "expected floor/wall faces near spawn");
             let mut prev = [1.0f32; 64];
             let dirty =
                 map.lightmap_atlas

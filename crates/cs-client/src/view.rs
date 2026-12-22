@@ -33,6 +33,7 @@ use cs_vfs::Vfs;
 use glam::Vec3;
 
 use crate::chase_camera::{ChaseCamera, ChaseTarget, ChaseTrace};
+use crate::grass::{GRASS_SPRITES, GrassField, tuft_color};
 use crate::render::decal_renderer::DecalSpawn;
 use crate::render::fx_renderer::{FxBeam, FxPoint};
 use crate::render::lighting::{
@@ -43,7 +44,7 @@ use crate::render::mdl_renderer::{STUDIO_LOOPING, studio_frame, viewmodel_transf
 use crate::render::particles::{BeamSystem, ParticleSystem};
 use crate::render::scene::{
     BrushCollider, EF_NODRAW, EntRenderMode, ModelHandle, ModelKind, ModelRegistry,
-    RENDERFX_DEAD_PLAYER, RenderEntity, SOLID_BSP, SceneFrame, ViewBasis,
+    RENDERFX_DEAD_PLAYER, RenderEntity, SOLID_BSP, SceneFrame, SpriteQuad, ViewBasis,
     collect_glow_studio_boxes, collect_opaque_brush_colliders, trace_brush_collider,
     trace_glow_occlusion_with_studio, trace_retail_shadow,
 };
@@ -384,6 +385,7 @@ pub struct FrameView {
 
 fn empty_scene_frame() -> SceneFrame {
     SceneFrame {
+        quads: Vec::new(),
         time: 0.0,
         view: ViewBasis::from_angles(Vec3::ZERO, Vec3::ZERO),
         entities: Vec::new(),
@@ -461,6 +463,7 @@ impl FrameView {
     fn clear_for_reuse(&mut self) {
         self.scene.entities.clear();
         self.scene.shadows.clear();
+        self.scene.quads.clear();
         self.beams.clear();
         self.points.clear();
         self.elights.clear();
@@ -1045,6 +1048,8 @@ pub struct ViewBuilder {
     /// `EF_MUZZLEFLASH` on the gun: the next frame that runs its events lights it and clears this.
     gun_flash: bool,
     weather_splashes: Vec<ActiveWeatherSplash>,
+    grass: GrassField,
+    grass_rng: FxRandom,
     wall_puffs: Vec<ActiveWallPuff>,
     puff_wind: WallPuffWind,
     puff_rng: FxRandom,
@@ -1641,6 +1646,8 @@ impl ViewBuilder {
             muzzle_flashes: Vec::new(),
             gun_flash: false,
             weather_splashes: Vec::new(),
+            grass: GrassField::default(),
+            grass_rng: FxRandom::new(0x6A55_0F1E),
             wall_puffs: Vec::new(),
             puff_wind: WallPuffWind::default(),
             puff_rng: FxRandom::new(0x57A1_1B0F),
@@ -1725,6 +1732,7 @@ impl ViewBuilder {
         self.muzzle_flashes.clear();
         self.gun_flash = false;
         self.weather_splashes.clear();
+        self.grass.clear();
         self.wall_puffs.clear();
         self.puff_times.clear();
         self.models_key = 0;
@@ -1823,6 +1831,9 @@ impl ViewBuilder {
             let _ = register_client_model_slot(&mut self.client_models, sprite);
         }
         let _ = register_client_model_slot(&mut self.client_models, WEATHER_SPLASH_SPRITE);
+        for sprite in GRASS_SPRITES {
+            let _ = register_client_model_slot(&mut self.client_models, sprite);
+        }
         for sprite in WALL_PUFF_SPRITES {
             let _ = register_client_model_slot(&mut self.client_models, sprite);
         }
@@ -2974,6 +2985,23 @@ impl ViewBuilder {
             self.beam_sys = sys;
         }
         self.emit_weather_splashes(out, now, entity_time);
+        {
+            let own = match (prediction, cd) {
+                (Some(p), _) if p.predicted => p.simorg,
+                (_, Some(c)) => c.origin,
+                _ => eye,
+            };
+            let around = obs_target_ent
+                .filter(|_| !matches!(observer_mode, 0 | 3))
+                .map_or(eye, |e| e.origin);
+            let styles = evaluate_lightstyles(&fx.hud.lightstyles, local_time);
+            let cl_weather = if inputs.cl_weather {
+                f32::from(weather_density)
+            } else {
+                0.0
+            };
+            self.emit_grass(out, now, [own, around], cl_weather, &styles);
+        }
         self.emit_wall_puffs(out, now, entity_time);
 
         let prev_vm_anim = self.anim;
@@ -4214,6 +4242,61 @@ impl ViewBuilder {
             r.rendercolor = [220, 235, 255];
             out.scene.entities.push(r);
             out.stats.sprites += 1;
+        }
+    }
+
+    /// The client's own grass: `own` is the player's origin, `around` where it searches.
+    fn emit_grass(
+        &mut self,
+        out: &mut FrameView,
+        now: f64,
+        [own, around]: [Vec3; 2],
+        cl_weather: f32,
+        lightstyles: &[f32; 64],
+    ) {
+        let Some(world) = self.collision.clone() else {
+            return;
+        };
+        if !(own.is_finite() && around.is_finite()) {
+            return;
+        }
+        let materials = &self.materials;
+        self.grass.step(
+            now,
+            own,
+            around,
+            cl_weather,
+            &mut self.grass_rng,
+            |from, to| {
+                let tr = world.trace_world(from, to, Hull::Point);
+                if tr.all_solid {
+                    return None;
+                }
+                let name = world.trace_texture(0, tr.end_pos, to)?;
+                (bullet_texture_type(materials, name) == b'X').then_some(tr.end_pos)
+            },
+        );
+        if self.grass.tufts().is_empty() {
+            return;
+        }
+        let sprites = GRASS_SPRITES.map(|path| self.client_handle(path));
+        for tuft in self.grass.tufts() {
+            let Some(sprite) = sprites[tuft.sprite] else {
+                continue;
+            };
+            // `R_LightPoint` from the middle of the tuft; `entity_light` starts 8 units higher.
+            let light = self.bsp.as_deref().map_or(Vec3::ONE, |bsp| {
+                let at = tuft.origin - Vec3::Z * 8.0;
+                bsp.entity_light(at, false, Vec3::ZERO, None, lightstyles)
+                    .color
+            });
+            out.scene.quads.push(SpriteQuad {
+                sprite,
+                origin: tuft.origin,
+                corners: tuft.corners(),
+                color: tuft_color(light),
+                alpha: tuft.alpha(),
+            });
         }
     }
 
@@ -8850,6 +8933,51 @@ mod tests {
             let fv = observer_frame(&mut builder, &[], [mode, 0, 0], false, angles);
             assert_eq!(fv.refdef.eye, Vec3::new(10.0, 20.0, 30.0), "mode {mode}");
             assert_eq!(fv.refdef.angles, angles, "mode {mode}");
+        }
+    }
+
+    /// `client.dll` `0x1006fd20`: ground whose texture is listed as grass grows tufts around the
+    /// watched player, lit and placed by the client alone.
+    #[test]
+    fn grass_grows_on_ground_that_is_listed_as_grass() {
+        // The slab lying down: solid from z -500 to 0.
+        let mut bsp = slab_bsp(-500.0, 0.0);
+        for plane in &mut bsp.planes {
+            plane.normal = Vec3::Z;
+            plane.plane_type = 2;
+        }
+        for v in &mut bsp.vertices_raw {
+            *v = Vec3::new(v.y, v.z, v.x);
+        }
+        bsp.texinfos[0].s_vec = Vec3::X / 128.0;
+        bsp.texinfos[0].t_vec = Vec3::Y / 128.0;
+        let world = Arc::new(WorldCollision::from_bsp(&bsp));
+        let watched = [standing_player(3, Vec3::new(500.0, 0.0, 40.0), Vec3::ZERO)];
+        let quads = |materials: &[u8]| {
+            let mut builder = ViewBuilder::new();
+            builder.set_world_context(Some(world.clone()), None);
+            builder.materials = TextureTable::parse(materials);
+            // The first frame loads the sprites and looks for places.
+            let _ = observer_frame(&mut builder, &watched, [1, 3, 0], false, Vec3::ZERO);
+            let fv = observer_frame(&mut builder, &watched, [1, 3, 0], false, Vec3::ZERO);
+            fv.scene.quads
+        };
+        assert!(quads(b"D wall\n").is_empty());
+        let grass = quads(b"X wall\n");
+        assert!((1..35).contains(&grass.len()), "{}", grass.len());
+        for q in &grass {
+            // Only those behind the watched player are near enough to the own one at x 10.
+            assert!((-350.01..=-299.99).contains(&q.origin.x), "{}", q.origin);
+            assert!((q.origin.z - 10.0).abs() < 0.05, "{}", q.origin);
+            assert_eq!(q.color, [1.0; 3]);
+            // The own player stands at 10 20 30; a tuft that never was 500 units away stays dim.
+            let distance = (q.origin - Vec3::new(10.0, 20.0, 30.0)).length();
+            let level = if distance > 500.0 {
+                (755.0 - distance).max(1.0).trunc()
+            } else {
+                1.0
+            };
+            assert_eq!(q.alpha, level / 255.0, "{distance}");
         }
     }
 

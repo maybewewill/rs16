@@ -6,52 +6,57 @@ use super::gap_regress_d4_app::{spawn_on_team, try_new_headless_demo_app};
 use super::*;
 use cs_client::ui::hud::PickupKind;
 
-fn open_pistol_selector(app: &mut Cs16App) {
-    app.cvars.set("hud_fastswitch", "0");
-    app.select_slot(2);
-    assert_eq!(
-        app.weapon_buckets.active_slot,
-        Some(2),
-        "slot2 press must open the selector with hud_fastswitch 0"
-    );
-}
-
+/// `CHudAmmo::Think` (client.dll 0x100458c0) works on the button, whatever presses it.
 #[test]
-fn gap_185_any_attack_key_confirms_and_attack2_cancels_the_weapon_selector() {
+fn gap_185_any_attack_takes_the_selected_weapon_and_does_not_fire() {
     let _gpu = cs_client::render::headless_gpu_test_lock();
     let Some(mut app) = try_new_headless_demo_app(320, 240) else {
         return;
     };
     spawn_on_team(&mut app, "jointeam 2");
+    app.cvars.set("hud_fastswitch", "0");
 
-    // Enter is bound to `+attack` by default: it confirms (does not fire).
-    open_pistol_selector(&mut app);
+    // Enter is bound to `+attack` by default.
+    app.select_slot(2);
+    assert!(app.weapon_menu.is_open());
     assert_eq!(app.cvars.bind_for_key("enter"), Some("+attack"));
     assert!(app.handle_bound_key("enter", true, None));
-    assert_eq!(
-        app.weapon_buckets.active_slot, None,
-        "Enter confirmed the selection"
-    );
-    assert!(
-        !app.input_state.active_actions.contains("attack"),
-        "the confirming press must not also fire"
-    );
+    app.queue_usercmd(0.01);
+    assert!(!app.weapon_menu.is_open());
+    assert!(!app.input_state.attack_down(), "the press is used up");
     app.handle_bound_key("enter", false, None);
 
-    // mouse2 (+attack2) cancels instead of zooming/secondary attacking.
-    open_pistol_selector(&mut app);
-    assert!(app.handle_bound_key("mouse2", true, None));
-    assert_eq!(
-        app.weapon_buckets.active_slot, None,
-        "+attack2 cancelled the selector"
-    );
-    assert!(!app.input_state.active_actions.contains("attack2"));
-    app.handle_bound_key("mouse2", false, None);
+    // A tap within one frame counts too.
+    app.select_slot(2);
+    app.input_state.apply_action_input("attack", true);
+    app.input_state.apply_action_input("attack", false);
+    app.queue_usercmd(0.01);
+    assert!(!app.weapon_menu.is_open());
 
-    // With no selector open, +attack2 behaves normally.
+    // `+attack2` has nothing to do with the bar.
+    app.select_slot(2);
     assert!(app.handle_bound_key("mouse2", true, None));
+    app.queue_usercmd(0.01);
+    assert!(app.weapon_menu.is_open());
     assert!(app.input_state.active_actions.contains("attack2"));
     app.handle_bound_key("mouse2", false, None);
+}
+
+/// `invnext` in the bar moves to the next slot.
+#[test]
+fn the_wheel_moves_through_the_open_bar() {
+    let _gpu = cs_client::render::headless_gpu_test_lock();
+    let Some(mut app) = try_new_headless_demo_app(320, 240) else {
+        return;
+    };
+    spawn_on_team(&mut app, "jointeam 2");
+    app.cvars.set("hud_fastswitch", "0");
+    app.select_slot(2);
+    assert_eq!(app.weapon_menu.selected(), Some(16));
+    app.cycle_inventory(true);
+    assert_eq!(app.weapon_menu.selected(), Some(29));
+    app.cycle_inventory(false);
+    assert_eq!(app.weapon_menu.selected(), Some(16));
 }
 
 #[test]

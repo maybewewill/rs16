@@ -2892,8 +2892,10 @@ mod tests {
             let mut r = MsgReader::new(&bytes);
             r.start_bit_reading();
             let unit = (pre == 1.0, post == 1.0);
-            read_wire_field(&mut r, DT_FLOAT, false, bits, pre, post, unit.0, unit.1, 0.0)
-                .map(|v| v.as_f32())
+            read_wire_field(
+                &mut r, DT_FLOAT, false, bits, pre, post, unit.0, unit.1, 0.0,
+            )
+            .map(|v| v.as_f32())
         };
         assert_eq!(read(511, 9, 1.0, 1.0), Some(511.0));
         assert_eq!(read(1000, 12, 1000.0, 1.0), Some(1.0));

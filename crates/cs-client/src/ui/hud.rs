@@ -20,11 +20,12 @@ use glam::Vec3;
 use crate::render::gamma::{GammaTables, display_gamma_key, display_gamma_tables};
 use crate::render::lighting::{TextureKind, TextureUploadConfig, prepare_texture_mips};
 use crate::ui::hud_extras::{
-    OverviewMapTex, WeaponBucketState, compute_damage_quadrants, damage_hazard_slots,
-    format_hud_text_entry, format_status_bar,
+    OverviewMapTex, compute_damage_quadrants, damage_hazard_slots, format_hud_text_entry,
+    format_status_bar,
 };
 use crate::ui::hud_message::{HudMessage, message_start};
 use crate::ui::vgui2::{VguiRuntime, VguiTextDrawOpts};
+use crate::ui::weapon_menu::WeaponMenu;
 
 /// Colour of the odd `BlinkAcct` flashes (`client.dll:0x100438ac`): the HUD amber at full alpha.
 pub(crate) const MONEY_BLINK: [u8; 3] = [255, 160, 0];
@@ -225,7 +226,7 @@ pub fn compute_hud_visibility(
     }
     HudVisibility {
         health_armor: alive && health > 0 && (hidden & HIDEHUD_HEALTH) == 0,
-        timer: alive && timer_visible && (hidden & HIDEHUD_TIMER) == 0,
+        timer: timer_visible && (hidden & HIDEHUD_TIMER) == 0,
         money: (hidden & HIDEHUD_MONEY) == 0,
         ammo: alive && (hidden & HIDEHUD_WEAPONS) == 0,
         weapon_buckets: alive && (hidden & HIDEHUD_WEAPONS) == 0,
@@ -1129,7 +1130,6 @@ pub struct HudView<'a> {
     pub owned: &'a HashSet<u8>,
     pub feed: &'a [DeathNotice],
     pub chat: &'a [String],
-    pub notify: &'a [String],
     pub center: Option<&'a str>,
     pub weapon_switch_timer: f32,
     pub alive: bool,
@@ -1192,7 +1192,8 @@ pub struct HudAnimState {
     /// Weapon, clip and FOV of the last `CurWeapon`.
     pub last_ammo: Option<(u8, i8, u8)>,
     pub ammo_fade: f32,
-    pub last_money: Option<i32>,
+    pub last_money: i32,
+    pub last_hud_resets: u32,
     pub money_delta: i32,
     pub money_fade: f32,
     pub money_delta_fade: f32,
@@ -1259,19 +1260,21 @@ impl HudAnimState {
             }
             self.last_ammo = cur_ammo;
         }
-        if self.last_money != Some(hud.money) {
-            if let Some(prev) = self.last_money {
-                let delta = hud.money - prev;
-                if delta != 0 {
-                    self.money_delta = delta;
-                    self.money_fade = 5.0;
-                    self.money_delta_fade = 2.5;
-                    self.money_show_delta = hud.money_flash;
-                } else {
-                    self.money_show_delta = false;
-                }
-            }
-            self.last_money = Some(hud.money);
+        // `ResetHUD` sets the shown money to 0, so the money of a new life fades in as a gain
+        // (client.dll 0x100456b0, 0x10046530).
+        if self.last_hud_resets != hud.hud_resets {
+            self.last_hud_resets = hud.hud_resets;
+            self.last_money = 0;
+            self.money_fade = 0.0;
+            self.money_delta_fade = 0.0;
+            self.money_blink_amt = 0;
+        }
+        if self.last_money != hud.money {
+            self.money_delta = hud.money - self.last_money;
+            self.money_fade = 5.0;
+            self.money_delta_fade = 2.5;
+            self.money_show_delta = hud.money_flash;
+            self.last_money = hud.money;
         }
 
         if hud.blink_account_seq != self.last_blink_seq {
@@ -1452,7 +1455,7 @@ pub struct HudExtrasContext<'a> {
     pub titles: Option<&'a cs_assets::vgui_scripts::TitlesTable>,
     pub loc: Option<&'a cs_assets::scheme::LocalizationTable>,
     pub overview: Option<&'a OverviewMapTex>,
-    pub buckets: Option<&'a WeaponBucketState>,
+    pub buckets: Option<&'a WeaponMenu>,
     pub anim: Option<&'a HudAnimState>,
     pub chat_entries: Option<&'a [HudChatEntry]>,
     pub death_times: Option<&'a [f64]>,
@@ -1655,10 +1658,10 @@ fn draw_cs16_hud_impl(
     let flash_on = ((hud.time_sec / 0.1) as i32) % 2 == 0;
 
     if hud.alive {
-        let mut pain = extras.anim.map_or([0.0; 4], |a| a.pain_fades);
-        if pain.iter().all(|&p| p <= 0.4) {
-            pain = compute_damage_quadrants(&state.damage_history, hud.eye, hud.yaw_deg, hud.now);
-        }
+        let pain = extras.anim.map_or_else(
+            || compute_damage_quadrants(&state.damage_history, hud.eye, hud.yaw_deg, hud.now),
+            |a| a.pain_fades,
+        );
         let cx = screen.center().x;
         let cy = screen.center().y;
         let pain_base = if state.health < 26 {
@@ -1893,12 +1896,15 @@ fn draw_cs16_hud_impl(
         }
     }
 
-    // 5. Bottom-centre: the round timer (`FUN_1004dd80` with progressive red blink <= 30s).
+    // 5. The round timer (`FUN_1004dd80` with progressive red blink <= 30s): bottom centre, or top
+    // centre for a player without the suit, who has not joined yet.
     let center_x = screen.center().x;
     let digits_wide = if screen.width() < 640.0 { 5.0 } else { 4.0 };
     let timer_x = ((screen.width() - digits_wide * digit_w) * 0.5).floor();
     let colon_w = 4.0 * scale;
-    if vis.timer {
+    let has_suit = hud.alive || extras.observer_mode != 0;
+    if vis.timer && extras.observer_mode == 0 && !extras.scoreboard_open {
+        let timer_y = if has_suit { bottom_y } else { 42.0 };
         let rem = state.round_seconds_left(hud.now);
         let secs_total = round_timer_seconds(rem);
         let mins = secs_total / 60;
@@ -1940,13 +1946,13 @@ fn draw_cs16_hud_impl(
             let _ = sp.draw_sprite(
                 &painter,
                 "stopwatch",
-                Pos2::new(timer_x - stopwatch_w, bottom_y),
+                Pos2::new(timer_x - stopwatch_w, timer_y),
                 scale,
                 timer_col,
             );
             let colon_x = sp.draw_hud_number(
                 &painter,
-                Pos2::new(timer_x, bottom_y),
+                Pos2::new(timer_x, timer_y),
                 DHN_DRAWZERO | DHN_2DIGITS,
                 mins,
                 scale,
@@ -1955,7 +1961,7 @@ fn draw_cs16_hud_impl(
             // `DrawString(":")` is additive like the digits; its font is `CreditsFont`, centred on
             // the 25 px digits (`client.dll:0x100538a0`).
             let colon_h = hud_measure_font(ctx, &mut font_ctx, "CreditsFont", ":", 14.0 * scale).y;
-            let colon_y = bottom_y - ((colon_h - 25.0) / 2.0).trunc() - 1.0;
+            let colon_y = timer_y - ((colon_h - 25.0) / 2.0).trunc() - 1.0;
             hud_paint_font(
                 ctx,
                 &painter,
@@ -1969,7 +1975,7 @@ fn draw_cs16_hud_impl(
             );
             sp.draw_hud_number(
                 &painter,
-                Pos2::new(colon_x + colon_w, bottom_y),
+                Pos2::new(colon_x + colon_w, timer_y),
                 DHN_DRAWZERO | DHN_2DIGITS | DHN_LEADING_ZERO,
                 secs,
                 scale,
@@ -1977,7 +1983,7 @@ fn draw_cs16_hud_impl(
             );
         } else {
             painter.hinted_text(
-                Pos2::new(center_x, bottom_y + 12.0 * scale),
+                Pos2::new(center_x, timer_y + 12.0 * scale),
                 egui::Align2::CENTER_CENTER,
                 format!("{mins}:{secs:02}"),
                 FontSpec::monospace(24.0 * scale),
@@ -2016,7 +2022,7 @@ fn draw_cs16_hud_impl(
 
     // 6. Bottom-right: money (`FUN_10043690`) and clip / reserve / weapon ammo icon (`FUN_10043a60`).
     let right_margin = screen.right() - if screen.width() >= 640.0 { 16.0 } else { 12.0 };
-    let money_y = screen.bottom() - num_h * 3.0;
+    let money_y = screen.bottom() - num_h * if has_suit { 3.0 } else { 5.0 };
     let money_x = right_margin - digit_w * 5.0;
     let draw_account = |sp: &HudSprites, sign: &str, value: i32, y: f32, col: Color32| {
         let sign_w = sp.sprite_size(sign, scale).map_or(18.0 * scale, |s| s.x);
@@ -2257,15 +2263,13 @@ fn draw_cs16_hud_impl(
     }
 
     // 8. Top-centre: weapon buckets & cards (`CHudAmmo::DrawWList`, `FUN_10044840` & `FUN_10043f50`).
-    // Authentic CS 1.6 only renders `DrawWList` while `gpActiveSel` (`WeaponBucketState`) is open
-    // (`hud_fastswitch 0` on slot/wheel, `hud_fastswitch 1` on wheel or multi-item slot) — never
-    // on spawn, buy, weapon pickup, `lastinv`, or single-item fastswitch.
-    if let Some(b) = extras.buckets.filter(|b| b.active_slot.is_some())
+    if let Some(b) = extras.buckets.filter(|b| b.is_open())
         && vis.weapon_buckets
     {
         let start_x = screen.left() + if screen.width() >= 640.0 { 138.0 } else { 70.0 };
         let top_y = screen.top() + 10.0;
-        let sel_slot = b.active_slot.unwrap_or(0);
+        let bits = hud.owned.iter().fold(0, |b, id| b | 1u32 << (id & 31));
+        let sel_slot = b.open_slot(state, bits).map_or(0, |s| s + 1);
         let mut slot_x = start_x;
         for slot in 1..=5u8 {
             let mut slot_weapons: Vec<_> = state
@@ -2309,7 +2313,7 @@ fn draw_cs16_hud_impl(
                     };
                     let a = if has_ammo { 192 } else { 128 };
                     let tint = hud_additive_color(base_rgb, a);
-                    let is_hi = b.highlighted_weapon_id == Some(w.weapon_id);
+                    let is_hi = b.selected() == Some(w.weapon_id);
                     let card_h = sprites
                         .and_then(|sp| sp.weapon_card_size(&w.name, scale))
                         .map_or(45.0 * scale, |s| s.y);
@@ -2643,36 +2647,10 @@ fn draw_cs16_hud_impl(
         );
     }
 
-    // 12. Notifications under the radar, chat bottom-left above the health.
+    // 12. Chat, bottom-left above the health.
     let eng_line_h = hud_measure_text(ctx, &painter, &mut font_ctx, "Ay", 13.0 * scale)
         .y
         .max(14.0);
-    let mut ny = 150.0 * scale;
-    for raw_line in hud.notify {
-        let line_owned;
-        let line = if raw_line.contains('#') {
-            line_owned = crate::hudtext::format_message_with_titles(
-                raw_line,
-                &[],
-                extras.loc,
-                extras.titles,
-            );
-            line_owned.as_str()
-        } else {
-            raw_line.as_str()
-        };
-        hud_paint_text(
-            ctx,
-            &painter,
-            &mut font_ctx,
-            egui::Align2::LEFT_TOP,
-            Pos2::new(22.0 * scale, ny),
-            line,
-            13.0 * scale,
-            Color32::from_rgb(255, 220, 110),
-        );
-        ny += (16.0 * scale).max(eng_line_h + 2.0);
-    }
     if extras.hud_saytext_internal {
         let normal_col = Color32::from_rgb(
             extras.con_color[0],
@@ -4301,7 +4279,6 @@ mod tests {
                     owned: &owned,
                     feed: &feed,
                     chat: &[],
-                    notify: &[],
                     center: None,
                     weapon_switch_timer: 0.0,
                     alive: true,
@@ -4342,6 +4319,79 @@ mod tests {
         assert_eq!(find(&rows(480.0, 0), 48.0).len(), 3);
         // A spectator's feed starts under the top bar.
         assert_eq!(find(&rows(800.0, 4), 106.0).len(), 3);
+    }
+
+    /// client.dll 0x1004dd80 and 0x10043690, and the retail team and class menus.
+    #[test]
+    fn clock_and_money_stand_higher_before_the_player_joins() {
+        let mut state = HudState::default();
+        state.round_time = 300;
+        state.money = 800;
+        let names = BTreeMap::new();
+        let owned = HashSet::new();
+        let painted = |alive: bool, observer_mode: i32, scoreboard_open: bool| {
+            let view = HudView {
+                hud: &state,
+                now: 11.0,
+                time_sec: 11.0,
+                names: &names,
+                owned: &owned,
+                feed: &[],
+                chat: &[],
+                center: None,
+                weapon_switch_timer: 0.0,
+                alive,
+                scoped: false,
+                eye: Vec3::ZERO,
+                yaw_deg: 0.0,
+                underwater_tint: None,
+            };
+            let extras = HudExtrasContext {
+                hud_draw: true,
+                observer_mode,
+                scoreboard_open,
+                ..HudExtrasContext::default()
+            };
+            let ctx = egui::Context::default();
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                ..Default::default()
+            });
+            let _ = crate::ui::vgui2::fallback_text::take_painted();
+            let mut runtime = VguiRuntime::new();
+            draw_cs16_hud_with_runtime(&ctx, None, &view, &extras, &mut runtime, None);
+            ctx.end_pass().textures_delta.clear();
+            let runs = crate::ui::vgui2::fallback_text::take_painted();
+            let find = |text: &str| runs.iter().find(|r| r.text == text).map(|r| r.rect);
+            (
+                find("4:49").map(|r| r.center().y.round()),
+                find("$ 800").map(|r| r.min.y.round()),
+            )
+        };
+        assert_eq!(painted(true, 0, false), (Some(776.0), Some(725.0)));
+        assert_eq!(painted(false, 0, false), (Some(55.0), Some(675.0)));
+        assert_eq!(painted(true, 0, true).0, None, "under the scoreboard");
+        assert_eq!(painted(false, 4, false), (None, None), "a spectator");
+    }
+
+    #[test]
+    fn money_of_a_new_life_fades_in_as_a_gain() {
+        let mut hud = HudState::default();
+        let mut anim = HudAnimState::default();
+        anim.step(0.016, &hud, 1.0);
+        assert_eq!(anim.money_fade, 0.0);
+        hud.money = 800;
+        anim.step(0.016, &hud, 1.1);
+        assert_eq!((anim.money_delta, anim.money_fade), (800, 5.0));
+        for _ in 0..40 {
+            anim.step(0.25, &hud, 2.0);
+        }
+        assert_eq!(anim.money_fade, 0.0);
+        // The next life starts with the same money.
+        hud.hud_resets += 1;
+        anim.step(0.016, &hud, 12.0);
+        assert_eq!((anim.money_delta, anim.money_fade), (800, 5.0));
+        assert!(!anim.money_show_delta);
     }
 
     #[test]
@@ -4532,7 +4582,6 @@ mod tests {
             owned: &owned,
             feed: &[],
             chat: &[],
-            notify: &[],
             center: None,
             weapon_switch_timer: 0.0,
             alive: true,
@@ -4648,7 +4697,6 @@ mod tests {
                 owned: &owned,
                 feed: &[],
                 chat: &[],
-                notify: &[],
                 center: None,
                 weapon_switch_timer: 0.0,
                 alive: true,

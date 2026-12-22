@@ -38,7 +38,7 @@ use cs_client::camera::Camera;
 use cs_client::hudtext::{format_message_with_titles, format_saytext_with_titles};
 use cs_client::input::{
     CmdClock, CmdParams, ConsoleRoute, FramePacer, InputActionState, KeyboardLookParams,
-    MoveSpeeds, Pace, build_usercmd, route_unknown, step_inventory_cycle_mode,
+    MoveSpeeds, Pace, build_usercmd, route_unknown,
 };
 use cs_client::render::bsp_renderer::BspRenderStats;
 use cs_client::render::lighting::{GpuLightsUniform, TextureFilterMode};
@@ -51,9 +51,7 @@ use cs_client::ui::hud::{
     HudAnimState, HudChatEntry, HudExtrasContext, HudSprites, HudView, PickupHistory,
     compute_hud_visibility, draw_cs16_hud_with_runtime, draw_voice_speakers_retail,
 };
-use cs_client::ui::hud_extras::{
-    OverviewMapTex, PausedPlaque, WeaponBucketSound, WeaponBucketState, draw_overview_map,
-};
+use cs_client::ui::hud_extras::{OverviewMapTex, PausedPlaque, draw_overview_map};
 use cs_client::ui::main_menu::{MainMenuRenderCtx, MainMenuUi};
 use cs_client::ui::mod_hud::{draw_mod_approval_prompt, draw_mod_hud};
 use cs_client::ui::options::{OptionsRenderCtx, OptionsUi, VideoApplyRequest};
@@ -74,6 +72,7 @@ use cs_client::ui::vgui_theme::{VguiPalette, apply_vgui2_theme, paint_vgui_bevel
 use cs_client::ui::vgui2::{
     VguiRuntime, draw_tracker_text_entry_rect, fallback_text, install_scheme_fonts_into_egui,
 };
+use cs_client::ui::weapon_menu::{WeaponMenu, WeaponMenuStep};
 use cs_client::ui::{
     CrosshairInputs, CrosshairState, FrameTelemetry, KeyDisplayState, draw_crosshair_vgui_dt,
     draw_ljstats, draw_net_graph_with_telemetry_held, draw_r_speeds, draw_showkeys, draw_showpos,
@@ -198,7 +197,6 @@ struct WindowRuntime {
 struct HudFeeds {
     deaths: Vec<(DeathNotice, f64)>,
     chat: Vec<(HudChatEntry, f64)>,
-    notify: Vec<(String, f64)>,
     pickups: PickupHistory,
     last_hud_resets: u32,
     center: Option<(String, f64)>,
@@ -247,8 +245,6 @@ impl HudFeeds {
         } else {
             self.chat.retain(|(_, t)| now - t <= chat_life);
         }
-        let notify_life = feed_life.max(0.5);
-        self.notify.retain(|(_, t)| now - t < notify_life);
         if self
             .center
             .as_ref()
@@ -278,6 +274,8 @@ pub struct Cs16App {
     camera: Camera,
     input_state: InputActionState,
     pending_impulse: u8,
+    /// `g_weaponselect`: `weaponselect` of the next user command.
+    pending_weaponselect: u8,
     cmd_clock: CmdClock,
     mouse_sens_scale: f32,
     view_stats: ViewStats,
@@ -320,7 +318,7 @@ pub struct Cs16App {
     favorites_loaded: bool,
     /// `HudState::hud_resets` already applied to the night-vision alpha (`CHudNightVision::Reset`).
     nvg_resets_seen: u32,
-    weapon_buckets: WeaponBucketState,
+    weapon_menu: WeaponMenu,
     titles: TitlesTable,
     overview_tex: Option<OverviewMapTex>,
     /// `gfx.wad`'s `PAUSED` picture: not tried yet / tried and absent / loaded.
@@ -581,6 +579,7 @@ impl Cs16App {
             camera: Camera::default(),
             input_state: InputActionState::default(),
             pending_impulse: 0,
+            pending_weaponselect: 0,
             cmd_clock: CmdClock::default(),
             mouse_sens_scale: 1.0,
             view_stats: ViewStats::default(),
@@ -621,7 +620,7 @@ impl Cs16App {
             voice_ban_loaded: false,
             favorites_loaded: false,
             nvg_resets_seen: 0,
-            weapon_buckets: WeaponBucketState::default(),
+            weapon_menu: WeaponMenu::default(),
             titles,
             overview_tex: None,
             paused_plaque: None,
@@ -1319,7 +1318,7 @@ impl Cs16App {
     fn after_session_start(&mut self) {
         self.feeds = HudFeeds::default();
         self.view_stats = ViewStats::default();
-        self.weapon_buckets = WeaponBucketState::default();
+        self.weapon_menu = WeaponMenu::default();
         self.buy_team_class_ui.close();
         self.motd_ui.open = false;
         self.command_menu_ui.set_open(false);
@@ -1437,8 +1436,9 @@ impl Cs16App {
         self.input_state.clear();
         self.pending_mouse_delta = (0.0, 0.0);
         self.pending_impulse = 0;
+        self.pending_weaponselect = 0;
         self.cmd_clock.restart();
-        self.weapon_buckets = WeaponBucketState::default();
+        self.weapon_menu = WeaponMenu::default();
         self.mod_transfer = ClientModTransfer::default();
         self.mod_host = ClientModHost::new();
         self.cvars.set_forward_unknown(false);
@@ -1652,6 +1652,7 @@ impl Cs16App {
             (rt.hud_sprites.as_ref(), rt.egui_ctx.content_rect().height())
         });
         let feeds = &mut self.feeds;
+        let mut printed = Vec::new();
         let mut intermission = false;
         let _ = self.session.with_hud_mut(|hud| {
             intermission = hud.intermission;
@@ -1722,7 +1723,8 @@ impl Cs16App {
                             });
                         feeds.chat.push((HudChatEntry { text, team }, now));
                     }
-                    1 => feeds.notify.push((text, now)),
+                    // `HUD_PRINTNOTIFY` and `HUD_PRINTCONSOLE` (client.dll 0x10069560).
+                    1 | 2 => printed.push(text),
                     _ => {}
                 }
             }
@@ -1755,6 +1757,9 @@ impl Cs16App {
                 hud.menu = None;
             }
         });
+        for text in printed {
+            self.cvars.info(text.trim_end_matches('\n'));
+        }
         let takes_shots = self.cvars.get_bool("hud_takesshots");
         if self
             .feeds
@@ -1764,7 +1769,6 @@ impl Cs16App {
         }
         trim_feed(&mut self.feeds.deaths);
         trim_feed(&mut self.feeds.chat);
-        trim_feed(&mut self.feeds.notify);
         let feed_life = f64::from(finite_or(self.cvars.get_f32("hud_deathnotice_time"), 6.0));
         let chat_life = f64::from(finite_or(self.cvars.get_f32("hud_saytext_time"), 5.0));
         let center_life = f64::from(finite_or(self.cvars.get_f32("scr_centertime"), 2.0).max(0.5));
@@ -1849,7 +1853,7 @@ impl Cs16App {
                             self.menu_ui.visible = self.session.is_active();
                         } else if has_text_menu {
                             self.session.with_hud_mut(|h| h.menu = None);
-                        } else if let Some(snd) = self.weapon_buckets.cancel() {
+                        } else if let Some(snd) = self.weapon_menu.cancel() {
                             self.audio
                                 .play_by_name(self.vfs.as_ref(), snd.vfs_path(), 1.0);
                         } else if self.command_menu_ui.open {
@@ -2482,14 +2486,6 @@ impl Cs16App {
         }
     }
 
-    fn owned_weapon_ids(hud: &HudState, owned_bits: u32) -> HashSet<u8> {
-        hud.weapons
-            .values()
-            .map(|w| w.weapon_id)
-            .filter(|id| *id < 32 && owned_bits & (1 << id) != 0)
-            .collect()
-    }
-
     /// `slot1`..`slot10`: answers an open server text/VGUI menu first, then selects weapon buckets.
     fn select_slot(&mut self, slot: u8) {
         if self.buy_team_class_ui.is_open() {
@@ -2535,46 +2531,42 @@ impl Cs16App {
         if slot == 10 {
             return;
         }
-        let owned_bits = self.session.owned_weapons();
-        let fastswitch_mode = self.cvars.get_i32("hud_fastswitch");
-        let buckets = &mut self.weapon_buckets;
-        let (pick, snd) = self
+        let bits = self.session.owned_weapons();
+        let fastswitch = self.cvars.get_f32("hud_fastswitch");
+        let menu = &mut self.weapon_menu;
+        let step = self
             .session
-            .with_hud(|hud| {
-                let owned = Self::owned_weapon_ids(hud, owned_bits);
-                buckets.on_slot_press_mode(hud, &owned, slot, fastswitch_mode)
-            })
-            .unwrap_or((None, None));
-        if let Some(sound) = snd {
-            self.audio
-                .play_by_name(self.vfs.as_ref(), sound.vfs_path(), 1.0);
-        }
-        if let Some(name) = pick {
-            self.session.send_stringcmd(&name);
-        }
+            .with_hud(|hud| menu.on_slot(hud, bits, slot, fastswitch));
+        self.apply_weapon_menu_step(step);
     }
 
-    /// `invnext` / `invprev`: cycles owned weapons across buckets/positions (`hud_fastswitch` 0/1/2).
+    /// `invnext` / `invprev`.
     fn cycle_inventory(&mut self, forward: bool) {
         if self.buy_team_class_ui.is_open() {
             return;
         }
-        let owned_bits = self.session.owned_weapons();
-        let fastswitch_mode = self.cvars.get_i32("hud_fastswitch");
-        let buckets = &mut self.weapon_buckets;
-        let (pick, snd) = self
+        let bits = self.session.owned_weapons();
+        let fastswitch = self.cvars.get_f32("hud_fastswitch");
+        let menu = &mut self.weapon_menu;
+        let step = self
             .session
-            .with_hud(|hud| {
-                let owned = Self::owned_weapon_ids(hud, owned_bits);
-                step_inventory_cycle_mode(buckets, hud, &owned, forward, fastswitch_mode)
-            })
-            .unwrap_or((None, None));
-        if let Some(sound) = snd {
+            .with_hud(|hud| menu.cycle(hud, bits, forward, fastswitch));
+        self.apply_weapon_menu_step(step);
+    }
+
+    fn apply_weapon_menu_step(&mut self, step: Option<WeaponMenuStep>) {
+        let Some(step) = step else {
+            return;
+        };
+        if let Some(sound) = step.sound {
             self.audio
                 .play_by_name(self.vfs.as_ref(), sound.vfs_path(), 1.0);
         }
-        if let Some(name) = pick {
-            self.session.send_stringcmd(&name);
+        if let Some(command) = step.command {
+            self.session.send_stringcmd(&command);
+        }
+        if step.weaponselect != 0 {
+            self.pending_weaponselect = step.weaponselect;
         }
     }
 
@@ -2585,6 +2577,13 @@ impl Cs16App {
         if !self.session.in_game() {
             self.input_state.consume_impulses();
             return;
+        }
+        let attack = self.input_state.attack_down();
+        let menu = &mut self.weapon_menu;
+        let step = self.session.with_hud(|hud| menu.think(hud, attack));
+        if let Some(step) = step.flatten() {
+            self.input_state.release_attack();
+            self.apply_weapon_menu_step(Some(step));
         }
         let fps_max = finite_or(self.cvars.get_f32("fps_max"), 100.0);
         let fps_override = self.cvars.get_bool("fps_override");
@@ -2625,6 +2624,7 @@ impl Cs16App {
                 },
             };
             let mut cmd = build_usercmd(&held, angles, params, &speeds);
+            cmd.weaponselect = std::mem::take(&mut self.pending_weaponselect);
             // Taken by the first command, zero for the rest.
             let mouse = std::mem::take(&mut self.mouse_move);
             cmd.forwardmove += mouse.x;
@@ -2653,72 +2653,6 @@ impl Cs16App {
         }
         if actions.is_empty() {
             return false;
-        }
-        // `+attack2` (any key bound to it, `mouse2` by default) dismisses an open weapon selector
-        // instead of firing the secondary attack (`CHudAmmo::UserCmd_Close`).
-        if pressed
-            && self.weapon_buckets.active_slot.is_some()
-            && actions.iter().any(|a| {
-                matches!(
-                    a,
-                    EngineAction::ActionInput { name, pressed: true } if name == "attack2"
-                )
-            })
-            && let Some(snd) = self.weapon_buckets.cancel()
-        {
-            self.audio
-                .play_by_name(self.vfs.as_ref(), snd.vfs_path(), 1.0);
-            let filtered: Vec<EngineAction> = actions
-                .into_iter()
-                .filter(|a| {
-                    !matches!(
-                        a,
-                        EngineAction::ActionInput { name, pressed: true } if name == "attack2"
-                    )
-                })
-                .collect();
-            if !filtered.is_empty() {
-                let _ = self.process_actions(filtered, event_loop);
-            }
-            return true;
-        }
-        // Any key bound to `+attack` (`mouse1`, `Enter`, ...) confirms the highlighted weapon
-        // (`CHudAmmo::UserCmd_Attack`).
-        if pressed
-            && self.weapon_buckets.active_slot.is_some()
-            && actions.iter().any(|a| {
-                matches!(
-                    a,
-                    EngineAction::ActionInput { name, pressed: true } if name == "attack"
-                )
-            })
-        {
-            let buckets = &mut self.weapon_buckets;
-            if let Some(w_name) = self
-                .session
-                .with_hud(|h| buckets.confirm_selection(h))
-                .flatten()
-            {
-                self.audio.play_by_name(
-                    self.vfs.as_ref(),
-                    WeaponBucketSound::Select.vfs_path(),
-                    1.0,
-                );
-                self.session.send_stringcmd(&w_name);
-                let filtered: Vec<EngineAction> = actions
-                    .into_iter()
-                    .filter(|a| {
-                        !matches!(
-                            a,
-                            EngineAction::ActionInput { name, pressed: true } if name == "attack"
-                        )
-                    })
-                    .collect();
-                if !filtered.is_empty() {
-                    let _ = self.process_actions(filtered, event_loop);
-                }
-                return true;
-            }
         }
         let _ = self.process_actions(actions, event_loop);
         true
@@ -3343,14 +3277,12 @@ impl Cs16App {
                             "buy" => {
                                 self.cvars.set("_vgui_menus", "1");
                                 self.feeds.center = None;
-                                self.feeds.notify.clear();
                                 self.buy_team_class_ui.open_kind(VguiMenuKind::Buy, true);
                             }
                             "buy:rifles" => {
                                 self.cvars.set("_vgui_menus", "1");
                                 self.cvars.set("hud_saytext_time", "0");
                                 self.feeds.center = None;
-                                self.feeds.notify.clear();
                                 self.session.with_hud_mut(|h| h.hud_texts.clear());
                                 self.buy_team_class_ui
                                     .open_kind_fresh(VguiMenuKind::BuyRifles, true);
@@ -3360,7 +3292,6 @@ impl Cs16App {
                             "scoreboard" => {
                                 self.cvars.set("hud_saytext_time", "0");
                                 self.feeds.center = None;
-                                self.feeds.notify.clear();
                                 self.session.with_hud_mut(|h| h.hud_texts.clear());
                                 self.scoreboard_toggled = true;
                             }
@@ -3925,7 +3856,6 @@ impl Cs16App {
             self.session
                 .with_hud(|h| self.hud_anim.step_with_pose(dt, h, hud_now, eye, yaw_deg));
         }
-        self.weapon_buckets.step(dt);
 
         if has_view {
             self.view_stats = self.frame_view.stats;
@@ -4035,7 +3965,6 @@ impl Cs16App {
         let chat_times: Vec<f64> = self.feeds.chat.iter().map(|(_, t)| *t).collect();
         let chat: Vec<String> = chat_entries.iter().map(|c| c.text.clone()).collect();
         let pickups = self.feeds.pickups.clone();
-        let notify: Vec<String> = self.feeds.notify.iter().map(|(c, _)| c.clone()).collect();
         let center = self.feeds.center.as_ref().map(|(c, _)| c.clone());
         let styled_menu_now = self
             .session
@@ -4084,7 +4013,6 @@ impl Cs16App {
                     .unwrap_or(false);
                 if kind.is_buy() && !self.buy_team_class_ui.is_open() {
                     self.feeds.center = None;
-                    self.feeds.notify.retain(|(s, _)| !s.contains("BUY key"));
                 }
                 self.buy_team_class_ui.open_kind(kind, local_ct);
             }
@@ -4288,7 +4216,7 @@ impl Cs16App {
                 titles: Some(&self.titles),
                 loc: self.loc.as_ref(),
                 overview: self.overview_tex.as_ref(),
-                buckets: Some(&self.weapon_buckets),
+                buckets: Some(&self.weapon_menu),
                 anim: Some(&self.hud_anim),
                 chat_entries: Some(&chat_entries),
                 death_times: Some(&death_times),
@@ -4310,7 +4238,6 @@ impl Cs16App {
                     owned: &owned,
                     feed: &deaths,
                     chat: &chat,
-                    notify: &notify,
                     center: center.as_deref(),
                     weapon_switch_timer: 0.0,
                     alive,

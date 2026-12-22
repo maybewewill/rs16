@@ -207,7 +207,6 @@ fn gap_180_target_id_team_colors_health_label_and_multiline_centerid() {
         owned: &owned,
         feed: &[],
         chat: &[],
-        notify: &[],
         center: None,
         weapon_switch_timer: 0.0,
         alive: true,
@@ -318,7 +317,7 @@ fn gap_183_saytext_leading_x02_preserves_x01_x03_x04_green_tags() {
 }
 
 #[test]
-fn gap_184_hud_chat_notify_killfeed_stride_no_overlap_at_1080p_1440p() {
+fn gap_184_hud_chat_killfeed_stride_no_overlap_at_1080p_1440p() {
     let vfs = open_retail_vfs();
     let mut runtime = VguiRuntime::new();
     if let Some(ref v) = vfs {
@@ -376,11 +375,6 @@ fn gap_184_hud_chat_notify_killfeed_stride_no_overlap_at_1080p_1440p() {
             weapon: "awp".to_string(),
         },
     ];
-    let notify = vec![
-        "NotifyLineOne".to_string(),
-        "NotifyLineTwo".to_string(),
-        "NotifyLineThree".to_string(),
-    ];
     let chat_entries = vec![
         HudChatEntry {
             text: "ChatLineOne".to_string(),
@@ -415,7 +409,6 @@ fn gap_184_hud_chat_notify_killfeed_stride_no_overlap_at_1080p_1440p() {
             owned: &owned,
             feed: &feed,
             chat: &[],
-            notify: &notify,
             center: None,
             weapon_switch_timer: 0.0,
             alive: true,
@@ -439,7 +432,6 @@ fn gap_184_hud_chat_notify_killfeed_stride_no_overlap_at_1080p_1440p() {
 
         // Group text/mesh rects by vertical bands for:
         // - Killfeed (top-right: x > w * 0.5, y < h * 0.35)
-        // - Notify (top-left: x < w * 0.4, 100 <= y < h * 0.45)
         // - Chat (bottom-left: x < w * 0.4, y > h * 0.55)
         let cluster_rows = |rects: Vec<Rect>| -> Vec<(f32, f32)> {
             let mut sorted = rects;
@@ -476,26 +468,6 @@ fn gap_184_hud_chat_notify_killfeed_stride_no_overlap_at_1080p_1440p() {
             assert!(
                 pair[1].0 >= pair[0].1 - 0.5,
                 "GAP-184 ({w}x{h}): killfeed rows overlap: {:?} vs {:?}",
-                pair[0],
-                pair[1]
-            );
-        }
-
-        let notify_rows = cluster_rows(
-            shapes
-                .iter()
-                .filter(|(r, _, _)| r.min.x < w * 0.4 && r.min.y >= 100.0 && r.max.y < h * 0.45)
-                .map(|(r, _, _)| *r)
-                .collect(),
-        );
-        assert!(
-            notify_rows.len() >= 3,
-            "GAP-184 ({w}x{h}): expected 3 notify rows, got {notify_rows:?}"
-        );
-        for pair in notify_rows.windows(2) {
-            assert!(
-                pair[1].0 >= pair[0].1 - 0.5,
-                "GAP-184 ({w}x{h}): notify rows overlap: {:?} vs {:?}",
                 pair[0],
                 pair[1]
             );

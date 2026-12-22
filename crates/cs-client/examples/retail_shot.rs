@@ -8,6 +8,7 @@
 //!             [--gamma 2.5] [--brightness 1] [--size 1280x800] [--fov 90]
 //!             [--lang NAME] [--hud] [--scene spawn|usp|awp|zoom1|zoom2|duck|knife|he]
 //!             [--dialog menu|scores|scores3|buy|pistols|shotguns|equip|team|class|motd|spec]
+//!             [--decal NAME,PIXEL_X,PIXEL_Y[/NAME,...]]
 //!             [--feed ct:NAME/t:NAME/WEAPON[/hs],...]
 //! ```
 //! X Y Z is the eye. `--search` tries every spawn point of the map instead and keeps the best
@@ -18,8 +19,10 @@ use std::path::Path;
 use cs_assets::bsp::BspMap;
 use cs_assets::scheme::SkyboxTextures;
 use cs_client::camera::Camera;
+use cs_client::render::decal_renderer::DecalSpawn;
 use cs_client::render::mdl_renderer::StudioInstance;
 use cs_client::render::{RenderSettings, Renderer, SceneDynamicData};
+use cs_pm::collision::{Hull, WorldCollision};
 use cs_vfs::{Vfs, VfsConfig};
 use glam::Vec3;
 
@@ -276,7 +279,6 @@ fn spawn_hud(
         owned: &owned,
         feed: &feed,
         chat: &[],
-        notify: &[],
         center: spectating.then_some("#Spec_Mode1"),
         weapon_switch_timer: 0.0,
         alive: !spectating,
@@ -522,6 +524,8 @@ fn main() {
         fov_deg: opt("--fov", f32::from(scene_def.weapon.5)),
         ..RenderSettings::default()
     };
+    let collision = WorldCollision::from_bsp(&map);
+    let mut decals_placed = false;
     let mut shoot = |eye: Vec3, pitch: f32, yaw: f32| -> image::RgbImage {
         let cam = Camera {
             position: eye,
@@ -547,8 +551,36 @@ fn main() {
             flip_winding: mirrored,
             ..StudioInstance::default()
         });
-        let scene = SceneDynamicData {
+        // The point of the world behind each pixel.
+        let behind = (cam.proj_matrix(w as f32, h as f32, settings.fov_deg, settings.aspect_mode)
+            * cam.view_matrix())
+        .inverse();
+        let decals: Vec<DecalSpawn> = arg(&args, "--decal")
+            .filter(|_| !std::mem::replace(&mut decals_placed, true))
+            .into_iter()
+            .flat_map(|list| list.split('/'))
+            .map(|decal| {
+                let mut parts = decal.split(',');
+                let name = parts.next().expect("decal name");
+                let mut pixel = || -> f32 { parts.next().expect("pixel").parse().expect("pixel") };
+                let x = pixel() / w as f32 * 2.0 - 1.0;
+                let y = 1.0 - pixel() / h as f32 * 2.0;
+                let to = eye + (behind.project_point3(Vec3::new(x, y, 0.5)) - eye) * 1000.0;
+                let to = eye + (to - eye).clamp_length_max(4096.0);
+                DecalSpawn {
+                    origin: collision.trace_world(eye, to, Hull::Point).end_pos,
+                    decal_name: name.into(),
+                    half_size: 8.0,
+                    permanent: false,
+                    player_spray: None,
+                    entity_index: 0,
+                    model_index: 0,
+                }
+            })
+            .collect();
+        let mut scene = SceneDynamicData {
             vfs: Some(&vfs),
+            decals: &decals,
             viewmodel,
             ..SceneDynamicData::default()
         };
@@ -557,6 +589,7 @@ fn main() {
             renderer
                 .render_frame(&cam, &settings, &scene, Default::default(), &[], 1.0, None)
                 .expect("frame");
+            scene.decals = &[];
         }
         let (textures, jobs) = if hud {
             spawn_hud(&vfs, w, h, eye, yaw, &scene_def, arg(&args, "--dialog"))

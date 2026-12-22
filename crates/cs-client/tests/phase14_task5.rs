@@ -9,12 +9,12 @@ use std::sync::Arc;
 
 use cs_assets::bsp::{BspMap, BspModel, Face, Leaf, LightmapAtlas, Node, Plane, TexInfo};
 use cs_assets::wad::DecodedTexture;
+use cs_client::render::decal_place::DecalPlacement;
 use cs_client::render::decal_renderer::{
-    DecalSpawn, build_brush_entity_lookup, project_decal_onto_faces,
-    query_submodel_faces_in_sphere, transform_decal_vertices,
+    DecalGpuVertex, DecalSpawn, build_brush_entity_lookup, transform_decal_vertices,
 };
 use cs_client::render::scene::{
-    EF_NODRAW, ModelKind, ModelRegistry, RenderEntity, SOLID_BSP, brush_matrix,
+    EF_NODRAW, EntRenderMode, ModelKind, ModelRegistry, RenderEntity, SOLID_BSP,
     world_to_brush_local,
 };
 use cs_client::view::{ViewBuilder, ViewInputs, resolve_minmodel_path};
@@ -81,10 +81,19 @@ fn make_shadow_and_door_bsp() -> BspMap {
                 first_face: 0,
                 num_faces: 0,
             },
-            // Node 1 (*1): z >= 48 -> leaf -2 (empty), z < 48 -> leaf -1 (solid)
+            // Node 1 (*1): z >= 48 -> leaf -2 (empty), z < 48 -> node 2
             Node {
                 plane: 1,
-                children: [-2, -1],
+                children: [-2, 2],
+                mins: [-64, -64, 0],
+                maxs: [64, 64, 64],
+                first_face: 0,
+                num_faces: 0,
+            },
+            // Node 2 (*1): solid on both sides of x = 16, which holds face 0
+            Node {
+                plane: 2,
+                children: [-1, -1],
                 mins: [-64, -64, 0],
                 maxs: [64, 64, 64],
                 first_face: 0,
@@ -631,30 +640,55 @@ fn brush_entity_decals_follow_door_rotation_and_evict_when_breakable_breaks() {
     let local_origin = world_to_brush_local(spawn.origin, tf_closed.origin, tf_closed.angles);
     assert!((local_origin - Vec3::new(16.0, 0.0, 32.0)).length() < 1e-4);
 
-    let faces = query_submodel_faces_in_sphere(&bsp, tf_closed.submodel, local_origin, 6.0);
-    assert_eq!(faces.len(), 1, "clipped against *1 local face");
-    let local_verts = project_decal_onto_faces(&faces, local_origin, 4.0, 0.35, [1.0; 4]);
-    assert_eq!(local_verts.len(), 6);
-    for v in &local_verts {
-        assert!((v.position[0] - 16.35).abs() < 1e-4);
-    }
+    let head = bsp.models[tf_closed.submodel].head_nodes[0];
+    assert_eq!(bsp.decal_faces(head, local_origin, 4.0), [0]);
+    let face = bsp.face_shape(0).unwrap();
+    let decal = DecalPlacement::on_face(&face, local_origin, [8, 8], false).unwrap();
+    let corners = decal.clip(&face);
+    assert_eq!(corners.len(), 4);
+    let local_verts: Vec<DecalGpuVertex> = corners
+        .iter()
+        .map(|&(position, uv, _)| DecalGpuVertex {
+            position: position.to_array(),
+            uv,
+            lm_uv: [0.5; 2],
+            color: [1.0; 4],
+        })
+        .collect();
+    // The decal lies in the face, not in front of it.
+    assert!(
+        local_verts
+            .iter()
+            .all(|v| (v.position[0] - 16.0).abs() < 1e-4)
+    );
 
-    // Rotate the door 90 degrees yaw: local +X (16.35) becomes world +Y (16.35) around pivot (100, 0, 0),
+    // Rotate the door 90 degrees yaw: local +X (16) becomes world +Y (16) around pivot (100, 0, 0),
     // while local y in [-4, 4] maps to world x = 100 - y in [96, 104].
     door.angles = Vec3::new(0.0, 90.0, 0.0);
-    let world_verts =
-        transform_decal_vertices(&local_verts, brush_matrix(door.origin, door.angles));
+    let turned = build_brush_entity_lookup(std::slice::from_ref(&door), &reg)[&10];
+    let mut world_verts = Vec::new();
+    transform_decal_vertices(&local_verts, &turned, &mut world_verts);
     for v in &world_verts {
         assert!(
             (95.9..=104.1).contains(&v.position[0]),
             "x={}",
             v.position[0]
         );
-        assert!((v.position[1] - 16.35).abs() < 1e-3, "y={}", v.position[1]);
+        assert!((v.position[1] - 16.0).abs() < 1e-3, "y={}", v.position[1]);
     }
     let avg_x: f32 =
         world_verts.iter().map(|v| v.position[0]).sum::<f32>() / world_verts.len() as f32;
     assert!((avg_x - 100.0).abs() < 1e-3, "avg_x={avg_x}");
+
+    // On a see-through door decals fade with it and take no light.
+    door.rendermode = EntRenderMode::TransTexture;
+    door.renderamt = 51;
+    let glass = build_brush_entity_lookup(std::slice::from_ref(&door), &reg)[&10];
+    world_verts.clear();
+    transform_decal_vertices(&local_verts, &glass, &mut world_verts);
+    assert!(glass.translucent);
+    assert!(world_verts.iter().all(|v| v.lm_uv[0] < 0.0));
+    assert!((world_verts[0].color[3] - 0.2).abs() < 1e-3);
 
     // Breakable shatters: SOLID_NOT (solid = 0) or EF_NODRAW -> evicted from lookup!
     let mut broken_solid = door.clone();

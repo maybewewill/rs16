@@ -1265,10 +1265,12 @@ impl HudState {
                     spawn_time: now,
                 });
             }
-            // `ResetHUD` starts a life over: what is drawn from the last one goes; the values
-            // the server sends again (health, money, ammo) stay until it does (assumption).
+            // `ResetHUD` starts a life over: what is drawn from the last one goes. The money is 0
+            // until the server sends it (client.dll 0x100456b0); health and ammo stay (assumption).
             CsUserMsg::ResetHud => {
                 self.hud_resets = self.hud_resets.saturating_add(1);
+                self.money = 0;
+                self.money_flash = false;
                 self.pickups.clear();
                 // `CHudNightVision::Reset` (client.dll 0x1005cf30): the overlay is switched off.
                 self.night_vision = false;
@@ -2066,6 +2068,7 @@ mod tests {
     fn reset_hud_clears_what_a_life_drew() {
         let mut h = HudState::default();
         h.handle(&um("Health", CsUserMsg::Health(100)), 0.0);
+        h.money = 800;
         h.handle(&um("BarTime", CsUserMsg::BarTime(3)), 0.0);
         h.handle(
             &um(
@@ -2080,7 +2083,7 @@ mod tests {
         h.handle(&SvcMessage::CenterPrint("hello".into()), 0.0);
         h.handle(&um("ResetHUD", CsUserMsg::ResetHud), 0.0);
         assert!(h.bar.is_none() && h.radar.is_empty() && h.center_print.is_none());
-        assert_eq!(h.health, 100);
+        assert_eq!((h.health, h.money), (100, 0));
         assert_eq!(h.hud_resets, 1);
     }
 

@@ -111,6 +111,17 @@ impl InputActionState {
         }
     }
 
+    /// `+attack` is held or was tapped since the last command.
+    pub fn attack_down(&self) -> bool {
+        self.active_actions.contains("attack") || self.impulse_actions.contains("attack")
+    }
+
+    /// `CL_ResetButtonBits`: the button counts as released until it is pressed again.
+    pub fn release_attack(&mut self) {
+        self.active_actions.remove("attack");
+        self.impulse_actions.remove("attack");
+    }
+
     pub fn consume_impulses(&mut self) {
         self.impulse_actions.clear();
     }
@@ -517,115 +528,6 @@ pub fn weapon_for_slot<'a>(
         None => in_slot.first(),
     };
     pick.map(|w| w.name.as_str())
-}
-
-/// Returns all owned weapons sorted in GoldSrc `WeaponInfo` bucket/position order
-/// `(slot, position, weapon_id)`.
-pub fn sorted_owned_weapons<'a>(
-    table: &'a BTreeMap<u8, WeaponInfo>,
-    owned: &HashSet<u8>,
-) -> Vec<&'a WeaponInfo> {
-    let mut list: Vec<&WeaponInfo> = table
-        .values()
-        .filter(|w| owned.contains(&w.weapon_id))
-        .collect();
-    list.sort_by_key(|w| (w.slot, w.position, w.weapon_id));
-    list
-}
-
-/// Selects the next (`forward = true`, `invnext`) or previous (`forward = false`, `invprev`)
-/// owned weapon relative to `current` in `(slot, position, weapon_id)` order, wrapping around.
-pub fn cycle_inventory_weapon<'a>(
-    table: &'a BTreeMap<u8, WeaponInfo>,
-    owned: &HashSet<u8>,
-    current: Option<u8>,
-    forward: bool,
-) -> Option<&'a WeaponInfo> {
-    let list = sorted_owned_weapons(table, owned);
-    if list.is_empty() {
-        return None;
-    }
-    let idx = current.and_then(|id| list.iter().position(|w| w.weapon_id == id));
-    let pick = match idx {
-        Some(i) => {
-            if forward {
-                (i + 1) % list.len()
-            } else {
-                (i + list.len() - 1) % list.len()
-            }
-        }
-        None => {
-            if forward {
-                0
-            } else {
-                list.len() - 1
-            }
-        }
-    };
-    Some(list[pick])
-}
-
-/// Advances `buckets` for `invnext` (`forward = true`) or `invprev` (`forward = false`)
-/// across owned weapons in `WeaponInfo` `(slot, position)` order, respecting `hud_fastswitch`.
-///
-/// With `fastswitch = true`, returns `Some(weapon_name)` immediately and closes the bucket
-/// selector. With `fastswitch = false`, opens/advances the bucket highlight to the target
-/// weapon's slot and returns `None` until `+attack` (`mouse1`) confirms it.
-pub fn step_inventory_cycle(
-    buckets: &mut crate::ui::hud_extras::WeaponBucketState,
-    hud: &cs_clientcore::hud::HudState,
-    owned: &HashSet<u8>,
-    forward: bool,
-    fastswitch: bool,
-) -> Option<String> {
-    let mode = if fastswitch { 2 } else { 0 };
-    step_inventory_cycle_mode(buckets, hud, owned, forward, mode).0
-}
-
-/// Advances `buckets` for `invnext` (`forward = true`) or `invprev` (`forward = false`)
-/// across owned weapons in `WeaponInfo` `(slot, position)` order, respecting `hud_fastswitch`:
-/// - `hud_fastswitch 0` or `1`: opens/advances the top weapon bucket selector (`gpActiveSel`)
-///   requiring `MOUSE1` confirm, returning `HudOn`/`MoveSelect` sound cue.
-/// - `hud_fastswitch >= 2`: equips immediately without opening the bucket bar (`Select` cue).
-pub fn step_inventory_cycle_mode(
-    buckets: &mut crate::ui::hud_extras::WeaponBucketState,
-    hud: &cs_clientcore::hud::HudState,
-    owned: &HashSet<u8>,
-    forward: bool,
-    fastswitch_mode: i32,
-) -> (
-    Option<String>,
-    Option<crate::ui::hud_extras::WeaponBucketSound>,
-) {
-    use crate::ui::hud_extras::WeaponBucketSound;
-    let immediate = fastswitch_mode >= 2;
-    let was_open = buckets.active_slot.is_some();
-    let reference = if !immediate && was_open {
-        buckets
-            .highlighted_weapon_id
-            .or_else(|| hud.current_weapon.map(|c| c.weapon_id))
-    } else {
-        hud.current_weapon.map(|c| c.weapon_id)
-    };
-    let Some(next_w) = cycle_inventory_weapon(&hud.weapons, owned, reference, forward) else {
-        return (None, Some(WeaponBucketSound::DenySelect));
-    };
-    if immediate {
-        buckets.active_slot = None;
-        buckets.highlighted_weapon_id = Some(next_w.weapon_id);
-        buckets.timer_sec = 0.0;
-        (Some(next_w.name.clone()), Some(WeaponBucketSound::Select))
-    } else {
-        buckets.active_slot = Some(next_w.slot + 1);
-        buckets.highlighted_weapon_id = Some(next_w.weapon_id);
-        buckets.timer_sec = 2.5;
-        let snd = if was_open {
-            WeaponBucketSound::MoveSelect
-        } else {
-            WeaponBucketSound::HudOn
-        };
-        (None, Some(snd))
-    }
 }
 
 /// Maps a W3C DOM `KeyboardEvent.code` physical key identifier (layout-independent across
@@ -1139,7 +1041,7 @@ mod tests {
     }
 
     #[test]
-    fn default_wheel_binds_and_invnext_invprev_cycle_respecting_fastswitch() {
+    fn the_wheel_is_bound_to_invprev_and_invnext() {
         let mut reg = cs_cvar::CVarRegistry::new_with_defaults();
         assert_eq!(
             reg.handle_key_bind("mwheelup", true),
@@ -1149,63 +1051,6 @@ mod tests {
             reg.handle_key_bind("mwheeldown", true),
             vec![cs_cvar::EngineAction::InvNext]
         );
-
-        let mut hud = cs_clientcore::hud::HudState::default();
-        hud.weapons.insert(28, info("weapon_ak47", 0, 1, 28));
-        hud.weapons.insert(16, info("weapon_usp", 1, 4, 16));
-        hud.weapons.insert(29, info("weapon_knife", 2, 1, 29));
-        hud.weapons.insert(4, info("weapon_hegrenade", 3, 1, 4));
-        hud.current_weapon = Some(cs_clientcore::hud::CurrentWeapon {
-            is_active: true,
-            weapon_id: 16,
-            clip: 12,
-        });
-        let owned: HashSet<u8> = [28, 16, 29, 4].into_iter().collect();
-
-        // hud_fastswitch 1: immediate weapon select across slots and wrap-around.
-        let mut buckets = crate::ui::hud_extras::WeaponBucketState::default();
-        assert_eq!(
-            step_inventory_cycle(&mut buckets, &hud, &owned, true, true).as_deref(),
-            Some("weapon_knife")
-        );
-        assert_eq!(buckets.active_slot, None);
-        assert_eq!(
-            step_inventory_cycle(&mut buckets, &hud, &owned, false, true).as_deref(),
-            Some("weapon_ak47")
-        );
-        hud.current_weapon = Some(cs_clientcore::hud::CurrentWeapon {
-            is_active: true,
-            weapon_id: 4,
-            clip: -1,
-        });
-        assert_eq!(
-            step_inventory_cycle(&mut buckets, &hud, &owned, true, true).as_deref(),
-            Some("weapon_ak47")
-        );
-
-        // hud_fastswitch 0: opens/steps bucket highlight without immediate switch until confirm.
-        hud.current_weapon = Some(cs_clientcore::hud::CurrentWeapon {
-            is_active: true,
-            weapon_id: 16,
-            clip: 12,
-        });
-        assert_eq!(
-            step_inventory_cycle(&mut buckets, &hud, &owned, true, false),
-            None
-        );
-        assert_eq!(buckets.active_slot, Some(3));
-        assert_eq!(buckets.highlighted_weapon_id, Some(29));
-        assert_eq!(
-            step_inventory_cycle(&mut buckets, &hud, &owned, true, false),
-            None
-        );
-        assert_eq!(buckets.active_slot, Some(4));
-        assert_eq!(buckets.highlighted_weapon_id, Some(4));
-        assert_eq!(
-            buckets.confirm_selection(&hud).as_deref(),
-            Some("weapon_hegrenade")
-        );
-        assert_eq!(buckets.active_slot, None);
     }
 
     #[test]

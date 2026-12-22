@@ -563,7 +563,13 @@ impl FxRenderer {
                             &lower,
                             f.width.max(1),
                             f.height.max(1),
-                            &sprite_texels(spr.tex_format, &f.rgba, &self.gamma),
+                            &sprite_texels(
+                                spr.tex_format,
+                                &f.rgba,
+                                f.width.max(1),
+                                f.height.max(1),
+                                &self.gamma,
+                            ),
                         );
                         device.create_bind_group(&wgpu::BindGroupDescriptor {
                             label: Some(&lower),

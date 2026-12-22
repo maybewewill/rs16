@@ -4,9 +4,7 @@
 
 use std::sync::Arc;
 
-use cs_assets::bsp::{
-    BspMap, DecalFacePoly, FaceLightmapInfo, LightmapAtlas, SURF_FLAG_SCROLL, TextureAnimTable,
-};
+use cs_assets::bsp::{BspMap, FaceLightmapInfo, LightmapAtlas, SURF_FLAG_SCROLL, TextureAnimTable};
 use cs_assets::mdl::{
     BoneEvalParams, MdlBodyPart, MdlBone, MdlMesh, MdlSeqEvent, MdlSequence, MdlSubModel,
     MdlTexture, STUDIO_NF_ADDITIVE, STUDIO_NF_CHROME, STUDIO_NF_FLATSHADE, STUDIO_NF_MASKED,
@@ -16,7 +14,8 @@ use cs_assets::spr::SpriteType;
 use cs_assets::wad::WadArchive;
 use cs_client::camera::Camera;
 use cs_client::render::bsp_renderer::{BspDrawParams, BspRenderer};
-use cs_client::render::decal_renderer::{DecalRenderer, project_decal_onto_faces};
+use cs_client::render::decal_place::DecalPlacement;
+use cs_client::render::decal_renderer::DecalRenderer;
 use cs_client::render::fx_renderer::FxRenderer;
 use cs_client::render::gamma::{GammaParams, apply_goldsrc_gamma_rgb};
 use cs_client::render::lighting::{
@@ -376,6 +375,7 @@ fn rendermodes_blend_and_alpha_sorting() {
     add_far.renderamt = 200;
 
     let frame = SceneFrame {
+        quads: Vec::new(),
         time: 0.0,
         view,
         entities: vec![solid_ent, trans_near, color_ent, add_far],
@@ -440,6 +440,7 @@ fn renderfx_all_modes_and_fade_tracker() {
     }
 
     let frame0 = SceneFrame {
+        quads: Vec::new(),
         time: 0.25,
         view,
         entities: all_entities,
@@ -482,6 +483,7 @@ fn renderfx_all_modes_and_fade_tracker() {
     }
 
     let frame1 = SceneFrame {
+        quads: Vec::new(),
         time: 1.25,
         view,
         entities: vec![fade_ent, solid_ent],
@@ -516,6 +518,7 @@ fn sprites_all_orientations_and_glow_occlusion() {
     spr_glow.renderamt = 255;
 
     let frame = SceneFrame {
+        quads: Vec::new(),
         time: 0.0,
         view,
         entities: vec![spr_glow],
@@ -615,21 +618,6 @@ fn mdl_floor_point_lighting_if_installed() {
 
 #[test]
 fn decals_wad_clipping_and_custom_sprays() {
-    let face = DecalFacePoly {
-        face_index: 0,
-        model_index: 0,
-        normal: Vec3::Z,
-        plane_dist: 0.0,
-        verts: vec![
-            Vec3::new(-64.0, -64.0, 0.0),
-            Vec3::new(64.0, -64.0, 0.0),
-            Vec3::new(64.0, 64.0, 0.0),
-            Vec3::new(-64.0, 64.0, 0.0),
-        ],
-    };
-    let clipped = project_decal_onto_faces(&[face], Vec3::ZERO, 16.0, 0.35, [1.0; 4]);
-    assert_eq!(clipped.len(), 6);
-
     if let Some((vfs, map)) = open_retail_vfs() {
         if let Ok(wad_bytes) = vfs.read_bytes("decals.wad")
             && let Ok(wad) = WadArchive::parse(wad_bytes)
@@ -643,17 +631,17 @@ fn decals_wad_clipping_and_custom_sprays() {
         }
 
         let spawn_pos = map_spawn_origin(&map);
-        let floor_faces = map.query_faces_in_sphere(spawn_pos - Vec3::new(0.0, 0.0, 36.0), 48.0);
-        if !floor_faces.is_empty() {
-            let dec = project_decal_onto_faces(
-                &floor_faces,
-                spawn_pos - Vec3::new(0.0, 0.0, 36.0),
-                16.0,
-                0.35,
-                [1.0; 4],
-            );
-            assert!(!dec.is_empty());
-        }
+        let head = map.models[0].head_nodes[0];
+        let floor = (0..100)
+            .map(|down| spawn_pos - Vec3::new(0.0, 0.0, down as f32))
+            .find(|&p| !map.decal_faces(head, p, 1.0).is_empty())
+            .expect("a floor under the spawn");
+        let placed = map.decal_faces(head, floor, 16.0).into_iter().any(|index| {
+            let face = map.face_shape(index).expect("face");
+            DecalPlacement::on_face(&face, floor, [32, 32], false)
+                .is_some_and(|decal| decal.clip(&face).len() >= 3)
+        });
+        assert!(placed);
     }
 }
 

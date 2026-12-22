@@ -48,7 +48,6 @@ fn hud_shape_count(vfs: &Vfs, pickups: &[Option<PickupHistoryEntry>]) -> usize {
             owned: &owned,
             feed: &[],
             chat: &[],
-            notify: &[],
             center: None,
             weapon_switch_timer: 0.0,
             alive: true,

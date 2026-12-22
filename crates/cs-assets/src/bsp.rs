@@ -1,7 +1,6 @@
 //! GoldSrc BSP v30 parser, WAD texture resolver, PVS decompressor, and lightmap atlas builder.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::HashMap;
 
 use cs_vfs::Vfs;
 use glam::Vec3;
@@ -720,341 +719,16 @@ pub struct WorldFaceSpan {
     pub index_count: u32,
 }
 
-/// Triangulated / polygonal BSP face geometry returned by [`BspMap::query_faces_in_sphere`].
+/// The outline of a face with its texture coordinates, in texels.
 #[derive(Debug, Clone)]
-pub struct DecalFacePoly {
-    pub face_index: usize,
-    pub model_index: usize,
+pub struct FaceShape {
+    pub verts: Vec<(Vec3, [f32; 2])>,
+    /// Out of the visible side.
     pub normal: Vec3,
-    pub plane_dist: f32,
-    pub verts: Vec<Vec3>,
-}
-
-/// Precomputed decal-eligible BSP face polygon with cached 3D AABB and plane/texinfo metadata.
-#[derive(Debug, Clone)]
-pub struct CachedDecalFace {
-    pub face_index: usize,
-    pub model_index: usize,
-    pub normal: Vec3,
-    pub plane_dist: f32,
-    pub fmin: Vec3,
-    pub fmax: Vec3,
-    pub tex_info: u16,
-    pub verts: Vec<Vec3>,
-}
-
-const DECAL_GRID_CELL_SIZE: f32 = 256.0;
-const DECAL_GRID_INV_CELL: f32 = 1.0 / DECAL_GRID_CELL_SIZE;
-const DECAL_GRID_MAX_CELLS_PER_AXIS: i32 = 32;
-const DECAL_CACHE_MAX_MAPS: usize = 8;
-
-/// Uniform 3D spatial hash grid over precomputed [`CachedDecalFace`] polygons for `< 0.02 ms`
-/// zero-entity-parse sphere queries.
-#[derive(Debug, Clone)]
-pub struct DecalSpatialIndex {
-    pub world_decal_faces: Vec<CachedDecalFace>,
-    cells: HashMap<(i32, i32, i32), (u32, u32)>,
-    cell_indices: Vec<u32>,
-    overflow_faces: Vec<u32>,
-}
-
-impl DecalSpatialIndex {
-    pub fn build(map: &BspMap) -> Self {
-        let draw_models = collect_brush_draw_models(&map.entities, &map.models);
-        let mut world_decal_faces = Vec::with_capacity(map.faces.len());
-        let mut buckets: HashMap<(i32, i32, i32), Vec<u32>> = HashMap::new();
-        let mut overflow_faces = Vec::new();
-
-        for brush in &draw_models {
-            // A renderamt-0 brush entity (kept as geometry so env_render can reveal it) must not
-            // collect decals while it is invisible.
-            if matches!(
-                brush.render_mode,
-                RenderMode::Transparent | RenderMode::Additive
-            ) && brush.alpha <= 0.002
-            {
-                continue;
-            }
-            let model = &map.models[brush.model_index];
-            let offset = brush.origin + model.origin;
-            let first = (model.first_face.max(0) as usize).min(map.faces.len());
-            let count = model.num_faces.max(0) as usize;
-            let end = first.saturating_add(count).min(map.faces.len());
-            for face_index in first..end {
-                let face = &map.faces[face_index];
-                let Some(texinfo) = map.texinfos.get(face.texinfo as usize) else {
-                    continue;
-                };
-                if let Some(tex) = usize::try_from(texinfo.miptex)
-                    .ok()
-                    .and_then(|i| map.textures.get(i))
-                    && (is_sky_texture(&tex.name)
-                        || is_tool_texture(&tex.name)
-                        || is_water_texture(&tex.name))
-                {
-                    continue;
-                }
-                let Some(plane) = map.planes.get(face.plane as usize) else {
-                    continue;
-                };
-                let normal = if face.plane_side != 0 {
-                    -plane.normal
-                } else {
-                    plane.normal
-                };
-                let dist_signed = if face.plane_side != 0 {
-                    -plane.dist
-                } else {
-                    plane.dist
-                } + normal.dot(offset);
-                let num_edges = face.num_edges as usize;
-                if num_edges < 3 || face.first_edge < 0 {
-                    continue;
-                }
-                let fe = face.first_edge as usize;
-                if fe.saturating_add(num_edges) > map.surf_edges.len() {
-                    continue;
-                }
-                let mut verts = Vec::with_capacity(num_edges);
-                let mut valid = true;
-                for &se in &map.surf_edges[fe..fe + num_edges] {
-                    let v_idx = if se >= 0 {
-                        map.edges.get(se as usize).map(|e| e[0] as usize)
-                    } else {
-                        // BSP-5: `unsigned_abs` handles `i32::MIN` without signed negation overflow.
-                        map.edges
-                            .get(se.unsigned_abs() as usize)
-                            .map(|e| e[1] as usize)
-                    };
-                    if let Some(pos) = v_idx.and_then(|idx| map.vertices_raw.get(idx).copied()) {
-                        let p = pos + offset;
-                        if !p.is_finite() {
-                            valid = false;
-                            break;
-                        }
-                        verts.push(p);
-                    } else {
-                        valid = false;
-                        break;
-                    }
-                }
-                if !valid || verts.len() < 3 {
-                    continue;
-                }
-                let mut fmin = Vec3::splat(f32::INFINITY);
-                let mut fmax = Vec3::splat(f32::NEG_INFINITY);
-                for &v in &verts {
-                    fmin = fmin.min(v);
-                    fmax = fmax.max(v);
-                }
-                let idx = world_decal_faces.len() as u32;
-                world_decal_faces.push(CachedDecalFace {
-                    face_index,
-                    model_index: brush.model_index,
-                    normal,
-                    plane_dist: dist_signed,
-                    fmin,
-                    fmax,
-                    tex_info: face.texinfo,
-                    verts,
-                });
-
-                // BSP-3: compute grid span in i64 after finite/range checks so huge coordinates
-                // cannot saturate to i32::MIN/MAX and wrap `cmax - cmin` to -1 in release builds.
-                let to_cell = |v: f32| (f64::from(v) * f64::from(DECAL_GRID_INV_CELL)).floor();
-                let (x0, y0, z0) = (to_cell(fmin.x), to_cell(fmin.y), to_cell(fmin.z));
-                let (x1, y1, z1) = (to_cell(fmax.x), to_cell(fmax.y), to_cell(fmax.z));
-                let in_i32 = [x0, y0, z0, x1, y1, z1]
-                    .into_iter()
-                    .all(|v| v.is_finite() && v >= f64::from(i32::MIN) && v <= f64::from(i32::MAX));
-                let max_span = i64::from(DECAL_GRID_MAX_CELLS_PER_AXIS);
-                if !in_i32
-                    || (x1 as i64 - x0 as i64) > max_span
-                    || (y1 as i64 - y0 as i64) > max_span
-                    || (z1 as i64 - z0 as i64) > max_span
-                {
-                    overflow_faces.push(idx);
-                } else {
-                    let cmin = (x0 as i32, y0 as i32, z0 as i32);
-                    let cmax = (x1 as i32, y1 as i32, z1 as i32);
-                    for cx in cmin.0..=cmax.0 {
-                        for cy in cmin.1..=cmax.1 {
-                            for cz in cmin.2..=cmax.2 {
-                                buckets.entry((cx, cy, cz)).or_default().push(idx);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let total_entries: usize = buckets.values().map(Vec::len).sum();
-        let mut cell_indices = Vec::with_capacity(total_entries);
-        let mut cells = HashMap::with_capacity(buckets.len());
-        for (key, list) in buckets {
-            let start = cell_indices.len() as u32;
-            let len = list.len() as u32;
-            cell_indices.extend_from_slice(&list);
-            cells.insert(key, (start, len));
-        }
-
-        Self {
-            world_decal_faces,
-            cells,
-            cell_indices,
-            overflow_faces,
-        }
-    }
-
-    /// Visit every cached decal face intersecting the sphere `(center, radius)` with zero
-    /// entity-lump parsing and zero per-face polygon heap allocation.
-    pub fn visit_faces_in_sphere(
-        &self,
-        center: Vec3,
-        radius: f32,
-        world_only: bool,
-        mut visit: impl FnMut(&CachedDecalFace),
-    ) {
-        let r = radius.max(0.0);
-        let cmin = (
-            ((center.x - r) * DECAL_GRID_INV_CELL).floor() as i32,
-            ((center.y - r) * DECAL_GRID_INV_CELL).floor() as i32,
-            ((center.z - r) * DECAL_GRID_INV_CELL).floor() as i32,
-        );
-        let cmax = (
-            ((center.x + r) * DECAL_GRID_INV_CELL).floor() as i32,
-            ((center.y + r) * DECAL_GRID_INV_CELL).floor() as i32,
-            ((center.z + r) * DECAL_GRID_INV_CELL).floor() as i32,
-        );
-        let single_cell = cmin == cmax;
-
-        let mut seen_inline = [0u32; 64];
-        let mut seen_inline_len = 0usize;
-        let mut seen_overflow: Option<HashSet<u32>> = None;
-
-        let mut test_face = |face_idx: u32, dedup: bool| {
-            let f = &self.world_decal_faces[face_idx as usize];
-            if world_only && f.model_index != 0 {
-                return;
-            }
-            if (f.normal.dot(center) - f.plane_dist).abs() > r {
-                return;
-            }
-            if center.x < f.fmin.x - r
-                || center.x > f.fmax.x + r
-                || center.y < f.fmin.y - r
-                || center.y > f.fmax.y + r
-                || center.z < f.fmin.z - r
-                || center.z > f.fmax.z + r
-            {
-                return;
-            }
-            if dedup {
-                if let Some(ref mut set) = seen_overflow {
-                    if !set.insert(face_idx) {
-                        return;
-                    }
-                } else if seen_inline[..seen_inline_len].contains(&face_idx) {
-                    return;
-                } else if seen_inline_len < seen_inline.len() {
-                    seen_inline[seen_inline_len] = face_idx;
-                    seen_inline_len += 1;
-                } else {
-                    let mut set: HashSet<u32> = seen_inline.iter().copied().collect();
-                    set.insert(face_idx);
-                    seen_overflow = Some(set);
-                }
-            }
-            visit(f);
-        };
-
-        for cx in cmin.0..=cmax.0 {
-            for cy in cmin.1..=cmax.1 {
-                for cz in cmin.2..=cmax.2 {
-                    if let Some(&(start, len)) = self.cells.get(&(cx, cy, cz)) {
-                        let s = start as usize;
-                        let e = s + len as usize;
-                        for &fi in &self.cell_indices[s..e] {
-                            test_face(fi, !single_cell);
-                        }
-                    }
-                }
-            }
-        }
-        for &fi in &self.overflow_faces {
-            test_face(fi, false);
-        }
-    }
-
-    pub fn query_sphere(&self, center: Vec3, radius: f32) -> Vec<DecalFacePoly> {
-        let mut out = Vec::new();
-        self.visit_faces_in_sphere(center, radius, false, |f| {
-            out.push(DecalFacePoly {
-                face_index: f.face_index,
-                model_index: f.model_index,
-                normal: f.normal,
-                plane_dist: f.plane_dist,
-                verts: f.verts.clone(),
-            });
-        });
-        out
-    }
-}
-
-type DecalIndexCacheEntry = (u64, Arc<DecalSpatialIndex>);
-static DECAL_INDEX_CACHE: OnceLock<Mutex<Vec<DecalIndexCacheEntry>>> = OnceLock::new();
-
-fn bsp_decal_fingerprint(map: &BspMap) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mix = |h: &mut u64, v: u64| {
-        *h ^= v;
-        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    };
-    for &b in map.name.as_bytes() {
-        mix(&mut h, u64::from(b));
-    }
-    mix(&mut h, map.faces.len() as u64);
-    mix(&mut h, map.vertices_raw.len() as u64);
-    mix(&mut h, map.edges.len() as u64);
-    mix(&mut h, map.surf_edges.len() as u64);
-    mix(&mut h, map.models.len() as u64);
-    mix(&mut h, map.entities.len() as u64);
-    mix(&mut h, map.planes.len() as u64);
-    mix(&mut h, map.textures.len() as u64);
-
-    let vlen = map.vertices_raw.len();
-    if vlen > 0 {
-        let step = (vlen / 32).max(1);
-        let mut i = 0;
-        while i < vlen {
-            let v = map.vertices_raw[i];
-            mix(&mut h, u64::from(v.x.to_bits()));
-            mix(&mut h, u64::from(v.y.to_bits()));
-            mix(&mut h, u64::from(v.z.to_bits()));
-            i += step;
-        }
-        let last = map.vertices_raw[vlen - 1];
-        mix(&mut h, u64::from(last.x.to_bits()));
-        mix(&mut h, u64::from(last.y.to_bits()));
-        mix(&mut h, u64::from(last.z.to_bits()));
-    }
-    let flen = map.faces.len();
-    if flen > 0 {
-        let step = (flen / 16).max(1);
-        let mut i = 0;
-        while i < flen {
-            let f = map.faces[i];
-            mix(&mut h, u64::from(f.plane) | (u64::from(f.texinfo) << 16));
-            mix(&mut h, f.first_edge as u64);
-            i += step;
-        }
-    }
-    for m in map.models.iter().take(8) {
-        mix(&mut h, u64::from(m.mins.x.to_bits()));
-        mix(&mut h, u64::from(m.maxs.z.to_bits()));
-        mix(&mut h, m.first_face as u64);
-    }
-    h
+    pub texinfo: TexInfo,
+    /// The lowest texel, rounded down to a lightmap step, and the size from there.
+    pub texture_mins: [f32; 2],
+    pub extents: [f32; 2],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1252,7 +926,6 @@ impl BspMap {
         };
         // Precompute the decal spatial hash index once during BSP load/parse so combat bullet
         // decals never parse the entity lump or scan world faces linearly.
-        let _ = map.decal_spatial_index();
         Ok(map)
     }
 
@@ -2066,92 +1739,87 @@ impl BspMap {
         )
     }
 
-    /// Return (or lazily build and cache) the precomputed spatial hash index of decal-eligible
-    /// BSP faces for O(1) cell lookup during combat.
-    pub fn decal_spatial_index(&self) -> Arc<DecalSpatialIndex> {
-        let key = bsp_decal_fingerprint(self);
-        let cache = DECAL_INDEX_CACHE.get_or_init(|| Mutex::new(Vec::new()));
-        if let Ok(mut guard) = cache.lock()
-            && let Some(pos) = guard.iter().position(|(k, _)| *k == key)
-        {
-            let entry = guard.remove(pos);
-            let arc = Arc::clone(&entry.1);
-            guard.push(entry);
-            return arc;
-        }
-        let built = Arc::new(DecalSpatialIndex::build(self));
-        if let Ok(mut guard) = cache.lock() {
-            if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
-                guard.remove(pos);
-            } else if guard.len() >= DECAL_CACHE_MAX_MAPS {
-                guard.remove(0);
+    /// The faces a decal of half size `reach` at `center` can lie on, by walking the tree under
+    /// `head_node` (`R_DecalNode`, hw.dll 0x10248520): the faces of every plane that passes within
+    /// 4 units. Sky, water and scrolling faces take no decals.
+    pub fn decal_faces(&self, head_node: i32, center: Vec3, reach: f32) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut stack = vec![head_node];
+        // A broken tree may loop.
+        let mut left = self.nodes.len();
+        while let Some(index) = stack.pop() {
+            let Some(node) = usize::try_from(index).ok().and_then(|i| self.nodes.get(i)) else {
+                continue;
+            };
+            if left == 0 {
+                break;
             }
-            guard.push((key, Arc::clone(&built)));
+            left -= 1;
+            let Some(plane) = self.planes.get(node.plane as usize) else {
+                continue;
+            };
+            let dist = center.dot(plane.normal) - plane.dist;
+            let [front, back] = node.children.map(i32::from);
+            if dist > reach {
+                stack.push(front);
+                continue;
+            }
+            if dist < -reach {
+                stack.push(back);
+                continue;
+            }
+            if dist.abs() < 4.0 {
+                let first = usize::from(node.first_face);
+                let end = (first + usize::from(node.num_faces)).min(self.faces.len());
+                out.extend((first..end).filter(|&face| self.face_takes_decals(face)));
+            }
+            stack.extend([back, front]);
         }
-        built
+        out
     }
 
-    /// Return BSP face polygons intersecting a sphere around `center` (for decal projection/clipping)
-    /// using the precomputed [`DecalSpatialIndex`].
-    pub fn query_faces_in_sphere(&self, center: Vec3, radius: f32) -> Vec<DecalFacePoly> {
-        self.decal_spatial_index().query_sphere(center, radius)
+    fn face_takes_decals(&self, face_index: usize) -> bool {
+        let texinfo = self
+            .texinfos
+            .get(usize::from(self.faces[face_index].texinfo));
+        let Some(texinfo) = texinfo.filter(|t| t.flags & 1 == 0) else {
+            return false;
+        };
+        usize::try_from(texinfo.miptex)
+            .ok()
+            .and_then(|i| self.textures.get(i))
+            .is_none_or(|tex| {
+                !is_sky_texture(&tex.name)
+                    && !is_tool_texture(&tex.name)
+                    && !is_water_texture(&tex.name)
+                    && !tex.name.to_ascii_lowercase().starts_with("scroll")
+            })
     }
 
-    /// Sample the lightmap RGB color (`[0.0, 1.0]`) at `point` on a specific BSP `face_index`,
-    /// falling back to `None` when the face has no lightmap.
-    pub fn sample_face_lightmap_styled(
-        &self,
-        face_index: usize,
-        point: Vec3,
-        style_values: &[f32; 64],
-    ) -> Option<Vec3> {
+    pub fn face_shape(&self, face_index: usize) -> Option<FaceShape> {
         let face = self.faces.get(face_index)?;
-        if face.lightmap_offset < 0 || face.styles[0] == 255 {
-            return None;
-        }
-        let texinfo = self.texinfos.get(face.texinfo as usize)?;
-        if (texinfo.flags & 1) != 0 {
-            return None;
-        }
-        let (_poly, _st, ext_min_s, ext_min_t, lm_w, lm_h) = face_extents_and_st(
+        let texinfo = self.texinfos.get(usize::from(face.texinfo))?;
+        let plane = self.planes.get(usize::from(face.plane))?;
+        let (verts, st, min_s, min_t, width, height) = face_extents_and_st(
             face,
             texinfo,
             &self.vertices_raw,
             &self.edges,
             &self.surf_edges,
         )?;
-        let s = point.dot(texinfo.s_vec) + texinfo.s_shift;
-        let t = point.dot(texinfo.t_vec) + texinfo.t_shift;
-        let ds = s / 16.0 - ext_min_s;
-        let dt = t / 16.0 - ext_min_t;
-        let tx = (ds.round() as i32).clamp(0, lm_w as i32 - 1) as usize;
-        let ty = (dt.round() as i32).clamp(0, lm_h as i32 - 1) as usize;
-        let lm_off = face.lightmap_offset as usize;
-        let page_bytes = (lm_w as usize) * (lm_h as usize) * 3;
-        let texel = (ty * lm_w as usize + tx) * 3;
-        let mut accum = [0u32; 3];
-        let mut has_sample = false;
-        for (page, &style) in face.styles.iter().enumerate() {
-            if style == 255 {
-                break;
-            }
-            let src = lm_off + page * page_bytes + texel;
-            if src + 2 >= self.lighting.len() {
-                break;
-            }
-            let mul = style_values.get(usize::from(style)).copied().unwrap_or(1.0);
-            let scale = lightstyle_f32_to_scale(mul);
-            accum[0] += u32::from(self.lighting[src]) * scale;
-            accum[1] += u32::from(self.lighting[src + 1]) * scale;
-            accum[2] += u32::from(self.lighting[src + 2]) * scale;
-            has_sample = true;
-        }
-        has_sample.then(|| {
-            Vec3::new(
-                (accum[0] >> 8).min(255) as f32 / 255.0,
-                (accum[1] >> 8).min(255) as f32 / 255.0,
-                (accum[2] >> 8).min(255) as f32 / 255.0,
-            )
+        Some(FaceShape {
+            verts: verts
+                .into_iter()
+                .zip(st.into_iter().map(|(s, t)| [s, t]))
+                .collect(),
+            normal: if face.plane_side == 0 {
+                plane.normal
+            } else {
+                -plane.normal
+            },
+            texinfo: *texinfo,
+            texture_mins: [min_s * 16.0, min_t * 16.0],
+            extents: [(width - 1) as f32 * 16.0, (height - 1) as f32 * 16.0],
         })
     }
 }
@@ -3829,9 +3497,13 @@ mod tests {
             dirty.len()
         );
 
-        // Benchmark precomputed decal spatial grid query_faces_in_sphere (must be < 0.05 ms).
-        let probe = spawn - Vec3::new(0.0, 0.0, 28.0);
-        let warm = map.query_faces_in_sphere(probe, 32.0);
+        // The walk for a decal must take < 0.05 ms.
+        let hull = map.models[0].head_nodes[0];
+        let floor = (0..100)
+            .map(|down| spawn - Vec3::new(0.0, 0.0, down as f32))
+            .find(|&p| !map.decal_faces(hull, p, 1.0).is_empty())
+            .expect("a floor under the spawn");
+        let warm = map.decal_faces(hull, floor, 32.0);
         assert!(
             !warm.is_empty(),
             "expected floor/wall decal faces near spawn"
@@ -3842,14 +3514,14 @@ mod tests {
         let mut total_hits = 0usize;
         for i in 0..iters {
             let offset = Vec3::new(((i % 7) as f32 - 3.0) * 8.0, 0.0, 0.0);
-            total_hits += map.query_faces_in_sphere(probe + offset, 24.0).len();
+            total_hits += map.decal_faces(hull, floor + offset, 24.0).len();
         }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let avg_ms = elapsed_ms / f64::from(iters);
         assert!(total_hits > 0);
         assert!(
             avg_ms < 0.05,
-            "de_dust2 query_faces_in_sphere average {avg_ms:.4} ms exceeded 0.05 ms budget"
+            "de_dust2 decal_faces average {avg_ms:.4} ms exceeded 0.05 ms budget"
         );
     }
 
@@ -4092,32 +3764,35 @@ mod tests {
     }
 
     #[test]
-    fn gap_135_invisible_brush_entities_collect_no_decals_but_visible_ones_do() {
-        let map = brush_fixture(BRUSH_ENTS);
-        let index = DecalSpatialIndex::build(&map);
-        // Quad k spans x in [k*200, k*200+64] at z = 0; probe 2 units above its centre.
-        let probe = |k: f32| {
-            index
-                .query_sphere(Vec3::new(k * 200.0 + 32.0, 32.0, 2.0), 8.0)
-                .len()
+    fn decals_take_the_faces_of_the_model_that_was_hit() {
+        let mut map = brush_fixture(BRUSH_ENTS);
+        // One node per model; quad k spans x in [k*200, k*200+64] at z = 0.
+        for (k, model) in map.models.iter_mut().enumerate() {
+            model.head_nodes[0] = k as i32;
+            map.nodes.push(Node {
+                plane: 0,
+                children: [-1, -1],
+                mins: [0; 3],
+                maxs: [0; 3],
+                first_face: model.first_face as u16,
+                num_faces: model.num_faces as u16,
+            });
+        }
+        let faces = |model: i32, height: f32, reach: f32| {
+            map.decal_faces(model, Vec3::new(32.0, 32.0, height), reach)
         };
-        assert!(probe(0.0) > 0, "world wall takes decals");
-        // func_wall's `origin "100 0 0"` is part of where the decal faces stand.
-        assert!(
-            !index
-                .query_sphere(Vec3::new(532.0, 32.0, 2.0), 8.0)
-                .is_empty(),
-            "func_wall (model 1, quad 2 + origin) takes decals"
-        );
-        assert_eq!(
-            probe(3.0),
-            0,
-            "renderamt 0 func_wall (model 2, quad 3) is invisible"
-        );
-        assert!(
-            probe(4.0) > 0,
-            "additive func_illusionary (model 3, quad 4) is visible"
-        );
+        assert_eq!(faces(0, 2.0, 8.0), [0], "quad 1 is sky");
+        assert_eq!(faces(1, 2.0, 8.0), [2]);
+        assert_eq!(faces(1, -3.9, 8.0), [2]);
+        // Not from 4 units on, however large the decal is.
+        assert!(faces(1, 4.0, 48.0).is_empty());
+        assert!(faces(1, 9.0, 8.0).is_empty());
+
+        let shape = map.face_shape(2).expect("quad 2");
+        assert_eq!(shape.normal, Vec3::Z);
+        assert_eq!(shape.texture_mins, [400.0, 0.0]);
+        assert_eq!(shape.extents, [64.0, 64.0]);
+        assert_eq!(shape.verts[1], (Vec3::new(464.0, 0.0, 0.0), [464.0, 0.0]));
     }
 
     #[test]
@@ -4270,8 +3945,8 @@ mod tests {
         map.models[0].head_nodes[0] = i32::MIN;
         let _ = map.find_leaf(Vec3::ZERO);
 
-        // BSP-3 & BSP-5: extreme finite coordinates (+/-1e20) & i32::MIN surf_edge in DecalSpatialIndex
-        // and face_extents_and_st must neither panic nor hang.
+        // BSP-3 & BSP-5: extreme finite coordinates (+/-1e20) & i32::MIN surf_edge in
+        // face_shape and face_extents_and_st must neither panic nor hang.
         let mut big = brush_fixture(BRUSH_ENTS);
         big.vertices_raw[0] = Vec3::new(-1e20, -1e20, -1e20);
         big.vertices_raw[2] = Vec3::new(1e20, 1e20, 1e20);
@@ -4282,11 +3957,17 @@ mod tests {
             &big.edges,
             &big.surf_edges,
         );
-        let idx = DecalSpatialIndex::build(&big);
-        assert!(
-            !idx.overflow_faces.is_empty(),
-            "extreme-span face must fall back to overflow_faces instead of hanging"
-        );
+        let _ = big.face_shape(0);
+        // A tree that loops must not hang the decal walk.
+        big.nodes.push(Node {
+            plane: 0,
+            children: [0, 0],
+            mins: [0; 3],
+            maxs: [0; 3],
+            first_face: 60_000,
+            num_faces: 10,
+        });
+        assert!(big.decal_faces(0, Vec3::ZERO, 8.0).is_empty());
         big.surf_edges[0] = i32::MIN;
         assert!(
             face_extents_and_st(
@@ -4298,7 +3979,7 @@ mod tests {
             )
             .is_none()
         );
-        let _ = DecalSpatialIndex::build(&big);
+        let _ = big.face_shape(0);
 
         // BSP-4: aliased brush entities referencing `*1` are deduplicated, and aliased embedded
         // 512x512 miptex entries stay within the cumulative decoded pixel budget.

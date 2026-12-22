@@ -15,6 +15,7 @@ pub mod server_menu;
 pub mod vgui2;
 pub mod vgui_assets;
 pub mod vgui_theme;
+pub mod weapon_menu;
 
 use crate::ui::vgui2::fallback_text::{FontSpec, HintedText};
 use cs_clientcore::{NET_TIMINGS, NetGraphTelemetry, PacketSampleStatus};

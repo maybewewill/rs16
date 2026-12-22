@@ -23,13 +23,13 @@ use cs_assets::vgui_res::VguiCoordMode;
 use cs_client::audio::{GoldSrcMixer, ListenerState};
 use cs_client::input::button;
 use cs_client::render::scene::ModelKind;
-use cs_client::ui::hud_extras::WeaponBucketState;
 use cs_client::ui::main_menu::{MainMenuRenderCtx, MainMenuUi};
 use cs_client::ui::options::{OptionsRenderCtx, OptionsTab, OptionsUi, VideoApplyRequest};
 use cs_client::ui::screens::{BuyClassTeamMenuUi, BuyMenuRenderCtx, VguiMenuKind};
 use cs_client::ui::should_draw_dynamic_crosshair;
 use cs_client::ui::vgui_theme::VguiPalette;
 use cs_client::ui::vgui2::VguiRuntime;
+use cs_client::ui::weapon_menu::WeaponMenu;
 use cs_client::view::{FrameView, MapFxWorld, ViewBuilder, ViewInputs};
 use cs_clientcore::SoundCommand;
 use cs_clientcore::sound::is_player_footstep_sound;
@@ -570,23 +570,14 @@ fn step2_join_flow_and_clean_spawn_hud() {
     assert_ne!(owned & (1 << 16), 0, "CT must spawn with USP (id 16)");
     assert_ne!(owned & (1 << 29), 0, "CT must spawn with Knife (id 29)");
 
-    // WeaponBucketState MUST stay inactive (no top `[1..5]` DrawWList bar) on spawn, buy, pickup, and `Q` (lastinv).
-    let mut buckets = WeaponBucketState::default();
-    assert!(buckets.active_slot.is_none());
+    // The weapon bar stays closed on spawn, buy, pickup and `lastinv`, and with `hud_fastswitch 1`
+    // on a slot with one weapon.
+    let mut menu = WeaponMenu::default();
     game.connection_mut().execute_local("lastinv");
     game.run_frames(6);
-    assert!(
-        buckets.active_slot.is_none(),
-        "Q (lastinv) must NEVER activate the top [1..5] weapon bar"
-    );
-    // `hud_fastswitch 1` on a single-weapon slot switches immediately without leaving DrawWList open.
-    let owned_set: HashSet<u8> = (1u8..=30).filter(|&id| (owned & (1 << id)) != 0).collect();
-    let (picked, _) = buckets.on_slot_press_mode(&game.connection().fx().hud, &owned_set, 3, 1);
-    assert_eq!(picked.as_deref(), Some("weapon_knife"));
-    assert!(
-        buckets.active_slot.is_none(),
-        "hud_fastswitch 1 single-weapon slot press must NOT show top [1..5] weapon bar"
-    );
+    let step = menu.on_slot(&game.connection().fx().hud, owned, 3, 1.0);
+    assert_eq!(step.command.as_deref(), Some("weapon_knife"));
+    assert!(!menu.is_open());
 }
 
 // -----------------------------------------------------------------------------------------------

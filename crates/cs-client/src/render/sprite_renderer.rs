@@ -14,7 +14,8 @@ use tracing::warn;
 use wgpu::util::DeviceExt;
 
 use crate::render::lighting::{
-    TextureFilterMode, create_sampler, dither_byte, upload_rgba_texture_mipmapped,
+    TextureFilterMode, TextureKind, TextureUploadConfig, create_sampler, dither_byte,
+    fill_transparent_edges, upload_rgba_texture_mipmapped_with_config,
 };
 use crate::render::scene::{
     EntRenderMode, ModelRegistry, SpriteAxes, SpriteDraw, ViewBasis, glow_blend, sprite_axes,
@@ -105,7 +106,16 @@ pub(crate) fn explicit_quad_vertices(corners: [glam::Vec3; 4]) -> [(glam::Vec3, 
 /// through the texture gamma table, an opaque frame also through the `gl_dither` step, and an
 /// additive frame is opaque. The brightness that `cs_assets` keeps in the alpha of additive frames
 /// is for the 2D interface; blended here it would dim every texel by itself.
-pub(crate) fn sprite_texels(format: SpriteTexFormat, rgba: &[u8], gamma: &GammaTables) -> Vec<u8> {
+///
+/// The transparent texels of the other two formats take the colour of their neighbours
+/// (`gl_spriteblend`, on by default), so that filtering does not darken the outline.
+pub(crate) fn sprite_texels(
+    format: SpriteTexFormat,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    gamma: &GammaTables,
+) -> Vec<u8> {
     let mut out = rgba.to_vec();
     gamma.apply_texgamma_rgba(&mut out);
     if matches!(format, SpriteTexFormat::Normal | SpriteTexFormat::Additive) {
@@ -117,8 +127,16 @@ pub(crate) fn sprite_texels(format: SpriteTexFormat, rgba: &[u8], gamma: &GammaT
                 255,
             ];
         }
+    } else if out.len() >= width as usize * height as usize * 4 {
+        fill_transparent_edges(&mut out, width, height);
     }
     out
+}
+
+/// Sprites the retail client loads with `SPR_Load`: those have no mip levels (`hw.dll`
+/// `0x1019cf80`, `0x102408f0`), so they are sharp and flicker far away.
+fn has_mipmaps(path: &str) -> bool {
+    !crate::grass::GRASS_SPRITES.contains(&path)
 }
 
 struct GpuFrame {
@@ -536,13 +554,19 @@ impl SpriteRenderer {
                     .frames
                     .iter()
                     .map(|f| {
-                        let view = upload_rgba_texture_mipmapped(
+                        let (w, h) = (f.width.max(1), f.height.max(1));
+                        let view = upload_rgba_texture_mipmapped_with_config(
                             device,
                             queue,
                             &lower,
-                            f.width.max(1),
-                            f.height.max(1),
-                            &sprite_texels(spr.tex_format, &f.rgba, &self.gamma),
+                            w,
+                            h,
+                            &sprite_texels(spr.tex_format, &f.rgba, w, h, &self.gamma),
+                            None,
+                            TextureUploadConfig {
+                                kind: TextureKind::Rgba,
+                                mipmaps: has_mipmaps(&lower),
+                            },
                         );
                         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                             label: Some(&lower),
@@ -1035,18 +1059,31 @@ mod gap_143_tests {
             })
         };
         assert_eq!(
-            sprite_texels(SpriteTexFormat::Additive, &rgba, &at(2.5)),
+            sprite_texels(SpriteTexFormat::Additive, &rgba, 3, 1, &at(2.5)),
             [0, 27, 57, 255, 85, 146, 211, 255, 255, 0, 0, 255]
         );
         assert_eq!(
-            sprite_texels(SpriteTexFormat::Additive, &rgba, &at(2.2)),
+            sprite_texels(SpriteTexFormat::Additive, &rgba, 3, 1, &at(2.2)),
             [0, 20, 47, 255, 73, 138, 207, 255, 255, 0, 0, 255]
         );
         // The palette index stays the alpha of an index-alpha frame.
         assert_eq!(
-            sprite_texels(SpriteTexFormat::IndexAlpha, &rgba, &at(2.5)),
+            sprite_texels(SpriteTexFormat::IndexAlpha, &rgba, 3, 1, &at(2.5)),
             [0, 27, 57, 40, 84, 146, 209, 200, 255, 0, 0, 255]
         );
+        // The clear texel between two opaque ones takes their mean colour and stays clear.
+        let rgba = [255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 255];
+        assert_eq!(
+            sprite_texels(SpriteTexFormat::AlphaTest, &rgba, 3, 1, &at(2.5)),
+            [255, 0, 0, 255, 127, 0, 127, 0, 0, 0, 255, 255]
+        );
+    }
+
+    #[test]
+    fn only_sprites_loaded_as_hud_sprites_have_no_mip_levels() {
+        assert!(!has_mipmaps("sprites/grass_01.spr"));
+        assert!(!has_mipmaps("sprites/grass_03.spr"));
+        assert!(has_mipmaps("sprites/ikgrass1.spr"));
     }
 
     /// A synthetic `.spr`: single frame (index 0), a 3-image group with intervals 0.1 / 0.3 / 0.6
@@ -1238,6 +1275,7 @@ mod gap_143_tests {
             let view = ViewBasis::from_angles(Vec3::new(0.0, 0.0, 64.0), Vec3::ZERO);
             let lists = build_draw_lists(
                 &SceneFrame {
+                    quads: Vec::new(),
                     time: 0.0,
                     view,
                     entities: Vec::new(),
@@ -1304,6 +1342,7 @@ mod gap_143_tests {
             ];
             let ndc_lists = build_draw_lists(
                 &SceneFrame {
+                    quads: Vec::new(),
                     time: 0.0,
                     view,
                     entities: Vec::new(),

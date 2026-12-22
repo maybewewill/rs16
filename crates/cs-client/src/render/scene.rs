@@ -369,6 +369,17 @@ pub struct StudioShadow {
     pub quad: [Vec3; 4],
 }
 
+/// A sprite stretched over four corners in the order top left, bottom left, bottom right, top
+/// right, drawn as `particleman.dll` draws its particles: render mode 4 with a colour and an alpha.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpriteQuad {
+    pub sprite: ModelHandle,
+    pub origin: Vec3,
+    pub corners: [Vec3; 4],
+    pub color: [f32; 3],
+    pub alpha: f32,
+}
+
 /// Entities of one frame plus the data the render-mode math needs.
 #[derive(Debug, Clone)]
 pub struct SceneFrame {
@@ -378,6 +389,8 @@ pub struct SceneFrame {
     pub entities: Vec<RenderEntity>,
     /// Ground blob shadows for visible live players and hostages (`cl_shadows 1`).
     pub shadows: Vec<StudioShadow>,
+    /// Upright grass, far to near. Drawn after the sorted translucent entities.
+    pub quads: Vec<SpriteQuad>,
 }
 
 /// `AngleVectors` with GoldSrc conventions: angles are (pitch, yaw, roll) in degrees, positive
@@ -1269,6 +1282,21 @@ pub fn build_draw_lists_tracked(
             .total_cmp(&a.distance_sq)
             .then(a.rank.cmp(&b.rank))
     });
+    lists.sprites.extend(scene.quads.iter().map(|q| SpriteDraw {
+        model: q.sprite,
+        origin: q.origin,
+        angles: Vec3::ZERO,
+        frame: 0.0,
+        scale: 1.0,
+        mode: EntRenderMode::TransAlpha,
+        blend: q.alpha,
+        renderfx: RENDERFX_NONE,
+        color: q.color,
+        distance_sq: (scene.view.origin - q.origin).length_squared(),
+        rank: render_mode_rank(EntRenderMode::TransAlpha),
+        attachment_anchor: None,
+        quad: Some(q.corners),
+    }));
     lists
 }
 
@@ -1566,6 +1594,7 @@ mod tests {
             Vec3::new(-1.0, -1.0, 1.0),
         ];
         let scene = SceneFrame {
+            quads: Vec::new(),
             time: 0.0,
             view: view(),
             entities: Vec::new(),
@@ -1632,6 +1661,7 @@ mod tests {
             .expect("floor shadow");
         let lists = build_draw_lists(
             &SceneFrame {
+                quads: Vec::new(),
                 time: 0.0,
                 view: view(),
                 entities: Vec::new(),
@@ -1985,6 +2015,7 @@ mod tests {
         let missing = RenderEntity::new(11, ModelHandle(40), Vec3::ZERO);
 
         let scene = SceneFrame {
+            quads: Vec::new(),
             time: 1.0,
             view: view(),
             entities: vec![
@@ -2056,6 +2087,7 @@ mod tests {
         b.rendermode = EntRenderMode::TransTexture;
         b.renderamt = 100;
         let scene = SceneFrame {
+            quads: Vec::new(),
             time: 0.0,
             view: view(),
             entities: vec![b, a],

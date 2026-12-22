@@ -4,6 +4,7 @@
 pub mod audio;
 pub mod camera;
 pub mod chase_camera;
+pub mod grass;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http_dl;
 pub mod hudtext;

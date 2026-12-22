@@ -769,7 +769,12 @@ impl<'a, 'e> WeaponCtx<'a, 'e> {
             {
                 // Play the "got ammo" sound only if we gave some ammo to a player that already
                 // had this gun.
-                crate::items::carried_item_sound(self.eng, self.slot, CHAN_ITEM, "items/9mmclip1.wav");
+                crate::items::carried_item_sound(
+                    self.eng,
+                    self.slot,
+                    CHAN_ITEM,
+                    "items/9mmclip1.wav",
+                );
             }
         }
         id_ammo > 0

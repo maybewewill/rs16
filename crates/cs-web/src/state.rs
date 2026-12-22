@@ -22,7 +22,6 @@ use cs_client::camera::Camera;
 use cs_client::hudtext::{format_message_with_titles, format_saytext_with_titles};
 use cs_client::input::{
     ConsoleRoute, KeyboardLookParams, MoveSpeeds, code_to_goldsrc, route_unknown,
-    step_inventory_cycle_mode,
 };
 use cs_client::render::InsetRequest;
 use cs_client::render::bsp_renderer::BspRenderStats;
@@ -34,9 +33,7 @@ use cs_client::ui::hud::{
     HudAnimState, HudChatEntry, HudExtrasContext, HudSprites, HudView, PickupHistory,
     compute_hud_visibility, draw_cs16_hud_with_runtime, draw_voice_speakers_retail,
 };
-use cs_client::ui::hud_extras::{
-    OverviewMapTex, PausedPlaque, WeaponBucketSound, WeaponBucketState, draw_overview_map,
-};
+use cs_client::ui::hud_extras::{OverviewMapTex, PausedPlaque, draw_overview_map};
 use cs_client::ui::main_menu::{MainMenuRenderCtx, MainMenuUi};
 use cs_client::ui::mod_hud::{draw_mod_approval_prompt, draw_mod_hud};
 use cs_client::ui::options::{OptionsRenderCtx, OptionsUi};
@@ -57,6 +54,7 @@ use cs_client::ui::server_menu::{
 use cs_client::ui::vgui_assets::ClientPalette;
 use cs_client::ui::vgui_theme::VguiPalette;
 use cs_client::ui::vgui2::VguiRuntime;
+use cs_client::ui::weapon_menu::{WeaponMenu, WeaponMenuStep};
 use cs_client::ui::{
     CrosshairInputs, CrosshairState, FrameTelemetry, KeyDisplayState, draw_crosshair_vgui_dt,
     draw_ljstats, draw_net_graph_with_telemetry_held, draw_r_speeds, draw_showkeys, draw_showpos,
@@ -469,7 +467,7 @@ pub struct WebClientState {
     pending_mouse_delta: (f64, f64),
     prev_mouse_delta: (f32, f32),
     pub inset_texture_id: Option<egui::TextureId>,
-    weapon_buckets: WeaponBucketState,
+    weapon_menu: WeaponMenu,
     crosshair_state: CrosshairState,
     crosshair_shots_fired: i32,
     crosshair_last_weapon: u8,
@@ -516,7 +514,6 @@ pub struct WebClientState {
     mod_log_queue: Vec<ModLogEntry>,
     hud_deaths: Vec<(DeathNotice, f64)>,
     hud_chat: Vec<(HudChatEntry, f64)>,
-    hud_notify: Vec<(String, f64)>,
     hud_center: Option<(String, f64)>,
     hud_pickups: PickupHistory,
     last_hud_resets: u32,
@@ -598,7 +595,7 @@ impl WebClientState {
             pending_mouse_delta: (0.0, 0.0),
             prev_mouse_delta: (0.0, 0.0),
             inset_texture_id: None,
-            weapon_buckets: WeaponBucketState::default(),
+            weapon_menu: WeaponMenu::default(),
             crosshair_state: CrosshairState::default(),
             crosshair_shots_fired: 0,
             crosshair_last_weapon: 0,
@@ -647,7 +644,6 @@ impl WebClientState {
             mod_log_queue: Vec::new(),
             hud_deaths: Vec::new(),
             hud_chat: Vec::new(),
-            hud_notify: Vec::new(),
             hud_center: None,
             hud_pickups: PickupHistory::default(),
             last_hud_resets: 0,
@@ -1248,12 +1244,11 @@ impl WebClientState {
     fn after_session_start(&mut self) {
         self.hud_deaths.clear();
         self.hud_chat.clear();
-        self.hud_notify.clear();
         self.hud_center = None;
         self.hud_pickups.clear();
         self.last_hud_resets = 0;
         self.hud_menu_since = None;
-        self.weapon_buckets = WeaponBucketState::default();
+        self.weapon_menu = WeaponMenu::default();
         self.buy_team_class_ui.close();
         self.motd_ui.open = false;
         self.motd_shown = false;
@@ -1419,13 +1414,12 @@ impl WebClientState {
         self.last_mod_hud.clear();
         self.hud_deaths.clear();
         self.hud_chat.clear();
-        self.hud_notify.clear();
         self.hud_center = None;
         self.hud_pickups.clear();
         self.last_hud_resets = 0;
         self.hud_menu_since = None;
         self.hud_anim = HudAnimState::default();
-        self.weapon_buckets = WeaponBucketState::default();
+        self.weapon_menu = WeaponMenu::default();
         self.crosshair_state = CrosshairState::default();
         self.crosshair_shots_fired = 0;
         self.crosshair_last_weapon = 0;
@@ -1896,8 +1890,7 @@ impl WebClientState {
         false
     }
 
-    /// Handles pointer-lock mouse button press/release (`mouse1..mouse5`) via `CVarRegistry` binds,
-    /// including confirming an open `weapon_buckets` selector on `mouse1` without firing.
+    /// Handles pointer-lock mouse button press/release (`mouse1..mouse5`) via `CVarRegistry` binds.
     pub fn on_mouse_button_event(&mut self, button: u32, pressed: bool) {
         if !self.wants_mouse_capture() {
             if !pressed {
@@ -1911,67 +1904,6 @@ impl WebClientState {
         let actions = self.cvars.handle_key_bind(key_name, pressed);
         if actions.is_empty() {
             return;
-        }
-        if pressed
-            && self.weapon_buckets.active_slot.is_some()
-            && actions.iter().any(|a| {
-                matches!(
-                    a,
-                    EngineAction::ActionInput { name, pressed: true } if name == "attack2"
-                )
-            })
-            && let Some(snd) = self.weapon_buckets.cancel()
-        {
-            self.play_ui_sound(snd.vfs_path());
-            let filtered: Vec<EngineAction> = actions
-                .into_iter()
-                .filter(|a| {
-                    !matches!(
-                        a,
-                        EngineAction::ActionInput { name, pressed: true } if name == "attack2"
-                    )
-                })
-                .collect();
-            if !filtered.is_empty() {
-                self.process_actions(filtered);
-            }
-            return;
-        }
-        if pressed
-            && self.weapon_buckets.active_slot.is_some()
-            && actions.iter().any(|a| {
-                matches!(
-                    a,
-                    EngineAction::ActionInput { name, pressed: true } if name == "attack"
-                )
-            })
-        {
-            let confirmed = match &self.session {
-                SessionMode::Idle => None,
-                SessionMode::Local { game, .. } => self
-                    .weapon_buckets
-                    .confirm_selection(&game.connection().fx().hud),
-                SessionMode::Remote { conn, .. } => {
-                    self.weapon_buckets.confirm_selection(&conn.fx().hud)
-                }
-            };
-            if let Some(wname) = confirmed {
-                self.play_ui_sound(WeaponBucketSound::Select.vfs_path());
-                self.send_stringcmd(&wname);
-                let filtered: Vec<EngineAction> = actions
-                    .into_iter()
-                    .filter(|a| {
-                        !matches!(
-                            a,
-                            EngineAction::ActionInput { name, pressed: true } if name == "attack"
-                        )
-                    })
-                    .collect();
-                if !filtered.is_empty() {
-                    self.process_actions(filtered);
-                }
-                return;
-            }
         }
         self.process_actions(actions);
     }
@@ -2323,7 +2255,7 @@ impl WebClientState {
                             self.clear_vgui_menu();
                         } else if has_text_menu {
                             self.clear_text_menu();
-                        } else if let Some(snd) = self.weapon_buckets.cancel() {
+                        } else if let Some(snd) = self.weapon_menu.cancel() {
                             self.play_ui_sound(snd.vfs_path());
                         } else if self.command_menu_ui.open {
                             self.command_menu_ui.set_open(false);
@@ -2855,7 +2787,6 @@ impl WebClientState {
             self.fps_smooth = self.fps_smooth * 0.9 + inst_fps * 0.1;
             self.frame_ms_smooth = self.frame_ms_smooth * 0.9 + inst_ms * 0.1;
         }
-        self.weapon_buckets.step(dt as f32);
 
         // Capture new console log lines for top-left `developer 1` / `contimes` notify overlay.
         let log_len = self.cvars.log_lines().len();
@@ -2930,22 +2861,15 @@ impl WebClientState {
             self.dispatch_command(&cmd);
         }
 
-        // Confirm an open weapon bucket selection on `+attack` without firing a shot.
-        if self.weapon_buckets.active_slot.is_some() && self.input.actions.contains("attack") {
-            let confirmed = match &self.session {
-                SessionMode::Idle => None,
-                SessionMode::Local { game, .. } => self
-                    .weapon_buckets
-                    .confirm_selection(&game.connection().fx().hud),
-                SessionMode::Remote { conn, .. } => {
-                    self.weapon_buckets.confirm_selection(&conn.fx().hud)
-                }
-            };
-            if let Some(wname) = confirmed {
-                self.input.actions.remove("attack");
-                self.play_ui_sound(WeaponBucketSound::Select.vfs_path());
-                self.send_stringcmd(&wname);
-            }
+        // The attack button takes the weapon selected in the bar and does not fire.
+        let mut weaponselect = 0;
+        let attack = self.input.actions.contains("attack");
+        if let Some(step) = self
+            .on_weapon_menu(|menu, hud, _| menu.think(hud, attack))
+            .flatten()
+        {
+            self.input.actions.remove("attack");
+            weaponselect = self.apply_weapon_menu_step(step);
         }
 
         // Apply keyboard turn/look binds (`+left`, `+right`, `+lookup`, `+lookdown`, `+klook`).
@@ -2971,9 +2895,10 @@ impl WebClientState {
             up: finite_or(self.cvars.get_f32("cl_upspeed"), 320.0),
             walk_key: finite_or(self.cvars.get_f32("cl_movespeedkey"), 0.52),
         };
-        let cmd = self
+        let mut cmd = self
             .input
             .build_usercmd(&mut self.camera, dt, interp, &speeds, 180.0);
+        cmd.weaponselect = weaponselect;
 
         let mut local_ticks = 0u32;
         match &mut self.session {
@@ -3620,7 +3545,8 @@ impl WebClientState {
                         });
                     self.hud_chat.push((HudChatEntry { text, team }, now));
                 }
-                1 => self.hud_notify.push((text, now)),
+                // `HUD_PRINTNOTIFY` and `HUD_PRINTCONSOLE` (client.dll 0x10069560).
+                1 | 2 => self.cvars.info(text.trim_end_matches('\n')),
                 _ => {}
             }
         }
@@ -3662,10 +3588,6 @@ impl WebClientState {
             let excess = self.hud_chat.len() - 10;
             self.hud_chat.drain(..excess);
         }
-        if self.hud_notify.len() > 8 {
-            let excess = self.hud_notify.len() - 8;
-            self.hud_notify.drain(..excess);
-        }
         if feed_life <= 0.0 {
             self.hud_deaths.clear();
         } else {
@@ -3673,10 +3595,8 @@ impl WebClientState {
         }
         if chat_life <= 0.0 {
             self.hud_chat.clear();
-            self.hud_notify.clear();
         } else {
             self.hud_chat.retain(|(_, t)| now - *t <= chat_life);
-            self.hud_notify.retain(|(_, t)| now - *t <= chat_life);
         }
         if self
             .hud_center
@@ -3727,10 +3647,36 @@ impl WebClientState {
             let is_ct = self.local_is_ct();
             if kind.is_buy() && !self.buy_team_class_ui.is_open() {
                 self.hud_center = None;
-                self.hud_notify.retain(|(s, _)| !s.contains("BUY key"));
             }
             self.buy_team_class_ui.open_kind(kind, is_ct);
         }
+    }
+
+    fn on_weapon_menu<R>(
+        &mut self,
+        f: impl FnOnce(&mut WeaponMenu, &cs_clientcore::hud::HudState, u32) -> R,
+    ) -> Option<R> {
+        let bits = self.owned_weapons();
+        match &self.session {
+            SessionMode::Idle => None,
+            SessionMode::Local { game, .. } => {
+                Some(f(&mut self.weapon_menu, &game.connection().fx().hud, bits))
+            }
+            SessionMode::Remote { conn, .. } => {
+                Some(f(&mut self.weapon_menu, &conn.fx().hud, bits))
+            }
+        }
+    }
+
+    /// Returns `weaponselect` of the next user command.
+    fn apply_weapon_menu_step(&mut self, step: WeaponMenuStep) -> u8 {
+        if let Some(sound) = step.sound {
+            self.play_ui_sound(sound.vfs_path());
+        }
+        if let Some(command) = step.command {
+            self.send_stringcmd(&command);
+        }
+        step.weaponselect
     }
 
     fn dispatch_command(&mut self, cmd: &str) {
@@ -3739,30 +3685,11 @@ impl WebClientState {
                 return;
             }
             let forward = cmd == "invnext";
-            let owned = owned_set(self.owned_weapons());
-            let fastswitch_mode = self.cvars.get_i32("hud_fastswitch");
-            let (picked, snd) = match &self.session {
-                SessionMode::Idle => (None, None),
-                SessionMode::Local { game, .. } => step_inventory_cycle_mode(
-                    &mut self.weapon_buckets,
-                    &game.connection().fx().hud,
-                    &owned,
-                    forward,
-                    fastswitch_mode,
-                ),
-                SessionMode::Remote { conn, .. } => step_inventory_cycle_mode(
-                    &mut self.weapon_buckets,
-                    &conn.fx().hud,
-                    &owned,
-                    forward,
-                    fastswitch_mode,
-                ),
-            };
-            if let Some(sound) = snd {
-                self.play_ui_sound(sound.vfs_path());
-            }
-            if let Some(wname) = picked {
-                self.send_stringcmd(&wname);
+            let fastswitch = self.cvars.get_f32("hud_fastswitch");
+            if let Some(step) =
+                self.on_weapon_menu(|menu, hud, bits| menu.cycle(hud, bits, forward, fastswitch))
+            {
+                self.apply_weapon_menu_step(step);
             }
             return;
         }
@@ -3794,28 +3721,11 @@ impl WebClientState {
                 }
             }
             if digit >= 1 {
-                let owned = owned_set(self.owned_weapons());
-                let fastswitch_mode = self.cvars.get_i32("hud_fastswitch");
-                let (picked, snd) = match &self.session {
-                    SessionMode::Idle => (None, None),
-                    SessionMode::Local { game, .. } => self.weapon_buckets.on_slot_press_mode(
-                        &game.connection().fx().hud,
-                        &owned,
-                        digit,
-                        fastswitch_mode,
-                    ),
-                    SessionMode::Remote { conn, .. } => self.weapon_buckets.on_slot_press_mode(
-                        &conn.fx().hud,
-                        &owned,
-                        digit,
-                        fastswitch_mode,
-                    ),
-                };
-                if let Some(sound) = snd {
-                    self.play_ui_sound(sound.vfs_path());
-                }
-                if let Some(wname) = picked {
-                    self.send_stringcmd(&wname);
+                let fastswitch = self.cvars.get_f32("hud_fastswitch");
+                if let Some(step) = self
+                    .on_weapon_menu(|menu, hud, bits| menu.on_slot(hud, bits, digit, fastswitch))
+                {
+                    self.apply_weapon_menu_step(step);
                 }
             }
             return;
@@ -4797,7 +4707,6 @@ impl WebClientState {
                 self.hud_chat.iter().map(|(c, _)| c.clone()).collect();
             let chat_times: Vec<f64> = self.hud_chat.iter().map(|(_, t)| *t).collect();
             let chat: Vec<String> = chat_entries.iter().map(|c| c.text.clone()).collect();
-            let notify: Vec<String> = self.hud_notify.iter().map(|(n, _)| n.clone()).collect();
             let center = self.hud_center.as_ref().map(|(c, _)| c.as_str());
 
             // Draw HUD + overview map using shared `VguiRuntime` (`VguiFontAtlas`),
@@ -4811,7 +4720,6 @@ impl WebClientState {
                     owned: &owned,
                     feed: &deaths,
                     chat: &chat,
-                    notify: &notify,
                     center,
                     weapon_switch_timer: 0.0,
                     alive,
@@ -4824,7 +4732,7 @@ impl WebClientState {
                     titles: Some(&self.titles),
                     loc: self.loc.as_ref(),
                     overview: self.overview_tex.as_ref(),
-                    buckets: Some(&self.weapon_buckets),
+                    buckets: Some(&self.weapon_menu),
                     anim: Some(&self.hud_anim),
                     chat_entries: Some(&chat_entries),
                     death_times: Some(&death_times),
@@ -6528,7 +6436,7 @@ mod tests {
             !opts.text_menus,
             "_vgui_menus 1 must request VGUI menus, not text_menus"
         );
-        assert!(st.weapon_buckets.active_slot.is_none());
+        assert!(!st.weapon_menu.is_open());
     }
 
     #[test]
