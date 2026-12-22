@@ -477,9 +477,7 @@ pub fn draw_tracker_button_rect(
             Sense::hover()
         },
     );
-    if enabled {
-        rt.track_interactive(id_salt, &resp);
-    }
+    if enabled {}
     let down = enabled && resp.is_pointer_button_down_on();
     let bg = if !enabled {
         tc.palette.control_bg
@@ -665,7 +663,6 @@ pub fn draw_tracker_frame_button(
         Pos2::new(rect.right().round(), rect.bottom().round()),
     );
     let resp = ui.interact(r, ui.make_persistent_id(id_salt), Sense::click());
-    rt.track_interactive(id_salt, &resp);
     let down = resp.is_pointer_button_down_on();
     let bg = if down {
         tc.palette.window_bg
@@ -838,7 +835,6 @@ pub fn draw_tracker_check_button_rect(
     let mut changed = false;
     if enabled && resp.clicked() {
         *checked = !*checked;
-        rt.push_ui_sound(VguiUiSound::Click);
         changed = true;
     }
 
@@ -972,7 +968,6 @@ pub fn draw_tracker_combo_box_rect(
     );
     if enabled && resp.clicked() {
         is_open = !is_open;
-        rt.push_ui_sound(VguiUiSound::Click);
     }
 
     let p = ui.painter();
@@ -1088,7 +1083,6 @@ pub fn draw_tracker_combo_box_rect(
                                         *selected = idx;
                                         changed = true;
                                         is_open = false;
-                                        rt.push_ui_sound(VguiUiSound::Click);
                                     }
                                 }
                             });
@@ -1203,7 +1197,11 @@ pub fn draw_tracker_text_entry_rect(
         let out = te.show(ui);
         if out.response.changed() {
             if numeric_only {
-                text.retain(|c| c.is_ascii_digit() || c == '.' || c == '-');
+                let before = text.len();
+                text.retain(|c| c.is_ascii_digit() || c == '.');
+                if text.len() != before {
+                    rt.push_ui_sound(VguiUiSound::Rejected);
+                }
             }
             changed = true;
         }
@@ -1705,9 +1703,7 @@ pub fn draw_tracker_radio_button_rect(
             Sense::hover()
         },
     );
-    if enabled {
-        rt.track_interactive(id_salt, &resp);
-    }
+    if enabled {}
     let clicked = enabled && resp.clicked();
 
     let s = tc.scale;

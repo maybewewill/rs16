@@ -12,7 +12,7 @@ use crate::ui::options::render_scr_options_tracker;
 use crate::ui::screens::{ServerBrowserRenderCtx, ServerBrowserUi};
 use crate::ui::vgui_theme::VguiPalette;
 use crate::ui::vgui2::{
-    TrackerCtx, VguiRuntime, VguiTextDrawOpts, draw_tracker_button_rect,
+    TrackerCtx, VguiRuntime, VguiTextDrawOpts, VguiUiSound, draw_tracker_button_rect,
     draw_tracker_check_button_rect, draw_tracker_close_button, draw_tracker_combo_box_rect,
     draw_tracker_radio_button_rect, draw_tracker_text_entry_rect, paint_tracker_bevel_rect,
     paint_tracker_label_rect, paint_tracker_title,
@@ -464,16 +464,8 @@ impl MainMenuUi {
                         ui.allocate_exact_size(Vec2::new(10.0, item_pitch), Sense::hover());
                         continue;
                     }
-                    let (clicked, hovered) = menu_item_vgui(
-                        ui,
-                        runtime,
-                        m.vfs,
-                        &format!("gm_{row}_{}", entry.command),
-                        label,
-                        s_menu,
-                        item_pitch,
-                        armed == row,
-                    );
+                    let (clicked, hovered) =
+                        menu_item_vgui(ui, runtime, m.vfs, label, s_menu, item_pitch, armed == row);
                     if hovered {
                         armed = row;
                     }
@@ -484,6 +476,13 @@ impl MainMenuUi {
                 self.armed_item = armed;
             });
         if let Some(cmd) = clicked_cmd {
+            runtime.push_ui_sound(VguiUiSound::MenuItem);
+            if matches!(
+                cmd.as_str(),
+                "OpenCreateMultiplayerGameDialog" | "OpenServerBrowser" | "OpenOptionsDialog"
+            ) {
+                runtime.push_ui_sound(VguiUiSound::DialogOpen);
+            }
             run_game_menu_command(
                 &mut self.new_game_open,
                 &mut self.find_servers_open,
@@ -638,7 +637,6 @@ impl MainMenuUi {
                             ui.make_persistent_id(("ng_tab", label)),
                             Sense::click(),
                         );
-                        runtime.track_interactive(&format!("ng_tab_{label}"), &tresp);
 
                         let tp = ui.painter();
                         tp.rect_filled(tab_rect, CornerRadius::ZERO, tc.palette.control_bg);
@@ -1366,7 +1364,6 @@ fn menu_item_vgui(
     ui: &mut egui::Ui,
     runtime: &mut VguiRuntime,
     vfs: Option<&Vfs>,
-    id_salt: &str,
     label: &str,
     s: f32,
     pitch: f32,
@@ -1408,7 +1405,6 @@ fn menu_item_vgui(
     let text_inset = (4.0 * s).trunc();
     let desired = Vec2::new(measured.x.max(40.0) + text_inset, pitch);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
-    runtime.track_interactive(id_salt, &response);
     let hovered = response.hovered();
     let lit = armed || hovered;
     let pressed = response.is_pointer_button_down_on();
@@ -1726,6 +1722,50 @@ mod tests {
         new_game_frame(ctx, ui, rt, cvars, vec![egui::Event::PointerMoved(pos)]);
         new_game_frame(ctx, ui, rt, cvars, vec![button(true)]);
         new_game_frame(ctx, ui, rt, cvars, vec![button(false)]);
+    }
+
+    #[test]
+    fn only_menu_rows_and_opening_windows_make_a_sound() {
+        let ctx = egui::Context::default();
+        let mut ui = MainMenuUi::default();
+        let mut rt = VguiRuntime::new();
+        let mut cvars = CVarRegistry::new_with_defaults();
+        new_game_frame(&ctx, &mut ui, &mut rt, &mut cvars, Vec::new());
+        let rows = (0..720).step_by(6).map(|y| Pos2::new(130.0, y as f32));
+        for pos in rows {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            new_game_frame(
+                &ctx,
+                &mut ui,
+                &mut rt,
+                &mut cvars,
+                vec![egui::Event::PointerMoved(pos)],
+            );
+            new_game_frame(&ctx, &mut ui, &mut rt, &mut cvars, vec![button(true)]);
+            assert_eq!(rt.take_ui_sounds(), [], "pointing and pressing are silent");
+            new_game_frame(&ctx, &mut ui, &mut rt, &mut cvars, vec![button(false)]);
+            if ui.new_game_open {
+                break;
+            }
+            rt.take_ui_sounds();
+        }
+        assert!(ui.new_game_open, "no row opened the new game window");
+        assert_eq!(
+            rt.take_ui_sounds(),
+            [VguiUiSound::MenuItem, VguiUiSound::DialogOpen]
+        );
+        // Everything inside the window is silent: tabs, check boxes, lists.
+        for x in [30.0, 130.0, 230.0] {
+            for y in (-20..240).step_by(20) {
+                click_page(&ctx, &mut ui, &mut rt, &mut cvars, x, y as f32);
+            }
+        }
+        assert_eq!(rt.take_ui_sounds(), []);
     }
 
     #[test]

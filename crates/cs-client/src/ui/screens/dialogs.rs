@@ -903,7 +903,6 @@ impl DemoPlayerUi {
                         ui.make_persistent_id(("cs16_demo_btn", act)),
                         Sense::click(),
                     );
-                    rt.track_interactive(&format!("demo_{act}"), &resp);
                     let down = resp.is_pointer_button_down_on();
                     let bg = if down {
                         d.palette.window_bg
@@ -975,7 +974,6 @@ impl DemoPlayerUi {
                         ui.make_persistent_id("dlg_demo_load"),
                         Sense::click(),
                     );
-                    rt.track_interactive("demo_load", &resp);
                     let down = resp.is_pointer_button_down_on();
                     let bg = if down {
                         d.palette.window_bg

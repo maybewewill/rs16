@@ -1014,6 +1014,7 @@ impl BotTacticalBrain {
                 needs_reload_in_cover: false,
                 threw_grenade: None,
                 engaged_target: None,
+                aims_at_target: false,
             };
             return TacticalDecision {
                 state: BotTacticalState::Idle,

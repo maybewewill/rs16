@@ -1226,7 +1226,6 @@ impl ServerBrowserUi {
                         ui.make_persistent_id(("sb_tab", label)),
                         Sense::click(),
                     );
-                    runtime.track_interactive(&format!("sb_tab_{label}"), &tresp);
 
                     let tp = ui.painter();
                     tp.rect_filled(tab_rect, CornerRadius::ZERO, tc.palette.control_bg);

@@ -257,7 +257,6 @@ impl CommandMenuUi {
                             ui.make_persistent_id(("cmdm", depth, row_idx)),
                             Sense::click(),
                         );
-                        runtime.track_interactive(&format!("cmdm_{depth}_{row_idx}"), &resp);
                         let is_sel = selected_sub == Some(*orig_idx);
                         if resp.hovered() || is_sel {
                             ui.painter().rect_filled(row_r, 0.0, hover_bg);

@@ -16,7 +16,7 @@ use cs_assets::nav::{
 };
 use cs_bot::buy::{BuyContext, BuyPlan, decide_bot_buy};
 use cs_bot::chatter::{BotChatterDb, ChatterPriority};
-use cs_bot::combat::{CombatInventory, angle_diff, step_look_spring};
+use cs_bot::combat::{CombatInventory, angle_diff, update_look_angles};
 use cs_bot::nav_gen::{
     GENERATION_STEP_SIZE, NavGenConfig, NavLadderHint, NavWorld, NavZoneHint, NavZoneKind,
     generate_nav_mesh, link_world_ladders_into_nav,
@@ -202,7 +202,7 @@ impl NavWorld for EngineNavWorld<'_, '_> {
     }
 }
 
-/// Flattened per-frame movement and action output emitted to `run_player_move` at 100 Hz.
+/// Flattened per-frame movement and action output emitted to `run_player_move` with every command.
 #[derive(Debug, Clone, Copy, Default)]
 struct BotCmd {
     yaw_deg: f32,
@@ -220,7 +220,12 @@ struct BotCmd {
     want_c4: bool,
 }
 
-/// Per-bot ZBot personality, tactical brain, path state, 100 Hz steering/look state, and buy tracking.
+/// Seconds between two commands of a bot (mp.dll `0x100f7c70`).
+const COMMAND_INTERVAL: f32 = 1.0 / 30.0;
+/// Seconds between two full thinks of a bot (mp.dll `0x100f7c74`).
+const FULL_THINK_INTERVAL: f32 = 0.1;
+
+/// Per-bot ZBot personality, tactical brain, path state, per-command steering/look state, and buy tracking.
 #[derive(Debug, Clone)]
 struct BotSlot {
     profile: BotProfile,
@@ -235,6 +240,8 @@ struct BotSlot {
     goto_mark_goal: Option<Vec3>,
     look_target_angles: Option<(f32, f32)>,
     look_attacking: bool,
+    /// The enemy the look target is aimed at, and the yaw and pitch between them.
+    look_enemy: Option<(u8, f32, f32)>,
     has_enemy_target: bool,
     is_blind: bool,
     stop_to_shoot: bool,
@@ -253,11 +260,11 @@ struct BotSlot {
     jump_crouch_since: Option<f64>,
     wiggle_until: f64,
     wiggle_sign: f32,
-    next_full_think: f64,
-    next_feeler_time: f64,
-    cached_feeler_adj: glam::Vec2,
-    cached_climb_jump: bool,
-    prev_cmd_time: f64,
+    /// `m_flNextBotThink`, `m_flNextFullBotThink` and `m_flPreviousCommandTime`: `float` like
+    /// `gpGlobals->time`, so a command's length is truncated as in the original.
+    next_command: f32,
+    next_full_think: f32,
+    prev_cmd_time: f32,
     cmd: BotCmd,
     last_buttons: u16,
     cmd_tick_count: u64,
@@ -287,6 +294,7 @@ impl BotSlot {
             goto_mark_goal: None,
             look_target_angles: None,
             look_attacking: false,
+            look_enemy: None,
             has_enemy_target: false,
             is_blind: false,
             stop_to_shoot: false,
@@ -303,11 +311,9 @@ impl BotSlot {
             jump_crouch_since: None,
             wiggle_until: 0.0,
             wiggle_sign: 1.0,
-            next_full_think: now,
-            next_feeler_time: now,
-            cached_feeler_adj: glam::Vec2::ZERO,
-            cached_climb_jump: false,
-            prev_cmd_time: now,
+            next_command: now as f32 + COMMAND_INTERVAL,
+            next_full_think: now as f32,
+            prev_cmd_time: now as f32,
             cmd: BotCmd::default(),
             last_buttons: 0,
             cmd_tick_count: 0,
@@ -321,6 +327,21 @@ impl BotSlot {
             last_used_door: None,
             breakable_target: None,
         }
+    }
+}
+
+impl BotSlot {
+    /// Whether the bot runs a command now (`CBot::BotThink`, mp.dll `0x10030df0`).
+    fn command_due(&self, time: f32) -> bool {
+        time >= self.next_command
+    }
+
+    /// The length of the command run now: the whole milliseconds since the last one
+    /// (`CBot::ExecuteCommand`, mp.dll `0x10030f20`).
+    fn take_msec(&mut self, time: f32) -> u8 {
+        let msec = ((time - self.prev_cmd_time) * 1000.0) as u8;
+        self.prev_cmd_time = time;
+        msec
     }
 }
 
@@ -2297,10 +2318,10 @@ struct SteerResult {
     wp_has_breakable: bool,
 }
 
-/// Continuous 100 Hz path steering (`CCSBot::MaintainPath`) projecting world steering + amortized
+/// Continuous path steering, once per command (`CCSBot::MaintainPath`) projecting world steering + amortized
 /// 30 Hz feeler reflex + teammate separation + 3D ladder climb + wiggle onto `(forward, right)`.
 #[allow(clippy::too_many_arguments)]
-fn steer_path_100hz(
+fn steer_path(
     bot: &mut BotSlot,
     mesh: Option<&NavMesh>,
     eng: &EngineApi<'_>,
@@ -2586,16 +2607,9 @@ fn steer_path_100hz(
         }
     }
 
-    // Amortized 30 Hz whisker/feeler obstacle reflex around doorframes/crates.
-    if now >= bot.next_feeler_time {
-        let (adj, climb_jump) =
-            feeler_reflex_adjustment(eng, self_edict, origin, ducking || path_crouch, world_dir);
-        bot.cached_feeler_adj = adj;
-        bot.cached_climb_jump = climb_jump;
-        bot.next_feeler_time = now + 1.0 / 30.0;
-    }
-    let feeler_adj = bot.cached_feeler_adj;
-    let climb_jump = bot.cached_climb_jump;
+    // Whisker/feeler obstacle reflex around doorframes/crates.
+    let (feeler_adj, climb_jump) =
+        feeler_reflex_adjustment(eng, self_edict, origin, ducking || path_crouch, world_dir);
     let mut steer = world_dir + feeler_adj + teammate_push;
 
     // Smooth diagonal wiggle during stuck recovery (continuous rotated angle, never binary ±1).
@@ -2621,6 +2635,12 @@ fn steer_path_100hz(
         steer_dir_xy: world_dir,
         wp_has_breakable,
     }
+}
+
+/// The yaw and pitch from `eye` to the middle of the player in slot `enemy`.
+fn yaw_pitch_to_enemy(eng: &EngineApi<'_>, eye: Vec3, enemy: u8) -> Option<(f32, f32)> {
+    let v = eng.ent(eng.client_edict(enemy))?;
+    Some(cs_bot::tactics::yaw_pitch_to(eye, v.origin))
 }
 
 /// Emits an acoustic event into the ZBot world perception buffer.
@@ -2986,7 +3006,7 @@ fn dispatch_bot_radio(
     });
 }
 
-/// Drives bot quota maintenance, 100 Hz physics/look-spring command generation, and amortized
+/// Drives bot quota maintenance, 30 Hz physics/look-spring command generation, and amortized
 /// 10 Hz ZBot tactical AI updates every server frame (`CCSBotManager::StartFrame`).
 pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
     sync_settings_from_cvars(g, eng);
@@ -3018,7 +3038,6 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
 
     let now_f32 = now as f32;
     stop_finished_voices(g, eng, now);
-    let frame_dt = f64::from(eng.frametime()).clamp(0.001, 0.1);
     g.bots.sound_events.retain(|s| now_f32 - s.time <= 2.5);
     g.bots.incoming_radios.retain(|r| now_f32 - r.time <= 4.0);
 
@@ -3056,14 +3075,16 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
                     .is_some_and(|p| p.alive && p.joining == JoinState::Joined)
                 && g.bots.slots[slot]
                     .as_ref()
-                    .is_some_and(|b| now >= b.next_full_think)
+                    .is_some_and(|b| b.command_due(now_f32) && now_f32 >= b.next_full_think)
         });
     let any_needs_buy = (0..max_clients).any(|slot| {
         eng.is_fake_client(slot as u8)
             && g.players[slot]
                 .as_ref()
                 .is_some_and(|p| p.alive && p.joining == JoinState::Joined)
-            && g.bots.slots[slot].as_ref().is_some_and(|b| !b.done_buying)
+            && g.bots.slots[slot]
+                .as_ref()
+                .is_some_and(|b| b.command_due(now_f32) && !b.done_buying)
     });
 
     // Amortize expensive entity scans: only run when at least one bot has a 10 Hz full think
@@ -3189,8 +3210,12 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
 
     for slot in 0..max_clients {
         let slot_u8 = slot as u8;
-        if !eng.is_fake_client(slot_u8) || g.bots.slots[slot].is_none() {
+        if !eng.is_fake_client(slot_u8) {
             continue;
+        }
+        match g.bots.slots[slot].as_mut() {
+            Some(b) if b.command_due(now_f32) => b.next_command = now_f32 + COMMAND_INTERVAL,
+            _ => continue,
         }
 
         let Some((alive, joining, my_team)) = g.players[slot]
@@ -3201,12 +3226,9 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
         };
 
         if !alive || joining != JoinState::Joined {
-            let prev = g.bots.slots[slot].as_ref().map_or(now, |b| b.prev_cmd_time);
-            let dt_sec = if now > prev { now - prev } else { frame_dt };
-            let msec = (dt_sec * 1000.0).round().clamp(1.0, 255.0) as u8;
-            if let Some(b) = g.bots.slots[slot].as_mut() {
-                b.prev_cmd_time = now;
-            }
+            let msec = g.bots.slots[slot]
+                .as_mut()
+                .map_or(0, |b| b.take_msec(now_f32));
             eng.run_player_move(slot_u8, Vec3::ZERO, 0.0, 0.0, 0.0, 0, 0, msec);
             continue;
         }
@@ -3229,14 +3251,15 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
                 b.brain.combat.pitch_vel = 0.0;
                 b.look_target_angles = Some((yaw, 0.0));
                 b.look_attacking = false;
+                b.look_enemy = None;
                 b.move_goal = None;
                 b.cmd = BotCmd {
                     yaw_deg: yaw,
                     pitch_deg: 0.0,
                     ..BotCmd::default()
                 };
-                b.prev_cmd_time = now;
-                b.next_full_think = now;
+                b.prev_cmd_time = now_f32;
+                b.next_full_think = now_f32;
                 yaw
             };
             let viewangles = Vec3::new(0.0, spawn_yaw, 0.0);
@@ -3250,7 +3273,7 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
 
         let full_due = g.bots.slots[slot]
             .as_ref()
-            .is_some_and(|b| now >= b.next_full_think);
+            .is_some_and(|b| now_f32 >= b.next_full_think);
         if full_due {
             let id = eng.client_edict(slot_u8);
             let (Some(hv), Some(p)) = (eng.ent(id), g.players[slot].as_ref()) else {
@@ -3293,8 +3316,10 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
             let seed = u64::from(g.rng) ^ ((now * 100.0) as u64).wrapping_add(slot as u64);
             let flash_alpha = compute_flash_alpha(p, now_f32);
 
-            let (mut brain, profile, prev_spring, follow_leader_id) = {
+            let (mut brain, profile, prev_spring, follow_leader_id, since_think) = {
                 let b = g.bots.slots[slot].as_ref().unwrap();
+                // A think waits for the next command, so it is often later than it was due.
+                let last_think = b.next_full_think - FULL_THINK_INTERVAL;
                 let sp = (
                     b.brain.combat.yaw_deg,
                     b.brain.combat.pitch_deg,
@@ -3306,6 +3331,7 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
                     b.profile.clone(),
                     sp,
                     b.brain.follow_leader_id,
+                    now_f32 - last_think,
                 )
             };
 
@@ -3354,7 +3380,7 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
                     team: bot_team,
                     now: now_f32,
                     round_elapsed: (now - g.rules.round_start_time()) as f32,
-                    dt: 0.1,
+                    dt: since_think,
                     pos: hv.origin,
                     eye,
                     vel: hv.velocity,
@@ -3453,12 +3479,22 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
                 b.path_wp_idx = 0;
             }
 
-            // Desired look target angles for the 100 Hz critically damped look spring.
+            // Desired look target angles for the critically damped look spring.
             let mut look_attacking = !is_blind && decision.visible_enemy_count > 0;
             let mut look_target_angles = (
                 decision.combat.desired_yaw_deg,
                 decision.combat.desired_pitch_deg,
             );
+            let look_enemy = decision
+                .combat
+                .engaged_target
+                .filter(|_| look_attacking && decision.combat.aims_at_target)
+                .and_then(|enemy| u8::try_from(enemy).ok())
+                .and_then(|enemy| {
+                    let (yaw, pitch) = yaw_pitch_to_enemy(eng, eye, enemy)?;
+                    let (aim_yaw, aim_pitch) = look_target_angles;
+                    Some((enemy, angle_diff(yaw, aim_yaw), aim_pitch - pitch))
+                });
             let mut defuse_bomb_pos = None;
             if !is_blind
                 && decision.state == BotTacticalState::DefuseBomb
@@ -3558,8 +3594,8 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
                 }
             }
 
-            // Restore pre-step spring state so the 100 Hz loop advances the look spring smoothly
-            // every 10 ms instead of double-stepping in 100 ms chunks.
+            // Restore pre-step spring state so the command loop advances the look spring smoothly
+            // with every command instead of double-stepping in 100 ms chunks.
             brain.combat.yaw_deg = prev_spring.0;
             brain.combat.pitch_deg = prev_spring.1;
             brain.combat.yaw_vel = prev_spring.2;
@@ -3650,6 +3686,7 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
                 b.move_goal = move_goal;
                 b.look_target_angles = Some(look_target_angles);
                 b.look_attacking = look_attacking;
+                b.look_enemy = look_enemy;
                 b.has_enemy_target = !is_blind && decision.visible_enemy_count > 0;
                 b.is_blind = is_blind;
                 b.stop_to_shoot = stop_to_shoot;
@@ -3675,13 +3712,7 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
                     decision.combat.desired_weapon
                 };
                 b.cmd.want_c4 = decision.want_c4;
-                // Stagger bots across the 100ms full-think window so 31 bots never spike on 1 tick.
-                let stagger = if b.cmd_tick_count <= 2 {
-                    0.01 + ((slot % 10) as f64) * 0.01
-                } else {
-                    0.1
-                };
-                b.next_full_think = now + stagger;
+                b.next_full_think = now_f32 + FULL_THINK_INTERVAL;
             }
 
             if want_stuck_recenter
@@ -3769,28 +3800,41 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
             .unwrap_or((false, false, false));
 
         // Pre-query usable hostage / door / breakable candidates with immutable `eng`.
-        let difficulty = g.bots.settings.bot_difficulty;
         let mut emit_hostage_chatter = false;
+
+        // Every command aims at where the enemy is now (`CCSBot::Upkeep`, mp.dll `0x1002bb10`).
+        let look_at_enemy = g.bots.slots[slot]
+            .as_ref()
+            .and_then(|b| b.look_enemy)
+            .filter(|(enemy, ..)| {
+                g.players[usize::from(*enemy)]
+                    .as_ref()
+                    .is_some_and(|p| p.alive)
+            })
+            .and_then(|(enemy, yaw_off, pitch_off)| {
+                let (yaw, pitch) = yaw_pitch_to_enemy(eng, eye, enemy)?;
+                Some((
+                    (yaw + yaw_off).rem_euclid(360.0),
+                    (pitch + pitch_off).clamp(-85.0, 85.0),
+                ))
+            });
 
         let nav_mesh_ref = g.bots.nav_mesh.as_ref();
         let Some(b) = g.bots.slots[slot].as_mut() else {
             continue;
         };
-        let dt_sec = if now > b.prev_cmd_time {
-            now - b.prev_cmd_time
-        } else {
-            frame_dt
-        };
-        let cmd_dt = dt_sec.clamp(0.001, 0.1) as f32;
+        if look_at_enemy.is_some() {
+            b.look_target_angles = look_at_enemy;
+        }
+        let since_last = b.take_msec(now_f32);
         let msec = if hv.flags & FL_FROZEN != 0 {
             0
         } else {
-            (dt_sec * 1000.0).round().clamp(1.0, 255.0) as u8
+            since_last
         };
-        b.prev_cmd_time = now;
         b.on_ladder = on_ladder;
 
-        // 100 Hz continuous analog path steering, 3D ladder climb, door +use, & breakable shatter.
+        // Continuous analog path steering, 3D ladder climb, door +use, & breakable shatter.
         let mut override_look: Option<(f32, f32, bool)> = None;
         let mut breakable_attack = false;
         if !frozen {
@@ -3805,7 +3849,7 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
             let mut wp_has_breakable = false;
 
             if !b.is_planting_c4 && (b.move_goal.is_some() || on_ladder) {
-                let steer = steer_path_100hz(
+                let steer = steer_path(
                     b,
                     nav_mesh_ref,
                     eng,
@@ -4016,7 +4060,7 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
             b.cmd.use_key = use_key;
         }
 
-        // 100 Hz critically damped angular look spring (`UpdateLookAngles`).
+        // Critically damped angular look spring (`UpdateLookAngles`, mp.dll `0x1002d2e0`).
         if !frozen {
             let target_look = if let Some((ty, tp, atk)) = override_look {
                 Some((ty, tp, atk))
@@ -4025,16 +4069,7 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
                     .map(|(ty, tp)| (ty, tp, b.look_attacking))
             };
             if let Some((ty, tp, atk)) = target_look {
-                let spring = b.profile.look_spring;
-                step_look_spring(
-                    &mut b.brain.combat,
-                    ty,
-                    tp,
-                    cmd_dt,
-                    atk,
-                    difficulty,
-                    &spring,
-                );
+                update_look_angles(&mut b.brain.combat, ty, tp, atk);
                 b.cmd.yaw_deg = b.brain.combat.yaw_deg;
                 b.cmd.pitch_deg = b.brain.combat.pitch_deg;
             }
@@ -4126,6 +4161,7 @@ pub(crate) fn on_round_restart(g: &mut GameState) {
             b.goto_mark_goal = None;
             b.look_target_angles = None;
             b.look_attacking = false;
+            b.look_enemy = None;
             b.has_enemy_target = false;
             b.is_blind = false;
             b.stop_to_shoot = false;
@@ -4142,9 +4178,6 @@ pub(crate) fn on_round_restart(g: &mut GameState) {
             b.jump_crouch_since = None;
             b.wiggle_until = 0.0;
             b.wiggle_sign = 1.0;
-            b.next_feeler_time = 0.0;
-            b.cached_feeler_adj = glam::Vec2::ZERO;
-            b.cached_climb_jump = false;
             b.done_buying = false;
             b.buy_retries = 0;
             b.cmd = BotCmd::default();

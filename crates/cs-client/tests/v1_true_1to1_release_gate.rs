@@ -20,8 +20,8 @@
 //! 3. **3rd-Person & 1st-Person `.mdl` Animation Gate**:
 //!    `urban.mdl` & `leet.mdl` root `Bip01` local X/Y `== 0.0`, `Bip01 Pelvis` preserves
 //!    upper-body rifleman yaw (`> 20°` vs `0°` gait pelvis), shooting-while-running never
-//!    blends `prev_sequence` onto `Bip01 L/R Calf/Foot`, `100 Hz` bot ticks produce smooth
-//!    monotonic 10 ms origin deltas; all 28 weapons verify `draw -> idle -> shoot` (frame-0
+//!    blends `prev_sequence` onto `Bip01 L/R Calf/Foot`, bots run a command every 1/30 s
+//!    that moves them smoothly on; all 28 weapons verify `draw -> idle -> shoot` (frame-0
 //!    rapid-fire restarts) `-> reload` (M3/XM1014 consecutive `insert` restarts & mid-reload
 //!    `+attack` interruption) `->` state-correct silenced/unsilenced `idle`; dead players
 //!    spawn persistent `ClCorpse` 3D bodies in `FrameView.scene.entities`.
@@ -1240,7 +1240,8 @@ fn gate_3_third_person_and_first_person_mdl_animations_and_cl_corpse() {
         }
     }
 
-    // 3B. 100 Hz bot ticks on real `de_dust2`: smooth monotonic 10 ms origin deltas every tick!
+    // 3B. Bots on real `de_dust2` run a command every 1/30 s (mp.dll `0x10030df0`) and move only
+    // with it.
     {
         let (mut game, _view, _bsp, _coll) = start_local(
             &vfs,
@@ -1272,15 +1273,15 @@ fn gate_3_third_person_and_first_person_mdl_animations_and_cl_corpse() {
         let mut moved_ticks = 0usize;
         let mut prev_dir = Vec3::ZERO;
         let mut monotonic_pairs = 0usize;
-        let mut tick_deltas_ok = 0usize;
-        let measure_frames = 30;
+        let mut commands = 0usize;
+        // The first frame of 10 ms after 1/30 s is the fourth: 30 commands.
+        let measure_frames = 120;
         for _ in 0..measure_frames {
             game.step();
             let cur_ticks = bot_cmd_tick_count(game.cs_game().state(), bot);
             let delta = cur_ticks.saturating_sub(prev_ticks);
-            if delta == 1 {
-                tick_deltas_ok += 1;
-            }
+            assert!(delta <= 1);
+            commands += delta as usize;
             let pos = game
                 .server()
                 .edicts()
@@ -1290,11 +1291,13 @@ fn gate_3_third_person_and_first_person_mdl_animations_and_cl_corpse() {
                 .origin;
             let d = Vec3::new(pos.x - prev_pos.x, pos.y - prev_pos.y, 0.0);
             let step_len = d.length();
+            assert!(
+                delta == 1 || step_len == 0.0,
+                "a bot moves only with a command"
+            );
             if step_len > 0.3 {
-                assert!(
-                    step_len < 4.5,
-                    "10 ms bot step must not stutter/jump like 30 Hz (got {step_len:.3}u)"
-                );
+                // 40 ms at 260 units a second, the fastest weapon.
+                assert!(step_len < 10.5, "bot step of {step_len:.3}u");
                 moved_ticks += 1;
                 if prev_dir.length_squared() > 0.01 && prev_dir.dot(d.normalize()) > 0.5 {
                     monotonic_pairs += 1;
@@ -1304,13 +1307,10 @@ fn gate_3_third_person_and_first_person_mdl_animations_and_cl_corpse() {
             prev_ticks = cur_ticks;
             prev_pos = pos;
         }
-        assert!(
-            tick_deltas_ok >= 25,
-            "de_dust2 100 Hz bot must tick once per 10 ms server frame (ok={tick_deltas_ok}/{measure_frames})"
-        );
+        assert_eq!(commands, 30);
         assert!(
             moved_ticks >= 10 && monotonic_pairs >= 6,
-            "running de_dust2 bot must produce smooth monotonic 10 ms origin deltas (moved={moved_ticks}, monotonic={monotonic_pairs})"
+            "running de_dust2 bot must move smoothly on (moved={moved_ticks}, monotonic={monotonic_pairs})"
         );
     }
 

@@ -734,9 +734,8 @@ pub fn build_demo_audio() -> Vec<(String, Vec<u8>)> {
     );
     map_many(
         &[
-            "ui/buttonclick.wav",
-            "ui/buttonclickrelease.wav",
-            "ui/buttonrollover.wav",
+            "ui/launch_dnmenu1.wav",
+            "ui/launch_selectmenu.wav",
             "common/wpn_select.wav",
             "common/wpn_denyselect.wav",
             "common/wpn_hudon.wav",

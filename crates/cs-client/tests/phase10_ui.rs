@@ -1437,7 +1437,7 @@ fn ui_hud_scenario_and_hostage_indicators_tracks_scenario_bomb_hostages() {
 }
 
 #[test]
-fn ui_vgui2_trigger_button_emits_click_sound_and_command_event() {
+fn a_plain_vgui2_button_is_silent_and_sends_its_command() {
     let mut rt = VguiRuntime::new();
     rt.insert_res(
         "resource/UI/SampleClick.res",
@@ -1445,8 +1445,7 @@ fn ui_vgui2_trigger_button_emits_click_sound_and_command_event() {
     );
     let cmd = rt.trigger_button("resource/UI/SampleClick.res", "Ok");
     assert_eq!(cmd.as_deref(), Some("okay"));
-    let sounds = rt.take_ui_sounds();
-    assert_eq!(sounds, vec![cs_client::ui::vgui2::VguiUiSound::Click]);
+    assert!(rt.take_ui_sounds().is_empty());
 }
 
 #[test]

@@ -19,7 +19,7 @@ use cs_client::audio::{
     normalize_sound_path, parse_wav_loop_points, reload_sound_path,
 };
 use cs_client::camera::Camera;
-use cs_client::hudtext::{format_message_with_titles, format_saytext_with_titles};
+use cs_client::hudtext::{format_message_with_titles, format_say_line, format_saytext_with_titles};
 use cs_client::input::{
     ConsoleRoute, KeyboardLookParams, MoveSpeeds, code_to_goldsrc, route_unknown,
 };
@@ -2272,9 +2272,17 @@ impl WebClientState {
                             && let Some(snd) = self.weapon_menu.cancel()
                         {
                             self.play_ui_sound(snd.vfs_path());
-                        } else if self.is_session_active() {
-                            self.menu_ui.visible = !self.menu_ui.visible;
+                        } else if self.menu_ui.visible {
+                            self.menu_ui.visible = !self.is_session_active();
+                        } else {
+                            queue.extend(self.cvars.execute_script("escape"));
                         }
+                        if self.any_modal_open() {
+                            self.input.clear_held();
+                        }
+                    }
+                    EngineAction::OpenMenu => {
+                        self.menu_ui.visible |= self.is_session_active();
                         if self.any_modal_open() {
                             self.input.clear_held();
                         }
@@ -2395,9 +2403,11 @@ impl WebClientState {
                         let master = self.master_volume();
                         self.push_2d_event(norm, volume * master, 100, 0, 0, 0.0);
                     }
-                    EngineAction::SpeakSentence(spec) => {
-                        let suit = self.suit_volume();
-                        self.queue_vox_sentence(&spec, suit, None);
+                    EngineAction::SpeakSentence { spec, .. } => {
+                        if self.cvars.get_bool("speak_enabled") {
+                            let suit = self.suit_volume();
+                            self.queue_vox_sentence(&spec, suit, None);
+                        }
                     }
                     EngineAction::StopSound => {
                         self.tracked_channels.clear();
@@ -2724,7 +2734,9 @@ impl WebClientState {
                     self.push_2d_event(sample, master, PITCH_NORM, 0, 0, 0.0);
                 }
                 Some(ShellStuffAction::SpeakSentence(spec)) => {
-                    self.queue_vox_sentence(&spec, suit * master, None);
+                    if self.cvars.get_bool("speak_enabled") {
+                        self.queue_vox_sentence(&spec, suit * master, None);
+                    }
                 }
                 Some(ShellStuffAction::Mp3(args)) => self.music.handle_mp3_command(&args),
                 Some(ShellStuffAction::Cd(args)) => self.music.handle_cd_command(&args),
@@ -3514,7 +3526,9 @@ impl WebClientState {
             {
                 continue;
             }
-            let text = format_saytext_with_titles(&line.text, &line.params, loc, titles);
+            let name = line.sender.checked_sub(1).and_then(|slot| names.get(&slot));
+            let name = name.map(String::as_str);
+            let text = format_say_line(&line.text, &line.params, name, loc, titles);
             if !text.is_empty() {
                 printed.extend(say(&hud.players, line.sender, text));
             }
@@ -4732,6 +4746,7 @@ impl WebClientState {
                     pickup_history: self.hud_pickups.slots(),
                     observer_mode,
                     scoreboard_open: show_scores,
+                    window_open: self.motd_ui.open || self.buy_team_class_ui.is_open(),
                     local_team: local_team_owned.as_deref(),
                     ..Default::default()
                 };

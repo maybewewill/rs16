@@ -1,5 +1,5 @@
-//! Wave 1 Track 1.4 & Track 5.2 verification suite for Smart, Human-Like 100 Hz ZBot AI:
-//! 1. 100 Hz `run_player_move` produces smooth monotonic 10 ms origin steps (zero 30 Hz step-skipping).
+//! Wave 1 Track 1.4 & Track 5.2 verification suite for Smart, Human-Like ZBot AI:
+//! 1. A bot runs one command every 1/30 s that moves it for the whole time since the last (mp.dll `0x10030df0`).
 //! 2. 3D ladder climbing (`func_ladder`): climbs > 120u onto the top ledge with 0 `IN_JUMP` presses.
 //! 3. `+use` door opening (`SF_DOOR_USE_ONLY`): pulses `IN_USE` at < 52u while facing door and passes through.
 //! 4. `func_breakable` glass/vent shattering: detects, shoots/knifes until `health <= 0`, and advances.
@@ -268,17 +268,17 @@ fn point_to_aabb_dist(p: Vec3, lo: Vec3, hi: Vec3) -> f32 {
 }
 
 // -----------------------------------------------------------------------------------------------
-// 1. 100 Hz Bot Upkeep: Smooth Monotonic 10 ms Origin Steps (Zero 30 Hz Step-Skipping)
+// 1. Bot commands: one every 1/30 s, as long as the time since the last
 // -----------------------------------------------------------------------------------------------
 
 #[test]
-fn scenario_1_100hz_bot_ticks_produce_smooth_monotonic_10ms_origin_steps() {
+fn scenario_1_a_bot_runs_a_command_every_thirtieth_of_a_second() {
     let ents = vec![
         entity(&[("classname", "worldspawn")]),
         entity(&[("classname", "info_player_start"), ("origin", "-900 0 36")]),
         entity(&[("classname", "info_bomb_target"), ("origin", "900 0 0")]),
     ];
-    let mut b = setup_bot_bench(bsp_with_boxes("v1_100hz", ents, &[]), 4);
+    let mut b = setup_bot_bench(bsp_with_boxes("v1_30hz", ents, &[]), 4);
     let _ = b.server.console_command("bot_add_ct");
     b.step(40); // Spawn, accelerate to steady running speed toward +X bombsite.
 
@@ -290,32 +290,40 @@ fn scenario_1_100hz_bot_ticks_produce_smooth_monotonic_10ms_origin_steps() {
         )
     });
 
-    let mut step_deltas = Vec::new();
-    let mut tick_increments = Vec::new();
-    for _ in 0..25 {
+    let mut commands = Vec::new();
+    for frame in 0..40 {
         // Note: `b.run(...)` advances exactly ONE 10 ms server tick (`100 Hz`)!
-        let (pos, ticks) = b.run(move |g, eng| {
-            (
-                eng.ent(eng.client_edict(bot)).unwrap().origin,
-                bot_cmd_tick_count(g.state(), bot),
-            )
+        let (pos, speed, ticks) = b.run(move |g, eng| {
+            let v = eng.ent(eng.client_edict(bot)).unwrap();
+            (v.origin, v.velocity.x, bot_cmd_tick_count(g.state(), bot))
         });
-        tick_increments.push(ticks - prev_ticks);
-        step_deltas.push(pos.x - prev_pos.x);
+        let dx = pos.x - prev_pos.x;
+        if ticks == prev_ticks {
+            assert_eq!(dx, 0.0, "a bot moves only with a command");
+        } else {
+            assert_eq!(ticks, prev_ticks + 1);
+            commands.push((frame, dx, speed));
+        }
         prev_pos = pos;
         prev_ticks = ticks;
     }
 
+    // The first frame of 10 ms after 1/30 s is the fourth.
+    assert_eq!(commands.len(), 10, "{commands:?}");
     assert!(
-        tick_increments.iter().all(|&inc| inc == 1),
-        "bot run_player_move must execute on EVERY 10 ms server tick (100 Hz), got increments={tick_increments:?}"
+        commands.windows(2).all(|w| w[1].0 - w[0].0 == 4),
+        "{commands:?}"
     );
-    assert!(
-        step_deltas.iter().all(|&dx| dx > 0.5 && dx < 4.5),
-        "every 10 ms tick must advance origin smoothly and monotonically without 30 Hz stall/jump spikes, got dx={step_deltas:?}"
-    );
+    // The command is as long as the 40 ms since the last, in whole milliseconds (`0x10030f20`).
+    for (_, dx, speed) in &commands {
+        assert!(*speed > 200.0, "{commands:?}");
+        assert!(
+            (speed * 0.039 - 0.05..speed * 0.040 + 0.05).contains(dx),
+            "{commands:?}"
+        );
+    }
 
-    // Real Steam `de_dust2`: verify 100 Hz bot upkeep runs every single 10 ms tick cleanly.
+    // The same on the original's `de_dust2`.
     if let Some(vfs) = discover()
         && vfs.exists("maps/de_dust2.bsp")
     {
@@ -338,15 +346,17 @@ fn scenario_1_100hz_bot_ticks_produce_smooth_monotonic_10ms_origin_steps() {
         sb.step(30);
         let sbot = sb.run(|_, eng| bot_slots(eng)[0]);
         let mut prev_t = sb.run(move |g, _| bot_cmd_tick_count(g.state(), sbot));
-        for _ in 0..10 {
+        let mut frames = Vec::new();
+        for frame in 0..40 {
             let cur_t = sb.run(move |g, _| bot_cmd_tick_count(g.state(), sbot));
-            assert_eq!(
-                cur_t - prev_t,
-                1,
-                "de_dust2 bot must run_player_move on every 10 ms tick"
-            );
+            if cur_t != prev_t {
+                assert_eq!(cur_t, prev_t + 1);
+                frames.push(frame);
+            }
             prev_t = cur_t;
         }
+        assert_eq!(frames.len(), 10, "{frames:?}");
+        assert!(frames.windows(2).all(|w| w[1] - w[0] == 4), "{frames:?}");
     }
 }
 

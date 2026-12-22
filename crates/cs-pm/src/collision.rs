@@ -743,7 +743,7 @@ impl WorldCollision {
         let impact_normal = if side == 0 {
             plane.normal
         } else {
-            -plane.normal
+            Vec3::ZERO - plane.normal
         };
 
         // Back up if `mid` still lands in solid due to numerical precision. The hull tested
@@ -792,7 +792,8 @@ fn back_out_of_solid(
     p2: Vec3,
 ) -> (f32, Vec3, bool) {
     while is_solid(mid) {
-        frac -= 0.1;
+        // The subtraction is in double (hw.dll 0x10237540).
+        frac = (f64::from(frac) - 0.1) as f32;
         if frac < 0.0 {
             return (midf, mid, true);
         }

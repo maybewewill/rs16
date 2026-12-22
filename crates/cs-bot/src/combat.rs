@@ -182,6 +182,8 @@ pub struct CombatOutput {
     pub needs_reload_in_cover: bool,
     pub threw_grenade: Option<BotWeapon>,
     pub engaged_target: Option<u32>,
+    /// The desired angles are aimed at `engaged_target` (the bot has reacted to it).
+    pub aims_at_target: bool,
 }
 
 /// Advances the ZBot aim, weapon selection, burst/recoil, scope, shield, and grenade throw
@@ -207,6 +209,7 @@ pub fn step_combat(state: &mut BotCombatState, input: &CombatInput<'_>) -> Comba
         needs_reload_in_cover: false,
         threw_grenade: None,
         engaged_target: None,
+        aims_at_target: false,
     };
 
     // 1. Flashblind aim scatter overrides normal combat tracking (`CCSBot::Blind`).
@@ -473,6 +476,7 @@ pub fn step_combat(state: &mut BotCombatState, input: &CombatInput<'_>) -> Comba
         out.pitch_deg = state.pitch_deg;
         out.desired_yaw_deg = desired_yaw;
         out.desired_pitch_deg = desired_pitch;
+        out.aims_at_target = true;
     } else {
         out.yaw_deg = state.yaw_deg;
         out.pitch_deg = state.pitch_deg;
@@ -812,6 +816,36 @@ fn step_burst_cadence(
     true
 }
 
+/// `CCSBot::UpdateLookAngles` (mp.dll `0x1002d2e0`): turns the view towards the target, one step
+/// of 1/30 s for each command whatever its length. The constants do not depend on the skill.
+pub fn update_look_angles(
+    state: &mut BotCombatState,
+    target_yaw: f32,
+    target_pitch: f32,
+    attacking: bool,
+) {
+    const DELTA: f32 = 1.0 / 30.0;
+    const MAX_ACCEL: f32 = 3000.0;
+    let (stiffness, damping) = if attacking {
+        (300.0, 30.0)
+    } else {
+        (200.0, 25.0)
+    };
+    let yaw = angle_diff(state.yaw_deg, target_yaw);
+    if yaw.abs() < 1.0 {
+        state.yaw_vel = 0.0;
+        state.yaw_deg = target_yaw.rem_euclid(360.0);
+    } else {
+        let accel = stiffness * yaw - damping * state.yaw_vel;
+        state.yaw_vel += DELTA * accel.clamp(-MAX_ACCEL, MAX_ACCEL);
+        state.yaw_deg = (state.yaw_deg + DELTA * state.yaw_vel).rem_euclid(360.0);
+    }
+    let pitch = angle_diff(state.pitch_deg, target_pitch);
+    let accel = 2.0 * stiffness * pitch - damping * state.pitch_vel;
+    state.pitch_vel += DELTA * accel.clamp(-MAX_ACCEL, MAX_ACCEL);
+    state.pitch_deg = (state.pitch_deg + DELTA * state.pitch_vel).clamp(-89.0, 89.0);
+}
+
 /// Advances the critically damped 2nd-order angular look spring (`CCSBot::UpdateLookAngles`)
 /// smoothly toward `(target_yaw, target_pitch)` over `dt` seconds.
 ///
@@ -1059,6 +1093,25 @@ mod tests {
             },
         )
         .reload
+    }
+
+    #[test]
+    fn update_look_angles_takes_the_steps_of_mp_dll() {
+        let mut s = BotCombatState {
+            yaw_deg: 359.0,
+            pitch_deg: 0.0,
+            ..BotCombatState::default()
+        };
+        // 300 / 30 / 30: a third of the way; the pitch twice as stiff.
+        update_look_angles(&mut s, 2.0, 3.0, true);
+        assert!((s.yaw_vel - 30.0).abs() < 1e-2 && s.yaw_deg.abs() < 1e-3);
+        assert!((s.pitch_vel - 60.0).abs() < 1e-2 && (s.pitch_deg - 2.0).abs() < 1e-3);
+        // Less than a degree off, the yaw is there at once.
+        update_look_angles(&mut s, 0.9, 3.0, true);
+        assert_eq!((s.yaw_deg, s.yaw_vel), (0.9, 0.0));
+        // At most 3000 degrees a second more each second.
+        update_look_angles(&mut s, 170.0, 3.0, false);
+        assert!((s.yaw_vel - 100.0).abs() < 1e-2);
     }
 
     #[test]

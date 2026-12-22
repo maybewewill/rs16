@@ -13,7 +13,7 @@
 //!   rotating door two-way swing, hostage touch-open, no unnamed neighbour linkage for sliding or rotating doors per retail `mp.dll`,
 //!   `SF_MOMENTARY_NOT_SOLID`, door/button audio)
 //! - GAP-093: ZBot climbs vertical `func_ladder` (`MOVETYPE_FLY`), zero jumps, dismounts onto top ledge and resumes `Walk`
-//! - GAP-095: ZBot `run_player_move` ticks at 100 Hz (not 30 Hz)
+//! - GAP-095: ZBot `run_player_move` runs every 1/30 s (mp.dll `0x10030df0`)
 //! - GAP-097: ZBot CT gathers adjacent hostages (capped at `<= 4` with 5 nearby) and escorts trailing hostages into rescue zone
 //! - GAP-100: ZBot door `+use` edge-pulsed `< 52u` (never at `>= 64u`), shoots AND knifes blocking `func_breakable`
 //! - GAP-228: ZBot human radio orders wired end-to-end (`followme`, `coverme`, `holdpos`, `needbackup`, `sectorclear`, `report`, C4 `Negative`)
@@ -2375,11 +2375,11 @@ fn gap_093_bot_climbs_func_ladder_sets_on_ladder_and_never_jumps() {
 }
 
 // ============================================================================
-// GAP-095: ZBot run_player_move runs at 100 Hz (not throttled to 30 Hz)
+// GAP-095: ZBot run_player_move runs every 1/30 s, not every frame
 // ============================================================================
 
 #[test]
-fn gap_095_zbot_run_player_move_ticks_at_100hz() {
+fn gap_095_zbot_run_player_move_runs_every_thirtieth_of_a_second() {
     let ents = vec![
         entity(&[("classname", "worldspawn")]),
         entity(&[("classname", "info_player_start"), ("origin", "0 0 36")]),
@@ -2388,7 +2388,7 @@ fn gap_095_zbot_run_player_move_ticks_at_100hz() {
             ("origin", "500 0 36"),
         ]),
     ];
-    let map = bsp_with_boxes("gap_095_100hz", ents, &[]);
+    let map = bsp_with_boxes("gap_095_30hz", ents, &[]);
     let mut b = setup_bot_bench(map, 4);
     let _ = b.server.console_command("bot_add_ct");
     b.step(5);
@@ -2397,13 +2397,11 @@ fn gap_095_zbot_run_player_move_ticks_at_100hz() {
         let slot = *bot_slots(eng).first().expect("CT bot must exist");
         (slot, bot_cmd_tick_count(g.state(), slot))
     });
-    b.step(100); // 1.00s at 100 Hz server tickrate
+    b.step(99); // 1 s of 10 ms frames with the one of the next `run`
     let end_ticks = b.run(move |g, _| bot_cmd_tick_count(g.state(), bot));
     let delta = end_ticks.saturating_sub(start_ticks);
-    assert!(
-        delta >= 95,
-        "ZBot run_player_move must execute at ~100 Hz (>= 95 ticks in 1.0s), got {delta} (30 Hz bug would be ~30)"
-    );
+    // The first frame of 10 ms after 1/30 s is the fourth.
+    assert_eq!(delta, 25);
 }
 
 // ============================================================================
@@ -2591,31 +2589,39 @@ fn gap_100_bot_door_use_is_edge_pulsed_inside_52u_and_opens_use_only_door() {
 
     let mut use_far_count = 0u32;
     let mut use_near_pulses = 0u32;
-    let mut consecutive_use_frames = 0u32;
+    let mut consecutive_use_commands = 0u32;
     let mut max_consecutive_use = 0u32;
     let mut passed_door = false;
+    let mut seen_commands = 0;
 
     for _ in 0..400 {
         b.step(1);
-        let (pos, buttons) = b.run(move |g, eng| {
+        let (pos, buttons, commands) = b.run(move |g, eng| {
             let pos = eng
                 .ent(eng.client_edict(bot))
                 .map_or(Vec3::ZERO, |v| v.origin);
-            (pos, bot_last_buttons(g.state(), bot))
+            (
+                pos,
+                bot_last_buttons(g.state(), bot),
+                bot_cmd_tick_count(g.state(), bot),
+            )
         });
+        // A bot runs a command every 1/30 s: its buttons stay for some frames.
+        let new_command = commands != seen_commands;
+        seen_commands = commands;
         let closest = pos.clamp(door_min, door_max);
         let dist_box = (pos - closest).truncate().length();
         let using = buttons & (IN_USE as u16) != 0;
         if using {
-            consecutive_use_frames += 1;
-            max_consecutive_use = max_consecutive_use.max(consecutive_use_frames);
+            consecutive_use_commands += u32::from(new_command);
+            max_consecutive_use = max_consecutive_use.max(consecutive_use_commands);
             if dist_box >= 64.0 {
                 use_far_count += 1;
             } else if dist_box < 52.0 {
                 use_near_pulses += 1;
             }
         } else {
-            consecutive_use_frames = 0;
+            consecutive_use_commands = 0;
         }
         if pos.x > 220.0 {
             passed_door = true;
@@ -2633,7 +2639,7 @@ fn gap_100_bot_door_use_is_edge_pulsed_inside_52u_and_opens_use_only_door() {
     );
     assert!(
         max_consecutive_use <= 1,
-        "door +use must be edge-pulsed (not held continuously), max consecutive frames={max_consecutive_use}"
+        "door +use must be edge-pulsed (not held continuously), max consecutive commands={max_consecutive_use}"
     );
     assert!(
         passed_door,

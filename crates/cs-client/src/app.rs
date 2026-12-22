@@ -35,7 +35,7 @@ use crate::audio::{AudioEngine, ListenerState};
 use crate::session::Session;
 use crate::win_mouse::{self, ClientArea, CursorLook};
 use cs_client::camera::Camera;
-use cs_client::hudtext::{format_message_with_titles, format_saytext_with_titles};
+use cs_client::hudtext::{format_message_with_titles, format_say_line, format_saytext_with_titles};
 use cs_client::input::{
     CmdClock, CmdParams, ConsoleRoute, FramePacer, InputActionState, KeyboardLookParams,
     MoveSpeeds, Pace, build_usercmd, route_unknown,
@@ -1693,7 +1693,9 @@ impl Cs16App {
                 {
                     continue;
                 }
-                let text = format_saytext_with_titles(&line.text, &line.params, loc, titles);
+                let name = line.sender.checked_sub(1).and_then(|slot| names.get(&slot));
+                let name = name.map(String::as_str);
+                let text = format_say_line(&line.text, &line.params, name, loc, titles);
                 if !text.is_empty() {
                     printed.extend(say(&hud.players, line.sender, text));
                 }
@@ -1874,9 +1876,15 @@ impl Cs16App {
                             // a text menu stays open under the game menu.
                             self.audio
                                 .play_by_name(self.vfs.as_ref(), snd.vfs_path(), 1.0);
-                        } else if self.session.is_active() {
-                            self.menu_ui.visible = !self.menu_ui.visible;
+                        } else if self.menu_ui.visible {
+                            self.menu_ui.visible = !self.session.is_active();
+                        } else {
+                            queue.extend(self.cvars.execute_script("escape"));
                         }
+                        self.sync_cursor_capture();
+                    }
+                    EngineAction::OpenMenu => {
+                        self.menu_ui.visible |= self.session.is_active();
                         self.sync_cursor_capture();
                     }
                     EngineAction::Connect(addr) => self.connect_remote(&addr),
@@ -2005,9 +2013,7 @@ impl Cs16App {
                     EngineAction::PlaySound { sample, volume } => {
                         self.audio.play_console(self.vfs.as_ref(), &sample, volume);
                     }
-                    EngineAction::SpeakSentence(spec) => {
-                        self.audio.play_sentence(self.vfs.as_ref(), &spec);
-                    }
+                    EngineAction::SpeakSentence { spec, reliable } => self.speak(&spec, reliable),
                     EngineAction::StopSound => self.audio.stop_all(),
                     EngineAction::AdjustCrosshair(color_idx) => {
                         const PRESETS: [&str; 5] = [
@@ -2576,6 +2582,13 @@ impl Cs16App {
         }
     }
 
+    /// Console `speak` and `spk`; `speak_enabled 0` keeps both silent.
+    fn speak(&mut self, spec: &str, reliable: bool) {
+        if self.cvars.get_bool("speak_enabled") {
+            self.audio.play_sentence(self.vfs.as_ref(), spec, reliable);
+        }
+    }
+
     /// Queues this frame's usercmd(s). At default `fps_max 100` (`fps_override 0`), emits 1
     /// command per frame; when `fps_override 1` runs above `105 FPS` with `cl_cmd_100hz 1`,
     /// emits commands on a clean `10 ms` (`100 Hz`) cadence.
@@ -3134,8 +3147,8 @@ impl Cs16App {
                 Some(ShellStuffAction::PlaySound(sample)) => {
                     self.audio.play_console(self.vfs.as_ref(), &sample, 1.0);
                 }
-                Some(ShellStuffAction::SpeakSentence(spec)) => {
-                    self.audio.play_sentence(self.vfs.as_ref(), &spec);
+                Some(ShellStuffAction::SpeakSentence { spec, reliable }) => {
+                    self.speak(&spec, reliable);
                 }
                 Some(ShellStuffAction::Mp3(args)) => self.audio.handle_mp3_command(&args),
                 Some(ShellStuffAction::Cd(args)) => self.audio.handle_cd_command(&args),
@@ -4275,6 +4288,7 @@ impl Cs16App {
                 pickup_history: pickups.slots(),
                 observer_mode,
                 scoreboard_open: show_scores,
+                window_open: self.motd_ui.open || self.buy_team_class_ui.is_open(),
                 local_team: local_team_owned.as_deref(),
                 ..Default::default()
             };
@@ -6588,7 +6602,7 @@ fn build_score_rows(
 enum ShellStuffAction {
     CloseMenu,
     PlaySound(String),
-    SpeakSentence(String),
+    SpeakSentence { spec: String, reliable: bool },
     Mp3(Vec<String>),
     Cd(Vec<String>),
     StopSound,
@@ -6631,7 +6645,10 @@ fn classify_shell_command(cmd: &ConsoleCommand) -> Option<ShellStuffAction> {
             if (cmd.name.eq_ignore_ascii_case("spk") || cmd.name.eq_ignore_ascii_case("speak"))
                 && !sample.to_ascii_lowercase().ends_with(".wav")
             {
-                Some(ShellStuffAction::SpeakSentence(sample.to_string()))
+                Some(ShellStuffAction::SpeakSentence {
+                    spec: sample.to_string(),
+                    reliable: cmd.name.eq_ignore_ascii_case("spk"),
+                })
             } else {
                 Some(ShellStuffAction::PlaySound(sample.to_string()))
             }

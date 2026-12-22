@@ -43,19 +43,26 @@ impl VguiSchemeKind {
     }
 }
 
+/// The menu sounds of Counter-Strike. Its buttons, tabs, check boxes and lists are silent:
+/// `GameUI.dll` gives `buttonrollover`, `buttonclick` and `buttonclickrelease` to the Condition
+/// Zero career screens only, and the menus of `client.dll` have no sounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VguiUiSound {
-    Rollover,
-    Click,
-    Release,
+    /// A row of the game menu was chosen (`CGameMenuItem`, played by `Button::DoClick`).
+    MenuItem,
+    /// A window that has an open sound came up: new game, find servers, options, its advanced
+    /// page and the content lock (`Frame::Activate`).
+    DialogOpen,
+    /// A number field got a character it does not take (`TextEntry::InsertChar`).
+    Rejected,
 }
 
 impl VguiUiSound {
     pub fn vfs_path(self) -> &'static str {
         match self {
-            Self::Rollover => "UI/buttonrollover.wav",
-            Self::Click => "UI/buttonclick.wav",
-            Self::Release => "UI/buttonclickrelease.wav",
+            Self::MenuItem => "sound/UI/launch_selectmenu.wav",
+            Self::DialogOpen => "sound/UI/launch_dnmenu1.wav",
+            Self::Rejected => "Resource/warning.wav",
         }
     }
 }
@@ -270,8 +277,6 @@ pub struct VguiRuntime {
     brand_panel_logo: Option<Option<TextureHandle>>,
     events: Vec<VguiEvent>,
     ui_sounds: Vec<VguiUiSound>,
-    hovered_control: Option<String>,
-    pressed_control: Option<String>,
     pub focused_control: Option<String>,
 }
 
@@ -411,8 +416,6 @@ impl VguiRuntime {
             brand_panel_logo: None,
             events: Vec::new(),
             ui_sounds: Vec::new(),
-            hovered_control: None,
-            pressed_control: None,
             focused_control: None,
         }
     }
@@ -442,31 +445,6 @@ impl VguiRuntime {
 
     pub fn take_ui_sounds(&mut self) -> Vec<VguiUiSound> {
         std::mem::take(&mut self.ui_sounds)
-    }
-
-    /// Track hover/press/release edges on an interactive control to emit authentic VGUI2 sounds.
-    pub fn track_interactive(&mut self, control_id: &str, resp: &egui::Response) {
-        if resp.hovered() {
-            if self.hovered_control.as_deref() != Some(control_id) {
-                self.hovered_control = Some(control_id.to_string());
-                self.ui_sounds.push(VguiUiSound::Rollover);
-            }
-        } else if self.hovered_control.as_deref() == Some(control_id) {
-            self.hovered_control = None;
-        }
-        if resp.is_pointer_button_down_on() {
-            if self.pressed_control.as_deref() != Some(control_id) {
-                self.pressed_control = Some(control_id.to_string());
-                self.ui_sounds.push(VguiUiSound::Click);
-            }
-        } else if self.pressed_control.as_deref() == Some(control_id) {
-            self.pressed_control = None;
-            if resp.hovered() || resp.clicked() {
-                self.ui_sounds.push(VguiUiSound::Release);
-            }
-        } else if resp.clicked() {
-            self.ui_sounds.push(VguiUiSound::Click);
-        }
     }
 
     /// Clear cached `.res` layouts (e.g. after mounting server/mod resource packs or GPU backend rebuild).
@@ -600,7 +578,6 @@ impl VguiRuntime {
             return None;
         }
         let cmd = spec.command.clone();
-        self.ui_sounds.push(VguiUiSound::Click);
         self.events.push(VguiEvent::Command {
             field: spec.field_name.clone(),
             command: cmd.clone(),
@@ -645,7 +622,6 @@ impl VguiRuntime {
             _ => true,
         };
         self.set_state(field, VguiControlState::Check(next));
-        self.ui_sounds.push(VguiUiSound::Click);
         self.events.push(VguiEvent::ValueChanged {
             field: field.to_string(),
         });
@@ -680,7 +656,6 @@ impl VguiRuntime {
         };
         if idx < cb.items.len() {
             cb.selected = idx;
-            self.ui_sounds.push(VguiUiSound::Click);
             self.events.push(VguiEvent::ValueChanged {
                 field: field.to_string(),
             });
@@ -1170,9 +1145,6 @@ impl VguiRuntime {
             Sense::hover()
         };
         let resp = ui.interact(rect, id, sense);
-        if interactive {
-            self.track_interactive(id_salt, &resp);
-        }
 
         let scheme = &self.client_scheme;
         let armed = interactive && (resp.is_pointer_button_down_on() || resp.hovered() || selected);
@@ -1267,9 +1239,6 @@ impl VguiRuntime {
                 Sense::hover()
             },
         );
-        if cfg.enabled {
-            self.track_interactive(cfg.id, &resp);
-        }
         let down = cfg.enabled && resp.is_pointer_button_down_on();
         let bg = if !cfg.enabled {
             palette.control_bg
@@ -1316,96 +1285,6 @@ impl VguiRuntime {
             },
         );
         resp
-    }
-
-    /// Render a `TrackerScheme.res` tab strip button with golden active text and rollover/click sounds.
-    pub fn draw_tracker_tab(
-        &mut self,
-        ui: &mut egui::Ui,
-        vfs: Option<&Vfs>,
-        palette: VguiPalette,
-        id: &str,
-        label: &str,
-        selected: bool,
-    ) -> bool {
-        let ctx = ui.ctx().clone();
-        let screen_h = ctx.content_rect().height().round().max(480.0) as u32;
-        let tracker_fonts = self.tracker_scheme.fonts.clone();
-        let text_w = self
-            .font_atlas
-            .measure_text(
-                &ctx,
-                vfs,
-                &tracker_fonts,
-                "tracker",
-                "Default",
-                screen_h,
-                label,
-            )
-            .x;
-        let (rect, resp) =
-            ui.allocate_exact_size(Vec2::new((text_w + 18.0).max(58.0), 22.0), Sense::click());
-        self.track_interactive(id, &resp);
-        let fill = if selected {
-            palette.control_bg
-        } else if resp.hovered() {
-            palette.control_dark_bg
-        } else {
-            palette.window_bg
-        };
-        let p = ui.painter();
-        p.rect_filled(rect, CornerRadius::ZERO, fill);
-        let top_col = if selected {
-            palette.border_bright
-        } else {
-            palette.border_dark
-        };
-        let side_col = if selected {
-            palette.border_dark
-        } else {
-            palette.border_bright
-        };
-        p.line_segment(
-            [rect.left_top(), rect.right_top()],
-            Stroke::new(1.0, top_col),
-        );
-        p.line_segment(
-            [rect.left_top(), rect.left_bottom()],
-            Stroke::new(1.0, top_col),
-        );
-        p.line_segment(
-            [rect.right_top(), rect.right_bottom()],
-            Stroke::new(1.0, side_col),
-        );
-        if !selected {
-            p.line_segment(
-                [rect.left_bottom(), rect.right_bottom()],
-                Stroke::new(1.0, palette.border_bright),
-            );
-        }
-        let fg = if selected || resp.hovered() {
-            palette.bright_control_text
-        } else {
-            palette.base_text
-        };
-        self.font_atlas.paint_text(
-            p,
-            &ctx,
-            vfs,
-            &tracker_fonts,
-            "tracker",
-            "Default",
-            screen_h,
-            rect.shrink2(Vec2::new(6.0, 0.0)),
-            label,
-            fg,
-            VguiTextDrawOpts {
-                align: TextAlignment::Center,
-                process_hotkey: true,
-                proportional_scale: false,
-            },
-        );
-        resp.clicked()
     }
 
     /// Paint a `.res` document's visible controls directly into `ui` and return emitted commands.
@@ -1501,9 +1380,6 @@ impl VguiRuntime {
                             Sense::hover()
                         },
                     );
-                    if n.enabled {
-                        self.track_interactive(&n.field_name, &resp);
-                    }
                     let bg = if !n.enabled {
                         palette.control_bg
                     } else if resp.is_pointer_button_down_on() {
@@ -1588,7 +1464,6 @@ impl VguiRuntime {
                     );
                     if toggled {
                         self.states.insert(key, VguiControlState::Check(checked));
-                        self.ui_sounds.push(VguiUiSound::Click);
                         out.push(VguiEvent::ValueChanged {
                             field: n.field_name.clone(),
                         });
@@ -1643,7 +1518,6 @@ impl VguiRuntime {
                     );
                     if changed {
                         self.states.insert(key, VguiControlState::Combo(st));
-                        self.ui_sounds.push(VguiUiSound::Click);
                         out.push(VguiEvent::ValueChanged {
                             field: n.field_name.clone(),
                         });
@@ -1698,7 +1572,6 @@ impl VguiRuntime {
                     );
                     self.states.insert(key, VguiControlState::List(list));
                     if let Some(row) = dbl {
-                        self.ui_sounds.push(VguiUiSound::Click);
                         out.push(VguiEvent::ListDoubleClicked {
                             field: n.field_name.clone(),
                             row,
@@ -1728,7 +1601,6 @@ impl VguiRuntime {
                     self.states
                         .insert(key, VguiControlState::PropertySheet(sheet));
                     if tab_changed {
-                        self.ui_sounds.push(VguiUiSound::Click);
                         out.push(VguiEvent::TabChanged {
                             field: n.field_name.clone(),
                             tab: new_tab,

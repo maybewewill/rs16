@@ -187,7 +187,6 @@ pub fn show_tracker_window_ordered(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (btn_rect, btn_resp) =
                         ui.allocate_exact_size(Vec2::new(17.0, 17.0), Sense::click());
-                    runtime.track_interactive(&format!("{}_close", cfg.id), &btn_resp);
                     let down = btn_resp.is_pointer_button_down_on();
                     let bg = if down {
                         palette.window_bg

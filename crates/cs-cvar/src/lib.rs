@@ -199,7 +199,10 @@ pub enum EngineAction {
     ExecFile(String),
     WriteConfig,
     ToggleConsole,
+    /// `cancelselect`: closes the weapon bar, or asks for the game menu.
     ToggleMenu,
+    /// `escape`: opens the game menu (hw.dll 0x101d7480).
+    OpenMenu,
     ToggleNoclip,
     SetPos([f32; 3]),
     GetPos,
@@ -243,8 +246,11 @@ pub enum EngineAction {
         sample: String,
         volume: f32,
     },
-    /// `spk <sentence>` / `speak <sentence>`.
-    SpeakSentence(String),
+    /// `spk <sentence>` (reliable) and `speak <sentence>`.
+    SpeakSentence {
+        spec: String,
+        reliable: bool,
+    },
     /// `stopsound`.
     StopSound,
     /// `adjust_crosshair` [color_index].
@@ -597,7 +603,11 @@ const KNOWN_COMMANDS: &[(&str, &str)] = &[
     ),
     ("firstperson", "Switch back to the first-person view"),
     ("toggleconsole", "Open or close the developer console"),
-    ("cancelselect", "Toggle pause menu"),
+    (
+        "cancelselect",
+        "Close the weapon bar, or open the game menu",
+    ),
+    ("escape", "Open the game menu"),
     ("new", "Protocol 48 signon stage 1 command"),
     ("sendres", "Protocol 48 signon resource request command"),
     ("spawn", "Protocol 48 signon spawn command"),
@@ -2053,10 +2063,12 @@ impl CVarRegistry {
                 }
             }
             "spk" | "speak" => {
-                if !args.is_empty() {
-                    actions.push(EngineAction::SpeakSentence(args.join(" ")));
-                } else {
-                    self.info("Usage: spk <sentence or !name>");
+                // The first argument only, and no word without one (hw.dll 0x101fdd50, 0x101fe080).
+                if let Some(spec) = args.first() {
+                    actions.push(EngineAction::SpeakSentence {
+                        spec: spec.clone(),
+                        reliable: cmd == "spk",
+                    });
                 }
             }
             "stopsound" => actions.push(EngineAction::StopSound),
@@ -2158,6 +2170,7 @@ impl CVarRegistry {
             }
             "toggleconsole" => actions.push(EngineAction::ToggleConsole),
             "cancelselect" => actions.push(EngineAction::ToggleMenu),
+            "escape" => actions.push(EngineAction::OpenMenu),
             "heartbeat" | "reload" | "soundfade" | "key_rotate" | "viewframe" | "viewmodel"
             | "viewnext" | "viewprev" | "stuffcmds" | "_set_vid_level" | "_setgamedir"
             | "_sethdmodels" | "_setrenderer" | "_setvideomode" => {
@@ -3354,6 +3367,23 @@ mod tests {
         assert_eq!(
             reg.handle_key_bind("escape", true),
             vec![EngineAction::ToggleMenu]
+        );
+    }
+
+    /// `ClientCmd` puts `escape` at the end of the command buffer: a script that is still waiting
+    /// runs to its end before the game menu opens.
+    #[test]
+    fn escape_waits_for_the_rest_of_a_waiting_script() {
+        let mut reg = CVarRegistry::new_with_defaults();
+        assert_eq!(reg.execute_script("escape"), vec![EngineAction::OpenMenu]);
+        assert_eq!(
+            reg.execute_script("cancelselect; wait; toggleconsole"),
+            vec![EngineAction::ToggleMenu]
+        );
+        assert!(reg.execute_script("escape").is_empty());
+        assert_eq!(
+            reg.tick_wait_queue(),
+            vec![EngineAction::ToggleConsole, EngineAction::OpenMenu]
         );
     }
 

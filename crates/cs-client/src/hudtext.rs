@@ -178,6 +178,48 @@ pub fn format_message_with_titles(
     format_with_titles_inner(text, params, loc, titles, false)
 }
 
+/// The text of a `SayText` line (`MsgFunc_SayText`, client.dll 0x100640d0): the server leaves the
+/// first parameter empty for a player's own line, and the client fills in the name of the sender.
+/// In the message itself a `%` that starts no `%s` becomes a space, and so does every `%s` after
+/// the fourth.
+pub fn format_say_line(
+    text: &str,
+    params: &[String],
+    sender: Option<&str>,
+    loc: Option<&LocalizationTable>,
+    titles: Option<&TitlesTable>,
+) -> String {
+    let mut clean = String::with_capacity(text.len());
+    let mut slots = 0;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            // `%%` prints one `%`.
+            ('%', Some('%')) => {
+                chars.next();
+                clean.push('%');
+            }
+            ('%', Some('s')) if slots < 4 => {
+                slots += 1;
+                clean.push('%');
+            }
+            ('%', _) => clean.push(' '),
+            _ => clean.push(c),
+        }
+    }
+    let named: Vec<String>;
+    let params = match (params.split_first(), sender) {
+        (Some((first, rest)), Some(name)) if first.is_empty() => {
+            named = std::iter::once(name.to_string())
+                .chain(rest.iter().cloned())
+                .collect();
+            &named
+        }
+        _ => params,
+    };
+    format_saytext_with_titles(&clean, params, loc, titles)
+}
+
 /// Fills a `SayText` chat message using `LocalizationTable` and `TitlesTable`, preserving `\x01`..`\x04`
 /// color control bytes for `CHudSayText` span coloring.
 pub fn format_saytext_with_titles(
@@ -481,6 +523,31 @@ mod tests {
             format_saytext_with_titles("\x02plain", &[], None, None),
             "\x02plain"
         );
+    }
+
+    /// HLDS sends a player's own chat with an empty name.
+    #[test]
+    fn a_say_line_without_a_name_takes_the_name_of_its_sender() {
+        let mut loc = LocalizationTable::default();
+        loc.insert_text("\"Tokens\"\n{\n\"Cstrike_Chat_All\" \"\x02%s1 :  %s2\"\n}");
+        let line = |text: &str, params: &[&str], sender| {
+            format_say_line(text, &p(params), sender, Some(&loc), None)
+        };
+        let all = "#Cstrike_Chat_All";
+        assert_eq!(line(all, &["", "hi 50%"], Some("Bob")), "\x02Bob :  hi 50%");
+        assert_eq!(line(all, &["Ann", "hi"], Some("Bob")), "\x02Ann :  hi");
+        assert_eq!(line(all, &["", "hi"], None), "\x02 :  hi");
+        assert_eq!(line("\x02plain", &[], Some("Bob")), "\x02plain");
+    }
+
+    /// client.dll 0x100640d0 takes stray `%` out of the message, not out of the parameters.
+    #[test]
+    fn a_stray_percent_sign_in_a_say_line_becomes_a_space() {
+        let line =
+            |text: &str, params: &[&str]| format_say_line(text, &p(params), None, None, None);
+        assert_eq!(line("\x01100% sure %d", &[]), "\x01100  sure  d");
+        assert_eq!(line("\x01100%% sure", &[]), "\x01100% sure");
+        assert_eq!(line("%s %s %s %s %s", &["a", "b", "c", "d"]), "a b c d  s");
     }
 
     #[test]

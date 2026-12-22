@@ -47,9 +47,8 @@ const CHAN_ITEM: u8 = 3;
 /// Common client-side UI, footstep, reload, and bullet-ricochet WAVs warmed up on signon
 /// alongside the server's `PrecacheTables` sound list so round 1 has zero decode hitches.
 const COMMON_CLIENT_WARMUP_WAVS: &[&str] = &[
-    "ui/buttonclick.wav",
-    "ui/buttonclickrelease.wav",
-    "ui/buttonrollover.wav",
+    "ui/launch_dnmenu1.wav",
+    "ui/launch_selectmenu.wav",
     "player/pl_step1.wav",
     "player/pl_step2.wav",
     "player/pl_step3.wav",
@@ -604,7 +603,13 @@ impl AudioEngine {
             return cached.clone();
         }
         // A missing file is not cached (FastDL may deliver it later); only a decode failure is.
-        let bytes = vfs?.read_bytes(&key).ok()?;
+        // `S_LoadSound` (hw.dll 0x101ff610) looks in sound/ first, then takes the name as it is.
+        let vfs = vfs?;
+        let bare = key.strip_prefix("sound/").unwrap_or(&key);
+        let bytes = vfs
+            .read_bytes(&key)
+            .or_else(|_| vfs.read_bytes(bare))
+            .ok()?;
         self.insert_cached_wav(path, &bytes);
         self.wav_cache[&key].clone()
     }
@@ -766,12 +771,10 @@ impl AudioEngine {
             .unwrap_or_else(|_| "Audio mixer busy\n".to_string())
     }
 
-    pub fn play_ui_click(&mut self, vfs: Option<&Vfs>, master_volume: f32) {
-        self.play_2d(vfs, "UI/buttonclick.wav", 0.55 * master_volume);
-    }
-
+    /// A menu sound: the surface of hw.dll (0x1022e720) hands it to the play-by-name call at
+    /// full volume.
     pub fn play_ui_sound(&mut self, vfs: Option<&Vfs>, path: &str) {
-        self.play_2d(vfs, path, 0.7);
+        self.play_by_name(vfs, path, 1.0);
     }
 
     pub fn sync_menu_music(
@@ -960,9 +963,10 @@ impl AudioEngine {
         }
     }
 
-    /// Console `speak` and `spk` (`hw.dll` `0x101fdd50`): a sentence by `!name`, or the words
-    /// themselves, at full volume on the view entity.
-    pub fn play_sentence(&mut self, vfs: Option<&Vfs>, spec: &str) {
+    /// Console `speak` and `spk` (`hw.dll` `0x101fdd50`, `0x101fe080`): a sentence by `!name`, or
+    /// the words themselves, at full volume on the view entity. `spk` (`reliable`) takes a static
+    /// channel, where nothing cuts it off; a second `speak` takes the place of the first.
+    pub fn play_sentence(&mut self, vfs: Option<&Vfs>, spec: &str, reliable: bool) {
         let spec = spec.trim();
         if spec.is_empty() {
             return;
@@ -976,7 +980,11 @@ impl AudioEngine {
         let start = SoundStart::by_name(
             spec,
             self.view_entity,
-            CHAN_SPEAK,
+            if reliable {
+                cs_clientcore::sound::chan::STATIC
+            } else {
+                CHAN_SPEAK
+            },
             Vec3::ZERO,
             1.0,
             1.0,
@@ -984,7 +992,7 @@ impl AudioEngine {
         );
         let _ = self.try_send(AudioCommand::StartSound {
             start,
-            is_static: false,
+            is_static: reliable,
             sample,
         });
     }
@@ -1440,10 +1448,25 @@ mod tests {
             let (mut engine, mut offline) = AudioEngine::new_offline();
             engine.set_sentences(SentenceTable::parse("HELLO vox/hello"));
             assert!(engine.insert_cached_wav("vox/hello.wav", &dc_wav()));
-            engine.play_sentence(None, spec);
+            engine.play_sentence(None, spec, false);
             let mut out = vec![0.0f32; 512];
             offline.mix_samples(&mut out);
             assert!(rms(&out) > 0.05, "{spec}");
+        }
+    }
+
+    #[test]
+    fn a_second_spk_joins_the_first_and_a_second_speak_replaces_it() {
+        for (reliable, voices) in [(true, 2), (false, 1)] {
+            let (mut engine, mut offline) = AudioEngine::new_offline();
+            for name in ["vox/a.wav", "vox/b.wav"] {
+                assert!(engine.insert_cached_wav(name, &dc_wav()));
+            }
+            engine.play_sentence(None, "vox/a", reliable);
+            engine.play_sentence(None, "vox/b", reliable);
+            offline.mix_samples(&mut vec![0.0f32; 64]);
+            let (dynamic, statics) = offline.active_channel_counts();
+            assert_eq!(dynamic + statics, voices, "reliable: {reliable}");
         }
     }
 
@@ -1566,7 +1589,7 @@ mod tests {
             sine_wav(220.0, 1_500),
         );
         files.insert(
-            "sound/ui/buttonclick.wav".to_string(),
+            "sound/ui/launch_selectmenu.wav".to_string(),
             sine_wav(880.0, 1_000),
         );
         files.insert(
@@ -1599,11 +1622,11 @@ mod tests {
         let warmed = engine.warmup_precache(&vfs, &precache);
         assert_eq!(
             warmed, 3,
-            "expected ak47, pl_step1, and ui/buttonclick warmed"
+            "expected ak47, pl_step1, and ui/launch_selectmenu warmed"
         );
         assert!(engine.is_wav_cached("weapons/ak47-1.wav"));
         assert!(engine.is_wav_cached("player/pl_step1.wav"));
-        assert!(engine.is_wav_cached("UI/buttonclick.wav"));
+        assert!(engine.is_wav_cached("UI/launch_selectmenu.wav"));
         assert!(
             !engine.is_wav_cached("ambience/wind_long.wav"),
             "ambient loops are decoded lazily, not eagerly warmed"
@@ -1614,7 +1637,7 @@ mod tests {
         engine.set_params(1.0, 0.25, true, 0.0, true, true, 0.5, true, 2.0);
         engine.play_2d(Some(&vfs), "weapons/ak47-1.wav", 1.0);
         engine.play_2d(Some(&vfs), "player/pl_step1.wav", 0.8);
-        engine.play_ui_click(Some(&vfs), 1.0);
+        engine.play_ui_sound(Some(&vfs), "UI/launch_selectmenu.wav");
         assert_eq!(
             reads.load(Ordering::Relaxed),
             reads_after_warmup,

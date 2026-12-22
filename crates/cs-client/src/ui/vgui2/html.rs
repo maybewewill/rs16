@@ -557,7 +557,7 @@ pub fn paint_html_doc_vgui(
     let prev_item_spacing = ui.spacing().item_spacing;
     ui.spacing_mut().item_spacing = Vec2::ZERO;
 
-    for (b_idx, block) in doc.blocks.iter().enumerate() {
+    for block in &doc.blocks {
         // A bullet item is a paragraph that starts with a `U+2022` span drawn by the same
         // hinted scheme font as its text.
         let bullet_spans: Vec<HtmlSpan>;
@@ -598,7 +598,7 @@ pub fn paint_html_doc_vgui(
                 ui.with_layout(layout.with_main_wrap(true), |ui| {
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
                     let wrap_w = ui.max_rect().width().max(8.0);
-                    for (s_idx, sp) in spans.iter().enumerate() {
+                    for sp in spans {
                         let font = WebFont {
                             families: doc.font_families.clone(),
                             pixels: sp.size.round() as u32,
@@ -620,7 +620,7 @@ pub fn paint_html_doc_vgui(
                             .unwrap_or_else(|| (sp.size * 1.25).round().max(ascent + descent));
                         let baseline = ((row_h - ascent - descent) * 0.5).floor() + ascent;
                         let tokens = wrap_tokens(&sp.text, wrap_w, &mut |t| measure_v(t).0);
-                        for (t_idx, (word, spaces, word_w)) in tokens.iter().enumerate() {
+                        for (word, spaces, word_w) in &tokens {
                             let sz = Vec2::new((word_w + *spaces as f32 * space_w).max(1.0), row_h);
                             let (rect, resp) = ui.allocate_exact_size(
                                 sz,
@@ -633,8 +633,6 @@ pub fn paint_html_doc_vgui(
                             let pen = rect.min + Vec2::new(0.0, baseline);
                             let mut col = text_col;
                             if let Some(ref url) = sp.link {
-                                let id = format!("html_link_{b_idx}_{s_idx}_{t_idx}");
-                                runtime.track_interactive(&id, &resp);
                                 if resp.hovered() {
                                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                 }

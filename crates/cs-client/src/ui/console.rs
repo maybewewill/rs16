@@ -277,7 +277,6 @@ impl ConsoleUi {
                     ui.make_persistent_id("cs16_con_close"),
                     Sense::click(),
                 );
-                runtime.track_interactive("cs16_vgui_console_close", &close_resp);
                 let close_down = close_resp.is_pointer_button_down_on();
                 let close_bg = if close_down {
                     palette.window_bg
@@ -777,7 +776,6 @@ impl ConsoleUi {
                     ui.make_persistent_id("console_submit_btn"),
                     Sense::click(),
                 );
-                runtime.track_interactive("console_submit_btn", &submit_resp);
                 let sub_down = submit_resp.is_pointer_button_down_on();
                 let sub_bg = if sub_down {
                     palette.window_bg

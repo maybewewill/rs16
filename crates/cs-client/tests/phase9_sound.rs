@@ -940,7 +940,7 @@ fn lock_free_audio_engine_predecodes_and_warms_signon_precache() {
     let vfs = Vfs::from_memory([
         ("sound/weapons/ak47-1.wav".to_string(), ak_wav),
         ("sound/player/pl_step1.wav".to_string(), step_wav),
-        ("sound/ui/buttonclick.wav".to_string(), ui_wav),
+        ("sound/ui/launch_selectmenu.wav".to_string(), ui_wav),
     ]);
     let mut precache = PrecacheTables::default();
     precache.sounds.insert(
@@ -964,7 +964,7 @@ fn lock_free_audio_engine_predecodes_and_warms_signon_precache() {
     assert_eq!(warmed, 3);
     assert!(engine.is_wav_cached("weapons/ak47-1.wav"));
     assert!(engine.is_wav_cached("player/pl_step1.wav"));
-    assert!(engine.is_wav_cached("ui/buttonclick.wav"));
+    assert!(engine.is_wav_cached("ui/launch_selectmenu.wav"));
 
     // Play without passing VFS: must succeed purely from pre-decoded `Arc<DecodedWav>` cache!
     engine.set_params(1.0, 0.25, true, 0.0, true, true, 0.5, true, 2.0);

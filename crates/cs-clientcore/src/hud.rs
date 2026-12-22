@@ -1276,6 +1276,9 @@ impl HudState {
             // until the server sends it (client.dll 0x100456b0); health and ammo stay (assumption).
             CsUserMsg::ResetHud => {
                 self.hud_resets = self.hud_resets.saturating_add(1);
+                // `CHudAmmo::Reset` (client.dll 0x100456e0) keeps only the crosshair bit. A spawn
+                // sends `HideWeapon` again, `fullupdate` does not.
+                self.hidden &= 1 << 6;
                 self.money = 0;
                 self.money_flash = false;
                 self.pickups.clear();
@@ -2107,6 +2110,9 @@ mod tests {
         assert!(h.bar.is_none() && h.radar.is_empty() && h.center_print.is_none());
         assert_eq!((h.health, h.money), (100, 0));
         assert_eq!(h.hud_resets, 1);
+        h.handle(&um("HideWeapon", CsUserMsg::HideWeapon(0x7f)), 0.0);
+        h.handle(&um("ResetHUD", CsUserMsg::ResetHud), 0.0);
+        assert_eq!(h.hidden, 0x40);
     }
 
     #[test]

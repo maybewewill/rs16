@@ -47,7 +47,7 @@ evidence = "crates/cs-client/src/audio/wav.rs::decode_wav, parse_wav_loop_points
 [[item]]
 id = "sound_sentences_txt_and_vox"
 status = "tested"
-evidence = "crates/cs-client/src/audio/sentences.rs; crates/cs-client/src/audio/mixer.rs::start_vox_words; crates/cs-client/tests/phase9_sound.rs::sentences_txt_and_vox_concatenation, gameplay_sound_events_radio_c4_footsteps_and_roomtype_drive_mixer"
+evidence = "crates/cs-client/src/audio/sentences.rs; crates/cs-client/src/audio/native.rs::play_sentence, tests::speak_takes_a_sentence_name_or_plain_words, tests::a_second_spk_joins_the_first_and_a_second_speak_replaces_it; crates/cs-client/tests/phase9_sound.rs::sentences_txt_and_vox_concatenation, gameplay_sound_events_radio_c4_footsteps_and_roomtype_drive_mixer"
 
 [[item]]
 id = "sound_roomtype_dsp_and_env_sound"
@@ -62,7 +62,7 @@ evidence = "crates/cs-game/src/env.rs (volstart/pitch/fadein/fadeout/spinup/spin
 [[item]]
 id = "sound_soundfade_and_stopsound"
 status = "tested"
-evidence = "crates/cs-client/src/audio/mixer.rs (SoundFadeState, stop_channel, stop_all); crates/cs-proto48/src/messages.rs::tests::voice_roomtype_stopsound_roundtrip; crates/cs-client/tests/phase9_sound.rs::soundfade_attenuates_and_recovers_master_gain, channels_priorities_alter_and_stopsound"
+evidence = "crates/cs-client/src/audio/mixer.rs (SoundFadeState, stop_channel, stop_all); crates/cs-proto48/src/messages.rs::tests::voice_roomtype_stopsound_roundtrip; crates/cs-client/tests/phase9_sound.rs::soundfade_leaves_the_mix_alone, channels_priorities_alter_and_stopsound"
 
 [[item]]
 id = "sound_cdtrack_and_mp3_commands"

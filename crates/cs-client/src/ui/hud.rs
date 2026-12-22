@@ -1443,6 +1443,9 @@ pub struct HudExtrasContext<'a> {
     pub hud_deathnotice_time: f32,
     /// The kill feed is not drawn while the scoreboard is open.
     pub scoreboard_open: bool,
+    /// A window of the game is open: MOTD, team, class or buy menu (the viewport's current menu,
+    /// client.dll 0x100b32e0).
+    pub window_open: bool,
     pub cl_radartype: bool,
     pub observer_mode: i32,
     pub con_color: [u8; 3],
@@ -1473,6 +1476,7 @@ impl Default for HudExtrasContext<'_> {
             hud_saytext_internal: true,
             hud_deathnotice_time: 6.0,
             scoreboard_open: false,
+            window_open: false,
             cl_radartype: false,
             observer_mode: 0,
             con_color: [255, 180, 30],
@@ -2429,10 +2433,11 @@ fn draw_cs16_hud_impl(
         }
     }
 
-    // 9. Top-right: flashlight icon + clipped battery sprite (`FUN_1004a0a0`), then killfeed.
+    // 9. Top-right: flashlight icon + clipped battery sprite (`FUN_1004a0a0`), then killfeed. The
+    // icon is there with the light off and a full battery too: `mp_flashlight 0` hides it.
     let show_flashlight = hud.alive
-        && (state.hidden & (HIDEHUD_FLASHLIGHT | HIDEHUD_ALL)) == 0
-        && (state.flashlight_on || state.flash_battery < 100);
+        && !extras.window_open
+        && (state.hidden & (HIDEHUD_FLASHLIGHT | HIDEHUD_ALL)) == 0;
     if show_flashlight {
         let flash_a = if state.flashlight_on { 225 } else { 100 };
         let flash_base = if state.flash_battery < 20 {
@@ -4247,6 +4252,60 @@ mod tests {
         assert_eq!(painted(false, 0, false), (Some(55.0), Some(675.0)));
         assert_eq!(painted(true, 0, true).0, None, "under the scoreboard");
         assert_eq!(painted(false, 4, false), (None, None), "a spectator");
+    }
+
+    /// client.dll 0x1004a0a0: only the hide flags, an open window and the suit decide.
+    #[test]
+    fn the_flashlight_icon_shows_unless_the_server_hides_it() {
+        let names = BTreeMap::new();
+        let owned = HashSet::new();
+        let shapes = |hidden: u8, window_open: bool, alive: bool| {
+            let state = HudState {
+                hidden,
+                ..HudState::default()
+            };
+            let view = HudView {
+                hud: &state,
+                now: 11.0,
+                time_sec: 11.0,
+                names: &names,
+                owned: &owned,
+                feed: &[],
+                chat: &[],
+                center: None,
+                weapon_switch_timer: 0.0,
+                alive,
+                scoped: false,
+                eye: Vec3::ZERO,
+                yaw_deg: 0.0,
+                underwater_tint: None,
+            };
+            let extras = HudExtrasContext {
+                hud_draw: true,
+                window_open,
+                ..HudExtrasContext::default()
+            };
+            let ctx = egui::Context::default();
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                ..Default::default()
+            });
+            draw_cs16_hud_with_extras(&ctx, None, &view, &extras);
+            let mut out = ctx.end_pass();
+            out.textures_delta.clear();
+            let corner = Rect::from_min_max(Pos2::new(1200.0, 0.0), Pos2::new(1280.0, 80.0));
+            out.shapes
+                .iter()
+                .filter(
+                    |s| matches!(&s.shape, egui::Shape::Rect(r) if corner.contains_rect(r.rect)),
+                )
+                .count()
+        };
+        assert_eq!(shapes(0, false, true), 1);
+        assert_eq!(shapes(HIDEHUD_FLASHLIGHT, false, true), 0);
+        assert_eq!(shapes(HIDEHUD_ALL, false, true), 0);
+        assert_eq!(shapes(0, true, true), 0, "under a menu window");
+        assert_eq!(shapes(0, false, false), 0, "no suit");
     }
 
     #[test]

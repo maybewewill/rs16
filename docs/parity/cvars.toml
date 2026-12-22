@@ -1514,6 +1514,11 @@ status = "tested"
 evidence = "crates/cs-cvar/src/lib.rs::tests::bindtoggle_incrementvar_multvar_condump_userinfo_and_classic_defaults; crates/cs-client/tests/phase9_sound.rs::classic_audio_defaults_and_resampling_and_sound_list"
 
 [[item]]
+id = "host_limitlocal"
+status = "tested"
+evidence = "crates/cs-clientcore/src/cvars.rs (default 0, hw.dll); crates/cs-clientcore/tests/connection.rs, crates/cs-clientcore/tests/net_commands.rs (cl_cmdrate holds commands back on this machine only with 1)"
+
+[[item]]
 id = "hostage_ai_enable"
 status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
@@ -1561,7 +1566,7 @@ evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, 
 [[item]]
 id = "hud_deathnotice_time"
 status = "tested"
-evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-client/src/ui/hud.rs::tests::deathnotice_and_saytext_expire_and_respect_zero_cvar; crates/cs-client/src/app.rs::tests::hud_feeds_expire_respects_zero_deathnotice_and_saytext; crates/cs-client/tests/phase10_ui.rs::screen5_goldsrc_cvars_registered"
+evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-client/src/ui/hud.rs::tests::deathnotice_expires_and_respects_zero_cvar; crates/cs-client/src/app.rs::tests::hud_feeds_expire_respects_zero_deathnotice; crates/cs-client/tests/phase10_ui.rs::screen5_goldsrc_cvars_registered"
 
 [[item]]
 id = "hud_draw"

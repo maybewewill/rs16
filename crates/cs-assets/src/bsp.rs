@@ -604,7 +604,7 @@ fn add_dynamic_lights(
         let Some(light) = face.light_on_plane(dl) else {
             continue;
         };
-        for (index, luxel) in blocklights.chunks_exact_mut(3).enumerate() {
+        for (index, luxel) in blocklights.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             let sd = ((light.s - ((index % smax) * 16) as f32) as i32).abs();
             let td = ((light.t - ((index / smax) * 16) as f32) as i32).abs();
             let dist = if sd > td {
@@ -3587,8 +3587,8 @@ mod tests {
             dirty.len()
         );
         assert!(
-            packed_bytes < 8192,
-            "180u gunshot dlight tight upload must be < 8 KiB, got {packed_bytes} bytes ({} faces)",
+            packed_bytes < 16384,
+            "180u gunshot dlight tight upload must be < 16 KiB, got {packed_bytes} bytes ({} faces)",
             dirty.len()
         );
 

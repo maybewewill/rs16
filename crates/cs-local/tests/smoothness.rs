@@ -65,10 +65,14 @@ struct Report {
     errors: Vec<f32>,
     /// Client clock less the time of the newest update, in seconds.
     clock: Vec<f64>,
-    /// The drawn speed of a bot over its mean speed in the frames around.
+    /// The drawn speed of a bot over its speed on the server, while that is steady.
     bots: Vec<f64>,
-    /// How old the shown bot positions are, in seconds.
-    age: Vec<f64>,
+    /// The same for where the original draws it.
+    original: Vec<f64>,
+    /// How far a bot is drawn from where the original draws it, in units.
+    off: Vec<f64>,
+    /// Seconds between two commands of a bot.
+    commands: Vec<f64>,
 }
 
 fn quantile(v: &[f64], q: f64) -> f64 {
@@ -82,22 +86,28 @@ fn spread(v: &[f64]) -> f64 {
     (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / v.len() as f64).sqrt()
 }
 
-/// When the bot was where it is drawn, from its positions on the server (newest last).
-fn time_at(path: &[(f64, Vec3)], drawn: Vec3) -> Option<f64> {
-    let mut best: Option<(f32, f64)> = None;
-    for w in path.windows(2) {
-        let ((t0, a), (t1, b)) = (w[0], w[1]);
-        let ab = b - a;
-        if ab.length_squared() < 0.01 {
-            continue;
-        }
-        let f = ((drawn - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0);
-        let off = (a + ab * f).distance(drawn);
-        if best.is_none_or(|(o, _)| off < o) {
-            best = Some((off, t0 + (t1 - t0) * f64::from(f)));
-        }
-    }
-    best.filter(|(off, _)| *off < 1.0).map(|(_, t)| t)
+/// What a bot was after one of its commands.
+#[derive(Clone, Copy)]
+struct Moved {
+    time: f64,
+    origin: Vec3,
+    velocity: Vec3,
+}
+
+/// `CL_PureOrigin` (hw.dll `0x101a0a10`): where the original draws a player at `at`.
+fn original_origin(path: &[Moved], at: f64) -> Vec3 {
+    let newer = path.partition_point(|m| m.time < at);
+    let next = newer.clamp(1, path.len() - 1);
+    let (a, b) = (path[next - 1], path[next]);
+    let f = ((at - a.time) / (b.time - a.time)).clamp(0.0, 1.2);
+    a.origin + (b.origin - a.origin) * f as f32
+}
+
+/// The speed of a bot that has run straight on for all of `path`.
+fn steady_speed(path: &[Moved]) -> Option<f64> {
+    let v = path.last()?.velocity;
+    let steady = path.iter().all(|m| m.velocity.distance(v) < 2.0);
+    (steady && v.length() > 200.0).then(|| f64::from(v.length()))
 }
 
 fn play(fps: f64) -> Report {
@@ -106,8 +116,9 @@ fn play(fps: f64) -> Report {
     let mut report = Report::default();
     let (mut elapsed, mut remainder) = (0.0, 0.0);
     let mut last: Option<(Vec3, f64)> = None;
-    let mut drawn: BTreeMap<u16, Vec<(f64, Vec3)>> = BTreeMap::new();
-    let mut paths: BTreeMap<u16, Vec<(f64, Vec3)>> = BTreeMap::new();
+    let mut paths: BTreeMap<u16, Vec<Moved>> = BTreeMap::new();
+    let mut drawn: BTreeMap<u16, (f64, Vec3, Vec3)> = BTreeMap::new();
+    let mut apart = 0.0;
     while elapsed < SECONDS {
         let dt = jitter.frame(fps);
         elapsed += dt;
@@ -130,68 +141,84 @@ fn play(fps: f64) -> Report {
         });
         game.frame(dt);
 
-        let predictor = game.connection().predictor();
-        if let Some(check) = predictor.checks().back() {
-            report.errors.push(check.error);
-        }
-        let p = predictor.prediction();
-        assert!(p.predicted);
-        let (origin, speed) = (p.simorg, f64::from(p.simvel.truncate().length()));
-        if let Some((from, before)) = last
-            && speed > 150.0
-            && before > 150.0
-            && msec > 0.0
-        {
-            let moved = f64::from((origin - from).truncate().length());
-            report.steps.push(moved / (speed * msec / 1000.0));
-        }
-        last = Some((origin, speed));
-
-        let time = game.server().sv_time();
-        let clock = &game.connection().frames().clock;
-        report.clock.push(clock.time - clock.mtime[0]);
+        let (now, clock_time) = {
+            let clock = &game.connection().frames().clock;
+            report.clock.push(clock.time - clock.mtime[0]);
+            (elapsed, clock.time)
+        };
+        let origin = game.connection().predictor().prediction().simorg;
         let local = game.connection().player_slot().expect("slot") + 1;
         for number in (1..=game.server().edicts().max_clients()).filter(|n| *n != local) {
             let edict = game.server().edicts().client(number - 1);
-            if let Some(ent) = game.server().edicts().get(edict)
-                && ent.vars.health > 0.0
+            let Some(ent) = game.server().edicts().get(edict) else {
+                continue;
+            };
+            // Whoever runs into a bot is stopped where the server has it, not where it is drawn.
+            if ent.vars.origin.distance(origin) < 120.0 {
+                apart = now + 0.5;
+            }
+            let path = paths.entry(u16::from(number)).or_default();
+            // An update carries whole milliseconds in hundredths of a second
+            // (`SV_AddToFullPack`, `DT_TIMEWINDOW_8`).
+            let millis = (f64::from(ent.vars.animtime) * 1000.0).trunc() / 1000.0;
+            let time = f64::from((millis as f32 * 100.0).trunc() / 100.0);
+            if let Some(last) = path.last()
+                && last.time != time
             {
-                let path = paths.entry(u16::from(number)).or_default();
-                path.push((time, ent.vars.origin));
-                path.retain(|(t, _)| time - t < 0.4);
+                report.commands.push(time - last.time);
+            }
+            if path.last().is_none_or(|last| last.time != time) {
+                path.push(Moved {
+                    time,
+                    origin: ent.vars.origin,
+                    velocity: ent.vars.velocity,
+                });
+                path.retain(|m| time - m.time < 0.3);
             }
         }
+
+        let predictor = game.connection().predictor();
+        let p = predictor.prediction();
+        assert!(p.predicted);
+        let speed = f64::from(p.simvel.truncate().length());
+        if now > apart {
+            if let Some(check) = predictor.checks().back() {
+                report.errors.push(check.error);
+            }
+            if let Some((from, before)) = last
+                && speed > 150.0
+                && before > 150.0
+                && msec > 0.0
+            {
+                let moved = f64::from((origin - from).truncate().length());
+                report.steps.push(moved / (speed * msec / 1000.0));
+            }
+        }
+        last = Some((origin, speed));
+
         let shown = game.connection_mut().frames_mut().emit(&EmitInputs {
             simorg: Some(origin),
             standing_on: None,
         });
+        let before = std::mem::take(&mut drawn);
         for e in &shown.entities {
-            let Some(path) = paths.get(&e.number) else {
+            // Before, the client sent no commands, so updates came again and the rounded times
+            // of a bot's commands with them.
+            let at = clock_time - 0.1;
+            let Some(path) = paths.get(&e.number).filter(|_| now > 0.5) else {
                 continue;
             };
-            drawn.entry(e.number).or_default().push((time, e.origin));
-            if path.last().is_none_or(|(t, _)| *t < time) {
+            let expected = original_origin(path, at);
+            drawn.insert(e.number, (clock_time, e.origin, expected));
+            let Some((then, from, expected_from)) = before.get(&e.number) else {
                 continue;
-            }
-            let moving = path
-                .first()
-                .is_some_and(|(_, o)| o.distance(e.origin) > 20.0);
-            if moving && let Some(t) = time_at(path, e.origin) {
-                report.age.push(time - t);
-            }
-        }
-    }
-    for path in drawn.values() {
-        // A mean over about 0.1 s.
-        let half = (fps * 0.05) as usize;
-        for i in half + 1..path.len().saturating_sub(half) {
-            let speed = |a: usize, b: usize| {
-                let gone: f32 = (a + 1..=b).map(|k| path[k].1.distance(path[k - 1].1)).sum();
-                f64::from(gone) / (path[b].0 - path[a].0)
             };
-            let mean = speed(i - half - 1, i + half);
-            if (150.0..400.0).contains(&mean) {
-                report.bots.push(speed(i - 1, i) / mean);
+            report.off.push(f64::from(e.origin.distance(expected)));
+            if let Some(speed) = steady_speed(path) {
+                let even = speed * (clock_time - then);
+                report.bots.push(f64::from(e.origin.distance(*from)) / even);
+                let moved = expected.distance(*expected_from);
+                report.original.push(f64::from(moved) / even);
             }
         }
     }
@@ -205,27 +232,47 @@ fn a_game_with_bots_is_smooth_at_every_frame_rate() {
         let worst = r.errors.iter().copied().fold(0.0, f32::max);
         eprintln!(
             "{fps} fps: steps {} spread {:.4}; error max {worst:.4}; clock {:.2}..{:.2} ms; \
-             bot steps {} spread {:.3}, {:.2}..{:.2}; age {:.1}..{:.1} ms, spread {:.2}",
+             bot commands {:.1}..{:.1} ms; bot steps {} mean {:.3} spread {:.3}, {:.2}..{:.2}, \
+             original spread {:.3}; off {:.3}, max {:.3}",
             r.steps.len(),
             spread(&r.steps),
             quantile(&r.clock, 0.0) * 1e3,
             quantile(&r.clock, 1.0) * 1e3,
+            quantile(&r.commands, 0.01) * 1e3,
+            quantile(&r.commands, 0.99) * 1e3,
             r.bots.len(),
+            r.bots.iter().sum::<f64>() / r.bots.len() as f64,
             spread(&r.bots),
             quantile(&r.bots, 0.01),
             quantile(&r.bots, 0.99),
-            quantile(&r.age, 0.01) * 1e3,
-            quantile(&r.age, 0.99) * 1e3,
-            spread(&r.age) * 1e3,
+            spread(&r.original),
+            quantile(&r.off, 0.5),
+            quantile(&r.off, 1.0),
         );
         // Enough of everything was seen.
-        assert!(r.steps.len() > 500 && r.errors.len() > 500);
-        assert!(r.bots.len() > 1000 && r.age.len() > 1000);
+        assert!(r.steps.len() > 300 && r.errors.len() > 300);
+        assert!(r.bots.len() > 100 && r.off.len() > 1000);
         assert!(
-            spread(&r.steps) < 0.03,
+            spread(&r.steps) < 0.01,
             "{fps} fps: the player's steps are uneven"
         );
-        assert!(worst < 1.0, "{fps} fps: prediction error {worst}");
+        assert!(worst < 0.2, "{fps} fps: prediction error {worst}");
+        // The rest is the rounding of an origin to 1/32 unit on the way.
+        assert!(
+            quantile(&r.off, 1.0) < 0.1,
+            "{fps} fps: a bot is not drawn where the original draws it"
+        );
+        assert!(
+            (spread(&r.bots) - spread(&r.original)).abs() < 0.02,
+            "{fps} fps: the bots' steps are less even than the original's"
+        );
+        // One command every 1/30 s, at the first frame after it.
+        let frames = 1.0 / fps;
+        let mean = r.commands.iter().sum::<f64>() / r.commands.len() as f64;
+        assert!(
+            (1.0 / 30.0 - 0.001..1.0 / 30.0 + 1.5 * frames).contains(&mean),
+            "{fps} fps: a bot runs a command every {mean} s"
+        );
         // Before, the clock ran up to 32 ms off.
         assert!(
             r.clock.iter().all(|c| c.abs() < 0.001),

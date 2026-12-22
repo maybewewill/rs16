@@ -25,7 +25,7 @@ use egui::{Color32, CornerRadius, Pos2, Rect, ScrollArea, Sense, Stroke, Texture
 use crate::ui::parse_rgb;
 use crate::ui::vgui_theme::VguiPalette;
 use crate::ui::vgui2::{
-    TrackerCtx, VguiRuntime, draw_tracker_button_rect, draw_tracker_check_button_rect,
+    TrackerCtx, VguiRuntime, VguiUiSound, draw_tracker_button_rect, draw_tracker_check_button_rect,
     draw_tracker_close_button, draw_tracker_combo_box_rect, draw_tracker_list_panel_rect,
     draw_tracker_slider_rect, draw_tracker_text_entry_rect, paint_tracker_bevel_rect,
     paint_tracker_label_rect, paint_tracker_title,
@@ -986,7 +986,6 @@ impl OptionsUi {
                     );
                     let tid = ui.make_persistent_id(("opt_tab", label));
                     let tresp = ui.interact(tab_rect, tid, Sense::click());
-                    runtime.track_interactive(&format!("opt_tab_{label}"), &tresp);
 
                     let tp = ui.painter();
                     tp.rect_filled(tab_rect, CornerRadius::ZERO, tc.palette.control_bg);
@@ -1387,6 +1386,7 @@ impl OptionsUi {
         {
             self.adv_snapshot = Some(self.capture_advanced_snapshot(cvars));
             self.advanced_open = true;
+            rt.push_ui_sound(VguiUiSound::DialogOpen);
         }
 
         // Right side: Crosshair appearance (`CrosshairLabel`, `CrosshairImage`, Size, Color, Translucent)
@@ -2812,6 +2812,7 @@ impl OptionsUi {
         .clicked()
         {
             self.content_dialog_open = true;
+            rt.push_ui_sound(VguiUiSound::DialogOpen);
         }
 
         let (cl_desc, _, _, align) = label_or("ContentlockLabel", "#GameUI_ContentLockLabel");
