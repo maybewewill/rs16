@@ -47,18 +47,34 @@ fn stereo_channel_rms(interleaved: &[f32], channel: usize) -> f32 {
     rms(&vals)
 }
 
+/// An unsigned 8-bit mono WAV, the kind that follows a pitch.
+fn wav8(sample_rate: u32, pcm: &[i16]) -> Vec<u8> {
+    let data: Vec<u8> = pcm.iter().map(|&s| ((s >> 8) + 128) as u8).collect();
+    let mut out = b"RIFF".to_vec();
+    out.extend((36 + data.len() as u32).to_le_bytes());
+    out.extend(b"WAVEfmt ");
+    out.extend(16u32.to_le_bytes());
+    out.extend([1u16, 1].iter().flat_map(|v| v.to_le_bytes()));
+    out.extend([sample_rate; 2].iter().flat_map(|v| v.to_le_bytes()));
+    out.extend([1u16, 8].iter().flat_map(|v| v.to_le_bytes()));
+    out.extend(b"data");
+    out.extend((data.len() as u32).to_le_bytes());
+    out.extend(data);
+    out
+}
+
 #[test]
 fn wav_2d_playback_renders_pcm() {
     let pcm = sine_i16(22_050, 440.0, 4_000, 0.7);
     let wav = encode_test_wav_pcm16(22_050, 1, &pcm, None, None);
 
     let mut mixer = GoldSrcMixer::new();
-    mixer.set_volumes(1.0, 0.25);
+    mixer.set_volume(1.0);
     mixer.set_room_off(true);
     mixer.insert_cached_wav("ui/menu_click.wav", &wav);
 
     let start = SoundStart::by_name("ui/menu_click.wav", 1, 2, Vec3::ZERO, 1.0, 0.0, 100);
-    mixer.start_sound(None, &start, false, None);
+    mixer.start_sound(None, &start, false);
 
     let mut out = vec![0.0f32; (MIX_SAMPLE_RATE as usize / 20) * 2];
     mixer.mix_frames(&mut out);
@@ -92,30 +108,36 @@ fn wav_cue_and_smpl_loop_points_wrap() {
     assert_eq!((ls, le, sr), (500, 1_500, 22_050));
 
     let mut mixer = GoldSrcMixer::new();
-    mixer.set_volumes(1.0, 0.25);
+    mixer.set_volume(1.0);
     mixer.set_room_off(true);
-    mixer.insert_cached_wav("ambience/loop_hum.wav", &smpl_wav);
+    mixer.insert_cached_wav("ambience/loop_hum.wav", &cue_wav);
+    // Retail reads the first cue point only; a `smpl` loop is not known to it.
+    mixer.insert_cached_wav("ambience/smpl_hum.wav", &smpl_wav);
+    let once = SoundStart::by_name("ambience/smpl_hum.wav", 11, 6, Vec3::ZERO, 0.0, 0.0, 100);
+    mixer.start_sound(None, &once, false);
 
     let start = SoundStart::by_name("ambience/loop_hum.wav", 10, 6, Vec3::ZERO, 1.0, 0.0, 100);
-    mixer.start_sound(None, &start, false, None);
+    mixer.start_sound(None, &start, false);
 
-    // Mix 1 full second (~44,100 frames) so a 1500-frame WAV must wrap cleanly many times.
+    assert_eq!(mixer.active_channel_counts(), (0, 2));
+
+    // Mix 1 full second (22,050 frames) so a 4000-frame WAV must wrap cleanly many times.
     let mut out = vec![0.0f32; (MIX_SAMPLE_RATE as usize) * 2];
     mixer.mix_frames(&mut out);
 
     let tail = &out[out.len() - 4096..];
     assert!(
         rms(tail) > 0.15,
-        "looped smpl WAV must keep playing seamlessly in tail"
+        "looped cue WAV must keep playing seamlessly in tail"
     );
-    let (dyn_active, _) = mixer.active_channel_counts();
-    assert_eq!(dyn_active, 1);
+    // Channel 6 is the static one, whichever message brought the sound.
+    assert_eq!(mixer.active_channel_counts(), (0, 1));
 }
 
 #[test]
 fn channels_priorities_alter_and_stopsound() {
     let mut mixer = GoldSrcMixer::new();
-    mixer.set_volumes(1.0, 0.25);
+    mixer.set_volume(1.0);
     mixer.set_room_off(true);
     let tone = encode_test_wav_pcm16(22_050, 1, &sine_i16(22_050, 330.0, 44_100, 0.6), None, None);
     mixer.insert_cached_wav("weapons/test_fire.wav", &tone);
@@ -123,21 +145,22 @@ fn channels_priorities_alter_and_stopsound() {
     // 1. Same (entity, channel != 0) replaces existing slot; CHAN_AUTO (0) layers multiple.
     for _ in 0..4 {
         let s = SoundStart::by_name("weapons/test_fire.wav", 2, 0, Vec3::ZERO, 0.8, 0.0, 100);
-        mixer.start_sound(None, &s, false, None);
+        mixer.start_sound(None, &s, false);
     }
     assert_eq!(mixer.active_channel_counts(), (4, 0));
 
     let ch1_a = SoundStart::by_name("weapons/test_fire.wav", 2, 1, Vec3::ZERO, 0.8, 0.0, 100);
     let ch1_b = SoundStart::by_name("weapons/test_fire.wav", 2, 1, Vec3::ZERO, 0.4, 0.0, 100);
-    mixer.start_sound(None, &ch1_a, false, None);
-    mixer.start_sound(None, &ch1_b, false, None);
+    mixer.start_sound(None, &ch1_a, false);
+    mixer.start_sound(None, &ch1_b, false);
     assert_eq!(mixer.active_channel_counts(), (5, 0));
 
     // 2. SND_CHANGE_VOL and SND_CHANGE_PITCH modify active channel in-place without spawning a duplicate.
     let mut alter = SoundStart::by_name("weapons/test_fire.wav", 2, 1, Vec3::ZERO, 0.25, 0.0, 150);
     alter.flags = SND_FL_CHANGE_VOL | SND_FL_CHANGE_PITCH;
-    mixer.start_sound(None, &alter, false, None);
+    mixer.start_sound(None, &alter, false);
     assert_eq!(mixer.active_channel_counts(), (5, 0));
+    mixer.mix_frames(&mut [0.0f32; 64]);
     let (lg, rg) = mixer.channel_gains(2, 1).expect("altered channel exists");
     assert!((lg - 0.25).abs() < 0.03 && (rg - 0.25).abs() < 0.03);
 
@@ -145,7 +168,7 @@ fn channels_priorities_alter_and_stopsound() {
     let mut stop_flag =
         SoundStart::by_name("weapons/test_fire.wav", 2, 1, Vec3::ZERO, 0.0, 0.0, 100);
     stop_flag.flags = 1 << 5; // SND_STOP
-    mixer.start_sound(None, &stop_flag, false, None);
+    mixer.start_sound(None, &stop_flag, false);
     assert_eq!(mixer.active_channel_counts(), (4, 0));
 
     // Fill past MAX_DYNAMIC_CHANNELS + MAX_STATIC_CHANNELS to verify capped priority eviction.
@@ -159,7 +182,7 @@ fn channels_priorities_alter_and_stopsound() {
             0.0,
             100,
         );
-        mixer.start_sound(None, &s, false, None);
+        mixer.start_sound(None, &s, false);
     }
     for i in 0..(MAX_STATIC_CHANNELS + 8) {
         let s = SoundStart::by_name(
@@ -171,7 +194,7 @@ fn channels_priorities_alter_and_stopsound() {
             0.8,
             100,
         );
-        mixer.start_sound(None, &s, true, None);
+        mixer.start_sound(None, &s, true);
     }
     let (dyn_cnt, stat_cnt) = mixer.active_channel_counts();
     assert!(dyn_cnt <= MAX_DYNAMIC_CHANNELS);
@@ -184,7 +207,7 @@ fn channels_priorities_alter_and_stopsound() {
 #[test]
 fn goldsrc_distance_attenuation_and_stereo_pan() {
     let mut mixer = GoldSrcMixer::new();
-    mixer.set_volumes(1.0, 0.25);
+    mixer.set_volume(1.0);
     mixer.set_room_off(true);
     let tone = encode_test_wav_pcm16(22_050, 1, &sine_i16(22_050, 500.0, 22_050, 0.8), None, None);
     mixer.insert_cached_wav("player/step.wav", &tone);
@@ -195,7 +218,7 @@ fn goldsrc_distance_attenuation_and_stereo_pan() {
         local_entity: Some(1),
         waterlevel: 0,
     };
-    mixer.update_listener_and_entities(listener, &HashMap::new(), None);
+    mixer.update_listener_and_entities(listener, &HashMap::new());
 
     // 1. Source directly on listener's right ear -> right channel louder than left.
     let right_src = SoundStart::by_name(
@@ -207,7 +230,7 @@ fn goldsrc_distance_attenuation_and_stereo_pan() {
         0.8,
         100,
     );
-    mixer.start_sound(None, &right_src, false, None);
+    mixer.start_sound(None, &right_src, false);
     let (l_pan, r_pan) = mixer.channel_gains(10, 2).expect("right source active");
     assert!(
         r_pan > l_pan * 2.0,
@@ -238,8 +261,8 @@ fn goldsrc_distance_attenuation_and_stereo_pan() {
         0.8,
         100,
     );
-    mixer.start_sound(None, &near_src, false, None);
-    mixer.start_sound(None, &far_src, false, None);
+    mixer.start_sound(None, &near_src, false);
+    mixer.start_sound(None, &far_src, false);
     let (near_l, _) = mixer.channel_gains(11, 2).expect("near active");
     let (far_l, _) = mixer.channel_gains(12, 2).expect("far active");
     assert!(
@@ -253,7 +276,7 @@ fn goldsrc_spatialize_no_wall_occlusion_plus_timescale_and_duplicate_jitter() {
     use cs_client::audio::mixer::brush_model_sound_origin;
 
     let mut mixer = GoldSrcMixer::new();
-    mixer.set_volumes(1.0, 0.25);
+    mixer.set_volume(1.0);
     mixer.set_room_off(true);
     mixer.set_occlusion_factor(0.3);
     let tone = encode_test_wav_pcm16(22_050, 1, &sine_i16(22_050, 500.0, 22_050, 0.8), None, None);
@@ -265,24 +288,22 @@ fn goldsrc_spatialize_no_wall_occlusion_plus_timescale_and_duplicate_jitter() {
         local_entity: Some(1),
         waterlevel: 0,
     };
-    mixer.update_listener_and_entities(listener, &HashMap::new(), None);
+    mixer.update_listener_and_entities(listener, &HashMap::new());
 
     let occ_pos = Vec3::new(300.0, 0.0, 0.0);
     let clear = SoundStart::by_name("player/step.wav", 11, 1, occ_pos, 1.0, 0.8, 100);
-    mixer.start_sound(None, &clear, false, Some(&|_| false));
+    mixer.start_sound(None, &clear, false);
     let (c_l, _) = mixer.channel_gains(11, 1).unwrap();
 
     // Retail `hw.dll:FUN_101fd050` does not apply a 48-unit wall occlusion gain multiplier.
     let blocked = SoundStart::by_name("player/step.wav", 12, 1, occ_pos, 1.0, 0.8, 100);
-    mixer.start_sound(None, &blocked, false, Some(&|p| p.x > 250.0));
+    mixer.start_sound(None, &blocked, false);
     let (b_l, _) = mixer.channel_gains(12, 1).unwrap();
     assert!((b_l - c_l).abs() < 1e-6, "clear {c_l} vs blocked {b_l}");
 
-    // Retail CS 1.6 (`S_StartDynamicSound`) plays exact requested pitch with zero upward drift.
-    let first_jitter = mixer.channel_rate_jitter(11, 1).unwrap();
-    let dup_jitter = mixer.channel_rate_jitter(12, 1).unwrap();
-    assert_eq!(first_jitter, 1.0);
-    assert_eq!(dup_jitter, 1.0);
+    // Two copies in one frame keep their pitch; the second only starts a little further in.
+    assert_eq!(mixer.channel_pitch(11, 1), Some(100));
+    assert_eq!(mixer.channel_pitch(12, 1), Some(100));
 
     // Brush-model sound origin uses bbox center `origin + (mins + maxs) * 0.5`.
     assert_eq!(
@@ -296,18 +317,37 @@ fn goldsrc_spatialize_no_wall_occlusion_plus_timescale_and_duplicate_jitter() {
 }
 
 #[test]
+fn sixteen_bit_sounds_ignore_the_pitch() {
+    let mut mixer = GoldSrcMixer::new();
+    let short = encode_test_wav_pcm16(22_050, 1, &sine_i16(22_050, 440.0, 2_205, 0.8), None, None);
+    mixer.insert_cached_wav("weapons/famas-1.wav", &short);
+    let play = |mixer: &mut GoldSrcMixer, pitch: u8| {
+        mixer.stop_all();
+        let s = SoundStart::by_name("weapons/famas-1.wav", 20, 1, Vec3::ZERO, 1.0, 0.0, pitch);
+        mixer.start_sound(None, &s, false);
+        let mut out = vec![0.0f32; 2 * 2_000];
+        mixer.mix_frames(&mut out);
+        out
+    };
+    let normal = play(&mut mixer, 100);
+    assert!(rms(&normal) > 0.1);
+    let high = play(&mut mixer, 150);
+    // The first sample differs: it is the mean with what was mixed before.
+    assert_eq!(normal[8..], high[8..]);
+}
+
+#[test]
 fn goldsrc_fractional_pitch_shifting() {
     let mut mixer = GoldSrcMixer::new();
-    mixer.set_volumes(1.0, 0.25);
+    mixer.set_volume(1.0);
     mixer.set_room_off(true);
-    let short = encode_test_wav_pcm16(22_050, 1, &sine_i16(22_050, 440.0, 2_205, 0.8), None, None);
+    let short = wav8(22_050, &sine_i16(22_050, 440.0, 2_205, 0.8));
     mixer.insert_cached_wav("misc/short.wav", &short);
 
     mixer.start_sound(
         None,
         &SoundStart::by_name("misc/short.wav", 20, 1, Vec3::ZERO, 1.0, 0.0, 200),
         false,
-        None,
     );
     let mut tmp = vec![0.0f32; (MIX_SAMPLE_RATE as usize / 10) * 2];
     mixer.mix_frames(&mut tmp); // 100 ms: at 2x speed, a 100 ms WAV completes (~50 ms)
@@ -321,7 +361,6 @@ fn goldsrc_fractional_pitch_shifting() {
         None,
         &SoundStart::by_name("misc/short.wav", 21, 1, Vec3::ZERO, 1.0, 0.0, 50),
         false,
-        None,
     );
     mixer.mix_frames(&mut tmp); // 100 ms at 0.5x speed -> takes ~200 ms, still active
     assert_eq!(
@@ -337,7 +376,6 @@ fn goldsrc_fractional_pitch_shifting() {
         None,
         &SoundStart::by_name("misc/short.wav", 22, 1, Vec3::ZERO, 1.0, 0.0, 100),
         false,
-        None,
     );
     mixer.mix_frames(&mut tmp); // 100 ms WAV at 2.0x speed completes in ~50 ms
     assert_eq!(
@@ -361,9 +399,10 @@ fn sentences_txt_and_vox_concatenation() {
     assert!((words[0].volume - 0.8).abs() < 0.01);
     assert_eq!(words[0].start_pct, 10);
     assert_eq!(words[0].end_pct, 90);
-    assert!(words[0].pause_sec > 0.0);
-    assert_eq!(words[1].path, "vox/world.wav");
-    assert_eq!(words[1].pitch, 95);
+    // Retail speaks a comma: `_comma.wav` of the same directory is a word of its own.
+    assert_eq!(words[1].path, "vox/_comma.wav");
+    assert_eq!(words[2].path, "vox/world.wav");
+    assert_eq!(words[2].pitch, 95);
 
     assert_eq!(
         table.resolve("%!MRAD_FIREINHOLE").unwrap()[0].path,
@@ -371,24 +410,33 @@ fn sentences_txt_and_vox_concatenation() {
     );
 
     let mut mixer = GoldSrcMixer::new();
-    mixer.set_volumes(1.0, 1.0);
+    mixer.set_volume(1.0);
     mixer.set_room_off(true);
     let w1 = encode_test_wav_pcm16(22_050, 1, &sine_i16(22_050, 300.0, 2_205, 0.6), None, None);
     let w2 = encode_test_wav_pcm16(22_050, 1, &sine_i16(22_050, 600.0, 2_205, 0.6), None, None);
     mixer.insert_cached_wav("vox/hello.wav", &w1);
     mixer.insert_cached_wav("vox/world.wav", &w2);
 
-    let s = SoundStart::by_name("!TEST_SEQ", 0, 2, Vec3::ZERO, 1.0, 0.0, 100);
-    mixer.start_vox_words(None, &words, &s, false, None);
+    let comma = encode_test_wav_pcm16(22_050, 1, &[0; 2_205], None, None);
+    mixer.insert_cached_wav("vox/_comma.wav", &comma);
+    mixer.set_sentences(table);
 
-    // Mix across ~400ms so first word (0..67ms) + comma pause (67..217ms) + second word (217..322ms) all play.
+    let s = SoundStart::by_name("!TEST_SEQ", 0, 2, Vec3::ZERO, 1.0, 0.0, 100);
+    mixer.start_sound(None, &s, false);
+
+    // `s10 e90` cuts every word: hello until 60 ms, the comma, world from 120 to 180 ms.
     let mut buf = vec![0.0f32; ((MIX_SAMPLE_RATE as f32 * 0.40) as usize) * 2];
     mixer.mix_frames(&mut buf);
-    let first_rms = rms(&buf[..4000]);
-    let mid_start = ((MIX_SAMPLE_RATE as f32 * 0.23) as usize) * 2;
-    let mid_end = ((MIX_SAMPLE_RATE as f32 * 0.30) as usize) * 2;
+    let first_rms = rms(&buf[..2500]);
+    let mid_start = ((MIX_SAMPLE_RATE as f32 * 0.13) as usize) * 2;
+    let mid_end = ((MIX_SAMPLE_RATE as f32 * 0.165) as usize) * 2;
     let second_rms = rms(&buf[mid_start..mid_end]);
-    assert!(first_rms > 0.05 && second_rms > 0.05);
+    let pause = rms(&buf[(MIX_SAMPLE_RATE as usize / 14) * 2..(MIX_SAMPLE_RATE as usize / 10) * 2]);
+    assert!(
+        first_rms > 0.05 && second_rms > 0.05,
+        "{first_rms} {second_rms}"
+    );
+    assert!(pause < 1e-3, "{pause}");
 
     // Retail sentences.txt verification if HL1/CS1.6 is installed.
     if let Ok(vfs) = Vfs::discover(None, VfsConfig::default())
@@ -409,7 +457,7 @@ fn roomtype_29_presets_modulate_wet_reverb() {
     assert_eq!(NUM_ROOM_TYPES, 29);
     assert_eq!(ROOM_PRESETS.len(), 29);
 
-    let mut dsp = RoomDsp::new(MIX_SAMPLE_RATE);
+    let mut dsp = RoomDsp::new(44_100);
     for rt in 0..NUM_ROOM_TYPES as u16 {
         dsp.set_room_type(rt);
         assert_eq!(dsp.room_type(), usize::from(rt));
@@ -418,7 +466,7 @@ fn roomtype_29_presets_modulate_wet_reverb() {
     }
 
     // Feed an impulse followed by silence in Cavern 2 preset (24) -> measurable wet tail.
-    let mut rev = RoomDsp::new(MIX_SAMPLE_RATE);
+    let mut rev = RoomDsp::new(44_100);
     rev.set_room_type(24);
     let mut energy_after = 0.0f32;
     for i in 0..4_000 {
@@ -431,7 +479,7 @@ fn roomtype_29_presets_modulate_wet_reverb() {
     assert!(energy_after > 0.01, "preset 24 should generate reverb tail");
 
     // `room_off = true` disables wet reverb tail.
-    let mut off_dsp = RoomDsp::new(MIX_SAMPLE_RATE);
+    let mut off_dsp = RoomDsp::new(44_100);
     off_dsp.set_room_type(14);
     off_dsp.set_room_off(true);
     let mut off_tail = 0.0f32;
@@ -446,26 +494,26 @@ fn roomtype_29_presets_modulate_wet_reverb() {
 
     // Mixer integration of SoundCommand::RoomType.
     let mut mixer = GoldSrcMixer::new();
-    mixer.handle_sound_command(None, &SoundCommand::RoomType(18), None);
+    mixer.handle_sound_command(None, &SoundCommand::RoomType(18));
     assert_eq!(mixer.room_type(), 18);
 }
 
 #[test]
 fn underwater_muffling_lowpass_filters_audio() {
-    let mut uw_low = RoomDsp::new(MIX_SAMPLE_RATE);
+    let mut uw_low = RoomDsp::new(44_100);
     uw_low.set_underwater(true);
     let low_in: Vec<f32> = (0..4_000)
-        .map(|i| (2.0 * std::f32::consts::PI * 180.0 * i as f32 / MIX_SAMPLE_RATE as f32).sin())
+        .map(|i| (2.0 * std::f32::consts::PI * 180.0 * i as f32 / 44_100.0).sin())
         .collect();
     let low_out: Vec<f32> = low_in
         .iter()
         .map(|&x| uw_low.process_frame(x, x).0)
         .collect();
 
-    let mut uw_high = RoomDsp::new(MIX_SAMPLE_RATE);
+    let mut uw_high = RoomDsp::new(44_100);
     uw_high.set_underwater(true);
     let high_in: Vec<f32> = (0..4_000)
-        .map(|i| (2.0 * std::f32::consts::PI * 4_500.0 * i as f32 / MIX_SAMPLE_RATE as f32).sin())
+        .map(|i| (2.0 * std::f32::consts::PI * 4_500.0 * i as f32 / 44_100.0).sin())
         .collect();
     let high_out: Vec<f32> = high_in
         .iter()
@@ -477,9 +525,9 @@ fn underwater_muffling_lowpass_filters_audio() {
 }
 
 #[test]
-fn soundfade_attenuates_and_recovers_master_gain() {
+fn soundfade_leaves_the_mix_alone() {
     let mut mixer = GoldSrcMixer::new();
-    mixer.set_volumes(1.0, 0.25);
+    mixer.set_volume(1.0);
     mixer.set_room_off(true);
     let tone = encode_test_wav_pcm16(
         22_050,
@@ -493,7 +541,6 @@ fn soundfade_attenuates_and_recovers_master_gain() {
         None,
         &SoundStart::by_name("ambience/drone.wav", 1, 1, Vec3::ZERO, 1.0, 0.0, 100),
         false,
-        None,
     );
     mixer.handle_sound_command(
         None,
@@ -503,7 +550,6 @@ fn soundfade_attenuates_and_recovers_master_gain() {
             fade_out: 1,
             fade_in: 1,
         },
-        None,
     );
     let mut half_sec = vec![0.0f32; (MIX_SAMPLE_RATE as usize / 2) * 2];
     mixer.mix_frames(&mut half_sec); // t=0..0.5s
@@ -511,20 +557,10 @@ fn soundfade_attenuates_and_recovers_master_gain() {
     mixer.mix_frames(&mut held); // t=0.5..1.0s
     let mut muted = vec![0.0f32; (MIX_SAMPLE_RATE as usize / 2) * 2];
     mixer.mix_frames(&mut muted); // t=1.0..1.5s inside hold
-    assert!(
-        rms(&muted) < rms(&half_sec) * 0.1,
-        "soundfade hold must attenuate output"
-    );
-
-    // Advance through remainder of hold (1.5..2.0s) and fade_in (2.0..3.0s) into full recovery (3.0..3.5s).
-    let mut fade_in = vec![0.0f32; (MIX_SAMPLE_RATE as usize * 3 / 2) * 2];
-    mixer.mix_frames(&mut fade_in);
-    let mut recovered = vec![0.0f32; (MIX_SAMPLE_RATE as usize / 2) * 2];
-    mixer.mix_frames(&mut recovered);
-    assert!(
-        rms(&recovered) > rms(&half_sec) * 0.8,
-        "soundfade must recover gain after hold + fade_in"
-    );
+    // `hw.dll` keeps the message's numbers and its mixer never reads them.
+    for part in [&held, &muted] {
+        assert!((rms(part) - rms(&half_sec)).abs() < 0.01);
+    }
 }
 
 #[test]
@@ -582,9 +618,9 @@ fn gameplay_sound_events_radio_c4_footsteps_and_roomtype_drive_mixer() {
         MRAD_BOMBDEF radio/bombdef(v100)
         MRAD_RESCUED radio/rescued(v100)
     "#;
-    let sentences = SentenceTable::parse(script);
     let mut mixer = GoldSrcMixer::new();
-    mixer.set_volumes(1.0, 0.25);
+    mixer.set_sentences(SentenceTable::parse(script));
+    mixer.set_volume(1.0);
 
     let clip = encode_test_wav_pcm16(22_050, 1, &sine_i16(22_050, 440.0, 2_205, 0.6), None, None);
     for path in [
@@ -611,11 +647,9 @@ fn gameplay_sound_events_radio_c4_footsteps_and_roomtype_drive_mixer() {
         "%!MRAD_RESCUED",
         "%!MRAD_TERWIN",
     ] {
-        let words = sentences
-            .resolve(token)
-            .unwrap_or_else(|| panic!("resolve {token}"));
+        assert!(mixer.sentences().resolve(token).is_some(), "{token}");
         let s = SoundStart::by_name(token, 0, 2, Vec3::ZERO, 1.0, 0.0, 100);
-        mixer.start_vox_words(None, &words, &s, false, None);
+        mixer.start_sound(None, &s, false);
     }
 
     for (ent, path) in [
@@ -628,9 +662,9 @@ fn gameplay_sound_events_radio_c4_footsteps_and_roomtype_drive_mixer() {
         (36, "player/pl_step1.wav"),
     ] {
         let s = SoundStart::by_name(path, ent, 1, Vec3::new(32.0, 0.0, 0.0), 1.0, 0.8, 100);
-        mixer.start_sound(None, &s, false, None);
+        mixer.start_sound(None, &s, false);
     }
-    mixer.handle_sound_command(None, &SoundCommand::RoomType(12), None);
+    mixer.handle_sound_command(None, &SoundCommand::RoomType(12));
     assert_eq!(mixer.room_type(), 12);
 
     let mut out = vec![0.0f32; (MIX_SAMPLE_RATE as usize / 20) * 2];
@@ -843,7 +877,7 @@ fn classic_audio_defaults_and_resampling_and_sound_list() {
 
     // Classic GoldSrc s_occfactor default 0.0 means occlusion factor starts at 0.0 (no attenuation).
     let mut mixer = GoldSrcMixer::new();
-    mixer.set_volumes(1.0, 0.25);
+    mixer.set_volume(1.0);
     mixer.set_room_off(true);
     let listener = ListenerState {
         origin: Vec3::ZERO,
@@ -851,7 +885,7 @@ fn classic_audio_defaults_and_resampling_and_sound_list() {
         local_entity: Some(1),
         waterlevel: 0,
     };
-    mixer.update_listener_and_entities(listener, &HashMap::new(), None);
+    mixer.update_listener_and_entities(listener, &HashMap::new());
     mixer.insert_cached_wav("weapons/ak47-1.wav", &wav);
 
     let start = SoundStart::by_name(
@@ -863,7 +897,7 @@ fn classic_audio_defaults_and_resampling_and_sound_list() {
         0.0,
         100,
     );
-    mixer.start_sound(None, &start, true, None);
+    mixer.start_sound(None, &start, true);
 
     let list = mixer.format_sound_list();
     assert!(list.contains("weapons/ak47-1.wav"), "{list}");
@@ -874,18 +908,19 @@ fn classic_audio_defaults_and_resampling_and_sound_list() {
 
     // Classic default occlusion_factor = 0.0 produces identical gain whether occluded=true or false.
     let mut mixer2 = GoldSrcMixer::new();
-    mixer2.set_volumes(1.0, 0.25);
+    mixer2.set_volume(1.0);
     mixer2.set_room_off(true);
-    mixer2.update_listener_and_entities(listener, &HashMap::new(), None);
+    mixer2.update_listener_and_entities(listener, &HashMap::new());
     mixer2.insert_cached_wav("weapons/ak47-1.wav", &wav);
-    mixer2.start_sound(None, &start, false, None);
+    mixer2.start_sound(None, &start, false);
     let mut out_unocc = vec![0.0f32; 512 * 2];
     mixer2.mix_frames(&mut out_unocc);
     assert!((rms(&out_occ0) - rms(&out_unocc)).abs() < 1e-4);
 
     // Non-lerping & low-sound (11025 Hz cap) path still produces clean audible audio.
     mixer.set_resampling(false, false);
-    mixer.start_sound(None, &start, false, None);
+    mixer.insert_cached_wav("weapons/ak47-1.wav", &wav);
+    mixer.start_sound(None, &start, false);
     let mut out_low = vec![0.0f32; 512 * 2];
     mixer.mix_frames(&mut out_low);
     assert!(rms(&out_low) > 0.1);

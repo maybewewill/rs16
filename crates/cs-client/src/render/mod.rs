@@ -19,6 +19,7 @@ pub mod rtx;
 pub mod scene;
 pub mod screen_fade;
 pub mod skybox;
+mod snapshot;
 pub mod sprite_renderer;
 
 /// Process-wide serializer for headless wgpu/Vulkan/DX12 device creation and teardown in tests.
@@ -1836,6 +1837,11 @@ impl Renderer {
             apply_texgamma: true,
             alpha_weighted_mips: false,
         };
+        // Every frame, not only when a model is drawn: the models loaded with the map would get their
+        // textures again, all in one frame, when the first one comes into the world (a shell).
+        for mdl in [&mut self.mdl_view, &mut self.mdl_scene] {
+            mdl.sync_gamma_and_tex_cfg(&self.device, &self.queue, gamma_cfg, tex_cfg);
+        }
         let (bsp_dlight_buf, bsp_dlight_count) = lights_to_bsp_dlights(&scene.lights);
         let bsp_dlights = &bsp_dlight_buf[..bsp_dlight_count];
 
@@ -2636,18 +2642,22 @@ impl Renderer {
                     self.config.format,
                     wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
                 );
-                let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-                for y in 0..h {
-                    let row_start = (y * padded_bpr) as usize;
-                    let row = &mapped[row_start..row_start + (w * 4) as usize];
-                    for px in row.as_chunks::<4>().0 {
-                        if is_bgra {
-                            rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
-                        } else {
-                            rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                let bmp = snapshot::is_bmp(out_path);
+                let pixels = if bmp {
+                    snapshot::bmp24(&mapped, padded_bpr as usize, w, h, is_bgra)
+                } else {
+                    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+                    for row in mapped.chunks(padded_bpr as usize).take(h as usize) {
+                        for px in row[..(w * 4) as usize].as_chunks::<4>().0 {
+                            rgba.extend_from_slice(&if is_bgra {
+                                [px[2], px[1], px[0], 255]
+                            } else {
+                                [px[0], px[1], px[2], 255]
+                            });
                         }
                     }
-                }
+                    rgba
+                };
                 drop(mapped);
                 buf.unmap();
                 if let Some(parent) = out_path.parent()
@@ -2655,9 +2665,14 @@ impl Renderer {
                 {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                if let Err(err) = image::save_buffer(out_path, &rgba, w, h, image::ColorType::Rgba8)
-                {
-                    tracing::error!(path = %out_path.display(), %err, "Failed to save screenshot PNG");
+                let saved = if bmp {
+                    std::fs::write(out_path, &pixels).map_err(|e| e.to_string())
+                } else {
+                    image::save_buffer(out_path, &pixels, w, h, image::ColorType::Rgba8)
+                        .map_err(|e| e.to_string())
+                };
+                if let Err(err) = saved {
+                    tracing::error!(path = %out_path.display(), %err, "Failed to save screenshot");
                 } else {
                     info!(path = %out_path.display(), width = w, height = h, "Saved GPU screenshot");
                 }
@@ -3248,6 +3263,42 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    /// The first shot froze the game for 50 ms: the shell was the first model drawn in the world,
+    /// and only then did the models loaded with the map get their textures in the player's gamma.
+    #[test]
+    fn models_follow_the_gamma_before_the_first_one_is_drawn() {
+        let _gpu = headless_gpu_test_lock();
+        let Ok(mut renderer) = SceneRenderer::new_headless(64, 64) else {
+            return;
+        };
+        let settings = RenderSettings {
+            gamma: 2.9,
+            brightness: 2.0,
+            ..RenderSettings::default()
+        };
+        let camera = Camera {
+            position: Vec3::ZERO,
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
+        };
+        let _ = renderer.render_frame(
+            &camera,
+            &settings,
+            &SceneDynamicData::default(),
+            egui::TexturesDelta::default(),
+            &[],
+            1.0,
+            None,
+        );
+        for gamma in [
+            renderer.mdl_view.texture_gamma(),
+            renderer.mdl_scene.texture_gamma(),
+        ] {
+            assert_eq!((gamma.gamma, gamma.brightness), (2.9, 2.0));
+        }
+    }
+
     #[test]
     fn steam_map_sky_lighting_wave_height_and_scene_prewarm() {
         let root = std::path::Path::new(r"D:\SteamLibrary\steamapps\common\Half-Life");

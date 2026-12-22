@@ -1565,8 +1565,6 @@ impl Cs16App {
     /// impacts, radio/VOX sentences, reloads, and predicted footsteps using the reused
     /// `self.frame_view` (flat indexed `entity_positions`, zero `HashMap` hashing).
     fn play_sounds_from_frame_view(&mut self, local_entity: Option<u16>, sess_now: f64) {
-        let master = finite_or(self.cvars.get_f32("volume"), 1.0).clamp(0.0, 1.0);
-        let suit_vol = finite_or(self.cvars.get_f32("suitvolume"), 0.25).clamp(0.0, 1.0);
         let listener_eye = self.frame_view.eye;
         let use_occlusion = self.cvars.get_bool("snd_occlusion");
         let coll = use_occlusion
@@ -1580,7 +1578,7 @@ impl Cs16App {
             ListenerState {
                 origin: self.frame_view.eye,
                 right: self.frame_view.listener_right,
-                local_entity,
+                local_entity: self.session.view_entity().or(local_entity),
                 waterlevel: self.frame_view.waterlevel,
             },
             &self.frame_view.entity_positions,
@@ -1609,7 +1607,7 @@ impl Cs16App {
             self.audio.play_send_audio_with_radar(
                 self.vfs.as_ref(),
                 code,
-                master,
+                1.0,
                 *pitch,
                 *sender,
                 sess_now,
@@ -1637,7 +1635,6 @@ impl Cs16App {
                 );
             }
         }
-        let _ = suit_vol;
     }
 
     /// Moves what the HUD state collects into the timed logs the HUD draws.
@@ -1866,7 +1863,8 @@ impl Cs16App {
                         } else if has_text_menu {
                             self.session.with_hud_mut(|h| h.menu = None);
                         } else if let Some(snd) = self.weapon_buckets.cancel() {
-                            self.audio.play_ui_sound(self.vfs.as_ref(), snd.vfs_path());
+                            self.audio
+                                .play_by_name(self.vfs.as_ref(), snd.vfs_path(), 1.0);
                         } else if self.command_menu_ui.open {
                             self.command_menu_ui.set_open(false);
                         } else if self.player_list_ui.open {
@@ -2010,14 +2008,11 @@ impl Cs16App {
                     EngineAction::CdCommand(args) => self.audio.handle_cd_command(&args),
                     EngineAction::HttpStop => self.session.http_stop(),
                     EngineAction::PlaySound { sample, volume } => {
-                        let master = finite_or(self.cvars.get_f32("volume"), 1.0).clamp(0.0, 1.0);
                         self.audio
-                            .play_2d(self.vfs.as_ref(), &sample, volume * master);
+                            .play_console(self.vfs.as_ref(), &sample, volume);
                     }
                     EngineAction::SpeakSentence(spec) => {
-                        let suit =
-                            finite_or(self.cvars.get_f32("suitvolume"), 0.25).clamp(0.0, 1.0);
-                        self.audio.play_sentence(self.vfs.as_ref(), &spec, suit);
+                        self.audio.play_sentence(self.vfs.as_ref(), &spec);
                     }
                     EngineAction::StopSound => self.audio.stop_all(),
                     EngineAction::AdjustCrosshair(color_idx) => {
@@ -2566,7 +2561,7 @@ impl Cs16App {
             .unwrap_or((None, None));
         if let Some(sound) = snd {
             self.audio
-                .play_ui_sound(self.vfs.as_ref(), sound.vfs_path());
+                .play_by_name(self.vfs.as_ref(), sound.vfs_path(), 1.0);
         }
         if let Some(name) = pick {
             self.session.send_stringcmd(&name);
@@ -2590,7 +2585,7 @@ impl Cs16App {
             .unwrap_or((None, None));
         if let Some(sound) = snd {
             self.audio
-                .play_ui_sound(self.vfs.as_ref(), sound.vfs_path());
+                .play_by_name(self.vfs.as_ref(), sound.vfs_path(), 1.0);
         }
         if let Some(name) = pick {
             self.session.send_stringcmd(&name);
@@ -2685,7 +2680,8 @@ impl Cs16App {
             })
             && let Some(snd) = self.weapon_buckets.cancel()
         {
-            self.audio.play_ui_sound(self.vfs.as_ref(), snd.vfs_path());
+            self.audio
+                .play_by_name(self.vfs.as_ref(), snd.vfs_path(), 1.0);
             let filtered: Vec<EngineAction> = actions
                 .into_iter()
                 .filter(|a| {
@@ -2717,8 +2713,11 @@ impl Cs16App {
                 .with_hud(|h| buckets.confirm_selection(h))
                 .flatten()
             {
-                self.audio
-                    .play_ui_sound(self.vfs.as_ref(), WeaponBucketSound::Select.vfs_path());
+                self.audio.play_by_name(
+                    self.vfs.as_ref(),
+                    WeaponBucketSound::Select.vfs_path(),
+                    1.0,
+                );
                 self.session.send_stringcmd(&w_name);
                 let filtered: Vec<EngineAction> = actions
                     .into_iter()
@@ -3153,7 +3152,6 @@ impl Cs16App {
         // Text the server stuffed: dispatch only an explicit safe allowlist (never re-parse
         // unquoted server arguments through `CVarRegistry::execute_script`).
         for cmd in self.session.take_shell_commands() {
-            let master = finite_or(self.cvars.get_f32("volume"), 1.0).clamp(0.0, 1.0);
             match classify_shell_command(&cmd) {
                 Some(ShellStuffAction::CloseMenu) => {
                     self.buy_team_class_ui.close();
@@ -3163,11 +3161,11 @@ impl Cs16App {
                     });
                 }
                 Some(ShellStuffAction::PlaySound(sample)) => {
-                    self.audio.play_2d(self.vfs.as_ref(), &sample, master);
+                    self.audio
+                        .play_console(self.vfs.as_ref(), &sample, 1.0);
                 }
                 Some(ShellStuffAction::SpeakSentence(spec)) => {
-                    let suit = finite_or(self.cvars.get_f32("suitvolume"), 0.25).clamp(0.0, 1.0);
-                    self.audio.play_sentence(self.vfs.as_ref(), &spec, suit);
+                    self.audio.play_sentence(self.vfs.as_ref(), &spec);
                 }
                 Some(ShellStuffAction::Mp3(args)) => self.audio.handle_mp3_command(&args),
                 Some(ShellStuffAction::Cd(args)) => self.audio.handle_cd_command(&args),
@@ -3247,7 +3245,16 @@ impl Cs16App {
         self.audio
             .set_snd_occlusion(self.cvars.get_bool("snd_occlusion"));
         self.audio
-            .set_water_room_type(self.cvars.get_i32("waterroom_type"));
+            .set_room_type(finite_or(self.cvars.get_f32("room_type"), 0.0));
+        self.audio
+            .set_water_room_type(finite_or(self.cvars.get_f32("waterroom_type"), 14.0));
+        self.audio
+            .set_load_as_8bit(self.cvars.get_bool("loadas8bit"));
+        self.audio.set_voice_params(
+            finite_or(self.cvars.get_f32("voice_overdrive"), 2.0),
+            finite_or(self.cvars.get_f32("voice_overdrivefadetime"), 0.4),
+            finite_or(self.cvars.get_f32("voice_fadeouttime"), 0.1),
+        );
         self.audio.set_nosound(self.cvars.get_bool("nosound"));
         let want_menu_music = !self.session.is_active()
             && self.launch.auto_screenshot.is_none()
@@ -3929,9 +3936,8 @@ impl Cs16App {
             let local_entity = self.session.local_slot().map(|s| u16::from(s) + 1);
             let sess_now_snd = self.session.now();
             self.play_sounds_from_frame_view(local_entity, sess_now_snd);
-            let master = finite_or(self.cvars.get_f32("volume"), 1.0).clamp(0.0, 1.0);
             for path in &self.frame_view.anim_sounds {
-                self.audio.play_2d(self.vfs.as_ref(), path, 0.8 * master);
+                self.audio.play_model_event(self.vfs.as_ref(), path);
             }
         }
         let voice_enable =
@@ -5059,6 +5065,9 @@ impl Cs16App {
             self.audio
                 .play_ui_sound(self.vfs.as_ref(), ui_snd.vfs_path());
         }
+        // All sounds of this frame have been queued.
+        self.audio
+            .end_frame(dt, finite_or(self.cvars.get_f32("_snd_mixahead"), 0.1));
 
         // 4. The 3D frame: sync the swapchain with `gl_vsync`.
         let gl_vsync = self.cvars.get_bool("gl_vsync");

@@ -1806,6 +1806,12 @@ impl MdlRenderer {
         is_some.then_some(id)
     }
 
+    /// The gamma the uploaded textures were made with.
+    #[cfg(test)]
+    pub(crate) fn texture_gamma(&self) -> GoldSrcGammaConfig {
+        self.cached_gamma
+    }
+
     /// Number of studio models currently uploaded in GPU cache.
     pub fn cached_model_count(&self) -> usize {
         self.models.iter().filter(|m| m.is_some()).count()

@@ -1097,7 +1097,6 @@ fn step5_audio_1to1_footsteps_and_5004_events() {
             waterlevel: 0,
         },
         &HashMap::new(),
-        None,
     );
     let step_start = cs_clientcore::SoundStart::by_name(
         &step_path,
@@ -1108,7 +1107,7 @@ fn step5_audio_1to1_footsteps_and_5004_events() {
         0.8,
         100,
     );
-    mixer.handle_sound_command(Some(&vfs), &SoundCommand::Start(step_start), None);
+    mixer.handle_sound_command(Some(&vfs), &SoundCommand::Start(step_start));
     let mut pcm = vec![0.0f32; 4096];
     mixer.mix_frames(&mut pcm);
     let (l_rms, r_rms) = stereo_rms(&pcm);

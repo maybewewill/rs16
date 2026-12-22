@@ -1,17 +1,18 @@
-//! Native `rodio 0.23` + `cpal 0.18` audio backend wrapping `GoldSrcMixer`,
-//! `MusicController`, `VoiceManager`, and live microphone capture.
+//! Native `cpal` output of [`GoldSrcMixer`], `rodio` music, `VoiceManager` and live microphone
+//! capture.
 //!
-//! `GoldSrcMixer` lives exclusively inside [`SharedMixerSource`] on the OS real-time
-//! audio thread. The main thread pre-decodes `.wav` files into `Arc<DecodedWav>` inside
-//! `AudioEngine::wav_cache` and delivers commands over a bounded non-blocking
-//! `std::sync::mpsc::sync_channel` (`try_send` / `try_iter`) — zero locks and zero VFS/disk
-//! I/O on the real-time audio callback thread.
+//! The mixer lives inside [`MixerFeed`] on the OS audio thread. The main thread loads `.wav`
+//! files into `AudioEngine::wav_cache` and sends commands over a bounded non-blocking
+//! `std::sync::mpsc::sync_channel` (`try_send` / `try_iter`), so the audio thread never locks and
+//! never touches a disk.
+//!
+//! The stream is opened at the mixer's own 22050 Hz, as retail opens DirectSound, and the
+//! operating system converts it. Only a device that refuses that rate gets [`OutputResampler`].
 
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::num::NonZero;
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cs_clientcore::{PrecacheTables, SoundCommand, SoundStart, VoiceEvent};
@@ -22,14 +23,16 @@ use tracing::{info, warn};
 
 use crate::audio::impacts;
 use crate::audio::mixer::{
-    GoldSrcMixer, ListenerState, MIX_SAMPLE_RATE, PredecodedVoxWord, SND_FL_CHANGE_PITCH,
-    SND_FL_CHANGE_VOL, normalize_sound_path, trim_wav_percent,
+    CHAN_RADIO_FILE, CHAN_SPEAK, GoldSrcMixer, ListenerState, MIX_SAMPLE_RATE, is_sentence_name,
+    normalize_sound_path, resolve_sample,
 };
 use crate::audio::mouth::MouthTable;
 use crate::audio::music::{MusicCommand, MusicController};
-use crate::audio::sentences::{SentenceTable, VoxWord};
+use crate::audio::resample::OutputResampler;
+use crate::audio::sentences::{SentenceTable, parse_vox_body};
+use crate::audio::sfx::{Sfx, load_sfx};
+use crate::audio::snd_mix::Sample;
 use crate::audio::voice::VoiceManager;
-use crate::audio::wav::{DecodedWav, decode_wav};
 
 /// Bounded capacity of the lock-free render-thread -> audio-thread command queue.
 pub const AUDIO_CMD_QUEUE_CAPACITY: usize = 1024;
@@ -37,6 +40,9 @@ pub const AUDIO_CMD_QUEUE_CAPACITY: usize = 1024;
 /// Maximum individual `.wav` size (bytes) eagerly decoded during signon precache warmup.
 /// Larger ambient tracks decode lazily on first play to keep signon snappy and bounded.
 const MAX_WARMUP_WAV_BYTES: usize = 512 * 1024;
+
+/// `CHAN_ITEM`: every engine play-by-name call uses it (`hw.dll` `0x10195870`, `0x101959c0`).
+const CHAN_ITEM: u8 = 3;
 
 /// Common client-side UI, footstep, reload, and bullet-ricochet WAVs warmed up on signon
 /// alongside the server's `PrecacheTables` sound list so round 1 has zero decode hitches.
@@ -83,18 +89,24 @@ const COMMON_CLIENT_WARMUP_WAVS: &[&str] = &[
     "debris/bustflesh2.wav",
 ];
 
+/// The mixer's cvars.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MixerParams {
+    volume: f32,
+    room_off: bool,
+    occlusion_factor: f32,
+    lerping: bool,
+    hisound: bool,
+}
+
 enum AudioCommand {
-    SetParams {
-        master_volume: f32,
-        suit_volume: f32,
-        room_off: bool,
-        occlusion_factor: f32,
-        lerping: bool,
-        hisound: bool,
-    },
+    SetParams(MixerParams),
+    /// `voice_overdrive`, `voice_overdrivefadetime`, `voice_fadeouttime`.
+    SetVoiceParams([f32; 3]),
     SetTimescale(f32),
     SetSndOcclusion(bool),
-    SetWaterRoomType(i32),
+    SetRoomType(f32),
+    SetWaterRoomType(f32),
     SetNoSound(bool),
     UpdateListener {
         listener: ListenerState,
@@ -104,12 +116,7 @@ enum AudioCommand {
     StartSound {
         start: SoundStart,
         is_static: bool,
-        wav: Option<Arc<DecodedWav>>,
-    },
-    StartVox {
-        start: SoundStart,
-        is_static: bool,
-        words: Vec<PredecodedVoxWord>,
+        sample: Sample,
     },
     StopChannel {
         entity: u16,
@@ -122,106 +129,74 @@ enum AudioCommand {
         fade_out: u8,
         fade_in: u8,
     },
-    SetRoomType(u16),
     PushVoicePcm {
         slot: u8,
         sample_rate: u32,
         samples: Vec<f32>,
         gain: f32,
     },
+    /// Everything of one client frame has been sent.
+    EndFrame {
+        at: Instant,
+        dt: f32,
+        mix_ahead: f32,
+    },
     FormatSoundList(mpsc::SyncSender<String>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct MixerParamsKey {
-    master_bits: u32,
-    suit_bits: u32,
-    room_off: bool,
-    occ_bits: u32,
-    lerping: bool,
-    hisound: bool,
-}
-
-impl MixerParamsKey {
-    fn new(
-        master_volume: f32,
-        suit_volume: f32,
-        room_off: bool,
-        occlusion_factor: f32,
-        lerping: bool,
-        hisound: bool,
-    ) -> Self {
-        Self {
-            master_bits: master_volume.to_bits(),
-            suit_bits: suit_volume.to_bits(),
-            room_off,
-            occ_bits: occlusion_factor.to_bits(),
-            lerping,
-            hisound,
-        }
-    }
-}
-
-struct SharedMixerSource {
+/// The audio thread's end of the queue, and the mixer it feeds.
+struct MixerFeed {
     mixer: GoldSrcMixer,
     cmd_rx: mpsc::Receiver<AudioCommand>,
-    buf: [f32; 512],
-    pos: usize,
 }
 
-impl SharedMixerSource {
-    fn new(mixer: GoldSrcMixer, cmd_rx: mpsc::Receiver<AudioCommand>) -> Self {
-        Self {
-            mixer,
-            cmd_rx,
-            buf: [0.0; 512],
-            pos: 512,
-        }
+impl MixerFeed {
+    fn new() -> (mpsc::SyncSender<AudioCommand>, Arc<MouthTable>, Self) {
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<AudioCommand>(AUDIO_CMD_QUEUE_CAPACITY);
+        let mixer = GoldSrcMixer::new();
+        (cmd_tx, mixer.mouth_table(), Self { mixer, cmd_rx })
     }
 
-    /// Drains all queued commands non-blockingly (`try_iter`) on the audio thread.
-    fn drain_commands(&mut self) -> usize {
+    /// Applies all queued commands without blocking. `clock` is the time now and how long the
+    /// next sample handed to the device takes to be played; `None` when nothing plays it.
+    fn drain_commands(&mut self, clock: Option<(Instant, Duration)>) -> usize {
         let mut count = 0usize;
         for cmd in self.cmd_rx.try_iter() {
-            Self::apply_command(&mut self.mixer, cmd);
+            Self::apply_command(&mut self.mixer, cmd, clock);
             count += 1;
         }
         count
     }
 
-    fn apply_command(mixer: &mut GoldSrcMixer, cmd: AudioCommand) {
+    fn apply_command(
+        mixer: &mut GoldSrcMixer,
+        cmd: AudioCommand,
+        clock: Option<(Instant, Duration)>,
+    ) {
         match cmd {
-            AudioCommand::SetParams {
-                master_volume,
-                suit_volume,
-                room_off,
-                occlusion_factor,
-                lerping,
-                hisound,
-            } => {
-                mixer.set_volumes(master_volume, suit_volume);
-                mixer.set_room_off(room_off);
-                mixer.set_occlusion_factor(occlusion_factor);
-                mixer.set_resampling(lerping, hisound);
+            AudioCommand::SetParams(p) => {
+                mixer.set_volume(p.volume);
+                mixer.set_room_off(p.room_off);
+                mixer.set_occlusion_factor(p.occlusion_factor);
+                mixer.set_resampling(p.lerping, p.hisound);
+            }
+            AudioCommand::SetVoiceParams([overdrive, fade_time, fade_out]) => {
+                mixer.set_voice_params(overdrive, fade_time, fade_out);
             }
             AudioCommand::SetTimescale(ts) => mixer.set_timescale(ts),
             AudioCommand::SetSndOcclusion(enabled) => mixer.set_snd_occlusion(enabled),
+            AudioCommand::SetRoomType(rt) => mixer.set_room_type(rt),
             AudioCommand::SetWaterRoomType(rt) => mixer.set_water_room_type(rt),
             AudioCommand::SetNoSound(on) => mixer.set_nosound(on),
             AudioCommand::UpdateListener {
                 listener,
                 entity_positions,
-            } => mixer.update_listener_and_sorted_entities(listener, &entity_positions),
+            } => mixer.update_listener_and_sorted_entities(listener, entity_positions),
             AudioCommand::StartSound {
                 start,
                 is_static,
-                wav,
-            } => mixer.start_predecoded_sound(wav, &start, is_static),
-            AudioCommand::StartVox {
-                start,
-                is_static,
-                words,
-            } => mixer.start_predecoded_vox(words, &start, is_static),
+                sample,
+            } => mixer.start_sample(&start, is_static, &sample),
             AudioCommand::StopChannel { entity, channel } => {
                 mixer.stop_channel(entity, channel);
             }
@@ -232,94 +207,132 @@ impl SharedMixerSource {
                 fade_out,
                 fade_in,
             } => mixer.trigger_fade(percent, hold_time, fade_out, fade_in),
-            AudioCommand::SetRoomType(rt) => mixer.set_room_type(rt),
             AudioCommand::PushVoicePcm {
                 slot,
                 sample_rate,
                 samples,
                 gain,
             } => mixer.push_voice_pcm(slot, sample_rate, &samples, gain),
+            AudioCommand::EndFrame { at, dt, mix_ahead } => {
+                let lag = clock.map_or(Duration::ZERO, |(now, latency)| {
+                    now.saturating_duration_since(at) + latency
+                });
+                mixer.end_frame(dt, mix_ahead, lag.as_secs_f64());
+            }
             AudioCommand::FormatSoundList(reply_tx) => {
                 let _ = reply_tx.try_send(mixer.format_sound_list());
             }
         }
     }
+
+    /// One callback of the output device.
+    fn fill(&mut self, out: &mut [i16], info: &cpal::OutputCallbackInfo) {
+        let t = info.timestamp();
+        let latency = t.playback.duration_since(t.callback);
+        self.drain_commands(Some((Instant::now(), latency)));
+        self.mixer.read_frames(out);
+    }
 }
 
-impl Iterator for SharedMixerSource {
-    type Item = f32;
+fn stream_error(err: cpal::Error) {
+    warn!(%err, "audio output stream error");
+}
 
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.pos >= self.buf.len() {
-            self.drain_commands();
-            self.mixer.mix_frames(&mut self.buf);
-            self.pos = 0;
+/// Opens the default device at the mixer's rate, or failing that at the device's own.
+fn open_output() -> Result<
+    (
+        cpal::Stream,
+        mpsc::SyncSender<AudioCommand>,
+        Arc<MouthTable>,
+    ),
+    cpal::Error,
+> {
+    let device = cpal::default_host()
+        .default_output_device()
+        .ok_or_else(|| {
+            cpal::Error::with_message(
+                cpal::ErrorKind::DeviceNotAvailable,
+                "no default output device",
+            )
+        })?;
+    let native = cpal::StreamConfig {
+        channels: 2,
+        sample_rate: MIX_SAMPLE_RATE,
+        buffer_size: cpal::BufferSize::Default,
+    };
+    let (cmd_tx, mouths, mut feed) = MixerFeed::new();
+    let stream = device.build_output_stream(
+        native,
+        move |out: &mut [i16], info: &cpal::OutputCallbackInfo| feed.fill(out, info),
+        stream_error,
+        None,
+    );
+    let (stream, cmd_tx, mouths) = match stream {
+        Ok(stream) => (stream, cmd_tx, mouths),
+        Err(err) => {
+            let own = device.default_output_config()?;
+            let (rate, channels) = (own.sample_rate(), usize::from(own.channels().max(1)));
+            info!(%err, rate, "output device refuses the mixer's rate; resampling");
+            let (cmd_tx, mouths, mut feed) = MixerFeed::new();
+            let mut resampler = OutputResampler::new(MIX_SAMPLE_RATE, rate);
+            let mut pcm = Vec::new();
+            let stream = device.build_output_stream(
+                own.config(),
+                move |out: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                    pcm.resize(resampler.frames_needed(out.len() / channels) * 2, 0);
+                    feed.fill(&mut pcm, info);
+                    resampler.process(&pcm, out, channels);
+                },
+                stream_error,
+                None,
+            )?;
+            (stream, cmd_tx, mouths)
         }
-        let sample = self.buf[self.pos];
-        self.pos += 1;
-        Some(sample)
-    }
+    };
+    stream.play()?;
+    Ok((stream, cmd_tx, mouths))
 }
 
-impl Source for SharedMixerSource {
-    fn current_span_len(&self) -> Option<usize> {
-        None
-    }
-
-    fn channels(&self) -> NonZero<u16> {
-        NonZero::new(2).unwrap()
-    }
-
-    fn sample_rate(&self) -> NonZero<u32> {
-        NonZero::new(MIX_SAMPLE_RATE).unwrap()
-    }
-
-    fn total_duration(&self) -> Option<Duration> {
-        None
-    }
-}
-
-/// Detached audio-thread consumer returned by [`AudioEngine::new_offline`], driving the exact
-/// same lock-free [`SharedMixerSource`] that `rodio::Player` pulls on the OS audio thread.
+/// Detached consumer returned by [`AudioEngine::new_offline`], running the same [`MixerFeed`] as
+/// the output device.
 pub struct OfflineAudioMixer {
-    source: SharedMixerSource,
+    feed: MixerFeed,
 }
 
 impl OfflineAudioMixer {
     /// Drains all currently queued commands without blocking.
     pub fn drain_commands(&mut self) -> usize {
-        self.source.drain_commands()
+        self.feed.drain_commands(None)
     }
 
-    /// Pulls `out_stereo_interleaved.len()` interleaved stereo samples via `SharedMixerSource`.
+    /// Drains the queue, then pulls `out_stereo_interleaved.len()` interleaved stereo samples.
     pub fn mix_samples(&mut self, out_stereo_interleaved: &mut [f32]) {
-        for sample in out_stereo_interleaved.iter_mut() {
-            *sample = self.source.next().unwrap_or(0.0);
-        }
+        self.drain_commands();
+        self.feed.mixer.mix_frames(out_stereo_interleaved);
     }
 
     pub fn active_channel_counts(&self) -> (usize, usize) {
-        self.source.mixer.active_channel_counts()
+        self.feed.mixer.active_channel_counts()
     }
 
     pub fn room_type(&self) -> usize {
-        self.source.mixer.room_type()
+        self.feed.mixer.room_type()
     }
 
     pub fn room_off(&self) -> bool {
-        self.source.mixer.room_off()
+        self.feed.mixer.room_off()
     }
 
     pub fn snd_occlusion(&self) -> bool {
-        self.source.mixer.snd_occlusion()
+        self.feed.mixer.snd_occlusion()
     }
 
     pub fn channel_gains(&self, entity: u16, channel: u8) -> Option<(f32, f32)> {
-        self.source.mixer.channel_gains(entity, channel)
+        self.feed.mixer.channel_gains(entity, channel)
     }
 
     pub fn format_sound_list(&self) -> String {
-        self.source.mixer.format_sound_list()
+        self.feed.mixer.format_sound_list()
     }
 }
 
@@ -424,13 +437,17 @@ impl MicCapture {
 }
 
 pub struct AudioEngine {
-    sink: Option<MixerDeviceSink>,
-    _mixer_player: Option<Player>,
+    /// The mixer's stream, open for as long as this lives.
+    output: Option<cpal::Stream>,
+    /// Music has a stream of its own, opened with the first track.
+    music_sink: Option<MixerDeviceSink>,
     cmd_tx: mpsc::SyncSender<AudioCommand>,
-    wav_cache: HashMap<String, Option<Arc<DecodedWav>>>,
+    wav_cache: HashMap<String, Option<Arc<Sfx>>>,
     sentences: SentenceTable,
-    last_mixer_params: Option<MixerParamsKey>,
-    last_water_room_type: Option<i32>,
+    last_mixer_params: Option<MixerParams>,
+    last_voice_params: Option<[f32; 3]>,
+    last_room_type: Option<f32>,
+    last_water_room_type: Option<f32>,
     last_nosound: Option<bool>,
     music_player: Option<Player>,
     music: MusicController,
@@ -439,8 +456,15 @@ pub struct AudioEngine {
     mic_attempted: bool,
     recording: bool,
     sentences_loaded: bool,
+    /// `loadas8bit`: 16-bit sounds are cut to 8 bits, which lets them follow a pitch.
+    load_as_8bit: bool,
     dropped_commands: u64,
     mouths: Arc<MouthTable>,
+    /// `cl.viewentity` of the last listener update; sounds on it play at full volume.
+    view_entity: u16,
+    listener_origin: Vec3,
+    /// Entity number the next console `play` sound gets (retail counts up from 345).
+    next_play_entity: u16,
     /// `-nosound`: keeps the detached mixer consumer alive so queued commands are accepted.
     _muted_keepalive: Option<OfflineAudioMixer>,
 }
@@ -453,32 +477,34 @@ impl Default for AudioEngine {
 
 impl AudioEngine {
     pub fn new() -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<AudioCommand>(AUDIO_CMD_QUEUE_CAPACITY);
-        let mixer = GoldSrcMixer::new();
-        let mouths = mixer.mouth_table();
-        let source = SharedMixerSource::new(mixer, cmd_rx);
-        let (sink, mixer_player) =
-            match DeviceSinkBuilder::from_default_device().and_then(|b| b.open_stream()) {
-                Ok(mut s) => {
-                    s.log_on_drop(false);
-                    let player = Player::connect_new(s.mixer());
-                    player.append(source);
-                    info!("Initialized lock-free GoldSrc audio mixer stream");
-                    (Some(s), Some(player))
-                }
-                Err(err) => {
-                    drop(source);
-                    warn!(%err, "Audio output unavailable; running muted");
-                    (None, None)
-                }
-            };
+        match open_output() {
+            Ok((stream, cmd_tx, mouths)) => {
+                info!("Initialized lock-free GoldSrc audio mixer stream");
+                Self::with_queue(Some(stream), cmd_tx, mouths)
+            }
+            Err(err) => {
+                warn!(%err, "Audio output unavailable; running muted");
+                // The other end of the queue is gone, so commands are thrown away.
+                let (cmd_tx, mouths, _) = MixerFeed::new();
+                Self::with_queue(None, cmd_tx, mouths)
+            }
+        }
+    }
+
+    fn with_queue(
+        output: Option<cpal::Stream>,
+        cmd_tx: mpsc::SyncSender<AudioCommand>,
+        mouths: Arc<MouthTable>,
+    ) -> Self {
         Self {
-            sink,
-            _mixer_player: mixer_player,
+            output,
+            music_sink: None,
             cmd_tx,
             wav_cache: HashMap::new(),
             sentences: SentenceTable::default(),
             last_mixer_params: None,
+            last_voice_params: None,
+            last_room_type: None,
             last_water_room_type: None,
             last_nosound: None,
             music_player: None,
@@ -488,8 +514,12 @@ impl AudioEngine {
             mic_attempted: false,
             recording: false,
             sentences_loaded: false,
+            load_as_8bit: false,
             dropped_commands: 0,
             mouths,
+            view_entity: 0,
+            listener_origin: Vec3::ZERO,
+            next_play_entity: 345,
             _muted_keepalive: None,
         }
     }
@@ -505,33 +535,11 @@ impl AudioEngine {
     /// Creates a deterministic `(AudioEngine, OfflineAudioMixer)` pair with no OS audio device
     /// for headless verification and unit/integration testing.
     pub fn new_offline() -> (Self, OfflineAudioMixer) {
-        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<AudioCommand>(AUDIO_CMD_QUEUE_CAPACITY);
-        let mixer = GoldSrcMixer::new();
-        let mouths = mixer.mouth_table();
-        let offline = OfflineAudioMixer {
-            source: SharedMixerSource::new(mixer, cmd_rx),
-        };
-        let engine = Self {
-            sink: None,
-            _mixer_player: None,
-            cmd_tx,
-            wav_cache: HashMap::new(),
-            sentences: SentenceTable::default(),
-            last_mixer_params: None,
-            last_water_room_type: None,
-            last_nosound: None,
-            music_player: None,
-            music: MusicController::new(),
-            voice: VoiceManager::new(),
-            mic: None,
-            mic_attempted: false,
-            recording: false,
-            sentences_loaded: false,
-            dropped_commands: 0,
-            mouths,
-            _muted_keepalive: None,
-        };
-        (engine, offline)
+        let (cmd_tx, mouths, feed) = MixerFeed::new();
+        (
+            Self::with_queue(None, cmd_tx, mouths),
+            OfflineAudioMixer { feed },
+        )
     }
 
     fn try_send(&mut self, cmd: AudioCommand) -> bool {
@@ -575,27 +583,30 @@ impl AudioEngine {
         self.sentences_loaded = true;
     }
 
-    /// Pre-decodes raw WAV bytes into `wav_cache` on the main thread, returning `true` on success.
+    /// `hisound`, on unless the cvar says otherwise.
+    fn hisound(&self) -> bool {
+        self.last_mixer_params.is_none_or(|p| p.hisound)
+    }
+
+    /// Loads raw WAV bytes into `wav_cache` on the main thread, returning `true` on success.
     pub fn insert_cached_wav(&mut self, path: &str, bytes: &[u8]) -> bool {
         let key = normalize_sound_path(path);
-        let decoded = decode_wav(bytes).ok().map(Arc::new);
-        let ok = decoded.is_some();
-        self.wav_cache.insert(key, decoded);
+        let sfx = load_sfx(&key, bytes, self.hisound(), self.load_as_8bit).map(Arc::new);
+        let ok = sfx.is_some();
+        self.wav_cache.insert(key, sfx);
         ok
     }
 
-    /// Returns a cached `Arc<DecodedWav>` or decodes it from `vfs` on the main thread.
-    pub fn load_or_decode_wav(&mut self, vfs: Option<&Vfs>, path: &str) -> Option<Arc<DecodedWav>> {
+    /// Returns a cached sound or loads it from `vfs` on the main thread.
+    pub fn load_or_decode_wav(&mut self, vfs: Option<&Vfs>, path: &str) -> Option<Arc<Sfx>> {
         let key = normalize_sound_path(path);
         if let Some(cached) = self.wav_cache.get(&key) {
             return cached.clone();
         }
-        let v = vfs?;
         // A missing file is not cached (FastDL may deliver it later); only a decode failure is.
-        let bytes = v.read_bytes(&key).ok()?;
-        let decoded = decode_wav(&bytes).ok().map(Arc::new);
-        self.wav_cache.insert(key, decoded.clone());
-        decoded
+        let bytes = vfs?.read_bytes(&key).ok()?;
+        self.insert_cached_wav(path, &bytes);
+        self.wav_cache[&key].clone()
     }
 
     pub fn is_wav_cached(&self, path: &str) -> bool {
@@ -635,10 +646,7 @@ impl AudioEngine {
             if bytes.len() > MAX_WARMUP_WAV_BYTES {
                 continue;
             }
-            if let Ok(decoded) = decode_wav(&bytes) {
-                self.wav_cache.insert(key, Some(Arc::new(decoded)));
-                warmed += 1;
-            }
+            warmed += usize::from(self.insert_cached_wav(raw, &bytes));
         }
         warmed
     }
@@ -646,8 +654,9 @@ impl AudioEngine {
     #[allow(clippy::too_many_arguments)]
     pub fn set_params(
         &mut self,
-        master_volume: f32,
-        suit_volume: f32,
+        volume: f32,
+        // `suitvolume` belongs to the game DLL (the suit's own voice); the mixer has no use for it.
+        _suit_volume: f32,
         room_off: bool,
         occlusion_factor: f32,
         lerping: bool,
@@ -656,36 +665,68 @@ impl AudioEngine {
         bgm_enabled: bool,
         mp3_fade_time: f32,
     ) {
-        let key = MixerParamsKey::new(
-            master_volume,
-            suit_volume,
+        let params = MixerParams {
+            volume,
             room_off,
             occlusion_factor,
             lerping,
             hisound,
-        );
-        if self.last_mixer_params != Some(key)
-            && self.try_send(AudioCommand::SetParams {
-                master_volume,
-                suit_volume,
-                room_off,
-                occlusion_factor,
-                lerping,
-                hisound,
-            })
+        };
+        let had_hisound = self.hisound();
+        if self.last_mixer_params != Some(params) && self.try_send(AudioCommand::SetParams(params))
         {
-            self.last_mixer_params = Some(key);
+            self.last_mixer_params = Some(params);
+            if hisound != had_hisound {
+                self.wav_cache.clear();
+            }
         }
         self.music
             .set_params(mp3_volume, bgm_enabled, mp3_fade_time);
+    }
+
+    /// `loadas8bit`, for sounds loaded from now on.
+    pub fn set_load_as_8bit(&mut self, on: bool) {
+        if on != self.load_as_8bit {
+            self.load_as_8bit = on;
+            self.wav_cache.clear();
+        }
+    }
+
+    /// `voice_overdrive`, `voice_overdrivefadetime` and `voice_fadeouttime`.
+    pub fn set_voice_params(&mut self, overdrive: f32, fade_time: f32, fade_out: f32) {
+        let params = [overdrive, fade_time, fade_out];
+        if self.last_voice_params != Some(params)
+            && self.try_send(AudioCommand::SetVoiceParams(params))
+        {
+            self.last_voice_params = Some(params);
+        }
+    }
+
+    /// Ends a client frame of `dt` seconds: what it started is mixed up to `mix_ahead` seconds
+    /// (`_snd_mixahead`) past what plays now, and the next frame's sounds start after that.
+    pub fn end_frame(&mut self, dt: f32, mix_ahead: f32) {
+        let _ = self.try_send(AudioCommand::EndFrame {
+            at: Instant::now(),
+            dt,
+            mix_ahead,
+        });
     }
 
     pub fn set_timescale(&mut self, timescale: f32) {
         let _ = self.try_send(AudioCommand::SetTimescale(timescale));
     }
 
-    /// `waterroom_type`: DSP preset while the listener is underwater (retail default 14).
-    pub fn set_water_room_type(&mut self, room_type: i32) {
+    /// `room_type`: the room effect preset.
+    pub fn set_room_type(&mut self, room_type: f32) {
+        if self.last_room_type != Some(room_type)
+            && self.try_send(AudioCommand::SetRoomType(room_type))
+        {
+            self.last_room_type = Some(room_type);
+        }
+    }
+
+    /// `waterroom_type`: the preset while the listener is underwater (retail default 14).
+    pub fn set_water_room_type(&mut self, room_type: f32) {
         if self.last_water_room_type != Some(room_type)
             && self.try_send(AudioCommand::SetWaterRoomType(room_type))
         {
@@ -700,13 +741,13 @@ impl AudioEngine {
         }
     }
 
-    /// Toggles optional wall-occlusion LPF (`snd_occlusion`, default `false` for authentic GoldSrc).
+    /// `snd_occlusion` is kept and reported only: retail never muffles a sound behind a wall.
     pub fn set_snd_occlusion(&mut self, enabled: bool) {
         let _ = self.try_send(AudioCommand::SetSndOcclusion(enabled));
     }
 
     pub fn format_sound_list(&self) -> String {
-        if self.sink.is_none() {
+        if self.output.is_none() {
             return format!(
                 "Audio output unavailable (muted); cached WAVs: {}\n",
                 self.cached_wav_count()
@@ -770,7 +811,17 @@ impl AudioEngine {
                     if let Some(p) = self.music_player.take() {
                         p.stop();
                     }
-                    let (Some(sink), Some(v)) = (&self.sink, vfs) else {
+                    if self.music_sink.is_none() && self.output.is_some() {
+                        self.music_sink = DeviceSinkBuilder::from_default_device()
+                            .and_then(|b| b.open_stream())
+                            .map(|mut sink| {
+                                sink.log_on_drop(false);
+                                sink
+                            })
+                            .inspect_err(|err| warn!(%err, "music output unavailable"))
+                            .ok();
+                    }
+                    let (Some(sink), Some(v)) = (&self.music_sink, vfs) else {
                         continue;
                     };
                     if let Ok(bytes) = v.read_bytes(&path)
@@ -811,6 +862,11 @@ impl AudioEngine {
         }
     }
 
+    /// The entity the listener is attached to, 0 when there is none.
+    pub fn view_entity(&self) -> u16 {
+        self.view_entity
+    }
+
     pub fn update_listener(
         &mut self,
         listener: ListenerState,
@@ -818,6 +874,8 @@ impl AudioEngine {
         occlusion_fn: Option<&dyn Fn(Vec3) -> bool>,
     ) {
         let _ = occlusion_fn;
+        self.view_entity = listener.local_entity.unwrap_or(0);
+        self.listener_origin = listener.origin;
         let mut sorted: Vec<(u16, Vec3)> = entity_positions
             .iter()
             .map(|(&id, &pos)| (id, pos))
@@ -836,6 +894,8 @@ impl AudioEngine {
         listener: ListenerState,
         entity_positions: &[Option<Vec3>],
     ) {
+        self.view_entity = listener.local_entity.unwrap_or(0);
+        self.listener_origin = listener.origin;
         let mut sorted = Vec::new();
         for (idx, pos) in entity_positions.iter().enumerate() {
             if let (Some(origin), Ok(id)) = (*pos, u16::try_from(idx)) {
@@ -848,74 +908,18 @@ impl AudioEngine {
         });
     }
 
-    fn predecode_vox_words(
-        &mut self,
-        vfs: Option<&Vfs>,
-        words: &[VoxWord],
-    ) -> Vec<PredecodedVoxWord> {
-        let mut out = Vec::with_capacity(words.len());
-        for w in words {
-            let wav = self
-                .load_or_decode_wav(vfs, &w.path)
-                .map(|d| trim_wav_percent(d, w.start_pct, w.end_pct))
-                .map(|d| crate::audio::mixer::time_compress_wav(d, w.time_compress));
-            let pause_samples = (w.pause_sec.max(0.0) * (MIX_SAMPLE_RATE as f32)).round() as usize;
-            out.push(PredecodedVoxWord {
-                wav,
-                volume: w.volume,
-                pitch: w.pitch,
-                pause_samples,
-            });
-        }
-        out
-    }
-
     fn dispatch_sound_start(&mut self, vfs: Option<&Vfs>, s: &SoundStart, is_static: bool) {
-        if s.is_stop() {
-            let _ = self.try_send(AudioCommand::StopChannel {
-                entity: s.entity,
-                channel: s.channel,
-            });
-            return;
-        }
-        let is_alter = (s.flags & (SND_FL_CHANGE_VOL | SND_FL_CHANGE_PITCH)) != 0;
+        // No name: the server means a sound it never precached.
         let Some(name) = s.name.as_deref() else {
-            if is_alter {
-                let _ = self.try_send(AudioCommand::StartSound {
-                    start: s.clone(),
-                    is_static,
-                    wav: None,
-                });
-            }
             return;
         };
-        if s.is_sentence() || name.starts_with(['!', '#', '%']) {
-            if is_alter {
-                let _ = self.try_send(AudioCommand::StartSound {
-                    start: s.clone(),
-                    is_static,
-                    wav: None,
-                });
-                return;
-            }
-            if let Some(words) = self.sentences.resolve(name) {
-                let predecoded = self.predecode_vox_words(vfs, &words);
-                let _ = self.try_send(AudioCommand::StartVox {
-                    start: s.clone(),
-                    is_static,
-                    words: predecoded,
-                });
-            }
-            return;
-        }
-        let wav = self.load_or_decode_wav(vfs, name);
-        if wav.is_some() || is_alter {
-            let _ = self.try_send(AudioCommand::StartSound {
-                start: s.clone(),
-                is_static,
-                wav,
-            });
-        }
+        let words = is_sentence_name(s).then(|| self.sentences.resolve(name));
+        let sample = resolve_sample(name, words, |path| self.load_or_decode_wav(vfs, path));
+        let _ = self.try_send(AudioCommand::StartSound {
+            start: s.clone(),
+            is_static,
+            sample,
+        });
     }
 
     pub fn handle_sound_command(
@@ -949,15 +953,40 @@ impl AudioEngine {
                 });
             }
             SoundCommand::RoomType(rt) => {
-                let _ = self.try_send(AudioCommand::SetRoomType(*rt));
+                self.set_room_type(f32::from(*rt));
             }
             SoundCommand::Start(s) => self.dispatch_sound_start(vfs, s, false),
             SoundCommand::Ambient(s) => self.dispatch_sound_start(vfs, s, true),
         }
     }
 
-    pub fn play_sentence(&mut self, vfs: Option<&Vfs>, spec: &str, volume: f32) {
-        self.play_send_audio(vfs, spec, volume, 100);
+    /// Console `speak` and `spk` (`hw.dll` `0x101fdd50`): a sentence by `!name`, or the words
+    /// themselves, at full volume on the view entity.
+    pub fn play_sentence(&mut self, vfs: Option<&Vfs>, spec: &str) {
+        let spec = spec.trim();
+        if spec.is_empty() {
+            return;
+        }
+        let words = if spec.starts_with('!') {
+            self.sentences.resolve(spec)
+        } else {
+            Some(parse_vox_body(spec))
+        };
+        let sample = resolve_sample(spec, Some(words), |path| self.load_or_decode_wav(vfs, path));
+        let start = SoundStart::by_name(
+            spec,
+            self.view_entity,
+            CHAN_SPEAK,
+            Vec3::ZERO,
+            1.0,
+            1.0,
+            100,
+        );
+        let _ = self.try_send(AudioCommand::StartSound {
+            start,
+            is_static: false,
+            sample,
+        });
     }
 
     /// Dispatch a GoldSrc `SendAudio` message (`client.dll` `FUN_10064bc0`): `"%!"` plays a
@@ -968,7 +997,6 @@ impl AudioEngine {
         } else {
             raw_spec.trim()
         };
-        let pitch = pitch.max(2);
         if let Some(rest) = spec.strip_prefix("%!") {
             let tok: String = rest
                 .chars()
@@ -978,17 +1006,27 @@ impl AudioEngine {
             if tok.is_empty() {
                 return;
             }
-            let s = SoundStart::by_name(&tok, 0, 2, Vec3::ZERO, volume, 0.0, pitch);
-            if let Some(words) = self.sentences.resolve(&tok) {
-                let predecoded = self.predecode_vox_words(vfs, &words);
-                let _ = self.try_send(AudioCommand::StartVox {
-                    start: s,
-                    is_static: false,
-                    words: predecoded,
-                });
-            }
+            let tok = format!("!{tok}");
+            let s = SoundStart::by_name(
+                &tok,
+                self.view_entity,
+                CHAN_ITEM,
+                Vec3::ZERO,
+                volume,
+                1.0,
+                pitch,
+            );
+            self.dispatch_sound_start(vfs, &s, false);
         } else {
-            let s = SoundStart::by_name(spec, 0, 2, Vec3::ZERO, volume, 0.0, pitch);
+            let s = SoundStart::by_name(
+                spec,
+                self.view_entity,
+                CHAN_RADIO_FILE,
+                Vec3::ZERO,
+                volume,
+                1.0,
+                pitch,
+            );
             self.dispatch_sound_start(vfs, &s, false);
         }
     }
@@ -1015,7 +1053,43 @@ impl AudioEngine {
     pub fn play_reload_sound(&mut self, vfs: Option<&Vfs>, volume: u8, kind: u8) {
         let vol = f32::from(volume) / 255.0;
         let path = impacts::reload_sound_path(kind);
-        self.play_2d(vfs, path, vol);
+        self.play_by_name(vfs, path, vol);
+    }
+
+    /// The client DLL's play-by-name call (`hw.dll` `0x10195870`): weapon select, `ReloadSound`.
+    /// On the ITEM channel of the view entity, so these cut each other, the radio, and are cut
+    /// by any item sound the server puts on the player. `volume` is applied by the mixer.
+    pub fn play_by_name(&mut self, vfs: Option<&Vfs>, path: &str, volume: f32) {
+        self.play_on_view_entity(vfs, path, volume, CHAN_ITEM);
+    }
+
+    /// Model event 5004 of the gun in the hands (`HUD_StudioEvent`, then `hw.dll` `0x10195920`):
+    /// full volume on the view entity's AUTO channel, so reload clicks layer.
+    pub fn play_model_event(&mut self, vfs: Option<&Vfs>, path: &str) {
+        self.play_on_view_entity(vfs, path, 1.0, 0);
+    }
+
+    /// Console `play` / `playvol` (`hw.dll` `0x101fd950`, `0x101fdac0`): a sound in the world
+    /// where the listener stands, attenuation 1.0, on a fresh entity number so nothing cuts it.
+    pub fn play_console(&mut self, vfs: Option<&Vfs>, path: &str, volume: f32) {
+        let entity = self.next_play_entity;
+        self.next_play_entity = entity.checked_add(1).unwrap_or(345);
+        let s = SoundStart::by_name(path, entity, 0, self.listener_origin, volume, 1.0, 100);
+        self.dispatch_sound_start(vfs, &s, false);
+    }
+
+    fn play_on_view_entity(&mut self, vfs: Option<&Vfs>, path: &str, volume: f32, channel: u8) {
+        let volume = volume.clamp(0.0, 1.0);
+        let s = SoundStart::by_name(
+            path,
+            self.view_entity,
+            channel,
+            Vec3::ZERO,
+            volume,
+            1.0,
+            100,
+        );
+        self.dispatch_sound_start(vfs, &s, false);
     }
 
     pub fn stop_channel(&mut self, entity: u16, channel: u8) {
@@ -1045,7 +1119,8 @@ impl AudioEngine {
         volume: f32,
         target: Option<(u16, u8)>,
     ) {
-        let (entity, channel) = target.unwrap_or((0, 0));
+        // Only a sound on the view entity is centred.
+        let (entity, channel) = target.unwrap_or((self.view_entity, 0));
         let s = SoundStart::by_name(sound_path, entity, channel, Vec3::ZERO, volume, 0.0, 100);
         self.dispatch_sound_start(vfs, &s, false);
     }
@@ -1273,6 +1348,120 @@ mod tests {
 
         engine.play_send_audio_with_radar(None, "%!MRAD_ctwin", 1.0, 100, 0, 6.0, &mut flashes);
         assert!(!flashes.contains_key(&0));
+    }
+
+    /// A looped constant sample, so the mixer's output level is its gain.
+    fn dc_wav() -> Vec<u8> {
+        encode_test_wav_pcm16(22_050, 1, &[8_000; 8_000], None, None)
+    }
+
+    fn peak_after(volume: f32, play: impl Fn(&mut AudioEngine)) -> f32 {
+        let (mut engine, mut offline) = AudioEngine::new_offline();
+        engine.set_sentences(SentenceTable::parse("MRAD_GO radio/go"));
+        for name in [
+            "weapons/a.wav",
+            "radio/go.wav",
+            "weapons/generic_reload.wav",
+        ] {
+            assert!(engine.insert_cached_wav(name, &dc_wav()));
+        }
+        engine.set_params(volume, 0.25, true, 0.0, true, true, 0.5, true, 2.0);
+        engine.update_listener_indexed(
+            ListenerState {
+                origin: Vec3::new(900.0, -40.0, 12.0),
+                right: Vec3::Y,
+                local_entity: Some(3),
+                waterlevel: 0,
+            },
+            &[],
+        );
+        play(&mut engine);
+        let mut buf = vec![0.0f32; 512];
+        offline.mix_samples(&mut buf);
+        assert!((buf[400] - buf[401]).abs() < 1e-6, "centred");
+        buf[400]
+    }
+
+    #[test]
+    fn client_sounds_follow_volume_once() {
+        type Play = fn(&mut AudioEngine);
+        let plays: [(&str, Play); 6] = [
+            ("reload event", |e| {
+                e.play_model_event(None, "weapons/a.wav")
+            }),
+            ("radio sentence", |e| {
+                e.play_send_audio(None, "%!MRAD_GO", 1.0, 100)
+            }),
+            ("radio file", |e| {
+                e.play_send_audio(None, "radio/go.wav", 1.0, 100)
+            }),
+            ("ReloadSound", |e| e.play_reload_sound(None, 255, 1)),
+            ("weapon select", |e| {
+                e.play_by_name(None, "weapons/a.wav", 1.0)
+            }),
+            ("play", |e| e.play_console(None, "weapons/a.wav", 1.0)),
+        ];
+        for (what, play) in plays {
+            let full = peak_after(1.0, play);
+            let half = peak_after(0.5, play);
+            assert!((full - 8_000.0 / 32_768.0).abs() < 0.01, "{what}: {full}");
+            assert!((half / full - 0.5).abs() < 0.01, "{what}: {half} of {full}");
+        }
+    }
+
+    /// Output frames from the frame that starts a sound to its first sample, through the queue.
+    fn heard_after(mix_ahead: f32) -> usize {
+        let (mut engine, mut offline) = AudioEngine::new_offline();
+        assert!(engine.insert_cached_wav("weapons/a.wav", &dc_wav()));
+        engine.set_params(1.0, 0.25, true, 0.0, false, true, 0.5, true, 2.0);
+        let mut heard = Vec::new();
+        for frame in 0..20 {
+            if frame == 10 {
+                engine.play_model_event(None, "weapons/a.wav");
+            }
+            engine.end_frame(0.01, mix_ahead);
+            let mut out = vec![0.0f32; 2 * 220];
+            offline.mix_samples(&mut out);
+            heard.extend(out);
+        }
+        heard.iter().position(|&s| s != 0.0).expect("heard") / 2 - 10 * 220
+    }
+
+    #[test]
+    fn snd_mixahead_sets_how_long_a_sound_waits() {
+        assert_eq!(heard_after(0.1), 2_204 - 220);
+        assert_eq!(heard_after(0.03), 660 - 220);
+        assert!(heard_after(0.0) <= 2);
+    }
+
+    #[test]
+    fn speak_takes_a_sentence_name_or_plain_words() {
+        for spec in ["!HELLO", "vox/hello hello(p120)"] {
+            let (mut engine, mut offline) = AudioEngine::new_offline();
+            engine.set_sentences(SentenceTable::parse("HELLO vox/hello"));
+            assert!(engine.insert_cached_wav("vox/hello.wav", &dc_wav()));
+            engine.play_sentence(None, spec);
+            let mut out = vec![0.0f32; 512];
+            offline.mix_samples(&mut out);
+            assert!(rms(&out) > 0.05, "{spec}");
+        }
+    }
+
+    #[test]
+    fn hisound_and_loadas8bit_reload_the_sounds() {
+        let (mut engine, _offline) = AudioEngine::new_offline();
+        let len = |e: &mut AudioEngine| {
+            assert!(e.cached_wav_count() == 0);
+            assert!(e.insert_cached_wav("weapons/a.wav", &dc_wav()));
+            e.load_or_decode_wav(None, "weapons/a.wav").unwrap().speed
+        };
+        assert_eq!(len(&mut engine), 22_050);
+        engine.set_params(1.0, 0.25, true, 0.0, false, false, 0.5, true, 2.0);
+        assert_eq!(len(&mut engine), 11_025);
+        engine.set_load_as_8bit(true);
+        len(&mut engine);
+        let sfx = engine.load_or_decode_wav(None, "weapons/a.wav").unwrap();
+        assert!(matches!(sfx.data, crate::audio::sfx::SfxData::I8(_)));
     }
 
     #[test]

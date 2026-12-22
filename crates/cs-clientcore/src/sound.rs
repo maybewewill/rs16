@@ -8,8 +8,9 @@
 //!   the audio is not prepared), `CL_ParseSpawnStaticSound`, and the `svc_goldsrc_stopsound`
 //!   case of `CL_ParseGoldSrcServerMessage` (the word is `entity << 3 | channel`);
 //! - `engine/client/cl_parse.c` `CL_ParseSoundFade`;
-//! - `engine/client/s_main.c` `S_StartSound` and `S_AmbientSound`: a pitch of 1 or less plays at
-//!   100 (`PITCH_NORM`), `SND_STOP`/`SND_CHANGE_VOL`/`SND_CHANGE_PITCH` alter a playing sound.
+//! - `engine/client/s_main.c` `S_StartSound` and `S_AmbientSound`:
+//!   `SND_STOP`/`SND_CHANGE_VOL`/`SND_CHANGE_PITCH` alter a playing sound. Retail (`hw.dll`
+//!   `0x101a5e10`, `0x101fe3e0`) hands the pitch on as sent and does not start a sound of pitch 0.
 //!
 //! The wire layout is read by `cs-proto48` (`SoundMsg`, `SpawnStaticSoundMsg`); this module
 //! turns it into [`SoundCommand`]s. Mixing, spatialisation and the sound files are the shell's
@@ -57,7 +58,7 @@ pub struct SoundStart {
     pub volume: f32,
     /// As the mixer wants it (`byte / 64` on the wire).
     pub attenuation: f32,
-    /// `PITCH_NORM` (100) is unchanged; never below 2.
+    /// `PITCH_NORM` (100) is unchanged; 0 does not play.
     pub pitch: u8,
     /// `SND_FL_*` bits as sent, minus the large-index bit, which only tells the reader.
     pub flags: u16,
@@ -98,7 +99,7 @@ impl SoundStart {
             origin,
             volume,
             attenuation,
-            pitch: norm_pitch(pitch),
+            pitch,
             flags: 0,
         }
     }
@@ -309,7 +310,7 @@ impl SoundQueue {
                     origin: s.origin,
                     volume: f32::from(s.volume) / 255.0,
                     attenuation: s.attenuation,
-                    pitch: norm_pitch(s.pitch),
+                    pitch: s.pitch,
                     flags,
                 };
                 if s.channel == chan::STATIC {
@@ -332,7 +333,7 @@ impl SoundQueue {
                     origin: s.origin,
                     volume: f32::from(s.volume) / 255.0,
                     attenuation: s.attenuation(),
-                    pitch: norm_pitch(s.pitch),
+                    pitch: s.pitch,
                     flags: u16::from(s.flags),
                 }));
             }
@@ -355,11 +356,6 @@ impl SoundQueue {
             _ => {}
         }
     }
-}
-
-/// `S_StartSound`: `if( pitch <= 1 ) pitch = PITCH_NORM;`.
-fn norm_pitch(pitch: u8) -> u8 {
-    if pitch <= 1 { PITCH_NORM } else { pitch }
 }
 
 /// The name of the sound the server means: `!N` for a sentence, else the precache entry.
@@ -468,9 +464,9 @@ mod tests {
     }
 
     #[test]
-    fn a_client_sound_of_pitch_one_plays_normal() {
+    fn a_client_sound_of_pitch_one_keeps_it() {
         let s = SoundStart::by_name("a.wav", 0, chan::AUTO, Vec3::ZERO, 1.0, 1.0, 1);
-        assert_eq!(s.pitch, PITCH_NORM);
+        assert_eq!(s.pitch, 1);
     }
 
     #[test]
@@ -482,7 +478,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pitch_of_one_or_less_plays_normal() {
+    fn the_pitch_is_handed_on_as_sent() {
         let mut q = SoundQueue::default();
         let SvcMessage::Sound(mut s) = sound(SND_FL_PITCH, chan::AUTO, 7) else {
             unreachable!()
@@ -492,7 +488,7 @@ mod tests {
         let SoundCommand::Start(s) = &q.pending()[0] else {
             panic!();
         };
-        assert_eq!(s.pitch, PITCH_NORM);
+        assert_eq!(s.pitch, 1);
     }
 
     #[test]

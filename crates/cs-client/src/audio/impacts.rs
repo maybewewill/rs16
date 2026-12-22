@@ -181,8 +181,9 @@ pub fn retail_texture_sound(tex_type: u8, origin: Vec3, rng: &mut FxRandom) -> S
         // Concrete and every other type.
         _ => (&["player/pl_step1.wav", "player/pl_step2.wav"], 0.9, 0.8),
     };
-    let pick = rng.long(0, samples.len() as i32 - 1).max(0) as usize;
+    // `client.dll` `0x100029f0` draws the pitch first.
     let pitch = (rng.long(0, 15) + 96) as u8;
+    let pick = rng.long(0, samples.len() as i32 - 1).max(0) as usize;
     SoundStart::by_name(
         samples[pick.min(samples.len() - 1)],
         0,
@@ -268,6 +269,21 @@ pub fn reload_sound_path(kind: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_sound_draws_pitch_first() {
+        for seed in 1..20 {
+            let (mut a, mut b) = (FxRandom::new(seed), FxRandom::new(seed));
+            let s = retail_texture_sound(b'T', Vec3::ZERO, &mut a);
+            let pitch = b.long(0, 15) + 96;
+            let pick = b.long(0, 3) as usize;
+            assert_eq!(i32::from(s.pitch), pitch);
+            assert_eq!(
+                s.name.as_deref(),
+                Some(format!("player/pl_tile{}.wav", [1, 3, 2, 4][pick]).as_str())
+            );
+        }
+    }
 
     #[test]
     fn gap_117_texture_sounds_follow_the_retail_lists_channel_and_pitch() {

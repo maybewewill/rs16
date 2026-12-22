@@ -2,37 +2,25 @@
 
 use std::collections::HashMap;
 
+/// Sentences the engine keeps (`CVOXFILESENTENCEMAX`).
+const MAX_SENTENCES: usize = 2048;
+/// Words of one sentence, parameter blocks included (`CVOXWORDMAX`).
+const MAX_WORDS: usize = 32;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct VoxWord {
     /// VFS-normalized relative sound path (without `sound/` prefix, e.g. `"hgrunt/take.wav"`).
     pub path: String,
     pub volume: f32,
     pub pitch: u8,
+    /// Whether the sentence sets the pitch. An unset one plays like 100, but the start cut of
+    /// the word then holds for a pitch-shifted sentence too.
+    pub pitch_set: bool,
     pub start_pct: u8,
     pub end_pct: u8,
     pub time_compress: u8,
+    /// Always 0: a pause is the word `_comma` or `_period`, a sound file of its own.
     pub pause_sec: f32,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct VoxMod {
-    volume: f32,
-    pitch: u8,
-    start_pct: u8,
-    end_pct: u8,
-    time_compress: u8,
-}
-
-impl Default for VoxMod {
-    fn default() -> Self {
-        Self {
-            volume: 1.0,
-            pitch: 100,
-            start_pct: 0,
-            end_pct: 100,
-            time_compress: 0,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -48,20 +36,17 @@ impl SentenceTable {
         table
     }
 
+    /// Reads one file as `0x10202a90` does: a name, then the rest of the line. Only a line that
+    /// starts with `/` is a comment.
     pub fn parse_append(&mut self, text: &str) {
-        for raw_line in text.lines() {
-            let line = raw_line.split("//").next().unwrap_or("").trim();
-            if line.is_empty() {
+        for line in text.split(['\n', '\r']) {
+            let line = line.trim_start_matches([' ', '\t']);
+            if line.is_empty() || line.starts_with('/') || self.entries.len() >= MAX_SENTENCES {
                 continue;
             }
-            let Some(split_at) = line.find(char::is_whitespace) else {
-                continue;
-            };
-            let name = line[..split_at].trim().to_ascii_uppercase();
-            let body = line[split_at..].trim().to_string();
-            if name.is_empty() || body.is_empty() {
-                continue;
-            }
+            let (name, body) = line.split_once([' ', '\t']).unwrap_or((line, ""));
+            let name = name.to_ascii_uppercase();
+            let body = body.trim_start_matches([' ', '\t']).to_string();
             if let Some(&idx) = self.by_name.get(&name) {
                 self.entries[idx].1 = body;
             } else {
@@ -116,148 +101,147 @@ impl SentenceTable {
     }
 }
 
-fn apply_mod_block(block: &str, base: VoxMod) -> VoxMod {
-    let mut out = base;
-    let bytes = block.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let ch = (bytes[i] as char).to_ascii_lowercase();
-        if ch.is_ascii_alphabetic() {
-            i += 1;
-            let start = i;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            if i > start
-                && let Ok(val) = block[start..i].parse::<u32>()
-            {
-                match ch {
-                    'p' => out.pitch = val.clamp(50, 255) as u8,
-                    'v' => out.volume = (val.min(200) as f32) / 100.0,
-                    's' => out.start_pct = val.min(99) as u8,
-                    'e' => out.end_pct = val.clamp(1, 100) as u8,
-                    't' => out.time_compress = val.min(100) as u8,
-                    _ => {}
-                }
-            }
-        } else {
-            i += 1;
-        }
-    }
-    out
+/// Volume, pitch, start, end and time compression of a word (`voxword_t`).
+#[derive(Clone, Copy)]
+struct Params {
+    volume: i32,
+    pitch: i32,
+    start: i32,
+    end: i32,
+    time_compress: i32,
 }
 
-pub fn parse_vox_body(body: &str) -> Vec<VoxWord> {
-    let mut dir = "vox/".to_string();
-    let mut defaults = VoxMod::default();
+const DEFAULTS: Params = Params {
+    volume: 100,
+    pitch: -1,
+    start: 0,
+    end: 100,
+    time_compress: 0,
+};
+
+/// Splits a sentence into words (`VOX_ParseString`, inlined in `0x102023a0`). A comma or full
+/// stop that is not the last character is a word of its own.
+fn split_words(body: &[u8]) -> Vec<Vec<u8>> {
+    let at = |i: usize| body.get(i).copied().unwrap_or(0);
+    let is_gap = |c: u8| matches!(c, b' ' | b'.' | b',');
     let mut words = Vec::new();
-
-    // Tokenize keeping `word(params)` or standalone `(params)` together.
-    let mut tokens: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut paren_depth = 0usize;
-    for ch in body.chars() {
-        match ch {
-            '(' => {
-                paren_depth += 1;
-                cur.push(ch);
-            }
-            ')' => {
-                paren_depth = paren_depth.saturating_sub(1);
-                cur.push(ch);
-            }
-            c if c.is_whitespace() && paren_depth == 0 => {
-                if !cur.is_empty() {
-                    tokens.push(std::mem::take(&mut cur));
-                }
-            }
-            c => cur.push(c),
+    let (mut from, mut i) = (0, 0);
+    loop {
+        while at(i) != 0 && !is_gap(at(i)) && at(i) != b'(' {
+            i += 1;
         }
+        if at(i) == b'(' {
+            while at(i) != 0 && at(i) != b')' {
+                i += 1;
+            }
+            i += usize::from(at(i) != 0);
+        }
+        // The character here ends the word whatever it is.
+        words.push(body[from..i.min(body.len())].to_vec());
+        let end = at(i);
+        if end == 0 || words.len() >= MAX_WORDS {
+            break;
+        }
+        if matches!(end, b'.' | b',') && !matches!(at(i + 1), 0 | b'\n' | b'\r') {
+            words.push(if end == b'.' {
+                b"_period".to_vec()
+            } else {
+                b"_comma".to_vec()
+            });
+            if words.len() >= MAX_WORDS {
+                break;
+            }
+        }
+        i += 1;
+        while is_gap(at(i)) {
+            i += 1;
+        }
+        if at(i) == 0 {
+            break;
+        }
+        from = i;
     }
-    if !cur.is_empty() {
-        tokens.push(cur);
-    }
-
-    for mut tok in tokens {
-        // Optional directory prefix switch, e.g. `hgrunt/(t30)` or `hgrunt/clik`.
-        if let Some(slash) = tok.rfind('/') {
-            let prefix = &tok[..=slash];
-            dir = prefix.trim_start_matches('/').to_ascii_lowercase();
-            tok = tok[slash + 1..].to_string();
-            if tok.is_empty() {
-                continue;
-            }
-        }
-
-        // Standalone parameter block `(p110 t40)` modifies sticky defaults.
-        if tok.starts_with('(') {
-            let inner = tok.trim_start_matches('(').trim_end_matches(')');
-            defaults = apply_mod_block(inner, defaults);
-            continue;
-        }
-
-        let mut word_mod = defaults;
-        let mut pause_sec = 0.0f32;
-        if let Some(open) = tok.find('(') {
-            let tail = &tok[open + 1..];
-            if let Some(close) = tail.find(')') {
-                word_mod = apply_mod_block(&tail[..close], word_mod);
-                let after = &tail[close + 1..];
-                if after.contains(',') {
-                    pause_sec += 0.15;
-                }
-                if after.contains('.') {
-                    pause_sec += 0.30;
-                }
-            }
-            tok = tok[..open].to_string();
-        }
-
-        while let Some(last) = tok.chars().last() {
-            match last {
-                ',' => {
-                    pause_sec += 0.15;
-                    tok.pop();
-                }
-                '.' => {
-                    pause_sec += 0.30;
-                    tok.pop();
-                }
-                '!' => {
-                    tok.pop();
-                }
-                _ => break,
-            }
-        }
-        if tok.is_empty() {
-            if let Some(prev) = words.last_mut()
-                && pause_sec > 0.0
-            {
-                let prev_w: &mut VoxWord = prev;
-                prev_w.pause_sec += pause_sec;
-            }
-            continue;
-        }
-
-        let lower = tok.to_ascii_lowercase();
-        let file = if lower.ends_with(".wav") {
-            lower
-        } else {
-            format!("{lower}.wav")
-        };
-        let path = format!("{dir}{file}");
-        words.push(VoxWord {
-            path,
-            volume: word_mod.volume,
-            pitch: word_mod.pitch,
-            start_pct: word_mod.start_pct,
-            end_pct: word_mod.end_pct,
-            time_compress: word_mod.time_compress,
-            pause_sec,
-        });
-    }
-
     words
+}
+
+/// Takes the `(v80 p120 s10 e90 t30)` off a word (`VOX_ParseWordParams`, `0x10202850`). Alone it
+/// sets the defaults of the words after it, and `None` comes back.
+fn parse_params(word: &mut Vec<u8>, sticky: &mut Params) -> Option<Params> {
+    let mut p = *sticky;
+    if word.last() != Some(&b')') {
+        return Some(p);
+    }
+    let open = word.iter().position(|&c| c == b'(' || c == b')')?;
+    if word[open] == b')' {
+        return None;
+    }
+    let block = word.split_off(open);
+    let mut i = 1;
+    while let Some(&key) = block.get(i) {
+        if key == b')' {
+            break;
+        }
+        i += 1;
+        if !matches!(key, b'v' | b'p' | b's' | b'e' | b't') {
+            continue;
+        }
+        let digits = block[i..]
+            .iter()
+            .take(7)
+            .take_while(|c| c.is_ascii_digit())
+            .count();
+        if digits == 0 {
+            break;
+        }
+        let value = block[i..i + digits]
+            .iter()
+            .fold(0, |v, c| v * 10 + i32::from(c - b'0'));
+        i += digits;
+        match key {
+            b'v' => p.volume = value,
+            b'p' => p.pitch = value,
+            b's' => p.start = value,
+            b'e' => p.end = value,
+            _ => p.time_compress = value,
+        }
+    }
+    if word.is_empty() {
+        *sticky = p;
+        return None;
+    }
+    Some(p)
+}
+
+/// The words of a sentence body, `VOX_LoadSound` (`0x102023a0`). Everything up to the last `/`
+/// is the directory of all words. A body retail refuses gives no words.
+pub fn parse_vox_body(body: &str) -> Vec<VoxWord> {
+    let (dir, rest) = match body.rfind('/') {
+        Some(slash) => body.split_at(slash + 1),
+        None => ("vox/", body),
+    };
+    if dir.len() >= 32 || rest.len() > 511 {
+        return Vec::new();
+    }
+    let mut sticky = DEFAULTS;
+    split_words(rest.as_bytes())
+        .into_iter()
+        .filter_map(|mut word| {
+            let p = parse_params(&mut word, &mut sticky)?;
+            let mut path = format!("{dir}{}.wav", String::from_utf8_lossy(&word));
+            path.make_ascii_lowercase();
+            let byte = |v: i32| v.min(255) as u8;
+            Some(VoxWord {
+                path,
+                volume: p.volume as f32 / 100.0,
+                pitch: if p.pitch < 0 { 100 } else { byte(p.pitch) },
+                pitch_set: p.pitch >= 0,
+                start_pct: byte(p.start),
+                end_pct: byte(p.end),
+                time_compress: byte(p.time_compress),
+                pause_sec: 0.0,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -275,18 +259,27 @@ RADIO_GO radio/go.
         assert_eq!(table.len(), 2);
 
         let w = table.resolve("!HG_GREN1").expect("resolve by name");
-        assert_eq!(w.len(), 4);
-        assert_eq!(w[0].path, "hgrunt/clik.wav");
-        assert_eq!(w[1].path, "hgrunt/take.wav");
-        assert_eq!(w[1].end_pct, 75);
-        assert_eq!(w[2].path, "hgrunt/cover.wav");
-        assert_eq!(w[2].start_pct, 5);
-        assert!((w[2].pause_sec - 0.15).abs() < 1e-4);
-        assert_eq!(w[3].pitch, 120);
+        let paths: Vec<&str> = w.iter().map(|w| w.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "hgrunt/clik.wav",
+                "hgrunt/take!.wav",
+                "hgrunt/cover!.wav",
+                "hgrunt/_comma.wav",
+                "hgrunt/clik.wav"
+            ]
+        );
+        assert_eq!(
+            (w[0].time_compress, w[1].end_pct, w[2].start_pct),
+            (30, 75, 5)
+        );
+        assert_eq!((w[4].pitch, w[4].time_compress), (120, 30));
 
+        // The full stop that ends the line is no word.
         let by_idx = table.resolve("!1").expect("resolve by index");
+        assert_eq!(by_idx.len(), 1);
         assert_eq!(by_idx[0].path, "radio/go.wav");
-        assert!((by_idx[0].pause_sec - 0.30).abs() < 1e-4);
 
         let inline = table.resolve("vox/hello world").expect("inline");
         assert_eq!(inline[0].path, "vox/hello.wav");

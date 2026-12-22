@@ -10,7 +10,11 @@ pub mod music;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod native;
 pub mod opus_pure;
+pub mod resample;
+pub mod room_fx;
 pub mod sentences;
+pub mod sfx;
+pub mod snd_mix;
 pub mod speex_codec;
 pub mod voice;
 pub mod wav;

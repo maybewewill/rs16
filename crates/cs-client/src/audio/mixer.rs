@@ -1,33 +1,43 @@
-//! Software GoldSrc stereo audio mixer:
-//! - 128 dynamic + 128 static channels + 32 network voice streams
-//! - GoldSrc `CHAN_*` replacement, priority eviction, `SND_STOP`, `SND_CHANGE_VOL`/`PITCH`
-//! - `ATTN_*` linear distance falloff, listener-relative stereo panning, wall occlusion LPF
-//! - Fractional pitch resampling (`50..=255` around `PITCH_NORM = 100`)
-//! - Seamless `cue ` / `smpl` WAV loop points and sequential `VoxQueue` sentences
-//! - `svc_soundfade` global fade envelope + 29-preset `RoomDsp` + underwater muffling
+//! The client's sound mixer: [`SndMix`] (retail's mixing, `hw.dll` build 10210) behind the
+//! client's sound commands, plus the queue of painted samples the output device reads.
+//!
+//! Retail paints `_snd_mixahead` seconds past the play position once per frame, so a sound that
+//! starts in a frame is heard about that much later. [`GoldSrcMixer::end_frame`] does the same,
+//! and is the only place the mix-ahead is used.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use cs_clientcore::SoundCommand;
-use cs_clientcore::sound::{PITCH_NORM, SoundStart, chan};
+use cs_clientcore::sound::{SoundStart, chan};
 use cs_vfs::Vfs;
 use glam::Vec3;
 
-use crate::audio::dsp::RoomDsp;
-use crate::audio::mouth::{MouthTable, MouthTracker, quantize_i8};
+use crate::audio::mouth::MouthTable;
 use crate::audio::sentences::{SentenceTable, VoxWord};
-use crate::audio::wav::{DecodedWav, decode_wav};
+use crate::audio::sfx::{DMA_SPEED, Sfx, load_sfx};
+use crate::audio::snd_mix::{self, FIRST_STATIC, Sample, SndMix, Start, Word};
 
-pub const MIX_SAMPLE_RATE: u32 = 44_100;
-pub const MAX_DYNAMIC_CHANNELS: usize = 128;
-pub const MAX_STATIC_CHANNELS: usize = 128;
-pub const MAX_VOICE_SLOTS: usize = 32;
+/// Rate of the mix, stereo. The device's own rate is reached after it.
+pub const MIX_SAMPLE_RATE: u32 = snd_mix::OUTPUT_RATE;
+pub const MAX_DYNAMIC_CHANNELS: usize = FIRST_STATIC - snd_mix::FIRST_DYNAMIC;
+pub const MAX_STATIC_CHANNELS: usize = snd_mix::MAX_CHANNELS - FIRST_STATIC;
 pub const SOUND_NOMINAL_CLIP_DIST: f32 = 1000.0;
 
-pub const SND_FL_STOP: u16 = 1 << 5;
-pub const SND_FL_CHANGE_VOL: u16 = 1 << 6;
-pub const SND_FL_CHANGE_PITCH: u16 = 1 << 7;
+pub const SND_FL_STOP: u16 = snd_mix::SND_STOP;
+pub const SND_FL_CHANGE_VOL: u16 = snd_mix::SND_CHANGE_VOL;
+pub const SND_FL_CHANGE_PITCH: u16 = snd_mix::SND_CHANGE_PITCH;
+
+/// Channel of a radio message that names a plain file, 501 in retail (`0x10195a70`). A
+/// [`SoundStart`] has room for one byte; the wire only uses 0 to 7.
+pub const CHAN_RADIO_FILE: u8 = (RADIO_FILE_CHANNEL & 0xff) as u8;
+const RADIO_FILE_CHANNEL: i32 = 501;
+
+/// Channel of the console's `speak`, -1 in retail: any channel of the entity will do.
+pub const CHAN_SPEAK: u8 = 255;
+
+/// Output frames the device buffer holds in retail; no mix-ahead goes past it.
+const MAX_AHEAD_FRAMES: i64 = 16_384;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ListenerState {
@@ -101,195 +111,61 @@ impl SoundFadeState {
     }
 }
 
-#[derive(Debug, Clone)]
-struct VoxItem {
-    wav: Option<Arc<DecodedWav>>,
-    volume: f32,
-    pitch: u8,
-    end_frame: usize,
-    pause_samples: usize,
-}
-
-/// Pre-decoded VOX word ready for lock-free playback on the audio thread without touching VFS.
-#[derive(Debug, Clone)]
-pub struct PredecodedVoxWord {
-    pub wav: Option<Arc<DecodedWav>>,
-    pub volume: f32,
-    pub pitch: u8,
-    pub pause_samples: usize,
-}
-
-/// Trims a decoded WAV to `[start_pct%, end_pct%]` of its frames, sharing the original [`Arc`]
-/// with zero allocations when `start_pct == 0 && end_pct >= 100`.
-pub fn trim_wav_percent(wav: Arc<DecodedWav>, start_pct: u8, end_pct: u8) -> Arc<DecodedWav> {
-    let total_frames = wav.frame_count();
-    let start_f = (total_frames * usize::from(start_pct.min(100))) / 100;
-    let end_f = ((total_frames * usize::from(end_pct.min(100))) / 100)
-        .min(total_frames)
-        .max(start_f);
-    if start_f == 0 && end_f == total_frames {
-        return wav;
-    }
-    let ch = usize::from(wav.channels.max(1));
-    let slice: Vec<f32> = wav.samples[start_f * ch..end_f * ch].to_vec();
-    Arc::new(DecodedWav {
-        sample_rate: wav.sample_rate,
-        channels: wav.channels,
-        bits_per_sample: wav.bits_per_sample,
-        samples: Arc::from(slice),
-        loop_start: None,
-        loop_end: None,
-    })
-}
-
-/// VOX `(tN)` time compression: shortens the word by `percent`% (`t30` plays in 70% of the time)
-/// while keeping its pitch, using a Hann-windowed overlap-add with a 20 ms grain. `percent == 0`
-/// shares the original [`Arc`] untouched.
-pub fn time_compress_wav(wav: Arc<DecodedWav>, percent: u8) -> Arc<DecodedWav> {
-    let percent = usize::from(percent.min(95));
-    let frames = wav.frame_count();
-    if percent == 0 || frames < 64 {
-        return wav;
-    }
-    let ch = usize::from(wav.channels.max(1));
-    let ratio = (100 - percent) as f64 / 100.0;
-    let win = (((wav.sample_rate as f64) * 0.020).round() as usize).clamp(32, frames);
-    let hop_out = (win / 2).max(1);
-    let hop_in = (hop_out as f64 / ratio).max(1.0);
-    let out_frames = ((frames as f64) * ratio).round().max(1.0) as usize;
-    let hann: Vec<f32> = (0..win)
-        .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * (i as f32 + 0.5) / win as f32).cos())
-        .collect();
-    let mut out = vec![0.0f32; out_frames * ch];
-    let mut norm = vec![0.0f32; out_frames];
-    let mut k = 0usize;
-    loop {
-        let out_start = k * hop_out;
-        if out_start >= out_frames {
-            break;
-        }
-        let in_start = ((k as f64) * hop_in).round() as usize;
-        for (i, &w) in hann.iter().enumerate() {
-            let (o, src) = (out_start + i, in_start + i);
-            if o >= out_frames {
-                break;
-            }
-            norm[o] += w;
-            if src < frames {
-                for c in 0..ch {
-                    out[o * ch + c] += wav.samples[src * ch + c] * w;
-                }
-            }
-        }
-        k += 1;
-    }
-    for (o, n) in norm.iter().enumerate() {
-        if *n > 1e-3 {
-            for c in 0..ch {
-                out[o * ch + c] /= n;
-            }
-        }
-    }
-    Arc::new(DecodedWav {
-        sample_rate: wav.sample_rate,
-        channels: wav.channels,
-        bits_per_sample: wav.bits_per_sample,
-        samples: Arc::from(out),
-        loop_start: None,
-        loop_end: None,
-    })
-}
-
-/// Brush-model sound origin (`hw.dll:FUN_101fd050` / `S_StartDynamicSound`):
-/// GoldSrc uses the entity's bounding-box center `origin + (mins + maxs) * 0.5`.
+/// Brush-model sound origin (`0x101fd050`): the middle of the entity's bounding box,
+/// `origin + (mins + maxs) * 0.5`.
 #[inline]
 pub fn brush_model_sound_origin(origin: Vec3, mins: Vec3, maxs: Vec3) -> Vec3 {
     origin + (mins + maxs) * 0.5
 }
 
-#[derive(Debug, Clone)]
-struct ChannelSlot {
-    active: bool,
-    entity: u16,
-    channel: u8,
-    is_static: bool,
-    is_2d: bool,
-    origin: Vec3,
-    master_vol: f32,
-    attenuation: f32,
-    pitch: u8,
-    sample_name: String,
-    wav: Option<Arc<DecodedWav>>,
-    phase: f64,
-    left_gain: f32,
-    right_gain: f32,
-    occluded: bool,
-    occ_lp: [f32; 2],
-    vox_queue: VecDeque<VoxItem>,
-    pause_remaining: usize,
-    age: u64,
+/// 11025 Hz mono from whatever rate the voice codec decodes at: the mean over each output sample.
+#[derive(Debug, Clone, Default)]
+struct VoiceRate {
+    sum: f32,
+    filled: f32,
 }
 
-impl Default for ChannelSlot {
-    fn default() -> Self {
-        Self {
-            active: false,
-            entity: 0,
-            channel: 0,
-            is_static: false,
-            is_2d: true,
-            origin: Vec3::ZERO,
-            master_vol: 1.0,
-            attenuation: 0.8,
-            pitch: PITCH_NORM,
-            sample_name: String::new(),
-            wav: None,
-            phase: 0.0,
-            left_gain: 0.0,
-            right_gain: 0.0,
-            occluded: false,
-            occ_lp: [0.0; 2],
-            vox_queue: VecDeque::new(),
-            pause_remaining: 0,
-            age: 0,
+impl VoiceRate {
+    fn convert(&mut self, rate: u32, pcm: &[f32], gain: f32) -> Vec<i16> {
+        let share = DMA_SPEED as f32 / rate.max(1) as f32;
+        let mut out = Vec::with_capacity((pcm.len() as f32 * share) as usize + 1);
+        for &s in pcm {
+            let s = if s.is_finite() { s * gain } else { 0.0 };
+            let mut rest = share;
+            while self.filled + rest >= 1.0 {
+                let part = 1.0 - self.filled;
+                out.push(((self.sum + s * part) * 32_768.0) as i16);
+                rest -= part;
+                (self.sum, self.filled) = (0.0, 0.0);
+            }
+            self.sum += s * rest;
+            self.filled += rest;
         }
+        out
     }
 }
 
-#[derive(Debug, Clone, Default)]
-struct VoiceStream {
-    sample_rate: u32,
-    queue: VecDeque<f32>,
-    phase: f64,
-    gain: f32,
-    /// The 8-bit samples this stream consumed during the current `mix_frames` call.
-    chunk: Vec<i8>,
-}
-
 pub struct GoldSrcMixer {
-    wav_cache: HashMap<String, Option<Arc<DecodedWav>>>,
+    mix: SndMix,
     sentences: SentenceTable,
-    dynamic: Vec<ChannelSlot>,
-    static_ch: Vec<ChannelSlot>,
-    voice_streams: Vec<VoiceStream>,
-    dsp: RoomDsp,
-    fade: SoundFadeState,
+    /// `None` for a file that is there but is no sound retail can play.
+    wavs: HashMap<String, Option<Arc<Sfx>>>,
     listener: ListenerState,
-    master_volume: f32,
-    suit_volume: f32,
+    /// Where the entities are, sorted by number.
+    entities: Vec<(u16, Vec3)>,
+    voice_rates: HashMap<u8, VoiceRate>,
+    /// Painted and not yet read, interleaved.
+    ready: VecDeque<i16>,
+    paint_buf: Vec<i16>,
+    /// Output frames read so far.
+    read: i64,
+    /// Whether [`GoldSrcMixer::end_frame`] drives the voices and placement.
+    framed: bool,
+    nosound: bool,
     snd_occlusion: bool,
     occlusion_factor: f32,
-    /// `nosound`: new sounds are not started while set.
-    nosound: bool,
     lerping: bool,
-    hisound: bool,
-    timescale: f32,
-    next_age: u64,
-    fade_sample_acc: usize,
-    mouths: Arc<MouthTable>,
-    mouth_published: Vec<u16>,
-    /// `SND_MoveMouth` state (`sndcount`, `sndavg`, `mouthopen`) per entity.
-    mouth_state: HashMap<u16, MouthTracker>,
+    fade: SoundFadeState,
 }
 
 impl Default for GoldSrcMixer {
@@ -301,36 +177,33 @@ impl Default for GoldSrcMixer {
 impl GoldSrcMixer {
     pub fn new() -> Self {
         Self {
-            wav_cache: HashMap::new(),
+            mix: SndMix::new(),
             sentences: SentenceTable::default(),
-            dynamic: vec![ChannelSlot::default(); MAX_DYNAMIC_CHANNELS],
-            static_ch: vec![ChannelSlot::default(); MAX_STATIC_CHANNELS],
-            voice_streams: vec![VoiceStream::default(); MAX_VOICE_SLOTS],
-            dsp: RoomDsp::new(MIX_SAMPLE_RATE),
-            fade: SoundFadeState::default(),
+            wavs: HashMap::new(),
             listener: ListenerState::default(),
-            master_volume: 0.8,
-            suit_volume: 0.25,
+            entities: Vec::new(),
+            voice_rates: HashMap::new(),
+            ready: VecDeque::new(),
+            paint_buf: Vec::new(),
+            read: 0,
+            framed: false,
+            nosound: false,
             snd_occlusion: false,
             occlusion_factor: 0.0,
-            nosound: false,
-            lerping: true,
-            hisound: true,
-            timescale: 1.0,
-            next_age: 1,
-            fade_sample_acc: 0,
-            mouths: MouthTable::shared(),
-            mouth_published: Vec::new(),
-            mouth_state: HashMap::new(),
+            lerping: false,
+            fade: SoundFadeState::default(),
         }
     }
 
-    /// Shared `entity -> mouthopen` table the audio thread publishes `CHAN_VOICE` / network
-    /// voice amplitude into (`cl_entity_t.mouth.mouthopen`).
+    /// `mouthopen` per entity, written while mixing.
     pub fn mouth_table(&self) -> Arc<MouthTable> {
-        Arc::clone(&self.mouths)
+        self.mix.mouth_table()
     }
 
+    // ---- settings ------------------------------------------------------------------------
+
+    /// `snd_occlusion` and `s_occfactor` belong to other engines: they are kept and reported,
+    /// and change nothing, as `hw.dll` never muffles a sound behind a wall.
     pub fn snd_occlusion(&self) -> bool {
         self.snd_occlusion
     }
@@ -343,13 +216,28 @@ impl GoldSrcMixer {
         self.occlusion_factor
     }
 
-    pub fn room_off(&self) -> bool {
-        self.dsp.room_off()
+    pub fn set_occlusion_factor(&mut self, factor: f32) {
+        if factor.is_finite() {
+            self.occlusion_factor = factor.clamp(0.0, 0.9);
+        }
     }
 
+    pub fn room_off(&self) -> bool {
+        self.mix.room_off
+    }
+
+    pub fn set_room_off(&mut self, off: bool) {
+        self.mix.room_off = off;
+    }
+
+    /// `s_lerping` has no counterpart in retail and is only kept. `hisound` 0 mixes everything
+    /// at 11025 Hz.
     pub fn set_resampling(&mut self, lerping: bool, hisound: bool) {
         self.lerping = lerping;
-        self.hisound = hisound;
+        if hisound != self.mix.hisound() {
+            self.mix.set_hisound(hisound);
+            self.wavs.clear();
+        }
     }
 
     pub fn lerping(&self) -> bool {
@@ -357,25 +245,67 @@ impl GoldSrcMixer {
     }
 
     pub fn hisound(&self) -> bool {
-        self.hisound
+        self.mix.hisound()
     }
 
-    pub fn format_sound_list(&self) -> String {
-        let mut out = String::new();
-        let mut count = 0usize;
-        for ch in self.dynamic.iter().chain(self.static_ch.iter()) {
-            if !ch.active {
-                continue;
-            }
-            count += 1;
-            let kind = if ch.is_static { "static" } else { "dyn" };
-            out.push_str(&format!(
-                "  [{kind}] ent={} ch={} l={:.2} r={:.2} {}\n",
-                ch.entity, ch.channel, ch.left_gain, ch.right_gain, ch.sample_name
-            ));
-        }
-        format!("Active mixer channels: {count}\n{out}")
+    /// `volume`. (`suitvolume` is the game DLL's business.)
+    pub fn set_volume(&mut self, volume: f32) {
+        self.mix.volume = if volume.is_finite() { volume } else { 0.0 };
     }
+
+    pub fn set_room_type(&mut self, rt: f32) {
+        self.mix.room_type = rt;
+    }
+
+    /// `waterroom_type`: the preset while the listener is under water (retail default 14).
+    pub fn set_water_room_type(&mut self, rt: f32) {
+        self.mix.water_room_type = rt;
+    }
+
+    pub fn room_type(&self) -> usize {
+        self.mix.room_type as usize
+    }
+
+    /// The preset in effect now (`waterroom_type` under water, else `room_type`).
+    pub fn active_room_type(&self) -> usize {
+        if self.mix.water_level > 2 {
+            self.mix.water_room_type as usize
+        } else {
+            self.room_type()
+        }
+    }
+
+    /// `nosound`: no dynamic sound starts; playing ones finish.
+    pub fn set_nosound(&mut self, nosound: bool) {
+        self.nosound = nosound;
+    }
+
+    pub fn nosound(&self) -> bool {
+        self.nosound
+    }
+
+    /// `sys_timescale`: new sounds start at `(timescale + 1) / 2` times their pitch.
+    pub fn set_timescale(&mut self, timescale: f32) {
+        self.mix.timescale = if timescale.is_finite() && timescale > 0.0 {
+            timescale
+        } else {
+            1.0
+        };
+    }
+
+    /// `voice_overdrive`, `voice_overdrivefadetime` and `voice_fadeouttime`.
+    pub fn set_voice_params(&mut self, overdrive: f32, fade_time: f32, fade_out: f32) {
+        self.mix.voice_overdrive = overdrive;
+        self.mix.voice_overdrive_fade_time = fade_time;
+        self.mix.voice_fade_out_time = fade_out;
+    }
+
+    /// `svc_soundfade`. Retail does not apply it to the mix.
+    pub fn trigger_fade(&mut self, percent: u8, hold_time: u8, fade_out: u8, fade_in: u8) {
+        self.fade.trigger(percent, hold_time, fade_out, fade_in);
+    }
+
+    // ---- files ---------------------------------------------------------------------------
 
     pub fn set_sentences(&mut self, table: SentenceTable) {
         self.sentences = table;
@@ -387,299 +317,122 @@ impl GoldSrcMixer {
 
     pub fn insert_cached_wav(&mut self, path: &str, bytes: &[u8]) {
         let key = normalize_sound_path(path);
-        let decoded = decode_wav(bytes).ok().map(Arc::new);
-        self.wav_cache.insert(key, decoded);
+        let sfx = load_sfx(&key, bytes, self.hisound(), false).map(Arc::new);
+        self.wavs.insert(key, sfx);
     }
 
-    pub fn load_wav_from_vfs(&mut self, vfs: Option<&Vfs>, path: &str) -> Option<DecodedWav> {
-        self.load_wav_arc_from_vfs(vfs, path).map(|w| (*w).clone())
-    }
-
-    pub fn load_wav_arc_from_vfs(
-        &mut self,
-        vfs: Option<&Vfs>,
-        path: &str,
-    ) -> Option<Arc<DecodedWav>> {
+    pub fn load_wav_arc_from_vfs(&mut self, vfs: Option<&Vfs>, path: &str) -> Option<Arc<Sfx>> {
         let key = normalize_sound_path(path);
-        if let Some(cached) = self.wav_cache.get(&key) {
+        if let Some(cached) = self.wavs.get(&key) {
             return cached.clone();
         }
         // A file that is not there (yet) is never cached: FastDL may deliver it later. Only a file
         // that exists but does not decode is remembered as a failure.
         let bytes = vfs.and_then(|v| v.read_bytes(&key).ok())?;
-        let decoded = decode_wav(&bytes).ok().map(Arc::new);
-        self.wav_cache.insert(key, decoded.clone());
-        decoded
+        self.insert_cached_wav(path, &bytes);
+        self.wavs[&key].clone()
     }
 
-    pub fn set_volumes(&mut self, master: f32, suit: f32) {
-        self.master_volume = if master.is_finite() {
-            master.clamp(0.0, 2.0)
-        } else {
-            0.0
-        };
-        self.suit_volume = if suit.is_finite() {
-            suit.clamp(0.0, 2.0)
-        } else {
-            0.0
-        };
-    }
+    // ---- state ---------------------------------------------------------------------------
 
-    pub fn set_room_type(&mut self, rt: u16) {
-        self.dsp.set_room_type(rt);
-    }
-
-    /// `waterroom_type`: DSP preset used while the listener is underwater (retail default 14).
-    pub fn set_water_room_type(&mut self, rt: i32) {
-        self.dsp.set_water_room_type(rt);
-    }
-
-    /// `nosound`: stops new sounds from starting (running channels are left to finish).
-    pub fn set_nosound(&mut self, nosound: bool) {
-        self.nosound = nosound;
-    }
-
-    pub fn nosound(&self) -> bool {
-        self.nosound
-    }
-
-    /// DSP preset in effect now (`waterroom_type` underwater, else `room_type`).
-    pub fn active_room_type(&self) -> usize {
-        self.dsp.active_room_type()
-    }
-
-    pub fn set_room_off(&mut self, off: bool) {
-        self.dsp.set_room_off(off);
-    }
-
-    pub fn set_occlusion_factor(&mut self, factor: f32) {
-        if factor.is_finite() {
-            self.occlusion_factor = factor.clamp(0.0, 0.9);
+    /// What plays, for the `soundlist` command.
+    pub fn format_sound_list(&self) -> String {
+        let mut out = String::new();
+        let mut count = 0usize;
+        for c in self.mix.channels() {
+            count += 1;
+            let kind = if c.index >= FIRST_STATIC {
+                "static"
+            } else {
+                "dyn"
+            };
+            out.push_str(&format!(
+                "  [{kind}] ent={} ch={} l={} r={} {}\n",
+                c.entity, c.channel, c.left, c.right, c.name
+            ));
         }
+        format!("Active mixer channels: {count}\n{out}")
     }
 
-    /// Set `host_timescale` for `(timescale + 1.0) * 0.5` sound pitch scaling (`hw.dll:FUN_10202bf0`).
-    pub fn set_timescale(&mut self, timescale: f32) {
-        self.timescale = if timescale.is_finite() && timescale > 0.0 {
-            timescale
-        } else {
-            1.0
-        };
-    }
-
-    /// Retail GoldSrc plays the exact `pitch` requested by `S_StartDynamicSound` /
-    /// `PM_PlayStepSound` with zero random duplicate-shot pitch drift (`1.0`).
-    pub fn channel_rate_jitter(&self, entity: u16, channel: u8) -> Option<f64> {
-        self.dynamic
-            .iter()
-            .chain(self.static_ch.iter())
-            .find(|c| c.active && c.entity == entity && c.channel == channel)
-            .map(|_| 1.0)
+    fn channel(&self, entity: u16, channel: u8) -> Option<snd_mix::ChannelInfo> {
+        self.mix
+            .channels()
+            .find(|c| c.entity == i32::from(entity) && c.channel == channel_id(channel))
     }
 
     pub fn channel_pitch(&self, entity: u16, channel: u8) -> Option<u8> {
-        self.dynamic
-            .iter()
-            .chain(self.static_ch.iter())
-            .find(|c| c.active && c.entity == entity && c.channel == channel)
-            .map(|c| c.pitch)
+        self.channel(entity, channel)
+            .map(|c| c.pitch.clamp(0, 255) as u8)
     }
 
-    pub fn is_channel_occluded(&self, entity: u16, channel: u8) -> Option<bool> {
-        self.dynamic
-            .iter()
-            .chain(self.static_ch.iter())
-            .find(|c| c.active && c.entity == entity && c.channel == channel)
-            .map(|c| c.occluded)
-    }
-
-    pub fn room_type(&self) -> usize {
-        self.dsp.room_type()
-    }
-
-    pub fn trigger_fade(&mut self, percent: u8, hold_time: u8, fade_out: u8, fade_in: u8) {
-        self.fade.trigger(percent, hold_time, fade_out, fade_in);
-    }
-
-    pub fn active_channel_counts(&self) -> (usize, usize) {
-        let d = self.dynamic.iter().filter(|c| c.active).count();
-        let s = self.static_ch.iter().filter(|c| c.active).count();
-        (d, s)
-    }
-
+    /// Volume of the left and right side, 1.0 for 255.
     pub fn channel_gains(&self, entity: u16, channel: u8) -> Option<(f32, f32)> {
-        self.dynamic
-            .iter()
-            .chain(self.static_ch.iter())
-            .find(|c| c.active && c.entity == entity && c.channel == channel)
-            .map(|c| (c.left_gain, c.right_gain))
+        self.channel(entity, channel)
+            .map(|c| (c.left as f32 / 255.0, c.right as f32 / 255.0))
     }
+
+    /// Dynamic and static channels in use.
+    pub fn active_channel_counts(&self) -> (usize, usize) {
+        let dynamic = self
+            .mix
+            .channels()
+            .filter(|c| c.index < FIRST_STATIC)
+            .count();
+        (dynamic, self.mix.channels().count() - dynamic)
+    }
+
+    /// What the other sounds are divided by while somebody talks.
+    pub fn voice_duck(&self) -> f32 {
+        self.mix.duck()
+    }
+
+    // ---- sounds --------------------------------------------------------------------------
 
     pub fn stop_channel(&mut self, entity: u16, channel: u8) {
-        for ch in self.dynamic.iter_mut().chain(self.static_ch.iter_mut()) {
-            if ch.active && ch.entity == entity && ch.channel == channel {
-                ch.active = false;
-                ch.vox_queue.clear();
-            }
-        }
+        self.mix.stop_sound(i32::from(entity), channel_id(channel));
     }
 
+    /// Stops everything at once: what is painted but not heard yet turns silent too.
     pub fn stop_all(&mut self) {
-        for ch in self.dynamic.iter_mut().chain(self.static_ch.iter_mut()) {
-            ch.active = false;
-            ch.vox_queue.clear();
-        }
-        for vs in &mut self.voice_streams {
-            vs.queue.clear();
-        }
+        self.mix.stop_all();
+        self.ready.iter_mut().for_each(|s| *s = 0);
     }
 
     pub fn update_listener_and_entities(
         &mut self,
         listener: ListenerState,
         entity_positions: &HashMap<u16, Vec3>,
-        occlusion_fn: Option<&dyn Fn(Vec3) -> bool>,
     ) {
-        self.listener = listener;
-        self.dsp.set_underwater(listener.waterlevel >= 3);
-
-        for ch in self.dynamic.iter_mut().chain(self.static_ch.iter_mut()) {
-            if !ch.active {
-                continue;
-            }
-            if !ch.is_2d
-                && self.listener.local_entity != Some(ch.entity)
-                && ch.entity > 0
-                && let Some(&pos) = entity_positions.get(&ch.entity)
-            {
-                ch.origin = pos;
-            }
-            let (l, r, occ, alive) = Self::spatialize(
-                &self.listener,
-                ch.entity,
-                ch.origin,
-                ch.master_vol,
-                ch.attenuation,
-                ch.is_2d,
-                ch.is_static && ch.wav.as_ref().is_some_and(|w| w.loop_start.is_some()),
-                self.snd_occlusion,
-                self.occlusion_factor,
-                occlusion_fn,
-            );
-            if !alive {
-                ch.active = false;
-                ch.vox_queue.clear();
-            } else {
-                ch.left_gain = l;
-                ch.right_gain = r;
-                ch.occluded = occ;
-            }
-        }
+        let mut sorted: Vec<(u16, Vec3)> =
+            entity_positions.iter().map(|(&id, &at)| (id, at)).collect();
+        sorted.sort_unstable_by_key(|&(id, _)| id);
+        self.update_listener_and_sorted_entities(listener, sorted);
     }
 
-    /// Lock-free audio-thread listener update using sorted `(entity_id, origin)` pairs
-    /// (`O(log N)` lookup with zero hashing or allocations).
+    /// Where the listener and the entities are from now on. Playing sounds move with the next
+    /// [`GoldSrcMixer::end_frame`], or at once when nobody calls that.
     pub fn update_listener_and_sorted_entities(
         &mut self,
         listener: ListenerState,
-        sorted_positions: &[(u16, Vec3)],
+        entities: Vec<(u16, Vec3)>,
     ) {
         self.listener = listener;
-        self.dsp.set_underwater(listener.waterlevel >= 3);
-
-        for ch in self.dynamic.iter_mut().chain(self.static_ch.iter_mut()) {
-            if !ch.active {
-                continue;
-            }
-            if !ch.is_2d
-                && self.listener.local_entity != Some(ch.entity)
-                && ch.entity > 0
-                && let Ok(idx) = sorted_positions.binary_search_by_key(&ch.entity, |&(id, _)| id)
-            {
-                ch.origin = sorted_positions[idx].1;
-            }
-            let (l, r, occ, alive) = Self::spatialize(
-                &self.listener,
-                ch.entity,
-                ch.origin,
-                ch.master_vol,
-                ch.attenuation,
-                ch.is_2d,
-                ch.is_static && ch.wav.as_ref().is_some_and(|w| w.loop_start.is_some()),
-                self.snd_occlusion,
-                self.occlusion_factor,
-                None,
-            );
-            if !alive {
-                ch.active = false;
-                ch.vox_queue.clear();
-            } else {
-                ch.left_gain = l;
-                ch.right_gain = r;
-                ch.occluded = occ;
-            }
+        self.entities = entities;
+        self.mix.view_entity = listener.local_entity.map_or(0, i32::from);
+        if !self.framed {
+            self.place();
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn spatialize(
-        listener: &ListenerState,
-        entity: u16,
-        origin: Vec3,
-        vol: f32,
-        attenuation: f32,
-        is_2d: bool,
-        keep_when_far: bool,
-        snd_occlusion: bool,
-        occ_factor: f32,
-        occlusion_fn: Option<&dyn Fn(Vec3) -> bool>,
-    ) -> (f32, f32, bool, bool) {
-        let clamped_vol = if vol.is_finite() {
-            vol.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        if is_2d
-            || listener.local_entity == Some(entity)
-            || attenuation <= 0.0
-            || !origin.is_finite()
-        {
-            return (clamped_vol, clamped_vol, false, true);
-        }
-        let delta = origin - listener.origin;
-        let dist = delta.length();
-        if !dist.is_finite() {
-            return (0.0, 0.0, false, false);
-        }
-        let dist_mult = attenuation / SOUND_NOMINAL_CLIP_DIST;
-        let scale = (1.0 - dist * dist_mult).clamp(0.0, 1.0);
-        if scale <= 0.0 {
-            return (0.0, 0.0, false, keep_when_far);
-        }
-        let dir = if dist > 1e-4 {
-            delta / dist
-        } else {
-            Vec3::ZERO
-        };
-        let right = listener.right.normalize_or_zero();
-        let dot = right.dot(dir).clamp(-1.0, 1.0);
-        // Xash3D FWGS `engine/client/sound/s_main.c` `S_SpatializeChannel`:
-        // `rvol = bound(0, master_vol * (1 - dist * dist_mult) * (1 + dot), 255)`
-        // `lvol = bound(0, master_vol * (1 - dist * dist_mult) * (1 - dot), 255)`
-        let right_gain = (clamped_vol * scale * (1.0 + dot)).clamp(0.0, 1.0);
-        let left_gain = (clamped_vol * scale * (1.0 - dot)).clamp(0.0, 1.0);
-        // Retail GoldSrc (`hw.dll`) has ZERO wall occlusion LPF; only apply optional LPF when
-        // `snd_occlusion` is explicitly enabled alongside a positive `s_occfactor`.
-        let occluded = snd_occlusion && occ_factor > 0.0 && occlusion_fn.is_some_and(|f| f(origin));
-        (left_gain, right_gain, occluded, true)
+    fn place(&mut self) {
+        self.mix.listener_origin = self.listener.origin;
+        self.mix.listener_right = self.listener.right;
+        self.mix.water_level = self.listener.waterlevel;
+        let entities = &self.entities;
+        self.mix.spatialize_all(|e| origin_of(entities, e));
     }
 
-    pub fn handle_sound_command(
-        &mut self,
-        vfs: Option<&Vfs>,
-        cmd: &SoundCommand,
-        occlusion_fn: Option<&dyn Fn(Vec3) -> bool>,
-    ) {
+    pub fn handle_sound_command(&mut self, vfs: Option<&Vfs>, cmd: &SoundCommand) {
         match cmd {
             SoundCommand::Stop { entity, channel } => self.stop_channel(*entity, *channel),
             SoundCommand::Fade {
@@ -688,699 +441,161 @@ impl GoldSrcMixer {
                 fade_out,
                 fade_in,
             } => self.trigger_fade(*percent, *hold_time, *fade_out, *fade_in),
-            SoundCommand::RoomType(rt) => self.set_room_type(*rt),
+            SoundCommand::RoomType(rt) => self.set_room_type(f32::from(*rt)),
             SoundCommand::CdTrack { .. } => {}
-            SoundCommand::Start(s) => self.start_sound(vfs, s, false, occlusion_fn),
-            SoundCommand::Ambient(s) => self.start_sound(vfs, s, true, occlusion_fn),
+            SoundCommand::Start(s) => self.start_sound(vfs, s, false),
+            SoundCommand::Ambient(s) => self.start_sound(vfs, s, true),
         }
     }
 
-    /// `S_AlterChannel`: a `SND_FL_CHANGE_VOL` / `SND_FL_CHANGE_PITCH` update for a playing
-    /// `(entity, channel)` adjusts that channel in place and never restarts it. Retail keeps one
-    /// channel array, so both pools are searched (a `CHAN_STATIC` sound may arrive flagged either
-    /// way). Returns `true` when a channel was altered.
-    fn alter_channel(
-        &mut self,
-        s: &SoundStart,
-        is_static: bool,
-        occlusion_fn: Option<&dyn Fn(Vec3) -> bool>,
-    ) -> bool {
-        if (s.flags & (SND_FL_CHANGE_VOL | SND_FL_CHANGE_PITCH)) == 0 {
-            return false;
-        }
-        let (first, second) = if is_static {
-            (&mut self.static_ch, &mut self.dynamic)
-        } else {
-            (&mut self.dynamic, &mut self.static_ch)
-        };
-        let Some(ch) = first
-            .iter_mut()
-            .chain(second.iter_mut())
-            .find(|c| c.active && c.entity == s.entity && c.channel == s.channel)
-        else {
-            return false;
-        };
-        if (s.flags & SND_FL_CHANGE_VOL) != 0 {
-            ch.master_vol = s.volume.clamp(0.0, 1.0);
-        }
-        if (s.flags & SND_FL_CHANGE_PITCH) != 0 {
-            ch.pitch = normalize_pitch(s.pitch);
-        }
-        let (l, r, occ, _) = Self::spatialize(
-            &self.listener,
-            ch.entity,
-            ch.origin,
-            ch.master_vol,
-            ch.attenuation,
-            ch.is_2d,
-            ch.is_static,
-            self.snd_occlusion,
-            self.occlusion_factor,
-            occlusion_fn,
-        );
-        ch.left_gain = l;
-        ch.right_gain = r;
-        ch.occluded = occ;
-        true
-    }
-
-    pub fn start_sound(
-        &mut self,
-        vfs: Option<&Vfs>,
-        s: &SoundStart,
-        is_static: bool,
-        occlusion_fn: Option<&dyn Fn(Vec3) -> bool>,
-    ) {
-        if s.is_stop() {
-            self.stop_channel(s.entity, s.channel);
-            return;
-        }
-        if self.alter_channel(s, is_static, occlusion_fn) {
-            return;
-        }
-
+    pub fn start_sound(&mut self, vfs: Option<&Vfs>, s: &SoundStart, is_static: bool) {
         let Some(name) = s.name.as_deref() else {
             return;
         };
-        if s.is_sentence() || name.starts_with(['!', '#', '%']) {
-            if let Some(words) = self.sentences.resolve(name) {
-                self.start_vox_words(vfs, &words, s, is_static, occlusion_fn);
-            }
-            return;
-        }
-        let Some(wav) = self.load_wav_arc_from_vfs(vfs, name) else {
-            return;
-        };
-        self.start_decoded_wav(wav, s, is_static, occlusion_fn);
+        let words = is_sentence_name(s).then(|| self.sentences.resolve(name));
+        let sample = resolve_sample(name, words, |path| self.load_wav_arc_from_vfs(vfs, path));
+        self.start_sample(s, is_static, &sample);
     }
 
-    /// Starts, alters, or stops a sound using a main-thread pre-decoded `Arc<DecodedWav>` without
-    /// touching disk or VFS on the real-time audio thread.
-    pub fn start_predecoded_sound(
-        &mut self,
-        wav: Option<Arc<DecodedWav>>,
-        s: &SoundStart,
-        is_static: bool,
-    ) {
-        if s.is_stop() {
-            self.stop_channel(s.entity, s.channel);
-            return;
-        }
-        if self.alter_channel(s, is_static, None) {
-            return;
-        }
-        let Some(wav) = wav else {
-            return;
-        };
-        self.start_decoded_wav(wav, s, is_static, None);
-    }
-
-    pub fn start_2d_decoded(
-        &mut self,
-        entity: u16,
-        channel: u8,
-        wav: DecodedWav,
-        volume: f32,
-        pitch: u8,
-    ) {
-        let s = SoundStart::by_name("", entity, channel, Vec3::ZERO, volume, 0.0, pitch);
-        self.start_decoded_wav(Arc::new(wav), &s, false, None);
-    }
-
-    fn start_decoded_wav(
-        &mut self,
-        wav: Arc<DecodedWav>,
-        s: &SoundStart,
-        is_static: bool,
-        occlusion_fn: Option<&dyn Fn(Vec3) -> bool>,
-    ) {
-        if self.nosound {
-            return;
-        }
-        let is_2d = s.attenuation <= 0.0 || !s.origin.is_finite();
-        let master_vol = if s.volume.is_finite() {
-            s.volume.clamp(0.0, 1.0)
+    /// Starts, alters or stops a loaded sound (`S_StartDynamicSound`, `S_StartStaticSound`).
+    pub fn start_sample(&mut self, s: &SoundStart, is_static: bool, sample: &Sample) {
+        let entity = i32::from(s.entity);
+        // A sound on a known entity is there from the start, whatever origin came with it.
+        let origin = if entity > 0 && entity != self.mix.view_entity {
+            origin_of(&self.entities, entity).unwrap_or(s.origin)
         } else {
-            0.0
+            s.origin
         };
-        let (l, r, occ, alive) = Self::spatialize(
-            &self.listener,
-            s.entity,
-            s.origin,
-            master_vol,
-            s.attenuation,
-            is_2d,
-            is_static && wav.loop_start.is_some(),
-            self.snd_occlusion,
-            self.occlusion_factor,
-            occlusion_fn,
-        );
-        if !alive {
-            return;
-        }
-        let age = self.next_age;
-        self.next_age = self.next_age.wrapping_add(1);
-        let raw_name = s.name.as_deref().unwrap_or("");
-        let sample_name = if raw_name.is_empty() {
-            String::new()
-        } else {
-            normalize_sound_path(raw_name)
-        };
-        let idx = self.pick_slot(is_static, s.entity, s.channel, s.origin, &sample_name);
-        let slot = if is_static {
-            &mut self.static_ch[idx]
-        } else {
-            &mut self.dynamic[idx]
-        };
-        *slot = ChannelSlot {
-            active: true,
-            entity: s.entity,
-            channel: s.channel,
-            is_static,
-            is_2d,
-            origin: s.origin,
-            master_vol,
+        let start = Start {
+            entity,
+            channel: channel_id(s.channel),
+            origin,
+            volume: s.volume,
             attenuation: s.attenuation,
-            pitch: normalize_pitch(s.pitch),
-            sample_name,
-            wav: Some(wav),
-            phase: 0.0,
-            left_gain: l,
-            right_gain: r,
-            occluded: occ,
-            occ_lp: [0.0; 2],
-            vox_queue: VecDeque::new(),
-            pause_remaining: 0,
-            age,
+            flags: s.flags,
+            pitch: i32::from(s.pitch),
+            stream: s.name.as_deref().is_some_and(|n| n.starts_with('*')),
         };
+        if is_static || s.channel == chan::STATIC {
+            self.mix.start_static(&start, sample);
+        } else if !self.nosound {
+            self.mix.start_dynamic(&start, sample);
+        }
     }
 
-    pub fn start_vox_words(
-        &mut self,
-        vfs: Option<&Vfs>,
-        words: &[VoxWord],
-        s: &SoundStart,
-        is_static: bool,
-        occlusion_fn: Option<&dyn Fn(Vec3) -> bool>,
-    ) {
-        let mut queue = VecDeque::with_capacity(words.len());
-        for w in words {
-            let wav = self
-                .load_wav_arc_from_vfs(vfs, &w.path)
-                .map(|d| trim_wav_percent(d, w.start_pct, w.end_pct))
-                .map(|d| time_compress_wav(d, w.time_compress));
-            let pause_samples = (w.pause_sec.max(0.0) * (MIX_SAMPLE_RATE as f32)).round() as usize;
-            let end_frame = wav.as_ref().map_or(0, |d| d.frame_count());
-            queue.push_back(VoxItem {
-                wav,
-                volume: (s.volume * w.volume).clamp(0.0, 2.0),
-                pitch: w.pitch.max(50),
-                end_frame,
-                pause_samples,
-            });
-        }
-        self.enqueue_vox_queue(queue, s, is_static, occlusion_fn);
-    }
-
-    /// Starts a pre-decoded VOX sentence queue on the audio thread without touching VFS.
-    pub fn start_predecoded_vox(
-        &mut self,
-        words: Vec<PredecodedVoxWord>,
-        s: &SoundStart,
-        is_static: bool,
-    ) {
-        let mut queue = VecDeque::with_capacity(words.len());
-        for w in words {
-            let end_frame = w.wav.as_ref().map_or(0, |d| d.frame_count());
-            queue.push_back(VoxItem {
-                wav: w.wav,
-                volume: (s.volume * w.volume).clamp(0.0, 2.0),
-                pitch: w.pitch.max(50),
-                end_frame,
-                pause_samples: w.pause_samples,
-            });
-        }
-        self.enqueue_vox_queue(queue, s, is_static, None);
-    }
-
-    fn enqueue_vox_queue(
-        &mut self,
-        mut queue: VecDeque<VoxItem>,
-        s: &SoundStart,
-        is_static: bool,
-        occlusion_fn: Option<&dyn Fn(Vec3) -> bool>,
-    ) {
-        if self.nosound {
-            return;
-        }
-        let Some(first) = queue.pop_front() else {
-            return;
-        };
-        let is_2d = s.attenuation <= 0.0 || !s.origin.is_finite();
-        let (l, r, occ, alive) = Self::spatialize(
-            &self.listener,
-            s.entity,
-            s.origin,
-            first.volume,
-            s.attenuation,
-            is_2d,
-            false,
-            self.snd_occlusion,
-            self.occlusion_factor,
-            occlusion_fn,
-        );
-        if !alive {
-            return;
-        }
-        let age = self.next_age;
-        self.next_age = self.next_age.wrapping_add(1);
-        let idx = self.pick_slot(is_static, s.entity, s.channel, s.origin, "");
-        let slot = if is_static {
-            &mut self.static_ch[idx]
-        } else {
-            &mut self.dynamic[idx]
-        };
-        *slot = ChannelSlot {
-            active: true,
-            entity: s.entity,
-            channel: s.channel,
-            is_static,
-            is_2d,
-            origin: s.origin,
-            master_vol: first.volume,
-            attenuation: s.attenuation,
-            pitch: first.pitch,
-            sample_name: String::new(),
-            wav: first.wav,
-            phase: 0.0,
-            left_gain: l,
-            right_gain: r,
-            occluded: occ,
-            occ_lp: [0.0; 2],
-            vox_queue: queue,
-            pause_remaining: first.pause_samples,
-            age,
-        };
-    }
-
-    fn pick_slot(
-        &self,
-        is_static: bool,
-        entity: u16,
-        channel: u8,
-        origin: Vec3,
-        sample_name: &str,
-    ) -> usize {
-        let pool = if is_static {
-            &self.static_ch
-        } else {
-            &self.dynamic
-        };
-        if is_static {
-            // `SND_PickStaticChannel` (`Xash3D FWGS s_main.c`): static sounds only replace an
-            // identical `(entity, origin, sample)` slot so world ambient sounds layer cleanly.
-            if !sample_name.is_empty()
-                && let Some(pos) = pool.iter().position(|c| {
-                    c.active
-                        && c.entity == entity
-                        && c.origin == origin
-                        && c.sample_name == sample_name
-                })
-            {
-                return pos;
-            }
-        } else if channel == chan::ITEM {
-            // Layer distinct `CHAN_ITEM` reload/keyframe sounds (`clipout`, `clipin`, `boltpull`)
-            // without cutting each other off; re-triggering the same sample replaces cleanly.
-            if !sample_name.is_empty()
-                && let Some(pos) = pool.iter().position(|c| {
-                    c.active
-                        && c.entity == entity
-                        && c.channel == chan::ITEM
-                        && c.sample_name == sample_name
-                })
-            {
-                return pos;
-            }
-        } else if channel != chan::AUTO
-            && let Some(pos) = pool
-                .iter()
-                .position(|c| c.active && c.entity == entity && c.channel == channel)
-        {
-            return pos;
-        }
-        if let Some(pos) = pool.iter().position(|c| !c.active) {
-            return pos;
-        }
-        let local_ent = self.listener.local_entity;
-        let mut best_idx = 0usize;
-        let mut best_score = f32::INFINITY;
-        for (i, ch) in pool.iter().enumerate() {
-            let protected_stream = ch.channel == chan::STREAM;
-            let protected_local = local_ent == Some(ch.entity)
-                && matches!(
-                    ch.channel,
-                    chan::WEAPON | chan::VOICE | chan::STREAM | chan::BODY | chan::ITEM
-                );
-            let prio = if protected_stream {
-                200.0
-            } else if protected_local {
-                100.0
-            } else {
-                0.0
-            };
-            let score = prio + ch.left_gain + ch.right_gain;
-            if score < best_score
-                || ((score - best_score).abs() < 1e-6 && ch.age < pool[best_idx].age)
-            {
-                best_score = score;
-                best_idx = i;
-            }
-        }
-        best_idx
-    }
-
+    /// Decoded voice of player `slot` (0-based).
     pub fn push_voice_pcm(&mut self, slot: u8, sample_rate: u32, pcm_mono: &[f32], gain: f32) {
-        let Some(vs) = self.voice_streams.get_mut(usize::from(slot)) else {
-            return;
-        };
-        vs.sample_rate = sample_rate.max(8000);
-        vs.gain = gain.clamp(0.0, 4.0);
-        let max_len = (vs.sample_rate as usize) * 2;
-        for &s in pcm_mono {
-            if vs.queue.len() >= max_len {
-                vs.queue.pop_front();
-            }
-            vs.queue.push_back(if s.is_finite() { s } else { 0.0 });
+        let pcm = self
+            .voice_rates
+            .entry(slot)
+            .or_default()
+            .convert(sample_rate, pcm_mono, gain);
+        self.mix.push_voice(i32::from(slot) + 1, &pcm);
+    }
+
+    // ---- time ----------------------------------------------------------------------------
+
+    fn paint(&mut self, units: i64) {
+        self.paint_buf.clear();
+        let end = self.mix.painted().saturating_add(units as i32);
+        self.mix.paint(end, &mut self.paint_buf);
+        self.ready.extend(&self.paint_buf);
+    }
+
+    /// The end of a client frame of `dt` seconds (`Voice_Idle`, then `S_Update` `0x101fec50`):
+    /// places every sound and paints up to `mix_ahead` seconds (`_snd_mixahead`) past the play
+    /// position. That position is `lag` seconds before what has been read: the frame's age when
+    /// this runs, and what the device still holds.
+    pub fn end_frame(&mut self, dt: f32, mix_ahead: f32, lag: f64) {
+        self.framed = true;
+        self.mix.voice_idle(dt);
+        self.place();
+        let ahead = ((MIX_SAMPLE_RATE as f32 * mix_ahead) as i64).min(MAX_AHEAD_FRAMES);
+        let play = self.read - (lag * f64::from(MIX_SAMPLE_RATE)) as i64;
+        let painted = self.read + self.ready.len() as i64 / 2;
+        // Time counts pairs of output frames.
+        let units = (play + ahead).div_euclid(2) - painted.div_euclid(2);
+        if units > 0 {
+            self.paint(units);
         }
     }
 
-    /// Mix `out_stereo_interleaved.len() / 2` stereo frames (`MIX_SAMPLE_RATE = 44100 Hz`).
+    /// Reads the next samples, interleaved stereo at [`MIX_SAMPLE_RATE`]. When a long frame has
+    /// left too few of them, more are painted here, where retail would repeat its old buffer.
+    pub fn read_frames(&mut self, out: &mut [i16]) {
+        let missing = out.len().saturating_sub(self.ready.len()) as i64;
+        if missing > 0 {
+            let units = (missing + 3) / 4;
+            if !self.framed {
+                self.mix.voice_idle(units as f32 / DMA_SPEED as f32);
+                self.place();
+            }
+            self.paint(units);
+        }
+        let len = out.len();
+        for (o, s) in out.iter_mut().zip(self.ready.drain(..len)) {
+            *o = s;
+        }
+        self.read += out.len() as i64 / 2;
+    }
+
+    /// [`GoldSrcMixer::read_frames`] as floats, 1.0 for 32768.
     pub fn mix_frames(&mut self, out_stereo_interleaved: &mut [f32]) {
-        let frames = out_stereo_interleaved.len() / 2;
-        // `SND_MoveMouth`: the sound channels of type 2 and 5 on a real entity feed that
-        // entity's mouth with the 8-bit samples they play this call.
-        let mouth_snap: Vec<(usize, Arc<DecodedWav>, f64)> = self
-            .dynamic
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| {
-                c.active && matches!(c.channel, 2 | 5) && c.entity != 0 && !c.is_static
-            })
-            .filter_map(|(i, c)| c.wav.clone().map(|w| (i, w, c.phase)))
-            .collect();
-        for frame_idx in 0..frames {
-            self.fade_sample_acc += 1;
-            if self.fade_sample_acc >= 441 {
-                self.fade.step(0.01);
-                self.fade_sample_acc = 0;
-            }
-            let fade_gain = self.fade.gain();
-            let mut sum_l = 0.0f32;
-            let mut sum_r = 0.0f32;
-
-            let lerping = self.lerping;
-            let hisound = self.hisound;
-            for ch in self.dynamic.iter_mut().chain(self.static_ch.iter_mut()) {
-                if !ch.active {
-                    continue;
-                }
-                let (sl, sr) = sample_channel(ch, self.timescale, lerping, hisound);
-                sum_l += sl * ch.left_gain;
-                sum_r += sr * ch.right_gain;
-            }
-
-            let mut voice_l = 0.0f32;
-            let mut voice_r = 0.0f32;
-            for vs in &mut self.voice_streams {
-                if vs.queue.is_empty() || vs.sample_rate == 0 {
-                    continue;
-                }
-                let step = f64::from(vs.sample_rate) / f64::from(MIX_SAMPLE_RATE);
-                let idx0 = vs.phase as usize;
-                let frac = (vs.phase - idx0 as f64) as f32;
-                let s0 = vs.queue.front().copied().unwrap_or(0.0);
-                let s1 = vs.queue.get(1).copied().unwrap_or(s0);
-                let val = (s0 + (s1 - s0) * frac) * vs.gain;
-                voice_l += val;
-                voice_r += val;
-                vs.phase += step;
-                while vs.phase >= 1.0 {
-                    vs.phase -= 1.0;
-                    if let Some(s) = vs.queue.pop_front() {
-                        vs.chunk.push(quantize_i8(s));
-                    }
-                }
-            }
-
-            let master = self.master_volume * fade_gain;
-            let (dsp_l, dsp_r) = self.dsp.process_frame(sum_l * master, sum_r * master);
-            let out_l = soft_clip(dsp_l + voice_l);
-            let out_r = soft_clip(dsp_r + voice_r);
-            out_stereo_interleaved[frame_idx * 2] = out_l;
-            out_stereo_interleaved[frame_idx * 2 + 1] = out_r;
-        }
-        self.move_mouths(&mouth_snap);
-        self.publish_mouths();
-    }
-
-    /// Runs `SND_MoveMouth` over what each speaking channel played during this call: the source
-    /// samples between the phase it started at and the one it reached.
-    fn move_mouths(&mut self, snap: &[(usize, Arc<DecodedWav>, f64)]) {
-        for (idx, wav, start) in snap {
-            // Retail only reads 8-bit waves (`wavdata.width == 1`).
-            if wav.bits_per_sample != 8 {
-                continue;
-            }
-            let ch = &self.dynamic[*idx];
-            let frames = wav.frame_count();
-            let same = ch.active && ch.wav.as_ref().is_some_and(|w| Arc::ptr_eq(w, wav));
-            let end = if same && ch.phase >= *start {
-                (ch.phase as usize).min(frames)
-            } else {
-                frames
-            };
-            let channels = usize::from(wav.channels.max(1));
-            let first = (*start as usize).min(frames);
-            let data: Vec<i8> = (first..end.max(first))
-                .map(|f| quantize_i8(wav.samples[f * channels]))
-                .collect();
-            let entity = ch.entity;
-            self.mouth_state
-                .entry(entity)
-                .or_default()
-                .feed_chunk(&data);
-        }
-        for (slot, vs) in self.voice_streams.iter_mut().enumerate() {
-            let chunk = std::mem::take(&mut vs.chunk);
-            if !chunk.is_empty() {
-                // Network voice from player slot `n` speaks through entity `n + 1`.
-                self.mouth_state
-                    .entry(slot as u16 + 1)
-                    .or_default()
-                    .feed_chunk(&chunk);
-            }
-        }
-    }
-
-    /// Publishes each speaking entity's `mouthopen`; entities whose voice sound ended close.
-    fn publish_mouths(&mut self) {
-        let mut now: Vec<(u16, u8)> = Vec::new();
-        let mut speaking: std::collections::HashSet<u16> = std::collections::HashSet::new();
-        for ch in &self.dynamic {
-            if ch.active && matches!(ch.channel, 2 | 5) && ch.entity != 0 {
-                speaking.insert(ch.entity);
-            }
-        }
-        for (slot, vs) in self.voice_streams.iter().enumerate() {
-            if !vs.queue.is_empty() {
-                speaking.insert(slot as u16 + 1);
-            }
-        }
-        self.mouth_state.retain(|e, _| speaking.contains(e));
-        for (&e, t) in &self.mouth_state {
-            now.push((e, t.mouthopen()));
-        }
-        for &ent in &self.mouth_published {
-            if !now.iter().any(|&(e, _)| e == ent) {
-                self.mouths.set(ent, 0);
-            }
-        }
-        self.mouth_published.clear();
-        // Several voice sounds on one entity: the widest mouth wins.
-        let mut best: HashMap<u16, u8> = HashMap::new();
-        for (ent, open) in now {
-            let e = best.entry(ent).or_insert(0);
-            *e = (*e).max(open);
-        }
-        for (ent, open) in best {
-            self.mouths.set(ent, open);
-            self.mouth_published.push(ent);
+        let mut pcm = vec![0i16; out_stereo_interleaved.len()];
+        self.read_frames(&mut pcm);
+        for (o, s) in out_stereo_interleaved.iter_mut().zip(pcm) {
+            *o = f32::from(s) / 32_768.0;
         }
     }
 }
 
-fn soft_clip(x: f32) -> f32 {
-    if !x.is_finite() {
-        0.0
-    } else if x.abs() <= 0.95 {
-        x
-    } else {
-        x.tanh()
+fn channel_id(channel: u8) -> i32 {
+    match channel {
+        CHAN_RADIO_FILE => RADIO_FILE_CHANNEL,
+        CHAN_SPEAK => -1,
+        _ => i32::from(channel),
     }
 }
 
-/// Samples one output frame from `ch`.
-///
-/// Resampling honors `s_lerping` (`S_MixChannelToBuffer` / `S_MixAudio` in Xash3D FWGS
-/// `engine/client/sound/s_mix.c`, read 2026-11-25) and `hisound` (`11025 Hz` step quantization
-/// when `hisound 0`).
-fn sample_channel(
-    ch: &mut ChannelSlot,
-    timescale: f32,
-    lerping: bool,
-    hisound: bool,
-) -> (f32, f32) {
-    let Some(wav) = ch.wav.as_ref() else {
-        advance_vox_or_stop(ch);
-        return (0.0, 0.0);
+fn origin_of(entities: &[(u16, Vec3)], entity: i32) -> Option<Vec3> {
+    let entity = u16::try_from(entity).ok()?;
+    let i = entities.binary_search_by_key(&entity, |e| e.0).ok()?;
+    Some(entities[i].1)
+}
+
+/// Whether the name is that of a sentence rather than a file.
+pub fn is_sentence_name(s: &SoundStart) -> bool {
+    s.is_sentence()
+        || s.name
+            .as_deref()
+            .is_some_and(|n| n.starts_with(['!', '#', '%']))
+}
+
+/// The sample behind a name. `words` is `Some` for a sentence, `Some(None)` for an unknown one.
+pub fn resolve_sample(
+    name: &str,
+    words: Option<Option<Vec<VoxWord>>>,
+    mut load: impl FnMut(&str) -> Option<Arc<Sfx>>,
+) -> Sample {
+    let missing = |sentence| Sample::Missing {
+        name: normalize_sound_path(name).into(),
+        sentence,
     };
-    let nframes = wav.frame_count();
-    if nframes == 0 {
-        advance_vox_or_stop(ch);
-        return (0.0, 0.0);
-    }
-
-    // `hisound 0`: sample-and-hold decimation to 11025 Hz at the source's native playback speed.
-    let hold = hisound_hold_ratio(wav.sample_rate, hisound);
-    let read_phase = if hold > 1.0 {
-        (ch.phase / hold).floor() * hold
-    } else {
-        ch.phase
-    };
-    let lerping = lerping && hold <= 1.0;
-    let i0 = read_phase.floor() as usize;
-    if i0 >= nframes {
-        if advance_vox_or_pause(ch) {
-            return (0.0, 0.0);
-        }
-        return (0.0, 0.0);
-    }
-
-    let frac = if lerping {
-        (read_phase - (i0 as f64)) as f32
-    } else {
-        0.0
-    };
-    let channels = usize::from(wav.channels.max(1));
-    let loop_end = wav.loop_end.unwrap_or(nframes).min(nframes);
-    let i1 = if i0 + 1 < nframes {
-        i0 + 1
-    } else if let Some(ls) = wav.loop_start
-        && i0 < loop_end
-    {
-        ls.min(nframes - 1)
-    } else {
-        i0
-    };
-
-    let (mut l, mut r) = if channels == 1 {
-        let s0 = wav.samples[i0];
-        let s1 = wav.samples[i1];
-        let v = s0 + (s1 - s0) * frac;
-        (v, v)
-    } else {
-        let s0_l = wav.samples[i0 * 2];
-        let s0_r = wav.samples[i0 * 2 + 1];
-        let s1_l = wav.samples[i1 * 2];
-        let s1_r = wav.samples[i1 * 2 + 1];
-        let (l, r) = (s0_l + (s1_l - s0_l) * frac, s0_r + (s1_r - s0_r) * frac);
-        if ch.is_2d {
-            (l, r)
-        } else {
-            // A spatialized (3D) stereo WAV is a mono source placed by the pan gains: both
-            // channels carry `(l + r) * 0.5` so panning never drops one side.
-            let m = (l + r) * 0.5;
-            (m, m)
-        }
-    };
-
-    if ch.occluded {
-        // 1-pole ~1200 Hz low-pass filter when obstructed by world brush geometry.
-        let alpha = 0.157;
-        ch.occ_lp[0] += (l - ch.occ_lp[0]) * alpha;
-        ch.occ_lp[1] += (r - ch.occ_lp[1]) * alpha;
-        l = ch.occ_lp[0];
-        r = ch.occ_lp[1];
-    }
-
-    let pitch_ratio = f64::from(normalize_pitch(ch.pitch)) / f64::from(PITCH_NORM);
-    // Retail `hw.dll:FUN_10202bf0`: `(timescale + 1.0) * 0.5` pitch scaling (exact `1.0` at normal
-    // timescale, zero random duplicate pitch drift).
-    let timescale_pitch = (f64::from(timescale) + 1.0) * 0.5;
-    // Playback speed always follows the native rate; `hisound 0` only coarsens the read position.
-    let effective_src_rate = f64::from(wav.sample_rate);
-    let step = (effective_src_rate / f64::from(MIX_SAMPLE_RATE)) * pitch_ratio * timescale_pitch;
-    ch.phase += step;
-
-    if let (Some(ls), Some(le)) = (wav.loop_start, wav.loop_end)
-        && le > ls
-        && ch.phase >= (le as f64)
-    {
-        let span = (le - ls) as f64;
-        ch.phase = (ls as f64) + ((ch.phase - (le as f64)) % span);
-    } else if ch.phase >= (nframes as f64) {
-        let _ = advance_vox_or_pause(ch);
-    }
-
-    (l, r)
-}
-
-/// Sample-and-hold run length (in source frames) for `hisound 0`; `1.0` means no decimation.
-fn hisound_hold_ratio(sample_rate: u32, hisound: bool) -> f64 {
-    if hisound || sample_rate <= 11025 {
-        1.0
-    } else {
-        f64::from(sample_rate) / 11025.0
+    match words {
+        Some(Some(words)) => Sample::Sentence(
+            words
+                .iter()
+                .map(|w| Word::from_vox(w, load(&w.path)))
+                .collect(),
+        ),
+        Some(None) => missing(true),
+        None => load(name).map_or_else(|| missing(false), Sample::Sfx),
     }
 }
 
-fn advance_vox_or_pause(ch: &mut ChannelSlot) -> bool {
-    if ch.pause_remaining > 0 {
-        ch.pause_remaining -= 1;
-        ch.wav = None;
-        return true;
-    }
-    advance_vox_or_stop(ch)
-}
-
-fn advance_vox_or_stop(ch: &mut ChannelSlot) -> bool {
-    if ch.pause_remaining > 0 {
-        ch.pause_remaining -= 1;
-        return true;
-    }
-    while let Some(next) = ch.vox_queue.pop_front() {
-        ch.master_vol = next.volume;
-        ch.pitch = next.pitch;
-        ch.pause_remaining = next.pause_samples;
-        ch.phase = 0.0;
-        let _ = next.end_frame;
-        if let Some(wav) = next.wav {
-            ch.wav = Some(wav);
-            return true;
-        }
-    }
-    ch.active = false;
-    ch.wav = None;
-    false
-}
-
-/// Exact GoldSrc / Xash3D FWGS `SND_Spatialize` (`engine/client/sound/s_main.c`):
-/// - `entity == local_entity || attenuation <= 0.0` returns pure centered `(v, v)` with zero pan
-///   and zero distance falloff.
-/// - 3D sources use `SOUND_NOMINAL_CLIP_DIST = 1000.0`, `dist_mult = attenuation / 1000.0`, linear
-///   distance falloff `(1.0 - dist * dist_mult).clamp(0.0, 1.0)`, and GoldSrc stereo dot-product
-///   panning (`rscale = 1.0 + dot`, `lscale = 1.0 - dot`) bounded to `[0.0, 1.0]`.
+/// Left and right volume of a sound (`SND_Spatialize`, `0x101fd050`) before the mixer cuts them
+/// to whole 255ths: full on the listener's entity, else a straight line down to silence at
+/// `1000 / attenuation` units, and all to one side for a source at the side.
 pub fn snd_spatialize(
     listener: &ListenerState,
     entity: u16,
@@ -1388,24 +603,14 @@ pub fn snd_spatialize(
     master_vol: f32,
     attenuation: f32,
 ) -> (f32, f32) {
-    let (l, r, _, _) = GoldSrcMixer::spatialize(
-        listener,
-        entity,
-        origin,
-        master_vol,
-        attenuation,
-        false,
-        true,
-        false,
-        0.0,
-        None,
-    );
-    (l, r)
-}
-
-#[inline]
-fn normalize_pitch(pitch: u8) -> u8 {
-    if pitch <= 1 { PITCH_NORM } else { pitch }
+    if listener.local_entity == Some(entity) {
+        return (master_vol, master_vol);
+    }
+    let to = origin - listener.origin;
+    let gain = 1.0 - to.length() * attenuation / SOUND_NOMINAL_CLIP_DIST;
+    let dot = to.normalize_or_zero().dot(listener.right);
+    let side = |scale: f32| (scale * gain * master_vol).max(0.0);
+    (side(1.0 - dot), side(1.0 + dot))
 }
 
 pub fn normalize_sound_path(rel: &str) -> String {
@@ -1422,6 +627,7 @@ pub fn normalize_sound_path(rel: &str) -> String {
 mod tests {
     use super::*;
     use crate::audio::wav::encode_test_wav_pcm16;
+    use cs_clientcore::sound::PITCH_NORM;
 
     fn sine_wav(sample_rate: u32, freq_hz: f32, frames: usize, amp: f32) -> Vec<u8> {
         let pcm: Vec<i16> = (0..frames)
@@ -1460,6 +666,190 @@ mod tests {
         out
     }
 
+    fn start_2d(m: &mut GoldSrcMixer, entity: u16, channel: u8, wav: &[u8], vol: f32, pitch: u8) {
+        let name = format!("{entity}.wav");
+        m.insert_cached_wav(&name, wav);
+        let s = SoundStart::by_name(&name, entity, channel, Vec3::ZERO, vol, 0.0, pitch);
+        m.start_sound(None, &s, false);
+    }
+
+    /// `level` for `frames` samples, 16-bit.
+    fn dc_wav(frames: usize, level: i16) -> Vec<u8> {
+        encode_test_wav_pcm16(22_050, 1, &vec![level; frames], None, None)
+    }
+
+    fn on_view_entity(name: &str) -> SoundStart {
+        SoundStart::by_name(name, 1, chan::AUTO, Vec3::ZERO, 1.0, 1.0, PITCH_NORM)
+    }
+
+    fn listener() -> ListenerState {
+        ListenerState {
+            origin: Vec3::ZERO,
+            right: Vec3::Y,
+            local_entity: Some(1),
+            waterlevel: 0,
+        }
+    }
+
+    /// A mixer of a client that ends its frames, with `a.wav` a constant.
+    fn framed_mixer() -> GoldSrcMixer {
+        let mut m = GoldSrcMixer::new();
+        m.set_volume(1.0);
+        m.set_room_off(true);
+        m.insert_cached_wav("a.wav", &dc_wav(22_050, 8_000));
+        m.update_listener_and_entities(listener(), &HashMap::new());
+        m
+    }
+
+    /// Output frames from the start of the sound's client frame to its first sample, at `fps`.
+    fn start_delay(mix_ahead: f32, fps: usize) -> usize {
+        let mut m = framed_mixer();
+        let step = MIX_SAMPLE_RATE as usize / fps;
+        let dt = 1.0 / fps as f32;
+        let mut heard = Vec::new();
+        for frame in 0..40 {
+            if frame == 20 {
+                m.start_sound(None, &on_view_entity("a.wav"), false);
+            }
+            m.end_frame(dt, mix_ahead, 0.0);
+            let mut out = vec![0i16; step * 2];
+            m.read_frames(&mut out);
+            heard.extend(out);
+        }
+        heard.iter().position(|&s| s != 0).expect("heard") / 2 - 20 * step
+    }
+
+    #[test]
+    fn a_sound_starts_where_the_last_frame_stopped_painting() {
+        // 0.1 s are 2205 frames, cut to whole pairs; the frame before painted from 220 earlier.
+        assert_eq!(start_delay(0.1, 100), 2_204 - 220);
+        assert_eq!(start_delay(0.1, 50), 2_204 - 441 + 1);
+        // The cvar turns it down.
+        assert_eq!(start_delay(0.05, 100), 1_102 - 220);
+        assert!(start_delay(0.0, 100) <= 2);
+    }
+
+    #[test]
+    fn the_play_position_is_what_is_heard_not_what_the_device_has_read() {
+        let mut m = framed_mixer();
+        let mut out = vec![0i16; 2 * 4_410];
+        m.read_frames(&mut out);
+        // 0.03 s of the read samples are still to be played.
+        m.end_frame(0.01, 0.1, 0.03);
+        assert_eq!(m.ready.len() / 2, 2_205 - 661);
+        // A second frame at the same position has nothing to add.
+        m.end_frame(0.01, 0.1, 0.03);
+        assert_eq!(m.ready.len() / 2, 2_205 - 661);
+    }
+
+    #[test]
+    fn sounds_of_one_frame_start_together_and_a_late_frame_leaves_no_gap() {
+        let mut m = framed_mixer();
+        m.end_frame(0.01, 0.1, 0.0);
+        m.start_sound(None, &on_view_entity("a.wav"), false);
+        // The next frame takes 0.3 s; the device reads on.
+        let mut out = vec![0i16; 2 * 6_615];
+        m.read_frames(&mut out);
+        let first = out.iter().position(|&s| s != 0).expect("heard") / 2;
+        assert_eq!(first, 2_204);
+        assert!(out[2 * first..].iter().all(|&s| s != 0));
+    }
+
+    #[test]
+    fn stopsound_silences_what_is_already_painted() {
+        let mut m = framed_mixer();
+        m.start_sound(None, &on_view_entity("a.wav"), false);
+        m.end_frame(0.01, 0.1, 0.0);
+        m.stop_all();
+        let mut out = vec![1i16; 2 * 1_000];
+        m.read_frames(&mut out);
+        assert!(out.iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn a_missing_file_still_cuts_the_channel_it_was_meant_for() {
+        let mut m = framed_mixer();
+        let mut s = on_view_entity("a.wav");
+        s.channel = chan::ITEM;
+        m.start_sound(None, &s, false);
+        assert_eq!(m.active_channel_counts(), (1, 0));
+        s.name = Some("not/there.wav".into());
+        m.start_sound(None, &s, false);
+        assert_eq!(m.active_channel_counts(), (0, 0));
+    }
+
+    #[test]
+    fn a_sound_on_a_known_entity_starts_at_the_entity() {
+        let mut m = framed_mixer();
+        m.update_listener_and_entities(listener(), &HashMap::from([(9, Vec3::X * 500.0)]));
+        let s = SoundStart::by_name("a.wav", 9, chan::BODY, Vec3::ZERO, 1.0, 1.0, PITCH_NORM);
+        m.start_sound(None, &s, false);
+        let (l, r) = m.channel_gains(9, chan::BODY).expect("playing");
+        assert!((l - 0.5).abs() < 0.01 && (r - 0.5).abs() < 0.01, "{l} {r}");
+    }
+
+    #[test]
+    fn the_radio_file_channel_is_501_and_speak_takes_any() {
+        assert_eq!(channel_id(CHAN_RADIO_FILE), 501);
+        assert_eq!(channel_id(CHAN_SPEAK), -1);
+        assert_eq!(channel_id(chan::STATIC), 6);
+    }
+
+    #[test]
+    fn voice_is_averaged_down_to_11025_hz() {
+        let mut v = VoiceRate::default();
+        let out: Vec<i16> = [0.5f32; 160]
+            .chunks(37)
+            .flat_map(|c| v.convert(16_000, c, 0.5))
+            .collect();
+        assert_eq!(out.len(), 160 * 11_025 / 16_000);
+        assert!(out.iter().all(|&s| (s - 8_192).abs() <= 1), "{out:?}");
+        let up = VoiceRate::default().convert(8_000, &[0.25; 80], 1.0);
+        assert_eq!(up.len(), 80 * 11_025 / 8_000);
+        assert!(up.iter().all(|&s| (s - 8_192).abs() <= 1));
+        assert_eq!(
+            VoiceRate::default().convert(11_025, &[2.0, -2.0], 1.0),
+            [i16::MAX, i16::MIN]
+        );
+    }
+
+    #[test]
+    fn the_game_is_halved_while_somebody_talks_and_voice_obeys_volume() {
+        // The game sound alone, then under a silent voice.
+        let mut m = framed_mixer();
+        m.insert_cached_wav("a.wav", &dc_wav(60_000, 8_000));
+        m.start_sound(None, &on_view_entity("a.wav"), false);
+        let mut out = vec![0i16; 2 * 100];
+        m.read_frames(&mut out);
+        let alone = i32::from(out[198]);
+        for _ in 0..100 {
+            m.push_voice_pcm(4, 16_000, &[0.0; 160], 1.0);
+            m.end_frame(0.01, 0.1, 0.0);
+            m.read_frames(&mut vec![0i16; 2 * 220]);
+        }
+        assert_eq!(m.voice_duck(), 2.0);
+        m.read_frames(&mut out);
+        let under = i32::from(out[198]);
+        assert!((under * 2 - alone).abs() < alone / 50, "{under} of {alone}");
+
+        let voice = |volume: f32| {
+            let mut m = framed_mixer();
+            m.set_volume(volume);
+            let mut peak = 0;
+            for _ in 0..60 {
+                m.push_voice_pcm(4, 11_025, &[0.25; 110], 1.0);
+                m.end_frame(0.01, 0.1, 0.0);
+                let mut out = vec![0i16; 2 * 220];
+                m.read_frames(&mut out);
+                peak = peak.max(out.iter().map(|s| i32::from(*s).abs()).max().unwrap());
+            }
+            peak
+        };
+        let (full, half) = (voice(1.0), voice(0.5));
+        assert!(full > 4_000, "{full}");
+        assert!((half * 2 - full).abs() < full / 20, "{half} of {full}");
+    }
+
     #[test]
     fn defaults_are_unmuffled_and_dry_waveform() {
         let wav = sine_wav(22_050, 4_000.0, 2_205, 0.6);
@@ -1485,9 +875,9 @@ mod tests {
             waterlevel: 0,
         };
         for m in [&mut mixer_wall, &mut mixer_open] {
-            m.set_volumes(1.0, 0.25);
+            m.set_volume(1.0);
             m.insert_cached_wav("weapons/ak47-1.wav", &wav);
-            m.update_listener_and_entities(listener, &HashMap::new(), None);
+            m.update_listener_and_entities(listener, &HashMap::new());
         }
 
         let shot = SoundStart::by_name(
@@ -1499,10 +889,11 @@ mod tests {
             0.8,
             PITCH_NORM,
         );
-        // Even when world trace reports a wall in between, default retail GoldSrc applies ZERO LPF.
-        mixer_wall.start_sound(None, &shot, false, Some(&|_| true));
-        mixer_open.start_sound(None, &shot, false, Some(&|_| false));
-        assert_eq!(mixer_wall.is_channel_occluded(7, chan::WEAPON), Some(false));
+        // The one with the other engines' occlusion cvars set sounds the same.
+        mixer_wall.set_snd_occlusion(true);
+        mixer_wall.set_occlusion_factor(0.5);
+        mixer_wall.start_sound(None, &shot, false);
+        mixer_open.start_sound(None, &shot, false);
 
         // Mix past the 100 ms sample to also prove room_type = 0 leaves zero reverb tail.
         let mut out_wall = vec![0.0f32; (MIX_SAMPLE_RATE as usize / 5) * 2];
@@ -1515,10 +906,7 @@ mod tests {
             .zip(out_open.iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        assert_eq!(
-            max_diff, 0.0,
-            "default snd_occlusion=0 must render bit-exact unmuffled PCM through walls"
-        );
+        assert_eq!(max_diff, 0.0, "snd_occlusion must not change the sound");
         let tail_start = (MIX_SAMPLE_RATE as usize * 3 / 20) * 2;
         let tail_peak = out_open[tail_start..]
             .iter()
@@ -1531,44 +919,34 @@ mod tests {
     }
 
     #[test]
-    fn gap_131_hisound_0_decimates_at_native_speed() {
-        // 44.1 kHz ramp: sample i has value i / 10000. hold ratio at hisound 0 is 4.
-        let n = 8_000usize;
-        let pcm: Vec<i16> = (0..n).map(|i| (i as i32 * 3) as i16).collect();
-        let wav = Arc::new(
-            crate::audio::wav::decode_wav(&encode_test_wav_pcm16(44_100, 1, &pcm, None, None))
-                .expect("decode"),
+    fn gap_131_hisound_0_keeps_every_other_sample() {
+        let pcm: Vec<i16> = (0..8_000).map(|i| (i * 4 + (i % 2) * 400) as i16).collect();
+        let wav = encode_test_wav_pcm16(22_050, 1, &pcm, None, None);
+        let play = |hisound: bool| {
+            let mut m = framed_mixer();
+            m.set_resampling(false, hisound);
+            m.insert_cached_wav("ramp.wav", &wav);
+            m.start_sound(None, &on_view_entity("ramp.wav"), false);
+            let mut out = vec![0i16; 2 * 4_000];
+            m.read_frames(&mut out);
+            out.chunks(2).map(|f| f[0]).collect::<Vec<_>>()
+        };
+        let (lo, hi) = (play(false), play(true));
+        // The wobble between even and odd samples needs 22050 Hz; without it only the straight
+        // line between the kept samples is left.
+        let wobble = |v: &[i16]| {
+            let bend = |w: &[i16]| (i32::from(w[0]) + i32::from(w[2]) - 2 * i32::from(w[1])).abs();
+            v[100..3_900].windows(3).map(bend).max().unwrap()
+        };
+        assert!(wobble(&lo) <= 8, "11025 Hz: {}", wobble(&lo));
+        assert!(wobble(&hi) > 700, "22050 Hz: {}", wobble(&hi));
+        // Both run at the speed of the recording.
+        assert!(
+            (lo[3_990] - hi[3_990]).abs() < 432,
+            "{} {}",
+            lo[3_990],
+            hi[3_990]
         );
-        let mut ch = ChannelSlot {
-            active: true,
-            wav: Some(wav.clone()),
-            ..ChannelSlot::default()
-        };
-        let mut lo = Vec::new();
-        for _ in 0..400 {
-            lo.push(sample_channel(&mut ch, 1.0, false, false).0);
-        }
-        // Native speed: after 400 output frames the read head is at source frame ~400, not 100.
-        assert!((ch.phase - 400.0).abs() < 1.0, "phase {}", ch.phase);
-        // Sample-and-hold: runs of 4 identical values, advancing with the source ramp.
-        for (k, run) in lo.chunks(4).enumerate() {
-            assert!(run.iter().all(|v| (*v - run[0]).abs() < 1e-9), "run {k}");
-            let want = wav.samples[k * 4];
-            assert!(
-                (run[0] - want).abs() < 1e-6,
-                "run {k}: {} vs {want}",
-                run[0]
-            );
-        }
-        // hisound 1 keeps every source frame distinct.
-        let mut ch2 = ChannelSlot {
-            active: true,
-            wav: Some(wav),
-            ..ChannelSlot::default()
-        };
-        let a = sample_channel(&mut ch2, 1.0, false, true).0;
-        let b = sample_channel(&mut ch2, 1.0, false, true).0;
-        assert!(b > a);
     }
 
     #[test]
@@ -1594,9 +972,9 @@ mod tests {
             );
         }
 
-        // 2. Non-attenuated (`attenuation <= 0.0`) remote entity: pure centered 2D.
+        // 2. Without attenuation distance does not matter, but the side still does.
         let (l2d, r2d) = snd_spatialize(&listener, 5, Vec3::new(100.0, -500.0, 64.0), 0.6, 0.0);
-        assert_eq!((l2d, r2d), (0.6, 0.6));
+        assert!(l2d.abs() < 1e-5 && (r2d - 1.2).abs() < 1e-5, "{l2d} {r2d}");
 
         // 3. Remote entity straight ahead (`dot == 0.0`): exact linear `1000.0` nominal clip dist.
         for (dist, attn, expected) in [
@@ -1630,18 +1008,17 @@ mod tests {
             "left ear: ({ll}, {rl})"
         );
 
-        // Close panned source at vol=1.0 must clamp cleanly to 1.0 (matches Xash3D `bound(0, v, 255)`).
+        // A close source at the side is louder than 1.0 in that ear, which retail does not cut.
         let near_right = listener.origin + Vec3::new(0.0, -100.0, 0.0);
         let (ln, rn) = snd_spatialize(&listener, 6, near_right, 1.0, 0.8);
-        assert_eq!(ln, 0.0);
-        assert_eq!(rn, 1.0);
+        assert!(ln.abs() < 1e-5 && (rn - 1.84).abs() < 1e-5, "{ln} {rn}");
     }
 
     #[test]
     fn zero_pitch_drift_across_20_consecutive_pitch_norm_shots() {
         let wav = sine_wav(22_050, 660.0, 2_205, 0.5);
         let mut mixer = GoldSrcMixer::new();
-        mixer.set_volumes(1.0, 0.25);
+        mixer.set_volume(1.0);
         mixer.insert_cached_wav("weapons/ak47-1.wav", &wav);
 
         // Fire 20 overlapping dynamic shots on CHAN_AUTO: every single slot must keep exact 1.0x pitch.
@@ -1655,8 +1032,7 @@ mod tests {
                 0.0,
                 PITCH_NORM,
             );
-            mixer.start_sound(None, &s, false, None);
-            assert_eq!(mixer.channel_rate_jitter(10 + i, chan::AUTO), Some(1.0));
+            mixer.start_sound(None, &s, false);
             assert_eq!(mixer.channel_pitch(10 + i, chan::AUTO), Some(PITCH_NORM));
         }
         assert_eq!(mixer.active_channel_counts().0, 20);
@@ -1675,7 +1051,7 @@ mod tests {
                 0.0,
                 PITCH_NORM,
             );
-            mixer.start_sound(None, &s, false, None);
+            mixer.start_sound(None, &s, false);
             let mut tmp = vec![0.0f32; 1024 * 2];
             mixer.mix_frames(&mut tmp);
             if i == 0 {
@@ -1691,10 +1067,11 @@ mod tests {
     }
 
     #[test]
-    fn goldsrc_channel_replacement_and_reload_layering() {
+    fn a_sound_replaces_the_one_on_its_entity_and_channel_except_auto() {
         let wav = sine_wav(22_050, 440.0, 11_025, 0.5);
         let mut mixer = GoldSrcMixer::new();
-        mixer.set_volumes(1.0, 0.25);
+        mixer.set_volume(1.0);
+        mixer.update_listener_and_entities(listener(), &HashMap::new());
         for name in [
             "weapons/ak47-1.wav",
             "weapons/ak47-2.wav",
@@ -1720,7 +1097,6 @@ mod tests {
                 100,
             ),
             false,
-            None,
         );
         mixer.start_sound(
             None,
@@ -1734,12 +1110,14 @@ mod tests {
                 100,
             ),
             false,
-            None,
         );
         assert_eq!(mixer.active_channel_counts(), (1, 0));
-        assert_eq!(mixer.channel_gains(1, chan::WEAPON), Some((0.7, 0.7)));
+        assert_eq!(
+            mixer.channel_gains(1, chan::WEAPON),
+            Some((178.0 / 255.0, 178.0 / 255.0))
+        );
 
-        // Reload keyframe sounds on CHAN_ITEM layer without cutting off each other or CHAN_WEAPON.
+        // Sounds on CHAN_ITEM cut each other, not CHAN_WEAPON.
         for reload in [
             "weapons/ak47_clipout.wav",
             "weapons/ak47_clipin.wav",
@@ -1749,10 +1127,9 @@ mod tests {
                 None,
                 &SoundStart::by_name(reload, 1, chan::ITEM, Vec3::ZERO, 0.8, 0.0, 100),
                 false,
-                None,
             );
         }
-        assert_eq!(mixer.active_channel_counts(), (4, 0));
+        assert_eq!(mixer.active_channel_counts(), (2, 0));
 
         // CHAN_AUTO layers freely without replacing anything.
         mixer.start_sound(
@@ -1767,7 +1144,6 @@ mod tests {
                 100,
             ),
             false,
-            None,
         );
         mixer.start_sound(
             None,
@@ -1781,9 +1157,8 @@ mod tests {
                 100,
             ),
             false,
-            None,
         );
-        assert_eq!(mixer.active_channel_counts(), (6, 0));
+        assert_eq!(mixer.active_channel_counts(), (4, 0));
 
         // Static world ambient sounds on entity 0 at distinct origins layer cleanly.
         mixer.start_sound(
@@ -1798,7 +1173,6 @@ mod tests {
                 100,
             ),
             true,
-            None,
         );
         mixer.start_sound(
             None,
@@ -1812,26 +1186,23 @@ mod tests {
                 100,
             ),
             true,
-            None,
         );
-        assert_eq!(mixer.active_channel_counts(), (6, 2));
+        assert_eq!(mixer.active_channel_counts(), (4, 2));
     }
 
     #[test]
     fn gap_148_chan_voice_sound_drives_entity_mouth_and_closes_when_it_ends() {
         let mut mixer = GoldSrcMixer::new();
         let table = mixer.mouth_table();
-        let wav =
-            crate::audio::wav::decode_wav(&sine_wav8(22_050, 300.0, 4_410, 0.5)).expect("wav");
-        mixer.start_2d_decoded(7, chan::VOICE, wav.clone(), 1.0, 100);
+        let wav = &sine_wav8(22_050, 300.0, 4_410, 0.5);
+        start_2d(&mut mixer, 7, chan::VOICE, wav, 1.0, 100);
         // The same wave on a non-voice channel of another entity must not move a mouth.
-        mixer.start_2d_decoded(9, chan::WEAPON, wav.clone(), 1.0, 100);
+        start_2d(&mut mixer, 9, chan::WEAPON, wav, 1.0, 100);
         // Channel type 5 (CHAN_STREAM) lip-syncs too, as in `hw.dll`.
-        mixer.start_2d_decoded(10, chan::STREAM, wav, 1.0, 100);
+        start_2d(&mut mixer, 10, chan::STREAM, wav, 1.0, 100);
         // A 16-bit wave never moves a mouth (retail only reads `width == 1`).
-        let wav16 =
-            crate::audio::wav::decode_wav(&sine_wav(22_050, 300.0, 4_410, 0.5)).expect("wav");
-        mixer.start_2d_decoded(11, chan::VOICE, wav16, 1.0, 100);
+        let wav16 = &sine_wav(22_050, 300.0, 4_410, 0.5);
+        start_2d(&mut mixer, 11, chan::VOICE, wav16, 1.0, 100);
         let mut out = vec![0.0f32; 2 * 4096];
         mixer.mix_frames(&mut out);
         let open = table.get(7);
@@ -1859,9 +1230,8 @@ mod tests {
         let open_for = |amp: f32| {
             let mut mixer = GoldSrcMixer::new();
             let table = mixer.mouth_table();
-            let wav =
-                crate::audio::wav::decode_wav(&sine_wav8(22_050, 300.0, 22_050, amp)).expect("wav");
-            mixer.start_2d_decoded(3, chan::VOICE, wav, 1.0, 100);
+            let wav = &sine_wav8(22_050, 300.0, 22_050, amp);
+            start_2d(&mut mixer, 3, chan::VOICE, wav, 1.0, 100);
             let mut out = vec![0.0f32; 2 * 4096];
             mixer.mix_frames(&mut out);
             table.get(3)
@@ -1881,6 +1251,8 @@ mod tests {
         mixer.push_voice_pcm(2, 16_000, &pcm, 1.0);
         let mut out = vec![0.0f32; 2 * 4096];
         mixer.mix_frames(&mut out);
+        assert_eq!(table.get(3), 0, "voice waits 0.2 s");
+        mixer.mix_frames(&mut out);
         assert!(
             table.get(3) > 20,
             "speaking slot 2 -> entity 3: {}",
@@ -1894,108 +1266,41 @@ mod tests {
         assert_eq!(table.get(3), 0, "silent after the stream ends");
     }
 
-    fn stereo_wav(sample_rate: u32, frames: usize, left: i16, right: i16) -> Vec<u8> {
-        let pcm: Vec<i16> = (0..frames).flat_map(|_| [left, right]).collect();
-        encode_test_wav_pcm16(sample_rate, 2, &pcm, None, None)
-    }
-
     #[test]
-    fn gap_134_stereo_wav_panned_in_3d_downmixes_instead_of_dropping_the_right_channel() {
-        // Left channel carries the signal, right is silent: before the downmix a source panned
-        // hard right played silence.
-        let wav = stereo_wav(22_050, 8_000, 20_000, 0);
+    fn gap_134_a_stereo_file_does_not_play() {
+        // `hw.dll`: "%s is a stereo sample", and the sound is not loaded.
+        let wav = encode_test_wav_pcm16(22_050, 2, &[20_000, 0].repeat(8_000), None, None);
         let mut mixer = GoldSrcMixer::new();
-        mixer.set_volumes(1.0, 0.25);
         mixer.insert_cached_wav("ambience/st.wav", &wav);
-        let listener = ListenerState {
-            origin: Vec3::ZERO,
-            right: Vec3::Y,
-            local_entity: Some(1),
-            waterlevel: 0,
-        };
-        mixer.update_listener_and_entities(listener, &HashMap::new(), None);
-        // Source 100 units to the listener's right (+Y).
-        let s = SoundStart::by_name(
-            "ambience/st.wav",
-            9,
-            chan::AUTO,
-            Vec3::new(0.0, 100.0, 0.0),
-            1.0,
-            0.8,
-            100,
-        );
-        mixer.start_sound(None, &s, false, None);
-        let mut out = vec![0.0f32; 2 * 2048];
-        mixer.mix_frames(&mut out);
-        let peak = |off: usize| {
-            out.as_chunks::<2>()
-                .0
-                .iter()
-                .map(|f| f[off].abs())
-                .fold(0.0f32, f32::max)
-        };
-        assert!(
-            peak(1) > 0.1,
-            "right output carries the downmix: {}",
-            peak(1)
-        );
-        assert!(
-            peak(0) < 1e-4,
-            "hard-right source leaves left silent: {}",
-            peak(0)
-        );
-        // A 2D stereo sound (UI/menu) keeps its own channels.
-        let mut m2 = GoldSrcMixer::new();
-        m2.set_volumes(1.0, 0.25);
-        m2.insert_cached_wav("ui/st.wav", &wav);
-        m2.start_sound(
-            None,
-            &SoundStart::by_name("ui/st.wav", 0, chan::AUTO, Vec3::ZERO, 1.0, 0.0, 100),
-            false,
-            None,
-        );
-        let mut out2 = vec![0.0f32; 2 * 2048];
-        m2.mix_frames(&mut out2);
-        let (frames2, _) = out2.as_chunks::<2>();
-        let pl = frames2.iter().map(|f| f[0].abs()).fold(0.0f32, f32::max);
-        let pr = frames2.iter().map(|f| f[1].abs()).fold(0.0f32, f32::max);
-        assert!(
-            pl > 0.1 && pr < 1e-4,
-            "2D stereo stays untouched: {pl} {pr}"
-        );
+        mixer.start_sound(None, &on_view_entity("ambience/st.wav"), false);
+        assert_eq!(mixer.active_channel_counts(), (0, 0));
     }
 
     #[test]
     fn gap_134_underwater_listener_switches_dsp_to_waterroom_type() {
         let mut mixer = GoldSrcMixer::new();
-        mixer.set_room_type(5);
+        mixer.set_room_type(5.0);
         let dry = ListenerState::default();
         let wet = ListenerState {
             waterlevel: 3,
             ..ListenerState::default()
         };
-        mixer.update_listener_and_entities(dry, &HashMap::new(), None);
+        mixer.update_listener_and_entities(dry, &HashMap::new());
         assert_eq!(mixer.active_room_type(), 5);
-        mixer.update_listener_and_entities(wet, &HashMap::new(), None);
+        mixer.update_listener_and_entities(wet, &HashMap::new());
         assert_eq!(
             mixer.active_room_type(),
             14,
             "retail waterroom_type default"
         );
-        mixer.set_water_room_type(9);
+        mixer.set_water_room_type(9.0);
         assert_eq!(mixer.active_room_type(), 9);
-        mixer.set_water_room_type(99);
-        assert_eq!(
-            mixer.active_room_type(),
-            0,
-            "out of range falls back to off"
-        );
         // waterlevel 2 (waist deep) is not underwater.
         let waist = ListenerState {
             waterlevel: 2,
             ..ListenerState::default()
         };
-        mixer.update_listener_and_entities(waist, &HashMap::new(), None);
+        mixer.update_listener_and_entities(waist, &HashMap::new());
         assert_eq!(mixer.active_room_type(), 5);
     }
 
@@ -2006,139 +1311,49 @@ mod tests {
         mixer.insert_cached_wav("weapons/a.wav", &wav);
         let s = SoundStart::by_name("weapons/a.wav", 1, chan::WEAPON, Vec3::ZERO, 1.0, 0.0, 100);
         mixer.set_nosound(true);
-        mixer.start_sound(None, &s, false, None);
+        mixer.start_sound(None, &s, false);
         assert_eq!(mixer.active_channel_counts(), (0, 0));
-        let words = [VoxWord {
-            path: "weapons/a.wav".into(),
-            volume: 1.0,
-            pitch: 100,
-            start_pct: 0,
-            end_pct: 100,
-            time_compress: 0,
-            pause_sec: 0.0,
-        }];
-        mixer.start_vox_words(None, &words, &s, false, None);
+        mixer.set_sentences(SentenceTable::parse("TEST weapons/a"));
+        let sentence = on_view_entity("!TEST");
+        mixer.start_sound(None, &sentence, false);
         assert_eq!(mixer.active_channel_counts(), (0, 0));
         mixer.set_nosound(false);
-        mixer.start_sound(None, &s, false, None);
+        mixer.start_sound(None, &s, false);
         assert_eq!(mixer.active_channel_counts(), (1, 0));
     }
 
     #[test]
-    fn gap_134_vox_time_compress_shortens_the_word_and_keeps_its_pitch() {
-        let wav = Arc::new(decode_wav(&sine_wav(22_050, 440.0, 22_050, 0.6)).unwrap());
-        let same = time_compress_wav(Arc::clone(&wav), 0);
-        assert!(Arc::ptr_eq(&same, &wav), "t0 shares the original");
-        let short = time_compress_wav(Arc::clone(&wav), 30);
-        let ratio = short.frame_count() as f64 / wav.frame_count() as f64;
-        assert!(
-            (ratio - 0.7).abs() < 0.01,
-            "t30 plays in 70% of the time: {ratio}"
-        );
-        // Pitch preserved: zero crossings per second stay at ~2 * 440.
-        let crossings = |w: &DecodedWav| {
-            w.samples
-                .windows(2)
-                .filter(|p| (p[0] < 0.0) != (p[1] < 0.0))
-                .count() as f64
-                / (w.frame_count() as f64 / f64::from(w.sample_rate))
-        };
-        let (a, b) = (crossings(&wav), crossings(&short));
-        assert!((b / a - 1.0).abs() < 0.05, "pitch moved: {a} -> {b}");
-        // Amplitude is not squashed by the overlap-add.
-        let peak = short.samples.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        assert!(peak > 0.45 && peak < 0.75, "{peak}");
-
-        // End to end: a `(t50)` word leaves its channel sooner than the untouched word.
-        let frames_until_silent = |t: u8| {
+    fn gap_134_a_time_compressed_word_is_over_sooner() {
+        let frames_until_silent = |body: &str| {
             let mut mixer = GoldSrcMixer::new();
-            mixer.insert_cached_wav("vox/w.wav", &sine_wav(22_050, 440.0, 22_050, 0.5));
-            let words = [VoxWord {
-                path: "vox/w.wav".into(),
-                volume: 1.0,
-                pitch: 100,
-                start_pct: 0,
-                end_pct: 100,
-                time_compress: t,
-                pause_sec: 0.0,
-            }];
-            let s = SoundStart::by_name("!x", 1, chan::VOICE, Vec3::ZERO, 1.0, 0.0, 100);
-            mixer.start_vox_words(None, &words, &s, false, None);
+            mixer.insert_cached_wav("vox/w.wav", &sine_wav8(22_050, 440.0, 22_050, 0.5));
+            mixer.set_sentences(SentenceTable::parse(&format!("X {body}")));
+            let s = SoundStart::by_name("!X", 1, chan::VOICE, Vec3::ZERO, 1.0, 0.0, 100);
+            mixer.start_sound(None, &s, false);
             let mut frames = 0usize;
             let mut out = vec![0.0f32; 2 * 256];
             while mixer.active_channel_counts().0 > 0 && frames < 200_000 {
                 mixer.mix_frames(&mut out);
                 frames += 256;
             }
-            frames
+            frames as f64
         };
-        let full = frames_until_silent(0) as f64;
-        let half = frames_until_silent(50) as f64;
-        assert!(half < full * 0.6 && half > full * 0.4, "{half} vs {full}");
-    }
-
-    #[test]
-    fn gap_134_engine_mixer_does_not_scale_sentences_by_suit_volume() {
-        // Retail applies `suitvolume` in the game DLL (EMIT_SOUND_SUIT), not in hw.dll's mixer, so
-        // the same sentence must play identically whatever `suitvolume` is.
-        let level = |suit: f32| {
-            let mut mixer = GoldSrcMixer::new();
-            mixer.set_volumes(1.0, suit);
-            mixer.insert_cached_wav("vox/a.wav", &sine_wav(22_050, 440.0, 8_000, 0.5));
-            mixer.set_sentences(SentenceTable::parse("TEST a"));
-            let s = SoundStart::by_name("!TEST", 1, chan::VOICE, Vec3::ZERO, 1.0, 0.0, 100);
-            mixer.start_sound(None, &s, false, None);
-            mixer.channel_gains(1, chan::VOICE)
-        };
-        let loud = level(1.0);
-        assert!(loud.is_some(), "sentence started");
-        assert_eq!(level(0.05), loud);
-    }
-
-    #[test]
-    fn gap_134_occlusion_callback_is_ignored_like_retail_unless_snd_occlusion_is_on() {
-        let wav = sine_wav(22_050, 440.0, 8_000, 0.5);
-        let listener = ListenerState {
-            origin: Vec3::ZERO,
-            right: Vec3::Y,
-            local_entity: Some(1),
-            waterlevel: 0,
-        };
-        let occluded_after = |snd_occlusion: bool| {
-            let mut mixer = GoldSrcMixer::new();
-            mixer.insert_cached_wav("a/b.wav", &wav);
-            mixer.set_snd_occlusion(snd_occlusion);
-            mixer.set_occlusion_factor(0.5);
-            mixer.update_listener_and_entities(listener, &HashMap::new(), None);
-            let s = SoundStart::by_name(
-                "a/b.wav",
-                9,
-                chan::AUTO,
-                Vec3::new(100.0, 0.0, 0.0),
-                1.0,
-                0.8,
-                100,
-            );
-            let wall: &dyn Fn(Vec3) -> bool = &|_| true;
-            mixer.start_sound(None, &s, false, Some(wall));
-            mixer.is_channel_occluded(9, chan::AUTO)
-        };
-        assert_eq!(
-            occluded_after(false),
-            Some(false),
-            "retail hw.dll has no wall occlusion"
-        );
-        assert_eq!(
-            occluded_after(true),
-            Some(true),
-            "opt-in extension still works"
-        );
+        let (full, half) = (frames_until_silent("w"), frames_until_silent("w(t50)"));
+        assert!(full > 20_000.0, "{full}");
+        assert!(half < full * 0.6 && half > full * 0.3, "{half} vs {full}");
     }
 
     #[test]
     fn gap_269_pitch_update_alters_the_playing_channel_in_place_across_pools() {
         let wav = sine_wav(22_050, 220.0, 22_050, 0.5);
         let mut mixer = GoldSrcMixer::new();
+        mixer.update_listener_and_entities(
+            ListenerState {
+                local_entity: Some(12),
+                ..listener()
+            },
+            &HashMap::new(),
+        );
         mixer.insert_cached_wav("plats/train.wav", &wav);
         let start = SoundStart::by_name(
             "plats/train.wav",
@@ -2150,7 +1365,7 @@ mod tests {
             100,
         );
         // The looping train sound is running in the static pool ...
-        mixer.start_sound(None, &start, true, None);
+        mixer.start_sound(None, &start, true);
         let mut out = vec![0.0f32; 2 * 1024];
         mixer.mix_frames(&mut out);
         assert_eq!(mixer.active_channel_counts(), (0, 1));
@@ -2158,7 +1373,7 @@ mod tests {
         let mut alter = start.clone();
         alter.flags = SND_FL_CHANGE_PITCH;
         alter.pitch = 140;
-        mixer.start_sound(None, &alter, false, None);
+        mixer.start_sound(None, &alter, false);
         assert_eq!(
             mixer.active_channel_counts(),
             (0, 1),
@@ -2169,9 +1384,13 @@ mod tests {
         let mut vol = start.clone();
         vol.flags = SND_FL_CHANGE_VOL;
         vol.volume = 0.3;
-        mixer.start_sound(None, &vol, false, None);
+        mixer.start_sound(None, &vol, false);
         assert_eq!(mixer.active_channel_counts(), (0, 1));
-        assert_eq!(mixer.channel_gains(12, chan::STATIC), Some((0.3, 0.3)));
+        mixer.mix_frames(&mut out);
+        assert_eq!(
+            mixer.channel_gains(12, chan::STATIC),
+            Some((76.0 / 255.0, 76.0 / 255.0))
+        );
     }
 
     #[test]

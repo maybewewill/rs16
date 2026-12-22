@@ -635,7 +635,7 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     // Audio & Voice
     reg.register(
         "volume",
-        "0.8",
+        "0.7",
         arch | CVarFlags::FILTERABLE,
         "Master sound effects volume (0.0..1.0)",
     );
@@ -2344,6 +2344,38 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         "DSP room preset used while underwater",
     );
     reg.register("nosound", "0", CVarFlags::NONE, "Disable sound playback");
+    // Same registration (`hw.dll` `0x1031c478`, `0x1031c554`) and the voice code's
+    // (`0x1031e1b4`, `0x1031e1c8`, `0x1031e268`), all with flags 0.
+    reg.register(
+        "loadas8bit",
+        "0",
+        CVarFlags::NONE,
+        "Load 16-bit sounds as 8-bit",
+    );
+    reg.register(
+        "snd_noextraupdate",
+        "1",
+        CVarFlags::NONE,
+        "Mix sound once per frame only",
+    );
+    reg.register(
+        "voice_overdrive",
+        "2",
+        CVarFlags::NONE,
+        "Divide other sounds by this while somebody talks",
+    );
+    reg.register(
+        "voice_overdrivefadetime",
+        "0.4",
+        CVarFlags::NONE,
+        "Seconds the voice_overdrive change takes",
+    );
+    reg.register(
+        "voice_fadeouttime",
+        "0.1",
+        CVarFlags::NONE,
+        "Fade at the end of a voice (seconds)",
+    );
     reg.register(
         "gl_wateramp",
         "0.3",

@@ -512,6 +512,71 @@ struct BulletBrushTarget {
     collider: BrushCollider,
 }
 
+/// A player (or hostage) as the client's shot trace sees it: `CL_SetSolidPlayers` (`hw.dll`
+/// `0x101a0450`) gives players no model, so the point trace meets the plain hull box.
+#[derive(Debug, Clone, Copy)]
+struct BulletBody {
+    entity: u16,
+    min: Vec3,
+    max: Vec3,
+    /// `eflags & EFLAG_FLESH_SOUND`.
+    flesh: bool,
+}
+
+impl BulletBody {
+    fn from_visible(e: &VisibleEntity) -> Option<Self> {
+        let (mins, maxs) = match e.kind {
+            EntityKind::Player if e.state.solid != 0 => {
+                let half = if e.state.usehull == 1 { 18.0 } else { 36.0 };
+                (Vec3::new(-16.0, -16.0, -half), Vec3::new(16.0, 16.0, half))
+            }
+            // Retail tests the hitboxes of other studio models; the bounding box stands in.
+            EntityKind::Normal if matches!(e.state.solid, 2 | 3) => (e.state.mins, e.state.maxs),
+            _ => return None,
+        };
+        (e.modelindex != 0 && mins.cmplt(maxs).all()).then_some(Self {
+            entity: e.number,
+            min: e.origin + mins,
+            max: e.origin + maxs,
+            flesh: e.state.eflags & 2 != 0,
+        })
+    }
+
+    fn contains(&self, p: Vec3) -> bool {
+        p.cmpgt(self.min).all() && p.cmplt(self.max).all()
+    }
+
+    /// `(fraction, normal)` where the segment enters the box, 1/32 unit in front of it.
+    fn entry(&self, start: Vec3, end: Vec3) -> Option<(f32, Vec3)> {
+        let delta = end - start;
+        let (mut enter, mut leave, mut axis) = (f32::NEG_INFINITY, 1.0f32, 0usize);
+        for i in 0..3 {
+            if delta[i] == 0.0 {
+                if start[i] <= self.min[i] || start[i] >= self.max[i] {
+                    return None;
+                }
+                continue;
+            }
+            let (near, far) = if delta[i] > 0.0 {
+                (self.min[i], self.max[i])
+            } else {
+                (self.max[i], self.min[i])
+            };
+            let t = (near - start[i]) / delta[i];
+            if t > enter {
+                (enter, axis) = (t, i);
+            }
+            leave = leave.min((far - start[i]) / delta[i]);
+        }
+        if enter < 0.0 || enter >= leave {
+            return None;
+        }
+        let mut normal = Vec3::ZERO;
+        normal[axis] = -delta[axis].signum();
+        Some(((enter - 0.03125 / delta[axis].abs()).max(0.0), normal))
+    }
+}
+
 /// What a bullet trace hit: the world, or the brush entity `brush` indexes in the frame's targets.
 #[derive(Debug, Clone, Copy)]
 struct BulletTrace {
@@ -525,6 +590,8 @@ struct BulletTrace {
     plain: bool,
     classnumber: u8,
     brush: Option<usize>,
+    /// `Some(flesh)` when a [`BulletBody`] was hit.
+    body: Option<bool>,
 }
 
 /// The smoke colour and size `EV_HLDM_FireBullets` keeps between the pellets of one call.
@@ -2487,6 +2554,7 @@ impl ViewBuilder {
         self.collect_bullet_impacts_into(
             fired,
             &out.scene.entities,
+            &emitted.entities,
             now,
             show_client_impacts,
             &mut out.impact_sounds,
@@ -2678,7 +2746,14 @@ impl ViewBuilder {
         show_client_impacts: bool,
     ) -> Vec<SoundStart> {
         let mut out = Vec::new();
-        self.collect_bullet_impacts_into(fired, scene_entities, now, show_client_impacts, &mut out);
+        self.collect_bullet_impacts_into(
+            fired,
+            scene_entities,
+            &[],
+            now,
+            show_client_impacts,
+            &mut out,
+        );
         out
     }
 
@@ -2686,6 +2761,7 @@ impl ViewBuilder {
         &mut self,
         fired: &[FiredEvent],
         scene_entities: &[RenderEntity],
+        visible: &[VisibleEntity],
         now: f64,
         show_client_impacts: bool,
         sounds: &mut Vec<SoundStart>,
@@ -2720,6 +2796,10 @@ impl ViewBuilder {
                 }
             })
             .collect();
+        let bodies: Vec<BulletBody> = visible
+            .iter()
+            .filter_map(BulletBody::from_visible)
+            .collect();
         for ev in fired {
             let EventFx::Weapon(w) = &ev.fx else {
                 continue;
@@ -2727,14 +2807,26 @@ impl ViewBuilder {
             let Some(ref fire) = w.bullets else {
                 continue;
             };
-            self.fire_bullets_retail(&coll, &targets, fire, now, show_client_impacts, sounds);
+            // `EV_SetSolidPlayers(idx - 1)`: everyone but the shooter, the local player included.
+            let mut bodies = bodies.clone();
+            bodies.retain(|b| i32::from(b.entity) != fire.entity);
+            self.fire_bullets_retail(
+                &coll,
+                &targets,
+                &bodies,
+                fire,
+                now,
+                show_client_impacts,
+                sounds,
+            );
         }
     }
 
-    /// Traces the world and the brush entities of the frame from `start` to `end`.
+    /// Traces the world, the brush entities and the players of the frame from `start` to `end`.
     fn trace_bullet(
         coll: &WorldCollision,
         targets: &[BulletBrushTarget],
+        bodies: &[BulletBody],
         start: Vec3,
         end: Vec3,
     ) -> BulletTrace {
@@ -2750,6 +2842,7 @@ impl ViewBuilder {
             plain: true,
             classnumber: 0,
             brush: None,
+            body: None,
         };
         for (i, t) in targets.iter().enumerate() {
             let tr = trace_brush_collider(coll, &t.collider, start, end);
@@ -2766,23 +2859,51 @@ impl ViewBuilder {
                     plain: t.plain,
                     classnumber: t.classnumber,
                     brush: Some(i),
+                    body: None,
+                };
+            }
+        }
+        for b in bodies {
+            // `PM_PlayerTrace`: a trace that starts inside has fraction 0.
+            let inside = b.contains(start);
+            let hit = if inside {
+                Some((0.0, Vec3::ZERO))
+            } else {
+                b.entry(start, end)
+            };
+            if let Some((fraction, normal)) = hit
+                && fraction < best.fraction
+            {
+                best = BulletTrace {
+                    fraction,
+                    pos: start + (end - start) * fraction,
+                    normal,
+                    start_solid: inside,
+                    all_solid: inside && b.contains(end),
+                    entity: b.entity,
+                    model: 0,
+                    plain: true,
+                    classnumber: 0,
+                    brush: None,
+                    body: Some(b.flesh),
                 };
             }
         }
         best
     }
 
-    /// `EV_HLDM_FireBullets` of `client.dll`, world and brush entities only (players are the
-    /// server's): every pellet is traced; each hit plays the texture sound and the
+    /// `EV_HLDM_FireBullets` of `client.dll` (`0x10001f60`): every pellet is traced; each hit plays the texture sound and the
     /// `EV_HLDM_DecalGunshot` effects, then the bullet is carried `power` units into the wall
     /// (the power falls with the material) and, when the wall is thin enough to leave it, the
     /// exit surface gets its decal, sparks and smoke too. `penetration` counts the surfaces the
     /// bullet may still go through; a shot further than the ammunition's distance stops at the
     /// first one.
+    #[allow(clippy::too_many_arguments)]
     fn fire_bullets_retail(
         &mut self,
         coll: &WorldCollision,
         targets: &[BulletBrushTarget],
+        bodies: &[BulletBody],
         fire: &cs_clientcore::events::BulletFire,
         now: f64,
         show_client_impacts: bool,
@@ -2819,7 +2940,7 @@ impl ViewBuilder {
             let mut penetration = fire.penetration;
             let mut sparks = false;
             for _pass in 0..16 {
-                let tr = Self::trace_bullet(coll, targets, src, end);
+                let tr = Self::trace_bullet(coll, targets, bodies, src, end);
                 let travelled = tr.fraction * distance;
                 if travelled <= 0.0 || tr.fraction >= 1.0 {
                     break;
@@ -2833,7 +2954,9 @@ impl ViewBuilder {
                 // (flesh for a player), only the world is looked up. Buckshot (type 4) never
                 // calls it at all: no texture sound, and the previous (initially zero) type.
                 let buckshot = matches!(fire.bullet, BulletType::Buckshot);
-                let tex = if buckshot || tr.brush.is_some() {
+                let tex = if !buckshot && tr.body == Some(true) {
+                    b'F'
+                } else if buckshot || tr.brush.is_some() || tr.body.is_some() {
                     0
                 } else {
                     self.surface_char_at(tr.pos, tr.normal, None)
@@ -2893,12 +3016,13 @@ impl ViewBuilder {
                 for i in 1..power.max(1) {
                     let probe_start = tr.pos + dir * i as f32;
                     let probe_end = probe_start + dir;
-                    let probe = Self::trace_bullet(coll, targets, probe_start, probe_end);
+                    let probe = Self::trace_bullet(coll, targets, bodies, probe_start, probe_end);
                     if probe.start_solid
                         && !probe.all_solid
                         && coll.point_contents(probe_end, Hull::Point) == CONTENTS_EMPTY
                     {
-                        let exit = Self::trace_bullet(coll, targets, probe_end, probe_start);
+                        let exit =
+                            Self::trace_bullet(coll, targets, bodies, probe_end, probe_start);
                         self.decal_gunshot(
                             &exit,
                             tex,
@@ -2931,6 +3055,10 @@ impl ViewBuilder {
         rng: &mut FxRandom,
         sounds: &mut Vec<SoundStart>,
     ) {
+        // Only `SOLID_BSP` gets anything: no decal, whine, sparks or smoke on a player.
+        if hit.body.is_some() {
+            return;
+        }
         // `sub_10001DA0`: a breakable (`classnumber == 1`) takes `{break1..3`, a translucent
         // brush `{bproof1`, anything else `{shot1..5`.
         let decal_name = if hit.classnumber == 1 {
@@ -4886,6 +5014,76 @@ mod tests {
     }
 
     #[test]
+    fn bullet_on_player_plays_bullet_hit() {
+        let player = |number: u16, x: f32, eflags: u8, usehull: u8| VisibleEntity {
+            number,
+            kind: EntityKind::Player,
+            model: CoreModelKind::Studio,
+            modelindex: 5,
+            origin: Vec3::new(x, 0.0, 0.0),
+            angles: Vec3::ZERO,
+            frame: 0.0,
+            sequence: 0,
+            rendermode: 0,
+            renderamt: 0,
+            renderfx: 0,
+            rendercolor: [0; 3],
+            local_player: false,
+            studio_lerp: false,
+            latched: Default::default(),
+            state: cs_proto48::delta::GoldSrcEntityState {
+                solid: 3,
+                eflags,
+                usehull,
+                ..Default::default()
+            },
+        };
+        let shoot = |visible: &[VisibleEntity], bullet| {
+            let mut b = slab_builder(400.0, 500.0);
+            let fired = [bullet_event(bullet, 1, [0.0, 0.0], 4096.0, 2, 7)];
+            let mut out = Vec::new();
+            b.collect_bullet_impacts_into(&fired, &[], visible, 1.0, false, &mut out);
+            (out, b.pending_decals.len(), b.wall_puffs.len())
+        };
+        // The shooter (entity 1) stands around the muzzle and is not hit.
+        let (sounds, decals, puffs) = shoot(
+            &[player(1, 0.0, 2, 0), player(4, 200.0, 2, 0)],
+            BulletType::Mm762,
+        );
+        let hit = sounds[0].name.as_deref().unwrap();
+        assert!(hit.starts_with("weapons/bullet_hit"), "{hit}");
+        assert_eq!((sounds[0].volume, sounds[0].attenuation), (1.0, 1.0));
+        assert!((sounds[0].origin.x - (184.0 - 0.031_25)).abs() < 1e-3);
+        // The bullet goes on to the wall: one texture sound, one decal, one puff from there.
+        assert_eq!((decals, puffs), (1, 1));
+        let steps = sounds
+            .iter()
+            .filter(|s| s.name.as_deref().unwrap().starts_with("player/pl_step"))
+            .count();
+        assert_eq!(steps, 1, "{sounds:?}");
+        // Without the flesh bit the default step sound plays; buckshot plays nothing.
+        let (sounds, ..) = shoot(&[player(4, 200.0, 0, 0)], BulletType::Mm762);
+        assert!(
+            sounds[0]
+                .name
+                .as_deref()
+                .unwrap()
+                .starts_with("player/pl_step")
+        );
+        assert!((sounds[0].origin.x - 184.0).abs() < 0.1);
+        let (sounds, ..) = shoot(&[player(4, 200.0, 2, 0)], BulletType::Buckshot);
+        assert!(!format!("{sounds:?}").contains("bullet_hit"));
+        // A ducked player is 36 units tall: a shot 20 units above the centre misses.
+        let mut high = player(4, 200.0, 2, 1);
+        high.origin.z = -20.0;
+        let (sounds, ..) = shoot(&[high.clone()], BulletType::Mm762);
+        assert!(!format!("{sounds:?}").contains("bullet_hit"));
+        high.state.usehull = 0;
+        let (sounds, ..) = shoot(&[high], BulletType::Mm762);
+        assert!(format!("{sounds:?}").contains("bullet_hit"));
+    }
+
+    #[test]
     fn gap_117_thick_wall_and_zero_penetration_stop_at_the_first_surface() {
         let mut builder = slab_builder(128.0, 228.0);
         let fired = [bullet_event(BulletType::Mm762, 1, [0.0, 0.0], 4096.0, 2, 7)];
@@ -5062,6 +5260,7 @@ mod tests {
             plain,
             classnumber,
             brush: None,
+            body: None,
         };
         let style = ImpactStyle {
             rgb: [40; 3],

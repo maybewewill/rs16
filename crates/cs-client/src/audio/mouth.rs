@@ -34,9 +34,16 @@ impl MouthTracker {
     /// `i += 80 + (data[i] & 0x1f)` until the chunk or `CAVGSAMPLES` is used up; when ten have
     /// been summed, `mouthopen = sum / 10` and the window restarts.
     pub fn feed_chunk(&mut self, data: &[i8]) {
-        if data.is_empty() {
+        self.feed(data, data.len());
+    }
+
+    /// [`MouthTracker::feed_chunk`] over `len` samples of which only the first are in `data`; a
+    /// pitched sound is asked for more than it has left. The rest counts as silence.
+    pub fn feed(&mut self, data: &[i8], len: usize) {
+        if len == 0 {
             return;
         }
+        let at = |i: usize| data.get(i).copied().unwrap_or(0);
         let mut i = 0usize;
         let mut sum = 0i32;
         loop {
@@ -44,9 +51,9 @@ impl MouthTracker {
                 break;
             }
             self.count += 1;
-            sum += i32::from(data[i]).abs();
-            i += 80 + usize::from((data[i] as u8) & 0x1f);
-            if i >= data.len() {
+            sum += i32::from(at(i)).abs();
+            i += 80 + usize::from((at(i) as u8) & 0x1f);
+            if i >= len {
                 break;
             }
         }

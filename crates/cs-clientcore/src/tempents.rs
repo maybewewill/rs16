@@ -27,7 +27,7 @@ use cs_proto48::tempent::TempEffect;
 use glam::Vec3;
 
 use crate::precache::PrecacheTables;
-use crate::sound::{ATTN_NORM, PITCH_NORM, SoundCommand, SoundQueue, SoundStart, chan};
+use crate::sound::{PITCH_NORM, SoundCommand, SoundQueue, SoundStart, chan};
 
 /// The size of the pool (`GI->max_tents`; 500 is the default of Xash3D's game info,
 /// assumption).
@@ -257,10 +257,8 @@ pub struct TempEnt {
     pub late_fade: Option<(f64, f32)>,
     /// Removed when a new round starts (`events/decal_reset.sc`).
     pub round_scoped: bool,
-    /// Bounces so far (our own bookkeeping, for the hit sound).
+    /// Bounces so far (our own bookkeeping).
     pub bounces: u32,
-    /// Client time of the last hit sound.
-    pub last_hit_sound: f64,
     /// Attached entity index (`FTENT_PLYRATTACHMENT`).
     pub client_entity: u16,
     /// Vertical offset for `FTENT_PLYRATTACHMENT`.
@@ -399,7 +397,6 @@ impl TempEnt {
             smoke: None,
             retail_puff: None,
             bounces: 0,
-            last_hit_sound: f64::NEG_INFINITY,
             client_entity: 0,
             attachment_offset_z: 0.0,
         }
@@ -1658,10 +1655,11 @@ impl TempEnts {
         }
         if flags & explflag::NOSOUND == 0 {
             let name = EXPLODE_SOUNDS[s.rng.long(0, EXPLODE_SOUNDS.len() as i32 - 1) as usize];
-            s.sounds.push(SoundCommand::Ambient(SoundStart::by_name(
+            // `hw.dll` `0x101b1f70`: a dynamic sound on the AUTO channel.
+            s.sounds.push(SoundCommand::Start(SoundStart::by_name(
                 name,
                 0,
-                chan::STATIC,
+                chan::AUTO,
                 position,
                 1.0,
                 0.3,
@@ -2761,8 +2759,6 @@ const FLOOR_NORMAL_Z: f32 = 0.7;
 const SETTLE_SPEED: f32 = 40.0;
 /// How far off the plane a bounced entry is put, so the next trace does not start inside it.
 const SURFACE_PUSH: f32 = 0.05;
-/// The least time between two hit sounds of one entry (ours).
-const HIT_SOUND_GAP: f64 = 0.08;
 
 fn step_fade(t: &mut TempEnt, time: f64, dt: f32) {
     if t.has(ftent::FADEOUT) {
@@ -2825,7 +2821,14 @@ fn step_motion(
     };
     let normal = hit.normal.try_normalize().unwrap_or(Vec3::Z);
     let fraction = hit.fraction.clamp(0.0, 1.0);
-    let impact_speed = t.velocity.length();
+    // `HUD_TempEntUpdate`: a piece coming to rest on a floor gets a bounce factor of 0, and
+    // the sound call of a factor of 0 is silent.
+    let falling = t.has(ftent::GRAVITY) || t.has(ftent::SLOWGRAVITY);
+    let settles =
+        falling && normal.z > 0.9 && (-3.0 * dt * sv_gravity..=0.0).contains(&t.velocity.z);
+    if t.bounce_factor > 0.0 && !settles {
+        play_hit_sound(t, rng, sounds);
+    }
     t.origin = (t.origin + (target - t.origin) * fraction) + normal * SURFACE_PUSH;
     if t.has(ftent::COLLIDEKILL) {
         t.die = time;
@@ -2840,7 +2843,6 @@ fn step_motion(
     }
     t.angular_velocity *= t.bounce_factor.clamp(0.0, 1.0);
     t.bounces += 1;
-    play_hit_sound(t, impact_speed, time, rng, sounds);
     if normal.z >= FLOOR_NORMAL_Z && t.velocity.length() < SETTLE_SPEED {
         t.velocity = Vec3::ZERO;
         t.angular_velocity = Vec3::ZERO;
@@ -2865,6 +2867,9 @@ fn hit_sound_list(kind: u8) -> Option<&'static [&'static str]> {
             "debris/flesh1.wav",
             "debris/flesh2.wav",
             "debris/flesh3.wav",
+            "debris/flesh5.wav",
+            "debris/flesh6.wav",
+            "debris/flesh7.wav",
         ],
         bounce::WOOD => &["debris/wood1.wav", "debris/wood2.wav", "debris/wood3.wav"],
         bounce::SHRAP => &RICOCHET_SOUNDS,
@@ -2887,42 +2892,45 @@ fn hit_sound_list(kind: u8) -> Option<&'static [&'static str]> {
     })
 }
 
-/// A hit sound at most once per bounce, and not more often than [`HIT_SOUND_GAP`]; a shell is
-/// always heard on its first bounce and then one time in three; the volume follows the speed.
-fn play_hit_sound(
-    t: &mut TempEnt,
-    impact_speed: f32,
-    time: f64,
-    rng: &mut FxRandom,
-    sounds: &mut SoundQueue,
-) {
+/// `hw.dll` `0x101b0df0`, called for every collision: the vertical speed alone sets chance and
+/// volume. A shell at 200 units/s or more always clinks, a slower one 1 time in 4, any other
+/// piece 1 time in 6. Entity -1 on the AUTO channel in retail, so they layer; the wire type has
+/// no -1, and entity 0 on AUTO behaves the same.
+fn play_hit_sound(t: &TempEnt, rng: &mut FxRandom, sounds: &mut SoundQueue) {
     let Some(list) = hit_sound_list(t.hit_sound) else {
         return;
     };
-    if time - t.last_hit_sound < HIT_SOUND_GAP || impact_speed < 20.0 {
-        return;
-    }
+    let speed = (t.velocity.z as i32).unsigned_abs();
     let shell = matches!(t.hit_sound, bounce::SHELL | bounce::SHOTSHELL);
-    let thin_out = if shell { t.bounces > 1 } else { true };
-    if thin_out && rng.long(0, 2) != 0 {
+    let heard = if shell {
+        speed >= 200 || rng.long(0, 3) == 0
+    } else {
+        rng.long(0, 5) == 0
+    };
+    if !heard {
         return;
     }
-    t.last_hit_sound = time;
     let base = if t.hit_sound == bounce::SHOTSHELL {
         0.5
     } else {
         0.8
     };
-    let volume = (base * (impact_speed / 350.0).min(1.0)).max(0.05);
+    let full = if shell { 350.0 } else { 450.0 };
+    let volume = (speed as f32 / full).min(1.0) * base;
+    let pitch = if rng.long(0, 3) == 0 && !shell {
+        rng.long(90, 124) as u8
+    } else {
+        PITCH_NORM
+    };
     let name = list[rng.long(0, list.len() as i32 - 1) as usize];
     sounds.push(SoundCommand::Start(SoundStart::by_name(
         name,
         0,
-        chan::BODY,
+        chan::AUTO,
         t.origin,
         volume,
-        ATTN_NORM,
-        PITCH_NORM,
+        1.0,
+        pitch,
     )));
 }
 
@@ -3089,6 +3097,71 @@ mod tests {
         assert!(ents.active().is_empty());
     }
 
+    /// The sounds of `n` collisions of a piece of type `kind` moving at `velocity`.
+    fn hits(kind: u8, velocity: Vec3, n: usize) -> Vec<SoundStart> {
+        let mut t = TempEnts::default()
+            .alloc(Vec3::ZERO, ModelRef::Client("models/x.mdl"), &NoWorld, 0.0)
+            .unwrap()
+            .clone();
+        t.hit_sound = kind;
+        t.velocity = velocity;
+        let mut rng = FxRandom::new(3);
+        let mut sounds = SoundQueue::default();
+        for _ in 0..n {
+            play_hit_sound(&t, &mut rng, &mut sounds);
+        }
+        sounds
+            .pending()
+            .iter()
+            .map(|c| match c {
+                SoundCommand::Start(s) => s.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn shell_uses_vertical_speed_and_layers() {
+        let all = hits(bounce::SHELL, Vec3::new(900.0, 0.0, -245.9), 50);
+        assert_eq!(all.len(), 50, "200 units/s and more always clinks");
+        for s in &all {
+            assert!(
+                (s.volume - 245.0 / 350.0 * 0.8).abs() < 1e-6,
+                "{}",
+                s.volume
+            );
+            // AUTO never replaces, so shells do not cut each other.
+            assert_eq!((s.channel, s.attenuation, s.pitch), (chan::AUTO, 1.0, 100));
+        }
+        let loud = hits(bounce::SHOTSHELL, Vec3::new(0.0, 0.0, 800.0), 1);
+        assert_eq!(loud[0].volume, 0.5);
+        assert!(
+            loud[0]
+                .name
+                .as_deref()
+                .unwrap()
+                .starts_with("weapons/sshell")
+        );
+    }
+
+    #[test]
+    fn slow_shell_one_in_four_and_gib_one_in_six() {
+        let shells = hits(bounce::SHELL, Vec3::new(500.0, 0.0, -199.0), 2_000).len();
+        assert!((425..575).contains(&shells), "{shells}");
+        let gibs = hits(bounce::FLESH, Vec3::new(0.0, 0.0, -450.0), 2_000);
+        assert!((268..398).contains(&gibs.len()), "{}", gibs.len());
+        assert!(gibs.iter().all(|s| s.volume == 0.8));
+        let pitched = gibs.iter().filter(|s| s.pitch != 100).count() * 100 / gibs.len();
+        assert!((15..36).contains(&pitched), "{pitched}%");
+        assert!(
+            gibs.iter()
+                .all(|s| s.pitch == 100 || (90..=124).contains(&s.pitch))
+        );
+        let files: std::collections::BTreeSet<_> =
+            gibs.iter().map(|s| s.name.clone().unwrap()).collect();
+        assert_eq!(files.len(), 6, "{files:?}");
+    }
+
     #[test]
     fn an_entry_without_fade_dies_at_its_time() {
         let world = NoWorld;
@@ -3229,7 +3302,9 @@ mod tests {
             .filter(|e| matches!(e, RenderEffect::Light(_)))
             .count();
         assert_eq!(lights, 2);
-        assert!(matches!(sounds.pending()[0], SoundCommand::Ambient(_)));
+        assert!(
+            matches!(&sounds.pending()[0], SoundCommand::Start(s) if s.channel == chan::AUTO && s.attenuation == 0.3)
+        );
 
         // The no-sound, no-light, no-particle flags.
         let mut quiet = TempEnts::default();
