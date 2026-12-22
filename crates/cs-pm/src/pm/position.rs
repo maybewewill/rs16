@@ -13,7 +13,7 @@ use super::consts::{
 use super::math::{PITCH, ROLL, YAW, angle_vectors, dot, vector_normalize, vector_scale};
 use super::sound::{pm_catagorize_texture_type, pm_map_texture_type_step_type, pm_play_step_sound};
 use super::types::PmCtx;
-use super::walk::pm_add_to_touched;
+use super::walk::{is_steep, pm_add_to_touched};
 
 /// `PM_CalcRoll` (2978-3003): view roll from the sideways velocity.
 pub(crate) fn pm_calc_roll(angles: Vec3, velocity: Vec3, rollangle: f32, rollspeed: f32) -> f32 {
@@ -262,7 +262,7 @@ pub(crate) fn pm_categorize_position(c: &mut PmCtx<'_>) {
     let tr = c.trace(c.pm.origin, point);
 
     // If we hit a steep plane, we are not on ground
-    if tr.plane_normal[2] < 0.7 {
+    if is_steep(tr.plane_normal) {
         // too steep
         c.pm.onground = -1;
     } else {

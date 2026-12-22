@@ -317,7 +317,7 @@ impl Session {
             Kind::None => 0.0,
             Kind::Local { game } => game.time(),
             Kind::Remote { now, .. } => *now,
-            Kind::Demo { player, .. } => player.current_time(),
+            Kind::Demo { player, .. } => player.clock(),
         }
     }
 
@@ -693,6 +693,25 @@ impl Session {
             Kind::Demo { player, .. } => player.take_view_angle_updates(),
             _ => with_conn_mut!(self, c => c.take_view_angle_updates(), else Vec::new()),
         }
+    }
+
+    /// The view angles the demo recorded; `None` when the view is not the recorded one.
+    pub fn demo_view_angles(&self) -> Option<Vec3> {
+        self.demo_player()
+            .filter(|p| !p.force_hltv())
+            .and_then(DemoPlayer::view_angles)
+    }
+
+    /// The console commands the demo recorded, reached since the last call.
+    pub fn take_demo_commands(&mut self) -> Vec<String> {
+        self.demo_player_mut()
+            .map(DemoPlayer::take_commands)
+            .unwrap_or_default()
+    }
+
+    /// The demo is over (`End of demo.`).
+    pub fn demo_finished(&self) -> bool {
+        self.demo_player().is_some_and(DemoPlayer::is_finished)
     }
 
     /// Drains raw custom `UserMsg` packets not handled by built-in GoldSrc HUD reducers.

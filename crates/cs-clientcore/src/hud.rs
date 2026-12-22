@@ -436,6 +436,8 @@ pub struct HudState {
     /// `TeamScore`.
     pub team_scores: BTreeMap<String, i16>,
     pub deaths: VecDeque<DeathNotice>,
+    /// When each player last died (`DeathMsg`).
+    pub died: BTreeMap<u8, f64>,
     pub chat: VecDeque<ChatLine>,
     pub text: VecDeque<TextLine>,
     /// `svc_centerprint`.
@@ -554,6 +556,7 @@ impl Default for HudState {
             players: BTreeMap::new(),
             team_scores: BTreeMap::new(),
             deaths: VecDeque::new(),
+            died: BTreeMap::new(),
             chat: VecDeque::new(),
             text: VecDeque::new(),
             center_print: None,
@@ -956,15 +959,18 @@ impl HudState {
                 victim_id,
                 headshot,
                 weapon,
-            } => push_bounded(
-                &mut self.deaths,
-                DeathNotice {
-                    killer: *killer_id,
-                    victim: *victim_id,
-                    headshot: *headshot,
-                    weapon: weapon.clone(),
-                },
-            ),
+            } => {
+                self.died.insert(*victim_id, now);
+                push_bounded(
+                    &mut self.deaths,
+                    DeathNotice {
+                        killer: *killer_id,
+                        victim: *victim_id,
+                        headshot: *headshot,
+                        weapon: weapon.clone(),
+                    },
+                );
+            }
             CsUserMsg::SayText {
                 sender_id,
                 text,
@@ -1422,6 +1428,9 @@ pub struct ClientEffects {
     geiger_next_time: f64,
     /// The last time [`ClientEffects::update`] ran, for the frame time of the next.
     last_update: Option<f64>,
+    /// Counts [`ClientEffects::clear_effects`]: what else belongs to one server and one map goes
+    /// when this changes, also if the next map has the same name.
+    pub cleared: u32,
 }
 
 impl Default for ClientEffects {
@@ -1442,6 +1451,7 @@ impl Default for ClientEffects {
             corpse_stay: 600.0,
             geiger_next_time: 0.0,
             last_update: None,
+            cleared: 0,
         }
     }
 }
@@ -1474,6 +1484,7 @@ impl ClientEffects {
         self.voice.clear();
         self.geiger_next_time = 0.0;
         self.last_update = None;
+        self.cleared = self.cleared.wrapping_add(1);
     }
 
     /// One parsed svc message. Events are queued and temp entities spawned at once; the events
@@ -2049,6 +2060,7 @@ mod tests {
             );
         }
         assert!(h.deaths[0].headshot);
+        assert_eq!(h.died, BTreeMap::from([(2, 0.0)]));
         assert_eq!(h.text[0].dest, 4);
         assert_eq!(h.chat[0].params, vec!["x".to_string()]);
         assert_eq!(h.bar.unwrap().duration, 5);
@@ -2313,7 +2325,9 @@ mod tests {
         fx.hud.handle(&um("Health", CsUserMsg::Health(50)), 0.0);
         fx.tempents
             .spawn_smoke_clouds(Vec3::ZERO, &NoWorld, &mut FxRandom::new(1), 0.0);
+        assert_eq!(fx.cleared, 0);
         fx.handle(&server_info(), &env);
+        assert_eq!(fx.cleared, 1);
         assert_eq!(fx.hud.health, 0);
         assert!(fx.tempents.active().is_empty());
     }

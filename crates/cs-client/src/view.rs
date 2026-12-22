@@ -22,10 +22,11 @@ use cs_clientcore::tempents::{
     RenderMode, TempEnt, ftent, goldsrc_palette_rgb, renderfx,
 };
 use cs_clientcore::{
-    ClientEffects, Connection, DemoPlayer, EmitInputs, EntityKind, ModelKind as CoreModelKind,
-    PrecacheTables, Prediction, SoundStart, VisibleEntity,
+    ClientEffects, Connection, DemoPlayer, EmitInputs, EntityKind, HudState,
+    ModelKind as CoreModelKind, PrecacheTables, Prediction, RecordedCamera, SoundStart,
+    VisibleEntity,
 };
-use cs_pm::collision::{CONTENTS_EMPTY, CONTENTS_SOLID, Hull, WorldCollision};
+use cs_pm::collision::{CONTENTS_EMPTY, CONTENTS_SOLID, Hull, TraceResult, WorldCollision};
 use cs_pm::pm::TextureTable;
 use cs_proto48::tempent::TempEffect;
 use cs_transport::PacketTransport;
@@ -34,6 +35,7 @@ use glam::Vec3;
 
 use crate::chase_camera::{ChaseCamera, ChaseTarget, ChaseTrace};
 use crate::grass::{GRASS_SPRITES, GrassField, tuft_color};
+use crate::overview::{DEAD_ICON_SECONDS, MapCamera, MapFrame, MapIcon, MapSprite, MapView};
 use crate::render::decal_renderer::DecalSpawn;
 use crate::render::fx_renderer::{FxBeam, FxPoint};
 use crate::render::lighting::{
@@ -370,6 +372,8 @@ pub struct FrameView {
     /// Camera of the spectator picture-in-picture 3D inset (main overview modes 5/6 with
     /// `spec_pip` 1 or 2 and a remote observed target), `None` otherwise.
     pub inset_pose: Option<crate::spectator_inset::InsetPose>,
+    /// The overview map: in the picture itself (modes 5 and 6) or in the inset.
+    pub map: MapFrame,
     /// Whether this frame was built from `DemoPlayer` (`.dem` playback).
     pub is_demo: bool,
     /// Active weapon short names per 1-based player entity index (`p_*.mdl` -> e.g. `"ak47"`).
@@ -427,6 +431,7 @@ impl Default for FrameView {
             observer_mode: 0,
             observed_target: 0,
             inset_pose: None,
+            map: MapFrame::default(),
             is_demo: false,
             player_weapons: BTreeMap::new(),
             view_angles_override: None,
@@ -474,6 +479,10 @@ impl FrameView {
         self.reload_sounds.clear();
         self.view_angles_override = None;
         self.inset_pose = None;
+        self.map.main = None;
+        self.map.inset = None;
+        self.map.icons.clear();
+        self.map.cone = None;
         self.prev_seq_blendings.clear();
         self.stats = ViewStats::default();
     }
@@ -768,6 +777,11 @@ pub fn resolve_corpse_model_path(model: &str) -> Option<String> {
 
 /// Client-side 3rd-person player gait state matching `CGameStudioModelRenderer`
 /// (`StudioEstimateGait` / `StudioProcessGait` / `StudioPlayerBlend`).
+///
+/// The default is a player that was never drawn. The game keeps this per player number and sets
+/// it to zero only together with the whole client state (`hw.dll` `0x101a1ae0`, `0x101a2a50`): on
+/// a map change, a connection and a disconnect. A new player in the slot, a respawn and a time
+/// out of sight leave it as it is.
 #[derive(Debug, Clone, Copy)]
 pub struct PlayerGaitState {
     pub gait_frame: f32,
@@ -785,6 +799,17 @@ pub struct PlayerGaitState {
     pub sequence: i32,
 }
 
+impl Default for PlayerGaitState {
+    /// All zero: the first movement is the whole origin, and the legs of a player who stands
+    /// still keep that direction, because their turning rate is 0 as well.
+    fn default() -> Self {
+        Self {
+            yaw_modifier: 0.0,
+            ..Self::new(Vec3::ZERO, 0.0, 0.0, 0)
+        }
+    }
+}
+
 impl PlayerGaitState {
     pub fn new(origin: Vec3, yaw: f32, gait_frame: f32, gait_seq: i32) -> Self {
         Self {
@@ -799,7 +824,22 @@ impl PlayerGaitState {
             sequence: 0,
         }
     }
+
+    /// The bone set-up (`client.dll` `0x1004bf00`), which comes after the step of the legs
+    /// (`0x1004cc00`): a jump starts with its first frame. No other sequence starts anew.
+    fn enter_gait(&mut self, gait_seq: i32) {
+        if gait_seq == GAIT_JUMP && self.last_gait_seq != GAIT_JUMP {
+            self.gait_frame = 0.0;
+        }
+        self.last_gait_seq = gait_seq;
+    }
 }
+
+/// The leg sequence of a jump.
+const GAIT_JUMP: i32 = 6;
+
+/// Seconds in which a model's old sequence fades out (`client.dll` `0x1004bf00`, `0x10068ab0`).
+const SEQUENCE_FADE: f32 = 0.2;
 
 /// A number that changes from frame to frame, for the radius of a light (`RandomFloat` and
 /// `RandomLong` in the retail game; any even spread will do).
@@ -837,8 +877,8 @@ pub fn studio_player_blend(pitch_packed: f32) -> u8 {
     v.clamp(0, 255) as u8
 }
 
-/// Port of `CGameStudioModelRenderer::StudioEstimateGait`: estimates horizontal movement distance
-/// and leg heading `gait_yaw` from frame-to-frame origin deltas.
+/// Port of `CGameStudioModelRenderer::StudioEstimateGait` (`client.dll` `0x1004b7c0`): estimates
+/// the movement, height included, and the leg heading `gait_yaw` from frame-to-frame origin deltas.
 pub fn studio_estimate_gait(st: &mut PlayerGaitState, origin: Vec3, angles_y: f32, dt: f32) {
     let dt = dt.clamp(0.0, 1.0);
     if dt <= 0.0 {
@@ -849,7 +889,6 @@ pub fn studio_estimate_gait(st: &mut PlayerGaitState, origin: Vec3, angles_y: f3
     if st.estimate_from_origin {
         est_vel = origin - st.prev_gait_origin;
         st.prev_gait_origin = origin;
-        est_vel.z = 0.0;
         st.gait_movement = est_vel.length();
         if st.gait_movement / dt < 5.0 {
             st.gait_movement = 0.0;
@@ -859,16 +898,10 @@ pub fn studio_estimate_gait(st: &mut PlayerGaitState, origin: Vec3, angles_y: f3
     } else {
         // HLSDK `StudioEstimateGait`, `cl_gaitestimation 0`: `curstate.velocity * dt`.
         est_vel = st.entity_velocity;
-        st.prev_gait_origin = origin;
-        est_vel.z = 0.0;
         st.gait_movement = est_vel.length() * dt;
     }
-    // `client.dll` `0x1004b7c0`.
     if st.sequence >= 101 {
         st.gait_yaw = angles_y;
-        if est_vel.x == 0.0 && est_vel.y == 0.0 {
-            st.gait_movement = 0.0;
-        }
     } else if est_vel.x == 0.0 && est_vel.y == 0.0 {
         let mut yaw_diff = wrap_angle_180(angles_y - st.gait_yaw);
         let yaw = yaw_diff;
@@ -928,15 +961,8 @@ pub fn studio_process_gait_for_blends(
     let dt = dt.clamp(0.0, 1.0);
     studio_estimate_gait(st, origin, angles.y, dt);
 
-    let (fps, num_frames, looping, linear_x) =
+    let (fps, num_frames, _, linear_x) =
         seq_meta.unwrap_or_else(|| default_player_gait_seq(gait_seq));
-
-    if st.last_gait_seq != gait_seq {
-        if !looping {
-            st.gait_frame = 0.0;
-        }
-        st.last_gait_seq = gait_seq;
-    }
 
     let mut yaw = wrap_angle_180(angles.y - st.gait_yaw);
     if st.gait_movement != 0.0 {
@@ -968,14 +994,13 @@ pub fn studio_process_gait_for_blends(
         st.gait_frame += framerate.max(0.0) * fps * dt;
     }
 
-    if nf <= 1 {
-        st.gait_frame = 0.0;
-    } else if looping {
-        let span = (nf - 1) as f32;
-        st.gait_frame = st.gait_frame.rem_euclid(span);
-    } else {
-        st.gait_frame = st.gait_frame.clamp(0.0, (nf - 1) as f32);
+    // Every sequence starts again after its last frame, also one that does not loop.
+    let span = nf as f32;
+    st.gait_frame -= span * (st.gait_frame / span).trunc();
+    if st.gait_frame < 0.0 {
+        st.gait_frame += span;
     }
+    st.enter_gait(gait_seq);
 
     (
         st.gait_yaw,
@@ -1024,7 +1049,13 @@ pub struct ViewBuilder {
     pending_decals: Vec<DecalSpawn>,
     lag_state: ViewModelLagState,
     refdef_state: RefdefState,
+    /// The view a demo recorded for this frame: it is drawn instead of the one worked out here.
+    recorded_camera: Option<RecordedCamera>,
     chase_camera: ChaseCamera,
+    /// The free overview map. The shell starts it from the overview file and moves it.
+    pub map_camera: MapCamera,
+    /// Where the players of the last deaths lie: their icons on the map stay for a while.
+    dead_places: BTreeMap<u16, (Vec3, Vec3)>,
     /// Smoothed velocity of the player watched in-eye.
     watched_velocity: Vec3,
     /// The client time of the previous frame (studio events cover the time in between).
@@ -1034,6 +1065,8 @@ pub struct ViewBuilder {
     flare_frames: Option<u32>,
     flash_frames: [Option<i32>; MUZZLEFLASH_SPRITES.len()],
     player_gaits: HashMap<u16, PlayerGaitState>,
+    /// [`ClientEffects::cleared`] when `player_gaits` was last emptied.
+    gaits_cleared: u32,
     vm_seq_cache: HashMap<String, Vec<CachedSeqMeta>>,
     hitbox_models: HashMap<String, Option<Arc<StudioModel>>>,
     palette: Option<[u8; 768]>,
@@ -1614,6 +1647,66 @@ impl ViewBuilder {
         view
     }
 
+    /// What lies on the overview map (`HUD_AddEntity`, `client.dll` `0x10054770`, `0x10054b00`):
+    /// the solid players, bombs and hostages of this picture, and for four seconds the dead where
+    /// they were last seen.
+    fn map_icons(&self, entities: &[VisibleEntity], hud: &HudState, out: &mut Vec<MapIcon>) {
+        let names = self.names.borrow();
+        for e in entities.iter().filter(|e| e.origin.is_finite()) {
+            let (sprite, player) = match e.kind {
+                EntityKind::Player if e.state.solid != 0 => {
+                    let info = u8::try_from(e.number)
+                        .ok()
+                        .and_then(|n| hud.players.get(&n));
+                    let sprite = info.map_or(MapSprite::Player, |p| {
+                        MapSprite::of_player(&p.team, p.attrib)
+                    });
+                    (sprite, Some(e.number))
+                }
+                EntityKind::Normal => {
+                    let model = names.get(&e.modelindex).map(String::as_str);
+                    let Some(sprite) = model.and_then(MapSprite::of_model) else {
+                        continue;
+                    };
+                    (sprite, None)
+                }
+                _ => continue,
+            };
+            out.push(MapIcon {
+                sprite,
+                origin: e.origin,
+                angles: e.angles,
+                player,
+            });
+        }
+        out.extend(
+            self.dead_places
+                .iter()
+                .map(|(&number, &(origin, angles))| MapIcon {
+                    sprite: MapSprite::Dead,
+                    origin,
+                    angles,
+                    player: Some(number),
+                }),
+        );
+    }
+
+    /// Follows the players who died in the last four seconds while they are in the picture.
+    fn follow_dead(&mut self, entities: &[VisibleEntity], hud: &HudState, now: f64) {
+        let dead = |number: u16| {
+            u8::try_from(number)
+                .ok()
+                .and_then(|n| hud.died.get(&n))
+                .is_some_and(|at| (0.0..=DEAD_ICON_SECONDS).contains(&(now - at)))
+        };
+        self.dead_places.retain(|&number, _| dead(number));
+        for e in entities {
+            if e.kind == EntityKind::Player && e.origin.is_finite() && dead(e.number) {
+                self.dead_places.insert(e.number, (e.origin, e.angles));
+            }
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             models: ModelRegistry::default(),
@@ -1627,13 +1720,17 @@ impl ViewBuilder {
             pending_decals: Vec::new(),
             lag_state: ViewModelLagState::default(),
             refdef_state: RefdefState::default(),
+            recorded_camera: None,
             chase_camera: ChaseCamera::default(),
+            map_camera: MapCamera::default(),
+            dead_places: BTreeMap::new(),
             watched_velocity: Vec3::ZERO,
             last_entity_time: None,
             flash_rng: FxRandom::default(),
             flare_frames: None,
             flash_frames: [None; MUZZLEFLASH_SPRITES.len()],
             player_gaits: HashMap::new(),
+            gaits_cleared: 0,
             vm_seq_cache: HashMap::new(),
             hitbox_models: HashMap::new(),
             palette: None,
@@ -2079,10 +2176,17 @@ impl ViewBuilder {
         // `dem_forcehltv`: the demo plays as an HLTV demo, so the view is a spectator camera
         // over the recorded entities and there is no local player.
         let hltv_cd = player.hltv_client_data();
-        let cd_snap = hltv_cd
+        let mut cd_snap = hltv_cd
             .as_ref()
             .or_else(|| player.client_data())
             .map(ClientDataSnapshot::from_cd);
+        self.recorded_camera = player.camera();
+        if let (Some(cd), Some(camera)) = (&mut cd_snap, self.recorded_camera) {
+            cd.viewmodel = camera.gun_model;
+            if let Some(zoom) = player.recorded_zoom() {
+                cd.fov = zoom;
+            }
+        }
         let slot = if hltv_cd.is_some() {
             None
         } else {
@@ -2361,6 +2465,10 @@ impl ViewBuilder {
         server_view: ServerView,
     ) -> bool {
         out.clear_for_reuse();
+        if self.gaits_cleared != fx.cleared {
+            self.gaits_cleared = fx.cleared;
+            self.player_gaits.clear();
+        }
         let now = inputs.now;
         let local_number = slot.map(|s| u16::from(s) + 1);
         let (mut eye, mut punch, mut fov, alive, observer_mode, weaponanim, viewmodel_index) =
@@ -2573,7 +2681,70 @@ impl ViewBuilder {
         }
 
         out.player_origin = refdef_input.simorg;
-        let refdef = if let Some(angles) = placed {
+        // The overview modes look at the map from a camera of their own (`0x1006d270`,
+        // `0x1006d120`); `eye` stays the place of the spectator.
+        let director = cvars.director && !fx.hud.director_stopped;
+        let on_map = !alive && !using_view_entity && !in_death_cam;
+        let pip = crate::spectator_inset::check_settings(crate::spectator_inset::CheckInput {
+            main_mode: observer_mode,
+            pip: inputs.spec_pip,
+            intermission: false,
+            team: 0,
+        })
+        .pip;
+        let inset_plan = (on_map && observer_mode != 0)
+            .then(|| {
+                crate::spectator_inset::plan_inset(
+                    observer_mode,
+                    pip,
+                    u16::from(observed_target),
+                    local_number.unwrap_or(0),
+                )
+            })
+            .flatten();
+        // The free chase camera of the inset or, with the director, of the chase map.
+        let inset_chase = inset_plan
+            .is_some_and(|p| p.camera == crate::spectator_inset::InsetCamera::Chase)
+            || (observer_mode == 6 && director);
+        let chase_pose = match (placed, obs_target_ent) {
+            (Some(angles), _) if obs_chase => Some((eye, angles)),
+            (_, Some(target_e)) if on_map && matches!(observer_mode, 5 | 6) && inset_chase => {
+                Some(self.chase_view(
+                    &emitted.entities,
+                    target_e,
+                    Some(view_angles),
+                    director,
+                    cvars.cl_chasedist,
+                    dt_view,
+                ))
+            }
+            _ => None,
+        };
+        let map_chase = |follow: bool, at: Vec3| {
+            let target = obs_target_ent.filter(|t| follow && t.origin.is_finite());
+            match (target, chase_pose) {
+                (Some(t), Some((_, angles))) if director => MapView::chase(t.origin, angles, true),
+                (Some(t), _) => MapView::chase(t.origin, view_angles, false),
+                (None, _) => MapView::chase(at, view_angles, false),
+            }
+        };
+        if on_map {
+            out.map.main = match observer_mode {
+                5 => Some(self.map_camera.view(view_angles)),
+                6 => Some(map_chase(true, eye)),
+                _ => None,
+            };
+        }
+
+        let refdef = if let Some(map) = out.map.main {
+            RefdefView {
+                eye: map.eye,
+                angles: map.angles,
+                gun_origin: map.eye,
+                gun_angles: map.angles,
+                bob: 0.0,
+            }
+        } else if let Some(angles) = placed {
             RefdefView {
                 eye,
                 angles,
@@ -2638,47 +2809,72 @@ impl ViewBuilder {
                 out.view_angles_override = Some(refdef.angles);
             }
         }
+        // In playback the camera and the gun are the recorded ones, the gun with the angles of
+        // the camera (hw.dll `0x102318a0`).
+        let refdef = match self.recorded_camera.take() {
+            Some(camera) => {
+                eye = camera.eye;
+                RefdefView {
+                    eye: camera.eye,
+                    angles: camera.angles,
+                    gun_origin: camera.gun_origin,
+                    gun_angles: camera.angles,
+                    bob: 0.0,
+                }
+            }
+            None => refdef,
+        };
 
-        // Spectator inset (`V_CalcSpectatorRefdef` second pass): a 3D scene inset exists only over
-        // the overview main modes; the map insets over 3D modes are drawn by the HUD.
+        // Spectator inset (`V_CalcSpectatorRefdef` second pass): over the overview main modes a
+        // scene from the watched player, over the 3D modes the map.
+        let target_pose = obs_target_ent.map(|t| crate::spectator_inset::TargetPose {
+            origin: t.origin,
+            angles: t.angles,
+            ducked: t.state.usehull == 1,
+            dead: t.state.solid == 0,
+        });
         out.inset_pose = None;
-        if !alive && matches!(observer_mode, 5 | 6) && observed_target > 0 {
-            let pip = crate::spectator_inset::check_settings(crate::spectator_inset::CheckInput {
-                main_mode: observer_mode,
-                pip: inputs.spec_pip,
-                intermission: false,
-                team: 0,
-            })
-            .pip;
-            if let Some(plan) = crate::spectator_inset::plan_inset(
-                observer_mode,
-                pip,
-                u16::from(observed_target),
-                local_number.unwrap_or(0),
-            ) && let Some(target_e) = obs_target_ent
-            {
-                let view_ofs = cd.map_or(Vec3::ZERO, |c| c.view_ofs);
-                out.inset_pose = crate::spectator_inset::inset_pose(
-                    plan,
-                    crate::spectator_inset::TargetPose {
-                        origin: target_e.origin,
-                        angles: target_e.angles,
-                        ducked: target_e.state.usehull == 1,
-                        dead: target_e.state.solid == 0,
-                    },
-                    view_ofs,
-                    punch,
-                    || {
-                        self.chase_view(
-                            &emitted.entities,
-                            target_e,
-                            Some(view_angles),
-                            cvars.director && !fx.hud.director_stopped,
-                            cvars.cl_chasedist,
-                            dt_view,
-                        )
-                    },
-                );
+        if let Some(plan) = inset_plan {
+            use crate::spectator_inset::InsetCamera;
+            match plan.camera {
+                InsetCamera::MapFree => out.map.inset = Some(self.map_camera.view(view_angles)),
+                InsetCamera::MapChase { follow } => {
+                    out.map.inset = Some(map_chase(follow, refdef.eye));
+                }
+                InsetCamera::Chase | InsetCamera::InEye => {
+                    if let Some(target) = target_pose {
+                        let view_ofs = cd.map_or(Vec3::ZERO, |c| c.view_ofs);
+                        out.inset_pose = crate::spectator_inset::inset_pose(
+                            plan,
+                            target,
+                            view_ofs,
+                            punch,
+                            || chase_pose.unwrap_or((eye, view_angles)),
+                        );
+                    }
+                }
+            }
+        }
+        self.follow_dead(&emitted.entities, &fx.hud, now);
+        if out.map.main.is_some() || out.map.inset.is_some() {
+            self.map_icons(&emitted.entities, &fx.hud, &mut out.map.icons);
+            // The cone (`0x10055750`) stands at the camera that the map does not show.
+            if pip != 0 {
+                out.map.cone = match (observer_mode, target_pose) {
+                    (4, Some(t)) => Some(crate::spectator_inset::in_eye_pose(
+                        t,
+                        Vec3::ZERO,
+                        Vec3::ZERO,
+                    )),
+                    (_, Some(t)) if pip == 2 => Some(crate::spectator_inset::in_eye_pose(
+                        t,
+                        Vec3::ZERO,
+                        Vec3::ZERO,
+                    )),
+                    (3, _) => Some((refdef.eye, view_angles)),
+                    _ => chase_pose,
+                }
+                .map(|(at, angles)| (at, angles.y));
             }
         }
 
@@ -3249,11 +3445,27 @@ impl ViewBuilder {
         start: Vec3,
         end: Vec3,
     ) -> BulletTrace {
+        // The engine's trace (`hw.dll` `0x101e2dc0`): one that starts in a solid ends there, and
+        // only a surface that was hit gives a normal.
+        let settle = |tr: TraceResult| {
+            let (fraction, pos) = if tr.start_solid {
+                (0.0, start)
+            } else {
+                (tr.fraction, tr.end_pos)
+            };
+            let normal = if tr.fraction < 1.0 && !tr.all_solid {
+                tr.plane_normal
+            } else {
+                Vec3::ZERO
+            };
+            (fraction, pos, normal)
+        };
         let world = coll.trace_world(start, end, Hull::Point);
+        let (fraction, pos, normal) = settle(world);
         let mut best = BulletTrace {
-            fraction: if world.all_solid { 0.0 } else { world.fraction },
-            pos: world.end_pos,
-            normal: world.plane_normal,
+            fraction,
+            pos,
+            normal,
             start_solid: world.start_solid,
             all_solid: world.all_solid,
             entity: 0,
@@ -3265,12 +3477,12 @@ impl ViewBuilder {
         };
         for (i, t) in targets.iter().enumerate() {
             let tr = trace_brush_collider(coll, &t.collider, start, end);
-            let fraction = if tr.all_solid { 0.0 } else { tr.fraction };
+            let (fraction, pos, normal) = settle(tr);
             if fraction < best.fraction {
                 best = BulletTrace {
                     fraction,
-                    pos: tr.end_pos,
-                    normal: tr.plane_normal,
+                    pos,
+                    normal,
                     start_solid: tr.start_solid,
                     all_solid: tr.all_solid,
                     entity: t.entity,
@@ -4584,11 +4796,11 @@ impl ViewBuilder {
             self.ensure_seq_cache_entry(lower);
         }
 
-        // Sequence crossfade (0.1s ramp from latched.prevsequence) in server `cl_time` domain.
+        // Sequence crossfade from latched.prevsequence in server `cl_time` domain.
         let seq_elapsed = (entity_time - e.latched.sequencetime).max(0.0);
         if i32::from(e.latched.prevsequence) != r.sequence
             && e.latched.sequencetime > 0.0
-            && seq_elapsed < 0.1
+            && seq_elapsed < SEQUENCE_FADE
         {
             let prev_seq = i32::from(e.latched.prevsequence);
             let prev_num_frames = lower_model
@@ -4607,7 +4819,7 @@ impl ViewBuilder {
             r.prev_sequence = Some((
                 prev_seq,
                 prev_frame_idx,
-                (1.0 - seq_elapsed / 0.1).clamp(0.0, 1.0),
+                (1.0 - seq_elapsed / SEQUENCE_FADE).clamp(0.0, 1.0),
             ));
             r.prev_seq_blending = Some(e.latched.prevseqblending);
             out_prev_seq_blendings.push((e.number, e.latched.prevseqblending));
@@ -4638,9 +4850,7 @@ impl ViewBuilder {
                     .and_then(|lower| self.vm_seq_cache.get(lower))
                     .and_then(|v| v.get(gait_seq as usize))
                     .map(|m| (m.fps, m.num_frames, m.looping, m.linearmovement.x));
-                let gait_state = self.player_gaits.entry(e.number).or_insert_with(|| {
-                    PlayerGaitState::new(e.origin, e.angles.y, e.latched.gaitframe, gait_seq)
-                });
+                let gait_state = self.player_gaits.entry(e.number).or_default();
                 gait_state.estimate_from_origin = self.gait_estimation;
                 // `entity_state_t` carries no velocity on the wire: `curstate.velocity` is zero.
                 gait_state.entity_velocity = Vec3::ZERO;
@@ -4660,6 +4870,9 @@ impl ViewBuilder {
                 r.controllers = controllers;
                 r.gait = Some((gait_seq, gait_frame));
             } else {
+                if let Some(state) = self.player_gaits.get_mut(&e.number) {
+                    state.enter_gait(0);
+                }
                 // `gaitsequence == 0`: center horizontal aim blend so 9-blend models don't twist left.
                 r.blending[0] = 127;
                 if upper_num_blends == 9 {
@@ -5798,22 +6011,23 @@ mod tests {
     }
 
     #[test]
-    fn gap_117_bullet_stuck_in_a_thick_wall_carries_on_to_the_next_wall() {
-        // `client.dll` only stops a pass whose trace has fraction 0 (all solid). After 19 units
-        // the bullet sits inside the 100-unit slab; the next trace leaves it and meets the
-        // second wall, which gets its decal (penetration 2 allows the second pass).
-        let mut builder = ViewBuilder::new();
-        let bsp = slabs_bsp(&[(128.0, 228.0), (600.0, 608.0)]);
-        builder.set_world_context(Some(Arc::new(WorldCollision::from_bsp(&bsp))), None);
-        let fired = [bullet_event(BulletType::Mm762, 1, [0.0, 0.0], 4096.0, 2, 7)];
-        let _ = builder.collect_bullet_impacts(&fired, &[], 1.0, false);
-        let xs: Vec<f32> = builder.pending_decals.iter().map(|d| d.origin.x).collect();
-        assert_eq!(xs.len(), 2, "{xs:?}");
-        assert!((xs[0] - 128.0).abs() < 0.1, "{xs:?}");
-        assert!(
-            (xs[1] - 600.0).abs() < 0.1,
-            "second wall front face: {xs:?}"
-        );
+    fn gap_117_bullet_stuck_in_a_thick_wall_stops_there() {
+        // After 19 units the bullet sits inside the 100-unit slab. A trace that starts in a solid
+        // has fraction 0 in the engine (`hw.dll` `0x101e2dc0`), and `client.dll` `0x10001f60`
+        // ends a bullet that got nowhere: the second wall is never reached.
+        let decals = |slabs: &[(f32, f32)]| {
+            let mut builder = ViewBuilder::new();
+            let bsp = slabs_bsp(slabs);
+            builder.set_world_context(Some(Arc::new(WorldCollision::from_bsp(&bsp))), None);
+            let fired = [bullet_event(BulletType::Mm762, 1, [0.0, 0.0], 4096.0, 2, 7)];
+            let _ = builder.collect_bullet_impacts(&fired, &[], 1.0, false);
+            let at = builder.pending_decals.iter().map(|d| d.origin.x.round());
+            at.collect::<Vec<_>>()
+        };
+        assert_eq!(decals(&[(128.0, 228.0), (600.0, 608.0)]), [128.0]);
+        // Through a thin one it goes on: in, out and the next wall.
+        let thin = decals(&[(128.0, 136.0), (600.0, 608.0)]);
+        assert_eq!(thin[..3], [128.0, 136.0, 600.0]);
     }
 
     #[test]
@@ -7109,6 +7323,62 @@ mod tests {
         assert!(tmp_draw.is_empty(), "{tmp_draw:?}");
     }
 
+    /// `client.dll` `0x1004bdf0`: the leg frame wraps at the number of frames of the sequence, for
+    /// one that does not loop as well.
+    #[test]
+    fn the_leg_frame_wraps_at_the_number_of_frames() {
+        let run = Some((60.0, 37, true, 150.0));
+        let step = |st: &mut PlayerGaitState, x: f32| {
+            studio_process_gait(st, Vec3::X * x, Vec3::ZERO, 4, 1.0, 0.1, run).3
+        };
+        // 25 units of 150 are 6.1667 of 37 frames. 36.2 is a frame of its own, not 0.2.
+        let mut st = PlayerGaitState::new(Vec3::ZERO, 0.0, 36.2, 4);
+        assert!((step(&mut st, 0.0) - 36.2).abs() < 1e-4);
+        assert!((step(&mut st, 25.0) - 5.366_667).abs() < 1e-3);
+        // Backwards through the first frame: 0.5 - 3.7 + 37.
+        let mut st = PlayerGaitState::new(Vec3::ZERO, 0.0, 0.5, 4);
+        assert!((step(&mut st, -15.0) - 33.8).abs() < 1e-3);
+        // A jump of 61 frames at 30 a second, half a second a step.
+        let jump = Some((30.0, 61, false, 0.0));
+        let mut st = PlayerGaitState::new(Vec3::ZERO, 0.0, 0.0, 6);
+        for want in [15.0, 30.0, 45.0, 60.0, 14.0] {
+            let got = studio_process_gait(&mut st, Vec3::ZERO, Vec3::ZERO, 6, 1.0, 0.5, jump).3;
+            assert!((got - want).abs() < 1e-3, "{got} is not {want}");
+        }
+    }
+
+    /// `client.dll` `0x1004bf00`: only the start of a jump sets the legs back, after their step.
+    #[test]
+    fn only_a_jump_starts_the_legs_anew() {
+        let mut st = PlayerGaitState::new(Vec3::ZERO, 0.0, 10.0, 1);
+        let mut step = |gait: i32| {
+            let meta = Some((30.0, 61, false, 0.0));
+            studio_process_gait(&mut st, Vec3::ZERO, Vec3::ZERO, gait, 1.0, 0.1, meta).3
+        };
+        // Each step is 3 frames; the first frame of a jump is 0.
+        for (gait, want) in [
+            (1, 13.0),
+            (7, 16.0),
+            (6, 0.0),
+            (6, 3.0),
+            (7, 6.0),
+            (2, 9.0),
+            (6, 0.0),
+        ] {
+            let got = step(gait);
+            assert!(
+                (got - want).abs() < 1e-4,
+                "gait {gait}: {got} is not {want}"
+            );
+        }
+        // Without a leg sequence in between, the next jump starts anew as well.
+        st.gait_frame = 20.0;
+        st.enter_gait(0);
+        assert_eq!(st.gait_frame, 20.0);
+        st.enter_gait(6);
+        assert_eq!(st.gait_frame, 0.0);
+    }
+
     #[test]
     fn studio_process_gait_drives_velocity_locked_legs_aim_pitch_and_skips_dead_players() {
         use cs_clientcore::interp::VisibleEntity;
@@ -7328,7 +7598,7 @@ mod tests {
             },
         };
 
-        // Local inputs.now is 2.0s while server cl_time is 500.04s (0.04s into 0.1s crossfade).
+        // Local inputs.now is 2.0s while server cl_time is 500.04s (0.04s into the 0.2s crossfade).
         let mut inp = inputs(2.0);
         inp.cl_time = Some(500.04);
         let mut fx = ClientEffects::default();
@@ -7340,7 +7610,7 @@ mod tests {
             Some(0),
             None,
             EmitResult {
-                entities: vec![remote],
+                entities: vec![remote.clone()],
                 ..Default::default()
             },
             Vec::new(),
@@ -7356,17 +7626,44 @@ mod tests {
             .iter()
             .find(|e| e.index == 4)
             .expect("remote player");
-        let (prev_seq, prev_frame, weight) = ent.prev_sequence.expect("active 0.1s crossfade");
+        let (prev_seq, prev_frame, weight) = ent.prev_sequence.expect("active crossfade");
         assert_eq!(prev_seq, 2);
         assert!(
             (prev_frame - 20.0).abs() < 1e-4,
             "wire prevframe 128/256 * (41-1) must equal 20.0, got {prev_frame}"
         );
         assert!(
-            (weight - 0.6).abs() < 1e-3,
-            "seq_elapsed=0.04 must give crossfade weight 0.6, got {weight}"
+            (weight - 0.8).abs() < 1e-3,
+            "seq_elapsed=0.04 must give crossfade weight 0.8, got {weight}"
         );
         assert_eq!(fv.prev_seq_blendings, vec![(4, [42, 180])]);
+
+        // The old sequence is in the picture until 0.2 s after the change.
+        let mut weight_at = |cl_time: f32| {
+            inp.cl_time = Some(cl_time);
+            let emitted = EmitResult {
+                entities: vec![remote.clone()],
+                ..Default::default()
+            };
+            let (fv, _) = builder.build_parts(
+                &precache,
+                &mut fx,
+                &BTreeMap::new(),
+                None,
+                Some(0),
+                None,
+                emitted,
+                Vec::new(),
+                Vec3::ZERO,
+                &inp,
+            );
+            let mut entities = fv.scene.entities.iter();
+            let player = entities.find(|e| e.index == 4).expect("remote player");
+            player.prev_sequence.map(|p| p.2)
+        };
+        let late = weight_at(500.15).expect("still fading");
+        assert!((late - 0.25).abs() < 1e-3, "{late}");
+        assert_eq!(weight_at(500.21), None);
 
         // Studio frame advances accurately against cl_time (not frozen by inputs.now < animtime).
         let f = studio_frame(
@@ -8853,6 +9150,20 @@ mod tests {
         director: bool,
         view_angles: Vec3,
     ) -> FrameView {
+        observer_frame_pip(builder, fx, now, entities, iuser, director, view_angles, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn observer_frame_pip(
+        builder: &mut ViewBuilder,
+        fx: &mut ClientEffects,
+        now: f64,
+        entities: &[VisibleEntity],
+        iuser: [i32; 3],
+        director: bool,
+        view_angles: Vec3,
+        pip: i32,
+    ) -> FrameView {
         let cd = cs_proto48::delta::GoldSrcClientData {
             health: 100.0,
             weapons: WEAPON_SUIT_BIT,
@@ -8870,6 +9181,7 @@ mod tests {
         );
         let mut inp = inputs(now);
         inp.frametime = 0.01;
+        inp.spec_pip = pip;
         let emitted = cs_clientcore::interp::EmitResult {
             entities: entities.to_vec(),
             ..Default::default()
@@ -8963,17 +9275,223 @@ mod tests {
         );
     }
 
+    /// `client.dll` `0x1006c510`: the camera stands 4 units off the surface that stopped its
+    /// trace. Without one it stands at the end of the trace, 17 units over the player's origin.
+    #[test]
+    fn only_a_wall_pushes_the_chase_camera_off() {
+        let mut builder = slab_builder(300.0, 400.0);
+        let mut eye = |x: f32, yaw: f32, mode: i32| {
+            let at = Vec3::new(x, 50.0, -91.97);
+            let watched = [standing_player(3, at, Vec3::new(0.0, yaw, 0.0))];
+            let steer = Vec3::new(0.0, yaw, 0.0);
+            let fv = observer_frame(&mut builder, &watched, [mode, 3, 0], false, steer);
+            fv.refdef.eye
+        };
+        // Locked and free.
+        for mode in [1, 2] {
+            close(eye(100.0, 0.0, mode), [-12.0, 50.0, -74.97]);
+            // The wall behind the player at x = 300: the trace ends 1/32 of a unit before it.
+            close(eye(250.0, 180.0, mode), [295.968_75, 50.0, -74.97]);
+            // Inside the wall the trace ends where it starts and has no surface.
+            close(eye(350.0, 0.0, mode), [350.0, 50.0, -74.97]);
+        }
+        // The auto director's camera is on the line through that point as well.
+        let at = Vec3::new(100.0, 50.0, -91.97);
+        let watched = [standing_player(3, at, Vec3::ZERO)];
+        let mut builder = slab_builder(300.0, 400.0);
+        let fv = observer_frame(&mut builder, &watched, [1, 3, 0], true, Vec3::ZERO);
+        let (forward, _, _) = crate::render::scene::angle_vectors(fv.refdef.angles);
+        let from = at + Vec3::Z * 17.0;
+        let away = (from - fv.refdef.eye).dot(forward);
+        close(from - forward * away, fv.refdef.eye.to_array());
+    }
+
+    /// The first step of a player's legs is the whole way from the map's origin (`client.dll`
+    /// `0x1004b7c0`), and they stay so while the player stands: the turning rate is still 0.
+    #[test]
+    fn a_standing_player_keeps_the_legs_of_the_first_frame() {
+        for (at, view, legs) in [
+            ((252.0, 2169.0), 0.0, 83.372_94),
+            ((829.0, 2198.0), 45.0, 69.335_48),
+            // atan2 gives 66.63495; more than 120 degrees from the view the legs are turned round.
+            ((950.0, 2199.0), 270.0, 246.634_95),
+        ] {
+            let mut gait = PlayerGaitState::default();
+            for _ in 0..200 {
+                let at = Vec3::new(at.0, at.1, 36.0);
+                let body = Vec3::new(0.0, view, 0.0);
+                let yaw = studio_process_gait(&mut gait, at, body, 1, 1.0, 0.01, None).0;
+                let off = (yaw - legs).rem_euclid(360.0);
+                assert!(off.min(360.0 - off) < 1e-3, "{yaw} is not {legs}");
+            }
+        }
+    }
+
+    /// The legs of a player number are forgotten with the map only (`hw.dll` `0x101a1ae0`).
+    #[test]
+    fn the_legs_are_forgotten_with_the_map_only() {
+        let names = vec![
+            String::new(),
+            "maps/x.bsp".into(),
+            "models/player.mdl".into(),
+        ];
+        let mut builder = ViewBuilder::new();
+        builder.models = ModelRegistry::from_precache(&names);
+        let legs = |builder: &mut ViewBuilder, y: f32| {
+            let mut p = standing_player(3, Vec3::new(252.0, y, 0.0), Vec3::ZERO);
+            p.modelindex = 2;
+            p.state.gaitsequence = 1;
+            let drawn = builder.render_entity(&p, 0.01, 1.0, &mut Vec::new());
+            drawn.expect("a player").angles.y
+        };
+        assert!((legs(&mut builder, 2169.0) - 83.372_94).abs() < 1e-3);
+        // Frames without the player, a new player in the slot and a respawn leave it: the next
+        // step is the way from the last place, 100 units along -y.
+        let mut fx = ClientEffects::default();
+        let empty_frame = |builder: &mut ViewBuilder, fx: &mut ClientEffects| {
+            observer_frame_at(builder, fx, 1.0, &[], [3, 0, 0], false, Vec3::ZERO);
+            builder.models = ModelRegistry::from_precache(&names);
+        };
+        empty_frame(&mut builder, &mut fx);
+        assert!((legs(&mut builder, 2069.0) + 90.0).abs() < 1e-3);
+        builder.reset_map();
+        builder.models = ModelRegistry::from_precache(&names);
+        assert!((legs(&mut builder, 2169.0) - 83.372_94).abs() < 1e-3);
+        // A server that starts the same map again: no other map is loaded.
+        fx.clear_effects();
+        empty_frame(&mut builder, &mut fx);
+        assert!((legs(&mut builder, 2198.0) - 83.459_6).abs() < 1e-3);
+        empty_frame(&mut builder, &mut fx);
+        assert!((legs(&mut builder, 2098.0) + 90.0).abs() < 1e-3);
+    }
+
     /// `client.dll` `0x1006bdb0`: the roaming camera and the map views stand on the origin, without
     /// the view height and the 1/32 unit of the normal view.
     #[test]
     fn free_look_stands_exactly_on_the_origin() {
-        for mode in [3, 5] {
-            let angles = Vec3::new(12.0, 34.0, 0.0);
+        let angles = Vec3::new(12.0, 34.0, 0.0);
+        let mut builder = ViewBuilder::new();
+        let fv = observer_frame(&mut builder, &[], [3, 0, 0], false, angles);
+        assert_eq!(fv.refdef.eye, Vec3::new(10.0, 20.0, 30.0));
+        assert_eq!(fv.refdef.angles, angles);
+        assert_eq!(fv.map, MapFrame::default());
+    }
+
+    fn close(a: Vec3, b: [f32; 3]) {
+        assert!((a - Vec3::from(b)).length() < 2e-3, "{a} is not {b:?}");
+    }
+
+    /// `client.dll` `0x1006d270` and `0x1006d120`, evaluated for the overview file of de_dust2.
+    #[test]
+    fn the_overview_modes_look_from_the_map_cameras() {
+        let spec = cs_assets::vgui_scripts::OverviewSpec::parse(
+            "global { ZOOM 1.50 ORIGIN -223 1097 -192 ROTATED 0 } layer { HEIGHT -192 }",
+        );
+        let mut builder = ViewBuilder::new();
+        builder.map_camera = MapCamera::new(&spec);
+        let own = Vec3::new(30.0, 90.0, 0.0);
+        let watched = [standing_player(
+            3,
+            Vec3::new(100.0, 200.0, 90.0),
+            Vec3::ZERO,
+        )];
+        let fv = observer_frame(&mut builder, &watched, [5, 3, 0], false, own);
+        close(fv.refdef.eye, [-223.0, -92.901_13, 2_402.667_5]);
+        close(fv.refdef.angles, [64.166_67, 90.0, 0.0]);
+        // The spectator itself stays where the server has it.
+        assert_eq!(fv.eye, Vec3::new(10.0, 20.0, 30.0));
+
+        let fv = observer_frame(&mut builder, &watched, [6, 3, 0], false, Vec3::ZERO);
+        close(fv.refdef.eye, [-861.418_45, 200.0, 1_236.652_6]);
+        close(fv.refdef.angles, [51.25, 0.0, 0.0]);
+        // The director looks down at 45 degrees along its own chase camera.
+        let fv = observer_frame(&mut builder, &watched, [6, 3, 0], true, Vec3::ZERO);
+        assert_eq!((fv.refdef.angles.x, fv.refdef.angles.z), (45.0, 0.0));
+        let focus = Vec3::new(100.0, 200.0, 45.0);
+        assert!(((fv.refdef.eye - focus).length() - 1536.0).abs() < 2e-3);
+        // Nobody watched, or alive: no map.
+        let fv = observer_frame(&mut builder, &watched, [0, 0, 0], false, own);
+        assert_eq!(fv.map, MapFrame::default());
+    }
+
+    /// `client.dll` `0x1006bdb0` second pass and `0x10055750`: the map in the inset of the 3D
+    /// modes, and the cone of the camera that the map does not show.
+    #[test]
+    fn the_inset_map_and_the_camera_cone_follow_the_mode() {
+        let own = Vec3::new(0.0, 30.0, 0.0);
+        let at = Vec3::new(100.0, 200.0, 90.0);
+        let watched = [standing_player(3, at, Vec3::new(0.0, 70.0, 0.0))];
+        let frame = |mode: i32, pip: i32| {
             let mut builder = ViewBuilder::new();
-            let fv = observer_frame(&mut builder, &[], [mode, 0, 0], false, angles);
-            assert_eq!(fv.refdef.eye, Vec3::new(10.0, 20.0, 30.0), "mode {mode}");
-            assert_eq!(fv.refdef.angles, angles, "mode {mode}");
-        }
+            let mut fx = ClientEffects::default();
+            observer_frame_pip(
+                &mut builder,
+                &mut fx,
+                1.0,
+                &watched,
+                [mode, 3, 0],
+                false,
+                own,
+                pip,
+            )
+        };
+        // Roaming: the chase map stands around the spectator, the cone is the own view.
+        let fv = frame(3, 4);
+        assert_eq!(fv.map.main, None);
+        let inset = fv.map.inset.unwrap();
+        close(
+            inset.eye,
+            MapView::chase(Vec3::new(10.0, 20.0, 30.0), own, false)
+                .eye
+                .into(),
+        );
+        assert_eq!(fv.map.cone, Some((Vec3::new(10.0, 20.0, 30.0), 30.0)));
+        // Behind a player: the map stands around that player, the cone at the chase camera.
+        let fv = frame(2, 4);
+        assert_eq!(fv.map.inset, Some(MapView::chase(at, own, false)));
+        assert_eq!(fv.map.cone, Some((fv.refdef.eye, fv.refdef.angles.y)));
+        // In its eyes, with the free map.
+        let fv = frame(4, 3);
+        assert_eq!(fv.map.inset, Some(MapCamera::default().view(own)));
+        let (cone, yaw) = fv.map.cone.unwrap();
+        close(cone, [100.031_25, 200.031_25, 107.031_25]);
+        assert_eq!(yaw, 70.0);
+        // The map is the picture and the scene is in the inset.
+        let fv = frame(5, 2);
+        assert!(fv.map.main.is_some() && fv.map.inset.is_none());
+        assert!(fv.inset_pose.is_some());
+        assert_eq!(fv.map.cone.map(|c| c.1), Some(70.0));
+        // Without the inset there is no cone.
+        let fv = frame(5, 0);
+        assert!(fv.map.main.is_some() && fv.map.cone.is_none());
+        assert_eq!(fv.map.icons.len(), 1);
+    }
+
+    /// `client.dll` `0x10054770`, `0x10054b00`.
+    #[test]
+    fn the_dead_stay_on_the_map_for_four_seconds() {
+        let own = Vec3::ZERO;
+        let place = Vec3::new(100.0, 200.0, 90.0);
+        let mut body = standing_player(3, place, Vec3::ZERO);
+        let mut builder = ViewBuilder::new();
+        let mut fx = ClientEffects::default();
+        let mut icons = |fx: &mut ClientEffects, now: f64, entities: &[VisibleEntity]| {
+            let fv = observer_frame_at(&mut builder, fx, now, entities, [5, 0, 0], false, own);
+            fv.map
+                .icons
+                .iter()
+                .map(|i| (i.sprite, i.origin, i.player))
+                .collect::<Vec<_>>()
+        };
+        let alive = (MapSprite::Player, place, Some(3));
+        assert_eq!(icons(&mut fx, 1.0, &[body.clone()]), [alive]);
+        fx.hud.died.insert(3, 2.0);
+        body.state.solid = 0;
+        let dead = (MapSprite::Dead, place, Some(3));
+        assert_eq!(icons(&mut fx, 2.0, &[body.clone()]), [dead]);
+        // Not in the picture any more, but still where it was seen.
+        assert_eq!(icons(&mut fx, 5.9, &[]), [dead]);
+        assert_eq!(icons(&mut fx, 6.1, &[body]), []);
     }
 
     /// `client.dll` `0x1006bdb0` puts the client's own view angles back after every picture: when
@@ -9633,7 +10151,30 @@ mod gap_141_conveyor_tests {
         );
         off.entity_velocity = Vec3::new(200.0, 0.0, 50.0);
         studio_estimate_gait(&mut off, Vec3::new(20.0, 0.0, 0.0), 0.0, 0.05);
-        assert!((off.gait_movement - 10.0).abs() < 1e-4);
+        // |(200, 0, 50)| * 0.05: the height counts.
+        assert!((off.gait_movement - 10.307_764).abs() < 1e-4);
+    }
+
+    /// `client.dll` `0x1004b7c0`: the length of the movement has the height in it, for the speed
+    /// limit of 5 units a second too. The heading has not.
+    #[test]
+    fn the_leg_movement_has_the_height_in_it() {
+        let step = |sequence: i32, by: Vec3| {
+            let mut gait = PlayerGaitState::new(Vec3::ZERO, 30.0, 0.0, 1);
+            gait.sequence = sequence;
+            studio_estimate_gait(&mut gait, by, 30.0, 0.01);
+            (gait.gait_movement, gait.gait_yaw)
+        };
+        // Up a stair: |(3, 4, 12)| = 13, atan2(4, 3) = 53.1301.
+        let (movement, yaw) = step(4, Vec3::new(3.0, 4.0, 12.0));
+        assert!((movement - 13.0).abs() < 1e-5 && (yaw - 53.130_1).abs() < 1e-4);
+        // 1 unit a second forward is a stop, but not with 6 upward.
+        assert_eq!(step(4, Vec3::new(0.01, 0.0, 0.0)), (0.0, 30.0));
+        let (movement, yaw) = step(4, Vec3::new(0.01, 0.0, 0.06));
+        assert!((movement - 0.060_828).abs() < 1e-5 && yaw == 0.0);
+        // Straight up is no step, except for a dying player.
+        assert_eq!(step(4, Vec3::new(0.0, 0.0, 2.0)), (0.0, 30.0));
+        assert_eq!(step(101, Vec3::new(0.0, 0.0, 2.0)), (2.0, 30.0));
     }
 
     /// A standing player turns the legs after the body. The numbers are those of the formula of

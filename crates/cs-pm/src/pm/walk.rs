@@ -11,6 +11,7 @@
 use glam::Vec3;
 
 use super::consts::{MAX_CLIP_PLANES, MOVETYPE_WALK, STOP_EPSILON};
+use super::jump::stamina_ratio;
 use super::math::{cross, dot, is_nan, length, vector_normalize, vector_scale};
 use super::types::{PmCtx, PmTrace};
 
@@ -51,6 +52,17 @@ pub(crate) fn pm_check_velocity(c: &mut PmCtx<'_>) {
             c.pm.velocity[i] = -maxvelocity;
         }
     }
+}
+
+/// `normal[2] > 0.7`. The original compares with the `double` 0.7, which is a little more than the
+/// `float`: a normal of exactly 0.7 is no floor.
+pub(crate) fn is_floor(normal: Vec3) -> bool {
+    f64::from(normal[2]) > 0.7
+}
+
+/// `normal[2] < 0.7`, see [`is_floor`].
+pub(crate) fn is_steep(normal: Vec3) -> bool {
+    f64::from(normal[2]) < 0.7
 }
 
 /// `PM_ClipVelocity` (562-604): slides `v` off the plane `normal`. Returns the new vector and the
@@ -105,7 +117,9 @@ pub(crate) fn pm_add_correct_gravity(c: &mut PmCtx<'_>) {
 
     // Add gravity so they'll be in the correct position during movement
     // yes, this 0.5 looks wrong, but it's not.
-    c.pm.velocity[2] -= ent_gravity * c.pm.movevars.gravity * 0.5f32 * c.pm.frametime;
+    // `0.5` is a `double`: all but the first product is (client.dll `0x10061110`).
+    let step = f64::from(ent_gravity * c.pm.movevars.gravity) * 0.5 * f64::from(c.pm.frametime);
+    c.pm.velocity[2] = (f64::from(c.pm.velocity[2]) - step) as f32;
     c.pm.velocity[2] += c.pm.basevelocity[2] * c.pm.frametime;
 
     c.pm.basevelocity[2] = 0.0;
@@ -127,7 +141,7 @@ pub(crate) fn pm_fixup_gravity_velocity(c: &mut PmCtx<'_>) {
     };
 
     // Get the correct velocity for the end of the dt
-    let step = c.pm.movevars.gravity * c.pm.frametime * ent_gravity;
+    let step = ent_gravity * c.pm.movevars.gravity * c.pm.frametime;
     c.pm.velocity[2] = (f64::from(c.pm.velocity[2]) - f64::from(step) * 0.5) as f32;
     pm_check_velocity(c);
 }
@@ -198,7 +212,7 @@ pub(crate) fn pm_fly_move(c: &mut PmCtx<'_>) -> i32 {
         pm_add_to_touched(c, trace, velocity);
 
         // If the plane we hit has a high z component in the normal, then it's probably a floor
-        if trace.plane_normal[2] > 0.7 {
+        if is_floor(trace.plane_normal) {
             // floor
             blocked |= 0x01;
         }
@@ -231,14 +245,13 @@ pub(crate) fn pm_fly_move(c: &mut PmCtx<'_>) -> i32 {
             && (c.pm.onground == -1 || c.pm.friction != 1.0)
         {
             for i in 0..numplanes {
-                if planes[i][2] > 0.7 {
+                if is_floor(planes[i]) {
                     // floor or slope
                     new_velocity = pm_clip_velocity(original_velocity, planes[i], 1.0).0;
                     original_velocity = new_velocity;
                 } else {
-                    // `1.0 + bounce * (1.0 - friction)` is a double expression, cast to the float parameter.
-                    let overbounce =
-                        1.0 + f64::from(c.pm.movevars.bounce) * (1.0 - f64::from(c.pm.friction));
+                    // `(1 - friction) * bounce` in `float`, plus a `double` 1 (client.dll `0x1005ef80`).
+                    let overbounce = f64::from((1.0 - c.pm.friction) * c.pm.movevars.bounce) + 1.0;
                     new_velocity =
                         pm_clip_velocity(original_velocity, planes[i], overbounce as f32).0;
                 }
@@ -336,8 +349,7 @@ pub(crate) fn pm_accelerate(c: &mut PmCtx<'_>, wishdir: Vec3, wishspeed: f32, ac
 pub(crate) fn pm_walk_move(c: &mut PmCtx<'_>) {
     // jump penalty
     if c.pm.fuser2 > 0.0 {
-        // `(100 - fuser2 * 0.001 * 19) * 0.01` is a double expression stored into a real_t.
-        let fl_ratio = ((100.0 - f64::from(c.pm.fuser2) * 0.001 * 19.0) * 0.01) as f32;
+        let fl_ratio = stamina_ratio(c.pm.fuser2);
 
         c.pm.velocity[0] *= fl_ratio;
         c.pm.velocity[1] *= fl_ratio;
@@ -462,7 +474,7 @@ pub(crate) fn pm_walk_move(c: &mut PmCtx<'_>) {
     let trace = c.trace(c.pm.origin, dest);
 
     // If we are not on the ground any more then use the original movement attempt
-    let mut use_down = trace.plane_normal[2] < 0.7;
+    let mut use_down = is_steep(trace.plane_normal);
     if !use_down {
         // If the trace ended up in empty space, copy the end over to the origin.
         if !trace.startsolid && !trace.allsolid {
@@ -542,7 +554,7 @@ pub(crate) fn pm_friction(c: &mut PmCtx<'_>) {
         };
 
         // Add the amount to t'he drop amount.
-        drop += friction * (control * c.pm.frametime);
+        drop += friction * control * c.pm.frametime;
     }
 
     // scale the velocity

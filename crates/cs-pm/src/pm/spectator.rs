@@ -95,7 +95,7 @@ pub fn spectator_roam(
         } else {
             speed
         };
-        drop += friction * (control * p.frametime);
+        drop += control * friction * p.frametime;
 
         // scale the velocity
         let mut newspeed = speed - drop;

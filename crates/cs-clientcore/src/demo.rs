@@ -446,6 +446,8 @@ pub struct TimeDemoReport {
 
 #[derive(Debug, Clone)]
 struct TimelineFrame {
+    /// Where the section of the frame starts.
+    section_start: f64,
     time: f64,
     frame: DemoFrame,
 }
@@ -466,9 +468,85 @@ struct DemoSnapshotState {
     view_entity: Option<u16>,
     latest_cmd: Option<DemoUserCmd>,
     demo_client_data: Option<DemoClientData>,
+    /// The zoom of the recording client (`Demo_ReadBuffer` kind 1).
+    zoom: Option<f32>,
+    /// The cameras of the last network messages, newest first.
+    cameras: VecDeque<RecordedCamera>,
+    /// Where the gun was drawn last: it stays there while two cameras are not yet known.
+    gun_origin: Vec3,
+    /// The gun the last interpolated camera chose, until the next message names one.
+    gun_model: Option<i32>,
+    /// Network messages read in the running section.
+    section_messages: u32,
+    /// The client's clock. It never goes back in playback, unlike the time of the demo.
+    clock: f64,
+    /// The clock at which the time of the demo was 0.
+    clock_start: f64,
     cursor: usize,
     playback_time: f64,
     finished: bool,
+}
+
+/// How many cameras `CL_ReadDemoMessage` keeps.
+const RECORDED_CAMERAS: usize = 31;
+
+/// The view a client had drawn when it recorded a network message (`demo_info_t`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct RecordedCamera {
+    /// The time of the demo at which the message was read.
+    time: f32,
+    pub eye: Vec3,
+    pub angles: Vec3,
+    pub gun_origin: Vec3,
+    pub gun_model: i32,
+}
+
+impl RecordedCamera {
+    /// The camera of demo time `now` (hw.dll `0x10198e90`): 0.02 s late, between the two
+    /// recorded ones around it. The flag tells whether there were two; without them the camera is
+    /// the newest one and the gun is not moved.
+    fn at(cameras: &VecDeque<Self>, now: f32) -> Option<(Self, bool)> {
+        let newest = *cameras.front()?;
+        let target = now - 0.02;
+        let mut newer = newest;
+        let mut older = Self::default();
+        for k in 1..RECORDED_CAMERAS {
+            older = cameras.get(k).copied().unwrap_or_default();
+            if older.time == 0.0 || target > older.time {
+                break;
+            }
+            newer = older;
+        }
+        if older.time == 0.0 || older.time == newer.time {
+            return Some((newest, false));
+        }
+        let part = ((target - older.time) / (newer.time - older.time)).clamp(0.0, 1.0);
+        let between = |a: Vec3, b: Vec3| a + (b - a) * part;
+        let turn = |a: f32, b: f32| {
+            let by = match b - a {
+                d if d > 180.0 => d - 360.0,
+                d if d < -180.0 => d + 360.0,
+                d => d,
+            };
+            match by * part + a {
+                d if d > 180.0 => d - 360.0,
+                d if d < -180.0 => d + 360.0,
+                d => d,
+            }
+        };
+        let camera = Self {
+            time: now,
+            eye: between(older.eye, newer.eye),
+            angles: Vec3::new(
+                turn(older.angles.x, newer.angles.x),
+                turn(older.angles.y, newer.angles.y),
+                turn(older.angles.z, newer.angles.z),
+            ),
+            gun_origin: between(older.gun_origin, newer.gun_origin),
+            gun_model: newer.gun_model,
+        };
+        Some((camera, true))
+    }
 }
 
 impl Default for DemoSnapshotState {
@@ -488,6 +566,13 @@ impl Default for DemoSnapshotState {
             view_entity: None,
             latest_cmd: None,
             demo_client_data: None,
+            zoom: None,
+            cameras: VecDeque::new(),
+            gun_origin: Vec3::ZERO,
+            gun_model: None,
+            section_messages: 0,
+            clock: 0.0,
+            clock_start: 0.0,
             cursor: 0,
             playback_time: 0.0,
             finished: false,
@@ -506,6 +591,8 @@ pub struct DemoPlayer {
     speed: f32,
     total_duration: f64,
     console_lines: VecDeque<String>,
+    /// Recorded console commands the client has yet to run.
+    commands: Vec<String>,
     pending_view_angles: Vec<ViewAngleUpdate>,
     timedemo_mode: bool,
     timedemo_frames: u64,
@@ -564,38 +651,34 @@ fn make_fx_env<'a>(
 impl DemoPlayer {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ProtoError> {
         let demo = parse_demo(bytes)?;
+        // `CL_ReadDemoMessage` waits for the time a frame has in its section, and starts the clock
+        // again for each section: here a section goes on where the one before it ended.
         let mut signon_frames = Vec::new();
-        let mut raw_timeline = Vec::new();
+        let mut timeline = Vec::new();
+        let mut section_start = 0.0f64;
+        let only_signon = demo.directory.iter().all(|e| e.entry_type == 0);
         for entry in &demo.directory {
-            if entry.entry_type == 0 {
+            if entry.entry_type == 0 && !only_signon {
                 signon_frames.extend(entry.frames.iter().cloned());
-            } else {
-                raw_timeline.extend(entry.frames.iter().cloned());
+                continue;
             }
+            let mut end = section_start;
+            for frame in &entry.frames {
+                let time = if frame.time.is_finite() && frame.data != DemoFrameData::NextSection {
+                    section_start + f64::from(frame.time.max(0.0))
+                } else {
+                    end
+                };
+                end = end.max(time);
+                timeline.push(TimelineFrame {
+                    time,
+                    section_start,
+                    frame: frame.clone(),
+                });
+            }
+            section_start = end;
         }
-        if raw_timeline.is_empty() && !signon_frames.is_empty() {
-            raw_timeline = std::mem::take(&mut signon_frames);
-        }
-
-        let base_t = raw_timeline
-            .iter()
-            .filter(|f| !matches!(f.data, DemoFrameData::NextSection))
-            .map(|f| f64::from(f.time))
-            .filter(|t| t.is_finite())
-            .min_by(|a, b| a.total_cmp(b))
-            .unwrap_or(0.0);
-
-        let mut timeline = Vec::with_capacity(raw_timeline.len());
-        let mut max_t = 0.0f64;
-        for f in raw_timeline {
-            let t = if f.time.is_finite() {
-                (f64::from(f.time) - base_t).max(0.0)
-            } else {
-                max_t
-            };
-            max_t = max_t.max(t);
-            timeline.push(TimelineFrame { time: t, frame: f });
-        }
+        let max_t = section_start;
 
         let mut player = Self {
             demo,
@@ -607,6 +690,7 @@ impl DemoPlayer {
             speed: 1.0,
             total_duration: max_t,
             console_lines: VecDeque::new(),
+            commands: Vec::new(),
             pending_view_angles: Vec::new(),
             timedemo_mode: false,
             timedemo_frames: 0,
@@ -918,24 +1002,56 @@ impl DemoPlayer {
             return events;
         }
         let scaled = dt * f64::from(self.speed);
-        let target = (self.state.playback_time + scaled).min(self.total_duration + 0.001);
+        self.state.clock += scaled;
+        self.state.playback_time = self.state.clock - self.state.clock_start;
         self.state.frames.advance(scaled);
-        while self.state.cursor < self.timeline.len() {
-            let frame_time = self.timeline[self.state.cursor].time;
-            if frame_time > target {
+        while let Some(entry) = self.timeline.get(self.state.cursor) {
+            // A frame of the very time that is reached waits for the next picture. The end of a
+            // section never waits.
+            if entry.time >= self.state.playback_time
+                && entry.frame.data != DemoFrameData::NextSection
+            {
                 break;
             }
-            let frame = self.timeline[self.state.cursor].frame.clone();
-            self.state.playback_time = frame_time;
-            self.apply_demo_frame(&frame, frame_time, true);
+            let TimelineFrame {
+                section_start,
+                frame,
+                ..
+            } = entry.clone();
+            self.apply_demo_frame(&frame, self.state.clock, true);
             self.state.cursor += 1;
+            self.restart_clock(&frame.data, section_start);
             self.maybe_store_keyframe();
         }
-        self.state.playback_time = target;
         if self.state.cursor >= self.timeline.len() {
             self.state.finished = true;
         }
-        self.update_effects(target)
+        self.update_effects(self.state.clock)
+    }
+
+    /// Starts the time of the demo again where `CL_ReadDemoMessage` does: at the start frame, at a
+    /// new section, and at the second network message of a section.
+    fn restart_clock(&mut self, read: &DemoFrameData, section_start: f64) {
+        let at = match read {
+            DemoFrameData::DemoStart => section_start,
+            DemoFrameData::NextSection => {
+                let Some(next) = self.timeline.get(self.state.cursor) else {
+                    return;
+                };
+                self.state.section_messages = 0;
+                next.section_start
+            }
+            DemoFrameData::NetMsg(_) => {
+                self.state.section_messages = self.state.section_messages.saturating_add(1);
+                if self.state.section_messages != 2 {
+                    return;
+                }
+                section_start
+            }
+            _ => return,
+        };
+        self.state.clock_start = self.state.clock - at;
+        self.state.playback_time = at;
     }
 
     /// Advances playback by exactly one demo frame.
@@ -947,14 +1063,16 @@ impl DemoPlayer {
         let entry = self.timeline[self.state.cursor].clone();
         let dt = (entry.time - self.state.playback_time).max(0.0);
         self.state.frames.advance(dt.max(1.0 / 100.0));
+        self.state.clock += dt;
         self.state.playback_time = entry.time;
-        self.apply_demo_frame(&entry.frame, entry.time, true);
+        self.state.clock_start = self.state.clock - entry.time;
+        self.apply_demo_frame(&entry.frame, self.state.clock, true);
         self.state.cursor += 1;
         if self.state.cursor >= self.timeline.len() {
             self.state.finished = true;
         }
         self.maybe_store_keyframe();
-        self.update_effects(entry.time)
+        self.update_effects(self.state.clock)
     }
 
     /// Seeks forward or backward to `target_secs` using the nearest preceding keyframe.
@@ -971,6 +1089,7 @@ impl DemoPlayer {
             .cloned()
             .unwrap_or_else(|| self.keyframes[0].clone());
         self.state = kf;
+        self.state.clock_start = 0.0;
         while self.state.cursor < self.timeline.len() {
             let ft = self.timeline[self.state.cursor].time;
             if ft > clamped {
@@ -978,11 +1097,16 @@ impl DemoPlayer {
             }
             let frame = self.timeline[self.state.cursor].frame.clone();
             self.state.playback_time = ft;
+            self.state.clock = ft;
             self.apply_demo_frame(&frame, ft, false);
+            if matches!(frame.data, DemoFrameData::NetMsg(_)) {
+                self.state.section_messages = self.state.section_messages.saturating_add(1);
+            }
             self.state.cursor += 1;
             self.maybe_store_keyframe();
         }
         self.state.playback_time = clamped;
+        self.state.clock = clamped;
         self.state.finished = self.state.cursor >= self.timeline.len();
     }
 
@@ -1018,7 +1142,18 @@ impl DemoPlayer {
     fn apply_demo_frame(&mut self, frame: &DemoFrame, now: f64, record_lines: bool) {
         match &frame.data {
             DemoFrameData::NetMsg(nm) => {
-                self.state.view_angles = Some(nm.info.ref_params.viewangles);
+                if self.state.demo_client_data.is_none() {
+                    self.state.view_angles = Some(nm.info.ref_params.viewangles);
+                }
+                self.state.cameras.push_front(RecordedCamera {
+                    time: self.state.playback_time as f32,
+                    eye: nm.info.ref_params.vieworg,
+                    angles: nm.info.ref_params.viewangles,
+                    gun_origin: nm.info.view,
+                    gun_model: nm.info.viewmodel,
+                });
+                self.state.cameras.truncate(RECORDED_CAMERAS);
+                self.state.gun_model = None;
                 self.state.latest_cmd = Some(nm.info.cmd.clone());
                 self.state.ctx.last_incoming_seq = nm.incoming_sequence as u8;
                 let (msgs, _err) = parse_svc_stream_partial(&nm.msg, &mut self.state.ctx);
@@ -1029,7 +1164,7 @@ impl DemoPlayer {
             }
             DemoFrameData::ConsoleCommand(cmd) => {
                 if record_lines {
-                    self.push_console_line(format!("] {cmd}"));
+                    self.commands.push(cmd.clone());
                 }
             }
             DemoFrameData::ClientData(cd) => {
@@ -1066,7 +1201,10 @@ impl DemoPlayer {
                         .sounds
                         .push(SoundCommand::Start(SoundStart::by_name(
                             &name,
-                            0,
+                            self.state
+                                .server_info
+                                .as_ref()
+                                .map_or(0, |i| u16::from(i.player_slot) + 1),
                             (*channel).clamp(0, 255) as u8,
                             origin,
                             volume.clamp(0.0, 1.0),
@@ -1114,10 +1252,16 @@ impl DemoPlayer {
                     );
                 }
             }
-            DemoFrameData::DemoStart | DemoFrameData::DemoBuffer(_) => {}
-            DemoFrameData::NextSection => {
-                self.state.finished = true;
+            DemoFrameData::DemoBuffer(data) => {
+                // `Demo_ReadBuffer` (client.dll `0x10048830`): kind 1 is the zoom.
+                if let Some((kind, rest)) = data.split_first_chunk::<4>()
+                    && i32::from_le_bytes(*kind) == 1
+                    && let Some(zoom) = rest.first_chunk::<4>()
+                {
+                    self.state.zoom = Some(f32::from_le_bytes(*zoom)).filter(|z| z.is_finite());
+                }
             }
+            DemoFrameData::DemoStart | DemoFrameData::NextSection => {}
         }
     }
 
@@ -1303,6 +1447,54 @@ impl DemoPlayer {
         self.state.demo_client_data
     }
 
+    /// The view to draw: what the recording client had drawn, not one worked out again. `None` for
+    /// a demo without cameras (a server's replay) and for one shown as a spectator.
+    pub fn camera(&mut self) -> Option<RecordedCamera> {
+        if self.hltv.is_some()
+            || self
+                .state
+                .cameras
+                .iter()
+                .all(|c| c.eye == Vec3::ZERO && c.angles == Vec3::ZERO)
+        {
+            return None;
+        }
+        // `R_RenderView` takes the model before it reads the camera: a gun the camera names is
+        // drawn from the next picture on, unless a message comes first.
+        let shown = self
+            .state
+            .gun_model
+            .or_else(|| self.state.client_data.as_ref().map(|c| c.viewmodel));
+        if self.timedemo_mode {
+            return self.state.cameras.front().copied();
+        }
+        let now = self.state.playback_time as f32;
+        let (mut camera, between) = RecordedCamera::at(&self.state.cameras, now)?;
+        if between {
+            self.state.gun_origin = camera.gun_origin;
+            self.state.gun_model = Some(camera.gun_model);
+        } else {
+            camera.gun_origin = self.state.gun_origin;
+        }
+        camera.gun_model = shown.unwrap_or(camera.gun_model);
+        Some(camera)
+    }
+
+    /// The zoom the recording client had, 0 without one.
+    pub fn recorded_zoom(&self) -> Option<f32> {
+        self.state.zoom
+    }
+
+    /// The client's clock of the effects and the HUD, which goes on while the demo starts again.
+    pub fn clock(&self) -> f64 {
+        self.state.clock
+    }
+
+    /// The recorded console commands reached since the last call.
+    pub fn take_commands(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.commands)
+    }
+
     pub fn take_console_lines(&mut self) -> Vec<String> {
         self.console_lines.drain(..).collect()
     }
@@ -1335,6 +1527,204 @@ mod tests {
     use cs_proto48::messages::{
         write_svc_print, write_svc_serverinfo, write_svc_setangle, write_svc_time,
     };
+
+    fn frame(time: f32, data: DemoFrameData) -> DemoFrame {
+        let frame_type_raw = match &data {
+            DemoFrameData::NetMsg(_) => 1,
+            DemoFrameData::DemoStart => 2,
+            DemoFrameData::ConsoleCommand(_) => 3,
+            DemoFrameData::ClientData(_) => 4,
+            DemoFrameData::NextSection => 5,
+            DemoFrameData::Event(_) => 6,
+            DemoFrameData::WeaponAnim { .. } => 7,
+            DemoFrameData::Sound { .. } => 8,
+            DemoFrameData::DemoBuffer(_) => 9,
+        };
+        DemoFrame {
+            frame_type_raw,
+            time,
+            frame: 0,
+            data,
+        }
+    }
+
+    /// A network message without content, recorded with the camera at `x` looking along `yaw`.
+    fn message(time: f32, x: f32, yaw: f32, viewmodel: i32) -> DemoFrame {
+        let mut info = DemoNetMsgInfo {
+            view: Vec3::new(x, 1.0, 0.0),
+            viewmodel,
+            ..Default::default()
+        };
+        info.ref_params.vieworg = Vec3::new(x, 0.0, 0.0);
+        info.ref_params.viewangles = Vec3::new(0.0, yaw, 0.0);
+        frame(
+            time,
+            DemoFrameData::NetMsg(Box::new(DemoNetMsgFrame {
+                info,
+                incoming_sequence: 1,
+                incoming_acknowledged: 0,
+                incoming_reliable_acknowledged: 0,
+                incoming_reliable_sequence: 0,
+                outgoing_sequence: 0,
+                reliable_sequence: 0,
+                last_reliable_sequence: 0,
+                msg: Vec::new(),
+            })),
+        )
+    }
+
+    fn command(time: f32, text: &str) -> DemoFrame {
+        frame(time, DemoFrameData::ConsoleCommand(text.into()))
+    }
+
+    fn player_of(sections: Vec<Vec<DemoFrame>>) -> DemoPlayer {
+        let mut demo = parse_demo(
+            &DemoRecorder::new("de_dust2", "cstrike", 1, 48)
+                .finish()
+                .unwrap(),
+        )
+        .unwrap();
+        let entry = demo.directory[0].clone();
+        demo.directory = sections
+            .into_iter()
+            .enumerate()
+            .map(|(i, frames)| cs_proto48::demo::DemoDirectoryEntry {
+                entry_type: i32::from(i > 0),
+                frames,
+                ..entry.clone()
+            })
+            .collect();
+        DemoPlayer::from_bytes(&cs_proto48::demo::write_demo(&demo).unwrap()).unwrap()
+    }
+
+    fn next_section(time: f32) -> DemoFrame {
+        frame(time, DemoFrameData::NextSection)
+    }
+
+    /// hw.dll `0x10199cc0`: a frame is read once its time is past, not when it is reached, and the
+    /// recorded commands are left for the console.
+    #[test]
+    fn a_demo_frame_waits_until_its_time_is_past() {
+        let mut p = player_of(vec![
+            vec![next_section(9.0)],
+            vec![
+                frame(0.0, DemoFrameData::DemoStart),
+                command(0.25, "+attack"),
+                command(0.5, "-attack"),
+                next_section(0.5),
+            ],
+        ]);
+        p.advance(0.25);
+        assert_eq!(p.take_commands(), Vec::<String>::new(), "clock restarted");
+        p.advance(0.25);
+        assert_eq!(p.take_commands(), Vec::<String>::new(), "at its very time");
+        p.advance(0.125);
+        assert_eq!(p.take_commands(), ["+attack"]);
+        assert!(!p.is_finished());
+        p.advance(0.25);
+        assert_eq!(p.take_commands(), ["-attack"]);
+        assert!(p.is_finished());
+    }
+
+    /// The second network message of a section starts the time of the demo again, the clock of the
+    /// client goes on; the next section starts at 0 too.
+    #[test]
+    fn the_demo_clock_starts_again_at_the_second_message_and_at_a_new_section() {
+        let mut p = player_of(vec![
+            vec![next_section(9.0)],
+            vec![
+                message(0.0, 1.0, 0.0, 0),
+                message(0.25, 2.0, 0.0, 0),
+                command(0.5, "first"),
+                next_section(0.5),
+            ],
+            vec![command(0.25, "second"), next_section(0.25)],
+        ]);
+        p.advance(0.375);
+        assert_eq!(p.current_time(), 0.0);
+        assert_eq!(p.clock(), 0.375);
+        p.advance(0.5);
+        assert!(p.take_commands().is_empty());
+        p.advance(0.125);
+        assert_eq!(p.take_commands(), ["first"]);
+        assert_eq!(p.current_time(), 0.5, "the next section goes on from here");
+        assert!(!p.is_finished());
+        p.advance(0.25);
+        assert!(p.take_commands().is_empty());
+        p.advance(0.125);
+        assert_eq!(p.take_commands(), ["second"]);
+        assert!(p.is_finished());
+        assert_eq!(p.clock(), 1.375);
+    }
+
+    /// hw.dll `0x10198e90`: 0.02 s late between the two recorded cameras, the short way round.
+    #[test]
+    fn the_camera_is_the_recorded_one_between_two_messages() {
+        let camera = |time, x, yaw, gun_model| RecordedCamera {
+            time,
+            eye: Vec3::new(x, 0.0, 0.0),
+            angles: Vec3::new(0.0, yaw, 0.0),
+            gun_origin: Vec3::new(x, 1.0, 0.0),
+            gun_model,
+        };
+        let list = VecDeque::from([
+            camera(3.0, 30.0, -170.0, 3),
+            camera(2.0, 20.0, 170.0, 2),
+            camera(1.0, 10.0, 0.0, 1),
+        ]);
+        let (c, between) = RecordedCamera::at(&list, 2.52).unwrap();
+        assert!(between);
+        assert!((c.eye.x - 25.0).abs() < 1e-3, "{c:?}");
+        assert!((c.gun_origin - Vec3::new(25.0, 1.0, 0.0)).length() < 1e-3);
+        assert!((c.angles.y.abs() - 180.0).abs() < 0.01, "{c:?}");
+        assert_eq!(c.gun_model, 3);
+
+        let (c, _) = RecordedCamera::at(&list, 1.52).unwrap();
+        assert!((c.eye.x - 15.0).abs() < 1e-3);
+        assert_eq!(c.gun_model, 2);
+
+        // Never past the newest one.
+        assert_eq!(RecordedCamera::at(&list, 9.0).unwrap().0.eye.x, 30.0);
+        // Older than all of them: the newest one, and the gun stays.
+        assert_eq!(
+            RecordedCamera::at(&list, 0.5).unwrap(),
+            (camera(3.0, 30.0, -170.0, 3), false)
+        );
+        assert_eq!(RecordedCamera::at(&VecDeque::new(), 1.0), None);
+    }
+
+    /// The gun a camera names is drawn from the next picture on.
+    #[test]
+    fn the_recorded_gun_and_zoom_are_shown() {
+        let zoom = |fov: f32| {
+            let mut d = 1i32.to_le_bytes().to_vec();
+            d.extend(fov.to_le_bytes());
+            DemoFrameData::DemoBuffer(d)
+        };
+        let mut p = player_of(vec![
+            vec![next_section(9.0)],
+            vec![
+                frame(0.0, zoom(40.0)),
+                message(0.0, 1.0, 0.0, 5),
+                message(0.0, 2.0, 0.0, 5),
+                message(0.25, 3.0, 0.0, 6),
+                message(0.5, 4.0, 0.0, 7),
+                command(5.0, "later"),
+                next_section(5.0),
+            ],
+        ]);
+        assert_eq!(p.recorded_zoom(), None);
+        p.advance(0.125);
+        assert_eq!(p.recorded_zoom(), Some(40.0));
+        p.advance(0.375);
+        p.advance(0.25);
+        let c = p.camera().unwrap();
+        assert!((3.0..4.0).contains(&c.eye.x), "{c:?}");
+        assert_eq!(c.gun_origin, Vec3::new(c.eye.x, 1.0, 0.0));
+        assert_eq!(p.camera().unwrap().gun_model, 7);
+        p.set_force_hltv(true);
+        assert_eq!(p.camera(), None);
+    }
 
     #[test]
     fn recorder_and_player_support_playback_timedemo_and_rewind_seek() {
@@ -1377,14 +1767,16 @@ mod tests {
         assert_eq!(player.map_name(), "maps/de_dust2.bsp");
         assert!(player.total_duration() >= 5.9);
 
-        player.advance(3.2);
-        let t_mid = player.current_time();
-        assert!((3.1..=3.5).contains(&t_mid));
+        // The start frame and the second message start the time of the demo again.
+        for dt in [0.1, 2.1, 4.2] {
+            player.advance(dt);
+        }
+        assert!((player.current_time() - 4.2).abs() < 1e-6);
         assert!((player.view_angles().unwrap().y - 90.0).abs() < 0.01);
 
-        // Seek backward to 1.2s -> must rewind viewangles back to ~30 deg (16-bit wire angle).
-        player.seek(1.2);
-        assert!((player.current_time() - 1.2).abs() < 1e-6);
+        // Seek backward to 2.2s -> must rewind viewangles back to ~30 deg (16-bit wire angle).
+        player.seek(2.2);
+        assert!((player.current_time() - 2.2).abs() < 1e-6);
         assert!((player.view_angles().unwrap().y - 30.0).abs() < 0.01);
 
         // TimeDemo runs remainder unthrottled to finish.
@@ -1426,7 +1818,9 @@ mod tests {
         cs_proto48::messages::write_svc_addangle(&mut pw, -40.0);
         rec.record_svc_packet(2.0, false, pw.as_slice(), DemoNetMsgInfo::default(), [2; 7]);
         let mut player = DemoPlayer::from_bytes(&rec.finish().unwrap()).unwrap();
-        player.advance(1.0);
+        // The start frame starts the clock.
+        player.advance(0.1);
+        player.advance(1.1);
         assert!((player.view_angles().unwrap().y - 75.0).abs() < 0.2);
         let updates = player.take_view_angle_updates();
         assert_eq!(updates.len(), 3);
@@ -1473,7 +1867,9 @@ mod tests {
         pw.write_bytes(&decal);
         rec.record_svc_packet(2.0, false, pw.as_slice(), DemoNetMsgInfo::default(), [2; 7]);
         let mut player = DemoPlayer::from_bytes(&rec.finish().unwrap()).unwrap();
-        player.advance(1.0);
+        // The start frame starts the clock.
+        player.advance(0.1);
+        player.advance(1.1);
         assert!((player.view_angles().unwrap().y - 40.0).abs() < 0.1);
         let updates = player.take_view_angle_updates();
         assert_eq!(updates.len(), 2);

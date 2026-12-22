@@ -9,6 +9,8 @@ mod duck;
 mod jump;
 mod ladder;
 mod materials;
+#[cfg(test)]
+mod retail_bits;
 mod sound;
 mod spectator;
 mod stuck;
@@ -99,9 +101,10 @@ pub fn pm_find_texture_type(sh: &PmShared, name: &str) -> u8 {
     sh.textures.find(name)
 }
 
-/// `PM_ShouldDoSpectMode` (3144).
+/// `PM_ShouldDoSpectMode` (3144): only mp.dll has it. client.dll (`0x10061110`) moves every
+/// observer with `PM_SpectatorMove`.
 fn pm_should_do_spect_mode(c: &PmCtx<'_>) -> bool {
-    c.pm.iuser3 <= 0 || c.pm.deadflag == DEAD_DEAD
+    !c.pm.server || c.pm.iuser3 <= 0 || c.pm.deadflag == DEAD_DEAD
 }
 
 /// `PM_PlayerMove` (pm_shared.cpp 3152-3404, read 2026-11-22): one movement command, in the

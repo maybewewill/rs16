@@ -1,5 +1,6 @@
 //! Additional authentic CS 1.6 HUD modules driven by Protocol 48 user messages:
-//! - Map overviews (`overviews/<map>.txt` + `overviews/<map>.bmp` green chromakey)
+//! - Map overviews (`overviews/<map>.txt` + `overviews/<map>.bmp` green chromakey), drawn from the
+//!   map cameras of [`crate::overview`]
 //! - Target status bar (`StatusText` / `StatusValue` + `hud_centerid`)
 //! - Directional `Damage` chevrons + left-margin `dmg_*` hazard icons
 //! - `titles.txt` / `HudText` / `HudTextArgs` + `TE_TEXTMESSAGE` AMX HUD/DHUD FX (`0` fade, `1` flicker, `2` typewriter)
@@ -7,13 +8,20 @@
 use std::collections::BTreeMap;
 
 use cs_assets::scheme::{LocalizationTable, load_overview_image_rgba};
+use cs_assets::spr::GoldSrcSprite;
+use cs_assets::vgui_res::TextAlignment;
 use cs_assets::vgui_scripts::{OverviewSpec, TitlesTable};
 use cs_clientcore::HudState;
 use cs_clientcore::hud::DamageState;
 use egui::{Color32, Pos2, Rect, Stroke, TextureHandle, Vec2};
 use glam::Vec3;
 
+use crate::overview::{
+    MapFrame, MapProjection, MapSprite, MapView, Patch, cone_patch, height_scale, icon_patch,
+    layer_patches, line_patches, name_anchor,
+};
 use crate::render::scene::angle_vectors;
+use crate::ui::vgui2::{VguiRuntime, VguiTextDrawOpts};
 
 /// Damage bitflags (`const.h` / ReGameDLL `DMG_*`).
 pub const DMG_CRUSH: u32 = 1 << 0;
@@ -51,6 +59,219 @@ impl OverviewMapTex {
             egui::TextureOptions::LINEAR,
         );
         Some(Self { spec, texture })
+    }
+}
+
+/// The sprites on the overview map (`CHudSpectator::VidInit`).
+#[derive(Clone)]
+pub struct MapSprites {
+    icons: BTreeMap<MapSprite, TextureHandle>,
+    /// The ground of a map without a picture.
+    tile: Option<TextureHandle>,
+    line: Option<TextureHandle>,
+    cone: Option<TextureHandle>,
+}
+
+impl MapSprites {
+    pub fn load(ctx: &egui::Context, vfs: &cs_vfs::Vfs) -> Self {
+        let load = |path: &str, additive: bool| {
+            let sprite = GoldSrcSprite::load(vfs, path).ok()?;
+            let frame = sprite.frames.into_iter().next()?;
+            let mut rgba = frame.rgba;
+            if additive {
+                // The blend adds the colour as it is.
+                rgba.as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .for_each(|p| p[3] = 255);
+            }
+            let size = [frame.width as usize, frame.height as usize];
+            let image = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+            Some(ctx.load_texture(format!("map_{path}"), image, egui::TextureOptions::LINEAR))
+        };
+        Self {
+            icons: MapSprite::ALL
+                .into_iter()
+                .filter_map(|s| Some((s, load(s.path(), false)?)))
+                .collect(),
+            tile: load("sprites/tile.spr", false),
+            line: load("sprites/laserbeam.spr", true),
+            cone: load("sprites/camera.spr", true),
+        }
+    }
+}
+
+/// Where the overview map is drawn and with which lens.
+#[derive(Debug, Clone, Copy)]
+pub struct MapScreen<'a> {
+    pub rect: Rect,
+    /// Width over height of the whole screen, also for the map in the inset.
+    pub screen_aspect: f32,
+    pub fov: f32,
+    pub aspect_mode: &'a str,
+    pub widescreen_yfov: bool,
+}
+
+impl MapScreen<'_> {
+    fn projection(&self, view: MapView) -> MapProjection {
+        let r = self.rect;
+        MapProjection::new(
+            view,
+            [r.left(), r.top(), r.width(), r.height()],
+            self.fov,
+            self.aspect_mode,
+            self.widescreen_yfov,
+        )
+    }
+}
+
+/// The largest error in pixels of a texture on the map.
+const MAP_TOLERANCE: f32 = 0.1;
+
+fn paint_patches(
+    painter: &egui::Painter,
+    projection: &MapProjection,
+    texture: &TextureHandle,
+    color: Color32,
+    patches: &[Patch],
+    ground: Option<f32>,
+) {
+    let mut mesh = egui::Mesh::with_texture(texture.id());
+    for patch in patches {
+        for (pos, uv) in projection.triangles(patch, ground, MAP_TOLERANCE) {
+            mesh.indices.push(mesh.vertices.len() as u32);
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: pos.into(),
+                uv: uv.into(),
+                color,
+            });
+        }
+    }
+    if !mesh.is_empty() {
+        painter.add(mesh);
+    }
+}
+
+/// The overview map as `view` sees it: the ground, the camera cone, and the icons with their lines
+/// from the lowest to the highest (`client.dll` `0x10056240`, `0x10055750`). What lies below the
+/// ground is hidden from above, as by retail's depth test.
+pub fn draw_map(
+    painter: &egui::Painter,
+    view: MapView,
+    frame: &MapFrame,
+    spec: &OverviewSpec,
+    picture: Option<&TextureHandle>,
+    sprites: &MapSprites,
+    screen: &MapScreen<'_>,
+) {
+    let painter = painter.with_clip_rect(screen.rect);
+    let projection = screen.projection(view);
+    let scale = height_scale(view.angles.x);
+    let height = spec.height * scale;
+    let ground = (view.eye.z > height).then_some(height);
+    if let Some(texture) = picture.or(sprites.tile.as_ref()) {
+        let patches = layer_patches(spec, screen.screen_aspect, scale, picture.is_none());
+        paint_patches(
+            &painter,
+            &projection,
+            texture,
+            Color32::WHITE,
+            &patches,
+            None,
+        );
+    }
+    // Added to the picture: the colour with no alpha.
+    let orange = |brightness: f32| {
+        let c = |v: f32| (v * brightness * 255.0).round() as u8;
+        Color32::from_rgba_premultiplied(c(1.0), c(0.627_45), 0, 0)
+    };
+    if let (Some((at, yaw)), Some(texture)) = (frame.cone, &sprites.cone) {
+        let cone = [cone_patch(at, yaw, scale)];
+        paint_patches(&painter, &projection, texture, orange(1.0), &cone, ground);
+    }
+    let mut icons: Vec<_> = frame.icons.iter().collect();
+    icons.sort_by(|a, b| a.origin.z.total_cmp(&b.origin.z));
+    for icon in icons {
+        if icon.player.is_some()
+            && let Some(texture) = &sprites.line
+        {
+            let line = line_patches(icon, scale, height);
+            paint_patches(&painter, &projection, texture, orange(0.3), &line, ground);
+        }
+        if let Some(texture) = sprites.icons.get(&icon.sprite) {
+            let quad = [icon_patch(icon, scale)];
+            paint_patches(
+                &painter,
+                &projection,
+                texture,
+                Color32::WHITE,
+                &quad,
+                ground,
+            );
+        }
+    }
+}
+
+/// The colour of a player's name on the map (`0x10048180`).
+fn map_name_color(team: Option<&str>) -> Color32 {
+    match team {
+        Some("TERRORIST") => Color32::from_rgb(255, 64, 64),
+        Some("CT") => Color32::from_rgb(153, 204, 255),
+        _ => Color32::from_rgb(204, 204, 204),
+    }
+}
+
+/// The names below the player icons of the main map (`0x100552d0`), but not over the `inset`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_map_names(
+    painter: &egui::Painter,
+    view: MapView,
+    frame: &MapFrame,
+    screen: &MapScreen<'_>,
+    inset: Option<Rect>,
+    names: &BTreeMap<u8, String>,
+    hud: &HudState,
+    runtime: &mut VguiRuntime,
+    vfs: Option<&cs_vfs::Vfs>,
+) {
+    let projection = screen.projection(view);
+    let scale = height_scale(view.angles.x);
+    let screen_h = screen.rect.height().round().max(480.0) as u32;
+    // One name for a player who is on the map twice, as a skull and alive again.
+    let players: BTreeMap<u8, _> = frame
+        .icons
+        .iter()
+        .filter_map(|i| Some((u8::try_from(i.player?).ok()?, i)))
+        .collect();
+    for (number, icon) in players {
+        let Some(name) = number.checked_sub(1).and_then(|slot| names.get(&slot)) else {
+            continue;
+        };
+        let Some([x, y]) = name_anchor(&projection, icon, scale) else {
+            continue;
+        };
+        if inset.is_some_and(|r| x > r.left() && y > r.top() && x < r.right() && y < r.bottom()) {
+            continue;
+        }
+        let pos = Pos2::new((x - 3.0 * name.len() as f32).trunc(), y.trunc());
+        let team = hud.players.get(&number).map(|p| p.team.as_str());
+        runtime.font_atlas.paint_text(
+            painter,
+            painter.ctx(),
+            vfs,
+            &runtime.tracker_scheme.fonts,
+            "tracker",
+            "EngineFont",
+            screen_h,
+            Rect::from_min_size(pos, Vec2::new(512.0, 32.0)),
+            name,
+            map_name_color(team),
+            VguiTextDrawOpts {
+                align: TextAlignment::NorthWest,
+                process_hotkey: false,
+                proportional_scale: false,
+            },
+        );
     }
 }
 
@@ -321,7 +542,7 @@ pub fn overview_marker_pos(
     )
 }
 
-/// Render full-screen or spectator map overview (`overviews/<map>.txt` + `.bmp`) with player/bomb/hostage markers.
+/// The flat overview with markers, without a map camera. Only the web shell still shows it.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_overview_map(
     painter: &egui::Painter,
@@ -423,6 +644,91 @@ mod tests {
         let wrong =
             overview_marker_pos(rect, &spec, rect.width() / rect.height(), [-223.0, 1097.0]);
         assert!((wrong.y - rect.center().y).abs() > 10.0);
+    }
+
+    /// `client.dll` `0x10056240`, `0x10055750`: what is drawn, in which order and colour.
+    #[test]
+    fn the_map_is_drawn_from_the_ground_up() {
+        use crate::overview::{MapCamera, MapIcon};
+        let ctx = egui::Context::default();
+        let texture = |name: &str| {
+            let image = egui::ColorImage::filled([8, 8], Color32::WHITE);
+            ctx.load_texture(name, image, egui::TextureOptions::LINEAR)
+        };
+        let sprites = MapSprites {
+            icons: MapSprite::ALL
+                .into_iter()
+                .map(|s| (s, texture(s.path())))
+                .collect(),
+            tile: Some(texture("tile")),
+            line: Some(texture("line")),
+            cone: Some(texture("cone")),
+        };
+        let picture = texture("picture");
+        let spec = OverviewSpec::parse(
+            "global { ZOOM 1.50 ORIGIN -223 1097 -192 ROTATED 0 } layer { HEIGHT -192 }",
+        );
+        let icon = |sprite, z: f32, player| MapIcon {
+            sprite,
+            origin: Vec3::new(-223.0, 1097.0, z),
+            angles: Vec3::ZERO,
+            player,
+        };
+        let frame = MapFrame {
+            cone: Some((Vec3::new(-223.0, 1097.0, 0.0), 0.0)),
+            icons: vec![
+                icon(MapSprite::Terrorist, 100.0, Some(2)),
+                icon(MapSprite::Bomb, 0.0, None),
+                // Below the map: hidden.
+                icon(MapSprite::Hostage, -500.0, None),
+            ],
+            ..MapFrame::default()
+        };
+        let view = MapCamera::new(&spec).view(Vec3::new(20.0, 0.0, 0.0));
+        let rect = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(640.0, 480.0));
+        let screen = MapScreen {
+            rect,
+            screen_aspect: 4.0 / 3.0,
+            fov: 90.0,
+            aspect_mode: "auto",
+            widescreen_yfov: true,
+        };
+        let drawn = |layer: &str, picture: Option<&TextureHandle>| {
+            let id = egui::LayerId::new(egui::Order::Middle, egui::Id::unique(layer));
+            let painter = ctx.layer_painter(id);
+            draw_map(&painter, view, &frame, &spec, picture, &sprites, &screen);
+            ctx.graphics(|g| {
+                g.get(id)
+                    .unwrap()
+                    .all_entries()
+                    .map(|s| {
+                        assert!(rect.contains_rect(s.clip_rect), "{:?}", s.clip_rect);
+                        let egui::Shape::Mesh(mesh) = &s.shape else {
+                            panic!("{:?}", s.shape);
+                        };
+                        (mesh.texture_id, mesh.vertices[0].color)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        let icon_of = |s: MapSprite| (sprites.icons[&s].id(), Color32::WHITE);
+        let mut want = vec![
+            (picture.id(), Color32::WHITE),
+            // Orange, added to the picture: no alpha.
+            (
+                sprites.cone.as_ref().unwrap().id(),
+                Color32::from_rgba_premultiplied(255, 160, 0, 0),
+            ),
+            icon_of(MapSprite::Bomb),
+            (
+                sprites.line.as_ref().unwrap().id(),
+                Color32::from_rgba_premultiplied(77, 48, 0, 0),
+            ),
+            icon_of(MapSprite::Terrorist),
+        ];
+        assert_eq!(drawn("with", Some(&picture)), want);
+        want[0].0 = sprites.tile.as_ref().unwrap().id();
+        assert_eq!(drawn("without", None), want);
     }
 
     #[test]

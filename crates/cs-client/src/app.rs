@@ -13,7 +13,7 @@ use cs_assets::demo_pack::{DEMO_MAP_NAME, build_instant_demo_pack};
 use cs_assets::scheme::{LocalizationTable, SkyboxTextures, VguiColors, load_menu_background_hd};
 use cs_assets::vgui_scripts::TitlesTable;
 use cs_clientcore::hud::{DeathNotice, HudState, VguiMenuState};
-use cs_clientcore::{ConnState, ConsoleCommand, SoundCommand, ViewAngleUpdate};
+use cs_clientcore::{ConnState, ConsoleCommand, SoundCommand, ViewAngleUpdate, stufftext_allowed};
 use cs_cvar::{CVarRegistry, EngineAction};
 use cs_local::LocalOptions;
 use cs_mod_api::{ModManifestPacket, USERMSG_MOD_MANIFEST};
@@ -53,7 +53,9 @@ use cs_client::ui::hud::{
     HudAnimState, HudExtrasContext, HudSprites, HudView, PickupHistory, compute_hud_visibility,
     draw_cs16_hud_with_runtime, draw_notify_lines, draw_voice_speakers_retail,
 };
-use cs_client::ui::hud_extras::{OverviewMapTex, PausedPlaque, draw_overview_map};
+use cs_client::ui::hud_extras::{
+    MapScreen, MapSprites, OverviewMapTex, PausedPlaque, draw_map, draw_map_names,
+};
 use cs_client::ui::main_menu::{MainMenuRenderCtx, MainMenuUi};
 use cs_client::ui::mod_hud::{draw_mod_approval_prompt, draw_mod_hud};
 use cs_client::ui::options::{OptionsRenderCtx, OptionsUi, VideoApplyRequest};
@@ -319,6 +321,10 @@ pub struct Cs16App {
     weapon_menu: WeaponMenu,
     titles: TitlesTable,
     overview_tex: Option<OverviewMapTex>,
+    /// The map whose overview file `map_spec` holds; the map camera started from it.
+    map_spec_name: String,
+    map_spec: cs_assets::vgui_scripts::OverviewSpec,
+    map_sprites: Option<MapSprites>,
     /// `gfx.wad`'s `PAUSED` picture: not tried yet / tried and absent / loaded.
     paused_plaque: Option<Option<PausedPlaque>>,
     overview_map_name: String,
@@ -629,6 +635,9 @@ impl Cs16App {
             weapon_menu: WeaponMenu::default(),
             titles,
             overview_tex: None,
+            map_spec_name: String::new(),
+            map_spec: cs_assets::vgui_scripts::OverviewSpec::parse(""),
+            map_sprites: None,
             paused_plaque: None,
             overview_map_name: String::new(),
             scoreboard_toggled: false,
@@ -1383,6 +1392,7 @@ impl Cs16App {
         self.disconnect_err_ui.open = false;
         self.overview_tex = None;
         self.overview_map_name.clear();
+        self.map_spec_name.clear();
         self.scoreboard_toggled = false;
         self.unmount_session_mod_assets();
         self.mod_transfer = ClientModTransfer::default();
@@ -1490,6 +1500,7 @@ impl Cs16App {
         self.loading_ui.visible = false;
         self.overview_tex = None;
         self.overview_map_name.clear();
+        self.map_spec_name.clear();
         self.scoreboard_toggled = false;
         self.input_state.clear();
         self.pending_mouse_delta = (0.0, 0.0);
@@ -1603,7 +1614,9 @@ impl Cs16App {
     /// impacts, radio/VOX sentences, reloads, and predicted footsteps using the reused
     /// `self.frame_view` (flat indexed `entity_positions`, zero `HashMap` hashing).
     fn play_sounds_from_frame_view(&mut self, local_entity: Option<u16>, sess_now: f64) {
-        let listener_eye = self.frame_view.eye;
+        // `S_Update` gets the view: over the overview map that is the map camera.
+        let map_view = self.frame_view.map.main;
+        let listener_eye = map_view.map_or(self.frame_view.eye, |m| m.eye);
         let use_occlusion = self.cvars.get_bool("snd_occlusion");
         let coll = use_occlusion
             .then(|| self.session.collision().cloned())
@@ -1614,7 +1627,7 @@ impl Cs16App {
         };
         self.audio.update_listener_indexed(
             ListenerState {
-                origin: self.frame_view.eye,
+                origin: listener_eye,
                 right: self.frame_view.listener_right,
                 local_entity: self.session.view_entity().or(local_entity),
                 waterlevel: self.frame_view.waterlevel,
@@ -1835,8 +1848,9 @@ impl Cs16App {
         let center_life = f64::from(finite_or(self.cvars.get_f32("scr_centertime"), 2.0).max(0.5));
         self.feeds.expire(now, feed_life, center_life);
 
-        // The MOTD pops up once, when it is whole.
+        // The MOTD pops up once, when it is whole. A demo opens no windows.
         if !self.feeds.motd_shown
+            && !self.session.is_demo()
             && self
                 .session
                 .with_hud(|h| h.motd_complete && !h.motd.is_empty())
@@ -2149,7 +2163,7 @@ impl Cs16App {
                                 Err(e) => self.cvars.warn(format!("demo stop error: {e}")),
                             }
                         } else if self.session.is_demo() {
-                            self.session.close();
+                            self.end_session();
                             self.demo_player_ui.state =
                                 cs_client::ui::screens::DemoTransportState::Stopped;
                         } else {
@@ -2472,8 +2486,7 @@ impl Cs16App {
                         self.demo_player_ui.total_ticks =
                             (p.total_duration() * 100.0).ceil().max(1.0) as u32;
                     }
-                    self.unmount_session_mod_assets();
-                    self.session.close();
+                    self.end_session();
                     self.session = sess;
                     self.audio_precache_warmed = false;
                     self.menu_ui.visible = false;
@@ -2498,7 +2511,7 @@ impl Cs16App {
                 DemoUiAction::Load(name) => self.start_demo_file(&name, false),
                 DemoUiAction::Stop => {
                     if self.session.is_demo() {
-                        self.session.close();
+                        self.end_session();
                     }
                 }
                 DemoUiAction::TogglePause => {
@@ -2852,6 +2865,11 @@ impl Cs16App {
                 }
             }
         }
+        // A demo sets the view angles of the client in every frame.
+        if let Some(angles) = self.session.demo_view_angles().filter(|a| a.is_finite()) {
+            self.camera.pitch_deg = angles.x;
+            self.camera.yaw_deg = angles.y.rem_euclid(360.0);
+        }
     }
 
     /// `m_rawinput 0` on a platform that can read the cursor.
@@ -3112,8 +3130,27 @@ impl Cs16App {
         }
         self.think_third_person_camera();
         self.queue_usercmd(frame_dt);
+        // What the demo recorded as typed or pressed goes through the console a frame later, like
+        // the text a server sends (`CL_ReadDemoMessage`).
+        for cmd in self.session.take_demo_commands() {
+            if stufftext_allowed(&cmd, self.cvars.get_f32("cl_filterstuffcmd")) {
+                let actions = self.cvars.execute_script(&cmd);
+                if self.process_actions(actions, event_loop) {
+                    return true;
+                }
+            }
+        }
         self.session.advance(frame_dt);
         self.apply_view_angle_updates();
+        if self.session.demo_finished() {
+            // `Host_EndGame`: back to the main menu.
+            if self.cvars.get_f32("developer") > 0.0 {
+                self.cvars.info("Host_EndGame: End of demo.");
+            }
+            self.end_session();
+            self.audio.handle_cd_command(&["stop".to_string()]);
+            self.demo_player_ui.state = cs_client::ui::screens::DemoTransportState::Stopped;
+        }
         self.drift_pitch(dt);
 
         for um in self.session.drain_unknown_usermsgs() {
@@ -3962,6 +3999,19 @@ impl Cs16App {
                 finite_or(self.camera.yaw_deg, 0.0),
                 0.0,
             );
+            let held = |action: &str| self.input_state.active_actions.contains(action);
+            let map_keys = cs_client::overview::MapKeys {
+                forward: held("forward"),
+                back: held("back"),
+                left: held("moveleft"),
+                right: held("moveright"),
+            };
+            self.session.view.map_camera.frame(
+                map_keys,
+                self.frame_view.observer_mode,
+                self.frame_view.refdef.angles.y,
+                dt,
+            );
             if let Some(registry) =
                 self.session
                     .build_view_into(&mut self.frame_view, angles, &inputs)
@@ -3970,6 +4020,9 @@ impl Cs16App {
                     rt.renderer.set_model_registry(reg);
                 }
                 has_view = true;
+            }
+            if !self.cvars.get_bool("spec_drawcone") {
+                self.frame_view.map.cone = None;
             }
             self.collect_hud_feeds(inputs.now);
             self.spec_check_inset(inputs.now);
@@ -4127,7 +4180,9 @@ impl Cs16App {
         } else {
             None
         };
-        if use_vgui_menus && let Some(ref vm) = active_vgui_menu {
+        if self.session.is_demo() {
+            self.buy_team_class_ui.close();
+        } else if use_vgui_menus && let Some(ref vm) = active_vgui_menu {
             if let Some(kind) = VguiMenuKind::from_vgui_menu_id(vm.menu_id, &vm.name) {
                 let local_ct = self
                     .session
@@ -4157,7 +4212,17 @@ impl Cs16App {
             self.overview_map_name = map_name.clone();
             if let (Some(rt), Some(vfs)) = (&self.runtime, &self.vfs) {
                 self.overview_tex = OverviewMapTex::load(&rt.egui_ctx, vfs, &map_name);
+                self.map_sprites = Some(MapSprites::load(&rt.egui_ctx, vfs));
             }
+        }
+        if !map_name.is_empty() && self.map_spec_name != map_name {
+            self.map_spec_name = map_name.clone();
+            self.map_spec = self
+                .vfs
+                .as_ref()
+                .and_then(|vfs| cs_assets::vgui_scripts::OverviewSpec::load(vfs, &map_name))
+                .unwrap_or_else(|| cs_assets::vgui_scripts::OverviewSpec::parse(""));
+            self.session.view.map_camera = cs_client::overview::MapCamera::new(&self.map_spec);
         }
         let (local_is_ct, local_has_team) = self
             .session
@@ -4396,30 +4461,30 @@ impl Cs16App {
                         plaque.paint(&painter, rt.egui_ctx.content_rect());
                     }
                 }
-                if !alive
-                    && matches!(
-                        self.spectator_ui.mode,
-                        SpectatorMode::MapOverviewFree | SpectatorMode::MapOverviewChase
-                    )
-                    && let Some(ov) = &self.overview_tex
-                {
+                // The overview map (`HUD_DrawTransparentTriangles`): below the menus and the HUD, in
+                // the picture of its own that the modes 5 and 6 have, or in the inset.
+                let map_painter = rt.egui_ctx.layer_painter(egui::LayerId::background());
+                let map_picture = self.overview_tex.as_ref().map(|ov| &ov.texture);
+                let map_screen = {
                     let screen = rt.egui_ctx.content_rect();
-                    let ov_rect = screen.shrink2(egui::vec2(32.0, 72.0));
-                    let ov_painter = rt.egui_ctx.layer_painter(egui::LayerId::new(
-                        egui::Order::Background,
-                        egui::Id::unique("cs16_spectator_overview"),
-                    ));
-                    draw_overview_map(
-                        &ov_painter,
-                        ov_rect,
-                        screen.width() / screen.height().max(1.0),
-                        ov,
-                        h,
-                        v.eye,
-                        self.camera.yaw_deg,
-                        self.cvars.get_bool("spec_drawcone"),
-                        self.cvars.get_bool("spec_drawnames"),
-                        &names,
+                    MapScreen {
+                        rect: screen,
+                        screen_aspect: screen.width() / screen.height().max(1.0),
+                        fov: v.fov,
+                        aspect_mode: self.cvars.get_str("vid_aspect_mode"),
+                        widescreen_yfov: self.cvars.get_bool("gl_widescreen_yfov"),
+                    }
+                };
+                if let (Some(view), Some(sprites)) = (v.map.main, &self.map_sprites) {
+                    map_painter.rect_filled(map_screen.rect, 0.0, egui::Color32::BLACK);
+                    draw_map(
+                        &map_painter,
+                        view,
+                        &v.map,
+                        &self.map_spec,
+                        map_picture,
+                        sprites,
+                        &map_screen,
                     );
                 }
                 // Spectator inset (`spec_pip`), retail `V_CalcSpectatorRefdef` second pass: over a 3D
@@ -4436,15 +4501,11 @@ impl Cs16App {
                 } else {
                     None
                 };
+                let mut map_inset_rect = None;
                 if let Some(plan) = inset_plan {
                     let screen = rt.egui_ctx.content_rect();
-                    let default_spec = cs_assets::vgui_scripts::OverviewSpec::parse("");
-                    let spec = self
-                        .overview_tex
-                        .as_ref()
-                        .map_or(&default_spec, |ov| &ov.spec);
                     let [l, t, w, hgt] = cs_client::spectator_inset::inset_pixel_rect(
-                        spec,
+                        &self.map_spec,
                         screen.width(),
                         screen.height(),
                     );
@@ -4489,30 +4550,37 @@ impl Cs16App {
                                 });
                             }
                         }
-                    } else if let Some(ov) = &self.overview_tex {
-                        // `MapChase` is centred on the observed player, `MapFree` on the view.
-                        let centre = match plan.camera {
-                            cs_client::spectator_inset::InsetCamera::MapChase { follow: true } => v
-                                .entity_positions
-                                .get(usize::from(v.observed_target))
-                                .copied()
-                                .flatten()
-                                .unwrap_or(v.eye),
-                            _ => v.eye,
-                        };
-                        draw_overview_map(
-                            &pip_painter,
-                            pip_rect,
-                            screen.width() / screen.height().max(1.0),
-                            ov,
-                            h,
-                            centre,
-                            self.camera.yaw_deg,
-                            self.cvars.get_bool("spec_drawcone"),
-                            false,
-                            &names,
+                    } else if let (Some(view), Some(sprites)) = (v.map.inset, &self.map_sprites) {
+                        // Retail clears only the depth here: the main view stays behind the map.
+                        draw_map(
+                            &map_painter,
+                            view,
+                            &v.map,
+                            &self.map_spec,
+                            map_picture,
+                            sprites,
+                            &MapScreen {
+                                rect: pip_rect,
+                                ..map_screen
+                            },
                         );
                     }
+                    map_inset_rect = Some(pip_rect);
+                }
+                if let Some(view) = v.map.main
+                    && self.cvars.get_bool("spec_drawnames")
+                {
+                    draw_map_names(
+                        &map_painter,
+                        view,
+                        &v.map,
+                        &map_screen,
+                        map_inset_rect,
+                        &names,
+                        h,
+                        &mut self.vgui_rt,
+                        self.vfs.as_ref(),
+                    );
                 }
             });
             let voice_teams: BTreeMap<u8, String> = self
@@ -5625,6 +5693,7 @@ impl Cs16App {
         drop(old);
         // Every cache that holds `egui::TextureId`s / handles of the destroyed context.
         self.vgui_rt.invalidate_cache();
+        self.map_sprites = None;
         self.overview_tex = None;
         self.overview_map_name.clear();
         self.menu_ui.clear_texture_caches();
@@ -5988,6 +6057,19 @@ impl ApplicationHandler for Cs16App {
                     if let Some(win) = &rt.window {
                         win.request_redraw();
                     }
+                }
+            }
+            WindowEvent::ScaleFactorChanged {
+                inner_size_writer, ..
+            } => {
+                // The original counts in real pixels: a window that moves to a screen with another
+                // scale keeps its size.
+                if let Some(win) = self.runtime.as_ref().and_then(|rt| rt.window.as_ref())
+                    && win.fullscreen().is_none()
+                {
+                    let _ = inner_size_writer
+                        .clone()
+                        .request_inner_size(win.inner_size());
                 }
             }
             WindowEvent::Moved(_) => {

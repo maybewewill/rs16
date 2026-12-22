@@ -44,6 +44,12 @@ fn pm_jump_height() -> f32 {
     (2.0f64 * 800.0 * 45.0).sqrt() as f32
 }
 
+/// What the stamina `fuser2` leaves of a speed: `(100 - fuser2 / 1000 * 19) / 100` in `double`,
+/// with the divisions of the original (client.dll `0x1005fb10`, `0x10062ab0`).
+pub(crate) fn stamina_ratio(fuser2: f32) -> f32 {
+    ((100.0 - f64::from(fuser2) / 1000.0 * 19.0) / 100.0) as f32
+}
+
 /// `PM_Jump` (pm_shared.cpp 2635-2828, vanilla branch, read 2026-11-22): the jump key.
 ///
 /// In the water the player swims up (100 water, 80 slime, 50 lava) and plays a wade sound once per
@@ -148,7 +154,7 @@ pub(crate) fn pm_jump(c: &mut PmCtx<'_>) {
 
     if c.pm.fuser2 > 0.0 {
         // NOTE: don't do it in .f (float)
-        let fl_ratio = ((100.0 - f64::from(c.pm.fuser2) * 0.001 * 19.0) * 0.01) as f32;
+        let fl_ratio = stamina_ratio(c.pm.fuser2);
 
         c.pm.velocity[2] *= fl_ratio;
     }

@@ -37,7 +37,7 @@ pub use connection::{
     NO_SERVERINFO_REASON, NotifyLine, SERVER_TIMEOUT_REASON, ViewAngleUpdate,
 };
 pub use cvars::{ClientCvars, Cvar};
-pub use demo::{DemoPlayer, DemoPlaylist, DemoRecorder, TimeDemoReport};
+pub use demo::{DemoPlayer, DemoPlaylist, DemoRecorder, RecordedCamera, TimeDemoReport};
 pub use entities::{ClientEntity, EntityStore, ModelKind};
 pub use events::{
     BulletImpactSpec, EventFx, EventQueue, FiredEvent, FxEnv, bullet_impact_spec,

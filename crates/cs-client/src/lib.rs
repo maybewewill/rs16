@@ -10,6 +10,7 @@ pub mod http_dl;
 pub mod hudtext;
 pub mod input;
 pub mod movie;
+pub mod overview;
 pub mod pitch_drift;
 pub mod render;
 pub mod resource_files;

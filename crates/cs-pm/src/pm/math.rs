@@ -21,21 +21,19 @@ pub fn is_nan(x: f32) -> bool {
 
 /// `AngleVectors`: forward, right and up vectors of `angles` (pitch, yaw, roll in degrees).
 /// `angle = real_t(angles[i] * (M_PI * 2 / 360))`: the product is a `double`, then cast to `float`;
-/// `sin`/`cos` are taken on that `float`.
+/// `sin`/`cos` are the `double` functions on that `float`, stored in a `float` (client.dll
+/// `0x1005d280`); the `float` functions differ from them in the last bit now and then.
 #[allow(clippy::neg_multiply)] // `-1 * x` is kept as in the source
 pub fn angle_vectors(angles: Vec3) -> (Vec3, Vec3, Vec3) {
     const TO_RAD: f64 = std::f64::consts::PI * 2.0 / 360.0;
-    let rad = |a: f32| (f64::from(a) * TO_RAD) as f32;
+    let sin_cos = |a: f32| {
+        let (sin, cos) = f64::from((f64::from(a) * TO_RAD) as f32).sin_cos();
+        (sin as f32, cos as f32)
+    };
 
-    let angle = rad(angles[YAW]);
-    let sy = angle.sin();
-    let cy = angle.cos();
-    let angle = rad(angles[PITCH]);
-    let sp = angle.sin();
-    let cp = angle.cos();
-    let angle = rad(angles[ROLL]);
-    let sr = angle.sin();
-    let cr = angle.cos();
+    let (sy, cy) = sin_cos(angles[YAW]);
+    let (sp, cp) = sin_cos(angles[PITCH]);
+    let (sr, cr) = sin_cos(angles[ROLL]);
 
     let forward = Vec3::new(cp * cy, cp * sy, -sp);
     let right = Vec3::new(

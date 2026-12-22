@@ -743,6 +743,7 @@ impl WorldCollision {
         let impact_normal = if side == 0 {
             plane.normal
         } else {
+            // `vec3_origin - normal`: a zero stays a positive zero.
             Vec3::ZERO - plane.normal
         };
 
@@ -903,6 +904,26 @@ mod tests {
         let (midf, _, past) =
             back_out_of_solid(|_| false, 0.5, 0.5, p1 + (p2 - p1) * 0.5, p1f, p2f, p1, p2);
         assert_eq!((midf, past), (0.5, false));
+    }
+
+    /// A plane hit from behind answers `vec3_origin - normal`, whose zeros are positive.
+    #[test]
+    fn the_back_of_a_plane_has_no_negative_zero() {
+        let mut world = empty_world();
+        world.planes = vec![Plane {
+            normal: Vec3::X,
+            dist: 0.0,
+            plane_type: 0,
+        }];
+        world.clipnodes = vec![ClipNode {
+            plane: 0,
+            children: [CONTENTS_SOLID as i16, CONTENTS_EMPTY as i16],
+        }];
+        world.models[0].head_nodes = [-1, 0, 0, 0];
+        let tr = world.trace_world(Vec3::X * -10.0, Vec3::X * 10.0, Hull::Standing);
+        assert!(tr.fraction < 1.0);
+        let bits = tr.plane_normal.to_array().map(f32::to_bits);
+        assert_eq!(bits, [(-1.0f32).to_bits(), 0, 0]);
     }
 
     #[test]

@@ -34,12 +34,12 @@ pub(crate) fn pm_duck(c: &mut PmCtx<'_>) {
         return;
     }
 
-    // `real_t mult = PLAYER_DUCKING_MULTIPLIER;` — the double literal stored in a float local.
-    let mult = PLAYER_DUCKING_MULTIPLIER as f32;
+    // Multiplied by the `double` 0.333 (client.dll `0x1005ea00`), not by a `float` copy of it.
+    let slow = |speed: f32| (f64::from(speed) * PLAYER_DUCKING_MULTIPLIER) as f32;
 
-    c.pm.cmd.forwardmove *= mult;
-    c.pm.cmd.sidemove *= mult;
-    c.pm.cmd.upmove *= mult;
+    c.pm.cmd.forwardmove = slow(c.pm.cmd.forwardmove);
+    c.pm.cmd.sidemove = slow(c.pm.cmd.sidemove);
+    c.pm.cmd.upmove = slow(c.pm.cmd.upmove);
 
     if buttons & IN_DUCK != 0 {
         if n_button_pressed & IN_DUCK != 0 && c.pm.flags & FL_DUCKING == 0 {
@@ -69,13 +69,9 @@ pub(crate) fn pm_duck(c: &mut PmCtx<'_>) {
                     pm_categorize_position(c);
                 }
             } else {
-                let mut duck_fraction: f32 = PM_VEC_VIEW;
-                let time = (1.0 - f64::from(c.pm.fl_duck_time) / 1000.0) as f32;
-
-                // Calc parametric time
-                if time >= 0.0 {
-                    duck_fraction = pm_spline_fraction(time, (1.0 / TIME_TO_DUCK) as f32);
-                }
+                // Parametric time, never negative (client.dll `0x1005ea00`).
+                let time = (1.0 - f64::from(c.pm.fl_duck_time) / 1000.0).max(0.0) as f32;
+                let duck_fraction = pm_spline_fraction(time, (1.0 / TIME_TO_DUCK) as f32);
 
                 let f_more: f32 = PM_VEC_DUCK_HULL_MIN - PM_VEC_HULL_MIN;
 
@@ -259,9 +255,9 @@ mod tests {
     }
 
     #[test]
-    fn spline_fraction_stays_17_when_flducktime_is_above_1000() {
-        // time = 1 - 1100/1000 = -0.1 < 0: duckFraction keeps its initial PM_VEC_VIEW (17), so
-        // view = (12 - 18) * 17 + 17 * (1 - 17) = -102 - 272 = -374 (a quirk of the source).
+    fn view_stays_up_when_flducktime_is_above_1000() {
+        // time = max(0, 1 - 1100/1000) = 0: the crouch has not begun. The -374 of the ReGameDLL
+        // source is not in the original: client.dll and mp.dll both answer 17.
         let mut pm = PlayerMove {
             onground: 0,
             b_in_duck: true,
@@ -277,7 +273,7 @@ mod tests {
             sh: &mut sh,
             w: &mut w,
         });
-        assert_eq!(pm.view_ofs[2], -374.0);
+        assert_eq!(pm.view_ofs[2], 17.0);
         assert!(pm.b_in_duck);
     }
 }

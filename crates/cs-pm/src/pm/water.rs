@@ -144,7 +144,7 @@ pub(crate) fn pm_water_move(c: &mut PmCtx<'_>) {
     let speed = vector_normalize(&mut temp);
 
     let newspeed = if speed != 0.0 {
-        let mut ns = speed - c.pm.movevars.friction * c.pm.friction * c.pm.frametime * speed;
+        let mut ns = speed - speed * c.pm.frametime * c.pm.movevars.friction * c.pm.friction;
 
         if ns < 0.0 {
             ns = 0.0;
@@ -165,7 +165,7 @@ pub(crate) fn pm_water_move(c: &mut PmCtx<'_>) {
 
     if addspeed > 0.0 {
         vector_normalize(&mut wishvel);
-        let mut accelspeed = c.pm.movevars.accelerate * c.pm.friction * c.pm.frametime * wishspeed;
+        let mut accelspeed = wishspeed * c.pm.movevars.accelerate * c.pm.frametime * c.pm.friction;
 
         if accelspeed > addspeed {
             accelspeed = addspeed;
