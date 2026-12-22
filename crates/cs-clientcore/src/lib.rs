@@ -32,9 +32,9 @@ pub use commands::{
     stufftext_allowed,
 };
 pub use connection::{
-    CONSISTENCY_REASON, ConnState, ConnStats, Connection, ConnectionConfig, ConsistencyPolicy,
-    DatagramTap, MAX_CMDRATE, MESSAGE_LOG_CAPACITY, MIN_CMDRATE, NO_SERVERINFO_REASON,
-    ViewAngleUpdate,
+    CONNECTION_PROBLEM_TEXT, CONSISTENCY_REASON, ConnState, ConnStats, Connection,
+    ConnectionConfig, ConsistencyPolicy, DatagramTap, MESSAGE_LOG_CAPACITY, MIN_CMDRATE,
+    NO_SERVERINFO_REASON, SERVER_TIMEOUT_REASON, ViewAngleUpdate,
 };
 pub use cvars::{ClientCvars, Cvar};
 pub use demo::{DemoPlayer, DemoPlaylist, DemoRecorder, TimeDemoReport};

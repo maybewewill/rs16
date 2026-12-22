@@ -635,6 +635,11 @@ impl<G: GameDll> Server<G> {
         self.send_client_frames_with_mode(net, true);
     }
 
+    /// The client of this process is due in every frame of a listen server.
+    fn sends_every_frame(&self, client: &Client) -> bool {
+        self.local_every_frame && matches!(client.addr, Some(cs_transport::PeerAddr::Loopback(_)))
+    }
+
     /// Two-stage snapshot pipeline:
     /// - **Stage 1 (sequential, `0..max_clients`):** pre-filters live edicts once, executes game
     ///   hooks (`UpdateClientData`, `GetWeaponData`, `SetupVisibility`, `AddToFullPack`, optional
@@ -656,8 +661,9 @@ impl<G: GameDll> Server<G> {
             !client.is_free()
                 && !client.fake
                 && client.state == ClientState::Active
-                && self.real_time >= client.next_update_at
-                && self.real_time >= client.clear_time
+                && (self.sends_every_frame(client)
+                    || self.real_time >= client.next_update_at
+                        && self.real_time >= client.clear_time)
         });
         if any_due_active {
             self.prefilter_frame_edicts();
@@ -674,7 +680,8 @@ impl<G: GameDll> Server<G> {
                 works.push(SlotWork::None);
                 continue;
             }
-            let can_send = self.real_time >= client.clear_time;
+            let every_frame = self.sends_every_frame(client);
+            let can_send = every_frame || self.real_time >= client.clear_time;
             if client.state != ClientState::Active {
                 // A client that is not in the game is sent no events, and keeps none.
                 self.outbox.events[index].clear();
@@ -685,7 +692,7 @@ impl<G: GameDll> Server<G> {
                 } else {
                     works.push(SlotWork::None);
                 }
-            } else if self.real_time < client.next_update_at {
+            } else if !every_frame && self.real_time < client.next_update_at {
                 works.push(SlotWork::None);
             } else if can_send {
                 match self.capture_client_frame_job(slot) {

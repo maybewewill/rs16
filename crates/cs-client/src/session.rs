@@ -15,7 +15,7 @@ use cs_clientcore::{
     ViewAngleUpdate, VoiceEvent,
 };
 use cs_cvar::CVarRegistry;
-use cs_local::{FRAME_SECS, LocalGame, LocalOptions};
+use cs_local::{LocalGame, LocalOptions};
 use cs_pm::collision::WorldCollision;
 use cs_proto48::crypto::md5_hex;
 use cs_proto48::delta::GoldSrcUserCmd;
@@ -29,12 +29,10 @@ use cs_client::view::{FrameView, MapFxWorld, ViewBuilder, ViewInputs};
 
 /// The port a server listens on when the address has none.
 pub const DEFAULT_PORT: u16 = 27015;
-/// The longest stretch of real time one frame steps the local server (a hitch is not caught up).
-const MAX_STEP: f64 = 0.1;
-
 /// The shell cvars [`Session::sync_cvars`] copies to the connection besides the userinfo.
-const MIRRORED_CVARS: [&str; 18] = [
+const MIRRORED_CVARS: [&str; 19] = [
     "cl_cmdrate",
+    "cl_cmdbackup",
     "cl_timeout",
     "cl_nopred",
     "cl_nosmooth",
@@ -72,8 +70,6 @@ enum Kind {
     None,
     Local {
         game: Box<LocalGame>,
-        /// Real time not yet run as server frames.
-        pending: f64,
     },
     Remote {
         conn: Box<Connection<UdpTransport>>,
@@ -143,7 +139,7 @@ impl Session {
     pub fn start_local(vfs: &Vfs, map: &str, opts: &LocalOptions) -> Result<Self, String> {
         let game = LocalGame::start_boxed(vfs, map, opts)?;
         let mut s = Self::none();
-        s.kind = Kind::Local { game, pending: 0.0 };
+        s.kind = Kind::Local { game };
         s.vfs = Some(vfs.clone());
         s.map_name = Some(map.to_string());
         s.setup_connection(opts.player_name.as_str(), true);
@@ -304,24 +300,18 @@ impl Session {
     pub fn now(&self) -> f64 {
         match &self.kind {
             Kind::None => 0.0,
-            Kind::Local { game, pending } => game.time() + pending,
+            Kind::Local { game } => game.time(),
             Kind::Remote { now, .. } => *now,
             Kind::Demo { player, .. } => player.current_time(),
         }
     }
 
-    /// Steps the session by `dt` real seconds: a local game runs its 10 ms server frames, a
-    /// remote one pumps the socket.
+    /// Steps the session by `dt` real seconds: a local game runs one frame of the
+    /// server and the client, as long as the rendered one, a remote one pumps the socket.
     pub fn advance(&mut self, dt: f64) {
         match &mut self.kind {
             Kind::None => {}
-            Kind::Local { game, pending } => {
-                *pending += dt.clamp(0.0, MAX_STEP);
-                while *pending >= FRAME_SECS {
-                    game.step();
-                    *pending -= FRAME_SECS;
-                }
-            }
+            Kind::Local { game } => game.frame(dt),
             Kind::Remote { conn, now } => {
                 *now += dt;
                 conn.pump(*now);
@@ -703,6 +693,11 @@ impl Session {
         if !self.is_active() {
             return;
         }
+        // What the connection corrected (hw.dll `Cvar_DirectSet`) is the shell's value now.
+        let resets = with_conn_mut!(self, c => c.take_cvar_resets(), else Vec::new());
+        for (name, value) in resets {
+            cvars.set(name, &value);
+        }
         if full {
             let mut vars: Vec<(String, String)> = cvars
                 .userinfo_vars()
@@ -943,6 +938,7 @@ mod tests {
     use cs_assets::bsp::BspMap;
     use cs_client::input::{CmdParams, Held, MoveSpeeds, build_usercmd};
     use cs_client::view::ViewInputs;
+    use cs_local::FRAME_SECS;
     use cs_vfs::VfsConfig;
     use std::collections::HashSet;
 
@@ -1042,6 +1038,30 @@ mod tests {
             println!("{len} characters: in the game, {bytes} bytes with the mod key");
             s.close();
         }
+    }
+
+    /// The engine writes a refused value over in the cvar itself, so the console shows it.
+    #[test]
+    fn a_cvar_the_connection_corrects_is_corrected_in_the_shell() {
+        let vfs = cs_assets::demo_pack::build_instant_demo_pack().to_vfs();
+        let map = cs_assets::demo_pack::DEMO_MAP_NAME;
+        let mut s = Session::start_local(&vfs, map, &LocalOptions::default()).expect("local");
+        let mut cvars = CVarRegistry::new_with_defaults();
+        s.sync_cvars(&mut cvars, true);
+        for (name, value) in [
+            ("cl_updaterate", "5"),
+            ("cl_cmdrate", "3"),
+            ("ex_interp", "1"),
+        ] {
+            cvars.set(name, value);
+        }
+        for _ in 0..200 {
+            s.sync_cvars(&mut cvars, false);
+            s.advance(0.01);
+        }
+        assert_eq!(cvars.get_str("cl_updaterate"), "20");
+        assert_eq!(cvars.get_str("cl_cmdrate"), "10");
+        assert_eq!(cvars.get_f32("ex_interp"), 0.1);
     }
 
     /// Every mirrored cvar exists on the connection, and the mod key and message are the ones

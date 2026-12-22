@@ -90,7 +90,7 @@ pub use trace_ents::{EntTrace, FMOVE_IGNORE_GLASS, MoveFilter};
 pub use usercmd::{
     MAX_BANKED_MS, MAX_CONSECUTIVE_BAD_MOVES, MAX_DROPPED_REPLAY, MAX_USERCMD_STEP_MS, MsecBudget,
     STRINGCMD_BURST, STRINGCMD_RATE_PER_SEC, select_cmds_to_run, select_cmds_with_seeds,
-    split_usercmd, usercmd_is_finite,
+    split_usercmd, uncovered_drops, usercmd_is_finite,
 };
 #[doc(hidden)]
 pub use world::LinkSnapshot;

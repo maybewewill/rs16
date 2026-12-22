@@ -37,12 +37,40 @@ use crate::frames::{ClientClock, Frame};
 
 /// `EQUAL_EPSILON`.
 const EQUAL_EPSILON: f64 = 0.001;
-/// `MIN_UPDATERATE`, `MAX_UPDATERATE`, `DEFAULT_UPDATERATE`, `MAX_EX_INTERP*` (`hw.dll:0x101a3c79`).
-const MIN_UPDATERATE: f32 = 10.0;
-const MAX_UPDATERATE: f32 = 102.0;
-const DEFAULT_UPDATERATE: f32 = 60.0;
-const MAX_EX_INTERP: f32 = 0.1;
-const MAX_EX_INTERP_SPECTATOR: f32 = 0.2;
+/// `MIN_UPDATERATE`, `MAX_UPDATERATE`, `DEFAULT_UPDATERATE`, `MAX_EX_INTERP*_MS` (`hw.dll:0x101a3c79`).
+pub(crate) const MIN_UPDATERATE: f32 = 10.0;
+pub(crate) const MAX_UPDATERATE: f32 = 102.0;
+const DEFAULT_UPDATERATE: f32 = 20.0;
+const MAX_EX_INTERP_MS: i32 = 100;
+const MAX_EX_INTERP_SPECTATOR_MS: i32 = 200;
+
+/// The least and the most `ex_interp` in whole milliseconds: one server update, and 100 or 200.
+pub(crate) fn interp_bounds(updaterate: f32, spectator_or_hltv: bool) -> (i32, i32) {
+    // A `cl_updaterate` below 10 becomes "20", not its default.
+    let updaterate = if updaterate >= MIN_UPDATERATE {
+        updaterate.min(MAX_UPDATERATE)
+    } else {
+        DEFAULT_UPDATERATE
+    };
+    let max = if spectator_or_hltv {
+        MAX_EX_INTERP_SPECTATOR_MS
+    } else {
+        MAX_EX_INTERP_MS
+    };
+    (((1000.0 / updaterate) as i32).max(1), max)
+}
+
+/// The milliseconds an `ex_interp` out of bounds is forced to; one more or less is let through.
+pub(crate) fn interp_refused(interp: f32, (min, max): (i32, i32)) -> Option<i32> {
+    let ms = (interp * 1000.0) as i32;
+    if ms.saturating_add(1) < min {
+        Some(min)
+    } else if ms.saturating_sub(1) > max {
+        Some(max)
+    } else {
+        None
+    }
+}
 
 /// The switches the interpolation reads.
 #[derive(Debug, Clone, PartialEq)]
@@ -84,39 +112,11 @@ impl Default for InterpSettings {
 
 impl InterpSettings {
     /// Reads `ex_interp`, `cl_nointerp` and `cl_updaterate` and bounds the interpolation time
-    /// matching `hw.dll:FUN_101a3a40` (`0x101a3c79`, `DAT_102b6df8`):
-    /// resets `cl_updaterate < 10.0` to `20.0`, quantizes `min_ms = floor(1000.0 / updaterate).max(1.0)`,
-    /// and clamps `ex_interp` to `[min_ms, max_ms]` (`200 ms` spectator/HLTV, `100 ms` otherwise)
-    /// with `1 ms` tolerance.
+    /// as `hw.dll:FUN_101a3a40` does ([`interp_bounds`], [`interp_refused`]).
     pub fn apply_cvars(&mut self, cvars: &ClientCvars) {
-        let mut updaterate = cvars.float("cl_updaterate");
-        if !updaterate.is_finite() || updaterate < MIN_UPDATERATE {
-            // `Cvar_Reset`: back to retail `"20"`.
-            updaterate = cvars.find("cl_updaterate").map_or(DEFAULT_UPDATERATE, |c| {
-                crate::cvars::parse_float(&c.default)
-            });
-            if !updaterate.is_finite() || updaterate < MIN_UPDATERATE {
-                updaterate = DEFAULT_UPDATERATE;
-            }
-        }
-        updaterate = updaterate.min(MAX_UPDATERATE);
-        let min_ms = (1000.0 / updaterate).floor().max(1.0);
-        let max_ms = if self.spectator_or_hltv {
-            MAX_EX_INTERP_SPECTATOR * 1000.0
-        } else {
-            MAX_EX_INTERP * 1000.0
-        };
+        let bounds = interp_bounds(cvars.float("cl_updaterate"), self.spectator_or_hltv);
         let interp = cvars.float("ex_interp");
-        let interp_ms = interp * 1000.0;
-        self.interp = if !interp.is_finite() {
-            max_ms / 1000.0
-        } else if interp_ms < min_ms - 1.0 {
-            min_ms / 1000.0
-        } else if interp_ms > max_ms + 1.0 {
-            max_ms / 1000.0
-        } else {
-            interp
-        };
+        self.interp = interp_refused(interp, bounds).map_or(interp, |ms| ms as f32 / 1000.0);
         self.nointerp = cvars.float("cl_nointerp") > 0.0;
         self.bmodel_interp = cvars.float("r_bmodelinterp") != 0.0;
         self.fix_model_interp_artifacts = cvars.float("cl_fixmodelinterpolationartifacts") != 0.0;
@@ -851,11 +851,12 @@ mod tests {
         s.apply_cvars(&cvars);
         assert!((s.interp - 0.016).abs() < 1e-6, "{}", s.interp);
 
-        // cl_updaterate < 10.0 resets to default (60.0) -> min_ms = 16 ms.
+        // cl_updaterate < 10.0 becomes the literal "20" of hw.dll `0x101a3a40` (this test had
+        // the cvar's default, 60) -> min_ms = 50 ms.
         cvars.set("cl_updaterate", "5");
         cvars.set("ex_interp", "0.01");
         s.apply_cvars(&cvars);
-        assert!((s.interp - 0.016).abs() < 1e-6, "{}", s.interp);
+        assert!((s.interp - 0.05).abs() < 1e-6, "{}", s.interp);
 
         // Explicit cl_updaterate = 20 -> min_ms = floor(1000/20) = 50 ms, with 1 ms tolerance.
         cvars.set("cl_updaterate", "20");

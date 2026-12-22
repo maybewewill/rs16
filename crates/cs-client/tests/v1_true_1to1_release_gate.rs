@@ -1047,6 +1047,9 @@ fn gate_2_dropped_weapon_g_and_cl_bob_on_dust2() {
             ("bot_quota", "0"),
         ],
     );
+    // The sign-on is half a second shorter since the client and the server share a frame;
+    // the first round still begins with 2 s of freeze time.
+    game.run_frames(50);
     join_player(&mut game, &mut view, "1", "1");
     game.connection_mut().send_stringcmd("ak47");
     for _ in 0..20 {
@@ -1837,6 +1840,9 @@ fn gate_3_third_person_and_first_person_mdl_animations_and_cl_corpse() {
                 ("bot_stop", "1"),
             ],
         );
+        // The sign-on is half a second shorter since the client and the server share a frame;
+        // the first round still begins with 2 s of freeze time.
+        game.run_frames(50);
         join_player(&mut game, &mut view, "1", "1");
         // Spawn two CT bots so killing one does not end the round before `DEATH_ANIMATION_TIME`,
         // and settle `#Game_Commencing` via `sv_restart 1` so the round never restarts mid-corpse.
@@ -2330,6 +2336,9 @@ fn gate_4_zbot_and_stock_map_setpieces() {
                 ("bot_stop", "1"),
             ],
         );
+        // The sign-on is half a second shorter since the client and the server share a frame;
+        // the first round still begins with 2 s of freeze time.
+        game.run_frames(50);
         join_player(&mut game, &mut view, "2", "1");
         let _ = game.console("bot_add_ct");
         let _ = game.console("bot_add_t");

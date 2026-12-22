@@ -201,8 +201,15 @@ impl Player {
                 if c.error > 0.1 {
                     let at = now - self.walk_started.unwrap_or(now);
                     println!(
-                        "  check ack {} at walk +{at:.2} s: error {:.3} teleport {}",
-                        c.ack, c.error, c.teleport
+                        "  check ack {} at walk +{at:.2} s: error {:.3} teleport {} by {:?} \
+                         (velocity {:.3}, on ground {}, at {:?})",
+                        c.ack,
+                        c.error,
+                        c.teleport,
+                        prediction.prediction_error,
+                        c.velocity_error,
+                        prediction.onground,
+                        cd.as_ref().map(|d| (d.origin, d.velocity)),
                     );
                 }
                 r.checks.push(c.error);

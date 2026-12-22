@@ -31,8 +31,8 @@
 //! - Weapon prediction is bookkeeping (plan, Global Constraints): the clip, animation and
 //!   timers come from `weapon_data`/`clientdata`, time passes through the timers by each
 //!   command's `msec` ([`WeaponState::post_run_cmd`]); no `ItemPostFrame` runs on the client.
-//! - `SV_Active()` of the original ("a local server does not smooth the correction") is
-//!   [`InterpSettings::remote_is_local`](crate::interp::InterpSettings).
+//! - A correction is smoothed unless `cl.maxclients` is 1, with a local server too (hw.dll
+//!   `0x101ac270`).
 //! - `cl.intermission`, `cls.spectator` and the demo paths are not modelled: no intermission is
 //!   tracked ([`PredictInputs::intermission`] is the caller's), and a spectator is not predicted.
 //!
@@ -56,7 +56,7 @@ use cs_proto48::messages::MoveVarsMsg;
 use glam::Vec3;
 
 use crate::cvars::ClientCvars;
-use crate::entities::{EntityStore, GAME_FPS, ModelKind};
+use crate::entities::{EntityStore, ModelKind};
 use crate::frames::{ClientFrames, Frame, UPDATE_BACKUP, UPDATE_MASK};
 use crate::interp::compute_player_origin;
 use crate::precache::PrecacheTables;
@@ -67,6 +67,10 @@ use crate::weapons_predict::{
 
 /// `MAX_PREDICTION_ERROR`: a larger error is a teleport (or a pause): nothing is smoothed.
 pub const MAX_PREDICTION_ERROR: f32 = 64.0;
+/// Units along one axis that make a command's movement a teleport.
+const TELEPORT_DISTANCE: f32 = 128.0;
+/// `cl_smoothtime` when it is below 0.
+const DEFAULT_SMOOTHTIME: f32 = 0.1;
 /// `MIN_CORRECTION_DISTANCE`: a smaller error is not worth a correction.
 pub const MIN_CORRECTION_DISTANCE: f32 = 0.25;
 /// A command longer than this is run as two halves (`CL_RunUsercmd`).
@@ -671,10 +675,11 @@ pub struct Predictor {
     /// When the last command the server acknowledged was made.
     last_acked_time: f64,
     out: Prediction,
-    /// `cls.correction_time` and active decaying prediction error offset (GoldSrc offset decay:
-    /// `simorg -= smooth_error * (correction_time / smooth)` so ongoing movement is never damped).
+    /// `cl.correction_time`: what is left of the smoothing of a correction.
     correction_time: f32,
-    smooth_error: Vec3,
+    /// `cl.local.lastorigin`: the view origin the last call left.
+    last_origin: Vec3,
+    smoothtime_reset: bool,
     rng: u32,
     sounds: Vec<PredictedSound>,
     weapon_events: Vec<PredictedWeaponEvent>,
@@ -719,7 +724,8 @@ impl Predictor {
             last_acked_time: 0.0,
             out: Prediction::default(),
             correction_time: 0.0,
-            smooth_error: Vec3::ZERO,
+            last_origin: Vec3::ZERO,
+            smoothtime_reset: false,
             rng: 0x2545_f491,
             sounds: Vec::new(),
             weapon_events: Vec::new(),
@@ -948,6 +954,11 @@ impl Predictor {
         self.paused = paused;
     }
 
+    /// Whether the last [`update`](Self::update) already had the server's frame `sequence`.
+    pub(crate) fn has_checked(&self, sequence: u32) -> bool {
+        self.last_frame == sequence
+    }
+
     /// Whether the prediction is frozen by a pause.
     pub fn is_paused(&self) -> bool {
         self.paused
@@ -991,7 +1002,7 @@ impl Predictor {
             frame.clientdata.as_ref(),
             self.is_predicted(inp.intermission),
         ) {
-            self.check_prediction_error(ack, cd.origin, cd.velocity, inp.remote_is_local);
+            self.check_prediction_error(ack, cd.origin, cd.velocity, inp.max_clients);
         }
         // `HUD_TxferPredictionData`: what the server never sends is kept from the prediction.
         // If `ack` is not in the prediction ring (e.g. packet loss or initial frames), retain
@@ -1019,7 +1030,7 @@ impl Predictor {
         ack: u32,
         server_origin: Vec3,
         server_velocity: Vec3,
-        remote_is_local: bool,
+        max_clients: u8,
     ) {
         let Some(predicted) = self.predicted_origin(ack) else {
             return;
@@ -1033,27 +1044,12 @@ impl Predictor {
         if teleport {
             // A teleport or something, or a paused game.
             self.out.prediction_error = Vec3::ZERO;
-            self.smooth_error = Vec3::ZERO;
-            self.correction_time = 0.0;
         } else {
             self.predicted_origins[(ack & UPDATE_MASK) as usize] = Some((ack, server_origin));
             self.out.prediction_error = delta;
-            // GoldSrc checks for single player; Xash3D for a local server.
-            if dist > MIN_CORRECTION_DISTANCE && !remote_is_local {
-                let smooth =
-                    if !self.settings.smoothtime.is_finite() || self.settings.smoothtime <= 0.0 {
-                        0.1
-                    } else {
-                        self.settings.smoothtime.min(10.0)
-                    };
-                // Fold any still-decaying offset so consecutive corrections stay continuous.
-                let remaining = if self.correction_time > 0.0 {
-                    self.smooth_error * (self.correction_time / smooth).clamp(0.0, 1.0)
-                } else {
-                    Vec3::ZERO
-                };
-                self.smooth_error = remaining + delta;
-                self.correction_time = smooth;
+            // `cl.maxclients != 1`: also with the server in this process (hw.dll `0x101ac270`).
+            if dist > MIN_CORRECTION_DISTANCE && max_clients != 1 {
+                self.correction_time = self.settings.smoothtime;
             }
         }
         if self.checks.len() >= CHECK_LOG_CAPACITY {
@@ -1155,8 +1151,10 @@ impl Predictor {
         }
         let to = from;
         if !ran {
-            // Nothing is in flight: the server's state stands.
-            self.set_from_server(&base);
+            // Nothing is in flight: the server's state stands, through the same smoothing. This
+            // is every frame of a listen server, whose answer to the command of a frame is read
+            // in that frame (hw.dll `0x101ac270`).
+            self.finish(inp, &base, &base, prev_time, prev_time, frametime);
             return;
         }
         self.out.lastground = lastground;
@@ -1186,7 +1184,7 @@ impl Predictor {
         self.out.viewmodel = s.weapon.viewmodel;
         self.out.weapon = s.weapon.clone();
         self.out.holding_shield = s.iuser[2] & PLAYER_HOLDING_SHIELD != 0;
-        self.smooth_error = Vec3::ZERO;
+        self.last_origin = s.origin;
         self.correction_time = 0.0;
     }
 
@@ -1206,7 +1204,7 @@ impl Predictor {
         } else {
             1.0
         };
-        let teleported = player_teleported(from, to, inp.max_velocity);
+        let teleported = player_teleported(from, to);
         self.out.predicted = true;
         self.out.teleported = teleported;
         if teleported {
@@ -1242,15 +1240,9 @@ impl Predictor {
                 .and_then(|n| inp.entities.and_then(|e| e.get(n)));
             if let Some(ent) = ground {
                 let delta = ent.curstate.origin - ent.prevstate.origin;
-                let dx = delta.x;
-                let dy = delta.y;
-                if (dx * dx + dy * dy).sqrt() > 0.0 {
+                if delta.truncate().length() > 0.0 {
                     self.correction_time = 0.0;
-                    self.smooth_error = Vec3::ZERO;
                     self.out.moving = true;
-                } else if delta.z != 0.0 && self.out.lastground <= i32::from(inp.max_clients) {
-                    self.correction_time = 0.0;
-                    self.smooth_error = Vec3::ZERO;
                 }
             }
         } else {
@@ -1258,33 +1250,39 @@ impl Predictor {
             self.out.moving = false;
         }
 
+        self.smooth_correction(frametime);
+    }
+
+    /// The end of `CL_PredictMovement` (hw.dll `0x101ab760`): while a correction lasts, the view
+    /// goes only a part of the way from where the last call left it to the predicted place, at
+    /// first none of it and in the end all. The player's own movement lags with it.
+    fn smooth_correction(&mut self, frametime: f32) {
         if self.correction_time > 0.0
             && !self.settings.nosmooth
             && self.settings.smoothtime.is_finite()
             && self.settings.smoothtime != 0.0
         {
-            // Only decay the timer once per frame.
             self.correction_time -= if frametime.is_finite() {
                 frametime.max(0.0)
             } else {
                 0.0
             };
-            // Make sure smoothtime is positive and bounded.
-            let smooth = if !self.settings.smoothtime.is_finite() || self.settings.smoothtime <= 0.0
-            {
-                0.1
-            } else {
-                self.settings.smoothtime.min(10.0)
-            };
-            self.correction_time = self.correction_time.clamp(0.0, smooth);
-            // GoldSrc offset decay: subtract `smooth_error * (correction_time / smooth)` so the
-            // visual correction blends linearly to zero while keeping local movement 100% crisp.
-            let decay = self.correction_time / smooth;
-            self.out.simorg -= self.smooth_error * decay;
-            if self.correction_time == 0.0 {
-                self.smooth_error = Vec3::ZERO;
+            if self.settings.smoothtime < 0.0 {
+                // `Cvar_DirectSet(&cl_smoothtime, "0.1")`.
+                self.settings.smoothtime = DEFAULT_SMOOTHTIME;
+                self.smoothtime_reset = true;
             }
+            let smooth = self.settings.smoothtime;
+            self.correction_time = self.correction_time.clamp(0.0, smooth);
+            let share = 1.0 - self.correction_time / smooth;
+            self.out.simorg = self.last_origin + (self.out.simorg - self.last_origin) * share;
         }
+        self.last_origin = self.out.simorg;
+    }
+
+    /// Whether `cl_smoothtime` was below 0 and is 0.1 now, once.
+    pub(crate) fn take_smoothtime_reset(&mut self) -> bool {
+        std::mem::take(&mut self.smoothtime_reset)
     }
 
     /// `CL_RunUsercmd`: one command from `from`; a long one is run as halves.
@@ -1399,13 +1397,10 @@ struct RunCtx<'a> {
     movevars: MoveVars,
 }
 
-/// `CL_PlayerTeleported`: the command moved the player further than `maxvelocity` allows in a
-/// frame. Both lengths are `int` in the source (truncated).
-fn player_teleported(from: &LocalState, to: &LocalState, max_velocity: f32) -> bool {
-    let delta = to.origin - from.origin;
-    let maxlen = (max_velocity * (1.0 / GAME_FPS)) as i32;
-    let len = delta.length() as i32;
-    len > maxlen
+/// The last command moved the player over [`TELEPORT_DISTANCE`] along an axis (hw.dll
+/// `0x101ab760`): the view does not pass through the places between.
+fn player_teleported(from: &LocalState, to: &LocalState) -> bool {
+    (to.origin - from.origin).abs().max_element() > TELEPORT_DISTANCE
 }
 
 /// `CL_SetupPMove`: the movement's state from the player's.
@@ -2010,15 +2005,15 @@ mod tests {
     }
 
     #[test]
-    fn the_teleport_test_uses_whole_units() {
+    fn a_teleport_is_over_128_units_along_an_axis() {
+        // hw.dll `0x101ab760`; the test had the rule of other engines, `maxvelocity` / 20.
         let from = LocalState::default();
-        let at = |x: f32| LocalState {
-            origin: Vec3::new(x, 0.0, 0.0),
+        let at = |x: f32, y: f32| LocalState {
+            origin: Vec3::new(x, y, 0.0),
             ..LocalState::default()
         };
-        // maxvelocity 2000 at 20 fps: 100 units.
-        assert!(!player_teleported(&from, &at(100.9), 2000.0));
-        assert!(player_teleported(&from, &at(101.0), 2000.0));
+        assert!(!player_teleported(&from, &at(128.0, -128.0)));
+        assert!(player_teleported(&from, &at(0.0, -128.5)));
     }
 
     #[test]
@@ -2033,7 +2028,7 @@ mod tests {
     #[test]
     fn finish_uses_to_state_when_timestamps_match_and_survives_non_finite_smooth() {
         let mut p = Predictor::new();
-        p.smooth_error = Vec3::new(10.0, 0.0, 0.0);
+        p.last_origin = Vec3::new(10.0, 0.0, 0.0);
         p.correction_time = 0.05;
         p.settings.smoothtime = f32::INFINITY;
         let from = LocalState {

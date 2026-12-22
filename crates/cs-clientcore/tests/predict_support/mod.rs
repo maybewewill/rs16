@@ -291,6 +291,8 @@ type Action = Box<dyn FnOnce(&mut CsGame, &mut EngineApi<'_>)>;
 pub struct Rig {
     pub game: CsGame,
     pub actions: Vec<Action>,
+    /// `(random_seed, msec)` of every command the server gave the game.
+    pub commands_run: Vec<(u32, u8)>,
 }
 
 impl GameDll for Rig {
@@ -334,6 +336,7 @@ impl GameDll for Rig {
         cmd: &GoldSrcUserCmd,
         random_seed: u32,
     ) {
+        self.commands_run.push((random_seed, cmd.msec));
         self.game.run_usercmd(eng, slot, cmd, random_seed);
     }
     fn post_usercmd(&mut self, eng: &mut EngineApi<'_>, slot: u8, cmd: &GoldSrcUserCmd) {
@@ -408,6 +411,7 @@ impl Loop {
         let rig = Rig {
             game: CsGame::new(),
             actions: Vec::new(),
+            commands_run: Vec::new(),
         };
         let mut server = Server::new(
             ServerConfig {

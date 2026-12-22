@@ -87,6 +87,9 @@ fn start_wired_local_cvars(
         ..LocalOptions::default()
     };
     let mut game = LocalGame::start(vfs, map, &opts).expect("LocalGame::start");
+    // The sign-on is half a second shorter since the client and the server share a frame; the
+    // clock of the first round (2 s of freeze time) is where the checks below expect it.
+    game.run_frames(50);
     let bsp = Arc::new(BspMap::load(vfs, map).expect("load map BSP"));
     let coll = Arc::new(WorldCollision::from_bsp(&bsp));
 

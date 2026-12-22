@@ -218,9 +218,37 @@ export function buildP2pInviteUrl(pageOrigin, pagePathname, room, signalOrigin, 
   return signalToken ? `${base}#signal_token=${encodeURIComponent(signalToken)}` : base;
 }
 
+const GOODBYE_FLUSH_MS = 100;
+
+/**
+ * Leaves the server of `game` over `transport` and closes it: the three goodbye packets of
+ * `disconnect()` go out first, otherwise the server keeps the player until it times out.
+ */
+export function leaveServer(game, transport) {
+  if (!transport) return;
+  let goodbye = [];
+  try {
+    game?.disconnect?.();
+    goodbye = game?.takeNetPackets?.() || [];
+    for (const pkt of goodbye) transport.send(pkt);
+  } catch (err) {
+    console.error('leaving the server failed:', err);
+  }
+  if (goodbye.length === 0) {
+    transport.close();
+    return;
+  }
+  // What the old server still says must not reach the next session.
+  transport.onPacket = () => {};
+  transport.onStateChange = () => {};
+  // Closing a data channel or a WebTransport at once throws away what is not on the wire yet.
+  setTimeout(() => transport.close(), GOODBYE_FLUSH_MS);
+}
+
 function closeActiveTransports() {
-  net?.close();
+  const old = net;
   net = null;
+  leaveServer(cs16Web, old);
   p2pHost?.close();
   p2pHost = null;
 }

@@ -126,6 +126,19 @@ impl NetGraphTelemetry {
         }
     }
 
+    /// The percentage lost of the last 64 updates (`clc_move` tells the server; hw.dll
+    /// `0x101a3a40`), cut to a whole number.
+    pub fn recent_loss(&self) -> u8 {
+        let lost = (0..64u32)
+            .filter_map(|back| self.latest_incoming_seq.checked_sub(back))
+            .filter(|&seq| {
+                let sample = &self.incoming[seq as usize & NET_TIMINGS_MASK];
+                sample.sequence == seq && sample.status == PacketSampleStatus::Dropped
+            })
+            .count();
+        (lost * 100 / 64) as u8
+    }
+
     /// Record a newly accepted incoming `NetChan` packet (`CL_ReadNetMessage` / `CL_ParseClientData`).
     pub fn record_incoming(
         &mut self,

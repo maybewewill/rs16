@@ -30,9 +30,9 @@ use cs_proto48::handshake::{
 use cs_proto48::info::InfoString;
 use cs_proto48::messages::{
     MoveVarsMsg, PacketEntitiesMsg, ResourceEntry, ServerInfoMsg, SvcMessage, SvcParseContext,
-    WeaponRecords, clc, clc_move_body_len, entity_schema_name, parse_svc_stream_partial,
-    write_clc_cvarvalue2, write_clc_delta, write_clc_fileconsistency, write_clc_move,
-    write_clc_resourcelist, write_clc_stringcmd, write_clc_voicedata,
+    WeaponRecords, clc, entity_schema_name, parse_svc_stream_partial, write_clc_cvarvalue2,
+    write_clc_delta, write_clc_fileconsistency, write_clc_move, write_clc_resourcelist,
+    write_clc_stringcmd, write_clc_voicedata,
 };
 use cs_proto48::netchan::{FRAGMENT_C2S_SIZE, NetChan, SplitPacketAssembler};
 use cs_transport::{PacketTransport, PeerAddr};
@@ -49,6 +49,7 @@ use crate::demo::{DemoRecorder, SignonSpool};
 use crate::events::{EventFx, FiredEvent, FxEnv, fev};
 use crate::frames::{ClientFrames, FrameOutcome};
 use crate::hud::ClientEffects;
+use crate::interp::{MAX_UPDATERATE, MIN_UPDATERATE, interp_bounds, interp_refused};
 use crate::net_graph::NetGraphTelemetry;
 use crate::precache::PrecacheTables;
 use crate::predict::{self, PredictInputs, Predictor};
@@ -72,21 +73,35 @@ pub const OPCODE_LOG_CAPACITY: usize = 65536;
 /// sign-on number, a file) before the client leaves; any datagram counts while a download
 /// is pending.
 pub const SIGNON_TIMEOUT: f64 = 30.0;
+/// `#GameUI_ServerConnectionTimeout`: why a server silent for `cl_timeout` seconds is left.
+pub const SERVER_TIMEOUT_REASON: &str = "Connection to server timed out.";
+/// What retail prints at the top left, in the colour (1.0, 0.2, 0.0), while
+/// [`Connection::connection_problem`] (hw.dll `0x101a3a40`).
+pub const CONNECTION_PROBLEM_TEXT: &str = "WARNING:  Connection Problem";
+/// Seconds of silence before that, with 63 commands unanswered.
+const CONNECTION_PROBLEM_SECS: f64 = 15.0;
+/// `CL_UPDATE_MASK`: the commands that may be unanswered.
+const UPDATE_MASK: u32 = 63;
 /// Seconds the downloads of one sign-on may take in all, however many bytes keep coming.
 pub const DOWNLOAD_TIMEOUT: f64 = 300.0;
 /// A connectionless handshake packet is resent when no answer arrived within this time.
 const HANDSHAKE_RESEND: f64 = 1.0;
-/// Previously sent commands repeated in every `clc_move` as backups.
-const MAX_BACKUP_CMDS: usize = 2;
+/// Commands the connection remembers (`cl.commands`, `CMD_BACKUP`).
+const CMD_HISTORY: usize = 64;
+/// New and backup commands one `clc_move` may carry (`CMD_MAXBACKUP`).
+const MAX_MOVE_CMDS: usize = 62;
+/// Largest `cl_cmdbackup`.
+const MAX_CMDBACKUP: usize = 8;
+/// `chan.rate` of the client's channel, bytes per second (`Netchan_Setup`, hw.dll `0x101dca20`;
+/// nothing on the client changes it, the `rate` cvar is for the server).
+const CLIENT_RATE: f64 = 30000.0;
+/// What a packet costs beyond its bytes in `Netchan_Transmit`.
+const UDP_HEADER_BYTES: usize = 28;
 
 /// Reason shown when the server rejects the `sv_password` (retail client prints this line).
 pub const BAD_PASSWORD_REJECT_REASON: &str = "Invalid server password.";
-/// Queued commands sent as new commands in one packet; the rest wait for the next packet, so
-/// the `clc_move` body stays far below its one-byte length limit.
-const MAX_NEW_CMDS: usize = 16;
-/// `cl_cmdrate` bounds (`CL_WritePacket`).
+/// Smallest `cl_cmdrate`; retail has no largest (hw.dll `0x101a3a40`).
 pub const MIN_CMDRATE: f32 = 10.0;
-pub const MAX_CMDRATE: f32 = 100.0;
 /// Reason given when the server demands file consistency checks and the policy refuses them.
 pub const CONSISTENCY_REASON: &str = "consistency required: set mp_consistency 0";
 /// Messages [`Connection::messages`] keeps.
@@ -212,6 +227,19 @@ pub struct Connection<T: PacketTransport> {
     handshake_sent_at: Option<f64>,
     /// Earliest time the next netchan packet may go out.
     next_send_at: f64,
+    /// `chan.cleartime`: until when the packets already sent fill [`CLIENT_RATE`].
+    cleartime: f64,
+    /// `chan.last_received`: when the last packet of the server was accepted.
+    last_received: f64,
+    /// Until when "WARNING:  Connection Problem" is on the screen.
+    connection_problem_until: f64,
+    /// `cl.packet_loss`, counted once a second, and when it is due again.
+    packet_loss: u8,
+    packet_loss_at: f64,
+    /// The cvars this client corrected, for the shell that owns them.
+    cvar_resets: Vec<(&'static str, String)>,
+    /// The refused values whose correction was already printed.
+    refused: BTreeMap<&'static str, String>,
     server_info: Option<ServerInfoMsg>,
     entities: BTreeMap<u16, GoldSrcEntityState>,
     /// Task 4 hook: frame ring, entity store and interpolation (`frames.rs`).
@@ -232,8 +260,10 @@ pub struct Connection<T: PacketTransport> {
     /// Arrival times of entity updates within the last second.
     frame_times: VecDeque<f64>,
     cmd_queue: VecDeque<GoldSrcUserCmd>,
-    /// Last sent commands, newest first, repeated as backups.
-    sent_cmds: VecDeque<GoldSrcUserCmd>,
+    /// `cl.commands`: the last [`CMD_HISTORY`] numbered commands, oldest first, by sequence.
+    history: VecDeque<(u32, GoldSrcUserCmd)>,
+    /// `cl.last_command_sequence`: the sequence of the last packet sent.
+    last_sent_sequence: u32,
     /// Queued outgoing voice payloads (`clc_voicedata`) written into unreliable datagrams.
     pending_voice: VecDeque<Vec<u8>>,
     /// Most recent command taken from the queue; repeated with `msec = 0` when the queue is empty.
@@ -323,6 +353,13 @@ impl<T: PacketTransport> Connection<T> {
             challenge: 0,
             handshake_sent_at: None,
             next_send_at: f64::NEG_INFINITY,
+            cleartime: f64::NEG_INFINITY,
+            last_received: f64::NEG_INFINITY,
+            connection_problem_until: f64::NEG_INFINITY,
+            packet_loss: 0,
+            packet_loss_at: f64::NEG_INFINITY,
+            cvar_resets: Vec::new(),
+            refused: BTreeMap::new(),
             server_info: None,
             entities: BTreeMap::new(),
             frames: ClientFrames::new(),
@@ -336,7 +373,8 @@ impl<T: PacketTransport> Connection<T> {
             stats: ConnStats::default(),
             frame_times: VecDeque::new(),
             cmd_queue: VecDeque::new(),
-            sent_cmds: VecDeque::new(),
+            history: VecDeque::new(),
+            last_sent_sequence: 0,
             pending_voice: VecDeque::new(),
             last_cmd: GoldSrcUserCmd::default(),
             last_entity_seq: None,
@@ -427,6 +465,10 @@ impl<T: PacketTransport> Connection<T> {
         self.forget_map();
         self.challenge = 0;
         self.next_send_at = f64::NEG_INFINITY;
+        self.cleartime = f64::NEG_INFINITY;
+        self.connection_problem_until = f64::NEG_INFINITY;
+        self.packet_loss = 0;
+        self.packet_loss_at = f64::NEG_INFINITY;
         self.state = ConnState::AwaitChallenge;
         self.handshake_sent_at = None;
     }
@@ -442,16 +484,55 @@ impl<T: PacketTransport> Connection<T> {
         self.connect();
     }
 
-    /// Receives everything waiting, advances the state, then sends: a connectionless handshake
-    /// packet when one is due, or one netchan packet when `now` is past the `cl_cmdrate`
-    /// interval since the previous one.
+    /// One client frame against a remote server. In the game it goes in the order of
+    /// `Host_Frame` (hw.dll `0x101d43d0`): sends the commands, then receives everything waiting.
+    /// Before that it answers what it received in the same call.
     pub fn pump(&mut self, now: f64) {
+        if self.state == ConnState::InGame {
+            self.pump_send(now);
+            self.pump_read(now);
+        } else {
+            self.begin_frame(now);
+            self.receive(now);
+            self.send_due(now);
+            self.run_prediction(now);
+        }
+    }
+
+    /// The first half of a frame against the server of this process, up to the server's own
+    /// frame: the console, what goes out, and the first run of the new command. Its answer is
+    /// read in [`pump_read`](Self::pump_read), so this is the only run it gets, the one that
+    /// makes the player's own sounds and weapon effects.
+    pub fn pump_send(&mut self, now: f64) {
+        self.begin_frame(now);
+        self.send_due(now);
+        self.run_prediction(now);
+    }
+
+    /// The second half, after the server's frame: what it answered, and the prediction from it
+    /// when it is a new frame (hw.dll `0x101ac270`).
+    pub fn pump_read(&mut self, now: f64) {
+        self.receive(now);
+        let new_frame = self.frames.valid_sequence == 0
+            || self
+                .frames
+                .current_frame()
+                .is_none_or(|f| !self.predict.has_checked(f.sequence));
+        if new_frame {
+            self.run_prediction(now);
+        }
+    }
+
+    fn begin_frame(&mut self, now: f64) {
         self.now = now;
         // `Cbuf_Execute` of the new frame: a `wait` of the last one ends here.
         self.cbuf_wait = false;
         self.run_cbuf();
         // The clock the prediction stamps new commands with.
         self.predict.set_now(now);
+    }
+
+    fn receive(&mut self, now: f64) {
         while let Some((from, data)) = self.transport.recv() {
             if from != self.server {
                 continue;
@@ -468,9 +549,18 @@ impl<T: PacketTransport> Connection<T> {
             self.frame_times.pop_front();
         }
         self.stats.frames_in_last_second = self.frame_times.len() as u32;
+        // `CL_ReadPackets` (hw.dll `0x101a4d50`).
+        if matches!(self.state, ConnState::Signon | ConnState::InGame)
+            && now - self.last_received > f64::from(self.cvars.float("cl_timeout"))
+        {
+            self.disconnect_with(SERVER_TIMEOUT_REASON.to_string());
+        }
         self.net_graph.prune_windows(now);
         self.poll_http_downloads(now);
+    }
 
+    /// Sends what is due in the current state.
+    fn send_due(&mut self, now: f64) {
         match self.state {
             ConnState::AwaitChallenge | ConnState::AwaitConnection => {
                 if self
@@ -510,18 +600,13 @@ impl<T: PacketTransport> Connection<T> {
                         return;
                     }
                 }
-                if now >= self.next_send_at {
-                    self.send_netchan_packet(now);
-                    self.next_send_at = now + self.command_interval();
-                }
+                self.send_commands(now);
             }
             ConnState::Idle
             | ConnState::Rejected(_)
             | ConnState::Redirect(_)
             | ConnState::Disconnected(_) => {}
         }
-        // Replay the commands the server has not answered.
-        self.run_prediction(now);
     }
 
     /// `cl.paused`: the server told this client (`svc_setpause`) that the game is paused.
@@ -567,6 +652,9 @@ impl<T: PacketTransport> Connection<T> {
             intermission: false,
         };
         self.predict.update(&inputs);
+        if self.predict.take_smoothtime_reset() {
+            self.correct_cvar("cl_smoothtime", "0.1");
+        }
         if self.predict.cl_lw && self.predict.prediction().predicted {
             self.fx_local.weapon_state = self.predict.predicted_weapon_state();
             self.fx_local.holding_shield = self.predict.predicted_holding_shield();
@@ -585,14 +673,159 @@ impl<T: PacketTransport> Connection<T> {
         }
     }
 
-    /// Seconds between two netchan packets: `1 / cl_cmdrate`, with the cvar clamped to 10..100
-    /// and written back as `CL_WritePacket` does (Xash `cl_main.c`, read 2026-11-23).
+    /// `CL_Move` (hw.dll `0x101a3a40`). Every command takes the next number of the channel's
+    /// outgoing sequence, whether a packet carries it or not; a packet goes out when the
+    /// `cl_cmdrate` interval is over and the channel is clear, or in every frame to the server
+    /// of this process (`host_limitlocal 0`) and in a game for one player. It brings all the
+    /// commands numbered since the previous packet. Without a command there is only the
+    /// repeated one that keeps the channel alive, always at `cl_cmdrate`.
+    fn send_commands(&mut self, now: f64) {
+        self.check_update_cvars();
+        let in_process = matches!(self.server, PeerAddr::Loopback(_))
+            && self.cvars.float("host_limitlocal") == 0.0;
+        let due = now >= self.next_send_at && (in_process || now > self.cleartime);
+        if !self.can_move() || self.cmd_queue.is_empty() {
+            if due {
+                self.send_netchan_packet(now);
+                self.next_send_at = now + self.command_interval();
+            }
+            return;
+        }
+        while self.cmd_queue.len() > 1 {
+            self.number_command();
+            self.choke_command(now);
+        }
+        // A frame too short for a millisecond makes a command that is not worth a packet.
+        let empty = self.state == ConnState::InGame && self.cmd_queue[0].msec == 0;
+        let every_frame = in_process || self.frames.entities.max_clients == 1;
+        if !empty && (due || every_frame) {
+            self.send_netchan_packet(now);
+            self.next_send_at = now + self.command_interval();
+        } else {
+            self.number_command();
+            self.choke_command(now);
+        }
+    }
+
+    /// Corrects `cl_updaterate` and `ex_interp` out of their limits, with a console line (hw.dll
+    /// `0x101a3a40`).
+    fn check_update_cvars(&mut self) {
+        let rate = self.cvars.float("cl_updaterate");
+        if rate < MIN_UPDATERATE {
+            self.refuse_cvar(
+                "cl_updaterate",
+                format!("cl_updaterate minimum is {MIN_UPDATERATE:.6}, resetting to default (20)"),
+                "20",
+            );
+        } else if rate > MAX_UPDATERATE {
+            self.refuse_cvar(
+                "cl_updaterate",
+                format!("cl_updaterate maximum is {MAX_UPDATERATE:.6}, resetting to maximum (102)"),
+                "102",
+            );
+        } else {
+            self.refused.remove("cl_updaterate");
+        }
+        let bounds = interp_bounds(
+            self.cvars.float("cl_updaterate"),
+            self.frames.settings.spectator_or_hltv,
+        );
+        if let Some(ms) = interp_refused(self.cvars.float("ex_interp"), bounds) {
+            let way = if ms == bounds.0 { "up" } else { "down" };
+            self.refuse_cvar(
+                "ex_interp",
+                format!("ex_interp forced {way} to {ms} msec"),
+                &format!("{:.6}", ms as f32 / 1000.0),
+            );
+        } else {
+            self.refused.remove("ex_interp");
+        }
+    }
+
+    /// Prints `line` and sets the cvar to `value`. A shell that puts the refused value back in
+    /// every frame is told once.
+    fn refuse_cvar(&mut self, name: &'static str, line: String, value: &str) {
+        let refused = self.cvars.find(name).map(|c| c.value.clone());
+        if self.refused.get(name) != refused.as_ref() {
+            self.print(line);
+            self.refused.insert(name, refused.unwrap_or_default());
+        }
+        self.correct_cvar(name, value);
+    }
+
+    fn correct_cvar(&mut self, name: &'static str, value: &str) {
+        self.set_cvar(name, value);
+        self.cvar_resets.retain(|(n, _)| *n != name);
+        self.cvar_resets.push((name, value.to_string()));
+    }
+
+    /// The cvars this client corrected since the last call, with their new values: the shell
+    /// that owns the cvars takes them over.
+    pub fn take_cvar_resets(&mut self) -> Vec<(&'static str, String)> {
+        std::mem::take(&mut self.cvar_resets)
+    }
+
+    /// Whether "WARNING:  Connection Problem" ([`CONNECTION_PROBLEM_TEXT`]) is to be shown: the
+    /// server has been silent for over 15 s.
+    pub fn connection_problem(&self) -> bool {
+        self.state == ConnState::InGame && self.now < self.connection_problem_until
+    }
+
+    /// Whether a packet can carry a `clc_move`: the server described `usercmd_t`.
+    fn can_move(&self) -> bool {
+        !self.moves_suppressed && self.ctx.deltas.get("usercmd_t").is_some()
+    }
+
+    /// Stores the oldest queued command as `commands[outgoing_sequence]`.
+    fn number_command(&mut self) {
+        let Some(sequence) = self.chan.as_ref().map(|c| c.outgoing_sequence) else {
+            return;
+        };
+        if let Some(cmd) = self.cmd_queue.pop_front() {
+            self.predict.packet_sent(sequence, 1, None);
+            self.last_cmd = cmd.clone();
+            self.remember_command(sequence, cmd);
+        }
+    }
+
+    fn remember_command(&mut self, sequence: u32, cmd: GoldSrcUserCmd) {
+        if self.history.len() >= CMD_HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back((sequence, cmd));
+    }
+
+    /// The numbered command goes out with a later packet: its sequence is used up all the same.
+    fn choke_command(&mut self, now: f64) {
+        let cmd_lerp = self.command_lerp();
+        let cmdrate = self.cvars.float("cl_cmdrate");
+        let Some(chan) = self.chan.as_mut() else {
+            return;
+        };
+        let sequence = chan.outgoing_sequence;
+        chan.outgoing_sequence = sequence.wrapping_add(1);
+        self.net_graph.record_outgoing(
+            sequence,
+            0,
+            now,
+            false,
+            cmd_lerp,
+            self.last_cmd.lerp_msec,
+            cmdrate,
+        );
+    }
+
+    /// `cl_cmdbackup` as `CL_Move` reads it: truncated, 0..=8.
+    fn command_backups(&self) -> usize {
+        (self.cvars.float("cl_cmdbackup") as usize).min(MAX_CMDBACKUP)
+    }
+
+    /// Seconds between two netchan packets: `1 / cl_cmdrate`, with a cvar under 10 raised to it
+    /// and written back (hw.dll `0x101a3a40`; there is no upper limit).
     fn command_interval(&mut self) -> f64 {
         let rate = self.cvars.float("cl_cmdrate");
         if rate < MIN_CMDRATE {
-            self.cvars.set("cl_cmdrate", "10");
-        } else if rate > MAX_CMDRATE {
-            self.cvars.set("cl_cmdrate", "100");
+            self.correct_cvar("cl_cmdrate", "10");
         }
         1.0 / f64::from(self.cvars.float("cl_cmdrate"))
     }
@@ -1537,6 +1770,7 @@ impl<T: PacketTransport> Connection<T> {
                 self.state = ConnState::Signon;
                 self.signon_num = 0;
                 self.chan = Some(NetChan::new(FRAGMENT_C2S_SIZE));
+                self.last_received = self.now;
                 self.net_graph.reset();
                 self.next_send_at = f64::NEG_INFINITY;
                 self.send_stringcmd("new");
@@ -1585,6 +1819,7 @@ impl<T: PacketTransport> Connection<T> {
                 return;
             }
         };
+        self.last_received = now;
         self.ctx.last_incoming_seq = (incoming.sequence & 0xFF) as u8;
         let updaterate = self.cvars.float("cl_updaterate").clamp(10.0, 102.0);
         self.net_graph.record_incoming(
@@ -2056,7 +2291,8 @@ impl<T: PacketTransport> Connection<T> {
         self.movevars = None;
         self.frame_times.clear();
         self.cmd_queue.clear();
-        self.sent_cmds.clear();
+        self.history.clear();
+        self.last_sent_sequence = 0;
         self.pending_voice.clear();
         self.view_angle_updates.clear();
         self.view_entity = None;
@@ -2106,12 +2342,60 @@ impl<T: PacketTransport> Connection<T> {
 
     // ---- sending -----------------------------------------------------------------------
 
-    /// One netchan packet: `clc_move` with the queued commands (or the last command repeated
-    /// with `msec = 0`) plus up to two backups, then `clc_delta` when there is a delta base.
+    /// The interpolation part of a command as the net graph draws it.
+    fn command_lerp(&self) -> f32 {
+        let interp = self.frames.settings.interp;
+        if interp > 0.001 && self.frames.clock.time > 0.0 {
+            ((self.frames.clock.time - self.frames.clock.mtime[0]) / f64::from(interp))
+                .clamp(0.0, 3.0) as f32
+        } else {
+            (f32::from(self.last_cmd.lerp_msec) / 100.0).clamp(0.0, 3.0)
+        }
+    }
+
+    /// One netchan packet: `clc_move` with every command numbered since the previous packet (or
+    /// the last command repeated with `msec = 0`) and `cl_cmdbackup` older ones, then
+    /// `clc_delta` when there is a delta base.
     fn send_netchan_packet(&mut self, now: f64) {
+        if self.can_move() {
+            while self.cmd_queue.len() > 1 {
+                self.number_command();
+                self.choke_command(now);
+            }
+            if self.cmd_queue.is_empty() {
+                let held = GoldSrcUserCmd {
+                    msec: 0,
+                    ..self.last_cmd.clone()
+                };
+                if let Some(sequence) = self.chan.as_ref().map(|c| c.outgoing_sequence) {
+                    self.predict.packet_sent(sequence, 0, Some(held.clone()));
+                    self.remember_command(sequence, held);
+                }
+            } else {
+                self.number_command();
+            }
+        }
+        let backups = self.command_backups();
+        let cmd_lerp = self.command_lerp();
+        if now >= self.packet_loss_at {
+            self.packet_loss = self.net_graph.recent_loss();
+            self.packet_loss_at = now + 1.0;
+        }
         let Some(chan) = self.chan.as_mut() else {
             return;
         };
+        if self.state == ConnState::InGame
+            && chan
+                .outgoing_sequence
+                .wrapping_sub(chan.incoming_acknowledged)
+                >= UPDATE_MASK
+            && now - self.last_received > CONNECTION_PROBLEM_SECS
+        {
+            // No update to ask a delta from any more: the next one comes whole.
+            self.connection_problem_until = now + 1.0;
+            self.last_entity_seq = None;
+            self.frames.valid_sequence = 0;
+        }
         let mut unreliable = MsgWriter::new();
 
         if let Some(schema) = self
@@ -2120,58 +2404,26 @@ impl<T: PacketTransport> Connection<T> {
             .get("usercmd_t")
             .filter(|_| !self.moves_suppressed)
         {
-            let max_take = self.cmd_queue.len().min(MAX_NEW_CMDS);
-            let take = if max_take == 0 {
-                0
-            } else {
-                let newest_first_all: Vec<GoldSrcUserCmd> = self
-                    .cmd_queue
-                    .iter()
-                    .take(max_take)
-                    .rev()
-                    .chain(self.sent_cmds.iter())
-                    .cloned()
-                    .collect();
-                let backups = self.sent_cmds.len() as u8;
-                let mut fit = max_take;
-                while fit > 1
-                    && clc_move_body_len(schema, backups, &newest_first_all[max_take - fit..]) > 255
-                {
-                    fit -= 1;
-                }
-                fit
-            };
-            let mut new_cmds: Vec<GoldSrcUserCmd> = self.cmd_queue.drain(..take).collect();
-            // The prediction learns which packet carries which commands (the
-            // server acknowledges packets).
-            let mut placeholder = None;
-            match new_cmds.last() {
-                Some(last) => self.last_cmd = last.clone(),
-                None => {
-                    let held = GoldSrcUserCmd {
-                        msec: 0,
-                        ..self.last_cmd.clone()
-                    };
-                    placeholder = Some(held.clone());
-                    new_cmds.push(held);
-                }
-            }
-            self.predict
-                .packet_sent(chan.outgoing_sequence, take, placeholder);
-
-            let cmds_newest_first: Vec<GoldSrcUserCmd> = new_cmds
+            let new = self
+                .history
+                .iter()
+                .filter(|(sequence, _)| *sequence > self.last_sent_sequence)
+                .count()
+                .min(MAX_MOVE_CMDS - backups);
+            let cmds_newest_first: Vec<GoldSrcUserCmd> = self
+                .history
                 .iter()
                 .rev()
-                .chain(self.sent_cmds.iter())
-                .cloned()
+                .take(new + backups)
+                .map(|(_, cmd)| cmd.clone())
                 .collect();
             let mut mv = MsgWriter::new();
             write_clc_move(
                 &mut mv,
                 schema,
                 chan.outgoing_sequence,
-                0,
-                self.sent_cmds.len() as u8,
+                self.packet_loss,
+                (cmds_newest_first.len() - new) as u8,
                 &cmds_newest_first,
             );
             let mut mv = mv.into_bytes();
@@ -2181,11 +2433,8 @@ impl<T: PacketTransport> Connection<T> {
                 mv[2] ^= 0xFF;
             }
             unreliable.write_bytes(&mv);
-            for cmd in new_cmds {
-                self.sent_cmds.push_front(cmd);
-            }
-            self.sent_cmds.truncate(MAX_BACKUP_CMDS);
         }
+        self.last_sent_sequence = chan.outgoing_sequence;
 
         if let Some(seq) = self.forced_delta_seq.or(self.last_entity_seq)
             && !self.delta_suppressed
@@ -2207,15 +2456,10 @@ impl<T: PacketTransport> Connection<T> {
             None => chan.build_packet(&unreliable.into_bytes()),
         };
         let lerp_msec = self.last_cmd.lerp_msec;
-        let interp = self.frames.settings.interp;
-        let cmd_lerp = if interp > 0.001 && self.frames.clock.time > 0.0 {
-            ((self.frames.clock.time - self.frames.clock.mtime[0]) / f64::from(interp))
-                .clamp(0.0, 3.0) as f32
-        } else {
-            (f32::from(lerp_msec) / 100.0).clamp(0.0, 3.0)
-        };
         let cmdrate = self.cvars.float("cl_cmdrate");
         self.send(&packet, now);
+        self.cleartime =
+            self.cleartime.max(now) + (packet.len() + UDP_HEADER_BYTES) as f64 / CLIENT_RATE;
         self.net_graph.record_outgoing(
             outgoing_seq,
             packet.len(),
@@ -2664,11 +2908,12 @@ mod fx_tests {
             });
         }
         conn.send_netchan_packet(1.0);
-        assert!(
-            !conn.cmd_queue.is_empty(),
-            "overflow cmds kept for next packet"
-        );
-        assert!(conn.cmd_queue.len() < 16, "at least some cmds were sent");
+        // Every command has its number (hw.dll `0x101a3a40`), so the ones the one-byte length
+        // leaves no room for are lost, not sent later under a number of another command.
+        assert!(conn.cmd_queue.is_empty());
+        assert_eq!(conn.chan.as_ref().unwrap().outgoing_sequence, 17);
+        assert_eq!(conn.net_graph().outgoing_sample(15).bytes, 0);
+        assert!((100..400).contains(&conn.net_graph().outgoing_sample(16).bytes));
     }
 
     #[test]

@@ -174,7 +174,8 @@ fn gap_216_app_render_cam_ignores_bob_while_viewmodel_moves_with_bob() {
     // Hold +forward in lockstep until `app_bob` accumulates a strong non-zero walk bob.
     app_zero.input_state.apply_action_input("forward", true);
     app_bob.input_state.apply_action_input("forward", true);
-    for _ in 0..80 {
+    // The first round's 2 s of freeze time come first.
+    for _ in 0..160 {
         app_zero.render_and_step(None);
         app_bob.render_and_step(None);
         if app_bob.frame_view.bob.abs() > 2.5 {

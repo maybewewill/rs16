@@ -30,8 +30,14 @@ use cs_vfs::Vfs;
 
 /// One server frame, in seconds (the engine's 100 Hz).
 pub const FRAME_SECS: f64 = 0.01;
+/// The longest frame (`host_frametime` is at most this, hw.dll `0x101d43d0`): a longer hitch is
+/// not caught up.
+pub const MAX_FRAME_SECS: f64 = 0.25;
 /// Frames [`LocalGame::start`] runs at most while the client signs on.
 const SIGNON_FRAMES: usize = 2000;
+/// Frames it runs once the client is in the game: `JoiningThink` runs with the player's commands,
+/// and opens the team menu in the second. A `jointeam` that comes before that menu is undone by it.
+const JOIN_FRAMES: usize = 2;
 
 /// What a local game starts with.
 #[derive(Debug, Clone)]
@@ -536,10 +542,10 @@ impl LocalServer {
         }
     }
 
-    fn frame(&mut self, net: &mut dyn PacketTransport, now: f64) {
+    fn frame(&mut self, net: &mut dyn PacketTransport, now: f64, limit_local: bool) {
         match self {
-            Self::Vanilla(s) => s.frame(net, now),
-            Self::Modded(s) => s.frame(net, now),
+            Self::Vanilla(s) => s.listen_frame(net, now, limit_local),
+            Self::Modded(s) => s.listen_frame(net, now, limit_local),
         }
     }
 
@@ -848,6 +854,7 @@ impl LocalGame {
         for _ in 0..SIGNON_FRAMES {
             local.step();
             if local.conn.state() == &ConnState::InGame {
+                local.run_frames(JOIN_FRAMES);
                 return Ok(local);
             }
             if local.conn.state().is_terminal() {
@@ -860,12 +867,26 @@ impl LocalGame {
         ))
     }
 
-    /// Runs one frame: the client sends what it has, then the server runs 10 ms and answers.
-    /// The clock is whole frames, so it never drifts.
+    /// Runs one frame of 10 ms. The clock is whole frames, so it never drifts.
     pub fn step(&mut self) {
-        self.conn.pump(self.now);
-        self.now = ((self.now / FRAME_SECS).round() + 1.0) * FRAME_SECS;
-        self.server.frame(&mut self.net, self.now);
+        self.run_to(((self.now / FRAME_SECS).round() + 1.0) * FRAME_SECS);
+    }
+
+    /// Runs one frame of `dt` seconds, the client's and the server's, at most
+    /// [`MAX_FRAME_SECS`] long.
+    pub fn frame(&mut self, dt: f64) {
+        let dt = if dt.is_finite() { dt } else { 0.0 };
+        self.run_to(self.now + dt.clamp(0.0, MAX_FRAME_SECS));
+    }
+
+    /// `Host_Frame` of a listen server (hw.dll `0x101d43d0`): the client sends the command of
+    /// the frame, the server runs it and answers, the client reads the answer and predicts.
+    fn run_to(&mut self, now: f64) {
+        self.now = now;
+        self.conn.pump_send(now);
+        let limit_local = self.conn.cvars().float("host_limitlocal") != 0.0;
+        self.server.frame(&mut self.net, now, limit_local);
+        self.conn.pump_read(now);
         // A map change the game asked for (`CHANGE_LEVEL`), done as the console's `changelevel`.
         if let Some(name) = self.server.take_pending_change_level() {
             self.change_level(&name);

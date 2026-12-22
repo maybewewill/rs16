@@ -5,12 +5,11 @@ use std::sync::{Arc, Mutex};
 
 use cs_clientcore::resources::{ResourceFiles, res_type};
 use cs_clientcore::{
-    CMD_STUFFTEXT_OK, ConnState, Connection, ConnectionConfig, ConsistencyPolicy, MAX_CMDRATE,
-    MIN_CMDRATE,
+    CMD_STUFFTEXT_OK, ConnState, Connection, ConnectionConfig, ConsistencyPolicy, MIN_CMDRATE,
 };
 use cs_proto48::bitbuf::{MsgReader, MsgWriter};
 use cs_proto48::crypto::{com_munge2, com_unmunge, md5_hex};
-use cs_proto48::delta::DeltaRegistry;
+use cs_proto48::delta::{DeltaRegistry, GoldSrcUserCmd};
 use cs_proto48::handshake::{encode_s2c_challenge, encode_s2c_connection};
 use cs_proto48::messages::{
     ClcMessage, ResourceEntry, ServerInfoMsg, parse_clc_stream, svc, write_svc_print,
@@ -933,16 +932,147 @@ fn packets_over(rate: &str, seconds: usize) -> usize {
 
 #[test]
 fn cmd_rate_bounds_clc_move() {
-    // A rate under 10 is raised to 10, one over 100 lowered to 100, a rate in range is kept.
+    // A rate under 10 is raised to 10 and any other kept: hw.dll `0x101a3a40` has no upper
+    // limit (this test used to expect 100, a limit of other engines).
     // The window opens after the first packet, so a count is the rate give or take one.
     let within = |count: usize, rate: usize| count + 1 >= rate && count <= rate + 1;
     let low = packets_over("1", 2);
     assert!(within(low, 20), "{low}");
-    let high = packets_over("1000", 1);
-    assert!(within(high, MAX_CMDRATE as usize), "{high}");
+    let high = packets_over("250", 1);
+    // On the 1 ms grid some of the 4 ms intervals take 5 steps.
+    assert!((240..=251).contains(&high), "{high}");
     let mid = packets_over("30", 1);
     assert!(within(mid, 30), "{mid}");
     assert_eq!(MIN_CMDRATE as usize, 10);
+}
+
+/// `(packet sequence, new commands, backups, msec of every command newest first)` of the packets
+/// a client sends that makes one command per frame of `dt` seconds.
+fn moves_over(cvars: &[(&str, &str)], frames: usize, dt: f64) -> Vec<(u32, usize, u8, Vec<u8>)> {
+    let (mut server, mut conn) = new_pair(config());
+    let mut now = handshake(&mut server, &mut conn);
+    for (name, value) in cvars {
+        conn.set_cvar(name, value);
+    }
+    let schema = server.reg.get("usercmd_t").unwrap().clone();
+    let mut moves = Vec::new();
+    for i in 0..frames {
+        now += dt;
+        conn.queue_cmd(GoldSrcUserCmd {
+            msec: 1 + (i % 200) as u8,
+            ..GoldSrcUserCmd::default()
+        });
+        conn.pump(now);
+        for raw in server.recv_raw() {
+            let inc = server.chan.process_packet(&raw).unwrap().unwrap();
+            for m in parse_clc_stream(&inc.payload, &schema, inc.sequence).unwrap() {
+                if let ClcMessage::Move {
+                    num_backup, cmds, ..
+                } = m
+                {
+                    let new = cmds.len() - usize::from(num_backup);
+                    let msecs = cmds.iter().map(|c| c.msec).collect();
+                    moves.push((inc.sequence, new, num_backup, msecs));
+                }
+            }
+        }
+    }
+    moves
+}
+
+/// The frame time of retail at `fps_max 100` on a 1 ms clock grid, as captured.
+const RETAIL_FRAME: f64 = 0.009_950_249;
+
+#[test]
+fn every_command_uses_a_sequence_and_a_packet_brings_those_since_the_last() {
+    // hw.dll `0x101a3a40`, and the retail capture: at `cl_cmdrate` 60 and 100 every second
+    // frame sends, the sequence steps by 2, and a packet has 2 new commands and 2 backups.
+    for rate in ["60", "100"] {
+        let moves = moves_over(
+            &[("host_limitlocal", "1"), ("cl_cmdrate", rate)],
+            60,
+            RETAIL_FRAME,
+        );
+        let steady = &moves[3..];
+        assert!(steady.len() > 20, "{}", moves.len());
+        for (a, b) in steady.iter().zip(&steady[1..]) {
+            assert_eq!(b.0, a.0 + 2, "rate {rate}");
+            assert_eq!((b.1, b.2), (2, 2));
+            assert_eq!(b.3[2..], a.3[..2], "the backups are the previous packet's");
+        }
+    }
+    // Over the frame rate every frame sends one new command.
+    let moves = moves_over(
+        &[("host_limitlocal", "1"), ("cl_cmdrate", "101")],
+        60,
+        RETAIL_FRAME,
+    );
+    for (a, b) in moves[3..].iter().zip(&moves[4..]) {
+        assert_eq!((b.0, b.1, b.2), (a.0 + 1, 1, 2));
+    }
+}
+
+#[test]
+fn cl_cmdbackup_is_limited_to_0_to_8_and_the_newest_commands_win() {
+    for (value, want) in [("0", 0), ("4", 4), ("20", 8), ("-3", 0)] {
+        let moves = moves_over(
+            &[
+                ("host_limitlocal", "1"),
+                ("cl_cmdrate", "100"),
+                ("cl_cmdbackup", value),
+            ],
+            40,
+            RETAIL_FRAME,
+        );
+        assert_eq!(moves.last().unwrap().2, want, "cl_cmdbackup {value}");
+    }
+    // 100 commands between two packets: 62 less the backups go out, the newest ones.
+    let moves = moves_over(
+        &[("host_limitlocal", "1"), ("cl_cmdrate", "10")],
+        250,
+        0.001,
+    );
+    let m = moves.iter().find(|m| m.1 > 50).expect("a full packet");
+    assert_eq!((m.1, m.2), (60, 2));
+    assert!(m.3.windows(2).all(|w| w[0] == w[1] + 1), "{:?}", m.3);
+}
+
+#[test]
+fn the_server_of_this_process_gets_a_packet_every_frame() {
+    // `host_limitlocal 0`: `cl_cmdrate` does not hold commands back.
+    let moves = moves_over(&[("cl_cmdrate", "20")], 40, 0.005);
+    assert_eq!(moves.len(), 40);
+    assert!(moves[3..].iter().all(|m| (m.1, m.2) == (1, 2)));
+}
+
+#[test]
+fn the_move_tells_the_share_of_lost_updates() {
+    let (mut server, mut conn) = new_pair(config());
+    let mut now = handshake(&mut server, &mut conn);
+    let mut loss_after = |lost: u32| {
+        server.chan.outgoing_sequence += lost;
+        server.send_reliable(&[]);
+        // The count is made once a second.
+        for _ in 0..2 {
+            now += 1.01;
+            conn.pump(now);
+        }
+        server
+            .recv_clc()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| match m {
+                ClcMessage::Move { packet_loss, .. } => Some(packet_loss),
+                _ => None,
+            })
+            .next_back()
+            .expect("a clc_move")
+    };
+    assert_eq!(loss_after(0), 0);
+    // 16 and then 19 of the last 64 updates: cut, not rounded, and never over 100.
+    assert_eq!(loss_after(16), 25);
+    assert_eq!(loss_after(3), 29);
+    assert_eq!(loss_after(200), 98);
 }
 
 #[test]
@@ -952,7 +1082,7 @@ fn cmd_rate_is_clamped_in_the_cvar_too() {
     conn.set_cvar("cl_cmdrate", "5000");
     now += 0.5;
     conn.pump(now);
-    assert_eq!(conn.cvars().string("cl_cmdrate"), "100");
+    assert_eq!(conn.cvars().string("cl_cmdrate"), "5000", "no upper limit");
     conn.set_cvar("cl_cmdrate", "0");
     now += 0.5;
     conn.pump(now);

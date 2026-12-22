@@ -388,8 +388,10 @@ fn a_teleport_snaps() {
     assert_eq!(check.ack, 10);
     assert!((check.error - 3.0).abs() < 1e-3 && !check.teleport);
     assert!((p.prediction().prediction_error.x - 3.0).abs() < 1e-3);
-    // Nothing is in flight: the view is the server's frame.
-    assert!(!p.prediction().predicted);
+    // Nothing is in flight: the prediction is the server's frame, smoothed all the same (hw.dll
+    // `0x101ab760` with `repredicting` runs its end without a command, as on a listen server).
+    assert!(p.prediction().predicted);
+    assert!(p.prediction().simorg.x < off.x - 1.0);
 
     // A teleport: the server puts the player 500 units away. No error is kept and the view
     // takes the server's place at once.
@@ -423,12 +425,14 @@ fn a_teleport_snaps() {
 }
 
 #[test]
-fn a_small_error_is_smoothed_on_a_remote_server_and_not_on_a_local_one() {
+fn a_small_error_is_smoothed_unless_the_game_is_for_one_player() {
+    // hw.dll `0x101ac270` asks for `cl.maxclients != 1` and not where the server is; the test
+    // expected no smoothing on a local server.
     let precache = bare::precache();
     let spawn = Vec3::new(0.0, 0.0, 36.03125);
     let frame1 = bare::frame(1, spawn, vec![bare::local_state(1)]);
 
-    for (local, smoothed) in [(true, false), (false, true)] {
+    for (local, max_clients, smoothed) in [(true, 4, true), (false, 4, true), (true, 1, false)] {
         let mut p = Predictor::new();
         p.set_world(Some(bare::world()));
         bare::run_walk(&mut p, 10, &frame1, &precache, local);
@@ -443,20 +447,23 @@ fn a_small_error_is_smoothed_on_a_remote_server_and_not_on_a_local_one() {
         p.set_now(0.11);
         p.push_cmd(walk(10, IN_FORWARD, 250.0, 0.0, 0.0));
         p.packet_sent(11, 1, None);
-        p.update(&bare::inputs(
-            0.11,
-            10,
-            12,
-            Some(&frame2),
-            &precache,
-            &[],
-            local,
-        ));
+        p.update(&PredictInputs {
+            max_clients,
+            ..bare::inputs(0.11, 10, 12, Some(&frame2), &precache, &[], local)
+        });
         let view = p.prediction().simorg;
+        let target = p.predicted_origin(11).unwrap();
         // Unsmoothed, the view is on the server's line (y = 2); smoothed it has moved only a
         // part of the way from where it was (y = 0) towards it.
         if smoothed {
-            assert!(view.y < 1.0, "smoothed: {view:?} (was {seen:?})");
+            // A tenth of `cl_smoothtime` is over: a tenth of the way on every axis, so the
+            // player's own step forward lags too (`0x101ab760`).
+            let want = seen + (target - seen) * 0.1;
+            assert!(
+                (view - want).length() < 1e-3,
+                "{view:?}, not {want:?} (was {seen:?})"
+            );
+            assert!(target.x - view.x > 0.1, "{target:?} {view:?}");
         } else {
             assert!((view.y - 2.0).abs() < 0.5, "not smoothed: {view:?}");
         }
@@ -1386,6 +1393,7 @@ fn two_player_head_stack_boost_and_runboost_over_50ms_rtt() {
     let rig = Rig {
         game: CsGame::new(),
         actions: Vec::new(),
+        commands_run: Vec::new(),
     };
     let mut cvars = CVarRegistry::new_with_defaults();
     let _ = cvars.set("mp_freezetime", "0");

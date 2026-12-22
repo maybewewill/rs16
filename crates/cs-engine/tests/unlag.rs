@@ -130,6 +130,14 @@ fn joined(h: &mut Harness, name: &str) -> Probe {
     probe
 }
 
+/// The shooter reads what the server just sent before its next command goes out, so that without a
+/// hold its ping is 0. A client in the game sends before it reads (hw.dll `Host_Frame`
+/// `0x101d43d0`), and at one client frame per server frame that alone would be a frame of ping,
+/// and a jump to a long hold an unsteady ping, which counts as none (`SV_CalcClientTime`).
+fn read_answer(shooter: &mut Probe, now: f64) {
+    shooter.core_mut().pump_read(now);
+}
+
 fn cmd(msec: u8, lerp: i16) -> GoldSrcUserCmd {
     GoldSrcUserCmd {
         msec,
@@ -242,6 +250,7 @@ fn round(
         }
         h.now = at;
         if pump_all || i == 0 {
+            read_answer(shooter, at - FRAME);
             shooter.pump(at);
             target.pump(at);
         }
@@ -331,6 +340,7 @@ fn run(scn: &Scenario) -> Outcome {
         put_target(&mut h, lane, pos(t), health_at(t));
         shooter.queue_cmd(cmd(10, scn.lerp));
         h.step(&mut [&mut shooter, &mut target], 1);
+        read_answer(&mut shooter, h.now);
     }
     h.now = warm_end - FRAME;
     put_target(&mut h, lane, pos(warm_end), health_at(warm_end));

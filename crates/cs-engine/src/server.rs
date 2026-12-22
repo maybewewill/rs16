@@ -30,7 +30,7 @@ use crate::signon::{
     MAX_SIGNON_BUFFER, SPAWN_TAIL_MAX, UserInfoEntry, move_vars, munged_map_crc, public_userinfo,
     write_new_stage, write_spawn_baselines, write_spawn_stage, write_spawn_tail_with_voice,
 };
-use crate::usercmd::TokenBucket;
+use crate::usercmd::{TokenBucket, uncovered_drops};
 use crate::world::WorldLinks;
 use crate::world::consts::{EF_MUZZLEFLASH, EF_NOINTERP, MOVETYPE_WALK, SOLID_SLIDEBOX};
 
@@ -132,6 +132,8 @@ pub struct Server<G: GameDll> {
     /// Real time of the latest frame, as the host gave it. Network timers (timeouts, rates,
     /// pings, challenge buckets) run on it; nothing the game sees does.
     pub(crate) real_time: f64,
+    /// The client on the loopback gets an update in every frame ([`Server::listen_frame`]).
+    pub(crate) local_every_frame: bool,
     /// Simulation time (HLDS `sv.time`): [`SV_TIME_AT_MAP_START`] when a map is activated, plus
     /// the frame time after each physics pass. What the game sees as `EngineApi::time`.
     pub(crate) sv_time: f64,
@@ -459,6 +461,7 @@ impl<G: GameDll> Server<G> {
             spawn_count: 1,
             next_userid: 1,
             real_time: 0.0,
+            local_every_frame: false,
             sv_time: SV_TIME_AT_MAP_START,
             frametime: 0.0,
             warned_movetypes: BTreeSet::new(),
@@ -654,16 +657,36 @@ impl<G: GameDll> Server<G> {
     /// A call whose `now` is not finite or earlier than the previous frame's, and any call after
     /// [`shutdown`](Self::shutdown), does nothing but count in `NetStats::frames_skipped`.
     pub fn frame(&mut self, net: &mut dyn PacketTransport, now: f64) {
+        self.local_every_frame = false;
+        let real_dt = now - self.real_time;
+        // Retail `swds.dll:FUN_101d2040` (`0x101d221e`): skip early frames when `dt < 1.0 / (ticrate + 1.0)`.
+        let ticrate = f64::from(self.cvars.get_f32("sys_ticrate"));
+        if (0.0..f64::INFINITY).contains(&real_dt)
+            && ticrate.is_finite()
+            && ticrate > 0.0
+            && real_dt < 1.0 / (ticrate + 1.0)
+            && !self.shutting_down
+        {
+            return;
+        }
+        self.run_frame(net, now);
+    }
+
+    /// [`frame`](Self::frame) for a server in the client's process: one per rendered frame,
+    /// however short, as `sys_ticrate` holds back only a dedicated server (hw.dll
+    /// `0x101d4483`). Unless `limit_local` (`host_limitlocal`), the client on the loopback is
+    /// sent an update in every frame, whatever its `cl_updaterate` and rate (`0x1020d83a`).
+    pub fn listen_frame(&mut self, net: &mut dyn PacketTransport, now: f64, limit_local: bool) {
+        self.local_every_frame = !limit_local;
+        self.run_frame(net, now);
+    }
+
+    fn run_frame(&mut self, net: &mut dyn PacketTransport, now: f64) {
         if self.shutting_down || !now.is_finite() || now < self.real_time {
             self.net_stats.frames_skipped += 1;
             return;
         }
         let real_dt = now - self.real_time;
-        // Retail `swds.dll:FUN_101d2040` (`0x101d221e`): skip early frames when `dt < 1.0 / (ticrate + 1.0)`.
-        let ticrate = f64::from(self.cvars.get_f32("sys_ticrate"));
-        if ticrate.is_finite() && ticrate > 0.0 && real_dt < 1.0 / (ticrate + 1.0) {
-            return;
-        }
         #[cfg(not(target_arch = "wasm32"))]
         let frame_wall_start = std::time::Instant::now();
         self.real_time = now;
@@ -950,6 +973,11 @@ impl<G: GameDll> Server<G> {
 
     pub fn rcon_password(&self) -> &str {
         self.cvars.get_str("rcon_password")
+    }
+
+    /// `sv.time`: the seconds the game has run on this map.
+    pub fn sv_time(&self) -> f64 {
+        self.sv_time
     }
 
     pub fn map_name(&self) -> &str {
@@ -1500,10 +1528,7 @@ impl<G: GameDll> Server<G> {
     fn handle_netchan(&mut self, slot: u8, data: &[u8]) {
         let index = usize::from(slot);
         let incoming = match self.clients[index].chan.process_packet(data) {
-            Ok(Some(incoming)) => {
-                self.clients[index].note_packet_loss(incoming.dropped);
-                incoming
-            }
+            Ok(Some(incoming)) => incoming,
             // A duplicate or out-of-order datagram.
             Ok(None) => {
                 self.net_stats.datagrams_rejected += 1;
@@ -1530,6 +1555,7 @@ impl<G: GameDll> Server<G> {
         };
         // Losses are replayed once per packet, by its first `clc_move`.
         let mut dropped = incoming.dropped;
+        let mut loss_noted = false;
         let completed_file_stream = incoming.completed_file_stream;
         let payloads = std::iter::once(incoming.payload).chain(incoming.completed_normal_stream);
         for payload in payloads {
@@ -1571,7 +1597,11 @@ impl<G: GameDll> Server<G> {
                     ClcMessage::Move {
                         num_backup, cmds, ..
                     } => {
-                        let lost = std::mem::take(&mut dropped);
+                        let new_cmds = cmds.len().saturating_sub(usize::from(num_backup));
+                        let lost = uncovered_drops(std::mem::take(&mut dropped), new_cmds);
+                        if !std::mem::replace(&mut loss_noted, true) {
+                            self.clients[index].note_packet_loss(lost);
+                        }
                         self.handle_move(slot, &cmds, num_backup, lost, incoming.sequence);
                     }
                     ClcMessage::Delta(seq) => self.clients[index].delta_seq = Some(seq),
@@ -1591,6 +1621,9 @@ impl<G: GameDll> Server<G> {
                     _ => {}
                 }
             }
+        }
+        if !loss_noted {
+            self.clients[index].note_packet_loss(incoming.dropped);
         }
         if let Some(stream) = completed_file_stream
             && !self.clients[index].is_free()

@@ -74,8 +74,7 @@ impl Default for ClientCvars {
 impl ClientCvars {
     /// The cvars the connection needs, with their defaults.
     ///
-    /// `cl_updaterate` defaults to `"60"` for smooth modern snapshot delivery (clamped cleanly
-    /// against `ex_interp` in `InterpSettings::apply_cvars`).
+    /// `cl_updaterate` defaults to `"60"`.
     /// Deviations kept for `cs-probe` userinfo compatibility: `rate` 30000,
     /// `topcolor`/`bottomcolor` 30/6, `model` `gordon`, `cl_dlmax` 512.
     pub fn new() -> Self {
@@ -86,6 +85,10 @@ impl ClientCvars {
         let table: &[(&str, &str, u32)] = &[
             ("cl_updaterate", "60", userinfo),
             ("cl_cmdrate", "60", CVAR_ARCHIVE),
+            // hw.dll `0x101a3a40`: commands of earlier packets repeated in each packet.
+            ("cl_cmdbackup", "2", CVAR_ARCHIVE),
+            // hw.dll `0x101a3a40`: 0 sends a packet every frame to the server of this process.
+            ("host_limitlocal", "0", 0),
             ("rate", "30000", userinfo | CVAR_FILTERABLE),
             ("ex_interp", "0.1", CVAR_ARCHIVE | CVAR_FILTERABLE),
             ("cl_lw", "1", userinfo),

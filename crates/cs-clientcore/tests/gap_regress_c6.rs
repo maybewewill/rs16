@@ -157,9 +157,11 @@ fn gap_110_prediction_error_smooths_offset_linearly_without_velocity_drag() {
         }
     }
 
-    // Remote server with `cl_smoothtime = 0.1`: X moves forward at full speed while Y receives a
-    // +10.0u server correction. X MUST NOT experience velocity drag toward `lastorigin`, while
-    // Y error offset decays linearly from 0.0 toward 10.0 over `0.1s`!
+    // `cl_smoothtime = 0.1` and a server correction of +10.0u in Y. hw.dll `0x101ab760` moves
+    // the view in every frame by `1 - correction_time / cl_smoothtime` of the way from the last
+    // view to the predicted place, so what is left of the error is the product of the shares
+    // not gone: 0.9, 0.9 * 0.8, ... The test expected a linear decay of the offset, which is
+    // another engine's. The player stands still in X here.
     let mut p = Predictor::new();
     p.set_world(Some(world.clone()));
     p.set_settings(PredictSettings {
@@ -193,7 +195,7 @@ fn gap_110_prediction_error_smooths_offset_linearly_without_velocity_drag() {
     let pred2_x = p.predicted_origin(2).unwrap().x;
     assert!(
         (sim_at_10ms.x - pred2_x).abs() < 1e-3,
-        "X movement must be 100% undamped during Y correction: sim={} vs pred={}",
+        "X has no error to correct: sim={} vs pred={}",
         sim_at_10ms.x,
         pred2_x
     );
@@ -219,14 +221,14 @@ fn gap_110_prediction_error_smooths_offset_linearly_without_velocity_drag() {
         let unsmoothed_x = p.predicted_origin(seq).unwrap().x;
         assert!(
             (sim.x - unsmoothed_x).abs() < 1e-3,
-            "step {step}: X velocity must never be dragged toward lastorigin"
+            "step {step}: X has no error to correct"
         );
         seq += 1;
     }
     let sim_at_50ms = p.prediction().simorg;
     assert!(
-        (sim_at_50ms.y - 5.0).abs() < 0.5,
-        "at 50ms of 100ms smoothtime, Y offset should be ~5.0, got {}",
+        (sim_at_50ms.y - 10.0 * (1.0 - 0.9 * 0.8 * 0.7 * 0.6 * 0.5)).abs() < 0.05,
+        "at 50ms of 100ms smoothtime, Y offset should be 8.488, got {}",
         sim_at_50ms.y
     );
 

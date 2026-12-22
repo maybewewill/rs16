@@ -3,8 +3,8 @@
 //! that limits string commands. The server glue for `clc_move`, `setinfo` and bad moves is the
 //! `impl Server` block below.
 //!
-//! The loss replay rule is a working assumption (recalled HLDS behaviour), not verified against a
-//! real server. The `random_seed` handed to the game is ReHLDS's (`SV_ParseMove`,
+//! The loss replay rule is `SV_ParseMove` of build 10210 (hw.dll `0x1021b030`), see
+//! [`uncovered_drops`]. The `random_seed` handed to the game is ReHLDS's (`SV_ParseMove`,
 //! `SV_RunDroppedCmds`, `SV_RunCmd`, `rehlds/engine/sv_user.cpp`, read 2026-11-22), see
 //! [`select_cmds_with_seeds`].
 
@@ -22,8 +22,9 @@ use crate::world::consts::{FL_FROZEN, SOLID_NOT};
 pub(crate) const MAX_FAKE_MOVES_PER_DRAIN: usize = 4096;
 /// Movement time, in milliseconds, a client may bank ahead of the commands it sends.
 pub const MAX_BANKED_MS: f64 = 500.0;
-/// From this many dropped packets on, lost commands are no longer replayed.
-pub const MAX_DROPPED_REPLAY: u32 = 20;
+/// From this many missing commands on, lost commands are no longer replayed (`net_drop < 24` in
+/// hw.dll `0x1021b030`).
+pub const MAX_DROPPED_REPLAY: u32 = 24;
 /// Consecutive unparsable payloads from an active client after which it is dropped.
 pub const MAX_CONSECUTIVE_BAD_MOVES: u32 = 32;
 /// String commands (other than the sign-on ones) a client may send per second, sustained.
@@ -62,6 +63,15 @@ impl MsecBudget {
         self.banked_ms = (self.banked_ms - granted).max(0.0);
         granted as u8
     }
+}
+
+/// The commands missing before a `clc_move` that carries `new_cmds` new ones, when the packet's
+/// sequence skipped `skipped` numbers. A client numbers every command, also one it does not send
+/// at once, so the skipped numbers of the commands this packet brings are not losses:
+/// `net_drop += 1 - numcmds` (hw.dll `0x1021b030`).
+pub fn uncovered_drops(skipped: u32, new_cmds: usize) -> u32 {
+    let new_cmds = u32::try_from(new_cmds).unwrap_or(u32::MAX);
+    skipped.saturating_add(1).saturating_sub(new_cmds)
 }
 
 /// The commands to run for one `clc_move`, oldest first. `cmds_newest_first` holds the new
