@@ -1,6 +1,7 @@
 //! D4 behavioural regression tests for `app.rs` seams:
 //! - GAP-157: `m_filter` single-pass average (no 1.5x double-count), same-frame `usercmd` angle
-//!   sync, `m_customaccel` mode 2 (no 45.45x `m_yaw`/`m_pitch` double-multiply), `pow(exp - 1.0)`.
+//!   sync, `m_customaccel` as in `client.dll` `0x10035f30` (mode 2 applies `m_yaw`/`m_pitch`
+//!   twice, the exponent is used as it is).
 //! - GAP-221: `load_window_icon` prefers `resource/game.tga` -> `game.tga` -> embedded fallback.
 //! - GAP-222: Live GPU backend switch rebuilds `egui::Context` and clears/rebuilds all texture
 //!   caches (`hud_sprites`, `vgui_bank`, `bg_texture`, `overview_tex`, `vgui_rt`, `menu_ui`).
@@ -382,7 +383,7 @@ fn gap_157_mouse_filter_single_pass_usercmd_sync_and_customaccel_mode2_exp() {
     );
 
     // 2. m_customaccel mode 2 through the REAL `render_and_step` path:
-    //    scale=0 must produce exact mode-0 turn angle in usercmd (NOT 45.45x slower!).
+    //    retail multiplies by `m_yaw` twice in this mode, so scale=0 turns 45.45x slower.
     app.cvars.set("m_filter", "0");
     app.cvars.set("m_customaccel", "2");
     app.cvars.set("m_customaccel_scale", "0.0");
@@ -393,7 +394,7 @@ fn gap_157_mouse_filter_single_pass_usercmd_sync_and_customaccel_mode2_exp() {
     app.render_and_step(None);
     let after_m2_zero = server_player_v_angle(&mut app);
     let m2_zero_delta = angle_diff_deg(before_m2_zero.y, after_m2_zero.y);
-    let expected_m2_zero = 100.0 * 3.0 * 0.022;
+    let expected_m2_zero = 100.0 * 3.0 * 0.022 * 0.022;
     assert!(
         angle_diff_deg(after_m2_zero.y, app.camera.yaw_deg).abs() < 0.02,
         "GAP-157: mode 2 scale=0 usercmd yaw {} must equal camera yaw {}",
@@ -402,11 +403,11 @@ fn gap_157_mouse_filter_single_pass_usercmd_sync_and_customaccel_mode2_exp() {
     );
     assert!(
         (m2_zero_delta - expected_m2_zero).abs() < 0.03,
-        "GAP-157: mode 2 scale=0 through render_and_step must not double-multiply m_yaw (expected {expected_m2_zero}, got {m2_zero_delta})"
+        "GAP-157: mode 2 scale=0 through render_and_step must apply m_yaw twice (expected {expected_m2_zero}, got {m2_zero_delta})"
     );
 
     // 3. m_customaccel mode 2 with scale=1.0, exp=2.0 through `render_and_step`:
-    //    mag = 100 * 0.022 = 2.2, pow(exp - 1.0) = 2.2^1 = 2.2 -> sens = 5.2 -> yaw = 11.44 deg.
+    //    gain = 100^2 * 1 + 3 = 10003, m_yaw twice -> 484.145 deg, one full turn and 124.145.
     app.cvars.set("m_customaccel_scale", "1.0");
     app.cvars.set("m_customaccel_exponent", "2.0");
     let before_m2_exp2 = server_player_v_angle(&mut app);
@@ -414,7 +415,7 @@ fn gap_157_mouse_filter_single_pass_usercmd_sync_and_customaccel_mode2_exp() {
     app.render_and_step(None);
     let after_m2_exp2 = server_player_v_angle(&mut app);
     let m2_exp2_delta = angle_diff_deg(before_m2_exp2.y, after_m2_exp2.y);
-    let expected_m2_exp2 = 100.0 * (3.0 + 2.2) * 0.022;
+    let expected_m2_exp2 = 100.0 * 10003.0 * 0.022 * 0.022 - 360.0;
     assert!(
         angle_diff_deg(after_m2_exp2.y, app.camera.yaw_deg).abs() < 0.02,
         "GAP-157: mode 2 exp=2 usercmd yaw {} must equal camera yaw {}",
@@ -423,12 +424,11 @@ fn gap_157_mouse_filter_single_pass_usercmd_sync_and_customaccel_mode2_exp() {
     );
     assert!(
         (m2_exp2_delta - expected_m2_exp2).abs() < 0.03,
-        "GAP-157: mode 2 exp=2 through render_and_step must weight mag by m_yaw and use pow(exp-1) (expected {expected_m2_exp2}, got {m2_exp2_delta})"
+        "GAP-157: mode 2 exp=2 through render_and_step must use pow(exp) and apply m_yaw twice (expected {expected_m2_exp2}, got {m2_exp2_delta})"
     );
 
-    // 4. m_customaccel mode 1 exponent uses pow(exp - 1.0), NOT pow(exp), through `render_and_step`:
-    //    mag = 100, exp = 1.0, scale = 0.5 -> pow(0) = 1.0 -> sens = 3.5 -> yaw = 7.7 deg
-    //    (pow(exp) would give sens = 53.0 -> yaw = 116.6 deg!).
+    // 4. m_customaccel mode 1 uses the exponent as it is, through `render_and_step`:
+    //    100^1 * 0.5 + 3 = 53 -> yaw = 116.6 deg.
     app.cvars.set("m_customaccel", "1");
     app.cvars.set("m_customaccel_scale", "0.5");
     app.cvars.set("m_customaccel_exponent", "1.0");
@@ -437,7 +437,7 @@ fn gap_157_mouse_filter_single_pass_usercmd_sync_and_customaccel_mode2_exp() {
     app.render_and_step(None);
     let after_m1_exp1 = server_player_v_angle(&mut app);
     let m1_exp1_delta = angle_diff_deg(before_m1_exp1.y, after_m1_exp1.y);
-    let expected_m1_exp1 = 100.0 * 3.5 * 0.022;
+    let expected_m1_exp1 = 100.0 * 53.0 * 0.022;
     assert!(
         angle_diff_deg(after_m1_exp1.y, app.camera.yaw_deg).abs() < 0.02,
         "GAP-157: mode 1 exp=1 usercmd yaw {} must equal camera yaw {}",
@@ -446,7 +446,7 @@ fn gap_157_mouse_filter_single_pass_usercmd_sync_and_customaccel_mode2_exp() {
     );
     assert!(
         (m1_exp1_delta - expected_m1_exp1).abs() < 0.03,
-        "GAP-157: mode 1 exp=1 through render_and_step must use pow(exp-1) (expected {expected_m1_exp1}, got {m1_exp1_delta})"
+        "GAP-157: mode 1 exp=1 through render_and_step must use pow(exp) (expected {expected_m1_exp1}, got {m1_exp1_delta})"
     );
 }
 

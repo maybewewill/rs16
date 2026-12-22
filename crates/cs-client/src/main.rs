@@ -2,6 +2,7 @@
 
 mod app;
 mod session;
+mod win_mouse;
 
 use cs_client::audio;
 
@@ -70,6 +71,9 @@ pub(crate) fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Launch
             "-windowed" | "-window" | "--windowed" => cfg.fullscreen = Some(false),
             "-nosound" | "--nosound" => cfg.no_sound = true,
             "-nomousegrab" | "--nomousegrab" => cfg.no_mouse_grab = true,
+            // Accepted deviation from retail: while focused it switches Windows pointer
+            // acceleration on (`SPI_SETMOUSE` {0, 0, 1}) and these options stop that. This client
+            // never changes the Windows pointer settings, so they have nothing to turn off.
             "-noforcemaccel" => cfg.no_force_maccel = true,
             "-noforcemspd" => cfg.no_force_mspd = true,
             "-noforcemparms" => cfg.no_force_mparms = true,

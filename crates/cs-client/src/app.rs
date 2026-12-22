@@ -27,17 +27,18 @@ use winit::dpi::PhysicalSize;
 use winit::event::{
     DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent,
 };
-use winit::event_loop::ActiveEventLoop;
+use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use crate::audio::{AudioEngine, ListenerState};
 use crate::session::Session;
+use crate::win_mouse::{self, ClientArea, CursorLook};
 use cs_client::camera::Camera;
 use cs_client::hudtext::{format_message_with_titles, format_saytext_with_titles};
 use cs_client::input::{
-    CmdClock, CmdParams, ConsoleRoute, InputActionState, KeyboardLookParams, MoveSpeeds,
-    build_usercmd, route_unknown, step_inventory_cycle_mode,
+    CmdClock, CmdParams, ConsoleRoute, FramePacer, InputActionState, KeyboardLookParams,
+    MoveSpeeds, Pace, build_usercmd, route_unknown, step_inventory_cycle_mode,
 };
 use cs_client::render::bsp_renderer::BspRenderStats;
 use cs_client::render::lighting::{GpuLightsUniform, TextureFilterMode};
@@ -83,6 +84,12 @@ use cs_client::view_effects::{calc_view_idle, calc_viewmodel_angles};
 use cs_pm::collision::Hull;
 
 const MAX_FEED: usize = 5;
+/// `MOVETYPE_NOCLIP` (`const.h`).
+const MOVETYPE_NOCLIP: u8 = 8;
+/// The longest frame time the game sees (`hw.dll` `0x101d43d0`).
+const MAX_FRAME_SECS: f64 = 0.25;
+/// Without focus retail waits up to this long for an event before it looks at the clock again.
+const UNFOCUSED_WAIT: Duration = Duration::from_millis(20);
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon-64.png");
 
 fn decode_app_icon_rgba() -> Option<(u32, u32, Vec<u8>)> {
@@ -130,10 +137,11 @@ pub struct LaunchConfig {
     pub freq: Option<u32>,
     /// `-dev`: `developer 1`.
     pub developer: bool,
-    /// `-nomousegrab`: never grab/hide the OS cursor (raw mouse look still works).
+    /// `-nomousegrab`: never confine the OS cursor to the window. Raw mouse look also leaves it
+    /// visible; `m_rawinput 0` still hides it and puts it back to the centre.
     pub no_mouse_grab: bool,
     /// `-noforcemaccel` / `-noforcemspd` / `-noforcemparms`: retail flags that stop the engine
-    /// from rewriting the OS pointer acceleration/speed/parameters. This client never touches
+    /// from rewriting the OS pointer acceleration/speed/parameters. This client never changes
     /// the OS pointer settings, so they are accepted and recorded only.
     pub no_force_maccel: bool,
     pub no_force_mspd: bool,
@@ -385,6 +393,14 @@ pub struct Cs16App {
 
     start_time: Instant,
     last_frame: Instant,
+    pacer: FramePacer,
+    /// Mouse look from the OS cursor (`m_rawinput 0`), where the platform has it.
+    cursor_look: Option<CursorLook>,
+    /// Focus and place of a window the test only pretends to have.
+    #[cfg(test)]
+    fake_window: Option<(bool, ClientArea)>,
+    /// Set when the pacer let a frame start; the redraw that follows renders it.
+    frame_due: Option<Instant>,
     fps_smooth: f32,
     frame_ms_smooth: f32,
     frame_count: u64,
@@ -405,7 +421,10 @@ pub struct Cs16App {
     last_demo: Option<String>,
     console_notify_lines: Vec<(String, f64)>,
     last_log_seen: usize,
-    strafe_sidemove: f32,
+    /// Forward, side and up move the mouse adds to the next usercmd (`+strafe`, `-mlook`).
+    mouse_move: Vec3,
+    /// The view angles of the last command sent alive.
+    alive_angles: Option<Vec3>,
     voice_player_scales: [f32; 32],
     lj_tracker: cs_pm::ljstats::JumpTracker,
     last_ljstats: Option<(f64, cs_pm::ljstats::JumpStats)>,
@@ -655,6 +674,11 @@ impl Cs16App {
             in_game_frames: 0,
             start_time: now,
             last_frame: now,
+            pacer: FramePacer::new(now),
+            cursor_look: win_mouse::system_cursor(),
+            #[cfg(test)]
+            fake_window: None,
+            frame_due: None,
             fps_smooth: 100.0,
             frame_ms_smooth: 10.0,
             frame_count: 0,
@@ -674,7 +698,8 @@ impl Cs16App {
             last_demo: None,
             console_notify_lines: Vec::new(),
             last_log_seen,
-            strafe_sidemove: 0.0,
+            mouse_move: Vec3::ZERO,
+            alive_angles: None,
             voice_player_scales: [1.0; 32],
             lj_tracker: cs_pm::ljstats::JumpTracker::default(),
             last_ljstats: None,
@@ -1014,39 +1039,136 @@ impl Cs16App {
         self.pending_screenshot = Some(path);
     }
 
+    /// Lets go of the mouse as soon as a menu, another program or `m_rawinput` asks for it.
+    /// Taking it is left to [`Self::take_cursor`].
     fn sync_cursor_capture(&mut self) {
-        let want = self.wants_mouse_capture();
-        if let Some(rt) = &mut self.runtime
-            && rt.cursor_captured != want
-        {
-            if let Some(win) = &rt.window {
-                if want {
-                    // `-nomousegrab`: raw mouse look keeps working but the OS cursor is neither
-                    // locked nor hidden.
-                    let no_grab = self.launch.no_mouse_grab;
-                    let grabbed = if no_grab {
-                        Ok(())
-                    } else {
-                        win.set_cursor_grab(CursorGrabMode::Locked)
-                            .or_else(|_| win.set_cursor_grab(CursorGrabMode::Confined))
-                    };
-                    if grabbed.is_ok() {
-                        if !no_grab {
-                            win.set_cursor_visible(false);
-                        }
-                        rt.cursor_captured = true;
-                    }
-                } else {
-                    let _ = win.set_cursor_grab(CursorGrabMode::None);
-                    win.set_cursor_visible(true);
-                    rt.cursor_captured = false;
-                    self.input_state.clear();
-                    self.pending_mouse_delta = (0.0, 0.0);
-                }
-            } else {
-                rt.cursor_captured = want;
+        let mut want = self.wants_mouse_capture();
+        let window = self.mouse_window();
+        let use_cursor = self.cursor_look_selected();
+        let Some(rt) = &mut self.runtime else {
+            return;
+        };
+        let Some((focused, _)) = window else {
+            rt.cursor_captured = want;
+            return;
+        };
+        // Never hold the cursor while another program has the focus.
+        if self.cursor_look.is_some() && !focused {
+            want = false;
+        }
+        let by_cursor = self
+            .cursor_look
+            .as_ref()
+            .is_some_and(CursorLook::is_captured);
+        if rt.cursor_captured && (!want || by_cursor != use_cursor) {
+            self.release_cursor();
+            self.pending_mouse_delta = (0.0, 0.0);
+            if !want {
+                self.input_state.clear();
             }
         }
+    }
+
+    /// Takes the mouse for the game, or keeps hold of it. Only [`Self::after_events`] may call
+    /// this: while the title bar or a border is dragged, frames still run inside the loop of
+    /// Windows, and moving the cursor there would drag the window along.
+    fn take_cursor(&mut self) {
+        self.sync_cursor_capture();
+        let Some((focused, area)) = self.mouse_window() else {
+            return;
+        };
+        if !self.wants_mouse_capture() || (self.cursor_look.is_some() && !focused) {
+            return;
+        }
+        let Some(rt) = &mut self.runtime else {
+            return;
+        };
+        let first = !rt.cursor_captured;
+        let win = rt.window.as_deref();
+        let no_grab = self.launch.no_mouse_grab;
+        if self.cursor_look.is_some() && !self.cvars.get_bool("m_rawinput") {
+            let (Some(look), Some(area)) = (&mut self.cursor_look, area) else {
+                return;
+            };
+            if first && let Some(win) = win {
+                // winit's own grab would clip the hidden cursor to one pixel.
+                let _ = win.set_cursor_grab(CursorGrabMode::None);
+                win.set_cursor_visible(false);
+            }
+            look.hold(area, !no_grab && self.cvars.get_bool("cl_mousegrab"));
+            rt.cursor_captured = true;
+        } else if first {
+            // `-nomousegrab`: raw mouse look keeps working but the OS cursor is neither
+            // locked nor hidden.
+            let grabbed = no_grab
+                || win.is_none_or(|win| {
+                    win.set_cursor_grab(CursorGrabMode::Locked)
+                        .or_else(|_| win.set_cursor_grab(CursorGrabMode::Confined))
+                        .is_ok()
+                });
+            if grabbed {
+                if !no_grab && let Some(win) = win {
+                    win.set_cursor_visible(false);
+                }
+                rt.cursor_captured = true;
+            }
+        }
+    }
+
+    /// Whether the window has the focus, and its client area on the screen unless it is empty.
+    fn mouse_window(&self) -> Option<(bool, Option<ClientArea>)> {
+        #[cfg(test)]
+        if let Some((focused, area)) = self.fake_window {
+            return Some((focused, Some(area)));
+        }
+        let win = self.runtime.as_ref()?.window.as_ref()?;
+        let size = win.inner_size();
+        let area = win
+            .inner_position()
+            .ok()
+            .filter(|_| size.width > 0 && size.height > 0)
+            .map(|origin| ClientArea {
+                left: origin.x,
+                top: origin.y,
+                width: size.width as i32,
+                height: size.height as i32,
+            });
+        Some((win.has_focus(), area))
+    }
+
+    fn release_cursor(&mut self) {
+        if let Some(look) = &mut self.cursor_look {
+            look.release();
+        }
+        if let Some(rt) = &mut self.runtime
+            && std::mem::take(&mut rt.cursor_captured)
+            && let Some(win) = &rt.window
+        {
+            let _ = win.set_cursor_grab(CursorGrabMode::None);
+            win.set_cursor_visible(true);
+        }
+    }
+
+    /// The frame limiter, after each batch of events: lets a frame start when it is due. The
+    /// cursor is read and put back only here. Windows' own move and size loop never gets here, so
+    /// the frames it forces leave the cursor alone (retail runs none in it).
+    fn after_events(&mut self, now: Instant) -> Pace {
+        if let Some(look) = &mut self.cursor_look {
+            look.recentre_when_far();
+        }
+        if self.frame_due.is_some() {
+            return Pace::Run;
+        }
+        let pace = self.pacer.poll(now, self.frame_target());
+        if pace == Pace::Run {
+            self.frame_due = Some(now);
+            self.take_cursor();
+            if let Some(look) = &mut self.cursor_look {
+                let (dx, dy) = look.sample();
+                self.accumulate_raw_mouse_delta(f64::from(dx), f64::from(dy));
+            }
+        }
+        pace
     }
 
     /// Loads `map_name` into the renderer and gives the session its collision.
@@ -1232,7 +1354,8 @@ impl Cs16App {
         if let Some(v) = &self.vfs {
             self.vgui_rt.load_scheme_fonts(v);
         }
-        self.strafe_sidemove = 0.0;
+        self.mouse_move = Vec3::ZERO;
+        self.alive_angles = None;
         self.audio.stop_music_immediate();
         self.audio_precache_warmed = false;
         self.buy_scripts_synced = false;
@@ -1334,7 +1457,7 @@ impl Cs16App {
         self.input_state.clear();
         self.pending_mouse_delta = (0.0, 0.0);
         self.pending_impulse = 0;
-        self.cmd_clock = CmdClock::default();
+        self.cmd_clock.restart();
         self.weapon_buckets = WeaponBucketState::default();
         self.mod_transfer = ClientModTransfer::default();
         self.mod_host = ClientModHost::new();
@@ -2489,7 +2612,7 @@ impl Cs16App {
             fps_max,
             fps_override,
             cl_cmd_100hz,
-            self.session.is_active(),
+            self.host_state(),
             self.session.max_clients(),
         );
         let ticks = self.cmd_clock.grid_ticks_100hz(dt, use_grid);
@@ -2497,7 +2620,9 @@ impl Cs16App {
             return;
         }
         let capture = self.wants_mouse_capture();
-        let angles = Vec3::new(self.camera.pitch_deg, self.camera.yaw_deg, 0.0);
+        let view = Vec3::new(self.camera.pitch_deg, self.camera.yaw_deg, 0.0);
+        let health = self.session.with_hud(|h| h.health).unwrap_or(0);
+        let angles = command_angles(&mut self.alive_angles, health, view);
         let speeds = MoveSpeeds {
             forward: self.cvars.get_f32("cl_forwardspeed"),
             back: self.cvars.get_f32("cl_backspeed"),
@@ -2519,11 +2644,11 @@ impl Cs16App {
                 },
             };
             let mut cmd = build_usercmd(&held, angles, params, &speeds);
-            cmd.sidemove += if idx == 0 {
-                std::mem::take(&mut self.strafe_sidemove)
-            } else {
-                0.0
-            };
+            // Taken by the first command, zero for the rest.
+            let mouse = std::mem::take(&mut self.mouse_move);
+            cmd.forwardmove += mouse.x;
+            cmd.sidemove += mouse.y;
+            cmd.upmove += mouse.z;
             self.session.queue_cmd(cmd);
             if idx == 0 {
                 self.input_state.consume_impulses();
@@ -2537,7 +2662,14 @@ impl Cs16App {
         pressed: bool,
         event_loop: Option<&ActiveEventLoop>,
     ) -> bool {
-        let actions = self.cvars.handle_key_bind(key_name, pressed);
+        let mut actions = self.cvars.handle_key_bind(key_name, pressed);
+        if !pressed {
+            // The engine holds `+mlook` itself, so letting go of a key bound to it changes
+            // nothing. Only a typed `-mlook` ends mouse look.
+            actions.retain(
+                |a| !matches!(a, EngineAction::ActionInput { name, .. } if name == "mlook"),
+            );
+        }
         if actions.is_empty() {
             return false;
         }
@@ -2725,6 +2857,18 @@ impl Cs16App {
         }
     }
 
+    /// `m_rawinput 0` on a platform that can read the cursor.
+    fn cursor_look_selected(&self) -> bool {
+        self.cursor_look.is_some() && !self.cvars.get_bool("m_rawinput")
+    }
+
+    /// A raw motion event of the mouse. With `m_rawinput 0` the cursor is read instead.
+    fn raw_mouse_motion(&mut self, dx: f64, dy: f64) {
+        if !self.cursor_look_selected() {
+            self.accumulate_raw_mouse_delta(dx, dy);
+        }
+    }
+
     /// Accumulates raw OS mouse counts for low-latency same-frame sampling before
     /// `queue_usercmd` and camera matrix construction (matching GoldSrc `IN_MouseMove`).
     fn accumulate_raw_mouse_delta(&mut self, dx: f64, dy: f64) {
@@ -2757,52 +2901,107 @@ impl Cs16App {
         self.apply_processed_mouse_delta(fx, fy);
     }
 
+    /// The move of the frame, `client.dll` `0x10035f30`: with `+strafe` (or `lookstrafe` during
+    /// mouse look) sideways motion moves instead of turning; vertical motion pitches during mouse
+    /// look without `+strafe`, and moves otherwise.
     fn apply_processed_mouse_delta(&mut self, fx: f32, fy: f32) {
         let m_yaw = self.cvars.get_f32("m_yaw");
         let m_pitch = self.cvars.get_f32("m_pitch");
-        let (adj_x, adj_y, sens) = compute_mouse_move_params(
+        let (x, y) = scale_mouse_move(
             fx,
             fy,
             finite_or(self.cvars.get_f32("sensitivity"), 3.0).max(0.0),
             self.mouse_sens_scale,
-            self.cvars.get_i32("m_customaccel"),
-            finite_or(self.cvars.get_f32("m_customaccel_scale"), 0.04).max(0.0),
-            finite_or(self.cvars.get_f32("m_customaccel_max"), 0.0).max(0.0),
-            finite_or(self.cvars.get_f32("m_customaccel_exponent"), 1.0),
+            &MouseAccel {
+                mode: self.cvars.get_f32("m_customaccel"),
+                scale: finite_or(self.cvars.get_f32("m_customaccel_scale"), 0.04),
+                max: finite_or(self.cvars.get_f32("m_customaccel_max"), 0.0),
+                exponent: finite_or(self.cvars.get_f32("m_customaccel_exponent"), 1.0),
+            },
             m_yaw,
             m_pitch,
         );
-        let pitch_up = self.cvars.get_f32("cl_pitchup");
-        let pitch_down = self.cvars.get_f32("cl_pitchdown");
-        let strafe_mode =
-            self.input_state.active_actions.contains("strafe") || self.cvars.get_bool("lookstrafe");
-        let yaw_delta_x = if strafe_mode {
-            let m_side = finite_or(self.cvars.get_f32("m_side"), 0.8);
-            self.strafe_sidemove += adj_x * sens * m_side;
-            0.0
+        let strafe = self.input_state.active_actions.contains("strafe");
+        let mlook = !self.input_state.mlook_off;
+        let mut right = 0.0;
+        let mut down = 0.0;
+        if strafe || (mlook && self.cvars.get_bool("lookstrafe")) {
+            self.mouse_move.y += finite_or(self.cvars.get_f32("m_side"), 0.8) * x;
         } else {
-            adj_x
-        };
-        self.camera.apply_mouse_delta_clamped(
-            yaw_delta_x,
-            adj_y,
-            sens,
-            m_yaw,
-            m_pitch,
-            pitch_up,
-            pitch_down,
+            right = m_yaw * x;
+        }
+        if mlook && !strafe {
+            down = m_pitch * y;
+        } else {
+            let amount = finite_or(self.cvars.get_f32("m_forward"), 1.0) * y;
+            if strafe && self.is_noclipping() {
+                self.mouse_move.z -= amount;
+            } else {
+                self.mouse_move.x -= amount;
+            }
+        }
+        self.camera.turn(
+            right,
+            down,
+            self.cvars.get_f32("cl_pitchup"),
+            self.cvars.get_f32("cl_pitchdown"),
         );
     }
 
-    fn render_and_step(&mut self, event_loop: Option<&ActiveEventLoop>) -> bool {
-        let now = Instant::now();
-        let raw_dt = (now - self.last_frame).as_secs_f32();
-        let dt = if self.last_connect_addr.is_none() {
-            self.headless_fixed_dt
-                .unwrap_or_else(|| raw_dt.clamp(0.0001, 0.1))
-        } else {
-            raw_dt.clamp(0.0001, 0.1)
+    /// Only a server in this process tells; a remote `noclip` counts as walking.
+    fn is_noclipping(&mut self) -> bool {
+        let Some(slot) = self.session.local_slot() else {
+            return false;
         };
+        self.session
+            .with_local_game_mut(|game| {
+                game.edicts()
+                    .by_index(u16::from(slot) + 1)
+                    .is_some_and(|(_, e)| e.vars.movetype == MOVETYPE_NOCLIP)
+            })
+            .unwrap_or(false)
+    }
+
+    /// What the frame rate rules need to know about the session. A local game never counts as
+    /// connecting.
+    fn host_state(&self) -> HostState {
+        match self.session.state() {
+            None => HostState::Disconnected,
+            Some(state) if state.is_terminal() => HostState::Disconnected,
+            Some(ConnState::InGame) => HostState::Active,
+            Some(_) if self.session.is_local() => HostState::Active,
+            Some(_) => HostState::Connecting,
+        }
+    }
+
+    /// The shortest frame the current cvars allow.
+    fn frame_target(&self) -> Duration {
+        let fps = effective_fps_limit(
+            finite_or(self.cvars.get_f32("fps_max"), 100.0),
+            self.cvars.get_bool("fps_override"),
+            self.cvars.get_bool("gl_vsync"),
+            self.host_state(),
+            self.session.max_clients(),
+        );
+        FramePacer::target(fps, self.timescale())
+    }
+
+    fn timescale(&self) -> f32 {
+        finite_or(self.cvars.get_f32("host_timescale"), 1.0).clamp(0.05, 10.0)
+    }
+
+    fn render_and_step(&mut self, event_loop: Option<&ActiveEventLoop>) -> bool {
+        let now = self.frame_due.take().unwrap_or_else(Instant::now);
+        let elapsed = now.saturating_duration_since(self.last_frame);
+        let raw_dt = elapsed.as_secs_f32();
+        // `f64` up to the usercmd: `msec` carries its remainder.
+        let real_dt = frame_seconds(elapsed);
+        let frame_dt = if self.last_connect_addr.is_none() {
+            self.headless_fixed_dt.map_or(real_dt, f64::from)
+        } else {
+            real_dt
+        };
+        let dt = frame_dt as f32;
         self.last_frame = now;
 
         let timing_dt = if self.headless_fixed_dt.is_some() {
@@ -2844,7 +3043,8 @@ impl Cs16App {
             // are frozen (the motion is dropped, not queued for after the intermission).
             self.pending_mouse_delta = (0.0, 0.0);
             self.prev_mouse_delta = (0.0, 0.0);
-        } else if self.wants_mouse_capture() {
+        } else {
+            let capture = self.wants_mouse_capture();
             let klook_params = KeyboardLookParams {
                 dt,
                 yawspeed: finite_or(self.cvars.get_f32("cl_yawspeed"), 210.0),
@@ -2853,14 +3053,20 @@ impl Cs16App {
                 pitch_up: finite_or(self.cvars.get_f32("cl_pitchup"), 89.0),
                 pitch_down: finite_or(self.cvars.get_f32("cl_pitchdown"), 89.0),
             };
-            self.input_state
-                .apply_keyboard_angles(&mut self.camera, &klook_params);
-            self.sample_accumulated_mouse_delta();
+            if capture {
+                self.input_state
+                    .turn_by_keyboard(&mut self.camera, &klook_params);
+            }
+            if self.is_in_game() && !self.input_state.active_actions.contains("strafe") {
+                self.camera.snap_yaw_to_grid();
+            }
+            if capture {
+                self.sample_accumulated_mouse_delta();
+            }
         }
         self.think_third_person_camera();
-        self.queue_usercmd(f64::from(dt));
-        let timescale = finite_or(self.cvars.get_f32("host_timescale"), 1.0).clamp(0.05, 10.0);
-        self.session.advance(f64::from(dt * timescale));
+        self.queue_usercmd(frame_dt);
+        self.session.advance(frame_dt * f64::from(self.timescale()));
         self.apply_view_angle_updates();
 
         for um in self.session.drain_unknown_usermsgs() {
@@ -4854,9 +5060,8 @@ impl Cs16App {
                 .play_ui_sound(self.vfs.as_ref(), ui_snd.vfs_path());
         }
 
-        // 4. The 3D frame: sync swapchain latency controls (`gl_vsync` / `gl_lowlatency`).
+        // 4. The 3D frame: sync the swapchain with `gl_vsync`.
         let gl_vsync = self.cvars.get_bool("gl_vsync");
-        let gl_lowlatency = self.cvars.get_bool("gl_lowlatency");
         let movevars_world = self.session.movevars_world_range();
         self.movevars_cvar_sync
             .apply(&mut self.cvars, movevars_world);
@@ -4880,7 +5085,7 @@ impl Cs16App {
                 rt.renderer.decals.sync_custom_spray_wads(sprays);
             }
         });
-        rt.renderer.sync_swapchain_latency(gl_vsync, gl_lowlatency);
+        rt.renderer.sync_swapchain_latency(gl_vsync);
         rt.renderer.sync_modern_graphics(&self.cvars);
         let scene_time = scene_for_frame.as_ref().map(|s| s.time);
         rt.renderer.set_entity_scene(scene_for_frame);
@@ -5309,33 +5514,7 @@ impl Cs16App {
             return true;
         }
         self.sync_cursor_capture();
-
-        if !self.launch.headless {
-            let fps_max = finite_or(self.cvars.get_f32("fps_max"), 100.0);
-            let fps_override = self.cvars.get_bool("fps_override");
-            if let Some(fps) = effective_fps_limit(
-                fps_max,
-                fps_override,
-                self.session.is_active(),
-                self.session.max_clients(),
-            ) {
-                let timescale =
-                    finite_or(self.cvars.get_f32("host_timescale"), 1.0).clamp(0.05, 10.0);
-                let target = Duration::from_secs_f64(f64::from(timescale) / (f64::from(fps) + 0.5));
-                let elapsed = now.elapsed();
-                if let Some(rem) = target.checked_sub(elapsed)
-                    && rem > Duration::from_millis(1)
-                {
-                    std::thread::sleep(rem - Duration::from_millis(1));
-                }
-            }
-        }
-
-        if let Some(rt) = &self.runtime
-            && let Some(win) = &rt.window
-        {
-            win.request_redraw();
-        }
+        // `about_to_wait` asks for the next frame once the pacer allows it.
         false
     }
 
@@ -5373,10 +5552,8 @@ impl Cs16App {
                 req.height.max(1)
             };
             rt.renderer.resize(rw, rh);
-            rt.renderer.sync_swapchain_latency(
-                self.cvars.get_bool("gl_vsync"),
-                self.cvars.get_bool("gl_lowlatency"),
-            );
+            rt.renderer
+                .sync_swapchain_latency(self.cvars.get_bool("gl_vsync"));
         }
         if rebuild_backend {
             self.rebuild_renderer_backend(&desired_backend);
@@ -5427,10 +5604,7 @@ impl Cs16App {
                 }
             };
         let mut new_renderer = new_renderer;
-        new_renderer.sync_swapchain_latency(
-            self.cvars.get_bool("gl_vsync"),
-            self.cvars.get_bool("gl_lowlatency"),
-        );
+        new_renderer.sync_swapchain_latency(self.cvars.get_bool("gl_vsync"));
         let active_map = self.session.loaded_map().map(str::to_string);
         let (egui_ctx, bg_texture, brand_logo, hud_sprites, vgui_bank) = self.init_egui_context();
         let egui_state = egui_winit::State::new(
@@ -5709,10 +5883,7 @@ impl ApplicationHandler for Cs16App {
                 Renderer::new(Arc::clone(&window))
             }
         };
-        renderer.sync_swapchain_latency(
-            self.cvars.get_bool("gl_vsync"),
-            self.cvars.get_bool("gl_lowlatency"),
-        );
+        renderer.sync_swapchain_latency(self.cvars.get_bool("gl_vsync"));
         let (egui_ctx, bg_texture, brand_logo, hud_sprites, vgui_bank) = self.init_egui_context();
         let egui_state = egui_winit::State::new(
             egui_ctx.clone(),
@@ -5761,20 +5932,23 @@ impl ApplicationHandler for Cs16App {
                 return;
             }
             WindowEvent::Focused(false) => {
-                if let Some(rt) = &mut self.runtime
-                    && rt.cursor_captured
-                    && let Some(win) = &rt.window
-                {
-                    let _ = win.set_cursor_grab(CursorGrabMode::None);
-                    win.set_cursor_visible(true);
-                    rt.cursor_captured = false;
-                }
+                self.release_cursor();
                 self.input_state.clear();
                 self.pending_mouse_delta = (0.0, 0.0);
             }
             WindowEvent::Resized(new_size) => {
                 if let Some(rt) = &mut self.runtime {
                     rt.renderer.resize(new_size.width, new_size.height);
+                    // Windows runs its own loop while a border or the title bar is dragged:
+                    // `about_to_wait` is silent there, so these events keep the frames coming.
+                    if let Some(win) = &rt.window {
+                        win.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::Moved(_) => {
+                if let Some(win) = self.runtime.as_ref().and_then(|rt| rt.window.as_ref()) {
+                    win.request_redraw();
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -5815,6 +5989,14 @@ impl ApplicationHandler for Cs16App {
                 }
             }
             WindowEvent::RedrawRequested => {
+                // The OS can ask for a repaint at any time; that must not start a frame early.
+                if self.frame_due.is_none() {
+                    let now = Instant::now();
+                    if self.pacer.poll(now, self.frame_target()) != Pace::Run {
+                        return;
+                    }
+                    self.frame_due = Some(now);
+                }
                 let _ = self.render_and_step(Some(event_loop));
                 return;
             }
@@ -5829,6 +6011,23 @@ impl ApplicationHandler for Cs16App {
         }
     }
 
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(win) = self.runtime.as_ref().and_then(|rt| rt.window.clone()) else {
+            return;
+        };
+        let now = Instant::now();
+        let pace = self.after_events(now);
+        if pace == Pace::Run {
+            win.request_redraw();
+        }
+        event_loop.set_control_flow(match pace {
+            // Also keeps a minimized window, which gets no redraw, from spinning.
+            _ if !win.has_focus() => ControlFlow::WaitUntil(now + UNFOCUSED_WAIT),
+            Pace::SleepUntil(t) => ControlFlow::WaitUntil(t),
+            Pace::Run | Pace::Poll => ControlFlow::Poll,
+        });
+    }
+
     fn device_event(
         &mut self,
         _event_loop: &ActiveEventLoop,
@@ -5838,7 +6037,7 @@ impl ApplicationHandler for Cs16App {
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
             && self.wants_mouse_capture()
         {
-            self.accumulate_raw_mouse_delta(dx, dy);
+            self.raw_mouse_motion(dx, dy);
         }
     }
 }
@@ -6209,77 +6408,111 @@ fn compute_zoom_sens_scale(fov: f32, default_fov: f32, zoom_ratio: f32) -> f32 {
     }
 }
 
-/// GoldSrc `IN_MouseMove` custom acceleration & zoom sensitivity (`client.dll` `0x10036130..10036270`).
-#[allow(clippy::too_many_arguments)]
-fn compute_mouse_move_params(
-    fx: f32,
-    fy: f32,
-    base_sens: f32,
-    zoom_sens_scale: f32,
-    m_customaccel: i32,
-    accel_scale: f32,
-    accel_max: f32,
-    accel_exp: f32,
-    m_yaw: f32,
-    m_pitch: f32,
-) -> (f32, f32, f32) {
-    let mut sens = base_sens.max(0.0);
-    if (1..=3).contains(&m_customaccel) {
-        // Mode 2 weights magnitude by `m_yaw`/`m_pitch` WITHOUT modifying returned `(fx, fy)`,
-        // avoiding double-multiplication since `camera.apply_mouse_delta_clamped` applies
-        // `m_yaw`/`m_pitch` once.
-        let (mx, my) = if m_customaccel == 2 {
-            (fx * m_yaw.abs(), fy * m_pitch.abs())
-        } else {
-            (fx, fy)
-        };
-        let mag = (mx * mx + my * my).sqrt();
-        let exp = (accel_exp - 1.0).max(0.0);
-        let accel = if mag > 0.0 {
-            finite_or(mag.powf(exp) * accel_scale, 0.0)
-        } else {
-            0.0
-        };
-        sens += accel;
-        if accel_max > 1e-4 {
-            sens = sens.min(accel_max);
-        }
-    }
-    (fx, fy, sens * zoom_sens_scale)
+/// `m_customaccel` and its parameters.
+struct MouseAccel {
+    mode: f32,
+    scale: f32,
+    max: f32,
+    exponent: f32,
 }
 
-/// GoldSrc frame rate cap (`hw.dll` `FUN_101d43d0`, `1 < maxclients`): enforces `fps_max >= 20.0`
-/// in multiplayer (`max_clients > 1`).
+/// Sensitivity, zoom and acceleration of one mouse sample (`client.dll` `0x10036130..10036270`),
+/// before `m_yaw` and `m_pitch`. `zoom` is 1 without zoom. With acceleration the zoom counts
+/// twice: in the base sensitivity and again after the cap. Any non-zero mode accelerates; mode 2
+/// also multiplies by `m_yaw` and `m_pitch` here.
+fn scale_mouse_move(
+    fx: f32,
+    fy: f32,
+    sensitivity: f32,
+    zoom: f32,
+    accel: &MouseAccel,
+    m_yaw: f32,
+    m_pitch: f32,
+) -> (f32, f32) {
+    // The HUD reports 0 for "no zoom sensitivity", which means the plain one.
+    let zoomed = sensitivity * zoom;
+    let base = if zoomed == 0.0 { sensitivity } else { zoomed };
+    if accel.mode == 0.0 {
+        return (fx * base, fy * base);
+    }
+    let speed = (fx * fx + fy * fy).sqrt();
+    let mut gain = finite_or(speed.powf(accel.exponent) * accel.scale, 0.0) + base;
+    if accel.max > 1e-4 {
+        gain = gain.min(accel.max);
+    }
+    gain *= zoom;
+    if accel.mode == 2.0 {
+        (fx * gain * m_yaw, fy * gain * m_pitch)
+    } else {
+        (fx * gain, fy * gain)
+    }
+}
+
+/// The view angles of a command: a dead player keeps sending the last ones from when it was alive
+/// (`client.dll` `0x101277d4`) while the view stays free. Observers have health 1. Before the
+/// player was ever alive the view is sent.
+fn command_angles(last_alive: &mut Option<Vec3>, health: u8, view: Vec3) -> Vec3 {
+    if health > 0 {
+        *last_alive = Some(view);
+        view
+    } else {
+        last_alive.unwrap_or(view)
+    }
+}
+
+/// The frame time the game sees for a frame that took `elapsed`.
+fn frame_seconds(elapsed: Duration) -> f64 {
+    elapsed.as_secs_f64().clamp(0.0001, MAX_FRAME_SECS)
+}
+
+/// The part of the connection state the frame rate rules look at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostState {
+    Disconnected,
+    Connecting,
+    Active,
+}
+
+/// The frame rate of the retail filter (`hw.dll` `0x101d43d0`), its rules in their order.
+/// `fps_max 0` is not unlimited: it ends at 0.5, or 20 with more than one player slot.
 fn effective_fps_limit(
     fps_max: f32,
     fps_override: bool,
-    active: bool,
+    gl_vsync: bool,
+    state: HostState,
     max_clients: u8,
-) -> Option<f32> {
-    if fps_max <= 0.0 {
-        return None;
+) -> f32 {
+    let mut fps = fps_max;
+    if state == HostState::Connecting {
+        fps = 31.0;
     }
-    if !active {
-        return Some(31.0);
+    fps = fps.max(0.5);
+    if !fps_override {
+        fps = fps.min(100.0);
     }
-    let min_fps = if max_clients > 1 { 20.0 } else { 0.5 };
-    let f = fps_max.max(min_fps);
-    Some(if fps_override { f } else { f.min(100.0) })
+    if max_clients > 1 {
+        fps = fps.max(20.0);
+    }
+    if gl_vsync && !fps_override {
+        fps = 100.0;
+    }
+    fps
 }
 
 /// Returns `true` when `cl_cmd_100hz` should decouple `usercmd` emission onto a clean `10 ms`
-/// (`100 Hz`) cadence: requires `fps_override 1` running above `105 FPS` (or unlimited).
+/// (`100 Hz`) cadence: requires `fps_override 1` running above `105 FPS`.
 fn should_use_100hz_cmd_grid(
     fps_max: f32,
     fps_override: bool,
     cl_cmd_100hz: bool,
-    active: bool,
+    state: HostState,
     max_clients: u8,
 ) -> bool {
     if !fps_override || !cl_cmd_100hz {
         return false;
     }
-    effective_fps_limit(fps_max, fps_override, active, max_clients).is_none_or(|f| f > 105.0)
+    // `gl_vsync` has no say once `fps_override` is on.
+    effective_fps_limit(fps_max, fps_override, false, state, max_clients) > 105.0
 }
 
 /// Title, body and OK/Cancel labels of the `quit prompt` message box (`#GameUI_QuitConfirmation*`).
@@ -6694,25 +6927,84 @@ mod tests {
         let high_zoom = compute_zoom_sens_scale(45.0, 90.0, 5.0);
         assert!((high_zoom - 2.5).abs() < 1e-5);
 
-        // Total (sensitivity + accel) is capped by m_customaccel_max (> 1e-4) BEFORE zoom scaling.
-        let (dx, dy, sens) =
-            compute_mouse_move_params(10.0, 0.0, 2.0, 0.5, 1, 1.0, 5.0, 5.0, 0.022, 0.022);
-        assert_eq!((dx, dy), (10.0, 0.0));
-        assert!((sens - 2.5).abs() < 1e-5);
-
-        // m_customaccel == 2 scales accel magnitude by m_yaw/m_pitch WITHOUT double-multiplying
-        // returned (dx, dy), and uses exponent `(m_customaccel_exponent - 1.0).max(0.0)`.
-        let (dx2, dy2, sens2) =
-            compute_mouse_move_params(100.0, -50.0, 2.0, 1.0, 2, 0.5, 0.0, 2.0, 0.022, 0.03);
-        assert_eq!((dx2, dy2), (100.0, -50.0));
-        let expected_mag = ((100.0f32 * 0.022).powi(2) + (-50.0f32 * 0.03).powi(2)).sqrt();
-        assert!((sens2 - (2.0 + expected_mag * 0.5)).abs() < 1e-5);
+        // (dx, dy, sensitivity, zoom, mode, scale, max, exponent) -> gain, from the binary.
+        let gain = |dx: f32, dy, sens, zoom, mode, scale, max, exponent| {
+            let accel = MouseAccel {
+                mode,
+                scale,
+                max,
+                exponent,
+            };
+            scale_mouse_move(dx, dy, sens, zoom, &accel, 0.022, 0.03).0 / dx
+        };
+        let near = |got: f32, want: f32| assert!((got / want - 1.0).abs() < 1e-5, "{got} {want}");
+        near(gain(3.0, 4.0, 3.0, 1.0, 0.0, 0.04, 0.0, 1.0), 3.0);
+        near(gain(3.0, 4.0, 3.0, 1.0, 1.0, 0.04, 0.0, 1.0), 3.2);
+        near(gain(3.0, 4.0, 3.0, 1.0, 1.0, 0.04, 0.0, 2.0), 4.0);
+        near(gain(3.0, 4.0, 3.0, 1.0, 1.0, 0.04, 3.1, 1.0), 3.1);
+        // Zoomed (40 of 90, ratio 1.2): once in the base, once more after the cap.
+        let zoom = compute_zoom_sens_scale(40.0, 90.0, 1.2);
+        near(gain(3.0, 4.0, 3.0, zoom, 0.0, 0.04, 0.0, 1.0), 1.6);
+        near(gain(3.0, 4.0, 3.0, zoom, 1.0, 0.04, 0.0, 1.0), 0.96);
+        // The cap comes before the second zoom.
+        near(gain(10.0, 0.0, 2.0, 0.5, 1.0, 1.0, 5.0, 5.0), 2.5);
+        // Every mode but 0 accelerates; only 2 also applies `m_yaw` and `m_pitch`.
+        for mode in [-1.0, 3.0, 4.0] {
+            near(gain(3.0, 4.0, 3.0, 1.0, mode, 0.04, 0.0, 1.0), 3.2);
+        }
+        let accel = MouseAccel {
+            mode: 2.0,
+            scale: 0.5,
+            max: 0.0,
+            exponent: 2.0,
+        };
+        let (x, y) = scale_mouse_move(100.0, -50.0, 2.0, 1.0, &accel, 0.022, 0.03);
+        near(x, 100.0 * 6252.0 * 0.022);
+        near(y, -50.0 * 6252.0 * 0.03);
 
         // Multiplayer enforces fps_max >= 20.0.
-        assert_eq!(effective_fps_limit(10.0, false, true, 16), Some(20.0));
-        assert_eq!(effective_fps_limit(10.0, false, true, 1), Some(10.0));
-        assert_eq!(effective_fps_limit(150.0, false, true, 16), Some(100.0));
-        assert_eq!(effective_fps_limit(150.0, true, true, 16), Some(150.0));
+        let active = |fps_max, fps_override, slots| {
+            effective_fps_limit(fps_max, fps_override, false, HostState::Active, slots)
+        };
+        assert_eq!(active(10.0, false, 16), 20.0);
+        assert_eq!(active(10.0, false, 1), 10.0);
+        assert_eq!(active(150.0, false, 16), 100.0);
+        assert_eq!(active(150.0, true, 16), 150.0);
+    }
+
+    #[test]
+    fn frame_rate_rules_follow_the_retail_order() {
+        use HostState::{Active, Connecting, Disconnected};
+        // (fps_max, fps_override, gl_vsync, state, slots) -> fps
+        for (fps_max, over, vsync, state, slots, want) in [
+            (100.0, false, false, Disconnected, 0, 100.0), // the menu uses `fps_max`
+            (60.0, false, false, Disconnected, 0, 60.0),
+            (100.0, false, false, Connecting, 0, 31.0),
+            (100.0, false, true, Connecting, 0, 100.0), // vsync also replaces the 31
+            (0.0, false, false, Active, 16, 20.0),
+            (0.0, false, false, Active, 1, 0.5),
+            (60.0, false, true, Active, 16, 100.0),
+            (300.0, true, true, Active, 16, 300.0),
+        ] {
+            assert_eq!(
+                effective_fps_limit(fps_max, over, vsync, state, slots),
+                want,
+                "fps_max {fps_max} override {over} vsync {vsync} {state:?} slots {slots}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hitch_is_capped_at_a_quarter_second_and_the_menu_is_not_connecting() {
+        let mut app = Cs16App::new(LaunchConfig::default());
+        assert_eq!(app.host_state(), HostState::Disconnected);
+        app.cvars.set("fps_max", "100");
+        app.cvars.set("gl_vsync", "0");
+        assert_eq!(app.frame_target(), Duration::from_nanos(9_950_249));
+        app.cvars.set("host_timescale", "2");
+        assert_eq!(app.frame_target(), Duration::from_nanos(19_900_498));
+        assert_eq!(frame_seconds(Duration::from_millis(200)), 0.2);
+        assert_eq!(frame_seconds(Duration::from_secs(1)), 0.25);
     }
 
     #[test]
@@ -6809,13 +7101,56 @@ mod tests {
 
     #[test]
     fn high_hz_cmd_grid_gating_respects_fps_override_and_cvar() {
-        assert!(!should_use_100hz_cmd_grid(100.0, false, true, true, 16));
-        assert!(!should_use_100hz_cmd_grid(240.0, false, true, true, 16));
-        assert!(!should_use_100hz_cmd_grid(100.0, true, true, true, 16));
-        assert!(!should_use_100hz_cmd_grid(240.0, true, false, true, 16));
-        assert!(should_use_100hz_cmd_grid(144.0, true, true, true, 16));
-        assert!(should_use_100hz_cmd_grid(240.0, true, true, true, 16));
-        assert!(should_use_100hz_cmd_grid(0.0, true, true, true, 16));
+        assert!(!should_use_100hz_cmd_grid(
+            100.0,
+            false,
+            true,
+            HostState::Active,
+            16
+        ));
+        assert!(!should_use_100hz_cmd_grid(
+            240.0,
+            false,
+            true,
+            HostState::Active,
+            16
+        ));
+        assert!(!should_use_100hz_cmd_grid(
+            100.0,
+            true,
+            true,
+            HostState::Active,
+            16
+        ));
+        assert!(!should_use_100hz_cmd_grid(
+            240.0,
+            true,
+            false,
+            HostState::Active,
+            16
+        ));
+        assert!(should_use_100hz_cmd_grid(
+            144.0,
+            true,
+            true,
+            HostState::Active,
+            16
+        ));
+        assert!(should_use_100hz_cmd_grid(
+            240.0,
+            true,
+            true,
+            HostState::Active,
+            16
+        ));
+        // `fps_max 0` is 20 fps in multiplayer, not unlimited.
+        assert!(!should_use_100hz_cmd_grid(
+            0.0,
+            true,
+            true,
+            HostState::Active,
+            16
+        ));
     }
 
     #[test]
@@ -6848,6 +7183,214 @@ mod tests {
         // Idle frame decays the second half of `m_filter`.
         app.sample_accumulated_mouse_delta();
         assert!((app.camera.yaw_deg - (100.0 - 10.0 * 2.0 * 0.022)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn m_rawinput_selects_the_cursor_or_the_raw_counts() {
+        use crate::win_mouse::tests::{AREA, FakeCursor};
+
+        let mut app = Cs16App::new(LaunchConfig::default());
+        assert!(app.cursor_look.is_none(), "tests never touch the real one");
+        let os = FakeCursor::default();
+        let mut look = CursorLook::new(Box::new(os.clone()));
+        look.hold(AREA, true);
+        app.cursor_look = Some(look);
+        let read_cursor = |app: &mut Cs16App| {
+            let (dx, dy) = app.cursor_look.as_mut().unwrap().sample();
+            app.accumulate_raw_mouse_delta(f64::from(dx), f64::from(dy));
+        };
+        app.cvars.set("sensitivity", "2");
+        app.cvars.set("m_yaw", "0.022");
+
+        // `m_rawinput 0`: the cursor turns the view, a raw event does not.
+        app.cvars.set("m_rawinput", "0");
+        app.camera.yaw_deg = 100.0;
+        os.push(10, 0);
+        app.raw_mouse_motion(500.0, 0.0);
+        read_cursor(&mut app);
+        app.sample_accumulated_mouse_delta();
+        assert!((app.camera.yaw_deg - (100.0 - 10.0 * 2.0 * 0.022)).abs() < 1e-4);
+
+        // `m_rawinput 1`: the raw event does.
+        app.cursor_look.as_mut().unwrap().release();
+        app.cvars.set("m_rawinput", "1");
+        app.camera.yaw_deg = 100.0;
+        os.push(500, 0);
+        app.raw_mouse_motion(10.0, 0.0);
+        read_cursor(&mut app);
+        app.sample_accumulated_mouse_delta();
+        assert!((app.camera.yaw_deg - (100.0 - 10.0 * 2.0 * 0.022)).abs() < 1e-4);
+    }
+
+    /// Click the title bar of the unfocused window and drag it: Windows moves the window with the
+    /// cursor and frames run, but `after_events` does not.
+    #[test]
+    fn dragging_the_window_never_moves_the_cursor() {
+        use crate::win_mouse::tests::{AREA, FakeCursor};
+
+        let Some(mut app) = gap_regress_d4_app::try_new_headless_demo_app(320, 240) else {
+            return;
+        };
+        gap_regress_d4_app::spawn_on_team(&mut app, "jointeam 2");
+        app.release_cursor();
+        app.cvars.set("m_rawinput", "0");
+        let os = FakeCursor::default();
+        app.cursor_look = Some(CursorLook::new(Box::new(os.clone())));
+        let mut area = AREA;
+        app.fake_window = Some((false, area));
+        let mut now = Instant::now();
+        let mut tick = || {
+            now += Duration::from_millis(20);
+            now
+        };
+        app.after_events(tick());
+        app.render_and_step(None);
+        assert!(!app.cursor_look.as_ref().unwrap().is_captured());
+
+        // The click gives the focus; a frame was already due when Windows entered its loop.
+        os.0.borrow_mut().pos = (area.left + 300, area.top - 10);
+        app.after_events(tick());
+        app.fake_window = Some((true, area));
+        let yaw = app.camera.yaw_deg;
+        for _ in 0..30 {
+            let grip = (
+                os.0.borrow().pos.0 - area.left,
+                os.0.borrow().pos.1 - area.top,
+            );
+            os.push(1, 0);
+            let pos = os.0.borrow().pos;
+            (area.left, area.top) = (pos.0 - grip.0, pos.1 - grip.1);
+            app.fake_window = Some((true, area));
+            app.render_and_step(None);
+            assert_eq!(os.0.borrow().pos, pos, "the cursor stays on the title bar");
+            assert_eq!(os.0.borrow().clip, None);
+        }
+        assert_eq!((area.left, area.top), (AREA.left + 30, AREA.top));
+
+        // The button is up: the first normal frame takes the mouse without turning the view.
+        app.after_events(tick());
+        app.render_and_step(None);
+        assert!(app.cursor_look.as_ref().unwrap().is_captured());
+        assert_eq!(os.0.borrow().clip, Some(area));
+        app.camera.snap_yaw_to_grid();
+        assert!((app.camera.yaw_deg - yaw).abs() < 0.006);
+
+        // Moving it again while the mouse is held (Alt+Space, Move) leaves the cursor alone too.
+        os.push(400, 0);
+        let pos = os.0.borrow().pos;
+        app.render_and_step(None);
+        assert_eq!(os.0.borrow().pos, pos);
+        app.after_events(tick());
+        assert_ne!(os.0.borrow().pos, pos);
+    }
+
+    /// The title bar held still for five seconds: nothing runs, and afterwards the game and the
+    /// connection clock see one frame of at most 0.25 s, so neither a huge command nor an early
+    /// timeout follows.
+    #[test]
+    fn a_long_hold_is_one_capped_frame_afterwards() {
+        let held = frame_seconds(Duration::from_secs(5));
+        assert_eq!(held, 0.25);
+        assert_eq!(CmdClock::default().msec(held), 250);
+        let Some(mut app) = gap_regress_d4_app::try_new_headless_demo_app(320, 240) else {
+            return;
+        };
+        gap_regress_d4_app::spawn_on_team(&mut app, "jointeam 2");
+        app.headless_fixed_dt = None;
+        let before = app.session.now();
+        app.last_frame = Instant::now();
+        app.frame_due = Some(app.last_frame + Duration::from_secs(5));
+        app.render_and_step(None);
+        let passed = app.session.now() - before;
+        assert!(passed > 0.0 && passed <= 0.25 + 1e-9, "{passed}");
+    }
+
+    #[test]
+    fn strafe_lookstrafe_and_mlook_route_the_mouse_like_retail() {
+        // (+strafe, mouse look, lookstrafe) -> (turned, pitched, forward, side) for 10 right and
+        // 5 down with sensitivity 1, m_side 0.8, m_forward 1.
+        for (strafe, mlook, lookstrafe, turned, pitched, forward, side) in [
+            (false, true, "0", true, true, 0.0, 0.0),
+            (false, true, "1", false, true, 0.0, 8.0),
+            (false, false, "0", true, false, -5.0, 0.0),
+            (false, false, "1", true, false, -5.0, 0.0),
+            (true, true, "0", false, false, -5.0, 8.0),
+            (true, false, "0", false, false, -5.0, 8.0),
+        ] {
+            let case = format!("strafe {strafe} mlook {mlook} lookstrafe {lookstrafe}");
+            let mut app = Cs16App::new(LaunchConfig::default());
+            for (name, value) in [
+                ("sensitivity", "1"),
+                ("m_side", "0.8"),
+                ("m_forward", "1"),
+                ("m_customaccel", "0"),
+                ("lookstrafe", lookstrafe),
+            ] {
+                app.cvars.set(name, value);
+            }
+            if strafe {
+                app.input_state.apply_action_input("strafe", true);
+            }
+            if !mlook {
+                app.input_state.apply_action_input("mlook", false);
+            }
+            app.camera.yaw_deg = 90.0;
+            app.camera.pitch_deg = 0.0;
+            app.apply_processed_mouse_delta(10.0, 5.0);
+            assert_eq!(app.camera.yaw_deg != 90.0, turned, "{case}");
+            assert_eq!(app.camera.pitch_deg != 0.0, pitched, "{case}");
+            assert_eq!(app.mouse_move, Vec3::new(forward, side, 0.0), "{case}");
+        }
+    }
+
+    #[test]
+    fn releasing_a_key_bound_to_mlook_keeps_mouse_look() {
+        let mut app = Cs16App::new(LaunchConfig::default());
+        app.cvars.bind(";", "+mlook");
+        app.handle_bound_key(";", true, None);
+        app.handle_bound_key(";", false, None);
+        assert!(!app.input_state.mlook_off);
+        let typed = app.cvars.execute_script("-mlook");
+        app.process_actions(typed, None);
+        app.input_state.clear();
+        assert!(app.input_state.mlook_off, "survives a menu");
+        app.handle_bound_key(";", true, None);
+        assert!(!app.input_state.mlook_off);
+    }
+
+    #[test]
+    fn a_dead_player_sends_its_last_alive_angles() {
+        let mut last = None;
+        let (a, b, c) = (Vec3::X, Vec3::Y, Vec3::Z);
+        assert_eq!(command_angles(&mut last, 0, a), a, "never alive yet");
+        assert_eq!(command_angles(&mut last, 100, a), a);
+        assert_eq!(command_angles(&mut last, 0, b), a);
+        assert_eq!(command_angles(&mut last, 0, c), a);
+        assert_eq!(command_angles(&mut last, 1, c), c, "observers look around");
+    }
+
+    #[test]
+    fn a_killed_player_cannot_turn_its_body_but_can_look() {
+        let Some(mut app) = gap_regress_d4_app::try_new_headless_demo_app(320, 240) else {
+            return;
+        };
+        gap_regress_d4_app::spawn_on_team(&mut app, "jointeam 2");
+        app.render_and_step(None);
+        app.session.send_stringcmd("kill");
+        for _ in 0..20 {
+            app.render_and_step(None);
+            if app.session.with_hud(|h| h.health) == Some(0) {
+                break;
+            }
+        }
+        assert_eq!(app.session.with_hud(|h| h.health), Some(0), "must be dead");
+        let alive = app.alive_angles.expect("commands were sent alive");
+        let yaw = app.camera.yaw_deg;
+        app.accumulate_raw_mouse_delta(300.0, 0.0);
+        app.sample_accumulated_mouse_delta();
+        app.queue_usercmd(0.01);
+        assert_ne!(app.camera.yaw_deg, yaw);
+        assert_eq!(app.alive_angles, Some(alive));
     }
 
     #[test]

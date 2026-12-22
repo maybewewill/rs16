@@ -181,7 +181,7 @@ fn ensure_cvar(cvars: &mut CVarRegistry, name: &str, default: &str, desc: &str) 
 }
 
 fn ensure_option_cvars(cvars: &mut CVarRegistry) {
-    ensure_cvar(cvars, LOW_LATENCY_CVAR, "1", "Lower input latency (0 or 1)");
+    ensure_cvar(cvars, LOW_LATENCY_CVAR, "0", "Lower input latency (0 or 1)");
     ensure_cvar(
         cvars,
         "r_refdll",
@@ -299,7 +299,7 @@ fn ensure_option_cvars(cvars: &mut CVarRegistry) {
 }
 
 fn ensure_lowlatency_cvar(cvars: &mut CVarRegistry) {
-    ensure_cvar(cvars, LOW_LATENCY_CVAR, "1", "Lower input latency (0 or 1)");
+    ensure_cvar(cvars, LOW_LATENCY_CVAR, "0", "Lower input latency (0 or 1)");
 }
 
 const SPRAY_COLOR_PRESETS: &[(&str, Color32)] = &[
@@ -3881,11 +3881,11 @@ mod tests {
 
         assert!(run_options_frame(&mut opts, &mut cvars, &mut rt) > 0);
         assert!(cvars.get("gl_lowlatency").is_some());
-        assert!(cvars.get_bool("gl_lowlatency"));
+        assert!(!cvars.get_bool("gl_lowlatency"), "retail default is 0");
         assert!(cvars.get_bool("m_customaccel"));
 
-        assert!(cvars.set("gl_lowlatency", "0"));
-        assert!(!cvars.get_bool("gl_lowlatency"));
+        assert!(cvars.set("gl_lowlatency", "1"));
+        assert!(cvars.get_bool("gl_lowlatency"));
         assert!(cvars.get_bool("m_customaccel"));
     }
 

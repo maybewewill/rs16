@@ -482,3 +482,9 @@ https://datatracker.ietf.org/ipr/1526/
 | `rustls` 0.23 (`ring` provider) | Apache-2.0 OR ISC OR MIT | TLS for `https://` `sv_downloadurl` mirrors (`crates/cs-client/src/http_dl.rs`, native only). |
 | `webpki-roots` 1.x | CDLA-Permissive-2.0 | Mozilla trust anchors for the TLS client (no OpenSSL, no OS trust store). |
 | `rcgen` 0.14 (dev-dependency) | MIT OR Apache-2.0 | Self-signed certificate for the local TLS FastDL regression test. |
+
+## Windows cursor calls (`m_rawinput 0`)
+
+| Crate | License | Use |
+|---|---|---|
+| `winsafe` 0.0.29 (Windows only) | MIT | `GetCursorPos`, `SetCursorPos`, `GetClipCursor` and `ClipCursor` for mouse look (`crates/cs-client/src/win_mouse.rs`). |

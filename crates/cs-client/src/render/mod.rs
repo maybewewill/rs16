@@ -521,11 +521,9 @@ pub fn select_present_mode(supported: &[wgpu::PresentMode], vsync: bool) -> wgpu
     }
 }
 
-/// Selects `SurfaceConfiguration::desired_maximum_frame_latency` for `gl_lowlatency`:
-/// `1` when enabled (`gl_lowlatency 1`), `2` when disabled (`gl_lowlatency 0`).
-pub fn desired_frame_latency(low_latency: bool) -> u32 {
-    if low_latency { 1 } else { 2 }
-}
+/// `SurfaceConfiguration::desired_maximum_frame_latency`. Always the shortest queue: the retail
+/// `gl_lowlatency` is a `glFinish` and a sleep after the swap, not a queue depth.
+pub const SWAPCHAIN_FRAME_LATENCY: u32 = 1;
 
 /// Parsed `r_refdll` backend preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -704,7 +702,7 @@ impl Renderer {
             present_mode,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
-            desired_maximum_frame_latency: desired_frame_latency(true),
+            desired_maximum_frame_latency: SWAPCHAIN_FRAME_LATENCY,
         };
         surface.configure(&device, &config);
         // Every pipeline renders in the linear-named format; an sRGB-only surface is fed by a
@@ -1069,25 +1067,22 @@ impl Renderer {
         }
     }
 
-    /// Dynamically reconfigures the swapchain whenever `gl_vsync` or `gl_lowlatency` changes
-    /// `PresentMode` or `desired_maximum_frame_latency`. Returns `true` when updated.
-    pub fn sync_swapchain_latency(&mut self, vsync: bool, low_latency: bool) -> bool {
+    /// Reconfigures the swapchain when `gl_vsync` changes its `PresentMode`. Returns `true` when
+    /// updated.
+    pub fn sync_swapchain_latency(&mut self, vsync: bool) -> bool {
         let target_mode = select_present_mode(&self.supported_present_modes, vsync);
-        let target_latency = desired_frame_latency(low_latency);
         if self.config.present_mode == target_mode
-            && self.config.desired_maximum_frame_latency == target_latency
+            && self.config.desired_maximum_frame_latency == SWAPCHAIN_FRAME_LATENCY
         {
             return false;
         }
         self.config.present_mode = target_mode;
-        self.config.desired_maximum_frame_latency = target_latency;
+        self.config.desired_maximum_frame_latency = SWAPCHAIN_FRAME_LATENCY;
         if let Some(surface) = &self.surface {
             surface.configure(&self.device, &self.surface_configuration());
             info!(
                 present_mode = ?target_mode,
-                desired_maximum_frame_latency = target_latency,
                 gl_vsync = u8::from(vsync),
-                gl_lowlatency = u8::from(low_latency),
                 "Reconfigured swapchain latency controls"
             );
         }
@@ -3197,9 +3192,8 @@ mod tests {
             PresentMode::Fifo
         );
 
-        // `gl_lowlatency 1` -> 1 frame max latency; `gl_lowlatency 0` -> 2.
-        assert_eq!(desired_frame_latency(true), 1);
-        assert_eq!(desired_frame_latency(false), 2);
+        // One queued frame whatever `gl_lowlatency` says.
+        assert_eq!(SWAPCHAIN_FRAME_LATENCY, 1);
     }
 
     /// Headless device for pipeline/shader validation; `None` when the machine has no adapter.

@@ -86,6 +86,23 @@ impl Camera {
         {
             return;
         }
+        self.turn(
+            dx * sensitivity * m_yaw,
+            dy * sensitivity * m_pitch,
+            pitch_up,
+            pitch_down,
+        );
+        self.yaw_deg = self.yaw_deg.rem_euclid(360.0);
+    }
+
+    /// Turns right by `right` and down by `down` degrees, pitch limited to `cl_pitchup` and
+    /// `cl_pitchdown`. The yaw may leave 0..360: retail wraps it when it puts it on the grid
+    /// ([`Camera::snap_yaw_to_grid`]) in the next frame, and wrapping it before would move it by
+    /// one grid step.
+    pub fn turn(&mut self, right: f32, down: f32, pitch_up: f32, pitch_down: f32) {
+        if !(right.is_finite() && down.is_finite()) {
+            return;
+        }
         let max_up = if pitch_up.is_finite() {
             pitch_up.clamp(1.0, 89.9)
         } else {
@@ -106,8 +123,16 @@ impl Camera {
         } else {
             0.0
         };
-        self.yaw_deg = (yaw - dx * sensitivity * m_yaw).rem_euclid(360.0);
-        self.pitch_deg = (pitch + dy * sensitivity * m_pitch).clamp(-max_up, max_dn);
+        self.yaw_deg = yaw - right;
+        self.pitch_deg = (pitch + down).clamp(-max_up, max_dn);
+    }
+
+    /// Puts the yaw on the 16-bit angle grid, truncating toward zero (`client.dll`
+    /// `0x1005d780`). Retail does it every frame before the mouse, so slow turns to the right run
+    /// a little further than turns to the left.
+    pub fn snap_yaw_to_grid(&mut self) {
+        let steps = (f64::from(self.yaw_deg) * (65536.0 / 360.0)) as i64 & 0xFFFF;
+        self.yaw_deg = (steps as f64 * (360.0 / 65536.0)) as f32;
     }
 
     pub fn view_matrix(&self) -> Mat4 {
@@ -301,6 +326,71 @@ mod tests {
         assert!(ndc.x.abs() < 1e-4);
         assert!(ndc.y.abs() < 1e-4);
         assert!(ndc.z > 0.0 && ndc.z < 1.0);
+    }
+
+    /// `sensitivity 3`, `m_yaw 0.022`, `frames` frames of `counts` each: the total turn right.
+    fn turn_right(cam: &mut Camera, counts: f32, frames: u32) {
+        for _ in 0..frames {
+            cam.snap_yaw_to_grid();
+            cam.turn(counts * 3.0 * 0.022, 0.0, 89.0, 89.0);
+        }
+    }
+
+    #[test]
+    fn slow_turns_run_further_right_than_left_as_in_retail() {
+        for (counts, right, left) in [
+            (1.0, 0.07136, 0.06592),
+            (2.0, 0.13728, 0.13184),
+            (5.0, 0.33503, 0.32959),
+            (20.0, 1.32381, 1.31838),
+        ] {
+            let mut cam = Camera {
+                yaw_deg: 180.0,
+                ..Camera::default()
+            };
+            turn_right(&mut cam, counts, 100);
+            let got = (180.0 - cam.yaw_deg) / 100.0;
+            assert!((got - right).abs() < 1e-5, "{counts} right: {got}");
+            cam.yaw_deg = 180.0;
+            turn_right(&mut cam, -counts, 100);
+            let got = (cam.yaw_deg - 180.0) / 100.0;
+            assert!((got - left).abs() < 1e-5, "{counts} left: {got}");
+        }
+        // 200 counts right and 200 back end 200 grid steps to the right.
+        let mut cam = Camera {
+            yaw_deg: 180.0,
+            ..Camera::default()
+        };
+        turn_right(&mut cam, 1.0, 200);
+        turn_right(&mut cam, -1.0, 200);
+        cam.snap_yaw_to_grid();
+        assert!(
+            (cam.yaw_deg - 180.0 + 1.0986).abs() < 0.006,
+            "{}",
+            cam.yaw_deg
+        );
+    }
+
+    #[test]
+    fn the_yaw_grid_is_stable_and_truncates_toward_zero() {
+        let snapped = |yaw_deg: f32| {
+            let mut cam = Camera {
+                yaw_deg,
+                ..Camera::default()
+            };
+            cam.snap_yaw_to_grid();
+            cam.yaw_deg
+        };
+        let step = 360.0 / 65536.0;
+        for i in 0..65536 {
+            let yaw = (f64::from(i) * step) as f32;
+            assert_eq!(snapped(yaw), yaw, "step {i}");
+        }
+        // Below zero the truncation goes up, then the value wraps.
+        assert_eq!(snapped((-1.5 * step) as f32), (65535.0 * step) as f32);
+        assert_eq!(snapped((1.5 * step) as f32), step as f32);
+        assert_eq!(snapped(360.0), 0.0);
+        assert_eq!(snapped(f32::NAN), 0.0);
     }
 
     #[test]

@@ -307,7 +307,7 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         arch,
         "Zoom sensitivity multiplier relative to hipfire sensitivity",
     );
-    reg.register("m_rawinput", "1", arch, "Use raw mouse input (0 or 1)");
+    reg.register("m_rawinput", "0", arch, "Use raw mouse input (0 or 1)");
     reg.register(
         "m_yaw",
         "0.022",
@@ -380,7 +380,7 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         "fps_max",
         "100",
         arch | CVarFlags::FILTERABLE,
-        "Maximum framerate limit (0 = unlimited)",
+        "Maximum framerate limit (up to 100 unless fps_override is 1)",
     );
     reg.register(
         "fps_override",
@@ -390,7 +390,7 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     );
     reg.register(
         "cl_cmd_100hz",
-        "1",
+        "0",
         arch,
         "Emit usercmds on a 100 Hz (10 ms) cadence when fps_override 1 runs above 105 FPS (0 or 1)",
     );
@@ -2298,7 +2298,7 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     reg.register("gl_lightholes", "1", arch, "[compat] Dynamic light holes");
     reg.register(
         "gl_lowlatency",
-        "1",
+        "0",
         arch,
         "Minimize GPU frame queue latency",
     );
@@ -2310,13 +2310,13 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     );
     reg.register(
         "gl_lowlatency_maxslop_ms",
-        "0",
+        "5",
         CVarFlags::NONE,
         "Low-latency max slop (ms)",
     );
     reg.register(
         "gl_lowlatency_minslop_ms",
-        "0",
+        "2",
         CVarFlags::NONE,
         "Low-latency min slop (ms)",
     );
@@ -2335,7 +2335,7 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         arch,
         "[compat] VBO dynamic light mode",
     );
-    reg.register("gl_vsync", "0", arch, "Vertical synchronization");
+    reg.register("gl_vsync", "1", arch, "Vertical synchronization");
     // hw.dll sound registration: `waterroom_type` "14", `nosound` "0" (both flags 0).
     reg.register(
         "waterroom_type",
@@ -3000,5 +3000,25 @@ pub fn register_default_binds(reg: &mut CVarRegistry) {
     ];
     for (key, cmd) in defaults {
         reg.bind(key, cmd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::CVarRegistry;
+
+    /// `hw.dll` build 10210: `0x1031a1d4`, `0x10323030`, `0x10323044`.
+    #[test]
+    fn mouse_and_swap_defaults_match_build_10210() {
+        let reg = CVarRegistry::new_with_defaults();
+        for (name, want) in [
+            ("m_rawinput", "0"),
+            ("gl_vsync", "1"),
+            ("gl_lowlatency", "0"),
+            ("gl_lowlatency_minslop_ms", "2"),
+            ("gl_lowlatency_maxslop_ms", "5"),
+        ] {
+            assert_eq!(reg.get_str(name), want, "{name}");
+        }
     }
 }

@@ -2,6 +2,7 @@
 //! console commands that only the server understands become `clc_stringcmd`.
 
 use std::collections::{BTreeMap, HashSet};
+use std::time::{Duration, Instant};
 
 use cs_clientcore::ConsoleCommand;
 use cs_clientcore::hud::WeaponInfo;
@@ -80,6 +81,9 @@ pub struct InputActionState {
     pub impulse_actions: HashSet<String>,
     pub wheel_line_accum: f32,
     pub wheel_pixel_accum: f32,
+    /// Mouse look was switched off with `-mlook`. The engine runs `+mlook` at startup
+    /// (`hw.dll` `0x1021f290`), so it is on unless the user says otherwise.
+    pub mlook_off: bool,
 }
 
 impl InputActionState {
@@ -87,6 +91,9 @@ impl InputActionState {
     /// (clearing held while leaving any same-frame down-impulse latched until consumed).
     pub fn apply_action_input(&mut self, name: impl Into<String>, pressed: bool) {
         let name = name.into();
+        if name == "mlook" {
+            self.mlook_off = !pressed;
+        }
         if pressed {
             self.impulse_actions.insert(name.clone());
             self.active_actions.insert(name);
@@ -122,6 +129,13 @@ impl InputActionState {
         camera: &mut crate::camera::Camera,
         p: &KeyboardLookParams,
     ) {
+        self.turn_by_keyboard(camera, p);
+        camera.yaw_deg = camera.yaw_deg.rem_euclid(360.0);
+    }
+
+    /// [`Self::apply_keyboard_angles`] for callers that put the yaw on the retail grid next
+    /// ([`crate::camera::Camera::snap_yaw_to_grid`]), which also wraps it.
+    pub fn turn_by_keyboard(&self, camera: &mut crate::camera::Camera, p: &KeyboardLookParams) {
         if !p.dt.is_finite() || p.dt <= 0.0 {
             return;
         }
@@ -138,8 +152,7 @@ impl InputActionState {
             } else {
                 0.0
             };
-            camera.yaw_deg =
-                (yaw + yaw_dir * finite_or_zero(p.yawspeed) * speed_mul * p.dt).rem_euclid(360.0);
+            camera.yaw_deg = yaw + yaw_dir * finite_or_zero(p.yawspeed) * speed_mul * p.dt;
         }
         let mut pitch_dir = f32::from(self.active_actions.contains("lookdown"))
             - f32::from(self.active_actions.contains("lookup"));
@@ -240,14 +253,33 @@ pub struct CmdParams {
 /// The frame time of the usercmds in whole milliseconds, without drift: the part of a frame
 /// that is not a whole millisecond is carried into the next one. Also the interpolation amount
 /// the commands announce (`lerp_msec`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CmdClock {
     carry: f64,
     interp_amount: f32,
     grid_accum_ms: f64,
 }
 
+impl Default for CmdClock {
+    fn default() -> Self {
+        Self {
+            carry: 0.0,
+            interp_amount: 0.1,
+            grid_accum_ms: 0.0,
+        }
+    }
+}
+
 impl CmdClock {
+    /// Starts the frame time over for a new connection. The interpolation amount stays: retail
+    /// sets it once, at startup.
+    pub fn restart(&mut self) {
+        *self = Self {
+            interp_amount: self.interp_amount,
+            ..Self::default()
+        };
+    }
+
     /// The milliseconds of a frame of `dt` seconds, 0 to 255 (`hw.dll:FUN_101a3a40`,
     /// `0x101a3f65`: clamps `cmd.msec` at `255` instead of `100`, allows 0 ms on
     /// sub-millisecond frames while banking the remainder, and drops excess after hitches).
@@ -292,11 +324,11 @@ impl CmdClock {
     /// `cmd->lerp_msec` of `CL_ComputeClientInterpolationAmount` (Xash3D FWGS
     /// `engine/client/cl_main.c`, read 2026-11-24): `interp` is `ex_interp` already bounded by
     /// the update rate and `MAX_EX_INTERP` (`InterpSettings::interp`); the amount drifts to it
-    /// by at most `frametime * 0.05` a frame (`CL_DriftInterpolationAmount`), rounded to
-    /// milliseconds and kept in 0..=100.
+    /// by at most `frametime * 0.05` a frame (`CL_DriftInterpolationAmount`), truncated
+    /// to milliseconds (`hw.dll` `0x101a3a40`) and kept in 0..=100. It starts at 0.1.
     pub fn lerp_msec(&mut self, interp: f32, frametime: f32) -> i16 {
         let safe_interp = if interp.is_finite() { interp } else { 0.1 };
-        let goal = (safe_interp * 1000.0).round() / 1000.0;
+        let goal = (safe_interp * 1000.0).trunc() / 1000.0;
         if goal != self.interp_amount {
             let safe_dt = if frametime.is_finite() {
                 frametime.max(0.0)
@@ -304,10 +336,60 @@ impl CmdClock {
                 0.0
             };
             let max_move = safe_dt * 0.05;
-            let diff = (goal - self.interp_amount).clamp(-max_move, max_move);
-            self.interp_amount += diff;
+            let diff = goal - self.interp_amount;
+            if diff.abs() <= max_move {
+                self.interp_amount = goal;
+            } else {
+                self.interp_amount += max_move.copysign(diff);
+            }
         }
-        ((self.interp_amount * 1000.0).round() as i32).clamp(0, 100) as i16
+        ((self.interp_amount * 1000.0) as i32).clamp(0, 100) as i16
+    }
+}
+
+/// What the frame loop does next (see [`FramePacer::poll`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pace {
+    /// The frame is due. The pacer has taken the given time as its start.
+    Run,
+    /// Almost due: handle events and ask again at once.
+    Poll,
+    /// Far from due: nothing to do before this moment, except events.
+    SleepUntil(Instant),
+}
+
+/// The frame filter of retail `Host_FilterTime` (`hw.dll` `0x101d43d0`): a frame runs once
+/// `timescale / (fps + 0.5)` has passed since the previous one started, and that start becomes
+/// "now", so lateness is not made up. Retail spins for the whole wait. This one lets the caller
+/// sleep while more than [`FramePacer::SLEEP_MARGIN`] is left and spins the rest, so an
+/// oversleeping timer cannot move the frame. It reads no clock: the caller passes the time.
+#[derive(Debug, Clone)]
+pub struct FramePacer {
+    frame_start: Instant,
+}
+
+impl FramePacer {
+    pub const SLEEP_MARGIN: Duration = Duration::from_millis(2);
+
+    pub fn new(now: Instant) -> Self {
+        Self { frame_start: now }
+    }
+
+    /// The shortest frame at `fps`.
+    pub fn target(fps: f32, timescale: f32) -> Duration {
+        Duration::from_secs_f64(f64::from(timescale) / (f64::from(fps) + 0.5))
+    }
+
+    pub fn poll(&mut self, now: Instant, target: Duration) -> Pace {
+        let deadline = self.frame_start + target;
+        if now >= deadline {
+            self.frame_start = now;
+            Pace::Run
+        } else if deadline - now > Self::SLEEP_MARGIN {
+            Pace::SleepUntil(deadline - Self::SLEEP_MARGIN)
+        } else {
+            Pace::Poll
+        }
     }
 }
 
@@ -806,10 +888,69 @@ mod tests {
     }
 
     #[test]
+    fn msec_histogram_matches_retail_at_the_filter_rates() {
+        // `1/100.5 s` frames: 10 ms with a 9 every 20th. 60 Hz vsync: 16, 17, 17.
+        let histogram = |dt: f64| {
+            let mut c = CmdClock::default();
+            let mut h = BTreeMap::new();
+            for _ in 0..2000 {
+                *h.entry(c.msec(dt)).or_insert(0u32) += 1;
+            }
+            h
+        };
+        assert_eq!(
+            histogram(1.0 / 100.5),
+            BTreeMap::from([(9, 100), (10, 1900)])
+        );
+        assert_eq!(
+            histogram(1.0 / 60.0),
+            BTreeMap::from([(16, 667), (17, 1333)])
+        );
+    }
+
+    #[test]
+    fn frame_pacer_never_releases_early_and_never_ends_on_a_sleep() {
+        let t0 = Instant::now();
+        let at = |us: u64| t0 + Duration::from_micros(us);
+        let target = FramePacer::target(100.0, 1.0);
+        let mut p = FramePacer::new(t0);
+
+        // Far from the deadline it may sleep, but only until `SLEEP_MARGIN` before it.
+        assert_eq!(
+            p.poll(at(1000), target),
+            Pace::SleepUntil(t0 + target - FramePacer::SLEEP_MARGIN)
+        );
+        // Inside the margin it only polls.
+        assert_eq!(p.poll(at(7951), target), Pace::Poll);
+        assert_eq!(p.poll(at(9950), target), Pace::Poll);
+        assert_eq!(p.poll(at(9951), target), Pace::Run);
+        // The next frame is measured from the release, not from the missed deadline.
+        assert_eq!(p.poll(at(9951 + 9950), target), Pace::Poll);
+        assert_eq!(p.poll(at(9951 + 9951), target), Pace::Run);
+        // A late frame is not made up.
+        assert_eq!(p.poll(at(100_000), target), Pace::Run);
+        assert_eq!(p.poll(at(109_950), target), Pace::Poll);
+        assert_eq!(p.poll(at(109_951), target), Pace::Run);
+    }
+
+    #[test]
+    fn frame_pacer_target_scales_with_host_timescale() {
+        assert_eq!(
+            FramePacer::target(100.0, 1.0),
+            Duration::from_nanos(9_950_249)
+        );
+        assert_eq!(
+            FramePacer::target(100.0, 2.0),
+            Duration::from_nanos(19_900_498)
+        );
+        assert_eq!(FramePacer::target(0.5, 1.0), Duration::from_secs(1));
+    }
+
+    #[test]
     fn non_finite_inputs_do_not_panic_or_leak_to_usercmd() {
         let mut c = CmdClock::default();
-        assert_eq!(c.lerp_msec(0.1, -0.05), 0);
-        assert_eq!(c.lerp_msec(f32::NAN, f32::NAN), 0);
+        assert_eq!(c.lerp_msec(0.1, -0.05), 100);
+        assert_eq!(c.lerp_msec(f32::NAN, f32::NAN), 100);
 
         let mut actions = HashSet::new();
         actions.insert("forward".into());
@@ -835,16 +976,41 @@ mod tests {
 
     #[test]
     fn the_interpolation_amount_drifts_to_ex_interp() {
+        // The first command already announces the default 100 ms.
         let mut c = CmdClock::default();
-        assert!(c.lerp_msec(0.1, 0.01) <= 1);
-        let mut last = 0;
-        for _ in 0..100_000 {
-            last = c.lerp_msec(0.1, 0.01);
+        assert_eq!(c.lerp_msec(0.1, 0.01), 100);
+        // At most 0.5 ms per 10 ms frame; a started millisecond is cut off.
+        assert_eq!(c.lerp_msec(0.05, 0.01), 99);
+        assert_eq!(c.lerp_msec(0.05, 0.01), 99);
+        assert_eq!(c.lerp_msec(0.05, 0.01), 98);
+        for _ in 0..200 {
+            c.lerp_msec(0.05, 0.01);
         }
-        assert_eq!(last, 100);
-        // Going down is bounded as well, and the value stays in 0..=100.
-        assert!(c.lerp_msec(0.0, 0.01) >= 99);
+        assert_eq!(c.lerp_msec(0.05, 0.01), 50);
+        // A new connection keeps the amount.
+        c.msec(0.0005);
+        c.restart();
+        assert_eq!(c.lerp_msec(0.05, 0.01), 50);
+        assert_eq!(c.msec(0.0006), 0, "the carried time is gone");
+        // The value stays in 0..=100.
+        for _ in 0..100_000 {
+            c.lerp_msec(5.0, 0.01);
+        }
         assert_eq!(c.lerp_msec(5.0, 0.01), 100);
+    }
+
+    #[test]
+    fn every_whole_interpolation_amount_is_announced_exactly() {
+        let mut c = CmdClock::default();
+        for ms in 0..=100u8 {
+            assert_eq!(
+                c.lerp_msec(f32::from(ms) / 1000.0, 100.0),
+                i16::from(ms),
+                "a goal reached is not one millisecond short"
+            );
+        }
+        // `cl_updaterate 60`: the lower bound 1000 / 60 is cut to 16.
+        assert_eq!(c.lerp_msec(1.0 / 60.0, 100.0), 16);
     }
 
     fn info(name: &str, slot: u8, position: u8, id: u8) -> WeaponInfo {

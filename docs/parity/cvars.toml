@@ -105,8 +105,8 @@ evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, 
 
 [[item]]
 id = "m_rawinput"
-status = "implemented"
-evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
+status = "tested"
+evidence = "crates/cs-client/src/win_mouse.rs::tests, crates/cs-client/src/app.rs::tests::m_rawinput_selects_the_cursor_or_the_raw_counts. Accepted deviation: retail turns Windows pointer acceleration on while focused, this client never changes the Windows pointer settings"
 
 [[item]]
 id = "m_yaw"

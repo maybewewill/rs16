@@ -48,6 +48,10 @@ webpki-roots = "1"
 tracing-subscriber.workspace = true
 winit.workspace = true
 
+# Safe wrappers for the cursor position and clip calls behind `m_rawinput 0`.
+[target.'cfg(windows)'.dependencies]
+winsafe = { version = "0.0.29", features = ["user"] }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wgpu = { workspace = true, features = ["webgl"] }
 
