@@ -24,7 +24,7 @@ fn open_retail_vfs() -> Option<Vfs> {
 }
 
 /// Shapes emitted by the HUD for `pickups` (after a warm-up pass so textures are loaded).
-fn hud_shape_count(vfs: &Vfs, pickups: &[PickupHistoryEntry]) -> usize {
+fn hud_shape_count(vfs: &Vfs, pickups: &[Option<PickupHistoryEntry>]) -> usize {
     let hud = HudState::default();
     let names = BTreeMap::new();
     let owned = HashSet::new();
@@ -69,29 +69,25 @@ fn hud_shape_count(vfs: &Vfs, pickups: &[PickupHistoryEntry]) -> usize {
     shapes
 }
 
-fn ammo_entry(amount: u8) -> PickupHistoryEntry {
-    PickupHistoryEntry {
+fn ammo_entry(amount: u8) -> Option<PickupHistoryEntry> {
+    Some(PickupHistoryEntry {
         kind: PickupKind::Ammo { ammo_id: 4, amount },
         end_time: 14.0,
-    }
+    })
 }
 
+/// `client.dll:0x10053d70` prints the count with `"%d"` and draws it as one string that ends at
+/// the icon, in the small console font. It does not use the HUD number sprites.
 #[test]
-fn gap_187_ammo_pickup_count_is_drawn_with_hud_number_sprites() {
+fn gap_187_ammo_pickup_count_is_drawn_as_a_string() {
     let Some(vfs) = open_retail_vfs() else {
         return;
     };
     let none = hud_shape_count(&vfs, &[]);
     let one_digit = hud_shape_count(&vfs, &[ammo_entry(7)]);
     let three_digits = hud_shape_count(&vfs, &[ammo_entry(120)]);
-    // Sprite digits are one image quad each: three digits add exactly two more shapes than one
-    // digit (a text fallback would add the same single text shape for both).
     assert!(one_digit > none, "ammo card must draw something");
-    assert_eq!(
-        three_digits,
-        one_digit + 2,
-        "ammo count must be drawn as per-digit HUD number sprites"
-    );
+    assert_eq!(three_digits, one_digit, "the count must be one string");
 }
 
 #[test]

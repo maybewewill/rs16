@@ -281,7 +281,7 @@ impl From<&SchemeFontVariant> for RasterizeOptions {
             scanlines: v.scanlines,
             additive: v.additive,
             // Aligned with `vgui2.dll` / Windows GDI `FW_BOLD` threshold (`>= 700`).
-            synthetic_bold: v.weight >= 700,
+            synthetic_bold: v.weight >= GDI_EMBOLDEN_WEIGHT,
         }
     }
 }
@@ -375,28 +375,104 @@ pub fn retail_font_metrics(family: &str, bold: bool) -> Option<RetailFontMetrics
     }
 }
 
+static FONT_LANGUAGE: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+
+/// Set the UI language that [`font_tall_for_language`] uses; retail reads Steam's.
+pub fn set_font_language(language: &str) {
+    if let Ok(mut current) = FONT_LANGUAGE.write() {
+        *current = language.trim().to_ascii_lowercase();
+    }
+}
+
+pub fn font_language() -> String {
+    FONT_LANGUAGE
+        .read()
+        .map_or_else(|_| String::new(), |l| l.clone())
+}
+
+/// From this weight GDI makes a regular face bold itself: every glyph is drawn twice, one pixel
+/// apart, and is one pixel wider. Measured with `GetCharWidth32` for the retail families.
+pub const GDI_EMBOLDEN_WEIGHT: u32 = 560;
+/// From this weight GDI takes the bold face of a family instead. So the menu fonts, with weight 600,
+/// are the regular face made bold.
+pub const GDI_BOLD_FACE_WEIGHT: u32 = 620;
+
+/// The cell height that vgui2 asks GDI for (`vgui2.dll:0x1000b160`): at most 128, small Asian text
+/// at least 13, and Russian text a tenth smaller but not under 12.
+pub fn font_tall_for_language(tall: f32, symbol: bool, language: &str) -> f32 {
+    let tall = tall.trunc().min(128.0);
+    match language {
+        _ if symbol => tall,
+        "korean" | "tchinese" | "schinese" | "thai" => tall.max(13.0),
+        "russian" if tall > 12.0 => (tall * 0.9).trunc().max(12.0),
+        _ => tall,
+    }
+}
+
 /// Pure-safe-Rust TrueType/OpenType font rasterizer with TrueType bytecode hinting (`skrifa`).
 #[derive(Clone)]
 pub struct VguiTrueTypeFont {
     font: FontArc,
-    raw: Vec<u8>,
+    raw: std::sync::Arc<[u8]>,
     native_bold: bool,
     target_metrics: Option<RetailFontMetrics>,
+    /// `(pixels per em, ascent, descent)` of the font's `VDMX` table, by rising size.
+    device_sizes: Vec<(u16, i16, i16)>,
+    /// Ascent and descent as parts of the em (`OS/2` Windows metrics).
+    em_cell: (f32, f32),
+}
+
+/// The `VDMX` group for square pixels: the hinted cell of every size.
+fn parse_vdmx(font: &FontRef<'_>) -> Vec<(u16, i16, i16)> {
+    fn parse(d: &[u8]) -> Option<Vec<(u16, i16, i16)>> {
+        let u16_at = |at: usize| Some(u16::from_be_bytes([*d.get(at)?, *d.get(at + 1)?]));
+        let ratios = usize::from(u16_at(4)?);
+        let group = (0..ratios).find(|i| {
+            let r = 6 + i * 4;
+            // GDI takes the group of the Windows character set only: Tahoma's has set 0.
+            matches!(d.get(r..r + 4), Some([1, x, y0, y1]) if (y0..=y1).contains(&x))
+        })?;
+        let at = usize::from(u16_at(6 + ratios * 4 + group * 2)?);
+        (0..usize::from(u16_at(at)?))
+            .map(|i| {
+                let e = at + 4 + i * 6;
+                Some((u16_at(e)?, u16_at(e + 2)? as i16, -(u16_at(e + 4)? as i16)))
+            })
+            .collect()
+    }
+    font.table_data(skrifa::raw::types::Tag::new(b"VDMX"))
+        .and_then(|d| parse(d.as_bytes()))
+        .unwrap_or_default()
 }
 
 impl VguiTrueTypeFont {
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, String> {
         let font =
             FontArc::try_from_vec(bytes.clone()).map_err(|e| format!("invalid font: {e}"))?;
-        let native_bold = FontRef::new(&bytes)
-            .ok()
+        let font_ref = FontRef::new(&bytes).ok();
+        let native_bold = font_ref
+            .as_ref()
             .and_then(|f| f.os2().ok())
             .is_some_and(|os2| os2.us_weight_class() >= 600);
+        let device_sizes = font_ref.as_ref().map(parse_vdmx).unwrap_or_default();
+        let em_cell = font_ref
+            .as_ref()
+            .and_then(|f| {
+                let em = f32::from(f.head().ok()?.units_per_em());
+                let os2 = f.os2().ok()?;
+                Some((
+                    f32::from(os2.us_win_ascent()) / em,
+                    f32::from(os2.us_win_descent()) / em,
+                ))
+            })
+            .unwrap_or_default();
         Ok(Self {
             font,
-            raw: bytes,
+            raw: bytes.into(),
             native_bold,
             target_metrics: None,
+            device_sizes,
+            em_cell,
         })
     }
 
@@ -422,8 +498,54 @@ impl VguiTrueTypeFont {
         self.native_bold
     }
 
+    /// `(pixels per em, ascent, descent)` that GDI's `CreateFont(tall)` selects for a positive
+    /// height: the first size with exactly this cell height, else the largest smaller cell.
+    ///
+    /// Without a usable table the size follows from the metrics.
+    pub fn gdi_size(&self, tall: f32) -> Option<(u16, i16, i16)> {
+        let (asc, desc) = self.em_cell;
+        if asc + desc <= 0.0 {
+            return None;
+        }
+        // A stand-in for another family: its own sizes mean nothing.
+        if let Some(tm) = self.target_metrics {
+            let em = f32::from(tm.units_per_em).max(1.0);
+            if (f32::from(tm.ascent) / em - asc).abs() > 0.01
+                || (f32::from(tm.descent) / em + desc).abs() > 0.01
+            {
+                return None;
+            }
+        }
+        let cell = tall.round().max(1.0);
+        let em = cell / (asc + desc);
+        let linear_asc = (em * asc).round() as i16;
+        let linear = |ppem: u16| Some((ppem, linear_asc, cell as i16 - linear_asc));
+        let Some(&(first, _, _)) = self.device_sizes.first() else {
+            let mut ppem = em.round().max(1.0);
+            while ppem > 1.0 && (ppem * asc).round() + (ppem * desc).round() > cell {
+                ppem -= 1.0;
+            }
+            return linear(ppem as u16);
+        };
+        let mut best = None;
+        for &(ppem, asc, desc) in &self.device_sizes {
+            let height = f32::from(asc + desc);
+            if height > cell {
+                break;
+            }
+            best = Some((ppem, asc, desc));
+            if height == cell {
+                break;
+            }
+        }
+        best.or_else(|| linear(first.saturating_sub(1).max(1)))
+    }
+
     /// Calibrate `PxScale` so `(ascent - descent)` matches Windows GDI `CreateFont(tall)` cell height.
     fn gdi_px_scale(&self, tall: f32) -> f32 {
+        if let Some((ppem, _, _)) = self.gdi_size(tall) {
+            return f32::from(ppem);
+        }
         let target = tall.max(6.0);
         if let Some(tm) = self.target_metrics {
             let cell_ratio = (f32::from(tm.ascent) - f32::from(tm.descent))
@@ -455,7 +577,31 @@ impl VguiTrueTypeFont {
         i32::from(opts.synthetic_bold && !self.native_bold)
     }
 
+    /// Whether the font's `gasp` table allows grey pixels at this size. `ExtTextOut` follows the
+    /// table, `GetGlyphOutline` does not.
+    pub fn gasp_allows_grey(&self, tall: f32) -> bool {
+        let ppem = self.gdi_px_scale(tall).round() as u16;
+        FontRef::new(&self.raw)
+            .ok()
+            .and_then(|font| font.gasp().ok())
+            .and_then(|gasp| {
+                gasp.gasp_ranges()
+                    .iter()
+                    .find(|range| ppem <= range.range_max_ppem())
+                    .map(|range| range.range_gasp_behavior().bits() & 2 != 0)
+            })
+            .unwrap_or(true)
+    }
+
     pub fn metrics(&self, px_height: f32) -> FontLineMetrics {
+        if let Some((_, asc, desc)) = self.gdi_size(px_height) {
+            return FontLineMetrics {
+                ascent: f32::from(asc),
+                descent: -f32::from(desc),
+                line_gap: 0.0,
+                line_height: f32::from(asc + desc),
+            };
+        }
         if let Some(tm) = self.target_metrics {
             let total = (f32::from(tm.ascent) - f32::from(tm.descent)).max(1.0);
             let ascent = (px_height * f32::from(tm.ascent) / total).round();
@@ -485,25 +631,12 @@ impl VguiTrueTypeFont {
             tall: px_height,
             ..Default::default()
         };
-        let mut width = 0i32;
-        let mut prev = None;
-        for ch in text.chars() {
-            if let Some(p) = prev {
-                width += self.kern_i32(p, ch, px_height);
-            }
-            width += self.advance_i32_for_opts(ch, &opts);
-            prev = Some(ch);
-        }
+        let width: i32 = text
+            .chars()
+            .map(|ch| self.advance_i32_for_opts(ch, &opts))
+            .sum();
         let m = self.metrics(px_height);
         (width as f32, m.line_height.max(px_height))
-    }
-
-    pub fn kern_i32(&self, prev: char, curr: char, px_height: f32) -> i32 {
-        let px = self.gdi_px_scale(px_height);
-        let scaled = self.font.as_scaled(PxScale::from(px));
-        scaled
-            .kern(self.font.glyph_id(prev), self.font.glyph_id(curr))
-            .round() as i32
     }
 
     pub fn advance_i32(&self, ch: char, px_height: f32) -> i32 {
@@ -519,28 +652,24 @@ impl VguiTrueTypeFont {
     pub fn advance_i32_for_opts(&self, ch: char, opts: &RasterizeOptions) -> i32 {
         let px = self.gdi_px_scale(opts.tall);
         let embolden = self.effective_embolden(opts);
-        if let Some(adv) = self.skrifa_hinted_advance(ch, px, opts.antialias) {
+        if let Some(adv) = self.skrifa_hinted_advance(ch, px) {
             return adv + embolden;
         }
         let scaled = self.font.as_scaled(PxScale::from(px));
         scaled.h_advance(self.font.glyph_id(ch)).round() as i32 + embolden
     }
 
-    fn skrifa_hinted_advance(&self, ch: char, px: f32, antialias: bool) -> Option<i32> {
+    fn skrifa_hinted_advance(&self, ch: char, px: f32) -> Option<i32> {
         let font_ref = FontRef::new(&self.raw).ok()?;
         let gid = map_skrifa_glyph(&font_ref, ch)?;
-        let ppem = if antialias { px } else { px.round().max(6.0) };
+        let ppem = px.round().max(5.0);
         let size = Size::new(ppem);
         let outlines = font_ref.outline_glyphs();
         if let Some(outline) = outlines.get(gid) {
-            let target = if antialias {
-                Target::default()
-            } else {
-                Target::Mono
-            };
+            // GDI hints grey glyphs (`GGO_GRAY8_BITMAP`) like black and white ones.
             let hint_opts = HintingOptions {
                 engine: Engine::AutoFallback,
-                target,
+                target: Target::Mono,
             };
             if let Ok(hinter) =
                 HintingInstance::new(&outlines, size, LocationRef::default(), hint_opts)
@@ -568,7 +697,7 @@ impl VguiTrueTypeFont {
     ) -> Option<SkrifaGlyphBitmap> {
         let font_ref = FontRef::new(&self.raw).ok()?;
         let gid = map_skrifa_glyph(&font_ref, ch)?;
-        let ppem = if antialias { px } else { px.round().max(6.0) };
+        let ppem = px.round().max(5.0);
         let size = Size::new(ppem);
         let outlines = font_ref.outline_glyphs();
         let fallback_adv = font_ref
@@ -587,14 +716,9 @@ impl VguiTrueTypeFont {
             });
         };
 
-        let target = if antialias {
-            Target::default()
-        } else {
-            Target::Mono
-        };
         let hint_opts = HintingOptions {
             engine: Engine::AutoFallback,
-            target,
+            target: Target::Mono,
         };
         let hinter = HintingInstance::new(&outlines, size, LocationRef::default(), hint_opts).ok();
         let settings = match &hinter {
@@ -689,7 +813,7 @@ impl VguiTrueTypeFont {
     /// Rasterize a glyph using TrueType bytecode hinting (`skrifa`) + Valve Windows GDI &
     /// `vgui2.dll` rules:
     /// - TrueType `Target::Mono` bytecode hinting + 1-bit scanline rasterizer when `!opts.antialias`
-    /// - TrueType `Target::Smooth` bytecode hinting + analytical AA when `opts.antialias`
+    /// - the same hinting + `GGO_GRAY8_BITMAP` coverage when `opts.antialias`
     /// - 1px black outline when `opts.outline`
     /// - `(+1, +1)` black drop shadow when `opts.dropshadow`
     /// - `underline` & `strikeout` horizontal strokes (`vgui2.dll:FUN_1000daf0`)
@@ -826,11 +950,11 @@ impl VguiTrueTypeFont {
                 });
             }
             if embolden > 0 {
-                // Smear one pixel to the right, right to left so the source is the unsmeared row.
+                // GDI adds the glyph shifted by one pixel; right to left, so the source is unchanged.
                 for y in 0..gh as usize {
                     for x in (1..gw as usize).rev() {
                         let i = y * gw as usize + x;
-                        raw_alpha[i] = raw_alpha[i].max(raw_alpha[i - 1]);
+                        raw_alpha[i] = raw_alpha[i].saturating_add(raw_alpha[i - 1]);
                     }
                 }
             }
@@ -1030,7 +1154,7 @@ impl FlattenPen {
         let my = 0.5 * (p0.1 + p2.1);
         let dx = p1.0 - mx;
         let dy = p1.1 - my;
-        if depth >= 7 || (dx * dx + dy * dy) <= 0.01 {
+        if depth >= 7 || (dx * dx + dy * dy) <= 1e-4 {
             self.push_edge(p0.0, p0.1, p2.0, p2.1);
             return;
         }
@@ -1107,8 +1231,48 @@ impl OutlinePen for FlattenPen {
     }
 }
 
-/// 1-bit monochrome scanline rasterizer with TrueType non-zero winding + horizontal/vertical
-/// dropout control (matching Win32 GDI `NONANTIALIASED_QUALITY` / `FT_LOAD_TARGET_MONO`).
+/// Whether the outline from edge `from` to edge `to` (walking by `step`) turns back before the next
+/// scan line: a stub, which TrueType drop-out control (`SCANTYPE` 5) leaves out.
+fn is_stub(edges: &[(f32, f32, f32, f32)], from: usize, to: usize, sy: f32, wide: bool) -> bool {
+    let joined = |a: usize, b: usize| {
+        let (a, b) = (edges[a], edges[b]);
+        (a.2 - b.0).abs() < 1e-4 && (a.3 - b.1).abs() < 1e-4
+    };
+    // The contour that holds `from`.
+    let mut first = from;
+    while first > 0 && joined(first - 1, first) {
+        first -= 1;
+    }
+    let mut last = from;
+    while last + 1 < edges.len() && joined(last, last + 1) {
+        last += 1;
+    }
+    if !(first..=last).contains(&to) {
+        return false;
+    }
+    let walk = |forward: bool| {
+        let mut at = from;
+        let mut reach = 0.0f32;
+        while at != to {
+            let y = if forward { edges[at].3 } else { edges[at].1 };
+            reach = reach.max((y - sy).abs());
+            if reach >= 1.0 {
+                return false;
+            }
+            at = match (forward, at) {
+                (true, a) if a == last => first,
+                (true, a) => a + 1,
+                (false, a) if a == first => last,
+                (false, a) => a - 1,
+            };
+        }
+        !(wide && reach >= 0.5)
+    };
+    walk(true) || walk(false)
+}
+
+/// 1-bit rasterizer with the TrueType rules of Win32 GDI (`NONANTIALIASED_QUALITY`): pixels whose
+/// centre is in or on the outline, then drop-out control over rows and columns.
 fn rasterize_edges_mono(
     edges: &[(f32, f32, f32, f32)],
     bx0: i32,
@@ -1116,102 +1280,76 @@ fn rasterize_edges_mono(
     width: i32,
     height: i32,
 ) -> Vec<u8> {
+    const EPS: f32 = 1e-5;
     let w = width as usize;
-    let h = height as usize;
-    let mut alpha = vec![0u8; w * h];
-    let mut crossings: Vec<(f32, i32)> = Vec::new();
-
-    // Horizontal scanlines at pixel centers `sy = by0 + y + 0.5`.
-    for y in 0..height {
-        let sy = (by0 + y) as f32 + 0.5;
-        crossings.clear();
-        for &(x0, y0, x1, y1) in edges {
-            if y0 <= sy && y1 > sy {
-                let t = (sy - y0) / (y1 - y0);
-                crossings.push((x0 + t * (x1 - x0), 1));
-            } else if y1 <= sy && y0 > sy {
-                let t = (sy - y1) / (y0 - y1);
-                crossings.push((x1 + t * (x0 - x1), -1));
+    let mut alpha = vec![0u8; w * height as usize];
+    let swapped: Vec<_> = edges.iter().map(|&(a, b, c, d)| (b, a, d, c)).collect();
+    for columns in [false, true] {
+        let (edges, lines, cells, line0, cell0) = if columns {
+            (&swapped[..], width, height, bx0, by0)
+        } else {
+            (edges, height, width, by0, bx0)
+        };
+        let index = |line: i32, cell: i32| {
+            let (x, y) = if columns { (line, cell) } else { (cell, line) };
+            y as usize * w + x as usize
+        };
+        // Ties go to the left and to the lower pixel.
+        let tie = if columns { 1.0 / 64.0 } else { -1.0 / 64.0 };
+        for line in 0..lines {
+            let sy = (line0 + line) as f32 + 0.5;
+            let mut crossings: Vec<(f32, i32, usize)> = Vec::new();
+            for (n, &(x0, y0, x1, y1)) in edges.iter().enumerate() {
+                if (y0 <= sy) != (y1 <= sy) {
+                    let x = x0 + (sy - y0) / (y1 - y0) * (x1 - x0);
+                    crossings.push((x, if y1 > y0 { 1 } else { -1 }, n));
+                }
             }
-        }
-        if crossings.is_empty() {
-            continue;
-        }
-        crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-        let mut winding = 0i32;
-        let mut span_start = 0.0f32;
-        for &(cx, dir) in &crossings {
-            let prev = winding;
-            winding += dir;
-            if prev == 0 && winding != 0 {
-                span_start = cx;
-            } else if prev != 0 && winding == 0 {
-                let x_start = span_start;
-                let x_end = cx;
-                let px_first = (x_start - 0.5).ceil() as i32;
-                let px_last = (x_end - 0.5).floor() as i32;
-                if px_first <= px_last {
-                    let c0 = (px_first - bx0).max(0);
-                    let c1 = (px_last - bx0).min(width - 1);
-                    for px in c0..=c1 {
-                        alpha[(y as usize) * w + (px as usize)] = 255;
+            crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut winding = 0;
+            let mut start = (0.0f32, 0usize);
+            for &(x, dir, n) in &crossings {
+                let before = winding;
+                winding += dir;
+                if before == 0 {
+                    start = (x, n);
+                }
+                if before == 0 || winding != 0 {
+                    continue;
+                }
+                let first = (start.0 - 0.5 - EPS).ceil() as i32 - cell0;
+                let last = (x - 0.5 + EPS).floor() as i32 - cell0;
+                if first <= last {
+                    if !columns {
+                        for cell in first.max(0)..=last.min(cells - 1) {
+                            alpha[index(line, cell)] = 255;
+                        }
                     }
-                } else if (x_end - x_start) > 0.05 {
-                    // Horizontal dropout control: thin vertical stem between two pixel centers.
-                    let mid_px = ((x_start + x_end) * 0.5).floor() as i32 - bx0;
-                    if mid_px >= 0 && mid_px < width {
-                        alpha[(y as usize) * w + (mid_px as usize)] = 255;
-                    }
+                    continue;
+                }
+                if is_stub(edges, start.1, n, sy, x - start.0 >= 0.5) {
+                    continue;
+                }
+                // The pixel nearest to the middle, unless its neighbour is on already.
+                let mut pixel = ((start.0 + x) * 0.5 + tie).floor() as i32 - cell0;
+                if pixel < 0 {
+                    pixel = first;
+                } else if pixel >= cells {
+                    pixel = last;
+                }
+                let other = if pixel == first { last } else { first };
+                let on = |cell: i32| (0..cells).contains(&cell);
+                if on(pixel) && !(on(other) && alpha[index(line, other)] != 0) {
+                    alpha[index(line, pixel)] = 255;
                 }
             }
         }
     }
-
-    // Vertical dropout control pass along pixel-center columns `sx = bx0 + x + 0.5`.
-    for x in 0..width {
-        let sx = (bx0 + x) as f32 + 0.5;
-        crossings.clear();
-        for &(x0, y0, x1, y1) in edges {
-            if x0 <= sx && x1 > sx {
-                let t = (sx - x0) / (x1 - x0);
-                crossings.push((y0 + t * (y1 - y0), 1));
-            } else if x1 <= sx && x0 > sx {
-                let t = (sx - x1) / (x0 - x1);
-                crossings.push((y1 + t * (y0 - y1), -1));
-            }
-        }
-        if crossings.is_empty() {
-            continue;
-        }
-        crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-        let mut winding = 0i32;
-        let mut span_start = 0.0f32;
-        for &(cy, dir) in &crossings {
-            let prev = winding;
-            winding += dir;
-            if prev == 0 && winding != 0 {
-                span_start = cy;
-            } else if prev != 0 && winding == 0 {
-                let y_start = span_start;
-                let y_end = cy;
-                let py_first = (y_start - 0.5).ceil() as i32;
-                let py_last = (y_end - 0.5).floor() as i32;
-                if py_first > py_last && (y_end - y_start) > 0.05 {
-                    let mid_py = ((y_start + y_end) * 0.5).floor() as i32 - by0;
-                    if mid_py >= 0 && mid_py < height {
-                        alpha[(mid_py as usize) * w + (x as usize)] = 255;
-                    }
-                }
-            }
-        }
-    }
-
     alpha
 }
 
-/// Smooth anti-aliased scanline rasterizer (4x vertical sub-scanlines + exact horizontal overlap).
+/// `GGO_GRAY8_BITMAP`: 8 by 8 samples per pixel, points on the outline count as inside; the count
+/// `0..=64` becomes alpha like in the retail surface (`hw.dll:0x1026e8d0`), `trunc(n / 64 * 255)`.
 fn rasterize_edges_smooth(
     edges: &[(f32, f32, f32, f32)],
     bx0: i32,
@@ -1219,61 +1357,51 @@ fn rasterize_edges_smooth(
     width: i32,
     height: i32,
 ) -> Vec<u8> {
-    const SUB_Y: usize = 4;
-    let w = width as usize;
-    let h = height as usize;
-    let mut cov = vec![0.0f32; w * h];
+    const SUB: i32 = 8;
+    const EPS: f32 = 1e-3;
+    let (w, h) = (width as usize, height as usize);
+    let sub_w = w * SUB as usize;
+    let mut counts = vec![0u32; w * h];
+    let mut row = vec![false; sub_w];
     let mut crossings: Vec<(f32, i32)> = Vec::new();
-    let weight = 1.0 / (SUB_Y as f32);
-
-    for y in 0..height {
-        let row_base = (y as usize) * w;
-        for sub in 0..SUB_Y {
-            let sy = (by0 + y) as f32 + (sub as f32 + 0.5) * weight;
+    for sub_y in 0..height * SUB {
+        row.fill(false);
+        let center = by0 as f32 + (sub_y as f32 + 0.5) / SUB as f32;
+        // Both sides of the line, so that a horizontal edge on it counts.
+        for sy in [center - EPS, center + EPS] {
             crossings.clear();
             for &(x0, y0, x1, y1) in edges {
-                if y0 <= sy && y1 > sy {
-                    let t = (sy - y0) / (y1 - y0);
-                    crossings.push((x0 + t * (x1 - x0), 1));
-                } else if y1 <= sy && y0 > sy {
-                    let t = (sy - y1) / (y0 - y1);
-                    crossings.push((x1 + t * (x0 - x1), -1));
+                if (y0 <= sy) != (y1 <= sy) {
+                    let x = x0 + (sy - y0) / (y1 - y0) * (x1 - x0);
+                    crossings.push((x, if y1 > y0 { 1 } else { -1 }));
                 }
             }
-            if crossings.is_empty() {
-                continue;
-            }
             crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-            let mut winding = 0i32;
-            let mut span_start = 0.0f32;
-            for &(cx, dir) in &crossings {
-                let prev = winding;
+            let mut winding = 0;
+            let mut start = 0.0;
+            for &(x, dir) in &crossings {
+                let before = winding;
                 winding += dir;
-                if prev == 0 && winding != 0 {
-                    span_start = cx;
-                } else if prev != 0 && winding == 0 {
-                    let x0 = span_start;
-                    let x1 = cx;
-                    if x1 <= x0 {
-                        continue;
-                    }
-                    let px_first = (x0.floor() as i32 - bx0).max(0);
-                    let px_last = (x1.ceil() as i32 - 1 - bx0).min(width - 1);
-                    for px in px_first..=px_last {
-                        let cell_l = (bx0 + px) as f32;
-                        let cell_r = cell_l + 1.0;
-                        let overlap = (x1.min(cell_r) - x0.max(cell_l)).clamp(0.0, 1.0);
-                        cov[row_base + (px as usize)] += overlap * weight;
+                if before == 0 {
+                    start = x;
+                } else if winding == 0 {
+                    let sample = |x: f32| (x - bx0 as f32) * SUB as f32 - 0.5;
+                    let first = (sample(start) - EPS).ceil().max(0.0) as usize;
+                    let last = (sample(x) + EPS).floor();
+                    if last >= 0.0 {
+                        for s in row.iter_mut().take(last as usize + 1).skip(first) {
+                            *s = true;
+                        }
                     }
                 }
             }
         }
+        let line = (sub_y / SUB) as usize * w;
+        for (x, cell) in row.chunks(SUB as usize).enumerate() {
+            counts[line + x] += cell.iter().filter(|s| **s).count() as u32;
+        }
     }
-
-    cov.into_iter()
-        .map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8)
-        .collect()
+    counts.into_iter().map(|n| (n * 255 / 64) as u8).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1634,7 +1762,7 @@ pub fn resolve_font_bytes(
 ) -> Result<(Vec<u8>, String), String> {
     let lower = variant.name.trim().to_ascii_lowercase();
     let italic = variant.italic || lower.contains("italic");
-    let bold = variant.weight >= 600 || lower.contains("bold");
+    let bold = variant.weight >= GDI_BOLD_FACE_WEIGHT || lower.contains("bold");
 
     if (lower == "marlett" || variant.symbol)
         && let Some(v) = vfs
@@ -1772,6 +1900,129 @@ fn tokenize_font_kv(text: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// Text widths of `GetTextExtentPoint32` for `CreateFont(12, .., 600, .., "Verdana")` and of the
+    /// retail buy menu and scoreboard.
+    #[test]
+    fn weight_600_is_the_regular_face_made_bold() {
+        let variant = SchemeFontVariant {
+            name: "Verdana".to_string(),
+            tall: 12.0,
+            weight: 600,
+            antialias: true,
+            ..Default::default()
+        };
+        let loaded = resolve_font_bytes(None, &variant, &[])
+            .ok()
+            .filter(|(_, src)| is_exact_font_source("Verdana", false, false, src));
+        let Some((bytes, _)) = loaded else {
+            assert!(
+                std::env::var("CS16_REQUIRE_RETAIL").as_deref() != Ok("1"),
+                "CS16_REQUIRE_RETAIL=1 but Verdana was not found"
+            );
+            eprintln!("SKIPPED: Verdana is not installed");
+            return;
+        };
+        let font = VguiTrueTypeFont::from_bytes(bytes).expect("Verdana");
+        assert!(!font.is_native_bold());
+        let opts = RasterizeOptions::from(&variant);
+        let width = |text: &str| -> i32 {
+            text.chars()
+                .map(|c| font.advance_i32_for_opts(c, &opts))
+                .sum()
+        };
+        assert_eq!(width("SHOP BY CATEGORY"), 128);
+        assert_eq!(width("retail"), 32);
+        assert_eq!(width("Counter-Terrorists"), 113);
+
+        // The first line of `C` from `GetGlyphOutline`: each value plus its left neighbour, of 64.
+        let c = font.rasterize_glyph_rgba('C', &opts).expect("C");
+        let row: Vec<u8> = c.rgba[..c.width as usize * 4]
+            .chunks(4)
+            .map(|p| (u16::from(p[3]) * 64 / 255) as u8)
+            .collect();
+        for (got, want) in row.iter().zip([0, 30, 64, 64, 64, 64, 31]) {
+            assert!(got.abs_diff(want) <= 1, "{row:?}");
+        }
+        assert_eq!(row.len(), 7);
+    }
+
+    #[test]
+    fn gdi_weights_choose_between_plain_emboldened_and_bold_face() {
+        for (weight, embolden) in [(400, false), (559, false), (560, true), (600, true)] {
+            let v = SchemeFontVariant {
+                weight,
+                ..Default::default()
+            };
+            assert_eq!(RasterizeOptions::from(&v).synthetic_bold, embolden);
+            assert!(weight < GDI_BOLD_FACE_WEIGHT);
+        }
+    }
+
+    #[test]
+    fn font_height_follows_the_ui_language() {
+        for (tall, symbol, language, want) in [
+            (14.0, false, "russian", 12.0),
+            (30.0, false, "russian", 27.0),
+            (12.0, false, "russian", 12.0),
+            (14.0, true, "russian", 14.0),
+            (14.0, false, "english", 14.0),
+            (12.0, false, "korean", 13.0),
+            (300.0, false, "", 128.0),
+        ] {
+            assert_eq!(
+                font_tall_for_language(tall, symbol, language),
+                want,
+                "{language} {tall}"
+            );
+        }
+    }
+
+    /// Sizes and widths that GDI returned for the Windows faces (`CreateFont`, `GetTextMetrics`,
+    /// `GetGlyphOutline`).
+    #[test]
+    fn windows_faces_get_the_gdi_size_and_grey_levels() {
+        let load = |name: &str| {
+            let path = std::path::Path::new("C:/Windows/Fonts").join(name);
+            std::fs::read(path)
+                .ok()
+                .map(|b| VguiTrueTypeFont::from_bytes(b).unwrap())
+        };
+        let (Some(verdana), Some(tahoma), Some(trebuchet)) = (
+            load("verdanab.ttf"),
+            load("tahoma.ttf"),
+            load("trebucbd.ttf"),
+        ) else {
+            if cfg!(windows) {
+                panic!("Windows ships these fonts");
+            }
+            return;
+        };
+        assert_eq!(verdana.gdi_size(27.0), Some((22, 22, 4)));
+        assert_eq!(verdana.gdi_size(12.0), Some((9, 10, 2)));
+        assert_eq!(tahoma.gdi_size(16.0), Some((13, 13, 3)));
+        assert_eq!(tahoma.gdi_size(20.0), Some((16, 17, 3)));
+        assert_eq!(trebuchet.gdi_size(18.0), Some((12, 13, 5)));
+        let colon = trebuchet
+            .rasterize_glyph_rgba(
+                ':',
+                &RasterizeOptions {
+                    tall: 18.0,
+                    antialias: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(colon.advance_x, 4);
+        let alpha: Vec<u8> = colon
+            .rgba
+            .chunks(4)
+            .map(|p| p[3])
+            .filter(|a| *a > 0)
+            .collect();
+        // Two dots of 2 by 2 pixels, 52 of 64 samples each.
+        assert_eq!(alpha, [207; 8]);
+    }
+
     #[test]
     fn resolves_yres_font_tiers() {
         let scheme = r#"
@@ -1895,7 +2146,7 @@ mod tests {
         let eff_opts = RasterizeOptions::from(eff);
         assert!(
             eff_opts.synthetic_bold,
-            "weight >= 700 must set synthetic_bold"
+            "a bold weight must set synthetic_bold"
         );
         assert_eq!(eff_opts.blur, 4);
         assert_eq!(eff_opts.scanlines, 2);
@@ -1904,8 +2155,8 @@ mod tests {
 
         let med = parsed.resolve("MediumFont", 720).unwrap();
         assert!(
-            !RasterizeOptions::from(med).synthetic_bold,
-            "weight < 700 must not embolden"
+            RasterizeOptions::from(med).synthetic_bold,
+            "GDI makes the regular face bold for weight 600"
         );
     }
 

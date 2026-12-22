@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use cs_clientcore::hud::PickupKind;
 use cs_clientcore::{ClientEffects, FxEnv, NoWorld, PrecacheTables, SoundCommand};
 use cs_proto48::CONNECTIONLESS_HEADER;
 use cs_proto48::delta::GoldSrcEntityState;
@@ -146,7 +147,15 @@ fn hud_state_after_golden_join() {
     assert_eq!((cur.weapon_id, cur.clip), (16, 12));
     assert_eq!(hud.clips[&16], 12);
     assert_eq!(hud.ammo[&6], 24);
-    assert_eq!(hud.weapon_pickups, [29, 16]);
+    let weapons: Vec<u8> = hud
+        .pickups
+        .iter()
+        .filter_map(|p| match p {
+            PickupKind::Weapon { weapon_id } => Some(*weapon_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(weapons, [29, 16]);
     // Team and scores.
     assert_eq!(hud.players[&1].team, "CT");
     assert_eq!(hud.players[&1].team_id, 2);

@@ -20,6 +20,6 @@ pub use server_browser::{
     ServerBrowserEntry, ServerBrowserRenderCtx, ServerBrowserTab, ServerBrowserUi, ServerFilter,
 };
 pub use spectator::{
-    SpecSidebarPlayer, SpectatorMode, SpectatorRenderCtx, SpectatorVguiUi,
+    SpecSidebarPlayer, SpectatorMode, SpectatorRenderCtx, SpectatorTarget, SpectatorVguiUi,
     collect_spec_sidebar_players,
 };

@@ -194,6 +194,8 @@ pub struct MenuRun {
     pub right: bool,
 }
 
+const MENU_FONT: &str = "CreditsFont";
+
 /// `CHudMenu::Draw` layout: lines start at x=20, line height `max(char_h, 12)` (+2 between lines),
 /// the block is centred as `H/2 - h*(newlines/2 + 3) - h/3`, and `\R` text is right-aligned to the
 /// screen centre (`ScreenWidth/2`), later right spans stacking leftwards.
@@ -237,7 +239,7 @@ pub fn retail_menu_layout(
 }
 
 /// Draws `ShowMenu` text exactly like retail `CHudMenu`: bare coloured text, no box, in the
-/// engine console font (`TrackerScheme.res` `EngineFont`, Mono-hinted `VguiFontAtlas`).
+/// font of the engine's string calls (`CreditsFont` of `TrackerScheme.res`, `hw.dll:0x102309f0`).
 pub fn draw_styled_text_menu_vgui(
     ctx: &egui::Context,
     runtime: &mut VguiRuntime,
@@ -259,7 +261,7 @@ pub fn draw_styled_text_menu_vgui(
             vfs,
             &tracker_fonts,
             "tracker",
-            "EngineFont",
+            MENU_FONT,
             screen_h,
             "Ay",
         )
@@ -272,15 +274,7 @@ pub fn draw_styled_text_menu_vgui(
         char_h,
         |t| {
             atlas
-                .measure_text(
-                    ctx,
-                    vfs,
-                    &tracker_fonts,
-                    "tracker",
-                    "EngineFont",
-                    screen_h,
-                    t,
-                )
+                .measure_text(ctx, vfs, &tracker_fonts, "tracker", MENU_FONT, screen_h, t)
                 .x
         },
     );
@@ -292,7 +286,7 @@ pub fn draw_styled_text_menu_vgui(
                 vfs,
                 &tracker_fonts,
                 "tracker",
-                "EngineFont",
+                MENU_FONT,
                 screen_h,
                 &run.text,
             )
@@ -305,7 +299,7 @@ pub fn draw_styled_text_menu_vgui(
             vfs,
             &tracker_fonts,
             "tracker",
-            "EngineFont",
+            MENU_FONT,
             screen_h,
             Rect::from_min_size(Pos2::new(left, run.y), Vec2::new(w, line_h)),
             &run.text,

@@ -200,6 +200,17 @@ fn gap_164_retail_tga_assets_override_brand_logo_fallback() {
     ));
     panel_rt.paint_background_panel(&panel_ctx, &painter, screen, Some(&vfs_panel), "TEST");
     let mut out_panel = panel_ctx.end_pass();
+    // The logo is scaled to its place before the upload, so the check is on its colour.
+    let has_logo = out_panel.textures_delta.set.values().any(|deltas| {
+        deltas.iter().any(|d| {
+            let egui::ImageData::Color(image) = &d.image;
+            image.size[0] == image.size[1]
+                && image
+                    .pixels
+                    .iter()
+                    .all(|p| *p == egui::Color32::from_rgb(255, 174, 0))
+        })
+    });
     let panel_sizes: Vec<[usize; 2]> = out_panel
         .textures_delta
         .set
@@ -208,8 +219,8 @@ fn gap_164_retail_tga_assets_override_brand_logo_fallback() {
         .collect();
     out_panel.textures_delta.clear();
     assert!(
-        panel_sizes.contains(&[43, 41]),
-        "GAP-164: VguiRuntime must load gfx/vgui/CS_logo.tga (43x41), uploaded={panel_sizes:?}"
+        has_logo,
+        "GAP-164: VguiRuntime must draw gfx/vgui/CS_logo.tga, uploaded={panel_sizes:?}"
     );
     assert!(
         !panel_sizes.contains(&fallback_sz),

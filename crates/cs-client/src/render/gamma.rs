@@ -32,6 +32,44 @@ impl Default for GammaParams {
     }
 }
 
+/// Gamma settings of the last rendered frame, for textures that are not made by the renderer (the
+/// HUD sprite sheets).
+static DISPLAY_GAMMA: std::sync::Mutex<Option<GoldSrcGammaConfig>> = std::sync::Mutex::new(None);
+
+fn display_gamma() -> GoldSrcGammaConfig {
+    DISPLAY_GAMMA
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_default()
+}
+
+/// Records the settings a frame is drawn with; see [`display_gamma_tables`].
+pub fn publish_display_gamma(cfg: GoldSrcGammaConfig) {
+    *DISPLAY_GAMMA
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cfg);
+}
+
+/// Tables for the settings of the last frame (the cvar defaults before the first one).
+pub fn display_gamma_tables() -> GammaTables {
+    GammaTables::build(display_gamma())
+}
+
+/// Changes whenever [`display_gamma_tables`] may give other tables.
+pub fn display_gamma_key() -> u64 {
+    use std::hash::{Hash, Hasher};
+    let cfg = display_gamma();
+    let mut h = std::hash::DefaultHasher::new();
+    (
+        cfg.gamma.to_bits(),
+        cfg.texgamma.to_bits(),
+        cfg.brightness.to_bits(),
+        cfg.lightgamma.to_bits(),
+    )
+        .hash(&mut h);
+    h.finish()
+}
+
 const BAYER_4X4: [[f32; 4]; 4] = [
     [0.0 / 16.0, 8.0 / 16.0, 2.0 / 16.0, 10.0 / 16.0],
     [12.0 / 16.0, 4.0 / 16.0, 14.0 / 16.0, 6.0 / 16.0],

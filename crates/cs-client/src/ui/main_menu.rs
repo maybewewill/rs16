@@ -209,6 +209,7 @@ impl MainMenuUi {
         self.game_menu = GameMenuEntry::load(vfs);
         self.settings_script = SettingsScript::load(vfs, "settings.scr");
         self.loc = Some(LocalizationTable::load_language(vfs, lang));
+        cs_assets::vgui_font::set_font_language(lang);
         self.clear_texture_caches();
     }
 

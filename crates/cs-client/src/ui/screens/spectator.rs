@@ -7,13 +7,12 @@ use std::collections::BTreeMap;
 use cs_assets::scheme::LocalizationTable;
 use cs_assets::vgui_res::TextAlignment;
 use cs_assets::vgui_scripts::{CommandMenuAction, CommandMenuItem, CommandMenuTree, TitlesTable};
-use cs_clientcore::hud::HudState;
+use cs_clientcore::hud::{HudState, HudTextEntry, HudTextSource};
 use cs_cvar::{CVarRegistry, EngineAction};
 use cs_vfs::Vfs;
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 
 use crate::ui::hud::HudSprites;
-use crate::ui::vgui2::controls::draw_vgui_image_panel;
 use crate::ui::vgui2::font_atlas::VguiTextDrawOpts;
 use crate::ui::vgui2::runtime::{VguiRuntime, scheme_color_or};
 
@@ -133,10 +132,101 @@ pub fn spectator_map_label(
     fmt.replace("%s1", map_name)
 }
 
-/// Text of the bottom-bar `playerlabel` while the menu is hidden: the observed player's name
-/// (client.dll sets it from the player name when the target changes), empty without a target.
-pub fn spectator_bottom_label(target: Option<&str>) -> String {
-    target.unwrap_or_default().to_string()
+/// The watched player as the bottom bar shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpectatorTarget {
+    pub name: String,
+    pub health: i32,
+    /// 1 Terrorist, 2 Counter-Terrorist.
+    pub team_id: u8,
+}
+
+impl SpectatorTarget {
+    /// The player in slot `slot` (from 1) with the health of the last `SpecHealth2` about them.
+    pub fn from_hud(hud: &HudState, names: &BTreeMap<u8, String>, slot: u8) -> Option<Self> {
+        let name = names.get(&slot.checked_sub(1)?).filter(|n| !n.is_empty())?;
+        let score = hud.players.get(&slot);
+        let team_id = score.map_or(0, |p| match p.team.as_str() {
+            "TERRORIST" => 1,
+            "CT" => 2,
+            _ => p.team_id as u8,
+        });
+        let health = match hud.spec_health {
+            Some((health, target)) if target == 0 || target == slot => i32::from(health),
+            _ => hud.player_health.get(&slot).copied().unwrap_or(0),
+        };
+        Some(Self {
+            name: name.clone(),
+            health,
+            team_id,
+        })
+    }
+}
+
+/// Text of the bottom-bar `playerlabel` (client.dll 0x100b01f0): `#Spec_PlayerItem_Team` with
+/// the health of a living player, else `#Spec_PlayerItem`.
+pub fn spectator_bottom_label(
+    loc: Option<&LocalizationTable>,
+    target: Option<&SpectatorTarget>,
+) -> String {
+    let Some(target) = target else {
+        return String::new();
+    };
+    let (token, stock) = if target.health > 0 {
+        ("#Spec_PlayerItem_Team", "%s1 (%s2)")
+    } else {
+        ("#Spec_PlayerItem", "%s1")
+    };
+    let format = spec_loc(loc, None, token, stock);
+    format
+        .replace("%s2", &target.health.to_string())
+        .replace("%s1", &target.name)
+}
+
+/// The places of the top bar's panels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TopBar {
+    ct_label: Rect,
+    ct_value: Rect,
+    t_label: Rect,
+    t_value: Rect,
+    divider: Rect,
+    timer_image: Rect,
+    timer_label: Rect,
+    extra: Rect,
+}
+
+impl TopBar {
+    /// `Spectator.res` in whole pixels. `CCSSpectatorGUI` (client.dll 0x10034ae0) widens the
+    /// scores and `extrainfo` to their text and moves everything beside them to the left.
+    fn new(screen: Rect, score_width: f32, extra_width: f32) -> Self {
+        let prop = |units: f32| (units * screen.height() / 480.0).floor();
+        let place = |from_right: f32, y: f32, w: f32, h: f32| {
+            Rect::from_min_size(
+                Pos2::new(screen.right() - prop(from_right), screen.top() + prop(y)),
+                Vec2::new(prop(w), prop(h)),
+            )
+        };
+        let widen = |r: Rect, by: f32| Rect::from_min_max(r.min - Vec2::new(by, 0.0), r.max);
+        let left = |r: Rect, by: f32| r.translate(Vec2::new(-by, 0.0));
+        let extra = place(56.0, 12.0, 44.0, 15.0);
+        let by_extra = (extra_width - extra.width()).max(0.0);
+        let value = |y| left(place(80.0, y, 10.0, 15.0), by_extra);
+        let by_score = (score_width - value(12.0).width()).max(0.0);
+        let label = |y| left(place(233.0, y, 150.0, 15.0), by_extra + by_score);
+        let mut divider = left(place(64.0, 12.0, 1.0, 30.0), by_extra);
+        divider.max.x = divider.min.x + prop(1.0).max(1.0);
+        Self {
+            ct_label: label(12.0),
+            ct_value: widen(value(12.0), by_score),
+            t_label: label(24.0),
+            t_value: widen(value(24.0), by_score),
+            divider,
+            timer_image: left(place(56.0, 26.0, 12.0, 12.0), by_extra),
+            timer_label: left(place(42.0, 24.0, 40.0, 15.0), by_extra),
+            extra: widen(extra, by_extra),
+        }
+    }
 }
 
 /// One player card in the HLTV-style CT/T spectator sidebar (`spec_hud_bars 1`).
@@ -262,6 +352,10 @@ pub struct SpectatorRenderCtx<'a> {
     pub round_timer_secs: u32,
     pub players: &'a [(u8, String)],
     pub spec_health: Option<(u8, u8)>,
+    /// The watched player (bottom bar).
+    pub target: Option<SpectatorTarget>,
+    /// The local player's money when they play for a team; shown instead of the map name.
+    pub money: Option<i32>,
     pub sidebar_players: &'a [SpecSidebarPlayer],
     pub hud_sprites: Option<&'a HudSprites>,
     /// Skip the top/bottom letterbox bars (e.g. POV `.dem` playback with `spec_hud_bars 1`).
@@ -278,6 +372,8 @@ pub struct SpectatorVguiUi {
     spec_menu_tree: Option<CommandMenuTree>,
     /// Retail `spectcammenu.txt` (view combo entries).
     cam_menu_tree: Option<CommandMenuTree>,
+    /// The map on which `#Spec_Duck` was shown.
+    hinted_map: Option<String>,
 }
 
 impl Default for SpectatorVguiUi {
@@ -291,11 +387,43 @@ impl Default for SpectatorVguiUi {
             view_popup: false,
             spec_menu_tree: None,
             cam_menu_tree: None,
+            hinted_map: None,
         }
     }
 }
 
 impl SpectatorVguiUi {
+    /// The watched player and the local player's money (only a player of a team has it) for the
+    /// bars. The first time somebody is watched on a map, the hint how to open the menu is queued,
+    /// but never for a player of a team (client.dll 0x100b0da0 and 0x10036fd0).
+    pub fn observe(
+        &mut self,
+        hud: &mut HudState,
+        names: &BTreeMap<u8, String>,
+        observed: u8,
+        local_slot: Option<u8>,
+        map: &str,
+        now: f64,
+    ) -> (Option<SpectatorTarget>, Option<i32>) {
+        let target = SpectatorTarget::from_hud(hud, names, observed);
+        let money = local_slot
+            .and_then(|slot| hud.players.get(&(slot + 1)))
+            .filter(|p| matches!(p.team.as_str(), "CT" | "TERRORIST"))
+            .map(|_| hud.money);
+        let hinted = self.hinted_map.as_deref() == Some(map);
+        if target.is_some() && money.is_none() && !self.menu_visible && !hinted {
+            self.hinted_map = Some(map.to_string());
+            hud.hud_texts.push_back(HudTextEntry {
+                text: "#Spec_Duck".into(),
+                args: Vec::new(),
+                style: 1,
+                source: HudTextSource::ClientHint,
+                received_at: now,
+            });
+        }
+        (target, money)
+    }
+
     pub fn load_assets(&mut self, vfs: &Vfs) {
         self.spec_menu_tree = CommandMenuTree::load(vfs, "spectatormenu.txt");
         self.cam_menu_tree = CommandMenuTree::load(vfs, "spectcammenu.txt");
@@ -318,9 +446,8 @@ impl SpectatorVguiUi {
         let screen_h = screen.height().round().max(480.0) as u32;
         let sy = (screen.height() / 480.0).max(0.5);
 
-        // `CSpectatorGUI` (`FUN_100aff00`): topbar / bottombar height = `GetProportionalScaledValue(64)`
-        // (`107 px` at 1280x800, `80 px` at 800x600), translucent black fill, no orange edge lines.
-        let bar_h = (64.0 * sy).round();
+        // `CSpectatorGUI`: both bars are 64 units high, cut to whole pixels.
+        let bar_h = (64.0 * screen.height() / 480.0).floor();
         let top_rect = Rect::from_min_size(screen.min, Vec2::new(screen.width(), bar_h));
         let bot_rect = Rect::from_min_size(
             Pos2::new(screen.left(), screen.bottom() - bar_h),
@@ -369,37 +496,43 @@ impl SpectatorVguiUi {
             Color32::from_rgb(255, 176, 0),
         );
 
-        painter.rect_filled(top_rect, 0.0, Color32::from_black_alpha(205));
-        painter.rect_filled(bot_rect, 0.0, Color32::from_black_alpha(205));
+        painter.rect_filled(top_rect, 0.0, Color32::from_black_alpha(196));
+        painter.rect_filled(bot_rect, 0.0, Color32::from_black_alpha(196));
 
         let client_fonts = runtime.client_scheme.fonts.clone();
         let loc_lbl = |token: &str, fb: &str| -> String { spec_loc(s.loc, s.titles, token, fb) };
 
-        // `Spectator.res` right-anchored proportional coords (`rN = screen.right - N * sy`).
-        let top_r = |r_off: f32, y: f32, w: f32, h: f32| -> Rect {
-            Rect::from_min_size(
-                Pos2::new(
-                    (screen.right() - r_off * sy).round(),
-                    (screen.top() + y * sy).round(),
-                ),
-                Vec2::new((w * sy).round().max(1.0), (h * sy).round().max(1.0)),
-            )
-        };
-        let ct_lbl_rect = top_r(233.0, 12.0, 150.0, 14.0);
-        let ct_val_rect = top_r(80.0, 12.0, 16.0, 14.0);
-        let t_lbl_rect = top_r(233.0, 24.0, 150.0, 14.0);
-        let t_val_rect = top_r(80.0, 24.0, 16.0, 14.0);
-        let div_rect = top_r(64.0, 12.0, 1.0, 30.0);
-        let timer_img_rect = top_r(56.0, 26.0, 12.0, 12.0);
-        let timer_lbl_rect = top_r(42.0, 24.0, 40.0, 14.0);
-
         let ct_text = loc_lbl("#Cstrike_Spec_CT_Score", "Counter-Terrorists :");
         let t_text = loc_lbl("#Cstrike_Spec_Ter_Score", "Terrorists :");
+        let (ct_score, t_score) = (s.ct_score.to_string(), s.t_score.to_string());
         let timer_text = format!("{}:{:02}", s.round_timer_secs / 60, s.round_timer_secs % 60);
-        for (rect, txt, align) in [
-            (ct_lbl_rect, ct_text.as_str(), TextAlignment::East),
-            (t_lbl_rect, t_text.as_str(), TextAlignment::East),
-            (timer_lbl_rect, timer_text.as_str(), TextAlignment::West),
+        let extra_text = s.money.map_or_else(
+            || spectator_map_label(s.loc, s.titles, s.map_name),
+            |money| format!("${money}"),
+        );
+        let mut width = |text: &str| {
+            runtime
+                .font_atlas
+                .measure_text(
+                    ctx,
+                    s.vfs,
+                    &client_fonts,
+                    "client",
+                    "Default",
+                    screen_h,
+                    text,
+                )
+                .x
+        };
+        let score_width = width(&ct_score).max(width(&t_score));
+        let bar = TopBar::new(screen, score_width, width(&extra_text));
+        for (rect, text, align) in [
+            (bar.ct_label, &ct_text, TextAlignment::East),
+            (bar.t_label, &t_text, TextAlignment::East),
+            (bar.ct_value, &ct_score, TextAlignment::West),
+            (bar.t_value, &t_score, TextAlignment::West),
+            (bar.timer_label, &timer_text, TextAlignment::West),
+            (bar.extra, &extra_text, TextAlignment::West),
         ] {
             runtime.font_atlas.paint_text(
                 &painter,
@@ -407,10 +540,10 @@ impl SpectatorVguiUi {
                 s.vfs,
                 &client_fonts,
                 "client",
-                "DefaultSmall",
+                "Default",
                 screen_h,
                 rect,
-                txt,
+                text,
                 amber,
                 VguiTextDrawOpts {
                     align,
@@ -419,89 +552,50 @@ impl SpectatorVguiUi {
                 },
             );
         }
-        for (rect, val) in [(ct_val_rect, s.ct_score), (t_val_rect, s.t_score)] {
-            runtime.font_atlas.paint_text(
-                &painter,
-                ctx,
-                s.vfs,
-                &client_fonts,
-                "client",
-                "DefaultSmall",
-                screen_h,
-                Rect::from_min_size(rect.min, Vec2::new(rect.width().max(24.0), rect.height())),
-                &val.to_string(),
-                amber,
-                VguiTextDrawOpts {
-                    align: TextAlignment::West,
-                    process_hotkey: false,
-                    proportional_scale: false,
-                },
-            );
-        }
-        painter.rect_filled(
-            Rect::from_min_size(div_rect.min, Vec2::new(1.0, div_rect.height())),
-            0.0,
-            border_col,
-        );
-        if let Some(tex) = runtime.ensure_texture(ctx, s.vfs, "gfx/vgui/timer") {
-            draw_vgui_image_panel(&painter, timer_img_rect, Some(&tex), amber);
-        }
-
-        // `extrainfo` (top right): `Map: <name>`, right-aligned to the 12-unit margin.
-        let map_text = spectator_map_label(s.loc, s.titles, s.map_name);
-        if !map_text.is_empty() {
-            // `Spectator.res` `extrainfo`: `r56, 12, 44 x 15`, west aligned.
-            let rect = top_r(56.0, 12.0, 44.0, 15.0);
-            runtime.font_atlas.paint_text(
-                &painter,
-                ctx,
-                s.vfs,
-                &client_fonts,
-                "client",
-                "DefaultSmall",
-                screen_h,
-                rect,
-                &map_text,
-                amber,
-                VguiTextDrawOpts {
-                    align: TextAlignment::West,
-                    process_hotkey: false,
-                    proportional_scale: false,
-                },
+        painter.rect_filled(bar.divider, 0.0, border_col);
+        let image = bar.timer_image;
+        if let Some(tex) = runtime.ensure_scaled_texture(ctx, s.vfs, "gfx/vgui/timer", image.size())
+        {
+            painter.image(
+                tex.id(),
+                image,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
             );
         }
 
         if !self.menu_visible {
             // `bottombarblank`: the bar stays empty except for the `playerlabel` (`c-175`, 350 x 26)
-            // holding the observed player's name.
-            let target = (!s.players.is_empty()).then(|| {
-                let idx = self.target_index.min(s.players.len() - 1);
-                s.players[idx].1.as_str()
-            });
-            let label = spectator_bottom_label(target);
+            // in the team colour. The free camera watches nobody.
+            let target = (self.mode != SpectatorMode::FreeLook)
+                .then_some(s.target.as_ref())
+                .flatten();
+            let label = spectator_bottom_label(s.loc, target);
             if !label.is_empty() {
-                let bar_painter = ctx.layer_painter(egui::LayerId::new(
-                    egui::Order::Middle,
-                    egui::Id::unique("cs16_spectator_bottom_text"),
-                ));
+                let prop = |units: f32| (units * screen.height() / 480.0).floor();
                 let lbl_rect = Rect::from_min_size(
                     Pos2::new(
-                        (bot_rect.center().x - 175.0 * sy).round(),
-                        bot_rect.top() + (12.0 * sy).round(),
+                        (screen.center().x).floor() - prop(175.0),
+                        screen.top() + prop(441.0),
                     ),
-                    Vec2::new((350.0 * sy).round(), (26.0 * sy).round()),
+                    Vec2::new(prop(350.0), prop(26.0)),
                 );
+                let color = match target.map(|t| t.team_id) {
+                    Some(1) => Color32::from_rgb(255, 64, 64),
+                    Some(2) => Color32::from_rgb(153, 204, 255),
+                    _ => amber,
+                };
                 runtime.font_atlas.paint_text(
-                    &bar_painter,
+                    &painter,
                     ctx,
                     s.vfs,
                     &client_fonts,
                     "client",
-                    "DefaultSmall",
+                    "Default",
                     screen_h,
                     lbl_rect,
                     &label,
-                    amber,
+                    color,
                     VguiTextDrawOpts {
                         align: TextAlignment::Center,
                         process_hotkey: false,
@@ -1259,7 +1353,69 @@ mod tests {
             "Map: cs_italy"
         );
         assert_eq!(spectator_map_label(None, None, "de_aztec"), "Map: de_aztec");
-        assert_eq!(spectator_bottom_label(Some("Alice")), "Alice");
-        assert_eq!(spectator_bottom_label(None), "");
+        let mut target = SpectatorTarget {
+            name: "feel".into(),
+            health: 100,
+            team_id: 2,
+        };
+        assert_eq!(spectator_bottom_label(None, Some(&target)), "feel (100)");
+        target.health = 0;
+        assert_eq!(spectator_bottom_label(None, Some(&target)), "feel");
+        assert_eq!(spectator_bottom_label(None, None), "");
+    }
+
+    #[test]
+    fn menu_hint_is_queued_once_and_not_for_players_of_a_team() {
+        use cs_clientcore::hud::PlayerScore;
+        let mut ui = SpectatorVguiUi::default();
+        let mut hud = HudState {
+            money: 800,
+            ..HudState::default()
+        };
+        let team = |name: &str| PlayerScore {
+            team: name.into(),
+            ..PlayerScore::default()
+        };
+        hud.players.insert(1, team("CT"));
+        hud.players.insert(2, team("TERRORIST"));
+        hud.spec_health = Some((55, 2));
+        let names = BTreeMap::from([(0, "me".to_string()), (1, "feel".to_string())]);
+        let mut observe = |hud: &mut HudState, slot, map| {
+            let out = ui.observe(hud, &names, slot, Some(0), map, 1.0);
+            (out, hud.hud_texts.len())
+        };
+        let feel = SpectatorTarget {
+            name: "feel".into(),
+            health: 55,
+            team_id: 1,
+        };
+        // A dead player of a team sees their money and no hint.
+        let seen = observe(&mut hud, 2, "de_dust2");
+        assert_eq!(seen, ((Some(feel.clone()), Some(800)), 0));
+        hud.players.insert(1, team("SPECTATOR"));
+        assert_eq!(observe(&mut hud, 0, "de_dust2"), ((None, None), 0));
+        assert_eq!(observe(&mut hud, 2, "de_dust2"), ((Some(feel), None), 1));
+        assert_eq!(observe(&mut hud, 2, "de_dust2").1, 1);
+        assert_eq!(observe(&mut hud, 2, "de_aztec").1, 2);
+    }
+
+    /// Places measured in a 1280x800 capture of retail with `de_dust2` (97 px) in `extrainfo`.
+    #[test]
+    fn top_bar_grows_with_its_texts_like_retail() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let bar = TopBar::new(screen, 9.0, 97.0);
+        assert_eq!(bar.divider.left(), 1150.0);
+        assert_eq!((bar.divider.top(), bar.divider.bottom()), (20.0, 70.0));
+        assert_eq!(bar.divider.width(), 1.0);
+        assert_eq!(bar.timer_image.min, Pos2::new(1163.0, 43.0));
+        assert_eq!(bar.timer_label.left(), 1186.0);
+        assert_eq!(bar.ct_value.left(), 1123.0);
+        assert_eq!(bar.ct_label.right(), 1118.0);
+        // A two digit score pushes only the labels.
+        let wide = TopBar::new(screen, 20.0, 97.0);
+        assert_eq!(wide.ct_value.left(), 1119.0);
+        assert_eq!(wide.ct_value.right(), bar.ct_value.right());
+        assert_eq!(wide.t_label.right(), 1114.0);
+        assert_eq!(wide.divider, bar.divider);
     }
 }

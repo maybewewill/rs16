@@ -4,6 +4,7 @@
 
 use super::gap_regress_d4_app::{spawn_on_team, try_new_headless_demo_app};
 use super::*;
+use cs_client::ui::hud::PickupKind;
 
 fn open_pistol_selector(app: &mut Cs16App) {
     app.cvars.set("hud_fastswitch", "0");
@@ -60,37 +61,39 @@ fn gap_187_pickup_history_life_follows_hud_drawhistory_time() {
         return;
     };
     app.cvars.set("hud_drawhistory_time", "2");
+    let picked = |ammo_id| PickupKind::Ammo {
+        ammo_id,
+        amount: 30,
+    };
     app.session.with_hud_mut(|h| {
-        h.ammo_pickups.push_back((4, 30));
-        h.item_pickups.push_back("item_kevlar".to_string());
+        h.pickups
+            .extend([PickupKind::Weapon { weapon_id: 28 }, picked(4)]);
     });
     app.collect_hud_feeds(100.0);
-    assert_eq!(app.feeds.pickups.len(), 2, "{:?}", app.feeds.pickups);
-    for e in &app.feeds.pickups {
+    let cards: Vec<_> = app.feeds.pickups.slots().iter().flatten().collect();
+    assert_eq!(cards.len(), 2, "{cards:?}");
+    for e in cards {
         assert_eq!(e.end_time, 102.0, "cards live hud_drawhistory_time seconds");
     }
     // Default retail value is 5 seconds.
     app.cvars.set("hud_drawhistory_time", "5");
-    app.session
-        .with_hud_mut(|h| h.ammo_pickups.push_back((7, 10)));
+    app.session.with_hud_mut(|h| h.pickups.push_back(picked(7)));
     app.collect_hud_feeds(200.0);
     let fresh = app
         .feeds
         .pickups
+        .slots()
         .iter()
-        .find(|e| matches!(e.kind, PickupKind::Ammo { ammo_id: 7, .. }))
+        .flatten()
+        .find(|e| e.kind == picked(7))
         .expect("new ammo card");
     assert_eq!(fresh.end_time, 205.0);
     // 0 hides new cards immediately.
     app.cvars.set("hud_drawhistory_time", "0");
-    app.session
-        .with_hud_mut(|h| h.ammo_pickups.push_back((9, 1)));
+    app.session.with_hud_mut(|h| h.pickups.push_back(picked(9)));
     app.collect_hud_feeds(300.0);
     assert!(
-        !app.feeds
-            .pickups
-            .iter()
-            .any(|e| matches!(e.kind, PickupKind::Ammo { ammo_id: 9, .. })),
+        app.feeds.pickups.slots().iter().all(Option::is_none),
         "0 seconds: the card is never shown"
     );
 }

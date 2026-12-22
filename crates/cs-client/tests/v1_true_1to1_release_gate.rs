@@ -2493,6 +2493,11 @@ fn gate_4_zbot_and_stock_map_setpieces() {
         let mut grenade_seen = false;
         let mut saw_blind = false;
         let mut tracked_enemy = false;
+        // The T bot is awake and armed: without the extra health it can kill the CT bot during the
+        // flashbang's fuse.
+        if let Some(p) = game.cs_game_mut().state_mut().players[usize::from(ct)].as_mut() {
+            p.health = 5000.0;
+        }
         for tick in 0..500 {
             game.set_client_origin(ct, flash_ct_pos);
             game.step();

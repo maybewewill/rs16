@@ -2,6 +2,7 @@
 
 mod app;
 mod session;
+mod steam_language;
 mod win_mouse;
 
 use cs_client::audio;

@@ -6,8 +6,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use cs_assets::vgui_font::{
-    MissingSchemeFont, RasterizeOptions, SchemeFontLoadEntry, SchemeFontLoadReport, SchemeFontSet,
-    SchemeFontVariant, VguiTrueTypeFont, resolve_font_bytes,
+    GDI_BOLD_FACE_WEIGHT, MissingSchemeFont, RasterizeOptions, SchemeFontLoadEntry,
+    SchemeFontLoadReport, SchemeFontSet, SchemeFontVariant, VguiTrueTypeFont, font_language,
+    font_tall_for_language, resolve_font_bytes,
 };
 use cs_assets::vgui_res::TextAlignment;
 use cs_vfs::Vfs;
@@ -41,8 +42,18 @@ struct PackedGlyph {
     advance_x: f32,
 }
 
+/// The face of the characters above 255 in every scheme font but Tahoma and the symbol fonts
+/// (vgui2 `CFontManager`: `Tahoma`, 256 to 0xFFFF, same height, weight and flags).
+struct WideFace {
+    ttf: VguiTrueTypeFont,
+    opts: RasterizeOptions,
+    /// Added to a glyph's offset: the cells of both faces start at the same line.
+    ascent_delta: f32,
+}
+
 struct FontTierAtlas {
     ttf: Option<VguiTrueTypeFont>,
+    wide: Option<WideFace>,
     tall: f32,
     ascent: f32,
     line_height: f32,
@@ -64,6 +75,7 @@ impl FontTierAtlas {
     fn new(
         tex_id: String,
         ttf: Option<VguiTrueTypeFont>,
+        wide: Option<VguiTrueTypeFont>,
         variant: &SchemeFontVariant,
         tall: f32,
     ) -> Self {
@@ -76,10 +88,23 @@ impl FontTierAtlas {
             let m = f.metrics(tall);
             (m.ascent, m.line_height)
         });
+        let wide = wide.map(|ttf| {
+            let mut opts = RasterizeOptions::from(variant);
+            opts.tall = tall;
+            opts.synthetic_bold &= !ttf.is_native_bold();
+            // These characters go through `ExtTextOut`.
+            opts.antialias &= ttf.gasp_allows_grey(tall);
+            WideFace {
+                opts,
+                ascent_delta: ttf.metrics(tall).ascent - ascent,
+                ttf,
+            }
+        });
         let atlas_w = 512u32;
         let atlas_h = 256u32;
         Self {
             ttf,
+            wide,
             tall,
             ascent,
             line_height,
@@ -105,7 +130,13 @@ impl FontTierAtlas {
         let Some(ref ttf) = self.ttf else {
             return;
         };
-        let Some(bmp) = ttf.rasterize_glyph_rgba(ch, &self.opts) else {
+        let wide = self.wide.as_ref().filter(|_| u32::from(ch) > 255);
+        let bmp = match wide {
+            Some(face) => face.ttf.rasterize_glyph_rgba(ch, &face.opts),
+            None => ttf.rasterize_glyph_rgba(ch, &self.opts),
+        };
+        let ascent_delta = wide.map_or(0.0, |face| face.ascent_delta);
+        let Some(bmp) = bmp else {
             self.missing_glyphs.insert(ch);
             return;
         };
@@ -166,7 +197,7 @@ impl FontTierAtlas {
             width: bmp.width as f32,
             height: bmp.height as f32,
             offset_x: bmp.offset_x as f32,
-            offset_y: bmp.offset_y as f32,
+            offset_y: bmp.offset_y as f32 + ascent_delta,
             advance_x: bmp.advance_x as f32,
         };
         self.glyphs.insert(ch, packed);
@@ -210,17 +241,15 @@ impl FontTierAtlas {
             return text.chars().count() as f32 * self.tall * 0.52;
         };
         let mut w = 0.0f32;
-        let mut prev: Option<char> = None;
         for c in text.chars() {
-            if let Some(p) = prev {
-                w += ttf.kern_i32(p, c, self.tall) as f32;
-            }
             if let Some(g) = self.glyphs.get(&c) {
                 w += g.advance_x;
             } else {
-                w += ttf.advance_i32_for_opts(c, &self.opts) as f32;
+                w += match self.wide.as_ref().filter(|_| u32::from(c) > 255) {
+                    Some(face) => face.ttf.advance_i32_for_opts(c, &face.opts),
+                    None => ttf.advance_i32_for_opts(c, &self.opts),
+                } as f32;
             }
-            prev = Some(c);
         }
         w
     }
@@ -271,21 +300,18 @@ impl VguiFontAtlas {
 
     fn effective_tall(
         scheme_tag: &str,
-        font_name: &str,
         variant: &SchemeFontVariant,
         screen_h: u32,
         proportional_scale: bool,
     ) -> f32 {
-        // Non-`yres` `TrackerScheme.res` fonts (`Default`, `DefaultBold`, etc.) stay at their
-        // exact pixel `tall` in retail CS 1.6 rather than scaling by `screen_h / 480`.
+        // The scheme of a proportional panel scales every font without `yres`; the panels that use
+        // `TrackerScheme.res` are not proportional.
         if proportional_scale
             && scheme_tag != "tracker"
             && variant.yres_min.is_none()
             && variant.yres_max.is_none()
-            && !variant.symbol
-            && (font_name.eq_ignore_ascii_case("title") || variant.tall >= 16.0)
         {
-            (variant.tall * (screen_h.max(480) as f32 / 480.0)).round()
+            (variant.tall * (screen_h.max(480) as f32 / 480.0)).trunc()
         } else {
             variant.tall
         }
@@ -328,6 +354,42 @@ impl VguiFontAtlas {
         Some((ttf, format!("embedded:egui:{resolved_key}")))
     }
 
+    /// Tahoma for the characters above 255 of `variant`, unless the font is Tahoma or a symbol font.
+    fn wide_face(
+        &mut self,
+        vfs: Option<&Vfs>,
+        scheme_fonts: &SchemeFontSet,
+        variant: &SchemeFontVariant,
+    ) -> Option<VguiTrueTypeFont> {
+        let family = variant.name.trim();
+        if variant.symbol
+            || family.eq_ignore_ascii_case("tahoma")
+            || family.eq_ignore_ascii_case("marlett")
+        {
+            return None;
+        }
+        let tahoma = SchemeFontVariant {
+            name: "Tahoma".to_string(),
+            ..variant.clone()
+        };
+        let bold = variant.weight >= GDI_BOLD_FACE_WEIGHT;
+        let key = TtfCacheKey {
+            family: "tahoma".to_string(),
+            bold,
+            italic: variant.italic,
+        };
+        if let Some(face) = self.ttfs.get(&key) {
+            return face.clone();
+        }
+        let (bytes, _) = resolve_font_bytes(vfs, &tahoma, &scheme_fonts.custom_font_files).ok()?;
+        let mut face = VguiTrueTypeFont::from_bytes(bytes).ok()?;
+        if let Some(tm) = cs_assets::vgui_font::retail_font_metrics("tahoma", bold) {
+            face = face.with_target_metrics(tm);
+        }
+        self.ttfs.insert(key, Some(face.clone()));
+        Some(face)
+    }
+
     fn resolve_or_load_ttf(
         &mut self,
         vfs: Option<&Vfs>,
@@ -337,7 +399,7 @@ impl VguiFontAtlas {
         variant: &SchemeFontVariant,
     ) -> Option<VguiTrueTypeFont> {
         let lower = variant.name.trim().to_ascii_lowercase();
-        let bold = variant.weight >= 600 || lower.contains("bold");
+        let bold = variant.weight >= GDI_BOLD_FACE_WEIGHT || lower.contains("bold");
         let italic = variant.italic || lower.contains("italic");
         let cache_key = TtfCacheKey {
             family: lower,
@@ -447,7 +509,8 @@ impl VguiFontAtlas {
             .or_else(|| scheme_fonts.resolve("Default", screen_h))
             .cloned()
             .unwrap_or_default();
-        let rounded_tall = tall.round().max(1.0);
+        let rounded_tall =
+            font_tall_for_language(tall.round(), variant.symbol, &font_language()).max(1.0);
         let key = AtlasTierKey {
             scheme_tag: scheme_tag.to_string(),
             font_name: effective_name.to_ascii_lowercase(),
@@ -461,7 +524,8 @@ impl VguiFontAtlas {
                 "vgui_font_{}_{}_{}_{}",
                 scheme_tag, key.font_name, key.screen_h_bucket, key.tall_px
             );
-            let tier = FontTierAtlas::new(tex_id, ttf, &variant, rounded_tall);
+            let wide = self.wide_face(vfs, scheme_fonts, &variant);
+            let tier = FontTierAtlas::new(tex_id, ttf, wide, &variant, rounded_tall);
             self.tiers.insert(key.clone(), tier);
         }
         self.tiers.get_mut(&key)
@@ -486,13 +550,7 @@ impl VguiFontAtlas {
             .or_else(|| scheme_fonts.resolve("Default", screen_h))
             .cloned()
             .unwrap_or_default();
-        let tall = Self::effective_tall(
-            scheme_tag,
-            effective_name,
-            &variant,
-            screen_h,
-            proportional_scale,
-        );
+        let tall = Self::effective_tall(scheme_tag, &variant, screen_h, proportional_scale);
         self.ensure_tier_with_tall(
             vfs,
             scheme_fonts,
@@ -625,13 +683,7 @@ impl VguiFontAtlas {
             .or_else(|| scheme_fonts.resolve("Default", screen_h))
             .cloned()
             .unwrap_or_default();
-        let tall = Self::effective_tall(
-            scheme_tag,
-            effective_name,
-            &variant,
-            screen_h,
-            opts.proportional_scale,
-        );
+        let tall = Self::effective_tall(scheme_tag, &variant, screen_h, opts.proportional_scale);
         self.paint_text_at_tall(
             painter,
             ctx,
@@ -856,7 +908,8 @@ impl VguiFontAtlas {
                 rect.left()
             }
             TextAlignment::Center | TextAlignment::North | TextAlignment::South => {
-                rect.center().x - line_w * 0.5
+                // `Label` halves with integers.
+                rect.left() + ((rect.width() - line_w) * 0.5).trunc()
             }
             TextAlignment::East | TextAlignment::NorthEast | TextAlignment::SouthEast => {
                 rect.right() - line_w
@@ -868,7 +921,7 @@ impl VguiFontAtlas {
                 rect.top()
             }
             TextAlignment::West | TextAlignment::Center | TextAlignment::East => {
-                rect.center().y - line_h * 0.5
+                rect.top() + ((rect.height() - line_h) * 0.5).trunc()
             }
             TextAlignment::SouthWest | TextAlignment::South | TextAlignment::SouthEast => {
                 rect.bottom() - line_h
@@ -879,13 +932,9 @@ impl VguiFontAtlas {
 
         let mut mesh = egui::Mesh::with_texture(texture_id);
         let mut pen_x = start_x;
-        let mut prev_ch: Option<char> = None;
         let mut underline_span: Option<(f32, f32)> = None;
 
         for (idx, ch) in clean.chars().enumerate() {
-            if let (Some(p), Some(ttf)) = (prev_ch, tier.ttf.as_ref()) {
-                pen_x += ttf.kern_i32(p, ch, tall) as f32;
-            }
             if let Some(g) = tier.glyphs.get(&ch).copied() {
                 if hotkey_idx == Some(idx) {
                     underline_span = Some((pen_x, pen_x + g.advance_x.max(4.0)));
@@ -902,7 +951,6 @@ impl VguiFontAtlas {
                 }
                 pen_x += g.advance_x;
             }
-            prev_ch = Some(ch);
         }
 
         let clipped = painter.with_clip_rect(rect);
@@ -1005,12 +1053,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            VguiFontAtlas::effective_tall("tracker", "Default", &v, 1080, true),
+            VguiFontAtlas::effective_tall("tracker", &v, 1080, true),
             16.0,
             "TrackerScheme non-yres Default must stay at exact 16px at 1080p"
         );
         assert!(
-            VguiFontAtlas::effective_tall("client", "Title", &v, 960, true) > 16.0,
+            VguiFontAtlas::effective_tall("client", &v, 960, true) > 16.0,
             "ClientScheme Title scales proportionally"
         );
         let mut set = SchemeFontSet::default();

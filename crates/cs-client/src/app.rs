@@ -48,8 +48,8 @@ use cs_client::render::{RenderSettings, Renderer, SceneDynamicData};
 use cs_client::ui::chat::ChatInputUi;
 use cs_client::ui::console::{ConsoleRenderCtx, ConsoleUi};
 use cs_client::ui::hud::{
-    HudAnimState, HudChatEntry, HudExtrasContext, HudSprites, HudView, PickupHistoryEntry,
-    PickupKind, compute_hud_visibility, draw_cs16_hud_with_runtime, draw_voice_speakers_retail,
+    HudAnimState, HudChatEntry, HudExtrasContext, HudSprites, HudView, PickupHistory,
+    compute_hud_visibility, draw_cs16_hud_with_runtime, draw_voice_speakers_retail,
 };
 use cs_client::ui::hud_extras::{
     OverviewMapTex, PausedPlaque, WeaponBucketSound, WeaponBucketState, draw_overview_map,
@@ -196,7 +196,7 @@ struct HudFeeds {
     deaths: Vec<(DeathNotice, f64)>,
     chat: Vec<(HudChatEntry, f64)>,
     notify: Vec<(String, f64)>,
-    pickups: Vec<PickupHistoryEntry>,
+    pickups: PickupHistory,
     last_hud_resets: u32,
     center: Option<(String, f64)>,
     menu_since: Option<(f64, String)>,
@@ -233,67 +233,6 @@ impl HudFeeds {
         }
     }
 
-    /// Moves the HUD's pickup queues into the timed history cards (`CHudHistory::AddToHistory`);
-    /// each card lives `life` seconds (`hud_drawhistory_time`, retail default `5`).
-    fn absorb_pickups(&mut self, hud: &mut HudState, now: f64, life: f64) {
-        for wid in hud.weapon_pickups.drain(..) {
-            let empty = matches!(hud.clips.get(&wid), Some(&0))
-                && hud.weapons.get(&wid).is_some_and(|w| {
-                    w.ammo1_type != 255 && hud.ammo.get(&w.ammo1_type).copied().unwrap_or(0) == 0
-                });
-            if let Some(existing) = self.pickups.iter_mut().find(
-                |e| matches!(e.kind, PickupKind::Weapon { weapon_id, .. } if weapon_id == wid),
-            ) {
-                existing.kind = PickupKind::Weapon {
-                    weapon_id: wid,
-                    empty,
-                };
-                existing.end_time = now + life;
-            } else {
-                self.pickups.push(PickupHistoryEntry {
-                    kind: PickupKind::Weapon {
-                        weapon_id: wid,
-                        empty,
-                    },
-                    end_time: now + life,
-                });
-            }
-        }
-        for (ammo_id, amount) in hud.ammo_pickups.drain(..) {
-            if let Some(existing) = self
-                .pickups
-                .iter_mut()
-                .find(|e| matches!(e.kind, PickupKind::Ammo { ammo_id: id, .. } if id == ammo_id))
-            {
-                existing.kind = PickupKind::Ammo { ammo_id, amount };
-                existing.end_time = now + life;
-            } else {
-                self.pickups.push(PickupHistoryEntry {
-                    kind: PickupKind::Ammo { ammo_id, amount },
-                    end_time: now + life,
-                });
-            }
-        }
-        for classname in hud.item_pickups.drain(..) {
-            if let Some(existing) = self
-                .pickups
-                .iter_mut()
-                .find(|e| matches!(&e.kind, PickupKind::Item { classname: c } if c == &classname))
-            {
-                existing.end_time = now + life;
-            } else {
-                self.pickups.push(PickupHistoryEntry {
-                    kind: PickupKind::Item { classname },
-                    end_time: now + life,
-                });
-            }
-        }
-        if self.pickups.len() > 12 {
-            let excess = self.pickups.len() - 12;
-            self.pickups.drain(..excess);
-        }
-    }
-
     fn expire(&mut self, now: f64, feed_life: f64, chat_life: f64, center_life: f64) {
         if feed_life <= 0.0 {
             self.deaths.clear();
@@ -307,7 +246,6 @@ impl HudFeeds {
         }
         let notify_life = feed_life.max(0.5);
         self.notify.retain(|(_, t)| now - t < notify_life);
-        self.pickups.retain(|e| now < e.end_time);
         if self
             .center
             .as_ref()
@@ -441,6 +379,7 @@ struct PendingRcon {
 impl Cs16App {
     pub fn new(mut launch: LaunchConfig) -> Self {
         let mut cvars = CVarRegistry::new_with_defaults();
+        crate::steam_language::use_as_default(&mut cvars);
         let config_path = PathBuf::from("config.cfg");
 
         let mut local_config_is_v1_modern = false;
@@ -453,6 +392,7 @@ impl Cs16App {
         let vfs_cfg = VfsConfig {
             enable_hd_models: cvars.get_bool("cl_hd_models"),
             enable_downloads: true,
+            language: Some(cvars.get_str("cl_language").to_string()),
             ..VfsConfig::default()
         };
 
@@ -711,6 +651,7 @@ impl Cs16App {
         let vfs_cfg = VfsConfig {
             enable_hd_models: self.cvars.get_bool("cl_hd_models"),
             enable_downloads: true,
+            language: Some(self.cvars.get_str("cl_language").to_string()),
             ..VfsConfig::default()
         };
         let vfs = Vfs::discover(Some(dir), vfs_cfg).map_err(|e| format!("{e}"))?;
@@ -1667,6 +1608,9 @@ impl Cs16App {
         let local_slot1 = self.session.local_slot().map(|s| s + 1);
         let pickup_life =
             f64::from(finite_or(self.cvars.get_f32("hud_drawhistory_time"), 5.0).clamp(0.0, 600.0));
+        let (hud_sprites, screen_height) = self.runtime.as_ref().map_or((None, 0.0), |rt| {
+            (rt.hud_sprites.as_ref(), rt.egui_ctx.content_rect().height())
+        });
         let feeds = &mut self.feeds;
         let mut intermission = false;
         let _ = self.session.with_hud_mut(|hud| {
@@ -1697,7 +1641,9 @@ impl Cs16App {
                 feeds.last_hud_resets = hud.hud_resets;
                 feeds.pickups.clear();
             }
-            feeds.absorb_pickups(hud, now, pickup_life);
+            feeds
+                .pickups
+                .update(hud, hud_sprites, screen_height, now, pickup_life);
             let mut got_dest4 = false;
             for line in hud.text.drain(..) {
                 let is_chat = line.dest == 3 || line.dest == 5;
@@ -2007,8 +1953,7 @@ impl Cs16App {
                     EngineAction::CdCommand(args) => self.audio.handle_cd_command(&args),
                     EngineAction::HttpStop => self.session.http_stop(),
                     EngineAction::PlaySound { sample, volume } => {
-                        self.audio
-                            .play_console(self.vfs.as_ref(), &sample, volume);
+                        self.audio.play_console(self.vfs.as_ref(), &sample, volume);
                     }
                     EngineAction::SpeakSentence(spec) => {
                         self.audio.play_sentence(self.vfs.as_ref(), &spec);
@@ -3160,8 +3105,7 @@ impl Cs16App {
                     });
                 }
                 Some(ShellStuffAction::PlaySound(sample)) => {
-                    self.audio
-                        .play_console(self.vfs.as_ref(), &sample, 1.0);
+                    self.audio.play_console(self.vfs.as_ref(), &sample, 1.0);
                 }
                 Some(ShellStuffAction::SpeakSentence(spec)) => {
                     self.audio.play_sentence(self.vfs.as_ref(), &spec);
@@ -4293,8 +4237,9 @@ impl Cs16App {
                 death_times: Some(&death_times),
                 chat_times: Some(&chat_times),
                 chat_input_open: self.chat_ui.open,
-                pickup_history: &pickups,
+                pickup_history: pickups.slots(),
                 observer_mode,
+                scoreboard_open: show_scores,
                 local_team: local_team_owned.as_deref(),
                 ..Default::default()
             };
@@ -4530,6 +4475,17 @@ impl Cs16App {
                 } else {
                     Vec::new()
                 };
+                let local_slot = self.session.local_slot();
+                let spectator_ui = &mut self.spectator_ui;
+                let observe = |h: &mut HudState| {
+                    let map = map_name.as_str();
+                    spectator_ui.observe(h, &names, observed_target, local_slot, map, sess_now)
+                };
+                let (target, money) = if show_spec_gui {
+                    self.session.with_hud_mut(observe).unwrap_or_default()
+                } else {
+                    Default::default()
+                };
                 let spec_ctx = SpectatorRenderCtx {
                     vfs: self.vfs.as_ref(),
                     loc: self.loc.as_ref(),
@@ -4540,6 +4496,8 @@ impl Cs16App {
                     round_timer_secs: round_secs_left,
                     players: &spec_players,
                     spec_health: spec_hp,
+                    target,
+                    money,
                     sidebar_players: &sidebar_players,
                     hud_sprites: rt.hud_sprites.as_ref(),
                     suppress_letterbox: !show_spec_gui,

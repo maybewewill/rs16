@@ -1,0 +1,580 @@
+//! Renders a fixed view of a map headless and compares it with a lossless capture of retail.
+//!
+//! ```text
+//! retail_shot MAP X Y Z PITCH YAW [--ref shot.bmp] [--out ours.bmp] [--search] [--vm models/v_usp.mdl SEQ FRAME_SEC]
+//!             [--gamma 2.5] [--brightness 1] [--size 1280x800] [--fov 90]
+//!             [--lang NAME] [--hud] [--scene spawn|usp|awp|zoom1|zoom2|duck|knife|he]
+//!             [--dialog scores|scores3|buy|team|class|motd|spec]
+//! ```
+//! X Y Z is the eye. `--search` tries every spawn point of the map instead and keeps the best
+//! match. The game folder comes from `CS16_GAMEDIR`.
+
+use std::path::Path;
+
+use cs_assets::bsp::BspMap;
+use cs_assets::scheme::SkyboxTextures;
+use cs_client::camera::Camera;
+use cs_client::render::mdl_renderer::StudioInstance;
+use cs_client::render::{RenderSettings, Renderer, SceneDynamicData};
+use cs_vfs::{Vfs, VfsConfig};
+use glam::Vec3;
+
+/// Areas of the reference view, `(name, x0, y0, x1, y1)` at 1280x800.
+const AREAS: [(&str, u32, u32, u32, u32); 4] = [
+    ("ceiling", 500, 20, 900, 140),
+    ("floor", 100, 560, 700, 740),
+    ("crates", 1075, 315, 1200, 455),
+    ("gun", 790, 520, 960, 780),
+];
+
+fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    let at = args.iter().position(|a| a == name)?;
+    args.get(at + 1).map(String::as_str)
+}
+
+/// `(exact %, within 3 %, mean signed retail - ours, mean difference)` over a rectangle.
+fn compare(
+    a: &image::RgbImage,
+    b: &image::RgbImage,
+    r: (u32, u32, u32, u32),
+) -> (f32, f32, f32, f32) {
+    let (mut exact, mut near, mut n, mut signed, mut sum) = (0u32, 0u32, 0u32, 0i64, 0u32);
+    for y in r.1..r.3.min(a.height()).min(b.height()) {
+        for x in r.0..r.2.min(a.width()).min(b.width()) {
+            let (p, q) = (a.get_pixel(x, y).0, b.get_pixel(x, y).0);
+            let d = (0..3).map(|c| p[c].abs_diff(q[c])).max().unwrap_or(0);
+            signed += (0..3)
+                .map(|c| i64::from(p[c]) - i64::from(q[c]))
+                .sum::<i64>();
+            sum += u32::from(d);
+            exact += u32::from(d == 0);
+            near += u32::from(d <= 3);
+            n += 1;
+        }
+    }
+    let n = n.max(1) as f32;
+    (
+        100.0 * exact as f32 / n,
+        100.0 * near as f32 / n,
+        signed as f32 / (3.0 * n),
+        sum as f32 / n,
+    )
+}
+
+/// What the HUD shows in one of the retail captures.
+struct HudScene {
+    money: i32,
+    armor: i16,
+    seconds: u16,
+    /// `(id, script, ammo type, clip, reserve, FOV)`
+    weapon: (u8, &'static str, u8, i8, u8, u8),
+    defuser: bool,
+    pickups: Vec<cs_clientcore::hud::PickupKind>,
+}
+
+fn hud_scene(name: &str) -> HudScene {
+    use cs_clientcore::hud::PickupKind;
+
+    let usp = (16, "weapon_usp", 6, 12, 24, 90);
+    let awp = (18, "weapon_awp", 1, 10, 30, 90);
+    let bought = |seconds, weapon| HudScene {
+        money: 8875,
+        armor: 100,
+        seconds,
+        weapon,
+        defuser: true,
+        pickups: Vec::new(),
+    };
+    let card = |weapon_id| PickupKind::Weapon { weapon_id };
+    let ammo = |ammo_id, amount| PickupKind::Ammo { ammo_id, amount };
+    match name {
+        "bought" => HudScene {
+            pickups: vec![
+                card(18),
+                ammo(1, 10),
+                ammo(1, 10),
+                ammo(1, 10),
+                PickupKind::Item {
+                    classname: "item_assaultsuit".into(),
+                },
+                ammo(11, 1),
+                card(25),
+                ammo(12, 1),
+                card(4),
+                ammo(13, 1),
+                card(9),
+            ],
+            ..bought(279, awp)
+        },
+        "usp" => HudScene {
+            money: 16000,
+            armor: 0,
+            seconds: 284,
+            weapon: usp,
+            defuser: false,
+            pickups: Vec::new(),
+        },
+        "awp" => bought(276, awp),
+        "zoom1" => bought(273, (awp.0, awp.1, awp.2, awp.3, awp.4, 40)),
+        "zoom2" => bought(270, (awp.0, awp.1, awp.2, awp.3, awp.4, 10)),
+        "duck" => bought(262, (16, "weapon_usp", 6, 11, 24, 90)),
+        "knife" => bought(257, (29, "weapon_knife", 255, -1, 0, 90)),
+        "he" => bought(254, (4, "weapon_hegrenade", 12, -1, 1, 90)),
+        _ => HudScene {
+            money: 800,
+            armor: 0,
+            seconds: 289,
+            weapon: usp,
+            defuser: false,
+            pickups: Vec::new(),
+        },
+    }
+}
+
+/// `--feed ct:Ann/t:Bob/ak47/hs,...`: the kills to show, newest last.
+fn kill_feed(
+    state: &mut cs_clientcore::hud::HudState,
+) -> (
+    Vec<cs_clientcore::hud::DeathNotice>,
+    std::collections::BTreeMap<u8, String>,
+) {
+    let mut names = std::collections::BTreeMap::new();
+    let args: Vec<String> = std::env::args().collect();
+    let Some(list) = arg(&args, "--feed") else {
+        return (Vec::new(), names);
+    };
+    let mut slot_of = |label: &str| {
+        let (team, name) = label.split_once(':').unwrap_or(("", label));
+        if name.is_empty() {
+            return 0;
+        }
+        let known = names.iter().find(|(_, n)| *n == name).map(|(i, _)| *i);
+        let index = known.unwrap_or(names.len() as u8);
+        names.insert(index, name.to_string());
+        let team = if team == "ct" { "CT" } else { "TERRORIST" };
+        state.players.entry(index + 1).or_default().team = team.into();
+        index + 1
+    };
+    let feed = list
+        .split(',')
+        .map(|kill| {
+            let part: Vec<&str> = kill.split('/').collect();
+            cs_clientcore::hud::DeathNotice {
+                killer: slot_of(part[0]),
+                victim: slot_of(part[1]),
+                headshot: part.get(3) == Some(&"hs"),
+                weapon: part[2].to_string(),
+            }
+        })
+        .collect();
+    (feed, names)
+}
+
+/// The HUD of one of the captures at the CT spawn of de_dust2: 100 health, inside the buy zone.
+fn spawn_hud(
+    vfs: &Vfs,
+    w: u32,
+    h: u32,
+    eye: Vec3,
+    yaw_deg: f32,
+    scene: &HudScene,
+    dialog: Option<&str>,
+) -> (egui::TexturesDelta, Vec<egui::ClippedPrimitive>) {
+    use cs_client::ui::hud::{
+        HudAnimState, HudExtrasContext, HudSprites, HudView, draw_cs16_hud_with_runtime,
+    };
+    use cs_clientcore::hud::{CurrentWeapon, HudState, StatusIcon, WeaponInfo};
+
+    let (weapon_id, script, ammo1_type, clip, reserve, fov) = scene.weapon;
+    let ctx = egui::Context::default();
+    let sprites = HudSprites::load(&ctx, vfs);
+    let mut runtime = cs_client::ui::vgui2::VguiRuntime::default();
+    runtime.load_scheme_fonts(vfs);
+    let mut state = HudState {
+        health: 100,
+        armor: scene.armor,
+        armor_type: u8::from(scene.armor > 0),
+        money: scene.money,
+        round_time: scene.seconds,
+        fov,
+        current_weapon: Some(CurrentWeapon {
+            is_active: true,
+            weapon_id,
+            clip,
+        }),
+        ..HudState::default()
+    };
+    state.weapons.insert(
+        weapon_id,
+        WeaponInfo {
+            name: script.into(),
+            ammo1_type,
+            ammo1_max: 100,
+            ammo2_type: 255,
+            ammo2_max: 255,
+            slot: 1,
+            position: 4,
+            weapon_id,
+            flags: 0,
+        },
+    );
+    state.ammo.insert(ammo1_type, reserve);
+    for (id, name, ammo1_type) in [
+        (25, "weapon_flashbang", 11),
+        (4, "weapon_hegrenade", 12),
+        (9, "weapon_smokegrenade", 13),
+    ] {
+        let mut info = state.weapons[&weapon_id].clone();
+        (info.weapon_id, info.ammo1_type) = (id, ammo1_type);
+        info.name = name.into();
+        state.weapons.entry(id).or_insert(info);
+        state.ammo.entry(ammo1_type).or_insert(1);
+    }
+    state.pickups.extend(scene.pickups.iter().cloned());
+    let mut pickups = cs_client::ui::hud::PickupHistory::default();
+    pickups.update(&mut state, Some(&sprites), h as f32, 0.0, 5.0);
+    if scene.defuser {
+        state.status_icons.insert(
+            "defuser".into(),
+            StatusIcon {
+                status: 1,
+                color: Some([0, 160, 0]),
+            },
+        );
+    }
+    state.status_icons.insert(
+        "buyzone".into(),
+        StatusIcon {
+            status: 1,
+            color: Some([0, 160, 0]),
+        },
+    );
+    let spectating = dialog == Some("spec");
+    if spectating {
+        state.hud_texts.push_back(cs_clientcore::hud::HudTextEntry {
+            text: "#Spec_Duck".into(),
+            args: Vec::new(),
+            style: 1,
+            source: cs_clientcore::hud::HudTextSource::ClientHint,
+            received_at: -2.0,
+        });
+    }
+    let titles = cs_assets::vgui_scripts::TitlesTable::load(vfs);
+    let language = cs_assets::vgui_font::font_language();
+    let loc = cs_assets::scheme::LocalizationTable::load_language(vfs, &language);
+    let (feed, names) = kill_feed(&mut state);
+    let owned = std::iter::once(weapon_id).collect();
+    let view = HudView {
+        hud: &state,
+        now: 0.0,
+        time_sec: 0.0,
+        names: &names,
+        owned: &owned,
+        feed: &feed,
+        chat: &[],
+        notify: &[],
+        center: spectating.then_some("#Spec_Mode1"),
+        weapon_switch_timer: 0.0,
+        alive: !spectating,
+        scoped: fov < 45,
+        eye,
+        yaw_deg,
+        underwater_tint: None,
+    };
+    // The zoom captures were taken right after the zoom, the others long after the last shot.
+    let anim = HudAnimState {
+        ammo_fade: if fov < 45 { 200.0 } else { 0.0 },
+        ..HudAnimState::default()
+    };
+    let extras = HudExtrasContext {
+        hud_draw: true,
+        anim: Some(&anim),
+        pickup_history: pickups.slots(),
+        titles: Some(&titles),
+        loc: Some(&loc),
+        observer_mode: i32::from(spectating),
+        ..HudExtrasContext::default()
+    };
+    let mut out = (egui::TexturesDelta::default(), Vec::new());
+    // Fonts are measured in the first pass. `scores3` is the board held for a while.
+    let (passes, step) = if dialog == Some("scores3") {
+        (12, 0.2)
+    } else {
+        (2, 0.0)
+    };
+    let mut menu = cs_client::ui::screens::buy_team_class::BuyClassTeamMenuUi::default();
+    for pass in 0..passes {
+        let input = egui::RawInput {
+            time: Some(f64::from(pass) * step),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(w as f32, h as f32),
+            )),
+            ..egui::RawInput::default()
+        };
+        ctx.begin_pass(input);
+        draw_cs16_hud_with_runtime(
+            &ctx,
+            Some(&sprites),
+            &view,
+            &extras,
+            &mut runtime,
+            Some(vfs),
+        );
+        if let Some(name) = dialog {
+            show_dialog(&ctx, &mut runtime, &mut menu, vfs, name);
+        }
+        let full = ctx.end_pass();
+        out.0.append(full.textures_delta);
+        out.1 = ctx.tessellate(full.shapes, 1.0);
+    }
+    out
+}
+
+/// A dialog over the HUD: `scores` is the board of retail-scores.bmp, one player with a kit.
+fn show_dialog(
+    ctx: &egui::Context,
+    runtime: &mut cs_client::ui::vgui2::VguiRuntime,
+    menu: &mut cs_client::ui::screens::buy_team_class::BuyClassTeamMenuUi,
+    vfs: &Vfs,
+    name: &str,
+) {
+    use cs_client::ui::scoreboard::{ScoreRow, ScoreboardRenderCtx, show_scoreboard_vgui};
+    use cs_client::ui::screens::buy_team_class::{BuyMenuRenderCtx, VguiMenuKind};
+    use cs_client::ui::screens::motd::{MotdRenderCtx, MotdVguiUi};
+
+    let language = cs_assets::vgui_font::font_language();
+    let loc = cs_assets::scheme::LocalizationTable::load_language(vfs, &language);
+    let kind = match name {
+        "scores" | "scores3" => None,
+        "spec" => {
+            use cs_client::ui::screens::{SpectatorMode, SpectatorRenderCtx, SpectatorTarget};
+            let spectated = SpectatorRenderCtx {
+                vfs: Some(vfs),
+                loc: Some(&loc),
+                map_name: "de_dust2",
+                round_timer_secs: 256,
+                target: Some(SpectatorTarget {
+                    name: "feel".into(),
+                    health: 100,
+                    team_id: 2,
+                }),
+                ..Default::default()
+            };
+            let mut ui = cs_client::ui::screens::SpectatorVguiUi::default();
+            ui.mode = SpectatorMode::ChaseLocked;
+            let mut cvars = cs_cvar::CVarRegistry::new_with_defaults();
+            ui.show(ctx, runtime, &mut cvars, &spectated);
+            return;
+        }
+        "motd" => {
+            let raw = vfs.read_bytes("motd.txt").expect("motd.txt");
+            let motd = MotdRenderCtx {
+                vfs: Some(vfs),
+                loc: Some(&loc),
+                hostname: "Half-Life",
+                raw_motd: &String::from_utf8_lossy(&raw),
+            };
+            let mut ui = MotdVguiUi::default();
+            ui.open = true;
+            ui.show(ctx, runtime, &motd);
+            return;
+        }
+        "buy" => Some(VguiMenuKind::Buy),
+        "team" => Some(VguiMenuKind::Team),
+        "class" => Some(VguiMenuKind::ClassCt),
+        _ => panic!("unknown dialog {name}"),
+    };
+    if let Some(kind) = kind {
+        let buy = BuyMenuRenderCtx {
+            vfs: Some(vfs),
+            loc: Some(&loc),
+            map_name: "de_dust2",
+            is_ct: true,
+            allowed_keys: 0x3ff,
+            can_cancel: true,
+            money: 8875,
+        };
+        menu.open_kind(kind, true);
+        menu.show(ctx, runtime, &buy);
+        return;
+    }
+    let players = [ScoreRow {
+        slot: 0,
+        name: "retail".into(),
+        frags: 0,
+        deaths: 0,
+        ping: 0,
+        team: "CT".into(),
+        dead: false,
+        bomb: false,
+        vip: false,
+        defuser: true,
+        bot: false,
+    }];
+    let health = [(1, 100)].into();
+    let money = [(1, 8875)].into();
+    let board = ScoreboardRenderCtx {
+        vfs: Some(vfs),
+        loc: Some(&loc),
+        hostname: "Half-Life",
+        map_name: "de_dust2",
+        ct_score: 0,
+        t_score: 0,
+        players: &players,
+        local_slot: Some(0),
+        short_headers: false,
+        show_health: true,
+        show_money: true,
+        player_health: Some(&health),
+        player_money: Some(&money),
+        fallback_palette: cs_client::ui::vgui_assets::ClientPalette::from(
+            cs_assets::scheme::ClientVguiColors::default(),
+        ),
+    };
+    show_scoreboard_vgui(ctx, runtime, &board);
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let num = |i: usize| -> f32 { args[i].parse().expect("number") };
+    let opt =
+        |name: &str, default: f32| arg(&args, name).map_or(default, |v| v.parse().expect(name));
+    let (w, h) = arg(&args, "--size")
+        .and_then(|s| s.split_once('x'))
+        .map_or((1280, 800), |(w, h)| {
+            (w.parse().unwrap(), h.parse().unwrap())
+        });
+    let gamedir = std::env::var("CS16_GAMEDIR").expect("CS16_GAMEDIR");
+    let mut vfs =
+        Vfs::discover(Some(Path::new(&gamedir)), VfsConfig::default()).expect("game folder");
+    vfs.set_language(Some(arg(&args, "--lang").unwrap_or("russian")));
+    let map = BspMap::load(&vfs, &args[0]).expect("map");
+    let sky = SkyboxTextures::load(&vfs, &map.skyname);
+    let mut renderer = Renderer::new_headless(w, h).expect("GPU");
+    renderer.load_map(&map, &sky);
+    let reference = arg(&args, "--ref").map(|p| image::open(p).expect("reference").to_rgb8());
+    let vm = args.iter().position(|a| a == "--vm");
+
+    let hud = args.iter().any(|a| a == "--hud");
+    cs_assets::vgui_font::set_font_language(arg(&args, "--lang").unwrap_or("russian"));
+    let scene_def = hud_scene(arg(&args, "--scene").unwrap_or("spawn"));
+    let settings = RenderSettings {
+        gamma: opt("--gamma", 2.5),
+        brightness: opt("--brightness", 1.0),
+        anisotropy: 16,
+        msaa_samples: opt("--msaa", 4.0) as u32,
+        time_sec: opt("--time", 1.0),
+        fov_deg: opt("--fov", f32::from(scene_def.weapon.5)),
+        ..RenderSettings::default()
+    };
+    let mut shoot = |eye: Vec3, pitch: f32, yaw: f32| -> image::RgbImage {
+        let cam = Camera {
+            position: eye,
+            yaw_deg: yaw,
+            pitch_deg: pitch,
+            roll_deg: 0.0,
+        };
+        // The knife is modelled for the right hand, the guns are mirrored.
+        let mirrored = vm.is_some_and(|at| !args[at + 1].contains("v_knife"));
+        let viewmodel = vm.map(|at| StudioInstance {
+            model_path: args[at + 1].as_str(),
+            transform: cs_client::render::mdl_renderer::viewmodel_transform_with_angles(
+                // The eye is moved by 1/32 off the node planes, the gun is not.
+                eye - Vec3::splat(1.0 / 32.0) - Vec3::Z * opt("--vmdrop", 1.0),
+                yaw,
+                pitch,
+                0.0,
+                Vec3::ZERO,
+                mirrored,
+            ),
+            sequence: args[at + 2].parse().expect("sequence"),
+            now: args[at + 3].parse().expect("seconds"),
+            flip_winding: mirrored,
+            ..StudioInstance::default()
+        });
+        let scene = SceneDynamicData {
+            vfs: Some(&vfs),
+            viewmodel,
+            ..SceneDynamicData::default()
+        };
+        if hud {
+            // The first frame publishes the gamma settings the HUD sheets are made with.
+            renderer
+                .render_frame(&cam, &settings, &scene, Default::default(), &[], 1.0, None)
+                .expect("frame");
+        }
+        let (textures, jobs) = if hud {
+            spawn_hud(&vfs, w, h, eye, yaw, &scene_def, arg(&args, "--dialog"))
+        } else {
+            Default::default()
+        };
+        renderer
+            .render_frame(&cam, &settings, &scene, textures, &jobs, 1.0, None)
+            .expect("frame");
+        let (w, h, rgba) = renderer.readback_offscreen_rgba().expect("readback");
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(w, h, rgba).expect("size"))
+            .to_rgb8()
+    };
+
+    let (mut eye, mut pitch, mut yaw) = (Vec3::new(num(1), num(2), num(3)), num(4), num(5));
+    if args.iter().any(|a| a == "--search") {
+        let reference = reference.as_ref().expect("--search needs --ref");
+        let mut best = -1.0;
+        for s in &map.spawns {
+            // An entity on the floor of a spawn point: try the heights a drop can end at.
+            for dz in [17.0, 17.03125, 16.0, 16.03125, 18.0, 18.03125, 1.03125, 0.0] {
+                let e = s.position + Vec3::new(0.0, 0.0, dz) + Vec3::splat(opt("--eps", 0.0));
+                let img = shoot(e, 0.0, s.yaw_deg);
+                let near: f32 = AREAS[..3]
+                    .iter()
+                    .map(|a| compare(reference, &img, (a.1, a.2, a.3, a.4)).0)
+                    .sum();
+                if near > best {
+                    best = near;
+                    (eye, pitch, yaw) = (e, 0.0, s.yaw_deg);
+                    println!("{eye} yaw {yaw}: {near:.1}");
+                }
+            }
+        }
+    }
+    if args.iter().any(|a| a == "--refine") {
+        // Coordinate descent on the eye height and position, 4 units down to 1/64.
+        let reference = reference.as_ref().expect("--refine needs --ref");
+        let mut score = |e: Vec3| -> f32 {
+            let img = shoot(e, pitch, yaw);
+            AREAS[..3]
+                .iter()
+                .map(|a| compare(reference, &img, (a.1, a.2, a.3, a.4)).3)
+                .sum()
+        };
+        let mut best = score(eye);
+        let mut step = 4.0;
+        while step >= 1.0 / 64.0 {
+            let mut moved = false;
+            for axis in [Vec3::Z, Vec3::X, Vec3::Y] {
+                for dir in [step, -step] {
+                    let s = score(eye + axis * dir);
+                    if s < best {
+                        (best, moved) = (s, true);
+                        eye += axis * dir;
+                    }
+                }
+            }
+            if !moved {
+                step *= 0.5;
+            }
+        }
+        println!("refined {eye} yaw {yaw}: mean difference {:.3}", best / 3.0);
+    }
+    let img = shoot(eye, pitch, yaw);
+    if let Some(reference) = &reference {
+        for (name, x0, y0, x1, y1) in AREAS {
+            let (e, n, s, m) = compare(reference, &img, (x0, y0, x1, y1));
+            println!("{name:10} exact {e:5.1}% within 3 {n:5.1}% signed {s:+.3} mean {m:.2}");
+        }
+    }
+    if let Some(out) = arg(&args, "--out") {
+        img.save(out).expect("save");
+    }
+}

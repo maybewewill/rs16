@@ -25,12 +25,10 @@ use tracing::warn;
 use wgpu::util::DeviceExt;
 
 use crate::render::lighting::{
-    GpuLightsUniform, TextureFilterMode, TextureUploadConfig, create_sampler,
+    GpuLightsUniform, TextureFilterMode, TextureKind, TextureUploadConfig, create_sampler,
     upload_rgba_texture_mipmapped, upload_rgba_texture_mipmapped_with_config,
 };
-use crate::render::scene::{
-    EntRenderMode, RENDERFX_EXPLODE, RENDERFX_GLOW_SHELL, RENDERFX_LIGHT_MULTIPLIER, StudioShadow,
-};
+use crate::render::scene::{EntRenderMode, RENDERFX_EXPLODE, RENDERFX_GLOW_SHELL, StudioShadow};
 
 /// Maximum posed bones uploaded to the GPU vertex shader per studio instance (`MAXSTUDIOBONES`).
 /// `128 * 3 * 16 = 6,144` bytes — strictly inside WebGL2's `16,384`-byte uniform buffer cap.
@@ -244,18 +242,16 @@ pub struct MdlPassParams {
     pub lightgamma: f32,
     pub brightness: f32,
     pub direct: f32,
+    /// Without effect, as in retail on every GPU with non-power-of-two textures (see
+    /// [`TextureUploadConfig`]).
     pub gl_picmip: i32,
+    /// Without effect, see `gl_picmip`.
     pub gl_max_size: u32,
+    /// Without effect, see `gl_picmip`.
     pub gl_round_down: i32,
     pub software_mode: bool,
     pub fog: Option<([f32; 3], f32)>,
     pub lights: GpuLightsUniform,
-    /// Minimum ambient floor in `[0.0, 255.0]` (`24.0` for GoldSrc first-person viewmodels).
-    pub min_ambient_light: f32,
-    /// Directional sun light vector (`sv_skyvec`, defaults to `[0.0, 0.0, -1.0]`).
-    pub sky_vec: Vec3,
-    /// Optional directional sun tint (`sv_skycolor` in `0..=255`, `None` = disabled).
-    pub sky_color: Option<[f32; 3]>,
     /// `r_glowshellfreq`: angular speed of the glow-shell chrome origin.
     pub glow_shell_freq: f32,
 }
@@ -278,9 +274,6 @@ impl Default for MdlPassParams {
             software_mode: false,
             fog: None,
             lights: GpuLightsUniform::default(),
-            min_ambient_light: 0.0,
-            sky_vec: Vec3::new(0.0, 0.0, -1.0),
-            sky_color: None,
             glow_shell_freq: 2.2,
         }
     }
@@ -309,7 +302,10 @@ pub struct StudioInstance<'a> {
     /// Optional previous-sequence blending bytes (`e.latched.prevseqblending`); when `None`,
     /// falls back to `self.blending`.
     pub prev_seq_blending: Option<[u8; 2]>,
+    /// Light at the entity (`BspMap::entity_light`), `0.0..=1.0`.
     pub light_rgb: Vec3,
+    /// Where that light goes to.
+    pub light_dir: Vec3,
     pub rendermode: EntRenderMode,
     pub renderfx: u8,
     pub rendercolor: [f32; 3],
@@ -344,6 +340,7 @@ impl<'a> Default for StudioInstance<'a> {
             prev_sequence: None,
             prev_seq_blending: None,
             light_rgb: Vec3::splat(0.8),
+            light_dir: Vec3::NEG_Z,
             rendermode: EntRenderMode::Normal,
             renderfx: 0,
             rendercolor: [1.0, 1.0, 1.0],
@@ -496,8 +493,11 @@ fn upload_mdl_textures(
     for tex in &mdl.textures {
         let masked = (tex.flags & STUDIO_NF_MASKED) != 0;
         let cfg = TextureUploadConfig {
-            apply_texgamma: true,
-            alpha_weighted_mips: masked,
+            kind: if masked {
+                TextureKind::Masked
+            } else {
+                TextureKind::Opaque
+            },
             ..tex_cfg
         };
         let view = upload_rgba_texture_mipmapped_with_config(
@@ -2010,13 +2010,7 @@ impl MdlRenderer {
             lightgamma: params.lightgamma,
         }
         .validated();
-        let tex_cfg = TextureUploadConfig {
-            gl_round_down: params.gl_round_down,
-            gl_picmip: params.gl_picmip,
-            gl_max_size: params.gl_max_size,
-            apply_texgamma: true,
-            alpha_weighted_mips: false,
-        };
+        let tex_cfg = TextureUploadConfig::default();
         self.sync_gamma_and_tex_cfg(device, queue, gamma_cfg, tex_cfg);
 
         let uniform_stride = self.uniform_stride as usize;
@@ -2094,19 +2088,14 @@ impl MdlRenderer {
             };
             let base_xf = inst.transform * Mat4::from_scale(explode_scale);
             let mirrored = inst.flip_winding || base_xf.determinant() < 0.0;
-            let light_mul = if inst.renderfx == RENDERFX_LIGHT_MULTIPLIER {
-                1.5
-            } else {
-                1.0
-            };
-            let (ambient_light, shade_light, light_color, plight_vec) = compute_entity_lighting_ex(
+            // `kRenderFxLightMultiplier` multiplies by `iuser4 / 10`, which the scene does not
+            // carry; 10 is the neutral value.
+            let (ambient_light, shade_light, light_color, plight_vec) = entity_lighting(
                 inst.transform.w_axis.truncate(),
-                inst.light_rgb * light_mul,
+                inst.light_rgb,
+                inst.light_dir,
                 &params.lights,
                 params.direct,
-                params.min_ambient_light,
-                params.sky_vec,
-                params.sky_color,
             );
 
             let (elight_pos_u, elight_col_u) = {
@@ -2221,7 +2210,7 @@ impl MdlRenderer {
                                         | STUDIO_NF_ADDITIVE
                                         | STUDIO_NF_MASKED)) as f32,
                                 shell_offset,
-                                light_mul,
+                                1.0,
                             ],
                             studio_light_vec: [
                                 plight_vec.x,
@@ -2616,96 +2605,53 @@ fn stage_bone_palette(
     offset as u32
 }
 
-/// Port of `R_EntityDynamicLight` (`ref/common/ref_light.c:520-685`, read 2026-11-24) with
-/// GoldSrc minimum ambient floor (`min_ambient_light`, `24.0` for viewmodels) and `sv_skyvec` /
-/// `sv_skycolor` directional sun lighting support.
-#[cfg_attr(not(test), allow(dead_code))]
-fn compute_entity_lighting(
-    ent_origin: Vec3,
-    floor_light_rgb: Vec3,
+/// `(ambient, shade, colour, direction)` of a studio model (`hw.dll:0x101f1ef0`): the light at
+/// the entity plus the dynamic lights. There is no minimum, not even for the view model. The
+/// model flags 0x100 and 0x400 change this in the engine; no Counter-Strike model has them.
+fn entity_lighting(
+    origin: Vec3,
+    light: Vec3,
+    light_dir: Vec3,
     lights: &GpuLightsUniform,
     direct: f32,
-    min_ambient_light: f32,
 ) -> (f32, f32, Vec3, Vec3) {
-    compute_entity_lighting_ex(
-        ent_origin,
-        floor_light_rgb,
-        lights,
-        direct,
-        min_ambient_light,
-        Vec3::new(0.0, 0.0, -1.0),
-        None,
-    )
-}
-
-fn compute_entity_lighting_ex(
-    ent_origin: Vec3,
-    floor_light_rgb: Vec3,
-    lights: &GpuLightsUniform,
-    direct: f32,
-    min_ambient_light: f32,
-    sky_vec: Vec3,
-    sky_color: Option<[f32; 3]>,
-) -> (f32, f32, Vec3, Vec3) {
-    let light = floor_light_rgb * 255.0;
-    let mut final_light = light;
-    let mut total = light.max_element();
+    let mut color = (light * 255.0).round();
+    let mut total = color.max_element();
     if total == 0.0 {
         total = 1.0;
     }
-    let sun_dir = if sky_vec.length_squared() > 1e-6 {
-        sky_vec.normalize()
-    } else {
-        Vec3::new(0.0, 0.0, -1.0)
-    };
-    let mut light_dir = sun_dir * total;
-    if let Some(sc) = sky_color {
-        let sc_vec = Vec3::new(sc[0].max(0.0), sc[1].max(0.0), sc[2].max(0.0));
-        let sc_max = sc_vec.max_element();
-        if sc_max > 0.0 {
-            // Subtle directional sun tint proportional to ambient brightness so indoor dark rooms
-            // do not get washed out while outdoor sunlit models pick up `sv_skycolor`.
-            let outdoor_weight = (total / 255.0).clamp(0.0, 1.0) * 0.25;
-            final_light += sc_vec * outdoor_weight;
-        }
-    }
-
-    let nd = (lights.counts[0] as usize).min(lights.dlight_pos_rad.len());
-    for i in 0..nd {
-        let pr = lights.dlight_pos_rad[i];
-        let mut dist_v = ent_origin - Vec3::new(pr[0], pr[1], pr[2]);
-        let radius = dist_v.length();
-        let add = pr[3] - radius;
+    let mut dir = light_dir * total;
+    let count = (lights.counts[0] as usize).min(lights.dlight_pos_rad.len());
+    for (pos, col) in lights
+        .dlight_pos_rad
+        .iter()
+        .zip(&lights.dlight_col)
+        .take(count)
+    {
+        let delta = origin - Vec3::new(pos[0], pos[1], pos[2]);
+        let distance = delta.length();
+        let add = pos[3] - distance;
         if add > 0.0 {
             total += add;
-            if radius > 1.0 {
-                dist_v *= add / radius;
-            } else {
-                dist_v *= add;
-            }
-            light_dir += dist_v;
-            let col = lights.dlight_col[i];
-            final_light += Vec3::new(col[0], col[1], col[2]) * (255.0 * (add / 256.0));
+            dir += delta * if distance > 1.0 { add / distance } else { add };
+            color += Vec3::new(col[0], col[1], col[2]) * (255.0 * add / 256.0);
         }
     }
-
-    let scale = direct.clamp(0.75, 1.0);
-    light_dir *= scale;
-    let mut shadelight = light_dir.length();
-    let ambientlight = (total - shadelight)
-        .max(min_ambient_light.clamp(0.0, 128.0))
-        .min(128.0);
-    if ambientlight + shadelight > 255.0 {
-        shadelight = (255.0 - ambientlight).max(0.0);
-    }
-    let col_max = final_light.max_element();
-    let lightcolor = if col_max > 0.0 {
-        final_light / col_max
-    } else {
+    dir *= direct.clamp(0.75, 1.0);
+    let shade = dir.length().trunc();
+    let ambient = (total - shade).trunc().min(128.0);
+    let brightest = color.max_element();
+    let color = if brightest == 0.0 {
         Vec3::ONE
+    } else {
+        color / brightest
     };
-    let plightvec = light_dir.normalize_or_zero();
-    (ambientlight, shadelight, lightcolor, plightvec)
+    (
+        ambient,
+        shade.min(255.0 - ambient),
+        color,
+        dir.normalize_or_zero(),
+    )
 }
 
 /// CPU reference port of `R_StudioLighting` (`ref/gl/gl_studio.c:1324-1370`,
@@ -3145,12 +3091,12 @@ mod tests {
                 Vec3::new(1.0, 0.0, -0.5),
                 right_handed,
             );
-            let (amb, shade, lcol, pvec) = compute_entity_lighting(
+            let (amb, shade, lcol, pvec) = entity_lighting(
                 xf.w_axis.truncate(),
                 Vec3::new(0.6, 0.7, 0.8),
+                Vec3::NEG_Z,
                 &lights,
                 0.9,
-                0.0,
             );
             let mut bone_bytes = vec![0u8; mdl.bones.len() * BONE_MATRIX_BYTES];
             for (b, &bm) in ref_bones.iter().enumerate() {
@@ -3293,8 +3239,13 @@ mod tests {
             for (b, &bm) in ref_bones.iter().enumerate() {
                 write_bone_3x4(&mut bone_bytes[b * BONE_MATRIX_BYTES..], xf * bm);
             }
-            let (amb, shade, lcol, pvec) =
-                compute_entity_lighting(xf.w_axis.truncate(), Vec3::splat(0.75), &lights, 0.9, 0.0);
+            let (amb, shade, lcol, pvec) = entity_lighting(
+                xf.w_axis.truncate(),
+                Vec3::splat(0.75),
+                Vec3::NEG_Z,
+                &lights,
+                0.9,
+            );
 
             let mut verts_checked = 0usize;
             let mut chrome_verts = 0usize;
@@ -3696,7 +3647,7 @@ mod tests {
         let tables = GammaTables::build(GoldSrcGammaConfig::default());
         let lights = GpuLightsUniform::default();
         let (amb, shade, _, pvec) =
-            compute_entity_lighting(Vec3::ZERO, Vec3::splat(0.5), &lights, 0.9, 24.0);
+            entity_lighting(Vec3::ZERO, Vec3::splat(0.5), Vec3::NEG_Z, &lights, 0.9);
         let n_sample = Vec3::new(0.3, 0.4, 0.8660254).normalize();
         let n_left = xf_left.transform_vector3(n_sample).normalize();
         let n_right = xf_right.transform_vector3(n_sample).normalize();
@@ -3709,42 +3660,37 @@ mod tests {
     }
 
     #[test]
-    fn viewmodel_ambient_floor_and_muzzleflash_dlight() {
-        let tables = GammaTables::build(GoldSrcGammaConfig::default());
+    fn entity_lighting_splits_like_retail_and_has_no_minimum() {
         let lights = GpuLightsUniform::default();
-        let (amb_dark, shade_dark, _, pvec_dark) =
-            compute_entity_lighting(Vec3::ZERO, Vec3::ZERO, &lights, 0.9, 24.0);
-        let (amb_bright, shade_bright, _, pvec_bright) =
-            compute_entity_lighting(Vec3::ZERO, Vec3::splat(0.85), &lights, 0.9, 24.0);
-        assert!(
-            amb_dark >= 24.0,
-            "dark room viewmodel must honor 24.0 ambient floor: {amb_dark}"
+        // 100 of 255 at `direct 0.9`.
+        let (ambient, shade, color, dir) = entity_lighting(
+            Vec3::ZERO,
+            Vec3::new(100.0, 50.0, 25.0) / 255.0,
+            Vec3::NEG_Z,
+            &lights,
+            0.9,
         );
-        let total_dark = amb_dark + shade_dark;
-        let total_bright = amb_bright + shade_bright;
-        assert!(
-            total_bright > total_dark * 5.0,
-            "bright room total light must be dramatically brighter than dark room ({total_bright} vs {total_dark})"
-        );
-        let lit_dark =
-            r_studio_lighting_cpu_ref(&tables, 0, Vec3::Z, amb_dark, shade_dark, pvec_dark);
-        let lit_bright =
-            r_studio_lighting_cpu_ref(&tables, 0, Vec3::Z, amb_bright, shade_bright, pvec_bright);
-        assert!(
-            lit_dark > 0.05 && lit_dark < 0.45 && lit_bright > lit_dark * 2.0,
-            "viewmodel must stay legible in dark rooms without being neon-flat (dark={lit_dark}, bright={lit_bright})"
-        );
+        assert_eq!((ambient, shade), (10.0, 90.0));
+        assert_eq!(color, Vec3::new(1.0, 0.5, 0.25));
+        assert_eq!(dir, Vec3::NEG_Z);
+        // The view model over a black floor: no floor of 24.
+        let (ambient, shade, ..) =
+            entity_lighting(Vec3::ZERO, Vec3::ZERO, Vec3::NEG_Z, &lights, 0.9);
+        assert_eq!((ambient, shade), (1.0, 0.0));
+        // The sum stays within a byte.
+        let (ambient, shade, ..) =
+            entity_lighting(Vec3::ZERO, Vec3::ONE, Vec3::NEG_Z, &lights, 0.75);
+        assert_eq!((ambient, shade), (64.0, 191.0));
 
-        let mut flash_lights = GpuLightsUniform::default();
-        flash_lights.counts[0] = 1;
-        flash_lights.dlight_pos_rad[0] = [26.0, 0.0, 0.0, 180.0];
-        flash_lights.dlight_col[0] = [1.0, 0.76, 0.37, 1.0];
-        let (amb_flash, shade_flash, _, _) =
-            compute_entity_lighting(Vec3::ZERO, Vec3::ZERO, &flash_lights, 0.9, 24.0);
-        assert!(
-            amb_flash + shade_flash > total_dark + 80.0 && shade_flash > 80.0,
-            "muzzleflash dlight must illuminate dark viewmodel (amb={amb_flash}, shade={shade_flash})"
-        );
+        let mut flash = GpuLightsUniform::default();
+        flash.counts[0] = 1;
+        flash.dlight_pos_rad[0] = [26.0, 0.0, 0.0, 180.0];
+        flash.dlight_col[0] = [1.0, 0.76, 0.37, 1.0];
+        let (ambient, shade, color, dir) =
+            entity_lighting(Vec3::ZERO, Vec3::ZERO, Vec3::NEG_Z, &flash, 0.9);
+        assert_eq!((ambient, shade), (17.0, 138.0));
+        assert!(color.x == 1.0 && color.z < 0.4);
+        assert!(dir.x < -0.99, "away from the light: {dir:?}");
     }
 
     #[test]
@@ -3787,26 +3733,11 @@ mod tests {
         );
 
         let lights = GpuLightsUniform::default();
-        let (_, _, col_default, pvec_default) = compute_entity_lighting_ex(
-            Vec3::ZERO,
-            Vec3::splat(0.6),
-            &lights,
-            0.9,
-            0.0,
-            DEFAULT_SKY_VEC,
-            None,
-        );
-        let (_, _, col_sun, pvec_sun) = compute_entity_lighting_ex(
-            Vec3::ZERO,
-            Vec3::splat(0.6),
-            &lights,
-            0.9,
-            0.0,
-            Vec3::new(0.6, 0.4, -0.7).normalize(),
-            Some([255.0, 180.0, 80.0]),
-        );
-        assert!(pvec_default.dot(pvec_sun) < 0.9);
-        assert!(col_sun.x > col_sun.z + 0.08 && (col_default.x - col_default.z).abs() < 1e-4);
+        let sun_dir = Vec3::new(0.6, 0.4, -0.7).normalize();
+        let sun = Vec3::new(255.0, 180.0, 80.0) / 255.0;
+        let (_, _, color, dir) = entity_lighting(Vec3::ZERO, sun, sun_dir, &lights, 0.9);
+        assert!((dir - sun_dir).length() < 1e-5);
+        assert!((color - sun).length() < 1e-5);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -3887,36 +3818,19 @@ mod gap_146_147_tests {
     #[test]
     fn gap_146_sun_vector_and_dlight_direct_the_studio_light() {
         let lights = GpuLightsUniform::default();
-        let (_, shade_up, _, dir_default) = compute_entity_lighting_ex(
-            Vec3::ZERO,
-            Vec3::splat(0.5),
-            &lights,
-            1.0,
-            0.0,
-            Vec3::new(0.0, 0.0, -1.0),
-            None,
-        );
-        assert!(shade_up > 0.0);
-        assert!((dir_default - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-5);
-        // A `light_environment` sun vector steers `plightvec`.
-        let sun = Vec3::new(1.0, 0.0, 0.0);
-        let (_, _, _, dir_sun) =
-            compute_entity_lighting_ex(Vec3::ZERO, Vec3::splat(0.5), &lights, 1.0, 0.0, sun, None);
-        assert!((dir_sun - sun).length() < 1e-5, "{dir_sun:?}");
+        for dir in [Vec3::NEG_Z, Vec3::X] {
+            let (_, shade, _, got) =
+                entity_lighting(Vec3::ZERO, Vec3::splat(0.5), dir, &lights, 1.0);
+            assert!(shade > 0.0);
+            assert!((got - dir).length() < 1e-5, "{got:?}");
+        }
         // A dlight to the +Y side of the model pulls the vector towards it.
         let mut lit = GpuLightsUniform::default();
         lit.counts[0] = 1;
         lit.dlight_pos_rad[0] = [0.0, 100.0, 0.0, 300.0];
         lit.dlight_col[0] = [1.0, 1.0, 1.0, 0.0];
-        let (_, _, _, dir_dl) = compute_entity_lighting_ex(
-            Vec3::ZERO,
-            Vec3::splat(0.05),
-            &lit,
-            1.0,
-            0.0,
-            Vec3::new(0.0, 0.0, -1.0),
-            None,
-        );
+        let (_, _, _, dir_dl) =
+            entity_lighting(Vec3::ZERO, Vec3::splat(0.05), Vec3::NEG_Z, &lit, 1.0);
         assert!(dir_dl.y < -0.3, "{dir_dl:?}");
     }
 

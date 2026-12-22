@@ -15,7 +15,7 @@ use glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
 use crate::render::lighting::{
-    TextureFilterMode, TextureUploadConfig, create_sampler,
+    TextureFilterMode, TextureKind, TextureUploadConfig, create_sampler,
     upload_rgba_texture_mipmapped_with_config,
 };
 use crate::render::scene::{
@@ -953,7 +953,7 @@ impl DecalRenderer {
             &rgba,
             Some(&self.cached_gamma_tables),
             TextureUploadConfig {
-                alpha_weighted_mips: true,
+                kind: TextureKind::IndexAlpha,
                 ..self.cached_tex_cfg
             },
         );

@@ -2,6 +2,7 @@
 //! `ClientScheme.res`, localization tokens, and `VguiFontAtlas`.
 
 use crate::ui::vgui2::fallback_text::{FontSpec, HintedText};
+use crate::ui::vgui2::font_atlas::VguiTextDrawOpts;
 use std::collections::BTreeMap;
 
 use cs_assets::scheme::LocalizationTable;
@@ -108,60 +109,187 @@ fn format_team_count(loc: Option<&LocalizationTable>, title: &str, count: usize)
     format!("{title}    -   {count} {noun}")
 }
 
-fn loc_header_or(loc: Option<&LocalizationTable>, tokens: &[&str], fallback: &str) -> String {
-    for &tok in tokens {
-        let resolved = loc_or(loc, tok, "");
-        if !resolved.is_empty() {
-            if resolved.is_ascii()
-                && resolved.len() > 1
-                && resolved.chars().all(|c| !c.is_ascii_lowercase())
-            {
-                let mut chars = resolved.chars();
-                if let Some(first) = chars.next() {
-                    return format!(
-                        "{}{}",
-                        first.to_ascii_uppercase(),
-                        chars.as_str().to_ascii_lowercase()
-                    );
-                }
-            }
-            return resolved;
-        }
-    }
-    fallback.to_string()
+/// Retail's proportional scaling (`vgui2` `GetProportionalScaledValue`): 480 units high, cut to
+/// whole pixels.
+fn prop(units: u32, screen_h: f32) -> f32 {
+    (f64::from(units) * f64::from(screen_h.max(240.0)) / 480.0).floor() as f32
 }
 
-/// Centered `CClientScoreBoardDialog` (`520 x 340` at 640x480 scaled by `H / 480.0`).
-/// Measured across 1280x720 `(250,105) 780x510`, 1280x800 `(207,117) 866x566`,
-/// and 1280x1024 `(85,149) 1109x725`.
+/// The centred `CClientScoreBoardDialog`, `520 x 340` units (client.dll 0x100aeda0 moves it to the
+/// centre each time it opens).
 pub fn scoreboard_rect(screen: Rect) -> Rect {
-    let s_h = (screen.height() / 480.0).max(0.5);
-    let w = (520.0 * s_h)
-        .round()
-        .min((screen.width() - 16.0).max(200.0));
-    let h = (340.0 * s_h)
-        .round()
-        .min((screen.height() - 16.0).max(160.0));
+    let w = prop(520, screen.height()).min((screen.width() - 16.0).max(200.0));
+    let h = prop(340, screen.height()).min((screen.height() - 16.0).max(160.0));
+    centred(screen, w, h)
+}
+
+fn centred(screen: Rect, w: f32, h: f32) -> Rect {
     let x = screen.left() + ((screen.width() - w) * 0.5).floor();
     let y = screen.top() + ((screen.height() - h) * 0.5).floor();
     Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h))
 }
 
-/// Draw the `.res`-driven CS 1.6 scoreboard using `Resource/UI/ScoreBoard.res`, `ClientScheme.res`,
-/// `VguiFontAtlas`, and localized column/team/status labels.
+/// Column places inside a section, from its left edge (client.dll 0x10031750 and 0x100319b0).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Columns {
+    /// Left edges of the text columns.
+    name: f32,
+    class: f32,
+    /// Right edges of the numbers.
+    health: f32,
+    money: f32,
+    frags: f32,
+    deaths: f32,
+    ping: f32,
+}
+
+impl Columns {
+    /// `health` and `money` say whether these columns have a width yet: retail opens them one
+    /// refresh after the first value came in, and until then the name column has their space.
+    fn new(screen_h: f32, short: bool, health: bool, money: bool) -> Self {
+        let avatar = avatar_size(screen_h) * 56.0 / 32.0;
+        let (base, health_units) = if short {
+            (178 + 58, 38)
+        } else {
+            (163 + 46, 41)
+        };
+        // With short headers the name keeps 3 units after the health column opened.
+        let health_rest = match (health, short) {
+            (false, _) => health_units,
+            (true, true) => 3,
+            (true, false) => 0,
+        };
+        let name_width =
+            prop(base + if money { 0 } else { 57 } + health_rest, screen_h) - avatar.floor();
+        let name = avatar.floor();
+        let class = name + name_width + 5.0;
+        let mut right = class + prop(56, screen_h);
+        let mut column = |units: u32| {
+            right += prop(units, screen_h);
+            right
+        };
+        Self {
+            name,
+            class,
+            health: column(if health { health_units } else { 0 }),
+            money: column(if money { 57 } else { 0 }),
+            frags: column(if short { 38 } else { 45 }),
+            deaths: column(if short { 38 } else { 46 }),
+            ping: column(if short { 38 } else { 50 }),
+        }
+    }
+}
+
+/// The height of a Steam avatar (client.dll 0x10031f20); its column is 56/32 of it.
+fn avatar_size(screen_h: f32) -> f32 {
+    if screen_h < 600.0 {
+        21.0
+    } else if screen_h < 768.0 {
+        23.0
+    } else {
+        32.0
+    }
+}
+
+/// Height of a player's line in units (client.dll 0x100335b0).
+fn line_units(players: usize) -> u32 {
+    match players {
+        0..=17 => 21,
+        18..=23 => 15,
+        _ => 11,
+    }
+}
+
+/// The dialog's rounded frame (client.dll 0x10032560): the corners are pictures of 10 pixels at
+/// every resolution. The right and the bottom line lie one pixel outside of the filled panel.
+fn paint_round_frame(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    runtime: &mut VguiRuntime,
+    vfs: Option<&Vfs>,
+    rect: Rect,
+    fill: Color32,
+    border: Color32,
+) {
+    const CORNER: f32 = 10.0;
+    let frame = rect;
+    let rect = Rect::from_min_max(frame.min, frame.max - Vec2::splat(1.0));
+    let at = |x: f32, y: f32| Pos2::new(x, y);
+    let mut corners = Vec::with_capacity(8);
+    for (small, colour) in [
+        ("", Color32::from_white_alpha(fill.a())),
+        ("small_", border),
+    ] {
+        for (side, x, y) in [
+            ("nw", rect.left(), rect.top()),
+            ("ne", rect.right() - CORNER, rect.top()),
+            ("sw", rect.left(), rect.bottom() - CORNER),
+            ("se", rect.right() - CORNER, rect.bottom() - CORNER),
+        ] {
+            let path = format!("gfx/vgui/round_corner_{small}{side}");
+            if let Some(tex) = runtime.ensure_scaled_texture(ctx, vfs, &path, Vec2::splat(CORNER)) {
+                corners.push((
+                    tex,
+                    Rect::from_min_size(at(x, y), Vec2::splat(CORNER)),
+                    colour,
+                ));
+            }
+        }
+    }
+    if corners.len() < 8 {
+        painter.rect(
+            frame,
+            CornerRadius::same(CORNER as u8),
+            fill,
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
+        return;
+    }
+    let (l, t, r, b) = (rect.left(), rect.top(), rect.right(), rect.bottom());
+    let quad = |x0: f32, y0: f32, x1: f32, y1: f32, colour: Color32| {
+        painter.rect_filled(Rect::from_min_max(at(x0, y0), at(x1, y1)), 0.0, colour);
+    };
+    quad(l + CORNER, t, r - CORNER, t + CORNER, fill);
+    quad(l, t + CORNER, r, b - CORNER, fill);
+    quad(l + CORNER, b - CORNER, r - CORNER, b, fill);
+    // Retail makes every line one pixel longer than the gap between the corners.
+    quad(l + CORNER, t, r - CORNER + 1.0, t + 1.0, border);
+    quad(l + CORNER, b, r - CORNER + 1.0, b + 1.0, border);
+    quad(l, t + CORNER, l + 1.0, b - CORNER + 1.0, border);
+    quad(r, t + CORNER, r + 1.0, b - CORNER + 1.0, border);
+    let uv = Rect::from_min_max(at(0.0, 0.0), at(1.0, 1.0));
+    for (tex, place, colour) in corners {
+        painter.image(tex.id(), place, uv, colour);
+    }
+}
+
+/// One section of the list: a heading with a line under it, then the players.
+struct Section<'a> {
+    heading: String,
+    score: String,
+    ping: String,
+    /// Heading text and line.
+    colours: (Color32, Color32),
+    rows: Vec<&'a ScoreRow>,
+    row_colour: Color32,
+    /// The spectators' section only has the name column.
+    numbers: bool,
+}
+
+/// How long the health and money values are drawn without columns of their own: the client gives
+/// them a width at the first refresh after they came in, and refreshes once a second.
+const REFRESH_SECONDS: f64 = 1.0;
+
+/// Draw the `TAB` scoreboard like `CCSClientScoreBoardDialog` with its `SectionedListPanel`.
 pub fn show_scoreboard_vgui(
     ctx: &egui::Context,
     runtime: &mut VguiRuntime,
     s: &ScoreboardRenderCtx<'_>,
 ) {
-    if let Some(v) = s.vfs {
-        runtime.load_res(v, "resource/UI/ScoreBoard.res");
-    }
     let screen = ctx.content_rect();
     let screen_h = screen.height().round().max(480.0) as u32;
-    let s_h = (screen.height() / 480.0).max(0.5);
-    let rect = scoreboard_rect(screen);
-
+    let height = screen.height();
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Foreground,
         egui::Id::unique("cs16_vgui_scoreboard"),
@@ -178,465 +306,283 @@ pub fn show_scoreboard_vgui(
         "ListBG",
         Color32::from_rgba_unmultiplied(0, 0, 0, 128),
     );
-    let title_col = scheme_color_or(scheme, "TitleText", s.fallback_palette.title_text);
-    let base_col = scheme_color_or(scheme, "BaseText", s.fallback_palette.base_text);
-    let ct_col = scheme_color_or(scheme, "team2", s.fallback_palette.team_ct);
-    let t_col = scheme_color_or(scheme, "team1", s.fallback_palette.team_t);
-    let spec_col = scheme_color_or(scheme, "team0", Color32::from_rgb(204, 204, 204));
-    let client_fonts = scheme.fonts.clone();
+    let bright_col = scheme_color_or(scheme, "BrightControlText", s.fallback_palette.base_text);
+    let divider_col = scheme_color_or(scheme, "BorderDark", border_col);
+    let fonts = scheme.fonts.clone();
 
-    let corner = (8.0 * s_h).round().clamp(4.0, 16.0) as u8;
-    painter.rect(
-        rect,
-        CornerRadius::same(corner),
-        bg_col,
-        Stroke::new(1.0, border_col),
-        StrokeKind::Inside,
-    );
-
-    let line_x0 = rect.left() + 6.0;
-    let line_x1 = rect.right() - 6.0;
-    let x_name = rect.left() + (38.0 * s_h).round();
-    let (x_score, x_deaths, x_ping) = if s.short_headers {
+    // Values the server sent; the client keeps -1 for the players it knows nothing about.
+    let value = |map: Option<&BTreeMap<u8, i32>>, row: &ScoreRow| {
+        map.and_then(|m| m.get(&row.slot.saturating_add(1)))
+            .copied()
+            .filter(|&v| v >= 0)
+    };
+    let health_of =
+        |row: &ScoreRow| value(s.player_health, row).filter(|_| s.show_health && !row.dead);
+    let money_of = |row: &ScoreRow| value(s.player_money, row).filter(|_| s.show_money);
+    let has_health = s.players.iter().any(|p| health_of(p).is_some());
+    let has_money = s.players.iter().any(|p| money_of(p).is_some());
+    let now = ctx.input(|i| i.time);
+    let (health_open, money_open) = ctx.data_mut(|d| {
+        // Map and the times the first health and money value were shown.
+        type Seen = (String, Option<f64>, Option<f64>);
+        let seen: &mut Seen = d.get_temp_mut_or_default(egui::Id::unique("cs16_scoreboard_seen"));
+        if seen.0 != s.map_name {
+            *seen = (s.map_name.to_string(), None, None);
+        }
+        let open = |first: &mut Option<f64>, has: bool| {
+            if has {
+                first.get_or_insert(now);
+            }
+            first.is_some_and(|t| now - t >= REFRESH_SECONDS)
+        };
         (
-            rect.right() - (88.0 * s_h).round(),
-            rect.right() - (50.0 * s_h).round(),
-            rect.right() - (11.5 * s_h).round(),
+            open(&mut seen.1, has_health) && s.show_health,
+            open(&mut seen.2, has_money) && s.show_money,
         )
-    } else {
+    });
+    // The own line gets its light band with the first refresh after the board was opened.
+    let own_marked = ctx.data_mut(|d| {
+        // The time the board was opened and the time of the last frame with it.
+        let shown: &mut (f64, f64) =
+            d.get_temp_mut_or_insert_with(egui::Id::unique("cs16_scoreboard_open"), || (now, now));
+        if now - shown.1 > 0.25 {
+            shown.0 = now;
+        }
+        shown.1 = now;
+        now - shown.0 >= REFRESH_SECONDS
+    });
+    if (has_health && !health_open) || (has_money && !money_open) || !own_marked {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    let columns = Columns::new(height, s.short_headers, health_open, money_open);
+
+    let mut sections = Vec::with_capacity(3);
+    for (token, fallback, team, rounds, colour) in [
         (
-            rect.right() - (107.0 * s_h).round(),
-            rect.right() - (61.0 * s_h).round(),
-            rect.right() - (11.5 * s_h).round(),
-        )
-    };
-    let show_money_col = s.show_money && s.player_money.is_some();
-    let show_health_col = s.show_health && s.player_health.is_some();
-    let x_money = x_score - (42.0 * s_h).round();
-    let x_health = if show_money_col {
-        x_money - (46.0 * s_h).round()
-    } else {
-        x_score - (42.0 * s_h).round()
-    };
-    let x_status = if show_health_col {
-        x_health - (52.0 * s_h).round()
-    } else if show_money_col {
-        x_money - (52.0 * s_h).round()
-    } else {
-        x_score - (76.0 * s_h).round()
-    };
-    let local_team = s
-        .local_slot
-        .and_then(|ls| s.players.iter().find(|p| p.slot == ls))
-        .map(|p| p.team.as_str());
-    let top_y = rect.top() + (2.5 * s_h).round();
-    let hdr_line_y = rect.top() + (13.2 * s_h).round();
-    let row_h = (13.5 * s_h).round().max(14.0);
-    let local_row_bg = Color32::from_rgba_unmultiplied(255, 255, 255, 18);
-
-    let srv_rect = Rect::from_min_size(
-        Pos2::new(rect.left() + (6.5 * s_h).round(), top_y),
-        Vec2::new((x_score - rect.left() - 64.0).max(120.0), row_h),
-    );
-    runtime.font_atlas.paint_text_with_scale(
-        &painter,
-        ctx,
-        s.vfs,
-        &client_fonts,
-        "client",
-        "Default",
-        screen_h,
-        srv_rect,
-        s.hostname,
-        title_col,
-        TextAlignment::NorthWest,
-        false,
-        1.0,
-    );
-
-    let (score_hdr, deaths_hdr, latency_hdr) = if s.short_headers {
-        ("S".to_string(), "D".to_string(), "Ping".to_string())
-    } else {
-        (
-            loc_header_or(
-                s.loc,
-                &["#Cstrike_ScoreBoard_Score", "#Cstrike_TitlesTXT_SCORE"],
-                "Score",
-            ),
-            loc_header_or(
-                s.loc,
-                &["#Cstrike_ScoreBoard_Deaths", "#Cstrike_TitlesTXT_DEATHS"],
-                "Deaths",
-            ),
-            loc_header_or(
-                s.loc,
-                &["#Cstrike_ScoreBoard_Latency", "#Cstrike_TitlesTXT_LATENCY"],
-                "Latency",
-            ),
-        )
-    };
-
-    let mut header_cols: Vec<(f32, String)> = Vec::with_capacity(5);
-    if show_health_col {
-        header_cols.push((
-            x_health,
-            if s.short_headers {
-                "HP".to_string()
-            } else {
-                loc_header_or(s.loc, &["#Cstrike_ScoreBoard_Health"], "Health")
-            },
-        ));
-    }
-    if show_money_col {
-        header_cols.push((
-            x_money,
-            if s.short_headers {
-                "$".to_string()
-            } else {
-                loc_header_or(s.loc, &["#Cstrike_ScoreBoard_Money"], "Money")
-            },
-        ));
-    }
-    header_cols.push((x_score, score_hdr));
-    header_cols.push((x_deaths, deaths_hdr));
-    header_cols.push((x_ping, latency_hdr));
-
-    for (rx, hdr) in &header_cols {
-        let hr = Rect::from_min_size(Pos2::new(*rx - 80.0, top_y), Vec2::new(80.0, row_h));
-        runtime.font_atlas.paint_text_with_scale(
-            &painter,
-            ctx,
-            s.vfs,
-            &client_fonts,
-            "client",
-            "Default",
-            screen_h,
-            hr,
-            hdr,
-            base_col,
-            TextAlignment::NorthEast,
-            false,
-            1.0,
-        );
-    }
-
-    painter.rect_filled(
-        Rect::from_min_size(
-            Pos2::new(line_x0, hdr_line_y),
-            Vec2::new(line_x1 - line_x0, 1.0),
+            "#Cstrike_ScoreBoard_Ter",
+            "Terrorists",
+            "TERRORIST",
+            s.t_score,
+            Color32::from_rgb(255, 64, 64),
         ),
-        0.0,
-        border_col,
-    );
-    let mut y = hdr_line_y + (6.5 * s_h).round();
-
-    let ct_name = loc_or(s.loc, "#Cstrike_ScoreBoard_CT", "Counter-Terrorists");
-    let t_name = loc_or(s.loc, "#Cstrike_ScoreBoard_Ter", "Terrorists");
-    let dead_lbl = loc_or(s.loc, "#Cstrike_DEAD", "Dead");
-    let bomb_lbl = loc_or(s.loc, "#Cstrike_BOMB", "Bomb");
-    let vip_lbl = loc_or(s.loc, "#Cstrike_VIP", "VIP");
-    let defuse_lbl = loc_or(s.loc, "#Cstrike_DEFUSE_KIT", "Defuse Kit");
-
-    let teams = [
-        (ct_name, "CT", s.ct_score, ct_col),
-        (t_name, "TERRORIST", s.t_score, t_col),
-    ];
-
-    for (title, team, team_rounds, col) in teams {
-        let mut team_players: Vec<&ScoreRow> =
-            s.players.iter().filter(|p| p.team == team).collect();
-        if team_players.is_empty() {
-            continue;
-        }
-        team_players.sort_by(|a, b| b.frags.cmp(&a.frags).then(a.deaths.cmp(&b.deaths)));
-
-        let header = format_team_count(s.loc, &title, team_players.len());
-        let avg_ping = (team_players.iter().map(|p| u32::from(p.ping)).sum::<u32>()
-            / team_players.len() as u32)
-            .to_string();
-
-        runtime.font_atlas.paint_text_with_scale(
-            &painter,
-            ctx,
-            s.vfs,
-            &client_fonts,
-            "client",
-            "Default",
-            screen_h,
-            Rect::from_min_size(
-                Pos2::new(x_name, y),
-                Vec2::new((x_score - x_name - 16.0).max(120.0), row_h),
-            ),
-            &header,
-            col,
-            TextAlignment::NorthWest,
-            false,
-            1.0,
-        );
-        runtime.font_atlas.paint_text_with_scale(
-            &painter,
-            ctx,
-            s.vfs,
-            &client_fonts,
-            "client",
-            "Default",
-            screen_h,
-            Rect::from_min_size(Pos2::new(x_score - 56.0, y), Vec2::new(56.0, row_h)),
-            &team_rounds.to_string(),
-            base_col,
-            TextAlignment::NorthEast,
-            false,
-            1.0,
-        );
-        runtime.font_atlas.paint_text_with_scale(
-            &painter,
-            ctx,
-            s.vfs,
-            &client_fonts,
-            "client",
-            "Default",
-            screen_h,
-            Rect::from_min_size(Pos2::new(x_ping - 56.0, y), Vec2::new(56.0, row_h)),
-            &avg_ping,
-            base_col,
-            TextAlignment::NorthEast,
-            false,
-            1.0,
-        );
-
-        let team_line_y = y + (9.7 * s_h).round();
-        painter.rect_filled(
-            Rect::from_min_size(
-                Pos2::new(line_x0, team_line_y),
-                Vec2::new(line_x1 - line_x0, 1.0),
-            ),
-            0.0,
-            col,
-        );
-        y = team_line_y + (7.5 * s_h).round();
-
-        for p in team_players {
-            if y + row_h > rect.bottom() - 8.0 * s_h {
-                break;
-            }
-            if s.local_slot == Some(p.slot) {
-                painter.rect_filled(
-                    Rect::from_min_size(Pos2::new(line_x0, y), Vec2::new(line_x1 - line_x0, row_h)),
-                    0.0,
-                    local_row_bg,
-                );
-            }
-            let row_col = if !p.dead {
-                col
+        (
+            "#Cstrike_ScoreBoard_CT",
+            "Counter-Terrorists",
+            "CT",
+            s.ct_score,
+            Color32::from_rgb(153, 204, 255),
+        ),
+    ] {
+        let mut rows: Vec<&ScoreRow> = s.players.iter().filter(|p| p.team == team).collect();
+        rows.sort_by_key(|p| (std::cmp::Reverse(p.frags), p.deaths));
+        let pings: u32 = rows.iter().map(|p| u32::from(p.ping)).sum();
+        let ping = pings / rows.len().max(1) as u32;
+        sections.push(Section {
+            heading: format_team_count(s.loc, &loc_or(s.loc, token, fallback), rows.len()),
+            score: rounds.to_string(),
+            ping: if ping >= 1 {
+                ping.to_string()
             } else {
-                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 155)
-            };
-
-            runtime.font_atlas.paint_text_with_scale(
-                &painter,
-                ctx,
-                s.vfs,
-                &client_fonts,
-                "client",
-                "Default",
-                screen_h,
-                Rect::from_min_size(
-                    Pos2::new(x_name, y),
-                    Vec2::new((x_status - x_name - 8.0).max(80.0), row_h),
-                ),
-                &p.name,
-                row_col,
-                TextAlignment::NorthWest,
-                false,
-                1.0,
-            );
-
-            let status = if p.dead {
-                dead_lbl.as_str()
-            } else if p.bomb {
-                bomb_lbl.as_str()
-            } else if p.vip {
-                vip_lbl.as_str()
-            } else if p.defuser {
-                defuse_lbl.as_str()
-            } else {
-                ""
-            };
-            if !status.is_empty() {
-                runtime.font_atlas.paint_text_with_scale(
-                    &painter,
-                    ctx,
-                    s.vfs,
-                    &client_fonts,
-                    "client",
-                    "Default",
-                    screen_h,
-                    Rect::from_min_size(Pos2::new(x_status, y), Vec2::new(56.0, row_h)),
-                    status,
-                    row_col,
-                    TextAlignment::NorthWest,
-                    false,
-                    1.0,
-                );
-            }
-
-            let can_see_teammate_info =
-                matches!(local_team, None | Some("SPECTATOR" | "UNASSIGNED"))
-                    || local_team == Some(p.team.as_str());
-            let pid1 = p.slot.saturating_add(1);
-            if show_health_col
-                && can_see_teammate_info
-                && !p.dead
-                && let Some(&hp) = s.player_health.and_then(|m| m.get(&pid1))
-            {
-                let val = hp.max(0).to_string();
-                runtime.font_atlas.paint_text_with_scale(
-                    &painter,
-                    ctx,
-                    s.vfs,
-                    &client_fonts,
-                    "client",
-                    "Default",
-                    screen_h,
-                    Rect::from_min_size(Pos2::new(x_health - 44.0, y), Vec2::new(44.0, row_h)),
-                    &val,
-                    row_col,
-                    TextAlignment::NorthEast,
-                    false,
-                    1.0,
-                );
-            }
-            if show_money_col
-                && can_see_teammate_info
-                && let Some(&acct) = s.player_money.and_then(|m| m.get(&pid1))
-            {
-                let val = format!("${}", acct.max(0));
-                runtime.font_atlas.paint_text_with_scale(
-                    &painter,
-                    ctx,
-                    s.vfs,
-                    &client_fonts,
-                    "client",
-                    "Default",
-                    screen_h,
-                    Rect::from_min_size(Pos2::new(x_money - 54.0, y), Vec2::new(54.0, row_h)),
-                    &val,
-                    row_col,
-                    TextAlignment::NorthEast,
-                    false,
-                    1.0,
-                );
-            }
-
-            for (rx, val) in [
-                (x_score, p.frags.to_string()),
-                (x_deaths, p.deaths.to_string()),
-                (x_ping, p.ping_label()),
-            ] {
-                runtime.font_atlas.paint_text_with_scale(
-                    &painter,
-                    ctx,
-                    s.vfs,
-                    &client_fonts,
-                    "client",
-                    "Default",
-                    screen_h,
-                    Rect::from_min_size(Pos2::new(rx - 52.0, y), Vec2::new(52.0, row_h)),
-                    &val,
-                    row_col,
-                    TextAlignment::NorthEast,
-                    false,
-                    1.0,
-                );
-            }
-            y += row_h;
-        }
-        y += (10.0 * s_h).round();
+                String::new()
+            },
+            colours: (colour, colour),
+            rows,
+            row_colour: colour,
+            numbers: true,
+        });
     }
+    sections.push(Section {
+        heading: loc_or(s.loc, "#Spectators", "Spectators"),
+        score: String::new(),
+        ping: String::new(),
+        colours: (bright_col, divider_col),
+        rows: s
+            .players
+            .iter()
+            .filter(|p| p.team != "CT" && p.team != "TERRORIST")
+            .collect(),
+        row_colour: Color32::from_rgb(255, 178, 0),
+        numbers: false,
+    });
+    sections.retain(|section| !section.rows.is_empty());
 
-    let specs: Vec<&ScoreRow> = s
-        .players
+    let size_of = |runtime: &mut VguiRuntime, text: &str| {
+        runtime.font_atlas.measure_text(
+            ctx,
+            s.vfs,
+            &fonts,
+            "client",
+            "DefaultVerySmall",
+            screen_h,
+            text,
+        )
+    };
+    let font_h = size_of(runtime, "0").y;
+    let heading_h = font_h + 7.0;
+    let line_h = prop(line_units(s.players.len()), height);
+    let content: f32 = sections
         .iter()
-        .filter(|p| p.team != "CT" && p.team != "TERRORIST")
-        .collect();
-    if !specs.is_empty() && y + row_h * 2.0 <= rect.bottom() - 4.0 {
-        let spec_hdr = loc_or(s.loc, "#Cstrike_TitlesTXT_Spectators", "Spectators");
-        let spec_title = format_team_count(s.loc, &spec_hdr, specs.len());
-        runtime.font_atlas.paint_text_with_scale(
+        .map(|section| heading_h + line_h * section.rows.len() as f32 + 8.0)
+        .sum::<f32>()
+        + 5.0
+        + heading_h
+        + 8.0;
+    // The dialog grows with its list.
+    let base = scoreboard_rect(screen);
+    let rect = if content > base.height() {
+        centred(screen, base.width(), content)
+    } else {
+        base
+    };
+    paint_round_frame(ctx, &painter, runtime, s.vfs, rect, bg_col, border_col);
+
+    let left = rect.left() + 5.0;
+    let width = rect.width() - 10.0;
+    let text = |runtime: &mut VguiRuntime, font: &str, x: f32, y: f32, t: &str, colour| {
+        runtime.font_atlas.paint_text(
             &painter,
             ctx,
             s.vfs,
-            &client_fonts,
+            &fonts,
             "client",
-            "Default",
+            font,
             screen_h,
-            Rect::from_min_size(
-                Pos2::new(x_name, y),
-                Vec2::new((line_x1 - x_name).max(120.0), row_h),
-            ),
-            &spec_title,
-            base_col,
-            TextAlignment::NorthWest,
-            false,
-            1.0,
+            Rect::from_min_size(Pos2::new(x, y), Vec2::new(4096.0, 256.0)),
+            t,
+            colour,
+            VguiTextDrawOpts {
+                align: TextAlignment::NorthWest,
+                process_hotkey: false,
+                proportional_scale: true,
+            },
         );
-        let spec_line_y = y + (9.7 * s_h).round();
+    };
+    let cell = |runtime: &mut VguiRuntime, right: f32, y: f32, t: &str, colour| {
+        if !t.is_empty() {
+            let w = size_of(runtime, t).x;
+            text(runtime, "DefaultVerySmall", left + right - w, y, t, colour);
+        }
+    };
+    let line = |y: f32, colour| {
         painter.rect_filled(
             Rect::from_min_size(
-                Pos2::new(line_x0, spec_line_y),
-                Vec2::new(line_x1 - line_x0, 1.0),
+                Pos2::new(left + 1.0, y + heading_h - 2.0),
+                Vec2::new(width - 3.0, 1.0),
             ),
             0.0,
-            border_col,
+            colour,
         );
-        y = spec_line_y + (7.5 * s_h).round();
-        for p in specs {
-            if y + row_h > rect.bottom() - 4.0 {
-                break;
-            }
-            if s.local_slot == Some(p.slot) {
+    };
+
+    let heading_text = ((heading_h - font_h) * 0.5).floor();
+    let mut y = rect.top() + 5.0;
+    let header = |token: &str, long: &str, short: &str| {
+        if s.short_headers {
+            short.to_string()
+        } else {
+            loc_or(s.loc, token, long)
+        }
+    };
+    let mut titles = vec![
+        (columns.frags, header("#PlayerScore", "Score", "S")),
+        (columns.deaths, header("#PlayerDeath", "Deaths", "D")),
+        (columns.ping, header("#PlayerPing", "Latency", "Ping")),
+    ];
+    if health_open {
+        titles.push((columns.health, header("#Cstrike_HEALTH", "HP", "HP")));
+    }
+    if money_open {
+        titles.push((columns.money, header("#Cstrike_ACCOUNT", "Money", "$")));
+    }
+    for (right, title) in &titles {
+        cell(runtime, *right, y + heading_text, title, bright_col);
+    }
+    line(y, divider_col);
+    y += heading_h + 8.0;
+
+    let status = [
+        loc_or(s.loc, "#Cstrike_DEAD", "Dead"),
+        loc_or(s.loc, "#Cstrike_BOMB", "Bomb"),
+        loc_or(s.loc, "#Cstrike_VIP", "VIP"),
+        loc_or(s.loc, "#Cstrike_DEFUSE_KIT", "D. Kit"),
+    ];
+    let row_text = ((line_h - font_h) * 0.5).floor();
+    let mut names = Vec::new();
+    for section in &sections {
+        let (text_col, line_col) = section.colours;
+        names.push((
+            columns.name,
+            y + heading_text,
+            section.heading.clone(),
+            text_col,
+        ));
+        cell(
+            runtime,
+            columns.frags,
+            y + heading_text,
+            &section.score,
+            text_col,
+        );
+        cell(
+            runtime,
+            columns.ping,
+            y + heading_text,
+            &section.ping,
+            text_col,
+        );
+        line(y, line_col);
+        y += heading_h;
+        for p in &section.rows {
+            let (ty, colour) = (y + row_text, section.row_colour);
+            if own_marked && s.local_slot == Some(p.slot) {
                 painter.rect_filled(
-                    Rect::from_min_size(Pos2::new(line_x0, y), Vec2::new(line_x1 - line_x0, row_h)),
+                    Rect::from_min_size(Pos2::new(left, y), Vec2::new(width, line_h)),
                     0.0,
-                    local_row_bg,
+                    Color32::from_white_alpha(25),
                 );
             }
-            runtime.font_atlas.paint_text_with_scale(
-                &painter,
-                ctx,
-                s.vfs,
-                &client_fonts,
-                "client",
-                "Default",
-                screen_h,
-                Rect::from_min_size(
-                    Pos2::new(x_name, y),
-                    Vec2::new((x_ping - x_name - 56.0).max(120.0), row_h),
-                ),
-                &p.name,
-                spec_col,
-                TextAlignment::NorthWest,
-                false,
-                1.0,
-            );
-            runtime.font_atlas.paint_text_with_scale(
-                &painter,
-                ctx,
-                s.vfs,
-                &client_fonts,
-                "client",
-                "Default",
-                screen_h,
-                Rect::from_min_size(Pos2::new(x_ping - 52.0, y), Vec2::new(52.0, row_h)),
-                &p.ping_label(),
-                spec_col,
-                TextAlignment::NorthEast,
-                false,
-                1.0,
-            );
-            y += row_h;
+            y += line_h;
+            let room = columns.class - 5.0 - columns.name - 2.0;
+            let mut name = p.name.clone();
+            if size_of(runtime, &name).x > room {
+                while !name.is_empty() && size_of(runtime, &format!("{name}...")).x > room {
+                    name.pop();
+                }
+                name.push_str("...");
+            }
+            names.push((columns.name, ty, name, colour));
+            if !section.numbers {
+                continue;
+            }
+            let mark = [p.dead, p.bomb, p.vip, p.defuser];
+            if let Some(i) = mark.iter().position(|&set| set) {
+                names.push((columns.class, ty, status[i].clone(), colour));
+            }
+            if let Some(hp) = health_of(p) {
+                cell(runtime, columns.health, ty, &hp.to_string(), colour);
+            }
+            if let Some(money) = money_of(p) {
+                cell(runtime, columns.money, ty, &format!("${money}"), colour);
+            }
+            cell(runtime, columns.frags, ty, &p.frags.to_string(), colour);
+            cell(runtime, columns.deaths, ty, &p.deaths.to_string(), colour);
+            cell(runtime, columns.ping, ty, &p.ping_label(), colour);
         }
+        y += 8.0;
     }
+    for (x, ty, t, colour) in &names {
+        text(runtime, "DefaultVerySmall", left + x, *ty, t, *colour);
+    }
+
+    // The label starts with a blank in the hardware renderers (client.dll 0x10032a10).
+    text(
+        runtime,
+        "Default",
+        rect.left() + prop(3, height),
+        rect.top() + prop(2, height),
+        &format!(" {}", s.hostname),
+        bright_col,
+    );
 }
 
 /// Standalone scoreboard entry point (used by `cs-web` and headless tests without `VguiRuntime`).
@@ -939,4 +885,37 @@ pub fn scoreboard_to_list_panel(players: &[ScoreRow], muted_mask: u32) -> VguiLi
         })
         .collect();
     state
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Places measured in a 1280x800 capture of the retail scoreboard; its section starts at 212.
+    #[test]
+    fn columns_match_the_retail_scoreboard() {
+        let closed = Columns::new(800.0, false, false, false);
+        let at = [
+            closed.name,
+            closed.class,
+            closed.health,
+            closed.money,
+            closed.frags,
+            closed.deaths,
+            closed.ping,
+        ]
+        .map(|x| x + 212.0);
+        assert_eq!(at, [268.0, 728.0, 821.0, 821.0, 896.0, 972.0, 1055.0]);
+        let open = Columns::new(800.0, false, true, true);
+        assert!(open.class < closed.class && open.health < open.money);
+        assert!((open.ping - closed.ping).abs() <= 2.0);
+    }
+
+    #[test]
+    fn lines_get_lower_with_more_players() {
+        assert_eq!(
+            [1, 17, 18, 23, 24, 32].map(line_units),
+            [21, 21, 15, 15, 11, 11]
+        );
+    }
 }

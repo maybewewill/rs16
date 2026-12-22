@@ -12,19 +12,22 @@ use cs_assets::spr::{GoldSrcSprite, SpriteTexFormat};
 use cs_assets::vgui_font::SchemeFontSet;
 use cs_assets::vgui_res::TextAlignment;
 use cs_clientcore::HudState;
-use cs_clientcore::hud::{DeathNotice, ScreenFade, StatusIcon};
+use cs_clientcore::hud::{DeathNotice, HudTextSource, ScreenFade, StatusIcon};
 use cs_vfs::Vfs;
 use egui::{Color32, Pos2, Rect, Stroke, TextureHandle, Vec2};
 use glam::Vec3;
 
+use crate::render::gamma::{GammaTables, display_gamma_key, display_gamma_tables};
+use crate::render::lighting::{TextureKind, TextureUploadConfig, prepare_texture_mips};
 use crate::ui::hud_extras::{
     OverviewMapTex, WeaponBucketState, compute_damage_quadrants, damage_hazard_slots,
-    evaluate_dhud_text_fx, format_hud_text_entry, format_status_bar, typewriter_char_blend,
+    format_hud_text_entry, format_status_bar,
 };
+use crate::ui::hud_message::{HudMessage, message_start};
 use crate::ui::vgui2::{VguiRuntime, VguiTextDrawOpts};
 
-/// Retail `RGB_REDISH` (255,16,16): colour of the odd `BlinkAcct` flashes.
-pub(crate) const MONEY_BLINK_REDISH: [u8; 3] = [255, 16, 16];
+/// Colour of the odd `BlinkAcct` flashes (`client.dll:0x100438ac`): the HUD amber at full alpha.
+pub(crate) const MONEY_BLINK: [u8; 3] = [255, 160, 0];
 const HUD_AMBER: Color32 = Color32::from_rgb(255, 160, 0);
 const TEAM_CT_COLOR: Color32 = Color32::from_rgb(153, 204, 255);
 const TEAM_T_COLOR: Color32 = Color32::from_rgb(255, 64, 64);
@@ -47,19 +50,79 @@ pub fn chat_team_color(team: Option<&str>) -> Color32 {
     }
 }
 
-/// What kind of item appeared in `CHudAmmo::DrawHistory`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PickupKind {
-    Weapon { weapon_id: u8, empty: bool },
-    Ammo { ammo_id: u8, amount: u8 },
-    Item { classname: String },
-}
+pub use cs_clientcore::hud::PickupKind;
 
-/// One pickup history card shown on the right edge (`CHudAmmo::DrawHistory`, 5.0 s life).
+/// One card of the pickup history.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PickupHistoryEntry {
     pub kind: PickupKind,
     pub end_time: f64,
+}
+
+/// Height of a weapon card, which sets the distance of the cards.
+const PICKUP_CARD_HEIGHT: f32 = 45.0;
+
+/// The pickup history: twelve places from the bottom up. A card keeps its place until its time is
+/// over, and the first place is used again only when all are free or the screen is full.
+#[derive(Debug, Clone, Default)]
+pub struct PickupHistory {
+    slots: [Option<PickupHistoryEntry>; 12],
+    next: usize,
+}
+
+impl PickupHistory {
+    pub fn slots(&self) -> &[Option<PickupHistoryEntry>] {
+        &self.slots
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Adds what was picked up since the last frame (`client.dll:0x10046a70`, `0x10046b10`) and
+    /// frees the places of old cards (`0x10046bc0`). `life` is `hud_drawhistory_time`.
+    pub fn update(
+        &mut self,
+        hud: &mut HudState,
+        sprites: Option<&HudSprites>,
+        screen_height: f32,
+        now: f64,
+        life: f64,
+    ) {
+        for kind in hud.pickups.drain(..) {
+            if matches!(kind, PickupKind::Ammo { amount: 0, .. }) {
+                continue;
+            }
+            let used = self.next as f32 * (PICKUP_CARD_HEIGHT + 5.0);
+            if self.next >= self.slots.len()
+                || used + 2.0 * (PICKUP_CARD_HEIGHT + 36.0) > screen_height - 100.0
+            {
+                self.next = 0;
+            }
+            let slot = &mut self.slots[self.next];
+            self.next += 1;
+            // An item without a sprite, such as `item_kevlar`, takes a place and shows nothing.
+            if let PickupKind::Item { classname } = &kind
+                && sprites
+                    .and_then(|sp| sp.sprite_size(classname, 1.0))
+                    .is_none()
+            {
+                continue;
+            }
+            *slot = Some(PickupHistoryEntry {
+                kind,
+                end_time: now + life.trunc(),
+            });
+        }
+        for i in 0..self.slots.len() {
+            if self.slots[i].as_ref().is_some_and(|e| e.end_time <= now) {
+                self.slots[i] = None;
+                if self.slots.iter().all(Option::is_none) {
+                    self.next = 0;
+                }
+            }
+        }
+    }
 }
 
 /// Map a CS 1.6 `WeaponId` (`1..=30`) to its `weapon_*` HUD script name.
@@ -96,6 +159,17 @@ pub fn weapon_name_from_id(weapon_id: u8) -> Option<&'static str> {
         30 => Some("weapon_p90"),
         _ => None,
     }
+}
+
+/// `HasAmmo` (`client.dll:0x10044ea0`).
+fn weapon_has_ammo(state: &HudState, w: &cs_clientcore::hud::WeaponInfo) -> bool {
+    let spare = |kind: u8| state.ammo.get(&kind).is_some_and(|n| *n > 0);
+    w.ammo1_max == 255
+        || w.ammo1_type == 255
+        || state.clips.get(&w.weapon_id).is_some_and(|n| *n > 0)
+        || spare(w.ammo1_type)
+        || spare(w.ammo2_type)
+        || w.flags & 1 != 0
 }
 
 /// Compute stacked vertical Y coordinate for `CHudAmmo::DrawHistory` slot `slot` (`0..12`).
@@ -158,6 +232,43 @@ pub fn compute_hud_visibility(
         radar: alive && (hidden & (HIDEHUD_HEALTH | HIDEHUD_WEAPONS)) == 0,
         crosshair: alive && (hidden & (HIDEHUD_WEAPONS | HIDEHUD_CROSSHAIR)) == 0,
     }
+}
+
+/// Whether the round timer may be drawn. Retail starts with it shown (`client.dll:0x10050ae9`),
+/// `BombDrop` with the planted flag hides it (`0x10052fa9`) and `ShowTimer` shows it again
+/// (`0x10053826`). The server sends `BombPickup` right before `ShowTimer` in `RestartRound`, so the
+/// bomb state gives the same answer, also for a client that joins after `ShowTimer` went out.
+pub fn round_timer_shown(bomb: Option<(Vec3, bool)>) -> bool {
+    !matches!(bomb, Some((_, true)))
+}
+
+/// Horizontal places of the ammo group (`client.dll:0x10043a60`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AmmoLayoutX {
+    /// Clip number and the bar after it; `None` for weapons without a clip.
+    pub clip: Option<(f32, f32)>,
+    pub reserve_x: f32,
+}
+
+pub fn ammo_layout_x(screen_w: f32, digit_w: f32, icon_w: f32, has_clip: bool) -> AmmoLayoutX {
+    if !has_clip {
+        return AmmoLayoutX {
+            clip: None,
+            reserve_x: screen_w - 4.0 * digit_w - icon_w,
+        };
+    }
+    let clip_x = screen_w - 8.0 * digit_w - icon_w;
+    // Both numbers are three digits wide.
+    let bar = clip_x + 3.0 * digit_w + (digit_w * 0.5).floor();
+    AmmoLayoutX {
+        clip: Some((clip_x, bar)),
+        reserve_x: bar + (digit_w * 0.5).floor() + (digit_w * 0.1).floor(),
+    }
+}
+
+/// Whole seconds the round timer shows: `(int)(end - now)`, not below 0 (`client.dll:0x1004dd80`).
+pub fn round_timer_seconds(seconds_left: f64) -> i32 {
+    (seconds_left as i32).max(0)
 }
 
 /// GoldSrc `CHudHealth::Draw` (`client.dll` `FUN_1004d9e0`) horizontal layout:
@@ -261,8 +372,187 @@ pub fn filter_active_chat_entries<'a>(
     kept
 }
 
+/// One HUD sprite texture. Retail puts the palette through `texgammatable` and the `gl_dither` step
+/// at upload (`hw.dll:0x102408f0`), so the source pixels stay here for a change of the gamma.
+struct HudSheet {
+    tex: TextureHandle,
+    size: [f32; 2],
+    rgba: Vec<u8>,
+    kind: TextureKind,
+}
+
+impl HudSheet {
+    fn load(ctx: &egui::Context, name: String, spr: &GoldSrcSprite, frame: usize) -> Option<Self> {
+        let f = spr.frames.get(frame)?;
+        let kind = match spr.tex_format {
+            SpriteTexFormat::IndexAlpha => TextureKind::IndexAlpha,
+            SpriteTexFormat::AlphaTest => TextureKind::Masked,
+            _ => TextureKind::Opaque,
+        };
+        let mut sheet = Self {
+            tex: ctx.load_texture(
+                name,
+                egui::ColorImage::example(),
+                egui::TextureOptions::LINEAR,
+            ),
+            size: [f.width as f32, f.height as f32],
+            rgba: f.rgba.clone(),
+            kind,
+        };
+        let img = sheet.image(&display_gamma_tables());
+        sheet.tex.set(img, egui::TextureOptions::LINEAR);
+        Some(sheet)
+    }
+
+    /// The texels for `src + dst` drawing: `[r, g, b, 255]` under a tint of alpha 0 makes the egui
+    /// blend `(One, OneMinusSrcAlpha)` the additive one of `SPR_DrawAdditive`.
+    fn image(&self, tables: &GammaTables) -> egui::ColorImage {
+        let [w, h] = self.size;
+        let mut level = self.texels(tables);
+        let texels = self.rgba.as_chunks::<4>().0;
+        for (px, src) in level.as_chunks_mut::<4>().0.iter_mut().zip(texels) {
+            if self.kind == TextureKind::IndexAlpha {
+                px[..3].fill(src[3]);
+            }
+            px[3] = 255;
+        }
+        egui::ColorImage::from_rgba_premultiplied([w as usize, h as usize], &level)
+    }
+
+    /// The texels for alpha blending (`SPR_DrawHoles`).
+    fn holes_image(&self, tables: &GammaTables) -> egui::ColorImage {
+        let [w, h] = self.size;
+        egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &self.texels(tables))
+    }
+
+    fn texels(&self, tables: &GammaTables) -> Vec<u8> {
+        let [w, h] = self.size;
+        let cfg = TextureUploadConfig {
+            kind: self.kind,
+            mipmaps: false,
+        };
+        prepare_texture_mips(w as u32, h as u32, &self.rgba, Some(tables), cfg)
+            .swap_remove(0)
+            .2
+    }
+}
+
+/// Source rectangle of a HUD sprite in texels: `[x, y, width, height]`.
+type SpriteRect = [f32; 4];
+
+fn entry_rect(e: &HudSpriteEntry) -> SpriteRect {
+    [e.x as f32, e.y as f32, e.width as f32, e.height as f32]
+}
+
+/// A HUD sprite quad as retail draws it (`hw.dll:0x1023b1c0`): the corners lie on pixel centres
+/// (`pos + 0.5`) and the texture coordinates half a texel inside the rectangle, with linear
+/// filtering. A mesh, because egui rounds the corners of an image shape to whole pixels.
+fn paint_sprite_quad(
+    painter: &egui::Painter,
+    sheet: &HudSheet,
+    [x, y, w, h]: SpriteRect,
+    pos: Pos2,
+    scale: f32,
+    tint: Color32,
+) {
+    let [tw, th] = sheet.size;
+    let uv = |start: f32, len: f32, p: f32| start + 0.5 + (p - 0.5) * (len - 1.0) / (len * scale);
+    paint_half_covered_quad(
+        painter,
+        sheet.tex.id(),
+        Rect::from_min_size(pos, Vec2::new(w, h) * scale),
+        |p| Pos2::new(uv(x, w, p.x) / tw, uv(y, h, p.y) / th),
+        // Alpha 0 so an additive sheet (texel alpha 255) never paints black quads.
+        Color32::from_rgb_additive(tint.r(), tint.g(), tint.b()),
+    );
+}
+
+/// A 2D quad as retail shows it: its corners lie on pixel centres and the four samples of a pixel
+/// are averaged, so the first row and column and one more after the last are half covered.
+/// `uv` maps an offset from `rect.min` to a texture coordinate.
+fn paint_half_covered_quad(
+    painter: &egui::Painter,
+    tex: egui::TextureId,
+    rect: Rect,
+    uv: impl Fn(Pos2) -> Pos2,
+    tint: Color32,
+) {
+    let mut mesh = egui::Mesh::with_texture(tex);
+    let nodes = |len: f32| [0.0, 1.0, len, len + 1.0];
+    let (xs, ys) = (nodes(rect.width()), nodes(rect.height()));
+    for (j, rows) in ys.windows(2).enumerate() {
+        for (i, cols) in xs.windows(2).enumerate() {
+            let shift = u32::from(i != 1) + u32::from(j != 1);
+            let part = |c: u8| ((u32::from(c) + ((1 << shift) >> 1)) >> shift) as u8;
+            let (a, b) = (Pos2::new(cols[0], rows[0]), Pos2::new(cols[1], rows[1]));
+            mesh.add_rect_with_uv(
+                Rect::from_min_max(rect.min + a.to_vec2(), rect.min + b.to_vec2()),
+                Rect::from_min_max(uv(a), uv(b)),
+                Color32::from_rgba_premultiplied(
+                    part(tint.r()),
+                    part(tint.g()),
+                    part(tint.b()),
+                    part(tint.a()),
+                ),
+            );
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// `DrawHudNumber` flags (`client.dll:0x10053ad0`).
+pub const DHN_DRAWZERO: u8 = 1;
+pub const DHN_2DIGITS: u8 = 2;
+pub const DHN_3DIGITS: u8 = 4;
+pub const DHN_LEADING_ZERO: u8 = 8;
+
+/// The digits `DrawHudNumber` (`client.dll:0x10053ad0`) draws as `(column, sprite index after
+/// number_0)`, and the number of digit widths it advances. A value of 1000 and more has a first
+/// "digit" of 10 and more, as in retail.
+pub fn hud_number_cells(value: i32, flags: u8) -> (Vec<(i32, i32)>, i32) {
+    let mut cells = Vec::new();
+    let mut col = 0;
+    if value <= 0 && flags & DHN_DRAWZERO == 0 {
+        return (cells, 0);
+    }
+    let value = value.max(0);
+    let blank = |cells: &mut Vec<(i32, i32)>, col: &mut i32| {
+        if flags & DHN_LEADING_ZERO != 0 {
+            cells.push((*col, 0));
+        }
+        *col += 1;
+    };
+    if value >= 100 {
+        cells.push((col, value / 100));
+        col += 1;
+    } else if flags & DHN_3DIGITS != 0 {
+        blank(&mut cells, &mut col);
+    }
+    if value >= 10 {
+        cells.push((col, value % 100 / 10));
+        col += 1;
+    } else if flags & (DHN_2DIGITS | DHN_3DIGITS) != 0 {
+        blank(&mut cells, &mut col);
+    }
+    cells.push((col, value % 10));
+    (cells, col + 1)
+}
+
+/// Digits of the account number (`client.dll:0x100539f0`, `"%5i"`): `(column, digit)`; the sign of
+/// a negative value is dropped together with one column.
+pub fn account_number_cells(value: i32) -> Vec<(i32, i32)> {
+    let text = format!("{value:5}");
+    text.chars()
+        .skip(usize::from(value < 0))
+        .enumerate()
+        .filter_map(|(col, c)| Some((col as i32, c.to_digit(10)? as i32)))
+        .collect()
+}
+
 pub struct HudSprites {
-    sheets: HashMap<String, (TextureHandle, [f32; 2])>,
+    sheets: HashMap<String, HudSheet>,
+    /// Bits of the gamma settings the sheets are uploaded with.
+    gamma_key: std::sync::atomic::AtomicU64,
     entries: HashMap<String, HudSpriteEntry>,
     /// `hud.txt` sprite names in file order, per resolution (`CHud::VidInit` `0x100510a0` keeps
     /// only rows whose resolution is 640 when `ScreenWidth >= 640`, else 320; `GetSpriteIndex`
@@ -273,15 +563,17 @@ pub struct HudSprites {
     font_heights: HashMap<u32, f32>,
     weapon_cards: HashMap<String, HudSpriteEntry>,
     weapon_cards_selected: HashMap<String, HudSpriteEntry>,
-    pain_frames: Vec<(TextureHandle, [f32; 2])>,
-    radar_tex: Option<TextureHandle>,
+    /// `ammo` rectangle of the weapon scripts.
+    weapon_ammo: HashMap<String, HudSpriteEntry>,
+    pain_frames: Vec<HudSheet>,
+    radar_tex: Option<HudSheet>,
     radar_opaque_tex: Option<TextureHandle>,
     /// Retail CS 1.6 `CHudSniperScope` quadrant corner arcs (`[nw, ne, sw, se]` from
     /// `sprites/scope_arc{_nw,_ne,_sw,}.tga`).
     scope_arcs: Option<[TextureHandle; 4]>,
     /// Legacy/weapon-script `zoom` sprite (`sprites/sniper_scope.spr` / `sprites/ch_sniper.spr`),
     /// loaded with GoldSrc `AlphaTest` palette-index 255 transparency.
-    sniper_scope_spr: Option<(TextureHandle, [f32; 2])>,
+    sniper_scope_spr: Option<HudSheet>,
     /// `sprites/{320,640}_train.spr` (`CHudTrain`).
     train_sprites: Vec<crate::ui::cz_hud::TrainSprite>,
     /// `CSProgressBar.res` layout + scheme colours, when the VFS has the file.
@@ -386,11 +678,13 @@ impl HudSprites {
 
         let mut weapon_cards: HashMap<String, HudSpriteEntry> = HashMap::new();
         let mut weapon_cards_selected: HashMap<String, HudSpriteEntry> = HashMap::new();
+        let mut weapon_ammo: HashMap<String, HudSpriteEntry> = HashMap::new();
         for wname in &weapon_txt_stems {
             let txt_path = format!("sprites/{wname}.txt");
             if let Ok(text) = vfs.read_string_lossy(&txt_path) {
                 let mut picked: Option<HudSpriteEntry> = None;
                 let mut picked_sel: Option<HudSpriteEntry> = None;
+                let mut picked_ammo: Option<HudSpriteEntry> = None;
                 for e in parse_hud_txt(&text) {
                     if !e.sprite_name.is_empty() {
                         sheet_names.insert(e.sprite_name.clone());
@@ -398,6 +692,7 @@ impl HudSprites {
                     let slot = match e.name.as_str() {
                         "weapon" => &mut picked,
                         "weapon_s" => &mut picked_sel,
+                        "ammo" => &mut picked_ammo,
                         _ => continue,
                     };
                     let replace = match slot {
@@ -416,7 +711,10 @@ impl HudSprites {
                     weapon_cards.insert(short.clone(), entry);
                 }
                 if let Some(entry) = picked_sel {
-                    weapon_cards_selected.insert(short, entry);
+                    weapon_cards_selected.insert(short.clone(), entry);
+                }
+                if let Some(entry) = picked_ammo {
+                    weapon_ammo.insert(short, entry);
                 }
             }
         }
@@ -425,79 +723,24 @@ impl HudSprites {
         for name in &sheet_names {
             let path = format!("sprites/{name}.spr");
             if let Ok(spr) = GoldSrcSprite::load(vfs, &path)
-                && let Some(frame) = spr.frames.first()
+                && let Some(sheet) = HudSheet::load(ctx, format!("cs16_hud_{name}"), &spr, 0)
             {
-                // GoldSrc HUD sheets are additive luminance maps: upload `[lum, lum, lum, 255]` and
-                // tint via `Color32::from_rgb_additive(r, g, b)` (`a = 0`) so `egui-wgpu`'s
-                // `(One, OneMinusSrcAlpha)` blend produces hardware `src + dst` additive blending.
-                let mut additive_rgba = Vec::with_capacity(frame.rgba.len());
-                for px in frame.rgba.as_chunks::<4>().0 {
-                    let lum = match spr.tex_format {
-                        SpriteTexFormat::IndexAlpha => px[3],
-                        _ => px[0].max(px[1]).max(px[2]),
-                    };
-                    additive_rgba.extend_from_slice(&[lum, lum, lum, 255]);
-                }
-                let img = egui::ColorImage::from_rgba_premultiplied(
-                    [frame.width as usize, frame.height as usize],
-                    &additive_rgba,
-                );
-                let handle = ctx.load_texture(
-                    format!("cs16_hud_{name}"),
-                    img,
-                    egui::TextureOptions::NEAREST,
-                );
-                sheets.insert(
-                    name.clone(),
-                    (handle, [frame.width as f32, frame.height as f32]),
-                );
+                sheets.insert(name.clone(), sheet);
             }
         }
 
-        let mut pain_frames = Vec::new();
-        if let Ok(spr) = GoldSrcSprite::load(vfs, "sprites/640_pain.spr")
+        let pain_frames = GoldSrcSprite::load(vfs, "sprites/640_pain.spr")
             .or_else(|_| GoldSrcSprite::load(vfs, "sprites/320_pain.spr"))
-        {
-            for (idx, frame) in spr.frames.iter().enumerate() {
-                let mut additive_rgba = Vec::with_capacity(frame.rgba.len());
-                for px in frame.rgba.as_chunks::<4>().0 {
-                    let lum = match spr.tex_format {
-                        SpriteTexFormat::IndexAlpha => px[3],
-                        _ => px[0].max(px[1]).max(px[2]),
-                    };
-                    additive_rgba.extend_from_slice(&[lum, lum, lum, 255]);
-                }
-                let img = egui::ColorImage::from_rgba_premultiplied(
-                    [frame.width as usize, frame.height as usize],
-                    &additive_rgba,
-                );
-                let handle = ctx.load_texture(
-                    format!("cs16_hud_pain_{idx}"),
-                    img,
-                    egui::TextureOptions::LINEAR,
-                );
-                pain_frames.push((handle, [frame.width as f32, frame.height as f32]));
-            }
-        }
+            .map(|spr| {
+                (0..spr.frames.len())
+                    .filter_map(|i| HudSheet::load(ctx, format!("cs16_hud_pain_{i}"), &spr, i))
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let radar_tex = GoldSrcSprite::load(vfs, "sprites/radar640.spr")
             .ok()
-            .and_then(|spr| {
-                let frame = spr.frames.first()?;
-                let mut rgba = Vec::with_capacity(frame.rgba.len());
-                for px in frame.rgba.as_chunks::<4>().0 {
-                    if spr.tex_format == SpriteTexFormat::IndexAlpha {
-                        rgba.extend_from_slice(&[px[3], px[3], px[3], 255]);
-                    } else {
-                        rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
-                    }
-                }
-                let img = egui::ColorImage::from_rgba_premultiplied(
-                    [frame.width as usize, frame.height as usize],
-                    &rgba,
-                );
-                Some(ctx.load_texture("cs16_hud_radar640", img, egui::TextureOptions::LINEAR))
-            });
+            .and_then(|spr| HudSheet::load(ctx, "cs16_hud_radar640".into(), &spr, 0));
 
         let radar_opaque_tex = GoldSrcSprite::load(vfs, "sprites/radaropaque640.spr")
             .or_else(|_| GoldSrcSprite::load(vfs, "sprites/radaropaque.spr"))
@@ -517,12 +760,16 @@ impl HudSprites {
 
         // Retail `CHudSniperScope` loads `scope_arc_nw`, `scope_arc_ne`, `scope_arc_sw`, `scope_arc`.
         let load_arc = |name: &str, path: &str| -> Option<TextureHandle> {
-            let img = load_tga_image(vfs, path).ok()?;
+            let mut img = load_tga_image(vfs, path).ok()?;
+            // The captures show no partly covered pixel: any alpha above 0 is solid black.
+            for px in img.rgba.as_chunks_mut::<4>().0 {
+                px[3] = if px[3] > 0 { 255 } else { 0 };
+            }
             let col = egui::ColorImage::from_rgba_unmultiplied(
                 [img.width as usize, img.height as usize],
                 &img.rgba,
             );
-            Some(ctx.load_texture(name, col, egui::TextureOptions::LINEAR))
+            Some(ctx.load_texture(name, col, egui::TextureOptions::NEAREST))
         };
         let scope_arcs = match (
             load_arc("cs16_hud_scope_arc_nw", "sprites/scope_arc_nw.tga"),
@@ -535,17 +782,11 @@ impl HudSprites {
         };
 
         let sniper_scope_spr = load_sniper_scope_sprite(vfs).and_then(|spr| {
-            let frame = spr.frames.first()?;
-            let img = egui::ColorImage::from_rgba_unmultiplied(
-                [frame.width as usize, frame.height as usize],
-                &frame.rgba,
-            );
-            let tex = ctx.load_texture(
-                "cs16_hud_sniper_scope_spr",
-                img,
-                egui::TextureOptions::NEAREST,
-            );
-            Some((tex, [frame.width as f32, frame.height as f32]))
+            HudSheet::load(ctx, "cs16_hud_sniper_scope_spr".into(), &spr, 0).inspect(|sheet| {
+                let img = sheet.holes_image(&display_gamma_tables());
+                let mut tex = sheet.tex.clone();
+                tex.set(img, egui::TextureOptions::LINEAR);
+            })
         });
 
         Self {
@@ -555,6 +796,8 @@ impl HudSprites {
             font_heights,
             weapon_cards,
             weapon_cards_selected,
+            weapon_ammo,
+            gamma_key: std::sync::atomic::AtomicU64::new(display_gamma_key()),
             pain_frames,
             radar_tex,
             radar_opaque_tex,
@@ -562,6 +805,39 @@ impl HudSprites {
             sniper_scope_spr,
             train_sprites: crate::ui::cz_hud::load_train_sprites(ctx, vfs),
             bot_progress_assets: crate::ui::cz_hud::load_bot_progress_assets(vfs),
+        }
+    }
+
+    /// Uploads the sheets again when the gamma settings changed.
+    fn sync_gamma(&self, ctx: &egui::Context) {
+        let key = display_gamma_key();
+        if self
+            .gamma_key
+            .swap(key, std::sync::atomic::Ordering::Relaxed)
+            == key
+        {
+            return;
+        }
+        let tables = display_gamma_tables();
+        let textures = ctx.tex_manager();
+        let mut textures = textures.write();
+        for sheet in self
+            .sheets
+            .values()
+            .chain(&self.pain_frames)
+            .chain(&self.radar_tex)
+        {
+            textures.set(
+                sheet.tex.id(),
+                egui::epaint::ImageDelta::full(sheet.image(&tables), egui::TextureOptions::LINEAR),
+            );
+        }
+        if let Some(sheet) = &self.sniper_scope_spr {
+            let image = sheet.holes_image(&tables);
+            textures.set(
+                sheet.tex.id(),
+                egui::epaint::ImageDelta::full(image, egui::TextureOptions::LINEAR),
+            );
         }
     }
 
@@ -609,25 +885,9 @@ impl HudSprites {
         scale: f32,
         tint: Color32,
     ) -> Option<Vec2> {
-        let (tex, [tw, th]) = self.sheets.get(&e.sprite_name)?;
-        let size = Vec2::new(e.width as f32 * scale, e.height as f32 * scale);
-        // Normalize alpha=0 so additive sprite sheets (`a=255`) never paint opaque black quads.
-        let tint = Color32::from_rgb_additive(tint.r(), tint.g(), tint.b());
-        if tint == Color32::TRANSPARENT {
-            return Some(size);
-        }
-        let u0 = e.x as f32 / *tw;
-        let v0 = e.y as f32 / *th;
-        let u1 = (e.x + e.width) as f32 / *tw;
-        let v1 = (e.y + e.height) as f32 / *th;
-        let rect = Rect::from_min_size(pos, size);
-        painter.image(
-            tex.id(),
-            rect,
-            Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1, v1)),
-            tint,
-        );
-        Some(size)
+        let sheet = self.sheets.get(&e.sprite_name)?;
+        paint_sprite_quad(painter, sheet, entry_rect(e), pos, scale, tint);
+        Some(Vec2::new(e.width as f32, e.height as f32) * scale)
     }
 
     pub fn draw_weapon_card(
@@ -704,83 +964,52 @@ impl HudSprites {
         self.draw_entry_additive(painter, e, pos, scale, tint)
     }
 
-    fn draw_sprite_clipped_bottom(
+    /// Draws a sprite without its first `skip` rows (armour fill, `client.dll:0x10046f20`).
+    fn draw_sprite_skip_rows(
         &self,
         painter: &egui::Painter,
         name: &str,
         pos: Pos2,
         scale: f32,
         tint: Color32,
-        fill_frac: f32,
-    ) -> Option<Vec2> {
-        let e = self.entries.get(name)?;
-        let (tex, [tw, th]) = self.sheets.get(&e.sprite_name)?;
-        let size = Vec2::new(e.width as f32 * scale, e.height as f32 * scale);
-        let f = fill_frac.clamp(0.0, 1.0);
-        if f <= 0.001 {
-            return Some(size);
+        skip: f32,
+    ) {
+        if let Some(e) = self.entries.get(name)
+            && let Some(sheet) = self.sheets.get(&e.sprite_name)
+        {
+            let [x, y, w, h] = entry_rect(e);
+            if h > skip {
+                let pos = pos + Vec2::new(0.0, skip * scale);
+                paint_sprite_quad(painter, sheet, [x, y + skip, w, h - skip], pos, scale, tint);
+            }
         }
-        let tint = Color32::from_rgb_additive(tint.r(), tint.g(), tint.b());
-        if tint == Color32::TRANSPARENT {
-            return Some(size);
-        }
-        let u0 = e.x as f32 / *tw;
-        let u1 = (e.x + e.width) as f32 / *tw;
-        let v_bot = (e.y + e.height) as f32 / *th;
-        let v_top = (e.y as f32 + e.height as f32 * (1.0 - f)) / *th;
-        let top_y = pos.y + size.y * (1.0 - f);
-        let rect = Rect::from_min_size(Pos2::new(pos.x, top_y), Vec2::new(size.x, size.y * f));
-        painter.image(
-            tex.id(),
-            rect,
-            Rect::from_min_max(Pos2::new(u0, v_top), Pos2::new(u1, v_bot)),
-            tint,
-        );
-        Some(size)
     }
 
-    /// Clip sprite horizontally from the left (`CHudFlashlight::Draw` `FUN_1004a0a0` `flash_full`).
-    fn draw_sprite_clipped_left(
+    /// Draws a sprite without its first `skip` columns (flashlight battery,
+    /// `client.dll:0x1004a0a0`).
+    fn draw_sprite_skip_columns(
         &self,
         painter: &egui::Painter,
         name: &str,
         pos: Pos2,
         scale: f32,
         tint: Color32,
-        fill_frac: f32,
-    ) -> Option<Vec2> {
-        let e = self.entries.get(name)?;
-        let (tex, [tw, th]) = self.sheets.get(&e.sprite_name)?;
-        let size = Vec2::new(e.width as f32 * scale, e.height as f32 * scale);
-        let f = fill_frac.clamp(0.0, 1.0);
-        if f <= 0.001 {
-            return Some(size);
+        skip: f32,
+    ) {
+        if let Some(e) = self.entries.get(name)
+            && let Some(sheet) = self.sheets.get(&e.sprite_name)
+        {
+            let [x, y, w, h] = entry_rect(e);
+            if w > skip {
+                let pos = pos + Vec2::new(skip * scale, 0.0);
+                paint_sprite_quad(painter, sheet, [x + skip, y, w - skip, h], pos, scale, tint);
+            }
         }
-        let tint = Color32::from_rgb_additive(tint.r(), tint.g(), tint.b());
-        if tint == Color32::TRANSPARENT {
-            return Some(size);
-        }
-        let clip_px = (1.0 - f) * e.width as f32;
-        let u0 = (e.x as f32 + clip_px) / *tw;
-        let u1 = (e.x + e.width) as f32 / *tw;
-        let v0 = e.y as f32 / *th;
-        let v1 = (e.y + e.height) as f32 / *th;
-        let rect = Rect::from_min_size(
-            Pos2::new(pos.x + clip_px * scale, pos.y),
-            Vec2::new(size.x * f, size.y),
-        );
-        painter.image(
-            tex.id(),
-            rect,
-            Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1, v1)),
-            tint,
-        );
-        Some(size)
     }
 
     fn pain_frame_size(&self, frame_idx: usize, scale: f32) -> Option<Vec2> {
-        let (_, [w, h]) = self.pain_frames.get(frame_idx)?;
-        Some(Vec2::new(*w * scale, *h * scale))
+        let [w, h] = self.pain_frames.get(frame_idx)?.size;
+        Some(Vec2::new(w, h) * scale)
     }
 
     fn draw_pain_frame(
@@ -790,30 +1019,28 @@ impl HudSprites {
         pos: Pos2,
         scale: f32,
         tint: Color32,
-    ) -> Option<Vec2> {
-        let (tex, [w, h]) = self.pain_frames.get(frame_idx)?;
-        let size = Vec2::new(*w * scale, *h * scale);
-        let tint = Color32::from_rgb_additive(tint.r(), tint.g(), tint.b());
-        if tint == Color32::TRANSPARENT {
-            return Some(size);
+    ) {
+        if let Some(sheet) = self.pain_frames.get(frame_idx) {
+            let [w, h] = sheet.size;
+            // `SPR_DrawAdditive` without a rectangle: the texture coordinates span 0..1.
+            let mut mesh = egui::Mesh::with_texture(sheet.tex.id());
+            mesh.add_rect_with_uv(
+                Rect::from_min_size(pos + Vec2::splat(0.5), Vec2::new(w, h) * scale),
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::from_rgb_additive(tint.r(), tint.g(), tint.b()),
+            );
+            painter.add(egui::Shape::mesh(mesh));
         }
-        painter.image(
-            tex.id(),
-            Rect::from_min_size(pos, size),
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            tint,
-        );
-        Some(size)
     }
 
-    fn draw_ammo_icon(
-        &self,
-        painter: &egui::Painter,
-        weapon_id: u8,
-        pos: Pos2,
-        scale: f32,
-        tint: Color32,
-    ) -> Option<Vec2> {
+    /// Sheet and rectangle of the `ammo` sprite of a weapon script.
+    fn ammo_icon(&self, weapon_id: u8) -> Option<(&HudSheet, SpriteRect)> {
+        if let Some(e) = weapon_name_from_id(weapon_id)
+            .and_then(|n| self.weapon_ammo.get(n.strip_prefix("weapon_").unwrap_or(n)))
+            && let Some(sheet) = self.sheets.get(&e.sprite_name)
+        {
+            return Some((sheet, entry_rect(e)));
+        }
         let (sx, sy) = match weapon_id {
             1 => (120.0, 72.0),                             // p228
             3 | 24 | 28 => (72.0, 72.0),                    // scout / g3sg1 / ak47
@@ -830,84 +1057,63 @@ impl HudSprites {
             26 => (24.0, 72.0),                             // deagle
             _ => return None,
         };
-        let (tex, [tw, th]) = self.sheets.get("640hud7")?;
-        let size = Vec2::splat(24.0 * scale);
-        let tint = Color32::from_rgb_additive(tint.r(), tint.g(), tint.b());
-        if tint == Color32::TRANSPARENT {
-            return Some(size);
-        }
-        let u0 = sx / *tw;
-        let v0 = sy / *th;
-        let u1 = (sx + 24.0) / *tw;
-        let v1 = (sy + 24.0) / *th;
-        painter.image(
-            tex.id(),
-            Rect::from_min_size(pos, size),
-            Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1, v1)),
-            tint,
-        );
-        Some(size)
+        Some((self.sheets.get("640hud7")?, [sx, sy, 24.0, 24.0]))
     }
 
-    fn measure_number(&self, value: i32, scale: f32, min_digits: usize) -> f32 {
-        let s = format!("{:0width$}", value.max(0), width = min_digits);
-        let step = 21.0 * scale;
-        (s.len() as f32) * step
-    }
-
-    fn draw_number(
+    fn draw_ammo_icon(
         &self,
         painter: &egui::Painter,
-        value: i32,
+        weapon_id: u8,
         pos: Pos2,
         scale: f32,
         tint: Color32,
-        min_digits: usize,
-    ) -> f32 {
-        let s = format!("{:0width$}", value.max(0), width = min_digits);
-        let mut x = pos.x;
-        let digit_w = 20.0 * scale;
-        for ch in s.chars() {
-            let spr_name = format!("number_{ch}");
-            if let Some(sz) = self.draw_sprite(painter, &spr_name, Pos2::new(x, pos.y), scale, tint)
-            {
-                x += sz.x + 1.0 * scale;
-            } else {
-                painter.hinted_text(
-                    Pos2::new(x, pos.y),
-                    egui::Align2::LEFT_TOP,
-                    ch.to_string(),
-                    FontSpec::monospace(24.0 * scale),
-                    tint,
-                );
-                x += digit_w;
-            }
-        }
-        x - pos.x
+    ) -> Option<Vec2> {
+        let (sheet, rect) = self.ammo_icon(weapon_id)?;
+        paint_sprite_quad(painter, sheet, rect, pos, scale, tint);
+        Some(Vec2::new(rect[2], rect[3]) * scale)
     }
 
-    /// Draw a right-aligned sprite number ending at `right_x`.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_number_right(
+    /// Width of `number_0`, the step between digits.
+    fn digit_width(&self, scale: f32) -> f32 {
+        self.sprite_size("number_0", scale)
+            .map_or(20.0 * scale, |s| s.x)
+    }
+
+    fn draw_cells(
         &self,
         painter: &egui::Painter,
-        value: i32,
-        right_x: f32,
-        y: f32,
+        cells: &[(i32, i32)],
+        pos: Pos2,
         scale: f32,
         tint: Color32,
-        min_digits: usize,
+    ) {
+        let step = self.digit_width(scale);
+        for &(col, index) in cells {
+            let pos = pos + Vec2::new(col as f32 * step, 0.0);
+            if index < 10 {
+                let _ = self.draw_sprite(painter, &format!("number_{index}"), pos, scale, tint);
+            } else if let Some(name) = self.sprite_order.get(&640).and_then(|order| {
+                let zero = order.iter().position(|n| n == "number_0")?;
+                order.get(zero + index as usize)
+            }) {
+                let _ = self.draw_sprite(painter, name, pos, scale, tint);
+            }
+        }
+    }
+
+    /// `DrawHudNumber`; returns the x after the last digit.
+    fn draw_hud_number(
+        &self,
+        painter: &egui::Painter,
+        pos: Pos2,
+        flags: u8,
+        value: i32,
+        scale: f32,
+        tint: Color32,
     ) -> f32 {
-        let w = self.measure_number(value, scale, min_digits);
-        self.draw_number(
-            painter,
-            value,
-            Pos2::new(right_x - w, y),
-            scale,
-            tint,
-            min_digits,
-        );
-        w
+        let (cells, width) = hud_number_cells(value, flags);
+        self.draw_cells(painter, &cells, pos, scale, tint);
+        pos.x + width as f32 * self.digit_width(scale)
     }
 }
 
@@ -983,8 +1189,8 @@ pub struct HudAnimState {
     pub health_fade: f32,
     pub last_armor: Option<i16>,
     pub armor_fade: f32,
-    pub last_ammo: Option<(i8, u8)>,
-    pub last_weapon_id: Option<u8>,
+    /// Weapon, clip and FOV of the last `CurWeapon`.
+    pub last_ammo: Option<(u8, i8, u8)>,
     pub ammo_fade: f32,
     pub last_money: Option<i32>,
     pub money_delta: i32,
@@ -1007,6 +1213,8 @@ pub struct HudAnimState {
     pub pain_fades: [f32; 4],
     /// Active hazard icon slots (`giDmgFlags` index) -> expiry time (`CHudHealth::m_dmg[i].fExpireTime`).
     pub hazard_expires: BTreeMap<usize, f64>,
+    /// The active hazard slots in the order they appeared.
+    pub hazard_order: Vec<usize>,
     /// Active radio-sender flash expiry timestamp (`now + 3.3s`, 22 toggles @ 0.15s) per 1-based sender slot.
     pub radio_flashes: HashMap<u8, f64>,
 }
@@ -1042,22 +1250,14 @@ impl HudAnimState {
             }
             self.last_armor = Some(hud.armor);
         }
-        let cur_wid = hud.current_weapon.map(|c| c.weapon_id);
-        let cur_ammo = hud.current_weapon.map(|c| {
-            let res = hud
-                .weapons
-                .get(&c.weapon_id)
-                .and_then(|w| hud.ammo.get(&w.ammo1_type))
-                .copied()
-                .unwrap_or(0);
-            (c.clip, res)
-        });
-        if self.last_ammo != cur_ammo || self.last_weapon_id != cur_wid {
-            if self.last_ammo.is_some() || self.last_weapon_id.is_some() {
+        // Every active `CurWeapon` restarts the fade; the server sends one when the weapon, its
+        // clip or the FOV changed (`CBasePlayerWeapon::UpdateClientData`), not for `AmmoX`.
+        let cur_ammo = hud.current_weapon.map(|c| (c.weapon_id, c.clip, hud.fov));
+        if self.last_ammo != cur_ammo {
+            if cur_ammo.is_some() {
                 self.ammo_fade = 200.0;
             }
             self.last_ammo = cur_ammo;
-            self.last_weapon_id = cur_wid;
         }
         if self.last_money != Some(hud.money) {
             if let Some(prev) = self.last_money {
@@ -1197,13 +1397,17 @@ impl HudAnimState {
                     }
                 }
                 for haz in damage_hazard_slots(d.bits) {
-                    self.hazard_expires.insert(haz, now + 2.0);
+                    if self.hazard_expires.insert(haz, now + 2.0).is_none() {
+                        self.hazard_order.push(haz);
+                    }
                 }
             }
         }
         let pulse_a = (((now * 2.0).sin().abs()) * 256.0) as i32;
         self.hazard_expires
             .retain(|_, exp| *exp > now || pulse_a >= 40);
+        self.hazard_order
+            .retain(|slot| self.hazard_expires.contains_key(slot));
 
         self.radio_flashes.retain(|_, exp| *exp > now);
     }
@@ -1217,7 +1421,7 @@ impl HudAnimState {
 /// GoldSrc `MIN_ALPHA = 100` fade curve used by `CHudHealth` and `CHudBattery`.
 pub fn hud_fade_alpha(fade: f32) -> u8 {
     if fade > 0.0 {
-        ((fade / 100.0) * 128.0 + 100.0).round().clamp(100.0, 255.0) as u8
+        ((fade / 100.0) * 128.0 + 100.0).clamp(100.0, 255.0) as u8
     } else {
         100
     }
@@ -1254,12 +1458,14 @@ pub struct HudExtrasContext<'a> {
     pub death_times: Option<&'a [f64]>,
     pub chat_times: Option<&'a [f64]>,
     pub chat_input_open: bool,
-    pub pickup_history: &'a [PickupHistoryEntry],
+    pub pickup_history: &'a [Option<PickupHistoryEntry>],
     pub hud_draw: bool,
     pub hud_centerid: bool,
     pub hud_saytext_internal: bool,
     pub hud_saytext_time: f32,
     pub hud_deathnotice_time: f32,
+    /// The kill feed is not drawn while the scoreboard is open.
+    pub scoreboard_open: bool,
     /// `hud_fastswitch` mode (`0` bar + confirm, `1` immediate for single-weapon slots, `2` always
     /// immediate).
     pub hud_fastswitch: i32,
@@ -1293,6 +1499,7 @@ impl Default for HudExtrasContext<'_> {
             hud_saytext_internal: true,
             hud_saytext_time: 5.0,
             hud_deathnotice_time: 6.0,
+            scoreboard_open: false,
             hud_fastswitch: 0,
             cl_radartype: false,
             observer_mode: 0,
@@ -1402,6 +1609,9 @@ fn draw_cs16_hud_impl(
         egui::Id::unique("cs16_authentic_hud"),
     ));
     let state = hud.hud;
+    if let Some(sp) = sprites {
+        sp.sync_gamma(ctx);
+    }
 
     // 1. Night vision overlay and the sniper scope mask (also active in `OBS_IN_EYE == 4`).
     let first_person_view = hud.alive || extras.observer_mode == 4;
@@ -1436,8 +1646,12 @@ fn draw_cs16_hud_impl(
     // retail blend states), so neither `hud_draw 0` nor the egui layer can skip or approximate it.
 
     let scale = if screen.width() < 640.0 { 0.5 } else { 1.0 };
-    let num_h = 24.0 * scale;
-    let bottom_y = (screen.bottom() - num_h * 1.5).floor();
+    // Retail works in whole pixels: `gHUD.m_iFontHeight` and the width of `number_0`.
+    let num_h = sprites
+        .and_then(|sp| sp.font_height_for_width(screen.width()))
+        .unwrap_or(25.0 * scale);
+    let digit_w = sprites.map_or(20.0 * scale, |sp| sp.digit_width(scale));
+    let bottom_y = screen.bottom() - (num_h * 0.5).floor() - num_h;
     let flash_on = ((hud.time_sec / 0.1) as i32) % 2 == 0;
 
     if hud.alive {
@@ -1470,7 +1684,7 @@ fn draw_cs16_hud_impl(
                     2 => Pos2::new(cx - sz.x * 0.5, cy + sz.y * 2.0),
                     _ => Pos2::new(cx - sz.x * 3.0, cy - sz.y * 0.5),
                 };
-                let _ = sp.draw_pain_frame(&painter, i, pos, scale, col);
+                sp.draw_pain_frame(&painter, i, pos.floor(), scale, col);
             } else {
                 let rect = match i {
                     0 => {
@@ -1499,7 +1713,7 @@ fn draw_cs16_hud_impl(
         hud.alive,
         i32::from(state.health),
         state.hidden,
-        state.timer_visible,
+        round_timer_shown(state.bomb),
     );
 
     // 2b. `Train` speed indicator and the `BotProgress` bar (client.dll `CHudTrain`, `CCSProgressBar`).
@@ -1556,9 +1770,6 @@ fn draw_cs16_hud_impl(
         let armor = i32::from(state.armor);
         if let Some(sp) = sprites {
             let cross_w = sp.sprite_size("cross", scale).map_or(24.0 * scale, |s| s.x);
-            let digit_w = sp
-                .sprite_size("number_0", scale)
-                .map_or(20.0 * scale, |s| s.x);
             let (cross_x, digits_x) = health_layout_x(cross_w, digit_w);
             let _ = sp.draw_sprite(
                 &painter,
@@ -1567,13 +1778,13 @@ fn draw_cs16_hud_impl(
                 scale,
                 hp_color,
             );
-            sp.draw_number(
+            sp.draw_hud_number(
                 &painter,
-                health,
                 Pos2::new(screen.left() + digits_x, bottom_y),
+                DHN_DRAWZERO | DHN_3DIGITS,
+                health,
                 scale,
                 hp_color,
-                1,
             );
 
             let armor_x = (screen.width() / 5.0).floor();
@@ -1586,8 +1797,7 @@ fn draw_cs16_hud_impl(
                 .sprite_size(empty_spr, scale)
                 .map_or(24.0 * scale, |s| s.y);
             let y_pad = if screen.width() < 640.0 { 1.0 } else { 4.0 };
-            let armor_num_y = bottom_y;
-            let icon_y = bottom_y + y_pad - suit_h / 6.0;
+            let icon_y = bottom_y + y_pad - (suit_h / 6.0).floor();
             let _ = sp.draw_sprite(
                 &painter,
                 empty_spr,
@@ -1595,23 +1805,22 @@ fn draw_cs16_hud_impl(
                 scale,
                 armor_color,
             );
-            let fill = (f32::from(state.armor) / 100.0).clamp(0.0, 1.0);
-            let _ = sp.draw_sprite_clipped_bottom(
+            let empty = (100 - armor.min(100)) as f32 * 0.01;
+            sp.draw_sprite_skip_rows(
                 &painter,
                 full_spr,
                 Pos2::new(armor_x, icon_y),
                 scale,
                 armor_color,
-                fill,
+                (suit_h / scale * empty).floor(),
             );
-            sp.draw_number_right(
+            sp.draw_hud_number(
                 &painter,
+                Pos2::new(armor_x + 24.0 * scale, bottom_y),
+                DHN_DRAWZERO | DHN_3DIGITS,
                 armor,
-                armor_x + (24.0 + 60.0) * scale,
-                armor_num_y,
                 scale,
                 armor_color,
-                1,
             );
         } else {
             let (cross_x, _) = health_layout_x(24.0 * scale, 20.0 * scale);
@@ -1631,8 +1840,11 @@ fn draw_cs16_hud_impl(
     if hud.alive {
         let status_flash = extras.anim.map_or(flash_on, |a| a.status_flash_on);
         let mut icon_bot = status_icon_anchor_y(screen.center().y, scale);
-        let icon_x = 16.0 * scale;
         if let Some(sp) = sprites {
+            // Half the width of the health cross (`client.dll:0x100659e0`).
+            let icon_x = sp
+                .sprite_size("cross", scale)
+                .map_or(12.0 * scale, |s| (s.x * 0.5).floor());
             for (name, icon) in state.status_icons.iter().take(4) {
                 let Some(col) = status_color(icon, status_flash) else {
                     continue;
@@ -1651,38 +1863,31 @@ fn draw_cs16_hud_impl(
             }
             let pulse_a = (((hud.now * 2.0).sin().abs()) * 256.0).clamp(0.0, 255.0) as u8;
             let haz_col = hud_additive_color(HUD_AMBER, pulse_a);
+            // The newest hazard icon is the lowest, two icons above the bottom edge; the others move up
+            // by one icon each (`client.dll:0x1004f6a0`).
+            let mut slots: Vec<usize> = Vec::new();
             if let Some(anim) = extras.anim {
-                for &slot in anim.hazard_expires.keys() {
-                    let Some(haz) = sp.hazard_sprite_name(slot, screen.width()) else {
-                        continue;
-                    };
-                    if let Some(sz) = sp.sprite_size(haz, scale) {
-                        let y = icon_bot - sz.y;
-                        let _ = sp.draw_sprite(&painter, haz, Pos2::new(icon_x, y), scale, haz_col);
-                        icon_bot = y - 5.0 * scale;
-                    }
-                }
+                slots.clone_from(&anim.hazard_order);
             } else {
-                let mut seen_haz: HashSet<usize> = HashSet::new();
                 for (dmg, started) in &state.damage_history {
                     if hud.now - *started <= 2.5 {
                         for slot in damage_hazard_slots(dmg.bits) {
-                            if seen_haz.insert(slot)
-                                && let Some(haz) = sp.hazard_sprite_name(slot, screen.width())
-                                && let Some(sz) = sp.sprite_size(haz, scale)
-                            {
-                                let y = icon_bot - sz.y;
-                                let _ = sp.draw_sprite(
-                                    &painter,
-                                    haz,
-                                    Pos2::new(icon_x, y),
-                                    scale,
-                                    haz_col,
-                                );
-                                icon_bot = y - 5.0 * scale;
+                            if !slots.contains(&slot) {
+                                slots.push(slot);
                             }
                         }
                     }
+                }
+            }
+            let mut y = screen.bottom();
+            for (i, &slot) in slots.iter().rev().enumerate() {
+                let Some(haz) = sp.hazard_sprite_name(slot, screen.width()) else {
+                    continue;
+                };
+                if let Some(sz) = sp.sprite_size(haz, scale) {
+                    y -= if i == 0 { 2.0 * sz.x } else { sz.x };
+                    let pos = Pos2::new((sz.y / 8.0).floor(), y);
+                    let _ = sp.draw_sprite(&painter, haz, pos, scale, haz_col);
                 }
             }
         }
@@ -1690,9 +1895,12 @@ fn draw_cs16_hud_impl(
 
     // 5. Bottom-centre: the round timer (`FUN_1004dd80` with progressive red blink <= 30s).
     let center_x = screen.center().x;
+    let digits_wide = if screen.width() < 640.0 { 5.0 } else { 4.0 };
+    let timer_x = ((screen.width() - digits_wide * digit_w) * 0.5).floor();
+    let colon_w = 4.0 * scale;
     if vis.timer {
         let rem = state.round_seconds_left(hud.now);
-        let secs_total = rem.ceil().max(0.0) as i32;
+        let secs_total = round_timer_seconds(rem);
         let mins = secs_total / 60;
         let secs = secs_total % 60;
         let panic = if let Some(anim) = extras.anim {
@@ -1726,30 +1934,47 @@ fn draw_cs16_hud_impl(
             Color32::from_rgba_unmultiplied(255, 160, 0, 140)
         };
         if let Some(sp) = sprites {
-            let mut tx = center_x - 60.0 * scale;
+            let stopwatch_w = sp
+                .sprite_size("stopwatch", scale)
+                .map_or(24.0 * scale, |s| s.x);
             let _ = sp.draw_sprite(
                 &painter,
                 "stopwatch",
-                Pos2::new(tx, bottom_y),
+                Pos2::new(timer_x - stopwatch_w, bottom_y),
                 scale,
                 timer_col,
             );
-            tx += 28.0 * scale;
-            tx += sp.draw_number(&painter, mins, Pos2::new(tx, bottom_y), scale, timer_col, 1);
-            let dot_sz = (3.0 * scale).max(2.0);
-            let colon_x = tx + 3.0 * scale;
-            for dy in [7.0, 16.0] {
-                painter.rect_filled(
-                    Rect::from_min_size(
-                        Pos2::new(colon_x, bottom_y + dy * scale),
-                        Vec2::splat(dot_sz),
-                    ),
-                    0.0,
-                    timer_col,
-                );
-            }
-            tx += 10.0 * scale;
-            sp.draw_number(&painter, secs, Pos2::new(tx, bottom_y), scale, timer_col, 2);
+            let colon_x = sp.draw_hud_number(
+                &painter,
+                Pos2::new(timer_x, bottom_y),
+                DHN_DRAWZERO | DHN_2DIGITS,
+                mins,
+                scale,
+                timer_col,
+            );
+            // `DrawString(":")` is additive like the digits; its font is `CreditsFont`, centred on
+            // the 25 px digits (`client.dll:0x100538a0`).
+            let colon_h = hud_measure_font(ctx, &mut font_ctx, "CreditsFont", ":", 14.0 * scale).y;
+            let colon_y = bottom_y - ((colon_h - 25.0) / 2.0).trunc() - 1.0;
+            hud_paint_font(
+                ctx,
+                &painter,
+                &mut font_ctx,
+                "CreditsFont",
+                egui::Align2::LEFT_TOP,
+                Pos2::new(colon_x, colon_y),
+                ":",
+                14.0 * scale,
+                timer_col,
+            );
+            sp.draw_hud_number(
+                &painter,
+                Pos2::new(colon_x + colon_w, bottom_y),
+                DHN_DRAWZERO | DHN_2DIGITS | DHN_LEADING_ZERO,
+                secs,
+                scale,
+                timer_col,
+            );
         } else {
             painter.hinted_text(
                 Pos2::new(center_x, bottom_y + 12.0 * scale),
@@ -1759,35 +1984,46 @@ fn draw_cs16_hud_impl(
                 timer_text_col,
             );
         }
-        if let Some(ref sc) = state.scenario
-            && sc.alpha > 0
-            && !sc.sprite.is_empty()
+    }
+    // `CHudScenarioStatus` (`client.dll:0x10064cc0`): right of the timer's place, also while a planted
+    // bomb hides the timer.
+    if hud.alive
+        && (state.hidden & (HIDEHUD_HEALTH | HIDEHUD_ALL)) == 0
+        && let Some(ref sc) = state.scenario
+        && sc.alpha > 0
+        && !sc.sprite.is_empty()
+    {
+        let sc_alpha = extras
+            .anim
+            .map_or(sc.alpha.max(100), |a| a.scenario_alpha.clamp(0, 255) as u8);
+        let sx = timer_x + 5.5 * digit_w + colon_w;
+        if let Some(sp) = sprites
+            && let Some(sz) = sp.sprite_size(&sc.sprite, scale)
         {
-            let sc_alpha = extras
-                .anim
-                .map_or(sc.alpha.max(100), |a| a.scenario_alpha.clamp(0, 255) as u8);
-            let sx = center_x - 92.0 * scale;
-            let spr_col = hud_additive_color(HUD_AMBER, sc_alpha);
-            if let Some(sp) = sprites
-                && let Some(sz) = sp.sprite_size(&sc.sprite, scale)
-            {
-                let sy = bottom_y - (sz.y - num_h) * 0.5;
-                let _ = sp.draw_sprite(&painter, &sc.sprite, Pos2::new(sx, sy), scale, spr_col);
-            } else {
-                painter.hinted_text(
-                    Pos2::new(sx, bottom_y + 12.0 * scale),
-                    egui::Align2::CENTER_CENTER,
-                    "[C4]",
-                    FontSpec::monospace(14.0 * scale),
-                    Color32::from_rgba_unmultiplied(255, 160, 0, sc_alpha),
-                );
-            }
+            let pos = Pos2::new(sx.floor(), bottom_y - ((sz.y - num_h) * 0.5).trunc());
+            let col = hud_additive_color(HUD_AMBER, sc_alpha);
+            let _ = sp.draw_sprite(&painter, &sc.sprite, pos, scale, col);
+        } else {
+            painter.hinted_text(
+                Pos2::new(sx, bottom_y + 12.0 * scale),
+                egui::Align2::CENTER_CENTER,
+                "[C4]",
+                FontSpec::monospace(14.0 * scale),
+                Color32::from_rgba_unmultiplied(255, 160, 0, sc_alpha),
+            );
         }
     }
 
     // 6. Bottom-right: money (`FUN_10043690`) and clip / reserve / weapon ammo icon (`FUN_10043a60`).
     let right_margin = screen.right() - if screen.width() >= 640.0 { 16.0 } else { 12.0 };
-    let money_y = (screen.bottom() - num_h * 3.0).floor();
+    let money_y = screen.bottom() - num_h * 3.0;
+    let money_x = right_margin - digit_w * 5.0;
+    let draw_account = |sp: &HudSprites, sign: &str, value: i32, y: f32, col: Color32| {
+        let sign_w = sp.sprite_size(sign, scale).map_or(18.0 * scale, |s| s.x);
+        let _ = sp.draw_sprite(&painter, sign, Pos2::new(money_x - sign_w, y), scale, col);
+        let cells = account_number_cells(value);
+        sp.draw_cells(&painter, &cells, Pos2::new(money_x, y), scale, col);
+    };
     if vis.money && (hud.alive || extras.observer_mode == 0) {
         let mut mr = 255u8;
         let mut mg = 160u8;
@@ -1799,13 +2035,13 @@ fn draw_cs16_hud_impl(
             if anim.money_fade > 0.0 && anim.money_delta != 0 {
                 let frac = (anim.money_fade / 5.0).clamp(0.0, 1.0);
                 let inv = (5.0 - anim.money_fade) / 5.0;
-                ma = (frac * 128.0 + 100.0).round().clamp(100.0, 255.0) as u8;
+                ma = (frac * 128.0 + 100.0).clamp(100.0, 255.0) as u8;
                 if anim.money_delta > 0 {
-                    mr = (inv * 255.0).round().clamp(0.0, 255.0) as u8;
-                    mg = (inv * 160.0 + frac * 255.0).round().clamp(0.0, 255.0) as u8;
+                    mr = (inv * 255.0).clamp(0.0, 255.0) as u8;
+                    mg = (inv * 160.0 + frac * 255.0).clamp(0.0, 255.0) as u8;
                 } else {
                     mr = 255;
-                    mg = (inv * 160.0).round().clamp(0.0, 255.0) as u8;
+                    mg = (inv * 160.0).clamp(0.0, 255.0) as u8;
                 }
                 mb = 0;
             }
@@ -1820,24 +2056,8 @@ fn draw_cs16_hud_impl(
             }
             let main_col = money_main_color(anim.money_blink_amt, scaled_main);
             let money_col = Color32::from_rgb_additive(main_col[0], main_col[1], main_col[2]);
-            let dollar_x = right_margin - 20.0 * scale * 5.0 - 18.0 * scale;
             if let Some(sp) = sprites {
-                sp.draw_number_right(
-                    &painter,
-                    state.money,
-                    right_margin,
-                    money_y,
-                    scale,
-                    money_col,
-                    1,
-                );
-                let _ = sp.draw_sprite(
-                    &painter,
-                    "dollar",
-                    Pos2::new(dollar_x, money_y),
-                    scale,
-                    money_col,
-                );
+                draw_account(sp, "dollar", state.money, money_y, money_col);
             } else {
                 painter.hinted_text(
                     Pos2::new(right_margin, money_y),
@@ -1848,30 +2068,11 @@ fn draw_cs16_hud_impl(
                 );
             }
             if let Some((delta, d_rgb)) = delta_info {
-                let delta_y = money_y - num_h * 1.5;
+                let delta_y = money_y - num_h - (num_h * 0.5).floor();
                 let d_col = Color32::from_rgb_additive(d_rgb[0], d_rgb[1], d_rgb[2]);
                 if let Some(sp) = sprites {
                     let sign_spr = if delta < 0 { "minus" } else { "plus" };
-                    let num_w = sp.draw_number_right(
-                        &painter,
-                        delta.abs(),
-                        right_margin,
-                        delta_y,
-                        scale,
-                        d_col,
-                        1,
-                    );
-                    let sign_w = sp
-                        .sprite_size(sign_spr, scale)
-                        .map_or(14.0 * scale, |s| s.x);
-                    let sign_x = (right_margin - num_w - sign_w - 2.0 * scale).min(dollar_x);
-                    let _ = sp.draw_sprite(
-                        &painter,
-                        sign_spr,
-                        Pos2::new(sign_x, delta_y),
-                        scale,
-                        d_col,
-                    );
+                    draw_account(sp, sign_spr, delta.abs(), delta_y, d_col);
                 } else {
                     let da = ((anim.money_delta_fade / 2.5) * 255.0).clamp(0.0, 255.0) as u8;
                     let d_txt_col = Color32::from_rgba_unmultiplied(mr, mg, mb, da);
@@ -1894,24 +2095,8 @@ fn draw_cs16_hud_impl(
             }
         } else {
             let money_col = hud_additive_color(HUD_AMBER, 100);
-            let dollar_x = right_margin - 20.0 * scale * 5.0 - 18.0 * scale;
             if let Some(sp) = sprites {
-                sp.draw_number_right(
-                    &painter,
-                    state.money,
-                    right_margin,
-                    money_y,
-                    scale,
-                    money_col,
-                    1,
-                );
-                let _ = sp.draw_sprite(
-                    &painter,
-                    "dollar",
-                    Pos2::new(dollar_x, money_y),
-                    scale,
-                    money_col,
-                );
+                draw_account(sp, "dollar", state.money, money_y, money_col);
             } else {
                 painter.hinted_text(
                     Pos2::new(right_margin, money_y),
@@ -1935,101 +2120,68 @@ fn draw_cs16_hud_impl(
             .unwrap_or(0);
         let ammo_a = extras.anim.map_or(100, |a| ammo_fade_alpha(a.ammo_fade));
         let ammo_amber = hud_additive_color(HUD_AMBER, ammo_a);
-        let icon_x = right_margin - 24.0 * scale;
-        let has_icon = sprites
-            .and_then(|sp| {
-                sp.draw_ammo_icon(
-                    &painter,
-                    cur.weapon_id,
-                    Pos2::new(icon_x, bottom_y),
-                    scale,
-                    ammo_amber,
-                )
-            })
-            .is_some();
-        let num_right = if has_icon {
-            icon_x - 6.0 * scale
-        } else {
-            right_margin
-        };
-        if cur.clip >= 0 {
-            if let Some(sp) = sprites {
-                let res_w = sp.draw_number_right(
-                    &painter,
-                    i32::from(reserve),
-                    num_right,
-                    bottom_y,
-                    scale,
-                    ammo_amber,
-                    1,
-                );
-                let div_x = (num_right - res_w.max(44.0 * scale) - 10.0 * scale).round();
-                if sp
-                    .draw_sprite(
-                        &painter,
-                        "divider",
-                        Pos2::new(div_x, bottom_y - 6.0 * scale),
-                        scale,
-                        ammo_amber,
-                    )
-                    .is_none()
-                {
+        let reserve = i32::from(reserve);
+        let clip = i32::from(cur.clip);
+        // Retail draws nothing for a weapon without an ammo type (the knife, sent as 255 = -1).
+        let has_ammo_type = state
+            .weapons
+            .get(&cur.weapon_id)
+            .is_none_or(|w| (1..128).contains(&w.ammo1_type));
+        if let Some(sp) = sprites {
+            if has_ammo_type {
+                let icon = sp.ammo_icon(cur.weapon_id).map(|(_, r)| r);
+                let icon_size = icon.map_or(Vec2::ZERO, |r| Vec2::new(r[2], r[3]) * scale);
+                let layout = ammo_layout_x(screen.width(), digit_w, icon_size.x, clip >= 0);
+                let flags = DHN_DRAWZERO | DHN_3DIGITS;
+                if let Some((clip_x, bar)) = layout.clip {
+                    let pos = Pos2::new(clip_x, bottom_y);
+                    sp.draw_hud_number(&painter, pos, flags, clip, scale, ammo_amber);
                     painter.rect_filled(
                         Rect::from_min_size(
-                            Pos2::new(div_x, bottom_y),
-                            Vec2::new((2.0 * scale).max(1.0), num_h),
+                            Pos2::new(bar, bottom_y),
+                            Vec2::new((digit_w * 0.1).floor(), num_h),
                         ),
                         0.0,
                         ammo_amber,
                     );
                 }
-                sp.draw_number_right(
-                    &painter,
-                    i32::from(cur.clip),
-                    div_x - 8.0 * scale,
-                    bottom_y,
-                    scale,
-                    ammo_amber,
-                    1,
-                );
-            } else {
-                painter.hinted_text(
-                    Pos2::new(num_right, bottom_y),
-                    egui::Align2::RIGHT_TOP,
-                    format!("{} | {}", cur.clip, reserve),
-                    FontSpec::monospace(24.0 * scale),
-                    Color32::from_rgba_unmultiplied(255, 160, 0, ammo_a),
-                );
+                let pos = Pos2::new(layout.reserve_x, bottom_y);
+                let end = sp.draw_hud_number(&painter, pos, flags, reserve, scale, ammo_amber);
+                let pos = Pos2::new(end, bottom_y - (icon_size.y / 8.0).floor());
+                let _ = sp.draw_ammo_icon(&painter, cur.weapon_id, pos, scale, ammo_amber);
             }
-        } else if reserve > 0
-            && let Some(sp) = sprites
-        {
-            sp.draw_number_right(
-                &painter,
-                i32::from(reserve),
-                num_right,
-                bottom_y,
-                scale,
-                ammo_amber,
-                1,
+        } else if clip >= 0 {
+            painter.hinted_text(
+                Pos2::new(right_margin, bottom_y),
+                egui::Align2::RIGHT_TOP,
+                format!("{clip} | {reserve}"),
+                FontSpec::monospace(24.0 * scale),
+                Color32::from_rgba_unmultiplied(255, 160, 0, ammo_a),
             );
         }
     }
 
     // 6b. Pickup history cards (`CHudAmmo::DrawHistory`, FUN_10046bc0).
-    if vis.ammo && hud.alive && !extras.pickup_history.is_empty() {
-        let max_h = 45.0 * scale;
-        for (slot, entry) in extras.pickup_history.iter().take(12).enumerate() {
+    if vis.ammo && hud.alive {
+        let max_h = PICKUP_CARD_HEIGHT * scale;
+        for (slot, entry) in extras.pickup_history.iter().enumerate() {
+            let Some(entry) = entry else {
+                continue;
+            };
             let Some(alpha) = pickup_history_alpha(hud.now, entry.end_time) else {
                 continue;
             };
             let y = pickup_history_slot_y(screen.bottom(), max_h, slot, scale);
             match &entry.kind {
-                PickupKind::Weapon { weapon_id, empty } => {
-                    let base_col = if *empty {
-                        Color32::from_rgb(255, 16, 16)
-                    } else {
+                PickupKind::Weapon { weapon_id } => {
+                    let has_ammo = state
+                        .weapons
+                        .get(weapon_id)
+                        .is_none_or(|w| weapon_has_ammo(state, w));
+                    let base_col = if has_ammo {
                         HUD_AMBER
+                    } else {
+                        Color32::from_rgb(255, 16, 16)
                     };
                     let tint = hud_additive_color(base_col, alpha);
                     let wname = state
@@ -2072,58 +2224,27 @@ fn draw_cs16_hud_impl(
                     if let (Some(sp), Some(w)) = (sprites, wid) {
                         let _ = sp.draw_ammo_icon(&painter, w, Pos2::new(icon_x, y), scale, tint);
                     }
-                    // `CHudHistory::DrawAmmoHistory` draws the count with the HUD number sprites
-                    // (`number_0..9`), additive amber, right-aligned left of the ammo icon.
-                    if let Some(sp) = sprites
-                        && sp.sprite_size("number_0", scale).is_some()
-                    {
-                        let _ = sp.draw_number_right(
-                            &painter,
-                            i32::from(*amount),
-                            icon_x - 4.0 * scale,
-                            y,
-                            scale,
-                            tint,
-                            1,
-                        );
-                    } else {
-                        let txt_col = Color32::from_rgba_unmultiplied(255, 160, 0, alpha);
-                        hud_paint_text(
-                            ctx,
-                            &painter,
-                            &mut font_ctx,
-                            egui::Align2::RIGHT_TOP,
-                            Pos2::new(icon_x - 4.0 * scale, y),
-                            &amount.to_string(),
-                            12.0 * scale,
-                            txt_col,
-                        );
-                    }
+                    // The count is a string that ends at the icon (`DrawHudStringReverse`,
+                    // `client.dll:0x10053d70`, `hw.dll:0x10230ab0`), additive like the icon.
+                    hud_paint_font(
+                        ctx,
+                        &painter,
+                        &mut font_ctx,
+                        "CreditsFont",
+                        egui::Align2::RIGHT_TOP,
+                        Pos2::new(icon_x, y),
+                        &amount.to_string(),
+                        12.0 * scale,
+                        tint,
+                    );
                 }
                 PickupKind::Item { classname } => {
                     let tint = hud_additive_color(HUD_AMBER, alpha);
-                    let sprite_name = match classname.as_str() {
-                        "item_kevlar" => "suit_full",
-                        "item_assaultsuit" => "suithelmet_full",
-                        "item_thighpack" => "defuser",
-                        other => other,
-                    };
                     if let Some(sp) = sprites
-                        && let Some(sz) = sp.sprite_size(sprite_name, scale)
+                        && let Some(sz) = sp.sprite_size(classname, scale)
                     {
                         let x = screen.right() - sz.x - 10.0 * scale;
-                        let _ = sp.draw_sprite(&painter, sprite_name, Pos2::new(x, y), scale, tint);
-                    } else {
-                        hud_paint_text(
-                            ctx,
-                            &painter,
-                            &mut font_ctx,
-                            egui::Align2::RIGHT_TOP,
-                            Pos2::new(screen.right() - 10.0 * scale, y),
-                            classname,
-                            14.0 * scale,
-                            Color32::from_rgba_unmultiplied(255, 160, 0, alpha),
-                        );
+                        let _ = sp.draw_sprite(&painter, classname, Pos2::new(x, y), scale, tint);
                     }
                 }
             }
@@ -2145,13 +2266,6 @@ fn draw_cs16_hud_impl(
         let start_x = screen.left() + if screen.width() >= 640.0 { 138.0 } else { 70.0 };
         let top_y = screen.top() + 10.0;
         let sel_slot = b.active_slot.unwrap_or(0);
-        let slot_has_ammo = |w: &cs_clientcore::hud::WeaponInfo| -> bool {
-            w.ammo1_max == 255
-                || w.ammo1_type == 255
-                || state.clips.get(&w.weapon_id).copied().unwrap_or(0) > 0
-                || state.ammo.get(&w.ammo1_type).copied().unwrap_or(0) > 0
-                || (w.flags & 1) != 0
-        };
         let mut slot_x = start_x;
         for slot in 1..=5u8 {
             let mut slot_weapons: Vec<_> = state
@@ -2187,7 +2301,7 @@ fn draw_cs16_hud_impl(
             let mut wy = top_y + bh + 5.0 * scale;
             if slot == sel_slot && !slot_weapons.is_empty() {
                 for w in &slot_weapons {
-                    let has_ammo = slot_has_ammo(w);
+                    let has_ammo = weapon_has_ammo(state, w);
                     let base_rgb = if has_ammo {
                         HUD_AMBER
                     } else {
@@ -2283,7 +2397,7 @@ fn draw_cs16_hud_impl(
                 }
             } else {
                 for w in &slot_weapons {
-                    let has_ammo = slot_has_ammo(w);
+                    let has_ammo = weapon_has_ammo(state, w);
                     let col = if has_ammo {
                         hud_additive_color(HUD_AMBER, 128)
                     } else {
@@ -2320,7 +2434,7 @@ fn draw_cs16_hud_impl(
             let full_h = sp
                 .sprite_size("flash_full", scale)
                 .map_or(empty_sz.y, |s| s.y);
-            let fy = screen.top() + (empty_sz.y - full_h * 0.0) * 0.5;
+            let fy = screen.top() + (full_h * 0.5).floor();
             let fx = screen.right() - empty_sz.x * 1.5;
             let _ = sp.draw_sprite(&painter, "flash_empty", Pos2::new(fx, fy), scale, flash_col);
             if state.flashlight_on {
@@ -2332,13 +2446,13 @@ fn draw_cs16_hud_impl(
                     flash_col,
                 );
             }
-            let _ = sp.draw_sprite_clipped_left(
+            sp.draw_sprite_skip_columns(
                 &painter,
                 "flash_full",
                 Pos2::new(fx, fy),
                 scale,
                 flash_col,
-                frac,
+                ((1.0 - frac) * empty_sz.x / scale).floor(),
             );
         } else {
             let fx = screen.right() - 48.0 * scale;
@@ -2356,133 +2470,17 @@ fn draw_cs16_hud_impl(
         }
     }
 
-    let mut kf_y = if show_flashlight {
-        48.0 * scale
-    } else {
-        16.0 * scale
-    };
-    let name_of = |slot: u8| -> String {
-        if slot == 0 {
-            return "world".to_string();
-        }
-        hud.names
-            .get(&(slot - 1))
-            .cloned()
-            .unwrap_or_else(|| format!("player {slot}"))
-    };
-    let team_of = |slot: u8| -> Color32 { killfeed_team_color(state, slot) };
-    let kf_fallback_sz = (12.5 * scale).clamp(12.0, 17.0);
-    let shown_feed = filter_active_death_notices(
-        hud.feed,
-        extras.death_times,
-        hud.now,
-        extras.hud_deathnotice_time,
-    );
-    for entry in shown_feed {
-        let mut cursor_x = screen.right() - 16.0 * scale;
-        let victim = name_of(entry.victim);
-        let killer = name_of(entry.killer);
-        let v_col = team_of(entry.victim);
-        let k_col = team_of(entry.killer);
-        let is_tk = entry.killer != 0
-            && entry.killer != entry.victim
-            && matches!(
-                (state.players.get(&entry.killer), state.players.get(&entry.victim)),
-                (Some(kp), Some(vp)) if !kp.team.is_empty() && kp.team == vp.team
-            );
-        let spr_rgb = if is_tk {
-            Color32::from_rgb(10, 240, 10)
-        } else {
-            Color32::from_rgb(255, 80, 0)
-        };
-        let spr_tint = Color32::from_rgb_additive(spr_rgb.r(), spr_rgb.g(), spr_rgb.b());
-
-        let v_sz = hud_measure_text(ctx, &painter, &mut font_ctx, &victim, kf_fallback_sz);
-        cursor_x -= v_sz.x;
-        hud_paint_text(
+    if !extras.scoreboard_open {
+        paint_death_notices(
             ctx,
             &painter,
             &mut font_ctx,
-            egui::Align2::LEFT_TOP,
-            Pos2::new(cursor_x, kf_y),
-            &victim,
-            kf_fallback_sz,
-            v_col,
+            sprites,
+            hud,
+            extras,
+            screen,
+            scale,
         );
-        cursor_x -= 8.0 * scale;
-
-        let mut drew_icon = false;
-        if let Some(sp) = sprites {
-            if entry.headshot
-                && let Some(hs_sz) = sp.sprite_size("d_headshot", scale)
-            {
-                cursor_x -= hs_sz.x;
-                let _ = sp.draw_sprite(
-                    &painter,
-                    "d_headshot",
-                    Pos2::new(cursor_x, kf_y),
-                    scale,
-                    spr_tint,
-                );
-                cursor_x -= 4.0 * scale;
-            }
-            let d_spr = killfeed_sprite_name(&entry.weapon);
-            if let Some(w_sz) = sp.sprite_size(&d_spr, scale) {
-                cursor_x -= w_sz.x;
-                let _ =
-                    sp.draw_sprite(&painter, &d_spr, Pos2::new(cursor_x, kf_y), scale, spr_tint);
-                drew_icon = true;
-            } else if let Some(w_sz) = sp.sprite_size("d_skull", scale) {
-                cursor_x -= w_sz.x;
-                let _ = sp.draw_sprite(
-                    &painter,
-                    "d_skull",
-                    Pos2::new(cursor_x, kf_y),
-                    scale,
-                    spr_tint,
-                );
-                drew_icon = true;
-            }
-        }
-        if !drew_icon {
-            let fallback = if entry.headshot {
-                format!("[{}] [HS]", entry.weapon)
-            } else {
-                format!("[{}]", entry.weapon)
-            };
-            let m_sz = hud_measure_text(ctx, &painter, &mut font_ctx, &fallback, kf_fallback_sz);
-            cursor_x -= m_sz.x;
-            hud_paint_text(
-                ctx,
-                &painter,
-                &mut font_ctx,
-                egui::Align2::LEFT_TOP,
-                Pos2::new(cursor_x, kf_y),
-                &fallback,
-                kf_fallback_sz,
-                spr_rgb,
-            );
-        }
-        cursor_x -= 8.0 * scale;
-
-        if entry.killer != 0 && entry.killer != entry.victim {
-            let k_sz = hud_measure_text(ctx, &painter, &mut font_ctx, &killer, kf_fallback_sz);
-            cursor_x -= k_sz.x;
-            hud_paint_text(
-                ctx,
-                &painter,
-                &mut font_ctx,
-                egui::Align2::LEFT_TOP,
-                Pos2::new(cursor_x, kf_y),
-                &killer,
-                kf_fallback_sz,
-                k_col,
-            );
-        }
-        let kf_stride = hud_measure_text(ctx, &painter, &mut font_ctx, "Ay", kf_fallback_sz)
-            .y
-            .max(16.0);
-        kf_y += (20.0 * scale).max(kf_stride + 4.0);
     }
 
     // 10. The plant / defuse progress bar (`CHudProgressBar::Draw`, `FUN_1004dc20`).
@@ -2604,108 +2602,44 @@ fn draw_cs16_hud_impl(
         } else {
             raw_center.to_string()
         };
-        let (b_pos, center_col) = center_print_layout(screen);
-        paint_hud_message(
-            ctx,
-            &painter,
-            &mut font_ctx,
-            &resolved_center,
-            usize::MAX,
-            b_pos.x,
-            false,
-            b_pos.y,
-            18.0 * scale,
-            16.0 * scale,
-            center_col,
-            None,
-        );
+        paint_center_text(ctx, &painter, &mut font_ctx, screen, &resolved_center);
     }
 
-    // 11b. Tutor/hint banners (`HudText` / `HudTextArgs` resolved via `titles.txt` + localization).
-    let mut hint_y = screen.top() + screen.height() * 0.70;
-    for entry in state.hud_texts.iter().rev() {
-        let age = hud.now - entry.received_at;
-        let msg = format_hud_text_entry(&entry.text, &entry.args, extras.titles, extras.loc);
-        if msg.is_empty() {
-            continue;
-        }
-        let clean_key = entry.text.trim().trim_start_matches('#');
-        let is_hint = clean_key.starts_with("Hint_");
-        let title_entry = extras.titles.and_then(|t| t.get(&entry.text));
-        let line_h = 16.0 * scale;
-        if !is_hint && let Some(te) = title_entry {
-            // `titles.txt` entry: its own effect / colours / fade / hold / fxtime timings.
-            let elapsed = age.max(0.0) as f32;
-            let Some((shown_text, alpha_f, _typing)) = evaluate_dhud_text_fx(
-                &msg,
-                te.effect,
-                te.fadein,
-                te.holdtime,
-                te.fadeout,
-                te.fxtime,
-                elapsed,
-            ) else {
-                continue;
-            };
-            if alpha_f <= 0.01 {
-                continue;
-            }
-            let c1 = if te.color[0] == 0 && te.color[1] == 0 && te.color[2] == 0 {
-                [255, 196, 64]
-            } else {
-                [te.color[0], te.color[1], te.color[2]]
-            };
-            let a = (alpha_f.clamp(0.0, 1.0) * 255.0) as u8;
-            let col = Color32::from_rgba_unmultiplied(c1[0], c1[1], c1[2], a);
-            let col2 = Color32::from_rgba_unmultiplied(te.color2[0], te.color2[1], te.color2[2], a);
-            let lines = msg.split('\n').count();
-            let (anchor_x, left) = message_anchor_x(screen, te.position[0]);
-            let y0 = message_first_line_y(screen, te.position[1], lines, line_h);
-            paint_hud_message(
-                ctx,
-                &painter,
-                &mut font_ctx,
-                &msg,
-                shown_text.chars().count(),
-                anchor_x,
-                left,
-                y0,
-                line_h,
-                14.0 * scale,
-                col,
-                (te.effect == 2).then_some(MessageTrail {
-                    color2: col2,
-                    fadein: te.fadein,
-                    fxtime: te.fxtime,
-                    elapsed,
-                }),
+    // 11b. `HudText` (`Legacy_CreditsFont`) and `HudTextArgs` / `HudTextPro` (`CreditsFont`). A name
+    // without a `titles.txt` entry shows nothing.
+    for entry in &state.hud_texts {
+        let title = extras.titles.and_then(|t| t.get(&entry.text));
+        let (message, text) = if entry.source == HudTextSource::ClientHint {
+            let text = crate::hudtext::format_message_with_titles(
+                &entry.text,
+                &entry.args,
+                extras.loc,
+                None,
             );
-            continue;
-        }
-        // Hints and untitled plain strings keep the banner stack.
-        if !(0.0..=4.2).contains(&age) {
-            continue;
-        }
-        let col = if is_hint {
-            Color32::from_rgb(40, 200, 40)
+            (HudMessage::hint(&entry.text, 6.0), text)
+        } else if let Some(title) = title {
+            (
+                HudMessage::from_title(&entry.text, title, entry.style != 0),
+                format_hud_text_entry(&entry.text, &entry.args, extras.titles, extras.loc),
+            )
         } else {
-            Color32::from_rgb(255, 212, 96)
+            continue;
         };
-        let pos = Pos2::new(center_x, hint_y);
-        hint_y += 18.0 * scale;
+        let font = if entry.source == HudTextSource::HudText {
+            "Legacy_CreditsFont"
+        } else {
+            "CreditsFont"
+        };
+        let elapsed = (hud.now - entry.received_at) as f32;
         paint_hud_message(
             ctx,
             &painter,
             &mut font_ctx,
-            &msg,
-            usize::MAX,
-            pos.x,
-            false,
-            pos.y,
-            line_h,
-            14.0 * scale,
-            col,
-            None,
+            font,
+            screen,
+            &message,
+            &text,
+            elapsed,
         );
     }
 
@@ -2749,7 +2683,7 @@ fn draw_cs16_hud_impl(
         let mut cy = if !hud.alive || extras.observer_mode != 0 {
             screen.bottom() - 60.0 * scale
         } else {
-            screen.bottom() - (num_h * 2.75)
+            screen.bottom() - 66.0 * scale
         };
         let fallback_lines: Vec<HudChatEntry>;
         let chat_iter: &[HudChatEntry] = if let Some(entries) = extras.chat_entries {
@@ -2800,68 +2734,40 @@ fn draw_cs16_hud_impl(
         }
     }
 
-    // 12b. TE_TEXTMESSAGE on-screen channel messages (`fx.hud.te_text_messages`) with FX 0/1/2.
+    // 12b. `TE_TEXTMESSAGE` goes to `HudText`; the director's messages (channel 0) use the other font.
     for msg in &state.te_text_messages {
-        let fade_in = (f64::from(msg.fadein) / 256.0) as f32;
-        let hold = (f64::from(msg.holdtime) / 256.0) as f32;
-        let fade_out = (f64::from(msg.fadeout) / 256.0) as f32;
-        let fx_time = (f64::from(msg.fxtime.unwrap_or(0)) / 256.0) as f32;
-        let elapsed = (hud.now - msg.received_at).max(0.0) as f32;
-        let msg_text = if msg.text.contains('#') {
+        let seconds = |v: u16| f32::from(v) / 256.0;
+        let rgb = |c: [u8; 4]| [c[0], c[1], c[2]];
+        let message = HudMessage {
+            raw: msg.text.clone(),
+            position: [f32::from(msg.x) / 8192.0, f32::from(msg.y) / 8192.0],
+            effect: msg.effect,
+            color1: rgb(msg.color1),
+            color2: rgb(msg.color2),
+            fadein: seconds(msg.fadein),
+            fadeout: seconds(msg.fadeout),
+            holdtime: seconds(msg.holdtime),
+            fxtime: seconds(msg.fxtime.unwrap_or(0)),
+        };
+        let text = if msg.text.contains('#') {
             crate::hudtext::format_message_with_titles(&msg.text, &[], extras.loc, extras.titles)
         } else {
             msg.text.clone()
         };
-        let Some((shown_text, alpha_f, typing)) = evaluate_dhud_text_fx(
-            &msg_text, msg.effect, fade_in, hold, fade_out, fx_time, elapsed,
-        ) else {
-            continue;
-        };
-        if alpha_f <= 0.01 {
-            continue;
-        }
-        let x_frac = if msg.x < 0 {
-            -1.0
+        let font = if msg.channel == 0 {
+            "CreditsFont"
         } else {
-            f32::from(msg.x) / 8192.0
+            "Legacy_CreditsFont"
         };
-        let y_frac = if msg.y < 0 {
-            -1.0
-        } else {
-            f32::from(msg.y) / 8192.0
-        };
-        let font_px = if msg.channel == 0 {
-            20.0 * scale
-        } else {
-            16.0 * scale
-        };
-        let line_h = font_px * 1.25;
-        let (anchor_x, left) = message_anchor_x(screen, x_frac);
-        let y0 = message_first_line_y(screen, y_frac, msg_text.split('\n').count(), line_h);
-        let base_c = msg.color1;
-        let a = (alpha_f.clamp(0.0, 1.0) * f32::from(base_c[3].max(180))) as u8;
-        let col = Color32::from_rgba_unmultiplied(base_c[0], base_c[1], base_c[2], a);
-        let c2 = msg.color2;
-        let col2 = Color32::from_rgba_unmultiplied(c2[0], c2[1], c2[2], a);
-        let _ = typing;
         paint_hud_message(
             ctx,
             &painter,
             &mut font_ctx,
-            &msg_text,
-            shown_text.chars().count(),
-            anchor_x,
-            left,
-            y0,
-            line_h,
-            font_px,
-            col,
-            (msg.effect == 2).then_some(MessageTrail {
-                color2: col2,
-                fadein: fade_in,
-                fxtime: fx_time,
-                elapsed,
-            }),
+            font,
+            screen,
+            &message,
+            &text,
+            (hud.now - msg.received_at) as f32,
         );
     }
 
@@ -2975,6 +2881,16 @@ fn hud_measure_text(
     text: &str,
     fallback_size: f32,
 ) -> Vec2 {
+    hud_measure_font(ctx, font_ctx, "EngineFont", text, fallback_size)
+}
+
+fn hud_measure_font(
+    ctx: &egui::Context,
+    font_ctx: &mut Option<HudFontCtx<'_>>,
+    font: &str,
+    text: &str,
+    fallback_size: f32,
+) -> Vec2 {
     if let Some(fc) = font_ctx.as_mut()
         && fc.vfs.is_some()
     {
@@ -2983,7 +2899,7 @@ fn hud_measure_text(
             fc.vfs,
             &fc.tracker_fonts,
             "tracker",
-            "EngineFont",
+            font,
             fc.screen_h,
             text,
         );
@@ -3032,6 +2948,31 @@ fn hud_paint_text(
     fallback_size: f32,
     color: Color32,
 ) {
+    hud_paint_font(
+        ctx,
+        painter,
+        font_ctx,
+        "EngineFont",
+        anchor,
+        pos,
+        text,
+        fallback_size,
+        color,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hud_paint_font(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    font_ctx: &mut Option<HudFontCtx<'_>>,
+    font: &str,
+    anchor: egui::Align2,
+    pos: Pos2,
+    text: &str,
+    fallback_size: f32,
+    color: Color32,
+) {
     if text.is_empty() {
         return;
     }
@@ -3043,7 +2984,7 @@ fn hud_paint_text(
             fc.vfs,
             &fc.tracker_fonts,
             "tracker",
-            "EngineFont",
+            font,
             fc.screen_h,
             text,
         );
@@ -3055,7 +2996,7 @@ fn hud_paint_text(
                 fc.vfs,
                 &fc.tracker_fonts,
                 "tracker",
-                "EngineFont",
+                font,
                 fc.screen_h,
                 rect,
                 text,
@@ -3080,139 +3021,126 @@ fn hud_paint_text(
     );
 }
 
-/// Horizontal anchor of a `titles.txt` / `TE_TEXTMESSAGE` coordinate: `x < 0` centres every
-/// line on the screen, `x >= 0` is the left edge of the (left-aligned) block.
-fn message_anchor_x(screen: Rect, x_frac: f32) -> (f32, bool) {
-    if x_frac < 0.0 {
-        (screen.center().x, false)
-    } else {
-        (
-            screen.left() + screen.width() * x_frac.clamp(0.0, 1.0),
-            true,
-        )
+/// Centre print of a `TextMsg` (client.dll 0x10058d60): lines from 35 % of the height down, each
+/// centred by itself, over a black copy one pixel lower and to the right.
+fn paint_center_text(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    font_ctx: &mut Option<HudFontCtx<'_>>,
+    screen: Rect,
+    text: &str,
+) {
+    const FONT: &str = "EngineFont";
+    let fallback = 16.0 * (screen.height() / 768.0).clamp(0.85, 1.45);
+    let (origin, color) = center_print_layout(screen);
+    let mut y = origin.y.floor();
+    for line in text.trim_end_matches(['\r', '\n']).split('\n') {
+        let size = hud_measure_font(ctx, font_ctx, FONT, line, fallback);
+        let x = (screen.width() * 0.5 - size.x * 0.5).trunc() + screen.left();
+        for (offset, color) in [(1.0, Color32::BLACK), (0.0, color)] {
+            hud_paint_font(
+                ctx,
+                painter,
+                font_ctx,
+                FONT,
+                egui::Align2::LEFT_TOP,
+                Pos2::new(x + offset, y + offset),
+                line,
+                fallback,
+                color,
+            );
+        }
+        y += size.y;
     }
 }
 
-/// Centre y of the first line of a message block: `y < 0` centres the block vertically,
-/// `y >= 0` is the top of the block.
-fn message_first_line_y(screen: Rect, y_frac: f32, lines: usize, line_h: f32) -> f32 {
-    if y_frac < 0.0 {
-        screen.center().y - lines.saturating_sub(1) as f32 * 0.5 * line_h
-    } else {
-        screen.top() + screen.height() * y_frac.clamp(0.0, 1.0) + line_h * 0.5
-    }
-}
-
-/// Left x of one message line: left-aligned blocks start at the anchor, centred ones are
-/// centred on it by the width of the *full* line (so scan-out text does not shift while typing).
-fn message_line_left(anchor_x: f32, left_aligned: bool, line_w: f32) -> f32 {
-    if left_aligned {
-        anchor_x
-    } else {
-        anchor_x - line_w * 0.5
-    }
-}
-
-fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let mix = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
-    Color32::from_rgba_unmultiplied(
-        mix(a.r(), b.r()),
-        mix(a.g(), b.g()),
-        mix(a.b(), b.b()),
-        mix(a.a(), b.a()),
-    )
-}
-
-/// Scan-out trail for [`paint_hud_message`]: per-character `color2 -> color1` blend.
-#[derive(Clone, Copy)]
-struct MessageTrail {
-    color2: Color32,
-    fadein: f32,
-    fxtime: f32,
-    elapsed: f32,
-}
-
-/// Paints a (possibly multi-line) HUD message block. `first_line_y` is the centre y of line 0,
-/// `shown` the number of leading characters (counting `\n`) that are visible, `trail` the scan-out
-/// colour blend for freshly written characters.
+/// Draws a titled message at `elapsed` seconds (client.dll 0x10037090). The text is added to the
+/// picture.
 #[allow(clippy::too_many_arguments)]
 fn paint_hud_message(
     ctx: &egui::Context,
     painter: &egui::Painter,
     font_ctx: &mut Option<HudFontCtx<'_>>,
+    font: &str,
+    screen: Rect,
+    message: &HudMessage,
     text: &str,
-    shown: usize,
-    anchor_x: f32,
-    left_aligned: bool,
-    first_line_y: f32,
-    line_h: f32,
-    font_px: f32,
-    color: Color32,
-    trail: Option<MessageTrail>,
+    elapsed: f32,
 ) {
-    let mut char_base = 0usize;
-    for (row, line) in text.split('\n').enumerate() {
-        let line_chars = line.chars().count();
-        let first_idx = char_base;
-        let visible = shown.saturating_sub(first_idx).min(line_chars);
-        let y = first_line_y + row as f32 * line_h;
-        char_base += line_chars + 1;
-        if visible == 0 || line.is_empty() {
-            continue;
+    if text.is_empty() || message.expired(elapsed) {
+        return;
+    }
+    let fallback = 14.0 * (screen.height() / 768.0).clamp(0.85, 1.45);
+    let mut width = |text: &str| {
+        if text.is_empty() {
+            0.0
+        } else {
+            hud_measure_font(ctx, font_ctx, font, text, fallback).x
         }
-        let line_w = hud_measure_text(ctx, painter, font_ctx, line, font_px).x;
-        let left = message_line_left(anchor_x, left_aligned, line_w);
-        let slice_end = line
-            .char_indices()
-            .nth(visible)
-            .map_or(line.len(), |(i, _)| i);
-        match trail {
-            None => hud_paint_text(
-                ctx,
-                painter,
-                font_ctx,
-                egui::Align2::LEFT_CENTER,
-                Pos2::new(left, y),
-                &line[..slice_end],
-                font_px,
-                color,
-            ),
-            Some(tr) => {
-                for (ci, (byte, ch)) in line.char_indices().take(visible).enumerate() {
-                    let blend =
-                        typewriter_char_blend(first_idx + ci, tr.fadein, tr.fxtime, tr.elapsed);
-                    let x =
-                        left + hud_measure_text(ctx, painter, font_ctx, &line[..byte], font_px).x;
-                    let mut buf = [0u8; 4];
-                    hud_paint_text(
+    };
+    let widths: Vec<f32> = text.split('\n').map(&mut width).collect();
+    let block = widths.iter().copied().fold(0.0, f32::max);
+    let line_h = hud_measure_font(ctx, font_ctx, font, "Ay", fallback).y;
+    let height = line_h * widths.len() as f32;
+    let count = text.chars().count();
+    let additive = |[r, g, b]: [u8; 3]| Color32::from_rgb_additive(r, g, b);
+    let mut y = message_start(message.position[1], screen.height(), height, height) + screen.top();
+    let mut index = 0;
+    for (line, line_w) in text.split('\n').zip(widths) {
+        let start = message_start(message.position[0], screen.width(), line_w, block);
+        let mut x = start + screen.left();
+        let mut rest = line;
+        while !rest.is_empty() {
+            // Characters of one colour are drawn together.
+            let color = message.char_color(index, count, elapsed);
+            let mut run = rest.len();
+            for (at, _) in rest.char_indices() {
+                if message.char_color(index, count, elapsed) != color {
+                    run = at;
+                    break;
+                }
+                index += 1;
+            }
+            let (part, tail) = rest.split_at(run);
+            for (visible, color) in [
+                (message.flickers(elapsed), message.color2),
+                (color != [0; 3], color),
+            ] {
+                if visible {
+                    hud_paint_font(
                         ctx,
                         painter,
                         font_ctx,
-                        egui::Align2::LEFT_CENTER,
+                        font,
+                        egui::Align2::LEFT_TOP,
                         Pos2::new(x, y),
-                        ch.encode_utf8(&mut buf),
-                        font_px,
-                        lerp_color(color, tr.color2, blend),
+                        part,
+                        fallback,
+                        additive(color),
                     );
                 }
             }
+            x += hud_measure_font(ctx, font_ctx, font, part, fallback).x;
+            rest = tail;
         }
+        y += line_h;
     }
 }
 
-/// Team color for a 1-based killfeed player entity index in `HudState::players`.
+/// Name colour of a player (1-based) in the kill feed (client.dll 0x10048270).
 fn killfeed_team_color(state: &HudState, slot: u8) -> Color32 {
-    state
-        .players
-        .get(&slot)
-        .map_or(HUD_AMBER, |p| team_color(&p.team))
+    match state.players.get(&slot).map_or("", |p| p.team.as_str()) {
+        "CT" => TEAM_CT_COLOR,
+        "TERRORIST" => Color32::from_rgb(255, 63, 63),
+        "SPECTATOR" => Color32::from_rgb(255, 178, 0),
+        _ => Color32::from_rgb(204, 204, 204),
+    }
 }
 
-/// Colour of the account number: odd `BlinkAcct` phases flash `RGB_REDISH`.
+/// Colour of the account number: odd `BlinkAcct` phases flash full amber.
 fn money_main_color(blink_amt: i32, normal: [u8; 3]) -> [u8; 3] {
     if blink_amt > 0 && (blink_amt & 1) != 0 {
-        MONEY_BLINK_REDISH
+        MONEY_BLINK
     } else {
         normal
     }
@@ -3230,6 +3158,119 @@ fn killfeed_sprite_name(weapon: &str) -> String {
         // `hud.txt` ships `d_tracktrain`.
         "train" | "tracktrain" | "func_train" | "func_tracktrain" => "d_tracktrain".to_string(),
         other => format!("d_{other}"),
+    }
+}
+
+/// The kill feed (`CHudDeathNotice::Draw`, client.dll 0x10047d70).
+#[allow(clippy::too_many_arguments)]
+fn paint_death_notices(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    font_ctx: &mut Option<HudFontCtx<'_>>,
+    sprites: Option<&HudSprites>,
+    hud: &HudView<'_>,
+    extras: &HudExtrasContext<'_>,
+    screen: Rect,
+    scale: f32,
+) {
+    let units = |n: f32| (n * screen.height() / 480.0).trunc();
+    let (row, right, gap) = (units(16.0), units(12.0), units(5.0));
+    // The feed of a spectator starts under the top bar.
+    let top = units(if extras.observer_mode != 0 {
+        64.0
+    } else {
+        32.0
+    });
+    let fallback = (12.5 * scale).clamp(12.0, 17.0);
+    let state = hud.hud;
+    let name_of = |slot: u8| match slot.checked_sub(1) {
+        Some(index) => hud
+            .names
+            .get(&index)
+            .cloned()
+            .unwrap_or_else(|| format!("player {slot}")),
+        None => String::new(),
+    };
+    let shown = filter_active_death_notices(
+        hud.feed,
+        extras.death_times,
+        hud.now,
+        extras.hud_deathnotice_time,
+    );
+    for (i, entry) in shown.into_iter().enumerate() {
+        let y = screen.top() + top + i as f32 * row;
+        let rgb = if entry.weapon.eq_ignore_ascii_case("teammate") {
+            Color32::from_rgb(10, 240, 10)
+        } else {
+            Color32::from_rgb(255, 80, 0)
+        };
+        let victim = name_of(entry.victim);
+        let named = killfeed_sprite_name(&entry.weapon);
+        let mut icons = Vec::with_capacity(2);
+        if let Some(sp) = sprites {
+            icons.extend(
+                [named.as_str(), "d_skull"]
+                    .into_iter()
+                    .find_map(|name| Some((name, sp.sprite_size(name, scale)?.x))),
+            );
+            if entry.headshot {
+                icons.extend(
+                    sp.sprite_size("d_headshot", scale)
+                        .map(|s| ("d_headshot", s.x)),
+                );
+            }
+        }
+        // Without the sprites the weapon is written out.
+        let written = if icons.is_empty() {
+            let head = if entry.headshot { " [HS]" } else { "" };
+            format!("[{}]{head}", entry.weapon)
+        } else {
+            String::new()
+        };
+        let mut width = |text: &str| {
+            if text.is_empty() {
+                0.0
+            } else {
+                hud_measure_text(ctx, painter, font_ctx, text, fallback).x
+            }
+        };
+        let victim_x = screen.right() - right - width(&victim);
+        let icon_x = victim_x
+            - icons.iter().map(|(_, w)| w + gap).sum::<f32>()
+            - if written.is_empty() {
+                0.0
+            } else {
+                width(&written) + gap
+            };
+        let mut texts = vec![
+            (victim_x, victim, killfeed_team_color(state, entry.victim)),
+            (icon_x, written, rgb),
+        ];
+        if entry.killer != 0 && entry.killer != entry.victim {
+            let killer = name_of(entry.killer);
+            let x = icon_x - gap - width(&killer);
+            texts.push((x, killer, killfeed_team_color(state, entry.killer)));
+        }
+        if let Some(sp) = sprites {
+            let mut x = icon_x;
+            for (name, w) in icons {
+                let tint = Color32::from_rgb_additive(rgb.r(), rgb.g(), rgb.b());
+                let _ = sp.draw_sprite(painter, name, Pos2::new(x, y), scale, tint);
+                x += w + gap;
+            }
+        }
+        for (x, text, color) in texts {
+            hud_paint_text(
+                ctx,
+                painter,
+                font_ctx,
+                egui::Align2::LEFT_TOP,
+                Pos2::new(x, y),
+                &text,
+                fallback,
+                color,
+            );
+        }
     }
 }
 
@@ -3370,10 +3411,13 @@ fn draw_radar_with_extras(
             );
         }
     } else if let Some(tex) = sprites.and_then(|s| s.radar_tex.as_ref()) {
-        painter.image(
-            tex.id(),
-            rect,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        let [w, h] = tex.size;
+        paint_sprite_quad(
+            painter,
+            tex,
+            [0.0, 0.0, w, h],
+            Pos2::ZERO,
+            box_size / w.max(1.0),
             Color32::from_rgb_additive(25, 75, 25),
         );
     } else {
@@ -3496,113 +3540,86 @@ fn draw_radar_with_extras(
     }
 }
 
-/// Retail CS 1.6 `CHudSniperScope::Draw`:
-/// centered 1:1 scope circle (`H x H`) from the 4 `scope_arc` quadrant corner textures,
-/// solid black side pillars outside the centered square, and full-screen 1 px black crosshairs
-/// with zero mil-dots and zero red center dot.
-fn draw_sniper_scope(painter: &egui::Painter, screen: Rect, sprites: Option<&HudSprites>) {
-    let center = screen.center();
-    let square_size = screen.height().min(screen.width()).max(1.0);
-    let half = square_size * 0.5;
-    let left = center.x - half;
-    let right = center.x + half;
-    let top = center.y - half;
-    let bottom = center.y + half;
-    let black = Color32::BLACK;
+/// Where `CHudSniperScope::Draw` (`client.dll:0x10064f90`) puts the scope: the round part is 7/8 of
+/// the screen height, everything else is black.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScopeLayout {
+    /// The square around the round part.
+    pub round: Rect,
+    /// Half of the gap that the cross lines leave around the centre.
+    pub gap: f32,
+}
 
-    // Solid black pillars outside the centered 1:1 scope square.
-    if left > screen.left() {
-        painter.rect_filled(
-            Rect::from_min_max(screen.min, Pos2::new(left, screen.bottom())),
-            0.0,
-            black,
-        );
+pub fn scope_layout(screen: Rect) -> ScopeLayout {
+    let (w, h) = (screen.width().floor(), screen.height().floor());
+    let inset = (h / 16.0).floor();
+    let left = inset + ((w - h) / 2.0).trunc();
+    ScopeLayout {
+        round: Rect::from_min_max(
+            screen.min + Vec2::new(left, inset),
+            screen.min + Vec2::new(w - left, h - inset),
+        ),
+        // `GetProportionalScaledValue(10)`: 480 lines are the base.
+        gap: (h / 480.0 * 10.0).floor(),
     }
-    if right < screen.right() {
-        painter.rect_filled(
-            Rect::from_min_max(Pos2::new(right, screen.top()), screen.max),
-            0.0,
-            black,
-        );
-    }
-    if top > screen.top() {
-        painter.rect_filled(
-            Rect::from_min_max(screen.min, Pos2::new(screen.right(), top)),
-            0.0,
-            black,
-        );
-    }
-    if bottom < screen.bottom() {
-        painter.rect_filled(
-            Rect::from_min_max(Pos2::new(screen.left(), bottom), screen.max),
-            0.0,
-            black,
-        );
-    }
+}
+
+/// `CHudSniperScope::Draw`, then the `zoom` crosshair sprite of the weapon script
+/// (`sniper_scope.spr`), which the engine draws over it: the inner cross, the mil dots and the red
+/// centre dot.
+fn draw_sniper_scope(painter: &egui::Painter, screen: Rect, sprites: Option<&HudSprites>) {
+    let ScopeLayout { round, gap } = scope_layout(screen);
+    let black = Color32::BLACK;
+    let center = Pos2::new(
+        screen.left() + (screen.width() / 2.0).floor(),
+        screen.top() + (screen.height() / 2.0).floor(),
+    );
 
     if let Some([nw, ne, sw, se]) = sprites.and_then(|s| s.scope_arcs.as_ref()) {
-        let uv_full = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-        painter.image(
-            nw.id(),
-            Rect::from_min_max(Pos2::new(left, top), center),
-            uv_full,
-            Color32::WHITE,
-        );
-        painter.image(
-            ne.id(),
-            Rect::from_min_max(Pos2::new(center.x, top), Pos2::new(right, center.y)),
-            uv_full,
-            Color32::WHITE,
-        );
-        painter.image(
-            sw.id(),
-            Rect::from_min_max(Pos2::new(left, center.y), Pos2::new(center.x, bottom)),
-            uv_full,
-            Color32::WHITE,
-        );
-        painter.image(
-            se.id(),
-            Rect::from_min_max(center, Pos2::new(right, bottom)),
-            uv_full,
-            Color32::WHITE,
-        );
-    } else if let Some((tex, _)) = sprites.and_then(|s| s.sniper_scope_spr.as_ref()) {
-        let uv_full = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-        painter.image(
-            tex.id(),
-            Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bottom)),
-            uv_full,
-            Color32::WHITE,
-        );
+        for (tex, a, b) in [
+            (nw, round.min, center),
+            (ne, round.right_top(), center),
+            (sw, round.left_bottom(), center),
+            (se, center, round.max),
+        ] {
+            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            painter.image(tex.id(), Rect::from_two_pos(a, b), uv, Color32::WHITE);
+        }
     } else {
-        // Headless fallback when VFS scope textures are absent: clean black corner mask, no mil-dots.
-        let ring_thick = half * 0.48;
-        painter.circle_stroke(
-            center,
-            half + ring_thick * 0.5,
-            Stroke::new(ring_thick, black),
-        );
+        // No game files: a plain ring that covers the corners of the square.
+        let half = round.height() * 0.5;
+        let ring = half * 0.48;
+        painter.circle_stroke(center, half + ring * 0.5, Stroke::new(ring, black));
     }
 
-    // Full-screen 1 px black horizontal and vertical hairlines (zero mil-dots, zero red center dot).
-    let hx_y = center.y.floor();
-    let vx_x = center.x.floor();
-    painter.rect_filled(
-        Rect::from_min_max(
-            Pos2::new(screen.left(), hx_y),
-            Pos2::new(screen.right(), hx_y + 1.0),
-        ),
-        0.0,
-        black,
-    );
-    painter.rect_filled(
-        Rect::from_min_max(
-            Pos2::new(vx_x, screen.top()),
-            Pos2::new(vx_x + 1.0, screen.bottom()),
-        ),
-        0.0,
-        black,
-    );
+    let rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        let rect = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
+        if rect.is_positive() {
+            painter.rect_filled(rect, 0.0, black);
+        }
+    };
+    let (l, t, r, b) = (screen.left(), screen.top(), screen.right(), screen.bottom());
+    let Pos2 { x: cx, y: cy } = center;
+    rect(cx, t, cx + 1.0, cy - gap);
+    rect(cx, cy + gap, cx + 1.0, b);
+    rect(l, cy + 1.0, cx - gap, cy + 2.0);
+    rect(cx + gap, cy + 1.0, r, cy + 2.0);
+    rect(l, t, r, round.top() + 1.0);
+    rect(l, round.bottom() - 1.0, r, b);
+    rect(l, round.top(), round.left() + 1.0, b);
+    rect(round.right() - 1.0, round.top(), r, b);
+
+    if let Some(sheet) = sprites.and_then(|s| s.sniper_scope_spr.as_ref()) {
+        let [w, h] = sheet.size;
+        // `DrawCrosshair` centres the sprite and does not scale it.
+        let min = center - Vec2::new((w / 2.0).floor(), (h / 2.0).floor());
+        let uv = |p: Pos2| {
+            let at = |p: f32, len: f32| (0.5 + (p - 0.5) * (len - 1.0) / len) / len;
+            Pos2::new(at(p.x, w), at(p.y, h))
+        };
+        let quad = Rect::from_min_size(min, Vec2::new(w, h));
+        paint_half_covered_quad(painter, sheet.tex.id(), quad, uv, Color32::WHITE);
+    }
 }
 
 /// The colour of a `TeamInfo` team name.
@@ -3929,7 +3946,10 @@ mod tests {
             },
         );
         assert_eq!(killfeed_team_color(&state, 1), team_color("CT"));
-        assert_eq!(killfeed_team_color(&state, 0), HUD_AMBER);
+        assert_eq!(
+            killfeed_team_color(&state, 0),
+            Color32::from_rgb(204, 204, 204)
+        );
     }
 
     #[test]
@@ -4019,6 +4039,50 @@ mod tests {
     }
 
     #[test]
+    fn pickup_history_keeps_places_like_client_dll() {
+        let mut hud = HudState::default();
+        let mut history = PickupHistory::default();
+        let weapon = |weapon_id| PickupKind::Weapon { weapon_id };
+        let ammo = |amount| PickupKind::Ammo { ammo_id: 2, amount };
+        let mut step = |new: Vec<PickupKind>, now: f64| {
+            hud.pickups.extend(new);
+            history.update(&mut hud, None, 800.0, now, 5.9);
+            let kinds = history
+                .slots()
+                .iter()
+                .map(|s| s.as_ref().map(|e| e.kind.clone()));
+            let mut kinds: Vec<_> = kinds.collect();
+            while kinds.last() == Some(&None) {
+                kinds.pop();
+            }
+            kinds
+        };
+        // Message order; no card for ammo that was not taken; the same weapon twice is two cards.
+        assert_eq!(
+            step(vec![weapon(28), ammo(0), ammo(30), weapon(28)], 0.0),
+            [Some(weapon(28)), Some(ammo(30)), Some(weapon(28))]
+        );
+        // Armour has no sprite: it takes a place and shows nothing.
+        let armor = PickupKind::Item {
+            classname: "item_kevlar".into(),
+        };
+        let all = step(vec![armor, weapon(16)], 3.0);
+        assert_eq!(all[3..], [None, Some(weapon(16))]);
+        // The first cards go after 5 whole seconds, the later one stays where it is.
+        assert_eq!(
+            step(vec![], 5.0),
+            [None, None, None, None, Some(weapon(16))]
+        );
+        assert_eq!(step(vec![weapon(4)], 6.0)[5], Some(weapon(4)));
+        // Only an empty history starts at the bottom again.
+        assert!(step(vec![], 20.0).is_empty());
+        assert_eq!(step(vec![weapon(4)], 21.0), [Some(weapon(4))]);
+        // 800 lines have room for 11 cards; the 12th takes the first place.
+        let full = step((1..=11).map(ammo).collect(), 22.0);
+        assert_eq!((full.len(), &full[0]), (11, &Some(ammo(11))));
+    }
+
+    #[test]
     fn pickup_history_slot_y_and_alpha_match_client_dll() {
         assert_eq!(pickup_history_slot_y(800.0, 45.0, 0, 1.0), 638.0);
         assert_eq!(pickup_history_slot_y(800.0, 45.0, 1, 1.0), 588.0);
@@ -4044,9 +4108,115 @@ mod tests {
     }
 
     #[test]
-    fn gap_181_blink_acct_flashes_redish_not_amber() {
+    fn hud_numbers_keep_their_columns_like_draw_hud_number() {
+        // 12 in a three-digit field: the hundreds column stays empty.
+        let (cells, width) = hud_number_cells(12, DHN_DRAWZERO | DHN_3DIGITS);
+        assert_eq!((cells, width), (vec![(1, 1), (2, 2)], 3));
+        let (cells, width) = hud_number_cells(0, DHN_DRAWZERO | DHN_3DIGITS);
+        assert_eq!((cells, width), (vec![(2, 0)], 3));
+        let (cells, _) = hud_number_cells(5, DHN_2DIGITS | DHN_LEADING_ZERO);
+        assert_eq!(cells, vec![(0, 0), (1, 5)]);
+        assert_eq!(hud_number_cells(0, DHN_3DIGITS), (vec![], 0));
+        // `%5i`: $800 starts in the third column, $16000 in the first.
+        assert_eq!(account_number_cells(800), vec![(2, 8), (3, 0), (4, 0)]);
+        assert_eq!(account_number_cells(16000)[0], (0, 1));
+    }
+
+    #[test]
+    fn ammo_group_columns_match_the_1280_retail_capture() {
+        // 640hud7 digits are 20 wide, the ammo icon 24. Retail draws the clip digits from x 1129
+        // (the first of three columns is empty), the bar at 1166 and the reserve up to the icon.
+        let with_clip = ammo_layout_x(1280.0, 20.0, 24.0, true);
+        assert_eq!(with_clip.clip, Some((1096.0, 1166.0)));
+        assert_eq!(with_clip.reserve_x, 1178.0);
+        assert_eq!(ammo_layout_x(1280.0, 20.0, 24.0, false).reserve_x, 1176.0);
+    }
+
+    #[test]
+    fn round_timer_hides_only_while_the_bomb_is_planted() {
+        assert!(round_timer_shown(None), "a late joiner sees the timer");
+        assert!(round_timer_shown(Some((Vec3::ZERO, false))));
+        assert!(!round_timer_shown(Some((Vec3::ZERO, true))));
+        assert_eq!(round_timer_seconds(289.97), 289);
+        assert_eq!(round_timer_seconds(-3.0), 0);
+    }
+
+    #[test]
+    fn sprite_quads_have_half_covered_borders() {
+        // Retail puts the corners on pixel centres and draws with four samples: the first row and
+        // column, and one more after the last, get half of the colour, the corners a quarter.
+        let ctx = egui::Context::default();
+        ctx.begin_pass(egui::RawInput::default());
+        let sheet = HudSheet {
+            tex: ctx.load_texture(
+                "quad_test",
+                egui::ColorImage::example(),
+                egui::TextureOptions::LINEAR,
+            ),
+            size: [8.0, 8.0],
+            rgba: vec![255; 8 * 8 * 4],
+            kind: TextureKind::Rgba,
+        };
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        paint_sprite_quad(
+            &painter,
+            &sheet,
+            [2.0, 2.0, 4.0, 4.0],
+            Pos2::new(10.0, 20.0),
+            1.0,
+            Color32::from_rgb(200, 100, 40),
+        );
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+        let mesh = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::epaint::Shape::Mesh(m) => Some(m.clone()),
+                _ => None,
+            })
+            .expect("one mesh");
+        assert_eq!(mesh.vertices.len(), 9 * 4);
+        let reds: Vec<u8> = mesh.vertices.chunks(4).map(|c| c[0].color.r()).collect();
+        assert_eq!(reds, [50, 100, 50, 100, 200, 100, 50, 100, 50]);
+        assert!(mesh.vertices.iter().all(|v| v.color.a() == 0));
+        assert_eq!(mesh.vertices[0].pos, Pos2::new(10.0, 20.0));
+        let far = mesh.vertices.iter().fold(Pos2::ZERO, |a, v| a.max(v.pos));
+        assert_eq!(far, Pos2::new(15.0, 25.0));
+    }
+
+    #[test]
+    fn ammo_flashes_when_curweapon_would_be_sent() {
+        let mut anim = HudAnimState::default();
+        let mut hud = HudState {
+            current_weapon: Some(cs_clientcore::hud::CurrentWeapon {
+                is_active: true,
+                weapon_id: 18,
+                clip: 10,
+            }),
+            fov: 90,
+            ..Default::default()
+        };
+        anim.step(0.0, &hud, 0.0);
+        assert_eq!(anim.ammo_fade, 200.0);
+        anim.step(0.25, &hud, 0.25);
+        assert_eq!(anim.ammo_fade, 195.0);
+        hud.ammo.insert(1, 30); // `AmmoX` alone does not flash
+        anim.step(0.25, &hud, 0.5);
+        assert_eq!(anim.ammo_fade, 190.0);
+        hud.fov = 40; // zooming resends `CurWeapon`
+        anim.step(0.0, &hud, 0.5);
+        assert_eq!(anim.ammo_fade, 200.0);
+    }
+
+    #[test]
+    fn gap_181_blink_acct_flashes_full_amber() {
         let normal = [255, 160, 0];
-        assert_eq!(money_main_color(3, normal), [255, 16, 16]);
+        // `client.dll:0x100438ac` stores 0xff, 0xa0, 0 and scales them by 0xff.
+        let normal_red = [200, 10, 10];
+        assert_eq!(money_main_color(3, normal), [255, 160, 0]);
+        assert_eq!(money_main_color(3, normal_red), [255, 160, 0]);
+        assert_eq!(money_main_color(2, normal_red), normal_red);
         assert_eq!(money_main_color(2, normal), normal);
         assert_eq!(money_main_color(0, normal), normal);
     }
@@ -4060,26 +4230,17 @@ mod tests {
     }
 
     #[test]
-    fn gap_265_message_layout_left_aligns_positive_x_and_stacks_lines() {
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 800.0));
-        // x = -1 centres each line; x >= 0 is a left edge, never centred.
-        assert_eq!(message_anchor_x(screen, -1.0), (500.0, false));
-        assert_eq!(message_anchor_x(screen, 0.25), (250.0, true));
-        assert_eq!(message_line_left(500.0, false, 200.0), 400.0);
-        assert_eq!(message_line_left(250.0, true, 200.0), 250.0);
-        // y >= 0 is the block top; y = -1 centres a 3-line block on the screen.
-        assert_eq!(message_first_line_y(screen, 0.5, 3, 20.0), 410.0);
-        assert_eq!(message_first_line_y(screen, -1.0, 3, 20.0), 380.0);
-        assert_eq!(message_first_line_y(screen, -1.0, 1, 20.0), 400.0);
-    }
-
-    #[test]
     fn gap_265_message_block_splits_lines_and_honours_shown_chars() {
         // Drive the real painter headless: a 2-line `#Cant_buy`-style message must emit one
-        // text shape per line, stacked `line_h` apart, and scan-out limits the visible chars.
+        // text shape per line, stacked, and scan-out limits the visible chars.
         let ctx = egui::Context::default();
         let mut texts: Vec<(f32, String)> = Vec::new();
         let _ = crate::ui::vgui2::fallback_text::take_painted();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 800.0));
+        let message = HudMessage {
+            fxtime: 0.0,
+            ..HudMessage::hint("#Cant_buy", 1.0)
+        };
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx();
             let painter = ctx.layer_painter(egui::LayerId::background());
@@ -4088,15 +4249,11 @@ mod tests {
                 ctx,
                 &painter,
                 &mut font_ctx,
+                "CreditsFont",
+                screen,
+                &message,
                 "Line one\nLine two",
-                11,
-                100.0,
-                true,
-                50.0,
-                20.0,
-                14.0,
-                Color32::WHITE,
-                None,
+                0.105,
             );
         });
         out.textures_delta.clear();
@@ -4104,11 +4261,87 @@ mod tests {
         for run in crate::ui::vgui2::fallback_text::take_painted() {
             texts.push((run.rect.min.y, run.text));
         }
-        // First line fully visible, second line cut to 11 - 9 = 2 chars ("Li").
+        // 10 characters are out: the first line (8) and two of the second ("Li").
         assert!(texts.iter().any(|(_, t)| t == "Line one"), "{texts:?}");
         assert!(texts.iter().any(|(_, t)| t == "Li"), "{texts:?}");
+        assert!(texts.iter().all(|(_, t)| t == "Line one" || t == "Li"));
         let y_of = |needle: &str| texts.iter().find(|(_, t)| t == needle).unwrap().0;
-        assert!(y_of("Li") > y_of("Line one"));
+        assert!(y_of("Li") > y_of("Line one") && y_of("Line one") >= 560.0);
+    }
+
+    #[test]
+    fn kill_feed_rows_follow_the_screen_height() {
+        let mut state = HudState::default();
+        for (slot, team) in [(1, "CT"), (2, "TERRORIST")] {
+            let player = cs_clientcore::hud::PlayerScore {
+                team: team.into(),
+                ..Default::default()
+            };
+            state.players.insert(slot, player);
+        }
+        let notice = |killer, victim| DeathNotice {
+            killer,
+            victim,
+            headshot: false,
+            weapon: "ak47".into(),
+        };
+        let feed = [notice(1, 2), notice(2, 1), notice(2, 2)];
+        let names = [(0, "Ann".to_string()), (1, "Bob".to_string())].into();
+        let owned = Default::default();
+        let rows = |height: f32, observer_mode: i32| {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, height));
+            let ctx = egui::Context::default();
+            let _ = crate::ui::vgui2::fallback_text::take_painted();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let view = HudView {
+                    hud: &state,
+                    now: 0.0,
+                    time_sec: 0.0,
+                    names: &names,
+                    owned: &owned,
+                    feed: &feed,
+                    chat: &[],
+                    notify: &[],
+                    center: None,
+                    weapon_switch_timer: 0.0,
+                    alive: true,
+                    scoped: false,
+                    eye: Default::default(),
+                    yaw_deg: 0.0,
+                    underwater_tint: None,
+                };
+                let extras = HudExtrasContext {
+                    observer_mode,
+                    ..Default::default()
+                };
+                let painter = ui.ctx().layer_painter(egui::LayerId::background());
+                let ctx = ui.ctx();
+                paint_death_notices(ctx, &painter, &mut None, None, &view, &extras, screen, 1.0);
+            });
+            out.textures_delta.clear();
+            crate::ui::vgui2::fallback_text::take_painted()
+                .into_iter()
+                .map(|run| (run.text, run.rect.min.y, run.rect.max.x))
+                .collect::<Vec<_>>()
+        };
+        let find = |rows: &[(String, f32, f32)], y: f32| {
+            rows.iter()
+                .filter(|r| r.1 == y)
+                .map(|r| r.0.clone())
+                .collect::<Vec<_>>()
+        };
+        let at_1080 = rows(1080.0, 0);
+        assert_eq!(find(&at_1080, 72.0), ["Bob", "[ak47]", "Ann"]);
+        assert_eq!(find(&at_1080, 108.0), ["Ann", "[ak47]", "Bob"]);
+        // Nobody is named as the killer of a player who killed themself.
+        assert_eq!(find(&at_1080, 144.0), ["Bob", "[ak47]"]);
+        assert!(
+            at_1080.iter().any(|r| r.0 == "Bob" && r.2 == 1893.0),
+            "{at_1080:?}"
+        );
+        assert_eq!(find(&rows(480.0, 0), 48.0).len(), 3);
+        // A spectator's feed starts under the top bar.
+        assert_eq!(find(&rows(800.0, 4), 106.0).len(), 3);
     }
 
     #[test]
@@ -4514,7 +4747,7 @@ mod tests {
     }
 
     #[test]
-    fn sniper_scope_loads_from_vfs_and_renders_clean_crosshair_without_mildots() {
+    fn sniper_scope_loads_from_vfs_and_draws_the_zoom_sprite() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
         let mut sprites: Option<HudSprites> = None;
@@ -4554,18 +4787,22 @@ mod tests {
         draw_sniper_scope(&painter, screen, sprites.as_ref());
         let mut out = ctx.end_pass();
         out.textures_delta.clear();
-        let shapes: Vec<_> = out.shapes.iter().map(|s| &s.shape).collect();
-        assert!(!shapes.is_empty());
-        // Zero red center dot and zero mil-dot ticks: every painted rect/circle/mesh uses pure black or white-tinted scope arc texture.
-        let red = Color32::from_rgb(230, 30, 20);
-        for sh in shapes {
-            if let egui::epaint::Shape::Circle(c) = sh {
-                assert_ne!(
-                    c.fill, red,
-                    "sniper scope must not draw an invented red center dot"
-                );
-            }
-        }
+        // Four lines and four borders; with the game files four arcs and the mil-dot sprite,
+        // without them a ring.
+        assert_eq!(out.shapes.len(), if sprites.is_some() { 13 } else { 9 });
+    }
+
+    #[test]
+    fn scope_is_seven_eighths_of_the_height() {
+        // Measured in the retail captures at 1280x800: black up to y 50, circle 291..988, lines
+        // cut 16 pixels before the centre.
+        let l = scope_layout(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0)));
+        assert_eq!(l.round.min, Pos2::new(290.0, 50.0));
+        assert_eq!(l.round.max, Pos2::new(990.0, 750.0));
+        assert_eq!(l.gap, 16.0);
+        let l = scope_layout(Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0)));
+        assert_eq!(l.round.min, Pos2::new(487.0, 67.0));
+        assert_eq!(l.gap, 22.0);
     }
 
     #[test]

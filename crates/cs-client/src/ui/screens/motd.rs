@@ -6,6 +6,7 @@ use cs_assets::vgui_res::{ControlKind, TextAlignment, VguiCoordMode};
 use cs_vfs::Vfs;
 use egui::{Color32, Key, Pos2, Rect, ScrollArea, Vec2};
 
+use crate::ui::vgui2::font_atlas::VguiTextDrawOpts;
 use crate::ui::vgui2::runtime::{modal_backdrop, scheme_color_or};
 use crate::ui::vgui2::{HtmlDoc, VguiRuntime, VguiSchemeKind, paint_html_doc_vgui, parse_html_doc};
 
@@ -92,6 +93,8 @@ impl MotdVguiUi {
         let mut clicked_ok = ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
 
         egui::Area::new(egui::Id::unique("cs16_vgui_motd_panel"))
+            // Retail shows a menu at once.
+            .fade_in(false)
             .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
@@ -172,7 +175,7 @@ impl MotdVguiUi {
                     Color32::from_rgb(255, 174, 0),
                 );
                 let client_fonts = runtime.client_scheme.fonts.clone();
-                runtime.font_atlas.paint_text_with_scale(
+                runtime.font_atlas.paint_text(
                     ui.painter(),
                     ctx,
                     m.vfs,
@@ -183,9 +186,10 @@ impl MotdVguiUi {
                     title_rect,
                     &title_text,
                     title_col,
-                    TextAlignment::West,
-                    false,
-                    s,
+                    VguiTextDrawOpts {
+                        align: TextAlignment::West,
+                        ..VguiTextDrawOpts::default()
+                    },
                 );
 
                 // Original MOTD HTML box is solid black (or HTML bgcolor) with NO orange border.

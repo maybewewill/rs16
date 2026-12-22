@@ -7,7 +7,7 @@ struct MdlUniforms {
     gamma_params: vec4<f32>,        // x = gamma, y = texgamma, z = brightness, w = software_mode
     light_color: vec4<f32>,         // rgb = normalized entity lightcolor, a = alpha_test_flag
     render_color: vec4<f32>,        // rgb = entity rendercolor, a = entity blend/alpha
-    flags_params: vec4<f32>,        // x = ent_mode (0=Normal,1=TransColor,2=TransAdd,3=TransAlpha,4=Blend,5=GlowShell,6=XRay), y = tex_flags, z = shell_offset, w = light_mul
+    flags_params: vec4<f32>,        // x = ent_mode (0=Normal,1=TransColor,2=TransAdd,3=TransAlpha,4=Blend,5=GlowShell,6=XRay), y = tex_flags, z = shell_offset
     studio_light_vec: vec4<f32>,    // xyz = plightvec (normalized), w = ambientlight
     studio_light_params: vec4<f32>, // x = shadelight, yzw = glow-shell chrome origin (world)
     elight_pos: array<vec4<f32>, 3>, // xyz = entity light origin (world), w = radius^2

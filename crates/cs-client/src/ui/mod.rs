@@ -5,6 +5,7 @@ pub mod console;
 pub mod cz_hud;
 pub mod hud;
 pub mod hud_extras;
+pub mod hud_message;
 pub mod main_menu;
 pub mod mod_hud;
 pub mod options;

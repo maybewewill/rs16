@@ -168,12 +168,24 @@ pub struct DamageState {
     pub origin: Vec3,
 }
 
+/// Where a titled message came from; it decides the font and the look.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudTextSource {
+    /// The `HudText` message (`Legacy_CreditsFont`).
+    HudText,
+    /// The `HudTextArgs` and `HudTextPro` messages (`CreditsFont`).
+    HudTextArgs,
+    /// The client's own hint; its text is a token, not the name of a title.
+    ClientHint,
+}
+
 /// Localized tutor/hint entry from `HudText`, `HudTextPro`, or `HudTextArgs`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HudTextEntry {
     pub text: String,
     pub args: Vec<String>,
     pub style: u8,
+    pub source: HudTextSource,
     pub received_at: f64,
 }
 
@@ -367,6 +379,14 @@ pub fn evaluate_lightstyles(styles: &[String; 64], time: f32) -> [f32; 64] {
     out
 }
 
+/// What the pickup history on the right of the screen shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickupKind {
+    Weapon { weapon_id: u8 },
+    Ammo { ammo_id: u8, amount: u8 },
+    Item { classname: String },
+}
+
 /// Everything the HUD shows, as the server's messages left it.
 #[derive(Debug, Clone)]
 pub struct HudState {
@@ -392,10 +412,8 @@ pub struct HudState {
     pub ammo: BTreeMap<u8, u8>,
     /// `WeaponList`: the table of weapons by id.
     pub weapons: BTreeMap<u8, WeaponInfo>,
-    /// Weapons picked up recently (`WeapPickup`), for the pickup history.
-    pub weapon_pickups: VecDeque<u8>,
-    pub ammo_pickups: VecDeque<(u8, u8)>,
-    pub item_pickups: VecDeque<String>,
+    /// `WeapPickup`, `AmmoPickup` and `ItemPickup` in the order they came, for the pickup history.
+    pub pickups: VecDeque<PickupKind>,
     pub fov: u8,
     /// `HideWeapon`: the `HIDEHUD_*` bits.
     pub hidden: u8,
@@ -405,7 +423,8 @@ pub struct HudState {
     pub round_time: u16,
     /// Client time `RoundTime` arrived.
     pub round_time_at: f64,
-    /// `ShowTimer` arrived: the round timer is drawn.
+    /// The round timer is drawn: from the start (`client.dll:0x10050ae9`) until the bomb is
+    /// planted (`0x10052fa9`), and again after `ShowTimer` (`0x10053826`).
     pub timer_visible: bool,
     pub status_icons: BTreeMap<String, StatusIcon>,
     /// `StatusText`: the format of each status bar line.
@@ -514,16 +533,14 @@ impl Default for HudState {
             clips: BTreeMap::new(),
             ammo: BTreeMap::new(),
             weapons: BTreeMap::new(),
-            weapon_pickups: VecDeque::new(),
-            ammo_pickups: VecDeque::new(),
-            item_pickups: VecDeque::new(),
+            pickups: VecDeque::new(),
             fov: 0,
             hidden: 0,
             crosshair: 0,
             item_status: 0,
             round_time: 0,
             round_time_at: 0.0,
-            timer_visible: false,
+            timer_visible: true,
             status_icons: BTreeMap::new(),
             status_text: BTreeMap::new(),
             status_values: BTreeMap::new(),
@@ -640,10 +657,11 @@ fn decode_director_text_message(bytes: &[u8], now: f64) -> Option<TeTextMessage>
         return None;
     }
     let to_coord = |v: f32| -> i16 {
-        if !v.is_finite() || v < 0.0 {
-            -1
+        if v.is_finite() {
+            // The cast keeps the value inside the range; -1 centres.
+            (v * 8192.0).round() as i16
         } else {
-            (v * 8192.0).round().clamp(0.0, f32::from(i16::MAX)) as i16
+            -8192
         }
     };
     let to_u16_time = |v: f32| -> u16 {
@@ -718,7 +736,7 @@ impl HudState {
             let fade_out = f64::from(msg.fadeout) / 256.0;
             let total = if msg.effect == 2 {
                 // Retail scans out one character per `fadein` (not `fxtime`).
-                fade_in * (msg.text.chars().count() as f64) + hold + fade_out
+                fade_in * (msg.text.len() as f64) + hold + fade_out
             } else {
                 fade_in + hold + fade_out
             };
@@ -844,11 +862,22 @@ impl HudState {
                     },
                 );
             }
-            CsUserMsg::WeapPickup(weapon) => push_bounded(&mut self.weapon_pickups, *weapon),
-            CsUserMsg::AmmoPickup { ammo_id, amount } => {
-                push_bounded(&mut self.ammo_pickups, (*ammo_id, *amount));
+            CsUserMsg::WeapPickup(weapon) => {
+                push_bounded(&mut self.pickups, PickupKind::Weapon { weapon_id: *weapon })
             }
-            CsUserMsg::ItemPickup(name) => push_bounded(&mut self.item_pickups, name.clone()),
+            CsUserMsg::AmmoPickup { ammo_id, amount } => push_bounded(
+                &mut self.pickups,
+                PickupKind::Ammo {
+                    ammo_id: *ammo_id,
+                    amount: *amount,
+                },
+            ),
+            CsUserMsg::ItemPickup(name) => push_bounded(
+                &mut self.pickups,
+                PickupKind::Item {
+                    classname: name.clone(),
+                },
+            ),
             CsUserMsg::SetFov(fov) => self.fov = *fov,
             CsUserMsg::HideWeapon(bits) => self.hidden = *bits,
             CsUserMsg::Crosshair(c) => self.crosshair = *c,
@@ -984,7 +1013,12 @@ impl HudState {
                 self.hostages.remove(hostage);
                 push_bounded(&mut self.hostages_killed, *hostage);
             }
-            CsUserMsg::BombDrop { origin, planted } => self.bomb = Some((*origin, *planted)),
+            CsUserMsg::BombDrop { origin, planted } => {
+                self.bomb = Some((*origin, *planted));
+                if *planted {
+                    self.timer_visible = false;
+                }
+            }
             CsUserMsg::BombPickup => self.bomb = None,
             CsUserMsg::BarTime(duration) => {
                 self.bar = (*duration != 0).then_some(BarState {
@@ -1097,6 +1131,11 @@ impl HudState {
                     text: text.clone(),
                     args: Vec::new(),
                     style: *style,
+                    source: if matches!(msg, CsUserMsg::HudText { .. }) {
+                        HudTextSource::HudText
+                    } else {
+                        HudTextSource::HudTextArgs
+                    },
                     received_at: now,
                 });
             }
@@ -1108,6 +1147,7 @@ impl HudState {
                     text: text.clone(),
                     args: args.clone(),
                     style: *style,
+                    source: HudTextSource::HudTextArgs,
                     received_at: now,
                 });
             }
@@ -1224,6 +1264,7 @@ impl HudState {
             // the server sends again (health, money, ammo) stay until it does (assumption).
             CsUserMsg::ResetHud => {
                 self.hud_resets = self.hud_resets.saturating_add(1);
+                self.pickups.clear();
                 // `CHudNightVision::Reset` (client.dll 0x1005cf30): the overlay is switched off.
                 self.night_vision = false;
                 self.bar = None;
@@ -1979,6 +2020,24 @@ mod tests {
     }
 
     #[test]
+    fn round_timer_shows_until_the_bomb_is_planted() {
+        let mut h = HudState::default();
+        assert!(h.timer_visible, "a server restart sends no ShowTimer");
+        let mut bomb = |planted| {
+            let origin = Vec3::ZERO;
+            h.handle(
+                &um("BombDrop", CsUserMsg::BombDrop { origin, planted }),
+                0.0,
+            );
+            let shown = h.timer_visible;
+            h.handle(&um("ShowTimer", CsUserMsg::ShowTimer), 1.0);
+            (shown, h.timer_visible)
+        };
+        assert_eq!(bomb(false), (true, true));
+        assert_eq!(bomb(true), (false, true));
+    }
+
+    #[test]
     fn unknown_usermsg_is_kept() {
         let mut h = HudState::default();
         h.handle(
@@ -2642,7 +2701,7 @@ mod tests {
             .expect("decoded DRC_CMD_MESSAGE");
         assert_eq!(dhud.channel, 0);
         assert_eq!(dhud.color1, [255, 120, 40, 255]);
-        assert_eq!(dhud.x, -1);
+        assert_eq!(dhud.x, -8192);
         assert_eq!(dhud.y, 2048);
 
         // Expiry cleans up after fadein + hold + fadeout.

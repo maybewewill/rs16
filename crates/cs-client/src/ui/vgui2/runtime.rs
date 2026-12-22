@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use cs_assets::scheme::{LocalizationTable, VguiScheme, load_image_rgba};
 use cs_assets::vgui_font::{SchemeFontSet, load_marlett_font};
 use cs_assets::vgui_res::{
-    ControlKind, TextAlignment, VguiControlSpec, VguiCoordMode, VguiResDocument,
+    ControlKind, TextAlignment, VguiControlSpec, VguiCoord, VguiCoordMode, VguiResDocument,
     resolve_control_rect, resolve_control_rect_mode,
 };
 use cs_vfs::Vfs;
@@ -281,19 +281,116 @@ impl Default for VguiRuntime {
     }
 }
 
-/// Centered 4:3 (`640x480`) proportional canvas used by retail CS 1.6 `ClientScheme` UIs
-/// (`BackgroundPanel.res`, `MOTD.res`, `TeamMenu.res`, `ClassMenu_*.res`, `Buy*.res`).
-/// Measured across 800x600 (`0,0,800x600`), 1280x720 (`160,0,960x720`), 1280x800 (`107,0,1067x800`),
-/// and 1280x1024 (`0,32,1280x960`).
+/// A length of a viewport menu in pixels (client.dll 0x10024a60). Retail lays the menu out for the
+/// screen height, turns the result back into 640x480 units and scales these to the largest 4:3 area,
+/// and cuts to whole numbers each time. So equal gaps in the file differ by a few pixels.
+pub fn viewport_units(units: f32, screen: Vec2) -> f32 {
+    let (width, height) = (f64::from(screen.x), f64::from(screen.y.max(240.0)));
+    let laid_out = (f64::from(units) * height / 480.0).trunc();
+    let normalized = (laid_out * 480.0 / height).trunc();
+    ((width / 640.0).min(height / 480.0).max(0.5) * normalized).trunc() as f32
+}
+
+/// The centred 4:3 area of the retail `ClientScheme` menus (`BackgroundPanel.res`, `MOTD.res`,
+/// `TeamMenu.res`, `ClassMenu_*.res`, `Buy*.res`); at 1280x800 it is `107,0 1065x800`.
 pub fn client_ui_viewport(screen: Rect) -> Rect {
-    let sx = screen.width() / 640.0;
-    let sy = screen.height() / 480.0;
-    let s = sx.min(sy).max(0.5);
-    let w = (640.0 * s).round();
-    let h = (480.0 * s).round();
+    let w = viewport_units(640.0, screen.size());
+    let h = viewport_units(480.0, screen.size());
     let x = screen.left() + ((screen.width() - w) * 0.5).floor();
     let y = screen.top() + ((screen.height() - h) * 0.5).floor();
     Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h))
+}
+
+/// The screen a [`client_ui_viewport`] belongs to, or `None` for any other rectangle.
+fn viewport_screen(viewport: [f32; 4]) -> Option<Vec2> {
+    let [x, y, w, h] = viewport;
+    let screen = Vec2::new(2.0 * x + w, 2.0 * y + h);
+    // The offsets are halves cut to whole pixels, so the screen can be one pixel larger.
+    [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
+        .map(|(dx, dy)| screen + Vec2::new(dx, dy))
+        .into_iter()
+        .find(|&s| {
+            let r = client_ui_viewport(Rect::from_min_size(Pos2::ZERO, s));
+            [r.left(), r.top(), r.width(), r.height()] == viewport
+        })
+}
+
+/// `ButtonBorder` and `ButtonDepressedBorder` of `ClientScheme.res`. The right and the bottom line
+/// meet in the corner, and on a panel one pixel wide (a `Divider`) left and right are the same line;
+/// there the half transparent colour is drawn twice.
+pub fn paint_button_border(painter: &egui::Painter, r: Rect, colour: Color32) {
+    for (x0, y0, x1, y1) in [
+        (r.left(), r.top(), r.left() + 1.0, r.bottom() - 1.0),
+        (r.left() + 1.0, r.top(), r.right() - 1.0, r.top() + 1.0),
+        (r.right() - 1.0, r.top(), r.right(), r.bottom()),
+        (r.left(), r.bottom() - 1.0, r.right(), r.bottom()),
+    ] {
+        if x1 > x0 && y1 > y0 {
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)),
+                0.0,
+                colour,
+            );
+        }
+    }
+}
+
+/// Scale RGBA pixels with a bilinear filter, every channel by itself, clamped at the edges.
+fn scale_bilinear(src: &[u8], from: [usize; 2], to: [usize; 2]) -> Vec<u8> {
+    let axis = |i: usize, axis: usize| {
+        let at = (i as f32 + 0.5) * from[axis] as f32 / to[axis] as f32 - 0.5;
+        let last = from[axis] - 1;
+        let low = at.floor().max(0.0) as usize;
+        (
+            low.min(last),
+            (low + usize::from(at >= 0.0)).min(last),
+            at - at.floor(),
+        )
+    };
+    let mut out = Vec::with_capacity(to[0] * to[1] * 4);
+    for y in 0..to[1] {
+        let (y0, y1, ty) = axis(y, 1);
+        for x in 0..to[0] {
+            let (x0, x1, tx) = axis(x, 0);
+            for c in 0..4 {
+                let at = |x: usize, y: usize| f32::from(src[(y * from[0] + x) * 4 + c]);
+                let top = at(x0, y0) + (at(x1, y0) - at(x0, y0)) * tx;
+                let bottom = at(x0, y1) + (at(x1, y1) - at(x0, y1)) * tx;
+                out.push((top + (bottom - top) * ty).round() as u8);
+            }
+        }
+    }
+    out
+}
+
+/// The screen rectangle of a control in its parent's rectangle and authored size.
+type ResolveRect<'a> = dyn Fn(&VguiControlSpec, [f32; 4], [f32; 2]) -> [f32; 4] + 'a;
+
+/// Put the plain numbers of a control on the pixels of [`viewport_units`].
+fn snap_viewport_rect(
+    c: &VguiControlSpec,
+    parent: [f32; 4],
+    rect: [f32; 4],
+    screen: Vec2,
+) -> [f32; 4] {
+    let place = |coord: &VguiCoord, resolved: f32, from: f32| match coord {
+        VguiCoord::Abs(v) => from + viewport_units(*v, screen),
+        _ => resolved,
+    };
+    [
+        place(&c.xpos, rect[0], parent[0]),
+        place(&c.ypos, rect[1], parent[1]),
+        if c.wide_specified {
+            place(&c.wide, rect[2], 0.0)
+        } else {
+            rect[2]
+        },
+        if c.tall_specified {
+            place(&c.tall, rect[3], 0.0)
+        } else {
+            rect[3]
+        },
+    ]
 }
 
 impl VguiRuntime {
@@ -625,6 +722,44 @@ impl VguiRuntime {
         Some(tex)
     }
 
+    /// The picture at `rel_path` scaled to whole pixels, to be drawn 1:1. Retail draws straight
+    /// alpha with a bilinear filter, so colour and alpha are filtered apart from each other;
+    /// egui's premultiplied textures would make the edges brighter.
+    pub fn ensure_scaled_texture(
+        &mut self,
+        ctx: &egui::Context,
+        vfs: Option<&Vfs>,
+        rel_path: &str,
+        size: Vec2,
+    ) -> Option<TextureHandle> {
+        let (w, h) = (size.x.round() as usize, size.y.round() as usize);
+        if w == 0 || h == 0 || w > 4096 || h > 4096 {
+            return None;
+        }
+        let norm = rel_path.replace('\\', "/");
+        let key = format!("{norm}@{w}x{h}");
+        if let Some(tex) = self.textures.get(&key) {
+            return Some(tex.clone());
+        }
+        let vfs = vfs?;
+        if self.missing_textures.contains(&norm) {
+            return None;
+        }
+        let Some(img) = ["", ".tga", ".bmp", ".png"]
+            .iter()
+            .find_map(|ext| load_image_rgba(vfs, &format!("{norm}{ext}")).ok())
+        else {
+            self.missing_textures.insert(norm);
+            return None;
+        };
+        let source = [img.width as usize, img.height as usize];
+        let pixels = scale_bilinear(&img.rgba, source, [w, h]);
+        let col = egui::ColorImage::from_rgba_unmultiplied([w, h], &pixels);
+        let tex = ctx.load_texture(format!("vgui_{key}"), col, egui::TextureOptions::NEAREST);
+        self.textures.insert(key, tex.clone());
+        Some(tex)
+    }
+
     /// Compute flattened resolved layout nodes for a `.res` file inside `viewport` (`640x480` base).
     pub fn compute_layout(
         &self,
@@ -648,6 +783,13 @@ impl VguiRuntime {
             return Vec::new();
         };
         let mut out = Vec::new();
+        let screen = (mode == VguiCoordMode::Proportional640)
+            .then(|| viewport_screen(viewport))
+            .flatten();
+        let resolve = |c: &VguiControlSpec, parent: [f32; 4], orig: [f32; 2]| {
+            let rect = resolve_control_rect_mode(c, parent, mode, orig);
+            screen.map_or(rect, |s| snap_viewport_rect(c, parent, rect, s))
+        };
         let push_node = |c: &VguiControlSpec, rect: [f32; 4], out: &mut Vec<VguiLayoutNode>| {
             let label = match loc {
                 Some(l) if c.label_text.contains('#') => l.resolve_inline(&c.label_text, None),
@@ -678,13 +820,13 @@ impl VguiRuntime {
             fn walk(
                 controls: &[VguiControlSpec],
                 parent: [f32; 4],
-                mode: VguiCoordMode,
+                resolve: &ResolveRect<'_>,
                 orig_parent: [f32; 2],
                 loc: Option<&LocalizationTable>,
                 out: &mut Vec<VguiLayoutNode>,
             ) {
                 for c in controls {
-                    let rect = resolve_control_rect_mode(c, parent, mode, orig_parent);
+                    let rect = resolve(c, parent, orig_parent);
                     let label = match loc {
                         Some(l) if c.label_text.contains('#') => {
                             l.resolve_inline(&c.label_text, None)
@@ -711,27 +853,27 @@ impl VguiRuntime {
                     walk(
                         &c.children,
                         rect,
-                        mode,
+                        resolve,
                         [c.wide.raw_or(orig_parent[0]), c.tall.raw_or(orig_parent[1])],
                         loc,
                         out,
                     );
                 }
             }
-            walk(children, parent, mode, orig_parent, loc, out);
+            walk(children, parent, &resolve, orig_parent, loc, out);
         };
 
         if let Some(root_idx) = doc.root_frame_index() {
             let root = &doc.controls[root_idx];
             let orig = [root.wide.raw_or(640.0), root.tall.raw_or(480.0)];
-            let root_rect = resolve_control_rect_mode(root, viewport, mode, [640.0, 480.0]);
+            let root_rect = resolve(root, viewport, [640.0, 480.0]);
             push_node(root, root_rect, &mut out);
             walk_children(&root.children, root_rect, orig, &mut out);
             for (idx, c) in doc.controls.iter().enumerate() {
                 if idx == root_idx {
                     continue;
                 }
-                let rect = resolve_control_rect_mode(c, root_rect, mode, orig);
+                let rect = resolve(c, root_rect, orig);
                 push_node(c, rect, &mut out);
                 walk_children(
                     &c.children,
@@ -800,23 +942,21 @@ impl VguiRuntime {
             Color32::from_rgb(255, 174, 0),
         );
 
-        let corner = (10.0 * s).round() as u8;
-        // Original BackgroundPanel has ViewportBG rounded fill with NO outer orange stroke.
-        painter.rect_filled(panel_rect, CornerRadius::same(corner), bg_fill);
-
-        // `GapPanel` hairline (`y = 72*s`, 1px warm light-grey/amber hairline measured at 170,153,143).
-        let gap_y = self
+        // The line under the title is a gap in the fill (client.dll 0x10024ba0).
+        let gap = self
             .doc_control_rect("resource/UI/BackgroundPanel.res", "GapPanel", vp)
-            .map_or(client_vp.top() + 72.0 * s, |r| r[1])
-            .round();
-        let hairline_col = Color32::from_rgba_unmultiplied(210, 195, 185, 160);
-        painter.rect_filled(
-            Rect::from_min_size(
-                Pos2::new(panel_rect.left(), gap_y),
-                Vec2::new(panel_rect.width(), 1.0),
-            ),
-            0.0,
-            hairline_col,
+            .unwrap_or([0.0, client_vp.top() + 72.0 * s, 0.0, 1.0]);
+        let corner = self
+            .doc_control_rect("resource/UI/BackgroundPanel.res", "TopLeftPanel", vp)
+            .map_or((10.0 * s).round(), |r| r[2]);
+        self.paint_round_fill(
+            ctx,
+            painter,
+            vfs,
+            panel_rect,
+            corner,
+            bg_fill,
+            (gap[1], gap[3]),
         );
 
         let icon_rect = self
@@ -845,7 +985,8 @@ impl VguiRuntime {
         );
         // Load retail `gfx/vgui/CS_logo.tga` from VFS first; only fall back to the clean-room
         // brand emblem when VFS lacks Steam assets (e.g. `--demo` mode).
-        let panel_logo = self.ensure_texture(ctx, vfs, &img_path).or_else(|| {
+        let logo = self.ensure_scaled_texture(ctx, vfs, &img_path, icon_rect.size());
+        let panel_logo = logo.or_else(|| {
             if is_cs_brand_logo {
                 self.brand_panel_logo
                     .get_or_insert_with(|| {
@@ -876,7 +1017,7 @@ impl VguiRuntime {
                     |r| Rect::from_min_size(Pos2::new(r[0], r[1]), Vec2::new(r[2], r[3])),
                 );
             let screen_h = screen.height().round().max(480.0) as u32;
-            self.font_atlas.paint_text_with_scale(
+            self.font_atlas.paint_text(
                 painter,
                 ctx,
                 vfs,
@@ -887,13 +1028,71 @@ impl VguiRuntime {
                 cap_rect,
                 caption,
                 title_col,
-                TextAlignment::West,
-                false,
-                s,
+                VguiTextDrawOpts::default(),
             );
         }
 
         client_vp
+    }
+
+    /// The dark area behind the viewport menus: three strips and four corner pictures, open between
+    /// `gap.0` and `gap.0 + gap.1`.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_round_fill(
+        &mut self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        vfs: Option<&Vfs>,
+        r: Rect,
+        corner: f32,
+        fill: Color32,
+        gap: (f32, f32),
+    ) {
+        let sides = [
+            ("nw", r.left(), r.top()),
+            ("ne", r.right() - corner, r.top()),
+            ("sw", r.left(), r.bottom() - corner),
+            ("se", r.right() - corner, r.bottom() - corner),
+        ];
+        let corners: Vec<_> = sides
+            .into_iter()
+            .filter_map(|(side, x, y)| {
+                let path = format!("gfx/vgui/round_corner_{side}");
+                let tex = self.ensure_scaled_texture(ctx, vfs, &path, Vec2::splat(corner))?;
+                Some((
+                    tex,
+                    Rect::from_min_size(Pos2::new(x, y), Vec2::splat(corner)),
+                ))
+            })
+            .collect();
+        let quad = |x0: f32, y0: f32, x1: f32, y1: f32| {
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)),
+                0.0,
+                fill,
+            );
+        };
+        let inner = if corners.len() == 4 { corner } else { 0.0 };
+        quad(
+            r.left() + inner,
+            r.top(),
+            r.right() - inner,
+            r.top() + corner,
+        );
+        quad(r.left(), r.top() + corner, r.right(), gap.0);
+        quad(r.left(), gap.0 + gap.1, r.right(), r.bottom() - corner);
+        quad(
+            r.left() + inner,
+            r.bottom() - corner,
+            r.right() - inner,
+            r.bottom(),
+        );
+        if corners.len() == 4 {
+            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            for (tex, place) in corners {
+                painter.image(tex.id(), place, uv, Color32::from_white_alpha(fill.a()));
+            }
+        }
     }
 
     /// Render a `ClientScheme.res` translucent dark & amber button matching original Steam CS 1.6.
@@ -927,11 +1126,12 @@ impl VguiRuntime {
             font_name,
             align,
             screen_h,
+            BUTTON_TEXT_INSET,
         )
     }
 
-    /// Render a `ClientScheme.res` translucent dark & amber button, with optional red
-    /// unaffordable tint (`money < cost`) matching retail `CCSBuyMenu`.
+    /// Render a `ClientScheme.res` translucent dark & amber button. A buy button the player cannot
+    /// pay for is a disabled one (client.dll 0x100277a0). `inset` is the space before the text.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_client_button_styled(
         &mut self,
@@ -948,6 +1148,7 @@ impl VguiRuntime {
         font_name: &str,
         align: TextAlignment,
         screen_h: u32,
+        inset: f32,
     ) -> egui::Response {
         let id = ui.make_persistent_id(id_salt);
         let interactive = enabled && !unaffordable;
@@ -962,19 +1163,8 @@ impl VguiRuntime {
         }
 
         let scheme = &self.client_scheme;
-        let bg = if unaffordable {
-            if resp.hovered() {
-                Color32::from_rgba_unmultiplied(110, 18, 18, 128)
-            } else {
-                Color32::from_rgba_unmultiplied(64, 10, 10, 96)
-            }
-        } else if !enabled {
-            scheme_color_or(
-                scheme,
-                "ButtonBG",
-                Color32::from_rgba_unmultiplied(0, 0, 0, 64),
-            )
-        } else if resp.is_pointer_button_down_on() || resp.hovered() || selected {
+        let armed = interactive && (resp.is_pointer_button_down_on() || resp.hovered() || selected);
+        let bg = if armed {
             scheme_color_or(
                 scheme,
                 "SelectionBG",
@@ -987,85 +1177,34 @@ impl VguiRuntime {
                 Color32::from_rgba_unmultiplied(0, 0, 0, 64),
             )
         };
-        let border_col = if unaffordable {
-            Color32::from_rgba_unmultiplied(180, 42, 42, 150)
-        } else if !enabled {
-            Color32::from_rgba_unmultiplied(80, 48, 0, 110)
-        } else if resp.hovered() || selected {
-            scheme_color_or(
-                scheme,
-                "BorderBuyPreset",
-                Color32::from_rgba_unmultiplied(255, 176, 0, 220),
-            )
-        } else {
-            scheme_color_or(
-                scheme,
-                "BorderBright",
-                Color32::from_rgba_unmultiplied(188, 112, 0, 128),
-            )
-        };
-        let fg = if unaffordable {
-            Color32::from_rgb(205, 52, 52)
-        } else if !enabled {
-            scheme_color_or(scheme, "DisabledText1", Color32::from_rgb(80, 48, 0))
-        } else if resp.hovered() || selected {
-            scheme_color_or(scheme, "BrightControlText", Color32::from_rgb(255, 200, 40))
-        } else {
+        let border_col = scheme_color_or(
+            scheme,
+            "BorderBright",
+            Color32::from_rgba_unmultiplied(188, 112, 0, 128),
+        );
+        let fg = if interactive {
             scheme_color_or(scheme, "ControlText", Color32::from_rgb(255, 176, 0))
+        } else {
+            scheme_color_or(scheme, "DisabledText1", Color32::from_rgb(80, 48, 0))
         };
 
         let r = Rect::from_min_max(
             Pos2::new(rect.left().round(), rect.top().round()),
             Pos2::new(rect.right().round(), rect.bottom().round()),
         );
-        let painter = ui.painter();
+        let painter = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
         painter.rect_filled(r, 0.0, bg);
-        painter.rect_filled(
-            Rect::from_min_max(r.min, Pos2::new(r.right(), r.top() + 1.0)),
-            0.0,
-            border_col,
-        );
-        painter.rect_filled(
-            Rect::from_min_max(r.min, Pos2::new(r.left() + 1.0, r.bottom())),
-            0.0,
-            border_col,
-        );
-        painter.rect_filled(
-            Rect::from_min_max(Pos2::new(r.left(), r.bottom() - 1.0), r.max),
-            0.0,
-            border_col,
-        );
-        painter.rect_filled(
-            Rect::from_min_max(Pos2::new(r.right() - 1.0, r.top()), r.max),
-            0.0,
-            border_col,
-        );
+        paint_button_border(&painter, r, border_col);
 
-        let text_rect = client_button_text_rect(r, align);
+        let mut text_rect = client_button_text_rect(r, align, inset);
+        if !interactive {
+            // Disabled text is the lower layer of an engraved look; the upper one is transparent.
+            text_rect = text_rect.translate(Vec2::splat((screen_h / 480) as f32));
+        }
         let (clean_label, _) = crate::ui::vgui2::font_atlas::strip_vgui_hotkey(label);
         let client_fonts = self.client_scheme.fonts.clone();
-        let measured_w = self
-            .font_atlas
-            .measure_text_with_scale(
-                ctx,
-                vfs,
-                &client_fonts,
-                "client",
-                font_name,
-                screen_h,
-                &clean_label,
-                1.0,
-            )
-            .x;
-        // Preserve 1.0 scale when the caption fits (all standard CS 1.6 English buy buttons),
-        // and shrink cleanly only when long translations or narrow viewports would clip.
-        let fit_scale = if measured_w > text_rect.width() && measured_w > 1.0 {
-            (text_rect.width() / measured_w).clamp(0.75, 1.0)
-        } else {
-            1.0
-        };
-        self.font_atlas.paint_text_with_scale(
-            painter,
+        self.font_atlas.paint_text(
+            &painter,
             ctx,
             vfs,
             &client_fonts,
@@ -1075,9 +1214,10 @@ impl VguiRuntime {
             text_rect,
             &clean_label,
             fg,
-            align,
-            false,
-            fit_scale,
+            VguiTextDrawOpts {
+                align,
+                ..VguiTextDrawOpts::default()
+            },
         );
         resp
     }
@@ -1635,20 +1775,24 @@ pub fn default_rich_text() -> VguiRichTextState {
     VguiRichTextState::default()
 }
 
-/// Compute padded text rect inside a `ClientScheme.res` button so `West`-aligned labels
-/// like `"6 PRIMARY AMMO"` and `"7 SECONDARY AMMO"` keep crisp left inset without right-side clipping.
-pub fn client_button_text_rect(rect: Rect, align: TextAlignment) -> Rect {
-    let (left_pad, right_pad) = match align {
-        TextAlignment::West | TextAlignment::NorthWest | TextAlignment::SouthWest => (4.0, 2.0),
-        TextAlignment::East | TextAlignment::NorthEast | TextAlignment::SouthEast => (2.0, 4.0),
-        TextAlignment::Center | TextAlignment::North | TextAlignment::South => (3.0, 3.0),
+/// `Button::Init` (client.dll 0x10085570) insets the text by 6 units. A button the dialog's own
+/// factory made without a parent is not proportional yet at that time and gets 6 pixels.
+pub const BUTTON_TEXT_INSET: f32 = 6.0;
+
+/// The inset of a `MouseOverPanelButton`, made with its proportional parent.
+pub fn panel_button_text_inset(screen_h: u32) -> f32 {
+    (screen_h * 6 / 480) as f32
+}
+
+/// The box a button's text is aligned in: only text on the west side has the inset.
+pub fn client_button_text_rect(rect: Rect, align: TextAlignment, inset: f32) -> Rect {
+    let left = match align {
+        TextAlignment::West | TextAlignment::NorthWest | TextAlignment::SouthWest => inset,
+        _ => 0.0,
     };
     Rect::from_min_max(
-        Pos2::new((rect.left() + left_pad).min(rect.right()), rect.top()),
-        Pos2::new(
-            (rect.right() - right_pad).max(rect.left() + left_pad),
-            rect.bottom(),
-        ),
+        Pos2::new((rect.left() + left).min(rect.right()), rect.top()),
+        rect.max,
     )
 }
 
@@ -1664,16 +1808,67 @@ fn ui_texture_options(width: usize, height: usize) -> egui::TextureOptions {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// Places measured in a 1280x800 capture of the retail buy menu.
+    #[test]
+    fn viewport_units_match_the_retail_buy_menu() {
+        let screen = Vec2::new(1280.0, 800.0);
+        for (units, pixels) in [
+            (640.0, 1065.0),
+            (76.0, 125.0),
+            (148.0, 245.0),
+            (20.0, 31.0),
+            (180.0, 300.0),
+            (212.0, 351.0),
+            (40.0, 65.0),
+            (2.0, 1.0),
+        ] {
+            assert_eq!(viewport_units(units, screen), pixels, "{units}");
+        }
+        for size in [
+            (640.0, 480.0),
+            (1280.0, 720.0),
+            (1280.0, 800.0),
+            (1366.0, 768.0),
+        ] {
+            let r = client_ui_viewport(Rect::from_min_size(Pos2::ZERO, size.into()));
+            let vp = [r.left(), r.top(), r.width(), r.height()];
+            let found = viewport_screen(vp).expect("screen");
+            assert_eq!(
+                client_ui_viewport(Rect::from_min_size(Pos2::ZERO, found)),
+                r
+            );
+        }
+        assert_eq!(viewport_screen([5.0, 5.0, 300.0, 300.0]), None);
+    }
+
+    #[test]
+    fn scaled_pictures_filter_colour_and_alpha_apart() {
+        // A white solid pixel beside a black transparent one.
+        let src = [255, 255, 255, 255, 0, 0, 0, 0];
+        assert_eq!(scale_bilinear(&src, [2, 1], [2, 1]), src);
+        let wide = scale_bilinear(&src, [2, 1], [4, 1]);
+        let column: Vec<_> = wide.chunks(4).map(|p| (p[0], p[3])).collect();
+        assert_eq!(column, [(255, 255), (191, 191), (64, 64), (0, 0)]);
+    }
+
+    #[test]
+    fn button_text_inset_is_only_on_the_west_side() {
+        let r = Rect::from_min_size(Pos2::new(10.0, 5.0), Vec2::new(100.0, 20.0));
+        let left = |align| client_button_text_rect(r, align, 6.0).left();
+        assert_eq!(left(TextAlignment::West), 16.0);
+        assert_eq!(left(TextAlignment::Center), 10.0);
+        assert_eq!(panel_button_text_inset(800), 10.0);
+    }
+
     #[test]
     fn gap_165_small_ui_icons_use_nearest_and_large_art_linear() {
-        use super::ui_texture_options;
         assert_eq!(ui_texture_options(16, 16), egui::TextureOptions::NEAREST);
         assert_eq!(ui_texture_options(64, 64), egui::TextureOptions::NEAREST);
         assert_eq!(ui_texture_options(65, 32), egui::TextureOptions::LINEAR);
         assert_eq!(ui_texture_options(32, 128), egui::TextureOptions::LINEAR);
     }
-
-    use super::*;
 
     #[test]
     fn gap_162_res_runtime_controls_paint_without_egui_text() {

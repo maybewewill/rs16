@@ -31,8 +31,8 @@ use cs_client::resource_files::VfsResourceFiles;
 use cs_client::ui::chat::ChatInputUi;
 use cs_client::ui::console::{ConsoleRenderCtx, ConsoleUi};
 use cs_client::ui::hud::{
-    HudAnimState, HudChatEntry, HudExtrasContext, HudSprites, HudView, PickupHistoryEntry,
-    PickupKind, compute_hud_visibility, draw_cs16_hud_with_runtime, draw_voice_speakers_retail,
+    HudAnimState, HudChatEntry, HudExtrasContext, HudSprites, HudView, PickupHistory,
+    compute_hud_visibility, draw_cs16_hud_with_runtime, draw_voice_speakers_retail,
 };
 use cs_client::ui::hud_extras::{
     OverviewMapTex, PausedPlaque, WeaponBucketSound, WeaponBucketState, draw_overview_map,
@@ -516,7 +516,7 @@ pub struct WebClientState {
     hud_chat: Vec<(HudChatEntry, f64)>,
     hud_notify: Vec<(String, f64)>,
     hud_center: Option<(String, f64)>,
-    hud_pickups: Vec<PickupHistoryEntry>,
+    hud_pickups: PickupHistory,
     last_hud_resets: u32,
     hud_menu_since: Option<(f64, String)>,
     console_notify_lines: Vec<(String, f64)>,
@@ -646,7 +646,7 @@ impl WebClientState {
             hud_chat: Vec::new(),
             hud_notify: Vec::new(),
             hud_center: None,
-            hud_pickups: Vec::new(),
+            hud_pickups: PickupHistory::default(),
             last_hud_resets: 0,
             hud_menu_since: None,
             console_notify_lines: Vec::new(),
@@ -3498,6 +3498,23 @@ impl WebClientState {
         mask
     }
 
+    /// Moves what was picked up into the history; it needs the sheets and the screen height.
+    fn collect_pickups(&mut self, sprites: Option<&HudSprites>, screen_height: f32) {
+        let now = self.session_time();
+        let hud = match &mut self.session {
+            SessionMode::Idle => return,
+            SessionMode::Local { game, .. } => &mut game.connection_mut().fx_mut().hud,
+            SessionMode::Remote { conn, .. } => &mut conn.fx_mut().hud,
+        };
+        if hud.hud_resets != self.last_hud_resets {
+            self.last_hud_resets = hud.hud_resets;
+            self.hud_pickups.clear();
+        }
+        // The page has no `hud_drawhistory_time`; 5 seconds is its default.
+        self.hud_pickups
+            .update(hud, sprites, screen_height, now, 5.0);
+    }
+
     fn collect_hud_feeds(&mut self, now: f64) {
         let loc = self.loc.as_ref();
         let titles = Some(&self.titles);
@@ -3560,67 +3577,6 @@ impl WebClientState {
                 self.hud_chat.push((HudChatEntry { text, team }, now));
             }
         }
-        if hud.hud_resets != self.last_hud_resets {
-            self.last_hud_resets = hud.hud_resets;
-            self.hud_pickups.clear();
-        }
-        for wid in hud.weapon_pickups.drain(..) {
-            let empty = matches!(hud.clips.get(&wid), Some(&0))
-                && hud.weapons.get(&wid).is_some_and(|w| {
-                    w.ammo1_type != 255 && hud.ammo.get(&w.ammo1_type).copied().unwrap_or(0) == 0
-                });
-            if let Some(existing) = self.hud_pickups.iter_mut().find(
-                |e| matches!(e.kind, PickupKind::Weapon { weapon_id, .. } if weapon_id == wid),
-            ) {
-                existing.kind = PickupKind::Weapon {
-                    weapon_id: wid,
-                    empty,
-                };
-                existing.end_time = now + 5.0;
-            } else {
-                self.hud_pickups.push(PickupHistoryEntry {
-                    kind: PickupKind::Weapon {
-                        weapon_id: wid,
-                        empty,
-                    },
-                    end_time: now + 5.0,
-                });
-            }
-        }
-        for (ammo_id, amount) in hud.ammo_pickups.drain(..) {
-            if let Some(existing) = self
-                .hud_pickups
-                .iter_mut()
-                .find(|e| matches!(e.kind, PickupKind::Ammo { ammo_id: id, .. } if id == ammo_id))
-            {
-                existing.kind = PickupKind::Ammo { ammo_id, amount };
-                existing.end_time = now + 5.0;
-            } else {
-                self.hud_pickups.push(PickupHistoryEntry {
-                    kind: PickupKind::Ammo { ammo_id, amount },
-                    end_time: now + 5.0,
-                });
-            }
-        }
-        for classname in hud.item_pickups.drain(..) {
-            if let Some(existing) = self
-                .hud_pickups
-                .iter_mut()
-                .find(|e| matches!(&e.kind, PickupKind::Item { classname: c } if c == &classname))
-            {
-                existing.end_time = now + 5.0;
-            } else {
-                self.hud_pickups.push(PickupHistoryEntry {
-                    kind: PickupKind::Item { classname },
-                    end_time: now + 5.0,
-                });
-            }
-        }
-        if self.hud_pickups.len() > 12 {
-            let excess = self.hud_pickups.len() - 12;
-            self.hud_pickups.drain(..excess);
-        }
-
         let mut got_dest4 = false;
         for line in hud.text.drain(..) {
             let is_chat = line.dest == 3 || line.dest == 5;
@@ -3713,7 +3669,6 @@ impl WebClientState {
             self.hud_chat.retain(|(_, t)| now - *t <= chat_life);
             self.hud_notify.retain(|(_, t)| now - *t <= chat_life);
         }
-        self.hud_pickups.retain(|e| now <= e.end_time);
         if self
             .hud_center
             .as_ref()
@@ -4603,6 +4558,7 @@ impl WebClientState {
     /// Options all 7 tabs, Buy/Team/Class, MOTD, Spectator + Overview, Scoreboard, CommandMenu,
     /// Chat, PlayerList, DemoPlayer, New Game, ServerBrowser, Telemetry) into `ctx`.
     pub fn draw_ui(&mut self, ctx: &egui::Context, r: &WebUiRenderCtx<'_>) {
+        self.collect_pickups(r.hud_sprites, ctx.content_rect().height());
         let mut pending_actions: Vec<EngineAction> = Vec::new();
         let mut should_resume = false;
         let mut sent_chat: Option<(bool, String)> = None;
@@ -4865,8 +4821,9 @@ impl WebClientState {
                     death_times: Some(&death_times),
                     chat_times: Some(&chat_times),
                     chat_input_open: self.chat_ui.open,
-                    pickup_history: &self.hud_pickups,
+                    pickup_history: self.hud_pickups.slots(),
                     observer_mode,
+                    scoreboard_open: show_scores,
                     local_team: local_team_owned.as_deref(),
                     ..Default::default()
                 };
@@ -5072,6 +5029,20 @@ impl WebClientState {
                 } else {
                     Vec::new()
                 };
+                let (target, money) = if show_spec_gui {
+                    let local_slot = self.local_slot();
+                    let now = self.session_time();
+                    let map = self.loaded_map.as_deref().unwrap_or("");
+                    let observed = fv.observed_target;
+                    session_hud_mut(&mut self.session)
+                        .map(|h| {
+                            self.spectator_ui
+                                .observe(h, &names, observed, local_slot, map, now)
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Default::default()
+                };
                 let spec_ctx = SpectatorRenderCtx {
                     vfs: self.vfs.as_ref(),
                     loc: self.loc.as_ref(),
@@ -5082,6 +5053,8 @@ impl WebClientState {
                     round_timer_secs: round_secs_left,
                     players: &spec_players,
                     spec_health: spec_hp,
+                    target,
+                    money,
                     sidebar_players: &sidebar_players,
                     hud_sprites: r.hud_sprites,
                     suppress_letterbox: !show_spec_gui,
@@ -5618,6 +5591,14 @@ fn session_hud(session: &SessionMode) -> Option<&HudState> {
         SessionMode::Idle => None,
         SessionMode::Local { game, .. } => Some(&game.connection().fx().hud),
         SessionMode::Remote { conn, .. } => Some(&conn.fx().hud),
+    }
+}
+
+fn session_hud_mut(session: &mut SessionMode) -> Option<&mut HudState> {
+    match session {
+        SessionMode::Idle => None,
+        SessionMode::Local { game, .. } => Some(&mut game.connection_mut().fx_mut().hud),
+        SessionMode::Remote { conn, .. } => Some(&mut conn.fx_mut().hud),
     }
 }
 

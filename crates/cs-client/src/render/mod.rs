@@ -36,7 +36,7 @@ use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
-use cs_assets::bsp::{BspDlight, BspMap};
+use cs_assets::bsp::{BspDlight, BspMap, EntityLight};
 use cs_assets::gamma::GoldSrcGammaConfig;
 #[cfg(feature = "rtx")]
 use cs_assets::materials::MaterialTable;
@@ -179,6 +179,23 @@ fn extract_map_wave_height(map: &BspMap) -> f32 {
     0.0
 }
 
+/// `sv_skycolor` from the `_light` key (`CEnvLight::KeyValue`, `mp.dll:0x100823f0`): one number is
+/// grey, a fourth is the brightness; then the curve of the light compiler.
+fn sky_color_from_key(value: &str) -> Option<[f32; 3]> {
+    let nums: Vec<i32> = value
+        .split_whitespace()
+        .map_while(|s| s.parse().ok())
+        .take(4)
+        .collect();
+    let rgb = match nums[..] {
+        [grey] => [grey; 3],
+        [r, g, b] => [r, g, b],
+        [r, g, b, v] => [r, g, b].map(|c| (f64::from(c) * (f64::from(v) / 255.0)) as i32),
+        _ => return None,
+    };
+    Some(rgb.map(|c| ((f64::from(c) / 114.0).powf(0.6) * 264.0).trunc() as f32))
+}
+
 fn extract_map_sky_lighting(map: &BspMap) -> (Vec3, Option<[f32; 3]>) {
     for ent in &map.entities {
         let is_sun = ent
@@ -210,24 +227,14 @@ fn extract_map_sky_lighting(map: &BspMap) -> (Vec3, Option<[f32; 3]>) {
                     explicit_pitch = Some(p);
                 }
             } else if k.eq_ignore_ascii_case("_light") {
-                let vals: Vec<f32> = v
-                    .split_whitespace()
-                    .filter_map(|s| s.parse::<f32>().ok())
-                    .collect();
-                if vals.len() >= 3 {
-                    color = Some([
-                        vals[0].clamp(0.0, 255.0),
-                        vals[1].clamp(0.0, 255.0),
-                        vals[2].clamp(0.0, 255.0),
-                    ]);
-                }
+                color = sky_color_from_key(v);
             }
         }
 
-        // In Hammer `light_environment`, explicit `pitch` uses negative = downward (e.g. -60),
-        // whereas GoldSrc `angles` pitch uses positive = downward (`AngleVectors` forward.z = -sin(p)).
-        let goldsrc_pitch = explicit_pitch.map(|p| -p).unwrap_or(pitch_deg);
-        let (sp, cp) = goldsrc_pitch.to_radians().sin_cos();
+        // `CEnvLight::Spawn` (`mp.dll:0x10082930`) negates the pitch of either key.
+        let (sp, cp) = (-explicit_pitch.unwrap_or(pitch_deg))
+            .to_radians()
+            .sin_cos();
         let (sy, cy) = yaw_deg.to_radians().sin_cos();
         let dir = Vec3::new(cp * cy, cp * sy, -sp).normalize_or(DEFAULT_SKY_VEC);
         return (dir, color);
@@ -242,8 +249,12 @@ pub struct RenderSettings<'a> {
     pub brightness: f32,
     pub gl_overbright: bool,
     pub direct: f32,
+    /// Without effect, as in retail on every GPU with non-power-of-two textures (see
+    /// [`TextureUploadConfig`]).
     pub gl_picmip: i32,
+    /// Without effect, see `gl_picmip`.
     pub gl_max_size: u32,
+    /// Without effect, see `gl_picmip`.
     pub gl_round_down: i32,
     pub fov_deg: f32,
     pub viewmodel_fov: f32,
@@ -1403,7 +1414,7 @@ impl Renderer {
         })
     }
 
-    /// Set sun lighting vector (`sv_skyvec`) and optional sun color (`sv_skycolor_r/g/b`, normalized 0..1)
+    /// Set sun lighting vector (`sv_skyvec`) and optional sun color (`sv_skycolor_r/g/b`, `0..=255`)
     /// used by [`MdlRenderer`] when shading studio models.
     pub fn set_sky_lighting(&mut self, sky_vec: Vec3, sky_color: Option<[f32; 3]>) {
         self.sky_vec = sky_vec.normalize_or(DEFAULT_SKY_VEC);
@@ -1582,6 +1593,12 @@ impl Renderer {
                 self.last_inset_stats = Some(self.last_frame_stats_inset);
             }
         }
+        gamma::publish_display_gamma(gamma::GoldSrcGammaConfig {
+            gamma: settings.gamma,
+            brightness: settings.brightness,
+            texgamma: settings.texgamma,
+            lightgamma: settings.lightgamma,
+        });
         self.render_frame_impl(
             camera,
             settings,
@@ -1830,13 +1847,7 @@ impl Renderer {
             lightgamma: settings.lightgamma,
         }
         .validated();
-        let tex_cfg = TextureUploadConfig {
-            gl_round_down: settings.gl_round_down,
-            gl_picmip: settings.gl_picmip,
-            gl_max_size: settings.gl_max_size,
-            apply_texgamma: true,
-            alpha_weighted_mips: false,
-        };
+        let tex_cfg = TextureUploadConfig::default();
         // Every frame, not only when a model is drawn: the models loaded with the map would get their
         // textures again, all in one frame, when the first one comes into the world (a shell).
         for mdl in [&mut self.mdl_view, &mut self.mdl_scene] {
@@ -1845,25 +1856,14 @@ impl Renderer {
         let (bsp_dlight_buf, bsp_dlight_count) = lights_to_bsp_dlights(&scene.lights);
         let bsp_dlights = &bsp_dlight_buf[..bsp_dlight_count];
 
-        let sample_light_at = |pos: Vec3| -> Vec3 {
-            let mut rgb = self
-                .loaded_map
-                .as_ref()
-                .map(|m| m.sample_light_point_styled(pos, scene.lightstyles))
-                .unwrap_or(Vec3::ONE);
-            for l in scene.elights {
-                let r = l.radius.max(1.0);
-                let dist = (l.origin - pos).length();
-                if dist < r {
-                    let atten = 1.0 - dist / r;
-                    rgb += Vec3::new(
-                        f32::from(l.color[0]) / 255.0,
-                        f32::from(l.color[1]) / 255.0,
-                        f32::from(l.color[2]) / 255.0,
-                    ) * atten;
-                }
-            }
-            rgb.clamp(Vec3::ZERO, Vec3::ONE)
+        let light_at = |pos: Vec3| {
+            self.loaded_map.as_ref().map_or(
+                EntityLight {
+                    color: Vec3::ONE,
+                    dir: Vec3::NEG_Z,
+                },
+                |m| m.entity_light(pos, false, self.sky_vec, self.sky_color, scene.lightstyles),
+            )
         };
 
         if self.bsp.has_map() {
@@ -1932,6 +1932,8 @@ impl Renderer {
                     settings.gl_widescreen_yfov,
                 );
                 let vm_vp = vm_proj * view_mat;
+                // The gun has no light of its own rule: it is lit where it stands.
+                let vm_light = light_at(vm.transform.w_axis.truncate());
                 let vm_inst = StudioInstance {
                     model_path: vm.model_path,
                     transform: vm.transform,
@@ -1948,7 +1950,8 @@ impl Renderer {
                     gait: vm.gait,
                     prev_sequence: vm.prev_sequence,
                     prev_seq_blending: vm.prev_seq_blending,
-                    light_rgb: sample_light_at(camera.position),
+                    light_rgb: vm_light.color,
+                    light_dir: vm_light.dir,
                     rendermode: vm.rendermode,
                     renderfx: vm.renderfx,
                     rendercolor: vm.rendercolor,
@@ -1975,11 +1978,6 @@ impl Renderer {
                     software_mode: settings.software_mode,
                     fog: settings.fog,
                     lights: scene.lights,
-                    // GoldSrc `R_StudioSetupLighting` minimum viewmodel ambient floor (`ambientlight >= 24`)
-                    // so first-person guns stay legible in dark tunnels without flat fullbright shading.
-                    min_ambient_light: 24.0,
-                    sky_vec: self.sky_vec,
-                    sky_color: self.sky_color,
                     glow_shell_freq: self.glow_shell_freq,
                 };
                 self.mdl_view.set_elights(scene.elights);
@@ -2011,6 +2009,7 @@ impl Renderer {
                 let to_instance = |d: &StudioDraw| -> Option<(u16, StudioInstance<'_>)> {
                     let entry = self.models.get(d.model)?;
                     (entry.kind == ModelKind::Studio).then(|| {
+                        let light = light_at(d.origin);
                         (
                             d.entity_index,
                             StudioInstance {
@@ -2029,7 +2028,8 @@ impl Renderer {
                                 gait: d.gait,
                                 prev_sequence: d.prev_sequence,
                                 prev_seq_blending: d.prev_seq_blending,
-                                light_rgb: sample_light_at(d.origin),
+                                light_rgb: light.color,
+                                light_dir: light.dir,
                                 rendermode: d.mode,
                                 renderfx: d.renderfx,
                                 rendercolor: d.rendercolor,
@@ -2070,9 +2070,6 @@ impl Renderer {
                     software_mode: settings.software_mode,
                     fog: settings.fog,
                     lights: scene.lights,
-                    min_ambient_light: 0.0,
-                    sky_vec: self.sky_vec,
-                    sky_color: self.sky_color,
                     glow_shell_freq: self.glow_shell_freq,
                 };
                 if !studio.is_empty() {
@@ -2858,13 +2855,7 @@ pub fn render_offscreen_pixels(
             lightgamma: params.lightgamma,
         },
         params.gl_overbright,
-        TextureUploadConfig {
-            gl_round_down: params.gl_round_down,
-            gl_picmip: params.gl_picmip,
-            gl_max_size: params.gl_max_size,
-            apply_texgamma: true,
-            alpha_weighted_mips: false,
-        },
+        TextureUploadConfig::default(),
         &bsp_dlight_buf[..bsp_dlight_count],
     );
     bsp.prepare_world_pvs(device, queue, camera.position, params.r_vis);

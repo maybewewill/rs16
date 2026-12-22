@@ -1,4 +1,4 @@
-//! Texture filtering modes (`gl_texturemode` + `gl_ansio`), POT mipmap generation, dynamic
+//! Texture filtering modes (`gl_texturemode` + `gl_ansio`), texture preparation and mipmaps, dynamic
 //! light pool (`TE_DLIGHT`, `TE_ELIGHT`, muzzleflashes), and the retail flashlight dlights.
 
 use bytemuck::{Pod, Zeroable};
@@ -85,299 +85,110 @@ pub fn create_sampler(
     })
 }
 
-/// GoldSrc texture upload scaling and gamma configuration matching `gl_round_down`,
-/// `gl_picmip`, `gl_max_size`, and `LUMP_TEXGAMMA`.
+/// The retail texture types (last argument of `hw.dll:0x1023c0d0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextureKind {
+    /// Type 0, paletted without transparency: `texgammatable`, then the `gl_dither` step.
+    #[default]
+    Opaque,
+    /// Type 1, palette index 255 is transparent (`{` textures, `STUDIO_NF_MASKED`, alpha-test
+    /// sprites): `texgammatable`, then the edge fill of [`fill_transparent_edges`].
+    Masked,
+    /// Type 3, the palette index is the alpha (decals, index-alpha sprites): as [`Self::Masked`].
+    IndexAlpha,
+    /// True-colour data that is already in display gamma: uploaded unchanged.
+    Rgba,
+}
+
+/// How a texture is prepared for upload (`hw.dll:0x1023cfa0`, `0x1023d260`).
+///
+/// Retail uploads every texture at its native size when the driver has
+/// `GL_ARB_texture_non_power_of_two` (`0x1024ea64`), and `gl_round_down`, `gl_picmip` and
+/// `gl_max_size` then do nothing. Every wgpu backend has that support, so they are not modelled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextureUploadConfig {
-    pub gl_round_down: i32,
-    pub gl_picmip: i32,
-    pub gl_max_size: u32,
-    pub apply_texgamma: bool,
-    /// When `true` (e.g. `STUDIO_NF_MASKED` or `{`-prefixed alpha-tested textures), generate
-    /// mipmaps and NPOT resamples with alpha-weighted RGB averaging so transparent `alpha == 0`
-    /// texels never bleed black fringes into opaque edges.
-    pub alpha_weighted_mips: bool,
+    pub kind: TextureKind,
+    /// Build the full mip chain; `false` uploads level 0 only.
+    pub mipmaps: bool,
 }
 
 impl Default for TextureUploadConfig {
     fn default() -> Self {
         Self {
-            gl_round_down: 3,
-            gl_picmip: 0,
-            gl_max_size: 512,
-            apply_texgamma: true,
-            alpha_weighted_mips: false,
+            kind: TextureKind::Opaque,
+            mipmaps: true,
         }
     }
 }
 
-/// Port of `GL_SetTextureDimensions` (`ref/gl/gl_image.c:431-517`, read 2026-11-24).
+/// `gl_dither 1` (the retail default): each colour byte of an opaque texture gets its two top bits
+/// ORed into the lowest ones, after the gamma table (`hw.dll:0x1023cfa0`).
+#[inline]
+pub fn dither_byte(b: u8) -> u8 {
+    b | (b >> 6)
+}
+
+/// `gl_spriteblend` edge fill (`hw.dll:0x1023ac40`): a fully transparent black texel takes the
+/// truncated mean colour of its opaque 8-neighbours and keeps alpha 0, so filtering an edge does
+/// not darken it.
+pub fn fill_transparent_edges(rgba: &mut [u8], width: u32, height: u32) {
+    let (w, h) = (width as usize, height as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let at = (y * w + x) * 4;
+            if rgba[at..at + 4] != [0; 4] {
+                continue;
+            }
+            let mut sum = [0u32; 3];
+            let mut count = 0u32;
+            for ny in y.saturating_sub(1)..(y + 2).min(h) {
+                for nx in x.saturating_sub(1)..(x + 2).min(w) {
+                    let n = (ny * w + nx) * 4;
+                    // Filled texels keep alpha 0, so the scan order does not matter.
+                    if rgba[n + 3] != 0 {
+                        for c in 0..3 {
+                            sum[c] += u32::from(rgba[n + c]);
+                        }
+                        count += 1;
+                    }
+                }
+            }
+            for c in 0..3 {
+                rgba[at + c] = (sum[c] / count.max(1)) as u8;
+            }
+        }
+    }
+}
+
+/// One in-place step of the retail mip chain (`hw.dll:0x1023d573..0x1023d6f6`): 2x2 sums shifted
+/// right by 2 on all four channels.
 ///
-/// Rounds non-POT sizes to power-of-two according to `gl_round_down` (`0..=3`), applies
-/// `gl_picmip`, and halves both axes until `<= gl_max_size`.
-pub fn gl_set_texture_dimensions(
-    width: u32,
-    height: u32,
-    gl_round_down: i32,
-    gl_picmip: i32,
-    gl_max_size: u32,
-) -> (u32, u32) {
-    let w_in = width.max(1);
-    let h_in = height.max(1);
-    let step = gl_round_down.clamp(0, 4);
-
-    let mut scaled_w = 1u32;
-    while scaled_w < w_in {
-        scaled_w <<= 1;
-    }
-    if step > 0 && w_in < scaled_w && (step == 1 || (scaled_w - w_in) > (scaled_w >> step as u32)) {
-        scaled_w >>= 1;
-    }
-
-    let mut scaled_h = 1u32;
-    while scaled_h < h_in {
-        scaled_h <<= 1;
-    }
-    if step > 0 && h_in < scaled_h && (step == 1 || (scaled_h - h_in) > (scaled_h >> step as u32)) {
-        scaled_h >>= 1;
-    }
-
-    let picmip = gl_picmip.clamp(0, 4) as u32;
-    if picmip > 0 {
-        scaled_w = (scaled_w >> picmip).max(1);
-        scaled_h = (scaled_h >> picmip).max(1);
-    }
-
-    let max_size = gl_max_size.max(16);
-    while scaled_w > max_size || scaled_h > max_size {
-        scaled_w = (scaled_w >> 1).max(1);
-        scaled_h = (scaled_h >> 1).max(1);
-    }
-
-    (scaled_w.max(1), scaled_h.max(1))
-}
-
-fn resample_rgba32_lerp_line(src: &[u8], dst: &mut [u8], in_w: usize, out_w: usize) {
-    let fstep = ((in_w as f32) * 65536.0 / (out_w as f32)) as i32;
-    let endx = in_w.saturating_sub(1);
-    let mut f = 0i32;
-    for x in 0..out_w {
-        let xi = ((f >> 16) as usize).min(endx);
-        let in_off = xi * 4;
-        let out_off = x * 4;
-        if xi < endx {
-            let lerp = f & 0xFFFF;
+/// The retail loop always writes `ceil(w / 2)` texels per row while the level is uploaded with
+/// `floor(w / 2)` columns, and leaves the buffer alone when `h` is 1. So below an odd width each
+/// row starts one texel later, and an `n x 1` level keeps the first texels of the level above. That
+/// is visible on distant textures whose size is not a power of two, and is reproduced here. `buf`
+/// has to be a little larger than the level, because the last row reads past it.
+fn halve_mip_in_place(buf: &mut [u8], width: usize, height: usize) {
+    let stride = width * 4;
+    let (mut src, mut dst) = (0usize, 0usize);
+    for _ in 0..height / 2 {
+        for _ in 0..width.div_ceil(2) {
             for c in 0..4 {
-                let a = i32::from(src[in_off + c]);
-                let b = i32::from(src[in_off + 4 + c]);
-                dst[out_off + c] = ((((b - a) * lerp) >> 16) + a) as u8;
+                let sum = u32::from(buf[src + c])
+                    + u32::from(buf[src + 4 + c])
+                    + u32::from(buf[src + stride + c])
+                    + u32::from(buf[src + stride + 4 + c]);
+                buf[dst + c] = (sum >> 2) as u8;
             }
-        } else {
-            dst[out_off..out_off + 4].copy_from_slice(&src[in_off..in_off + 4]);
+            src += 8;
+            dst += 4;
         }
-        f += fstep;
+        src += stride;
     }
 }
 
-/// Port of `Image_Resample32Lerp` (`engine/common/imagelib/img_utils.c:631-799`, read 2026-11-24).
-pub fn resample_rgba32_lerp(
-    indata: &[u8],
-    in_w: u32,
-    in_h: u32,
-    out_w: u32,
-    out_h: u32,
-) -> Vec<u8> {
-    let iw = in_w.max(1) as usize;
-    let ih = in_h.max(1) as usize;
-    let ow = out_w.max(1) as usize;
-    let oh = out_h.max(1) as usize;
-    if iw == ow && ih == oh && indata.len() >= iw * ih * 4 {
-        return indata[..iw * ih * 4].to_vec();
-    }
-    let in_row_bytes = iw * 4;
-    let out_row_bytes = ow * 4;
-    let mut out = vec![0u8; ow * oh * 4];
-    let fstep = ((ih as f32) * 65536.0 / (oh as f32)) as i32;
-    let endy = ih.saturating_sub(1);
-
-    let mut row1 = vec![0u8; out_row_bytes];
-    let mut row2 = vec![0u8; out_row_bytes];
-    let row_slice = |y: usize| -> &[u8] {
-        let s = y.min(endy) * in_row_bytes;
-        &indata[s..s + in_row_bytes]
-    };
-
-    resample_rgba32_lerp_line(row_slice(0), &mut row1, iw, ow);
-    resample_rgba32_lerp_line(row_slice(1.min(endy)), &mut row2, iw, ow);
-
-    let mut old_y = 0usize;
-    let mut f = 0i32;
-    for y in 0..oh {
-        let yi = ((f >> 16) as usize).min(endy);
-        let dst = &mut out[y * out_row_bytes..(y + 1) * out_row_bytes];
-        if yi < endy {
-            let lerp = f & 0xFFFF;
-            if yi != old_y {
-                if yi == old_y + 1 {
-                    row1.copy_from_slice(&row2);
-                } else {
-                    resample_rgba32_lerp_line(row_slice(yi), &mut row1, iw, ow);
-                }
-                resample_rgba32_lerp_line(row_slice(yi + 1), &mut row2, iw, ow);
-                old_y = yi;
-            }
-            for k in 0..out_row_bytes {
-                let a = i32::from(row1[k]);
-                let b = i32::from(row2[k]);
-                dst[k] = ((((b - a) * lerp) >> 16) + a) as u8;
-            }
-        } else {
-            if yi != old_y {
-                if yi == old_y + 1 {
-                    row1.copy_from_slice(&row2);
-                } else {
-                    resample_rgba32_lerp_line(row_slice(yi), &mut row1, iw, ow);
-                }
-                old_y = yi;
-            }
-            dst.copy_from_slice(&row1);
-        }
-        f += fstep;
-    }
-
-    out
-}
-
-/// Port of `GL_BuildMipMap` 2x2 box filter (`ref/gl/gl_image.c:805-830`, read 2026-11-24).
-pub fn build_mip_level_box(src: &[u8], src_w: u32, src_h: u32) -> (u32, u32, Vec<u8>) {
-    let next_w = (src_w >> 1).max(1);
-    let next_h = (src_h >> 1).max(1);
-    let in_stride = (src_w as usize) * 4;
-    let mut next = Vec::with_capacity((next_w as usize) * (next_h as usize) * 4);
-    for y in 0..next_h {
-        let row0 = ((y as usize) * 2) * in_stride;
-        let has_next_y = ((y << 1) + 1) < src_h;
-        let row1 = if has_next_y { row0 + in_stride } else { row0 };
-        for x in 0..next_w {
-            let x0 = (x as usize) * 8;
-            if ((x << 1) + 1) < src_w {
-                for c in 0..4 {
-                    let s = u32::from(src[row0 + x0 + c])
-                        + u32::from(src[row0 + x0 + 4 + c])
-                        + u32::from(src[row1 + x0 + c])
-                        + u32::from(src[row1 + x0 + 4 + c]);
-                    next.push((s >> 2) as u8);
-                }
-            } else {
-                for c in 0..4 {
-                    let s = u32::from(src[row0 + x0 + c]) + u32::from(src[row1 + x0 + c]);
-                    next.push((s >> 1) as u8);
-                }
-            }
-        }
-    }
-    (next_w, next_h, next)
-}
-
-/// Alpha-weighted 2x2 box filter for `STUDIO_NF_MASKED` / `{`-masked alpha-tested textures:
-/// averages alpha normally while weighting RGB channels by each source texel's alpha so
-/// transparent `(0,0,0,0)` texels never bleed dark fringes onto opaque edges across mip levels.
-pub fn build_mip_level_alpha_weighted(src: &[u8], src_w: u32, src_h: u32) -> (u32, u32, Vec<u8>) {
-    let next_w = (src_w >> 1).max(1);
-    let next_h = (src_h >> 1).max(1);
-    let in_stride = (src_w as usize) * 4;
-    let mut next = Vec::with_capacity((next_w as usize) * (next_h as usize) * 4);
-    for y in 0..next_h {
-        let row0 = ((y as usize) * 2) * in_stride;
-        let has_next_y = ((y << 1) + 1) < src_h;
-        let row1 = if has_next_y { row0 + in_stride } else { row0 };
-        for x in 0..next_w {
-            let x0 = (x as usize) * 8;
-            let has_next_x = ((x << 1) + 1) < src_w;
-            let offsets: [usize; 4] = if has_next_x {
-                [row0 + x0, row0 + x0 + 4, row1 + x0, row1 + x0 + 4]
-            } else {
-                [row0 + x0, row0 + x0, row1 + x0, row1 + x0]
-            };
-            let count = if has_next_x { 4usize } else { 2usize };
-            let mut a_sum = 0u32;
-            let mut rgb_w = [0u32; 3];
-            for &off in offsets.iter().take(count) {
-                let a = u32::from(src[off + 3]);
-                a_sum += a;
-                rgb_w[0] += u32::from(src[off]) * a;
-                rgb_w[1] += u32::from(src[off + 1]) * a;
-                rgb_w[2] += u32::from(src[off + 2]) * a;
-            }
-            next.push(rgb_w[0].checked_div(a_sum).unwrap_or(0).min(255) as u8);
-            next.push(rgb_w[1].checked_div(a_sum).unwrap_or(0).min(255) as u8);
-            next.push(rgb_w[2].checked_div(a_sum).unwrap_or(0).min(255) as u8);
-            next.push((a_sum / count as u32).min(255) as u8);
-        }
-    }
-    (next_w, next_h, next)
-}
-
-/// Alpha-weighted bilinear resample for NPOT masked textures so transparent texels do not darken
-/// opaque edges when scaling to power-of-two dimensions.
-fn resample_rgba32_lerp_alpha_weighted(
-    indata: &[u8],
-    in_w: u32,
-    in_h: u32,
-    out_w: u32,
-    out_h: u32,
-) -> Vec<u8> {
-    let iw = in_w.max(1) as usize;
-    let ih = in_h.max(1) as usize;
-    let ow = out_w.max(1) as usize;
-    let oh = out_h.max(1) as usize;
-    if iw == ow && ih == oh && indata.len() >= iw * ih * 4 {
-        return indata[..iw * ih * 4].to_vec();
-    }
-    let mut out = vec![0u8; ow * oh * 4];
-    for y in 0..oh {
-        let fy = (y as f32) * (ih as f32) / (oh as f32);
-        let y0 = (fy.floor() as usize).min(ih - 1);
-        let y1 = (y0 + 1).min(ih - 1);
-        let ty = fy - y0 as f32;
-        for x in 0..ow {
-            let fx = (x as f32) * (iw as f32) / (ow as f32);
-            let x0 = (fx.floor() as usize).min(iw - 1);
-            let x1 = (x0 + 1).min(iw - 1);
-            let tx = fx - x0 as f32;
-            let samples = [
-                ((y0 * iw + x0) * 4, (1.0 - tx) * (1.0 - ty)),
-                ((y0 * iw + x1) * 4, tx * (1.0 - ty)),
-                ((y1 * iw + x0) * 4, (1.0 - tx) * ty),
-                ((y1 * iw + x1) * 4, tx * ty),
-            ];
-            let mut a_out = 0.0f32;
-            let mut w_rgb = [0.0f32; 3];
-            let mut w_sum = 0.0f32;
-            for (off, w) in samples {
-                let a = f32::from(indata[off + 3]);
-                a_out += a * w;
-                let wa = w * a;
-                w_sum += wa;
-                w_rgb[0] += f32::from(indata[off]) * wa;
-                w_rgb[1] += f32::from(indata[off + 1]) * wa;
-                w_rgb[2] += f32::from(indata[off + 2]) * wa;
-            }
-            let dst = (y * ow + x) * 4;
-            if w_sum > 1e-4 {
-                out[dst] = (w_rgb[0] / w_sum).round().clamp(0.0, 255.0) as u8;
-                out[dst + 1] = (w_rgb[1] / w_sum).round().clamp(0.0, 255.0) as u8;
-                out[dst + 2] = (w_rgb[2] / w_sum).round().clamp(0.0, 255.0) as u8;
-            }
-            out[dst + 3] = a_out.round().clamp(0.0, 255.0) as u8;
-        }
-    }
-    out
-}
-
-/// Apply `texgammatable` (`LUMP_TEXGAMMA`), resample NPOT dimensions to GoldSrc POT via
-/// `GL_SetTextureDimensions` + `Image_Resample32Lerp`, and generate the complete `GL_BuildMipMap`
-/// 2x2 box-filter chain (with alpha-weighted RGB averaging when `cfg.alpha_weighted_mips` is set).
+/// Prepares the levels of a texture as retail does: the colour steps of its [`TextureKind`], then the
+/// mip chain at the native size with floor-halved levels.
 pub fn prepare_texture_mips(
     width: u32,
     height: u32,
@@ -388,53 +199,52 @@ pub fn prepare_texture_mips(
     let w = width.max(1);
     let h = height.max(1);
     let expected = (w as usize) * (h as usize) * 4;
-    let mut src = if rgba.len() >= expected {
+    let mut buf = if rgba.len() >= expected {
         rgba[..expected].to_vec()
     } else {
         vec![255u8; expected]
     };
-    if cfg.apply_texgamma
+    if cfg.kind != TextureKind::Rgba
         && let Some(t) = tables
     {
-        t.apply_texgamma_rgba(&mut src);
+        t.apply_texgamma_rgba(&mut buf);
+    }
+    match cfg.kind {
+        TextureKind::Opaque => {
+            for px in buf.as_chunks_mut::<4>().0 {
+                for b in &mut px[..3] {
+                    *b = dither_byte(*b);
+                }
+            }
+        }
+        TextureKind::Masked | TextureKind::IndexAlpha => fill_transparent_edges(&mut buf, w, h),
+        TextureKind::Rgba => {}
     }
 
-    let (target_w, target_h) =
-        gl_set_texture_dimensions(w, h, cfg.gl_round_down, cfg.gl_picmip, cfg.gl_max_size);
-    let level0 = if target_w != w || target_h != h {
-        if cfg.alpha_weighted_mips {
-            resample_rgba32_lerp_alpha_weighted(&src, w, h, target_w, target_h)
-        } else {
-            resample_rgba32_lerp(&src, w, h, target_w, target_h)
-        }
-    } else {
-        src
-    };
-
-    let mut mips = vec![(target_w, target_h, level0)];
-    let mut cur_w = target_w;
-    let mut cur_h = target_h;
-    while cur_w > 1 || cur_h > 1 {
-        let (next_w, next_h, next) = if cfg.alpha_weighted_mips {
-            build_mip_level_alpha_weighted(&mips.last().expect("mip 0").2, cur_w, cur_h)
-        } else {
-            build_mip_level_box(&mips.last().expect("mip 0").2, cur_w, cur_h)
-        };
-        mips.push((next_w, next_h, next));
-        cur_w = next_w;
-        cur_h = next_h;
+    let mut mips = vec![(w, h, buf.clone())];
+    // Room for the reads of the last row past the level (see `halve_mip_in_place`).
+    buf.resize(expected + (w as usize + 2) * 16, 0);
+    let (mut cur_w, mut cur_h) = (w, h);
+    while cfg.mipmaps && (cur_w > 1 || cur_h > 1) {
+        halve_mip_in_place(&mut buf, cur_w as usize, cur_h as usize);
+        cur_w = (cur_w / 2).max(1);
+        cur_h = (cur_h / 2).max(1);
+        let len = (cur_w as usize) * (cur_h as usize) * 4;
+        mips.push((cur_w, cur_h, buf[..len].to_vec()));
     }
     mips
 }
 
-/// Generate a full 2x2 box-filtered mip chain for an already-POT (or NPOT via GoldSrc defaults)
-/// texture (`GL_SetTextureDimensions` + `Image_Resample32Lerp` + `GL_BuildMipMap`).
+/// The mip chain of true-colour data that is already in display gamma.
 pub fn generate_mipmaps_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<(u32, u32, Vec<u8>)> {
-    prepare_texture_mips(width, height, rgba, None, TextureUploadConfig::default())
+    let cfg = TextureUploadConfig {
+        kind: TextureKind::Rgba,
+        mipmaps: true,
+    };
+    prepare_texture_mips(width, height, rgba, None, cfg)
 }
 
-/// Upload an RGBA8 2D texture with GoldSrc POT scaling, optional `texgammatable` conversion,
-/// and full mipmap chain.
+/// Uploads an RGBA8 texture prepared by [`prepare_texture_mips`].
 #[allow(clippy::too_many_arguments)]
 pub fn upload_rgba_texture_mipmapped_with_config(
     device: &wgpu::Device,
@@ -446,7 +256,14 @@ pub fn upload_rgba_texture_mipmapped_with_config(
     tables: Option<&GammaTables>,
     cfg: TextureUploadConfig,
 ) -> wgpu::TextureView {
-    let mips = prepare_texture_mips(width, height, rgba, tables, cfg);
+    let mut mips = prepare_texture_mips(width, height, rgba, tables, cfg);
+    // A WebGL2 device may only take 2048 texels: start the chain at the first level that fits.
+    let limit = device.limits().max_texture_dimension_2d;
+    let fits = mips
+        .iter()
+        .position(|&(w, h, _)| w <= limit && h <= limit)
+        .unwrap_or(mips.len() - 1);
+    mips.drain(..fits);
     let w = mips[0].0;
     let h = mips[0].1;
     let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -487,7 +304,7 @@ pub fn upload_rgba_texture_mipmapped_with_config(
     tex.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
-/// Upload an RGBA8 2D texture with GoldSrc default POT resampling and full mipmap chain.
+/// [`upload_rgba_texture_mipmapped_with_config`] for data already in display gamma.
 pub fn upload_rgba_texture_mipmapped(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -504,7 +321,10 @@ pub fn upload_rgba_texture_mipmapped(
         height,
         rgba,
         None,
-        TextureUploadConfig::default(),
+        TextureUploadConfig {
+            kind: TextureKind::Rgba,
+            mipmaps: true,
+        },
     )
 }
 
@@ -681,7 +501,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn texture_filter_modes_and_mipmaps_respect_pot_and_nearest_aniso() {
+    fn texture_filter_modes_and_native_size_mipmaps() {
         assert_eq!(
             TextureFilterMode::parse("GL_NEAREST"),
             TextureFilterMode::Nearest
@@ -693,10 +513,22 @@ mod tests {
         let pot = generate_mipmaps_rgba(8, 8, &[255; 8 * 8 * 4]);
         assert_eq!(pot.len(), 4); // 8, 4, 2, 1
         assert_eq!((pot[3].0, pot[3].1), (1, 1));
+        // `hw.dll:0x1023d260` with `GL_ARB_texture_non_power_of_two`: native size, floor-halved.
         let dust_npot = generate_mipmaps_rgba(128, 240, &vec![180u8; 128 * 240 * 4]);
-        assert_eq!((dust_npot[0].0, dust_npot[0].1), (128, 256));
-        assert_eq!(dust_npot.len(), 9);
-        assert_eq!(gl_set_texture_dimensions(192, 160, 3, 0, 512), (128, 128));
+        let sizes: Vec<_> = dust_npot.iter().map(|m| (m.0, m.1)).collect();
+        assert_eq!(
+            sizes,
+            [
+                (128, 240),
+                (64, 120),
+                (32, 60),
+                (16, 30),
+                (8, 15),
+                (4, 7),
+                (2, 3),
+                (1, 1)
+            ]
+        );
 
         // Verify texgammatable is applied BEFORE box-filter mipmap averaging.
         let tables = GammaTables::default();
@@ -705,8 +537,8 @@ mod tests {
             100, 100, 100, 255, 200, 200, 200, 255,
         ];
         let mips = prepare_texture_mips(2, 2, &src, Some(&tables), TextureUploadConfig::default());
-        let g100 = u32::from(tables.texture_to_gamma(100));
-        let g200 = u32::from(tables.texture_to_gamma(200));
+        let g100 = u32::from(dither_byte(tables.texture_to_gamma(100)));
+        let g200 = u32::from(dither_byte(tables.texture_to_gamma(200)));
         let expected_mip1 = ((g100 * 2 + g200 * 2) >> 2) as u8;
         assert_eq!(mips[1].2[0], expected_mip1);
     }
@@ -745,28 +577,81 @@ mod tests {
         assert!(u.dlight_col[0][0] > 0.9);
     }
 
+    /// `hw.dll:0x1023cfa0`: with `gl_dither 1` the two top bits of each palette byte are ORed into
+    /// the lowest ones, for opaque textures only.
     #[test]
-    fn alpha_weighted_mips_avoid_dark_fringe() {
-        // Alpha-weighted mipmaps keep opaque texel RGB un-darkened next to transparent black texels.
-        let src = [
-            240u8, 220, 40, 255, 0, 0, 0, 0, //
-            0, 0, 0, 0, 0, 0, 0, 0,
-        ];
-        let mips = prepare_texture_mips(
-            2,
-            2,
-            &src,
-            None,
-            TextureUploadConfig {
-                apply_texgamma: false,
-                alpha_weighted_mips: true,
-                ..TextureUploadConfig::default()
-            },
+    fn dither_step_is_for_opaque_textures_only() {
+        let src = [63u8, 64, 128, 255, 192, 254, 0, 255];
+        let prepare = |kind| {
+            let cfg = TextureUploadConfig {
+                kind,
+                mipmaps: false,
+            };
+            prepare_texture_mips(2, 1, &src, None, cfg)[0].2.clone()
+        };
+        assert_eq!(
+            prepare(TextureKind::Opaque),
+            [63, 65, 130, 255, 195, 255, 0, 255]
         );
-        assert_eq!(mips.len(), 2);
-        assert_eq!(mips[1].2[0], 240);
-        assert_eq!(mips[1].2[1], 220);
-        assert_eq!(mips[1].2[2], 40);
-        assert_eq!(mips[1].2[3], 63);
+        for kind in [
+            TextureKind::Masked,
+            TextureKind::IndexAlpha,
+            TextureKind::Rgba,
+        ] {
+            assert_eq!(prepare(kind), src, "{kind:?}");
+        }
+    }
+
+    /// `hw.dll:0x1023ac40` and the plain averages of `0x1023d573`: the transparent neighbours of an
+    /// opaque texel take its colour, so its colour survives in the mips and only alpha drops.
+    #[test]
+    fn masked_edges_take_the_mean_of_their_opaque_neighbours() {
+        let mut src = vec![0u8; 4 * 4 * 4];
+        src[..4].copy_from_slice(&[240, 220, 40, 255]);
+        let cfg = TextureUploadConfig {
+            kind: TextureKind::Masked,
+            mipmaps: true,
+        };
+        let mips = prepare_texture_mips(4, 4, &src, None, cfg);
+        let at = |x: usize, y: usize| mips[0].2[(y * 4 + x) * 4..][..4].to_vec();
+        assert_eq!(at(0, 0), [240, 220, 40, 255]);
+        assert_eq!(at(1, 1), [240, 220, 40, 0]);
+        assert_eq!(at(2, 0), [0, 0, 0, 0], "no opaque neighbour");
+        assert_eq!(&mips[1].2[..4], &[240, 220, 40, 63]);
+
+        src[8..12].copy_from_slice(&[101, 0, 41, 255]);
+        let mips = prepare_texture_mips(4, 4, &src, None, cfg);
+        assert_eq!(&mips[0].2[4..8], &[170, 110, 40, 0], "truncated mean");
+    }
+
+    /// The 2x2 average, and the skewed level retail makes below an odd width
+    /// (`hw.dll:0x1023d5b0`: `ceil(w / 2)` texels written per row, `floor(w / 2)` uploaded).
+    #[test]
+    fn mip_chain_matches_the_retail_loop_for_odd_sizes() {
+        let grey = |v: &[u8]| -> Vec<u8> { v.iter().flat_map(|&g| [g, g, g, 255]).collect() };
+        let red = |m: &(u32, u32, Vec<u8>)| -> Vec<u8> {
+            m.2.as_chunks::<4>().0.iter().map(|p| p[0]).collect()
+        };
+        let checker: Vec<u8> = (0..96u32 * 80)
+            .map(|i| if (i % 96 + i / 96) % 2 == 0 { 201 } else { 100 })
+            .collect();
+        let mips = generate_mipmaps_rgba(96, 80, &grey(&checker));
+        assert_eq!((mips[0].0, mips[0].1), (96, 80));
+        assert_eq!(mips[0].2, grey(&checker), "level 0 is unchanged");
+        assert_eq!((mips[1].0, mips[1].1), (48, 40));
+        assert!(
+            red(&mips[1]).iter().all(|&v| v == 150),
+            "(201+201+100+100) >> 2"
+        );
+
+        // 5x4: rows of 3 texels are written, 2 are uploaded, and the source also slips one texel.
+        let src: Vec<u8> = (0..20).map(|i| i * 4).collect();
+        let mips = generate_mipmaps_rgba(5, 4, &grey(&src));
+        assert_eq!((mips[1].0, mips[1].1), (2, 2));
+        // Written in order: mean of 0,1,5,6 = 3; 2,3,7,8 = 5; 4,5,9,10 = 7; then from texel 11.
+        assert_eq!(red(&mips[1]), [12, 20, 28, 56]);
+        // 2x1 below 4x3 keeps the first texel of the level above.
+        let mips = generate_mipmaps_rgba(2, 1, &grey(&[10, 90]));
+        assert_eq!(red(&mips[1]), [10]);
     }
 }

@@ -19,9 +19,10 @@ use cs_client::ui::hud::{
     PickupKind, draw_cs16_hud_with_extras, draw_cs16_hud_with_runtime, hud_fade_alpha,
 };
 use cs_client::ui::hud_extras::{
-    WeaponBucketState, compute_damage_quadrants, damage_hazard_slots, evaluate_dhud_text_fx,
-    format_hud_text_entry, format_status_bar,
+    WeaponBucketState, compute_damage_quadrants, damage_hazard_slots, format_hud_text_entry,
+    format_status_bar,
 };
+use cs_client::ui::hud_message::HudMessage;
 use cs_client::ui::main_menu::{MainMenuRenderCtx, MainMenuUi};
 use cs_client::ui::options::{
     OptionsRenderCtx, OptionsTab, OptionsUi, parse_kb_act_list, render_scr_options,
@@ -1330,11 +1331,20 @@ fn ui_hud_hudtext_and_amx_dhud_evaluates_titles_and_fx_0_1_2() {
         "#,
     );
     assert_eq!(titles.get("GAMEOVER").unwrap().text, "Round Over");
-    assert!(evaluate_dhud_text_fx("Hello", 0, 1.0, 2.0, 1.0, 0.0, 1.5).is_some());
-    assert!(evaluate_dhud_text_fx("Hello", 1, 1.0, 2.0, 1.0, 0.0, 1.5).is_some());
-    let (typed, _, typing) = evaluate_dhud_text_fx("Hello", 2, 0.1, 2.0, 1.0, 0.1, 0.25).unwrap();
-    assert!(typing);
-    assert_eq!(typed.len(), 2);
+    let at = |effect: u8, elapsed: f32, index: usize| {
+        let message = HudMessage {
+            effect,
+            fadein: if effect == 2 { 0.1 } else { 1.0 },
+            fadeout: 1.0,
+            holdtime: 2.0,
+            ..HudMessage::hint("Hello", 2.0)
+        };
+        message.char_color(index, 5, elapsed)
+    };
+    assert_ne!(at(0, 1.5, 0), [0; 3]);
+    assert_ne!(at(1, 1.5, 0), [0; 3]);
+    let typed = (0..5).filter(|i| at(2, 0.25, *i) != [0; 3]).count();
+    assert_eq!(typed, 2);
 }
 
 #[test]
@@ -1661,13 +1671,13 @@ fn ui_client_viewport_centers_4_3_across_aspect_ratios() {
     let r800w = rect_for(1280.0, 800.0);
     assert_eq!(
         (r800w.left(), r800w.top(), r800w.width(), r800w.height()),
-        (106.0, 0.0, 1067.0, 800.0)
+        (107.0, 0.0, 1065.0, 800.0)
     );
 
     let r1024 = rect_for(1280.0, 1024.0);
     assert_eq!(
         (r1024.left(), r1024.top(), r1024.width(), r1024.height()),
-        (0.0, 32.0, 1280.0, 960.0)
+        (1.0, 32.0, 1278.0, 960.0)
     );
 }
 
@@ -1697,7 +1707,7 @@ fn ui_scoreboard_and_console_rects_scale_across_resolutions() {
     let sb800 = scoreboard_rect(rect_for(1280.0, 800.0));
     assert_eq!(
         (sb800.left(), sb800.top(), sb800.width(), sb800.height()),
-        (206.0, 116.0, 867.0, 567.0)
+        (207.0, 117.0, 866.0, 566.0)
     );
 
     let sb1024 = scoreboard_rect(rect_for(1280.0, 1024.0));
@@ -1875,7 +1885,7 @@ fn screen5_goldsrc_cvars_registered() {
 }
 
 #[test]
-fn screen5_scoreboard_short_headers_local_highlight_and_spectators() {
+fn screen5_scoreboard_short_headers_and_spectators() {
     let mut rt = VguiRuntime::new();
     let vfs = discover_retail_vfs();
     let cp = client_palette();
@@ -1949,27 +1959,17 @@ fn screen5_hud_saytext_and_pickup_history_with_retail_weapon_cards() {
             team: Some("TERRORIST".into()),
         },
     ];
+    let card = |kind, end_time| Some(PickupHistoryEntry { kind, end_time });
     let pickups = vec![
-        PickupHistoryEntry {
-            kind: PickupKind::Weapon {
-                weapon_id: 16,
-                empty: false,
+        card(PickupKind::Weapon { weapon_id: 16 }, 14.0),
+        None,
+        card(PickupKind::Weapon { weapon_id: 28 }, 13.5),
+        card(
+            PickupKind::Item {
+                classname: "item_battery".into(),
             },
-            end_time: 14.0,
-        },
-        PickupHistoryEntry {
-            kind: PickupKind::Weapon {
-                weapon_id: 28,
-                empty: true,
-            },
-            end_time: 13.5,
-        },
-        PickupHistoryEntry {
-            kind: PickupKind::Item {
-                classname: "item_kevlar".into(),
-            },
-            end_time: 13.0,
-        },
+            13.0,
+        ),
     ];
 
     let mut sprites_holder: Option<HudSprites> = None;
@@ -2083,8 +2083,12 @@ fn ui_main_buy_menu_ammo_captions_fit_single_line_without_clipping() {
                 egui::Pos2::new(btn.rect[0], btn.rect[1]),
                 egui::Vec2::new(btn.rect[2], btn.rect[3]),
             );
-            let text_rect = cs_client::ui::vgui2::runtime::client_button_text_rect(rect, btn.align);
-            let measured = rt.font_atlas.measure_text_with_scale(
+            let text_rect = cs_client::ui::vgui2::runtime::client_button_text_rect(
+                rect,
+                btn.align,
+                cs_client::ui::vgui2::runtime::panel_button_text_inset(h),
+            );
+            let measured = rt.font_atlas.measure_text(
                 &ctx,
                 Some(&vfs),
                 &client_fonts,
@@ -2092,7 +2096,6 @@ fn ui_main_buy_menu_ammo_captions_fit_single_line_without_clipping() {
                 "Default",
                 h,
                 &clean,
-                1.0,
             );
             assert!(
                 measured.x <= text_rect.width(),

@@ -30,24 +30,24 @@ fn gap_161_tracker_non_yres_exact_tall_and_no_082_shrinkage() {
     // 1. Non-yres TrackerScheme 16px Tahoma must stay at exact 16px at 1080p and 1440p
     //    (must NOT be blown up to 36px at 1080p or 48px at 1440p).
     assert_eq!(
-        VguiFontAtlas::effective_tall("tracker", "Default", &tahoma_16, 1080, true),
+        VguiFontAtlas::effective_tall("tracker", &tahoma_16, 1080, true),
         16.0,
         "GAP-161: TrackerScheme non-yres Default must stay 16px at 1080p"
     );
     assert_eq!(
-        VguiFontAtlas::effective_tall("tracker", "Default", &tahoma_16, 1440, true),
+        VguiFontAtlas::effective_tall("tracker", &tahoma_16, 1440, true),
         16.0,
         "GAP-161: TrackerScheme non-yres Default must stay 16px at 1440p"
     );
     assert_eq!(
-        VguiFontAtlas::effective_tall("tracker", "DefaultBold", &tahoma_16, 1080, true),
+        VguiFontAtlas::effective_tall("tracker", &tahoma_16, 1080, true),
         16.0,
         "GAP-161: TrackerScheme non-yres DefaultBold must stay 16px at 1080p"
     );
 
     // ClientScheme Title without yres still scales proportionally with screen_h / 480.
     assert_eq!(
-        VguiFontAtlas::effective_tall("client", "Title", &tahoma_16, 1080, true),
+        VguiFontAtlas::effective_tall("client", &tahoma_16, 1080, true),
         36.0,
         "GAP-161: ClientScheme Title must still scale proportionally at 1080p"
     );
@@ -75,7 +75,7 @@ fn gap_161_tracker_non_yres_exact_tall_and_no_082_shrinkage() {
             .fonts
             .resolve("Default", 1080)
             .expect("retail TrackerScheme.res must define Default");
-        let eff = VguiFontAtlas::effective_tall("tracker", "Default", variant, 1080, true);
+        let eff = VguiFontAtlas::effective_tall("tracker", variant, 1080, true);
         assert_eq!(
             eff, variant.tall,
             "GAP-161: retail TrackerScheme Default effective_tall at 1080p must equal variant.tall"

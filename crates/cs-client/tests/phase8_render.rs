@@ -240,7 +240,9 @@ fn texture_filter_modes_and_pot_mipmaps() {
     let pot_mips = generate_mipmaps_rgba(8, 8, &vec![200u8; 8 * 8 * 4]);
     assert_eq!(pot_mips.len(), 4);
     let npot_mips = generate_mipmaps_rgba(128, 240, &vec![200u8; 128 * 240 * 4]);
-    assert_eq!(npot_mips.len(), 9);
+    // Native size, as retail uploads it (`hw.dll:0x1023d260`): 128x240 down to 2x3, then 1x1.
+    assert_eq!((npot_mips[0].0, npot_mips[0].1), (128, 240));
+    assert_eq!(npot_mips.len(), 8);
 }
 
 #[test]

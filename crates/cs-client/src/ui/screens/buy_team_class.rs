@@ -11,7 +11,11 @@ use egui::{Color32, Key, Pos2, Rect, ScrollArea, Stroke, Vec2};
 
 use crate::ui::vgui2::VguiRuntime;
 use crate::ui::vgui2::controls::draw_vgui_image_panel;
-use crate::ui::vgui2::runtime::{VguiLayoutNode, modal_backdrop, scheme_color_or};
+use crate::ui::vgui2::font_atlas::VguiTextDrawOpts;
+use crate::ui::vgui2::runtime::{
+    BUTTON_TEXT_INSET, VguiLayoutNode, modal_backdrop, paint_button_border,
+    panel_button_text_inset, scheme_color_or,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VguiMenuKind {
@@ -139,6 +143,8 @@ pub struct BuyClassTeamMenuUi {
     pub active_res: Option<String>,
     pub hovered_class: Option<String>,
     pub focus_index: usize,
+    /// An arrow or Tab moved the focus; only then a button is highlighted without the mouse.
+    key_focus: bool,
     cached_preview: Option<(String, ClassResPanel)>,
     map_scroll_y: f32,
 }
@@ -170,6 +176,7 @@ impl BuyClassTeamMenuUi {
             self.active_res = Some(path.to_string());
             self.hovered_class = None;
             self.focus_index = 0;
+            self.key_focus = false;
             self.map_scroll_y = 0.0;
         }
     }
@@ -180,6 +187,7 @@ impl BuyClassTeamMenuUi {
         self.active_res = Some(path.to_string());
         self.hovered_class = None;
         self.focus_index = 0;
+        self.key_focus = false;
         self.map_scroll_y = 0.0;
     }
 
@@ -202,6 +210,7 @@ impl BuyClassTeamMenuUi {
         self.active_res = None;
         self.hovered_class = None;
         self.focus_index = 0;
+        self.key_focus = false;
         self.map_scroll_y = 0.0;
     }
 
@@ -224,6 +233,7 @@ impl BuyClassTeamMenuUi {
             self.active_res = Some(sub_res);
             self.hovered_class = None;
             self.focus_index = 0;
+            self.key_focus = false;
             return None;
         }
         self.close();
@@ -254,6 +264,8 @@ impl BuyClassTeamMenuUi {
         let mut out_cmd: Option<String> = None;
 
         egui::Area::new(egui::Id::unique("cs16_vgui_buy_team_class"))
+            // Retail shows a menu at once.
+            .fade_in(false)
             .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
@@ -317,18 +329,11 @@ impl BuyClassTeamMenuUi {
                     }
                     match n.kind {
                         ControlKind::Divider => {
-                            let div_rect = if n.rect[2] <= n.rect[3] {
-                                Rect::from_min_size(
-                                    Pos2::new(n.rect[0].round(), n.rect[1].round()),
-                                    Vec2::new(1.0, n.rect[3].round().max(1.0)),
-                                )
-                            } else {
-                                Rect::from_min_size(
-                                    Pos2::new(n.rect[0].round(), n.rect[1].round()),
-                                    Vec2::new(n.rect[2].round().max(1.0), 1.0),
-                                )
-                            };
-                            ui.painter().rect_filled(div_rect, 0.0, border_col);
+                            let line = Rect::from_min_size(
+                                Pos2::new(n.rect[0], n.rect[1]),
+                                Vec2::new(n.rect[2].max(1.0), n.rect[3].max(1.0)),
+                            );
+                            paint_button_border(ui.painter(), line, border_col);
                         }
                         ControlKind::Label => {
                             if n.label.is_empty() || n.label.starts_with('#') {
@@ -344,7 +349,7 @@ impl BuyClassTeamMenuUi {
                                 || n.field_name.eq_ignore_ascii_case("joinClass");
                             let font_name = if is_title { "Title" } else { "Default" };
                             let col = if is_title { title_col } else { label_col };
-                            runtime.font_atlas.paint_text_with_scale(
+                            runtime.font_atlas.paint_text(
                                 ui.painter(),
                                 ctx,
                                 b.vfs,
@@ -355,9 +360,10 @@ impl BuyClassTeamMenuUi {
                                 rect,
                                 &n.label,
                                 col,
-                                n.align,
-                                false,
-                                if is_title { s } else { 1.0 },
+                                VguiTextDrawOpts {
+                                    align: n.align,
+                                    ..VguiTextDrawOpts::default()
+                                },
                             );
                         }
                         ControlKind::Button | ControlKind::MouseOverPanelButton => {
@@ -445,6 +451,11 @@ impl BuyClassTeamMenuUi {
                         self.focus_index = 0;
                     }
                     match key_action {
+                        // The first arrow or Tab only shows the focus.
+                        KeyNav::Next | KeyNav::Prev if !self.key_focus => {
+                            self.key_focus = true;
+                            self.hovered_class = Some(buttons[self.focus_index].field_name.clone());
+                        }
                         KeyNav::Next => {
                             self.focus_index = (self.focus_index + 1) % buttons.len();
                             self.hovered_class = Some(buttons[self.focus_index].field_name.clone());
@@ -499,13 +510,20 @@ impl BuyClassTeamMenuUi {
                         &btn.label,
                         btn.default_button,
                         btn.enabled,
-                        idx == self.focus_index,
+                        // Nothing is armed until the mouse or a key picks a button.
+                        self.key_focus && idx == self.focus_index,
                         unaffordable,
                         font_name,
                         btn.align,
                         screen_h,
+                        if btn.kind == ControlKind::MouseOverPanelButton {
+                            panel_button_text_inset(screen_h)
+                        } else {
+                            BUTTON_TEXT_INSET
+                        },
                     );
                     if resp.hovered() {
+                        self.key_focus = false;
                         self.focus_index = idx;
                         self.hovered_class = Some(btn.field_name.clone());
                     }
@@ -633,7 +651,7 @@ impl BuyClassTeamMenuUi {
                                                     Pos2::new(alloc.left(), y),
                                                     Vec2::new(alloc.width(), line_h + 4.0),
                                                 );
-                                                runtime.font_atlas.paint_text_with_scale(
+                                                runtime.font_atlas.paint_text(
                                                     &clipped,
                                                     ctx,
                                                     b.vfs,
@@ -644,9 +662,10 @@ impl BuyClassTeamMenuUi {
                                                     line_r,
                                                     line,
                                                     map_col,
-                                                    TextAlignment::NorthWest,
-                                                    false,
-                                                    1.0,
+                                                    VguiTextDrawOpts {
+                                                        align: TextAlignment::NorthWest,
+                                                        ..VguiTextDrawOpts::default()
+                                                    },
                                                 );
                                             }
                                         })
@@ -714,7 +733,7 @@ impl BuyClassTeamMenuUi {
                             let min_lh = if lbl.small_font { 12.0 } else { 14.0 };
                             let line_h = runtime
                                 .font_atlas
-                                .measure_text_with_scale(
+                                .measure_text(
                                     ctx,
                                     b.vfs,
                                     &client_fonts,
@@ -722,7 +741,6 @@ impl BuyClassTeamMenuUi {
                                     fname,
                                     screen_h,
                                     "Ay",
-                                    1.0,
                                 )
                                 .y
                                 .max(min_lh);
@@ -745,7 +763,7 @@ impl BuyClassTeamMenuUi {
                                     Pos2::new(lr.left(), y),
                                     Vec2::new(max_w, line_h),
                                 );
-                                runtime.font_atlas.paint_text_with_scale(
+                                runtime.font_atlas.paint_text(
                                     ui.painter(),
                                     ctx,
                                     b.vfs,
@@ -756,9 +774,10 @@ impl BuyClassTeamMenuUi {
                                     line_rect,
                                     line,
                                     col,
-                                    TextAlignment::NorthWest,
-                                    false,
-                                    1.0,
+                                    VguiTextDrawOpts {
+                                        align: TextAlignment::NorthWest,
+                                        ..VguiTextDrawOpts::default()
+                                    },
                                 );
                             }
                         }
@@ -1063,7 +1082,7 @@ fn wrap_preview_lines(
             }
             let candidate = format!("{current} {word}");
             let w = font_atlas
-                .measure_text_with_scale(
+                .measure_text(
                     ctx,
                     vfs,
                     scheme_fonts,
@@ -1071,7 +1090,6 @@ fn wrap_preview_lines(
                     font_name,
                     screen_h,
                     &candidate,
-                    1.0,
                 )
                 .x;
             if w <= max_width {

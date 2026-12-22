@@ -13,7 +13,7 @@ use glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
 use crate::render::lighting::{
-    GpuLightsUniform, TextureFilterMode, TextureUploadConfig, create_sampler,
+    GpuLightsUniform, TextureFilterMode, TextureKind, TextureUploadConfig, create_sampler,
     upload_rgba_texture_mipmapped_with_config,
 };
 use crate::render::scene::{BrushDraw, EntRenderMode};
@@ -129,8 +129,12 @@ pub struct BspDrawParams {
     pub lightgamma: f32,
     pub brightness: f32,
     pub gl_overbright: bool,
+    /// Without effect, as in retail on every GPU with non-power-of-two textures (see
+    /// [`TextureUploadConfig`]).
     pub gl_picmip: i32,
+    /// Without effect, see `gl_picmip`.
     pub gl_max_size: u32,
+    /// Without effect, see `gl_picmip`.
     pub gl_round_down: i32,
     pub software_mode: bool,
     pub time_sec: f32,
@@ -1005,7 +1009,11 @@ impl BspRenderer {
         let mut tex_bgs = Vec::with_capacity(map.textures.len());
         for tex in &map.textures {
             let tex_cfg = TextureUploadConfig {
-                alpha_weighted_mips: tex.alpha_test,
+                kind: if tex.alpha_test {
+                    TextureKind::Masked
+                } else {
+                    TextureKind::Opaque
+                },
                 ..default_tex_cfg
             };
             let view = upload_rgba_texture_mipmapped_with_config(
@@ -1227,7 +1235,11 @@ impl BspRenderer {
             map.tex_bgs.clear();
             for tex in &map.textures_raw {
                 let per_tex_cfg = TextureUploadConfig {
-                    alpha_weighted_mips: tex.alpha_test,
+                    kind: if tex.alpha_test {
+                        TextureKind::Masked
+                    } else {
+                        TextureKind::Opaque
+                    },
                     ..tex_cfg
                 };
                 let view = upload_rgba_texture_mipmapped_with_config(
@@ -2548,14 +2560,21 @@ mod gap_137_tests {
 
     #[test]
     fn gap_137_masked_fence_mips_keep_edges_without_black_bleed() {
-        use crate::render::lighting::build_mip_level_alpha_weighted;
+        use crate::render::lighting::prepare_texture_mips;
         // 2x2 block: one opaque white texel, three transparent black ones.
         let src = [
             255, 255, 255, 255, 0, 0, 0, 0, //
             0, 0, 0, 0, 0, 0, 0, 0,
         ];
-        let (w, h, mip) = build_mip_level_alpha_weighted(&src, 2, 2);
-        assert_eq!((w, h), (1, 1));
+        // `hw.dll:0x1023ac40` gives the transparent texels the colour of the opaque one first, so
+        // the plain average keeps it.
+        let cfg = TextureUploadConfig {
+            kind: TextureKind::Masked,
+            mipmaps: true,
+        };
+        let mips = prepare_texture_mips(2, 2, &src, None, cfg);
+        let (w, h, mip) = &mips[1];
+        assert_eq!((*w, *h), (1, 1));
         assert_eq!(&mip[..3], &[255, 255, 255], "opaque colour is not darkened");
         assert_eq!(mip[3], 63, "alpha is the plain average");
     }

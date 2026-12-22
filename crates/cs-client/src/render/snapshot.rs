@@ -20,13 +20,17 @@ pub fn bmp24(rows: &[u8], stride: usize, w: u32, h: u32, bgra: bool) -> Vec<u8> 
     out.resize(54 + size, 0);
     let src = rows.chunks(stride).take(h as usize);
     for (dst, src) in out[54..].chunks_exact_mut(row_len).rev().zip(src) {
-        for (d, s) in dst.chunks_exact_mut(3).zip(src.chunks_exact(4)) {
-            let px = if bgra {
+        for (d, s) in dst
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(src.as_chunks::<4>().0)
+        {
+            *d = if bgra {
                 [s[0], s[1], s[2]]
             } else {
                 [s[2], s[1], s[0]]
             };
-            d.copy_from_slice(&px);
         }
     }
     out
