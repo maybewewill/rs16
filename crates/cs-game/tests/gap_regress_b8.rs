@@ -444,11 +444,11 @@ fn gap_048_shield_dropper_grace_2s() {
 }
 
 // ============================================================================
-// GAP-050: WaterMove FL_INWATER reset, lava 0.2s & slime 1.0s dmgtime gating
+// GAP-050: WaterMove FL_INWATER reset, lava and slime hurt with every command (mp.dll 0x100a5954)
 // ============================================================================
 
 #[test]
-fn gap_050_water_move_lava_and_slime_throttle_and_inwater_reset() {
+fn gap_050_water_move_lava_and_slime_hurt_every_command_and_inwater_reset() {
     let mut b = Bench::stub_without_moves(stub_spawns());
     b.step(4);
     b.run(|game, eng| {
@@ -487,133 +487,50 @@ fn gap_050_water_move_lava_and_slime_throttle_and_inwater_reset() {
         );
     });
 
-    // 2. Lava: first entry resets stale dmgtime, deals waterlevel * 10 = 20, sets dmgtime = time + 0.2.
-    b.run(move |game, eng| {
-        let p0 = eng.client_edict(0);
-        let now = eng.time() as f32;
-        {
-            let v = eng.ent_mut(p0).unwrap();
+    // 2. Lava waits for `dmgtime`, which the first command in the water starts over, and then
+    // hurts waterlevel * 10 with every command: retail never moves `dmgtime` on.
+    let hurt = |b: &mut Bench, watertype: i32, commands: u32| {
+        b.run(move |game, eng| {
+            let p0 = eng.client_edict(0);
+            for _ in 0..commands {
+                let v = eng.ent_mut(p0).unwrap();
+                v.waterlevel = 2;
+                v.watertype = watertype;
+                run_cmd(game, eng, 0, &idle_cmd(), 0);
+            }
+            let v = eng.ent(p0).unwrap();
+            assert_ne!(v.flags & FL_INWATER, 0, "in the water sets FL_INWATER");
+            (v.health, v.dmgtime, eng.time() as f32)
+        })
+    };
+    let dry_with_dmgtime = |b: &mut Bench, dmgtime: f32| {
+        b.run(move |game, eng| {
+            game.state_mut().players[0].as_mut().unwrap().health = 100.0;
+            let v = eng.ent_mut(eng.client_edict(0)).unwrap();
             v.health = 100.0;
-            v.waterlevel = 2;
-            v.watertype = CONTENT_LAVA;
             v.flags &= !FL_INWATER;
-            v.dmgtime = 9999.0;
-        }
-        run_cmd(game, eng, 0, &idle_cmd(), 0);
-        let v = eng.ent(p0).unwrap();
-        assert_ne!(v.flags & FL_INWATER, 0, "entering lava must set FL_INWATER");
-        assert_eq!(
-            v.health, 80.0,
-            "first frame in waterlevel=2 lava must deal 20 damage"
-        );
-        assert!(
-            (v.dmgtime - (now + 0.2)).abs() < 0.05,
-            "lava must set dmgtime = time + 0.2, got {} vs {}",
-            v.dmgtime,
-            now + 0.2
-        );
-    });
-    // Next 10 ticks (0.10s < 0.20s) in lava must NOT deal additional damage.
-    for _ in 0..10 {
-        b.run(move |game, eng| {
-            let p0 = eng.client_edict(0);
-            if let Some(v) = eng.ent_mut(p0) {
-                v.waterlevel = 2;
-                v.watertype = CONTENT_LAVA;
-            }
-            run_cmd(game, eng, 0, &idle_cmd(), 0);
+            v.dmgtime = dmgtime;
         });
-        b.step(1);
-    }
-    b.run(|_, eng| {
-        let hp = eng.ent(eng.client_edict(0)).unwrap().health;
-        assert_eq!(
-            hp, 80.0,
-            "lava must throttle to 0.2s intervals, not deal 400-1000 DPS per usercmd"
-        );
-    });
-    // Advance past 0.2s -> next lava tick deals another 20 damage (hp 60).
-    b.step(15);
-    b.run(move |game, eng| {
-        let p0 = eng.client_edict(0);
-        if let Some(v) = eng.ent_mut(p0) {
-            v.waterlevel = 2;
-            v.watertype = CONTENT_LAVA;
-        }
-        run_cmd(game, eng, 0, &idle_cmd(), 0);
-        assert_eq!(
-            eng.ent(p0).unwrap().health,
-            60.0,
-            "lava must deal next 20 damage tick after 0.2s elapsed"
-        );
-    });
+    };
+    dry_with_dmgtime(&mut b, 9999.0);
+    let (health, dmgtime, _) = hurt(&mut b, CONTENT_LAVA, 1);
+    assert_eq!((health, dmgtime), (100.0, 0.0), "a stale dmgtime holds it");
+    let (health, dmgtime, _) = hurt(&mut b, CONTENT_LAVA, 1);
+    assert_eq!((health, dmgtime), (80.0, 0.0));
+    let (health, ..) = hurt(&mut b, CONTENT_LAVA, 2);
+    assert_eq!(health, 40.0, "20 with every command");
 
-    // 3. Slime: exit water to clear FL_INWATER, enter slime with stale dmgtime -> 8 dmg, gated 1.0s.
-    b.run(move |game, eng| {
-        let p0 = eng.client_edict(0);
-        {
-            let v = eng.ent_mut(p0).unwrap();
-            v.waterlevel = 0;
-        }
-        run_cmd(game, eng, 0, &idle_cmd(), 0);
-        let now = eng.time() as f32;
-        if let Some(p) = game.state_mut().players[0].as_mut() {
-            p.health = 100.0;
-        }
-        {
-            let v = eng.ent_mut(p0).unwrap();
-            v.health = 100.0;
-            v.waterlevel = 2;
-            v.watertype = CONTENT_SLIME;
-            v.dmgtime = 9999.0;
-        }
-        run_cmd(game, eng, 0, &idle_cmd(), 0);
-        let v = eng.ent(p0).unwrap();
-        assert_eq!(
-            v.health, 92.0,
-            "first frame in waterlevel=2 slime must deal 8 damage"
-        );
-        assert!(
-            (v.dmgtime - (now + 1.0)).abs() < 0.05,
-            "slime must set dmgtime = time + 1.0, got {} vs {}",
-            v.dmgtime,
-            now + 1.0
-        );
-    });
-    // Next 30 ticks (0.30s < 1.0s) must deal 0 slime damage.
-    for _ in 0..30 {
-        b.run(move |game, eng| {
-            let p0 = eng.client_edict(0);
-            if let Some(v) = eng.ent_mut(p0) {
-                v.waterlevel = 2;
-                v.watertype = CONTENT_SLIME;
-            }
-            run_cmd(game, eng, 0, &idle_cmd(), 0);
-        });
-        b.step(1);
-    }
-    b.run(|_, eng| {
-        assert_eq!(
-            eng.ent(eng.client_edict(0)).unwrap().health,
-            92.0,
-            "slime must throttle to 1.0s interval"
-        );
-    });
-    // Advance past 1.0s -> deals next 8 damage tick (hp 84).
-    b.step(80);
-    b.run(move |game, eng| {
-        let p0 = eng.client_edict(0);
-        if let Some(v) = eng.ent_mut(p0) {
-            v.waterlevel = 2;
-            v.watertype = CONTENT_SLIME;
-        }
-        run_cmd(game, eng, 0, &idle_cmd(), 0);
-        assert_eq!(
-            eng.ent(p0).unwrap().health,
-            84.0,
-            "slime must deal next 8 damage tick after 1.0s elapsed"
-        );
-    });
+    // 3. Slime moves `dmgtime` on but never looks at it: waterlevel * 4 with every command.
+    dry_with_dmgtime(&mut b, 9999.0);
+    let (health, dmgtime, _) = hurt(&mut b, CONTENT_SLIME, 1);
+    assert_eq!(
+        (health, dmgtime),
+        (92.0, 0.0),
+        "coming in starts dmgtime over"
+    );
+    let (health, dmgtime, now) = hurt(&mut b, CONTENT_SLIME, 3);
+    assert_eq!(health, 68.0, "8 with every command");
+    assert_eq!(dmgtime, now + 1.0);
 }
 
 // ============================================================================

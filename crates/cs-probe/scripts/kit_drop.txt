@@ -1,27 +1,12 @@
-# A counter-terrorist with a defusal kit is shot dead: what lies on the ground.
+# A counter-terrorist with a defusal kit dies: what the purchase sends and what lies on the ground.
 team ct
 sync 1400
-othersync 1700
-cvar mp_friendlyfire 1 0
 goto 256 2180
 goto 200 2300 1
-park 384 2420 1
-expect damage
 
 look 0 0
-other look 1 213.1
 wait 20
-press forward 10
-wait 100
 cmd defuser
-wait 20
-other cmd awp
-wait 200
-other tap attack 3
-wait 170
-other tap attack 3
-wait 170
-other tap attack 3
-wait 170
-other tap attack 3
-wait 200
+wait 80
+cmd kill
+wait 300

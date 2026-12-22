@@ -1,0 +1,17 @@
+# The player shoots a teammate dead: 3300 less, the warnings, one frag taken away.
+team t
+other t
+cvar mp_friendlyfire 1 0
+sync 2200
+goto -600 -760 1
+park -900 -760 1
+
+look 0 180
+wait 50
+weapon glock18
+wait 150
+repeat 24
+press attack 2
+wait 28
+end
+wait 300

@@ -194,9 +194,13 @@ fn sound_id(b: &mut Bench, sample: &str) -> u16 {
 }
 
 fn plant_bomb_at_zone(b: &mut Bench, slot: u8) -> EdictId {
+    plant_bomb_at(b, slot, ZONE_AT)
+}
+
+fn plant_bomb_at(b: &mut Bench, slot: u8, at: Vec3) -> EdictId {
     b.run(move |game, eng| {
         let id = eng.client_edict(slot);
-        eng.set_origin(id, ZONE_AT);
+        eng.set_origin(id, at);
         eng.ent_mut(id).unwrap().flags |= FL_ONGROUND;
         game.set_next_attack(slot, 0.0);
     });
@@ -626,6 +630,62 @@ fn ct_defuses_in_ten_or_five_seconds_and_t_cannot() {
         (490..=550).contains(&defused_frames),
         "defuser kit should finish at ~5 s (500 frames), took {defused_frames}"
     );
+}
+
+/// The bomb fires its site's target 0.1 s before its own blast. The crates of de_dust2 that blow
+/// up then may kill the last terrorist, and the bomb still wins the round (measured on HLDS).
+#[test]
+fn a_planter_killed_by_the_sites_explosion_still_wins_the_round() {
+    let site = Vec3::new(1000.0, 1000.0, 0.0);
+    let mut b = bomb_arena(vec![
+        entity(&[
+            ("classname", "func_bomb_target"),
+            ("origin", "1000 1000 0"),
+            ("target", "crates"),
+        ]),
+        entity(&[
+            ("classname", "env_explosion"),
+            ("targetname", "crates"),
+            ("origin", "1000 1000 0"),
+            ("iMagnitude", "200"),
+        ]),
+    ]);
+    b.run(move |game, eng| {
+        eng.set_cvar("mp_c4timer", "10");
+        game.restart_round_now(eng);
+        game.end_freeze_period(eng);
+        eng.set_origin(eng.client_edict(0), site);
+        eng.set_origin(eng.client_edict(1), Vec3::new(3000.0, 0.0, 0.0));
+        ensure_c4(game, eng, 0);
+    });
+    plant_bomb_at(&mut b, 0, site);
+    b.probe.clear_messages();
+    let mut died = None;
+    let mut bombed = None;
+    for step in 0..1100 {
+        b.step(1);
+        let (alive, target_bombed) = b.run(|game, _| {
+            let g = game.state();
+            (g.players[0].as_ref().unwrap().alive, g.rules.target_bombed)
+        });
+        if !alive {
+            died.get_or_insert(step);
+        }
+        if target_bombed {
+            bombed.get_or_insert(step);
+        }
+    }
+    let (died, bombed) = (
+        died.expect("the crates kill"),
+        bombed.expect("the bomb blows"),
+    );
+    assert!(died < bombed, "killed at {died}, bombed at {bombed}");
+    let texts = text_msgs(&b);
+    assert!(
+        texts.iter().any(|(_, t)| t == "#Target_Bombed"),
+        "{texts:?}"
+    );
+    assert!(!texts.iter().any(|(_, t)| t == "#CTs_Win"), "{texts:?}");
 }
 
 #[test]

@@ -490,6 +490,36 @@ fn gap_062_health_info_and_account_go_to_living_teammates_and_hide_from_enemies(
     assert!(!accounts(&b, t1, id).contains(&4321));
 }
 
+/// `CBasePlayer::Spawn` puts the timer of the 5 seconds at the time of the spawn (mp.dll
+/// 0x100a0275), so an update follows every spawn at once and the next ones count from it.
+#[test]
+fn a_spawn_starts_the_health_and_account_timer_over() {
+    let mut b = MultiBench::new(4, Vec::new());
+    let ct = b.join("Ct");
+    let mate = b.join("Mate");
+    b.act(move |game, eng| {
+        assert!(game.spawn_player(eng, ct as u8, Team::Ct, 0));
+        assert!(game.spawn_player(eng, mate as u8, Team::Ct, 0));
+    });
+    let id = (ct + 1) as u8;
+    // Three seconds into the five.
+    b.step(frames(3.0));
+    b.clear();
+    b.act(move |game, eng| {
+        assert!(game.spawn_player(eng, ct as u8, Team::Ct, 0));
+    });
+    b.step(frames(0.5));
+    assert_eq!(health_infos(&b, mate, id), [100], "told after the spawn");
+    b.clear();
+    b.step(frames(3.5));
+    assert!(
+        health_infos(&b, mate, id).is_empty(),
+        "the old five seconds are forgotten"
+    );
+    b.step(frames(2.0));
+    assert_eq!(health_infos(&b, mate, id), [100]);
+}
+
 /// `mp_scoreboard_showhealth 4` shows everyone's health to everyone.
 #[test]
 fn gap_062_scoreboard_setting_four_shows_enemy_health() {

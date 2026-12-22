@@ -14,7 +14,7 @@ mod common;
 
 use common::{Bench, command, commands_of, entity, spawns};
 use cs_assets::bsp::Entity;
-use cs_engine::consts::{FL_ONGROUND, SOLID_TRIGGER};
+use cs_engine::consts::{EF_NODRAW, FL_ONGROUND, SOLID_TRIGGER};
 use cs_engine::{EdictId, EngineApi, GameDll, ServerConfig, ServerMap};
 use cs_game::CsGame;
 use cs_game::player::{Team, dmg};
@@ -482,6 +482,14 @@ fn defuser_purchase_as_regamedll() {
         sprite_name: "defuser".to_string(),
         color: GREEN,
     }));
+    // The scoreboard is told of the kit (flag 8) after the item status, as mp.dll
+    // 0x10060c8e..0x10060c9a does.
+    let at = |want: &CsUserMsg| msgs.iter().position(|m| m == want);
+    let told = at(&CsUserMsg::ScoreAttrib {
+        player_id: 1,
+        flags: 8,
+    });
+    assert!(told.is_some() && at(&CsUserMsg::ItemStatus(2)) < told);
 
     // Buying NVG alongside defuser combines bits (1 | 2 = 3).
     b.probe.clear_messages();
@@ -570,10 +578,21 @@ fn defuser_drops_at_death() {
         sprite_name: "defuser".to_string(),
         color: None,
     }));
+    assert!(
+        !msgs.contains(&CsUserMsg::BarTime(0)),
+        "only one who was defusing has a bar to clear (mp.dll 0x10099cbb)"
+    );
 
     let kits = find_class(&mut b, "item_thighpack");
     assert_eq!(kits.len(), 1);
     let kit_id = kits[0];
+    b.run(move |_, eng| {
+        assert_ne!(
+            eng.ent(kit_id).unwrap().effects & EF_NODRAW,
+            0,
+            "nobody sees a dropped kit (GiveNamedItem, mp.dll 0x10097496)"
+        );
+    });
 
     // Terrorist cannot pick up `item_thighpack`.
     b.run(move |game, eng| {

@@ -61,6 +61,8 @@ pub const CHAR_TEX_FLESH: u8 = b'F';
 
 /// `BLOOD_COLOR_RED` (`util.h`), the player's `m_bloodColor`.
 pub const BLOOD_COLOR_RED: u8 = 247;
+/// The palette colour of [`blood_splat`]'s jet.
+const BLOOD_STREAM_COLOR: u8 = 223;
 
 /// `DECAL_*` (`decals.h`): the number of a decal in the game's table.
 pub mod decal_number {
@@ -267,6 +269,24 @@ pub fn blood_drips(eng: &mut EngineApi<'_>, origin: Vec3, color: u8, amount: i32
 /// `SpawnBlood(vecSpot, bloodColor, flDamage)`.
 pub fn spawn_blood(eng: &mut EngineApi<'_>, spot: Vec3, color: u8, damage: f32) {
     blood_drips(eng, spot, color, damage as i32);
+}
+
+/// `CBaseMonster::BloodSplat` (`mp.dll` 0x100690c0): a jet of blood (`TE_BLOODSTREAM`) from a
+/// hit in the head, along the shot. The count is a byte: a larger one wraps, as `WRITE_BYTE` does.
+pub(crate) fn blood_splat(
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+    src: Vec3,
+    dir: Vec3,
+    hit_group: i32,
+    velocity: i32,
+) {
+    if hit_group != player::HITGROUP_HEAD {
+        return;
+    }
+    let count = g.random_range(0, 100).wrapping_add(velocity) as u8;
+    let te = tempent::blood_stream(src, dir, BLOOD_STREAM_COLOR, count);
+    eng.send_temp_entity(MsgDest::Pvs(src), &te);
 }
 
 /// `CBaseEntity::IsBSPModel` (`rg_cbase.h:103`, read 2026-11-22): `pev->solid == SOLID_BSP ||

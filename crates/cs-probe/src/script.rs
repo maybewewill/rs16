@@ -28,6 +28,7 @@
 //! look PITCH YAW       absolute view angles
 //! turn DPITCH DYAW     degrees added per command (`turn 0 0` stops)
 //! cmd TEXT             string command, sent with the next command
+//! impulse N            impulse N (100: flashlight) with the next command
 //! weapon NAME          `weapon_NAME` and `weaponselect` with the next command
 //! repeat N ... end
 //! other WHAT ...       `hold`, `release`, `look`, `turn`, `cmd` or `weapon` of the observer,
@@ -51,7 +52,7 @@ const WALK_SPEED: f32 = 130.0;
 /// Default netchan sequence of command 0.
 pub const DEFAULT_SYNC: u32 = 700;
 /// Most commands a script may emit (60 s).
-const MAX_COMMANDS: usize = 6000;
+const MAX_COMMANDS: usize = 8000;
 
 const IN_ATTACK: u16 = 1;
 const IN_JUMP: u16 = 1 << 1;
@@ -157,6 +158,8 @@ struct Input {
     yaw: f32,
     turn: (f32, f32),
     strings: Vec<String>,
+    /// `impulse` of the next command.
+    impulse: u8,
     select: u8,
     /// Buttons held for a number of further commands.
     taps: BTreeMap<String, usize>,
@@ -201,6 +204,7 @@ impl Input {
                 .filter_map(|n| button(n))
                 .fold(0, |a, b| a | b),
             weaponselect: std::mem::take(&mut self.select),
+            impulse: std::mem::take(&mut self.impulse),
             ..Default::default()
         };
         self.pitch += self.turn.0;
@@ -239,6 +243,7 @@ impl Input {
                 }
                 self.strings.push(text);
             }
+            "impulse" => self.impulse = number(rest.first().copied())?,
             "weapon" => {
                 let name = rest.first().copied().unwrap_or("");
                 let id = WEAPONS
@@ -531,6 +536,13 @@ mod tests {
     }
 
     #[test]
+    fn an_impulse_goes_out_once() {
+        let s = parse("wait 1\nimpulse 100\nwait 2\n").unwrap();
+        let sent: Vec<u8> = s.steps.iter().map(|s| s.cmd.impulse).collect();
+        assert_eq!(sent, [0, 100, 0]);
+    }
+
+    #[test]
     fn bad_scripts_are_refused_with_the_line() {
         for (text, needle) in [
             ("", "no command"),
@@ -539,7 +551,7 @@ mod tests {
             ("wait 1\ngoto 1 2", "after the timeline"),
             ("repeat 2\nwait 1", "without `end`"),
             ("end", "without `repeat`"),
-            ("wait 7000", "more than"),
+            ("wait 8001", "more than"),
             ("repeat 100000\nend\nwait 1", "does not end"),
             ("weapon spoon", "unknown weapon"),
             ("look nan 0", "finite"),

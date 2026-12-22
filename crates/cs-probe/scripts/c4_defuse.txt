@@ -30,4 +30,4 @@ wait 360
 press use 100            # broken off
 wait 60
 press use 1040
-wait 100
+wait 700                 # the next round pays for it

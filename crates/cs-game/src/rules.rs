@@ -202,6 +202,9 @@ pub struct Rules {
     bomb_radius: f32,
     /// `m_bBombDropped`: the C4 is lying dropped on the ground.
     pub bomb_dropped: bool,
+    /// The planted C4 is firing its bomb site's targets from its own think. Its entity is out of
+    /// the edict then, but it still counts as a live bomb (`!m_bJustBlew`).
+    pub(crate) bomb_fires_targets: bool,
     /// `m_bTargetBombed`: the planted C4 exploded this round.
     pub target_bombed: bool,
     /// `m_bBombDefused`: the planted C4 was defused this round.
@@ -289,6 +292,7 @@ impl Default for Rules {
             t_cant_buy: false,
             bomb_radius: 500.0,
             bomb_dropped: false,
+            bomb_fires_targets: false,
             target_bombed: false,
             bomb_defused: false,
             c4_timer: 45,
@@ -1077,7 +1081,7 @@ fn team_extermination_check(g: &mut GameState, eng: &mut EngineApi<'_>, c: &Coun
         && r.num_spawnable_terrorist > 0;
     if both_play {
         if c.alive_terrorist == 0 && c.dead_terrorist != 0 && c.alive_ct > 0 {
-            let mut nowin = false;
+            let mut nowin = g.rules.bomb_fires_targets;
             let mut cursor = None;
             while let Some(id) = eng.find_by_classname(cursor, "grenade") {
                 cursor = Some(id);
@@ -1732,18 +1736,10 @@ pub(crate) fn restart_round(g: &mut GameState, eng: &mut EngineApi<'_>) {
     g.rules.num_ct = teams::count_team_players(g, Team::Ct);
     g.rules.num_terrorist = teams::count_team_players(g, Team::Terrorist);
 
-    // Reset the dropped bomb on everyone's radar, clear ticking Scenario, and show the round timer on bomb maps.
+    // Reset the dropped bomb on everyone's radar and show the round timer on bomb maps (these two
+    // and nothing else, mp.dll 0x1008ab32).
     if g.rules.map_has_bomb_target {
         eng.send_usermsg(MsgDest::All, &CsUserMsg::BombPickup);
-        eng.send_usermsg(
-            MsgDest::All,
-            &CsUserMsg::Scenario {
-                active: false,
-                sprite: String::new(),
-                alpha: 0,
-                flash: None,
-            },
-        );
         eng.send_usermsg(MsgDest::All, &CsUserMsg::ShowTimer);
     }
     g.rules.bomb_dropped = false;

@@ -1,0 +1,33 @@
+# What the server sends again after `fullupdate`: alive with a kit, armour and the flashlight, with
+# the pistol and with a zoomed scope, faster than the 0.6 s it allows, then dead and as an observer.
+team ct
+sync 1500
+
+look 0 0
+cmd vesthelm
+cmd defuser
+wait 100
+weapon usp
+wait 200
+cmd fullupdate
+wait 100
+impulse 100
+wait 50
+cmd fullupdate
+wait 20
+cmd fullupdate           # too early: ignored
+wait 100
+cmd awp
+wait 300
+press attack2 3
+wait 80
+cmd fullupdate
+wait 100
+cmd kill
+wait 30
+cmd fullupdate
+wait 80
+cmd fullupdate
+wait 200
+cmd fullupdate
+wait 100

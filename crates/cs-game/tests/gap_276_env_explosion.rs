@@ -236,3 +236,27 @@ fn gap_276_spark_showers_up_to_three_unless_nosparks() {
     );
     assert_eq!(max_quiet, 0, "SF_ENVEXPLOSION_NOSPARKS");
 }
+
+/// `CBaseMonster::RadiusDamage` (`mp.dll` 0x1006ba70): a blast over 80 reaches 3.5 times its
+/// damage. HLDS 10210 takes 131 from a player beside de_dust2's crates; a reach of 2.5 took 104.
+#[test]
+fn gap_276_the_blast_reaches_three_and_a_half_times_its_damage() {
+    let mut b = bench(
+        vec![entity(&[
+            ("classname", "env_explosion"),
+            ("targetname", "boom"),
+            ("origin", "0 0 300"),
+            ("iMagnitude", "100"),
+        ])],
+        &[Team::Ct, Team::Ct],
+    );
+    b.run(|game, eng| {
+        let (p0, p1) = (eng.client_edict(0), eng.client_edict(1));
+        eng.set_origin(p0, Vec3::new(0.0, 0.0, 2000.0));
+        eng.set_origin(p1, Vec3::new(279.0, 0.0, 301.0));
+        let expl = eng.find_by_classname(None, "env_explosion").unwrap();
+        game.test_use_entity_by(eng, expl, p0);
+        let victim = game.state().players[1].as_ref().unwrap();
+        assert_eq!(victim.health, 80.0, "100 - 279 / 3.5, truncated, is 20");
+    });
+}

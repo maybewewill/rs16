@@ -547,6 +547,12 @@ pub(crate) fn sync_buy_signal_after_move(g: &mut GameState, eng: &EngineApi<'_>,
 /// For `SIGNAL_BUY`, we also test current buyzone geometry directly so a player who just spawned
 /// or is frozen during `mp_freezetime` always holds `SIGNAL_BUY` immediately from tick 0.
 fn handle_signals(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
+    raise_buy_signal(g, eng, slot);
+    apply_signals(g, eng, slot);
+}
+
+/// Raises [`SIGNAL_BUY`] for a player who stands in a buy zone now.
+fn raise_buy_signal(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     if is_in_buy_zone_now(g, eng, slot)
         && let Some(p) = g
             .players
@@ -555,6 +561,10 @@ fn handle_signals(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     {
         p.signals.signal(SIGNAL_BUY);
     }
+}
+
+/// The rest of `HandleSignals`: what was raised becomes the state, and the icons follow.
+fn apply_signals(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     if !g.rules.map_has_bomb_zone() {
         old_check_bomb_target(g, eng, slot);
     }
@@ -609,6 +619,31 @@ fn handle_signals(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
             zone_icon_clear(g, eng, slot, "vipsafety");
         }
     }
+}
+
+/// The next regular `HandleSignals` is half a second from `now`.
+pub(crate) fn delay_signals(p: &mut crate::player::Player, now: f64) {
+    if now > p.next_handle_signals {
+        p.next_handle_signals = now + HANDLE_SIGNALS_INTERVAL;
+    }
+}
+
+/// The `HandleSignals` of `ForceClientDllUpdate` (`mp.dll 0x100968e0`), right after the one that
+/// took the touched zones: nothing touched the player since, so it is in no zone (no icon, no
+/// buying) until the next regular call. Without a `func_buyzone` the spawn points are looked at
+/// again and the icon stays.
+pub(crate) fn handle_signals_again(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
+    if let Some(p) = g
+        .players
+        .get_mut(usize::from(slot))
+        .and_then(Option::as_mut)
+    {
+        p.shown_zone_signals = p.signals.state();
+    }
+    if !g.rules.map_has_buy_zone() {
+        raise_buy_signal(g, eng, slot);
+    }
+    apply_signals(g, eng, slot);
 }
 
 /// The call `UpdateClientData` makes at its end: `HandleSignals` when `m_tmHandleSignals` has
@@ -945,10 +980,13 @@ pub(crate) fn buy_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, ite
                 return;
             }
             if account >= DEFUSEKIT_PRICE {
-                crate::player::give_defuser(g, eng, slot);
+                // In the order of mp.dll 0x10060bed..0x10060c9a.
+                crate::player::wear_defuser(g, eng, slot);
                 money::add_account(g, eng, slot, -DEFUSEKIT_PRICE, true);
                 // Vanilla (`!REGAMEDLL_FIXES`): `CHAN_ITEM` rather than `CHAN_VOICE`.
                 item_sound(eng, slot, "items/kevlar.wav");
+                crate::player::send_defuser_status(g, eng, slot);
+                crate::messages::set_scoreboard_attributes(g, eng, usize::from(slot));
                 snapshot_rebuy(g, slot);
                 return;
             }

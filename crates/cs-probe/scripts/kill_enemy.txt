@@ -1,0 +1,33 @@
+# The player shoots an enemy: 300 for the kill, the win of the round, the money of the next one.
+team ct
+other t
+cvar mp_startmoney 800 16000
+sync 3800
+othersync 4300
+goto 256 2180
+goto 1320 2280
+goto 1392 2376
+goto 1296 2760
+goto 1248 2712
+goto 1224 2688
+goto 1170 2496 1
+park 24 -672
+park 168 -432
+park 192 72
+park 120 264
+park -192 624
+park -144 1392
+park 0 1464
+park 312 1560
+park 504 2448
+park 1110 2496 1
+
+look 0 180
+wait 50
+weapon usp
+wait 150
+repeat 8
+press attack 2
+wait 38
+end
+wait 700

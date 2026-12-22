@@ -4,7 +4,7 @@
 //!   before `PM_Move` (`PM_AddCorrectGravity` zeroes `basevelocity.z`), across multi-cmd batches.
 //! - GAP-230: `fullupdate` enforces `0.6s` game-side `m_flNextFullUpdate` cooldown
 //!   (`mp.dll:0x100d0968`) and invokes `CBasePlayer::ForceClientDllUpdate` (`mp.dll:0x100968a0`)
-//!   to resend HUD state (`ResetHUD`, `Money`, `RoundTime`, `TeamScore`, `ScoreInfo`).
+//!   to resend HUD state.
 
 #![forbid(unsafe_code)]
 
@@ -83,8 +83,7 @@ fn gap_005_pm_add_correct_gravity_preserves_clbasevelocity_and_multi_cmd_push() 
     );
 }
 
-/// GAP-230: `fullupdate` triggers `ForceClientDllUpdate` (`ResetHUD`, `Money`, `RoundTime`,
-/// `TeamScore`, `ScoreInfo`) and enforces the `0.6s` `m_flNextFullUpdate` cooldown even past
+/// GAP-230: `fullupdate` triggers `ForceClientDllUpdate` (the exact list below) and enforces the `0.6s` `m_flNextFullUpdate` cooldown even past
 /// the engine's `0.45s` cooldown (`mp.dll:0x1006124d..0x100612a7`).
 #[test]
 fn gap_230_fullupdate_force_client_dll_update_resends_hud_and_06s_cooldown() {
@@ -98,27 +97,40 @@ fn gap_230_fullupdate_force_client_dll_update_resends_hud_and_06s_cooldown() {
     b.step(5);
 
     let msgs = b.messages();
-    assert!(
-        msgs.iter().any(|m| matches!(m, CsUserMsg::ResetHud)),
-        "fullupdate must resend ResetHUD, got {msgs:?}"
-    );
-    assert!(
-        msgs.iter().any(|m| matches!(m, CsUserMsg::Money { .. })),
-        "fullupdate must resend Money, got {msgs:?}"
-    );
-    assert!(
-        msgs.iter().any(|m| matches!(m, CsUserMsg::RoundTime(_))),
-        "fullupdate must resend RoundTime, got {msgs:?}"
-    );
-    assert!(
-        msgs.iter()
-            .any(|m| matches!(m, CsUserMsg::TeamScore { .. })),
-        "fullupdate must resend TeamScore, got {msgs:?}"
-    );
-    assert!(
-        msgs.iter()
-            .any(|m| matches!(m, CsUserMsg::ScoreInfo { .. })),
-        "fullupdate must resend ScoreInfo, got {msgs:?}"
+    // The list and its order as HLDS sends it (cs-probe script `fullupdate`): no `HideWeapon`,
+    // `SetFOV`, `AmmoX`, `FlashBat` or `ScoreInfo`, and `CurWeapon` for the first weapon only.
+    // (The map of the test has no buy zone, whose icon HLDS hides here until the next look.)
+    let names: Vec<&str> = msgs
+        .iter()
+        .map(|m| match m {
+            CsUserMsg::ResetHud => "ResetHUD",
+            CsUserMsg::Money { .. } => "Money",
+            CsUserMsg::StatusIcon { .. } => "StatusIcon",
+            CsUserMsg::ScoreAttrib { .. } => "ScoreAttrib",
+            CsUserMsg::RoundTime(_) => "RoundTime",
+            CsUserMsg::TeamScore { .. } => "TeamScore",
+            CsUserMsg::Health(_) => "Health",
+            CsUserMsg::Battery(_) => "Battery",
+            CsUserMsg::Train(_) => "Train",
+            CsUserMsg::CurWeapon { .. } => "CurWeapon",
+            other => panic!("not resent by HLDS: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "ResetHUD",
+            "Money",
+            "StatusIcon",
+            "ScoreAttrib",
+            "RoundTime",
+            "TeamScore",
+            "TeamScore",
+            "Health",
+            "Battery",
+            "Train",
+            "CurWeapon",
+        ]
     );
 
     // Advance 0.50s (past engine's 0.45s cooldown, but STILL inside mp.dll's 0.6s cooldown):

@@ -1,0 +1,43 @@
+# Stabs into the air and into the ground: alone, and at set times after a slash. The stab leaves
+# the idle timer alone, so the 2 s of a slash before it end its picture early.
+team t
+sync 1200
+goto -640 -960
+goto -928 -720
+expect weapon 29
+
+look 0 180
+wait 20
+weapon knife
+wait 200
+press attack2 3          # nothing before it but the idle picture
+wait 260
+press attack 3
+wait 187                 # 1.9 s after the slash
+press attack2 3
+wait 260
+press attack 3
+wait 157                 # 1.6 s
+press attack2 3
+wait 260
+press attack 3
+wait 97                  # 1.0 s
+press attack2 3
+wait 260
+look -60 0               # into the air: a miss
+wait 30
+press attack2 3
+wait 200
+press attack 3
+wait 157
+press attack2 3
+wait 260
+hold duck                # the ground is in reach of a stab from here
+look 89 0
+wait 100
+press attack2 3
+wait 260
+press attack 3
+wait 187
+press attack2 3
+wait 260

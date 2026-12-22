@@ -1,0 +1,13 @@
+# The round clock runs out on a bomb map: the counter-terrorists win, a living terrorist is paid
+# nothing for the round. The first round ends by a suicide, so that the second starts in the
+# measured time.
+team t
+other ct
+cvar mp_startmoney 800 16000
+cvar mp_roundtime 1 5
+sync 1600
+
+look 0 0
+wait 50
+cmd kill
+wait 7200                # 5 s to the next round, 60 s of it, 5 s to the third

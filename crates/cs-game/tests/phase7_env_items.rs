@@ -463,7 +463,8 @@ fn env_explosion_and_spark_shower() {
         );
         create_spark_shower(game.state_mut(), eng, Vec3::new(20.0, 20.0, 20.0), Vec3::Z);
     });
-    b.step(100);
+    // A shower lives 0.5 to 1.5 s.
+    b.step(170);
 
     let mut saw_sparks = false;
     let mut saw_explosion = false;

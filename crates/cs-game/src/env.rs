@@ -9,7 +9,7 @@ use glam::Vec3;
 
 use crate::GameState;
 use crate::entity::{GameEntity, UseType};
-use crate::grenade::radius_damage;
+use crate::grenade::monster_radius_damage;
 use crate::menus::atoi;
 use crate::messages;
 use crate::player::{ATTN_NORM, EF_NODRAW, PITCH_NORM, dmg, player_slot};
@@ -1072,8 +1072,6 @@ const DECAL_SCORCH2: usize = 12;
 enum ExplosionThink {
     #[default]
     None,
-    /// `SUB_CallUseToggle` (`ExplosionCreate`).
-    CallUse,
     /// `CEnvExplosion::Smoke`.
     Smoke,
 }
@@ -1090,8 +1088,9 @@ pub(crate) struct EnvExplosion {
 }
 
 /// `ExplosionCreate(center, angles, owner, magnitude, doDamage = TRUE)`: an `env_explosion` of
-/// `magnitude` owned by `owner` that goes off 0.1 s later (`SUB_CallUseToggle`).
+/// `magnitude` owned by `owner` that goes off at once (`mp.dll` 0x100756bd calls its `Use`).
 pub(crate) fn explosion_create(
+    g: &mut GameState,
     eng: &mut EngineApi<'_>,
     center: Vec3,
     angles: Vec3,
@@ -1110,11 +1109,7 @@ pub(crate) fn explosion_create(
         eng.remove_entity(id);
         return None;
     }
-    ent.next = ExplosionThink::CallUse;
-    let now = eng.time();
-    if let Some(v) = eng.ent_mut(id) {
-        v.nextthink = now + 0.1;
-    }
+    ent.use_(g, eng, id, None, None, UseType::Toggle, 0.0);
     crate::entity::attach(eng, id, Box::new(ent));
     Some(id)
 }
@@ -1139,12 +1134,9 @@ impl GameEntity for EnvExplosion {
         true
     }
 
-    fn think(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
+    fn think(&mut self, _g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
         match std::mem::take(&mut self.next) {
             ExplosionThink::None => {}
-            ExplosionThink::CallUse => {
-                self.use_(g, eng, id, None, None, UseType::Toggle, 0.0);
-            }
             ExplosionThink::Smoke => {
                 let Some((origin, sf)) = eng.ent(id).map(|v| (v.origin, v.spawnflags)) else {
                     return;
@@ -1218,16 +1210,15 @@ impl GameEntity for EnvExplosion {
             &tempent::explosion(origin, sprite, scale, 15, explflag::NONE),
         );
         if sf & SF_EXPL_NODAMAGE == 0 && self.magnitude > 0 {
-            let damage = self.magnitude as f32;
-            radius_damage(
+            // `CBaseMonster::RadiusDamage` (`mp.dll` 0x1006ba70, called at 0x10075df8): it
+            // reaches 3.5 times the damage.
+            monster_radius_damage(
                 g,
                 eng,
                 origin,
+                id,
                 Some(id),
-                None,
-                Some(id),
-                damage,
-                (f64::from(damage) * 2.5) as f32,
+                self.magnitude as f32,
                 dmg::BLAST,
             );
         }

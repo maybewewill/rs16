@@ -1,0 +1,24 @@
+# Money, messages and timing of seven rounds: four lost in a row (the loser bonus grows), one
+# won, one lost again, one won.
+team t
+other ct
+cvar mp_startmoney 800 16000
+cvar mp_freezetime 2 0
+sync 1600
+
+look 0 0
+wait 50
+cmd kill
+wait 850                 # 5 s to the next round, 2 s frozen
+cmd kill
+wait 850
+cmd kill
+wait 850
+cmd kill
+wait 850
+other cmd kill
+wait 850
+cmd kill
+wait 850
+other cmd kill
+wait 750

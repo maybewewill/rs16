@@ -565,6 +565,41 @@ fn bullet_impact_effects_emit_blood_sparks_helmet_and_knife_streak() {
         "flesh hit must emit TE_BLOODSPRITE, got {:?}",
         temp_entities(&b)
     );
+    assert!(
+        !temp_entities(&b).contains(&te::BLOODSTREAM),
+        "only a head hit makes a jet of blood"
+    );
+
+    // 1b. A bare head -> also TE_BLOODSTREAM in colour 223, 0 to 100 more than five times the
+    // damage of 144, in a byte (mp.dll 0x100690c0, seen on HLDS 10210).
+    let mut b = arena();
+    b.probe.clear_messages();
+    b.run(|game, eng| {
+        put(eng, 0, Vec3::ZERO);
+        put(eng, 1, Vec3::new(150.0, 0.0, 0.0));
+        game.test_trace_attack(eng, 1, 0, Some(WeaponId::Ak47), 36.0, HEAD);
+    });
+    b.step(6);
+    let jets: Vec<Vec<u8>> = b
+        .probe
+        .messages()
+        .iter()
+        .filter_map(|m| match m {
+            SvcMessage::TempEntity { te_type, raw } if *te_type == te::BLOODSTREAM => {
+                Some(raw.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(jets.len(), 1, "one jet, got {:?}", temp_entities(&b));
+    let [.., color, count] = jets[0][..] else {
+        panic!("short jet")
+    };
+    assert_eq!(color, 223);
+    assert!(
+        count.wrapping_sub((720 % 256) as u8) <= 100,
+        "count {count}"
+    );
 
     // 2. Helmet headshot on VestHelm target -> TE_STREAK_SPLASH (no blood).
     let mut b = arena();

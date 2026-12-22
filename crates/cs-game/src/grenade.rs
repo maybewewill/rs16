@@ -1000,7 +1000,10 @@ impl Grenade {
             );
 
             if let Some(target) = self.cur_bomb_target {
+                // What blows up here may kill the last terrorist: the bomb is still live then.
+                g.rules.bomb_fires_targets = true;
                 use_entity(g, eng, target, owner, Some(id), UseType::Toggle, 0.0);
+                g.rules.bomb_fires_targets = false;
             }
 
             if let Some(owner_slot) = owner.and_then(|o| player_slot(g, eng, o))
@@ -1810,7 +1813,7 @@ pub(crate) fn screen_shake(
 /// bitsDamageType)` (`basemonster.cpp` 553-559): if `damage > 80`, runs [`radius_damage`] with
 /// radius `damage * 3.5`; otherwise runs [`radius_damage2`] with radius `damage * (RANDOM_FLOAT(0.5, 1.5) + 3)`.
 #[allow(clippy::too_many_arguments)]
-fn monster_radius_damage(
+pub(crate) fn monster_radius_damage(
     g: &mut GameState,
     eng: &mut EngineApi<'_>,
     origin: Vec3,

@@ -1,0 +1,24 @@
+# A planted bomb goes off: the terrorists are paid for the target, the next round starts.
+team t
+other ct
+cvar mp_startmoney 800 16000
+cvar mp_c4timer 10 45
+sync 3800
+goto 24 -672
+goto 168 -432
+goto 192 72
+goto 120 264
+goto -192 624
+goto -144 1392
+goto 0 1464
+goto 312 1560
+goto 504 2448
+goto 1128 2496 1
+expect weapon 6
+
+look 0 0
+wait 50
+weapon c4
+wait 120
+press attack 330
+wait 2000

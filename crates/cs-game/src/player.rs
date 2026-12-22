@@ -747,7 +747,8 @@ impl Player {
     /// `gpGlobals->time`: the hint queue starts over and the spawn forgets the round's hints
     /// (`DHM_ROUND_CLEAR`); the next spray may come at once; the Geiger counter waits two seconds
     /// and starts at range 1000; the flashlight's battery is 99 with its clock due (the first
-    /// `UpdateClientData` charges it to 100 and tells the client: `FlashBat`).
+    /// `UpdateClientData` charges it to 100 and tells the client: `FlashBat`). The five seconds
+    /// between two `HealthInfo` / `Account` start over too (mp.dll 0x100a0275).
     pub(crate) fn on_spawn_hud_extras(&mut self, now: f32) {
         self.hint_queue.reset();
         self.display_history &= !crate::hint::dhf::ROUND_CLEAR;
@@ -757,6 +758,7 @@ impl Player {
         self.flash_light_time = 1.0;
         self.geiger_range = 1000.0;
         self.geiger_range_prev = 1000;
+        self.info_next_time = f64::from(now);
     }
 
     /// `CBasePlayer::Blind(duration, holdTime, fadeTime, alpha)` (`player.cpp` 8257, read
@@ -1588,10 +1590,25 @@ pub(crate) fn freeze_max_speed(eng: &mut EngineApi<'_>, slot: u8) {
     }
 }
 
-/// `CBasePlayer::GiveDefuser` (`player.cpp` 10596-10614, vanilla): sets `m_bHasDefuser`, updates
-/// the player model's backpack bodygroup (`pev->body = 1`), shows the green `defuser` HUD icon,
-/// and sends `ItemStatus`. (Vanilla does not call `SetScoreboardAttributes` here.)
+/// A defusal kit from nowhere (`give_all`, a mod): the player wears it, `ItemStatus` and the
+/// scoreboard's `ScoreAttrib` tell of it.
 pub(crate) fn give_defuser(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
+    wear_defuser(g, eng, slot);
+    send_defuser_status(g, eng, slot);
+    messages::set_scoreboard_attributes(g, eng, usize::from(slot));
+}
+
+/// `ItemStatus` of a player that has just got a defusal kit.
+pub(crate) fn send_defuser_status(g: &GameState, eng: &mut EngineApi<'_>, slot: u8) {
+    let has_nvg = g.players[usize::from(slot)]
+        .as_ref()
+        .is_some_and(|p| p.has_night_vision);
+    crate::buy::send_item_status(eng, slot, has_nvg, true);
+}
+
+/// What the purchase (mp.dll 0x10060bed) and the touch of a defusal kit (0x10081c01) do first:
+/// `m_bHasDefuser`, the bag on the player's model (`pev->body = 1`) and the green HUD icon.
+pub(crate) fn wear_defuser(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     let Some(p) = g
         .players
         .get_mut(usize::from(slot))
@@ -1600,7 +1617,6 @@ pub(crate) fn give_defuser(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8)
         return;
     };
     p.has_defuser = true;
-    let has_nvg = p.has_night_vision;
     let id = eng.client_edict(slot);
     if let Some(v) = eng.ent_mut(id) {
         v.body = 1;
@@ -1613,13 +1629,24 @@ pub(crate) fn give_defuser(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8)
             color: Some([0, 160, 0]),
         },
     );
-    crate::buy::send_item_status(eng, slot, has_nvg, true);
 }
 
 /// `CBasePlayer::RemoveDefuser` (`player.cpp` 10616-10637, vanilla): clears `m_bHasDefuser`,
 /// resets `pev->body`, hides the `defuser` icon, updates `ItemStatus`, and unconditionally clears
 /// the progress bar (`SetProgressBarTime(0)`).
 pub(crate) fn remove_defuser(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
+    if g.players
+        .get(usize::from(slot))
+        .is_some_and(Option::is_some)
+    {
+        take_defuser(g, eng, slot);
+        set_progress_bar_time(g, eng, slot, 0);
+    }
+}
+
+/// [`remove_defuser`] without the progress bar: what `Killed` (`mp.dll` 0x10099c21) does in
+/// place, and `RemoveAllItems` (0x1009d9ba) before it clears the bar itself.
+pub(crate) fn take_defuser(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     let Some(p) = g
         .players
         .get_mut(usize::from(slot))
@@ -1642,7 +1669,6 @@ pub(crate) fn remove_defuser(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u
         },
     );
     crate::buy::send_item_status(eng, slot, has_nvg, false);
-    set_progress_bar_time(g, eng, slot, 0);
 }
 
 /// `CBasePlayer::MakeBomber` (`player.cpp` 10718-10739, vanilla): gives `weapon_c4`, marks
@@ -2129,7 +2155,7 @@ fn water_move(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     if movetype == MOVETYPE_NOCLIP || movetype == MOVETYPE_NONE || health < 0.0 {
         return;
     }
-    let (mut air_finished, mut pain_finished, mut pev_dmg, mut dmgtime) =
+    let (mut air_finished, mut pain_finished, mut pev_dmg, dmgtime) =
         (v.air_finished, v.pain_finished, v.dmg, v.dmgtime);
     if waterlevel != 3 {
         // Not underwater: play 'up for air' sound.
@@ -2227,43 +2253,26 @@ fn water_move(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
         eng.emit_sound(id, CHAN_BODY, sample, 0.8, ATTN_NORM, PITCH_NORM);
     }
 
-    if flags & FL_INWATER == 0 {
-        dmgtime = 0.0;
-        if let Some(v) = eng.ent_mut(id) {
-            v.flags |= FL_INWATER;
-            v.dmgtime = 0.0;
-        }
-    }
-
+    // QUIRK: retail limits neither. Lava waits for `dmgtime` but never moves it on, and slime
+    // moves it on without waiting for it, so both hurt with every command (mp.dll 0x100a5954).
     if watertype == CONTENT_LAVA {
-        // Do damage.
-        if dmgtime < time {
-            if let Some(v) = eng.ent_mut(id) {
-                v.dmgtime = time + 0.2;
-            }
-            take_damage(
-                g,
-                eng,
-                slot,
-                None,
-                None,
-                f32::from(waterlevel as u8) * 10.0,
-                dmg::BURN,
-            );
+        if time > dmgtime {
+            let amount = waterlevel as f32 * 10.0;
+            take_damage(g, eng, slot, None, None, amount, dmg::BURN);
         }
-    } else if watertype == CONTENT_SLIME && dmgtime < time {
+    } else if watertype == CONTENT_SLIME {
         if let Some(v) = eng.ent_mut(id) {
             v.dmgtime = time + 1.0;
         }
-        take_damage(
-            g,
-            eng,
-            slot,
-            None,
-            None,
-            f32::from(waterlevel as u8) * 4.0,
-            dmg::ACID,
-        );
+        let amount = waterlevel as f32 * 4.0;
+        take_damage(g, eng, slot, None, None, amount, dmg::ACID);
+    }
+
+    if flags & FL_INWATER == 0
+        && let Some(v) = eng.ent_mut(id)
+    {
+        v.flags |= FL_INWATER;
+        v.dmgtime = 0.0;
     }
 }
 
@@ -2726,8 +2735,7 @@ pub(crate) fn is_hitting_shield(g: &GameState, slot: usize, tr: &EntTrace) -> bo
 /// kevlar stops the blood of a body hit and the helmet that of a head hit (sparks instead).
 ///
 /// QUIRKS kept: the head multiplier applies before the blood test, so the punch uses the
-/// multiplied damage; `m_LastHitGroup` is stored before the shield test; `BloodSplat` has no
-/// body in the fetched sources (assumption: it does nothing).
+/// multiplied damage; `m_LastHitGroup` is stored before the shield test.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn trace_attack(
     g: &mut GameState,
@@ -2841,7 +2849,7 @@ pub(crate) fn trace_attack(
     }
     let end_pos = tr.trace.end_pos;
     if should_bleed {
-        // `BloodSplat(...)`: no body in the source we have.
+        bullets::blood_splat(g, eng, end_pos, dir, hit_group, (damage * 5.0) as i32);
         bullets::spawn_blood(eng, end_pos, bullets::BLOOD_COLOR_RED, damage);
         bullets::trace_bleed(g, eng, victim, damage, dir, end_pos, bits);
     } else if hit_group == HITGROUP_HEAD && should_spark {
@@ -3643,12 +3651,16 @@ fn killed(
         // Vanilla (`!REGAMEDLL_FIXES`): clears progress bar a second time.
         set_progress_bar_time(g, eng, slot, 0);
     } else if has_defuser {
-        remove_defuser(g, eng, slot);
+        take_defuser(g, eng, slot);
         let origin = eng.ent(id).map_or(Vec3::ZERO, |v| v.origin);
         crate::inventory::spawn_thighpack(eng, origin);
     }
-    if let Some(p) = g.players[index].as_mut() {
-        p.is_defusing = false;
+    // Only a player who was defusing has a bar to clear (`mp.dll` 0x10099cbb).
+    if g.players[index]
+        .as_mut()
+        .is_some_and(|p| std::mem::take(&mut p.is_defusing))
+    {
+        set_progress_bar_time(g, eng, slot, 0);
     }
     // The buy zone icon goes (and a buy menu that is open closes).
     crate::buy::buy_zone_icon_clear(g, eng, slot);

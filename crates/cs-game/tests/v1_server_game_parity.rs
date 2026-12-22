@@ -608,7 +608,7 @@ fn nuke_squeaky_office_glass_hostage_and_aztec_round1_ambient() {
 /// - Shield (`flShieldRatio = 0.2`) & VIP (`ratio *= 0.5`) damage + `remove_all_items` / `gamestate`
 /// - `Scenario` (`bombticking`) on C4 plant
 /// - `TE_PLAYERDECAL` on `impulse 201`
-/// - `CONTENT_LAVA` (`0.2s`) & `CONTENT_SLIME` (`1.0s`) tick rates
+/// - `CONTENT_SLIME` hurts with every command
 /// - All 8 newly registered FGD classes (`env_beverage`, `func_mortar_field`, `func_tank*`, `func_track*`)
 #[test]
 fn server_parity_doors_anims_shield_vip_hazards_and_eight_fgd_classes() {
@@ -768,7 +768,7 @@ fn server_parity_doors_anims_shield_vip_hazards_and_eight_fgd_classes() {
         );
     });
 
-    // 4. `CONTENT_SLIME` ticks at 1.0s (not every frame!) and `CONTENT_LAVA` ticks at 0.2s.
+    // 4. `CONTENT_SLIME` hurts with every command (mp.dll 0x100a5983 has no test of `dmgtime`).
     b.run(|game, eng| {
         assert!(game.spawn_player(eng, 0, Team::Ct, 1));
         let p0 = eng.client_edict(0);
@@ -778,25 +778,25 @@ fn server_parity_doors_anims_shield_vip_hazards_and_eight_fgd_classes() {
             v.waterlevel = 2;
             v.watertype = -4; // CONTENT_SLIME
             v.flags &= !cs_engine::consts::FL_INWATER;
-            v.dmgtime = 9999.0; // must be reset on first frame in water!
+            v.dmgtime = 9999.0;
         }
         let cmd = GoldSrcUserCmd {
             msec: 10,
             ..Default::default()
         };
-        // First tick in slime resets dmgtime and deals 2 * 4 = 8 damage.
+        // 2 * 4 = 8 damage.
         common::run_cmd(game, eng, 0, &cmd, 0);
         let hp1 = eng.ent(p0).unwrap().health;
         assert!(
             hp1 < 100.0,
             "first frame in slime must deal damage even if stale dmgtime was high"
         );
-        // Immediate second tick (< 1.0s later) must NOT deal slime damage again!
         common::run_cmd(game, eng, 0, &cmd, 0);
         let hp2 = eng.ent(p0).unwrap().health;
         assert_eq!(
-            hp2, hp1,
-            "CONTENT_SLIME must throttle to 1.0s interval, not every frame"
+            hp2,
+            hp1 - 8.0,
+            "slime hurts again with the very next command"
         );
     });
 

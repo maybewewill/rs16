@@ -897,8 +897,10 @@ pub(crate) fn remove_all_items(
     slot: u8,
     remove_suit: bool,
 ) {
+    let mut clear_bar = false;
     if player_ref(g, slot).is_some_and(|p| p.has_defuser) {
-        crate::player::remove_defuser(g, eng, slot);
+        clear_bar = true;
+        crate::player::take_defuser(g, eng, slot);
     }
     if player_ref(g, slot).is_some_and(|p| p.has_c4) {
         if let Some(p) = player_mut(g, slot) {
@@ -908,9 +910,13 @@ pub(crate) fn remove_all_items(
             v.body = 0;
         }
         crate::buy::set_bomb_icon(g, eng, slot, false);
-        crate::player::set_progress_bar_time(g, eng, slot, 0);
+        clear_bar = true;
     }
     remove_shield(g, eng, slot);
+    // Once, after the shield (`mp.dll` 0x1009daca).
+    if clear_bar {
+        crate::player::set_progress_bar_time(g, eng, slot, 0);
+    }
     let active = player_ref(g, slot).and_then(|p| p.active_item);
     if let Some(active) = active {
         // `ResetAutoaim(); m_pActiveItem->Holster();`
@@ -2228,8 +2234,35 @@ pub(crate) fn spawn_thighpack(eng: &mut EngineApi<'_>, origin: Vec3) -> Option<E
         eng.remove_entity(id);
         return None;
     }
+    // `GiveNamedItem` set it (`mp.dll` 0x10097496) and `CItem::Spawn` (0x10081df0) leaves it: a
+    // dropped kit is there to be picked up, but nobody sees it (measured on HLDS 10210).
+    if let Some(v) = eng.ent_mut(id) {
+        v.effects |= EF_NODRAW;
+    }
     attach(eng, id, Box::new(item));
     Some(id)
+}
+
+/// `CItemThighPack::MyTouch` (mp.dll 0x10081bd0): a counter-terrorist without a defusal kit takes
+/// one. Whether it did.
+fn pick_up_defuser(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) -> bool {
+    if !player_ref(g, slot).is_some_and(|p| p.team == Team::Ct && !p.has_defuser) {
+        return false;
+    }
+    client_print(eng, slot, HUD_PRINTCENTER, "#Got_defuser", &[]);
+    crate::player::wear_defuser(g, eng, slot);
+    crate::player::send_defuser_status(g, eng, slot);
+    let player = eng.client_edict(slot);
+    eng.emit_sound(
+        player,
+        CHAN_VOICE,
+        "items/kevlar.wav",
+        1.0,
+        ATTN_NORM,
+        PITCH_NORM,
+    );
+    crate::messages::set_scoreboard_attributes(g, eng, usize::from(slot));
+    true
 }
 
 /// `CItem::Respawn` (`mp.dll` `0x10081d80`) delay: `CHalfLifeMultiplay::FlItemRespawnTime`
@@ -2288,19 +2321,9 @@ impl GameEntity for ItemThighPack {
         if !is_alive(eng, slot) {
             return;
         }
-        if !player_ref(g, slot).is_some_and(|p| p.team == Team::Ct && !p.has_defuser) {
+        if !pick_up_defuser(g, eng, slot) {
             return;
         }
-        crate::player::give_defuser(g, eng, slot);
-        client_print(eng, slot, HUD_PRINTCENTER, "#Got_defuser", &[]);
-        eng.emit_sound(
-            other,
-            CHAN_VOICE,
-            "items/kevlar.wav",
-            1.0,
-            ATTN_NORM,
-            PITCH_NORM,
-        );
         crate::targets::use_targets(g, eng, id, Some(other), crate::entity::UseType::Toggle, 0.0);
         // `CHalfLifeMultiplay::ItemShouldRespawn` (`mp.dll` `0x10089240`): `SF_NORESPAWN` -> remove;
         // otherwise `CItem::Respawn` (`0x10081d80`) hides and schedules `Materialize` in 30 s.
@@ -2729,7 +2752,9 @@ impl GamePlayerEquip {
                         slot,
                         crate::buy::ArmorItem::AssaultSuit,
                     ),
-                    "item_thighpack" => crate::player::give_defuser(g, eng, slot),
+                    "item_thighpack" => {
+                        pick_up_defuser(g, eng, slot);
+                    }
                     other => {
                         give_named_item(g, eng, slot, other);
                     }

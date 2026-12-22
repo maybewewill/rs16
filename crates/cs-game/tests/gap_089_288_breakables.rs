@@ -261,6 +261,13 @@ fn gap_288_explosion_is_owned_by_the_breakable_not_the_shooter() {
             .expect("ExplosionCreate made an env_explosion");
         assert_eq!(eng.ent(blast).unwrap().owner, Some(barrel));
     });
+    b.step(2);
+    assert!(
+        b.probe.messages().iter().any(
+            |m| matches!(m, SvcMessage::TempEntity { te_type, .. } if *te_type == te::EXPLOSION)
+        ),
+        "it goes off with the break, not 0.1 s later (mp.dll 0x100756bd)"
+    );
     b.step(80);
     b.run(|_, eng| {
         assert!(

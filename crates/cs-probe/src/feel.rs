@@ -406,9 +406,13 @@ mod tests {
             let path = entry.unwrap().path();
             let text = std::fs::read_to_string(&path).unwrap();
             let script = script::parse(&text).unwrap_or_else(|e| panic!("{path:?}: {e}"));
-            // Under 20 s of commands each.
+            // Under 20 s of commands each, but for those that wait for a round or the 2 s of a slash.
+            let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+            let long = ["c4_", "round", "knife_stab"]
+                .iter()
+                .any(|p| name.starts_with(p));
             assert!(
-                script.steps.len() <= 2000,
+                script.steps.len() <= if long { 8000 } else { 2400 },
                 "{path:?}: {}",
                 script.steps.len()
             );

@@ -834,7 +834,9 @@ mod tests {
     /// `WORLD_ONLY_TRACE_HASH` of `cs-sim/tests/collision_characterization.rs`: the 2000
     /// traces of that test through `BspCollision` with every brush model disabled, recorded
     /// before the move.
-    const WORLD_ONLY_TRACE_HASH: u64 = 0xc2187f037968731c;
+    /// Was 0xc2187f037968731c until the back-up step was taken in double and the normal of the far
+    /// side as `0 - normal`, both as `swds.dll` does (0x10236538, 0x102364c2).
+    const WORLD_ONLY_TRACE_HASH: u64 = 0x8c7356829818051c;
 
     /// One world model whose every hull is a single empty leaf.
     fn empty_world() -> WorldCollision {

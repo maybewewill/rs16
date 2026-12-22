@@ -616,7 +616,8 @@ fn shield_and_defuser_buy_rules() {
         buy(&mut bz, "shield"),
         [text("#Not_Enough_Money", &[]), "BlinkAcct 2".into()]
     );
-    assert_eq!(buy(&mut bz, "defuser"), ["ItemStatus 2", "Money 800 true"]);
+    // The money first, as in mp.dll 0x10060c5d and on the retail server.
+    assert_eq!(buy(&mut bz, "defuser"), ["Money 800 true", "ItemStatus 2"]);
     assert_eq!(buy(&mut bz, "defuser"), [text("#Already_Have_One", &[])]);
     assert_eq!(money(&bz), 800);
     with_player(&bz, |p| assert!(p.has_defuser));

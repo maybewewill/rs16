@@ -377,7 +377,7 @@ impl FuncBreakable {
             create_object(eng, class, center, angles, Some(id));
         }
         if self.explode_magnitude > 0.0 {
-            crate::env::explosion_create(eng, center, angles, id, self.explode_magnitude);
+            crate::env::explosion_create(g, eng, center, angles, id, self.explode_magnitude);
         }
     }
 }
