@@ -3,11 +3,11 @@
 //! `<center>`, `<ul>`/`<li>`, `<hr>`, `<a href>`, HTML entities, `<style>` CSS (`body`, `a`,
 //! `a:hover`), 3- and 6-digit hex colors, and drops `<script>`.
 
-use cs_assets::vgui_res::TextAlignment;
 use cs_vfs::Vfs;
-use egui::{Color32, CursorIcon, Sense, Stroke, Vec2};
+use egui::{Color32, CursorIcon, Sense, Vec2};
 
-use crate::ui::vgui2::runtime::{VguiRuntime, VguiSchemeKind};
+use crate::ui::vgui2::font_atlas::WebFont;
+use crate::ui::vgui2::runtime::VguiRuntime;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HtmlSpan {
@@ -44,6 +44,8 @@ pub struct HtmlDoc {
     pub link_hover_underline: bool,
     pub body_font_size: f32,
     pub line_height: Option<f32>,
+    /// CSS families in lower case.
+    pub font_families: Vec<String>,
     pub margin: f32,
     pub blocks: Vec<HtmlBlock>,
 }
@@ -59,6 +61,7 @@ impl Default for HtmlDoc {
             link_hover_underline: false,
             body_font_size: 14.0,
             line_height: None,
+            font_families: vec!["verdana".to_string()],
             margin: 8.0,
             blocks: Vec::new(),
         }
@@ -538,23 +541,19 @@ fn emit_text(
     }
 }
 
-/// Paint a parsed `HtmlDoc` using `VguiRuntime`'s GDI-calibrated scheme font atlas and return
-/// any clicked `<a href="...">` URL.
+/// Paint a parsed `HtmlDoc` in the fonts of the page, like the browser of the retail game, and
+/// return any clicked `<a href="...">` URL.
 pub fn paint_html_doc_vgui(
     ui: &mut egui::Ui,
     doc: &HtmlDoc,
     runtime: &mut VguiRuntime,
     vfs: Option<&Vfs>,
-    scheme_kind: VguiSchemeKind,
-    screen_h: u32,
 ) -> Option<String> {
     let default_col = rgba_to_color32(doc.text_color);
     let link_col = rgba_to_color32(doc.link_color);
     let hover_col = rgba_to_color32(doc.link_hover_color);
     let mut clicked_url = None;
     let ctx = ui.ctx().clone();
-    let scheme_fonts = runtime.scheme_fonts(scheme_kind).clone();
-    let scheme_tag = scheme_kind.tag();
     let prev_item_spacing = ui.spacing().item_spacing;
     ui.spacing_mut().item_spacing = Vec2::ZERO;
 
@@ -600,40 +599,28 @@ pub fn paint_html_doc_vgui(
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
                     let wrap_w = ui.max_rect().width().max(8.0);
                     for (s_idx, sp) in spans.iter().enumerate() {
-                        let font_name = if sp.size >= 18.0 {
-                            "Title"
-                        } else if sp.size < 13.0 {
-                            "DefaultSmall"
-                        } else {
-                            "Default"
+                        let font = WebFont {
+                            families: doc.font_families.clone(),
+                            pixels: sp.size.round() as u32,
+                            bold: sp.bold,
+                            italic: sp.italic,
                         };
-                        let base_tall = scheme_fonts
-                            .resolve(font_name, screen_h)
-                            .or_else(|| scheme_fonts.resolve("Default", screen_h))
-                            .map_or(16.0, |v| v.tall.max(8.0));
-                        let tall_scale = (sp.size / (base_tall * 0.82)).clamp(0.6, 3.0);
+                        let text_col = match sp.link {
+                            Some(_) => link_col,
+                            None => sp.color.map_or(default_col, rgba_to_color32),
+                        };
+                        let atlas = &mut runtime.font_atlas;
                         let mut measure_v = |text: &str| {
-                            runtime.font_atlas.measure_text_with_scale(
-                                &ctx,
-                                vfs,
-                                &scheme_fonts,
-                                scheme_tag,
-                                font_name,
-                                screen_h,
-                                text,
-                                tall_scale,
-                            )
+                            let word = atlas.web_word(&ctx, vfs, &font, text, text_col);
+                            (word.width, word.ascent, word.descent)
                         };
-                        // Width of one space (`"a a"` minus `"aa"`): measuring a trailing space
-                        // directly is unreliable for a hinted glyph atlas.
-                        let space_w = (measure_v("a a").x - measure_v("aa").x).max(2.0);
-                        let glyph_h = measure_v("Ag").y;
-                        let tokens = wrap_tokens(&sp.text, wrap_w, &mut |t| measure_v(t).x);
+                        let (space_w, ascent, descent) = measure_v(" ");
+                        let row_h = doc
+                            .line_height
+                            .unwrap_or_else(|| (sp.size * 1.25).round().max(ascent + descent));
+                        let baseline = ((row_h - ascent - descent) * 0.5).floor() + ascent;
+                        let tokens = wrap_tokens(&sp.text, wrap_w, &mut |t| measure_v(t).0);
                         for (t_idx, (word, spaces, word_w)) in tokens.iter().enumerate() {
-                            let row_h = doc
-                                .line_height
-                                .unwrap_or_else(|| (sp.size * 1.25).round())
-                                .max(glyph_h);
                             let sz = Vec2::new((word_w + *spaces as f32 * space_w).max(1.0), row_h);
                             let (rect, resp) = ui.allocate_exact_size(
                                 sz,
@@ -643,10 +630,8 @@ pub fn paint_html_doc_vgui(
                                     Sense::hover()
                                 },
                             );
-                            let word_rect = egui::Rect::from_min_size(
-                                rect.min,
-                                Vec2::new(*word_w, rect.height()),
-                            );
+                            let pen = rect.min + Vec2::new(0.0, baseline);
+                            let mut col = text_col;
                             if let Some(ref url) = sp.link {
                                 let id = format!("html_link_{b_idx}_{s_idx}_{t_idx}");
                                 runtime.track_interactive(&id, &resp);
@@ -656,58 +641,31 @@ pub fn paint_html_doc_vgui(
                                 if resp.clicked() {
                                     clicked_url = Some(url.clone());
                                 }
-                                let col = if resp.hovered() { hover_col } else { link_col };
-                                if !word.is_empty() {
-                                    runtime.font_atlas.paint_text_with_scale(
-                                        ui.painter(),
-                                        &ctx,
-                                        vfs,
-                                        &scheme_fonts,
-                                        scheme_tag,
-                                        font_name,
-                                        screen_h,
-                                        word_rect,
-                                        word,
-                                        col,
-                                        TextAlignment::West,
-                                        false,
-                                        tall_scale,
-                                    );
+                                if resp.hovered() {
+                                    col = hover_col;
                                 }
                                 let draw_ul = if resp.hovered() {
                                     doc.link_hover_underline
                                 } else {
                                     doc.link_underline
                                 };
-                                if draw_ul && !word.is_empty() {
-                                    let y = (rect.center().y + row_h * 0.34)
-                                        .round()
-                                        .min(rect.bottom() - 1.0);
-                                    ui.painter().line_segment(
-                                        [
-                                            egui::Pos2::new(word_rect.left(), y),
-                                            egui::Pos2::new(word_rect.right(), y),
-                                        ],
-                                        Stroke::new(1.0, col),
+                                if draw_ul {
+                                    // The line goes on under the spaces inside the link.
+                                    ui.painter().rect_filled(
+                                        egui::Rect::from_min_size(
+                                            pen + Vec2::new(0.0, 1.0),
+                                            Vec2::new(rect.width(), 1.0),
+                                        ),
+                                        0.0,
+                                        col,
                                     );
                                 }
-                            } else if !word.is_empty() {
-                                let col = sp.color.map_or(default_col, rgba_to_color32);
-                                runtime.font_atlas.paint_text_with_scale(
-                                    ui.painter(),
-                                    &ctx,
-                                    vfs,
-                                    &scheme_fonts,
-                                    scheme_tag,
-                                    font_name,
-                                    screen_h,
-                                    word_rect,
-                                    word,
-                                    col,
-                                    TextAlignment::West,
-                                    false,
-                                    tall_scale,
-                                );
+                            }
+                            if !word.is_empty() {
+                                runtime
+                                    .font_atlas
+                                    .web_word(&ctx, vfs, &font, word, col)
+                                    .paint(ui.painter(), pen);
                             }
                         }
                     }
@@ -743,7 +701,15 @@ fn apply_css_rules(css: &str, doc: &mut HtmlDoc) {
                             doc.text_color = c;
                         }
                     }
+                    "font-family" => doc.font_families = css_families(val),
                     "font" | "font-size" => {
+                        // The families follow the size.
+                        if prop == "font"
+                            && let Some(at) = val.find("px")
+                            && let Some((_, families)) = val[at..].split_once(char::is_whitespace)
+                        {
+                            doc.font_families = css_families(families);
+                        }
                         for tok in val.split_whitespace() {
                             if let Some((sz_tok, lh_tok)) = tok.split_once('/') {
                                 if let Some(px) = sz_tok
@@ -806,6 +772,13 @@ fn apply_css_rules(css: &str, doc: &mut HtmlDoc) {
             }
         }
     }
+}
+
+fn css_families(list: &str) -> Vec<String> {
+    list.split(',')
+        .map(|name| name.trim().trim_matches(['"', '\'']).to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect()
 }
 
 fn rgba_to_color32(c: [u8; 4]) -> Color32 {
@@ -1082,14 +1055,7 @@ www.counter-strike.net<br>
                             egui::Vec2::new(width, 480.0),
                         )),
                         |ui| {
-                            let r = paint_html_doc_vgui(
-                                ui,
-                                doc,
-                                &mut rt,
-                                None,
-                                VguiSchemeKind::Client,
-                                480,
-                            );
+                            let r = paint_html_doc_vgui(ui, doc, &mut rt, None);
                             *used = ui.min_rect();
                             if r.is_some() {
                                 *clicked = r;
@@ -1158,7 +1124,7 @@ www.counter-strike.net<br>
         );
         let mut rt = VguiRuntime::new();
         let (galley, hinted) = paint_pass(|ui| {
-            paint_html_doc_vgui(ui, &doc, &mut rt, None, VguiSchemeKind::Tracker, 480);
+            paint_html_doc_vgui(ui, &doc, &mut rt, None);
         });
         assert!(!galley, "BulletItem used to paint an egui RichText galley");
         if cfg!(windows) {

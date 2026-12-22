@@ -276,7 +276,9 @@ fn skiplocal_weapon_anims_skip_lw_clients() {
         b.run(|game, eng| {
             press(game, eng, IN_ATTACK);
         });
-        b.step(2);
+        // In the game the client sends before it reads: one frame more than the way there and
+        // back.
+        b.step(3);
         let skiplocal_sent = weapon_anims(&b).contains(&(3, 5));
         assert_eq!(
             skiplocal_sent, expect_skiplocal_sent,

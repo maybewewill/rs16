@@ -6,9 +6,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use cs_assets::vgui_font::{
-    GDI_BOLD_FACE_WEIGHT, MissingSchemeFont, RasterizeOptions, SchemeFontLoadEntry,
+    GDI_BOLD_FACE_WEIGHT, LCD_OPACITY, MissingSchemeFont, RasterizeOptions, SchemeFontLoadEntry,
     SchemeFontLoadReport, SchemeFontSet, SchemeFontVariant, VguiTrueTypeFont, font_language,
-    font_tall_for_language, resolve_font_bytes,
+    font_tall_for_language, is_exact_font_source, resolve_font_bytes,
 };
 use cs_assets::vgui_res::TextAlignment;
 use cs_vfs::Vfs;
@@ -273,6 +273,41 @@ impl Default for VguiTextDrawOpts {
     }
 }
 
+/// A word of a web page with the smoothing of Windows GDI, made by [`VguiFontAtlas::web_word`].
+#[derive(Clone)]
+pub struct WebWord {
+    pub width: f32,
+    /// Ascent and descent of the line, both positive.
+    pub ascent: f32,
+    pub descent: f32,
+    /// The pixels, with their place from the pen on the baseline.
+    texture: Option<(TextureHandle, Vec2)>,
+}
+
+impl WebWord {
+    /// Paint with the pen at `pen`, a point on the baseline.
+    pub fn paint(&self, painter: &egui::Painter, pen: Pos2) {
+        if let Some((texture, offset)) = &self.texture {
+            painter.image(
+                texture.id(),
+                Rect::from_min_size(pen + *offset, texture.size_vec2()),
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+    }
+}
+
+/// Font of a [`WebWord`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WebFont {
+    /// CSS families, the first one that exists is used.
+    pub families: Vec<String>,
+    pub pixels: u32,
+    pub bold: bool,
+    pub italic: bool,
+}
+
 /// Cached TrueType font + NEAREST GDI-matched glyph atlas registry for VGUI2 schemes.
 #[derive(Default)]
 pub struct VguiFontAtlas {
@@ -280,9 +315,119 @@ pub struct VguiFontAtlas {
     tiers: HashMap<AtlasTierKey, FontTierAtlas>,
     report: SchemeFontLoadReport,
     recorded_keys: HashSet<String>,
+    web_faces: HashMap<WebFont, Option<VguiTrueTypeFont>>,
+    web_words: HashMap<(WebFont, String, Color32), WebWord>,
 }
 
 impl VguiFontAtlas {
+    /// `word` in `font`. Every colour channel has its own opacity, so the pixels are ready for a
+    /// black page, the one that the stock message of the day has.
+    pub fn web_word(
+        &mut self,
+        ctx: &egui::Context,
+        vfs: Option<&Vfs>,
+        font: &WebFont,
+        word: &str,
+        color: Color32,
+    ) -> WebWord {
+        const MAX_WORDS: usize = 2048;
+        let key = (font.clone(), word.to_string(), color);
+        if let Some(done) = self.web_words.get(&key) {
+            return done.clone();
+        }
+        if self.web_words.len() >= MAX_WORDS {
+            self.web_words.clear();
+        }
+        let face = self
+            .web_faces
+            .entry(font.clone())
+            .or_insert_with(|| Self::load_web_face(vfs, font));
+        let made = Self::make_web_word(ctx, face.as_ref(), font.pixels as f32, word, color);
+        self.web_words.insert(key, made.clone());
+        made
+    }
+
+    fn load_web_face(vfs: Option<&Vfs>, font: &WebFont) -> Option<VguiTrueTypeFont> {
+        let variant = |family: &str| SchemeFontVariant {
+            name: family.to_string(),
+            weight: if font.bold { 700 } else { 400 },
+            italic: font.italic,
+            ..SchemeFontVariant::default()
+        };
+        let families = font.families.iter().map(|family| match family.as_str() {
+            "sans-serif" => "arial",
+            "monospace" => "courier new",
+            other => other,
+        });
+        let exact = families.clone().find_map(|family| {
+            let (bytes, source) = resolve_font_bytes(vfs, &variant(family), &[]).ok()?;
+            is_exact_font_source(family, font.bold, font.italic, &source).then_some(bytes)
+        });
+        exact
+            .or_else(|| Some(resolve_font_bytes(vfs, &variant("verdana"), &[]).ok()?.0))
+            .and_then(|bytes| VguiTrueTypeFont::from_bytes(bytes).ok())
+            .or_else(|| Some(Self::load_embedded_fallback_ttf("verdana", font.bold)?.0))
+    }
+
+    fn make_web_word(
+        ctx: &egui::Context,
+        face: Option<&VguiTrueTypeFont>,
+        pixels: f32,
+        word: &str,
+        color: Color32,
+    ) -> WebWord {
+        let (ascent, descent) = face.map_or((pixels as i32, 0), |f| f.web_metrics(pixels));
+        let glyphs: Vec<_> = face
+            .into_iter()
+            .flat_map(|face| {
+                word.chars()
+                    .filter_map(|ch| face.rasterize_glyph_lcd(ch, pixels))
+            })
+            .collect();
+        let mut pen = 0;
+        // Left, top, right and bottom of the pixels.
+        let mut area = [0, 0, 0, 0];
+        for g in &glyphs {
+            area[0] = area[0].min(pen + g.offset_x);
+            area[1] = area[1].min(g.offset_y);
+            area[2] = area[2].max(pen + g.offset_x + g.width as i32);
+            area[3] = area[3].max(g.offset_y + g.height as i32);
+            pen += g.advance_x;
+        }
+        let size = [(area[2] - area[0]) as usize, (area[3] - area[1]) as usize];
+        let texture = (size[0] > 0 && size[1] > 0).then(|| {
+            let mut image = egui::ColorImage::filled(size, Color32::TRANSPARENT);
+            let mut pen = 0;
+            for g in &glyphs {
+                for (i, levels) in g.levels.iter().enumerate() {
+                    let (x, y) = (i % g.width as usize, i / g.width as usize);
+                    let x = (pen + g.offset_x - area[0]) as usize + x;
+                    let y = (g.offset_y - area[1]) as usize + y;
+                    let opacity = levels.map(|l| LCD_OPACITY[usize::from(l)]);
+                    let over = |value: u8, opacity: u8| {
+                        ((u32::from(value) * u32::from(opacity) + 127) / 255) as u8
+                    };
+                    let pixel = &mut image.pixels[y * size[0] + x];
+                    *pixel = Color32::from_rgba_premultiplied(
+                        pixel.r().max(over(color.r(), opacity[0])),
+                        pixel.g().max(over(color.g(), opacity[1])),
+                        pixel.b().max(over(color.b(), opacity[2])),
+                        pixel.a().max(opacity.into_iter().max().unwrap_or(0)),
+                    );
+                }
+                pen += g.advance_x;
+            }
+            let texture = ctx.load_texture("web_word", image, egui::TextureOptions::NEAREST);
+            (texture, Vec2::new(area[0] as f32, area[1] as f32))
+        });
+        WebWord {
+            width: pen as f32,
+            ascent: ascent as f32,
+            descent: descent as f32,
+            texture,
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -296,6 +441,8 @@ impl VguiFontAtlas {
         self.tiers.clear();
         self.report = SchemeFontLoadReport::default();
         self.recorded_keys.clear();
+        self.web_faces.clear();
+        self.web_words.clear();
     }
 
     fn effective_tall(
@@ -578,7 +725,7 @@ impl VguiFontAtlas {
             .resolve(effective_name, screen_h)
             .or_else(|| scheme_fonts.resolve("Default", screen_h))
             .map_or(16.0, |v| v.tall);
-        (base * tall_scale).round().max(1.0)
+        (base * tall_scale).trunc().max(1.0)
     }
 
     /// Measure `(width, height)` with an explicit `tall_scale` multiplier on the scheme's base `tall`.
@@ -818,7 +965,7 @@ impl VguiFontAtlas {
             }
             _ => {
                 if lines.len() == 1 {
-                    rect.center().y - line_h * 0.5
+                    (rect.center().y - line_h * 0.5).floor()
                 } else {
                     rect.top()
                 }
@@ -895,6 +1042,11 @@ impl VguiFontAtlas {
         let line_h = tier.line_height;
         let ascent = tier.ascent;
         let tall = tier.tall;
+        let blur = if tier.opts.blur > 1 {
+            tier.opts.blur as f32
+        } else {
+            0.0
+        };
 
         let Some(texture_id) = tex_id else {
             // Honest fallback draw ONLY when resolution failed (already recorded in report.missing).
@@ -953,7 +1105,8 @@ impl VguiFontAtlas {
             }
         }
 
-        let clipped = painter.with_clip_rect(rect);
+        // The halo of a blurred font starts that much left of the text.
+        let clipped = painter.with_clip_rect(rect.expand2(Vec2::new(blur, 0.0)));
         clipped.add(egui::Shape::mesh(mesh));
         if let Some((u0, u1)) = underline_span {
             let uy = (baseline_y + 2.0).round();

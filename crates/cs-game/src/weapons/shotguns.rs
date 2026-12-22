@@ -77,9 +77,8 @@ fn empty_primary(me: &mut dyn WeaponBehavior, w: &mut WeaponCtx<'_, '_>) {
 /// The idle of both shotguns (`CM3::WeaponIdle`, `CXM1014::WeaponIdle`, vanilla): the pump
 /// time runs out; a gun that is empty reloads, one in the middle of a reload continues it (or
 /// pumps when it is full or out of ammo), else the idle animation. QUIRK: with the timer at
-/// exactly 0 nothing happens (the test is strictly below), and the idle animation is not
-/// followed by a longer wait (`REGAMEDLL_FIXES` adds 20 s), so it plays at every frame the
-/// timer is below 0.
+/// exactly 0 nothing happens (the test is strictly below). The idle animation is followed by a
+/// wait of 20 s (mp.dll `0x1000a9e6` for the M3, `0x10010cf6` for the XM1014).
 fn shotgun_idle(me: &mut dyn WeaponBehavior, w: &mut WeaponCtx<'_, '_>, idle: i32, pump: i32) {
     w.reset_empty_sound();
     if w.weapon.pump_time != 0.0 && w.weapon.pump_time < 0.0 {
@@ -100,6 +99,7 @@ fn shotgun_idle(me: &mut dyn WeaponBehavior, w: &mut WeaponCtx<'_, '_>, idle: i3
             }
         } else {
             w.send_weapon_anim(idle, true);
+            w.weapon.time_weapon_idle = 20.0;
         }
     }
 }

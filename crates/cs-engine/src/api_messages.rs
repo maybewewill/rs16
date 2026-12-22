@@ -49,6 +49,12 @@ const CHAN_STATIC: u8 = 6;
 const MAX_ATTENUATION: f32 = 3.98;
 /// Volume byte of a sound at full volume, the default on the wire.
 const FULL_VOLUME: u8 = 255;
+
+/// `(int)(volume * 255)` as `PF_sound_I` (swds.dll `0x101e41dc`) and `PM_SV_PlaySound`
+/// (`0x10213609`) send it: a single precision product cut toward zero, so 0.3 is 76, not 77.
+fn wire_volume(volume: f32) -> u8 {
+    (volume * 255.0) as u8
+}
 /// Pitch of a sound that is not shifted, the default on the wire.
 const NORMAL_PITCH: u8 = 100;
 
@@ -513,7 +519,7 @@ impl EngineApi<'_> {
         if !volume.is_finite() {
             return false;
         }
-        let volume = (volume.clamp(0.0, 1.0) * f32::from(FULL_VOLUME)).round() as u8;
+        let volume = wire_volume(volume);
         self.start_sound(ent, channel, sample, volume, attenuation, pitch, 0, None)
     }
 
@@ -546,8 +552,7 @@ impl EngineApi<'_> {
         if !volume.is_finite() {
             return false;
         }
-        // `(int)(volume * 255.0)`: the product is a double, cut toward zero.
-        let volume = ((f64::from(volume) * 255.0) as i32).clamp(0, 255) as u8;
+        let volume = wire_volume(volume);
         let channel = match channel {
             ..=-1 => 0,
             0..=7 => channel as u8,
@@ -597,7 +602,7 @@ impl EngineApi<'_> {
         if !volume.is_finite() {
             return false;
         }
-        let volume = ((f64::from(volume) * 255.0) as i32).clamp(0, 255) as u8;
+        let volume = wire_volume(volume);
         let channel = match channel {
             ..=-1 => 0,
             0..=7 => channel as u8,

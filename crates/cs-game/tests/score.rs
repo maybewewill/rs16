@@ -291,3 +291,27 @@ fn weapon_name_is_the_inflictors_classname_without_its_prefix() {
         Some(death_bytes(2, 1, 0, "grenade"))
     );
 }
+
+/// `DeathNotice` checks the win conditions (`mp.dll 0x100876e1`) before `Killed` does, so a
+/// player who dies with no enemy team reads `#Game_scoring` twice; and `PlayerKilled` switches
+/// the train icon off (`0x100897ca`). Both measured on the retail server.
+#[test]
+fn a_death_checks_the_win_conditions_twice_and_clears_the_train_icon() {
+    let mut b = Bench::stub(stub_spawns());
+    b.run(|game, eng| {
+        game.spawn_player(eng, 0, Team::Terrorist, 0);
+    });
+    b.step(30);
+    b.probe.clear_messages();
+    b.run(|game, eng| {
+        game.damage_player(eng, 0, None, 200.0, dmg::BULLET);
+    });
+    b.step(30);
+    let messages = b.messages();
+    let scoring = messages
+        .iter()
+        .filter(|m| matches!(m, CsUserMsg::TextMsg { message, .. } if message == "#Game_scoring"))
+        .count();
+    assert_eq!(scoring, 2);
+    assert!(messages.contains(&CsUserMsg::Train(0)));
+}

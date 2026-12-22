@@ -1,0 +1,25 @@
+# From the CT spawn over the yard to a ladder: up, stop, strafe, down, jump off.
+team ct
+map de_nuke
+sync 3000
+goto 1632 -504
+goto 1120 -416 2
+park 1632 -504
+
+look -30 180
+wait 150
+press forward 160
+wait 60
+press right 30
+wait 20
+press forward 60
+wait 30
+look 30 180
+press forward 80         # down, looking down
+wait 30
+look -30 180
+press forward 50
+press back 40
+wait 20
+press jump 3             # off
+wait 120

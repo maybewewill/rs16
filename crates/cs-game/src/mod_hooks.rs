@@ -1408,7 +1408,7 @@ pub fn give_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, item: &st
         }
         "weapon_c4" => player::make_bomber(g, eng, slot),
         "weapon_shield" => {
-            inventory::give_shield(g, eng, slot, true);
+            inventory::give_shield(g, eng, slot, true, eng.client_edict(slot));
             true
         }
         other => inventory::give_named_item(g, eng, slot, other),

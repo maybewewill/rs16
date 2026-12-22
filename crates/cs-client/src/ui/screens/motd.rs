@@ -8,7 +8,7 @@ use egui::{Color32, Key, Pos2, Rect, ScrollArea, Vec2};
 
 use crate::ui::vgui2::font_atlas::VguiTextDrawOpts;
 use crate::ui::vgui2::runtime::{modal_backdrop, scheme_color_or};
-use crate::ui::vgui2::{HtmlDoc, VguiRuntime, VguiSchemeKind, paint_html_doc_vgui, parse_html_doc};
+use crate::ui::vgui2::{HtmlDoc, VguiRuntime, paint_html_doc_vgui, parse_html_doc};
 
 /// A clicked MOTD `<a href>` target that is safe to hand to the OS browser: `http`/`https`
 /// only, no whitespace or control characters (so it cannot smuggle extra arguments).
@@ -206,14 +206,7 @@ impl MotdVguiUi {
                         .id_salt("cs16_motd_html_scroll")
                         .max_height(inner_msg.height())
                         .show(ui, |ui| {
-                            clicked_url = paint_html_doc_vgui(
-                                ui,
-                                &self.parsed,
-                                runtime,
-                                m.vfs,
-                                VguiSchemeKind::Client,
-                                screen_h,
-                            );
+                            clicked_url = paint_html_doc_vgui(ui, &self.parsed, runtime, m.vfs);
                         });
                 });
                 if let Some(url) = clicked_url {

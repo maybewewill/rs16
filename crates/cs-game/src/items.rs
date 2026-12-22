@@ -7,7 +7,8 @@ use glam::Vec3;
 
 use crate::GameState;
 use crate::buy::{ArmorItem, give_armor_item};
-use crate::entity::GameEntity;
+use crate::entity::{GameEntity, util_remove};
+use crate::inventory::SF_NORESPAWN;
 use crate::player::{ATTN_NORM, ArmorType, CHAN_ITEM, EF_NODRAW, PITCH_NORM, player_slot};
 use crate::weapons::core::give_ammo;
 use crate::weapons::max_ammo_carry;
@@ -19,6 +20,79 @@ pub(crate) struct AmmoPickupEntity {
     model: &'static str,
     amount: i32,
     picked_up: bool,
+    /// Bought: gone for good 0.1 s after the touch, instead of back with the next round.
+    bought: bool,
+}
+
+/// Plays a sound that retail emits on a weapon the player carries (`EMIT_SOUND(ENT(pev), ...)`).
+/// A carried weapon is an entity that follows its owner there; ours is not, so one without a
+/// model stands in for it for 0.1 s. That keeps the sound off the player's own channels.
+pub(crate) fn carried_item_sound(eng: &mut EngineApi<'_>, slot: u8, channel: u8, sample: &str) {
+    let player = eng.client_edict(slot);
+    let origin = eng.ent(player).map_or(Vec3::ZERO, |v| v.origin);
+    let Some(id) = eng.create_entity(CarriedSound.classname()) else {
+        return;
+    };
+    let now = eng.time();
+    if let Some(v) = eng.ent_mut(id) {
+        v.origin = origin;
+        v.nextthink = now + 0.1;
+    }
+    eng.emit_sound(id, channel, sample, 1.0, ATTN_NORM, PITCH_NORM);
+    crate::entity::attach(eng, id, Box::new(CarriedSound));
+}
+
+struct CarriedSound;
+
+impl GameEntity for CarriedSound {
+    fn classname(&self) -> &'static str {
+        "info_target"
+    }
+
+    fn think(&mut self, _g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
+        util_remove(eng, id);
+    }
+
+    fn restart(&mut self, _g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
+        util_remove(eng, id);
+    }
+}
+
+/// `GiveNamedItem("ammo_...")` as `BuyGunAmmo` uses it: the ammo is an entity at the player's
+/// feet that the player touches at once, so the pickup sound comes from that entity
+/// (`AddAmmo`, mp.dll `0x10055d90`..: `EMIT_SOUND(ENT(pev), ...)`) and two clips bought in a row
+/// do not cut each other's sound off. `CBasePlayerAmmo::DefaultTouch` (`0x100beac0`) then
+/// removes it 0.1 s later. Nobody sees it: `GiveNamedItem` sets `EF_NODRAW` (`0x10097496`).
+pub(crate) fn bought_ammo_sound(eng: &mut EngineApi<'_>, slot: u8, classname: &str) {
+    let player = eng.client_edict(slot);
+    let origin = eng.ent(player).map_or(Vec3::ZERO, |v| v.origin);
+    let Some(mut item) = AmmoPickupEntity::for_class(classname) else {
+        return;
+    };
+    let Some(id) = eng.create_entity(item.class) else {
+        return;
+    };
+    if let Some(v) = eng.ent_mut(id) {
+        v.origin = origin;
+        v.spawnflags |= SF_NORESPAWN;
+    }
+    item.spawn(eng, id, &[]);
+    item.picked_up = true;
+    item.bought = true;
+    eng.emit_sound(
+        id,
+        CHAN_ITEM,
+        "items/9mmclip1.wav",
+        1.0,
+        ATTN_NORM,
+        PITCH_NORM,
+    );
+    let now = eng.time();
+    if let Some(v) = eng.ent_mut(id) {
+        v.effects |= EF_NODRAW;
+        v.nextthink = now + 0.1;
+    }
+    crate::entity::attach(eng, id, Box::new(item));
 }
 
 impl AmmoPickupEntity {
@@ -45,6 +119,7 @@ impl AmmoPickupEntity {
             model,
             amount,
             picked_up: false,
+            bought: false,
         })
     }
 }
@@ -97,7 +172,7 @@ impl GameEntity for AmmoPickupEntity {
         }
         self.picked_up = true;
         eng.emit_sound(
-            other,
+            id,
             CHAN_ITEM,
             "items/9mmclip1.wav",
             1.0,
@@ -111,7 +186,18 @@ impl GameEntity for AmmoPickupEntity {
         eng.link_entity(id, false);
     }
 
+    /// `SUB_Remove` of a bought clip.
+    fn think(&mut self, _g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
+        if self.bought {
+            util_remove(eng, id);
+        }
+    }
+
     fn restart(&mut self, _g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
+        if self.bought {
+            util_remove(eng, id);
+            return;
+        }
         self.picked_up = false;
         if let Some(v) = eng.ent_mut(id) {
             v.solid = SOLID_TRIGGER;

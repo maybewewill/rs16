@@ -104,10 +104,6 @@ pub(crate) struct AnimState {
     pub(crate) throw_direction: i32,
     /// `m_bHeadshotKilled`.
     pub(crate) headshot_killed: bool,
-    /// `m_bKilledByBomb`: set by the bomb's explosion (phase 2E).
-    pub(crate) killed_by_bomb: bool,
-    /// `m_bKilledByGrenade`: set by the grenade's explosion.
-    pub(crate) killed_by_grenade: bool,
     /// `m_iGaitsequence`: `pev->gaitsequence` at the end of the last `PostThink`.
     pub(crate) gait_sequence: i32,
     /// `m_flGaitframe`.
@@ -142,8 +138,6 @@ impl AnimState {
             death_throw_time: 0.0,
             throw_direction: THROW_NONE,
             headshot_killed: false,
-            killed_by_bomb: false,
-            killed_by_grenade: false,
             gait_sequence: 0,
             gait_frame: 0.0,
             gait_yaw: 0.0,
@@ -304,6 +298,9 @@ struct Anim<'a> {
     last_hit_group: i32,
     high_damage: bool,
     blast_vector: Vec3,
+    /// `m_bKilledByBomb` and `m_bKilledByGrenade`, which `TakeDamage` sets on the player.
+    killed_by_bomb: bool,
+    killed_by_grenade: bool,
     /// The sample of the `DeathSound` the call made, as the `RANDOM_LONG(1, 4)` picked it.
     death_sound: Option<i32>,
 }
@@ -715,9 +712,8 @@ impl Anim<'_> {
         if self.pev.flags & FL_DUCKING != 0 {
             *anim_desired = self.lookup_sequence("crouch_die");
             self.st.throw_direction = THROW_BACKWARD;
-        } else if self.st.killed_by_bomb || self.st.killed_by_grenade {
-            let (forward, _, _) =
-                angle_vectors(crate::inventory::model_angles_to_view(self.pev.angles));
+        } else if self.killed_by_bomb || self.killed_by_grenade {
+            let (forward, _, _) = angle_vectors(self.pev.angles);
             if forward.dot(self.blast_vector) > 0.0 {
                 *anim_desired = self.lookup_sequence("left");
             } else if self.random_long(0, 1) != 0 {
@@ -725,9 +721,9 @@ impl Anim<'_> {
             } else {
                 *anim_desired = self.lookup_activity(ACT_DIE_HEADSHOT);
             }
-            if self.st.killed_by_bomb {
+            if self.killed_by_bomb {
                 self.st.throw_direction = THROW_BOMB;
-            } else if self.st.killed_by_grenade {
+            } else {
                 self.st.throw_direction = THROW_GRENADE;
             }
         }
@@ -767,6 +763,7 @@ pub(crate) fn set_animation(
     let Some(p) = players.get_mut(usize::from(slot)).and_then(Option::as_mut) else {
         return;
     };
+    let (killed_by_bomb, killed_by_grenade) = (p.killed_by_bomb, p.killed_by_grenade);
     let (has_shield, last_hit_group, high_damage, blast_vector) = (
         p.owns_shield,
         p.last_hit_group,
@@ -785,6 +782,8 @@ pub(crate) fn set_animation(
         last_hit_group,
         high_damage,
         blast_vector,
+        killed_by_bomb,
+        killed_by_grenade,
         death_sound: None,
     };
     a.run(anim);
@@ -896,8 +895,6 @@ pub(crate) fn on_spawn(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     st.gait_yaw = 0.0;
     st.gait_movement = 0.0;
     st.prev_gait_origin = Vec3::ZERO;
-    st.killed_by_bomb = false;
-    st.killed_by_grenade = false;
     st.last_fired = -15.0;
     st.headshot_killed = false;
     st.activity = ACT_IDLE;
@@ -960,8 +957,10 @@ fn whole_turns(angle: f32) -> f32 {
 /// face (`m_flGaityaw`): the direction of the movement, or turning towards the view while it
 /// stands still.
 ///
-/// QUIRKS kept: vanilla tests the yaw step as `abs(int64(step)) < 0.1`, so a step under one
-/// degree is dropped; `real_t` is `float`; `Q_fmod` and `atan2` are the `double` functions.
+/// A turning step under a tenth of a degree is dropped (`fabs`, `mp.dll 0x100a134c..0x100a1364`;
+/// ReGameDLL's `abs(int64(step))` would drop every step under a whole degree and leave the legs
+/// up to 28 degrees off the view). `real_t` is `float`; `Q_fmod` and `atan2` are the `double`
+/// functions.
 fn studio_estimate_gait(st: &mut AnimState, origin: Vec3, angles_y: f32, frametime: f32) {
     let dt = frametime.clamp(0.0, 1.0);
     if dt == 0.0 {
@@ -1002,7 +1001,7 @@ fn studio_estimate_gait(st: &mut AnimState, origin: Vec3, angles_y: f32, frameti
         } else {
             yaw_diff *= dt;
         }
-        if ((yaw_diff as i64).unsigned_abs() as f32) < 0.1 {
+        if f64::from(yaw_diff.abs()) < 0.1 {
             yaw_diff = 0.0;
         }
         st.gait_yaw += yaw_diff;
@@ -1058,7 +1057,8 @@ fn calculate_yaw_blend(st: &mut AnimState, origin: Vec3, angles_y: f32, frametim
             yaw += 180.0;
         }
     }
-    yaw = (yaw / 90.0) * 128.0 + 127.0;
+    // In `double` up to the store (`mp.dll 0x100a150e..0x100a1539`).
+    yaw = (f64::from(yaw) / 90.0 * 128.0 + 127.0) as f32;
     yaw = yaw.clamp(0.0, 255.0);
     let blend_yaw = MAX_YAW - yaw;
     st.yaw = blend_yaw;
@@ -1132,5 +1132,36 @@ pub(crate) fn studio_process_gait(g: &mut GameState, eng: &mut EngineApi<'_>, sl
     st.gait_frame -= ((st.gait_frame / frames) as i32 as f32) * frames;
     if st.gait_frame < 0.0 {
         st.gait_frame += frames;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Who strafed and stopped turns the legs back to within 5 degrees of the view, then holds
+    /// them: measured on the retail server as `blending[0]` 120 or 134 by the side, not 88.
+    #[test]
+    fn the_legs_of_a_standing_player_turn_back_to_the_view() {
+        let mut st = AnimState::new();
+        let origin = Vec3::new(0.0, 100.0, 0.0);
+        st.prev_gait_origin = origin - Vec3::new(1.0, 2.5, 0.0);
+        let moving = calculate_yaw_blend(&mut st, origin, 0.0, 0.01);
+        assert!(st.gait_yaw > 60.0, "{}", st.gait_yaw);
+        assert!(moving > 200, "{moving}");
+        st.yaw_modifier = 3.5;
+        let mut held = 0;
+        for _ in 0..300 {
+            held = calculate_yaw_blend(&mut st, origin, 0.0, 0.01);
+        }
+        assert!((st.gait_yaw - 5.0).abs() < 0.5, "{}", st.gait_yaw);
+        assert_eq!(held, 134);
+        // Within 5 degrees the modifier is 0.05: such steps are dropped, also from 90 degrees.
+        assert_eq!(st.yaw_modifier, 0.05);
+        st.gait_yaw = 90.0;
+        for _ in 0..10 {
+            calculate_yaw_blend(&mut st, origin, 0.0, 0.01);
+        }
+        assert_eq!(st.gait_yaw, 90.0);
     }
 }

@@ -270,26 +270,31 @@ pub fn draw_tracker_rich_text_rect(
     }
 }
 
+/// How many blocks of a progress bar are lit.
+fn progress_blocks(width: f32, pitch: f32, fraction: f32) -> u32 {
+    ((width / pitch).trunc() * fraction.clamp(0.0, 1.0)) as u32
+}
+
+/// `vgui2::ProgressBar::Paint` (GameUI.dll 0x10078130): whole blocks, eight wide and four apart.
 pub fn draw_vgui_progress_bar(
     painter: &egui::Painter,
     rect: Rect,
     fraction: f32,
+    scale: f32,
     palette: VguiPalette,
 ) {
+    let (block, gap) = ((8.0 * scale).trunc(), (4.0 * scale).trunc());
     painter.rect_filled(rect, CornerRadius::ZERO, palette.window_bg);
-    paint_vgui_bevel(painter, rect, false, palette);
-    let inner = rect.shrink(3.0);
-    let frac = fraction.clamp(0.0, 1.0);
-    let block_w: f32 = 10.0;
-    let gap: f32 = 2.0;
-    let fill_w = inner.width() * frac;
-    let mut x = inner.left();
-    while x + 2.0 < inner.left() + fill_w {
-        let w = block_w.min((inner.left() + fill_w) - x);
-        let b = Rect::from_min_size(Pos2::new(x, inner.top()), Vec2::new(w, inner.height()));
-        painter.rect_filled(b, CornerRadius::ZERO, palette.bright_control_text);
-        x += block_w + gap;
+    let count = progress_blocks(rect.width(), block + gap, fraction);
+    for i in 0..count {
+        let x = rect.left() + gap + i as f32 * (block + gap);
+        let bar = Rect::from_min_max(
+            Pos2::new(x, rect.top() + gap),
+            Pos2::new(x + block, rect.bottom() - gap),
+        );
+        painter.rect_filled(bar, CornerRadius::ZERO, palette.bright_control_text);
     }
+    paint_tracker_bevel_rect(painter, rect, false, palette);
 }
 
 pub fn draw_vgui_property_sheet(
@@ -520,7 +525,7 @@ pub fn draw_tracker_button_rect(
     } else {
         tc.palette.bright_text
     };
-    let inset = (6.0 * tc.scale).round();
+    let inset = (6.0 * tc.scale).trunc();
     let text_rect = r.shrink2(Vec2::new(inset, 0.0));
     let fonts = rt.tracker_scheme.fonts.clone();
     rt.font_atlas.paint_text_with_scale(
@@ -762,6 +767,47 @@ pub fn draw_tracker_close_button(
     rect: Rect,
 ) -> bool {
     draw_tracker_frame_button(ui, rt, tc, id_salt, rect, FrameTitleButtonKind::Close)
+}
+
+/// The Steam icon and the caption of a `vgui2::Frame` (GameUI.dll 0x10055090 and 0x10055380).
+pub fn paint_tracker_title(
+    painter: &egui::Painter,
+    rt: &mut VguiRuntime,
+    tc: &TrackerCtx<'_>,
+    window: Rect,
+    title: &str,
+    icon: Option<&TextureHandle>,
+) {
+    let scaled = |v: f32| (v * tc.scale).trunc();
+    if let Some(icon) = icon {
+        // The icon stands in the middle of its button, which is 18 high.
+        let top = scaled(8.0) + ((scaled(18.0) - scaled(16.0)) * 0.5).trunc();
+        painter.image(
+            icon.id(),
+            Rect::from_min_size(
+                window.min + Vec2::new(scaled(7.0), top),
+                Vec2::splat(scaled(16.0)),
+            ),
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+    let place = Rect::from_min_size(
+        window.min + Vec2::new(scaled(28.0), scaled(9.0)),
+        Vec2::new((window.width() - 72.0 * tc.scale).trunc(), scaled(22.0)),
+    );
+    paint_tracker_label_rect(
+        painter,
+        rt,
+        tc,
+        place,
+        title,
+        "DefaultBold",
+        TextAlignment::NorthWest,
+        tc.palette.bright_text,
+        false,
+        true,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1748,6 +1794,15 @@ mod tests {
             .iter()
             .map(|(n, v)| vec![(*n).to_string(), (*v).to_string()])
             .collect()
+    }
+
+    #[test]
+    fn progress_bar_lights_whole_blocks() {
+        // The loading window of retail build 10210 at 1280x800: 288 wide, 8 of 24 blocks.
+        assert_eq!(progress_blocks(288.0, 12.0, 0.34), 8);
+        assert_eq!(progress_blocks(288.0, 12.0, 0.33), 7);
+        assert_eq!(progress_blocks(295.0, 12.0, 1.0), 24);
+        assert_eq!(progress_blocks(288.0, 12.0, 0.0), 0);
     }
 
     #[test]

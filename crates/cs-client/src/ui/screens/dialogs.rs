@@ -20,6 +20,7 @@ use crate::ui::vgui2::controls::{
 use crate::ui::vgui2::{
     TrackerCtx, VguiRuntime, draw_tracker_button_rect, draw_tracker_close_button,
     draw_tracker_list_panel_rect, paint_tracker_bevel_rect, paint_tracker_label_rect,
+    paint_tracker_title,
 };
 
 fn dialog_tracker_ctx<'a>(ctx: &'a egui::Context, d: &'a DialogRenderCtx<'a>) -> TrackerCtx<'a> {
@@ -96,7 +97,6 @@ impl LoadingDialogUi {
         // `CLoadingDialog::OnKeyCodeTyped` (`GameUI.dll` `0x1002da90`): `KEY_ESCAPE` (70) runs
         // `OnCommand("Cancel")`, i.e. exactly what the Cancel button does.
         let mut cancel_clicked = ctx.input(|i| i.key_pressed(Key::Escape));
-        let mut open = self.visible;
         let title = if self.vac_secure {
             "Connecting (VAC Secure)..."
         } else {
@@ -107,31 +107,32 @@ impl LoadingDialogUi {
             .map_or(self.status_text.as_str(), |l| l.resolve(&self.status_text))
             .to_string();
 
-        show_tracker_window(
-            ctx,
-            runtime,
-            &mut open,
-            &TrackerWindowCfg {
-                id: "cs16_vgui_loading",
-                title,
-                default_pos: Pos2::new(260.0, 220.0),
-                default_size: Vec2::new(frame[0] - 16.0, frame[1] - 16.0),
-                min_size: Vec2::new(frame[0] - 16.0, frame[1] - 16.0),
-                resizable: false,
-                palette: d.palette,
-                steam_icon: d.steam_icon,
-                vfs: d.vfs,
-            },
-            |ui, rt| {
-                let tc = dialog_tracker_ctx(ctx, d);
-                // `.res` coordinates are relative to the frame; content starts one 8px margin in.
-                let origin = ui.min_rect().min - Vec2::splat(8.0);
+        // The window stands in the middle; its lengths follow the scale, cut to whole pixels.
+        let screen = ctx.content_rect();
+        let tc = dialog_tracker_ctx(ctx, d);
+        let scaled = |v: f32| (v * tc.scale).trunc();
+        let size = Vec2::new(scaled(frame[0]), scaled(frame[1]));
+        let centred = screen.min + ((screen.size() - size) / 2.0).max(Vec2::ZERO);
+        let origin = centred.floor();
+        let window = Rect::from_min_size(origin, size);
+
+        egui::Area::new(egui::Id::unique("cs16_vgui_loading"))
+            .fade_in(false)
+            .order(egui::Order::Foreground)
+            .fixed_pos(origin)
+            .show(ctx, |ui| {
+                let rt = &mut *runtime;
+                ui.allocate_exact_size(size, Sense::hover());
+                let p = ui.painter();
+                p.rect_filled(window, CornerRadius::ZERO, tc.palette.control_bg);
+                paint_tracker_bevel_rect(p, window, true, tc.palette);
+                paint_tracker_title(p, rt, &tc, window, title, d.steam_icon);
                 let dual = self.secondary_progress.is_some();
                 let place = |rt: &VguiRuntime, field: &str, fb: [f32; 4]| -> Rect {
                     let r = res_abs_rect(rt, res_path, field, fb);
                     Rect::from_min_size(
-                        Pos2::new(origin.x + r[0], origin.y + r[1]),
-                        Vec2::new(r[2], r[3]),
+                        Pos2::new(origin.x + scaled(r[0]), origin.y + scaled(r[1])),
+                        Vec2::new(scaled(r[2]), scaled(r[3])),
                     )
                 };
                 let (fb_info, fb_bar, fb_cancel) = if dual {
@@ -150,10 +151,6 @@ impl LoadingDialogUi {
                 let info_r = place(rt, "InfoLabel", fb_info);
                 let bar_r = place(rt, "Progress", fb_bar);
                 let cancel_r = place(rt, "CancelButton", fb_cancel);
-                ui.allocate_rect(
-                    Rect::from_min_size(origin, Vec2::new(frame[0], frame[1])),
-                    Sense::hover(),
-                );
                 // `InfoLabel` is `dulltext`; its `.res` text is replaced by the status line.
                 paint_tracker_label_rect(
                     ui.painter(),
@@ -167,7 +164,7 @@ impl LoadingDialogUi {
                     false,
                     true,
                 );
-                draw_vgui_progress_bar(ui.painter(), bar_r, self.progress, d.palette);
+                draw_vgui_progress_bar(ui.painter(), bar_r, self.progress, tc.scale, d.palette);
                 if draw_tracker_button_rect(
                     ui,
                     rt,
@@ -198,7 +195,7 @@ impl LoadingDialogUi {
                         false,
                         true,
                     );
-                    draw_vgui_progress_bar(ui.painter(), bar2_r, frac, d.palette);
+                    draw_vgui_progress_bar(ui.painter(), bar2_r, frac, tc.scale, d.palette);
                 }
                 // `LoadingDialogVAC.res` / `LoadingDialogDualProgressVAC.res` (`GameUI.dll`
                 // `0x1002de06`, `0x1002ded8`): render `Divider1`, `VACImage` (`resource/icon_vac`),
@@ -272,9 +269,8 @@ impl LoadingDialogUi {
                         true,
                     );
                 }
-            },
-        );
-        if !open || cancel_clicked {
+            });
+        if cancel_clicked {
             self.visible = false;
             return true;
         }
@@ -554,34 +550,7 @@ impl PlayerListDialogUi {
                 if drag_resp.dragged() {
                     self.drag_offset += drag_resp.drag_delta();
                 }
-                if let Some(icon) = d.steam_icon {
-                    let isz = (16.0 * s).round();
-                    let ir = Rect::from_min_size(
-                        dlg_min + Vec2::new((7.0 * s).round(), (8.0 * s).round()),
-                        Vec2::splat(isz),
-                    );
-                    ui.painter().image(
-                        icon.id(),
-                        ir,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                }
-                paint_tracker_label_rect(
-                    ui.painter(),
-                    runtime,
-                    &tc,
-                    Rect::from_min_size(
-                        dlg_min + Vec2::new((28.0 * s).round(), (4.0 * s).round()),
-                        Vec2::new((260.0 * s).round(), (22.0 * s).round()),
-                    ),
-                    &title,
-                    "DefaultBold",
-                    TextAlignment::West,
-                    tc.palette.bright_text,
-                    false,
-                    true,
-                );
+                paint_tracker_title(ui.painter(), runtime, &tc, dlg_rect, &title, d.steam_icon);
                 let close_r = Rect::from_min_size(
                     dlg_min + Vec2::new(((frame_base[0] - 25.0) * s).round(), (8.0 * s).round()),
                     Vec2::splat((18.0 * s).round()),
@@ -1588,9 +1557,10 @@ mod tests {
         loading: &mut LoadingDialogUi,
         rt: &mut VguiRuntime,
         escape: bool,
+        size: Vec2,
     ) -> (bool, Vec<Rect>) {
         let ctx = egui::Context::default();
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 768.0));
+        let screen = Rect::from_min_size(Pos2::ZERO, size);
         let d = DialogRenderCtx {
             vfs: None,
             loc: None,
@@ -1635,6 +1605,9 @@ mod tests {
         (cancelled, rects)
     }
 
+    /// Up to 720 lines the interface has its authored size.
+    const UNSCALED: Vec2 = Vec2::new(960.0, 720.0);
+
     const DUAL_RES: &str = r#""Resource/LoadingDialogDualProgress.res"
 {
     "LoadingDialog" { "ControlName" "Frame" "xpos" "0" "ypos" "0" "wide" "400" "tall" "200" }
@@ -1654,10 +1627,10 @@ mod tests {
             progress: 0.5,
             ..Default::default()
         };
-        let (cancelled, _) = run_loading(&mut loading, &mut rt, false);
+        let (cancelled, _) = run_loading(&mut loading, &mut rt, false, UNSCALED);
         assert!(!cancelled);
         assert!(loading.visible);
-        let (cancelled, _) = run_loading(&mut loading, &mut rt, true);
+        let (cancelled, _) = run_loading(&mut loading, &mut rt, true, UNSCALED);
         assert!(cancelled, "Escape must cancel LoadingDialogUi");
         assert!(!loading.visible);
     }
@@ -1675,7 +1648,7 @@ mod tests {
             secondary_progress: Some(("maps/de_dust2.bsp".into(), 0.25)),
             vac_secure: false,
         };
-        let (_, rects) = run_loading(&mut loading, &mut rt, false);
+        let (_, rects) = run_loading(&mut loading, &mut rt, false, UNSCALED);
         let bar1 = rects
             .iter()
             .find(|r| (r.width(), r.height()) == (260.0, 24.0))
@@ -1696,7 +1669,7 @@ mod tests {
         // Same dialog, different .res coordinates -> different geometry.
         let moved = DUAL_RES.replace("\"ypos\" \"110\"", "\"ypos\" \"150\"");
         rt.insert_res("resource/LoadingDialogDualProgress.res", &moved);
-        let (_, rects) = run_loading(&mut loading, &mut rt, false);
+        let (_, rects) = run_loading(&mut loading, &mut rt, false, UNSCALED);
         let bar1 = rects
             .iter()
             .find(|r| (r.width(), r.height()) == (260.0, 24.0))
@@ -1706,6 +1679,27 @@ mod tests {
             .find(|r| (r.width(), r.height()) == (200.0, 30.0))
             .unwrap();
         assert_eq!(bar2.min.y - bar1.min.y, 150.0 - 58.0);
+    }
+
+    /// Measured in retail build 10210 at 1280x800.
+    #[test]
+    fn loading_window_stands_where_retail_puts_it() {
+        let mut loading = LoadingDialogUi {
+            visible: true,
+            progress: 0.34,
+            ..Default::default()
+        };
+        let mut rt = VguiRuntime::default();
+        let size = Vec2::new(1280.0, 800.0);
+        let (_, rects) = run_loading(&mut loading, &mut rt, false, size);
+        let has = |x: f32, y: f32, w: f32, h: f32| {
+            let want = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h));
+            assert!(rects.contains(&want), "{want:?} in {rects:?}");
+        };
+        has(429.0, 338.0, 422.0, 124.0);
+        has(451.0, 409.0, 288.0, 26.0);
+        has(455.0, 413.0, 8.0, 18.0);
+        has(749.0, 409.0, 80.0, 26.0);
     }
 
     /// `GameUI.dll` `0x10026e75`: `sprintf("%02u:%02u:%02u", t/60, t%60, (t*100)%100)`,

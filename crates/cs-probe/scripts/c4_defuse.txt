@@ -1,0 +1,33 @@
+# The observer plants; the player breaks a defusal off and then does it without a kit.
+team ct
+other t
+sync 3800
+othersync 4300
+goto 256 2180
+goto 1320 2280
+goto 1392 2376
+goto 1296 2760
+goto 1248 2712
+goto 1224 2688
+goto 1170 2496 1
+park 24 -672
+park 168 -432
+park 192 72
+park 120 264
+park -192 624
+park -144 1392
+park 0 1464
+park 312 1560
+park 504 2448
+park 1110 2496 1
+
+look 45 180
+wait 100
+other weapon c4
+wait 120
+other tap attack 330
+wait 360
+press use 100            # broken off
+wait 60
+press use 1040
+wait 100

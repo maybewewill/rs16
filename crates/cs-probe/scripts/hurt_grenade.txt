@@ -1,0 +1,24 @@
+# High explosive at a distance, without and with armour.
+team t
+sync 1500
+othersync 1750
+cvar mp_friendlyfire 1 0
+goto -560 -800 1
+park -1000 -720 1
+expect damage
+
+look 0 180
+other look 20 0
+other cmd hegren
+wait 60
+other weapon hegrenade
+wait 120
+other tap attack 20
+wait 300
+cmd vesthelm
+other cmd hegren
+wait 60
+other weapon hegrenade
+wait 120
+other tap attack 20
+wait 300

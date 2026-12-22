@@ -195,6 +195,11 @@ fn params<const N: usize>(list: [(&str, Value); N]) -> Fields {
     list.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
 }
 
+/// An angle of the wire (0..360) as -180..180, so a change of sign is not a jump of 360.
+fn signed_angle(v: f64) -> f64 {
+    if v > 180.0 { v - 360.0 } else { v }
+}
+
 fn round(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
@@ -446,14 +451,14 @@ impl Extractor<'_> {
         }
     }
 
-    /// The player's own entity (what others see) and the first grenade in flight.
+    /// The player's own entity (what others see), and the grenades and dropped things by model
+    /// (`w_flashbang.origin.x`; the first entity of each model).
     fn entities(
         &self,
         ctx: &SvcParseContext,
         entities: &BTreeMap<u16, (u8, DeltaRecord)>,
         out: &mut Fields,
     ) {
-        let mut grenade = false;
         for (&number, (ty, rec)) in entities {
             let Some(schema) = ctx
                 .deltas
@@ -463,21 +468,40 @@ impl Extractor<'_> {
             };
             let model = Names::of(&self.names.models, field(schema, rec, "modelindex") as u16);
             if number == self.meta.slot {
-                for name in ["sequence", "gaitsequence", "framerate"] {
+                // `blending[0]` tells how far the legs are turned from the view.
+                for name in [
+                    "sequence",
+                    "gaitsequence",
+                    "framerate",
+                    "blending[0]",
+                    "blending[1]",
+                ] {
                     out.insert(format!("body.{name}"), Value::Num(field(schema, rec, name)));
                 }
+                out.insert(
+                    "body.pitch".to_string(),
+                    Value::Num(signed_angle(field(schema, rec, "angles[0]"))),
+                );
                 let held = field(schema, rec, "weaponmodel") as u16;
                 out.insert(
                     "body.weaponmodel".to_string(),
                     Value::Text(Names::of(&self.names.models, held)),
                 );
-            } else if number > u16::from(ctx.max_clients) && !grenade && model.contains("grenade") {
-                grenade = true;
-                out.insert("grenade.model".to_string(), Value::Text(model));
+            } else if number > u16::from(ctx.max_clients)
+                && let Some(item) = model
+                    .strip_prefix("models/")
+                    .and_then(|m| m.strip_suffix(".mdl"))
+                    .filter(|m| m.starts_with("w_"))
+                && !out.contains_key(&format!("{item}.pitch"))
+            {
+                out.insert(
+                    format!("{item}.pitch"),
+                    Value::Num(signed_angle(field(schema, rec, "angles[0]"))),
+                );
                 for (i, axis) in ["x", "y", "z"].iter().enumerate() {
                     let at = field(schema, rec, &format!("origin[{i}]"));
                     out.insert(
-                        format!("grenade.origin.{axis}"),
+                        format!("{item}.origin.{axis}"),
                         Value::Num(at - self.origin[i]),
                     );
                 }

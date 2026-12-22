@@ -356,7 +356,9 @@ fn shotgun_reload_stages() {
         assert_eq!(w.next_secondary_attack, 0.55_f32 - ft);
         assert_eq!(w.time_weapon_idle, 0.55_f32 - ft);
         assert_eq!(w.next_primary_attack, 0.55_f32 - ft);
-        assert_eq!(game.player_weapon_state(0).unwrap().0, 0.55_f32 - ft);
+        // An M3 does not hold the player's next action back (mp.dll `0x1000a7f3`).
+        assert_eq!(w.next_reload, 0.55);
+        assert!(game.player_weapon_state(0).unwrap().0 <= 0.0);
 
         // Stage 1 waits for the idle timer (the `m_flTimeWeaponIdle > 0` refusal).
         game.set_next_attack(0, 0.0);
@@ -374,7 +376,11 @@ fn shotgun_reload_stages() {
         assert_eq!(w.time_weapon_idle, 0.45_f32 - ft);
         assert_eq!(w.next_reload, 0.45);
 
-        // Stage 2 loads a shell: one more in the clip, one less in reserve, back to stage 1.
+        // Stage 2 waits for the idle timer as well (mp.dll `0x1000a817`), then loads a shell: one
+        // more in the clip, one less in reserve, back to stage 1.
+        press(game, eng, IN_RELOAD);
+        assert_eq!(weapon(game, m3).clip, 4, "the idle timer still runs");
+        weapon(game, m3).time_weapon_idle = 0.0;
         press(game, eng, IN_RELOAD);
         let w = weapon(game, m3);
         assert_eq!(w.clip, 5);

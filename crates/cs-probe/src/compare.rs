@@ -59,6 +59,9 @@ pub fn tolerance(field: &str) -> f64 {
         0.2
     } else if field.starts_with("punch") {
         0.02
+    } else if field.ends_with(".pitch") {
+        // One step of a 16-bit angle, a third of it for the model.
+        0.01
     } else {
         0.002
     }

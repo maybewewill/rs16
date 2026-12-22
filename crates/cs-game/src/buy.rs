@@ -44,8 +44,8 @@
 //! - `autobuy`, `cl_autobuy`, `cl_setautobuy`, `rebuy`, `cl_rebuy`, `cl_setrebuy` buy equipment
 //!   from the player's priority/rebuy lists.
 //! - The ammo clip is given as the `ammo_*` entity of the original does it
-//!   (`CBasePlayerAmmo::AddAmmo`: `GiveAmmo` of `buyClipSize`, then `items/9mmclip1.wav`); the sound
-//!   comes from the player's edict, not from an entity of its own (assumption: the same place).
+//!   (`CBasePlayerAmmo::AddAmmo`: `GiveAmmo` of `buyClipSize`, then `items/9mmclip1.wav` from
+//!   that entity).
 //! - The defuser (`MENU_SLOT_ITEM_DEFUSEKIT`, price 200) is sold to a counter-terrorist on a map
 //!   with a bomb target. The terrorists' `defuser` alias says `#Alias_Not_Avail` as the original.
 //! - `HintMessage("#Hint_use_nightvision")` (first night vision purchase) goes through
@@ -901,7 +901,7 @@ pub(crate) fn buy_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, ite
                 return;
             }
             inventory::drop_primary(g, eng, slot);
-            inventory::give_shield(g, eng, slot, true);
+            inventory::give_shield(g, eng, slot, true, eng.client_edict(slot));
             money::add_account(g, eng, slot, -SHIELDGUN_PRICE, true);
             snapshot_rebuy(g, slot);
             return;
@@ -1137,7 +1137,7 @@ pub(crate) fn buy_weapon_by_id(
             return false;
         }
         inventory::drop_primary(g, eng, slot);
-        inventory::give_shield(g, eng, slot, true);
+        inventory::give_shield(g, eng, slot, true, eng.client_edict(slot));
         money::add_account(g, eng, slot, -SHIELDGUN_PRICE, true);
         snapshot_rebuy(g, slot);
         return true;
@@ -1275,7 +1275,7 @@ fn buy_gun_ammo(
             -1,
         ) != -1
         {
-            item_sound(eng, slot, "items/9mmclip1.wav");
+            crate::items::bought_ammo_sound(eng, slot, info.ammo_name1);
         }
         money::add_account(g, eng, slot, -info.clip_cost, true);
         snapshot_rebuy(g, slot);

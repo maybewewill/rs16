@@ -1,6 +1,7 @@
 struct SkyUniforms {
     view_proj: mat4x4<f32>,
-    params: vec4<f32>,            // x = gamma, y = texgamma, z = brightness, w = software_mode
+    params: vec4<f32>,            // w = software_mode
+    uv_map: array<vec4<f32>, 6>,  // per side: offset, scale
     fog_color_density: vec4<f32>, // rgb = 0..1 fog color, w = fog density
 };
 
@@ -24,11 +25,12 @@ struct VsOut {
 };
 
 @vertex
-fn vs_main(in: VsIn) -> VsOut {
+fn vs_main(in: VsIn, @builtin(vertex_index) vertex: u32) -> VsOut {
     var out: VsOut;
     let p = u.view_proj * vec4<f32>(in.position, 1.0);
     out.clip_pos = vec4<f32>(p.xy, p.w * 0.99999, p.w);
-    out.uv = in.uv;
+    let map = u.uv_map[vertex / 6u];
+    out.uv = map.xy + in.uv * map.zw;
     out.world_dir = in.position;
     return out;
 }
@@ -47,10 +49,8 @@ fn bayer4x4(p: vec2<f32>) -> f32 {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let sample_rgb = clamp(textureSample(t_face, s_face, in.uv).rgb, vec3<f32>(0.0), vec3<f32>(1.0));
-    // GoldSrc `texgammatable` power curve (`texgamma / gamma`, matching `BuildGammaTable`).
-    let gamma_exp = clamp(u.params.y / max(u.params.x, 0.1), 0.1, 4.0);
-    var rgb = clamp(pow(sample_rgb, vec3<f32>(gamma_exp)), vec3<f32>(0.0), vec3<f32>(1.0));
+    // The gamma table is already in the picture (`sky_picture`).
+    var rgb = textureSample(t_face, s_face, in.uv).rgb;
     if u.params.w > 0.5 {
         let d = bayer4x4(in.clip_pos.xy);
         let steps = vec3<f32>(31.0, 63.0, 31.0);

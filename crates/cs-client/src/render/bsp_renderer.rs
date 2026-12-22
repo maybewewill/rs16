@@ -21,43 +21,43 @@ use crate::render::scene::{BrushDraw, EntRenderMode};
 /// GoldSrc / Xash3D FWGS `TURBSCALE` (`ref/gl/gl_rsurf.c`, GPL-3.0-or-later, read 2026-11-25).
 pub const TURBSCALE: f32 = 256.0 / std::f32::consts::TAU;
 
-/// 256-entry `r_turbsin` table (`4.0 * sin(i * 2*pi / 256)`), ported from Xash3D FWGS
+/// 256-entry `r_turbsin` table (`8.0 * sin(i * 2*pi / 256)`, `hw.dll:0x103231e8`), as in Xash3D FWGS
 /// `engine/warpsin.h` (GPL-3.0-or-later, read 2026-11-25).
 #[rustfmt::skip]
 #[allow(clippy::excessive_precision)]
 pub const R_TURBSIN: [f32; 256] = [
-    0.000000, 0.098165, 0.196270, 0.294259, 0.392069, 0.489643, 0.586920, 0.683850,
-    0.780360, 0.876405, 0.971920, 1.066850, 1.161140, 1.254725, 1.347560, 1.439580,
-    1.530735, 1.620965, 1.710220, 1.798445, 1.885585, 1.971595, 2.056410, 2.139990,
-    2.222280, 2.303235, 2.382795, 2.460925, 2.537575, 2.612690, 2.686235, 2.758160,
-    2.828425, 2.896990, 2.963805, 3.028835, 3.092040, 3.153385, 3.212830, 3.270340,
-    3.325880, 3.379415, 3.430915, 3.480350, 3.527685, 3.572895, 3.615955, 3.656840,
-    3.695520, 3.731970, 3.766175, 3.798115, 3.827760, 3.855105, 3.880125, 3.902810,
-    3.923140, 3.941110, 3.956705, 3.969920, 3.980740, 3.989160, 3.995180, 3.998795,
-    4.000000, 3.998795, 3.995180, 3.989160, 3.980740, 3.969920, 3.956705, 3.941110,
-    3.923140, 3.902810, 3.880125, 3.855105, 3.827760, 3.798115, 3.766175, 3.731970,
-    3.695520, 3.656840, 3.615955, 3.572895, 3.527685, 3.480350, 3.430915, 3.379415,
-    3.325880, 3.270340, 3.212830, 3.153385, 3.092040, 3.028835, 2.963805, 2.896990,
-    2.828425, 2.758160, 2.686235, 2.612690, 2.537575, 2.460925, 2.382795, 2.303235,
-    2.222280, 2.139990, 2.056410, 1.971595, 1.885585, 1.798445, 1.710220, 1.620965,
-    1.530735, 1.439580, 1.347560, 1.254725, 1.161140, 1.066850, 0.971920, 0.876405,
-    0.780360, 0.683850, 0.586920, 0.489643, 0.392069, 0.294259, 0.196270, 0.098165,
-    0.000000, -0.098165, -0.196270, -0.294259, -0.392069, -0.489643, -0.586920, -0.683850,
-    -0.780360, -0.876405, -0.971920, -1.066850, -1.161140, -1.254725, -1.347560, -1.439580,
-    -1.530735, -1.620965, -1.710220, -1.798445, -1.885585, -1.971595, -2.056410, -2.139990,
-    -2.222280, -2.303235, -2.382795, -2.460925, -2.537575, -2.612690, -2.686235, -2.758160,
-    -2.828425, -2.896990, -2.963805, -3.028835, -3.092040, -3.153385, -3.212830, -3.270340,
-    -3.325880, -3.379415, -3.430915, -3.480350, -3.527685, -3.572895, -3.615955, -3.656840,
-    -3.695520, -3.731970, -3.766175, -3.798115, -3.827760, -3.855105, -3.880125, -3.902810,
-    -3.923140, -3.941110, -3.956705, -3.969920, -3.980740, -3.989160, -3.995180, -3.998795,
-    -4.000000, -3.998795, -3.995180, -3.989160, -3.980740, -3.969920, -3.956705, -3.941110,
-    -3.923140, -3.902810, -3.880125, -3.855105, -3.827760, -3.798115, -3.766175, -3.731970,
-    -3.695520, -3.656840, -3.615955, -3.572895, -3.527685, -3.480350, -3.430915, -3.379415,
-    -3.325880, -3.270340, -3.212830, -3.153385, -3.092040, -3.028835, -2.963805, -2.896990,
-    -2.828425, -2.758160, -2.686235, -2.612690, -2.537575, -2.460925, -2.382795, -2.303235,
-    -2.222280, -2.139990, -2.056410, -1.971595, -1.885585, -1.798445, -1.710220, -1.620965,
-    -1.530735, -1.439580, -1.347560, -1.254725, -1.161140, -1.066850, -0.971920, -0.876405,
-    -0.780360, -0.683850, -0.586920, -0.489643, -0.392069, -0.294259, -0.196270, -0.098165,
+    0.000000, 0.196330, 0.392541, 0.588517, 0.784137, 0.979285, 1.173840, 1.367700,
+    1.560720, 1.752810, 1.943840, 2.133700, 2.322280, 2.509450, 2.695120, 2.879160,
+    3.061470, 3.241930, 3.420440, 3.596890, 3.771170, 3.943190, 4.112820, 4.279980,
+    4.444560, 4.606470, 4.765590, 4.921850, 5.075150, 5.225380, 5.372470, 5.516320,
+    5.656850, 5.793980, 5.927610, 6.057670, 6.184080, 6.306770, 6.425660, 6.540680,
+    6.651760, 6.758830, 6.861830, 6.960700, 7.055370, 7.145790, 7.231910, 7.313680,
+    7.391040, 7.463940, 7.532350, 7.596230, 7.655520, 7.710210, 7.760250, 7.805620,
+    7.846280, 7.882220, 7.913410, 7.939840, 7.961480, 7.978320, 7.990360, 7.997590,
+    8.000000, 7.997590, 7.990360, 7.978320, 7.961480, 7.939840, 7.913410, 7.882220,
+    7.846280, 7.805620, 7.760250, 7.710210, 7.655520, 7.596230, 7.532350, 7.463940,
+    7.391040, 7.313680, 7.231910, 7.145790, 7.055370, 6.960700, 6.861830, 6.758830,
+    6.651760, 6.540680, 6.425660, 6.306770, 6.184080, 6.057670, 5.927610, 5.793980,
+    5.656850, 5.516320, 5.372470, 5.225380, 5.075150, 4.921850, 4.765590, 4.606470,
+    4.444560, 4.279980, 4.112820, 3.943190, 3.771170, 3.596890, 3.420440, 3.241930,
+    3.061470, 2.879160, 2.695120, 2.509450, 2.322280, 2.133700, 1.943840, 1.752810,
+    1.560720, 1.367700, 1.173840, 0.979285, 0.784137, 0.588517, 0.392541, 0.196330,
+    0.000000, -0.196330, -0.392541, -0.588517, -0.784137, -0.979285, -1.173840, -1.367700,
+    -1.560720, -1.752810, -1.943840, -2.133700, -2.322280, -2.509450, -2.695120, -2.879160,
+    -3.061470, -3.241930, -3.420440, -3.596890, -3.771170, -3.943190, -4.112820, -4.279980,
+    -4.444560, -4.606470, -4.765590, -4.921850, -5.075150, -5.225380, -5.372470, -5.516320,
+    -5.656850, -5.793980, -5.927610, -6.057670, -6.184080, -6.306770, -6.425660, -6.540680,
+    -6.651760, -6.758830, -6.861830, -6.960700, -7.055370, -7.145790, -7.231910, -7.313680,
+    -7.391040, -7.463940, -7.532350, -7.596230, -7.655520, -7.710210, -7.760250, -7.805620,
+    -7.846280, -7.882220, -7.913410, -7.939840, -7.961480, -7.978320, -7.990360, -7.997590,
+    -8.000000, -7.997590, -7.990360, -7.978320, -7.961480, -7.939840, -7.913410, -7.882220,
+    -7.846280, -7.805620, -7.760250, -7.710210, -7.655520, -7.596230, -7.532350, -7.463940,
+    -7.391040, -7.313680, -7.231910, -7.145790, -7.055370, -6.960700, -6.861830, -6.758830,
+    -6.651760, -6.540680, -6.425660, -6.306770, -6.184080, -6.057670, -5.927610, -5.793980,
+    -5.656850, -5.516320, -5.372470, -5.225380, -5.075150, -4.921850, -4.765590, -4.606470,
+    -4.444560, -4.279980, -4.112820, -3.943190, -3.771170, -3.596890, -3.420440, -3.241930,
+    -3.061470, -2.879160, -2.695120, -2.509450, -2.322280, -2.133700, -1.943840, -1.752810,
+    -1.560720, -1.367700, -1.173840, -0.979285, -0.784137, -0.588517, -0.392541, -0.196330,
 ];
 
 /// Sample [`R_TURBSIN`] with C `(int)(v) & 255` two's-complement wrap semantics.
@@ -89,13 +89,13 @@ pub fn water_wave_offset(
     nv2 * wh
 }
 
-/// CPU twin of `EmitWaterPolys` (`ref/gl/gl_rsurf.c`, read 2026-11-25) UV warp.
-pub fn water_warp_uv(uv: [f32; 2], tex_size: [f32; 2], time_sec: f32) -> [f32; 2] {
-    let os = uv[0] * tex_size[0];
-    let ot = uv[1] * tex_size[1];
-    let s = os + turbsin_sample((ot * 0.125 + time_sec) * TURBSCALE);
-    let t = ot + turbsin_sample((os * 0.125 + time_sec) * TURBSCALE);
-    [s / tex_size[0].max(1.0), t / tex_size[1].max(1.0)]
+/// The moved texture coordinates of a water corner in tiles of 64 units (hw.dll 0x102505f0).
+pub fn water_warp_uv(uv: [f32; 2], time_sec: f32) -> [f32; 2] {
+    let [s, t] = uv.map(|v| v * 64.0);
+    [
+        (s + turbsin_sample((t * 0.125 + time_sec) * TURBSCALE)) / 64.0,
+        (t + turbsin_sample((s * 0.125 + time_sec) * TURBSCALE)) / 64.0,
+    ]
 }
 
 #[repr(C)]
@@ -153,7 +153,8 @@ struct EntityUniforms {
     model: [[f32; 4]; 4],
     /// rgb = rendercolor, a = blend (0..1).
     color: [f32; 4],
-    /// x = shader mode, y = UV U-scroll offset.
+    /// x = shader mode, y = UV U-scroll offset, z = wave height of its water (negative: the
+    /// world's), w = `ENT_FLAG_*`.
     params: [f32; 4],
 }
 
@@ -241,7 +242,7 @@ fn create_entity_buffer(
     let identity = EntityUniforms {
         model: Mat4::IDENTITY.to_cols_array_2d(),
         color: [1.0; 4],
-        params: [ENT_MODE_WORLD, 0.0, 0.0, 0.0],
+        params: [ENT_MODE_WORLD, 0.0, -1.0, 0.0],
     };
     let mut init = vec![0u8; slots * stride as usize];
     let raw = bytemuck::bytes_of(&identity);
@@ -272,7 +273,7 @@ pub struct BspRenderStats {
 }
 
 /// Which half of the world geometry a draw call covers. Opaque world surfaces draw before the
-/// opaque studio models; the translucent ones (water, additive/blended brush faces) draw after
+/// opaque studio models; the translucent ones (additive/blended brush faces) draw after
 /// them so a model wading in water is seen through the surface instead of being painted over it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorldPassKind {
@@ -328,8 +329,8 @@ pub struct LightmapUploadMetrics {
     pub uploaded_bytes: u64,
 }
 
-struct BspPvsData {
-    head_node: i32,
+pub(super) struct BspPvsData {
+    pub(super) head_node: i32,
     planes: Vec<Plane>,
     nodes: Vec<Node>,
     leafs: Vec<Leaf>,
@@ -339,7 +340,7 @@ struct BspPvsData {
 }
 
 impl BspPvsData {
-    fn from_map(map: &BspMap) -> Self {
+    pub(super) fn from_map(map: &BspMap) -> Self {
         let head_node = map.models.first().map_or(0, |m| m.head_nodes[0]);
         let vis_leafs = map
             .models
@@ -357,7 +358,7 @@ impl BspPvsData {
         }
     }
 
-    fn find_leaf(&self, point: Vec3) -> usize {
+    pub(super) fn find_leaf(&self, point: Vec3) -> usize {
         if self.nodes.is_empty() || self.leafs.is_empty() {
             return 0;
         }
@@ -384,7 +385,7 @@ impl BspPvsData {
         ((-node_idx - 1) as usize).min(self.leafs.len().saturating_sub(1))
     }
 
-    fn visible_faces_into(
+    pub(super) fn visible_faces_into(
         &self,
         cam_leaf: usize,
         face_count: usize,
@@ -1863,7 +1864,7 @@ fn build_all_pipelines(
         color_format,
         msaa_samples,
         "bsp_alphatest",
-        None,
+        Some(wgpu::Face::Back),
         None,
         true,
     );
@@ -1874,7 +1875,7 @@ fn build_all_pipelines(
         color_format,
         msaa_samples,
         "bsp_transparent",
-        None,
+        Some(wgpu::Face::Back),
         Some(wgpu::BlendState::ALPHA_BLENDING),
         false,
     );
@@ -1885,7 +1886,7 @@ fn build_all_pipelines(
         color_format,
         msaa_samples,
         "bsp_additive",
-        None,
+        Some(wgpu::Face::Back),
         Some(wgpu::BlendState {
             color: wgpu::BlendComponent {
                 src_factor: wgpu::BlendFactor::SrcAlpha,
@@ -1903,7 +1904,7 @@ fn build_all_pipelines(
         color_format,
         msaa_samples,
         "bsp_add_one",
-        None,
+        Some(wgpu::Face::Back),
         Some(wgpu::BlendState {
             color: wgpu::BlendComponent {
                 src_factor: wgpu::BlendFactor::One,
@@ -2009,7 +2010,7 @@ fn build_pipeline(
         blend,
         depth_write,
         "fs_main",
-        wgpu::CompareFunction::Less,
+        wgpu::CompareFunction::LessEqual,
     )
 }
 
@@ -2359,16 +2360,16 @@ mod tests {
     #[test]
     fn r_turbsin_water_warp_matches_xash_warpsin() {
         assert_eq!(R_TURBSIN[0], 0.0);
-        assert_eq!(R_TURBSIN[64], 4.0);
-        assert_eq!(R_TURBSIN[192], -4.0);
-        assert!(R_TURBSIN.iter().all(|&v| (-4.0..=4.0).contains(&v)));
+        assert_eq!(R_TURBSIN[64], 8.0);
+        assert_eq!(R_TURBSIN[192], -8.0);
+        assert!(R_TURBSIN.iter().all(|&v| (-8.0..=8.0).contains(&v)));
         // Negative index wraps identically to C `(int)(v) & 255`.
         assert_eq!(turbsin_sample(-1.0), R_TURBSIN[255]);
         assert_eq!(turbsin_sample(-64.9), R_TURBSIN[192]);
 
-        let uv = water_warp_uv([0.5, 0.25], [64.0, 64.0], 1.25);
-        assert!((uv[0] - 0.5).abs() <= 4.0 / 64.0 + 1e-6);
-        assert!((uv[1] - 0.25).abs() <= 4.0 / 64.0 + 1e-6);
+        let uv = water_warp_uv([0.5, 0.25], 1.25);
+        assert!((uv[0] - 0.5).abs() <= 8.0 / 64.0 + 1e-6);
+        assert!((uv[1] - 0.25).abs() <= 8.0 / 64.0 + 1e-6);
         assert_ne!(uv, [0.5, 0.25]);
 
         let above = water_wave_offset([10.0, 20.0, 0.0], 0.5, 2.0, 64.0);

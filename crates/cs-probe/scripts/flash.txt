@@ -1,0 +1,36 @@
+# Flashbangs of a teammate seen from the front, the side and behind: fade and hold time.
+team t
+sync 1500
+othersync 1750
+goto -560 -800 1
+park -1000 -720 1
+
+look 0 180
+other look 20 0
+other cmd flash
+wait 30
+other cmd flash
+wait 60
+other weapon flashbang
+wait 120
+other tap attack 20      # in the face
+wait 320
+look 0 90
+other weapon flashbang
+wait 60
+other tap attack 20      # from the side
+wait 320
+look 0 0
+other cmd flash
+wait 60
+other weapon flashbang
+wait 120
+other tap attack 20      # behind
+wait 320
+look -80 180             # up
+other cmd flash
+wait 60
+other weapon flashbang
+wait 120
+other tap attack 20
+wait 300

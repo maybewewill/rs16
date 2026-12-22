@@ -175,14 +175,15 @@ fn shield_buy_draw_speed_hitbox_deflection_drop_and_pickup() {
         assert_ne!(p.test_hide_hud() & HIDEHUD_CROSSHAIR, 0);
     });
 
-    // Frontal shot against shield-holding CT is deflected (0 damage + TE_SPARKS).
+    // A shot on the shield's hit box (group 8) is deflected (0 damage + TE_SPARKS). Only that box
+    // counts, not the way the bearer faces (mp.dll 0x100a3590..0x100a35d4).
     b.probe.clear_messages();
     b.run(|game, eng| {
         let v0 = eng.client_edict(0);
         let ent0 = eng.ent_mut(v0).unwrap();
         ent0.angles = Vec3::new(0.0, 180.0, 0.0);
         ent0.v_angle = Vec3::new(0.0, 180.0, 0.0);
-        game.test_trace_attack(eng, 0, 1, Some(WeaponId::Ak47), 36.0, 2);
+        game.test_trace_attack(eng, 0, 1, Some(WeaponId::Ak47), 36.0, 8);
     });
     b.step(6);
     assert!(temp_entities(&b).contains(&cs_proto48::tempent::te::SPARKS));

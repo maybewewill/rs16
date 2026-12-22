@@ -18,6 +18,8 @@ use glam::Vec3;
 
 const HEAD: i32 = 1;
 const CHEST: i32 = 2;
+/// `HITGROUP_SHIELD`.
+const SHIELD: i32 = 8;
 const STOMACH: i32 = 3;
 const LEFT_ARM: i32 = 4;
 const LEFT_LEG: i32 = 6;
@@ -589,7 +591,7 @@ fn bullet_impact_effects_emit_blood_sparks_helmet_and_knife_streak() {
         "helmet hit should not bleed, got {helmet_tes:?}"
     );
 
-    // 3. Shield frontal deflection -> TE_SPARKS + zero damage.
+    // 3. A shot on the shield -> TE_SPARKS + zero damage.
     let mut b = arena();
     b.run(|game, eng| {
         put(eng, 0, Vec3::ZERO);
@@ -605,7 +607,7 @@ fn bullet_impact_effects_emit_blood_sparks_helmet_and_knife_streak() {
     });
     b.probe.clear_messages();
     b.run(|game, eng| {
-        game.test_trace_attack(eng, 1, 0, Some(WeaponId::Ak47), 36.0, CHEST);
+        game.test_trace_attack(eng, 1, 0, Some(WeaponId::Ak47), 36.0, SHIELD);
     });
     b.step(6);
     let shield_tes = temp_entities(&b);
@@ -613,11 +615,7 @@ fn bullet_impact_effects_emit_blood_sparks_helmet_and_knife_streak() {
         shield_tes.contains(&te::SPARKS),
         "shield hit must emit TE_SPARKS, got {shield_tes:?}"
     );
-    assert_eq!(
-        health(&mut b, 1),
-        100.0,
-        "shield must block all frontal damage"
-    );
+    assert_eq!(health(&mut b, 1), 100.0, "the shield stops the shot");
 
     // 4. Gunshot decal trace on a solid obstacle -> TE_GUNSHOTDECAL.
     let mut b = arena();
@@ -644,7 +642,7 @@ fn bullet_impact_effects_emit_blood_sparks_helmet_and_knife_streak() {
 }
 
 #[test]
-fn gap_047_shield_cone_is_independent_of_the_entity_pitch_sign() {
+fn gap_047_a_raised_shield_stops_only_what_hits_it() {
     use cs_proto48::messages::SvcMessage;
     use cs_proto48::tempent::te;
 
@@ -658,9 +656,9 @@ fn gap_047_shield_cone_is_independent_of_the_entity_pitch_sign() {
             })
             .collect()
     };
-    // Retail passes the raw `pev->angles` to `UTIL_MakeVectors` (mp.dll 0x100958e0, 0x1009e6b0)
-    // and the shield test only uses the horizontal part of the forward vector, so a shield
-    // owner looking up or down (model pitch -v/3, either sign) blocks a frontal bullet alike.
+    // Retail's `IsHittingShield` (mp.dll 0x100a3590..0x100a35d4) is the hit box of the shield
+    // alone: for a raised shield it calls `UTIL_MakeVectors(pev->angles)` and still answers
+    // false, so a bullet that passes the shield hurts whoever is behind it, wherever it looks.
     for pitch in [-30.0_f32, 0.0, 30.0] {
         let mut b = arena();
         b.run(move |game, eng| {
@@ -677,7 +675,7 @@ fn gap_047_shield_cone_is_independent_of_the_entity_pitch_sign() {
         });
         b.probe.clear_messages();
         b.run(|game, eng| {
-            game.test_trace_attack(eng, 1, 0, Some(WeaponId::Ak47), 36.0, CHEST);
+            game.test_trace_attack(eng, 1, 0, Some(WeaponId::Ak47), 36.0, SHIELD);
         });
         b.step(6);
         assert!(temp_entities(&b).contains(&te::SPARKS), "pitch {pitch}");
@@ -686,5 +684,10 @@ fn gap_047_shield_cone_is_independent_of_the_entity_pitch_sign() {
             100.0,
             "pitch {pitch}: shield blocks the shot"
         );
+        b.run(|game, eng| {
+            game.test_trace_attack(eng, 1, 0, Some(WeaponId::Ak47), 36.0, CHEST);
+        });
+        b.step(6);
+        assert_eq!(health(&mut b, 1), 64.0, "pitch {pitch}: past the shield");
     }
 }

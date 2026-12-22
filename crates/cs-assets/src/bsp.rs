@@ -1713,16 +1713,32 @@ impl BspMap {
             }
             let render_mode = if tex.alpha_test {
                 RenderMode::AlphaTest
-            } else if is_water {
-                RenderMode::Transparent
             } else {
                 RenderMode::Normal
             };
-            let alpha = if is_water { 0.78 } else { 1.0 };
             let tex_w = tex.width.max(1) as f32;
             let tex_h = tex.height.max(1) as f32;
-            let base_v = verts.len() as u32;
             let first_index = indices.len() as u32;
+            if is_water {
+                let water = WaterFace {
+                    texinfo,
+                    normal,
+                    lm_uv: neutral_uv,
+                    alpha: 1.0,
+                    flags: surf_flags,
+                    both_sides: false,
+                };
+                water.push(&poly_verts, &mut verts, &mut indices);
+                spans[face_index] = Some(WorldFaceSpan {
+                    face_index,
+                    texture_index: tex_idx,
+                    render_mode,
+                    first_index,
+                    index_count: (indices.len() as u32) - first_index,
+                });
+                continue;
+            }
+            let base_v = verts.len() as u32;
 
             for (&p, &(s, t)) in poly_verts.iter().zip(st_coords.iter()) {
                 let world_pos = p + world.origin;
@@ -1739,7 +1755,7 @@ impl BspMap {
                     normal: normal.to_array(),
                     uv: [s / tex_w, t / tex_h],
                     lm_uv,
-                    alpha,
+                    alpha: 1.0,
                     flags: surf_flags,
                 });
             }
@@ -1775,35 +1791,8 @@ impl BspMap {
     pub fn build_sky_face_mesh(&self) -> (Vec<BspVertex>, Vec<u32>) {
         let mut verts = Vec::new();
         let mut indices = Vec::new();
-        let Some(world) = self.models.first() else {
-            return (verts, indices);
-        };
-        let first = world.first_face.max(0) as usize;
-        let end = first
-            .saturating_add(world.num_faces.max(0) as usize)
-            .min(self.faces.len());
-        for face in &self.faces[first.min(end)..end] {
-            let Some(texinfo) = self.texinfos.get(face.texinfo as usize) else {
-                continue;
-            };
-            let Some(tex) = usize::try_from(texinfo.miptex)
-                .ok()
-                .and_then(|i| self.textures.get(i))
-            else {
-                continue;
-            };
-            if !is_sky_texture(&tex.name) {
-                continue;
-            }
-            let Some((poly_verts, ..)) = face_extents_and_st(
-                face,
-                texinfo,
-                &self.vertices_raw,
-                &self.edges,
-                &self.surf_edges,
-            ) else {
-                continue;
-            };
+        for (index, points) in self.sky_face_polygons() {
+            let face = &self.faces[index];
             let normal = self.planes.get(face.plane as usize).map_or(Vec3::Z, |p| {
                 if face.plane_side != 0 {
                     -p.normal
@@ -1812,21 +1801,48 @@ impl BspMap {
                 }
             });
             let base = verts.len() as u32;
-            for p in &poly_verts {
-                verts.push(BspVertex {
-                    position: (*p + world.origin).to_array(),
-                    normal: normal.to_array(),
-                    uv: [0.0, 0.0],
-                    lm_uv: [0.0, 0.0],
-                    alpha: 1.0,
-                    flags: SURF_FLAG_NO_LIGHTMAP,
-                });
-            }
-            for i in 1..(poly_verts.len() as u32 - 1) {
+            verts.extend(points.iter().map(|p| BspVertex {
+                position: p.to_array(),
+                normal: normal.to_array(),
+                uv: [0.0, 0.0],
+                lm_uv: [0.0, 0.0],
+                alpha: 1.0,
+                flags: SURF_FLAG_NO_LIGHTMAP,
+            }));
+            for i in 1..(points.len() as u32 - 1) {
                 indices.extend_from_slice(&[base, base + i, base + i + 1]);
             }
         }
         (verts, indices)
+    }
+
+    /// Index into [`Self::faces`] and corners of every `sky` face of the world.
+    pub fn sky_face_polygons(&self) -> Vec<(usize, Vec<Vec3>)> {
+        let Some(world) = self.models.first() else {
+            return Vec::new();
+        };
+        let first = world.first_face.max(0) as usize;
+        let end = first
+            .saturating_add(world.num_faces.max(0) as usize)
+            .min(self.faces.len());
+        (first.min(end)..end)
+            .filter_map(|index| {
+                let face = &self.faces[index];
+                let texinfo = self.texinfos.get(face.texinfo as usize)?;
+                let tex = self.textures.get(usize::try_from(texinfo.miptex).ok()?)?;
+                if !is_sky_texture(&tex.name) {
+                    return None;
+                }
+                let (points, ..) = face_extents_and_st(
+                    face,
+                    texinfo,
+                    &self.vertices_raw,
+                    &self.edges,
+                    &self.surf_edges,
+                )?;
+                Some((index, points.iter().map(|p| *p + world.origin).collect()))
+            })
+            .collect()
     }
 
     /// GoldSrc `R_LightPoint(point)` with vertical node raycast and 4-style lightstyle summation.
@@ -2338,8 +2354,97 @@ fn is_sky_texture(name: &str) -> bool {
     name.eq_ignore_ascii_case("sky")
 }
 
+/// The textures whose faces move like water (hw.dll 0x10240070).
 fn is_water_texture(name: &str) -> bool {
-    name.starts_with('!') || name.starts_with('*')
+    let starts = |with: &str| {
+        name.get(..with.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(with))
+    };
+    starts("!") || starts("laser") || starts("water")
+}
+
+/// Water is cut along this grid, because it only moves at its corners.
+const WATER_GRID: f32 = 64.0;
+
+/// Cut a water polygon into pieces like retail (hw.dll 0x10251b20): at the grid line next to the
+/// middle, unless one side would be narrower than eight units.
+fn cut_water_polygon(poly: &[Vec3], out: &mut Vec<Vec<Vec3>>) {
+    for axis in 0..3 {
+        let along = |v: &Vec3| v[axis];
+        let min = poly.iter().map(along).fold(f32::INFINITY, f32::min);
+        let max = poly.iter().map(along).fold(f32::NEG_INFINITY, f32::max);
+        let line = ((min + max) * 0.5 / WATER_GRID + 0.5).floor() * WATER_GRID;
+        if max - line < 8.0 || line - min < 8.0 {
+            continue;
+        }
+        let (mut front, mut back) = (Vec::new(), Vec::new());
+        for (i, &v) in poly.iter().enumerate() {
+            let next = poly[(i + 1) % poly.len()];
+            let (d, dn) = (v[axis] - line, next[axis] - line);
+            if d >= 0.0 {
+                front.push(v);
+            }
+            if d <= 0.0 {
+                back.push(v);
+            }
+            if d != 0.0 && dn != 0.0 && (d > 0.0) != (dn > 0.0) {
+                let cut = v + (next - v) * (d / (d - dn));
+                front.push(cut);
+                back.push(cut);
+            }
+        }
+        cut_water_polygon(&front, out);
+        cut_water_polygon(&back, out);
+        return;
+    }
+    out.push(poly.to_vec());
+}
+
+/// A water face on its way into the vertex buffer.
+struct WaterFace<'a> {
+    texinfo: &'a TexInfo,
+    normal: Vec3,
+    lm_uv: [f32; 2],
+    alpha: f32,
+    flags: u32,
+    /// Brush entities show their water from behind too.
+    both_sides: bool,
+}
+
+impl WaterFace<'_> {
+    /// Texture coordinates of water ignore the offset and the size of the texture: 64 units are
+    /// always one tile.
+    fn push(&self, poly: &[Vec3], verts: &mut Vec<BspVertex>, indices: &mut Vec<u32>) {
+        let mut pieces = Vec::new();
+        cut_water_polygon(poly, &mut pieces);
+        for piece in &pieces {
+            let base = verts.len() as u32;
+            verts.extend(piece.iter().map(|&p| BspVertex {
+                position: p.to_array(),
+                normal: self.normal.to_array(),
+                uv: [
+                    p.dot(self.texinfo.s_vec) / WATER_GRID,
+                    p.dot(self.texinfo.t_vec) / WATER_GRID,
+                ],
+                lm_uv: self.lm_uv,
+                alpha: self.alpha,
+                flags: self.flags,
+            }));
+            let turn = (1..piece.len().saturating_sub(1))
+                .map(|i| (piece[i] - piece[0]).cross(piece[i + 1] - piece[0]))
+                .sum::<Vec3>();
+            let flip = turn.dot(self.normal) < 0.0;
+            let last = piece.len() as u32 - 1;
+            for i in 1..last {
+                let corners = if flip { [0, i + 1, i] } else { [0, i, i + 1] };
+                indices.extend(corners.map(|k| base + k));
+                // From behind retail walks the corners backwards, so the triangles lie differently.
+                if self.both_sides {
+                    indices.extend(corners.map(|k| base + last - k));
+                }
+            }
+        }
+    }
 }
 
 struct ShelfPacker {
@@ -2641,6 +2746,12 @@ fn build_render_geometry(
             };
 
             let is_water = is_water_texture(&tex.name);
+            // Water of a brush entity shows only its level faces, without the bottom
+            // (hw.dll 0x10249960 with `gl_watersides` 0).
+            let entity_water = is_water && brush.model_index != 0;
+            if entity_water && (plane.plane_type != 2 || plane.dist <= model.mins.z) {
+                continue;
+            }
             let is_scroll = tex.name.to_ascii_lowercase().starts_with("scroll");
             let alpha_test = tex.alpha_test || brush.render_mode == RenderMode::AlphaTest;
 
@@ -2718,8 +2829,6 @@ fn build_render_geometry(
                 RenderMode::Normal => {
                     if alpha_test {
                         RenderMode::AlphaTest
-                    } else if is_water {
-                        RenderMode::Transparent
                     } else {
                         RenderMode::Normal
                     }
@@ -2732,15 +2841,24 @@ fn build_render_geometry(
                 RenderMode::Additive => 3,
             };
 
-            let alpha = if is_water && brush.render_mode == RenderMode::Normal {
-                0.78
-            } else {
-                brush.alpha
-            };
+            let alpha = brush.alpha;
 
             let entry = buckets
                 .entry((mode_rank, brush.dynamic_tag, tex_idx))
                 .or_insert_with(|| (effective_mode, Vec::new(), Vec::new()));
+
+            if is_water {
+                let water = WaterFace {
+                    texinfo,
+                    normal,
+                    lm_uv: neutral_uv,
+                    alpha,
+                    flags: surf_flags,
+                    both_sides: entity_water,
+                };
+                water.push(&poly_verts, &mut entry.1, &mut entry.2);
+                continue;
+            }
 
             let base_v = entry.1.len() as u32;
             let tex_w = tex.width.max(1) as f32;
@@ -3385,6 +3503,135 @@ mod tests {
             &textures,
         );
         (v, b, n_models)
+    }
+
+    #[test]
+    fn water_is_cut_at_the_grid_and_never_into_slivers() {
+        let square = |size: f32| {
+            [(0.0, 0.0), (0.0, size), (size, size), (size, 0.0)]
+                .map(|(x, y)| Vec3::new(x, y, 5.0))
+                .to_vec()
+        };
+        let mut pieces = Vec::new();
+        cut_water_polygon(&square(128.0), &mut pieces);
+        assert_eq!(pieces.len(), 4);
+        for piece in &pieces {
+            let max = piece.iter().fold(Vec3::MIN, |m, v| m.max(*v));
+            let min = piece.iter().fold(Vec3::MAX, |m, v| m.min(*v));
+            assert_eq!(max - min, Vec3::new(64.0, 64.0, 0.0));
+        }
+        pieces.clear();
+        cut_water_polygon(&square(70.0), &mut pieces);
+        assert_eq!(pieces, [square(70.0)], "six units are too few for a piece");
+    }
+
+    #[test]
+    fn water_textures_are_named_like_in_retail() {
+        for name in ["!waterblue", "water", "WATERfall", "laser1"] {
+            assert!(is_water_texture(name), "{name}");
+        }
+        for name in ["*lava", "wall", "", "wat", "{water"] {
+            assert!(!is_water_texture(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn water_is_opaque_and_brush_water_shows_its_top_twice() {
+        // Model 0 has a level face at 0. Model 1 has its bottom at 0, a side and its top at 8.
+        let model = |first_face, num_faces| BspModel {
+            mins: Vec3::ZERO,
+            maxs: Vec3::new(16.0, 16.0, 8.0),
+            origin: Vec3::ZERO,
+            head_nodes: [0; 4],
+            vis_leafs: 0,
+            first_face,
+            num_faces,
+        };
+        let face = |plane, first_edge| Face {
+            plane,
+            plane_side: 0,
+            first_edge,
+            num_edges: 3,
+            texinfo: 0,
+            styles: [255; 4],
+            lightmap_offset: -1,
+        };
+        let plane = |normal, dist, plane_type| Plane {
+            normal,
+            dist,
+            plane_type,
+        };
+        let build = |mode: &str| {
+            let entities = vec![
+                Entity {
+                    properties: vec![("classname".to_string(), "worldspawn".to_string())],
+                },
+                Entity {
+                    properties: vec![
+                        ("classname".to_string(), "func_water".to_string()),
+                        ("model".to_string(), "*1".to_string()),
+                        ("rendermode".to_string(), mode.to_string()),
+                        ("renderamt".to_string(), "120".to_string()),
+                    ],
+                },
+            ];
+            let (_, v, i, b) = build_render_geometry(
+                &entities,
+                &[
+                    plane(Vec3::Z, 0.0, 2),
+                    plane(Vec3::X, 0.0, 0),
+                    plane(Vec3::Z, 8.0, 2),
+                ],
+                &[
+                    Vec3::ZERO,
+                    Vec3::new(0.0, 16.0, 0.0),
+                    Vec3::new(16.0, 0.0, 0.0),
+                    Vec3::new(0.0, 0.0, 8.0),
+                    Vec3::new(0.0, 16.0, 8.0),
+                    Vec3::new(16.0, 0.0, 8.0),
+                ],
+                &[TexInfo {
+                    s_vec: Vec3::X,
+                    s_shift: 7.0,
+                    t_vec: Vec3::Y,
+                    t_shift: 0.0,
+                    miptex: 0,
+                    flags: 0,
+                }],
+                &[face(0, 0), face(0, 0), face(1, 0), face(2, 3)],
+                &[],
+                &[[0u16, 0], [0, 1], [1, 2], [2, 0], [3, 4], [4, 5], [5, 3]],
+                &[1, 2, 3, 4, 5, 6],
+                &[model(0, 1), model(1, 3)],
+                &[DecodedTexture {
+                    name: "!blue".to_string(),
+                    width: 128,
+                    height: 128,
+                    rgba: vec![255; 128 * 128 * 4],
+                    alpha_test: false,
+                }],
+            );
+            (v, i, b)
+        };
+        let (v, i, b) = build("0");
+        assert!(b.iter().all(|b| b.render_mode == RenderMode::Normal));
+        assert!(v.iter().all(|v| v.alpha == 1.0));
+        let world: Vec<_> = b.iter().filter(|b| b.model_index == 0).collect();
+        assert_eq!(world.iter().map(|b| b.index_count).sum::<u32>(), 3);
+        let water: Vec<_> = b.iter().filter(|b| b.model_index == 1).collect();
+        assert_eq!(water.iter().map(|b| b.index_count).sum::<u32>(), 6);
+        for b in &water {
+            let first = b.first_index as usize;
+            for &k in &i[first..first + b.index_count as usize] {
+                let v = &v[k as usize];
+                assert_eq!(v.position[2], 8.0);
+                assert_eq!(v.uv, [v.position[0] / 64.0, v.position[1] / 64.0]);
+            }
+        }
+        let (v, _, b) = build("2");
+        let water = b.iter().find(|b| b.model_index == 1).unwrap();
+        assert_eq!(water.render_mode, RenderMode::Transparent);
+        assert!(v.iter().any(|v| (v.alpha - 120.0 / 255.0).abs() < 1e-6));
     }
 
     #[test]

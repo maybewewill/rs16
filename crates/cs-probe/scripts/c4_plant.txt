@@ -1,0 +1,31 @@
+# Two broken-off plants and a real one at bombsite A.
+team t
+other ct
+sync 3800
+goto 24 -672
+goto 168 -432
+goto 192 72
+goto 120 264
+goto -192 624
+goto -144 1392
+goto 0 1464
+goto 312 1560
+goto 504 2448
+goto 1128 2496 1
+park 384 2420
+expect weapon 6
+
+look 0 0
+wait 150
+weapon c4
+wait 120
+press attack 60          # broken off
+wait 100
+press attack 200
+wait 100
+hold forward             # moving stops it too
+wait 10
+release forward
+wait 60
+press attack 330
+wait 400

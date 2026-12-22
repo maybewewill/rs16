@@ -21,6 +21,8 @@
 //! - `cs-probe --script FILE --connect <ip:port> --capture FILE` runs a script and records it.
 //! - `cs-probe --compare A B [--noise A2]... [--json FILE] [--script FILE]` reports every
 //!   difference a player could feel; exit 0 none, 1 differences, 2 something not checked.
+//! - `cs-probe --trace CAPTURE` prints what is compared: one line per command, then the sounds,
+//!   events and messages.
 //! - `cs-probe --feel --retail <ip:port> --ours <ip:port> --out DIR --rcon-file FILE
 //!   [--scripts DIR] [--server-exe PATH] [--only a,b] [--retail-runs N] [--reuse-retail]` does
 //!   all of it for every script.
@@ -56,7 +58,7 @@ mod native {
          [--cmd \"<line>\"]... [--cmd-gap N]\n       cs-probe --dump CAPTURE [--from S] [--to S] \
          [--no-entities]\n       cs-probe --cmds CAPTURE [--from S] [--to S]\n       cs-probe --diff A B [--no-entities]\n       cs-probe --script FILE \
          --connect <ip:port> --capture FILE\n       cs-probe --compare A B [--noise A2]... [--json FILE] \
-         [--script FILE]\n       cs-probe --feel --retail <ip:port> --ours <ip:port> --out DIR \
+         [--script FILE]\n       cs-probe --trace CAPTURE\n       cs-probe --feel --retail <ip:port> --ours <ip:port> --out DIR \
          --rcon-file FILE [--scripts DIR] [--server-exe PATH] [--only a,b] [--retail-runs N] [--reuse-retail]";
 
     /// Steam ID sent in the LAN auth ticket (`sv_lan 1` does not check it).
@@ -291,6 +293,7 @@ mod native {
             json: Option<PathBuf>,
             script: Option<PathBuf>,
         },
+        Trace(PathBuf),
         Feel(Box<cs_probe::feel::Options>),
     }
 
@@ -341,7 +344,7 @@ mod native {
     /// `Some` when `args` ask for `--script`, `--compare` or `--feel`.
     pub fn parse_measure(args: &[String]) -> Option<Result<Measure, String>> {
         let has = |f: &str| args.iter().any(|a| a == f);
-        let mode = ["--feel", "--compare", "--script"]
+        let mode = ["--feel", "--compare", "--script", "--trace"]
             .into_iter()
             .find(|m| has(m))?;
         Some(parse_measure_mode(mode, Flags { rest: args }))
@@ -356,6 +359,10 @@ mod native {
                     script: f.need("--script")?.into(),
                     capture: f.need("--capture")?.into(),
                 })
+            }
+            "--trace" => {
+                f.check(&[("--trace", 1)])?;
+                Ok(Measure::Trace(f.need("--trace")?.into()))
             }
             "--compare" => {
                 f.check(&[
@@ -475,6 +482,23 @@ mod native {
                         .map_err(|e| format!("{}: {e}", path.display()))?;
                 }
                 Ok(ExitCode::from(report.exit_code()))
+            }
+            Measure::Trace(capture) => {
+                let (trace, _) = cs_probe::run::load_trace(&capture)?;
+                let line = |fields: &cs_probe::trace::Fields| {
+                    fields
+                        .iter()
+                        .map(|(k, v)| format!("\t{k}={v}"))
+                        .collect::<String>()
+                };
+                println!("start{}", line(&trace.start));
+                for (cmd, fields) in &trace.samples {
+                    println!("{cmd}{}", line(fields));
+                }
+                for i in &trace.items {
+                    println!("{}\t{}\t{}{}", i.cmd, i.cat, i.key, line(&i.params));
+                }
+                Ok(ExitCode::SUCCESS)
             }
             Measure::Feel(options) => cs_probe::feel::run(&options).map(ExitCode::from),
         }

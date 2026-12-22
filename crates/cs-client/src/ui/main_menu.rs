@@ -15,7 +15,7 @@ use crate::ui::vgui2::{
     TrackerCtx, VguiRuntime, VguiTextDrawOpts, draw_tracker_button_rect,
     draw_tracker_check_button_rect, draw_tracker_close_button, draw_tracker_combo_box_rect,
     draw_tracker_radio_button_rect, draw_tracker_text_entry_rect, paint_tracker_bevel_rect,
-    paint_tracker_label_rect,
+    paint_tracker_label_rect, paint_tracker_title,
 };
 
 /// Render context for [`MainMenuUi`].
@@ -126,9 +126,10 @@ pub struct MainMenuUi {
     pub settings_script: Option<SettingsScript>,
     pub loc: Option<LocalizationTable>,
     /// Retail `resource/game_menu.tga` (+ `_mouseover.tga`) bottom-left logo banner from VFS.
-    game_menu_logo: Option<egui::TextureHandle>,
-    game_menu_logo_hover: Option<egui::TextureHandle>,
-    game_menu_logo_tried: bool,
+    /// The stretched logo and its height in the file.
+    game_menu_logo: Option<(egui::TextureHandle, f32)>,
+    game_menu_logo_hover: Option<(egui::TextureHandle, f32)>,
+    game_menu_logo_scale: Option<f32>,
     /// Clean-room fallback `cs16-rs` brand emblem rendered only when VFS lacks `game_menu.tga`.
     logo: Option<egui::TextureHandle>,
     logo_tried: bool,
@@ -165,7 +166,7 @@ impl Default for MainMenuUi {
             loc: None,
             game_menu_logo: None,
             game_menu_logo_hover: None,
-            game_menu_logo_tried: false,
+            game_menu_logo_scale: None,
             logo: None,
             logo_tried: false,
             armed_item: 0,
@@ -217,7 +218,7 @@ impl MainMenuUi {
     pub fn clear_texture_caches(&mut self) {
         self.game_menu_logo = None;
         self.game_menu_logo_hover = None;
-        self.game_menu_logo_tried = false;
+        self.game_menu_logo_scale = None;
         self.logo = None;
         self.logo_tried = false;
     }
@@ -263,6 +264,7 @@ impl MainMenuUi {
 
         // 1. Background (full iconic CS 1.6 artwork when on main menu, subtle dim tint when paused over map)
         egui::Area::new(egui::Id::unique("cs16_menu_bg"))
+            .fade_in(false)
             .order(egui::Order::Background)
             .fixed_pos(screen.min)
             .interactable(false)
@@ -290,23 +292,26 @@ impl MainMenuUi {
                         painter.rect_filled(screen, 0.0, Color32::from_rgb(28, 32, 24));
                     }
                 } else {
-                    painter.rect_filled(screen, 0.0, Color32::from_black_alpha(95));
+                    painter.rect_filled(screen, 0.0, Color32::from_black_alpha(128));
                 }
             });
 
         // 2. The game menu column (`resource/GameMenu.res`, `TrackerScheme` `MenuLarge`).
-        // Layout reversed from GameUI.dll (`CBasePanel::ApplySchemeSettings`, `FUN_1003e590`)
-        // and measured at 800x600..1600x1080: `s = max(1, height / 720)`, item pitch is
-        // `MenuItemHeight` (48) * s, last baseline is 63 * s above bottom, logo 16 * s above
-        // bottom, and `GameMenuInset` (115 * s) is scaled by 0.7 when `screen_w <= 1024`.
+        // GameUI.dll 0x1003E590, 0x100410B0, 0x10041BA0 and 0x1003E1D0, every length scaled by
+        // `max(1, height / 720)` and cut to whole pixels: a 44 high task bar at the bottom holds
+        // the logo, `MenuItemHeight` rows end where the task bar begins, the
+        // text sits 4 to the right of `GameMenuInset`, centred in its row, and the inset shrinks
+        // to 0.7 up to 1024 pixels of width.
         let s_menu = (screen.height() / 720.0).max(1.0);
-        let base_x: f32 = if screen.width() > 1024.0 {
-            115.0
+        let inset = (110.0 * s_menu).trunc();
+        let inset = if screen.width() > 1024.0 {
+            inset
         } else {
-            (115.0f32 * 0.7).round()
+            (inset * 0.7).trunc()
         };
-        let menu_x = screen.min.x + base_x * s_menu;
-        let item_pitch = 48.0 * s_menu;
+        let menu_x = screen.min.x + inset;
+        let item_pitch = (48.0 * s_menu).trunc();
+        let taskbar_top = screen.max.y - (44.0 * s_menu).trunc();
         let loc_ref = m.loc.or(self.loc.as_ref());
         let source_entries = if self.game_menu.is_empty() {
             fallback_game_menu()
@@ -319,56 +324,45 @@ impl MainMenuUi {
             .cloned()
             .collect();
         let rows = visible_entries.len().max(1) as f32;
-        let last_baseline = screen.max.y - 63.0 * s_menu;
-        let menu_top = last_baseline - (rows - 1.0) * item_pitch - item_pitch * 0.75;
+        let menu_top = taskbar_top - rows * item_pitch;
 
-        // Retail `resource/game_menu.tga` (+ `game_menu_mouseover.tga` on hover) anchored below
-        // the menu column (`16 * s_menu` above bottom), falling back to the clean-room `CS16-RS`
-        // emblem + wordmark only when VFS lacks Steam assets (e.g. `--demo` mode).
-        if !self.game_menu_logo_tried {
-            self.game_menu_logo_tried = true;
-            if let Some(vfs) = m.vfs {
-                if let Ok(img) = cs_assets::scheme::load_image_rgba(vfs, "resource/game_menu.tga") {
-                    let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                        [img.width as usize, img.height as usize],
-                        &img.rgba,
-                    );
-                    self.game_menu_logo = Some(ctx.load_texture(
-                        "cs16_game_menu_tga",
-                        color_img,
-                        egui::TextureOptions::LINEAR,
-                    ));
+        // Retail `resource/game_menu.tga` (+ `game_menu_mouseover.tga` on hover) in the task bar,
+        // centred there by its unscaled height, falling back to the clean-room `CS16-RS` emblem
+        // and wordmark only when the VFS lacks Steam assets (e.g. `--demo` mode). OpenGL filters
+        // colour and alpha apart, which gives darker edges than egui's premultiplied textures:
+        // the pictures are stretched here.
+        if self.game_menu_logo_scale != Some(s_menu) {
+            self.game_menu_logo_scale = Some(s_menu);
+            let load = |file: &str| {
+                let img = cs_assets::scheme::load_image_rgba(m.vfs?, file).ok()?;
+                let from = [img.width as usize, img.height as usize];
+                if from[0] == 0 || from[1] == 0 {
+                    return None;
                 }
-                if let Ok(img) =
-                    cs_assets::scheme::load_image_rgba(vfs, "resource/game_menu_mouseover.tga")
-                {
-                    let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                        [img.width as usize, img.height as usize],
-                        &img.rgba,
-                    );
-                    self.game_menu_logo_hover = Some(ctx.load_texture(
-                        "cs16_game_menu_mouseover_tga",
-                        color_img,
-                        egui::TextureOptions::LINEAR,
-                    ));
-                }
-            }
+                let to = from.map(|side| (side as f32 * s_menu) as usize);
+                let pixels = crate::ui::vgui2::runtime::scale_bilinear(&img.rgba, from, to);
+                let image = egui::ColorImage::from_rgba_unmultiplied(to, &pixels);
+                let texture = ctx.load_texture(file, image, egui::TextureOptions::NEAREST);
+                Some((texture, from[1] as f32))
+            };
+            self.game_menu_logo = load("resource/game_menu.tga");
+            self.game_menu_logo_hover = load("resource/game_menu_mouseover.tga");
         }
-        if !in_game && let Some(retail_logo) = &self.game_menu_logo {
-            let tex_sz = retail_logo.size_vec2();
-            let draw_sz = Vec2::new((tex_sz.x * s_menu).round(), (tex_sz.y * s_menu).round());
-            let min = Pos2::new(
-                menu_x.round(),
-                (screen.max.y - 16.0 * s_menu - draw_sz.y).round(),
-            );
+        if let Some((retail_logo, height)) = &self.game_menu_logo {
+            let draw_sz = retail_logo.size_vec2();
+            let bar = screen.max.y - taskbar_top;
+            let min = Pos2::new(menu_x, taskbar_top + ((bar - height) / 2.0).trunc());
             let uv_full = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
             egui::Area::new(egui::Id::unique("cs16_menu_logo"))
+                .fade_in(false)
                 .order(egui::Order::Middle)
                 .fixed_pos(min)
                 .show(ctx, |ui| {
                     let (rect, resp) = ui.allocate_exact_size(draw_sz, Sense::hover());
                     let active_tex = if resp.hovered() {
-                        self.game_menu_logo_hover.as_ref().unwrap_or(retail_logo)
+                        self.game_menu_logo_hover
+                            .as_ref()
+                            .map_or(retail_logo, |(texture, _)| texture)
                     } else {
                         retail_logo
                     };
@@ -405,6 +399,7 @@ impl MainMenuUi {
                 let shadow_off = Vec2::splat(s_menu.round().max(1.0));
 
                 egui::Area::new(egui::Id::unique("cs16_menu_logo"))
+                    .fade_in(false)
                     .order(egui::Order::Middle)
                     .fixed_pos(min)
                     .interactable(false)
@@ -454,6 +449,7 @@ impl MainMenuUi {
 
         let mut clicked_cmd: Option<String> = None;
         egui::Area::new(egui::Id::unique("cs16_main_menu_items"))
+            .fade_in(false)
             .order(egui::Order::Middle)
             .fixed_pos(Pos2::new(menu_x, menu_top))
             .show(ctx, |ui| {
@@ -590,35 +586,7 @@ impl MainMenuUi {
                     if drag_resp.dragged() {
                         self.new_game_drag_offset += drag_resp.drag_delta();
                     }
-                    if let Some(icon) = m.steam_icon {
-                        let isz = (16.0 * s).round();
-                        let ir = Rect::from_min_size(
-                            dlg_min + Vec2::new((7.0 * s).round(), (8.0 * s).round()),
-                            Vec2::splat(isz),
-                        );
-                        ui.painter().image(
-                            icon.id(),
-                            ir,
-                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-                    }
-                    let title_rect = Rect::from_min_size(
-                        dlg_min + Vec2::new((28.0 * s).round(), (4.0 * s).round()),
-                        Vec2::new((240.0 * s).round(), (22.0 * s).round()),
-                    );
-                    paint_tracker_label_rect(
-                        ui.painter(),
-                        runtime,
-                        &tc,
-                        title_rect,
-                        &title,
-                        "DefaultBold",
-                        TextAlignment::West,
-                        tc.palette.bright_text,
-                        false,
-                        true,
-                    );
+                    paint_tracker_title(ui.painter(), runtime, &tc, dlg_rect, &title, m.steam_icon);
                     let close_rect = Rect::from_min_size(
                         dlg_min + Vec2::new(((448.0 - 25.0) * s).round(), (8.0 * s).round()),
                         Vec2::splat((18.0 * s).round()),
@@ -1405,17 +1373,14 @@ fn menu_item_vgui(
     armed: bool,
 ) -> (bool, bool) {
     let ctx = ui.ctx().clone();
-    // `MenuLarge`/`MenuBlurLarge` drawn at `tall * MENU_FONT_FACTOR * s` pixels. The factor is
-    // measured: the original's item widths are 0.775 of a `tall`-28 rasterization here
-    // ("Find servers" 117 vs 149 px, "Options" 72 vs 94, "Quit" 40 vs 52 at 1280x800).
-    const MENU_FONT_FACTOR: f32 = 0.775;
     let screen_h = 480;
     let scale_fonts = false;
     let mut tracker_fonts = runtime.tracker_scheme.fonts.clone();
     for name in ["menularge", "menublurlarge"] {
         if let Some(variants) = tracker_fonts.fonts.get_mut(name) {
             for v in variants.iter_mut() {
-                v.tall = (v.tall * MENU_FONT_FACTOR * s).round();
+                v.tall = (v.tall * s).trunc();
+                v.blur = (v.blur as f32 * s) as u32;
             }
         }
     }
@@ -1440,65 +1405,26 @@ fn menu_item_vgui(
         label,
         scale_fonts,
     );
-    let desired = Vec2::new(measured.x.max(40.0) + 4.0, pitch);
+    let text_inset = (4.0 * s).trunc();
+    let desired = Vec2::new(measured.x.max(40.0) + text_inset, pitch);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
     runtime.track_interactive(id_salt, &response);
     let hovered = response.hovered();
     let lit = armed || hovered;
     let pressed = response.is_pointer_button_down_on();
-    // Text box: its bottom is the baseline (three quarters down the row) plus the descent.
-    let baseline = rect.min.y + pitch * 0.75;
-    let text_rect = Rect::from_min_max(
-        Pos2::new(rect.min.x, baseline - measured.y),
-        Pos2::new(rect.max.x, baseline + measured.y * 0.22),
+    let text_rect = Rect::from_min_size(
+        Pos2::new(
+            rect.min.x + text_inset,
+            // The drop shadow makes the font one pixel higher.
+            rect.min.y + ((pitch - measured.y - 1.0) / 2.0).trunc(),
+        ),
+        measured,
     );
     let opts = VguiTextDrawOpts {
-        align: TextAlignment::SouthWest,
+        align: TextAlignment::NorthWest,
         process_hotkey: false,
         proportional_scale: scale_fonts,
     };
-    if lit {
-        // Additive glow (`MenuBlurLarge`: blur 5, additive): a premultiplied colour with zero
-        // alpha adds onto what is under it. Gaussian taps (sigma = radius / 2) whose weights sum
-        // to 1.6, so the glyph cores saturate to the bright yellow the original shows on the
-        // armed row (measured 255 255 28 over `ArmedMenuColor` text).
-        let radius = (5.0 * s).round().max(1.0) as i32;
-        let sigma = radius as f32 * 0.5;
-        let mut taps = Vec::new();
-        let mut total = 0.0f32;
-        for dy in -radius..=radius {
-            for dx in -radius..=radius {
-                let w = (-((dx * dx + dy * dy) as f32) / (2.0 * sigma * sigma)).exp();
-                taps.push((dx, dy, w));
-                total += w;
-            }
-        }
-        for (dx, dy, w) in taps {
-            let k = 1.6 * w / total;
-            if k < 0.004 {
-                continue;
-            }
-            let glow = Color32::from_rgba_premultiplied(
-                (f32::from(blur_color.r()) * k).round() as u8,
-                (f32::from(blur_color.g()) * k).round() as u8,
-                (f32::from(blur_color.b()) * k).round() as u8,
-                0,
-            );
-            runtime.font_atlas.paint_text(
-                ui.painter(),
-                &ctx,
-                vfs,
-                &tracker_fonts,
-                "tracker",
-                "MenuBlurLarge",
-                screen_h,
-                text_rect.translate(Vec2::new(dx as f32, dy as f32)),
-                label,
-                glow,
-                opts,
-            );
-        }
-    }
     runtime.font_atlas.paint_text(
         ui.painter(),
         &ctx,
@@ -1512,6 +1438,28 @@ fn menu_item_vgui(
         menu_item_text_color(pressed, lit, menu_color, armed_color, depressed_color),
         opts,
     );
+    if lit {
+        // Additive glow: a colour without alpha adds onto what is under it. The font itself is
+        // blurred (`MenuBlurLarge`: blur 5, additive); it lies over the text.
+        // That font has no shadow, so it can sit a pixel lower than the text.
+        let glow_top = rect.min.y + ((pitch - measured.y) / 2.0).trunc();
+        let glow_rect = text_rect.translate(Vec2::new(0.0, glow_top - text_rect.min.y));
+        let glow =
+            Color32::from_rgba_premultiplied(blur_color.r(), blur_color.g(), blur_color.b(), 0);
+        runtime.font_atlas.paint_text(
+            ui.painter(),
+            &ctx,
+            vfs,
+            &tracker_fonts,
+            "tracker",
+            "MenuBlurLarge",
+            screen_h,
+            glow_rect,
+            label,
+            glow,
+            opts,
+        );
+    }
     (response.clicked(), hovered)
 }
 

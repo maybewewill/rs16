@@ -1,0 +1,47 @@
+# Throws while running, jumping, running backwards, straight up and straight down.
+team t
+sync 1500
+goto -1080 -760 1
+park -1000 -920
+expect weapon 25
+expect weapon 9
+
+look 0 0
+wait 150
+cmd flash
+wait 20
+cmd flash
+wait 20
+cmd sgren
+wait 20
+cmd hegren
+wait 40
+weapon flashbang
+wait 120
+hold forward             # running
+wait 50
+press attack 20
+wait 60
+release forward
+wait 150
+weapon flashbang
+wait 100
+hold back
+wait 40
+hold attack
+wait 20
+press jump 3             # jumping backwards
+release attack
+wait 60
+release back
+wait 150
+weapon hegrenade
+wait 120
+look -60 0               # high
+press attack 20
+wait 250
+weapon smokegrenade
+wait 120
+look 80 0                # at the feet
+press attack 20
+wait 300

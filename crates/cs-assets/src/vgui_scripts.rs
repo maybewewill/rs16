@@ -551,18 +551,14 @@ impl GameMenuEntry {
         let doc = crate::vgui_res::VguiResDocument::parse("resource/GameMenu.res", text);
         doc.controls
             .into_iter()
-            .filter_map(|c| {
-                let label = c.props.get("label").cloned().unwrap_or(c.label_text);
-                if label.is_empty() && c.command.is_empty() {
-                    return None;
-                }
-                Some(Self {
-                    label,
-                    command: c.command,
-                    only_in_game: c.props.get("onlyingame").map(String::as_str) == Some("1"),
-                    not_single: c.props.get("notsingle").map(String::as_str) == Some("1"),
-                    not_multi: c.props.get("notmulti").map(String::as_str) == Some("1"),
-                })
+            // An entry with an empty label is a gap in the menu.
+            .filter(|c| c.props.contains_key("label") || !c.command.is_empty())
+            .map(|c| Self {
+                label: c.props.get("label").cloned().unwrap_or(c.label_text),
+                command: c.command,
+                only_in_game: c.props.get("onlyingame").map(String::as_str) == Some("1"),
+                not_single: c.props.get("notsingle").map(String::as_str) == Some("1"),
+                not_multi: c.props.get("notmulti").map(String::as_str) == Some("1"),
             })
             .collect()
     }

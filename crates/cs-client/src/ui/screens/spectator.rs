@@ -374,6 +374,8 @@ pub struct SpectatorVguiUi {
     cam_menu_tree: Option<CommandMenuTree>,
     /// The map on which `#Spec_Duck` was shown.
     hinted_map: Option<String>,
+    /// The text of `extrainfo` in the top bar.
+    extra_info: String,
 }
 
 impl Default for SpectatorVguiUi {
@@ -388,6 +390,7 @@ impl Default for SpectatorVguiUi {
             spec_menu_tree: None,
             cam_menu_tree: None,
             hinted_map: None,
+            extra_info: String::new(),
         }
     }
 }
@@ -422,6 +425,17 @@ impl SpectatorVguiUi {
             });
         }
         (target, money)
+    }
+
+    /// Retail fills the bars only while it watches a player (client.dll 0x100ABAE0, never in free
+    /// look); the money or the map name then stays until the next player is watched.
+    fn update_extra_info(&mut self, s: &SpectatorRenderCtx<'_>) {
+        if s.target.is_some() && self.mode != SpectatorMode::FreeLook {
+            self.extra_info = s.money.map_or_else(
+                || spectator_map_label(s.loc, s.titles, s.map_name),
+                |money| format!("${money}"),
+            );
+        }
     }
 
     pub fn load_assets(&mut self, vfs: &Vfs) {
@@ -506,10 +520,8 @@ impl SpectatorVguiUi {
         let t_text = loc_lbl("#Cstrike_Spec_Ter_Score", "Terrorists :");
         let (ct_score, t_score) = (s.ct_score.to_string(), s.t_score.to_string());
         let timer_text = format!("{}:{:02}", s.round_timer_secs / 60, s.round_timer_secs % 60);
-        let extra_text = s.money.map_or_else(
-            || spectator_map_label(s.loc, s.titles, s.map_name),
-            |money| format!("${money}"),
-        );
+        self.update_extra_info(s);
+        let extra_text = self.extra_info.clone();
         let mut width = |text: &str| {
             runtime
                 .font_atlas
@@ -1268,6 +1280,35 @@ mod tests {
         let mut l = LocalizationTable::default();
         l.insert_text(text);
         l
+    }
+
+    #[test]
+    fn extra_info_needs_a_watched_player_and_then_stays() {
+        let mut ui = SpectatorVguiUi::default();
+        let mut s = SpectatorRenderCtx {
+            map_name: "de_dust2",
+            ..Default::default()
+        };
+        ui.update_extra_info(&s);
+        assert_eq!(ui.extra_info, "");
+        s.target = Some(SpectatorTarget {
+            name: "Ann".into(),
+            health: 100,
+            team_id: 2,
+        });
+        ui.mode = SpectatorMode::FreeLook;
+        ui.update_extra_info(&s);
+        assert_eq!(ui.extra_info, "");
+        ui.mode = SpectatorMode::ChaseFree;
+        ui.update_extra_info(&s);
+        assert!(ui.extra_info.contains("de_dust2"), "{}", ui.extra_info);
+        s.money = Some(800);
+        ui.update_extra_info(&s);
+        assert_eq!(ui.extra_info, "$800");
+        s.target = None;
+        s.money = None;
+        ui.update_extra_info(&s);
+        assert_eq!(ui.extra_info, "$800");
     }
 
     #[test]

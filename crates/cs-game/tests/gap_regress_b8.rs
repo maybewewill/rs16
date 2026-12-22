@@ -1,12 +1,12 @@
 //! Batch B8 / B8-fix behavioural regression tests for `cs-game` audit gaps:
-//! - GAP-048: `WeaponBox` dropper grace (0.6s + hull separation) & `WorldShield` dropper grace (0.5s)
+//! - GAP-048: `WeaponBox` has no dropper grace, `WorldShield` has one of 2 s
 //! - GAP-050: `WaterMove` `FL_INWATER` reset before hazard block, lava 0.2s & slime 1.0s gating
 //! - GAP-059: Player edict model matches all 8 CS class `.mdl`s, `vip.mdl`, and `unmake_vip` (`reset_current_vip`) restore
 //! - GAP-060: `player_anim` `speed > 135` preserves unfinished reload/attack upper body,
 //!   same-sequence retrigger (`Reload`/`Attack1`/`Attack2`) & `sequence != anim_desired` transition reset, retail `head_flinch`/`gut_flinch`
 //! - GAP-066: `impulse 201` (`SprayCan::think`) emits `TE_PLAYERDECAL` with exact `decal_index("{lambda06")` (synthetic + retail `decals.wad`)
-//! - GAP-078: Planted C4 emits `CsUserMsg::Scenario { active: true, sprite: "bombticking", ... }`,
-//!   re-sends to late joiners, and clears on blow
+//! - GAP-078: a planted C4 sends no `Scenario` (Condition Zero only); the explosion sends the
+//!   clearing one.
 //! - GAP-079: Glock18 burst `fire_remaining` scales punch by `100.0` (not `10000.0`)
 //! - GAP-081: Tactical Shield adds `+0.2` `flShieldRatio` in `player::take_damage_with`
 //! - GAP-086: Doors & Buttons (`SF_DOOR_USE_ONLY`, `func_water` default skin, default `lip = 8`,
@@ -343,11 +343,14 @@ fn require_retail() -> bool {
 }
 
 // ============================================================================
-// GAP-048: WeaponBox dropper grace (0.6s + hull separation) & WorldShield (0.5s)
+// GAP-048: WeaponBox: no dropper grace; WorldShield: 2 s
 // ============================================================================
 
+/// `CWeaponBox::Touch` (`mp.dll 0x100c1270`) asks for `FL_ONGROUND`, a living player, no VIP and
+/// no raised shield, and nothing about who dropped it. On the retail server a player who runs
+/// after a dropped weapon has it back 0.27 s after the drop, the moment it lands (`drops.txt`).
 #[test]
-fn gap_048_weaponbox_dropper_grace_requires_separation_and_06s() {
+fn gap_048_the_dropper_takes_a_weapon_back_once_it_lies_on_the_ground() {
     let ents = vec![
         entity(&[("classname", "worldspawn")]),
         entity(&[("classname", "info_player_start"), ("origin", "0 0 36")]),
@@ -373,101 +376,31 @@ fn gap_048_weaponbox_dropper_grace_requires_separation_and_06s() {
     });
     b.step(2);
 
-    // 1. Drop AK47; place box on floor overlapping dropper's hull.
-    let wb1 = b.run(|game, eng| {
+    b.run(|game, eng| {
         assert!(game.test_give_named_item(eng, 0, "weapon_ak47"));
         game.client_command(eng, 0, &["drop".to_string()]);
         assert!(!game.carried_weapons(0).contains(&WeaponId::Ak47));
         let wb = eng
             .find_by_classname(None, "weaponbox")
             .expect("drop must spawn weaponbox");
-        if let Some(v) = eng.ent_mut(wb) {
-            v.origin = Vec3::new(0.0, 0.0, 0.0);
-            v.velocity = Vec3::ZERO;
-            v.flags |= FL_ONGROUND;
-        }
-        eng.link_entity(wb, false);
-        // Immediate touch (< 0.6s, overlapping) must NOT self-pickup.
         let p0 = eng.client_edict(0);
         game.touch(eng, wb, p0);
         assert!(
             !game.carried_weapons(0).contains(&WeaponId::Ak47),
-            "dropper must not immediately self-pickup dropped weaponbox"
+            "nobody takes a weapon that is still in the air"
         );
-        wb
-    });
-
-    // 2. Wait > 0.6s WITHOUT separating hulls -> dropper STILL cannot re-pickup.
-    b.step(70); // 0.70s at 100 Hz
-    b.run(move |game, eng| {
-        let p0 = eng.client_edict(0);
-        if let Some(v) = eng.ent_mut(wb1) {
-            v.flags |= FL_ONGROUND;
-        }
-        game.touch(eng, wb1, p0);
-        assert!(
-            !game.carried_weapons(0).contains(&WeaponId::Ak47),
-            "dropper still overlapping box after 0.6s without separating must NOT re-pickup"
-        );
-        // Move player away so hull separates from the box.
-        game.place_player(eng, 0, Vec3::new(200.0, 0.0, 36.0));
-    });
-
-    // 3. Step >= 0.1s so WeaponBox::think observes hull separation, then return & touch -> picks up!
-    b.step(12);
-    b.run(move |game, eng| {
-        game.place_player(eng, 0, Vec3::new(0.0, 0.0, 36.0));
-        if let Some(v) = eng.ent_mut(wb1) {
-            v.flags |= FL_ONGROUND;
-        }
-        let p0 = eng.client_edict(0);
-        game.touch(eng, wb1, p0);
+        eng.ent_mut(wb).unwrap().flags |= FL_ONGROUND;
+        game.touch(eng, wb, p0);
         assert!(
             game.carried_weapons(0).contains(&WeaponId::Ak47),
-            "after both hull separation AND >= 0.6s elapsed, dropper must re-pickup AK47"
+            "on the ground it is anyone's, the dropper's too"
         );
-    });
-
-    // 4. Separate immediately (< 0.6s) and return BEFORE 0.6s -> STILL blocked until 0.6s elapses!
-    let wb2 = b.run(|game, eng| {
-        game.place_player(eng, 0, Vec3::new(0.0, 0.0, 36.0));
-        game.client_command(eng, 0, &["drop".to_string()]);
-        let wb = eng
-            .find_by_classname(None, "weaponbox")
-            .expect("second drop must spawn weaponbox");
-        if let Some(v) = eng.ent_mut(wb) {
-            v.origin = Vec3::new(0.0, 0.0, 0.0);
-            v.velocity = Vec3::ZERO;
-            v.flags |= FL_ONGROUND;
-        }
-        eng.link_entity(wb, false);
-        game.place_player(eng, 0, Vec3::new(200.0, 0.0, 36.0));
-        wb
-    });
-    b.step(10); // 0.10s: separated, but < 0.6s
-    b.run(move |game, eng| {
-        game.place_player(eng, 0, Vec3::new(0.0, 0.0, 36.0));
-        if let Some(v) = eng.ent_mut(wb2) {
-            v.flags |= FL_ONGROUND;
-        }
-        let p0 = eng.client_edict(0);
-        game.touch(eng, wb2, p0);
-        assert!(
-            !game.carried_weapons(0).contains(&WeaponId::Ak47),
-            "even after separation, dropper must be blocked before 0.6s grace expires"
-        );
-        // Meanwhile, a DIFFERENT player (slot 1) CAN pick up the box immediately!
-        let p1 = eng.client_edict(1);
-        game.touch(eng, wb2, p1);
-        assert!(
-            game.carried_weapons(1).contains(&WeaponId::Ak47),
-            "another player must be able to pick up the weaponbox immediately during dropper grace"
-        );
+        assert!(eng.ent(wb).is_none(), "the empty box is gone");
     });
 }
 
 #[test]
-fn gap_048_shield_dropper_grace_05s() {
+fn gap_048_shield_dropper_grace_2s() {
     let mut b = setup_stub_bench(Vec::new(), 2);
 
     let shield_ent = b.run(|game, eng| {
@@ -480,22 +413,28 @@ fn gap_048_shield_dropper_grace_05s() {
             .find_by_classname(None, "weapon_shield")
             .expect("dropping shield must spawn weapon_shield");
         let p0 = eng.client_edict(0);
-        // Immediate touch (< 0.5s) must be ignored for dropper.
+        // The dropper cannot take it back for two seconds (`mp.dll 0x1009611d` adds 2.0).
         game.touch(eng, sh, p0);
         assert!(
             !game.state().players[0].as_ref().unwrap().owns_shield,
-            "dropper must not re-pickup shield before 0.5s grace expires"
+            "dropper must not re-pickup shield before the 2 s grace expires"
         );
         sh
     });
 
-    b.step(55); // 0.55s > 0.5s
+    b.step(190);
+    b.run(move |game, eng| {
+        let p0 = eng.client_edict(0);
+        game.touch(eng, shield_ent, p0);
+        assert!(!game.state().players[0].as_ref().unwrap().owns_shield);
+    });
+    b.step(15); // 2.05 s
     b.run(move |game, eng| {
         let p0 = eng.client_edict(0);
         game.touch(eng, shield_ent, p0);
         assert!(
             game.state().players[0].as_ref().unwrap().owns_shield,
-            "dropper must be able to re-pickup shield after 0.5s grace expires"
+            "dropper must be able to re-pickup shield after the 2 s grace expires"
         );
         assert!(
             eng.ent(shield_ent).is_none(),
@@ -1522,11 +1461,12 @@ fn gap_066_retail_decals_wad_playerdecal_uses_exact_lambda06_index() {
 }
 
 // ============================================================================
-// GAP-078: Planted C4 emits CsUserMsg::Scenario("bombticking"), late joiner, clears
+// GAP-078: the `bombticking` Scenario of a planted C4 is Condition Zero's (mp.dll 0x1007b2f0
+// asks for the `czero` game directory; HLDS 10210 running cstrike sends none)
 // ============================================================================
 
 #[test]
-fn gap_078_planted_c4_emits_scenario_bombticking_and_late_joiner_and_clears() {
+fn gap_078_a_planted_c4_sends_no_ticking_scenario_and_the_explosion_clears_it() {
     let ents = vec![
         entity(&[("classname", "worldspawn")]),
         entity(&[("classname", "info_player_start"), ("origin", "400 0 36")]),
@@ -1601,35 +1541,27 @@ fn gap_078_planted_c4_emits_scenario_bombticking_and_late_joiner_and_clears() {
                 0,
             );
         });
-        if b.messages().iter().any(|m| {
-            matches!(
-                m,
-                CsUserMsg::Scenario {
-                    active: true,
-                    sprite,
-                    ..
-                } if sprite == "bombticking"
-            )
-        }) {
+        if b.messages()
+            .iter()
+            .any(|m| matches!(m, CsUserMsg::BombDrop { planted: true, .. }))
+        {
             break;
         }
     }
 
+    let ticking = |msgs: &[CsUserMsg]| {
+        msgs.iter()
+            .any(|m| matches!(m, CsUserMsg::Scenario { active: true, .. }))
+    };
     let msgs = b.messages();
     assert!(
-        msgs.iter().any(|m| matches!(
-            m,
-            CsUserMsg::Scenario {
-                active: true,
-                sprite,
-                alpha: 255,
-                flash: Some((140, 0)),
-            } if sprite == "bombticking"
-        )),
-        "planting C4 must broadcast CsUserMsg::Scenario {{ active: true, sprite: \"bombticking\", alpha: 255, flash: Some((140, 0)) }}, got {msgs:?}"
+        msgs.iter()
+            .any(|m| matches!(m, CsUserMsg::BombDrop { planted: true, .. })),
+        "the bomb was never planted: {msgs:?}"
     );
+    assert!(!ticking(&msgs), "{msgs:?}");
 
-    // Late joiner connecting while C4 is ticking receives Scenario(active: true, "bombticking") in init_hud.
+    // A late joiner is not told either.
     let mut late = b.add_probe("late_joiner");
     b.step_both(&mut late, 10);
     let late_msgs: Vec<CsUserMsg> = late
@@ -1640,18 +1572,8 @@ fn gap_078_planted_c4_emits_scenario_bombticking_and_late_joiner_and_clears() {
             _ => None,
         })
         .collect();
-    assert!(
-        late_msgs.iter().any(|m| matches!(
-            m,
-            CsUserMsg::Scenario {
-                active: true,
-                sprite,
-                alpha: 255,
-                flash: Some((140, 0)),
-            } if sprite == "bombticking"
-        )),
-        "late joiner while bomb is planted must receive Scenario bombticking in init_hud, got {late_msgs:?}"
-    );
+    assert!(!late_msgs.is_empty());
+    assert!(!ticking(&late_msgs), "{late_msgs:?}");
 
     // Wait for c4timer (clamped to >= 10s by CS 1.6 rules) to detonate -> Scenario { active: false }.
     b.probe.clear_messages();

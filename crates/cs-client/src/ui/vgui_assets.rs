@@ -71,16 +71,21 @@ impl VguiAssetBank {
         } else {
             ClientPalette::from(ClientVguiColors::default())
         };
-        let load_tga_nearest = |path: &str, name: &str| -> Option<TextureHandle> {
+        let load_tga = |path: &str, name: &str, filter| -> Option<TextureHandle> {
             let img = vfs.and_then(|v| cs_assets::scheme::load_image_rgba(v, path).ok())?;
             let col = egui::ColorImage::from_rgba_unmultiplied(
                 [img.width as usize, img.height as usize],
                 &img.rgba,
             );
-            Some(ctx.load_texture(name, col, egui::TextureOptions::NEAREST))
+            Some(ctx.load_texture(name, col, filter))
         };
-        let steam_icon = load_tga_nearest("resource/icon_steam.tga", "vgui_icon_steam")
-            .or_else(|| load_tga_nearest("platform/resource/icon_steam.tga", "vgui_icon_steam"))
+        let load_tga_nearest =
+            |path: &str, name: &str| load_tga(path, name, egui::TextureOptions::NEAREST);
+        // The title icon is stretched with the interface scale, and retail filters it.
+        let title_icon =
+            |path: &str| load_tga(path, "vgui_icon_steam", egui::TextureOptions::LINEAR);
+        let steam_icon = title_icon("resource/icon_steam.tga")
+            .or_else(|| title_icon("platform/resource/icon_steam.tga"))
             .or_else(|| load_brand_logo_texture(ctx, "vgui_cs16rs_icon"));
         let voice_local_icon = load_tga_nearest("gfx/vgui/icntlk_pl.tga", "vgui_icntlk_pl");
         let voice_speaker_icon = load_tga_nearest("gfx/vgui/speaker4.tga", "vgui_speaker4")

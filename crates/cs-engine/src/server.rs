@@ -301,6 +301,19 @@ pub(crate) fn baselined(index: u16, v: &crate::edict::EntVars, max_clients: u8) 
     index <= u16::from(max_clients) || v.modelindex != 0
 }
 
+/// The end of `MSG_ReadUsercmd` (swds.dll `0x101ba250`, loop at `0x101ba345`): the 16-bit wire
+/// angles decode to 0..360 and are wrapped to -180..180, so a player looking 15 degrees up has a
+/// pitch of -15, not 345, everywhere in the game. 180 itself stays 180.
+fn normalize_viewangles(angles: &mut glam::Vec3) {
+    for a in angles.as_mut() {
+        if *a > 180.0 {
+            *a = (f64::from((f64::from(*a) % 360.0) as f32) - 360.0) as f32;
+        } else if *a < -180.0 {
+            *a = (f64::from((f64::from(*a) % 360.0) as f32) + 360.0) as f32;
+        }
+    }
+}
+
 /// `svc_voicedata` of `speaker` with no data: what the speaker is sent of its own frame.
 fn voice_loopback_ack(speaker: u8) -> Vec<u8> {
     let mut msg = MsgWriter::with_capacity(4);
@@ -1595,8 +1608,13 @@ impl<G: GameDll> Server<G> {
                     // An HLTV proxy never plays: `SV_ParseMove` returns at once for it.
                     ClcMessage::Move { .. } if self.is_proxy(slot) => {}
                     ClcMessage::Move {
-                        num_backup, cmds, ..
+                        num_backup,
+                        mut cmds,
+                        ..
                     } => {
+                        for cmd in &mut cmds {
+                            normalize_viewangles(&mut cmd.viewangles);
+                        }
                         let new_cmds = cmds.len().saturating_sub(usize::from(num_backup));
                         let lost = uncovered_drops(std::mem::take(&mut dropped), new_cmds);
                         if !std::mem::replace(&mut loss_noted, true) {
@@ -2167,6 +2185,22 @@ mod tests {
     /// `NET_MAX_PAYLOAD` of ReHLDS (`rehlds/engine/net.h`, read 2026-11-21), also the size of
     /// the reliable message buffer of its netchan (`net_chan.cpp`).
     const NET_MAX_PAYLOAD: usize = 65536;
+
+    #[test]
+    fn command_angles_are_wrapped_as_msg_readusercmd_does() {
+        let wrap = |x: f32| {
+            let mut v = Vec3::new(x, x, x);
+            normalize_viewangles(&mut v);
+            assert_eq!(v, Vec3::splat(v.x));
+            v.x
+        };
+        assert_eq!(wrap(345.0), -15.0);
+        assert_eq!(wrap(271.0), -89.0);
+        assert_eq!(wrap(89.0), 89.0);
+        assert_eq!(wrap(180.0), 180.0);
+        assert_eq!(wrap(-180.0), -180.0);
+        assert_eq!(wrap(-190.0), 170.0);
+    }
 
     /// A game that fills everything the `spawn` stage carries: `entities` map entities (with a
     /// model, an origin and angles; with every baseline field set to a value that differs

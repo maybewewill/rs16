@@ -1,0 +1,40 @@
+# The river of de_aztec, 16 units deep: walking, running, jumping, ducking and shooting in it.
+# (No standard map has deep water a player can walk to, so nothing here swims.)
+team t
+map de_aztec
+sync 4200
+goto 2472 -288
+goto 2280 1152
+goto 2256 1248
+goto 2112 1224
+goto 1992 768
+goto 1728 700 2
+park 2472 -288
+
+look 0 180
+wait 150
+press forward 120
+wait 60
+press forward walk 80
+wait 40
+press jump 2
+wait 80
+hold forward
+repeat 3
+press jump 2
+wait 70
+end
+release forward
+wait 60
+press duck 60
+wait 30
+hold duck
+press forward 60
+release duck
+wait 40
+look 30 90
+press attack 3
+wait 60
+look 0 0
+press forward 200
+wait 60

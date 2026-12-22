@@ -321,7 +321,8 @@ fn sound_requires_precache_and_reaches_listeners() {
         assert_eq!(heard[0].sound_index, 1);
         assert_eq!(heard[0].entity, 1);
         assert_eq!((heard[0].channel, heard[0].pitch), (1, 90));
-        assert_eq!(heard[0].volume, 128);
+        // 0.5 * 255 = 127.5, truncated (`cvttss2si`, swds.dll 0x101e41e4).
+        assert_eq!(heard[0].volume, 127);
         assert_eq!(heard[0].attenuation, 0.8125);
         assert!(
             (heard[0].origin - Vec3::new(100.0, -50.0, 24.0))

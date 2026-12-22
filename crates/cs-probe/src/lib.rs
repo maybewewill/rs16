@@ -763,12 +763,17 @@ mod tests {
         assert!(!probe.core().parse_context().clientdata_history.is_empty());
         probe.force_delta_seq(Some(9));
 
-        let reply = exchange(
+        // In the game a frame sends before it reads, so the answer goes out with the next one.
+        let sent_first = exchange(
             &mut server,
             &mut probe,
             &mut now,
             &msg(|w| write_svc_stufftext(w, "reconnect\n")),
         );
+        assert!(string_cmds(&sent_first).is_empty());
+        now += SEND_INTERVAL;
+        probe.pump(now);
+        let reply = server.recv_clc();
         assert_eq!(string_cmds(&reply), vec!["new".to_string()]);
         assert_eq!(probe.state(), &ProbeState::Signon);
         assert!(probe.entities().is_empty());

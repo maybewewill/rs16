@@ -123,7 +123,7 @@ fn gap_161_skrifa_bytecode_hinted_mono_and_smooth_rasterization() {
 }
 
 #[test]
-fn gap_173_class_res_panel_preserves_class_name_and_infolabel() {
+fn gap_173_class_res_panel_shows_the_infolabel_in_place_of_the_class_name() {
     let synthetic_urban_res = r##"
 "classes/urban.res"
 {
@@ -185,20 +185,15 @@ fn gap_173_class_res_panel_preserves_class_name_and_infolabel() {
     );
 
     let panel = ClassResPanel::parse(synthetic_urban_res, &loc);
+    // Retail build 10210 draws only the description on the class pages: the `infolabel` block
+    // finds the control of the `className` block (same fieldName) and moves it.
+    assert_eq!(panel.labels.len(), 1);
+    assert_eq!(panel.labels[0].y, 228.0);
     assert_eq!(
-        panel.labels.len(),
-        2,
-        "GAP-173: ClassResPanel::parse must NOT deduplicate labels sharing (fieldName, xpos)"
-    );
-    assert_eq!(panel.labels[0].y, 204.0);
-    assert_eq!(panel.labels[0].text, "SEAL TEAM 6");
-    assert!(panel.labels[0].bright);
-    assert_eq!(panel.labels[1].y, 228.0);
-    assert_eq!(
-        panel.labels[1].text,
+        panel.labels[0].text,
         "ST-6 (to be known later as DEVGRU) was founded in 1980."
     );
-    assert!(panel.labels[1].small_font);
+    assert_eq!(panel.labels[0].font, "DefaultSmall");
 
     // Retail CT & T class preview panels via Vfs::discover.
     if let Some(vfs) = open_retail_vfs() {
@@ -208,20 +203,12 @@ fn gap_173_class_res_panel_preserves_class_name_and_infolabel() {
         ] {
             let retail_panel = ClassResPanel::load(&vfs, class_name, &retail_loc)
                 .unwrap_or_else(|| panic!("GAP-173: retail classes/{class_name}.res missing"));
-            assert!(
-                retail_panel.labels.len() >= 2,
-                "GAP-173: retail classes/{class_name}.res must preserve both className and infolabel (got {})",
-                retail_panel.labels.len()
+            assert_eq!(
+                retail_panel.labels.len(),
+                1,
+                "GAP-173: retail classes/{class_name}.res shows one label"
             );
-            let distinct_y: std::collections::BTreeSet<i32> = retail_panel
-                .labels
-                .iter()
-                .map(|l| l.y.round() as i32)
-                .collect();
-            assert!(
-                distinct_y.len() >= 2,
-                "GAP-173: retail classes/{class_name}.res labels must have distinct ypos values (got {distinct_y:?})"
-            );
+            assert!(!retail_panel.labels[0].text.is_empty());
         }
     }
 }

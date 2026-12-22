@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use cs_vfs::Vfs;
 use skrifa::instance::{LocationRef, Size};
-use skrifa::outline::{DrawSettings, Engine, HintingInstance, HintingOptions, OutlinePen, Target};
+use skrifa::outline::{
+    DrawSettings, Engine, HintingInstance, HintingOptions, OutlinePen, SmoothMode, Target,
+};
 use skrifa::raw::TableProvider;
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 
@@ -688,6 +690,97 @@ impl VguiTrueTypeFont {
             .map(|a| a.round() as i32)
     }
 
+    /// Ascent and descent (positive) of a web page line at `ppem` pixels per em.
+    pub fn web_metrics(&self, ppem: f32) -> (i32, i32) {
+        FontRef::new(&self.raw).map_or((ppem.round() as i32, 0), |font| {
+            let m = font.metrics(Size::new(ppem), LocationRef::default());
+            (m.ascent.round() as i32, (-m.descent).round() as i32)
+        })
+    }
+
+    /// A glyph with the ClearType smoothing of Windows GDI at `ppem` pixels per em. The advance is
+    /// the one of the black and white glyph.
+    pub fn rasterize_glyph_lcd(&self, ch: char, ppem: f32) -> Option<LcdGlyph> {
+        let advance_x = self.skrifa_hinted_advance(ch, ppem)?;
+        let font = FontRef::new(&self.raw).ok()?;
+        let gid = map_skrifa_glyph(&font, ch)?;
+        let outlines = font.outline_glyphs();
+        let size = Size::new(ppem.round().max(5.0));
+        let options = HintingOptions {
+            engine: Engine::AutoFallback,
+            target: Target::Smooth {
+                mode: SmoothMode::Lcd,
+                symmetric_rendering: false,
+                preserve_linear_metrics: false,
+            },
+        };
+        let hinter = HintingInstance::new(&outlines, size, LocationRef::default(), options).ok();
+        let mut pen = FlattenPen::new(0.0);
+        if let Some(outline) = outlines.get(gid) {
+            let settings = match &hinter {
+                Some(hinter) => DrawSettings::hinted(hinter, false),
+                None => DrawSettings::unhinted(size, LocationRef::default()),
+            };
+            outline.draw(settings, &mut pen).ok()?;
+            pen.finish();
+        }
+        if pen.edges.is_empty() {
+            return Some(LcdGlyph {
+                offset_x: 0,
+                offset_y: 0,
+                width: 0,
+                height: 0,
+                advance_x,
+                levels: Vec::new(),
+            });
+        }
+        // GDI stretches the outline to the whole-pixel advance.
+        let stretch = font
+            .glyph_metrics(size, LocationRef::default())
+            .advance_width(gid)
+            .filter(|&w| w > 0.0)
+            .map_or(1.0, |w| advance_x as f32 / w);
+        for e in &mut pen.edges {
+            e.0 *= stretch;
+            e.2 *= stretch;
+        }
+        pen.min_x *= stretch;
+        pen.max_x *= stretch;
+        // Six samples per pixel in a row; each third of a pixel takes the six around it.
+        const SAMPLES: i32 = 6;
+        let edges: Vec<_> = pen
+            .edges
+            .iter()
+            .map(|&(x0, y0, x1, y1)| (x0 * SAMPLES as f32, y0, x1 * SAMPLES as f32, y1))
+            .collect();
+        let x0 = pen.min_x.floor() as i32 - 1;
+        let y0 = pen.min_y.floor() as i32;
+        let width = (pen.max_x.ceil() as i32 + 1 - x0).max(1);
+        let height = (pen.max_y.ceil() as i32 - y0).max(1);
+        let row = width * SAMPLES;
+        let on = rasterize_edges_mono(&edges, x0 * SAMPLES, y0, row, height);
+        let mut levels = Vec::with_capacity((width * height) as usize);
+        for y in 0..height {
+            let line = &on[(y * row) as usize..][..row as usize];
+            for x in 0..width {
+                levels.push([0, 1, 2].map(|third| {
+                    let first = x * SAMPLES + third * 2 - 2;
+                    (first..first + SAMPLES)
+                        .filter(|&i| line.get(i as usize).is_some_and(|&v| v != 0))
+                        .count() as u8
+                }));
+            }
+        }
+        Some(LcdGlyph {
+            offset_x: x0,
+            offset_y: y0,
+            width: width as u32,
+            height: height as u32,
+            advance_x,
+            levels,
+        })
+    }
+
     fn rasterize_skrifa_hinted(
         &self,
         ch: char,
@@ -817,7 +910,7 @@ impl VguiTrueTypeFont {
     /// - 1px black outline when `opts.outline`
     /// - `(+1, +1)` black drop shadow when `opts.dropshadow`
     /// - `underline` & `strikeout` horizontal strokes (`vgui2.dll:FUN_1000daf0`)
-    /// - Gaussian `blur` pass when `opts.blur > 1` (`vgui2.dll:FUN_1001a9b0`, `sigma = blur * 0.683`)
+    /// - Gaussian `blur` pass when `opts.blur > 1` (see [`apply_gaussian_blur`])
     /// - `scanlines` darkening when `opts.scanlines > 1` (`vgui2.dll:FUN_1001aea0`)
     pub fn rasterize_glyph_rgba(
         &self,
@@ -1028,9 +1121,12 @@ impl VguiTrueTypeFont {
             for gy in 0..gh {
                 for gx in 0..gw {
                     let a = raw_alpha[(gy * gw + gx) as usize];
-                    if a > 0 {
-                        let sa = ((u16::from(a) * 210) / 255) as u8;
-                        put_shadow(&mut rgba, gx + pad_l + 1, gy + pad_t + 1, sa);
+                    // Only pixels without any ink take the shadow (hw.dll 0x1026E750).
+                    let inked = gx + 1 < gw
+                        && gy + 1 < gh
+                        && raw_alpha[((gy + 1) * gw + gx + 1) as usize] > 0;
+                    if a > 0 && !inked {
+                        put_shadow(&mut rgba, gx + pad_l + 1, gy + pad_t + 1, a);
                     }
                 }
             }
@@ -1066,6 +1162,13 @@ impl VguiTrueTypeFont {
             (rgba, out_w, out_h) = apply_gaussian_blur(&rgba, out_w, out_h, opts.blur);
             offset_x -= opts.blur as i32;
             offset_y -= opts.blur as i32;
+            // The glyph's cell is as high as the font; what the blur spreads past it is lost.
+            let top = (-ascent_i - offset_y).clamp(0, out_h as i32);
+            let bottom = (-descent_i - offset_y).clamp(top, out_h as i32);
+            let row = out_w as usize * 4;
+            rgba = rgba[top as usize * row..bottom as usize * row].to_vec();
+            out_h = (bottom - top) as u32;
+            offset_y += top;
         }
         if opts.scanlines > 1 {
             apply_scanlines(&mut rgba, out_w, out_h, offset_y, opts.scanlines);
@@ -1099,6 +1202,22 @@ fn map_skrifa_glyph(font: &FontRef<'_>, ch: char) -> Option<GlyphId> {
         (cp < 0x100).then(|| charmap.map(0xF000 + cp)).flatten()
     })
 }
+
+/// A glyph of [`VguiTrueTypeFont::rasterize_glyph_lcd`].
+#[derive(Debug, Clone)]
+pub struct LcdGlyph {
+    /// Left edge from the pen, and top edge from the baseline (up is negative).
+    pub offset_x: i32,
+    pub offset_y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub advance_x: i32,
+    /// Coverage of red, green and blue, 0 to 6, by rows.
+    pub levels: Vec<[u8; 3]>,
+}
+
+/// Opacity of the coverage levels of [`LcdGlyph`], measured in retail's web page.
+pub const LCD_OPACITY: [u8; 7] = [0, 55, 95, 151, 183, 223, 255];
 
 /// Flattens `skrifa` hinted Y-up quadratic/cubic contours into Y-down line segments.
 struct FlattenPen {
@@ -1431,84 +1550,46 @@ fn paint_horizontal_stroke(
     }
 }
 
-/// Post-rasterization Gaussian blur (`vgui2.dll:FUN_1001a9b0`, `blur > 1`, `sigma = blur * 0.683`).
+/// Gaussian blur of the engine's fonts for `blur > 1` (hw.dll 0x1026DB80, kernel from 0x1026E1FF):
+/// base 2.7 and 6.28 in place of e and two pi, `sigma = blur * 0.683`, cut off at `blur` pixels
+/// without making up for the missing weight. It reads the ink and leaves white with a new alpha.
+#[allow(clippy::approx_constant)]
 pub fn apply_gaussian_blur(rgba: &[u8], width: u32, height: u32, blur: u32) -> (Vec<u8>, u32, u32) {
     if blur <= 1 || width == 0 || height == 0 {
         return (rgba.to_vec(), width, height);
     }
     let r = blur as i32;
-    let sigma = blur as f32 * 0.683;
-    let two_sigma_sq = 2.0 * sigma * sigma;
-    let mut kernel = Vec::with_capacity((2 * r + 1) as usize);
-    let mut sum = 0.0f32;
-    for d in -r..=r {
-        let w = (-((d * d) as f32) / two_sigma_sq).exp();
-        kernel.push(w);
-        sum += w;
-    }
-    for w in &mut kernel {
-        *w /= sum;
-    }
+    let variance = (f64::from(blur) * 0.683).powi(2);
+    let peak = 1.0 / (variance * 6.28).sqrt();
+    let kernel: Vec<f32> = (-r..=r)
+        .map(|d| (2.7f64.powf(-f64::from(d * d) / (2.0 * variance)) * peak) as f32)
+        .collect();
 
     let out_w = width + blur * 2;
     let out_h = height + blur * 2;
     let len = (out_w * out_h) as usize;
-    let mut premul = vec![[0.0f32; 4]; len];
+    let mut horiz = vec![0.0f32; len];
     for y in 0..height {
         for x in 0..width {
-            let sidx = ((y * width + x) * 4) as usize;
-            let a = f32::from(rgba[sidx + 3]) / 255.0;
-            let didx = ((y + blur) * out_w + (x + blur)) as usize;
-            premul[didx] = [
-                f32::from(rgba[sidx]) * a,
-                f32::from(rgba[sidx + 1]) * a,
-                f32::from(rgba[sidx + 2]) * a,
-                f32::from(rgba[sidx + 3]),
-            ];
+            let at = ((y * width + x) * 4) as usize;
+            let ink = f32::from(rgba[at]).min(f32::from(rgba[at + 3]));
+            if ink > 0.0 {
+                for (k, w) in (0u32..).zip(&kernel) {
+                    horiz[((y + blur) * out_w + x + k) as usize] += ink * w;
+                }
+            }
         }
     }
 
-    let mut horiz = vec![[0.0f32; 4]; len];
+    let mut out = vec![255u8; len * 4];
     for y in 0..out_h as i32 {
-        for x in 0..out_w as i32 {
-            let mut acc = [0.0f32; 4];
-            for (k_idx, &w) in kernel.iter().enumerate() {
-                let sx = x + (k_idx as i32 - r);
-                if sx >= 0 && sx < out_w as i32 {
-                    let px = premul[(y as u32 * out_w + sx as u32) as usize];
-                    acc[0] += px[0] * w;
-                    acc[1] += px[1] * w;
-                    acc[2] += px[2] * w;
-                    acc[3] += px[3] * w;
-                }
-            }
-            horiz[(y as u32 * out_w + x as u32) as usize] = acc;
-        }
-    }
-
-    let mut out = vec![0u8; len * 4];
-    for y in 0..out_h as i32 {
-        for x in 0..out_w as i32 {
-            let mut acc = [0.0f32; 4];
-            for (k_idx, &w) in kernel.iter().enumerate() {
-                let sy = y + (k_idx as i32 - r);
-                if sy >= 0 && sy < out_h as i32 {
-                    let px = horiz[(sy as u32 * out_w + x as u32) as usize];
-                    acc[0] += px[0] * w;
-                    acc[1] += px[1] * w;
-                    acc[2] += px[2] * w;
-                    acc[3] += px[3] * w;
-                }
-            }
-            let didx = ((y as u32 * out_w + x as u32) * 4) as usize;
-            let a = acc[3].round().clamp(0.0, 255.0) as u8;
-            if acc[3] > 0.001 && a > 0 {
-                let inv_a = 255.0 / acc[3];
-                out[didx] = (acc[0] * inv_a).round().clamp(0.0, 255.0) as u8;
-                out[didx + 1] = (acc[1] * inv_a).round().clamp(0.0, 255.0) as u8;
-                out[didx + 2] = (acc[2] * inv_a).round().clamp(0.0, 255.0) as u8;
-                out[didx + 3] = a;
-            }
+        for x in 0..out_w {
+            let sum: f32 = (-r..=r)
+                .zip(&kernel)
+                .filter(|(d, _)| (0..out_h as i32).contains(&(y + d)))
+                .map(|(d, w)| horiz[((y + d) as u32 * out_w + x) as usize] * w)
+                .sum();
+            out[((y as u32 * out_w + x) * 4 + 3) as usize] = sum.min(255.0) as u8;
         }
     }
     (out, out_w, out_h)
@@ -1899,6 +1980,33 @@ fn tokenize_font_kv(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Widths of the lines of the stock message of the day in a retail capture.
+    #[test]
+    fn web_text_has_the_widths_of_the_retail_page() {
+        let Ok(bytes) = std::fs::read("C:/Windows/Fonts/verdana.ttf") else {
+            eprintln!("SKIPPED: no Verdana here");
+            return;
+        };
+        let font = VguiTrueTypeFont::from_bytes(bytes).unwrap();
+        for (line, width) in [
+            ("You are playing Counter-Strike v1.6", 293),
+            ("Visit the official CS web site @", 256),
+            ("www.counter-strike.net", 192),
+            ("Visit Counter-Strike.net", 194),
+        ] {
+            let glyphs = line
+                .chars()
+                .map(|ch| font.rasterize_glyph_lcd(ch, 16.0).unwrap());
+            assert_eq!(glyphs.map(|g| g.advance_x).sum::<i32>(), width, "{line}");
+        }
+        assert_eq!(font.web_metrics(16.0), (16, 3));
+        // A stem is full in the middle, and its two edges have different colours.
+        let stem = font.rasterize_glyph_lcd('l', 16.0).unwrap();
+        let row = &stem.levels[..stem.width as usize];
+        assert!(row.iter().any(|l| l.contains(&6)), "{row:?}");
+        assert!(row.iter().any(|l| l[0] != l[2]), "{row:?}");
+    }
 
     /// Text widths of `GetTextExtentPoint32` for `CreateFont(12, .., 600, .., "Verdana")` and of the
     /// retail buy menu and scoreboard.

@@ -336,7 +336,7 @@ pub fn paint_button_border(painter: &egui::Painter, r: Rect, colour: Color32) {
 }
 
 /// Scale RGBA pixels with a bilinear filter, every channel by itself, clamped at the edges.
-fn scale_bilinear(src: &[u8], from: [usize; 2], to: [usize; 2]) -> Vec<u8> {
+pub(crate) fn scale_bilinear(src: &[u8], from: [usize; 2], to: [usize; 2]) -> Vec<u8> {
     let axis = |i: usize, axis: usize| {
         let at = (i as f32 + 0.5) * from[axis] as f32 / to[axis] as f32 - 0.5;
         let last = from[axis] - 1;
@@ -366,14 +366,17 @@ fn scale_bilinear(src: &[u8], from: [usize; 2], to: [usize; 2]) -> Vec<u8> {
 /// The screen rectangle of a control in its parent's rectangle and authored size.
 type ResolveRect<'a> = dyn Fn(&VguiControlSpec, [f32; 4], [f32; 2]) -> [f32; 4] + 'a;
 
-/// Put the plain numbers of a control on the pixels of [`viewport_units`].
+/// Put the plain numbers of a control on the pixels of [`viewport_units`], or with `once` on those
+/// of the plain VGUI2 scale.
 fn snap_viewport_rect(
     c: &VguiControlSpec,
     parent: [f32; 4],
     rect: [f32; 4],
     screen: Vec2,
+    once: bool,
 ) -> [f32; 4] {
     let place = |coord: &VguiCoord, resolved: f32, from: f32| match coord {
+        VguiCoord::Abs(v) if once => from + (*v * screen.y / 480.0).trunc(),
         VguiCoord::Abs(v) => from + viewport_units(*v, screen),
         _ => resolved,
     };
@@ -786,9 +789,18 @@ impl VguiRuntime {
         let screen = (mode == VguiCoordMode::Proportional640)
             .then(|| viewport_screen(viewport))
             .flatten();
+        // The buy pages are laid out by the viewport; these load their file themselves.
+        let once = [
+            "teammenu.res",
+            "classmenu_ct.res",
+            "classmenu_ter.res",
+            "motd.res",
+        ]
+        .iter()
+        .any(|name| key.ends_with(name));
         let resolve = |c: &VguiControlSpec, parent: [f32; 4], orig: [f32; 2]| {
             let rect = resolve_control_rect_mode(c, parent, mode, orig);
-            screen.map_or(rect, |s| snap_viewport_rect(c, parent, rect, s))
+            screen.map_or(rect, |s| snap_viewport_rect(c, parent, rect, s, once))
         };
         let push_node = |c: &VguiControlSpec, rect: [f32; 4], out: &mut Vec<VguiLayoutNode>| {
             let label = match loc {
@@ -1556,7 +1568,7 @@ impl VguiRuntime {
                         Some(VguiControlState::Progress(f)) => *f,
                         _ => 0.0,
                     };
-                    draw_vgui_progress_bar(ui.painter(), rect, frac, palette);
+                    draw_vgui_progress_bar(ui.painter(), rect, frac, 1.0, palette);
                 }
                 ControlKind::CheckButton => {
                     let key = n.field_name.to_ascii_lowercase();
@@ -1731,7 +1743,7 @@ impl VguiRuntime {
                     };
                     let doc = parse_html_doc(&raw);
                     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                        paint_html_doc_vgui(ui, &doc, self, vfs, VguiSchemeKind::Tracker, screen_h);
+                        paint_html_doc_vgui(ui, &doc, self, vfs);
                     });
                 }
                 ControlKind::Menu | ControlKind::Unknown => {}
@@ -1784,16 +1796,42 @@ pub fn panel_button_text_inset(screen_h: u32) -> f32 {
     (screen_h * 6 / 480) as f32
 }
 
-/// The box a button's text is aligned in: only text on the west side has the inset.
+/// The box a button's text is aligned in. The inset moves text on the west side and in the middle.
 pub fn client_button_text_rect(rect: Rect, align: TextAlignment, inset: f32) -> Rect {
-    let left = match align {
-        TextAlignment::West | TextAlignment::NorthWest | TextAlignment::SouthWest => inset,
-        _ => 0.0,
+    match align {
+        TextAlignment::West | TextAlignment::NorthWest | TextAlignment::SouthWest => {
+            Rect::from_min_max(
+                Pos2::new((rect.left() + inset).min(rect.right()), rect.top()),
+                rect.max,
+            )
+        }
+        TextAlignment::Center => rect.translate(Vec2::new(inset, 0.0)),
+        _ => rect,
+    }
+}
+
+/// The dotted frame of the button with the keyboard focus.
+pub fn paint_focus_dots(painter: &egui::Painter, rect: Rect) {
+    let dots = Rect::from_min_max(rect.min + Vec2::splat(3.0), rect.max - Vec2::new(4.0, 2.0));
+    // A mesh, because egui softens such small shapes away.
+    let mut mesh = egui::Mesh::default();
+    let mut dot = |x: f32, y: f32| {
+        mesh.add_colored_rect(
+            Rect::from_min_size(Pos2::new(x, y), Vec2::splat(1.0)),
+            Color32::from_rgb(64, 48, 0),
+        );
     };
-    Rect::from_min_max(
-        Pos2::new((rect.left() + left).min(rect.right()), rect.top()),
-        rect.max,
-    )
+    for i in 0..(dots.width() * 0.5).ceil() as u32 {
+        let x = dots.left() + 2.0 * i as f32;
+        dot(x, dots.top());
+        dot(x, dots.bottom() - 1.0);
+    }
+    for i in 0..(dots.height() * 0.5).ceil() as u32 {
+        let y = dots.top() + 2.0 * i as f32;
+        dot(dots.left(), y);
+        dot(dots.right() - 1.0, y);
+    }
+    painter.add(mesh);
 }
 
 /// Retail VGUI draws `<=64px` UI art (icons, check boxes, arrows) texel-exact; larger artwork
@@ -1854,11 +1892,13 @@ mod tests {
     }
 
     #[test]
-    fn button_text_inset_is_only_on_the_west_side() {
+    fn button_text_inset_moves_west_and_centred_text() {
         let r = Rect::from_min_size(Pos2::new(10.0, 5.0), Vec2::new(100.0, 20.0));
         let left = |align| client_button_text_rect(r, align, 6.0).left();
         assert_eq!(left(TextAlignment::West), 16.0);
-        assert_eq!(left(TextAlignment::Center), 10.0);
+        // Measured on the OK button of the message of the day in retail build 10210.
+        assert_eq!(left(TextAlignment::Center), 16.0);
+        assert_eq!(left(TextAlignment::East), 10.0);
         assert_eq!(panel_button_text_inset(800), 10.0);
     }
 

@@ -35,7 +35,7 @@ use crate::ui::vgui2::controls::{ListColumn, VguiListPanelState};
 use crate::ui::vgui2::{
     TrackerCtx, VguiRuntime, draw_tracker_button_rect, draw_tracker_check_button_rect,
     draw_tracker_close_button, draw_tracker_combo_box_rect, draw_tracker_text_entry_rect,
-    paint_tracker_bevel_rect, paint_tracker_label_rect,
+    paint_tracker_bevel_rect, paint_tracker_label_rect, paint_tracker_title,
 };
 
 /// Render context for [`ServerBrowserUi`].
@@ -1171,34 +1171,7 @@ impl ServerBrowserUi {
                 if drag_resp.dragged() {
                     self.drag_offset += drag_resp.drag_delta();
                 }
-                if let Some(icon) = s.steam_icon {
-                    let isz = (16.0 * s_chrome).round();
-                    let ir = Rect::from_min_size(
-                        dlg_min + Vec2::new((7.0 * s_chrome).round(), (8.0 * s_chrome).round()),
-                        Vec2::splat(isz),
-                    );
-                    ui.painter().image(
-                        icon.id(),
-                        ir,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                }
-                paint_tracker_label_rect(
-                    ui.painter(),
-                    runtime,
-                    &tc,
-                    Rect::from_min_size(
-                        dlg_min + Vec2::new((28.0 * s_chrome).round(), (4.0 * s_chrome).round()),
-                        Vec2::new((240.0 * s_chrome).round(), (22.0 * s_chrome).round()),
-                    ),
-                    &title,
-                    "DefaultBold",
-                    TextAlignment::West,
-                    tc.palette.bright_text,
-                    false,
-                    true,
-                );
+                paint_tracker_title(ui.painter(), runtime, &tc, dlg_rect, &title, s.steam_icon);
                 let close_r = Rect::from_min_size(
                     Pos2::new(
                         dlg_rect.right() - (25.0 * s_chrome).round(),

@@ -1,0 +1,23 @@
+# Knife slash and stab from the front, then with armour from behind.
+team t
+sync 1500
+othersync 1750
+cvar mp_friendlyfire 1 0
+goto -700 -760 1
+park -750 -760 1
+expect damage
+
+look 0 180
+other look 0 0
+other weapon knife
+wait 200
+other tap attack 3       # slash
+wait 120
+other tap attack2 3      # stab
+wait 150
+cmd vesthelm
+wait 40
+look 0 0                 # turns its back
+wait 60
+other tap attack2 3
+wait 150

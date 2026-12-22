@@ -148,6 +148,9 @@ pub(crate) fn player_killed(
     // DeathNotice -> SendDeathMessage: `(pKiller && pKiller->IsPlayer()) ? entindex : 0`.
     let killer_index = raw_killer.map_or(0, |k| k as u16 + 1);
     messages::death_msg(eng, killer_index, victim_edict.index, headshot, &weapon);
+    // `DeathNotice` ends with a `CheckWinConditions` (`mp.dll 0x100876e1`), the victim still
+    // counted as alive (`deadflag` changes later in `Killed`, which checks again).
+    crate::rules::check_win_conditions(g, eng);
 
     // `CHalfLifeMultiplay::PlayerKilled` (`mp.dll` `0x10089820..0x1008983e`): after `DeathNotice`,
     // if `pKiller->Classify() == CLASS_VEHICLE (14)` and `m_pDriver != NULL`, attribute frags,
@@ -183,6 +186,8 @@ pub(crate) fn player_killed(
     // PlayerKilled.
     if let Some(victim) = g.players[index].as_mut() {
         victim.deaths += 1;
+        // `m_iTrain = TRAIN_NEW` (`mp.dll 0x100897ca`): the client's train icon goes.
+        victim.train_new = true;
         victim.not_killed = false;
         victim.escaped = false;
     }

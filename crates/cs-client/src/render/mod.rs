@@ -18,7 +18,9 @@ pub mod particles;
 pub mod rtx;
 pub mod scene;
 pub mod screen_fade;
+pub mod sky_bounds;
 pub mod skybox;
+#[cfg(not(target_arch = "wasm32"))]
 mod snapshot;
 pub mod sprite_renderer;
 
@@ -465,6 +467,9 @@ pub struct Renderer {
     msaa_color_view: Option<wgpu::TextureView>,
     pub bsp: BspRenderer,
     pub skybox: SkyboxRenderer,
+    /// Sky pictures of the map and the [`gamma::display_gamma_key`] they were uploaded with.
+    sky_textures: Option<(SkyboxTextures, u64)>,
+    sky_bounds: Option<sky_bounds::SkyBounds>,
     pub decals: DecalRenderer,
     pub mdl_view: MdlRenderer,
     /// Studio entities of the scene API.
@@ -913,6 +918,8 @@ impl Renderer {
             msaa_color_view: None,
             bsp,
             skybox,
+            sky_textures: None,
+            sky_bounds: None,
             decals,
             mdl_view,
             mdl_scene,
@@ -1153,7 +1160,9 @@ impl Renderer {
 
     pub fn load_map(&mut self, map: &BspMap, sky: &SkyboxTextures) {
         self.bsp.upload_map(&self.device, &self.queue, map);
-        self.skybox.upload_skybox(&self.device, &self.queue, sky);
+        self.sky_textures = Some((sky.clone(), gamma::display_gamma_key()));
+        self.upload_sky();
+        self.sky_bounds = sky_bounds::SkyBounds::from_map(map);
         self.decals.clear();
         self.decals.set_map(map);
         self.fx_fade_tracker.clear();
@@ -1169,7 +1178,17 @@ impl Renderer {
         let _ = sky;
     }
 
+    fn upload_sky(&mut self) {
+        if let Some((sky, _)) = &self.sky_textures {
+            let tables = gamma::display_gamma_tables();
+            self.skybox
+                .upload_skybox(&self.device, &self.queue, sky, &tables);
+        }
+    }
+
     pub fn unload_map(&mut self) {
+        self.sky_bounds = None;
+        self.sky_textures = None;
         self.bsp.clear_map();
         self.decals.clear();
         self.decals.clear_map();
@@ -1638,6 +1657,13 @@ impl Renderer {
             texgamma: settings.texgamma,
             lightgamma: settings.lightgamma,
         });
+        let gamma_key = gamma::display_gamma_key();
+        if let Some((_, key)) = &mut self.sky_textures
+            && *key != gamma_key
+        {
+            *key = gamma_key;
+            self.upload_sky();
+        }
         self.render_frame_impl(
             camera,
             settings,
@@ -2225,6 +2251,12 @@ impl Renderer {
         );
         let world_view_proj = world_proj * camera.view_matrix();
         let world_sky_view_proj = world_proj * camera.sky_view_matrix();
+        let sky_sides = self
+            .sky_bounds
+            .as_mut()
+            .map_or([sky_bounds::SideBounds::FULL; 6], |b| {
+                b.visible_sides(camera.position, world_view_proj)
+            });
 
         {
             let (world_color_view, world_resolve, world_depth_view) = {
@@ -2318,9 +2350,7 @@ impl Renderer {
                                 &self.queue,
                                 &mut pass,
                                 world_sky_view_proj,
-                                settings.gamma,
-                                settings.texgamma,
-                                settings.brightness,
+                                &sky_sides,
                                 settings.software_mode,
                                 settings.fog,
                             );
@@ -2914,7 +2944,13 @@ pub fn render_offscreen_pixels(
     );
     bsp.prepare_world_pvs(device, queue, camera.position, params.r_vis);
     let mut skybox = SkyboxRenderer::new(device, format);
-    skybox.upload_skybox(device, queue, sky);
+    let gamma_tables = gamma::GammaTables::build(gamma::GoldSrcGammaConfig {
+        gamma: params.gamma,
+        brightness: params.brightness,
+        texgamma: params.texgamma,
+        lightgamma: params.lightgamma,
+    });
+    skybox.upload_skybox(device, queue, sky, &gamma_tables);
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("offscreen_encoder"),
@@ -2946,9 +2982,7 @@ pub fn render_offscreen_pixels(
             queue,
             &mut pass,
             camera.proj_matrix(w as f32, h as f32, 90.0, "widescreen") * camera.sky_view_matrix(),
-            params.gamma,
-            params.texgamma,
-            params.brightness,
+            &[sky_bounds::SideBounds::FULL; 6],
             params.software_mode,
             params.fog,
         );

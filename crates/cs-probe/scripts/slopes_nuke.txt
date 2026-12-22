@@ -1,0 +1,20 @@
+# Running and jumping over the yard of de_nuke.
+team ct
+map de_nuke
+sync 2500
+goto 2900 -480 2
+park 3072 -480
+
+look 0 180
+wait 150
+hold forward
+wait 400
+repeat 6
+press jump 2
+wait 70
+end
+turn 0 0.5
+wait 150
+turn 0 0
+release forward
+wait 60

@@ -1,0 +1,30 @@
+# A 54-unit crate next to the T spawn of de_aztec: a plain jump fails, a duck-jump gets on it.
+team t
+map de_aztec
+sync 2000
+goto 2090 220 1
+park 2160 400
+
+look 0 180
+wait 150
+press forward 60         # against it
+wait 30
+press back 20
+wait 60
+hold forward             # plain jump
+wait 14
+press jump 3
+wait 60
+release forward
+wait 80
+press back 25
+wait 80
+hold forward             # duck-jump
+wait 14
+press jump 2
+press jump duck 40
+wait 20
+release forward
+wait 80
+press back 80            # and down again
+wait 100

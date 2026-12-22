@@ -7,13 +7,13 @@
 use cs_assets::scheme::{ClassResPanel, LocalizationTable, load_map_briefing};
 use cs_assets::vgui_res::{ControlKind, TextAlignment, VguiCoordMode};
 use cs_vfs::Vfs;
-use egui::{Color32, Key, Pos2, Rect, ScrollArea, Stroke, Vec2};
+use egui::{Color32, Key, Pos2, Rect, ScrollArea, Vec2};
 
 use crate::ui::vgui2::VguiRuntime;
 use crate::ui::vgui2::controls::draw_vgui_image_panel;
 use crate::ui::vgui2::font_atlas::VguiTextDrawOpts;
 use crate::ui::vgui2::runtime::{
-    BUTTON_TEXT_INSET, VguiLayoutNode, modal_backdrop, paint_button_border,
+    BUTTON_TEXT_INSET, VguiLayoutNode, modal_backdrop, paint_button_border, paint_focus_dots,
     panel_button_text_inset, scheme_color_or,
 };
 
@@ -395,6 +395,24 @@ impl BuyClassTeamMenuUi {
                     is_buy_submenu && btn.cost.is_some_and(|c| b.money < c as i32)
                 };
 
+                // The team and class menus open with the focus on the automatic choice.
+                let auto_choice = (is_team_menu || is_class_menu)
+                    .then(|| {
+                        buttons.iter().position(|btn| {
+                            btn.field_name.eq_ignore_ascii_case("autobutton")
+                                || btn
+                                    .field_name
+                                    .to_ascii_lowercase()
+                                    .starts_with("autoselect")
+                        })
+                    })
+                    .flatten();
+                if let Some(index) = auto_choice
+                    && !self.key_focus
+                {
+                    self.focus_index = index;
+                }
+
                 // Keyboard navigation: Tab / Up / Down, Enter, 1..9, 0 (Cancel), and &A / &R (Autobuy / Rebuy).
                 let key_action = ctx.input(|i| {
                     let digit_map = [
@@ -522,9 +540,14 @@ impl BuyClassTeamMenuUi {
                             BUTTON_TEXT_INSET
                         },
                     );
+                    if auto_choice.is_some() && idx == self.focus_index {
+                        paint_focus_dots(ui.painter(), rect);
+                    }
                     if resp.hovered() {
                         self.key_focus = false;
-                        self.focus_index = idx;
+                        if auto_choice.is_none() {
+                            self.focus_index = idx;
+                        }
                         self.hovered_class = Some(btn.field_name.clone());
                     }
                     if btn.enabled
@@ -546,56 +569,41 @@ impl BuyClassTeamMenuUi {
                         ),
                     );
                     if is_team_menu {
-                        ui.painter().rect_filled(
-                            clamped_box,
-                            0.0,
-                            Color32::from_rgba_unmultiplied(0, 0, 0, 235),
-                        );
+                        let col = |name: &str, alpha: u8| {
+                            scheme_color_or(
+                                &runtime.client_scheme,
+                                name,
+                                Color32::from_black_alpha(alpha),
+                            )
+                        };
+                        let (box_bg, slider_bg) = (col("WindowBG", 200), col("ControlDarkBG", 128));
+                        ui.painter().rect_filled(clamped_box, 0.0, box_bg);
                         draw_crisp_border(ui.painter(), clamped_box, border_col);
 
-                        let sb_w = (21.0 * s).round().clamp(18.0, 36.0);
+                        // The bar lies on the frame at the top and the bottom.
+                        let sb_w = (21.0 * s).trunc();
                         let sb_rect = Rect::from_min_max(
-                            Pos2::new(clamped_box.right() - sb_w, clamped_box.top() + 1.0),
-                            Pos2::new(clamped_box.right() - 1.0, clamped_box.bottom() - 1.0),
+                            Pos2::new(clamped_box.right() - 2.0 - sb_w, clamped_box.top()),
+                            Pos2::new(clamped_box.right() - 2.0, clamped_box.bottom()),
                         );
+                        let arrow = Vec2::new(sb_w, sb_w + 1.0);
                         ui.painter().rect_filled(
-                            sb_rect,
+                            sb_rect.shrink2(Vec2::new(0.0, arrow.y)),
                             0.0,
-                            Color32::from_rgba_unmultiplied(0, 0, 0, 220),
+                            slider_bg,
                         );
-                        ui.painter().rect_filled(
-                            Rect::from_min_max(
-                                sb_rect.min,
-                                Pos2::new(sb_rect.left() + 1.0, sb_rect.bottom()),
-                            ),
-                            0.0,
-                            border_col,
-                        );
-                        let top_arrow = Rect::from_min_size(sb_rect.min, Vec2::splat(sb_w));
-                        let bot_arrow = Rect::from_min_size(
-                            Pos2::new(sb_rect.left(), sb_rect.bottom() - sb_w),
-                            Vec2::splat(sb_w),
-                        );
-                        draw_scrollbar_arrow(
-                            ui,
-                            runtime,
-                            b.vfs,
-                            screen_h,
-                            top_arrow,
-                            border_col,
-                            true,
-                            &mut self.map_scroll_y,
-                        );
-                        draw_scrollbar_arrow(
-                            ui,
-                            runtime,
-                            b.vfs,
-                            screen_h,
-                            bot_arrow,
-                            border_col,
-                            false,
-                            &mut self.map_scroll_y,
-                        );
+                        let top_arrow = Rect::from_min_size(sb_rect.min, arrow);
+                        let bot_arrow = Rect::from_min_size(sb_rect.max - arrow, arrow);
+                        for (rect, up) in [(top_arrow, true), (bot_arrow, false)] {
+                            draw_scrollbar_arrow(
+                                ui,
+                                rect,
+                                border_col,
+                                up,
+                                s,
+                                &mut self.map_scroll_y,
+                            );
+                        }
 
                         if let Some(v) = b.vfs
                             && let Some(brief) = load_map_briefing(v, b.map_name)
@@ -606,7 +614,7 @@ impl BuyClassTeamMenuUi {
                                 Color32::from_rgb(255, 176, 0),
                             );
                             let text_rect = Rect::from_min_max(
-                                Pos2::new(clamped_box.left() + 6.0, clamped_box.top() + 4.0),
+                                Pos2::new(clamped_box.left() + 6.0, clamped_box.top() + 2.0),
                                 Pos2::new(sb_rect.left() - 6.0, clamped_box.bottom() - 4.0),
                             );
                             let line_h = 14.0;
@@ -674,47 +682,42 @@ impl BuyClassTeamMenuUi {
                             self.map_scroll_y = scroll_out.inner.state.clamped_offset().y;
                         }
                     } else if let Some(hover) = self.hovered_class.clone().or_else(|| {
+                        let first = if auto_choice.is_some() {
+                            0
+                        } else {
+                            self.focus_index
+                        };
                         buttons
-                            .get(self.focus_index)
+                            .get(first)
                             .or_else(|| buttons.first())
                             .map(|btn| btn.field_name.clone())
                     }) && let Some(panel) = self.preview_panel(b.vfs, b.loc, &hover)
                     {
                         let origin = clamped_box.min;
-
-                        let bg_r = Rect::from_min_size(
-                            Pos2::new(
-                                (origin.x + panel.image_box[0] * s).round(),
-                                (origin.y + panel.image_box[1] * s).round(),
-                            ),
-                            Vec2::new(
-                                (panel.image_box[2] * s).round(),
-                                (panel.image_box[3] * s).round(),
-                            ),
-                        );
-                        if is_class_menu || panel.image_path.is_some() {
+                        let place = |[x, y, w, h]: [f32; 4]| {
+                            Rect::from_min_size(
+                                origin + Vec2::new((x * s).trunc(), (y * s).trunc()),
+                                Vec2::new((w * s).trunc(), (h * s).trunc()),
+                            )
+                        };
+                        let bg_r = place(panel.image_box);
+                        let framed = is_class_menu || panel.image_path.is_some();
+                        if framed {
                             let img_bg =
                                 scheme_color_or(&runtime.client_scheme, "WindowBG", dark_bg);
                             ui.painter().rect_filled(bg_r, 0.0, img_bg);
-                            draw_crisp_border(ui.painter(), bg_r, border_col);
                         }
                         if let Some(ref img_path) = panel.image_path
                             && let Some(tex) = runtime.ensure_texture(ctx, b.vfs, img_path)
                         {
-                            let img_r = Rect::from_min_size(
-                                Pos2::new(
-                                    origin.x + panel.image_rect[0] * s,
-                                    origin.y + panel.image_rect[1] * s,
-                                ),
-                                Vec2::new(panel.image_rect[2] * s, panel.image_rect[3] * s),
-                            );
+                            let img_r = place(panel.image_rect);
                             draw_vgui_image_panel(ui.painter(), img_r, Some(&tex), Color32::WHITE);
                         }
+                        if framed {
+                            draw_crisp_border(ui.painter(), bg_r, border_col);
+                        }
                         for lbl in &panel.labels {
-                            let lr = Rect::from_min_size(
-                                Pos2::new(origin.x + lbl.x * s, origin.y + lbl.y * s),
-                                Vec2::new((lbl.w * s).max(60.0), (lbl.h * s).max(16.0)),
-                            );
+                            let lr = place([lbl.x, lbl.y, lbl.w, lbl.h]);
                             let col = if lbl.bright {
                                 title_col
                             } else {
@@ -724,13 +727,12 @@ impl BuyClassTeamMenuUi {
                                     Color32::from_rgba_unmultiplied(255, 176, 0, 200),
                                 )
                             };
-                            let fname = if lbl.small_font {
-                                "DefaultSmall"
-                            } else {
+                            let fname = if lbl.font.is_empty() {
                                 "Default"
+                            } else {
+                                lbl.font.as_str()
                             };
-                            let max_w = lr.width().min(clamped_box.right() - lr.left()).max(60.0);
-                            let min_lh = if lbl.small_font { 12.0 } else { 14.0 };
+                            let max_w = lr.width();
                             let line_h = runtime
                                 .font_atlas
                                 .measure_text(
@@ -742,8 +744,7 @@ impl BuyClassTeamMenuUi {
                                     screen_h,
                                     "Ay",
                                 )
-                                .y
-                                .max(min_lh);
+                                .y;
                             let lines = wrap_preview_lines(
                                 &mut runtime.font_atlas,
                                 ctx,
@@ -754,8 +755,14 @@ impl BuyClassTeamMenuUi {
                                 &lbl.text,
                                 max_w,
                             );
+                            let spare = lr.height() - lines.len() as f32 * line_h;
+                            let top = if lbl.top {
+                                lr.top()
+                            } else {
+                                lr.top() + (spare * 0.5).trunc()
+                            };
                             for (line_idx, line) in lines.iter().enumerate() {
-                                let y = lr.top() + line_idx as f32 * line_h;
+                                let y = top + line_idx as f32 * line_h;
                                 if y + line_h > clamped_box.bottom() {
                                     break;
                                 }
@@ -940,17 +947,19 @@ fn draw_crisp_border(painter: &egui::Painter, rect: Rect, color: Color32) {
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+/// One end button of the scroll bar. `scale` is the screen height in 480 units.
 fn draw_scrollbar_arrow(
     ui: &mut egui::Ui,
-    runtime: &mut VguiRuntime,
-    vfs: Option<&Vfs>,
-    screen_h: u32,
     rect: Rect,
     border_col: Color32,
     up: bool,
+    scale: f32,
     scroll_y: &mut f32,
 ) {
+    /// The arrow of Marlett at 14 pixels with an empty edge. Retail stretches these pixels to the
+    /// screen, so the edges are soft.
+    const ROWS: [usize; 4] = [1, 3, 5, 7];
+    const SIZE: [usize; 2] = [9, 6];
     let resp = ui.interact(
         rect,
         ui.make_persistent_id(if up { "cs16_sb_up" } else { "cs16_sb_dn" }),
@@ -960,43 +969,29 @@ fn draw_scrollbar_arrow(
         *scroll_y = (*scroll_y + if up { -28.0 } else { 28.0 }).max(0.0);
     }
     draw_crisp_border(ui.painter(), rect, border_col);
-    let col = Color32::from_rgb(176, 174, 174);
-    let glyph = if up {
-        cs_assets::vgui_font::MarlettGlyph::ARROW_UP
-    } else {
-        cs_assets::vgui_font::MarlettGlyph::ARROW_DOWN
-    };
-    if !crate::ui::vgui2::controls::paint_marlett_symbol_in_rect(
-        ui.painter(),
-        ui.ctx(),
-        runtime,
-        vfs,
-        screen_h,
-        1.0,
-        rect,
-        glyph,
-        col,
-    ) {
-        let half_w = (rect.width() * 0.19).round().max(3.0);
-        let half_h = (rect.height() * 0.10).round().max(2.0);
-        let cx = rect.center().x.round();
-        let cy = rect.center().y.round();
-        let pts = if up {
-            vec![
-                Pos2::new(cx, cy - half_h),
-                Pos2::new(cx - half_w, cy + half_h),
-                Pos2::new(cx + half_w, cy + half_h),
-            ]
-        } else {
-            vec![
-                Pos2::new(cx - half_w, cy - half_h),
-                Pos2::new(cx + half_w, cy - half_h),
-                Pos2::new(cx, cy + half_h),
-            ]
-        };
-        ui.painter()
-            .add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
-    }
+    let id = egui::Id::unique(("cs16_sb_arrow", up));
+    let tex = ui.data(|d| d.get_temp::<egui::TextureHandle>(id));
+    let tex = tex.unwrap_or_else(|| {
+        let mut pixels = vec![Color32::TRANSPARENT; SIZE[0] * SIZE[1]];
+        for (i, width) in ROWS.into_iter().enumerate() {
+            let y = if up { 1 + i } else { SIZE[1] - 2 - i };
+            let x = (SIZE[0] - width) / 2;
+            pixels[y * SIZE[0] + x..][..width].fill(Color32::WHITE);
+        }
+        let image = egui::ColorImage::new(SIZE, pixels);
+        let tex = ui
+            .ctx()
+            .load_texture("cs16_sb_arrow", image, egui::TextureOptions::LINEAR);
+        ui.data_mut(|d| d.insert_temp(id, tex.clone()));
+        tex
+    });
+    let size = Vec2::new(SIZE[0] as f32, SIZE[1] as f32) * scale;
+    ui.painter().image(
+        tex.id(),
+        Rect::from_center_size(rect.center() + Vec2::new(4.0, 0.0), size),
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        Color32::from_rgb(176, 174, 174),
+    );
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1074,9 +1069,11 @@ fn wrap_preview_lines(
             out.push(String::new());
             continue;
         }
-        let mut current = String::new();
-        for word in para.split_whitespace() {
-            if current.is_empty() {
+        // Blanks at the start of a line stay.
+        let body = para.trim_start();
+        let mut current = para[..para.len() - body.len()].to_string();
+        for word in body.split_whitespace() {
+            if current.trim().is_empty() {
                 current.push_str(word);
                 continue;
             }

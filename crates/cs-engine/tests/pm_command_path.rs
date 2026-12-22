@@ -346,14 +346,14 @@ fn an_ordinary_sound_still_reaches_the_emitter() {
         assert!(eng.emit_sound(me, 4, STEP, 0.5, 1.0, 100));
     });
     h.step(&mut [&mut a, &mut b], 30);
-    // `emit_sound` rounds the volume: 127.5 is 128.
+    // `PF_sound_I` cuts the volume (swds.dll 0x101e41e4): 127.5 is 127.
     assert_eq!(
         sounds(&a).iter().map(|s| s.volume).collect::<Vec<_>>(),
-        vec![128]
+        vec![127]
     );
     assert_eq!(
         sounds(&b).iter().map(|s| s.volume).collect::<Vec<_>>(),
-        vec![128]
+        vec![127]
     );
 }
 

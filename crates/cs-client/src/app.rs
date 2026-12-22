@@ -385,12 +385,23 @@ impl Cs16App {
         let mut cvars = CVarRegistry::new_with_defaults();
         crate::steam_language::use_as_default(&mut cvars);
         let config_path = PathBuf::from("config.cfg");
+        // `+cl_language NAME` has to be known before the files of the language are mounted.
+        let launch_language = launch.startup_exec.iter().rev().find_map(|line| {
+            let mut words = line.split_whitespace();
+            let name = words.next()?;
+            name.eq_ignore_ascii_case("cl_language")
+                .then(|| words.next())?
+                .map(|value| value.trim_matches('"').to_ascii_lowercase())
+        });
 
         let mut local_config_is_v1_modern = false;
         if let Ok(cfg_text) = std::fs::read_to_string(&config_path) {
             local_config_is_v1_modern = cfg_text.contains("r_fsr");
             let _ = cvars.execute_script(&cfg_text);
             cvars.clear_dirty();
+        }
+        if let Some(language) = &launch_language {
+            cvars.set("cl_language", language);
         }
 
         let vfs_cfg = VfsConfig {
@@ -511,6 +522,9 @@ impl Cs16App {
         exec_startup_config_chain(&mut cvars, vfs.as_ref(), &config_path);
         migrate_legacy_r_refdll(&mut cvars, local_config_is_v1_modern);
         // Retail command-line flags override what `config.cfg` restored.
+        if let Some(language) = &launch_language {
+            cvars.set("cl_language", language);
+        }
         if let Some(fullscreen) = launch.fullscreen {
             cvars.set("fullscreen", if fullscreen { "1" } else { "0" });
         }
@@ -1823,14 +1837,16 @@ impl Cs16App {
                                 })
                             })
                             .unwrap_or(false);
+                        // These pages close, and the same key press opens the game menu.
+                        let had_page = self.motd_ui.open || self.buy_team_class_ui.is_open();
                         if self.console_ui.open {
                             self.console_ui.open = false;
-                        } else if self.motd_ui.open {
+                        } else if had_page && !self.menu_ui.visible {
                             self.motd_ui.open = false;
                             self.feeds.motd_open = false;
-                        } else if self.buy_team_class_ui.is_open() {
                             self.buy_team_class_ui.close();
                             self.session.with_hud_mut(|h| h.vgui_menu = None);
+                            self.menu_ui.visible = self.session.is_active();
                         } else if has_text_menu {
                             self.session.with_hud_mut(|h| h.menu = None);
                         } else if let Some(snd) = self.weapon_buckets.cancel() {
@@ -4208,7 +4224,8 @@ impl Cs16App {
             .unwrap_or((0, 0, false, false, 0));
         let hud_vis = compute_hud_visibility(alive, hud_health, hud_hidden, hud_timer_vis);
         let mut inset_request: Option<cs_client::render::InsetRequest> = None;
-        if has_view {
+        // Retail draws no part of the HUD while the game menu is open.
+        if has_view && !self.menu_ui.visible {
             let v = &self.frame_view;
             let (wid, wflags, on_ground, ducking, ch_spd, clip) =
                 self.session.local_crosshair_state();

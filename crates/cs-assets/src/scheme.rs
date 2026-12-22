@@ -1168,7 +1168,10 @@ pub struct ClassResLabel {
     pub w: f32,
     pub h: f32,
     pub text: String,
-    pub small_font: bool,
+    /// Scheme font; empty for the default one.
+    pub font: String,
+    /// `textAlignment` starts with `north`: the text hangs from the top edge.
+    pub top: bool,
     pub bright: bool,
 }
 
@@ -1199,6 +1202,9 @@ impl ClassResPanel {
             labels: Vec::new(),
         };
 
+        // `fieldName` of each label. A block that is named like an existing control changes this
+        // control instead of making a new one.
+        let mut fields: Vec<String> = Vec::new();
         for (block_name, props) in blocks {
             let ctrl = props.get("controlname").map(String::as_str).unwrap_or("");
             let x = parse_f32_prop(&props, "xpos", 0.0);
@@ -1225,11 +1231,6 @@ impl ClassResPanel {
                 && !raw_text.is_empty()
             {
                 let resolved = loc.resolve(raw_text).to_string();
-                let font = props
-                    .get("font")
-                    .map(|s| s.to_ascii_lowercase())
-                    .unwrap_or_default();
-                let small_font = font.contains("small");
                 let bright = props.get("brighttext").map(String::as_str) == Some("1");
                 let lbl = ClassResLabel {
                     x,
@@ -1237,12 +1238,20 @@ impl ClassResPanel {
                     w,
                     h,
                     text: resolved,
-                    small_font,
+                    font: props.get("font").cloned().unwrap_or_default(),
+                    top: props
+                        .get("textalignment")
+                        .is_some_and(|a| a.to_ascii_lowercase().starts_with("north")),
                     bright,
                 };
-                // Preserve every Label block even when two controls share `(fieldName, xpos)`
-                // (e.g. `classes/urban.res` has both `className` at `y=204` and `infolabel` at
-                // `y=228` with `"fieldName" "infolabel"` and `"xpos" "0"`).
+                if let Some(i) = fields
+                    .iter()
+                    .position(|f| f.eq_ignore_ascii_case(&block_name))
+                {
+                    panel.labels[i] = lbl;
+                    continue;
+                }
+                fields.push(props.get("fieldname").unwrap_or(&block_name).clone());
                 panel.labels.push(lbl);
             }
         }
@@ -1698,7 +1707,7 @@ resource/background/h.tga fit 3584 1344
     }
 
     #[test]
-    fn class_res_panel_preserves_duplicate_field_name() {
+    fn class_res_block_named_after_a_control_applies_to_that_control() {
         let res = r#"
         "classes/urban.res"
         {
@@ -1727,13 +1736,20 @@ resource/background/h.tga fit 3584 1344
         "#;
         let loc = LocalizationTable::default();
         let panel = ClassResPanel::parse(res, &loc);
+        // Retail shows no class name above the description (build 10210, class menu): the second
+        // block finds the first block's control under its own name and moves it.
+        assert_eq!(panel.labels.len(), 1);
+        assert_eq!(panel.labels[0].y, 228.0);
+        assert_eq!(panel.labels[0].text, "ST-6 description");
+        assert_eq!(panel.labels[0].font, "DefaultSmall");
+
+        // A block with any other name makes a control of its own, whatever its fieldName.
+        let other = res.replace("\"infolabel\"\n            {", "\"second\"\n            {");
+        assert_ne!(other, res);
+        let panel = ClassResPanel::parse(&other, &loc);
         assert_eq!(panel.labels.len(), 2);
-        assert_eq!(panel.labels[0].y, 204.0);
         assert_eq!(panel.labels[0].text, "SEAL TEAM 6");
-        assert!(!panel.labels[0].small_font);
-        assert_eq!(panel.labels[1].y, 228.0);
         assert_eq!(panel.labels[1].text, "ST-6 description");
-        assert!(panel.labels[1].small_font);
     }
 
     #[test]

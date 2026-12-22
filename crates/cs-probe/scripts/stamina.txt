@@ -1,0 +1,29 @@
+# Jumps in a row with no speed and at full speed: the slow-down after a landing.
+team ct
+sync 1400
+goto 256 2180
+goto -64 2112 1
+park 384 2420
+
+look 0 0
+wait 150
+repeat 4
+press jump 2
+wait 72
+end
+wait 150
+hold forward
+wait 60
+press jump 2
+wait 100
+release forward
+wait 60
+look 0 180
+hold forward
+wait 40
+repeat 3
+press jump duck 4
+wait 70
+end
+release forward
+wait 100

@@ -1,0 +1,17 @@
+# The tall ladder at the counter-terrorists' side of cs_assault: up, a stop, down, and a jump off.
+team ct
+map cs_assault
+sync 2500
+goto 640 416 2
+park 560 200
+
+look -60 0
+wait 150
+press forward 150        # on and up
+wait 60                  # hanging
+press back 60            # down
+wait 60
+press forward 60
+wait 30
+press jump 3             # off it
+wait 150

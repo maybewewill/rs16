@@ -1,10 +1,14 @@
 //! Renders a fixed view of a map headless and compares it with a lossless capture of retail.
 //!
+//! A developer tool, not part of the game. It needs a local copy of the original game and writes
+//! only the picture named with `--out`; keep that picture outside the repository.
+//!
 //! ```text
 //! retail_shot MAP X Y Z PITCH YAW [--ref shot.bmp] [--out ours.bmp] [--search] [--vm models/v_usp.mdl SEQ FRAME_SEC]
 //!             [--gamma 2.5] [--brightness 1] [--size 1280x800] [--fov 90]
 //!             [--lang NAME] [--hud] [--scene spawn|usp|awp|zoom1|zoom2|duck|knife|he]
-//!             [--dialog scores|scores3|buy|team|class|motd|spec]
+//!             [--dialog menu|scores|scores3|buy|pistols|shotguns|equip|team|class|motd|spec]
+//!             [--feed ct:NAME/t:NAME/WEAPON[/hs],...]
 //! ```
 //! X Y Z is the eye. `--search` tries every spawn point of the map instead and keeps the best
 //! match. The game folder comes from `CS16_GAMEDIR`.
@@ -313,6 +317,30 @@ fn spawn_hud(
             ..egui::RawInput::default()
         };
         ctx.begin_pass(input);
+        if dialog == Some("menu") {
+            use cs_client::ui::main_menu::{MainMenuRenderCtx, MainMenuUi};
+            let mut menu = MainMenuUi::default();
+            menu.load_resources(vfs, &language);
+            // The captures have the fonts of a russian Steam and english texts.
+            let loc = cs_assets::scheme::LocalizationTable::load_language(vfs, "english");
+            let mut cvars = cs_cvar::CVarRegistry::new_with_defaults();
+            let menu_ctx = MainMenuRenderCtx {
+                vfs: Some(vfs),
+                loc: Some(&loc),
+                available_maps: &[],
+                in_game: true,
+                bg_texture: None,
+                steam_icon: None,
+                palette: cs_client::ui::vgui_theme::VguiPalette::from(
+                    cs_assets::scheme::VguiColors::load(vfs),
+                ),
+            };
+            menu.show(&ctx, &mut runtime, &mut cvars, &menu_ctx);
+            let full = ctx.end_pass();
+            out.0.append(full.textures_delta);
+            out.1 = ctx.tessellate(full.shapes, 1.0);
+            continue;
+        }
         draw_cs16_hud_with_runtime(
             &ctx,
             Some(&sprites),
@@ -322,7 +350,7 @@ fn spawn_hud(
             Some(vfs),
         );
         if let Some(name) = dialog {
-            show_dialog(&ctx, &mut runtime, &mut menu, vfs, name);
+            show_dialog(&ctx, &mut runtime, &mut menu, vfs, name, scene.money);
         }
         let full = ctx.end_pass();
         out.0.append(full.textures_delta);
@@ -338,6 +366,7 @@ fn show_dialog(
     menu: &mut cs_client::ui::screens::buy_team_class::BuyClassTeamMenuUi,
     vfs: &Vfs,
     name: &str,
+    money: i32,
 ) {
     use cs_client::ui::scoreboard::{ScoreRow, ScoreboardRenderCtx, show_scoreboard_vgui};
     use cs_client::ui::screens::buy_team_class::{BuyMenuRenderCtx, VguiMenuKind};
@@ -347,6 +376,27 @@ fn show_dialog(
     let loc = cs_assets::scheme::LocalizationTable::load_language(vfs, &language);
     let kind = match name {
         "scores" | "scores3" => None,
+        "loading" => {
+            let mut ui = cs_client::ui::screens::LoadingDialogUi {
+                visible: true,
+                status_text: "Validating game resources...".into(),
+                progress: 0.34,
+                ..Default::default()
+            };
+            let icon = cs_client::ui::vgui_assets::VguiAssetBank::load(ctx, Some(vfs)).steam_icon;
+            let loc = cs_assets::scheme::LocalizationTable::load_language(vfs, "english");
+            let palette = cs_client::ui::vgui_theme::VguiPalette::from(
+                cs_assets::scheme::VguiColors::load(vfs),
+            );
+            let d = cs_client::ui::screens::DialogRenderCtx {
+                vfs: Some(vfs),
+                loc: Some(&loc),
+                palette,
+                steam_icon: icon.as_ref(),
+            };
+            ui.show(ctx, runtime, &d);
+            return;
+        }
         "spec" => {
             use cs_client::ui::screens::{SpectatorMode, SpectatorRenderCtx, SpectatorTarget};
             let spectated = SpectatorRenderCtx {
@@ -383,6 +433,9 @@ fn show_dialog(
         "buy" => Some(VguiMenuKind::Buy),
         "team" => Some(VguiMenuKind::Team),
         "class" => Some(VguiMenuKind::ClassCt),
+        "pistols" => Some(VguiMenuKind::BuyPistols),
+        "shotguns" => Some(VguiMenuKind::BuyShotguns),
+        "equip" => Some(VguiMenuKind::BuyEquipment),
         _ => panic!("unknown dialog {name}"),
     };
     if let Some(kind) = kind {
@@ -391,9 +444,10 @@ fn show_dialog(
             loc: Some(&loc),
             map_name: "de_dust2",
             is_ct: true,
-            allowed_keys: 0x3ff,
-            can_cancel: true,
-            money: 8875,
+            // Both teams, automatic choice and spectators.
+            allowed_keys: 0x33,
+            can_cancel: !matches!(kind, VguiMenuKind::Team | VguiMenuKind::ClassCt),
+            money,
         };
         menu.open_kind(kind, true);
         menu.show(ctx, runtime, &buy);

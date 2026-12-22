@@ -34,7 +34,6 @@ use super::info::WeaponId;
 use super::weapon::{Weapon, WeaponBehavior};
 use crate::buy::SIGNAL_BOMB;
 use crate::chat::{HUD_PRINTCENTER, client_print};
-use crate::player::{ATTN_NORM, PITCH_NORM};
 
 const C4_IDLE1: i32 = 0;
 const C4_DRAW: i32 = 1;
@@ -197,20 +196,19 @@ impl WeaponBehavior for C4 {
                     },
                 );
                 crate::menus::print_center_all(w.eng, "#Bomb_Planted");
-                crate::rules::on_bomb_planted(w.g, w.eng);
+                crate::rules::on_bomb_planted(w.g);
                 w.eng
                     .emit_stat_event(cs_engine::GameStatEvent::BombPlant { slot: w.slot });
                 let _ = crate::mod_hooks::fire_hook(w.g, w.eng, |sink, g, eng| {
                     sink.on_bomb_planted(g, eng, cs_mod_api::HookPhase::Post, &mut planted_ctx)
                 });
 
-                w.eng.emit_sound(
-                    id,
+                // On the weapon, not on the player (mp.dll `0x10003889`).
+                crate::items::carried_item_sound(
+                    w.eng,
+                    w.slot,
                     CHAN_WEAPON,
                     "weapons/c4_plant.wav",
-                    1.0,
-                    ATTN_NORM,
-                    PITCH_NORM,
                 );
                 if let Some(v) = w.eng.ent_mut(id) {
                     v.body = 0;

@@ -1,0 +1,35 @@
+# Running into a standing teammate, jumping against and onto a ducked one.
+team t
+sync 1500
+othersync 1750
+goto -560 -760 1
+park -700 -760 1
+
+look 0 180
+wait 150
+press forward 80         # head on
+wait 40
+press back 40
+wait 60
+hold forward
+hold right
+wait 20
+release right
+wait 60                  # shoved past at an angle
+release forward
+wait 40
+press back 60
+hold left
+wait 20
+release left
+wait 60
+other hold duck
+wait 60
+hold forward             # onto the head
+wait 15
+press jump 3
+wait 80
+release forward
+wait 100
+other release duck       # which then stands up
+wait 100

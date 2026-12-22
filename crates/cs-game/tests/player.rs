@@ -734,7 +734,9 @@ fn a_death_sends_its_messages_in_the_order_of_killed() {
     // `CBasePlayer::Killed` (player.cpp, read 2026-11-22): `PlayerKilled` (the notice and the
     // killer's line), `NVGToggle`, the camera (`ADStop`, a message `CsUserMsg` has no variant
     // for), `SetScoreboardAttributes`, `Health 0`, `CurWeapon 0 255 255`, `SetFOV 0`,
-    // `CheckWinConditions` (here the first round is commencing: a `TextMsg`), `BuyZoneIcon_Clear`.
+    // `CheckWinConditions`, `BuyZoneIcon_Clear`. The `TextMsg` (here the first round is
+    // commencing) comes from the check at the end of `DeathNotice` (mp.dll 0x100876e1), before
+    // the killer's line: the retail server sends DeathMsg, TextMsg, ScoreInfo.
     // What goes to everyone (`MSG_ALL`: the notice, the scoreboard line and the `TextMsg`) is
     // kept in `sv.reliable_datagram` and reaches the client at the end of the frame, after what
     // went to it alone (ReHLDS `SV_UpdateToReliableMessages`, read 2026-11-22): the golden
@@ -749,8 +751,8 @@ fn a_death_sends_its_messages_in_the_order_of_killed() {
         "SetFOV",
         "StatusIcon",
         "DeathMsg",
-        "ScoreInfo",
         "TextMsg",
+        "ScoreInfo",
     ];
     assert_eq!(names_of(&msgs)[..killed_order.len()], killed_order);
     assert_eq!(msgs[3], CsUserMsg::Health(0));
@@ -767,7 +769,7 @@ fn a_death_sends_its_messages_in_the_order_of_killed() {
         matches!(&msgs[6], CsUserMsg::StatusIcon { status: 0, sprite_name, .. } if sprite_name == "buyzone")
     );
     assert!(
-        matches!(&msgs[9], CsUserMsg::TextMsg { message, .. } if message == "#Game_Commencing")
+        matches!(&msgs[8], CsUserMsg::TextMsg { message, .. } if message == "#Game_Commencing")
     );
 
     // With `mp_fadetoblack 1` the fade replaces `ADStop` at the same place.

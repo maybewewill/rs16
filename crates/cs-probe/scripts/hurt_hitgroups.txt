@@ -1,0 +1,39 @@
+# A teammate shoots the player in the legs, stomach and chest without armour, then in the chest
+# and the helmet with it: damage per hit group, slow-down, punch.
+team t
+sync 1500
+othersync 1750
+cvar mp_friendlyfire 1 0
+goto -600 -760 1
+park -900 -760 1
+expect damage
+
+look 0 180
+other look 7 0
+wait 20
+press forward 10         # turns the legs the way the player looks
+wait 120
+other cmd ak47
+wait 200
+other tap attack 3       # legs
+wait 100
+other look 3 0
+wait 5
+other tap attack 3       # stomach
+wait 100
+other look 0.5 0
+wait 5
+other tap attack 3       # chest
+wait 100
+cmd vesthelm
+wait 60
+other tap attack 3       # chest, armour
+wait 100
+other look 7 0
+wait 5
+other tap attack 3       # legs, armour
+wait 100
+other look -1.5 0
+wait 5
+other tap attack 3       # helmet
+wait 150

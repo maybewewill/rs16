@@ -625,8 +625,12 @@ impl<'a, 'e> WeaponCtx<'a, 'e> {
     /// of a shotgun's reload: 0 starts (the start animation), 1 waits for the idle timer and
     /// plays a random reload sound (`RANDOM_LONG(0, 1)` picks one of two, the pitch is
     /// `85 + RANDOM_LONG(0, 31)`), 2 puts a shell in the clip. Returns false when it did
-    /// nothing. QUIRK: the last stage has no timer check (`BUILD_LATEST_FIXES` adds it); the
-    /// legacy `ammo_buckshot` counter goes down with the reserve.
+    /// nothing. Retail has it inlined in `CM3::Reload` (mp.dll `0x1000a750`) and
+    /// `CXM1014::Reload` (`0x100109f0`): both stages after the start wait for the idle timer
+    /// (`0x1000a817`, `0x10010abd`), and the start holds the player's next action
+    /// (`m_flNextAttack`) back only on the XM1014 (`0x10010a83`); the M3 sets its own
+    /// `m_flNextReload` there (`0x1000a7f3`). QUIRK: the legacy `ammo_buckshot` counter goes
+    /// down with the reserve.
     pub fn default_shotgun_reload(
         &mut self,
         anim: i32,
@@ -643,6 +647,7 @@ impl<'a, 'e> WeaponCtx<'a, 'e> {
         if self.weapon.next_primary_attack > 0.0 {
             return false;
         }
+        self.reset_empty_sound();
         if self.weapon.in_special_reload == 0 {
             self.set_animation(PlayerAnim::Reload);
             self.send_weapon_anim(start_anim, self.use_decrement);
@@ -650,12 +655,15 @@ impl<'a, 'e> WeaponCtx<'a, 'e> {
             let t = start_delay;
             self.weapon.next_secondary_attack = t;
             self.weapon.time_weapon_idle = t;
-            self.player_mut().next_attack = t;
-            self.weapon.next_primary_attack = self.get_next_attack_delay(start_delay);
-        } else if self.weapon.in_special_reload == 1 {
-            if self.weapon.time_weapon_idle > 0.0 {
-                return false;
+            if self.weapon.id == WeaponId::M3 {
+                self.weapon.next_reload = t;
+            } else {
+                self.player_mut().next_attack = t;
             }
+            self.weapon.next_primary_attack = self.get_next_attack_delay(start_delay);
+        } else if self.weapon.time_weapon_idle > 0.0 {
+            return false;
+        } else if self.weapon.in_special_reload == 1 {
             // Was waiting for the gun to move to the side.
             self.weapon.in_special_reload = 2;
             let sample = match (sound1, sound2) {
@@ -723,8 +731,8 @@ impl<'a, 'e> WeaponCtx<'a, 'e> {
 
     /// `CBasePlayerWeapon::AddPrimaryAmmo` (`weapons.cpp` 1416): gives `count` rounds of
     /// ammo `name`, the clip first when the weapon has one and it is empty. True when the
-    /// player got ammo of the type (an ammo index above 0). Assumption: the "got ammo" sound
-    /// plays from the player (the weapon has no entity of its own while carried).
+    /// player got ammo of the type (an ammo index above 0). The "got ammo" sound
+    /// plays from the weapon (`ENT(pev)`, mp.dll `0x100bf0e8`), not from the player.
     pub fn add_primary_ammo(
         &mut self,
         count: i32,
@@ -761,15 +769,7 @@ impl<'a, 'e> WeaponCtx<'a, 'e> {
             {
                 // Play the "got ammo" sound only if we gave some ammo to a player that already
                 // had this gun.
-                let ent = self.edict();
-                self.eng.emit_sound(
-                    ent,
-                    CHAN_ITEM,
-                    "items/9mmclip1.wav",
-                    1.0,
-                    ATTN_NORM,
-                    PITCH_NORM,
-                );
+                crate::items::carried_item_sound(self.eng, self.slot, CHAN_ITEM, "items/9mmclip1.wav");
             }
         }
         id_ammo > 0
@@ -780,15 +780,7 @@ impl<'a, 'e> WeaponCtx<'a, 'e> {
         let id_ammo = give_ammo(self.g, self.eng, self.slot, count, Some(name), max);
         if id_ammo > 0 {
             self.weapon.secondary_ammo_type = id_ammo;
-            let ent = self.edict();
-            self.eng.emit_sound(
-                ent,
-                CHAN_ITEM,
-                "items/9mmclip1.wav",
-                1.0,
-                ATTN_NORM,
-                PITCH_NORM,
-            );
+            crate::items::carried_item_sound(self.eng, self.slot, CHAN_ITEM, "items/9mmclip1.wav");
         }
         id_ammo > 0
     }

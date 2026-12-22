@@ -1,0 +1,57 @@
+# Fire standing, ducked, moving, in the air and at a pitch; reload.
+team t
+sync 1400
+goto -640 -720 1
+park -928 -720
+expect weapon 19
+
+look 0 0
+wait 150
+cmd mp5
+wait 20
+cmd primammo
+wait 8
+cmd primammo
+wait 8
+cmd primammo
+wait 8
+wait 120
+press attack 3
+wait 45
+press attack 36
+wait 15
+hold duck                # ducked
+wait 60
+press attack 24
+wait 15
+release duck
+wait 40
+hold right               # moving
+wait 35
+press attack 24
+wait 15
+release right
+hold left
+wait 35
+release left
+wait 30
+press jump 3             # in the air
+wait 5
+press attack 24
+wait 15
+wait 40
+look -25 90              # up and down
+wait 10
+press attack 24
+wait 15
+look 35 -170
+wait 10
+press attack 24
+wait 15
+wait 30
+press reload 2
+wait 200
+wait 100
+press attack 12
+wait 15
+wait 40

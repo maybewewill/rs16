@@ -2704,6 +2704,21 @@ fn pain(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, hit_group: i32, ha
     eng.emit_sound(id, CHAN_VOICE, sample, 1.0, ATTN_NORM, PITCH_NORM);
 }
 
+/// `CBasePlayer::IsHittingShield`, inlined in `TraceAttack` (`mp.dll 0x100a3590..0x100a35d4`):
+/// the trace hit the shield's own hit box of a player who owns one and does not hold the C4.
+/// Being behind a raised shield is no cover by itself: for that case retail only calls
+/// `UTIL_MakeVectors` and answers false.
+pub(crate) fn is_hitting_shield(g: &GameState, slot: usize, tr: &EntTrace) -> bool {
+    g.players
+        .get(slot)
+        .and_then(Option::as_ref)
+        .is_some_and(|p| {
+            p.owns_shield
+                && p.active_item != Some(WeaponId::C4)
+                && tr.trace.hitgroup == HITGROUP_SHIELD
+        })
+}
+
 /// `CBasePlayer::TraceAttack` (ReGameDLL `player.cpp:670-822`, read 2026-11-22) for the player
 /// of `slot`: the hit group of the trace says how much of the damage counts (head x4, stomach
 /// x1.25, legs x0.75, the rest x1) and what the player's view does; the damage is then added to
@@ -2712,43 +2727,7 @@ fn pain(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, hit_group: i32, ha
 ///
 /// QUIRKS kept: the head multiplier applies before the blood test, so the punch uses the
 /// multiplied damage; `m_LastHitGroup` is stored before the shield test; `BloodSplat` has no
-/// body in the fetched sources (assumption: it does nothing). The shield branch is ported but
-/// `IsHittingShield` is false until the shield task (`HasShield`).
-#[allow(clippy::too_many_arguments)]
-/// `CBasePlayer::IsHittingShield` (`player.cpp`): true when `slot` owns a shield and the
-/// trace either hit `HITGROUP_SHIELD` directly or came from the front while `shield_drawn`.
-pub(crate) fn is_hitting_shield(
-    g: &GameState,
-    eng: &EngineApi<'_>,
-    slot: usize,
-    dir: Vec3,
-    tr: &EntTrace,
-) -> bool {
-    let Some(p) = g.players.get(slot).and_then(Option::as_ref) else {
-        return false;
-    };
-    if !p.owns_shield || !p.alive {
-        return false;
-    }
-    if tr.trace.hitgroup == HITGROUP_SHIELD {
-        return true;
-    }
-    if !p.shield_drawn {
-        return false;
-    }
-    let angles = eng
-        .ent(eng.client_edict(slot as u8))
-        .map_or(Vec3::ZERO, |v| v.angles);
-    let (fwd, ..) = cs_pm::pm::math::angle_vectors(crate::inventory::model_angles_to_view(angles));
-    let f_len = (fwd.x * fwd.x + fwd.y * fwd.y).sqrt();
-    let d_len = (dir.x * dir.x + dir.y * dir.y).sqrt();
-    if f_len <= 1e-4 || d_len <= 1e-4 {
-        return false;
-    }
-    let dot = (fwd.x * dir.x + fwd.y * dir.y) / (f_len * d_len);
-    dot < -0.87
-}
-
+/// body in the fetched sources (assumption: it does nothing).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn trace_attack(
     g: &mut GameState,
@@ -2785,7 +2764,7 @@ pub(crate) fn trace_attack(
     let attacker_team = attacker_slot
         .and_then(|a| g.players[a].as_ref())
         .map(|p| p.team);
-    let hit_shield = is_hitting_shield(g, eng, slot, dir, tr);
+    let hit_shield = is_hitting_shield(g, slot, tr);
     let Some(p) = g.players[slot].as_mut() else {
         return;
     };
@@ -3780,9 +3759,7 @@ fn throw_corpse(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, attacker: 
         .filter(|&a| player_slot(g, eng, a).is_some())
         .and_then(|a| eng.ent(a))
         .map(|a| a.angles);
-    let forward = |angles: Vec3| {
-        cs_pm::pm::math::angle_vectors(crate::inventory::model_angles_to_view(angles)).0
-    };
+    let forward = |angles: Vec3| cs_pm::pm::math::angle_vectors(angles).0;
     match direction {
         THROW_FORWARD => {
             let f = forward(angles);

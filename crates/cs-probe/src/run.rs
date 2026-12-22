@@ -11,7 +11,7 @@ use cs_proto48::crypto::md5_hex;
 use cs_proto48::delta::GoldSrcUserCmd;
 use cs_transport::{PeerAddr, UdpTransport};
 
-use crate::script::{CMD_MSEC, Script, Waypoint};
+use crate::script::{CMD_MSEC, Script, Step, Team, Waypoint};
 use crate::trace::{Meta, Trace};
 use crate::{CaptureWriter, ProbeClient, ProbeConfig, ProbeState, read_capture};
 
@@ -24,6 +24,12 @@ const DT: f64 = 0.010_001;
 const JOIN_GAP: u32 = 30;
 /// Ticks a player may take to join and walk to its place.
 const SETUP_LIMIT: u32 = 2000;
+/// Commands before the sync in which the step sound timer (41 commands long) is caught and set.
+const STEP_TIMER: u32 = 90;
+/// Step sound timer at the sync.
+const STEP_TIMER_START: i32 = 300;
+/// Commands to stay in the spawn when both teams get their first player.
+const COMMENCE: u32 = 800;
 /// Ticks at rest before a player counts as settled.
 const SETTLE: u32 = 30;
 /// Idle ticks after the last scripted command.
@@ -117,6 +123,8 @@ struct Bot {
     angles: [f32; 3],
     /// Virtual time of the last pump.
     now: f64,
+    /// Commands of 0 ms since the last one with a time, see [`Bot::hold_step_timer`].
+    frozen: Option<u32>,
 }
 
 /// Leaves the server however the run ended: a client that just stops sending stays in the game
@@ -142,7 +150,8 @@ impl Bot {
         server: SocketAddr,
         name: &'static str,
         capture: &Path,
-        script: &Script,
+        team: Team,
+        angles: [f32; 3],
         path: &[Waypoint],
     ) -> Result<Self, String> {
         let transport = UdpTransport::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
@@ -158,21 +167,18 @@ impl Bot {
             CaptureWriter::create(capture).map_err(|e| format!("{}: {e}", capture.display()))?;
         probe.set_capture(writer);
         probe.connect();
-        let angles = script
-            .steps
-            .first()
-            .map_or([0.0; 3], |s| s.cmd.viewangles.into());
         Ok(Self {
             probe,
             name,
             phase: Phase::Connecting,
-            join: script.team.join_commands().map(String::from).into(),
+            join: team.join_commands().map(String::from).into(),
             path: path.iter().copied().collect(),
             ticks: 0,
             still: 0,
             best: (f32::INFINITY, 0),
             angles,
             now: 0.0,
+            frozen: None,
         })
     }
 
@@ -189,6 +195,16 @@ impl Bot {
             lightlevel: 128,
             viewangles: self.angles.into(),
             ..Default::default()
+        }
+    }
+
+    /// Joins the team but does not walk yet.
+    fn wait_in_spawn(&mut self) -> GoldSrcUserCmd {
+        if self.phase == Phase::Walking {
+            self.ticks += 1;
+            self.idle()
+        } else {
+            self.setup()
         }
     }
 
@@ -214,6 +230,31 @@ impl Bot {
             Phase::Ready => {}
         }
         cmd
+    }
+
+    /// The step sound timer starts again every 400 ms while a player stands, so its phase says
+    /// how long the walk took. This lets it start afresh, stops the clock with commands of 0 ms
+    /// and takes it to [`STEP_TIMER_START`], so every run begins with the same value.
+    fn hold_step_timer(&mut self, cmd: &mut GoldSrcUserCmd) {
+        let Some(timer) = self.probe.client_data().map(|c| c.fl_time_step_sound) else {
+            return;
+        };
+        match &mut self.frozen {
+            None if timer < 380 => {}
+            None => {
+                self.frozen = Some(0);
+                cmd.msec = 0;
+            }
+            // Long enough for the server's answer to the last command with a time.
+            Some(idle) if *idle >= 5 && timer > STEP_TIMER_START => {
+                *idle = 0;
+                cmd.msec = (timer - STEP_TIMER_START).min(50) as u8;
+            }
+            Some(idle) => {
+                *idle += 1;
+                cmd.msec = 0;
+            }
+        }
     }
 
     fn walk(&mut self, cmd: &mut GoldSrcUserCmd) {
@@ -320,11 +361,13 @@ pub fn record(
         Ok(())
     };
 
+    let first = |angles: fn(&Step) -> [f32; 3]| script.steps.first().map_or([0.0; 3], angles);
     let mut observer = Bot::new(
         server,
         "observer",
         &observer_path(capture),
-        script,
+        script.other_team.unwrap_or(script.team),
+        first(|s| s.other.0.viewangles.into()),
         &script.park,
     )?;
     let in_game = |b: &Bot| *b.probe.state() == ProbeState::InGame;
@@ -337,15 +380,27 @@ pub fn record(
     if !in_game(&observer) {
         return Err("observer: never got in game".to_string());
     }
-    let mut player = Bot::new(server, "feel", capture, script, &script.goto)?;
+    let mut player = Bot::new(
+        server,
+        "feel",
+        capture,
+        script.team,
+        first(|s| s.cmd.viewangles.into()),
+        &script.goto,
+    )?;
 
+    // The first player of the second team makes the game commence: everybody spawns again.
+    let stay = match script.other_team {
+        Some(team) if team != script.team => COMMENCE,
+        _ => 0,
+    };
     let mut waited = 0;
     let mut next = 0usize;
     let commands = script.steps.len();
     loop {
         if next == 0 {
             waited += 1;
-            if waited > SETUP_LIMIT * 2 {
+            if waited > SETUP_LIMIT * 2 + script.sync {
                 return Err(format!(
                     "setup did not finish: {}; {}",
                     player.describe(),
@@ -353,13 +408,45 @@ pub fn record(
                 ));
             }
         }
+        let ready = in_game(&player)
+            && in_game(&observer)
+            && player.phase == Phase::Ready
+            && observer.phase == Phase::Ready;
+        let seq = player.probe.outgoing_sequence().unwrap_or(0);
+        // The observer's packets reach `othersync` when the player's reach `sync`: whoever is
+        // ahead of that sends nothing for a tick.
+        if let Some(sync) = script.other_sync.filter(|_| ready && next == 0) {
+            let theirs = observer.probe.outgoing_sequence().unwrap_or(0);
+            let ahead = i64::from(theirs) - i64::from(seq);
+            let wanted = i64::from(sync) - i64::from(script.sync);
+            if ahead != wanted {
+                let cmd = if ahead > wanted {
+                    &mut player
+                } else {
+                    &mut observer
+                };
+                let idle = cmd.setup();
+                cmd.probe.queue_cmd(idle);
+                step_clock(&mut tick, &mut [cmd])?;
+                continue;
+            }
+        }
         if in_game(&observer) {
-            let cmd = observer.setup();
+            let begins = next > 0 || (ready && seq == script.sync);
+            let cmd = match script.steps.get(next).filter(|_| begins) {
+                Some(step) => {
+                    for line in &step.other.1 {
+                        observer.probe.send_stringcmd(line);
+                    }
+                    observer.angles = step.other.0.viewangles.into();
+                    step.other.0.clone()
+                }
+                None if player.ticks < stay => observer.wait_in_spawn(),
+                None => observer.setup(),
+            };
             observer.probe.queue_cmd(cmd);
         }
         if in_game(&player) {
-            let ready = player.phase == Phase::Ready && observer.phase == Phase::Ready;
-            let seq = player.probe.outgoing_sequence().unwrap_or(0);
             if next == 0 && seq > script.sync {
                 return Err(format!(
                     "setup took until packet {seq}, past `sync {}`: {}; {}",
@@ -380,7 +467,15 @@ pub fn record(
                 next += 1;
                 step.cmd.clone()
             } else if next == 0 {
-                player.setup()
+                let mut cmd = if player.ticks < stay {
+                    player.wait_in_spawn()
+                } else {
+                    player.setup()
+                };
+                if ready && seq + STEP_TIMER >= script.sync {
+                    player.hold_step_timer(&mut cmd);
+                }
+                cmd
             } else {
                 player.idle()
             };

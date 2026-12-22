@@ -1,0 +1,74 @@
+# Fire standing, ducked, moving, in the air and at a pitch; reload.
+team ct
+sync 1400
+goto 256 2180
+goto 200 2300 1
+park 384 2420
+expect weapon 16
+
+look 0 0
+wait 150
+cmd secammo
+wait 8
+cmd secammo
+wait 8
+cmd secammo
+wait 8
+cmd secammo
+wait 8
+wait 120
+press attack2 2
+wait 310
+press attack 3
+wait 45
+repeat 3
+press attack 3
+wait 17
+end
+hold duck                # ducked
+wait 60
+repeat 2
+press attack 3
+wait 17
+end
+release duck
+wait 40
+hold right               # moving
+wait 35
+repeat 2
+press attack 3
+wait 17
+end
+release right
+hold left
+wait 35
+release left
+wait 30
+press jump 3             # in the air
+wait 5
+repeat 2
+press attack 3
+wait 17
+end
+wait 40
+look -25 90              # up and down
+wait 10
+repeat 2
+press attack 3
+wait 17
+end
+look 35 -170
+wait 10
+repeat 2
+press attack 3
+wait 17
+end
+wait 30
+press reload 2
+wait 230
+wait 100
+repeat 1
+press attack 3
+wait 17
+end
+wait 40

@@ -186,9 +186,9 @@ mod tests {
             urban_panel.image_path.as_deref(),
             Some("gfx/vgui/urban.tga")
         );
-        assert_eq!(urban_panel.labels.len(), 2);
-        assert_eq!(urban_panel.labels[0].y, 204.0);
-        assert_eq!(urban_panel.labels[1].y, 228.0);
+        // The `infolabel` block moves the control that the `className` block made.
+        assert_eq!(urban_panel.labels.len(), 1);
+        assert_eq!(urban_panel.labels[0].y, 228.0);
 
         let cs_logo =
             crate::scheme::load_tga_image(&vfs, "gfx/vgui/CS_logo.tga").expect("CS_logo.tga");

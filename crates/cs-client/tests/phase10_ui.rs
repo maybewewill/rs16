@@ -46,7 +46,7 @@ use cs_client::ui::vgui2::controls::{
     ListSortDir, VguiControlState, VguiSliderState, align_to_egui,
 };
 use cs_client::ui::vgui2::{
-    HtmlBlock, VguiEvent, VguiRuntime, VguiSchemeKind, client_ui_viewport,
+    HtmlBlock, VguiEvent, VguiRuntime, client_ui_viewport,
     install_marlett_into_egui, install_scheme_fonts_into_egui, paint_html_doc_vgui, parse_html_doc,
 };
 use cs_client::ui::{
@@ -129,13 +129,16 @@ fn ui_screen_main_menu_and_new_game_parses_gamemenu_and_settings_scr() {
     let entries = GameMenuEntry::parse(
         r##""GameMenu" {
             "1" { "label" "#GameUI_GameMenu_ResumeGame" "command" "ResumeGame" "OnlyInGame" "1" }
-            "2" { "label" "#GameUI_GameMenu_NewGame" "command" "OpenCreateMultiplayerGameDialog" }
-            "4" { "label" "#GameUI_GameMenu_FindServers" "command" "OpenServerBrowser" }
+            "8" { "label" "" "command" "" "OnlyInGame" "1" }
+            "9" { "label" "#GameUI_GameMenu_NewGame" "command" "OpenCreateMultiplayerGameDialog" }
+            "10" { "label" "#GameUI_GameMenu_FindServers" "command" "OpenServerBrowser" }
         }"##,
     );
-    assert_eq!(entries.len(), 3);
+    assert_eq!(entries.len(), 4);
     assert!(entries[0].only_in_game);
-    assert_eq!(entries[1].command, "OpenCreateMultiplayerGameDialog");
+    // The gap that retail leaves in the menu of a running game.
+    assert!(entries[1].label.is_empty() && entries[1].only_in_game);
+    assert_eq!(entries[2].command, "OpenCreateMultiplayerGameDialog");
 
     let mut menu = MainMenuUi::default();
     menu.new_game_open = true;
@@ -869,7 +872,7 @@ fn ui_screen_motd_html_parses_tags_colors_and_renders_res() {
     let mut rt = VguiRuntime::new();
     let out = run_egui_frame(|ctx| {
         egui::Area::new(egui::Id::unique("test_html")).show(ctx, |ui| {
-            paint_html_doc_vgui(ui, &doc, &mut rt, None, VguiSchemeKind::Tracker, 768);
+            paint_html_doc_vgui(ui, &doc, &mut rt, None);
         });
         let closed = motd.show(
             ctx,

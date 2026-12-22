@@ -172,6 +172,45 @@ fn restart(server: SocketAddr, password: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The map a script without a `map` line plays on.
+const MAP: &str = "de_dust2";
+
+/// Loads `map` and waits until the server answers from it.
+fn load_map(server: SocketAddr, password: &str, map: &str) -> Result<(), String> {
+    // The connection may not survive the change; what counts is the map afterwards.
+    let _ = rcon(server, password, &format!("changelevel {map}"));
+    let start = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        if rcon(server, password, "status")
+            .is_ok_and(|s| s.lines().any(|l| l.starts_with("map") && l.contains(map)))
+        {
+            return Ok(());
+        }
+        if start.elapsed() > Duration::from_secs(60) {
+            return Err(format!("{server}: {map} did not load within 60 s"));
+        }
+    }
+}
+
+/// Runs `f` with the settings of `script` on `server`, and puts them back whatever `f` returns.
+fn with_cvars<T>(
+    server: SocketAddr,
+    password: &str,
+    script: &Script,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let set = |at: usize| -> Result<(), String> {
+        for cvar in &script.cvars {
+            rcon(server, password, &format!("{} {}", cvar[0], cvar[at]))?;
+        }
+        Ok(())
+    };
+    let result = set(1).and_then(|()| f());
+    set(2)?;
+    result
+}
+
 /// Runs of one capture before giving it up.
 const ATTEMPTS: usize = 3;
 
@@ -186,8 +225,11 @@ fn attempt(
 ) -> Result<(), String> {
     let mut tries = 1;
     loop {
-        restart(server, password)?;
-        match record(server, script, tag, capture) {
+        let recorded = with_cvars(server, password, script, || {
+            restart(server, password)?;
+            record(server, script, tag, capture)
+        });
+        match recorded {
             Ok(_) => return Ok(()),
             Err(e) if tries < ATTEMPTS && e.starts_with("setup") => {
                 println!("{tag}: again: {e}");
@@ -258,12 +300,19 @@ pub fn run(opts: &Options) -> Result<u8, String> {
 
     let mut summary = String::new();
     let mut worst = 0;
+    let mut loaded = MAP.to_string();
     for (name, tag, script) in &scripts {
         let path = |tag: &str| opts.out.join(format!("{name}.{tag}.cs48cap"));
         let retail: Vec<PathBuf> = (1..=opts.retail_runs)
             .map(|i| path(&format!("retail{i}")))
             .collect();
         let ours = path("ours");
+        let map = script.map.as_deref().unwrap_or(MAP);
+        if loaded != map {
+            load_map(opts.retail, &password, map)?;
+            load_map(opts.ours, &ours_password, map)?;
+            loaded = map.to_string();
+        }
         let reuse = opts.reuse_retail && retail.iter().all(|p| recorded(p, tag));
         // The first retail run and ours at the same time, the noise runs after.
         let (first, ours_result) = std::thread::scope(|sc| {
@@ -318,6 +367,9 @@ pub fn run(opts: &Options) -> Result<u8, String> {
                 worst = 2;
             }
         }
+    }
+    if loaded != MAP {
+        load_map(opts.retail, &password, MAP)?;
     }
     let _ = writeln!(
         summary,

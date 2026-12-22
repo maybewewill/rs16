@@ -1019,6 +1019,9 @@ fn step_and_render(rt_cell: &Rc<RefCell<WebRuntime>>, now_ms: f64) {
     g.last_ms = Some(sample_ms);
 
     let t_step0 = g.clock.now();
+    if let Some(r) = g.renderer.as_ref() {
+        g.state.picture_size = (r.config.width.max(1) as f32, r.config.height.max(1) as f32);
+    }
     let out = g.state.step(dt);
 
     if g.state.hd_models_dirty {

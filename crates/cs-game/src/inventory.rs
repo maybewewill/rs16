@@ -390,7 +390,9 @@ fn apply_spawn_fields(w: &mut crate::weapons::Weapon) {
         }
         Mac10 => w.accuracy = 0.15,
         Mp5n | Ump45 => w.accuracy = 0.0,
-        Deagle | Glock18 | P228 | Sg550 => w.accuracy = 0.9,
+        // The SG550 is not among them: its `Spawn` (`mp.dll 0x1000deb0`) leaves the accuracy at 0,
+        // so its first two shots spread the most.
+        Deagle | Glock18 | P228 => w.accuracy = 0.9,
         Elite => w.accuracy = 0.88,
         FiveSeven | Usp => w.accuracy = 0.92,
         Knife => w.clip = WEAPON_NOCLIP,
@@ -908,6 +910,7 @@ pub(crate) fn remove_all_items(
         crate::buy::set_bomb_icon(g, eng, slot, false);
         crate::player::set_progress_bar_time(g, eng, slot, 0);
     }
+    remove_shield(g, eng, slot);
     let active = player_ref(g, slot).and_then(|p| p.active_item);
     if let Some(active) = active {
         // `ResetAutoaim(); m_pActiveItem->Holster();`
@@ -916,7 +919,6 @@ pub(crate) fn remove_all_items(
             p.active_item = None;
         }
     }
-    remove_shield(g, eng, slot);
     g.custom_weapons.clear_player(slot);
     let ent = eng.client_edict(slot);
     let Some(p) = player_mut(g, slot) else {
@@ -1169,13 +1171,13 @@ pub(crate) fn drop_player_item(
         p.weapons &= !id.bit();
     }
     get_next_best_weapon(g, eng, slot, id);
-    // `UTIL_MakeVectors(pev->angles)`: retail passes the entity angles straight to
-    // `MAKE_VECTORS`; here `angles.x` is stored as `-pitch / 3` (see `pmove.rs`), so the pitch is
-    // negated back to the sign the retail forward vector has (looking down throws the box down).
+    // `UTIL_MakeVectors(pev->angles)` (`0x10095a38`). QUIRK kept: `pev->angles` has a third of
+    // the view's pitch with the sign turned round, so who looks down throws the weapon up and who
+    // looks up throws it at the floor (measured on the retail server, `drops.txt`).
     let ent = eng.client_edict(slot);
     let v = eng.ent(ent)?;
     let (origin, angles) = (v.origin, v.angles);
-    let (forward, ..) = cs_pm::pm::math::angle_vectors(model_angles_to_view(angles));
+    let (forward, ..) = cs_pm::pm::math::angle_vectors(angles);
     if item_slot(id) == PRIMARY_WEAPON_SLOT
         && let Some(p) = player_mut(g, slot)
     {
@@ -1238,8 +1240,17 @@ pub(crate) fn drop_primary(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8)
 
 /// Gives a tactical shield (`CBasePlayer::GiveShield`, `player.cpp`) to `slot`, updating
 /// `has_primary`, `pev->gamestate`, and optionally re-deploying the active weapon so shield
-/// view/world models take effect.
-pub(crate) fn give_shield(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, deploy: bool) {
+/// view/world models take effect: that one is holstered first when the player has ammo for it,
+/// and retired when it cannot be drawn (`mp.dll 0x100a34b9..0x100a351f`). `items/gunpickup2.wav`
+/// comes from `sound_from`: the player for a purchase, the shield for one picked up
+/// (`mp.dll 0x100a351f..0x100a353e`).
+pub(crate) fn give_shield(
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+    slot: u8,
+    deploy: bool,
+    sound_from: EdictId,
+) {
     let ent = eng.client_edict(slot);
     let active = {
         let Some(p) = player_mut(g, slot) else {
@@ -1247,58 +1258,56 @@ pub(crate) fn give_shield(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, 
         };
         p.owns_shield = true;
         p.has_primary = true;
-        p.shield_drawn = false;
         p.rebuy_record.shield = true;
         p.rebuy_record.primary = None;
         p.active_item
     };
+    if deploy && let Some(active_id) = active {
+        // QUIRK: the knife's ammo type is -1, and `m_rgAmmo[-1]` is `m_pLastItem`.
+        let has_ammo = player_ref(g, slot).is_some_and(|p| {
+            p.find_item(active_id).is_some_and(|(s, i)| {
+                usize::try_from(p.items[s][i].weapon.primary_ammo_type)
+                    .map_or(p.last_item.is_some(), |t| {
+                        p.ammo.get(t).is_some_and(|&n| n > 0)
+                    })
+            })
+        });
+        with_weapon(g, eng, slot, active_id, |b, w| {
+            if has_ammo {
+                b.holster(w);
+            }
+            if !b.deploy(w) {
+                crate::weapons::grenades::retire_weapon(b, w);
+            }
+        });
+    }
     if let Some(v) = eng.ent_mut(ent) {
         v.gamestate = crate::player::HITGROUP_SHIELD_ENABLED;
     }
     eng.emit_sound(
-        ent,
+        sound_from,
         CHAN_ITEM,
         "items/gunpickup2.wav",
         1.0,
         ATTN_NORM,
         PITCH_NORM,
     );
-    if deploy && let Some(active_id) = active {
-        with_weapon(g, eng, slot, active_id, |b, w| {
-            b.deploy(w);
-        });
-    }
-    crate::player::reset_max_speed(g, eng, slot);
 }
 
-/// Clears tactical shield ownership from `slot`, restores `pev->gamestate`, and clears
-/// `HIDEHUD_CROSSHAIR` / `WPNSTATE_SHIELD_DRAWN`.
-pub(crate) fn remove_shield(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
-    let ent = eng.client_edict(slot);
-    let active = {
-        let Some(p) = player_mut(g, slot) else {
-            return;
-        };
-        p.owns_shield = false;
-        p.shield_drawn = false;
-        p.has_primary = !p.items[PRIMARY_WEAPON_SLOT].is_empty();
-        p.hide_hud &= !crate::player::HIDEHUD_CROSSHAIR;
-        for list in &mut p.items {
-            for item in list {
-                item.weapon.weapon_state &= !crate::weapons::WPNSTATE_SHIELD_DRAWN;
-            }
-        }
-        p.active_item
+/// `CBasePlayer::RemoveShield` (inlined in `DropShield`, `mp.dll 0x10095fe1..0x10096000`, and in
+/// `RemoveAllItems`, `0x1009da9d..0x1009dac3`): the shield's owner loses it by its flags alone,
+/// with no `Deploy` and no `ResetMaxSpeed`.
+fn remove_shield(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
+    let Some(p) = player_mut(g, slot).filter(|p| p.owns_shield) else {
+        return;
     };
-    if let Some(v) = eng.ent_mut(ent) {
+    p.owns_shield = false;
+    p.has_primary = false;
+    p.shield_drawn = false;
+    p.hide_hud &= !crate::player::HIDEHUD_CROSSHAIR;
+    if let Some(v) = eng.ent_mut(eng.client_edict(slot)) {
         v.gamestate = crate::player::HITGROUP_SHIELD_DISABLED;
     }
-    if let Some(active_id) = active {
-        with_weapon(g, eng, slot, active_id, |b, w| {
-            b.deploy(w);
-        });
-    }
-    crate::player::reset_max_speed(g, eng, slot);
 }
 
 /// Drops the player's tactical shield into the world as a `weapon_shield` entity.
@@ -1312,10 +1321,52 @@ pub(crate) fn drop_shield(
         return None;
     }
     let ent = eng.client_edict(slot);
+    let active = player_ref(g, slot).and_then(|p| p.active_item);
+    if let Some(id) = active {
+        // A weapon that cannot be put away now (a grenade with its pin out) keeps the shield.
+        if !with_weapon(g, eng, slot, id, |b, w| b.can_holster(w)).unwrap_or(true) {
+            return None;
+        }
+        let spent_grenade = matches!(
+            id,
+            WeaponId::HeGrenade | WeaponId::Flashbang | WeaponId::SmokeGrenade
+        ) && with_weapon(g, eng, slot, id, |_, w| {
+            w.ammo(w.weapon.primary_ammo_type) <= 0
+        })
+        .unwrap_or(false);
+        if spent_grenade {
+            get_next_best_weapon(g, eng, slot, id);
+        }
+    }
+    let active = player_ref(g, slot).and_then(|p| p.active_item);
+    if let Some(id) = active {
+        with_weapon(g, eng, slot, id, |b, w| {
+            if w.weapon.start_throw != 0.0 {
+                b.holster(w);
+            }
+        });
+        let stopped = with_weapon(g, eng, slot, id, |_, w| {
+            std::mem::take(&mut w.weapon.in_reload)
+        });
+        if stopped == Some(true)
+            && let Some(p) = player_mut(g, slot)
+        {
+            p.next_attack = 0.0;
+        }
+        // A raised shield is lowered first (`SecondaryAttack`).
+        if player_ref(g, slot).is_some_and(|p| p.shield_drawn) {
+            with_weapon(g, eng, slot, id, |b, w| b.secondary_attack(w));
+        }
+    }
+    remove_shield(g, eng, slot);
+    if deploy && let Some(id) = active {
+        with_weapon(g, eng, slot, id, |b, w| {
+            b.deploy(w);
+        });
+    }
     let v = eng.ent(ent)?;
     let (origin, angles) = (v.origin, v.angles);
-    let (forward, ..) = cs_pm::pm::math::angle_vectors(model_angles_to_view(angles));
-    remove_shield(g, eng, slot);
+    let (forward, ..) = cs_pm::pm::math::angle_vectors(angles);
     if !deploy && let Some(p) = player_mut(g, slot) {
         p.rebuy_record.shield = false;
     }
@@ -1327,7 +1378,7 @@ pub(crate) fn drop_shield(
         shield_ent,
         Box::new(WorldShield {
             dropper: Some(ent),
-            ignore_dropper_until: now + 0.5,
+            ignore_dropper_until: now + SHIELD_DROPPER_DELAY,
         }),
     );
     let mut angles_flat = angles;
@@ -1344,11 +1395,8 @@ pub(crate) fn drop_shield(
         sv.nextthink = now + f64::from(ITEM_KILL_DELAY);
     }
     eng.set_model(shield_ent, "models/w_shield.mdl");
-    eng.set_size(
-        shield_ent,
-        Vec3::new(-16.0, -16.0, 0.0),
-        Vec3::new(16.0, 16.0, 16.0),
-    );
+    // `CWShield::Spawn` (`mp.dll 0x100a0d40`): a point, in the air as on the ground.
+    eng.set_size(shield_ent, Vec3::ZERO, Vec3::ZERO);
     eng.set_origin(shield_ent, drop_origin);
     Some(shield_ent)
 }
@@ -1405,13 +1453,6 @@ pub(crate) fn create_weapon_box(
     eng.set_size(ent, Vec3::ZERO, Vec3::ZERO);
     eng.set_model(ent, "models/w_weaponbox.mdl");
     let mut weapon_box = WeaponBox::new(now + f64::from(life_time));
-    if let Some(slot) = owner
-        && is_alive(eng, slot)
-        && let Some(owner_ent) = owner_edict
-    {
-        weapon_box.drop_guard_owner = Some((owner_ent, now + 0.6));
-        weapon_box.drop_guard_separated = false;
-    }
     if id == WeaponId::C4 {
         weapon_box.is_bomb = true;
         weapon_box.next_bomb_think = now + 1.0;
@@ -1660,10 +1701,6 @@ pub(crate) struct WeaponBox {
     bomb_weapon_origin: Vec3,
     /// The touch box has been grown (see [`WeaponBox::think`]).
     widened: bool,
-    /// Thrower edict and earliest time the thrower may re-touch this dropped box.
-    drop_guard_owner: Option<(EdictId, f64)>,
-    /// True once the thrower's hull has separated from the box's touch hull at least once.
-    drop_guard_separated: bool,
 }
 
 impl WeaponBox {
@@ -1677,8 +1714,6 @@ impl WeaponBox {
             next_bomb_think: 0.0,
             bomb_weapon_origin: Vec3::ZERO,
             widened: false,
-            drop_guard_owner: None,
-            drop_guard_separated: true,
         }
     }
 
@@ -1745,32 +1780,6 @@ impl GameEntity for WeaponBox {
                 Vec3::new(16.0, 16.0, 16.0),
             );
         }
-        if let Some((guard_owner, until)) = self.drop_guard_owner {
-            if !self.drop_guard_separated {
-                let separated = match (eng.ent(id), eng.ent(guard_owner)) {
-                    (Some(bv), Some(ov)) if ov.deadflag == crate::player::DEAD_NO => {
-                        let b_min = bv.origin + Vec3::new(-16.0, -16.0, 0.0);
-                        let b_max = bv.origin + Vec3::new(16.0, 16.0, 16.0);
-                        let o_min = ov.origin + ov.mins;
-                        let o_max = ov.origin + ov.maxs;
-                        b_min.x > o_max.x
-                            || b_max.x < o_min.x
-                            || b_min.y > o_max.y
-                            || b_max.y < o_min.y
-                            || b_min.z > o_max.z
-                            || b_max.z < o_min.z
-                    }
-                    _ => true,
-                };
-                if separated {
-                    self.drop_guard_separated = true;
-                }
-            }
-            if self.drop_guard_separated && now >= until {
-                self.drop_guard_owner = None;
-            }
-        }
-        let guard_poll = self.drop_guard_owner.is_some();
         if self.is_bomb {
             if now >= self.next_bomb_think {
                 if let Some(origin) = eng.ent(id).map(|v| v.origin) {
@@ -1792,9 +1801,7 @@ impl GameEntity for WeaponBox {
                 }
                 self.next_bomb_think = now + 1.0;
             }
-            let next = if guard_poll {
-                (now + 0.05).min(self.next_bomb_think)
-            } else if self.widened {
+            let next = if self.widened {
                 self.next_bomb_think
             } else {
                 (now + BOX_THINK_INTERVAL).min(self.next_bomb_think)
@@ -1808,11 +1815,8 @@ impl GameEntity for WeaponBox {
             eng.remove_entity(id);
             return;
         }
-        // Looks every tenth of a second until it has landed (or 50ms while guarding drop owner),
-        // then sleeps until its end.
-        let next = if guard_poll {
-            (now + 0.05).min(self.kill_time)
-        } else if self.widened {
+        // Looks every tenth of a second until it has landed, then sleeps until its end.
+        let next = if self.widened {
             self.kill_time
         } else {
             (now + BOX_THINK_INTERVAL).min(self.kill_time)
@@ -1823,18 +1827,11 @@ impl GameEntity for WeaponBox {
     }
 
     /// `CWeaponBox::Touch` (`weapons.cpp` 2012, vanilla): a living player touching the box while
-    /// it lies on the ground is offered every weapon in it, in slot order.
+    /// it lies on the ground is offered every weapon in it, in slot order. The ground is the only
+    /// thing that keeps the one who dropped it from taking it back (`mp.dll 0x100c127f`).
     fn touch(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId, other: EdictId) {
         if eng.ent(id).is_none_or(|v| v.flags & FL_ONGROUND == 0) {
             return;
-        }
-        if let Some((guard_owner, until)) = self.drop_guard_owner
-            && other == guard_owner
-        {
-            if eng.time() < until || !self.drop_guard_separated {
-                return;
-            }
-            self.drop_guard_owner = None;
         }
         // Only players may touch a weaponbox, no dead guys.
         let Some(slot) = player_slot(g, eng, other).map(|s| s as u8) else {
@@ -2207,7 +2204,7 @@ impl GameEntity for Armoury {
 }
 
 /// `SF_NORESPAWN` (`cbase.h`): dropped items do not respawn.
-const SF_NORESPAWN: u32 = 1 << 30;
+pub(crate) const SF_NORESPAWN: u32 = 1 << 30;
 
 /// Origin of the dropped C4 (`CWeaponBox::m_bIsBomb` or world `weapon_c4`), for `InitHUD`.
 pub(crate) fn dropped_bomb_origin(eng: &EngineApi<'_>) -> Option<Vec3> {
@@ -2630,7 +2627,11 @@ impl GameEntity for WorldWeapon {
     }
 }
 
-/// World tactical shield (`weapon_shield`, `CWShield`).
+/// How long the player who dropped a shield cannot take it back
+/// (`SetCantBePickedUpByUser(this, 2.0)`, `mp.dll 0x10096114..0x10096125`).
+const SHIELD_DROPPER_DELAY: f64 = 2.0;
+
+/// World tactical shield (`weapon_shield`, `CWShield`, `Touch` at `mp.dll 0x100a3400`).
 #[derive(Default)]
 pub(crate) struct WorldShield {
     dropper: Option<EdictId>,
@@ -2649,11 +2650,7 @@ impl GameEntity for WorldShield {
             v.solid = SOLID_TRIGGER;
         }
         eng.set_model(id, "models/w_shield.mdl");
-        eng.set_size(
-            id,
-            Vec3::new(-16.0, -16.0, 0.0),
-            Vec3::new(16.0, 16.0, 16.0),
-        );
+        eng.set_size(id, Vec3::ZERO, Vec3::ZERO);
         let origin = eng.ent(id).map_or(Vec3::ZERO, |v| v.origin);
         eng.set_origin(id, origin);
         true
@@ -2668,14 +2665,17 @@ impl GameEntity for WorldShield {
     }
 
     fn touch(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId, other: EdictId) {
-        if self.dropper == Some(other) && eng.time() < self.ignore_dropper_until {
-            return;
-        }
         let Some(slot) = player_slot(g, eng, other).map(|s| s as u8) else {
             return;
         };
         if !is_alive(eng, slot) {
             return;
+        }
+        if self.dropper == Some(other) {
+            if self.ignore_dropper_until > eng.time() {
+                return;
+            }
+            self.dropper = None;
         }
         let can_take = player_ref(g, slot).is_some_and(|p| {
             !p.is_vip && !p.has_primary && !p.owns_shield && !has_player_item(p, WeaponId::Elite)
@@ -2683,7 +2683,13 @@ impl GameEntity for WorldShield {
         if !can_take {
             return;
         }
-        give_shield(g, eng, slot, true);
+        // `if (m_pActiveItem && !m_pActiveItem->CanHolster()) return;`
+        if let Some(active) = player_ref(g, slot).and_then(|p| p.active_item)
+            && !with_weapon(g, eng, slot, active, |b, w| b.can_holster(w)).unwrap_or(true)
+        {
+            return;
+        }
+        give_shield(g, eng, slot, true, id);
         eng.remove_entity(id);
     }
 }
@@ -2710,7 +2716,10 @@ impl GamePlayerEquip {
         for (class, count) in &self.items {
             for _ in 0..*count {
                 match class.as_str() {
-                    "weapon_shield" => give_shield(g, eng, slot, true),
+                    "weapon_shield" => {
+                        let player = eng.client_edict(slot);
+                        give_shield(g, eng, slot, true, player)
+                    }
                     "item_kevlar" => {
                         crate::buy::give_armor_item(g, eng, slot, crate::buy::ArmorItem::Kevlar)
                     }
@@ -2798,10 +2807,4 @@ impl GameEntity for GamePlayerEquip {
         };
         self.equip_player(g, eng, slot);
     }
-}
-
-/// `pev->angles` of a player as `UTIL_MakeVectors` sees it in retail: this port stores the model
-/// pitch as `-pitch / 3`, so `angles.x` is negated before [`angle_vectors`](cs_pm::pm::math).
-pub(crate) fn model_angles_to_view(angles: Vec3) -> Vec3 {
-    Vec3::new(-angles.x, angles.y, angles.z)
 }

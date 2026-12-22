@@ -12,10 +12,11 @@ mod common;
 
 use common::{Bench, command, entity, join, stub_spawns};
 use cs_engine::consts::FL_ONGROUND;
-use cs_engine::{EdictId, GameDll};
+use cs_engine::{EdictId, EngineApi, GameDll};
 use cs_game::inventory::WEAPON_EVENTS;
 use cs_game::player::dmg;
 use cs_game::weapons::{WeaponId, ammo_index, item_infos};
+use cs_proto48::messages::SvcMessage;
 use cs_proto48::usermsg::CsUserMsg;
 
 /// A stub map with spawn points for both teams (and `extra` entities), the probe in the game
@@ -310,24 +311,12 @@ fn buy_drop_pickup_as_regamedll() {
         game.touch(eng, weapon_box, me);
     });
     assert_eq!(carried(&b), [WeaponId::Glock18, WeaponId::Knife]);
-    // Immediately after drop (< 0.6s), the thrower's drop guard blocks accidental self-pickup.
+    // On the ground it is, by the one who threw it too (mp.dll 0x100c1270 has no rule against
+    // that), with the clip it was dropped with, and the box is gone.
     b.run(move |game, eng| {
         let v = eng.ent_mut(weapon_box).unwrap();
         v.flags |= FL_ONGROUND;
         v.velocity = glam::Vec3::ZERO;
-        let me = eng.client_edict(0);
-        game.touch(eng, weapon_box, me);
-    });
-    assert_eq!(carried(&b), [WeaponId::Glock18, WeaponId::Knife]);
-    // After stepping away and letting the 0.6s drop guard expire, the thrower can pick it back up
-    // with the clip it was dropped with, and the box is gone.
-    b.run(move |_, eng| {
-        let away = eng.ent(weapon_box).unwrap().origin + glam::Vec3::new(96.0, 0.0, 0.0);
-        eng.set_origin(weapon_box, away);
-    });
-    b.step(70);
-    b.run(move |game, eng| {
-        eng.ent_mut(weapon_box).unwrap().flags |= FL_ONGROUND;
         let me = eng.client_edict(0);
         game.touch(eng, weapon_box, me);
     });
@@ -372,6 +361,68 @@ fn buying_a_primary_drops_the_old_one() {
         carried(&b),
         [WeaponId::Sg552, WeaponId::Deagle, WeaponId::Knife]
     );
+}
+
+/// Each clip bought is an entity of its own for 0.1 s, and the pickup sound comes from it.
+#[test]
+fn a_bought_clip_sounds_from_its_own_entity() {
+    let mut b = team_bench(1);
+    set_money(&mut b, 16000);
+    say(&mut b, "ak47");
+    b.probe.clear_messages();
+    let clip = b.run(|_, eng| eng.sound_index("items/9mmclip1.wav").unwrap());
+    command(&mut b, 0, "buyammo1");
+    command(&mut b, 0, "buyammo1");
+    assert_eq!(b.run(|_, eng| ammo_entities(eng)), 2);
+    b.step(3);
+    let mut from: Vec<u16> = b
+        .probe
+        .messages()
+        .iter()
+        .filter_map(|m| match m {
+            SvcMessage::Sound(s) if s.sound_index == clip => Some(s.entity),
+            _ => None,
+        })
+        .collect();
+    from.dedup();
+    assert_eq!(from.len(), 2, "two entities: {from:?}");
+    assert!(!from.contains(&1), "not the player: {from:?}");
+    b.step(30);
+    assert_eq!(b.run(|_, eng| ammo_entities(eng)), 0);
+}
+
+/// A second flashbang only adds ammo to the first, whose entity makes the sound
+/// (`CBasePlayerWeapon::AddPrimaryAmmo`, mp.dll 0x100bf0fc).
+#[test]
+fn a_second_flashbang_sounds_from_the_weapon() {
+    let mut b = team_bench(1);
+    set_money(&mut b, 16000);
+    command(&mut b, 0, "flash");
+    b.probe.clear_messages();
+    let clip = b.run(|_, eng| eng.sound_index("items/9mmclip1.wav").unwrap());
+    command(&mut b, 0, "flash");
+    b.step(3);
+    let from: Vec<u16> = b
+        .probe
+        .messages()
+        .iter()
+        .filter_map(|m| match m {
+            SvcMessage::Sound(s) if s.sound_index == clip => Some(s.entity),
+            _ => None,
+        })
+        .collect();
+    assert!(!from.is_empty());
+    assert!(!from.contains(&1), "not the player: {from:?}");
+}
+
+fn ammo_entities(eng: &mut EngineApi<'_>) -> usize {
+    let mut n = 0;
+    let mut at = None;
+    while let Some(id) = eng.find_by_classname(at, "ammo_762nato") {
+        n += 1;
+        at = Some(id);
+    }
+    n
 }
 
 #[test]
@@ -890,11 +941,11 @@ fn gap_049_shield_owner_cannot_take_guns_from_a_weapon_box() {
 }
 
 #[test]
-fn gap_047_drop_throws_along_the_view_pitch_like_retail() {
+fn gap_047_drop_throws_against_the_view_pitch_like_retail() {
     // Retail `DropPlayerItem` (mp.dll 0x100958e0): `UTIL_MakeVectors(pev->angles)`, the box at
-    // `origin + v_forward * 10` with the velocity `v_forward * 400`. Here `angles.x` is stored as
-    // `-pitch / 3`, so the pitch is negated back: a player looking down (angles.x < 0) throws the
-    // box down, one looking up throws it up.
+    // `origin + v_forward * 10` with the velocity `v_forward * 400`. `angles.x` is
+    // `-pitch / 3` there as here, and it goes in unchanged: a player looking down (angles.x < 0)
+    // throws the box up, one looking up throws it down (measured on the retail server).
     for angles_x in [-10.0_f32, 0.0, 10.0] {
         let mut b = team_bench(1);
         set_money(&mut b, 16000);
@@ -912,16 +963,121 @@ fn gap_047_drop_throws_along_the_view_pitch_like_retail() {
                 eng.ent(me).unwrap().origin,
             )
         });
-        let (forward, ..) = cs_pm::pm::math::angle_vectors(glam::Vec3::new(-angles_x, 90.0, 0.0));
+        let (forward, ..) = cs_pm::pm::math::angle_vectors(glam::Vec3::new(angles_x, 90.0, 0.0));
         assert!(
             (velocity - forward * 400.0).length() < 0.5,
             "angles.x {angles_x}: velocity {velocity:?}"
         );
         assert!((origin - (me_origin + forward * 10.0)).length() < 0.5);
         if angles_x < 0.0 {
-            assert!(velocity.z < -50.0, "looking down throws the box down");
+            assert!(velocity.z > 50.0, "looking down throws the box up");
         } else if angles_x > 0.0 {
-            assert!(velocity.z > 50.0, "looking up throws the box up");
+            assert!(velocity.z < -50.0, "looking up throws the box down");
         }
+    }
+}
+
+/// `DropShield` (`mp.dll 0x10095ef0`) and `CWShield::Touch` (`0x100a3400`): a raised shield is
+/// lowered before it is dropped, which gives the player its speed back; a grenade with the pin
+/// out keeps it; the sound of picking it up comes from the shield, not from the player.
+#[test]
+fn a_shield_is_lowered_dropped_and_picked_up_as_in_retail() {
+    let mut b = team_bench(2);
+    b.run(|game, eng| game.end_freeze_period(eng));
+    set_money(&mut b, 16000);
+    command(&mut b, 0, "shield");
+    b.step(150);
+    b.run(|game, eng| {
+        let p = game.state().players[0].as_ref().unwrap();
+        assert!(p.owns_shield);
+        game.weapon_mut(0, WeaponId::Usp).unwrap().in_reload = true;
+        // The secondary attack raises the shield.
+        game.set_next_attack(0, 0.0);
+        let id = eng.client_edict(0);
+        eng.ent_mut(id).unwrap().button = 1 << 11;
+        common::run_cmd(
+            game,
+            eng,
+            0,
+            &cs_proto48::delta::GoldSrcUserCmd {
+                msec: 10,
+                buttons: 1 << 11,
+                ..Default::default()
+            },
+            0,
+        );
+        assert!(game.state().players[0].as_ref().unwrap().shield_drawn);
+        assert_eq!(eng.ent(id).unwrap().max_speed, 180.0);
+        eng.ent_mut(id).unwrap().button = 0;
+    });
+    command(&mut b, 0, "drop weapon_shield");
+    let shield = b.run(|game, eng| {
+        let p = game.state().players[0].as_ref().unwrap();
+        assert!(!p.owns_shield && !p.shield_drawn);
+        assert!(!game.weapon_mut(0, WeaponId::Usp).unwrap().in_reload);
+        assert_eq!(eng.ent(eng.client_edict(0)).unwrap().max_speed, 250.0);
+        let shield = eng
+            .find_by_classname(None, "weapon_shield")
+            .expect("the shield lies in the world");
+        // `CWShield::Spawn` (`0x100a0d40`): touched where it is, not 16 units around it.
+        assert_eq!(eng.ent(shield).unwrap().maxs, glam::Vec3::ZERO);
+        shield
+    });
+    b.step(210);
+    b.probe.clear_messages();
+    let pickup = b.run(move |game, eng| {
+        let player = eng.client_edict(0);
+        if !game.state().players[0].as_ref().unwrap().owns_shield {
+            game.touch(eng, shield, player);
+        }
+        assert!(game.state().players[0].as_ref().unwrap().owns_shield);
+        eng.sound_index("items/gunpickup2.wav").unwrap()
+    });
+    b.step(3);
+    let from: Vec<u16> = b
+        .probe
+        .messages()
+        .iter()
+        .filter_map(|m| match m {
+            SvcMessage::Sound(s) if s.sound_index == pickup => Some(s.entity),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(from, [shield.index], "the shield's own sound");
+}
+
+/// `GiveNamedItem` (`mp.dll 0x10097496`) hides what it makes: a bought clip is not drawn.
+#[test]
+fn a_bought_clip_is_not_drawn() {
+    let mut b = team_bench(2);
+    set_money(&mut b, 16000);
+    command(&mut b, 0, "secammo");
+    b.run(|_, eng| {
+        let clip = eng
+            .find_by_classname(None, "ammo_45acp")
+            .expect("the clip lies at the player's feet for 0.1 s");
+        assert_ne!(eng.ent(clip).unwrap().effects & 128, 0);
+    });
+    b.step(20);
+    b.run(|_, eng| assert!(eng.find_by_classname(None, "ammo_45acp").is_none()));
+}
+
+/// `Spawn` of every gun (`mp.dll`): the starting accuracy. The SG550's (`0x1000deb0`) sets none.
+#[test]
+fn guns_start_with_the_accuracy_of_their_spawn() {
+    let mut b = team_bench(2);
+    for (class, id, accuracy) in [
+        ("weapon_sg550", WeaponId::Sg550, 0.0),
+        ("weapon_deagle", WeaponId::Deagle, 0.9),
+        ("weapon_p228", WeaponId::P228, 0.9),
+        ("weapon_ak47", WeaponId::Ak47, 0.2),
+        ("weapon_mac10", WeaponId::Mac10, 0.15),
+    ] {
+        b.run(move |game, eng| {
+            game.test_give_named_item(eng, 0, class);
+            let weapon = game.weapon_mut(0, id).expect(class);
+            assert_eq!(weapon.accuracy, accuracy, "{class}");
+            game.drop_weapon_with_life(eng, 0, id, 1.0);
+        });
     }
 }

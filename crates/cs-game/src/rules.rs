@@ -2012,17 +2012,10 @@ pub(crate) fn on_hostage_killed(g: &mut GameState, eng: &mut EngineApi<'_>) {
 }
 
 /// Hook called when the C4 is planted (`CGrenade::ShootSatchelCharge` / `CC4::PrimaryAttack`).
-pub(crate) fn on_bomb_planted(g: &mut GameState, eng: &mut EngineApi<'_>) {
+/// The `bombticking` `Scenario` message is Condition Zero's: mp.dll `0x1007b2f0` sends it only
+/// when the game directory is `czero`.
+pub(crate) fn on_bomb_planted(g: &mut GameState) {
     g.rules.bomb_dropped = false;
-    eng.send_usermsg(
-        MsgDest::All,
-        &CsUserMsg::Scenario {
-            active: true,
-            sprite: "bombticking".to_string(),
-            alpha: 255,
-            flash: Some((140, 0)),
-        },
-    );
 }
 
 /// Hook called when the planted C4 explodes (`CGrenade::Explode2`).

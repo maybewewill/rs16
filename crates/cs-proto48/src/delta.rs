@@ -1242,6 +1242,24 @@ pub trait DeltaStruct: Sized {
     fn write_field(&mut self, id: Self::FieldId, val: DecodedField);
 }
 
+/// The x86 `cvttss2si`: truncates; what does not fit an `i32` (and NaN) is `i32::MIN`.
+#[inline]
+fn cvttss2si(v: f32) -> i32 {
+    cvttsd2si(f64::from(v))
+}
+
+/// The x86 `cvttsd2si`, see [`cvttss2si`].
+#[inline]
+fn cvttsd2si(v: f64) -> i32 {
+    if v > -2_147_483_649.0 && v < 2_147_483_648.0 {
+        v as i32
+    } else {
+        i32::MIN
+    }
+}
+
+/// `DELTA_WriteMarkedFields` (swds.dll `0x101c1880`) for one field: the scaling is done in
+/// single precision (`mulss`), and the conversions are those of the CPU.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn write_wire_field(
@@ -1254,44 +1272,48 @@ fn write_wire_field(
     pre_is_unit: bool,
     time_base: f64,
 ) {
+    let pre_f32 = pre as f32;
     match base_type {
         DT_BYTE => {
             if signed {
-                let v = ((val.as_i32() as i8) as f64 * pre) as i8;
-                w.write_sbits(v as i32, bits);
+                let v = cvttss2si(f32::from(val.as_i32() as i8) * pre_f32) as i8;
+                w.write_sbits(i32::from(v), bits);
             } else {
-                let v = ((val.as_u32() as u8) as f64 * pre) as u8;
-                w.write_bits(v as u32, bits);
+                let v = cvttss2si(f32::from(val.as_u32() as u8) * pre_f32) as u8;
+                w.write_bits(u32::from(v), bits);
             }
         }
         DT_SHORT => {
             if signed {
-                let v = ((val.as_i32() as i16) as f64 * pre) as i16;
-                w.write_sbits(v as i32, bits);
+                let v = cvttss2si(f32::from(val.as_i32() as i16) * pre_f32) as i16;
+                w.write_sbits(i32::from(v), bits);
             } else {
-                let v = ((val.as_u32() as u16) as f64 * pre) as u16;
-                w.write_bits(v as u32, bits);
+                let v = cvttss2si(f32::from(val.as_u32() as u16) * pre_f32) as u16;
+                w.write_bits(u32::from(v), bits);
             }
         }
         DT_FLOAT => {
-            let scaled = (val.as_f32() as f64) * pre;
+            // Converted to a signed integer in both cases (`0x101c18e3`): a negative value in an
+            // unsigned field is a huge number, which `MSG_WriteBits` holds to all ones.
+            let v = cvttss2si(val.as_f32() * pre_f32);
             if signed {
-                w.write_sbits(scaled as i32, bits);
+                w.write_sbits(v, bits);
             } else {
-                w.write_bits(scaled as u32, bits);
+                w.write_bits(v as u32, bits);
             }
         }
         DT_INTEGER => {
             if signed {
                 let mut v = val.as_i32();
                 if !pre_is_unit {
-                    v = (v as f64 * pre) as i32;
+                    v = cvttss2si(v as f32 * pre_f32);
                 }
                 w.write_sbits(v, bits);
             } else {
                 let mut v = val.as_u32();
                 if !pre_is_unit {
-                    v = (v as f64 * pre) as u32;
+                    // `__ftoui3` (`0x102a5700`): the low half of a 64-bit conversion.
+                    v = (v as f32 * pre_f32) as i64 as u32;
                 }
                 w.write_bits(v, bits);
             }
@@ -1300,13 +1322,12 @@ fn write_wire_field(
             w.write_bit_angle(val.as_f32(), bits);
         }
         DT_TIMEWINDOW_8 => {
-            let f2 = val.as_f32() as f64;
-            let tw = (time_base * 100.0) as i32 - (f2 * 100.0) as i32;
+            let tw = cvttsd2si(time_base * 100.0).wrapping_sub(cvttss2si(val.as_f32() * 100.0));
             w.write_sbits(tw, 8);
         }
         DT_TIMEWINDOW_BIG => {
-            let f2 = val.as_f32() as f64;
-            let tw = (time_base * pre) as i32 - (f2 * pre) as i32;
+            let tw = cvttsd2si(time_base * f64::from(pre_f32))
+                .wrapping_sub(cvttss2si(val.as_f32() * pre_f32));
             w.write_sbits(tw, bits);
         }
         DT_STRING => {
@@ -1329,50 +1350,62 @@ fn read_wire_field(
     post_is_unit: bool,
     time_base: f64,
 ) -> Option<DecodedField> {
-    let scale = |mut d: f64| -> f64 {
+    // Single precision (`divss`, `mulss`), and only what is not 1.
+    let scale = |mut d: f32| -> f32 {
         if !pre_is_unit && pre != 0.0 {
-            d /= pre;
+            d /= pre as f32;
         }
         if !post_is_unit {
-            d *= post;
+            d *= post as f32;
         }
         d
     };
+    let unscaled = pre_is_unit && post_is_unit;
 
     match base_type {
         DT_BYTE => {
             if signed {
-                let d = scale(r.read_sbits(bits) as f64);
-                Some(DecodedField::Int((d as i8) as i32))
+                let d = scale(f32::from(r.read_sbits(bits) as i8));
+                Some(DecodedField::Int(i32::from(cvttss2si(d) as i8)))
             } else {
-                let d = scale(r.read_bits(bits) as f64);
-                Some(DecodedField::Uint((d as u8) as u32))
+                let d = scale(f32::from(r.read_bits(bits) as u8));
+                Some(DecodedField::Uint(u32::from(cvttss2si(d) as u8)))
             }
         }
         DT_SHORT => {
             if signed {
-                let d = scale(r.read_sbits(bits) as f64);
-                Some(DecodedField::Int((d as i16) as i32))
+                let d = scale(f32::from(r.read_sbits(bits) as i16));
+                Some(DecodedField::Int(i32::from(cvttss2si(d) as i16)))
             } else {
-                let d = scale(r.read_bits(bits) as f64);
-                Some(DecodedField::Uint((d as u16) as u32))
+                let d = scale(f32::from(r.read_bits(bits) as u16));
+                Some(DecodedField::Uint(u32::from(cvttss2si(d) as u16)))
             }
         }
         DT_FLOAT => {
             let raw = if signed {
-                r.read_sbits(bits) as f64
+                r.read_sbits(bits) as f32
             } else {
-                r.read_bits(bits) as f64
+                r.read_bits(bits) as f32
             };
-            Some(DecodedField::Float(scale(raw) as f32))
+            Some(DecodedField::Float(scale(raw)))
         }
+        // No field of a stock `delta.lst` is a scaled integer; retail treats a negative one as
+        // a huge unsigned number there (`0x101c07d3`), which is not copied.
         DT_INTEGER => {
             if signed {
-                let d = scale(r.read_sbits(bits) as f64);
-                Some(DecodedField::Int(d as i32))
+                let v = r.read_sbits(bits);
+                Some(DecodedField::Int(if unscaled {
+                    v
+                } else {
+                    cvttss2si(scale(v as f32))
+                }))
             } else {
-                let d = scale(r.read_bits(bits) as f64);
-                Some(DecodedField::Uint(d as u32))
+                let v = r.read_bits(bits);
+                Some(DecodedField::Uint(if unscaled {
+                    v
+                } else {
+                    scale(v as f32) as u32
+                }))
             }
         }
         DT_ANGLE => Some(DecodedField::Float(r.read_bit_angle(bits))),
@@ -2822,6 +2855,51 @@ event_t none
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a `DT_FLOAT` field of `bits` bits scaled by `pre` puts on the wire.
+    fn float_bits(v: f32, signed: bool, bits: u32, pre: f64) -> u32 {
+        let mut w = MsgWriter::new();
+        w.start_bit_writing();
+        let val = DeltaFieldRef::Float(v);
+        write_wire_field(&mut w, val, DT_FLOAT, signed, bits, pre, pre == 1.0, 0.0);
+        w.end_bit_writing();
+        let bytes = w.into_bytes();
+        let mut r = MsgReader::new(&bytes);
+        r.start_bit_reading();
+        r.read_bits(bits)
+    }
+
+    /// `DELTA_WriteMarkedFields` (swds.dll `0x101c18d0`): `mulss`, `cvttss2si`, `MSG_WriteBits`.
+    #[test]
+    fn floats_are_converted_as_the_retail_encoder_does() {
+        // `vuser4.x` of `clientdata_t` for a weapon without ammo: -1 in nine unsigned bits.
+        assert_eq!(float_bits(-1.0, false, 9, 1.0), 511);
+        assert_eq!(float_bits(-0.9, false, 9, 1.0), 0);
+        assert_eq!(float_bits(600.0, false, 9, 1.0), 511);
+        assert_eq!(float_bits(77.9, false, 9, 1.0), 77);
+        // Single precision: 0.57f * 100 is 57 there and 56.99999 in double.
+        assert_eq!(float_bits(0.57, false, 9, 100.0), 57);
+        // Out of range is `i32::MIN`: all ones again, unsigned.
+        assert_eq!(float_bits(1e20, false, 9, 1.0), 511);
+        assert_eq!(cvttss2si(f32::NAN), i32::MIN);
+        // The decoder (`DELTA_ParseDelta`, 0x101c0472): what was wrapped stays 511.
+        let read = |raw: u32, bits: u32, pre: f64, post: f64| {
+            let mut w = MsgWriter::new();
+            w.start_bit_writing();
+            w.write_bits(raw, bits);
+            w.end_bit_writing();
+            let bytes = w.into_bytes();
+            let mut r = MsgReader::new(&bytes);
+            r.start_bit_reading();
+            let unit = (pre == 1.0, post == 1.0);
+            read_wire_field(&mut r, DT_FLOAT, false, bits, pre, post, unit.0, unit.1, 0.0)
+                .map(|v| v.as_f32())
+        };
+        assert_eq!(read(511, 9, 1.0, 1.0), Some(511.0));
+        assert_eq!(read(1000, 12, 1000.0, 1.0), Some(1.0));
+        assert_eq!(read(77, 9, 3.0, 0.1), Some(77.0_f32 / 3.0 * 0.1));
+        assert_eq!(cvttss2si(-3.7), -3);
+    }
 
     #[test]
     fn new_clientdata_fields_round_trip() {

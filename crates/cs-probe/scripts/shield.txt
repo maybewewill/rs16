@@ -1,0 +1,50 @@
+# The shield: draw, raise and lower it, shoot and stab with it, get shot at behind it.
+team ct
+sync 1500
+othersync 1750
+cvar mp_friendlyfire 1 0
+goto 256 2180
+goto 400 2300 1
+park 256 2180
+park 120 2300 1
+
+look 0 180
+other look 2 0
+wait 20
+press forward 10         # turns the legs the way the player looks
+wait 120
+other cmd usp
+cmd shield
+wait 150
+repeat 3
+press attack 3           # pistol
+wait 25
+end
+press attack2 2          # shield up
+wait 100
+other tap attack 3       # shot at
+wait 60
+other look 8 1
+wait 5
+other tap attack 3       # at the legs below it
+wait 60
+other look 2 0
+wait 5
+press attack 3
+wait 60
+press attack2 2          # down
+wait 100
+other tap attack 3
+wait 80
+press reload 2
+wait 300
+weapon knife
+wait 120
+press attack 3
+wait 80
+press attack2 2
+wait 100
+press forward 50
+wait 60
+cmd drop
+wait 100

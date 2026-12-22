@@ -440,6 +440,8 @@ pub struct WebClientState {
     pub storage: Box<dyn ConfigStorage>,
     pub cvars: CVarRegistry,
     pub camera: Camera,
+    /// Width and height of the picture, which the shell sets before each step.
+    pub picture_size: (f32, f32),
     /// `CAM_Think` state (`thirdperson` / `firstperson`), shared with the native shell.
     pub third_cam: cs_clientcore::camera::CameraState,
     pub input: WebInputState,
@@ -571,6 +573,7 @@ impl WebClientState {
             storage,
             cvars,
             camera: Camera::default(),
+            picture_size: (4.0, 3.0),
             third_cam: cs_clientcore::camera::CameraState::default(),
             input: WebInputState::new(),
             egui_bridge: WebEguiBridge::default(),
@@ -3178,6 +3181,12 @@ impl WebClientState {
             frametime: dt,
             right_hand,
             draw_viewmodel,
+            aspect: cs_client::camera::view_aspect(
+                self.picture_size.0,
+                self.picture_size.1,
+                self.cvars.get_str("vid_aspect_mode"),
+            ),
+            widescreen_yfov: self.cvars.get_bool("gl_widescreen_yfov"),
             trace_glow: self.cvars.get_bool("r_traceglow"),
             third_person: self.third_cam.third_person,
             default_fov,

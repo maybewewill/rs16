@@ -1303,3 +1303,72 @@ fn wave1_retire_weapon_destroys_empty_grenade_when_no_other_weapon_exists() {
         );
     });
 }
+
+/// The view angles of a command arrive as 16-bit angles in 0..360 and `MSG_ReadUsercmd`
+/// (swds.dll `0x101ba345`) wraps them: a player looking 15 degrees up has a pitch of -15 in the
+/// game and a model pitch of 5, and its grenade flies forward.
+#[test]
+fn a_command_from_the_wire_looking_up_throws_forward() {
+    let mut b = Bench::stub(spawns(4, 4));
+    b.run(|game, eng| {
+        eng.set_cvar("sv_gravity", "0");
+        assert!(game.spawn_player(eng, 0, Team::Ct, 0));
+        game.end_freeze_period(eng);
+        eng.ent_mut(eng.client_edict(0)).unwrap().fixangle = 0;
+    });
+    b.step(2);
+    b.probe.queue_cmd(GoldSrcUserCmd {
+        msec: 10,
+        viewangles: Vec3::new(-15.0, 190.0, 0.0),
+        ..Default::default()
+    });
+    b.step(4);
+    b.run(|_, eng| {
+        let v = eng.ent(eng.client_edict(0)).unwrap();
+        assert!((v.v_angle.x + 15.0).abs() < 0.01, "{}", v.v_angle);
+        assert!((v.v_angle.y + 170.0).abs() < 0.01, "{}", v.v_angle);
+        assert!((v.angles.x - 5.0).abs() < 0.01, "{}", v.angles);
+    });
+}
+
+/// `CBasePlayer::Killed` (`mp.dll 0x100996c2..0x10099ac6`): a grenade throws the body away from
+/// the blast, `(500 - distance)` along it and `(350 - distance) * 1.5` up. The dead player keeps
+/// its speed limit when its weapons go: `RemoveAllItems` (`mp.dll 0x1009d9b0`) sets none.
+#[test]
+fn a_player_killed_by_a_grenade_is_thrown_and_keeps_its_speed_limit() {
+    let mut b = arena(Vec3::new(100.0, 0.0, 0.0));
+    let before = b.run(|game, eng| {
+        arm(game, eng, WeaponId::HeGrenade, 1);
+        throw(game, eng, WeaponId::HeGrenade);
+        let grenade = game.grenades(eng)[0];
+        game.state_mut().players[1].as_mut().unwrap().health = 10.0;
+        let victim = eng.client_edict(1);
+        let v = eng.ent_mut(victim).unwrap();
+        v.health = 10.0;
+        let max_speed = v.max_speed;
+        let at = eng.time() + 0.01;
+        let v = eng.ent_mut(grenade).unwrap();
+        v.velocity = Vec3::ZERO;
+        v.origin = Vec3::ZERO;
+        v.dmgtime = 0.0;
+        v.nextthink = at;
+        max_speed
+    });
+    assert!(before > 1.0 && before < 900.0, "{before}");
+    b.step(60);
+    b.run(move |game, eng| {
+        assert!(!game.state().players[1].as_ref().unwrap().alive);
+        let v = eng.ent(eng.client_edict(1)).unwrap();
+        assert!(
+            approx3(v.velocity, Vec3::new(400.0, 0.0, 375.0), 1.0),
+            "{:?}",
+            v.velocity
+        );
+    });
+    // `PlayerDeathThink` packs the weapons a tenth of a second after the death.
+    b.step(200);
+    b.run(move |game, eng| {
+        assert!(game.carried_weapons(1).is_empty());
+        assert_eq!(eng.ent(eng.client_edict(1)).unwrap().max_speed, before);
+    });
+}

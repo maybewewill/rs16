@@ -13,6 +13,10 @@
 //! park X Y             where the observer walks to (repeatable)
 //! expect weapon ID     the run is void unless the player held this weapon id
 //! expect damage        the run is void unless the player lost health
+//! map NAME             play on this map instead of de_dust2
+//! other t|ct           the observer's team; it may differ from the player's
+//! othersync N          netchan sequence of the observer's packet of command 0
+//! cvar NAME VALUE BACK a server setting for this script, and what it is set back to
 //! ```
 //!
 //! Timeline:
@@ -26,12 +30,15 @@
 //! cmd TEXT             string command, sent with the next command
 //! weapon NAME          `weapon_NAME` and `weaponselect` with the next command
 //! repeat N ... end
+//! other WHAT ...       `hold`, `release`, `look`, `turn`, `cmd` or `weapon` of the observer,
+//!                      from the next command on
+//! other tap B.. N      the observer holds the buttons for the next N commands
 //! ```
 //!
 //! Buttons: attack attack2 reload jump duck use forward back left right, and the modifier
 //! `walk` (the walk key: smaller move values, no button bit).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cs_proto48::delta::GoldSrcUserCmd;
 
@@ -121,6 +128,8 @@ pub type Waypoint = (f32, f32, Option<f32>);
 pub struct Step {
     pub cmd: GoldSrcUserCmd,
     pub strings: Vec<String>,
+    /// The observer's command and string commands of the same moment.
+    pub other: (GoldSrcUserCmd, Vec<String>),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -130,6 +139,12 @@ pub struct Script {
     pub goto: Vec<Waypoint>,
     pub park: Vec<Waypoint>,
     pub expect: Vec<Expect>,
+    pub map: Option<String>,
+    /// The observer's team; the player's when `None`.
+    pub other_team: Option<Team>,
+    pub other_sync: Option<u32>,
+    /// Name, value during the script, value afterwards.
+    pub cvars: Vec<[String; 3]>,
     /// The timeline, one entry per user command.
     pub steps: Vec<Step>,
 }
@@ -143,6 +158,8 @@ struct Input {
     turn: (f32, f32),
     strings: Vec<String>,
     select: u8,
+    /// Buttons held for a number of further commands.
+    taps: BTreeMap<String, usize>,
 }
 
 fn button(name: &str) -> Option<u16> {
@@ -163,8 +180,9 @@ fn button(name: &str) -> Option<u16> {
 }
 
 impl Input {
-    fn emit(&mut self) -> Step {
-        let held = |n: &str| self.held.contains(n);
+    fn emit(&mut self) -> (GoldSrcUserCmd, Vec<String>) {
+        let taps = &self.taps;
+        let held = |n: &str| self.held.contains(n) || taps.contains_key(n);
         let speed = if held("walk") { WALK_SPEED } else { MOVE_SPEED };
         let axis = |plus: &str, minus: &str| {
             speed * f32::from(i8::from(held(plus)) - i8::from(held(minus)))
@@ -179,6 +197,7 @@ impl Input {
             buttons: self
                 .held
                 .iter()
+                .chain(self.taps.keys())
                 .filter_map(|n| button(n))
                 .fold(0, |a, b| a | b),
             weaponselect: std::mem::take(&mut self.select),
@@ -186,10 +205,53 @@ impl Input {
         };
         self.pitch += self.turn.0;
         self.yaw = (self.yaw + self.turn.1).rem_euclid(360.0);
-        Step {
-            cmd,
-            strings: std::mem::take(&mut self.strings),
+        self.taps.retain(|_, left| {
+            *left -= 1;
+            *left > 0
+        });
+        (cmd, std::mem::take(&mut self.strings))
+    }
+
+    /// The lines that change the input and send nothing by themselves; `false` for others.
+    fn change(&mut self, word: &str, rest: &[&str]) -> Result<bool, String> {
+        match word {
+            "hold" => self.held.extend(buttons(rest)?),
+            "release" => {
+                if rest == ["all"] {
+                    self.held.clear();
+                } else {
+                    for b in buttons(rest)? {
+                        self.held.remove(&b);
+                    }
+                }
+            }
+            "look" => {
+                self.pitch = float(rest.first().copied())?;
+                self.yaw = float(rest.get(1).copied())?;
+            }
+            "turn" => {
+                self.turn = (float(rest.first().copied())?, float(rest.get(1).copied())?);
+            }
+            "cmd" => {
+                let text = rest.join(" ");
+                if text.is_empty() || text.len() > 255 {
+                    return Err("cmd needs 1 to 255 bytes".to_string());
+                }
+                self.strings.push(text);
+            }
+            "weapon" => {
+                let name = rest.first().copied().unwrap_or("");
+                let id = WEAPONS
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .ok_or_else(|| format!("unknown weapon `{name}`"))?
+                    .1;
+                self.strings.push(format!("weapon_{name}"));
+                self.select = id;
+            }
+            _ => return Ok(false),
         }
+        Ok(true)
     }
 }
 
@@ -221,13 +283,41 @@ fn buttons(words: &[&str]) -> Result<Vec<String>, String> {
         .collect()
 }
 
-fn wait(input: &mut Input, n: usize, steps: &mut Vec<Step>) -> Result<(), String> {
+fn team(name: Option<&str>) -> Result<Team, String> {
+    match name {
+        Some("t") => Ok(Team::Terrorist),
+        Some("ct") => Ok(Team::Ct),
+        other => Err(format!("unknown team {other:?}")),
+    }
+}
+
+/// A map or cvar word that goes into a console line: nothing that could end it or start another.
+fn console_word(word: Option<&str>) -> Result<String, String> {
+    let word = word.ok_or("a word is missing")?;
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
+    if word.chars().all(plain) {
+        Ok(word.to_string())
+    } else {
+        Err(format!("not a plain word: {word}"))
+    }
+}
+
+fn wait(
+    input: &mut Input,
+    other: &mut Input,
+    n: usize,
+    steps: &mut Vec<Step>,
+) -> Result<(), String> {
     if steps.len().saturating_add(n) > MAX_COMMANDS {
         return Err(format!("more than {MAX_COMMANDS} commands"));
     }
     for _ in 0..n {
-        let step = input.emit();
-        steps.push(step);
+        let (cmd, strings) = input.emit();
+        steps.push(Step {
+            cmd,
+            strings,
+            other: other.emit(),
+        });
     }
     Ok(())
 }
@@ -248,6 +338,7 @@ pub fn parse(text: &str) -> Result<Script, String> {
         ..Script::default()
     };
     let mut input = Input::default();
+    let mut other = Input::default();
     let mut timeline = false;
     // Open `repeat` blocks: index of the first line of the block and passes left.
     let mut stack: Vec<(usize, usize)> = Vec::new();
@@ -262,17 +353,30 @@ pub fn parse(text: &str) -> Result<Script, String> {
         }
         let fail = |e: String| format!("line {line}: {e}");
         let (word, rest) = (words[0], &words[1..]);
-        if matches!(word, "team" | "sync" | "goto" | "park" | "expect") {
+        if matches!(
+            word,
+            "team" | "sync" | "goto" | "park" | "expect" | "map" | "othersync" | "cvar"
+        ) || (word == "other" && matches!(rest, ["t" | "ct"]))
+        {
             if timeline {
                 return Err(fail(format!("`{word}` after the timeline began")));
             }
             match word {
-                "team" => {
-                    script.team = match rest.first().copied() {
-                        Some("t") => Team::Terrorist,
-                        Some("ct") => Team::Ct,
-                        other => return Err(fail(format!("unknown team {other:?}"))),
-                    }
+                "team" => script.team = team(rest.first().copied()).map_err(fail)?,
+                "other" => script.other_team = Some(team(rest.first().copied()).map_err(fail)?),
+                "map" => script.map = Some(console_word(rest.first().copied()).map_err(fail)?),
+                "othersync" => {
+                    script.other_sync = Some(number(rest.first().copied()).map_err(fail)?);
+                }
+                "cvar" => {
+                    let word = |i: usize| console_word(rest.get(i).copied());
+                    let line = [word(0), word(1), word(2)];
+                    let [name, value, back] = line;
+                    script.cvars.push([
+                        name.map_err(fail)?,
+                        value.map_err(fail)?,
+                        back.map_err(fail)?,
+                    ]);
                 }
                 "sync" => script.sync = number(rest.first().copied()).map_err(fail)?,
                 "goto" | "park" => {
@@ -295,20 +399,31 @@ pub fn parse(text: &str) -> Result<Script, String> {
             continue;
         }
         timeline = true;
+        if input.change(word, rest).map_err(fail)? {
+            continue;
+        }
         match word {
+            "other" => {
+                let (what, rest) = rest
+                    .split_first()
+                    .ok_or_else(|| fail("`other` needs what the observer does".to_string()))?;
+                if *what == "tap" {
+                    let (count, names) = rest
+                        .split_last()
+                        .ok_or_else(|| fail("tap needs buttons and a count".to_string()))?;
+                    let n: usize = number(Some(count)).map_err(fail)?;
+                    if n == 0 {
+                        return Err(fail("tap needs at least 1".to_string()));
+                    }
+                    let names = buttons(names).map_err(fail)?;
+                    other.taps.extend(names.into_iter().map(|b| (b, n)));
+                } else if !other.change(what, rest).map_err(fail)? {
+                    return Err(fail(format!("unknown line `other {what}`")));
+                }
+            }
             "wait" => {
                 let n = number(rest.first().copied()).map_err(fail)?;
-                wait(&mut input, n, &mut script.steps).map_err(fail)?;
-            }
-            "hold" => input.held.extend(buttons(rest).map_err(fail)?),
-            "release" => {
-                if rest == ["all"] {
-                    input.held.clear();
-                } else {
-                    for b in buttons(rest).map_err(fail)? {
-                        input.held.remove(&b);
-                    }
-                }
+                wait(&mut input, &mut other, n, &mut script.steps).map_err(fail)?;
             }
             "press" => {
                 let (count, names) = rest
@@ -317,37 +432,10 @@ pub fn parse(text: &str) -> Result<Script, String> {
                 let n = number(Some(count)).map_err(fail)?;
                 let names = buttons(names).map_err(fail)?;
                 input.held.extend(names.iter().cloned());
-                wait(&mut input, n, &mut script.steps).map_err(fail)?;
+                wait(&mut input, &mut other, n, &mut script.steps).map_err(fail)?;
                 for b in &names {
                     input.held.remove(b);
                 }
-            }
-            "look" => {
-                input.pitch = float(rest.first().copied()).map_err(fail)?;
-                input.yaw = float(rest.get(1).copied()).map_err(fail)?;
-            }
-            "turn" => {
-                input.turn = (
-                    float(rest.first().copied()).map_err(fail)?,
-                    float(rest.get(1).copied()).map_err(fail)?,
-                );
-            }
-            "cmd" => {
-                let text = rest.join(" ");
-                if text.is_empty() || text.len() > 255 {
-                    return Err(fail("cmd needs 1 to 255 bytes".to_string()));
-                }
-                input.strings.push(text);
-            }
-            "weapon" => {
-                let name = rest.first().copied().unwrap_or("");
-                let id = WEAPONS
-                    .iter()
-                    .find(|(n, _)| *n == name)
-                    .ok_or_else(|| fail(format!("unknown weapon `{name}`")))?
-                    .1;
-                input.strings.push(format!("weapon_{name}"));
-                input.select = id;
             }
             "repeat" => {
                 let n: usize = number(rest.first().copied()).map_err(fail)?;
@@ -414,6 +502,25 @@ mod tests {
     }
 
     #[test]
+    fn the_observer_has_its_own_team_place_and_input() {
+        let s = parse(
+            "team t\nother ct\nmap de_nuke\nothersync 2000\n\
+             cvar sv_gravity 200 800\nlook 0 90\nother look 5 180\nother cmd usp\n\
+             other tap attack 2\npress jump 3\n",
+        )
+        .unwrap();
+        assert_eq!(s.other_team, Some(Team::Ct));
+        assert_eq!(s.map.as_deref(), Some("de_nuke"));
+        assert_eq!(s.other_sync, Some(2000));
+        assert_eq!(s.cvars[0], ["sv_gravity", "200", "800"]);
+        let buttons: Vec<u16> = s.steps.iter().map(|s| s.other.0.buttons).collect();
+        assert_eq!(buttons, [IN_ATTACK, IN_ATTACK, 0]);
+        assert_eq!(s.steps[0].other.0.viewangles.y, 180.0);
+        assert_eq!(s.steps[0].other.1, ["usp"]);
+        assert_eq!(s.steps[0].cmd.buttons, IN_JUMP);
+    }
+
+    #[test]
     fn walk_scales_the_move_and_repeat_nests() {
         let s = parse("hold forward walk\nrepeat 2\nrepeat 3\nwait 1\nend\npress jump 1\nend\n")
             .unwrap();
@@ -437,6 +544,8 @@ mod tests {
             ("weapon spoon", "unknown weapon"),
             ("look nan 0", "finite"),
             ("fly 1", "unknown line"),
+            ("other fly 1\nwait 1", "unknown line `other fly`"),
+            ("map a;quit\nwait 1", "plain word"),
         ] {
             let err = parse(text).unwrap_err();
             assert!(err.contains(needle), "{text:?}: {err}");

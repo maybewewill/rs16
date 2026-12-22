@@ -1,0 +1,24 @@
+# Slopes and stairs of de_aztec from the T spawn.
+team t
+map de_aztec
+sync 2500
+goto 2060 260 2
+park 2160 400
+
+look 0 180
+wait 150
+press forward 300
+wait 40
+look 0 90
+press forward 150
+look 0 -90
+press forward 250
+wait 40
+look 0 135
+hold forward
+repeat 5
+press jump 2
+wait 70
+end
+release forward
+wait 60

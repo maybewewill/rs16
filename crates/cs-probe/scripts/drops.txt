@@ -1,0 +1,33 @@
+# Weapons dropped while looking ahead, down, up and running, and the shield taken back.
+team t
+sync 1500
+goto -560 -800 1
+park -640 -800
+
+look 0 180
+wait 100
+cmd ak47
+wait 120
+cmd drop                 # level
+wait 90
+look 60 180              # down
+wait 5
+cmd galil
+wait 120
+cmd drop
+wait 90
+look -60 180             # up
+wait 5
+cmd sg552
+wait 120
+cmd drop
+wait 90
+look 0 90
+cmd mac10
+wait 120
+hold forward
+wait 40
+cmd drop                 # running
+wait 20
+release forward
+wait 100

@@ -1,0 +1,42 @@
+# Hits while running, jumping and ducked: the slow-down on hit and what it does to a run.
+team t
+sync 1500
+othersync 1750
+cvar mp_friendlyfire 1 0
+goto -560 -760 1
+park -900 -760 1
+expect damage
+
+look 0 180
+other look 2 0
+wait 150
+other cmd mac10
+wait 200
+hold forward             # towards the shooter
+wait 30
+other tap attack 12
+wait 40
+release forward
+hold back                # and away
+wait 45
+other tap attack 12
+wait 35
+release back
+wait 80
+press jump 3             # in the air
+wait 12
+other tap attack 3
+wait 80
+other look 4 0
+hold duck                # ducked
+wait 60
+other tap attack 3
+wait 40
+release duck
+wait 40
+hold right               # past the shooter
+wait 6
+other tap attack 3
+wait 14
+release right
+wait 60

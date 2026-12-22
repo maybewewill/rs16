@@ -55,6 +55,10 @@ fn weapon(game: &mut CsGame, id: WeaponId) -> &mut Weapon {
         .expect("the player carries the weapon")
 }
 
+fn w_next_reload(game: &mut CsGame, id: WeaponId) -> f32 {
+    weapon(game, id).next_reload
+}
+
 fn fov(game: &CsGame) -> u8 {
     game.player_weapon_state(0).unwrap().3
 }
@@ -435,17 +439,22 @@ fn shotgun_special_reload_and_pump() {
             assert_eq!(ammo, 20);
             weapon(game, id).next_primary_attack = -0.5;
 
-            // Stage 0: the start of the reload, 0.55 s on every timer.
+            // Stage 0: the start of the reload, 0.55 s on the timers. The player's own next
+            // action waits only for the XM1014 (mp.dll `0x10010a83`); the M3 sets its
+            // `m_flNextReload` instead (`0x1000a7f3`).
             press(game, eng, IN_RELOAD);
             let w = weapon(game, id);
             assert_eq!(w.in_special_reload, 1, "{id:?}");
             assert!(approx(w.time_weapon_idle, 0.55 - frame), "{id:?}");
             assert!(approx(w.next_secondary_attack, 0.55 - frame), "{id:?}");
             assert!(approx(w.next_primary_attack, 0.55 - frame), "{id:?}");
-            assert!(
-                approx(game.player_weapon_state(0).unwrap().0, 0.55 - frame),
-                "{id:?}"
-            );
+            let next_attack = game.player_weapon_state(0).unwrap().0;
+            if id == WeaponId::M3 {
+                assert_eq!(w_next_reload(game, id), 0.55);
+                assert!(next_attack <= 0.0, "{next_attack}");
+            } else {
+                assert!(approx(next_attack, 0.55 - frame), "{next_attack}");
+            }
             assert_eq!(
                 eng.ent(eng.client_edict(0)).unwrap().weaponanim,
                 5,
@@ -526,6 +535,48 @@ fn shotgun_special_reload_and_pump() {
             "{}",
             w.next_primary_attack
         );
+    });
+}
+
+/// `CM3::Reload` and `CXM1014::Reload` wait for the idle timer in the last stage too, so a held
+/// reload key loads no faster than the shell animation.
+#[test]
+fn a_held_reload_key_does_not_load_the_shells_faster() {
+    let mut b = arena(300.0, 0.0);
+    b.run(|game, eng| {
+        for (id, shell) in [(WeaponId::M3, 0.45_f32), (WeaponId::Xm1014, 0.3)] {
+            arm(game, eng, id, 2, 20);
+            weapon(game, id).next_primary_attack = -0.5;
+            let mut loaded = Vec::new();
+            let mut clip = 2;
+            for n in 0..300 {
+                press(game, eng, IN_RELOAD);
+                if weapon(game, id).clip != clip {
+                    clip = weapon(game, id).clip;
+                    loaded.push(n);
+                }
+            }
+            assert!(loaded.len() >= 3, "{id:?}: {loaded:?}");
+            let least = (shell / 0.01) as i32;
+            for pair in loaded.windows(2) {
+                assert!(pair[1] - pair[0] >= least, "{id:?}: {loaded:?}");
+            }
+        }
+    });
+}
+
+/// The idle animation of the shotguns plays once and is followed by a wait of 20 s.
+#[test]
+fn a_shotgun_idle_waits_twenty_seconds() {
+    let mut b = arena(300.0, 0.0);
+    b.run(|game, eng| {
+        for id in [WeaponId::M3, WeaponId::Xm1014] {
+            arm(game, eng, id, 5, 20);
+            weapon(game, id).time_weapon_idle = -0.001;
+            press(game, eng, 0);
+            let idle = weapon(game, id).time_weapon_idle;
+            assert!(approx(idle, 20.0 - eng.frametime()), "{id:?}: {idle}");
+        }
     });
 }
 

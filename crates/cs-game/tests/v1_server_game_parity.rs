@@ -44,10 +44,11 @@ fn find_by_targetname(eng: &EngineApi<'_>, name: &str) -> Vec<EdictId> {
 }
 
 /// Track 2.1.a, 2.1.b & 2.1.d on real `de_dust2`:
-/// - Dropping an AK47 while walking forward (`250 u/s`) & looking down `+60°` throws downward
-///   (`velocity.z < 0.0`, NOT upward!) and spawns a persistent `weaponbox` resting on the floor
+/// - Dropping an AK47 while walking forward (`250 u/s`) & looking down `+60°` throws upward
+///   (`velocity.z > 0.0`: retail passes `pev->angles`, whose pitch is `-view / 3`, to
+///   `UTIL_MakeVectors`, mp.dll `0x10095a38`; measured on the retail server) and spawns a persistent `weaponbox` resting on the floor
 ///   in front of the player (zero instant self-pickup deletion!).
-/// - After stepping away past `0.6s` and returning onto the box, the thrower cleanly re-equips it.
+/// - After stepping away and returning onto the box, the thrower cleanly re-equips it.
 /// - Dropping onto a `SOLID_BSP` `func_wall` crate sets `FL_ONGROUND` and widens the `32x32x16`
 ///   touch box.
 #[test]
@@ -89,12 +90,13 @@ fn dust2_drop_ak47_walking_forward_looking_down_persists_and_re_equips() {
     });
 
     assert!(
-        start_vel.z < -50.0,
-        "looking down +60 deg must throw weaponbox downward, got velocity {start_vel:?}"
+        start_vel.z > 50.0,
+        "looking down +60 deg throws the weaponbox upward, got velocity {start_vel:?}"
     );
 
-    // Keep walking forward at 250 u/s for 30 frames (0.3s) — weaponbox must NOT be eaten by thrower!
-    for _ in 0..30 {
+    // Keep walking forward at 250 u/s for 62 frames (0.62 s, thrown up it flies 0.56 s) —
+    // weaponbox must NOT be eaten by thrower!
+    for _ in 0..62 {
         b.probe.queue_cmd(GoldSrcUserCmd {
             msec: 10,
             viewangles: Vec3::new(60.0, yaw, 0.0),
@@ -122,7 +124,7 @@ fn dust2_drop_ak47_walking_forward_looking_down_persists_and_re_equips() {
         "dropped AK47 should lie in front of player"
     );
 
-    // Step away from the weaponbox and wait past 0.6s so drop_guard clears.
+    // Step away from the weaponbox for 0.7 s.
     b.run(move |game, eng| {
         game.place_player(eng, 0, box_pos + Vec3::new(0.0, 0.0, 120.0));
     });
@@ -136,7 +138,7 @@ fn dust2_drop_ak47_walking_forward_looking_down_persists_and_re_equips() {
         game.touch(eng, drop_box, p0);
         assert!(
             game.carried_weapons(0).contains(&WeaponId::Ak47),
-            "thrower should re-equip AK47 after separating and waiting >0.6s"
+            "thrower should re-equip AK47 after coming back to it"
         );
         assert!(
             eng.ent(drop_box).is_none(),

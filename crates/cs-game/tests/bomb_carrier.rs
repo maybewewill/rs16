@@ -354,7 +354,7 @@ fn only_terrorists_pick_up_the_bomb() {
     b.run(|game, eng| {
         game.client_command(eng, 0, &["drop".to_string(), "weapon_c4".to_string()]);
     });
-    // Let the dropped box settle, separate from thrower, and clear the 0.6s drop guard.
+    // Let the dropped box settle, away from the thrower.
     let box_id = find_class(&mut b, "weaponbox")[0];
     b.run(move |_, eng| {
         let world = eng.world();

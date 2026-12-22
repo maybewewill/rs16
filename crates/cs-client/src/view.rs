@@ -779,6 +779,8 @@ pub struct PlayerGaitState {
     pub estimate_from_origin: bool,
     /// `curstate.velocity` for the `cl_gaitestimation 0` path.
     pub entity_velocity: Vec3,
+    /// `curstate.sequence`: from 101 on (the deaths) the legs follow the body at once.
+    pub sequence: i32,
 }
 
 impl PlayerGaitState {
@@ -792,6 +794,7 @@ impl PlayerGaitState {
             last_gait_seq: gait_seq,
             estimate_from_origin: true,
             entity_velocity: Vec3::ZERO,
+            sequence: 0,
         }
     }
 }
@@ -848,10 +851,16 @@ pub fn studio_estimate_gait(st: &mut PlayerGaitState, origin: Vec3, angles_y: f3
         est_vel.z = 0.0;
         st.gait_movement = est_vel.length() * dt;
     }
-    if est_vel.x == 0.0 && est_vel.y == 0.0 {
+    // `client.dll` `0x1004b7c0`.
+    if st.sequence >= 101 {
+        st.gait_yaw = angles_y;
+        if est_vel.x == 0.0 && est_vel.y == 0.0 {
+            st.gait_movement = 0.0;
+        }
+    } else if est_vel.x == 0.0 && est_vel.y == 0.0 {
         let mut yaw_diff = wrap_angle_180(angles_y - st.gait_yaw);
         let yaw = yaw_diff;
-        if (-5.0..=5.0).contains(&yaw) {
+        if yaw > -5.0 && yaw < 5.0 {
             st.yaw_modifier = 0.05;
         } else if !(-90.0..=90.0).contains(&yaw) {
             st.yaw_modifier = 3.5;
@@ -861,7 +870,7 @@ pub fn studio_estimate_gait(st: &mut PlayerGaitState, origin: Vec3, angles_y: f3
         } else {
             yaw_diff *= dt;
         }
-        if yaw_diff.abs() < 0.05 {
+        if yaw_diff.abs() < 0.1 {
             yaw_diff = 0.0;
         }
         st.gait_yaw = wrap_angle_180(st.gait_yaw + yaw_diff);
@@ -2514,8 +2523,19 @@ impl ViewBuilder {
             eye = death_eye;
             placed = Some(death_ang);
         } else if using_view_entity || (observer_mode != 0 && !in_death_cam) {
-            // Free look and the overview, or a camera entity that is not in the frame.
-            eye += Vec3::splat(0.03125);
+            // Free look and the overview, or a camera entity that is not in the frame: exactly the
+            // origin (`client.dll` `0x1006bdb0`). Only the normal view (`0x1006ab20`) adds a view
+            // height and a 1/32 unit.
+            if !using_view_entity {
+                let at = match (prediction, cd) {
+                    (Some(p), _) if p.predicted => p.simorg,
+                    (_, Some(c)) => c.origin,
+                    _ => eye,
+                };
+                if at.is_finite() {
+                    eye = at;
+                }
+            }
             placed = Some(view_angles);
         } else {
             let (simorg, viewheight, simvel, onground, waterlevel) = match (prediction, cd) {
@@ -4545,6 +4565,7 @@ impl ViewBuilder {
                 gait_state.estimate_from_origin = self.gait_estimation;
                 // `entity_state_t` carries no velocity on the wire: `curstate.velocity` is zero.
                 gait_state.entity_velocity = Vec3::ZERO;
+                gait_state.sequence = r.sequence;
                 let (gait_yaw, blending, controllers, gait_frame) = studio_process_gait_for_blends(
                     gait_state,
                     e.origin,
@@ -8819,6 +8840,19 @@ mod tests {
         );
     }
 
+    /// `client.dll` `0x1006bdb0`: the roaming camera and the map views stand on the origin, without
+    /// the view height and the 1/32 unit of the normal view.
+    #[test]
+    fn free_look_stands_exactly_on_the_origin() {
+        for mode in [3, 5] {
+            let angles = Vec3::new(12.0, 34.0, 0.0);
+            let mut builder = ViewBuilder::new();
+            let fv = observer_frame(&mut builder, &[], [mode, 0, 0], false, angles);
+            assert_eq!(fv.refdef.eye, Vec3::new(10.0, 20.0, 30.0), "mode {mode}");
+            assert_eq!(fv.refdef.angles, angles, "mode {mode}");
+        }
+    }
+
     /// `client.dll` `0x1006c840`: the own death is watched from behind the own body.
     #[test]
     fn the_death_camera_leaves_the_body_and_turns_to_the_killer() {
@@ -9321,6 +9355,31 @@ mod gap_141_conveyor_tests {
         off.entity_velocity = Vec3::new(200.0, 0.0, 50.0);
         studio_estimate_gait(&mut off, Vec3::new(20.0, 0.0, 0.0), 0.0, 0.05);
         assert!((off.gait_movement - 10.0).abs() < 1e-4);
+    }
+
+    /// A standing player turns the legs after the body. The numbers are those of the formula of
+    /// `client.dll` `0x1004b7c0`; a turn of less than 0.1 degrees in a frame is not made.
+    #[test]
+    fn standing_legs_follow_the_body_like_the_original() {
+        let turn = |sequence: i32, modifier: f32, from: f32, body: f32, dt: f32| {
+            let mut gait = PlayerGaitState::new(Vec3::ZERO, from, 0.0, 1);
+            gait.yaw_modifier = modifier;
+            gait.sequence = sequence;
+            studio_estimate_gait(&mut gait, Vec3::ZERO, body, dt);
+            (gait.gait_yaw, gait.yaw_modifier)
+        };
+        // Over 90 degrees: 100 * 0.01 * 3.5.
+        assert_eq!(turn(4, 0.05, 0.0, 100.0, 0.01), (3.5, 3.5));
+        // Under that the last speed stays: 40 * 0.01 * 3.5, and 40 * 0.04 * 0.05 = 0.08.
+        assert!((turn(4, 3.5, 0.0, 40.0, 0.01).0 - 1.4).abs() < 1e-5);
+        assert_eq!(turn(4, 0.05, 0.0, 40.0, 0.04).0, 0.0);
+        assert!((turn(4, 0.05, 0.0, 60.0, 0.04).0 - 0.12).abs() < 1e-5);
+        // Exactly 5 degrees does not slow the legs down.
+        assert_eq!(turn(4, 3.5, 0.0, 5.0, 0.01).1, 3.5);
+        assert_eq!(turn(4, 3.5, 0.0, 4.9, 0.01).1, 0.05);
+        // From sequence 101 on the legs are where the body is.
+        assert_eq!(turn(100, 3.5, 0.0, 40.0, 0.01).0, 1.4);
+        assert_eq!(turn(101, 3.5, 0.0, 40.0, 0.01).0, 40.0);
     }
 
     #[test]

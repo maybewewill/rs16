@@ -5,7 +5,9 @@ use cs_assets::scheme::SkyboxTextures;
 use glam::Mat4;
 use wgpu::util::DeviceExt;
 
-use crate::render::lighting::{TextureFilterMode, create_sampler};
+use crate::render::gamma::GammaTables;
+use crate::render::lighting::{TextureFilterMode, create_sampler, dither_byte};
+use crate::render::sky_bounds::SideBounds;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -18,7 +20,8 @@ struct SkyVertex {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct SkyUniforms {
     view_proj: [[f32; 4]; 4],
-    params: [f32; 4],            // gamma, texgamma, brightness, software_mode
+    params: [f32; 4],            // unused, unused, unused, software_mode
+    uv_map: [[f32; 4]; 6],       // per side: offset, scale (see `SideBounds::uv_map`)
     fog_color_density: [f32; 4], // rgb, density
 }
 
@@ -100,7 +103,8 @@ impl SkyboxRenderer {
             label: Some("sky_uniform_buf"),
             contents: bytemuck::bytes_of(&SkyUniforms {
                 view_proj: Mat4::IDENTITY.to_cols_array_2d(),
-                params: [2.5, 2.0, 1.0, 0.0],
+                params: [0.0; 4],
+                uv_map: [SideBounds::FULL.uv_map(); 6],
                 fog_color_density: [0.0; 4],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -197,6 +201,7 @@ impl SkyboxRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         sky: &SkyboxTextures,
+        gamma: &GammaTables,
     ) {
         self.face_views.clear();
         self.face_bgs.clear();
@@ -223,7 +228,7 @@ impl SkyboxRenderer {
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                &face.rgba,
+                &sky_picture(&face.rgba, gamma),
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(4 * face.width.max(1)),
@@ -257,22 +262,11 @@ impl SkyboxRenderer {
         queue: &wgpu::Queue,
         pass: &mut wgpu::RenderPass<'a>,
         sky_view_proj: Mat4,
-        gamma: f32,
-        texgamma: f32,
-        brightness: f32,
+        sides: &[SideBounds; 6],
         software_mode: bool,
         fog: Option<([f32; 3], f32)>,
     ) {
-        let _ = self.draw_counted(
-            queue,
-            pass,
-            sky_view_proj,
-            gamma,
-            texgamma,
-            brightness,
-            software_mode,
-            fog,
-        );
+        let _ = self.draw_counted(queue, pass, sky_view_proj, sides, software_mode, fog);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -281,23 +275,14 @@ impl SkyboxRenderer {
         queue: &wgpu::Queue,
         pass: &mut wgpu::RenderPass<'a>,
         sky_view_proj: Mat4,
-        gamma: f32,
-        texgamma: f32,
-        brightness: f32,
+        sides: &[SideBounds; 6],
         software_mode: bool,
         fog: Option<([f32; 3], f32)>,
     ) -> (usize, u64) {
         if self.face_bgs.len() != 6 {
             return (0, 0);
         }
-        let uniforms = sky_uniforms(
-            sky_view_proj,
-            gamma,
-            texgamma,
-            brightness,
-            software_mode,
-            fog,
-        );
+        let uniforms = sky_uniforms(sky_view_proj, sides, software_mode, fog);
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
         pass.set_pipeline(&self.pipeline);
@@ -313,6 +298,21 @@ impl SkyboxRenderer {
             std::mem::size_of::<SkyUniforms>() as u64,
         )
     }
+}
+
+/// The colour steps of a sky picture (`R_LoadSkys`, `hw.dll:0x10251740`, `gl_dither 1`): unlike an
+/// opaque texture it gets the `gl_dither` step first and the gamma table after it.
+fn sky_picture(rgba: &[u8], gamma: &GammaTables) -> Vec<u8> {
+    let mut out = rgba.to_vec();
+    for px in out.as_chunks_mut::<4>().0 {
+        for b in &mut px[..3] {
+            // 0xFC and up keep their value, without the table too.
+            if *b < 0xFC {
+                *b = gamma.texture_to_gamma(dither_byte(*b));
+            }
+        }
+    }
+    out
 }
 
 fn build_sky_pipeline(
@@ -427,20 +427,14 @@ pub fn goldsrc_sky_face_quads() -> [[[f32; 3]; 4]; 6] {
 /// Sky uniforms. Retail never fogs the sky box, so the fog density is always zero (GAP-143).
 fn sky_uniforms(
     sky_view_proj: Mat4,
-    gamma: f32,
-    texgamma: f32,
-    brightness: f32,
+    sides: &[SideBounds; 6],
     software_mode: bool,
     fog: Option<([f32; 3], f32)>,
 ) -> SkyUniforms {
     SkyUniforms {
         view_proj: sky_view_proj.to_cols_array_2d(),
-        params: [
-            gamma,
-            texgamma,
-            brightness,
-            if software_mode { 1.0 } else { 0.0 },
-        ],
+        params: [0.0, 0.0, 0.0, if software_mode { 1.0 } else { 0.0 }],
+        uv_map: sides.map(|s| s.uv_map()),
         fog_color_density: crate::render::fog::fog_uniform(
             fog,
             crate::render::fog::fog_application(crate::render::fog::FogDrawClass::Sky),
@@ -564,9 +558,7 @@ mod gap_143_tests {
     fn gap_143_sky_uniforms_carry_no_fog_so_no_horizon_haze_is_possible() {
         let u = sky_uniforms(
             Mat4::IDENTITY,
-            2.5,
-            2.0,
-            1.0,
+            &[SideBounds::FULL; 6],
             false,
             Some(([0.5, 0.5, 0.5], 0.01)),
         );

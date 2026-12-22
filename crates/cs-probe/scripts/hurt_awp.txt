@@ -1,0 +1,29 @@
+# An AWP in the leg, a Desert Eagle in the stomach, a Scout in the chest.
+team t
+sync 1500
+othersync 1750
+cvar mp_friendlyfire 1 0
+goto -600 -760 1
+park -900 -760 1
+expect damage
+
+look 0 180
+other look 7 0
+wait 20
+press forward 10         # turns the legs the way the player looks
+wait 120
+other cmd awp
+wait 200
+other tap attack2 2
+wait 60
+other tap attack 3
+wait 150
+other look 3 0
+other cmd deagle
+wait 200
+other tap attack 3
+wait 100
+cmd vest
+wait 40
+other tap attack 3
+wait 120
