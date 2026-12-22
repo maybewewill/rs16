@@ -33,7 +33,7 @@ evidence = "crates/cs-client/tests/phase8_render.rs::bsp_pvs_culling_and_dynamic
 [[item]]
 id = "render_bsp_alpha_test_and_texturemode"
 status = "tested"
-evidence = "crates/cs-client/tests/phase8_render.rs::texture_filter_modes_and_pot_mipmaps; crates/cs-client/src/render/lighting.rs::tests::texture_filter_modes_and_mipmaps_respect_pot_and_nearest_aniso"
+evidence = "crates/cs-client/tests/phase8_render.rs::texture_filter_modes_and_pot_mipmaps; crates/cs-client/src/render/lighting.rs::tests::texture_filter_modes_and_native_size_mipmaps"
 
 [[item]]
 id = "render_skybox_6face"
@@ -183,12 +183,12 @@ evidence = "crates/cs-clientcore/src/tempents.rs::tests::te_gunshots_blood_trace
 [[item]]
 id = "render_decals_wad_and_custom_sprays"
 status = "tested"
-evidence = "crates/cs-client/tests/phase8_render.rs::decals_wad_clipping_and_custom_sprays; crates/cs-client/src/render/decal_renderer.rs::tests::polygon_clip_bounds_uvs_to_unit_square"
+evidence = "crates/cs-client/tests/phase8_render.rs::decals_wad_clipping_and_custom_sprays; crates/cs-client/src/render/decal_place.rs::tests::a_decal_ends_at_the_edge_of_the_face"
 
 [[item]]
 id = "render_view_bob_roll_punch_and_lag"
 status = "tested"
-evidence = "crates/cs-client/tests/phase8_render.rs::view_bob_roll_punch_and_viewmodel_lag; crates/cs-client/src/view_effects.rs::tests::bob_and_roll_follow_goldsrc_bounds, viewmodel_lag_and_shake_behave_smoothly, bob_state_accumulates_only_grounded_freezes_airborne_and_resumes_without_snap, view_idle_and_viewmodel_angles_match_goldsrc_cycles; crates/cs-client/src/view.rs::tests::build_parts_nudges_vieworg_by_one_32nd_and_freezes_airborne_bob; crates/cs-client/src/render/mdl_renderer.rs::tests::viewmodel_transform_with_angles_applies_roll_and_righthand_mirror"
+evidence = "crates/cs-client/tests/phase8_render.rs::view_bob_roll_punch_and_viewmodel_lag; crates/cs-client/src/view_effects.rs::tests::the_view_set_up_matches_the_original_function_frame_by_frame, roll_follows_the_sideways_speed_up_to_the_server_limit, viewmodel_lag_and_shake_behave_smoothly, the_bob_clock_runs_in_the_air_and_stops_only_with_the_client_time, view_idle_and_viewmodel_angles_match_goldsrc_cycles; crates/cs-client/src/view.rs::tests::build_parts_nudges_vieworg_by_one_32nd_and_keeps_bobbing_in_the_air; crates/cs-client/src/render/mdl_renderer.rs::tests::viewmodel_transform_with_angles_applies_roll_and_righthand_mirror"
 
 [[item]]
 id = "render_screen_fade_and_shake"
@@ -208,7 +208,7 @@ evidence = "crates/cs-client/tests/phase8_render.rs::gamma_texgamma_brightness_o
 [[item]]
 id = "render_msaa_and_anisotropy"
 status = "tested"
-evidence = "crates/cs-client/tests/phase8_render.rs::msaa_and_anisotropy_pipeline_if_installed (4x MSAA rebuild_pipelines); crates/cs-client/src/render/lighting.rs::tests::texture_filter_modes_and_mipmaps_respect_pot_and_nearest_aniso"
+evidence = "crates/cs-client/tests/phase8_render.rs::msaa_and_anisotropy_pipeline_if_installed (4x MSAA rebuild_pipelines); crates/cs-client/src/render/lighting.rs::tests::texture_filter_modes_and_native_size_mipmaps"
 
 [[item]]
 id = "render_widescreen_fov_and_software_mode"

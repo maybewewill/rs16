@@ -2266,6 +2266,18 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         "Distance of the spectator chase camera",
     );
     reg.register(
+        "v_centermove",
+        "0.15",
+        CVarFlags::NONE,
+        "Seconds of walking before the view centres without mouse look",
+    );
+    reg.register(
+        "v_centerspeed",
+        "500",
+        CVarFlags::NONE,
+        "Speed of the view on its way back to level",
+    );
+    reg.register(
         "cl_waterdist",
         "4",
         CVarFlags::NONE,

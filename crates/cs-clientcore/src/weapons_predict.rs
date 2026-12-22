@@ -123,6 +123,8 @@ pub struct PredictWeaponExtras {
     pub burst_due: f32,
     /// The time the bomb began to arm at ([`run_weapon_step`] keeps it).
     pub c4_arm_start: f32,
+    /// The Glock's next `Deploy` plays its second draw animation (the caller throws the coin).
+    pub second_draw: bool,
 }
 
 impl Default for PredictWeaponExtras {
@@ -150,6 +152,7 @@ impl Default for PredictWeaponExtras {
             knife_fraction: 1.0,
             burst_due: 0.0,
             c4_arm_start: 0.0,
+            second_draw: false,
         }
     }
 }
@@ -1139,6 +1142,98 @@ fn emit_view_anim(
     }
 }
 
+/// `Deploy` of the rifles, the machine gun, the TMP and the P90 clears `m_iShotsFired`; the other
+/// weapons keep the server's count.
+fn deploy_forgets_shots(wid: i32) -> bool {
+    use weapon_id::*;
+    matches!(
+        wid,
+        AK47 | AUG | SG552 | M4A1 | FAMAS | GALIL | M249 | TMP | P90
+    )
+}
+
+/// `Holster` of the weapon in hand (`client.dll` `0x10012d60`, `0x1001bbc0`, `0x10017130`).
+fn holster(state: &mut LocalState, extras: &mut BTreeMap<i32, PredictWeaponExtras>) {
+    use weapon_id::*;
+    let wid = state.weapon.weapon_id;
+    let ex = extras.get_mut(&wid);
+    match wid {
+        KNIFE => {}
+        HEGRENADE | FLASHBANG | SMOKEGRENADE => {
+            if let Some(ex) = ex {
+                ex.grenade_start_throw = false;
+                ex.grenade_released = false;
+            }
+        }
+        C4 => {
+            if let Some(ex) = ex {
+                ex.c4_arming = false;
+            }
+        }
+        // The shell by shell reload (`m_fInSpecialReload`) stays until the server ends it.
+        _ => {
+            let slot = u8::try_from(wid).ok();
+            if let Some(w) = slot.and_then(|id| state.weapon.weapons.get_mut(&id)) {
+                w.m_f_in_reload = 0;
+            }
+        }
+    }
+}
+
+/// The model `Deploy` puts in the hands.
+pub fn view_model_for_weapon(wid: i32, holding_shield: bool) -> Option<&'static str> {
+    use weapon_id::*;
+    if holding_shield {
+        let shield = match wid {
+            P228 => "models/shield/v_shield_p228.mdl",
+            GLOCK18 => "models/shield/v_shield_glock18.mdl",
+            USP => "models/shield/v_shield_usp.mdl",
+            DEAGLE => "models/shield/v_shield_deagle.mdl",
+            FIVESEVEN => "models/shield/v_shield_fiveseven.mdl",
+            KNIFE => "models/shield/v_shield_knife.mdl",
+            HEGRENADE => "models/shield/v_shield_hegrenade.mdl",
+            FLASHBANG => "models/shield/v_shield_flashbang.mdl",
+            SMOKEGRENADE => "models/shield/v_shield_smokegrenade.mdl",
+            _ => "",
+        };
+        if !shield.is_empty() {
+            return Some(shield);
+        }
+    }
+    Some(match wid {
+        P228 => "models/v_p228.mdl",
+        SCOUT => "models/v_scout.mdl",
+        HEGRENADE => "models/v_hegrenade.mdl",
+        XM1014 => "models/v_xm1014.mdl",
+        C4 => "models/v_c4.mdl",
+        MAC10 => "models/v_mac10.mdl",
+        AUG => "models/v_aug.mdl",
+        SMOKEGRENADE => "models/v_smokegrenade.mdl",
+        ELITE => "models/v_elite.mdl",
+        FIVESEVEN => "models/v_fiveseven.mdl",
+        UMP45 => "models/v_ump45.mdl",
+        SG550 => "models/v_sg550.mdl",
+        GALIL => "models/v_galil.mdl",
+        FAMAS => "models/v_famas.mdl",
+        USP => "models/v_usp.mdl",
+        GLOCK18 => "models/v_glock18.mdl",
+        AWP => "models/v_awp.mdl",
+        MP5N => "models/v_mp5.mdl",
+        M249 => "models/v_m249.mdl",
+        M3 => "models/v_m3.mdl",
+        M4A1 => "models/v_m4a1.mdl",
+        TMP => "models/v_tmp.mdl",
+        G3SG1 => "models/v_g3sg1.mdl",
+        FLASHBANG => "models/v_flashbang.mdl",
+        DEAGLE => "models/v_deagle.mdl",
+        SG552 => "models/v_sg552.mdl",
+        AK47 => "models/v_ak47.mdl",
+        KNIFE => "models/v_knife.mdl",
+        P90 => "models/v_p90.mdl",
+        _ => return None,
+    })
+}
+
 /// Applies ReGameDLL_CS `DefaultDeploy` + weapon-specific `Deploy` state on weapon switch:
 /// immediately cancels zoom FOV, clears `resume_zoom` and pending reloads/bursts, updates
 /// `weaponanim` to the new weapon's deploy sequence, sets `time_weapon_idle = 1.5` so
@@ -1166,41 +1261,39 @@ pub fn apply_weapon_deploy_ex(
     let Some(spec) = weapon_spec(new_wid) else {
         return;
     };
+    holster(state, extras);
     state.weapon.weapon_id = new_wid;
     state.weapon.fov = DEFAULT_FOV;
     for ex in extras.values_mut() {
         ex.resume_zoom = false;
         ex.last_zoom = DEFAULT_FOV;
-        ex.burst_shots_fired = 0;
-        ex.burst_timer = 0.0;
-        ex.grenade_start_throw = false;
-        ex.grenade_released = false;
-        ex.c4_arming = false;
-        ex.c4_arm_elapsed = 0.0;
-        ex.c4_drop_anim_sent = false;
     }
-    let old = extras
-        .get(&new_wid)
-        .copied()
-        .unwrap_or_else(|| PredictWeaponExtras::for_weapon(new_wid));
-    let mut fresh = PredictWeaponExtras::for_weapon(new_wid);
-    if new_wid == weapon_id::SG550 {
-        fresh.accuracy = old.accuracy;
-    }
-    extras.insert(
-        new_wid,
-        PredictWeaponExtras {
-            last_fire: old.last_fire,
-            has_fired: old.has_fired,
-            time_since_fire: old.time_since_fire,
-            ..fresh
+    let ex = extras
+        .entry(new_wid)
+        .or_insert_with(|| PredictWeaponExtras::for_weapon(new_wid));
+    let second_draw = ex.second_draw;
+    let fresh = PredictWeaponExtras {
+        last_fire: ex.last_fire,
+        has_fired: ex.has_fired,
+        time_since_fire: ex.time_since_fire,
+        // A replayed attack still needs the trace of the first run.
+        knife_fraction: ex.knife_fraction,
+        ..PredictWeaponExtras::for_weapon(new_wid)
+    };
+    *ex = PredictWeaponExtras {
+        // Not set by `CSG550::Deploy`.
+        accuracy: if new_wid == weapon_id::SG550 {
+            ex.accuracy
+        } else {
+            fresh.accuracy
         },
-    );
-    for w in state.weapon.weapons.values_mut() {
-        w.m_f_in_reload = 0;
-        w.m_f_in_special_reload = 0;
-        w.m_i_weapon_state &= !WPNSTATE_SHIELD_DRAWN;
-    }
+        shots_fired: if deploy_forgets_shots(new_wid) {
+            0
+        } else {
+            ex.shots_fired
+        },
+        ..fresh
+    };
     let Ok(wid_u8) = u8::try_from(new_wid) else {
         return;
     };
@@ -1209,11 +1302,20 @@ pub fn apply_weapon_deploy_ex(
     if w.m_i_id == 0 {
         w.m_i_id = new_wid;
     }
-    if holding_shield && new_wid == weapon_id::USP {
-        w.m_i_weapon_state &= !WPNSTATE_USP_SILENCED;
+    match new_wid {
+        // The even rounds are in the left hand; an odd clip leaves the bit as it is.
+        weapon_id::ELITE if w.m_i_clip & 1 == 0 => w.m_i_weapon_state |= WPNSTATE_ELITE_LEFT,
+        weapon_id::USP if holding_shield => w.m_i_weapon_state &= !WPNSTATE_USP_SILENCED,
+        weapon_id::GLOCK18 if holding_shield => w.m_i_weapon_state &= !WPNSTATE_GLOCK18_BURST_MODE,
+        _ => {}
     }
+    w.m_i_weapon_state &= !WPNSTATE_SHIELD_DRAWN;
     let weapon_state = w.m_i_weapon_state;
-    let draw_seq = deploy_anim_for_weapon_ex(new_wid, weapon_state, holding_shield);
+    let draw_seq = if new_wid == weapon_id::GLOCK18 && !holding_shield && second_draw {
+        11
+    } else {
+        deploy_anim_for_weapon_ex(new_wid, weapon_state, holding_shield)
+    };
     // `CBasePlayerWeapon::DefaultDeploy`: keep `time_weapon_idle = 1.5` so `WeaponIdle` never
     // cuts off the draw sequence prematurely.
     w.m_fl_time_weapon_idle = 1.5;
@@ -1308,6 +1410,7 @@ pub fn run_weapon_step(
 ) {
     let time = time as f32;
     let dt = f32::from(cmd.msec) / 1000.0;
+    let in_hand = state.weapon.weapon_id;
     for slot in state.weapon.weapons.values().filter(|w| w.m_i_id != 0) {
         weapons
             .entry(slot.m_i_id)
@@ -1343,7 +1446,10 @@ pub fn run_weapon_step(
         out_sounds,
         out_view_anims,
     );
-    if let Some(ex) = weapons.get_mut(&state.weapon.weapon_id) {
+    for (_, ex) in weapons
+        .iter_mut()
+        .filter(|(id, _)| [in_hand, state.weapon.weapon_id].contains(id))
+    {
         if ex.has_fired && ex.time_since_fire == 0.0 {
             ex.last_fire = time;
         }
@@ -1391,8 +1497,51 @@ pub fn predict_weapon_step_ex(
     sync_weapon_data_from_extras(state, extras);
 }
 
+/// `HUD_WeaponsPostThink` (`client.dll` `0x10013d10`): the weapon in hand has its frame first,
+/// also in the command that selects another one; the new one only comes up.
 #[allow(clippy::too_many_arguments)]
 fn predict_weapon_step_inner(
+    state: &mut LocalState,
+    extras: &mut BTreeMap<i32, PredictWeaponExtras>,
+    cmd: &GoldSrcUserCmd,
+    old_buttons: u16,
+    random_seed: u32,
+    on_ground: bool,
+    ducking: bool,
+    runfuncs: bool,
+    cl_lw: bool,
+    out_events: &mut Vec<PredictedWeaponEvent>,
+    out_sounds: &mut Vec<PredictedSound>,
+    out_view_anims: &mut Vec<PredictedViewAnim>,
+) {
+    item_post_frame(
+        state,
+        extras,
+        cmd,
+        old_buttons,
+        random_seed,
+        on_ground,
+        ducking,
+        runfuncs,
+        cl_lw,
+        out_events,
+        out_sounds,
+        out_view_anims,
+    );
+    let selected = i32::from(cmd.weaponselect);
+    let owned = state
+        .weapon
+        .weapons
+        .get(&cmd.weaponselect)
+        .is_some_and(|w| w.m_i_id == selected);
+    if selected != 0 && owned && selected != state.weapon.weapon_id {
+        let emit_fx = runfuncs && cl_lw;
+        apply_weapon_deploy_ex(state, extras, selected, true, emit_fx, out_view_anims);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn item_post_frame(
     state: &mut LocalState,
     extras: &mut BTreeMap<i32, PredictWeaponExtras>,
     cmd: &GoldSrcUserCmd,
@@ -1412,18 +1561,7 @@ fn predict_weapon_step_inner(
     out_view_anims: &mut Vec<PredictedViewAnim>,
 ) {
     let emit_fx = runfuncs && cl_lw;
-    if cmd.weaponselect > 0 {
-        let sel = i32::from(cmd.weaponselect);
-        if sel != state.weapon.weapon_id && weapon_spec(sel).is_some() {
-            apply_weapon_deploy_ex(state, extras, sel, true, emit_fx, out_view_anims);
-        }
-    } else if state.prev_weapon_id != 0 && state.prev_weapon_id != state.weapon.weapon_id {
-        let cur = state.weapon.weapon_id;
-        apply_weapon_deploy_ex(state, extras, cur, false, emit_fx, out_view_anims);
-    }
-
     let wid = state.weapon.weapon_id;
-    state.prev_weapon_id = wid;
     let Some(spec) = weapon_spec(wid) else {
         return;
     };

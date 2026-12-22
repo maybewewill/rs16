@@ -281,6 +281,124 @@ pub struct FaceDlightInfo {
     pub bounds_max: Vec3,
 }
 
+/// One node of the tree that a dynamic light walks (`R_MarkLights`).
+#[derive(Debug, Clone, Copy)]
+struct DlightNode {
+    normal: Vec3,
+    dist: f32,
+    children: [i16; 2],
+    first_face: u32,
+    num_faces: u32,
+}
+
+/// The lightmapped faces and the node tree that decides which of them a light reaches.
+#[derive(Debug, Clone, Default)]
+pub struct FaceDlights {
+    infos: Vec<FaceDlightInfo>,
+    nodes: Vec<DlightNode>,
+    /// Root node and place of each drawn brush model.
+    roots: Vec<(i32, Vec3)>,
+    /// Index into `infos` per face of the map; `u32::MAX` for a face without a lightmap.
+    info_of_face: Vec<u32>,
+    /// Entries of `infos` that no node holds (maps without nodes): every light tries them.
+    outside_nodes: Vec<u32>,
+}
+
+impl std::ops::Deref for FaceDlights {
+    type Target = [FaceDlightInfo];
+
+    fn deref(&self) -> &[FaceDlightInfo] {
+        &self.infos
+    }
+}
+
+impl FaceDlights {
+    /// `R_MarkLights` (hw.dll 0x10241b10) for every light: a bit per light and face.
+    fn mark_lights(&self, dlights: &[BspDlight]) -> Vec<u32> {
+        let mut marks = vec![0u32; self.infos.len()];
+        for (bit, dl) in dlights.iter().take(32).enumerate() {
+            let mut mark = |info: u32| {
+                if let Some(face) = self.infos.get(info as usize)
+                    && face.light_reaches(dl)
+                {
+                    marks[info as usize] |= 1 << bit;
+                }
+            };
+            for &info in &self.outside_nodes {
+                mark(info);
+            }
+            for &(root, origin) in &self.roots {
+                let light = dl.origin - origin;
+                let mut open = vec![root];
+                // A damaged map may hold a loop.
+                let mut left = self.nodes.len();
+                while let Some(index) = open.pop() {
+                    let Some(node) = usize::try_from(index).ok().and_then(|i| self.nodes.get(i))
+                    else {
+                        continue;
+                    };
+                    if left == 0 {
+                        break;
+                    }
+                    left -= 1;
+                    let dist = light.dot(node.normal) - node.dist;
+                    if dist > dl.radius {
+                        open.push(i32::from(node.children[0]));
+                    } else if dist < -dl.radius {
+                        open.push(i32::from(node.children[1]));
+                    } else {
+                        for face in node.first_face..node.first_face + node.num_faces {
+                            if let Some(&info) = self.info_of_face.get(face as usize) {
+                                mark(info);
+                            }
+                        }
+                        open.push(i32::from(node.children[0]));
+                        open.push(i32::from(node.children[1]));
+                    }
+                }
+            }
+        }
+        marks
+    }
+}
+
+/// How a light falls on the plane of a face.
+struct LightOnFace {
+    /// The radius left at the plane.
+    rad: f32,
+    /// The same without the light's lowest level: how far it reaches along the face.
+    reach: f32,
+    /// The light in luxel units of the face, from its first luxel.
+    s: f32,
+    t: f32,
+}
+
+impl FaceDlightInfo {
+    /// `R_AddDynamicLights` (hw.dll 0x102473a0): the distance counts on both sides of the plane,
+    /// because the plane of about half of all faces points away from the room.
+    fn light_on_plane(&self, dl: &BspDlight) -> Option<LightOnFace> {
+        let light = dl.origin - self.model_origin;
+        let rad = dl.radius - (light.dot(self.plane_normal) - self.plane_dist).abs();
+        (dl.minlight <= rad).then(|| LightOnFace {
+            rad,
+            reach: rad - dl.minlight,
+            s: light.dot(self.s_vec) + self.s_shift - self.lm_min_s,
+            t: light.dot(self.t_vec) + self.t_shift - self.lm_min_t,
+        })
+    }
+
+    fn light_reaches(&self, dl: &BspDlight) -> bool {
+        self.light_on_plane(dl).is_some_and(|l| {
+            let (reach, s, t) = (l.reach as i32, l.s as i32, l.t as i32);
+            let extent = |luxels: u32| (luxels.max(1) as i32 - 1) * 16;
+            s > -reach
+                && t > -reach
+                && s <= reach + extent(self.rect.width)
+                && t <= reach + extent(self.rect.height)
+        })
+    }
+}
+
 impl LightmapAtlas {
     /// Recomputes atlas pixels for every face whose active lightstyle multipliers changed between
     /// `prev_values` and `style_values`, using GoldSrc `R_BuildLightMap` (`ref/gl/gl_rsurf.c:725-822`,
@@ -358,13 +476,13 @@ impl LightmapAtlas {
     }
 
     /// Recomputes lightmap atlas regions affected by style changes, gamma/overbright changes,
-    /// or CPU dynamic lights (`R_BuildLightMap` + `R_AddDynamicLights`, `ref/gl/gl_rsurf.c:569-822`,
-    /// read 2026-11-24).
+    /// or CPU dynamic lights (`R_BuildLightMap`, hw.dll 0x10247b50, and `R_AddDynamicLights`,
+    /// 0x102473a0).
     #[allow(clippy::too_many_arguments)]
     pub fn rebuild_with_dlights(
         &mut self,
         lighting: &[u8],
-        faces: &[FaceDlightInfo],
+        faces: &FaceDlights,
         style_values: &[f32; 64],
         prev_values: &[f32; 64],
         dlights: &[BspDlight],
@@ -379,6 +497,11 @@ impl LightmapAtlas {
         let lightscale = tables.lightscale(gl_overbright);
         let mut dirty = Vec::new();
         let mut blocklights = Vec::new();
+        let marks = if dlights.is_empty() {
+            Vec::new()
+        } else {
+            faces.mark_lights(dlights)
+        };
 
         for (i, face) in faces.iter().enumerate() {
             let r = &face.rect;
@@ -394,56 +517,8 @@ impl LightmapAtlas {
 
             let smax = r.width as usize;
             let tmax = r.height as usize;
-            let max_s = (smax.saturating_sub(1) as f32) * 16.0;
-            let max_t = (tmax.saturating_sub(1) as f32) * 16.0;
-
-            let mut dlight_hits = false;
-            if !dlights.is_empty() {
-                for dl in dlights {
-                    let r_dl = dl.radius;
-                    if dl.origin.x < face.bounds_min.x - r_dl
-                        || dl.origin.x > face.bounds_max.x + r_dl
-                        || dl.origin.y < face.bounds_min.y - r_dl
-                        || dl.origin.y > face.bounds_max.y + r_dl
-                        || dl.origin.z < face.bounds_min.z - r_dl
-                        || dl.origin.z > face.bounds_max.z + r_dl
-                    {
-                        continue;
-                    }
-                    let origin_l = dl.origin - face.model_origin;
-                    let dist = origin_l.dot(face.plane_normal) - face.plane_dist;
-                    if dist < 0.0 {
-                        continue;
-                    }
-                    let rad = dl.radius - dist;
-                    let minlight = rad - dl.minlight;
-                    if minlight <= 0.0 {
-                        continue;
-                    }
-                    let impact = origin_l - face.plane_normal * dist;
-                    let sl = impact.dot(face.s_vec) + face.s_shift - face.lm_min_s;
-                    let tl = impact.dot(face.t_vec) + face.t_shift - face.lm_min_t;
-                    let sd = if sl < 0.0 {
-                        -sl
-                    } else if sl > max_s {
-                        sl - max_s
-                    } else {
-                        0.0
-                    };
-                    let td = if tl < 0.0 {
-                        -tl
-                    } else if tl > max_t {
-                        tl - max_t
-                    } else {
-                        0.0
-                    };
-                    let oct_dist = sd.max(td) + 0.5 * sd.min(td);
-                    if oct_dist < minlight {
-                        dlight_hits = true;
-                        break;
-                    }
-                }
-            }
+            let lights = marks.get(i).copied().unwrap_or(0);
+            let dlight_hits = lights != 0;
 
             let was_lit = prev_dlight_faces[i];
             if !style_changed && !dlight_hits && !was_lit {
@@ -473,7 +548,7 @@ impl LightmapAtlas {
             }
 
             if dlight_hits {
-                add_dynamic_lights_to_blocklights(face, dlights, smax, tmax, &mut blocklights);
+                add_dynamic_lights(face, dlights, lights, smax, &mut blocklights);
             }
 
             if let Some(rect) = self.write_face_blocklights(r, &blocklights, lightscale, tables) {
@@ -514,55 +589,33 @@ impl LightmapAtlas {
     }
 }
 
-fn add_dynamic_lights_to_blocklights(
+/// `R_AddDynamicLights` (hw.dll 0x102473a0) for the lights whose bit is set in `marks`.
+fn add_dynamic_lights(
     face: &FaceDlightInfo,
     dlights: &[BspDlight],
+    marks: u32,
     smax: usize,
-    tmax: usize,
     blocklights: &mut [u32],
 ) {
-    const SAMPLE_SIZE: f32 = 16.0;
-    for dl in dlights {
-        let origin_l = dl.origin - face.model_origin;
-        let dist = origin_l.dot(face.plane_normal) - face.plane_dist;
-        if dist < 0.0 {
+    for (bit, dl) in dlights.iter().take(32).enumerate() {
+        if marks & (1 << bit) == 0 {
             continue;
         }
-        let rad = dl.radius - dist;
-        if rad < dl.minlight {
+        let Some(light) = face.light_on_plane(dl) else {
             continue;
-        }
-        let minlight = rad - dl.minlight;
-        let impact = origin_l - face.plane_normal * dist;
-        let sl = impact.dot(face.s_vec) + face.s_shift - face.lm_min_s;
-        let tl = impact.dot(face.t_vec) + face.t_shift - face.lm_min_t;
-
-        let half = (minlight + 1.0) / SAMPLE_SIZE;
-        let s0 = ((sl / SAMPLE_SIZE - half) as i32).max(0) as usize;
-        let s1 = ((sl / SAMPLE_SIZE + half) as i32).min(smax as i32 - 1);
-        let t0 = ((tl / SAMPLE_SIZE - half) as i32).max(0) as usize;
-        let t1 = ((tl / SAMPLE_SIZE + half) as i32).min(tmax as i32 - 1);
-        if s1 < s0 as i32 || t1 < t0 as i32 {
-            continue;
-        }
-
-        for t in t0..=(t1 as usize) {
-            let td = ((tl - SAMPLE_SIZE * t as f32) as i32).abs();
-            for s in s0..=(s1 as usize) {
-                let sd = ((sl - SAMPLE_SIZE * s as f32) as i32).abs();
-                let oct_dist = if sd > td {
-                    (sd + (td >> 1)) as f32
-                } else {
-                    (td + (sd >> 1)) as f32
-                };
-                if oct_dist < minlight {
-                    let contrib = ((rad - oct_dist) * 256.0) as i32;
-                    if contrib > 0 {
-                        let base = (s + t * smax) * 3;
-                        blocklights[base] += ((contrib as u32) * u32::from(dl.color[0])) / 256;
-                        blocklights[base + 1] += ((contrib as u32) * u32::from(dl.color[1])) / 256;
-                        blocklights[base + 2] += ((contrib as u32) * u32::from(dl.color[2])) / 256;
-                    }
+        };
+        for (index, luxel) in blocklights.chunks_exact_mut(3).enumerate() {
+            let sd = ((light.s - ((index % smax) * 16) as f32) as i32).abs();
+            let td = ((light.t - ((index / smax) * 16) as f32) as i32).abs();
+            let dist = if sd > td {
+                sd + (td >> 1)
+            } else {
+                td + (sd >> 1)
+            } as f32;
+            if light.reach > dist {
+                let add = ((light.rad - dist) * 256.0) as u32;
+                for (sum, &color) in luxel.iter_mut().zip(&dl.color) {
+                    *sum += (add * u32::from(color)) >> 8;
                 }
             }
         }
@@ -1172,9 +1225,9 @@ impl BspMap {
         out
     }
 
-    /// Reconstruct per-face lightmap rectangles alongside plane and LM-basis projection needed for
-    /// CPU `R_AddDynamicLights` (`ref/gl/gl_rsurf.c:569-663`, read 2026-11-24).
-    pub fn build_face_dlight_infos(&self) -> Vec<FaceDlightInfo> {
+    /// Per-face lightmap rectangles with the plane and the lightmap axes, and the node tree: what
+    /// the dynamic lights need.
+    pub fn build_face_dlight_infos(&self) -> FaceDlights {
         let draw_models = collect_brush_draw_models(&self.entities, &self.models);
         let mut packer = ShelfPacker::new(LIGHTMAP_ATLAS_SIZE, LIGHTMAP_ATLAS_SIZE);
         let _ = packer.alloc_rect(2, 2);
@@ -1264,7 +1317,48 @@ impl BspMap {
                 });
             }
         }
-        out
+        let nodes: Vec<DlightNode> = self
+            .nodes
+            .iter()
+            .map(|n| {
+                let plane = self.planes.get(n.plane as usize);
+                DlightNode {
+                    normal: plane.map_or(Vec3::ZERO, |p| p.normal),
+                    dist: plane.map_or(0.0, |p| p.dist),
+                    children: n.children,
+                    first_face: u32::from(n.first_face),
+                    num_faces: u32::from(n.num_faces),
+                }
+            })
+            .collect();
+        let mut info_of_face = vec![u32::MAX; self.faces.len()];
+        for (i, info) in out.iter().enumerate() {
+            info_of_face[info.rect.face_index] = i as u32;
+        }
+        let mut in_node = vec![false; self.faces.len()];
+        for n in &nodes {
+            for face in n.first_face..n.first_face + n.num_faces {
+                if let Some(slot) = in_node.get_mut(face as usize) {
+                    *slot = true;
+                }
+            }
+        }
+        let outside_nodes = (0..out.len() as u32)
+            .filter(|&i| !in_node[out[i as usize].rect.face_index])
+            .collect();
+        FaceDlights {
+            infos: out,
+            nodes,
+            roots: draw_models
+                .iter()
+                .map(|b| {
+                    let model = &self.models[b.model_index];
+                    (model.head_nodes[0], b.origin + model.origin)
+                })
+                .collect(),
+            info_of_face,
+            outside_nodes,
+        }
     }
 
     pub fn build_texture_anim_table(&self) -> TextureAnimTable {
@@ -3433,7 +3527,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn steam_de_dust2_dlight_dirty_faces_under_15_and_decal_bvh_under_50us() {
+    fn steam_de_dust2_dlight_dirty_faces_under_40_and_decal_bvh_under_50us() {
         let Some(vfs) = steam_bsp_vfs() else {
             return;
         };
@@ -3446,7 +3540,7 @@ mod tests {
             "expected >1000 lightmapped faces on de_dust2, got {}",
             dlight_infos.len()
         );
-        for info in &dlight_infos {
+        for info in dlight_infos.iter() {
             assert!(info.bounds_min.is_finite() && info.bounds_max.is_finite());
             assert!(
                 info.bounds_min.x <= info.bounds_max.x + 1e-3
@@ -3486,9 +3580,10 @@ mod tests {
             false,
         );
         let packed_bytes: usize = dirty.iter().map(|&(_, _, w, h)| (w * h * 4) as usize).sum();
+        // A light also reaches the faces that look away from it, as in the retail game.
         assert!(
-            !dirty.is_empty() && dirty.len() < 15,
-            "180u gunshot dlight on de_dust2 should mark 1..14 local faces dirty, got {}",
+            !dirty.is_empty() && dirty.len() < 40,
+            "180u gunshot dlight on de_dust2 should mark 1..39 local faces dirty, got {}",
             dirty.len()
         );
         assert!(
@@ -3621,6 +3716,117 @@ mod tests {
             render_indices: Vec::new(),
             batches: Vec::new(),
         }
+    }
+
+    /// Quad 0 of the fixture with a 5x5 lightmap, below a node tree of two planes.
+    fn lit_quad() -> BspMap {
+        let mut map = brush_fixture("");
+        map.lighting = vec![10; 5 * 5 * 3];
+        map.faces[0].styles = [0, 255, 255, 255];
+        map.faces[0].lightmap_offset = 0;
+        map.planes.push(Plane {
+            normal: Vec3::X,
+            dist: 100.0,
+            plane_type: 0,
+        });
+        let node = |plane, children, first_face, num_faces| Node {
+            plane,
+            children,
+            mins: [0; 3],
+            maxs: [0; 3],
+            first_face,
+            num_faces,
+        };
+        // The wall lies behind x = 100.
+        map.nodes = vec![node(1, [-1, 1], 0, 0), node(0, [-1, -1], 0, 2)];
+        map
+    }
+
+    fn light_quad(map: &mut BspMap, light: &BspDlight) -> usize {
+        let faces = map.build_face_dlight_infos();
+        assert_eq!(faces.len(), 1);
+        let styles = [1.0; 64];
+        map.lightmap_atlas = LightmapAtlas {
+            width: LIGHTMAP_ATLAS_SIZE,
+            height: LIGHTMAP_ATLAS_SIZE,
+            rgba: vec![0; (LIGHTMAP_ATLAS_SIZE * LIGHTMAP_ATLAS_SIZE * 4) as usize],
+            packed_faces: 1,
+        };
+        map.lightmap_atlas
+            .rebuild_with_dlights(
+                &map.lighting,
+                &faces,
+                &styles,
+                &styles,
+                std::slice::from_ref(light),
+                &mut Vec::new(),
+                &GammaTables::default(),
+                false,
+                false,
+            )
+            .len()
+    }
+
+    /// hw.dll 0x10241b10 and 0x102473a0 take the distance to the plane without its sign.
+    #[test]
+    fn a_light_reaches_a_face_from_both_sides_of_its_plane() {
+        let light = |z: f32| BspDlight {
+            origin: Vec3::new(32.0, 32.0, z),
+            radius: 100.0,
+            minlight: 0.0,
+            color: [255; 3],
+        };
+        let mut map = lit_quad();
+        assert_eq!(light_quad(&mut map, &light(40.0)), 1);
+        let front = map.lightmap_atlas.rgba.clone();
+        assert_eq!(light_quad(&mut map, &light(-40.0)), 1);
+        assert!(front == map.lightmap_atlas.rgba, "same light on both sides");
+        assert_eq!(light_quad(&mut map, &light(100.5)), 0);
+        assert_eq!(light_quad(&mut map, &light(-100.5)), 0);
+    }
+
+    #[test]
+    fn a_light_stops_at_the_node_planes() {
+        // A texture stretched to 1/4: along the face the light counts 4 times nearer.
+        let mut map = lit_quad();
+        map.texinfos[0].s_vec = Vec3::X * 0.25;
+        map.lighting = vec![10; 5 * 5 * 3];
+        let light = |x: f32| BspDlight {
+            origin: Vec3::new(x, 32.0, 1.0),
+            radius: 50.0,
+            minlight: 0.0,
+            color: [255; 3],
+        };
+        // 86 units from the edge of the face, but only 21 luxel units, and 50 behind x = 100.
+        assert_eq!(light_quad(&mut map, &light(150.0)), 1);
+        // One unit further the node plane keeps it on the other side.
+        assert_eq!(light_quad(&mut map, &light(151.0)), 0);
+    }
+
+    #[test]
+    fn a_light_adds_the_retail_amount_to_a_luxel() {
+        let mut face = lit_quad().build_face_dlight_infos()[0];
+        face.model_origin = Vec3::new(0.0, 0.0, 5.0);
+        let light = BspDlight {
+            origin: Vec3::new(40.0, 10.0, -25.0),
+            radius: 100.0,
+            minlight: 0.0,
+            color: [255, 20, 1],
+        };
+        let mut sums = vec![0; 5 * 5 * 3];
+        add_dynamic_lights(&face, &[light], 1, 5, &mut sums);
+        // Luxel (1, 2): 30 from the plane, |40 - 16| = 24 and |10 - 32| = 22 give 24 + 11 = 35.
+        let add = (100 - 30 - 35) * 256;
+        assert_eq!(
+            sums[(2 * 5 + 1) * 3..][..3],
+            [add * 255 / 256, add * 20 / 256, add / 256]
+        );
+        let mut dark = vec![0; 5 * 5 * 3];
+        add_dynamic_lights(&face, &[light], 0, 5, &mut dark);
+        assert!(
+            dark.iter().all(|&v| v == 0),
+            "the light did not mark the face"
+        );
     }
 
     const BRUSH_ENTS: &str = r#"

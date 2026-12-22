@@ -319,6 +319,14 @@ pub fn box_in_frustum(
         })
 }
 
+/// The cull of studio models on a server for one player (`hw.dll` `0x101f1ab0`): false only when
+/// the whole box is behind the eye.
+pub fn box_ahead(eye: Vec3, angles: Vec3, mins: Vec3, maxs: Vec3) -> bool {
+    let (forward, _, _) = crate::render::scene::angle_vectors(angles);
+    let (center, half) = ((mins + maxs) * 0.5 - eye, (maxs - mins) * 0.5);
+    center.dot(forward) + half.dot(forward.abs()) >= 0.0
+}
+
 /// Right-handed look-to view matrix mapping `dir` to `-Z` and `up` to `+Y` in view space.
 fn look_to_rh(eye: Vec3, dir: Vec3, up: Vec3) -> Mat4 {
     let f = dir.normalize();
@@ -513,6 +521,20 @@ mod tests {
                 assert!(rel(1.0 / p.y_axis.y, across * h / w) < 1e-4, "{w}x{h}");
             }
         }
+    }
+
+    #[test]
+    fn alone_on_the_server_only_boxes_behind_the_eye_are_culled() {
+        let eye = Vec3::new(5.0, 6.0, 7.0);
+        let at = |angles: Vec3, x: f32, y: f32| {
+            let (c, h) = (eye + Vec3::new(x, y, 0.0), Vec3::splat(16.0));
+            box_ahead(eye, angles, c - h, c + h)
+        };
+        // Far to the side, outside the four side planes.
+        assert!(at(Vec3::ZERO, 1.0, 5000.0));
+        assert!(at(Vec3::ZERO, -15.9, 5000.0));
+        assert!(!at(Vec3::ZERO, -16.1, 0.0));
+        assert!(at(Vec3::new(0.0, 180.0, 0.0), -16.1, 0.0));
     }
 
     #[test]

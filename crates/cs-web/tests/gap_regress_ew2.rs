@@ -845,7 +845,14 @@ fn gap_194_web_cvar_keybinds_and_all_cs16_standard_keys_dispatch_commands() {
             _ => false,
         };
         assert!(has_radio_menu, "{code} must open CS 1.6 radio menu");
-        assert!(st.on_key_event("Escape", "Escape", true, false, false, false, false, false));
+        // Escape leaves a text menu alone and opens the game menu; 0 closes it.
+        assert!(st.on_key_event("Digit0", "0", true, false, false, false, false, false));
+        let _ = step_until_view(&mut st, 4);
+        let closed = match &st.session {
+            SessionMode::Local { game, .. } => game.connection().fx().hud.menu.is_none(),
+            _ => false,
+        };
+        assert!(closed && !st.menu_ui.visible, "0 must close the radio menu");
     }
 
     // Buy NVG and toggle with KeyN (`nightvision`), buy with F1 (`autobuy`), F2 (`rebuy`), Comma (`buyammo1`), Period (`buyammo2`)

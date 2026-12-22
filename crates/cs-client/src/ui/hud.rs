@@ -1469,9 +1469,6 @@ pub struct HudExtrasContext<'a> {
     pub hud_deathnotice_time: f32,
     /// The kill feed is not drawn while the scoreboard is open.
     pub scoreboard_open: bool,
-    /// `hud_fastswitch` mode (`0` bar + confirm, `1` immediate for single-weapon slots, `2` always
-    /// immediate).
-    pub hud_fastswitch: i32,
     pub cl_radartype: bool,
     pub observer_mode: i32,
     pub con_color: [u8; 3],
@@ -1503,7 +1500,6 @@ impl Default for HudExtrasContext<'_> {
             hud_saytext_time: 5.0,
             hud_deathnotice_time: 6.0,
             scoreboard_open: false,
-            hud_fastswitch: 0,
             cl_radartype: false,
             observer_mode: 0,
             con_color: [255, 180, 30],
@@ -1530,7 +1526,6 @@ impl HudExtrasContext<'_> {
         if dnt.is_finite() {
             self.hud_deathnotice_time = dnt;
         }
-        self.hud_fastswitch = cvars.get_i32("hud_fastswitch").clamp(0, 2);
         self.cl_radartype = cvars.get_bool("cl_radartype");
         self.radar_visible = cvars.radar_visible();
         self.nvg_alpha = cvars.nvg_adjust().clamp(0, 255) as u8;
@@ -1618,13 +1613,14 @@ fn draw_cs16_hud_impl(
 
     // 1. Night vision overlay and the sniper scope mask (also active in `OBS_IN_EYE == 4`).
     let first_person_view = hud.alive || extras.observer_mode == 4;
-    if first_person_view && state.night_vision {
+    if state.night_vision {
         // `CHudNightVision::Draw` (client.dll 0x1005ce50): one full-screen `FillRGBA(50,225,50,alpha)`
-        // with the `nvgadjust` alpha (110 by default); no scanlines.
+        // with the `nvgadjust` alpha (110 by default). `FillRGBA` adds to the picture. The server
+        // switches it off at death and sets it for the player being watched.
         painter.rect_filled(
             screen,
             0.0,
-            Color32::from_rgba_unmultiplied(50, 225, 50, extras.nvg_alpha),
+            hud_additive_color(Color32::from_rgb(50, 225, 50), extras.nvg_alpha),
         );
     }
     if first_person_view && hud.scoped {
@@ -4732,7 +4728,7 @@ mod tests {
         let mut extras = HudExtrasContext::default();
         assert_eq!(
             nvg_fill(&extras),
-            vec![Color32::from_rgba_unmultiplied(50, 225, 50, 110)]
+            vec![Color32::from_rgb_additive(21, 97, 21)]
         );
         let mut cvars = cs_cvar::CVarRegistry::new_with_defaults();
         for _ in 0..3 {
@@ -4741,7 +4737,7 @@ mod tests {
         extras.apply_cvars(&cvars);
         assert_eq!(
             nvg_fill(&extras),
-            vec![Color32::from_rgba_unmultiplied(50, 225, 50, 140)]
+            vec![Color32::from_rgb_additive(27, 123, 27)]
         );
     }
 

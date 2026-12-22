@@ -404,6 +404,8 @@ pub struct WebInputState {
     pub gamepad_mask: u32,
     pub touch_axes: [f32; 2],
     pub touch_mask: u32,
+    /// The fire button of the gamepad or touch screen counts as released until it goes up.
+    fire_used: bool,
     pub pending_commands: Vec<String>,
     pub clock: CmdClock,
 }
@@ -429,9 +431,32 @@ impl WebInputState {
             gamepad_mask: 0,
             touch_axes: [0.0; 2],
             touch_mask: 0,
+            fire_used: false,
             pending_commands: Vec::new(),
             clock: CmdClock::default(),
         }
+    }
+
+    fn pad_fire(&mut self) -> bool {
+        let down = (self.gamepad_mask | self.touch_mask) & pad_bit::FIRE != 0;
+        self.fire_used &= down;
+        down && !self.fire_used
+    }
+
+    /// The attack button is down, or was pressed since the last command, by any device.
+    pub fn attack_down(&mut self) -> bool {
+        self.pad_fire()
+            || self.mouse1
+            || self.actions.contains("attack")
+            || self.impulse_actions.contains("attack")
+    }
+
+    /// The attack button counts as released until it is pressed again.
+    pub fn release_attack(&mut self) {
+        self.fire_used = self.pad_fire();
+        self.mouse1 = false;
+        self.actions.remove("attack");
+        self.impulse_actions.remove("attack");
     }
 
     pub fn clear_held(&mut self) {
@@ -703,6 +728,7 @@ impl WebInputState {
         }
 
         let mask = self.gamepad_mask | self.touch_mask;
+        let pad_fire = self.pad_fire();
         let mut combined_actions = self.actions.clone();
         if mask & pad_bit::DUCK != 0 {
             combined_actions.insert("duck".to_string());
@@ -720,7 +746,7 @@ impl WebInputState {
         let held = Held {
             actions: Some(&combined_actions),
             impulse_actions: Some(&self.impulse_actions),
-            mouse1: self.mouse1 || (mask & pad_bit::FIRE != 0),
+            mouse1: self.mouse1 || pad_fire,
             mouse2: self.mouse2 || (mask & pad_bit::ALTFIRE != 0),
         };
         let params = CmdParams {
@@ -785,6 +811,46 @@ mod tests {
         assert_ne!(cmd.buttons & button::FORWARD, 0);
         assert_ne!(cmd.buttons & button::JUMP, 0);
         assert_ne!(cmd.buttons & button::ATTACK, 0);
+    }
+
+    /// The click that takes a weapon from the bar does not fire, whatever device it comes from.
+    #[test]
+    fn a_used_attack_press_stays_out_of_the_command() {
+        let fires = |input: &mut WebInputState| {
+            let mut cam = Camera::default();
+            let cmd = input.build_usercmd(&mut cam, 0.01, 0.1, &MoveSpeeds::default(), 180.0);
+            cmd.buttons & button::ATTACK != 0
+        };
+        let press = |input: &mut WebInputState, device: u32| match device {
+            0 => input.on_mouse_button(0, true),
+            1 => {
+                input.actions.insert("attack".into());
+                input.impulse_actions.insert("attack".into());
+            }
+            _ => input.on_gamepad(0.0, 0.0, 0.0, 0.0, pad_bit::FIRE),
+        };
+        for device in 0..3 {
+            let mut input = WebInputState::new();
+            assert!(!input.attack_down());
+            press(&mut input, device);
+            assert!(input.attack_down());
+            input.release_attack();
+            assert!(!input.attack_down() && !fires(&mut input));
+            // A gamepad reports the held button again with every poll.
+            if device == 2 {
+                press(&mut input, device);
+                assert!(!fires(&mut input));
+                input.on_gamepad(0.0, 0.0, 0.0, 0.0, 0);
+                assert!(!fires(&mut input));
+            }
+            press(&mut input, device);
+            assert!(fires(&mut input), "the next press fires");
+        }
+        // A click between two commands counts.
+        let mut input = WebInputState::new();
+        input.on_mouse_button(0, true);
+        input.on_mouse_button(0, false);
+        assert!(input.attack_down());
     }
 
     #[test]

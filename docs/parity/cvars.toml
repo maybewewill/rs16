@@ -106,7 +106,7 @@ evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, 
 [[item]]
 id = "m_rawinput"
 status = "tested"
-evidence = "crates/cs-client/src/win_mouse.rs::tests, crates/cs-client/src/app.rs::tests::m_rawinput_selects_the_cursor_or_the_raw_counts. Accepted deviation: retail turns Windows pointer acceleration on while focused, this client never changes the Windows pointer settings"
+evidence = "crates/cs-client/src/win_mouse.rs::tests::samples_add_up_to_the_motion_and_leave_the_cursor_centred, a_flick_past_the_radius_is_banked_without_loss, the_cursor_is_confined_only_while_held; crates/cs-client/src/app.rs::tests::m_rawinput_selects_the_cursor_or_the_raw_counts. Accepted deviation: retail turns Windows pointer acceleration on while focused, this client never changes the Windows pointer settings"
 
 [[item]]
 id = "m_yaw"
@@ -1704,6 +1704,11 @@ status = "tested"
 evidence = "crates/cs-game/tests/player.rs::kill_command_kills_and_costs_a_frag"
 
 [[item]]
+id = "loadas8bit"
+status = "implemented"
+evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry; crates/cs-client/src/audio/native.rs::hisound_and_loadas8bit_reload_the_sounds; crates/cs-cvar/src/defaults.rs"
+
+[[item]]
 id = "lastdemo"
 status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
@@ -2594,6 +2599,11 @@ status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
+id = "snd_noextraupdate"
+status = "implemented"
+evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry; crates/cs-cvar/src/defaults.rs (registered with the default of hw.dll; the mixer runs on its own thread and does not read it)"
+
+[[item]]
 id = "snd_occlusion"
 status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-client/src/audio/mixer.rs; crates/cs-client/tests/phase18_stage1_walkthrough.rs"
@@ -3119,6 +3129,11 @@ status = "tested"
 evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-client/tests/phase9_sound.rs::voice_opus_native_loopback_jitter_and_plc"
 
 [[item]]
+id = "voice_fadeouttime"
+status = "implemented"
+evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry; crates/cs-client/src/audio/snd_mix.rs; crates/cs-cvar/src/defaults.rs"
+
+[[item]]
 id = "voice_forcemicrecord"
 status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
@@ -3137,6 +3152,16 @@ evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-cl
 id = "voice_modenable"
 status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
+
+[[item]]
+id = "voice_overdrive"
+status = "implemented"
+evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry; crates/cs-client/src/audio/snd_mix.rs; crates/cs-cvar/src/defaults.rs"
+
+[[item]]
+id = "voice_overdrivefadetime"
+status = "implemented"
+evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry; crates/cs-client/src/audio/snd_mix.rs; crates/cs-cvar/src/defaults.rs"
 
 [[item]]
 id = "voice_recordtofile"
@@ -3957,6 +3982,16 @@ evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, 
 id = "sv_stats"
 status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs::register_default_cvars (collect CPU usage stats, swds.dll/hw.dll)"
+
+[[item]]
+id = "v_centermove"
+status = "implemented"
+evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry; crates/cs-client/src/pitch_drift.rs; crates/cs-cvar/src/defaults.rs"
+
+[[item]]
+id = "v_centerspeed"
+status = "implemented"
+evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry; crates/cs-client/src/pitch_drift.rs; crates/cs-cvar/src/defaults.rs"
 
 [[item]]
 id = "v_dark"

@@ -2239,13 +2239,6 @@ impl WebClientState {
                         }
                     }
                     EngineAction::ToggleMenu => {
-                        let has_text_menu = self
-                            .with_hud(|h| {
-                                h.menu.as_ref().is_some_and(|m| {
-                                    !m.multipart && m.keys != 0 && !m.text.is_empty()
-                                })
-                            })
-                            .unwrap_or(false);
                         if self.console_ui.open {
                             self.console_ui.open = false;
                         } else if self.motd_ui.open {
@@ -2253,10 +2246,6 @@ impl WebClientState {
                         } else if self.buy_team_class_ui.is_open() {
                             self.buy_team_class_ui.close();
                             self.clear_vgui_menu();
-                        } else if has_text_menu {
-                            self.clear_text_menu();
-                        } else if let Some(snd) = self.weapon_menu.cancel() {
-                            self.play_ui_sound(snd.vfs_path());
                         } else if self.command_menu_ui.open {
                             self.command_menu_ui.set_open(false);
                         } else if self.player_list_ui.open {
@@ -2275,6 +2264,10 @@ impl WebClientState {
                             self.menu_ui.new_game_open = false;
                         } else if self.menu_ui.find_servers_open {
                             self.menu_ui.find_servers_open = false;
+                        } else if !self.menu_ui.visible
+                            && let Some(snd) = self.weapon_menu.cancel()
+                        {
+                            self.play_ui_sound(snd.vfs_path());
                         } else if self.is_session_active() {
                             self.menu_ui.visible = !self.menu_ui.visible;
                         }
@@ -2863,12 +2856,12 @@ impl WebClientState {
 
         // The attack button takes the weapon selected in the bar and does not fire.
         let mut weaponselect = 0;
-        let attack = self.input.actions.contains("attack");
+        let attack = self.input.attack_down();
         if let Some(step) = self
-            .on_weapon_menu(|menu, hud, _| menu.think(hud, attack))
+            .on_weapon_menu(|menu, hud, bits| menu.think(hud, bits, attack))
             .flatten()
         {
-            self.input.actions.remove("attack");
+            self.input.release_attack();
             weaponselect = self.apply_weapon_menu_step(step);
         }
 
@@ -3717,8 +3710,8 @@ impl WebClientState {
                     let n = if digit == 0 { 10 } else { digit };
                     self.send_stringcmd(&format!("menuselect {n}"));
                     self.clear_text_menu();
-                    return;
                 }
+                return;
             }
             if digit >= 1 {
                 let fastswitch = self.cvars.get_f32("hud_fastswitch");

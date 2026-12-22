@@ -3237,6 +3237,16 @@ mod tests {
     }
 
     #[test]
+    fn the_shader_holds_as_many_lights_as_the_pool() {
+        let shader = include_str!("shaders/bsp.wgsl");
+        let n = crate::render::lighting::MAX_DLIGHTS;
+        assert_eq!(MAX_BSP_DLIGHTS, n);
+        for field in ["dlight_pos_rad", "dlight_col"] {
+            assert!(shader.contains(&format!("{field}: array<vec4<f32>, {n}>")));
+        }
+    }
+
+    #[test]
     fn webgl2_limits_fit_lightmap_atlas() {
         let gl_limits = wgpu::Limits::downlevel_webgl2_defaults();
         assert!(

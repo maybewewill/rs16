@@ -232,6 +232,9 @@ fn all_28_weapons_emit_predicted_view_anims_only_on_first_prediction() {
         // `CHEGrenade::WeaponIdle` and its siblings idle only while the player carries ammo.
         state.vuser[3].y = 1.0;
         state.iuser[2] = PLAYER_CAN_SHOOT;
+        // Only a weapon the player has can be selected.
+        let owned = state.weapon.weapons.entry(wid as u8).or_default();
+        owned.m_i_id = wid;
         let mut extras = BTreeMap::new();
         let mut events = Vec::new();
         let mut sounds = Vec::new();

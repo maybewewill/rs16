@@ -9,7 +9,7 @@ use glam::Vec3;
 
 pub const MAX_DLIGHTS: usize = 32;
 pub const MAX_ELIGHTS: usize = 64;
-pub const MAX_GPU_DLIGHTS: usize = 16;
+pub const MAX_GPU_DLIGHTS: usize = MAX_DLIGHTS;
 pub const MAX_GPU_SPOTLIGHTS: usize = 4;
 
 /// All 6 GoldSrc `gl_texturemode` values.
@@ -328,7 +328,7 @@ pub fn upload_rgba_texture_mipmapped(
     )
 }
 
-/// Compact uniform buffer holding active world dynamic lights and spotlights (720 bytes).
+/// Compact uniform buffer holding active world dynamic lights and spotlights.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct GpuLightsUniform {
@@ -385,12 +385,13 @@ impl DLightPool {
         }
     }
 
+    /// `hw.dll` `0x101a2940`: a light goes out when its time is over or its radius reaches 0.
     pub fn step(&mut self, now: f64, dt: f32) {
         let decay_dt = dt.max(0.0);
         for list in [&mut self.dlights, &mut self.elights] {
             list.retain_mut(|l| {
                 l.radius -= l.decay * decay_dt;
-                l.radius > 1.0 && l.die > now
+                l.radius > 0.0 && l.die >= now
             });
         }
     }
@@ -416,7 +417,7 @@ impl DLightPool {
     pub fn pack_uniform(&self, cam_pos: Vec3) -> GpuLightsUniform {
         let mut out = GpuLightsUniform::default();
         let mut sorted: Vec<&DynamicLight> =
-            self.dlights.iter().filter(|l| l.radius > 1.0).collect();
+            self.dlights.iter().filter(|l| l.radius > 0.0).collect();
         sorted.sort_by(|a, b| {
             (a.origin - cam_pos)
                 .length_squared()
@@ -468,15 +469,30 @@ pub fn local_flashlight_dlight(
     }
 }
 
-/// Retail `EF_BRIGHTLIGHT`: a point dlight 16 units above the origin, radius 500, colour 250.
-pub fn brightlight_dlight(entity_key: u16, origin: Vec3, now: f64) -> DynamicLight {
+/// `EF_BRIGHTLIGHT` on the local player (hw.dll 0x1019fa40): a point dlight 16 units above the
+/// origin, key 1, radius 400, colour 250, dying 0.2 s after `now`.
+pub fn local_brightlight_dlight(origin: Vec3, now: f64) -> DynamicLight {
+    DynamicLight {
+        die: now + 0.2,
+        ..entity_brightlight_dlight(1, origin, 0, now)
+    }
+}
+
+/// `EF_BRIGHTLIGHT` on any other entity (hw.dll 0x1019dec0): radius `400 + jitter`, dying 0.001 s
+/// after `now`, keyed by the entity index.
+pub fn entity_brightlight_dlight(
+    entity_key: u16,
+    origin: Vec3,
+    jitter: u8,
+    now: f64,
+) -> DynamicLight {
     DynamicLight {
         key: entity_key,
         entity_light: false,
         origin: origin + Vec3::new(0.0, 0.0, 16.0),
-        radius: 500.0,
+        radius: 400.0 + f32::from(jitter & 31),
         color: [250, 250, 250],
-        die: now + 0.2,
+        die: now + 0.001,
         decay: 0.0,
     }
 }
@@ -492,6 +508,21 @@ pub fn entity_dimlight_dlight(entity_key: u16, origin: Vec3, jitter: u8, now: f6
         radius: 200.0 + f32::from(jitter & 31),
         color: [100, 100, 100],
         die: now + 0.001,
+        decay: 0.0,
+    }
+}
+
+/// One frame of `CHudNightVision::Draw` (client.dll 0x1005ce50): a weak light at the player's
+/// origin that lives 0.1 s. It is made without a key every frame, so the lights of the last
+/// 0.1 s add up and the picture depends on the frame rate, as in the retail game.
+pub fn night_vision_dlight(origin: Vec3, jitter: u8, now: f64) -> DynamicLight {
+    DynamicLight {
+        key: 0,
+        entity_light: false,
+        origin,
+        radius: 750.0 + f32::from(jitter.min(50)),
+        color: [1, 20, 1],
+        die: now + 0.1,
         decay: 0.0,
     }
 }
@@ -575,6 +606,58 @@ mod tests {
             "no spotlights: retail has only point dlights"
         );
         assert!(u.dlight_col[0][0] > 0.9);
+    }
+
+    #[test]
+    fn night_vision_adds_up_the_lights_of_a_tenth_of_a_second() {
+        let mut pool = DLightPool::default();
+        let shown = |pool: &mut DLightPool, fps: u32| {
+            pool.clear();
+            let mut count = 0;
+            for frame in 0..fps {
+                let now = f64::from(frame) / f64::from(fps) + 0.0001 * f64::from(frame % 2);
+                pool.step(now, 1.0 / fps as f32);
+                count = pool.pack_uniform(Vec3::ZERO).counts[0];
+                pool.add_light(night_vision_dlight(Vec3::ZERO, 25, now));
+            }
+            count
+        };
+        // 0.1 s of frames, up to the 32 lights that exist.
+        assert!((3..=4).contains(&shown(&mut pool, 32)));
+        assert!((9..=10).contains(&shown(&mut pool, 100)));
+        assert_eq!(shown(&mut pool, 1000), 32);
+        let light = night_vision_dlight(Vec3::X, 200, 1.0);
+        assert_eq!(
+            (light.radius, light.color, light.die),
+            (800.0, [1, 20, 1], 1.1)
+        );
+    }
+
+    #[test]
+    fn a_light_goes_out_at_radius_zero_and_after_its_time() {
+        let light = |radius, die, decay| DynamicLight {
+            key: 0,
+            entity_light: false,
+            origin: Vec3::ZERO,
+            radius,
+            color: [255; 3],
+            die,
+            decay,
+        };
+        let left = |l: DynamicLight| {
+            let mut pool = DLightPool::default();
+            pool.add_light(l);
+            pool.step(2.0, 0.5);
+            let shown = pool.pack_uniform(Vec3::ZERO).counts[0] as usize;
+            assert_eq!(shown, pool.dlights.len());
+            pool.dlights.first().map(|l| l.radius)
+        };
+        assert_eq!(left(light(10.25, 9.0, 20.0)), Some(0.25));
+        assert_eq!(left(light(10.0, 9.0, 20.0)), None);
+        assert_eq!(left(light(9.75, 9.0, 20.0)), None);
+        // The last moment still counts.
+        assert_eq!(left(light(10.0, 2.0, 0.0)), Some(10.0));
+        assert_eq!(left(light(10.0, 1.99, 0.0)), None);
     }
 
     /// `hw.dll:0x1023cfa0`: with `gl_dither 1` the two top bits of each palette byte are ORed into

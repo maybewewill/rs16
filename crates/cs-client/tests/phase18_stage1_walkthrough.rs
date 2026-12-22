@@ -570,8 +570,8 @@ fn step2_join_flow_and_clean_spawn_hud() {
     assert_ne!(owned & (1 << 16), 0, "CT must spawn with USP (id 16)");
     assert_ne!(owned & (1 << 29), 0, "CT must spawn with Knife (id 29)");
 
-    // The weapon bar stays closed on spawn, buy, pickup and `lastinv`, and with `hud_fastswitch 1`
-    // on a slot with one weapon.
+    // The weapon list of the server feeds the bar: `hud_fastswitch 1` takes the only weapon of a
+    // slot at once.
     let mut menu = WeaponMenu::default();
     game.connection_mut().execute_local("lastinv");
     game.run_frames(6);

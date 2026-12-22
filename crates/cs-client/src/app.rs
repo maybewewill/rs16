@@ -40,6 +40,7 @@ use cs_client::input::{
     CmdClock, CmdParams, ConsoleRoute, FramePacer, InputActionState, KeyboardLookParams,
     MoveSpeeds, Pace, build_usercmd, route_unknown,
 };
+use cs_client::pitch_drift::{DriftFrame, PitchDrift, ideal_pitch};
 use cs_client::render::bsp_renderer::BspRenderStats;
 use cs_client::render::lighting::{GpuLightsUniform, TextureFilterMode};
 use cs_client::render::mdl_renderer::{StudioInstance, viewmodel_transform_with_angles};
@@ -362,6 +363,10 @@ pub struct Cs16App {
     last_log_seen: usize,
     /// Forward, side and up move the mouse adds to the next usercmd (`+strafe`, `-mlook`).
     mouse_move: Vec3,
+    /// The view's way back to level without mouse look.
+    pitch_drift: PitchDrift,
+    /// The moves of the last command (forward, side, up).
+    last_move: Vec3,
     /// The view angles of the last command sent alive.
     alive_angles: Option<Vec3>,
     voice_player_scales: [f32; 32],
@@ -656,6 +661,8 @@ impl Cs16App {
             console_notify_lines: Vec::new(),
             last_log_seen,
             mouse_move: Vec3::ZERO,
+            pitch_drift: PitchDrift::default(),
+            last_move: Vec3::ZERO,
             alive_angles: None,
             voice_player_scales: [1.0; 32],
             lj_tracker: cs_pm::ljstats::JumpTracker::default(),
@@ -1833,14 +1840,6 @@ impl Cs16App {
                         self.sync_cursor_capture();
                     }
                     EngineAction::ToggleMenu => {
-                        let has_text_menu = self
-                            .session
-                            .with_hud(|h| {
-                                h.menu.as_ref().is_some_and(|m| {
-                                    !m.multipart && m.keys != 0 && !m.text.is_empty()
-                                })
-                            })
-                            .unwrap_or(false);
                         // These pages close, and the same key press opens the game menu.
                         let had_page = self.motd_ui.open || self.buy_team_class_ui.is_open();
                         if self.console_ui.open {
@@ -1851,11 +1850,6 @@ impl Cs16App {
                             self.buy_team_class_ui.close();
                             self.session.with_hud_mut(|h| h.vgui_menu = None);
                             self.menu_ui.visible = self.session.is_active();
-                        } else if has_text_menu {
-                            self.session.with_hud_mut(|h| h.menu = None);
-                        } else if let Some(snd) = self.weapon_menu.cancel() {
-                            self.audio
-                                .play_by_name(self.vfs.as_ref(), snd.vfs_path(), 1.0);
                         } else if self.command_menu_ui.open {
                             self.command_menu_ui.set_open(false);
                         } else if self.player_list_ui.open {
@@ -1876,6 +1870,13 @@ impl Cs16App {
                             self.menu_ui.new_game_open = false;
                         } else if self.menu_ui.find_servers_open {
                             self.menu_ui.find_servers_open = false;
+                        } else if !self.menu_ui.visible
+                            && let Some(snd) = self.weapon_menu.cancel()
+                        {
+                            // `cancelselect` (client.dll 0x10045de0) knows only the weapon bar;
+                            // a text menu stays open under the game menu.
+                            self.audio
+                                .play_by_name(self.vfs.as_ref(), snd.vfs_path(), 1.0);
                         } else if self.session.is_active() {
                             self.menu_ui.visible = !self.menu_ui.visible;
                         }
@@ -1888,7 +1889,13 @@ impl Cs16App {
                             self.command_menu_ui.set_open(pressed);
                             self.sync_cursor_capture();
                         }
+                        // `lookspring`: letting go of mouse look centres the view.
+                        let centre =
+                            name == "mlook" && !pressed && self.cvars.get_bool("lookspring");
                         self.input_state.apply_action_input(name, pressed);
+                        if centre {
+                            self.pitch_drift.start(self.cvars.get_f32("v_centerspeed"));
+                        }
                     }
                     EngineAction::GetPos => {
                         let p = self.camera.position;
@@ -2501,11 +2508,13 @@ impl Cs16App {
                     .map(|m| m.keys)
             })
             .flatten();
-        if let Some(keys) = text_keys
-            && menu_key_enabled(keys, digit)
-        {
-            self.session.send_stringcmd(&format!("menuselect {slot}"));
-            self.session.with_hud_mut(|h| h.menu = None);
+        // An open text menu takes every digit (client.dll 0x10045764) and ignores those it does
+        // not offer (0x1005cc80).
+        if let Some(keys) = text_keys {
+            if menu_key_enabled(keys, digit) {
+                self.session.send_stringcmd(&format!("menuselect {slot}"));
+                self.session.with_hud_mut(|h| h.menu = None);
+            }
             return;
         }
         // Never touch `h.vgui_menu` when `_vgui_menus 1` is active: the VGUI2 Buy/Team/Class
@@ -2579,8 +2588,9 @@ impl Cs16App {
             return;
         }
         let attack = self.input_state.attack_down();
+        let bits = self.session.owned_weapons();
         let menu = &mut self.weapon_menu;
-        let step = self.session.with_hud(|hud| menu.think(hud, attack));
+        let step = self.session.with_hud(|hud| menu.think(hud, bits, attack));
         if let Some(step) = step.flatten() {
             self.input_state.release_attack();
             self.apply_weapon_menu_step(Some(step));
@@ -2630,6 +2640,7 @@ impl Cs16App {
             cmd.forwardmove += mouse.x;
             cmd.sidemove += mouse.y;
             cmd.upmove += mouse.z;
+            self.last_move = Vec3::new(cmd.forwardmove, cmd.sidemove, cmd.upmove);
             self.session.queue_cmd(cmd);
             if idx == 0 {
                 self.input_state.consume_impulses();
@@ -2867,6 +2878,44 @@ impl Cs16App {
         );
     }
 
+    /// `V_DriftPitch`: without mouse look the view returns to the ideal pitch.
+    fn drift_pitch(&mut self, dt: f32) {
+        if self.input_state.looks_up_or_down() {
+            self.pitch_drift.stop();
+        }
+        if !self.input_state.mlook_off || self.hud_intermission() {
+            return;
+        }
+        let Some(body) = self.session.pitch_drift_body() else {
+            return;
+        };
+        let world = self.session.collision().cloned();
+        let ideal = body.onground.then_some(world).flatten().and_then(|w| {
+            let scale = self.cvars.get_f32("cl_idealpitchscale");
+            ideal_pitch(body.eye, self.camera.yaw_deg, scale, |top, bottom| {
+                let hit = w.trace_world(top, bottom, Hull::Point);
+                (!hit.all_solid && hit.fraction != 1.0).then_some(hit.end_pos.z)
+            })
+        });
+        // The original clamps the command to the speed of the weapon before it is sent.
+        let (wish, max) = (self.last_move.length(), body.maxspeed);
+        let clamp = if max > 0.0 && wish > max {
+            max / wish
+        } else {
+            1.0
+        };
+        let frame = DriftFrame {
+            frametime: dt,
+            grounded: body.onground && !self.is_noclipping(),
+            forwardmove: self.last_move.x * clamp,
+            forwardspeed: self.cvars.get_f32("cl_forwardspeed"),
+            centermove: self.cvars.get_f32("v_centermove"),
+            centerspeed: self.cvars.get_f32("v_centerspeed"),
+            idealpitch: self.pitch_drift.idealpitch(ideal),
+        };
+        self.camera.pitch_deg = self.pitch_drift.step(self.camera.pitch_deg, &frame);
+    }
+
     /// Only a server in this process tells; a remote `noclip` counts as walking.
     fn is_noclipping(&mut self) -> bool {
         let Some(slot) = self.session.local_slot() else {
@@ -2987,6 +3036,7 @@ impl Cs16App {
         self.queue_usercmd(frame_dt);
         self.session.advance(frame_dt * f64::from(self.timescale()));
         self.apply_view_angle_updates();
+        self.drift_pitch(dt);
 
         for um in self.session.drain_unknown_usermsgs() {
             self.ingest_mod_usermsg(&um.name, &um.payload);
@@ -7260,6 +7310,30 @@ mod tests {
         assert!(app.input_state.mlook_off, "survives a menu");
         app.handle_bound_key(";", true, None);
         assert!(!app.input_state.mlook_off);
+    }
+
+    #[test]
+    fn lookspring_centres_the_view_only_when_mouse_look_ends() {
+        let mut app = Cs16App::new(LaunchConfig::default());
+        let still = |app: &Cs16App| app.pitch_drift == PitchDrift::default();
+        let run = |app: &mut Cs16App, line: &str| {
+            let typed = app.cvars.execute_script(line);
+            app.process_actions(typed, None);
+        };
+        run(&mut app, "-mlook");
+        assert!(still(&app), "lookspring is off by default");
+        run(&mut app, "+mlook; lookspring 1");
+        assert!(still(&app));
+        run(&mut app, "-mlook");
+        let mut started = PitchDrift::default();
+        started.start(500.0);
+        assert_eq!(app.pitch_drift, started);
+        // With mouse look on it is stopped again in the next frame.
+        run(&mut app, "+mlook");
+        app.drift_pitch(0.01);
+        let mut stopped = started;
+        stopped.stop();
+        assert_eq!(app.pitch_drift, stopped);
     }
 
     #[test]

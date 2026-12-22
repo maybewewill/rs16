@@ -7,8 +7,8 @@ struct Uniforms {
 };
 
 struct LightsUniform {
-    dlight_pos_rad: array<vec4<f32>, 16>,
-    dlight_col: array<vec4<f32>, 16>,
+    dlight_pos_rad: array<vec4<f32>, 32>,
+    dlight_col: array<vec4<f32>, 32>,
     spot_pos_rad: array<vec4<f32>, 4>,
     spot_dir_cos: array<vec4<f32>, 4>,
     spot_col: array<vec4<f32>, 4>,

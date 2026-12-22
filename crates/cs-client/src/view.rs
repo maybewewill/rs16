@@ -37,8 +37,8 @@ use crate::grass::{GRASS_SPRITES, GrassField, tuft_color};
 use crate::render::decal_renderer::DecalSpawn;
 use crate::render::fx_renderer::{FxBeam, FxPoint};
 use crate::render::lighting::{
-    DLightPool, GpuLightsUniform, brightlight_dlight, entity_dimlight_dlight,
-    local_flashlight_dlight,
+    DLightPool, GpuLightsUniform, entity_brightlight_dlight, entity_dimlight_dlight,
+    local_brightlight_dlight, local_flashlight_dlight, night_vision_dlight,
 };
 use crate::render::mdl_renderer::{STUDIO_LOOPING, studio_frame, viewmodel_transform_with_angles};
 use crate::render::particles::{BeamSystem, ParticleSystem};
@@ -800,6 +800,16 @@ impl PlayerGaitState {
             sequence: 0,
         }
     }
+}
+
+/// A number that changes from frame to frame, for the radius of a light (`RandomFloat` and
+/// `RandomLong` in the retail game; any even spread will do).
+fn frame_jitter(now: f64, salt: u16) -> u64 {
+    ((now * 1000.0) as u64)
+        .wrapping_mul(2_654_435_761)
+        .wrapping_add(u64::from(salt))
+        .wrapping_mul(40_503)
+        >> 7
 }
 
 #[inline]
@@ -2458,26 +2468,6 @@ impl ViewBuilder {
             };
             out.view_angles_override = Some(cam_angles);
             placed = Some(cam_angles);
-        } else if obs_in_eye && let Some(target_e) = obs_target_ent {
-            let target_view_ofs = cd.map_or(Vec3::new(0.0, 0.0, 17.0), |c| c.view_ofs);
-            // `V_CalcSpectatorRefdef` in-eye: the normal view set-up from the watched player.
-            if target_e.origin.is_finite() {
-                refdef_input.simorg = target_e.origin;
-                refdef_input.viewheight = if target_view_ofs.z > 0.0 && target_view_ofs.is_finite()
-                {
-                    target_view_ofs
-                } else {
-                    Vec3::new(0.0, 0.0, 17.0)
-                };
-            } else {
-                refdef_input.simorg = eye;
-            }
-            if target_e.angles.is_finite() {
-                let a = target_e.angles;
-                refdef_input.cl_viewangles = Vec3::new(a.x * -3.0, a.y, a.z);
-            }
-            refdef_input.simvel = self.watched_player_velocity(target_e);
-            refdef_input.onground = true;
         } else if obs_chase && let Some(target_e) = obs_target_ent {
             // The director does not steer the free camera: with it on, the shell asks the server
             // for the locked one ([`crate::chase_camera::DirectorSwitch`]).
@@ -2533,7 +2523,7 @@ impl ViewBuilder {
             out.view_angles_override = Some(death_ang);
             eye = death_eye;
             placed = Some(death_ang);
-        } else if using_view_entity || (observer_mode != 0 && !in_death_cam) {
+        } else if using_view_entity || (!matches!(observer_mode, 0 | 4) && !in_death_cam) {
             // Free look and the overview, or a camera entity that is not in the frame: exactly the
             // origin (`client.dll` `0x1006bdb0`). Only the normal view (`0x1006ab20`) adds a view
             // height and a 1/32 unit.
@@ -2568,6 +2558,17 @@ impl ViewBuilder {
             refdef_input.waterlevel = waterlevel;
             refdef_input.smoothing = cd.is_some_and(|c| c.pushmsec != 0);
             refdef_input.dead = in_death_cam;
+            // `V_CalcSpectatorRefdef` in-eye: the normal view from the own origin, which the server
+            // and the prediction keep on the watched player, with that player's angles and speed.
+            if obs_in_eye && let Some(target_e) = obs_target_ent {
+                if target_e.angles.is_finite() {
+                    let a = target_e.angles;
+                    refdef_input.cl_viewangles = Vec3::new(a.x * -3.0, a.y, a.z);
+                }
+                if let Some(v) = self.watched_player_velocity(target_e) {
+                    refdef_input.simvel = v;
+                }
+            }
         }
 
         let refdef = if let Some(angles) = placed {
@@ -2707,23 +2708,8 @@ impl ViewBuilder {
             ));
         }
         if alive && (pred_effects as u32 & ef::BRIGHTLIGHT) != 0 {
-            self.dlights.add_light(brightlight_dlight(
-                local_number.unwrap_or(0),
-                eye - Vec3::new(0.0, 0.0, 17.0),
-                now,
-            ));
-        }
-        // `CHudNightVision` 3D green illumination around the camera eye when NVG is active.
-        if fx.hud.night_vision && (alive || obs_in_eye) {
-            self.dlights.add_light(DynamicLight {
-                key: 9998,
-                entity_light: false,
-                origin: eye,
-                radius: 750.0,
-                color: [60, 255, 80],
-                die: now + 0.05,
-                decay: 0.0,
-            });
+            self.dlights
+                .add_light(local_brightlight_dlight(refdef_input.simorg, now));
         }
 
         self.shadow_origins_scratch.clear();
@@ -2801,34 +2787,18 @@ impl ViewBuilder {
                 continue;
             }
             let eff = e.state.effects;
+            let jitter = (frame_jitter(now, e.number) & 31) as u8;
             if (eff & ef::BRIGHTLIGHT) != 0 {
                 self.dlights
-                    .add_light(brightlight_dlight(e.number, e.origin, now));
+                    .add_light(entity_brightlight_dlight(e.number, e.origin, jitter, now));
             }
             if (eff & ef::DIMLIGHT) != 0 {
-                // Retail `rand() & 31`: any per-frame jitter will do.
-                let jitter = ((now * 1000.0) as u64)
-                    .wrapping_mul(2_654_435_761)
-                    .wrapping_add(u64::from(e.number))
-                    .wrapping_mul(40_503)
-                    >> 7;
-                self.dlights.add_light(entity_dimlight_dlight(
-                    e.number,
-                    e.origin,
-                    (jitter & 31) as u8,
-                    now,
-                ));
+                self.dlights
+                    .add_light(entity_dimlight_dlight(e.number, e.origin, jitter, now));
             }
             if (eff & ef::LIGHT) != 0 {
-                self.dlights.add_light(DynamicLight {
-                    key: e.number.wrapping_add(2048),
-                    entity_light: false,
-                    origin: e.origin,
-                    radius: 200.0,
-                    color: [180, 180, 160],
-                    die: now + 0.05,
-                    decay: 0.0,
-                });
+                self.dlights
+                    .add_light(entity_dimlight_dlight(e.number, e.origin, 0, now));
             }
             if (eff & ef::BRIGHTFIELD) != 0 {
                 self.particles.spawn_effect(
@@ -2912,6 +2882,7 @@ impl ViewBuilder {
             &refdef,
             fov,
             inputs,
+            !server_view.multiplayer,
             now,
         );
         let mut added_tempent_client_model = self.client_models.len() != prev_client_models;
@@ -3127,6 +3098,15 @@ impl ViewBuilder {
         out.underwater_tint = underwater_tint;
         out.underwater_fov_delta = underwater_fov_delta;
         out.lights = self.dlights.pack_uniform(eye);
+        // Retail makes the night vision light while it draws the HUD, after the world: it counts
+        // from the next frame on.
+        if fx.hud.night_vision {
+            self.dlights.add_light(night_vision_dlight(
+                refdef_input.simorg,
+                (frame_jitter(now, 0) % 51) as u8,
+                now,
+            ));
+        }
         // Every light of the pool is alive in this frame. The end is taken out because the world
         // pass runs on the server's clock and the gun on ours, and the renderer compares the two.
         out.elights
@@ -4092,6 +4072,7 @@ impl ViewBuilder {
         view: &RefdefView,
         fov: f32,
         inputs: &ViewInputs,
+        alone: bool,
         now: f64,
     ) {
         let muzzle = |l: &DynamicLight| l.key & 0x0FFF == 0 && l.radius > 0.0 && l.die > now;
@@ -4100,19 +4081,25 @@ impl ViewBuilder {
         }
         // The box of a model without one of its own, which is every shell and gib.
         let half = Vec3::splat(16.0);
+        let seen = |mins: Vec3, maxs: Vec3| {
+            if alone {
+                return crate::camera::box_ahead(view.eye, view.angles, mins, maxs);
+            }
+            crate::camera::box_in_frustum(
+                view.eye,
+                view.angles,
+                fov,
+                inputs.aspect,
+                inputs.widescreen_yfov,
+                mins,
+                maxs,
+            )
+        };
         let drawn = |e: &&RenderEntity| {
             self.models
                 .get(e.model)
                 .is_some_and(|m| m.kind == ModelKind::Studio)
-                && crate::camera::box_in_frustum(
-                    view.eye,
-                    view.angles,
-                    fov,
-                    inputs.aspect,
-                    inputs.widescreen_yfov,
-                    e.origin - half,
-                    e.origin + half,
-                )
+                && seen(e.origin - half, e.origin + half)
         };
         // Drawn last: the nearest see-through model, else the oldest one (retail's list starts
         // with the newest entry, ours with the oldest).
@@ -4167,15 +4154,16 @@ impl ViewBuilder {
 
     /// The velocity in-eye spectating bobs with: the watched player's last two updates, smoothed
     /// by a tenth each frame (and, like the original, pointing backwards).
-    fn watched_player_velocity(&mut self, e: &VisibleEntity) -> Vec3 {
+    fn watched_player_velocity(&mut self, e: &VisibleEntity) -> Option<Vec3> {
         let dt = e.state.animtime - e.latched.prevanimtime;
-        if dt > 0.0 {
-            let v = (e.latched.prevorigin - e.state.origin) / dt;
-            if v.is_finite() {
-                self.watched_velocity = self.watched_velocity * 0.9 + v * 0.1;
-            }
+        if dt <= 0.0 {
+            return None;
         }
-        self.watched_velocity
+        let v = (e.latched.prevorigin - e.state.origin) / dt;
+        if v.is_finite() {
+            self.watched_velocity = self.watched_velocity * 0.9 + v * 0.1;
+        }
+        Some(self.watched_velocity)
     }
 
     fn liquid_brushes(&self, entities: &[VisibleEntity]) -> Vec<LiquidBrush> {
@@ -5567,7 +5555,8 @@ mod tests {
     #[test]
     fn gap_139_flashlight_is_a_point_dlight_at_the_trace_end_like_retail() {
         use crate::render::lighting::{
-            DLightPool, brightlight_dlight, entity_dimlight_dlight, local_flashlight_dlight,
+            DLightPool, entity_brightlight_dlight, entity_dimlight_dlight,
+            local_brightlight_dlight, local_flashlight_dlight,
         };
         // Wall 300 units ahead: dlight at the wall, key 1, radius 80, grey (500/300 -> 1)^2 = 255.
         let coll = WorldCollision::from_bsp(&slab_bsp(300.0, 400.0));
@@ -5582,8 +5571,11 @@ mod tests {
         assert!((far.origin.x - 2000.0).abs() < 1e-3);
         assert_eq!(far.color, [15; 3]);
         // Brightlight and other entities' dimlight.
-        let b = brightlight_dlight(7, Vec3::new(1.0, 2.0, 3.0), 1.0);
-        assert_eq!((b.radius, b.color, b.origin.z), (500.0, [250; 3], 19.0));
+        let b = local_brightlight_dlight(Vec3::new(1.0, 2.0, 3.0), 1.0);
+        assert_eq!((b.key, b.radius, b.color), (1, 400.0, [250; 3]));
+        assert_eq!((b.origin.z, b.die), (19.0, 1.2));
+        let b = entity_brightlight_dlight(7, Vec3::ZERO, 31, 1.0);
+        assert_eq!((b.key, b.radius, b.die), (7, 431.0, 1.001));
         let d = entity_dimlight_dlight(9, Vec3::ZERO, 31, 1.0);
         assert_eq!((d.key, d.radius, d.color), (9, 231.0, [100; 3]));
         assert!((d.die - 1.001).abs() < 1e-9);
@@ -8211,21 +8203,36 @@ mod tests {
             };
             vb.dlights.add_light(light(0));
             vb.dlights.add_light(light(7));
-            vb.move_lights_to_tempents(&shells, &view, 90.0, &inputs, 1.0);
+            vb.move_lights_to_tempents(&shells, &view, 90.0, &inputs, false, 1.0);
             let of = |key: u16| vb.dlights.elights.iter().find(|l| l.key == key).unwrap();
             assert_eq!(of(0).origin, at);
             assert_eq!(of(7).origin, muzzle, "a light of another entity stays");
             // The move is for good: the light stays there when the shells are gone.
-            vb.move_lights_to_tempents(&[], &view, 90.0, &inputs, 1.01);
+            vb.move_lights_to_tempents(&[], &view, 90.0, &inputs, false, 1.01);
             let still = vb.dlights.elights.iter().find(|l| l.key == 0).unwrap();
             assert_eq!(still.origin, at);
         }
         // See-through shells are drawn after the solid ones, the nearest last.
         let mut fading = flying;
         fading.rendermode = EntRenderMode::TransTexture;
-        vb.move_lights_to_tempents(&[fresh, fading.clone()], &view, 90.0, &inputs, 1.0);
+        vb.move_lights_to_tempents(&[fresh, fading.clone()], &view, 90.0, &inputs, false, 1.0);
         let moved = vb.dlights.elights.iter().find(|l| l.key == 0).unwrap();
         assert_eq!(moved.origin, fading.origin);
+        // Alone on the server a shell below the picture is drawn as well, one behind the eye not.
+        vb.move_lights_to_tempents(&[shell(-17.0, 0.0, 0.0)], &view, 90.0, &inputs, true, 1.0);
+        let still = vb.dlights.elights.iter().find(|l| l.key == 0).unwrap();
+        assert_eq!(still.origin, fading.origin);
+        let floor = shell(30.0, 20.0, -53.0);
+        vb.move_lights_to_tempents(
+            std::slice::from_ref(&floor),
+            &view,
+            90.0,
+            &inputs,
+            true,
+            1.0,
+        );
+        let moved = vb.dlights.elights.iter().find(|l| l.key == 0).unwrap();
+        assert_eq!(moved.origin, floor.origin);
     }
 
     /// Ten USP shots of a standing player at 100 frames a second, with the shells of the pool.
@@ -8301,7 +8308,7 @@ mod tests {
                     .iter()
                     .map(|t| RenderEntity::new(FIRST_TEMPENT, model, t.origin))
                     .collect();
-                vb.move_lights_to_tempents(&drawn, &view, 90.0, &inputs, now);
+                vb.move_lights_to_tempents(&drawn, &view, 90.0, &inputs, false, now);
                 if frame % gap == 1 {
                     let l = vb.dlights.elights.last().unwrap();
                     lit.push((l.radius * l.radius / l.origin.length_squared()).min(1.0));
@@ -8933,6 +8940,31 @@ mod tests {
             let fv = observer_frame(&mut builder, &[], [mode, 0, 0], false, angles);
             assert_eq!(fv.refdef.eye, Vec3::new(10.0, 20.0, 30.0), "mode {mode}");
             assert_eq!(fv.refdef.angles, angles, "mode {mode}");
+        }
+    }
+
+    /// `client.dll` `0x1006bdb0`, `0x1006ab20`: the eye of the watched player is the own origin and
+    /// view height as the server sends them, not the place where the player's model is drawn.
+    #[test]
+    fn in_eye_stands_on_the_own_origin_with_the_watched_angles() {
+        let watched = [standing_player(
+            3,
+            Vec3::new(500.0, 0.0, 40.0),
+            Vec3::new(-10.0, 90.0, 0.0),
+        )];
+        for entities in [&watched[..], &[]] {
+            let mut builder = ViewBuilder::new();
+            let own = Vec3::new(5.0, 45.0, 0.0);
+            let fv = observer_frame(&mut builder, entities, [4, 3, 0], false, own);
+            let eye = fv.refdef.eye - Vec3::splat(1.0 / 32.0);
+            assert!((eye - Vec3::new(10.0, 20.0, 30.0)).length() < 1e-4, "{eye}");
+            let want = if entities.is_empty() {
+                own
+            } else {
+                Vec3::new(30.0, 90.0, 0.0)
+            };
+            let got = fv.refdef.angles;
+            assert!((got - want).length() < 1e-3, "{got}");
         }
     }
 

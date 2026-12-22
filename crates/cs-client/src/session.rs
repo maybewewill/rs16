@@ -56,6 +56,15 @@ const MIRRORED_CVARS: [&str; 23] = [
     "cl_filterstuffcmd",
 ];
 
+/// The own player as the pitch drift sees it ([`Session::pitch_drift_body`]).
+#[derive(Debug, Clone, Copy)]
+pub struct DriftBody {
+    pub eye: Vec3,
+    pub onground: bool,
+    /// The speed limit of the weapon in hand.
+    pub maxspeed: f32,
+}
+
 /// Predicted local player kinematics sample used by client-side `cl_ljstats`.
 #[derive(Debug, Clone, Copy)]
 pub struct LocalLjSample {
@@ -617,6 +626,27 @@ impl Session {
             let spd = Vec3::new(p.simvel.x, p.simvel.y, 0.0).length();
             (wid, wstate, on_ground, ducking, spd, clip)
         }, else (0, 0, true, false, 0.0, 0))
+    }
+
+    /// What [`crate::pitch_drift`] needs of the own player; `None` in a demo, before the first
+    /// frame, while paused, and in the cameras that do not go through the normal view.
+    pub fn pitch_drift_body(&self) -> Option<DriftBody> {
+        if self.server_paused() {
+            return None;
+        }
+        with_conn!(self, c => {
+            let cd = c.client_data()?;
+            if !matches!(cd.iuser1, 0 | 4) {
+                return None;
+            }
+            let p = c.predictor().prediction();
+            let (eye, onground) = if p.predicted {
+                (p.simorg + p.viewheight, p.onground >= 0)
+            } else {
+                (cd.origin + cd.view_ofs, (cd.flags & 0x200) != 0)
+            };
+            Some(DriftBody { eye, onground, maxspeed: cd.maxspeed })
+        }, else None)
     }
 
     /// Snapshot of predicted local player kinematics for client-side `cl_ljstats`.

@@ -1,11 +1,10 @@
 //! Input to `clc_move`: the held actions and the view angles become one `usercmd`, and the
 //! console commands that only the server understands become `clc_stringcmd`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use cs_clientcore::ConsoleCommand;
-use cs_clientcore::hud::WeaponInfo;
 use cs_proto48::delta::GoldSrcUserCmd;
 use glam::Vec3;
 
@@ -100,6 +99,14 @@ impl InputActionState {
         } else {
             self.active_actions.remove(&name);
         }
+    }
+
+    /// Whether mouse look or a key holds the pitch in this frame (`V_StopPitchDrift`).
+    pub fn looks_up_or_down(&self) -> bool {
+        !self.mlook_off
+            || ["klook", "lookup", "lookdown"]
+                .iter()
+                .any(|a| self.active_actions.contains(*a))
     }
 
     pub fn held(&self, capture: bool) -> Held<'_> {
@@ -502,34 +509,6 @@ pub fn route_unknown(tokens: &[String]) -> ConsoleRoute {
     }
 }
 
-/// The weapon `slot` (1 to 5) selects: the next one after the weapon in hand within the slot,
-/// or the first of the slot (`CHud::SelectSlot` of the original: the slot cycles by position).
-/// `owned` are the weapons the player has (`weapon_id`s with a `WeaponList` entry and ammo
-/// bookkeeping); only those count.
-pub fn weapon_for_slot<'a>(
-    table: &'a BTreeMap<u8, WeaponInfo>,
-    owned: &HashSet<u8>,
-    current: Option<u8>,
-    slot: u8,
-) -> Option<&'a str> {
-    let mut in_slot: Vec<&WeaponInfo> = table
-        .values()
-        .filter(|w| w.slot + 1 == slot && owned.contains(&w.weapon_id))
-        .collect();
-    in_slot.sort_by_key(|w| w.position);
-    let current_pos = current
-        .and_then(|id| in_slot.iter().find(|w| w.weapon_id == id))
-        .map(|w| w.position);
-    let pick = match current_pos {
-        Some(pos) => in_slot
-            .iter()
-            .find(|w| w.position > pos)
-            .or_else(|| in_slot.first()),
-        None => in_slot.first(),
-    };
-    pick.map(|w| w.name.as_str())
-}
-
 /// Maps a W3C DOM `KeyboardEvent.code` physical key identifier (layout-independent across
 /// `QWERTY`, Russian `ЙЦУКЕН`, AZERTY, etc.) to the canonical GoldSrc `bind` key name.
 pub fn code_to_goldsrc(code: &str) -> Option<&'static str> {
@@ -635,6 +614,7 @@ pub fn code_to_goldsrc(code: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     fn actions(names: &[&str]) -> HashSet<String> {
         names.iter().map(|n| n.to_string()).collect()
@@ -913,45 +893,6 @@ mod tests {
         }
         // `cl_updaterate 60`: the lower bound 1000 / 60 is cut to 16.
         assert_eq!(c.lerp_msec(1.0 / 60.0, 100.0), 16);
-    }
-
-    fn info(name: &str, slot: u8, position: u8, id: u8) -> WeaponInfo {
-        WeaponInfo {
-            name: name.to_string(),
-            ammo1_type: 0,
-            ammo1_max: 0,
-            ammo2_type: 0,
-            ammo2_max: 0,
-            slot,
-            position,
-            weapon_id: id,
-            flags: 0,
-        }
-    }
-
-    #[test]
-    fn a_slot_cycles_the_weapons_in_it() {
-        let mut table = BTreeMap::new();
-        table.insert(1, info("weapon_p228", 1, 3, 1));
-        table.insert(16, info("weapon_usp", 1, 4, 16));
-        table.insert(26, info("weapon_glock18", 1, 5, 26));
-        table.insert(29, info("weapon_knife", 2, 1, 29));
-        let owned: HashSet<u8> = [16, 26, 29].into_iter().collect();
-        // Slot 2 holds the pistols; the P228 is not owned.
-        assert_eq!(weapon_for_slot(&table, &owned, None, 2), Some("weapon_usp"));
-        assert_eq!(
-            weapon_for_slot(&table, &owned, Some(16), 2),
-            Some("weapon_glock18")
-        );
-        assert_eq!(
-            weapon_for_slot(&table, &owned, Some(26), 2),
-            Some("weapon_usp")
-        );
-        assert_eq!(
-            weapon_for_slot(&table, &owned, None, 3),
-            Some("weapon_knife")
-        );
-        assert_eq!(weapon_for_slot(&table, &owned, None, 4), None);
     }
 
     #[test]

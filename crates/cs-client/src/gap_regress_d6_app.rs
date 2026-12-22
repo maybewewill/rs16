@@ -59,6 +59,47 @@ fn the_wheel_moves_through_the_open_bar() {
     assert_eq!(app.weapon_menu.selected(), Some(16));
 }
 
+/// `cancelselect` (client.dll 0x10045de0) closes the bar after the chat line, and an open text
+/// menu takes every digit (0x10045764).
+#[test]
+fn escape_and_digits_know_the_bar_the_chat_and_the_text_menu() {
+    let _gpu = cs_client::render::headless_gpu_test_lock();
+    let Some(mut app) = try_new_headless_demo_app(320, 240) else {
+        return;
+    };
+    spawn_on_team(&mut app, "jointeam 2");
+    app.cvars.set("hud_fastswitch", "0");
+    app.menu_ui.visible = false;
+    let escape = |app: &mut Cs16App| {
+        let _ = app.process_actions(vec![EngineAction::ToggleMenu], None);
+    };
+    app.select_slot(2);
+    app.chat_ui.open = true;
+    escape(&mut app);
+    assert!(!app.chat_ui.open && app.weapon_menu.is_open());
+    escape(&mut app);
+    assert!(!app.weapon_menu.is_open() && !app.menu_ui.visible);
+
+    let menu = |app: &Cs16App| app.session.with_hud(|h| h.menu.is_some());
+    app.session.with_hud_mut(|h| {
+        h.menu = Some(cs_clientcore::hud::MenuState {
+            keys: 0b1,
+            display_time: -1,
+            multipart: false,
+            text: "1. One".into(),
+        });
+    });
+    app.select_slot(2);
+    assert_eq!(menu(&app), Some(true), "2 is not on offer");
+    assert!(!app.weapon_menu.is_open(), "and does not reach the weapons");
+    escape(&mut app);
+    assert!(app.menu_ui.visible, "escape opens the game menu");
+    assert_eq!(menu(&app), Some(true), "and leaves the text menu");
+    app.menu_ui.visible = false;
+    app.select_slot(1);
+    assert_eq!(menu(&app), Some(false));
+}
+
 #[test]
 fn gap_187_pickup_history_life_follows_hud_drawhistory_time() {
     let _gpu = cs_client::render::headless_gpu_test_lock();

@@ -675,3 +675,155 @@ fn awp_knife_awp_quick_switch_resets_zoom_enforces_deploy_delay() {
     assert_eq!(shot_ev.len(), 1);
     assert_eq!(state.weapon.weapons[&(weapon_id::AWP as u8)].m_i_clip, 8);
 }
+
+/// `client.dll` `0x10013d10`: the weapon in hand has its frame in the command that selects
+/// another one, and the holster and deploy functions of the two touch only what they do there.
+#[test]
+fn a_switch_comes_after_the_old_weapons_frame() {
+    use cs_clientcore::weapons_predict::{WPNSTATE_ELITE_LEFT, view_model_for_weapon};
+    let carry = |ids: &[i32]| {
+        let mut state = LocalState::default();
+        state.weapon.weapon_id = ids[0];
+        for &id in ids {
+            let slot = GoldSrcWeaponData {
+                m_i_id: id,
+                m_i_clip: 5,
+                ..Default::default()
+            };
+            state.weapon.weapons.insert(id as u8, slot);
+        }
+        state
+    };
+    let select = |state: &mut LocalState, extras: &mut BTreeMap<_, _>, wid: i32, buttons: u16| {
+        let cmd = GoldSrcUserCmd {
+            msec: 10,
+            weaponselect: wid as u8,
+            buttons,
+            ..Default::default()
+        };
+        let (mut events, mut sounds) = (Vec::new(), Vec::new());
+        predict_weapon_step(
+            state,
+            extras,
+            &cmd,
+            0,
+            3,
+            true,
+            false,
+            true,
+            true,
+            &mut events,
+            &mut sounds,
+        );
+        events
+    };
+    use weapon_id::*;
+
+    // The rifle still fires, and the knife that comes up does not strike.
+    let mut state = carry(&[AK47, KNIFE]);
+    let mut extras = BTreeMap::new();
+    let events = select(&mut state, &mut extras, KNIFE, IN_ATTACK);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_name, "events/ak47.sc");
+    assert_eq!(state.weapon.weapons[&(AK47 as u8)].m_i_clip, 4);
+    assert_eq!(
+        (state.weapon.weapon_id, state.weapon.weaponanim),
+        (KNIFE, 3)
+    );
+
+    // A weapon the player does not have, and the one already in hand.
+    for wid in [AWP, KNIFE] {
+        let before = state.weapon.next_attack;
+        assert!(select(&mut state, &mut extras, wid, 0).is_empty());
+        assert_eq!(state.weapon.weapon_id, KNIFE);
+        assert_eq!(state.weapon.next_attack, before);
+    }
+
+    // The holstered rifle forgets its reload; the shotgun's goes on until the server ends it.
+    let mut state = carry(&[AK47, M3, KNIFE]);
+    state.weapon.next_attack = 1.0;
+    for id in [AK47, M3] {
+        let w = state.weapon.weapons.get_mut(&(id as u8)).unwrap();
+        (w.m_f_in_reload, w.m_f_in_special_reload) = (1, 1);
+        (w.m_fl_next_primary_attack, w.m_fl_time_weapon_idle) = (1.0, 1.0);
+    }
+    select(&mut state, &mut extras, KNIFE, 0);
+    let of = |state: &LocalState, id: i32| {
+        let w = &state.weapon.weapons[&(id as u8)];
+        (w.m_f_in_reload, w.m_f_in_special_reload)
+    };
+    assert_eq!(of(&state, AK47), (0, 1));
+    assert_eq!(of(&state, M3), (1, 1), "not in hand, not touched");
+
+    // The shot count: cleared by the rifle, kept by the MP5.
+    let mut state = carry(&[KNIFE, AK47, MP5N]);
+    let mut extras = BTreeMap::new();
+    for id in [AK47, MP5N] {
+        let ex: &mut PredictWeaponExtras = extras.entry(id).or_default();
+        (ex.shots_fired, ex.accuracy, ex.last_fire) = (7, 1.0, 12.5);
+    }
+    select(&mut state, &mut extras, AK47, 0);
+    let ak = extras[&AK47];
+    assert_eq!((ak.shots_fired, ak.accuracy, ak.last_fire), (0, 0.2, 12.5));
+    select(&mut state, &mut extras, MP5N, 0);
+    let mp5 = extras[&MP5N];
+    assert_eq!(
+        (mp5.shots_fired, mp5.accuracy, mp5.last_fire),
+        (7, 0.0, 12.5)
+    );
+
+    // What each `Deploy` sets the accuracy to.
+    for (wid, accuracy) in [
+        (P228, 0.9),
+        (GLOCK18, 0.9),
+        (DEAGLE, 0.9),
+        (FIVESEVEN, 0.92),
+        (USP, 0.92),
+        (ELITE, 0.88),
+        (MAC10, 0.15),
+        (AUG, 0.2),
+        (GALIL, 0.2),
+        (FAMAS, 0.2),
+        (M249, 0.2),
+        (M4A1, 0.2),
+        (TMP, 0.2),
+        (G3SG1, 0.2),
+        (SG552, 0.2),
+        (P90, 0.2),
+        (UMP45, 0.0),
+        (SG550, 0.77),
+    ] {
+        let mut state = carry(&[KNIFE, wid]);
+        let ex = extras.entry(wid).or_default();
+        ex.accuracy = 0.77;
+        select(&mut state, &mut extras, wid, 0);
+        assert_eq!(extras[&wid].accuracy, accuracy, "{wid}");
+    }
+
+    // The Berettas: an even clip starts on the left, an odd one leaves the bit.
+    for (clip, left) in [(30, WPNSTATE_ELITE_LEFT), (29, 0)] {
+        let mut state = carry(&[KNIFE, ELITE]);
+        state
+            .weapon
+            .weapons
+            .get_mut(&(ELITE as u8))
+            .unwrap()
+            .m_i_clip = clip;
+        select(&mut state, &mut extras, ELITE, 0);
+        let w = &state.weapon.weapons[&(ELITE as u8)];
+        assert_eq!(w.m_i_weapon_state, left, "{clip}");
+    }
+
+    let guns = (1..=30).filter(|&id| id != 2);
+    assert!(
+        guns.clone()
+            .all(|id| view_model_for_weapon(id, false).is_some())
+    );
+    assert_eq!(view_model_for_weapon(2, false), None);
+    let shield = guns.filter(|&id| {
+        view_model_for_weapon(id, true)
+            .unwrap()
+            .contains("v_shield_")
+    });
+    assert_eq!(shield.count(), 9);
+}
