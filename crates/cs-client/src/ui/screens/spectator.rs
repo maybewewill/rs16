@@ -823,7 +823,8 @@ impl SpectatorVguiUi {
                                 let entries = flatten_spec_items(&tree.items);
                                 for (idx, item) in entries.iter().enumerate() {
                                     let lbl = loc_lbl(&item.label, &item.label);
-                                    let checked = item.is_toggle && cvars.get_bool(&item.command);
+                                    let checked = item.is_toggle
+                                        && cvars.get_bool(toggled_cvar(&item.command));
                                     let show_lbl = if checked { format!("[x] {lbl}") } else { lbl };
                                     let (rr, _) = ui.allocate_exact_size(
                                         Vec2::new(190.0, 20.0),
@@ -849,8 +850,9 @@ impl SpectatorVguiUi {
                                         if item.command == "spec_menu 0" {
                                             self.settings_popup = false;
                                         } else if item.is_toggle {
-                                            let next = !cvars.get_bool(&item.command);
-                                            cvars.set(&item.command, if next { "1" } else { "0" });
+                                            let cvar = toggled_cvar(&item.command);
+                                            let next = !cvars.get_bool(cvar);
+                                            cvars.set(cvar, if next { "1" } else { "0" });
                                         } else {
                                             actions.extend(cvars.execute_script(&item.command));
                                         }
@@ -858,7 +860,7 @@ impl SpectatorVguiUi {
                                 }
                             } else {
                                 for (idx, (cvar, lbl)) in [
-                                    ("spec_autodirector", "Auto Director"),
+                                    ("spec_autodirector_internal", "Auto Director"),
                                     ("spec_drawnames", "Player Names"),
                                     ("spec_drawcone", "Overview View Cones"),
                                     ("spec_drawstatus", "Status Bar"),
@@ -1220,6 +1222,14 @@ struct FlatSpecItem {
     label: String,
     command: String,
     is_toggle: bool,
+}
+
+/// The cvar behind a check item: `spec_autodirector` is a command that toggles another one.
+fn toggled_cvar(command: &str) -> &str {
+    match command {
+        "spec_autodirector" => "spec_autodirector_internal",
+        other => other,
+    }
 }
 
 fn flatten_spec_items(items: &[CommandMenuItem]) -> Vec<FlatSpecItem> {

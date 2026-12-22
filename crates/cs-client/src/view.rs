@@ -11,7 +11,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use cs_assets::bsp::BspMap;
-use cs_assets::materials::{MaterialTable, SurfaceMaterial};
 use cs_assets::mdl::{MdlSeqEvent, StudioModel, studio_sequence_linear_movements};
 use cs_assets::spr::GoldSrcSprite;
 use cs_clientcore::cvars::ClientCvars;
@@ -27,16 +26,14 @@ use cs_clientcore::{
     PrecacheTables, Prediction, SoundStart, VisibleEntity,
 };
 use cs_pm::collision::{CONTENTS_EMPTY, CONTENTS_SOLID, Hull, WorldCollision};
-use cs_pm::pm::consts::{
-    CHAR_TEX_COMPUTER, CHAR_TEX_CONCRETE, CHAR_TEX_DIRT, CHAR_TEX_FLESH, CHAR_TEX_GRATE,
-    CHAR_TEX_METAL, CHAR_TEX_SLOSH, CHAR_TEX_SNOW, CHAR_TEX_TILE, CHAR_TEX_VENT, CHAR_TEX_WOOD,
-};
+use cs_pm::pm::TextureTable;
 use cs_proto48::tempent::TempEffect;
 use cs_transport::PacketTransport;
 use cs_vfs::Vfs;
 use glam::Vec3;
 
-use crate::render::decal_renderer::{DecalSpawn, query_submodel_faces_in_sphere};
+use crate::chase_camera::{ChaseCamera, ChaseTarget, ChaseTrace};
+use crate::render::decal_renderer::DecalSpawn;
 use crate::render::fx_renderer::{FxBeam, FxPoint};
 use crate::render::lighting::{
     DLightPool, GpuLightsUniform, brightlight_dlight, entity_dimlight_dlight,
@@ -48,7 +45,7 @@ use crate::render::scene::{
     BrushCollider, EF_NODRAW, EntRenderMode, ModelHandle, ModelKind, ModelRegistry,
     RENDERFX_DEAD_PLAYER, RenderEntity, SOLID_BSP, SceneFrame, ViewBasis,
     collect_glow_studio_boxes, collect_opaque_brush_colliders, trace_brush_collider,
-    trace_glow_occlusion_with_studio, trace_retail_shadow, world_to_brush_local,
+    trace_glow_occlusion_with_studio, trace_retail_shadow,
 };
 use crate::view_effects::{
     BobParams, RefdefCvars, RefdefInput, RefdefState, RefdefView, ViewModelLagState,
@@ -1006,6 +1003,7 @@ pub struct ViewBuilder {
     pending_decals: Vec<DecalSpawn>,
     lag_state: ViewModelLagState,
     refdef_state: RefdefState,
+    chase_camera: ChaseCamera,
     /// Smoothed velocity of the player watched in-eye.
     watched_velocity: Vec3,
     /// The client time of the previous frame (studio events cover the time in between).
@@ -1027,7 +1025,8 @@ pub struct ViewBuilder {
     vfs: Option<Vfs>,
     collision: Option<Arc<WorldCollision>>,
     bsp: Option<Arc<BspMap>>,
-    materials: MaterialTable,
+    /// `sound/materials.txt`, for the texture type of bullet hits.
+    materials: TextureTable,
     anim: Option<ViewAnimState>,
     last_weaponanim: i32,
     last_viewmodel: i32,
@@ -1072,6 +1071,9 @@ struct ViewCvarSnapshot {
     spec_xray: bool,
     cl_waterdist: f32,
     cl_vsmoothing: f32,
+    cl_chasedist: f32,
+    /// `spec_autodirector_internal`: the auto director places the chase camera.
+    director: bool,
 }
 
 impl Default for ViewCvarSnapshot {
@@ -1084,6 +1086,8 @@ impl Default for ViewCvarSnapshot {
             spec_xray: false,
             cl_waterdist: 4.0,
             cl_vsmoothing: 0.05,
+            cl_chasedist: crate::chase_camera::DEFAULT_CHASE_DISTANCE,
+            director: true,
         }
     }
 }
@@ -1099,6 +1103,8 @@ impl ViewCvarSnapshot {
                 spec_xray: c.float("spec_xray") != 0.0,
                 cl_waterdist: c.float("cl_waterdist"),
                 cl_vsmoothing: c.float("cl_vsmoothing"),
+                cl_chasedist: c.float("cl_chasedist"),
+                director: c.float("spec_autodirector_internal") != 0.0,
             },
             None => Self::default(),
         }
@@ -1118,6 +1124,8 @@ struct ClientDataSnapshot {
     dead: bool,
     observer_mode: i32,
     observed_target: u8,
+    /// `iuser3` of an observer: after its death the entity that killed it.
+    second_target: i32,
     /// `PLAYER_HOLDING_SHIELD` in `iuser3`.
     holding_shield: bool,
     onground: bool,
@@ -1215,6 +1223,7 @@ impl ClientDataSnapshot {
             dead: cd.deadflag != 0 || cd.health <= 0.0,
             observer_mode: cd.iuser1,
             observed_target: u8::try_from(cd.iuser2.max(0)).unwrap_or(0),
+            second_target: cd.iuser3,
             holding_shield: (cd.iuser3 & cs_clientcore::weapons_predict::PLAYER_HOLDING_SHIELD)
                 != 0,
             onground: cd.flags & FL_ONGROUND != 0,
@@ -1516,11 +1525,70 @@ pub(crate) fn is_client_alive(cd: &cs_proto48::delta::GoldSrcClientData) -> bool
 }
 
 impl ViewBuilder {
-    /// World trace used to pull spectator chase cameras in front of walls: `Some(end)` on a hit.
-    fn chase_trace(&self, from: Vec3, to: Vec3) -> Option<Vec3> {
-        let coll = self.collision.as_ref()?;
-        let tr = coll.trace_world(from, to, Hull::Point);
-        (tr.fraction < 1.0 && !tr.start_solid && !tr.all_solid).then_some(tr.end_pos)
+    /// The trace that keeps a chase camera in front of walls: the world and the solid brush
+    /// entities stop it, players do not.
+    fn chase_trace(&self, entities: &[VisibleEntity], from: Vec3, to: Vec3) -> ChaseTrace {
+        let Some(coll) = self.collision.as_deref() else {
+            return ChaseTrace {
+                end: to,
+                normal: Vec3::ZERO,
+            };
+        };
+        let brushes: Vec<BulletBrushTarget> = entities
+            .iter()
+            .filter(|e| e.model == CoreModelKind::Brush && i32::from(e.state.solid) == SOLID_BSP)
+            .filter_map(|e| {
+                let handle = self.models.resolve(i32::from(e.modelindex))?;
+                let ModelKind::Brush(submodel) = self.models.get(handle)?.kind else {
+                    return None;
+                };
+                Some(BulletBrushTarget {
+                    entity: e.number,
+                    model: handle.0,
+                    plain: true,
+                    classnumber: 0,
+                    collider: BrushCollider {
+                        submodel,
+                        origin: e.origin,
+                        angles: e.angles,
+                    },
+                })
+            })
+            .collect();
+        let hit = Self::trace_bullet(coll, &brushes, &[], from, to);
+        ChaseTrace {
+            end: hit.pos,
+            normal: hit.normal,
+        }
+    }
+
+    /// The chase camera on another player: the auto director's, or the plain one, which looks
+    /// along `steer` or, without it, where the player looks.
+    fn chase_view(
+        &mut self,
+        entities: &[VisibleEntity],
+        target: &VisibleEntity,
+        steer: Option<Vec3>,
+        director: bool,
+        distance: f32,
+        frametime: f32,
+    ) -> (Vec3, Vec3) {
+        let finite = |v: Vec3| if v.is_finite() { v } else { Vec3::ZERO };
+        let target = ChaseTarget {
+            origin: finite(target.origin),
+            angles: finite(target.angles),
+            player: target.kind == EntityKind::Player,
+            solid: target.state.solid != 0,
+        };
+        let mut camera = std::mem::take(&mut self.chase_camera);
+        let trace = |from, to| self.chase_trace(entities, from, to);
+        let view = if director {
+            camera.directed(&target, frametime, trace)
+        } else {
+            camera.plain(&target, steer, distance, trace)
+        };
+        self.chase_camera = camera;
+        view
     }
 
     pub fn new() -> Self {
@@ -1536,6 +1604,7 @@ impl ViewBuilder {
             pending_decals: Vec::new(),
             lag_state: ViewModelLagState::default(),
             refdef_state: RefdefState::default(),
+            chase_camera: ChaseCamera::default(),
             watched_velocity: Vec3::ZERO,
             last_entity_time: None,
             flash_rng: FxRandom::default(),
@@ -1554,7 +1623,7 @@ impl ViewBuilder {
             vfs: None,
             collision: None,
             bsp: None,
-            materials: MaterialTable::default(),
+            materials: TextureTable::default(),
             anim: None,
             last_weaponanim: -1,
             last_viewmodel: -1,
@@ -1586,7 +1655,11 @@ impl ViewBuilder {
     /// `gfx/palette.lmp`, and read studio animation events.
     pub fn set_world_context(&mut self, collision: Option<Arc<WorldCollision>>, vfs: Option<Vfs>) {
         self.collision = collision;
-        self.materials = vfs.as_ref().map(MaterialTable::load).unwrap_or_default();
+        self.materials = vfs
+            .as_ref()
+            .and_then(|v| v.read_bytes("sound/materials.txt").ok())
+            .map(|txt| TextureTable::parse(&txt))
+            .unwrap_or_default();
         self.palette = vfs
             .as_ref()
             .and_then(|v| v.read_bytes("gfx/palette.lmp").ok())
@@ -2299,13 +2372,18 @@ impl ViewBuilder {
             && observed_target > 0
             && Some(u16::from(observed_target)) != local_number
             && !using_view_entity;
+        // `V_GetChasePos` on the own body: `observer::killed` sets `iuser1` to the free chase
+        // camera, `iuser2` to the player itself and `iuser3` to the killer.
+        let own_death = !alive
+            && matches!(observer_mode, 1 | 2)
+            && local_number.is_some_and(|me| me == u16::from(observed_target))
+            && !using_view_entity;
 
         if !punch.is_finite() {
             punch = Vec3::ZERO;
         }
-        // While dying (`health <= 0` before `StartObserver` resets `health = 1` and `view_ofs = 0`),
-        // `observer::killed` sets `iuser1 = OBS_CHASE_FREE` and `iuser2` to the player itself with
-        // `view_ofs.z = -8`: the normal view with the death tilt.
+        // With `mp_fadetoblack` the dead player stays out of the observer modes: the normal view
+        // with the death tilt.
         let in_death_cam = !alive
             && cd.is_some_and(|d| {
                 d.dead
@@ -2381,18 +2459,60 @@ impl ViewBuilder {
             refdef_input.simvel = self.watched_player_velocity(target_e);
             refdef_input.onground = true;
         } else if obs_chase && let Some(target_e) = obs_target_ent {
-            let (chase_eye, chase_ang) = crate::spectator_inset::chase_pose(
-                target_e.origin,
-                target_e.angles,
-                observer_mode == 1,
-                view_angles,
-                |from, to| self.chase_trace(from, to),
+            // The director does not steer the free camera: with it on, the shell asks the server
+            // for the locked one ([`crate::chase_camera::DirectorSwitch`]).
+            let locked = observer_mode == 1;
+            let director = locked && cvars.director && !fx.hud.director_stopped;
+            let (chase_eye, chase_ang) = self.chase_view(
+                &emitted.entities,
+                target_e,
+                (!locked).then_some(view_angles),
+                director,
+                cvars.cl_chasedist,
+                dt_view,
             );
-            if observer_mode == 1 && target_e.angles.is_finite() {
+            if locked {
                 out.view_angles_override = Some(chase_ang);
             }
             eye = chase_eye;
             placed = Some(chase_ang);
+        } else if own_death {
+            let find = |number: i32| {
+                emitted
+                    .entities
+                    .iter()
+                    .find(|e| i32::from(e.number) == number && e.origin.is_finite())
+            };
+            let me = i32::from(observed_target);
+            let body = ChaseTarget {
+                origin: find(me).map_or_else(
+                    || {
+                        let at = prediction
+                            .filter(|p| p.predicted)
+                            .map(|p| p.simorg)
+                            .or_else(|| cd.map(|c| c.origin));
+                        at.filter(|v| v.is_finite()).unwrap_or(Vec3::ZERO)
+                    },
+                    |e| e.origin,
+                ),
+                angles: Vec3::ZERO,
+                player: true,
+                solid: false,
+            };
+            let killer = cd.map_or(0, |c| c.second_target);
+            let killer_at = if killer == me {
+                Some(body.origin)
+            } else {
+                find(killer).filter(|_| killer != 0).map(|e| e.origin)
+            };
+            let mut camera = std::mem::take(&mut self.chase_camera);
+            let (death_eye, death_ang) = camera.death(&body, killer_at, dt_view, |from, to| {
+                self.chase_trace(&emitted.entities, from, to)
+            });
+            self.chase_camera = camera;
+            out.view_angles_override = Some(death_ang);
+            eye = death_eye;
+            placed = Some(death_ang);
         } else if using_view_entity || (observer_mode != 0 && !in_death_cam) {
             // Free look and the overview, or a camera entity that is not in the frame.
             eye += Vec3::splat(0.03125);
@@ -2477,6 +2597,9 @@ impl ViewBuilder {
                 shake_origin
             };
             eye = refdef.eye - shake - Vec3::new(0.0, 0.0, refdef.bob);
+            if !fx.hud.intermission {
+                self.chase_camera.first_person(refdef.angles);
+            }
             if obs_in_eye {
                 out.view_angles_override = Some(refdef.angles);
             }
@@ -2510,7 +2633,16 @@ impl ViewBuilder {
                     },
                     view_angles,
                     punch,
-                    |from, to| self.chase_trace(from, to),
+                    || {
+                        self.chase_view(
+                            &emitted.entities,
+                            target_e,
+                            Some(view_angles),
+                            cvars.director && !fx.hud.director_stopped,
+                            cvars.cl_chasedist,
+                            dt_view,
+                        )
+                    },
                 );
             }
         }
@@ -2631,7 +2763,7 @@ impl ViewBuilder {
                     continue;
                 }
             } else if own_entity_hidden(
-                inputs.third_person,
+                inputs.third_person || own_death,
                 e.local_player || Some(e.number) == local_number,
                 obs_in_eye && e.number == u16::from(observed_target),
             ) {
@@ -2947,7 +3079,13 @@ impl ViewBuilder {
         out.underwater_tint = underwater_tint;
         out.underwater_fov_delta = underwater_fov_delta;
         out.lights = self.dlights.pack_uniform(eye);
-        out.elights.extend_from_slice(&self.dlights.elights);
+        // Every light of the pool is alive in this frame. The end is taken out because the world
+        // pass runs on the server's clock and the gun on ours, and the renderer compares the two.
+        out.elights
+            .extend(self.dlights.elights.iter().map(|l| DynamicLight {
+                die: f64::INFINITY,
+                ..*l
+            }));
         out.decals.append(&mut self.pending_decals);
         out.lightstyles = evaluate_lightstyles(&fx.hud.lightstyles, local_time);
         out.fog = fx.hud.fog.map(|f| {
@@ -3204,7 +3342,8 @@ impl ViewBuilder {
                 } else if buckshot || tr.brush.is_some() || tr.body.is_some() {
                     0
                 } else {
-                    self.surface_char_at(tr.pos, tr.normal, None)
+                    coll.trace_texture(0, src, end)
+                        .map_or(0, |name| bullet_texture_type(&self.materials, name))
                 };
                 if !buckshot {
                     sounds.push(crate::audio::retail_texture_sound(tex, tr.pos, &mut rng));
@@ -3579,44 +3718,6 @@ impl ViewBuilder {
                 }
             }
         }
-    }
-
-    fn surface_char_at(&self, pos: Vec3, normal: Vec3, brush: Option<&BrushCollider>) -> u8 {
-        let Some(ref bsp) = self.bsp else {
-            return CHAR_TEX_CONCRETE;
-        };
-        let (faces, cmp_normal) = if let Some(b) = brush {
-            let local_pos = world_to_brush_local(pos, b.origin, b.angles);
-            let local_norm = world_to_brush_local(normal, Vec3::ZERO, b.angles);
-            (
-                query_submodel_faces_in_sphere(bsp, b.submodel as usize, local_pos, 16.0),
-                local_norm,
-            )
-        } else {
-            (bsp.query_faces_in_sphere(pos, 16.0), normal)
-        };
-        let best = faces.iter().max_by(|a, b| {
-            a.normal
-                .dot(cmp_normal)
-                .partial_cmp(&b.normal.dot(cmp_normal))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        let Some(poly) = best else {
-            return CHAR_TEX_CONCRETE;
-        };
-        let Some(face) = bsp.faces.get(poly.face_index) else {
-            return CHAR_TEX_CONCRETE;
-        };
-        let Some(ti) = bsp.texinfos.get(usize::from(face.texinfo)) else {
-            return CHAR_TEX_CONCRETE;
-        };
-        let Some(tex) = usize::try_from(ti.miptex)
-            .ok()
-            .and_then(|i| bsp.textures.get(i))
-        else {
-            return CHAR_TEX_CONCRETE;
-        };
-        surface_material_to_char(self.materials.lookup(&tex.name))
     }
 
     fn ensure_seq_cache_entry(&mut self, lower_path: &str) {
@@ -4279,10 +4380,10 @@ impl ViewBuilder {
         self.last_vm_animtime = vm.animtime;
         self.last_vm_gen = cur_gen;
 
-        // Silenced guns show the sprite too; only their fire events leave the gun unlit.
-        let silenced = (self.vm_key_scratch.ends_with("v_m4a1.mdl")
-            && (1..=3).contains(&vm.sequence))
-            || (self.vm_key_scratch.ends_with("v_usp.mdl") && (1..=4).contains(&vm.sequence));
+        // Every fire event of `client.dll` lights the gun, the silenced M4A1's (`0x1000adb0`)
+        // too. Only the USP's (`0x100112b0`) leaves it dark, with the silencer or the shield.
+        let unlit = (self.vm_key_scratch.ends_with("v_usp.mdl") && (1..=4).contains(&vm.sequence))
+            || self.vm_key_scratch.ends_with("v_shield_usp.mdl");
 
         let mut muzzle_events: Vec<(usize, &'static str, f32)> = Vec::new();
         if let Some(seq_meta) = self
@@ -4311,7 +4412,7 @@ impl ViewBuilder {
                 }
             }
         }
-        if switched_anim && !silenced && !muzzle_events.is_empty() {
+        if switched_anim && !unlit && !muzzle_events.is_empty() {
             // `EV_MuzzleFlash` marks the gun itself with `EF_MUZZLEFLASH`.
             self.gun_flash = true;
         }
@@ -4793,21 +4894,20 @@ fn own_entity_hidden(third_person: bool, is_local: bool, observed_in_eye: bool) 
     (!third_person && is_local) || observed_in_eye
 }
 
-fn surface_material_to_char(mat: SurfaceMaterial) -> u8 {
-    match mat {
-        SurfaceMaterial::Metal => CHAR_TEX_METAL,
-        SurfaceMaterial::Dirt | SurfaceMaterial::Grass => CHAR_TEX_DIRT,
-        SurfaceMaterial::Vent => CHAR_TEX_VENT,
-        SurfaceMaterial::Grate => CHAR_TEX_GRATE,
-        SurfaceMaterial::Tile => CHAR_TEX_TILE,
-        SurfaceMaterial::Slosh => CHAR_TEX_SLOSH,
-        SurfaceMaterial::Wood => CHAR_TEX_WOOD,
-        SurfaceMaterial::Computer => CHAR_TEX_COMPUTER,
-        SurfaceMaterial::Glass => b'Y',
-        SurfaceMaterial::Snow => CHAR_TEX_SNOW,
-        SurfaceMaterial::Flesh => CHAR_TEX_FLESH,
-        SurfaceMaterial::Concrete => CHAR_TEX_CONCRETE,
+/// The texture type of a bullet hit on the world (`client.dll` `0x100029f0`): the engine's name of
+/// the face on the line, without the animation prefix and one leading `{`, `!`, `~` or space, cut
+/// to twelve characters, looked up in `sound/materials.txt`. A name that is not listed is
+/// concrete, whatever it sounds like: most walls of `de_dust2` are.
+fn bullet_texture_type(table: &TextureTable, name: &str) -> u8 {
+    let mut name = name.as_bytes();
+    if matches!(name.first(), Some(b'-' | b'+')) {
+        name = name.get(2..).unwrap_or_default();
     }
+    if matches!(name.first(), Some(b'{' | b'!' | b'~' | b' ')) {
+        name = &name[1..];
+    }
+    let name = &name[..name.len().min(12)];
+    table.find(&String::from_utf8_lossy(name))
 }
 
 #[cfg(test)]
@@ -5205,9 +5305,11 @@ mod tests {
 
     /// Like [`slab_bsp`] with several slabs, `[(near, far)]` in increasing `x`.
     fn slabs_bsp(slabs: &[(f32, f32)]) -> cs_assets::bsp::BspMap {
-        use cs_assets::bsp::{BspMap, BspModel, Leaf, LightmapAtlas, Node, Plane};
+        use cs_assets::bsp::{BspMap, BspModel, Face, Leaf, LightmapAtlas, Node, Plane, TexInfo};
         use cs_pm::collision::{CONTENTS_EMPTY, CONTENTS_SOLID};
         let big = 16384i16;
+        let side = f32::from(big);
+        let planes = slabs.len() * 2;
         let leaf = |contents| Leaf {
             contents,
             vis_offset: -1,
@@ -5233,7 +5335,15 @@ mod tests {
                     plane_type: 0,
                 })
                 .collect(),
-            vertices_raw: Vec::new(),
+            // Every plane carries one square face with the texture `wall`.
+            vertices_raw: slabs
+                .iter()
+                .flat_map(|&(near, far)| [near, far])
+                .flat_map(|x| {
+                    [(-side, -side), (side, -side), (side, side), (-side, side)]
+                        .map(|(y, z)| Vec3::new(x, y, z))
+                })
+                .collect(),
             visibility: Vec::new(),
             // Node `2k` is the near face of slab `k` (behind it: empty), node `2k + 1` its far
             // face (behind it: solid, in front: the next slab or empty).
@@ -5251,19 +5361,36 @@ mod tests {
                         children,
                         mins: [-big; 3],
                         maxs: [big; 3],
-                        first_face: 0,
-                        num_faces: 0,
+                        first_face: i as u16,
+                        num_faces: 1,
                     }
                 })
                 .collect(),
-            texinfos: Vec::new(),
-            faces: Vec::new(),
+            texinfos: vec![TexInfo {
+                s_vec: Vec3::Y / 128.0,
+                s_shift: 0.0,
+                t_vec: Vec3::Z / 128.0,
+                t_shift: 0.0,
+                miptex: 0,
+                flags: 0,
+            }],
+            faces: (0..planes)
+                .map(|i| Face {
+                    plane: i as u16,
+                    plane_side: 0,
+                    first_edge: i as i32 * 4,
+                    num_edges: 4,
+                    texinfo: 0,
+                    styles: [0; 4],
+                    lightmap_offset: -1,
+                })
+                .collect(),
             lighting: Vec::new(),
             clipnodes: Vec::new(),
             leafs: vec![leaf(CONTENTS_SOLID), leaf(CONTENTS_EMPTY)],
             mark_surfaces: Vec::new(),
-            edges: Vec::new(),
-            surf_edges: Vec::new(),
+            edges: (0..planes as u16 * 4).map(|v| [v, v]).collect(),
+            surf_edges: (0..planes as i32 * 4).collect(),
             models: vec![BspModel {
                 mins: Vec3::splat(-16384.0),
                 maxs: Vec3::splat(16384.0),
@@ -5273,7 +5400,13 @@ mod tests {
                 first_face: 0,
                 num_faces: 0,
             }],
-            textures: Vec::new(),
+            textures: vec![cs_assets::wad::DecodedTexture {
+                name: "wall".into(),
+                width: 16,
+                height: 16,
+                rgba: Vec::new(),
+                alpha_test: false,
+            }],
             lightmap_atlas: LightmapAtlas {
                 width: 0,
                 height: 0,
@@ -5367,6 +5500,74 @@ mod tests {
             None,
         );
         builder
+    }
+
+    #[test]
+    fn a_texture_that_is_not_listed_is_concrete_whatever_its_name_says() {
+        let table = TextureTable::parse(
+            b"D mydirt\nM METALPLATE12\nT METALPLATE123\nG grid1\nW OUT_WOOD\n",
+        );
+        for (name, want) in [
+            // Listed, in any case, behind an animation prefix and one mark.
+            ("MyDirt", b'D'),
+            ("-0mydirt", b'D'),
+            ("+a~mydirt", b'D'),
+            ("{grid1", b'G'),
+            ("out_wood", b'W'),
+            // Not listed: no word in the name helps.
+            ("SandWallBig", b'C'),
+            ("-1SandRock", b'C'),
+            ("old_wood_crate", b'C'),
+            ("{fence", b'C'),
+            ("!water", b'C'),
+            // The mark is taken off after the animation prefix, never before it.
+            ("{+0mydirt", b'C'),
+            // Twelve characters are compared: the name with thirteen is never found.
+            ("METALPLATE12", b'M'),
+            ("METALPLATE123", b'M'),
+            ("METALPLATE12xyz", b'M'),
+            ("", b'C'),
+            ("+", b'C'),
+        ] {
+            assert_eq!(bullet_texture_type(&table, name), want, "{name}");
+        }
+        let long = TextureTable::parse(b"M METALPLATE123\n");
+        assert_eq!(bullet_texture_type(&long, "METALPLATE123"), b'C');
+    }
+
+    /// `client.dll` `0x10001f60` / `0x10001da0`: concrete throws 15 to 30 yellow streaks and a
+    /// smoke of 65; a listed dirt wall throws none and its smoke is 40. The two orange streaks of
+    /// the hit itself come with both. Neither the distance nor the weapon changes the number.
+    #[test]
+    fn a_hit_on_an_unlisted_wall_throws_yellow_streaks_at_any_distance() {
+        let shoot = |materials: &[u8], x: f32, bullet, seed| {
+            let mut b = slab_builder(x, x + 500.0);
+            b.materials = TextureTable::parse(materials);
+            let fired = [bullet_event(bullet, 1, [0.0, 0.0], 8192.0, 1, seed)];
+            let _ = b.collect_bullet_impacts(&fired, &[], 1.0, false);
+            let count = |color| {
+                let streaks = &b.particles.retail().streaks;
+                streaks.iter().filter(|s| s.color == color).count()
+            };
+            assert_eq!(b.wall_puffs.len(), 1);
+            (count(4), count(5), b.wall_puffs[0].rgb)
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for seed in 0..100 {
+            for (x, bullet) in [
+                (40.0, BulletType::Mm762),
+                (3000.0, BulletType::Mm762),
+                (3000.0, BulletType::Mag338),
+            ] {
+                let (yellow, orange, rgb) = shoot(b"D mydirt\n", x, bullet, seed);
+                assert!((15..=30).contains(&yellow), "{yellow} at {x}");
+                assert_eq!((orange, rgb), (2, [65; 3]));
+                seen.insert(yellow);
+            }
+            let dirt = shoot(b"D wall\n", 40.0, BulletType::Mm762, seed);
+            assert_eq!(dirt, (0, 2, [40; 3]));
+        }
+        assert_eq!((seen.first(), seen.last()), (Some(&15), Some(&30)));
     }
 
     #[test]
@@ -8127,13 +8328,15 @@ mod tests {
                     .0
             };
 
-        // 1. Silenced M4A1 (sequence 1): the small flash shows, the gun is not lit.
+        // 1. Silenced M4A1 (sequence 1): the small flash shows, and the gun is lit all the same.
         let view = build(&mut builder, &inputs(1.0), Vec::new());
         assert_eq!(
             flashes(&builder, &view),
             [("sprites/muzzleflash2.spr".to_string(), 0.1)]
         );
-        assert!(view.elights.is_empty());
+        assert_eq!(view.elights.len(), 1);
+        // The world pass, which runs on the server's clock (hours, on an old server), keeps it.
+        assert!(view.elights[0].die > 1e6);
 
         // 2. Unsilenced M4A1 (sequence 8) and another player whose `ref_shoot_ak47` just began.
         let shooter = VisibleEntity {
@@ -8453,8 +8656,10 @@ mod tests {
             };
             let mut inp = inputs(1.0);
             inp.spec_pip = pip;
+            let mut cvars = ClientCvars::new();
+            cvars.set("spec_autodirector_internal", "0");
             let mut builder = ViewBuilder::new();
-            let (fv, _) = builder.build_parts(
+            let (fv, _) = builder.build_parts_with_cvars(
                 &PrecacheTables::default(),
                 &mut ClientEffects::default(),
                 &BTreeMap::new(),
@@ -8468,6 +8673,7 @@ mod tests {
                 Vec::new(),
                 Vec3::ZERO,
                 &inp,
+                Some(&cvars),
             );
             fv.inset_pose
         };
@@ -8475,10 +8681,10 @@ mod tests {
         let eye = frame(5, 3, 2).expect("in-eye inset camera");
         assert_eq!(eye.eye, Vec3::new(500.0, 100.0, 17.0));
         assert_eq!(eye.angles.y, 90.0);
-        // Overview main + chase inset: 100 units behind the player's eye along the spectator view.
+        // Overview main + chase inset: 112 units behind the player's eye along the spectator view.
         let chase = frame(6, 3, 1).expect("chase inset camera");
         assert!(
-            (chase.eye - Vec3::new(400.0, 100.0, 33.0)).length() < 1e-3,
+            (chase.eye - Vec3::new(388.0, 100.0, 17.0)).length() < 1e-3,
             "{:?}",
             chase.eye
         );
@@ -8493,6 +8699,168 @@ mod tests {
             "a 3D main view only carries a map inset"
         );
         assert!(frame(5, 0, 2).is_none(), "roaming has no target");
+    }
+
+    /// One frame of a dead player or spectator with `iuser1..3`, watching the entities given.
+    fn observer_frame(
+        builder: &mut ViewBuilder,
+        entities: &[VisibleEntity],
+        iuser: [i32; 3],
+        director: bool,
+        view_angles: Vec3,
+    ) -> FrameView {
+        let cd = cs_proto48::delta::GoldSrcClientData {
+            health: 100.0,
+            weapons: WEAPON_SUIT_BIT,
+            origin: Vec3::new(10.0, 20.0, 30.0),
+            fov: 90.0,
+            iuser1: iuser[0],
+            iuser2: iuser[1],
+            iuser3: iuser[2],
+            ..Default::default()
+        };
+        let mut cvars = ClientCvars::new();
+        cvars.set(
+            "spec_autodirector_internal",
+            if director { "1" } else { "0" },
+        );
+        let mut inp = inputs(1.0);
+        inp.frametime = 0.01;
+        let emitted = cs_clientcore::interp::EmitResult {
+            entities: entities.to_vec(),
+            ..Default::default()
+        };
+        builder
+            .build_parts_with_cvars(
+                &PrecacheTables::default(),
+                &mut ClientEffects::default(),
+                &BTreeMap::new(),
+                Some(cd),
+                Some(0),
+                None,
+                emitted,
+                Vec::new(),
+                view_angles,
+                &inp,
+                Some(&cvars),
+            )
+            .0
+    }
+
+    fn standing_player(number: u16, origin: Vec3, angles: Vec3) -> VisibleEntity {
+        VisibleEntity {
+            number,
+            kind: EntityKind::Player,
+            model: CoreModelKind::Studio,
+            modelindex: 2,
+            origin,
+            angles,
+            frame: 0.0,
+            sequence: 0,
+            rendermode: 0,
+            renderamt: 255,
+            renderfx: 0,
+            rendercolor: [255, 255, 255],
+            local_player: number == 1,
+            studio_lerp: false,
+            latched: Default::default(),
+            state: cs_proto48::delta::GoldSrcEntityState {
+                solid: 3,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// `client.dll` `0x1006c660`; the numbers come from its formulas, evaluated separately.
+    #[test]
+    fn chase_cameras_stand_where_retail_puts_them() {
+        let origin = Vec3::new(256.0, 2180.0, 0.0);
+        let watched = [standing_player(3, origin, Vec3::new(10.0, 30.0, 0.0))];
+        let near = |a: Vec3, b: [f32; 3]| (a - Vec3::from(b)).length() < 2e-3;
+
+        // Locked, without the director: along the player's yaw at once.
+        let mut builder = ViewBuilder::new();
+        let fv = observer_frame(&mut builder, &watched, [1, 3, 0], false, Vec3::ZERO);
+        assert!(
+            near(fv.refdef.eye, [160.478_72, 2_124.850_8, -2.448_596]),
+            "{:?}",
+            fv.refdef
+        );
+        assert_eq!(fv.refdef.angles, Vec3::new(-10.0, 30.0, 0.0));
+
+        // Free: the spectator steers, with or without the director.
+        for director in [false, true] {
+            let steer = Vec3::new(0.0, 90.0, 0.0);
+            let fv = observer_frame(&mut builder, &watched, [2, 3, 0], director, steer);
+            assert!(
+                near(fv.refdef.eye, [256.0, 2068.0, 17.0]),
+                "{:?}",
+                fv.refdef
+            );
+            assert_eq!(fv.refdef.angles, steer);
+        }
+
+        // Locked, with the director: it turns to 22.5 degrees beside the player.
+        let watched = [standing_player(3, origin, Vec3::new(-5.0, 0.0, 0.0))];
+        let mut builder = ViewBuilder::new();
+        let mut fv = FrameView::default();
+        for _ in 0..100 {
+            fv = observer_frame(&mut builder, &watched, [1, 3, 0], true, Vec3::ZERO);
+        }
+        assert!(
+            near(fv.refdef.angles, [3.763_063, -16.933_796, 0.0]),
+            "{:?}",
+            fv.refdef
+        );
+        assert!(
+            near(fv.refdef.eye, [133.813_84, 2_217.201_7, 25.400_722]),
+            "{:?}",
+            fv.refdef
+        );
+    }
+
+    /// `client.dll` `0x1006c840`: the own death is watched from behind the own body.
+    #[test]
+    fn the_death_camera_leaves_the_body_and_turns_to_the_killer() {
+        let entities = [
+            standing_player(1, Vec3::ZERO, Vec3::ZERO),
+            standing_player(3, Vec3::new(300.0, 400.0, 50.0), Vec3::ZERO),
+        ];
+        let near = |a: Vec3, b: [f32; 3]| (a - Vec3::from(b)).length() < 2e-3;
+        let mut builder = ViewBuilder::new();
+        let mut fv = observer_frame(&mut builder, &entities, [2, 1, 3], false, Vec3::ZERO);
+        assert!(
+            near(fv.refdef.eye, [-63.985_947, -1.340_314_5, 16.951_431]),
+            "{:?}",
+            fv.refdef
+        );
+        assert_eq!(fv.view_angles_override, Some(fv.refdef.angles));
+        assert!(fv.viewmodel.is_none());
+        for _ in 1..50 {
+            fv = observer_frame(&mut builder, &entities, [2, 1, 3], false, Vec3::ZERO);
+        }
+        assert!(
+            near(fv.refdef.angles, [-1.582_008_5, 39.866_165, 0.0]),
+            "{:?}",
+            fv.refdef
+        );
+        assert!(
+            near(fv.refdef.eye, [-85.195_58, -71.149_12, 13.934_435]),
+            "{:?}",
+            fv.refdef
+        );
+
+        // The body is out of the frame and nobody killed the player: straight down from above it.
+        let mut builder = ViewBuilder::new();
+        for _ in 0..1000 {
+            fv = observer_frame(&mut builder, &[], [2, 1, 0], false, Vec3::ZERO);
+        }
+        assert!(fv.refdef.angles.x > 89.0, "{:?}", fv.refdef);
+        assert!(
+            (fv.refdef.eye.z - (30.0 + 17.0 + 168.0)).abs() < 0.05,
+            "{:?}",
+            fv.refdef
+        );
     }
 
     fn gap150_151_flat_floor_collision() -> Arc<WorldCollision> {

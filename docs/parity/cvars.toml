@@ -934,6 +934,11 @@ status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
+id = "cl_chasedist"
+status = "implemented"
+evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry; crates/cs-client/src/chase_camera.rs; crates/cs-cvar/src/defaults.rs"
+
+[[item]]
 id = "cl_clockreset"
 status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
@@ -1142,6 +1147,11 @@ evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, 
 id = "cl_vsmoothing"
 status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
+
+[[item]]
+id = "cl_waterdist"
+status = "implemented"
+evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry; crates/cs-client/src/view_effects.rs; crates/cs-cvar/src/defaults.rs"
 
 [[item]]
 id = "cl_weather"

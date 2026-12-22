@@ -413,3 +413,105 @@ fn gap_223_app_aug_and_sg552_55_deg_zoom_narrows_viewmodel_fov_per_retail() {
         "GAP-223: 55-deg SG552 zoom must enlarge viewmodel silhouette: unzoomed={sg_unzoomed_px}px vs zoomed={sg_zoomed_px}px"
     );
 }
+
+fn set_black_fade(app: &mut Cs16App, on: bool) {
+    let now = app.session.now();
+    app.session.with_hud_mut(|h| {
+        h.screen_fade = on.then_some(cs_clientcore::hud::ScreenFade {
+            duration: 0,
+            hold_time: 0,
+            // `FFADE_OUT | FFADE_STAYOUT`
+            flags: 5,
+            color: [0, 0, 0, 255],
+            started_at: now,
+        });
+    });
+}
+
+/// `hw.dll` `0x103230cc` is 1: retail draws the scene with four samples and resolves the picture
+/// before it draws the HUD.
+#[test]
+fn four_samples_smooth_the_world_and_the_gun_but_not_the_hud_or_the_scope() {
+    let _gpu = cs_client::render::headless_gpu_test_lock();
+    let (w, h) = (256u32, 192u32);
+    let Some(mut app) = try_new_headless_demo_app(w, h) else {
+        return;
+    };
+    assert_eq!(app.cvars.get_str("gl_msaa"), "4", "the default");
+    let can = app.runtime.as_ref().unwrap().renderer.max_samples();
+    if std::env::var("CS16_REQUIRE_GPU").as_deref() == Ok("1") {
+        assert_eq!(can, 4, "this adapter cannot show the difference");
+    }
+    app.cvars.set("cl_bob", "0");
+    equip_and_zoom_rifle(&mut app, "jointeam 2", "awp", "v_awp");
+    app.headless_fixed_dt = Some(0.0);
+
+    let shot = |app: &mut Cs16App, samples: &str| {
+        app.cvars.set("gl_msaa", samples);
+        let px = capture_frame_rgba(app);
+        let used = app.runtime.as_ref().unwrap().renderer.samples();
+        assert_eq!(used, if samples == "4" { can } else { 1 });
+        px
+    };
+    let gun_and_world = |app: &mut Cs16App, samples: &str| {
+        let with = shot(app, samples);
+        app.cvars.set("r_drawviewmodel", "0");
+        let without = shot(app, samples);
+        app.cvars.set("r_drawviewmodel", "1");
+        (with, without)
+    };
+    let (four, four_no_gun) = gun_and_world(&mut app, "4");
+    let (one, one_no_gun) = gun_and_world(&mut app, "1");
+    let (gun4, ..) = viewmodel_mask_stats(&four, &four_no_gun, w as usize);
+    let (gun1, ..) = viewmodel_mask_stats(&one, &one_no_gun, w as usize);
+    assert!(gun1 > 200 && gun4 > 200, "the gun is drawn: {gun1}, {gun4}");
+    if can == 4 {
+        assert!(diff_pixel_count(&four_no_gun, &one_no_gun) > 50, "world");
+        assert!(gun4 > gun1, "its outline covers parts of more pixels");
+    }
+
+    // Behind a black screen fade only the HUD is left: the same to the pixel.
+    set_black_fade(&mut app, true);
+    let hud4 = shot(&mut app, "4");
+    let hud1 = shot(&mut app, "1");
+    let lit = hud1.as_chunks::<4>().0.iter().filter(|p| p[1] > 40).count();
+    assert!(lit > 50, "the HUD is drawn: {lit}");
+    assert_eq!(diff_pixel_count(&hud4, &hud1), 0);
+    set_black_fade(&mut app, false);
+
+    // The scope's black border.
+    app.headless_fixed_dt = Some(0.016);
+    for _ in 0..100 {
+        app.render_and_step(None);
+    }
+    app.input_state.apply_action_input("attack2", true);
+    for _ in 0..10 {
+        app.render_and_step(None);
+        if app.frame_view.fov <= 40.5 {
+            break;
+        }
+    }
+    app.input_state.apply_action_input("attack2", false);
+    assert!(app.frame_view.fov <= 40.5, "{}", app.frame_view.fov);
+    app.headless_fixed_dt = Some(0.0);
+    let scope4 = shot(&mut app, "4");
+    let scope1 = shot(&mut app, "1");
+    let black = |px: &[u8]| -> Vec<bool> {
+        px.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[..3] == [0, 0, 0])
+            .collect()
+    };
+    let (black4, black1) = (black(&scope4), black(&scope1));
+    let count = black1.iter().filter(|b| **b).count();
+    assert!(count > 1000, "the scope covers the sides: {count}");
+    assert_eq!(black4, black1, "sharp in both");
+
+    // `-nomsaa` wins over the cvar and leaves its value alone.
+    app.launch.no_msaa = true;
+    app.cvars.set("gl_msaa", "4");
+    let _ = capture_frame_rgba(&mut app);
+    assert_eq!(app.runtime.as_ref().unwrap().renderer.samples(), 1);
+    assert_eq!(app.cvars.get_str("gl_msaa"), "4");
+}

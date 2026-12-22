@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
+use cs_assets::gamma::{GammaTables, GoldSrcGammaConfig};
 use cs_assets::spr::GoldSrcSprite;
 use cs_vfs::Vfs;
 use glam::{Mat4, Vec2, Vec3};
@@ -12,6 +13,7 @@ use wgpu::util::DeviceExt;
 
 use crate::render::lighting::{TextureFilterMode, create_sampler, upload_rgba_texture_mipmapped};
 use crate::render::scene::ModelRegistry;
+use crate::render::sprite_renderer::sprite_texels;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -55,6 +57,7 @@ pub struct FxDrawParams {
     pub cam_right: Vec3,
     pub cam_up: Vec3,
     pub gamma: f32,
+    pub texgamma: f32,
     pub brightness: f32,
     pub software_mode: bool,
     pub fog: Option<([f32; 3], f32)>,
@@ -158,6 +161,8 @@ pub struct FxRenderer {
     /// Slot 0 is the 1x1 white texture, [`DOT_SLOT`] the particle disc; a `None` slot is a sprite that failed to load.
     textures: Vec<Option<Vec<wgpu::BindGroup>>>,
     path_to_slot: HashMap<String, usize>,
+    /// The tables the loaded sprites were uploaded with.
+    gamma: GammaTables,
     vertex_buf: wgpu::Buffer,
     vertex_cap: usize,
     draws: Vec<FxDraw>,
@@ -485,6 +490,7 @@ impl FxRenderer {
             sampler,
             textures: vec![Some(vec![white_bg]), Some(vec![dot_bg])],
             path_to_slot: HashMap::new(),
+            gamma: GammaTables::build(GoldSrcGammaConfig::default()),
             vertex_buf,
             vertex_cap,
             draws: Vec::new(),
@@ -519,6 +525,18 @@ impl FxRenderer {
         &self.draws
     }
 
+    /// Forgets the loaded sprites when `gamma` or `texgamma` changed: their texels went through
+    /// the old tables. The two built-in textures have no gamma.
+    fn sync_gamma(&mut self, cfg: GoldSrcGammaConfig) {
+        let cfg = cfg.validated();
+        let have = self.gamma.config;
+        if (have.gamma, have.texgamma) != (cfg.gamma, cfg.texgamma) {
+            self.gamma = GammaTables::build(cfg);
+            self.path_to_slot.clear();
+            self.textures.truncate(DOT_SLOT + 1);
+        }
+    }
+
     /// Texture slot for a sprite path, loading it on first use (`None`: it could not be loaded).
     fn sprite_slot(
         &mut self,
@@ -545,7 +563,7 @@ impl FxRenderer {
                             &lower,
                             f.width.max(1),
                             f.height.max(1),
-                            &f.rgba,
+                            &sprite_texels(spr.tex_format, &f.rgba, &self.gamma),
                         );
                         device.create_bind_group(&wgpu::BindGroupDescriptor {
                             label: Some(&lower),
@@ -584,6 +602,11 @@ impl FxRenderer {
         beams: &[FxBeam],
         points: &[FxPoint],
     ) {
+        self.sync_gamma(GoldSrcGammaConfig {
+            gamma: params.gamma,
+            texgamma: params.texgamma,
+            ..GoldSrcGammaConfig::default()
+        });
         let mut prims: Vec<FxPrim> = Vec::new();
 
         for b in beams {
@@ -752,7 +775,7 @@ fn fx_uniforms(params: &FxDrawParams) -> FxUniforms {
         ),
         gamma_params: [
             params.gamma,
-            2.0,
+            params.texgamma,
             params.brightness,
             if params.software_mode { 1.0 } else { 0.0 },
         ],
@@ -770,6 +793,7 @@ mod tests {
             cam_right: Vec3::Y,
             cam_up: Vec3::Z,
             gamma: 2.5,
+            texgamma: 2.0,
             brightness: 1.0,
             software_mode: false,
             fog,

@@ -145,6 +145,8 @@ pub struct LaunchConfig {
     pub no_force_maccel: bool,
     pub no_force_mspd: bool,
     pub no_force_mparms: bool,
+    /// `-nomsaa`: no anti-aliasing, whatever `gl_msaa` says (it keeps its value).
+    pub no_msaa: bool,
 }
 
 impl Default for LaunchConfig {
@@ -174,6 +176,7 @@ impl Default for LaunchConfig {
             no_force_maccel: false,
             no_force_mspd: false,
             no_force_mparms: false,
+            no_msaa: false,
         }
     }
 }
@@ -302,6 +305,7 @@ pub struct Cs16App {
     buy_team_class_ui: BuyClassTeamMenuUi,
     motd_ui: MotdVguiUi,
     spectator_ui: SpectatorVguiUi,
+    director_switch: cs_client::chase_camera::DirectorSwitch,
     command_menu_ui: CommandMenuUi,
     loading_ui: LoadingDialogUi,
     player_list_ui: PlayerListDialogUi,
@@ -592,6 +596,7 @@ impl Cs16App {
             buy_team_class_ui: BuyClassTeamMenuUi::default(),
             motd_ui: MotdVguiUi::default(),
             spectator_ui,
+            director_switch: Default::default(),
             command_menu_ui,
             loading_ui: LoadingDialogUi::default(),
             player_list_ui: PlayerListDialogUi::default(),
@@ -816,6 +821,27 @@ impl Cs16App {
             if self.is_in_game() {
                 self.session.send_stringcmd(&format!("specmode {mode}"));
             }
+        }
+    }
+
+    /// The auto director part of `CHudSpectator::Draw` (`0x100552d0`), and `ADStop` (`0x10052f50`).
+    fn spec_check_director(&mut self) {
+        let stopped = self
+            .session
+            .with_hud_mut(|h| std::mem::take(&mut h.director_stopped));
+        if stopped == Some(true) {
+            self.cvars.set("spec_autodirector_internal", "0");
+        }
+        let mode = self.frame_view.observer_mode;
+        let on = self.cvars.get_f32("spec_autodirector_internal");
+        let Some(change) = self.director_switch.check(mode, on) else {
+            return;
+        };
+        if self.is_in_game() {
+            self.session.send_stringcmd(&change.command);
+        }
+        if let Some(mode) = change.mode {
+            self.spec_set_modes(mode, -1);
         }
     }
 
@@ -3872,6 +3898,7 @@ impl Cs16App {
             }
             self.collect_hud_feeds(inputs.now);
             self.spec_check_inset(inputs.now);
+            self.spec_check_director();
             let hud_now = self.session.now();
             let eye = if has_view {
                 self.frame_view.eye
@@ -5172,7 +5199,7 @@ impl Cs16App {
             };
         let texture_mode = TextureFilterMode::parse(self.cvars.get_str("gl_texturemode"));
         let anisotropy = self.cvars.get_i32("gl_ansio").clamp(1, 16) as u16;
-        let msaa_samples = if self.cvars.get_i32("gl_msaa") >= 4 {
+        let msaa_samples = if self.cvars.get_i32("gl_msaa") >= 4 && !self.launch.no_msaa {
             4
         } else {
             1

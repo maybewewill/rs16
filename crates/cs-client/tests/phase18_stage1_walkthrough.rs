@@ -1559,7 +1559,7 @@ fn step7_c4_plant_defuse_and_deathcam_spectator() {
     assert!(saw_c4_beep, "planted C4 must emit c4_beep sounds");
 
     // Bring CT bot with defuse kit near the planted C4 and unpause bots -> CT kills local T or defuses!
-    // First test local player death cam (80° roll) & Spectator cycling while CT rotates to defuse!
+    // First test the local player's death camera & Spectator cycling while CT rotates to defuse!
     if let Some(ct) = game.cs_game_mut().state_mut().players[usize::from(ct_slot)].as_mut() {
         ct.has_defuser = true;
     }
@@ -1569,9 +1569,12 @@ fn step7_c4_plant_defuse_and_deathcam_spectator() {
     );
     let _ = game.console("bot_stop 0");
 
-    // Trigger local player death via `kill` (or CT combat) to verify classic 80° death roll tilt + Spectator cycling!
+    // `kill` puts the server into the death camera (`iuser1` 2, `iuser2` the player itself), where
+    // `client.dll` `0x1006c840` leaves the head: without a killer the camera rises over the body
+    // and looks straight down at it. The 80 degree roll is only seen with `iuser1` 0
+    // (`mp_fadetoblack 1`).
     game.connection_mut().execute_local("kill");
-    let mut saw_death_roll_80 = false;
+    let mut saw_death_camera = false;
     let mut observed_modes = HashSet::new();
     let mut saw_bombdef = false;
 
@@ -1592,8 +1595,9 @@ fn step7_c4_plant_defuse_and_deathcam_spectator() {
             Vec3::ZERO,
             make_cmd(Vec3::ZERO, 0.0, 0.0, btn, 10),
         );
-        if !fv.alive && fv.roll_deg.abs() >= 75.0 {
-            saw_death_roll_80 = true;
+        let over_body = fv.eye.z - site_pos.z;
+        if !fv.alive && fv.refdef.angles.x > 80.0 && fv.roll_deg == 0.0 && over_body > 160.0 {
+            saw_death_camera = true;
         }
         if !fv.alive && fv.observer_mode > 0 {
             observed_modes.insert(fv.observer_mode);
@@ -1605,13 +1609,13 @@ fn step7_c4_plant_defuse_and_deathcam_spectator() {
         {
             saw_bombdef = true;
         }
-        if saw_death_roll_80 && observed_modes.len() >= 2 && saw_bombdef {
+        if saw_death_camera && observed_modes.len() >= 2 && saw_bombdef {
             break;
         }
     }
     assert!(
-        saw_death_roll_80,
-        "local player death must apply classic 80° GoldSrc death camera roll tilt"
+        saw_death_camera,
+        "the death camera must rise over the body and look down at it"
     );
     assert!(
         observed_modes.len() >= 2,

@@ -119,6 +119,8 @@ impl ClientCvars {
             // `client.dll` `V_Init`: read by the view set-up.
             ("cl_waterdist", "4", 0),
             ("cl_vsmoothing", "0.05", 0),
+            ("cl_chasedist", "112", 0),
+            ("spec_autodirector_internal", "1", CVAR_ARCHIVE),
             ("cl_minmodels", "0", CVAR_ARCHIVE),
             ("cl_min_ct", "2", CVAR_ARCHIVE),
             ("cl_min_t", "1", CVAR_ARCHIVE),

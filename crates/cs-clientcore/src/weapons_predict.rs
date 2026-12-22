@@ -1179,14 +1179,21 @@ pub fn apply_weapon_deploy_ex(
         ex.c4_arm_elapsed = 0.0;
         ex.c4_drop_anim_sent = false;
     }
-    let old = extras.get(&new_wid).copied().unwrap_or_default();
+    let old = extras
+        .get(&new_wid)
+        .copied()
+        .unwrap_or_else(|| PredictWeaponExtras::for_weapon(new_wid));
+    let mut fresh = PredictWeaponExtras::for_weapon(new_wid);
+    if new_wid == weapon_id::SG550 {
+        fresh.accuracy = old.accuracy;
+    }
     extras.insert(
         new_wid,
         PredictWeaponExtras {
             last_fire: old.last_fire,
             has_fired: old.has_fired,
             time_since_fire: old.time_since_fire,
-            ..PredictWeaponExtras::for_weapon(new_wid)
+            ..fresh
         },
     );
     for w in state.weapon.weapons.values_mut() {
@@ -1527,7 +1534,11 @@ fn predict_weapon_step_inner(
         w.m_i_clip += j;
         state.vuser[3].y = (state.vuser[3].y - j as f32).max(0.0);
         w.m_f_in_reload = 0;
-        extra.accuracy = spec.reload_accuracy();
+        // Only the shot (`client.dll` `0x10020d00`) sets the accuracy of the SG550; neither its
+        // `Deploy` nor its `Reload` touches it.
+        if wid != weapon_id::SG550 {
+            extra.accuracy = spec.reload_accuracy();
+        }
         extra.shots_fired = 0;
         extra.delay_fire = false;
     }
@@ -3013,6 +3024,41 @@ mod tests {
         let (_, snd) = step_cmd(&mut state, &mut extras, IN_ATTACK2, 0, 10, 1);
         assert!(snd.is_empty(), "zoom.wav comes from the server only");
         assert!(state.weapon.fov < DEFAULT_FOV, "fov {}", state.weapon.fov);
+    }
+
+    /// `client.dll` `0x10020d00`: 0 until the second shot, then `0.35 t + 0.65` up to 0.98. No
+    /// reload and no redraw changes it, while the G3SG1 (`0x1001a120`, `0x1001a6d0`) goes to 0.2.
+    #[test]
+    fn only_shots_change_the_accuracy_of_the_sg550() {
+        let accuracy =
+            |wid: i32, extras: &BTreeMap<i32, PredictWeaponExtras>| extras[&wid].accuracy;
+        for (wid, kept) in [(weapon_id::SG550, true), (weapon_id::G3SG1, false)] {
+            let (mut state, mut extras) = init_weapon_state(wid, 10, false);
+            let fresh = if kept { 0.0 } else { 0.2 };
+            assert_eq!(accuracy(wid, &extras), fresh);
+            let _ = step_cmd(&mut state, &mut extras, IN_ATTACK, 0, 10, 1);
+            assert_eq!(accuracy(wid, &extras), if kept { 0.0 } else { 0.98 });
+            // The next shot comes 0.25 s later.
+            for i in 0..26 {
+                let _ = step_cmd(&mut state, &mut extras, IN_ATTACK, IN_ATTACK, 10, i);
+            }
+            let fired = accuracy(wid, &extras);
+            let (slope, start) = if kept { (0.35, 0.65) } else { (0.3, 0.55) };
+            let span = (fired - start) / slope;
+            assert!((0.2399..0.2701).contains(&span), "{wid}: {fired}");
+            let after = if kept { fired } else { 0.2 };
+
+            let clip = |state: &LocalState| state.weapon.weapons[&(wid as u8)].m_i_clip;
+            assert_eq!(clip(&state), 8);
+            for i in 0..600 {
+                let _ = step_cmd(&mut state, &mut extras, IN_RELOAD, 0, 10, i);
+            }
+            assert!(clip(&state) > 8, "the reload is over");
+            assert_eq!(accuracy(wid, &extras), after);
+
+            apply_weapon_deploy(&mut state, &mut extras, wid, true);
+            assert_eq!(accuracy(wid, &extras), after);
+        }
     }
 
     #[test]

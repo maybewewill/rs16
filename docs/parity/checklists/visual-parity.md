@@ -8,7 +8,7 @@ Acceptance baseline against original Counter-Strike 1.6 (GoldSrc Protocol 48) on
   - Acceptance: sunlit sandstone `right_wall` ROI `(1000, 260)-(1200, 330)` in `1280x720` Hor+ widescreen (with wide diagnostic `(900, 300)-(1200, 500)`) mean RGB within `+/- 4` per channel of Original `(113, 96, 65)` at retail `brightness "1.0"`. Measured `(112.6, 95.2, 65.0)` — Delta `(-0.4, -0.8, +0.0)` (**PASS**).
 - [x] **Finding 2 — Texture Mipmapping & Resampling Parity**:
   - NPOT textures resample via `GL_SetTextureDimensions` (`gl_round_down 3`, `gl_picmip 0`, `gl_max_size 512`) + `Image_Resample32Lerp` and receive full `GL_BuildMipMap` 2x2 box-filter chains AFTER `texgammatable`.
-  - `gl_ansio` defaults to `1` (OFF) and `gl_msaa` defaults to `1`.
+  - `gl_ansio` defaults to `1` (OFF) and `gl_msaa` defaults to `4`, as in retail (`-nomsaa` turns it off).
 - [x] **Finding 3 — Left Rock & Tool/Random-Tiled Brush Textures**:
   - `"black"` removed from `is_tool_texture`.
   - `-0..-9` static random tiling (`R_TextureAnimation` / `MOD_FRAMES = 20`) implemented in both batch and world-PVS face builders.

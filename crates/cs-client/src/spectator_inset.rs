@@ -289,35 +289,6 @@ pub fn in_eye_pose(
     (eye, ang)
 }
 
-/// Chase camera (main modes 1/2 and the chase inset): 100 units behind the observed player's eye,
-/// 16 up, pulled in front of walls by `trace(from, to) -> Some(hit_end)`. `locked` takes the
-/// target's view angles (mode 1), otherwise the spectator's own `view_angles` steer.
-pub fn chase_pose(
-    origin: Vec3,
-    target_angles: Vec3,
-    locked: bool,
-    view_angles: Vec3,
-    trace: impl FnOnce(Vec3, Vec3) -> Option<Vec3>,
-) -> (Vec3, Vec3) {
-    let target_eye = origin + Vec3::new(0.0, 0.0, 17.0);
-    let angles = if locked && target_angles.is_finite() {
-        Vec3::new(
-            (-target_angles.x * 3.0).clamp(-89.0, 89.0),
-            target_angles.y.rem_euclid(360.0),
-            0.0,
-        )
-    } else {
-        view_angles
-    };
-    let (fwd, _, _) = crate::render::scene::angle_vectors(angles);
-    let desired = target_eye - fwd * 100.0 + Vec3::new(0.0, 0.0, 16.0);
-    let eye = match trace(target_eye, desired) {
-        Some(end) => end - (desired - target_eye).normalize_or_zero() * 4.0,
-        None => desired,
-    };
-    (eye, angles)
-}
-
 /// Eye position and view angles of the inset's 3D camera.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InsetPose {
@@ -325,13 +296,14 @@ pub struct InsetPose {
     pub angles: Vec3,
 }
 
-/// Pose for a scene inset (`None` for the map insets, which draw the overview instead).
+/// Pose for a scene inset (`None` for the map insets, which draw the overview instead). `chase`
+/// is the chase camera's eye and angles ([`crate::chase_camera`]).
 pub fn inset_pose(
     plan: InsetPlan,
     target: TargetPose,
     view_angles: Vec3,
     punch: Vec3,
-    trace: impl FnOnce(Vec3, Vec3) -> Option<Vec3>,
+    chase: impl FnOnce() -> (Vec3, Vec3),
 ) -> Option<InsetPose> {
     match plan.camera {
         InsetCamera::InEye => {
@@ -345,7 +317,7 @@ pub fn inset_pose(
             Some(InsetPose { eye, angles })
         }
         InsetCamera::Chase => {
-            let (eye, angles) = chase_pose(target.origin, target.angles, false, view_angles, trace);
+            let (eye, angles) = chase();
             Some(InsetPose { eye, angles })
         }
         InsetCamera::MapFree | InsetCamera::MapChase { .. } => None,
@@ -371,6 +343,7 @@ pub fn inset_pixel_rect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chase_camera::{ChaseCamera, ChaseTarget, ChaseTrace, DEFAULT_CHASE_DISTANCE};
 
     fn st(main: i32, pip: i32) -> SpecState {
         SpecState {
@@ -540,36 +513,46 @@ mod tests {
             target,
             view,
             Vec3::ZERO,
-            |_, _| None,
+            || unreachable!("the in-eye inset has no chase camera"),
         )
         .unwrap();
         assert_eq!(in_eye.eye, Vec3::new(100.0, 200.0, 17.0));
         // Pitch is scaled by -3 like the main in-eye mode, yaw taken from the target.
         assert_eq!(in_eye.angles, Vec3::new(-30.0, 90.0, 0.0));
 
-        let chase = inset_pose(
-            plan_inset(5, 1, 3, 1).unwrap(),
-            target,
-            view,
-            Vec3::ZERO,
-            |_, _| None,
-        )
-        .unwrap();
-        // 100 behind (-X, since the spectator looks along +X) and 16 above the eye.
-        assert!((chase.eye - Vec3::new(0.0, 200.0, 33.0)).length() < 1e-3);
+        let followed = ChaseTarget {
+            origin: target.origin,
+            angles: target.angles,
+            player: true,
+            solid: true,
+        };
+        let chase_with = |trace: fn(Vec3, Vec3) -> ChaseTrace| {
+            inset_pose(
+                plan_inset(5, 1, 3, 1).unwrap(),
+                target,
+                view,
+                Vec3::ZERO,
+                || {
+                    let mut camera = ChaseCamera::default();
+                    camera.plain(&followed, Some(view), DEFAULT_CHASE_DISTANCE, trace)
+                },
+            )
+            .unwrap()
+        };
+        let chase = chase_with(|_, end| ChaseTrace {
+            end,
+            normal: Vec3::ZERO,
+        });
+        // 112 behind (-X, since the spectator looks along +X) at eye height.
+        assert!((chase.eye - Vec3::new(-12.0, 200.0, 17.0)).length() < 1e-3);
         assert_eq!(chase.angles, view);
 
-        // A wall hit pulls the camera in by 4 units.
-        let walled = inset_pose(
-            plan_inset(5, 1, 3, 1).unwrap(),
-            target,
-            view,
-            Vec3::ZERO,
-            |from, _| Some(from - Vec3::new(40.0, 0.0, 0.0)),
-        )
-        .unwrap();
-        assert!((walled.eye.x - 64.0).abs() < 0.2, "{}", walled.eye.x);
-        assert!(walled.eye.x > chase.eye.x);
+        // The camera keeps 4 units from a wall.
+        let walled = chase_with(|from, _| ChaseTrace {
+            end: from - Vec3::X * 40.0,
+            normal: Vec3::X,
+        });
+        assert!((walled.eye.x - 64.0).abs() < 1e-3, "{}", walled.eye.x);
 
         // Map insets have no 3D camera.
         assert!(
@@ -578,7 +561,7 @@ mod tests {
                 target,
                 view,
                 Vec3::ZERO,
-                |_, _| None
+                || unreachable!()
             )
             .is_none()
         );

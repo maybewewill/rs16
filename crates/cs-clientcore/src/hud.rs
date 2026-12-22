@@ -471,6 +471,9 @@ pub struct HudState {
     pub player_money: BTreeMap<u8, i32>,
     /// `ForceCam` (`mp_forcecamera`, `mp_forcechasecam`, `mp_fadetoblack`).
     pub force_cam: Option<(u8, u8, u8)>,
+    /// `ADStop`: the server has switched the auto director off. The shell takes it over into
+    /// `spec_autodirector_internal`.
+    pub director_stopped: bool,
     /// Count of `ReqState` messages received.
     pub req_state_count: u32,
     pub screen_fade: Option<ScreenFade>,
@@ -574,6 +577,7 @@ impl Default for HudState {
             player_health: BTreeMap::new(),
             player_money: BTreeMap::new(),
             force_cam: None,
+            director_stopped: false,
             req_state_count: 0,
             screen_fade: None,
             screen_shake: ScreenShake::default(),
@@ -1295,10 +1299,10 @@ impl HudState {
             | CsUserMsg::GameMode(_)
             | CsUserMsg::Spectator { .. }
             | CsUserMsg::Hltv { .. }
-            | CsUserMsg::ADStop
             | CsUserMsg::TaskTime { .. }
             | CsUserMsg::BotVoice { .. }
             | CsUserMsg::Location { .. } => {}
+            CsUserMsg::ADStop => self.director_stopped = true,
             CsUserMsg::Geiger(range) => self.geiger_range = *range,
             CsUserMsg::Train(gear) => self.train_speed = *gear,
             CsUserMsg::VoiceMask { .. } => {}

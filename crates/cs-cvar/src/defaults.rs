@@ -207,12 +207,6 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         "Show crosshair while spectating (0 or 1)",
     );
     reg.register(
-        "spec_autodirector",
-        "1",
-        arch,
-        "Spectator auto-director target selection (0 or 1)",
-    );
-    reg.register(
         "spec_drawstatus",
         "1",
         arch,
@@ -541,7 +535,7 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     );
     reg.register(
         "gl_msaa",
-        "1",
+        "4",
         arch,
         "Multisample anti-aliasing samples (1 or 4)",
     );
@@ -2266,6 +2260,12 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     reg.register("cl_viewbob", "1", arch, "Enable first-person view bobbing");
     reg.register("cl_vsmoothing", "0.05", arch, "View smoothing window");
     reg.register(
+        "cl_chasedist",
+        "112",
+        CVarFlags::NONE,
+        "Distance of the spectator chase camera",
+    );
+    reg.register(
         "cl_waterdist",
         "4",
         CVarFlags::NONE,
@@ -3045,7 +3045,8 @@ pub fn register_default_binds(reg: &mut CVarRegistry) {
 mod tests {
     use crate::CVarRegistry;
 
-    /// `hw.dll` build 10210: `0x1031a1d4`, `0x10323030`, `0x10323044`.
+    /// `hw.dll` build 10210: `0x1031a1d4`, `0x10323030`, `0x10323044`. `gl_msaa` is ours: retail's
+    /// switch `0x103230cc` is 1, which means a frame buffer with four samples.
     #[test]
     fn mouse_and_swap_defaults_match_build_10210() {
         let reg = CVarRegistry::new_with_defaults();
@@ -3055,6 +3056,7 @@ mod tests {
             ("gl_lowlatency", "0"),
             ("gl_lowlatency_minslop_ms", "2"),
             ("gl_lowlatency_maxslop_ms", "5"),
+            ("gl_msaa", "4"),
         ] {
             assert_eq!(reg.get_str(name), want, "{name}");
         }

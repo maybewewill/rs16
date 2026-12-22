@@ -40,6 +40,12 @@ pub fn select_studio_elights(
     now: f64,
     lineargammatable: &[u16; 1024],
 ) -> Vec<StudioElight> {
+    // Temp entities have the number 0 in the original, and so have the lights of the gun.
+    let entity = if entity >= crate::view::FIRST_TEMPENT {
+        0
+    } else {
+        entity
+    };
     let mut picked: Vec<(f32, StudioElight)> = Vec::with_capacity(MAX_STUDIO_ELIGHTS);
     // Retail never resets this threshold between lights (`v0` outside the loop).
     let mut threshold = 1_000_000.0f32;
@@ -154,6 +160,45 @@ mod tests {
 
     fn tables() -> GammaTables {
         GammaTables::build(GoldSrcGammaConfig::default().validated())
+    }
+
+    /// A shell takes the gun's light to its own origin, which lies a hair in front of its base
+    /// (0.0006 units, from the bone of `pshell.mdl`): the base glows and nothing else does.
+    #[test]
+    fn the_light_of_the_gun_makes_the_base_of_a_shell_glow() {
+        let t = tables();
+        let shell = Vec3::new(-300.0, 900.0, 60.0);
+        let l = light(0, Vec3::new(-290.0, 890.0, 60.0), 6.4, [255, 192, 64], 9.0);
+        let tempent = crate::view::FIRST_TEMPENT + 3;
+        let sel = select_studio_elights(
+            tempent,
+            shell,
+            &[Vec3::ZERO; 4],
+            &[l],
+            1.0,
+            &t.lineargammatable,
+        );
+        assert_eq!(sel.len(), 1);
+        assert_eq!(sel[0].origin, shell);
+        // Near the map's origin, where a float holds the small distance.
+        let sel = [StudioElight {
+            origin: Vec3::ZERO,
+            ..sel[0]
+        }];
+        let dark = Vec3::splat(0.2);
+        let lit = |pos: Vec3, normal: Vec3| {
+            let (linear, screen) = (&t.lineargammatable, &t.screengammatable);
+            apply_studio_elights(dark, pos, normal, &sel, linear, screen)
+        };
+        let base = lit(Vec3::new(0.00058, 0.0, 0.21), -Vec3::X);
+        assert_eq!((base.x, base.y), (1.0, 1.0), "{base:?}");
+        assert!(base.z < 0.8, "yellow, not white: {base:?}");
+        assert_eq!(lit(Vec3::new(0.76, 0.0, 0.21), Vec3::X), dark, "the mouth");
+        assert_eq!(
+            lit(Vec3::new(0.00058, 0.0, 0.21), Vec3::Z),
+            dark,
+            "the side"
+        );
     }
 
     #[test]

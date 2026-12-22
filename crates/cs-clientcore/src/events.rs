@@ -1261,8 +1261,8 @@ fn fire(w: &Weapon, ev: &QueuedEvent, env: &FxEnv, rng: &mut FxRandom) -> Weapon
     let (view_anim, muzzle_flash) = if local {
         let seq = pick_anim(w, a, env, rng);
         let flash = match w.anim {
-            // Silenced M4A1 (`bparam1 != 0`) and silenced/shielded USP omit muzzle flash.
-            Anim::M4a1 => a.bparam1 == 0,
+            // `EV_MuzzleFlash` lights the gun. All fire events call it, the silenced M4A1's too;
+            // only the USP's does not, with the silencer or the shield.
             Anim::Usp => a.bparam2 == 0 && !env.holding_shield,
             _ => true,
         };
@@ -1740,6 +1740,7 @@ mod tests {
             else {
                 panic!();
             };
+            assert!(sil.muzzle_flash, "the silencer does not keep the gun dark");
             assert!((1..=3).contains(&sil.view_anim.unwrap().sequence));
             assert_eq!(
                 sil.sound.unwrap().name.as_deref(),

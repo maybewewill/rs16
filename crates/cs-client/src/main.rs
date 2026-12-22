@@ -78,6 +78,7 @@ pub(crate) fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> Launch
             "-noforcemaccel" => cfg.no_force_maccel = true,
             "-noforcemspd" => cfg.no_force_mspd = true,
             "-noforcemparms" => cfg.no_force_mparms = true,
+            "-nomsaa" => cfg.no_msaa = true,
             "-dev" | "--dev" => cfg.developer = true,
             "-freq" | "--freq" => {
                 if let Some(val) = args.get(i + 1)
@@ -244,6 +245,7 @@ mod tests {
                 "-noforcemaccel",
                 "-noforcemspd",
                 "-noforcemparms",
+                "-nomsaa",
                 "-width",
                 "1920",
                 "-height",
@@ -255,11 +257,13 @@ mod tests {
         assert_eq!(cfg.fullscreen, Some(true));
         assert!(cfg.no_sound && cfg.developer && cfg.no_mouse_grab);
         assert!(cfg.no_force_maccel && cfg.no_force_mspd && cfg.no_force_mparms);
+        assert!(cfg.no_msaa);
         assert_eq!(cfg.freq, Some(144));
         assert_eq!((cfg.width, cfg.height), (1920, 1080));
         // `-windowed` after `-fullscreen` wins (last flag), like the engine's last-match scan.
         let cfg = parse_args_from(["-fullscreen", "-windowed"].map(String::from));
         assert_eq!(cfg.fullscreen, Some(false));
+        assert!(!cfg.no_msaa);
         // An existing directory given to -game becomes the game dir.
         let dir = std::env::temp_dir();
         let cfg = parse_args_from(["-game".to_string(), dir.display().to_string()]);

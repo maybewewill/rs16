@@ -13,7 +13,9 @@ use glam::Mat4;
 use tracing::warn;
 use wgpu::util::DeviceExt;
 
-use crate::render::lighting::{TextureFilterMode, create_sampler, upload_rgba_texture_mipmapped};
+use crate::render::lighting::{
+    TextureFilterMode, create_sampler, dither_byte, upload_rgba_texture_mipmapped,
+};
 use crate::render::scene::{
     EntRenderMode, ModelRegistry, SpriteAxes, SpriteDraw, ViewBasis, glow_blend, sprite_axes,
     sprite_quad,
@@ -100,15 +102,20 @@ pub(crate) fn explicit_quad_vertices(corners: [glam::Vec3; 4]) -> [(glam::Vec3, 
 }
 
 /// The texels retail uploads for a frame (`GL_Upload8`, `hw.dll` `0x1023cfa0`): the palette goes
-/// through the texture gamma table, and an additive frame is opaque. The brightness that
-/// `cs_assets` keeps in the alpha of additive frames is for the 2D interface; blended here it
-/// would dim every texel by itself.
-fn sprite_texels(format: SpriteTexFormat, rgba: &[u8], gamma: &GammaTables) -> Vec<u8> {
+/// through the texture gamma table, an opaque frame also through the `gl_dither` step, and an
+/// additive frame is opaque. The brightness that `cs_assets` keeps in the alpha of additive frames
+/// is for the 2D interface; blended here it would dim every texel by itself.
+pub(crate) fn sprite_texels(format: SpriteTexFormat, rgba: &[u8], gamma: &GammaTables) -> Vec<u8> {
     let mut out = rgba.to_vec();
     gamma.apply_texgamma_rgba(&mut out);
-    if format == SpriteTexFormat::Additive {
+    if matches!(format, SpriteTexFormat::Normal | SpriteTexFormat::Additive) {
         for px in out.as_chunks_mut::<4>().0 {
-            px[3] = 255;
+            *px = [
+                dither_byte(px[0]),
+                dither_byte(px[1]),
+                dither_byte(px[2]),
+                255,
+            ];
         }
     }
     out
@@ -1016,7 +1023,8 @@ mod gap_143_tests {
         assert_eq!(sprite_fog_uniform(Some(([0.6, 0.6, 0.6], 0.004))), [0.0; 4]);
     }
 
-    /// `trunc(pow(i / 255, texgamma / gamma) * 255)`, evaluated outside this code base.
+    /// `trunc(pow(i / 255, texgamma / gamma) * 255)`, then for the opaque kinds `b | b >> 6`,
+    /// evaluated outside this code base.
     #[test]
     fn sprite_texels_go_through_the_texture_gamma_table_and_additive_ones_are_opaque() {
         let rgba = [0, 16, 40, 40, 64, 128, 200, 200, 255, 0, 0, 255];
@@ -1028,11 +1036,11 @@ mod gap_143_tests {
         };
         assert_eq!(
             sprite_texels(SpriteTexFormat::Additive, &rgba, &at(2.5)),
-            [0, 27, 57, 255, 84, 146, 209, 255, 255, 0, 0, 255]
+            [0, 27, 57, 255, 85, 146, 211, 255, 255, 0, 0, 255]
         );
         assert_eq!(
             sprite_texels(SpriteTexFormat::Additive, &rgba, &at(2.2)),
-            [0, 20, 47, 255, 72, 136, 204, 255, 255, 0, 0, 255]
+            [0, 20, 47, 255, 73, 138, 207, 255, 255, 0, 0, 255]
         );
         // The palette index stays the alpha of an index-alpha frame.
         assert_eq!(

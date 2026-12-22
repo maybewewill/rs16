@@ -460,6 +460,8 @@ pub struct Renderer {
     supported_present_modes: Vec<wgpu::PresentMode>,
     depth_view: wgpu::TextureView,
     msaa_samples: u32,
+    /// The most samples the adapter can draw with (1 or 4).
+    max_samples: u32,
     msaa_color_view: Option<wgpu::TextureView>,
     pub bsp: BspRenderer,
     pub skybox: SkyboxRenderer,
@@ -516,6 +518,30 @@ pub fn required_limits_for_adapter(adapter: &wgpu::Adapter) -> wgpu::Limits {
     } else {
         wgpu::Limits::default().using_resolution(adapter.limits())
     }
+}
+
+/// The sample count a frame is drawn with: 4 when `gl_msaa` asks for it and the adapter can draw
+/// and resolve four samples in the picture's format (`color`) and in the depth buffer's (`depth`),
+/// otherwise 1, as retail does without `GL_EXT_framebuffer_multisample`.
+pub fn effective_sample_count(
+    wanted: u32,
+    color: wgpu::TextureFormatFeatureFlags,
+    depth: wgpu::TextureFormatFeatureFlags,
+) -> u32 {
+    use wgpu::TextureFormatFeatureFlags as F;
+    let can = color.contains(F::MULTISAMPLE_X4 | F::MULTISAMPLE_RESOLVE)
+        && depth.contains(F::MULTISAMPLE_X4);
+    if wanted >= 4 && can { 4 } else { 1 }
+}
+
+/// The most samples `adapter` can draw a frame in `format` with.
+fn max_sample_count(adapter: &wgpu::Adapter, format: wgpu::TextureFormat) -> u32 {
+    let flags = |f| adapter.get_texture_format_features(f).flags;
+    let samples = effective_sample_count(4, flags(format), flags(DEPTH_FORMAT));
+    if samples == 1 {
+        info!("This adapter has no 4x anti-aliasing: gl_msaa is ignored");
+    }
+    samples
 }
 
 /// Selects the swapchain [`wgpu::PresentMode`] for `gl_vsync`:
@@ -731,6 +757,7 @@ impl Renderer {
             adapter_info.name,
             backend_name,
             adapter_info.backend,
+            max_sample_count(&adapter, format),
         )?;
         renderer.surface_format = surface_format;
         renderer.present_via_copy = present_via_copy;
@@ -824,6 +851,7 @@ impl Renderer {
                 adapter_info.name,
                 backend_name,
                 adapter_info.backend,
+                max_sample_count(&adapter, format),
             );
         }
         Err(last_err)
@@ -841,6 +869,7 @@ impl Renderer {
         adapter_name: String,
         backend_name: String,
         backend: wgpu::Backend,
+        max_samples: u32,
     ) -> Result<Box<Self>, String> {
         let format = config.format;
         let config_format = config.format;
@@ -880,6 +909,7 @@ impl Renderer {
             supported_present_modes,
             depth_view,
             msaa_samples,
+            max_samples,
             msaa_color_view: None,
             bsp,
             skybox,
@@ -1015,8 +1045,17 @@ impl Renderer {
         self.last_frame_stats
     }
 
+    /// The sample count of the last frame, and the most the adapter can draw with.
+    pub fn samples(&self) -> u32 {
+        self.msaa_samples
+    }
+
+    pub fn max_samples(&self) -> u32 {
+        self.max_samples
+    }
+
     fn ensure_msaa_targets(&mut self, samples: u32) {
-        let target_samples = if samples >= 4 { 4 } else { 1 };
+        let target_samples = samples;
         if self.msaa_samples == target_samples
             && (target_samples == 1 || self.msaa_color_view.is_some())
         {
@@ -1750,8 +1789,10 @@ impl Renderer {
         // The inset must not flip the sample count the main pass (maybe `r_rtx`, single sampled) uses.
         let effective_msaa = if use_rtx || (inset_pass && want_rtx) {
             1
+        } else if settings.msaa_samples >= 4 {
+            self.max_samples
         } else {
-            settings.msaa_samples
+            1
         };
         self.ensure_msaa_targets(effective_msaa);
         if inset_pass {
@@ -2150,6 +2191,7 @@ impl Renderer {
                 cam_right,
                 cam_up,
                 gamma: settings.gamma,
+                texgamma: settings.texgamma,
                 brightness: settings.brightness,
                 software_mode: settings.software_mode,
                 fog: settings.fog,
@@ -2753,6 +2795,9 @@ fn compute_viewport(win_w: f32, win_h: f32, aspect_mode: &str) -> (f32, f32, f32
     }
 }
 
+/// The format of every depth buffer a frame is drawn with.
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
 fn create_depth_view(
     device: &wgpu::Device,
     width: u32,
@@ -2769,7 +2814,7 @@ fn create_depth_view(
         mip_level_count: 1,
         sample_count: samples.max(1),
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Depth32Float,
+        format: DEPTH_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
@@ -3209,6 +3254,23 @@ mod tests {
 
         // One queued frame whatever `gl_lowlatency` says.
         assert_eq!(SWAPCHAIN_FRAME_LATENCY, 1);
+    }
+
+    #[test]
+    fn an_adapter_without_four_samples_draws_with_one() {
+        use wgpu::TextureFormatFeatureFlags as F;
+        let x4 = F::MULTISAMPLE_X4;
+        let color = x4 | F::MULTISAMPLE_RESOLVE;
+        assert_eq!(effective_sample_count(4, color, x4), 4);
+        assert_eq!(effective_sample_count(1, color, x4), 1);
+        for (color, depth) in [
+            (x4, x4),
+            (F::MULTISAMPLE_RESOLVE, x4),
+            (color, F::empty()),
+            (F::empty(), F::empty()),
+        ] {
+            assert_eq!(effective_sample_count(4, color, depth), 1);
+        }
     }
 
     /// Headless device for pipeline/shader validation; `None` when the machine has no adapter.

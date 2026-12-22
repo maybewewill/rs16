@@ -590,6 +590,7 @@ const KNOWN_COMMANDS: &[(&str, &str)] = &[
         "Step the spectator picture-in-picture inset",
     ),
     ("spec_menu", "Show or hide spectator menu bar"),
+    ("spec_autodirector", "Toggle the spectator auto director"),
     (
         "thirdperson",
         "Switch to the third-person camera (single-player only)",
@@ -2125,6 +2126,15 @@ impl CVarRegistry {
                 actions.push(EngineAction::SpecMode(args.to_vec()));
             }
             "spec_toggleinset" => actions.push(EngineAction::SpecToggleInset),
+            // `client.dll` `0x10058580`.
+            "spec_autodirector" => {
+                let next = if self.get_f32("spec_autodirector_internal") == 0.0 {
+                    "1"
+                } else {
+                    "0"
+                };
+                self.set("spec_autodirector_internal", next);
+            }
             "spec_menu" => {
                 let vis = args
                     .first()
@@ -2858,6 +2868,16 @@ mod tests {
                 .iter()
                 .any(|e| e.fill == "spec_toggleinset" && !e.is_cvar)
         );
+    }
+
+    #[test]
+    fn spec_autodirector_toggles_the_internal_cvar() {
+        let mut reg = CVarRegistry::new_with_defaults();
+        assert_eq!(reg.get_str("spec_autodirector_internal"), "1");
+        for want in ["0", "1"] {
+            assert!(reg.execute_console_line("spec_autodirector").is_empty());
+            assert_eq!(reg.get_str("spec_autodirector_internal"), want);
+        }
     }
 
     #[test]
