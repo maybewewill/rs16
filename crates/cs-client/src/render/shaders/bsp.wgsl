@@ -1,7 +1,8 @@
 struct Uniforms {
     view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,        // xyz = camera world pos
-    fog_color_density: vec4<f32>, // rgb = 0..1 fog color, w = fog density (0 = off)
+    fog_color_density: vec4<f32>, // rgb = 0..1 fog color, w = fog density (see fog_part, 0 = off)
+    fog_translucent: vec4<f32>,   // the same for the translucent brush entities
     gamma_params: vec4<f32>,      // x = gamma, y = texgamma, z = brightness, w = software_mode
     misc_params: vec4<f32>,       // x = time_sec, y = debug_mode, z = wave_height, w = gl_alphamin
 };
@@ -33,7 +34,7 @@ var s_diffuse: sampler;
 // params.x modes: 0 world, 1 TransColor, 2 TransAdd (blend ONE,ONE), 3 TransAlpha, 4 alpha blend,
 // 5 Glow (alpha blend, never fogged).
 // params.y: conveyor travel in texels (speed * time) for `scroll*` textures.
-// params.w bit flags: 1 = unlit (no baked lightmap), 2 = no fog.
+// params.w bit flags: 1 = unlit (no baked lightmap), 2 = no fog, 4 = translucent list.
 // color.rgb = rendercolor, color.a = entity blend.
 struct EntityUniforms {
     model: mat4x4<f32>,
@@ -163,6 +164,14 @@ fn fs_depth_only(in: VsOut) -> @location(0) vec4<f32> {
     return vec4<f32>(0.0);
 }
 
+// How much of the colour is left in the fog: GL_EXP2 with a positive density, linear from 0 to
+// -1 / density with a negative one. It counts the depth of the view like the shaders of the
+// original (vs_world.vert), not the distance.
+fn fog_part(world_pos: vec3<f32>, density: f32) -> f32 {
+    let z = abs((u.view_proj * vec4<f32>(world_pos, 1.0)).w) * density;
+    return clamp(select(1.0 + z, exp(-z * z), density > 0.0), 0.0, 1.0);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var uv = in.uv;
@@ -214,11 +223,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         final_rgb = clamp(floor(final_rgb * steps + vec3<f32>(d)) / steps, vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
-    if u.fog_color_density.w > 0.0 && (ent_flags & 2u) == 0u {
-        let cam_dist = length(in.world_pos - u.camera_pos.xyz);
-        let fd = cam_dist * u.fog_color_density.w;
-        let f = exp(-(fd * fd));
-        final_rgb = mix(u.fog_color_density.rgb, final_rgb, clamp(f, 0.0, 1.0));
+    let fog = select(u.fog_color_density, u.fog_translucent, (ent_flags & 4u) != 0u);
+    if fog.w != 0.0 && (ent_flags & 2u) == 0u {
+        final_rgb = mix(fog.rgb, final_rgb, fog_part(in.world_pos, fog.w));
     }
 
     if ent_mode == 1 {

@@ -9,8 +9,10 @@
 //!             [--lang NAME] [--hud] [--scene spawn|usp|awp|zoom1|zoom2|duck|knife|he]
 //!             [--dialog menu|scores|scores3|buy|pistols|shotguns|equip|team|class|motd|spec]
 //!             [--decal NAME,PIXEL_X,PIXEL_Y[/NAME,...]]
+//!             [--entities]
 //!             [--feed ct:NAME/t:NAME/WEAPON[/hs],...]
 //! ```
+//! `--entities` also draws the map's sprites, and its brush entities with their render modes.
 //! X Y Z is the eye. `--search` tries every spawn point of the map instead and keeps the best
 //! match. The game folder comes from `CS16_GAMEDIR`.
 
@@ -21,6 +23,9 @@ use cs_assets::scheme::SkyboxTextures;
 use cs_client::camera::Camera;
 use cs_client::render::decal_renderer::DecalSpawn;
 use cs_client::render::mdl_renderer::StudioInstance;
+use cs_client::render::scene::{
+    EntRenderMode, ModelHandle, ModelRegistry, RenderEntity, SceneFrame, ViewBasis,
+};
 use cs_client::render::{RenderSettings, Renderer, SceneDynamicData};
 use cs_pm::collision::{Hull, WorldCollision};
 use cs_vfs::{Vfs, VfsConfig};
@@ -312,9 +317,8 @@ fn spawn_hud(
         weapon_switch_timer: 0.0,
         alive: !spectating,
         scoped: fov < 45,
-        eye,
+        origin: eye - Vec3::Z * 17.0,
         yaw_deg,
-        underwater_tint: None,
     };
     // The zoom captures were taken right after the zoom, the others long after the last shot.
     let anim = HudAnimState {
@@ -523,6 +527,64 @@ fn show_dialog(
     show_scoreboard_vgui(ctx, runtime, &board);
 }
 
+/// The sprites and brushes of the entity list as they are at the start of the map.
+fn map_entities(map: &BspMap) -> (ModelRegistry, Vec<RenderEntity>) {
+    let mut names = vec![String::new(), format!("maps/{}.bsp", map.name)];
+    let mut entities = Vec::new();
+    for e in &map.entities {
+        let num = |key: &str| e.get(key).and_then(|v| v.trim().parse::<f32>().ok());
+        let vec = |key: &str| {
+            let v: Vec<f32> = e
+                .get(key)
+                .unwrap_or("")
+                .split_whitespace()
+                .filter_map(|v| v.parse().ok())
+                .collect();
+            <[f32; 3]>::try_from(v).map_or(Vec3::ZERO, Vec3::from)
+        };
+        let class = e.classname();
+        let Some(model) = e.get("model") else {
+            continue;
+        };
+        let sprite = class == "env_sprite" || class == "env_glow";
+        let hidden = class.starts_with("trigger_")
+            || [
+                "buyzone",
+                "bomb_target",
+                "ladder",
+                "rescue",
+                "escape",
+                "vip",
+                "grencatch",
+            ]
+            .iter()
+            .any(|part| class.contains(part));
+        let off = class == "env_sprite"
+            && e.get("targetname").is_some()
+            && num("spawnflags").unwrap_or(0.0) as i32 & 1 == 0;
+        if off || hidden || !(sprite || model.starts_with('*')) {
+            continue;
+        }
+        let index = entities.len() as u16 + 1;
+        let mut out = RenderEntity::new(index, ModelHandle(names.len() as u16), vec("origin"));
+        names.push(model.to_lowercase());
+        if sprite {
+            out.angles = vec("angles");
+        }
+        out.rendermode = EntRenderMode::from_raw(num("rendermode").unwrap_or(0.0) as u8);
+        out.renderamt = num("renderamt").unwrap_or(0.0) as u8;
+        out.rendercolor = vec("rendercolor").to_array().map(|v| v as u8);
+        out.renderfx = num("renderfx").unwrap_or(0.0) as u8;
+        out.scale = num("scale").unwrap_or(0.0);
+        out.solid = if sprite { 0 } else { 4 };
+        entities.push(out);
+    }
+    let mut models = ModelRegistry::from_precache(&names);
+    let bounds: Vec<_> = map.models.iter().map(|m| (m.mins, m.maxs)).collect();
+    models.set_brush_bounds(&bounds);
+    (models, entities)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let num = |i: usize| -> f32 { args[i].parse().expect("number") };
@@ -553,10 +615,16 @@ fn main() {
         anisotropy: 16,
         msaa_samples: opt("--msaa", 4.0) as u32,
         time_sec: opt("--time", 1.0),
+        underwater: args.iter().any(|a| a == "--underwater"),
         fov_deg: opt("--fov", f32::from(scene_def.weapon.5)),
         ..RenderSettings::default()
     };
     let collision = WorldCollision::from_bsp(&map);
+    let entities = args.iter().any(|a| a == "--entities").then(|| {
+        let (models, entities) = map_entities(&map);
+        renderer.set_model_registry(models);
+        entities
+    });
     let mut decals_placed = false;
     let mut shoot = |eye: Vec3, pitch: f32, yaw: f32| -> image::RgbImage {
         let cam = Camera {
@@ -610,14 +678,24 @@ fn main() {
                 }
             })
             .collect();
+        if let Some(entities) = &entities {
+            renderer.set_entity_scene(Some(SceneFrame {
+                time: settings.time_sec,
+                view: ViewBasis::from_angles(eye, Vec3::new(pitch, yaw, 0.0)),
+                entities: entities.clone(),
+                shadows: Vec::new(),
+                quads: Vec::new(),
+            }));
+        }
         let mut scene = SceneDynamicData {
             vfs: Some(&vfs),
             decals: &decals,
             viewmodel,
             ..SceneDynamicData::default()
         };
-        if hud {
-            // The first frame publishes the gamma settings the HUD sheets are made with.
+        if hud || settings.underwater {
+            // The first frame publishes the gamma settings the HUD sheets are made with, and it finds
+            // the fog of the water.
             renderer
                 .render_frame(&cam, &settings, &scene, Default::default(), &[], 1.0, None)
                 .expect("frame");

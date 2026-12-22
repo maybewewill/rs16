@@ -3257,10 +3257,10 @@ impl WebClientState {
         {
             self.camera.position = fv.eye;
         }
-        let anim_eye = built_view
+        let origin = built_view
             .as_ref()
-            .map_or(self.camera.position, |fv| fv.eye);
-        let anim_yaw = self.camera.yaw_deg;
+            .map_or(self.camera.position, |fv| fv.player_origin);
+        let angles = Vec3::new(self.camera.pitch_deg, self.camera.yaw_deg, 0.0);
         match &self.session {
             SessionMode::Idle => {}
             SessionMode::Local { game, .. } => {
@@ -3268,18 +3268,13 @@ impl WebClientState {
                     dt as f32,
                     &game.connection().fx().hud,
                     sess_now,
-                    anim_eye,
-                    anim_yaw,
+                    origin,
+                    angles,
                 );
             }
             SessionMode::Remote { conn, .. } => {
-                self.hud_anim.step_with_pose(
-                    dt as f32,
-                    &conn.fx().hud,
-                    sess_now,
-                    anim_eye,
-                    anim_yaw,
-                );
+                self.hud_anim
+                    .step_with_pose(dt as f32, &conn.fx().hud, sess_now, origin, angles);
             }
         }
 
@@ -4729,9 +4724,8 @@ impl WebClientState {
                     weapon_switch_timer: 0.0,
                     alive,
                     scoped,
-                    eye: fv.eye,
+                    origin: fv.player_origin,
                     yaw_deg: self.camera.yaw_deg,
-                    underwater_tint: fv.underwater_tint,
                 };
                 let mut extras = HudExtrasContext {
                     titles: Some(&self.titles),

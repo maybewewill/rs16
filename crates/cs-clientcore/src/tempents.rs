@@ -125,13 +125,16 @@ pub enum ModelRef {
     Client(&'static str),
 }
 
+/// The glow of an entity with `EF_LIGHT`.
+pub const ROCKET_FLARE_SPRITE: &str = "sprites/animglow01.spr";
+
 /// The sprites the engine loads for its own effects (`cl_default_sprites`).
 pub const CLIENT_SPRITES: [&str; 7] = [
     "sprites/muzzleflash1.spr",
     "sprites/muzzleflash2.spr",
     "sprites/muzzleflash3.spr",
     "sprites/dot.spr",
-    "sprites/animglow01.spr",
+    ROCKET_FLARE_SPRITE,
     "sprites/richo1.spr",
     "sprites/shellchrome.spr",
 ];
@@ -1473,6 +1476,24 @@ impl TempEnts {
         t.die = now;
         t.frame = 0.0;
         t.angles.z = 45.0 * rng.long(0, 7) as f32;
+    }
+
+    /// `R_RocketFlare` (`hw.dll` `0x101b3ae0`): a glow for this picture, of a random frame of a
+    /// sprite with `frames` of them. It comes after the update of the pool, so it is drawn at once.
+    pub fn rocket_flare(&mut self, position: Vec3, frames: u32, rng: &mut FxRandom, now: f64) {
+        if self.active.len() >= self.capacity {
+            self.overflows = self.overflows.saturating_add(1);
+            return;
+        }
+        let model = ModelRef::Client(ROCKET_FLARE_SPRITE);
+        let mut t = TempEnt::prepared(model, frames, now);
+        t.origin = position;
+        t.die = now + 0.01;
+        t.render_mode = RenderMode::Glow;
+        t.render_fx = renderfx::NO_DISSIPATION;
+        t.frame = rng.long(0, frames.saturating_sub(1) as i32) as f32;
+        t.drawn = true;
+        self.active.push(t);
     }
 
     /// `R_SparkEffect` (`TE_SPARKS`): eight streaks and a glow.
@@ -3323,6 +3344,27 @@ mod tests {
         let mut rng = FxRandom::new(7);
         ents.spawn_effect(effect, now, precache, world, &mut rng, &mut sounds);
         sounds
+    }
+
+    /// `hw.dll` `0x101b3ae0`: mode 3, fx 14, alpha 255, scale 1, 0.01 s, a random frame.
+    #[test]
+    fn a_rocket_flare_glows_for_one_picture() {
+        let mut pool = TempEnts::default();
+        let mut rng = FxRandom::new(3);
+        let mut frames = std::collections::BTreeSet::new();
+        for _ in 0..200 {
+            pool.clear();
+            pool.rocket_flare(Vec3::X, 3, &mut rng, 5.0);
+            let t = pool.render_list().next().expect("drawn at once");
+            assert_eq!((t.render_mode, t.render_fx), (RenderMode::Glow, 14));
+            assert_eq!((t.render_amt, t.scale, t.origin), (255.0, 1.0, Vec3::X));
+            assert!((t.die - 5.01).abs() < 1e-9);
+            frames.insert(t.frame as i32);
+        }
+        assert_eq!(frames.into_iter().collect::<Vec<_>>(), [0, 1, 2]);
+        let mut sounds = SoundQueue::default();
+        pool.update(clock(5.02), &NoWorld, &mut rng, &mut sounds);
+        assert_eq!(pool.active().len(), 0);
     }
 
     #[test]

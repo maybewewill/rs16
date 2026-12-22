@@ -72,3 +72,21 @@ fn gap_292_valid_palettes_still_decode_including_short_tables() {
     let dec = miptex("{decal", 1, 1);
     assert!(decode_decal_miptex(&dec).is_ok());
 }
+
+/// `Draw_MiptexTexture` (hw.dll `0x1023b6c0`) never looks at the name: a player's spray is called
+/// `LOGO` and is index-alpha like the `{` marks of `decals.wad`.
+#[test]
+fn a_spray_named_logo_takes_its_alpha_from_the_index() {
+    for name in ["LOGO", "{shot1"] {
+        let mut spray = miptex(name, 256, 256);
+        let last = spray.len() - 3;
+        spray[last..].copy_from_slice(&[255, 120, 24]);
+        let t = decode_decal_miptex(&spray).expect("decodes");
+        assert_eq!(&t.rgba[..4], &[255, 120, 24, 7], "{name}");
+        // A blue last colour makes it an ordinary picture with holes at index 255.
+        spray[last..].copy_from_slice(&[0, 0, 255]);
+        spray[40] = 255;
+        let t = decode_decal_miptex(&spray).expect("decodes");
+        assert_eq!(&t.rgba[..8], &[0, 0, 0, 0, 0x40, 0x40, 0x40, 255], "{name}");
+    }
+}

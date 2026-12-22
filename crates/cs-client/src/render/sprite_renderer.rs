@@ -4,6 +4,7 @@
 //! `TextureFilterMode`, and MSAA (`1 | 4`).
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use cs_assets::gamma::{GammaTables, GoldSrcGammaConfig};
@@ -55,7 +56,7 @@ pub struct SpritePassParams {
 /// How a sprite quad is blended (`R_DrawSpriteModel`'s render-mode switch).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpriteBlend {
-    Opaque,
+    /// Writes depth.
     Alpha,
     AlphaNoDepthWrite,
     Add,
@@ -64,8 +65,10 @@ pub enum SpriteBlend {
 
 pub fn sprite_blend_for(mode: EntRenderMode) -> SpriteBlend {
     match mode {
-        EntRenderMode::Normal => SpriteBlend::Opaque,
-        EntRenderMode::TransColor | EntRenderMode::TransTexture => SpriteBlend::Alpha,
+        // Mode 0 blends too, with `gl_spriteblend 1` (the default).
+        EntRenderMode::Normal | EntRenderMode::TransColor | EntRenderMode::TransTexture => {
+            SpriteBlend::Alpha
+        }
         EntRenderMode::TransAlpha => SpriteBlend::AlphaNoDepthWrite,
         EntRenderMode::TransAdd => SpriteBlend::Add,
         EntRenderMode::Glow => SpriteBlend::Glow,
@@ -213,7 +216,7 @@ pub struct SpriteRenderer {
     msaa_samples: u32,
     shader: wgpu::ShaderModule,
     pipeline_layout: wgpu::PipelineLayout,
-    pipelines: [wgpu::RenderPipeline; 5],
+    pipelines: [wgpu::RenderPipeline; 4],
     tex_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     filter_mode: TextureFilterMode,
@@ -228,16 +231,17 @@ pub struct SpriteRenderer {
     gamma: GammaTables,
     scratch_verts: Vec<SpriteVertex>,
     prepared_batches: Vec<PreparedSpriteBatch>,
+    /// The first vertex of each draw of the frame, and the end.
+    draw_starts: Vec<u32>,
     frame_upload_bytes: u64,
 }
 
 fn pipeline_slot(b: SpriteBlend) -> usize {
     match b {
-        SpriteBlend::Opaque => 0,
-        SpriteBlend::Alpha => 1,
-        SpriteBlend::AlphaNoDepthWrite => 2,
-        SpriteBlend::Add => 3,
-        SpriteBlend::Glow => 4,
+        SpriteBlend::Alpha => 0,
+        SpriteBlend::AlphaNoDepthWrite => 1,
+        SpriteBlend::Add => 2,
+        SpriteBlend::Glow => 3,
     }
 }
 
@@ -247,7 +251,7 @@ fn create_sprite_pipelines(
     layout: &wgpu::PipelineLayout,
     color_format: wgpu::TextureFormat,
     sample_count: u32,
-) -> [wgpu::RenderPipeline; 5] {
+) -> [wgpu::RenderPipeline; 4] {
     let alpha_blend = Some(wgpu::BlendState::ALPHA_BLENDING);
     let add_blend = Some(wgpu::BlendState {
         color: wgpu::BlendComponent {
@@ -311,10 +315,9 @@ fn create_sprite_pipelines(
     };
     use wgpu::CompareFunction::{Always, LessEqual};
     [
-        make("sprite_opaque", None, true, LessEqual),
-        // GoldSrc `kRenderTransTexture` / `kRenderTransColor` sprites (bloodspray, blood drops,
-        // smokepuff) blend without writing depth so overlapping puffs never cut opaque squares.
-        make("sprite_alpha", alpha_blend, false, LessEqual),
+        // `hw.dll` `0x10242cb0`: modes 0, 1 and 2 leave the depth mask on, 3, 4 and 5 clear it. The
+        // alpha test keeps the transparent corners of a frame out of the depth buffer.
+        make("sprite_alpha", alpha_blend, true, LessEqual),
         make("sprite_alpha_nodepth", alpha_blend, false, LessEqual),
         make("sprite_add", add_blend, false, LessEqual),
         make("sprite_glow", add_blend, false, Always),
@@ -423,6 +426,7 @@ impl SpriteRenderer {
             gamma: GammaTables::build(GoldSrcGammaConfig::default()),
             scratch_verts: Vec::new(),
             prepared_batches: Vec::new(),
+            draw_starts: Vec::new(),
             frame_upload_bytes: 0,
         }
     }
@@ -683,9 +687,11 @@ impl SpriteRenderer {
         );
         self.scratch_verts.clear();
         self.prepared_batches.clear();
+        self.draw_starts.clear();
         let mut sprite_count = 0usize;
 
         for (d, path) in items {
+            self.draw_starts.push(self.scratch_verts.len() as u32);
             let Some(path) = path else { continue };
             let Some(sprite_idx) = self.ensure_loaded(device, queue, vfs, path) else {
                 continue;
@@ -753,6 +759,7 @@ impl SpriteRenderer {
             );
             sprite_count += 1;
         }
+        self.draw_starts.push(self.scratch_verts.len() as u32);
 
         if self.scratch_verts.len() > self.vertex_cap {
             self.vertex_cap = self.scratch_verts.len().next_power_of_two();
@@ -795,23 +802,34 @@ impl SpriteRenderer {
     }
 
     pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, prepared: &PreparedSprites) {
-        let _ = self.draw_counted(pass, prepared);
+        let _ = self.draw_range_counted(pass, prepared, 0..self.draw_starts.len());
     }
 
-    pub(crate) fn draw_counted<'a>(
+    /// The sprites at these places of the prepared draws.
+    pub(crate) fn draw_range_counted<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
         prepared: &PreparedSprites,
+        draws: Range<usize>,
     ) -> usize {
-        if prepared.batch_count == 0 || self.prepared_batches.is_empty() {
+        let end = self.scratch_verts.len() as u32;
+        let vertex = |draw: usize| self.draw_starts.get(draw).copied().unwrap_or(end);
+        let vertices = vertex(draws.start)..vertex(draws.end);
+        if prepared.batch_count == 0 || vertices.is_empty() {
             return 0;
         }
+        let first = self
+            .prepared_batches
+            .partition_point(|b| b.first_vertex + b.vertex_count <= vertices.start);
         let mut draw_calls = 0usize;
         let mut last_blend: Option<SpriteBlend> = None;
         let mut last_tex: Option<(u32, u32)> = None;
         pass.set_bind_group(0, &self.uniform_bg, &[]);
         pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
-        for b in &self.prepared_batches {
+        for b in &self.prepared_batches[first..] {
+            if b.first_vertex >= vertices.end {
+                break;
+            }
             let Some(Some(spr)) = self.sprites.get(b.sprite_idx as usize) else {
                 continue;
             };
@@ -827,7 +845,9 @@ impl SpriteRenderer {
                 pass.set_bind_group(1, &frame.bind_group, &[]);
                 last_tex = Some(tex_key);
             }
-            pass.draw(b.first_vertex..b.first_vertex + b.vertex_count, 0..1);
+            let from = b.first_vertex.max(vertices.start);
+            let to = (b.first_vertex + b.vertex_count).min(vertices.end);
+            pass.draw(from..to, 0..1);
             draw_calls += 1;
         }
         draw_calls
@@ -842,7 +862,7 @@ mod tests {
 
     #[test]
     fn blend_per_render_mode() {
-        assert_eq!(sprite_blend_for(EntRenderMode::Normal), SpriteBlend::Opaque);
+        assert_eq!(sprite_blend_for(EntRenderMode::Normal), SpriteBlend::Alpha);
         assert_eq!(
             sprite_blend_for(EntRenderMode::TransAlpha),
             SpriteBlend::AlphaNoDepthWrite
@@ -946,7 +966,7 @@ mod tests {
                 renderfx: 0,
                 color: [0.5, 0.5, 0.5],
                 distance_sq: 10_000.0 - (i as f32),
-                rank: 0,
+                order: 0,
                 attachment_anchor: None,
                 quad: None,
             })
@@ -1023,7 +1043,7 @@ mod tests {
                 }),
                 ..Default::default()
             });
-            renderer.draw_counted(&mut pass, &prep)
+            renderer.draw_range_counted(&mut pass, &prep, 0..draws.len())
         };
         assert_eq!(calls, 1, "45 smoke puffs must render in 1 GPU draw call");
         queue.submit(Some(enc.finish()));
@@ -1163,7 +1183,7 @@ mod gap_143_tests {
             renderfx: 0,
             color: [1.0, 1.0, 1.0],
             distance_sq: 1.0,
-            rank: 0,
+            order: 0,
             attachment_anchor: None,
             quad: None,
         };
@@ -1209,6 +1229,208 @@ mod gap_143_tests {
         renderer.sync_gamma(&device, &queue, &vfs, cfg);
         assert_eq!(renderer.gamma.config.gamma, 1.9);
         assert_eq!(renderer.cached_sprite_count(), 1);
+    }
+
+    /// A sprite of one texel with this palette index; entry 4 is a light grey.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn one_texel_spr(tex_format: i32, index: u8) -> Vec<u8> {
+        let mut d = b"IDSP".to_vec();
+        for v in [2i32, 2, tex_format, 0, 1, 1, 1, 0, 0] {
+            d.extend_from_slice(&v.to_le_bytes());
+        }
+        d.extend_from_slice(&5u16.to_le_bytes());
+        for c in 0..5u8 {
+            d.extend_from_slice(&[c * 50; 3]);
+        }
+        for v in [0i32, 0, 0, 1, 1] {
+            d.extend_from_slice(&v.to_le_bytes());
+        }
+        d.push(index);
+        d
+    }
+
+    /// `hw.dll` `0x10242cb0`: a sprite of mode 0, 1 or 2 hides what is drawn behind it later, but
+    /// not where its alpha is 0; the other modes hide nothing. A range draws only its sprites.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn sprites_of_the_first_three_modes_write_depth() {
+        use crate::render::scene::ModelHandle;
+        use glam::Vec3;
+        let _gpu = crate::render::headless_gpu_test_lock();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }));
+        let Ok(adapter) = adapter else {
+            eprintln!("no wgpu adapter: the depth of the sprites is not checked");
+            return;
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("sprite_depth"),
+            required_features: wgpu::Features::empty(),
+            required_limits:
+                wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
+            ..Default::default()
+        }))
+        .expect("device");
+        let vfs = Vfs::from_memory([
+            ("sprites/full.spr".to_string(), one_texel_spr(0, 4)),
+            ("sprites/clear.spr".to_string(), one_texel_spr(2, 0)),
+        ]);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut renderer = SpriteRenderer::new(&device, format);
+        let view = ViewBasis::from_angles(Vec3::ZERO, Vec3::ZERO);
+        let params = SpritePassParams {
+            view_proj: Mat4::IDENTITY,
+            gamma: 2.5,
+            texgamma: 2.0,
+            brightness: 0.0,
+            software_mode: false,
+            fog: None,
+            time_sec: 0.0,
+        };
+        let size = wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        };
+        let target = |format, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("sprite_depth"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | usage,
+                view_formats: &[],
+            })
+        };
+        let color_tex = target(format, wgpu::TextureUsages::COPY_SRC);
+        let depth_tex = target(
+            wgpu::TextureFormat::Depth32Float,
+            wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        // A red sprite before a green one, the red one drawn first: which colours are seen?
+        let mut seen = |near: &str, mode: EntRenderMode, range: Range<usize>| -> (bool, bool) {
+            let draw = |z: f32, mode, color| SpriteDraw {
+                model: ModelHandle(1),
+                origin: Vec3::new(0.0, 0.0, z),
+                angles: Vec3::ZERO,
+                frame: 0.0,
+                scale: 1.0,
+                mode,
+                blend: 1.0,
+                renderfx: 0,
+                color,
+                distance_sq: 1.0,
+                order: 0,
+                attachment_anchor: None,
+                quad: Some([
+                    Vec3::new(-1.0, 1.0, z),
+                    Vec3::new(-1.0, -1.0, z),
+                    Vec3::new(1.0, -1.0, z),
+                    Vec3::new(1.0, 1.0, z),
+                ]),
+            };
+            let draws = [
+                draw(0.3, mode, [1.0, 0.0, 0.0]),
+                draw(0.6, EntRenderMode::TransAdd, [0.0, 1.0, 0.0]),
+            ];
+            let paths = [Some(near), Some("sprites/full.spr")];
+            let prep = renderer.prepare(&device, &queue, &vfs, &draws, &paths, &view, &params);
+            assert_eq!(prep.sprite_count(), 2);
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sprite_depth"),
+                size: 256,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("sprite_depth"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                let calls = renderer.draw_range_counted(&mut pass, &prep, range.clone());
+                assert_eq!(calls == 0, range.is_empty());
+            }
+            enc.copy_texture_to_buffer(
+                color_tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(1),
+                    },
+                },
+                size,
+            );
+            queue.submit(Some(enc.finish()));
+            readback
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+            let _ = device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
+            let mapped = readback.slice(..).get_mapped_range().expect("readback");
+            (mapped[0] > 0, mapped[1] > 0)
+        };
+        for mode in [
+            EntRenderMode::Normal,
+            EntRenderMode::TransColor,
+            EntRenderMode::TransTexture,
+        ] {
+            assert_eq!(
+                seen("sprites/full.spr", mode, 0..2),
+                (true, false),
+                "{mode:?}"
+            );
+            assert_eq!(
+                seen("sprites/clear.spr", mode, 0..2),
+                (false, true),
+                "{mode:?}"
+            );
+        }
+        for mode in [
+            EntRenderMode::Glow,
+            EntRenderMode::TransAlpha,
+            EntRenderMode::TransAdd,
+        ] {
+            assert_eq!(
+                seen("sprites/full.spr", mode, 0..2),
+                (true, true),
+                "{mode:?}"
+            );
+        }
+        let mode = EntRenderMode::TransTexture;
+        assert_eq!(seen("sprites/full.spr", mode, 0..1), (true, false));
+        assert_eq!(seen("sprites/full.spr", mode, 1..2), (false, true));
+        assert_eq!(seen("sprites/full.spr", mode, 1..1), (false, false));
     }
 
     #[test]

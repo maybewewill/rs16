@@ -33,17 +33,15 @@ use cs_client::render::scene::{
 };
 use cs_client::render::skybox::SkyboxRenderer;
 use cs_client::render::sprite_renderer::SpriteRenderer;
-use cs_client::ui::hud::HudView;
 use cs_client::view_effects::{
     BobParams, ViewModelLagState, calc_bob, calc_roll, calc_screen_shake, evaluate_screen_fade,
-    underwater_tint_and_fov,
 };
 use cs_clientcore::hud::{
     FFADE_MODULATE, FFADE_OUT, FFADE_STAYOUT, ScreenFade, ScreenShake, default_lightstyles,
     evaluate_lightstyles,
 };
 use cs_clientcore::tempents::{DynamicLight, ParticleEffect};
-use cs_pm::collision::{CONTENTS_LAVA, CONTENTS_SLIME, CONTENTS_WATER, WorldCollision};
+use cs_pm::collision::WorldCollision;
 use cs_proto48::tempent::{BeamParams, TempEffect, te};
 use cs_vfs::Vfs;
 use glam::Vec3;
@@ -745,11 +743,6 @@ fn screen_fade_and_screen_shake() {
         started_at: 0.0,
     };
     assert!(evaluate_screen_fade(Some(&fade), 0.5).is_some());
-    assert!(underwater_tint_and_fov(CONTENTS_WATER, 3, 0.2).0.is_some());
-    assert!(underwater_tint_and_fov(CONTENTS_SLIME, 3, 0.2).0.is_some());
-    assert!(underwater_tint_and_fov(CONTENTS_LAVA, 3, 0.2).0.is_some());
-
-    let _: fn(&HudView<'_>) -> Option<[f32; 4]> = |hv| hv.underwater_tint;
 }
 
 #[test]
@@ -818,6 +811,7 @@ fn skybox_6face_and_fog_uniforms_if_installed() {
         debug_mode: 0.0,
         wave_height: 0.0,
         fog: Some(([0.2, 0.25, 0.3], 0.001)),
+        map_fog: None,
         r_vis: true,
         lights: GpuLightsUniform::default(),
     };
@@ -910,6 +904,7 @@ fn screenshot_gpu_offscreen_readback_if_installed() {
         debug_mode: 0.0,
         wave_height: 2.0,
         fog: Some(([0.2, 0.25, 0.3], 0.001)),
+        map_fog: None,
         r_vis: true,
         lights: GpuLightsUniform::default(),
     };

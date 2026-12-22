@@ -156,6 +156,7 @@ fn fixture(sky: bool, wall_rgb: [u8; 3]) -> BspMap {
             model_index: 0,
             first_index: 0,
             index_count: 12,
+            water_fog: None,
         }],
     }
 }
@@ -177,6 +178,7 @@ fn params(cam: &Camera, lights: GpuLightsUniform) -> BspDrawParams {
         debug_mode: 0.0,
         wave_height: 0.0,
         fog: None,
+        map_fog: None,
         r_vis: false,
         lights,
     }

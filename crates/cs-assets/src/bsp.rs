@@ -230,6 +230,9 @@ pub struct RenderBatch {
     pub model_index: usize,
     pub first_index: u32,
     pub index_count: u32,
+    /// The fog below a water surface: the red, green and blue of colour 3 of the palette, and the
+    /// density in the red of colour 4 (hw.dll 0x102505f0).
+    pub water_fog: Option<[u8; 4]>,
 }
 
 #[derive(Debug, Clone)]
@@ -921,12 +924,14 @@ impl BspMap {
         let surf_edges = parse_i32_vec(lump_slice(LUMP_SURFEDGES))?;
         let models = parse_models(lump_slice(LUMP_MODELS))?;
 
-        let textures = parse_and_resolve_textures(lump_slice(LUMP_TEXTURES), &wad_list, vfs);
+        let mut water_fogs = HashMap::new();
+        let textures =
+            parse_and_resolve_textures(lump_slice(LUMP_TEXTURES), &wad_list, vfs, &mut water_fogs);
         let spawns = extract_spawns(&entities);
         let hostage_spawns = extract_hostage_spawns(&entities);
         let brush_entities = extract_brush_entities(&entities, &models);
 
-        let (lightmap_atlas, render_vertices, render_indices, batches) = build_render_geometry(
+        let (lightmap_atlas, render_vertices, render_indices, mut batches) = build_render_geometry(
             &entities,
             &planes,
             &vertices_raw,
@@ -938,6 +943,10 @@ impl BspMap {
             &models,
             &textures,
         );
+
+        for batch in &mut batches {
+            batch.water_fog = water_fogs.get(&batch.texture_index).copied();
+        }
 
         debug!(
             map = name,
@@ -1959,6 +1968,7 @@ fn parse_and_resolve_textures(
     tex_lump: &[u8],
     wad_names: &[String],
     vfs: &Vfs,
+    water_fogs: &mut HashMap<usize, [u8; 4]>,
 ) -> Vec<DecodedTexture> {
     if tex_lump.len() < 4 {
         return Vec::new();
@@ -2042,6 +2052,9 @@ fn parse_and_resolve_textures(
             // Embedded texture inside BSP
             match decode_miptex(slice) {
                 Ok(tex) => {
+                    if let Some(fog) = water_fog(&name, slice) {
+                        water_fogs.insert(i, fog);
+                    }
                     decoded_pixels = decoded_pixels
                         .saturating_add((tex.width as usize).saturating_mul(tex.height as usize));
                     textures.push(tex);
@@ -2057,6 +2070,9 @@ fn parse_and_resolve_textures(
         let mut resolved = None;
         for wad in &loaded_wads {
             if let Ok(Some(tex)) = wad.decode_texture(&name) {
+                if let Some(fog) = wad.miptex(&name).and_then(|m| water_fog(&name, m)) {
+                    water_fogs.insert(i, fog);
+                }
                 resolved = Some(tex);
                 break;
             }
@@ -2073,6 +2089,9 @@ fn parse_and_resolve_textures(
                     && let Ok(archive) = WadArchive::parse(bytes)
                 {
                     if let Ok(Some(tex)) = archive.decode_texture(&name) {
+                        if let Some(fog) = archive.miptex(&name).and_then(|m| water_fog(&name, m)) {
+                            water_fogs.insert(i, fog);
+                        }
                         resolved = Some(tex);
                     }
                     loaded_wads.push(archive);
@@ -2123,6 +2142,17 @@ fn is_water_texture(name: &str) -> bool {
             .is_some_and(|head| head.eq_ignore_ascii_case(with))
     };
     starts("!") || starts("laser") || starts("water")
+}
+
+/// [`RenderBatch::water_fog`] of the texture `name`.
+fn water_fog(name: &str, miptex: &[u8]) -> Option<[u8; 4]> {
+    if !is_water_texture(name) {
+        return None;
+    }
+    crate::wad::miptex_palette(miptex)?
+        .get(9..13)?
+        .try_into()
+        .ok()
 }
 
 /// Water is cut along this grid, because it only moves at its corners.
@@ -2700,6 +2730,7 @@ fn build_render_geometry(
             model_index: key.1,
             first_index,
             index_count: (all_indices.len() as u32) - first_index,
+            water_fog: None,
         });
     }
 
@@ -4044,14 +4075,14 @@ mod tests {
         let mut truncated = Vec::new();
         truncated.extend_from_slice(&1_000_000u32.to_le_bytes());
         truncated.extend_from_slice(&(-1i32).to_le_bytes());
-        let textures = parse_and_resolve_textures(&truncated, &[], &vfs);
+        let textures = parse_and_resolve_textures(&truncated, &[], &vfs, &mut HashMap::new());
         assert_eq!(textures.len(), 1);
         assert_eq!((textures[0].width, textures[0].height), (2, 2));
         assert_eq!(textures[0].rgba.len(), 16);
 
         // 2. Negative `nummiptex` (e.g. `0xFFFF_FFFF` as `i32::MIN` / `-1`) returns empty.
         let neg = (-5i32).to_le_bytes();
-        assert!(parse_and_resolve_textures(&neg, &[], &vfs).is_empty());
+        assert!(parse_and_resolve_textures(&neg, &[], &vfs, &mut HashMap::new()).is_empty());
 
         // 3. Large lump with 1,024 out-of-bounds / `i32::MAX` offsets stays bounded in memory
         //    and does not overflow 32-bit `offset + 40`.
@@ -4061,7 +4092,7 @@ mod tests {
             let off: i32 = if i % 2 == 0 { i32::MAX } else { -1 };
             bad_offsets.extend_from_slice(&off.to_le_bytes());
         }
-        let res = parse_and_resolve_textures(&bad_offsets, &[], &vfs);
+        let res = parse_and_resolve_textures(&bad_offsets, &[], &vfs, &mut HashMap::new());
         assert_eq!(res.len(), 1024);
         let total_rgba_bytes: usize = res.iter().map(|t| t.rgba.len()).sum();
         assert_eq!(
@@ -4233,7 +4264,7 @@ mod tests {
         lump[miptex_off + 36..miptex_off + 40].copy_from_slice(&o3.to_le_bytes());
         let pal_off = miptex_off + o3 as usize + mip3_len;
         lump[pal_off..pal_off + 2].copy_from_slice(&256u16.to_le_bytes());
-        let decoded = parse_and_resolve_textures(&lump, &[], &vfs);
+        let decoded = parse_and_resolve_textures(&lump, &[], &vfs, &mut HashMap::new());
         assert_eq!(decoded.len(), n_alias);
         let total_pixels: usize = decoded
             .iter()

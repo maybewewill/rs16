@@ -211,9 +211,8 @@ fn gap_180_target_id_team_colors_health_label_and_multiline_centerid() {
         weapon_switch_timer: 0.0,
         alive: true,
         scoped: false,
-        eye: glam::Vec3::ZERO,
+        origin: glam::Vec3::ZERO,
         yaw_deg: 0.0,
-        underwater_tint: None,
     };
     let extras = HudExtrasContext {
         hud_centerid: true,
@@ -364,9 +363,8 @@ fn gap_184_hud_chat_killfeed_stride_no_overlap_at_1080p_1440p() {
             weapon_switch_timer: 0.0,
             alive: true,
             scoped: false,
-            eye: glam::Vec3::ZERO,
+            origin: glam::Vec3::ZERO,
             yaw_deg: 0.0,
-            underwater_tint: None,
         };
         let extras = HudExtrasContext {
             hud_draw: true,

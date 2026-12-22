@@ -6,12 +6,11 @@
 //! - Weapon viewmodel lag/sway (`cl_viewmodel_lag` -> `V_CalcViewModelLag`)
 //! - `ScreenShake` engine shake (view-origin offset + roll, `pfnApplyShake`)
 //! - `ScreenFade` (`FFADE_IN`, `FFADE_OUT`, `FFADE_MODULATE`, `FFADE_STAYOUT`, `FFADE_LONGFADE`)
-//! - Underwater color tint and FOV sinusoidal warp (`CONTENTS_WATER` / `SLIME` / `LAVA`)
 
 use cs_clientcore::hud::{
     FFADE_LONGFADE, FFADE_MODULATE, FFADE_OUT, FFADE_STAYOUT, ScreenFade, ScreenShake,
 };
-use cs_pm::collision::{CONTENTS_LAVA, CONTENTS_SLIME, CONTENTS_WATER};
+use cs_pm::collision::CONTENTS_WATER;
 use glam::Vec3;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -527,29 +526,6 @@ impl RefdefState {
     }
 }
 
-/// Compute the underwater screen tint (`rgba`) for the BSP eye `watertype`
-/// (`CONTENTS_WATER` / `CONTENTS_SLIME` / `CONTENTS_LAVA`).
-///
-/// The second value is the FOV delta, always `0.0`: retail `hw.dll` has no underwater FOV warp
-/// (`R_SetupGL` derives the frustum from `fov` alone, there is no `r_waterwarp` cvar in the
-/// hardware renderer; only the software renderer in `swds.dll` has one).
-pub fn underwater_tint_and_fov(
-    watertype: i32,
-    waterlevel: u8,
-    _time_sec: f32,
-) -> (Option<[f32; 4]>, f32) {
-    if waterlevel < 3 {
-        return (None, 0.0);
-    }
-    let tint = match watertype {
-        CONTENTS_LAVA => Some([0.95, 0.28, 0.05, 0.42]),
-        CONTENTS_SLIME => Some([0.16, 0.65, 0.14, 0.36]),
-        CONTENTS_WATER => Some([0.12, 0.42, 0.68, 0.34]),
-        _ => None,
-    };
-    (tint, 0.0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -728,7 +704,7 @@ mod tests {
     }
 
     #[test]
-    fn screen_fade_and_underwater_work() {
+    fn screen_fade_works() {
         let fade_in = ScreenFade {
             duration: 4096 * 2,
             hold_time: 4096,
@@ -754,18 +730,6 @@ mod tests {
         };
         let stayout = evaluate_screen_fade(Some(&fade_out), 100.0).expect("stayout");
         assert!((stayout.rgba[3] - 1.0).abs() < 1e-3);
-
-        let (tint, dfov) = underwater_tint_and_fov(CONTENTS_WATER, 3, 0.5);
-        // Retail hw.dll has no underwater FOV warp: the delta stays 0 at every time.
-        assert!(tint.is_some());
-        for t in [0.0, 0.2, 0.5, 1.7, 9.3] {
-            assert_eq!(
-                underwater_tint_and_fov(CONTENTS_WATER, 3, t).1,
-                0.0,
-                "t={t} dfov={dfov}"
-            );
-        }
-        assert_eq!(underwater_tint_and_fov(CONTENTS_WATER, 1, 0.5), (None, 0.0));
     }
 
     #[test]

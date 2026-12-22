@@ -2,6 +2,8 @@
 //! animated/toggleable/scrolling textures, water ripples, distance fog, dynamic lights/flashlight,
 //! MSAA, software-mode dithering, and live `gl_texturemode` + `gl_ansio` switching.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use bytemuck::{Pod, Zeroable};
 use cs_assets::bsp::{
     BspDlight, BspMap, FaceDlights, Leaf, LightmapAtlas, Node, Plane, RenderBatch, RenderMode,
@@ -12,6 +14,7 @@ use cs_assets::wad::DecodedTexture;
 use glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
+use crate::render::fog::{FogApplication, fog_uniform};
 use crate::render::lighting::{
     GpuLightsUniform, TextureFilterMode, TextureKind, TextureUploadConfig, create_sampler,
     upload_rgba_texture_mipmapped_with_config,
@@ -115,6 +118,7 @@ struct BspUniforms {
     view_proj: [[f32; 4]; 4],
     camera_pos: [f32; 4],
     fog_color_density: [f32; 4],
+    fog_translucent: [f32; 4],
     gamma_params: [f32; 4], // gamma, texgamma, brightness, software_mode
     misc_params: [f32; 4],  // time_sec, debug_mode, wave_height, _pad
 }
@@ -140,7 +144,10 @@ pub struct BspDrawParams {
     pub time_sec: f32,
     pub debug_mode: f32,
     pub wave_height: f32,
+    /// Fog of the world and the solid brush entities, see [`fog_uniform`].
     pub fog: Option<([f32; 3], f32)>,
+    /// Fog of the translucent brush entities: always that of the map.
+    pub map_fog: Option<([f32; 3], f32)>,
     pub r_vis: bool,
     pub lights: GpuLightsUniform,
 }
@@ -169,10 +176,13 @@ const ENT_MODE_GLOW: f32 = 5.0;
 const ENT_FLAG_UNLIT: f32 = 1.0;
 /// `EntityUniforms::params.w` bit: no fog on this entity.
 const ENT_FLAG_NO_FOG: f32 = 2.0;
+/// `EntityUniforms::params.w` bit: the entity takes `BspUniforms::fog_translucent`.
+const ENT_FLAG_TRANSLUCENT: f32 = 4.0;
 
 /// One brush entity after `prepare_entities`, ready for `draw_entities`.
 pub struct PreparedBrushEntity {
-    slot: u32,
+    /// 1 + the place in the solid draws followed by the translucent draws.
+    pub(crate) slot: u32,
     submodel: usize,
     mode: EntRenderMode,
     solid: bool,
@@ -447,6 +457,8 @@ impl BspPvsData {
 }
 
 struct UploadedMap {
+    /// `RenderBatch::water_fog` of each water texture.
+    water_fogs: std::collections::HashMap<usize, [u8; 4]>,
     vertex_buf: wgpu::Buffer,
     index_buf: wgpu::Buffer,
     batches: Vec<RenderBatch>,
@@ -487,6 +499,8 @@ struct UploadedMap {
 }
 
 pub struct BspRenderer {
+    /// `RenderBatch::water_fog` of the water surface that was drawn last.
+    water_fog: AtomicU32,
     shader: wgpu::ShaderModule,
     layout: wgpu::PipelineLayout,
     opaque_pipeline: wgpu::RenderPipeline,
@@ -688,6 +702,7 @@ impl BspRenderer {
                 view_proj: Mat4::IDENTITY.to_cols_array_2d(),
                 camera_pos: [0.0; 4],
                 fog_color_density: [0.0; 4],
+                fog_translucent: [0.0; 4],
                 gamma_params: [2.5, 2.0, 1.0, 0.0],
                 misc_params: [0.0; 4],
             }),
@@ -748,6 +763,7 @@ impl BspRenderer {
             lightmap_upload_scratch: Vec::new(),
             last_lightmap_metrics: LightmapUploadMetrics::default(),
             frame_upload_bytes: 0,
+            water_fog: AtomicU32::new(0),
             alpha_min: 0.25,
         }
     }
@@ -1136,6 +1152,11 @@ impl BspRenderer {
             vertex_buf,
             index_buf,
             batches: map.batches.clone(),
+            water_fogs: map
+                .batches
+                .iter()
+                .filter_map(|b| Some((b.texture_index, b.water_fog?)))
+                .collect(),
             global_bg,
             lightmap_tex,
             lightmap_atlas: lm.clone(),
@@ -1401,10 +1422,14 @@ impl BspRenderer {
                 .get(submodel)
                 .copied()
                 .unwrap_or(0.0);
+            let mut flags = entity_render_flags(d.mode);
+            if !d.solid {
+                flags += ENT_FLAG_TRANSLUCENT;
+            }
             let u = EntityUniforms {
                 model: d.matrix.to_cols_array_2d(),
                 color,
-                params: [mode, scroll, wave_h, entity_render_flags(d.mode)],
+                params: [mode, scroll, wave_h, flags],
             };
             let off = i * stride;
             if off + stride > self.ent_scratch_bytes.len() {
@@ -1430,6 +1455,21 @@ impl BspRenderer {
             );
             self.frame_upload_bytes += upload_len as u64;
         }
+    }
+
+    /// Remember the fog of a drawn water surface.
+    fn note_water(&self, fog: Option<[u8; 4]>) {
+        if let Some(fog) = fog {
+            self.water_fog
+                .store(u32::from_le_bytes(fog), Ordering::Relaxed);
+        }
+    }
+
+    /// The fog of a view under water (hw.dll 0x10244130): the one of the water surface that was
+    /// drawn last, usually in the picture before this one.
+    pub fn water_fog(&self) -> ([f32; 3], f32) {
+        let fog = self.water_fog.load(Ordering::Relaxed).to_le_bytes();
+        crate::render::fog::water_fog(fog)
     }
 
     pub fn draw_entities<'a>(
@@ -1477,6 +1517,7 @@ impl BspRenderer {
                 pass.set_pipeline(pipe);
                 let resolved_tex = map.tex_anim.resolve(batch.texture_index, time_sec, p.frame);
                 if let Some(bg) = map.tex_bgs.get(resolved_tex) {
+                    self.note_water(batch.water_fog);
                     pass.set_bind_group(1, bg, &[]);
                     pass.draw_indexed(
                         batch.first_index..batch.first_index + batch.index_count,
@@ -1582,7 +1623,6 @@ impl BspRenderer {
 
     /// Writes the per-frame uniform buffers (view/fog/gamma terms and the packed lights).
     fn write_frame_uniforms(&self, queue: &wgpu::Queue, params: &BspDrawParams) {
-        let (fog_rgb, fog_density) = params.fog.unwrap_or(([0.0, 0.0, 0.0], 0.0));
         let uniforms = BspUniforms {
             view_proj: params.view_proj.to_cols_array_2d(),
             camera_pos: [
@@ -1591,7 +1631,8 @@ impl BspRenderer {
                 params.camera_pos.z,
                 1.0,
             ],
-            fog_color_density: [fog_rgb[0], fog_rgb[1], fog_rgb[2], fog_density],
+            fog_color_density: fog_uniform(params.fog, FogApplication::Mix),
+            fog_translucent: fog_uniform(params.map_fog, FogApplication::Mix),
             gamma_params: [
                 if params.gl_overbright { 1.0 } else { 0.0 },
                 params.texgamma,
@@ -1720,6 +1761,7 @@ impl BspRenderer {
                 if let Some(bg) = map.tex_bgs.get(resolved_tex) {
                     pass.set_bind_group(1, bg, &[]);
                     pass.draw_indexed(first..first + count, 0, 0..1);
+                    self.note_water(map.water_fogs.get(&tex_idx).copied());
                     calls += 1;
                     indices += count as usize;
                 }
@@ -1746,6 +1788,7 @@ impl BspRenderer {
                 .tex_anim
                 .resolve(batch.texture_index, params.time_sec, 0.0);
             if let Some(bg) = map.tex_bgs.get(resolved_tex) {
+                self.note_water(batch.water_fog);
                 pass.set_bind_group(1, bg, &[]);
                 pass.draw_indexed(
                     batch.first_index..batch.first_index + batch.index_count,
@@ -2265,6 +2308,7 @@ mod tests {
             model_index,
             first_index: 0,
             index_count: 3,
+            water_fog: None,
         }
     }
 

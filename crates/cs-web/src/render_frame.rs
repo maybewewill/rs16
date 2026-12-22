@@ -83,6 +83,7 @@ pub struct WebRenderFramePlan {
     pub debug_mode: f32,
     pub render_time_sec: f32,
     pub fog: Option<([f32; 3], f32)>,
+    pub underwater: bool,
     pub vm_light_rgb: Vec3,
     pub viewmodel: Option<WebViewmodelPlan>,
     pub beams: Vec<FxBeam>,
@@ -124,6 +125,7 @@ impl WebRenderFramePlan {
             debug_mode: self.debug_mode,
             time_sec: self.render_time_sec,
             fog: self.fog,
+            underwater: self.underwater,
         }
     }
 
@@ -230,6 +232,7 @@ pub fn build_web_render_frame(
     let mut lights = GpuLightsUniform::default();
     let mut elights = Vec::new();
     let mut fog = None;
+    let mut underwater = false;
     let mut scene = None;
 
     if let Some(v) = view {
@@ -269,7 +272,7 @@ pub fn build_web_render_frame(
             cam.roll_deg =
                 (v.punch.z + v.roll_deg + death_roll + v.shake_roll + idle.roll).clamp(-90.0, 90.0);
         }
-        fov = (v.fov + v.underwater_fov_delta).clamp(10.0, 120.0);
+        fov = v.fov.clamp(10.0, 120.0);
         if let Some(vm) = v.viewmodel {
             let b = if v.bob.is_finite() { v.bob } else { 0.0 };
             let fov_z = if (fov - 90.0).abs() < 0.5 || (fov - 110.0).abs() < 0.5 {
@@ -317,6 +320,7 @@ pub fn build_web_render_frame(
         lights = v.lights;
         elights = v.elights;
         fog = fog_sync.sync(&mut state.cvars, v.fog);
+        underwater = v.waterlevel > 2;
         scene = Some(v.scene);
     }
 
@@ -401,6 +405,7 @@ pub fn build_web_render_frame(
         debug_mode,
         render_time_sec,
         fog,
+        underwater,
         vm_light_rgb,
         viewmodel,
         beams,

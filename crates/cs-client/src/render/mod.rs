@@ -68,7 +68,7 @@ use crate::render::mdl_renderer::{DEFAULT_SKY_VEC, MdlPassParams, MdlRenderer, S
 #[cfg(feature = "rtx")]
 use crate::render::rtx::{RtxConfig, RtxFrameParams, RtxRenderer};
 use crate::render::scene::{
-    DrawLists, FxFadeTracker, ModelKind, ModelRegistry, SceneFrame, StudioDraw,
+    DrawLists, FxFadeTracker, ModelKind, ModelRegistry, SceneFrame, StudioDraw, TransDraw,
     build_draw_lists_tracked,
 };
 use crate::render::skybox::SkyboxRenderer;
@@ -275,6 +275,8 @@ pub struct RenderSettings<'a> {
     pub debug_mode: f32,
     pub time_sec: f32,
     pub fog: Option<([f32; 3], f32)>,
+    /// The player is under water (`waterlevel` 3): the solid scene lies in the fog of the water.
+    pub underwater: bool,
 }
 
 impl Default for RenderSettings<'static> {
@@ -303,6 +305,7 @@ impl Default for RenderSettings<'static> {
             debug_mode: 0.0,
             time_sec: 0.0,
             fog: None,
+            underwater: false,
         }
     }
 }
@@ -323,15 +326,16 @@ pub enum ScenePass {
     /// World water / additive / blended surfaces: after the opaque models and the sky so a
     /// wading player is seen through the surface rather than painted over by it (GAP-136).
     WorldTranslucent,
+    /// Ground shadows, then the brushes, models and sprites with a render mode in one far-to-near
+    /// list, then particles (`DrawLists::trans`, `hw.dll` `0x101fa870`).
+    TransEntities,
+    /// Beams, tracers and points: after everything else, so also over a glass in front of them.
     Fx,
-    TransBrushEntities,
-    TransStudio,
-    Sprites,
     XrayStudio,
 }
 
 /// Draw order of the main 3D scene pass.
-pub const SCENE_PASS_ORDER: [ScenePass; 12] = [
+pub const SCENE_PASS_ORDER: [ScenePass; 10] = [
     ScenePass::Skybox,
     ScenePass::SkyDepthMask,
     ScenePass::WorldOpaque,
@@ -339,10 +343,8 @@ pub const SCENE_PASS_ORDER: [ScenePass; 12] = [
     ScenePass::SolidBrushEntities,
     ScenePass::OpaqueStudio,
     ScenePass::WorldTranslucent,
+    ScenePass::TransEntities,
     ScenePass::Fx,
-    ScenePass::TransBrushEntities,
-    ScenePass::TransStudio,
-    ScenePass::Sprites,
     ScenePass::XrayStudio,
 ];
 
@@ -1929,6 +1931,12 @@ impl Renderer {
         let (bsp_dlight_buf, bsp_dlight_count) = lights_to_bsp_dlights(&scene.lights);
         let bsp_dlights = &bsp_dlight_buf[..bsp_dlight_count];
 
+        let scene_fog = if settings.underwater {
+            Some(self.bsp.water_fog())
+        } else {
+            settings.fog
+        };
+
         let light_at = |pos: Vec3| {
             self.loaded_map.as_ref().map_or(
                 EntityLight {
@@ -1989,7 +1997,7 @@ impl Renderer {
                 camera.position,
                 settings.gl_overbright,
                 settings.software_mode,
-                settings.fog,
+                scene_fog,
                 brushes,
             );
 
@@ -2122,6 +2130,7 @@ impl Renderer {
                         )
                     })
                 };
+                // `DrawLists::trans` counts on one instance per entry.
                 let mut studio_entity_ids: Vec<u16> = Vec::with_capacity(lists.studio.len());
                 let mut studio: Vec<StudioInstance<'_>> = Vec::with_capacity(lists.studio.len());
                 for d in &lists.studio {
@@ -2144,7 +2153,7 @@ impl Renderer {
                     gl_max_size: settings.gl_max_size,
                     gl_round_down: settings.gl_round_down,
                     software_mode: settings.software_mode,
-                    fog: settings.fog,
+                    fog: scene_fog,
                     lights: scene.lights,
                     glow_shell_freq: self.glow_shell_freq,
                 };
@@ -2339,7 +2348,8 @@ impl Renderer {
                     // `settings.wave_height` is final: the caller already folded in `gl_wateramp`
                     // (kept in step with `movevars.wateramp`) and, offline, the map's `WaveHeight`.
                     wave_height: settings.wave_height,
-                    fog: settings.fog,
+                    fog: scene_fog,
+                    map_fog: settings.fog,
                     r_vis: settings.r_vis,
                     lights: scene.lights,
                 };
@@ -2391,9 +2401,15 @@ impl Renderer {
                         ScenePass::OpaqueStudio => {
                             frame_stats.mdl_draw_calls +=
                                 self.mdl_scene.draw_shadows_counted(&mut pass);
-                            if let Some(ref studio) = prepared_scene_studio {
+                            if let (Some(studio), Some(lists)) =
+                                (&prepared_scene_studio, &draw_lists)
+                            {
                                 frame_stats.mdl_draw_calls +=
-                                    self.mdl_scene.draw_opaque_counted(&mut pass, studio);
+                                    self.mdl_scene.draw_instances_counted(
+                                        &mut pass,
+                                        studio,
+                                        0..lists.solid_studio_count(),
+                                    );
                             }
                         }
                         ScenePass::WorldTranslucent => {
@@ -2412,25 +2428,54 @@ impl Renderer {
                         ScenePass::Fx => {
                             frame_stats.fx_draw_calls += self.fx.draw_counted(&mut pass);
                         }
-                        ScenePass::TransBrushEntities => {
-                            frame_stats.bsp_draw_calls += self.bsp.draw_entities_counted(
-                                &mut pass,
-                                &self.scratch_trans_brushes,
-                                settings.time_sec,
-                            );
-                            frame_stats.decal_draw_calls +=
-                                self.decals.draw_trans_entities_counted(&mut pass);
-                        }
-                        ScenePass::TransStudio => {
-                            if let Some(ref studio) = prepared_scene_studio {
-                                frame_stats.mdl_draw_calls +=
-                                    self.mdl_scene.draw_translucent_counted(&mut pass, studio);
-                            }
-                        }
-                        ScenePass::Sprites => {
-                            if let Some(ref spr) = prepared_sprites {
-                                frame_stats.sprite_draw_calls +=
-                                    self.sprites.draw_counted(&mut pass, spr);
+                        ScenePass::TransEntities => {
+                            let Some(lists) = &draw_lists else {
+                                continue;
+                            };
+                            for run in &lists.trans {
+                                match run {
+                                    TransDraw::Brush(brushes) => {
+                                        for i in brushes.clone() {
+                                            let slot = (lists.solid_brush.len() + i + 1) as u32;
+                                            if let Ok(at) = self
+                                                .scratch_trans_brushes
+                                                .binary_search_by_key(&slot, |p| p.slot)
+                                            {
+                                                frame_stats.bsp_draw_calls +=
+                                                    self.bsp.draw_entities_counted(
+                                                        &mut pass,
+                                                        &self.scratch_trans_brushes[at..=at],
+                                                        settings.time_sec,
+                                                    );
+                                            }
+                                            frame_stats.decal_draw_calls +=
+                                                self.decals.draw_trans_entity_counted(
+                                                    &mut pass,
+                                                    lists.trans_brush[i].entity_index,
+                                                );
+                                        }
+                                    }
+                                    TransDraw::Studio(models) => {
+                                        if let Some(studio) = &prepared_scene_studio {
+                                            frame_stats.mdl_draw_calls +=
+                                                self.mdl_scene.draw_instances_counted(
+                                                    &mut pass,
+                                                    studio,
+                                                    models.clone(),
+                                                );
+                                        }
+                                    }
+                                    TransDraw::Sprite(sprites) => {
+                                        if let Some(prepared) = &prepared_sprites {
+                                            frame_stats.sprite_draw_calls +=
+                                                self.sprites.draw_range_counted(
+                                                    &mut pass,
+                                                    prepared,
+                                                    sprites.clone(),
+                                                );
+                                        }
+                                    }
+                                }
                             }
                         }
                         ScenePass::XrayStudio => {
@@ -3065,8 +3110,9 @@ mod tests {
         assert!(at(ScenePass::OpaqueStudio) < at(ScenePass::WorldTranslucent));
         assert!(at(ScenePass::SolidBrushEntities) < at(ScenePass::WorldTranslucent));
         assert!(at(ScenePass::WorldOpaque) < at(ScenePass::WorldTranslucent));
-        assert!(at(ScenePass::WorldTranslucent) < at(ScenePass::TransStudio));
-        assert!(at(ScenePass::WorldTranslucent) < at(ScenePass::Sprites));
+        assert!(at(ScenePass::WorldTranslucent) < at(ScenePass::TransEntities));
+        // A beam behind a glass is drawn after the glass, and so over it.
+        assert!(at(ScenePass::TransEntities) < at(ScenePass::Fx));
     }
 
     /// GAP-139: point dlights (gunshots, the flashlight's trace-end light keyed 1) reach

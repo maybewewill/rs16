@@ -19,7 +19,7 @@ use cs_client::ui::hud::{
     PickupKind, draw_cs16_hud_with_extras, draw_cs16_hud_with_runtime, hud_fade_alpha,
 };
 use cs_client::ui::hud_extras::{
-    compute_damage_quadrants, damage_hazard_slots, format_hud_text_entry, format_status_bar,
+    damage_hazard_slots, damage_sides, format_hud_text_entry, format_status_bar,
 };
 use cs_client::ui::hud_message::HudMessage;
 use cs_client::ui::main_menu::{MainMenuRenderCtx, MainMenuUi};
@@ -420,9 +420,8 @@ fn ui_hud_health_armor_ammo_money_timer_renders_hud_state() {
             weapon_switch_timer: 0.0,
             alive: true,
             scoped: false,
-            eye: Vec3::ZERO,
+            origin: Vec3::ZERO,
             yaw_deg: 0.0,
-            underwater_tint: None,
         };
         draw_cs16_hud_with_extras(ctx, None, &hv, &extras);
     });
@@ -453,9 +452,8 @@ fn ui_hud_crosshair_and_awp_scope_adjusts_color_and_renders() {
             weapon_switch_timer: 0.0,
             alive: true,
             scoped: true,
-            eye: Vec3::ZERO,
+            origin: Vec3::ZERO,
             yaw_deg: 0.0,
-            underwater_tint: None,
         };
         draw_cs16_hud_with_extras(ctx, None, &hv, &extras);
     });
@@ -499,9 +497,8 @@ fn ui_hud_radar_and_nvg_overlay_renders_teammates_and_radartype() {
             weapon_switch_timer: 0.0,
             alive: true,
             scoped: false,
-            eye: Vec3::ZERO,
+            origin: Vec3::ZERO,
             yaw_deg: 45.0,
-            underwater_tint: None,
         };
         draw_cs16_hud_with_extras(ctx, None, &hv, &extras);
     });
@@ -544,9 +541,8 @@ fn ui_hud_killfeed_chat_radio_netgraph_respects_con_color_and_saytext() {
             weapon_switch_timer: 0.0,
             alive: true,
             scoped: false,
-            eye: Vec3::ZERO,
+            origin: Vec3::ZERO,
             yaw_deg: 0.0,
-            underwater_tint: None,
         };
         draw_cs16_hud_with_extras(ctx, None, &hv, &extras);
         draw_net_graph(
@@ -1361,7 +1357,8 @@ fn ui_hud_damage_direction_and_type_icons_computes_quadrants_and_dmg_sprites() {
         },
         1.0,
     );
-    let q = compute_damage_quadrants(&hud.damage_history, Vec3::ZERO, 0.0, 1.2);
+    let mut q = [0.0; 4];
+    damage_sides(&hud.damage.unwrap(), Vec3::ZERO, Vec3::ZERO, &mut q);
     assert!(q[0] > 0.5);
     let haz = damage_hazard_slots(hud.damage.unwrap().bits);
     assert_eq!(haz, vec![4, 7]); // giDmgFlags: BURN, SHOCK
@@ -1522,9 +1519,8 @@ fn ui_hud_with_runtime_renders_engine_font_lines() {
         weapon_switch_timer: 0.0,
         alive: true,
         scoped: false,
-        eye: Vec3::ZERO,
+        origin: Vec3::ZERO,
         yaw_deg: 0.0,
-        underwater_tint: None,
     };
     let vfs = discover_retail_vfs();
     let mut rt = VguiRuntime::new();
@@ -1972,9 +1968,8 @@ fn screen5_hud_saytext_and_pickup_history_with_retail_weapon_cards() {
             weapon_switch_timer: 0.0,
             alive: true,
             scoped: false,
-            eye: Vec3::ZERO,
+            origin: Vec3::ZERO,
             yaw_deg: 0.0,
-            underwater_tint: None,
         };
         let extras = HudExtrasContext {
             chat_entries: Some(&chat_entries),

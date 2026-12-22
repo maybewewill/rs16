@@ -193,7 +193,7 @@ evidence = "crates/cs-client/tests/phase8_render.rs::view_bob_roll_punch_and_vie
 [[item]]
 id = "render_screen_fade_and_shake"
 status = "tested"
-evidence = "crates/cs-client/tests/phase8_render.rs::screen_fade_and_screen_shake; crates/cs-client/src/view_effects.rs::tests::screen_fade_and_underwater_work"
+evidence = "crates/cs-client/tests/phase8_render.rs::screen_fade_and_screen_shake; crates/cs-client/src/view_effects.rs::tests::screen_fade_works"
 
 [[item]]
 id = "render_flashlight_dynamic_beam"

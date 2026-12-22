@@ -254,39 +254,28 @@ pub fn plan_inset(main_mode: i32, pip: i32, target: u16, local_player: u16) -> O
 #[derive(Debug, Clone, Copy)]
 pub struct TargetPose {
     pub origin: Vec3,
+    /// The model's angles: the pitch is minus a third of where the player looks.
     pub angles: Vec3,
-    /// Eye height above the origin (the observed player's `view_ofs.z`, 17 when unknown).
-    pub view_ofs: Vec3,
+    /// `usehull == 1`.
+    pub ducked: bool,
+    /// Not solid any more.
+    pub dead: bool,
 }
 
-/// In-eye camera (also the main in-eye mode): the observed player's eye and view angles.
-pub fn in_eye_pose(
-    origin: Vec3,
-    angles: Vec3,
-    view_ofs: Vec3,
-    punch: Vec3,
-    fallback_angles: Vec3,
-) -> (Vec3, Vec3) {
-    let ofs = if view_ofs.z > 0.0 && view_ofs.is_finite() {
-        view_ofs
-    } else {
-        Vec3::new(0.0, 0.0, 17.0)
+/// The in-eye inset (`0x1006bdb0`): the normal view from an eye 17 units above the player's origin,
+/// 12 while it ducks, and for a dead one 8 below it with the head on its side. `view_ofs` is the
+/// spectator's own view height, 0 as a rule.
+pub fn in_eye_pose(target: TargetPose, view_ofs: Vec3, punch: Vec3) -> (Vec3, Vec3) {
+    let finite = |v: Vec3| if v.is_finite() { v } else { Vec3::ZERO };
+    let (height, roll) = match (target.dead, target.ducked) {
+        (true, _) => (-8.0, Some(80.0)),
+        (false, true) => (12.0, None),
+        (false, false) => (17.0, None),
     };
-    let eye = if origin.is_finite() {
-        origin + ofs
-    } else {
-        origin
-    };
-    let ang = if angles.is_finite() {
-        Vec3::new(
-            (-angles.x * 3.0).clamp(-89.0, 89.0),
-            angles.y.rem_euclid(360.0),
-            0.0,
-        ) + punch
-    } else {
-        fallback_angles + punch
-    };
-    (eye, ang)
+    let origin = finite(target.origin);
+    let eye = origin + Vec3::Z * height + finite(view_ofs) + Vec3::splat(1.0 / 32.0);
+    let a = finite(target.angles);
+    (eye, Vec3::new(a.x * -3.0, a.y, roll.unwrap_or(a.z)) + punch)
 }
 
 /// Eye position and view angles of the inset's 3D camera.
@@ -301,19 +290,13 @@ pub struct InsetPose {
 pub fn inset_pose(
     plan: InsetPlan,
     target: TargetPose,
-    view_angles: Vec3,
+    view_ofs: Vec3,
     punch: Vec3,
     chase: impl FnOnce() -> (Vec3, Vec3),
 ) -> Option<InsetPose> {
     match plan.camera {
         InsetCamera::InEye => {
-            let (eye, angles) = in_eye_pose(
-                target.origin,
-                target.angles,
-                target.view_ofs,
-                punch,
-                view_angles,
-            );
+            let (eye, angles) = in_eye_pose(target, view_ofs, punch);
             Some(InsetPose { eye, angles })
         }
         InsetCamera::Chase => {
@@ -505,20 +488,32 @@ mod tests {
         let target = TargetPose {
             origin: Vec3::new(100.0, 200.0, 0.0),
             angles: Vec3::new(10.0, 90.0, 0.0),
-            view_ofs: Vec3::new(0.0, 0.0, 17.0),
+            ducked: false,
+            dead: false,
         };
         let view = Vec3::new(0.0, 0.0, 0.0); // spectator looks along +X
         let in_eye = inset_pose(
             plan_inset(5, 2, 3, 1).unwrap(),
             target,
-            view,
+            Vec3::ZERO,
             Vec3::ZERO,
             || unreachable!("the in-eye inset has no chase camera"),
         )
         .unwrap();
-        assert_eq!(in_eye.eye, Vec3::new(100.0, 200.0, 17.0));
+        let nudge = Vec3::splat(1.0 / 32.0);
+        assert_eq!(in_eye.eye, Vec3::new(100.0, 200.0, 17.0) + nudge);
         // Pitch is scaled by -3 like the main in-eye mode, yaw taken from the target.
         assert_eq!(in_eye.angles, Vec3::new(-30.0, 90.0, 0.0));
+        for (ducked, dead, height, roll) in [(true, false, 12.0, 0.0), (false, true, -8.0, 80.0)] {
+            let target = TargetPose {
+                ducked,
+                dead,
+                ..target
+            };
+            let (eye, angles) = in_eye_pose(target, Vec3::ZERO, Vec3::X);
+            assert_eq!(eye, Vec3::new(100.0, 200.0, height) + nudge);
+            assert_eq!(angles, Vec3::new(-29.0, 90.0, roll));
+        }
 
         let followed = ChaseTarget {
             origin: target.origin,
@@ -530,7 +525,7 @@ mod tests {
             inset_pose(
                 plan_inset(5, 1, 3, 1).unwrap(),
                 target,
-                view,
+                Vec3::ZERO,
                 Vec3::ZERO,
                 || {
                     let mut camera = ChaseCamera::default();

@@ -18,8 +18,8 @@ use cs_clientcore::entities::ef;
 use cs_clientcore::events::{BulletType, EventFx, FiredEvent, ViewAnim};
 use cs_clientcore::hud::{CorpseRecord, CustomDecalInfo, evaluate_lightstyles};
 use cs_clientcore::tempents::{
-    DynamicLight, FxRandom, FxTrace, FxWorld, ModelRef, RenderEffect, RenderMode, TempEnt, ftent,
-    goldsrc_palette_rgb, renderfx,
+    DynamicLight, FxRandom, FxTrace, FxWorld, ModelRef, ROCKET_FLARE_SPRITE, RenderEffect,
+    RenderMode, TempEnt, ftent, goldsrc_palette_rgb, renderfx,
 };
 use cs_clientcore::{
     ClientEffects, Connection, DemoPlayer, EmitInputs, EntityKind, ModelKind as CoreModelKind,
@@ -50,7 +50,7 @@ use crate::render::scene::{
 };
 use crate::view_effects::{
     BobParams, RefdefCvars, RefdefInput, RefdefState, RefdefView, ViewModelLagState,
-    calc_screen_shake, underwater_tint_and_fov,
+    calc_screen_shake,
 };
 
 /// The first model index the shell hands to models the client loads by itself (shells, the
@@ -333,6 +333,8 @@ pub struct FrameView {
     /// The view position without the walk bob and the screen shake. The camera belongs at
     /// [`RefdefView::eye`] of `refdef`, which has both.
     pub eye: Vec3,
+    /// Where the player stands (`cl.simorg`, what `HUD_UpdateClientData` hands the HUD).
+    pub player_origin: Vec3,
     /// The finished camera and gun placement (`V_CalcRefdef`).
     pub refdef: RefdefView,
     pub punch: Vec3,
@@ -344,8 +346,6 @@ pub struct FrameView {
     /// `pfnApplyShake`: added to the view roll (degrees).
     pub shake_roll: f32,
     pub viewmodel_lag: Vec3,
-    pub underwater_tint: Option<[f32; 4]>,
-    pub underwater_fov_delta: f32,
     pub viewmodel: Option<ViewmodelView>,
     pub beams: Vec<FxBeam>,
     pub points: Vec<FxPoint>,
@@ -398,6 +398,7 @@ impl Default for FrameView {
         Self {
             scene: empty_scene_frame(),
             eye: Vec3::ZERO,
+            player_origin: Vec3::ZERO,
             refdef: RefdefView::default(),
             punch: Vec3::ZERO,
             fov: 90.0,
@@ -406,8 +407,6 @@ impl Default for FrameView {
             shake_origin: Vec3::ZERO,
             shake_roll: 0.0,
             viewmodel_lag: Vec3::ZERO,
-            underwater_tint: None,
-            underwater_fov_delta: 0.0,
             viewmodel: None,
             beams: Vec::new(),
             points: Vec::new(),
@@ -1031,6 +1030,8 @@ pub struct ViewBuilder {
     /// The client time of the previous frame (studio events cover the time in between).
     last_entity_time: Option<f64>,
     flash_rng: FxRandom,
+    /// The number of frames of the rocket flare's sprite, once an entity had one.
+    flare_frames: Option<u32>,
     flash_frames: [Option<i32>; MUZZLEFLASH_SPRITES.len()],
     player_gaits: HashMap<u16, PlayerGaitState>,
     vm_seq_cache: HashMap<String, Vec<CachedSeqMeta>>,
@@ -1265,7 +1266,6 @@ struct PredictionSnapshot {
     simvel: Vec3,
     punchangle: Vec3,
     onground: i32,
-    watertype: i32,
     waterlevel: i32,
     effects: i32,
     weapon_fov: f32,
@@ -1285,7 +1285,6 @@ impl PredictionSnapshot {
             simvel: p.simvel,
             punchangle: p.punchangle,
             onground: p.onground,
-            watertype: p.watertype,
             waterlevel: p.waterlevel,
             effects: p.effects,
             weapon_fov: p.weapon.fov,
@@ -1632,6 +1631,7 @@ impl ViewBuilder {
             watched_velocity: Vec3::ZERO,
             last_entity_time: None,
             flash_rng: FxRandom::default(),
+            flare_frames: None,
             flash_frames: [None; MUZZLEFLASH_SPRITES.len()],
             player_gaits: HashMap::new(),
             vm_seq_cache: HashMap::new(),
@@ -1691,6 +1691,7 @@ impl ViewBuilder {
             .and_then(|v| v.read_bytes("gfx/palette.lmp").ok())
             .and_then(|bytes| bytes.get(..768).and_then(|s| <[u8; 768]>::try_from(s).ok()));
         self.vfs = vfs;
+        self.flare_frames = None;
         self.vm_seq_cache.clear();
         self.hitbox_models.clear();
     }
@@ -2571,6 +2572,7 @@ impl ViewBuilder {
             }
         }
 
+        out.player_origin = refdef_input.simorg;
         let refdef = if let Some(angles) = placed {
             RefdefView {
                 eye,
@@ -2655,15 +2657,16 @@ impl ViewBuilder {
                 local_number.unwrap_or(0),
             ) && let Some(target_e) = obs_target_ent
             {
-                let view_ofs = cd.map_or(Vec3::new(0.0, 0.0, 17.0), |c| c.view_ofs);
+                let view_ofs = cd.map_or(Vec3::ZERO, |c| c.view_ofs);
                 out.inset_pose = crate::spectator_inset::inset_pose(
                     plan,
                     crate::spectator_inset::TargetPose {
                         origin: target_e.origin,
                         angles: target_e.angles,
-                        view_ofs,
+                        ducked: target_e.state.usehull == 1,
+                        dead: target_e.state.solid == 0,
                     },
-                    view_angles,
+                    view_ofs,
                     punch,
                     || {
                         self.chase_view(
@@ -2796,9 +2799,19 @@ impl ViewBuilder {
                 self.dlights
                     .add_light(entity_dimlight_dlight(e.number, e.origin, jitter, now));
             }
-            if (eff & ef::LIGHT) != 0 {
+            // Players have no such light (`0x1019e5e0`).
+            if (eff & ef::LIGHT) != 0 && e.kind != EntityKind::Player {
                 self.dlights
                     .add_light(entity_dimlight_dlight(e.number, e.origin, 0, now));
+                if client_time_moved {
+                    let vfs = self.vfs.as_ref();
+                    let frames = *self.flare_frames.get_or_insert_with(|| {
+                        vfs.and_then(|vfs| GoldSrcSprite::load(vfs, ROCKET_FLARE_SPRITE).ok())
+                            .map_or(1, |s| s.entries.len() as u32)
+                    });
+                    fx.tempents
+                        .rocket_flare(e.origin, frames, &mut self.flash_rng, now);
+                }
             }
             if (eff & ef::BRIGHTFIELD) != 0 {
                 self.particles.spawn_effect(
@@ -3068,7 +3081,6 @@ impl ViewBuilder {
         }
         out.stats.beams = out.beams.len();
 
-        let watertype = prediction.map_or(0, |p| p.watertype);
         let waterlevel = prediction.map_or(0, |p| p.waterlevel.max(0) as u8);
 
         let viewmodel_lag = if using_view_entity {
@@ -3077,8 +3089,6 @@ impl ViewBuilder {
             self.lag_state
                 .update(out.scene.view.forward, dt, inputs.cl_viewmodel_lag)
         };
-        let (underwater_tint, underwater_fov_delta) =
-            underwater_tint_and_fov(watertype, waterlevel, local_time);
 
         out.eye = eye;
         out.refdef = refdef;
@@ -3095,8 +3105,6 @@ impl ViewBuilder {
         out.shake_origin = shake_origin;
         out.shake_roll = shake_roll;
         out.viewmodel_lag = viewmodel_lag;
-        out.underwater_tint = underwater_tint;
-        out.underwater_fov_delta = underwater_fov_delta;
         out.lights = self.dlights.pack_uniform(eye);
         // Retail makes the night vision light while it draws the HUD, after the world: it counts
         // from the next frame on.
@@ -4703,6 +4711,7 @@ impl ViewBuilder {
             t.render_fx
         };
         r.scale = t.scale;
+        r.particle = t.smoke.is_some();
         Some(r)
     }
 
@@ -8753,13 +8762,15 @@ mod tests {
             local_player: false,
             studio_lerp: false,
             latched: Default::default(),
-            state: GoldSrcEntityState::default(),
+            state: GoldSrcEntityState {
+                solid: 3,
+                ..GoldSrcEntityState::default()
+            },
         };
         let frame = |main_mode: i32, observed: i32, pip: i32| {
             let cd = GoldSrcClientData {
                 health: 100.0,
                 weapons: WEAPON_SUIT_BIT,
-                view_ofs: Vec3::new(0.0, 0.0, 17.0),
                 fov: 90.0,
                 iuser1: main_mode,
                 iuser2: observed,
@@ -8790,7 +8801,8 @@ mod tests {
         };
         // Overview main + in-eye inset: the camera sits at the observed player's eye.
         let eye = frame(5, 3, 2).expect("in-eye inset camera");
-        assert_eq!(eye.eye, Vec3::new(500.0, 100.0, 17.0));
+        let nudge = Vec3::splat(1.0 / 32.0);
+        assert_eq!(eye.eye, Vec3::new(500.0, 100.0, 17.0) + nudge);
         assert_eq!(eye.angles.y, 90.0);
         // Overview main + chase inset: 112 units behind the player's eye along the spectator view.
         let chase = frame(6, 3, 1).expect("chase inset camera");
@@ -8820,6 +8832,27 @@ mod tests {
         director: bool,
         view_angles: Vec3,
     ) -> FrameView {
+        let mut fx = ClientEffects::default();
+        observer_frame_at(
+            builder,
+            &mut fx,
+            1.0,
+            entities,
+            iuser,
+            director,
+            view_angles,
+        )
+    }
+
+    fn observer_frame_at(
+        builder: &mut ViewBuilder,
+        fx: &mut ClientEffects,
+        now: f64,
+        entities: &[VisibleEntity],
+        iuser: [i32; 3],
+        director: bool,
+        view_angles: Vec3,
+    ) -> FrameView {
         let cd = cs_proto48::delta::GoldSrcClientData {
             health: 100.0,
             weapons: WEAPON_SUIT_BIT,
@@ -8835,7 +8868,7 @@ mod tests {
             "spec_autodirector_internal",
             if director { "1" } else { "0" },
         );
-        let mut inp = inputs(1.0);
+        let mut inp = inputs(now);
         inp.frametime = 0.01;
         let emitted = cs_clientcore::interp::EmitResult {
             entities: entities.to_vec(),
@@ -8844,7 +8877,7 @@ mod tests {
         builder
             .build_parts_with_cvars(
                 &PrecacheTables::default(),
-                &mut ClientEffects::default(),
+                fx,
                 &BTreeMap::new(),
                 Some(cd),
                 Some(0),
@@ -8943,6 +8976,32 @@ mod tests {
         }
     }
 
+    /// `client.dll` `0x1006bdb0` puts the client's own view angles back after every picture: when
+    /// the server lets a dead player roam, the view is the own one, with nothing of the turned
+    /// death or chase camera left in it.
+    #[test]
+    fn roaming_after_death_looks_along_the_own_angles() {
+        let own = Vec3::new(3.0, 190.0, 0.0);
+        let body = [standing_player(1, Vec3::new(10.0, 20.0, 30.0), Vec3::ZERO)];
+        let mut builder = ViewBuilder::new();
+        // Alive, then killed.
+        observer_frame(&mut builder, &body, [0, 0, 0], false, own);
+        // Two seconds of `0x1006d460` from 3 towards 90 degrees.
+        for frame in 0..200 {
+            let fv = observer_frame(&mut builder, &body, [1, 1, 0], false, own);
+            if frame == 199 {
+                assert!(
+                    (fv.refdef.angles.x - 85.8212).abs() < 2e-3,
+                    "{:?}",
+                    fv.refdef
+                );
+            }
+        }
+        let fv = observer_frame(&mut builder, &body, [3, 0, 0], false, own);
+        assert_eq!(fv.refdef.angles, own);
+        assert_eq!(fv.refdef.eye, Vec3::new(10.0, 20.0, 30.0));
+    }
+
     /// `client.dll` `0x1006bdb0`, `0x1006ab20`: the eye of the watched player is the own origin and
     /// view height as the server sends them, not the place where the player's model is drawn.
     #[test]
@@ -8966,6 +9025,66 @@ mod tests {
             let got = fv.refdef.angles;
             assert!((got - want).length() < 1e-3, "{got}");
         }
+    }
+
+    /// `hw.dll` `0x1019dec0`: the light of each effect bit on an entity that is no player.
+    #[test]
+    fn effect_bits_light_an_entity_like_retail() {
+        let at = Vec3::new(100.0, 0.0, 40.0);
+        let light = |bits: u32| {
+            let mut e = standing_player(60, at, Vec3::ZERO);
+            e.kind = EntityKind::Normal;
+            e.state.effects = bits;
+            let mut builder = ViewBuilder::new();
+            observer_frame(&mut builder, &[e], [3, 0, 0], false, Vec3::ZERO);
+            let l = &builder.dlights.dlights[0];
+            (l.key, l.origin - at, l.radius, l.color, l.die)
+        };
+        let (key, up, radius, color, die) = light(ef::BRIGHTLIGHT);
+        assert_eq!((key, up, color), (60, Vec3::Z * 16.0, [250; 3]));
+        assert!((400.0..=431.0).contains(&radius), "{radius}");
+        assert!((die - 1.001).abs() < 1e-9);
+        let (key, up, radius, color, die) = light(ef::DIMLIGHT);
+        assert_eq!((key, up, color), (60, Vec3::ZERO, [100; 3]));
+        assert!((200.0..=231.0).contains(&radius), "{radius}");
+        assert!((die - 1.001).abs() < 1e-9);
+        let (key, up, radius, color, die) = light(ef::LIGHT);
+        assert_eq!((key, up, color), (60, Vec3::ZERO, [100; 3]));
+        assert_eq!(radius, 200.0);
+        assert!((die - 1.001).abs() < 1e-9);
+    }
+
+    /// `hw.dll` `0x1019dec0`, `0x101b3ae0`: an entity with `EF_LIGHT` glows for one picture, a
+    /// player or a paused client has no glow.
+    #[test]
+    fn a_rocket_light_carries_its_flare() {
+        let at = Vec3::new(100.0, 0.0, 40.0);
+        let mut e = standing_player(60, at, Vec3::ZERO);
+        e.kind = EntityKind::Normal;
+        e.state.effects = ef::LIGHT;
+        let mut builder = ViewBuilder::new();
+        let mut fx = ClientEffects::default();
+        let mut flares = |now: f64, e: &VisibleEntity| {
+            let before = fx.tempents.render_list().count();
+            let e = std::slice::from_ref(e);
+            observer_frame_at(&mut builder, &mut fx, now, e, [3, 0, 0], false, Vec3::ZERO);
+            fx.tempents
+                .render_list()
+                .skip(before)
+                .map(|t| (t.model, t.origin, t.die - now))
+                .collect::<Vec<_>>()
+        };
+        for now in [1.0, 1.02] {
+            let got = flares(now, &e);
+            assert_eq!(got.len(), 1, "{now}");
+            assert_eq!(got[0].0, ModelRef::Client(ROCKET_FLARE_SPRITE));
+            assert_eq!(got[0].1, at);
+            assert!((got[0].2 - 0.01).abs() < 1e-9);
+        }
+        assert_eq!(flares(1.02, &e), [], "the clock stands still");
+        e.kind = EntityKind::Player;
+        assert_eq!(flares(1.04, &e), [], "a player");
+        assert!(builder.dlights.dlights.iter().all(|l| l.die < 1.04));
     }
 
     /// `client.dll` `0x1006fd20`: ground whose texture is listed as grass grows tufts around the

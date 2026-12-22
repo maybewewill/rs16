@@ -433,6 +433,87 @@ fn a_predicted_shot_leaves_along_the_view_that_was_drawn() {
     assert_eq!(shoot(None), Vec3::new(-2.0, 41.0, 0.0));
 }
 
+/// `client.dll` `0x10013d10`: the draw animation of a weapon the player picks plays at once and is
+/// not started again by the frame in which the server has made the switch, only by one that
+/// disagrees with it.
+#[test]
+fn the_servers_answer_does_not_draw_a_picked_weapon_again() {
+    use cs_proto48::messages::ResourceEntry;
+    let mut precache = bare::precache();
+    for (index, name) in [(40, "models/v_knife.mdl"), (41, "models/v_ak47.mdl")] {
+        precache.add(&[ResourceEntry {
+            res_type: 2,
+            filename: name.to_string(),
+            index,
+            download_size: 0,
+            flags: 0,
+            md5: None,
+            reserved: None,
+        }]);
+    }
+    let frame = |sequence: u32, weapon: i32, anim: i32| {
+        let at = Vec3::new(0.0, 0.0, 36.03125);
+        let mut frame = bare::frame(sequence, at, vec![bare::local_state(1)]);
+        let cd = frame.clientdata.as_mut().unwrap();
+        (cd.m_i_id, cd.weaponanim, cd.iuser3) = (weapon, anim, 1);
+        cd.viewmodel = if weapon == 29 { 40 } else { 41 };
+        cd.m_fl_next_attack = 0.7;
+        for id in [28, 29] {
+            let slot = GoldSrcWeaponData {
+                m_i_id: id,
+                m_i_clip: 30,
+                m_fl_time_weapon_idle: 1.4,
+                ..Default::default()
+            };
+            frame.weapon_data.insert(id as u8, slot);
+        }
+        frame
+    };
+    // Command and packet `seq`; `ack` is the last one the server has seen.
+    let step = |p: &mut Predictor, seq: u32, ack: u32, select: u8, frame: &cs_clientcore::Frame| {
+        p.set_now(f64::from(seq) * 0.01);
+        let mut cmd = walk(10, 0, 0.0, 0.0, 0.0);
+        cmd.weaponselect = select;
+        p.push_cmd(cmd);
+        p.packet_sent(seq, 1, None);
+        let now = f64::from(seq) * 0.01;
+        p.update(&bare::inputs(
+            now,
+            ack,
+            seq + 1,
+            Some(frame),
+            &precache,
+            &[],
+            false,
+        ));
+        let sent: Vec<_> = p
+            .take_view_anims()
+            .iter()
+            .map(|a| (a.seq, a.body))
+            .collect();
+        (sent, p.prediction().weapon.viewmodel)
+    };
+    for (answer, again) in [(3, vec![]), (5, vec![(5, 2)])] {
+        let mut p = Predictor::new();
+        p.set_world(Some(bare::world()));
+        let before = frame(1, 28, 0);
+        // The first command of the life draws the rifle; then all is quiet.
+        step(&mut p, 1, 0, 0, &before);
+        step(&mut p, 2, 0, 0, &before);
+        assert_eq!(step(&mut p, 3, 0, 0, &before).0, []);
+        let (sent, model) = step(&mut p, 4, 0, 29, &before);
+        assert_eq!((sent, model), (vec![(3, 0), (3, 2)], 40));
+        let (sent, model) = step(&mut p, 5, 0, 0, &before);
+        assert_eq!((sent, model), (vec![(3, 2)], 40));
+        // Still the old frame: the switch is replayed.
+        assert_eq!(step(&mut p, 6, 0, 0, &before), (vec![], 40));
+        let after = frame(2, 29, answer);
+        let (sent, model) = step(&mut p, 7, 5, 0, &after);
+        assert_eq!((sent, model), (again, 40), "the server plays {answer}");
+        assert_eq!(step(&mut p, 8, 5, 0, &after), (vec![], 40));
+    }
+}
+
 /// `client.dll` `0x1001ca10` and `0x1001c740`: the client's knife traces with the hull of a
 /// standing player, so a slash meets a wall 48 + 16 units away and a stab one 32 + 16 away.
 #[test]

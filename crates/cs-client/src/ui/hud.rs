@@ -20,8 +20,7 @@ use glam::Vec3;
 use crate::render::gamma::{GammaTables, display_gamma_key, display_gamma_tables};
 use crate::render::lighting::{TextureKind, TextureUploadConfig, prepare_texture_mips};
 use crate::ui::hud_extras::{
-    OverviewMapTex, compute_damage_quadrants, damage_hazard_slots, format_hud_text_entry,
-    format_status_bar,
+    OverviewMapTex, damage_hazard_slots, damage_sides, format_hud_text_entry, format_status_bar,
 };
 use crate::ui::hud_message::{HudMessage, message_start};
 use crate::ui::vgui2::{VguiRuntime, VguiTextDrawOpts};
@@ -1102,9 +1101,9 @@ pub struct HudView<'a> {
     pub alive: bool,
     /// A sniper scope is up (the fov is narrow).
     pub scoped: bool,
-    pub eye: Vec3,
+    /// The player's origin (`gHUD.m_vecOrigin`, not the eye): the radar measures from it.
+    pub origin: Vec3,
     pub yaw_deg: f32,
-    pub underwater_tint: Option<[f32; 4]>,
 }
 
 /// The seconds a `ScreenFade` message is shown for, and its colour alpha now (`0..=255`).
@@ -1191,10 +1190,18 @@ pub struct HudAnimState {
 
 impl HudAnimState {
     pub fn step(&mut self, dt: f32, hud: &HudState, now: f64) {
-        self.step_with_pose(dt, hud, now, Vec3::ZERO, 0.0);
+        self.step_with_pose(dt, hud, now, Vec3::ZERO, Vec3::ZERO);
     }
 
-    pub fn step_with_pose(&mut self, dt: f32, hud: &HudState, now: f64, eye: Vec3, yaw_deg: f32) {
+    /// `origin` and `angles` are the player's own: no eye height and no recoil.
+    pub fn step_with_pose(
+        &mut self,
+        dt: f32,
+        hud: &HudState,
+        now: f64,
+        origin: Vec3,
+        angles: Vec3,
+    ) {
         let dt = dt.clamp(0.0, 0.25);
         self.health_fade = (self.health_fade - dt * 20.0).max(0.0);
         self.armor_fade = (self.armor_fade - dt * 20.0).max(0.0);
@@ -1346,33 +1353,7 @@ impl HudAnimState {
         if hud.damage_seq != self.last_damage_seq {
             self.last_damage_seq = hud.damage_seq;
             if let Some(d) = hud.damage {
-                if d.origin == Vec3::ZERO {
-                    self.pain_fades = [0.0; 4];
-                } else if d.health > 0 || d.armor > 0 {
-                    let delta = d.origin - eye;
-                    if delta.length() <= 50.0 {
-                        self.pain_fades = [1.0; 4];
-                    } else {
-                        let dir = delta.normalize();
-                        let yaw = yaw_deg.to_radians();
-                        let fwd = Vec3::new(yaw.cos(), yaw.sin(), 0.0);
-                        let right = Vec3::new(yaw.sin(), -yaw.cos(), 0.0);
-                        let f_dot = dir.dot(fwd);
-                        let r_dot = dir.dot(right);
-                        if f_dot > 0.3 {
-                            self.pain_fades[0] = self.pain_fades[0].max(f_dot);
-                        }
-                        if r_dot > 0.3 {
-                            self.pain_fades[1] = self.pain_fades[1].max(r_dot);
-                        }
-                        if f_dot < -0.3 {
-                            self.pain_fades[2] = self.pain_fades[2].max(-f_dot);
-                        }
-                        if r_dot < -0.3 {
-                            self.pain_fades[3] = self.pain_fades[3].max(-r_dot);
-                        }
-                    }
-                }
+                damage_sides(&d, origin, angles, &mut self.pain_fades);
                 for haz in damage_hazard_slots(d.bits) {
                     if self.hazard_expires.insert(haz, now + 2.0).is_none() {
                         self.hazard_order.push(haz);
@@ -1644,21 +1625,6 @@ fn draw_cs16_hud_impl(
     if first_person_view && hud.scoped {
         draw_sniper_scope(&painter, screen, sprites);
     }
-    if hud.alive
-        && let Some([r, g, b, a]) = hud.underwater_tint
-    {
-        painter.rect_filled(
-            screen,
-            0.0,
-            Color32::from_rgba_unmultiplied(
-                (r * 255.0) as u8,
-                (g * 255.0) as u8,
-                (b * 255.0) as u8,
-                (a * 255.0) as u8,
-            ),
-        );
-    }
-
     // The server's screen fade is the renderer's own full-screen pass (`render/screen_fade.rs`,
     // retail blend states), so neither `hud_draw 0` nor the egui layer can skip or approximate it.
 
@@ -1672,10 +1638,7 @@ fn draw_cs16_hud_impl(
     let flash_on = ((hud.time_sec / 0.1) as i32) % 2 == 0;
 
     if hud.alive {
-        let pain = extras.anim.map_or_else(
-            || compute_damage_quadrants(&state.damage_history, hud.eye, hud.yaw_deg, hud.now),
-            |a| a.pain_fades,
-        );
+        let pain = extras.anim.map_or([0.0; 4], |a| a.pain_fades);
         let cx = screen.center().x;
         let cy = screen.center().y;
         let pain_base = if state.health < 26 {
@@ -3288,7 +3251,7 @@ fn draw_radar_with_extras(
                 Color32::from_rgba_unmultiplied(12, 16, 12, 232),
             );
             if let Some(ov) = extras.overview {
-                let uv = ov.spec.world_to_overview_uv([hud.eye.x, hud.eye.y]);
+                let uv = ov.spec.world_to_overview_uv([hud.origin.x, hud.origin.y]);
                 let span = 0.14f32;
                 let uv_rect = Rect::from_min_max(
                     Pos2::new(
@@ -3353,8 +3316,8 @@ fn draw_radar_with_extras(
     let dot_sz = if box_size_i <= 64 { 1 } else { 2 };
     let half = box_size_i / 2;
     let blip_xy = |pos: Vec3| -> Option<(i32, i32)> {
-        let dx = pos.x - hud.eye.x;
-        let dy = pos.y - hud.eye.y;
+        let dx = pos.x - hud.origin.x;
+        let dy = pos.y - hud.origin.y;
         let d2 = Vec3::new(dx, dy, 0.0);
         let mut rx = d2.dot(right);
         let mut ry = -d2.dot(fwd);
@@ -3391,7 +3354,7 @@ fn draw_radar_with_extras(
         let Some((ix, iy)) = blip_xy(pos) else {
             continue;
         };
-        let dz = pos.z - hud.eye.z;
+        let dz = pos.z - hud.origin.z;
         let attrib = hud.hud.players.get(&slot).map_or(0, |p| p.attrib);
         let is_vip_or_bomb = radar_is_bomb_or_vip_blip(attrib, local_team);
         let (player_dot_sz, [r, g, b, a]) = radar_player_dot_style(is_vip_or_bomb, dot_sz);
@@ -3409,7 +3372,7 @@ fn draw_radar_with_extras(
         let Some((ix, iy)) = blip_xy(*pos) else {
             continue;
         };
-        let dz = pos.z - hud.eye.z;
+        let dz = pos.z - hud.origin.z;
         if *flag == 0 {
             if ((hud.time_sec / 0.15) as i32) % 2 == 0 {
                 draw_radar_dot(painter, ix, iy, dz, dot_sz, 2, 250, 25, 25, 245);
@@ -3431,7 +3394,7 @@ fn draw_radar_with_extras(
                 painter,
                 ix,
                 iy,
-                pos.z - hud.eye.z,
+                pos.z - hud.origin.z,
                 dot_sz,
                 flags,
                 250,
@@ -4161,9 +4124,8 @@ mod tests {
                     weapon_switch_timer: 0.0,
                     alive: true,
                     scoped: false,
-                    eye: Default::default(),
+                    origin: Default::default(),
                     yaw_deg: 0.0,
-                    underwater_tint: None,
                 };
                 let extras = HudExtrasContext {
                     observer_mode,
@@ -4222,9 +4184,8 @@ mod tests {
                 weapon_switch_timer: 0.0,
                 alive,
                 scoped: false,
-                eye: Vec3::ZERO,
+                origin: Vec3::ZERO,
                 yaw_deg: 0.0,
-                underwater_tint: None,
             };
             let extras = HudExtrasContext {
                 hud_draw: true,
@@ -4276,9 +4237,8 @@ mod tests {
                 weapon_switch_timer: 0.0,
                 alive,
                 scoped: false,
-                eye: Vec3::ZERO,
+                origin: Vec3::ZERO,
                 yaw_deg: 0.0,
-                underwater_tint: None,
             };
             let extras = HudExtrasContext {
                 hud_draw: true,
@@ -4376,14 +4336,14 @@ mod tests {
             ..HudState::default()
         };
         let mut anim = HudAnimState::default();
-        anim.step_with_pose(0.016, &hud, 1.0, Vec3::ZERO, 0.0);
+        anim.step_with_pose(0.016, &hud, 1.0, Vec3::ZERO, Vec3::ZERO);
         assert_eq!(anim.pain_fades, [1.0, 1.0, 1.0, 1.0]);
         assert!(anim.hazard_expires.contains_key(&4)); // giDmgFlags[4] = BURN|SLOWBURN
 
         // Decays at dt * 2.0 and snaps to 0.0 when <= 0.4
-        anim.step_with_pose(0.25, &hud, 1.25, Vec3::ZERO, 0.0);
+        anim.step_with_pose(0.25, &hud, 1.25, Vec3::ZERO, Vec3::ZERO);
         assert!((anim.pain_fades[0] - 0.5).abs() < 1e-4);
-        anim.step_with_pose(0.06, &hud, 1.31, Vec3::ZERO, 0.0);
+        anim.step_with_pose(0.06, &hud, 1.31, Vec3::ZERO, Vec3::ZERO);
         assert_eq!(anim.pain_fades, [0.0, 0.0, 0.0, 0.0]);
 
         // Directional threshold 0.3 at distance > 50 and zero origin clears all
@@ -4394,26 +4354,44 @@ mod tests {
             bits: 0,
             origin: Vec3::new(200.0, 0.0, 0.0),
         });
-        anim.step_with_pose(0.016, &hud, 1.4, Vec3::ZERO, 0.0);
+        anim.step_with_pose(0.016, &hud, 1.4, Vec3::ZERO, Vec3::ZERO);
         assert!(anim.pain_fades[0] > 0.99);
         assert_eq!(anim.pain_fades[1], 0.0);
 
         hud.damage_seq = 3;
         hud.damage = Some(cs_clientcore::hud::DamageState {
             armor: 0,
-            health: 0,
+            health: 5,
             bits: 0,
             origin: Vec3::ZERO,
         });
-        anim.step_with_pose(0.016, &hud, 1.5, Vec3::ZERO, 0.0);
+        anim.step_with_pose(0.016, &hud, 1.5, Vec3::ZERO, Vec3::ZERO);
         assert_eq!(anim.pain_fades, [0.0, 0.0, 0.0, 0.0]);
+
+        // The grenade at the player's feet is 53 units from the eye and 36 from the origin.
+        let hit = |origin, angles| {
+            let mut sides = [0.0; 4];
+            let d = cs_clientcore::hud::DamageState {
+                armor: 25,
+                health: 48,
+                bits: 0,
+                origin,
+            };
+            damage_sides(&d, Vec3::new(0.0, 0.0, 36.0), angles, &mut sides);
+            sides
+        };
+        assert_eq!(hit(Vec3::new(1.0, 0.0, 0.0), Vec3::ZERO), [1.0; 4]);
+        // Further away the full view angles count: looking down, a hit from below is in front.
+        let below = Vec3::new(0.0, 0.0, -64.0);
+        assert_eq!(hit(below, Vec3::ZERO), [0.0; 4]);
+        assert!(hit(below, Vec3::new(89.0, 0.0, 0.0))[0] > 0.99);
 
         // Hazard survives past 2.0 s while |sin(2t)|*256 >= 40, and clears in trough.
         let peak_t = 3.0 * std::f64::consts::FRAC_PI_4 + std::f64::consts::PI; // |sin(2t)| = 1.0
-        anim.step_with_pose(0.016, &hud, peak_t, Vec3::ZERO, 0.0);
+        anim.step_with_pose(0.016, &hud, peak_t, Vec3::ZERO, Vec3::ZERO);
         assert!(anim.hazard_expires.contains_key(&4));
         let trough_t = peak_t + std::f64::consts::FRAC_PI_4; // 2*t = 4*pi -> sin = 0
-        anim.step_with_pose(0.016, &hud, trough_t, Vec3::ZERO, 0.0);
+        anim.step_with_pose(0.016, &hud, trough_t, Vec3::ZERO, Vec3::ZERO);
         assert!(anim.hazard_expires.is_empty());
     }
 
@@ -4519,9 +4497,8 @@ mod tests {
             weapon_switch_timer: 0.0,
             alive: true,
             scoped: false,
-            eye,
+            origin: eye,
             yaw_deg: 0.0,
-            underwater_tint: None,
         };
         let extras = HudExtrasContext {
             local_team: Some(local_team),
@@ -4634,9 +4611,8 @@ mod tests {
                 weapon_switch_timer: 0.0,
                 alive: true,
                 scoped: false,
-                eye: Vec3::ZERO,
+                origin: Vec3::ZERO,
                 yaw_deg: 0.0,
-                underwater_tint: None,
             };
             let ctx = egui::Context::default();
             let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 768.0));

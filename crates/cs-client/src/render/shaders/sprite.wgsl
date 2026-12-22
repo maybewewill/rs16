@@ -51,8 +51,8 @@ fn bayer4x4(p: vec2<f32>) -> f32 {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let tex = textureSample(t_frame, s_frame, in.uv);
-    // GL_ALPHA_TEST is on for every sprite (R_DrawSpriteModel): fully transparent texels never write.
-    if tex.a < 0.004 {
+    // The alpha test of every sprite is GL_NOTEQUAL 0 (hw.dll 0x10242cb0, set at 0x1024e680).
+    if tex.a * in.color.a <= 0.0 {
         discard;
     }
     let lit = tex.rgb * in.color.rgb;

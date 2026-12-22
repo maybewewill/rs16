@@ -14,6 +14,7 @@
 //! The Valve HLSDK is read-for-behaviour only and nothing is ported from it.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use cs_assets::spr::SpriteType;
 use cs_pm::collision::{Hull, WorldCollision};
@@ -87,26 +88,6 @@ impl EntRenderMode {
     /// `R_ModelOpaque`: only `kRenderNormal` (`ref/gl/gl_local.h:76`, read 2026-11-23).
     pub fn is_opaque(self) -> bool {
         self == Self::Normal
-    }
-}
-
-/// `R_OpaqueEntity` (`ref/gl/gl_rmain.c:63-77`): solid pass only for `kRenderNormal` with a
-/// renderfx of none, dead player, light multiplier or explode.
-pub fn is_opaque_entity(mode: EntRenderMode, renderfx: u8) -> bool {
-    mode.is_opaque()
-        && matches!(
-            renderfx,
-            RENDERFX_NONE | RENDERFX_DEAD_PLAYER | RENDERFX_LIGHT_MULTIPLIER | RENDERFX_EXPLODE
-        )
-}
-
-/// `R_RankForRenderMode` (`ref/gl/gl_rmain.c:30-42`): tie-break of the translucent sort.
-pub fn render_mode_rank(mode: EntRenderMode) -> u8 {
-    match mode {
-        EntRenderMode::TransTexture => 1,
-        EntRenderMode::TransAdd => 2,
-        EntRenderMode::Glow => 3,
-        _ => 0,
     }
 }
 
@@ -289,6 +270,9 @@ pub struct RenderEntity {
     /// Optional studio attachment anchor `(source_entity, attachment_index)` for muzzleflash
     /// sprites (`source_entity == 0` = local viewmodel, `> 0` = 3rd-person player entity index).
     pub attachment_anchor: Option<(u16, u8)>,
+    /// A `particleman.dll` particle (the clouds of a smoke grenade). The original draws those from
+    /// `HUD_DrawTransparentTriangles` (client.dll `0x1006a7b0`), after all translucent entities.
+    pub particle: bool,
 }
 
 impl RenderEntity {
@@ -326,6 +310,7 @@ impl RenderEntity {
             scroll_speed: 0.0,
             xray_color: None,
             attachment_anchor: None,
+            particle: false,
         }
     }
 }
@@ -389,7 +374,7 @@ pub struct SceneFrame {
     pub entities: Vec<RenderEntity>,
     /// Ground blob shadows for visible live players and hostages (`cl_shadows 1`).
     pub shadows: Vec<StudioShadow>,
-    /// Upright grass, far to near. Drawn after the sorted translucent entities.
+    /// Upright grass, also `particleman.dll` particles.
     pub quads: Vec<SpriteQuad>,
 }
 
@@ -630,7 +615,7 @@ fn collect_brush_colliders_filtered(
         .filter(|e| {
             (e.effects & EF_NODRAW) == 0
                 && e.solid == SOLID_BSP
-                && (!opaque_only || is_opaque_entity(e.rendermode, e.renderfx))
+                && (!opaque_only || e.rendermode.is_opaque())
         })
         .filter_map(|e| {
             let entry = registry.get(e.model)?;
@@ -1036,6 +1021,7 @@ pub fn sprite_quad(
 /// A `*N` brush entity ready to draw.
 #[derive(Debug, Clone)]
 pub struct BrushDraw {
+    pub entity_index: u16,
     pub submodel: u32,
     pub matrix: Mat4,
     pub mode: EntRenderMode,
@@ -1045,11 +1031,13 @@ pub struct BrushDraw {
     /// (`gl_rsurf.c:1773`).
     pub amt: f32,
     pub color: [f32; 3],
-    /// In the solid pass (`R_OpaqueEntity`) rather than the sorted translucent one.
+    /// Render mode 0: drawn with the solid entities, whatever the render effect (`hw.dll`
+    /// `0x10244130`). Everything else goes into the sorted translucent list.
     pub solid: bool,
-    /// Translucent sort key (`R_TransEntityCompare`).
+    /// Key of the translucent list (`hw.dll` `0x101fa580`).
     pub distance_sq: f32,
-    pub rank: u8,
+    /// Place in the frame's entity list, decides between equal keys.
+    pub order: u32,
     pub frame: f32,
     pub scroll_speed: f32,
 }
@@ -1080,7 +1068,7 @@ pub struct StudioDraw {
     pub blend: f32,
     pub solid: bool,
     pub distance_sq: f32,
-    pub rank: u8,
+    pub order: u32,
     pub attached: Option<ModelHandle>,
     pub xray_color: Option<[f32; 3]>,
 }
@@ -1098,31 +1086,63 @@ pub struct SpriteDraw {
     pub renderfx: u8,
     pub color: [f32; 3],
     pub distance_sq: f32,
-    pub rank: u8,
+    pub order: u32,
     pub attachment_anchor: Option<(u16, u8)>,
     /// Explicit corners (a ground shadow): the sprite is stretched over them instead of being
     /// oriented by its type.
     pub quad: Option<[Vec3; 4]>,
 }
 
-/// Draw lists of one frame. `solid_*` are in submission order; translucent and sprite lists are
-/// sorted far to near.
+/// Neighbours of one kind in the translucent list of a frame. The ranges are places in the lists of
+/// [`DrawLists`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransDraw {
+    Brush(Range<usize>),
+    Studio(Range<usize>),
+    Sprite(Range<usize>),
+}
+
+/// Draw lists of one frame. The solid entities are in the order of the frame.
 #[derive(Debug, Clone, Default)]
 pub struct DrawLists {
     pub solid_brush: Vec<BrushDraw>,
+    /// Far to near.
     pub trans_brush: Vec<BrushDraw>,
+    /// The solid models, then the translucent ones far to near.
     pub studio: Vec<StudioDraw>,
+    /// Ground shadows, sprites of render mode 0, translucent sprites far to near, particles far to
+    /// near.
     pub sprites: Vec<SpriteDraw>,
+    /// What is drawn after the solid brushes and models, in order (`hw.dll` `0x101fa870`): the
+    /// brushes, models and sprites with a render mode are one list, far to near.
+    pub trans: Vec<TransDraw>,
 }
 
 impl DrawLists {
-    pub fn solid_studio(&self) -> impl Iterator<Item = &StudioDraw> {
-        self.studio.iter().filter(|s| s.solid)
+    /// How many of the models at the front of `studio` are solid.
+    pub fn solid_studio_count(&self) -> usize {
+        self.studio.iter().take_while(|s| s.solid).count()
     }
 
-    pub fn trans_studio(&self) -> impl Iterator<Item = &StudioDraw> {
-        self.studio.iter().filter(|s| !s.solid)
+    fn push_trans(&mut self, next: TransDraw) {
+        use TransDraw::{Brush, Sprite, Studio};
+        match (self.trans.last_mut(), &next) {
+            (Some(Brush(last)), Brush(n))
+            | (Some(Studio(last)), Studio(n))
+            | (Some(Sprite(last)), Sprite(n))
+                if last.end == n.start =>
+            {
+                last.end = n.end;
+            }
+            _ => self.trans.push(next),
+        }
     }
+}
+
+/// Far to near; of two entities at the same distance the first of the frame comes first (`hw.dll`
+/// `0x101fa580` puts a new entry behind those with the same key).
+fn far_to_near(a: (f32, u32), b: (f32, u32)) -> std::cmp::Ordering {
+    b.0.total_cmp(&a.0).then(a.1.cmp(&b.1))
 }
 
 /// `rendercolor` as 0..1; the engine ignores an all-zero color ("a stupid Valve Hammer Editor
@@ -1139,7 +1159,7 @@ pub fn render_color(c: [u8; 3]) -> [f32; 3] {
     }
 }
 
-/// Split the frame's entities into draw lists (`R_AddEntity` + `R_DrawEntitiesOnList`), updating
+/// Split the frame's entities into draw lists (`hw.dll` `0x10244130`, `0x101fa870`), updating
 /// stateful per-entity fade ramps when a [`FxFadeTracker`] is provided.
 pub fn build_draw_lists_tracked(
     scene: &SceneFrame,
@@ -1147,7 +1167,10 @@ pub fn build_draw_lists_tracked(
     mut tracker: Option<&mut FxFadeTracker>,
 ) -> DrawLists {
     let mut lists = DrawLists::default();
-    for e in &scene.entities {
+    let mut solid_sprites = Vec::new();
+    let mut sorted_sprites = Vec::new();
+    let mut particles = Vec::new();
+    for (order, e) in (0u32..).zip(&scene.entities) {
         if e.effects & EF_NODRAW != 0 {
             continue;
         }
@@ -1166,8 +1189,7 @@ pub fn build_draw_lists_tracked(
                 f32::from(e.renderamt) / 255.0,
             )
         };
-        let solid = is_opaque_entity(e.rendermode, e.renderfx);
-        let rank = render_mode_rank(e.rendermode);
+        let solid = e.rendermode.is_opaque();
         let distance_sq = if matches!(entry.kind, ModelKind::Brush(_))
             && e.rendermode == EntRenderMode::TransAlpha
         {
@@ -1178,6 +1200,7 @@ pub fn build_draw_lists_tracked(
         match entry.kind {
             ModelKind::Brush(n) => {
                 let draw = BrushDraw {
+                    entity_index: e.index,
                     submodel: n,
                     matrix: brush_matrix(e.origin, e.angles),
                     mode: e.rendermode,
@@ -1186,7 +1209,7 @@ pub fn build_draw_lists_tracked(
                     color: render_color(e.rendercolor),
                     solid,
                     distance_sq,
-                    rank,
+                    order,
                     frame: e.frame,
                     scroll_speed: e.scroll_speed,
                 };
@@ -1196,6 +1219,8 @@ pub fn build_draw_lists_tracked(
                     lists.trans_brush.push(draw);
                 }
             }
+            // The original looks at the plain amount here, not at what the effect makes of it.
+            ModelKind::Studio if !solid && e.renderamt == 0 => {}
             ModelKind::Studio => lists.studio.push(StudioDraw {
                 entity_index: e.index,
                 model: e.model,
@@ -1220,11 +1245,18 @@ pub fn build_draw_lists_tracked(
                 blend,
                 solid,
                 distance_sq,
-                rank,
+                order,
                 attached: e.attached,
                 xray_color: e.xray_color,
             }),
-            ModelKind::Sprite => lists.sprites.push(SpriteDraw {
+            ModelKind::Sprite => if e.particle {
+                &mut particles
+            } else if solid {
+                &mut solid_sprites
+            } else {
+                &mut sorted_sprites
+            }
+            .push(SpriteDraw {
                 model: e.model,
                 origin: e.origin,
                 angles: e.angles,
@@ -1235,13 +1267,15 @@ pub fn build_draw_lists_tracked(
                 renderfx: e.renderfx,
                 color: render_color(e.rendercolor),
                 distance_sq,
-                rank,
+                order,
                 attachment_anchor: e.attachment_anchor,
                 quad: None,
             }),
             ModelKind::World | ModelKind::Unknown => {}
         }
     }
+    // The client draws the shadow right after its player (client.dll `0x1004cc00`), so it is there
+    // before the first translucent entity.
     for shadow in &scene.shadows {
         let Some(model) = shadow.sprite else {
             continue;
@@ -1261,28 +1295,12 @@ pub fn build_draw_lists_tracked(
             // modulates the sprite into a dark shadow instead of a white circle.
             color: [0.0; 3],
             distance_sq: (scene.view.origin - shadow.origin).length_squared(),
-            rank: render_mode_rank(EntRenderMode::TransAlpha),
+            order: 0,
             attachment_anchor: None,
             quad: Some(shadow.quad),
         });
     }
-    lists.trans_brush.sort_by(|a, b| {
-        b.distance_sq
-            .total_cmp(&a.distance_sq)
-            .then(a.rank.cmp(&b.rank))
-    });
-    lists.studio.sort_by(|a, b| {
-        b.solid
-            .cmp(&a.solid)
-            .then_with(|| b.distance_sq.total_cmp(&a.distance_sq))
-            .then(a.rank.cmp(&b.rank))
-    });
-    lists.sprites.sort_by(|a, b| {
-        b.distance_sq
-            .total_cmp(&a.distance_sq)
-            .then(a.rank.cmp(&b.rank))
-    });
-    lists.sprites.extend(scene.quads.iter().map(|q| SpriteDraw {
+    particles.extend(scene.quads.iter().map(|q| SpriteDraw {
         model: q.sprite,
         origin: q.origin,
         angles: Vec3::ZERO,
@@ -1293,10 +1311,53 @@ pub fn build_draw_lists_tracked(
         renderfx: RENDERFX_NONE,
         color: q.color,
         distance_sq: (scene.view.origin - q.origin).length_squared(),
-        rank: render_mode_rank(EntRenderMode::TransAlpha),
+        order: u32::MAX,
         attachment_anchor: None,
         quad: Some(q.corners),
     }));
+
+    lists
+        .trans_brush
+        .sort_by(|a, b| far_to_near((a.distance_sq, a.order), (b.distance_sq, b.order)));
+    lists.studio.sort_by(|a, b| {
+        b.solid.cmp(&a.solid).then_with(|| {
+            if a.solid {
+                a.order.cmp(&b.order)
+            } else {
+                far_to_near((a.distance_sq, a.order), (b.distance_sq, b.order))
+            }
+        })
+    });
+    for sprites in [&mut sorted_sprites, &mut particles] {
+        sprites.sort_by(|a, b| far_to_near((a.distance_sq, a.order), (b.distance_sq, b.order)));
+    }
+    lists.sprites.append(&mut solid_sprites);
+    let first_sorted = lists.sprites.len();
+    lists.sprites.append(&mut sorted_sprites);
+    let first_particle = lists.sprites.len();
+    lists.sprites.append(&mut particles);
+
+    let mut sorted: Vec<((f32, u32), TransDraw)> = Vec::new();
+    for (i, d) in lists.trans_brush.iter().enumerate() {
+        sorted.push(((d.distance_sq, d.order), TransDraw::Brush(i..i + 1)));
+    }
+    for (i, d) in lists.studio.iter().enumerate().filter(|(_, d)| !d.solid) {
+        sorted.push(((d.distance_sq, d.order), TransDraw::Studio(i..i + 1)));
+    }
+    let sprites = first_sorted..first_particle;
+    for (i, d) in sprites.clone().zip(&lists.sprites[sprites]) {
+        sorted.push(((d.distance_sq, d.order), TransDraw::Sprite(i..i + 1)));
+    }
+    sorted.sort_by(|a, b| far_to_near(a.0, b.0));
+    if first_sorted > 0 {
+        lists.push_trans(TransDraw::Sprite(0..first_sorted));
+    }
+    for (_, next) in sorted {
+        lists.push_trans(next);
+    }
+    if first_particle < lists.sprites.len() {
+        lists.push_trans(TransDraw::Sprite(first_particle..lists.sprites.len()));
+    }
     lists
 }
 
@@ -1847,22 +1908,6 @@ mod tests {
     }
 
     #[test]
-    fn opaque_entity_rules() {
-        use EntRenderMode::*;
-        assert!(is_opaque_entity(Normal, RENDERFX_NONE));
-        assert!(is_opaque_entity(Normal, RENDERFX_DEAD_PLAYER));
-        assert!(is_opaque_entity(Normal, RENDERFX_EXPLODE));
-        assert!(is_opaque_entity(Normal, RENDERFX_LIGHT_MULTIPLIER));
-        assert!(!is_opaque_entity(Normal, RENDERFX_PULSE_SLOW));
-        assert!(!is_opaque_entity(Normal, RENDERFX_HOLOGRAM));
-        assert!(
-            !is_opaque_entity(TransAlpha, RENDERFX_NONE),
-            "gl_local.h:76"
-        );
-        assert!(!is_opaque_entity(TransAdd, RENDERFX_NONE));
-    }
-
-    #[test]
     fn precache_list_is_capped_at_u16() {
         let names: Vec<String> = (0..70_000).map(|i| format!("models/m{i}.mdl")).collect();
         let r = ModelRegistry::from_precache(&names);
@@ -2053,6 +2098,7 @@ mod tests {
             2,
             "a Normal entity with a pulse fx is still drawn"
         );
+        assert_eq!(l.solid_studio_count(), 2, "with the solid ones");
         assert_eq!(l.sprites.len(), 2);
         assert!(l.sprites[0].distance_sq > l.sprites[1].distance_sq);
         assert_eq!(l.sprites[0].scale, 1.0, "scale 0 means 1");
@@ -2096,6 +2142,111 @@ mod tests {
         let l = build_draw_lists(&scene, &r);
         assert_eq!(l.trans_brush[0].submodel, 1, "far centre first");
         assert_eq!(l.trans_brush[0].distance_sq, 1_000_000.0);
+    }
+
+    fn see_through(index: u16, model: ModelHandle, x: f32) -> RenderEntity {
+        let mut e = RenderEntity::new(index, model, Vec3::new(x, 0.0, 0.0));
+        e.rendermode = EntRenderMode::TransTexture;
+        e.renderamt = 100;
+        e
+    }
+
+    fn trans_of(entities: Vec<RenderEntity>, eye_x: f32) -> Vec<TransDraw> {
+        let scene = SceneFrame {
+            quads: Vec::new(),
+            time: 0.0,
+            view: ViewBasis::from_angles(Vec3::new(eye_x, 0.0, 0.0), Vec3::ZERO),
+            entities,
+            shadows: Vec::new(),
+        };
+        build_draw_lists(&scene, &registry()).trans
+    }
+
+    /// `hw.dll` `0x101fa580`: brushes, models and sprites share one list.
+    #[test]
+    fn translucent_kinds_are_one_list_far_to_near() {
+        use TransDraw::{Brush, Sprite, Studio};
+        let r = registry();
+        let [glass, model, puff] = [2, 4, 5].map(|i| r.resolve(i).unwrap());
+        let row = vec![
+            see_through(1, puff, 100.0),
+            see_through(2, glass, 200.0),
+            see_through(3, model, 300.0),
+        ];
+        assert_eq!(
+            trans_of(row.clone(), 0.0),
+            [Studio(0..1), Brush(0..1), Sprite(0..1)]
+        );
+        assert_eq!(
+            trans_of(row.clone(), 1000.0),
+            [Sprite(0..1), Brush(0..1), Studio(0..1)]
+        );
+        // From between them the glass, 60 units away, is the nearest.
+        assert_eq!(
+            trans_of(row.clone(), 260.0),
+            [Sprite(0..1), Brush(0..1), Studio(0..1)]
+        );
+        assert_eq!(
+            trans_of(row, 190.0),
+            [Studio(0..1), Sprite(0..1), Brush(0..1)]
+        );
+        // Neighbours of one kind stay together, those of another kind split them.
+        assert_eq!(
+            trans_of(
+                vec![
+                    see_through(1, puff, 100.0),
+                    see_through(2, puff, 150.0),
+                    see_through(3, glass, 200.0),
+                    see_through(4, puff, 250.0),
+                ],
+                0.0
+            ),
+            [Sprite(0..1), Brush(0..1), Sprite(1..3)]
+        );
+    }
+
+    #[test]
+    fn translucent_list_ties_alpha_tested_brushes_and_the_sprites_outside_it() {
+        use TransDraw::{Brush, Sprite, Studio};
+        let r = registry();
+        let [glass, model, puff] = [2, 4, 5].map(|i| r.resolve(i).unwrap());
+        // At the same distance the first of the frame is drawn first.
+        assert_eq!(
+            trans_of(
+                vec![see_through(1, model, 100.0), see_through(2, glass, 100.0)],
+                0.0
+            ),
+            [Studio(0..1), Brush(0..1)]
+        );
+        assert_eq!(
+            trans_of(
+                vec![see_through(1, glass, 100.0), see_through(2, model, 100.0)],
+                0.0
+            ),
+            [Brush(0..1), Studio(0..1)]
+        );
+        // A brush of mode 4 comes first even right before the eye.
+        let mut grate = see_through(1, glass, 10.0);
+        grate.rendermode = EntRenderMode::TransAlpha;
+        assert_eq!(
+            trans_of(vec![see_through(2, model, 900.0), grate], 0.0),
+            [Brush(0..1), Studio(0..1)]
+        );
+        // A sprite of mode 0 comes before the list and a particle after it, wherever they are.
+        let mut solid = see_through(1, puff, 10.0);
+        solid.rendermode = EntRenderMode::Normal;
+        solid.renderfx = RENDERFX_PULSE_SLOW;
+        let mut cloud = see_through(2, puff, 900.0);
+        cloud.particle = true;
+        assert_eq!(
+            trans_of(vec![cloud, solid, see_through(3, glass, 100.0)], 0.0),
+            [Sprite(0..1), Brush(0..1), Sprite(1..2)]
+        );
+        // A model without any opacity is left out, whatever its render effect.
+        let mut faint = see_through(1, model, 100.0);
+        faint.renderamt = 0;
+        faint.renderfx = RENDERFX_HOLOGRAM;
+        assert_eq!(trans_of(vec![faint], 0.0), []);
     }
 
     #[test]

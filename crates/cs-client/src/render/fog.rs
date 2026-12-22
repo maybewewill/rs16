@@ -64,10 +64,18 @@ pub fn fog_application(class: FogDrawClass) -> FogApplication {
     }
 }
 
-/// `[r, g, b, density]` for a draw's fog uniform.
+/// Linear fog in the view of a player under water (hw.dll 0x10244130), from the bytes of
+/// `cs_assets::bsp::RenderBatch::water_fog`. The density is negative: `-1 / end`.
+pub fn water_fog([r, g, b, density]: [u8; 4]) -> ([f32; 3], f32) {
+    let end = 1536.0 - 4.0 * f32::from(density);
+    ([r, g, b].map(|c| f32::from(c) / 255.0), -1.0 / end)
+}
+
+/// `[r, g, b, density]` for a draw's fog uniform; a negative density is linear fog, see
+/// [`water_fog`].
 pub fn fog_uniform(fog: Option<([f32; 3], f32)>, app: FogApplication) -> [f32; 4] {
     match (fog, app) {
-        (Some((rgb, density)), FogApplication::Mix) if density > 0.0 => {
+        (Some((rgb, density)), FogApplication::Mix) if density != 0.0 => {
             [rgb[0], rgb[1], rgb[2], density]
         }
         _ => [0.0, 0.0, 0.0, 0.0],
@@ -142,6 +150,18 @@ impl FogSync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The palette of `!3dmicewater` (de_survivor).
+    #[test]
+    fn water_fog_is_linear_and_keeps_its_colour() {
+        let (rgb, density) = water_fog([39, 90, 115, 42]);
+        assert_eq!(rgb.map(|c| (c * 255.0).round()), [39.0, 90.0, 115.0]);
+        assert!((density + 1.0 / 1368.0).abs() < 1e-9);
+        assert_eq!(
+            fog_uniform(Some((rgb, density)), FogApplication::Mix)[3],
+            density
+        );
+    }
 
     const FOG: Option<([f32; 3], f32)> = Some(([0.5, 0.4, 0.3], 0.002));
 

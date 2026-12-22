@@ -477,7 +477,6 @@ pub fn draw_tracker_button_rect(
             Sense::hover()
         },
     );
-    if enabled {}
     let down = enabled && resp.is_pointer_button_down_on();
     let bg = if !enabled {
         tc.palette.control_bg
@@ -1703,7 +1702,6 @@ pub fn draw_tracker_radio_button_rect(
             Sense::hover()
         },
     );
-    if enabled {}
     let clicked = enabled && resp.clicked();
 
     let s = tc.scale;

@@ -52,9 +52,8 @@ fn hud_shape_count(vfs: &Vfs, pickups: &[Option<PickupHistoryEntry>]) -> usize {
             weapon_switch_timer: 0.0,
             alive: true,
             scoped: false,
-            eye: Vec3::ZERO,
+            origin: Vec3::ZERO,
             yaw_deg: 0.0,
-            underwater_tint: None,
         };
         let extras = HudExtrasContext {
             pickup_history: pickups,

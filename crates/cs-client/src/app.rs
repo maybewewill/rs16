@@ -3911,14 +3911,13 @@ impl Cs16App {
             self.spec_check_inset(inputs.now);
             self.spec_check_director();
             let hud_now = self.session.now();
-            let eye = if has_view {
-                self.frame_view.eye
+            let origin = if has_view {
+                self.frame_view.player_origin
             } else {
                 self.camera.position
             };
-            let yaw_deg = self.camera.yaw_deg;
             self.session
-                .with_hud(|h| self.hud_anim.step_with_pose(dt, h, hud_now, eye, yaw_deg));
+                .with_hud(|h| self.hud_anim.step_with_pose(dt, h, hud_now, origin, angles));
         }
 
         if has_view {
@@ -4306,9 +4305,8 @@ impl Cs16App {
                     weapon_switch_timer: 0.0,
                     alive,
                     scoped,
-                    eye: v.eye,
+                    origin: v.player_origin,
                     yaw_deg: self.camera.yaw_deg,
-                    underwater_tint: v.underwater_tint,
                 };
                 draw_cs16_hud_with_runtime(
                     &rt.egui_ctx,
@@ -4419,7 +4417,7 @@ impl Cs16App {
                                         position: pose.eye,
                                         pitch_deg: finite_or(pose.angles.x, 0.0).clamp(-89.0, 89.0),
                                         yaw_deg: finite_or(pose.angles.y, 0.0).rem_euclid(360.0),
-                                        roll_deg: 0.0,
+                                        roll_deg: finite_or(pose.angles.z, 0.0),
                                     },
                                     width: pw,
                                     height: ph,
@@ -5158,7 +5156,7 @@ impl Cs16App {
                 render_cam.roll_deg = 0.0;
             }
             let base_fov = finite_or(v.fov, default_fov).clamp(10.0, 150.0);
-            fov = (base_fov + finite_or(v.underwater_fov_delta, 0.0)).clamp(10.0, 150.0);
+            fov = base_fov.clamp(10.0, 150.0);
             let zoom_ratio = finite_or(self.cvars.get_f32("zoom_sensitivity_ratio"), 1.2).max(0.0);
             sensitivity_scale = compute_zoom_sens_scale(base_fov, default_fov, zoom_ratio);
             if let Some(vm) = &v.viewmodel {
@@ -5272,6 +5270,7 @@ impl Cs16App {
             debug_mode,
             time_sec: cs_client::render::scene::effective_render_time(scene_time, time_sec),
             fog,
+            underwater: self.frame_view.waterlevel > 2,
         };
         if let Some(ov) = &self.headless_camera_override {
             render_cam = ov.clone();

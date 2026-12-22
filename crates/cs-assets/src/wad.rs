@@ -107,6 +107,16 @@ impl WadArchive {
         names
     }
 
+    /// The bytes of the texture `name`, as [`decode_miptex`] takes them.
+    pub fn miptex(&self, name: &str) -> Option<&[u8]> {
+        let entry = self.entries.get(&name.to_ascii_lowercase())?;
+        if entry.entry_type != MIPTEX_TYPE {
+            return None;
+        }
+        self.data
+            .get(entry.offset..entry.offset.checked_add(entry.size)?)
+    }
+
     pub fn decode_texture(&self, name: &str) -> Result<Option<DecodedTexture>, WadError> {
         let Some(entry) = self.entries.get(&name.to_ascii_lowercase()) else {
             return Ok(None);
@@ -140,9 +150,8 @@ impl WadArchive {
         decode_qpic(&entry.name, slice).map(Some)
     }
 
-    /// Decode a decal entry (`decals.wad` / `tempdecal.wad` / `pldecal.wad`): handles both
-    /// GoldSrc index-alpha monochrome decals (`palette[255]` tint, `idx` alpha) and blue-keyed
-    /// custom player sprays (`palette[255] == [0, 0, 255]`).
+    /// Decode a decal entry (`decals.wad` / `tempdecal.wad` / `pldecal.wad`), see
+    /// [`decode_decal_miptex`].
     pub fn decode_decal(&self, name: &str) -> Result<Option<DecodedTexture>, WadError> {
         let Some(entry) = self.entries.get(&name.to_ascii_lowercase()) else {
             return Ok(None);
@@ -159,7 +168,10 @@ impl WadArchive {
     }
 }
 
-/// Decode a GoldSrc decal `MipTex` block into RGBA8.
+/// Decode a GoldSrc decal `MipTex` block into RGBA8, like `Draw_MiptexTexture` (hw.dll
+/// `0x1023b6c0`): the last palette colour is the tint and the pixel index the alpha, unless that
+/// colour is pure blue, which makes index 255 a hole in an ordinary picture. The name of the
+/// texture does not matter: the one of a player's spray is `LOGO`, without a `{`.
 pub fn decode_decal_miptex(slice: &[u8]) -> Result<DecodedTexture, WadError> {
     if slice.len() < 40 {
         return Err(WadError::Truncated("decal miptex header"));
@@ -220,36 +232,24 @@ pub fn decode_decal_miptex(slice: &[u8]) -> Result<DecodedTexture, WadError> {
     let indices = &slice[off0..off0 + pixel_count];
     let mut rgba = Vec::with_capacity(pixel_count * 4);
     let is_blue_key_spray = key_rgb == [0, 0, 255];
-    let is_index_alpha = name.starts_with('{') && !is_blue_key_spray;
 
     for &idx in indices {
-        if is_blue_key_spray {
-            if idx == 255 {
-                rgba.extend_from_slice(&[0, 0, 0, 0]);
-            } else {
-                let ci = (idx as usize).min(last);
-                let b = ci * 3;
-                rgba.extend_from_slice(&[palette[b], palette[b + 1], palette[b + 2], 255]);
-            }
-        } else if is_index_alpha {
-            // GoldSrc `decals.wad` `{`-decals store alpha in pixel index and RGB in palette[255].
+        if !is_blue_key_spray {
             rgba.extend_from_slice(&[key_rgb[0], key_rgb[1], key_rgb[2], idx]);
-        } else if name.starts_with('{') && idx == 255 {
+        } else if idx == 255 {
             rgba.extend_from_slice(&[0, 0, 0, 0]);
         } else {
-            let ci = (idx as usize).min(last);
-            let b = ci * 3;
+            let b = (idx as usize).min(last) * 3;
             rgba.extend_from_slice(&[palette[b], palette[b + 1], palette[b + 2], 255]);
         }
     }
 
-    let alpha_test = name.starts_with('{');
     Ok(DecodedTexture {
         name,
         width,
         height,
         rgba,
-        alpha_test,
+        alpha_test: true,
     })
 }
 
@@ -285,6 +285,16 @@ pub fn decode_qpic(name: &str, slice: &[u8]) -> Result<DecodedTexture, WadError>
         rgba,
         alpha_test: true,
     })
+}
+
+/// The palette of a `MipTex` block, three bytes for each colour.
+pub fn miptex_palette(slice: &[u8]) -> Option<&[u8]> {
+    let word = |at| read_u32_le(slice, at).ok().map(|v| v as usize);
+    let mip3 = (word(16)? / 8).max(1).checked_mul((word(20)? / 8).max(1))?;
+    let at = word(36)?.checked_add(mip3)?;
+    let head = slice.get(at..at.checked_add(2)?)?;
+    let len = usize::from(u16::from_le_bytes([head[0], head[1]])) * 3;
+    slice.get(at + 2..at + 2 + len)
 }
 
 /// Decode a GoldSrc `MipTex` block (either from a WAD3 entry or embedded inside BSP `LUMP_TEXTURES`).

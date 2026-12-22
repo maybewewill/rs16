@@ -111,6 +111,7 @@ fn render_sum(
         debug_mode: 0.0,
         wave_height: 0.0,
         fog: None,
+        map_fog: None,
         r_vis: true,
         lights: GpuLightsUniform::default(),
     };

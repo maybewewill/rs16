@@ -11,6 +11,7 @@
 //!   and configurable MSAA (`1 | 4`).
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use cs_assets::gamma::{GammaTables, GoldSrcGammaConfig};
@@ -81,14 +82,20 @@ fn vs_main(in: VsIn) -> VsOut {
     return out;
 }
 
+// How much of the colour is left in the fog: GL_EXP2 with a positive density, linear from 0 to
+// -1 / density with a negative one. It counts the depth of the view like the shaders of the
+// original (vs_world.vert), not the distance.
+fn fog_part(world_pos: vec3<f32>, density: f32) -> f32 {
+    let z = abs((u.view_proj * vec4<f32>(world_pos, 1.0)).w) * density;
+    return clamp(select(1.0 + z, exp(-z * z), density > 0.0), 0.0, 1.0);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var rgb = in.color.rgb;
-    if u.fog_color_density.w > 0.0 {
-        let cam_dist = length(in.world_pos - u.camera_pos.xyz);
-        let fd = cam_dist * u.fog_color_density.w;
-        let f = exp(-(fd * fd));
-        rgb = mix(u.fog_color_density.rgb, rgb, clamp(f, 0.0, 1.0));
+    if u.fog_color_density.w != 0.0 {
+        let f = fog_part(in.world_pos, u.fog_color_density.w);
+        rgb = mix(u.fog_color_density.rgb, rgb, f);
     }
     return vec4<f32>(rgb, in.color.a);
 }
@@ -641,11 +648,8 @@ fn build_cached_gpu_model(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MdlPipelineKind {
     Opaque,
-    /// Alpha blend, no depth write (`kRenderTransColor`).
+    /// Alpha blend with depth write: every render mode but 0 and 5 (`hw.dll` `0x101f8e10`).
     Alpha,
-    /// Alpha blend with depth write (`kRenderTransTexture`, `kRenderGlow`, `kRenderTransAlpha`:
-    /// retail `glDepthMask(GL_TRUE)` with `GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA`).
-    AlphaDepth,
     Additive,
     XRay,
 }
@@ -682,7 +686,6 @@ impl MdlCullMode {
 struct MdlPipelineSet {
     opaque: wgpu::RenderPipeline,
     alpha: wgpu::RenderPipeline,
-    alpha_depth: wgpu::RenderPipeline,
     additive: wgpu::RenderPipeline,
     xray: wgpu::RenderPipeline,
 }
@@ -693,7 +696,6 @@ impl MdlPipelineSet {
         match kind {
             MdlPipelineKind::Opaque => &self.opaque,
             MdlPipelineKind::Alpha => &self.alpha,
-            MdlPipelineKind::AlphaDepth => &self.alpha_depth,
             MdlPipelineKind::Additive => &self.additive,
             MdlPipelineKind::XRay => &self.xray,
         }
@@ -702,6 +704,8 @@ impl MdlPipelineSet {
 
 #[derive(Clone, Copy)]
 struct PreparedDraw {
+    /// Place of the model in the instances of the pass.
+    instance: usize,
     model_id: u32,
     bodypart_idx: u16,
     submodel_idx: u16,
@@ -733,8 +737,8 @@ fn pack_elight_uniforms(
 const SHELL_CHROME_SPRITE: &str = "sprites/shellchrome.spr";
 
 /// How one studio mesh draws for an entity render mode (retail `R_SetRenderMode` for studio
-/// models: modes 2/3/4 alpha-blend with depth writes, mode 5 blends additively without depth
-/// writes, mode 1 is a `GL_ALPHA` texture environment) plus its fog class.
+/// models: modes 1 to 4 alpha-blend with depth writes, mode 1 with a `GL_ALPHA` texture
+/// environment, mode 5 blends additively without depth writes) plus its fog class.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct StudioDrawState {
     /// `ent_mode` of `mdl.wgsl`.
@@ -773,10 +777,8 @@ fn studio_draw_state(
         EntRenderMode::Normal if additive_tex => (0.0, MdlPipelineKind::Additive, 1.0),
         EntRenderMode::Normal => (0.0, MdlPipelineKind::Opaque, 1.0),
         EntRenderMode::TransColor => (1.0, MdlPipelineKind::Alpha, renderamt),
-        EntRenderMode::TransTexture | EntRenderMode::Glow => {
-            (4.0, MdlPipelineKind::AlphaDepth, blend)
-        }
-        EntRenderMode::TransAlpha => (3.0, MdlPipelineKind::AlphaDepth, blend),
+        EntRenderMode::TransTexture | EntRenderMode::Glow => (4.0, MdlPipelineKind::Alpha, blend),
+        EntRenderMode::TransAlpha => (3.0, MdlPipelineKind::Alpha, blend),
         EntRenderMode::TransAdd => (2.0, MdlPipelineKind::Additive, blend),
     };
     StudioDrawState {
@@ -1302,12 +1304,6 @@ fn create_mdl_pipeline_set(
         opaque: make_pipe("mdl_opaque", None, true, wgpu::CompareFunction::LessEqual),
         alpha: make_pipe(
             "mdl_alpha",
-            Some(wgpu::BlendState::ALPHA_BLENDING),
-            false,
-            wgpu::CompareFunction::LessEqual,
-        ),
-        alpha_depth: make_pipe(
-            "mdl_alpha_depth",
             Some(wgpu::BlendState::ALPHA_BLENDING),
             true,
             wgpu::CompareFunction::LessEqual,
@@ -2016,7 +2012,7 @@ impl MdlRenderer {
         let uniform_stride = self.uniform_stride as usize;
         let bone_align = self.bone_align;
 
-        for inst in instances {
+        for (instance, inst) in instances.iter().enumerate() {
             let Some(model_id) = self.ensure_loaded(device, queue, vfs, inst.model_path, tex_cfg)
             else {
                 continue;
@@ -2234,6 +2230,7 @@ impl MdlRenderer {
 
                         let cull_mode = MdlCullMode::for_draw(mirrored, tex_flags);
                         self.prepared_draws.push(PreparedDraw {
+                            instance,
                             model_id: m_id,
                             bodypart_idx: bi as u16,
                             submodel_idx: sub_idx as u16,
@@ -2262,6 +2259,7 @@ impl MdlRenderer {
                                 .copy_from_slice(x_raw);
 
                             self.prepared_draws.push(PreparedDraw {
+                                instance,
                                 model_id: m_id,
                                 bodypart_idx: bi as u16,
                                 submodel_idx: sub_idx as u16,
@@ -2378,7 +2376,7 @@ impl MdlRenderer {
         pass: &mut wgpu::RenderPass<'a>,
         prepared: &PreparedMdlPass,
     ) -> usize {
-        self.draw_filtered(pass, prepared, |_| true)
+        self.draw_filtered(pass, prepared, 0..usize::MAX, |_| true)
     }
 
     /// Upload feathered octagonal studio blob shadows (`cl_shadows 1`) for the current frame.
@@ -2456,40 +2454,17 @@ impl MdlRenderer {
         1
     }
 
-    pub fn draw_opaque<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, prepared: &PreparedMdlPass) {
-        let _ = self.draw_opaque_counted(pass, prepared);
-    }
-
-    pub(crate) fn draw_opaque_counted<'a>(
+    /// The models at these places of the prepared instances, each with its additive meshes and its
+    /// glow shell.
+    pub(crate) fn draw_instances_counted<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
         prepared: &PreparedMdlPass,
+        instances: Range<usize>,
     ) -> usize {
-        self.draw_filtered(pass, prepared, |k| k == MdlPipelineKind::Opaque)
+        self.draw_filtered(pass, prepared, instances, |k| k != MdlPipelineKind::XRay)
     }
 
-    pub fn draw_translucent<'a>(
-        &'a self,
-        pass: &mut wgpu::RenderPass<'a>,
-        prepared: &PreparedMdlPass,
-    ) {
-        let _ = self.draw_translucent_counted(pass, prepared);
-    }
-
-    pub(crate) fn draw_translucent_counted<'a>(
-        &'a self,
-        pass: &mut wgpu::RenderPass<'a>,
-        prepared: &PreparedMdlPass,
-    ) -> usize {
-        self.draw_filtered(pass, prepared, |k| {
-            matches!(
-                k,
-                MdlPipelineKind::Alpha | MdlPipelineKind::AlphaDepth | MdlPipelineKind::Additive
-            )
-        })
-    }
-
-    /// Draw wall-occluded X-Ray player silhouettes (`CompareFunction::Greater`, no depth write).
     pub fn draw_xray<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, prepared: &PreparedMdlPass) {
         let _ = self.draw_xray_counted(pass, prepared);
     }
@@ -2502,13 +2477,16 @@ impl MdlRenderer {
         if prepared.xray_draws == 0 {
             return 0;
         }
-        self.draw_filtered(pass, prepared, |k| k == MdlPipelineKind::XRay)
+        self.draw_filtered(pass, prepared, 0..usize::MAX, |k| {
+            k == MdlPipelineKind::XRay
+        })
     }
 
     fn draw_filtered<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
         prepared: &PreparedMdlPass,
+        instances: Range<usize>,
         pred: fn(MdlPipelineKind) -> bool,
     ) -> usize {
         if prepared.total_draws == 0 || self.prepared_draws.is_empty() {
@@ -2520,7 +2498,13 @@ impl MdlRenderer {
         let mut last_bone_offset: Option<u32> = None;
         let mut last_tex: Option<(u32, u16)> = None;
 
-        for d in &self.prepared_draws {
+        let first = self
+            .prepared_draws
+            .partition_point(|d| d.instance < instances.start);
+        let draws = self.prepared_draws[first..]
+            .iter()
+            .take_while(|d| d.instance < instances.end);
+        for d in draws {
             if !pred(d.pipe_kind) {
                 continue;
             }
@@ -3530,7 +3514,7 @@ mod tests {
                 }),
                 ..Default::default()
             });
-            let opaque_calls = mdl_r.draw_opaque_counted(&mut pass, &prep);
+            let opaque_calls = mdl_r.draw_instances_counted(&mut pass, &prep, 0..usize::MAX);
             let xray_calls = mdl_r.draw_xray_counted(&mut pass, &prep);
             assert!(opaque_calls >= 2);
             assert_eq!(xray_calls, prep.xray_draw_count());
@@ -3844,7 +3828,7 @@ mod gap_146_147_tests {
             EntRenderMode::TransAlpha,
         ] {
             let s = studio_draw_state(mode, 0.5, 0.4, false, false);
-            assert_eq!(s.pipe_kind, MdlPipelineKind::AlphaDepth, "{mode:?}");
+            assert_eq!(s.pipe_kind, MdlPipelineKind::Alpha, "{mode:?}");
             assert_eq!(s.alpha, 0.4);
         }
         let add = studio_draw_state(EntRenderMode::TransAdd, 0.5, 0.4, false, false);

@@ -20,7 +20,7 @@ use crate::render::lighting::{
 };
 use crate::render::scene::{
     EF_NODRAW, EntRenderMode, ModelKind, ModelRegistry, RenderEntity, brush_matrix,
-    is_opaque_entity, world_to_brush_local,
+    world_to_brush_local,
 };
 
 #[repr(C)]
@@ -137,7 +137,7 @@ fn fill_brush_entity_lookup(
                     origin: e.origin,
                     angles: e.angles,
                     matrix: brush_matrix(e.origin, e.angles),
-                    translucent: !is_opaque_entity(e.rendermode, e.renderfx),
+                    translucent: !e.rendermode.is_opaque(),
                     color,
                     lit,
                 },
@@ -238,7 +238,8 @@ pub struct DecalRenderer {
     next_order: u64,
     world_batches: Vec<(u32, u32, u32)>,
     solid_entity_batches: Vec<(u32, u32, u32)>,
-    trans_entity_batches: Vec<(u32, u32, u32)>,
+    /// With the number of the brush entity the decals lie on.
+    trans_entity_batches: Vec<(u16, (u32, u32, u32))>,
     scratch_verts: Vec<DecalGpuVertex>,
     scratch_brush_lookup: HashMap<u16, BrushEntityTransform>,
     dirty_vbuf: bool,
@@ -1021,16 +1022,22 @@ impl DecalRenderer {
             let first = self.scratch_verts.len() as u32;
             transform_decal_vertices(&d.local_verts, &d.brush, &mut self.scratch_verts);
             let count = self.scratch_verts.len() as u32 - first;
-            let batches = if d.entity_index == 0 {
-                &mut self.world_batches
+            let next = (d.tex_id, first, count);
+            let last = if d.entity_index == 0 {
+                self.world_batches.last_mut()
             } else if d.brush.translucent {
-                &mut self.trans_entity_batches
+                self.trans_entity_batches
+                    .last_mut()
+                    .filter(|(entity, _)| *entity == d.entity_index)
+                    .map(|(_, batch)| batch)
             } else {
-                &mut self.solid_entity_batches
+                self.solid_entity_batches.last_mut()
             };
-            match batches.last_mut() {
+            match last {
                 Some(last) if last.0 == d.tex_id && last.1 + last.2 == first => last.2 += count,
-                _ => batches.push((d.tex_id, first, count)),
+                _ if d.entity_index == 0 => self.world_batches.push(next),
+                _ if d.brush.translucent => self.trans_entity_batches.push((d.entity_index, next)),
+                _ => self.solid_entity_batches.push(next),
             }
         }
         if self.scratch_verts.len() > self.vertex_cap {
@@ -1055,9 +1062,9 @@ impl DecalRenderer {
     }
 
     pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
-        let _ = self.draw_batch_list(pass, &self.world_batches);
-        let _ = self.draw_batch_list(pass, &self.solid_entity_batches);
-        let _ = self.draw_batch_list(pass, &self.trans_entity_batches);
+        let _ = self.draw_batch_list(pass, self.world_batches.iter());
+        let _ = self.draw_batch_list(pass, self.solid_entity_batches.iter());
+        let _ = self.draw_batch_list(pass, self.trans_entity_batches.iter().map(|(_, b)| b));
     }
 
     pub fn draw_world<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
@@ -1068,34 +1075,34 @@ impl DecalRenderer {
         let _ = self.draw_solid_entities_counted(pass);
     }
 
-    pub fn draw_trans_entities<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
-        let _ = self.draw_trans_entities_counted(pass);
-    }
-
     pub(crate) fn draw_world_counted<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) -> usize {
-        self.draw_batch_list(pass, &self.world_batches)
+        self.draw_batch_list(pass, self.world_batches.iter())
     }
 
     pub(crate) fn draw_solid_entities_counted<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
     ) -> usize {
-        self.draw_batch_list(pass, &self.solid_entity_batches)
+        self.draw_batch_list(pass, self.solid_entity_batches.iter())
     }
 
-    pub(crate) fn draw_trans_entities_counted<'a>(
+    /// The decals of one translucent brush, drawn right after it.
+    pub(crate) fn draw_trans_entity_counted<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
+        entity_index: u16,
     ) -> usize {
-        self.draw_batch_list(pass, &self.trans_entity_batches)
+        let own = |(entity, batch): &'a (u16, _)| (*entity == entity_index).then_some(batch);
+        self.draw_batch_list(pass, self.trans_entity_batches.iter().filter_map(own))
     }
 
     fn draw_batch_list<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
-        batches: &[(u32, u32, u32)],
+        batches: impl Iterator<Item = &'a (u32, u32, u32)>,
     ) -> usize {
-        let Some(light) = self.light_bg.as_ref().filter(|_| !batches.is_empty()) else {
+        let mut batches = batches.peekable();
+        let Some(light) = self.light_bg.as_ref().filter(|_| batches.peek().is_some()) else {
             return 0;
         };
         let mut draw_calls = 0usize;

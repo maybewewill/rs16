@@ -56,6 +56,14 @@ fn bayer4x4(p: vec2<f32>) -> f32 {
     return m[y * 4 + x] / 16.0;
 }
 
+// How much of the colour is left in the fog: GL_EXP2 with a positive density, linear from 0 to
+// -1 / density with a negative one. It counts the depth of the view like the shaders of the
+// original (vs_world.vert), not the distance.
+fn fog_part(world_pos: vec3<f32>, density: f32) -> f32 {
+    let z = abs((u.view_proj * vec4<f32>(world_pos, 1.0)).w) * density;
+    return clamp(select(1.0 + z, exp(-z * z), density > 0.0), 0.0, 1.0);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let tex = textureSample(t_decal, s_decal, in.uv);
@@ -72,11 +80,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         rgb = clamp(floor(rgb * steps + vec3<f32>(d)) / steps, vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
-    if u.fog_color_density.w > 0.0 {
-        let cam_dist = length(in.world_pos - u.camera_pos.xyz);
-        let fd = cam_dist * u.fog_color_density.w;
-        let f = exp(-(fd * fd));
-        rgb = mix(u.fog_color_density.rgb, rgb, clamp(f, 0.0, 1.0));
+    if u.fog_color_density.w != 0.0 {
+        let f = fog_part(in.world_pos, u.fog_color_density.w);
+        rgb = mix(u.fog_color_density.rgb, rgb, f);
     }
 
     return vec4<f32>(rgb, tex.a * in.color.a);

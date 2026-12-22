@@ -13,6 +13,8 @@ use cs_clientcore::hud::DamageState;
 use egui::{Color32, Pos2, Rect, Stroke, TextureHandle, Vec2};
 use glam::Vec3;
 
+use crate::render::scene::angle_vectors;
+
 /// Damage bitflags (`const.h` / ReGameDLL `DMG_*`).
 pub const DMG_CRUSH: u32 = 1 << 0;
 pub const DMG_BURN: u32 = 1 << 3;
@@ -238,44 +240,31 @@ pub fn format_status_bar(
     Some((color_kind, clean))
 }
 
-/// Active directional damage intensities `[front, right, back, left]` in `0.0..=1.0`.
-pub fn compute_damage_quadrants(
-    history: &std::collections::VecDeque<(DamageState, f64)>,
-    eye: Vec3,
-    yaw_deg: f32,
-    now: f64,
-) -> [f32; 4] {
-    let mut quads = [0.0f32; 4];
-    let yaw = yaw_deg.to_radians();
-    let fwd = Vec3::new(yaw.cos(), yaw.sin(), 0.0);
-    let right = Vec3::new(yaw.sin(), -yaw.cos(), 0.0);
-    for (dmg, started) in history {
-        let age = (now - *started) as f32;
-        if !(0.0..=1.5).contains(&age) {
-            continue;
-        }
-        let fade = 1.0 - (age / 1.5);
-        let dir = (dmg.origin - eye).with_z(0.0);
-        if dir.length_squared() < 1.0 {
-            continue;
-        }
-        let d = dir.normalize();
-        let f_dot = d.dot(fwd);
-        let r_dot = d.dot(right);
-        if f_dot > 0.35 {
-            quads[0] = quads[0].max(fade);
-        }
-        if r_dot > 0.35 {
-            quads[1] = quads[1].max(fade);
-        }
-        if f_dot < -0.35 {
-            quads[2] = quads[2].max(fade);
-        }
-        if r_dot < -0.35 {
-            quads[3] = quads[3].max(fade);
+/// `CHudHealth::CalcDamageDirection` (client.dll 0x1004f6a0): raises the pain arrows
+/// `[front, right, back, left]` for one `Damage` message. Distance and direction are those from the
+/// player's origin, with the pitch of the view; a hit within 50 units lights all four, and one
+/// without a place puts them out.
+pub fn damage_sides(hit: &DamageState, origin: Vec3, angles: Vec3, sides: &mut [f32; 4]) {
+    if hit.health == 0 && hit.armor == 0 {
+        return;
+    }
+    if hit.origin == Vec3::ZERO {
+        *sides = [0.0; 4];
+        return;
+    }
+    let delta = hit.origin - origin;
+    if delta.length() <= 50.0 {
+        *sides = [1.0; 4];
+        return;
+    }
+    let dir = delta.normalize();
+    let (forward, right, _) = angle_vectors(angles);
+    let (front, side) = (dir.dot(forward), dir.dot(right));
+    for (fade, dot) in sides.iter_mut().zip([front, side, -front, -side]) {
+        if dot > 0.3 {
+            *fade = fade.max(dot);
         }
     }
-    quads
 }
 
 /// `giDmgFlags` (`client.dll` `0x101063a4`, 12 dwords): the damage mask that selects each slot of

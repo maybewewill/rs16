@@ -234,6 +234,14 @@ fn bayer4x4(p: vec2<f32>) -> f32 {
     return m[y * 4 + x] / 16.0;
 }
 
+// How much of the colour is left in the fog: GL_EXP2 with a positive density, linear from 0 to
+// -1 / density with a negative one. It counts the depth of the view like the shaders of the
+// original (vs_world.vert), not the distance.
+fn fog_part(world_pos: vec3<f32>, density: f32) -> f32 {
+    let z = abs((u.view_proj * vec4<f32>(world_pos, 1.0)).w) * density;
+    return clamp(select(1.0 + z, exp(-z * z), density > 0.0), 0.0, 1.0);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ent_mode = i32(u.flags_params.x + 0.5);
@@ -287,11 +295,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Whether this draw is fogged is decided on the CPU (`render::fog`): density 0 = off
     // (`R_DrawTEntitiesOnList` `0x101fa8b8` disables fog on all translucent studio entities),
     // positive density = active map `GL_EXP2` fog colour (`R_DrawEntitiesOnList`).
-    if u.fog_color_density.w > 0.0 {
-        let cam_dist = length(in.world_pos - u.camera_pos.xyz);
-        let fd = cam_dist * u.fog_color_density.w;
-        let f = exp(-(fd * fd));
-        final_rgb = mix(u.fog_color_density.rgb, final_rgb, clamp(f, 0.0, 1.0));
+    if u.fog_color_density.w != 0.0 {
+        let f = fog_part(in.world_pos, u.fog_color_density.w);
+        final_rgb = mix(u.fog_color_density.rgb, final_rgb, f);
     }
 
     return vec4<f32>(final_rgb, alpha);
