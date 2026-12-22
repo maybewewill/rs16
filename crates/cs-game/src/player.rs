@@ -8,7 +8,7 @@
 //! A player lives in [`GameState::players`], by slot, from `client_put_in_server` to
 //! `client_disconnect`. A fresh player is [`Team::Unassigned`]: invisible, not solid, taking no
 //! damage, until it has picked a team and an appearance ([`crate::teams`]) and spawns with
-//! [`spawn`]. The movement is `cs_sim::pm`, the port of `pm_shared`, run by [`crate::pmove`] in the
+//! [`spawn`]. The movement is `cs_pm::pm`, the port of `pm_shared`, run by [`crate::pmove`] in the
 //! order of `SV_RunCmd` (`PlayerPreThink`, `PM_Move`, `PlayerPostThink`).
 //!
 //! A player that joins looks through the map's first `trigger_camera` at its target until it picks
@@ -52,10 +52,10 @@ use cs_engine::consts::{
     MOVETYPE_WALK, SOLID_NOT, SOLID_SLIDEBOX,
 };
 use cs_engine::{EdictId, EngineApi, EntTrace, MsgDest};
+use cs_pm::pm::consts::{IN_ATTACK, IN_JUMP, IN_USE, PM_VEC_VIEW};
 use cs_proto48::delta::{GoldSrcClientData, GoldSrcUserCmd};
 use cs_proto48::messages::svc;
 use cs_proto48::usermsg::CsUserMsg;
-use cs_sim::pm::consts::{IN_ATTACK, IN_JUMP, IN_USE, PM_VEC_VIEW};
 use glam::Vec3;
 
 use crate::GameState;
@@ -181,11 +181,11 @@ const VEC_VIEW: f32 = PM_VEC_VIEW;
 const PLAYER_FREEZE_TIME_OVER: i32 = 1 << 1;
 /// `PLAYER_CAN_SHOOT` and `PLAYER_HOLDING_SHIELD` (`cdll_dll.h`), bits of `iuser3` in the client
 /// data. (`PLAYER_IN_BOMB_ZONE` is phase 2E.)
-const PLAYER_CAN_SHOOT: i32 = cs_sim::pm::consts::PLAYER_CAN_SHOOT;
+const PLAYER_CAN_SHOOT: i32 = cs_pm::pm::consts::PLAYER_CAN_SHOOT;
 /// `PLAYER_IN_BOMB_ZONE` (`cdll_dll.h`): the `iuser3` bit of a player whose `HandleSignals`
 /// state has `SIGNAL_BOMB` ([`crate::zones`] raises it).
-const PLAYER_IN_BOMB_ZONE: i32 = cs_sim::pm::consts::PLAYER_IN_BOMB_ZONE;
-const PLAYER_HOLDING_SHIELD: i32 = cs_sim::pm::consts::PLAYER_HOLDING_SHIELD;
+const PLAYER_IN_BOMB_ZONE: i32 = cs_pm::pm::consts::PLAYER_IN_BOMB_ZONE;
+const PLAYER_HOLDING_SHIELD: i32 = cs_pm::pm::consts::PLAYER_HOLDING_SHIELD;
 /// `DEATH_ANIMATION_TIME` (`gamerules.h`): how long a death lasts before the corpse is sent.
 const DEATH_ANIMATION_TIME: f64 = 3.0;
 /// `HITGROUP_SHIELD_ENABLED` and `HITGROUP_SHIELD_DISABLED`: the values of `pev->gamestate` of
@@ -2035,12 +2035,12 @@ fn run_cmd_body(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, cmd: &Gold
         if let Some(view_ent) = eng.view_entity(slot)
             && view_ent != id
         {
-            const EXIT_CAM_BUTTONS: u16 = (cs_sim::pm::consts::IN_FORWARD
-                | cs_sim::pm::consts::IN_BACK
-                | cs_sim::pm::consts::IN_MOVELEFT
-                | cs_sim::pm::consts::IN_MOVERIGHT
-                | cs_sim::pm::consts::IN_JUMP
-                | cs_sim::pm::consts::IN_DUCK) as u16;
+            const EXIT_CAM_BUTTONS: u16 = (cs_pm::pm::consts::IN_FORWARD
+                | cs_pm::pm::consts::IN_BACK
+                | cs_pm::pm::consts::IN_MOVELEFT
+                | cs_pm::pm::consts::IN_MOVERIGHT
+                | cs_pm::pm::consts::IN_JUMP
+                | cs_pm::pm::consts::IN_DUCK) as u16;
             let moved = cmd_copy.forwardmove != 0.0
                 || cmd_copy.sidemove != 0.0
                 || cmd_copy.upmove != 0.0
@@ -2438,7 +2438,7 @@ pub(crate) fn player_use(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     }
     let (origin, view_ofs, v_angle) = (v.origin, v.view_ofs, v.v_angle);
     // So we know which way we are facing.
-    let (forward, _, _) = cs_sim::pm::math::angle_vectors(v_angle);
+    let (forward, _, _) = cs_pm::pm::math::angle_vectors(v_angle);
     let mut max_dot = VIEW_FIELD_NARROW;
     let mut closest = None;
     for object in eng.entities_in_sphere(origin, crate::world::MAX_PLAYER_USE_RADIUS) {
@@ -2739,7 +2739,7 @@ pub(crate) fn is_hitting_shield(
     let angles = eng
         .ent(eng.client_edict(slot as u8))
         .map_or(Vec3::ZERO, |v| v.angles);
-    let (fwd, ..) = cs_sim::pm::math::angle_vectors(crate::inventory::model_angles_to_view(angles));
+    let (fwd, ..) = cs_pm::pm::math::angle_vectors(crate::inventory::model_angles_to_view(angles));
     let f_len = (fwd.x * fwd.x + fwd.y * fwd.y).sqrt();
     let d_len = (dir.x * dir.x + dir.y * dir.y).sqrt();
     if f_len <= 1e-4 || d_len <= 1e-4 {
@@ -3781,7 +3781,7 @@ fn throw_corpse(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, attacker: 
         .and_then(|a| eng.ent(a))
         .map(|a| a.angles);
     let forward = |angles: Vec3| {
-        cs_sim::pm::math::angle_vectors(crate::inventory::model_angles_to_view(angles)).0
+        cs_pm::pm::math::angle_vectors(crate::inventory::model_angles_to_view(angles)).0
     };
     match direction {
         THROW_FORWARD => {

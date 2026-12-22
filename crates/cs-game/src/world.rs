@@ -823,7 +823,7 @@ pub(crate) fn set_movedir(v: &mut cs_engine::EntVars) {
     } else if v.angles == Vec3::new(0.0, -2.0, 0.0) {
         -Vec3::Z
     } else {
-        cs_sim::pm::math::angle_vectors(v.angles).0
+        cs_pm::pm::math::angle_vectors(v.angles).0
     };
     v.angles = Vec3::ZERO;
 }
@@ -1283,12 +1283,12 @@ mod tests {
         assert_eq!(brush_model_number("*x"), None);
     }
 
-    /// Every sample the movement tables can play (`cs_sim::pm::all_sample_names`: the step
+    /// Every sample the movement tables can play (`cs_pm::pm::all_sample_names`: the step
     /// families and the wade sounds) and the ones `WaterMove` plays (the gasp and the swim
     /// sounds) are in the precache list (`ClientPrecache`); a new family fails the test.
     #[test]
     fn every_sample_the_pm_tables_can_produce_is_precached() {
-        let mut wanted = cs_sim::pm::all_sample_names();
+        let mut wanted = cs_pm::pm::all_sample_names();
         assert!(wanted.len() >= 40, "{wanted:?}");
         for n in 1..=4 {
             wanted.push(format!("player/pl_swim{n}.wav"));

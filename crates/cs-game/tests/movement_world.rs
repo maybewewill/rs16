@@ -9,9 +9,9 @@ use cs_engine::consts::FL_ONGROUND;
 use cs_engine::{EngineApi, EntVars, GameDll};
 use cs_game::observer::OBS_ROAMING;
 use cs_game::player::Team;
+use cs_pm::collision::Hull;
 use cs_proto48::delta::GoldSrcUserCmd;
 use cs_proto48::messages::SvcMessage;
-use cs_sim::trace::Hull;
 use glam::Vec3;
 
 const IN_JUMP: u16 = 1 << 1;

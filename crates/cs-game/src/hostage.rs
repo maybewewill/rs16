@@ -487,7 +487,7 @@ impl Hostage {
 
         let vec_move = target - origin;
         let yaw = vec_to_angles(vec_move).y;
-        let (fwd, _, _) = cs_sim::pm::math::angle_vectors(Vec3::new(0.0, yaw, 0.0));
+        let (fwd, _, _) = cs_pm::pm::math::angle_vectors(Vec3::new(0.0, yaw, 0.0));
         let move_2d = vec_move.truncate().length();
         let step_2d = (fwd * step_size).truncate().length();
         let dist = if step_2d <= move_2d { step_2d } else { move_2d };
@@ -738,7 +738,7 @@ impl GameEntity for Hostage {
         // `UTIL_MakeVectors(pev->v_angle); SetBoneController(0, UTIL_VecToYaw(v_forward));
         // SetBoneController(1..4, 0)`.
         let v_angle = eng.ent(id).map_or(Vec3::ZERO, |v| v.v_angle);
-        let (forward, _, _) = cs_sim::pm::math::angle_vectors(v_angle);
+        let (forward, _, _) = cs_pm::pm::math::angle_vectors(v_angle);
         set_bone_controller(eng, id, 0, vec_to_angles(forward).y);
         for controller in 1..=4 {
             set_bone_controller(eng, id, controller, 0.0);

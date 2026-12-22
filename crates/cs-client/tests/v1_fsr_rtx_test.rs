@@ -1,3 +1,4 @@
+#![cfg(all(feature = "rtx", feature = "fsr"))]
 //! Headless Vulkan/GPU verification suite for Track 7:
 //! - AMD FidelityFX Super Resolution 1.0 (`r_fsr`, EASU + RCAS, native 1.0x HUD/VGUI2)
 //! - Real-Time GPU BVH Ray-Tracing (`r_rtx`, flat SAH BVH < 80 ms, shadows/reflections/GI + denoiser)

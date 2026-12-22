@@ -914,14 +914,40 @@ pub fn build_viewmodel_mdl(name: &str, style: WeaponStyle) -> Vec<u8> {
         [0, 0, 0, 0, 0, 0],
     ];
 
-    let sequences = vec![
-        make_vm_seq("idle1", 12.0, STUDIO_LOOPING, &idle_f),
-        make_vm_seq("reload", 16.0, 0, &reload_f),
-        make_vm_seq("draw", 24.0, 0, &draw_f),
-        make_vm_seq("shoot1", 32.0, 0, &shoot_f),
-        make_vm_seq("shoot2", 32.0, 0, &shoot_f),
-        make_vm_seq("shoot3", 32.0, 0, &shoot_f),
-    ];
+    let sequences = if matches!(style, WeaponStyle::Grenade) {
+        // Retail CS 1.6 grenade viewmodel sequence ordering (`weapons/grenades.rs`):
+        // 0: idle, 1: pullpin, 2: throw, 3: draw, 4: shield_idle, 5: shield_up, 6: shield_down
+        let pullpin_f = [
+            [0, 0, 0, 0, 0, 0],
+            [-8, 0, -10, 0, -18, 0],
+            [-14, 0, -16, 0, -28, 0],
+            [-16, 0, -18, 0, -32, 0],
+        ];
+        let throw_f = [
+            [-16, 0, -18, 0, -32, 0],
+            [18, 0, 14, 0, 24, 0],
+            [26, 0, 22, 0, 35, 0],
+            [10, 0, 8, 0, 12, 0],
+        ];
+        vec![
+            make_vm_seq("idle", 12.0, STUDIO_LOOPING, &idle_f),
+            make_vm_seq("pullpin", 24.0, 0, &pullpin_f),
+            make_vm_seq("throw", 30.0, 0, &throw_f),
+            make_vm_seq("deploy", 24.0, 0, &draw_f),
+            make_vm_seq("shield_idle", 12.0, STUDIO_LOOPING, &idle_f),
+            make_vm_seq("shield_up", 24.0, 0, &draw_f),
+            make_vm_seq("shield_down", 24.0, 0, &draw_f),
+        ]
+    } else {
+        vec![
+            make_vm_seq("idle1", 12.0, STUDIO_LOOPING, &idle_f),
+            make_vm_seq("reload", 16.0, 0, &reload_f),
+            make_vm_seq("draw", 24.0, 0, &draw_f),
+            make_vm_seq("shoot1", 32.0, 0, &shoot_f),
+            make_vm_seq("shoot2", 32.0, 0, &shoot_f),
+            make_vm_seq("shoot3", 32.0, 0, &shoot_f),
+        ]
+    };
 
     serialize_mdl_v10(
         name,
@@ -984,14 +1010,84 @@ pub fn build_world_or_player_weapon_mdl(
         (32, 0, 63, 31),
     );
 
-    let sequences = vec![SeqSpec {
-        label: "idle",
-        fps: 10.0,
-        flags: STUDIO_LOOPING,
-        activity: 0,
-        num_frames: 1,
-        bone_frames: vec![vec![[0i16; 6]]],
-    }];
+    let sequences = if !is_p_model && matches!(style, WeaponStyle::Grenade) {
+        // Retail `CGrenade::arm_fuse` picks tumble sequence 3..=6 (`grenade.rs:1568`).
+        let tumble = |rx: i16, ry: i16, rz: i16| -> Vec<[i16; 6]> {
+            vec![
+                [0, 0, 0, 0, 0, 0],
+                [0, 0, 0, rx, ry, rz],
+                [0, 0, 0, rx * 2, ry * 2, rz * 2],
+                [0, 0, 0, rx * 3, ry * 3, rz * 3],
+            ]
+        };
+        vec![
+            SeqSpec {
+                label: "idle",
+                fps: 10.0,
+                flags: STUDIO_LOOPING,
+                activity: 0,
+                num_frames: 1,
+                bone_frames: vec![vec![[0i16; 6]]],
+            },
+            SeqSpec {
+                label: "idle1",
+                fps: 10.0,
+                flags: STUDIO_LOOPING,
+                activity: 0,
+                num_frames: 1,
+                bone_frames: vec![vec![[0i16; 6]]],
+            },
+            SeqSpec {
+                label: "idle2",
+                fps: 10.0,
+                flags: STUDIO_LOOPING,
+                activity: 0,
+                num_frames: 1,
+                bone_frames: vec![vec![[0i16; 6]]],
+            },
+            SeqSpec {
+                label: "tumble1",
+                fps: 24.0,
+                flags: STUDIO_LOOPING,
+                activity: 0,
+                num_frames: 4,
+                bone_frames: vec![tumble(157, 78, 0)],
+            },
+            SeqSpec {
+                label: "tumble2",
+                fps: 24.0,
+                flags: STUDIO_LOOPING,
+                activity: 0,
+                num_frames: 4,
+                bone_frames: vec![tumble(0, 157, 78)],
+            },
+            SeqSpec {
+                label: "tumble3",
+                fps: 24.0,
+                flags: STUDIO_LOOPING,
+                activity: 0,
+                num_frames: 4,
+                bone_frames: vec![tumble(78, 0, 157)],
+            },
+            SeqSpec {
+                label: "tumble4",
+                fps: 24.0,
+                flags: STUDIO_LOOPING,
+                activity: 0,
+                num_frames: 4,
+                bone_frames: vec![tumble(120, 120, 120)],
+            },
+        ]
+    } else {
+        vec![SeqSpec {
+            label: "idle",
+            fps: 10.0,
+            flags: STUDIO_LOOPING,
+            activity: 0,
+            num_frames: 1,
+            bone_frames: vec![vec![[0i16; 6]]],
+        }]
+    };
 
     serialize_mdl_v10(
         name,

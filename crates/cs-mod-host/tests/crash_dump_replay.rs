@@ -16,6 +16,8 @@ use cs_amxx::vm::op::*;
 use cs_assets::bsp::Entity;
 use cs_clientcore::{ConnState, Connection, ConnectionConfig};
 use cs_cvar::CVarRegistry;
+use cs_engine::walk_game::MoveParams;
+use cs_engine::walk_game::WalkGame;
 use cs_engine::{Server, ServerConfig, ServerMap};
 use cs_game::CsGame;
 use cs_mod_api::{HookAction, HookId, HookPhase, ModManifest, Permissions, sha256_hex};
@@ -30,8 +32,6 @@ use cs_mod_host::{LoadedPackage, ModStatus, ModdedGame, ServerModHost, compile_w
 use cs_platform::MemoryStorage;
 use cs_proto48::crypto::md5_hex;
 use cs_proto48::delta::DeltaRegistry;
-use cs_sim::pmove::MoveParams;
-use cs_sim::walk_game::WalkGame;
 use cs_transport::{LoopbackHub, PeerAddr};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);

@@ -160,6 +160,124 @@ pub fn default_cs16_protinfo(cdkey_md5_hex: &str) -> InfoString {
     info
 }
 
+/// Size of the client's userinfo buffer (`cls.userinfo`), with the terminating zero.
+pub const USERINFO_SIZE: usize = 256;
+
+/// Keys and values take fewer bytes than this (`MAX_KV_LEN`).
+const MAX_KV_LEN: usize = 128;
+
+/// Keys `Info_SetValueForStarKey` makes room for, and never drops to do so (`hw.dll`
+/// `0x101d4cb0`), next to every key that starts with `*`.
+const IMPORTANT_INFO_KEYS: [&str; 8] = [
+    "name",
+    "model",
+    "rate",
+    "topcolor",
+    "bottomcolor",
+    "cl_updaterate",
+    "cl_lw",
+    "cl_lc",
+];
+
+/// `Info_SetValueForKey` of `hw.dll` 10210 (`0x101d5230`): [`set_star_info_value`] for what a
+/// user sets, who cannot set a key that starts with `*`.
+pub fn set_info_value(
+    info: &mut InfoString,
+    key: &str,
+    value: &str,
+    size: usize,
+) -> Result<(), &'static str> {
+    if key.starts_with('*') {
+        return Err("Can't set * keys");
+    }
+    set_star_info_value(info, key, value, size)
+}
+
+/// `Info_SetValueForStarKey` of `hw.dll` 10210 (`0x101d5260`): sets `key` in an info string
+/// kept in a buffer of `size` bytes. An error is the line the engine prints.
+///
+/// A key that is set moves to the end, an empty value only removes it. When the string would
+/// not fit, an important key drops the longest other pairs until it does and any other key is
+/// left out. Two quirks are kept: a removal takes the first key that *starts with* the wanted
+/// one, and a failed eviction has also dropped the first pair.
+pub fn set_star_info_value(
+    info: &mut InfoString,
+    key: &str,
+    value: &str,
+    size: usize,
+) -> Result<(), &'static str> {
+    let either = |s: &str| key.contains(s) || value.contains(s);
+    if either("\\") {
+        return Err("Can't use keys or values with a \\");
+    }
+    if either("..") {
+        return Ok(());
+    }
+    if either("\"") {
+        return Err("Can't use keys or values with a \"");
+    }
+    if key.is_empty() || key.len() >= MAX_KV_LEN || value.len() >= MAX_KV_LEN {
+        return Err("Keys and values must be < 128 characters and > 0.");
+    }
+
+    let mut pairs: Vec<(String, String)> = info
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let remove = |pairs: &mut Vec<(String, String)>, key: &str| {
+        if let Some(i) = pairs.iter().position(|(k, _)| k.starts_with(key)) {
+            pairs.remove(i);
+        }
+    };
+    let pair_len = |k: &str, v: &str| 2 + k.len() + v.len();
+    let fits = |pairs: &[(String, String)]| {
+        let used: usize = pairs.iter().map(|(k, v)| pair_len(k, v)).sum();
+        used + pair_len(key, value) < size
+    };
+    let important = |k: &str| k.starts_with('*') || IMPORTANT_INFO_KEYS.contains(&k);
+
+    while pairs.iter().any(|(k, _)| k == key) {
+        remove(&mut pairs, key);
+    }
+    let mut result = Ok(());
+    if !value.is_empty() {
+        while result.is_ok() && !fits(&pairs) {
+            if !important(key) {
+                result = Err("Info string length exceeded");
+                break;
+            }
+            // The first of the longest ones.
+            let mut largest = (0, String::new());
+            for (k, v) in &pairs {
+                if k.len() + v.len() > largest.0 && !important(k) {
+                    largest = (k.len() + v.len(), k.clone());
+                }
+            }
+            remove(&mut pairs, &largest.1);
+            if largest.0 == 0 {
+                result = Err("Info string length exceeded");
+            }
+        }
+        if result.is_ok() {
+            let value = if key.eq_ignore_ascii_case("team") {
+                value.to_ascii_lowercase()
+            } else {
+                value.to_string()
+            };
+            pairs.push((key.to_string(), value));
+        }
+    }
+    let mut wire = String::new();
+    for (k, v) in &pairs {
+        wire.push('\\');
+        wire.push_str(k);
+        wire.push('\\');
+        wire.push_str(v);
+    }
+    *info = InfoString::parse(&wire);
+    result
+}
+
 /// Build standard CS 1.6 `userinfo` for Protocol 48 connections.
 pub fn default_cs16_userinfo(player_name: &str) -> InfoString {
     let mut info = InfoString::new();
@@ -170,7 +288,8 @@ pub fn default_cs16_userinfo(player_name: &str) -> InfoString {
     info.set("cl_dlmax", "512");
     info.set("cl_updaterate", "60");
     info.set("rate", "30000");
-    info.set("name", player_name);
+    // A name the engine would refuse is left out; the server then picks one.
+    let _ = set_info_value(&mut info, "name", player_name, USERINFO_SIZE);
     info.set("model", "gordon");
     info.set("topcolor", "30");
     info.set("bottomcolor", "6");
@@ -754,6 +873,66 @@ mod tests {
         assert_eq!(
             parse_oob_packet(b"\xFF\xFF\xFF\xFFi").unwrap(),
             OobPacket::A2aPing
+        );
+    }
+
+    /// What `hw.dll` 10210's own function (`0x101d5260`) leaves for these calls, run in an
+    /// emulator.
+    #[test]
+    fn info_values_are_set_and_evicted_as_the_original_does() {
+        let run = |info: &str, key: &str, value: &str| {
+            let mut info = InfoString::parse(info);
+            let result = set_info_value(&mut info, key, value, USERINFO_SIZE);
+            (info.to_wire_string(), result)
+        };
+        let ok = |s: &str| (s.to_string(), Ok(()));
+        let long = |c: char, n: usize| c.to_string().repeat(n);
+        let full = "Info string length exceeded";
+
+        assert_eq!(run(r"\a\1\name\x\b\2", "name", "y"), ok(r"\a\1\b\2\name\y"));
+        assert_eq!(run(r"\a\1\name\x", "name", ""), ok(r"\a\1"));
+        assert_eq!(run(r"\Name\1", "name", "x"), ok(r"\Name\1\name\x"));
+        assert_eq!(run("", "team", "ABC"), ok(r"\team\abc"));
+        assert_eq!(run("", "a", "x..y"), ok(""));
+        assert!(run("", "a\"", "1").1.is_err());
+        assert!(run("", "a", "1\\").1.is_err());
+        assert!(run("", "*sid", "1").1.is_err());
+        assert_eq!(run("", &long('k', 127), "1").0.len(), 130);
+        assert!(run("", &long('k', 128), "1").1.is_err());
+        assert!(run("", "k", &long('v', 128)).1.is_err());
+
+        // 255 bytes fit, 256 do not.
+        let base = format!(r"\k1\{}\k2\{}", long('a', 100), long('b', 110));
+        let (info, result) = run(&base, "zz", &long('c', 33));
+        assert_eq!((info.len(), result), (255, Ok(())));
+        assert_eq!(run(&base, "zz", &long('c', 34)), (base.clone(), Err(full)));
+
+        // An important key drops the longest other pair, the first of equal ones.
+        let ties = format!(
+            r"\x1\{}\x2\{}\x3\{}\x4\{}",
+            long('a', 60),
+            long('b', 60),
+            long('c', 60),
+            long('d', 50)
+        );
+        let expected = format!(
+            r"\x2\{}\x3\{}\x4\{}\name\{}",
+            long('b', 60),
+            long('c', 60),
+            long('d', 50),
+            long('n', 20)
+        );
+        assert_eq!(run(&ties, "name", &long('n', 20)), ok(&expected));
+
+        // Nothing left to drop: the first pair is gone, and the key is not set.
+        let kept = format!(r"\cl_lw\1\name\{}\cl_lc\1", long('2', 100));
+        assert_eq!(
+            run(
+                &format!(r"\rate\{}{kept}", long('1', 100)),
+                "model",
+                &long('3', 40)
+            ),
+            (kept, Err(full))
         );
     }
 }

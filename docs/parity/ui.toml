@@ -31,7 +31,7 @@ evidence = "crates/cs-client/tests/phase10_ui.rs::ui_screen_team_and_class_menu_
 
 [[item]]
 id = "ui_screen_scoreboard_tab"
-status = "verified"
+status = "tested"
 evidence = "crates/cs-client/tests/phase10_ui.rs::ui_screen_scoreboard_tab_builds_rows_and_list_panel; side-by-side 1280x800 capture check target/ui-parity/rust_scoreboard_1280x800.png vs orig_scoreboard_1280x800.png + Ghidra client.dll CCSClientScoreBoardDialog"
 
 [[item]]

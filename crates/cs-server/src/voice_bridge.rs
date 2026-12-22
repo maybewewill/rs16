@@ -26,11 +26,11 @@ mod tests {
     fn udp_and_websocket_server_bridges_voice_two_ways() {
         use cs_clientcore::{ConnState, Connection, ConnectionConfig};
         use cs_cvar::CVarRegistry;
+        use cs_engine::walk_game::MoveParams;
+        use cs_engine::walk_game::WalkGame;
         use cs_engine::{Server, ServerConfig, ServerMap};
         use cs_proto48::crypto::md5_hex;
         use cs_proto48::delta::DeltaRegistry;
-        use cs_sim::pmove::MoveParams;
-        use cs_sim::walk_game::WalkGame;
         use cs_transport::{
             MultiTransport, PeerAddr, PeerKind, UdpTransport, WsClientTransport, WsServerConfig,
             WsServerTransport,

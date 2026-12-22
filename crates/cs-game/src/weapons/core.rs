@@ -31,9 +31,9 @@
 use cs_engine::consts::{EF_MUZZLEFLASH, FL_DORMANT};
 use cs_engine::event_flags::FEV_NOTHOST;
 use cs_engine::{EdictId, EngineApi, MsgDest};
+use cs_pm::pm::consts::{IN_ATTACK, IN_ATTACK2, IN_RELOAD};
+use cs_pm::pm::math::angle_vectors;
 use cs_proto48::bitbuf::MsgWriter;
-use cs_sim::pm::consts::{IN_ATTACK, IN_ATTACK2, IN_RELOAD};
-use cs_sim::pm::math::angle_vectors;
 use glam::Vec3;
 
 use super::info::{

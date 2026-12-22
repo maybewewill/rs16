@@ -133,23 +133,10 @@ pub struct ModLogEntry {
     pub message: String,
 }
 
-/// Escapes a string for JSON embedding.
+/// Escapes a string for JSON embedding via `serde_json`.
 pub fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
+    let quoted = serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string());
+    quoted[1..quoted.len() - 1].to_string()
 }
 
 fn write_json_str_array(out: &mut String, items: &[String]) {
@@ -217,43 +204,52 @@ pub fn normalize_python_plugin_name(name: &str) -> (String, String) {
 /// Validates Python plugin source in a bounded dry-run VM and extracts metadata, decorator names,
 /// and hook/command/timer counts without touching any live server.
 pub fn inspect_python_plugin(name: &str, code: &str) -> Result<PythonReloadReport, String> {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "mod-py", not(target_arch = "wasm32")))]
     let started = std::time::Instant::now();
 
     let (fallback_id, file_name) = normalize_python_plugin_name(name);
-    let check =
-        cs_mod_py::PySourceSyntaxCheck::check(&file_name, code).map_err(|err| err.to_string())?;
-    let id = check
-        .meta
-        .id
-        .as_deref()
-        .map(|raw| normalize_python_plugin_name(raw).0)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(fallback_id);
-    let display_name = check.meta.name.unwrap_or_else(|| id.clone());
-    let version = check.meta.version.unwrap_or_else(|| "1.0.0".to_string());
-    let (hooks, chat_commands, console_commands) = extract_python_decorators(code);
+    #[cfg(not(feature = "mod-py"))]
+    {
+        let _ = (&fallback_id, &file_name, code);
+        Err("Python mod support is disabled (rebuild with `--features mod-py`)".to_string())
+    }
+    #[cfg(feature = "mod-py")]
+    {
+        let check = cs_mod_py::PySourceSyntaxCheck::check(&file_name, code)
+            .map_err(|err| err.to_string())?;
+        let id = check
+            .meta
+            .id
+            .as_deref()
+            .map(|raw| normalize_python_plugin_name(raw).0)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_id);
+        let display_name = check.meta.name.unwrap_or_else(|| id.clone());
+        let version = check.meta.version.unwrap_or_else(|| "1.0.0".to_string());
+        let (hooks, chat_commands, console_commands) = extract_python_decorators(code);
 
-    #[cfg(not(target_arch = "wasm32"))]
-    let load_ms = started.elapsed().as_secs_f64() * 1000.0;
-    #[cfg(target_arch = "wasm32")]
-    let load_ms = 0.0;
+        #[cfg(not(target_arch = "wasm32"))]
+        let load_ms = started.elapsed().as_secs_f64() * 1000.0;
+        #[cfg(target_arch = "wasm32")]
+        let load_ms = 0.0;
 
-    Ok(PythonReloadReport {
-        id,
-        name: display_name,
-        version,
-        load_ms,
-        hook_count: check.hook_count,
-        chat_command_count: check.chat_command_count,
-        console_command_count: check.console_command_count,
-        timer_count: check.timer_count,
-        hooks,
-        chat_commands,
-        console_commands,
-    })
+        Ok(PythonReloadReport {
+            id,
+            name: display_name,
+            version,
+            load_ms,
+            hook_count: check.hook_count,
+            chat_command_count: check.chat_command_count,
+            console_command_count: check.console_command_count,
+            timer_count: check.timer_count,
+            hooks,
+            chat_commands,
+            console_commands,
+        })
+    }
 }
 
+#[cfg(feature = "mod-py")]
 fn extract_python_decorators(code: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut hooks = Vec::new();
     let mut chat_cmds = Vec::new();
@@ -283,10 +279,12 @@ fn extract_python_decorators(code: &str) -> (Vec<String>, Vec<String>, Vec<Strin
     (hooks, chat_cmds, console_cmds)
 }
 
+#[cfg(feature = "mod-py")]
 fn extract_first_quoted(s: &str) -> Option<String> {
     extract_all_quoted(s).into_iter().next()
 }
 
+#[cfg(feature = "mod-py")]
 fn extract_all_quoted(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let bytes = s.as_bytes();
@@ -623,6 +621,7 @@ impl LocalGame {
             || opts.plugins_toml.is_some()
         {
             let mut host = ServerModHost::new();
+            #[cfg(feature = "mod-py")]
             cs_mod_py::attach_python_runtime(&mut host);
             if let Some(ref v) = vfs {
                 let _ = host.load_configs_dir(v.root().join("cstrike"));
@@ -660,11 +659,14 @@ impl LocalGame {
                         .map_err(|e| format!("failed to load mod `{id}`: {e}"))?;
                     loaded_ids.insert(id);
                 }
+                #[cfg(feature = "mod-py")]
                 for py_mod in cs_mod_py::discover_python_mods(dir)? {
                     if !loaded_ids.contains(&py_mod.mod_id) {
                         host.load_python_file(&py_mod.script_path)?;
                     }
                 }
+                #[cfg(not(feature = "mod-py"))]
+                let _ = &loaded_ids;
             }
             if let Some(ref dir) = opts.amxx_dir {
                 let _ = host.load_amxx_dir(dir)?;
@@ -1012,6 +1014,7 @@ impl LocalGame {
         let host = self
             .mod_host_mut()
             .ok_or_else(|| "local session is running without mod host enabled".to_string())?;
+        #[cfg(feature = "mod-py")]
         if !host.has_python_runtime() {
             cs_mod_py::attach_python_runtime(host);
         }

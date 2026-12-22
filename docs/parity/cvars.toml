@@ -1,6 +1,6 @@
 [[item]]
 id = "_vgui_menus"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -25,12 +25,12 @@ evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-as
 
 [[item]]
 id = "cl_crosshair_color"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_crosshair_size"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -40,17 +40,17 @@ evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-cl
 
 [[item]]
 id = "cl_dynamiccrosshair"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_hd_models"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_righthand"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -60,7 +60,7 @@ evidence = "crates/cs-engine/tests/movevars.rs::new_movement_cvars_have_rehlds_d
 
 [[item]]
 id = "fov_default"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -75,12 +75,12 @@ evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-as
 
 [[item]]
 id = "gl_texturemode"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "hostname"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -90,27 +90,27 @@ evidence = "crates/cs-game/tests/teams.rs::humans_join_team_sends_players_to_tha
 
 [[item]]
 id = "hud_fastswitch"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "m_filter"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "m_pitch"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "m_rawinput"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "m_yaw"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -145,7 +145,7 @@ evidence = "crates/cs-game/tests/rounds.rs::freeze_time_holds_players_then_round
 
 [[item]]
 id = "mp_friendlyfire"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -175,42 +175,42 @@ evidence = "crates/cs-game/tests/money.rs::the_third_team_kill_is_kicked"
 
 [[item]]
 id = "name"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "net_graph"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "net_graphpos"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "r_drawviewmodel"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "r_fullbright"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "r_lightmap_only"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "r_noclip_speed"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "r_vis"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -220,12 +220,12 @@ evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-ga
 
 [[item]]
 id = "sensitivity"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "showtriggers"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -260,7 +260,7 @@ evidence = "crates/cs-engine/tests/movevars.rs::move_vars_follow_every_cvar; the
 
 [[item]]
 id = "sv_language"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -270,7 +270,7 @@ evidence = "crates/cs-engine/tests/movevars.rs::move_vars_follow_every_cvar; the
 
 [[item]]
 id = "sv_maxunlag"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -280,7 +280,7 @@ evidence = "crates/cs-engine/tests/movevars.rs::move_vars_follow_every_cvar; the
 
 [[item]]
 id = "sv_clienttrace"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -310,7 +310,7 @@ evidence = "crates/cs-engine/tests/movevars.rs::new_movement_cvars_have_rehlds_d
 
 [[item]]
 id = "sv_skyname"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -345,17 +345,17 @@ evidence = "crates/cs-engine/tests/movevars.rs::move_vars_follow_every_cvar; the
 
 [[item]]
 id = "sv_unlag"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_unlagpush"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_unlagsamples"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -380,12 +380,12 @@ evidence = "crates/cs-engine/tests/movevars.rs::move_vars_follow_every_cvar; the
 
 [[item]]
 id = "texgamma"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "vid_aspect_mode"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -395,12 +395,12 @@ evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-cl
 
 [[item]]
 id = "mp_forcecamera"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "mp_forcechasecam"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -415,12 +415,12 @@ evidence = "crates/cs-game/tests/hud_extras.rs::spray_paints_a_decal_where_the_p
 
 [[item]]
 id = "mp_playerid"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "mp_fadetoblack"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -445,7 +445,7 @@ evidence = "crates/cs-game/tests/rounds.rs::win_limit_changes_the_map"
 
 [[item]]
 id = "mp_windifference"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -460,17 +460,17 @@ evidence = "crates/cs-game/tests/rounds.rs::win_limit_changes_the_map"
 
 [[item]]
 id = "+attack"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "+attack2"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "+back"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -480,12 +480,12 @@ evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-cvar/src/lib.rs; crates/cs
 
 [[item]]
 id = "+duck"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "+forward"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -495,7 +495,7 @@ evidence = "crates/cs-cvar/src/lib.rs; crates/cs-client/src/app.rs"
 
 [[item]]
 id = "+jump"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -530,12 +530,12 @@ evidence = "crates/cs-client/src/input.rs::tests::keyboard_turn_lookup_strafe_an
 
 [[item]]
 id = "+moveleft"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "+moveright"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -545,7 +545,7 @@ evidence = "crates/cs-client/src/input.rs::tests::keyboard_turn_lookup_strafe_an
 
 [[item]]
 id = "+reload"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -555,12 +555,12 @@ evidence = "crates/cs-client/src/input.rs::tests::keyboard_turn_lookup_strafe_an
 
 [[item]]
 id = "+showscores"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "+speed"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -570,7 +570,7 @@ evidence = "crates/cs-client/src/input.rs::tests::keyboard_turn_lookup_strafe_an
 
 [[item]]
 id = "+use"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -590,57 +590,57 @@ evidence = "crates/cs-clientcore/tests/connection.rs::autowepswitch_and_userinfo
 
 [[item]]
 id = "_restart"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "_set_vid_level"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "_setaddons_folder"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "_setgamedir"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "_sethdmodels"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "_setrenderer"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "_setvideomode"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "_snd_mixahead"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "_window_xpos"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "_window_ypos"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "_windowed_mouse"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -655,27 +655,27 @@ evidence = "crates/cs-cvar/src/lib.rs::executes_cvars_binds_aliases_and_roundtri
 
 [[item]]
 id = "allow_levelshots"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "ambient_fade"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "ambient_level"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "ati_npatch"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "autobuy"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -685,7 +685,7 @@ evidence = "crates/cs-engine/src/console.rs (dispatched to BanList::add_id); cra
 
 [[item]]
 id = "bannedcfgfile"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -720,7 +720,7 @@ evidence = "crates/cs-cvar/src/defaults.rs, crates/cs-game/src/bots.rs, crates/c
 
 [[item]]
 id = "bot_allow_rogues"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -745,7 +745,7 @@ evidence = "crates/cs-cvar/src/defaults.rs, crates/cs-game/src/bots.rs, crates/c
 
 [[item]]
 id = "bot_auto_vacate"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -755,17 +755,17 @@ evidence = "crates/cs-cvar/src/defaults.rs, crates/cs-game/src/bots.rs, crates/c
 
 [[item]]
 id = "bot_debug"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "bot_defer_to_human"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "bot_enable"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -775,47 +775,47 @@ evidence = "crates/cs-cvar/src/defaults.rs, crates/cs-game/src/bots.rs::maintain
 
 [[item]]
 id = "bot_join_team"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "bot_nav_edit"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "bot_nav_zdraw"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "bot_prefix"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "bot_profile_db"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "bot_quicksave"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "bot_quota_match"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "bot_show_danger"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "bot_show_nav"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -825,22 +825,22 @@ evidence = "crates/cs-cvar/src/defaults.rs, crates/cs-game/src/bots.rs, crates/c
 
 [[item]]
 id = "bot_traceview"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "bot_walk"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "bot_zombie"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "bottomcolor"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -865,7 +865,7 @@ evidence = "crates/cs-game/tests/buy.rs::the_buy_menus_follow_the_clients_prefer
 
 [[item]]
 id = "cancelselect"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -890,12 +890,12 @@ evidence = "crates/cs-game/tests/teams.rs::chooseteam_shows_the_in_game_menu"
 
 [[item]]
 id = "cl_allow_download"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_allow_upload"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -905,7 +905,7 @@ evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-cl
 
 [[item]]
 id = "cl_allowupload"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -920,7 +920,7 @@ evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/app.rs; crates/
 
 [[item]]
 id = "cl_bmodelinterp"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -930,12 +930,12 @@ evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/view_effects.rs
 
 [[item]]
 id = "cl_charset"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_clockreset"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -945,32 +945,32 @@ evidence = "crates/cs-client/src/input.rs::tests::cmd_clock_100hz_grid_emits_10m
 
 [[item]]
 id = "cl_cmdbackup"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_cmdrate"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_corpsestay"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_dlmax"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_download_ingame"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_envshot_size"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -980,7 +980,7 @@ evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-cl
 
 [[item]]
 id = "cl_fixtimerate"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -990,72 +990,72 @@ evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/app.rs; crates/
 
 [[item]]
 id = "cl_himodels"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_idealpitchscale"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_laddermode"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_lc"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_lightstyle_lerping"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_logocolor"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_logofile"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_lw"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_min_ct"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_min_t"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_minmodels"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_mousegrab"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_nopred"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_nosmooth"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1065,22 +1065,22 @@ evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/hud.rs; crat
 
 [[item]]
 id = "cl_scoreboard_bg"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_shadows"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_showerror"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_showevents"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1090,12 +1090,12 @@ evidence = "crates/cs-client/tests/phase10_ui.rs::cl_showfps_and_con_notifytime_
 
 [[item]]
 id = "cl_showpacketloss"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_showpos"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1105,22 +1105,22 @@ evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/app.rs; crates/
 
 [[item]]
 id = "cl_smoothtime"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_test_bandwidth"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_timeout"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_trace_messages"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1130,32 +1130,32 @@ evidence = "crates/cs-clientcore/src/cvars.rs::tests::userinfo_cvars_are_the_pro
 
 [[item]]
 id = "cl_upmax"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_viewbob"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_vsmoothing"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_weather"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "clear"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cmd_scripting"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1165,7 +1165,7 @@ evidence = "crates/cs-cvar/src/lib.rs::executes_cvars_binds_aliases_and_roundtri
 
 [[item]]
 id = "con_charset"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1175,27 +1175,27 @@ evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/console.rs; 
 
 [[item]]
 id = "con_fontnum"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "con_fontscale"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "con_fontsize"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "con_mapfilter"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "con_mono"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1205,12 +1205,12 @@ evidence = "crates/cs-client/tests/phase10_ui.rs::cl_showfps_and_con_notifytime_
 
 [[item]]
 id = "connect"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "console"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1230,27 +1230,27 @@ evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/camera.rs; crat
 
 [[item]]
 id = "delta_clear"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "delta_stats"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "demos"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "direct"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "disconnect"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1260,7 +1260,7 @@ evidence = "crates/cs-client/tests/phase9_sound.rs::classic_audio_defaults_and_r
 
 [[item]]
 id = "dlfile"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1275,17 +1275,17 @@ evidence = "crates/cs-engine/tests/console.rs::server_admin_commands_maps_versio
 
 [[item]]
 id = "dsp_coeff_table"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "dsp_off"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "echo"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1305,12 +1305,12 @@ evidence = "crates/cs-engine/tests/console.rs::quit_and_exit_are_quit"
 
 [[item]]
 id = "fastsprites"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "find"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1325,17 +1325,17 @@ evidence = "crates/cs-cvar/src/lib.rs; crates/cs-client/src/app.rs"
 
 [[item]]
 id = "fps_override"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "fullinfo"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "fullscreen"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1345,7 +1345,7 @@ evidence = "crates/cs-clientcore/tests/connection.rs::autowepswitch_and_userinfo
 
 [[item]]
 id = "give"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1355,32 +1355,32 @@ evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/render/bsp_rend
 
 [[item]]
 id = "gl_clear"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "gl_dither"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "gl_flipmatrix"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "gl_fog"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "gl_keeptjunctions"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "gl_lightholes"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1390,112 +1390,112 @@ evidence = "crates/cs-client/src/ui/options.rs::tests::mouse_tab_low_latency_bin
 
 [[item]]
 id = "gl_lowlatency_debugoutput"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "gl_lowlatency_maxslop_ms"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "gl_lowlatency_minslop_ms"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "gl_max_size"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "gl_monolights"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "gl_overbright"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "gl_picmip"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "gl_polyoffset"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "gl_round_down"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "gl_spriteblend"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "gl_use_shaders"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "gl_vbo_dlightmode"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "gl_vsync"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-client/src/render/mod.rs::tests::swapchain_latency_selects_present_mode_and_frame_latency; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "nosound"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "waterroom_type"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "gl_wateramp"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "gl_zmax"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "gl_widescreen_yfov"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "god"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "graphheight"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "heartbeat"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "height"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1505,47 +1505,47 @@ evidence = "crates/cs-cvar/src/lib.rs::tests::bindtoggle_incrementvar_multvar_co
 
 [[item]]
 id = "hostage_ai_enable"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "hostage_debug"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "hostage_stop"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "hostmap"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "hpk_maxsize"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "httpstop"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "hud_capturemouse"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "hud_centerid"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "hud_classautokill"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1555,7 +1555,7 @@ evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-cl
 
 [[item]]
 id = "hud_draw"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1565,122 +1565,122 @@ evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/hud.rs; crat
 
 [[item]]
 id = "hud_scale"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "hud_takesshots"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "hud_textmode"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "hud_utf8"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "impulse"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "interp"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "invnext"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "invprev"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "joy_axis_binding"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "joy_enable"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "joy_forward"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "joy_forward_deadzone"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "joy_forward_key_threshold"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "joy_lt_threshold"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "joy_pitch"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "joy_pitch_deadzone"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "joy_rt_threshold"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "joy_side"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "joy_side_deadzone"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "joy_side_key_threshold"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "joy_yaw"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "joy_yaw_deadzone"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "joystick"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "key_rotate"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1695,7 +1695,7 @@ evidence = "crates/cs-game/tests/player.rs::kill_command_kills_and_costs_a_frag"
 
 [[item]]
 id = "lastdemo"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1705,17 +1705,17 @@ evidence = "crates/cs-game/tests/inventory.rs::lastinv_without_a_last_item_takes
 
 [[item]]
 id = "lightgamma"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "listid"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "listip"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1745,27 +1745,27 @@ evidence = "crates/cs-engine/src/console.rs (dispatched to ServerLogger::remove_
 
 [[item]]
 id = "logsdir"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "look_filter"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "lookspring"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "lookstrafe"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "lservercfgfile"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1790,22 +1790,22 @@ evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-cl
 
 [[item]]
 id = "m_forward"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "m_ignore"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "m_mousethread_sleep"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "m_side"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1815,12 +1815,12 @@ evidence = "crates/cs-engine/tests/console.rs::changelevel_validates_the_name"
 
 [[item]]
 id = "mapchangecfgfile"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "mapcyclefile"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1830,37 +1830,37 @@ evidence = "crates/cs-engine/tests/console.rs::server_admin_commands_maps_versio
 
 [[item]]
 id = "max_shells"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "max_smokepuffs"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "mcache"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "menu_mp_firsttime"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "messagemode"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "messagemode2"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "model"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1875,7 +1875,7 @@ evidence = "crates/cs-game/tests/player.rs::cheats_notarget_and_fly_and_mirrorda
 
 [[item]]
 id = "motdfile"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1890,12 +1890,12 @@ evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-we
 
 [[item]]
 id = "mp_allowmonsters"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "mp_autokick_timeout"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1905,7 +1905,7 @@ evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-en
 
 [[item]]
 id = "mp_decals"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1915,12 +1915,12 @@ evidence = "crates/cs-game/tests/weapon_core.rs::mp_infinite_ammo_1_and_2_and_ti
 
 [[item]]
 id = "mp_ghostfrequency"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "mp_hostagepenalty"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1935,22 +1935,22 @@ evidence = "crates/cs-game/tests/grenades.rs::mp_infinite_grenades_keeps_grenade
 
 [[item]]
 id = "mp_kickpercent"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "mp_logdetail"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "mp_logmessages"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "mp_mapvoteratio"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1960,17 +1960,17 @@ evidence = "crates/cs-game/tests/player.rs::cheats_notarget_and_fly_and_mirrorda
 
 [[item]]
 id = "mp_scoreboard_showdefkit"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "mp_scoreboard_showhealth"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "mp_scoreboard_showmoney"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -1980,27 +1980,27 @@ evidence = "crates/cs-game/tests/weapon_core.rs::mp_infinite_ammo_1_and_2_and_ti
 
 [[item]]
 id = "net_graphheight"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "net_graphsolid"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "net_graphwidth"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "net_scale"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "net_speeds"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -2015,7 +2015,7 @@ evidence = "crates/cs-game/tests/hud_misc.rs::night_vision_toggles_for_a_player_
 
 [[item]]
 id = "noclip"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -2025,7 +2025,7 @@ evidence = "crates/cs-game/tests/player.rs::cheats_notarget_and_fly_and_mirrorda
 
 [[item]]
 id = "osk_enable"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -2045,7 +2045,7 @@ evidence = "crates/cs-engine/tests/console.rs::server_admin_commands_maps_versio
 
 [[item]]
 id = "pm_showclip"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -2055,12 +2055,12 @@ evidence = "crates/cs-engine/tests/console.rs::quit_and_exit_are_quit"
 
 [[item]]
 id = "r_adjust_fov"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "r_cachestudio"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -2070,47 +2070,47 @@ evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/render/decal_re
 
 [[item]]
 id = "r_detailtextures"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "r_lighting_modulate"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "r_prefertexturefiltering"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "r_refdll"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "r_showtree"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "r_speeds"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "r_sprite_lerping"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "r_sprite_lighting"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "r_studiocache"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -2130,7 +2130,7 @@ evidence = "crates/cs-game/tests/hud_misc.rs::radio_menus_and_aliases_pick_the_s
 
 [[item]]
 id = "rate"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -2140,17 +2140,17 @@ evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-en
 
 [[item]]
 id = "rebuy"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "reconnect"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "reload"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -2170,12 +2170,12 @@ evidence = "crates/cs-engine/tests/console.rs::server_admin_commands_maps_versio
 
 [[item]]
 id = "restart"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "room_hires"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -2185,7 +2185,7 @@ evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-cl
 
 [[item]]
 id = "s_combine_sounds"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -2195,17 +2195,17 @@ evidence = "crates/cs-cvar/src/lib.rs::tests::bindtoggle_incrementvar_multvar_co
 
 [[item]]
 id = "s_samplecount"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "s_show"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "s_warn_late_precache"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -2220,37 +2220,37 @@ evidence = "crates/cs-game/tests/chat.rs::say_team_reaches_the_team_only"
 
 [[item]]
 id = "scoreboard_shortheaders"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "scoreboard_showavatars"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "scoreboard_showhealth"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "scoreboard_showmoney"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "scr_conspeed"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "scr_downloading"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "screenshot"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -2265,7 +2265,7 @@ evidence = "crates/cs-engine/tests/signon.rs::probe_reaches_in_game_within_200_f
 
 [[item]]
 id = "servercfgfile"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -2290,7 +2290,7 @@ evidence = "crates/cs-proto48/src/messages.rs::tests::phase11_remaining_svc_clc_
 
 [[item]]
 id = "showbriefing"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -2300,302 +2300,302 @@ evidence = "crates/cs-engine/tests/console.rs::server_admin_commands_maps_versio
 
 [[item]]
 id = "shutdownserver"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_12mm_bullet1"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_12mm_bullet2"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_12mm_bullet3"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_9mm_bullet1"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_9mm_bullet2"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_9mm_bullet3"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_9mmar_bullet1"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_9mmar_bullet2"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_9mmar_bullet3"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_battery1"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_battery2"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_battery3"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_healthcharger1"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_healthcharger2"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_healthcharger3"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_healthkit1"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_healthkit2"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_healthkit3"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_plr_357_bullet1"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_plr_357_bullet2"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_plr_357_bullet3"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_plr_9mm_bullet1"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_plr_9mm_bullet2"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_plr_9mm_bullet3"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_plr_9mmar_bullet1"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_plr_9mmar_bullet2"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_plr_9mmar_bullet3"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_plr_9mmar_grenade1"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_plr_9mmar_grenade2"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_plr_9mmar_grenade3"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_plr_buckshot1"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_plr_buckshot2"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_plr_buckshot3"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_plr_rpg1"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_plr_rpg2"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_plr_rpg3"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_scientist_heal1"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_scientist_heal2"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_scientist_heal3"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_suitcharger1"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_suitcharger2"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sk_suitcharger3"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "skin"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sleeptime"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "slot1"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "slot10"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "slot2"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "slot3"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "slot4"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "slot5"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "slot6"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "slot7"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "slot8"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "slot9"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "snapshot"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "snd_mute_losefocus"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "snd_occlusion"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-client/src/audio/mixer.rs; crates/cs-client/tests/phase18_stage1_walkthrough.rs"
 
 [[item]]
 id = "soundfade"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sp_decals"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -2605,37 +2605,37 @@ evidence = "crates/cs-engine/tests/signon.rs::probe_reaches_in_game_within_200_f
 
 [[item]]
 id = "spec_autodirector_internal"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "spec_drawcone_internal"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "spec_drawnames_internal"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "spec_drawstatus_internal"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "spec_mode_internal"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "spec_pip"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "startdemos"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -2665,57 +2665,57 @@ evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-we
 
 [[item]]
 id = "sv_aim"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_allow_autoaim"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_allow_dlfile"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_allow_joystick"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_allow_mouse"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_allow_noinputdevices"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_allow_physx"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_allow_touch"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_allow_vr"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_allowdownload"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_allowupload"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -2725,12 +2725,12 @@ evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-en
 
 [[item]]
 id = "sv_background_freeze"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_check_errors"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -2740,32 +2740,32 @@ evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-en
 
 [[item]]
 id = "sv_downloadurl"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_enableoldqueries"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_failuretime"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_filterban"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_force_ent_intersection"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_instancedbaseline"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -2780,27 +2780,27 @@ evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-en
 
 [[item]]
 id = "sv_log_onefile"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_log_singleplayer"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_logbans"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_logrelay"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_logsecret"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -2825,12 +2825,12 @@ evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-en
 
 [[item]]
 id = "sv_newunit"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_outofdatetime"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -2840,12 +2840,12 @@ evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-en
 
 [[item]]
 id = "sv_precache_meshes"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_proxies"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -2870,42 +2870,42 @@ evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-en
 
 [[item]]
 id = "sv_reconnect_limit"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_send_logos"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_send_resources"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_tags"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_timeout"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_uploadmax"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_version"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "sv_visiblemaxplayers"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -2930,57 +2930,57 @@ evidence = "crates/cs-engine/tests/console.rs::server_admin_commands_maps_versio
 
 [[item]]
 id = "toggle"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "toggleconsole"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "topcolor"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "touch_config_file"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "touch_emulate"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "touch_enable"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "ui_borderclip"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "ui_language"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "ui_renderworld"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "ui_show_window_stack"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "ui_showmodels"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -2990,7 +2990,7 @@ evidence = "crates/cs-cvar/src/lib.rs::executes_cvars_binds_aliases_and_roundtri
 
 [[item]]
 id = "unbindall"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -3015,87 +3015,87 @@ evidence = "crates/cs-engine/tests/console.rs::server_admin_commands_maps_versio
 
 [[item]]
 id = "vgui_utf8"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "vibration_enable"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "vibration_length"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "vid_displayfrequency"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "vid_highdpi"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "vid_mode"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "vid_rotate"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "vid_scale"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "viewframe"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "viewmodel"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "viewnext"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "viewprev"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "viewsize"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "violence_ablood"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "violence_agibs"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "violence_hblood"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "violence_hgibs"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -3110,12 +3110,12 @@ evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-cl
 
 [[item]]
 id = "voice_forcemicrecord"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "voice_inputfromfile"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -3125,12 +3125,12 @@ evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-cl
 
 [[item]]
 id = "voice_modenable"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "voice_recordtofile"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -3140,12 +3140,12 @@ evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-we
 
 [[item]]
 id = "voice_serverdebug"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "width"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -3160,7 +3160,7 @@ evidence = "crates/cs-engine/src/console.rs (dispatched to BanList::write_id_cfg
 
 [[item]]
 id = "writeip"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -3240,12 +3240,12 @@ evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-we
 
 [[item]]
 id = "cl_language"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "cl_observercrosshair"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -3255,22 +3255,22 @@ evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/hud.rs; crat
 
 [[item]]
 id = "spec_autodirector"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "spec_drawcone"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "spec_drawnames"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "spec_drawstatus"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -3320,37 +3320,37 @@ evidence = "crates/cs-client/src/app.rs; crates/cs-clientcore/src/rcon.rs::tests
 
 [[item]]
 id = "rcon_address"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "rcon_port"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "password"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "listipcfgfile"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "mp_logecho"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "mp_logfile"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
 id = "master_server"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -3360,7 +3360,7 @@ evidence = "crates/cs-hltv/src/proxy.rs::tests::upstream_hltv_handshake_a2s_info
 
 [[item]]
 id = "tv_name"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
@@ -3720,240 +3720,240 @@ evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/render/rtx.rs; 
 
 [[item]]
 id = "_cl_addons_folder"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs} (defaults and flags as registered by the retail hw.dll/client.dll/mp.dll)"
 
 [[item]]
 id = "cl_fixmodelinterpolationartifacts"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs} (defaults and flags as registered by the retail hw.dll/client.dll/mp.dll)"
 
 [[item]]
 id = "cl_fog_b"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs} (defaults and flags as registered by the retail hw.dll/client.dll/mp.dll)"
 
 [[item]]
 id = "cl_fog_density"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs} (defaults and flags as registered by the retail hw.dll/client.dll/mp.dll)"
 
 [[item]]
 id = "cl_fog_g"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs} (defaults and flags as registered by the retail hw.dll/client.dll/mp.dll)"
 
 [[item]]
 id = "cl_fog_r"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs} (defaults and flags as registered by the retail hw.dll/client.dll/mp.dll)"
 
 [[item]]
 id = "cl_gaitestimation"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs} (defaults and flags as registered by the retail hw.dll/client.dll/mp.dll)"
 
 [[item]]
 id = "gl_alphamin"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs} (defaults and flags as registered by the retail hw.dll/client.dll/mp.dll)"
 
 [[item]]
 id = "hd_background"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs} (defaults and flags as registered by the retail hw.dll/client.dll/mp.dll)"
 
 [[item]]
 id = "hud_drawhistory_time"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs} (defaults and flags as registered by the retail hw.dll/client.dll/mp.dll)"
 
 [[item]]
 id = "lambert"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs} (defaults and flags as registered by the retail hw.dll/client.dll/mp.dll)"
 
 [[item]]
 id = "r_bmodelinterp"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs} (defaults and flags as registered by the retail hw.dll/client.dll/mp.dll)"
 
 [[item]]
 id = "r_detailtexturessupported"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs} (defaults and flags as registered by the retail hw.dll/client.dll/mp.dll)"
 
 [[item]]
 id = "r_glowshellfreq"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs} (defaults and flags as registered by the retail hw.dll/client.dll/mp.dll)"
 
 [[item]]
 id = "traceralpha"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs} (defaults and flags as registered by the retail hw.dll/client.dll/mp.dll)"
 
 [[item]]
 id = "tracerblue"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs} (defaults and flags as registered by the retail hw.dll/client.dll/mp.dll)"
 
 [[item]]
 id = "tracergreen"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs} (defaults and flags as registered by the retail hw.dll/client.dll/mp.dll)"
 
 [[item]]
 id = "tracerlength"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs} (defaults and flags as registered by the retail hw.dll/client.dll/mp.dll)"
 
 [[item]]
 id = "traceroffset"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs} (defaults and flags as registered by the retail hw.dll/client.dll/mp.dll)"
 
 [[item]]
 id = "tracerred"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs} (defaults and flags as registered by the retail hw.dll/client.dll/mp.dll)"
 
 [[item]]
 id = "tracerspeed"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs} (defaults and flags as registered by the retail hw.dll/client.dll/mp.dll)"
 
 [[item]]
 id = "c_maxdistance"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs::register_default_cvars (third-person camera default 200.0, client.dll)"
 
 [[item]]
 id = "c_maxpitch"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs::register_default_cvars (third-person camera default 90.0, client.dll)"
 
 [[item]]
 id = "c_maxyaw"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs::register_default_cvars (third-person camera default 135.0, client.dll)"
 
 [[item]]
 id = "c_mindistance"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs::register_default_cvars (third-person camera default 30.0, client.dll)"
 
 [[item]]
 id = "c_minpitch"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs::register_default_cvars (third-person camera default 0.0, client.dll)"
 
 [[item]]
 id = "c_minyaw"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs::register_default_cvars (third-person camera default -135.0, client.dll)"
 
 [[item]]
 id = "cam_command"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs::register_default_cvars (third-person camera mode command, client.dll)"
 
 [[item]]
 id = "cam_idealdist"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs::register_default_cvars (third-person camera default 64, client.dll)"
 
 [[item]]
 id = "cam_idealpitch"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs::register_default_cvars (third-person camera default 0, client.dll)"
 
 [[item]]
 id = "cam_idealyaw"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs::register_default_cvars (third-person camera default 90, client.dll)"
 
 [[item]]
 id = "cam_snapto"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs::register_default_cvars (third-person camera snap toggle, client.dll)"
 
 [[item]]
 id = "cl_resend"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs::register_default_cvars (connection retry interval 6.0 s, swds.dll)"
 
 [[item]]
 id = "cl_solid_players"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs::register_default_cvars (client prediction solid players toggle, swds.dll)"
 
 [[item]]
 id = "clockwindow"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs::register_default_cvars (anti-speedhack clock drift window 0.5 s, swds.dll)"
 
 [[item]]
 id = "coop"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs::register_default_cvars (cooperative play mode cvar, swds.dll/hw.dll)"
 
 [[item]]
 id = "deathmatch"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs::register_default_cvars (deathmatch play mode cvar, swds.dll/hw.dll)"
 
 [[item]]
 id = "fakelag"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs::register_default_cvars (simulated latency ms, swds.dll)"
 
 [[item]]
 id = "fakeloss"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs::register_default_cvars (simulated packet loss %, swds.dll)"
 
 [[item]]
 id = "r_shadows"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs::register_default_cvars (engine studio shadows toggle, hw.dll)"
 
 [[item]]
 id = "r_traceglow"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs::register_default_cvars (glow sprite studio/player occlusion toggle, hw.dll)"
 
 [[item]]
 id = "skill"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs::register_default_cvars (game skill level default 1, swds.dll/hw.dll)"
 
 [[item]]
 id = "speak_enabled"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs::register_default_cvars (server speak/spk VOX filterable toggle, hw.dll)"
 
 [[item]]
 id = "sv_logblocks"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs::register_default_cvars (log blocked connectionless packets, swds.dll/hw.dll)"
 
 [[item]]
 id = "sv_region"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs::register_default_cvars (master server region code default 255)"
 
 [[item]]
 id = "sv_stats"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs::register_default_cvars (collect CPU usage stats, swds.dll/hw.dll)"
 
 [[item]]
 id = "v_dark"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs::register_default_cvars (screen fade-in from black on startdark maps, hw.dll)"
 
 [[item]]
 id = "sv_allow_legacy_queries"
-status = "tested"
+status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-engine/tests/gap_253_291_identity.rs::sec_08_sv_allow_legacy_queries_cvar_toggles_via_console_and_rcon (SEC-08 opt-in for legacy unauthenticated OOB queries, default 0)"

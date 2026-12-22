@@ -82,6 +82,7 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        #[cfg(feature = "gpu")]
         Some("visual-diff") => match xtask::visual_diff::run_visual_diff(args) {
             Ok(code) => code,
             Err(msg) => {
@@ -89,6 +90,14 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        #[cfg(not(feature = "gpu"))]
+        Some("visual-diff") => {
+            eprintln!(
+                "error: `visual-diff` requires the `gpu` feature: run `cargo run -p xtask --features gpu -- visual-diff ...`"
+            );
+            ExitCode::from(2)
+        }
+        #[cfg(feature = "gpu")]
         Some("bench") => match xtask::bench::run_bench(args) {
             Ok(code) => code,
             Err(msg) => {
@@ -96,6 +105,13 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        #[cfg(not(feature = "gpu"))]
+        Some("bench") => {
+            eprintln!(
+                "error: `bench` requires the `gpu` feature: run `cargo run -p xtask --features gpu -- bench ...`"
+            );
+            ExitCode::from(2)
+        }
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)

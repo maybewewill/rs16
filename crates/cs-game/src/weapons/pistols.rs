@@ -38,7 +38,7 @@
 use cs_engine::consts::{FL_DUCKING, FL_ONGROUND};
 use cs_engine::event_flags::FEV_NOTHOST;
 use cs_engine::{EdictId, EngineApi};
-use cs_sim::pm::math::angle_vectors;
+use cs_pm::pm::math::angle_vectors;
 use glam::Vec3;
 
 use super::core::{

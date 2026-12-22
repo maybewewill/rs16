@@ -1270,3 +1270,36 @@ fn mp_infinite_grenades_keeps_grenade_after_throw() {
         assert_eq!(game.player_ammo(0, ix), Some(1));
     });
 }
+
+#[test]
+fn wave1_retire_weapon_destroys_empty_grenade_when_no_other_weapon_exists() {
+    let mut b = arena(Vec3::new(5000.0, 0.0, 0.0));
+    b.run(|game, eng| {
+        // Strip every weapon (including knife) via `player_weaponstrip`, then arm 1 HE grenade.
+        let strip = game
+            .test_spawn_entity(eng, "player_weaponstrip", &[])
+            .expect("spawn player_weaponstrip");
+        let player_edict = eng.client_edict(0);
+        game.test_use_entity_by(eng, strip, player_edict);
+        arm(game, eng, WeaponId::HeGrenade, 1);
+        throw(game, eng, WeaponId::HeGrenade);
+        // Run client idle frames past the 0.5s throw-retire timer so `WeaponIdle` calls `retire_weapon`.
+        let n = idle_until_switched(game, eng, WeaponId::HeGrenade);
+        assert!((45..=55).contains(&n), "{n} commands");
+        assert_eq!(
+            game.player_weapon_state(0).unwrap().2,
+            None,
+            "empty grenade must be holstered/cleared when no other weapon exists"
+        );
+        assert!(
+            !game.carried_weapons(0).contains(&WeaponId::HeGrenade),
+            "empty grenade must be removed from carried_weapons after retire"
+        );
+        let (mask, _) = game.weapons_mask(0).unwrap();
+        assert_eq!(
+            mask & WeaponId::HeGrenade.bit(),
+            0,
+            "empty grenade weapon bit must be cleared after retire"
+        );
+    });
+}

@@ -45,7 +45,7 @@ Counter-Strike 1.6 & GoldSrc Protocol 48 engine, client, and dedicated server in
 
 ## Features
 
-- **Protocol 48 Interop:** Two-way compatible with retail Steam `hl.exe` and `hlds.exe` (Build 10210); supports `de_*`/`cs_*`/`as_*`/`es_*`, 28 weapons + shield, `cs-hltv`, `cs-master`, `.dem` demos, HTTP/3 WebTransport, and Steam Voice.
+- **Protocol 48 interop** is partial. The [Build 10210 parity audit (RU)](docs/PARITY_HONEST_ASSESSMENT.md) records successful LAN sessions, connection failures and gaps in testing against Steam CS 1.6. The project includes `de_*`/`cs_*`/`as_*`/`es_*` modes, 28 weapons + shield, `cs-hltv`, `cs-master`, `.dem` demos, HTTP/3 WebTransport, and Steam Voice.
 - **Native & Browser:** `wgpu` desktop client (Vulkan/DX12/Metal) and `wasm32` WebGPU/WebGL2 browser PWA with local read-only Steam folder mount (IndexedDB cached, never uploaded).
 - **Instant Demo & ZBots:** 5v5 `CCSBot` AI and clean-room procedural `dm_rusthouse` arena (`--demo`) — zero Steam files required.
 - **5-Language Sandboxed Mods:** Run Python 3 (`< 5 ms` hot-reload), Rust, C++20, Go/WASI, and legacy `.amxx` plugins side-by-side, plus 15 built-in mods (`retakes`, `multi_1v1`, `csdm`, `gungame`, `zombie_plague`, `semiclip`, etc.).
@@ -82,7 +82,7 @@ cargo run --release -p cs-client -- --demo
 # Launch with auto-discovered retail Steam Half-Life assets
 cargo run --release -p cs-client -- --map de_dust2
 
-# Connect to any cs-server or retail HLDS server
+# Connect to a local Protocol 48 server
 cargo run --release -p cs-client -- --exec "connect 127.0.0.1:27015"
 ```
 

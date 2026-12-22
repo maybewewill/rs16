@@ -4,12 +4,12 @@
 
 use cs_clientcore::{Connection, ConnectionConfig};
 use cs_cvar::CVarRegistry;
+use cs_engine::walk_game::MoveParams;
+use cs_engine::walk_game::WalkGame;
 use cs_engine::{Server, ServerConfig, ServerMap};
 use cs_mod_host::{ModdedGame, ServerModHost};
 use cs_proto48::crypto::md5_hex;
 use cs_proto48::delta::DeltaRegistry;
-use cs_sim::pmove::MoveParams;
-use cs_sim::walk_game::WalkGame;
 use cs_transport::{LoopbackHub, PeerAddr};
 
 const ADMIN_SID: &str = "STEAM_0:0:1337";

@@ -4,6 +4,8 @@ All notable changes to `cs16-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+> **Parity clarification, 2026-12-15.** The 99.7% in v0.2.0 and 100% in v0.3.0 refer to weighted `implemented` ledger coverage. Both tags contain 1,705 entries, including 76 marked `verified`. The 304 findings in v1.0.0 belong to a separate audit. See the [Build 10210 comparison (RU)](docs/PARITY_HONEST_ASSESSMENT.md) for the limits of those counts and current test results.
+
 ---
 
 ## [1.0.0] - 2026-11-29

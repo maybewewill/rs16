@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+# Opt-in Tier 2 non-vanilla visual pipelines (`r_rtx`, `r_fsr`). Disabled in default GoldSrc builds.
+rtx = []
+fsr = []
+
 [dependencies]
 ab_glyph.workspace = true
 bytemuck.workspace = true

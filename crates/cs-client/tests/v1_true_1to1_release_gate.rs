@@ -50,9 +50,11 @@ use cs_bot::combat::angle_diff;
 use cs_bot::tactics::BotTacticalState;
 use cs_client::camera::Camera;
 use cs_client::input::button;
+#[cfg(feature = "fsr")]
 use cs_client::render::fsr::{FsrConfig, FsrQuality};
 use cs_client::render::mdl_renderer::{StudioInstance, viewmodel_transform_with_angles};
 use cs_client::render::particles::{ParticleSystem, clip_outdoor_weather_column};
+#[cfg(feature = "rtx")]
 use cs_client::render::rtx::RtxConfig;
 use cs_client::render::scene::{ModelRegistry, RENDERFX_DEAD_PLAYER, angle_vectors};
 use cs_client::render::{RenderSettings, Renderer, SceneDynamicData};
@@ -2981,82 +2983,61 @@ fn gate_5_ui_console_dropdown_options_video_and_fsr_rtx_pipeline() {
     );
 
     // 5C. Headless Vulkan `FSR 1.0` + `r_rtx 1` BVH build & render on `de_dust2` & `de_aztec`!
-    let _gpu_guard = cs_client::render::headless_gpu_test_lock();
-    let Ok(mut renderer) = Renderer::new_headless(1280, 720) else {
-        return;
-    };
-    for map_name in ["de_dust2", "de_aztec"] {
-        let map = BspMap::load(&vfs, map_name).expect("load map");
-        let sky = SkyboxTextures::load(&vfs, &map.skyname);
-        renderer.load_map(&map, &sky);
-        let cam = if map_name == "de_aztec" {
-            renderer
-                .first_water_camera_view()
-                .unwrap_or(Camera::default())
-        } else {
-            let sp = map.spawns.first().unwrap();
-            Camera {
-                position: sp.position + Vec3::new(0.0, 0.0, 64.0),
-                yaw_deg: sp.yaw_deg,
-                pitch_deg: 6.0,
-                roll_deg: 0.0,
-            }
+    #[cfg(all(feature = "rtx", feature = "fsr"))]
+    {
+        let _gpu_guard = cs_client::render::headless_gpu_test_lock();
+        let Ok(mut renderer) = Renderer::new_headless(1280, 720) else {
+            return;
         };
-        let settings = RenderSettings {
-            time_sec: 1.5,
-            ..RenderSettings::default()
-        };
-        let scene = SceneDynamicData {
-            vfs: Some(&vfs),
-            ..SceneDynamicData::default()
-        };
+        for map_name in ["de_dust2", "de_aztec"] {
+            let map = BspMap::load(&vfs, map_name).expect("load map");
+            let sky = SkyboxTextures::load(&vfs, &map.skyname);
+            renderer.load_map(&map, &sky);
+            let cam = if map_name == "de_aztec" {
+                renderer
+                    .first_water_camera_view()
+                    .unwrap_or(Camera::default())
+            } else {
+                let sp = map.spawns.first().unwrap();
+                Camera {
+                    position: sp.position + Vec3::new(0.0, 0.0, 64.0),
+                    yaw_deg: sp.yaw_deg,
+                    pitch_deg: 6.0,
+                    roll_deg: 0.0,
+                }
+            };
+            let settings = RenderSettings {
+                time_sec: 1.5,
+                ..RenderSettings::default()
+            };
+            let scene = SceneDynamicData {
+                vfs: Some(&vfs),
+                ..SceneDynamicData::default()
+            };
 
-        renderer.set_fsr_config(FsrConfig::default());
-        renderer.set_rtx_config(RtxConfig::default());
-        assert!(
-            renderer
-                .render_frame(
-                    &cam,
-                    &settings,
-                    &scene,
-                    egui::TexturesDelta::default(),
-                    &[],
-                    1.0,
-                    None
-                )
-                .is_some()
-        );
-        let (_, _, vanilla) = renderer
-            .readback_offscreen_rgba()
-            .expect("readback vanilla");
+            renderer.set_fsr_config(FsrConfig::default());
+            renderer.set_rtx_config(RtxConfig::default());
+            assert!(
+                renderer
+                    .render_frame(
+                        &cam,
+                        &settings,
+                        &scene,
+                        egui::TexturesDelta::default(),
+                        &[],
+                        1.0,
+                        None
+                    )
+                    .is_some()
+            );
+            let (_, _, vanilla) = renderer
+                .readback_offscreen_rgba()
+                .expect("readback vanilla");
 
-        renderer.set_fsr_config(FsrConfig {
-            enabled: true,
-            quality: FsrQuality::Quality,
-            sharpness: 0.2,
-        });
-        assert!(
-            renderer
-                .render_frame(
-                    &cam,
-                    &settings,
-                    &scene,
-                    egui::TexturesDelta::default(),
-                    &[],
-                    1.0,
-                    None
-                )
-                .is_some()
-        );
-        assert_eq!(renderer.last_render_dimensions(), (858, 482));
-
-        renderer.set_fsr_config(FsrConfig::default());
-        if renderer.rtx_supported() {
-            renderer.set_rtx_config(RtxConfig {
-                mode: 1,
-                shadows: true,
-                reflections: true,
-                gi: true,
+            renderer.set_fsr_config(FsrConfig {
+                enabled: true,
+                quality: FsrQuality::Quality,
+                sharpness: 0.2,
             });
             assert!(
                 renderer
@@ -3071,34 +3052,58 @@ fn gate_5_ui_console_dropdown_options_video_and_fsr_rtx_pipeline() {
                     )
                     .is_some()
             );
-            let (_, _, rtx) = renderer.readback_offscreen_rgba().expect("readback rtx");
-            let build_ms = renderer.last_rtx_bvh_build_ms();
-            let stats = renderer.rtx_bvh_stats().expect("rtx stats");
-            let diff: f64 = vanilla
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(rtx.as_chunks::<4>().0.iter())
-                .map(|(a, b)| {
-                    (a[0].abs_diff(b[0]) as f64
-                        + a[1].abs_diff(b[1]) as f64
-                        + a[2].abs_diff(b[2]) as f64)
-                        / 3.0
-                })
-                .sum::<f64>()
-                / (1280.0 * 720.0);
-            println!(
-                "[GATE 5 {map_name}] BVH build={build_ms:.2}ms nodes={} tris={} depth={} water_tris={} rtx_mae={diff:.2}",
-                stats.0, stats.1, stats.2, stats.3
-            );
-            assert!(
-                build_ms < 80.0,
-                "{map_name}: BVH build {build_ms:.2} ms >= 80 ms"
-            );
-            assert!(
-                diff > 2.0,
-                "{map_name}: RTX must visibly differ from vanilla (MAE={diff:.2})"
-            );
+            assert_eq!(renderer.last_render_dimensions(), (858, 482));
+
+            renderer.set_fsr_config(FsrConfig::default());
+            if renderer.rtx_supported() {
+                renderer.set_rtx_config(RtxConfig {
+                    mode: 1,
+                    shadows: true,
+                    reflections: true,
+                    gi: true,
+                });
+                assert!(
+                    renderer
+                        .render_frame(
+                            &cam,
+                            &settings,
+                            &scene,
+                            egui::TexturesDelta::default(),
+                            &[],
+                            1.0,
+                            None
+                        )
+                        .is_some()
+                );
+                let (_, _, rtx) = renderer.readback_offscreen_rgba().expect("readback rtx");
+                let build_ms = renderer.last_rtx_bvh_build_ms();
+                let stats = renderer.rtx_bvh_stats().expect("rtx stats");
+                let diff: f64 = vanilla
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(rtx.as_chunks::<4>().0.iter())
+                    .map(|(a, b)| {
+                        (a[0].abs_diff(b[0]) as f64
+                            + a[1].abs_diff(b[1]) as f64
+                            + a[2].abs_diff(b[2]) as f64)
+                            / 3.0
+                    })
+                    .sum::<f64>()
+                    / (1280.0 * 720.0);
+                println!(
+                    "[GATE 5 {map_name}] BVH build={build_ms:.2}ms nodes={} tris={} depth={} water_tris={} rtx_mae={diff:.2}",
+                    stats.0, stats.1, stats.2, stats.3
+                );
+                assert!(
+                    build_ms < 80.0,
+                    "{map_name}: BVH build {build_ms:.2} ms >= 80 ms"
+                );
+                assert!(
+                    diff > 2.0,
+                    "{map_name}: RTX must visibly differ from vanilla (MAE={diff:.2})"
+                );
+            }
         }
     }
 }

@@ -699,73 +699,27 @@ impl LobbyRegistry {
 
 fn parse_flat_json_fields(body: &[u8]) -> Result<BTreeMap<String, String>, &'static str> {
     let text = std::str::from_utf8(body).map_err(|_| "body must be UTF-8 JSON")?;
-    let mut rest = text
-        .trim()
-        .strip_prefix('{')
-        .and_then(|s| s.strip_suffix('}'))
-        .ok_or("expected JSON object")?
-        .trim();
+    let val: serde_json::Value = serde_json::from_str(text).map_err(|_| "malformed JSON object")?;
+    let obj = val.as_object().ok_or("expected JSON object")?;
     let mut map = BTreeMap::new();
-    while !rest.is_empty() {
-        let (key, after_key) = parse_json_string(rest)?;
-        let after_colon = after_key
-            .trim_start()
-            .strip_prefix(':')
-            .ok_or("expected ':'")?
-            .trim_start();
-        if after_colon.starts_with('"') {
-            let (val, after_val) = parse_json_string(after_colon)?;
-            map.insert(key, val);
-            rest = after_val.trim_start();
-        } else {
-            let end = after_colon.find(',').unwrap_or(after_colon.len());
-            let token = after_colon[..end].trim();
-            if token.is_empty() || token.starts_with('{') || token.starts_with('[') {
+    for (key, field) in obj {
+        match field {
+            serde_json::Value::String(s) => {
+                map.insert(key.clone(), s.clone());
+            }
+            serde_json::Value::Number(n) => {
+                map.insert(key.clone(), n.to_string());
+            }
+            serde_json::Value::Bool(b) => {
+                map.insert(key.clone(), b.to_string());
+            }
+            serde_json::Value::Null => {}
+            serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
                 return Err("unsupported JSON value");
             }
-            if token != "null" {
-                map.insert(key, token.to_string());
-            }
-            rest = after_colon[end..].trim_start();
-        }
-        if let Some(next) = rest.strip_prefix(',') {
-            rest = next.trim_start();
-            if rest.is_empty() {
-                return Err("trailing comma");
-            }
-        } else if !rest.is_empty() {
-            return Err("malformed JSON object");
         }
     }
     Ok(map)
-}
-
-fn parse_json_string(input: &str) -> Result<(String, &str), &'static str> {
-    let after_open = input.strip_prefix('"').ok_or("expected JSON string")?;
-    let mut chars = after_open.char_indices();
-    let mut out = String::new();
-    while let Some((idx, ch)) = chars.next() {
-        match ch {
-            '"' => return Ok((out, &after_open[idx + 1..])),
-            '\\' => {
-                let (_, esc) = chars.next().ok_or("unterminated JSON escape")?;
-                match esc {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    '/' => out.push('/'),
-                    'b' => out.push('\u{08}'),
-                    'f' => out.push('\u{0C}'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    _ => return Err("unsupported JSON escape"),
-                }
-            }
-            c if (c as u32) < 0x20 => return Err("control character in JSON string"),
-            c => out.push(c),
-        }
-    }
-    Err("unterminated JSON string")
 }
 
 #[cfg(test)]

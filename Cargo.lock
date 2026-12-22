@@ -747,9 +747,9 @@ dependencies = [
  "cs-game",
  "cs-mod-api",
  "cs-platform",
+ "cs-pm",
  "cs-probe",
  "cs-proto48",
- "cs-sim",
  "cs-transport",
  "cs-vfs",
  "glam",
@@ -786,12 +786,14 @@ dependencies = [
  "cs-vfs",
  "glam",
  "opus",
+ "serde_json",
 ]
 
 [[package]]
 name = "cs-master"
 version = "1.0.0"
 dependencies = [
+ "serde_json",
  "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
@@ -821,7 +823,6 @@ dependencies = [
  "cs-platform",
  "cs-pm",
  "cs-proto48",
- "cs-sim",
  "cs-transport",
  "cs-vfs",
  "glam",
@@ -908,7 +909,6 @@ dependencies = [
  "cs-cvar",
  "cs-engine",
  "cs-proto48",
- "cs-sim",
  "cs-transport",
  "tracing",
  "tracing-subscriber",
@@ -933,33 +933,15 @@ dependencies = [
  "cs-platform",
  "cs-proto48",
  "cs-relay",
- "cs-sim",
  "cs-transport",
  "cs-vfs",
  "ctrlc",
  "glam",
  "image",
  "opus",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "cs-sim"
-version = "1.0.0"
-dependencies = [
- "cs-assets",
- "cs-cvar",
- "cs-engine",
- "cs-pm",
- "cs-probe",
- "cs-proto48",
- "cs-sim",
- "cs-transport",
- "cs-vfs",
- "glam",
- "serde",
- "tracing",
 ]
 
 [[package]]
@@ -996,7 +978,6 @@ dependencies = [
  "cs-platform",
  "cs-pm",
  "cs-proto48",
- "cs-sim",
  "cs-transport",
  "cs-vfs",
  "egui",

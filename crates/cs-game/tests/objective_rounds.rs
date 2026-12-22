@@ -16,9 +16,9 @@ use cs_game::money::{
 use cs_game::player::dmg;
 use cs_game::rules::WinStatus;
 use cs_game::weapons::WeaponId;
+use cs_pm::pm::consts::{IN_ATTACK, IN_USE};
 use cs_proto48::delta::GoldSrcUserCmd;
 use cs_proto48::usermsg::CsUserMsg;
-use cs_sim::pm::consts::{IN_ATTACK, IN_USE};
 use glam::Vec3;
 
 const ZONE_AT: Vec3 = Vec3::new(1000.0, 0.0, 0.0);

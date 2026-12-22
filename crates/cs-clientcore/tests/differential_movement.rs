@@ -12,7 +12,7 @@ use cs_clientcore::{ConnState, Connection, ConnectionConfig};
 use cs_engine::ServerMap;
 use cs_pm::collision::WorldCollision;
 use cs_proto48::crypto::md5_hex;
-use cs_proto48::delta::GoldSrcUserCmd;
+use cs_proto48::delta::{GoldSrcClientData, GoldSrcUserCmd};
 use cs_transport::{PeerAddr, UdpTransport};
 use cs_vfs::{Vfs, VfsConfig};
 use predict_support::{
@@ -294,6 +294,31 @@ fn differential_60s_pmove_direct_matches_server_zero_drift() {
     );
 }
 
+/// Whether the server lets this player walk. A late joiner spectates until the next round with
+/// health 1 and deadflag 0, and every camera change of a spectator would count as a teleport.
+fn is_playing(d: &GoldSrcClientData) -> bool {
+    d.iuser1 == 0 && d.weapons != 0
+}
+
+#[test]
+fn a_late_joining_spectator_is_not_playing() {
+    // Values HLDS build 10210 sent on de_dust2 to a late joiner, then to a spawned player.
+    let spectator = GoldSrcClientData {
+        health: 1.0,
+        maxspeed: 900.0,
+        iuser1: 3,
+        ..Default::default()
+    };
+    let spawned = GoldSrcClientData {
+        health: 100.0,
+        maxspeed: 250.0,
+        weapons: 0xa002_0040,
+        ..Default::default()
+    };
+    assert!(!is_playing(&spectator));
+    assert!(is_playing(&spawned));
+}
+
 #[test]
 #[ignore = "needs a live HLDS server: set CS16_HLDS_ADDR"]
 fn differential_60s_movement_trace_against_hlds() {
@@ -319,8 +344,10 @@ fn differential_60s_movement_trace_against_hlds() {
     );
     let mut conn = Connection::new(transport, PeerAddr::Udp(peer), cfg);
     conn.set_userinfo("_vgui_menus", "0");
-    conn.set_world_collision(Some(world));
+    // `connect` forgets the previous map, so the collision is set after it.
     conn.connect();
+    conn.set_world_collision(Some(world));
+    assert!(conn.predictor().has_world());
 
     let started = Instant::now();
     let mut next = started;
@@ -360,7 +387,7 @@ fn differential_60s_movement_trace_against_hlds() {
             let alive = conn.fx().hud.health > 0
                 && conn
                     .client_data()
-                    .is_some_and(|d| d.deadflag == 0 && d.health > 0.0);
+                    .is_some_and(|d| d.deadflag == 0 && d.health > 0.0 && is_playing(d));
             let walking = alive && go_at.is_some_and(|g| now >= g);
             let seen = last_ack;
             for c in conn.predictor().checks().iter().filter(|c| c.ack > seen) {

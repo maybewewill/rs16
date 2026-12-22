@@ -61,9 +61,9 @@ pub mod world;
 pub mod zones;
 
 use cs_engine::{EdictId, EngineApi, GameDll};
+use cs_pm::pm::{PmShared, pm_init};
 use cs_proto48::delta::{DeltaMarks, GoldSrcClientData, GoldSrcEntityState, GoldSrcUserCmd};
 use cs_proto48::usermsg::UserMsgRegistry;
-use cs_sim::pm::{PmShared, pm_init};
 use glam::Vec3;
 
 pub use entity::{GameEntity, create_entity};

@@ -12,8 +12,8 @@ use cs_engine::{EngineApi, GameDll, ServerConfig, ServerMap};
 use cs_game::CsGame;
 use cs_game::rules::WinStatus;
 use cs_game::weapons::WeaponId;
+use cs_pm::pm::consts::IN_ATTACK;
 use cs_proto48::delta::GoldSrcUserCmd;
-use cs_sim::pm::consts::IN_ATTACK;
 use glam::Vec3;
 
 const CONTENTS_EMPTY: i32 = -1;

@@ -1247,60 +1247,7 @@ impl Cs16App {
 
     /// Syncs `FCVAR_USERINFO` and mirrored client prediction/network CVars to `Session`.
     fn sync_client_cvars_to_session(&mut self, full: bool) {
-        if !self.session.is_active() {
-            return;
-        }
-        if full {
-            let vars: Vec<(String, String)> = self
-                .cvars
-                .userinfo_vars()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect();
-            for (k, v) in vars {
-                self.session.set_client_cvar(&k, &v);
-            }
-            let _ = self.cvars.take_dirty_userinfo();
-        } else {
-            for (k, v) in self.cvars.take_dirty_userinfo() {
-                self.session.set_client_cvar(&k, &v);
-            }
-        }
-        if self.session.is_local() {
-            for (k, v) in self.cvars.take_dirty_server() {
-                let _ = self.session.server_console(&format!("{k} {v}"));
-            }
-        } else {
-            let _ = self.cvars.take_dirty_server();
-        }
-        for name in [
-            "cl_cmdrate",
-            "cl_timeout",
-            "cl_nopred",
-            "cl_nosmooth",
-            "cl_smoothtime",
-            "ex_interp",
-            "r_bmodelinterp",
-            "cl_fixmodelinterpolationartifacts",
-            "cl_gaitestimation",
-            "cl_allowdownload",
-            "cl_allowupload",
-            "cl_shadows",
-            "cl_minmodels",
-            "cl_min_ct",
-            "cl_min_t",
-            "fastsprites",
-            "max_smokepuffs",
-            "mp_decals",
-            "cl_corpsestay",
-            "max_shells",
-            "cl_observercrosshair",
-            "cl_filterstuffcmd",
-        ] {
-            let desired = self.cvars.get_str(name).to_string();
-            if full || self.session.client_cvar(name).as_deref() != Some(desired.as_str()) {
-                self.session.set_client_cvar(name, &desired);
-            }
-        }
+        self.session.sync_cvars(&mut self.cvars, full);
     }
 
     fn ingest_mod_usermsg(&mut self, name: &str, payload: &[u8]) {

@@ -17,11 +17,11 @@ use cs_mod_api::{
     PlayerSayCtx, PlayerSpawnCtx, PlayerTakeDamageCtx, PlayersShouldCollideCtx, RoundEndCtx,
     RoundStartCtx, ScreenFadeSpec, ScreenShakeSpec, ShowMotdSpec, TeamKind, VfxOp, WeaponEventCtx,
 };
+use cs_pm::pm::math::angle_vectors;
 use cs_proto48::bitbuf::MsgWriter;
 use cs_proto48::messages::{drc, write_svc_director};
 use cs_proto48::tempent::{self, BeamParams};
 use cs_proto48::usermsg::CsUserMsg;
-use cs_sim::pm::math::angle_vectors;
 use glam::Vec3;
 
 use crate::GameState;

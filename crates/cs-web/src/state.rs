@@ -63,6 +63,7 @@ use cs_client::ui::{
     draw_showspeed, draw_top_left_console_overlays, should_draw_dynamic_crosshair,
 };
 use cs_client::view::{FrameView, MapFxWorld, ViewBuilder, ViewInputs};
+use cs_clientcore::cvars::sort_userinfo;
 use cs_clientcore::hud::{DeathNotice, HudState, RADIO_FLASH_DURATION_SECS, VguiMenuState};
 use cs_clientcore::sound::{PITCH_NORM, SoundStart};
 use cs_clientcore::{
@@ -445,6 +446,9 @@ pub struct WebClientState {
     pub egui_bridge: WebEguiBridge,
     pub view: ViewBuilder,
     pub session: SessionMode,
+    /// What a session that ended still had to send: its goodbye to the server. The host gets it
+    /// with the next [`take_net_packets`](Self::take_net_packets).
+    farewell_packets: Vec<Vec<u8>>,
     loaded_map: Option<String>,
     loaded_bsp: Option<Arc<BspMap>>,
     collision: Option<Arc<WorldCollision>>,
@@ -572,6 +576,7 @@ impl WebClientState {
             egui_bridge: WebEguiBridge::default(),
             view: ViewBuilder::new(),
             session: SessionMode::Idle,
+            farewell_packets: Vec::new(),
             loaded_map: None,
             loaded_bsp: None,
             collision: None,
@@ -1195,6 +1200,8 @@ impl WebClientState {
 
     pub fn connect_remote(&mut self) -> Result<(), String> {
         self.disconnect();
+        // The host has closed the old session's socket: its goodbye must not go to the new one.
+        self.farewell_packets.clear();
         let (transport, handle) = ChannelTransport::new_pair(PeerAddr::Web(0));
         let name = {
             let n = self.cvars.get_str("name");
@@ -1287,11 +1294,11 @@ impl WebClientState {
         if matches!(self.session, SessionMode::Idle) {
             return;
         }
-        const MIRROR_NAMES: [&str; 21] = [
+        // No userinfo cvar: setting one again would move it to the end of the userinfo.
+        const MIRROR_NAMES: [&str; 20] = [
             "cl_cmdrate",
             "cl_timeout",
             "cl_nopred",
-            "cl_lw",
             "cl_nosmooth",
             "cl_smoothtime",
             "ex_interp",
@@ -1311,11 +1318,12 @@ impl WebClientState {
             "cl_trace_stufftext",
         ];
         let userinfo_pairs: Vec<(String, String)> = if full {
-            let vars: Vec<(String, String)> = self
+            let mut vars: Vec<(String, String)> = self
                 .cvars
                 .userinfo_vars()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect();
+            sort_userinfo(&mut vars, |k| self.cvars.setinfo().contains_key(k));
             let _ = self.cvars.take_dirty_userinfo();
             vars
         } else {
@@ -1391,6 +1399,7 @@ impl WebClientState {
             SessionMode::Local { game, .. } => game.shutdown(),
             SessionMode::Remote { conn, handle, .. } => {
                 conn.execute_local("disconnect");
+                self.farewell_packets.extend(handle.drain_outbound());
                 handle.close();
             }
         }
@@ -1552,12 +1561,13 @@ impl WebClientState {
         }
     }
 
+    /// The datagrams to send since the last call, with those of a session that just ended.
     pub fn take_net_packets(&mut self) -> Vec<Vec<u8>> {
+        let mut packets = std::mem::take(&mut self.farewell_packets);
         if let SessionMode::Remote { handle, .. } = &self.session {
-            handle.drain_outbound()
-        } else {
-            Vec::new()
+            packets.extend(handle.drain_outbound());
         }
+        packets
     }
 
     /// Pushes an inbound Protocol 48 packet from WebRTC peer `peer_id` (`1..=16`) into the
@@ -5881,10 +5891,10 @@ fn write_json_str_array(out: &mut String, items: &[String]) {
 
 #[cfg(test)]
 mod tests {
+    use cs_engine::walk_game::MoveParams;
+    use cs_engine::walk_game::WalkGame;
     use cs_engine::{Server, ServerConfig, ServerMap};
     use cs_proto48::delta::DeltaRegistry;
-    use cs_sim::pmove::MoveParams;
-    use cs_sim::walk_game::WalkGame;
 
     use super::*;
 
@@ -6099,6 +6109,102 @@ mod tests {
             in_game,
             "web ChannelTransport client should reach ConnState::InGame"
         );
+    }
+
+    /// The goodbye of a `disconnect` is still there for the host's next `takeNetPackets`, and
+    /// the server frees the slot at once. It is for that server only: a new session drops it.
+    #[test]
+    fn disconnect_leaves_its_goodbye_for_the_host() {
+        let mut server = Server::new(
+            ServerConfig {
+                max_clients: 4,
+                ..ServerConfig::default()
+            },
+            ServerMap::stub("de_dust2"),
+            WalkGame::new(MoveParams::default()),
+            DeltaRegistry::cs16_default(),
+            CVarRegistry::new_with_defaults(),
+        );
+        let (mut srv_tr, srv_handle) = ChannelTransport::new_pair(PeerAddr::Web(0));
+        let mut st = WebClientState::default();
+        st.connect_remote().unwrap();
+        let mut now = 0.0;
+        while st.conn_state() != Some(ConnState::InGame) {
+            now += 0.01;
+            assert!(now < 4.0, "{:?}", st.conn_state());
+            for pkt in st.take_net_packets() {
+                let _ = srv_handle.push_inbound(pkt);
+            }
+            server.frame(&mut srv_tr, now);
+            for pkt in srv_handle.drain_outbound() {
+                st.push_net_packet(pkt);
+            }
+            let _ = st.step(0.01);
+        }
+        for pkt in st.take_net_packets() {
+            let _ = srv_handle.push_inbound(pkt);
+        }
+        assert_eq!(server.client_count(), 1);
+
+        st.disconnect();
+        assert!(!st.is_session_active());
+        let goodbye = st.take_net_packets();
+        assert_eq!(goodbye.len(), 3, "three dropclient packets");
+        assert!(st.take_net_packets().is_empty(), "handed out once");
+        for pkt in goodbye {
+            let _ = srv_handle.push_inbound(pkt);
+        }
+        server.frame(&mut srv_tr, now + 0.01);
+        assert_eq!(server.client_count(), 0);
+
+        // The host closes the old socket before it starts the next session.
+        st.connect_remote().unwrap();
+        let _ = st.step(0.01);
+        st.take_net_packets();
+        st.disconnect();
+        st.farewell_packets.push(vec![1, 2, 3]);
+        st.connect_remote().unwrap();
+        assert!(!st.take_net_packets().contains(&vec![1, 2, 3]));
+    }
+
+    /// The keys of the `connect` userinfo come in the order of a captured retail packet.
+    #[test]
+    fn the_connect_userinfo_has_the_order_of_retail() {
+        use cs_proto48::handshake::{OobPacket, encode_s2c_challenge, parse_oob_packet};
+        let mut st = WebClientState::default();
+        for (k, v) in [("rate", "25000"), ("cl_lc", "0"), ("topcolor", "30")] {
+            st.cvars.set(k, v);
+        }
+        st.connect_remote().unwrap();
+        for _ in 0..100 {
+            let _ = st.step(0.01);
+            for pkt in st.take_net_packets() {
+                let Ok(OobPacket::Connect { userinfo_raw, .. }) = parse_oob_packet(&pkt) else {
+                    st.push_net_packet(encode_s2c_challenge(7, 1, false));
+                    continue;
+                };
+                let keys: Vec<&str> = userinfo_raw.split('\\').skip(1).step_by(2).collect();
+                assert_eq!(
+                    keys,
+                    [
+                        "_cl_autowepswitch",
+                        "bottomcolor",
+                        "cl_dlmax",
+                        "cl_lc",
+                        "cl_lw",
+                        "cl_updaterate",
+                        "model",
+                        "name",
+                        "topcolor",
+                        "_vgui_menus",
+                        "_ah",
+                        "rate",
+                    ]
+                );
+                return;
+            }
+        }
+        panic!("no connect packet");
     }
 
     #[test]

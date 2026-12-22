@@ -7,12 +7,12 @@ use std::time::Duration;
 
 use cs_clientcore::{ConnState, Connection, ConnectionConfig};
 use cs_cvar::CVarRegistry;
+use cs_engine::walk_game::MoveParams;
+use cs_engine::walk_game::WalkGame;
 use cs_engine::{Server, ServerConfig, ServerMap};
 use cs_proto48::crypto::md5_hex;
 use cs_proto48::delta::DeltaRegistry;
 use cs_relay::{RelayPolicy, RelayServer, TargetAllowlist};
-use cs_sim::pmove::MoveParams;
-use cs_sim::walk_game::WalkGame;
 use cs_transport::{PeerAddr, UdpTransport, WsClientTransport};
 
 #[test]

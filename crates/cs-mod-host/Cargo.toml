@@ -33,7 +33,6 @@ webpki-roots = "1"
 cs-assets = { workspace = true }
 cs-clientcore = { workspace = true }
 cs-cvar = { workspace = true }
-cs-sim = { workspace = true }
 cs-transport = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

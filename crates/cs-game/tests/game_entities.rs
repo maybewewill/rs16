@@ -16,12 +16,12 @@ use cs_engine::{EdictId, EngineApi, GameDll, MoveFilter, Server, ServerConfig, S
 use cs_game::entity::DispatchEvent;
 use cs_game::world::{CT_SPAWN_CLASS, T_SPAWN_CLASS, select_spawn_point};
 use cs_game::{CsGame, GameEntity};
+use cs_pm::collision::Hull;
 use cs_probe::{ProbeClient, ProbeConfig, ProbeState};
 use cs_proto48::crypto::md5_hex;
 use cs_proto48::delta::{DeltaRegistry, GoldSrcClientData, GoldSrcUserCmd};
 use cs_proto48::messages::SvcMessage;
 use cs_proto48::usermsg::UserMsgRegistry;
-use cs_sim::trace::Hull;
 use cs_transport::LoopbackHub;
 use cs_transport::PeerAddr;
 use cs_vfs::{Vfs, VfsConfig};

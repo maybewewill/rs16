@@ -436,12 +436,12 @@ impl GameEntity for FuncPushable {
         let scaled = if horiz_vel.length_squared() > 4.0 {
             let speed = horiz_vel.length().min(self.max_push_speed);
             horiz_vel.normalize_or_zero() * (speed * self.friction_factor)
-        } else if act_btn & cs_sim::pm::consts::IN_BACK != 0 {
+        } else if act_btn & cs_pm::pm::consts::IN_BACK != 0 {
             let to_player = Vec3::new(act_org.x - box_center.x, act_org.y - box_center.y, 0.0)
                 .normalize_or_zero();
             to_player * (120.0 * self.friction_factor)
         } else {
-            let (forward, ..) = cs_sim::pm::math::angle_vectors(act_angles);
+            let (forward, ..) = cs_pm::pm::math::angle_vectors(act_angles);
             let pull = Vec3::new(forward.x, forward.y, 0.0).normalize_or_zero();
             let dir = if pull.length_squared() > 0.01 {
                 pull
@@ -1582,7 +1582,7 @@ impl GameEntity for FuncTrackTrain {
             return false;
         };
         let offset = test.origin - train.origin;
-        let (forward, right, up) = cs_sim::pm::math::angle_vectors(train.angles);
+        let (forward, right, up) = cs_pm::pm::math::angle_vectors(train.angles);
         let local = Vec3::new(offset.dot(forward), -offset.dot(right), offset.dot(up));
         let (cmins, cmaxs) = if self.control_mins == Vec3::ZERO && self.control_maxs == Vec3::ZERO {
             (train.mins, train.maxs)
@@ -1959,7 +1959,7 @@ impl GameEntity for FuncVehicle {
 
         let forward = eng
             .ent(id)
-            .map_or(Vec3::X, |v| cs_sim::pm::math::angle_vectors(v.angles).0);
+            .map_or(Vec3::X, |v| cs_pm::pm::math::angle_vectors(v.angles).0);
         let vel = forward * self.speed;
         if let Some(v) = eng.ent_mut(id) {
             v.speed = self.speed;
@@ -1982,15 +1982,15 @@ impl GameEntity for FuncVehicle {
                 self.speed = 0.0;
                 self.gear = 0;
             } else if let Some(btn) = eng.ent(eng.client_edict(slot)).map(|v| v.button) {
-                if btn & cs_sim::pm::consts::IN_FORWARD != 0 {
+                if btn & cs_pm::pm::consts::IN_FORWARD != 0 {
                     self.speed = (self.speed + self.max_speed * 0.15).min(self.max_speed);
-                } else if btn & cs_sim::pm::consts::IN_BACK != 0 {
+                } else if btn & cs_pm::pm::consts::IN_BACK != 0 {
                     self.speed = (self.speed - self.max_speed * 0.15).max(-self.max_speed * 0.4);
                 }
                 let steer_sign = if self.speed < -1.0 { -1.0 } else { 1.0 };
-                if btn & cs_sim::pm::consts::IN_MOVELEFT != 0 {
+                if btn & cs_pm::pm::consts::IN_MOVELEFT != 0 {
                     turn_yaw = 60.0 * steer_sign;
-                } else if btn & cs_sim::pm::consts::IN_MOVERIGHT != 0 {
+                } else if btn & cs_pm::pm::consts::IN_MOVERIGHT != 0 {
                     turn_yaw = -60.0 * steer_sign;
                 }
             }
@@ -2007,7 +2007,7 @@ impl GameEntity for FuncVehicle {
         }
         let forward = eng
             .ent(id)
-            .map_or(Vec3::X, |v| cs_sim::pm::math::angle_vectors(v.angles).0);
+            .map_or(Vec3::X, |v| cs_pm::pm::math::angle_vectors(v.angles).0);
         let vel = forward * self.speed;
         let avel = if self.speed.abs() >= 1.0 {
             Vec3::new(0.0, turn_yaw, 0.0)
@@ -2066,7 +2066,7 @@ impl GameEntity for FuncVehicle {
         }
 
         // 3. Oriented cabin box check (`0x100ba7a9..0x100ba8c2`).
-        let (fwd, right, _) = cs_sim::pm::math::angle_vectors(v_angles);
+        let (fwd, right, _) = cs_pm::pm::math::angle_vectors(v_angles);
         let half_len = self.length * 0.5;
         let half_wid = self.width * 0.5;
         let c1_x = v_origin.x + fwd.x * half_len - right.x * half_wid;
@@ -2225,7 +2225,7 @@ impl FuncTank {
         let Some((origin, angles)) = eng.ent(id).map(|v| (v.origin, v.angles)) else {
             return;
         };
-        let (fwd, _, _) = cs_sim::pm::math::angle_vectors(angles);
+        let (fwd, _, _) = cs_pm::pm::math::angle_vectors(angles);
         let start = origin + fwd * 32.0;
         let end = start + fwd * 4096.0;
         let tr = eng.trace_line(start, end, MoveFilter::Normal, Some(id));
@@ -2408,7 +2408,7 @@ impl GameEntity for FuncTank {
             if let Some(v) = eng.ent_mut(id) {
                 v.angles = ang;
             }
-            if btn & cs_sim::pm::consts::IN_ATTACK != 0 && eng.time() >= self.next_fire {
+            if btn & cs_pm::pm::consts::IN_ATTACK != 0 && eng.time() >= self.next_fire {
                 self.fire_once(g, eng, id, Some(ctrl));
                 self.next_fire = eng.time() + f64::from(1.0 / self.fire_rate);
             }

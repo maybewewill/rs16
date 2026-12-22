@@ -78,9 +78,28 @@ pub fn build_demo_sprites() -> Vec<(String, Vec<u8>)> {
     for n in ["muzzleflash1", "muzzleflash2", "muzzleflash3"] {
         out.push((format!("sprites/{n}.spr"), muzzle.clone()));
     }
-    let smoke = build_radial_spr(32, [215, 220, 212], 1, 1.3);
+    let smoke = build_radial_spr(32, [215, 220, 212], 2, 1.3);
     out.push(("sprites/gas_puff_01.spr".to_string(), smoke.clone()));
-    out.push(("sprites/smokepuff.spr".to_string(), smoke));
+    out.push(("sprites/smokepuff.spr".to_string(), smoke.clone()));
+    out.push(("sprites/steam1.spr".to_string(), smoke.clone()));
+    out.push(("sprites/fast_wallpuff1.spr".to_string(), smoke));
+    let dark_smoke = build_radial_spr(32, [132, 138, 130], 2, 1.25);
+    for n in [
+        "black_smoke1",
+        "black_smoke2",
+        "black_smoke3",
+        "black_smoke4",
+    ] {
+        out.push((format!("sprites/{n}.spr"), dark_smoke.clone()));
+    }
+    let explo = build_radial_spr(64, [255, 168, 56], 1, 1.6);
+    for n in ["fexplo", "eexplo", "zerogxplode"] {
+        out.push((format!("sprites/{n}.spr"), explo.clone()));
+    }
+    out.push((
+        "sprites/bubble.spr".to_string(),
+        build_radial_spr(16, [205, 232, 255], 1, 1.8),
+    ));
     let glow = build_radial_spr(32, [255, 224, 148], 1, 2.2);
     out.push(("sprites/glow01.spr".to_string(), glow.clone()));
     out.push((
@@ -720,6 +739,9 @@ pub fn build_demo_audio() -> Vec<(String, Vec<u8>)> {
             "ui/buttonrollover.wav",
             "common/wpn_select.wav",
             "common/wpn_denyselect.wav",
+            "common/wpn_hudon.wav",
+            "common/wpn_moveselect.wav",
+            "common/wpn_hudoff.wav",
         ],
         &ui_click,
     );
@@ -729,6 +751,7 @@ pub fn build_demo_audio() -> Vec<(String, Vec<u8>)> {
             "items/ammopickup2.wav",
             "items/9mmclip1.wav",
             "items/equip_nvg.wav",
+            "items/gunpickup2.wav",
         ],
         &buy,
     );
@@ -772,6 +795,9 @@ pub fn build_demo_audio() -> Vec<(String, Vec<u8>)> {
             "weapons/ric_metal-1.wav",
             "weapons/ric_metal-2.wav",
             "weapons/he_bounce-1.wav",
+            "weapons/grenade_hit1.wav",
+            "weapons/grenade_hit2.wav",
+            "weapons/grenade_hit3.wav",
         ],
         &ricochet,
     );
@@ -779,6 +805,9 @@ pub fn build_demo_audio() -> Vec<(String, Vec<u8>)> {
         &[
             "weapons/hegrenade-1.wav",
             "weapons/hegrenade-2.wav",
+            "weapons/explode3.wav",
+            "weapons/explode4.wav",
+            "weapons/explode5.wav",
             "weapons/flashbang-1.wav",
             "weapons/flashbang-2.wav",
             "weapons/sg_explode.wav",

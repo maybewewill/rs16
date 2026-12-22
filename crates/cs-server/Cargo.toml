@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+# Opt-in Tier 2 Python 3 mod runtime (`cs-mod-py`). Disabled in default dedicated server builds.
+mod-py = ["dep:cs-mod-py", "cs-local/mod-py"]
+
 [dependencies]
 crc32fast.workspace = true
 cs-amxx.workspace = true
@@ -15,17 +20,17 @@ cs-local.workspace = true
 cs-master.workspace = true
 cs-game.workspace = true
 cs-mod-host.workspace = true
-cs-mod-py.workspace = true
+cs-mod-py = { workspace = true, optional = true }
 cs-platform.workspace = true
 cs-proto48.workspace = true
 cs-relay.workspace = true
-cs-sim.workspace = true
 cs-transport.workspace = true
 cs-vfs.workspace = true
 ctrlc.workspace = true
 glam.workspace = true
 image.workspace = true
 opus = "0.4"
+serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

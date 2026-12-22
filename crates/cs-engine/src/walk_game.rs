@@ -1,22 +1,18 @@
 //! `WalkGame`: a minimal game behind the server engine's [`GameDll`] boundary. Players spawn
 //! at the map's spawn points and move with [`step_player_move`]; there are no weapons, rounds
-//! or animations. Scaffolding until the full game rules move onto the engine.
+//! or animations. Used by the `--walk-game` CLI flag and engine/mod/relay test harnesses.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use cs_assets::bsp::{SpawnPoint, SpawnTeam};
-use cs_engine::consts::{MOVETYPE_PUSH, MOVETYPE_WALK, SOLID_BSP, SOLID_SLIDEBOX};
-use cs_engine::{EdictId, EngineApi, GameDll};
 use cs_proto48::delta::{GoldSrcClientData, GoldSrcUserCmd};
 use cs_proto48::usermsg::UserMsgRegistry;
 use glam::Vec3;
 
-use crate::pmove::{
-    MoveInputCmd, MoveParams, MoveWorld, PlayerMoveState, VEC_VIEW, snap_spawn_to_floor,
-    step_player_move,
-};
-use crate::trace::{CONTENTS_EMPTY, CONTENTS_SOLID, Hull, TraceResult};
+use crate::collision::{CONTENTS_EMPTY, CONTENTS_SOLID, Hull, TraceResult};
+use crate::consts::{MOVETYPE_PUSH, MOVETYPE_WALK, SOLID_BSP, SOLID_SLIDEBOX};
+use crate::{EdictId, EngineApi, GameDll};
 
 /// `usercmd_t::buttons` bits.
 pub mod buttons {
@@ -38,6 +34,16 @@ pub mod ent_flags {
 
 /// Running speed of every player: there are no weapons to slow anyone down.
 pub const WALK_MAX_SPEED: f32 = 250.0;
+
+/// `PM_Jump`'s impulse, `sqrt(2 * 800 * 45)`.
+pub const PM_JUMP_HEIGHT: f32 = 268.328_16;
+pub const VEC_VIEW: f32 = 17.0;
+pub const VEC_DUCK_VIEW: f32 = 12.0;
+const STOP_EPSILON: f32 = 0.1;
+const MAX_CLIP_PLANES: usize = 5;
+const OVERCLIP: f32 = 1.0;
+const FALL_SAFE_SPEED: f32 = 580.0;
+const FALL_FATAL_SPEED: f32 = 1024.0;
 
 const PLAYER_MODEL: &str = "models/player.mdl";
 const PLAYER_SKINS: [&str; 8] = [
@@ -61,9 +67,559 @@ const SOLID_BRUSH_CLASSES: [&str; 8] = [
     "func_pushable",
 ];
 
-/// Whether the player's box (hull half-extents plus 3 units in x and y) overlaps the bounds of
-/// any ladder: the check of the legacy `BspCollision::is_on_ladder`. A ladder the engine gave
-/// no bounds never matches.
+/// World queries required by [`step_player_move`].
+pub trait MoveWorld {
+    fn trace_hull(&self, start: Vec3, end: Vec3, hull: Hull) -> TraceResult;
+    fn is_on_ladder(&self, pos: Vec3, hull: Hull) -> bool;
+    fn point_contents(&self, point: Vec3, hull: Hull) -> i32;
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MoveParams {
+    pub gravity: f32,
+    pub accelerate: f32,
+    pub air_accelerate: f32,
+    pub friction: f32,
+    pub stop_speed: f32,
+    pub step_size: f32,
+    pub max_speed: f32,
+}
+
+impl Default for MoveParams {
+    fn default() -> Self {
+        Self {
+            gravity: 800.0,
+            accelerate: 5.0,
+            air_accelerate: 10.0,
+            friction: 4.0,
+            stop_speed: 100.0,
+            step_size: 18.0,
+            max_speed: 320.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MoveInputCmd {
+    pub forward: f32,
+    pub right: f32,
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub jump: bool,
+    pub duck: bool,
+    pub walk: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PlayerMoveState {
+    pub origin: Vec3,
+    pub velocity: Vec3,
+    pub view_ofs_z: f32,
+    pub on_ground: bool,
+    pub ducking: bool,
+    pub on_ladder: bool,
+    pub noclip: bool,
+    pub old_jump_held: bool,
+    pub fall_velocity: f32,
+    pub step_distance: f32,
+    pub fuser2: f32,
+}
+
+impl Default for PlayerMoveState {
+    fn default() -> Self {
+        Self {
+            origin: Vec3::new(0.0, 0.0, 64.0),
+            velocity: Vec3::ZERO,
+            view_ofs_z: VEC_VIEW,
+            on_ground: false,
+            ducking: false,
+            on_ladder: false,
+            noclip: false,
+            old_jump_held: false,
+            fall_velocity: 0.0,
+            step_distance: 0.0,
+            fuser2: 0.0,
+        }
+    }
+}
+
+impl PlayerMoveState {
+    pub fn at_spawn(origin: Vec3) -> Self {
+        Self {
+            origin,
+            view_ofs_z: VEC_VIEW,
+            ..Self::default()
+        }
+    }
+
+    pub fn hull(&self) -> Hull {
+        if self.ducking {
+            Hull::Crouched
+        } else {
+            Hull::Standing
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MoveStepEvents {
+    pub jumped: bool,
+    pub landed: bool,
+    pub fall_damage: f32,
+    pub footstep: bool,
+    pub ladder_step: bool,
+}
+
+fn stamina_ratio(fuser2: f32) -> f32 {
+    ((100.0 - f64::from(fuser2) * 0.001 * 19.0) * 0.01) as f32
+}
+
+pub fn step_player_move<W: MoveWorld + ?Sized>(
+    state: &mut PlayerMoveState,
+    cmd: &MoveInputCmd,
+    weapon_max_speed: f32,
+    params: &MoveParams,
+    world: &W,
+    dt: f32,
+) -> MoveStepEvents {
+    let mut events = MoveStepEvents::default();
+
+    if state.fuser2 > 0.0 {
+        state.fuser2 = (state.fuser2 - dt * 1000.0).max(0.0);
+    }
+
+    if state.noclip {
+        let yaw = cmd.yaw_deg.to_radians();
+        let pitch = cmd.pitch_deg.to_radians();
+        let fwd = Vec3::new(
+            yaw.cos() * pitch.cos(),
+            yaw.sin() * pitch.cos(),
+            -pitch.sin(),
+        );
+        let right = Vec3::new(yaw.sin(), -yaw.cos(), 0.0);
+        let mut wish = fwd * cmd.forward + right * cmd.right;
+        if cmd.jump {
+            wish.z += 1.0;
+        }
+        if cmd.duck {
+            wish.z -= 1.0;
+        }
+        let spd = if cmd.walk { 180.0 } else { 480.0 };
+        state.velocity = if wish.length_squared() > 1e-6 {
+            wish.normalize() * spd
+        } else {
+            Vec3::ZERO
+        };
+        state.origin += state.velocity * dt;
+        state.on_ground = false;
+        state.on_ladder = false;
+        state.view_ofs_z = VEC_VIEW;
+        return events;
+    }
+
+    pm_duck(state, cmd.duck, world, dt);
+    categorize_position(state, world, &mut events);
+
+    if state.on_ladder {
+        pm_ladder_move(state, cmd, world, dt, &mut events);
+        state.old_jump_held = cmd.jump;
+        return events;
+    }
+
+    let mut max_speed = weapon_max_speed.min(params.max_speed);
+    if cmd.walk && state.on_ground {
+        max_speed *= 0.52;
+    }
+    if state.ducking {
+        max_speed *= 0.333;
+    }
+
+    if cmd.jump && state.on_ground && !state.old_jump_held {
+        state.on_ground = false;
+        state.velocity.z = PM_JUMP_HEIGHT;
+        if state.fuser2 > 0.0 {
+            state.velocity.z *= stamina_ratio(state.fuser2);
+        }
+        state.fuser2 = 1_315.789_4;
+        state.velocity.z -= params.gravity * 0.5 * dt;
+        events.jumped = true;
+    }
+    state.old_jump_held = cmd.jump;
+
+    let yaw = cmd.yaw_deg.to_radians();
+    let forward = Vec3::new(yaw.cos(), yaw.sin(), 0.0);
+    let right = Vec3::new(yaw.sin(), -yaw.cos(), 0.0);
+    let wish_raw = forward * cmd.forward + right * cmd.right;
+    let wish_len = wish_raw.length();
+    let wish_dir = if wish_len > 1e-5 {
+        wish_raw / wish_len
+    } else {
+        Vec3::ZERO
+    };
+    let wish_speed = max_speed * wish_len.min(1.0);
+    let prev_pos = state.origin;
+
+    if state.on_ground {
+        if state.fuser2 > 0.0 {
+            let ratio = stamina_ratio(state.fuser2);
+            state.velocity.x *= ratio;
+            state.velocity.y *= ratio;
+        }
+        state.velocity.z = 0.0;
+        pm_friction(state, params, dt);
+        pm_accelerate(state, wish_dir, wish_speed, params.accelerate, dt);
+        state.velocity.z = 0.0;
+        if state.velocity.length_squared() > 1e-4 {
+            pm_step_slide_move(state, params.step_size, world, dt);
+        }
+    } else {
+        state.velocity.z -= params.gravity * 0.5 * dt;
+        pm_air_accelerate(state, wish_dir, wish_speed, params.air_accelerate, dt);
+        pm_fly_move(state, world, dt);
+        state.velocity.z -= params.gravity * 0.5 * dt;
+    }
+
+    if !state.on_ground && state.velocity.z < 0.0 {
+        state.fall_velocity = state.fall_velocity.max(-state.velocity.z);
+    }
+
+    categorize_position(state, world, &mut events);
+
+    if state.on_ground && !state.ducking && !cmd.walk {
+        let horiz_vel = Vec3::new(state.velocity.x, state.velocity.y, 0.0).length();
+        if horiz_vel > 135.0 {
+            let moved = Vec3::new(
+                state.origin.x - prev_pos.x,
+                state.origin.y - prev_pos.y,
+                0.0,
+            )
+            .length();
+            state.step_distance += moved;
+            if state.step_distance >= 108.0 {
+                state.step_distance -= 108.0;
+                events.footstep = true;
+            }
+        }
+    }
+
+    events
+}
+
+fn pm_duck<W: MoveWorld + ?Sized>(
+    state: &mut PlayerMoveState,
+    want_duck: bool,
+    world: &W,
+    dt: f32,
+) {
+    if want_duck {
+        if !state.ducking {
+            state.ducking = true;
+            if state.on_ground {
+                state.origin.z -= 18.0;
+            } else {
+                state.origin.z += 18.0;
+            }
+        }
+    } else if state.ducking {
+        let candidate = if state.on_ground {
+            state.origin + Vec3::new(0.0, 0.0, 18.0)
+        } else {
+            state.origin - Vec3::new(0.0, 0.0, 18.0)
+        };
+        let tr = world.trace_hull(candidate, candidate, Hull::Standing);
+        if !tr.start_solid && !tr.all_solid {
+            state.ducking = false;
+            state.origin = candidate;
+        }
+    }
+
+    let target_eye = if state.ducking {
+        VEC_DUCK_VIEW
+    } else {
+        VEC_VIEW
+    };
+    let blend = (dt * 18.0).min(1.0);
+    state.view_ofs_z += (target_eye - state.view_ofs_z) * blend;
+}
+
+fn categorize_position<W: MoveWorld + ?Sized>(
+    state: &mut PlayerMoveState,
+    world: &W,
+    events: &mut MoveStepEvents,
+) {
+    state.on_ladder = world.is_on_ladder(state.origin, state.hull());
+    if state.on_ladder {
+        state.on_ground = false;
+        state.fall_velocity = 0.0;
+        return;
+    }
+
+    if state.velocity.z > 180.0 {
+        state.on_ground = false;
+        return;
+    }
+
+    let down = state.origin - Vec3::new(0.0, 0.0, 2.0);
+    let tr = world.trace_hull(state.origin, down, state.hull());
+    let was_grounded = state.on_ground;
+
+    if tr.fraction < 1.0 && !tr.all_solid && tr.plane_normal.z >= 0.7 {
+        state.on_ground = true;
+        if !was_grounded {
+            events.landed = true;
+            if state.fall_velocity > FALL_SAFE_SPEED {
+                let ratio =
+                    (state.fall_velocity - FALL_SAFE_SPEED) / (FALL_FATAL_SPEED - FALL_SAFE_SPEED);
+                events.fall_damage = (ratio * 100.0).clamp(1.0, 100.0);
+            }
+            state.fall_velocity = 0.0;
+        }
+        if !tr.start_solid && tr.fraction > 0.0 {
+            state.origin = tr.end_pos;
+        }
+    } else {
+        state.on_ground = false;
+    }
+}
+
+fn pm_friction(state: &mut PlayerMoveState, params: &MoveParams, dt: f32) {
+    let speed = Vec3::new(state.velocity.x, state.velocity.y, 0.0).length();
+    if speed < 0.1 {
+        state.velocity.x = 0.0;
+        state.velocity.y = 0.0;
+        return;
+    }
+    let control = speed.max(params.stop_speed);
+    let drop = control * params.friction * dt;
+    let new_speed = (speed - drop).max(0.0);
+    let scale = new_speed / speed;
+    state.velocity.x *= scale;
+    state.velocity.y *= scale;
+}
+
+fn pm_accelerate(
+    state: &mut PlayerMoveState,
+    wish_dir: Vec3,
+    wish_speed: f32,
+    accel: f32,
+    dt: f32,
+) {
+    let current_speed = state.velocity.dot(wish_dir);
+    let add_speed = wish_speed - current_speed;
+    if add_speed <= 0.0 {
+        return;
+    }
+    let accel_speed = (accel * dt * wish_speed).min(add_speed);
+    state.velocity += wish_dir * accel_speed;
+}
+
+fn pm_air_accelerate(
+    state: &mut PlayerMoveState,
+    wish_dir: Vec3,
+    wish_speed: f32,
+    air_accel: f32,
+    dt: f32,
+) {
+    let capped = wish_speed.min(30.0);
+    let current_speed = state.velocity.dot(wish_dir);
+    let add_speed = capped - current_speed;
+    if add_speed <= 0.0 {
+        return;
+    }
+    let accel_speed = (air_accel * wish_speed * dt).min(add_speed);
+    state.velocity += wish_dir * accel_speed;
+}
+
+fn pm_ladder_move<W: MoveWorld + ?Sized>(
+    state: &mut PlayerMoveState,
+    cmd: &MoveInputCmd,
+    world: &W,
+    dt: f32,
+    events: &mut MoveStepEvents,
+) {
+    let yaw = cmd.yaw_deg.to_radians();
+    let pitch = cmd.pitch_deg.to_radians();
+    let fwd = Vec3::new(
+        yaw.cos() * pitch.cos(),
+        yaw.sin() * pitch.cos(),
+        -pitch.sin(),
+    );
+    let right = Vec3::new(yaw.sin(), -yaw.cos(), 0.0);
+
+    if cmd.jump && !state.old_jump_held {
+        state.velocity = Vec3::new(yaw.cos() * 200.0, yaw.sin() * 200.0, 220.0);
+        state.on_ladder = false;
+        pm_fly_move(state, world, dt);
+        events.jumped = true;
+        return;
+    }
+
+    let climb_speed = if cmd.walk { 100.0 } else { 200.0 };
+    let mut vel = fwd * (cmd.forward * climb_speed) + right * (cmd.right * climb_speed * 0.75);
+    if cmd.forward.abs() < 0.05 && cmd.right.abs() < 0.05 {
+        vel = Vec3::ZERO;
+    } else if cmd.forward > 0.1 && pitch < 0.3 {
+        vel.z = vel.z.max(climb_speed * 0.75);
+    }
+
+    let prev = state.origin;
+    state.velocity = vel;
+    pm_fly_move(state, world, dt);
+    state.step_distance += (state.origin - prev).length();
+    if state.step_distance >= 85.0 && !cmd.walk {
+        state.step_distance -= 85.0;
+        events.ladder_step = true;
+    }
+}
+
+fn pm_fly_move<W: MoveWorld + ?Sized>(state: &mut PlayerMoveState, world: &W, dt: f32) {
+    let mut time_left = dt;
+    let primal_vel = state.velocity;
+    let mut planes = [Vec3::ZERO; MAX_CLIP_PLANES];
+    let mut num_planes = 0usize;
+    let hull = state.hull();
+
+    for _bump in 0..4 {
+        if state.velocity.length_squared() < 1e-6 {
+            break;
+        }
+        let end = state.origin + state.velocity * time_left;
+        let tr = world.trace_hull(state.origin, end, hull);
+
+        if tr.all_solid {
+            state.velocity = Vec3::ZERO;
+            return;
+        }
+        if tr.fraction > 0.0 {
+            state.origin = tr.end_pos;
+            num_planes = 0;
+        }
+        if tr.fraction >= 1.0 {
+            break;
+        }
+
+        time_left -= time_left * tr.fraction;
+        if num_planes >= MAX_CLIP_PLANES {
+            state.velocity = Vec3::ZERO;
+            break;
+        }
+        planes[num_planes] = tr.plane_normal;
+        num_planes += 1;
+
+        let mut solved = false;
+        for i in 0..num_planes {
+            let mut v = clip_velocity(state.velocity, planes[i], OVERCLIP);
+            let mut ok = true;
+            for &pl in &planes[..num_planes] {
+                if v.dot(pl) < 0.0 {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                state.velocity = v;
+                solved = true;
+                break;
+            }
+            if num_planes == 2 {
+                let crease = planes[0].cross(planes[1]);
+                let len_sq = crease.length_squared();
+                if len_sq > 1e-6 {
+                    let dir = crease / len_sq.sqrt();
+                    v = dir * dir.dot(state.velocity);
+                    state.velocity = v;
+                    solved = true;
+                    break;
+                }
+            }
+        }
+
+        if !solved {
+            state.velocity = Vec3::ZERO;
+            break;
+        }
+
+        if state.velocity.dot(primal_vel) <= 0.0 {
+            state.velocity = Vec3::ZERO;
+            break;
+        }
+    }
+}
+
+fn pm_step_slide_move<W: MoveWorld + ?Sized>(
+    state: &mut PlayerMoveState,
+    step_size: f32,
+    world: &W,
+    dt: f32,
+) {
+    let orig_pos = state.origin;
+    let orig_vel = state.velocity;
+
+    pm_fly_move(state, world, dt);
+    let down_pos = state.origin;
+    let down_vel = state.velocity;
+
+    let hull = state.hull();
+    let up_target = orig_pos + Vec3::new(0.0, 0.0, step_size);
+    let up_tr = world.trace_hull(orig_pos, up_target, hull);
+    if up_tr.all_solid || up_tr.start_solid {
+        return;
+    }
+
+    state.origin = up_tr.end_pos;
+    state.velocity = orig_vel;
+    pm_fly_move(state, world, dt);
+
+    let down_target = state.origin - Vec3::new(0.0, 0.0, step_size + 2.0);
+    let down_tr = world.trace_hull(state.origin, down_target, hull);
+    if !down_tr.all_solid {
+        state.origin = down_tr.end_pos;
+    }
+
+    let down_dist = (down_pos.x - orig_pos.x).powi(2) + (down_pos.y - orig_pos.y).powi(2);
+    let up_dist = (state.origin.x - orig_pos.x).powi(2) + (state.origin.y - orig_pos.y).powi(2);
+
+    if down_dist >= up_dist {
+        state.origin = down_pos;
+        state.velocity = down_vel;
+    } else {
+        state.velocity.z = down_vel.z;
+    }
+}
+
+#[inline]
+fn clip_velocity(v: Vec3, normal: Vec3, overbounce: f32) -> Vec3 {
+    let backoff = v.dot(normal) * overbounce;
+    let mut out = v - normal * backoff;
+    if out.x.abs() < STOP_EPSILON {
+        out.x = 0.0;
+    }
+    if out.y.abs() < STOP_EPSILON {
+        out.y = 0.0;
+    }
+    if out.z.abs() < STOP_EPSILON {
+        out.z = 0.0;
+    }
+    out
+}
+
+pub fn snap_spawn_to_floor<W: MoveWorld + ?Sized>(raw_spawn: Vec3, world: &W) -> Vec3 {
+    let mut start = raw_spawn;
+    for lift in [0.0f32, 8.0, 18.0, 36.0] {
+        let candidate = raw_spawn + Vec3::new(0.0, 0.0, lift);
+        if world.point_contents(candidate, Hull::Standing) != CONTENTS_SOLID {
+            start = candidate;
+            break;
+        }
+    }
+    let tr = world.trace_hull(start, start - Vec3::new(0.0, 0.0, 128.0), Hull::Standing);
+    if !tr.all_solid && tr.fraction < 1.0 {
+        tr.end_pos + Vec3::new(0.0, 0.0, 0.5)
+    } else {
+        start
+    }
+}
+
 fn touches_ladder(ladders: &[(Vec3, Vec3)], pos: Vec3, hull: Hull) -> bool {
     let ext = hull.half_extents() + Vec3::new(3.0, 3.0, 0.0);
     let (lo, hi) = (pos - ext, pos + ext);
@@ -72,24 +628,14 @@ fn touches_ladder(ladders: &[(Vec3, Vec3)], pos: Vec3, hull: Hull) -> bool {
         .any(|&(mins, maxs)| lo.cmple(maxs).all() && hi.cmpge(mins).all())
 }
 
-/// The world one player moves in: the engine's geometry and entities through
-/// [`EngineApi::trace_player_move`] plus the game's own list of ladder bounds.
-///
-/// Ladders: in the original the movement finds them as physents whose `skin` is
-/// `CONTENTS_LADDER` (`SV_AddLinksToPM`); here the game keeps their bounds from the entity
-/// lump and answers [`MoveWorld::is_on_ladder`] with the legacy overlap test.
 pub struct EngineWorld<'a, 'e> {
     eng: &'a EngineApi<'e>,
-    /// The edict of the player that moves: the one `trace_player_move` leaves out.
     player: EdictId,
     ladders: &'a [(Vec3, Vec3)],
-    /// Entities (not the world) the traces of this move were stopped by or started inside,
-    /// each once, in the order they were found.
     touched: RefCell<Vec<EdictId>>,
 }
 
 impl<'a, 'e> EngineWorld<'a, 'e> {
-    /// The world of `player`'s movement; `ladders` are the bounds of the map's ladders.
     pub fn new(eng: &'a EngineApi<'e>, player: EdictId, ladders: &'a [(Vec3, Vec3)]) -> Self {
         Self {
             eng,
@@ -99,18 +645,12 @@ impl<'a, 'e> EngineWorld<'a, 'e> {
         }
     }
 
-    /// The entities the traces made so far were stopped by or started inside, each once, in
-    /// the order they were found.
     pub fn into_touched(self) -> Vec<EdictId> {
         self.touched.into_inner()
     }
 }
 
 impl MoveWorld for EngineWorld<'_, '_> {
-    /// The player movement trace of the engine. Every entity a trace hits (or starts inside)
-    /// is remembered as touched. The original's `pmove` records a touch only for the traces
-    /// of its fly and step moves (`PM_AddToTouched`); this records those of every trace, the
-    /// ground checks included, so a player standing on a brush touches it.
     fn trace_hull(&self, start: Vec3, end: Vec3, hull: Hull) -> TraceResult {
         let hit = self.eng.trace_player_move(self.player, start, end, hull);
         if let Some(ent) = hit.ent
@@ -128,11 +668,6 @@ impl MoveWorld for EngineWorld<'_, '_> {
         touches_ladder(self.ladders, pos, hull)
     }
 
-    /// The contents of the world for `hull` unless that is solid anyway; else solid when the
-    /// entities the player collides with hold `point` (a zero-length player trace of `hull`
-    /// starts in solid exactly then: the legacy rule for the brush entities, and now other
-    /// players too); else the contents of a non-solid brush entity (`func_water`) that holds
-    /// `point`, which [`EngineApi::point_contents_ents`] finds.
     fn point_contents(&self, point: Vec3, hull: Hull) -> i32 {
         let c = self.eng.point_contents(point, hull);
         if c == CONTENTS_SOLID {
@@ -153,21 +688,15 @@ impl MoveWorld for EngineWorld<'_, '_> {
     }
 }
 
-/// A question put to the game's movement world, answered at the start of the next frame.
-/// For tests only (cargo feature `test-hooks`).
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
 pub enum WorldQuery {
-    /// `MoveWorld::trace_hull`.
     Trace { start: Vec3, end: Vec3, hull: Hull },
-    /// `MoveWorld::point_contents`.
     Contents { point: Vec3, hull: Hull },
-    /// `snap_spawn_to_floor`.
     Snap(Vec3),
 }
 
-/// The answer to a [`WorldQuery`]. For tests only (cargo feature `test-hooks`).
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
@@ -179,26 +708,19 @@ pub enum WorldAnswer {
 
 pub struct WalkGame {
     spawns: Vec<SpawnPoint>,
-    /// World-space bounds of the map's `func_ladder` entities: all the overlap test reads.
     ladders: Vec<(Vec3, Vec3)>,
     params: MoveParams,
-    /// Model index of [`PLAYER_MODEL`], known after `server_activate`.
     player_model: u16,
-    /// Movement state of every player put in the server, by slot.
     players: BTreeMap<u8, PlayerMoveState>,
-    /// Queries tests queued for the next frame, and their answers.
     #[cfg(feature = "test-hooks")]
     queries: Vec<WorldQuery>,
     #[cfg(feature = "test-hooks")]
     answers: Vec<WorldAnswer>,
-    /// `(toucher, other)` of every `touch` call.
     #[cfg(feature = "test-hooks")]
     touches: Vec<(EdictId, EdictId)>,
 }
 
 impl WalkGame {
-    /// A game with no map: spawn points and brush entities arrive through `spawn_entity` as the
-    /// engine activates a map, and `server_deactivate` drops them again.
     pub fn new(params: MoveParams) -> Self {
         Self {
             spawns: Vec::new(),
@@ -215,44 +737,32 @@ impl WalkGame {
         }
     }
 
-    /// Whether a player of `hull` at `pos` touches a ladder of the current map; the answer the
-    /// movement code gets.
     pub fn is_on_ladder(&self, pos: Vec3, hull: Hull) -> bool {
         touches_ladder(&self.ladders, pos, hull)
     }
 
-    /// The spawn points of the current map, in the order of the entity lump.
     pub fn spawns(&self) -> &[SpawnPoint] {
         &self.spawns
     }
 
-    /// Queues `query`; its answer is available through [`take_answers`](Self::take_answers)
-    /// after the next server frame. For tests only (cargo feature `test-hooks`).
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn query_world(&mut self, query: WorldQuery) {
         self.queries.push(query);
     }
 
-    /// The answers to the queries run so far, in order, removed from the game. For tests only
-    /// (cargo feature `test-hooks`).
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn take_answers(&mut self) -> Vec<WorldAnswer> {
         std::mem::take(&mut self.answers)
     }
 
-    /// The `(toucher, other)` pairs of the touches the engine delivered so far, in order. For
-    /// tests only (cargo feature `test-hooks`).
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn touches(&self) -> &[(EdictId, EdictId)] {
         &self.touches
     }
 
-    /// Moves the movement state of the player in `slot` to `origin` and stops it, to place a
-    /// player at a chosen spot in tests; the edict follows with the player's next command.
-    /// `false` when nobody is in that slot. For tests only (cargo feature `test-hooks`).
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn set_player_origin(&mut self, slot: u8, origin: Vec3) -> bool {
@@ -265,8 +775,6 @@ impl WalkGame {
     }
 }
 
-/// The brush model number `N` of a model named `*N`; `None` for the world (`*0`) and for any
-/// other name.
 fn brush_model_number(model: &str) -> Option<usize> {
     model
         .strip_prefix('*')?
@@ -275,8 +783,6 @@ fn brush_model_number(model: &str) -> Option<usize> {
         .filter(|&n| n > 0)
 }
 
-/// The spawns `slot` may use: its team's (even slots are counter-terrorists, odd slots
-/// terrorists), or the other team's when its own has none.
 fn team_spawns(spawns: &[SpawnPoint], slot: u8) -> Vec<&SpawnPoint> {
     let (team, other) = if slot.is_multiple_of(2) {
         (SpawnTeam::CounterTerrorist, SpawnTeam::Terrorist)
@@ -292,8 +798,6 @@ fn team_spawns(spawns: &[SpawnPoint], slot: u8) -> Vec<&SpawnPoint> {
     }
 }
 
-/// Spawn of `slot` when nothing is in the way: the `slot / 2`th spawn of its team (wrapping).
-/// `None` without any spawn.
 fn spawn_for(spawns: &[SpawnPoint], slot: u8) -> Option<&SpawnPoint> {
     let candidates = team_spawns(spawns, slot);
     if candidates.is_empty() {
@@ -302,9 +806,6 @@ fn spawn_for(spawns: &[SpawnPoint], slot: u8) -> Option<&SpawnPoint> {
     Some(candidates[usize::from(slot / 2) % candidates.len()])
 }
 
-/// The first spawn of `slot`'s team that `occupied` does not report taken; when every one is
-/// taken, the one [`spawn_for`] gives (players are solid, so two of them at one spawn cannot
-/// separate).
 fn free_spawn_for(
     spawns: &[SpawnPoint],
     slot: u8,
@@ -316,7 +817,6 @@ fn free_spawn_for(
         .or_else(|| spawn_for(spawns, slot))
 }
 
-/// Movement input of a client command: move speeds as fractions of `max_speed`.
 pub fn usercmd_to_move_input(cmd: &GoldSrcUserCmd, max_speed: f32) -> MoveInputCmd {
     MoveInputCmd {
         forward: (cmd.forwardmove / max_speed).clamp(-1.0, 1.0),
@@ -363,10 +863,6 @@ impl GameDll for WalkGame {
         self.ladders.clear();
     }
 
-    /// Remembers spawn points and ladders from the map's entity lump and keeps the solid brush
-    /// entities (`SOLID_BSP`, `MOVETYPE_PUSH`, not moving: there is no door logic yet) as
-    /// entities of the engine, which the players' movement traces hit; refuses every other
-    /// entity.
     fn spawn_entity(
         &mut self,
         eng: &mut EngineApi<'_>,
@@ -383,7 +879,6 @@ impl GameDll for WalkGame {
             _ => None,
         };
         if let Some(team) = team {
-            // The map's own spawn list (`BspMap::spawns`) skips entries without an origin.
             if keys.iter().any(|(k, _)| k == "origin") {
                 self.spawns.push(SpawnPoint {
                     position: vars.origin,
@@ -397,13 +892,10 @@ impl GameDll for WalkGame {
         if !solid && classname != "func_ladder" {
             return false;
         }
-        // The engine ran `set_model` for a precached `*N` model before this call.
         if brush_model_number(&vars.model).is_none() {
             return false;
         }
         if solid {
-            // The engine ran `set_model` for the `*N` model, which gave the entity its bounds
-            // and linked it; it is solid now, so link it again for the traces to see it.
             if let Some(v) = eng.ent_mut(id) {
                 v.solid = SOLID_BSP;
                 v.movetype = MOVETYPE_PUSH;
@@ -427,9 +919,6 @@ impl GameDll for WalkGame {
         let (origin, yaw) = {
             let player = eng.client_edict(slot);
             let world = EngineWorld::new(eng, player, &self.ladders);
-            // A spawn is taken when a player stands in the box of one that spawns there: a
-            // zero-length player trace starts inside that player (a brush or the world does
-            // not count: the position is snapped to the floor anyway).
             let taken = |spawn: &SpawnPoint| {
                 let hit =
                     eng.trace_player_move(player, spawn.position, spawn.position, Hull::Standing);
@@ -473,7 +962,6 @@ impl GameDll for WalkGame {
         v.view_ofs = Vec3::new(0.0, 0.0, VEC_VIEW);
         v.max_speed = WALK_MAX_SPEED;
         v.fov = FOV;
-        // The engine links the player after this call.
     }
 
     fn client_disconnect(&mut self, _eng: &mut EngineApi<'_>, slot: u8) {
@@ -502,7 +990,6 @@ impl GameDll for WalkGame {
         let id = eng.client_edict(slot);
         let world = EngineWorld::new(eng, id, &self.ladders);
         step_player_move(state, &input, WALK_MAX_SPEED, &self.params, &world, dt);
-        // What the movement ran into reaches the engine as impacts, delivered after the command.
         for other in world.touched.into_inner() {
             eng.player_touched(id, other);
         }
@@ -528,7 +1015,6 @@ impl GameDll for WalkGame {
             v.maxs = STANDING_MAXS;
         }
         v.size = v.maxs - v.mins;
-        // The engine links the player after the command.
     }
 
     #[cfg(feature = "test-hooks")]
@@ -610,7 +1096,6 @@ mod tests {
             spawn(1.0, SpawnTeam::Terrorist),
             spawn(2.0, SpawnTeam::Terrorist),
         ];
-        // Counter-terrorists fall back to the terrorist spawns, by their own `slot / 2`.
         let xs: Vec<_> = (0..4).map(|slot| spawn_x(&spawns, slot)).collect();
         assert_eq!(xs, [1.0, 1.0, 2.0, 2.0].map(Some).to_vec());
     }
@@ -625,11 +1110,9 @@ mod tests {
         let x = |taken: &[f32], slot| {
             free_spawn_for(&spawns, slot, |s| taken.contains(&s.position.x)).map(|s| s.position.x)
         };
-        // The first free one of the team, whatever the slot's own index.
         assert_eq!(x(&[], 4), Some(10.0));
         assert_eq!(x(&[10.0], 4), Some(20.0));
         assert_eq!(x(&[10.0, 20.0], 0), Some(30.0));
-        // More players than spawns: all taken, so the old choice.
         assert_eq!(x(&[10.0, 20.0, 30.0], 2), Some(20.0));
     }
 

@@ -3,7 +3,7 @@
 //! `rehlds/engine/sv_user.cpp` (`SV_SetupPMove`, `SV_FinishPMove`, `SV_ProcessImpacts`,
 //! `SV_RunCmd`), `rehlds/engine/sv_pmove.cpp` (`PM_SV_TraceTexture`, `PM_SV_PlaySound`) and
 //! ReGameDLL_CS `regamedll/dlls/client.cpp` (`CmdStart`, `CmdEnd`), all read 2026-11-22; the
-//! movement itself is [`cs_sim::pm`].
+//! movement itself is [`cs_pm::pm`].
 //!
 //! What the engine does around the game call (`SV_CheckMovingGround`, the lag-compensated
 //! positions of the other players, the relink and the delivery of the touches) is in
@@ -32,9 +32,9 @@
 
 use cs_engine::consts::{FL_DUCKING, FL_ONGROUND};
 use cs_engine::{EdictId, EngineApi, EntVars, PmPhysEnts, PmTraceResult};
+use cs_pm::pm::{MoveVars, PlayerMove, PmCmd, PmTrace, PmWorld, pm_move};
 use cs_proto48::delta::GoldSrcUserCmd;
 use cs_proto48::messages::MoveVarsMsg;
-use cs_sim::pm::{MoveVars, PlayerMove, PmCmd, PmTrace, PmWorld, pm_move};
 use glam::Vec3;
 
 use crate::GameState;
@@ -479,7 +479,7 @@ pub(crate) fn run_pmove(
                 pm.origin,
                 ahead,
                 pm.usehull,
-                cs_sim::pm::consts::PM_NORMAL,
+                cs_pm::pm::consts::PM_NORMAL,
                 -1,
             );
             if fwd.fraction >= 0.99 {
@@ -487,7 +487,7 @@ pub(crate) fn run_pmove(
                     ahead,
                     ahead - Vec3::new(0.0, 0.0, 72.0),
                     pm.usehull,
-                    cs_sim::pm::consts::PM_NORMAL,
+                    cs_pm::pm::consts::PM_NORMAL,
                     -1,
                 );
                 down.fraction >= 0.99

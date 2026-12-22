@@ -27,9 +27,9 @@ use cs_game::bots::{
 use cs_game::entity::GameEntity;
 use cs_game::player::Team;
 use cs_game::weapons::{WEAPON_NOCLIP, WeaponId, new_weapon};
+use cs_pm::pm::consts::{IN_ATTACK, IN_JUMP, IN_USE};
 use cs_proto48::delta::GoldSrcUserCmd;
 use cs_proto48::usermsg::CsUserMsg;
-use cs_sim::pm::consts::{IN_ATTACK, IN_JUMP, IN_USE};
 use glam::Vec3;
 
 const CONTENTS_EMPTY: i32 = -1;

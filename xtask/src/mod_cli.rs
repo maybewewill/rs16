@@ -1032,19 +1032,8 @@ fn build_go_wasm(
         }
         Ok(st) => {
             let _ = fs::remove_file(&tmp_path);
-            if out_wasm.is_file()
-                && let Ok(bytes) = fs::read(out_wasm)
-                && verify_wasm_bytes(out_wasm, &bytes).is_ok()
-            {
-                eprintln!(
-                    "warning: go build (GOOS=wasip1 GOARCH=wasm) exited with {st} in `{}`; using verified prebuilt `{}`",
-                    dir.display(),
-                    out_wasm.display()
-                );
-                return Ok(bytes);
-            }
             return Err(format!(
-                "go build (GOOS=wasip1 GOARCH=wasm) failed in `{}` with {st} and no valid prebuilt `{}` present",
+                "go build (GOOS=wasip1 GOARCH=wasm) failed in `{}` with {st} (refusing to mask compilation failure with prebuilt `{}`)",
                 dir.display(),
                 out_wasm.display()
             ));
@@ -1129,19 +1118,8 @@ fn build_cpp_wasm(
         }
         Ok(st) => {
             let _ = fs::remove_file(&tmp_path);
-            if out_wasm.is_file()
-                && let Ok(bytes) = fs::read(out_wasm)
-                && verify_wasm_bytes(out_wasm, &bytes).is_ok()
-            {
-                eprintln!(
-                    "warning: {compiler} exited with {st} building `{}`; using verified prebuilt `{}`",
-                    src_path.display(),
-                    out_wasm.display()
-                );
-                return Ok(bytes);
-            }
             return Err(format!(
-                "{compiler} failed building `{}` with {st} and no valid prebuilt `{}` present",
+                "{compiler} failed building `{}` with {st} (refusing to mask compilation failure with prebuilt `{}`)",
                 src_path.display(),
                 out_wasm.display()
             ));

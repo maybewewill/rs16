@@ -45,11 +45,11 @@ use cs_game::player::DEAD_DEAD;
 use cs_game::weapons::{BulletType, WeaponId};
 use cs_game::{CsGame, GameState};
 use cs_mod_api::{CustomWeaponSpec, HookAction, HookPhase};
+use cs_pm::pm::consts::{IN_ATTACK, IN_ATTACK2, IN_BACK};
 use cs_proto48::delta::{GoldSrcEntityState, GoldSrcUserCmd};
 use cs_proto48::messages::SvcMessage;
 use cs_proto48::tempent::te;
 use cs_proto48::usermsg::CsUserMsg;
-use cs_sim::pm::consts::{IN_ATTACK, IN_ATTACK2, IN_BACK};
 use cs_vfs::Vfs;
 use glam::Vec3;
 

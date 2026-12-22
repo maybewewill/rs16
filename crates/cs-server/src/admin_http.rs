@@ -294,8 +294,14 @@ impl ModStudioSandbox {
             return Err("source content exceeds 128 KiB Plugin Studio limit".to_string());
         }
         if rel_path.to_ascii_lowercase().ends_with(".py") {
+            #[cfg(feature = "mod-py")]
             cs_mod_py::PySourceSyntaxCheck::check(rel_path, content)
                 .map_err(|e| format!("Python syntax error: {e}"))?;
+            #[cfg(not(feature = "mod-py"))]
+            return Err(
+                "Python mod support is disabled (rebuild cs-server with `--features mod-py`)"
+                    .to_string(),
+            );
         }
         let abs = self.resolve_editable_path(rel_path, false)?;
         std::fs::write(&abs, content.as_bytes())
@@ -1500,114 +1506,16 @@ fn url_encode_component(input: &str) -> String {
     out
 }
 
-/// Minimal strict JSON parser extracting a single top-level string field (e.g. `"command"`).
+/// Strict RFC 8259 JSON parser extracting a single top-level string field (e.g. `"command"`).
 pub fn extract_json_string_field(body: &[u8], target_key: &str) -> Result<String, &'static str> {
     let text = std::str::from_utf8(body).map_err(|_| "request body must be UTF-8 JSON")?;
-    let mut rest = text.trim();
-    rest = rest
-        .strip_prefix('{')
-        .and_then(|s| s.strip_suffix('}'))
-        .ok_or("expected JSON object")?
-        .trim();
-    if rest.is_empty() {
-        return Err("missing required JSON field");
-    }
-
-    while !rest.is_empty() {
-        let (key, after_key) = parse_json_string(rest)?;
-        let after_colon = after_key
-            .trim_start()
-            .strip_prefix(':')
-            .ok_or("expected ':' after JSON key")?
-            .trim_start();
-        if after_colon.starts_with('"') {
-            let (val, after_val) = parse_json_string(after_colon)?;
-            if key == target_key {
-                return Ok(val);
-            }
-            rest = after_val.trim_start();
-        } else {
-            // Skip primitive value (number, bool, null) safely up to comma/end.
-            let end = after_colon.find(',').unwrap_or(after_colon.len());
-            let token = after_colon[..end].trim();
-            if token.is_empty() || token.starts_with('{') || token.starts_with('[') {
-                return Err("unsupported JSON value");
-            }
-            rest = after_colon[end..].trim_start();
-        }
-        if let Some(next) = rest.strip_prefix(',') {
-            rest = next.trim_start();
-            if rest.is_empty() {
-                return Err("trailing comma in JSON");
-            }
-        } else if !rest.is_empty() {
-            return Err("malformed JSON object");
-        }
-    }
-
-    Err("missing required JSON field")
-}
-
-fn parse_json_string(input: &str) -> Result<(String, &str), &'static str> {
-    let after_open = input.strip_prefix('"').ok_or("expected JSON string")?;
-    let mut chars = after_open.char_indices();
-    let mut out = String::new();
-    while let Some((idx, ch)) = chars.next() {
-        match ch {
-            '"' => return Ok((out, &after_open[idx + 1..])),
-            '\\' => {
-                let (_, esc) = chars.next().ok_or("unterminated JSON escape")?;
-                match esc {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    '/' => out.push('/'),
-                    'b' => out.push('\u{08}'),
-                    'f' => out.push('\u{0C}'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    'u' => {
-                        let code = parse_json_hex4(&mut chars)?;
-                        let scalar = if (0xD800..=0xDBFF).contains(&code) {
-                            let (_, slash) =
-                                chars.next().ok_or("unpaired UTF-16 high surrogate")?;
-                            let (_, u) = chars.next().ok_or("unpaired UTF-16 high surrogate")?;
-                            if slash != '\\' || u != 'u' {
-                                return Err("unpaired UTF-16 high surrogate");
-                            }
-                            let low = parse_json_hex4(&mut chars)?;
-                            if !(0xDC00..=0xDFFF).contains(&low) {
-                                return Err("invalid UTF-16 low surrogate");
-                            }
-                            0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
-                        } else if (0xDC00..=0xDFFF).contains(&code) {
-                            return Err("unpaired UTF-16 low surrogate");
-                        } else {
-                            code
-                        };
-                        let decoded = char::from_u32(scalar).ok_or("invalid Unicode scalar")?;
-                        out.push(decoded);
-                    }
-                    _ => return Err("unsupported JSON escape"),
-                }
-            }
-            c if (c as u32) < 0x20 => return Err("unescaped control character in JSON string"),
-            c => out.push(c),
-        }
-    }
-    Err("unterminated JSON string")
-}
-
-fn parse_json_hex4(chars: &mut std::str::CharIndices<'_>) -> Result<u32, &'static str> {
-    let mut hex = String::with_capacity(4);
-    for _ in 0..4 {
-        let (_, h) = chars.next().ok_or("incomplete \\uXXXX escape")?;
-        if !h.is_ascii_hexdigit() {
-            return Err("invalid \\uXXXX hex escape");
-        }
-        hex.push(h);
-    }
-    u32::from_str_radix(&hex, 16).map_err(|_| "invalid \\uXXXX hex escape")
+    let val: serde_json::Value = serde_json::from_str(text).map_err(|_| "malformed JSON object")?;
+    let obj = val.as_object().ok_or("expected JSON object")?;
+    let field = obj.get(target_key).ok_or("missing required JSON field")?;
+    field
+        .as_str()
+        .map(str::to_string)
+        .ok_or("unsupported JSON value")
 }
 
 const DEFAULT_ADMIN_FALLBACK_HTML: &str = "<!doctype html><html><head><meta charset=\"utf-8\"><title>CS 1.6 Admin</title></head><body><p>Admin UI asset <code>web/admin.html</code> not loaded; use <code>--web-dir web</code>.</p></body></html>";
@@ -1966,7 +1874,7 @@ mod tests {
             );
         }
 
-        // Valid Python syntax passes; broken syntax rejected before touching disk.
+        // Valid Python syntax passes when `mod-py` is enabled; broken syntax rejected before touching disk.
         let orig = sb.read_source("mods/community/demo.py").unwrap();
         assert!(orig.contains("demo"));
         assert!(
@@ -1977,8 +1885,15 @@ mod tests {
 
         let updated =
             "import cs16\n@cs16.mod.info(id=\"demo\", version=\"1.1.0\")\ndef init(): pass\n";
-        sb.write_source("mods/community/demo.py", updated).unwrap();
-        assert_eq!(sb.read_source("mods/community/demo.py").unwrap(), updated);
+        #[cfg(feature = "mod-py")]
+        {
+            sb.write_source("mods/community/demo.py", updated).unwrap();
+            assert_eq!(sb.read_source("mods/community/demo.py").unwrap(), updated);
+        }
+        #[cfg(not(feature = "mod-py"))]
+        {
+            assert!(sb.write_source("mods/community/demo.py", updated).is_err());
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -2144,8 +2059,16 @@ mod tests {
             },
             &mut backend,
         );
-        assert_eq!(src_put.status_code, 200);
-        assert_eq!(backend.reloads, 1);
+        #[cfg(feature = "mod-py")]
+        {
+            assert_eq!(src_put.status_code, 200);
+            assert_eq!(backend.reloads, 1);
+        }
+        #[cfg(not(feature = "mod-py"))]
+        {
+            assert_eq!(src_put.status_code, 400);
+            assert_eq!(backend.reloads, 0);
+        }
 
         // Path traversal rejected at router level.
         let trav = AdminRouter::handle(

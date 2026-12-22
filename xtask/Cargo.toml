@@ -6,14 +6,20 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+default = []
+# Opt-in GPU/GUI tooling (`bench`, `visual-diff`) so headless server/CI/Docker builds of `xtask`
+# never pull `cs-client`, `wgpu`, `egui`, `rodio`/ALSA, or `image`.
+gpu = ["dep:cs-client", "dep:cs-clientcore", "dep:cs-local", "dep:egui", "dep:image", "dep:wgpu"]
+
 [dependencies]
 cs-assets.workspace = true
-cs-client.workspace = true
-cs-clientcore.workspace = true
+cs-client = { workspace = true, optional = true }
+cs-clientcore = { workspace = true, optional = true }
 cs-cvar.workspace = true
 cs-engine.workspace = true
 cs-game.workspace = true
-cs-local.workspace = true
+cs-local = { workspace = true, optional = true }
 cs-mod-api.workspace = true
 cs-mod-host.workspace = true
 cs-mod-py.workspace = true
@@ -21,12 +27,12 @@ cs-pm.workspace = true
 cs-proto48.workspace = true
 cs-transport.workspace = true
 cs-vfs.workspace = true
-egui.workspace = true
+egui = { workspace = true, optional = true }
 glam.workspace = true
-image.workspace = true
+image = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 toml = "1.2.1"
-wgpu.workspace = true
+wgpu = { workspace = true, optional = true }
 
 [dev-dependencies]
 

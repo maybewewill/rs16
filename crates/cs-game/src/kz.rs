@@ -3,11 +3,11 @@
 
 use cs_engine::consts::{EF_NOINTERP, FL_DUCKING, FL_ONGROUND, MOVETYPE_NOCLIP, MOVETYPE_WALK};
 use cs_engine::{EdictId, EngineApi, MsgDest};
+use cs_pm::ljstats::{JumpFrameInput, JumpStats, JumpTracker};
+use cs_pm::pm::PlayerMove;
+use cs_pm::pm::consts::{IN_JUMP, PLAYER_HULL_MAXS, PLAYER_HULL_MINS};
 use cs_proto48::delta::GoldSrcUserCmd;
 use cs_proto48::usermsg::CsUserMsg;
-use cs_sim::ljstats::{JumpFrameInput, JumpStats, JumpTracker};
-use cs_sim::pm::PlayerMove;
-use cs_sim::pm::consts::{IN_JUMP, PLAYER_HULL_MAXS, PLAYER_HULL_MINS};
 use glam::Vec3;
 
 use crate::GameState;

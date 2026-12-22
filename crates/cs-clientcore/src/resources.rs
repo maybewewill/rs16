@@ -110,13 +110,16 @@ impl CheckType {
 }
 
 /// A file the server wants checked.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ConsistencyItem {
     pub filename: String,
     pub is_sound: bool,
     /// Position of the resource in the list, echoed in the answer.
     pub orig_index: u16,
     pub check: CheckType,
+    /// The box the server sent with a bounds check: what it computed from its own copy of the
+    /// model for [`CheckType::ModelSameBounds`], the range the game allows for the other two.
+    pub server_bounds: Option<([f32; 3], [f32; 3])>,
 }
 
 /// A resource of the list not yet settled.
@@ -222,6 +225,7 @@ impl ResourceManager {
             // A model's check type is byte 0 of its reserved bytes, munged with the spawn count
             // (`CL_ParseConsistencyInfo`, `cl_parse.c`): an all-zero block means exactfile.
             let mut check = CheckType::ExactFile;
+            let mut server_bounds = None;
             if entry.res_type == res_type::MODEL
                 && let Some(mut reserved) = entry.reserved.filter(|r| r.iter().any(|&b| b != 0))
             {
@@ -232,12 +236,28 @@ impl ResourceManager {
                         reserved[0], entry.filename
                     )
                 })?;
+                // `SV_TransferConsistencyInfo`: the type byte, then `mins` and `maxs`.
+                let vec = |at: usize| -> [f32; 3] {
+                    std::array::from_fn(|axis| {
+                        let o = at + axis * 4;
+                        f32::from_le_bytes([
+                            reserved[o],
+                            reserved[o + 1],
+                            reserved[o + 2],
+                            reserved[o + 3],
+                        ])
+                    })
+                };
+                if check != CheckType::ExactFile {
+                    server_bounds = Some((vec(1), vec(13)));
+                }
             }
             self.consistency.push(ConsistencyItem {
                 filename: entry.filename.clone(),
                 is_sound: entry.res_type == res_type::SOUND,
                 orig_index: index,
                 check,
+                server_bounds,
             });
         }
         Ok(())

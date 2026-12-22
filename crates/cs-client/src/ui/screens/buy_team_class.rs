@@ -432,7 +432,15 @@ impl BuyClassTeamMenuUi {
                     KeyNav::None
                 });
 
-                if !buttons.is_empty() {
+                if matches!(key_action, KeyNav::Cancel) {
+                    let cmd = buttons
+                        .iter()
+                        .find(|btn| extract_vgui_hotkey(&btn.label) == Some('0'))
+                        .map(|btn| btn.command.as_str())
+                        .or(cancel_cmd.as_deref())
+                        .unwrap_or("vguicancel");
+                    out_cmd = self.handle_command(cmd, b.is_ct, b.vfs);
+                } else if !buttons.is_empty() {
                     if self.focus_index >= buttons.len() {
                         self.focus_index = 0;
                     }
@@ -456,15 +464,7 @@ impl BuyClassTeamMenuUi {
                                 out_cmd = Some(send);
                             }
                         }
-                        KeyNav::Cancel => {
-                            let cmd = buttons
-                                .iter()
-                                .find(|btn| extract_vgui_hotkey(&btn.label) == Some('0'))
-                                .map(|btn| btn.command.as_str())
-                                .or(cancel_cmd.as_deref())
-                                .unwrap_or("vguicancel");
-                            out_cmd = self.handle_command(cmd, b.is_ct, b.vfs);
-                        }
+                        KeyNav::Cancel => {}
                         KeyNav::Activate => {
                             if let Some(btn) = buttons.get(self.focus_index)
                                 && btn.enabled
@@ -1337,5 +1337,97 @@ mod tests {
         assert!(find("defuser").de_useonly && !find("defuser").as_restrict);
         assert!(find("awp").as_restrict && !find("awp").de_useonly);
         assert!(!find("kevlar").as_restrict && !find("kevlar").de_useonly);
+    }
+
+    #[test]
+    fn wave1_empty_res_still_cancels_on_zero_and_demo_pack_buys_all_three_grenades() {
+        // 1. Missing `.res` must NOT trap the user when pressing `0` (KeyNav::Cancel).
+        let ctx = egui::Context::default();
+        let mut rt = VguiRuntime::new();
+        let mut ui = BuyClassTeamMenuUi::default();
+        ui.open_kind(VguiMenuKind::Buy, true);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+            events: vec![egui::Event::Key {
+                key: Key::Num0,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut cmd = None;
+        let mut out = ctx.run_ui(raw, |egui_ui| {
+            cmd = ui.show(
+                egui_ui.ctx(),
+                &mut rt,
+                &BuyMenuRenderCtx {
+                    vfs: None,
+                    loc: None,
+                    is_ct: true,
+                    allowed_keys: 0xFFFF,
+                    can_cancel: true,
+                    money: 16000,
+                    map_name: "dm_rusthouse",
+                },
+            );
+        });
+        out.textures_delta.clear();
+        assert!(
+            !ui.is_open(),
+            "pressing 0 must close an empty/missing buy menu"
+        );
+        assert_eq!(
+            cmd, None,
+            "vguicancel closes locally without sending a server command"
+        );
+
+        // 2. Pure `demo_pack` VFS renders MainBuyMenu -> BuyEquipment_CT and buys flash/hegren/sgren.
+        let vfs = cs_assets::demo_pack::build_instant_demo_pack().to_vfs();
+        let loc = cs_assets::scheme::LocalizationTable::load(&vfs);
+        for (key, expected) in [
+            (Key::Num3, "flash"),
+            (Key::Num4, "hegren"),
+            (Key::Num5, "sgren"),
+        ] {
+            let mut rt2 = VguiRuntime::new();
+            let mut menu = BuyClassTeamMenuUi::default();
+            menu.open_kind(VguiMenuKind::Buy, true);
+            assert_eq!(menu.handle_command("buyequip", true, Some(&vfs)), None);
+            let raw_buy = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let mut bought = None;
+            let mut out = ctx.run_ui(raw_buy, |egui_ui| {
+                bought = menu.show(
+                    egui_ui.ctx(),
+                    &mut rt2,
+                    &BuyMenuRenderCtx {
+                        vfs: Some(&vfs),
+                        loc: Some(&loc),
+                        is_ct: true,
+                        allowed_keys: 0xFFFF,
+                        can_cancel: true,
+                        money: 16000,
+                        map_name: "dm_rusthouse",
+                    },
+                );
+            });
+            out.textures_delta.clear();
+            assert_eq!(
+                bought.as_deref(),
+                Some(expected),
+                "demo_pack BuyEquipment_CT key {key:?} must buy `{expected}`"
+            );
+        }
     }
 }

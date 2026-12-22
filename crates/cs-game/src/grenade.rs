@@ -49,11 +49,11 @@
 use cs_engine::collision::CONTENTS_WATER;
 use cs_engine::consts::{FL_ONGROUND, MOVETYPE_BOUNCE, MOVETYPE_TOSS, SOLID_BBOX, SOLID_NOT};
 use cs_engine::{EdictId, EngineApi, EntTrace, MoveFilter, MsgDest};
+use cs_pm::pm::math::angle_vectors;
 use cs_proto48::bitbuf::MsgWriter;
 use cs_proto48::messages::SND_FL_STOP;
 use cs_proto48::tempent::{self, explflag};
 use cs_proto48::usermsg::CsUserMsg;
-use cs_sim::pm::math::angle_vectors;
 use glam::Vec3;
 
 use crate::GameState;

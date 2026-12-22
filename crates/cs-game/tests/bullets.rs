@@ -459,7 +459,7 @@ fn spread_displaces_along_right_and_up_of_the_view() {
     // through pm's `angle_vectors`. A target placed on that exact ray is hit; none of a swapped,
     // mirrored or negated ray would be (checked against the box, 16 wide, 36 high).
     let angles = Vec3::new(25.0, 40.0, 15.0);
-    let (forward, right, up) = cs_sim::pm::math::angle_vectors(angles);
+    let (forward, right, up) = cs_pm::pm::math::angle_vectors(angles);
     let spread = 0.1_f32;
     let draw = |seed: u32| {
         let x = shared_random_float(seed, -0.5, 0.5) + shared_random_float(seed + 1, -0.5, 0.5);

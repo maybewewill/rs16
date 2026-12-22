@@ -599,7 +599,7 @@ const CS_SERVER_CLI_FLAGS: &[CliFlagDoc] = &[
         flag: "--walk-game",
         value_type: "bool (flag)",
         default_range: "false",
-        description: "Runs the minimal cs-sim WalkGame instead of full cs-game Counter-Strike 1.6 rules.",
+        description: "Runs the minimal cs-engine WalkGame instead of full cs-game Counter-Strike 1.6 rules.",
         side_effect: "Disables weapons, economy, rounds, and --amxx-dir; useful for pure pm_shared movement testing.",
         example: "cs-server --walk-game --map de_dust2",
     },
@@ -1062,11 +1062,6 @@ pub(crate) fn render_parity_architecture_page() -> String {
             "cs-bot",
             "ZBot AI",
             "100 Hz CCSBot AI: .nav mesh pathing, 3D ladders, doors, smoke/flash LoS, hostage escort, radio orders.",
-        ),
-        (
-            "cs-sim",
-            "Minimal Sim",
-            "Lightweight WalkGame movement test harness for isolated pm_shared verification.",
         ),
         (
             "cs-clientcore",

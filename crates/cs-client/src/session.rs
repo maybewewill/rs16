@@ -7,12 +7,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::ToSocketAddrs;
 use std::sync::Arc;
 
+use cs_clientcore::cvars::sort_userinfo;
 use cs_clientcore::events::FiredEvent;
 use cs_clientcore::hud::HudState;
 use cs_clientcore::{
     ConnState, Connection, ConnectionConfig, ConsoleCommand, DemoPlayer, SoundCommand,
     ViewAngleUpdate, VoiceEvent,
 };
+use cs_cvar::CVarRegistry;
 use cs_local::{FRAME_SECS, LocalGame, LocalOptions};
 use cs_pm::collision::WorldCollision;
 use cs_proto48::crypto::md5_hex;
@@ -29,6 +31,28 @@ use cs_client::view::{FrameView, MapFxWorld, ViewBuilder, ViewInputs};
 pub const DEFAULT_PORT: u16 = 27015;
 /// The longest stretch of real time one frame steps the local server (a hitch is not caught up).
 const MAX_STEP: f64 = 0.1;
+
+/// The shell cvars [`Session::sync_cvars`] copies to the connection besides the userinfo.
+const MIRRORED_CVARS: [&str; 18] = [
+    "cl_cmdrate",
+    "cl_timeout",
+    "cl_nopred",
+    "cl_nosmooth",
+    "cl_smoothtime",
+    "ex_interp",
+    "r_bmodelinterp",
+    "cl_fixmodelinterpolationartifacts",
+    "cl_gaitestimation",
+    "cl_allowdownload",
+    "cl_allowupload",
+    "cl_shadows",
+    "cl_minmodels",
+    "cl_min_ct",
+    "cl_min_t",
+    "fastsprites",
+    "max_smokepuffs",
+    "cl_filterstuffcmd",
+];
 
 /// Predicted local player kinematics sample used by client-side `cl_ljstats`.
 #[derive(Debug, Clone, Copy)]
@@ -415,7 +439,8 @@ impl Session {
         }
     }
 
-    /// Ends the session: a local server is shut down, a remote one told `disconnect`.
+    /// Ends the session: a local server is shut down, a remote one is told `dropclient` before
+    /// this returns.
     pub fn close(&mut self) {
         match &mut self.kind {
             Kind::Local { game, .. } => game.shutdown(),
@@ -672,6 +697,44 @@ impl Session {
         }, else ());
     }
 
+    /// Brings the connection's cvars and userinfo in line with the shell's `cvars`: everything
+    /// when `full` (a session was just started), otherwise what changed.
+    pub fn sync_cvars(&mut self, cvars: &mut CVarRegistry, full: bool) {
+        if !self.is_active() {
+            return;
+        }
+        if full {
+            let mut vars: Vec<(String, String)> = cvars
+                .userinfo_vars()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            sort_userinfo(&mut vars, |k| cvars.setinfo().contains_key(k));
+            for (k, v) in vars {
+                self.set_client_cvar(&k, &v);
+            }
+            let _ = cvars.take_dirty_userinfo();
+        } else {
+            for (k, v) in cvars.take_dirty_userinfo() {
+                self.set_client_cvar(&k, &v);
+            }
+        }
+        let dirty_server = cvars.take_dirty_server();
+        if self.is_local() {
+            for (k, v) in dirty_server {
+                let _ = self.server_console(&format!("{k} {v}"));
+            }
+        }
+        for name in MIRRORED_CVARS {
+            let desired = cvars.get_str(name);
+            // Not `set_client_cvar`: a name the connection lacks must not become a userinfo key.
+            with_conn_mut!(self, c => {
+                if full || c.cvars().find(name).is_some_and(|v| v.value != desired) {
+                    c.set_cvar(name, desired);
+                }
+            }, else ());
+        }
+    }
+
     pub fn request_full_update(&mut self) {
         with_conn_mut!(self, c => c.request_full_update(), else ());
     }
@@ -882,6 +945,117 @@ mod tests {
     use cs_client::view::ViewInputs;
     use cs_vfs::VfsConfig;
     use std::collections::HashSet;
+
+    /// The `connect` userinfo a server gets after the app started a session to it with the cvars
+    /// an installed `cstrike/config.cfg` sets, then those of `changed`.
+    fn connect_userinfo_sent(name: &str, changed: &[(&str, &str)]) -> String {
+        use cs_proto48::handshake::{OobPacket, encode_s2c_challenge, parse_oob_packet};
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").expect("socket");
+        server
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("timeout");
+        let addr = server.local_addr().expect("address").to_string();
+        let mut cvars = CVarRegistry::new_with_defaults();
+        for (k, v) in [
+            ("name", name),
+            ("rate", "30000"),
+            ("cl_updaterate", "60"),
+            ("model", "gordon"),
+            ("topcolor", "30"),
+            ("bottomcolor", "6"),
+            ("mp_decals", "300.000000"),
+            ("cl_corpsestay", "600.000000"),
+        ] {
+            cvars.set(k, v);
+        }
+        for (k, v) in changed {
+            cvars.set(k, *v);
+        }
+        let mut s = Session::connect_remote(None, &addr, name, true).expect("session");
+        s.sync_cvars(&mut cvars, true);
+        let mut buf = [0u8; 2048];
+        loop {
+            s.advance(0.01);
+            let (n, from) = server.recv_from(&mut buf).expect("a handshake packet");
+            match parse_oob_packet(&buf[..n]) {
+                Ok(OobPacket::Connect { userinfo_raw, .. }) => return userinfo_raw,
+                _ => {
+                    server
+                        .send_to(&encode_s2c_challenge(7, 1, false), from)
+                        .expect("send");
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        }
+    }
+
+    /// The order of the userinfo in `connect` packets captured from hl.exe 10210, with the
+    /// installed config and with one that sets three keys to values that are not the defaults
+    /// (there with our `rate`, see [`Session::sync_cvars`]). HLDS refuses more than 256 bytes.
+    #[test]
+    fn the_connect_userinfo_is_the_one_retail_sends() {
+        for len in [15, 16, 31] {
+            let name = &"Abcdefghij Klmnopqrst Uvwxyz123"[..len];
+            let expected = |lc: &str, updaterate: &str, rate: &str| {
+                format!(
+                    "\\_cl_autowepswitch\\1\\bottomcolor\\6\\cl_dlmax\\512\\cl_lc\\{lc}\\cl_lw\\1\
+                     \\cl_updaterate\\{updaterate}\\model\\gordon\\name\\{name}\\topcolor\\30\
+                     \\_vgui_menus\\1\\_ah\\1\\rate\\{rate}"
+                )
+            };
+            let sent = connect_userinfo_sent(name, &[]);
+            assert_eq!(sent, expected("1", "60", "30000"), "{} bytes", sent.len());
+            assert!(sent.len() <= 256);
+
+            let changed = [("rate", "25000"), ("cl_lc", "0"), ("cl_updaterate", "80")];
+            let sent = connect_userinfo_sent(name, &changed);
+            assert_eq!(sent, expected("0", "80", "25000"));
+        }
+    }
+
+    /// The app's way onto a real server with the installed `cstrike/config.cfg`, except for its
+    /// name: HLDS takes names of 15, 16 and 31 characters.
+    #[test]
+    #[ignore = "needs a running HLDS (CS16_HLDS_ADDR) and the game files"]
+    fn live_hlds_takes_the_installed_config_with_long_names() {
+        let addr = std::env::var("CS16_HLDS_ADDR").expect("CS16_HLDS_ADDR");
+        let vfs = Vfs::discover(None, VfsConfig::default()).expect("game files installed");
+        let config = vfs.read_bytes("config.cfg").expect("config.cfg");
+        for len in [15, 16, 31] {
+            let name = &"Abcdefghij Klmnopqrst Uvwxyz123"[..len];
+            let mut cvars = CVarRegistry::new_with_defaults();
+            let _ = cvars.execute_script(&String::from_utf8_lossy(&config));
+            cvars.set("name", name);
+            let vgui = cvars.get_bool("_vgui_menus");
+            let mut s = Session::connect_remote(Some(&vfs), &addr, name, vgui).expect("session");
+            s.sync_cvars(&mut cvars, true);
+            let bytes = with_conn!(&s, c => c.userinfo().to_wire_string().len(), else 0);
+            let started = std::time::Instant::now();
+            while !s.in_game() {
+                assert!(started.elapsed().as_secs() < 20, "{len}: not in the game");
+                let state = with_conn!(&s, c => c.state().clone(), else ConnState::Idle);
+                assert!(!state.is_terminal(), "{len}: {state:?}");
+                s.sync_cvars(&mut cvars, false);
+                s.advance(0.01);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            println!("{len} characters: in the game, {bytes} bytes with the mod key");
+            s.close();
+        }
+    }
+
+    /// Every mirrored cvar exists on the connection, and the mod key and message are the ones
+    /// `cs-mod-api` defines (`cs-clientcore` does not depend on it).
+    #[test]
+    fn the_connection_knows_the_mirrored_cvars_and_the_mod_names() {
+        let known = cs_clientcore::ClientCvars::new();
+        for name in MIRRORED_CVARS {
+            assert!(known.find(name).is_some(), "{name}");
+        }
+        use cs_clientcore::connection::{MOD_CAPABILITY_KEY, MOD_MANIFEST_USERMSG};
+        assert_eq!(MOD_CAPABILITY_KEY, cs_mod_api::MOD_CAPABILITY_KEY);
+        assert_eq!(MOD_MANIFEST_USERMSG, cs_mod_api::USERMSG_MOD_MANIFEST);
+    }
 
     /// The app's session layer plays a local game headless: sign-on, map, usercmds, frames,
     /// the scene with the bots, the HUD and the camera that follows the predicted player.

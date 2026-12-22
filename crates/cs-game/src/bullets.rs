@@ -30,10 +30,10 @@
 use cs_engine::collision::CONTENTS_WATER;
 use cs_engine::consts::{MOVETYPE_PUSHSTEP, SOLID_BSP};
 use cs_engine::{EdictId, EngineApi, EntTrace, MoveFilter, MsgDest};
-use cs_proto48::tempent;
 #[cfg(feature = "test-hooks")]
-use cs_sim::pm::math::angle_vectors;
-use cs_sim::pm::pm_find_texture_type;
+use cs_pm::pm::math::angle_vectors;
+use cs_pm::pm::pm_find_texture_type;
+use cs_proto48::tempent;
 use glam::Vec3;
 
 use crate::GameState;

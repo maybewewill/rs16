@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use cs_clientcore::{ConnState, Connection, ConnectionConfig};
 use cs_cvar::CVarRegistry;
+use cs_engine::walk_game::MoveParams;
+use cs_engine::walk_game::WalkGame;
 use cs_engine::{Server, ServerConfig, ServerMap};
 use cs_mod_api::{CsModArchive, HudDrawCmd, MOD_CAPABILITY_KEY};
 use cs_mod_host::{
@@ -14,8 +16,6 @@ use cs_mod_host::{
 };
 use cs_proto48::crypto::md5_hex;
 use cs_proto48::delta::DeltaRegistry;
-use cs_sim::pmove::MoveParams;
-use cs_sim::walk_game::WalkGame;
 use cs_transport::{LoopbackHub, PeerAddr};
 use cs_vfs::Vfs;
 

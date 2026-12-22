@@ -268,7 +268,7 @@ impl FuncBreakable {
     fn forward_dir(&self, eng: &EngineApi<'_>, id: EdictId) -> Vec3 {
         let pitch = eng.ent(id).map_or(0.0, |v| v.angles.x);
         let roll = eng.ent(id).map_or(0.0, |v| v.angles.z);
-        cs_sim::pm::math::angle_vectors(Vec3::new(pitch, self.angle_yaw, roll)).0
+        cs_pm::pm::math::angle_vectors(Vec3::new(pitch, self.angle_yaw, roll)).0
     }
 
     /// `CBreakable::DamageSound`.

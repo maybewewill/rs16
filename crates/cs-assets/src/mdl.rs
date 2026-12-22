@@ -1949,20 +1949,57 @@ impl StudioPoseData {
     }
 }
 
-/// The value of position channel `chan` of the bone whose `mstudioanim_t` is at `anim_off`, for
-/// each of `num_frames` frames (see [`anim_channel_values`]; this walk allows 4096 runs).
+/// The raw values of position channel `chan` of the `mstudioanim_t` at `anim_off`, one for each
+/// of `num_frames` frames, or `None` when the channel is not animated. The flag tells which of
+/// the two sums `R_StudioCalcBonePosition` (`hw.dll` `0x101f6560`) does with the value: `true`
+/// where it blends with the next frame (in doubles, here with a fraction of 0), `false` where it
+/// adds the scaled value alone (in floats). They can round differently.
+///
+/// A frame past the file or past 4096 runs reads 0.
 fn studio_anim_pos_values(
     data: &[u8],
     anim_off: usize,
     chan: usize,
     num_frames: usize,
-) -> Vec<f32> {
-    match read_u16(data, anim_off + chan * 2) {
-        Ok(rel) if rel != 0 => {
-            anim_channel_values(data, anim_off + usize::from(rel), num_frames, 4096)
+) -> Option<Vec<(i16, bool)>> {
+    let rel = match read_u16(data, anim_off + chan * 2) {
+        Ok(rel) if rel != 0 => usize::from(rel),
+        _ => return None,
+    };
+    let mut out = vec![(0i16, false); num_frames];
+    let mut ptr = anim_off + rel;
+    let mut first = 0usize;
+    for _ in 0..4096 {
+        if first >= num_frames {
+            break;
         }
-        _ => vec![0.0; num_frames],
+        let (Some(&valid), Some(&total)) = (data.get(ptr), data.get(ptr + 1)) else {
+            break;
+        };
+        let (valid, total) = (usize::from(valid), usize::from(total));
+        if total == 0 {
+            break;
+        }
+        // A run that claims more values than frames holds every later frame at its first value.
+        let stuck = total < valid;
+        let end = if stuck {
+            num_frames
+        } else {
+            (first + total).min(num_frames)
+        };
+        for (i, slot) in out[first..end].iter_mut().enumerate() {
+            let k = if stuck { 0 } else { i };
+            let (at, blends) = if valid > k {
+                (ptr + 2 + k * 2, valid > k + 1)
+            } else {
+                (ptr + valid * 2, total <= k + 1)
+            };
+            *slot = (read_i16(data, at).unwrap_or(0), blends);
+        }
+        first = end;
+        ptr += (valid + 1) * 2;
     }
+    Some(out)
 }
 
 fn bound_vertex(
@@ -1980,18 +2017,29 @@ fn bound_vertex(
         *mins = v;
         *maxs = v;
     } else {
+        // Plain comparisons, as the original: `min`/`max` may swap `0.0` and `-0.0`.
         for a in 0..3 {
-            mins[a] = mins[a].min(v[a]);
-            maxs[a] = maxs[a].max(v[a]);
+            if mins[a] > v[a] {
+                mins[a] = v[a];
+            }
+            if v[a] > maxs[a] {
+                maxs[a] = v[a];
+            }
         }
     }
     *count += 1;
     Some(())
 }
 
-/// Computes studio model bounds matching GoldSrc / Xash3D FWGS `Mod_GetStudioBounds` ->
-/// `Mod_StudioComputeBounds` (`engine/common/mod_studio.c`, read 2026-11-25): bounds all raw
-/// vertices across bodypart submodels plus sequence bone animation midpoints.
+/// The box of a studio model as `Mod_GetStudioBounds` of `hw.dll` 10210 computes it
+/// (`0x101f5cd0` -> `0x101f7220`): the client's answer to a consistency check, which a server
+/// compares without tolerance.
+///
+/// It bounds every submodel vertex (untransformed), and for each sequence plus and minus half
+/// the extent of the bone positions over its frames. Two quirks of the original matter, because
+/// the boxes in `mp.dll` were made with them: the animation of bone 0 is used for every bone
+/// (the `mstudioanim_t` pointer never advances), and sequences of external groups are not left
+/// out (their `animindex` is read in this file).
 pub fn studio_bounds(data: &[u8]) -> Option<([f32; 3], [f32; 3])> {
     if data.len() < 244 || &data[0..4] != MDL_MAGIC || read_i32(data, 4).ok()? != MDL_VERSION {
         return None;
@@ -2025,90 +2073,90 @@ pub fn studio_bounds(data: &[u8]) -> Option<([f32; 3], [f32; 3])> {
     let mut budget = DecodeBudget::default();
     let mut work = 0usize;
 
+    // The original reads the submodels as one table right behind the bodyparts. `modelindex` is
+    // the same place in every model the retail tools wrote, and right in the others as well.
+    let mut submodels = Vec::new();
     for i in 0..num_bodyparts {
         let bp = bodypart_index + i * 76;
-        let num_models = usize::try_from(read_i32(data, bp + 64).ok()?).ok()?;
-        let model_index = usize::try_from(read_i32(data, bp + 72).ok()?).ok()?;
-        if model_index.checked_add(num_models.checked_mul(112)?)? > data.len() {
+        let count = usize::try_from(read_i32(data, bp + 64).ok()?).ok()?;
+        let index = usize::try_from(read_i32(data, bp + 72).ok()?).ok()?;
+        if index.checked_add(count.checked_mul(112)?)? > data.len() {
             return None;
         }
-        for j in 0..num_models {
-            let m = model_index + j * 112;
-            let num_verts = usize::try_from(read_i32(data, m + 80).ok()?).ok()?;
-            let vert_index = usize::try_from(read_i32(data, m + 88).ok()?).ok()?;
-            if vert_index.checked_add(num_verts.checked_mul(12)?)? > data.len() {
+        for j in 0..count {
+            if !budget.take_submodel() {
                 return None;
             }
-            if !budget.take_submodel() || !budget.take_geometry(num_verts) {
-                return None;
-            }
-            for k in 0..num_verts {
-                let vo = vert_index + k * 12;
-                let v = [
-                    read_f32(data, vo).ok()?,
-                    read_f32(data, vo + 4).ok()?,
-                    read_f32(data, vo + 8).ok()?,
-                ];
-                bound_vertex(&mut mins, &mut maxs, &mut vert_count, v)?;
-            }
+            submodels.push(index + j * 112);
+        }
+    }
+    for m in submodels {
+        let num_verts = usize::try_from(read_i32(data, m + 80).ok()?).ok()?;
+        let vert_index = usize::try_from(read_i32(data, m + 88).ok()?).ok()?;
+        if vert_index.checked_add(num_verts.checked_mul(12)?)? > data.len() {
+            return None;
+        }
+        if !budget.take_geometry(num_verts) {
+            return None;
+        }
+        for k in 0..num_verts {
+            let vo = vert_index + k * 12;
+            let v = [
+                read_f32(data, vo).ok()?,
+                read_f32(data, vo + 4).ok()?,
+                read_f32(data, vo + 8).ok()?,
+            ];
+            bound_vertex(&mut mins, &mut maxs, &mut vert_count, v)?;
         }
     }
 
     for i in 0..num_seq {
         let s = seq_index + i * 176;
-        let seqgroup = read_i32(data, s + 156).ok()?;
-        if seqgroup != 0 {
-            continue;
-        }
         let num_frames = usize::try_from(read_i32(data, s + 56).ok()?)
             .ok()?
             .min(4096);
         let anim_index = usize::try_from(read_i32(data, s + 124).ok()?).ok()?;
-        if anim_index.checked_add(num_bones.checked_mul(12)?)? > data.len() {
+        if anim_index.checked_add(12)? > data.len() {
             continue;
         }
+        work = work.checked_add(num_frames.checked_mul(num_bones.max(1))?)?;
+        if work > MAX_BOUNDS_WORK {
+            return None;
+        }
+        let channels: [_; 3] =
+            std::array::from_fn(|c| studio_anim_pos_values(data, anim_index, c, num_frames));
         let mut bone_mins = [0.0f32; 3];
         let mut bone_maxs = [0.0f32; 3];
         let mut bone_count = 0usize;
         for j in 0..num_bones {
             let bo = bone_index + j * 112;
-            let anim_off = anim_index + j * 12;
-            let val = [
-                read_f32(data, bo + 64).ok()?,
-                read_f32(data, bo + 68).ok()?,
-                read_f32(data, bo + 72).ok()?,
-            ];
-            let scl = [
-                read_f32(data, bo + 88).ok()?,
-                read_f32(data, bo + 92).ok()?,
-                read_f32(data, bo + 96).ok()?,
-            ];
-            work = work.checked_add(num_frames)?;
-            if work > MAX_BOUNDS_WORK {
-                return None;
+            let mut val = [0.0f32; 3];
+            let mut scl = [0.0f32; 3];
+            for c in 0..3 {
+                val[c] = read_f32(data, bo + 64 + c * 4).ok()?;
+                scl[c] = read_f32(data, bo + 88 + c * 4).ok()?;
             }
-            let channels = [
-                studio_anim_pos_values(data, anim_off, 0, num_frames),
-                studio_anim_pos_values(data, anim_off, 1, num_frames),
-                studio_anim_pos_values(data, anim_off, 2, num_frames),
-            ];
-            let [cx, cy, cz] = &channels;
-            for ((x, y), z) in cx.iter().zip(cy).zip(cz) {
-                let pos = [
-                    val[0] + x * scl[0],
-                    val[1] + y * scl[1],
-                    val[2] + z * scl[2],
-                ];
+            for frame in 0..num_frames {
+                let mut pos = val;
+                for c in 0..3 {
+                    if let Some(values) = &channels[c] {
+                        let (v, blends) = values[frame];
+                        pos[c] = if blends {
+                            (f64::from(v) * f64::from(scl[c]) + f64::from(val[c])) as f32
+                        } else {
+                            val[c] + f32::from(v) * scl[c]
+                        };
+                    }
+                }
                 bound_vertex(&mut bone_mins, &mut bone_maxs, &mut bone_count, pos)?;
             }
         }
         if bone_count > 0 {
-            let pt = [
-                (bone_maxs[0] - bone_mins[0]) * 0.5,
-                (bone_maxs[1] - bone_mins[1]) * 0.5,
-                (bone_maxs[2] - bone_mins[2]) * 0.5,
-            ];
-            bound_vertex(&mut mins, &mut maxs, &mut vert_count, pt)?;
+            let size: [f32; 3] = std::array::from_fn(|c| bone_maxs[c] - bone_mins[c]);
+            for half in [0.5f32, -0.5] {
+                let pt = size.map(|v| half * v);
+                bound_vertex(&mut mins, &mut maxs, &mut vert_count, pt)?;
+            }
         }
     }
 
@@ -3151,11 +3199,13 @@ mod gap_148_controller_tests {
     }
 
     #[test]
-    fn gap_125_studio_bounds_reads_seqdesc_offsets_bone_stride_and_skips_external_seqgroups() {
+    fn gap_125_studio_bounds_poses_every_bone_with_bone_0_animation_as_retail() {
         // Synthetic IDST v10 MDL with 2 bones, 2 sequences (seq 0 in-file, seq 1 external seqgroup=1),
         // and 1 bodypart/submodel whose static mesh fits tightly inside [-1, 1]^3.
-        // Bone 1 (offset `anim_index + 1 * 12`) animates to (80, 120, 160), expanding the
-        // sequence bone midpoint `(bone_maxs - bone_mins) * 0.5` to (40, 60, 80).
+        // Bone 0 is animated from 0 to (40, 60, 80). Retail (`hw.dll` 0x101f7220) never advances
+        // its `mstudioanim_t` pointer, so bone 1 takes the same values times its own scale 2, up
+        // to (80, 120, 160): the sequence adds plus and minus half of that, (40, 60, 80).
+        // Bone 1's own animation is poisoned: a reader that uses it gets 30000 * 2 / 2.
         // Deliberately write sentinel poison values at the legacy buggy offsets (+44, +60, +64)
         // in mstudioseqdesc_t to verify the true offsets (+56 numframes, +124 animindex, +156 seqgroup).
         let bone_off = 256usize;
@@ -3198,7 +3248,7 @@ mod gap_148_controller_tests {
         data[seq_off + 124..seq_off + 128].copy_from_slice(&(anim_off as i32).to_le_bytes());
         data[seq_off + 156..seq_off + 160].copy_from_slice(&0i32.to_le_bytes());
 
-        // Sequence 1: seqgroup=1 (external IDSQ) with out-of-range animindex -> must be skipped.
+        // Sequence 1: seqgroup=1 (external IDSQ) with an animindex outside the file: not readable.
         let s1 = seq_off + 176;
         data[s1 + 56..s1 + 60].copy_from_slice(&4i32.to_le_bytes());
         data[s1 + 124..s1 + 128].copy_from_slice(&(0x10_0000i32).to_le_bytes());
@@ -3219,34 +3269,30 @@ mod gap_148_controller_tests {
             data[vo + 8..vo + 12].copy_from_slice(&v[2].to_le_bytes());
         }
 
-        // Bone 0 anim at anim_off: all channels 0 (stays at origin).
-        // Bone 1 anim at anim_off + 12 (tests `+ j * 12` bone stride!):
-        // channels 0, 1, 2 point to RLE runs with frame 0 = 0 and frame 1 = (40, 60, 80) * scale 2 = (80, 120, 160).
-        let b1_anim = anim_off + 12;
-        for (chan, target_val) in [(0usize, 40i16), (1, 60), (2, 80)] {
-            let ch_pos = rle_off + chan * 6;
-            let rel = (ch_pos - b1_anim) as u16;
-            data[b1_anim + chan * 2..b1_anim + chan * 2 + 2].copy_from_slice(&rel.to_le_bytes());
-            // RLE header: valid=2, total=2, followed by frame 0 = 0, frame 1 = target_val.
+        // Both `mstudioanim_t` point to one run each per channel: valid=2, total=2, two values.
+        let mut run = |bone: usize, chan: usize, target: i16| {
+            let anim = anim_off + bone * 12;
+            let ch_pos = rle_off + (bone * 3 + chan) * 6;
+            let rel = (ch_pos - anim) as u16;
+            data[anim + chan * 2..anim + chan * 2 + 2].copy_from_slice(&rel.to_le_bytes());
             data[ch_pos] = 2;
             data[ch_pos + 1] = 2;
-            data[ch_pos + 2..ch_pos + 4].copy_from_slice(&0i16.to_le_bytes());
-            data[ch_pos + 4..ch_pos + 6].copy_from_slice(&target_val.to_le_bytes());
+            data[ch_pos + 4..ch_pos + 6].copy_from_slice(&target.to_le_bytes());
+        };
+        for (chan, target) in [40i16, 60, 80].into_iter().enumerate() {
+            run(0, chan, target);
+            run(1, chan, 30_000);
         }
 
         let (mins, maxs) = studio_bounds(&data).expect("studio_bounds must parse valid MDL");
-        assert_eq!(mins, [-1.0, -1.0, -1.0]);
-        assert!(
-            (maxs[0] - 40.0).abs() < 1e-4
-                && (maxs[1] - 60.0).abs() < 1e-4
-                && (maxs[2] - 80.0).abs() < 1e-4,
-            "bone 1 animated midpoint (40, 60, 80) must expand studio bounds, got {maxs:?}"
-        );
+        // What the original function returns for these bytes (run in an emulator).
+        assert_eq!(mins, [-40.0, -60.0, -80.0]);
+        assert_eq!(maxs, [40.0, 60.0, 80.0]);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn gap_125_retail_studio_bounds_computes_valid_extents_for_player_and_weapon_mdls() {
+    fn gap_125_retail_studio_bounds_equal_the_original_function_bit_for_bit() {
         let Some(vfs) = Vfs::discover(None, cs_vfs::VfsConfig::default()).ok() else {
             if std::env::var("CS16_REQUIRE_RETAIL").as_deref() == Ok("1") {
                 panic!("CS16_REQUIRE_RETAIL=1 set but retail Half-Life/cstrike assets not found");
@@ -3254,19 +3300,66 @@ mod gap_148_controller_tests {
             eprintln!("skipping gap_125 retail MDL bounds test: retail assets absent");
             return;
         };
-        for path in ["models/player/gign/gign.mdl", "models/w_ak47.mdl"] {
+        // Bits of `mins` and `maxs` from `hw.dll` 10210's own function (0x101f7220) run in an
+        // emulator on the stock files.
+        let expected: [(&str, [u32; 3], [u32; 3]); 9] = [
+            (
+                "models/p_c4.mdl",
+                [0xc0da_70a0, 0xc0d8_68ed, 0xc164_edb7],
+                [0x40da_70a0, 0x40d8_68ed, 0x4164_edb7],
+            ),
+            (
+                "models/p_ak47.mdl",
+                [0xc199_f67d, 0xbfbd_a893, 0xc1a0_f752],
+                [0x4199_f67d, 0x4137_0a3d, 0x41e6_7ae1],
+            ),
+            (
+                "models/p_sg550.mdl",
+                [0xc1f6_6401, 0xc0d7_326a, 0xc1a2_bd24],
+                [0x41f6_6401, 0x40f5_c28f, 0x41f3_ae14],
+            ),
+            (
+                "models/p_m249.mdl",
+                [0xc1be_5fa2, 0xc116_f4a8, 0xc19f_b311],
+                [0x41c2_0000, 0x4116_f4a8, 0x419f_b311],
+            ),
+            (
+                "models/player/gign/gign.mdl",
+                [0xc214_5044, 0xc1b7_5cac, 0xc223_5a5b],
+                [0x4214_5044, 0x41b7_5cac, 0x4223_5a5b],
+            ),
+            (
+                "models/player/arctic/arctic.mdl",
+                [0xc214_5044, 0xc1bb_a8aa, 0xc223_5a5b],
+                [0x4214_5044, 0x41bb_a8aa, 0x4223_5a5b],
+            ),
+            (
+                "models/shield/p_shield_deagle.mdl",
+                [0xc178_51ec, 0xc0fb_3333, 0xc255_0000],
+                [0x4178_28f6, 0x4070_a3d7, 0x41bc_bca4],
+            ),
+            (
+                "models/w_ak47.mdl",
+                [0xbf95_c28f, 0xbf61_47ae, 0xc0fa_e148],
+                [0x3fa2_8f5c, 0x4136_e148, 0x41e6_7ae1],
+            ),
+            (
+                "models/w_c4.mdl",
+                [0xc067_0a3d, 0xc0e9_47ae, 0xc024_7ae1],
+                [0x4033_3333, 0x40c9_eb85, 0x4029_999a],
+            ),
+        ];
+        for (path, mins, maxs) in expected {
             let bytes = vfs
                 .read_bytes(path)
                 .unwrap_or_else(|e| panic!("read {path}: {e}"));
-            let (mins, maxs) = studio_bounds(&bytes)
+            let ours = studio_bounds(&bytes)
                 .unwrap_or_else(|| panic!("studio_bounds returned None for retail {path}"));
-            for axis in 0..3 {
-                assert!(mins[axis].is_finite() && maxs[axis].is_finite());
-                assert!(
-                    mins[axis] < maxs[axis],
-                    "{path} axis {axis}: {mins:?}..{maxs:?}"
-                );
-            }
+            assert_eq!(
+                (ours.0.map(f32::to_bits), ours.1.map(f32::to_bits)),
+                (mins, maxs),
+                "{path}: {ours:?}"
+            );
         }
     }
 

@@ -485,6 +485,8 @@ fn gap_235_retry_restarts_the_handshake_and_drops_the_stale_channel() {
             .any(|l| l.starts_with("Commencing connection retry to "))
     );
     assert_eq!(conn.state(), &ConnState::AwaitChallenge);
+    // `connect` starts with `CL_Disconnect`: the server is told on the old netchannel.
+    assert_dropped_as_retail(&mut server, "retry");
 
     // The next pump sends a connectionless `getchallenge`, not a packet of the old netchannel:
     // the new channel is only made when the server accepts the connection.
@@ -748,7 +750,8 @@ fn a_fatal_missing_file_with_downloads_off_ends_the_connection_with_its_name() {
     up_to_resource_request(&mut server, &mut conn, &mut now);
     let list = [entry(res_type::MODEL, "maps/de_dust2.bsp", 1, 1024, 1)];
     let reply = exchange(&mut server, &mut conn, &mut now, &resource_list(&list, &[]));
-    assert!(string_cmds(&reply).is_empty());
+    // Nothing but the goodbye of `CL_Disconnect`: no `dlfile` and no `spawn`.
+    assert_eq!(string_cmds(&reply), vec!["dropclient\n"; 3]);
     let ConnState::Disconnected(reason) = conn.state() else {
         panic!("expected Disconnected, got {:?}", conn.state());
     };
@@ -1236,4 +1239,156 @@ fn gap_034_connected_setinfo_live_dedup_and_retail_stufftext_cvar_privileges() {
             .any(|l| l == "gl_polyoffset is a privileged variable"),
         "engine cvar prefix gl_* must also be blocked via is_engine_cvar_privileged_for_stufftext"
     );
+}
+
+/// The userinfo of the next `connect` packet (`conn.connect()` was just called).
+fn connect_userinfo(
+    server: &mut Server,
+    conn: &mut Connection<LoopbackEndpoint>,
+    now: f64,
+) -> String {
+    conn.pump(now);
+    server.recv_raw();
+    server.send_raw(&encode_s2c_challenge(0x1234_5678, 0, false));
+    conn.pump(now + STEP);
+    let sent = server.recv_raw();
+    match cs_proto48::handshake::parse_oob_packet(sent.last().expect("connect packet")) {
+        Ok(cs_proto48::handshake::OobPacket::Connect { userinfo_raw, .. }) => userinfo_raw,
+        other => panic!("not a connect packet: {other:?}"),
+    }
+}
+
+/// The mod key is not in the `connect` packet and takes no room there; a server that registers
+/// the mod manifest message is told with `setinfo`, at every sign-on; any other is not.
+#[test]
+fn the_mod_capability_goes_only_to_a_server_with_mods() {
+    use cs_clientcore::connection::{MOD_CAPABILITY_KEY, MOD_MANIFEST_USERMSG};
+    let (mut server, mut conn) = new_pair(config());
+    conn.set_userinfo(MOD_CAPABILITY_KEY, "1");
+    let usermsg = |name: &str| {
+        msg(|w| {
+            w.write_u8(svc::NEWUSERMSG);
+            w.write_u8(150);
+            w.write_u8(255);
+            let mut field = [0u8; 16];
+            field[..name.len()].copy_from_slice(name.as_bytes());
+            w.write_bytes(&field);
+        })
+    };
+    for _ in 0..2 {
+        conn.connect();
+        let info = connect_userinfo(&mut server, &mut conn, 0.0);
+        assert!(!info.contains(MOD_CAPABILITY_KEY), "{info}");
+
+        server.chan = NetChan::new(FRAGMENT_S2C_MAX_SIZE);
+        let mut now = handshake(&mut server, &mut conn);
+        let reply = exchange(&mut server, &mut conn, &mut now, &usermsg("ShowMenu"));
+        assert!(string_cmds(&reply).is_empty());
+        let reply = exchange(
+            &mut server,
+            &mut conn,
+            &mut now,
+            &usermsg(MOD_MANIFEST_USERMSG),
+        );
+        assert_eq!(
+            string_cmds(&reply),
+            vec![format!("setinfo \"{MOD_CAPABILITY_KEY}\" \"1\"\n")]
+        );
+    }
+}
+
+/// A userinfo cvar set at the console (`Cvar_Command` -> `Cvar_Set` -> `Cvar_DirectSet`,
+/// hw.dll 0x101bdb80) goes to the end of the userinfo whether its value changed or not; the
+/// server is told only of a change.
+#[test]
+fn a_userinfo_cvar_that_is_set_goes_to_the_end() {
+    let (mut server, mut conn) = new_pair(config());
+    let mut now = handshake(&mut server, &mut conn);
+    let last = |conn: &Connection<LoopbackEndpoint>| {
+        let (k, v) = conn.userinfo().iter().last().expect("a key");
+        format!("{k} {v}")
+    };
+    let keys = conn.userinfo().iter().count();
+
+    conn.set_cvar("rate", "25000");
+    assert_eq!(last(&conn), "rate 25000");
+    let reply = exchange(&mut server, &mut conn, &mut now, &msg(|_| {}));
+    assert_eq!(string_cmds(&reply), vec!["setinfo \"rate\" \"25000\"\n"]);
+
+    conn.set_cvar("model", "gordon");
+    assert_eq!(last(&conn), "model gordon");
+    conn.set_cvar("rate", "25000");
+    assert_eq!(last(&conn), "rate 25000");
+    let reply = exchange(&mut server, &mut conn, &mut now, &msg(|_| {}));
+    assert!(string_cmds(&reply).is_empty());
+    assert_eq!(conn.userinfo().iter().count(), keys);
+}
+
+/// `CL_Disconnect` (hw.dll 0x101a2a50): `clc_stringcmd "dropclient\n"`, 13 bytes, as the
+/// unreliable part of three netchan packets, on the wire before the call returns.
+fn assert_dropped_as_retail(server: &mut Server, why: &str) {
+    let datagrams = server.recv_raw();
+    let payloads: Vec<Vec<u8>> = datagrams
+        .iter()
+        .filter(|d| !d.starts_with(&[0xFF; 4]))
+        .filter_map(|d| server.chan.process_packet(d).unwrap())
+        .map(|inc| inc.payload)
+        .collect();
+    assert_eq!(payloads.len(), 3, "{why}");
+    for p in &payloads {
+        assert_eq!(&p[..13], b"\x03dropclient\n\0", "{why}: {p:?}");
+        // The rest is the `clc_nop` padding of a short packet.
+        assert!(p[13..].iter().all(|&b| b == 1), "{why}: {p:?}");
+    }
+}
+
+#[test]
+fn leaving_a_server_tells_it_three_times_as_retail() {
+    type Leave = fn(&mut Connection<LoopbackEndpoint>);
+    let ways: [(&str, Leave); 3] = [
+        ("disconnect", |c| c.execute_local("disconnect")),
+        ("retry", |c| c.execute_local("retry")),
+        ("connect", |c| c.connect()),
+    ];
+    for (why, leave) in ways {
+        let (mut server, mut conn) = new_pair(config());
+        handshake(&mut server, &mut conn);
+        // Let the server acknowledge `new`, so that no reliable data is left to resend.
+        let packet = server.chan.build_packet(&[]);
+        server.send_raw(&packet);
+        conn.pump(3.0 * STEP);
+        server.recv_raw();
+
+        leave(&mut conn);
+        assert_dropped_as_retail(&mut server, why);
+        // Said once: neither a second `disconnect` nor the drop repeats it.
+        conn.execute_local("disconnect");
+        drop(conn);
+        assert!(server.recv_raw().is_empty(), "{why}");
+    }
+}
+
+/// A closed window drops the connection without another pump.
+#[test]
+fn dropping_a_live_connection_tells_the_server() {
+    let (mut server, mut conn) = new_pair(config());
+    handshake(&mut server, &mut conn);
+    let packet = server.chan.build_packet(&[]);
+    server.send_raw(&packet);
+    conn.pump(3.0 * STEP);
+    server.recv_raw();
+    drop(conn);
+    assert_dropped_as_retail(&mut server, "drop");
+}
+
+/// Before the server accepted the connection there is no channel, and nothing to say.
+#[test]
+fn leaving_during_the_handshake_sends_nothing() {
+    let (mut server, mut conn) = new_pair(config());
+    conn.connect();
+    conn.pump(0.0);
+    server.recv_raw();
+    conn.execute_local("disconnect");
+    drop(conn);
+    assert!(server.recv_raw().is_empty());
 }

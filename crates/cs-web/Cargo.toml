@@ -13,7 +13,7 @@ cs-assets = { workspace = true }
 cs-client = { workspace = true }
 cs-clientcore = { workspace = true }
 cs-cvar = { workspace = true }
-cs-local = { workspace = true }
+cs-local = { workspace = true, features = ["mod-py"] }
 cs-mod-api = { workspace = true }
 cs-mod-host = { workspace = true }
 cs-platform = { workspace = true }
@@ -35,4 +35,3 @@ web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlC
 
 [dev-dependencies]
 cs-engine = { workspace = true }
-cs-sim = { workspace = true }

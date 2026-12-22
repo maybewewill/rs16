@@ -7,12 +7,14 @@ pub mod bsp_renderer;
 pub mod decal_renderer;
 pub mod elights;
 pub mod fog;
+#[cfg(feature = "fsr")]
 pub mod fsr;
 pub mod fx_renderer;
 pub mod gamma;
 pub mod lighting;
 pub mod mdl_renderer;
 pub mod particles;
+#[cfg(feature = "rtx")]
 pub mod rtx;
 pub mod scene;
 pub mod screen_fade;
@@ -35,6 +37,7 @@ use std::sync::Arc;
 
 use cs_assets::bsp::{BspDlight, BspMap};
 use cs_assets::gamma::GoldSrcGammaConfig;
+#[cfg(feature = "rtx")]
 use cs_assets::materials::MaterialTable;
 use cs_assets::scheme::SkyboxTextures;
 use cs_clientcore::hud::CustomDecalInfo;
@@ -53,10 +56,12 @@ use crate::render::bsp_renderer::{
     BspDrawParams, BspRenderStats, BspRenderer, PreparedBrushEntity, WorldPassKind,
 };
 use crate::render::decal_renderer::{DecalRenderer, DecalSpawn};
+#[cfg(feature = "fsr")]
 use crate::render::fsr::{FsrConfig, FsrQuality, FsrRenderer};
 use crate::render::fx_renderer::{FxBeam, FxDrawParams, FxPoint, FxRenderer};
 use crate::render::lighting::{GpuLightsUniform, TextureFilterMode, TextureUploadConfig};
 use crate::render::mdl_renderer::{DEFAULT_SKY_VEC, MdlPassParams, MdlRenderer, StudioInstance};
+#[cfg(feature = "rtx")]
 use crate::render::rtx::{RtxConfig, RtxFrameParams, RtxRenderer};
 use crate::render::scene::{
     DrawLists, FxFadeTracker, ModelKind, ModelRegistry, SceneFrame, StudioDraw,
@@ -469,10 +474,15 @@ pub struct Renderer {
     /// The engine `ScreenFade` quad (wgpu blend states), drawn before the HUD pass.
     screen_fade: screen_fade::ScreenFadeRenderer,
     pending_fade: Option<screen_fade::ScreenFadeDraw>,
+    #[cfg(feature = "fsr")]
     pub fsr: FsrRenderer,
+    #[cfg(feature = "rtx")]
     pub rtx: RtxRenderer,
+    #[cfg(feature = "fsr")]
     fsr_config: FsrConfig,
+    #[cfg(feature = "rtx")]
     rtx_config: RtxConfig,
+    #[cfg(feature = "rtx")]
     material_table: Option<MaterialTable>,
     last_render_dimensions: (u32, u32),
     pub egui_renderer: egui_wgpu::Renderer,
@@ -834,8 +844,12 @@ impl Renderer {
         let mdl_scene = MdlRenderer::new(&device, format);
         let sprites = SpriteRenderer::new(&device, format);
         let fx = FxRenderer::new(&device, &queue, format);
+        #[cfg(feature = "fsr")]
         let fsr = FsrRenderer::new(&device, format);
+        #[cfg(feature = "rtx")]
         let rtx = RtxRenderer::new(&device, &queue, backend, format);
+        #[cfg(not(feature = "rtx"))]
+        let _ = backend;
         let egui_renderer = egui_wgpu::Renderer::new(
             &device,
             format,
@@ -879,10 +893,15 @@ impl Renderer {
             fx,
             screen_fade,
             pending_fade: None,
+            #[cfg(feature = "fsr")]
             fsr,
+            #[cfg(feature = "rtx")]
             rtx,
+            #[cfg(feature = "fsr")]
             fsr_config: FsrConfig::default(),
+            #[cfg(feature = "rtx")]
             rtx_config: RtxConfig::default(),
+            #[cfg(feature = "rtx")]
             material_table: None,
             last_render_dimensions: init_dims,
             egui_renderer,
@@ -1098,7 +1117,10 @@ impl Renderer {
         self.sky_color = sky_color;
         self.loaded_map = Some(map.clone());
         self.world_collision = Some(WorldCollision::from_bsp(map));
+        #[cfg(feature = "rtx")]
         self.rtx.on_map_loaded(sky);
+        #[cfg(not(feature = "rtx"))]
+        let _ = sky;
     }
 
     pub fn unload_map(&mut self) {
@@ -1111,10 +1133,12 @@ impl Renderer {
         self.sky_color = None;
         self.loaded_map = None;
         self.world_collision = None;
+        #[cfg(feature = "rtx")]
         self.rtx.on_map_unloaded();
     }
 
     /// Configures AMD FidelityFX Super Resolution 1.0 (`r_fsr`, `r_fsr_quality`, `r_fsr_sharpness`).
+    #[cfg(feature = "fsr")]
     pub fn set_fsr_config(&mut self, config: FsrConfig) {
         self.fsr_config = config;
         if !config.enabled {
@@ -1122,11 +1146,13 @@ impl Renderer {
         }
     }
 
+    #[cfg(feature = "fsr")]
     pub fn fsr_config(&self) -> FsrConfig {
         self.fsr_config
     }
 
     /// Configures real-time GPU BVH ray tracing (`r_rtx`, `r_rtx_shadows`, `r_rtx_reflections`, `r_rtx_gi`).
+    #[cfg(feature = "rtx")]
     pub fn set_rtx_config(&mut self, config: RtxConfig) {
         self.rtx_config = config;
         if !config.is_enabled() {
@@ -1134,38 +1160,61 @@ impl Renderer {
         }
     }
 
+    #[cfg(feature = "rtx")]
     pub fn rtx_config(&self) -> RtxConfig {
         self.rtx_config
     }
 
     /// Synchronizes both FSR 1.0 and RTX BVH settings directly from `CVarRegistry`.
     pub fn sync_modern_graphics(&mut self, cvars: &CVarRegistry) {
-        let fsr_sharp = cvars.get_f32("r_fsr_sharpness");
-        self.set_fsr_config(FsrConfig {
-            enabled: cvars.get_bool("r_fsr"),
-            quality: FsrQuality::from_cvar(cvars.get_i32("r_fsr_quality")),
-            sharpness: if fsr_sharp.is_finite() {
-                fsr_sharp.clamp(0.0, 2.0)
-            } else {
-                0.2
-            },
-        });
-        self.set_rtx_config(RtxConfig {
-            mode: cvars.get_i32("r_rtx").clamp(0, 2),
-            shadows: cvars.get_bool("r_rtx_shadows"),
-            reflections: cvars.get_bool("r_rtx_reflections"),
-            gi: cvars.get_bool("r_rtx_gi"),
-        });
+        #[cfg(feature = "fsr")]
+        {
+            let fsr_sharp = cvars.get_f32("r_fsr_sharpness");
+            self.set_fsr_config(FsrConfig {
+                enabled: cvars.get_bool("r_fsr"),
+                quality: FsrQuality::from_cvar(cvars.get_i32("r_fsr_quality")),
+                sharpness: if fsr_sharp.is_finite() {
+                    fsr_sharp.clamp(0.0, 2.0)
+                } else {
+                    0.2
+                },
+            });
+        }
+        #[cfg(feature = "rtx")]
+        {
+            self.set_rtx_config(RtxConfig {
+                mode: cvars.get_i32("r_rtx").clamp(0, 2),
+                shadows: cvars.get_bool("r_rtx_shadows"),
+                reflections: cvars.get_bool("r_rtx_reflections"),
+                gi: cvars.get_bool("r_rtx_gi"),
+            });
+        }
+        #[cfg(not(any(feature = "fsr", feature = "rtx")))]
+        let _ = cvars;
     }
 
     /// Returns whether the active GPU adapter supports real-time BVH ray tracing (`r_rtx`).
     pub fn rtx_supported(&self) -> bool {
-        self.rtx.is_supported()
+        #[cfg(feature = "rtx")]
+        {
+            self.rtx.is_supported()
+        }
+        #[cfg(not(feature = "rtx"))]
+        {
+            false
+        }
     }
 
     /// Human-readable reason when [`Self::rtx_supported`] is `false` (for `Options -> Video` tooltip).
     pub fn rtx_unavailable_reason(&self) -> Option<&str> {
-        self.rtx.unavailable_reason()
+        #[cfg(feature = "rtx")]
+        {
+            self.rtx.unavailable_reason()
+        }
+        #[cfg(not(feature = "rtx"))]
+        {
+            Some("Compiled without opt-in `rtx` feature (Tier 2)")
+        }
     }
 
     /// Actual internal 3D scene resolution rendered during the most recent frame
@@ -1175,17 +1224,20 @@ impl Renderer {
     }
 
     /// Duration (in milliseconds) of the most recent SAH BVH build.
+    #[cfg(feature = "rtx")]
     pub fn last_rtx_bvh_build_ms(&self) -> f32 {
         self.rtx.last_build_ms()
     }
 
     /// `(node_count, tri_count, max_depth, water_tri_count, glossy_tri_count)` of the uploaded BVH.
+    #[cfg(feature = "rtx")]
     pub fn rtx_bvh_stats(&self) -> Option<(u32, u32, usize, usize, usize)> {
         self.rtx.bvh_stats()
     }
 
     /// Lazily builds and uploads the RTX SAH BVH for the currently loaded map (also runs
     /// automatically on the first rendered frame with `r_rtx > 0`).
+    #[cfg(feature = "rtx")]
     pub fn ensure_rtx_bvh_built(&mut self, vfs: Option<&Vfs>) -> bool {
         if !self.rtx.is_supported() {
             return false;
@@ -1659,9 +1711,16 @@ impl Renderer {
             )
         };
 
+        #[cfg(feature = "fsr")]
         let use_fsr = !inset_pass && self.fsr_config.enabled;
+        #[cfg(not(feature = "fsr"))]
+        let use_fsr = false;
+        #[cfg(feature = "rtx")]
         let want_rtx =
             self.rtx_config.is_enabled() && self.rtx.is_supported() && self.bsp.has_map();
+        #[cfg(not(feature = "rtx"))]
+        let want_rtx = false;
+        #[cfg(feature = "rtx")]
         let use_rtx = if inset_pass {
             false
         } else if want_rtx {
@@ -1670,6 +1729,8 @@ impl Renderer {
             self.rtx.release_screen_targets();
             false
         };
+        #[cfg(not(feature = "rtx"))]
+        let use_rtx = false;
 
         // When `r_rtx` is active, resolve 3D world to single-sampled color+depth for BVH depth reads;
         // when `r_rtx == 0`, honor `gl_msaa` identically to vanilla GoldSrc.
@@ -1685,6 +1746,7 @@ impl Renderer {
             self.ensure_inset_target(iw, ih);
         }
 
+        #[cfg(feature = "fsr")]
         let (render_w, render_h) = if inset_pass {
             self.inset.as_ref().map_or((1, 1), |t| t.size)
         } else if use_fsr {
@@ -1699,10 +1761,18 @@ impl Renderer {
             self.fsr.release_targets();
             (self.config.width.max(1), self.config.height.max(1))
         };
+        #[cfg(not(feature = "fsr"))]
+        let (render_w, render_h) = if inset_pass {
+            self.inset.as_ref().map_or((1, 1), |t| t.size)
+        } else {
+            let _ = use_fsr;
+            (self.config.width.max(1), self.config.height.max(1))
+        };
         if !inset_pass {
             self.last_render_dimensions = (render_w, render_h);
         }
 
+        #[cfg(feature = "rtx")]
         if use_rtx {
             self.rtx
                 .ensure_screen_targets(&self.device, render_w, render_h);
@@ -2108,25 +2178,36 @@ impl Renderer {
         let world_sky_view_proj = world_proj * camera.sky_view_matrix();
 
         {
-            let (world_color_view, world_resolve, world_depth_view) = if inset_pass
-                && let Some(t) = &self.inset
-            {
-                match &t.msaa_view {
-                    Some(msaa) => (msaa, Some(&view), &t.depth_view),
-                    None => (&view, None, &t.depth_view),
+            let (world_color_view, world_resolve, world_depth_view) = {
+                #[allow(unused_mut)]
+                let mut picked = None;
+                if inset_pass && let Some(t) = &self.inset {
+                    picked = Some(match &t.msaa_view {
+                        Some(msaa) => (msaa, Some(&view), &t.depth_view),
+                        None => (&view, None, &t.depth_view),
+                    });
                 }
-            } else if use_rtx && let Some((rtx_col, rtx_dep)) = self.rtx.scene_input_views() {
-                (rtx_col, None, rtx_dep)
-            } else if use_fsr && let Some((fsr_col, fsr_msaa, fsr_dep)) = self.fsr.scene_views() {
-                match fsr_msaa {
-                    Some(msaa) => (msaa, Some(fsr_col), fsr_dep),
-                    None => (fsr_col, None, fsr_dep),
+                #[cfg(feature = "rtx")]
+                if picked.is_none()
+                    && use_rtx
+                    && let Some((rtx_col, rtx_dep)) = self.rtx.scene_input_views()
+                {
+                    picked = Some((rtx_col, None, rtx_dep));
                 }
-            } else {
-                match &self.msaa_color_view {
+                #[cfg(feature = "fsr")]
+                if picked.is_none()
+                    && use_fsr
+                    && let Some((fsr_col, fsr_msaa, fsr_dep)) = self.fsr.scene_views()
+                {
+                    picked = Some(match fsr_msaa {
+                        Some(msaa) => (msaa, Some(fsr_col), fsr_dep),
+                        None => (fsr_col, None, fsr_dep),
+                    });
+                }
+                picked.unwrap_or(match &self.msaa_color_view {
                     Some(msaa) => (msaa, Some(&view), &self.depth_view),
                     None => (&view, None, &self.depth_view),
-                }
+                })
             };
 
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2286,6 +2367,7 @@ impl Renderer {
 
         // 2b. Optional real-time GPU BVH ray-tracing & edge-stopping à-trous denoising pass (`r_rtx > 0`).
         // Runs BEFORE Viewmodel & HUD so world depth is intact and viewmodel/HUD remain 100% crisp.
+        #[cfg(feature = "rtx")]
         if use_rtx {
             let mut hidden_models = [0u32; 4];
             if let (Some(lists), Some(map)) = (&draw_lists, &self.loaded_map) {
@@ -2307,11 +2389,14 @@ impl Renderer {
                     }
                 }
             }
+            #[cfg(feature = "fsr")]
             let rtx_dst_view = if use_fsr && let Some((fsr_col, _, _)) = self.fsr.scene_views() {
                 fsr_col
             } else {
                 &view
             };
+            #[cfg(not(feature = "fsr"))]
+            let rtx_dst_view = &view;
             let rtx_params = RtxFrameParams {
                 inv_view_proj: world_view_proj.inverse(),
                 camera_pos: camera.position,
@@ -2331,18 +2416,21 @@ impl Renderer {
 
         // 3. Dedicated depth-cleared Viewmodel pass (weapons never clip through walls!)
         if let Some(ref vm_pass_data) = prepared_viewmodel {
-            let (vm_color_view, vm_resolve, vm_depth_view) =
+            let (vm_color_view, vm_resolve, vm_depth_view) = {
+                #[allow(unused_mut)]
+                let mut picked = None;
+                #[cfg(feature = "fsr")]
                 if use_fsr && let Some((fsr_col, fsr_msaa, fsr_dep)) = self.fsr.scene_views() {
-                    match fsr_msaa {
+                    picked = Some(match fsr_msaa {
                         Some(msaa) => (msaa, Some(fsr_col), fsr_dep),
                         None => (fsr_col, None, fsr_dep),
-                    }
-                } else {
-                    match &self.msaa_color_view {
-                        Some(msaa) => (msaa, Some(&view), &self.depth_view),
-                        None => (&view, None, &self.depth_view),
-                    }
-                };
+                    });
+                }
+                picked.unwrap_or(match &self.msaa_color_view {
+                    Some(msaa) => (msaa, Some(&view), &self.depth_view),
+                    None => (&view, None, &self.depth_view),
+                })
+            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("cs16_viewmodel_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2373,6 +2461,7 @@ impl Renderer {
         // 3b. Optional AMD FidelityFX Super Resolution 1.0 (EASU + RCAS) upscale pass (`r_fsr 1`).
         // Upscales the scaled 3D scene directly onto the native swapchain target BEFORE the 2D HUD/VGUI2 pass
         // so all HUD sprites and hinted `skrifa` fonts remain razor-sharp at native `1.0x`.
+        #[cfg(feature = "fsr")]
         if use_fsr {
             self.fsr
                 .execute_upscale(&self.queue, &mut encoder, &view, self.fsr_config);

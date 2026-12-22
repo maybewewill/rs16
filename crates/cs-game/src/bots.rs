@@ -37,11 +37,11 @@ use cs_engine::consts::{
 };
 use cs_engine::{EdictId, EngineApi, MoveFilter, MsgDest};
 use cs_platform::ConfigStorage;
-use cs_proto48::usermsg::CsUserMsg;
-use cs_sim::pm::consts::{
+use cs_pm::pm::consts::{
     IN_ATTACK, IN_ATTACK2, IN_BACK, IN_DUCK, IN_FORWARD, IN_JUMP, IN_MOVELEFT, IN_MOVERIGHT,
     IN_RELOAD, IN_USE, PITCH_NORM,
 };
+use cs_proto48::usermsg::CsUserMsg;
 use glam::Vec3;
 
 use crate::GameState;
@@ -3857,7 +3857,7 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
                     if !b.has_enemy_target {
                         override_look = Some((dy, dp, true));
                     }
-                    let (look_fwd, _, _) = cs_sim::pm::math::angle_vectors(Vec3::new(
+                    let (look_fwd, _, _) = cs_pm::pm::math::angle_vectors(Vec3::new(
                         b.cmd.pitch_deg,
                         b.cmd.yaw_deg,
                         0.0,
@@ -3925,7 +3925,7 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
                 fwd = 0.0;
                 right = 0.0;
                 let (look_fwd, _, _) =
-                    cs_sim::pm::math::angle_vectors(Vec3::new(b.cmd.pitch_deg, b.cmd.yaw_deg, 0.0));
+                    cs_pm::pm::math::angle_vectors(Vec3::new(b.cmd.pitch_deg, b.cmd.yaw_deg, 0.0));
                 let to_h = (h_aim - eye).normalize_or_zero();
                 let target_dot = look_fwd.dot(to_h);
                 // Ensure no already-following hostage beats `target_dot` inside `MAX_PLAYER_USE_RADIUS`.

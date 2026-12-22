@@ -288,6 +288,7 @@ fn gap_113_grenade_pullpin_throw_draw_predicted_for_he_flash_and_smoke() {
     ] {
         let mut state = LocalState::default();
         state.iuser[2] = PLAYER_CAN_SHOOT;
+        state.vuser[3].y = 2.0; // Two grenades carried so HE/Smoke draw the second after throw.
         let mut extras = BTreeMap::new();
         let mut anims = Vec::new();
         let mut events = Vec::new();
@@ -379,10 +380,17 @@ fn gap_113_grenade_pullpin_throw_draw_predicted_for_he_flash_and_smoke() {
                 &mut sounds,
             );
         }
-        assert!(
-            anims.contains(&PredictedViewAnim { seq: 3, body: 0 }),
-            "grenade {wid} post-throw must emit draw (seq 3), got {anims:?}"
-        );
+        if wid == weapon_id::FLASHBANG {
+            assert!(
+                !anims.contains(&PredictedViewAnim { seq: 3, body: 0 }),
+                "flashbang always retires on server (CFlashbang::WeaponIdle) and must not predict draw (seq 3), got {anims:?}"
+            );
+        } else {
+            assert!(
+                anims.contains(&PredictedViewAnim { seq: 3, body: 0 }),
+                "grenade {wid} post-throw with remaining reserve must emit draw (seq 3), got {anims:?}"
+            );
+        }
     }
 }
 

@@ -79,6 +79,15 @@ const MUZZLEFLASH_SPRITES: [&str; 4] = [
     "sprites/muzzleflash3.spr",
     "sprites/muzzleflash4.spr",
 ];
+/// Retail CS 1.6 smoke-grenade sprites pre-registered so the first smoke cloud has zero 1-frame delay.
+const SMOKE_CLOUD_SPRITES: [&str; 6] = [
+    "sprites/gas_puff_01.spr",
+    "sprites/black_smoke1.spr",
+    "sprites/black_smoke2.spr",
+    "sprites/black_smoke3.spr",
+    "sprites/black_smoke4.spr",
+    "sprites/fast_wallpuff1.spr",
+];
 /// Duration of a spawned muzzleflash sprite in seconds.
 const MUZZLEFLASH_LIFE_SECS: f64 = 0.045;
 /// Raindrop impact ring sprite emitted from sky-clipped outdoor `cl_weather` splashes.
@@ -1515,6 +1524,9 @@ impl ViewBuilder {
         }
         let _ = register_client_model_slot(&mut self.client_models, WEATHER_SPLASH_SPRITE);
         for sprite in WALL_PUFF_SPRITES {
+            let _ = register_client_model_slot(&mut self.client_models, sprite);
+        }
+        for sprite in SMOKE_CLOUD_SPRITES {
             let _ = register_client_model_slot(&mut self.client_models, sprite);
         }
         for raw in userinfos.values() {

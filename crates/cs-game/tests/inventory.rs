@@ -912,7 +912,7 @@ fn gap_047_drop_throws_along_the_view_pitch_like_retail() {
                 eng.ent(me).unwrap().origin,
             )
         });
-        let (forward, ..) = cs_sim::pm::math::angle_vectors(glam::Vec3::new(-angles_x, 90.0, 0.0));
+        let (forward, ..) = cs_pm::pm::math::angle_vectors(glam::Vec3::new(-angles_x, 90.0, 0.0));
         assert!(
             (velocity - forward * 400.0).length() < 0.5,
             "angles.x {angles_x}: velocity {velocity:?}"

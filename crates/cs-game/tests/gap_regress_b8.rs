@@ -40,12 +40,12 @@ use cs_game::entity::{FCAP_IMPULSE_USE, GameEntity};
 use cs_game::player::{ArmorType, Team};
 use cs_game::weapons::WeaponId;
 use cs_game::weapons::core::PlayerAnim;
+use cs_pm::pm::consts::{IN_ATTACK, IN_ATTACK2, IN_JUMP, IN_USE};
 use cs_proto48::bitbuf::MsgReader;
 use cs_proto48::delta::GoldSrcUserCmd;
 use cs_proto48::messages::SvcMessage;
 use cs_proto48::tempent::te;
 use cs_proto48::usermsg::CsUserMsg;
-use cs_sim::pm::consts::{IN_ATTACK, IN_ATTACK2, IN_JUMP, IN_USE};
 use glam::Vec3;
 
 const CONTENTS_EMPTY: i32 = -1;

@@ -401,7 +401,7 @@ impl GameEntity for GibShooter {
         let angles = v.angles;
         set_movedir(v);
         if angles.y != -1.0 && angles.y != -2.0 {
-            let (fwd, right, up) = cs_sim::pm::math::angle_vectors(angles);
+            let (fwd, right, up) = cs_pm::pm::math::angle_vectors(angles);
             self.basis = [fwd, right, up];
         }
         v.body = frames.min(255) as u8;

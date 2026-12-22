@@ -49,8 +49,8 @@ evidence = "crates/cs-engine/tests/events.rs::playback_reaches_pas_clients_not_t
 
 [[item]]
 id = "weapon_brass_eject"
-status = "verified"
-evidence = "crates/cs-game/src/weapons/core.rs eject_brass_late (CBasePlayerWeapon::EjectBrassLate, weapons.cpp 682): a TE_MODEL (106) shell at the eye, 9 down, 16 forward; the weapon-entity origin and yaw are taken as the player's (assumption); no test asserts the bytes. From memory - confirm: the shell flies out to the right (checklist row 5) VERIFIED 2026-11-23 with the original client: a USP shot throws a shell casing that lands on the floor."
+status = "implemented"
+evidence = "crates/cs-game/src/weapons/core.rs eject_brass_late (CBasePlayerWeapon::EjectBrassLate, weapons.cpp 682): a TE_MODEL (106) shell at the eye, 9 down, 16 forward; recalibrated from verified to implemented (no automated wire-byte assertion yet)."
 
 [[item]]
 id = "bullet_range_damage"

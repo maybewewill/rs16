@@ -578,7 +578,7 @@ impl BeamEntity {
         let (end, laser_hit) = if let Some(pos) = target_end {
             (pos, None)
         } else if self.class == "env_laser" {
-            let (fwd, _, _) = cs_sim::pm::math::angle_vectors(angles);
+            let (fwd, _, _) = cs_pm::pm::math::angle_vectors(angles);
             let dir = if fwd.length_squared() > 0.01 {
                 fwd
             } else {
@@ -1849,7 +1849,7 @@ impl GameEntity for LightEnvironment {
         let pitch = key_str(keys, "pitch").map(atof).unwrap_or(angles.x);
         let yaw = angles.y;
         // `CEnvLight::Spawn` (`0x10082930`): `pev->angles.x = -pitch; UTIL_MakeVectors(pev->angles);`
-        let (fwd, _, _) = cs_sim::pm::math::angle_vectors(Vec3::new(-pitch, yaw, 0.0));
+        let (fwd, _, _) = cs_pm::pm::math::angle_vectors(Vec3::new(-pitch, yaw, 0.0));
         eng.set_cvar("sv_skyvec_x", &fwd.x.to_string());
         eng.set_cvar("sv_skyvec_y", &fwd.y.to_string());
         eng.set_cvar("sv_skyvec_z", &fwd.z.to_string());

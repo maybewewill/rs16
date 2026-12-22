@@ -23,7 +23,7 @@
 
 use cs_engine::collision::Hull;
 use cs_engine::{EdictId, EngineApi, EntTrace, MoveFilter};
-use cs_sim::pm::math::angle_vectors;
+use cs_pm::pm::math::angle_vectors;
 use glam::{Vec2, Vec3};
 
 use super::core::{

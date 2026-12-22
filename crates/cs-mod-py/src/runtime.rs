@@ -22,8 +22,23 @@ use crate::parser::parse_source;
 use crate::value::{HeapObj, NativeObjKind, PyPluginMeta, PyVal};
 use crate::vm::{HostBridge, PyVm};
 
-/// Default permissions granted to standalone `mods/*.py` scripts that omit an explicit
-/// `permissions = [...]` list in `@mod.info(...)` (excludes `Http` unless explicitly allowlisted!).
+/// Least-privilege fallback permissions for standalone `mods/*.py` scripts that omit an explicit
+/// `permissions = [...]` list in `@mod.info(...)`. Scripts needing `entities`, `weapons`, `cvars`,
+/// `storage`, `admins`, `rpc`, `traces`, or `http` must declare them explicitly.
+pub fn standalone_fallback_python_permissions() -> Permissions {
+    let mut p = Permissions::NONE;
+    for perm in [
+        Permission::Messages,
+        Permission::Commands,
+        Permission::Menus,
+        Permission::Timers,
+        Permission::Sound,
+        Permission::Vfx,
+    ] {
+        p.insert(perm);
+    }
+    p
+}
 pub fn default_python_permissions() -> Permissions {
     let mut p = Permissions::NONE;
     for perm in [
@@ -117,7 +132,7 @@ pub fn synthesize_manifest_from_py(
     };
 
     let (permissions, http_hosts) = if report.meta.permissions.is_empty() {
-        (default_python_permissions(), Vec::new())
+        (standalone_fallback_python_permissions(), Vec::new())
     } else {
         parse_py_permissions(&report.meta.permissions)
     };

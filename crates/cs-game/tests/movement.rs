@@ -1,4 +1,4 @@
-//! The player's movement through `cs_sim::pm` and the game's part of `SV_RunCmd`
+//! The player's movement through `cs_pm::pm` and the game's part of `SV_RunCmd`
 //! ([`cs_game::pmove`] is private; everything is seen through the edict and the client data).
 //! Stub-map tests run anywhere; the de_dust2 tests return without assertions when the game is
 //! not installed.
@@ -10,8 +10,8 @@ use cs_engine::consts::{FL_DUCKING, FL_ONGROUND};
 use cs_engine::{EdictId, EngineApi, EntVars, GameDll};
 use cs_game::CsGame;
 use cs_game::player::Team;
+use cs_pm::collision::Hull;
 use cs_proto48::delta::GoldSrcUserCmd;
-use cs_sim::trace::Hull;
 use glam::Vec3;
 
 const IN_JUMP: u16 = 1 << 1;

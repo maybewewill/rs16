@@ -41,6 +41,7 @@ mod trace_ents;
 mod unlag;
 pub mod usercmd;
 pub mod voice_bridge;
+pub mod walk_game;
 mod world;
 
 pub use api_messages::{MAX_MESSAGE_TEXT, MsgDest, UserMsgIntercept, UserMsgInterceptor};

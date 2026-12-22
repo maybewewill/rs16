@@ -39,7 +39,7 @@
 //! does nothing until the player animation task.
 
 use cs_engine::EngineApi;
-use cs_sim::pm::math::angle_vectors;
+use cs_pm::pm::math::angle_vectors;
 
 use super::core::{PlayerAnim, WeaponCtx, precache_model, precache_sound, with_weapon};
 use super::info::{WPNSTATE_SHIELD_DRAWN, WeaponId, item_info};
@@ -252,6 +252,16 @@ pub(crate) fn retire_weapon(me: &mut dyn WeaponBehavior, w: &mut WeaponCtx<'_, '
         }
     }
     let Some(best) = best else {
+        // No other deployable weapon (e.g., knife stripped in custom modes): still holster so an
+        // empty grenade is destroyed (`w.remove_self = true`) rather than staying stuck active.
+        me.holster(w);
+        if w.remove_self {
+            let p = w.player_mut();
+            p.active_item = None;
+            if p.last_item == Some(current) {
+                p.last_item = None;
+            }
+        }
         return;
     };
     // `SwitchWeapon(pBest)`.

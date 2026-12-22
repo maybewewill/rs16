@@ -9,8 +9,12 @@ services:
     ports:
       - "27015:27015/udp"
       - "27016:27016/tcp"
+      - "27017:27017/udp"
     volumes:
       - "${CS16_GAMEDIR:-./gamedir}:/gamedir:ro"
+      - "cs16_configs:/app/configs"
+      - "cs16_data:/app/data"
+      - "cs16_logs:/app/logs"
     environment:
       RUST_LOG: "${RUST_LOG:-info}"
       CS16_GAMEDIR: /gamedir
@@ -22,8 +26,12 @@ services:
       - "27015"
       - "--web-port"
       - "27016"
+      - "--webtransport-port"
+      - "27017"
       - "--web-dir"
       - "/app/web"
+      - "--plugins-toml"
+      - "/app/configs/plugins.toml"
       - "--map"
       - "${CS16_MAP:-de_dust2}"
       - "--maxplayers"
@@ -32,3 +40,8 @@ services:
       - "${CS16_HOSTNAME:-Counter-Strike 1.6 Rust}"
     stdin_open: true
     tty: true
+
+volumes:
+  cs16_configs:
+  cs16_data:
+  cs16_logs:

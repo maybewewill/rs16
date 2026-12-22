@@ -259,6 +259,23 @@ pub fn engine_cvar_report(name: &str) -> String {
     }
 }
 
+/// Puts userinfo keys in the order in which retail has set them when it connects. Each key that
+/// is set goes to the end: `config.cfg` sets the cvars, by name, then its `setinfo` lines
+/// (`_vgui_menus` is a cvar only here); after it the engine sets `rate` once more, to the Steam
+/// client's setting in the registry. Accepted difference: `rate` takes that last place, but
+/// keeps the value of the config.
+pub fn sort_userinfo(vars: &mut [(String, String)], is_setinfo: impl Fn(&str) -> bool) {
+    vars.sort_by_cached_key(|(k, _)| {
+        let place = match k.as_str() {
+            "rate" => 3,
+            k if is_setinfo(k) => 2,
+            "_vgui_menus" => 1,
+            _ => 0,
+        };
+        (place, k.clone())
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

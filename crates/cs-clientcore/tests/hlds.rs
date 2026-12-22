@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cs_assets::bsp::BspMap;
+use cs_clientcore::resources::CheckType;
 use cs_clientcore::{ConnState, Connection, ConnectionConfig, EmitInputs};
 use cs_pm::collision::WorldCollision;
 use cs_proto48::crypto::md5_hex;
@@ -127,8 +128,10 @@ impl Player {
             conn.set_cvar("cl_updaterate", &ur);
             conn.set_userinfo("cl_updaterate", &ur);
         }
-        conn.set_world_collision(Some(world));
+        // `connect` forgets the previous map, so the collision is set after it.
         conn.connect();
+        conn.set_world_collision(Some(world));
+        assert!(conn.predictor().has_world());
         Self {
             conn,
             report: Report::default(),
@@ -237,7 +240,10 @@ impl Player {
         let alive = conn.fx().hud.health > 0
             && cd
                 .as_ref()
-                .is_some_and(|d| d.deadflag == 0 && d.health > 0.0);
+                // A late joiner spectates with health 1 and deadflag 0 until the next round.
+                .is_some_and(|d| {
+                    d.deadflag == 0 && d.health > 0.0 && d.iuser1 == 0 && d.weapons != 0
+                });
         if alive && self.walks && go {
             let ws = *self.walk_started.get_or_insert(now);
             let t = now - ws;
@@ -485,4 +491,155 @@ fn live_hlds_mp_consistency_1() {
         ConnState::InGame,
         "client must pass live +mp_consistency 1 cleanly, state={state:?}"
     );
+}
+
+/// Every model on the server's consistency list, not only the one a kick names: the box this
+/// client answers with must lie in the box HLDS allows (it sends it in the resource list), or
+/// equal it bit for bit where the server compares by same bounds.
+#[test]
+#[ignore]
+fn live_hlds_consistency_bounds_pass_for_every_model() {
+    let addr = std::env::var("CS16_HLDS_ADDR").expect("CS16_HLDS_ADDR");
+    let peer = addr
+        .to_socket_addrs()
+        .expect("address")
+        .find(std::net::SocketAddr::is_ipv4)
+        .expect("an IPv4 address");
+    let vfs = Vfs::discover(None, VfsConfig::default()).expect("game files installed");
+    let transport = UdpTransport::bind("0.0.0.0:0").expect("socket");
+    let steam_id = 76_561_197_960_265_728 + u64::from(std::process::id());
+    let cfg = ConnectionConfig::new("bounds", steam_id, &md5_hex(b"bounds"));
+    let mut conn = Connection::new(transport, PeerAddr::Udp(peer), cfg);
+    conn.set_files(Box::new(VfsFiles(vfs.clone())));
+    conn.connect();
+    let started = Instant::now();
+    while conn.resources().consistency().is_empty() {
+        let now = started.elapsed().as_secs_f64();
+        assert!(now < 12.0, "no consistency list, state={:?}", conn.state());
+        conn.pump(now);
+        std::thread::sleep(TICK);
+    }
+    let items = conn.resources().consistency().to_vec();
+    conn.execute_local("disconnect");
+
+    let files = VfsFiles(vfs);
+    let bits = |v: ([f32; 3], [f32; 3])| (v.0.map(f32::to_bits), v.1.map(f32::to_bits));
+    let mut models = 0;
+    let mut wrong = Vec::new();
+    for item in &items {
+        let ours = item
+            .server_bounds
+            .and_then(|_| cs_clientcore::ResourceFiles::studio_bounds(&files, &item.filename));
+        println!(
+            "{:?} {} server={:?} ours={ours:?}",
+            item.check, item.filename, item.server_bounds
+        );
+        match (item.check, item.server_bounds, ours) {
+            (CheckType::ExactFile, ..) => {}
+            (CheckType::ModelSameBounds, Some(server), Some(ours)) => {
+                models += 1;
+                if bits(server) != bits(ours) {
+                    wrong.push(item.filename.clone());
+                }
+            }
+            (_, Some((mins, maxs)), Some(ours)) => {
+                models += 1;
+                if (0..3).any(|a| mins[a] > ours.0[a] || ours.1[a] > maxs[a]) {
+                    wrong.push(item.filename.clone());
+                }
+            }
+            _ => wrong.push(item.filename.clone()),
+        }
+    }
+    println!("{} files on the list, {models} by bounds", items.len());
+    assert!(
+        models > 40,
+        "the server checks the player and weapon models by bounds: {models}"
+    );
+    assert!(wrong.is_empty(), "the server would refuse: {wrong:?}");
+}
+
+/// The server's answer to `rcon`, asked from a socket of its own.
+fn rcon(peer: std::net::SocketAddr, password: &str, command: &str) -> String {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").expect("socket");
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("timeout");
+    let mut buf = [0u8; 4096];
+    let mut ask = |line: &str| {
+        let packet = [b"\xFF\xFF\xFF\xFF", line.as_bytes()].concat();
+        socket.send_to(&packet, peer).expect("send");
+        let (n, _) = socket.recv_from(&mut buf).expect("an rcon answer");
+        String::from_utf8_lossy(&buf[4..n]).into_owned()
+    };
+    let challenge = ask("challenge rcon\n");
+    let challenge = challenge
+        .trim_end_matches(['\0', '\n'])
+        .rsplit(' ')
+        .next()
+        .expect("challenge")
+        .to_string();
+    ask(&format!("rcon {challenge} \"{password}\" {command}\n"))
+}
+
+/// Joins with names of 15, 16 and 31 characters and the mod key set, as the app does: HLDS
+/// has the whole name, and is rid of the player within a second of a `disconnect` or a drop.
+#[test]
+#[ignore]
+fn live_hlds_takes_long_names_and_leaves_no_ghost() {
+    let addr = std::env::var("CS16_HLDS_ADDR").expect("CS16_HLDS_ADDR");
+    let password = std::env::var("CS16_HLDS_RCON").expect("CS16_HLDS_RCON");
+    let peer = addr
+        .to_socket_addrs()
+        .expect("address")
+        .find(std::net::SocketAddr::is_ipv4)
+        .expect("an IPv4 address");
+    let vfs = Vfs::discover(None, VfsConfig::default()).expect("game files installed");
+    let bsp = BspMap::load(&vfs, "de_dust2").expect("de_dust2");
+    let world = Arc::new(WorldCollision::from_bsp(&bsp));
+    for (len, by_drop) in [(15, false), (16, true), (31, false), (31, true)] {
+        let name = &"Abcdefghij Klmnopqrst Uvwxyz123"[..len];
+        let mut client = Player::new(name, peer, world.clone(), false);
+        client.conn.set_files(Box::new(VfsFiles(vfs.clone())));
+        client
+            .conn
+            .set_userinfo(cs_clientcore::connection::MOD_CAPABILITY_KEY, "1");
+        let started = Instant::now();
+        while client.conn.state() != &ConnState::InGame {
+            let now = started.elapsed().as_secs_f64();
+            assert!(now < 20.0, "{len}: {:?}", client.conn.state());
+            assert!(
+                !client.conn.state().is_terminal(),
+                "{len}: {:?}",
+                client.conn.state()
+            );
+            client.tick(now, false);
+            std::thread::sleep(TICK);
+        }
+        let quoted = format!("\"{name}\"");
+        let status = rcon(peer, &password, "status");
+        assert!(status.contains(&quoted), "{len}: not in status");
+        let slot = client.conn.server_info().expect("serverinfo").player_slot;
+        let info = cs_proto48::info::InfoString::parse(&client.conn.userinfos()[&slot]);
+        assert_eq!(info.get("name"), Some(name));
+
+        if by_drop {
+            drop(client);
+        } else {
+            client.conn.execute_local("disconnect");
+        }
+        let left = Instant::now();
+        while rcon(peer, &password, "status").contains(&quoted) {
+            assert!(
+                left.elapsed() < Duration::from_secs(1),
+                "{len}: still on the server a second after leaving (drop: {by_drop})"
+            );
+            std::thread::sleep(TICK);
+        }
+        println!(
+            "{len} characters (drop: {by_drop}): joined in {:.2} s, gone after {:.0} ms",
+            started.elapsed().as_secs_f64() - left.elapsed().as_secs_f64(),
+            left.elapsed().as_secs_f64() * 1000.0
+        );
+    }
 }

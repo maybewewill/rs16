@@ -12,7 +12,6 @@ members = [
     "crates/cs-probe",
     "crates/cs-clientcore",
     "crates/cs-local",
-    "crates/cs-sim",
     "crates/cs-bot",
     "crates/cs-game",
     "crates/cs-server",
@@ -51,6 +50,7 @@ image = { version = "0.25", default-features = false, features = ["tga", "png", 
 pollster = "0.4"
 rodio = { version = "0.23", default-features = false, features = ["wav", "mp3", "playback"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 skrifa = "0.44"
 thiserror = "2"
 tracing = "0.1"
@@ -72,7 +72,6 @@ cs-probe = { path = "crates/cs-probe" }
 cs-clientcore = { path = "crates/cs-clientcore" }
 cs-client = { path = "crates/cs-client" }
 cs-local = { path = "crates/cs-local" }
-cs-sim = { path = "crates/cs-sim" }
 cs-bot = { path = "crates/cs-bot" }
 cs-game = { path = "crates/cs-game" }
 cs-amxx = { path = "crates/cs-amxx" }

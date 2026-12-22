@@ -185,6 +185,19 @@ fn sync_weapon_data_from_extras(
             w.m_f_in_zoom = ex.shots_fired;
             w.m_f_aimed_damage = ex.last_fire;
             w.iuser1 = ex.swing;
+            if matches!(
+                *wid,
+                weapon_id::HEGRENADE | weapon_id::FLASHBANG | weapon_id::SMOKEGRENADE
+            ) {
+                w.fuser2 = if ex.grenade_start_throw { 1.0 } else { 0.0 };
+                w.fuser3 = if ex.grenade_released {
+                    1.0
+                } else if ex.grenade_start_throw {
+                    0.0
+                } else {
+                    -1.0
+                };
+            }
         }
     }
 }
@@ -2062,8 +2075,9 @@ fn predict_weapon_step_inner(
     if can_shoot && pressed_attack && !shield_drawn && w.m_fl_next_primary_attack <= 0.0 {
         match spec.kind {
             WeaponKind::Grenade => {
-                // `PrimaryAttack` pulls the pin (`seq 1 = pullpin`, 0.5s windup before release).
-                if !extra.grenade_start_throw {
+                // `PrimaryAttack` pulls the pin (`seq 1 = pullpin`, 0.5s windup before release),
+                // only when the player still carries at least one grenade (`reserve > 0`).
+                if !extra.grenade_start_throw && reserve > 0 {
                     extra.grenade_start_throw = true;
                     extra.grenade_released = false;
                     w.m_fl_time_weapon_idle = 0.5;
@@ -2719,14 +2733,30 @@ fn predict_weapon_step_inner(
             if w.m_fl_time_weapon_idle <= 0.0 {
                 if extra.grenade_start_throw && extra.grenade_released {
                     extra.grenade_start_throw = false;
+                    state.vuser[3].y = (state.vuser[3].y - 1.0).max(0.0);
+                    let remaining = state.vuser[3].y as i32;
                     w.m_fl_next_primary_attack = 0.5;
-                    w.m_fl_time_weapon_idle = 0.75;
+                    if remaining <= 0 {
+                        // Last grenade thrown: server sets all three timers to 0.5s so the throw
+                        // finishes and the next idle retires the weapon (`grenades.rs:344-352`).
+                        w.m_fl_time_weapon_idle = 0.5;
+                        w.m_fl_next_secondary_attack = 0.5;
+                    } else {
+                        w.m_fl_time_weapon_idle = 0.75;
+                    }
                     emit_view_anim(state, 2, 0, emit_fx, out_view_anims);
                 } else if extra.grenade_released {
                     extra.grenade_released = false;
-                    w.m_fl_time_weapon_idle = 10.0;
-                    emit_view_anim(state, 3, 0, emit_fx, out_view_anims);
-                } else if !extra.grenade_start_throw {
+                    // Retail `CFlashbang::WeaponIdle` ALWAYS retires even with a second flashbang
+                    // (`grenades.rs:357-360`); HE/Smoke retire when reserve hits 0.
+                    let remaining = state.vuser[3].y as i32;
+                    if wid != weapon_id::FLASHBANG && remaining > 0 {
+                        w.m_fl_time_weapon_idle = 10.0;
+                        emit_view_anim(state, 3, 0, emit_fx, out_view_anims);
+                    } else {
+                        w.m_fl_time_weapon_idle = 10.0;
+                    }
+                } else if !extra.grenade_start_throw && reserve > 0 {
                     let idle_seq = idle_anim_for_weapon(wid, w.m_i_weapon_state, holding_shield);
                     w.m_fl_time_weapon_idle = if holding_shield { 20.0 } else { 10.0 };
                     emit_view_anim(state, idle_seq, 0, emit_fx, out_view_anims);
@@ -3402,6 +3432,102 @@ mod tests {
         assert_eq!(
             w.m_f_in_zoom, 3,
             "shots fired are untouched by a knife swing"
+        );
+    }
+
+    #[test]
+    fn wave1_grenade_prediction_checks_reserve_retires_last_and_flash_and_syncs_fuser() {
+        // 1. Reserve == 0: pulling pin must NOT happen.
+        let (mut state, mut extras) = init_weapon_state(weapon_id::HEGRENADE, -1, false);
+        state.vuser[3].y = 0.0;
+        let _ = step_cmd(&mut state, &mut extras, IN_ATTACK, 0, 10, 1);
+        assert!(
+            !extras[&weapon_id::HEGRENADE].grenade_start_throw,
+            "empty grenade reserve must not predict PULLPIN"
+        );
+        assert_eq!(
+            state.weapon.weapons[&(weapon_id::HEGRENADE as u8)].fuser2,
+            0.0
+        );
+
+        // 2. Reserve == 1 (last HE): pull pin -> fuser2 set; release -> throw at 0.5s, reserve
+        // drops to 0, retire timer is 0.5s (not 0.75s), and NO phantom DRAW (seq 3) is emitted.
+        state.vuser[3].y = 1.0;
+        let _ = step_cmd(&mut state, &mut extras, IN_ATTACK, 0, 10, 2);
+        assert!(extras[&weapon_id::HEGRENADE].grenade_start_throw);
+        assert_eq!(
+            state.weapon.weapons[&(weapon_id::HEGRENADE as u8)].fuser2,
+            1.0
+        );
+        assert_eq!(
+            state.weapon.weapons[&(weapon_id::HEGRENADE as u8)].fuser3,
+            0.0
+        );
+
+        // Release mouse1 after windup.
+        for i in 0..6 {
+            let _ = step_cmd(&mut state, &mut extras, IN_ATTACK, IN_ATTACK, 100, 10 + i);
+        }
+        let _ = step_cmd(&mut state, &mut extras, 0, IN_ATTACK, 10, 20);
+        assert_eq!(
+            state.weapon.weaponanim, 2,
+            "releasing after windup must emit THROW (seq 2)"
+        );
+        assert_eq!(
+            state.vuser[3].y, 0.0,
+            "predicted grenade reserve decremented"
+        );
+        assert!(
+            (state.weapon.weapons[&(weapon_id::HEGRENADE as u8)].m_fl_time_weapon_idle - 0.49)
+                .abs()
+                < 1e-4,
+            "last grenade retire idle must be 0.5s (0.49s after 10ms post_run_cmd), not 0.75s"
+        );
+        assert_eq!(
+            state.weapon.weapons[&(weapon_id::HEGRENADE as u8)].fuser3,
+            1.0
+        );
+
+        // Advance past retire timer: must NOT emit phantom DRAW (seq 3).
+        let mut saw_draw = false;
+        for i in 0..10 {
+            let _ = step_cmd(&mut state, &mut extras, 0, 0, 100, 30 + i);
+            if state.weapon.weaponanim == 3 {
+                saw_draw = true;
+            }
+        }
+        assert!(
+            !saw_draw,
+            "last grenade must retire instead of emitting phantom DRAW (seq 3)"
+        );
+
+        // 3. Flashbang with reserve == 2 STILL retires without phantom DRAW (matching CFlashbang).
+        let (mut fb_state, mut fb_extras) = init_weapon_state(weapon_id::FLASHBANG, -1, false);
+        fb_state.vuser[3].y = 2.0;
+        let _ = step_cmd(&mut fb_state, &mut fb_extras, IN_ATTACK, 0, 10, 1);
+        for i in 0..6 {
+            let _ = step_cmd(
+                &mut fb_state,
+                &mut fb_extras,
+                IN_ATTACK,
+                IN_ATTACK,
+                100,
+                10 + i,
+            );
+        }
+        let _ = step_cmd(&mut fb_state, &mut fb_extras, 0, IN_ATTACK, 10, 20);
+        assert_eq!(fb_state.weapon.weaponanim, 2);
+        assert_eq!(fb_state.vuser[3].y, 1.0);
+        let mut fb_saw_draw = false;
+        for i in 0..12 {
+            let _ = step_cmd(&mut fb_state, &mut fb_extras, 0, 0, 100, 30 + i);
+            if fb_state.weapon.weaponanim == 3 {
+                fb_saw_draw = true;
+            }
+        }
+        assert!(
+            !fb_saw_draw,
+            "Flashbang always retires on server and must not predict DRAW"
         );
     }
 }

@@ -1,6 +1,6 @@
 //! The Protocol 48 server engine running the game on a UDP socket, for the original
 //! Counter-Strike 1.6 client and for `cs-client`. The game is `cs_game::CsGame`; `--walk-game` runs the
-//! older `cs_sim::walk_game::WalkGame` instead (players only walk: no weapons, rounds or HUD).
+//! older `cs_engine::walk_game::WalkGame` instead (players only walk: no weapons, rounds or HUD).
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -14,6 +14,8 @@ use std::time::Duration;
 
 use cs_assets::demo_pack::{DEMO_MAP_NAME, build_instant_demo_pack};
 use cs_engine::collision::Hull;
+use cs_engine::walk_game::MoveParams;
+use cs_engine::walk_game::WalkGame;
 use cs_engine::{
     ConsoleOutcome, EdictId, GameDll, GameStatEvent, Server, ServerConfig, ServerMap,
     WorldCollision,
@@ -26,8 +28,6 @@ use cs_platform::{Clock, NativeClock};
 use cs_proto48::messages::{SvcMessage, SvcParseContext, parse_svc_stream_partial};
 use cs_proto48::usermsg::CsUserMsg;
 use cs_relay::{RelayHandle, RelayPolicy, TargetAllowlist};
-use cs_sim::pmove::MoveParams;
-use cs_sim::walk_game::WalkGame;
 use cs_transport::ws_proto::HttpRequest;
 use cs_transport::{
     HttpHook, MultiTransport, PacketTransport, PeerAddr, PeerKind, TransportError, UdpTransport,
@@ -390,6 +390,7 @@ fn build_unified_mod_host(
         return Ok(None);
     }
     let mut host = cs_mod_host::ServerModHost::new();
+    #[cfg(feature = "mod-py")]
     cs_mod_py::attach_python_runtime(&mut host);
     host.set_fault_dump_dir("logs/mod_faults");
     let _ = host.load_fault_dumps_from_dir(Path::new("logs/mod_faults"));
@@ -434,12 +435,15 @@ fn build_unified_mod_host(
             loaded_ids.insert(id);
             loaded += 1;
         }
+        #[cfg(feature = "mod-py")]
         for py_mod in cs_mod_py::discover_python_mods(dir)? {
             if !loaded_ids.contains(&py_mod.mod_id) {
                 host.load_python_file(&py_mod.script_path)?;
                 loaded += 1;
             }
         }
+        #[cfg(not(feature = "mod-py"))]
+        let _ = &loaded_ids;
         info!(dir = %dir.display(), count = loaded, "loaded server mods");
     }
 
@@ -3120,6 +3124,7 @@ mod tests {
         handle.join().unwrap();
     }
 
+    #[cfg(feature = "mod-py")]
     #[test]
     fn phase15_five_language_polyglot_resmon_and_studio_e2e() {
         use cs_amxx::amxxfile::build_test_amxx_plugin;

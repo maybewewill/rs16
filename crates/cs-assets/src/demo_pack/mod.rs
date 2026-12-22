@@ -296,11 +296,37 @@ pub fn build_instant_demo_pack() -> DemoPack {
 "Cstrike_Chat_CT" "(Counter-Terrorist) %s1 :  %s2"
 "Cstrike_Chat_T" "(Terrorist) %s1 :  %s2"
 "Cstrike_Chat_Spec" "(Spectator) %s1 :  %s2"
+"Fire_in_the_hole" "Fire in the hole!"
+"Buy" "Buy Item\n\n1. Pistols\n2. Shotguns\n3. SMGs\n4. Rifles\n5. Machine Guns\n\n6. Primary Ammo\n7. Secondary Ammo\n8. Equipment\n\n0. Exit"
+"CT_BuyItem" "Buy Equipment\n\n1. Kevlar Vest ($650)\n2. Kevlar + Helmet ($1000)\n3. Flashbang ($200)\n4. HE Grenade ($300)\n5. Smoke Grenade ($300)\n6. Defusal Kit ($200)\n7. NightVision ($1250)\n\n0. Exit"
+"T_BuyItem" "Buy Equipment\n\n1. Kevlar Vest ($650)\n2. Kevlar + Helmet ($1000)\n3. Flashbang ($200)\n4. HE Grenade ($300)\n5. Smoke Grenade ($300)\n6. NightVision ($1250)\n\n0. Exit"
+"DCT_BuyItem" "Buy Equipment\n\n1. Kevlar Vest ($650)\n2. Kevlar + Helmet ($1000)\n3. Flashbang ($200)\n4. HE Grenade ($300)\n5. Smoke Grenade ($300)\n6. Defusal Kit ($200)\n7. NightVision ($1250)\n\n0. Exit"
+"DT_BuyItem" "Buy Equipment\n\n1. Kevlar Vest ($650)\n2. Kevlar + Helmet ($1000)\n3. Flashbang ($200)\n4. HE Grenade ($300)\n5. Smoke Grenade ($300)\n6. NightVision ($1250)\n\n0. Exit"
+"Cstrike_Buy_Menu" "Buy Menu"
+"Cstrike_Pistols" "&1 PISTOLS"
+"Cstrike_Shotguns" "&2 SHOTGUNS"
+"Cstrike_SubMachineGuns" "&3 SMG"
+"Cstrike_Rifles" "&4 RIFLES"
+"Cstrike_MachineGuns" "&5 MACHINE GUNS"
+"Cstrike_Primary_Ammo" "&6 PRIMARY AMMO"
+"Cstrike_Secondary_Ammo" "&7 SECONDARY AMMO"
+"Cstrike_Equipment" "&8 EQUIPMENT"
+"Cstrike_Kevlar" "&1 KEVLAR VEST ($650)"
+"Cstrike_Kevlar_Helmet" "&2 KEVLAR + HELMET ($1000)"
+"Cstrike_Flashbang" "&3 FLASHBANG ($200)"
+"Cstrike_HE_Grenade" "&4 HE GRENADE ($300)"
+"Cstrike_Smoke_Grenade" "&5 SMOKE GRENADE ($300)"
+"Cstrike_Defuser" "&6 DEFUSAL KIT ($200)"
+"Cstrike_NightVision" "&7 NIGHTVISION ($1250)"
+"Cstrike_Cancel" "&0 CANCEL"
 }
 }
 "#
         .to_vec(),
     ));
+    for (path, body) in demo_buy_menu_res_files() {
+        files.push((path.to_string(), body.as_bytes().to_vec()));
+    }
     files.push((
         "resource/ClientScheme.res".to_string(),
         b"Scheme\n{\nColors\n{\n\
@@ -316,6 +342,217 @@ pub fn build_instant_demo_pack() -> DemoPack {
     ));
 
     DemoPack { files }
+}
+
+/// Clean-room VGUI2 `.res` menu definitions for standalone `--demo` mode (zero Valve bytes).
+fn demo_buy_menu_res_files() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "resource/UI/BackgroundPanel.res",
+            r##""Resource/UI/BackgroundPanel.res"
+{
+    "BackgroundPanel" { "ControlName" "Frame" "fieldName" "BackgroundPanel" "xpos" "0" "ypos" "0" "wide" "640" "tall" "480" "visible" "1" "enabled" "1" }
+}"##,
+        ),
+        (
+            "resource/UI/MainBuyMenu.res",
+            r##""Resource/UI/MainBuyMenu.res"
+{
+    "Title" { "ControlName" "Label" "fieldName" "Title" "xpos" "76" "ypos" "64" "wide" "320" "tall" "24" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Buy_Menu" }
+    "pistols" { "ControlName" "MouseOverPanelButton" "fieldName" "pistols" "xpos" "76" "ypos" "116" "wide" "180" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Pistols" "command" "Resource/UI/BuyPistols.res" }
+    "shotguns" { "ControlName" "MouseOverPanelButton" "fieldName" "shotguns" "xpos" "76" "ypos" "144" "wide" "180" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Shotguns" "command" "Resource/UI/BuyShotguns.res" }
+    "submachineguns" { "ControlName" "MouseOverPanelButton" "fieldName" "submachineguns" "xpos" "76" "ypos" "172" "wide" "180" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_SubMachineGuns" "command" "Resource/UI/BuySubMachineGuns.res" }
+    "rifles" { "ControlName" "MouseOverPanelButton" "fieldName" "rifles" "xpos" "76" "ypos" "200" "wide" "180" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Rifles" "command" "Resource/UI/BuyRifles.res" }
+    "machineguns" { "ControlName" "MouseOverPanelButton" "fieldName" "machineguns" "xpos" "76" "ypos" "228" "wide" "180" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_MachineGuns" "command" "Resource/UI/BuyMachineguns.res" }
+    "primammo" { "ControlName" "Button" "fieldName" "primammo" "xpos" "76" "ypos" "264" "wide" "180" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Primary_Ammo" "command" "primammo" }
+    "secammo" { "ControlName" "Button" "fieldName" "secammo" "xpos" "76" "ypos" "292" "wide" "180" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Secondary_Ammo" "command" "secammo" }
+    "equipment" { "ControlName" "MouseOverPanelButton" "fieldName" "equipment" "xpos" "76" "ypos" "320" "wide" "180" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Equipment" "command" "Resource/UI/BuyEquipment.res" }
+    "CancelButton" { "ControlName" "Button" "fieldName" "CancelButton" "xpos" "76" "ypos" "376" "wide" "180" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Cancel" "command" "vguicancel" }
+}"##,
+        ),
+        (
+            "resource/UI/BuyEquipment.res",
+            r##""Resource/UI/BuyEquipment.res"
+{
+    "Title" { "ControlName" "Label" "fieldName" "Title" "xpos" "76" "ypos" "64" "wide" "320" "tall" "24" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Equipment" }
+    "kevlar" { "ControlName" "Button" "fieldName" "kevlar" "xpos" "76" "ypos" "116" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Kevlar" "command" "vest" }
+    "assaultsuit" { "ControlName" "Button" "fieldName" "assaultsuit" "xpos" "76" "ypos" "144" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Kevlar_Helmet" "command" "vesthelm" }
+    "flashbang" { "ControlName" "Button" "fieldName" "flashbang" "xpos" "76" "ypos" "172" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Flashbang" "command" "flash" }
+    "hegrenade" { "ControlName" "Button" "fieldName" "hegrenade" "xpos" "76" "ypos" "200" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_HE_Grenade" "command" "hegren" }
+    "smokegrenade" { "ControlName" "Button" "fieldName" "smokegrenade" "xpos" "76" "ypos" "228" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Smoke_Grenade" "command" "sgren" }
+    "nvgs" { "ControlName" "Button" "fieldName" "nvgs" "xpos" "76" "ypos" "256" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_NightVision" "command" "nvgs" }
+    "CancelButton" { "ControlName" "Button" "fieldName" "CancelButton" "xpos" "76" "ypos" "376" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Cancel" "command" "vguicancel" }
+}"##,
+        ),
+        (
+            "resource/UI/BuyEquipment_CT.res",
+            r##""Resource/UI/BuyEquipment_CT.res"
+{
+    "Title" { "ControlName" "Label" "fieldName" "Title" "xpos" "76" "ypos" "64" "wide" "320" "tall" "24" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Equipment" }
+    "kevlar" { "ControlName" "Button" "fieldName" "kevlar" "xpos" "76" "ypos" "116" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Kevlar" "command" "vest" }
+    "assaultsuit" { "ControlName" "Button" "fieldName" "assaultsuit" "xpos" "76" "ypos" "144" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Kevlar_Helmet" "command" "vesthelm" }
+    "flashbang" { "ControlName" "Button" "fieldName" "flashbang" "xpos" "76" "ypos" "172" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Flashbang" "command" "flash" }
+    "hegrenade" { "ControlName" "Button" "fieldName" "hegrenade" "xpos" "76" "ypos" "200" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_HE_Grenade" "command" "hegren" }
+    "smokegrenade" { "ControlName" "Button" "fieldName" "smokegrenade" "xpos" "76" "ypos" "228" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Smoke_Grenade" "command" "sgren" }
+    "defuser" { "ControlName" "Button" "fieldName" "defuser" "xpos" "76" "ypos" "256" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Defuser" "command" "defuser" }
+    "nvgs" { "ControlName" "Button" "fieldName" "nvgs" "xpos" "76" "ypos" "284" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_NightVision" "command" "nvgs" }
+    "CancelButton" { "ControlName" "Button" "fieldName" "CancelButton" "xpos" "76" "ypos" "376" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Cancel" "command" "vguicancel" }
+}"##,
+        ),
+        (
+            "resource/UI/BuyEquipment_TER.res",
+            r##""Resource/UI/BuyEquipment_TER.res"
+{
+    "Title" { "ControlName" "Label" "fieldName" "Title" "xpos" "76" "ypos" "64" "wide" "320" "tall" "24" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Equipment" }
+    "kevlar" { "ControlName" "Button" "fieldName" "kevlar" "xpos" "76" "ypos" "116" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Kevlar" "command" "vest" }
+    "assaultsuit" { "ControlName" "Button" "fieldName" "assaultsuit" "xpos" "76" "ypos" "144" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Kevlar_Helmet" "command" "vesthelm" }
+    "flashbang" { "ControlName" "Button" "fieldName" "flashbang" "xpos" "76" "ypos" "172" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Flashbang" "command" "flash" }
+    "hegrenade" { "ControlName" "Button" "fieldName" "hegrenade" "xpos" "76" "ypos" "200" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_HE_Grenade" "command" "hegren" }
+    "smokegrenade" { "ControlName" "Button" "fieldName" "smokegrenade" "xpos" "76" "ypos" "228" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Smoke_Grenade" "command" "sgren" }
+    "nvgs" { "ControlName" "Button" "fieldName" "nvgs" "xpos" "76" "ypos" "256" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_NightVision" "command" "nvgs" }
+    "CancelButton" { "ControlName" "Button" "fieldName" "CancelButton" "xpos" "76" "ypos" "376" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Cancel" "command" "vguicancel" }
+}"##,
+        ),
+        (
+            "resource/UI/BuyPistols_CT.res",
+            r##""Resource/UI/BuyPistols_CT.res"
+{
+    "glock" { "ControlName" "Button" "fieldName" "glock" "xpos" "76" "ypos" "116" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&1 9x19mm Sidearm ($400)" "command" "glock" }
+    "usp" { "ControlName" "Button" "fieldName" "usp" "xpos" "76" "ypos" "144" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&2 KM .45 Tactical ($500)" "command" "usp" }
+    "p228" { "ControlName" "Button" "fieldName" "p228" "xpos" "76" "ypos" "172" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&3 228 Compact ($600)" "command" "p228" }
+    "deagle" { "ControlName" "Button" "fieldName" "deagle" "xpos" "76" "ypos" "200" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&4 Night Hawk .50C ($650)" "command" "deagle" }
+    "fiveseven" { "ControlName" "Button" "fieldName" "fiveseven" "xpos" "76" "ypos" "228" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&5 ES Five-Seven ($750)" "command" "fn57" }
+    "CancelButton" { "ControlName" "Button" "fieldName" "CancelButton" "xpos" "76" "ypos" "376" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Cancel" "command" "vguicancel" }
+}"##,
+        ),
+        (
+            "resource/UI/BuyPistols_TER.res",
+            r##""Resource/UI/BuyPistols_TER.res"
+{
+    "glock" { "ControlName" "Button" "fieldName" "glock" "xpos" "76" "ypos" "116" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&1 9x19mm Sidearm ($400)" "command" "glock" }
+    "usp" { "ControlName" "Button" "fieldName" "usp" "xpos" "76" "ypos" "144" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&2 KM .45 Tactical ($500)" "command" "usp" }
+    "p228" { "ControlName" "Button" "fieldName" "p228" "xpos" "76" "ypos" "172" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&3 228 Compact ($600)" "command" "p228" }
+    "deagle" { "ControlName" "Button" "fieldName" "deagle" "xpos" "76" "ypos" "200" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&4 Night Hawk .50C ($650)" "command" "deagle" }
+    "elites" { "ControlName" "Button" "fieldName" "elites" "xpos" "76" "ypos" "228" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&5 .40 Dual Elites ($800)" "command" "elites" }
+    "CancelButton" { "ControlName" "Button" "fieldName" "CancelButton" "xpos" "76" "ypos" "376" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Cancel" "command" "vguicancel" }
+}"##,
+        ),
+        (
+            "resource/UI/BuyShotguns_CT.res",
+            r##""Resource/UI/BuyShotguns_CT.res"
+{
+    "m3" { "ControlName" "Button" "fieldName" "m3" "xpos" "76" "ypos" "116" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&1 Leone 12 Gauge Super ($1700)" "command" "m3" }
+    "xm1014" { "ControlName" "Button" "fieldName" "xm1014" "xpos" "76" "ypos" "144" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&2 Leone YG1265 Auto ($3000)" "command" "xm1014" }
+    "CancelButton" { "ControlName" "Button" "fieldName" "CancelButton" "xpos" "76" "ypos" "376" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Cancel" "command" "vguicancel" }
+}"##,
+        ),
+        (
+            "resource/UI/BuyShotguns_TER.res",
+            r##""Resource/UI/BuyShotguns_TER.res"
+{
+    "m3" { "ControlName" "Button" "fieldName" "m3" "xpos" "76" "ypos" "116" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&1 Leone 12 Gauge Super ($1700)" "command" "m3" }
+    "xm1014" { "ControlName" "Button" "fieldName" "xm1014" "xpos" "76" "ypos" "144" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&2 Leone YG1265 Auto ($3000)" "command" "xm1014" }
+    "CancelButton" { "ControlName" "Button" "fieldName" "CancelButton" "xpos" "76" "ypos" "376" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Cancel" "command" "vguicancel" }
+}"##,
+        ),
+        (
+            "resource/UI/BuySubMachineGuns_CT.res",
+            r##""Resource/UI/BuySubMachineGuns_CT.res"
+{
+    "tmp" { "ControlName" "Button" "fieldName" "tmp" "xpos" "76" "ypos" "116" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&1 Schmidt Machine Pistol ($1250)" "command" "tmp" }
+    "mp5" { "ControlName" "Button" "fieldName" "mp5" "xpos" "76" "ypos" "144" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&2 K&M Sub-Machine Gun ($1500)" "command" "mp5" }
+    "ump45" { "ControlName" "Button" "fieldName" "ump45" "xpos" "76" "ypos" "172" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&3 K&M UMP45 ($1700)" "command" "ump45" }
+    "p90" { "ControlName" "Button" "fieldName" "p90" "xpos" "76" "ypos" "200" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&4 ES C90 ($2350)" "command" "p90" }
+    "CancelButton" { "ControlName" "Button" "fieldName" "CancelButton" "xpos" "76" "ypos" "376" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Cancel" "command" "vguicancel" }
+}"##,
+        ),
+        (
+            "resource/UI/BuySubMachineGuns_TER.res",
+            r##""Resource/UI/BuySubMachineGuns_TER.res"
+{
+    "mac10" { "ControlName" "Button" "fieldName" "mac10" "xpos" "76" "ypos" "116" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&1 Ingram MAC-10 ($1400)" "command" "mac10" }
+    "mp5" { "ControlName" "Button" "fieldName" "mp5" "xpos" "76" "ypos" "144" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&2 K&M Sub-Machine Gun ($1500)" "command" "mp5" }
+    "ump45" { "ControlName" "Button" "fieldName" "ump45" "xpos" "76" "ypos" "172" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&3 K&M UMP45 ($1700)" "command" "ump45" }
+    "p90" { "ControlName" "Button" "fieldName" "p90" "xpos" "76" "ypos" "200" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&4 ES C90 ($2350)" "command" "p90" }
+    "CancelButton" { "ControlName" "Button" "fieldName" "CancelButton" "xpos" "76" "ypos" "376" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Cancel" "command" "vguicancel" }
+}"##,
+        ),
+        (
+            "resource/UI/BuyRifles_CT.res",
+            r##""Resource/UI/BuyRifles_CT.res"
+{
+    "famas" { "ControlName" "Button" "fieldName" "famas" "xpos" "76" "ypos" "116" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&1 Clarion 5.56 ($2250)" "command" "famas" }
+    "scout" { "ControlName" "Button" "fieldName" "scout" "xpos" "76" "ypos" "144" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&2 Schmidt Scout ($2750)" "command" "scout" }
+    "m4a1" { "ControlName" "Button" "fieldName" "m4a1" "xpos" "76" "ypos" "172" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&3 Maverick M4A1 ($3100)" "command" "m4a1" }
+    "aug" { "ControlName" "Button" "fieldName" "aug" "xpos" "76" "ypos" "200" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&4 Bullpup ($3500)" "command" "aug" }
+    "sg550" { "ControlName" "Button" "fieldName" "sg550" "xpos" "76" "ypos" "228" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&5 Krieg 550 ($4200)" "command" "sg550" }
+    "awp" { "ControlName" "Button" "fieldName" "awp" "xpos" "76" "ypos" "256" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&6 Magnum Sniper ($4750)" "command" "awp" }
+    "CancelButton" { "ControlName" "Button" "fieldName" "CancelButton" "xpos" "76" "ypos" "376" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Cancel" "command" "vguicancel" }
+}"##,
+        ),
+        (
+            "resource/UI/BuyRifles_TER.res",
+            r##""Resource/UI/BuyRifles_TER.res"
+{
+    "galil" { "ControlName" "Button" "fieldName" "galil" "xpos" "76" "ypos" "116" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&1 IDF Defender ($2000)" "command" "galil" }
+    "ak47" { "ControlName" "Button" "fieldName" "ak47" "xpos" "76" "ypos" "144" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&2 CV-47 ($2500)" "command" "ak47" }
+    "scout" { "ControlName" "Button" "fieldName" "scout" "xpos" "76" "ypos" "172" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&3 Schmidt Scout ($2750)" "command" "scout" }
+    "sg552" { "ControlName" "Button" "fieldName" "sg552" "xpos" "76" "ypos" "200" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&4 Krieg 552 ($3500)" "command" "sg552" }
+    "awp" { "ControlName" "Button" "fieldName" "awp" "xpos" "76" "ypos" "228" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&5 Magnum Sniper ($4750)" "command" "awp" }
+    "g3sg1" { "ControlName" "Button" "fieldName" "g3sg1" "xpos" "76" "ypos" "256" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&6 D3/AU-1 ($5000)" "command" "g3sg1" }
+    "CancelButton" { "ControlName" "Button" "fieldName" "CancelButton" "xpos" "76" "ypos" "376" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Cancel" "command" "vguicancel" }
+}"##,
+        ),
+        (
+            "resource/UI/BuyMachineguns_CT.res",
+            r##""Resource/UI/BuyMachineguns_CT.res"
+{
+    "m249" { "ControlName" "Button" "fieldName" "m249" "xpos" "76" "ypos" "116" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&1 M249 ($5750)" "command" "m249" }
+    "CancelButton" { "ControlName" "Button" "fieldName" "CancelButton" "xpos" "76" "ypos" "376" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Cancel" "command" "vguicancel" }
+}"##,
+        ),
+        (
+            "resource/UI/BuyMachineguns_TER.res",
+            r##""Resource/UI/BuyMachineguns_TER.res"
+{
+    "m249" { "ControlName" "Button" "fieldName" "m249" "xpos" "76" "ypos" "116" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&1 M249 ($5750)" "command" "m249" }
+    "CancelButton" { "ControlName" "Button" "fieldName" "CancelButton" "xpos" "76" "ypos" "376" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Cancel" "command" "vguicancel" }
+}"##,
+        ),
+        (
+            "resource/UI/TeamMenu.res",
+            r##""Resource/UI/TeamMenu.res"
+{
+    "ter" { "ControlName" "Button" "fieldName" "ter" "xpos" "76" "ypos" "116" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&1 TERRORIST FORCES" "command" "jointeam 1" }
+    "ct" { "ControlName" "Button" "fieldName" "ct" "xpos" "76" "ypos" "144" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&2 COUNTER-TERRORIST FORCES" "command" "jointeam 2" }
+    "auto" { "ControlName" "Button" "fieldName" "auto" "xpos" "76" "ypos" "180" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&5 AUTO-ASSIGN" "command" "jointeam 5" }
+    "spec" { "ControlName" "Button" "fieldName" "spec" "xpos" "76" "ypos" "208" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&6 SPECTATE" "command" "jointeam 6" }
+    "CancelButton" { "ControlName" "Button" "fieldName" "CancelButton" "xpos" "76" "ypos" "376" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "#Cstrike_Cancel" "command" "vguicancel" }
+}"##,
+        ),
+        (
+            "resource/UI/ClassMenu_CT.res",
+            r##""Resource/UI/ClassMenu_CT.res"
+{
+    "urban" { "ControlName" "Button" "fieldName" "urban" "xpos" "76" "ypos" "116" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&1 SEAL TEAM 6" "command" "joinclass 1" }
+    "gsg9" { "ControlName" "Button" "fieldName" "gsg9" "xpos" "76" "ypos" "144" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&2 GSG-9" "command" "joinclass 2" }
+    "sas" { "ControlName" "Button" "fieldName" "sas" "xpos" "76" "ypos" "172" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&3 SAS" "command" "joinclass 3" }
+    "gign" { "ControlName" "Button" "fieldName" "gign" "xpos" "76" "ypos" "200" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&4 GIGN" "command" "joinclass 4" }
+    "random" { "ControlName" "Button" "fieldName" "random" "xpos" "76" "ypos" "228" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&5 AUTO-SELECT" "command" "joinclass 5" }
+}"##,
+        ),
+        (
+            "resource/UI/ClassMenu_TER.res",
+            r##""Resource/UI/ClassMenu_TER.res"
+{
+    "terror" { "ControlName" "Button" "fieldName" "terror" "xpos" "76" "ypos" "116" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&1 PHOENIX CONNEXION" "command" "joinclass 1" }
+    "leet" { "ControlName" "Button" "fieldName" "leet" "xpos" "76" "ypos" "144" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&2 ELITE CREW" "command" "joinclass 2" }
+    "arctic" { "ControlName" "Button" "fieldName" "arctic" "xpos" "76" "ypos" "172" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&3 ARCTIC AVENGERS" "command" "joinclass 3" }
+    "guerilla" { "ControlName" "Button" "fieldName" "guerilla" "xpos" "76" "ypos" "200" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&4 GUERILLA WARFARE" "command" "joinclass 4" }
+    "random" { "ControlName" "Button" "fieldName" "random" "xpos" "76" "ypos" "228" "wide" "220" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&5 AUTO-SELECT" "command" "joinclass 5" }
+}"##,
+        ),
+    ]
 }
 
 #[cfg(test)]
@@ -483,9 +720,63 @@ mod tests {
             "sprites/muzzleflash1.spr",
             "sprites/gas_puff_01.spr",
             "sprites/640_pain.spr",
+            "sprites/fexplo.spr",
+            "sprites/eexplo.spr",
+            "sprites/zerogxplode.spr",
+            "sprites/steam1.spr",
+            "sprites/bubble.spr",
+            "sprites/black_smoke1.spr",
+            "sprites/black_smoke4.spr",
+            "sprites/fast_wallpuff1.spr",
         ] {
             let spr = GoldSrcSprite::load(&vfs, sp).unwrap_or_else(|e| panic!("{sp}: {e}"));
             assert!(!spr.frames.is_empty());
+        }
+
+        // 5b. Wave 1 grenade assets: VGUI2 buy menus, audio, and exact grenade MDL sequences.
+        for res in [
+            "resource/UI/BackgroundPanel.res",
+            "resource/UI/MainBuyMenu.res",
+            "resource/UI/BuyEquipment_CT.res",
+            "resource/UI/BuyEquipment_TER.res",
+        ] {
+            assert!(vfs.exists(res), "demo_pack must provide `{res}`");
+        }
+        for wav in [
+            "sound/weapons/explode3.wav",
+            "sound/weapons/explode4.wav",
+            "sound/weapons/explode5.wav",
+            "sound/weapons/grenade_hit1.wav",
+            "sound/weapons/grenade_hit2.wav",
+            "sound/weapons/grenade_hit3.wav",
+            "sound/common/wpn_hudon.wav",
+            "sound/common/wpn_moveselect.wav",
+            "sound/common/wpn_hudoff.wav",
+            "sound/items/gunpickup2.wav",
+        ] {
+            assert!(vfs.exists(wav), "demo_pack must provide `{wav}`");
+        }
+        for v_gren in [
+            "models/v_hegrenade.mdl",
+            "models/v_flashbang.mdl",
+            "models/v_smokegrenade.mdl",
+        ] {
+            let mdl = StudioModel::parse(&vfs.read_bytes(v_gren).unwrap()).unwrap();
+            assert_eq!(mdl.sequences.len(), 7, "{v_gren} needs 7 grenade sequences");
+            assert_eq!(mdl.sequences[1].label, "pullpin");
+            assert_eq!(mdl.sequences[2].label, "throw");
+            assert_eq!(mdl.sequences[3].label, "deploy");
+        }
+        for w_gren in [
+            "models/w_hegrenade.mdl",
+            "models/w_flashbang.mdl",
+            "models/w_smokegrenade.mdl",
+        ] {
+            let mdl = StudioModel::parse(&vfs.read_bytes(w_gren).unwrap()).unwrap();
+            assert!(
+                mdl.sequences.len() >= 7,
+                "{w_gren} needs tumble sequences 3..=6"
+            );
         }
 
         // 6. Demo layer MUST NEVER shadow real Steam `cstrike`/`valve` files!

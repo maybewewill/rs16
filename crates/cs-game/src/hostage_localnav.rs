@@ -758,7 +758,7 @@ impl LocalNav {
     #[allow(dead_code)]
     fn ladder_hit(&self, eng: &EngineApi<'_>, end_pos: Vec3, plane_normal: Vec3) -> bool {
         let angles = vec_to_angles(-plane_normal);
-        let (fwd, right, up) = cs_sim::pm::math::angle_vectors(angles);
+        let (fwd, right, up) = cs_pm::pm::math::angle_vectors(angles);
         for probe in [
             end_pos + fwd * 15.0 + up * 36.0,
             end_pos + fwd * 15.0 - up * 36.0,

@@ -11,9 +11,9 @@ use cs_engine::collision::Hull;
 use cs_engine::consts::{EF_NODRAW, FL_ONGROUND, MOVETYPE_TOSS, SOLID_NOT, SOLID_SLIDEBOX};
 use cs_game::bullets;
 use cs_game::player::{DEAD_DEAD, DEAD_NO, DEAD_RESPAWNABLE};
+use cs_pm::pm::consts::IN_USE;
 use cs_proto48::delta::GoldSrcUserCmd;
 use cs_proto48::usermsg::CsUserMsg;
-use cs_sim::pm::consts::IN_USE;
 use glam::Vec3;
 
 const HITGROUP_CHEST: i32 = 2;

@@ -30,11 +30,11 @@ use cs_game::rules::WinStatus;
 use cs_game::weapons::{
     WPNSTATE_M4A1_SILENCED, WPNSTATE_USP_SILENCED, WeaponId, is_primary_weapon, weapon_info,
 };
+use cs_pm::pm::consts::{IN_ATTACK, IN_ATTACK2, IN_FORWARD, IN_JUMP, IN_RELOAD};
 use cs_proto48::delta::{GoldSrcUserCmd, GoldSrcWeaponData};
 use cs_proto48::messages::SvcMessage;
 use cs_proto48::tempent::{TempEffect, te};
 use cs_proto48::usermsg::CsUserMsg;
-use cs_sim::pm::consts::{IN_ATTACK, IN_ATTACK2, IN_FORWARD, IN_JUMP, IN_RELOAD};
 use cs_vfs::Vfs;
 use glam::Vec3;
 

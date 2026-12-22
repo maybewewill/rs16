@@ -55,13 +55,19 @@ jobs:
       - name: Clippy (cs-game test-hooks)
         run: cargo clippy -p cs-game --all-targets --features test-hooks -- -D warnings
 
+      - name: Clippy (opt-in Tier 2 features: rtx/fsr, mod-py, xtask/gpu)
+        run: |
+          cargo clippy -p cs-client --all-targets --features "rtx,fsr" -- -D warnings
+          cargo clippy -p cs-server --all-targets --features "mod-py" -- -D warnings
+          cargo clippy -p xtask --all-targets --features "gpu" -- -D warnings
+
       - name: Test (workspace)
         run: cargo test --workspace --no-fail-fast
 
       - name: wasm32 check (shared library crates)
         run: >-
           cargo check --target wasm32-unknown-unknown
-          -p cs-proto48 -p cs-cvar -p cs-assets -p cs-vfs -p cs-pm -p cs-sim
+          -p cs-proto48 -p cs-cvar -p cs-assets -p cs-vfs -p cs-pm
           -p cs-platform -p cs-transport -p cs-engine -p cs-bot -p cs-probe
           -p cs-clientcore -p cs-game -p cs-local
           -p cs-mod-api -p cs-mod-host -p cs-mod-py -p cs-mod-sdk -p cs-amxx
@@ -77,8 +83,8 @@ jobs:
       - name: Build polyglot reference mods
         run: cargo xtask mod build
 
-      - name: Parity ledger report
-        run: cargo xtask parity
+      - name: Parity ledger gate (enforced minimum verified %)
+        run: cargo xtask parity --min 6.0
 
       - name: Verify web JS syntax
         shell: bash

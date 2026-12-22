@@ -13,8 +13,8 @@
 //! (`UTIL_PlayerDecalTrace`) is not ported.
 
 use cs_engine::{EdictId, EngineApi, MoveFilter, MsgDest};
+use cs_pm::pm::math::angle_vectors;
 use cs_proto48::tempent;
-use cs_sim::pm::math::angle_vectors;
 use glam::Vec3;
 
 use crate::GameState;

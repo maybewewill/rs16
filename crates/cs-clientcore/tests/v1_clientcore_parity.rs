@@ -229,6 +229,8 @@ fn all_28_weapons_emit_predicted_view_anims_only_on_first_prediction() {
 
     for wid in all_weapons {
         let mut state = LocalState::default();
+        // `CHEGrenade::WeaponIdle` and its siblings idle only while the player carries ammo.
+        state.vuser[3].y = 1.0;
         state.iuser[2] = PLAYER_CAN_SHOOT;
         let mut extras = BTreeMap::new();
         let mut events = Vec::new();
@@ -519,6 +521,7 @@ fn grenade_c4_sg552_and_knife_prediction_parity() {
     // Grenade: pullpin (1) -> release -> throw (2) -> draw (3).
     let mut state = LocalState::default();
     state.iuser[2] = PLAYER_CAN_SHOOT;
+    state.vuser[3].y = 1.0; // Carrying 1 HE grenade in reserve (`clientdata.vuser4.y`).
     let mut extras = BTreeMap::new();
     let mut anims = Vec::new();
     let mut events = Vec::new();

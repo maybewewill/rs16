@@ -23,8 +23,9 @@ use cs_proto48::bitbuf::MsgWriter;
 use cs_proto48::crypto::{com_munge2, md5_digest, md5_digest_hex};
 use cs_proto48::delta::{GoldSrcClientData, GoldSrcEntityState, GoldSrcUserCmd, GoldSrcWeaponData};
 use cs_proto48::handshake::{
-    OobPacket, default_cs16_protinfo, default_cs16_userinfo, encode_connect_48,
-    encode_getchallenge, lan_steam_auth_ticket, parse_oob_packet,
+    OobPacket, USERINFO_SIZE, default_cs16_protinfo, default_cs16_userinfo, encode_connect_48,
+    encode_getchallenge, lan_steam_auth_ticket, parse_oob_packet, set_info_value,
+    set_star_info_value,
 };
 use cs_proto48::info::InfoString;
 use cs_proto48::messages::{
@@ -96,6 +97,13 @@ pub const CONSOLE_LOG_CAPACITY: usize = 256;
 const PENDING_CONSOLE_CAPACITY: usize = 1024;
 /// Reason given when `svc_resourcelist` arrives before `svc_serverinfo`.
 pub const NO_SERVERINFO_REASON: &str = "resourcelist before serverinfo";
+
+/// The userinfo key a client with the mod extensions sets (`cs_mod_api::MOD_CAPABILITY_KEY`).
+/// The original client has no such key, so it is not in the `connect` packet and does not take
+/// up room there: a server that registers [`MOD_MANIFEST_USERMSG`] gets it with `setinfo`.
+pub const MOD_CAPABILITY_KEY: &str = "_cs16rs_mods";
+/// The user message only a server with mods registers (`cs_mod_api::USERMSG_MOD_MANIFEST`).
+pub const MOD_MANIFEST_USERMSG: &str = "CsModManifest";
 
 /// A view-angle change forced by the server (`svc_setangle` / `svc_addangle`) for the shell camera.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -219,6 +227,8 @@ pub struct Connection<T: PacketTransport> {
     /// The last [`MESSAGE_LOG_CAPACITY`] messages received, without the per-update ones.
     messages: VecDeque<SvcMessage>,
     stats: ConnStats,
+    /// The time of the last [`pump`](Self::pump), for what is sent between two of them.
+    now: f64,
     /// Arrival times of entity updates within the last second.
     frame_times: VecDeque<f64>,
     cmd_queue: VecDeque<GoldSrcUserCmd>,
@@ -339,6 +349,7 @@ impl<T: PacketTransport> Connection<T> {
             awaiting_resources: false,
             console: VecDeque::new(),
             pending_console: VecDeque::new(),
+            now: 0.0,
             shell_commands: VecDeque::new(),
             stuffed_cvars: Vec::new(),
             view_angle_updates: Vec::new(),
@@ -371,15 +382,44 @@ impl<T: PacketTransport> Connection<T> {
     fn base_userinfo(&self) -> InfoString {
         let mut userinfo = default_cs16_userinfo(&self.cfg.name);
         for (key, value) in self.cvars.userinfo_pairs() {
-            userinfo.set(key, value);
+            let _ = set_info_value(&mut userinfo, key, value, USERINFO_SIZE);
         }
         userinfo
+    }
+
+    /// The userinfo as the `connect` packet carries it: without [`MOD_CAPABILITY_KEY`].
+    fn connect_userinfo(&self) -> InfoString {
+        let mut userinfo = self.userinfo.clone();
+        userinfo.remove(MOD_CAPABILITY_KEY);
+        userinfo
+    }
+
+    /// `Info_SetValueForStarKey( cls.userinfo, .. )`, with the engine's limits and its
+    /// complaints on the console: a proxy sets `*hltv` ([`set_userinfo_live`] refuses `*` keys
+    /// from the user). [`MOD_CAPABILITY_KEY`] does not count towards the length.
+    ///
+    /// [`set_userinfo_live`]: Self::set_userinfo_live
+    fn set_info(&mut self, key: &str, value: &str) {
+        if key == MOD_CAPABILITY_KEY {
+            self.userinfo.set(key, value);
+            return;
+        }
+        let capability = self.userinfo.get(MOD_CAPABILITY_KEY).map(str::to_string);
+        self.userinfo.remove(MOD_CAPABILITY_KEY);
+        let result = set_star_info_value(&mut self.userinfo, key, value, USERINFO_SIZE);
+        if let Some(v) = capability {
+            self.userinfo.set(MOD_CAPABILITY_KEY, v);
+        }
+        if let Err(line) = result {
+            self.print(line);
+        }
     }
 
     /// Sets up a connectionless `getchallenge` on the next [`pump`](Self::pump). Like the
     /// engine's `connect` (`CL_Disconnect` first) it drops whatever an earlier session left
     /// behind: the netchannel, the other players' userinfos and the map state.
     pub fn connect(&mut self) {
+        self.send_dropclient();
         self.has_connected = true;
         self.chan = None;
         self.splits = SplitPacketAssembler::default();
@@ -406,6 +446,7 @@ impl<T: PacketTransport> Connection<T> {
     /// packet when one is due, or one netchan packet when `now` is past the `cl_cmdrate`
     /// interval since the previous one.
     pub fn pump(&mut self, now: f64) {
+        self.now = now;
         // `Cbuf_Execute` of the new frame: a `wait` of the last one ends here.
         self.cbuf_wait = false;
         self.run_cbuf();
@@ -442,7 +483,7 @@ impl<T: PacketTransport> Connection<T> {
                         encode_connect_48(
                             self.challenge,
                             &default_cs16_protinfo(&self.cfg.cdkey_md5_hex),
-                            &self.userinfo,
+                            &self.connect_userinfo(),
                             &lan_steam_auth_ticket(self.cfg.steam_id),
                         )
                     };
@@ -559,7 +600,7 @@ impl<T: PacketTransport> Connection<T> {
     /// Sets a userinfo key sent in the `connect` packet in place of the default (call before
     /// [`connect`](Self::connect)), e.g. `_vgui_menus` `0` for a client that wants text menus.
     pub fn set_userinfo(&mut self, key: &str, value: &str) {
-        self.userinfo.set(key, value);
+        self.set_info(key, value);
     }
 
     /// Updates a userinfo key (`_ah`, `_pw`, `_vgui_menus`, `name`, ...) locally and, if already
@@ -581,16 +622,9 @@ impl<T: PacketTransport> Connection<T> {
             self.set_cvar(&name, value);
             return;
         }
-        let current = self.userinfo.get(key).unwrap_or("");
-        if current == value {
-            return;
-        }
-        if value.is_empty() {
-            self.userinfo.remove(key);
-        } else {
-            self.userinfo.set(key, value);
-        }
-        if self.chan.is_some() {
+        let changed = self.userinfo.get(key).unwrap_or("") != value;
+        self.set_info(key, value);
+        if changed && self.chan.is_some() {
             self.send_stringcmd(&format!("setinfo \"{key}\" \"{value}\"\n"));
         }
     }
@@ -634,11 +668,34 @@ impl<T: PacketTransport> Connection<T> {
         chan.write_reliable(bytes);
     }
 
-    /// Ends the connection with `reason` unless it already ended.
+    /// Ends the connection with `reason` unless it already ended. Every way out of the engine
+    /// (`disconnect`, `Host_Error`, `Host_EndGame`) goes through `CL_Disconnect`, so the server
+    /// is told in all of them.
     fn disconnect_with(&mut self, reason: String) {
         if !self.state.is_terminal() {
+            self.send_dropclient();
             self.state = ConnState::Disconnected(reason);
         }
+    }
+
+    /// The goodbye of `CL_Disconnect` (hw.dll `0x101a2a50`): `dropclient` as the unreliable
+    /// part of three packets, sent at once because no later pump may come. Without it the
+    /// server keeps the player until it times out.
+    fn send_dropclient(&mut self) {
+        if !matches!(self.state, ConnState::Signon | ConnState::InGame) {
+            return;
+        }
+        let mut w = MsgWriter::new();
+        write_clc_stringcmd(&mut w, "dropclient\n");
+        let message = w.into_bytes();
+        for _ in 0..3 {
+            let Some(chan) = self.chan.as_mut() else {
+                return;
+            };
+            let packet = chan.build_packet(&message);
+            self.send(&packet, self.now);
+        }
+        self.chan = None;
     }
 
     // ---- cvars and console -------------------------------------------------------------
@@ -647,13 +704,18 @@ impl<T: PacketTransport> Connection<T> {
         &self.cvars
     }
 
-    /// Sets a cvar as the local user (`Cvar_DirectSet`). A change to a userinfo cvar updates the
-    /// userinfo and, once connected, tells the server with `setinfo "<key>" "<value>"`
-    /// (`CL_UpdateInfo`).
+    /// Sets a cvar as the local user (`Cvar_DirectSet`, hw.dll `0x101bdb80`). A userinfo cvar
+    /// is set in the userinfo, which moves it to the end even when its value is the same; once
+    /// connected, the server is told of a changed value with `setinfo "<key>" "<value>"`.
     pub fn set_cvar(&mut self, name: &str, value: &str) {
-        if self.cvars.set(name, value).is_none() {
+        let Some(var) = self.cvars.find(name) else {
+            return;
+        };
+        let changed = var.value != value;
+        if !changed && var.flags & CVAR_USERINFO == 0 {
             return;
         }
+        let _ = self.cvars.set(name, value);
         // Keep `cl_allow_download`/`cl_allowdownload` and `cl_allow_upload`/`cl_allowupload` mirrored.
         if name.eq_ignore_ascii_case("cl_allow_download") {
             let _ = self.cvars.set("cl_allowdownload", value);
@@ -671,8 +733,8 @@ impl<T: PacketTransport> Connection<T> {
         };
         if var.flags & CVAR_USERINFO != 0 {
             let key = var.name.clone();
-            self.userinfo.set(key.as_str(), value);
-            if self.chan.is_some() {
+            self.set_info(&key, value);
+            if changed && self.chan.is_some() {
                 self.send_stringcmd(&format!("setinfo \"{key}\" \"{value}\"\n"));
             }
         }
@@ -895,9 +957,7 @@ impl<T: PacketTransport> Connection<T> {
             }
             "retry" => self.retry(),
             "disconnect" => {
-                if !self.state.is_terminal() {
-                    self.state = ConnState::Disconnected("disconnected".to_string());
-                }
+                self.disconnect_with("disconnected".to_string());
             }
             "echo" => self.print(cmd.args.join(" ")),
             "cmd" => {
@@ -1620,7 +1680,7 @@ impl<T: PacketTransport> Connection<T> {
             .handle(&message, &self.ctx, &self.precache, sequence, now);
         match message {
             SvcMessage::Disconnect(reason) if !self.state.is_terminal() => {
-                self.state = ConnState::Disconnected(reason.trim_end_matches('\n').to_string());
+                self.disconnect_with(reason.trim_end_matches('\n').to_string());
             }
             SvcMessage::ServerInfo(info) => {
                 // A server that changes level without the `reconnect` stufftext sends a fresh
@@ -1641,6 +1701,14 @@ impl<T: PacketTransport> Connection<T> {
                 self.server_info = Some(*info);
                 if signon || restart {
                     self.send_stringcmd("sendres");
+                }
+            }
+            // The server has mods: tell it that this client takes them. The sign-on goes on to
+            // `spawn` after this, so the server knows before it puts the player in the game.
+            SvcMessage::NewUserMsg(desc) if desc.name == MOD_MANIFEST_USERMSG => {
+                if let Some(value) = self.userinfo.get(MOD_CAPABILITY_KEY) {
+                    let line = format!("setinfo \"{MOD_CAPABILITY_KEY}\" \"{value}\"\n");
+                    self.send_stringcmd(&line);
                 }
             }
             // `CL_ParseResourceRequest`: announce client custom decal spray if `cl_allowupload` is on.
@@ -1832,11 +1900,11 @@ impl<T: PacketTransport> Connection<T> {
     ) {
         self.download_started = Some(now);
         if self.cfg.consistency == ConsistencyPolicy::Refuse && !consistency_indices.is_empty() {
-            self.state = ConnState::Disconnected(CONSISTENCY_REASON.to_string());
+            self.disconnect_with(CONSISTENCY_REASON.to_string());
             return;
         }
         if self.server_info.is_none() {
-            self.state = ConnState::Disconnected(NO_SERVERINFO_REASON.to_string());
+            self.disconnect_with(NO_SERVERINFO_REASON.to_string());
             return;
         }
         self.precache.add(resources);
@@ -1845,7 +1913,7 @@ impl<T: PacketTransport> Connection<T> {
             .resources
             .begin(resources, consistency_indices, spawn_count)
         {
-            self.state = ConnState::Disconnected(reason);
+            self.disconnect_with(reason);
             return;
         }
         self.resources.estimate_missing(self.files.as_ref());
@@ -1890,7 +1958,7 @@ impl<T: PacketTransport> Connection<T> {
             self.print(line);
         }
         if let Some(path) = outcome.fatal {
-            self.state = ConnState::Disconnected(format!(
+            self.disconnect_with(format!(
                 "missing required file {path} (the server does not allow it to be fetched, or downloads are off)"
             ));
             self.awaiting_resources = false;
@@ -1908,7 +1976,7 @@ impl<T: PacketTransport> Connection<T> {
     fn finish_resources(&mut self) {
         self.awaiting_resources = false;
         let Some(spawn_count) = self.server_info.as_ref().map(|i| i.spawn_count) else {
-            self.state = ConnState::Disconnected(NO_SERVERINFO_REASON.to_string());
+            self.disconnect_with(NO_SERVERINFO_REASON.to_string());
             return;
         };
         if let Some(payload) = self
@@ -1959,7 +2027,7 @@ impl<T: PacketTransport> Connection<T> {
     /// (the shell loads the map; the check belongs with it).
     fn send_spawn(&mut self) {
         let Some(info) = self.server_info.as_ref() else {
-            self.state = ConnState::Disconnected(NO_SERVERINFO_REASON.to_string());
+            self.disconnect_with(NO_SERVERINFO_REASON.to_string());
             return;
         };
         let spawn_count = info.spawn_count;
@@ -2234,6 +2302,13 @@ fn sanitize_movevars(mut mv: MoveVarsMsg) -> MoveVarsMsg {
         }
     }
     mv
+}
+
+/// A session thrown away or a closed window: the server is told as by `disconnect`.
+impl<T: PacketTransport> Drop for Connection<T> {
+    fn drop(&mut self) {
+        self.send_dropclient();
+    }
 }
 
 #[cfg(test)]

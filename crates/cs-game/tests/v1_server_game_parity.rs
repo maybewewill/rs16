@@ -13,10 +13,10 @@ use cs_game::entity::{FCAP_IMPULSE_USE, GameEntity};
 use cs_game::player::{HITGROUP_SHIELD_DISABLED, HITGROUP_SHIELD_ENABLED, Team, dmg};
 use cs_game::weapons::WeaponId;
 use cs_game::weapons::core::PlayerAnim;
+use cs_pm::pm::consts::{IN_FORWARD, IN_USE};
 use cs_proto48::delta::GoldSrcUserCmd;
 use cs_proto48::messages::{SND_FL_STOP, SvcMessage};
 use cs_proto48::tempent::te;
-use cs_sim::pm::consts::{IN_FORWARD, IN_USE};
 use glam::Vec3;
 
 fn stock_bench(map: cs_engine::ServerMap, max_clients: u8) -> Bench {

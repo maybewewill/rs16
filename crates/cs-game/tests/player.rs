@@ -12,9 +12,9 @@ use cs_engine::consts::{
 use cs_engine::{EngineApi, GameDll};
 use cs_game::CsGame;
 use cs_game::player::{ArmorType, DEAD_DEAD, DEAD_DYING, DEAD_NO, Team, dmg, fall_damage};
+use cs_pm::collision::Hull;
 use cs_proto48::delta::GoldSrcUserCmd;
 use cs_proto48::usermsg::CsUserMsg;
-use cs_sim::trace::Hull;
 use glam::Vec3;
 
 fn cmd(msec: u8) -> GoldSrcUserCmd {

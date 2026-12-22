@@ -23,8 +23,8 @@
 use cs_assets::mdl::StudioPoseData;
 use cs_engine::EngineApi;
 use cs_engine::consts::{FL_CONVEYOR, FL_DUCKING, FL_FROZEN, FL_ONGROUND, FL_WATERJUMP};
-use cs_sim::pm::consts::{IN_DUCK, IN_JUMP};
-use cs_sim::pm::math::angle_vectors;
+use cs_pm::pm::consts::{IN_DUCK, IN_JUMP};
+use cs_pm::pm::math::angle_vectors;
 use glam::Vec3;
 
 use crate::GameState;

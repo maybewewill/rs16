@@ -14,10 +14,10 @@ use cs_engine::consts::{EF_NOINTERP, FL_ONGROUND};
 use cs_engine::{EdictId, EngineApi, GameDll, ServerMap};
 use cs_game::kz::MAX_KZ_CHECKPOINTS;
 use cs_game::player::Team;
+use cs_pm::pm::consts::IN_JUMP;
 use cs_proto48::delta::GoldSrcUserCmd;
 use cs_proto48::messages::SvcMessage;
 use cs_proto48::usermsg::CsUserMsg;
-use cs_sim::pm::consts::IN_JUMP;
 use glam::Vec3;
 
 fn ent(pairs: &[(&str, &str)]) -> Entity {
