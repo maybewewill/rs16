@@ -36,7 +36,7 @@ use cs_client::ui::hud::{
     draw_cs16_hud_with_runtime, draw_notify_lines, draw_voice_speakers_retail,
 };
 use cs_client::ui::hud_extras::{OverviewMapTex, PausedPlaque, draw_overview_map};
-use cs_client::ui::main_menu::{MainMenuRenderCtx, MainMenuUi};
+use cs_client::ui::main_menu::{MainMenuRenderCtx, MainMenuUi, MenuBackgroundTextures};
 use cs_client::ui::mod_hud::{draw_mod_approval_prompt, draw_mod_hud};
 use cs_client::ui::options::{OptionsRenderCtx, OptionsUi};
 use cs_client::ui::say_text::{ChatLines, HudChatEntry};
@@ -389,7 +389,7 @@ struct TrackedWebChannel {
 /// GPU/UI texture & palette context passed into [`WebClientState::draw_ui`].
 pub struct WebUiRenderCtx<'a> {
     pub hud_sprites: Option<&'a HudSprites>,
-    pub bg_texture: Option<&'a egui::TextureHandle>,
+    pub menu_background: Option<&'a MenuBackgroundTextures>,
     pub steam_icon: Option<&'a egui::TextureHandle>,
     pub client_palette: ClientPalette,
     pub vgui_palette: VguiPalette,
@@ -1287,33 +1287,6 @@ impl WebClientState {
             return;
         }
         // No userinfo cvar: setting one again would move it to the end of the userinfo.
-        const MIRROR_NAMES: [&str; 25] = [
-            "voice_modenable",
-            "voice_loopback",
-            "cl_cmdrate",
-            "cl_cmdbackup",
-            "cl_timeout",
-            "cl_nopred",
-            "cl_nosmooth",
-            "cl_smoothtime",
-            "cl_showerror",
-            "host_limitlocal",
-            "ex_interp",
-            "cl_allowdownload",
-            "cl_allowupload",
-            "cl_shadows",
-            "cl_minmodels",
-            "cl_min_ct",
-            "cl_min_t",
-            "fastsprites",
-            "max_smokepuffs",
-            "mp_decals",
-            "cl_corpsestay",
-            "max_shells",
-            "cl_observercrosshair",
-            "cl_filterstuffcmd",
-            "cl_trace_stufftext",
-        ];
         // What the connection corrected (hw.dll `Cvar_DirectSet`) is the shell's value now.
         let resets = match &mut self.session {
             SessionMode::Idle => Vec::new(),
@@ -1375,7 +1348,7 @@ impl WebClientState {
                 for (k, v) in &userinfo_pairs {
                     conn.set_userinfo_live(k, v);
                 }
-                for name in MIRROR_NAMES {
+                for name in cs_clientcore::MIRRORED_CVARS {
                     let desired = cvars.get_str(name);
                     if full || conn.cvars().find(name).map(|v| v.value.as_str()) != Some(desired) {
                         conn.set_cvar(name, desired);
@@ -1389,7 +1362,7 @@ impl WebClientState {
                 for (k, v) in &userinfo_pairs {
                     conn.set_userinfo_live(k, v);
                 }
-                for name in MIRROR_NAMES {
+                for name in cs_clientcore::MIRRORED_CVARS {
                     let desired = cvars.get_str(name);
                     if full || conn.cvars().find(name).map(|v| v.value.as_str()) != Some(desired) {
                         conn.set_cvar(name, desired);
@@ -5179,7 +5152,7 @@ impl WebClientState {
                 loc: self.loc.as_ref(),
                 available_maps: &self.available_maps,
                 in_game: session_active,
-                bg_texture: r.bg_texture,
+                background: r.menu_background,
                 steam_icon: r.steam_icon,
                 palette: r.vgui_palette,
             },
@@ -5458,7 +5431,7 @@ impl WebClientState {
     ) {
         let render_ctx = WebUiRenderCtx {
             hud_sprites,
-            bg_texture: None,
+            menu_background: None,
             steam_icon: None,
             client_palette,
             vgui_palette,
@@ -7075,7 +7048,7 @@ mod tests {
         let raw = st.egui_bridge.take_raw_input(1280.0, 720.0, 12.0, 0.016);
         let ui_ctx = WebUiRenderCtx {
             hud_sprites: None,
-            bg_texture: None,
+            menu_background: None,
             steam_icon: None,
             client_palette: ClientPalette::from(cs_assets::scheme::ClientVguiColors::default()),
             vgui_palette: VguiPalette::from(cs_assets::scheme::VguiColors::default()),

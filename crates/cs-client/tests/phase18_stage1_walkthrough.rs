@@ -449,7 +449,7 @@ fn step1_options_video_and_new_game_bots_tab() {
                     loc: Some(&loc),
                     available_maps: &maps,
                     in_game: false,
-                    bg_texture: None,
+                    background: None,
                     steam_icon: None,
                     palette: pal,
                 },

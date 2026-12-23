@@ -403,7 +403,8 @@ impl BspPvsData {
                 return 0;
             };
             let d = plane.normal.dot(point) - plane.dist;
-            node_idx = if d >= 0.0 {
+            // On the plane itself is behind it (`hw.dll` `0x10241660`).
+            node_idx = if d > 0.0 {
                 i32::from(node.children[0])
             } else {
                 i32::from(node.children[1])
@@ -498,7 +499,6 @@ struct UploadedMap {
     /// Detail-texture bind group per map texture (`<map>_detail.txt`), `None` = no detail.
     detail_bgs: Vec<Option<wgpu::BindGroup>>,
     model_batches: Vec<Vec<usize>>,
-    submodel_wave_heights: Vec<f32>,
     pvs_data: BspPvsData,
     world_vbuf: wgpu::Buffer,
     world_raw_indices: Vec<u32>,
@@ -506,6 +506,8 @@ struct UploadedMap {
     pvs_ibuf: wgpu::Buffer,
     pvs_ibuf_cap: usize,
     pvs_cached_leaf: usize,
+    /// The leaf of the eye has a visible set: `pvs_batches` counts, even when it is empty.
+    pvs_known: bool,
     pvs_batches: Vec<(RenderMode, usize, u32, u32)>,
     pvs_scratch_pvs: Vec<bool>,
     pvs_scratch_mask: Vec<bool>,
@@ -1095,30 +1097,6 @@ impl BspRenderer {
             mapped_at_creation: false,
         });
 
-        let mut submodel_wave_heights = vec![0.0f32; map.models.len()];
-        for ent in &map.entities {
-            if !ent.classname().eq_ignore_ascii_case("func_water") {
-                continue;
-            }
-            let Some(sub) = ent
-                .get("model")
-                .and_then(|s| s.strip_prefix('*'))
-                .and_then(|s| s.parse::<usize>().ok())
-            else {
-                continue;
-            };
-            let wh = ent
-                .get_f32("WaveHeight")
-                .or_else(|| ent.get_f32("waveheight"))
-                .unwrap_or(0.0);
-            if let Some(slot) = submodel_wave_heights.get_mut(sub)
-                && wh.is_finite()
-                && wh > 0.0
-            {
-                *slot = wh;
-            }
-        }
-
         let dlight_infos = map.build_face_dlight_infos();
         let water_fogs = map
             .batches
@@ -1153,7 +1131,6 @@ impl BspRenderer {
             tex_bgs,
             detail_bgs: Vec::new(),
             model_batches: group_batches_by_model(&map.batches),
-            submodel_wave_heights,
             pvs_data: BspPvsData::from_map(map),
             world_vbuf,
             world_raw_indices,
@@ -1161,6 +1138,7 @@ impl BspRenderer {
             pvs_ibuf,
             pvs_ibuf_cap,
             pvs_cached_leaf: usize::MAX,
+            pvs_known: false,
             pvs_batches: Vec::new(),
             pvs_scratch_pvs: Vec::new(),
             pvs_scratch_mask: Vec::new(),
@@ -1417,11 +1395,6 @@ impl BspRenderer {
             }
             let (color, mode) = entity_shader_params(d.mode, d.blend, d.amt, d.color);
             let scroll = d.scroll_speed * time_sec;
-            let wave_h = map
-                .submodel_wave_heights
-                .get(submodel)
-                .copied()
-                .unwrap_or(0.0);
             let mut flags = entity_render_flags(d.mode);
             if !d.solid {
                 flags += ENT_FLAG_TRANSLUCENT;
@@ -1429,7 +1402,7 @@ impl BspRenderer {
             let u = EntityUniforms {
                 model: d.matrix.to_cols_array_2d(),
                 color,
-                params: [mode, scroll, wave_h, flags],
+                params: [mode, scroll, d.wave, flags],
             };
             let off = i * stride;
             if off + stride > self.ent_scratch_bytes.len() {
@@ -1559,12 +1532,13 @@ impl BspRenderer {
         map.pvs_cached_leaf = leaf;
         map.pvs_batches.clear();
 
-        if !map.pvs_data.visible_faces_into(
+        map.pvs_known = map.pvs_data.visible_faces_into(
             leaf,
             map.world_spans.len(),
             &mut map.pvs_scratch_pvs,
             &mut map.pvs_scratch_mask,
-        ) {
+        );
+        if !map.pvs_known {
             return;
         }
         map.pvs_scratch_grouped.clear();
@@ -1718,7 +1692,7 @@ impl BspRenderer {
         pass.set_bind_group(0, &map.global_bg, &[]);
         pass.set_bind_group(2, &self.ent_bg, &[0]);
 
-        if params.r_vis && !map.pvs_batches.is_empty() && self.skip_submodels {
+        if params.r_vis && map.pvs_known && self.skip_submodels {
             pass.set_vertex_buffer(0, map.world_vbuf.slice(..));
             pass.set_index_buffer(map.pvs_ibuf.slice(..), wgpu::IndexFormat::Uint32);
             let mut last_mode: Option<RenderMode> = None;
@@ -1795,7 +1769,7 @@ impl BspRenderer {
         pass.set_bind_group(0, &map.global_bg, &[]);
         pass.set_bind_group(2, &self.ent_bg, &[0]);
         let mut calls = 0usize;
-        if params.r_vis && !map.pvs_batches.is_empty() && self.skip_submodels {
+        if params.r_vis && map.pvs_known && self.skip_submodels {
             pass.set_vertex_buffer(0, map.world_vbuf.slice(..));
             pass.set_index_buffer(map.pvs_ibuf.slice(..), wgpu::IndexFormat::Uint32);
             for &(mode, tex_idx, first, count) in &map.pvs_batches {

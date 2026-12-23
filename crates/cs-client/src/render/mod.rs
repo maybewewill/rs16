@@ -180,7 +180,8 @@ fn extract_map_wave_height(map: &BspMap) -> f32 {
                 && h.is_finite()
                 && h > 0.0
             {
-                return h;
+                // `CWorld::KeyValue` (`mp.dll` `0x100c2150`).
+                return h * 0.125;
             }
         }
     }

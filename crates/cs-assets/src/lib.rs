@@ -92,10 +92,9 @@ mod tests {
         assert_eq!(colors.window_bg, [62, 70, 55, 255]);
         assert_eq!(colors.bright_control_text, [196, 181, 80, 255]);
 
-        let bg = load_menu_background(&vfs).expect("stitch menu background");
-        assert_eq!(bg.width, 800);
-        assert_eq!(bg.height, 600);
-        assert_eq!(bg.rgba.len(), 800 * 600 * 4);
+        let bg = load_menu_background(&vfs, false).expect("menu background");
+        assert_eq!((bg.layout.width, bg.layout.height), (800, 600));
+        assert_eq!(bg.pictures.len(), 12);
 
         let hud = load_hud_txt(&vfs).expect("parse hud.txt");
         assert!(

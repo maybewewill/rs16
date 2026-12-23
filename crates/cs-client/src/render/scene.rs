@@ -1013,6 +1013,8 @@ pub struct BrushDraw {
     pub order: u32,
     pub frame: f32,
     pub scroll_speed: f32,
+    /// Height of the waves of its water: `entity_state_t::scale` (`hw.dll` `0x102505f0`).
+    pub wave: f32,
 }
 
 /// A studio model entity ready to draw.
@@ -1198,6 +1200,7 @@ pub fn build_pass_draw_lists(
                     order,
                     frame: e.frame,
                     scroll_speed: e.scroll_speed,
+                    wave: e.scale.max(0.0),
                 };
                 if solid {
                     lists.solid_brush.push(draw);
@@ -2160,6 +2163,7 @@ mod tests {
         let h = |i| r.resolve(i).unwrap();
         let mut door = RenderEntity::new(1, h(2), Vec3::new(10.0, 0.0, 0.0));
         door.angles = Vec3::new(0.0, 90.0, 0.0);
+        door.scale = 0.25;
         let mut glass_far = RenderEntity::new(2, h(3), Vec3::new(500.0, 0.0, 0.0));
         glass_far.rendermode = EntRenderMode::TransTexture;
         glass_far.renderamt = 128;
@@ -2214,6 +2218,8 @@ mod tests {
         assert_eq!(l.solid_brush.len(), 1);
         assert_eq!(l.solid_brush[0].submodel, 1);
         assert_eq!(l.solid_brush[0].blend, 1.0);
+        // What the server sends as the scale of a brush entity is the height of its waves.
+        assert_eq!(l.solid_brush[0].wave, 0.25);
         assert_eq!(l.trans_brush.len(), 3, "renderamt 0 and nodraw are dropped");
         // TransAlpha brushes sort at 1e9: first among the translucent ones (gl_rmain.c:96-104).
         assert_eq!(l.trans_brush[0].mode, EntRenderMode::TransAlpha);

@@ -9,24 +9,24 @@
 //! `usehull == 1`), `CL_ParseReliableEvent`, `CL_QueueEvent` (64 slots, a reliable event may take
 //! the slot of an unreliable one), `CL_FireEvents` (slots in order, a delayed one waits for
 //! `cl.time`), `CL_FireEvent`, `CL_PlaybackEvent` (flags of a client event), and
-//! `CL_FindEmptyEvent`. A deviation: Xash3D reuses one `args` across the events of a message,
-//! so an event with a packet index but no argument delta inherits the previous event's
-//! arguments; the stock client zeroes them (`nullargs`), and so does this port.
+//! `CL_FindEmptyEvent`. An event without arguments or a delay of its own inherits those of the
+//! event before it in the message, as in build 10210 (`0x101a9840`).
 //!
 //! Handlers: the 30 weapon events of cs16-client `cl_dll/events/event_*.cpp` (GPL-2.0-or-later,
 //! read 2026-11-23), whose per-weapon constants - the sounds, the animation numbers, the shell
 //! offsets, the bullet type and the penetration - are the table [`WEAPONS`]. How a shell leaves
-//! (`eject_shell`) follows the behaviour of build 10210's `client.dll`; the gun position
-//! (`gun_position`) is our own design. The impacts of the bullets (decals, smoke,
+//! (`eject_shell`), where its bullets start (`gun_position`) and whose gun is on the screen
+//! (`watched_player`) follow build 10210's `client.dll`. The impacts of the bullets (decals, smoke,
 //! penetration) need a trace against the map and the players, which is the shell's: [`BulletFire`] carries the call's arguments.
 
 use std::collections::BTreeMap;
 
-use cs_proto48::delta::GoldSrcEntityState;
+use cs_proto48::delta::{GoldSrcClientData, GoldSrcEntityState};
 use cs_proto48::event::EventArgs;
 use cs_proto48::messages::SvcMessage;
 use glam::Vec3;
 
+use crate::cvars::ClientCvars;
 use crate::precache::PrecacheTables;
 use crate::sound::{ATTN_NORM, SoundCommand, SoundStart, chan};
 use crate::tempents::{FxRandom, FxWorld, te_bounce};
@@ -45,9 +45,10 @@ pub mod fev {
     pub const CLIENT: u32 = 1 << 6;
 }
 
-/// The view height of a standing player (Xash3D FWGS `cl_tent.c` `CL_UpdateFlashlight`: 28;
-/// 12 when ducking).
-pub const DEFAULT_VIEWHEIGHT: f32 = 28.0;
+/// How high above another standing player's origin its shells leave (`client.dll` `0x10049bf0`).
+pub const SHELL_VIEWHEIGHT: f32 = 28.0;
+/// How high above another standing player's origin its bullets start (`client.dll` `0x10049ee0`).
+pub const DEFAULT_VIEWHEIGHT: f32 = 17.0;
 
 /// What the effect modules need to know about the connection.
 #[derive(Clone, Copy)]
@@ -61,6 +62,8 @@ pub struct FxEnv<'a> {
     pub max_clients: u16,
     /// The entity number of the local player (slot + 1); 0 when not known.
     pub local_player: u16,
+    /// The player whose gun is on the screen of a spectator ([`watched_player`]).
+    pub watched: Option<u16>,
     /// `clientdata.origin` of the local player (used when `Player_Encode` omits local origin).
     pub local_origin: Vec3,
     /// `clientdata.view_ofs` of the local player (the predicted view height).
@@ -93,6 +96,7 @@ impl<'a> FxEnv<'a> {
             entities,
             max_clients: 32,
             local_player: 0,
+            watched: None,
             local_origin: Vec3::ZERO,
             local_view_ofs: Vec3::new(0.0, 0.0, DEFAULT_VIEWHEIGHT),
             local_velocity: Vec3::ZERO,
@@ -111,6 +115,20 @@ impl<'a> FxEnv<'a> {
     fn is_local(&self, entity: i32) -> bool {
         self.local_player != 0 && entity == i32::from(self.local_player)
     }
+
+    /// `EV_IsLocal` (`client.dll` `0x1004a000`): whether the gun on the screen is this player's.
+    fn on_screen(&self, entity: i32) -> bool {
+        self.watched
+            .map_or_else(|| self.is_local(entity), |w| entity == i32::from(w))
+    }
+}
+
+/// Whose eyes a spectator looks through (`0x1004a000`): the target (`iuser2`) in eye mode, and in
+/// every mode while the inset shows the view of a player (`spec_pip 2`).
+pub fn watched_player(client_data: Option<&GoldSrcClientData>, cvars: &ClientCvars) -> Option<u16> {
+    let cd = client_data?;
+    let watches = cd.iuser1 == 4 || cd.iuser1 != 0 && cvars.float("spec_pip") == 2.0;
+    watches.then(|| u16::try_from(cd.iuser2).unwrap_or(0))
 }
 
 /// An event waiting for its time (`event_info_t`).
@@ -218,7 +236,8 @@ impl EventQueue {
         }
         let flags = (flags | fev::CLIENT) & !(fev::NOTHOST | fev::HOSTONLY | fev::GLOBAL);
         args.entindex = i32::from(env.local_player);
-        args.ducking = i32::from(env.local_view_ofs.z < DEFAULT_VIEWHEIGHT - 1.0);
+        args.ducking =
+            i32::from(env.local_view_ofs.z < (DEFAULT_VIEWHEIGHT + DUCK_VIEWHEIGHT) / 2.0);
         self.queue(
             flags,
             index,
@@ -233,15 +252,22 @@ impl EventQueue {
     pub fn handle(&mut self, msg: &SvcMessage, env: &FxEnv) {
         match msg {
             SvcMessage::Event(events) => {
+                // `CL_ParseEvent` (`0x101a9840`) clears these once for the whole message.
+                let mut args = EventArgs::default();
+                let mut delay = 0.0;
+                let mut velocity = Vec3::ZERO;
                 for ev in events {
+                    if let Some(own) = ev.args {
+                        args = own;
+                    }
+                    if let Some(t) = ev.fire_time {
+                        delay = f32::from(t) / 100.0;
+                    }
                     // Without a position in the update there is no invoker, and the original
                     // does not queue the event at all.
                     let Some(position) = ev.packet_index else {
                         continue;
                     };
-                    let delay = ev.fire_time.map_or(0.0, |t| f32::from(t) / 100.0);
-                    let mut args = ev.args.unwrap_or_default();
-                    let mut velocity = Vec3::ZERO;
                     match env.entities.values().nth(usize::from(position)) {
                         Some(state) => {
                             let number = i32::from(state.number);
@@ -260,11 +286,13 @@ impl EventQueue {
                             args.angles = normalize_angles(args.angles);
                             if env.is_player(number) {
                                 args.angles.x *= -3.0;
-                                // The remote players' velocity is not in the states this client
-                                // keeps (assumption: zero); the local one is `clientdata`'s.
-                                if env.is_local(number) {
-                                    velocity = env.local_velocity;
-                                }
+                                // The original takes another player's from its two last states,
+                                // where it is never sent.
+                                velocity = if env.is_local(number) {
+                                    env.local_velocity
+                                } else {
+                                    Vec3::ZERO
+                                };
                                 args.ducking = i32::from(state.usehull == 1);
                             }
                         }
@@ -1045,7 +1073,7 @@ fn resolve(name: &str, ev: &QueuedEvent, env: &FxEnv, rng: &mut FxRandom) -> Eve
 /// It plays no sound: the slash sample is emitted by the server's `CKnife::Swing`, so playing
 /// one here as well would double it.
 fn knife(ev: &QueuedEvent, env: &FxEnv) -> EventFx {
-    let local = env.is_local(ev.args.entindex);
+    let local = env.on_screen(ev.args.entindex);
     EventFx::Knife {
         local,
         view_anim: local.then_some(ViewAnim {
@@ -1160,21 +1188,29 @@ fn event_sound(name: &str, ev: &QueuedEvent, attenuation: f32, pitch: u8) -> Sou
 
 pub use cs_pm::pm::math::angle_vectors;
 
-/// Height of the eye of a ducking player above its origin (ours, from [`DEFAULT_VIEWHEIGHT`]).
+/// Height of the eye of a ducking player above its origin, for bullets and shells.
 pub const DUCK_VIEWHEIGHT: f32 = 12.0;
 
-/// Where the muzzle side of a player's gun is: the eye. The local player's eye is its predicted
-/// `view_ofs`; any other player's is the origin plus the standard eye height. Our own design.
-pub fn gun_position(origin: Vec3, local: bool, ducking: bool, env: &FxEnv) -> Vec3 {
-    if local {
-        origin + env.local_view_ofs
+/// `EV_GetGunPosition` (`client.dll` `0x10049ee0`): where a player's bullets start. The local
+/// player's eye is its own view height; any other player's, a watched one's too, a fixed one.
+pub fn gun_position(origin: Vec3, entity: i32, ducking: bool, env: &FxEnv) -> Vec3 {
+    if env.watched.is_none() && env.is_local(entity) {
+        return origin + env.local_view_ofs;
+    }
+    let height = if ducking {
+        DUCK_VIEWHEIGHT
     } else {
-        let h = if ducking {
-            DUCK_VIEWHEIGHT
-        } else {
-            DEFAULT_VIEWHEIGHT
-        };
-        origin + Vec3::new(0.0, 0.0, h)
+        DEFAULT_VIEWHEIGHT
+    };
+    origin + Vec3::Z * height
+}
+
+/// The view height in `EV_GetDefaultShellInfo` (`client.dll` `0x10049bf0`).
+fn shell_height(local: bool, ducking: bool, env: &FxEnv) -> Vec3 {
+    match (local, ducking) {
+        (true, _) => env.local_view_ofs,
+        (false, true) => Vec3::Z * DUCK_VIEWHEIGHT,
+        (false, false) => Vec3::Z * SHELL_VIEWHEIGHT,
     }
 }
 
@@ -1189,15 +1225,16 @@ fn eject_shell(
     yaw: f32,
     view_height: Vec3,
     (forward, right, up): (Vec3, Vec3, Vec3),
-    env: &FxEnv,
-    local: bool,
+    right_hand: bool,
+    // The velocity of the event, `None` for a player whose gun is not on the screen.
+    local: Option<Vec3>,
     rng: &mut FxRandom,
 ) -> ShellEject {
     // Another player's shell always leaves from the fixed third-person offsets of every
     // handler's non-local branch, with none of the weapon's own numbers.
-    let [f, u, r] = if !local {
+    let [f, u, r] = if local.is_none() {
         NON_LOCAL_SHELL_OFFSETS
-    } else if env.right_hand {
+    } else if right_hand {
         shell.right
     } else {
         shell.left
@@ -1205,17 +1242,13 @@ fn eject_shell(
     let mut side = rng.float(50.0, 90.0) * if r > 0.0 { -1.0 } else { 1.0 };
     let upward = rng.float(75.0, 175.0);
     let onward = rng.float(25.0, 150.0);
-    if local && shell.reverse {
+    if local.is_some() && shell.reverse {
         side = -side;
     }
-    let base = if local {
-        env.local_velocity * 0.5
-    } else {
-        Vec3::ZERO
-    };
+    let base = local.unwrap_or(Vec3::ZERO) * 0.5;
     let mut velocity = base + right * side + up * upward + forward * onward;
     let [speed, lift, spin] = shell.fly;
-    if local {
+    if local.is_some() {
         velocity *= speed;
         velocity.z += lift;
     }
@@ -1224,7 +1257,7 @@ fn eject_shell(
         velocity,
         yaw,
         spin,
-        attachment: local.then_some(shell.attachment),
+        attachment: local.map(|_| shell.attachment),
         model: shell.model,
         kind: if shell.model == SHOTGUN_SHELL {
             te_bounce::SHOTSHELL
@@ -1238,7 +1271,7 @@ fn eject_shell(
 fn fire(w: &Weapon, ev: &QueuedEvent, env: &FxEnv, rng: &mut FxRandom) -> WeaponFireFx {
     let a = &ev.args;
     let idx = a.entindex;
-    let local = env.is_local(idx);
+    let local = env.on_screen(idx);
     let origin = a.origin;
     let angles = Vec3::new(
         w.aim.turn(a.iparam1, a.angles.x),
@@ -1247,7 +1280,7 @@ fn fire(w: &Weapon, ev: &QueuedEvent, env: &FxEnv, rng: &mut FxRandom) -> Weapon
     );
     let (forward, right, up) = angle_vectors(angles);
 
-    let eye = gun_position(origin, local, a.ducking != 0, env);
+    let eye = gun_position(origin, idx, a.ducking != 0, env);
 
     let (view_anim, muzzle_flash) = if local {
         let seq = pick_anim(w, a, env, rng);
@@ -1264,7 +1297,18 @@ fn fire(w: &Weapon, ev: &QueuedEvent, env: &FxEnv, rng: &mut FxRandom) -> Weapon
 
     let shell = w.shell.map(|s| {
         let axes = (forward, right, up);
-        eject_shell(&s, origin, angles.y, eye - origin, axes, env, local, rng)
+        let height = shell_height(local, a.ducking != 0, env);
+        let speed = local.then_some(ev.velocity);
+        eject_shell(
+            &s,
+            origin,
+            angles.y,
+            height,
+            axes,
+            env.right_hand,
+            speed,
+            rng,
+        )
     });
 
     let silenced = match w.pick {
@@ -1589,6 +1633,61 @@ mod tests {
         assert_eq!(BulletType::Buckshot.client_penetration(), (16, 500.0));
     }
 
+    /// `EV_IsLocal` for a spectator: the gun on the screen is the watched player's.
+    #[test]
+    fn the_gun_of_the_watched_player_kicks_and_flashes() {
+        let precache = events_table(&["events/m4a1.sc", "events/knife.sc"]);
+        let mut entities = BTreeMap::new();
+        for (number, x) in [(2, 0.0), (5, 100.0)] {
+            entities.insert(number, state(number, Vec3::new(x, 0.0, 10.0), Vec3::ZERO));
+        }
+        let mut env = FxEnv::new(1.0, &precache, &entities, &NoWorld);
+        env.local_player = 2;
+        env.local_view_ofs = Vec3::ZERO;
+        env.local_velocity = Vec3::new(500.0, 0.0, 0.0);
+        let shoot = |env: &FxEnv, position, index| {
+            let mut q = EventQueue::default();
+            q.handle(&wire(index, Some(position), None, None), env);
+            q.fire_due(env, &mut FxRandom::new(9)).remove(0).fx
+        };
+        let mut cvars = ClientCvars::new();
+        let mut cd = GoldSrcClientData {
+            iuser2: 5,
+            ..Default::default()
+        };
+        // mode, spec_pip, whose gun
+        for (mode, pip, whose) in [
+            (0, "2", None),
+            (1, "0", None),
+            (1, "1", None),
+            (1, "2", Some(5)),
+            (4, "0", Some(5)),
+        ] {
+            cd.iuser1 = mode;
+            cvars.set("spec_pip", pip);
+            assert_eq!(watched_player(Some(&cd), &cvars), whose, "{mode} {pip}");
+        }
+        env.watched = Some(5);
+        let EventFx::Weapon(fx) = shoot(&env, 1, 1) else {
+            panic!();
+        };
+        assert!(fx.local && fx.muzzle_flash && fx.view_anim.is_some());
+        // The bullets start at the fixed height, and the shell does not take the speed of the
+        // spectator.
+        assert_eq!(fx.bullets.unwrap().origin, Vec3::new(100.0, 0.0, 27.0));
+        let shell = fx.shell.unwrap();
+        assert!(shell.attachment.is_some() && shell.velocity.length() < 300.0);
+        assert!(matches!(
+            shoot(&env, 1, 2),
+            EventFx::Knife { local: true, .. }
+        ));
+        // Nobody else's gun, the spectator's own neither.
+        let EventFx::Weapon(fx) = shoot(&env, 0, 1) else {
+            panic!();
+        };
+        assert!(!fx.local && fx.view_anim.is_none());
+    }
+
     #[test]
     fn another_player_gets_the_remote_shell_and_no_view_anim() {
         let precache = events_table(&["events/deagle.sc"]);
@@ -1607,7 +1706,9 @@ mod tests {
         assert!(!fx.muzzle_flash);
         // From the standard eye height above the other player's origin: the fixed non-local (20, -12, 4) offsets.
         let shell = fx.shell.as_ref().unwrap();
-        assert!((shell.origin.z - (10.0 + DEFAULT_VIEWHEIGHT - 12.0)).abs() < 1e-3);
+        assert!((shell.origin.z - (10.0 + SHELL_VIEWHEIGHT - 12.0)).abs() < 1e-3);
+        // Its bullets start lower.
+        assert_eq!(fx.bullets.as_ref().unwrap().origin.z, 10.0 + 17.0);
         assert!(shell.velocity.length() > 50.0);
         assert_eq!(fired[0].args.angles, Vec3::ZERO);
     }
@@ -2017,11 +2118,7 @@ mod tests {
     /// `EV_GetDefaultShellInfo` and the handlers' own numbers, for a player who runs forward.
     #[test]
     fn a_shell_leaves_with_retails_speed() {
-        let precache = PrecacheTables::default();
-        let entities = BTreeMap::new();
-        let mut env = FxEnv::new(0.0, &precache, &entities, &NoWorld);
-        env.right_hand = true;
-        env.local_velocity = Vec3::new(200.0, 0.0, 0.0);
+        let running = Vec3::new(200.0, 0.0, 0.0);
         let axes = angle_vectors(Vec3::ZERO);
         let eye = Vec3::new(0.0, 0.0, 28.0);
         // weapon, local, side sign, speed factor, lift, spin, origin with an eye at (0, 0, 28)
@@ -2038,7 +2135,17 @@ mod tests {
             let mut rng = FxRandom::new(11);
             let mut twin = rng.clone();
             let shell = w.shell.unwrap();
-            let got = eject_shell(&shell, Vec3::ZERO, 33.0, eye, axes, &env, local, &mut rng);
+            let speed_of = local.then_some(running);
+            let got = eject_shell(
+                &shell,
+                Vec3::ZERO,
+                33.0,
+                eye,
+                axes,
+                true,
+                speed_of,
+                &mut rng,
+            );
             let side = twin.float(50.0, 90.0) * sign;
             let up = twin.float(75.0, 175.0);
             let base = if local { 100.0 } else { 0.0 };

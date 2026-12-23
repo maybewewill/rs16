@@ -7,6 +7,7 @@ use cs_clientcore::tempents::FxRandom;
 use cs_pm::collision::{Hull, WorldCollision};
 use glam::Vec3;
 
+use crate::camera::calc_vertical_fov_rad;
 use crate::render::scene::angle_vectors;
 
 /// The sprites, in the order of [`WeatherQuad::sprite`].
@@ -129,7 +130,7 @@ pub struct WeatherQuad {
     /// Added to the picture instead of blended over it.
     pub additive: bool,
     /// The box that has to be in the picture: its middle, from before the particle moved, and
-    /// half its side.
+    /// half its side. Of a splash it is a ball with that radius.
     pub cull: (Vec3, f32),
     /// From the own player, also before the move.
     pub distance_sq: f32,
@@ -340,6 +341,27 @@ impl Particle {
             distance_sq,
         }
     }
+}
+
+/// Whether a ball is in the picture, by its four side planes (`particleman.dll` `0x10001bc0`).
+pub fn ball_in_frustum(
+    eye: Vec3,
+    angles: Vec3,
+    fov_deg: f32,
+    aspect: f32,
+    gl_widescreen_yfov: bool,
+    center: Vec3,
+    radius: f32,
+) -> bool {
+    let (forward, right, up) = angle_vectors(angles);
+    let v = calc_vertical_fov_rad(fov_deg, aspect, gl_widescreen_yfov) * 0.5;
+    let h = (v.tan() * aspect.max(0.1)).atan();
+    [(h, right), (h, -right), (v, up), (v, -up)]
+        .into_iter()
+        .all(|(angle, side)| {
+            let normal = forward * angle.sin() + side * angle.cos();
+            (center - eye).dot(normal) > -radius
+        })
 }
 
 /// `CONTENTS_WATER` and the six currents.
@@ -1004,6 +1026,25 @@ mod tests {
     }
 
     /// The same frame twice (a stopped clock, or the second picture) moves nothing.
+    #[test]
+    fn a_ball_leaves_the_picture_before_its_box() {
+        // Along +X with 45 degrees to the left: the plane there is X = Y.
+        let seen = |at: Vec3, radius: f32| {
+            let half = Vec3::splat(radius);
+            let (zero, wide) = (Vec3::ZERO, 4.0 / 3.0);
+            let (mins, maxs) = (at - half, at + half);
+            (
+                ball_in_frustum(zero, zero, 90.0, wide, false, at, radius),
+                crate::camera::box_in_frustum(zero, zero, 90.0, wide, false, mins, maxs),
+            )
+        };
+        let beside = |off: f32| Vec3::new(100.0, 100.0 + off * std::f32::consts::SQRT_2, 0.0);
+        assert_eq!(seen(beside(4.9), 5.0), (true, true));
+        assert_eq!(seen(beside(5.1), 5.0), (false, true));
+        assert_eq!(seen(beside(7.2), 5.0), (false, false));
+        assert_eq!(seen(Vec3::X * -100.0, 5.0), (false, false));
+    }
+
     #[test]
     fn a_stopped_clock_stops_the_weather() {
         let (mut w, mut rng) = (Weather::default(), FxRandom::new(5));

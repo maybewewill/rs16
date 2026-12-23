@@ -444,7 +444,7 @@ fn spawn_hud(
                 loc: Some(&loc),
                 available_maps: &[],
                 in_game: true,
-                bg_texture: None,
+                background: None,
                 steam_icon: None,
                 palette: cs_client::ui::vgui_theme::VguiPalette::from(
                     cs_assets::scheme::VguiColors::load(vfs),
@@ -651,7 +651,7 @@ fn map_entities(map: &BspMap, names: &mut Vec<String>) -> Vec<RenderEntity> {
         out.renderamt = num("renderamt").unwrap_or(0.0) as u8;
         out.rendercolor = vec("rendercolor").to_array().map(|v| v as u8);
         out.renderfx = num("renderfx").unwrap_or(0.0) as u8;
-        out.scale = num("scale").unwrap_or(0.0);
+        out.scale = num("WaveHeight").map_or(num("scale").unwrap_or(0.0), |h| h * 0.125);
         out.solid = if sprite { 0 } else { 4 };
         entities.push(out);
     }

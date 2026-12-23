@@ -146,7 +146,7 @@ fn run_ui_frame(
     let raw = st.take_egui_raw_input(1280.0, 720.0, time_secs, 0.016);
     let ui_ctx = WebUiRenderCtx {
         hud_sprites: None,
-        bg_texture: None,
+        menu_background: None,
         steam_icon: None,
         client_palette: ClientPalette::from(ClientVguiColors::default()),
         vgui_palette: VguiPalette::from(VguiColors::default()),

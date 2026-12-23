@@ -127,7 +127,8 @@ fn vs_main(in: VsIn) -> VsOut {
         // A negative height stands for the world, which uses `gl_wateramp`.
         let wave_h = select(ent.params.z, u.misc_params.z, ent.params.z < 0.0);
         if wave_h != 0.0 {
-            let wh = select(wave_h, -wave_h, local_pos.z >= u.camera_pos.z);
+            let z = (ent.model * vec4<f32>(local_pos, 1.0)).z;
+            let wh = select(wave_h, -wave_h, z >= u.camera_pos.z);
             let nv1 = r_turbsin_at(t * 160.0 + local_pos.y + local_pos.x) + 8.0;
             let nv2 = (r_turbsin_at(local_pos.x * 5.0 + t * 171.0 - local_pos.y) + 8.0) * 0.8 + nv1;
             local_pos.z = local_pos.z + nv2 * wh;

@@ -166,150 +166,129 @@ pub struct RgbaImageData {
     pub rgba: Vec<u8>,
 }
 
-/// One parsed `*BackgroundLayout.txt`: canvas size and `(tile path, x, y)` placements.
-#[derive(Debug, Clone, PartialEq)]
+/// How a tile of the menu background follows the size of the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TileMode {
+    /// Each side is scaled on its own.
+    Scaled,
+    /// Both sides are scaled by the larger factor, centred.
+    Fit,
+    /// Its own size at its own place.
+    Plain,
+}
+
+/// One picture of the menu background and its corner on the canvas of the layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundTile {
+    pub path: String,
+    pub mode: TileMode,
+    pub x: i32,
+    pub y: i32,
+}
+
+/// One parsed `*BackgroundLayout.txt` (GameUI.dll `0x10007d10`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackgroundLayout {
-    pub width: u32,
-    pub height: u32,
-    pub tiles: Vec<(String, u32, u32)>,
+    pub width: i32,
+    pub height: i32,
+    pub tiles: Vec<BackgroundTile>,
 }
 
 impl BackgroundLayout {
-    /// Parse a layout. A tile line is `<path> [fit] <x> <y>`; the `fit` token (retail: always
-    /// `fit`, meaning the composite is scaled to the screen) is optional. `default_size` is
-    /// used until a `resolution W H` line appears.
-    pub fn parse(text: &str, default_size: (u32, u32)) -> Self {
-        let mut width = default_size.0;
-        let mut height = default_size.1;
-        let mut tiles = Vec::new();
-        for raw_line in text.lines() {
-            let line = raw_line.split("//").next().unwrap_or("").trim();
-            if line.is_empty() {
+    /// The file is a row of words: `resolution W H`, anything else is `picture mode X Y`.
+    /// `default_size` is used until a `resolution` appears.
+    pub fn parse(text: &str, default_size: (i32, i32)) -> Self {
+        let number = |word: Option<&str>| word.map_or(0, |w| w.parse().unwrap_or(0));
+        let mut layout = Self {
+            width: default_size.0,
+            height: default_size.1,
+            tiles: Vec::new(),
+        };
+        let mut words = text
+            .lines()
+            .flat_map(|line| line.split("//").next().unwrap_or("").split_whitespace());
+        while let Some(word) = words.next() {
+            if word.eq_ignore_ascii_case("resolution") {
+                layout.width = number(words.next());
+                layout.height = number(words.next());
                 continue;
             }
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 3 && parts[0].eq_ignore_ascii_case("resolution") {
-                width = parts[1].parse().unwrap_or(default_size.0);
-                height = parts[2].parse().unwrap_or(default_size.1);
-            } else if parts.len() >= 3 {
-                let nums: Vec<u32> = parts[1..]
-                    .iter()
-                    .filter_map(|t| t.parse::<u32>().ok())
-                    .collect();
-                if nums.len() >= 2 {
-                    tiles.push((parts[0].to_string(), nums[0], nums[1]));
-                }
+            let mode = match words.next() {
+                Some(w) if w.eq_ignore_ascii_case("scaled") => TileMode::Scaled,
+                Some(w) if w.eq_ignore_ascii_case("fit") => TileMode::Fit,
+                _ => TileMode::Plain,
+            };
+            layout.tiles.push(BackgroundTile {
+                path: word.to_string(),
+                mode,
+                x: number(words.next()),
+                y: number(words.next()),
+            });
+        }
+        layout
+    }
+
+    /// Where a tile whose picture is `size` large lands in a window: `[x0, y0, x1, y1]` in whole
+    /// pixels, every length rounded up (GameUI.dll `0x10008010`).
+    pub fn place(&self, tile: &BackgroundTile, size: (i32, i32), window: (i32, i32)) -> [i32; 4] {
+        let up = |length: i32, factor: f32| f64::from(length as f32 * factor).ceil() as i32;
+        let (w, h) = (self.width as f32, self.height as f32);
+        let (sx, sy) = (window.0 as f32 / w, window.1 as f32 / h);
+        match tile.mode {
+            TileMode::Scaled => [
+                up(tile.x, sx),
+                up(tile.y, sy),
+                up(tile.x + size.0, sx),
+                up(tile.y + size.1, sy),
+            ],
+            TileMode::Fit => {
+                let s = if window.0 as f32 > w * sy { sx } else { sy };
+                let x = window.0 / 2 - (w * s * 0.5) as i32 + up(tile.x, s);
+                let y = window.1 / 2 - (h * s * 0.5) as i32 + up(tile.y, s);
+                [x, y, x + up(size.0, s), y + up(size.1, s)]
             }
-        }
-        Self {
-            width,
-            height,
-            tiles,
+            TileMode::Plain => [tile.x, tile.y, tile.x + size.0, tile.y + size.1],
         }
     }
 }
 
-/// Stitch the iconic 800x600 CS 1.6 menu background from `resource/BackgroundLayout.txt`
-/// and the 12 `resource/background/800_*_loading.tga` tiles.
-pub fn load_menu_background(vfs: &Vfs) -> Result<RgbaImageData, SchemeError> {
-    stitch_menu_background(vfs, "resource/BackgroundLayout.txt", (800, 600))
+/// The layout of the menu background with the pictures of its tiles, in the order they are drawn.
+#[derive(Debug, Clone)]
+pub struct MenuBackground {
+    pub layout: BackgroundLayout,
+    pub pictures: Vec<RgbaImageData>,
 }
 
-/// Largest canvas width kept for the HD composite; wider stitched canvases are scaled down
-/// (`fit`) so the 3840x1600 ultrawide layout does not upload a 24 MB texture.
-const HD_BACKGROUND_MAX_WIDTH: u32 = 1920;
-
-/// Retail layout choice (GameUI.dll `CBasePanel` 0x10007D10 / 0x1002F1D0): the `ModData` key
-/// `hd_background` (default `"0"`) equal to `"1"` selects `resource/HD_BackgroundLayout.txt`
-/// (3840x1600 `21_9_*` tiles, `fit`), anything else the classic 800x600
-/// `resource/BackgroundLayout.txt`. Window size plays no part in retail. The HD composite is
-/// scaled down to <= 1920 wide here purely to bound the texture upload (not a retail step).
-pub fn load_menu_background_hd(
-    vfs: &Vfs,
-    hd_background: bool,
-) -> Result<RgbaImageData, SchemeError> {
-    if hd_background
-        && vfs.exists("resource/HD_BackgroundLayout.txt")
-        && let Ok(img) =
-            stitch_menu_background(vfs, "resource/HD_BackgroundLayout.txt", (3840, 1600))
-    {
-        return Ok(fit_background(img, HD_BACKGROUND_MAX_WIDTH));
-    }
-    load_menu_background(vfs)
-}
-
-fn fit_background(img: RgbaImageData, max_width: u32) -> RgbaImageData {
-    if img.width <= max_width || img.width == 0 || img.height == 0 {
-        return img;
-    }
-    let new_w = max_width;
-    let new_h = ((u64::from(img.height) * u64::from(new_w)) / u64::from(img.width)).max(1) as u32;
-    let Some(src) = image::RgbaImage::from_raw(img.width, img.height, img.rgba) else {
-        return RgbaImageData {
-            width: 1,
-            height: 1,
-            rgba: vec![0, 0, 0, 255],
-        };
+/// The menu background. The `ModData` key `hd_background` (default `"0"`) equal to `"1"` selects
+/// `resource/HD_BackgroundLayout.txt`, anything else `resource/BackgroundLayout.txt`; the size of
+/// the window plays no part (GameUI.dll `0x10007d10`, `0x1002f1d0`).
+pub fn load_menu_background(vfs: &Vfs, hd_background: bool) -> Result<MenuBackground, SchemeError> {
+    const HD: &str = "resource/HD_BackgroundLayout.txt";
+    let path = if hd_background && vfs.exists(HD) {
+        HD
+    } else {
+        "resource/BackgroundLayout.txt"
     };
-    let out = image::imageops::resize(&src, new_w, new_h, image::imageops::FilterType::Triangle);
-    RgbaImageData {
-        width: out.width(),
-        height: out.height(),
-        rgba: out.into_raw(),
-    }
-}
-
-fn stitch_menu_background(
-    vfs: &Vfs,
-    layout_path: &str,
-    default_size: (u32, u32),
-) -> Result<RgbaImageData, SchemeError> {
-    let layout = vfs.read_string_lossy(layout_path)?;
-    let BackgroundLayout {
-        width,
-        height,
-        tiles,
-    } = BackgroundLayout::parse(&layout, default_size);
-
-    let mut canvas = vec![0u8; (width * height * 4) as usize];
-    for px in canvas.as_chunks_mut::<4>().0 {
-        px[3] = 255;
-    }
-
-    for (tile_path, ox, oy) in tiles {
-        let Ok(bytes) = vfs.read_bytes(&tile_path) else {
-            warn!(tile = %tile_path, "Missing menu background tile");
-            continue;
+    let mut layout = BackgroundLayout::parse(&vfs.read_string_lossy(path)?, (800, 600));
+    let mut pictures = Vec::new();
+    layout.tiles.retain(|tile| {
+        let picture = vfs
+            .read_bytes(&tile.path)
+            .ok()
+            .and_then(|bytes| image::load_from_memory_with_format(&bytes, ImageFormat::Tga).ok());
+        let Some(picture) = picture else {
+            warn!(tile = %tile.path, "Missing menu background tile");
+            return false;
         };
-        let img = image::load_from_memory_with_format(&bytes, ImageFormat::Tga)
-            .map_err(|source| SchemeError::Image {
-                path: tile_path.clone(),
-                source,
-            })?
-            .to_rgba8();
-
-        for ty in 0..img.height() {
-            let dy = oy + ty;
-            if dy >= height {
-                continue;
-            }
-            for tx in 0..img.width() {
-                let dx = ox + tx;
-                if dx >= width {
-                    continue;
-                }
-                let src = img.get_pixel(tx, ty).0;
-                let dst = ((dy * width + dx) * 4) as usize;
-                canvas[dst..dst + 4].copy_from_slice(&src);
-            }
-        }
-    }
-
-    Ok(RgbaImageData {
-        width,
-        height,
-        rgba: canvas,
-    })
+        let picture = picture.to_rgba8();
+        pictures.push(RgbaImageData {
+            width: picture.width(),
+            height: picture.height(),
+            rgba: picture.into_raw(),
+        });
+        true
+    });
+    Ok(MenuBackground { layout, pictures })
 }
 
 /// Entry parsed from `sprites/hud.txt`.
@@ -1489,77 +1468,87 @@ mod tests {
     }
 
     #[test]
-    fn gap_165_layout_parser_accepts_fit_token_and_resolution() {
+    fn gap_165_layout_is_a_row_of_words() {
         let l = BackgroundLayout::parse(
-            "resolution	3840	1600
-
-resource/background/a.tga	fit	256	512
-resource/background/b.tga 7 9 // c
-",
+            "resolution\t3840\t1600\n\nresource/background/a.tga\tfit\t256\t512\n\
+             resource/background/b.tga scaled 7 9 // c\nresource/background/c.tga none\n1 2",
             (800, 600),
         );
         assert_eq!((l.width, l.height), (3840, 1600));
+        let tile = |name: &str, mode, x, y| BackgroundTile {
+            path: format!("resource/background/{name}.tga"),
+            mode,
+            x,
+            y,
+        };
         assert_eq!(
             l.tiles,
-            vec![
-                ("resource/background/a.tga".to_string(), 256, 512),
-                ("resource/background/b.tga".to_string(), 7, 9)
+            [
+                tile("a", TileMode::Fit, 256, 512),
+                tile("b", TileMode::Scaled, 7, 9),
+                tile("c", TileMode::Plain, 1, 2),
             ]
         );
     }
 
+    /// The rectangles of the original at 1280x800, read from its picture.
     #[test]
-    fn gap_165_hd_background_key_selects_hd_layout_and_scales_to_fit() {
-        let classic = "resolution 800 600
-resource/background/c.tga fit 0 0
-";
-        let hd = "resolution 3840 1600
-resource/background/h.tga fit 0 0
-resource/background/h.tga fit 3584 1344
-";
-        let vfs = Vfs::from_memory(vec![
-            (
-                "resource/BackgroundLayout.txt".to_string(),
-                classic.as_bytes().to_vec(),
-            ),
-            (
-                "resource/HD_BackgroundLayout.txt".to_string(),
-                hd.as_bytes().to_vec(),
-            ),
-            (
-                "resource/background/c.tga".to_string(),
-                tga_tile([255, 0, 0]),
-            ),
-            (
-                "resource/background/h.tga".to_string(),
-                tga_tile([0, 0, 255]),
-            ),
-        ]);
-        // `hd_background` 0 (the retail default) keeps the classic 4:3 composite at any size.
-        let wide = load_menu_background_hd(&vfs, false).unwrap();
-        assert_eq!((wide.width, wide.height), (800, 600));
-        assert_eq!(&wide.rgba[..3], &[255, 0, 0]);
-        // `hd_background 1` uses the HD layout, scaled to at most 1920 wide (2.4:1).
-        let uw = load_menu_background_hd(&vfs, true).unwrap();
-        assert_eq!((uw.width, uw.height), (1920, 800));
-        assert!(
-            uw.rgba[2] > 200 && uw.rgba[0] < 40,
-            "first HD tile is blue: {:?}",
-            &uw.rgba[..4]
-        );
-        // No HD file installed: falls back to classic.
-        let only_classic = Vfs::from_memory(vec![
-            (
-                "resource/BackgroundLayout.txt".to_string(),
-                classic.as_bytes().to_vec(),
-            ),
-            (
-                "resource/background/c.tga".to_string(),
-                tga_tile([255, 0, 0]),
-            ),
-        ]);
-        let fb = load_menu_background_hd(&only_classic, true).unwrap();
-        assert_eq!((fb.width, fb.height), (800, 600));
+    fn tiles_of_the_menu_background_are_rounded_up_one_by_one() {
+        let mut layout = BackgroundLayout {
+            width: 800,
+            height: 600,
+            tiles: Vec::new(),
+        };
+        let tile = |mode, x, y| BackgroundTile {
+            path: String::new(),
+            mode,
+            x,
+            y,
+        };
+        let window = (1280, 800);
+        let at = |l: &BackgroundLayout, mode, x, y, size| l.place(&tile(mode, x, y), size, window);
+        let fit = TileMode::Fit;
+        assert_eq!(at(&layout, fit, 0, 0, (256, 256)), [0, -80, 410, 330]);
+        assert_eq!(at(&layout, fit, 256, 256, (256, 256)), [410, 330, 820, 740]);
+        assert_eq!(at(&layout, fit, 512, 512, (256, 88)), [820, 740, 1230, 881]);
+        let scaled = at(&layout, TileMode::Scaled, 256, 256, (256, 256));
+        assert_eq!(scaled, [410, 342, 820, 683]);
+        let plain = at(&layout, TileMode::Plain, 5, 6, (256, 256));
+        assert_eq!(plain, [5, 6, 261, 262]);
+        // A narrow window cuts off the sides instead.
+        layout.width = 3840;
+        layout.height = 1600;
+        assert_eq!(at(&layout, fit, 0, 0, (256, 256)), [-320, 0, -192, 128]);
+    }
+
+    #[test]
+    fn gap_165_hd_background_key_selects_the_hd_layout() {
+        let file = |name: &str, bytes: &[u8]| (format!("resource/{name}"), bytes.to_vec());
+        let red = tga_tile([255, 0, 0]);
+        let blue = tga_tile([0, 0, 255]);
+        let classic = b"resolution 800 600\nresource/background/c.tga fit 0 0\n";
+        let hd = b"resolution 3840 1600\nresource/background/no.tga fit 0 0\n\
+                   resource/background/h.tga fit 3584 1344\n";
+        let mut files = vec![
+            file("BackgroundLayout.txt", classic),
+            file("background/c.tga", &red),
+        ];
+        // Without the file of the HD layout the usual one is used.
+        let only_classic = Vfs::from_memory(files.clone());
+        files.push(file("HD_BackgroundLayout.txt", hd));
+        files.push(file("background/h.tga", &blue));
+        let both = Vfs::from_memory(files);
+        for (vfs, key) in [(&only_classic, true), (&both, false)] {
+            let bg = load_menu_background(vfs, key).unwrap();
+            assert_eq!((bg.layout.width, bg.layout.height), (800, 600));
+            assert_eq!(&bg.pictures[0].rgba[..3], &[255, 0, 0]);
+        }
+        let bg = load_menu_background(&both, true).unwrap();
+        assert_eq!((bg.layout.width, bg.layout.height), (3840, 1600));
+        // The missing picture is left out together with its place.
+        assert_eq!((bg.layout.tiles.len(), bg.pictures.len()), (1, 1));
+        assert_eq!((bg.layout.tiles[0].x, bg.pictures[0].width), (3584, 256));
+        assert_eq!(&bg.pictures[0].rgba[..3], &[0, 0, 255]);
     }
 
     #[test]

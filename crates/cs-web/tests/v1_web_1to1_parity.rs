@@ -90,7 +90,7 @@ fn run_egui_frame(
     );
     let ui_ctx = WebUiRenderCtx {
         hud_sprites: None,
-        bg_texture: None,
+        menu_background: None,
         steam_icon: None,
         client_palette: ClientPalette::from(ClientVguiColors::default()),
         vgui_palette: VguiPalette::from(VguiColors::default()),

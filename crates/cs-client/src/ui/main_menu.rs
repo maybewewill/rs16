@@ -1,7 +1,7 @@
 //! Iconic CS 1.6 Main Menu (stitched `800_*_loading.tga` background + bottom-left menu items),
 //! `New Game` VGUI2 dialog, and `Find Servers` VGUI2 dialog.
 
-use cs_assets::scheme::LocalizationTable;
+use cs_assets::scheme::{BackgroundLayout, LocalizationTable, load_menu_background};
 use cs_assets::vgui_res::TextAlignment;
 use cs_assets::vgui_scripts::{GameMenuEntry, SettingsScript};
 use cs_cvar::{CVarRegistry, EngineAction};
@@ -19,13 +19,56 @@ use crate::ui::vgui2::{
     paint_tracker_label_rect, paint_tracker_title,
 };
 
+/// The menu background: every tile is a picture of its own.
+pub struct MenuBackgroundTextures {
+    layout: BackgroundLayout,
+    pictures: Vec<TextureHandle>,
+}
+
+impl MenuBackgroundTextures {
+    /// `hd` is the `ModData` key `hd_background`.
+    pub fn load(ctx: &egui::Context, vfs: &Vfs, hd: bool) -> Option<Self> {
+        let background = load_menu_background(vfs, hd).ok()?;
+        let pictures = background.pictures.iter().map(|picture| {
+            let size = [picture.width as usize, picture.height as usize];
+            let image = egui::ColorImage::from_rgba_unmultiplied(size, &picture.rgba);
+            ctx.load_texture("cs16_menu_background", image, egui::TextureOptions::LINEAR)
+        });
+        Some(Self {
+            pictures: pictures.collect(),
+            layout: background.layout,
+        })
+    }
+
+    fn paint(&self, painter: &egui::Painter, screen: Rect) {
+        let window = (
+            screen.width().round() as i32,
+            screen.height().round() as i32,
+        );
+        for (tile, picture) in self.layout.tiles.iter().zip(&self.pictures) {
+            let [w, h] = picture.size();
+            let [x0, y0, x1, y1] = self
+                .layout
+                .place(tile, (w as i32, h as i32), window)
+                .map(|v| v as f32);
+            painter.image(
+                picture.id(),
+                Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1))
+                    .translate(screen.min.to_vec2()),
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+    }
+}
+
 /// Render context for [`MainMenuUi`].
 pub struct MainMenuRenderCtx<'a> {
     pub vfs: Option<&'a Vfs>,
     pub loc: Option<&'a LocalizationTable>,
     pub available_maps: &'a [String],
     pub in_game: bool,
-    pub bg_texture: Option<&'a TextureHandle>,
+    pub background: Option<&'a MenuBackgroundTextures>,
     pub steam_icon: Option<&'a TextureHandle>,
     pub palette: VguiPalette,
 }
@@ -318,23 +361,8 @@ impl MainMenuUi {
             .show_sized(ctx, screen.size(), |ui| {
                 let painter = ui.painter();
                 if !in_game {
-                    if let Some(tex) = m.bg_texture {
-                        // The 800x600 `BackgroundLayout.txt` composite is scaled uniformly by
-                        // max(W/800, H/600) and cropped centred (measured against the original:
-                        // 1280x720 and 1600x1080 crop top and bottom, 1280x1024 crops the sides).
-                        // (`HD_BackgroundLayout.txt` composites use their own aspect.)
-                        let tex_aspect = tex.aspect_ratio().max(0.1);
-                        let win_aspect = screen.width() / screen.height().max(1.0);
-                        let uv = if win_aspect > tex_aspect {
-                            let v_span = tex_aspect / win_aspect;
-                            let v_pad = (1.0 - v_span) * 0.5;
-                            Rect::from_min_max(Pos2::new(0.0, v_pad), Pos2::new(1.0, 1.0 - v_pad))
-                        } else {
-                            let u_span = win_aspect / tex_aspect;
-                            let u_pad = (1.0 - u_span) * 0.5;
-                            Rect::from_min_max(Pos2::new(u_pad, 0.0), Pos2::new(1.0 - u_pad, 1.0))
-                        };
-                        painter.image(tex.id(), screen, uv, Color32::WHITE);
+                    if let Some(background) = m.background {
+                        background.paint(painter, screen);
                     } else {
                         painter.rect_filled(screen, 0.0, Color32::from_rgb(28, 32, 24));
                     }
@@ -1746,7 +1774,7 @@ mod tests {
                     loc: None,
                     available_maps: &maps,
                     in_game: false,
-                    bg_texture: None,
+                    background: None,
                     steam_icon: None,
                     palette: VguiPalette::from(cs_assets::scheme::VguiColors::default()),
                 },

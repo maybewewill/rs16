@@ -19,7 +19,8 @@ use cs_proto48::usermsg::CsUserMsg;
 use glam::Vec3;
 
 use crate::connection::ViewAngleUpdate;
-use crate::events::{FiredEvent, FxEnv};
+use crate::cvars::ClientCvars;
+use crate::events::{FiredEvent, FxEnv, watched_player};
 use crate::frames::ClientFrames;
 use crate::hud::{ClientEffects, HudState};
 use crate::precache::PrecacheTables;
@@ -699,6 +700,10 @@ pub struct DemoPlayer {
     timeline: Vec<TimelineFrame>,
     state: DemoSnapshotState,
     keyframes: Vec<DemoSnapshotState>,
+    /// The viewer's own settings, as a connection has them.
+    cvars: ClientCvars,
+    /// `cl_righthand`: to which side the shells leave.
+    right_hand: bool,
     fx_world: Box<dyn FxWorld>,
     paused: bool,
     speed: f32,
@@ -744,6 +749,7 @@ fn make_fx_env<'a>(
     server_info: Option<&'a ServerInfoMsg>,
     client_data: Option<&'a GoldSrcClientData>,
     world: &'a dyn FxWorld,
+    (cvars, right_hand): (&ClientCvars, bool),
     time: f64,
 ) -> FxEnv<'a> {
     let mut env = FxEnv::new(time, precache, latest_entities, world);
@@ -751,6 +757,8 @@ fn make_fx_env<'a>(
     env.local_player = server_info
         .map(|i| u16::from(i.player_slot) + 1)
         .unwrap_or(0);
+    env.watched = watched_player(client_data, cvars);
+    env.right_hand = right_hand;
     // Demo playback replays server sound packets directly without local movement prediction.
     env.prediction_active = false;
     if let Some(cd) = client_data {
@@ -798,6 +806,8 @@ impl DemoPlayer {
             timeline,
             state: DemoSnapshotState::default(),
             keyframes: Vec::new(),
+            cvars: ClientCvars::new(),
+            right_hand: true,
             fx_world: Box::new(NoWorld),
             paused: false,
             speed: 1.0,
@@ -1202,6 +1212,7 @@ impl DemoPlayer {
             .cloned()
             .unwrap_or_else(|| self.keyframes[0].clone());
         self.state = kf;
+        self.state.frames.apply_cvars(&self.cvars);
         self.state.clock_start = 0.0;
         while self.state.cursor < self.timeline.len() {
             let ft = self.timeline[self.state.cursor].time;
@@ -1241,12 +1252,14 @@ impl DemoPlayer {
             .as_ref()
             .map(|m| m.gravity)
             .unwrap_or(800.0);
+        let watching = self.hltv_client_data();
         let env = make_fx_env(
             &self.state.precache,
             &self.state.latest_entities,
             self.state.server_info.as_ref(),
-            self.state.client_data.as_ref(),
+            watching.as_ref().or(self.state.client_data.as_ref()),
             self.fx_world.as_ref(),
+            (&self.cvars, self.right_hand),
             now,
         );
         self.state.fx.update(&env, gravity)
@@ -1407,12 +1420,14 @@ impl DemoPlayer {
             }
         }
 
+        let watching = self.hltv_client_data();
         let env = make_fx_env(
             &self.state.precache,
             &self.state.latest_entities,
             self.state.server_info.as_ref(),
-            self.state.client_data.as_ref(),
+            watching.as_ref().or(self.state.client_data.as_ref()),
             self.fx_world.as_ref(),
+            (&self.cvars, self.right_hand),
             now,
         );
         self.state.fx.handle(&msg, &env);
@@ -1519,6 +1534,22 @@ impl DemoPlayer {
 
     pub fn frames(&self) -> &ClientFrames {
         &self.state.frames
+    }
+
+    pub fn cvars(&self) -> &ClientCvars {
+        &self.cvars
+    }
+
+    pub fn set_right_hand(&mut self, right_hand: bool) {
+        self.right_hand = right_hand;
+    }
+
+    /// Takes a setting of the viewer; one the client does not know changes nothing.
+    pub fn set_cvar(&mut self, name: &str, value: &str) {
+        if self.cvars.find(name).is_some() {
+            let _ = self.cvars.set(name, value);
+            self.state.frames.apply_cvars(&self.cvars);
+        }
     }
 
     pub fn frames_mut(&mut self) -> &mut ClientFrames {

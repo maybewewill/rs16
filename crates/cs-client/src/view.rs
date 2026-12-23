@@ -761,6 +761,16 @@ struct StudioViews {
 }
 
 impl StudioViews {
+    /// The pictures the ball of a splash is in.
+    fn see_ball(&self, center: Vec3, radius: f32) -> [bool; 2] {
+        self.cameras.map(|camera| {
+            camera.is_some_and(|(eye, angles, fov, aspect)| {
+                let yfov = self.widescreen_yfov;
+                crate::weather::ball_in_frustum(eye, angles, fov, aspect, yfov, center, radius)
+            })
+        })
+    }
+
     /// The pictures the box is in.
     fn see(&self, (mins, maxs): (Vec3, Vec3)) -> [bool; 2] {
         self.cameras.map(|camera| {
@@ -1279,6 +1289,29 @@ impl ViewCvarSnapshot {
             },
             None => Self::default(),
         }
+    }
+}
+
+/// How many puffs and shells the viewer's settings allow.
+#[derive(Debug, Clone, Copy)]
+struct EffectLimits {
+    max_smokepuffs: usize,
+    max_shells: usize,
+    fastsprites: u8,
+}
+
+impl EffectLimits {
+    fn from_cvars(cvars: &ClientCvars) -> Self {
+        Self {
+            max_smokepuffs: cvars.float("max_smokepuffs").max(0.0) as usize,
+            max_shells: cvars.float("max_shells").max(0.0) as usize,
+            fastsprites: cvars.float("fastsprites").clamp(0.0, 2.0) as u8,
+        }
+    }
+
+    fn apply(self, fx: &mut cs_clientcore::ClientEffects) {
+        fx.set_smoke_cvars(self.max_smokepuffs, self.fastsprites);
+        fx.max_shells = self.max_shells;
     }
 }
 
@@ -2207,24 +2240,18 @@ impl ViewBuilder {
                 .weapons
                 .get(&(p.weapon.weapon_id.clamp(0, 255) as u8))
                 .map_or(0, |w| w.m_i_weapon_state);
+            // A spectator's `iuser3` is an entity.
             let shield = p.holding_shield
                 || conn.client_data().is_some_and(|cd| {
-                    (cd.iuser3 & cs_clientcore::weapons_predict::PLAYER_HOLDING_SHIELD) != 0
+                    cd.iuser1 == 0
+                        && (cd.iuser3 & cs_clientcore::weapons_predict::PLAYER_HOLDING_SHIELD) != 0
                 });
             (ws, shield)
         };
-        let (max_smokepuffs, max_shells, fastsprites, cvar_snap) = {
-            let cv = conn.cvars();
-            (
-                cv.float("max_smokepuffs").max(0.0) as usize,
-                cv.float("max_shells").max(0.0) as usize,
-                cv.float("fastsprites").clamp(0.0, 2.0) as u8,
-                ViewCvarSnapshot::from_cvars(Some(cv)),
-            )
-        };
+        let cvar_snap = ViewCvarSnapshot::from_cvars(Some(conn.cvars()));
+        let limits = EffectLimits::from_cvars(conn.cvars());
         let fx = conn.fx_mut();
-        fx.set_smoke_cvars(max_smokepuffs, fastsprites);
-        fx.max_shells = max_shells;
+        limits.apply(fx);
         fx.gun_attachments = self.gun_attachments;
         conn.set_fx_local(weapon_state, holding_shield, inputs.right_hand);
         let fired = conn.update_effects(now);
@@ -2330,7 +2357,10 @@ impl ViewBuilder {
         let max_edicts = goldsrc_max_edicts(max_clients);
         let server_view = ServerView::new(player.movevars(), inputs, max_clients);
         let (_, _, _, _, _, _, viewmodel_index) = resolve_eye_and_vm(cd_snap, None);
-        let cvar_snap = ViewCvarSnapshot::default();
+        let cvar_snap = ViewCvarSnapshot::from_cvars(Some(player.cvars()));
+        EffectLimits::from_cvars(player.cvars()).apply(player.fx_mut());
+        player.fx_mut().gun_attachments = self.gun_attachments;
+        player.set_right_hand(inputs.right_hand);
         let mut registry_changed = self.resolve_player_model_handles(
             player.userinfos(),
             &player.hud().players,
@@ -4308,46 +4338,6 @@ impl ViewBuilder {
         view.gun_origin + fwd * 24.0 + right * (6.0 * att_side) - up * 4.0
     }
 
-    /// World position of attachment `attachment` (`0..4`) of a posed studio entity
-    /// (`ent->attachment[]`), `None` when its model has no such attachment.
-    fn entity_attachment_world(
-        &mut self,
-        r: &RenderEntity,
-        attachment: usize,
-        entity_time: f32,
-    ) -> Option<Vec3> {
-        self.vfs.as_ref()?;
-        let path = self.models.get(r.model).map(|e| e.name.clone())?;
-        let mdl = self.load_studio_model_cached(&path)?;
-        if mdl.sequences.is_empty() || attachment >= mdl.attachments.len().min(4) {
-            return None;
-        }
-        let seq_idx = (r.sequence.max(0) as usize).min(mdl.sequences.len() - 1);
-        let seq = &mdl.sequences[seq_idx];
-        let frame = studio_frame(
-            r.frame,
-            r.animtime,
-            r.framerate,
-            entity_time,
-            seq.fps,
-            seq.num_frames,
-            (seq.flags & STUDIO_LOOPING) != 0,
-        );
-        let bones = mdl.evaluate_bones_full(&cs_assets::mdl::BoneEvalParams {
-            sequence: seq_idx,
-            frame,
-            loop_anim: (seq.flags & STUDIO_LOOPING) != 0,
-            blending: r.blending,
-            controller: r.controllers,
-            mouth: r.mouth,
-            prev_sequence: None,
-            gait: None,
-        });
-        let ent_mat = crate::render::scene::studio_matrix(r.origin, r.angles, r.scale, r.player);
-        let pos = mdl.evaluate_attachments(ent_mat, &bones)[attachment];
-        pos.is_finite().then_some(pos)
-    }
-
     /// World-space origin of `"Bip01 Pelvis"` for a posed player model, matching retail
     /// `client.dll:0x1004d2e3..0x1004d348` (`bonetransform[pelvis][0..2][3]`).
     /// Returns `None` when no VFS/MDL is available or the model has no `"Bip01 Pelvis"` bone.
@@ -4397,73 +4387,67 @@ impl ViewBuilder {
         pos.is_finite().then_some(pos)
     }
 
-    /// World position of muzzle attachment `attachment` of a drawn player: the attachments of the
-    /// weapon model merged onto them when it has any, the player model's own otherwise.
-    fn resolve_third_person_muzzle_pos(
-        &mut self,
-        r: &RenderEntity,
-        raw_angles: Vec3,
-        attachment: usize,
-        entity_time: f32,
-    ) -> Vec3 {
-        if self.vfs.is_some()
-            && let Some(parent_path) = self.models.get(r.model).map(|e| e.name.clone())
-            && let Some(parent_mdl) = self.load_studio_model_cached(&parent_path)
-            && !parent_mdl.sequences.is_empty()
-        {
-            let seq_idx = (r.sequence.max(0) as usize).min(parent_mdl.sequences.len() - 1);
-            let seq = &parent_mdl.sequences[seq_idx];
-            let frame = studio_frame(
-                r.frame,
-                r.animtime,
-                r.framerate,
-                entity_time,
-                seq.fps,
-                seq.num_frames,
-                (seq.flags & STUDIO_LOOPING) != 0,
-            );
-            let prev_sequence = r.prev_sequence.map(|(ps, pf, w)| {
-                let ps = (ps.max(0) as usize).min(parent_mdl.sequences.len() - 1);
-                let looping = (parent_mdl.sequences[ps].flags & STUDIO_LOOPING) != 0;
-                (ps, pf, looping, w)
-            });
-            let params = cs_assets::mdl::BoneEvalParams {
-                sequence: seq_idx,
-                frame,
-                loop_anim: (seq.flags & STUDIO_LOOPING) != 0,
-                blending: r.blending,
-                controller: r.controllers,
-                mouth: r.mouth,
-                prev_sequence,
-                gait: r
-                    .gait
-                    .map(|(gs, gf)| ((gs.max(0) as usize).min(parent_mdl.sequences.len() - 1), gf)),
-            };
-            let parent_bones = parent_mdl.evaluate_bones_full_ex(&params, r.prev_seq_blending);
-            let ent_mat =
-                crate::render::scene::studio_matrix(r.origin, r.angles, r.scale, r.player);
-            if let Some(att_path) = r
-                .attached
-                .and_then(|h| self.models.get(h))
-                .map(|e| e.name.clone())
-                && let Some(p_mdl) = self.load_studio_model_cached(&att_path)
-                && attachment < p_mdl.attachments.len().min(4)
-            {
-                let merged_bones = p_mdl.evaluate_bones_merged(&parent_mdl, &parent_bones);
-                let pos = p_mdl.evaluate_attachments(ent_mat, &merged_bones)[attachment];
-                if pos.is_finite() {
-                    return pos;
-                }
-            }
-            if attachment < parent_mdl.attachments.len().min(4) {
-                let pos = parent_mdl.evaluate_attachments(ent_mat, &parent_bones)[attachment];
-                if pos.is_finite() {
-                    return pos;
-                }
-            }
+    /// The four attachments of a drawn entity (`ent->attachment`), where flashes, lights and beams
+    /// start. The game's own player renderer (`client.dll` `0x1004cc00`) takes those of the weapon
+    /// in the hands when it has any, and does not look at the player's then. What the model has no
+    /// attachment for is the origin of the entity, where every frame puts all four
+    /// (`hw.dll` `0x1019e5e0`), and so are they all when the entity is in none of the pictures.
+    fn entity_attachments(&mut self, r: &RenderEntity, entity_time: f32) -> [Vec3; 4] {
+        self.posed_attachments(r, entity_time)
+            .filter(|at| at.iter().all(|p| p.is_finite()))
+            .unwrap_or([r.origin; 4])
+    }
+
+    fn posed_attachments(&mut self, r: &RenderEntity, entity_time: f32) -> Option<[Vec3; 4]> {
+        if self.vfs.is_none() || !r.seen.contains(&true) {
+            return None;
         }
-        let (fwd, _, _) = crate::render::scene::angle_vectors(raw_angles);
-        r.origin + Vec3::new(0.0, 0.0, 20.0) + fwd * 24.0
+        let path = self.models.get(r.model)?.name.clone();
+        let mdl = self.load_studio_model_cached(&path)?;
+        if mdl.sequences.is_empty() {
+            return None;
+        }
+        let seq_idx = (r.sequence.max(0) as usize).min(mdl.sequences.len() - 1);
+        let seq = &mdl.sequences[seq_idx];
+        let frame = studio_frame(
+            r.frame,
+            r.animtime,
+            r.framerate,
+            entity_time,
+            seq.fps,
+            seq.num_frames,
+            (seq.flags & STUDIO_LOOPING) != 0,
+        );
+        let prev_sequence = r.prev_sequence.map(|(ps, pf, w)| {
+            let ps = (ps.max(0) as usize).min(mdl.sequences.len() - 1);
+            let looping = (mdl.sequences[ps].flags & STUDIO_LOOPING) != 0;
+            (ps, pf, looping, w)
+        });
+        let params = cs_assets::mdl::BoneEvalParams {
+            sequence: seq_idx,
+            frame,
+            loop_anim: (seq.flags & STUDIO_LOOPING) != 0,
+            blending: r.blending,
+            controller: r.controllers,
+            mouth: r.mouth,
+            prev_sequence,
+            gait: r
+                .gait
+                .map(|(gs, gf)| ((gs.max(0) as usize).min(mdl.sequences.len() - 1), gf)),
+        };
+        let bones = mdl.evaluate_bones_full_ex(&params, r.prev_seq_blending);
+        let ent_mat = crate::render::scene::studio_matrix(r.origin, r.angles, r.scale, r.player);
+        let weapon = r
+            .attached
+            .and_then(|h| self.models.get(h))
+            .map(|e| e.name.clone());
+        if let Some(weapon) = weapon.and_then(|path| self.load_studio_model_cached(&path))
+            && !weapon.attachments.is_empty()
+        {
+            let bones = weapon.evaluate_bones_merged(&mdl, &bones);
+            return Some(weapon.evaluate_attachments(ent_mat, &bones));
+        }
+        Some(mdl.evaluate_attachments(ent_mat, &bones))
     }
 
     /// The muzzle flash events of a drawn entity's own sequence (for players the `ref_shoot_*`
@@ -4481,7 +4465,7 @@ impl ViewBuilder {
             return;
         }
         if e.state.effects & ef::MUZZLEFLASH != 0 {
-            let at = self.resolve_third_person_muzzle_pos(r, e.angles, 0, entity_time);
+            let at = self.entity_attachments(r, entity_time)[0];
             self.add_muzzle_elight(at, now);
         }
         let Some(name) = self
@@ -4519,8 +4503,12 @@ impl ViewBuilder {
                 Some((attachment, sprite, scale))
             })
             .collect();
+        if due.is_empty() {
+            return;
+        }
+        let attachments = self.entity_attachments(r, entity_time);
         for (attachment, sprite, scale) in due {
-            let at = self.resolve_third_person_muzzle_pos(r, e.angles, attachment, entity_time);
+            let at = attachments[attachment];
             self.add_muzzle_flash(sprite, scale, at, client_time);
         }
     }
@@ -4866,8 +4854,13 @@ impl ViewBuilder {
         if !weather.quads().is_empty() {
             let sprites = WEATHER_SPRITES.map(|path| self.client_handle(path));
             for q in weather.quads() {
-                let (at, half) = (q.cull.0, Vec3::splat(q.cull.1));
-                let seen = frame.views.see((at - half, at + half));
+                let (at, reach) = q.cull;
+                let seen = if q.sprite == SPLASH_SPRITE {
+                    frame.views.see_ball(at, reach)
+                } else {
+                    let half = Vec3::splat(reach);
+                    frame.views.see((at - half, at + half))
+                };
                 let Some(sprite) = sprites[q.sprite].filter(|_| seen.contains(&true)) else {
                     continue;
                 };
@@ -5387,7 +5380,8 @@ impl ViewBuilder {
             attachment,
             &mut |ent, att| {
                 let r = scene_entities.iter().find(|r| r.index == ent)?;
-                self.entity_attachment_world(r, usize::from(att - 1), entity_time)
+                let attachments = self.entity_attachments(r, entity_time);
+                attachments.get(usize::from(att) - 1).copied()
             },
         )
     }
@@ -5722,6 +5716,30 @@ mod tests {
         assert!(player.hltv_command("specmode 4"));
         let (eye, _) = vb.build_demo(&mut player, Vec::new(), Vec3::ZERO, &inputs);
         assert_eq!(eye.observer_mode, 4);
+    }
+
+    #[test]
+    fn a_demo_is_shown_with_the_settings_of_the_viewer() {
+        let mut player = cs_clientcore::DemoPlayer::from_bytes(&gap121_demo_bytes()).unwrap();
+        for (name, value) in [
+            ("cl_shadows", "0"),
+            ("cl_minmodels", "1"),
+            ("cl_chasedist", "50"),
+            ("max_shells", "7"),
+            ("spec_autodirector_internal", "0"),
+            ("no_such_setting", "1"),
+        ] {
+            player.set_cvar(name, value);
+        }
+        // Going back in the demo keeps them.
+        player.seek(0.0);
+        let shown = ViewCvarSnapshot::from_cvars(Some(player.cvars()));
+        assert!(shown.cl_minmodels && !shown.cl_shadows && !shown.director);
+        assert_eq!(shown.cl_chasedist, 50.0);
+        assert!(player.cvars().find("no_such_setting").is_none());
+        let mut vb = ViewBuilder::new();
+        let _ = vb.build_demo(&mut player, Vec::new(), Vec3::ZERO, &ViewInputs::default());
+        assert_eq!(player.fx_mut().max_shells, 7);
     }
 
     /// A server that is a capture: each datagram arrives when the clock reaches its time.
@@ -10906,6 +10924,52 @@ mod gap_152_view_tests {
         vb.pvs = Some((leaf, vec![leaf_seen; bsp.leafs.len()]));
         vb.set_map_bsp(Some(Arc::new(bsp)));
         vb
+    }
+
+    #[test]
+    fn the_attachments_of_a_player_are_those_of_the_weapon_if_it_has_any() {
+        use cs_assets::mdl::MdlAttachment;
+        const PLAYER: &str = "models/player/urban/urban.mdl";
+        const RIFLE: &str = "models/p_ak47.mdl";
+        let mut vb = ViewBuilder::new();
+        let vfs = cs_assets::demo_pack::build_instant_demo_pack().to_vfs();
+        vb.set_world_context(None, Some(vfs));
+        vb.models = ModelRegistry::from_precache(&["maps/a.bsp", PLAYER, RIFLE]);
+        let handle = |vb: &ViewBuilder, i| vb.models.resolve(i).unwrap();
+        let mut r = RenderEntity::new(3, handle(&vb, 1), Vec3::new(100.0, 200.0, 300.0));
+        r.player = true;
+        r.angles.y = 40.0;
+
+        let player = vb.load_studio_model_cached(PLAYER).expect("player");
+        assert_eq!(player.attachments.len(), 1);
+        let alone = vb.entity_attachments(&r, 0.0);
+        assert!((alone[0] - r.origin).length() > 5.0, "{alone:?}");
+        assert_eq!(alone[1..], [r.origin; 3]);
+
+        // This one has none of its own.
+        r.attached = Some(handle(&vb, 2));
+        let mut rifle = (*vb.load_studio_model_cached(RIFLE).expect("rifle")).clone();
+        assert!(rifle.attachments.is_empty());
+        assert_eq!(vb.entity_attachments(&r, 0.0), alone);
+
+        let hand = rifle
+            .bones
+            .iter()
+            .position(|b| player.bones.iter().any(|p| p.name == b.name))
+            .expect("a bone of both");
+        rifle.attachments.push(MdlAttachment {
+            name: String::new(),
+            att_type: 0,
+            bone: hand,
+            org: Vec3::new(30.0, 0.0, 0.0),
+        });
+        vb.hitbox_models.insert(RIFLE.into(), Some(Arc::new(rifle)));
+        let armed = vb.entity_attachments(&r, 0.0);
+        assert!((armed[0] - alone[0]).length() > 1.0, "{armed:?}");
+        assert_eq!(armed[1..], [r.origin; 3]);
+
+        r.seen = [false; 2];
+        assert_eq!(vb.entity_attachments(&r, 0.0), [r.origin; 4]);
     }
 
     #[test]

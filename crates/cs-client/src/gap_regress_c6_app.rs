@@ -38,13 +38,13 @@ fn try_new_headless_demo_app(width: u32, height: u32) -> Option<Cs16App> {
     app.cvars.set("cl_bobcycle", "0.8");
     app.cvars.set("cl_bobup", "0.5");
 
-    let (egui_ctx, bg_texture, brand_logo, hud_sprites, vgui_bank) = app.init_egui_context();
+    let (egui_ctx, menu_background, brand_logo, hud_sprites, vgui_bank) = app.init_egui_context();
     app.runtime = Some(WindowRuntime {
         window: None,
         renderer,
         egui_ctx,
         egui_state: None,
-        bg_texture,
+        menu_background,
         brand_logo,
         hud_sprites,
         vgui_bank,

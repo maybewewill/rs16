@@ -36,7 +36,7 @@ pub use connection::{
     ConnectionConfig, ConsistencyPolicy, DatagramTap, MESSAGE_LOG_CAPACITY, MIN_CMDRATE,
     NO_SERVERINFO_REASON, NotifyLine, SERVER_TIMEOUT_REASON, ViewAngleUpdate,
 };
-pub use cvars::{ClientCvars, Cvar};
+pub use cvars::{ClientCvars, Cvar, MIRRORED_CVARS};
 pub use demo::{DemoPlayer, DemoPlaylist, DemoRecorder, RecordedCamera, TimeDemoReport};
 pub use entities::{ClientEntity, EntityStore, ModelKind};
 pub use events::{

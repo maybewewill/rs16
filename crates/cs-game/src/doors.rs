@@ -497,7 +497,8 @@ impl GameEntity for FuncDoor {
         let wait = key_str(keys, "wait").map(atof).unwrap_or(3.0);
         let lip = key_str(keys, "lip").map(atof).unwrap_or(8.0);
         let dmg = key_str(keys, "dmg").map(atof).unwrap_or(0.0);
-        let wave_height = key_str(keys, "WaveHeight").map(atof);
+        // `CBaseDoor::KeyValue` (`mp.dll` `0x1006e390`): an eighth of the value in the map.
+        let wave_height = key_str(keys, "WaveHeight").map(|v| atof(v) * 0.125);
         self.master = key_str(keys, "master").unwrap_or("").to_string();
         self.speed = if speed > 0.0 { speed } else { 100.0 };
         self.wait = wait;

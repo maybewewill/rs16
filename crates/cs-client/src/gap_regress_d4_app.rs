@@ -4,7 +4,7 @@
 //!   twice, the exponent is used as it is).
 //! - GAP-221: `load_window_icon` prefers `resource/game.tga` -> `game.tga` -> embedded fallback.
 //! - GAP-222: Live GPU backend switch rebuilds `egui::Context` and clears/rebuilds all texture
-//!   caches (`hud_sprites`, `vgui_bank`, `bg_texture`, `overview_tex`, `vgui_rt`, `menu_ui`).
+//!   caches (`hud_sprites`, `vgui_bank`, `menu_background`, `overview_tex`, `vgui_rt`, `menu_ui`).
 //! - GAP-225: the crosshair opens with every shot and closes again when firing stops.
 //! - GAP-226: `adjust_crosshair` cycles all 5 CS 1.6 crosshair color presets and supports index.
 
@@ -50,13 +50,13 @@ pub(super) fn try_new_headless_demo_app(width: u32, height: u32) -> Option<Cs16A
     app.cvars.set("mp_startmoney", "16000");
     app.cvars.set("mp_buy_anywhere", "1");
 
-    let (egui_ctx, bg_texture, brand_logo, hud_sprites, vgui_bank) = app.init_egui_context();
+    let (egui_ctx, menu_background, brand_logo, hud_sprites, vgui_bank) = app.init_egui_context();
     app.runtime = Some(WindowRuntime {
         window: None,
         renderer,
         egui_ctx,
         egui_state: None,
-        bg_texture,
+        menu_background,
         brand_logo,
         hud_sprites,
         vgui_bank,

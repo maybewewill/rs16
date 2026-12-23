@@ -229,7 +229,10 @@ fn render(
         &cam,
         W,
         H,
-        &params(&cam, lights),
+        &BspDrawParams {
+            r_vis: !map.visibility.is_empty(),
+            ..params(&cam, lights)
+        },
     );
     assert_eq!(px.len(), (W * H * 4) as usize, "readback returned no frame");
     px
@@ -262,6 +265,28 @@ fn the_sky_box_covers_what_stands_outside_of_it_and_only_where_a_sky_surface_is(
     assert_eq!(colours(true, 2400.0), ["sky", "wall"], "outside the box");
     assert_eq!(colours(false, 2400.0), ["wall", "wall"], "no sky surface");
     assert_eq!(colours(true, 9000.0), ["sky", "nothing"], "past zmax");
+}
+
+/// An eye in a leaf that sees no wall sees none (de_vertigo, the sky leaf at -1011 1179 -604); only
+/// a leaf without a visible set sees the whole map.
+#[test]
+fn a_leaf_that_sees_no_wall_shows_none() {
+    let Some((device, queue)) = headless() else {
+        assert!(!require(), "CS16_REQUIRE_RETAIL=1 but no GPU adapter");
+        eprintln!("SKIPPED visible set GPU test: no adapter");
+        return;
+    };
+    let mut map = fixture(true, 200.0, [255, 0, 0]);
+    map.texinfos[1].miptex = 0;
+    map.models[0].vis_leafs = 2;
+    map.visibility = vec![0, 1];
+    let mut wall_seen = |vis_offset| {
+        map.leafs[1].vis_offset = vis_offset;
+        let px = render(&device, &queue, &map, Default::default());
+        pixel(&px, W / 2, H / 2)[0] > 200
+    };
+    assert!(wall_seen(-1));
+    assert!(!wall_seen(0));
 }
 
 /// hw.dll 0x1024c2c0 turns the alpha test on for brushes with render mode 4 only: the clear part of

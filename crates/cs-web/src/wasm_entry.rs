@@ -6,9 +6,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use cs_assets::bsp::BspMap;
-use cs_assets::scheme::{SkyboxTextures, VguiColors, load_menu_background_hd};
+use cs_assets::scheme::{SkyboxTextures, VguiColors};
 use cs_client::render::{InsetRequest, Renderer};
 use cs_client::ui::hud::HudSprites;
+use cs_client::ui::main_menu::MenuBackgroundTextures;
 use cs_client::ui::vgui_assets::{ClientPalette, VguiAssetBank};
 use cs_client::ui::vgui_theme::{VguiPalette, apply_vgui2_theme};
 use cs_client::ui::vgui2::install_scheme_fonts_into_egui;
@@ -32,7 +33,7 @@ struct WebRuntime {
     state: WebClientState,
     renderer: Option<Renderer>,
     egui_ctx: egui::Context,
-    bg_texture: Option<egui::TextureHandle>,
+    menu_background: Option<MenuBackgroundTextures>,
     hud_sprites: Option<HudSprites>,
     vgui_bank: Option<VguiAssetBank>,
     vgui_palette: VguiPalette,
@@ -60,7 +61,7 @@ impl WebRuntime {
             state: WebClientState::new(Box::new(WebLocalStorage)),
             renderer: None,
             egui_ctx,
-            bg_texture: None,
+            menu_background: None,
             hud_sprites: None,
             vgui_bank,
             vgui_palette,
@@ -107,20 +108,8 @@ fn refresh_ui_assets(g: &mut WebRuntime) {
         g.vgui_palette = VguiPalette::from(colors);
         apply_vgui2_theme(&g.egui_ctx, g.vgui_palette);
         install_scheme_fonts_into_egui(&g.egui_ctx, v, &g.state.vgui_rt.scheme_fonts);
-        g.bg_texture =
-            load_menu_background_hd(v, g.state.cvars.get_str("hd_background").trim() == "1")
-                .ok()
-                .map(|img| {
-                    let color_image = egui::ColorImage::from_rgba_unmultiplied(
-                        [img.width as usize, img.height as usize],
-                        &img.rgba,
-                    );
-                    g.egui_ctx.load_texture(
-                        "cs16_menu_background",
-                        color_image,
-                        egui::TextureOptions::LINEAR,
-                    )
-                });
+        let hd = g.state.cvars.get_str("hd_background").trim() == "1";
+        g.menu_background = MenuBackgroundTextures::load(&g.egui_ctx, v, hd);
         g.hud_sprites = Some(HudSprites::load(&g.egui_ctx, v));
         g.vgui_bank = Some(VguiAssetBank::load(&g.egui_ctx, Some(v)));
         g.state.menu_ui.clear_texture_caches();
@@ -1103,7 +1092,7 @@ fn step_and_render(rt_cell: &Rc<RefCell<WebRuntime>>, now_ms: f64) {
     let gi = &mut *g;
     let ui_ctx = WebUiRenderCtx {
         hud_sprites: gi.hud_sprites.as_ref(),
-        bg_texture: gi.bg_texture.as_ref(),
+        menu_background: gi.menu_background.as_ref(),
         steam_icon: gi.vgui_bank.as_ref().and_then(|b| b.steam_icon.as_ref()),
         client_palette: client_pal,
         vgui_palette: gi.vgui_palette,

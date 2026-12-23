@@ -46,7 +46,7 @@ use crate::cvars::{
     RETAIL_BUILD_NUMBER,
 };
 use crate::demo::{DemoRecorder, SignonSpool, no_picture};
-use crate::events::{EventFx, FiredEvent, FxEnv, fev};
+use crate::events::{EventFx, FiredEvent, FxEnv, fev, watched_player};
 use crate::frames::{ClientFrames, FrameOutcome};
 use crate::hud::ClientEffects;
 use crate::interp::{MAX_UPDATERATE, MIN_UPDATERATE, interp_bounds, interp_refused};
@@ -1729,7 +1729,6 @@ impl<T: PacketTransport> Connection<T> {
     /// The gravity is the server's (`movevars.gravity`), 800 before the movevars arrive.
     pub fn update_effects(&mut self, now: f64) -> Vec<FiredEvent> {
         let gravity = self.movevars.as_ref().map_or(800.0, |v| v.gravity);
-        let prediction_active = self.cvars.float("cl_nopred") == 0.0;
         let env = fx_env(
             now,
             &self.precache,
@@ -1739,7 +1738,7 @@ impl<T: PacketTransport> Connection<T> {
             self.client_data.as_ref(),
             self.fx_world.as_ref(),
             self.fx_local,
-            prediction_active,
+            &self.cvars,
         );
         let fired = self.fx.update(&env, gravity);
         for ev in &fired {
@@ -2192,7 +2191,6 @@ impl<T: PacketTransport> Connection<T> {
         // Task 6 hook: every parsed message also goes to the effect modules (events, temp
         // entities, sound, HUD). They run before the match below, so an event sees the entity
         // update of the message before it, which `apply_entities` stored.
-        let prediction_active = self.cvars.float("cl_nopred") == 0.0;
         let env = fx_env(
             now,
             &self.precache,
@@ -2202,7 +2200,7 @@ impl<T: PacketTransport> Connection<T> {
             self.client_data.as_ref(),
             self.fx_world.as_ref(),
             self.fx_local,
-            prediction_active,
+            &self.cvars,
         );
         let req_states = self.fx.hud.req_state_count;
         self.fx.handle(&message, &env);
@@ -2839,13 +2837,14 @@ fn fx_env<'a>(
     client_data: Option<&GoldSrcClientData>,
     world: &'a dyn FxWorld,
     local: FxLocal,
-    prediction_active: bool,
+    cvars: &ClientCvars,
 ) -> FxEnv<'a> {
     let mut env = FxEnv::new(now, precache, entities, world);
     env.weapon_state = local.weapon_state;
     env.holding_shield = local.holding_shield;
     env.right_hand = local.right_hand;
-    env.prediction_active = prediction_active;
+    env.prediction_active = cvars.float("cl_nopred") == 0.0;
+    env.watched = watched_player(client_data, cvars);
     env.max_clients = u16::from(max_clients);
     env.local_player = player_slot.map_or(0, |slot| u16::from(slot) + 1);
     if let Some(cd) = client_data {
@@ -2977,7 +2976,7 @@ mod fx_tests {
             None,
             conn.fx_world.as_ref(),
             conn.fx_local,
-            true,
+            &conn.cvars,
         );
         assert_eq!(
             (

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use cs_assets::bsp::BspMap;
 use cs_assets::demo_pack::{DEMO_MAP_NAME, build_instant_demo_pack};
-use cs_assets::scheme::{LocalizationTable, SkyboxTextures, VguiColors, load_menu_background_hd};
+use cs_assets::scheme::{LocalizationTable, SkyboxTextures, VguiColors};
 use cs_assets::vgui_scripts::TitlesTable;
 use cs_clientcore::hud::{DeathNotice, HudState, VguiMenuState};
 use cs_clientcore::{
@@ -58,7 +58,7 @@ use cs_client::ui::hud::{
 use cs_client::ui::hud_extras::{
     MapScreen, MapSprites, OverviewMapTex, PausedPlaque, draw_map, draw_map_names,
 };
-use cs_client::ui::main_menu::{MainMenuRenderCtx, MainMenuUi};
+use cs_client::ui::main_menu::{MainMenuRenderCtx, MainMenuUi, MenuBackgroundTextures};
 use cs_client::ui::mod_hud::{draw_mod_approval_prompt, draw_mod_hud};
 use cs_client::ui::options::{OptionsRenderCtx, OptionsUi, VideoApplyRequest};
 use cs_client::ui::say_text::{ChatLines, HudChatEntry};
@@ -190,7 +190,7 @@ struct WindowRuntime {
     renderer: Renderer,
     egui_ctx: egui::Context,
     egui_state: Option<egui_winit::State>,
-    bg_texture: Option<egui::TextureHandle>,
+    menu_background: Option<MenuBackgroundTextures>,
     brand_logo: Option<egui::TextureHandle>,
     hud_sprites: Option<HudSprites>,
     vgui_bank: VguiAssetBank,
@@ -713,17 +713,7 @@ impl Cs16App {
             apply_vgui2_theme(&rt.egui_ctx, palette);
             install_scheme_fonts_into_egui(&rt.egui_ctx, &vfs, &self.vgui_rt.scheme_fonts);
             let hd_bg = self.cvars.get_str("hd_background").trim() == "1";
-            rt.bg_texture = load_menu_background_hd(&vfs, hd_bg).ok().map(|img| {
-                let color_image = egui::ColorImage::from_rgba_unmultiplied(
-                    [img.width as usize, img.height as usize],
-                    &img.rgba,
-                );
-                rt.egui_ctx.load_texture(
-                    "cs16_menu_background",
-                    color_image,
-                    egui::TextureOptions::LINEAR,
-                )
-            });
+            rt.menu_background = MenuBackgroundTextures::load(&rt.egui_ctx, &vfs, hd_bg);
             rt.hud_sprites = Some(HudSprites::load(&rt.egui_ctx, &vfs));
             rt.vgui_bank = VguiAssetBank::load(&rt.egui_ctx, Some(&vfs));
         }
@@ -4970,7 +4960,7 @@ impl Cs16App {
                 loc: self.loc.as_ref(),
                 available_maps: &self.available_maps,
                 in_game: self.session.is_active(),
-                bg_texture: rt.bg_texture.as_ref(),
+                background: rt.menu_background.as_ref(),
                 steam_icon,
                 palette: self.palette,
             },
@@ -5761,7 +5751,8 @@ impl Cs16App {
         let mut new_renderer = new_renderer;
         new_renderer.sync_swapchain_latency(self.cvars.get_bool("gl_vsync"));
         let active_map = self.session.loaded_map().map(str::to_string);
-        let (egui_ctx, bg_texture, brand_logo, hud_sprites, vgui_bank) = self.init_egui_context();
+        let (egui_ctx, menu_background, brand_logo, hud_sprites, vgui_bank) =
+            self.init_egui_context();
         let egui_state = egui_winit::State::new(
             egui_ctx.clone(),
             egui::ViewportId::ROOT,
@@ -5792,7 +5783,7 @@ impl Cs16App {
             renderer: new_renderer,
             egui_ctx,
             egui_state: Some(egui_state),
-            bg_texture,
+            menu_background,
             brand_logo,
             hud_sprites,
             vgui_bank,
@@ -5804,7 +5795,7 @@ impl Cs16App {
         &self,
     ) -> (
         egui::Context,
-        Option<egui::TextureHandle>,
+        Option<MenuBackgroundTextures>,
         Option<egui::TextureHandle>,
         Option<HudSprites>,
         VguiAssetBank,
@@ -5818,19 +5809,10 @@ impl Cs16App {
             install_scheme_fonts_into_egui(&egui_ctx, vfs, &self.vgui_rt.scheme_fonts);
         }
         let hd_bg = self.cvars.get_str("hd_background").trim() == "1";
-        let bg_texture = self.vfs.as_ref().and_then(|vfs| {
-            load_menu_background_hd(vfs, hd_bg).ok().map(|img| {
-                let color_image = egui::ColorImage::from_rgba_unmultiplied(
-                    [img.width as usize, img.height as usize],
-                    &img.rgba,
-                );
-                egui_ctx.load_texture(
-                    "cs16_menu_background",
-                    color_image,
-                    egui::TextureOptions::LINEAR,
-                )
-            })
-        });
+        let menu_background = self
+            .vfs
+            .as_ref()
+            .and_then(|vfs| MenuBackgroundTextures::load(&egui_ctx, vfs, hd_bg));
         let brand_logo =
             cs_client::ui::vgui_assets::load_brand_logo_texture(&egui_ctx, "cs16_brand_logo");
         let hud_sprites = self
@@ -5838,7 +5820,13 @@ impl Cs16App {
             .as_ref()
             .map(|vfs| HudSprites::load(&egui_ctx, vfs));
         let vgui_bank = VguiAssetBank::load(&egui_ctx, self.vfs.as_ref());
-        (egui_ctx, bg_texture, brand_logo, hud_sprites, vgui_bank)
+        (
+            egui_ctx,
+            menu_background,
+            brand_logo,
+            hud_sprites,
+            vgui_bank,
+        )
     }
 
     fn apply_startup_commands(&mut self, event_loop: Option<&ActiveEventLoop>) -> bool {
@@ -5931,14 +5919,15 @@ impl Cs16App {
             self.cvars.set("r_refdll", "auto");
         }
         self.active_backend_cvar = self.cvars.get_str("r_refdll").to_ascii_lowercase();
-        let (egui_ctx, bg_texture, brand_logo, hud_sprites, vgui_bank) = self.init_egui_context();
+        let (egui_ctx, menu_background, brand_logo, hud_sprites, vgui_bank) =
+            self.init_egui_context();
         info!(gpu = %renderer.adapter_name, "Counter-Strike 1.6 (Rust) headless runtime ready");
         self.runtime = Some(WindowRuntime {
             window: None,
             renderer,
             egui_ctx,
             egui_state: None,
-            bg_texture,
+            menu_background,
             brand_logo,
             hud_sprites,
             vgui_bank,
@@ -6043,7 +6032,8 @@ impl ApplicationHandler for Cs16App {
             }
         };
         renderer.sync_swapchain_latency(self.cvars.get_bool("gl_vsync"));
-        let (egui_ctx, bg_texture, brand_logo, hud_sprites, vgui_bank) = self.init_egui_context();
+        let (egui_ctx, menu_background, brand_logo, hud_sprites, vgui_bank) =
+            self.init_egui_context();
         let egui_state = egui_winit::State::new(
             egui_ctx.clone(),
             egui::ViewportId::ROOT,
@@ -6060,7 +6050,7 @@ impl ApplicationHandler for Cs16App {
             renderer,
             egui_ctx,
             egui_state: Some(egui_state),
-            bg_texture,
+            menu_background,
             brand_logo,
             hud_sprites,
             vgui_bank,

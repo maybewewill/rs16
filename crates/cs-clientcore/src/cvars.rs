@@ -59,6 +59,43 @@ pub fn parse_float(text: &str) -> f32 {
     t[..end].parse().unwrap_or(0.0)
 }
 
+/// The viewer's settings the connection (or a demo's player) works with besides the userinfo: a
+/// client's shell copies these to it whenever they change.
+pub const MIRRORED_CVARS: [&str; 32] = [
+    "voice_modenable",
+    "voice_loopback",
+    "cl_cmdrate",
+    "cl_cmdbackup",
+    "cl_timeout",
+    "cl_nopred",
+    "cl_nosmooth",
+    "cl_smoothtime",
+    "cl_showerror",
+    "host_limitlocal",
+    "ex_interp",
+    "r_bmodelinterp",
+    "cl_fixmodelinterpolationartifacts",
+    "cl_gaitestimation",
+    "cl_allowdownload",
+    "cl_allowupload",
+    "cl_shadows",
+    "cl_waterdist",
+    "cl_vsmoothing",
+    "cl_chasedist",
+    "spec_autodirector_internal",
+    "spec_pip",
+    "cl_minmodels",
+    "cl_min_ct",
+    "cl_min_t",
+    "fastsprites",
+    "max_smokepuffs",
+    "cl_filterstuffcmd",
+    "cl_solid_players",
+    "max_shells",
+    "cl_download_ingame",
+    "cl_trace_stufftext",
+];
+
 /// The client's console variables, looked up without regard to case (`Q_stricmp`).
 #[derive(Debug, Clone)]
 pub struct ClientCvars {
@@ -123,6 +160,7 @@ impl ClientCvars {
             ("cl_vsmoothing", "0.05", 0),
             ("cl_chasedist", "112", 0),
             ("spec_autodirector_internal", "1", CVAR_ARCHIVE),
+            ("spec_pip", "0", CVAR_ARCHIVE),
             ("cl_minmodels", "0", CVAR_ARCHIVE),
             ("cl_min_ct", "2", CVAR_ARCHIVE),
             ("cl_min_t", "1", CVAR_ARCHIVE),

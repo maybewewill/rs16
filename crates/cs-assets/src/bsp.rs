@@ -1053,7 +1053,8 @@ impl BspMap {
                 return 0;
             };
             let d = plane.normal.dot(point) - plane.dist;
-            node_idx = if d >= 0.0 {
+            // On the plane itself is behind it (`hw.dll` `0x10241660`).
+            node_idx = if d > 0.0 {
                 node.children[0] as i32
             } else {
                 node.children[1] as i32

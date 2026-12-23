@@ -552,7 +552,11 @@ fn func_water_spawns_as_a_non_solid_special_contents_door() {
     // with the model name the engine would have set.
     type Case<'a> = (&'a str, &'a str, Vec<(&'a str, &'a str)>);
     let cases: [Case<'_>; 5] = [
-        ("func_water", "*1", vec![("skin", "-3")]),
+        (
+            "func_water",
+            "*1",
+            vec![("skin", "-3"), ("WaveHeight", "2")],
+        ),
         ("func_door", "*2", vec![]),
         ("func_door", "*3", vec![("spawnflags", "8")]),
         ("func_door", "*4", vec![("skin", "-4")]),
@@ -572,11 +576,13 @@ fn func_water_spawns_as_a_non_solid_special_contents_door() {
                 .collect();
             assert!(game.spawn_entity(eng, id, class, &keys), "{class} {model}");
             let v = eng.ent(id).unwrap();
-            out.push((model, v.skin, v.solid, v.movetype));
+            out.push((model, v.skin, v.solid, v.movetype, v.scale));
         }
         out
     });
     let state_of = |model: &str| seen.iter().find(|e| e.0 == model).map(|e| (e.1, e.2, e.3));
+    // The clients get an eighth of the map's `WaveHeight` as the scale of the entity.
+    assert_eq!((seen[0].4, seen[1].4), (0.25, 0.0));
     // Water: skin -3, SOLID_NOT (0), MOVETYPE_PUSH (7).
     assert_eq!(state_of("*1"), Some((-3, 0, 7)), "{seen:?}");
     // A plain door is solid (SOLID_BSP 4); SF_DOOR_PASSABLE makes it not solid; a door with a

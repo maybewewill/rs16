@@ -12,7 +12,7 @@ use cs_clientcore::events::FiredEvent;
 use cs_clientcore::hud::{ClientEffects, HudState};
 use cs_clientcore::{
     ConnState, Connection, ConnectionConfig, ConsoleCommand, CrosshairBody, DemoPlayer,
-    SoundCommand, ViewAngleUpdate, VoiceEvent,
+    MIRRORED_CVARS, SoundCommand, ViewAngleUpdate, VoiceEvent,
 };
 use cs_cvar::CVarRegistry;
 use cs_local::{LocalGame, LocalOptions};
@@ -29,37 +29,6 @@ use cs_client::view::{FrameView, MapFxWorld, ViewBuilder, ViewInputs};
 
 /// The port a server listens on when the address has none.
 pub const DEFAULT_PORT: u16 = 27015;
-/// The shell cvars [`Session::sync_cvars`] copies to the connection besides the userinfo.
-const MIRRORED_CVARS: [&str; 27] = [
-    "voice_modenable",
-    "voice_loopback",
-    "cl_cmdrate",
-    "cl_cmdbackup",
-    "cl_timeout",
-    "cl_nopred",
-    "cl_nosmooth",
-    "cl_smoothtime",
-    "cl_showerror",
-    "host_limitlocal",
-    "ex_interp",
-    "r_bmodelinterp",
-    "cl_fixmodelinterpolationartifacts",
-    "cl_gaitestimation",
-    "cl_allowdownload",
-    "cl_allowupload",
-    "cl_shadows",
-    "cl_waterdist",
-    "cl_vsmoothing",
-    "cl_chasedist",
-    "spec_autodirector_internal",
-    "cl_minmodels",
-    "cl_min_ct",
-    "cl_min_t",
-    "fastsprites",
-    "max_smokepuffs",
-    "cl_filterstuffcmd",
-];
-
 /// The own player as the pitch drift sees it ([`Session::pitch_drift_body`]).
 #[derive(Debug, Clone, Copy)]
 pub struct DriftBody {
@@ -757,6 +726,18 @@ impl Session {
     /// Brings the connection's cvars and userinfo in line with the shell's `cvars`: everything
     /// when `full` (a session was just started), otherwise what changed.
     pub fn sync_cvars(&mut self, cvars: &mut CVarRegistry, full: bool) {
+        if let Kind::Demo { player, .. } = &mut self.kind {
+            for name in MIRRORED_CVARS {
+                let desired = cvars.get_str(name);
+                if player
+                    .cvars()
+                    .find(name)
+                    .is_some_and(|v| v.value != desired)
+                {
+                    player.set_cvar(name, desired);
+                }
+            }
+        }
         if !self.is_active() {
             return;
         }
@@ -1114,6 +1095,28 @@ mod tests {
         assert_eq!(cvars.get_str("cl_updaterate"), "20");
         assert_eq!(cvars.get_str("cl_cmdrate"), "10");
         assert_eq!(cvars.get_f32("ex_interp"), 0.1);
+    }
+
+    #[test]
+    fn a_demo_takes_the_settings_of_the_viewer() {
+        let mut rec = cs_clientcore::DemoRecorder::new("de_dust2", "cstrike", 1, 48);
+        let mut print = cs_proto48::bitbuf::MsgWriter::new();
+        cs_proto48::messages::write_svc_print(&mut print, "x\n");
+        let info = cs_proto48::demo::DemoNetMsgInfo::default();
+        rec.record_svc_packet(1.0, false, print.as_slice(), info, [1; 7]);
+        let mut s = Session::start_demo(None, &rec.finish().unwrap()).expect("start demo");
+        let mut cvars = CVarRegistry::new_with_defaults();
+        let set = [("max_shells", "3"), ("spec_autodirector_internal", "0")];
+        for (name, value) in set {
+            cvars.set(name, value);
+        }
+        s.sync_cvars(&mut cvars, true);
+        cvars.set("cl_chasedist", "64");
+        s.sync_cvars(&mut cvars, false);
+        let demo = s.demo_player().expect("a demo").cvars();
+        for (name, value) in set.into_iter().chain([("cl_chasedist", "64")]) {
+            assert_eq!(demo.find(name).expect(name).value, value, "{name}");
+        }
     }
 
     /// Every mirrored cvar exists on the connection, and the mod key and message are the ones

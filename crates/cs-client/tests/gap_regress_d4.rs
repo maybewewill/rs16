@@ -158,7 +158,7 @@ fn gap_164_retail_tga_assets_override_brand_logo_fallback() {
             loc: None,
             available_maps: &[],
             in_game: false,
-            bg_texture: None,
+            background: None,
             steam_icon: None,
             palette: VguiPalette::from(cs_assets::scheme::VguiColors::default()),
         },
