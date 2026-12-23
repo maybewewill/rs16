@@ -13,7 +13,9 @@ use glam::{Mat4, Vec2, Vec3};
 use wgpu::util::DeviceExt;
 
 use crate::render::beam_shape::{BeamShape, BeamVertex, beam_vertices};
-use crate::render::lighting::{TextureFilterMode, create_sampler, upload_rgba_texture_mipmapped};
+use crate::render::lighting::{
+    TextureFilterMode, create_sampler, lod_bias, upload_rgba_texture_mipmapped,
+};
 use crate::render::scene::{FramePass, ModelRegistry};
 use crate::render::sprite_renderer::sprite_texels;
 
@@ -201,6 +203,8 @@ pub struct FxRenderer {
     sampler: wgpu::Sampler,
     /// `gl_texturemode` and `gl_ansio` of the sampler.
     filter: (TextureFilterMode, u16),
+    /// See [`crate::render::lighting::lod_bias`].
+    lod_bias: f32,
     /// Slot 0 is the 1x1 white texture, [`DOT_SLOT`] the particle disc; a `None` slot is a sprite that failed to load.
     textures: Vec<Option<Vec<wgpu::BindGroup>>>,
     path_to_slot: HashMap<String, usize>,
@@ -456,7 +460,7 @@ impl FxRenderer {
             label: Some("fx_uniform_buf"),
             contents: bytemuck::bytes_of(&FxUniforms {
                 view_proj: Mat4::IDENTITY.to_cols_array_2d(),
-                camera_pos: [0.0, 0.0, 0.0, 1.0],
+                camera_pos: [0.0; 4],
                 fog_color_density: [0.0, 0.0, 0.0, 0.0],
                 gamma_params: [2.5, 2.0, 1.0, 0.0],
             }),
@@ -544,6 +548,7 @@ impl FxRenderer {
             tex_bgl,
             sampler,
             filter,
+            lod_bias: 0.0,
             textures: vec![Some(vec![white_bg]), Some(vec![dot_bg])],
             path_to_slot: HashMap::new(),
             gamma: GammaTables::build(GoldSrcGammaConfig::default()),
@@ -608,6 +613,7 @@ impl FxRenderer {
         if self.filter != (mode, anisotropy) {
             self.filter = (mode, anisotropy);
             self.sampler = create_sampler(device, "fx_sampler", mode, anisotropy, false);
+            self.lod_bias = lod_bias(device, mode, anisotropy);
             self.forget_sprites();
         }
     }
@@ -853,7 +859,7 @@ impl FxRenderer {
         queue.write_buffer(
             &self.uniform_buf,
             0,
-            bytemuck::bytes_of(&fx_uniforms(params)),
+            bytemuck::bytes_of(&fx_uniforms(params, self.lod_bias)),
         );
         self.frame_upload_bytes += std::mem::size_of::<FxUniforms>() as u64;
 
@@ -915,10 +921,15 @@ impl FxRenderer {
 }
 
 /// The frame's FX uniforms. Retail draws beams, tracers and particles with fog off (GAP-143).
-fn fx_uniforms(params: &FxDrawParams) -> FxUniforms {
+fn fx_uniforms(params: &FxDrawParams, lod_bias: f32) -> FxUniforms {
     FxUniforms {
         view_proj: params.view_proj.to_cols_array_2d(),
-        camera_pos: [params.cam_pos.x, params.cam_pos.y, params.cam_pos.z, 1.0],
+        camera_pos: [
+            params.cam_pos.x,
+            params.cam_pos.y,
+            params.cam_pos.z,
+            lod_bias,
+        ],
         fog_color_density: crate::render::fog::fog_uniform(
             params.fog,
             crate::render::fog::fog_application(crate::render::fog::FogDrawClass::Fx),
@@ -953,7 +964,7 @@ mod tests {
 
     #[test]
     fn gap_143_fx_uniforms_never_fog_beams_or_particles() {
-        let u = fx_uniforms(&params(Some(([0.5; 3], 0.01))));
+        let u = fx_uniforms(&params(Some(([0.5; 3], 0.01))), 0.0);
         assert_eq!(u.fog_color_density, [0.0; 4]);
     }
 

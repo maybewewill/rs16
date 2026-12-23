@@ -682,13 +682,18 @@ enum Aim {
     /// The Famas (`0x100063e0`) and the Galil (`0x10007c20`), whose events carry
     /// `punchangle * 10000000`: an integer division, which leaves whole degrees.
     WholeDegrees,
+    /// The Five-SeveN (`0x10006bc0`) and the SG-550 (`0x1000e850`) add the hundredths when they
+    /// have the directions already: the bullets go straight, only the empty shell is turned.
+    ShellHundredths,
 }
 
 impl Aim {
     fn turn(self, iparam: i32, angle: f32) -> f32 {
         match self {
             Self::Keep => angle,
-            Self::Hundredths => (f64::from(iparam as f32) / 100.0 + f64::from(angle)) as f32,
+            Self::Hundredths | Self::ShellHundredths => {
+                (f64::from(iparam as f32) / 100.0 + f64::from(angle)) as f32
+            }
             Self::WholeDegrees => (iparam / 10_000_000) as f32 + angle,
         }
     }
@@ -823,17 +828,20 @@ static WEAPONS: &[Weapon] = &[
             2
         )
     },
-    weapon!(
-        "fiveseven",
-        &["weapons/fiveseven-1.wav"],
-        Anim::EmptyAware {
-            shoot: (1, 2),
-            empty: 3
-        },
-        std_shell(PSHELL, [36.0, -14.0, 14.0], [0.75, 35.0, 4.0]),
-        BulletType::Mm57,
-        2
-    ),
+    Weapon {
+        aim: Aim::ShellHundredths,
+        ..weapon!(
+            "fiveseven",
+            &["weapons/fiveseven-1.wav"],
+            Anim::EmptyAware {
+                shoot: (1, 2),
+                empty: 3
+            },
+            std_shell(PSHELL, [36.0, -14.0, 14.0], [0.75, 35.0, 4.0]),
+            BulletType::Mm57,
+            2
+        )
+    },
     weapon!(
         "g3sg1",
         &["weapons/g3sg1-1.wav"],
@@ -956,19 +964,22 @@ static WEAPONS: &[Weapon] = &[
             2
         )
     },
-    weapon!(
-        "sg550",
-        &["weapons/sg550-1.wav"],
-        Anim::Random(1, 2),
-        Some(shell(
-            RSHELL,
-            [20.0, -8.0, -10.0],
-            [17.0, -8.0, 10.0],
-            [1.5, -50.0, 17.0]
-        )),
-        BulletType::Mm556,
-        2
-    ),
+    Weapon {
+        aim: Aim::ShellHundredths,
+        ..weapon!(
+            "sg550",
+            &["weapons/sg550-1.wav"],
+            Anim::Random(1, 2),
+            Some(shell(
+                RSHELL,
+                [20.0, -8.0, -10.0],
+                [17.0, -8.0, 10.0],
+                [1.5, -50.0, 17.0]
+            )),
+            BulletType::Mm556,
+            2
+        )
+    },
     weapon!(
         "sg552",
         &["weapons/sg552-1.wav"],
@@ -1266,7 +1277,11 @@ fn fire(w: &Weapon, ev: &QueuedEvent, env: &FxEnv, rng: &mut FxRandom) -> Weapon
         w.aim.turn(a.iparam2, a.angles.y),
         a.angles.z,
     );
-    let (forward, right, up) = angle_vectors(angles);
+    let (forward, right, up) = angle_vectors(if w.aim == Aim::ShellHundredths {
+        a.angles
+    } else {
+        angles
+    });
 
     let eye = gun_position(origin, idx, a.ducking != 0, env);
 
@@ -2003,6 +2018,8 @@ mod tests {
             "events/usp.sc",
             "events/scout.sc",
             "events/glock18.sc",
+            "events/fiveseven.sc",
+            "events/sg550.sc",
         ]);
         let mut entities = BTreeMap::new();
         entities.insert(1, state(1, Vec3::ZERO, Vec3::ZERO));
@@ -2012,12 +2029,14 @@ mod tests {
         let x1e7 = |v: f32| (v * 10_000_000.0) as i32;
         let x100 = |v: f32| (v * 100.0) as i32;
         let spread = (0.03_f32, -0.02_f32);
-        let cases: [(u16, i32, i32); 5] = [
+        let cases: [(u16, i32, i32); 7] = [
             (1, x1e7(punch.x), x1e7(punch.y)),
             (2, x1e7(punch.x), x1e7(punch.y)),
             (3, x100(punch.x), 0),
             (4, x100(punch.x), x100(punch.y)),
             (5, x100(punch.x), x100(punch.y)),
+            (6, x100(punch.x), x100(punch.y)),
+            (7, x100(punch.x), x100(punch.y)),
         ];
         for (index, iparam1, iparam2) in cases {
             let mut q = EventQueue::default();
@@ -2045,8 +2064,13 @@ mod tests {
             let expect = match index {
                 1 | 2 => Vec3::new(-2.0, 1.0, 0.0),
                 3 => Vec3::new(punch.x, 0.0, 0.0),
+                // The Five-SeveN and the SG-550 turn the empty shell only.
+                6 | 7 => Vec3::ZERO,
                 _ => punch,
             };
+            if index >= 6 {
+                assert_eq!(fx.shell.as_ref().unwrap().yaw, punch.y);
+            }
             let (expect, ..) = angle_vectors(expect);
             assert!(
                 (b.forward - expect).length() < 1e-3,

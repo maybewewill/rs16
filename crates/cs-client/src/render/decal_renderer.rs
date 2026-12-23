@@ -15,7 +15,7 @@ use wgpu::util::DeviceExt;
 
 use crate::render::decal_place::{DecalPlacement, decal_reach};
 use crate::render::lighting::{
-    TextureFilterMode, TextureKind, TextureUploadConfig, create_sampler,
+    TextureFilterMode, TextureKind, TextureUploadConfig, create_sampler, lod_bias,
     upload_rgba_texture_mipmapped_with_config,
 };
 use crate::render::scene::{
@@ -368,6 +368,8 @@ pub struct DecalRenderer {
     sampler: wgpu::Sampler,
     filter_mode: TextureFilterMode,
     anisotropy: u16,
+    /// See [`crate::render::lighting::lod_bias`].
+    lod_bias: f32,
     uniform_buf: wgpu::Buffer,
     uniform_bg: wgpu::BindGroup,
     vertex_buf: wgpu::Buffer,
@@ -586,7 +588,7 @@ impl DecalRenderer {
             label: Some("decal_uniform_buf"),
             contents: bytemuck::bytes_of(&DecalUniforms {
                 view_proj: Mat4::IDENTITY.to_cols_array_2d(),
-                camera_pos: [0.0, 0.0, 0.0, 1.0],
+                camera_pos: [0.0; 4],
                 fog_color_density: [0.0, 0.0, 0.0, 0.0],
                 params: [0.0; 4],
             }),
@@ -622,6 +624,7 @@ impl DecalRenderer {
             sampler,
             filter_mode,
             anisotropy: 1,
+            lod_bias: 0.0,
             uniform_buf,
             uniform_bg,
             vertex_buf,
@@ -830,6 +833,7 @@ impl DecalRenderer {
         }
         (self.filter_mode, self.anisotropy) = (mode, anisotropy);
         self.sampler = create_sampler(device, "decal_sampler", mode, anisotropy, true);
+        self.lod_bias = lod_bias(device, mode, anisotropy);
         for (idx, tex) in self.textures.iter_mut().enumerate() {
             tex.bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(&format!("decal_tex_bg_{idx}")),
@@ -1168,7 +1172,7 @@ impl DecalRenderer {
             0,
             bytemuck::bytes_of(&DecalUniforms {
                 view_proj: view_proj.to_cols_array_2d(),
-                camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 1.0],
+                camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, self.lod_bias],
                 fog_color_density: [fog_rgb[0], fog_rgb[1], fog_rgb[2], fog_density],
                 params: [flag(gl_overbright), 0.0, 0.0, flag(software_mode)],
             }),

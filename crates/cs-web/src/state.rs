@@ -3082,6 +3082,7 @@ impl WebClientState {
             SessionMode::Local { game } => {
                 let conn = game.connection_mut();
                 conn.fx_mut().set_corpse_stay(f64::from(corpsestay));
+                conn.fx_mut().gun_smoke = self.cvars.gun_smoke();
                 conn.fx_mut().step_geiger(sess_now);
                 (
                     conn.view_entity(),
@@ -3093,6 +3094,7 @@ impl WebClientState {
             }
             SessionMode::Remote { conn, .. } => {
                 conn.fx_mut().set_corpse_stay(f64::from(corpsestay));
+                conn.fx_mut().gun_smoke = self.cvars.gun_smoke();
                 conn.fx_mut().step_geiger(sess_now);
                 (
                     conn.view_entity(),

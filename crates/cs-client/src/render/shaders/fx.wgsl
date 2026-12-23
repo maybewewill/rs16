@@ -1,6 +1,6 @@
 struct FxUniforms {
     view_proj: mat4x4<f32>,
-    camera_pos: vec4<f32>,
+    camera_pos: vec4<f32>, // w = texture level offset (`lighting::lod_bias`)
     fog_color_density: vec4<f32>,
     gamma_params: vec4<f32>, // gamma, texgamma, brightness, software_mode
 };
@@ -66,7 +66,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
 fn shade(in: VsOut) -> vec4<f32> {
     // Beam sprites are tiled along V (scrolling); flat FX sample the 1x1 white texture.
-    let tex = textureSample(t_sprite, s_sprite, in.uv);
+    let tex = textureSampleBias(t_sprite, s_sprite, in.uv, u.camera_pos.w);
     var rgb = clamp(in.color.rgb * tex.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
 
     if u.gamma_params.w > 0.5 {

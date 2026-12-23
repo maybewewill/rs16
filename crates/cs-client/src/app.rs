@@ -151,7 +151,8 @@ pub struct LaunchConfig {
     pub no_force_maccel: bool,
     pub no_force_mspd: bool,
     pub no_force_mparms: bool,
-    /// `-nomsaa`: no anti-aliasing, whatever `gl_msaa` says (it keeps its value).
+    /// `-nomsaa`: no anti-aliasing on the full screen, whatever `gl_msaa` says (it keeps its
+    /// value). In a window the original takes four samples all the same (`hw.dll` `0x10223ff0`).
     pub no_msaa: bool,
 }
 
@@ -3971,6 +3972,7 @@ impl Cs16App {
             let corpsestay = finite_or(self.cvars.get_f32("cl_corpsestay"), 600.0).max(0.0);
             let sess_now_pre = self.session.now();
             self.session.set_corpse_stay(f64::from(corpsestay));
+            self.session.set_gun_smoke(self.cvars.gun_smoke());
             self.session.step_geiger(sess_now_pre);
             let cl_weather_i = self.cvars.get_i32("cl_weather").clamp(0, 3);
             let inputs = ViewInputs {
@@ -5379,7 +5381,12 @@ impl Cs16App {
             };
         let texture_mode = TextureFilterMode::parse(self.cvars.get_str("gl_texturemode"));
         let anisotropy = self.cvars.get_i32("gl_ansio").clamp(1, 16) as u16;
-        let msaa_samples = if self.cvars.get_i32("gl_msaa") >= 4 && !self.launch.no_msaa {
+        let fullscreen = rt.window.as_ref().map_or_else(
+            || self.cvars.get_bool("fullscreen"),
+            |w| w.fullscreen().is_some(),
+        );
+        let no_msaa = self.launch.no_msaa && fullscreen;
+        let msaa_samples = if self.cvars.get_i32("gl_msaa") >= 4 && !no_msaa {
             4
         } else {
             1
@@ -5431,6 +5438,7 @@ impl Cs16App {
             texture_mode,
             anisotropy,
             msaa_samples,
+            fullscreen,
             software_mode: self.cvars.get_bool("r_software_mode"),
             r_vis: self.cvars.get_bool("r_vis"),
             r_decals: decal_limit,

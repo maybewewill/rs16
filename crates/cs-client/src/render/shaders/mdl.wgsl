@@ -1,6 +1,6 @@
 struct MdlUniforms {
     view_proj: mat4x4<f32>,
-    camera_pos: vec4<f32>,          // xyz = world camera position
+    camera_pos: vec4<f32>,          // xyz = world camera position, w = texture level offset (`lighting::lod_bias`)
     cam_right: vec4<f32>,           // xyz = camera right basis (for chrome)
     cam_up: vec4<f32>,              // xyz = camera up basis (for chrome)
     fog_color_density: vec4<f32>,   // rgb = fog color, w = fog density
@@ -257,7 +257,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(xray_rgb, xray_alpha);
     }
 
-    let albedo = textureSample(t_diffuse, s_diffuse, in.uv);
+    let albedo = textureSampleBias(t_diffuse, s_diffuse, in.uv, u.camera_pos.w);
     // Retail enables `GL_ALPHA_TEST` (`GL_GREATER 0.5`) only for `STUDIO_NF_MASKED` meshes; no render
     // mode adds a cutout of its own on studio models.
     if u.light_color.a > 0.5 && albedo.a < 0.5 {

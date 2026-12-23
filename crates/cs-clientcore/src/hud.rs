@@ -22,7 +22,8 @@ use cs_proto48::messages::{CustomizationMsg, SpawnStaticMsg, SvcMessage};
 use cs_proto48::usermsg::CsUserMsg;
 use glam::Vec3;
 
-use crate::events::{EventFx, EventQueue, FiredEvent, FxEnv, ViewAnim};
+use crate::events::{EventFx, EventQueue, FiredEvent, FxEnv, ViewAnim, WeaponFireFx};
+use crate::gunsmoke::smoke_of_shot;
 use crate::sound::{
     ATTN_NORM, PITCH_NORM, SoundCommand, SoundQueue, SoundStart, VoiceEvent, VoiceQueue, chan,
 };
@@ -1644,6 +1645,8 @@ pub struct ClientEffects {
     /// The attachments of the local player's view model as it was last drawn. The shell of the
     /// next shot leaves from one of them.
     pub gun_attachments: Option<[Vec3; 4]>,
+    /// The `gunsmoke` toggle (client.dll `0x1011c2a8`), off at the start.
+    pub gun_smoke: bool,
     /// Earliest client time for the next Geiger counter click.
     geiger_next_time: f64,
     /// The last time [`ClientEffects::update`] ran, for the frame time of the next.
@@ -1669,6 +1672,7 @@ impl Default for ClientEffects {
             max_shells: 120,
             shell_times: VecDeque::new(),
             gun_attachments: None,
+            gun_smoke: false,
             geiger_next_time: 0.0,
             last_update: None,
             cleared: 0,
@@ -1905,6 +1909,7 @@ impl ClientEffects {
                 EventFx::Weapon(fx) => {
                     if fx.local {
                         self.local_shots = self.local_shots.wrapping_add(1);
+                        self.smoke_the_gun(fx, ev, env);
                     }
                     if let Some(shell) = &fx.shell {
                         self.eject(shell, env);
@@ -1967,6 +1972,24 @@ impl ClientEffects {
             self.shell_times.push_back(now);
         }
         room
+    }
+
+    /// The smoke of a shot of the gun on the screen, with `gunsmoke`. There is none before a view
+    /// model was drawn.
+    fn smoke_the_gun(&mut self, fx: &WeaponFireFx, ev: &FiredEvent, env: &FxEnv) {
+        let Some(attachments) = self.gun_attachments.filter(|_| self.gun_smoke) else {
+            return;
+        };
+        let cfg = SmokeCloudConfig {
+            light_smoke: false,
+            max_smokepuffs: self.max_smokepuffs,
+            fastsprites: self.fastsprites,
+        };
+        let velocity = ev.velocity;
+        for puff in smoke_of_shot(fx, &ev.args, velocity, &attachments, &mut self.rng) {
+            self.tempents
+                .spawn_retail_smoke(puff, cfg, env.world, &mut self.rng, env.time);
+        }
     }
 
     /// `EV_EjectBrass`: the local player's shells are always made, and count like the others.

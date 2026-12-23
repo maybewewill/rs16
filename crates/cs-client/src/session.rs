@@ -847,6 +847,14 @@ impl Session {
         }
     }
 
+    /// Whether the gun on the screen smokes (`gunsmoke`).
+    pub fn set_gun_smoke(&mut self, on: bool) {
+        match &mut self.kind {
+            Kind::Demo { player, .. } => player.fx_mut().gun_smoke = on,
+            _ => with_conn_mut!(self, c => c.fx_mut().gun_smoke = on, else ()),
+        }
+    }
+
     /// Steps Geiger radiation clicks on the session's `ClientEffects` (throttled internally).
     pub fn step_geiger(&mut self, now: f64) {
         match &mut self.kind {

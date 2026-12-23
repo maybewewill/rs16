@@ -27,7 +27,7 @@ use wgpu::util::DeviceExt;
 
 use crate::render::lighting::{
     GpuLightsUniform, TextureFilterMode, TextureKind, TextureUploadConfig, create_sampler,
-    upload_rgba_texture_mipmapped, upload_rgba_texture_mipmapped_with_config,
+    lod_bias, upload_rgba_texture_mipmapped, upload_rgba_texture_mipmapped_with_config,
 };
 use crate::render::scene::{
     EntRenderMode, FramePass, RENDERFX_DISTORT, RENDERFX_EXPLODE, RENDERFX_GLOW_SHELL,
@@ -929,6 +929,8 @@ pub struct MdlRenderer {
     sampler: wgpu::Sampler,
     filter_mode: TextureFilterMode,
     anisotropy: u16,
+    /// See [`crate::render::lighting::lod_bias`].
+    lod_bias: f32,
     models: Vec<Option<CachedGpuModel>>,
     exact_path_to_id: HashMap<String, u32>,
     lower_path_to_id: HashMap<String, u32>,
@@ -1394,6 +1396,7 @@ impl MdlRenderer {
             sampler,
             filter_mode,
             anisotropy,
+            lod_bias: 0.0,
             models: Vec::new(),
             exact_path_to_id: HashMap::new(),
             lower_path_to_id: HashMap::new(),
@@ -1512,6 +1515,7 @@ impl MdlRenderer {
         self.filter_mode = mode;
         self.anisotropy = clamped_aniso;
         self.sampler = create_sampler(device, "mdl_sampler", mode, clamped_aniso, false);
+        self.lod_bias = lod_bias(device, mode, clamped_aniso);
         for cached in self.models.iter_mut().flatten() {
             for (idx, tex) in cached.textures.iter_mut().enumerate() {
                 tex.bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1975,7 +1979,7 @@ impl MdlRenderer {
                                 params.camera_pos.x,
                                 params.camera_pos.y,
                                 params.camera_pos.z,
-                                1.0,
+                                self.lod_bias,
                             ],
                             cam_right: [
                                 params.cam_right.x,

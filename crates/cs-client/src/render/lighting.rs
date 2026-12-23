@@ -48,6 +48,41 @@ impl TextureFilterMode {
             Self::LinearMipmapLinear => (Linear, Linear, Mip::Linear),
         }
     }
+
+    /// The `gl_ansio` a sampler may have in this mode: WebGPU allows it only when all three filters
+    /// are linear.
+    fn anisotropy(self, wanted: u16) -> u16 {
+        if self == Self::LinearMipmapLinear {
+            wanted.clamp(1, 16)
+        } else {
+            1
+        }
+    }
+}
+
+/// What a shader has to add to the level of a texture (`textureSampleBias`) so that a sampler of
+/// [`create_sampler`] reads the level the original reads.
+pub fn lod_bias(device: &wgpu::Device, mode: TextureFilterMode, anisotropy: u16) -> f32 {
+    let gpu = device.adapter_info();
+    lod_bias_of(gpu.backend, gpu.vendor, mode.anisotropy(anisotropy))
+}
+
+/// With the angle filter on, NVIDIA's drivers go from one level to the next in a shorter step, the
+/// shorter the higher `gl_ansio`. Under OpenGL (the original) and DirectX 12 the step lies in the
+/// middle between the two levels, under Vulkan at its start: the picture is up to a quarter of a
+/// level too blurred. Measured level by level with a texture of one grey per level.
+fn lod_bias_of(backend: wgpu::Backend, vendor: u32, anisotropy: u16) -> f32 {
+    const NVIDIA: u32 = 0x10DE;
+    if backend != wgpu::Backend::Vulkan || vendor != NVIDIA {
+        return 0.0;
+    }
+    let slope = match anisotropy {
+        0..=1 => 1.0,
+        2..=3 => 1.5,
+        4..=7 => 1.75,
+        _ => 2.0,
+    };
+    0.5 / slope - 0.5
 }
 
 /// Creates a WebGPU/WebGL2-valid sampler; forces `anisotropy_clamp = 1` unless all three filters are Linear.
@@ -59,18 +94,11 @@ pub fn create_sampler(
     clamp_edge: bool,
 ) -> wgpu::Sampler {
     let (mag_filter, min_filter, mipmap_filter) = mode.filters();
+    let aniso = mode.anisotropy(anisotropy);
     let addr = if clamp_edge {
         wgpu::AddressMode::ClampToEdge
     } else {
         wgpu::AddressMode::Repeat
-    };
-    let all_linear = mag_filter == wgpu::FilterMode::Linear
-        && min_filter == wgpu::FilterMode::Linear
-        && mipmap_filter == wgpu::MipmapFilterMode::Linear;
-    let aniso = if all_linear {
-        anisotropy.clamp(1, 16)
-    } else {
-        1
     };
     device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some(label),
@@ -709,6 +737,252 @@ mod tests {
 
     /// The 2x2 average, and the skewed level retail makes below an odd width
     /// (`hw.dll:0x1023d5b0`: `ceil(w / 2)` texels written per row, `floor(w / 2)` uploaded).
+    #[test]
+    fn only_vulkan_on_nvidia_needs_another_texture_level() {
+        use wgpu::Backend::{Dx12, Gl, Vulkan};
+        for (ansio, bias) in [
+            (1, 0.0),
+            (2, -1.0 / 6.0),
+            (4, -3.0 / 14.0),
+            (8, -0.25),
+            (16, -0.25),
+        ] {
+            assert!(
+                (lod_bias_of(Vulkan, 0x10DE, ansio) - bias).abs() < 1e-6,
+                "{ansio}"
+            );
+            for (backend, vendor) in [
+                (Gl, 0x10DE),
+                (Dx12, 0x10DE),
+                (Vulkan, 0x1002),
+                (Vulkan, 0x8086),
+            ] {
+                assert_eq!(
+                    lod_bias_of(backend, vendor, ansio),
+                    0.0,
+                    "{backend:?} {vendor:#x}"
+                );
+            }
+        }
+        // The angle filter is off in every other mode.
+        assert_eq!(TextureFilterMode::LinearMipmapNearest.anisotropy(16), 1);
+        assert_eq!(TextureFilterMode::LinearMipmapLinear.anisotropy(16), 16);
+        // Only light maps, which have no smaller copies, are read without the offset.
+        for shader in [
+            include_str!("shaders/bsp.wgsl"),
+            include_str!("shaders/decal.wgsl"),
+            include_str!("shaders/fx.wgsl"),
+            include_str!("shaders/mdl.wgsl"),
+            include_str!("shaders/sprite.wgsl"),
+        ] {
+            assert!(shader.contains(", u.camera_pos.w)"));
+            for read in shader.split("textureSample(").skip(1) {
+                assert!(
+                    read.starts_with("t_lightmap"),
+                    "{}",
+                    read.lines().next().unwrap()
+                );
+            }
+        }
+    }
+
+    /// The level read for a level asked, on the graphics card of the test: a texture whose level 1
+    /// is black and whose other levels are white.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn textures_are_read_at_the_level_the_original_reads() {
+        let _gpu = crate::render::headless_gpu_test_lock();
+        for backend in [wgpu::Backends::VULKAN, wgpu::Backends::DX12] {
+            check_texture_levels(backend);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_texture_levels(backends: wgpu::Backends) {
+        const ASKED: [f32; 8] = [1.0625, 1.125, 1.25, 1.375, 1.5, 1.625, 1.75, 1.875];
+        // NVIDIA 617.42 under OpenGL, `gl_ansio` 1, 2, 4 and 16.
+        const ORIGINAL: [(u16, [f32; 8]); 4] = [
+            (1, [1.063, 1.125, 1.251, 1.373, 1.498, 1.624, 1.749, 1.875]),
+            (2, [1.0, 1.0, 1.122, 1.310, 1.502, 1.690, 1.878, 2.0]),
+            (4, [1.0, 1.0, 1.059, 1.278, 1.502, 1.722, 1.941, 2.0]),
+            (16, [1.0, 1.0, 1.0, 1.243, 1.498, 1.749, 2.0, 2.0]),
+        ];
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            }))
+        else {
+            return;
+        };
+        if adapter.get_info().vendor != 0x10DE {
+            return;
+        }
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let texture = |width, height, levels, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: levels,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let levels = texture(
+            256,
+            256,
+            9,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        );
+        for level in 0..9u32 {
+            let side = 256 >> level;
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    mip_level: level,
+                    ..levels.as_image_copy()
+                },
+                &vec![if level == 1 { 0 } else { 255 }; (side * side * 4) as usize],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(side * 4),
+                    rows_per_image: Some(side),
+                },
+                wgpu::Extent3d {
+                    width: side,
+                    height: side,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        let asked = ASKED.map(|a| format!("{a:?}")).join(", ");
+        for (ansio, original) in ORIGINAL {
+            let mode = TextureFilterMode::LinearMipmapLinear;
+            let bias = lod_bias(&device, mode, ansio);
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: None,
+                source: wgpu::ShaderSource::Wgsl(
+                    format!(
+                        "@group(0) @binding(0) var t: texture_2d<f32>;
+                        @group(0) @binding(1) var s: sampler;
+                        @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{
+                            return vec4<f32>(f32((i << 1u) & 2u) * 2.0 - 1.0, f32(i & 2u) * 2.0 - 1.0, 0.0, 1.0);
+                        }}
+                        @fragment fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {{
+                            var asked = array<f32, 8>({asked});
+                            return textureSampleBias(t, s, p.xy * exp2(asked[u32(p.x) / 32u]) / 256.0, {bias:?});
+                        }}"
+                    )
+                    .into(),
+                ),
+            });
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: None,
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            let sampler = create_sampler(&device, "level_test", mode, ansio, false);
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(
+                            &levels.create_view(&wgpu::TextureViewDescriptor::default()),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                ],
+            });
+            let picture = texture(
+                256,
+                32,
+                1,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            );
+            let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 1024 * 32,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &picture.create_view(&wgpu::TextureViewDescriptor::default()),
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations::default(),
+                    })],
+                    ..Default::default()
+                });
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            encoder.copy_texture_to_buffer(
+                picture.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(1024),
+                        rows_per_image: Some(32),
+                    },
+                },
+                picture.size(),
+            );
+            queue.submit([encoder.finish()]);
+            staging
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let bytes = staging.slice(..).get_mapped_range().unwrap().to_vec();
+            for (i, want) in original.into_iter().enumerate() {
+                let read = 1.0 + f32::from(bytes[1024 * 16 + (i * 32 + 16) * 4]) / 255.0;
+                assert!(
+                    (read - want).abs() < 0.02,
+                    "{backends:?}, gl_ansio {ansio}, level {}: {read} instead of {want}",
+                    ASKED[i]
+                );
+            }
+        }
+    }
+
     #[test]
     fn mip_chain_matches_the_retail_loop_for_odd_sizes() {
         let grey = |v: &[u8]| -> Vec<u8> { v.iter().flat_map(|&g| [g, g, g, 255]).collect() };

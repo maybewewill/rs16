@@ -119,6 +119,7 @@ impl WebRenderFramePlan {
             texture_mode: self.texture_mode,
             anisotropy: self.anisotropy,
             msaa_samples: self.msaa_samples,
+            fullscreen: false,
             software_mode: self.software_mode,
             r_vis: self.r_vis,
             r_decals: self.r_decals,

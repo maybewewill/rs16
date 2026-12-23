@@ -288,7 +288,7 @@ impl FsrRenderer {
                 sample_count: samples,
                 dimension: wgpu::TextureDimension::D2,
                 format: self.color_format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                usage: super::sample_blend::target_usage(device),
                 view_formats: &[],
             });
             Some(tex.create_view(&wgpu::TextureViewDescriptor::default()))

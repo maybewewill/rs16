@@ -16,6 +16,7 @@ pub mod demo;
 pub mod entities;
 pub mod events;
 pub mod frames;
+pub mod gunsmoke;
 pub mod hud;
 pub mod interp;
 pub mod net_graph;

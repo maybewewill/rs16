@@ -16,7 +16,7 @@ use wgpu::util::DeviceExt;
 
 use crate::render::lighting::{
     TextureFilterMode, TextureKind, TextureUploadConfig, create_sampler, dither_byte,
-    fill_transparent_edges, upload_rgba_texture_mipmapped_with_config,
+    fill_transparent_edges, lod_bias, upload_rgba_texture_mipmapped_with_config,
 };
 use crate::render::scene::{
     EntRenderMode, ModelRegistry, SpriteAxes, SpriteDraw, ViewBasis, glow_blend, sprite_axes,
@@ -221,6 +221,8 @@ pub struct SpriteRenderer {
     sampler: wgpu::Sampler,
     filter_mode: TextureFilterMode,
     anisotropy: u16,
+    /// See [`crate::render::lighting::lod_bias`].
+    lod_bias: f32,
     uniform_buf: wgpu::Buffer,
     uniform_bg: wgpu::BindGroup,
     vertex_buf: wgpu::Buffer,
@@ -384,7 +386,7 @@ impl SpriteRenderer {
             label: Some("sprite_uniform_buf"),
             contents: bytemuck::bytes_of(&SpriteUniforms {
                 view_proj: Mat4::IDENTITY.to_cols_array_2d(),
-                camera_pos: [0.0, 0.0, 0.0, 1.0],
+                camera_pos: [0.0; 4],
                 fog_color_density: [0.0, 0.0, 0.0, 0.0],
                 gamma_params: [2.5, 2.0, 1.0, 0.0],
             }),
@@ -418,6 +420,7 @@ impl SpriteRenderer {
             sampler,
             filter_mode,
             anisotropy: 1,
+            lod_bias: 0.0,
             uniform_buf,
             uniform_bg,
             vertex_buf,
@@ -465,6 +468,7 @@ impl SpriteRenderer {
         }
         (self.filter_mode, self.anisotropy) = (mode, anisotropy);
         self.sampler = create_sampler(device, "sprite_sampler", mode, anisotropy, true);
+        self.lod_bias = lod_bias(device, mode, anisotropy);
         for (idx, spr) in self.sprites.iter_mut().flatten().enumerate() {
             for (fi, f) in spr.frames.iter_mut().enumerate() {
                 f.bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -793,7 +797,7 @@ impl SpriteRenderer {
             0,
             bytemuck::bytes_of(&SpriteUniforms {
                 view_proj: params.view_proj.to_cols_array_2d(),
-                camera_pos: [view.origin.x, view.origin.y, view.origin.z, 1.0],
+                camera_pos: [view.origin.x, view.origin.y, view.origin.z, self.lod_bias],
                 fog_color_density: sprite_fog_uniform(params.fog),
                 gamma_params: [
                     params.gamma,

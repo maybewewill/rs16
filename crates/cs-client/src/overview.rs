@@ -25,6 +25,10 @@ const NEAR: f32 = 4.0;
 const STEPS_PER_SECOND: f32 = 100.0;
 /// Seconds a player's icon stays as a skull after the death (`0x10054b00`).
 pub const DEAD_ICON_SECONDS: f64 = 4.0;
+/// How many things can lie on the map (`0x100548d0`).
+const MAP_PLACES: usize = 128;
+/// How far behind an icon something may lie and still be seen, for the rounding.
+const HIDDEN_BEHIND: f32 = 0.01;
 /// Columns and rows of the tiles of a map picture; each has the whole of `sprites/tile.spr` when
 /// the map has no picture.
 pub const TILES: (u32, u32) = (8, 6);
@@ -241,6 +245,64 @@ pub struct MapIcon {
     pub player: Option<u16>,
 }
 
+/// One of the things on the map and the time until which it stays.
+#[derive(Debug, Clone)]
+struct MapPlace {
+    number: u16,
+    icon: MapIcon,
+    until: f64,
+}
+
+/// What lies on the map (`m_OverviewEntities`), in the order in which it is drawn. A thing takes
+/// the first free place and gives it back when the map was drawn after its time. So the list runs
+/// full while a spectator looks at the world, and the first picture of the map shows it all.
+#[derive(Debug, Clone, Default)]
+pub struct MapList {
+    places: Vec<Option<MapPlace>>,
+}
+
+impl MapList {
+    /// `0x100548d0`: without a free place the thing is left out.
+    pub fn add(&mut self, number: u16, icon: MapIcon, until: f64) {
+        let place = Some(MapPlace {
+            number,
+            icon,
+            until,
+        });
+        if let Some(free) = self.places.iter_mut().find(|p| p.is_none()) {
+            *free = place;
+        } else if self.places.len() < MAP_PLACES {
+            self.places.push(place);
+        }
+    }
+
+    /// Entity `number` is in the picture and stands here.
+    pub fn follow(&mut self, number: u16, origin: Vec3, angles: Vec3) {
+        for place in self.places.iter_mut().flatten() {
+            if place.number == number {
+                (place.icon.origin, place.icon.angles) = (origin, angles);
+            }
+        }
+    }
+
+    pub fn icons(&self) -> impl Iterator<Item = &MapIcon> {
+        self.places.iter().flatten().map(|p| &p.icon)
+    }
+
+    /// `0x100556a0`: the map was drawn at the time `now`.
+    pub fn drawn(&mut self, now: f64) {
+        for place in &mut self.places {
+            if place.as_ref().is_some_and(|p| now > p.until) {
+                *place = None;
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.places.clear();
+    }
+}
+
 /// What a spectator sees of the map in one picture.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MapFrame {
@@ -419,6 +481,53 @@ pub fn cone_patch(origin: Vec3, yaw: f32, scale: f32) -> Patch {
 /// A corner on the screen with its texture coordinates and how much of the texture it shows.
 pub type ScreenVertex = ([f32; 2], [f32; 2], f32);
 
+/// A flat piece in the depth buffer: what lies behind it is not seen.
+#[derive(Debug, Clone, Copy)]
+pub struct Hider {
+    /// Planes through the eye and the edges of the piece, positive inside.
+    sides: [Vec4; 4],
+    /// The plane of the piece, positive on the side of the eye.
+    face: Vec4,
+}
+
+impl Hider {
+    /// `patch` has four corners.
+    pub fn new(eye: Vec3, patch: &Patch) -> Option<Self> {
+        let [a, b, c, d] = <[_; 4]>::try_from(patch.0.as_slice()).ok()?;
+        let corners = [a.0, b.0, c.0, d.0];
+        let plane = |normal: Vec3, through: Vec3, inside: Vec3| {
+            let normal = normal.normalize_or_zero();
+            let plane = normal.extend(-normal.dot(through));
+            plane * plane.dot(inside.extend(1.0)).signum()
+        };
+        let middle = (corners[0] + corners[2]) * 0.5;
+        let sides = std::array::from_fn(|i| {
+            let (p, q) = (corners[i], corners[(i + 1) % 4]);
+            plane((p - eye).cross(q - eye), eye, middle)
+        });
+        let across = (corners[1] - corners[0]).cross(corners[2] - corners[0]);
+        Some(Self {
+            sides,
+            face: plane(across, corners[0], eye),
+        })
+    }
+
+    /// The parts of a polygon that are still seen.
+    fn rest(&self, mut poly: Vec<Corner>, out: &mut Vec<Vec<Corner>>) {
+        let before = |c: &Corner| self.face.dot(c.at.extend(1.0)) + HIDDEN_BEHIND;
+        if poly.iter().all(|c| before(c) >= 0.0) {
+            out.push(poly);
+            return;
+        }
+        for side in self.sides {
+            out.push(cut(&poly, |c| -side.dot(c.at.extend(1.0))));
+            poly = cut(&poly, |c| side.dot(c.at.extend(1.0)));
+        }
+        out.push(cut(&poly, before));
+        out.retain(|p| p.len() > 2);
+    }
+}
+
 /// Puts the pieces of the map on the screen.
 #[derive(Debug, Clone, Copy)]
 pub struct MapProjection {
@@ -460,11 +569,13 @@ impl MapProjection {
     /// The triangles of `patch` on the screen, three corners each. On the screen a texture runs
     /// evenly between the corners of a triangle, in depth it does not, so every edge is halved
     /// until its middle is within `tolerance` of the right place. Neighbours halve a common edge
-    /// alike and stay without gaps. `ground` cuts away what lies below that height.
+    /// alike and stay without gaps. `ground` cuts away what lies below that height, `hiders` what
+    /// lies behind them.
     pub fn triangles(
         &self,
         patch: &Patch,
         ground: Option<f32>,
+        hiders: &[Hider],
         tolerance: f32,
     ) -> Vec<ScreenVertex> {
         let mut poly: Vec<Corner> = patch
@@ -473,18 +584,27 @@ impl MapProjection {
             .enumerate()
             .map(|(i, &(at, uv))| Corner {
                 clip: self.clip * at.extend(1.0),
-                height: at.z,
+                at,
                 uv,
                 shade: patch.shade(i),
             })
             .collect();
         if let Some(ground) = ground {
-            poly = cut(&poly, |c| c.height - ground);
+            poly = cut(&poly, |c| c.at.z - ground);
         }
-        poly = cut(&poly, |c| c.clip.w - NEAR);
+        let mut seen = vec![cut(&poly, |c| c.clip.w - NEAR)];
+        for hider in hiders {
+            let mut rest = Vec::with_capacity(seen.len());
+            for poly in seen {
+                hider.rest(poly, &mut rest);
+            }
+            seen = rest;
+        }
         let mut out = Vec::new();
-        for i in 2..poly.len() {
-            self.split([poly[0], poly[i - 1], poly[i]], tolerance, 0, &mut out);
+        for poly in &seen {
+            for i in 2..poly.len() {
+                self.split([poly[0], poly[i - 1], poly[i]], tolerance, 0, &mut out);
+            }
         }
         out
     }
@@ -547,7 +667,7 @@ impl MapProjection {
 #[derive(Debug, Clone, Copy)]
 struct Corner {
     clip: Vec4,
-    height: f32,
+    at: Vec3,
     uv: [f32; 2],
     shade: f32,
 }
@@ -557,7 +677,7 @@ impl Corner {
         let mix = |a: f32, b: f32| a + (b - a) * t;
         Self {
             clip: self.clip.lerp(to.clip, t),
-            height: mix(self.height, to.height),
+            at: self.at.lerp(to.at, t),
             uv: [mix(self.uv[0], to.uv[0]), mix(self.uv[1], to.uv[1])],
             shade: mix(self.shade, to.shade),
         }
@@ -758,6 +878,77 @@ mod tests {
         near(c[2].0, [522.0, 20.0, 50.0]);
     }
 
+    /// `client.dll` `0x100548d0` and `0x100556a0`.
+    #[test]
+    fn things_take_the_first_free_place_until_the_map_was_drawn_after_their_time() {
+        let icon = |x: f32| MapIcon {
+            sprite: MapSprite::Player,
+            origin: Vec3::new(x, 0.0, 0.0),
+            angles: Vec3::ZERO,
+            player: None,
+        };
+        let order = |l: &MapList| l.icons().map(|i| i.origin.x).collect::<Vec<_>>();
+        let mut list = MapList::default();
+        // A dead player for four seconds, two living ones for this picture.
+        list.add(1, icon(1.0), 14.0);
+        list.add(2, icon(2.0), 9.0);
+        list.add(3, icon(3.0), 9.0);
+        list.follow(3, Vec3::new(33.0, 0.0, 0.0), Vec3::ZERO);
+        assert_eq!(order(&list), [1.0, 2.0, 33.0]);
+        list.drawn(10.0);
+        list.add(2, icon(2.0), 13.0);
+        assert_eq!(order(&list), [1.0, 2.0]);
+        list.drawn(14.5);
+        list.add(5, icon(5.0), 13.5);
+        assert_eq!(order(&list), [5.0]);
+        // Not drawn: the list runs full, and a death finds no place.
+        for _ in 0..200 {
+            list.add(2, icon(2.0), 13.0);
+        }
+        list.add(1, icon(1.0), 18.0);
+        assert_eq!(list.icons().count(), MAP_PLACES);
+        assert!(!order(&list).contains(&1.0));
+        list.drawn(15.0);
+        assert_eq!(list.icons().count(), 0);
+    }
+
+    /// What is behind a piece in the depth buffer is cut out, what is before or beside it stays.
+    #[test]
+    fn a_hider_covers_what_lies_behind_it() {
+        let view = MapView {
+            eye: Vec3::new(0.0, 0.0, 400.0),
+            angles: Vec3::new(90.0, 0.0, 0.0),
+            scale: 1.0,
+        };
+        let square = |half: f32, z: f32| {
+            let at = |x: f32, y: f32| (Vec3::new(x * half, y * half, z), [0.0; 2]);
+            Patch::plain(vec![
+                at(1.0, 1.0),
+                at(1.0, -1.0),
+                at(-1.0, -1.0),
+                at(-1.0, 1.0),
+            ])
+        };
+        let projection = MapProjection::new(view, RECT, 90.0, "auto", true);
+        let hider = [Hider::new(view.eye, &square(50.0, 200.0)).unwrap()];
+        let area = |patch: &Patch, hiders: &[Hider]| -> f32 {
+            let v = projection.triangles(patch, None, hiders, 0.1);
+            let part = |t: &[ScreenVertex]| {
+                let [a, b, c] = [t[0].0, t[1].0, t[2].0];
+                ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs() * 0.5
+            };
+            v.chunks(3).map(part).sum()
+        };
+        // Half as far away it covers a square of twice its size on the plane 0.
+        assert_eq!(area(&square(90.0, 0.0), &hider), 0.0);
+        let whole = area(&square(200.0, 0.0), &[]);
+        let rest = area(&square(200.0, 0.0), &hider);
+        assert!((rest / whole - 0.75).abs() < 0.001, "{rest} {whole}");
+        for z in [200.0, 300.0] {
+            assert_eq!(area(&square(40.0, z), &hider), area(&square(40.0, z), &[]));
+        }
+    }
+
     /// `client.dll` `0x10054770`: the bomb goes before the VIP, both before the team.
     #[test]
     fn icons_show_team_vip_bomb_and_hostage() {
@@ -795,7 +986,7 @@ mod tests {
         let corners: Vec<_> = patches
             .iter()
             .filter(|p| p.1 == Edges::Shaded([1.0; 4]))
-            .flat_map(|p| projection.triangles(p, None, 0.1))
+            .flat_map(|p| projection.triangles(p, None, &[], 0.1))
             .collect();
         assert!(corners.len() > 30, "{}", corners.len());
         for t in corners.chunks(3) {
@@ -856,7 +1047,7 @@ mod tests {
         let behind = |c: &(Vec3, [f32; 2])| projection.point(c.0).is_none();
         assert!(patches.iter().any(|p| p.0.iter().any(behind)));
         let shown = |ground: Option<f32>| -> Vec<ScreenVertex> {
-            let of = |p| projection.triangles(p, ground, 0.1);
+            let of = |p| projection.triangles(p, ground, &[], 0.1);
             patches.iter().flat_map(of).collect()
         };
         let corners = shown(None);

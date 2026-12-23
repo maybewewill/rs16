@@ -518,8 +518,24 @@ fn four_samples_smooth_the_world_and_the_gun_but_not_the_hud_or_the_scope() {
     assert!(count > 1000, "the scope covers the sides: {count}");
     assert_eq!(black4, black1, "sharp in both");
 
-    // `-nomsaa` wins over the cvar and leaves its value alone.
+    // A window blends the light of the samples, the full screen their values: never brighter.
+    app.cvars.set("fullscreen", "1");
+    let full = shot(&mut app, "4");
+    if can == 4 {
+        let darker = full.iter().zip(&scope4).filter(|(f, w)| f < w).count();
+        assert!(darker > 50, "edges: {darker}");
+        assert!(
+            full.iter()
+                .zip(&scope4)
+                .all(|(f, w)| *f <= w.saturating_add(1))
+        );
+    }
+
+    // `-nomsaa` counts on the full screen only. There it wins over the cvar and leaves its value.
     app.launch.no_msaa = true;
+    app.cvars.set("fullscreen", "0");
+    let _ = shot(&mut app, "4");
+    app.cvars.set("fullscreen", "1");
     app.cvars.set("gl_msaa", "4");
     let _ = capture_frame_rgba(&mut app);
     assert_eq!(app.runtime.as_ref().unwrap().renderer.samples(), 1);

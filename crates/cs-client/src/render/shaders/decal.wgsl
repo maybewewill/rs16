@@ -1,6 +1,6 @@
 struct DecalUniforms {
     view_proj: mat4x4<f32>,
-    camera_pos: vec4<f32>,
+    camera_pos: vec4<f32>, // w = texture level offset (`lighting::lod_bias`)
     fog_color_density: vec4<f32>,
     params: vec4<f32>, // gl_overbright, unused, unused, software_mode
 };
@@ -66,7 +66,7 @@ fn fog_part(world_pos: vec3<f32>, density: f32) -> f32 {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let tex = textureSample(t_decal, s_decal, in.uv);
+    let tex = textureSampleBias(t_decal, s_decal, in.uv, u.camera_pos.w);
     let overbright = select(1.0, 2.0, u.params.x > 0.5);
     var light = textureSample(t_lightmap, s_lightmap, in.lm_uv).rgb * overbright;
     if in.lm_uv.x < 0.0 {

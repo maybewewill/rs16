@@ -540,6 +540,10 @@ const KNOWN_COMMANDS: &[(&str, &str)] = &[
     ("invprev", "Select previous weapon in inventory"),
     ("drawradar", "Show the radar"),
     ("hideradar", "Hide the radar"),
+    (
+        "gunsmoke",
+        "Turn the smoke at the muzzle of your gun on or off",
+    ),
     ("trackplayer", "Mark the watched player on the radar"),
     ("clearplayers", "Remove the marks of trackplayer"),
     (
@@ -858,6 +862,8 @@ pub struct CVarRegistry {
     /// `CHudRadar` enable byte (client.dll `this+128`, set by `drawradar` / `hideradar`); the radar
     /// is only drawn while it is `1`, and `1` after `Init`.
     radar_visible: bool,
+    /// The byte `gunsmoke` toggles (client.dll `0x1011c2a8`), 0 at the start.
+    gun_smoke: bool,
     /// The player watched last (client.dll `0x10117db4`) and those marked with `trackplayer`.
     watched_player: u8,
     tracked_players: u32,
@@ -892,6 +898,7 @@ impl CVarRegistry {
             nvg_adjust: NVG_ALPHA_DEFAULT,
             client_commands: Vec::new(),
             radar_visible: true,
+            gun_smoke: false,
             watched_player: 0,
             tracked_players: 0,
         }
@@ -915,6 +922,11 @@ impl CVarRegistry {
     /// Whether the radar is enabled (`drawradar` / `hideradar`).
     pub fn radar_visible(&self) -> bool {
         self.radar_visible
+    }
+
+    /// Whether the gun on the screen smokes (`gunsmoke`).
+    pub fn gun_smoke(&self) -> bool {
+        self.gun_smoke
     }
 
     /// The player (1-based) a spectator looks at, for `trackplayer`; 0 is nobody.
@@ -1881,6 +1893,8 @@ impl CVarRegistry {
             // `CHudRadar::Redraw` (0x1004d9e0) tests before drawing.
             "drawradar" => self.radar_visible = true,
             "hideradar" => self.radar_visible = false,
+            // client.dll 0x100515b0.
+            "gunsmoke" => self.gun_smoke = !self.gun_smoke,
             // client.dll 0x1004fdf0 / 0x1004fdb0.
             "trackplayer" => {
                 if let Some(bit @ 0..32) = u32::from(self.watched_player).checked_sub(1) {
@@ -3077,6 +3091,19 @@ mod tests {
                 "{cmd} must be completable"
             );
         }
+    }
+
+    #[test]
+    fn gunsmoke_is_off_at_the_start_and_toggles() {
+        let mut reg = CVarRegistry::new_with_defaults();
+        reg.set_forward_unknown(true);
+        assert!(!reg.gun_smoke());
+        for on in [true, false] {
+            assert!(reg.execute_script("gunsmoke").is_empty(), "not forwarded");
+            assert_eq!(reg.gun_smoke(), on);
+        }
+        assert_eq!(reg.take_client_commands(), ["gunsmoke", "gunsmoke"]);
+        assert!(CVarRegistry::known_command_names().any(|n| n == "gunsmoke"));
     }
 
     #[test]

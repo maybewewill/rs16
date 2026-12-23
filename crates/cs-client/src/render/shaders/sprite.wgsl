@@ -1,6 +1,6 @@
 struct Uniforms {
     view_proj: mat4x4<f32>,
-    camera_pos: vec4<f32>,
+    camera_pos: vec4<f32>, // w = texture level offset (`lighting::lod_bias`)
     fog_color_density: vec4<f32>,
     gamma_params: vec4<f32>, // gamma, texgamma, brightness, software_mode
 };
@@ -50,7 +50,7 @@ fn bayer4x4(p: vec2<f32>) -> f32 {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let tex = textureSample(t_frame, s_frame, in.uv);
+    let tex = textureSampleBias(t_frame, s_frame, in.uv, u.camera_pos.w);
     // The alpha test of every sprite is GL_NOTEQUAL 0 (hw.dll 0x10242cb0, set at 0x1024e680).
     if tex.a * in.color.a <= 0.0 {
         discard;

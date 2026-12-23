@@ -36,7 +36,9 @@ use glam::Vec3;
 
 use crate::chase_camera::{ChaseCamera, ChaseTarget, ChaseTrace};
 use crate::grass::{GRASS_SPRITES, GrassField, tuft_color};
-use crate::overview::{DEAD_ICON_SECONDS, MapCamera, MapFrame, MapIcon, MapSprite, MapView};
+use crate::overview::{
+    DEAD_ICON_SECONDS, MapCamera, MapFrame, MapIcon, MapList, MapSprite, MapView,
+};
 use crate::render::beam_geom::{BeamClock, entity_beam};
 use crate::render::beam_shape::{cull_box, line_box};
 use crate::render::decal_renderer::DecalSpawn;
@@ -91,6 +93,14 @@ const SMOKE_CLOUD_SPRITES: [&str; 6] = [
     "sprites/black_smoke3.spr",
     "sprites/black_smoke4.spr",
     "sprites/fast_wallpuff1.spr",
+];
+/// The sprites only `gunsmoke` shows (client.dll `0x100017D0`, kinds 3 and 4).
+const GUN_SMOKE_SPRITES: [&str; 5] = [
+    "sprites/pistol_smoke1.spr",
+    "sprites/pistol_smoke2.spr",
+    "sprites/rifle_smoke1.spr",
+    "sprites/rifle_smoke2.spr",
+    "sprites/rifle_smoke3.spr",
 ];
 /// Life of a muzzle flash sprite in seconds (`hw.dll` `0x101b3150`): one drawn frame at 100 fps
 /// and below.
@@ -1186,8 +1196,13 @@ pub struct ViewBuilder {
     chase_camera: ChaseCamera,
     /// The free overview map. The shell starts it from the overview file and moves it.
     pub map_camera: MapCamera,
-    /// Where the players of the last deaths lie: their icons on the map stay for a while.
-    dead_places: BTreeMap<u16, (Vec3, Vec3)>,
+    /// What lies on the overview map, and what of the HUD it has taken in: the deaths and the
+    /// number of resets.
+    map_list: MapList,
+    map_deaths: BTreeMap<u8, f64>,
+    map_resets: u32,
+    /// Where each player was last in the picture.
+    player_places: BTreeMap<u16, (Vec3, Vec3)>,
     /// Smoothed velocity of the player watched in-eye.
     watched_velocity: Vec3,
     /// The last move of that player.
@@ -1815,12 +1830,54 @@ impl ViewBuilder {
         view
     }
 
-    /// What lies on the overview map (`HUD_AddEntity`, `client.dll` `0x10054770`, `0x10054b00`):
-    /// the solid players, bombs and hostages of this picture, and for four seconds the dead where
-    /// they were last seen.
-    fn map_icons(&self, entities: &[VisibleEntity], hud: &HudState, out: &mut Vec<MapIcon>) {
+    /// Fills the list of the overview map: the dead when their message comes (`client.dll`
+    /// `0x10054b00`), and for a spectator with every picture the solid players, bombs and hostages
+    /// in it (`HUD_AddEntity` `0x100488d0`, `0x10054770`). A reset of the HUD empties it
+    /// (`0x10057ca0`).
+    fn map_list_frame(
+        &mut self,
+        entities: &[VisibleEntity],
+        hud: &HudState,
+        spectating: bool,
+        now: f64,
+    ) {
+        if self.map_resets != hud.hud_resets {
+            self.map_resets = hud.hud_resets;
+            self.map_list.clear();
+        }
+        let placed = || entities.iter().filter(|e| e.origin.is_finite());
+        for e in placed() {
+            if e.kind == EntityKind::Player {
+                self.player_places.insert(e.number, (e.origin, e.angles));
+            }
+            self.map_list.follow(e.number, e.origin, e.angles);
+        }
+        let mut deaths: Vec<_> = hud
+            .died
+            .iter()
+            .filter(|&(number, at)| self.map_deaths.get(number) != Some(at))
+            .collect();
+        deaths.sort_by(|a, b| a.1.total_cmp(b.1));
+        for (&number, &at) in deaths {
+            let number = u16::from(number);
+            if let Some(&(origin, angles)) = self.player_places.get(&number) {
+                let icon = MapIcon {
+                    sprite: MapSprite::Dead,
+                    origin,
+                    angles,
+                    player: Some(number),
+                };
+                self.map_list.add(number, icon, at + DEAD_ICON_SECONDS);
+            }
+        }
+        if self.map_deaths != hud.died {
+            self.map_deaths.clone_from(&hud.died);
+        }
+        if !spectating {
+            return;
+        }
         let names = &self.fx_link.borrow().names;
-        for e in entities.iter().filter(|e| e.origin.is_finite()) {
+        for e in placed() {
             let (sprite, player) = match e.kind {
                 EntityKind::Player if e.state.solid != 0 => {
                     let info = u8::try_from(e.number)
@@ -1840,38 +1897,13 @@ impl ViewBuilder {
                 }
                 _ => continue,
             };
-            out.push(MapIcon {
+            let icon = MapIcon {
                 sprite,
                 origin: e.origin,
                 angles: e.angles,
                 player,
-            });
-        }
-        out.extend(
-            self.dead_places
-                .iter()
-                .map(|(&number, &(origin, angles))| MapIcon {
-                    sprite: MapSprite::Dead,
-                    origin,
-                    angles,
-                    player: Some(number),
-                }),
-        );
-    }
-
-    /// Follows the players who died in the last four seconds while they are in the picture.
-    fn follow_dead(&mut self, entities: &[VisibleEntity], hud: &HudState, now: f64) {
-        let dead = |number: u16| {
-            u8::try_from(number)
-                .ok()
-                .and_then(|n| hud.died.get(&n))
-                .is_some_and(|at| (0.0..=DEAD_ICON_SECONDS).contains(&(now - at)))
-        };
-        self.dead_places.retain(|&number, _| dead(number));
-        for e in entities {
-            if e.kind == EntityKind::Player && e.origin.is_finite() && dead(e.number) {
-                self.dead_places.insert(e.number, (e.origin, e.angles));
-            }
+            };
+            self.map_list.add(e.number, icon, now - 1.0);
         }
     }
 
@@ -1893,7 +1925,10 @@ impl ViewBuilder {
             demo_gun: Vec3::ZERO,
             chase_camera: ChaseCamera::default(),
             map_camera: MapCamera::default(),
-            dead_places: BTreeMap::new(),
+            map_list: MapList::default(),
+            map_deaths: BTreeMap::new(),
+            map_resets: 0,
+            player_places: BTreeMap::new(),
             watched_velocity: Vec3::ZERO,
             watched_move: None,
             last_entity_time: None,
@@ -2142,7 +2177,7 @@ impl ViewBuilder {
         for sprite in WALL_PUFF_SPRITES {
             let _ = register_client_model_slot(&mut self.client_models, sprite);
         }
-        for sprite in SMOKE_CLOUD_SPRITES {
+        for sprite in SMOKE_CLOUD_SPRITES.into_iter().chain(GUN_SMOKE_SPRITES) {
             let _ = register_client_model_slot(&mut self.client_models, sprite);
         }
         for raw in userinfos.values() {
@@ -3126,9 +3161,10 @@ impl ViewBuilder {
                 }
             }
         }
-        self.follow_dead(&emitted.entities, &fx.hud, now);
+        self.map_list_frame(&emitted.entities, &fx.hud, observer_mode != 0, now);
         if out.map.main.is_some() || out.map.inset.is_some() {
-            self.map_icons(&emitted.entities, &fx.hud, &mut out.map.icons);
+            out.map.icons.extend(self.map_list.icons().cloned());
+            self.map_list.drawn(now);
             // The cone (`0x10055750`) stands at the camera that the map does not show.
             if pip != 0 {
                 out.map.cone = match (observer_mode, target_pose) {
@@ -6790,6 +6826,75 @@ mod tests {
             .update(clock, world, &mut FxRandom::new(1), sounds);
     }
 
+    /// The smoke of `gunsmoke` with the files of the game: it lives as long as its frames take at
+    /// 35 a second, and the first picture that can show it does.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn installed_gun_smoke_sprites_are_drawn_from_the_first_picture() {
+        use cs_clientcore::tempents::{RetailSmoke, SmokeCloudConfig, puff_kind};
+
+        let Ok(vfs) = Vfs::discover(None, cs_vfs::VfsConfig::default()) else {
+            eprintln!("SKIPPED: no game directory (set CS16_GAMEDIR)");
+            return;
+        };
+        let frames = |path| GoldSrcSprite::load(&vfs, path).unwrap().entries.len();
+        let frames = GUN_SMOKE_SPRITES.map(frames);
+        assert!(frames.iter().all(|n| *n > 1), "{frames:?}");
+        let world = MapFxWorld::new(None, Some(vfs.clone()), Rc::default());
+        let mut fx = ClientEffects::with_seed(1);
+        for i in 0..40 {
+            let puff = RetailSmoke {
+                origin: Vec3::new(50.0, 1.0, 2.0),
+                direction: Vec3::X,
+                speed: 0,
+                scale: 0.3,
+                grey: 20,
+                kind: [puff_kind::PISTOL_SMOKE, puff_kind::RIFLE_SMOKE][i % 2],
+                base_velocity: None,
+                wobble: false,
+                framerate: 35.0,
+            };
+            let (cfg, rng) = (SmokeCloudConfig::default(), &mut FxRandom::new(i as u64));
+            assert!(fx.tempents.spawn_retail_smoke(puff, cfg, &world, rng, 1.0));
+        }
+        let mut want = BTreeMap::new();
+        for smoke in fx.tempents.active() {
+            let ModelRef::Client(name) = smoke.model else {
+                panic!("{:?}", smoke.model);
+            };
+            let n = GUN_SMOKE_SPRITES.iter().position(|s| *s == name).unwrap();
+            let life = (smoke.die - 1.0) * 35.0;
+            assert!(
+                life > 1.0 && life <= frames[n] as f64 + 0.01,
+                "{name} {life}"
+            );
+            *want.entry(name.to_string()).or_insert(0) += 1;
+        }
+        assert_eq!(want.len(), GUN_SMOKE_SPRITES.len());
+
+        step_tempents(&mut fx, &world, 1.01);
+        let mut builder = ViewBuilder::new();
+        let (picture, _) = builder.build_parts(
+            &PrecacheTables::default(),
+            &mut fx,
+            &BTreeMap::new(),
+            None,
+            None,
+            None,
+            Default::default(),
+            Vec::new(),
+            Vec3::ZERO,
+            &inputs(1.01),
+        );
+        let lists = crate::render::scene::build_draw_lists(&picture.scene, &builder.models);
+        let mut drawn = BTreeMap::new();
+        for sprite in &lists.sprites {
+            let name = builder.models.get(sprite.model).unwrap().name.clone();
+            *drawn.entry(name).or_insert(0) += 1;
+        }
+        assert_eq!(drawn, want);
+    }
+
     #[test]
     fn occluded_glow_entity_and_te_glowsprite_are_suppressed_while_unoccluded_remains() {
         use cs_assets::bsp::{BspMap, BspModel, Leaf, LightmapAtlas, Node, Plane};
@@ -10081,7 +10186,21 @@ mod tests {
         assert_eq!(icons(&mut fx, 2.0, &[body.clone()]), [dead]);
         // Not in the picture any more, but still where it was seen.
         assert_eq!(icons(&mut fx, 5.9, &[]), [dead]);
-        assert_eq!(icons(&mut fx, 6.1, &[body]), []);
+        // The places are cleared after the map was drawn, so its last picture is a late one.
+        assert_eq!(icons(&mut fx, 6.1, &[body.clone()]), [dead]);
+        assert_eq!(icons(&mut fx, 6.2, &[body.clone()]), []);
+        // While the spectator looks at the world the list runs full with the living, and the next
+        // picture of the map shows them all.
+        body.state.solid = 2;
+        let mut world = |now: f64, mode: i32| {
+            let at = [mode, 3, 0];
+            let fv = observer_frame_at(&mut builder, &mut fx, now, &[body.clone()], at, false, own);
+            fv.map.icons.len()
+        };
+        for i in 0..200 {
+            assert_eq!(world(7.0 + f64::from(i) * 0.01, 2), 0);
+        }
+        assert_eq!([world(9.5, 6), world(9.6, 6)], [128, 1]);
     }
 
     /// `client.dll` `0x1006bdb0` puts the client's own view angles back after every picture: when

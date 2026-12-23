@@ -1,6 +1,6 @@
 struct Uniforms {
     view_proj: mat4x4<f32>,
-    camera_pos: vec4<f32>,        // xyz = camera world pos
+    camera_pos: vec4<f32>,        // xyz = camera world pos, w = texture level offset (`lighting::lod_bias`)
     fog_color_density: vec4<f32>, // rgb = 0..1 fog color, w = fog density (see fog_part, 0 = off)
     fog_translucent: vec4<f32>,   // the same for the translucent brush entities
     gamma_params: vec4<f32>,      // x = gamma, y = texgamma, z = brightness, w = software_mode
@@ -178,7 +178,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         uv.x = uv.x + scroll;
     }
 
-    let albedo = textureSample(t_diffuse, s_diffuse, uv);
+    let albedo = textureSampleBias(t_diffuse, s_diffuse, uv, u.camera_pos.w);
     let ent_mode = i32(ent.params.x);
     let ent_flags = u32(ent.params.w + 0.5);
     if ent_mode == 3 {
@@ -247,6 +247,6 @@ var<uniform> detail_scale: vec4<f32>;
 
 @fragment
 fn fs_detail(in: VsOut) -> @location(0) vec4<f32> {
-    let d = textureSample(t_diffuse, s_diffuse, in.uv * detail_scale.xy);
+    let d = textureSampleBias(t_diffuse, s_diffuse, in.uv * detail_scale.xy, u.camera_pos.w);
     return vec4<f32>(d.rgb, 1.0);
 }

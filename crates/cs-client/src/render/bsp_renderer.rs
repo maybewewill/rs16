@@ -17,7 +17,7 @@ use wgpu::util::DeviceExt;
 use crate::render::fog::{FogApplication, fog_uniform};
 use crate::render::lighting::{
     GpuLightsUniform, TextureFilterMode, TextureKind, TextureUploadConfig, create_sampler,
-    upload_rgba_texture_mipmapped_with_config,
+    lod_bias, upload_rgba_texture_mipmapped_with_config,
 };
 use crate::render::scene::{BrushDraw, EntRenderMode};
 use crate::render::sky_bounds::{Frustum, WorldWater};
@@ -122,6 +122,43 @@ struct BspUniforms {
     fog_translucent: [f32; 4],
     gamma_params: [f32; 4], // gamma, texgamma, brightness, software_mode
     misc_params: [f32; 4],  // time_sec, debug_mode, wave_height, _pad
+}
+
+/// A detail texture of the map, ready to draw.
+struct Detail {
+    view: wgpu::TextureView,
+    scale: wgpu::Buffer,
+    bind: wgpu::BindGroup,
+}
+
+impl Detail {
+    fn new(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        view: wgpu::TextureView,
+        scale: wgpu::Buffer,
+    ) -> Self {
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bsp_detail_bg"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: scale.as_entire_binding(),
+                },
+            ],
+        });
+        Self { view, scale, bind }
+    }
 }
 
 /// Parameters passed to [`BspRenderer::draw`] for world and brush entity shading.
@@ -497,7 +534,7 @@ struct UploadedMap {
     tex_views: Vec<wgpu::TextureView>,
     tex_bgs: Vec<wgpu::BindGroup>,
     /// Detail-texture bind group per map texture (`<map>_detail.txt`), `None` = no detail.
-    detail_bgs: Vec<Option<wgpu::BindGroup>>,
+    details: Vec<Option<Detail>>,
     model_batches: Vec<Vec<usize>>,
     pvs_data: BspPvsData,
     world_vbuf: wgpu::Buffer,
@@ -529,6 +566,8 @@ pub struct BspRenderer {
     detail_layout: wgpu::PipelineLayout,
     detail_bgl: wgpu::BindGroupLayout,
     detail_sampler: wgpu::Sampler,
+    /// See [`crate::render::lighting::lod_bias`].
+    lod_bias: f32,
     detail_enabled: bool,
     color_format: wgpu::TextureFormat,
     msaa_samples: u32,
@@ -754,6 +793,7 @@ impl BspRenderer {
             detail_layout,
             detail_bgl,
             detail_sampler,
+            lod_bias: 0.0,
             detail_enabled: false,
             color_format,
             msaa_samples,
@@ -846,7 +886,7 @@ impl BspRenderer {
     pub fn detail_texture_count(&self) -> usize {
         self.uploaded
             .as_ref()
-            .map_or(0, |m| m.detail_bgs.iter().flatten().count())
+            .map_or(0, |m| m.details.iter().flatten().count())
     }
 
     /// Binds the detail textures of `<map>_detail.txt` to the uploaded map's textures (matched
@@ -861,12 +901,12 @@ impl BspRenderer {
             return;
         };
         let tables = map.cached_gamma_tables.clone();
-        let mut bgs: Vec<Option<wgpu::BindGroup>> = Vec::with_capacity(map.textures_raw.len());
+        let mut bound = Vec::with_capacity(map.textures_raw.len());
         for tex in &map.textures_raw {
             let found = details
                 .iter()
                 .find(|d| d.mapping.texture.eq_ignore_ascii_case(&tex.name));
-            bgs.push(found.map(|d| {
+            bound.push(found.map(|d| {
                 let view = upload_rgba_texture_mipmapped_with_config(
                     device,
                     queue,
@@ -887,27 +927,10 @@ impl BspRenderer {
                     ]),
                     usage: wgpu::BufferUsages::UNIFORM,
                 });
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some(&d.mapping.detail),
-                    layout: &self.detail_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(&self.detail_sampler),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: scale.as_entire_binding(),
-                        },
-                    ],
-                })
+                Detail::new(device, &self.detail_bgl, &self.detail_sampler, view, scale)
             }));
         }
-        map.detail_bgs = bgs;
+        map.details = bound;
     }
 
     pub fn set_texture_filter(
@@ -923,7 +946,20 @@ impl BspRenderer {
         self.filter_mode = mode;
         self.anisotropy = aniso;
         self.active_sampler = create_sampler(device, "bsp_tex_sampler", mode, aniso, false);
+        self.detail_sampler = create_sampler(device, "bsp_detail_sampler", mode, aniso, false);
+        self.lod_bias = lod_bias(device, mode, aniso);
         if let Some(map) = &mut self.uploaded {
+            for detail in &mut map.details {
+                *detail = detail.take().map(|d| {
+                    Detail::new(
+                        device,
+                        &self.detail_bgl,
+                        &self.detail_sampler,
+                        d.view,
+                        d.scale,
+                    )
+                });
+            }
             map.tex_bgs = map
                 .tex_views
                 .iter()
@@ -1129,7 +1165,7 @@ impl BspRenderer {
             tex_anim: map.build_texture_anim_table(),
             tex_views,
             tex_bgs,
-            detail_bgs: Vec::new(),
+            details: Vec::new(),
             model_batches: group_batches_by_model(&map.batches),
             pvs_data: BspPvsData::from_map(map),
             world_vbuf,
@@ -1617,7 +1653,7 @@ impl BspRenderer {
                 params.camera_pos.x,
                 params.camera_pos.y,
                 params.camera_pos.z,
-                1.0,
+                self.lod_bias,
             ],
             fog_color_density: fog_uniform(params.fog, FogApplication::Mix),
             fog_translucent: fog_uniform(params.map_fog, FogApplication::Mix),
@@ -1768,7 +1804,7 @@ impl BspRenderer {
         let Some(map) = &self.uploaded else {
             return 0;
         };
-        if !self.detail_enabled || map.detail_bgs.iter().all(Option::is_none) {
+        if !self.detail_enabled || map.details.iter().all(Option::is_none) {
             return 0;
         }
         pass.set_pipeline(&self.detail_pipeline);
@@ -1783,7 +1819,7 @@ impl BspRenderer {
                     continue;
                 }
                 let resolved = map.tex_anim.resolve(tex_idx, params.time_sec, 0.0);
-                if let Some(Some(bg)) = map.detail_bgs.get(resolved) {
+                if let Some(Some(Detail { bind: bg, .. })) = map.details.get(resolved) {
                     pass.set_bind_group(1, bg, &[]);
                     pass.draw_indexed(first..first + count, 0, 0..1);
                     calls += 1;
@@ -1803,7 +1839,7 @@ impl BspRenderer {
             let resolved = map
                 .tex_anim
                 .resolve(batch.texture_index, params.time_sec, 0.0);
-            if let Some(Some(bg)) = map.detail_bgs.get(resolved) {
+            if let Some(Some(Detail { bind: bg, .. })) = map.details.get(resolved) {
                 pass.set_bind_group(1, bg, &[]);
                 pass.draw_indexed(
                     batch.first_index..batch.first_index + batch.index_count,

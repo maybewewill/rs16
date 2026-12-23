@@ -19,6 +19,7 @@ pub mod mdl_renderer;
 pub mod particles;
 #[cfg(feature = "rtx")]
 pub mod rtx;
+mod sample_blend;
 pub mod scene;
 pub mod screen_fade;
 pub mod sky_bounds;
@@ -128,6 +129,11 @@ pub const DEFAULT_PREWARM_SPRITES: &[&str] = &[
     "sprites/black_smoke2.spr",
     "sprites/black_smoke3.spr",
     "sprites/black_smoke4.spr",
+    "sprites/pistol_smoke1.spr",
+    "sprites/pistol_smoke2.spr",
+    "sprites/rifle_smoke1.spr",
+    "sprites/rifle_smoke2.spr",
+    "sprites/rifle_smoke3.spr",
     "sprites/gas_puff_01.spr",
     "sprites/smokepuff.spr",
     "sprites/blood.spr",
@@ -272,6 +278,9 @@ pub struct RenderSettings<'a> {
     pub texture_mode: TextureFilterMode,
     pub anisotropy: u16,
     pub msaa_samples: u32,
+    /// The original blends the samples of a pixel itself on the full screen and leaves it to the
+    /// graphics driver in a window (see [`sample_blend`]).
+    pub fullscreen: bool,
     pub software_mode: bool,
     pub r_vis: bool,
     pub r_decals: usize,
@@ -302,6 +311,7 @@ impl Default for RenderSettings<'static> {
             texture_mode: TextureFilterMode::LinearMipmapLinear,
             anisotropy: 1,
             msaa_samples: 1,
+            fullscreen: false,
             software_mode: false,
             r_vis: true,
             r_decals: 1024,
@@ -469,6 +479,8 @@ pub struct Renderer {
     /// The picture texture (`present_tex` or `offscreen_tex`) holds a finished frame.
     picture_kept: bool,
     last_picture: last_picture::LastPicture,
+    /// Blends the samples of a frame; without it the passes do (see [`sample_blend`]).
+    sample_blend: Option<sample_blend::SampleBlend>,
     supported_present_modes: Vec<wgpu::PresentMode>,
     depth_view: wgpu::TextureView,
     msaa_samples: u32,
@@ -888,6 +900,7 @@ impl Renderer {
         let config_format = config.format;
         let screen_fade = screen_fade::ScreenFadeRenderer::new(&device, format);
         let last_picture = last_picture::LastPicture::new(&device, format);
+        let sample_blend = sample_blend::SampleBlend::new(&device, format);
         let msaa_samples = 1;
         let depth_view = create_depth_view(&device, config.width, config.height, msaa_samples);
         let bsp = BspRenderer::new(&device, format);
@@ -939,6 +952,7 @@ impl Renderer {
             present_tex: None,
             picture_kept: false,
             last_picture,
+            sample_blend,
             loaded_map: None,
             world_collision: None,
             map_wave_height: 0.0,
@@ -1949,6 +1963,7 @@ impl Renderer {
 
         let filter_mode = settings.texture_mode;
         let aniso = settings.anisotropy.clamp(1, 16);
+        let blend_light = self.sample_blend.is_some() && !settings.fullscreen;
         self.bsp
             .set_texture_filter(&self.device, filter_mode, aniso);
         self.skybox.set_texture_filter(&self.device, filter_mode);
@@ -2381,7 +2396,7 @@ impl Renderer {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: world_color_view,
                     depth_slice: None,
-                    resolve_target: world_resolve,
+                    resolve_target: world_resolve.filter(|_| !blend_light),
                     ops: wgpu::Operations {
                         load: world_load,
                         store: wgpu::StoreOp::Store,
@@ -2630,7 +2645,7 @@ impl Renderer {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: vm_color_view,
                     depth_slice: None,
-                    resolve_target: vm_resolve,
+                    resolve_target: vm_resolve.filter(|_| !blend_light),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
@@ -2650,6 +2665,28 @@ impl Renderer {
             pass.set_viewport(vx, vy, vw, vh, 0.0, 0.3);
             pass.set_scissor_rect(vx as u32, vy as u32, vw as u32, vh as u32);
             frame_stats.mdl_draw_calls += self.mdl_view.draw_counted(&mut pass, vm_pass_data);
+        }
+
+        if blend_light && let Some(blend) = &self.sample_blend {
+            #[allow(unused_mut)]
+            let mut picked = None;
+            if inset_pass {
+                picked = Some((
+                    self.inset.as_ref().and_then(|t| t.msaa_view.as_ref()),
+                    &view,
+                ));
+            }
+            #[cfg(feature = "fsr")]
+            if picked.is_none()
+                && use_fsr
+                && let Some((color, msaa, _)) = self.fsr.scene_views()
+            {
+                picked = Some((msaa, color));
+            }
+            if let (Some(frame), picture) = picked.unwrap_or((self.msaa_color_view.as_ref(), &view))
+            {
+                blend.blend(&self.device, &mut encoder, frame, picture);
+            }
         }
 
         // 3b. Optional AMD FidelityFX Super Resolution 1.0 (EASU + RCAS) upscale pass (`r_fsr 1`).
@@ -2964,7 +3001,7 @@ fn create_msaa_color_view(
         sample_count: samples.max(1),
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: sample_blend::target_usage(device),
         view_formats: &[],
     });
     tex.create_view(&wgpu::TextureViewDescriptor::default())

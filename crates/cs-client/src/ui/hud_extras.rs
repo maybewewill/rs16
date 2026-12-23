@@ -17,7 +17,7 @@ use egui::{Color32, Pos2, Rect, Stroke, TextureHandle, Vec2};
 use glam::Vec3;
 
 use crate::overview::{
-    MapFrame, MapGround, MapProjection, MapSprite, MapView, Patch, cone_patch, icon_patch,
+    Hider, MapFrame, MapGround, MapProjection, MapSprite, MapView, Patch, cone_patch, icon_patch,
     layer_patches, line_patches, name_anchor,
 };
 use crate::render::scene::angle_vectors;
@@ -137,10 +137,11 @@ fn paint_patches(
     color: Color32,
     patches: &[Patch],
     ground: Option<f32>,
+    hiders: &[Hider],
 ) {
     let mut mesh = egui::Mesh::with_texture(texture.id());
     for patch in patches {
-        for (pos, uv, shade) in projection.triangles(patch, ground, MAP_TOLERANCE) {
+        for (pos, uv, shade) in projection.triangles(patch, ground, hiders, MAP_TOLERANCE) {
             mesh.indices.push(mesh.vertices.len() as u32);
             // With the border comes less of the colour and less alpha, and the blend then takes
             // the alpha times that colour.
@@ -164,9 +165,11 @@ fn paint_patches(
     }
 }
 
-/// The overview map as `view` sees it: the ground, the camera cone, and the icons with their lines
-/// from the lowest to the highest (`client.dll` `0x10056240`, `0x10055750`). What lies below the
-/// ground is hidden from above, as by retail's depth test.
+/// The overview map as `view` sees it: the ground, the icons in the order of the list, each
+/// player's with the line below it, and the camera cone (`client.dll` `0x10056240`, `0x10055750`).
+/// What lies below the ground is hidden from above, as by retail's depth test. The icons are in the
+/// depth buffer too, but only up to the first player's: the line turns the writing off
+/// (`hw.dll` `0x101fb100`), and from there on a later one is always on top.
 pub fn draw_map(
     painter: &egui::Painter,
     view: MapView,
@@ -194,6 +197,7 @@ pub fn draw_map(
             Color32::WHITE,
             &patches,
             None,
+            &[],
         );
     }
     // Added to the picture: the colour with no alpha.
@@ -201,30 +205,43 @@ pub fn draw_map(
         let c = |v: f32| (v * brightness * 255.0).round() as u8;
         Color32::from_rgba_premultiplied(c(1.0), c(0.627_45), 0, 0)
     };
-    if let (Some((at, yaw)), Some(texture)) = (frame.cone, &sprites.cone) {
-        let cone = [cone_patch(at, yaw, scale)];
-        paint_patches(&painter, &projection, texture, orange(1.0), &cone, ground);
+    let mut hiders = Vec::new();
+    let paint = |texture: &TextureHandle, color: Color32, patches: &[Patch], hiders: &[Hider]| {
+        paint_patches(
+            &painter,
+            &projection,
+            texture,
+            color,
+            patches,
+            ground,
+            hiders,
+        );
+    };
+    let mut writes_depth = true;
+    for icon in &frame.icons {
+        let Some(texture) = sprites.icons.get(&icon.sprite) else {
+            continue;
+        };
+        let quad = icon_patch(icon, scale);
+        paint(
+            texture,
+            Color32::WHITE,
+            std::slice::from_ref(&quad),
+            &hiders,
+        );
+        if writes_depth {
+            hiders.extend(Hider::new(view.eye, &quad));
+        }
+        if icon.player.is_some() {
+            writes_depth = false;
+            if let Some(texture) = &sprites.line {
+                let line = line_patches(icon, scale, height);
+                paint(texture, orange(0.3), &line, &hiders);
+            }
+        }
     }
-    let mut icons: Vec<_> = frame.icons.iter().collect();
-    icons.sort_by(|a, b| a.origin.z.total_cmp(&b.origin.z));
-    for icon in icons {
-        if icon.player.is_some()
-            && let Some(texture) = &sprites.line
-        {
-            let line = line_patches(icon, scale, height);
-            paint_patches(&painter, &projection, texture, orange(0.3), &line, ground);
-        }
-        if let Some(texture) = sprites.icons.get(&icon.sprite) {
-            let quad = [icon_patch(icon, scale)];
-            paint_patches(
-                &painter,
-                &projection,
-                texture,
-                Color32::WHITE,
-                &quad,
-                ground,
-            );
-        }
+    if let (Some((at, yaw)), Some(texture)) = (frame.cone, &sprites.cone) {
+        paint(texture, orange(1.0), &[cone_patch(at, yaw, scale)], &hiders);
     }
 }
 
@@ -665,7 +682,7 @@ mod tests {
 
     /// `client.dll` `0x10056240`, `0x10055750`: what is drawn, in which order and colour.
     #[test]
-    fn the_map_is_drawn_from_the_ground_up() {
+    fn the_map_is_drawn_in_the_order_of_its_list() {
         use crate::overview::{MapCamera, MapIcon};
         let ctx = egui::Context::default();
         let texture = |name: &str| {
@@ -696,6 +713,8 @@ mod tests {
             icons: vec![
                 icon(MapSprite::Terrorist, 100.0, Some(2)),
                 icon(MapSprite::Bomb, 0.0, None),
+                // Higher than the first, which hides its own line and all but the top of this one.
+                icon(MapSprite::CounterTerrorist, 150.0, Some(3)),
                 // Below the map: hidden.
                 icon(MapSprite::Hostage, -500.0, None),
             ],
@@ -733,17 +752,18 @@ mod tests {
         let icon_of = |s: MapSprite| (sprites.icons[&s].id(), Color32::WHITE);
         let mut want = vec![
             (picture.id(), Color32::WHITE),
-            // Orange, added to the picture: no alpha.
-            (
-                sprites.cone.as_ref().unwrap().id(),
-                Color32::from_rgba_premultiplied(255, 160, 0, 0),
-            ),
+            icon_of(MapSprite::Terrorist),
             icon_of(MapSprite::Bomb),
+            icon_of(MapSprite::CounterTerrorist),
+            // Orange, added to the picture: no alpha.
             (
                 sprites.line.as_ref().unwrap().id(),
                 Color32::from_rgba_premultiplied(77, 48, 0, 0),
             ),
-            icon_of(MapSprite::Terrorist),
+            (
+                sprites.cone.as_ref().unwrap().id(),
+                Color32::from_rgba_premultiplied(255, 160, 0, 0),
+            ),
         ];
         assert_eq!(drawn("with", Some(&picture)), want);
         want[0].0 = sprites.tile.as_ref().unwrap().id();
