@@ -399,6 +399,8 @@ fn gap_113_grenade_pullpin_throw_draw_predicted_for_he_flash_and_smoke() {
 #[test]
 fn gap_113_c4_arming_freezes_speed_plays_anims_and_cancels_on_release_or_zone_exit() {
     let mut c4 = LocalState::default();
+    // `clientdata.vuser4`: the server counts the bomb as a round of its ammo type.
+    c4.vuser[3] = Vec3::new(14.0, 1.0, 0.0);
     c4.iuser[2] = PLAYER_CAN_SHOOT | PLAYER_IN_BOMB_ZONE;
     c4.maxspeed = 250.0;
     let mut ex = BTreeMap::new();
@@ -482,6 +484,8 @@ fn gap_113_c4_arming_freezes_speed_plays_anims_and_cancels_on_release_or_zone_ex
 #[test]
 fn gap_113_c4_plant_completion_cancel_before_drop_idle_and_zone_refusal() {
     let mut c4 = LocalState::default();
+    // `clientdata.vuser4`: the server counts the bomb as a round of its ammo type.
+    c4.vuser[3] = Vec3::new(14.0, 1.0, 0.0);
     c4.iuser[2] = PLAYER_CAN_SHOOT; // NOT in bomb zone initially
     c4.maxspeed = 250.0;
     let mut ex = BTreeMap::new();
@@ -584,7 +588,8 @@ fn gap_113_c4_plant_completion_cancel_before_drop_idle_and_zone_refusal() {
         "cancel-before-drop must return to seq 0 (not seq 1)"
     );
 
-    // 4. C4 idle sequence (`!c4_arming && m_fl_time_weapon_idle <= 0.0`) emits seq 0 and resets 20s timer.
+    // 4. C4 idle sequence (`!c4_arming && m_fl_time_weapon_idle <= 0.0`) emits seq 1, then 0, and
+    //    resets the 20 s timer (client.dll `0x10017750`).
     anims.clear();
     c4.weapon
         .weapons
@@ -594,8 +599,8 @@ fn gap_113_c4_plant_completion_cancel_before_drop_idle_and_zone_refusal() {
     step(&mut c4, &mut ex, 0, 0, 50, true, &mut anims);
     assert_eq!(
         anims,
-        vec![PredictedViewAnim { seq: 0, body: 0 }],
-        "C4 idle must emit seq 0"
+        [1, 0].map(|seq| PredictedViewAnim { seq, body: 0 }),
+        "C4 idle must emit seq 1 and 0"
     );
     let idle_after = c4.weapon.weapons[&c4_key].m_fl_time_weapon_idle;
     assert!(

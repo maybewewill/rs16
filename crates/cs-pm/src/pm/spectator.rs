@@ -10,13 +10,19 @@ use super::types::PmCtx;
 ///
 /// `OBS_ROAMING` flies freely (extra friction `friction * 1.5`, a `double` product stored into a
 /// `real_t`; acceleration capped by `spectatormaxspeed`); every other mode copies the origin and
-/// angles of the physent whose `info == iuser2` and zeroes the velocity. The `CLIENT_DLL`
-/// `iJumpSpectator` branch and the `REGAMEDLL_ADD`/`REGAMEDLL_FIXES` parts are not ported.
+/// angles of the physent whose `info == iuser2` and zeroes the velocity. The `REGAMEDLL_ADD` and
+/// `REGAMEDLL_FIXES` parts are not ported.
 ///
 /// Quirks kept: `forward` and `right` are normalised in place in `pmove`; a command that cannot
 /// add speed (`addspeed <= 0`) returns before the move, so the origin does not change that frame.
 pub(crate) fn pm_spectator_move(c: &mut PmCtx<'_>) {
     if c.pm.iuser1 == OBS_ROAMING {
+        // client.dll `0x100623f0`; the server has no such branch.
+        if let Some(spot) = c.sh.jump_spectator.take() {
+            c.pm.origin = spot;
+            c.pm.velocity = Vec3::ZERO;
+            return;
+        }
         let params = RoamParams {
             fmove: c.pm.cmd.forwardmove,
             smove: c.pm.cmd.sidemove,

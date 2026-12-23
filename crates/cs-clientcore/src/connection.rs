@@ -377,6 +377,8 @@ pub struct Connection<T: PacketTransport> {
     demo_commands: Vec<String>,
     /// `scr_fov`: the field of view the HUD gave back in the last frame.
     demo_fov: f32,
+    /// The last picture had the own player in it (`CL_IsThirdPerson`).
+    picture_from_outside: bool,
     /// A recording that ended with the connection, until the shell takes it.
     finished_demo: Option<Vec<u8>>,
     /// What the last drawn picture leaves for the network frames of a demo.
@@ -473,6 +475,7 @@ impl<T: PacketTransport> Connection<T> {
             demo_starting: false,
             demo_commands: Vec::new(),
             demo_fov: DEFAULT_FOV,
+            picture_from_outside: false,
             picture: no_picture(),
             finished_demo: None,
             record_fullupdate_pending: false,
@@ -593,6 +596,9 @@ impl<T: PacketTransport> Connection<T> {
         self.frametime = (now - self.now).clamp(0.0, MAX_FRAMETIME);
         self.now = now;
         self.host_frame = self.host_frame.wrapping_add(1);
+        // The last thing of the frame before (`CL_AdjustClock`, called at the end of hw.dll
+        // `0x101d43d0`): `CL_Move` sees the other players at the new time already.
+        self.frames.clock.adjust();
         self.signon_spool.begin_host_frame(now, self.host_frame);
         if let Some(rec) = self.recorder.as_mut() {
             if std::mem::take(&mut self.demo_starting) {
@@ -624,9 +630,12 @@ impl<T: PacketTransport> Connection<T> {
         }
         let zoom = f32::from(self.fx.hud.fov);
         if let Some(rec) = self.recorder.as_mut() {
-            // The own entity has the place of the client data (`HUD_TxferLocalOverrides`).
+            // `cl_entity_t::origin`. The own entity has the place of the client data
+            // (`HUD_TxferLocalOverrides`); only when the player is seen from outside
+            // `CL_LinkPlayers` (hw.dll `0x1019e5e0`) puts it where the prediction has the player.
             let origin = match self.view_entity {
-                Some(n) => self.frames.entities.get(n).map(|e| e.curstate.origin),
+                Some(n) => self.frames.entities.get(n).map(|e| e.origin),
+                None if self.picture_from_outside => Some(self.predict.prediction().simorg),
                 None => self.client_data.as_ref().map(|cd| cd.origin),
             };
             let data = DemoClientData {
@@ -643,7 +652,8 @@ impl<T: PacketTransport> Connection<T> {
     }
 
     fn receive(&mut self, now: f64) {
-        self.frames.advance(std::mem::take(&mut self.frametime));
+        let frametime = std::mem::take(&mut self.frametime);
+        self.frames.clock.advance(frametime);
         while let Some((from, data)) = self.transport.recv() {
             if from != self.server {
                 continue;
@@ -1950,6 +1960,12 @@ impl<T: PacketTransport> Connection<T> {
             .server_info
             .as_ref()
             .map_or(0, |i| i32::from(i.player_slot));
+        // client.dll `0x1005a390`: an observer whose target is itself, as in the first seconds
+        // after its death.
+        self.picture_from_outside = self
+            .client_data
+            .as_ref()
+            .is_some_and(|cd| cd.iuser1 != 0 && cd.iuser2 == playernum + 1);
         self.picture = DemoNetMsgInfo {
             // Never written.
             timestamp: 0.0,
@@ -1980,6 +1996,7 @@ impl<T: PacketTransport> Connection<T> {
     pub fn picture_from_behind(&mut self, eye: Vec3, angles: Vec3) {
         self.picture.ref_params.vieworg = eye;
         self.picture.ref_params.viewangles = angles;
+        self.picture_from_outside = true;
     }
 
     /// Parses, handles and records one inbound `svc_*` stream; true when it did not parse to
@@ -2350,14 +2367,17 @@ impl<T: PacketTransport> Connection<T> {
             }
             SvcMessage::UserMsg {
                 decoded:
-                    CsUserMsg::ResetHud
+                    decoded @ (CsUserMsg::ResetHud
                     | CsUserMsg::Hltv {
                         client: 0,
                         flags: 0,
-                    },
+                    }),
                 ..
             } => {
                 self.view_entity = None;
+                if decoded == CsUserMsg::ResetHud {
+                    self.predict.reset_observer();
+                }
             }
             // The client takes the view the server forces (`svc_setangle`), as the engine's
             // client does: the commands it sends from then on look that way.
@@ -2902,6 +2922,9 @@ impl<T: PacketTransport> Drop for Connection<T> {
 }
 
 #[cfg(test)]
+mod demo_replay;
+
+#[cfg(test)]
 mod fx_tests {
     use super::*;
     use crate::tempents::ModelRef;
@@ -3089,6 +3112,65 @@ mod fx_tests {
     fn client_frame(conn: &mut Connection<cs_transport::LoopbackEndpoint>, now: f64, bytes: &[u8]) {
         conn.begin_frame(now);
         gap121_feed(conn, now, bytes);
+    }
+
+    /// `CL_AdjustClock` (hw.dll `0x101a9350`) ends a frame, `CL_ReadPackets` (`0x101a4d50`) lets
+    /// the clock run on: between the two the new command sees where the others are.
+    #[test]
+    fn the_clock_is_adjusted_before_the_command_and_runs_on_after_it() {
+        let mut conn = connection();
+        conn.begin_frame(1.0);
+        conn.receive(1.0);
+        (conn.frames.clock.time, conn.frames.clock.timedelta) = (10.0, 0.0035);
+        conn.begin_frame(1.01);
+        assert!((conn.frames.clock.time - 9.997).abs() < 1e-9);
+        conn.receive(1.01);
+        assert!((conn.frames.clock.time - 10.007).abs() < 1e-9);
+    }
+
+    /// hw.dll `0x10197400`: the place in a demo's client data is the own entity's, which is where
+    /// the prediction has the player only when the picture showed it from outside.
+    #[test]
+    fn the_client_data_of_a_demo_has_the_place_the_picture_drew_the_player_at() {
+        let (mut conn, _) = client_in_game();
+        let server = Vec3::new(7.0, 8.0, 9.0);
+        conn.client_data = Some(GoldSrcClientData {
+            origin: server,
+            iuser1: 2,
+            iuser2: 5,
+            ..Default::default()
+        });
+        conn.start_recording("cstrike");
+        let predicted = conn.predict.prediction().simorg;
+        assert_ne!(predicted, server);
+        let own = conn.server_info().map_or(0, |i| i32::from(i.player_slot)) + 1;
+        let mut now = 110.0;
+        let mut frame = |conn: &mut Connection<_>, target: i32, behind: bool| {
+            conn.client_data.as_mut().unwrap().iuser2 = target;
+            now += 0.01;
+            conn.begin_frame(now);
+            conn.picture_drawn(DemoRefParams::default(), Vec3::ZERO, 0);
+            if behind {
+                conn.picture_from_behind(Vec3::ZERO, Vec3::ZERO);
+            }
+        };
+        assert_ne!(own, 5);
+        frame(&mut conn, 5, false); // watches another player
+        frame(&mut conn, own, false); // sees itself lie there
+        frame(&mut conn, 5, true); // third person
+        frame(&mut conn, 5, false);
+        frame(&mut conn, 5, false);
+        let demo = cs_proto48::demo::parse_demo(&conn.stop_recording().unwrap().unwrap()).unwrap();
+        let places: Vec<_> = demo.directory[1]
+            .frames
+            .iter()
+            .filter_map(|f| match &f.data {
+                cs_proto48::demo::DemoFrameData::ClientData(cd) => Some(cd.origin),
+                _ => None,
+            })
+            .collect();
+        // Every frame tells of the picture before it.
+        assert_eq!(places, [server, server, predicted, predicted, server]);
     }
 
     /// Parses one inbound stream the way `handle_netchan` does: handle it, then archive it.

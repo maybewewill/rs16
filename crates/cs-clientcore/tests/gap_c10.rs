@@ -13,10 +13,10 @@ use cs_proto48::delta::{GoldSrcClientData, GoldSrcEntityState};
 use glam::Vec3;
 use predict_support::*;
 
-fn world() -> Arc<WorldCollision> {
-    Arc::new(WorldCollision::from_bsp(&synthetic_bsp(
-        Vec::<Entity>::new(),
-    )))
+/// A map with one start, where a free observer begins (client.dll `0x10057ca0`).
+fn world(start: &str) -> Arc<WorldCollision> {
+    let start = Entity::from_pairs([("classname", "info_player_start"), ("origin", start)]);
+    Arc::new(WorldCollision::from_bsp(&synthetic_bsp(vec![start])))
 }
 
 fn frame(origin: Vec3, iuser1: i32, movetype: u8) -> Frame {
@@ -53,12 +53,23 @@ fn frame(origin: Vec3, iuser1: i32, movetype: u8) -> Frame {
 }
 
 fn run(iuser1: i32, movetype: u8, pitch_cmd: f32) -> Vec3 {
+    run_on(world("0 0 400"), 20, iuser1, movetype, pitch_cmd)
+}
+
+/// Where command `last` of a player that is at (0, 0, 400) ends.
+fn run_on(
+    world: Arc<WorldCollision>,
+    last: u32,
+    iuser1: i32,
+    movetype: u8,
+    pitch_cmd: f32,
+) -> Vec3 {
     let mut precache = PrecacheTables::default();
     precache.add(&[]);
     let spawn = Vec3::new(0.0, 0.0, 400.0);
     let f = frame(spawn, iuser1, movetype);
     let mut p = Predictor::new();
-    p.set_world(Some(world()));
+    p.set_world(Some(world));
     for seq in 1..=20u32 {
         p.set_now(f64::from(seq) * 0.01);
         let mut cmd = walk(10, IN_FORWARD, 250.0, 0.0, 0.0);
@@ -82,7 +93,20 @@ fn run(iuser1: i32, movetype: u8, pitch_cmd: f32) -> Vec3 {
         remote_is_local: false,
         intermission: false,
     });
-    p.predicted_origin(20).expect("predicted")
+    p.predicted_origin(last).expect("predicted")
+}
+
+/// client.dll `0x100623f0`: the first command as a free observer goes to the map's spot and does
+/// nothing else; the next ones fly from there. A player that walks or watches stays.
+#[test]
+fn a_free_observer_begins_at_the_maps_spot() {
+    let spot = Vec3::new(100.0, -200.0, 300.0);
+    let after = |last: u32, iuser1: i32| run_on(world("100 -200 300"), last, iuser1, 8, 0.0);
+    assert_eq!(after(1, 3), spot);
+    let later = after(20, 3);
+    assert!(later.x > spot.x + 10.0, "{later:?}");
+    assert_eq!((later.y, later.z), (spot.y, spot.z));
+    assert_eq!(after(1, 4), Vec3::new(0.0, 0.0, 400.0));
 }
 
 #[test]

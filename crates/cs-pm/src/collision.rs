@@ -1,7 +1,7 @@
 //! BSP hull collision: traces of the four GoldSrc hulls (`hull 0/1/2/3`) through the
 //! world model and brush sub-models, and point contents. Pure geometry, no game data.
 
-use cs_assets::bsp::{BspMap, BspModel, ClipNode, Face, Node, Plane, TexInfo};
+use cs_assets::bsp::{BspMap, BspModel, ClipNode, Entity, Face, Node, Plane, TexInfo};
 use glam::Vec3;
 
 pub const CONTENTS_EMPTY: i32 = -1;
@@ -273,6 +273,7 @@ pub struct WorldCollision {
     faces: Vec<SurfaceFace>,
     texinfos: Vec<SurfaceTexInfo>,
     texture_names: Vec<String>,
+    observer_spot: Vec3,
 }
 
 /// A map without any model: the stand-in for geometry that does not need the map (box hulls).
@@ -285,6 +286,7 @@ pub static NO_COLLISION: WorldCollision = WorldCollision {
     faces: Vec::new(),
     texinfos: Vec::new(),
     texture_names: Vec::new(),
+    observer_spot: Vec3::ZERO,
 };
 
 // Checked in every build: the engine, and the map collision it holds, may run on its own thread.
@@ -292,6 +294,21 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<WorldCollision>();
 };
+
+/// The spot `CHudSpectator::Reset` (client.dll `0x10057ca0`) picks: the first entity of the first
+/// of these classes the map has.
+fn observer_spot(entities: &[Entity]) -> Vec3 {
+    [
+        "trigger_camera",
+        "info_player_start",
+        "info_player_deathmatch",
+        "info_player_coop",
+    ]
+    .iter()
+    .find_map(|class| entities.iter().find(|e| e.classname() == *class))
+    .and_then(|e| e.get_vec3("origin"))
+    .unwrap_or(Vec3::ZERO)
+}
 
 impl WorldCollision {
     pub fn from_bsp(map: &BspMap) -> Self {
@@ -341,7 +358,13 @@ impl WorldCollision {
             faces,
             texinfos,
             texture_names,
+            observer_spot: observer_spot(&map.entities),
         }
+    }
+
+    /// Where the client puts a player that begins to look around as an observer.
+    pub fn observer_spot(&self) -> Vec3 {
+        self.observer_spot
     }
 
     /// Number of models, the world included.
@@ -851,7 +874,34 @@ mod tests {
             faces: Vec::new(),
             texinfos: Vec::new(),
             texture_names: Vec::new(),
+            observer_spot: Vec3::ZERO,
         }
+    }
+
+    /// client.dll `0x10057ca0` asks for the classes in this order, not in that of the map.
+    #[test]
+    fn the_observer_spot_is_a_camera_before_a_start() {
+        let entity = |class: &str, origin: &str| {
+            Entity::from_pairs([("classname", class), ("origin", origin)])
+        };
+        let mut all = vec![
+            entity("info_player_deathmatch", "1 2 3"),
+            entity("info_player_start", "4 5 6"),
+            entity("trigger_camera", "7 8 9"),
+            entity("trigger_camera", "0 0 1"),
+        ];
+        let mut spots = Vec::new();
+        for class in [
+            "",
+            "trigger_camera",
+            "info_player_start",
+            "info_player_deathmatch",
+        ] {
+            all.retain(|e| e.classname() != class);
+            spots.push(observer_spot(&all));
+        }
+        let expected = [[7.0, 8.0, 9.0], [4.0, 5.0, 6.0], [1.0, 2.0, 3.0], [0.0; 3]];
+        assert_eq!(spots, expected.map(Vec3::from_array));
     }
 
     #[test]
@@ -1089,6 +1139,7 @@ mod tests {
             faces: Vec::new(),
             texinfos: Vec::new(),
             texture_names: Vec::new(),
+            observer_spot: Vec3::ZERO,
         };
         assert_eq!(
             cyclic.geo_leaf_contents(

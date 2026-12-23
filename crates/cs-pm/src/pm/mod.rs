@@ -67,6 +67,7 @@ pub fn pm_init(materials_txt: Option<&[u8]>) -> PmShared {
         textures: materials_txt.map(TextureTable::parse).unwrap_or_default(),
         i_skip_step: 0,
         g_onladder: false,
+        jump_spectator: None,
     }
 }
 

@@ -58,7 +58,8 @@ use crate::interp::compute_player_origin;
 use crate::precache::{PrecacheEntry, PrecacheTables};
 use crate::weapons_predict::{
     PLAYER_HOLDING_SHIELD, PredictWeaponExtras, PredictedViewAnim, PredictedWeaponEvent,
-    apply_weapon_deploy_ex, run_weapon_step, view_model_for_weapon, weapon_id, weapon_step_punch,
+    apply_weapon_deploy_ex, has_weapon_step, holster, run_weapon_step, view_model_for_weapon,
+    weapon_id, weapon_step_punch,
 };
 
 /// `MAX_PREDICTION_ERROR`: a larger error is a teleport (or a pause): nothing is smoothed.
@@ -576,6 +577,7 @@ pub struct PredictInputs<'a> {
 }
 
 /// The movement prediction of the local player.
+#[derive(Clone)]
 pub struct Predictor {
     settings: PredictSettings,
     world: Option<Arc<WorldCollision>>,
@@ -622,6 +624,8 @@ pub struct Predictor {
     sent_anim: (i32, i32),
     /// The health after the last new command, to see the player come back to life.
     last_health: f32,
+    /// `iJumpSpectator`.
+    observer_jump: bool,
     crosshair_body: Option<CrosshairBody>,
     /// Next monotonic local command sequence number assigned in [`push_cmd`](Self::push_cmd).
     next_cmd_seq: u64,
@@ -714,6 +718,7 @@ impl Predictor {
             view_anims: Vec::new(),
             sent_anim: (0, 0),
             last_health: 0.0,
+            observer_jump: false,
             next_cmd_seq: 1,
             last_processed_cmd_seq: 0,
             last_step_emitted_seq: 0,
@@ -745,6 +750,13 @@ impl Predictor {
     /// player is not predicted (the server's state is shown).
     pub fn set_world(&mut self, world: Option<Arc<WorldCollision>>) {
         self.world = world;
+        self.reset_observer();
+    }
+
+    /// `CHudSpectator::Reset` (client.dll `0x10057ca0`), at the start of a map and of every life:
+    /// the first command as a free observer begins at the map's observer spot.
+    pub(crate) fn reset_observer(&mut self) {
+        self.observer_jump = true;
     }
 
     /// Whether the map's collision is known, so the player is predicted.
@@ -937,6 +949,16 @@ impl Predictor {
         }
     }
 
+    /// Test hook: where the random numbers go on from, and the foot the next step is made with.
+    #[cfg(test)]
+    pub(crate) fn set_chance(&mut self, rng: u32, other_foot: bool) {
+        self.rng = rng;
+        let frames = self.predicted_frames.iter_mut();
+        for kept in frames.chain([&mut self.carried]).flatten() {
+            kept.i_step_left ^= i32::from(other_foot);
+        }
+    }
+
     /// Test hook: keeps the `(msec, impulse)` of every step the movement runs.
     #[doc(hidden)]
     pub fn record_steps(&mut self, on: bool) {
@@ -1124,8 +1146,13 @@ impl Predictor {
         let mut lastground = self.out.lastground;
         for i in 0..self.cmds.len() {
             let (cmd, cmd_seq, runfuncs, random_seed, created_at) = {
-                let c = &self.cmds[i];
+                let c = &mut self.cmds[i];
                 let is_new = !c.processed && c.cmd_seq > self.last_processed_cmd_seq;
+                if is_new {
+                    // `frames[].senttime` (hw.dll `0x101a3a40`): the time of the frame that runs
+                    // it, which the caller may not have told yet when it handed the command over.
+                    c.created_at = self.now;
+                }
                 (
                     c.cmd.clone(),
                     c.cmd_seq,
@@ -1330,28 +1357,27 @@ impl Predictor {
         state
     }
 
-    /// `CGLOCK18::Deploy` picks one of its two draw animations each time it runs, in a replay too.
-    fn throw_glock_draw(&mut self) {
-        let second = random_in(&mut self.rng, 0, 1) == 0;
-        if let Some(glock) = self.weapon_objects.get_mut(&weapon_id::GLOCK18) {
-            glock.second_draw = second;
-        }
+    /// The Glock asks the engine for random numbers (client.dll `0x1010a150`, `0x1010a154`), each
+    /// time it draws, reloads or idles, in a replay too; the server's Glock picks its own.
+    fn throw_glock_picks(&mut self) {
+        let glock = self.weapon_objects.entry(weapon_id::GLOCK18).or_default();
+        glock.second_draw = random_in(&mut self.rng, 0, 1) == 0;
+        glock.second_reload = random_in(&mut self.rng, 0, 1) == 0;
+        glock.idle_pick = random_in(&mut self.rng, 0, 0xFFFF) as f32 / 65536.0;
     }
 
     /// The end of `HUD_WeaponsPostThink` (`client.dll` `0x10013d10`): when the animation of the
     /// state or the weapon the command began with is not what was sent last, it is sent again.
     /// After a switch that happens at the end of the command itself and once more in the next one.
-    /// The animations of this command start at `first`.
-    fn settle_view_anim(&mut self, began_with: i32, now: &WeaponState, first: usize) {
+    /// The animations of this command start at `first`, the last one is of the weapon `drawn`.
+    fn settle_view_anim(&mut self, began_with: i32, drawn: i32, anim: i32, first: usize) {
         if let Some(last) = self.view_anims[first..].last() {
-            self.sent_anim = (last.seq, now.weapon_id);
+            self.sent_anim = (last.seq, drawn);
         }
-        let want = (now.weaponanim, began_with);
+        let want = (anim, began_with);
         if self.sent_anim != want {
-            self.view_anims.push(PredictedViewAnim {
-                seq: now.weaponanim,
-                body: 2,
-            });
+            self.view_anims
+                .push(PredictedViewAnim { seq: anim, body: 2 });
             self.sent_anim = want;
         }
     }
@@ -1392,7 +1418,9 @@ impl Predictor {
                 last_step_emitted_seq: &mut self.last_step_emitted_seq,
                 sounds: &mut self.sounds,
             };
+            self.pm_shared.jump_spectator = self.observer_jump.then(|| ctx.coll.observer_spot());
             pm_move(&mut pm, &mut self.pm_shared, &mut world, false);
+            self.observer_jump = self.pm_shared.jump_spectator.is_some();
         }
         if let (Some(mut sounds), Some(calls)) = (earlier, &mut self.calls) {
             calls.extend(self.sounds.iter().cloned().map(PredictedCall::Sound));
@@ -1415,14 +1443,20 @@ impl Predictor {
         if let Some(body) = CrosshairBody::of(from) {
             self.crosshair_body = Some(body);
         }
-        if to.deadflag == 0 && to.health > 0.0 && to.iuser[0] == 0 {
-            let on_ground = to.flags & FL_ONGROUND != 0;
-            let ducking = to.flags & FL_DUCKING != 0;
-            let first_new = self.weapon_events.len();
-            let first_anim = self.view_anims.len();
-            if i32::from(cmd.weaponselect) == weapon_id::GLOCK18 {
-                self.throw_glock_draw();
-            }
+        // `HUD_WeaponsPostThink` (client.dll `0x10013d10`) returns at once without a weapon in hand,
+        // so an observer does not even count as alive for the weapon it gets at its respawn.
+        let armed = has_weapon_step(from.weapon.weapon_id);
+        let first_new = self.weapon_events.len();
+        let first_anim = self.view_anims.len();
+        if let Some(ex) = self.weapon_objects.get_mut(&from.weapon.weapon_id) {
+            ex.retired_to = 0;
+        }
+        if armed && to.deadflag == 0 && to.health > 0.0 && to.iuser[0] == 0 {
+            // The gun sees the player as the command found it, not as the movement left it.
+            let on_ground = from.flags & FL_ONGROUND != 0;
+            let ducking = from.flags & FL_DUCKING != 0;
+            let velocity = std::mem::replace(&mut to.velocity, from.velocity);
+            self.throw_glock_picks();
             // `client.dll` `0x10014b50`: from the server's last position and the eye height on
             // screen along the drawn view, and with the hull of a standing player, not a line.
             let eye = ctx.server_origin + self.out.viewheight;
@@ -1452,6 +1486,7 @@ impl Predictor {
                 &mut self.sounds,
                 &mut self.view_anims,
             );
+            to.velocity = velocity;
             if let Some(angles) = self.view_angles {
                 for ev in &mut self.weapon_events[first_new..] {
                     ev.args.angles = angles;
@@ -1469,12 +1504,24 @@ impl Predictor {
                     ducking: self.out.usehull == 1,
                 }));
             }
-            let switched = to.weapon.weapon_id != from.weapon.weapon_id;
-            let back_to_life = new_command && self.last_health <= 0.0;
+        }
+        if armed {
+            // A weapon that was used up made way for another one, though the state still names it.
+            let used_up = self.weapon_objects.get(&from.weapon.weapon_id);
+            let next = used_up.map_or(0, |ex| ex.retired_to);
+            let drawn = if next != 0 && to.weapon.weapon_id == from.weapon.weapon_id {
+                next
+            } else {
+                to.weapon.weapon_id
+            };
+            let switched = drawn != from.weapon.weapon_id;
+            let back_to_life = new_command && self.last_health <= 0.0 && to.health > 0.0;
+            if new_command && self.last_health > 0.0 && to.health <= 0.0 {
+                holster(&mut to, &mut self.weapon_objects);
+            }
             if back_to_life && !switched {
                 // The weapon in hand comes up again; the zoom and the speed are the server's.
                 let (fov, maxspeed) = (to.weapon.fov, to.maxspeed);
-                self.throw_glock_draw();
                 apply_weapon_deploy_ex(
                     &mut to,
                     &mut self.weapon_objects,
@@ -1487,21 +1534,26 @@ impl Predictor {
             }
             if switched || back_to_life {
                 let shield = to.iuser[2] & PLAYER_HOLDING_SHIELD != 0;
-                let model = view_model_for_weapon(to.weapon.weapon_id, shield);
+                let model = view_model_for_weapon(drawn, shield);
                 if let Some(index) = model.and_then(|m| model_index(ctx.precache, m)) {
                     to.weapon.viewmodel = index;
                 }
             }
             if new_command {
-                self.settle_view_anim(from.weapon.weapon_id, &to.weapon, first_anim);
+                self.settle_view_anim(
+                    from.weapon.weapon_id,
+                    drawn,
+                    to.weapon.weaponanim,
+                    first_anim,
+                );
             }
             if let Some(calls) = &mut self.calls {
                 let anims = self.view_anims[first_anim..].iter().copied();
                 calls.extend(anims.map(PredictedCall::Anim));
             }
-        }
-        if new_command {
-            self.last_health = to.health;
+            if new_command {
+                self.last_health = to.health;
+            }
         }
         // `pfnPostRunCmd`: decay timers after `ItemPostFrame`.
         to.weapon.post_run_cmd(cmd.msec);
@@ -1920,14 +1972,10 @@ impl PmWorld for ClientPmWorld<'_> {
         flags: i32,
         pitch: i32,
     ) {
-        // `PM_PlaySound` plays through the world even when `runfuncs` is off in places (the
-        // water code); a replayed command must not play it again, and footsteps only emit once
-        // for strictly newer commands (`cmd_seq > last_step_emitted_seq`).
+        // `PM_PlaySound` (hw.dll `0x101ab020`): every sound of a command that runs for the first
+        // time, also two of them, a step in the command that comes out of the water.
         if self.runfuncs {
             if crate::sound::is_player_footstep_sound(sample) {
-                if self.cmd_seq <= *self.last_step_emitted_seq {
-                    return;
-                }
                 *self.last_step_emitted_seq = self.cmd_seq;
             }
             if self.sounds.len() >= MAX_PENDING_SOUNDS {
@@ -2769,6 +2817,231 @@ mod tests {
         )));
         assert_eq!(order(&run(weapon_id::KNIFE, true)), [8, 7]);
         assert_eq!(run(weapon_id::AK47, false), []);
+    }
+
+    /// One command on the flat floor, with what it sent to the gun on the screen.
+    fn floor_command(
+        p: &mut Predictor,
+        from: &LocalState,
+        cmd: &GoldSrcUserCmd,
+        runfuncs: bool,
+    ) -> (LocalState, Vec<(i32, i32)>) {
+        let coll = flat_floor_world();
+        let mut physents = PmPhysEnts::default();
+        physents.push_physent(world_physent(Some(&coll)));
+        let ctx = RunCtx {
+            coll: &coll,
+            physents: &physents,
+            player_index: 0,
+            multiplayer: true,
+            movevars: MoveVars::default(),
+            server_origin: Vec3::ZERO,
+            precache: &PrecacheTables::default(),
+        };
+        let (mut time, mut ground) = (1.0, 0);
+        let to = p.run_usercmd(&ctx, from, cmd, 1, runfuncs, 7, &mut time, &mut ground);
+        let anims = p.drain_view_anims();
+        (to, anims.iter().map(|a| (a.seq, a.body)).collect())
+    }
+
+    /// A living player on the floor with these weapons and 90 rounds, the first one in hand.
+    fn armed(weapons: &[i32]) -> LocalState {
+        let mut s = LocalState {
+            origin: Vec3::new(0.0, 0.0, 36.03125),
+            flags: FL_ONGROUND,
+            onground: 0,
+            usehull: 0,
+            health: 100.0,
+            ..LocalState::default()
+        };
+        s.iuser[2] = crate::weapons_predict::PLAYER_CAN_SHOOT;
+        s.vuser[3] = Vec3::new(1.0, 90.0, 0.0);
+        s.weapon.weapon_id = weapons[0];
+        for &id in weapons {
+            let slot = GoldSrcWeaponData {
+                m_i_id: id,
+                m_i_clip: 20,
+                ..GoldSrcWeaponData::default()
+            };
+            s.weapon.weapons.insert(id as u8, slot);
+        }
+        s
+    }
+
+    /// `PM_PlaySound` (hw.dll `0x101ab020`) asks for nothing but a first run.
+    #[test]
+    fn a_new_command_plays_every_sound_and_a_repeated_one_none() {
+        for (runfuncs, expected) in [(true, 2), (false, 0)] {
+            let (mut rng, mut last, mut sounds) = (1, 0, Vec::new());
+            let mut world = ClientPmWorld {
+                coll: &NO_COLLISION,
+                physents: &PmPhysEnts::default(),
+                rng: &mut rng,
+                now: 1.0,
+                cmd_seq: 1,
+                runfuncs,
+                last_step_emitted_seq: &mut last,
+                sounds: &mut sounds,
+            };
+            for sample in ["player/pl_wade1.wav", "player/pl_step1.wav"] {
+                world.play_sound(4, sample, 0.5, 0.8, 0, 100);
+            }
+            assert_eq!(sounds.len(), expected);
+        }
+    }
+
+    /// client.dll `0x10014c20` gives the gun the flags and the speed the command began with.
+    #[test]
+    fn the_shot_of_the_command_that_jumps_is_one_from_the_ground() {
+        use cs_pm::pm::consts::IN_JUMP;
+        let from = armed(&[weapon_id::AK47]);
+        let shoot = |buttons: u16| {
+            let mut p = Predictor {
+                last_health: 100.0,
+                ..Predictor::default()
+            };
+            let cmd = GoldSrcUserCmd {
+                msec: 10,
+                buttons: crate::weapons_predict::IN_ATTACK | buttons,
+                ..GoldSrcUserCmd::default()
+            };
+            let (to, _) = floor_command(&mut p, &from, &cmd, true);
+            let shots = p.take_weapon_events();
+            assert_eq!(shots.len(), 1);
+            let args = &shots[0].args;
+            (to, args.fparam1, args.fparam2, args.iparam1, args.iparam2)
+        };
+        let (standing, jumping) = (shoot(0), shoot(IN_JUMP as u16));
+        assert_ne!(standing.0.flags & FL_ONGROUND, 0);
+        assert_eq!(jumping.0.flags & FL_ONGROUND, 0);
+        assert!(jumping.0.velocity.z > 200.0, "the movement keeps its speed");
+        assert_eq!(
+            (standing.1, standing.2, standing.3, standing.4),
+            (jumping.1, jumping.2, jumping.3, jumping.4)
+        );
+    }
+
+    /// `HUD_WeaponsPostThink` (client.dll `0x10013d10`) returns at once without a weapon, so the
+    /// first weapon after watching is drawn, and it puts the weapon of a dead player away.
+    #[test]
+    fn only_commands_with_a_weapon_see_the_player_live_and_die() {
+        let cmd = GoldSrcUserCmd {
+            msec: 10,
+            ..GoldSrcUserCmd::default()
+        };
+        let mut p = Predictor::default();
+        let mut watching = armed(&[weapon_id::USP]);
+        watching.weapon.weapon_id = 0;
+        assert_eq!(floor_command(&mut p, &watching, &cmd, true).1, []);
+        let mut alive = armed(&[weapon_id::USP]);
+        let usp = alive.weapon.weapons.get_mut(&16).unwrap();
+        (usp.m_f_in_reload, usp.m_fl_time_weapon_idle) = (1, 5.0);
+        let (_, sent) = floor_command(&mut p, &alive, &cmd, true);
+        assert_eq!(sent.len(), 1, "drawn: {sent:?}");
+        assert_eq!(sent[0].1, 0);
+
+        let mut dead = alive.clone();
+        dead.health = 0.0;
+        dead.weapon.weaponanim = 5;
+        let (to, sent) = floor_command(&mut p, &dead, &cmd, true);
+        assert_eq!(to.weapon.weapons[&16].m_f_in_reload, 0);
+        assert_eq!(sent, [(5, 2)], "the server's animation still settles");
+        assert_eq!(p.last_health, 0.0);
+    }
+
+    /// client.dll `0x1001b7a0` and `0x1001b900` ask the engine for a random number, not the seed
+    /// that the server shares.
+    #[test]
+    fn the_glocks_animations_are_not_chosen_by_the_shared_seed() {
+        use std::collections::BTreeSet;
+        let from = armed(&[weapon_id::GLOCK18]);
+        let (mut idle, mut reload) = (BTreeSet::new(), BTreeSet::new());
+        for n in 1..60_u32 {
+            for (buttons, seen) in [(0, &mut idle), (1 << 13, &mut reload)] {
+                let mut p = Predictor {
+                    last_health: 100.0,
+                    ..Predictor::default()
+                };
+                p.set_chance(n.wrapping_mul(0x9E37_79B9), false);
+                let mut from = from.clone();
+                from.weapon.weapons.get_mut(&17).unwrap().m_i_clip = 5;
+                let cmd = GoldSrcUserCmd {
+                    msec: 10,
+                    buttons,
+                    ..GoldSrcUserCmd::default()
+                };
+                let (_, sent) = floor_command(&mut p, &from, &cmd, true);
+                seen.insert(sent[0].0);
+            }
+        }
+        assert_eq!(idle.into_iter().collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(reload.len(), 2);
+    }
+
+    /// `RetireWeapon` (client.dll `0x10012570`): the weapon with the most weight comes up, while
+    /// the state names the grenade until the server answers.
+    #[test]
+    fn the_last_grenade_makes_way_for_the_best_weapon() {
+        let mut p = Predictor {
+            last_health: 100.0,
+            ..Predictor::default()
+        };
+        let grenade = weapon_id::HEGRENADE;
+        let mut from = armed(&[grenade, weapon_id::KNIFE, weapon_id::USP]);
+        from.vuser[3].y = 0.0;
+        from.weapon.weaponanim = 2;
+        p.sent_anim = (2, grenade);
+        // The server's word for a grenade that has left the hand.
+        from.weapon.weapons.get_mut(&4).unwrap().fuser3 = 1.0;
+        let cmd = GoldSrcUserCmd {
+            msec: 10,
+            ..GoldSrcUserCmd::default()
+        };
+        let (to, sent) = floor_command(&mut p, &from, &cmd, true);
+        // The draw of the USP without a silencer, and once more by the settling rule.
+        assert_eq!(sent, [(14, 0), (14, 2)]);
+        assert_eq!((to.weapon.weapon_id, to.weapon.weaponanim), (grenade, 14));
+        assert!((to.weapon.next_attack - 0.74).abs() < 1e-4);
+    }
+
+    /// `frames[].senttime` (hw.dll `0x101a3a40`).
+    #[test]
+    fn a_command_has_the_time_of_the_frame_that_runs_it() {
+        let mut p = Predictor::new();
+        p.set_world(Some(flat_floor_world()));
+        p.set_now(1.0);
+        p.push_cmd(cmd(10));
+        let frame = Frame {
+            valid: true,
+            clientdata: Some(cs_proto48::delta::GoldSrcClientData {
+                origin: Vec3::new(0.0, 0.0, 36.03125),
+                health: 100.0,
+                ..Default::default()
+            }),
+            sequence: 1,
+            ..Frame::default()
+        };
+        let precache = PrecacheTables::default();
+        let mut run = |now: f64| {
+            p.update(&PredictInputs {
+                now,
+                incoming_acknowledged: 0,
+                outgoing_sequence: 2,
+                frame: Some(&frame),
+                playernum: 0,
+                max_clients: 4,
+                precache: &precache,
+                movevars: MoveVars::default(),
+                max_velocity: 2000.0,
+                poses: &[],
+                entities: None,
+                remote_is_local: false,
+                intermission: false,
+            });
+            p.cmds.back().expect("the command").created_at
+        };
+        assert_eq!(run(1.01), 1.01);
+        assert_eq!(run(1.02), 1.01, "a second run changes nothing");
     }
 
     #[test]

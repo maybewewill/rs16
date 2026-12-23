@@ -122,6 +122,37 @@ pub struct Latched {
     pub prevgaitorigin: Vec3,
 }
 
+/// The way back from the last update of an entity to the one before, and the time between their
+/// packets (`msg_time`, not `animtime`).
+#[derive(Debug, Clone, Copy)]
+pub struct LastMove {
+    back: Vec3,
+    time: f32,
+}
+
+impl LastMove {
+    pub fn of(e: &ClientEntity) -> Self {
+        Self {
+            back: e.prevstate.origin - e.curstate.origin,
+            time: e.cur_msg_time - e.prev_msg_time,
+        }
+    }
+
+    /// The velocity the view through this player's eyes bobs with (client.dll `0x1006bdb0`):
+    /// smoothed by a tenth each frame and, like the original, pointing backwards. `None` leaves
+    /// the view its own.
+    pub fn watched_velocity(self, smoothed: &mut Vec3) -> Option<Vec3> {
+        if self.time <= 0.0 {
+            return None;
+        }
+        let v = self.back * (1.0 / self.time);
+        if v.is_finite() {
+            *smoothed = *smoothed * 0.9 + v * 0.1;
+        }
+        Some(*smoothed)
+    }
+}
+
 /// `cl_entity_t`.
 #[derive(Debug, Clone)]
 pub struct ClientEntity {
@@ -484,6 +515,24 @@ pub(crate) fn normalize_angles(angles: Vec3) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// client.dll `0x1006bdb0`: the times of the packets count, whatever the animation times say.
+    #[test]
+    fn the_watched_players_speed_is_taken_from_the_packet_times() {
+        let mut e = ClientEntity::new(3);
+        e.prevstate.origin = Vec3::new(100.0, 0.0, 0.0);
+        e.curstate.origin = Vec3::new(110.0, 0.0, 0.0);
+        (e.prev_msg_time, e.cur_msg_time) = (1.0, 1.0625);
+        (e.latched.prevanimtime, e.curstate.animtime) = (1.0, 1.04);
+        let mut smoothed = Vec3::ZERO;
+        let v = LastMove::of(&e).watched_velocity(&mut smoothed);
+        assert_eq!(v, Some(smoothed));
+        assert!((smoothed.x + 16.0).abs() < 1e-4, "{smoothed}");
+        let before = smoothed;
+        e.prev_msg_time = e.cur_msg_time;
+        assert_eq!(LastMove::of(&e).watched_velocity(&mut smoothed), None);
+        assert_eq!(smoothed, before);
+    }
 
     #[test]
     fn gap_109_local_player_state_takes_clientdata_origin() {

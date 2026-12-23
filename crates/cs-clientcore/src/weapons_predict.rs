@@ -123,8 +123,15 @@ pub struct PredictWeaponExtras {
     pub burst_due: f32,
     /// The time the bomb began to arm at ([`run_weapon_step`] keeps it).
     pub c4_arm_start: f32,
-    /// The Glock's next `Deploy` plays its second draw animation (the caller throws the coin).
+    /// What the engine's random numbers choose for the Glock in this command (the caller draws
+    /// them): the second draw animation (`client.dll` `0x1001b030`), the second reload animation
+    /// (`0x1001b7a0`), and the idle animation, 0 to 1 (`0x1001b900`).
     pub second_draw: bool,
+    pub second_reload: bool,
+    pub idle_pick: f32,
+    /// The weapon that came up when this one was used up in the last command ([`best_other_weapon`]),
+    /// 0 for none.
+    pub retired_to: i32,
 }
 
 impl Default for PredictWeaponExtras {
@@ -153,6 +160,9 @@ impl Default for PredictWeaponExtras {
             burst_due: 0.0,
             c4_arm_start: 0.0,
             second_draw: false,
+            second_reload: false,
+            idle_pick: 0.0,
+            retired_to: 0,
         }
     }
 }
@@ -1142,6 +1152,58 @@ fn emit_view_anim(
     }
 }
 
+/// Whether the client has code for the weapon (the `switch` at the start of client.dll
+/// `0x10013d10`).
+pub(crate) fn has_weapon_step(wid: i32) -> bool {
+    weapon_spec(wid).is_some()
+}
+
+/// `GetNextBestWeapon` (`client.dll` `0x10014a20`), which `RetireWeapon` (`0x10012570`) calls for
+/// a thrown grenade and a planted bomb: the weapon with the largest `iWeight` the player has
+/// besides `wid`, the first in the order of the HUD's slots, or 0.
+fn best_other_weapon(state: &LocalState, wid: i32) -> i32 {
+    use weapon_id::*;
+    const WEIGHTS: [(i32, i32); 29] = [
+        (AK47, 25),
+        (AWP, 30),
+        (G3SG1, 20),
+        (M249, 25),
+        (M3, 20),
+        (M4A1, 25),
+        (MP5N, 25),
+        (P90, 26),
+        (SCOUT, 30),
+        (SG552, 25),
+        (TMP, 25),
+        (XM1014, 20),
+        (MAC10, 25),
+        (AUG, 25),
+        (UMP45, 25),
+        (SG550, 20),
+        (GALIL, 25),
+        (FAMAS, 75),
+        (DEAGLE, 7),
+        (GLOCK18, 5),
+        (P228, 5),
+        (USP, 5),
+        (ELITE, 5),
+        (FIVESEVEN, 5),
+        (KNIFE, 0),
+        (HEGRENADE, 2),
+        (FLASHBANG, 1),
+        (SMOKEGRENADE, 1),
+        (C4, 3),
+    ];
+    let has = |id: i32| state.weapon.weapons.values().any(|w| w.m_i_id == id);
+    let mut best = (0, -1);
+    for (id, weight) in WEIGHTS {
+        if weight > best.1 && id != wid && has(id) {
+            best = (id, weight);
+        }
+    }
+    best.0
+}
+
 /// `Deploy` of the rifles, the machine gun, the TMP and the P90 clears `m_iShotsFired`; the other
 /// weapons keep the server's count.
 fn deploy_forgets_shots(wid: i32) -> bool {
@@ -1153,7 +1215,7 @@ fn deploy_forgets_shots(wid: i32) -> bool {
 }
 
 /// `Holster` of the weapon in hand (`client.dll` `0x10012d60`, `0x1001bbc0`, `0x10017130`).
-fn holster(state: &mut LocalState, extras: &mut BTreeMap<i32, PredictWeaponExtras>) {
+pub(crate) fn holster(state: &mut LocalState, extras: &mut BTreeMap<i32, PredictWeaponExtras>) {
     use weapon_id::*;
     let wid = state.weapon.weapon_id;
     let ex = extras.get_mut(&wid);
@@ -1514,6 +1576,10 @@ fn predict_weapon_step_inner(
     out_sounds: &mut Vec<PredictedSound>,
     out_view_anims: &mut Vec<PredictedViewAnim>,
 ) {
+    let in_hand = state.weapon.weapon_id;
+    if let Some(ex) = extras.get_mut(&in_hand) {
+        ex.retired_to = 0;
+    }
     item_post_frame(
         state,
         extras,
@@ -1528,6 +1594,13 @@ fn predict_weapon_step_inner(
         out_sounds,
         out_view_anims,
     );
+    let next = extras.get(&in_hand).map_or(0, |ex| ex.retired_to);
+    if next != 0 {
+        let emit_fx = runfuncs && cl_lw;
+        apply_weapon_deploy_ex(state, extras, next, true, emit_fx, out_view_anims);
+        // `m_iId` of the state stays what it was until the server changes it.
+        state.weapon.weapon_id = in_hand;
+    }
     let selected = i32::from(cmd.weaponselect);
     let owned = state
         .weapon
@@ -1895,6 +1968,9 @@ fn item_post_frame(
             WeaponKind::C4 => {
                 // `CC4::PrimaryAttack` (`wpn_c4.cpp`): requires bomb zone + on_ground, freezes
                 // `maxspeed = 1.0`, plays `pressbutton (3)` at start and `drop (2)` at 0.75s left.
+                if reserve <= 0 {
+                    return;
+                }
                 if !extra.c4_arming {
                     if in_bomb_zone && on_ground {
                         extra.c4_arming = true;
@@ -1912,10 +1988,15 @@ fn item_post_frame(
                     w.m_fl_next_primary_attack = 0.3;
                     w.m_fl_time_weapon_idle = 10.0;
                     if extra.c4_arm_elapsed >= 3.0 {
+                        // `client.dll` `0x100172c0`: planted, the bomb is gone.
                         extra.c4_arming = false;
                         extra.c4_drop_anim_sent = false;
                         if !freeze_locked {
                             state.maxspeed = spec.max_speed;
+                        }
+                        state.vuser[3].y -= 1.0;
+                        if state.vuser[3].y <= 0.0 {
+                            extra.retired_to = best_other_weapon(state, wid);
                         }
                     } else if extra.c4_arm_elapsed >= 2.25 && !extra.c4_drop_anim_sent {
                         extra.c4_drop_anim_sent = true;
@@ -2484,10 +2565,7 @@ fn item_post_frame(
                 w.m_fl_time_weapon_idle = spec.reload_time + 0.5;
                 let mut rel_seq = reload_anim_for_weapon(wid, w.m_i_weapon_state, holding_shield);
                 // `CGlock18::Reload` draws one of two sequences (`reload`, `reload2`).
-                if wid == weapon_id::GLOCK18
-                    && !holding_shield
-                    && shared_random_long(random_seed, 0, 1) == 0
-                {
+                if wid == weapon_id::GLOCK18 && !holding_shield && extra.second_reload {
                     rel_seq = 12;
                 }
                 emit_view_anim(state, rel_seq, 0, emit_fx, out_view_anims);
@@ -2567,15 +2645,16 @@ fn item_post_frame(
                     }
                     emit_view_anim(state, 2, 0, emit_fx, out_view_anims);
                 } else if extra.grenade_released {
-                    extra.grenade_released = false;
-                    // Retail `CFlashbang::WeaponIdle` ALWAYS retires even with a second flashbang
-                    // (`grenades.rs:357-360`); HE/Smoke retire when reserve hits 0.
+                    // `CFlashbang::WeaponIdle` (`client.dll` `0x10019c90`) always retires, also
+                    // with a second flashbang; the others (`0x1001bcd0`, `0x10021b40`) after the
+                    // last one.
                     let remaining = state.vuser[3].y as i32;
                     if wid != weapon_id::FLASHBANG && remaining > 0 {
+                        extra.grenade_released = false;
                         w.m_fl_time_weapon_idle = 10.0;
                         emit_view_anim(state, 3, 0, emit_fx, out_view_anims);
                     } else {
-                        w.m_fl_time_weapon_idle = 10.0;
+                        extra.retired_to = best_other_weapon(state, wid);
                     }
                 } else if !extra.grenade_start_throw && reserve > 0 {
                     let idle_seq = idle_anim_for_weapon(wid, w.m_i_weapon_state, holding_shield);
@@ -2597,9 +2676,15 @@ fn item_post_frame(
                 emit_view_anim(state, cancel_seq, 0, emit_fx, out_view_anims);
                 return;
             }
+            // `client.dll` `0x10017750`.
             if !extra.c4_arming && w.m_fl_time_weapon_idle <= 0.0 {
-                w.m_fl_time_weapon_idle = 20.0;
-                emit_view_anim(state, 0, 0, emit_fx, out_view_anims);
+                if reserve <= 0 {
+                    extra.retired_to = best_other_weapon(state, wid);
+                } else {
+                    w.m_fl_time_weapon_idle = 20.0;
+                    emit_view_anim(state, 1, 0, emit_fx, out_view_anims);
+                    emit_view_anim(state, 0, 0, emit_fx, out_view_anims);
+                }
             }
             return;
         }
@@ -2654,7 +2739,7 @@ fn item_post_frame(
             return;
         }
         if light_pistol && wid == weapon_id::GLOCK18 {
-            let (seq, seconds) = match shared_random_float(random_seed, 0.0, 1.0) {
+            let (seq, seconds) = match extra.idle_pick {
                 r if r <= 0.3 => (2, 3.0625),
                 r if r <= 0.6 => (0, 3.75),
                 _ => (1, 2.5),

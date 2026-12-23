@@ -315,6 +315,7 @@ pub trait PmWorld {
 ///
 /// QUIRK kept: the C statics are process-wide (shared by every player of the DLL); here they live
 /// in the instance, which is the same as long as one instance serves the whole game.
+#[derive(Clone)]
 pub struct PmShared {
     /// `pm_shared_initialized`.
     pub(crate) initialized: bool,
@@ -330,6 +331,9 @@ pub struct PmShared {
     pub(crate) i_skip_step: i32,
     /// `g_onladder`.
     pub(crate) g_onladder: bool,
+    /// `iJumpSpectator` and `vJumpOrigin`: the next command of a roaming observer goes there
+    /// instead of moving. Only the client sets it.
+    pub jump_spectator: Option<Vec3>,
 }
 
 /// The mutable context every `PM_*` function works on: `pmove`, the shared globals and the world.

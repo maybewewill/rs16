@@ -166,7 +166,7 @@ impl FrameRing {
 
     /// The slot of `sequence` for writing; a slot that held another packet starts empty
     /// (`cl.frames[...].valid = false` at the start of every packet).
-    fn begin(&mut self, sequence: u32) -> &mut Frame {
+    pub(crate) fn begin(&mut self, sequence: u32) -> &mut Frame {
         let f = &mut self.frames[(sequence & UPDATE_MASK) as usize];
         if f.sequence != sequence {
             *f = Frame::empty(sequence);

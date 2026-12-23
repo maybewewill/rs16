@@ -298,7 +298,8 @@ fn all_28_weapons_emit_predicted_view_anims_only_on_first_prediction() {
         );
 
         // First-time prediction (`runfuncs = true`) emits `WeaponIdle` for every weapon but the
-        // Deagle, whose `WeaponIdle` only plays the drawn shield.
+        // Deagle, whose `WeaponIdle` only plays the drawn shield, and two for the bomb (client.dll
+        // `0x10017750`).
         if let Some(w) = state.weapon.weapons.get_mut(&(wid as u8)) {
             w.m_fl_time_weapon_idle = -0.001; // where the timer comes to rest
         }
@@ -318,7 +319,11 @@ fn all_28_weapons_emit_predicted_view_anims_only_on_first_prediction() {
         );
         assert_eq!(
             anims.len(),
-            usize::from(wid != weapon_id::DEAGLE),
+            match wid {
+                weapon_id::DEAGLE => 0,
+                weapon_id::C4 => 2,
+                _ => 1,
+            },
             "weapon {wid} must emit WeaponIdle PredictedViewAnim when idle timer expires"
         );
     }
@@ -575,6 +580,7 @@ fn grenade_c4_sg552_and_knife_prediction_parity() {
 
     // C4: plant in bomb zone leaves the speed to the server, emits pressbutton (3) then drop (2) at 2.25s.
     let mut c4 = LocalState::default();
+    c4.vuser[3] = glam::Vec3::new(14.0, 1.0, 0.0);
     c4.iuser[2] = PLAYER_CAN_SHOOT | PLAYER_IN_BOMB_ZONE;
     let mut c4_ex = BTreeMap::new();
     let mut c4_anims = Vec::new();

@@ -14,7 +14,7 @@ use cs_assets::bsp::BspMap;
 use cs_assets::mdl::{MdlSeqEvent, StudioModel, studio_sequence_linear_movements};
 use cs_assets::spr::GoldSrcSprite;
 use cs_clientcore::cvars::ClientCvars;
-use cs_clientcore::entities::{ef, movetype};
+use cs_clientcore::entities::{LastMove, ef, movetype};
 use cs_clientcore::events::{BulletType, EventFx, FiredEvent, ViewAnim};
 use cs_clientcore::hud::{CustomDecalInfo, evaluate_lightstyles};
 use cs_clientcore::tempents::{
@@ -1186,6 +1186,8 @@ pub struct ViewBuilder {
     dead_places: BTreeMap<u16, (Vec3, Vec3)>,
     /// Smoothed velocity of the player watched in-eye.
     watched_velocity: Vec3,
+    /// The last move of that player.
+    watched_move: Option<LastMove>,
     /// The client time of the previous frame (studio events cover the time in between).
     last_entity_time: Option<f64>,
     flash_rng: FxRandom,
@@ -1889,6 +1891,7 @@ impl ViewBuilder {
             map_camera: MapCamera::default(),
             dead_places: BTreeMap::new(),
             watched_velocity: Vec3::ZERO,
+            watched_move: None,
             last_entity_time: None,
             flash_rng: FxRandom::default(),
             flare_frames: None,
@@ -2303,6 +2306,10 @@ impl ViewBuilder {
                 .or_else(|| cd_snap.map(|c| c.origin)),
             standing_on: pred_snap.standing_on,
         });
+        let entities = &conn.frames().entities;
+        self.watched_move = cd_snap
+            .and_then(|cd| entities.get(u16::from(cd.observed_target)))
+            .map(LastMove::of);
         // The entities may have set the clock back.
         let clock = &conn.frames().clock;
         let game_clock = (clock.time > 0.0).then_some((clock.time, clock.oldtime));
@@ -2398,6 +2405,10 @@ impl ViewBuilder {
             simorg: simorg.or(cd_snap.map(|c| c.origin)),
             standing_on: None,
         });
+        let entities = &player.frames_mut().entities;
+        self.watched_move = cd_snap
+            .and_then(|cd| entities.get(u16::from(cd.observed_target)))
+            .map(LastMove::of);
         // The entities may have set the clock back.
         let clock = &player.frames_mut().clock;
         let game_clock = (clock.time > 0.0).then_some((clock.time, clock.oldtime));
@@ -2880,7 +2891,10 @@ impl ViewBuilder {
                     let a = target_e.angles;
                     refdef_input.cl_viewangles = Vec3::new(a.x * -3.0, a.y, a.z);
                 }
-                if let Some(v) = self.watched_player_velocity(target_e) {
+                if let Some(v) = self
+                    .watched_move
+                    .and_then(|m| m.watched_velocity(&mut self.watched_velocity))
+                {
                     refdef_input.simvel = v;
                 }
             }
@@ -4627,20 +4641,6 @@ impl ViewBuilder {
             frame,
             die: (now + MUZZLEFLASH_LIFE_SECS) as f32,
         });
-    }
-
-    /// The velocity in-eye spectating bobs with: the watched player's last two updates, smoothed
-    /// by a tenth each frame (and, like the original, pointing backwards).
-    fn watched_player_velocity(&mut self, e: &VisibleEntity) -> Option<Vec3> {
-        let dt = e.state.animtime - e.latched.prevanimtime;
-        if dt <= 0.0 {
-            return None;
-        }
-        let v = (e.latched.prevorigin - e.state.origin) / dt;
-        if v.is_finite() {
-            self.watched_velocity = self.watched_velocity * 0.9 + v * 0.1;
-        }
-        Some(self.watched_velocity)
     }
 
     fn liquid_brushes(&self, entities: &[VisibleEntity]) -> Vec<LiquidBrush> {
