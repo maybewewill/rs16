@@ -1292,6 +1292,12 @@ impl BspRenderer {
         }
     }
 
+    /// The faces of the world the picture draws, by the last `prepare_world_pvs`; `None`: all.
+    pub(crate) fn visible_world_faces(&self, r_vis: bool) -> Option<&[bool]> {
+        let map = self.uploaded.as_ref()?;
+        (r_vis && map.pvs_known && self.skip_submodels).then_some(&map.pvs_scratch_mask[..])
+    }
+
     pub fn set_skip_submodels(&mut self, skip: bool) {
         self.skip_submodels = skip;
     }

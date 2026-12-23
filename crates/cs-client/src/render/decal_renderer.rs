@@ -19,7 +19,7 @@ use crate::render::lighting::{
     upload_rgba_texture_mipmapped_with_config,
 };
 use crate::render::scene::{
-    EF_NODRAW, EntRenderMode, ModelKind, ModelRegistry, RenderEntity, brush_matrix,
+    BrushDraw, EF_NODRAW, EntRenderMode, ModelKind, ModelRegistry, RenderEntity, brush_matrix,
     world_to_brush_local,
 };
 
@@ -99,11 +99,47 @@ impl BrushEntityTransform {
         color: [1.0; 4],
         lit: true,
     };
+
+    fn look(&self) -> DecalLook {
+        DecalLook {
+            matrix: self.matrix,
+            color: self.color,
+            lit: self.lit,
+        }
+    }
 }
 
-/// Colour, alpha and whether the lightmap counts. The render effect does not change the alpha here.
-fn mode_color(mode: EntRenderMode, renderamt: u8) -> ([f32; 4], bool) {
-    let blend = f32::from(renderamt) / 255.0;
+/// How the corners of a decal go into the vertex buffer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DecalLook {
+    matrix: Mat4,
+    color: [f32; 4],
+    lit: bool,
+}
+
+/// The plane of a face as the map has it; `back`: the face looks against its normal.
+#[derive(Debug, Clone, Copy)]
+struct FacePlane {
+    normal: Vec3,
+    dist: f32,
+    back: bool,
+}
+
+impl FacePlane {
+    /// Whether the original draws a face of the world for this eye (`hw.dll` `0x1024b9b0`).
+    fn faces_in_world(&self, eye: Vec3) -> bool {
+        self.back == (self.normal.dot(eye) - self.dist < 0.0)
+    }
+
+    /// The same for a brush entity, with the eye in its space (`hw.dll` `0x10249960`).
+    fn faces_in_brush(&self, eye: Vec3) -> bool {
+        let dist = self.normal.dot(eye) - self.dist;
+        if self.back { dist < -0.01 } else { dist > 0.01 }
+    }
+}
+
+/// Colour, alpha and whether the lightmap counts.
+fn mode_color(mode: EntRenderMode, blend: f32) -> ([f32; 4], bool) {
     match mode {
         EntRenderMode::Normal | EntRenderMode::TransAlpha => ([1.0; 4], true),
         // A brush of one colour shows no decals.
@@ -129,7 +165,7 @@ fn fill_brush_entity_lookup(
             continue;
         };
         if let ModelKind::Brush(sub) = entry.kind {
-            let (color, lit) = mode_color(e.rendermode, e.renderamt);
+            let (color, lit) = mode_color(e.rendermode, f32::from(e.renderamt) / 255.0);
             out.insert(
                 e.index,
                 BrushEntityTransform {
@@ -164,13 +200,17 @@ pub fn transform_decal_vertices(
     brush: &BrushEntityTransform,
     out: &mut Vec<DecalGpuVertex>,
 ) {
+    place_vertices(local, &brush.look(), out);
+}
+
+fn place_vertices(local: &[DecalGpuVertex], look: &DecalLook, out: &mut Vec<DecalGpuVertex>) {
     out.extend(local.iter().map(|v| {
         let position = Vec3::from_array(v.position);
         DecalGpuVertex {
-            position: brush.matrix.transform_point3(position).to_array(),
+            position: look.matrix.transform_point3(position).to_array(),
             uv: v.uv,
-            lm_uv: if brush.lit { v.lm_uv } else { NO_LIGHT },
-            color: brush.color,
+            lm_uv: if look.lit { v.lm_uv } else { NO_LIGHT },
+            color: look.color,
         }
     }));
 }
@@ -193,13 +233,129 @@ struct PlacedDecal {
     tex_id: u32,
     permanent: bool,
     entity_index: u16,
+    submodel: usize,
     face_index: usize,
+    plane: FacePlane,
     placement: DecalPlacement,
     /// Triangles in the space of the brush.
     local_verts: Vec<DecalGpuVertex>,
-    brush: BrushEntityTransform,
+    /// How it stands in the vertex buffer, and where.
+    look: DecalLook,
+    first: u32,
     /// Decals are drawn in the order they came.
     order: u64,
+}
+
+/// Empties the places of all but the decals of the map; whether there were any.
+fn remove_round_decals(placed: &mut [Option<PlacedDecal>]) -> bool {
+    let mut removed = false;
+    for place in placed {
+        if place.take_if(|decal| !decal.permanent).is_some() {
+            removed = true;
+        }
+    }
+    removed
+}
+
+/// The decals of one picture as places in the ring.
+#[derive(Debug, Default, PartialEq)]
+struct ShownDecals {
+    world: Vec<usize>,
+    /// With the number of the brush entity after which they are drawn, in the order of these.
+    solid: Vec<(u16, usize)>,
+    trans: Vec<(u16, usize)>,
+}
+
+impl ShownDecals {
+    /// The original draws the decals of a face together with the face (`hw.dll` `0x1024a3f0`), so
+    /// one shows when its face looks to the eye and is in the visible set, and one on a brush when
+    /// the brush is drawn, too.
+    ///
+    /// Faces of a `kRenderTransAlpha` brush only put theirs on the list that `0x10249fe0` draws.
+    /// They wait for the next brush of the picture that draws decals of its own and then look and
+    /// move like those; without one they are never drawn (`0x1024ac90` empties the list).
+    ///
+    /// `by_order` holds the taken places, `brushes` the drawn brush entities, the solid ones first.
+    fn collect<'a>(
+        &mut self,
+        placed: &mut [Option<PlacedDecal>],
+        by_order: &[usize],
+        eye: Vec3,
+        world_faces: Option<&[bool]>,
+        brushes: impl Iterator<Item = &'a BrushDraw>,
+    ) -> bool {
+        self.world.clear();
+        self.solid.clear();
+        self.trans.clear();
+        let mut on_brushes = Vec::new();
+        for &slot in by_order {
+            let Some(decal) = &placed[slot] else {
+                continue;
+            };
+            if decal.entity_index > 0 {
+                on_brushes.push((decal.entity_index, slot));
+            } else if decal.plane.faces_in_world(eye)
+                && world_faces.is_none_or(|seen| seen.get(decal.face_index) == Some(&true))
+            {
+                self.world.push(slot);
+            }
+        }
+        if on_brushes.is_empty() {
+            return false;
+        }
+        // Stable: those of one brush stay in their order.
+        on_brushes.sort_by_key(|&(entity, _)| entity);
+        let mut moved = false;
+        let mut waiting: Vec<usize> = Vec::new();
+        for draw in brushes {
+            // A brush of one colour returns before its decals.
+            if draw.mode == EntRenderMode::TransColor {
+                continue;
+            }
+            let from = on_brushes.partition_point(|&(entity, _)| entity < draw.entity_index);
+            let own = on_brushes[from..]
+                .iter()
+                .take_while(|&&(entity, _)| entity == draw.entity_index);
+            let local_eye = draw.matrix.inverse().transform_point3(eye);
+            let before = waiting.len();
+            waiting.extend(own.map(|&(_, slot)| slot).filter(|&slot| {
+                placed[slot].as_ref().is_some_and(|d| {
+                    d.submodel == draw.submodel as usize && d.plane.faces_in_brush(local_eye)
+                })
+            }));
+            if draw.mode == EntRenderMode::TransAlpha || waiting.len() == before {
+                continue;
+            }
+            let (color, lit) = mode_color(draw.mode, draw.blend);
+            let look = DecalLook {
+                matrix: draw.matrix,
+                color,
+                lit,
+            };
+            for slot in waiting.drain(..) {
+                if let Some(decal) = &mut placed[slot] {
+                    moved |= decal.look != look;
+                    decal.look = look;
+                }
+                let list = if draw.solid {
+                    &mut self.solid
+                } else {
+                    &mut self.trans
+                };
+                list.push((draw.entity_index, slot));
+            }
+        }
+        moved
+    }
+}
+
+/// Adds a decal to the batches, to the last one when it goes on where that ends.
+fn push_batch(batches: &mut Vec<(u32, u32, u32)>, decal: &PlacedDecal) {
+    let count = decal.local_verts.len() as u32;
+    match batches.last_mut() {
+        Some(last) if last.0 == decal.tex_id && last.1 + last.2 == decal.first => last.2 += count,
+        _ => batches.push((decal.tex_id, decal.first, count)),
+    }
 }
 
 pub struct DecalRenderer {
@@ -211,6 +367,7 @@ pub struct DecalRenderer {
     tex_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     filter_mode: TextureFilterMode,
+    anisotropy: u16,
     uniform_buf: wgpu::Buffer,
     uniform_bg: wgpu::BindGroup,
     vertex_buf: wgpu::Buffer,
@@ -240,6 +397,9 @@ pub struct DecalRenderer {
     solid_entity_batches: Vec<(u32, u32, u32)>,
     /// With the number of the brush entity the decals lie on.
     trans_entity_batches: Vec<(u16, (u32, u32, u32))>,
+    /// The taken places of the ring in the order of the decals, as in the vertex buffer.
+    by_order: Vec<usize>,
+    shown: ShownDecals,
     scratch_verts: Vec<DecalGpuVertex>,
     scratch_brush_lookup: HashMap<u16, BrushEntityTransform>,
     dirty_vbuf: bool,
@@ -461,6 +621,7 @@ impl DecalRenderer {
             tex_bgl,
             sampler,
             filter_mode,
+            anisotropy: 1,
             uniform_buf,
             uniform_bg,
             vertex_buf,
@@ -485,6 +646,8 @@ impl DecalRenderer {
             world_batches: Vec::new(),
             solid_entity_batches: Vec::new(),
             trans_entity_batches: Vec::new(),
+            by_order: Vec::new(),
+            shown: ShownDecals::default(),
             scratch_verts: Vec::with_capacity(PREALLOC_DECAL_VERTICES),
             scratch_brush_lookup: HashMap::new(),
             dirty_vbuf: false,
@@ -633,6 +796,12 @@ impl DecalRenderer {
         self.dirty_vbuf = true;
     }
 
+    /// A new round removes all but the decals of the map (`events/decal_reset.sc`, `client.dll`
+    /// `0x10011f70`, `hw.dll` `0x10248a80`).
+    pub fn clear_round(&mut self) {
+        self.dirty_vbuf |= remove_round_decals(&mut self.placed);
+    }
+
     pub fn rebuild_pipelines(&mut self, device: &wgpu::Device, msaa_samples: u32) {
         let samples = msaa_samples.max(1);
         if self.msaa_samples == samples {
@@ -648,12 +817,19 @@ impl DecalRenderer {
         );
     }
 
-    pub fn set_texture_filter(&mut self, device: &wgpu::Device, mode: TextureFilterMode) {
-        if self.filter_mode == mode {
+    /// `gl_texturemode` and `gl_ansio`; the original sets both on every texture it loads (`hw.dll`
+    /// `0x1023d260`).
+    pub fn set_texture_filter(
+        &mut self,
+        device: &wgpu::Device,
+        mode: TextureFilterMode,
+        anisotropy: u16,
+    ) {
+        if (self.filter_mode, self.anisotropy) == (mode, anisotropy) {
             return;
         }
-        self.filter_mode = mode;
-        self.sampler = create_sampler(device, "decal_sampler", mode, 1, true);
+        (self.filter_mode, self.anisotropy) = (mode, anisotropy);
+        self.sampler = create_sampler(device, "decal_sampler", mode, anisotropy, true);
         for (idx, tex) in self.textures.iter_mut().enumerate() {
             tex.bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(&format!("decal_tex_bg_{idx}")),
@@ -917,6 +1093,13 @@ impl DecalRenderer {
                 let Some(face) = map.face_shape(face_index) else {
                     continue;
                 };
+                let of_map = &map.faces[face_index];
+                let plane = &map.planes[usize::from(of_map.plane)];
+                let plane = FacePlane {
+                    normal: plane.normal,
+                    dist: plane.dist,
+                    back: of_map.plane_side != 0,
+                };
                 let spray = s.player_spray.is_some();
                 let Some(placement) = DecalPlacement::on_face(&face, center, size, spray) else {
                     continue;
@@ -941,10 +1124,13 @@ impl DecalRenderer {
                     tex_id,
                     permanent: s.permanent && !spray,
                     entity_index: s.entity_index,
+                    submodel: brush.submodel,
                     face_index,
+                    plane,
                     placement,
                     local_verts,
-                    brush,
+                    look: brush.look(),
+                    first: 0,
                     order: self.next_order,
                 };
                 let Some(slot) = self.slot_for(&decal, r_decals) else {
@@ -960,8 +1146,10 @@ impl DecalRenderer {
         }
     }
 
+    /// `world_faces`: the faces of the world in the visible set, `None` for all of them.
+    /// `brushes`: the brush entities the picture draws in their order, the solid ones first.
     #[allow(clippy::too_many_arguments)]
-    pub fn prepare(
+    pub fn prepare<'a>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -970,7 +1158,8 @@ impl DecalRenderer {
         gl_overbright: bool,
         software_mode: bool,
         fog: Option<([f32; 3], f32)>,
-        scene: Option<(&[RenderEntity], &ModelRegistry)>,
+        world_faces: Option<&[bool]>,
+        brushes: impl Iterator<Item = &'a BrushDraw>,
     ) {
         let (fog_rgb, fog_density) = fog.unwrap_or(([0.0, 0.0, 0.0], 0.0));
         let flag = |on: bool| if on { 1.0 } else { 0.0 };
@@ -986,58 +1175,55 @@ impl DecalRenderer {
         );
         self.frame_upload_bytes += std::mem::size_of::<DecalUniforms>() as u64;
 
-        if self.placed.iter().flatten().any(|d| d.entity_index > 0)
-            && let Some((entities, registry)) = scene
-        {
-            fill_brush_entity_lookup(entities, registry, &mut self.scratch_brush_lookup);
-            for place in &mut self.placed {
-                let Some(decal) = place.as_mut().filter(|d| d.entity_index > 0) else {
-                    continue;
-                };
-                match self.scratch_brush_lookup.get(&decal.entity_index) {
-                    Some(brush) if *brush == decal.brush => {}
-                    Some(brush) => {
-                        decal.brush = *brush;
-                        self.dirty_vbuf = true;
-                    }
-                    None => {
-                        *place = None;
-                        self.dirty_vbuf = true;
-                    }
-                }
-            }
+        if self.dirty_vbuf {
+            let order = |&slot: &usize| self.placed[slot].as_ref().map(|d| d.order);
+            self.by_order.clear();
+            self.by_order
+                .extend((0..self.placed.len()).filter(|&slot| self.placed[slot].is_some()));
+            self.by_order.sort_unstable_by_key(order);
+        }
+        self.dirty_vbuf |= self.shown.collect(
+            &mut self.placed,
+            &self.by_order,
+            camera_pos,
+            world_faces,
+            brushes,
+        );
+        if self.dirty_vbuf {
+            self.dirty_vbuf = false;
+            self.upload_vertices(device, queue);
         }
 
-        if !self.dirty_vbuf {
-            return;
-        }
-        self.dirty_vbuf = false;
         self.world_batches.clear();
         self.solid_entity_batches.clear();
         self.trans_entity_batches.clear();
+        for &slot in &self.shown.world {
+            if let Some(decal) = &self.placed[slot] {
+                push_batch(&mut self.world_batches, decal);
+            }
+        }
+        for &(_, slot) in &self.shown.solid {
+            if let Some(decal) = &self.placed[slot] {
+                push_batch(&mut self.solid_entity_batches, decal);
+            }
+        }
+        for &(entity, slot) in &self.shown.trans {
+            if let Some(decal) = &self.placed[slot] {
+                self.trans_entity_batches.push((
+                    entity,
+                    (decal.tex_id, decal.first, decal.local_verts.len() as u32),
+                ));
+            }
+        }
+    }
+
+    /// All decals of the ring, the hidden ones too: looking around moves no vertices.
+    fn upload_vertices(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         self.scratch_verts.clear();
-        let mut decals: Vec<&PlacedDecal> = self.placed.iter().flatten().collect();
-        decals.sort_unstable_by_key(|d| d.order);
-        for d in decals {
-            let first = self.scratch_verts.len() as u32;
-            transform_decal_vertices(&d.local_verts, &d.brush, &mut self.scratch_verts);
-            let count = self.scratch_verts.len() as u32 - first;
-            let next = (d.tex_id, first, count);
-            let last = if d.entity_index == 0 {
-                self.world_batches.last_mut()
-            } else if d.brush.translucent {
-                self.trans_entity_batches
-                    .last_mut()
-                    .filter(|(entity, _)| *entity == d.entity_index)
-                    .map(|(_, batch)| batch)
-            } else {
-                self.solid_entity_batches.last_mut()
-            };
-            match last {
-                Some(last) if last.0 == d.tex_id && last.1 + last.2 == first => last.2 += count,
-                _ if d.entity_index == 0 => self.world_batches.push(next),
-                _ if d.brush.translucent => self.trans_entity_batches.push((d.entity_index, next)),
-                _ => self.solid_entity_batches.push(next),
+        for &slot in &self.by_order {
+            if let Some(decal) = &mut self.placed[slot] {
+                decal.first = self.scratch_verts.len() as u32;
+                place_vertices(&decal.local_verts, &decal.look, &mut self.scratch_verts);
             }
         }
         if self.scratch_verts.len() > self.vertex_cap {
@@ -1157,6 +1343,279 @@ mod tests {
         dir[16..22].copy_from_slice(name);
         wad.extend_from_slice(&dir);
         WadArchive::parse(wad).expect("synthetic spray wad")
+    }
+
+    /// A decal on the plane X = 0 of its brush.
+    fn placed(entity_index: u16, face_index: usize, back: bool) -> Option<PlacedDecal> {
+        Some(PlacedDecal {
+            tex_id: 0,
+            permanent: false,
+            entity_index,
+            submodel: usize::from(entity_index),
+            face_index,
+            plane: FacePlane {
+                normal: Vec3::X,
+                dist: 0.0,
+                back,
+            },
+            placement: DecalPlacement {
+                corner: [0.0; 2],
+                size: [16; 2],
+                scale: 1.0,
+                flip: [false; 2],
+            },
+            local_verts: Vec::new(),
+            look: BrushEntityTransform::WORLD.look(),
+            first: 0,
+            order: 0,
+        })
+    }
+
+    /// The visible set of the walls reaches the decals with the same numbers of faces.
+    #[test]
+    fn a_decal_on_a_wall_outside_the_visible_set_is_not_shown() {
+        let required = std::env::var("CS16_REQUIRE_RETAIL").as_deref() == Ok("1");
+        let root = std::path::Path::new(r"D:\SteamLibrary\steamapps\common\Half-Life");
+        let map = Vfs::discover(Some(root), cs_vfs::VfsConfig::default())
+            .ok()
+            .and_then(|vfs| BspMap::load(&vfs, "de_dust2").ok());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()));
+        let gpu = adapter.ok().and_then(|adapter| {
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+        });
+        let (Some(map), Some((device, queue))) = (map, gpu) else {
+            assert!(!required, "de_dust2 and a GPU are needed");
+            eprintln!("SKIPPED: no de_dust2 or no GPU");
+            return;
+        };
+        let mut walls =
+            crate::render::bsp_renderer::BspRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        walls.upload_map(&device, &queue, &map);
+        walls.set_skip_submodels(true);
+        let eye = Vec3::new(-1100.0, -760.0, 260.0);
+        walls.prepare_world_pvs(&device, &queue, eye, true);
+        assert!(walls.visible_world_faces(false).is_none(), "r_novis");
+        let seen = walls.visible_world_faces(true).expect("a visible set");
+
+        // The same set from the leaves, by the numbers the decals have; the row starts at leaf 1.
+        let leaves = map.decompress_pvs(map.find_leaf(eye));
+        let mut in_leaves = vec![false; map.faces.len()];
+        for (leaf, _) in map
+            .leafs
+            .iter()
+            .skip(1)
+            .zip(&leaves)
+            .filter(|(_, seen)| **seen)
+        {
+            let first = usize::from(leaf.first_mark_surface);
+            for &face in &map.mark_surfaces[first..first + usize::from(leaf.num_mark_surfaces)] {
+                in_leaves[usize::from(face)] = true;
+            }
+        }
+        let mut counts = [0usize; 2];
+        for (index, face) in map
+            .faces
+            .iter()
+            .enumerate()
+            .take(map.models[0].num_faces as usize)
+        {
+            let plane = &map.planes[usize::from(face.plane)];
+            let mut ring = [placed(0, index, face.plane_side != 0)];
+            let decal = ring[0].as_mut().expect("a decal");
+            (decal.plane.normal, decal.plane.dist) = (plane.normal, plane.dist);
+            if !decal.plane.faces_in_world(eye) || map.face_shape(index).is_none() {
+                continue;
+            }
+            let shown = !collect(&mut ring, eye, Some(seen), &[]).world.is_empty();
+            assert_eq!(shown, in_leaves[index], "face {index}");
+            counts[usize::from(shown)] += 1;
+        }
+        assert!(
+            counts[0] > 500 && counts[1] > 500,
+            "hidden, shown: {counts:?}"
+        );
+    }
+
+    #[test]
+    fn a_new_round_keeps_only_the_decals_of_the_map() {
+        let mut ring = vec![
+            placed(0, 0, false),
+            None,
+            placed(3, 1, false),
+            placed(0, 2, false),
+        ];
+        ring[2].as_mut().expect("a decal").permanent = true;
+        assert!(remove_round_decals(&mut ring));
+        let left: Vec<bool> = ring.iter().map(Option::is_some).collect();
+        assert_eq!(left, [false, false, true, false]);
+        assert!(!remove_round_decals(&mut ring), "nothing more to remove");
+    }
+
+    fn brush(entity_index: u16, mode: EntRenderMode, matrix: Mat4) -> BrushDraw {
+        BrushDraw {
+            entity_index,
+            submodel: u32::from(entity_index),
+            matrix,
+            mode,
+            blend: 0.5,
+            amt: 0.5,
+            color: [1.0; 3],
+            solid: mode.is_opaque(),
+            distance_sq: 0.0,
+            order: 0,
+            frame: 0.0,
+            scroll_speed: 0.0,
+            wave: 0.0,
+        }
+    }
+
+    fn collect(
+        placed: &mut [Option<PlacedDecal>],
+        eye: Vec3,
+        world_faces: Option<&[bool]>,
+        brushes: &[BrushDraw],
+    ) -> ShownDecals {
+        let mut shown = ShownDecals::default();
+        let by_order: Vec<usize> = (0..placed.len()).collect();
+        shown.collect(placed, &by_order, eye, world_faces, brushes.iter());
+        shown
+    }
+
+    #[test]
+    fn a_decal_of_the_world_shows_with_its_face() {
+        // The two sides of a thin wall: a decal lands on both.
+        let mut ring = [placed(0, 0, false), placed(0, 1, true)];
+        let mut world =
+            |eye: Vec3, faces: Option<&[bool]>| collect(&mut ring, eye, faces, &[]).world;
+        assert_eq!(world(Vec3::X * 10.0, None), [0]);
+        assert_eq!(world(Vec3::X * -10.0, None), [1]);
+        assert_eq!(world(Vec3::X * 10.0, Some(&[true, true])), [0]);
+        assert_eq!(world(Vec3::X * 10.0, Some(&[false, true])), [0; 0]);
+        assert_eq!(world(Vec3::X * -10.0, Some(&[true, false])), [0; 0]);
+        assert_eq!(world(Vec3::X * -10.0, Some(&[true])), [0; 0]);
+    }
+
+    #[test]
+    fn a_decal_of_a_brush_shows_with_its_side_of_the_moved_brush() {
+        let mut ring = [placed(3, 0, false), placed(3, 1, true)];
+        let moved = Mat4::from_translation(Vec3::X * 100.0);
+        // Its +X looks along +Y.
+        let turned = moved * Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let mut on = |eye: Vec3, matrix: Mat4| {
+            let brushes = [brush(3, EntRenderMode::Normal, matrix)];
+            collect(&mut ring, eye, None, &brushes).solid
+        };
+        assert_eq!(on(Vec3::X * 50.0, Mat4::IDENTITY), [(3, 0)]);
+        assert_eq!(on(Vec3::X * 50.0, moved), [(3, 1)]);
+        assert_eq!(on(Vec3::X * 150.0, moved), [(3, 0)]);
+        assert_eq!(on(Vec3::new(50.0, 20.0, 0.0), turned), [(3, 0)]);
+        assert_eq!(on(Vec3::new(150.0, -20.0, 0.0), turned), [(3, 1)]);
+        // Seen along the plane a brush draws neither side.
+        assert_eq!(on(Vec3::Y * 50.0, Mat4::IDENTITY), []);
+    }
+
+    #[test]
+    fn a_decal_waits_while_its_brush_is_not_drawn() {
+        let mut ring = [placed(3, 0, false)];
+        let eye = Vec3::X * 50.0;
+        let brushes = [brush(3, EntRenderMode::Normal, Mat4::IDENTITY)];
+        assert_eq!(collect(&mut ring, eye, None, &[]), ShownDecals::default());
+        assert_eq!(collect(&mut ring, eye, None, &brushes).solid, [(3, 0)]);
+        // Another brush under the same number.
+        let mut other = brushes;
+        other[0].submodel = 9;
+        assert_eq!(collect(&mut ring, eye, None, &other).solid, []);
+    }
+
+    #[test]
+    fn decals_of_a_brush_with_holes_need_the_next_brush_with_decals() {
+        use EntRenderMode::{Normal, TransAdd, TransAlpha, TransColor, TransTexture};
+        let eye = Vec3::X * 500.0;
+        let mut ring = [placed(3, 0, false), placed(4, 0, false)];
+        let fence = brush(3, TransAlpha, Mat4::IDENTITY);
+        let shift = Mat4::from_translation(Vec3::Z * 8.0);
+        let mut trans = |after: &[BrushDraw]| {
+            let brushes: Vec<_> = std::iter::once(&fence).chain(after).cloned().collect();
+            let shown = collect(&mut ring, eye, None, &brushes);
+            assert!(shown.solid.is_empty());
+            (shown.trans, ring[0].as_ref().unwrap().look)
+        };
+        assert_eq!(trans(&[]).0, []);
+        // This one has no decals of its own.
+        assert_eq!(trans(&[brush(5, TransTexture, shift)]).0, []);
+        // This one shows none.
+        assert_eq!(trans(&[brush(4, TransColor, shift)]).0, []);
+        let away = Mat4::from_translation(Vec3::X * 900.0);
+        assert_eq!(trans(&[brush(4, TransTexture, away)]).0, []);
+        // They go where the glass goes, without light.
+        let (shown, look) = trans(&[brush(4, TransTexture, shift)]);
+        assert_eq!(shown, [(4, 0), (4, 1)]);
+        assert_eq!((look.matrix, look.lit), (shift, false));
+        assert_eq!(look.color, [1.0, 1.0, 1.0, 0.5]);
+        assert_eq!(trans(&[brush(4, TransAdd, shift)]).1.color[0], 0.5);
+
+        // Solid brushes come before it and take nothing.
+        let brushes = [brush(4, Normal, shift), fence];
+        let shown = collect(&mut ring, eye, None, &brushes);
+        assert_eq!((shown.solid, shown.trans), (vec![(4, 1)], vec![]));
+    }
+
+    /// The walls are culled by the turn of their triangles, their decals by the plane.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_plane_of_a_face_agrees_with_its_triangles() {
+        let root = std::path::Path::new(r"D:\SteamLibrary\steamapps\common\Half-Life");
+        let vfs = Vfs::discover(Some(root), cs_vfs::VfsConfig::default());
+        let map = vfs
+            .ok()
+            .and_then(|vfs| BspMap::load(&vfs, "de_vertigo").ok());
+        let Some(map) = map else {
+            assert!(std::env::var("CS16_REQUIRE_RETAIL").as_deref() != Ok("1"));
+            eprintln!("SKIPPED: no de_vertigo");
+            return;
+        };
+        let (verts, indices, spans) = map.build_world_face_meshes();
+        let mut sides = [0usize; 2];
+        for (index, face) in map.faces.iter().enumerate() {
+            let (Some(shape), Some(Some(span))) = (map.face_shape(index), spans.get(index)) else {
+                continue;
+            };
+            let plane = &map.planes[usize::from(face.plane)];
+            let plane = FacePlane {
+                normal: plane.normal,
+                dist: plane.dist,
+                back: face.plane_side != 0,
+            };
+            // Counter-clockwise from ahead is the front of the pipelines.
+            let first = span.first_index as usize;
+            let turn: Vec3 = indices[first..first + span.index_count as usize]
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|t| {
+                    let [a, b, c] = t.map(|i| Vec3::from_array(verts[i as usize].position));
+                    (b - a).cross(c - a)
+                })
+                .sum();
+            if turn.length() < 1.0 {
+                continue;
+            }
+            let middle = shape.verts.iter().map(|v| v.0).sum::<Vec3>() / shape.verts.len() as f32;
+            let ahead = middle + turn.normalize() * 8.0;
+            let behind = middle - turn.normalize() * 8.0;
+            assert!(
+                plane.faces_in_world(ahead) && plane.faces_in_brush(ahead),
+                "{index}"
+            );
+            assert!(
+                !plane.faces_in_world(behind) && !plane.faces_in_brush(behind),
+                "{index}"
+            );
+            sides[usize::from(plane.back)] += 1;
+        }
+        assert!(sides[0] > 100 && sides[1] > 100, "{sides:?}");
     }
 
     #[test]
@@ -1306,6 +1765,7 @@ mod tests {
             false,
             None,
             None,
+            std::iter::empty(),
         );
         assert_eq!(
             dr.vertex_buffer_realloc_count(),

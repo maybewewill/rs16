@@ -1815,25 +1815,23 @@ fn screen5_hud_anim_fades() {
     let mut hud = HudState {
         health: 100,
         armor: 100,
-        money: 800,
-        money_flash: true,
         ..HudState::default()
     };
-    anim.step(0.016, &hud, 1.0);
+    hud.set_money(800, true);
+    anim.step(&hud, 1.0);
     assert_eq!(anim.health_fade, 0.0);
 
     hud.health = 75;
-    hud.money = 1600;
-    anim.step(0.016, &hud, 1.1);
+    hud.set_money(1600, true);
+    anim.step(&hud, 1.1);
     assert!(anim.health_fade > 95.0 && anim.health_fade <= 100.0);
-    assert_eq!(anim.money_delta, 800);
-    assert!(anim.money_fade > 4.9);
-    assert!(anim.money_show_delta);
+    assert_eq!(hud.money_change, 800);
+    assert!(anim.money_fade > 4.8);
+    assert!(hud.money_flash);
 
-    hud.money_flash = false;
-    hud.money = 1200;
-    anim.step(0.016, &hud, 1.2);
-    assert!(!anim.money_show_delta);
+    hud.set_money(1200, false);
+    anim.step(&hud, 1.2);
+    assert_eq!((hud.money_change, hud.money_flash), (-400, false));
 }
 
 #[test]

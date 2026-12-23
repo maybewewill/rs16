@@ -11,7 +11,7 @@ use crate::entity::{
     DoorBlockSource, FCAP_ACROSS_TRANSITION, FCAP_IMPULSE_USE, GameEntity, UseType, with_entity,
 };
 use crate::menus::atoi;
-use crate::player::{ATTN_NORM, DEAD_NO, PITCH_NORM, dmg, player_slot};
+use crate::player::{ATTN_NORM, DEAD_NO, PITCH_NORM, dmg};
 use crate::targets::{is_master_triggered, use_targets};
 use crate::world::{atof, brush_model_number, set_movedir};
 

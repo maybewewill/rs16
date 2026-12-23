@@ -663,7 +663,9 @@ fn add_dynamic_lights(
     }
 }
 
-/// Animated (`+0..+9`) and alternate/toggleable (`+A..+J`) BSP texture resolution table.
+/// Animated textures: `+0..+9` and `+A..+J` of one name are two loops, and an entity that is
+/// switched on (`frame` is not 0) shows the other loop than the one its faces name
+/// (`Mod_LoadTextures`, hw.dll `0x10240f50`, and `R_TextureAnimation`, `0x1024c470`).
 #[derive(Debug, Clone, Default)]
 pub struct TextureAnimTable {
     entries: Vec<TextureAnimEntry>,
@@ -671,8 +673,10 @@ pub struct TextureAnimTable {
 
 #[derive(Debug, Clone, Default)]
 struct TextureAnimEntry {
-    primary: Vec<usize>,
-    alt: Vec<usize>,
+    /// The loop the texture belongs to.
+    own: Vec<usize>,
+    /// `alternate_anims`.
+    other: Vec<usize>,
 }
 
 impl TextureAnimTable {
@@ -703,11 +707,13 @@ impl TextureAnimTable {
             alt_pairs.sort_by_key(|&(tag, _)| tag);
             let primary: Vec<usize> = primary_pairs.into_iter().map(|(_, i)| i).collect();
             let alt: Vec<usize> = alt_pairs.into_iter().map(|(_, i)| i).collect();
-            for &i in primary.iter().chain(alt.iter()) {
-                entries[i] = TextureAnimEntry {
-                    primary: primary.clone(),
-                    alt: alt.clone(),
-                };
+            for (own, other) in [(&primary, &alt), (&alt, &primary)] {
+                for &i in own {
+                    entries[i] = TextureAnimEntry {
+                        own: own.clone(),
+                        other: other.clone(),
+                    };
+                }
             }
         }
         Self { entries }
@@ -718,12 +724,10 @@ impl TextureAnimTable {
         let Some(entry) = self.entries.get(tex_idx) else {
             return tex_idx;
         };
-        let chain = if entity_frame != 0.0 && !entry.alt.is_empty() {
-            &entry.alt
-        } else if !entry.primary.is_empty() {
-            &entry.primary
-        } else if !entry.alt.is_empty() {
-            &entry.alt
+        let chain = if entity_frame != 0.0 && !entry.other.is_empty() {
+            &entry.other
+        } else if !entry.own.is_empty() {
+            &entry.own
         } else {
             return tex_idx;
         };
@@ -3280,6 +3284,10 @@ mod tests {
         // Non-zero entity frame switches to +A/+B chain
         assert_eq!(table.resolve(0, 0.0, 1.0), 2);
         assert_eq!(table.resolve(0, 0.15, 1.0), 3);
+        // A face that names the +A loop shows it while the entity is off, and +0 when it is on.
+        assert_eq!(table.resolve(2, 0.0, 0.0), 2);
+        assert_eq!(table.resolve(2, 0.15, 0.0), 3);
+        assert_eq!(table.resolve(2, 0.0, 1.0), 0);
         // Plain texture unchanged
         assert_eq!(table.resolve(4, 0.5, 1.0), 4);
     }

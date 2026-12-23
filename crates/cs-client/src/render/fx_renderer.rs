@@ -199,6 +199,8 @@ pub struct FxRenderer {
     uniform_bg: wgpu::BindGroup,
     tex_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    /// `gl_texturemode` and `gl_ansio` of the sampler.
+    filter: (TextureFilterMode, u16),
     /// Slot 0 is the 1x1 white texture, [`DOT_SLOT`] the particle disc; a `None` slot is a sprite that failed to load.
     textures: Vec<Option<Vec<wgpu::BindGroup>>>,
     path_to_slot: HashMap<String, usize>,
@@ -432,7 +434,8 @@ impl FxRenderer {
                 },
             ],
         });
-        let sampler = create_sampler(device, "fx_sampler", TextureFilterMode::default(), 1, false);
+        let filter = (TextureFilterMode::default(), 1);
+        let sampler = create_sampler(device, "fx_sampler", filter.0, filter.1, false);
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("fx_layout"),
@@ -540,6 +543,7 @@ impl FxRenderer {
             uniform_bg,
             tex_bgl,
             sampler,
+            filter,
             textures: vec![Some(vec![white_bg]), Some(vec![dot_bg])],
             path_to_slot: HashMap::new(),
             gamma: GammaTables::build(GoldSrcGammaConfig::default()),
@@ -584,8 +588,27 @@ impl FxRenderer {
         let have = self.gamma.config;
         if (have.gamma, have.texgamma) != (cfg.gamma, cfg.texgamma) {
             self.gamma = GammaTables::build(cfg);
-            self.path_to_slot.clear();
-            self.textures.truncate(DOT_SLOT + 1);
+            self.forget_sprites();
+        }
+    }
+
+    fn forget_sprites(&mut self) {
+        self.path_to_slot.clear();
+        self.textures.truncate(DOT_SLOT + 1);
+    }
+
+    /// `gl_texturemode` and `gl_ansio` for the sprites of beams and streaks (`hw.dll`
+    /// `0x1023d260`); the two built-in textures keep their filter.
+    pub fn set_texture_filter(
+        &mut self,
+        device: &wgpu::Device,
+        mode: TextureFilterMode,
+        anisotropy: u16,
+    ) {
+        if self.filter != (mode, anisotropy) {
+            self.filter = (mode, anisotropy);
+            self.sampler = create_sampler(device, "fx_sampler", mode, anisotropy, false);
+            self.forget_sprites();
         }
     }
 

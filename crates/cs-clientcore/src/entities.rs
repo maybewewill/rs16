@@ -166,6 +166,8 @@ pub struct ClientEntity {
     pub prevstate: GoldSrcEntityState,
     /// `curstate.msg_time`: the server time of the packet `curstate` came in.
     pub cur_msg_time: f32,
+    /// `prevstate.msg_time`.
+    pub prev_msg_time: f32,
     /// `curstate.messagenum`: the sequence of the packet `curstate` came in (0: never).
     pub messagenum: u32,
     pub latched: Latched,
@@ -189,6 +191,7 @@ impl ClientEntity {
             curstate: GoldSrcEntityState::default(),
             prevstate: GoldSrcEntityState::default(),
             cur_msg_time: 0.0,
+            prev_msg_time: 0.0,
             messagenum: 0,
             latched: Latched::default(),
             ph: [PositionHistory::default(); HISTORY_MAX],
@@ -244,6 +247,7 @@ impl ClientEntity {
             self.latched.prevcontroller = self.curstate.controller;
             self.latched.resets = self.latched.resets.wrapping_add(1);
             self.prevstate = self.curstate.clone();
+            self.prev_msg_time = self.cur_msg_time;
         }
         self.latched.prevanimtime = mtime as f32;
         self.curstate.animtime = mtime as f32;
@@ -409,6 +413,7 @@ impl EntityStore {
 
             // Shuffle the states.
             ent.prevstate = std::mem::replace(&mut ent.curstate, new_state);
+            ent.prev_msg_time = ent.cur_msg_time;
             ent.cur_msg_time = cx.mtime as f32;
             ent.messagenum = cx.parsecount;
 

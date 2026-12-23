@@ -220,6 +220,7 @@ pub struct SpriteRenderer {
     tex_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     filter_mode: TextureFilterMode,
+    anisotropy: u16,
     uniform_buf: wgpu::Buffer,
     uniform_bg: wgpu::BindGroup,
     vertex_buf: wgpu::Buffer,
@@ -416,6 +417,7 @@ impl SpriteRenderer {
             tex_bgl,
             sampler,
             filter_mode,
+            anisotropy: 1,
             uniform_buf,
             uniform_bg,
             vertex_buf,
@@ -450,12 +452,19 @@ impl SpriteRenderer {
         );
     }
 
-    pub fn set_texture_filter(&mut self, device: &wgpu::Device, mode: TextureFilterMode) {
-        if self.filter_mode == mode {
+    /// `gl_texturemode` and `gl_ansio`; the original sets both on every texture it loads (`hw.dll`
+    /// `0x1023d260`).
+    pub fn set_texture_filter(
+        &mut self,
+        device: &wgpu::Device,
+        mode: TextureFilterMode,
+        anisotropy: u16,
+    ) {
+        if (self.filter_mode, self.anisotropy) == (mode, anisotropy) {
             return;
         }
-        self.filter_mode = mode;
-        self.sampler = create_sampler(device, "sprite_sampler", mode, 1, true);
+        (self.filter_mode, self.anisotropy) = (mode, anisotropy);
+        self.sampler = create_sampler(device, "sprite_sampler", mode, anisotropy, true);
         for (idx, spr) in self.sprites.iter_mut().flatten().enumerate() {
             for (fi, f) in spr.frames.iter_mut().enumerate() {
                 f.bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {

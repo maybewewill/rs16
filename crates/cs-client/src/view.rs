@@ -5185,7 +5185,13 @@ impl ViewBuilder {
         if e.latched.sequencetime != 0.0 && since < SEQUENCE_FADE && known {
             let weight = (1.0 - since / SEQUENCE_FADE).clamp(0.0, 1.0);
             r.prev_sequence = Some((old, drawn.frame, weight));
-            r.prev_seq_blending = Some(e.latched.prevseqblending);
+            // The turn of a player is worked out anew each time and counts for the old sequence
+            // too (`0x1004aed0`, `0x1004ae50`).
+            r.prev_seq_blending = Some(if r.player && r.renderfx != RENDERFX_DEAD_PLAYER {
+                r.blending
+            } else {
+                e.latched.prevseqblending
+            });
         } else if r.seen.contains(&true) {
             drawn.frame = frame_from(r.animtime);
         }
@@ -8022,7 +8028,9 @@ mod tests {
             (weight - 0.8).abs() < 1e-3,
             "seq_elapsed=0.04 must give crossfade weight 0.8, got {weight}"
         );
-        assert_eq!(fv.prev_seq_blendings, vec![(4, [42, 180])]);
+        // Not the turn at the change, 42 and 180, but that of the picture.
+        assert_eq!(fv.prev_seq_blendings, vec![(4, ent.blending)]);
+        assert_ne!(ent.blending, [42, 180]);
 
         // The old sequence is in the picture until 0.2 s after the change.
         let mut weight_at = |cl_time: f32| {

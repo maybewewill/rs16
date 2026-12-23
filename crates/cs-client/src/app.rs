@@ -1509,7 +1509,7 @@ impl Cs16App {
         self.render_precache_warmed = false;
         self.buy_scripts_synced = false;
         self.feeds = HudFeeds::default();
-        self.hud_anim = HudAnimState::default();
+        self.hud_anim.restart();
         self.view_stats = ViewStats::default();
         self.menu_ui.visible = true;
         self.chat_ui.open = false;
@@ -4064,7 +4064,7 @@ impl Cs16App {
                 self.camera.position
             };
             self.session
-                .with_hud(|h| self.hud_anim.step_with_pose(dt, h, hud_now, origin, angles));
+                .with_hud(|h| self.hud_anim.step_with_pose(h, hud_now, origin, angles));
         }
 
         if has_view {

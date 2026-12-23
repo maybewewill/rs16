@@ -200,6 +200,7 @@ pub struct HudVisibility {
     pub money: bool,
     pub ammo: bool,
     pub weapon_buckets: bool,
+    /// The radar and the other things the health display draws without the suit.
     pub radar: bool,
     pub crosshair: bool,
 }
@@ -230,7 +231,7 @@ pub fn compute_hud_visibility(
         money: observer_mode == 0 && (hidden & HIDEHUD_MONEY) == 0,
         ammo: suit && observer_mode != 4 && (hidden & HIDEHUD_WEAPONS) == 0,
         weapon_buckets: suit && observer_mode != 4 && (hidden & HIDEHUD_WEAPONS) == 0,
-        radar: suit && observer_mode == 0 && (hidden & HIDEHUD_HEALTH) == 0,
+        radar: observer_mode == 0 && (hidden & HIDEHUD_HEALTH) == 0,
         crosshair: (hidden & HIDEHUD_CROSSHAIR) == 0
             && (observer_mode == 4 || (suit && (hidden & HIDEHUD_WEAPONS) == 0)),
     }
@@ -1161,18 +1162,20 @@ fn status_color(icon: &StatusIcon, flash_on: bool) -> Option<Color32> {
 /// `CHudAccountBalance`, `CHudRoundTimer`, `CHudStatusIcons`, `CHudScenarioStatus`, `CHudRadar`).
 #[derive(Debug, Clone, Default)]
 pub struct HudAnimState {
+    /// The time of the last picture and what passed since the one before (`gHUD.m_flTime`,
+    /// `m_flTimeDelta`).
+    pub time: f32,
+    pub time_delta: f32,
     pub last_health: Option<u8>,
     pub health_fade: f32,
     pub last_armor: Option<i16>,
     pub armor_fade: f32,
     pub last_weapon_seq: u32,
     pub ammo_fade: f32,
-    pub last_money: i32,
     pub last_hud_resets: u32,
-    pub money_delta: i32,
+    pub last_money_seq: u32,
     pub money_fade: f32,
     pub money_delta_fade: f32,
-    pub money_show_delta: bool,
     pub last_blink_seq: u32,
     pub money_blink_amt: i32,
     pub money_blink_next: f64,
@@ -1183,6 +1186,7 @@ pub struct HudAnimState {
     pub status_flash_on: bool,
     pub status_flash_next: f64,
     pub last_scenario_seq: u32,
+    pub scenario_active: bool,
     pub scenario_alpha: i32,
     pub scenario_flash_alpha: i32,
     pub scenario_flash_interval: f32,
@@ -1196,31 +1200,53 @@ pub struct HudAnimState {
 }
 
 impl HudAnimState {
-    pub fn step(&mut self, dt: f32, hud: &HudState, now: f64) {
-        self.step_with_pose(dt, hud, now, Vec3::ZERO, Vec3::ZERO);
+    /// The state for another game. The time of the last picture stays (`gHUD.m_flTime`).
+    pub fn restart(&mut self) {
+        *self = Self {
+            time: self.time,
+            ..Self::default()
+        };
     }
 
-    /// `origin` and `angles` are the player's own: no eye height and no recoil.
-    pub fn step_with_pose(
-        &mut self,
-        dt: f32,
-        hud: &HudState,
-        now: f64,
-        origin: Vec3,
-        angles: Vec3,
-    ) {
-        let dt = dt.clamp(0.0, 0.25);
-        self.health_fade = (self.health_fade - dt * 20.0).max(0.0);
-        self.armor_fade = (self.armor_fade - dt * 20.0).max(0.0);
+    pub fn step(&mut self, hud: &HudState, now: f64) {
+        self.step_with_pose(hud, now, Vec3::ZERO, Vec3::ZERO);
+    }
+
+    /// What the elements do after they are drawn: ammo (client.dll `0x10043a60`), scenario icon
+    /// (`0x10064cc0`), hazard icons (`0x1004e070`) and pain arrows (`0x1004e290`).
+    fn after_the_last_picture(&mut self) {
+        let (dt, now) = (self.time_delta, f64::from(self.time));
         self.ammo_fade = (self.ammo_fade - dt * 20.0).max(0.0);
-        self.money_fade = (self.money_fade - dt).max(0.0);
-        if self.money_fade == 0.0 {
-            self.money_delta = 0;
+        if self.scenario_alpha > 100 {
+            self.scenario_alpha = (self.scenario_alpha as f32 * 0.9) as i32;
         }
-        self.money_delta_fade = (self.money_delta_fade - dt).max(0.0);
-        if self.money_delta_fade == 0.0 {
-            self.money_show_delta = false;
+        if self.scenario_flash_interval != 0.0 && now >= self.scenario_next_flash {
+            self.scenario_alpha = self.scenario_flash_alpha;
+            self.scenario_next_flash = now + f64::from(self.scenario_flash_interval);
         }
+        for p in &mut self.pain_fades {
+            *p = if *p <= 0.4 {
+                0.0
+            } else {
+                (*p - dt * 2.0).max(0.0)
+            };
+        }
+        let pulse = ((now * 2.0).sin().abs() * 256.0) as i32;
+        self.hazard_expires
+            .retain(|_, exp| *exp > now || pulse >= 40);
+        self.hazard_order
+            .retain(|slot| self.hazard_expires.contains_key(slot));
+    }
+
+    /// The state for the picture at `now`: once per picture. The fades follow the time of the game
+    /// between two pictures (`CHud::Redraw`, client.dll `0x10053e80`), so they stop with it, and
+    /// the first picture ends all of them. `origin` and `angles` are the player's own: no eye
+    /// height and no recoil.
+    pub fn step_with_pose(&mut self, hud: &HudState, now: f64, origin: Vec3, angles: Vec3) {
+        self.after_the_last_picture();
+        let last_picture = f64::from(self.time);
+        self.time_delta = (now as f32 - self.time).max(0.0);
+        self.time = now as f32;
 
         if self.last_health != Some(hud.health) {
             if self.last_health.is_some() {
@@ -1243,20 +1269,24 @@ impl HudAnimState {
         // (client.dll 0x100456b0, 0x10046530).
         if self.last_hud_resets != hud.hud_resets {
             self.last_hud_resets = hud.hud_resets;
-            self.last_money = 0;
             self.money_fade = 0.0;
             self.money_delta_fade = 0.0;
             self.money_blink_amt = 0;
             self.timer_panic_color = false;
             self.timer_panic_next = 0.0;
         }
-        if self.last_money != hud.money {
-            self.money_delta = hud.money - self.last_money;
-            self.money_fade = 5.0;
-            self.money_delta_fade = 2.5;
-            self.money_show_delta = hud.money_flash;
-            self.last_money = hud.money;
+        if self.last_money_seq != hud.money_change_seq {
+            self.last_money_seq = hud.money_change_seq;
+            if hud.money_change != 0 {
+                self.money_fade = 5.0;
+                self.money_delta_fade = 2.5;
+            }
         }
+        let dt = self.time_delta;
+        self.health_fade = (self.health_fade - dt * 20.0).max(0.0);
+        self.armor_fade = (self.armor_fade - dt * 20.0).max(0.0);
+        self.money_fade = (self.money_fade - dt).max(0.0);
+        self.money_delta_fade = (self.money_delta_fade - dt).max(0.0);
 
         if hud.blink_account_seq != self.last_blink_seq {
             self.last_blink_seq = hud.blink_account_seq;
@@ -1301,58 +1331,29 @@ impl HudAnimState {
             self.status_flash_next = now + 0.1;
         }
 
+        // `MsgFunc_Scenario` (client.dll 0x10064e60). The icon that goes leaves its flashing behind.
         if hud.scenario_seq != self.last_scenario_seq {
             self.last_scenario_seq = hud.scenario_seq;
-            match &hud.scenario {
-                Some(sc) if sc.alpha > 0 => {
-                    let was_hidden = self.scenario_alpha <= 0;
-                    self.scenario_flash_alpha = i32::from(sc.alpha).max(100);
-                    if was_hidden {
-                        self.scenario_alpha = i32::from(sc.alpha);
-                    }
-                    if let Some((rate, delay)) = sc.flash
-                        && self.scenario_alpha != 100
-                    {
-                        self.scenario_flash_interval = f32::from(rate.max(0)) * 0.01;
-                        if self.scenario_next_flash == 0.0 {
-                            self.scenario_next_flash = now;
-                        }
-                        self.scenario_next_flash += f64::from(delay.max(0)) * 0.01;
-                    } else {
-                        self.scenario_flash_interval = 0.0;
-                        self.scenario_next_flash = 0.0;
-                    }
+            let was_active = self.scenario_active;
+            self.scenario_active = false;
+            if let Some(sc) = hud.scenario.as_ref().filter(|sc| sc.alpha > 0) {
+                self.scenario_active = true;
+                self.scenario_flash_alpha = i32::from(sc.alpha).max(100);
+                if !was_active {
+                    self.scenario_alpha = i32::from(sc.alpha);
                 }
-                _ => {
-                    self.scenario_alpha = 0;
-                    self.scenario_flash_alpha = 0;
-                    self.scenario_flash_interval = 0.0;
-                    self.scenario_next_flash = 0.0;
+                if let Some((rate, delay)) = sc.flash
+                    && self.scenario_alpha != 100
+                {
+                    self.scenario_flash_interval = f32::from(rate) * 0.01;
+                    if self.scenario_next_flash == 0.0 {
+                        self.scenario_next_flash = last_picture;
+                    }
+                    self.scenario_next_flash += f64::from(delay) * 0.01;
                 }
-            }
-        }
-        if hud.scenario.as_ref().is_some_and(|s| s.alpha > 0) {
-            if self.scenario_alpha > 100 {
-                self.scenario_alpha = ((self.scenario_alpha as f32)
-                    * 0.9f32.powf((dt * 60.0).clamp(0.1, 4.0)))
-                    as i32;
-            }
-            if self.scenario_flash_interval > 0.0 && now >= self.scenario_next_flash {
-                self.scenario_alpha = self.scenario_flash_alpha;
-                self.scenario_next_flash = now + f64::from(self.scenario_flash_interval);
             }
         }
 
-        for p in &mut self.pain_fades {
-            if *p <= 0.4 {
-                *p = 0.0;
-            } else {
-                *p = (*p - dt * 2.0).max(0.0);
-                if *p <= 0.4 {
-                    *p = 0.0;
-                }
-            }
-        }
         if hud.damage_seq != self.last_damage_seq {
             self.last_damage_seq = hud.damage_seq;
             if let Some(d) = hud.damage {
@@ -1365,11 +1366,6 @@ impl HudAnimState {
                 }
             }
         }
-        let pulse_a = (((now * 2.0).sin().abs()) * 256.0) as i32;
-        self.hazard_expires
-            .retain(|_, exp| *exp > now || pulse_a >= 40);
-        self.hazard_order
-            .retain(|slot| self.hazard_expires.contains_key(slot));
     }
 }
 
@@ -1649,7 +1645,13 @@ fn draw_cs16_hud_impl(
     let bottom_y = screen.bottom() - (num_h * 0.5).floor() - num_h;
     let flash_on = ((hud.time_sec / 0.1) as i32) % 2 == 0;
 
-    if hud.alive {
+    let vis = compute_hud_visibility(
+        hud.suit,
+        extras.observer_mode,
+        state.hidden,
+        round_timer_shown(state.bomb),
+    );
+    if vis.radar && extras.hud_draw {
         let pain = extras.anim.map_or([0.0; 4], |a| a.pain_fades);
         let cx = screen.center().x;
         let cy = screen.center().y;
@@ -1700,13 +1702,6 @@ fn draw_cs16_hud_impl(
     if !extras.hud_draw {
         return;
     }
-
-    let vis = compute_hud_visibility(
-        hud.suit,
-        extras.observer_mode,
-        state.hidden,
-        round_timer_shown(state.bomb),
-    );
 
     // 2b. `Train` speed indicator and the `BotProgress` bar (client.dll `CHudTrain`, `CCSProgressBar`).
     if (state.hidden & HIDEHUD_ALL) == 0 {
@@ -1981,8 +1976,7 @@ fn draw_cs16_hud_impl(
     }
     // `CHudScenarioStatus` (`client.dll:0x10064cc0`): right of the timer's place, also while a planted
     // bomb hides the timer.
-    if hud.alive
-        && (state.hidden & (HIDEHUD_HEALTH | HIDEHUD_ALL)) == 0
+    if vis.radar
         && let Some(ref sc) = state.scenario
         && sc.alpha > 0
         && !sc.sprite.is_empty()
@@ -2026,27 +2020,27 @@ fn draw_cs16_hud_impl(
         let mut delta_info: Option<(i32, [u8; 3])> = None;
 
         if let Some(anim) = extras.anim {
-            if anim.money_fade > 0.0 && anim.money_delta != 0 {
+            if anim.money_fade > 0.0 {
                 let frac = (anim.money_fade / 5.0).clamp(0.0, 1.0);
                 let inv = (5.0 - anim.money_fade) / 5.0;
                 ma = (frac * 128.0 + 100.0).clamp(100.0, 255.0) as u8;
-                if anim.money_delta > 0 {
+                if state.money_change > 0 {
                     mr = (inv * 255.0).clamp(0.0, 255.0) as u8;
                     mg = (inv * 160.0 + frac * 255.0).clamp(0.0, 255.0) as u8;
-                } else {
+                } else if state.money_change < 0 {
                     mr = 255;
                     mg = (inv * 160.0).clamp(0.0, 255.0) as u8;
                 }
                 mb = 0;
             }
             let scaled_main = scale_colors(Color32::from_rgb(mr, mg, mb), ma);
-            if anim.money_show_delta && anim.money_delta_fade > 0.0 && anim.money_delta != 0 {
+            if state.money_flash && anim.money_delta_fade > 0.0 {
                 let d_alpha = ((anim.money_delta_fade / 2.5) * 256.0).clamp(0.0, 255.0) as u8;
                 let d_scaled = scale_colors(
                     Color32::from_rgb(scaled_main[0], scaled_main[1], scaled_main[2]),
                     d_alpha,
                 );
-                delta_info = Some((anim.money_delta, d_scaled));
+                delta_info = Some((state.money_change, d_scaled));
             }
             let main_col = money_main_color(anim.money_blink_amt, scaled_main);
             let money_col = Color32::from_rgb_additive(main_col[0], main_col[1], main_col[2]);
@@ -2246,7 +2240,11 @@ fn draw_cs16_hud_impl(
     }
 
     // 7. Top-left: the radar of the teammates the server reports (`Radar`) and the bomb.
-    if vis.radar && extras.radar_visible {
+    let marked_dead = state
+        .players
+        .get(&extras.local_number)
+        .is_some_and(|p| p.attrib & 1 != 0);
+    if vis.radar && extras.radar_visible && !marked_dead {
         draw_radar_with_extras(&painter, sprites, hud, extras, scale);
     }
 
@@ -3819,14 +3817,14 @@ mod tests {
     }
 
     #[test]
-    fn intro_without_hidehud_health_shows_only_money() {
+    fn intro_without_hidehud_health_shows_money_and_radar() {
         let vis = compute_hud_visibility(false, 0, HIDEHUD_FLASHLIGHT, false);
         assert!(vis.money);
         assert!(!vis.health_armor);
         assert!(!vis.timer);
         assert!(!vis.ammo);
         assert!(!vis.weapon_buckets);
-        assert!(!vis.radar);
+        assert!(vis.radar);
         assert!(!vis.crosshair);
     }
 
@@ -3994,15 +3992,20 @@ mod tests {
             current_weapon_seq: 1,
             ..Default::default()
         };
-        anim.step(0.0, &hud, 0.0);
+        // Each picture shows the fade first and takes its own time off after that.
+        anim.step(&hud, 0.0);
         assert_eq!(anim.ammo_fade, 200.0);
-        anim.step(0.25, &hud, 0.25);
-        assert_eq!(anim.ammo_fade, 195.0);
+        anim.step(&hud, 0.25);
+        assert_eq!(anim.ammo_fade, 200.0);
         hud.ammo.insert(1, 30); // `AmmoX` alone does not flash
-        anim.step(0.25, &hud, 0.5);
+        anim.step(&hud, 0.5);
+        assert_eq!(anim.ammo_fade, 195.0);
+        anim.step(&hud, 0.5);
         assert_eq!(anim.ammo_fade, 190.0);
+        anim.step(&hud, 0.5);
+        assert_eq!(anim.ammo_fade, 190.0, "the game stands still");
         hud.current_weapon_seq = 2; // the same weapon and clip again
-        anim.step(0.0, &hud, 0.5);
+        anim.step(&hud, 0.5);
         assert_eq!(anim.ammo_fade, 200.0);
     }
 
@@ -4253,22 +4256,38 @@ mod tests {
 
     #[test]
     fn money_of_a_new_life_fades_in_as_a_gain() {
+        let reset = cs_proto48::messages::SvcMessage::UserMsg {
+            id: 1,
+            name: "ResetHUD".into(),
+            decoded: cs_proto48::usermsg::CsUserMsg::ResetHud,
+        };
         let mut hud = HudState::default();
         let mut anim = HudAnimState::default();
-        anim.step(0.016, &hud, 1.0);
+        // The first picture of the program comes long after the time 0: nothing fades in.
+        hud.set_money(800, false);
+        anim.step(&hud, 11.0);
         assert_eq!(anim.money_fade, 0.0);
-        hud.money = 800;
-        anim.step(0.016, &hud, 1.1);
-        assert_eq!((anim.money_delta, anim.money_fade), (800, 5.0));
-        for _ in 0..40 {
-            anim.step(0.25, &hud, 2.0);
-        }
+        hud.set_money(1100, true);
+        anim.step(&hud, 11.5);
+        assert_eq!((hud.money_change, anim.money_fade), (300, 4.5));
+        anim.step(&hud, 16.5);
         assert_eq!(anim.money_fade, 0.0);
         // The next life starts with the same money.
-        hud.hud_resets += 1;
-        anim.step(0.016, &hud, 12.0);
-        assert_eq!((anim.money_delta, anim.money_fade), (800, 5.0));
-        assert!(!anim.money_show_delta);
+        hud.handle(&reset, 17.0);
+        hud.set_money(1100, false);
+        anim.step(&hud, 17.0);
+        assert_eq!((hud.money_change, anim.money_fade), (1100, 4.5));
+        assert!(!hud.money_flash);
+        // Without new money the new life starts with an amber 0.
+        hud.set_money(1400, false);
+        hud.handle(&reset, 17.1);
+        anim.step(&hud, 17.1);
+        assert_eq!((hud.money, anim.money_fade), (0, 0.0));
+        // Another game goes on from the time of the last picture; an earlier time is no time.
+        hud.set_money(800, false);
+        anim.restart();
+        anim.step(&hud, 2.0);
+        assert_eq!(anim.money_fade, 5.0);
     }
 
     #[test]
@@ -4279,18 +4298,18 @@ mod tests {
             ..HudState::default()
         };
         let mut anim = HudAnimState::default();
-        anim.step(0.016, &hud, 1.0);
+        anim.step(&hud, 1.0);
         assert_eq!(anim.money_blink_amt, 3);
         assert_eq!(anim.money_blink_amt & 1, 1);
 
-        anim.step(0.05, &hud, 1.05);
+        anim.step(&hud, 1.05);
         assert_eq!(anim.money_blink_amt, 3);
-        anim.step(0.11, &hud, 1.16);
+        anim.step(&hud, 1.16);
         assert_eq!(anim.money_blink_amt, 2);
 
         hud.blink_account = 1;
         hud.blink_account_seq = 2;
-        anim.step(0.016, &hud, 1.20);
+        anim.step(&hud, 1.20);
         assert_eq!(anim.money_blink_amt, 1);
 
         let c4 = StatusIcon {
@@ -4319,15 +4338,21 @@ mod tests {
             ..HudState::default()
         };
         let mut anim = HudAnimState::default();
-        anim.step_with_pose(0.016, &hud, 1.0, Vec3::ZERO, Vec3::ZERO);
+        anim.step_with_pose(&hud, 1.0, Vec3::ZERO, Vec3::ZERO);
         assert_eq!(anim.pain_fades, [1.0, 1.0, 1.0, 1.0]);
         assert!(anim.hazard_expires.contains_key(&4)); // giDmgFlags[4] = BURN|SLOWBURN
 
-        // Decays at dt * 2.0 and snaps to 0.0 when <= 0.4
-        anim.step_with_pose(0.25, &hud, 1.25, Vec3::ZERO, Vec3::ZERO);
-        assert!((anim.pain_fades[0] - 0.5).abs() < 1e-4);
-        anim.step_with_pose(0.06, &hud, 1.31, Vec3::ZERO, Vec3::ZERO);
-        assert_eq!(anim.pain_fades, [0.0, 0.0, 0.0, 0.0]);
+        // Each picture draws the arrows first and takes twice its own time off after that.
+        anim.step_with_pose(&hud, 1.0, Vec3::ZERO, Vec3::ZERO);
+        anim.pain_fades = [1.0; 4];
+        anim.step_with_pose(&hud, 1.25, Vec3::ZERO, Vec3::ZERO);
+        assert_eq!(anim.pain_fades, [1.0; 4]);
+        anim.step_with_pose(&hud, 1.3125, Vec3::ZERO, Vec3::ZERO);
+        assert_eq!(anim.pain_fades, [0.5; 4]);
+        anim.step_with_pose(&hud, 1.3125, Vec3::ZERO, Vec3::ZERO);
+        assert_eq!(anim.pain_fades, [0.375; 4]);
+        anim.step_with_pose(&hud, 1.3125, Vec3::ZERO, Vec3::ZERO);
+        assert_eq!(anim.pain_fades, [0.0; 4]);
 
         // Directional threshold 0.3 at distance > 50 and zero origin clears all
         hud.damage_seq = 2;
@@ -4337,7 +4362,7 @@ mod tests {
             bits: 0,
             origin: Vec3::new(200.0, 0.0, 0.0),
         });
-        anim.step_with_pose(0.016, &hud, 1.4, Vec3::ZERO, Vec3::ZERO);
+        anim.step_with_pose(&hud, 1.4, Vec3::ZERO, Vec3::ZERO);
         assert!(anim.pain_fades[0] > 0.99);
         assert_eq!(anim.pain_fades[1], 0.0);
 
@@ -4348,7 +4373,7 @@ mod tests {
             bits: 0,
             origin: Vec3::ZERO,
         });
-        anim.step_with_pose(0.016, &hud, 1.5, Vec3::ZERO, Vec3::ZERO);
+        anim.step_with_pose(&hud, 1.5, Vec3::ZERO, Vec3::ZERO);
         assert_eq!(anim.pain_fades, [0.0, 0.0, 0.0, 0.0]);
 
         // The grenade at the player's feet is 53 units from the eye and 36 from the origin.
@@ -4371,10 +4396,12 @@ mod tests {
 
         // Hazard survives past 2.0 s while |sin(2t)|*256 >= 40, and clears in trough.
         let peak_t = 3.0 * std::f64::consts::FRAC_PI_4 + std::f64::consts::PI; // |sin(2t)| = 1.0
-        anim.step_with_pose(0.016, &hud, peak_t, Vec3::ZERO, Vec3::ZERO);
+        anim.step_with_pose(&hud, peak_t, Vec3::ZERO, Vec3::ZERO);
         assert!(anim.hazard_expires.contains_key(&4));
         let trough_t = peak_t + std::f64::consts::FRAC_PI_4; // 2*t = 4*pi -> sin = 0
-        anim.step_with_pose(0.016, &hud, trough_t, Vec3::ZERO, Vec3::ZERO);
+        anim.step_with_pose(&hud, trough_t, Vec3::ZERO, Vec3::ZERO);
+        assert_eq!(anim.hazard_expires.len(), 1, "drawn once more");
+        anim.step_with_pose(&hud, trough_t, Vec3::ZERO, Vec3::ZERO);
         assert!(anim.hazard_expires.is_empty());
     }
 
@@ -4392,38 +4419,45 @@ mod tests {
             ..HudState::default()
         };
         let mut anim = HudAnimState::default();
-        anim.step(0.016, &hud, 1.0);
+        anim.step(&hud, 1.0);
         assert_eq!(anim.scenario_alpha, 255);
         assert!(anim.timer_panic_color);
 
-        // Decays exponentially when > 100 and toggles panic every 0.2s for 9s remaining.
-        anim.step(0.1, &hud, 1.1);
-        assert!(anim.scenario_alpha < 255);
-        anim.step(0.15, &hud, 1.25);
+        // Every picture takes a tenth off above 100. The first flash is due at once: the icon
+        // came with the time of the picture before.
+        anim.step(&hud, 1.1);
+        assert_eq!(anim.scenario_alpha, 255);
+        assert_eq!(anim.scenario_next_flash, 1.5);
+        anim.step(&hud, 1.25);
+        assert_eq!(anim.scenario_alpha, 229);
         assert!(!anim.timer_panic_color);
+        anim.step(&hud, 1.25);
+        assert_eq!(anim.scenario_alpha, 206);
 
-        // Flash interval (50 * 0.01 = 0.5s) resets scenario_alpha back to 255.
-        anim.step(0.1, &hud, 1.55);
+        // The flash (50 * 0.01 = 0.5 s) shows in the picture after the one that is due.
+        anim.step(&hud, 1.55);
+        assert_eq!(anim.scenario_alpha, 185);
+        anim.step(&hud, 1.55);
         assert_eq!(anim.scenario_alpha, 255);
 
         hud.scenario = None;
         hud.scenario_seq = 2;
-        anim.step(0.016, &hud, 1.6);
-        assert_eq!(anim.scenario_alpha, 0);
+        anim.step(&hud, 1.6);
+        assert!(!anim.scenario_active);
 
         // A new `RoundTime` or `ResetHUD` makes the clock amber; above 30 seconds it keeps the
         // colour it has.
-        anim.step(0.1, &hud, 1.7);
+        anim.step(&hud, 1.7);
         assert!(anim.timer_panic_color);
         hud.round_time = 90;
         hud.round_time_at = 1.75;
-        anim.step(0.016, &hud, 1.75);
+        anim.step(&hud, 1.75);
         assert!(!anim.timer_panic_color);
         anim.timer_panic_color = true;
-        anim.step(0.016, &hud, 1.8);
+        anim.step(&hud, 1.8);
         assert!(anim.timer_panic_color);
         hud.hud_resets += 1;
-        anim.step(0.016, &hud, 1.85);
+        anim.step(&hud, 1.85);
         assert!(!anim.timer_panic_color);
     }
 

@@ -1402,7 +1402,7 @@ impl WebClientState {
         self.hud_pickups.clear();
         self.last_hud_resets = 0;
         self.hud_menu_since = None;
-        self.hud_anim = HudAnimState::default();
+        self.hud_anim.restart();
         self.weapon_menu = WeaponMenu::default();
         self.buy_team_class_ui.close();
         self.motd_ui.open = false;
@@ -3261,17 +3261,12 @@ impl WebClientState {
         match &self.session {
             SessionMode::Idle => {}
             SessionMode::Local { game } => {
-                self.hud_anim.step_with_pose(
-                    dt as f32,
-                    &game.connection().fx().hud,
-                    sess_now,
-                    origin,
-                    angles,
-                );
+                self.hud_anim
+                    .step_with_pose(&game.connection().fx().hud, sess_now, origin, angles);
             }
             SessionMode::Remote { conn, .. } => {
                 self.hud_anim
-                    .step_with_pose(dt as f32, &conn.fx().hud, sess_now, origin, angles);
+                    .step_with_pose(&conn.fx().hud, sess_now, origin, angles);
             }
         }
 

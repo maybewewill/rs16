@@ -5,14 +5,14 @@
 //!
 //! ```text
 //! retail_shot MAP X Y Z PITCH YAW [--ref shot.bmp] [--out ours.bmp] [--search] [--vm models/v_usp.mdl SEQ FRAME_SEC]
-//!             [--gamma 2.5] [--brightness 1] [--size 1280x800] [--fov 90]
+//!             [--gamma 2.5] [--brightness 1] [--ansio 16] [--size 1280x800] [--fov 90]
 //!             [--lang NAME] [--hud] [--scene spawn|usp|awp|zoom1|zoom2|duck|knife|he]
 //!             [--dialog menu|scores|scores3|buy|pistols|shotguns|equip|team|class|motd|spec]
-//!             [--decal NAME,PIXEL_X,PIXEL_Y[/NAME,...]]
+//!             [--decal NAME,PIXEL_X,PIXEL_Y[/NAME,X,Y,Z...]] [--frames COUNT]
 //!             [--entities]
 //!             [--feed ct:NAME/t:NAME/WEAPON[/hs],...]
 //!             [--player MODEL,WEAPON_MODEL,X,Y,Z,PITCH,YAW,GAIT_YAW,SEQUENCE,GAIT,GAIT_FRAME] [--shadow]
-//!             [--crowd COUNT] [--weather 1|2,SECONDS]
+//!             [--crowd COUNT] [--weather 1|2,SECONDS] [--streak X,Y,Z,X2,Y2,Z2[/X,...]]
 //!             [--muzzle-light RADIUS,RED,GREEN,BLUE]
 //!             [--fit X0,Y0,X1,Y1] [--refine] [--near X0,Y0,X1,Y1[/X0,...]]
 //! ```
@@ -22,6 +22,9 @@
 //! and the frame of the legs until that part of the picture is nearest to the reference.
 //! `--shadow` adds the shadow on the ground. `--crowd` times frames with that many armed players
 //! before the camera, and draws nothing else but the map; use a release build.
+//! `--decal` puts decals on the wall behind a pixel or at a point of the world. `--frames` draws the
+//! picture that many times and prints how long that takes; use a release build.
+//! `--streak` draws the streak of a ricochet from one point to another.
 //! `--weather` lets it rain (1) or snow (2) for some seconds before the picture.
 //! `--entities` also draws the map's sprites, and its brush entities with their render modes.
 //! X Y Z is the eye. `--search` tries every spawn point of the map instead and keeps the best
@@ -32,7 +35,7 @@ use std::path::Path;
 use cs_assets::bsp::BspMap;
 use cs_assets::mdl::{BoneEvalParams, StudioModel};
 use cs_assets::scheme::SkyboxTextures;
-use cs_client::camera::Camera;
+use cs_client::camera::{Camera, box_in_frustum};
 use cs_client::render::decal_renderer::DecalSpawn;
 use cs_client::render::fx_renderer::{FxBeam, FxPoint, FxTex};
 use cs_client::render::mdl_renderer::StudioInstance;
@@ -42,63 +45,101 @@ use cs_client::render::scene::{
 };
 use cs_client::render::{RenderSettings, Renderer, SceneDynamicData};
 use cs_client::view::studio_player_blend;
-use cs_client::weather::{MapWeather, WEATHER_SPRITES, Weather, WeatherFrame};
+use cs_client::weather::{MapWeather, WEATHER_SPRITES, Weather, WeatherFrame, ball_in_frustum};
 use cs_clientcore::tempents::{DynamicLight, FxRandom};
 use cs_pm::collision::{Hull, WorldCollision};
 use cs_vfs::{Vfs, VfsConfig};
 use glam::Vec3;
 
-/// The rain or snow around a player who stood still for some seconds, at 100 frames a second.
-fn weather_quads(
-    map: &BspMap,
-    collision: &WorldCollision,
-    (kind, seconds, first_sprite): (u8, f32, u16),
+/// The rain or snow around a player who stands still, at 100 frames a second.
+struct Rain<'a> {
+    map: &'a BspMap,
+    collision: &'a WorldCollision,
+    kind: u8,
+    /// The number of the first of the sprites among the models.
+    first_sprite: u16,
     eye: Vec3,
     view_angles: Vec3,
-) -> Vec<SpriteQuad> {
-    let (mut weather, mut rng) = (Weather::default(), FxRandom::new(1));
-    let leaves = map.decompress_pvs(map.find_leaf(eye));
-    let world = MapWeather {
-        world: collision,
-        contents: &|at| collision.point_contents(at, Hull::Point),
-        box_in_pvs: &|mins, maxs| map.box_in_pvs(&leaves, mins, maxs),
-    };
-    for i in 0..(seconds * 100.0) as u32 {
+    fov: f32,
+    aspect: f32,
+    leaves: Vec<bool>,
+    weather: Weather,
+    rng: FxRandom,
+    frame: u32,
+}
+
+impl Rain<'_> {
+    fn step(&mut self) {
+        let (map, collision) = (self.map, self.collision);
+        let world = MapWeather {
+            world: collision,
+            contents: &|at| collision.point_contents(at, Hull::Point),
+            box_in_pvs: &|mins, maxs| map.box_in_pvs(&self.leaves, mins, maxs),
+        };
         let frame = WeatherFrame {
-            now: 1.0 + f64::from(i) * 0.01,
-            weather: kind,
+            now: 1.0 + f64::from(self.frame) * 0.01,
+            weather: self.kind,
             strength: 1.0,
-            player: eye - Vec3::Z * 17.0,
+            player: self.eye - Vec3::Z * 17.0,
             velocity: Vec3::ZERO,
             watched: None,
-            view_angles,
+            view_angles: self.view_angles,
             gravity: 800.0,
             splash_frames: 14,
         };
-        weather.step(&frame, &mut rng, &world);
+        self.weather.step(&frame, &mut self.rng, &world);
+        self.frame += 1;
     }
-    for (i, name) in WEATHER_SPRITES.iter().enumerate() {
-        let count = weather.quads().iter().filter(|q| q.sprite == i).count();
-        eprintln!("{name}: {count}");
+
+    fn print_counts(&self) {
+        for (i, name) in WEATHER_SPRITES.iter().enumerate() {
+            let count = self
+                .weather
+                .quads()
+                .iter()
+                .filter(|q| q.sprite == i)
+                .count();
+            eprintln!("{name}: {count}");
+        }
     }
-    let light = |at: Vec3| {
-        map.entity_light(at - Vec3::Z * 8.0, false, Vec3::ZERO, None, &[1.0; 64])
-            .color
-            .element_sum()
-            / 3.0
-    };
-    let quads = weather.quads().iter().map(|q| SpriteQuad {
-        sprite: ModelHandle(first_sprite + q.sprite as u16),
-        frame: q.frame as f32,
-        origin: q.origin,
-        corners: q.corners,
-        color: [q.shade.unwrap_or_else(|| light(q.origin)); 3],
-        alpha: q.alpha(),
-        additive: q.additive,
-        distance_sq: q.distance_sq,
-        seen: [true; 2],
-    });
-    quads.collect()
+
+    /// What is in the picture, as the client chooses it.
+    fn quads(&self) -> Vec<SpriteQuad> {
+        let light = |at: Vec3| {
+            self.map
+                .entity_light(at - Vec3::Z * 8.0, false, Vec3::ZERO, None, &[1.0; 64])
+                .color
+                .element_sum()
+                / 3.0
+        };
+        let (eye, angles, fov, aspect) = (self.eye, self.view_angles, self.fov, self.aspect);
+        let seen = self.weather.quads().iter().filter(|q| {
+            let (at, reach) = q.cull;
+            if q.ball {
+                ball_in_frustum(eye, angles, fov, aspect, false, at, reach)
+            } else {
+                let half = Vec3::splat(reach);
+                box_in_frustum(eye, angles, fov, aspect, false, at - half, at + half)
+            }
+        });
+        seen.map(|q| SpriteQuad {
+            sprite: ModelHandle(self.first_sprite + q.sprite as u16),
+            frame: q.frame as f32,
+            origin: q.origin,
+            corners: q.corners,
+            color: [q.shade.unwrap_or_else(|| light(q.origin)); 3],
+            alpha: q.alpha(),
+            additive: q.additive,
+            distance_sq: q.distance_sq,
+            seen: [true; 2],
+        })
+        .collect()
+    }
+}
+
+fn median(times: &mut [f64]) -> f64 {
+    times.sort_by(f64::total_cmp);
+    times[times.len() / 2]
 }
 
 /// Areas of the reference view, `(name, x0, y0, x1, y1)` at 1280x800.
@@ -919,7 +960,7 @@ fn main() {
     let settings = RenderSettings {
         gamma: opt("--gamma", 2.5),
         brightness: opt("--brightness", 1.0),
-        anisotropy: 16,
+        anisotropy: opt("--ansio", 16.0) as u16,
         msaa_samples: opt("--msaa", 4.0) as u32,
         time_sec: opt("--time", 1.0),
         underwater: args.iter().any(|a| a == "--underwater"),
@@ -999,6 +1040,7 @@ fn main() {
         return;
     }
     let mut decals_placed = false;
+    let frames = opt("--frames", 0.0) as usize;
     let player_legs = player.as_ref().map_or([0.0; 2], |(_, n)| [n[5], n[8]]);
     let mut shoot = |eye: Vec3, pitch: f32, yaw: f32, legs: [f32; 2]| -> image::RgbImage {
         let cam = Camera {
@@ -1055,13 +1097,19 @@ fn main() {
             .map(|decal| {
                 let mut parts = decal.split(',');
                 let name = parts.next().expect("decal name");
-                let mut pixel = || -> f32 { parts.next().expect("pixel").parse().expect("pixel") };
-                let x = pixel() / w as f32 * 2.0 - 1.0;
-                let y = 1.0 - pixel() / h as f32 * 2.0;
-                let to = eye + (behind.project_point3(Vec3::new(x, y, 0.5)) - eye) * 1000.0;
-                let to = eye + (to - eye).clamp_length_max(4096.0);
+                let at: Vec<f32> = parts.map(|v| v.parse().expect("number")).collect();
+                let origin = if let [x, y, z] = at[..] {
+                    Vec3::new(x, y, z)
+                } else {
+                    let x = at[0] / w as f32 * 2.0 - 1.0;
+                    let y = 1.0 - at[1] / h as f32 * 2.0;
+                    let to = eye + (behind.project_point3(Vec3::new(x, y, 0.5)) - eye) * 1000.0;
+                    let to = eye + (to - eye).clamp_length_max(4096.0);
+                    collision.trace_world(eye, to, Hull::Point).end_pos
+                };
+                println!("{name} at {origin}");
                 DecalSpawn {
-                    origin: collision.trace_world(eye, to, Hull::Point).end_pos,
+                    origin,
                     decal_name: name.into(),
                     half_size: 8.0,
                     permanent: false,
@@ -1071,6 +1119,28 @@ fn main() {
                 }
             })
             .collect();
+        let view_angles = Vec3::new(pitch, yaw, 0.0);
+        let mut rain = weather.map(|(kind, seconds, first_sprite)| {
+            let mut rain = Rain {
+                map: &map,
+                collision: &collision,
+                kind,
+                first_sprite,
+                eye,
+                view_angles,
+                fov: settings.fov_deg,
+                aspect: w as f32 / h as f32,
+                leaves: map.decompress_pvs(map.find_leaf(eye)),
+                weather: Weather::default(),
+                rng: FxRandom::new(1),
+                frame: 0,
+            };
+            for _ in 0..(seconds * 100.0) as u32 {
+                rain.step();
+            }
+            rain.print_counts();
+            rain
+        });
         if let Some(entities) = &entities {
             let posed = player.as_ref().map(|(models, numbers)| {
                 let mut numbers = numbers.clone();
@@ -1089,13 +1159,33 @@ fn main() {
                 view: ViewBasis::from_angles(eye, Vec3::new(pitch, yaw, 0.0)),
                 entities: entities.iter().cloned().chain(posed).collect(),
                 shadows,
-                quads: weather.map_or_else(Vec::new, |weather| {
-                    weather_quads(&map, &collision, weather, eye, Vec3::new(pitch, yaw, 0.0))
-                }),
+                quads: rain.as_ref().map_or_else(Vec::new, Rain::quads),
             }));
         }
+        let streaks: Vec<FxBeam> = arg(&args, "--streak")
+            .into_iter()
+            .flat_map(|list| list.split('/'))
+            .map(|streak| {
+                let v: Vec<f32> = streak
+                    .split(',')
+                    .map(|v| v.parse().expect("number"))
+                    .collect();
+                FxBeam {
+                    tex: FxTex::Dot,
+                    color: [0.0, 0.0, 0.0, 1.0],
+                    ..FxBeam::flat(
+                        Vec3::new(v[0], v[1], v[2]),
+                        Vec3::new(v[3], v[4], v[5]),
+                        1.0,
+                        [1.0, 167.0 / 255.0, 17.0 / 255.0, 1.0],
+                        true,
+                    )
+                }
+            })
+            .collect();
         let mut scene = SceneDynamicData {
             vfs: Some(&vfs),
+            beams: &streaks,
             decals: &decals,
             viewmodel,
             elights: &elights,
@@ -1117,6 +1207,66 @@ fn main() {
         renderer
             .render_frame(&cam, &settings, &scene, textures, &jobs, 1.0, None)
             .expect("frame");
+        if frames > 0 {
+            scene.decals = &[];
+            let (mut stepped, mut chosen) = (Vec::new(), Vec::new());
+            // With weather every second picture is drawn without it: whatever else the machine
+            // does weighs on both.
+            let mut times = [(); 2].map(|()| (Vec::new(), Vec::new()));
+            let ms = |since: std::time::Instant| since.elapsed().as_secs_f64() * 1000.0;
+            for _ in 0..frames {
+                for (cpu, all) in &mut times[usize::from(rain.is_none())..] {
+                    if let Some(rain) = &mut rain {
+                        let mut quads = Vec::new();
+                        if chosen.len() == cpu.len() {
+                            let start = std::time::Instant::now();
+                            rain.step();
+                            stepped.push(ms(start));
+                            let start = std::time::Instant::now();
+                            quads = rain.quads();
+                            chosen.push(ms(start));
+                        }
+                        renderer.set_entity_scene(Some(SceneFrame {
+                            time: settings.time_sec,
+                            view: ViewBasis::from_angles(eye, view_angles),
+                            entities: entities.iter().flatten().cloned().collect(),
+                            shadows: Vec::new(),
+                            quads,
+                        }));
+                    }
+                    let start = std::time::Instant::now();
+                    renderer
+                        .render_frame(&cam, &settings, &scene, Default::default(), &[], 1.0, None)
+                        .expect("frame");
+                    cpu.push(ms(start));
+                    renderer
+                        .device
+                        .poll(wgpu::PollType::wait_indefinitely())
+                        .expect("GPU");
+                    all.push(ms(start));
+                }
+            }
+            let [wet, dry] = times.map(|(mut cpu, mut all)| {
+                (!cpu.is_empty()).then(|| (median(&mut cpu), median(&mut all)))
+            });
+            let stats = renderer.last_frame_stats();
+            let (cpu, all) = dry.expect("frames");
+            println!(
+                "{frames} frames: {cpu:.3} ms to submit, {all:.3} ms with the GPU (medians), {} draws, {} kB up",
+                stats.draw_calls,
+                stats.bytes_uploaded / 1024
+            );
+            if let Some((wet_cpu, wet_all)) = wet {
+                let (step, choose) = (median(&mut stepped), median(&mut chosen));
+                println!(
+                    "weather: {step:.3} ms to move, {choose:.3} ms to choose, {:.3} ms more to submit, \
+                     {:.3} ms more with the GPU; {:.3} ms in all",
+                    wet_cpu - cpu,
+                    wet_all - all,
+                    step + choose + wet_all - all
+                );
+            }
+        }
         let (w, h, rgba) = renderer.readback_offscreen_rgba().expect("readback");
         image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(w, h, rgba).expect("size"))
             .to_rgb8()

@@ -521,7 +521,11 @@ pub struct HudState {
     /// `FUN_10046f20`; matches `cs-game` `send_armor_type` and HUD sprite selection).
     pub armor_type: u8,
     pub money: i32,
-    /// The last `Money` asked for the change to flash.
+    /// What the last `Money` changed.
+    pub money_change: i32,
+    /// Counts the `Money`s that changed something.
+    pub money_change_seq: u32,
+    /// The last `Money` changed something and asked for the change to be shown.
     pub money_flash: bool,
     /// `BlinkAcct`: how many times the account blinks.
     pub blink_account: u8,
@@ -670,6 +674,8 @@ impl Default for HudState {
             armor: 0,
             armor_type: 0,
             money: 0,
+            money_change: 0,
+            money_change_seq: 0,
             money_flash: false,
             blink_account: 0,
             blink_account_seq: 0,
@@ -1000,18 +1006,31 @@ impl HudState {
         self.message_time = self.clock.replace(time).unwrap_or(time);
     }
 
+    /// `MsgFunc_Money` (client.dll `0x10046530`).
+    pub fn set_money(&mut self, amount: i32, flash: bool) {
+        self.money_change = amount.wrapping_sub(self.money);
+        self.money = amount;
+        self.money_flash = flash && self.money_change != 0;
+        if self.money_change != 0 {
+            self.money_change_seq = self.money_change_seq.wrapping_add(1);
+        }
+    }
+
     fn user_message(&mut self, msg_id: u8, msg: &CsUserMsg, now: f64) {
         // Most elements of the HUD take the time of the last picture (`gHUD.m_flTime`, client.dll
         // `0x10117b6c`), not the time the message came.
         let stamp = self.clock.unwrap_or(now);
         match msg {
             CsUserMsg::Health(h) => self.health = *h,
-            CsUserMsg::Battery(a) => self.armor = *a,
-            CsUserMsg::ArmorType(t) => self.armor_type = *t,
-            CsUserMsg::Money { amount, flash } => {
-                self.money = *amount;
-                self.money_flash = *flash;
+            CsUserMsg::Battery(a) => {
+                // client.dll 0x100472e0: the helmet goes with the armor.
+                if self.armor != *a && *a <= 0 {
+                    self.armor_type = 0;
+                }
+                self.armor = *a;
             }
+            CsUserMsg::ArmorType(t) => self.armor_type = *t,
+            CsUserMsg::Money { amount, flash } => self.set_money(*amount, *flash),
             CsUserMsg::BlinkAcct(n) => {
                 self.blink_account = *n;
                 if *n > 0 {
@@ -1476,6 +1495,7 @@ impl HudState {
                 // sends `HideWeapon` again, `fullupdate` does not.
                 self.hidden &= 1 << 6;
                 self.money = 0;
+                self.money_change = 0;
                 self.money_flash = false;
                 self.pickups.clear();
                 // `CHudNightVision::Reset` (client.dll 0x1005cf30): the overlay is switched off.
@@ -2121,6 +2141,17 @@ mod tests {
         assert_eq!(h.user_messages[&70].name, "Health");
         assert_eq!((h.health, h.armor, h.money), (87, 55, 800));
         assert!(h.money_flash);
+        assert_eq!((h.money_change, h.money_change_seq), (800, 1));
+        // The same money again changes nothing, and a new life starts with none.
+        h.set_money(800, true);
+        assert_eq!((h.money_change, h.money_change_seq), (0, 1));
+        assert!(!h.money_flash);
+        h.armor_type = 1;
+        h.handle(&um("Battery", CsUserMsg::Battery(20)), 1.0);
+        assert_eq!((h.armor, h.armor_type), (20, 1));
+        h.handle(&um("Battery", CsUserMsg::Battery(0)), 1.0);
+        assert_eq!((h.armor, h.armor_type), (0, 0));
+        (h.armor, h.armor_type) = (55, 1);
         assert_eq!(
             h.current_weapon,
             Some(CurrentWeapon {

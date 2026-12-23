@@ -1948,12 +1948,15 @@ impl Renderer {
         self.bsp
             .set_texture_filter(&self.device, filter_mode, aniso);
         self.skybox.set_texture_filter(&self.device, filter_mode);
-        self.decals.set_texture_filter(&self.device, filter_mode);
+        self.decals
+            .set_texture_filter(&self.device, filter_mode, aniso);
         self.mdl_view
             .set_texture_filter(&self.device, filter_mode, aniso);
         self.mdl_scene
             .set_texture_filter(&self.device, filter_mode, aniso);
-        self.sprites.set_texture_filter(&self.device, filter_mode);
+        self.sprites
+            .set_texture_filter(&self.device, filter_mode, aniso);
+        self.fx.set_texture_filter(&self.device, filter_mode, aniso);
 
         let world_proj = camera.proj_matrix_ex_yfov(
             vw,
@@ -2051,17 +2054,6 @@ impl Renderer {
                     brushes,
                 );
             }
-            self.decals.prepare(
-                &self.device,
-                &self.queue,
-                view_proj,
-                camera.position,
-                settings.gl_overbright,
-                settings.software_mode,
-                scene_fog,
-                brushes,
-            );
-
             let mut vm_muzzle_atts: Option<[Vec3; 4]> = None;
             if let (Some(vfs), Some(vm)) = (scene.vfs, scene.viewmodel.as_ref()) {
                 let vm_proj = camera.viewmodel_proj_matrix_yfov(
@@ -2144,6 +2136,28 @@ impl Renderer {
                     &mut self.scratch_trans_brushes,
                 );
             }
+            let drawn_brushes = draw_lists.iter().flat_map(|lists| {
+                let of_slot = |p: &PreparedBrushEntity| {
+                    let at = p.slot as usize - 1;
+                    let trans = at.checked_sub(lists.solid_brush.len());
+                    trans.map_or_else(|| lists.solid_brush.get(at), |at| lists.trans_brush.get(at))
+                };
+                self.scratch_solid_brushes
+                    .iter()
+                    .chain(&self.scratch_trans_brushes)
+                    .filter_map(of_slot)
+            });
+            self.decals.prepare(
+                &self.device,
+                &self.queue,
+                view_proj,
+                camera.position,
+                settings.gl_overbright,
+                settings.software_mode,
+                scene_fog,
+                self.bsp.visible_world_faces(settings.r_vis),
+                drawn_brushes,
+            );
 
             if let (Some(lists), Some(frame), Some(vfs)) =
                 (&mut draw_lists, &self.entity_scene, scene.vfs)
