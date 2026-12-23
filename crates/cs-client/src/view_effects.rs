@@ -127,12 +127,8 @@ pub fn calc_viewmodel_angles(
 
 /// `V_CalcRoll`: strafe roll angle in degrees from the sideways speed.
 pub fn calc_roll(yaw_deg: f32, velocity: Vec3, rollangle: f32, rollspeed: f32) -> f32 {
-    let (sin, cos) = yaw_deg.to_radians().sin_cos();
-    roll_from_side_speed(
-        velocity.dot(Vec3::new(sin, -cos, 0.0)),
-        rollangle,
-        rollspeed,
-    )
+    let right = cs_pm::pm::math::angle_vectors(Vec3::new(0.0, yaw_deg, 0.0)).1;
+    roll_from_side_speed(velocity.dot(right), rollangle, rollspeed)
 }
 
 fn roll_from_side_speed(side: f32, rollangle: f32, rollspeed: f32) -> f32 {

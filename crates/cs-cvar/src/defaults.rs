@@ -739,10 +739,45 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     reg.register(
         "voice_avggain",
         "0.5",
-        arch,
+        CVarFlags::NONE,
         "Voice AGC average target gain",
     );
-    reg.register("voice_maxgain", "5", arch, "Voice AGC maximum gain");
+    reg.register(
+        "voice_maxgain",
+        "5",
+        CVarFlags::NONE,
+        "Voice AGC maximum gain",
+    );
+    reg.register(
+        "voice_dsound",
+        "0",
+        CVarFlags::NONE,
+        "Accepted for compatibility: voice always goes through the mixer",
+    );
+    reg.register(
+        "voice_profile",
+        "0",
+        CVarFlags::NONE,
+        "Accepted for compatibility: voice timing statistics",
+    );
+    reg.register(
+        "voice_showchannels",
+        "0",
+        CVarFlags::NONE,
+        "Accepted for compatibility: list the voice channels",
+    );
+    reg.register(
+        "voice_showincoming",
+        "0",
+        CVarFlags::NONE,
+        "Accepted for compatibility: report incoming voice",
+    );
+    reg.register(
+        "voice_clientdebug",
+        "0",
+        CVarFlags::NONE,
+        "Accepted for compatibility: report voice messages to the server",
+    );
     reg.register(
         "voice_inputfromfile",
         "0",
@@ -779,15 +814,10 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         srv,
         "Allow both teams to hear each other over voice (0 or 1)",
     );
-    reg.register(
-        "sv_voicecodec",
-        "voice_opus",
-        srv,
-        "Server voice codec name",
-    );
+    reg.register("sv_voicecodec", "", srv, "Server voice codec name");
     reg.register(
         "sv_voicequality",
-        "3",
+        "0",
         srv,
         "Server voice codec quality level (1..5)",
     );

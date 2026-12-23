@@ -12,6 +12,7 @@ use cs_cvar::{CVarRegistry, EngineAction};
 use cs_vfs::Vfs;
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 
+use crate::ui::SizedArea;
 use crate::ui::hud::HudSprites;
 use crate::ui::vgui2::font_atlas::VguiTextDrawOpts;
 use crate::ui::vgui2::runtime::{VguiRuntime, scheme_color_or};
@@ -354,6 +355,8 @@ pub struct SpectatorRenderCtx<'a> {
     pub spec_health: Option<(u8, u8)>,
     /// The watched player (bottom bar).
     pub target: Option<SpectatorTarget>,
+    /// Somebody is watched, also a player whose name has not come yet.
+    pub watched: bool,
     /// The local player's money when they play for a team; shown instead of the map name.
     pub money: Option<i32>,
     pub sidebar_players: &'a [SpecSidebarPlayer],
@@ -378,6 +381,8 @@ pub struct SpectatorVguiUi {
     extra_info: String,
     /// `HudState::spectator_updates` when the bars opened.
     updates_at_open: Option<u32>,
+    /// What the bars were filled with last: at which `spectator_updates`, and for whom.
+    filled: Option<(u32, u8, Option<SpectatorTarget>)>,
 }
 
 impl Default for SpectatorVguiUi {
@@ -394,6 +399,7 @@ impl Default for SpectatorVguiUi {
             hinted_map: None,
             extra_info: String::new(),
             updates_at_open: None,
+            filled: None,
         }
     }
 }
@@ -411,18 +417,23 @@ impl SpectatorVguiUi {
         map: &str,
         now: f64,
     ) -> (Option<SpectatorTarget>, Option<i32>) {
-        let mut target = SpectatorTarget::from_hud(hud, names, observed);
         // Opening the bars empties the name (client.dll 0x100afc30), and the server's change to
         // the own body after death does not fill it: that takes one of the messages counted in
         // `spectator_updates`, which come with every other player.
         let updates = hud.spectator_updates;
         let at_open = *self.updates_at_open.get_or_insert(updates);
-        if at_open == updates
-            && local_slot.is_some_and(|slot| slot + 1 == observed)
-            && let Some(target) = &mut target
-        {
-            target.name.clear();
-        }
+        let target = match self.filled.take() {
+            Some((at, who, target)) if (at, who) == (updates, observed) => target,
+            _ => {
+                let own = local_slot.is_some_and(|slot| slot + 1 == observed);
+                let mut target = SpectatorTarget::from_hud(hud, names, observed);
+                if let Some(target) = target.as_mut().filter(|_| own && at_open == updates) {
+                    target.name.clear();
+                }
+                target
+            }
+        };
+        self.filled = Some((updates, observed, target.clone()));
         let money = local_slot
             .and_then(|slot| hud.players.get(&(slot + 1)))
             .filter(|p| matches!(p.team.as_str(), "CT" | "TERRORIST"))
@@ -444,12 +455,13 @@ impl SpectatorVguiUi {
     /// The bars are not shown.
     pub fn closed(&mut self) {
         self.updates_at_open = None;
+        self.filled = None;
     }
 
     /// Retail fills the bars only while it watches a player (client.dll 0x100ABAE0, never in free
     /// look); the money or the map name then stays until the next player is watched.
     fn update_extra_info(&mut self, s: &SpectatorRenderCtx<'_>) {
-        if s.target.is_some() && self.mode != SpectatorMode::FreeLook {
+        if (s.watched || s.target.is_some()) && self.mode != SpectatorMode::FreeLook {
             self.extra_info = s.money.map_or_else(
                 || spectator_map_label(s.loc, s.titles, s.map_name),
                 |money| format!("${money}"),
@@ -614,7 +626,9 @@ impl SpectatorVguiUi {
                 let color = match target.map(|t| t.team_id) {
                     Some(1) => Color32::from_rgb(255, 64, 64),
                     Some(2) => Color32::from_rgb(153, 204, 255),
-                    _ => amber,
+                    Some(3) => Color32::from_rgb(255, 178, 0),
+                    Some(4) => Color32::from_rgb(153, 255, 153),
+                    _ => Color32::from_rgb(204, 204, 204),
                 };
                 runtime.font_atlas.paint_text(
                     &painter,
@@ -642,7 +656,7 @@ impl SpectatorVguiUi {
             egui::Area::new(egui::Id::unique("cs16_spectator_bottom_toggle"))
                 .order(egui::Order::Middle)
                 .fixed_pos(bot_rect.min)
-                .show(ctx, |ui| {
+                .show_sized(ctx, bot_rect.size(), |ui| {
                     let (_, resp) = ui.allocate_exact_size(bot_rect.size(), egui::Sense::click());
                     if resp.clicked() {
                         self.menu_visible = true;
@@ -728,7 +742,7 @@ impl SpectatorVguiUi {
         egui::Area::new(egui::Id::unique("cs16_spectator_bottom_controls"))
             .order(egui::Order::Foreground)
             .fixed_pos(bot_rect.min)
-            .show(ctx, |ui| {
+            .show_sized(ctx, bot_rect.size(), |ui| {
                 ui.set_min_size(bot_rect.size());
                 let opt_label = loc_lbl("#Valve_Settings", "Options");
                 if runtime
@@ -844,7 +858,7 @@ impl SpectatorVguiUi {
             egui::Area::new(egui::Id::unique("cs16_spec_settings_popup"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(popup_pos)
-                .show(ctx, |ui| {
+                .show_sized(ctx, Vec2::splat(180.0), |ui| {
                     egui::Frame::NONE
                         .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 227))
                         .stroke(Stroke::new(1.0, border_col))
@@ -935,7 +949,7 @@ impl SpectatorVguiUi {
             egui::Area::new(egui::Id::unique("cs16_spec_view_popup"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(popup_pos)
-                .show(ctx, |ui| {
+                .show_sized(ctx, Vec2::new(180.0, 148.0), |ui| {
                     egui::Frame::NONE
                         .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 227))
                         .stroke(Stroke::new(1.0, border_col))
@@ -990,40 +1004,44 @@ impl SpectatorVguiUi {
             egui::Area::new(egui::Id::unique("cs16_spec_player_popup"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(Pos2::new(r_player.left(), bot_rect.top() - h_pop))
-                .show(ctx, |ui| {
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 227))
-                        .stroke(Stroke::new(1.0, border_col))
-                        .inner_margin(egui::Margin::same(4))
-                        .show(ui, |ui| {
-                            for (i, (_, name)) in s.players.iter().enumerate() {
-                                let (rr, _) = ui.allocate_exact_size(
-                                    Vec2::new(r_player.width().max(200.0), 20.0),
-                                    egui::Sense::hover(),
-                                );
-                                if runtime
-                                    .draw_client_button(
-                                        ui,
-                                        ctx,
-                                        s.vfs,
-                                        &format!("spec_pl_{i}"),
-                                        rr,
-                                        name,
-                                        false,
-                                        true,
-                                        self.target_index == i,
-                                        "DefaultSmall",
-                                        TextAlignment::West,
-                                        screen_h,
-                                    )
-                                    .clicked()
-                                {
-                                    self.target_index = i;
-                                    self.player_popup = false;
+                .show_sized(
+                    ctx,
+                    Vec2::new(r_player.width().max(200.0) + 10.0, h_pop),
+                    |ui| {
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 227))
+                            .stroke(Stroke::new(1.0, border_col))
+                            .inner_margin(egui::Margin::same(4))
+                            .show(ui, |ui| {
+                                for (i, (_, name)) in s.players.iter().enumerate() {
+                                    let (rr, _) = ui.allocate_exact_size(
+                                        Vec2::new(r_player.width().max(200.0), 20.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    if runtime
+                                        .draw_client_button(
+                                            ui,
+                                            ctx,
+                                            s.vfs,
+                                            &format!("spec_pl_{i}"),
+                                            rr,
+                                            name,
+                                            false,
+                                            true,
+                                            self.target_index == i,
+                                            "DefaultSmall",
+                                            TextAlignment::West,
+                                            screen_h,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.target_index = i;
+                                        self.player_popup = false;
+                                    }
                                 }
-                            }
-                        });
-                });
+                            });
+                    },
+                );
         }
 
         actions
@@ -1236,7 +1254,7 @@ fn draw_spec_hud_bars(
             egui::Area::new(egui::Id::unique(("cs16_spec_card", p.player_id)))
                 .order(egui::Order::Middle)
                 .fixed_pos(rect.min)
-                .show(ctx, |ui| {
+                .show_sized(ctx, rect.size(), |ui| {
                     let (_, resp) = ui.allocate_exact_size(rect.size(), egui::Sense::click());
                     if resp.clicked() {
                         actions.push(EngineAction::Forward(vec!["follow".into(), p.name.clone()]));
@@ -1453,6 +1471,30 @@ mod tests {
         hud.spectator_updates += 1;
         assert_eq!(label(&mut hud, 1, false), "me");
         assert_eq!(label(&mut hud, 1, true), "");
+    }
+
+    /// A demo starts before the names have come: the map stands in the bar at once, the name only
+    /// when the server fills the bars again.
+    #[test]
+    fn a_name_that_comes_late_waits_for_the_next_update() {
+        let mut ui = SpectatorVguiUi::default();
+        let mut hud = HudState::default();
+        let mut names = BTreeMap::new();
+        let label = |ui: &mut SpectatorVguiUi, hud: &mut HudState, names: &_| {
+            let (target, _) = ui.observe(hud, names, 2, Some(0), "de_dust2", 1.0);
+            spectator_bottom_label(None, target.as_ref())
+        };
+        assert_eq!(label(&mut ui, &mut hud, &names), "");
+        ui.update_extra_info(&SpectatorRenderCtx {
+            map_name: "de_dust2",
+            watched: true,
+            ..Default::default()
+        });
+        assert!(ui.extra_info.contains("de_dust2"), "{}", ui.extra_info);
+        names.insert(1, "feel".to_string());
+        assert_eq!(label(&mut ui, &mut hud, &names), "");
+        hud.spectator_updates += 1;
+        assert_eq!(label(&mut ui, &mut hud, &names), "feel");
     }
 
     #[test]

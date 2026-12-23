@@ -26,6 +26,7 @@ use cs_proto48::query::{
 use cs_vfs::Vfs;
 use egui::{Color32, CornerRadius, Key, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
 
+use crate::ui::SizedArea;
 use crate::ui::screens::server_browser_store::{
     FILTER_KEYS, FILTER_PAGES, Kv, StoredServer, default_server_browser_config, parse_server_lists,
     serialize_server_lists,
@@ -1149,7 +1150,7 @@ impl ServerBrowserUi {
         egui::Area::new(egui::Id::unique("cs16_vgui_server_browser"))
             .order(egui::Order::Foreground)
             .fixed_pos(dlg_rect.min)
-            .show(ctx, |ui| {
+            .show_sized(ctx, dlg_rect.size(), |ui| {
                 ui.allocate_exact_size(dlg_rect.size(), Sense::hover());
                 let p = ui.painter();
                 p.rect_filled(dlg_rect, CornerRadius::ZERO, tc.palette.control_bg);
@@ -1891,7 +1892,7 @@ impl ServerBrowserUi {
             egui::Area::new(egui::Id::unique("cs16_vgui_add_server"))
                 .order(egui::Order::Tooltip)
                 .fixed_pos(arect.min)
-                .show(ctx, |ui| {
+                .show_sized(ctx, arect.size(), |ui| {
                     ui.allocate_exact_size(arect.size(), Sense::hover());
                     let p = ui.painter();
                     p.rect_filled(arect, CornerRadius::ZERO, tc.palette.control_bg);
@@ -2125,7 +2126,7 @@ fn draw_game_info_dialog(
     egui::Area::new(egui::Id::unique("cs16_vgui_game_info"))
         .order(egui::Order::Tooltip)
         .fixed_pos(gmin)
-        .show(ctx, |ui| {
+        .show_sized(ctx, grect.size(), |ui| {
             ui.allocate_exact_size(grect.size(), Sense::hover());
             let p = ui.painter();
             p.rect_filled(grect, CornerRadius::ZERO, tc.palette.control_bg);
@@ -2767,7 +2768,7 @@ fn draw_server_browser_list(
         let area_resp = egui::Area::new(hdr_menu_id.with("area"))
             .order(egui::Order::Tooltip)
             .fixed_pos(menu_pos)
-            .show(tc.ctx, |ui| {
+            .show_sized(tc.ctx, Vec2::new(128.0 * s, 24.0 * s), |ui| {
                 let w = (128.0 * s).round();
                 let h = (24.0 * s).round();
                 let (item_r, item_resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
@@ -2983,7 +2984,7 @@ fn draw_server_browser_list(
         let area_resp = egui::Area::new(row_menu_id.with("area"))
             .order(egui::Order::Tooltip)
             .fixed_pos(menu_pos)
-            .show(tc.ctx, |ui| {
+            .show_sized(tc.ctx, Vec2::new(168.0 * s, 66.0 * s), |ui| {
                 let w = (168.0 * s).round();
                 let item_h = (22.0 * s).round();
                 let items = [

@@ -12,6 +12,7 @@ use cs_assets::vgui_res::TextAlignment;
 use cs_vfs::Vfs;
 use egui::{Color32, CornerRadius, Key, Pos2, Rect, Sense, TextureHandle, Vec2};
 
+use crate::ui::SizedArea;
 use crate::ui::vgui_assets::{TrackerWindowCfg, show_tracker_window, show_tracker_window_ordered};
 use crate::ui::vgui_theme::{VguiPalette, paint_vgui_bevel};
 use crate::ui::vgui2::controls::{
@@ -120,7 +121,7 @@ impl LoadingDialogUi {
             .fade_in(false)
             .order(egui::Order::Foreground)
             .fixed_pos(origin)
-            .show(ctx, |ui| {
+            .show_sized(ctx, size, |ui| {
                 let rt = &mut *runtime;
                 ui.allocate_exact_size(size, Sense::hover());
                 let p = ui.painter();
@@ -532,7 +533,7 @@ impl PlayerListDialogUi {
         egui::Area::new(egui::Id::unique("cs16_vgui_playerlist"))
             .order(egui::Order::Foreground)
             .fixed_pos(dlg_rect.min)
-            .show(ctx, |ui| {
+            .show_sized(ctx, dlg_rect.size(), |ui| {
                 ui.allocate_exact_size(dlg_rect.size(), Sense::hover());
                 let p = ui.painter();
                 p.rect_filled(dlg_rect, CornerRadius::ZERO, tc.palette.control_bg);

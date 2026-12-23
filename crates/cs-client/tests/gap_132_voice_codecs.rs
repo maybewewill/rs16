@@ -260,8 +260,7 @@ fn gap_132_unframed_bytes_are_never_decoded_as_adpcm() {
         },
         1.0,
     );
-    assert!(mgr.drain_decoded(true).is_empty());
-    // (the jitter buffer primes on two packets)
+    assert!(mgr.drain_decoded(true).iter().all(|(_, _, s)| s.is_empty()));
     for t in [1.1, 1.12] {
         mgr.handle_event(
             VoiceEvent::Data {
@@ -297,7 +296,9 @@ fn gap_132_unframed_bytes_are_never_decoded_as_adpcm() {
         );
     }
     assert!(
-        opus.drain_decoded(true).is_empty(),
+        opus.drain_decoded(true)
+            .iter()
+            .all(|(_, _, s)| s.is_empty()),
         "unframed bytes decoded as audio"
     );
     assert!(opus.active_speakers(2.1).is_empty());
@@ -359,7 +360,7 @@ fn gap_132_speex_outbound_is_headerless_retail_frames_and_loops_back() {
         .map(|i| 0.4 * (2.0 * std::f32::consts::PI * 300.0 * i as f32 / 8_000.0).sin())
         .collect();
     mgr.set_recording(true);
-    mgr.push_mic_samples(&tone, 8_000, 1.0, true, true, 0.5, 5.0);
+    mgr.push_mic_samples(&tone, 8_000, 1.0, true, true);
     let mut out = mgr.take_outgoing();
     assert_eq!(out.len(), 5, "one packet per whole 160-sample frame");
     assert!(
@@ -559,7 +560,7 @@ fn gap_132_native_opus_plc_conceals_exactly_one_20ms_frame() {
     let mic: Vec<f32> = (0..1_440)
         .map(|i| 0.3 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 24_000.0).sin())
         .collect();
-    tx.push_mic_samples(&mic, 24_000, 1.0, true, false, 0.5, 5.0);
+    tx.push_mic_samples(&mic, 24_000, 1.0, true, false);
     let pkts = tx.take_outgoing();
     assert_eq!(pkts.len(), 3);
     let mut rx = VoiceManager::new();
@@ -573,11 +574,13 @@ fn gap_132_native_opus_plc_conceals_exactly_one_20ms_frame() {
         );
     }
     let decoded = rx.drain_decoded(true);
-    assert_eq!(decoded.len(), 3, "frame 0 + concealed frame 1 + frame 2");
-    assert!(
-        decoded
-            .iter()
-            .all(|(_, rate, pcm)| *rate == 24_000 && pcm.len() == 480),
-        "every frame, including the PLC one, is exactly 20 ms"
+    let got: Vec<_> = decoded
+        .iter()
+        .map(|(_, rate, pcm)| (*rate, pcm.len()))
+        .collect();
+    assert_eq!(
+        got,
+        [(24_000, 480), (24_000, 2 * 480)],
+        "frame 0, then the concealed frame 1 and frame 2, each exactly 20 ms"
     );
 }

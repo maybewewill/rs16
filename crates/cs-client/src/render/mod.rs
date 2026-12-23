@@ -235,11 +235,9 @@ fn extract_map_sky_lighting(map: &BspMap) -> (Vec3, Option<[f32; 3]>) {
         }
 
         // `CEnvLight::Spawn` (`mp.dll:0x10082930`) negates the pitch of either key.
-        let (sp, cp) = (-explicit_pitch.unwrap_or(pitch_deg))
-            .to_radians()
-            .sin_cos();
-        let (sy, cy) = yaw_deg.to_radians().sin_cos();
-        let dir = Vec3::new(cp * cy, cp * sy, -sp).normalize_or(DEFAULT_SKY_VEC);
+        let angles = Vec3::new(-explicit_pitch.unwrap_or(pitch_deg), yaw_deg, 0.0);
+        let dir = cs_pm::pm::math::angle_vectors(angles).0;
+        let dir = dir.normalize_or(DEFAULT_SKY_VEC);
         return (dir, color);
     }
     (DEFAULT_SKY_VEC, None)

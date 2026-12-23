@@ -28,6 +28,8 @@ pub const DEAD_ICON_SECONDS: f64 = 4.0;
 /// Columns and rows of the tiles of a map picture; each has the whole of `sprites/tile.spr` when
 /// the map has no picture.
 pub const TILES: (u32, u32) = (8, 6);
+/// Width and height of a tile of a map picture in texels.
+const TILE_TEXELS: u32 = 128;
 
 /// The pitch of the map camera for the pitch of the spectator's own view: from 12.5 degrees at
 /// straight up to 90 at straight down.
@@ -45,15 +47,20 @@ pub fn height_scale(pitch: f32) -> f32 {
 pub struct MapView {
     pub eye: Vec3,
     pub angles: Vec3,
+    /// How much height is left on the map. In a demo it belongs to the client's own camera, not to
+    /// the recorded one it is seen from (`0x10134af8`).
+    pub scale: f32,
 }
 
 impl MapView {
     fn looking_at(focus: Vec3, angles: Vec3, distance: f32) -> Self {
-        let focus = Vec3::new(focus.x, focus.y, focus.z * height_scale(angles.x));
+        let scale = height_scale(angles.x);
+        let focus = Vec3::new(focus.x, focus.y, focus.z * scale);
         let (forward, _, _) = angle_vectors(angles);
         Self {
             eye: focus - forward * distance,
             angles,
+            scale,
         }
     }
 
@@ -239,6 +246,9 @@ pub struct MapIcon {
 pub struct MapFrame {
     /// The camera of the main picture (observer modes 5 and 6).
     pub main: Option<MapView>,
+    /// The world is not in the main picture (`onlyClientDraw`): with the map, and in a demo
+    /// when the recording client drew none.
+    pub no_world: bool,
     /// The camera of the map in the inset.
     pub inset: Option<MapView>,
     pub icons: Vec<MapIcon>,
@@ -248,7 +258,39 @@ pub struct MapFrame {
 
 /// A flat piece of texture in the world: its corners with their texture coordinates.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Patch(pub Vec<(Vec3, [f32; 2])>);
+pub struct Patch(pub Vec<(Vec3, [f32; 2])>, pub Edges);
+
+/// How much of the black border around its texture (`GL_CLAMP`) a patch shows at its corners.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Edges {
+    /// The texture alone.
+    #[default]
+    None,
+    /// The part of the texture's own colour at each of four corners, the rest is border.
+    Shaded([f32; 4]),
+}
+
+impl Patch {
+    fn plain(corners: Vec<(Vec3, [f32; 2])>) -> Self {
+        Self(corners, Edges::None)
+    }
+
+    fn shade(&self, corner: usize) -> f32 {
+        match self.1 {
+            Edges::None => 1.0,
+            Edges::Shaded(shades) => shades.get(corner).copied().unwrap_or(1.0),
+        }
+    }
+}
+
+/// What the map shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapGround {
+    /// The picture of the map with its size in texels.
+    Picture([u32; 2]),
+    /// `sprites/tile.spr`, for a map without a picture.
+    Tile,
+}
 
 /// The point of the map under place `u`, `v` of its picture on a screen of width/height `aspect`;
 /// the way back of [`OverviewSpec::world_to_overview_uv_aspect`].
@@ -270,26 +312,60 @@ fn picture_to_world(spec: &OverviewSpec, aspect: f32, u: f32, v: f32) -> [f32; 2
     }
 }
 
-/// The map picture (`0x10056240`) at the height that `scale` leaves of it: one patch with the
-/// whole picture, or with `tiled` a patch for every tile that has the whole texture.
-pub fn layer_patches(spec: &OverviewSpec, aspect: f32, scale: f32, tiled: bool) -> Vec<Patch> {
+/// The ground of the map (`0x10056240`) at the height that `scale` leaves of it, tile by tile.
+/// Retail cuts the picture into textures of 128 texels with a black border, and half of the border
+/// shows in the outermost half texel of each: a fine dark line between the tiles.
+pub fn layer_patches(
+    spec: &OverviewSpec,
+    aspect: f32,
+    scale: f32,
+    ground: MapGround,
+) -> Vec<Patch> {
     let z = spec.height * scale;
-    let (columns, rows) = if tiled { TILES } else { (1, 1) };
-    let mut out = Vec::with_capacity((columns * rows) as usize);
-    for row in 0..rows {
-        for column in 0..columns {
+    let at = |u: f32, v: f32| {
+        let [x, y] = picture_to_world(spec, aspect, u, v);
+        Vec3::new(x, y, z)
+    };
+    let MapGround::Picture([width, height]) = ground else {
+        let (columns, rows) = TILES;
+        let tile = |i: u32| {
+            let (column, row) = (i % columns, i / columns);
             let corner = |du: u32, dv: u32| {
                 let u = (column + du) as f32 / columns as f32;
                 let v = (row + dv) as f32 / rows as f32;
-                let [x, y] = picture_to_world(spec, aspect, u, v);
-                (Vec3::new(x, y, z), [du as f32, dv as f32])
+                (at(u, v), [du as f32, dv as f32])
             };
-            out.push(Patch(vec![
-                corner(0, 0),
-                corner(1, 0),
-                corner(1, 1),
-                corner(0, 1),
-            ]));
+            Patch::plain(vec![corner(0, 0), corner(1, 0), corner(1, 1), corner(0, 1)])
+        };
+        return (0..columns * rows).map(tile).collect();
+    };
+    // The places of a tile's strips along one side: where, the texel shown there, and how much of
+    // it. In the outer strips it is the outermost texel all the way.
+    let strips = |size: u32| {
+        let side = size as f32;
+        (0..size.div_ceil(TILE_TEXELS)).flat_map(move |i| {
+            let start = (i * TILE_TEXELS) as f32;
+            let end = (start + TILE_TEXELS as f32).min(side);
+            let (first, last) = (start + 0.5, end - 0.5);
+            [
+                [(start, first, 0.5), (first, first, 1.0)],
+                [(first, first, 1.0), (last, last, 1.0)],
+                [(last, last, 1.0), (end, last, 0.5)],
+            ]
+            .map(|s| s.map(|(place, texel, shade)| (place / side, texel / side, shade)))
+        })
+    };
+    let mut out = Vec::new();
+    for [top, bottom] in strips(height) {
+        for [left, right] in strips(width) {
+            let corners = [(left, top), (right, top), (right, bottom), (left, bottom)];
+            out.push(Patch(
+                corners
+                    .iter()
+                    .map(|(u, v)| (at(u.0, v.0), [u.1, v.1]))
+                    .collect(),
+                Edges::Shaded(corners.map(|(u, v)| u.2 * v.2)),
+            ));
         }
     }
     out
@@ -302,7 +378,7 @@ pub fn icon_patch(icon: &MapIcon, scale: f32) -> Patch {
         let at = icon.origin + right * (r * ICON_HALF) + forward * (f * ICON_HALF);
         (Vec3::new(at.x, at.y, at.z * scale), uv)
     };
-    Patch(vec![
+    Patch::plain(vec![
         corner(1.0, 1.0, [1.0, 0.0]),
         corner(1.0, -1.0, [0.0, 0.0]),
         corner(-1.0, -1.0, [0.0, 1.0]),
@@ -316,7 +392,7 @@ pub fn line_patches(icon: &MapIcon, scale: f32, ground: f32) -> [Patch; 2] {
     let top = o.z * scale - scale;
     [LINE_HALF, -LINE_HALF].map(|x| {
         let y = LINE_HALF;
-        Patch(vec![
+        Patch::plain(vec![
             (Vec3::new(o.x + x, o.y + y, top), [1.0, 0.0]),
             (Vec3::new(o.x - x, o.y - y, top), [0.0, 0.0]),
             (Vec3::new(o.x - x, o.y - y, ground), [0.0, 1.0]),
@@ -333,15 +409,15 @@ pub fn cone_patch(origin: Vec3, yaw: f32, scale: f32) -> Patch {
         let at = origin + forward * CONE_LENGTH;
         (Vec3::new(at.x, at.y, z), uv)
     };
-    Patch(vec![
+    Patch::plain(vec![
         corner(45.0, [0.0, 0.0]),
         (Vec3::new(origin.x, origin.y, z), [0.0, 1.0]),
         corner(-45.0, [1.0, 1.0]),
     ])
 }
 
-/// A corner on the screen with its texture coordinates.
-pub type ScreenVertex = ([f32; 2], [f32; 2]);
+/// A corner on the screen with its texture coordinates and how much of the texture it shows.
+pub type ScreenVertex = ([f32; 2], [f32; 2], f32);
 
 /// Puts the pieces of the map on the screen.
 #[derive(Debug, Clone, Copy)]
@@ -394,10 +470,12 @@ impl MapProjection {
         let mut poly: Vec<Corner> = patch
             .0
             .iter()
-            .map(|&(at, uv)| Corner {
+            .enumerate()
+            .map(|(i, &(at, uv))| Corner {
                 clip: self.clip * at.extend(1.0),
                 height: at.z,
                 uv,
+                shade: patch.shade(i),
             })
             .collect();
         if let Some(ground) = ground {
@@ -427,7 +505,7 @@ impl MapProjection {
         let mut go = |a, b, c| self.split([a, b, c], tolerance, depth + 1, out);
         match (halve(a, b), halve(b, c), halve(c, a)) {
             (None, None, None) => {
-                out.extend(t.iter().map(|c| (self.on_screen(c.clip), c.uv)));
+                out.extend(t.iter().map(|c| (self.on_screen(c.clip), c.uv, c.shade)));
             }
             (Some(ab), Some(bc), Some(ca)) => {
                 go(a, ab, ca);
@@ -471,6 +549,7 @@ struct Corner {
     clip: Vec4,
     height: f32,
     uv: [f32; 2],
+    shade: f32,
 }
 
 impl Corner {
@@ -480,6 +559,7 @@ impl Corner {
             clip: self.clip.lerp(to.clip, t),
             height: mix(self.height, to.height),
             uv: [mix(self.uv[0], to.uv[0]), mix(self.uv[1], to.uv[1])],
+            shade: mix(self.shade, to.shade),
         }
     }
 }
@@ -513,6 +593,7 @@ pub fn name_anchor(projection: &MapProjection, icon: &MapIcon, scale: f32) -> Op
 mod tests {
     use super::*;
 
+    const PICTURE: MapGround = MapGround::Picture([1024, 768]);
     const DUST2: &str = "global { ZOOM 1.50 ORIGIN -223 1097 -192 ROTATED 0 }
         layer { IMAGE \"overviews/de_dust2.bmp\" HEIGHT -192 }";
     const RECT: [f32; 4] = [0.0, 0.0, 1280.0, 960.0];
@@ -603,28 +684,48 @@ mod tests {
         let mut spec = OverviewSpec::parse(DUST2);
         let (zoom, aspect) = (1.5f32, 1.6f32);
         let close = |a: Vec3, b: [f32; 3]| (a - Vec3::from(b)).length() < 0.02;
-        for tiled in [false, true] {
-            let (columns, rows) = if tiled { (8.0, 6.0) } else { (1.0, 1.0) };
+        // A picture of one tile lies as a whole where 48 tiles lie together.
+        for (ground, columns, rows) in [
+            (MapGround::Picture([1024, 768]), 1.0, 1.0),
+            (MapGround::Tile, 8.0, 6.0),
+        ] {
+            // The first and the last corner of a tile, and its texture coordinates.
+            let ends = |patches: &[Patch]| {
+                let last = &patches[if ground == MapGround::Tile {
+                    0
+                } else {
+                    patches.len() - 1
+                }];
+                (patches[0].0[0], last.0[2])
+            };
             spec.rotated = false;
             let (x, y) = (4096.0 / (aspect * zoom) - 223.0, 4096.0 / zoom + 1097.0);
             let (tile_x, tile_y) = (8192.0 / zoom / 8.0, 8192.0 / (aspect * zoom) / 6.0);
-            let patches = layer_patches(&spec, aspect, 0.5, tiled);
-            assert_eq!(patches.len(), (columns * rows) as usize);
-            let first = &patches[0].0;
-            assert_eq!((first[0].1, first[2].1), ([0.0, 0.0], [1.0, 1.0]));
-            assert!(close(first[0].0, [x, y, -96.0]), "{first:?}");
+            let patches = layer_patches(&spec, aspect, 0.5, ground);
+            let count = if ground == MapGround::Tile {
+                48
+            } else {
+                48 * 9
+            };
+            assert_eq!(patches.len(), count);
+            let (first, last) = ends(&patches);
+            assert!(
+                first.1[0] < 0.001 && last.1[1] > 0.999,
+                "{first:?} {last:?}"
+            );
+            assert!(close(first.0, [x, y, -96.0]), "{first:?}");
             let far = [x - tile_x * 6.0 / rows, y - tile_y * 8.0 / columns, -96.0];
-            assert!(close(first[2].0, far), "{first:?} {far:?}");
+            assert!(close(last.0, far), "{last:?} {far:?}");
             // The same place as the flat map gives it.
             let [u, v] = spec.world_to_overview_uv_aspect([far[0], far[1]], aspect);
             assert!((u - 1.0 / columns).abs() < 1e-4 && (v - 1.0 / rows).abs() < 1e-4);
 
             spec.rotated = true;
             let (x, y) = (-223.0 - 4096.0 / zoom, 4096.0 / (aspect * zoom) + 1097.0);
-            let first = &layer_patches(&spec, aspect, 0.5, tiled)[0].0;
-            assert!(close(first[0].0, [x, y, -96.0]), "{first:?}");
+            let (first, last) = ends(&layer_patches(&spec, aspect, 0.5, ground));
+            assert!(close(first.0, [x, y, -96.0]), "{first:?}");
             let far = [x + tile_x * 8.0 / columns, y - tile_y * 6.0 / rows, -96.0];
-            assert!(close(first[2].0, far), "{first:?} {far:?}");
+            assert!(close(last.0, far), "{last:?} {far:?}");
             let [u, v] = spec.world_to_overview_uv_aspect([far[0], far[1]], aspect);
             assert!((u - 1.0 / columns).abs() < 1e-4 && (v - 1.0 / rows).abs() < 1e-4);
         }
@@ -690,8 +791,12 @@ mod tests {
         assert!((middle[0] - 640.0).abs() < 0.05, "{middle:?}");
         assert!((middle[1] - 480.0).abs() < 0.05, "{middle:?}");
 
-        let patch = &layer_patches(&spec, 4.0 / 3.0, scale, false)[0];
-        let corners = projection.triangles(patch, None, 0.1);
+        let patches = layer_patches(&spec, 4.0 / 3.0, scale, PICTURE);
+        let corners: Vec<_> = patches
+            .iter()
+            .filter(|p| p.1 == Edges::Shaded([1.0; 4]))
+            .flat_map(|p| projection.triangles(p, None, 0.1))
+            .collect();
         assert!(corners.len() > 30, "{}", corners.len());
         for t in corners.chunks(3) {
             let mean = |f: fn(&ScreenVertex) -> [f32; 2]| {
@@ -705,6 +810,39 @@ mod tests {
         }
     }
 
+    /// `GL_CLAMP` on every texture of the picture: at the very edge of a tile half of what is
+    /// shown is the black border, in its corner three quarters, and half a texel inside nothing.
+    #[test]
+    fn a_dark_line_runs_between_the_tiles() {
+        let spec = OverviewSpec::parse(DUST2);
+        let patches = layer_patches(&spec, 4.0 / 3.0, 0.5, PICTURE);
+        let shades = |i: usize| match patches[i].1 {
+            Edges::Shaded(shades) => shades,
+            Edges::None => panic!("no border"),
+        };
+        // The first tile's corner, top edge and middle; 24 columns of strips make a row.
+        assert_eq!(shades(0), [0.25, 0.5, 1.0, 0.5]);
+        assert_eq!(shades(1), [0.5, 0.5, 1.0, 1.0]);
+        assert_eq!(shades(25), [1.0; 4]);
+        // In the strip the picture stands still at its outermost texel.
+        assert_eq!(patches[24].0[0].1, patches[24].0[1].1);
+        // The last strip of a tile ends where the first of the next begins, both half dark.
+        assert_eq!(patches[26].0[1].0, patches[27].0[0].0);
+        assert_eq!((shades(26)[1], shades(27)[0]), (0.5, 0.5));
+    }
+
+    /// In a demo the height of the map stays that of the client's own camera.
+    #[test]
+    fn a_recorded_camera_does_not_change_the_height_of_the_map() {
+        let own = MapView::chase(Vec3::ZERO, Vec3::new(0.0, 30.0, 0.0), false);
+        let seen = MapView {
+            eye: Vec3::new(1.0, 2.0, 3.0),
+            angles: Vec3::new(20.0, 0.0, 0.0),
+            ..own
+        };
+        assert_eq!(seen.scale, height_scale(51.25));
+    }
+
     /// The map goes on behind the chase camera: what is left covers the picture without gaps.
     #[test]
     fn the_part_behind_the_camera_is_cut_away() {
@@ -714,10 +852,14 @@ mod tests {
         let view = MapView::chase(focus, Vec3::new(20.0, 30.0, 0.0), false);
         let scale = height_scale(view.angles.x);
         let projection = MapProjection::new(view, RECT, 90.0, "auto", true);
-        let patch = &layer_patches(&spec, 4.0 / 3.0, scale, false)[0];
+        let patches = layer_patches(&spec, 4.0 / 3.0, scale, PICTURE);
         let behind = |c: &(Vec3, [f32; 2])| projection.point(c.0).is_none();
-        assert!(patch.0.iter().any(behind));
-        let corners = projection.triangles(patch, None, 0.1);
+        assert!(patches.iter().any(|p| p.0.iter().any(behind)));
+        let shown = |ground: Option<f32>| -> Vec<ScreenVertex> {
+            let of = |p| projection.triangles(p, ground, 0.1);
+            patches.iter().flat_map(of).collect()
+        };
+        let corners = shown(None);
         let mut checked = 0;
         for column in 0..40 {
             for row in 0..30 {
@@ -739,6 +881,6 @@ mod tests {
         }
         assert_eq!(checked, 1200);
         // Below the ground there is nothing to draw.
-        assert!(projection.triangles(patch, Some(0.0), 0.1).is_empty());
+        assert!(shown(Some(0.0)).is_empty());
     }
 }

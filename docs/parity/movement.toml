@@ -77,7 +77,7 @@ evidence = "crates/cs-pm/tests/pm_duck_jump.rs::duck_takes_four_tenths_and_follo
 [[item]]
 id = "movement_unduck_crouch_stuck"
 status = "tested"
-evidence = "crates/cs-pm/tests/pm_duck_jump.rs::unduck_is_blocked_under_a_low_ceiling; crates/cs-pm/src/pm/duck.rs::tests::crouch_stuck_climbs_up_to_36_units_then_restores, spline_fraction_stays_17_when_flducktime_is_above_1000; PM_UnDuck (the trace with the standing hull, the rollback of usehull) and PM_FixPlayerCrouchStuck (HalfHumanHeight 36 from game_shared nav.h)."
+evidence = "crates/cs-pm/tests/pm_duck_jump.rs::unduck_is_blocked_under_a_low_ceiling; crates/cs-pm/src/pm/duck.rs::tests::crouch_stuck_climbs_up_to_36_units_then_restores, view_stays_up_when_flducktime_is_above_1000; PM_UnDuck (the trace with the standing hull, the rollback of usehull) and PM_FixPlayerCrouchStuck (HalfHumanHeight 36 from game_shared nav.h)."
 
 [[item]]
 id = "movement_jump_stamina"

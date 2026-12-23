@@ -9,6 +9,7 @@ use cs_assets::vgui_res::{ControlKind, TextAlignment, VguiCoordMode};
 use cs_vfs::Vfs;
 use egui::{Color32, Key, Pos2, Rect, ScrollArea, Vec2};
 
+use crate::ui::SizedArea;
 use crate::ui::vgui2::VguiRuntime;
 use crate::ui::vgui2::controls::draw_vgui_image_panel;
 use crate::ui::vgui2::font_atlas::VguiTextDrawOpts;
@@ -268,7 +269,7 @@ impl BuyClassTeamMenuUi {
             .fade_in(false)
             .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
-            .show(ctx, |ui| {
+            .show_sized(ctx, screen.size(), |ui| {
                 ui.set_min_size(screen.size());
                 let vp_rect = runtime.paint_background_panel(ctx, ui.painter(), screen, b.vfs, "");
                 let vp = [

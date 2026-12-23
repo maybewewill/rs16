@@ -17,6 +17,7 @@ use egui::{
     epaint::text::{FontInsert, FontPriority, InsertFontFamily},
 };
 
+use crate::ui::SizedArea;
 use crate::ui::vgui_theme::{VguiPalette, paint_vgui_bevel};
 use crate::ui::vgui2::controls::{
     TrackerCtx, VguiComboState, VguiControlState, VguiListPanelState, VguiPropertySheetState,
@@ -249,7 +250,7 @@ pub fn modal_backdrop(ctx: &egui::Context, id_salt: &str) {
         .order(egui::Order::Middle)
         .fixed_pos(screen.min)
         .interactable(true)
-        .show(ctx, |ui| {
+        .show_sized(ctx, screen.size(), |ui| {
             let _ = ui.allocate_rect(screen, Sense::click_and_drag());
         });
 }

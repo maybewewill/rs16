@@ -1186,6 +1186,9 @@ pub struct HudAnimState {
     pub hazard_order: Vec<usize>,
     /// Active radio-sender flash expiry timestamp (`now + 3.3s`, 22 toggles @ 0.15s) per 1-based sender slot.
     pub radio_flashes: HashMap<u8, f64>,
+    /// The blinking radar dot of players that talk, by 1-based number: when it changes next and
+    /// whether it is lit.
+    pub voice_flashes: HashMap<u8, (f64, bool)>,
 }
 
 impl HudAnimState {
@@ -1370,11 +1373,39 @@ impl HudAnimState {
         self.radio_flashes.retain(|_, exp| *exp > now);
     }
 
+    /// `HUD_VoiceStatus` (client.dll `0x100477a0`) for the players (0-based) whose voice sounds:
+    /// their radar dot blinks every 0.15 s, first dark. The end of the voice also ends a radio
+    /// blink, and the last player slot never blinks.
+    pub fn set_talking_players(&mut self, slots: &[u8], max_clients: u8, now: f64) {
+        let talking = |number: u8| number < max_clients && slots.contains(&(number - 1));
+        let radio = &mut self.radio_flashes;
+        self.voice_flashes.retain(|&number, _| {
+            let on = talking(number);
+            if !on {
+                radio.remove(&number);
+            }
+            on
+        });
+        for number in slots.iter().map(|s| s.saturating_add(1)) {
+            if !talking(number) {
+                continue;
+            }
+            let (next, lit) = self.voice_flashes.entry(number).or_insert((-1.0, true));
+            if now > *next {
+                *next = now + RADAR_BLINK_SECS;
+                *lit = !*lit;
+            }
+        }
+    }
+
     pub fn trigger_radio(&mut self, sender: u8, now: f64) {
         self.radio_flashes
             .insert(sender, now + cs_clientcore::hud::RADIO_FLASH_DURATION_SECS);
     }
 }
+
+/// Seconds between two changes of a blinking radar dot.
+const RADAR_BLINK_SECS: f64 = 0.15;
 
 /// GoldSrc `MIN_ALPHA = 100` fade curve used by `CHudHealth` and `CHudBattery`.
 pub fn hud_fade_alpha(fade: f32) -> u8 {
@@ -3309,9 +3340,7 @@ fn draw_radar_with_extras(
         );
     }
 
-    let yaw = hud.yaw_deg.to_radians();
-    let fwd = Vec3::new(yaw.cos(), yaw.sin(), 0.0);
-    let right = Vec3::new(yaw.sin(), -yaw.cos(), 0.0);
+    let (fwd, right, _) = cs_pm::pm::math::angle_vectors(Vec3::new(0.0, hud.yaw_deg, 0.0));
     let radar_range = if box_size_i <= 64 { 1024.0 } else { 2048.0 };
     let dot_sz = if box_size_i <= 64 { 1 } else { 2 };
     let half = box_size_i / 2;
@@ -3364,7 +3393,11 @@ fn draw_radar_with_extras(
             .and_then(|a| a.radio_flashes.get(&slot))
             .or_else(|| hud.hud.radio_flashes.get(&slot))
             .is_some_and(|exp| *exp > hud.now);
-        if is_radio && radio_blink {
+        let lit = extras
+            .anim
+            .and_then(|a| a.voice_flashes.get(&slot))
+            .map_or(is_radio && radio_blink, |&(_, lit)| lit);
+        if lit {
             draw_radar_dot(painter, ix, iy, dz, dot_sz, 4, 230, 110, 25, 245);
         }
     }
@@ -3763,6 +3796,25 @@ pub fn draw_voice_speakers_retail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_radar_dot_of_a_talking_player_blinks() {
+        let mut anim = HudAnimState::default();
+        let mut lit = |slots: &[u8], now: f64| {
+            anim.set_talking_players(slots, 8, now);
+            anim.voice_flashes.get(&3).map(|&(_, lit)| lit)
+        };
+        // Dark first, then a change every 0.15 s.
+        assert_eq!(lit(&[2], 1.0), Some(false));
+        assert_eq!(lit(&[2], 1.1), Some(false));
+        assert_eq!(lit(&[2], 1.16), Some(true));
+        assert_eq!(lit(&[2], 1.3), Some(true));
+        assert_eq!(lit(&[2], 1.32), Some(false));
+        assert_eq!(lit(&[], 1.33), None);
+        // The original leaves the last slot out (`entindex < maxclients`).
+        anim.set_talking_players(&[7], 8, 2.0);
+        assert!(anim.voice_flashes.is_empty());
+    }
 
     fn fade(flags: u16, duration: u16, hold: u16) -> ScreenFade {
         ScreenFade {

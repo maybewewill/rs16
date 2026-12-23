@@ -13,7 +13,9 @@ use cs_assets::demo_pack::{DEMO_MAP_NAME, build_instant_demo_pack};
 use cs_assets::scheme::{LocalizationTable, SkyboxTextures, VguiColors, load_menu_background_hd};
 use cs_assets::vgui_scripts::TitlesTable;
 use cs_clientcore::hud::{DeathNotice, HudState, VguiMenuState};
-use cs_clientcore::{ConnState, ConsoleCommand, SoundCommand, ViewAngleUpdate, stufftext_allowed};
+use cs_clientcore::{
+    ConnState, ConsoleCommand, CrosshairBody, SoundCommand, ViewAngleUpdate, stufftext_allowed,
+};
 use cs_cvar::{CVarRegistry, EngineAction};
 use cs_local::LocalOptions;
 use cs_mod_api::{ModManifestPacket, USERMSG_MOD_MANIFEST};
@@ -31,14 +33,14 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
-use crate::audio::{AudioEngine, ListenerState};
+use crate::audio::{AudioEngine, ListenerState, VoiceGain};
 use crate::session::Session;
 use crate::win_mouse::{self, ClientArea, CursorLook};
 use cs_client::camera::Camera;
 use cs_client::hudtext::{format_message_with_titles, format_say_line, format_saytext_with_titles};
 use cs_client::input::{
-    CmdClock, CmdParams, ConsoleRoute, FramePacer, InputActionState, KeyboardLookParams,
-    MoveSpeeds, Pace, build_usercmd, route_unknown,
+    CmdClock, CmdParams, ConsoleRoute, FramePacer, HostState, InputActionState, KeyboardLookParams,
+    MoveSpeeds, Pace, build_usercmd, effective_fps_limit, frame_seconds, route_unknown,
 };
 use cs_client::movie::{Movie, fixed_frame_seconds};
 use cs_client::pitch_drift::{DriftFrame, PitchDrift, ideal_pitch};
@@ -79,7 +81,7 @@ use cs_client::ui::vgui2::{
 };
 use cs_client::ui::weapon_menu::{WeaponMenu, WeaponMenuStep};
 use cs_client::ui::{
-    CrosshairInputs, CrosshairState, FrameTelemetry, KeyDisplayState, draw_crosshair_vgui_dt,
+    CrosshairInputs, CrosshairState, FrameTelemetry, KeyDisplayState, draw_crosshair_vgui,
     draw_ljstats, draw_net_graph_with_telemetry_held, draw_r_speeds, draw_showkeys, draw_showpos,
     draw_showspeed, draw_top_left_console_overlays, should_draw_dynamic_crosshair,
 };
@@ -89,8 +91,6 @@ use cs_pm::collision::Hull;
 const MAX_FEED: usize = 5;
 /// `MOVETYPE_NOCLIP` (`const.h`).
 const MOVETYPE_NOCLIP: u8 = 8;
-/// The longest frame time the game sees (`hw.dll` `0x101d43d0`).
-const MAX_FRAME_SECS: f64 = 0.25;
 /// Without focus retail waits up to this long for an event before it looks at the clock again.
 const UNFOCUSED_WAIT: Duration = Duration::from_millis(20);
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon-64.png");
@@ -283,10 +283,9 @@ pub struct Cs16App {
     feeds: HudFeeds,
     hud_anim: HudAnimState,
     crosshair_state: CrosshairState,
-    crosshair_shots_fired: i32,
-    crosshair_last_weapon: u8,
-    crosshair_last_clip: i32,
-    crosshair_last_shot_time: f64,
+    /// What the crosshair knows of the own player. It stays when nothing is predicted, as in a
+    /// demo, and from one game to the next.
+    crosshair_body: CrosshairBody,
     prev_mouse_delta: (f32, f32),
     pending_mouse_delta: (f64, f64),
     frame_view: FrameView,
@@ -352,6 +351,9 @@ pub struct Cs16App {
     movie: Option<Movie>,
     /// How far `host_framerate` has moved the game's clock away from the real one.
     clock_shift: f64,
+    /// The size of the window outside of fullscreen, and the scale of the screen it had it on.
+    window_px: PhysicalSize<u32>,
+    window_scale: f64,
     exit_after_screenshot: bool,
     recorded_frames: u32,
     headless_fixed_dt: Option<f32>,
@@ -573,6 +575,7 @@ impl Cs16App {
         let last_log_seen = cvars.log_lines().len();
         let exit_after_screenshot = launch.auto_screenshot.is_some();
         let active_backend_cvar = cvars.get_str("r_refdll").to_ascii_lowercase();
+        let window_px = PhysicalSize::new(launch.width, launch.height);
         Self {
             launch,
             vfs,
@@ -602,10 +605,7 @@ impl Cs16App {
             feeds: HudFeeds::default(),
             hud_anim: HudAnimState::default(),
             crosshair_state: CrosshairState::default(),
-            crosshair_shots_fired: 0,
-            crosshair_last_weapon: 0,
-            crosshair_last_clip: 0,
-            crosshair_last_shot_time: 0.0,
+            crosshair_body: CrosshairBody::default(),
             prev_mouse_delta: (0.0, 0.0),
             pending_mouse_delta: (0.0, 0.0),
             frame_view: FrameView::default(),
@@ -657,6 +657,8 @@ impl Cs16App {
             pending_screenshot: None,
             movie: None,
             clock_shift: 0.0,
+            window_px,
+            window_scale: 0.0,
             exit_after_screenshot,
             recorded_frames: 0,
             headless_fixed_dt: None,
@@ -1222,6 +1224,8 @@ impl Cs16App {
         let Some(vfs) = &self.vfs else {
             return Err("Half-Life / CS 1.6 directory not mounted.".into());
         };
+        // No frame ends while the map loads: the device would go round what it last held.
+        self.audio.stop_all();
         let t0 = Instant::now();
         let map = BspMap::load(vfs, map_name).map_err(|e| e.to_string())?;
         let sky = SkyboxTextures::load(vfs, &map.skyname);
@@ -1406,7 +1410,6 @@ impl Cs16App {
         self.audio.stop_music_immediate();
         self.audio_precache_warmed = false;
         self.buy_scripts_synced = false;
-        self.crosshair_last_shot_time = 0.0;
         self.sync_client_cvars_to_session(true);
         self.menu_ui.visible = false;
         self.console_ui.open = false;
@@ -1486,11 +1489,6 @@ impl Cs16App {
         self.buy_scripts_synced = false;
         self.feeds = HudFeeds::default();
         self.hud_anim = HudAnimState::default();
-        self.crosshair_state = CrosshairState::default();
-        self.crosshair_shots_fired = 0;
-        self.crosshair_last_weapon = 0;
-        self.crosshair_last_clip = 0;
-        self.crosshair_last_shot_time = 0.0;
         self.view_stats = ViewStats::default();
         self.menu_ui.visible = true;
         self.chat_ui.open = false;
@@ -4049,15 +4047,20 @@ impl Cs16App {
                 self.audio.play_model_event(self.vfs.as_ref(), path);
             }
         }
-        let voice_enable =
-            self.cvars.get_bool("voice_enable") && self.cvars.get_bool("voice_modenable");
-        let voice_scale = finite_or(self.cvars.get_f32("voice_scale"), 1.0).clamp(0.0, 4.0);
-        let voice_loopback = self.cvars.get_bool("voice_loopback");
+        let voice_enable = self.cvars.get_bool("voice_enable");
+        let voice_scale = finite_or(self.cvars.get_f32("voice_scale"), 1.0);
+        // In a game the server sends the own voice back.
+        let voice_loopback = self.cvars.get_bool("voice_loopback") && !self.session.is_active();
         let voice_avg = finite_or(self.cvars.get_f32("voice_avggain"), 0.5);
         let voice_max = finite_or(self.cvars.get_f32("voice_maxgain"), 5.0);
         let recording = in_game
             && !self.menu_ui.visible
+            && voice_enable
             && self.input_state.active_actions.contains("voicerecord");
+        if recording && !self.audio.is_local_transmitting() {
+            // `CVoiceStatus::UpdateSpeakerStatus` (client.dll `0x1006e890`).
+            self.cvars.set("voice_modenable", "1");
+        }
         self.audio
             .set_voice_steam_compat(self.cvars.get_bool("voice_steam_compat"));
         self.audio
@@ -4082,14 +4085,10 @@ impl Cs16App {
         let voice_names = self.session.player_names();
         self.player_list_ui.identities = self.session.player_identities();
         let local_slot_now = self.session.local_slot();
-        if self
-            .player_list_ui
-            .refresh_mask(&voice_names, local_slot_now)
-            && self.session.is_active()
-        {
-            let cmd = self.player_list_ui.vban_command();
-            self.forward_to_server(&cmd);
-        }
+        self.player_list_ui
+            .refresh_mask(&voice_names, local_slot_now);
+        self.session
+            .set_voice_bans(self.player_list_ui.muted_mask, false);
         let mut muted_mask = self.player_list_ui.muted_mask;
         if self.cvars.get_bool("cl_mute_enemy_team")
             && let Some(local_slot1) = self.session.local_slot().map(|s| s + 1)
@@ -4112,23 +4111,37 @@ impl Cs16App {
                 }
             });
         }
-        for outgoing_voice in self.audio.step_voice_with_filters(
-            sess_now_voice,
-            voice_enable,
-            voice_scale,
-            voice_loopback,
-            voice_avg,
-            voice_max,
-            muted_mask,
-            &self.voice_player_scales,
-        ) {
-            self.session.send_voice_data(&outgoing_voice);
+        let player_scales = &self.voice_player_scales;
+        self.audio
+            .step_voice(sess_now_voice, voice_enable, voice_loopback, |slot| {
+                if slot < 32 && muted_mask & (1u32 << slot) != 0 {
+                    return None;
+                }
+                let own = player_scales.get(usize::from(slot)).copied().unwrap_or(1.0);
+                Some(VoiceGain {
+                    avg: voice_avg,
+                    max: voice_max,
+                    scale: voice_scale * own.clamp(0.0, 2.0),
+                })
+            });
+        if !self.session.voice_queued() {
+            for outgoing_voice in self.audio.take_outgoing_voice() {
+                self.session.send_voice_data(&outgoing_voice);
+            }
         }
         let voice_speakers = self.audio.active_speakers(sess_now_voice);
         self.session
             .view
             .set_entity_mouths(self.audio.entity_mouths());
-        let voice_local_talking = self.audio.is_local_transmitting(sess_now_voice);
+        self.session
+            .view
+            .set_talking_players(voice_speakers.clone());
+        self.hud_anim.set_talking_players(
+            &voice_speakers,
+            self.session.max_clients(),
+            sess_now_voice,
+        );
+        let voice_local_talking = self.audio.is_local_transmitting();
         let paused = self.any_modal_open();
         let names = self.session.player_names();
         let (score_rows, ct_score, t_score) = self.score_rows(&names);
@@ -4244,12 +4257,7 @@ impl Cs16App {
             names.iter().map(|(&k, v)| (k + 1, v.clone())).collect();
         let (round_secs_left, spec_hp) = self
             .session
-            .with_hud(|h| {
-                (
-                    h.round_seconds_left(sess_now).max(0.0) as u32,
-                    h.spec_health,
-                )
-            })
+            .with_hud(|h| (h.round_seconds_label(sess_now), h.spec_health))
             .unwrap_or((0, None));
         let hostname = self
             .session
@@ -4347,55 +4355,40 @@ impl Cs16App {
         // Retail draws no part of the HUD while the game menu is open.
         if has_view && !self.menu_ui.visible {
             let v = &self.frame_view;
-            let (wid, wflags, on_ground, ducking, ch_spd, clip) =
-                self.session.local_crosshair_state();
-            let allow_crosshair = hud_vis.crosshair
-                || (!alive
-                    && observer_mode == 4
-                    && self.cvars.get_bool("cl_observercrosshair")
-                    && (hud_hidden & (1 << 6)) == 0);
-            if !paused && allow_crosshair && !scoped && should_draw_dynamic_crosshair(v.fov, wid) {
-                if wid != self.crosshair_last_weapon {
-                    self.crosshair_shots_fired = 0;
-                    self.crosshair_last_weapon = wid;
-                    self.crosshair_last_clip = clip;
-                    self.crosshair_last_shot_time = sess_now;
-                } else if clip >= 0 {
-                    if clip < self.crosshair_last_clip {
-                        self.crosshair_shots_fired += self.crosshair_last_clip - clip;
-                        self.crosshair_last_shot_time = sess_now;
-                        if self.crosshair_shots_fired > 600 {
-                            self.crosshair_shots_fired = 1;
-                        }
-                    } else if clip > self.crosshair_last_clip {
-                        self.crosshair_shots_fired = 0;
-                    }
-                    self.crosshair_last_clip = clip;
-                }
-                let firing = self.input_state.active_actions.contains("attack");
-                if !firing
-                    && self.crosshair_shots_fired > 0
-                    && sess_now - self.crosshair_last_shot_time > 0.22
-                {
-                    self.crosshair_shots_fired = 0;
-                }
+            let (wid, shots_fired, body) = self.session.local_crosshair_state();
+            self.crosshair_body = body.unwrap_or(self.crosshair_body);
+            // The menu's own windows take the HUD away; the ones of the game do not.
+            let game_ui = self.console_ui.open
+                || self.options_ui.open
+                || self.player_list_ui.open
+                || self.demo_player_ui.open
+                || self.password_ui.open
+                || self.disconnect_err_ui.open
+                || self.quit_prompt_open;
+            let allow_crosshair =
+                hud_vis.crosshair || (!alive && observer_mode == 4 && (hud_hidden & (1 << 6)) == 0);
+            if !game_ui
+                && wid != 0
+                && allow_crosshair
+                && !scoped
+                && should_draw_dynamic_crosshair(v.fov, wid)
+            {
                 let ch_inputs = CrosshairInputs {
                     weapon_id: wid,
-                    weapon_flags: wflags,
-                    on_ground,
-                    ducking,
-                    speed_2d: ch_spd,
-                    shots_fired: self.crosshair_shots_fired,
+                    weapon_flags: self.crosshair_body.weapon_state as u32,
+                    on_ground: self.crosshair_body.on_ground(),
+                    ducking: self.crosshair_body.ducking(),
+                    speed: self.crosshair_body.speed,
+                    shots_fired,
                     night_vision: hud_nvg,
                     dynamic: self.cvars.get_bool("cl_dynamiccrosshair"),
                     hide_hud: hud_hidden,
                 };
-                draw_crosshair_vgui_dt(
+                draw_crosshair_vgui(
                     &rt.egui_ctx,
                     &self.cvars,
                     &mut self.crosshair_state,
                     &ch_inputs,
-                    dt,
                 );
             }
             let local_team_owned = self.session.local_slot().and_then(|slot0| {
@@ -4475,8 +4468,12 @@ impl Cs16App {
                         widescreen_yfov: self.cvars.get_bool("gl_widescreen_yfov"),
                     }
                 };
-                if let (Some(view), Some(sprites)) = (v.map.main, &self.map_sprites) {
+                if v.map.no_world {
                     map_painter.rect_filled(map_screen.rect, 0.0, egui::Color32::BLACK);
+                }
+                // Where the world is drawn too (one picture of a demo), it covers the map.
+                let main_map = v.map.main.filter(|_| v.map.no_world);
+                if let (Some(view), Some(sprites)) = (main_map, &self.map_sprites) {
                     draw_map(
                         &map_painter,
                         view,
@@ -4491,7 +4488,7 @@ impl Cs16App {
                 // main view the inset is the overview map (drawn by the HUD), over the overview main
                 // modes it is a real 3D scene from the inset camera, rendered into the inset target.
                 let local_ent = self.session.local_slot().map_or(0, |s| u16::from(s) + 1);
-                let inset_plan = if !alive && observer_mode != 0 {
+                let inset_plan = if !alive && observer_mode != 0 && !self.session.is_demo() {
                     cs_client::spectator_inset::plan_inset(
                         observer_mode,
                         self.cvars.get_i32("spec_pip"),
@@ -4567,7 +4564,7 @@ impl Cs16App {
                     }
                     map_inset_rect = Some(pip_rect);
                 }
-                if let Some(view) = v.map.main
+                if let Some(view) = main_map
                     && self.cvars.get_bool("spec_drawnames")
                 {
                     draw_map_names(
@@ -4679,6 +4676,7 @@ impl Cs16App {
                     players: &spec_players,
                     spec_health: spec_hp,
                     target,
+                    watched: show_spec_gui && observed_target != 0,
                     money,
                     sidebar_players: &sidebar_players,
                     hud_sprites: rt.hud_sprites.as_ref(),
@@ -5567,13 +5565,14 @@ impl Cs16App {
         if let Some(cmd) = cmdmenu_exec {
             pending_actions.extend(self.cvars.execute_script(&cmd));
         }
-        if let Some(vban) = vban_cmd {
+        if vban_cmd.is_some() {
             let bytes = encode_voice_ban_file(&self.player_list_ui.muted_ids);
             if let Err(err) = std::fs::write(self.voice_ban_path(), bytes) {
                 self.cvars
                     .error(format!("Failed to write voice_ban.dt: {err}"));
             }
-            self.forward_to_server(&vban);
+            self.session
+                .set_voice_bans(self.player_list_ui.muted_mask, true);
         }
         self.service_server_browser();
         if let Some((addr, pw)) = pw_submit {
@@ -5982,6 +5981,10 @@ impl ApplicationHandler for Cs16App {
             attrs = attrs.with_window_icon(Some(icon));
         }
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
+        self.window_scale = window.scale_factor();
+        if window.fullscreen().is_none() && window.inner_size() != self.window_px {
+            let _ = window.request_inner_size(self.window_px);
+        }
 
         let desired_backend = self.cvars.get_str("r_refdll").to_ascii_lowercase();
         let mut renderer = match create_window_renderer(Arc::clone(&window), &desired_backend) {
@@ -6044,14 +6047,25 @@ impl ApplicationHandler for Cs16App {
                 event_loop.exit();
                 return;
             }
+            WindowEvent::Focused(true) => self.audio.set_focus(true),
             WindowEvent::Focused(false) => {
+                self.audio.set_focus(false);
                 self.release_cursor();
                 self.input_state.clear();
                 self.pending_mouse_delta = (0.0, 0.0);
             }
             WindowEvent::Resized(new_size) => {
                 if let Some(rt) = &mut self.runtime {
-                    rt.renderer.resize(new_size.width, new_size.height);
+                    // The event can be older than a change of the scale that came after it.
+                    let size = rt.window.as_ref().map_or(*new_size, |win| win.inner_size());
+                    if size.width > 0
+                        && let Some(win) = &rt.window
+                        && win.fullscreen().is_none()
+                        && win.scale_factor() == self.window_scale
+                    {
+                        self.window_px = size;
+                    }
+                    rt.renderer.resize(size.width, size.height);
                     // Windows runs its own loop while a border or the title bar is dragged:
                     // `about_to_wait` is silent there, so these events keep the frames coming.
                     if let Some(win) = &rt.window {
@@ -6060,16 +6074,16 @@ impl ApplicationHandler for Cs16App {
                 }
             }
             WindowEvent::ScaleFactorChanged {
-                inner_size_writer, ..
+                inner_size_writer,
+                scale_factor,
             } => {
+                self.window_scale = *scale_factor;
                 // The original counts in real pixels: a window that moves to a screen with another
                 // scale keeps its size.
                 if let Some(win) = self.runtime.as_ref().and_then(|rt| rt.window.as_ref())
                     && win.fullscreen().is_none()
                 {
-                    let _ = inner_size_writer
-                        .clone()
-                        .request_inner_size(win.inner_size());
+                    let _ = inner_size_writer.clone().request_inner_size(self.window_px);
                 }
             }
             WindowEvent::Moved(_) => {
@@ -6583,46 +6597,6 @@ fn command_angles(last_alive: &mut Option<Vec3>, health: u8, view: Vec3) -> Vec3
     } else {
         last_alive.unwrap_or(view)
     }
-}
-
-/// The frame time the game sees for a frame that took `elapsed` (`host_frametime`, hw.dll
-/// `0x101d43d0`): scaled first, then capped.
-fn frame_seconds(elapsed: Duration, timescale: f32) -> f64 {
-    (elapsed.as_secs_f64() * f64::from(timescale)).clamp(0.0001, MAX_FRAME_SECS)
-}
-
-/// The part of the connection state the frame rate rules look at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HostState {
-    Disconnected,
-    Connecting,
-    Active,
-}
-
-/// The frame rate of the retail filter (`hw.dll` `0x101d43d0`), its rules in their order.
-/// `fps_max 0` is not unlimited: it ends at 0.5, or 20 with more than one player slot.
-fn effective_fps_limit(
-    fps_max: f32,
-    fps_override: bool,
-    gl_vsync: bool,
-    state: HostState,
-    max_clients: u8,
-) -> f32 {
-    let mut fps = fps_max;
-    if state == HostState::Connecting {
-        fps = 31.0;
-    }
-    fps = fps.max(0.5);
-    if !fps_override {
-        fps = fps.min(100.0);
-    }
-    if max_clients > 1 {
-        fps = fps.max(20.0);
-    }
-    if gl_vsync && !fps_override {
-        fps = 100.0;
-    }
-    fps
 }
 
 /// Returns `true` when `cl_cmd_100hz` should decouple `usercmd` emission onto a clean `10 ms`
@@ -7596,32 +7570,7 @@ mod tests {
     }
 
     #[test]
-    fn crosshair_dt_decay_is_fps_independent_and_aug_keeps_crosshair_while_awp_scopes() {
-        let inputs = CrosshairInputs {
-            weapon_id: 28, // AK-47
-            on_ground: true,
-            dynamic: true,
-            shots_fired: 3,
-            ..CrosshairInputs::default()
-        };
-        let sim = |fps: usize| -> f32 {
-            let mut st = CrosshairState::default();
-            let dt = 1.0 / fps as f32;
-            // Fire pulse on first frame, then decay for 0.5s.
-            st.compute_geometry_dt(&inputs, "auto", 1280, dt);
-            for _ in 0..(fps / 2) {
-                st.compute_geometry_dt(&inputs, "auto", 1280, dt);
-            }
-            st.crosshair_dist
-        };
-        let d60 = sim(60);
-        let d100 = sim(100);
-        let d240 = sim(240);
-        assert!(
-            (d60 - d100).abs() < 0.05 && (d240 - d100).abs() < 0.05,
-            "dt decay must match across FPS: 60={d60}, 100={d100}, 240={d240}"
-        );
-
+    fn aug_keeps_the_crosshair_zoomed_in_and_sniper_rifles_have_none() {
         // AUG (8) and SG552 (27) zoomed to fov=55 keep normal crosshair & no black sniper scope;
         // AWP (18), Scout (3), SG550 (13), G3SG1 (24) hide regular crosshair.
         assert!(should_draw_dynamic_crosshair(55.0, 8));

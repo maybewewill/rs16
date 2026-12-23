@@ -1015,7 +1015,10 @@ fn step_and_render(rt_cell: &Rc<RefCell<WebRuntime>>, now_ms: f64) {
         Some(prev) if sample_ms > prev => (sample_ms - prev).clamp(0.1, 5000.0),
         _ => 16.67,
     };
-    let dt = (raw_frame_ms / 1000.0).clamp(0.0, 0.1);
+    let dt = raw_frame_ms / 1000.0;
+    if g.last_ms.is_some() && !g.state.frame_due(dt) {
+        return;
+    }
     g.last_ms = Some(sample_ms);
 
     let t_step0 = g.clock.now();

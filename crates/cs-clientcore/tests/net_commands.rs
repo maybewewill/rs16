@@ -176,7 +176,9 @@ fn prediction_stops_after_61_unanswered_commands_and_stays_there() {
 
 #[test]
 fn cl_showerror_prints_errors_over_half_a_unit() {
-    for (on, printed) in [("0", 0), ("1", 1)] {
+    // Twice: `CL_RedoPrediction` (hw.dll `0x101ac270`) checks the frame as it is read, and
+    // `CL_PredictMovement` once more before the correction has reached the prediction.
+    for (on, printed) in [("0", 0), ("1", 2)] {
         let (map, world) = server_map(map_entities(None));
         let mut l = Loop::new(map, world);
         l.conn.set_cvar("cl_showerror", on);

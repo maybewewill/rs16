@@ -5,7 +5,7 @@
 //! - GAP-221: `load_window_icon` prefers `resource/game.tga` -> `game.tga` -> embedded fallback.
 //! - GAP-222: Live GPU backend switch rebuilds `egui::Context` and clears/rebuilds all texture
 //!   caches (`hud_sprites`, `vgui_bank`, `bg_texture`, `overview_tex`, `vgui_rt`, `menu_ui`).
-//! - GAP-225: `crosshair_shots_fired` decays back to `0` when firing stops (`> 0.22s`).
+//! - GAP-225: the crosshair opens with every shot and closes again when firing stops.
 //! - GAP-226: `adjust_crosshair` cycles all 5 CS 1.6 crosshair color presets and supports index.
 
 use super::*;
@@ -672,7 +672,7 @@ fn gap_222_backend_switch_rebuilds_egui_context_and_clears_texture_caches() {
 }
 
 #[test]
-fn gap_225_dynamic_crosshair_shots_fired_decays_after_firing_stops() {
+fn gap_225_crosshair_opens_with_every_shot_and_closes_again() {
     let _gpu = cs_client::render::headless_gpu_test_lock();
     let Some(mut app) = try_new_headless_demo_app(320, 240) else {
         return;
@@ -685,40 +685,30 @@ fn gap_225_dynamic_crosshair_shots_fired_decays_after_firing_stops() {
     for _ in 0..80 {
         app.render_and_step(None);
     }
+    let rest = app.crosshair_state.crosshair_dist;
+    let (weapon, before, body) = app.session.local_crosshair_state();
+    assert_eq!((weapon, rest), (22, 4.0));
+    let body = body.expect("the client predicts");
+    assert!(body.on_ground() && !body.ducking());
 
-    // 1. Fire weapon until crosshair_shots_fired increments (> 0).
     app.input_state.active_actions.insert("attack".to_string());
     for _ in 0..60 {
         app.render_and_step(None);
-        if app.crosshair_shots_fired > 0 {
+        if app.session.local_crosshair_state().1 > before + 2 {
             break;
         }
     }
-    assert!(
-        app.crosshair_shots_fired > 0,
-        "GAP-225: firing weapon must increment crosshair_shots_fired (got {})",
-        app.crosshair_shots_fired
-    );
+    let shots = app.session.local_crosshair_state().1 - before;
+    assert!(shots > 2, "{shots} shots");
+    // Three units with every shot, less what it closed in between.
+    let open = app.crosshair_state.crosshair_dist;
+    assert!((rest + 6.0..=15.0).contains(&open), "{open}");
 
-    // 2. While attack is still held past 0.22s, shots_fired must NOT reset to 0.
-    for _ in 0..16 {
-        app.render_and_step(None);
-    }
-    assert!(
-        app.crosshair_shots_fired > 0,
-        "GAP-225: crosshair_shots_fired must remain > 0 while attack is held"
-    );
-
-    // 3. Once attack is released and > 0.22s elapses (25 frames * 0.016s = 0.40s),
-    //    crosshair_shots_fired must decay back to 0 so the dynamic crosshair does not stay stuck expanded.
     app.input_state.active_actions.remove("attack");
-    for _ in 0..25 {
+    for _ in 0..100 {
         app.render_and_step(None);
     }
-    assert_eq!(
-        app.crosshair_shots_fired, 0,
-        "GAP-225: crosshair_shots_fired must decay back to 0 after >0.22s without firing"
-    );
+    assert_eq!(app.crosshair_state.crosshair_dist, rest);
 }
 
 #[test]

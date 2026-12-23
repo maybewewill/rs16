@@ -92,9 +92,8 @@ pub enum DeltaRefusal {
     /// The update is based on the frame it arrived in or on one that is `UPDATE_MASK` or more
     /// packets old (`CL_ValidateDeltaPacket`: "update too old", "delta frame is too old").
     TooOld,
-    /// The update is based on a frame the client does not hold: never received, lost, or
-    /// itself refused. Xash3D does not check this; the original engine's "Delta from invalid
-    /// frame" is the same test (assumption: remembered, not read).
+    /// The update is based on a frame the client does not hold: never received or lost. The
+    /// original takes whatever its ring has in that place (hw.dll `0x1019f0d0`).
     UnknownFrame,
 }
 
@@ -114,7 +113,9 @@ pub enum FrameOutcome {
 /// `CL_ValidateDeltaPacket` for the ring `frames`: may an update that arrived in packet
 /// `incoming_sequence` be based on packet `old_packet` (the low byte of its sequence)?
 /// The full base sequence is rebuilt from the byte (`incoming - ((incoming - old) & 0xFF)`)
-/// and the ring must hold exactly that packet, valid.
+/// and the ring must hold exactly that packet. Whether that frame may be drawn does not matter:
+/// a demo stores the parts of one packet as messages of their own, and every one of them takes
+/// the frame back (see [`ClientFrames::start_message`]).
 pub fn validate_delta_packet(
     frames: &FrameRing,
     incoming_sequence: u32,
@@ -128,8 +129,8 @@ pub fn validate_delta_packet(
         .checked_sub(subtracted)
         .ok_or(DeltaRefusal::UnknownFrame)?;
     match frames.get(base) {
-        Some(f) if f.valid => Ok(()),
-        _ => Err(DeltaRefusal::UnknownFrame),
+        Some(_) => Ok(()),
+        None => Err(DeltaRefusal::UnknownFrame),
     }
 }
 
@@ -260,6 +261,8 @@ pub struct ClientFrames {
     /// `cl.validsequence`: the sequence of the last good entity update, 0 when the client
     /// cannot render a frame and must not acknowledge one.
     pub valid_sequence: u32,
+    /// The messages come from a demo (`cls.demoplayback`).
+    pub playback: bool,
     /// `cl.parsecount`: the sequence of the newest packet any message came from.
     pub parsecount: u32,
     /// `cl.paused` (`svc_setpause`).
@@ -280,6 +283,7 @@ impl ClientFrames {
             entities: EntityStore::default(),
             settings: InterpSettings::default(),
             valid_sequence: 0,
+            playback: false,
             parsecount: 0,
             paused: false,
         }
@@ -288,8 +292,10 @@ impl ClientFrames {
     /// Forgets the map: frames, entities and the clock (the settings stay).
     pub fn reset(&mut self) {
         let settings = self.settings.clone();
+        let playback = self.playback;
         *self = Self::new();
         self.settings = settings;
+        self.playback = playback;
     }
 
     /// Reads `ex_interp`, `cl_nointerp` and `cl_updaterate`.
@@ -379,6 +385,14 @@ impl ClientFrames {
             }
             _ => FrameOutcome::Ignored,
         }
+    }
+
+    /// The start of `CL_ParseServerMessage` (hw.dll `0x101a7cb0`): the frame of the packet cannot
+    /// be drawn until an entity update of the message fills it. In a demo a packet that came in
+    /// parts is several messages with one sequence, and after the last one nothing is drawn
+    /// until the next update.
+    pub fn start_message(&mut self, incoming_sequence: u32) {
+        self.ring.frames[(incoming_sequence & UPDATE_MASK) as usize].valid = false;
     }
 
     /// `CL_ParseClientData` / `CL_ParsePacketEntitiesGS` start of frame: `cl.parsecount =
@@ -473,15 +487,24 @@ impl ClientFrames {
     /// renderer draws. Empty before the first good update or when the newest packet had no
     /// entity update.
     pub fn emit(&mut self, inputs: &EmitInputs) -> EmitResult {
+        let nothing = EmitResult {
+            no_frame: true,
+            ..EmitResult::default()
+        };
         if self.valid_sequence == 0 {
-            return EmitResult::default();
+            return nothing;
         }
         let Some(frame) = self.ring.get(self.parsecount).filter(|f| f.valid) else {
-            return EmitResult::default();
+            return nothing;
         };
-        // The server's time stands still, as in a paused game: so does the client's.
+        // The server's time stands still, as in a paused game: so does the client's. A demo keeps
+        // the length of the frame.
         if self.clock.mtime[0] == self.clock.mtime[1] {
+            let step = self.clock.time - self.clock.oldtime;
             self.clock.time = self.clock.mtime[0];
+            if self.playback {
+                self.clock.oldtime = self.clock.time - step;
+            }
         }
         crate::interp::emit_entities(
             &mut self.entities,

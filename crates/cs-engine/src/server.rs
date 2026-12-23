@@ -314,13 +314,6 @@ fn normalize_viewangles(angles: &mut glam::Vec3) {
     }
 }
 
-/// `svc_voicedata` of `speaker` with no data: what the speaker is sent of its own frame.
-fn voice_loopback_ack(speaker: u8) -> Vec<u8> {
-    let mut msg = MsgWriter::with_capacity(4);
-    write_svc_voicedata(&mut msg, speaker, &[]);
-    msg.into_bytes()
-}
-
 impl<G: GameDll> Server<G> {
     /// The server's name: the `hostname` cvar, which [`Server::new`] sets from
     /// `ServerConfig::hostname` and the console may change (the original has this one cvar for
@@ -1609,9 +1602,11 @@ impl<G: GameDll> Server<G> {
                     ClcMessage::Move { .. } if self.is_proxy(slot) => {}
                     ClcMessage::Move {
                         num_backup,
+                        voice_loopback,
                         mut cmds,
                         ..
                     } => {
+                        self.clients[index].voice_loopback = voice_loopback;
                         for cmd in &mut cmds {
                             normalize_viewangles(&mut cmd.viewangles);
                         }
@@ -1668,8 +1663,15 @@ impl<G: GameDll> Server<G> {
         use crate::voice_bridge::{VoiceBridgeAction, VoiceSlotKind, sv_voice_transcode_enabled};
 
         let index = usize::from(sender_slot);
+        if data.len() > 4096 {
+            tracing::warn!(
+                slot = sender_slot,
+                "SV_ParseVoiceData: invalid incoming packet."
+            );
+            self.kick(sender_slot, "Invalid voice data\n");
+            return;
+        }
         if data.is_empty()
-            || data.len() > 4096
             || !self.cvars.get_bool("sv_voiceenable")
             || self.clients[index].state != ClientState::Active
             || !self.clients[index].voice_packets.try_take()
@@ -1701,14 +1703,9 @@ impl<G: GameDll> Server<G> {
             let mut msg = MsgWriter::with_capacity(data.len() + 4);
             write_svc_voicedata(&mut msg, sender_slot, data);
             let packet = msg.into_bytes();
-            let ack = voice_loopback_ack(sender_slot);
             for (rec_idx, client) in self.clients.iter_mut().enumerate() {
                 if rec_idx == index {
-                    // `SV_ParseVoiceData` (swds `0x10219947`, hw.dll `0x1021B66D`): the speaker
-                    // itself gets the frame with no data (`m_bLoopback` off), the acknowledgement.
-                    if !client.is_free() && !client.fake && client.state == ClientState::Active {
-                        client.queue_unreliable(&ack);
-                    }
+                    client.queue_own_voice(sender_slot, data);
                     continue;
                 }
                 if client.is_free()
@@ -1718,7 +1715,7 @@ impl<G: GameDll> Server<G> {
                 {
                     continue;
                 }
-                client.queue_unreliable(&packet);
+                client.queue_voice(&packet, data.len());
             }
             return;
         }
@@ -1730,12 +1727,7 @@ impl<G: GameDll> Server<G> {
 
         for rec_idx in 0..self.clients.len() {
             if rec_idx == index {
-                // The speaker's own empty frame, as above.
-                let client = &self.clients[index];
-                if !client.is_free() && !client.fake && client.state == ClientState::Active {
-                    let ack = voice_loopback_ack(sender_slot);
-                    self.clients[index].queue_unreliable(&ack);
-                }
+                self.clients[index].queue_own_voice(sender_slot, data);
                 continue;
             }
             let (eligible, target_kind) = {
@@ -1783,7 +1775,7 @@ impl<G: GameDll> Server<G> {
                 *cache_slot = Some(built);
             }
             if let Some(pkt) = cache_slot.as_ref().and_then(|o| o.as_deref()) {
-                self.clients[rec_idx].queue_unreliable(pkt);
+                self.clients[rec_idx].queue_voice(pkt, pkt.len() - 4);
             }
         }
     }

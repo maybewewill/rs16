@@ -1,11 +1,15 @@
 //! The client's sound mixer: [`SndMix`] (retail's mixing, `hw.dll` build 10210) behind the
-//! client's sound commands, plus the queue of painted samples the output device reads.
+//! client's sound commands, plus the ring of painted samples the output device reads.
 //!
 //! Retail paints `_snd_mixahead` seconds past the play position once per frame, so a sound that
 //! starts in a frame is heard about that much later. [`GoldSrcMixer::end_frame`] does the same,
 //! and is the only place the mix-ahead is used.
+//!
+//! The device never waits for the client: after a frame longer than the mix-ahead it goes on around
+//! the ring and repeats what was there 0.74 s before. What the mixer then paints for the time that
+//! has passed is not heard, and with it the start of the sounds of that frame.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use cs_clientcore::SoundCommand;
@@ -36,8 +40,8 @@ const RADIO_FILE_CHANNEL: i32 = 501;
 /// Channel of the console's `speak`, -1 in retail: any channel of the entity will do.
 pub const CHAN_SPEAK: u8 = 255;
 
-/// Output frames the device buffer holds in retail; no mix-ahead goes past it.
-const MAX_AHEAD_FRAMES: i64 = 16_384;
+/// Output frames of retail's DirectSound buffer (hw.dll `0x10203180`: 0x10000 bytes).
+const RING_FRAMES: i64 = 16_384;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ListenerState {
@@ -118,33 +122,6 @@ pub fn brush_model_sound_origin(origin: Vec3, mins: Vec3, maxs: Vec3) -> Vec3 {
     origin + (mins + maxs) * 0.5
 }
 
-/// 11025 Hz mono from whatever rate the voice codec decodes at: the mean over each output sample.
-#[derive(Debug, Clone, Default)]
-struct VoiceRate {
-    sum: f32,
-    filled: f32,
-}
-
-impl VoiceRate {
-    fn convert(&mut self, rate: u32, pcm: &[f32], gain: f32) -> Vec<i16> {
-        let share = DMA_SPEED as f32 / rate.max(1) as f32;
-        let mut out = Vec::with_capacity((pcm.len() as f32 * share) as usize + 1);
-        for &s in pcm {
-            let s = if s.is_finite() { s * gain } else { 0.0 };
-            let mut rest = share;
-            while self.filled + rest >= 1.0 {
-                let part = 1.0 - self.filled;
-                out.push(((self.sum + s * part) * 32_768.0) as i16);
-                rest -= part;
-                (self.sum, self.filled) = (0.0, 0.0);
-            }
-            self.sum += s * rest;
-            self.filled += rest;
-        }
-        out
-    }
-}
-
 pub struct GoldSrcMixer {
     mix: SndMix,
     sentences: SentenceTable,
@@ -153,14 +130,22 @@ pub struct GoldSrcMixer {
     listener: ListenerState,
     /// Where the entities are, sorted by number.
     entities: Vec<(u16, Vec3)>,
-    voice_rates: HashMap<u8, VoiceRate>,
-    /// Painted and not yet read, interleaved.
-    ready: VecDeque<i16>,
+    /// The device's buffer, interleaved: frame `t` is at `t % RING_FRAMES`.
+    ring: Vec<i16>,
     paint_buf: Vec<i16>,
-    /// Output frames read so far.
+    /// Output frames painted so far.
+    painted: i64,
+    /// Output frames the device has read.
     read: i64,
-    /// Whether [`GoldSrcMixer::end_frame`] drives the voices and placement.
+    /// The furthest play position seen, and the place in the ring and the turns `GetSoundtime`
+    /// counted from it.
+    play: i64,
+    ring_pos: i64,
+    turns: i64,
+    /// Whether [`GoldSrcMixer::end_frame`] drives the voices, the placement and the painting.
     framed: bool,
+    /// Another window has the focus.
+    silent: bool,
     nosound: bool,
     snd_occlusion: bool,
     occlusion_factor: f32,
@@ -182,11 +167,15 @@ impl GoldSrcMixer {
             wavs: HashMap::new(),
             listener: ListenerState::default(),
             entities: Vec::new(),
-            voice_rates: HashMap::new(),
-            ready: VecDeque::new(),
+            ring: vec![0; 2 * RING_FRAMES as usize],
             paint_buf: Vec::new(),
+            painted: 0,
             read: 0,
+            play: 0,
+            ring_pos: 0,
+            turns: 0,
             framed: false,
+            silent: false,
             nosound: false,
             snd_occlusion: false,
             occlusion_factor: 0.0,
@@ -395,7 +384,13 @@ impl GoldSrcMixer {
     /// Stops everything at once: what is painted but not heard yet turns silent too.
     pub fn stop_all(&mut self) {
         self.mix.stop_all();
-        self.ready.iter_mut().for_each(|s| *s = 0);
+        self.ring.fill(0);
+    }
+
+    /// Whether the window has the focus. Retail's sound buffer has no `DSBCAPS_GLOBALFOCUS`
+    /// (hw.dll `0x10203180`), so it plays on unheard behind another window.
+    pub fn set_focus(&mut self, focused: bool) {
+        self.silent = !focused;
     }
 
     pub fn update_listener_and_entities(
@@ -483,14 +478,17 @@ impl GoldSrcMixer {
         }
     }
 
-    /// Decoded voice of player `slot` (0-based).
-    pub fn push_voice_pcm(&mut self, slot: u8, sample_rate: u32, pcm_mono: &[f32], gain: f32) {
-        let pcm = self
-            .voice_rates
-            .entry(slot)
-            .or_default()
-            .convert(sample_rate, pcm_mono, gain);
-        self.mix.push_voice(i32::from(slot) + 1, &pcm);
+    /// One packet of the voice of player `slot` (0-based), at 11025 Hz.
+    pub fn push_voice(&mut self, slot: u8, pcm: &[i16]) {
+        let entity = i32::from(slot) + 1;
+        if self.mix.assign_voice(entity).is_some() {
+            self.mix.push_voice(entity, pcm);
+        }
+    }
+
+    /// `voice_enable 0`.
+    pub fn stop_voices(&mut self) {
+        self.mix.stop_voices();
     }
 
     // ---- time ----------------------------------------------------------------------------
@@ -499,7 +497,11 @@ impl GoldSrcMixer {
         self.paint_buf.clear();
         let end = self.mix.painted().saturating_add(units as i32);
         self.mix.paint(end, &mut self.paint_buf);
-        self.ready.extend(&self.paint_buf);
+        for frame in self.paint_buf.as_chunks::<2>().0 {
+            let at = 2 * self.painted.rem_euclid(RING_FRAMES) as usize;
+            self.ring[at..at + 2].copy_from_slice(frame);
+            self.painted += 1;
+        }
     }
 
     /// The end of a client frame of `dt` seconds (`Voice_Idle`, then `S_Update` `0x101fec50`):
@@ -507,36 +509,54 @@ impl GoldSrcMixer {
     /// position. That position is `lag` seconds before what has been read: the frame's age when
     /// this runs, and what the device still holds.
     pub fn end_frame(&mut self, dt: f32, mix_ahead: f32, lag: f64) {
-        self.framed = true;
         self.mix.voice_idle(dt);
         self.place();
-        let ahead = ((MIX_SAMPLE_RATE as f32 * mix_ahead) as i64).min(MAX_AHEAD_FRAMES);
+        if !self.framed {
+            self.framed = true;
+            self.turns = self.read.div_euclid(RING_FRAMES);
+        }
+        // `GetSoundtime`: only the place in the ring is known, so a frame longer than a whole
+        // turn loses it.
         let play = self.read - (lag * f64::from(MIX_SAMPLE_RATE)) as i64;
-        let painted = self.read + self.ready.len() as i64 / 2;
+        self.play = self.play.max(play);
+        let pos = self.play.rem_euclid(RING_FRAMES);
+        if pos < self.ring_pos {
+            self.turns += 1;
+        }
+        self.ring_pos = pos;
+        let sound_time = self.turns * RING_FRAMES + pos;
+        let end = (sound_time as f32 + MIX_SAMPLE_RATE as f32 * mix_ahead) as i64;
+        let end = end.min(sound_time + RING_FRAMES);
         // Time counts pairs of output frames.
-        let units = (play + ahead).div_euclid(2) - painted.div_euclid(2);
+        let units = end.div_euclid(2) - self.painted.div_euclid(2);
         if units > 0 {
             self.paint(units);
         }
     }
 
-    /// Reads the next samples, interleaved stereo at [`MIX_SAMPLE_RATE`]. When a long frame has
-    /// left too few of them, more are painted here, where retail would repeat its old buffer.
+    /// Reads the next samples, interleaved stereo at [`MIX_SAMPLE_RATE`]: whatever the ring has,
+    /// painted in time or not. Without client frames they are painted here.
     pub fn read_frames(&mut self, out: &mut [i16]) {
-        let missing = out.len().saturating_sub(self.ready.len()) as i64;
-        if missing > 0 {
-            let units = (missing + 3) / 4;
+        // In pieces that fit the ring, whatever the block.
+        for piece in out.chunks_mut(RING_FRAMES as usize) {
+            let frames = piece.len() as i64 / 2;
             if !self.framed {
-                self.mix.voice_idle(units as f32 / DMA_SPEED as f32);
-                self.place();
+                let units = (self.read + frames - self.painted + 1).div_euclid(2);
+                if units > 0 {
+                    self.mix.voice_idle(units as f32 / DMA_SPEED as f32);
+                    self.place();
+                    self.paint(units);
+                }
             }
-            self.paint(units);
+            for frame in piece.as_chunks_mut::<2>().0 {
+                let at = 2 * self.read.rem_euclid(RING_FRAMES) as usize;
+                frame.copy_from_slice(&self.ring[at..at + 2]);
+                self.read += 1;
+            }
         }
-        let len = out.len();
-        for (o, s) in out.iter_mut().zip(self.ready.drain(..len)) {
-            *o = s;
+        if self.silent {
+            out.fill(0);
         }
-        self.read += out.len() as i64 / 2;
     }
 
     /// [`GoldSrcMixer::read_frames`] as floats, 1.0 for 32768.
@@ -707,7 +727,7 @@ mod tests {
         let step = MIX_SAMPLE_RATE as usize / fps;
         let dt = 1.0 / fps as f32;
         let mut heard = Vec::new();
-        for frame in 0..40 {
+        for frame in 0..120 {
             if frame == 20 {
                 m.start_sound(None, &on_view_entity("a.wav"), false);
             }
@@ -726,7 +746,8 @@ mod tests {
         assert_eq!(start_delay(0.1, 50), 2_204 - 441 + 1);
         // The cvar turns it down.
         assert_eq!(start_delay(0.05, 100), 1_102 - 220);
-        assert!(start_delay(0.0, 100) <= 2);
+        // Without any the device is past what is painted: heard one turn of the ring later.
+        assert_eq!(start_delay(0.0, 100), RING_FRAMES as usize - 220);
     }
 
     #[test]
@@ -736,23 +757,99 @@ mod tests {
         m.read_frames(&mut out);
         // 0.03 s of the read samples are still to be played.
         m.end_frame(0.01, 0.1, 0.03);
-        assert_eq!(m.ready.len() / 2, 2_205 - 661);
+        assert_eq!(m.painted - m.read, 2_205 - 661);
         // A second frame at the same position has nothing to add.
         m.end_frame(0.01, 0.1, 0.03);
-        assert_eq!(m.ready.len() / 2, 2_205 - 661);
+        assert_eq!(m.painted - m.read, 2_205 - 661);
+    }
+
+    /// The next `frames` output frames, left side.
+    fn hear(m: &mut GoldSrcMixer, frames: usize) -> Vec<i16> {
+        let mut out = vec![0i16; 2 * frames];
+        m.read_frames(&mut out);
+        out.chunks(2).map(|f| f[0]).collect()
+    }
+
+    /// A mixer 80 frames of 10 ms into the ramp `ramp.wav`: every sample tells its time.
+    fn ramp_mixer() -> (GoldSrcMixer, Vec<i16>) {
+        let mut m = framed_mixer();
+        let ramp: Vec<i16> = (0..44_100).map(|i| (1 + i / 2) as i16).collect();
+        let ramp = encode_test_wav_pcm16(22_050, 1, &ramp, None, None);
+        m.insert_cached_wav("ramp.wav", &ramp);
+        m.end_frame(0.01, 0.1, 0.0);
+        m.start_sound(None, &on_view_entity("ramp.wav"), false);
+        let mut heard = Vec::new();
+        for _ in 0..80 {
+            heard.extend(hear(&mut m, 220));
+            m.end_frame(0.01, 0.1, 0.0);
+        }
+        (m, heard)
     }
 
     #[test]
-    fn sounds_of_one_frame_start_together_and_a_late_frame_leaves_no_gap() {
+    fn a_long_frame_repeats_the_ring_and_skips_the_time_that_passed() {
+        // hw.dll `0x101fec50` has no `if (paintedtime < soundtime)` of its ancestors. The test
+        // before had the device wait for the mixer, which repeats and skips nothing.
+        let (mut m, mut heard) = ramp_mixer();
+        let (mut twin, mut steady) = ramp_mixer();
+        let before = heard.len();
+        // One frame of 0.3 s against thirty of 10 ms.
+        heard.extend(hear(&mut m, 6_600));
+        m.end_frame(0.3, 0.1, 0.0);
+        heard.extend(hear(&mut m, 1_000));
+        for _ in 0..35 {
+            steady.extend(hear(&mut twin, 220));
+            twin.end_frame(0.01, 0.1, 0.0);
+        }
+        let ring = RING_FRAMES as usize;
+        let ahead = before + 2_204;
+        assert_eq!(heard[..ahead], steady[..ahead], "the mix-ahead is heard");
+        assert_eq!(
+            heard[ahead..before + 6_600],
+            heard[ahead - ring..before + 6_600 - ring]
+        );
+        assert_ne!(heard[ahead..before + 6_600], steady[ahead..before + 6_600]);
+        let after = before + 6_600;
+        assert_eq!(heard[after..after + 1_000], steady[after..after + 1_000]);
+    }
+
+    #[test]
+    fn a_sound_of_the_frame_after_a_hitch_has_lost_its_start() {
         let mut m = framed_mixer();
         m.end_frame(0.01, 0.1, 0.0);
+        hear(&mut m, 6_615);
+        // Its start lies where painting stopped, 4411 frames before what plays now.
         m.start_sound(None, &on_view_entity("a.wav"), false);
-        // The next frame takes 0.3 s; the device reads on.
-        let mut out = vec![0i16; 2 * 6_615];
-        m.read_frames(&mut out);
-        let first = out.iter().position(|&s| s != 0).expect("heard") / 2;
-        assert_eq!(first, 2_204);
-        assert!(out[2 * first..].iter().all(|&s| s != 0));
+        m.end_frame(0.3, 0.1, 0.0);
+        let heard = hear(&mut m, 2_000);
+        assert!(heard.iter().all(|&s| s != 0));
+        let sfx_frames = 22_050 - 4_411 - 2_000;
+        let mut left = 0;
+        for _ in 0..100 {
+            m.end_frame(0.01, 0.1, 0.0);
+            left += hear(&mut m, 220).iter().filter(|&&s| s != 0).count();
+        }
+        assert!(left.abs_diff(sfx_frames) <= 4, "{left} of {sfx_frames}");
+    }
+
+    #[test]
+    fn a_frame_longer_than_the_ring_loses_whole_turns() {
+        let mut m = framed_mixer();
+        m.end_frame(0.01, 0.1, 0.0);
+        hear(&mut m, 22_050);
+        m.end_frame(1.0, 0.1, 0.0);
+        assert_eq!(m.painted, (22_050 - RING_FRAMES + 2_205) / 2 * 2);
+    }
+
+    #[test]
+    fn behind_another_window_the_sound_goes_on_unheard() {
+        let (mut m, _) = ramp_mixer();
+        let (mut twin, _) = ramp_mixer();
+        m.set_focus(false);
+        assert!(hear(&mut m, 500).iter().all(|&s| s == 0));
+        hear(&mut twin, 500);
+        m.set_focus(true);
+        assert_eq!(hear(&mut m, 500), hear(&mut twin, 500));
     }
 
     #[test]
@@ -796,24 +893,6 @@ mod tests {
     }
 
     #[test]
-    fn voice_is_averaged_down_to_11025_hz() {
-        let mut v = VoiceRate::default();
-        let out: Vec<i16> = [0.5f32; 160]
-            .chunks(37)
-            .flat_map(|c| v.convert(16_000, c, 0.5))
-            .collect();
-        assert_eq!(out.len(), 160 * 11_025 / 16_000);
-        assert!(out.iter().all(|&s| (s - 8_192).abs() <= 1), "{out:?}");
-        let up = VoiceRate::default().convert(8_000, &[0.25; 80], 1.0);
-        assert_eq!(up.len(), 80 * 11_025 / 8_000);
-        assert!(up.iter().all(|&s| (s - 8_192).abs() <= 1));
-        assert_eq!(
-            VoiceRate::default().convert(11_025, &[2.0, -2.0], 1.0),
-            [i16::MAX, i16::MIN]
-        );
-    }
-
-    #[test]
     fn the_game_is_halved_while_somebody_talks_and_voice_obeys_volume() {
         // The game sound alone, then under a silent voice.
         let mut m = framed_mixer();
@@ -823,7 +902,7 @@ mod tests {
         m.read_frames(&mut out);
         let alone = i32::from(out[198]);
         for _ in 0..100 {
-            m.push_voice_pcm(4, 16_000, &[0.0; 160], 1.0);
+            m.push_voice(4, &[0; 110]);
             m.end_frame(0.01, 0.1, 0.0);
             m.read_frames(&mut vec![0i16; 2 * 220]);
         }
@@ -837,7 +916,7 @@ mod tests {
             m.set_volume(volume);
             let mut peak = 0;
             for _ in 0..60 {
-                m.push_voice_pcm(4, 11_025, &[0.25; 110], 1.0);
+                m.push_voice(4, &[8_192; 110]);
                 m.end_frame(0.01, 0.1, 0.0);
                 let mut out = vec![0i16; 2 * 220];
                 m.read_frames(&mut out);
@@ -1247,8 +1326,10 @@ mod tests {
         let mut mixer = GoldSrcMixer::new();
         let table = mixer.mouth_table();
         // Player slot 2 speaks: entity 3.
-        let pcm: Vec<f32> = (0..16_000).map(|i| 0.6 * (i as f32 * 0.2).sin()).collect();
-        mixer.push_voice_pcm(2, 16_000, &pcm, 1.0);
+        let pcm: Vec<i16> = (0..11_025)
+            .map(|i| (19_660.0 * (i as f32 * 0.29).sin()) as i16)
+            .collect();
+        mixer.push_voice(2, &pcm);
         let mut out = vec![0.0f32; 2 * 4096];
         mixer.mix_frames(&mut out);
         assert_eq!(table.get(3), 0, "voice waits 0.2 s");
@@ -1259,7 +1340,7 @@ mod tests {
             table.get(3)
         );
         assert_eq!(table.get(2), 0);
-        // Run the buffer dry (1 s of voice at 16 kHz ~ 44100 output frames).
+        // Run the buffer dry (1 s of voice ~ 44100 output frames).
         for _ in 0..12 {
             mixer.mix_frames(&mut out);
         }

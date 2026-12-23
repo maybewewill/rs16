@@ -622,6 +622,7 @@ dependencies = [
  "cs-cvar",
  "cs-engine",
  "cs-mod-api",
+ "cs-pm",
  "cs-proto48",
  "cs-transport",
  "flate2",

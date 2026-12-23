@@ -2,8 +2,9 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use cs_proto48::bitbuf::MsgWriter;
 use cs_proto48::delta::GoldSrcUserCmd;
-use cs_proto48::messages::MoveVarsMsg;
+use cs_proto48::messages::{MoveVarsMsg, write_svc_voicedata};
 use cs_proto48::netchan::{FRAGMENT_S2C_MAX_SIZE, NetChan};
 use cs_transport::PeerAddr;
 
@@ -86,6 +87,8 @@ pub(crate) struct Client {
     pub(crate) voice_packets: TokenBucket,
     /// Bitmask of player slots muted by this client (`vban <mask>`).
     pub(crate) voice_ban_mask: u32,
+    /// `m_bLoopback`: the client wants its own voice back (`voice_loopback`, in every `clc_move`).
+    pub(crate) voice_loopback: bool,
     /// Server time of the last accepted name change.
     pub(crate) last_name_change: Option<f64>,
     /// Server `sv_time` of the last accepted `fullupdate` (`swds.dll:0x10536948`, 0.45 s cooldown).
@@ -177,6 +180,7 @@ impl Client {
             setinfos: TokenBucket::new(SETINFO_RATE_PER_SEC, SETINFO_BURST),
             voice_packets: TokenBucket::new(60.0, 20.0),
             voice_ban_mask: 0,
+            voice_loopback: false,
             last_name_change: None,
             last_fullupdate: 0.0,
             last_heard: 0.0,
@@ -233,6 +237,25 @@ impl Client {
             self.unreliable.extend_from_slice(bytes);
         }
         dropped
+    }
+
+    /// Queues a `svc_voicedata` as `SV_ParseVoiceData` (hw.dll `0x1021b560`) does: only when the
+    /// datagram has room, counted with the full `voice_len`.
+    pub(crate) fn queue_voice(&mut self, message: &[u8], voice_len: usize) {
+        if voice_len + 6 + self.unreliable.len() < MAX_DATAGRAM {
+            self.unreliable.extend_from_slice(message);
+        }
+    }
+
+    /// The speaker's own frame: without the data unless it asked for loopback.
+    pub(crate) fn queue_own_voice(&mut self, slot: u8, data: &[u8]) {
+        if self.is_free() || self.fake || self.state != ClientState::Active {
+            return;
+        }
+        let mut msg = MsgWriter::with_capacity(data.len() + 4);
+        let echo = if self.voice_loopback { data } else { &[] };
+        write_svc_voicedata(&mut msg, slot, echo);
+        self.queue_voice(&msg.into_bytes(), data.len());
     }
 
     /// Forgets the updates sent so far: the next one is sent in full.
@@ -315,6 +338,27 @@ mod tests {
         // Bytes too long on their own are dropped too.
         assert!(c.queue_unreliable(&[4; MAX_DATAGRAM + 1]));
         assert!(c.unreliable.is_empty());
+    }
+
+    #[test]
+    fn voice_is_left_out_when_the_datagram_is_full() {
+        let mut c = Client::free();
+        c.state = ClientState::Active;
+        c.queue_unreliable(&[1; 3000]);
+        c.queue_voice(&[2; 998], 994);
+        assert_eq!(
+            c.unreliable.len(),
+            3000,
+            "3000 + 994 + 6 is no less than 4000"
+        );
+        // The empty frame of the speaker needs the room of the full one.
+        c.queue_own_voice(3, &[9; 994]);
+        assert_eq!(c.unreliable.len(), 3000);
+        c.queue_own_voice(3, &[9; 993]);
+        assert_eq!(c.unreliable[3000..], [53, 3, 0, 0]);
+        c.voice_loopback = true;
+        c.queue_own_voice(3, &[9; 2]);
+        assert_eq!(c.unreliable[3004..], [53, 3, 2, 0, 9, 9]);
     }
 
     #[test]

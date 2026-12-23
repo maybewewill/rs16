@@ -17,7 +17,7 @@ use egui::{Color32, Pos2, Rect, Stroke, TextureHandle, Vec2};
 use glam::Vec3;
 
 use crate::overview::{
-    MapFrame, MapProjection, MapSprite, MapView, Patch, cone_patch, height_scale, icon_patch,
+    MapFrame, MapGround, MapProjection, MapSprite, MapView, Patch, cone_patch, icon_patch,
     layer_patches, line_patches, name_anchor,
 };
 use crate::render::scene::angle_vectors;
@@ -87,7 +87,9 @@ impl MapSprites {
             }
             let size = [frame.width as usize, frame.height as usize];
             let image = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
-            Some(ctx.load_texture(format!("map_{path}"), image, egui::TextureOptions::LINEAR))
+            // Sprites repeat at their edges (`0x1023ba60`).
+            let options = egui::TextureOptions::LINEAR_REPEAT;
+            Some(ctx.load_texture(format!("map_{path}"), image, options))
         };
         Self {
             icons: MapSprite::ALL
@@ -138,12 +140,22 @@ fn paint_patches(
 ) {
     let mut mesh = egui::Mesh::with_texture(texture.id());
     for patch in patches {
-        for (pos, uv) in projection.triangles(patch, ground, MAP_TOLERANCE) {
+        for (pos, uv, shade) in projection.triangles(patch, ground, MAP_TOLERANCE) {
             mesh.indices.push(mesh.vertices.len() as u32);
+            // With the border comes less of the colour and less alpha, and the blend then takes
+            // the alpha times that colour.
+            let [r, g, b, a] = color.to_array();
+            let part = |v: u8, by: f32| (f32::from(v) * by).round() as u8;
+            let squared = shade * shade;
             mesh.vertices.push(egui::epaint::Vertex {
                 pos: pos.into(),
                 uv: uv.into(),
-                color,
+                color: Color32::from_rgba_premultiplied(
+                    part(r, squared),
+                    part(g, squared),
+                    part(b, squared),
+                    part(a, shade),
+                ),
             });
         }
     }
@@ -166,11 +178,15 @@ pub fn draw_map(
 ) {
     let painter = painter.with_clip_rect(screen.rect);
     let projection = screen.projection(view);
-    let scale = height_scale(view.angles.x);
+    let scale = view.scale;
     let height = spec.height * scale;
     let ground = (view.eye.z > height).then_some(height);
     if let Some(texture) = picture.or(sprites.tile.as_ref()) {
-        let patches = layer_patches(spec, screen.screen_aspect, scale, picture.is_none());
+        let ground = match picture {
+            Some(picture) => MapGround::Picture(picture.size().map(|s| s as u32)),
+            None => MapGround::Tile,
+        };
+        let patches = layer_patches(spec, screen.screen_aspect, scale, ground);
         paint_patches(
             &painter,
             &projection,
@@ -235,7 +251,7 @@ pub fn draw_map_names(
     vfs: Option<&cs_vfs::Vfs>,
 ) {
     let projection = screen.projection(view);
-    let scale = height_scale(view.angles.x);
+    let scale = view.scale;
     let screen_h = screen.rect.height().round().max(480.0) as u32;
     // One name for a player who is on the map twice, as a skull and alive again.
     let players: BTreeMap<u8, _> = frame
@@ -706,7 +722,9 @@ mod tests {
                         let egui::Shape::Mesh(mesh) = &s.shape else {
                             panic!("{:?}", s.shape);
                         };
-                        (mesh.texture_id, mesh.vertices[0].color)
+                        // The picture is darker at the edges of its tiles.
+                        let colors = mesh.vertices.iter().map(|v| v.color);
+                        (mesh.texture_id, colors.max_by_key(|c| c.r()).unwrap())
                     })
                     .collect::<Vec<_>>()
             })

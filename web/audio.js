@@ -792,8 +792,9 @@ export class WebAudioMixer {
     gain.connect(this.ctx.destination);
 
     const now = this.ctx.currentTime;
-    const prevEnd = this.voiceNextAt.get(ev.speaker) ?? now;
-    const startAt = Math.max(now, prevEnd);
+    // A player who starts to talk, or whose voice ran dry, waits 0.2 s (hw.dll 0x10234ad0).
+    const prevEnd = this.voiceNextAt.get(ev.speaker) ?? 0;
+    const startAt = prevEnd > now ? prevEnd : now + 0.2;
     src.start(startAt);
     this.voiceNextAt.set(ev.speaker, startAt + buf.duration);
   }

@@ -978,5 +978,11 @@ mod tests {
                 data: payload.to_vec(),
             }]
         );
+
+        // `SV_ParseVoiceData`: a frame over 4096 bytes ends the connection.
+        server.handle_voice_data(0, &[0; 4096]);
+        assert_eq!(server.clients[0].state, ClientState::Active);
+        server.handle_voice_data(0, &[0; 4097]);
+        assert_eq!(server.clients[0].state, ClientState::Free);
     }
 }

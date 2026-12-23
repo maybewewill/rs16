@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::time::Duration;
 
 use cs_assets::bsp::BspMap;
 use cs_assets::demo_pack::{DEMO_MAP_NAME, build_instant_demo_pack};
@@ -15,13 +16,14 @@ use cs_assets::vgui_scripts::TitlesTable;
 use cs_client::audio::dsp::{NUM_ROOM_TYPES, RoomDsp};
 use cs_client::audio::mixer::{SND_FL_CHANGE_PITCH, SND_FL_CHANGE_VOL, SOUND_NOMINAL_CLIP_DIST};
 use cs_client::audio::{
-    MusicCommand, MusicController, SentenceTable, SoundFadeState, VoiceManager,
-    normalize_sound_path, parse_wav_loop_points, reload_sound_path,
+    MusicCommand, MusicController, SentenceTable, SoundFadeState, VOICE_PLAY_RATE, VoiceGain,
+    VoiceManager, normalize_sound_path, parse_wav_loop_points, reload_sound_path,
 };
 use cs_client::camera::Camera;
 use cs_client::hudtext::{format_message_with_titles, format_say_line, format_saytext_with_titles};
 use cs_client::input::{
-    ConsoleRoute, KeyboardLookParams, MoveSpeeds, code_to_goldsrc, route_unknown,
+    ConsoleRoute, FramePacer, HostState, KeyboardLookParams, MoveSpeeds, code_to_goldsrc,
+    effective_fps_limit, frame_seconds, route_unknown,
 };
 use cs_client::render::InsetRequest;
 use cs_client::render::bsp_renderer::BspRenderStats;
@@ -57,7 +59,7 @@ use cs_client::ui::vgui_theme::VguiPalette;
 use cs_client::ui::vgui2::VguiRuntime;
 use cs_client::ui::weapon_menu::{WeaponMenu, WeaponMenuStep};
 use cs_client::ui::{
-    CrosshairInputs, CrosshairState, FrameTelemetry, KeyDisplayState, draw_crosshair_vgui_dt,
+    CrosshairInputs, CrosshairState, FrameTelemetry, KeyDisplayState, draw_crosshair_vgui,
     draw_ljstats, draw_net_graph_with_telemetry_held, draw_r_speeds, draw_showkeys, draw_showpos,
     draw_showspeed, draw_top_left_console_overlays, should_draw_dynamic_crosshair,
 };
@@ -66,13 +68,13 @@ use cs_clientcore::cvars::sort_userinfo;
 use cs_clientcore::hud::{DeathNotice, HudState, RADIO_FLASH_DURATION_SECS, VguiMenuState};
 use cs_clientcore::sound::{PITCH_NORM, SoundStart};
 use cs_clientcore::{
-    ConnState, Connection, ConnectionConfig, ConsoleCommand, SoundCommand, ViewAngleUpdate,
-    VoiceEvent,
+    ConnState, Connection, ConnectionConfig, ConsoleCommand, CrosshairBody, SoundCommand,
+    ViewAngleUpdate, VoiceEvent,
 };
 use cs_cvar::{CVarFlags, CVarRegistry, EngineAction};
 use cs_local::{
-    FRAME_SECS, LocalGame, LocalOptions, ModLogEntry, PythonReloadReport, inspect_python_plugin,
-    json_escape, mod_logs_to_json, normalize_python_plugin_name,
+    LocalGame, LocalOptions, ModLogEntry, PythonReloadReport, inspect_python_plugin, json_escape,
+    mod_logs_to_json, normalize_python_plugin_name,
 };
 use cs_mod_api::{HudDrawCmd, MOD_CAPABILITY_KEY, ModManifestPacket, USERMSG_MOD_MANIFEST};
 use cs_mod_host::{ClientModHost, ClientModTransfer};
@@ -87,11 +89,6 @@ use glam::Vec3;
 
 use crate::input_web::{WebEguiBridge, WebInputState, compute_mouse_move_params, dom_code_digit};
 
-const MAX_STEP: f64 = 0.1;
-/// Upper bound on 100 Hz local listen-server simulation ticks executed inside a single browser
-/// animation frame. Prevents a single-threaded WASM hitch (>40 ms) from running 10 back-to-back
-/// ticks and locking the browser tab in a 0 FPS spiral-of-death.
-pub const MAX_LOCAL_STEPS_PER_FRAME: usize = 4;
 const WEB_ROOM_IR_SAMPLE_RATE: u32 = 22_050;
 
 /// Rolling performance snapshot exposed to JavaScript via `window.cs16Web.perfStats()`.
@@ -407,7 +404,6 @@ pub enum SessionMode {
     Idle,
     Local {
         game: Box<LocalGame>,
-        pending: f64,
     },
     Remote {
         conn: Box<Connection<ChannelTransport>>,
@@ -470,10 +466,9 @@ pub struct WebClientState {
     pub inset_texture_id: Option<egui::TextureId>,
     weapon_menu: WeaponMenu,
     crosshair_state: CrosshairState,
-    crosshair_shots_fired: i32,
-    crosshair_last_weapon: u8,
-    crosshair_last_clip: i32,
-    crosshair_last_shot_time: f64,
+    /// What the crosshair knows of the own player. It stays when nothing is predicted, as in a
+    /// demo, and from one game to the next.
+    crosshair_body: CrosshairBody,
     last_dt: f32,
     fps_smooth: f32,
     frame_ms_smooth: f32,
@@ -598,10 +593,7 @@ impl WebClientState {
             inset_texture_id: None,
             weapon_menu: WeaponMenu::default(),
             crosshair_state: CrosshairState::default(),
-            crosshair_shots_fired: 0,
-            crosshair_last_weapon: 0,
-            crosshair_last_clip: 0,
-            crosshair_last_shot_time: 0.0,
+            crosshair_body: CrosshairBody::default(),
             last_dt: 0.016,
             fps_smooth: 60.0,
             frame_ms_smooth: 16.67,
@@ -796,7 +788,7 @@ impl WebClientState {
         self.start_local(DEMO_MAP_NAME, bots)?;
         self.motd_shown = true;
         self.motd_ui.open = false;
-        if let SessionMode::Local { game, .. } = &mut self.session {
+        if let SessionMode::Local { game } = &mut self.session {
             let preserve_mod_menu = !self.pending_python_plugins.is_empty();
             game.connection_mut().execute_local("jointeam 2");
             game.run_frames(4);
@@ -1178,7 +1170,6 @@ impl WebClientState {
         self.p2p_host = p2p_host;
         self.session = SessionMode::Local {
             game: Box::new(game),
-            pending: 0.0,
         };
         self.after_session_start();
     }
@@ -1260,7 +1251,6 @@ impl WebClientState {
         self.overview_map_name.clear();
         self.scoreboard_toggled = false;
         self.buy_scripts_synced = false;
-        self.crosshair_last_shot_time = 0.0;
         self.menu_ui.visible = false;
         self.console_ui.open = false;
         self.options_ui.open = false;
@@ -1294,7 +1284,9 @@ impl WebClientState {
             return;
         }
         // No userinfo cvar: setting one again would move it to the end of the userinfo.
-        const MIRROR_NAMES: [&str; 23] = [
+        const MIRROR_NAMES: [&str; 25] = [
+            "voice_modenable",
+            "voice_loopback",
             "cl_cmdrate",
             "cl_cmdbackup",
             "cl_timeout",
@@ -1319,6 +1311,15 @@ impl WebClientState {
             "cl_filterstuffcmd",
             "cl_trace_stufftext",
         ];
+        // What the connection corrected (hw.dll `Cvar_DirectSet`) is the shell's value now.
+        let resets = match &mut self.session {
+            SessionMode::Idle => Vec::new(),
+            SessionMode::Local { game } => game.connection_mut().take_cvar_resets(),
+            SessionMode::Remote { conn, .. } => conn.take_cvar_resets(),
+        };
+        for (name, value) in resets {
+            self.cvars.set(name, &value);
+        }
         let userinfo_pairs: Vec<(String, String)> = if full {
             let mut vars: Vec<(String, String)> = self
                 .cvars
@@ -1360,7 +1361,7 @@ impl WebClientState {
         let synced_aliases = &self.synced_aliases;
         match &mut self.session {
             SessionMode::Idle => {}
-            SessionMode::Local { game, .. } => {
+            SessionMode::Local { game } => {
                 for (k, v) in dirty_server {
                     let _ = game.console(&format!("{k} {v}"));
                 }
@@ -1398,7 +1399,7 @@ impl WebClientState {
     pub fn disconnect(&mut self) {
         match &mut self.session {
             SessionMode::Idle => {}
-            SessionMode::Local { game, .. } => game.shutdown(),
+            SessionMode::Local { game } => game.shutdown(),
             SessionMode::Remote { conn, handle, .. } => {
                 conn.execute_local("disconnect");
                 self.farewell_packets.extend(handle.drain_outbound());
@@ -1424,11 +1425,6 @@ impl WebClientState {
         self.hud_menu_since = None;
         self.hud_anim = HudAnimState::default();
         self.weapon_menu = WeaponMenu::default();
-        self.crosshair_state = CrosshairState::default();
-        self.crosshair_shots_fired = 0;
-        self.crosshair_last_weapon = 0;
-        self.crosshair_last_clip = 0;
-        self.crosshair_last_shot_time = 0.0;
         self.buy_team_class_ui.close();
         self.motd_ui.open = false;
         self.motd_shown = false;
@@ -1459,7 +1455,7 @@ impl WebClientState {
     pub fn current_max_clients(&self) -> u8 {
         match &self.session {
             SessionMode::Idle => 0,
-            SessionMode::Local { game, .. } => {
+            SessionMode::Local { game } => {
                 game.connection().server_info().map_or(0, |i| i.max_clients)
             }
             SessionMode::Remote { conn, .. } => conn.server_info().map_or(0, |i| i.max_clients),
@@ -1470,7 +1466,7 @@ impl WebClientState {
     pub fn movevars_world_range(&self) -> Option<(f32, f32)> {
         match &self.session {
             SessionMode::Idle => None,
-            SessionMode::Local { game, .. } => game
+            SessionMode::Local { game } => game
                 .connection()
                 .movevars()
                 .map(|m| (m.zmax, m.wave_height)),
@@ -1482,7 +1478,7 @@ impl WebClientState {
     pub fn movevars_wave_height(&self) -> f32 {
         match &self.session {
             SessionMode::Idle => 0.0,
-            SessionMode::Local { game, .. } => {
+            SessionMode::Local { game } => {
                 game.connection().movevars().map_or(0.0, |m| m.wave_height)
             }
             SessionMode::Remote { conn, .. } => conn.movevars().map_or(0.0, |m| m.wave_height),
@@ -1493,7 +1489,7 @@ impl WebClientState {
     pub fn movevars_sky_lighting(&self) -> Option<(Vec3, Option<[f32; 3]>)> {
         let mv = match &self.session {
             SessionMode::Idle => None,
-            SessionMode::Local { game, .. } => game.connection().movevars(),
+            SessionMode::Local { game } => game.connection().movevars(),
             SessionMode::Remote { conn, .. } => conn.movevars(),
         }?;
         let v = Vec3::from_array(mv.skyvec);
@@ -1519,12 +1515,11 @@ impl WebClientState {
         }
     }
 
-    /// Crosshair inputs from prediction & HUD state (1-to-1 with `Session::local_crosshair_state`):
-    /// `(weapon_id, weapon_flags, on_ground, ducking, speed_2d, clip)`.
-    pub fn local_crosshair_state(&self) -> (u8, u32, bool, bool, f32, i32) {
+    /// What the crosshair is drawn from, like `Session::local_crosshair_state`.
+    pub fn local_crosshair_state(&self) -> (u8, u32, Option<CrosshairBody>) {
         match &self.session {
-            SessionMode::Idle => (0, 0, true, false, 0.0, -1),
-            SessionMode::Local { game, .. } => extract_crosshair_state(game.connection()),
+            SessionMode::Idle => (0, 0, None),
+            SessionMode::Local { game } => extract_crosshair_state(game.connection()),
             SessionMode::Remote { conn, .. } => extract_crosshair_state(conn),
         }
     }
@@ -1533,7 +1528,7 @@ impl WebClientState {
     pub fn local_speed(&self) -> f32 {
         match &self.session {
             SessionMode::Idle => 0.0,
-            SessionMode::Local { game, .. } => {
+            SessionMode::Local { game } => {
                 let v = game.connection().predictor().prediction().simvel;
                 Vec3::new(v.x, v.y, 0.0).length()
             }
@@ -1551,7 +1546,7 @@ impl WebClientState {
     ) -> Option<R> {
         match &self.session {
             SessionMode::Idle => None,
-            SessionMode::Local { game, .. } => Some(f(&game.connection().fx().hud.custom_sprays)),
+            SessionMode::Local { game } => Some(f(&game.connection().fx().hud.custom_sprays)),
             SessionMode::Remote { conn, .. } => Some(f(&conn.fx().hud.custom_sprays)),
         }
     }
@@ -1577,7 +1572,7 @@ impl WebClientState {
         if !self.p2p_host {
             return false;
         }
-        if let SessionMode::Local { game, .. } = &self.session {
+        if let SessionMode::Local { game } = &self.session {
             game.push_p2p_packet(peer_id, bytes)
         } else {
             false
@@ -1589,7 +1584,7 @@ impl WebClientState {
         if !self.p2p_host {
             return Vec::new();
         }
-        if let SessionMode::Local { game, .. } = &self.session {
+        if let SessionMode::Local { game } = &self.session {
             game.drain_p2p_packets()
         } else {
             Vec::new()
@@ -1605,12 +1600,12 @@ impl WebClientState {
         !matches!(self.session, SessionMode::Idle)
     }
 
-    /// Returns current session time in seconds (`game.time() + pending` or remote `now`).
+    /// Returns current session time in seconds (`game.time()` or remote `now`).
     /// The engine `ScreenFade` the server last sent (drawn by the renderer's own pass).
     pub fn screen_fade(&self) -> Option<cs_clientcore::hud::ScreenFade> {
         match &self.session {
             SessionMode::Idle => None,
-            SessionMode::Local { game, .. } => game.connection().fx().hud.screen_fade,
+            SessionMode::Local { game } => game.connection().fx().hud.screen_fade,
             SessionMode::Remote { conn, .. } => conn.fx().hud.screen_fade,
         }
     }
@@ -1618,7 +1613,7 @@ impl WebClientState {
     pub fn session_time(&self) -> f64 {
         match &self.session {
             SessionMode::Idle => 0.0,
-            SessionMode::Local { game, pending } => game.time() + *pending,
+            SessionMode::Local { game } => game.time(),
             SessionMode::Remote { now, .. } => *now,
         }
     }
@@ -1627,7 +1622,7 @@ impl WebClientState {
     pub fn local_slot(&self) -> Option<u8> {
         match &self.session {
             SessionMode::Idle => None,
-            SessionMode::Local { game, .. } => game.connection().player_slot(),
+            SessionMode::Local { game } => game.connection().player_slot(),
             SessionMode::Remote { conn, .. } => conn.player_slot(),
         }
     }
@@ -1639,7 +1634,7 @@ impl WebClientState {
         name: &str,
         code: &str,
     ) -> Result<(PythonReloadReport, bool), String> {
-        if let SessionMode::Local { game, .. } = &mut self.session {
+        if let SessionMode::Local { game } = &mut self.session {
             let report = game.reload_python_plugin(name, code)?;
             self.pending_python_plugins
                 .insert(report.id.clone(), (code.to_string(), report.clone()));
@@ -1684,7 +1679,7 @@ impl WebClientState {
         let (norm_id, _) = normalize_python_plugin_name(name);
         let removed_pending = self.pending_python_plugins.remove(name).is_some()
             || (norm_id != name && self.pending_python_plugins.remove(&norm_id).is_some());
-        let unloaded_live = if let SessionMode::Local { game, .. } = &mut self.session {
+        let unloaded_live = if let SessionMode::Local { game } = &mut self.session {
             game.unload_python_plugin(name)
         } else {
             false
@@ -1702,7 +1697,7 @@ impl WebClientState {
 
     /// Live per-plugin ResMon metrics serialized as JSON (`active`, `count`, `plugins`).
     pub fn mod_resmon_json(&self) -> String {
-        if let SessionMode::Local { game, .. } = &self.session {
+        if let SessionMode::Local { game } = &self.session {
             return game.mod_resmon_json();
         }
         let mut out = String::with_capacity(self.pending_python_plugins.len() * 192 + 48);
@@ -1737,7 +1732,7 @@ impl WebClientState {
     /// encoded as a JSON array.
     pub fn drain_mod_logs_json(&mut self) -> String {
         let mut entries = std::mem::take(&mut self.mod_log_queue);
-        if let SessionMode::Local { game, .. } = &mut self.session {
+        if let SessionMode::Local { game } = &mut self.session {
             entries.extend(game.drain_mod_logs());
         }
         mod_logs_to_json(&entries)
@@ -2085,7 +2080,7 @@ impl WebClientState {
             );
         if is_client_only {
             match &mut self.session {
-                SessionMode::Local { game, .. } => {
+                SessionMode::Local { game } => {
                     game.connection_mut().execute_local(trimmed);
                 }
                 SessionMode::Remote { conn, .. } => {
@@ -2096,7 +2091,7 @@ impl WebClientState {
             return;
         }
         if lower == "respawn" {
-            if let SessionMode::Local { game, .. } = &mut self.session {
+            if let SessionMode::Local { game } = &mut self.session {
                 let _ = game.console("sv_restart 1");
             }
             return;
@@ -2108,7 +2103,7 @@ impl WebClientState {
                 .and_then(|v| v.parse::<i32>().ok())
                 .unwrap_or(16000)
                 .clamp(0, 16000);
-            if let SessionMode::Local { game, .. } = &mut self.session {
+            if let SessionMode::Local { game } = &mut self.session {
                 let _ = game.console(&format!("mp_startmoney {amount}"));
                 let local_slot = game.connection().player_slot().unwrap_or(0);
                 if let Some(p) = game
@@ -2135,7 +2130,7 @@ impl WebClientState {
     pub fn conn_state(&self) -> Option<ConnState> {
         match &self.session {
             SessionMode::Idle => None,
-            SessionMode::Local { game, .. } => Some(game.connection().state().clone()),
+            SessionMode::Local { game } => Some(game.connection().state().clone()),
             SessionMode::Remote { conn, .. } => Some(conn.state().clone()),
         }
     }
@@ -2173,7 +2168,7 @@ impl WebClientState {
             let vfs_c = vfs.clone();
             match &mut self.session {
                 SessionMode::Idle => {}
-                SessionMode::Local { game, .. } => {
+                SessionMode::Local { game } => {
                     let c = game.connection_mut();
                     c.set_world_collision(Some(coll.clone()));
                     if let Some(txt) = materials_txt {
@@ -2374,7 +2369,7 @@ impl WebClientState {
                         match route_unknown(&tokens) {
                             ConsoleRoute::Server(line) => self.send_stringcmd(&line),
                             ConsoleRoute::Local(line) => match &mut self.session {
-                                SessionMode::Local { game, .. } => {
+                                SessionMode::Local { game } => {
                                     game.connection_mut().execute_local(&line);
                                 }
                                 SessionMode::Remote { conn, .. } => conn.execute_local(&line),
@@ -2395,7 +2390,7 @@ impl WebClientState {
                     EngineAction::CdCommand(args) => self.music.handle_cd_command(&args),
                     EngineAction::HttpStop => match &mut self.session {
                         SessionMode::Idle => {}
-                        SessionMode::Local { game, .. } => game.connection_mut().http_stop(),
+                        SessionMode::Local { game } => game.connection_mut().http_stop(),
                         SessionMode::Remote { conn, .. } => conn.http_stop(),
                     },
                     EngineAction::PlaySound { sample, volume } => {
@@ -2507,7 +2502,7 @@ impl WebClientState {
     }
 
     fn server_console(&mut self, line: &str) {
-        if let SessionMode::Local { game, .. } = &mut self.session {
+        if let SessionMode::Local { game } = &mut self.session {
             let _ = game.console(line);
         }
     }
@@ -2563,7 +2558,7 @@ impl WebClientState {
         self.process_actions(non_forward);
         if had_forward {
             match &mut self.session {
-                SessionMode::Local { game, .. } => {
+                SessionMode::Local { game } => {
                     let _ = game.console(trimmed);
                     game.connection_mut().execute_local(trimmed);
                 }
@@ -2581,7 +2576,6 @@ impl WebClientState {
     /// Returns `true` when browser microphone capture should be active (`+voicerecord` or `voice_loopback`).
     pub fn wants_voice_capture(&self) -> bool {
         self.cvars.get_bool("voice_enable")
-            && self.cvars.get_bool("voice_modenable")
             && (self.input.actions.contains("voicerecord") || self.cvars.get_bool("voice_loopback"))
     }
 
@@ -2596,7 +2590,7 @@ impl WebClientState {
     fn is_intermission(&self) -> bool {
         match &self.session {
             SessionMode::Idle => false,
-            SessionMode::Local { game, .. } => game.connection().fx().hud.intermission,
+            SessionMode::Local { game } => game.connection().fx().hud.intermission,
             SessionMode::Remote { conn, .. } => conn.fx().hud.intermission,
         }
     }
@@ -2756,38 +2750,78 @@ impl WebClientState {
         if samples.is_empty() {
             return;
         }
-        let voice_enable =
-            self.cvars.get_bool("voice_enable") && self.cvars.get_bool("voice_modenable");
+        let voice_enable = self.cvars.get_bool("voice_enable");
         let voice_loopback = self.cvars.get_bool("voice_loopback");
         let recording = self.input.actions.contains("voicerecord") || voice_loopback;
         if !voice_enable || !recording {
             return;
         }
-        let avg_gain = self.cvar_f32_clamped("voice_avggain", 0.5, 0.0, 5.0);
-        let max_gain = self.cvar_f32_clamped("voice_maxgain", 5.0, 0.0, 20.0);
-        let now = f64::from(self.time_sec);
-        self.voice.push_mic_samples(
-            samples,
-            sample_rate,
-            now,
-            voice_enable,
-            voice_loopback,
-            avg_gain,
-            max_gain,
-        );
-        let outgoing = self.voice.take_outgoing();
-        for pkt in outgoing {
+        let now = self.session_time();
+        // In a game the server sends the own voice back.
+        let local_loopback = voice_loopback && matches!(self.session, SessionMode::Idle);
+        self.voice
+            .push_mic_samples(samples, sample_rate, now, voice_enable, local_loopback);
+        self.send_recorded_voice();
+    }
+
+    /// Hands the recorded voice to the connection, once per packet.
+    fn send_recorded_voice(&mut self) {
+        let queued = match &self.session {
+            SessionMode::Idle => false,
+            SessionMode::Local { game } => game.connection().voice_queued(),
+            SessionMode::Remote { conn, .. } => conn.voice_queued(),
+        };
+        if queued {
+            return;
+        }
+        for pkt in self.voice.take_outgoing() {
             match &mut self.session {
                 SessionMode::Idle => {}
-                SessionMode::Local { game, .. } => game.connection_mut().send_voice_data(&pkt),
+                SessionMode::Local { game } => game.connection_mut().send_voice_data(&pkt),
                 SessionMode::Remote { conn, .. } => conn.send_voice_data(&pkt),
             }
         }
     }
 
+    /// `host_timescale`. A server elsewhere keeps its own time, so it is 1 there.
+    fn timescale(&self) -> f32 {
+        if matches!(self.session, SessionMode::Remote { .. }) {
+            return 1.0;
+        }
+        finite_or(self.cvars.get_f32("host_timescale"), 1.0).clamp(0.05, 10.0)
+    }
+
+    /// The desktop client's frame filter: `false` while the last frame began too short a time
+    /// ago for `fps_max`. The page leaves such a picture of a fast display out.
+    pub fn frame_due(&self, elapsed_secs: f64) -> bool {
+        let (state, slots) = match &self.session {
+            SessionMode::Idle => (HostState::Disconnected, 1),
+            SessionMode::Local { game } => (HostState::Active, game.max_clients()),
+            SessionMode::Remote { conn, .. } => {
+                let state = match conn.state() {
+                    ConnState::InGame => HostState::Active,
+                    s if s.is_terminal() => HostState::Disconnected,
+                    _ => HostState::Connecting,
+                };
+                (state, conn.server_info().map_or(0, |i| i.max_clients))
+            }
+        };
+        let fps = effective_fps_limit(
+            finite_or(self.cvars.get_f32("fps_max"), 100.0),
+            self.cvars.get_bool("fps_override"),
+            self.cvars.get_bool("gl_vsync"),
+            state,
+            slots,
+        );
+        elapsed_secs >= FramePacer::target(fps, self.timescale()).as_secs_f64()
+    }
+
     /// Advances the active session by `dt_secs`, runs usercmds, queues audio events, and emits `FrameView`.
     pub fn step(&mut self, dt_secs: f64) -> StepOutput {
-        let dt = dt_secs.clamp(0.0, MAX_STEP);
+        // The clock of the desktop client: every frame drawn is a frame of the game, as long as
+        // it took.
+        let elapsed = Duration::try_from_secs_f64(dt_secs).unwrap_or_default();
+        let dt = frame_seconds(elapsed, self.timescale());
         self.last_dt = dt as f32;
         self.time_sec += dt as f32;
         if dt > 1e-5 {
@@ -2834,13 +2868,13 @@ impl WebClientState {
 
         let interp = match &self.session {
             SessionMode::Idle => 0.1,
-            SessionMode::Local { game, .. } => game.connection().frames().settings.interp,
+            SessionMode::Local { game } => game.connection().frames().settings.interp,
             SessionMode::Remote { conn, .. } => conn.frames().settings.interp,
         };
         let right_hand = self.cvars.get_bool("cl_righthand");
         let in_intermission = match &self.session {
             SessionMode::Idle => false,
-            SessionMode::Local { game, .. } => game.connection().fx().hud.intermission,
+            SessionMode::Local { game } => game.connection().fx().hud.intermission,
             SessionMode::Remote { conn, .. } => conn.fx().hud.intermission,
         };
         // `V_CalcIntermissionRefdef` clears the view model during the intermission.
@@ -2848,7 +2882,7 @@ impl WebClientState {
         // `CAM_Think` (client.dll 0x10059cd0): `thirdperson` is refused with more than one slot.
         let max_clients = match &self.session {
             SessionMode::Idle => 0,
-            SessionMode::Local { game, .. } => game
+            SessionMode::Local { game } => game
                 .connection()
                 .server_info()
                 .map_or(0, |i| u32::from(i.max_clients)),
@@ -2912,24 +2946,13 @@ impl WebClientState {
         let mut local_ticks = 0u32;
         match &mut self.session {
             SessionMode::Idle => {}
-            SessionMode::Local { game, pending } => {
+            SessionMode::Local { game } => {
                 let conn = game.connection_mut();
                 if conn.state() == &ConnState::InGame {
                     conn.queue_cmd(cmd);
                 }
-                *pending += dt;
-                let mut steps = 0usize;
-                while *pending >= FRAME_SECS && steps < MAX_LOCAL_STEPS_PER_FRAME {
-                    game.step();
-                    *pending -= FRAME_SECS;
-                    steps += 1;
-                }
-                if *pending >= FRAME_SECS {
-                    // Drain any excess backlog after hitting the per-frame cap so slow single-threaded
-                    // WASM frames gracefully slow game-time instead of spiraling to 0 FPS.
-                    *pending = 0.0;
-                }
-                local_ticks = steps as u32;
+                game.frame(dt);
+                local_ticks = 1;
             }
             SessionMode::Remote { conn, now, .. } => {
                 if conn.state() == &ConnState::InGame {
@@ -2979,7 +3002,7 @@ impl WebClientState {
                 self.loading_ui.visible = true;
                 let dl_progress = match &self.session {
                     SessionMode::Remote { conn, .. } => Some(conn.download_progress()),
-                    SessionMode::Local { game, .. } => Some(game.connection().download_progress()),
+                    SessionMode::Local { game } => Some(game.connection().download_progress()),
                     SessionMode::Idle => None,
                 };
                 let (msg, prog) = match state {
@@ -3013,7 +3036,7 @@ impl WebClientState {
         // and connection console lines (`Con_Printf` / stufftext refusals) matching `cs-client`.
         let (shell_cmds, stuffed_cvars, conn_console_lines) = match &mut self.session {
             SessionMode::Idle => (Vec::new(), Vec::new(), Vec::new()),
-            SessionMode::Local { game, .. } => {
+            SessionMode::Local { game } => {
                 let conn = game.connection_mut();
                 (
                     conn.take_shell_commands(),
@@ -3060,7 +3083,7 @@ impl WebClientState {
 
         let server_map = match &self.session {
             SessionMode::Idle => None,
-            SessionMode::Local { game, .. } => game
+            SessionMode::Local { game } => game
                 .connection()
                 .precache()
                 .world_model()
@@ -3086,7 +3109,7 @@ impl WebClientState {
         let cl_weather_i = self.cvars.get_i32("cl_weather").clamp(0, 3);
         let (view_entity, predicted_view_anims) = match &mut self.session {
             SessionMode::Idle => (None, Vec::new()),
-            SessionMode::Local { game, .. } => {
+            SessionMode::Local { game } => {
                 let conn = game.connection_mut();
                 conn.fx_mut().set_corpse_stay(f64::from(corpsestay));
                 conn.fx_mut().step_geiger(sess_now);
@@ -3159,7 +3182,7 @@ impl WebClientState {
 
         match &mut self.session {
             SessionMode::Idle => {}
-            SessionMode::Local { game, .. } => {
+            SessionMode::Local { game } => {
                 let conn = game.connection_mut();
                 if conn.state() == &ConnState::InGame {
                     let (fv, reg) = self.view.build(conn, view_angles, &inputs);
@@ -3263,7 +3286,7 @@ impl WebClientState {
         let angles = Vec3::new(self.camera.pitch_deg, self.camera.yaw_deg, 0.0);
         match &self.session {
             SessionMode::Idle => {}
-            SessionMode::Local { game, .. } => {
+            SessionMode::Local { game } => {
                 self.hud_anim.step_with_pose(
                     dt as f32,
                     &game.connection().fx().hud,
@@ -3357,35 +3380,66 @@ impl WebClientState {
         // Update tracked 3D ambient/looping channels for live listener movement & stereo pan!
         self.update_tracked_channels(listener, right, built_view.as_ref());
 
-        // Voice playback honoring `voice_enable`, `voice_modenable`, `cl_mute_enemy_team`, and per-slot scales.
-        let voice_enable =
-            self.cvars.get_bool("voice_enable") && self.cvars.get_bool("voice_modenable");
-        let voice_scale = self.cvar_f32_clamped("voice_scale", 1.0, 0.0, 4.0);
+        // The muted players as the game knows them by their present slots.
+        let present = match &self.session {
+            SessionMode::Idle => BTreeMap::new(),
+            SessionMode::Local { game } => extract_names(game.connection().userinfos()),
+            SessionMode::Remote { conn, .. } => extract_names(conn.userinfos()),
+        };
+        let own_slot = self.local_slot();
+        self.player_list_ui.refresh_mask(&present, own_slot);
+        let bans = self.player_list_ui.muted_mask;
+        match &mut self.session {
+            SessionMode::Idle => {}
+            SessionMode::Local { game } => game.connection_mut().set_voice_bans(bans),
+            SessionMode::Remote { conn, .. } => conn.set_voice_bans(bans),
+        }
+
+        // Voice playback honoring `voice_enable`, `cl_mute_enemy_team`, and per-slot scales.
+        let voice_enable = self.cvars.get_bool("voice_enable");
+        let recording = voice_enable && self.input.actions.contains("voicerecord");
+        if recording && !self.voice.is_local_transmitting() {
+            // `CVoiceStatus::UpdateSpeakerStatus` (client.dll `0x1006e890`).
+            self.cvars.set("voice_modenable", "1");
+        }
+        self.voice.set_recording(recording);
+        self.send_recorded_voice();
+        let gain = VoiceGain {
+            avg: finite_or(self.cvars.get_f32("voice_avggain"), 0.5),
+            max: finite_or(self.cvars.get_f32("voice_maxgain"), 5.0),
+            scale: finite_or(self.cvars.get_f32("voice_scale"), 1.0),
+        };
         let muted_mask = self.compute_enemy_voice_mute_mask();
-        let decoded_voice = self.voice.drain_decoded(voice_enable);
+        let scales = &self.voice_player_scales;
+        let played = self.voice.drain_played(voice_enable, |slot| {
+            if slot < 32 && muted_mask & (1u32 << slot) != 0 {
+                return None;
+            }
+            let own = scales.get(usize::from(slot)).copied().unwrap_or(1.0);
+            Some(VoiceGain {
+                scale: gain.scale * own.clamp(0.0, 2.0),
+                ..gain
+            })
+        });
         if self.audio_unlocked {
-            for (speaker, sample_rate, samples) in decoded_voice {
-                let idx = usize::from(speaker);
-                if idx < 32 && (muted_mask & (1u32 << idx)) != 0 {
-                    continue;
-                }
-                let p_scale = self
-                    .voice_player_scales
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(1.0)
-                    .clamp(0.0, 2.0);
-                let gain = voice_scale * p_scale;
-                if gain > 0.0 && !samples.is_empty() {
+            for (speaker, samples) in played {
+                if !samples.is_empty() {
                     self.queued_audio.push(WebAudioEvent::VoicePcm {
                         speaker,
-                        sample_rate,
-                        samples,
-                        volume: gain,
+                        sample_rate: VOICE_PLAY_RATE,
+                        samples: samples.iter().map(|&s| f32::from(s) / 32_768.0).collect(),
+                        volume: 1.0,
                     });
                 }
             }
         }
+        let talking = self.voice.active_speakers(sess_now);
+        self.hud_anim.set_talking_players(
+            &talking,
+            u8::try_from(max_clients).unwrap_or(u8::MAX),
+            sess_now,
+        );
+        self.view.set_talking_players(talking);
 
         self.collect_hud_feeds(sess_now);
         self.sync_vgui_menu_state();
@@ -3441,7 +3495,7 @@ impl WebClientState {
         let now = self.session_time();
         let hud = match &mut self.session {
             SessionMode::Idle => return,
-            SessionMode::Local { game, .. } => &mut game.connection_mut().fx_mut().hud,
+            SessionMode::Local { game } => &mut game.connection_mut().fx_mut().hud,
             SessionMode::Remote { conn, .. } => &mut conn.fx_mut().hud,
         };
         if hud.hud_resets != self.last_hud_resets {
@@ -3465,13 +3519,13 @@ impl WebClientState {
         let named = |hud: &HudState| !hud.chat.is_empty() || hud.text.iter().any(|l| l.dest == 5);
         let need_names = match &self.session {
             SessionMode::Idle => return,
-            SessionMode::Local { game, .. } => named(&game.connection().fx().hud),
+            SessionMode::Local { game } => named(&game.connection().fx().hud),
             SessionMode::Remote { conn, .. } => named(&conn.fx().hud),
         };
         let names = if need_names {
             match &self.session {
                 SessionMode::Idle => BTreeMap::new(),
-                SessionMode::Local { game, .. } => extract_names(game.connection().userinfos()),
+                SessionMode::Local { game } => extract_names(game.connection().userinfos()),
                 SessionMode::Remote { conn, .. } => extract_names(conn.userinfos()),
             }
         } else {
@@ -3479,13 +3533,13 @@ impl WebClientState {
         };
         let watching = match &self.session {
             SessionMode::Idle => None,
-            SessionMode::Local { game, .. } => game.connection().client_data(),
+            SessionMode::Local { game } => game.connection().client_data(),
             SessionMode::Remote { conn, .. } => conn.client_data(),
         }
         .is_some_and(|d| d.iuser1 != 0);
         let hud = match &mut self.session {
             SessionMode::Idle => return,
-            SessionMode::Local { game, .. } => &mut game.connection_mut().fx_mut().hud,
+            SessionMode::Local { game } => &mut game.connection_mut().fx_mut().hud,
             SessionMode::Remote { conn, .. } => &mut conn.fx_mut().hud,
         };
         let local_team = local_slot1
@@ -3660,7 +3714,7 @@ impl WebClientState {
         let bits = self.owned_weapons();
         match &self.session {
             SessionMode::Idle => None,
-            SessionMode::Local { game, .. } => {
+            SessionMode::Local { game } => {
                 Some(f(&mut self.weapon_menu, &game.connection().fx().hud, bits))
             }
             SessionMode::Remote { conn, .. } => {
@@ -3799,7 +3853,7 @@ impl WebClientState {
     fn clear_vgui_menu(&mut self) {
         match &mut self.session {
             SessionMode::Idle => {}
-            SessionMode::Local { game, .. } => {
+            SessionMode::Local { game } => {
                 game.connection_mut().fx_mut().hud.vgui_menu = None;
             }
             SessionMode::Remote { conn, .. } => conn.fx_mut().hud.vgui_menu = None,
@@ -3809,7 +3863,7 @@ impl WebClientState {
     fn clear_text_menu(&mut self) {
         match &mut self.session {
             SessionMode::Idle => {}
-            SessionMode::Local { game, .. } => game.connection_mut().fx_mut().hud.menu = None,
+            SessionMode::Local { game } => game.connection_mut().fx_mut().hud.menu = None,
             SessionMode::Remote { conn, .. } => conn.fx_mut().hud.menu = None,
         }
     }
@@ -3817,7 +3871,7 @@ impl WebClientState {
     fn send_stringcmd(&mut self, cmd: &str) {
         match &mut self.session {
             SessionMode::Idle => {}
-            SessionMode::Local { game, .. } => game.connection_mut().send_stringcmd(cmd),
+            SessionMode::Local { game } => game.connection_mut().send_stringcmd(cmd),
             SessionMode::Remote { conn, .. } => conn.send_stringcmd(cmd),
         }
     }
@@ -3825,9 +3879,7 @@ impl WebClientState {
     fn owned_weapons(&self) -> u32 {
         match &self.session {
             SessionMode::Idle => 0,
-            SessionMode::Local { game, .. } => {
-                game.connection().client_data().map_or(0, |d| d.weapons)
-            }
+            SessionMode::Local { game } => game.connection().client_data().map_or(0, |d| d.weapons),
             SessionMode::Remote { conn, .. } => conn.client_data().map_or(0, |d| d.weapons),
         }
     }
@@ -3835,7 +3887,7 @@ impl WebClientState {
     fn with_hud<R>(&self, f: impl FnOnce(&HudState) -> R) -> Option<R> {
         match &self.session {
             SessionMode::Idle => None,
-            SessionMode::Local { game, .. } => Some(f(&game.connection().fx().hud)),
+            SessionMode::Local { game } => Some(f(&game.connection().fx().hud)),
             SessionMode::Remote { conn, .. } => Some(f(&conn.fx().hud)),
         }
     }
@@ -4468,7 +4520,7 @@ impl WebClientState {
         }
         let precache = match &self.session {
             SessionMode::Idle => return None,
-            SessionMode::Local { game, .. } => game.connection().precache(),
+            SessionMode::Local { game } => game.connection().precache(),
             SessionMode::Remote { conn, .. } => conn.precache(),
         };
         precache.sounds.get(&start.index).map(|e| e.name.clone())
@@ -4502,7 +4554,7 @@ impl WebClientState {
 
         let (names, owned, local_ping_ms) = match &self.session {
             SessionMode::Idle => (BTreeMap::new(), HashSet::new(), 0u16),
-            SessionMode::Local { game, .. } => (
+            SessionMode::Local { game } => (
                 extract_names(game.connection().userinfos()),
                 owned_set(game.connection().client_data().map_or(0, |d| d.weapons)),
                 game.connection()
@@ -4610,7 +4662,7 @@ impl WebClientState {
                         h.money,
                         active_vgui,
                         hostname,
-                        h.round_seconds_left(sess_now).max(0.0) as u32,
+                        h.round_seconds_label(sess_now),
                         h.spec_health,
                         l_team,
                         is_ct,
@@ -4651,55 +4703,28 @@ impl WebClientState {
                 });
 
             let hud_vis = compute_hud_visibility(alive, hud_health, hud_hidden, hud_timer_vis);
-            let (wid, wflags, on_ground, ducking, ch_spd, clip) = self.local_crosshair_state();
-            let allow_crosshair = hud_vis.crosshair
-                || (!alive
-                    && observer_mode == 4
-                    && self.cvars.get_bool("cl_observercrosshair")
-                    && (hud_hidden & (1 << 6)) == 0);
-            if !paused && allow_crosshair && !scoped && should_draw_dynamic_crosshair(fv.fov, wid) {
-                if wid != self.crosshair_last_weapon {
-                    self.crosshair_shots_fired = 0;
-                    self.crosshair_last_weapon = wid;
-                    self.crosshair_last_clip = clip;
-                    self.crosshair_last_shot_time = sess_now;
-                } else if clip >= 0 {
-                    if clip < self.crosshair_last_clip {
-                        self.crosshair_shots_fired += self.crosshair_last_clip - clip;
-                        self.crosshair_last_shot_time = sess_now;
-                        if self.crosshair_shots_fired > 600 {
-                            self.crosshair_shots_fired = 1;
-                        }
-                    } else if clip > self.crosshair_last_clip {
-                        self.crosshair_shots_fired = 0;
-                    }
-                    self.crosshair_last_clip = clip;
-                }
-                let firing = self.input.actions.contains("attack");
-                if !firing
-                    && self.crosshair_shots_fired > 0
-                    && sess_now - self.crosshair_last_shot_time > 0.22
-                {
-                    self.crosshair_shots_fired = 0;
-                }
+            let (wid, shots_fired, body) = self.local_crosshair_state();
+            self.crosshair_body = body.unwrap_or(self.crosshair_body);
+            let allow_crosshair =
+                hud_vis.crosshair || (!alive && observer_mode == 4 && (hud_hidden & (1 << 6)) == 0);
+            if !paused
+                && wid != 0
+                && allow_crosshair
+                && !scoped
+                && should_draw_dynamic_crosshair(fv.fov, wid)
+            {
                 let ch_inputs = CrosshairInputs {
                     weapon_id: wid,
-                    weapon_flags: wflags,
-                    on_ground,
-                    ducking,
-                    speed_2d: ch_spd,
-                    shots_fired: self.crosshair_shots_fired,
+                    weapon_flags: self.crosshair_body.weapon_state as u32,
+                    on_ground: self.crosshair_body.on_ground(),
+                    ducking: self.crosshair_body.ducking(),
+                    speed: self.crosshair_body.speed,
+                    shots_fired,
                     night_vision: hud_nvg,
                     dynamic: self.cvars.get_bool("cl_dynamiccrosshair"),
                     hide_hud: hud_hidden,
                 };
-                draw_crosshair_vgui_dt(
-                    ctx,
-                    &self.cvars,
-                    &mut self.crosshair_state,
-                    &ch_inputs,
-                    self.last_dt,
-                );
+                draw_crosshair_vgui(ctx, &self.cvars, &mut self.crosshair_state, &ch_inputs);
             }
 
             let deaths: Vec<DeathNotice> = self.hud_deaths.iter().map(|(d, _)| d.clone()).collect();
@@ -4756,7 +4781,7 @@ impl WebClientState {
                 // `SCR_DrawPause`: the plaque of a paused server (`cl.paused`).
                 let server_paused = match &self.session {
                     SessionMode::Idle => false,
-                    SessionMode::Local { game, .. } => game.connection().server_paused(),
+                    SessionMode::Local { game } => game.connection().server_paused(),
                     SessionMode::Remote { conn, .. } => conn.server_paused(),
                 };
                 if server_paused {
@@ -4865,7 +4890,7 @@ impl WebClientState {
             }
 
             let speakers = self.voice.active_speakers(sess_now);
-            let local_talking = self.voice.is_local_transmitting(sess_now);
+            let local_talking = self.voice.is_local_transmitting();
             if local_talking || !speakers.is_empty() {
                 let voice_teams: BTreeMap<u8, String> = self
                     .with_hud(|h| {
@@ -4973,6 +4998,7 @@ impl WebClientState {
                     round_timer_secs: round_secs_left,
                     players: &spec_players,
                     spec_health: spec_hp,
+                    watched: target.is_some(),
                     target,
                     money,
                     sidebar_players: &sidebar_players,
@@ -5008,7 +5034,7 @@ impl WebClientState {
             };
             let vfs = self.vfs.as_ref();
             match &self.session {
-                SessionMode::Local { game, .. } => {
+                SessionMode::Local { game } => {
                     let mut lines = game.connection().notify_lines();
                     draw_notify_lines(ctx, &mut lines, &mut self.vgui_rt, vfs);
                 }
@@ -5036,7 +5062,7 @@ impl WebClientState {
             }
             let graph_held = self.input.actions.contains("graph");
             match &self.session {
-                SessionMode::Local { game, .. } => {
+                SessionMode::Local { game } => {
                     draw_net_graph_with_telemetry_held(
                         ctx,
                         &self.cvars,
@@ -5272,8 +5298,13 @@ impl WebClientState {
         if let Some(cmd) = cmdmenu_exec {
             pending_actions.extend(self.cvars.execute_script(&cmd));
         }
-        if let Some(vban) = vban_cmd {
-            self.send_stringcmd(&vban);
+        if vban_cmd.is_some() {
+            let mask = self.player_list_ui.muted_mask;
+            match &mut self.session {
+                SessionMode::Idle => {}
+                SessionMode::Local { game } => game.connection_mut().voice_bans_changed(mask),
+                SessionMode::Remote { conn, .. } => conn.voice_bans_changed(mask),
+            }
         }
         self.apply_demo_ui_actions(demo_actions);
         if let Some(addr) = self.menu_ui.server_browser.take_password_request() {
@@ -5375,7 +5406,7 @@ impl WebClientState {
         }
         let sample = match &self.session {
             SessionMode::Idle => None,
-            SessionMode::Local { game, .. } => extract_lj_sample(game.connection()),
+            SessionMode::Local { game } => extract_lj_sample(game.connection()),
             SessionMode::Remote { conn, .. } => extract_lj_sample(conn),
         };
         if let Some((
@@ -5459,35 +5490,9 @@ impl WebClientState {
 #[allow(clippy::type_complexity)]
 fn extract_crosshair_state<T: cs_transport::PacketTransport>(
     c: &Connection<T>,
-) -> (u8, u32, bool, bool, f32, i32) {
-    let p = c.predictor().prediction();
-    let cur_hud = c.fx().hud.current_weapon;
-    let wid = if p.predicted && p.weapon.weapon_id > 0 {
-        p.weapon.weapon_id as u8
-    } else {
-        cur_hud.map_or(0, |w| w.weapon_id)
-    };
-    let wstate = p
-        .weapon
-        .weapons
-        .get(&wid)
-        .map_or(0, |w| w.m_i_weapon_state as u32);
-    let clip = p
-        .weapon
-        .weapons
-        .get(&wid)
-        .map(|w| w.m_i_clip)
-        .or_else(|| cur_hud.map(|w| i32::from(w.clip)))
-        .unwrap_or(-1);
-    let cd = c.client_data();
-    let on_ground = p.onground >= 0 || cd.is_some_and(|d| (d.flags & 0x200) != 0);
-    let ducking = (p.flags & 0x4000) != 0 || cd.is_some_and(|d| (d.flags & 0x4000) != 0);
-    let spd = if p.predicted {
-        Vec3::new(p.simvel.x, p.simvel.y, 0.0).length()
-    } else {
-        cd.map_or(0.0, |d| Vec3::new(d.velocity.x, d.velocity.y, 0.0).length())
-    };
-    (wid, wstate, on_ground, ducking, spd, clip)
+) -> (u8, u32, Option<CrosshairBody>) {
+    let weapon = c.fx().hud.current_weapon.map_or(0, |w| w.weapon_id);
+    (weapon, c.fx().local_shots, c.predictor().crosshair_body())
 }
 
 #[allow(clippy::type_complexity)]
@@ -5520,7 +5525,7 @@ fn extract_lj_sample<T: cs_transport::PacketTransport>(
 fn session_hud(session: &SessionMode) -> Option<&HudState> {
     match session {
         SessionMode::Idle => None,
-        SessionMode::Local { game, .. } => Some(&game.connection().fx().hud),
+        SessionMode::Local { game } => Some(&game.connection().fx().hud),
         SessionMode::Remote { conn, .. } => Some(&conn.fx().hud),
     }
 }
@@ -5528,7 +5533,7 @@ fn session_hud(session: &SessionMode) -> Option<&HudState> {
 fn session_hud_mut(session: &mut SessionMode) -> Option<&mut HudState> {
     match session {
         SessionMode::Idle => None,
-        SessionMode::Local { game, .. } => Some(&mut game.connection_mut().fx_mut().hud),
+        SessionMode::Local { game } => Some(&mut game.connection_mut().fx_mut().hud),
         SessionMode::Remote { conn, .. } => Some(&mut conn.fx_mut().hud),
     }
 }
@@ -6324,7 +6329,7 @@ mod tests {
         };
 
         pump_both(&mut host, &mut guest, 120);
-        if let SessionMode::Local { game, .. } = &mut host.session {
+        if let SessionMode::Local { game } = &mut host.session {
             let _ = game.console("mp_freezetime 0");
             let _ = game.console("sv_restart 1");
         }
@@ -6385,7 +6390,7 @@ mod tests {
         st.exec_console("setinfo _pw websecret");
         st.step(0.02);
 
-        let SessionMode::Local { game, .. } = &st.session else {
+        let SessionMode::Local { game } = &st.session else {
             panic!("expected local session");
         };
         assert_eq!(
@@ -6971,7 +6976,7 @@ mod tests {
         let _ = st.step(0.02);
         let _ = st.take_audio_events();
         st.buy_team_class_ui.active_res = Some("resource/UI/MainBuyMenu.res".to_string());
-        if let SessionMode::Local { game, .. } = &mut st.session {
+        if let SessionMode::Local { game } = &mut st.session {
             game.connection_mut()
                 .execute_local("play radio/com_go.wav; slot10; echo live-drain-ok");
         }
@@ -7004,7 +7009,7 @@ mod tests {
         let _ = st.step(0.016);
 
         // Team player (CT/T) in in-eye mode (4) cannot enable PIP -> clamped to 0 + #Spec_No_PIP.
-        if let SessionMode::Local { game, .. } = &mut st.session {
+        if let SessionMode::Local { game } = &mut st.session {
             let local_slot1 = game.connection().player_slot().unwrap_or(0) + 1;
             game.connection_mut()
                 .fx_mut()
@@ -7034,7 +7039,7 @@ mod tests {
 
         // Spectator (team 0) in map overview mode (5) with map inset (3) clamps to 3D chase inset (1),
         // and `plan_spectator_inset` emits a 3D `InsetRequest` when `inset_pose` is available!
-        if let SessionMode::Local { game, .. } = &mut st.session {
+        if let SessionMode::Local { game } = &mut st.session {
             let local_slot1 = game.connection().player_slot().unwrap_or(0) + 1;
             game.connection_mut()
                 .fx_mut()
@@ -7107,34 +7112,51 @@ mod tests {
     fn local_tick_cap_prevents_spiral_of_death() {
         let mut st = WebClientState::default();
         let _ = st.start_instant_demo(2).expect("start_instant_demo");
-
-        // A slow frame (`dt = 0.1` = 10 ticks at 100 Hz) must execute at most
-        // `MAX_LOCAL_STEPS_PER_FRAME` (4) ticks and clear residual accumulator so the next frame
-        // does not inherit a runaway backlog.
-        let out_spike = st.step(0.1);
-        assert_eq!(
-            out_spike.local_ticks, MAX_LOCAL_STEPS_PER_FRAME as u32,
-            "large dt spike must cap local ticks at MAX_LOCAL_STEPS_PER_FRAME"
-        );
-        if let SessionMode::Local { pending, .. } = &st.session {
-            assert_eq!(
-                *pending, 0.0,
-                "residual accumulator must reset to 0.0 after hitting per-frame cap"
+        let mut now = st.session_time();
+        for (elapsed, runs) in [
+            (0.005, 0.005),
+            (0.0166, 0.0166),
+            (0.1, 0.1),
+            // A frame counts for a quarter of a second at most.
+            (3.0, 0.25),
+            (0.0, 0.0001),
+            (f64::NAN, 0.0001),
+        ] {
+            let out = st.step(elapsed);
+            assert_eq!(out.local_ticks, 1);
+            assert!(
+                (st.session_time() - now - runs).abs() < 1e-9,
+                "{elapsed}: {}",
+                st.session_time() - now
             );
-        } else {
-            panic!("expected Local session");
+            now = st.session_time();
         }
+        st.cvars.set("host_timescale", "0.5");
+        let _ = st.step(0.02);
+        assert!((st.session_time() - now - 0.01).abs() < 1e-9);
+        st.cvars.set("host_timescale", "1");
+        // A 144 Hz display shows every second picture with `fps_max 100`, one of 60 Hz all.
+        assert!(!st.frame_due(1.0 / 144.0));
+        assert!(st.frame_due(2.0 / 144.0) && st.frame_due(1.0 / 60.0) && st.frame_due(0.01));
+        st.cvars.set("fps_override", "1");
+        st.cvars.set("fps_max", "300");
+        assert!(st.frame_due(1.0 / 144.0));
+    }
 
-        // Next sub-tick frame (5 ms < 10 ms) runs 0 ticks — proving backlog was drained.
-        let out_small = st.step(0.005);
-        assert_eq!(out_small.local_ticks, 0);
-
-        // Normal 60 Hz frame pacing (16 ms) preserves fractional remainder cleanly:
-        // 5 ms carried + 16 ms = 21 ms -> 2 ticks (1 ms left); then +16 ms = 17 ms -> 1 tick.
-        let out_60_a = st.step(0.016);
-        assert_eq!(out_60_a.local_ticks, 2);
-        let out_60_b = st.step(0.016);
-        assert_eq!(out_60_b.local_ticks, 1);
+    #[test]
+    fn a_cvar_the_connection_corrects_changes_in_the_shell_too() {
+        let mut st = WebClientState::default();
+        let _ = st.start_instant_demo(2).expect("start_instant_demo");
+        st.cvars.set("cl_updaterate", "500");
+        for _ in 0..200 {
+            let _ = st.step(0.02);
+        }
+        let conn = match &st.session {
+            SessionMode::Local { game } => game.connection().cvars().float("cl_updaterate"),
+            _ => panic!("expected Local session"),
+        };
+        assert_eq!(conn, 102.0);
+        assert_eq!(st.cvars.get_f32("cl_updaterate"), conn);
     }
 
     #[test]

@@ -25,6 +25,37 @@ use egui::{Color32, Pos2};
 
 use crate::ui::vgui_theme::VguiPalette;
 
+/// egui draws an area whose size it does not know invisibly once, to measure it. The original's
+/// panels know their size: they are in the picture that opens them.
+pub(crate) trait SizedArea {
+    /// [`egui::Area::show`] of an area about `size` large.
+    fn show_sized<R>(
+        self,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        add_contents: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> egui::InnerResponse<R>;
+}
+
+impl SizedArea for egui::Area {
+    fn show_sized<R>(
+        self,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        add_contents: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> egui::InnerResponse<R> {
+        let layer = self.layer();
+        if egui::AreaState::load(ctx, layer.id).is_none() {
+            let state = egui::AreaState {
+                size: Some(size),
+                ..Default::default()
+            };
+            ctx.memory_mut(|m| m.areas_mut().set_state(layer, state));
+        }
+        self.show(ctx, add_contents)
+    }
+}
+
 pub struct FrameTelemetry<'a> {
     pub fps: f32,
     pub frame_ms: f32,
@@ -44,8 +75,10 @@ pub struct CrosshairInputs {
     pub weapon_flags: u32,
     pub on_ground: bool,
     pub ducking: bool,
-    pub speed_2d: f32,
-    pub shots_fired: i32,
+    /// The whole speed, up and down included.
+    pub speed: f32,
+    /// Counts up with every shot of the own guns.
+    pub shots_fired: u32,
     pub night_vision: bool,
     pub dynamic: bool,
     pub hide_hud: u8,
@@ -58,19 +91,19 @@ pub struct CrosshairGeometry {
     pub alpha: u8,
 }
 
-/// Persistent per-client crosshair expansion/fade state matching GoldSrc `CHudAmmo::DrawCrosshair` (`FUN_10043ff0`).
+/// The spread and the fading of the crosshair, which last as long as the program, matching GoldSrc `CHudAmmo::DrawCrosshair` (`FUN_10043ff0`).
 #[derive(Debug, Clone, Copy)]
 pub struct CrosshairState {
     pub crosshair_dist: f32,
     pub alpha: i32,
-    pub last_shots_fired: i32,
+    pub last_shots_fired: u32,
 }
 
 impl Default for CrosshairState {
     fn default() -> Self {
         Self {
             crosshair_dist: 0.0,
-            alpha: 255,
+            alpha: 200,
             last_shots_fired: 0,
         }
     }
@@ -98,24 +131,13 @@ impl CrosshairState {
         }
     }
 
-    /// Compute gap, bar length, and alpha matching `client.dll` `FUN_10043ff0` at GoldSrc 100 Hz (`dt = 0.01`).
+    /// One drawn frame of the crosshair (`client.dll` `0x10043ff0`): the gap, the length of the
+    /// bars and their strength. It closes a little with every frame, however long that was.
     pub fn compute_geometry(
         &mut self,
         inputs: &CrosshairInputs,
         size_cvar: &str,
         screen_w: i32,
-    ) -> CrosshairGeometry {
-        self.compute_geometry_dt(inputs, size_cvar, screen_w, 0.01)
-    }
-
-    /// Compute gap, bar length, and alpha matching `client.dll` `FUN_10043ff0`, with frame-rate-
-    /// independent exponential recovery anchored to GoldSrc 100 Hz (`dt = 0.01`).
-    pub fn compute_geometry_dt(
-        &mut self,
-        inputs: &CrosshairInputs,
-        size_cvar: &str,
-        screen_w: i32,
-        dt: f32,
     ) -> CrosshairGeometry {
         const ACC_CODE: [u8; 30] = [
             0, 8, 8, 1, 1, 1, 2, 3, 8, 8, 0, 2, 1, 3, 4, 5, 6, 8, 2, 3, 1, 7, 2, 8, 1, 0, 3, 3, 1,
@@ -149,7 +171,7 @@ impl CrosshairState {
                     distance = (distance as f32 * 2.0) as i32;
                 } else if inputs.ducking && (flags & 0x04) != 0 {
                     distance = (distance as f32 * 0.5) as i32;
-                } else if (inputs.speed_2d as i32) > speed_thresh && (flags & 0x02) != 0 {
+                } else if (inputs.speed as i32) > speed_thresh && (flags & 0x02) != 0 {
                     distance = (distance as f32 * 1.5) as i32;
                 }
                 if (flags & 0x08) != 0 {
@@ -166,22 +188,10 @@ impl CrosshairState {
             self.crosshair_dist = (self.crosshair_dist + delta_distance as f32).min(15.0);
             self.last_shots_fired = inputs.shots_fired;
         } else {
-            if inputs.shots_fired < self.last_shots_fired {
-                self.last_shots_fired = inputs.shots_fired;
-            }
-            let safe_dt = if dt.is_finite() {
-                dt.clamp(0.0, 0.1)
-            } else {
-                0.01
-            };
-            let steps = safe_dt * 100.0;
-            if steps > 0.0 {
-                let alpha_step = (2.0 * steps).round().max(1.0) as i32;
-                self.alpha = (self.alpha + alpha_step).min(255);
-                // Exact continuous form of `d_{n+1} = 0.987 * d_n - 0.1` per 10ms tick.
-                let decay = 0.987_f32.powf(steps);
-                self.crosshair_dist = self.crosshair_dist * decay - 0.1 * ((1.0 - decay) / 0.013);
-            }
+            self.last_shots_fired = inputs.shots_fired;
+            self.alpha = (self.alpha + 2).min(255);
+            let dist = f64::from(self.crosshair_dist);
+            self.crosshair_dist = (dist - (dist * 0.013 + 0.1)) as f32;
         }
 
         let base_dist = distance as f32;
@@ -221,14 +231,13 @@ impl CrosshairState {
     }
 }
 
-/// Resolve crosshair RGBA color matching `client.dll` `FUN_10043ff0` (`0x10044530..10044560`):
-/// NVG overrides RGB to `(250, 50, 50)` while still honoring `cl_crosshair_translucent` and `alpha` (`120..=255`).
+/// The colour of the crosshair (`client.dll` `0x10044521`): red with night vision, which
+/// `cl_crosshair_translucent` does not make additive, else `cl_crosshair_color`.
 pub fn crosshair_color(cvars: &CVarRegistry, night_vision: bool, alpha: u8) -> Color32 {
-    let (r, g, b) = if night_vision {
-        (250, 50, 50)
-    } else {
-        parse_rgb(cvars.get_str("cl_crosshair_color"))
-    };
+    if night_vision {
+        return Color32::from_rgba_unmultiplied(250, 50, 50, alpha);
+    }
+    let (r, g, b) = parse_rgb(cvars.get_str("cl_crosshair_color"));
     if cvars.get_bool("cl_crosshair_translucent") {
         crate::ui::hud::hud_additive_color(Color32::from_rgb(r, g, b), alpha)
     } else {
@@ -251,24 +260,13 @@ pub fn draw_crosshair_vgui(
     state: &mut CrosshairState,
     inputs: &CrosshairInputs,
 ) {
-    draw_crosshair_vgui_dt(ctx, cvars, state, inputs, 0.01);
-}
-
-/// Frame-rate-independent variant of [`draw_crosshair_vgui`] accepting live frame `dt` seconds.
-pub fn draw_crosshair_vgui_dt(
-    ctx: &egui::Context,
-    cvars: &CVarRegistry,
-    state: &mut CrosshairState,
-    inputs: &CrosshairInputs,
-    dt: f32,
-) {
     if !cvars.get_bool("crosshair") {
         return;
     }
     let screen = ctx.content_rect();
     let sw = screen.width().round() as i32;
     let sh = screen.height().round() as i32;
-    let geom = state.compute_geometry_dt(inputs, cvars.get_str("cl_crosshair_size"), sw, dt);
+    let geom = state.compute_geometry(inputs, cvars.get_str("cl_crosshair_size"), sw);
     let color = crosshair_color(cvars, inputs.night_vision, geom.alpha);
     let dot = cvars.get_bool("cl_crosshair_dot");
     let outline = cvars.get_bool("cl_crosshair_outline");
@@ -488,7 +486,7 @@ pub fn draw_crosshair(ctx: &egui::Context, cvars: &CVarRegistry, dynamic_extra_g
     let inputs = CrosshairInputs {
         weapon_id: 16,
         dynamic: dynamic_extra_gap > 0.0,
-        speed_2d: dynamic_extra_gap * 45.0,
+        speed: dynamic_extra_gap * 45.0,
         on_ground: true,
         ..CrosshairInputs::default()
     };
@@ -1067,6 +1065,36 @@ mod tests {
     }
 
     #[test]
+    fn a_menu_is_in_the_picture_that_opens_it() {
+        let shapes = |sized: bool| {
+            let ctx = egui::Context::default();
+            ctx.begin_pass(egui::RawInput::default());
+            let area = egui::Area::new(egui::Id::unique("menu"))
+                .fade_in(false)
+                .fixed_pos(Pos2::new(5.0, 6.0));
+            let size = egui::vec2(30.0, 20.0);
+            let draw = |ui: &mut egui::Ui| {
+                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                ui.painter().rect_filled(rect, 0.0, Color32::RED);
+                rect
+            };
+            let rect = if sized {
+                area.show_sized(&ctx, size, draw).inner
+            } else {
+                area.show(&ctx, draw).inner
+            };
+            assert_eq!(rect, egui::Rect::from_min_size(Pos2::new(5.0, 6.0), size));
+            let output = ctx.end_pass();
+            // What egui hides stays in the list as `Noop`.
+            let shown = |s: &&egui::epaint::ClippedShape| !matches!(s.shape, egui::Shape::Noop);
+            let count = output.shapes.iter().filter(shown).count();
+            output.drop_without_applying_deltas();
+            count
+        };
+        assert_eq!((shapes(true), shapes(false)), (1, 0));
+    }
+
+    #[test]
     fn gap_190_crosshair_draw_path_never_draws_autoaim_sprites_for_any_curweapon_state() {
         // Retail picks `autoaim` / `zoom_autoaim` weapon sprites only for `CurWeapon` state > 1
         // (never sent by the CS server) and has no `autoaim_c` lookup. Drive the real wire decode
@@ -1141,18 +1169,15 @@ mod tests {
     }
 
     #[test]
-    fn nvg_crosshair_honors_cl_crosshair_translucent_and_alpha() {
+    fn nvg_crosshair_is_red_and_never_additive() {
         let mut cvars = CVarRegistry::new_with_defaults();
-        cvars.set("cl_crosshair_translucent", "0");
-        assert_eq!(
-            crosshair_color(&cvars, true, 160),
-            Color32::from_rgba_unmultiplied(250, 50, 50, 160)
-        );
-        cvars.set("cl_crosshair_translucent", "1");
-        assert_eq!(
-            crosshair_color(&cvars, true, 120),
-            crate::ui::hud::hud_additive_color(Color32::from_rgb(250, 50, 50), 120)
-        );
+        for translucent in ["0", "1"] {
+            cvars.set("cl_crosshair_translucent", translucent);
+            assert_eq!(
+                crosshair_color(&cvars, true, 160),
+                Color32::from_rgba_unmultiplied(250, 50, 50, 160)
+            );
+        }
     }
 
     #[test]

@@ -1731,8 +1731,10 @@ fn two_player_head_stack_boost_and_runboost_over_50ms_rtt() {
         conn_bot.pump(t);
         server.frame(&mut hub, t);
     }
+    let standing = conn_top.predictor().checks().len();
     let runboost_start_z = conn_top.predictor().prediction().simorg.z;
-    for i in 0..80 {
+    let mut lowest = f32::MAX;
+    for _ in 0..80 {
         clock.set(clock.get() + FRAME);
         let t = clock.get();
         conn_top.queue_cmd(walk(10, IN_FORWARD, 250.0, 0.0, 0.0));
@@ -1741,15 +1743,15 @@ fn two_player_head_stack_boost_and_runboost_over_50ms_rtt() {
         conn_bot.pump(t);
         server.frame(&mut hub, t);
 
-        let pred = conn_top.predictor().prediction();
-        assert!(
-            (pred.simorg.z - runboost_start_z).abs() < 0.25,
-            "runboost vertical jitter at step {i}: {} vs {runboost_start_z}",
-            pred.simorg.z
-        );
+        lowest = lowest.min(conn_top.predictor().prediction().simorg.z);
     }
+    // `CL_SetSolidPlayers` (hw.dll `0x101a0450`) puts the teammate where it is drawn, which at
+    // this speed is more than a hull behind: the client predicts a fall and the server, where
+    // both run together, puts it back. The test before asked for a teammate at the origin of the
+    // frame when stood on, which retail does not have.
+    assert!(lowest < runboost_start_z - 0.25, "{lowest}");
     // Flush acks.
-    for _ in 0..10 {
+    for _ in 0..40 {
         clock.set(clock.get() + FRAME);
         let t = clock.get();
         conn_top.pump(t);
@@ -1762,6 +1764,7 @@ fn two_player_head_stack_boost_and_runboost_over_50ms_rtt() {
         .checks()
         .iter()
         .skip(first_check)
+        .take(standing - first_check)
         .copied()
         .collect();
     assert!(
@@ -1770,11 +1773,13 @@ fn two_player_head_stack_boost_and_runboost_over_50ms_rtt() {
     );
     let worst = checks.iter().map(|c| c.error).fold(0.0f32, f32::max);
     let teleports = checks.iter().filter(|c| c.teleport).count();
-    assert_eq!(teleports, 0, "expected 0 teleports during boost/runboost");
+    assert_eq!(teleports, 0, "expected 0 teleports during the boost");
     assert!(
         worst < 0.25,
-        "expected < 0.25 u prediction error over 50 ms RTT boost/runboost, got {worst}"
+        "expected < 0.25 u prediction error over 50 ms RTT boost, got {worst}"
     );
+    let after = conn_top.predictor().prediction().simorg.z;
+    assert!((after - runboost_start_z).abs() < 0.25, "{after}");
     assert!(
         conn_top.predictor().prediction().simorg.x > 100.0,
         "runboost moved forward: {:?}",

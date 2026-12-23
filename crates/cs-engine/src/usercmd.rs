@@ -326,6 +326,17 @@ impl<G: GameDll> Server<G> {
         } else {
             (cmds_newest_first, dropped)
         };
+        // hw.dll `0x1021b030`: before any command runs the view is the newest command's, so the
+        // first one that runs finds those angles as its old ones; a fixed angle does not stop it.
+        let player = self.edicts.client(slot);
+        if let Some(newest) = cmds_newest_first.first()
+            && let Some(v) = self.edicts.get_mut(player).map(|e| &mut e.vars)
+        {
+            if frozen.is_none() && newest.viewangles.is_finite() {
+                v.v_angle = newest.viewangles;
+            }
+            v.button = i32::from(newest.buttons);
+        }
         let seeded = select_cmds_with_seeds(
             cmds_newest_first,
             num_backup,
@@ -365,7 +376,8 @@ impl<G: GameDll> Server<G> {
             for step in split_usercmd(&granted) {
                 // `swds.dll` `0x1021b3e3..0x1021b410`: accumulate executed step `msec / 1000.0`.
                 self.clients[index].cmdtime += f64::from(step.msec) / 1000.0;
-                svtimebase += f64::from(step.msec) * 0.001;
+                // The sum is a double, what is added a float (hw.dll `0x1021ca30`).
+                svtimebase += f64::from((f64::from(step.msec) * 0.001) as f32);
                 self.run_player_cmd(slot, &step, random_seed, svtimebase);
                 let kicked = self.outbox.kicks.iter().any(|(kicked, _)| *kicked == slot);
                 if kicked || self.clients[index].state != ClientState::Active {
@@ -388,6 +400,13 @@ impl<G: GameDll> Server<G> {
             .frames
             .trim_ping(client.chan.incoming_acknowledged, half_last);
         client.bad_moves = 0;
+        // The animation of a player never runs ahead of the frame (`0x1021b030`, its end).
+        let frame_end = self.frametime + self.sv_time;
+        if let Some(v) = self.edicts.get_mut(player).map(|e| &mut e.vars)
+            && f64::from(v.animtime) > frame_end
+        {
+            v.animtime = frame_end as f32;
+        }
         self.drain_outbox();
     }
 
@@ -501,7 +520,8 @@ impl<G: GameDll> Server<G> {
         }
         let mut svtimebase = self.frametime + self.sv_time - f64::from(cmd.msec) / 1000.0;
         for step in split_usercmd(cmd) {
-            svtimebase += f64::from(step.msec) * 0.001;
+            // The sum is a double, what is added a float (hw.dll `0x1021ca30`).
+            svtimebase += f64::from((f64::from(step.msec) * 0.001) as f32);
             self.run_player_cmd(slot, &step, 0, svtimebase);
             let kicked = self.outbox.kicks.iter().any(|(kicked, _)| *kicked == slot);
             if kicked || !self.clients[index].fake {

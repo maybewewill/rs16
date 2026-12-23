@@ -366,19 +366,63 @@ fn a_packet_without_an_entity_update_changes_nothing() {
     assert_eq!(before, after);
 }
 
+/// `CL_ParseServerMessage` (hw.dll `0x101a7cb0`): a demo stores the parts of one packet as messages
+/// with the same sequence. After the second there is no picture until the next update, which may
+/// still be based on the packet (`0x1019f0d0`).
 #[test]
-fn a_delta_from_a_frame_that_was_itself_refused_is_refused() {
+fn a_second_message_of_the_same_packet_takes_its_frame_back() {
+    let mut rig = Rig::new();
+    rig.frames.start_message(1);
+    let msg = rig.update(false, None, &[player(2, 0.0, 1.0)]);
+    assert_eq!(rig.packet(1, 1.0, msg), FrameOutcome::Applied);
+    let r = emit_at(&mut rig, 1.0);
+    assert!(!r.no_frame && r.entities.len() == 1);
+
+    rig.frames.start_message(1);
+    let r = emit_at(&mut rig, 1.0);
+    assert!(r.no_frame && r.entities.is_empty());
+
+    rig.frames.start_message(2);
+    let msg = rig.update(true, Some(1), &[player(2, 5.0, 1.1)]);
+    assert_eq!(rig.packet(2, 1.1, msg), FrameOutcome::Applied);
+    let r = emit_at(&mut rig, 1.2);
+    assert!(!r.no_frame);
+    assert!((find(&r, 2).origin.x - 5.0).abs() < 1e-4);
+}
+
+/// `CL_EmitEntities` (hw.dll `0x1019d660`) with two updates of one server time: the clock stands
+/// on it, and in a demo the picture keeps its length.
+#[test]
+fn a_standing_server_clock_keeps_the_length_of_a_demo_picture() {
+    for playback in [false, true] {
+        let mut rig = Rig::new();
+        rig.frames.playback = playback;
+        for seq in [1, 2] {
+            let msg = rig.update(false, None, &[player(2, 0.0, 1.0)]);
+            rig.packet(seq, 1.0, msg);
+        }
+        rig.frames.clock.oldtime = 1.25;
+        emit_at(&mut rig, 1.5);
+        let clock = &rig.frames.clock;
+        let old = if playback { 0.75 } else { 1.25 };
+        assert_eq!((clock.time, clock.oldtime), (1.0, old));
+        rig.frames.reset();
+        assert_eq!(rig.frames.playback, playback);
+    }
+}
+
+/// The original refuses a base only for its age (hw.dll `0x1019f0d0`). A server never sends this:
+/// a client that refused an update asks for a full one.
+#[test]
+fn a_frame_that_was_itself_refused_can_be_a_base() {
     let mut rig = Rig::new();
     let msg = rig.update(false, None, &[player(2, 0.0, 1.0)]);
     rig.packet(1, 1.0, msg);
     let msg = rig.update(true, Some(9), &[player(2, 1.0, 1.1)]);
     assert!(matches!(rig.packet(2, 1.1, msg), FrameOutcome::Refused(_)));
-    // Packet 2 was thrown away, so it is no base for packet 3.
     let msg = rig.update(true, Some(2), &[player(2, 2.0, 1.2)]);
-    assert_eq!(
-        rig.packet(3, 1.2, msg),
-        FrameOutcome::Refused(DeltaRefusal::UnknownFrame)
-    );
+    assert_eq!(rig.packet(3, 1.2, msg), FrameOutcome::Applied);
+    assert_eq!(emit_at(&mut rig, 1.2).entities.len(), 1);
 }
 
 #[test]

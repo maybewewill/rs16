@@ -240,7 +240,7 @@ fn onground_index(v: &EntVars, physents: &PmPhysEnts) -> i32 {
 /// command and the movevars. `physinfo` is not carried (the movement does not read it).
 #[allow(clippy::too_many_arguments)]
 fn setup_pmove(
-    eng: &EngineApi<'_>,
+    (time, multiplayer): (f64, bool),
     slot: u8,
     v: &EntVars,
     cmd: &GoldSrcUserCmd,
@@ -252,9 +252,9 @@ fn setup_pmove(
     let frametime = (f64::from(cmd.msec) * 0.001) as f32;
     PlayerMove {
         server: true,
-        multiplayer: eng.max_clients() > 1,
+        multiplayer,
         // `(float)(1000.0 * client->svtimebase)`.
-        time: (1000.0 * eng.time()) as f32,
+        time: (1000.0 * time) as f32,
         usehull: i32::from(v.flags & FL_DUCKING == FL_DUCKING),
         maxspeed: movevars.maxspeed,
         clientmaxspeed: v.max_speed,
@@ -452,7 +452,15 @@ pub(crate) fn run_pmove(
     let Some(v) = eng.ent(id) else {
         return;
     };
-    let mut pm = setup_pmove(eng, slot, v, cmd, old_angles, movevars, &physents);
+    let mut pm = setup_pmove(
+        (eng.time(), eng.max_clients() > 1),
+        slot,
+        v,
+        cmd,
+        old_angles,
+        movevars,
+        &physents,
+    );
     let was_grounded = pm.onground != -1;
 
     let track_jumpstats = eng.cvar_f32("sv_ljstats") != 0.0;

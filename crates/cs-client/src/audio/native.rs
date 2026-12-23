@@ -32,7 +32,7 @@ use crate::audio::resample::OutputResampler;
 use crate::audio::sentences::{SentenceTable, parse_vox_body};
 use crate::audio::sfx::{Sfx, load_sfx};
 use crate::audio::snd_mix::Sample;
-use crate::audio::voice::VoiceManager;
+use crate::audio::voice::{VoiceGain, VoiceManager};
 
 /// Bounded capacity of the lock-free render-thread -> audio-thread command queue.
 pub const AUDIO_CMD_QUEUE_CAPACITY: usize = 1024;
@@ -107,6 +107,8 @@ enum AudioCommand {
     SetRoomType(f32),
     SetWaterRoomType(f32),
     SetNoSound(bool),
+    /// Whether the window has the focus.
+    SetFocus(bool),
     UpdateListener {
         listener: ListenerState,
         /// Sorted `(entity_index, origin)` pairs for `O(log N)` lookup on the audio thread.
@@ -128,12 +130,11 @@ enum AudioCommand {
         fade_out: u8,
         fade_in: u8,
     },
-    PushVoicePcm {
+    PushVoice {
         slot: u8,
-        sample_rate: u32,
-        samples: Vec<f32>,
-        gain: f32,
+        samples: Vec<i16>,
     },
+    StopVoices,
     /// Everything of one client frame has been sent.
     EndFrame {
         at: Instant,
@@ -142,6 +143,9 @@ enum AudioCommand {
     },
     FormatSoundList(mpsc::SyncSender<String>),
 }
+
+/// The most a device's own delay moves the play position.
+const MAX_LATENCY: Duration = Duration::from_millis(50);
 
 /// The audio thread's end of the queue, and the mixer it feeds.
 struct MixerFeed {
@@ -187,6 +191,7 @@ impl MixerFeed {
             AudioCommand::SetRoomType(rt) => mixer.set_room_type(rt),
             AudioCommand::SetWaterRoomType(rt) => mixer.set_water_room_type(rt),
             AudioCommand::SetNoSound(on) => mixer.set_nosound(on),
+            AudioCommand::SetFocus(focused) => mixer.set_focus(focused),
             AudioCommand::UpdateListener {
                 listener,
                 entity_positions,
@@ -206,12 +211,8 @@ impl MixerFeed {
                 fade_out,
                 fade_in,
             } => mixer.trigger_fade(percent, hold_time, fade_out, fade_in),
-            AudioCommand::PushVoicePcm {
-                slot,
-                sample_rate,
-                samples,
-                gain,
-            } => mixer.push_voice_pcm(slot, sample_rate, &samples, gain),
+            AudioCommand::PushVoice { slot, samples } => mixer.push_voice(slot, &samples),
+            AudioCommand::StopVoices => mixer.stop_voices(),
             AudioCommand::EndFrame { at, dt, mix_ahead } => {
                 let lag = clock.map_or(Duration::ZERO, |(now, latency)| {
                     now.saturating_duration_since(at) + latency
@@ -227,7 +228,9 @@ impl MixerFeed {
     /// One callback of the output device.
     fn fill(&mut self, out: &mut [i16], info: &cpal::OutputCallbackInfo) {
         let t = info.timestamp();
-        let latency = t.playback.duration_since(t.callback);
+        // Retail's play cursor knows nothing of a slow device behind it; what it holds counts
+        // up to half the mix-ahead, or the device would read what is not painted yet.
+        let latency = t.playback.duration_since(t.callback).min(MAX_LATENCY);
         self.drain_commands(Some((Instant::now(), latency)));
         self.mixer.read_frames(out);
     }
@@ -451,6 +454,7 @@ pub struct AudioEngine {
     music_player: Option<Player>,
     music: MusicController,
     voice: VoiceManager,
+    voice_was_enabled: bool,
     mic: Option<MicCapture>,
     mic_attempted: bool,
     recording: bool,
@@ -509,6 +513,7 @@ impl AudioEngine {
             music_player: None,
             music: MusicController::new(),
             voice: VoiceManager::new(),
+            voice_was_enabled: true,
             mic: None,
             mic_attempted: false,
             recording: false,
@@ -715,6 +720,11 @@ impl AudioEngine {
             dt,
             mix_ahead,
         });
+    }
+
+    /// Without the focus nothing is heard, but time goes on.
+    pub fn set_focus(&mut self, focused: bool) {
+        let _ = self.try_send(AudioCommand::SetFocus(focused));
     }
 
     pub fn set_timescale(&mut self, timescale: f32) {
@@ -1164,40 +1174,15 @@ impl AudioEngine {
         self.voice.handle_event(ev, now);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Takes what the microphone recorded and plays what came in. `gain` gives the settings of a
+    /// player that starts to talk, `None` for one that is not to be heard.
     pub fn step_voice(
         &mut self,
         now: f64,
         voice_enable: bool,
-        voice_scale: f32,
         voice_loopback: bool,
-        avg_gain: f32,
-        max_gain: f32,
-    ) -> Vec<Vec<u8>> {
-        self.step_voice_with_filters(
-            now,
-            voice_enable,
-            voice_scale,
-            voice_loopback,
-            avg_gain,
-            max_gain,
-            0,
-            &[1.0; 32],
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn step_voice_with_filters(
-        &mut self,
-        now: f64,
-        voice_enable: bool,
-        voice_scale: f32,
-        voice_loopback: bool,
-        avg_gain: f32,
-        max_gain: f32,
-        muted_mask: u32,
-        player_scales: &[f32; 32],
-    ) -> Vec<Vec<u8>> {
+        gain: impl Fn(u8) -> Option<VoiceGain>,
+    ) {
         if let Some(ref mic) = self.mic {
             let pcm = mic.drain();
             if self.recording && !pcm.is_empty() {
@@ -1207,32 +1192,21 @@ impl AudioEngine {
                     now,
                     voice_enable,
                     voice_loopback,
-                    avg_gain,
-                    max_gain,
                 );
             }
         }
-        let decoded = self.voice.drain_decoded(voice_enable);
-        for (slot, rate, samples) in decoded {
-            let idx = usize::from(slot);
-            if idx < 32 && (muted_mask & (1u32 << idx)) != 0 {
-                continue;
-            }
-            let p_scale = player_scales
-                .get(idx)
-                .copied()
-                .unwrap_or(1.0)
-                .clamp(0.0, 2.0);
-            let gain = voice_scale * p_scale;
-            if gain > 0.0 && !samples.is_empty() {
-                let _ = self.try_send(AudioCommand::PushVoicePcm {
-                    slot,
-                    sample_rate: rate,
-                    samples,
-                    gain,
-                });
-            }
+        if voice_enable != self.voice_was_enabled
+            && (voice_enable || self.try_send(AudioCommand::StopVoices))
+        {
+            self.voice_was_enabled = voice_enable;
         }
+        for (slot, samples) in self.voice.drain_played(voice_enable, gain) {
+            let _ = self.try_send(AudioCommand::PushVoice { slot, samples });
+        }
+    }
+
+    /// The recorded voice for the next packet to the server.
+    pub fn take_outgoing_voice(&mut self) -> Vec<Vec<u8>> {
         self.voice.take_outgoing()
     }
 
@@ -1246,8 +1220,8 @@ impl AudioEngine {
         self.voice.active_speakers(now)
     }
 
-    pub fn is_local_transmitting(&self, now: f64) -> bool {
-        self.voice.is_local_transmitting(now)
+    pub fn is_local_transmitting(&self) -> bool {
+        self.voice.is_local_transmitting()
     }
 }
 
@@ -1432,14 +1406,16 @@ mod tests {
             offline.mix_samples(&mut out);
             heard.extend(out);
         }
-        heard.iter().position(|&s| s != 0.0).expect("heard") / 2 - 10 * 220
+        let first = heard.iter().position(|&s| s != 0.0);
+        first.map_or(usize::MAX, |i| i / 2 - 10 * 220)
     }
 
     #[test]
     fn snd_mixahead_sets_how_long_a_sound_waits() {
         assert_eq!(heard_after(0.1), 2_204 - 220);
         assert_eq!(heard_after(0.03), 660 - 220);
-        assert!(heard_after(0.0) <= 2);
+        // Nothing is painted in time: heard after a turn of the ring.
+        assert_eq!(heard_after(0.0), usize::MAX);
     }
 
     #[test]

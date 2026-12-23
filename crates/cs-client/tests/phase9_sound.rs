@@ -5,8 +5,8 @@ use cs_client::audio::mixer::{SND_FL_CHANGE_PITCH, SND_FL_CHANGE_VOL};
 use cs_client::audio::{
     GoldSrcMixer, ListenerState, MAX_DYNAMIC_CHANNELS, MAX_STATIC_CHANNELS, MIX_SAMPLE_RATE,
     MusicCommand, MusicController, NUM_ROOM_TYPES, ROOM_PRESETS, RoomDsp, SentenceTable,
-    VOICE_SAMPLE_RATE, VoiceCodecKind, VoiceManager, build_impact_sounds, decode_ima_adpcm,
-    decode_steam_opus_plc, decode_wav, encode_ima_adpcm, encode_steam_opus_plc,
+    VOICE_SAMPLE_RATE, VoiceCodecKind, VoiceGain, VoiceManager, build_impact_sounds,
+    decode_ima_adpcm, decode_steam_opus_plc, decode_wav, encode_ima_adpcm, encode_steam_opus_plc,
     encode_test_wav_pcm16, material_impact_sound, parse_wav_loop_points, reload_sound_path,
     ricochet_sound,
 };
@@ -740,13 +740,16 @@ fn voice_opus_native_loopback_jitter_and_plc() {
             0.35 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / VOICE_SAMPLE_RATE as f32).sin()
         })
         .collect();
-    mgr.push_mic_samples(&mic, VOICE_SAMPLE_RATE, 1.0, true, false, 0.5, 5.0);
+    // One packet a frame; Steam's kind puts all that waits into one.
+    mgr.set_steam_compat(false);
+    mgr.set_recording(true);
+    mgr.push_mic_samples(&mic, VOICE_SAMPLE_RATE, 1.0, true, false);
     let pkts = mgr.take_outgoing();
     assert_eq!(pkts.len(), 3);
-    assert!(mgr.is_local_transmitting(1.1));
+    assert!(mgr.is_local_transmitting());
 
-    // Deliver frame 0, drop frame 1, deliver frame 2 out-of-order after priming with 3-frame burst:
-    // jitter buffer emits decoded frame 0 + synthesized PLC for missing frame 1 + decoded frame 2.
+    // Frame 1 is lost: the packet with frame 2 brings it along, concealed. A packet is decoded
+    // when it comes, no other packet has to follow.
     let mut rx = VoiceManager::new();
     rx.handle_event(
         VoiceEvent::Init {
@@ -770,13 +773,48 @@ fn voice_opus_native_loopback_jitter_and_plc() {
         1.02,
     );
     let decoded = rx.drain_decoded(true);
-    assert_eq!(decoded.len(), 3, "frame 0 + PLC frame 1 + frame 2 expected");
+    let lengths: Vec<_> = decoded.iter().map(|(_, _, pcm)| pcm.len()).collect();
+    assert_eq!(
+        lengths,
+        [480, 2 * 480],
+        "frame 0, then PLC frame 1 + frame 2"
+    );
     assert!(
         decoded
             .iter()
             .all(|(slot, rate, _)| *slot == 2 && *rate == VOICE_SAMPLE_RATE)
     );
-    assert!(rx.active_speakers(1.05).contains(&2));
+
+    // On the way to the mixer the speaker gets a channel, which starts after 0.2 s.
+    let mut talk = VoiceManager::new();
+    talk.set_recording(true);
+    talk.push_mic_samples(&mic.repeat(5), VOICE_SAMPLE_RATE, 1.0, true, false);
+    let mut heard = VoiceManager::new();
+    for (i, packet) in talk.take_outgoing().iter().enumerate() {
+        heard.handle_event(
+            VoiceEvent::Data {
+                player_slot: 2,
+                data: packet.clone(),
+            },
+            1.0 + 0.02 * i as f64,
+        );
+    }
+    let played = heard.drain_played(true, |_| {
+        Some(VoiceGain {
+            avg: 0.5,
+            max: 5.0,
+            scale: 1.0,
+        })
+    });
+    assert!(played.iter().all(|(slot, _)| *slot == 2));
+    let samples: usize = played.iter().map(|(_, pcm)| pcm.len()).sum();
+    assert!(
+        (3_290..=3_307).contains(&samples),
+        "300 ms at 11025 Hz: {samples}"
+    );
+    assert!(heard.active_speakers(1.1).is_empty());
+    assert!(heard.active_speakers(1.21).contains(&2));
+    assert!(heard.active_speakers(2.0).is_empty());
 
     // When `voice_enable = false`, drain yields empty playback.
     rx.handle_event(
@@ -822,7 +860,7 @@ fn voice_goldsrc_compat_steam_opus_miles_and_speex() {
     );
     assert_eq!(miles.codec(), VoiceCodecKind::MilesAdpcm);
     let mic_f32: Vec<f32> = src_i16.iter().map(|&s| f32::from(s) / 32768.0).collect();
-    miles.push_mic_samples(&mic_f32, 11_025, 0.5, true, true, 0.5, 5.0);
+    miles.push_mic_samples(&mic_f32, 11_025, 0.5, true, true);
     let miles_pcm = miles.drain_decoded(true);
     assert!(
         miles_pcm

@@ -474,11 +474,11 @@ struct DemoSnapshotState {
     cameras: VecDeque<RecordedCamera>,
     /// Where the gun was drawn last: it stays there while two cameras are not yet known.
     gun_origin: Vec3,
-    /// The gun the last interpolated camera chose, until the next message names one.
-    gun_model: Option<i32>,
+    /// The gun of the next picture (`cl.viewmodel`): only the cameras name one in a demo.
+    gun_model: i32,
     /// Network messages read in the running section.
     section_messages: u32,
-    /// The client's clock. It never goes back in playback, unlike the time of the demo.
+    /// The real time since the start of the playback, which the time of the demo is measured on.
     clock: f64,
     /// The clock at which the time of the demo was 0.
     clock_start: f64,
@@ -499,12 +499,15 @@ pub struct RecordedCamera {
     pub angles: Vec3,
     pub gun_origin: Vec3,
     pub gun_model: i32,
+    /// The world was not drawn, only the overview map (`onlyClientDraw`).
+    pub map_only: bool,
+    pub intermission: bool,
 }
 
 impl RecordedCamera {
     /// The camera of demo time `now` (hw.dll `0x10198e90`): 0.02 s late, between the two
-    /// recorded ones around it. The flag tells whether there were two; without them the camera is
-    /// the newest one and the gun is not moved.
+    /// recorded ones around it, with what else the newest one tells. The flag says whether there
+    /// were two; without them the camera is the newest one and the gun stays as it was.
     fn at(cameras: &VecDeque<Self>, now: f32) -> Option<(Self, bool)> {
         let newest = *cameras.front()?;
         let target = now - 0.02;
@@ -544,6 +547,8 @@ impl RecordedCamera {
             ),
             gun_origin: between(older.gun_origin, newer.gun_origin),
             gun_model: newer.gun_model,
+            map_only: newest.map_only,
+            intermission: newest.intermission,
         };
         Some((camera, true))
     }
@@ -553,7 +558,10 @@ impl Default for DemoSnapshotState {
     fn default() -> Self {
         Self {
             ctx: SvcParseContext::new(),
-            frames: ClientFrames::new(),
+            frames: ClientFrames {
+                playback: true,
+                ..ClientFrames::new()
+            },
             precache: PrecacheTables::default(),
             fx: ClientEffects::default(),
             latest_entities: BTreeMap::new(),
@@ -569,7 +577,7 @@ impl Default for DemoSnapshotState {
             zoom: None,
             cameras: VecDeque::new(),
             gun_origin: Vec3::ZERO,
-            gun_model: None,
+            gun_model: 0,
             section_messages: 0,
             clock: 0.0,
             clock_start: 0.0,
@@ -1026,7 +1034,7 @@ impl DemoPlayer {
         if self.state.cursor >= self.timeline.len() {
             self.state.finished = true;
         }
-        self.update_effects(self.state.clock)
+        self.update_effects(self.clock())
     }
 
     /// Starts the time of the demo again where `CL_ReadDemoMessage` does: at the start frame, at a
@@ -1072,7 +1080,7 @@ impl DemoPlayer {
             self.state.finished = true;
         }
         self.maybe_store_keyframe();
-        self.update_effects(self.state.clock)
+        self.update_effects(self.clock())
     }
 
     /// Seeks forward or backward to `target_secs` using the nearest preceding keyframe.
@@ -1151,13 +1159,15 @@ impl DemoPlayer {
                     angles: nm.info.ref_params.viewangles,
                     gun_origin: nm.info.view,
                     gun_model: nm.info.viewmodel,
+                    map_only: nm.info.ref_params.only_client_draw != 0,
+                    intermission: nm.info.ref_params.intermission != 0,
                 });
                 self.state.cameras.truncate(RECORDED_CAMERAS);
-                self.state.gun_model = None;
                 self.state.latest_cmd = Some(nm.info.cmd.clone());
                 self.state.ctx.last_incoming_seq = nm.incoming_sequence as u8;
                 let (msgs, _err) = parse_svc_stream_partial(&nm.msg, &mut self.state.ctx);
                 let seq = u32::try_from(nm.incoming_sequence).unwrap_or(0);
+                self.state.frames.start_message(seq);
                 for msg in msgs {
                     self.handle_svc(msg, seq, now, record_lines);
                 }
@@ -1246,7 +1256,7 @@ impl DemoPlayer {
                         ev.flags as u32,
                         idx,
                         delay,
-                        now,
+                        self.state.frames.clock.time,
                         args,
                         ev.args.velocity,
                     );
@@ -1279,6 +1289,8 @@ impl DemoPlayer {
             incoming_sequence,
             now,
         );
+        // The HUD, the effects and the events live in the time of the game (`cl.time`).
+        let now = self.clock();
         if matches!(msg, SvcMessage::PacketEntities(_))
             && let Some(frame) = self.state.frames.current_frame()
         {
@@ -1306,6 +1318,7 @@ impl DemoPlayer {
                 self.state.userinfos.clear();
                 self.state.latest_entities.clear();
                 self.state.view_entity = None;
+                self.state.gun_model = 0;
                 self.state.server_info = Some(*info);
             }
             SvcMessage::SetView(ent) => {
@@ -1459,24 +1472,22 @@ impl DemoPlayer {
         {
             return None;
         }
-        // `R_RenderView` takes the model before it reads the camera: a gun the camera names is
-        // drawn from the next picture on, unless a message comes first.
-        let shown = self
-            .state
-            .gun_model
-            .or_else(|| self.state.client_data.as_ref().map(|c| c.viewmodel));
-        if self.timedemo_mode {
-            return self.state.cameras.front().copied();
-        }
+        // `V_RenderView` (hw.dll `0x102318a0`) takes the model before it reads the camera: a gun
+        // the camera names is drawn from the next picture on. No message of a demo changes it.
+        let shown = self.state.gun_model;
         let now = self.state.playback_time as f32;
-        let (mut camera, between) = RecordedCamera::at(&self.state.cameras, now)?;
+        let (mut camera, between) = if self.timedemo_mode {
+            (*self.state.cameras.front()?, true)
+        } else {
+            RecordedCamera::at(&self.state.cameras, now)?
+        };
         if between {
             self.state.gun_origin = camera.gun_origin;
-            self.state.gun_model = Some(camera.gun_model);
+            self.state.gun_model = camera.gun_model;
         } else {
             camera.gun_origin = self.state.gun_origin;
         }
-        camera.gun_model = shown.unwrap_or(camera.gun_model);
+        camera.gun_model = shown;
         Some(camera)
     }
 
@@ -1485,9 +1496,9 @@ impl DemoPlayer {
         self.state.zoom
     }
 
-    /// The client's clock of the effects and the HUD, which goes on while the demo starts again.
+    /// The time of the game (`cl.time`), which the HUD, the gun and the effects run on.
     pub fn clock(&self) -> f64 {
-        self.state.clock
+        self.state.frames.clock.time
     }
 
     /// The recorded console commands reached since the last call.
@@ -1666,6 +1677,8 @@ mod tests {
             angles: Vec3::new(0.0, yaw, 0.0),
             gun_origin: Vec3::new(x, 1.0, 0.0),
             gun_model,
+            map_only: time == 3.0,
+            intermission: false,
         };
         let list = VecDeque::from([
             camera(3.0, 30.0, -170.0, 3),
@@ -1682,6 +1695,10 @@ mod tests {
         let (c, _) = RecordedCamera::at(&list, 1.52).unwrap();
         assert!((c.eye.x - 15.0).abs() < 1e-3);
         assert_eq!(c.gun_model, 2);
+        assert!(
+            c.map_only,
+            "the newest one tells whether the world is drawn"
+        );
 
         // Never past the newest one.
         assert_eq!(RecordedCamera::at(&list, 9.0).unwrap().0.eye.x, 30.0);
@@ -1721,6 +1738,7 @@ mod tests {
         let c = p.camera().unwrap();
         assert!((3.0..4.0).contains(&c.eye.x), "{c:?}");
         assert_eq!(c.gun_origin, Vec3::new(c.eye.x, 1.0, 0.0));
+        assert_eq!(c.gun_model, 0, "not in the picture yet");
         assert_eq!(p.camera().unwrap().gun_model, 7);
         p.set_force_hltv(true);
         assert_eq!(p.camera(), None);

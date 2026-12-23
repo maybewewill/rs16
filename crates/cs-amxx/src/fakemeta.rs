@@ -271,19 +271,6 @@ impl FakemetaState {
     }
 }
 
-pub(crate) fn angles_to_forward(angles: Vec3) -> (Vec3, Vec3, Vec3) {
-    let pitch = angles.x.to_radians();
-    let yaw = angles.y.to_radians();
-    let roll = angles.z.to_radians();
-    let (sp, cp) = pitch.sin_cos();
-    let (sy, cy) = yaw.sin_cos();
-    let (sr, cr) = roll.sin_cos();
-    let fwd = Vec3::new(cp * cy, cp * sy, -sp);
-    let right = Vec3::new(-sr * sp * cy + cr * sy, -sr * sp * sy - cr * cy, -sr * cp);
-    let up = Vec3::new(cr * sp * cy + sr * sy, cr * sp * sy - sr * cy, cr * cp);
-    (fwd, right, up)
-}
-
 pub(crate) fn vec_to_angles(v: Vec3) -> Vec3 {
     if v.x == 0.0 && v.y == 0.0 {
         let pitch = if v.z > 0.0 { 270.0 } else { 90.0 };
@@ -533,7 +520,7 @@ impl AmxxNativeDispatch<'_, '_> {
             }
             eng_func::MAKE_VECTORS | eng_func::ANGLE_VECTORS => {
                 let angles = read_amx_vec3(vm, vm.param(params_addr, 2)?)?;
-                let (fwd, right, up) = angles_to_forward(angles);
+                let (fwd, right, up) = cs_pm::pm::math::angle_vectors(angles);
                 if func == eng_func::ANGLE_VECTORS {
                     if argc >= 3 {
                         let a = vm.param(params_addr, 3)?;
@@ -700,7 +687,7 @@ impl AmxxNativeDispatch<'_, '_> {
                     .resolve_edict(ent_idx)
                     .and_then(|e| self.eng.ent(e))
                     .map_or(Vec3::ZERO, |v| v.v_angle);
-                let (fwd, _, _) = angles_to_forward(angles);
+                let (fwd, _, _) = cs_pm::pm::math::angle_vectors(angles);
                 write_amx_vec3(vm, out_addr, fwd)?;
                 Ok(1)
             }

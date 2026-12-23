@@ -50,6 +50,7 @@ use crate::collision::{
     BoxHull, CONTENTS_CURRENT_0, CONTENTS_CURRENT_DOWN, CONTENTS_EMPTY, CONTENTS_SOLID,
     CONTENTS_WATER, DIST_EPSILON, Geometry, Hull, WorldCollision, in_world,
 };
+use crate::pm::math::sin_cos_deg;
 use cs_assets::bsp::Plane;
 
 /// `SOLID_BSP` (`const.h`): the only solid kind whose angles rotate its hull.
@@ -842,14 +843,7 @@ pub fn world_physent(coll: Option<&WorldCollision>) -> PhysEnt {
     }
 }
 
-/// `AngleVectors`.
-pub fn angle_vectors(angles: Vec3) -> (Vec3, Vec3, Vec3) {
-    let (sy, cy, sp, cp, sr, cr) = sines(angles);
-    let forward = Vec3::new(cp * cy, cp * sy, -sp);
-    let right = Vec3::new(-sr * sp * cy + cr * sy, -sr * sp * sy - cr * cy, -sr * cp);
-    let up = Vec3::new(cr * sp * cy + -sr * -sy, cr * sp * sy + -sr * cy, cr * cp);
-    (forward, right, up)
-}
+pub use crate::pm::math::angle_vectors;
 
 /// `AngleVectorsTranspose`.
 pub fn angle_vectors_transpose(angles: Vec3) -> (Vec3, Vec3, Vec3) {
@@ -860,16 +854,11 @@ pub fn angle_vectors_transpose(angles: Vec3) -> (Vec3, Vec3, Vec3) {
     (forward, right, up)
 }
 
-/// Sine and cosine of yaw, pitch and roll, computed in double as the original does.
+/// Sine and cosine of yaw, pitch and roll.
 fn sines(angles: Vec3) -> (f32, f32, f32, f32, f32, f32) {
-    let sc = |degrees: f32| {
-        let angle = (f64::from(degrees) * (std::f64::consts::PI * 2.0 / 360.0)) as f32;
-        let angle = f64::from(angle);
-        (angle.sin() as f32, angle.cos() as f32)
-    };
-    let (sy, cy) = sc(angles.y);
-    let (sp, cp) = sc(angles.x);
-    let (sr, cr) = sc(angles.z);
+    let (sy, cy) = sin_cos_deg(angles.y);
+    let (sp, cp) = sin_cos_deg(angles.x);
+    let (sr, cr) = sin_cos_deg(angles.z);
     (sy, cy, sp, cp, sr, cr)
 }
 

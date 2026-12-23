@@ -52,8 +52,8 @@ pub use net_graph::{
 };
 pub use precache::{PrecacheEntry, PrecacheTables};
 pub use predict::{
-    LocalState, PlayerPose, PredictInputs, PredictSettings, PredictedSound, Prediction,
-    PredictionCheck, Predictor, WeaponState, split_usercmd,
+    CrosshairBody, LocalState, PlayerPose, PredictInputs, PredictSettings, PredictedSound,
+    Prediction, PredictionCheck, Predictor, WeaponState, split_usercmd,
 };
 pub use rcon::{RconClient, RconClientState};
 pub use resources::{

@@ -10,6 +10,7 @@ use egui::{
     TextureHandle, Vec2,
 };
 
+use crate::ui::SizedArea;
 use crate::ui::vgui_theme::{VguiPalette, paint_vgui_bevel};
 use crate::ui::vgui2::VguiRuntime;
 
@@ -202,7 +203,7 @@ impl ConsoleUi {
         egui::Area::new(egui::Id::unique("cs16_vgui_console"))
             .order(egui::Order::Foreground)
             .fixed_pos(win_rect.min)
-            .show(ctx, |ui| {
+            .show_sized(ctx, win_rect.size(), |ui| {
                 ui.set_min_size(win_rect.size());
                 let painter = ui.painter();
 
@@ -849,7 +850,7 @@ impl ConsoleUi {
                     egui::Area::new(egui::Id::unique("cs16_vgui_console_completion"))
                         .order(egui::Order::Tooltip)
                         .fixed_pos(popup_pos)
-                        .show(ctx, |ui| {
+                        .show_sized(ctx, Vec2::new(popup_w, popup_h), |ui| {
                             let (popup_rect, _) =
                                 ui.allocate_exact_size(Vec2::new(popup_w, popup_h), Sense::hover());
                             let p = ui.painter();

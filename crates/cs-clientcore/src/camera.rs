@@ -315,9 +315,8 @@ impl CameraState {
     /// The view origin and angles `V_CalcNormalRefdef` derives from the camera: the eye moved
     /// `ofs[2]` units backwards along the camera angles, looking along them.
     pub fn view_from_eye(&self, eye: [f32; 3]) -> ([f32; 3], [f32; 3]) {
-        let (sp, cp) = self.ofs[0].to_radians().sin_cos();
-        let (sy, cy) = self.ofs[1].to_radians().sin_cos();
-        let forward = [cp * cy, cp * sy, -sp];
+        let angles = glam::Vec3::new(self.ofs[0], self.ofs[1], 0.0);
+        let forward = cs_pm::pm::math::angle_vectors(angles).0;
         let d = self.ofs[2];
         (
             [

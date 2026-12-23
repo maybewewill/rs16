@@ -7,6 +7,7 @@ use cs_cvar::CVarRegistry;
 use cs_vfs::Vfs;
 use egui::{Color32, Key, Pos2, Rect, Sense, Stroke, Vec2};
 
+use crate::ui::SizedArea;
 use crate::ui::vgui2::VguiTextDrawOpts;
 use crate::ui::vgui2::runtime::{VguiRuntime, scheme_color_or};
 
@@ -238,7 +239,7 @@ impl CommandMenuUi {
             egui::Area::new(egui::Id::unique(("cs16_command_menu_col", depth)))
                 .order(egui::Order::Foreground)
                 .fixed_pos(panel_rect.min)
-                .show(ctx, |ui| {
+                .show_sized(ctx, panel_rect.size(), |ui| {
                     ui.allocate_exact_size(panel_rect.size(), Sense::hover());
                     let p = ui.painter();
                     p.rect_filled(panel_rect, 0.0, bg_col);

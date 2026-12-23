@@ -400,9 +400,7 @@ fn gap_061_vban_and_vmodenable_drive_req_state_and_voice_mask() {
     // The client core answers `ReqState` with `VModEnable` itself (client.dll).
     assert!(req(&b) >= 1, "the server asks the client for VModEnable");
     // The client bans slot 2.
-    b.act(move |game, eng| {
-        game.client_command(eng, a as u8, &["vban".into(), "0x4".into()]);
-    });
+    b.probes[a].core_mut().voice_bans_changed(0x4);
     b.step(80);
     let (rules, ban) = *voice_masks(&b, a).last().expect("a VoiceMask was sent");
     assert_eq!(

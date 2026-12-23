@@ -261,10 +261,10 @@ fn physical_keybinds_work_identically_in_qwerty_and_russian_jcuken() {
     );
     assert_ne!(owned_after_buy & (1 << 28), 0, "player must own AK-47");
 
-    // Verify `local_crosshair_state()` reports live AK-47 weapon id & clip.
-    let (ch_wid, _ch_flags, _ch_ground, _ch_duck, _ch_spd, ch_clip) = st.local_crosshair_state();
-    assert_eq!(ch_wid, 28);
-    assert!(ch_clip > 0);
+    // The crosshair is the AK-47's, and the client predicts the player who holds it.
+    let (ch_wid, ch_shots, ch_body) = st.local_crosshair_state();
+    assert_eq!((ch_wid, ch_shots), (28, 0));
+    assert!(ch_body.is_some_and(|b| b.on_ground()));
 
     // Russian `п` (`KeyG`) drops the AK-47!
     assert!(st.wants_mouse_capture());

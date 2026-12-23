@@ -31,7 +31,7 @@ use cs_proto48::info::InfoString;
 use cs_proto48::messages::{
     MoveVarsMsg, PacketEntitiesMsg, ResourceEntry, ServerInfoMsg, SvcMessage, SvcParseContext,
     WeaponRecords, clc, entity_schema_name, parse_svc_stream_partial, write_clc_cvarvalue2,
-    write_clc_delta, write_clc_fileconsistency, write_clc_move, write_clc_resourcelist,
+    write_clc_delta, write_clc_fileconsistency, write_clc_move_ex, write_clc_resourcelist,
     write_clc_stringcmd, write_clc_voicedata,
 };
 use cs_proto48::netchan::{FRAGMENT_C2S_SIZE, NetChan, SplitPacketAssembler};
@@ -73,6 +73,14 @@ pub const OPCODE_LOG_CAPACITY: usize = 65536;
 /// sign-on number, a file) before the client leaves; any datagram counts while a download
 /// is pending.
 pub const SIGNON_TIMEOUT: f64 = 30.0;
+/// Size of `cls.datagram`.
+const MAX_CLIENT_DATAGRAM: usize = 6000;
+/// Size of the buffer `CL_Move` builds the unreliable part of a packet in.
+const MAX_MOVE_PACKET: usize = 2048;
+/// The longest voice frame a server takes (`SV_ParseVoiceData`).
+const MAX_VOICE_DATA: usize = 4096;
+/// Seconds between two checks of what the game knows about this client's voice settings.
+const VOICE_STATE_INTERVAL: f64 = 1.0;
 /// `#GameUI_ServerConnectionTimeout`: why a server silent for `cl_timeout` seconds is left.
 pub const SERVER_TIMEOUT_REASON: &str = "Connection to server timed out.";
 /// What retail prints at the top right while [`Connection::connection_problem`] (hw.dll
@@ -88,6 +96,17 @@ const NOTIFY_SLOTS: usize = 32;
 const CONNECTION_PROBLEM_SECS: f64 = 15.0;
 /// The longest frame, in seconds (hw.dll `0x101d43d0`).
 const MAX_FRAMETIME: f64 = 0.25;
+/// Where a frame runs the prediction (`Host_Frame`, hw.dll `0x101d43d0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    /// `CL_Move`: the new command, before anything is read.
+    Move,
+    /// A packet was read: the check against it.
+    Packet,
+    /// `CL_RedoPrediction`, after the last packet.
+    Redo,
+}
+
 /// The smallest error `cl_showerror` prints.
 const SHOWN_ERROR: f32 = 0.5;
 /// `CL_UPDATE_MASK`: the commands that may be unanswered.
@@ -288,8 +307,11 @@ pub struct Connection<T: PacketTransport> {
     history: VecDeque<(u32, GoldSrcUserCmd)>,
     /// `cl.last_command_sequence`: the sequence of the last packet sent.
     last_sent_sequence: u32,
-    /// Queued outgoing voice payloads (`clc_voicedata`) written into unreliable datagrams.
-    pending_voice: VecDeque<Vec<u8>>,
+    /// `cls.datagram`: unreliable messages (voice, `vban`) that ride behind the next `clc_move`.
+    datagram: Vec<u8>,
+    /// `datagram` holds a `clc_voicedata`.
+    voice_queued: bool,
+    voice: VoiceStatus,
     /// Most recent command taken from the queue; repeated with `msec = 0` when the queue is empty.
     last_cmd: GoldSrcUserCmd,
     /// Low byte of the netchan sequence of the last entity update.
@@ -400,7 +422,9 @@ impl<T: PacketTransport> Connection<T> {
             cmd_queue: VecDeque::new(),
             history: VecDeque::new(),
             last_sent_sequence: 0,
-            pending_voice: VecDeque::new(),
+            datagram: Vec::new(),
+            voice_queued: false,
+            voice: VoiceStatus::default(),
             last_cmd: GoldSrcUserCmd::default(),
             last_entity_seq: None,
             files: Box::new(AllFilesPresent),
@@ -521,7 +545,7 @@ impl<T: PacketTransport> Connection<T> {
             self.begin_frame(now);
             self.receive(now);
             self.send_due(now);
-            self.run_prediction(now);
+            self.run_prediction(now, Pass::Move);
         }
     }
 
@@ -532,20 +556,16 @@ impl<T: PacketTransport> Connection<T> {
     pub fn pump_send(&mut self, now: f64) {
         self.begin_frame(now);
         self.send_due(now);
-        self.run_prediction(now);
+        self.run_prediction(now, Pass::Move);
     }
 
     /// The second half, after the server's frame: what it answered, and the prediction from it
-    /// when it is a new frame (hw.dll `0x101ac270`).
+    /// when there was a packet (`CL_RedoPrediction`, hw.dll `0x101ac270`).
     pub fn pump_read(&mut self, now: f64) {
+        let before = self.chan.as_ref().map(|c| c.incoming_sequence);
         self.receive(now);
-        let new_frame = self.frames.valid_sequence == 0
-            || self
-                .frames
-                .current_frame()
-                .is_none_or(|f| !self.predict.has_checked(f.sequence));
-        if new_frame {
-            self.run_prediction(now);
+        if self.chan.as_ref().map(|c| c.incoming_sequence) != before {
+            self.run_prediction(now, Pass::Redo);
         }
     }
 
@@ -555,6 +575,10 @@ impl<T: PacketTransport> Connection<T> {
         // `Cbuf_Execute` of the new frame: a `wait` of the last one ends here.
         self.cbuf_wait = false;
         self.run_cbuf();
+        // `CVoiceStatus::Frame` (client.dll `0x1006e0e0`).
+        if self.state == ConnState::InGame && now - self.voice.checked_at > VOICE_STATE_INTERVAL {
+            self.sync_voice_state(false);
+        }
         // The clock the prediction stamps new commands with.
         self.predict.set_now(now);
     }
@@ -571,6 +595,7 @@ impl<T: PacketTransport> Connection<T> {
             self.stats.largest_datagram = self.stats.largest_datagram.max(data.len());
             self.stats.last_datagram = data.len();
             self.handle_datagram(&data, now);
+            self.run_prediction(now, Pass::Packet);
         }
 
         while self.frame_times.front().is_some_and(|&t| t <= now - 1.0) {
@@ -642,8 +667,8 @@ impl<T: PacketTransport> Connection<T> {
         self.frames.paused
     }
 
-    /// `CL_PredictMovement`, once per pump, after the packets were read and the commands sent.
-    fn run_prediction(&mut self, now: f64) {
+    /// The prediction's part of a [`Pass`].
+    fn run_prediction(&mut self, now: f64, pass: Pass) {
         if self.state != ConnState::InGame {
             return;
         }
@@ -653,7 +678,11 @@ impl<T: PacketTransport> Connection<T> {
         let (ack, outgoing) = (chan.incoming_acknowledged, chan.outgoing_sequence);
         self.predict.apply_cvars(&self.cvars);
         self.predict.set_paused(self.frames.paused);
-        let poses = predict::player_poses(&mut self.frames);
+        let poses = if pass == Pass::Packet {
+            Vec::new()
+        } else {
+            predict::player_poses(&mut self.frames)
+        };
         let movevars = self
             .movevars
             .as_ref()
@@ -679,8 +708,12 @@ impl<T: PacketTransport> Connection<T> {
             remote_is_local: frames.settings.remote_is_local,
             intermission: false,
         };
-        let checked = self.predict.update(&inputs);
-        // `CL_CheckPredictionError` (hw.dll `0x101ac270`).
+        let checked = match pass {
+            Pass::Packet => self.predict.packet(&inputs),
+            Pass::Move => self.predict.update(&inputs),
+            Pass::Redo => self.predict.redo(&inputs),
+        };
+        // `CL_CheckPredictionError` (hw.dll `0x101ab510`).
         if let Some(error) = checked.filter(|e| *e > SHOWN_ERROR)
             && self.cvars.float("cl_showerror") != 0.0
         {
@@ -934,15 +967,69 @@ impl<T: PacketTransport> Connection<T> {
         self.queue_reliable(&w.into_bytes());
     }
 
-    /// Queues an encoded `clc_voicedata` frame to be sent in the next unreliable datagram.
+    /// `CL_SendVoice` (hw.dll `0x101d24f0`): a `clc_voicedata` for the next packet, dropped when
+    /// [`MAX_CLIENT_DATAGRAM`] has no room for it.
     pub fn send_voice_data(&mut self, data: &[u8]) {
-        if self.chan.is_none() || data.is_empty() || data.len() > 4096 {
+        if self.chan.is_none() || data.is_empty() || data.len() > MAX_VOICE_DATA {
             return;
         }
-        if self.pending_voice.len() >= 16 {
-            self.pending_voice.pop_front();
+        if data.len() + self.datagram.len() + 3 < MAX_CLIENT_DATAGRAM {
+            let mut w = MsgWriter::new();
+            write_clc_voicedata(&mut w, data);
+            self.datagram.extend_from_slice(&w.into_bytes());
+            self.voice_queued = true;
         }
-        self.pending_voice.push_back(data.to_vec());
+    }
+
+    /// Voice still waits for a packet. The original asks for the recorded voice once per packet,
+    /// so the shell holds newer frames back until this is over.
+    pub fn voice_queued(&self) -> bool {
+        self.voice_queued
+    }
+
+    /// Queues an unreliable string command (`pfnServerCmdUnreliable`).
+    pub fn send_stringcmd_unreliable(&mut self, cmd: &str) {
+        let mut w = MsgWriter::new();
+        write_clc_stringcmd(&mut w, cmd);
+        let bytes = w.into_bytes();
+        if self.chan.is_some() && self.datagram.len() + bytes.len() <= MAX_CLIENT_DATAGRAM {
+            self.datagram.extend_from_slice(&bytes);
+        }
+    }
+
+    /// The players the user muted, one bit per slot. The server hears of it within a second
+    /// ([`sync_voice_state`](Self::sync_voice_state)).
+    pub fn set_voice_bans(&mut self, mask: u32) {
+        self.voice.local_bans = mask;
+    }
+
+    /// The user has just muted or unmuted a player: tells the server now.
+    pub fn voice_bans_changed(&mut self, mask: u32) {
+        self.voice.local_bans = mask;
+        if self.state == ConnState::InGame {
+            self.sync_voice_state(false);
+        }
+    }
+
+    /// `CVoiceStatus::UpdateServerState` (client.dll `0x1006e590`): tells the game what it has
+    /// wrong about `voice_modenable` and the muted players, or both in any case when `forced`.
+    fn sync_voice_state(&mut self, forced: bool) {
+        let enabled = i32::from(self.cvars.float("voice_modenable") != 0.0);
+        if forced || self.voice.mod_enable != Some(enabled) {
+            self.voice.mod_enable = Some(enabled);
+            self.send_stringcmd(&format!("VModEnable {enabled}"));
+        }
+        let present = self
+            .userinfos
+            .iter()
+            .filter(|(_, info)| !info.is_empty())
+            .filter_map(|(&slot, _)| 1u32.checked_shl(u32::from(slot)))
+            .fold(0, |mask, bit| mask | bit);
+        let bans = self.voice.local_bans & present;
+        if forced || self.voice.server_bans & present != bans {
+            self.send_stringcmd_unreliable(&format!("vban {bans:x}"));
+        }
+        self.voice.checked_at = self.now;
     }
 
     fn queue_reliable(&mut self, bytes: &[u8]) {
@@ -1900,6 +1987,7 @@ impl<T: PacketTransport> Connection<T> {
         // one; the rest of that stream is lost (no message boundary), the connection goes on.
         let mut failed = false;
         self.demo_clock = now;
+        self.frames.start_message(incoming.sequence);
         let rec_snap = self.build_demo_info(now);
         let streams = std::iter::once(incoming.payload).chain(incoming.completed_normal_stream);
         for stream in streams {
@@ -1951,12 +2039,25 @@ impl<T: PacketTransport> Connection<T> {
         );
         let req_states = self.fx.hud.req_state_count;
         self.fx.handle(&message, &env);
-        // `ReqState` of the game's voice manager: the client answers with its
-        // `voice_modenable` (`VModEnable <0|1>`, client.dll), without which the game never lets
-        // it hear anybody (`CVoiceGameMgr::ClientCommand`).
+        // `ReqState` of the game's voice manager: without the answer the game never lets the
+        // client hear anybody (`CVoiceGameMgr::ClientCommand`).
         if self.fx.hud.req_state_count != req_states {
-            let enabled = self.cvars.float("voice_modenable") != 0.0;
-            self.send_stringcmd(&format!("VModEnable {}", u8::from(enabled)));
+            self.sync_voice_state(true);
+        }
+        if let SvcMessage::UserMsg {
+            decoded:
+                CsUserMsg::VoiceMask {
+                    server_banned_mask,
+                    server_mod_enable,
+                    ..
+                },
+            ..
+        } = &message
+        {
+            // client.dll `0x1006ead0`. The game sends no third field, so the read of it fails and
+            // `VModEnable` goes out again at the next check.
+            self.voice.server_bans = *server_banned_mask as u32;
+            self.voice.mod_enable = server_mod_enable.map(i32::from);
         }
 
         let signon = self.state == ConnState::Signon;
@@ -2349,7 +2450,12 @@ impl<T: PacketTransport> Connection<T> {
         self.cmd_queue.clear();
         self.history.clear();
         self.last_sent_sequence = 0;
-        self.pending_voice.clear();
+        self.datagram.clear();
+        self.voice_queued = false;
+        self.voice = VoiceStatus {
+            local_bans: self.voice.local_bans,
+            ..VoiceStatus::default()
+        };
         self.view_angle_updates.clear();
         self.view_entity = None;
         self.last_entity_seq = None;
@@ -2477,11 +2583,12 @@ impl<T: PacketTransport> Connection<T> {
                 .map(|(_, cmd)| cmd.clone())
                 .collect();
             let mut mv = MsgWriter::new();
-            write_clc_move(
+            write_clc_move_ex(
                 &mut mv,
                 schema,
                 chan.outgoing_sequence,
                 self.packet_loss,
+                self.cvars.float("voice_loopback") != 0.0,
                 (cmds_newest_first.len() - new) as u8,
                 &cmds_newest_first,
             );
@@ -2501,9 +2608,12 @@ impl<T: PacketTransport> Connection<T> {
         {
             write_clc_delta(&mut unreliable, seq);
         }
-        while let Some(vdata) = self.pending_voice.pop_front() {
-            write_clc_voicedata(&mut unreliable, &vdata);
+        // All of it or nothing; what does not fit is lost.
+        if self.datagram.len() + unreliable.as_slice().len() <= MAX_MOVE_PACKET {
+            unreliable.write_bytes(&self.datagram);
         }
+        self.datagram.clear();
+        self.voice_queued = false;
         let outgoing_seq = chan.outgoing_sequence;
         let packet = match self.withheld_reliable_ack {
             Some(ack) => {
@@ -2529,6 +2639,17 @@ impl<T: PacketTransport> Connection<T> {
             cmdrate,
         );
     }
+}
+
+/// `CVoiceStatus` (client.dll): what the game was told and what it last said of this client.
+#[derive(Debug, Clone, Default)]
+struct VoiceStatus {
+    /// The `voice_modenable` the game knows; `None` when it has to be told.
+    mod_enable: Option<i32>,
+    /// `m_ServerBannedPlayers`.
+    server_bans: u32,
+    local_bans: u32,
+    checked_at: f64,
 }
 
 /// The local weapon facts the shell supplies to the weapon events.
@@ -2976,6 +3097,99 @@ mod fx_tests {
         assert_eq!(conn.chan.as_ref().unwrap().outgoing_sequence, 17);
         assert_eq!(conn.net_graph().outgoing_sample(15).bytes, 0);
         assert!((100..400).contains(&conn.net_graph().outgoing_sample(16).bytes));
+    }
+
+    #[test]
+    fn voice_waits_in_the_client_datagram_and_goes_whole_or_not_at_all() {
+        let mut conn = connection();
+        conn.chan = Some(NetChan::new(FRAGMENT_C2S_SIZE));
+        let bytes = |conn: &Connection<_>| {
+            let seq = conn.chan.as_ref().unwrap().outgoing_sequence - 1;
+            conn.net_graph().outgoing_sample(seq).bytes
+        };
+        // The first packets have fewer backup commands.
+        for i in 0..4 {
+            conn.send_netchan_packet(0.5 + 0.1 * f64::from(i));
+        }
+        let empty = bytes(&conn);
+        conn.send_voice_data(&[7; 100]);
+        assert!(conn.voice_queued());
+        conn.send_netchan_packet(1.1);
+        assert_eq!(bytes(&conn), empty + 103);
+        assert!(!conn.voice_queued() && conn.datagram.is_empty());
+        // The packet has 2048 bytes for moves and datagram together, after a header of 8.
+        let room = 2048 - (empty as usize - 8) - 3;
+        conn.send_voice_data(&vec![7; room]);
+        conn.send_netchan_packet(1.2);
+        assert_eq!(bytes(&conn), 8 + 2048);
+        conn.send_voice_data(&vec![7; room + 1]);
+        conn.send_netchan_packet(1.3);
+        assert_eq!(
+            bytes(&conn),
+            empty,
+            "too long: lost with everything beside it"
+        );
+        assert!(conn.datagram.is_empty());
+        // `cls.datagram` has 6000 bytes; a frame that does not fit is the one that is lost.
+        conn.send_voice_data(&[7; 4000]);
+        conn.send_voice_data(&[7; 1994]);
+        assert_eq!(conn.datagram.len(), 4003);
+        conn.send_voice_data(&[7; 1993]);
+        assert_eq!(conn.datagram.len(), 5999);
+        conn.send_voice_data(&[7; 4097]);
+        assert_eq!(conn.datagram.len(), 5999);
+    }
+
+    #[test]
+    fn the_game_is_told_of_voice_modenable_and_mutes_when_it_has_them_wrong() {
+        let mut conn = connection();
+        conn.chan = Some(NetChan::new(FRAGMENT_C2S_SIZE));
+        conn.state = ConnState::InGame;
+        let vban = |text: &str| {
+            let mut w = MsgWriter::new();
+            write_clc_stringcmd(&mut w, text);
+            w.into_bytes()
+        };
+        let reliable = |conn: &Connection<_>| conn.chan.as_ref().unwrap().pending_reliable_bytes();
+        let mask = |banned: i32| SvcMessage::UserMsg {
+            id: 146,
+            name: "VoiceMask".to_string(),
+            decoded: CsUserMsg::VoiceMask {
+                audible_mask: 0,
+                server_banned_mask: banned,
+                server_mod_enable: None,
+            },
+        };
+        for slot in [0, 2] {
+            conn.userinfos.insert(slot, "\\name\\x".to_string());
+        }
+        conn.begin_frame(1.0);
+        assert_eq!(reliable(&conn), 0, "the first check comes after a second");
+        conn.begin_frame(1.01);
+        let one = reliable(&conn);
+        assert_eq!(one, "VModEnable 1".len() + 2);
+        assert!(conn.datagram.is_empty(), "no mutes on either side");
+        conn.begin_frame(3.0);
+        assert_eq!(reliable(&conn), one, "the game knows");
+        // Slot 5 is empty: only the player that is there counts.
+        conn.set_voice_bans(0b10_0100);
+        conn.begin_frame(4.0);
+        assert!(conn.datagram.is_empty(), "exactly a second is not enough");
+        conn.begin_frame(4.1);
+        assert_eq!(conn.datagram, vban("vban 4"));
+        conn.datagram.clear();
+        conn.handle_svc(mask(4), 4.2);
+        conn.begin_frame(5.2);
+        assert!(conn.datagram.is_empty(), "the server confirmed the mute");
+        // The mask has no third field, so `VModEnable` goes out again.
+        assert_eq!(reliable(&conn), 2 * one);
+        // `ReqState` asks for both, whatever they are.
+        conn.sync_voice_state(true);
+        assert_eq!(reliable(&conn), 3 * one);
+        assert_eq!(conn.datagram, vban("vban 4"));
+        conn.datagram.clear();
+        conn.voice_bans_changed(0);
+        assert_eq!(conn.datagram, vban("vban 0"), "unmuting does not wait");
     }
 
     #[test]

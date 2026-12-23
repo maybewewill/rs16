@@ -12,6 +12,7 @@ use egui::{
 
 use super::font_atlas::VguiTextDrawOpts;
 use super::runtime::{VguiRuntime, VguiUiSound};
+use crate::ui::SizedArea;
 use crate::ui::vgui_theme::{VguiPalette, paint_vgui_bevel};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1034,7 +1035,7 @@ pub fn draw_tracker_combo_box_rect(
         let area_resp = egui::Area::new(open_id.with("popup"))
             .order(egui::Order::Tooltip)
             .fixed_pos(popup_rect.min)
-            .show(tc.ctx, |ui| {
+            .show_sized(tc.ctx, popup_rect.size(), |ui| {
                 egui::Frame::NONE
                     .fill(tc.palette.control_bg)
                     .stroke(Stroke::new(1.0, tc.palette.border_dark))

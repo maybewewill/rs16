@@ -16,7 +16,7 @@ fn server_voice_init_relay_vban_and_enable_flag() {
     assert!(
         a.messages().iter().any(|m| matches!(
             m,
-            SvcMessage::VoiceInit { codec, quality } if codec == "voice_opus" && *quality == 3
+            SvcMessage::VoiceInit { codec, quality } if codec.is_empty() && *quality == 0
         )),
         "spawn tail must advertise sv_voicecodec and sv_voicequality"
     );
@@ -162,12 +162,12 @@ fn gap_002_vban_goes_to_the_game_when_it_keeps_the_masks() {
     assert!(
         h.server
             .game()
-            .commands
+            .voice_commands
             .iter()
             .any(|c| c.first().map(String::as_str) == Some("vban")
                 && c.get(1).map(String::as_str) == Some("2")),
         "{:?}",
-        h.server.game().commands
+        h.server.game().voice_commands
     );
 }
 
@@ -226,4 +226,40 @@ fn gap_002_the_speaker_is_sent_an_empty_frame_of_its_own_even_when_nobody_listen
             .iter()
             .any(|e| format!("{e:?}").starts_with("Data"))
     );
+}
+
+#[test]
+fn voice_loopback_brings_the_speaker_its_own_voice() {
+    let mut h = Harness::with_game(4, TestGame::default());
+    let mut a = h.add_probe("Alice");
+    let mut b = h.add_probe("Bob");
+    h.step(&mut [&mut a, &mut b], 200);
+    a.core_mut().set_cvar("voice_loopback", "1");
+    h.step(&mut [&mut a, &mut b], 10);
+    a.clear_messages();
+    a.core_mut().send_voice_data(&[1, 2, 3]);
+    b.core_mut().send_voice_data(&[4, 5]);
+    h.step(&mut [&mut a, &mut b], 10);
+    let frames = |p: &cs_probe::ProbeClient<_>| -> Vec<(u8, Vec<u8>)> {
+        p.messages()
+            .iter()
+            .filter_map(|m| match m {
+                SvcMessage::VoiceData { player_slot, data } => Some((*player_slot, data.clone())),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut own = frames(&a);
+    own.sort();
+    assert_eq!(own, [(0, vec![1, 2, 3]), (1, vec![4, 5])]);
+    let mut other = frames(&b);
+    other.sort();
+    assert_eq!(other, [(0, vec![1, 2, 3]), (1, vec![])]);
+    // Off again with the next move.
+    a.core_mut().set_cvar("voice_loopback", "0");
+    h.step(&mut [&mut a, &mut b], 10);
+    a.clear_messages();
+    a.core_mut().send_voice_data(&[6]);
+    h.step(&mut [&mut a, &mut b], 10);
+    assert_eq!(frames(&a), [(0, vec![])]);
 }

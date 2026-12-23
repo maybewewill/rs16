@@ -179,6 +179,8 @@ pub struct EmitResult {
     pub entities: Vec<VisibleEntity>,
     /// The local player has `EF_MUZZLEFLASH`: the view model flashes too.
     pub view_muzzleflash: bool,
+    /// The newest frame cannot be drawn: no entity and no temporary entity is in the picture.
+    pub no_frame: bool,
 }
 
 // ---- quaternions ------------------------------------------------------------------------

@@ -9,10 +9,10 @@ use std::sync::Arc;
 
 use cs_clientcore::cvars::sort_userinfo;
 use cs_clientcore::events::FiredEvent;
-use cs_clientcore::hud::HudState;
+use cs_clientcore::hud::{ClientEffects, HudState};
 use cs_clientcore::{
-    ConnState, Connection, ConnectionConfig, ConsoleCommand, DemoPlayer, SoundCommand,
-    ViewAngleUpdate, VoiceEvent,
+    ConnState, Connection, ConnectionConfig, ConsoleCommand, CrosshairBody, DemoPlayer,
+    SoundCommand, ViewAngleUpdate, VoiceEvent,
 };
 use cs_cvar::CVarRegistry;
 use cs_local::{LocalGame, LocalOptions};
@@ -30,7 +30,9 @@ use cs_client::view::{FrameView, MapFxWorld, ViewBuilder, ViewInputs};
 /// The port a server listens on when the address has none.
 pub const DEFAULT_PORT: u16 = 27015;
 /// The shell cvars [`Session::sync_cvars`] copies to the connection besides the userinfo.
-const MIRRORED_CVARS: [&str; 25] = [
+const MIRRORED_CVARS: [&str; 27] = [
+    "voice_modenable",
+    "voice_loopback",
     "cl_cmdrate",
     "cl_cmdbackup",
     "cl_timeout",
@@ -473,6 +475,20 @@ impl Session {
         with_conn_mut!(self, c => c.send_voice_data(data), else ());
     }
 
+    /// Recorded voice still waits for a packet.
+    pub fn voice_queued(&self) -> bool {
+        with_conn!(self, c => c.voice_queued(), else false)
+    }
+
+    /// The players the user muted; `now` when the user has just changed it.
+    pub fn set_voice_bans(&mut self, mask: u32, now: bool) {
+        with_conn_mut!(self, c => if now {
+            c.voice_bans_changed(mask);
+        } else {
+            c.set_voice_bans(mask);
+        }, else ());
+    }
+
     pub fn with_hud<R>(&self, f: impl FnOnce(&HudState) -> R) -> Option<R> {
         match &self.kind {
             Kind::Demo { player, .. } => Some(f(player.hud())),
@@ -599,35 +615,21 @@ impl Session {
         }, else 0.0)
     }
 
-    /// Crosshair inputs from prediction & HUD state:
-    /// `(weapon_id, weapon_flags, on_ground, ducking, speed_2d, clip)`.
-    pub fn local_crosshair_state(&self) -> (u8, u32, bool, bool, f32, i32) {
+    /// What the crosshair is drawn from: the weapon the server named last (`CurWeapon`), how
+    /// often the own guns fired, and the body, `None` when nothing was predicted.
+    pub fn local_crosshair_state(&self) -> (u8, u32, Option<CrosshairBody>) {
+        let state = |fx: &ClientEffects| {
+            let weapon = fx.hud.current_weapon.map_or(0, |w| w.weapon_id);
+            (weapon, fx.local_shots)
+        };
+        if let Kind::Demo { player, .. } = &self.kind {
+            let (weapon, shots) = state(player.fx());
+            return (weapon, shots, None);
+        }
         with_conn!(self, c => {
-            let p = c.predictor().prediction();
-            let cur_hud = c.fx().hud.current_weapon;
-            let wid = if p.predicted && p.weapon.weapon_id > 0 {
-                p.weapon.weapon_id as u8
-            } else {
-                cur_hud.map_or(0, |w| w.weapon_id)
-            };
-            let wstate = p
-                .weapon
-                .weapons
-                .get(&wid)
-                .map_or(0, |w| w.m_i_weapon_state as u32);
-            let clip = p
-                .weapon
-                .weapons
-                .get(&wid)
-                .map(|w| w.m_i_clip)
-                .or_else(|| cur_hud.map(|w| i32::from(w.clip)))
-                .unwrap_or(0);
-            let cd = c.client_data();
-            let on_ground = p.onground >= 0 || cd.is_some_and(|d| (d.flags & 0x200) != 0);
-            let ducking = (p.flags & 0x4000) != 0 || cd.is_some_and(|d| (d.flags & 0x4000) != 0);
-            let spd = Vec3::new(p.simvel.x, p.simvel.y, 0.0).length();
-            (wid, wstate, on_ground, ducking, spd, clip)
-        }, else (0, 0, true, false, 0.0, 0))
+            let (weapon, shots) = state(c.fx());
+            (weapon, shots, c.predictor().crosshair_body())
+        }, else (0, 0, None))
     }
 
     /// What [`crate::pitch_drift`] needs of the own player; `None` in a demo, before the first
@@ -1298,9 +1300,11 @@ mod tests {
             demo.advance(0.05);
             let _ = demo.build_view(angles, &demo_inputs(demo.now()));
         }
-        let mid_t = demo.now();
-        demo.demo_player_mut().unwrap().seek(mid_t * 0.5);
-        assert!(demo.now() <= mid_t * 0.5 + 1e-4);
+        // The position in the demo; `now` is the time of the game that was recorded.
+        let player = demo.demo_player_mut().unwrap();
+        let mid_t = player.current_time();
+        player.seek(mid_t * 0.5);
+        assert!(player.current_time() <= mid_t * 0.5 + 1e-4);
         let report = demo
             .demo_player_mut()
             .unwrap()
@@ -1374,7 +1378,10 @@ mod tests {
         // The demo is playable and decodes entities without any frame from before `record`.
         let mut player = cs_clientcore::DemoPlayer::from_bytes(&bytes).expect("playable");
         assert!(!player.map_name().is_empty());
-        player.advance(0.5);
+        // The clock of the demo starts again with a section, so it takes more than one frame.
+        for _ in 0..50 {
+            player.advance(0.01);
+        }
         let frame = player.frames().current_frame().expect("a decoded frame");
         assert!(
             !frame.entities.is_empty(),

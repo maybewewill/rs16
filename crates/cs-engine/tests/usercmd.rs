@@ -657,3 +657,30 @@ fn a_non_zero_impulse_is_stored_and_a_zero_keeps_it() {
     drive(&mut h, &mut probe, &other, 3);
     assert_eq!(impulse_of(&h), 100);
 }
+
+/// hw.dll `0x1021b030`: the view and the buttons are the newest command's before the first
+/// command of the packet runs, and at the end the animation is not ahead of the frame.
+#[test]
+fn the_newest_view_is_set_before_the_first_command_runs() {
+    let mut h = Harness::new(4);
+    let mut probe = joined(&mut h, "Player");
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.server.game_mut().usercmd_hook.set(move |eng, slot| {
+        let v = eng.ent_mut(eng.client_edict(slot)).expect("player");
+        // The test game leaves the angles alone, so this is what the packet set.
+        let _ = tx.send(v.v_angle.y);
+        v.animtime = 1.0e6;
+    });
+    for yaw in [30.0, 60.0] {
+        let mut cmd = forward(10);
+        cmd.viewangles.y = yaw;
+        probe.queue_cmd(cmd);
+    }
+    h.step(&mut [&mut probe], 3);
+    let seen: Vec<f32> = rx.try_iter().collect();
+    assert!(seen.len() >= 2, "{seen:?}");
+    assert!((seen[0] - 60.0).abs() < 0.01, "{seen:?}");
+    let edicts = h.server.edicts();
+    let player = edicts.get(edicts.client(0)).expect("player");
+    assert!(player.vars.animtime < 1.0e5, "{}", player.vars.animtime);
+}

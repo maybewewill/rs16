@@ -227,11 +227,11 @@ fn gap_002_vban_is_the_games_mute_and_reaches_the_clients_voice_mask() {
     t.step(SETTLE);
     assert_eq!(t.talk(1), [0, 2, 3]);
     // Slot 0 mutes slot 1 (bit 1): it hears everybody else, not slot 1.
-    t.probe(0).send_stringcmd("vban 2");
+    t.probe(0).core_mut().voice_bans_changed(2);
     t.step(SETTLE);
     assert_eq!(t.talk(1), [2, 3]);
     assert_eq!(t.talk(2), [0, 1, 3]);
-    t.probe(0).send_stringcmd("vban 0");
+    t.probe(0).core_mut().voice_bans_changed(0);
     t.step(SETTLE);
     assert_eq!(t.talk(1), [0, 2, 3]);
 }
@@ -241,10 +241,10 @@ fn gap_002_a_client_that_says_voice_modenable_0_hears_nobody() {
     let mut t = table();
     t.b.run(|_, eng| eng.set_cvar("sv_alltalk", "1"));
     t.step(SETTLE);
-    t.probe(2).send_stringcmd("VModEnable 0");
+    t.probe(2).core_mut().set_cvar("voice_modenable", "0");
     t.step(SETTLE);
     assert_eq!(t.talk(0), [1, 3]);
-    t.probe(2).send_stringcmd("VModEnable 1");
+    t.probe(2).core_mut().set_cvar("voice_modenable", "1");
     t.step(SETTLE);
     assert_eq!(t.talk(0), [1, 2, 3]);
 }
@@ -264,7 +264,7 @@ fn gap_002_the_clients_are_told_their_voice_mask() {
     t.b.run(|_, eng| eng.set_cvar("sv_alltalk", "0"));
     t.step(SETTLE);
     t.probe(0).clear_messages();
-    t.probe(0).send_stringcmd("vban 4");
+    t.probe(0).core_mut().voice_bans_changed(4);
     t.step(SETTLE);
     // `VoiceMask`: what slot 0 can hear (itself, slots 1 and 3: its team) and what it banned.
     let masks: Vec<(u32, u32)> = t

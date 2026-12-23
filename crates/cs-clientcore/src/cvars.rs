@@ -112,6 +112,7 @@ impl ClientCvars {
             ("cl_nopred", "0", 0),
             // `voice_modenable` (client.dll): answered to the game's `ReqState`.
             ("voice_modenable", "1", CVAR_ARCHIVE),
+            ("voice_loopback", "0", 0),
             ("cl_nosmooth", "0", CVAR_ARCHIVE),
             ("cl_smoothtime", "0.1", CVAR_ARCHIVE),
             ("cl_showerror", "0", 0),

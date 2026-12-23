@@ -253,6 +253,8 @@ pub struct TestGame {
     pub late_precache: Option<Result<u16, PrecacheError>>,
     /// Every `argv` received by `client_command`.
     pub commands: Vec<Vec<String>>,
+    /// `VModEnable` and `vban`: the client reports its voice settings by itself.
+    pub voice_commands: Vec<Vec<String>>,
     /// Every `argv` received by `server_command`.
     pub server_commands: Vec<Vec<String>>,
     /// Every `random_seed` received by `run_usercmd`, in call order.
@@ -614,6 +616,13 @@ impl GameDll for TestGame {
     }
 
     fn client_command(&mut self, eng: &mut EngineApi<'_>, slot: u8, argv: &[String]) {
+        if argv
+            .first()
+            .is_some_and(|c| c == "VModEnable" || c == "vban")
+        {
+            self.voice_commands.push(argv.to_vec());
+            return;
+        }
         self.client_command_calls += 1;
         if argv.first().is_some_and(|c| c == "flood") {
             // `svc_nop` bytes: harmless if they ever reached the client.

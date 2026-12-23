@@ -94,11 +94,14 @@ pub fn ideal_pitch(
     scale: f32,
     mut ground: impl FnMut(Vec3, Vec3) -> Option<f32>,
 ) -> Option<f32> {
-    let (sin, cos) = yaw_deg.to_radians().sin_cos();
+    // hw.dll has its own arithmetic here, not that of `AngleVectors`.
+    let half_turns = f64::from(yaw_deg) * std::f64::consts::PI;
+    let (sin, cos) = f64::from(((half_turns + half_turns) / 360.0) as f32).sin_cos();
+    let (sin, cos) = (sin as f32, cos as f32);
     let mut z = [0.0f32; 6];
     for (i, z) in z.iter_mut().enumerate() {
-        let ahead = (i + 3) as f32 * 12.0;
-        let top = eye + Vec3::new(cos * ahead, sin * ahead, 0.0);
+        let steps = (i + 3) as f32;
+        let top = eye + Vec3::new(steps * cos * 12.0, steps * sin * 12.0, 0.0);
         *z = ground(top, top - Vec3::Z * 160.0)?;
     }
     let (mut dir, mut steps) = (0, 0);

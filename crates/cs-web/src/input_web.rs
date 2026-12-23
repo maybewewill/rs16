@@ -718,7 +718,7 @@ impl WebInputState {
         speeds: &MoveSpeeds,
         yaw_speed_deg: f32,
     ) -> GoldSrcUserCmd {
-        let dt_f32 = (dt_secs as f32).clamp(0.0, 0.1);
+        let dt_f32 = (dt_secs as f32).clamp(0.0, cs_local::MAX_FRAME_SECS as f32);
         if self.gamepad_axes[2] != 0.0 || self.gamepad_axes[3] != 0.0 {
             camera.yaw_deg =
                 (camera.yaw_deg - self.gamepad_axes[2] * yaw_speed_deg * dt_f32).rem_euclid(360.0);

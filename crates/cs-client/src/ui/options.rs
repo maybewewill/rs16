@@ -22,6 +22,7 @@ use cs_cvar::CVarRegistry;
 use cs_vfs::Vfs;
 use egui::{Color32, CornerRadius, Pos2, Rect, ScrollArea, Sense, Stroke, TextureHandle, Vec2};
 
+use crate::ui::SizedArea;
 use crate::ui::parse_rgb;
 use crate::ui::vgui_theme::VguiPalette;
 use crate::ui::vgui2::{
@@ -901,7 +902,7 @@ impl OptionsUi {
         egui::Area::new(egui::Id::unique("cs16_vgui_options"))
             .order(egui::Order::Foreground)
             .fixed_pos(dlg_rect.min)
-            .show(ctx, |ui| {
+            .show_sized(ctx, dlg_rect.size(), |ui| {
                 ui.allocate_exact_size(dlg_rect.size(), Sense::hover());
                 let p = ui.painter();
                 p.rect_filled(dlg_rect, CornerRadius::ZERO, tc.palette.control_bg);
@@ -2899,7 +2900,7 @@ impl OptionsUi {
         egui::Area::new(egui::Id::unique("cs16_vgui_options_advanced"))
             .order(egui::Order::Foreground)
             .fixed_pos(dlg_min)
-            .show(ctx, |ui| {
+            .show_sized(ctx, dlg_rect.size(), |ui| {
                 ui.allocate_exact_size(dlg_rect.size(), Sense::hover());
                 let p = ui.painter();
                 p.rect_filled(dlg_rect, CornerRadius::ZERO, tc.palette.control_bg);
@@ -3054,7 +3055,7 @@ impl OptionsUi {
         egui::Area::new(egui::Id::unique("cs16_vgui_content_control"))
             .order(egui::Order::Foreground)
             .fixed_pos(dlg_min)
-            .show(ctx, |ui| {
+            .show_sized(ctx, dlg_rect.size(), |ui| {
                 ui.allocate_exact_size(dlg_rect.size(), Sense::hover());
                 let p = ui.painter();
                 p.rect_filled(dlg_rect, CornerRadius::ZERO, tc.palette.control_bg);

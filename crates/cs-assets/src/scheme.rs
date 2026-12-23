@@ -935,7 +935,7 @@ const ALL_LANG_PREFIXES: &[&str] = &[
 
 /// Valve VGUI2 `#Token` localization dictionary loaded from `resource/platform_*.txt`,
 /// `resource/valve_*.txt`, `resource/gameui_*.txt`, `servers/serverbrowser_*.txt`,
-/// `resource/cstrike_*.txt`, and `titles.txt` fallback (supports UTF-16LE/BE BOM and UTF-8).
+/// `resource/cstrike_*.txt` (all in UTF-16LE with its mark), and `titles.txt` fallback.
 #[derive(Debug, Default, Clone)]
 pub struct LocalizationTable {
     tokens: HashMap<String, String>,
@@ -964,9 +964,12 @@ impl LocalizationTable {
                 format!("resource/cstrike_{l}.txt"),
             ];
             for path in paths {
-                if let Ok(bytes) = vfs.read_bytes(&path) {
-                    let text = decode_valve_text(&bytes);
-                    tbl.parse_into(&text);
+                // `vgui2.dll` `0x100058a0` refuses a file without the mark of little-endian
+                // UTF-16. Some installations have such a `gameui_russian.txt`: English stays.
+                if let Ok(bytes) = vfs.read_bytes(&path)
+                    && bytes.starts_with(&[0xFF, 0xFE])
+                {
+                    tbl.parse_into(&decode_valve_text(&bytes));
                 }
             }
         };
@@ -1750,6 +1753,33 @@ resource/background/h.tga fit 3584 1344
         assert_eq!(panel.labels.len(), 2);
         assert_eq!(panel.labels[0].text, "SEAL TEAM 6");
         assert_eq!(panel.labels[1].text, "ST-6 description");
+    }
+
+    #[test]
+    fn a_translation_without_the_utf16_mark_is_refused() {
+        let file = |word: &str| format!("\"lang\"\n{{\n\"Tokens\"\n{{\n{word}\n}}\n}}\n");
+        let marked = |word: &str| {
+            let units = file(word);
+            let units = units.encode_utf16().flat_map(u16::to_le_bytes);
+            [0xFF, 0xFE].into_iter().chain(units).collect::<Vec<u8>>()
+        };
+        let vfs = Vfs::from_memory([
+            (
+                "resource/gameui_english.txt".to_string(),
+                marked("\"Quit\" \"Quit\""),
+            ),
+            (
+                "resource/gameui_russian.txt".to_string(),
+                file("\"Quit\" \"Выход\"").into_bytes(),
+            ),
+            (
+                "resource/valve_russian.txt".to_string(),
+                marked("\"Score\" \"Счет\""),
+            ),
+        ]);
+        let texts = LocalizationTable::load_language(&vfs, "russian");
+        assert_eq!(texts.resolve("#Quit"), "Quit");
+        assert_eq!(texts.resolve("#Score"), "Счет");
     }
 
     #[test]

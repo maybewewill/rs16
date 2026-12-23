@@ -235,12 +235,10 @@ fn world_precaches_player_models_and_sounds() {
 
 #[test]
 fn the_world_keys_reach_the_probe_in_the_movevars() {
-    let mut b = Bench::stub(vec![entity(&[
-        ("classname", "worldspawn"),
-        ("skyname", "des"),
-        ("WaveHeight", "16"),
-        ("MaxRange", "8192"),
-    ])]);
+    // As they stand in a map: the parser changes the case of the keys.
+    let mut b = Bench::stub(cs_assets::bsp::parse_entities(
+        r#"{ "classname" "worldspawn" "skyname" "des" "WaveHeight" "16" "MaxRange" "8192" }"#,
+    ));
     let endpoint = b.hub.connect();
     let cfg = ProbeConfig {
         name: "p".to_string(),

@@ -46,8 +46,8 @@ use crate::render::mdl_renderer::{STUDIO_LOOPING, studio_frame, viewmodel_transf
 use crate::render::particles::{BeamSystem, ParticleSystem};
 use crate::render::scene::{
     BrushCollider, EF_NODRAW, EntRenderMode, ModelHandle, ModelKind, ModelRegistry,
-    RENDERFX_DEAD_PLAYER, RenderEntity, SOLID_BSP, SceneFrame, SpriteQuad, ViewBasis,
-    collect_glow_studio_boxes, collect_opaque_brush_colliders, trace_brush_collider,
+    RENDERFX_DEAD_PLAYER, RENDERFX_NO_DISSIPATION, RenderEntity, SOLID_BSP, SceneFrame, SpriteQuad,
+    ViewBasis, collect_glow_studio_boxes, collect_opaque_brush_colliders, trace_brush_collider,
     trace_glow_occlusion_with_studio, trace_retail_shadow,
 };
 use crate::view_effects::{
@@ -480,6 +480,7 @@ impl FrameView {
         self.view_angles_override = None;
         self.inset_pose = None;
         self.map.main = None;
+        self.map.no_world = false;
         self.map.inset = None;
         self.map.icons.clear();
         self.map.cone = None;
@@ -677,6 +678,99 @@ struct CachedSeqMeta {
     events: Vec<MdlSeqEvent>,
 }
 
+/// The boxes of a studio model that `R_StudioCheckBBox` (`hw.dll` `0x101f1ab0`) puts together.
+#[derive(Debug, Clone, Default)]
+struct ModelBoxes {
+    /// `bbmin`/`bbmax` of the header, else `min`/`max`, else 16 units to every side. It is not
+    /// turned with the model.
+    hull: (Vec3, Vec3),
+    /// The box of each sequence, which is.
+    sequences: Vec<(Vec3, Vec3)>,
+}
+
+impl ModelBoxes {
+    fn parse(mdl: &[u8]) -> Option<Self> {
+        let vec = |at: usize| -> Option<Vec3> {
+            let f = |i: usize| {
+                let bytes = mdl.get(at + 4 * i..at + 4 * i + 4)?.try_into().ok()?;
+                Some(f32::from_le_bytes(bytes))
+            };
+            Some(Vec3::new(f(0)?, f(1)?, f(2)?))
+        };
+        let hull = if vec(112)? != Vec3::ZERO {
+            (vec(112)?, vec(124)?)
+        } else if vec(88)? != Vec3::ZERO {
+            (vec(88)?, vec(100)?)
+        } else {
+            (Vec3::splat(-16.0), Vec3::splat(16.0))
+        };
+        let sequences = cs_assets::mdl::studio_sequence_motion_metas(mdl);
+        Some(Self {
+            hull,
+            sequences: sequences.iter().map(|s| (s.bbmin, s.bbmax)).collect(),
+        })
+    }
+
+    /// The box around the model in the world.
+    fn placed(&self, r: &RenderEntity) -> (Vec3, Vec3) {
+        let (mut mins, mut maxs) = (r.origin + self.hull.0, r.origin + self.hull.1);
+        let sequence = usize::try_from(r.sequence)
+            .ok()
+            .and_then(|s| self.sequences.get(s))
+            .or(self.sequences.first());
+        if let Some(&(low, high)) = sequence {
+            let turn = crate::render::scene::studio_matrix(r.origin, r.angles, 1.0, r.player);
+            for corner in 0..8 {
+                let pick = |axis: usize| {
+                    if corner & (1 << axis) == 0 {
+                        high[axis]
+                    } else {
+                        low[axis]
+                    }
+                };
+                let at = turn.transform_point3(Vec3::new(pick(0), pick(1), pick(2)));
+                mins = mins.min(at);
+                maxs = maxs.max(at);
+            }
+        }
+        (mins, maxs)
+    }
+}
+
+/// The cameras of a frame, for the models that are not in the picture.
+#[derive(Debug, Clone, Copy)]
+struct StudioViews {
+    /// Eye, angles, FOV and aspect of the picture and of the inset; `None` without the world.
+    cameras: [Option<(Vec3, Vec3, f32, f32)>; 2],
+    widescreen_yfov: bool,
+    /// The server is for one player.
+    alone: bool,
+}
+
+impl StudioViews {
+    /// The pictures the box is in.
+    fn see(&self, (mins, maxs): (Vec3, Vec3)) -> [bool; 2] {
+        self.cameras.map(|camera| {
+            camera.is_some_and(|(eye, angles, fov, aspect)| {
+                if self.alone {
+                    crate::camera::box_ahead(eye, angles, mins, maxs)
+                } else {
+                    let yfov = self.widescreen_yfov;
+                    crate::camera::box_in_frustum(eye, angles, fov, aspect, yfov, mins, maxs)
+                }
+            })
+        })
+    }
+}
+
+/// `latched.prevframe`: the frame of the picture an entity was last drawn in.
+#[derive(Debug, Clone, Copy, Default)]
+struct DrawnFrame {
+    /// [`cs_clientcore::entities::Latched::resets`] at that time.
+    resets: u32,
+    frame: f32,
+}
+
 /// The studio events that show a muzzle flash, with the attachment each uses.
 fn muzzle_event_attachment(event: i32) -> Option<usize> {
     match event {
@@ -740,15 +834,6 @@ fn studio_event_due(event_frame: i32, frame: f32, step: f64, sequence_just_start
     };
     let at = event_frame as f32;
     at > start && at <= frame
-}
-
-/// Converts GoldSrc wire `latched.prevframe` (`0.0..255.0` byte scale) into the sequence's
-/// actual frame index `(prevframe / 256.0) * (prev_num_frames - 1)`.
-pub fn prev_sequence_frame_index(prevframe: f32, prev_num_frames: usize) -> f32 {
-    if !prevframe.is_finite() || prev_num_frames <= 1 {
-        return 0.0;
-    }
-    (prevframe.clamp(0.0, 255.0) / 256.0) * (prev_num_frames.saturating_sub(1) as f32)
 }
 
 /// Resolves a `ClCorpse` player model name (`"urban"`, `"leet"`, or full `"models/...mdl"`)
@@ -943,6 +1028,7 @@ fn default_player_gait_seq(gait_seq: i32) -> (f32, usize, bool, f32) {
 
 /// Port of `CGameStudioModelRenderer::StudioProcessGait`: computes leg heading `gait_yaw`,
 /// 9-way `[yaw_blend, pitch_blend]`, spine yaw controllers, and velocity-locked `gait_frame`.
+/// It runs for every player; [`PlayerGaitState::enter_gait`] follows for those in the picture.
 ///
 /// When `upper_num_blends == 9` (all retail CS 1.6 3x3 aim-grid player models), torso yaw+pitch
 /// is driven via `blending[0..1]` and `controllers` stays neutral `[127; 4]` to prevent 2x torso
@@ -1000,7 +1086,6 @@ pub fn studio_process_gait_for_blends(
     if st.gait_frame < 0.0 {
         st.gait_frame += span;
     }
-    st.enter_gait(gait_seq);
 
     (
         st.gait_yaw,
@@ -1020,7 +1105,10 @@ pub fn studio_process_gait(
     dt: f32,
     seq_meta: Option<(f32, usize, bool, f32)>,
 ) -> (f32, [u8; 2], [u8; 4], f32) {
-    studio_process_gait_for_blends(st, origin, angles, gait_seq, framerate, dt, seq_meta, 1)
+    let (yaw, blending, controllers, _) =
+        studio_process_gait_for_blends(st, origin, angles, gait_seq, framerate, dt, seq_meta, 1);
+    st.enter_gait(gait_seq);
+    (yaw, blending, controllers, st.gait_frame)
 }
 
 /// Normalizes `.mdl` `5004` sound event paths (`\weapons\ak47_clipout.wav` or
@@ -1065,6 +1153,10 @@ pub struct ViewBuilder {
     flare_frames: Option<u32>,
     flash_frames: [Option<i32>; MUZZLEFLASH_SPRITES.len()],
     player_gaits: HashMap<u16, PlayerGaitState>,
+    /// Emptied together with `player_gaits`.
+    drawn_frames: HashMap<u16, DrawnFrame>,
+    /// The boxes of the models of `vm_seq_cache` that are in the game files.
+    model_boxes: HashMap<String, ModelBoxes>,
     /// [`ClientEffects::cleared`] when `player_gaits` was last emptied.
     gaits_cleared: u32,
     vm_seq_cache: HashMap<String, Vec<CachedSeqMeta>>,
@@ -1084,7 +1176,6 @@ pub struct ViewBuilder {
     /// `sound/materials.txt`, for the texture type of bullet hits.
     materials: TextureTable,
     anim: Option<ViewAnimState>,
-    last_weaponanim: i32,
     last_viewmodel: i32,
     corpses: Vec<ActiveCorpse>,
     last_hud_corpse_len: usize,
@@ -1118,6 +1209,8 @@ pub struct ViewBuilder {
     /// `cl_entity_t.mouth.mouthopen` per entity number (audio-thread lip sync), see
     /// [`ViewBuilder::set_entity_mouths`].
     entity_mouths: Vec<u8>,
+    /// Players (0-based) whose voice sounds; [`ViewBuilder::set_talking_players`].
+    talking_players: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1180,6 +1273,7 @@ struct ClientDataSnapshot {
     viewmodel: i32,
     alive: bool,
     dead: bool,
+    has_health: bool,
     observer_mode: i32,
     observed_target: u8,
     /// `iuser3` of an observer: after its death the entity that killed it.
@@ -1279,6 +1373,7 @@ impl ClientDataSnapshot {
             viewmodel: cd.viewmodel,
             alive: is_client_alive(cd),
             dead: cd.deadflag != 0 || cd.health <= 0.0,
+            has_health: cd.health > 0.0,
             observer_mode: cd.iuser1,
             observed_target: u8::try_from(cd.iuser2.max(0)).unwrap_or(0),
             second_target: cd.iuser3,
@@ -1345,6 +1440,8 @@ fn info_value<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
     }
     None
 }
+
+const VOICE_ICON_SPRITE: &str = "sprites/voiceicon.spr";
 
 fn register_client_model_slot(client_models: &mut Vec<String>, path: &str) -> Option<usize> {
     if let Some(slot) = client_models.iter().position(|p| p == path) {
@@ -1730,6 +1827,8 @@ impl ViewBuilder {
             flare_frames: None,
             flash_frames: [None; MUZZLEFLASH_SPRITES.len()],
             player_gaits: HashMap::new(),
+            drawn_frames: HashMap::new(),
+            model_boxes: HashMap::new(),
             gaits_cleared: 0,
             vm_seq_cache: HashMap::new(),
             hitbox_models: HashMap::new(),
@@ -1746,7 +1845,6 @@ impl ViewBuilder {
             bsp: None,
             materials: TextureTable::default(),
             anim: None,
-            last_weaponanim: -1,
             last_viewmodel: -1,
             corpses: Vec::new(),
             last_hud_corpse_len: 0,
@@ -1771,6 +1869,7 @@ impl ViewBuilder {
             pmodel_short_cache: HashMap::new(),
             gait_estimation: true,
             entity_mouths: Vec::new(),
+            talking_players: Vec::new(),
         }
     }
 
@@ -1790,6 +1889,7 @@ impl ViewBuilder {
         self.vfs = vfs;
         self.flare_frames = None;
         self.vm_seq_cache.clear();
+        self.model_boxes.clear();
         self.hitbox_models.clear();
     }
 
@@ -1823,10 +1923,10 @@ impl ViewBuilder {
         self.watched_velocity = Vec3::ZERO;
         self.last_entity_time = None;
         self.player_gaits.clear();
+        self.drawn_frames.clear();
         self.hitbox_models.clear();
         self.client_models.clear();
         self.anim = None;
-        self.last_weaponanim = -1;
         self.last_viewmodel = -1;
         self.vm_started = 0.0;
         self.last_vm_seq = -1;
@@ -1939,6 +2039,7 @@ impl ViewBuilder {
             let _ = register_client_model_slot(&mut self.client_models, sprite);
         }
         let _ = register_client_model_slot(&mut self.client_models, WEATHER_SPLASH_SPRITE);
+        let _ = register_client_model_slot(&mut self.client_models, VOICE_ICON_SPRITE);
         for sprite in GRASS_SPRITES {
             let _ = register_client_model_slot(&mut self.client_models, sprite);
         }
@@ -2125,7 +2226,8 @@ impl ViewBuilder {
             standing_on: pred_snap.standing_on,
         });
         // The entities may have set the clock back.
-        let conn_cl_time = (conn.frames().clock.time > 0.0).then_some(conn.frames().clock.time);
+        let clock = &conn.frames().clock;
+        let game_clock = (clock.time > 0.0).then_some((clock.time, clock.oldtime));
         let added_tempent_model = self.build_parts_into_inner(
             out,
             conn.fx_mut(),
@@ -2139,7 +2241,7 @@ impl ViewBuilder {
             cvar_snap,
             false,
             max_edicts,
-            conn_cl_time,
+            game_clock,
             server_view,
         );
         conn.predictor_mut().set_view_angles(out.refdef.angles);
@@ -2205,12 +2307,13 @@ impl ViewBuilder {
             player.precache(),
         );
         self.capture_vm_path(player.precache(), viewmodel_index);
-        let demo_cl_time =
-            (player.frames_mut().clock.time > 0.0).then_some(player.frames_mut().clock.time);
         let emitted = player.frames_mut().emit(&EmitInputs {
             simorg: cd_snap.map(|c| c.origin),
             standing_on: None,
         });
+        // The entities may have set the clock back.
+        let clock = &player.frames_mut().clock;
+        let game_clock = (clock.time > 0.0).then_some((clock.time, clock.oldtime));
         let added_tempent_model = self.build_parts_into_inner(
             out,
             player.fx_mut(),
@@ -2224,7 +2327,7 @@ impl ViewBuilder {
             cvar_snap,
             true,
             max_edicts,
-            demo_cl_time,
+            game_clock,
             server_view,
         );
         if added_tempent_model && self.ensure_registry(player.precache()) {
@@ -2386,6 +2489,10 @@ impl ViewBuilder {
         self.entity_mouths = mouths;
     }
 
+    pub fn set_talking_players(&mut self, slots: Vec<u8>) {
+        self.talking_players = slots;
+    }
+
     /// `mouthopen` of entity `number`, `0` (closed) when nothing is speaking through it.
     fn entity_mouth(&self, number: u16) -> u8 {
         self.entity_mouths
@@ -2461,13 +2568,14 @@ impl ViewBuilder {
         cvars: ViewCvarSnapshot,
         is_demo: bool,
         max_edicts: usize,
-        conn_cl_time: Option<f64>,
+        game_clock: Option<(f64, f64)>,
         server_view: ServerView,
     ) -> bool {
         out.clear_for_reuse();
         if self.gaits_cleared != fx.cleared {
             self.gaits_cleared = fx.cleared;
             self.player_gaits.clear();
+            self.drawn_frames.clear();
         }
         let now = inputs.now;
         let local_number = slot.map(|s| u16::from(s) + 1);
@@ -2482,9 +2590,22 @@ impl ViewBuilder {
             .cl_time
             .map(f64::from)
             .filter(|t| t.is_finite())
-            .or_else(|| conn_cl_time.filter(|t| t.is_finite() && *t > 0.0))
+            .or_else(|| {
+                game_clock
+                    .map(|c| c.0)
+                    .filter(|t| t.is_finite() && *t > 0.0)
+            })
             .unwrap_or(now);
         let entity_time = client_time as f32;
+        // `cl.time - cl.oldtime`: the frame time less what the clock was set back, and the whole time
+        // of the server in the first picture of a map, which turns every player's legs at once.
+        let game_step = match game_clock {
+            Some((time, old)) if (time - old).is_finite() => (time - old).max(0.0) as f32,
+            _ => inputs.frametime.clamp(0.0, 0.25) as f32,
+        };
+        if game_clock.is_some() {
+            fx.hud.draw_at(entity_time);
+        }
         // Studio events only play in a frame in which the client time moved on.
         let client_time_moved = self
             .last_entity_time
@@ -2505,6 +2626,7 @@ impl ViewBuilder {
                 emitted.entities.iter().find(|e| e.number == target_id)
             })
             .flatten();
+        let has_health = cd.is_some_and(|c| c.has_health);
         let obs_in_eye = !alive && observer_mode == 4 && observed_target > 0 && !using_view_entity;
         let obs_chase = !alive
             && matches!(observer_mode, 1 | 2)
@@ -2811,9 +2933,15 @@ impl ViewBuilder {
         }
         // In playback the camera and the gun are the recorded ones, the gun with the angles of
         // the camera (hw.dll `0x102318a0`).
-        let refdef = match self.recorded_camera.take() {
+        let recorded = self.recorded_camera.take();
+        let refdef = match recorded {
             Some(camera) => {
                 eye = camera.eye;
+                if let Some(map) = &mut out.map.main {
+                    map.eye = camera.eye;
+                    map.angles = camera.angles;
+                }
+                out.map.no_world = camera.map_only;
                 RefdefView {
                     eye: camera.eye,
                     angles: camera.angles,
@@ -2822,7 +2950,10 @@ impl ViewBuilder {
                     bob: 0.0,
                 }
             }
-            None => refdef,
+            None => {
+                out.map.no_world = out.map.main.is_some();
+                refdef
+            }
         };
 
         // Spectator inset (`V_CalcSpectatorRefdef` second pass): over the overview main modes a
@@ -2834,7 +2965,8 @@ impl ViewBuilder {
             dead: t.state.solid == 0,
         });
         out.inset_pose = None;
-        if let Some(plan) = inset_plan {
+        // A demo has one view only: the second pass is not made.
+        if let Some(plan) = inset_plan.filter(|_| recorded.is_none()) {
             use crate::spectator_inset::InsetCamera;
             match plan.camera {
                 InsetCamera::MapFree => out.map.inset = Some(self.map_camera.view(view_angles)),
@@ -2887,12 +3019,24 @@ impl ViewBuilder {
             fov = fallback_fov;
         }
 
+        // Under the map nothing of the world is drawn: no legs, animations or particles move on.
+        let scene_drawn = !out.map.no_world || out.inset_pose.is_some();
+        let studio_views = StudioViews {
+            cameras: [
+                (!out.map.no_world).then_some((refdef.eye, refdef.angles, fov, inputs.aspect)),
+                out.inset_pose
+                    .map(|p| (p.eye, p.angles, fov, inputs.aspect)),
+            ],
+            widescreen_yfov: inputs.widescreen_yfov,
+            alone: !server_view.multiplayer,
+        };
         out.scene.time = entity_time;
         out.scene.view = ViewBasis::from_angles(refdef.eye, refdef.angles);
 
         let dt = inputs.frametime.clamp(0.0, 0.25) as f32;
-        self.dlights.step(now, dt);
-        self.particles.step(now, dt);
+        self.dlights.step(now, game_step);
+        self.particles
+            .step(now, if scene_drawn { game_step } else { 0.0 });
 
         // Local player `EF_DIMLIGHT` (flashlight, `impulse 100`) / `EF_BRIGHTLIGHT` (hw.dll):
         // plain point dlights, applied to the world through the lightmap path.
@@ -3015,9 +3159,18 @@ impl ViewBuilder {
                     &cs_clientcore::tempents::ParticleEffect::Flicker { position: e.origin },
                 );
             }
-            if let Some(mut r) = self.render_entity(e, dt, entity_time, &mut out.prev_seq_blendings)
-            {
-                if e.model == CoreModelKind::Studio && client_time_moved {
+            if !scene_drawn {
+                continue;
+            }
+            if let Some(mut r) = self.render_entity(
+                e,
+                game_step,
+                entity_time,
+                &studio_views,
+                &mut out.prev_seq_blendings,
+            ) {
+                let seen = r.seen.contains(&true);
+                if e.model == CoreModelKind::Studio && client_time_moved && seen {
                     let frametime = inputs.frametime.clamp(0.0, 0.25);
                     self.play_entity_muzzle_events(&r, e, client_time, frametime, now);
                 }
@@ -3026,6 +3179,7 @@ impl ViewBuilder {
                     CoreModelKind::Studio => {
                         out.stats.studio += 1;
                         if cvars.cl_shadows
+                            && seen
                             && fx.hud.shadow_index > 0
                             && is_shadow_eligible(e, &r, &self.models, &fx.hud.players)
                         {
@@ -3079,6 +3233,9 @@ impl ViewBuilder {
         let anim_clock_offset = entity_time - local_time;
         let first_tempent = out.scene.entities.len();
         for t in fx.tempents.render_list() {
+            if emitted.no_frame {
+                break;
+            }
             if let Some(r) =
                 self.render_tempent(t, out.scene.entities.len() as u16, anim_clock_offset)
             {
@@ -3206,7 +3363,10 @@ impl ViewBuilder {
         );
         self.populate_viewmodel_into(
             &mut out.viewmodel,
-            (alive || obs_in_eye) && !using_view_entity,
+            match recorded {
+                Some(camera) => !camera.intermission && has_health,
+                None => (alive || obs_in_eye) && !using_view_entity,
+            },
             fov,
             viewmodel_index,
             inputs,
@@ -3236,6 +3396,8 @@ impl ViewBuilder {
         }
         let prev_mf_models = self.client_models.len();
         self.emit_muzzle_flashes(out, client_time);
+        let own = local_number.filter(|_| !inputs.third_person);
+        self.emit_voice_icons(out, own);
         if self.client_models.len() != prev_mf_models {
             added_tempent_client_model = true;
         }
@@ -3977,6 +4139,9 @@ impl ViewBuilder {
             .as_ref()
             .and_then(|vfs| vfs.read_bytes(lower_path).ok())
             .and_then(|bytes| {
+                if let Some(boxes) = ModelBoxes::parse(&bytes) {
+                    self.model_boxes.insert(lower_path.to_string(), boxes);
+                }
                 let linear = studio_sequence_linear_movements(&bytes);
                 let m = StudioModel::parse(&bytes).ok()?;
                 Some(
@@ -4171,18 +4336,24 @@ impl ViewBuilder {
                 seq.num_frames,
                 (seq.flags & STUDIO_LOOPING) != 0,
             );
-            let parent_bones = parent_mdl.evaluate_bones_full(&cs_assets::mdl::BoneEvalParams {
+            let prev_sequence = r.prev_sequence.map(|(ps, pf, w)| {
+                let ps = (ps.max(0) as usize).min(parent_mdl.sequences.len() - 1);
+                let looping = (parent_mdl.sequences[ps].flags & STUDIO_LOOPING) != 0;
+                (ps, pf, looping, w)
+            });
+            let params = cs_assets::mdl::BoneEvalParams {
                 sequence: seq_idx,
                 frame,
                 loop_anim: (seq.flags & STUDIO_LOOPING) != 0,
                 blending: r.blending,
                 controller: r.controllers,
                 mouth: r.mouth,
-                prev_sequence: None,
+                prev_sequence,
                 gait: r
                     .gait
                     .map(|(gs, gf)| ((gs.max(0) as usize).min(parent_mdl.sequences.len() - 1), gf)),
-            });
+            };
+            let parent_bones = parent_mdl.evaluate_bones_full_ex(&params, r.prev_seq_blending);
             let ent_mat =
                 crate::render::scene::studio_matrix(r.origin, r.angles, r.scale, r.player);
             if let Some(att_path) = r
@@ -4425,6 +4596,37 @@ impl ViewBuilder {
             r.rendermode = EntRenderMode::TransAdd;
             r.renderamt = 255;
             r.rendercolor = [255, 255, 255];
+            out.scene.entities.push(r);
+            out.stats.sprites += 1;
+        }
+    }
+
+    /// `CVoiceStatus::CreateEntities` (client.dll `0x10037de0`): a sign over every player that
+    /// talks, not over `own`.
+    fn emit_voice_icons(&mut self, out: &mut FrameView, own: Option<u16>) {
+        for i in 0..self.talking_players.len() {
+            let number = u16::from(self.talking_players[i]) + 1;
+            if Some(number) == own {
+                continue;
+            }
+            let Some(origin) = out
+                .scene
+                .entities
+                .iter()
+                .find(|r| r.player && r.index == number && (r.effects & EF_NODRAW) == 0)
+                .map(|r| r.origin)
+            else {
+                continue;
+            };
+            let Some(handle) = self.client_handle(VOICE_ICON_SPRITE) else {
+                return;
+            };
+            let mut r = RenderEntity::new(6200 + number, handle, origin + Vec3::Z * 45.0);
+            r.scale = 0.5;
+            r.framerate = 1.0;
+            r.rendermode = EntRenderMode::TransAdd;
+            r.renderamt = 255;
+            r.renderfx = RENDERFX_NO_DISSIPATION;
             out.scene.entities.push(r);
             out.stats.sprites += 1;
         }
@@ -4749,6 +4951,7 @@ impl ViewBuilder {
         e: &VisibleEntity,
         dt: f32,
         entity_time: f32,
+        views: &StudioViews,
         out_prev_seq_blendings: &mut Vec<(u16, [u8; 2])>,
     ) -> Option<RenderEntity> {
         let player_model = (e.kind == EntityKind::Player)
@@ -4796,35 +4999,6 @@ impl ViewBuilder {
             self.ensure_seq_cache_entry(lower);
         }
 
-        // Sequence crossfade from latched.prevsequence in server `cl_time` domain.
-        let seq_elapsed = (entity_time - e.latched.sequencetime).max(0.0);
-        if i32::from(e.latched.prevsequence) != r.sequence
-            && e.latched.sequencetime > 0.0
-            && seq_elapsed < SEQUENCE_FADE
-        {
-            let prev_seq = i32::from(e.latched.prevsequence);
-            let prev_num_frames = lower_model
-                .as_deref()
-                .and_then(|lower| self.vm_seq_cache.get(lower))
-                .and_then(|v| v.get(prev_seq.max(0) as usize))
-                .map(|m| m.num_frames)
-                .unwrap_or_else(|| {
-                    if r.player {
-                        default_player_gait_seq(prev_seq).1
-                    } else {
-                        32
-                    }
-                });
-            let prev_frame_idx = prev_sequence_frame_index(e.latched.prevframe, prev_num_frames);
-            r.prev_sequence = Some((
-                prev_seq,
-                prev_frame_idx,
-                (1.0 - seq_elapsed / SEQUENCE_FADE).clamp(0.0, 1.0),
-            ));
-            r.prev_seq_blending = Some(e.latched.prevseqblending);
-            out_prev_seq_blendings.push((e.number, e.latched.prevseqblending));
-        }
-
         // Player lower-body gait, leg heading, 9-blend neutral controllers, and aim pitch blending
         // (`GameStudioModelRenderer.cpp` `StudioEstimateGait` / `StudioProcessGait` / `StudioPlayerBlend`).
         if r.player && r.renderfx != RENDERFX_DEAD_PLAYER {
@@ -4855,7 +5029,7 @@ impl ViewBuilder {
                 // `entity_state_t` carries no velocity on the wire: `curstate.velocity` is zero.
                 gait_state.entity_velocity = Vec3::ZERO;
                 gait_state.sequence = r.sequence;
-                let (gait_yaw, blending, controllers, gait_frame) = studio_process_gait_for_blends(
+                let (gait_yaw, blending, controllers, _) = studio_process_gait_for_blends(
                     gait_state,
                     e.origin,
                     e.angles,
@@ -4868,11 +5042,7 @@ impl ViewBuilder {
                 r.angles.y = gait_yaw;
                 r.blending = blending;
                 r.controllers = controllers;
-                r.gait = Some((gait_seq, gait_frame));
             } else {
-                if let Some(state) = self.player_gaits.get_mut(&e.number) {
-                    state.enter_gait(0);
-                }
                 // `gaitsequence == 0`: center horizontal aim blend so 9-blend models don't twist left.
                 r.blending[0] = 127;
                 if upper_num_blends == 9 {
@@ -4882,10 +5052,70 @@ impl ViewBuilder {
             }
         }
 
+        if e.model == CoreModelKind::Studio {
+            if let Some(boxes) = lower_model.as_deref().and_then(|m| self.model_boxes.get(m)) {
+                r.seen = views.see(boxes.placed(&r));
+            }
+            if r.player
+                && r.renderfx != RENDERFX_DEAD_PLAYER
+                && let Some(gait) = self.player_gaits.get_mut(&e.number)
+            {
+                let gait_seq = i32::from(s.gaitsequence).max(0);
+                if r.seen.contains(&true) {
+                    gait.enter_gait(gait_seq);
+                }
+                r.gait = (gait_seq > 0).then_some((gait_seq, gait.gait_frame));
+            }
+            self.fade_sequence(e, &mut r, lower_model.as_deref(), entity_time);
+            if let Some(blending) = r.prev_seq_blending {
+                out_prev_seq_blendings.push((e.number, blending));
+            }
+        }
+
         if r.player && s.weaponmodel != 0 {
             r.attached = self.models.resolve(i32::from(s.weaponmodel));
         }
         Some(r)
+    }
+
+    /// The old sequence of the bone set-up (`client.dll` `0x1004bf00`, `0x10068ab0`). For 0.2 s
+    /// after a change, and after the entity was started anew, the frame it was last drawn with
+    /// fades out, also when that belongs to the same sequence.
+    fn fade_sequence(
+        &mut self,
+        e: &VisibleEntity,
+        r: &mut RenderEntity,
+        model: Option<&str>,
+        entity_time: f32,
+    ) {
+        let sequences = model.and_then(|m| self.vm_seq_cache.get(m));
+        let meta = |sequence: i32| {
+            sequences
+                .and_then(|v| v.get(usize::try_from(sequence).unwrap_or(0)))
+                .map_or((30.0, 1, false), |m| (m.fps, m.num_frames, m.looping))
+        };
+        let frame_from = |animtime: f32| {
+            let (fps, frames, looping) = meta(r.sequence);
+            let (frame, rate) = (r.frame, r.framerate);
+            studio_frame(frame, animtime, rate, entity_time, fps, frames, looping)
+        };
+        let drawn = self.drawn_frames.entry(e.number).or_default();
+        if drawn.resets != e.latched.resets {
+            *drawn = DrawnFrame {
+                resets: e.latched.resets,
+                frame: frame_from(e.latched.sequencetime),
+            };
+        }
+        let old = i32::from(e.latched.prevsequence);
+        let since = entity_time - e.latched.sequencetime;
+        let known = sequences.is_none_or(|v| v.is_empty() || (old as usize) < v.len());
+        if e.latched.sequencetime != 0.0 && since < SEQUENCE_FADE && known {
+            let weight = (1.0 - since / SEQUENCE_FADE).clamp(0.0, 1.0);
+            r.prev_sequence = Some((old, drawn.frame, weight));
+            r.prev_seq_blending = Some(e.latched.prevseqblending);
+        } else if r.seen.contains(&true) {
+            drawn.frame = frame_from(r.animtime);
+        }
     }
 
     fn render_tempent(
@@ -5050,7 +5280,6 @@ impl ViewBuilder {
             started: time,
             generation: self.vm_anim_gen,
         });
-        self.last_weaponanim = sequence;
     }
 
     /// The view model's animation state machine (`cl_lw 1` predicted events vs `cl_lw 0` / demo
@@ -5072,37 +5301,31 @@ impl ViewBuilder {
         inputs: &ViewInputs,
         is_demo: bool,
     ) {
+        // Without prediction the gun shows the last animation that was asked for, by a message, an
+        // event or the demo (hw.dll `0x101963e0`): neither another gun nor the `weaponanim` of the
+        // client data starts one.
+        let predicted = inputs.cl_lw && !is_demo;
         let vm_path_changed =
             !self.vm_path_scratch.is_empty() && self.vm_path_scratch != self.last_vm_anim_path;
         if viewmodel != self.last_viewmodel || vm_path_changed {
             self.last_viewmodel = viewmodel;
             self.last_vm_anim_path.clear();
             self.last_vm_anim_path.push_str(&self.vm_path_scratch);
-            self.start_view_anim(weaponanim, 0, time);
-        } else if (!inputs.cl_lw || is_demo) && weaponanim != self.last_weaponanim {
-            let body = self.anim.map_or(0, |a| a.body);
-            self.start_view_anim(weaponanim, body, time);
+            if predicted {
+                self.start_view_anim(weaponanim, 0, time);
+            }
+        }
+        if !predicted && self.anim.is_none() {
+            // `R_DrawViewModel` starts the clock of sequence 0 when nothing asked for another.
+            self.start_view_anim(0, 0, time);
         }
 
         let server_anim = fx.hud.server_weapon_anim.take();
-        if (!inputs.cl_lw || is_demo)
-            && let Some(ViewAnim { sequence, body }) = server_anim
-        {
-            // Avoid restarting a deploy/weapon animation when the server ack arrives for the
-            // same sequence that viewmodel switching already started (< 0.25s so XM1014 0.30s /
-            // M3 0.45s consecutive shell-insert anims still restart cleanly).
-            let already_started = self.anim.is_some_and(|a| {
-                a.sequence == sequence
-                    && a.body == body
-                    && (time - a.started) >= 0.0
-                    && (time - a.started) < 0.25
-            });
-            if !already_started {
-                self.start_view_anim(sequence, body, time);
-            }
+        if !predicted && let Some(ViewAnim { sequence, body }) = server_anim {
+            self.start_view_anim(sequence, body, time);
         }
 
-        if inputs.cl_lw && !is_demo {
+        if predicted {
             for &(sequence, body) in &inputs.predicted_view_anims {
                 self.start_view_anim(sequence, body, time);
             }
@@ -6093,6 +6316,35 @@ mod tests {
         let bound = 256.0 * 0.2 * 1.0001;
         assert!(a.iter().all(|&(y, z)| y.abs() <= bound && z.abs() <= bound));
         assert!(a.iter().any(|&(y, z)| y != 0.0 || z != 0.0));
+    }
+
+    #[test]
+    fn a_sign_stands_over_every_player_that_talks_but_the_own_one() {
+        let mut builder = ViewBuilder::default();
+        let _ = register_client_model_slot(&mut builder.client_models, VOICE_ICON_SPRITE);
+        builder.ensure_registry(&PrecacheTables::default());
+        let icon = builder.client_handle(VOICE_ICON_SPRITE).unwrap();
+        let mut out = FrameView::default();
+        for number in 1..=5u16 {
+            let at = Vec3::new(f32::from(number) * 100.0, 8.0, 36.0);
+            let mut r = RenderEntity::new(number, icon, at);
+            r.player = number != 4;
+            r.effects = if number == 3 { EF_NODRAW } else { 0 };
+            out.scene.entities.push(r);
+        }
+        // Player 1 is the own one, 3 is not drawn, 4 no player, 5 silent, 9 not in sight.
+        builder.set_talking_players(vec![0, 1, 2, 3, 8]);
+        builder.emit_voice_icons(&mut out, Some(1));
+        let signs = &out.scene.entities[5..];
+        assert_eq!(signs.len(), 1);
+        assert_eq!(signs[0].origin, Vec3::new(200.0, 8.0, 81.0));
+        assert_eq!((signs[0].scale, signs[0].renderamt), (0.5, 255));
+        assert_eq!(signs[0].rendermode, EntRenderMode::TransAdd);
+        assert_eq!(signs[0].renderfx, RENDERFX_NO_DISSIPATION);
+        // In third person the own player has one too.
+        out.scene.entities.truncate(5);
+        builder.emit_voice_icons(&mut out, None);
+        assert_eq!(out.scene.entities.len(), 7);
     }
 
     #[test]
@@ -7459,7 +7711,7 @@ mod tests {
         };
         let mut prev_blends = Vec::new();
         let rendered = builder
-            .render_entity(&dead, 0.016, 1.0, &mut prev_blends)
+            .render_entity(&dead, 0.016, 1.0, &NO_VIEWS, &mut prev_blends)
             .expect("dead render entity");
         assert!(
             rendered.gait.is_none(),
@@ -7585,7 +7837,6 @@ mod tests {
             studio_lerp: true,
             latched: Latched {
                 prevsequence: 2,
-                prevframe: 128.0, // wire byte midpoint -> (128/256) * 40 = 20.0
                 sequencetime: 500.0,
                 prevseqblending: [42, 180],
                 ..Default::default()
@@ -7597,6 +7848,12 @@ mod tests {
                 ..Default::default()
             },
         };
+
+        let drawn = DrawnFrame {
+            resets: 0,
+            frame: 20.0,
+        };
+        builder.drawn_frames.insert(4, drawn);
 
         // Local inputs.now is 2.0s while server cl_time is 500.04s (0.04s into the 0.2s crossfade).
         let mut inp = inputs(2.0);
@@ -7630,7 +7887,7 @@ mod tests {
         assert_eq!(prev_seq, 2);
         assert!(
             (prev_frame - 20.0).abs() < 1e-4,
-            "wire prevframe 128/256 * (41-1) must equal 20.0, got {prev_frame}"
+            "the old sequence fades from the frame it was drawn with, got {prev_frame}"
         );
         assert!(
             (weight - 0.8).abs() < 1e-3,
@@ -7734,7 +7991,6 @@ mod tests {
                 studio_lerp: true,
                 latched: Latched {
                     prevsequence: 2,
-                    prevframe: 128.0,
                     sequencetime: 500.0,
                     ..Default::default()
                 },
@@ -7894,7 +8150,7 @@ mod tests {
         };
         let mut prev_blends = Vec::new();
         let r = builder
-            .render_entity(&ent, 0.016, 1.0, &mut prev_blends)
+            .render_entity(&ent, 0.016, 1.0, &NO_VIEWS, &mut prev_blends)
             .expect("player");
         assert_eq!(
             r.blending[0], 127,
@@ -7947,13 +8203,13 @@ mod tests {
         builder.set_entity_mouths(mouths);
         let mut prev = Vec::new();
         let speaking = builder
-            .render_entity(&mk(5), 0.016, 1.0, &mut prev)
+            .render_entity(&mk(5), 0.016, 1.0, &NO_VIEWS, &mut prev)
             .expect("p5");
         let silent = builder
-            .render_entity(&mk(6), 0.016, 1.0, &mut prev)
+            .render_entity(&mk(6), 0.016, 1.0, &NO_VIEWS, &mut prev)
             .expect("p6");
         let beyond = builder
-            .render_entity(&mk(500), 0.016, 1.0, &mut prev)
+            .render_entity(&mk(500), 0.016, 1.0, &NO_VIEWS, &mut prev)
             .expect("p500");
         assert_eq!(speaking.mouth, 77);
         assert_eq!(silent.mouth, 0);
@@ -8216,7 +8472,7 @@ mod tests {
         );
         assert!((vm_echo.animtime - 2.40).abs() < 1e-4);
 
-        // Rapid fire shoot1 -> shoot1 via local FiredEvent restarts cleanly & syncs last_weaponanim!
+        // Rapid fire shoot1 -> shoot1 via local FiredEvent restarts cleanly.
         let make_shot = || {
             vec![FiredEvent {
                 index: 1,
@@ -8254,8 +8510,9 @@ mod tests {
         assert_eq!(fv_s1.viewmodel.as_ref().unwrap().sequence, 1);
         assert!((fv_s1.viewmodel.as_ref().unwrap().animtime - 3.0).abs() < 1e-4);
         assert_eq!(
-            builder.last_weaponanim, 1,
-            "FiredEvent must sync last_weaponanim"
+            builder.anim.map(|a| a.sequence),
+            Some(1),
+            "FiredEvent must start its own animation"
         );
 
         let (fv_s2, _) = builder.build_parts(
@@ -9121,6 +9378,13 @@ mod tests {
         assert!(frame(5, 0, 2).is_none(), "roaming has no target");
     }
 
+    /// No camera: only a model without boxes counts as in the picture.
+    const NO_VIEWS: StudioViews = StudioViews {
+        cameras: [None; 2],
+        widescreen_yfov: true,
+        alone: false,
+    };
+
     /// One frame of a dead player or spectator with `iuser1..3`, watching the entities given.
     fn observer_frame(
         builder: &mut ViewBuilder,
@@ -9341,7 +9605,7 @@ mod tests {
             let mut p = standing_player(3, Vec3::new(252.0, y, 0.0), Vec3::ZERO);
             p.modelindex = 2;
             p.state.gaitsequence = 1;
-            let drawn = builder.render_entity(&p, 0.01, 1.0, &mut Vec::new());
+            let drawn = builder.render_entity(&p, 0.01, 1.0, &NO_VIEWS, &mut Vec::new());
             drawn.expect("a player").angles.y
         };
         assert!((legs(&mut builder, 2169.0) - 83.372_94).abs() < 1e-3);
@@ -9412,6 +9676,138 @@ mod tests {
         // Nobody watched, or alive: no map.
         let fv = observer_frame(&mut builder, &watched, [0, 0, 0], false, own);
         assert_eq!(fv.map, MapFrame::default());
+    }
+
+    /// `V_RenderView` (`hw.dll` `0x102318a0`) in a demo: every picture is seen from the recorded
+    /// camera, which also tells if the world is in it, and there is no second pass.
+    #[test]
+    fn a_demo_shows_the_map_from_the_recorded_camera() {
+        let own = Vec3::new(0.0, 30.0, 0.0);
+        let watched = [standing_player(3, Vec3::new(100.0, 200.0, 90.0), own)];
+        let mut camera = RecordedCamera::default();
+        camera.eye = Vec3::new(1.0, 2.0, 3.0);
+        camera.angles = Vec3::new(20.0, 40.0, 0.0);
+        let frame = |mode: i32, map_only: bool| {
+            let mut builder = ViewBuilder::new();
+            let mut recorded = camera;
+            recorded.map_only = map_only;
+            builder.recorded_camera = Some(recorded);
+            let mut fx = ClientEffects::default();
+            let iuser = [mode, 3, 0];
+            observer_frame_pip(&mut builder, &mut fx, 1.0, &watched, iuser, false, own, 2)
+        };
+        let fv = frame(5, true);
+        let map = fv.map.main.unwrap();
+        assert_eq!((map.eye, map.angles), (camera.eye, camera.angles));
+        assert_eq!(map.scale, crate::overview::height_scale(51.25));
+        assert!(fv.map.no_world && fv.inset_pose.is_none());
+        // The recorded camera switches one picture later than the client's own mode, both ways.
+        let fv = frame(5, false);
+        assert!(fv.map.main.is_some() && !fv.map.no_world);
+        let fv = frame(4, true);
+        assert!(fv.map.main.is_none() && fv.map.no_world);
+        assert_eq!(
+            (fv.refdef.eye, fv.refdef.angles),
+            (camera.eye, camera.angles)
+        );
+    }
+
+    /// `R_StudioCheckBBox` (`hw.dll` `0x101f1ab0`): the box of the header stays as it is, the box of
+    /// the sequence turns with the model.
+    #[test]
+    fn the_box_of_a_model_holds_its_hull_and_its_turned_sequence() {
+        let boxes = ModelBoxes {
+            hull: (Vec3::splat(-16.0), Vec3::splat(16.0)),
+            sequences: vec![(Vec3::new(-1.0, -2.0, -3.0), Vec3::new(50.0, 2.0, 40.0))],
+        };
+        let mut r = RenderEntity::new(1, ModelHandle(1), Vec3::new(100.0, 0.0, 0.0));
+        let near = |a: (Vec3, Vec3), b: [[f32; 3]; 2]| {
+            let off = (a.0 - Vec3::from(b[0])).abs() + (a.1 - Vec3::from(b[1])).abs();
+            assert!(off.max_element() < 1e-3, "{a:?} {b:?}");
+        };
+        near(
+            boxes.placed(&r),
+            [[84.0, -16.0, -16.0], [150.0, 16.0, 40.0]],
+        );
+        r.angles.y = 90.0;
+        near(
+            boxes.placed(&r),
+            [[84.0, -16.0, -16.0], [116.0, 50.0, 40.0]],
+        );
+        // A sequence the model does not have counts as the first.
+        r.sequence = 9;
+        near(
+            boxes.placed(&r),
+            [[84.0, -16.0, -16.0], [116.0, 50.0, 40.0]],
+        );
+    }
+
+    #[test]
+    fn a_model_is_judged_for_the_picture_and_for_the_inset() {
+        let ahead = (Vec3::new(90.0, -10.0, -10.0), Vec3::new(110.0, 10.0, 10.0));
+        let aside = (Vec3::new(10.0, 290.0, -10.0), Vec3::new(30.0, 310.0, 10.0));
+        let behind = (Vec3::new(-50.0, -9.0, -9.0), Vec3::new(-30.0, 9.0, 9.0));
+        let mut views = StudioViews {
+            cameras: [
+                Some((Vec3::ZERO, Vec3::ZERO, 90.0, 1.6)),
+                Some((Vec3::ZERO, Vec3::new(0.0, 180.0, 0.0), 90.0, 1.6)),
+            ],
+            widescreen_yfov: true,
+            alone: false,
+        };
+        assert_eq!(views.see(ahead), [true, false]);
+        assert_eq!(views.see(aside), [false, false]);
+        assert_eq!(views.see(behind), [false, true]);
+        // On a server for one player only what is behind the eye is left out.
+        views.alone = true;
+        assert_eq!(views.see(aside), [true, false]);
+        // Without the world in it, nothing is.
+        views.cameras = [None; 2];
+        assert_eq!(views.see(ahead), [false, false]);
+    }
+
+    /// `latched.prevframe`: written by the bone set-up (`client.dll` `0x1004bf00`) of a drawn model
+    /// that is not fading, and by `CL_ResetLatchedVars` (`hw.dll` `0x101f6100`).
+    #[test]
+    fn an_old_sequence_fades_from_the_last_drawn_frame() {
+        let mut builder = ViewBuilder::new();
+        let sequences = (0..8).map(|_| CachedSeqMeta {
+            fps: 30.0,
+            num_frames: 61,
+            num_blends: 1,
+            looping: false,
+            linearmovement: Vec3::ZERO,
+            events: Vec::new(),
+        });
+        let sequences: Vec<_> = sequences.collect();
+        builder.vm_seq_cache.insert("m".into(), sequences.into());
+        let mut e = standing_player(3, Vec3::ZERO, Vec3::ZERO);
+        e.latched.prevsequence = 7;
+        e.latched.sequencetime = 10.0;
+        let mut draw = |e: &VisibleEntity, seen: bool, time: f32| {
+            let mut r = RenderEntity::new(3, ModelHandle(1), Vec3::ZERO);
+            r.animtime = 10.0;
+            r.framerate = 1.0;
+            r.seen = [seen, false];
+            builder.fade_sequence(e, &mut r, Some("m"), time);
+            (
+                r.prev_sequence.map(|p| (p.0, p.1)),
+                builder.drawn_frames[&3].frame,
+            )
+        };
+        // Not fading: every drawn picture keeps its frame, one out of view does not.
+        let kept = 15.0;
+        assert_eq!(draw(&e, true, 10.5), (None, kept));
+        assert_eq!(draw(&e, false, 11.0), (None, kept));
+        // A new sequence: the old one stays at the kept frame.
+        e.latched.sequencetime = 11.0;
+        assert_eq!(draw(&e, true, 11.1), (Some((7, kept)), kept));
+        // A full reset estimates the frame anew and fades too.
+        e.latched.resets += 1;
+        e.latched.sequencetime = 11.0;
+        let (fade, frame) = draw(&e, true, 11.1);
+        assert!((frame - 3.0).abs() < 1e-3, "{frame}");
+        assert_eq!(fade, Some((7, frame)));
     }
 
     /// `client.dll` `0x1006bdb0` second pass and `0x10055750`: the map in the inset of the 3D

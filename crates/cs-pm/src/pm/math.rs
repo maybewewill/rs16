@@ -19,21 +19,24 @@ pub fn is_nan(x: f32) -> bool {
     (x.to_bits() as i32 & NANMASK) == NANMASK
 }
 
+/// The sine and cosine `AngleVectors` takes of an angle in degrees, for the places of the original
+/// that turn by one angle in the same arithmetic.
+pub fn sin_cos_deg(degrees: f32) -> (f32, f32) {
+    const TO_RAD: f64 = std::f64::consts::PI * 2.0 / 360.0;
+    let (sin, cos) = f64::from((f64::from(degrees) * TO_RAD) as f32).sin_cos();
+    (sin as f32, cos as f32)
+}
+
 /// `AngleVectors`: forward, right and up vectors of `angles` (pitch, yaw, roll in degrees).
 /// `angle = real_t(angles[i] * (M_PI * 2 / 360))`: the product is a `double`, then cast to `float`;
 /// `sin`/`cos` are the `double` functions on that `float`, stored in a `float` (client.dll
-/// `0x1005d280`); the `float` functions differ from them in the last bit now and then.
+/// `0x1005d280`, hw.dll `0x101d8870`); the `float` functions differ from them in the last bit now
+/// and then.
 #[allow(clippy::neg_multiply)] // `-1 * x` is kept as in the source
 pub fn angle_vectors(angles: Vec3) -> (Vec3, Vec3, Vec3) {
-    const TO_RAD: f64 = std::f64::consts::PI * 2.0 / 360.0;
-    let sin_cos = |a: f32| {
-        let (sin, cos) = f64::from((f64::from(a) * TO_RAD) as f32).sin_cos();
-        (sin as f32, cos as f32)
-    };
-
-    let (sy, cy) = sin_cos(angles[YAW]);
-    let (sp, cp) = sin_cos(angles[PITCH]);
-    let (sr, cr) = sin_cos(angles[ROLL]);
+    let (sy, cy) = sin_cos_deg(angles[YAW]);
+    let (sp, cp) = sin_cos_deg(angles[PITCH]);
+    let (sr, cr) = sin_cos_deg(angles[ROLL]);
 
     let forward = Vec3::new(cp * cy, cp * sy, -sp);
     let right = Vec3::new(
@@ -128,6 +131,36 @@ mod tests {
         let (f, r, _) = angle_vectors(Vec3::new(0.0, 90.0, 0.0));
         assert!((f - Vec3::new(0.0, 1.0, 0.0)).abs().max_element() < 1e-6);
         assert!((r - Vec3::new(1.0, 0.0, 0.0)).abs().max_element() < 1e-6);
+    }
+
+    /// Two of the 100,000 random angles hw.dll and client.dll were run on in an emulator, whose
+    /// answers the `float` functions miss.
+    #[test]
+    fn angle_vectors_have_the_bits_of_the_original() {
+        for (angles, want) in [
+            (
+                [0xc0c3a83e, 0x4034a9b6, 0x00000000],
+                [
+                    0x3f7e3c1f, 0x3d4892c3, 0x3dda22fa, 0x3d49b886, 0xbf7fb07a, 0x80000000,
+                    0xbdd9df37, 0xbbabe2b2, 0x3f7e8b31,
+                ],
+            ),
+            (
+                [0x41546100, 0x4303f301, 0x00000000],
+                [
+                    0xbf268e96, 0x3f394f6b, 0xbe6b1cf8, 0x3f3e6594, 0x3f2b20f8, 0x80000000,
+                    0xbe1d2aa1, 0x3e2edcca, 0x3f79292b,
+                ],
+            ),
+        ] {
+            let (f, r, u) = angle_vectors(Vec3::from_array(angles.map(f32::from_bits)));
+            let got: Vec<u32> = [f, r, u]
+                .iter()
+                .flat_map(|v| v.to_array())
+                .map(f32::to_bits)
+                .collect();
+            assert_eq!(got, want);
+        }
     }
 
     #[test]

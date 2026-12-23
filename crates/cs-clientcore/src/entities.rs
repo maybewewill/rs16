@@ -106,7 +106,10 @@ pub struct PositionHistory {
 pub struct Latched {
     pub prevorigin: Vec3,
     pub prevangles: Vec3,
-    pub prevframe: f32,
+    /// How often [`ClientEntity::reset_latched_vars`] started the entity anew. The engine then
+    /// sets `prevframe`, the frame an old sequence fades out from, to the current one; after that
+    /// only the bone set-up of a picture writes it, so whoever draws the entity keeps it.
+    pub resets: u32,
     pub prevanimtime: f32,
     pub prevsequence: u16,
     pub sequencetime: f32,
@@ -208,11 +211,8 @@ impl ClientEntity {
         (self.curstate.origin - self.prevstate.origin).max_element() > 128.0
     }
 
-    /// `CL_ResetLatchedVars` (studio models only: the source returns early for the others).
-    ///
-    /// Deviation: `latched.prevframe` is the state's `frame`; the engine estimates the frame
-    /// from the sequence data of the model (`R_StudioEstimateFrame`), which this crate does not
-    /// have.
+    /// `CL_ResetLatchedVars` (hw.dll `0x101f6100`; studio models only: the source returns early
+    /// for the others).
     pub fn reset_latched_vars(&mut self, full_reset: bool, mtime: f64) {
         if self.model != Some(ModelKind::Studio) {
             return;
@@ -221,7 +221,7 @@ impl ClientEntity {
             self.latched.prevblending = self.curstate.blending;
             self.latched.sequencetime = self.curstate.animtime;
             self.latched.prevcontroller = self.curstate.controller;
-            self.latched.prevframe = self.curstate.frame;
+            self.latched.resets = self.latched.resets.wrapping_add(1);
             self.prevstate = self.curstate.clone();
             self.prev_msg_time = self.cur_msg_time;
         }
@@ -240,7 +240,6 @@ impl ClientEntity {
         self.latched.prevorigin = self.prevstate.origin;
         self.latched.prevangles = self.prevstate.angles;
         self.latched.prevanimtime = self.prevstate.animtime;
-        self.latched.prevframe = self.prevstate.frame;
         if self.curstate.sequence != self.prevstate.sequence {
             self.latched.prevseqblending = self.prevstate.blending;
             self.latched.prevsequence = self.prevstate.sequence;

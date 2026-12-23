@@ -1084,10 +1084,19 @@ impl SndMix {
         if samples.is_empty() {
             return;
         }
-        let known = self.speakers.iter().position(|s| s.entity == entity);
-        let Some(v) = known.or_else(|| self.speakers.iter().position(|s| s.entity == -1)) else {
+        let Some(v) = self.assign_voice(entity) else {
             return;
         };
+        let s = &mut self.speakers[v];
+        s.ring.extend(samples);
+        let extra = s.ring.len().saturating_sub(VOICE_RING);
+        s.ring.drain(..extra);
+    }
+
+    /// Every packet of a player takes or keeps its channel, even one without a sample.
+    pub fn assign_voice(&mut self, entity: i32) -> Option<usize> {
+        let known = self.speakers.iter().position(|s| s.entity == entity);
+        let v = known.or_else(|| self.speakers.iter().position(|s| s.entity == -1))?;
         let s = &mut self.speakers[v];
         if known.is_none() {
             s.entity = entity;
@@ -1096,9 +1105,17 @@ impl SndMix {
             self.ducking = true;
         }
         s.starved = false;
-        s.ring.extend(samples);
-        let extra = s.ring.len().saturating_sub(VOICE_RING);
-        s.ring.drain(..extra);
+        Some(v)
+    }
+
+    /// `voice_enable 0`: `Voice_Deinit` (hw.dll `0x10234f90`) ends every voice at once.
+    pub fn stop_voices(&mut self) {
+        for v in 0..VOICE_CHANNELS {
+            if self.speakers[v].entity != -1 {
+                self.stop_sound(self.view_entity, CHAN_NETWORK_VOICE + v as i32);
+                self.end_speaker(v);
+            }
+        }
     }
 
     /// `Voice_Idle` (`0x10234f90`), once per frame before the frame's sound update.

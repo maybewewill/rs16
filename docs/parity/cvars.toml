@@ -3129,6 +3129,31 @@ status = "tested"
 evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-client/tests/phase9_sound.rs::voice_opus_native_loopback_jitter_and_plc"
 
 [[item]]
+id = "voice_clientdebug"
+status = "implemented"
+evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry; crates/cs-cvar/src/defaults.rs"
+
+[[item]]
+id = "voice_dsound"
+status = "implemented"
+evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry; crates/cs-cvar/src/defaults.rs"
+
+[[item]]
+id = "voice_profile"
+status = "implemented"
+evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry; crates/cs-cvar/src/defaults.rs"
+
+[[item]]
+id = "voice_showchannels"
+status = "implemented"
+evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry; crates/cs-cvar/src/defaults.rs"
+
+[[item]]
+id = "voice_showincoming"
+status = "implemented"
+evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry; crates/cs-cvar/src/defaults.rs"
+
+[[item]]
 id = "voice_enable"
 status = "tested"
 evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-client/tests/phase9_sound.rs::voice_opus_native_loopback_jitter_and_plc"

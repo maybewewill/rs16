@@ -1710,7 +1710,7 @@ fn screen5_crosshair_30_weapon_table_and_1280x800_usp_parity() {
     };
     // Exact 1280x800 auto-size USP match to orig_chat_1280x800.png (gap=16, bar_len=10 -> [-25..-16, +16..+25])
     let g_1280 = state.compute_geometry(&usp_idle, "auto", 1280);
-    assert_eq!((g_1280.gap, g_1280.bar_len, g_1280.alpha), (16, 10, 255));
+    assert_eq!((g_1280.gap, g_1280.bar_len, g_1280.alpha), (16, 10, 202));
 
     // Airborne doubles distance -> 16 -> scaled 32 at 1280x800
     let mut air_state = CrosshairState::default();
@@ -1746,7 +1746,23 @@ fn screen5_crosshair_30_weapon_table_and_1280x800_usp_parity() {
         1280,
     );
     assert!(g_shot.gap > g_1280.gap);
-    assert_eq!(g_shot.alpha, 215);
+    assert_eq!(g_shot.alpha, 162);
+    assert_eq!(state.crosshair_dist, 11.0);
+
+    // It closes by the same step with every drawn frame, however long the frame was.
+    for want in [10.757, 10.517_159, 10.280_436] {
+        let shot = CrosshairInputs {
+            shots_fired: 1,
+            ..usp_idle
+        };
+        state.compute_geometry(&shot, "auto", 1280);
+        assert!(
+            (state.crosshair_dist - want).abs() < 1e-5,
+            "{}",
+            state.crosshair_dist
+        );
+    }
+    assert_eq!(state.alpha, 168);
 
     // Size overrides: small (1024 base) < medium (800 base) < large (640 base)
     let mut s_small = CrosshairState::default();

@@ -376,6 +376,46 @@ pub enum Pace {
     SleepUntil(Instant),
 }
 
+/// The frame time the game sees for a frame that took `elapsed` (`host_frametime`, hw.dll
+/// `0x101d43d0`): scaled first, then capped.
+pub fn frame_seconds(elapsed: Duration, timescale: f32) -> f64 {
+    (elapsed.as_secs_f64() * f64::from(timescale)).clamp(0.0001, cs_local::MAX_FRAME_SECS)
+}
+
+/// The part of the connection state the frame rate rules look at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostState {
+    Disconnected,
+    Connecting,
+    Active,
+}
+
+/// The frame rate of the retail filter (`hw.dll` `0x101d43d0`), its rules in their order.
+/// `fps_max 0` is not unlimited: it ends at 0.5, or 20 with more than one player slot.
+pub fn effective_fps_limit(
+    fps_max: f32,
+    fps_override: bool,
+    gl_vsync: bool,
+    state: HostState,
+    max_clients: u8,
+) -> f32 {
+    let mut fps = fps_max;
+    if state == HostState::Connecting {
+        fps = 31.0;
+    }
+    fps = fps.max(0.5);
+    if !fps_override {
+        fps = fps.min(100.0);
+    }
+    if max_clients > 1 {
+        fps = fps.max(20.0);
+    }
+    if gl_vsync && !fps_override {
+        fps = 100.0;
+    }
+    fps
+}
+
 /// The frame filter of retail `Host_FilterTime` (`hw.dll` `0x101d43d0`): a frame runs once
 /// `timescale / (fps + 0.5)` has passed since the previous one started, and that start becomes
 /// "now", so lateness is not made up. Retail spins for the whole wait. This one lets the caller

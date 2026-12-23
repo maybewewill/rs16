@@ -390,16 +390,17 @@ impl World {
     /// `CWorld::KeyValue` (mp.dll `0x100C2150`), the keys that concern a server.
     fn key_values(eng: &mut EngineApi<'_>, id: EdictId, keys: &[(String, String)]) {
         for (key, value) in keys {
-            match key.as_str() {
+            // `parse_entities` gives the keys of a map in small letters.
+            match key.to_ascii_lowercase().as_str() {
                 "skyname" => eng.set_cvar("sv_skyname", value),
-                "WaveHeight" => {
+                "waveheight" => {
                     let scale = atof(value) * 0.125;
                     if let Some(v) = eng.ent_mut(id) {
                         v.scale = scale;
                     }
                     eng.set_cvar("sv_wateramp", &scale.to_string());
                 }
-                "MaxRange" => {
+                "maxrange" => {
                     if let Some(v) = eng.ent_mut(id) {
                         v.speed = atof(value);
                     }

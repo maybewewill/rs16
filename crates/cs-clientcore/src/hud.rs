@@ -424,6 +424,13 @@ pub struct HudState {
     pub round_time: u16,
     /// Client time `RoundTime` arrived.
     pub round_time_at: f64,
+    /// The drawn clock (`gHUD.m_flTime`) and the time on it at which the round ends; the end is
+    /// set by the first picture after `RoundTime` (client.dll `0x1004dd80`).
+    pub round_clock: Option<(f32, f32)>,
+    /// The same one picture earlier: the bar of a spectator is written before the HUD is drawn.
+    pub round_clock_before: Option<(f32, f32)>,
+    /// `RoundTime` came after the last picture.
+    pub round_time_new: bool,
     /// The round timer is drawn: from the start (`client.dll:0x10050ae9`) until the bomb is
     /// planted (`0x10052fa9`), and again after `ShowTimer` (`0x10053826`).
     pub timer_visible: bool,
@@ -549,6 +556,9 @@ impl Default for HudState {
             item_status: 0,
             round_time: 0,
             round_time_at: 0.0,
+            round_clock: None,
+            round_clock_before: None,
+            round_time_new: false,
             timer_visible: true,
             status_icons: BTreeMap::new(),
             status_text: BTreeMap::new(),
@@ -702,7 +712,29 @@ fn decode_director_text_message(bytes: &[u8], now: f64) -> Option<TeTextMessage>
 impl HudState {
     /// Seconds the round has left now (`RoundTime` counts down on the client).
     pub fn round_seconds_left(&self, now: f64) -> f64 {
+        if let Some((time, end)) = self.round_clock {
+            return f64::from((end - time).max(0.0));
+        }
         (f64::from(self.round_time) - (now - self.round_time_at)).max(0.0)
+    }
+
+    /// The seconds the bar of a spectator shows (client.dll `0x10035090`).
+    pub fn round_seconds_label(&self, now: f64) -> u32 {
+        match self.round_clock_before {
+            Some((time, end)) => (end - time).max(0.0) as u32,
+            None if self.round_clock.is_some() => 0,
+            None => self.round_seconds_left(now) as u32,
+        }
+    }
+
+    /// The picture that is about to be drawn shows the client time `time`.
+    pub fn draw_at(&mut self, time: f32) {
+        let end = match self.round_clock {
+            Some((_, end)) if !self.round_time_new => end,
+            _ => f32::from(self.round_time) + time,
+        };
+        self.round_time_new = false;
+        self.round_clock_before = self.round_clock.replace((time, end));
     }
 
     /// Stores a `TE_TEXTMESSAGE` or `SVC_DIRECTOR` `DRC_CMD_MESSAGE` banner for HUD rendering.
@@ -897,6 +929,7 @@ impl HudState {
             CsUserMsg::RoundTime(t) => {
                 self.round_time = *t;
                 self.round_time_at = now;
+                self.round_time_new = true;
             }
             CsUserMsg::ShowTimer => self.timer_visible = true,
             CsUserMsg::StatusIcon {
@@ -1408,6 +1441,9 @@ pub struct ClientEffects {
     pub voice: VoiceQueue,
     pub hud: HudState,
     pub rng: FxRandom,
+    /// How often the local player's guns fired (`g_iShotsFired`): one per event of a gun,
+    /// whatever the magazine says.
+    pub local_shots: u32,
     /// The time of the last shake update (the engine's `oldtime`).
     shake_last: f64,
     /// `max_smokepuffs` CVar value (default `120`).
@@ -1444,6 +1480,7 @@ impl Default for ClientEffects {
             rng: FxRandom::default(),
             shake_last: 0.0,
             max_smokepuffs: 120,
+            local_shots: 0,
             fastsprites: 0,
             max_shells: 120,
             shell_times: VecDeque::new(),
@@ -1652,6 +1689,9 @@ impl ClientEffects {
         for ev in &fired {
             match &ev.fx {
                 EventFx::Weapon(fx) => {
+                    if fx.local {
+                        self.local_shots = self.local_shots.wrapping_add(1);
+                    }
                     if let Some(shell) = &fx.shell {
                         self.eject(shell, env);
                     }
@@ -1907,6 +1947,28 @@ mod tests {
         assert_eq!(h.ammo[&2], 90);
         assert_eq!(h.round_seconds_left(25.0), 100.0);
         assert_eq!(h.round_seconds_left(1000.0), 0.0);
+    }
+
+    /// client.dll `0x1004dd80`: the first picture after `RoundTime` sets the end of the round, and
+    /// the bar of a spectator (`0x10035090`) still has the clock of the picture before.
+    #[test]
+    fn the_round_ends_from_the_first_picture_and_the_bar_is_one_behind() {
+        let mut h = HudState::default();
+        h.handle(&um("RoundTime", CsUserMsg::RoundTime(90)), 100.0);
+        h.draw_at(50.0);
+        assert_eq!(h.round_seconds_left(0.0), 90.0);
+        assert_eq!(h.round_seconds_label(0.0), 0);
+        h.draw_at(50.5);
+        assert_eq!(h.round_seconds_left(0.0), 89.5);
+        assert_eq!(h.round_seconds_label(0.0), 90);
+        h.draw_at(51.5);
+        assert_eq!(h.round_seconds_label(0.0), 89);
+        h.handle(&um("RoundTime", CsUserMsg::RoundTime(20)), 100.0);
+        assert_eq!(h.round_seconds_left(0.0), 88.5);
+        h.draw_at(52.0);
+        assert_eq!(h.round_seconds_left(0.0), 20.0);
+        h.draw_at(80.0);
+        assert_eq!(h.round_seconds_left(0.0), 0.0);
     }
 
     #[test]

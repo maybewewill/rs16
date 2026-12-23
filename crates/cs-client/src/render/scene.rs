@@ -263,6 +263,8 @@ pub struct RenderEntity {
     /// Optional previous-sequence blending bytes (`e.latched.prevseqblending`) used during
     /// upper-body sequence crossfade transitions.
     pub prev_seq_blending: Option<[u8; 2]>,
+    /// The picture and the inset have the model in view (`R_StudioCheckBBox`).
+    pub seen: [bool; 2],
     pub scroll_speed: f32,
     /// Team-colored X-Ray silhouette RGB (`spec_xray 1`, strict spectator/demo gate enforced by
     /// `ViewBuilder`). `None` suppresses the second occluded pass.
@@ -307,6 +309,7 @@ impl RenderEntity {
             gait: None,
             prev_sequence: None,
             prev_seq_blending: None,
+            seen: [true; 2],
             scroll_speed: 0.0,
             xray_color: None,
             attachment_anchor: None,
@@ -378,17 +381,8 @@ pub struct SceneFrame {
     pub quads: Vec<SpriteQuad>,
 }
 
-/// `AngleVectors` with GoldSrc conventions: angles are (pitch, yaw, roll) in degrees, positive
-/// pitch looks down.
-pub fn angle_vectors(angles: Vec3) -> (Vec3, Vec3, Vec3) {
-    let (sp, cp) = angles.x.to_radians().sin_cos();
-    let (sy, cy) = angles.y.to_radians().sin_cos();
-    let (sr, cr) = angles.z.to_radians().sin_cos();
-    let forward = Vec3::new(cp * cy, cp * sy, -sp);
-    let right = Vec3::new(-sr * sp * cy + cr * sy, -sr * sp * sy - cr * cy, -sr * cp);
-    let up = Vec3::new(cr * sp * cy + sr * sy, cr * sp * sy - sr * cy, cr * cp);
-    (forward, right, up)
-}
+/// Angles are (pitch, yaw, roll) in degrees, positive pitch looks down.
+pub use cs_pm::pm::math::angle_vectors;
 
 /// Entity-to-world matrix: columns `forward`, `-right`, `up`, translation `origin`, optionally
 /// scaled. Port of `Matrix3x4_CreateFromEntity` as used by `R_RotateForEntity`
@@ -980,7 +974,7 @@ pub fn sprite_axes(
             })
         }
         SpriteType::ParallelOriented => {
-            let (sr, cr) = angles.z.to_radians().sin_cos();
+            let (sr, cr) = cs_pm::pm::math::sin_cos_deg(angles.z);
             Some(SpriteAxes {
                 origin,
                 right: view.right * cr + view.up * sr,

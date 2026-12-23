@@ -23,11 +23,8 @@
 //!   spot: the error check flags it once (bounded by the commands of the lost packet) and the
 //!   next frame, which the prediction restarts from, is exact again. Accepted transient,
 //!   tested by `prediction_recovers_from_loss`.
-//! - `TxferPredictionData`: what the prediction carries across a server frame (`oldbuttons`,
-//!   `flFallVelocity`, `iStepLeft`, `fuser2`, `flDuckTime` and `bInDuck`).
-//!   `fuser2` keeps exact float stamina across `DT_FLOAT(14, 1.0)` wire truncation while
-//!   respecting genuine server resets (`|cd - carried| > 1.5`).
-//!   `maxspeed`, `deadflag`, and weapon state follow the server's `clientdata`.
+//! - `TxferPredictionData`: `oldbuttons`, `flFallVelocity` and `iStepLeft`, see [`Carried`].
+//!   Everything else follows the server's `clientdata`.
 //! - Weapon prediction is bookkeeping (plan, Global Constraints): the clip, animation and
 //!   timers come from `weapon_data`/`clientdata`, time passes through the timers by each
 //!   command's `msec` ([`WeaponState::post_run_cmd`]); no `ItemPostFrame` runs on the client.
@@ -47,9 +44,7 @@ use cs_pm::physent::{
     self, CONTENTS_LADDER, MAX_MOVEENTS, MAX_PHYSENTS, PM_PLAYER_MAXS, PM_PLAYER_MINS, PhysEnt,
     PhysEntView, PhysModel, PmPhysEnts, PmTraceResult, world_physent,
 };
-use cs_pm::pm::consts::{
-    CONTENTS_EMPTY, FL_BASEVELOCITY, FL_DUCKING, FL_FROZEN, FL_ONGROUND, MOVETYPE_WALK,
-};
+use cs_pm::pm::consts::{CONTENTS_EMPTY, FL_DUCKING, FL_ONGROUND, MOVETYPE_WALK};
 use cs_pm::pm::{MoveVars, PlayerMove, PmCmd, PmShared, PmTrace, PmWorld, pm_init, pm_move};
 use cs_proto48::delta::{GoldSrcEntityState, GoldSrcUserCmd, GoldSrcWeaponData};
 use cs_proto48::messages::MoveVarsMsg;
@@ -86,8 +81,6 @@ pub const CHECK_LOG_CAPACITY: usize = 512;
 const SOLID_NOT: u8 = 0;
 const SOLID_TRIGGER: u8 = 1;
 const SOLID_BBOX: u8 = 2;
-const SOLID_SLIDEBOX: u8 = 3;
-const SOLID_BSP: u8 = 4;
 
 /// `CL_RunUsercmd`'s split: a command over [`MAX_USERCMD_MSEC`] becomes two of half the `msec`
 /// (integer division), the second without `impulse` and `weaponselect`; each half is split the
@@ -280,11 +273,11 @@ impl WeaponState {
 pub struct LocalState {
     pub origin: Vec3,
     pub velocity: Vec3,
-    /// `playerstate.angles` / `pmove->angles`: the view angles the command gave, with the roll
-    /// the movement adds.
+    /// `playerstate.angles`: those of the player's entity in the server's frame. The movement
+    /// starts from them (a dead player keeps them), and `CL_RunUsercmd` (hw.dll `0x101ac460`)
+    /// does not take its own back.
     pub angles: Vec3,
     pub basevelocity: Vec3,
-    pub movedir: Vec3,
     pub view_ofs: Vec3,
     pub punchangle: Vec3,
     pub flags: i32,
@@ -323,7 +316,6 @@ impl Default for LocalState {
             velocity: Vec3::ZERO,
             angles: Vec3::ZERO,
             basevelocity: Vec3::ZERO,
-            movedir: Vec3::ZERO,
             view_ofs: Vec3::new(0.0, 0.0, 17.0),
             punchangle: Vec3::ZERO,
             flags: 0,
@@ -354,23 +346,15 @@ impl Default for LocalState {
     }
 }
 
-/// What the prediction keeps of its own result across a server frame (`HUD_TxferPredictionData`).
-#[derive(Debug, Clone, Default)]
+/// What the prediction keeps of its own result across a server frame (`HUD_TxferPredictionData`,
+/// client.dll `0x100498a0`). The original copies the predicted state into the new frame before
+/// the delta is decoded, so only what no delta describes stays: `delta.lst` has the stamina, the
+/// duck timer and the step timer, and those are the server's, rounded as they were sent.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Carried {
     pub oldbuttons: i32,
     pub fl_fall_velocity: f32,
     pub i_step_left: i32,
-    /// Predicted `flTimeStepSound` at the acknowledged packet (`None` when the ack had no
-    /// matching prediction entry so server `clientdata.fl_time_step_sound` is authoritative).
-    pub fl_time_step_sound: Option<i32>,
-    pub fuser2: f32,
-    pub fl_duck_time: i32,
-    pub b_in_duck: bool,
-    /// `pmove->movedir`: the server never sends it, and `HUD_TxferPredictionData`
-    /// (client.dll `0x100498a0`) does not copy it either, so it lives on in the client's
-    /// persistent `playermove_t` from one command to the next. A water jump
-    /// (`PM_CheckWaterJump` sets it, `waterjumptime` keeps the jump going) reads it back.
-    pub movedir: Vec3,
 }
 
 impl LocalState {
@@ -383,55 +367,12 @@ impl LocalState {
         let cd = frame.clientdata.as_ref()?;
         let ps: Option<&GoldSrcEntityState> = frame.entity(local).map(|e| &e.state);
         let flags = cd.flags as i32;
-        let (fuser2, fl_duck_time, b_in_duck, fl_time_step_sound) = match carried {
-            Some(c) => {
-                // `clientdata.fuser2` is wire-quantized to integer steps (`DT_FLOAT(14, 1.0)`).
-                // Keep our predicted float stamina when the server agrees within wire rounding.
-                let fuser2 = if (cd.fuser2 - c.fuser2).abs() <= 1.5 {
-                    c.fuser2
-                } else {
-                    cd.fuser2
-                };
-                let (fl_duck_time, b_in_duck) = if (cd.fl_duck_time - c.fl_duck_time).abs() <= 1
-                    && (cd.b_in_duck != 0) == c.b_in_duck
-                {
-                    (c.fl_duck_time, c.b_in_duck)
-                } else {
-                    (cd.fl_duck_time, cd.b_in_duck != 0)
-                };
-                // Preserve `flTimeStepSound` phase across small tick/quantization jitter or
-                // servers that omit `flTimeStepSound` (`0` while grounded and unfrozen), while
-                // honoring genuine server resets (> 16 ms divergence, e.g. spawn/landing/unduck).
-                let fl_time_step_sound = match c.fl_time_step_sound {
-                    Some(carried_step) => {
-                        let omitted_on_ground = (flags & FL_ONGROUND != 0)
-                            && (flags & FL_FROZEN == 0)
-                            && cd.fl_time_step_sound == 0
-                            && carried_step > 0;
-                        if omitted_on_ground || (cd.fl_time_step_sound - carried_step).abs() <= 16 {
-                            carried_step
-                        } else {
-                            cd.fl_time_step_sound
-                        }
-                    }
-                    None => cd.fl_time_step_sound,
-                };
-                (fuser2, fl_duck_time, b_in_duck, fl_time_step_sound)
-            }
-            None => (
-                cd.fuser2,
-                cd.fl_duck_time,
-                cd.b_in_duck != 0,
-                cd.fl_time_step_sound,
-            ),
-        };
-        let carried = carried.cloned().unwrap_or_default();
+        let carried = carried.copied().unwrap_or_default();
         Some(Self {
             origin: cd.origin,
             velocity: cd.velocity,
             angles: ps.map_or(Vec3::ZERO, |p| p.angles),
             basevelocity: ps.map_or(Vec3::ZERO, |p| p.basevelocity),
-            movedir: carried.movedir,
             view_ofs: cd.view_ofs,
             punchangle: cd.punchangle,
             flags,
@@ -448,16 +389,16 @@ impl LocalState {
             oldbuttons: carried.oldbuttons,
             fl_fall_velocity: carried.fl_fall_velocity,
             i_step_left: carried.i_step_left,
-            fl_duck_time,
+            fl_duck_time: cd.fl_duck_time,
             fl_swim_time: cd.fl_swim_time,
             waterjumptime: cd.waterjumptime,
-            b_in_duck,
-            fl_time_step_sound,
+            b_in_duck: cd.b_in_duck != 0,
+            fl_time_step_sound: cd.fl_time_step_sound,
             maxspeed: cd.maxspeed,
             deadflag: cd.deadflag,
             health: cd.health,
             iuser: [cd.iuser1, cd.iuser2, cd.iuser3, cd.iuser4],
-            fuser: [cd.fuser1, fuser2, cd.fuser3, 0.0],
+            fuser: [cd.fuser1, cd.fuser2, cd.fuser3, 0.0],
             vuser: [Vec3::ZERO, cd.vuser2, cd.vuser3, cd.vuser4],
             weapon: WeaponState {
                 next_attack: cd.m_fl_next_attack,
@@ -475,11 +416,6 @@ impl LocalState {
             oldbuttons: self.oldbuttons,
             fl_fall_velocity: self.fl_fall_velocity,
             i_step_left: self.i_step_left,
-            fl_time_step_sound: Some(self.fl_time_step_sound),
-            fuser2: self.fuser[1],
-            fl_duck_time: self.fl_duck_time,
-            b_in_duck: self.b_in_duck,
-            movedir: self.movedir,
         }
     }
 }
@@ -635,16 +571,23 @@ pub struct Predictor {
     /// The local state after the last command of packet `s`, by `s & UPDATE_MASK` (the sequence is
     /// kept to tell a stale slot).
     predicted: Vec<Option<(u32, LocalState)>>,
-    /// `cl.local.predicted_origins`: `(sequence, origin)` by `sequence & UPDATE_MASK`.
-    predicted_origins: Vec<Option<(u32, Vec3)>>,
+    /// `cl.predicted_origins`, by `sequence & UPDATE_MASK`. As in the original nothing tells a
+    /// stale slot, and an accepted check writes the slot of the server's frame.
+    predicted_origins: Vec<Option<Vec3>>,
+    /// `cl.predicted_frames`: slot `frame + n` is the state `n` commands after the server's frame.
+    predicted_frames: Vec<Option<Carried>>,
     carried: Option<Carried>,
-    /// The sequence of the frame the last update was based on.
+    /// The server's frame of the last [`packet`](Self::packet) and what it acknowledged.
     last_frame: u32,
+    last_ack: u32,
+    /// `pmove->movedir`: the client has one `playermove_t`, and nothing else writes the direction
+    /// of a water jump, so it lives on from one command to the next.
+    movedir: Vec3,
     /// When the last command the server acknowledged was made.
     last_acked_time: f64,
     out: Prediction,
     /// `cl.correction_time`: what is left of the smoothing of a correction.
-    correction_time: f32,
+    correction_time: f64,
     /// `cl.local.lastorigin`: the view origin the last call left.
     last_origin: Vec3,
     smoothtime_reset: bool,
@@ -662,6 +605,7 @@ pub struct Predictor {
     sent_anim: (i32, i32),
     /// The health after the last new command, to see the player come back to life.
     last_health: f32,
+    crosshair_body: Option<CrosshairBody>,
     /// Next monotonic local command sequence number assigned in [`push_cmd`](Self::push_cmd).
     next_cmd_seq: u64,
     /// Highest `cmd_seq` already simulated once (`runfuncs = true`); replays never re-emit.
@@ -678,6 +622,42 @@ pub struct Predictor {
     /// `cl.paused`: the server told the client it is paused (`svc_setpause`); the prediction
     /// stands still (see [`set_paused`](Self::set_paused)).
     paused: bool,
+}
+
+/// What the crosshair knows of the player: the state **before** the last command that was
+/// predicted, while a weapon is in hand (`client.dll` `0x10013d10`). Without prediction it
+/// stays what it was.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CrosshairBody {
+    /// `clientdata.flags`: `FL_ONGROUND` and `FL_DUCKING` matter.
+    pub flags: i32,
+    /// `m_iWeaponState` of the weapon in hand.
+    pub weapon_state: i32,
+    /// The length of the velocity, up and down included.
+    pub speed: f32,
+}
+
+impl CrosshairBody {
+    pub fn on_ground(self) -> bool {
+        self.flags & FL_ONGROUND != 0
+    }
+
+    pub fn ducking(self) -> bool {
+        self.flags & FL_DUCKING != 0
+    }
+
+    fn of(from: &LocalState) -> Option<Self> {
+        let weapon = u8::try_from(from.weapon.weapon_id).ok()?;
+        matches!(weapon, 1 | 3..=30).then(|| Self {
+            flags: from.flags,
+            weapon_state: from
+                .weapon
+                .weapons
+                .get(&weapon)
+                .map_or(0, |w| w.m_i_weapon_state),
+            speed: from.velocity.length(),
+        })
+    }
 }
 
 impl Default for Predictor {
@@ -697,8 +677,11 @@ impl Predictor {
             cmds: VecDeque::new(),
             predicted: vec![None; UPDATE_BACKUP],
             predicted_origins: vec![None; UPDATE_BACKUP],
+            predicted_frames: vec![None; UPDATE_BACKUP],
             carried: None,
             last_frame: 0,
+            last_ack: 0,
+            movedir: Vec3::ZERO,
             last_acked_time: 0.0,
             out: Prediction::default(),
             correction_time: 0.0,
@@ -707,6 +690,7 @@ impl Predictor {
             rng: 0x2545_f491,
             sounds: Vec::new(),
             weapon_events: Vec::new(),
+            crosshair_body: None,
             weapon_objects: BTreeMap::new(),
             view_angles: None,
             view_anims: Vec::new(),
@@ -858,6 +842,11 @@ impl Predictor {
         self.view_angles = angles.is_finite().then_some(angles);
     }
 
+    /// See [`CrosshairBody`]; `None` until a command was predicted.
+    pub fn crosshair_body(&self) -> Option<CrosshairBody> {
+        self.crosshair_body
+    }
+
     /// Local weapon events emitted for `runfuncs && cl_lw` steps since the last call.
     pub fn take_weapon_events(&mut self) -> Vec<PredictedWeaponEvent> {
         std::mem::take(&mut self.weapon_events)
@@ -907,10 +896,7 @@ impl Predictor {
 
     /// The origin predicted after the last command of packet `sequence`, while the ring holds it.
     pub fn predicted_origin(&self, sequence: u32) -> Option<Vec3> {
-        match self.predicted_origins[(sequence & UPDATE_MASK) as usize] {
-            Some((s, o)) if s == sequence => Some(o),
-            _ => None,
-        }
+        self.predicted_origins[(sequence & UPDATE_MASK) as usize]
     }
 
     /// The velocity predicted after the last command of packet `sequence`, while the ring holds it.
@@ -942,11 +928,6 @@ impl Predictor {
         self.paused = paused;
     }
 
-    /// Whether the last [`update`](Self::update) already had the server's frame `sequence`.
-    pub(crate) fn has_checked(&self, sequence: u32) -> bool {
-        self.last_frame == sequence
-    }
-
     /// Whether the prediction is frozen by a pause.
     pub fn is_paused(&self) -> bool {
         self.paused
@@ -956,12 +937,13 @@ impl Predictor {
         !self.settings.nopred && !intermission
     }
 
-    /// One frame: checks the server's newest frame against the earlier prediction, then replays
-    /// the unacknowledged commands on it (`CL_CheckPredictionError`, `CL_PredictMovement`).
+    /// The prediction of one frame as `CL_Move` runs it: [`packet`](Self::packet) for a frame of
+    /// the server not seen yet, then `CL_PredictMovement(false)`: the unacknowledged commands on
+    /// top of the newest frame.
     pub fn update(&mut self, inp: &PredictInputs<'_>) -> Option<f32> {
         let raw_dt = inp.now - self.last_update;
         let frametime = if raw_dt.is_finite() {
-            raw_dt.clamp(0.0, 0.25) as f32
+            raw_dt.clamp(0.0, 0.25)
         } else {
             0.0
         };
@@ -970,38 +952,36 @@ impl Predictor {
         // Without a usable frame (`!cl.validsequence`) the last prediction stands (hw.dll
         // `0x101ab760`): a lost connection does not throw the view back.
         let frame = inp.frame?;
-        let mut error = None;
-        if frame.sequence != self.last_frame {
-            error = self.on_new_frame(inp, frame);
-            self.last_frame = frame.sequence;
-        }
-        self.predict(inp, frame, frametime);
+        let error = self.packet(inp);
+        self.predict(inp, frame, inp.outgoing_sequence, frametime);
         error
     }
 
-    /// A newer frame arrived: the error check of the old prediction against it, what survives
-    /// (`TxferPredictionData`), and the commands it acknowledged are done with.
-    fn on_new_frame(&mut self, inp: &PredictInputs<'_>, frame: &Frame) -> Option<f32> {
+    /// `CL_RedoPrediction` (hw.dll `0x101ac270`), once in a frame that read a new packet:
+    /// `CL_PredictMovement(true)`, which leaves the time of a correction alone, and the check once
+    /// more. The error is found again, so `cl_showerror` prints every one twice.
+    pub fn redo(&mut self, inp: &PredictInputs<'_>) -> Option<f32> {
+        self.now = inp.now;
+        let frame = inp.frame?;
+        // The command of this frame has its number already, unlike in `CL_Move`.
+        self.predict(inp, frame, inp.outgoing_sequence.wrapping_add(1), 0.0);
+        self.check_prediction_error(inp, frame, false)
+    }
+
+    /// One packet of the server, when its frame is new (`CL_ParseClientdata`,
+    /// `CL_LinkPacketEntities`): what survives of the prediction, the check of it, and the
+    /// commands it acknowledged are done with. The error, unless it was a teleport.
+    pub fn packet(&mut self, inp: &PredictInputs<'_>) -> Option<f32> {
+        let frame = inp.frame.filter(|f| f.sequence != self.last_frame)?;
         let ack = inp.incoming_acknowledged;
-        let predicted_state = match &self.predicted[(ack & UPDATE_MASK) as usize] {
-            Some((s, st)) if *s == ack => Some(st.clone()),
-            _ => None,
-        };
-        let mut error = None;
-        if let (Some(cd), true) = (
-            frame.clientdata.as_ref(),
-            self.is_predicted(inp.intermission),
-        ) {
-            error = self.check_prediction_error(ack, cd.origin, cd.velocity, inp.max_clients);
+        let slot = self
+            .last_frame
+            .wrapping_add(ack.wrapping_sub(self.last_ack));
+        if let Some(kept) = self.predicted_frames[(slot & UPDATE_MASK) as usize] {
+            self.carried = Some(kept);
         }
-        // `HUD_TxferPredictionData`: what the server never sends is kept from the prediction.
-        // If `ack` is not in the prediction ring (e.g. packet loss or initial frames), retain
-        // `i_step_left` and non-wire state while deferring `fl_time_step_sound` to the server.
-        if let Some(st) = predicted_state.as_ref() {
-            self.carried = Some(st.carried());
-        } else if let Some(carried) = self.carried.as_mut() {
-            carried.fl_time_step_sound = None;
-        }
+        (self.last_frame, self.last_ack) = (frame.sequence, ack);
+        let error = self.check_prediction_error(inp, frame, true);
 
         while let Some(front) = self.cmds.front() {
             match front.sequence {
@@ -1015,46 +995,54 @@ impl Predictor {
         error
     }
 
-    /// `CL_CheckPredictionError`: the error, unless it was a teleport.
+    /// `CL_CheckPredictionError` (hw.dll `0x101ab510`): the error, unless it was a teleport.
     fn check_prediction_error(
         &mut self,
-        ack: u32,
-        server_origin: Vec3,
-        server_velocity: Vec3,
-        max_clients: u8,
+        inp: &PredictInputs<'_>,
+        frame: &Frame,
+        log: bool,
     ) -> Option<f32> {
+        if !self.is_predicted(inp.intermission) {
+            return None;
+        }
+        let cd = frame.clientdata.as_ref()?;
+        let ack = inp.incoming_acknowledged;
         let predicted = self.predicted_origin(ack)?;
-        let velocity_error = self
-            .predicted_velocity(ack)
-            .map_or(0.0, |v| (server_velocity - v).length());
-        let delta = server_origin - predicted;
+        let delta = cd.origin - predicted;
         let dist = delta.length();
         let teleport = dist > MAX_PREDICTION_ERROR;
         if teleport {
             // A teleport or something, or a paused game.
             self.out.prediction_error = Vec3::ZERO;
         } else {
-            self.predicted_origins[(ack & UPDATE_MASK) as usize] = Some((ack, server_origin));
+            // `cl.predicted_origins[cl.parsecountmod]`: the slot of the server's frame, not of
+            // the command.
+            self.predicted_origins[(frame.sequence & UPDATE_MASK) as usize] = Some(cd.origin);
             self.out.prediction_error = delta;
             // `cl.maxclients != 1`: also with the server in this process (hw.dll `0x101ac270`).
-            if dist > MIN_CORRECTION_DISTANCE && max_clients != 1 {
-                self.correction_time = self.settings.smoothtime;
+            if dist > MIN_CORRECTION_DISTANCE && inp.max_clients != 1 {
+                self.correction_time = f64::from(self.settings.smoothtime);
             }
         }
-        if self.checks.len() >= CHECK_LOG_CAPACITY {
-            self.checks.pop_front();
+        if log {
+            if self.checks.len() >= CHECK_LOG_CAPACITY {
+                self.checks.pop_front();
+            }
+            self.checks.push_back(PredictionCheck {
+                ack,
+                error: dist,
+                velocity_error: self
+                    .predicted_velocity(ack)
+                    .map_or(0.0, |v| (cd.velocity - v).length()),
+                teleport,
+            });
         }
-        self.checks.push_back(PredictionCheck {
-            ack,
-            error: dist,
-            velocity_error,
-            teleport,
-        });
         (!teleport).then_some(dist)
     }
 
-    /// `CL_PredictMovement(repredicting = false)`.
-    fn predict(&mut self, inp: &PredictInputs<'_>, frame: &Frame, frametime: f32) {
+    /// `CL_PredictMovement` (hw.dll `0x101ab760`); `outgoing` is one more than the sequence of
+    /// the last command, `frametime` what a correction loses.
+    fn predict(&mut self, inp: &PredictInputs<'_>, frame: &Frame, outgoing: u32, frametime: f64) {
         // A paused game stands still: the server runs no command, so there is nothing to
         // replay, and the prediction keeps the state it last had (`cl.paused`).
         if self.paused {
@@ -1062,7 +1050,7 @@ impl Predictor {
         }
         let ack = inp.incoming_acknowledged;
         // "net hasn't delivered packets in a long time"
-        if inp.outgoing_sequence.wrapping_sub(ack) >= UPDATE_MASK || inp.intermission {
+        if outgoing.wrapping_sub(ack) >= UPDATE_MASK || inp.intermission {
             return;
         }
         let local = u16::from(inp.playernum) + 1;
@@ -1085,8 +1073,6 @@ impl Predictor {
             coll,
             world.is_some(),
             self.settings.solid_players,
-            base.origin,
-            self.out.lastground,
         );
         let ctx = RunCtx {
             coll,
@@ -1098,6 +1084,7 @@ impl Predictor {
             precache: inp.precache,
         };
 
+        self.predicted_frames[(frame.sequence & UPDATE_MASK) as usize] = Some(base.carried());
         let mut time = frame.time;
         let mut from = base.clone();
         let mut prev = base.clone();
@@ -1129,9 +1116,11 @@ impl Predictor {
             );
             if let Some(seq) = self.cmds[i].sequence {
                 let slot = (seq & UPDATE_MASK) as usize;
-                self.predicted_origins[slot] = Some((seq, to.origin));
+                self.predicted_origins[slot] = Some(to.origin);
                 self.predicted[slot] = Some((seq, to.clone()));
             }
+            let slot = frame.sequence.wrapping_add(i as u32 + 1) & UPDATE_MASK;
+            self.predicted_frames[slot as usize] = Some(to.carried());
             self.cmds[i].processed = true;
             if cmd_seq > self.last_processed_cmd_seq {
                 self.last_processed_cmd_seq = cmd_seq;
@@ -1189,13 +1178,17 @@ impl Predictor {
         to: &LocalState,
         from_time: f64,
         to_time: f64,
-        frametime: f32,
+        frametime: f64,
     ) {
-        let f = if to_time != from_time {
-            ((inp.now - from_time) / (to_time - from_time)).clamp(0.0, 1.0) as f32
+        // The original measures with floats, and in the frame of a command the share is 1.
+        let (now, first, last) = (inp.now as f32, from_time as f32, to_time as f32);
+        let f = if first != last && now <= last {
+            Some(((now - first) / (last - first)).max(0.0))
         } else {
-            1.0
+            None
         };
+        // `(to - from) * f + from`, whose rounding shows even with a share of 1.
+        let mix = |a: Vec3, b: Vec3| f.map_or(b, |f| (b - a) * f + a);
         let teleported = player_teleported(from, to);
         self.out.predicted = true;
         self.out.teleported = teleported;
@@ -1205,11 +1198,11 @@ impl Predictor {
             self.out.punchangle = to.punchangle;
             self.out.viewheight = to.view_ofs;
         } else {
-            self.out.simorg = from.origin.lerp(to.origin, f);
-            self.out.simvel = from.velocity.lerp(to.velocity, f);
-            self.out.punchangle = from.punchangle.lerp(to.punchangle, f);
+            self.out.simorg = mix(from.origin, to.origin);
+            self.out.simvel = mix(from.velocity, to.velocity);
+            self.out.punchangle = mix(from.punchangle, to.punchangle);
             self.out.viewheight = if from.usehull == to.usehull {
-                from.view_ofs.lerp(to.view_ofs, f)
+                mix(from.view_ofs, to.view_ofs)
             } else {
                 to.view_ofs
             };
@@ -1248,7 +1241,7 @@ impl Predictor {
     /// The end of `CL_PredictMovement` (hw.dll `0x101ab760`): while a correction lasts, the view
     /// goes only a part of the way from where the last call left it to the predicted place, at
     /// first none of it and in the end all. The player's own movement lags with it.
-    fn smooth_correction(&mut self, frametime: f32) {
+    fn smooth_correction(&mut self, frametime: f64) {
         if self.correction_time > 0.0
             && !self.settings.nosmooth
             && self.settings.smoothtime.is_finite()
@@ -1264,9 +1257,9 @@ impl Predictor {
                 self.settings.smoothtime = DEFAULT_SMOOTHTIME;
                 self.smoothtime_reset = true;
             }
-            let smooth = self.settings.smoothtime;
+            let smooth = f64::from(self.settings.smoothtime);
             self.correction_time = self.correction_time.clamp(0.0, smooth);
-            let share = 1.0 - self.correction_time / smooth;
+            let share = (1.0 - f64::from((self.correction_time / smooth) as f32)) as f32;
             self.out.simorg = self.last_origin + (self.out.simorg - self.last_origin) * share;
         }
         self.last_origin = self.out.simorg;
@@ -1352,13 +1345,7 @@ impl Predictor {
         }
         let old_buttons = from.oldbuttons as u16;
         let mut to = from.clone();
-        let mut pm = setup_pmove(ctx, from, cmd, runfuncs, *time);
-        // Mirror `SV_CheckMovingGround`: fold/clear transient `basevelocity` when `FL_BASEVELOCITY` is unset.
-        if pm.flags & FL_BASEVELOCITY == 0 {
-            pm.velocity += pm.basevelocity * (pm.frametime * 0.5 + 1.0);
-            pm.basevelocity = Vec3::ZERO;
-        }
-        pm.flags &= !FL_BASEVELOCITY;
+        let mut pm = setup_pmove(ctx, from, cmd, runfuncs, *time, self.movedir);
         {
             let mut world = ClientPmWorld {
                 coll: ctx.coll,
@@ -1372,16 +1359,20 @@ impl Predictor {
             };
             pm_move(&mut pm, &mut self.pm_shared, &mut world, false);
         }
+        self.movedir = pm.movedir;
         finish_pmove(&pm, &mut to);
-        *lastground = match usize::try_from(pm.onground) {
-            Ok(i) if i > 0 && i < ctx.physents.num_physents() => ctx
-                .physents
-                .physent(pm.onground)
-                .map_or(pm.onground, |p| p.info),
-            _ => pm.onground,
+        *lastground = if pm.onground > 0 {
+            // `physents[FL_ONGROUND]`, when the movement left what `setup_pmove` gave it, was
+            // never filled.
+            ctx.physents.physent(pm.onground).map_or(0, |p| p.info)
+        } else {
+            pm.onground
         };
         to.punchangle = weapon_step_punch(from, &to);
         let new_command = runfuncs && self.cl_lw;
+        if let Some(body) = CrosshairBody::of(from) {
+            self.crosshair_body = Some(body);
+        }
         if to.deadflag == 0 && to.health > 0.0 && to.iuser[0] == 0 {
             let on_ground = to.flags & FL_ONGROUND != 0;
             let ducking = to.flags & FL_DUCKING != 0;
@@ -1493,6 +1484,7 @@ fn setup_pmove(
     cmd: &GoldSrcUserCmd,
     runfuncs: bool,
     time: f64,
+    movedir: Vec3,
 ) -> PlayerMove {
     PlayerMove {
         player_index: ctx.player_index,
@@ -1500,14 +1492,14 @@ fn setup_pmove(
         runfuncs,
         // `pmove->time = time * 1000.0f` (a float).
         time: (time * 1000.0) as f32,
-        frametime: (f64::from(cmd.msec) * 0.001) as f32,
+        frametime: (f64::from(cmd.msec) / 1000.0) as f32,
         origin: from.origin,
         angles: from.angles,
         oldangles: from.angles,
         velocity: from.velocity,
         basevelocity: from.basevelocity,
         view_ofs: from.view_ofs,
-        movedir: from.movedir,
+        movedir,
         fl_duck_time: from.fl_duck_time as f32,
         b_in_duck: from.b_in_duck,
         usehull: from.usehull,
@@ -1526,7 +1518,8 @@ fn setup_pmove(
         deadflag: from.deadflag,
         spectator: 0,
         movetype: from.movetype,
-        onground: from.onground,
+        // hw.dll `0x101ac460` stores the flag itself: an index no physent has.
+        onground: from.flags & FL_ONGROUND,
         waterlevel: from.waterlevel,
         watertype: from.watertype,
         oldwaterlevel: from.waterlevel,
@@ -1560,7 +1553,7 @@ fn setup_pmove(
 }
 
 /// `CL_FinishPMove`. Quirks kept: `flDuckTime`, `flSwimTime` and `waterjumptime` are stored as
-/// `int` (truncated); `oldbuttons` is the command's buttons.
+/// `int` (truncated); `oldbuttons` is the command's buttons; the angles are not taken back.
 fn finish_pmove(pm: &PlayerMove, to: &mut LocalState) {
     to.flags = pm.flags;
     to.b_in_duck = pm.b_in_duck;
@@ -1575,9 +1568,7 @@ fn finish_pmove(pm: &PlayerMove, to: &mut LocalState) {
     to.velocity = pm.velocity;
     to.view_ofs = pm.view_ofs;
     to.origin = pm.origin;
-    to.angles = pm.angles;
     to.basevelocity = pm.basevelocity;
-    to.movedir = pm.movedir;
     to.punchangle = pm.punchangle;
     to.oldbuttons = i32::from(pm.cmd.buttons);
     to.friction = pm.friction;
@@ -1592,20 +1583,17 @@ fn finish_pmove(pm: &PlayerMove, to: &mut LocalState) {
     to.vuser = [pm.vuser1, pm.vuser2, pm.vuser3, pm.vuser4];
 }
 
-/// `CL_SetSolidEntities`, `CL_AddLinksToPmove` and `CL_SetSolidPlayers`: the world, then the
-/// solid entities of the frame (`physents`), then the other players where they are drawn (or at
-/// their authoritative frame origin while stacked on top for boost/runboost stability), and
-/// `visents` for `PM_TraceLine`.
+/// `CL_SetSolidEntities` (hw.dll `0x101a00c0`) and `CL_SetSolidPlayers` (`0x101a0450`): the world
+/// and the entities of the frame that have a hull or are a studio model (`visents`, whatever they
+/// are), the solid ones among them and the ladders (`physents`, `moveents`), then the other
+/// players where they are drawn, with the hull they stand or duck in.
 pub fn build_physents(
     inp: &PredictInputs<'_>,
     frame: &Frame,
     coll: &WorldCollision,
     has_world: bool,
     solid_players: bool,
-    base_origin: Vec3,
-    lastground: i32,
 ) -> PmPhysEnts {
-    const EF_NODRAW: i32 = 1 << 7;
     let mut out = PmPhysEnts::default();
     out.push_physent(world_physent(has_world.then_some(coll)));
     out.push_visent(world_physent(has_world.then_some(coll)));
@@ -1615,11 +1603,7 @@ pub fn build_physents(
     for fe in &frame.entities {
         let state = &fe.state;
         let number = state.number;
-        // Players are added below, at their drawn/boost positions.
-        if (1..=max_clients).contains(&number) {
-            continue;
-        }
-        if state.modelindex == 0 {
+        if (1..=max_clients).contains(&number) || state.modelindex == 0 {
             continue;
         }
         let Some(name) = inp.precache.model(state.modelindex) else {
@@ -1632,7 +1616,6 @@ pub fn build_physents(
         if state.owner != 0 && state.owner == local {
             continue;
         }
-        let skin = i32::from(state.skin);
         let brush = match (
             kind,
             name.strip_prefix('*').and_then(|n| n.parse::<usize>().ok()),
@@ -1640,15 +1623,17 @@ pub fn build_physents(
             (ModelKind::Brush, Some(m)) => Some(m),
             (ModelKind::Brush, None) if state.modelindex == 1 => Some(0),
             _ => None,
-        };
+        }
+        .filter(|&m| has_world && m < coll.model_count());
+        // A brush model the map does not have has no hull, and a sprite never has one.
+        if brush.is_none() && kind != ModelKind::Studio {
+            continue;
+        }
+        let skin = i32::from(state.skin);
+        // `CL_CopyEntityToPhysEnt` (`0x1019d3b0`): a box and a studio model have no hulls.
         let model = match brush {
-            Some(m) if has_world && m < coll.model_count() => PhysModel::Brush(m),
-            Some(_) | None if matches!(state.solid, SOLID_BSP | SOLID_NOT) => PhysModel::Other,
+            Some(m) if state.solid != SOLID_BBOX => PhysModel::Brush(m),
             _ => PhysModel::None,
-        };
-        let (mins, maxs) = match state.solid {
-            SOLID_BSP | SOLID_NOT => (Vec3::ZERO, Vec3::ZERO),
-            _ => (state.mins, state.maxs),
         };
         let (model_mins, model_maxs) = match model {
             PhysModel::Brush(m) => coll.model_bounds(m).unwrap_or((Vec3::ZERO, Vec3::ZERO)),
@@ -1660,8 +1645,8 @@ pub fn build_physents(
                 player: 0,
                 origin: state.origin,
                 angles: state.angles,
-                mins,
-                maxs,
+                mins: state.mins,
+                maxs: state.maxs,
                 solid: i32::from(state.solid),
                 skin,
                 rendermode: i32::from(state.rendermode),
@@ -1672,22 +1657,11 @@ pub fn build_physents(
             },
             model,
         };
-
-        // Visible entities (including non-solid props/models) populate `visents` for `PM_TraceLine`.
-        if (state.effects & (EF_NODRAW as u32)) == 0
-            && out.num_visents() + usize::from(inp.max_clients) < MAX_PHYSENTS
-            && !(state.mins.z == 0.0 && state.maxs.z == 1.0)
-        {
+        if out.num_visents() < MAX_PHYSENTS {
             out.push_visent(pe.clone());
         }
 
         if state.solid == SOLID_TRIGGER || (state.solid == SOLID_NOT && skin >= CONTENTS_EMPTY) {
-            continue;
-        }
-        if !matches!(
-            state.solid,
-            SOLID_BSP | SOLID_BBOX | SOLID_SLIDEBOX | SOLID_NOT
-        ) {
             continue;
         }
         // A dead body.
@@ -1695,23 +1669,21 @@ pub fn build_physents(
             continue;
         }
         // Can't collide with a zeroed hull.
-        if state.mins == Vec3::ZERO && state.maxs == Vec3::ZERO {
-            continue;
-        }
-        // A brush model the map does not have has no hull: nothing to collide with.
-        if kind == ModelKind::Brush && model == PhysModel::Other {
+        if (state.maxs - state.mins).length() == 0.0 {
             continue;
         }
         if state.solid == SOLID_NOT && skin == CONTENTS_LADDER {
             if out.num_moveents() < MAX_MOVEENTS {
                 out.push_moveent(pe);
             }
-        } else if out.num_physents() + usize::from(inp.max_clients) < MAX_PHYSENTS {
-            // Slots are reserved for all the clients.
+        } else if out.num_physents() < MAX_PHYSENTS {
             out.push_physent(pe);
         }
     }
 
+    if !solid_players {
+        return out;
+    }
     for pose in inp.poses {
         let Some(fe) = frame.entity(pose.number) else {
             continue;
@@ -1722,47 +1694,25 @@ pub fn build_physents(
             continue;
         }
         let hull = usize::from(state.usehull).min(PM_PLAYER_MINS.len() - 1);
-        let (mins, maxs) =
-            if state.solid == SOLID_BBOX && state.mins != Vec3::ZERO && state.maxs != Vec3::ZERO {
-                (state.mins, state.maxs)
-            } else {
-                (PM_PLAYER_MINS[hull], PM_PLAYER_MAXS[hull])
-            };
-        // When standing on or jumping onto a live player's head (boost/runboost), collide
-        // against the server's latest `state.origin` so `ex_interp` lag does not drop the
-        // boosted player off a moving teammate.
-        let stacked_on_player = lastground == i32::from(pose.number)
-            || (base_origin.z >= state.origin.z + 36.0
-                && (base_origin.x - state.origin.x).abs() <= 34.0
-                && (base_origin.y - state.origin.y).abs() <= 34.0);
-        let player_origin = if stacked_on_player {
-            state.origin
-        } else {
-            pose.origin
-        };
-        let pe = PhysEnt {
-            view: PhysEntView {
-                info: i32::from(pose.number),
-                player: i32::from(pose.number),
-                origin: player_origin,
-                angles: pose.angles,
-                mins,
-                maxs,
-                solid: i32::from(state.solid),
-                skin: i32::from(state.skin),
-                rendermode: i32::from(state.rendermode),
-                movetype: i32::from(state.movetype),
-                is_brush_model: false,
-                model_mins: Vec3::ZERO,
-                model_maxs: Vec3::ZERO,
-            },
-            model: PhysModel::None,
-        };
-        if (state.effects & (EF_NODRAW as u32)) == 0 && out.num_visents() < MAX_PHYSENTS {
-            out.push_visent(pe.clone());
-        }
-        if solid_players && out.num_physents() < MAX_PHYSENTS {
-            out.push_physent(pe);
+        if out.num_physents() < MAX_PHYSENTS {
+            out.push_physent(PhysEnt {
+                view: PhysEntView {
+                    info: i32::from(pose.number),
+                    player: i32::from(pose.number),
+                    origin: pose.origin,
+                    angles: pose.angles,
+                    mins: PM_PLAYER_MINS[hull],
+                    maxs: PM_PLAYER_MAXS[hull],
+                    solid: i32::from(state.solid),
+                    skin: 0,
+                    rendermode: 0,
+                    movetype: i32::from(state.movetype),
+                    is_brush_model: false,
+                    model_mins: Vec3::ZERO,
+                    model_maxs: Vec3::ZERO,
+                },
+                model: PhysModel::None,
+            });
         }
     }
     out
@@ -2034,25 +1984,37 @@ mod tests {
     }
 
     #[test]
-    fn gap_233_movedir_survives_a_server_frame_through_the_carried_state() {
-        // `HUD_TxferPredictionData` (client.dll `0x100498a0`) never touches `movedir`: the
-        // persistent client `playermove_t` keeps it for the water jump that follows.
-        let frame = Frame {
-            sequence: 1,
-            valid: true,
-            clientdata: Some(cs_proto48::delta::GoldSrcClientData {
-                waterjumptime: 2000,
-                ..cs_proto48::delta::GoldSrcClientData::default()
-            }),
-            ..Frame::default()
+    fn gap_233_the_direction_of_a_water_jump_lives_in_the_clients_playermove() {
+        // Neither `HUD_TxferPredictionData` (client.dll `0x100498a0`) nor `CL_RunUsercmd`
+        // (hw.dll `0x101ac460`) touches `movedir`. The test kept it in the state of a command
+        // before; it belongs to the one `playermove_t`.
+        let coll = &NO_COLLISION;
+        let physents = PmPhysEnts::default();
+        let precache = PrecacheTables::default();
+        let ctx = RunCtx {
+            coll,
+            physents: &physents,
+            player_index: 0,
+            multiplayer: true,
+            movevars: MoveVars::default(),
+            server_origin: Vec3::ZERO,
+            precache: &precache,
         };
-        let mut state = LocalState::from_frame(&frame, 1, None).expect("clientdata present");
-        assert_eq!(state.movedir, Vec3::ZERO, "nothing carried yet");
-        state.movedir = Vec3::new(0.6, -0.8, 0.0);
-        let carried = state.carried();
-        let next = LocalState::from_frame(&frame, 1, Some(&carried)).unwrap();
-        assert_eq!(next.movedir, Vec3::new(0.6, -0.8, 0.0));
-        assert_eq!(next.waterjumptime, 2000);
+        let mut p = Predictor::new();
+        p.movedir = Vec3::new(0.6, -0.8, 0.0);
+        let from = LocalState {
+            waterjumptime: 1000,
+            waterlevel: 1,
+            maxspeed: 250.0,
+            ..LocalState::default()
+        };
+        let cmd = GoldSrcUserCmd {
+            msec: 10,
+            ..GoldSrcUserCmd::default()
+        };
+        let to = p.run_step(&ctx, &from, &cmd, 1, false, 0, &mut 0.0, &mut 0);
+        assert_eq!(to.velocity.truncate(), Vec3::new(0.6, -0.8, 0.0).truncate());
+        assert_eq!(p.movedir, Vec3::new(0.6, -0.8, 0.0));
     }
 
     #[test]
@@ -2138,38 +2100,85 @@ mod tests {
             remote_is_local: false,
             intermission: false,
         };
-        p.finish(&inp, &from, &to, 5.0, 5.0, f32::NAN);
+        p.finish(&inp, &from, &to, 5.0, 5.0, f64::NAN);
         assert_eq!(p.prediction().simorg, Vec3::new(20.0, 0.0, 0.0));
         assert!(p.prediction().simorg.is_finite());
     }
 
+    /// Two calls of hw.dll `0x101ab760` in the middle of a correction, run in an emulator: the
+    /// view before, the last two states, the frame time with the times of the two commands, and
+    /// the view and the rest of the correction after.
     #[test]
-    fn movedir_persists_through_setup_and_finish_pmove() {
-        let physents = PmPhysEnts::default();
-        let ctx = RunCtx {
-            coll: &NO_COLLISION,
-            physents: &physents,
-            player_index: 0,
-            multiplayer: true,
-            movevars: MoveVars::default(),
-            server_origin: Vec3::ZERO,
-            precache: &PrecacheTables::default(),
-        };
-        let from = LocalState {
-            movedir: Vec3::new(0.25, -0.5, 0.75),
+    fn a_correction_ends_on_the_bits_of_the_original() {
+        let v = |b: [u32; 3]| Vec3::from_array(b.map(f32::from_bits));
+        for (last, a, b, times, view, left) in [
+            (
+                [0x4367e39d, 0x449613da, 0xc2c76a0d],
+                [0x4367b5ca, 0x449601ac, 0xc2ca1bf7],
+                [0x436b6f37, 0x44962ff3, 0xc2c9e4aa],
+                [0x3f9a78e2a247df1f, 0x40a15a22d5eb20e1, 0x40a15a30125c7205],
+                [0x4368ce3f, 0x44961b1e, 0xc2c80e1c],
+                0x3fb2fb60f76e0838,
+            ),
+            (
+                [0x4480e241, 0xc305f4c2, 0xc3273e00],
+                [0x4480db4a, 0xc3067f9d, 0xc324c03a],
+                [0x4480f484, 0xc3047269, 0xc326252b],
+                [0x3fb999999999999a, 0x409e43e8e77cf755, 0x409e444f4de35dbb],
+                [0x4480f484, 0xc3047269, 0xc326252b],
+                0x3e19999998000000,
+            ),
+        ] {
+            let precache = PrecacheTables::default();
+            let [frametime, from, to] = times.map(f64::from_bits);
+            let inp = PredictInputs {
+                now: to,
+                incoming_acknowledged: 0,
+                outgoing_sequence: 0,
+                frame: None,
+                playernum: 0,
+                max_clients: 32,
+                precache: &precache,
+                movevars: MoveVars::default(),
+                max_velocity: 2000.0,
+                poses: &[],
+                entities: None,
+                remote_is_local: false,
+                intermission: false,
+            };
+            let at = |origin| LocalState {
+                origin,
+                ..LocalState::default()
+            };
+            let mut p = Predictor::new();
+            p.last_origin = v(last);
+            p.correction_time = f64::from(0.1f32);
+            p.finish(&inp, &at(v(a)), &at(v(b)), from, to, frametime);
+            assert_eq!(p.out.simorg.to_array().map(f32::to_bits), view);
+            assert_eq!(p.correction_time.to_bits(), left);
+        }
+    }
+
+    /// `CL_RunUsercmd` (hw.dll `0x101ac460`) takes no angles back from the movement.
+    #[test]
+    fn the_angles_stay_those_of_the_servers_frame() {
+        let mut to = LocalState {
+            angles: Vec3::new(1.0, 2.0, 3.0),
             ..LocalState::default()
         };
-        let cmd = GoldSrcUserCmd::default();
-        let mut pm = setup_pmove(&ctx, &from, &cmd, true, 1.0);
-        assert_eq!(pm.movedir, Vec3::new(0.25, -0.5, 0.75));
-        pm.movedir = Vec3::new(-1.0, 2.0, 3.0);
-        let mut to = LocalState::default();
+        let pm = PlayerMove {
+            angles: Vec3::new(10.0, 20.0, 0.0),
+            ..PlayerMove::default()
+        };
         finish_pmove(&pm, &mut to);
-        assert_eq!(to.movedir, Vec3::new(-1.0, 2.0, 3.0));
+        assert_eq!(to.angles, Vec3::new(1.0, 2.0, 3.0));
     }
 
     #[test]
-    fn basevelocity_folds_once_and_does_not_accumulate_when_flag_unset() {
+    fn a_belts_basevelocity_moves_the_player_and_stays() {
+        // `CL_RunUsercmd` (hw.dll `0x101ac460`) hands the server's `basevelocity` to the movement
+        // and takes it back; only the server has `SV_CheckMovingGround`. The test had the
+        // server's fold into the velocity on the client.
         let mut pred = Predictor::new();
         let physents = PmPhysEnts::default();
         let ctx = RunCtx {
@@ -2181,11 +2190,8 @@ mod tests {
             server_origin: Vec3::ZERO,
             precache: &PrecacheTables::default(),
         };
-        let from = LocalState {
+        let mut state = LocalState {
             basevelocity: Vec3::new(100.0, 0.0, 0.0),
-            movetype: MOVETYPE_WALK,
-            gravity: 1.0,
-            friction: 1.0,
             maxspeed: 250.0,
             ..LocalState::default()
         };
@@ -2193,23 +2199,16 @@ mod tests {
             msec: 10,
             ..GoldSrcUserCmd::default()
         };
-        let mut time = 1.0;
-        let mut lastground = -1;
-        let to1 = pred.run_step(&ctx, &from, &cmd, 1, true, 1, &mut time, &mut lastground);
-        assert_eq!(to1.basevelocity, Vec3::ZERO);
-        assert_eq!(to1.flags & FL_BASEVELOCITY, 0);
-        assert!(
-            to1.velocity.x >= 95.0,
-            "first step folds basevelocity: {}",
-            to1.velocity.x
-        );
-
-        let to2 = pred.run_step(&ctx, &to1, &cmd, 2, true, 2, &mut time, &mut lastground);
-        assert!(
-            to2.velocity.x < 120.0,
-            "second step must not re-add basevelocity: {}",
-            to2.velocity.x
-        );
+        for step in 1..=2u32 {
+            state = pred.run_step(&ctx, &state, &cmd, 1, true, 1, &mut 1.0, &mut -1);
+            assert_eq!(state.basevelocity.x, 100.0);
+            assert_eq!(state.velocity.x, 0.0);
+            assert!(
+                (state.origin.x - step as f32).abs() < 1e-4,
+                "{}",
+                state.origin.x
+            );
+        }
     }
 
     #[test]
@@ -2384,7 +2383,7 @@ mod tests {
                 angles: Vec3::new(0.0, 90.0, 0.0),
                 mins: Vec3::ZERO,
                 maxs: Vec3::ZERO,
-                solid: i32::from(SOLID_BSP),
+                solid: 4,
                 skin: 0,
                 rendermode: 0,
                 movetype: 7,
@@ -2801,7 +2800,8 @@ mod tests {
                         server_origin: Vec3::ZERO,
                         precache: &PrecacheTables::default(),
                     };
-                    let mut pm = setup_pmove(&ctx, &srv_state, &srv_cmd, true, ack_time);
+                    let mut pm =
+                        setup_pmove(&ctx, &srv_state, &srv_cmd, true, ack_time, Vec3::ZERO);
                     {
                         let mut sw = ClientPmWorld {
                             coll: &world,
@@ -2867,8 +2867,17 @@ mod tests {
             (step_events, replay_extra_steps, pred.prediction().simorg)
         };
 
-        // 1. Running at 250 u/s for 3.0s at 240 FPS + 50 ms RTT across exact, jittered, and omitted timer modes.
-        for mode in [0u8, 1, 2] {
+        // The step timer is the server's (`clientdata_t::flTimeStepSound`, which
+        // `CL_TxferPredictionData` does not carry over), so with one that is always wrong the step
+        // falls on a command that has run before and is silent. The test before kept a timer of
+        // the client's own and stepped on.
+        for mode in [1u8, 2] {
+            let (steps, replay_dups, _) = simulate(IN_FORWARD, 250.0, mode);
+            assert_eq!((steps.len(), replay_dups), (0, 0), "mode {mode}: {steps:?}");
+        }
+
+        // 1. Running at 250 u/s for 3.0s at 240 FPS + 50 ms RTT with the server's exact timer.
+        for mode in [0u8] {
             let (steps, replay_dups, final_org) = simulate(IN_FORWARD, 250.0, mode);
             assert_eq!(
                 replay_dups, 0,

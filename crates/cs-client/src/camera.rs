@@ -1,5 +1,6 @@
 //! GoldSrc right-handed Z-up camera with exact CS 1.6 mouse sensitivity math (`m_yaw = 0.022`).
 
+use cs_pm::pm::math::angle_vectors;
 use glam::{Mat4, Vec3};
 
 #[derive(Debug, Clone)]
@@ -26,36 +27,20 @@ impl Default for Camera {
 
 impl Camera {
     pub fn forward(&self) -> Vec3 {
-        let yaw = self.yaw_deg.to_radians();
-        let pitch = self.pitch_deg.to_radians();
-        Vec3::new(
-            yaw.cos() * pitch.cos(),
-            yaw.sin() * pitch.cos(),
-            -pitch.sin(),
-        )
-        .normalize()
+        angle_vectors(Vec3::new(self.pitch_deg, self.yaw_deg, 0.0)).0
     }
 
-    /// The up vector of the view (`AngleVectors`), good past straight up and down: the punch angle
-    /// can carry the pitch beyond 90 degrees.
+    /// The up vector of the view, good past straight up and down: the punch angle can carry the
+    /// pitch beyond 90 degrees.
     fn view_up(&self) -> Vec3 {
-        let radians = |deg: f32| {
-            if deg.is_finite() {
-                deg.to_radians()
-            } else {
-                0.0
-            }
-        };
-        let (sp, cp) = radians(self.pitch_deg).sin_cos();
-        let (sy, cy) = radians(self.yaw_deg).sin_cos();
-        let (sr, cr) = radians(self.roll_deg).sin_cos();
-        Vec3::new(cr * sp * cy + sr * sy, cr * sp * sy - sr * cy, cr * cp)
+        let finite = |deg: f32| if deg.is_finite() { deg } else { 0.0 };
+        let angles = Vec3::new(self.pitch_deg, self.yaw_deg, self.roll_deg);
+        angle_vectors(angles.map(finite)).2
     }
 
+    /// The right vector of a view that is not rolled: it is level.
     pub fn right(&self) -> Vec3 {
-        let yaw = self.yaw_deg.to_radians();
-        // Right vector in horizontal XY plane for right-handed Z-up
-        Vec3::new(yaw.sin(), -yaw.cos(), 0.0).normalize()
+        angle_vectors(Vec3::new(0.0, self.yaw_deg, 0.0)).1
     }
 
     /// Apply raw mouse delta using exact GoldSrc `sensitivity * m_yaw / m_pitch` degrees per count.

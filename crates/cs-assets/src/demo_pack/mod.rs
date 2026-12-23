@@ -268,7 +268,10 @@ pub fn build_instant_demo_pack() -> DemoPack {
     ));
     files.push((
         "resource/cstrike_english.txt".to_string(),
-        br#""lang"
+        [0xFF, 0xFE]
+            .into_iter()
+            .chain(
+                r#""lang"
 {
 "Language" "English"
 "Tokens"
@@ -322,7 +325,10 @@ pub fn build_instant_demo_pack() -> DemoPack {
 }
 }
 "#
-        .to_vec(),
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+            )
+            .collect(),
     ));
     for (path, body) in demo_buy_menu_res_files() {
         files.push((path.to_string(), body.as_bytes().to_vec()));

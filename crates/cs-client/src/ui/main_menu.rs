@@ -8,6 +8,7 @@ use cs_cvar::{CVarRegistry, EngineAction};
 use cs_vfs::Vfs;
 use egui::{Color32, CornerRadius, Pos2, Rect, Sense, TextureHandle, Vec2};
 
+use crate::ui::SizedArea;
 use crate::ui::options::render_scr_options_tracker;
 use crate::ui::screens::{ServerBrowserRenderCtx, ServerBrowserUi};
 use crate::ui::vgui_theme::VguiPalette;
@@ -268,7 +269,7 @@ impl MainMenuUi {
             .order(egui::Order::Background)
             .fixed_pos(screen.min)
             .interactable(false)
-            .show(ctx, |ui| {
+            .show_sized(ctx, screen.size(), |ui| {
                 let painter = ui.painter();
                 if !in_game {
                     if let Some(tex) = m.bg_texture {
@@ -357,7 +358,7 @@ impl MainMenuUi {
                 .fade_in(false)
                 .order(egui::Order::Middle)
                 .fixed_pos(min)
-                .show(ctx, |ui| {
+                .show_sized(ctx, draw_sz, |ui| {
                     let (rect, resp) = ui.allocate_exact_size(draw_sz, Sense::hover());
                     let active_tex = if resp.hovered() {
                         self.game_menu_logo_hover
@@ -403,7 +404,7 @@ impl MainMenuUi {
                     .order(egui::Order::Middle)
                     .fixed_pos(min)
                     .interactable(false)
-                    .show(ctx, |ui| {
+                    .show_sized(ctx, screen.size(), |ui| {
                         let painter = ui.painter();
                         painter.image(
                             logo.id(),
@@ -452,7 +453,7 @@ impl MainMenuUi {
             .fade_in(false)
             .order(egui::Order::Middle)
             .fixed_pos(Pos2::new(menu_x, menu_top))
-            .show(ctx, |ui| {
+            .show_sized(ctx, Vec2::new(300.0 * s_menu, rows * item_pitch), |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let mut armed = self.armed_item;
                 for (row, entry) in visible_entries.iter().enumerate() {
@@ -567,7 +568,7 @@ impl MainMenuUi {
             egui::Area::new(egui::Id::unique("cs16_vgui_new_game"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(dlg_rect.min)
-                .show(ctx, |ui| {
+                .show_sized(ctx, dlg_rect.size(), |ui| {
                     ui.allocate_exact_size(dlg_rect.size(), Sense::hover());
                     let p = ui.painter();
                     p.rect_filled(dlg_rect, CornerRadius::ZERO, tc.palette.control_bg);
