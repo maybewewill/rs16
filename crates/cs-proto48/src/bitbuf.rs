@@ -260,12 +260,14 @@ impl MsgWriter {
         self.write_bits((d as u32) & mask, numbits);
     }
 
-    /// Write a GoldSrc bit-packed coordinate (`MSG_WriteBitCoord`).
+    /// Write a GoldSrc bit-packed coordinate (`MSG_WriteBitCoord`, hw.dll `0x101ba350`, swds.dll
+    /// `0x101ba5f0`). Whole units only: the original multiplies by eight after it has cut the
+    /// fraction off (`abs(8 * (int)f) & 7`), so that part is always 0. More than 4095 is 4095.
     pub fn write_bit_coord(&mut self, f: f32) {
         let signbit = f <= -0.125;
-        let abs_f = f.abs();
-        let intval = (abs_f as u32) & 0x0FFF;
-        let fractval = ((abs_f * 8.0) as u32) & 7;
+        let whole = f as i32;
+        let intval = whole.unsigned_abs();
+        let fractval = whole.wrapping_mul(8).unsigned_abs() & 7;
 
         self.write_one_bit(intval != 0);
         self.write_one_bit(fractval != 0);
@@ -669,6 +671,7 @@ mod tests {
         w.write_bit_angle(180.0, 16);
         w.write_bit_string("de_dust2");
         w.write_bit_vec3_coord(Vec3::new(-512.25, 0.0, 1024.875));
+        w.write_bit_vec3_coord(Vec3::new(-0.5, 4095.5, -5000.0));
         w.end_bit_writing();
 
         let mut r = MsgReader::new(w.as_slice());
@@ -679,7 +682,9 @@ mod tests {
         assert!((r.read_bit_angle(16) - 180.0).abs() < 0.02);
         assert_eq!(r.read_bit_string(), "de_dust2");
         let v = r.read_bit_vec3_coord();
-        assert!((v - Vec3::new(-512.25, 0.0, 1024.875)).length() < 0.001);
+        assert_eq!(v, Vec3::new(-512.0, 0.0, 1024.0));
+        let v = r.read_bit_vec3_coord();
+        assert_eq!(v, Vec3::new(0.0, 4095.0, -4095.0));
         r.end_bit_reading().unwrap();
     }
 }

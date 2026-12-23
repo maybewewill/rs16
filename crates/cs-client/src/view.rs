@@ -14,9 +14,9 @@ use cs_assets::bsp::BspMap;
 use cs_assets::mdl::{MdlSeqEvent, StudioModel, studio_sequence_linear_movements};
 use cs_assets::spr::GoldSrcSprite;
 use cs_clientcore::cvars::ClientCvars;
-use cs_clientcore::entities::ef;
+use cs_clientcore::entities::{ef, movetype};
 use cs_clientcore::events::{BulletType, EventFx, FiredEvent, ViewAnim};
-use cs_clientcore::hud::{CorpseRecord, CustomDecalInfo, evaluate_lightstyles};
+use cs_clientcore::hud::{CustomDecalInfo, evaluate_lightstyles};
 use cs_clientcore::tempents::{
     DynamicLight, FxRandom, FxTrace, FxWorld, ModelRef, ROCKET_FLARE_SPRITE, RenderEffect,
     RenderMode, TempEnt, ftent, goldsrc_palette_rgb, renderfx,
@@ -109,64 +109,89 @@ const WALL_PUFF_FPS: f32 = 35.0;
 const WALL_PUFF_AMT: u8 = 150;
 /// How long a puff counts against `max_smokepuffs`.
 const SMOKE_PUFF_WINDOW: f64 = 1.0;
-/// Smooth alpha fade-out window (seconds) after `cl_corpsestay` expires.
-const CORPSE_FADE_SECS: f64 = 2.0;
 
-/// The world the temp entities collide with and the names they animate by: the map's hull
-/// collision, and the model names of the precache table (kept current by the shell).
+/// What the effects of a connection share with the view that draws them.
+#[derive(Default)]
+pub struct FxLink {
+    /// The model names of the precache table.
+    names: BTreeMap<u16, String>,
+    /// The leaves the last picture could see.
+    seen: Option<(Arc<BspMap>, Rc<Vec<bool>>)>,
+}
+
+/// What the pool asks about a model.
+#[derive(Debug, Clone, Copy)]
+struct FxModel {
+    sprite: bool,
+    frames: u32,
+    /// Half of the size the engine gives the model: a studio model has none.
+    half: Vec3,
+}
+
+/// The world the temp entities collide with and the models they animate: the map's hull
+/// collision, and the names and visible leaves the shell keeps current.
 pub struct MapFxWorld {
     collision: Option<Arc<WorldCollision>>,
     vfs: Option<Vfs>,
-    names: Rc<RefCell<BTreeMap<u16, String>>>,
-    frames: RefCell<HashMap<String, u32>>,
+    link: Rc<RefCell<FxLink>>,
+    models: RefCell<HashMap<String, FxModel>>,
 }
 
 impl MapFxWorld {
     pub fn new(
         collision: Option<Arc<WorldCollision>>,
         vfs: Option<Vfs>,
-        names: Rc<RefCell<BTreeMap<u16, String>>>,
+        link: Rc<RefCell<FxLink>>,
     ) -> Self {
         Self {
             collision,
             vfs,
-            names,
-            frames: RefCell::new(HashMap::new()),
+            link,
+            models: RefCell::new(HashMap::new()),
         }
     }
 
-    fn path_of(&self, model: &ModelRef) -> Option<String> {
-        match model {
-            ModelRef::None => None,
-            ModelRef::Precached(i) => self.names.borrow().get(i).cloned(),
-            ModelRef::Client(path) => Some((*path).to_string()),
+    fn model(&self, model: &ModelRef) -> Option<FxModel> {
+        let link = self.link.borrow();
+        let path = match model {
+            ModelRef::None => return None,
+            ModelRef::Precached(i) => link.names.get(i)?.as_str(),
+            ModelRef::Client(path) => path,
+        };
+        if let Some(known) = self.models.borrow().get(path) {
+            return Some(*known);
         }
+        let sprite = path.to_ascii_lowercase().ends_with(".spr");
+        let file = self.vfs.as_ref().filter(|_| sprite);
+        let file = file.and_then(|vfs| GoldSrcSprite::load(vfs, path).ok());
+        let model = FxModel {
+            sprite,
+            frames: file.as_ref().map_or(1, |s| s.entries.len().max(1) as u32),
+            half: file.map_or(Vec3::ZERO, |s| {
+                let (w, h) = ((s.max_width / 2) as f32, (s.max_height / 2) as f32);
+                Vec3::new(w, w, h)
+            }),
+        };
+        self.models.borrow_mut().insert(path.to_string(), model);
+        Some(model)
     }
 }
 
 impl FxWorld for MapFxWorld {
     fn frame_count(&self, model: &ModelRef) -> u32 {
-        let Some(path) = self.path_of(model) else {
-            return 1;
-        };
-        if !path.to_ascii_lowercase().ends_with(".spr") {
-            return 1;
-        }
-        if let Some(n) = self.frames.borrow().get(&path) {
-            return *n;
-        }
-        let count = self
-            .vfs
-            .as_ref()
-            .and_then(|vfs| GoldSrcSprite::load(vfs, &path).ok())
-            .map_or(1, |s| s.entries.len().max(1) as u32);
-        self.frames.borrow_mut().insert(path, count);
-        count
+        self.model(model).map_or(1, |m| m.frames)
     }
 
     fn is_sprite(&self, model: &ModelRef) -> bool {
-        self.path_of(model)
-            .is_some_and(|p| p.to_ascii_lowercase().ends_with(".spr"))
+        self.model(model).is_some_and(|m| m.sprite)
+    }
+
+    fn in_view(&self, model: &ModelRef, origin: Vec3) -> bool {
+        let half = self.model(model).map_or(Vec3::ZERO, |m| m.half);
+        match &self.link.borrow().seen {
+            Some((bsp, leaves)) => bsp.box_in_pvs(leaves, origin - half, origin + half),
+            None => true,
+        }
     }
 
     fn trace_line(&self, from: Vec3, to: Vec3) -> Option<FxTrace> {
@@ -255,8 +280,6 @@ pub struct ViewInputs {
     pub predicted_view_anims: Vec<(i32, i32)>,
     /// Client-side weapon prediction (`cl_lw`, default `true`).
     pub cl_lw: bool,
-    /// `cl_corpsestay`: seconds dead `ClCorpse` bodies remain before fading out (default `600.0`).
-    pub corpsestay: f32,
     /// The retail `tracer*` cvars (`TE_TRACER`).
     pub tracer: crate::render::particles::TracerParams,
 }
@@ -293,7 +316,6 @@ impl Default for ViewInputs {
             view_entity: None,
             predicted_view_anims: Vec::new(),
             cl_lw: true,
-            corpsestay: 600.0,
             tracer: crate::render::particles::TracerParams::default(),
         }
     }
@@ -509,20 +531,9 @@ struct BeamPointCtx<'a> {
 struct ViewAnimState {
     sequence: i32,
     body: i32,
+    /// When the gun was first drawn with it; 0 before.
     started: f32,
     generation: u64,
-}
-
-#[derive(Debug, Clone)]
-struct ActiveCorpse {
-    model_path: String,
-    origin: Vec3,
-    angles: Vec3,
-    sequence: i32,
-    body: i32,
-    player_id: u8,
-    spawn_time: f64,
-    anim_offset_sec: f32,
 }
 
 /// A brush entity bullets can hit this frame.
@@ -732,7 +743,7 @@ impl ModelBoxes {
             .and_then(|s| self.sequences.get(s))
             .or(self.sequences.first());
         if let Some(&(low, high)) = sequence {
-            let turn = crate::render::scene::studio_matrix(r.origin, r.angles, 1.0, r.player);
+            let turn = crate::render::scene::studio_matrix(r.origin, r.angles, 1.0);
             for corner in 0..8 {
                 let pick = |axis: usize| {
                     if corner & (1 << axis) == 0 {
@@ -761,7 +772,7 @@ struct StudioViews {
 }
 
 impl StudioViews {
-    /// The pictures the ball of a splash is in.
+    /// The pictures the ball is in.
     fn see_ball(&self, center: Vec3, radius: f32) -> [bool; 2] {
         self.cameras.map(|camera| {
             camera.is_some_and(|(eye, angles, fov, aspect)| {
@@ -975,14 +986,13 @@ fn wrap_angle_180(mut a: f32) -> f32 {
 /// (`0` = looking up, `127` = level, `255` = looking down for CS 1.6 3x3 aim rows).
 pub fn studio_player_blend(pitch_packed: f32) -> u8 {
     let range = (pitch_packed * 3.0).trunc();
-    let v = if range <= -45.0 {
+    if range <= -45.0 {
         255
     } else if range >= 45.0 {
         0
     } else {
-        ((45.0 - range) * (255.0 / 90.0)) as i32
-    };
-    v.clamp(0, 255) as u8
+        ((45.0 - range) * 255.0 / 90.0) as u8
+    }
 }
 
 /// Port of `CGameStudioModelRenderer::StudioEstimateGait` (`client.dll` `0x1004b7c0`): estimates
@@ -1049,6 +1059,32 @@ fn default_player_gait_seq(gait_seq: i32) -> (f32, usize, bool, f32) {
     }
 }
 
+/// `client.dll` `0x1004aed0` and `0x1004ae50`: the leg heading, and how far the upper body is
+/// turned and bent against it: the two blends `[yaw, pitch]`, and the yaw before it is turned
+/// round. They run for every player, a dead one too.
+fn studio_turn_body(
+    st: &mut PlayerGaitState,
+    origin: Vec3,
+    angles: Vec3,
+    dt: f32,
+) -> ([u8; 2], f32) {
+    studio_estimate_gait(st, origin, angles.y, dt);
+    let mut yaw = wrap_angle_180(angles.y - st.gait_yaw);
+    if st.gait_movement != 0.0 {
+        if yaw > 120.0 {
+            st.gait_yaw = wrap_angle_180(st.gait_yaw - 180.0);
+            st.gait_movement = -st.gait_movement;
+            yaw -= 180.0;
+        } else if yaw < -120.0 {
+            st.gait_yaw = wrap_angle_180(st.gait_yaw + 180.0);
+            st.gait_movement = -st.gait_movement;
+            yaw += 180.0;
+        }
+    }
+    let turn = ((f64::from(yaw) / 90.0 * 128.0 + 127.0) as f32).clamp(0.0, 255.0);
+    ([(255.0 - turn) as u8, studio_player_blend(angles.x)], turn)
+}
+
 /// Port of `CGameStudioModelRenderer::StudioProcessGait`: computes leg heading `gait_yaw`,
 /// 9-way `[yaw_blend, pitch_blend]`, spine yaw controllers, and velocity-locked `gait_frame`.
 /// It runs for every player; [`PlayerGaitState::enter_gait`] follows for those in the picture.
@@ -1068,31 +1104,14 @@ pub fn studio_process_gait_for_blends(
     upper_num_blends: usize,
 ) -> (f32, [u8; 2], [u8; 4], f32) {
     let dt = dt.clamp(0.0, 1.0);
-    studio_estimate_gait(st, origin, angles.y, dt);
-
+    let (blending, turn) = studio_turn_body(st, origin, angles, dt);
     let (fps, num_frames, _, linear_x) =
         seq_meta.unwrap_or_else(|| default_player_gait_seq(gait_seq));
 
-    let mut yaw = wrap_angle_180(angles.y - st.gait_yaw);
-    if st.gait_movement != 0.0 {
-        if yaw > 120.0 {
-            st.gait_yaw = wrap_angle_180(st.gait_yaw - 180.0);
-            st.gait_movement = -st.gait_movement;
-            yaw -= 180.0;
-        } else if yaw < -120.0 {
-            st.gait_yaw = wrap_angle_180(st.gait_yaw + 180.0);
-            st.gait_movement = -st.gait_movement;
-            yaw += 180.0;
-        }
-    }
-
-    let yaw_norm = ((yaw / 90.0) * 128.0 + 127.0).clamp(0.0, 255.0);
-    let blend_yaw = (255.0 - yaw_norm).clamp(0.0, 255.0) as u8;
-    let blend_pitch = studio_player_blend(angles.x);
     let controllers = if upper_num_blends == 9 {
         [127, 127, 127, 127]
     } else {
-        let spine_ctrl = yaw_norm as u8;
+        let spine_ctrl = turn as u8;
         [spine_ctrl, spine_ctrl, spine_ctrl, spine_ctrl]
     };
 
@@ -1110,12 +1129,7 @@ pub fn studio_process_gait_for_blends(
         st.gait_frame += span;
     }
 
-    (
-        st.gait_yaw,
-        [blend_yaw, blend_pitch],
-        controllers,
-        st.gait_frame,
-    )
+    (st.gait_yaw, blending, controllers, st.gait_frame)
 }
 
 /// Port of `CGameStudioModelRenderer::StudioProcessGait` (1/2-blend HL1 default controller mode).
@@ -1153,7 +1167,7 @@ pub struct ViewBuilder {
     models_key: u64,
     client_models: Vec<String>,
     brush_bounds: Vec<(Vec3, Vec3)>,
-    names: Rc<RefCell<BTreeMap<u16, String>>>,
+    fx_link: Rc<RefCell<FxLink>>,
     dlights: DLightPool,
     particles: ParticleSystem,
     beam_sys: BeamSystem,
@@ -1203,8 +1217,6 @@ pub struct ViewBuilder {
     materials: TextureTable,
     anim: Option<ViewAnimState>,
     last_viewmodel: i32,
-    corpses: Vec<ActiveCorpse>,
-    last_hud_corpse_len: usize,
     muzzle_flashes: Vec<ActiveMuzzleFlash>,
     /// `EF_MUZZLEFLASH` on the gun: the next frame that runs its events lights it and clears this.
     gun_flash: bool,
@@ -1212,7 +1224,7 @@ pub struct ViewBuilder {
     /// Frames of the splash sprite, once it was read.
     splash_frames: Option<i32>,
     /// The leaves seen from the leaf the eye was in.
-    pvs: Option<(usize, Vec<bool>)>,
+    pvs: Option<(usize, Rc<Vec<bool>>)>,
     grass: GrassField,
     grass_rng: FxRandom,
     wall_puffs: Vec<ActiveWallPuff>,
@@ -1801,7 +1813,7 @@ impl ViewBuilder {
     /// the solid players, bombs and hostages of this picture, and for four seconds the dead where
     /// they were last seen.
     fn map_icons(&self, entities: &[VisibleEntity], hud: &HudState, out: &mut Vec<MapIcon>) {
-        let names = self.names.borrow();
+        let names = &self.fx_link.borrow().names;
         for e in entities.iter().filter(|e| e.origin.is_finite()) {
             let (sprite, player) = match e.kind {
                 EntityKind::Player if e.state.solid != 0 => {
@@ -1863,7 +1875,7 @@ impl ViewBuilder {
             models_key: 0,
             client_models: Vec::new(),
             brush_bounds: Vec::new(),
-            names: Rc::new(RefCell::new(BTreeMap::new())),
+            fx_link: Rc::default(),
             dlights: DLightPool::default(),
             particles: ParticleSystem::new(),
             beam_sys: BeamSystem::new(),
@@ -1901,8 +1913,6 @@ impl ViewBuilder {
             materials: TextureTable::default(),
             anim: None,
             last_viewmodel: -1,
-            corpses: Vec::new(),
-            last_hud_corpse_len: 0,
             muzzle_flashes: Vec::new(),
             gun_flash: false,
             weather: Weather::default(),
@@ -1958,9 +1968,9 @@ impl ViewBuilder {
         self.bsp = bsp;
     }
 
-    /// The shared model names a [`MapFxWorld`] reads.
-    pub fn names(&self) -> Rc<RefCell<BTreeMap<u16, String>>> {
-        Rc::clone(&self.names)
+    /// What a [`MapFxWorld`] reads of this view.
+    pub fn fx_link(&self) -> Rc<RefCell<FxLink>> {
+        Rc::clone(&self.fx_link)
     }
 
     /// Current resolved model registry.
@@ -1992,12 +2002,11 @@ impl ViewBuilder {
         self.last_vm_gen = 0;
         self.vm_anim_gen = 0;
         self.last_vm_anim_path.clear();
-        self.corpses.clear();
-        self.last_hud_corpse_len = 0;
         self.muzzle_flashes.clear();
         self.gun_flash = false;
         self.weather.clear();
         self.pvs = None;
+        self.fx_link.borrow_mut().seen = None;
         self.grass.clear();
         self.wall_puffs.clear();
         self.puff_times.clear();
@@ -2040,7 +2049,7 @@ impl ViewBuilder {
         registry.set_brush_bounds(&self.brush_bounds);
         self.models = registry;
         self.pmodel_short_cache.clear();
-        *self.names.borrow_mut() = precache
+        self.fx_link.borrow_mut().names = precache
             .models
             .iter()
             .map(|(i, e)| (*i, e.name.clone()))
@@ -2079,20 +2088,40 @@ impl ViewBuilder {
         }
     }
 
-    /// Resolves per-player studio models from userinfo `model`, `cl_minmodels`, `ClCorpse`
-    /// models, and client muzzleflash sprites into the model registry with zero steady-state allocs.
+    /// Chooses the models of the dead bodies that came since the last frame (client.dll
+    /// `0x1004f420`): with `cl_minmodels` that of the team.
+    fn choose_corpse_models(&mut self, fx: &mut ClientEffects, cvars: ViewCvarSnapshot) {
+        let players = &fx.hud.players;
+        for corpse in fx.tempents.corpses_mut().filter(|c| c.path.is_none()) {
+            let path = if cvars.cl_minmodels {
+                let attrib = players.get(&corpse.player_id).map_or(0, |p| p.attrib);
+                let (ct, t) = (cvars.cl_min_ct, cvars.cl_min_t);
+                let of_team = resolve_minmodel_path("", i16::from(corpse.team), attrib, ct, t);
+                Some(of_team.unwrap_or("models/player.mdl").to_string())
+            } else {
+                resolve_corpse_model_path(&corpse.model)
+            };
+            let path = path.unwrap_or_default();
+            if !path.is_empty() {
+                let _ = register_client_model_slot(&mut self.client_models, &path);
+            }
+            corpse.path = Some(path);
+        }
+    }
+
+    /// Resolves per-player studio models from userinfo `model`, `cl_minmodels`,
+    /// and client muzzleflash sprites into the model registry with zero steady-state allocs.
     fn resolve_player_model_handles(
         &mut self,
         userinfos: &BTreeMap<u8, String>,
         players: &BTreeMap<u8, cs_clientcore::hud::PlayerScore>,
-        corpses: &[CorpseRecord],
         cvars: ViewCvarSnapshot,
         precache: &PrecacheTables,
     ) -> bool {
         let mut registry_changed = self.ensure_registry(precache);
         let prev_client_models = self.client_models.len();
 
-        // Pass 1: register client muzzleflash/splash sprites, userinfo/minmodel players, and ClCorpse models.
+        // Pass 1: register client muzzleflash/splash sprites, and userinfo/minmodel players.
         for sprite in MUZZLEFLASH_SPRITES {
             let _ = register_client_model_slot(&mut self.client_models, sprite);
         }
@@ -2124,11 +2153,6 @@ impl ViewBuilder {
                     &mut self.client_models,
                     &self.player_model_path_buf,
                 );
-            }
-        }
-        for corpse in corpses {
-            if let Some(path) = resolve_corpse_model_path(&corpse.model) {
-                let _ = register_client_model_slot(&mut self.client_models, &path);
             }
         }
         if cvars.cl_minmodels {
@@ -2263,10 +2287,10 @@ impl ViewBuilder {
         let server_view = ServerView::new(conn.movevars(), inputs, max_clients);
         let (_, _, _, _, _, _, viewmodel_index) = resolve_eye_and_vm(cd_snap, Some(pred_snap));
 
+        self.choose_corpse_models(conn.fx_mut(), cvar_snap);
         let mut registry_changed = self.resolve_player_model_handles(
             conn.userinfos(),
             &conn.fx().hud.players,
-            &conn.fx().hud.corpses,
             cvar_snap,
             conn.precache(),
         );
@@ -2341,6 +2365,7 @@ impl ViewBuilder {
             .as_ref()
             .or_else(|| player.client_data())
             .map(ClientDataSnapshot::from_cd);
+        let simorg = player.simorg();
         self.recorded_camera = player.camera();
         if let (Some(cd), Some(camera)) = (&mut cd_snap, self.recorded_camera) {
             cd.viewmodel = camera.gun_model;
@@ -2361,16 +2386,16 @@ impl ViewBuilder {
         EffectLimits::from_cvars(player.cvars()).apply(player.fx_mut());
         player.fx_mut().gun_attachments = self.gun_attachments;
         player.set_right_hand(inputs.right_hand);
+        self.choose_corpse_models(player.fx_mut(), cvar_snap);
         let mut registry_changed = self.resolve_player_model_handles(
             player.userinfos(),
             &player.hud().players,
-            &player.hud().corpses,
             cvar_snap,
             player.precache(),
         );
         self.capture_vm_path(player.precache(), viewmodel_index);
         let emitted = player.frames_mut().emit(&EmitInputs {
-            simorg: cd_snap.map(|c| c.origin),
+            simorg: simorg.or(cd_snap.map(|c| c.origin)),
             standing_on: None,
         });
         // The entities may have set the clock back.
@@ -2585,13 +2610,9 @@ impl ViewBuilder {
         let cvar_snap = ViewCvarSnapshot::from_cvars(cvars);
         self.gait_estimation = cvars.is_none_or(|c| c.float("cl_gaitestimation") != 0.0);
         let (_, _, _, _, _, _, viewmodel_index) = resolve_eye_and_vm(cd_snap, pred_snap);
-        let mut registry_changed = self.resolve_player_model_handles(
-            userinfos,
-            &fx.hud.players,
-            &fx.hud.corpses,
-            cvar_snap,
-            precache,
-        );
+        self.choose_corpse_models(fx, cvar_snap);
+        let mut registry_changed =
+            self.resolve_player_model_handles(userinfos, &fx.hud.players, cvar_snap, precache);
         self.capture_vm_path(precache, viewmodel_index);
         let added_tempent_model = self.build_parts_into_inner(
             out,
@@ -3325,9 +3346,7 @@ impl ViewBuilder {
         }
         out.stats.entities = out.scene.entities.len();
 
-        // Client-side `ClCorpse` 3D dead bodies posed through death sequence and faded after `cl_corpsestay`.
         let prev_client_models = self.client_models.len();
-        self.sync_and_emit_corpses(fx, out, now, entity_time, inputs.corpsestay);
 
         // Temp entities: shells, sprites, gibs (zero TempEnt cloning!).
         let anim_clock_offset = entity_time - local_time;
@@ -3459,17 +3478,10 @@ impl ViewBuilder {
             show_client_impacts,
             &mut out.impact_sounds,
         );
-        self.update_view_anim(
-            fx,
-            fired,
-            weaponanim,
-            viewmodel_index,
-            local_time,
-            inputs,
-            is_demo,
-        );
+        self.update_view_anim(fx, fired, weaponanim, viewmodel_index, inputs, is_demo);
         self.populate_viewmodel_into(
             &mut out.viewmodel,
+            local_time,
             match recorded {
                 Some(camera) => !camera.intermission && has_health,
                 None => (alive || obs_in_eye) && !using_view_entity,
@@ -3537,6 +3549,7 @@ impl ViewBuilder {
         out.beams.append(&mut entity_beams);
         self.beam_sys.emit_fx(now, &mut out.beams);
         self.cull_beams(&mut out.beams, &studio_views);
+        self.remember_seen(out.inset_pose.map_or(refdef.eye, |inset| inset.eye));
         self.particles.emit_fx(now, &mut out.beams);
         let palette = self.palette;
         self.particles.draw_retail(
@@ -4199,8 +4212,7 @@ impl ViewBuilder {
                     .gait
                     .map(|(gs, gf)| ((gs.max(0) as usize).min(mdl.sequences.len() - 1), gf)),
             });
-            let ent_mat =
-                crate::render::scene::studio_matrix(ent.origin, ent.angles, ent.scale, ent.player);
+            let ent_mat = crate::render::scene::studio_matrix(ent.origin, ent.angles, ent.scale);
             const EDGES: [(usize, usize); 12] = [
                 (0, 1),
                 (1, 2),
@@ -4382,7 +4394,7 @@ impl ViewBuilder {
             r.prev_seq_blending,
         );
         let bm = *bones.get(pelvis)?;
-        let ent_mat = crate::render::scene::studio_matrix(r.origin, r.angles, r.scale, r.player);
+        let ent_mat = crate::render::scene::studio_matrix(r.origin, r.angles, r.scale);
         let pos = (ent_mat * bm).w_axis.truncate();
         pos.is_finite().then_some(pos)
     }
@@ -4436,7 +4448,7 @@ impl ViewBuilder {
                 .map(|(gs, gf)| ((gs.max(0) as usize).min(mdl.sequences.len() - 1), gf)),
         };
         let bones = mdl.evaluate_bones_full_ex(&params, r.prev_seq_blending);
-        let ent_mat = crate::render::scene::studio_matrix(r.origin, r.angles, r.scale, r.player);
+        let ent_mat = crate::render::scene::studio_matrix(r.origin, r.angles, r.scale);
         let weapon = r
             .attached
             .and_then(|h| self.models.get(h))
@@ -4713,8 +4725,17 @@ impl ViewBuilder {
         };
         let leaf = bsp.find_leaf(eye);
         if self.pvs.as_ref().is_none_or(|(at, _)| *at != leaf) {
-            self.pvs = Some((leaf, bsp.decompress_pvs(leaf)));
+            self.pvs = Some((leaf, Rc::new(bsp.decompress_pvs(leaf))));
         }
+    }
+
+    /// The temp entities of the next picture are looked for in what this one sees from `eye`
+    /// (`R_MarkLeaves`, `hw.dll` `0x1024b6c0`).
+    fn remember_seen(&mut self, eye: Vec3) {
+        self.find_pvs(eye);
+        let seen = self.bsp.as_ref().zip(self.pvs.as_ref());
+        self.fx_link.borrow_mut().seen =
+            seen.map(|(bsp, (_, leaves))| (Arc::clone(bsp), Rc::clone(leaves)));
     }
 
     fn box_in_pvs(&self, mins: Vec3, maxs: Vec3) -> bool {
@@ -4855,7 +4876,7 @@ impl ViewBuilder {
             let sprites = WEATHER_SPRITES.map(|path| self.client_handle(path));
             for q in weather.quads() {
                 let (at, reach) = q.cull;
-                let seen = if q.sprite == SPLASH_SPRITE {
+                let seen = if q.ball {
                     frame.views.see_ball(at, reach)
                 } else {
                     let half = Vec3::splat(reach);
@@ -4883,137 +4904,6 @@ impl ViewBuilder {
         }
         self.weather = weather;
         self.grass_rng = rng;
-    }
-
-    fn sync_and_emit_corpses(
-        &mut self,
-        fx: &ClientEffects,
-        out: &mut FrameView,
-        now: f64,
-        entity_time: f32,
-        corpsestay: f32,
-    ) {
-        let hud_corpses = &fx.hud.corpses;
-        if hud_corpses.is_empty() {
-            self.corpses.clear();
-            self.last_hud_corpse_len = 0;
-            return;
-        }
-        let hud_len = hud_corpses.len();
-        let needs_resync = hud_len < self.last_hud_corpse_len
-            || (hud_len == self.last_hud_corpse_len
-                && hud_corpses
-                    .last()
-                    .zip(self.corpses.last())
-                    .is_some_and(|(rec, existing)| {
-                        (existing.origin - rec.origin).length_squared() > 1e-4
-                            || existing.sequence != i32::from(rec.sequence)
-                            || existing.body != i32::from(rec.body)
-                            || existing.player_id != rec.player_id
-                    }));
-        if needs_resync {
-            let prev = std::mem::take(&mut self.corpses);
-            for rec in hud_corpses {
-                if let Some(model_path) = resolve_corpse_model_path(&rec.model) {
-                    let seq_i32 = i32::from(rec.sequence);
-                    let body_i32 = i32::from(rec.body);
-                    let spawn_time = if rec.spawn_time > 0.0 && rec.spawn_time.is_finite() {
-                        rec.spawn_time
-                    } else {
-                        prev.iter()
-                            .find(|c| {
-                                c.model_path == model_path
-                                    && (c.origin - rec.origin).length_squared() <= 1e-4
-                                    && c.sequence == seq_i32
-                                    && c.body == body_i32
-                                    && c.player_id == rec.player_id
-                            })
-                            .map_or(now, |c| c.spawn_time)
-                    };
-                    self.corpses.push(ActiveCorpse {
-                        model_path,
-                        // `CorpseRecord.origin` is already scaled `/ 128.0` in `cs-clientcore`.
-                        origin: rec.origin,
-                        angles: rec.angles,
-                        sequence: seq_i32,
-                        body: body_i32,
-                        player_id: rec.player_id,
-                        spawn_time,
-                        anim_offset_sec: rec.delay,
-                    });
-                }
-            }
-        } else if hud_len > self.last_hud_corpse_len {
-            for rec in &hud_corpses[self.last_hud_corpse_len..] {
-                if let Some(model_path) = resolve_corpse_model_path(&rec.model) {
-                    let spawn_time = if rec.spawn_time > 0.0 && rec.spawn_time.is_finite() {
-                        rec.spawn_time
-                    } else {
-                        now
-                    };
-                    self.corpses.push(ActiveCorpse {
-                        model_path,
-                        // `CorpseRecord.origin` is already scaled `/ 128.0` in `cs-clientcore`.
-                        origin: rec.origin,
-                        angles: rec.angles,
-                        sequence: i32::from(rec.sequence),
-                        body: i32::from(rec.body),
-                        player_id: rec.player_id,
-                        spawn_time,
-                        anim_offset_sec: rec.delay,
-                    });
-                }
-            }
-        }
-        self.last_hud_corpse_len = hud_len;
-
-        let stay = if corpsestay.is_finite() {
-            corpsestay.max(0.0)
-        } else {
-            600.0
-        };
-        if stay <= 0.0 {
-            return;
-        }
-        for i in 0..self.corpses.len() {
-            let age = (now - self.corpses[i].spawn_time).max(0.0);
-            if age >= f64::from(stay) + CORPSE_FADE_SECS {
-                continue;
-            }
-            let model_path = self.corpses[i].model_path.clone();
-            let Some(handle) = self.client_handle(&model_path) else {
-                continue;
-            };
-            let corpse = &self.corpses[i];
-            let elapsed = (age as f32 - corpse.anim_offset_sec).max(0.0);
-            let mut r = RenderEntity::new(5000u16.wrapping_add(i as u16), handle, corpse.origin);
-            r.angles = corpse.angles;
-            r.sequence = corpse.sequence;
-            r.body = corpse.body;
-            r.frame = 0.0;
-            r.framerate = 1.0;
-            r.animtime = entity_time - elapsed;
-            r.player = true;
-            r.blending = [127, 127];
-            r.controllers = [127; 4];
-            r.gait = None;
-            if age < f64::from(stay) {
-                r.rendermode = EntRenderMode::Normal;
-                r.renderamt = 255;
-                r.renderfx = RENDERFX_DEAD_PLAYER;
-            } else {
-                let frac = (1.0 - (age - f64::from(stay)) / CORPSE_FADE_SECS).clamp(0.0, 1.0);
-                let amt = (frac * 255.0).round() as u8;
-                if amt == 0 {
-                    continue;
-                }
-                r.rendermode = EntRenderMode::TransTexture;
-                r.renderamt = amt;
-                r.renderfx = 0;
-            }
-            out.scene.entities.push(r);
-            out.stats.studio += 1;
-        }
     }
 
     /// Plays the events of the gun's animation. True when an unsilenced shot started, which lights
@@ -5192,6 +5082,11 @@ impl ViewBuilder {
                         1
                     }
                 });
+            let gait_state = self.player_gaits.entry(e.number).or_default();
+            gait_state.estimate_from_origin = self.gait_estimation;
+            // `entity_state_t` carries no velocity on the wire: `curstate.velocity` is zero.
+            gait_state.entity_velocity = Vec3::ZERO;
+            gait_state.sequence = r.sequence;
             if s.gaitsequence > 0 {
                 let gait_seq = i32::from(s.gaitsequence);
                 let seq_meta = lower_model
@@ -5199,11 +5094,6 @@ impl ViewBuilder {
                     .and_then(|lower| self.vm_seq_cache.get(lower))
                     .and_then(|v| v.get(gait_seq as usize))
                     .map(|m| (m.fps, m.num_frames, m.looping, m.linearmovement.x));
-                let gait_state = self.player_gaits.entry(e.number).or_default();
-                gait_state.estimate_from_origin = self.gait_estimation;
-                // `entity_state_t` carries no velocity on the wire: `curstate.velocity` is zero.
-                gait_state.entity_velocity = Vec3::ZERO;
-                gait_state.sequence = r.sequence;
                 let (gait_yaw, blending, controllers, _) = studio_process_gait_for_blends(
                     gait_state,
                     e.origin,
@@ -5218,12 +5108,20 @@ impl ViewBuilder {
                 r.blending = blending;
                 r.controllers = controllers;
             } else {
-                // `gaitsequence == 0`: center horizontal aim blend so 9-blend models don't twist left.
-                r.blending[0] = 127;
-                if upper_num_blends == 9 {
-                    r.blending[1] = studio_player_blend(e.angles.x);
-                    r.controllers = [127; 4];
-                }
+                // No legs of their own: dead, or not there yet.
+                (r.blending, _) =
+                    studio_turn_body(gait_state, e.origin, e.angles, dt.clamp(0.0, 1.0));
+                r.angles.y = gait_state.gait_yaw;
+                r.controllers = [127; 4];
+            }
+        }
+        if r.player {
+            // `client.dll` `0x100686f0`: the pitch only bends the body. But what the server froze,
+            // such as a body on the ground, stands at the angles of its state, pitch and all.
+            if s.movetype == movetype::NONE {
+                r.angles = s.angles;
+            } else {
+                r.angles.x = 0.0;
             }
         }
 
@@ -5302,11 +5200,19 @@ impl ViewBuilder {
         if t.has(ftent::NOMODEL) {
             return None;
         }
-        let model = self.handle_of(&t.model)?;
+        let model = match t.corpse.as_deref() {
+            Some(corpse) => self.client_handle(corpse.path.as_deref()?)?,
+            None => self.handle_of(&t.model)?,
+        };
         let mut r = RenderEntity::new(index.wrapping_add(FIRST_TEMPENT), model, t.origin);
         r.angles = t.angles;
         r.frame = t.frame;
         r.animtime = t.born as f32 + anim_clock_offset;
+        if let Some(corpse) = t.corpse.as_deref() {
+            r.sequence = corpse.sequence;
+            r.animtime = corpse.animtime as f32 + anim_clock_offset;
+            r.controllers = [0; 4];
+        }
         r.framerate = t.framerate;
         r.body = t.body as i32;
         r.rendermode = EntRenderMode::from_raw(match t.render_mode {
@@ -5462,12 +5368,13 @@ impl ViewBuilder {
         }
     }
 
-    fn start_view_anim(&mut self, sequence: i32, body: i32, time: f32) {
+    /// The animation asked for last (`hw.dll` `0x101963e0`): its clock starts when the gun is drawn.
+    fn start_view_anim(&mut self, sequence: i32, body: i32) {
         self.vm_anim_gen = self.vm_anim_gen.wrapping_add(1);
         self.anim = Some(ViewAnimState {
             sequence,
             body,
-            started: time,
+            started: 0.0,
             generation: self.vm_anim_gen,
         });
     }
@@ -5487,7 +5394,6 @@ impl ViewBuilder {
         fired: &[FiredEvent],
         weaponanim: i32,
         viewmodel: i32,
-        time: f32,
         inputs: &ViewInputs,
         is_demo: bool,
     ) {
@@ -5502,22 +5408,22 @@ impl ViewBuilder {
             self.last_vm_anim_path.clear();
             self.last_vm_anim_path.push_str(&self.vm_path_scratch);
             if predicted {
-                self.start_view_anim(weaponanim, 0, time);
+                self.start_view_anim(weaponanim, 0);
             }
         }
         if !predicted && self.anim.is_none() {
             // `R_DrawViewModel` starts the clock of sequence 0 when nothing asked for another.
-            self.start_view_anim(0, 0, time);
+            self.start_view_anim(0, 0);
         }
 
         let server_anim = fx.hud.server_weapon_anim.take();
         if !predicted && let Some(ViewAnim { sequence, body }) = server_anim {
-            self.start_view_anim(sequence, body, time);
+            self.start_view_anim(sequence, body);
         }
 
         if predicted {
             for &(sequence, body) in &inputs.predicted_view_anims {
-                self.start_view_anim(sequence, body, time);
+                self.start_view_anim(sequence, body);
             }
         }
 
@@ -5532,37 +5438,46 @@ impl ViewBuilder {
                 _ => None,
             };
             if let Some(ViewAnim { sequence, body }) = anim {
-                self.start_view_anim(sequence, body, time);
+                self.start_view_anim(sequence, body);
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn populate_viewmodel_into(
-        &self,
+        &mut self,
         out: &mut Option<ViewmodelView>,
+        time: f32,
         alive: bool,
         fov: f32,
         viewmodel_index: i32,
         inputs: &ViewInputs,
         mirrored: bool,
     ) {
-        // Hide the viewmodel at sniper scope zoom tiers (<= 40 deg), keeping AUG/SG552 (55 deg).
         if !alive
             || !inputs.draw_viewmodel
             || inputs.third_person
             || viewmodel_index <= 0
-            || fov <= 40.0
             || self.vm_path_scratch.is_empty()
         {
             *out = None;
             return;
         }
-        let anim = self.anim.unwrap_or(ViewAnimState {
+        let anim = self.anim.get_or_insert(ViewAnimState {
             sequence: 0,
             body: 0,
             started: 0.0,
             generation: 0,
         });
+        if anim.started == 0.0 {
+            anim.started = time;
+        }
+        let anim = *anim;
+        // Hide the viewmodel at sniper scope zoom tiers (<= 40 deg), keeping AUG/SG552 (55 deg).
+        if fov <= 40.0 {
+            *out = None;
+            return;
+        }
         if let Some(existing) = out.as_mut() {
             if existing.path != self.vm_path_scratch {
                 existing.path.clear();
@@ -6953,7 +6868,7 @@ mod tests {
                 },
             );
         }
-        let fx_world = MapFxWorld::new(Some(coll), None, Rc::new(RefCell::new(BTreeMap::new())));
+        let fx_world = MapFxWorld::new(Some(coll), None, Rc::default());
         let mut rng = FxRandom::new(1);
         let mut sounds = SoundQueue::default();
         let mut fx = ClientEffects::default();
@@ -7559,7 +7474,7 @@ mod tests {
             let mut builder = ViewBuilder::new();
             builder.set_world_context(None, vfs);
             let mut fx = ClientEffects::default();
-            let fx_world = MapFxWorld::new(None, None, Rc::new(RefCell::new(BTreeMap::new())));
+            let fx_world = MapFxWorld::new(None, None, Rc::default());
             let mut rng = FxRandom::new(7);
             let mut sounds = SoundQueue::default();
             fx.tempents.spawn_effect(
@@ -8327,7 +8242,8 @@ mod tests {
             "1-blend HL1 model should twist spine controllers: {ctrl_1:?}"
         );
 
-        // When gaitsequence == 0 on a 9-blend player model, blending[0] centers at 127 & controllers stay neutral.
+        // Without a leg sequence (a dead player) the turn is worked out all the same
+        // (`client.dll` `0x1004aed0`): straight ahead is 255 - 127.
         let mut builder = ViewBuilder::new();
         let mut precache = PrecacheTables::default();
         precache.models.insert(
@@ -8339,7 +8255,7 @@ mod tests {
             },
         );
         builder.ensure_registry(&precache);
-        let ent = VisibleEntity {
+        let mut ent = VisibleEntity {
             number: 5,
             kind: EntityKind::Player,
             model: CoreModelKind::Studio,
@@ -8347,7 +8263,7 @@ mod tests {
             origin: Vec3::ZERO,
             angles: Vec3::new(-15.0, 90.0, 0.0),
             frame: 0.0,
-            sequence: 10,
+            sequence: 105,
             rendermode: 0,
             renderamt: 255,
             renderfx: 0,
@@ -8359,6 +8275,8 @@ mod tests {
                 gaitsequence: 0,
                 blending: [0, 0],
                 controller: [200, 200, 200, 200],
+                angles: Vec3::new(5.0, 91.0, 0.0),
+                movetype: movetype::TOSS,
                 ..Default::default()
             },
         };
@@ -8366,15 +8284,22 @@ mod tests {
         let r = builder
             .render_entity(&ent, 0.016, 1.0, &NO_VIEWS, &mut prev_blends)
             .expect("player");
-        assert_eq!(
-            r.blending[0], 127,
-            "gaitsequence==0 must center blending[0]"
-        );
+        assert_eq!(r.blending[0], 128, "straight ahead");
         assert_eq!(
             r.blending[1], 255,
             "pitch -15 packed maps to blend_pitch 255"
         );
         assert_eq!(r.controllers, [127, 127, 127, 127]);
+        assert_eq!(r.angles, Vec3::new(0.0, 90.0, 0.0), "falling: upright");
+
+        // The server freezes the body on the ground: it lies at the angles of its state, with the
+        // pitch, which only bent the upper body until then (`0x100686f0`).
+        ent.state.movetype = movetype::NONE;
+        let r = builder
+            .render_entity(&ent, 0.016, 1.0, &NO_VIEWS, &mut prev_blends)
+            .expect("body");
+        assert_eq!(r.angles, Vec3::new(5.0, 91.0, 0.0));
+        assert_eq!(r.blending, [128, 255]);
     }
 
     #[test]
@@ -8745,97 +8670,91 @@ mod tests {
         assert!((fv_s2.viewmodel.as_ref().unwrap().animtime - 3.8).abs() < 1e-4);
     }
 
+    /// client.dll `0x1004f420`: a dead body is an ordinary model that is turned as a whole, with
+    /// the joints at zero. `cl_minmodels` chooses its model when it comes.
     #[test]
-    fn cl_corpse_spawns_scaled_studio_entity_and_fades_after_corpsestay() {
+    fn a_dead_body_is_drawn_as_a_temporary_model() {
         use cs_clientcore::interp::EmitResult;
 
-        let mut builder = ViewBuilder::new();
         let precache = PrecacheTables::default();
-        let mut fx = ClientEffects::default();
-        fx.hud.corpses.push(CorpseRecord {
-            model: "urban".to_string(),
-            origin: Vec3::new(100.0, -50.0, 24.0),
-            angles: Vec3::new(0.0, 90.0, 0.0),
-            delay: -2.0, // died 2.0s ago
-            sequence: 101,
-            body: 2,
-            team: 2,
-            player_id: 3,
-            spawn_time: 10.0,
-        });
+        let entities = BTreeMap::new();
+        for (minmodels, vip, model) in [
+            ("0", false, "models/player/urban/urban.mdl"),
+            ("1", false, "models/player/gign/gign.mdl"),
+            ("1", true, "models/player/vip/vip.mdl"),
+        ] {
+            let mut cvars = ClientCvars::default();
+            cvars.set("cl_minmodels", minmodels);
+            let mut builder = ViewBuilder::new();
+            let mut fx = ClientEffects::default();
+            let score = fx.hud.players.entry(3).or_default();
+            score.attrib = if vip { 4 } else { 0 };
+            let msg = cs_proto48::messages::SvcMessage::UserMsg {
+                id: 122,
+                name: "ClCorpse".into(),
+                decoded: cs_proto48::usermsg::CsUserMsg::ClCorpse {
+                    model: "urban".into(),
+                    origin: [100 * 128, -50 * 128, 24 * 128],
+                    angles: Vec3::new(-24.0, 90.0, 0.0),
+                    time_diff: -200,
+                    sequence: 101,
+                    body: 2,
+                    team: 2,
+                    player_id: 3,
+                },
+            };
+            let env = cs_clientcore::events::FxEnv::new(
+                10.0,
+                &precache,
+                &entities,
+                &cs_clientcore::tempents::NoWorld,
+            );
+            fx.handle(&msg, &env);
+            fx.update(&env, 800.0);
+            let (view, _) = builder.build_parts_with_is_demo(
+                &precache,
+                &mut fx,
+                &BTreeMap::new(),
+                None,
+                Some(0),
+                None,
+                EmitResult::default(),
+                Vec::new(),
+                Vec3::ZERO,
+                &inputs(10.0),
+                Some(&cvars),
+                false,
+            );
+            let [body] = &view.scene.entities[..] else {
+                panic!("one body")
+            };
+            assert_eq!(builder.models.get(body.model).unwrap().name, model);
+            assert_eq!(body.origin, Vec3::new(100.0, -50.0, 24.0));
+            assert_eq!(body.angles, Vec3::new(-24.0, 90.0, 0.0));
+            assert_eq!((body.sequence, body.body, body.player), (101, 2, false));
+            assert_eq!((body.controllers, body.blending), ([0; 4], [0; 2]));
+            assert_eq!((body.rendermode, body.renderfx), (EntRenderMode::Normal, 0));
+            assert!((view.scene.time - body.animtime - 2.0).abs() < 1e-3);
+        }
+    }
 
-        // At t=10.0s (age 0.0s < corpsestay 5.0s): opaque StudioModel at origin / 128.
-        let mut inp = inputs(10.0);
-        inp.corpsestay = 5.0;
-        let (fv0, _) = builder.build_parts(
-            &precache,
-            &mut fx,
-            &BTreeMap::new(),
-            None,
-            Some(0),
-            None,
-            EmitResult::default(),
-            Vec::new(),
-            Vec3::ZERO,
-            &inp,
-        );
-        let corpse0 = fv0
-            .scene
-            .entities
-            .iter()
-            .find(|e| e.sequence == 101)
-            .expect("ClCorpse studio entity must spawn on frame 0");
-        assert!((corpse0.origin - Vec3::new(100.0, -50.0, 24.0)).length() < 1e-3);
-        assert_eq!(corpse0.angles, Vec3::new(0.0, 90.0, 0.0));
-        assert_eq!(corpse0.body, 2);
-        assert_eq!(corpse0.rendermode, EntRenderMode::Normal);
-        assert_eq!(corpse0.renderfx, RENDERFX_DEAD_PLAYER);
-        assert_eq!(corpse0.renderamt, 255);
-        let model_name = builder.models.get(corpse0.model).map(|m| m.name.as_str());
-        assert_eq!(model_name, Some("models/player/urban/urban.mdl"));
-        assert!((fv0.scene.time - corpse0.animtime - 2.0).abs() < 1e-3);
-
-        // At t=16.0s (age 6.0s -> halfway through 2.0s fade after 5.0s stay): translucent fade!
-        inp.now = 16.0;
-        let (fv_fade, _) = builder.build_parts(
-            &precache,
-            &mut fx,
-            &BTreeMap::new(),
-            None,
-            Some(0),
-            None,
-            EmitResult::default(),
-            Vec::new(),
-            Vec3::ZERO,
-            &inp,
-        );
-        let corpse_fade = fv_fade
-            .scene
-            .entities
-            .iter()
-            .find(|e| e.sequence == 101)
-            .expect("fading corpse still visible");
-        assert_eq!(corpse_fade.rendermode, EntRenderMode::TransTexture);
-        assert!((i16::from(corpse_fade.renderamt) - 128).abs() <= 2);
-
-        // At t=17.5s (age 7.5s > stay + fade): fully removed!
-        inp.now = 17.5;
-        let (fv_gone, _) = builder.build_parts(
-            &precache,
-            &mut fx,
-            &BTreeMap::new(),
-            None,
-            Some(0),
-            None,
-            EmitResult::default(),
-            Vec::new(),
-            Vec3::ZERO,
-            &inp,
-        );
-        assert!(
-            fv_gone.scene.entities.iter().all(|e| e.sequence != 101),
-            "expired corpse must be removed after fade"
-        );
+    /// `hw.dll` `0x101ad3a0`: the next picture's temp entities are looked for in what this one saw.
+    #[test]
+    fn the_view_tells_the_effects_what_it_saw() {
+        let mut vb = ViewBuilder::new();
+        let world = MapFxWorld::new(None, None, vb.fx_link());
+        let model = ModelRef::Client("models/x.mdl");
+        assert!(world.in_view(&model, Vec3::ZERO), "no picture yet");
+        let bsp = slab_bsp(5000.0, 5100.0);
+        let leaf = bsp.find_leaf(Vec3::ZERO);
+        for seen in [true, false] {
+            vb.set_map_bsp(Some(Arc::new(bsp.clone())));
+            vb.pvs = Some((leaf, Rc::new(vec![seen; bsp.leafs.len()])));
+            vb.remember_seen(Vec3::ZERO);
+            assert_eq!(world.in_view(&model, Vec3::ZERO), seen);
+        }
+        vb.reset_map();
+        assert!(world.in_view(&model, Vec3::ZERO), "a new map");
     }
 
     #[test]
@@ -9700,6 +9619,8 @@ mod tests {
             latched: Default::default(),
             state: cs_proto48::delta::GoldSrcEntityState {
                 solid: 3,
+                angles,
+                movetype: movetype::WALK,
                 ..Default::default()
             },
         }
@@ -10708,7 +10629,7 @@ mod tests {
             prev_sequence: None,
             gait: None,
         });
-        let ent_mat = crate::render::scene::studio_matrix(r.origin, r.angles, r.scale, r.player);
+        let ent_mat = crate::render::scene::studio_matrix(r.origin, r.angles, r.scale);
         let pelvis_world = (ent_mat * bones[pelvis_idx]).w_axis.truncate();
         let expected = trace_retail_shadow(&coll, pelvis_world, 20.0, ModelHandle(3))
             .expect("pelvis shadow trace");
@@ -10921,7 +10842,7 @@ mod gap_152_view_tests {
         let bsp = super::tests::slab_bsp(5000.0, 5100.0);
         let leaf = bsp.find_leaf(Vec3::ZERO);
         let mut vb = ViewBuilder::new();
-        vb.pvs = Some((leaf, vec![leaf_seen; bsp.leafs.len()]));
+        vb.pvs = Some((leaf, Rc::new(vec![leaf_seen; bsp.leafs.len()])));
         vb.set_map_bsp(Some(Arc::new(bsp)));
         vb
     }

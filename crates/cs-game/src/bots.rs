@@ -14,7 +14,6 @@ use cs_assets::nav::{
     HidingSpotFlags, NAV_VERSION, NavArea, NavAttribute, NavCorner, NavDir, NavFile,
     UNDEFINED_PLACE,
 };
-use cs_bot::buy::{BuyContext, BuyPlan, decide_bot_buy};
 use cs_bot::chatter::{BotChatterDb, ChatterPriority};
 use cs_bot::combat::{CombatInventory, angle_diff, update_look_angles};
 use cs_bot::nav_gen::{
@@ -268,8 +267,7 @@ struct BotSlot {
     cmd: BotCmd,
     last_buttons: u16,
     cmd_tick_count: u64,
-    done_buying: bool,
-    buy_retries: u8,
+    buy: crate::bot_buy::BuyState,
     last_pos: Vec3,
     stuck_ticks: u8,
     hostage_use_cooldown: f64,
@@ -317,8 +315,7 @@ impl BotSlot {
             cmd: BotCmd::default(),
             last_buttons: 0,
             cmd_tick_count: 0,
-            done_buying: false,
-            buy_retries: 0,
+            buy: crate::bot_buy::BuyState::default(),
             last_pos: Vec3::ZERO,
             stuck_ticks: 0,
             hostage_use_cooldown: 0.0,
@@ -425,6 +422,20 @@ impl Default for BotManager {
 }
 
 impl BotManager {
+    pub(crate) fn buy_state(&self, slot: usize) -> Option<&crate::bot_buy::BuyState> {
+        self.slots.get(slot)?.as_ref().map(|b| &b.buy)
+    }
+
+    pub(crate) fn buy_state_mut(&mut self, slot: usize) -> Option<&mut crate::bot_buy::BuyState> {
+        self.slots.get_mut(slot)?.as_mut().map(|b| &mut b.buy)
+    }
+
+    /// The weapons the profile of the bot in `slot` prefers, the best first.
+    pub(crate) fn weapon_preferences(&self, slot: usize) -> Option<&[BotWeapon]> {
+        let bot = self.slots.get(slot)?.as_ref()?;
+        Some(&bot.profile.weapon_preferences)
+    }
+
     /// `CBasePlayer::IsBot()` (the virtual only a ZBot answers `true` to) for `slot`.
     pub(crate) fn is_zbot(&self, slot: u8) -> bool {
         self.slots
@@ -865,7 +876,7 @@ fn to_bot_team(team: Team) -> Option<BotTeam> {
     }
 }
 
-fn to_bot_weapon(id: WeaponId) -> Option<BotWeapon> {
+pub(crate) fn to_bot_weapon(id: WeaponId) -> Option<BotWeapon> {
     Some(match id {
         WeaponId::P228 => BotWeapon::P228,
         WeaponId::Scout => BotWeapon::Scout,
@@ -1213,105 +1224,6 @@ fn maintain_quota(g: &mut GameState, eng: &mut EngineApi<'_>) {
                 eng.kick(slot as u8, "Bot quota reduced");
                 break;
             }
-        }
-    }
-}
-
-fn team_average_money(g: &GameState, team: Team) -> i32 {
-    let mut sum = 0i32;
-    let mut count = 0i32;
-    for p in g.players.iter().flatten() {
-        if p.team == team {
-            sum += p.money;
-            count += 1;
-        }
-    }
-    if count > 0 { sum / count } else { 800 }
-}
-
-fn maybe_buy(g: &mut GameState, eng: &mut EngineApi<'_>, slot: usize, knife_only_arena: bool) {
-    let Some(bot) = g.bots.slots[slot].as_ref() else {
-        return;
-    };
-    if bot.done_buying {
-        return;
-    }
-    let Some(p) = g.players[slot].as_ref() else {
-        return;
-    };
-    let team_cant_buy = match p.team {
-        Team::Ct => g.rules.ct_cant_buy(),
-        Team::Terrorist => g.rules.t_cant_buy(),
-        _ => true,
-    };
-    if team_cant_buy
-        || knife_only_arena
-        || g.bots.settings.weapon_restrictions.is_knives_only()
-        || has_spawn_game_player_equip(eng)
-    {
-        if let Some(bot) = g.bots.slots[slot].as_mut() {
-            bot.done_buying = true;
-        }
-        return;
-    }
-    if !p.alive || p.joining != JoinState::Joined || p.signals.state() & SIGNAL_BUY == 0 {
-        return;
-    }
-    let Some(bot_team) = to_bot_team(p.team) else {
-        return;
-    };
-
-    let inv = build_inventory_snapshot(p);
-    let total_rounds = g.rules.total_rounds_played().max(0) as u32;
-    let consecutive_losses = match p.team {
-        Team::Ct => g.rules.economy().consecutive_ct_loses().max(0) as u32,
-        Team::Terrorist => g.rules.economy().consecutive_terrorist_loses().max(0) as u32,
-        _ => 0,
-    };
-    let team_avg_money = team_average_money(g, p.team);
-    let seed = u64::from(g.rng) ^ ((eng.time() * 100.0) as u64).wrapping_add(slot as u64);
-
-    let plan: BuyPlan = {
-        let ctx = BuyContext {
-            team: bot_team,
-            money: p.money,
-            round_number: total_rounds,
-            consecutive_losses,
-            team_avg_money,
-            is_pistol_round: total_rounds == 0 && p.money <= 1000,
-            is_bomb_map: g.rules.map_has_bomb_target(),
-            is_vip_map: g.rules.map_has_vip_safety_zone(),
-            is_vip: p.is_vip,
-            has_primary: inv.primary,
-            has_secondary: inv.secondary,
-            has_shield: p.owns_shield,
-            armor: p.armor,
-            has_helmet: p.kevlar == player::ArmorType::VestHelm,
-            has_defuser: p.has_defuser,
-            he_count: inv.he_count,
-            flash_count: inv.flash_count,
-            smoke_count: inv.smoke_count,
-            needs_primary_ammo: inv.primary.is_some(),
-            needs_secondary_ammo: inv.secondary.is_some(),
-            profile: &bot.profile,
-            restrictions: &g.bots.settings.weapon_restrictions,
-            seed,
-        };
-        decide_bot_buy(&ctx)
-    };
-
-    let slot_u8 = slot as u8;
-    for item in &plan.items {
-        player::client_command(g, eng, slot_u8, &[item.to_buy_command().to_string()]);
-    }
-
-    let now_primary = g.players[slot]
-        .as_ref()
-        .is_some_and(|p| p.has_primary || p.owns_shield);
-    if let Some(bot) = g.bots.slots[slot].as_mut() {
-        bot.buy_retries += 1;
-        if plan.items.is_empty() || now_primary || bot.buy_retries >= 3 {
-            bot.done_buying = true;
         }
     }
 }
@@ -3084,7 +2996,7 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
                 .is_some_and(|p| p.alive && p.joining == JoinState::Joined)
             && g.bots.slots[slot]
                 .as_ref()
-                .is_some_and(|b| b.command_due(now_f32) && !b.done_buying)
+                .is_some_and(|b| b.command_due(now_f32) && !b.buy.done())
     });
 
     // Amortize expensive entity scans: only run when at least one bot has a 10 Hz full think
@@ -3233,7 +3145,7 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
             continue;
         }
 
-        maybe_buy(g, eng, slot, knife_only_arena);
+        crate::bot_buy::update(g, eng, slot);
 
         // During `mp_freezetime`, bots finish buying and stand completely calm at their spawn
         // orientation (zero twitching, spinning, firing, or radio spam) until FreezeTimeEnd.
@@ -3628,7 +3540,10 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
                     .and_then(|p| p.waypoints.get(b.path_wp_idx))
                     .is_some_and(|w| matches!(w.action, PathAction::LadderTraverse { .. }));
                 let ladder_active = on_ladder_now || on_ladder_wp;
+                // Standing in `BuyState` is not being stuck.
+                let buying = !b.buy.done() && decision.visible_enemy_count == 0;
                 let moving_unblocked = (hv.flags & FL_FROZEN) == 0
+                    && !buying
                     && hv.max_speed > 5.0
                     && !base_use_key
                     && hostage_use_target.is_none()
@@ -4085,12 +4000,18 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
         }
         let speed_scale = if cmd.walk { 0.5 } else { 1.0 };
         let viewangles = Vec3::new(cmd.pitch_deg, cmd.yaw_deg, 0.0);
-        let forwardmove = if frozen {
+        // `BuyState` moves nothing; an enemy in sight ends it.
+        let buying = !b.buy.done() && !b.has_enemy_target;
+        if buying {
+            cmd.jump = false;
+            cmd.duck = false;
+        }
+        let forwardmove = if frozen || buying {
             0.0
         } else {
             cmd.forward * max_speed * speed_scale
         };
-        let sidemove = if frozen {
+        let sidemove = if frozen || buying {
             0.0
         } else {
             cmd.right * max_speed * speed_scale
@@ -4178,8 +4099,7 @@ pub(crate) fn on_round_restart(g: &mut GameState) {
             b.jump_crouch_since = None;
             b.wiggle_until = 0.0;
             b.wiggle_sign = 1.0;
-            b.done_buying = false;
-            b.buy_retries = 0;
+            b.buy = crate::bot_buy::BuyState::default();
             b.cmd = BotCmd::default();
             b.last_buttons = 0;
             b.last_pos = Vec3::ZERO;

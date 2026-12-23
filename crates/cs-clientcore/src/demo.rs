@@ -22,7 +22,7 @@ use crate::connection::ViewAngleUpdate;
 use crate::cvars::ClientCvars;
 use crate::events::{FiredEvent, FxEnv, watched_player};
 use crate::frames::ClientFrames;
-use crate::hud::{ClientEffects, HudState};
+use crate::hud::{ClientEffects, HudClientData, HudState};
 use crate::precache::PrecacheTables;
 use crate::predict::PredictedSound;
 use crate::sound::{SoundCommand, SoundStart};
@@ -574,6 +574,8 @@ struct DemoSnapshotState {
     view_entity: Option<u16>,
     latest_cmd: Option<DemoUserCmd>,
     demo_client_data: Option<DemoClientData>,
+    /// The last recorded client data as the HUD took it.
+    hud_client_data: Option<HudClientData>,
     /// The zoom of the recording client (`Demo_ReadBuffer` kind 1).
     zoom: Option<f32>,
     /// The cameras of the last network messages, newest first.
@@ -582,6 +584,8 @@ struct DemoSnapshotState {
     gun_origin: Vec3,
     /// The gun of the next picture (`cl.viewmodel`): only the cameras name one in a demo.
     gun_model: i32,
+    /// The own place of the last picture's camera (`cl.simorg`).
+    simorg: Option<Vec3>,
     /// Network messages read in the running section.
     section_messages: u32,
     /// The real time since the start of the playback, which the time of the demo is measured on.
@@ -605,6 +609,8 @@ pub struct RecordedCamera {
     pub angles: Vec3,
     pub gun_origin: Vec3,
     pub gun_model: i32,
+    /// Where the player stood (`simorg`).
+    simorg: Vec3,
     /// The world was not drawn, only the overview map (`onlyClientDraw`).
     pub map_only: bool,
     pub intermission: bool,
@@ -653,6 +659,7 @@ impl RecordedCamera {
             ),
             gun_origin: between(older.gun_origin, newer.gun_origin),
             gun_model: newer.gun_model,
+            simorg: between(older.simorg, newer.simorg),
             map_only: newest.map_only,
             intermission: newest.intermission,
         };
@@ -680,10 +687,12 @@ impl Default for DemoSnapshotState {
             view_entity: None,
             latest_cmd: None,
             demo_client_data: None,
+            hud_client_data: None,
             zoom: None,
             cameras: VecDeque::new(),
             gun_origin: Vec3::ZERO,
             gun_model: 0,
+            simorg: None,
             section_messages: 0,
             clock: 0.0,
             clock_start: 0.0,
@@ -1277,6 +1286,7 @@ impl DemoPlayer {
                     angles: nm.info.ref_params.viewangles,
                     gun_origin: nm.info.view,
                     gun_model: nm.info.viewmodel,
+                    simorg: nm.info.ref_params.simorg,
                     map_only: nm.info.ref_params.only_client_draw != 0,
                     intermission: nm.info.ref_params.intermission != 0,
                 });
@@ -1297,6 +1307,8 @@ impl DemoPlayer {
             }
             DemoFrameData::ClientData(cd) => {
                 self.state.demo_client_data = Some(*cd);
+                let mode = self.state.client_data.as_ref().map_or(0, |d| d.iuser1);
+                self.state.hud_client_data = Some(HudClientData::new(cd.weapon_bits as u32, mode));
                 self.state.view_angles = Some(cd.viewangles);
             }
             DemoFrameData::WeaponAnim { anim, body } => {
@@ -1596,6 +1608,20 @@ impl DemoPlayer {
         self.state.demo_client_data
     }
 
+    /// What the HUD knows of the client data. A demo without recorded client data (a server's
+    /// replay) and one shown as a spectator tell it with every message.
+    pub fn hud_client_data(&self) -> HudClientData {
+        let live = |cd: &GoldSrcClientData| HudClientData::new(cd.weapons, cd.iuser1);
+        if let Some(cd) = self.hltv_client_data() {
+            return live(&cd);
+        }
+        let state = &self.state;
+        state
+            .hud_client_data
+            .or(state.client_data.as_ref().map(live))
+            .unwrap_or_default()
+    }
+
     /// The view to draw: what the recording client had drawn, not one worked out again. `None` for
     /// a demo without cameras (a server's replay) and for one shown as a spectator.
     pub fn camera(&mut self) -> Option<RecordedCamera> {
@@ -1624,7 +1650,15 @@ impl DemoPlayer {
             camera.gun_origin = self.state.gun_origin;
         }
         camera.gun_model = shown;
+        self.state.simorg = Some(camera.simorg);
         Some(camera)
+    }
+
+    /// `cl.simorg`, where the own body is linked: `V_RenderView` (hw.dll `0x102318a0`) leaves there
+    /// what the recorded camera says, after the entities of its picture were placed. So to be asked
+    /// before [`Self::camera`]. `None` before the first picture and for a demo without cameras.
+    pub fn simorg(&self) -> Option<Vec3> {
+        self.state.simorg
     }
 
     /// The zoom the recording client had, 0 without one.
@@ -1930,6 +1964,7 @@ mod tests {
             angles: Vec3::new(0.0, yaw, 0.0),
             gun_origin: Vec3::new(x, 1.0, 0.0),
             gun_model,
+            simorg: Vec3::new(x, 0.0, -17.0),
             map_only: time == 3.0,
             intermission: false,
         };
@@ -1942,6 +1977,7 @@ mod tests {
         assert!(between);
         assert!((c.eye.x - 25.0).abs() < 1e-3, "{c:?}");
         assert!((c.gun_origin - Vec3::new(25.0, 1.0, 0.0)).length() < 1e-3);
+        assert!((c.simorg - Vec3::new(25.0, 0.0, -17.0)).length() < 1e-3);
         assert!((c.angles.y.abs() - 180.0).abs() < 0.01, "{c:?}");
         assert_eq!(c.gun_model, 3);
 

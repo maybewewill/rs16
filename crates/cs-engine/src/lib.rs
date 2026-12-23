@@ -11,6 +11,7 @@ mod connect;
 pub mod console;
 pub mod downloads;
 pub use downloads::{ConsistencyRule, CustomizationStore, RES_CHECKFILE, ServerFileProvider};
+pub use precache::ForceUnmodified;
 pub mod edict;
 pub mod logging;
 pub use logging::ServerLogger;
@@ -80,6 +81,7 @@ pub use precache::{
     MAX_DECALS, MAX_GENERIC, MAX_MODELS, MAX_SOUNDS, ModelLoader, PrecacheError, PrecacheTables,
     decal_names_from_wads, res_type, wad_lump_names,
 };
+pub use rng::FIXED_SEED;
 pub use server::{
     MAX_DATAGRAMS_PER_FRAME, MAX_FRAMETIME, MAX_RELIABLE_BACKLOG, NetStats, SV_TIME_AT_MAP_START,
     Server, ServerAssets, ServerClientInfo, ServerConfig,

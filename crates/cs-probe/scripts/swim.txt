@@ -1,0 +1,47 @@
+# The sea under as_oilrig, 190 units deep: the dive, swimming, coming up, and 25 s under water,
+# which hurts after 12 of them; the health comes back at the surface.
+team ct
+other t
+map as_oilrig
+cvar mp_freezetime 0 0
+sync 3600
+expect damage
+goto 352 -24
+goto 400 -24
+goto 416 216
+goto 368 248
+goto 160 200
+goto 160 176
+goto 224 -24
+goto 208 -200
+goto 160 -248
+goto 160 -296
+goto 270 -400 2
+
+look 0 -45
+wait 150
+press forward 110        # over the edge
+wait 250                 # down to the ground
+look -60 -45
+press forward 80         # up
+wait 40
+press jump 60            # up with the jump key
+wait 60
+look 40 -45
+press forward 60         # down
+press forward walk 60
+press left 50
+press back duck 50
+wait 40
+look -10 90
+press attack 3
+wait 60
+press jump 250           # to the surface, and held there
+hold forward
+press jump 100
+release forward
+wait 1700                # sinks, and runs out of air
+press jump 350
+wait 20
+press jump 400
+wait 50

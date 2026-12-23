@@ -63,6 +63,8 @@ pub struct ServerConfig {
     pub max_rate: u32,
     /// Size of the edict pool (clamped as `EdictPool::new` does).
     pub max_edicts: usize,
+    /// Where the engine's random numbers start; a program gives another one at every start.
+    pub random_seed: u32,
 }
 
 impl Default for ServerConfig {
@@ -80,6 +82,7 @@ impl Default for ServerConfig {
             min_rate: 1000,
             max_rate: 100_000,
             max_edicts: DEFAULT_MAX_EDICTS,
+            random_seed: crate::rng::FIXED_SEED,
         }
     }
 }
@@ -166,6 +169,10 @@ pub struct Server<G: GameDll> {
     /// A listen server re-runs `lservercfgfile` on every map change.
     pub(crate) listen_server: bool,
     pub(crate) consistency_rules: BTreeMap<String, crate::downloads::ConsistencyRule>,
+    /// [`consistency_rules`](Self::consistency_rules) and what the game forced on this map
+    /// (`SV_TransferConsistencyInfo`), by the `spawn_count` it was made for.
+    pub(crate) map_consistency_rules:
+        Option<(u32, BTreeMap<String, crate::downloads::ConsistencyRule>)>,
     pub(crate) customizations: crate::downloads::CustomizationStore,
     pub(crate) resource_cache: Vec<cs_proto48::messages::ResourceEntry>,
     /// Per-`spawn_count` cached base resource list (pre-consistency flags) so `on_stage_sendres`
@@ -434,7 +441,8 @@ impl<G: GameDll> Server<G> {
         if let Some(loader) = assets.model_loader {
             precache.set_model_loader(Some(loader));
         }
-        let map_bounds = map.world_bounds();
+        let mut world = WorldLinks::new(map.world_bounds());
+        world.rng = crate::rng::EngineRng::new(cfg.random_seed);
         let usercmd_schema = deltas.get("usercmd_t").cloned();
         if usercmd_schema.is_none() {
             tracing::error!("delta registry has no usercmd_t; client messages cannot be parsed");
@@ -454,7 +462,7 @@ impl<G: GameDll> Server<G> {
             cvars,
             usermsgs,
             edicts,
-            world: WorldLinks::new(map_bounds),
+            world,
             precache,
             baselines: Vec::new(),
             baseline_records: BTreeMap::new(),
@@ -483,6 +491,7 @@ impl<G: GameDll> Server<G> {
             exec_depth: 0,
             listen_server: assets.listen_server,
             consistency_rules: BTreeMap::new(),
+            map_consistency_rules: None,
             customizations: crate::downloads::CustomizationStore::default(),
             resource_cache: Vec::new(),
             base_resource_list: None,
@@ -1903,51 +1912,10 @@ impl<G: GameDll> Server<G> {
                 }
             }
             ("fullupdate", _) => {
-                // Retail `swds.dll` `SV_FullUpdate_f` (`0x1021af40..0x1021b043`):
-                // 1) Require `ClientState::Active` (`0x1021af45`).
-                // 2) Enforce 0.45 s per-client cooldown on `sv_time` (`0x102fc448 = 0.45`,
-                //    `0x1021af73..0x1021afe3`).
-                // 3) Resend `svc_updateuserinfo` for all connected/spawned/active slots
-                //    (`SV_SendFullClientUpdateForAll` `0x1021ae50`) and force uncompressed snapshot.
-                // 4) Forward to game (`pfnClientCommand` -> `ForceClientDllUpdate`, `0x1021b036`).
-                let idx = usize::from(slot);
-                if self.clients[idx].state != ClientState::Active {
-                    tracing::debug!(
-                        slot,
-                        sv_time = self.sv_time,
-                        "ignoring fullupdate from non-active client"
-                    );
-                } else {
-                    let now = self.sv_time;
-                    let last = &mut self.clients[idx].last_fullupdate;
-                    if *last > now {
-                        *last = 0.0;
-                    }
-                    let delta = (now - *last).max(0.0);
-                    if delta < 0.45 && now > 0.45 {
-                        tracing::debug!(
-                            slot,
-                            now,
-                            last = *last,
-                            delta,
-                            "throttling fullupdate spam"
-                        );
-                    } else {
-                        *last = now;
-                        self.clients[idx].delta_seq = None;
-                        self.clients[idx].frames = crate::frame::FrameRing::new();
-                        let entries = self.userinfo_entries(|c| !c.is_free());
-                        let mut w = MsgWriter::new();
-                        for u in &entries {
-                            cs_proto48::messages::write_svc_updateuserinfo(
-                                &mut w, u.slot, u.userid, &u.info, &[0; 16],
-                            );
-                        }
-                        if !w.is_empty() && !self.clients[idx].fake {
-                            self.clients[idx].chan.write_reliable(w.as_slice());
-                        }
-                        self.with_game(|game, eng| game.client_command(eng, slot, &argv));
-                    }
+                // The command (`0x1021b020`) goes on to the game (`pfnClientCommand` ->
+                // `ForceClientDllUpdate`, `0x1021b036`); an `impulse 204` does not.
+                if self.full_update(slot) {
+                    self.with_game(|game, eng| game.client_command(eng, slot, &argv));
                 }
             }
             ("dlfile", _) => self.handle_dlfile(slot, &argv),
@@ -1966,6 +1934,9 @@ impl<G: GameDll> Server<G> {
                     }
                 }
             }
+            // The cheats of the engine: each returns at once, without a word, while the game's
+            // `deathmatch` is set (swds.dll 0x101cc38c, 0x101cac1d), as it is on every server here.
+            ("god" | "notarget" | "fly" | "noclip", _) => {}
             // `pause`, `setpause` and `unpause` are commands of the engine a client may run
             // (`Host_TogglePause_f` and its two siblings); the game never sees them.
             ("pause", _) => self.client_pause(slot),
@@ -1979,6 +1950,40 @@ impl<G: GameDll> Server<G> {
         *stage_done |= is_stage_cmd;
         // Enforces the reliable backlog cap on what the stage wrote.
         self.drain_outbox();
+    }
+
+    /// The full update a client asks for with the `fullupdate` command or with `impulse 204` in a
+    /// movement command (swds.dll `0x1021af40`); whether it was granted. Only for a client in the
+    /// game, once per 0.45 s of server time (`0x102fc448`). Everyone's `svc_updateuserinfo` is sent
+    /// again (`0x1021ae50`) and the next snapshot is not a delta.
+    pub(crate) fn full_update(&mut self, slot: u8) -> bool {
+        let idx = usize::from(slot);
+        let now = self.sv_time;
+        if self.clients[idx].state != ClientState::Active {
+            tracing::debug!(slot, now, "ignoring fullupdate from non-active client");
+            return false;
+        }
+        let last = &mut self.clients[idx].last_fullupdate;
+        if *last > now {
+            *last = 0.0;
+        }
+        if now - *last < 0.45 && now > 0.45 {
+            tracing::debug!(slot, now, last = *last, "throttling fullupdate spam");
+            return false;
+        }
+        *last = now;
+        self.clients[idx].delta_seq = None;
+        self.clients[idx].frames = crate::frame::FrameRing::new();
+        let mut w = cs_proto48::bitbuf::MsgWriter::new();
+        for u in &self.userinfo_entries(|c| !c.is_free()) {
+            cs_proto48::messages::write_svc_updateuserinfo(
+                &mut w, u.slot, u.userid, &u.info, &[0; 16],
+            );
+        }
+        if !w.is_empty() && !self.clients[idx].fake {
+            self.clients[idx].chan.write_reliable(w.as_slice());
+        }
+        true
     }
 
     /// Userinfo of the connected slots that `include` accepts.
@@ -2192,6 +2197,39 @@ mod tests {
         assert_eq!(wrap(180.0), 180.0);
         assert_eq!(wrap(-180.0), -180.0);
         assert_eq!(wrap(-190.0), 170.0);
+    }
+
+    /// The random numbers start where the config says and go on over a map change.
+    #[test]
+    fn the_seed_of_the_config_starts_the_random_numbers() {
+        let start = |random_seed| {
+            Server::new(
+                ServerConfig {
+                    random_seed,
+                    ..ServerConfig::default()
+                },
+                ServerMap::stub("first"),
+                WorstCaseGame {
+                    entities: 0,
+                    all_fields: false,
+                },
+                DeltaRegistry::cs16_default(),
+                CVarRegistry::new_with_defaults(),
+            )
+        };
+        let draw = |s: &mut Server<WorstCaseGame>| -> Vec<i32> {
+            (0..8)
+                .map(|_| s.world.rng.random_long(0, 1_000_000))
+                .collect()
+        };
+        let (mut a, mut b, mut other) = (start(7), start(7), start(8));
+        let first = draw(&mut a);
+        assert_eq!(first, draw(&mut b));
+        assert_ne!(first, draw(&mut other));
+        a.change_map(ServerMap::stub("second"));
+        let second = draw(&mut a);
+        assert_ne!(first, second);
+        assert_eq!(second, draw(&mut b));
     }
 
     /// A game that fills everything the `spawn` stage carries: `entities` map entities (with a

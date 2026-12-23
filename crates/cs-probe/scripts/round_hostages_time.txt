@@ -1,0 +1,16 @@
+# The time runs out on cs_italy with every hostage where it was, then each team dies once.
+team ct
+other t
+map cs_italy
+cvar mp_startmoney 800 16000
+cvar mp_freezetime 0 0
+cvar mp_roundtime 1 5
+sync 1600
+
+look 0 90
+wait 6100                # the round ends here
+wait 550
+cmd kill
+wait 600
+other cmd kill
+wait 600

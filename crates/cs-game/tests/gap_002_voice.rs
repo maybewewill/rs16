@@ -18,8 +18,9 @@ use cs_transport::{LoopbackEndpoint, PacketTransport, PeerAddr};
 
 type Probe = ProbeClient<LoopbackEndpoint>;
 
-/// Frames that make well over one update of the masks (0.3 s) and the clients' answers.
-const SETTLE: usize = 80;
+/// Frames for a client's check of its own settings (once a second) and then an update of the
+/// masks (0.3 s), whatever the phase of the two.
+const SETTLE: usize = 150;
 
 struct Table {
     b: Bench,

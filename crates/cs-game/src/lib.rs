@@ -12,6 +12,7 @@
 //! and the spectators watch through [`observer`].
 
 pub mod amxx_hooks;
+mod bot_buy;
 pub mod bots;
 pub mod breakables;
 pub mod bullets;
@@ -341,6 +342,14 @@ impl CsGame {
             state: GameState::new_boxed(),
             pvs_history: fullpack::PvsHistory::default(),
         }
+    }
+
+    /// Starts the game's random numbers from `seed`. The original seeds its generator from the
+    /// clock; [`Self::new`] uses a constant, which keeps tests repeatable but makes every start of a
+    /// program draw the same recoil directions and sounds. Programs call this once.
+    pub fn seed_random(&mut self, seed: u32) {
+        // Xorshift never leaves zero.
+        self.state.rng = seed.max(1);
     }
 
     /// Heap-allocated variant of [`Self::new`] so callers on tight stacks (e.g. 1 MiB Windows
@@ -1213,7 +1222,6 @@ impl CsGame {
             v.flags &= !(cs_engine::consts::FL_ONGROUND | cs_engine::consts::FL_BASEVELOCITY);
         }
         eng.set_origin(id, origin);
-        buy::sync_buy_signal_after_move(&mut self.state, eng, slot);
         true
     }
 
@@ -1542,5 +1550,23 @@ impl GameDll for CsGame {
         marks: &mut DeltaMarks<'_>,
     ) {
         encoders::delta_encode(encoder, current_player, from, to, marks);
+    }
+}
+
+#[cfg(test)]
+mod random_tests {
+    #[test]
+    fn the_seed_decides_the_random_numbers() {
+        let draws = |seed| {
+            let mut game = super::CsGame::new();
+            game.seed_random(seed);
+            [(); 64].map(|()| game.state.random_range(1, 4))
+        };
+        assert_eq!(draws(7), draws(7));
+        assert_ne!(draws(7), draws(8));
+        // All four death sounds, for the seed a xorshift cannot use as well.
+        for n in 1..=4 {
+            assert!(draws(0).contains(&n));
+        }
     }
 }

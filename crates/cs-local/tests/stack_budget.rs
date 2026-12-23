@@ -58,7 +58,7 @@ fn local_game_vanilla_and_modded_start_within_1mib_stack() {
                     max_clients: 16,
                     text_menus: true,
                     enable_mods,
-                    ..LocalOptions::default()
+                    ..LocalOptions::repeatable()
                 };
                 let mut local = LocalGame::start_boxed(&vfs, DEMO_MAP_NAME, &opts)
                     .expect("LocalGame::start_boxed(dm_rusthouse)");
@@ -104,7 +104,7 @@ fn local_game_vanilla_and_modded_start_within_1mib_stack() {
                     bots: 9,
                     max_clients: 16,
                     text_menus: true,
-                    ..LocalOptions::default()
+                    ..LocalOptions::repeatable()
                 };
                 let mut local = LocalGame::start_boxed(&thread_vfs, &map_owned, &opts)
                     .unwrap_or_else(|e| panic!("start_boxed({map_owned}) failed: {e}"));

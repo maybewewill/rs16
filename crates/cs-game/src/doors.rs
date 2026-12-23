@@ -11,7 +11,7 @@ use crate::entity::{
     DoorBlockSource, FCAP_ACROSS_TRANSITION, FCAP_IMPULSE_USE, GameEntity, UseType, with_entity,
 };
 use crate::menus::atoi;
-use crate::player::{ATTN_NORM, PITCH_NORM, dmg, player_slot};
+use crate::player::{ATTN_NORM, DEAD_NO, PITCH_NORM, dmg, player_slot};
 use crate::targets::{is_master_triggered, use_targets};
 use crate::world::{atof, brush_model_number, set_movedir};
 
@@ -69,12 +69,8 @@ impl LockSounds {
 
 /// An alive entity that opens a door by touch (`CBaseDoor::DoorTouch` ignores the dead: players
 /// and hostages are what touches a door in a match).
-fn touch_opens_door(g: &GameState, eng: &EngineApi<'_>, other: EdictId) -> bool {
-    if let Some(slot) = player_slot(g, eng, other) {
-        return g.players[slot].as_ref().is_some_and(|p| p.alive);
-    }
-    eng.private::<Box<dyn GameEntity>>(other)
-        .is_some_and(|e| e.is_hostage())
+fn touch_opens_door(eng: &EngineApi<'_>, other: EdictId) -> bool {
+    eng.ent(other).is_some_and(|v| v.deadflag == DEAD_NO)
 }
 
 /// The toggle state a door was in when a move began decides which sounds start (`DoorGoUp`
@@ -328,6 +324,9 @@ pub(crate) struct FuncDoor {
     /// `m_hActivator`.
     activator: Option<EdictId>,
     use_only: bool,
+    /// Whether `m_pfnTouch` is `DoorTouch`: off after a touch opened the door until it arrives.
+    /// A door opened by a use keeps it on.
+    touch_armed: bool,
     start_open: bool,
     is_water: bool,
     state: DoorState,
@@ -351,6 +350,7 @@ impl FuncDoor {
             netname: String::new(),
             activator: None,
             use_only: false,
+            touch_armed: true,
             start_open: false,
             is_water: false,
             state: DoorState::AtBottom,
@@ -369,12 +369,29 @@ impl FuncDoor {
             .ent(id)
             .is_some_and(|v| v.spawnflags & SF_DOOR_NO_AUTO_RETURN != 0);
         if no_auto_return && self.state == DoorState::AtTop {
-            self.go_down(eng, id);
+            self.go_down(g, eng, id);
         } else {
             self.lock.play(eng, id, false, false);
-            self.go_up(eng, id);
+            self.go_up(g, eng, id);
         }
         true
+    }
+
+    /// `CBaseToggle::LinearMove` (mp.dll `0x100af9b0`). `true` when the door already stands
+    /// there: the original then calls `LinearMoveDone` at once.
+    fn linear_move(&self, eng: &mut EngineApi<'_>, id: EdictId, dest: Vec3) -> bool {
+        let Some(v) = eng.ent_mut(id) else {
+            return false;
+        };
+        if v.origin == dest {
+            v.velocity = Vec3::ZERO;
+            return true;
+        }
+        let delta = dest - v.origin;
+        let time = delta.length() / self.speed;
+        v.velocity = delta / time;
+        v.nextthink = v.ltime + f64::from(time);
+        false
     }
 
     /// `CBaseDoor::DoorHitTop`.
@@ -382,6 +399,14 @@ impl FuncDoor {
         let (moving, stop) = (self.move_sound.clone(), self.stop_sound.clone());
         arrived_sounds(eng, id, moving.as_deref(), stop.as_deref());
         self.state = DoorState::AtTop;
+        // "In flip-flop mode, re-instate touch method" (`0x1006e235`).
+        if !self.use_only
+            && eng
+                .ent(id)
+                .is_some_and(|v| v.spawnflags & SF_DOOR_NO_AUTO_RETURN != 0)
+        {
+            self.touch_armed = true;
+        }
         let (no_auto_return, start_open) = eng.ent(id).map_or((false, false), |v| {
             (
                 v.spawnflags & SF_DOOR_NO_AUTO_RETURN != 0,
@@ -410,6 +435,7 @@ impl FuncDoor {
         let (moving, stop) = (self.move_sound.clone(), self.stop_sound.clone());
         arrived_sounds(eng, id, moving.as_deref(), stop.as_deref());
         self.state = DoorState::AtBottom;
+        self.touch_armed = !self.use_only;
         let start_open = eng
             .ent(id)
             .is_some_and(|v| v.spawnflags & SF_DOOR_START_OPEN != 0);
@@ -424,52 +450,24 @@ impl FuncDoor {
         }
     }
 
-    fn go_up(&mut self, eng: &mut EngineApi<'_>, id: EdictId) {
-        if matches!(self.state, DoorState::GoingUp | DoorState::AtTop) {
-            return;
-        }
+    fn go_up(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
         let prev = self.state;
         self.state = DoorState::GoingUp;
         start_moving_sound(eng, id, prev, true, self.move_sound.as_deref());
         let dest = self.pos2;
-        let speed = self.speed;
-        let Some(v) = eng.ent_mut(id) else {
-            return;
-        };
-        let delta = dest - v.origin;
-        let dist = delta.length();
-        if dist < 0.05 || speed <= 0.0 {
-            v.origin = dest;
-            v.velocity = Vec3::ZERO;
-            v.nextthink = v.ltime + 0.01;
-            return;
+        if self.linear_move(eng, id, dest) {
+            self.hit_top(g, eng, id);
         }
-        v.velocity = delta / dist * speed;
-        v.nextthink = v.ltime + f64::from(dist / speed);
     }
 
-    fn go_down(&mut self, eng: &mut EngineApi<'_>, id: EdictId) {
-        if matches!(self.state, DoorState::GoingDown | DoorState::AtBottom) {
-            return;
-        }
+    fn go_down(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
         let prev = self.state;
         self.state = DoorState::GoingDown;
         start_moving_sound(eng, id, prev, false, self.move_sound.as_deref());
         let dest = self.pos1;
-        let speed = self.speed;
-        let Some(v) = eng.ent_mut(id) else {
-            return;
-        };
-        let delta = dest - v.origin;
-        let dist = delta.length();
-        if dist < 0.05 || speed <= 0.0 {
-            v.origin = dest;
-            v.velocity = Vec3::ZERO;
-            v.nextthink = v.ltime + 0.01;
-            return;
+        if self.linear_move(eng, id, dest) {
+            self.hit_bottom(g, eng, id);
         }
-        v.velocity = delta / dist * speed;
-        v.nextthink = v.ltime + f64::from(dist / speed);
     }
 }
 
@@ -565,9 +563,7 @@ impl GameEntity for FuncDoor {
         if v.spawnflags & SF_DOOR_USE_ONLY != 0 {
             return;
         }
-        // The touch is switched off while the door moves or stands open (`SetTouch(NULL)`
-        // until `DoorHitBottom`).
-        if self.state != DoorState::AtBottom || !touch_opens_door(g, eng, other) {
+        if !self.touch_armed || !touch_opens_door(eng, other) {
             return;
         }
         // "If door has master, and it's not ready to trigger, play 'locked' sound".
@@ -580,7 +576,10 @@ impl GameEntity for FuncDoor {
             return;
         }
         self.activator = Some(other);
-        self.door_activate(g, eng, id);
+        if self.door_activate(g, eng, id) {
+            // "Temporarily disable the touch function, until movement is finished."
+            self.touch_armed = false;
+        }
     }
 
     fn use_(
@@ -614,7 +613,7 @@ impl GameEntity for FuncDoor {
                 self.hit_top(g, eng, id);
             }
             DoorState::AtTop => {
-                self.go_down(eng, id);
+                self.go_down(g, eng, id);
             }
             DoorState::GoingDown => {
                 eng.set_origin(id, self.pos1);
@@ -647,9 +646,9 @@ impl GameEntity for FuncDoor {
         self.blocked_time = now;
         if self.wait >= 0.0 {
             if self.state == DoorState::GoingDown {
-                self.go_up(eng, id);
+                self.go_up(g, eng, id);
             } else {
-                self.go_down(eng, id);
+                self.go_down(g, eng, id);
             }
         }
         let move_sound = self.move_sound.clone();
@@ -658,7 +657,7 @@ impl GameEntity for FuncDoor {
 
     fn door_block_partner(
         &mut self,
-        _g: &mut GameState,
+        g: &mut GameState,
         eng: &mut EngineApi<'_>,
         id: EdictId,
         src: &DoorBlockSource,
@@ -676,25 +675,20 @@ impl GameEntity for FuncDoor {
             v.velocity = Vec3::ZERO;
         }
         if self.state == DoorState::GoingDown {
-            self.go_up(eng, id);
+            self.go_up(g, eng, id);
         } else {
-            self.go_down(eng, id);
+            self.go_down(g, eng, id);
         }
         true
     }
 
-    fn restart(&mut self, _g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
+    /// `CBaseDoor::Restart` (mp.dll `0x1006f040`): `TS_AT_BOTTOM`, then `DoorGoDown`. An open
+    /// door travels back with its sounds; a closed one starts, stops and arrives at once. A touch
+    /// opens it again on its way down (`CRotDoor` does not do that).
+    fn restart(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
         self.state = DoorState::AtBottom;
-        self.activator = None;
-        if let Some(ref s) = self.move_sound {
-            eng.stop_sound(id, CHAN_STATIC, s);
-        }
-        let reset_pos = self.pos1;
-        if let Some(v) = eng.ent_mut(id) {
-            v.velocity = Vec3::ZERO;
-            v.nextthink = 0.0;
-        }
-        eng.set_origin(id, reset_pos);
+        self.go_down(g, eng, id);
+        self.touch_armed = !self.use_only;
     }
 }
 
@@ -716,6 +710,9 @@ pub(crate) struct FuncDoorRotating {
     /// `m_hActivator`: whom the next swing goes away from.
     activator: Option<EdictId>,
     use_only: bool,
+    /// Whether `m_pfnTouch` is `DoorTouch`: off after a touch opened the door until it arrives.
+    /// A door opened by a use keeps it on.
+    touch_armed: bool,
     oneway: bool,
     start_open: bool,
     state: DoorState,
@@ -741,6 +738,7 @@ impl Default for FuncDoorRotating {
             netname: String::new(),
             activator: None,
             use_only: false,
+            touch_armed: true,
             oneway: false,
             start_open: false,
             state: DoorState::AtBottom,
@@ -753,7 +751,7 @@ impl FuncDoorRotating {
     /// `CBaseDoor::DoorGoUp` of a `func_door_rotating`: swings to `m_vecAngle2 * sign`, the
     /// side picked from where the activator stands (a one-way door, one that turns about
     /// another axis than yaw, or one with no activator swings the plain way).
-    fn go_up(&mut self, eng: &mut EngineApi<'_>, id: EdictId) {
+    fn go_up(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
         let prev = self.state;
         let mut sign = 1.0;
         if !self.oneway
@@ -765,13 +763,13 @@ impl FuncDoorRotating {
         }
         self.open_angles = self.angle2 * sign;
         let dest = self.open_angles;
-        self.move_angles(eng, id, dest, DoorState::GoingUp);
+        self.move_angles(g, eng, id, dest, DoorState::GoingUp);
     }
 
     /// `CBaseDoor::DoorGoDown`.
-    fn go_down(&mut self, eng: &mut EngineApi<'_>, id: EdictId) {
+    fn go_down(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
         let dest = self.angle1;
-        self.move_angles(eng, id, dest, DoorState::GoingDown);
+        self.move_angles(g, eng, id, dest, DoorState::GoingDown);
     }
 
     /// `CBaseDoor::DoorActivate` (see [`FuncDoor::door_activate`]).
@@ -783,27 +781,29 @@ impl FuncDoorRotating {
             .ent(id)
             .is_some_and(|v| v.spawnflags & SF_DOOR_NO_AUTO_RETURN != 0);
         if no_auto_return && self.state == DoorState::AtTop {
-            self.go_down(eng, id);
+            self.go_down(g, eng, id);
         } else {
             self.lock.play(eng, id, false, false);
-            self.go_up(eng, id);
+            self.go_up(g, eng, id);
         }
         true
     }
 
     /// `if (m_toggle_state == TS_GOING_DOWN) DoorGoUp(); else DoorGoDown();` of
     /// `CBaseDoor::Blocked`, for the rotating door.
-    fn reverse_for_block(&mut self, eng: &mut EngineApi<'_>, id: EdictId) {
+    fn reverse_for_block(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
         if self.state == DoorState::GoingDown {
-            self.go_up(eng, id);
+            self.go_up(g, eng, id);
         } else {
-            self.go_down(eng, id);
+            self.go_down(g, eng, id);
         }
     }
 
-    /// `AngularMove`: the sounds by the state the door was in, then the turn.
+    /// The sounds by the state the door was in, then `CBaseToggle::AngularMove` (mp.dll
+    /// `0x100b0010`), which is done at once when the door already stands that way.
     fn move_angles(
         &mut self,
+        g: &mut GameState,
         eng: &mut EngineApi<'_>,
         id: EdictId,
         dest: Vec3,
@@ -818,20 +818,21 @@ impl FuncDoorRotating {
             target_state == DoorState::GoingUp,
             self.move_sound.as_deref(),
         );
-        let speed = self.speed;
         let Some(v) = eng.ent_mut(id) else {
             return;
         };
-        let delta = dest - v.angles;
-        let dist = delta.length();
-        if dist < 0.05 || speed <= 0.0 {
-            v.angles = dest;
-            v.avelocity = Vec3::ZERO;
-            v.nextthink = v.ltime + 0.01;
+        if v.angles == dest {
+            if target_state == DoorState::GoingUp {
+                self.hit_top(g, eng, id);
+            } else {
+                self.hit_bottom(g, eng, id);
+            }
             return;
         }
-        v.avelocity = delta / dist * speed;
-        v.nextthink = v.ltime + f64::from(dist / speed);
+        let delta = dest - v.angles;
+        let time = delta.length() / self.speed;
+        v.avelocity = delta / time;
+        v.nextthink = v.ltime + f64::from(time);
     }
 
     /// `CBaseDoor::DoorHitTop`.
@@ -839,6 +840,14 @@ impl FuncDoorRotating {
         let (moving, stop) = (self.move_sound.clone(), self.stop_sound.clone());
         arrived_sounds(eng, id, moving.as_deref(), stop.as_deref());
         self.state = DoorState::AtTop;
+        // "In flip-flop mode, re-instate touch method" (`0x1006e235`).
+        if !self.use_only
+            && eng
+                .ent(id)
+                .is_some_and(|v| v.spawnflags & SF_DOOR_NO_AUTO_RETURN != 0)
+        {
+            self.touch_armed = true;
+        }
         let (no_auto_return, start_open) = eng.ent(id).map_or((false, false), |v| {
             (
                 v.spawnflags & SF_DOOR_NO_AUTO_RETURN != 0,
@@ -869,6 +878,7 @@ impl FuncDoorRotating {
         let (moving, stop) = (self.move_sound.clone(), self.stop_sound.clone());
         arrived_sounds(eng, id, moving.as_deref(), stop.as_deref());
         self.state = DoorState::AtBottom;
+        self.touch_armed = !self.use_only;
         let (closed, start_open) = (
             self.angle1,
             eng.ent(id)
@@ -970,7 +980,7 @@ impl GameEntity for FuncDoorRotating {
         if self.use_only {
             return;
         }
-        if self.state != DoorState::AtBottom || !touch_opens_door(g, eng, other) {
+        if !self.touch_armed || !touch_opens_door(eng, other) {
             return;
         }
         if !is_master_triggered(g, eng, &self.master, Some(other)) {
@@ -981,7 +991,10 @@ impl GameEntity for FuncDoorRotating {
             return;
         }
         self.activator = Some(other);
-        self.door_activate(g, eng, id);
+        if self.door_activate(g, eng, id) {
+            // "Temporarily disable the touch function, until movement is finished."
+            self.touch_armed = false;
+        }
     }
 
     fn use_(
@@ -1007,7 +1020,7 @@ impl GameEntity for FuncDoorRotating {
     fn think(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
         match self.state {
             DoorState::GoingUp => self.hit_top(g, eng, id),
-            DoorState::AtTop => self.go_down(eng, id),
+            DoorState::AtTop => self.go_down(g, eng, id),
             DoorState::GoingDown => self.hit_bottom(g, eng, id),
             DoorState::AtBottom => {}
         }
@@ -1032,7 +1045,7 @@ impl GameEntity for FuncDoorRotating {
         }
         self.blocked_time = now;
         if self.wait >= 0.0 {
-            self.reverse_for_block(eng, id);
+            self.reverse_for_block(g, eng, id);
         }
         let move_sound = self.move_sound.clone();
         door_block_partners(g, eng, id, move_sound.as_deref());
@@ -1040,7 +1053,7 @@ impl GameEntity for FuncDoorRotating {
 
     fn door_block_partner(
         &mut self,
-        _g: &mut GameState,
+        g: &mut GameState,
         eng: &mut EngineApi<'_>,
         id: EdictId,
         src: &DoorBlockSource,
@@ -1056,23 +1069,21 @@ impl GameEntity for FuncDoorRotating {
             v.angles = src.angles;
             v.avelocity = Vec3::ZERO;
         }
-        self.reverse_for_block(eng, id);
+        self.reverse_for_block(g, eng, id);
         true
     }
 
-    fn restart(&mut self, _g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
+    /// `CRotDoor::Restart` (mp.dll `0x1006f0fb`). A door that starts open jumps to its second
+    /// position, which then becomes the first one as well, as the original has it.
+    fn restart(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
+        if self.start_open {
+            if let Some(v) = eng.ent_mut(id) {
+                v.angles = self.angle2;
+            }
+            self.angle2 = self.angle1;
+        }
         self.state = DoorState::AtBottom;
-        self.activator = None;
-        self.open_angles = self.angle2;
-        if let Some(ref s) = self.move_sound {
-            eng.stop_sound(id, CHAN_STATIC, s);
-        }
-        if let Some(v) = eng.ent_mut(id) {
-            v.angles = self.angle1;
-            v.avelocity = Vec3::ZERO;
-            v.nextthink = 0.0;
-        }
-        eng.link_entity(id, false);
+        self.go_down(g, eng, id);
     }
 }
 

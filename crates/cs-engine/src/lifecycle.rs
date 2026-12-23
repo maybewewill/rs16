@@ -169,7 +169,9 @@ impl<G: GameDll> Server<G> {
         self.precache.set_model_loader(loader);
         // The player and weapon models of this map are mostly those of the last: not parsed again.
         self.precache.restore_studio_cache(studio_cache);
+        let rng = self.world.rng.clone();
         self.world = WorldLinks::new(map.world_bounds());
+        self.world.rng = rng;
         self.map = map;
         self.activate_map();
         self.outbox.change_level = None;

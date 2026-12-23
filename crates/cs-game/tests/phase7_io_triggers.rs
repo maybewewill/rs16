@@ -501,7 +501,9 @@ fn trigger_once_and_trigger_multiple_retrigger() {
         }
         game.state_mut().dispatch_log.clear();
 
+        // Out of the triggers: only the touches below count.
         let p0 = eng.client_edict(0);
+        eng.set_origin(p0, Vec3::new(0.0, 500.0, 0.0));
         let once = eng.find_by_classname(None, "trigger_once").unwrap();
         game.touch(eng, once, p0);
         assert_eq!(game.state().dispatch_log.len(), 1);
@@ -695,7 +697,7 @@ fn trigger_hurt_push_gravity_and_cdaudio() {
         entity(&[
             ("classname", "trigger_cdaudio"),
             ("health", "7"),
-            ("origin", "90 0 0"),
+            ("origin", "90 300 0"),
         ]),
         entity(&[
             ("classname", "target_cdaudio"),
@@ -717,7 +719,9 @@ fn trigger_hurt_push_gravity_and_cdaudio() {
             let org = eng.ent(id).unwrap().origin;
             eng.set_origin(id, org);
         }
+        // Out of the triggers: only the touches below count.
         let p0 = eng.client_edict(0);
+        eng.set_origin(p0, Vec3::new(0.0, 500.0, 0.0));
 
         let hurt = eng.find_by_classname(None, "trigger_hurt").unwrap();
         let hp_before = game.state().players[0].as_ref().unwrap().health;

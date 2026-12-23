@@ -500,6 +500,9 @@ fn static_channel_and_stop_sounds_are_broadcast() {
         let heard = sounds(probe);
         assert_eq!(heard.len(), 2, "{heard:?}");
         assert_ne!(u32::from(heard[1].flags) & SND_FL_STOP, 0);
+        // `STOP_SOUND` of the game has volume 0 and attenuation 0 (HLDS sends flags 35).
+        assert_eq!(u32::from(heard[1].flags), SND_FL_STOP | 3);
+        assert_eq!((heard[1].volume, heard[1].attenuation), (0, 0.0));
         assert_eq!(u32::from(heard[0].flags) & SND_FL_STOP, 0);
     }
 }

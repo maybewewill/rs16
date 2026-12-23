@@ -176,6 +176,12 @@ pub trait FxWorld {
     fn point_solid(&self, _point: Vec3) -> bool {
         false
     }
+
+    /// Whether the box of the model at `origin` reaches a leaf the last picture could see
+    /// (`hw.dll` `0x101ad3a0`).
+    fn in_view(&self, _model: &ModelRef, _origin: Vec3) -> bool {
+        true
+    }
 }
 
 /// A world with nothing in it: no collisions, one frame per model.
@@ -230,6 +236,27 @@ impl Default for FxRandom {
 pub enum Priority {
     Low,
     High,
+}
+
+/// The dead bodies a new round removes (client.dll `0x101098b8` has room for 64).
+const MAX_ROUND_CORPSES: usize = 64;
+
+/// What makes an entry the body of a dead player (client.dll `0x100012a0`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Corpse {
+    /// The model as the message names it: `leet`, or a whole path.
+    pub model: String,
+    /// The file the shell chose for it when it came.
+    pub path: Option<String>,
+    /// 1 Terrorist, 2 Counter-Terrorist.
+    pub team: u8,
+    /// The slot of the player, from 1.
+    pub player_id: u8,
+    pub sequence: i32,
+    /// Client time the animation of the death began.
+    pub animtime: f64,
+    /// The time of the HUD plus `cl_corpsestay` when it came.
+    pub stay_until: f64,
 }
 
 /// One entry of the pool (`TEMPENTITY`). The fields Xash3D keeps in `baseline` as scratch are
@@ -291,6 +318,8 @@ pub struct TempEnt {
     /// callback (`0x10003240`, `0x10002FB0`, `0x10003030`) and turns on a world hit
     /// (`0x10002DC0`).
     pub retail_puff: Option<RetailPuff>,
+    /// The body of a dead player.
+    pub corpse: Option<Box<Corpse>>,
 }
 
 /// The `a8` kinds of client.dll `sub_100017D0` (the smoke sprite maker the `createsmoke` and
@@ -417,6 +446,7 @@ impl TempEnt {
             round_scoped: false,
             smoke: None,
             retail_puff: None,
+            corpse: None,
             bounces: 0,
             drawn: false,
             next_think: 0.0,
@@ -429,6 +459,11 @@ impl TempEnt {
 
     pub fn has(&self, flag: u32) -> bool {
         self.flags & flag != 0
+    }
+
+    /// An entry without a model is never looked for.
+    fn in_view(&self, world: &dyn FxWorld) -> bool {
+        self.has(ftent::NOMODEL) || world.in_view(&self.model, self.origin)
     }
 }
 
@@ -684,6 +719,8 @@ pub struct TempEnts {
     puff_wobble: PuffWobble,
     /// Counts the updates, 0 to 31 (`gTempEntFrame`).
     frame: u8,
+    /// `cl_corpsestay`.
+    pub corpse_stay: f64,
 }
 
 impl Default for TempEnts {
@@ -709,6 +746,7 @@ impl TempEnts {
             smoke_cfg: SmokeCloudConfig::default(),
             puff_wobble: PuffWobble::default(),
             frame: 0,
+            corpse_stay: 600.0,
             effects: VecDeque::new(),
             overflows: 0,
             missing_models: 0,
@@ -724,7 +762,7 @@ impl TempEnts {
     pub fn render_list(&self) -> impl Iterator<Item = &TempEnt> {
         self.active
             .iter()
-            .filter(|t| t.drawn && t.model != ModelRef::None)
+            .filter(|t| t.drawn && (t.model != ModelRef::None || t.corpse.is_some()))
     }
 
     /// Takes the decals, lights, beams and particle bursts asked for since the last call.
@@ -892,6 +930,50 @@ impl TempEnts {
         random_piece(t, world, rng);
         t.die = now + f64::from(life);
         Some(t)
+    }
+
+    /// `ClCorpse` (client.dll `0x1004f420`, `0x100012a0`): the body falls from where the player
+    /// was until there is a floor less than 36 units below, and stays there. `stay` is
+    /// `cl_corpsestay`, `hud_time` the time of the last picture.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_corpse(
+        &mut self,
+        corpse: Corpse,
+        origin: Vec3,
+        angles: Vec3,
+        body: u8,
+        stay: f64,
+        world: &dyn FxWorld,
+        now: f64,
+    ) {
+        let bodies = |t: &&TempEnt| t.corpse.is_some() && t.round_scoped;
+        let round_scoped = self.active.iter().filter(bodies).count() < MAX_ROUND_CORPSES;
+        let Some(t) = self.alloc(origin, ModelRef::None, world, now) else {
+            return;
+        };
+        t.flags = ftent::COLLIDEWORLD
+            | ftent::GRAVITY
+            | ftent::FADEOUT
+            | ftent::SPRANIMATE
+            | ftent::PERSIST
+            | ftent::CLIENTCUSTOM
+            | ftent::SPECIAL;
+        t.angles = angles;
+        t.body = u32::from(body);
+        t.framerate = 1.0;
+        t.frame_end = 255.0;
+        t.base_render_amt = 255.0;
+        t.bounce_factor = 0.0;
+        t.die = now + stay + 9.0;
+        t.round_scoped = round_scoped;
+        t.corpse = Some(Box::new(corpse));
+    }
+
+    /// The bodies of dead players, for the shell to choose their models.
+    pub fn corpses_mut(&mut self) -> impl Iterator<Item = &mut Corpse> {
+        self.active
+            .iter_mut()
+            .filter_map(|t| t.corpse.as_deref_mut())
     }
 
     /// Removes what a new round clears (`events/decal_reset.sc`).
@@ -2748,7 +2830,7 @@ impl TempEnts {
         if clock.frametime.is_nan() || clock.frametime <= 0.0 {
             // The game stands still: everything is drawn where it is.
             for t in &mut self.active {
-                t.drawn = true;
+                t.drawn = t.smoke.is_some() || t.in_view(world);
             }
             return;
         }
@@ -2761,6 +2843,7 @@ impl TempEnts {
                 800.0
             },
             frame: self.frame,
+            corpse_stay: self.corpse_stay,
             world,
             rng,
             sounds,
@@ -2800,6 +2883,7 @@ struct Step<'a> {
     dt: f32,
     gravity: f32,
     frame: u8,
+    corpse_stay: f64,
     world: &'a dyn FxWorld,
     rng: &'a mut FxRandom,
     sounds: &'a mut SoundQueue,
@@ -2883,7 +2967,17 @@ impl Step<'_> {
             // `CL_FxBlend` takes one step of opacity in every frame it draws the entry.
             t.render_amt = (t.render_amt - 1.0).max(0.0);
         }
-        t.drawn = true;
+        // client.dll `0x10002f50`: a body that is still there long after its time sinks.
+        if let Some(c) = &t.corpse
+            && time >= c.stay_until + 5.0 + self.corpse_stay
+        {
+            t.origin.z -= dt * 5.0;
+        }
+        t.drawn = t.in_view(self.world);
+        if !t.drawn && !t.has(ftent::PERSIST) {
+            t.flags &= !ftent::FADEOUT;
+            t.die = time;
+        }
         true
     }
 
@@ -2945,6 +3039,10 @@ impl Step<'_> {
             return;
         };
         let normal = hit.normal;
+        // client.dll `0x10002da0`: a body on a floor stays where it is.
+        if t.corpse.is_some() && normal.z > 0.0 {
+            t.flags |= ftent::NOPHYSICS;
+        }
         if t.has(ftent::SPARKSHOWER) && !t.has(ftent::COLLIDEALL) {
             t.velocity *= 0.6;
             if t.velocity.length() < 10.0 {
@@ -3405,6 +3503,95 @@ mod tests {
         assert_eq!(ents.active()[0].render_amt, 12.0);
         ents.update(clock(103.0), &world, &mut rng, &mut sounds);
         assert!(ents.active().is_empty());
+    }
+
+    fn body(ents: &mut TempEnts, origin: Vec3, world: &dyn FxWorld) {
+        let corpse = Corpse {
+            model: "leet".into(),
+            path: None,
+            team: 1,
+            player_id: 2,
+            sequence: 105,
+            animtime: -3.0,
+            stay_until: 600.0,
+        };
+        ents.spawn_corpse(corpse, origin, Vec3::ZERO, 0, 600.0, world, 0.0);
+    }
+
+    /// The heights are those of a body in the original's memory (de_vertigo, 20 pictures a second).
+    #[test]
+    fn a_dead_body_falls_until_a_floor_is_near() {
+        let world = Floor { frames: 1 };
+        let mut rng = FxRandom::new(1);
+        let mut sounds = SoundQueue::default();
+        let mut ents = TempEnts::default();
+        let floor = -703.97;
+        body(&mut ents, Vec3::Z * (-603.97 - floor), &world);
+        let mut heights = Vec::new();
+        for n in 1..12 {
+            ents.update(clock(0.05 * f64::from(n)), &world, &mut rng, &mut sounds);
+            heights.push(ents.active()[0].origin.z + floor);
+        }
+        let falls = [
+            -603.97, -605.97, -609.97, -615.97, -623.97, -633.97, -645.97, -659.97, -675.97,
+            -689.97, -689.97,
+        ];
+        assert_eq!(heights.len(), falls.len());
+        for (at, wanted) in heights.iter().zip(falls) {
+            assert!((at - wanted).abs() < 0.01, "{heights:?}");
+        }
+        let t = &ents.active()[0];
+        assert!(t.has(ftent::NOPHYSICS) && t.velocity == Vec3::ZERO);
+        assert_eq!(heights[9], heights[10]);
+        assert!(heights[9] > floor && sounds.pending().is_empty());
+
+        // Later it sinks 5 units a second.
+        ents.active[0].corpse.as_mut().unwrap().stay_until = 0.0;
+        ents.corpse_stay = 1.0;
+        ents.update(clock(5.9), &world, &mut rng, &mut sounds);
+        assert_eq!(ents.active()[0].origin.z + floor, heights[10]);
+        ents.update(clock(6.0), &world, &mut rng, &mut sounds);
+        assert!((ents.active()[0].origin.z + floor - heights[10] + 0.25).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_new_round_removes_the_first_sixty_four_bodies() {
+        let mut ents = TempEnts::default();
+        for _ in 0..66 {
+            body(&mut ents, Vec3::ZERO, &NoWorld);
+        }
+        ents.clear_round();
+        assert_eq!(ents.corpses_mut().count(), 2);
+    }
+
+    #[test]
+    fn an_entry_the_last_picture_could_not_see_goes_unless_it_persists() {
+        struct Behind;
+        impl FxWorld for Behind {
+            fn in_view(&self, _model: &ModelRef, origin: Vec3) -> bool {
+                origin.x > 0.0
+            }
+        }
+        for frametime in [0.05, 0.0] {
+            for (flags, left) in [
+                (ftent::FADEOUT, frametime == 0.0),
+                (ftent::FADEOUT | ftent::PERSIST, true),
+                (ftent::NOMODEL, true),
+            ] {
+                let mut ents = entry(flags, Vec3::NEG_X, Vec3::ZERO);
+                for time in [1.0, 1.1] {
+                    let clock = TempEntClock {
+                        frametime,
+                        ..clock(time)
+                    };
+                    let mut sounds = SoundQueue::default();
+                    ents.update(clock, &Behind, &mut FxRandom::new(1), &mut sounds);
+                    let shown = ents.render_list().count();
+                    assert_eq!(shown, usize::from(flags & ftent::NOMODEL != 0));
+                }
+                assert_eq!(!ents.active().is_empty(), left, "{flags:#x} {frametime}");
+            }
+        }
     }
 
     /// The sounds of `n` collisions of a piece of type `kind` moving at `velocity`.

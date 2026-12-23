@@ -147,11 +147,7 @@ impl SpectatorTarget {
     pub fn from_hud(hud: &HudState, names: &BTreeMap<u8, String>, slot: u8) -> Option<Self> {
         let name = names.get(&slot.checked_sub(1)?).filter(|n| !n.is_empty())?;
         let score = hud.players.get(&slot);
-        let team_id = score.map_or(0, |p| match p.team.as_str() {
-            "TERRORIST" => 1,
-            "CT" => 2,
-            _ => p.team_id as u8,
-        });
+        let team_id = score.map_or(0, |p| p.team_number());
         let health = match hud.spec_health {
             Some((health, target)) if target == 0 || target == slot => i32::from(health),
             _ => hud.player_health.get(&slot).copied().unwrap_or(0),

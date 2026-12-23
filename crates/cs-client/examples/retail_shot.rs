@@ -272,7 +272,7 @@ fn kill_feed(
         state.players.entry(index + 1).or_default().team = team.into();
         index + 1
     };
-    let feed = list
+    let mut feed: Vec<_> = list
         .split(',')
         .map(|kill| {
             let part: Vec<&str> = kill.split('/').collect();
@@ -281,9 +281,14 @@ fn kill_feed(
                 victim: slot_of(part[1]),
                 headshot: part.get(3) == Some(&"hs"),
                 weapon: part[2].to_string(),
+                ..Default::default()
             }
         })
         .collect();
+    for kill in &mut feed {
+        let team = |slot| state.players.get(&slot).map_or(0, |p| p.team_number());
+        (kill.killer_team, kill.victim_team) = (team(kill.killer), team(kill.victim));
+    }
     (feed, names)
 }
 
@@ -349,7 +354,7 @@ fn spawn_hud(
     }
     state.pickups.extend(scene.pickups.iter().cloned());
     let mut pickups = cs_client::ui::hud::PickupHistory::default();
-    pickups.update(&mut state, Some(&sprites), h as f32, 0.0, 5.0);
+    pickups.update(&mut state, Some(&sprites), h as f32, 0.0, 0.0, 5.0);
     if scene.defuser {
         state.status_icons.set(
             "defuser",
@@ -392,6 +397,7 @@ fn spawn_hud(
         center: spectating.then_some("#Spec_Mode1"),
         weapon_switch_timer: 0.0,
         alive: !spectating,
+        suit: true,
         scoped: fov < 45,
         origin: eye - Vec3::Z * 17.0,
         yaw_deg,
@@ -690,7 +696,7 @@ fn ground_shadow(
             .map(|(sequence, frame)| (sequence as usize, frame)),
         ..BoneEvalParams::default()
     });
-    let place = studio_matrix(player.origin, player.angles, player.scale, true);
+    let place = studio_matrix(player.origin, player.angles, player.scale);
     let pelvis = place * bones[model.pelvis_bone_index()?];
     trace_retail_shadow(world, pelvis.w_axis.truncate(), 20.0, sprite)
 }

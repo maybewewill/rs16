@@ -374,7 +374,7 @@ pub(crate) struct WorldLinks {
     /// The game's `cdAudioTrack` global (`worldspawn` `sounds`), sent to a joining client as
     /// `svc_cdtrack` twice (hw.dll `0x1020DDB0`).
     pub(crate) cd_audio_track: i32,
-    /// The engine's random numbers (`RandomLong` replacement), restarted with every map's world.
+    /// The engine's random numbers (`RandomLong` replacement); a map change keeps them.
     pub(crate) rng: crate::rng::EngineRng,
     /// Persistent fixed-ring studio hitbox pose cache (`rgStudioCache`), surviving across traces
     /// within a server frame and automatically invalidated on any pose/origin/model key change.
@@ -403,7 +403,7 @@ impl WorldLinks {
             moved_players: Vec::new(),
             force_retouch: 0.0,
             cd_audio_track: 0,
-            rng: crate::rng::EngineRng::new(),
+            rng: crate::rng::EngineRng::new(crate::rng::FIXED_SEED),
             studio_cache: Default::default(),
             frame_scratch: crate::frame::FrameScratch::default(),
         };
@@ -686,8 +686,12 @@ fn clamp_to_world(v: Vec3) -> Vec3 {
 }
 
 /// `SetObjectCollisionBox` of the game: the entity's absolute box, widened by 1. A rotated
-/// `SOLID_BSP` entity gets the cube of its largest coordinate around its origin.
+/// `SOLID_BSP` entity gets the cube of its largest coordinate around its origin. A class with
+/// its own function has set `collision_box`, which is taken as it is.
 fn absolute_box(v: &EntVars) -> (Vec3, Vec3) {
+    if let Some((mins, maxs)) = v.collision_box {
+        return (v.origin + mins, v.origin + maxs);
+    }
     let (mut absmin, mut absmax) = if v.solid == SOLID_BSP && v.angles != Vec3::ZERO {
         let radius = v.mins.abs().max_element().max(v.maxs.abs().max_element());
         (

@@ -32,13 +32,9 @@
 //! Where the original stops the server (`Sys_Error`: a `SOLID_BSP` entity without a brush
 //! model or without `MOVETYPE_PUSH`/`MOVETYPE_PUSHSTEP`), the entity is not hit.
 //!
-//! Deviations kept on purpose:
-//! - BSP hulls (the world and brush entities) go through `WorldCollision::trace_local`, which
-//!   keeps the phase 2A behaviour: a trace that never leaves solid reports fraction 0 and
-//!   `end_pos = start` (the source: fraction 1 and `end`); the "back up out of solid" step is
-//!   the source's (0.1 of the segment, no cap).
-//! - Box-hull entities are new here, so they follow the source: a trace that starts and ends
-//!   inside the box is `all_solid` and `start_solid` with fraction 1 and `end_pos = end`.
+//! - A trace that never leaves solid is `all_solid` and `start_solid` with fraction 1, no plane
+//!   and `end_pos = end` (`SV_SingleClipMoveToEntity`, swds.dll 0x10234750), for map, brush and
+//!   box hulls alike. `WorldCollision::trace_local` itself reports fraction 0 and the start.
 //! - `EntTrace::ent` is `None` for a miss, as the null `trace.ent` of `SV_Move` and `TraceHull`;
 //!   [`EngineApi::trace_line`] alone maps it to the world, as `PF_traceline_DLL` does
 //!   (`SV_SetGlobalTrace`).
@@ -585,6 +581,9 @@ impl EngineApi<'_> {
             start - offset,
             end - offset,
         );
+        if tr.all_solid {
+            tr.fraction = 1.0;
+        }
         tr.end_pos = if tr.fraction != 1.0 {
             start + (end - start) * tr.fraction
         } else {
@@ -638,7 +637,7 @@ impl EngineApi<'_> {
         let brush = brush_model(v).filter(|&m| collision.is_some_and(|c| m < c.model_count()));
         let is_bsp = v.solid == SOLID_BSP || (force_bsp && brush.is_some());
 
-        let (mut tr, rotated, boxed) = if is_bsp {
+        let (mut tr, rotated) = if is_bsp {
             let pushable = matches!(v.movetype, MOVETYPE_PUSH | MOVETYPE_PUSHSTEP);
             let (Some(model), Some(collision)) = (brush, collision) else {
                 return miss;
@@ -660,7 +659,6 @@ impl EngineApi<'_> {
             (
                 collision.trace_local(Geometry::Bsp { model, hull }, start_l, end_l),
                 rotated,
-                false,
             )
         } else if let Some(hulls) = self
             .precache
@@ -669,18 +667,16 @@ impl EngineApi<'_> {
         {
             // `SV_HullForStudioModel`: one hull per hitbox, already in world space (its offset
             // is zero), and the hitgroup of the one hit.
-            (clip_studio_hulls(&hulls, start, end), false, true)
+            (clip_studio_hulls(&hulls, start, end), false)
         } else {
             // A hull made of the entity's box grown by the moving box.
             let boxhull = BoxHull::new(v.mins - maxs, v.maxs - mins);
             (
                 NO_COLLISION.trace_local(Geometry::Box(&boxhull), start - origin, end - origin),
                 false,
-                true,
             )
         };
-        if boxed && tr.all_solid {
-            // The source keeps fraction 1 (and so `end`) for a trace that never leaves solid.
+        if tr.all_solid {
             tr.fraction = 1.0;
         }
 

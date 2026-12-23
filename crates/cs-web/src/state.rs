@@ -65,7 +65,7 @@ use cs_client::ui::{
 };
 use cs_client::view::{FrameView, MapFxWorld, ViewBuilder, ViewInputs};
 use cs_clientcore::cvars::sort_userinfo;
-use cs_clientcore::hud::{DeathNotice, HudState, VguiMenuState};
+use cs_clientcore::hud::{DeathNotice, HudClientData, HudState, VguiMenuState};
 use cs_clientcore::sound::{PITCH_NORM, SoundStart};
 use cs_clientcore::{
     ConnState, Connection, ConnectionConfig, ConsoleCommand, CrosshairBody, SoundCommand,
@@ -443,6 +443,8 @@ pub struct WebClientState {
     pub egui_bridge: WebEguiBridge,
     pub view: ViewBuilder,
     pub session: SessionMode,
+    /// What the HUD knows of the client data in this frame.
+    hud_client_data: HudClientData,
     /// What a session that ended still had to send: its goodbye to the server. The host gets it
     /// with the next [`take_net_packets`](Self::take_net_packets).
     farewell_packets: Vec<Vec<u8>>,
@@ -574,6 +576,7 @@ impl WebClientState {
             egui_bridge: WebEguiBridge::default(),
             view: ViewBuilder::new(),
             session: SessionMode::Idle,
+            hud_client_data: HudClientData::default(),
             farewell_packets: Vec::new(),
             loaded_map: None,
             loaded_bsp: None,
@@ -1147,7 +1150,7 @@ impl WebClientState {
         vfs: Option<Vfs>,
         p2p_host: bool,
     ) {
-        let names = self.view.names();
+        let link = self.view.fx_link();
         let coll = bsp
             .as_deref()
             .map(|b| Arc::new(WorldCollision::from_bsp(b)));
@@ -1169,7 +1172,7 @@ impl WebClientState {
         }
         // The custom spray and the mod capability were set before the connect
         // (`LocalGame::finish_start`).
-        conn.set_fx_world(Box::new(MapFxWorld::new(coll, vfs, names)));
+        conn.set_fx_world(Box::new(MapFxWorld::new(coll, vfs, link)));
         self.p2p_host = p2p_host;
         self.session = SessionMode::Local {
             game: Box::new(game),
@@ -1220,8 +1223,8 @@ impl WebClientState {
         };
         conn.set_userinfo("_vgui_menus", vgui_flag);
         conn.set_userinfo(MOD_CAPABILITY_KEY, "1");
-        let names = self.view.names();
-        conn.set_fx_world(Box::new(MapFxWorld::new(None, self.vfs.clone(), names)));
+        let link = self.view.fx_link();
+        conn.set_fx_world(Box::new(MapFxWorld::new(None, self.vfs.clone(), link)));
         conn.connect();
         self.loaded_map = None;
         self.loaded_bsp = None;
@@ -2120,7 +2123,7 @@ impl WebClientState {
             self.view
                 .set_world_context(Some(coll.clone()), Some(vfs.clone()));
             let materials_txt = vfs.read_bytes("sound/materials.txt").ok();
-            let names = self.view.names();
+            let link = self.view.fx_link();
             let vfs_c = vfs.clone();
             match &mut self.session {
                 SessionMode::Idle => {}
@@ -2130,14 +2133,14 @@ impl WebClientState {
                     if let Some(txt) = materials_txt {
                         c.predictor_mut().set_materials(&txt);
                     }
-                    c.set_fx_world(Box::new(MapFxWorld::new(Some(coll), Some(vfs_c), names)));
+                    c.set_fx_world(Box::new(MapFxWorld::new(Some(coll), Some(vfs_c), link)));
                 }
                 SessionMode::Remote { conn, .. } => {
                     conn.set_world_collision(Some(coll.clone()));
                     if let Some(txt) = materials_txt {
                         conn.predictor_mut().set_materials(&txt);
                     }
-                    conn.set_fx_world(Box::new(MapFxWorld::new(Some(coll), Some(vfs_c), names)));
+                    conn.set_fx_world(Box::new(MapFxWorld::new(Some(coll), Some(vfs_c), link)));
                 }
             }
         }
@@ -2904,6 +2907,14 @@ impl WebClientState {
         cmd.weaponselect = weaponselect;
         cmd.lightlevel = self.light_level;
 
+        let told = match &self.session {
+            SessionMode::Idle => None,
+            SessionMode::Local { game } => game.connection().client_data(),
+            SessionMode::Remote { conn, .. } => conn.client_data(),
+        };
+        self.hud_client_data = told.map_or(HudClientData::default(), |d| {
+            HudClientData::new(d.weapons, d.iuser1)
+        });
         let mut local_ticks = 0u32;
         match &mut self.session {
             SessionMode::Idle => {}
@@ -3128,7 +3139,6 @@ impl WebClientState {
             view_entity,
             predicted_view_anims,
             cl_lw: self.cvars.get_bool("cl_lw"),
-            corpsestay,
             tracer: cs_client::render::particles::TracerParams::from_cvars(&self.cvars),
         };
         let view_angles = Vec3::new(self.camera.pitch_deg, self.camera.yaw_deg, 0.0);
@@ -3475,7 +3485,7 @@ impl WebClientState {
         }
         // The page has no `hud_drawhistory_time`; 5 seconds is its default.
         self.hud_pickups
-            .update(hud, sprites, screen_height, now, 5.0);
+            .update(hud, sprites, screen_height, hud.message_time, now, 5.0);
     }
 
     fn collect_hud_feeds(&mut self, now: f64) {
@@ -3487,7 +3497,9 @@ impl WebClientState {
         let center_life = f64::from(self.cvar_f32_clamped("scr_centertime", 2.0, 0.5, 15.0));
         let in_game = self.is_in_game();
         let local_slot1 = self.local_slot().map(|s| s + 1);
-        let named = |hud: &HudState| !hud.chat.is_empty() || hud.text.iter().any(|l| l.dest == 5);
+        let named = |hud: &HudState| {
+            !hud.chat.is_empty() || hud.text.iter().any(|l| l.dest == 5) || !hud.deaths.is_empty()
+        };
         let need_names = match &self.session {
             SessionMode::Idle => return,
             SessionMode::Local { game } => named(&game.connection().fx().hud),
@@ -3519,8 +3531,9 @@ impl WebClientState {
             .filter(|t| *t == "CT" || *t == "TERRORIST")
             .map(str::to_string);
 
+        let stamp = hud.message_time;
         for d in hud.deaths.drain(..) {
-            self.hud_deaths.push((d, now));
+            self.hud_deaths.push((d.named(&names), stamp));
         }
         let mut printed = Vec::new();
         if self.cvars.get_bool("hud_saytext_internal") {
@@ -3535,7 +3548,7 @@ impl WebClientState {
                         .checked_sub(1)
                         .and_then(|slot| names.get(&slot).cloned()),
                 };
-                self.hud_chat.push(entry, now, chat_life, watching)
+                self.hud_chat.push(entry, stamp, chat_life, watching)
             };
         for line in hud.chat.drain(..) {
             let team = hud.players.get(&line.sender).map(|p| p.team.clone());
@@ -3603,7 +3616,7 @@ impl WebClientState {
         match (&hud.menu, &self.hud_menu_since) {
             (Some(m), _) if m.multipart => self.hud_menu_since = None,
             (Some(m), Some((_, t))) if *t == m.text => {}
-            (Some(m), _) => self.hud_menu_since = Some((now, m.text.clone())),
+            (Some(m), _) => self.hud_menu_since = Some((stamp, m.text.clone())),
             (None, _) => self.hud_menu_since = None,
         }
         if let Some(m) = &hud.menu
@@ -4535,7 +4548,6 @@ impl WebClientState {
             let observer_mode = fv.observer_mode;
             let show_scores = self.input.actions.contains("showscores") || self.scoreboard_toggled;
             let (
-                hud_health,
                 hud_hidden,
                 hud_timer_vis,
                 hud_nvg,
@@ -4613,7 +4625,6 @@ impl WebClientState {
                         String::new()
                     };
                     (
-                        i32::from(h.health),
                         h.hidden,
                         h.timer_visible,
                         h.night_vision,
@@ -4637,7 +4648,6 @@ impl WebClientState {
                 })
                 .unwrap_or_else(|| {
                     (
-                        100,
                         0,
                         false,
                         false,
@@ -4660,14 +4670,20 @@ impl WebClientState {
                     )
                 });
 
-            let hud_vis = compute_hud_visibility(alive, hud_health, hud_hidden, hud_timer_vis);
+            let hud_client_data = self.hud_client_data;
+            // The bars go at once with the observer mode (client.dll 0x100552d0).
+            let watching = hud_client_data.observer_mode != 0 && observer_mode != 0;
+            let hud_vis = compute_hud_visibility(
+                hud_client_data.suit,
+                observer_mode,
+                hud_hidden,
+                hud_timer_vis,
+            );
             let (wid, shots_fired, body) = self.local_crosshair_state();
             self.crosshair_body = body.unwrap_or(self.crosshair_body);
-            let allow_crosshair =
-                hud_vis.crosshair || (!alive && observer_mode == 4 && (hud_hidden & (1 << 6)) == 0);
             if !paused
                 && wid != 0
-                && allow_crosshair
+                && hud_vis.crosshair
                 && !scoped
                 && should_draw_dynamic_crosshair(fv.fov, wid)
             {
@@ -4706,6 +4722,7 @@ impl WebClientState {
                     center,
                     weapon_switch_timer: 0.0,
                     alive,
+                    suit: hud_client_data.suit,
                     scoped,
                     origin: fv.player_origin,
                     yaw_deg: self.camera.yaw_deg,
@@ -4722,6 +4739,7 @@ impl WebClientState {
                     chat_input_open: self.chat_ui.open,
                     pickup_history: self.hud_pickups.slots(),
                     observer_mode,
+                    spectator_bars: watching,
                     scoreboard_open: show_scores,
                     window_open: self.motd_ui.open || self.buy_team_class_ui.is_open(),
                     local_team: local_team_owned.as_deref(),
@@ -4911,7 +4929,7 @@ impl WebClientState {
             if observer_mode != 0 {
                 self.spectator_ui.mode = SpectatorMode::from_i32(observer_mode);
             }
-            let show_spec_gui = !alive && observer_mode != 0;
+            let show_spec_gui = watching;
             let show_spec_bars = self.cvars.get_bool("spec_hud_bars") && show_spec_gui;
             if !show_spec_gui {
                 self.spectator_ui.closed();

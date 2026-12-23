@@ -44,7 +44,7 @@ pub use events::{
     weapon_shot_attenuation,
 };
 pub use frames::{ClientClock, ClientFrames, DeltaRefusal, Frame, FrameOutcome, FrameRing};
-pub use hud::{ClientEffects, CorpseRecord, HudState};
+pub use hud::{ClientEffects, HudClientData, HudState};
 pub use interp::{EmitInputs, EmitResult, EntityKind, InterpSettings, VisibleEntity};
 pub use net_graph::{
     IncomingTimingSample, NET_TIMINGS, NET_TIMINGS_MASK, NetGraphTelemetry, OutgoingTimingSample,

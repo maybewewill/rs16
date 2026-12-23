@@ -1969,6 +1969,57 @@ fn gap_086_rotating_door_two_way_swings_away_from_activator() {
     );
 }
 
+/// `CBaseDoor::Restart` (mp.dll `0x1006f040`) puts `DoorTouch` back while the door still moves
+/// down; `CRotDoor::Restart` does not. Otherwise a touch that opened a door is the last one until
+/// the door is closed again.
+#[test]
+fn a_touch_opens_a_sliding_door_on_its_way_down_after_a_restart() {
+    let extra = vec![entity(&[
+        ("classname", "hostage_entity"),
+        ("origin", "0 0 0"),
+    ])];
+    let mut b = setup_stub_bench(extra, 1);
+    let (slide, rot) = b.run(|game, eng| {
+        let mut spawn = |class, x| {
+            spawn_brush_box(
+                game,
+                eng,
+                class,
+                Vec3::new(x, 0.0, 0.0),
+                Vec3::ZERO,
+                Vec3::new(64.0, 16.0, 64.0),
+                0,
+                &[("speed", "50"), ("wait", "0.1")],
+            )
+        };
+        (
+            spawn("func_door", 200.0),
+            spawn("func_door_rotating", -200.0),
+        )
+    });
+    // The speeds of both doors, towards open.
+    let touch = move |b: &mut Bench| -> (f32, f32) {
+        b.run(move |game, eng| {
+            let hostage = eng.find_by_classname(None, "hostage_entity").unwrap();
+            game.touch(eng, slide, hostage);
+            game.touch(eng, rot, hostage);
+            let speed = |id| eng.ent(id).map(|v| (v.velocity.x, v.avelocity.y)).unwrap();
+            (speed(slide).0, speed(rot).1)
+        })
+    };
+    let (up, swing) = touch(&mut b);
+    assert!(up > 1.0 && swing.abs() > 1.0, "{up} {swing}");
+    // 56 units and 90 degrees at 50 a second and 0.1 s of waiting: both are on their way back after these.
+    b.step(200);
+    assert!(b.run(move |_, eng| eng.ent(slide).unwrap().velocity.x) < -1.0);
+    assert!(touch(&mut b).0 < -1.0, "no touch until it is closed");
+    b.run(|game, eng| game.restart_round_now(eng));
+    b.step(2);
+    let (again, rotating) = touch(&mut b);
+    assert!(again > 1.0, "the touch opens it at once: {again}");
+    assert!(rotating * swing < 0.0, "still closing: {rotating}");
+}
+
 #[test]
 fn gap_086_hostage_can_touch_open_sliding_and_rotating_doors() {
     let extra = vec![entity(&[
@@ -2686,6 +2737,15 @@ fn gap_100_bot_knifes_and_shatters_blocking_func_breakable_when_out_of_ammo() {
         for ammo_idx in 0..32 {
             g.set_player_ammo(slot, ammo_idx, 0);
         }
+        // No money either: a bot buys two seconds after it spawned, and this one must stay
+        // without ammo. (`mp_startmoney` is never less than 800.)
+        assert!(cs_game::mod_hooks::set_player_money(
+            g.state_mut(),
+            eng,
+            slot,
+            0,
+            false
+        ));
         assert_ne!(
             g.player_weapon_state(slot).and_then(|s| s.2),
             Some(WeaponId::Knife),
@@ -3141,5 +3201,67 @@ fn gap_228_game_human_radio_coverme_sectorclear_and_c4_carrier_negative() {
             "C4 carrier declining holdpos must emit Negative SendAudio, got {:?}",
             b.messages()
         );
+    }
+}
+
+/// Impulse 204 with `sv_cheats` (`CheatImpulseCommands`, mp.dll `0x100950d1`): blood decals on the
+/// walls within 150 units of the eyes; nothing without the cvar.
+#[test]
+fn impulse_204_throws_blood_on_the_walls_with_sv_cheats_only() {
+    let ents = vec![
+        entity(&[("classname", "worldspawn")]),
+        entity(&[("classname", "info_player_start"), ("origin", "0 0 36")]),
+        entity(&[
+            ("classname", "info_player_deathmatch"),
+            ("origin", "-200 0 36"),
+        ]),
+        entity(&[("classname", "func_wall"), ("model", "*1")]),
+    ];
+    let map = bsp_with_boxes(
+        "impulse_204",
+        ents,
+        &[(Vec3::new(64.0, -128.0, 0.0), Vec3::new(128.0, 128.0, 128.0))],
+    );
+    let mut b = Bench::with_userinfo(map, 2, &[]);
+    b.server.set_decals(
+        [
+            "{shot1", "{blood1", "{blood2", "{blood3", "{blood4", "{blood5", "{blood6",
+        ]
+        .map(String::from)
+        .to_vec(),
+    );
+    // Without a command in every packet the server would run the last one again.
+    b.idle_cmds = true;
+    b.step(4);
+    b.run(|game, eng| {
+        eng.set_cvar("mp_freezetime", "0");
+        assert!(game.spawn_player(eng, 0, Team::Ct, 1));
+        game.place_player(eng, 0, Vec3::new(0.0, 0.0, 36.0));
+    });
+    b.step(2);
+    for cheats in ["0", "1"] {
+        b.run(|_, eng| eng.set_cvar("sv_cheats", cheats));
+        b.probe.clear_messages();
+        b.probe.queue_cmd(GoldSrcUserCmd {
+            msec: 10,
+            impulse: 204,
+            ..Default::default()
+        });
+        b.step(5);
+        let count = |types: &[u8]| {
+            b.probe
+                .messages()
+                .iter()
+                .filter(|m| matches!(m, SvcMessage::TempEntity { te_type, .. } if types.contains(te_type)))
+                .count()
+        };
+        let decals = count(&[te::DECAL, te::DECALHIGH, te::WORLDDECAL, te::WORLDDECALHIGH]);
+        let drips = count(&[te::BLOODSPRITE]);
+        if cheats == "0" {
+            assert_eq!((decals, drips), (0, 0));
+        } else {
+            assert!(decals > 10, "{decals} decals of 150 lines");
+            assert_eq!(drips, 1);
+        }
     }
 }

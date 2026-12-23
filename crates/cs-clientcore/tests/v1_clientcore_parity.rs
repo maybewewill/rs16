@@ -1,7 +1,7 @@
 //! Wave 1 ClientCore & Proto48 1:1 parity tests:
 //! - Track 1.4: `cl_updaterate "60"` default + `ex_interp` clamping
-//! - Track 2.1.c: `MOVETYPE_TOSS` `weaponbox` & `MOVETYPE_BOUNCE` grenade frame-0 visibility
-//!   (zero `ex_interp` culling) & synthesized `cur_msg_time` `animtime` retention
+//! - Track 2.1.c: a `MOVETYPE_TOSS` `weaponbox` shows once its history reaches back to the
+//!   interpolated time, and keeps the `animtime` of the server
 //! - Track 2.4: All-28-weapon `PredictedViewAnim` (`EV_WeaponAnimation`) queue, `emit_fx` replay
 //!   suppression, `time_weapon_idle = 1.5` on deploy, consecutive shotgun `insert` retriggers,
 //!   grenade pullpin/throw, C4 arming/drop, knife slash/stab/shield
@@ -83,11 +83,11 @@ fn precache_models_and_events(models: &[&str], events: &[&str], decals: &[&str])
 }
 
 // =========================================================================
-// 1. Track 1.4 + Track 2.1.c: `MOVETYPE_TOSS` weaponbox frame-0 visibility
+// 1. Track 1.4 + Track 2.1.c: when a `MOVETYPE_TOSS` weaponbox shows
 // =========================================================================
 
 #[test]
-fn movetype_toss_weaponbox_is_visible_at_frame_zero_and_preserves_animtime() {
+fn a_dropped_weaponbox_shows_after_the_interpolation_time() {
     let cvars = ClientCvars::new();
     assert_eq!(cvars.string("cl_updaterate"), "60");
     let mut settings = InterpSettings::default();
@@ -138,26 +138,18 @@ fn movetype_toss_weaponbox_is_visible_at_frame_zero_and_preserves_animtime() {
         1,
         10.0,
     );
-    // Render right after spawn: `t = 10.01 - 0.10 = 9.91 < t1 (10.0)`!
+    // Rendered right after it appeared, at 9.91: the history does not reach back to that.
     frames.clock.time = 10.01;
 
-    // Frame 0 (`t = 0.00s` after spawn, inside `ex_interp` window): weaponbox MUST be visible!
+    // The original does not show it yet (hw.dll `0x1019daf0`; seen on film: the bomb a dying
+    // player drops is missing for the first tenth of a second).
     let emitted0 = frames.emit(&EmitInputs::default());
-    let vis0 = emitted0
-        .entities
-        .iter()
-        .find(|e| e.number == 42)
-        .expect("dropped MOVETYPE_TOSS weaponbox MUST NOT be culled during ex_interp window!");
-    assert_eq!(vis0.model, ModelKind::Studio);
-    assert!((vis0.origin - Vec3::new(100.0, 200.0, 64.0)).length() < 1e-3);
+    assert!(!emitted0.entities.iter().any(|e| e.number == 42));
 
-    // Synthesized `cur_msg_time` animtime must NOT have been overwritten back to `0.0` by emit!
+    // The message time is in the history; the state is the one the server sent.
     let ent = frames.entities.get(42).unwrap();
-    assert!(
-        (ent.curstate.animtime - 10.0).abs() < 1e-4,
-        "link_packet_entities must preserve synthesized cur_msg_time animtime, got {}",
-        ent.curstate.animtime
-    );
+    assert_eq!(ent.ph[1].animtime, 10.0);
+    assert_eq!(ent.curstate.animtime, 0.0);
 
     // Packet 2 at 10.05s: weaponbox moved mid-air (`wire animtime` still `0.0`).
     wb_state.origin = Vec3::new(120.0, 200.0, 56.0);
@@ -171,16 +163,16 @@ fn movetype_toss_weaponbox_is_visible_at_frame_zero_and_preserves_animtime() {
         10.05,
     );
 
-    // While `t = 9.95 < 10.0`, remains clamped to spawn pose `(100, 200, 64)` (zero pop/backtrack!).
+    // 9.95 is still before its first position.
     frames.clock.time = 10.05;
     let emitted1 = frames.emit(&EmitInputs::default());
-    let vis1 = emitted1.entities.iter().find(|e| e.number == 42).unwrap();
-    assert!((vis1.origin - Vec3::new(100.0, 200.0, 64.0)).length() < 1e-3);
+    assert!(!emitted1.entities.iter().any(|e| e.number == 42));
 
     // At `clock.time = 10.125`, `t = 10.025` is halfway between 10.00 and 10.05 -> interpolated!
     frames.clock.time = 10.125;
     let emitted2 = frames.emit(&EmitInputs::default());
     let vis2 = emitted2.entities.iter().find(|e| e.number == 42).unwrap();
+    assert_eq!(vis2.model, ModelKind::Studio);
     assert!(
         (vis2.origin - Vec3::new(110.0, 200.0, 60.0)).length() < 0.2,
         "expected smooth midpoint interpolation, got {:?}",
@@ -1162,7 +1154,8 @@ fn clcorpse_geiger_train_scenario_setview_and_demo_event_roundtrip() {
     env.local_player = 1;
     let mut fx = ClientEffects::with_seed(9);
 
-    // ClCorpse scaled `/ 128.0`, delay `/ 100.0`, pruned by `corpse_stay`, cleared on `NewRound`.
+    // ClCorpse scaled `/ 128.0`, delay `/ 100.0`, gone 9 seconds and a fade after `corpse_stay`.
+    fx.set_corpse_stay(10.0);
     fx.handle(
         &SvcMessage::UserMsg {
             id: 116,
@@ -1180,19 +1173,24 @@ fn clcorpse_geiger_train_scenario_setview_and_demo_event_roundtrip() {
         },
         &env,
     );
-    assert_eq!(fx.hud.corpses.len(), 1);
-    let c = &fx.hud.corpses[0];
-    assert_eq!(c.model, "gign");
-    assert!((c.origin - Vec3::new(10.0, -20.0, 36.0)).length() < 1e-4);
-    assert!((c.delay - (-2.5)).abs() < 1e-4);
-    assert_eq!((c.sequence, c.body, c.team, c.player_id), (101, 2, 2, 3));
-    assert_eq!(c.spawn_time, 5.0);
+    let [t] = fx.tempents.active() else {
+        panic!("one body")
+    };
+    assert_eq!(t.origin, Vec3::new(10.0, -20.0, 36.0));
+    assert_eq!((t.body, t.die), (2, 24.0));
+    let c = t.corpse.as_deref().unwrap();
+    assert_eq!((c.model.as_str(), c.animtime), ("gign", 2.5));
+    assert_eq!((c.sequence, c.team, c.player_id), (101, 2, 3));
 
-    // Prune after `corpse_stay` expires.
-    fx.set_corpse_stay(10.0);
-    env.time = 16.0;
+    env.time = 24.0;
     fx.update(&env, 800.0);
-    assert!(fx.hud.corpses.is_empty(), "expired corpse must be pruned");
+    assert_eq!(fx.tempents.active()[0].render_amt, 255.0);
+    env.time = 25.0;
+    fx.update(&env, 800.0);
+    assert_eq!(fx.tempents.active()[0].render_amt, 127.0);
+    env.time = 26.0;
+    fx.update(&env, 800.0);
+    assert!(fx.tempents.active().is_empty());
 
     // Geiger emits `player/geiger1..6.wav`, Train updates gear, Scenario tracks `bombticking`.
     fx.handle(

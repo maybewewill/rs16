@@ -420,13 +420,12 @@ pub fn brush_matrix(origin: Vec3, angles: Vec3) -> Mat4 {
 /// Transform of a studio model entity.
 ///
 /// `R_StudioSetupModel`'s matrix (`ref/gl/gl_studio.c:535-545`, read 2026-11-23): the pitch is
-/// negated ("stupid quake bug") and zeroed for players ("don't rotate clients, only aim").
+/// negated ("stupid quake bug"). A player's is zero by then: it bends the body only.
 /// The engine builds this matrix with scale 1; `scale` here is the entity scale applied to the
 /// whole transform (assumption: the studio vertex path scales the same way).
-pub fn studio_matrix(origin: Vec3, angles: Vec3, scale: f32, player: bool) -> Mat4 {
+pub fn studio_matrix(origin: Vec3, angles: Vec3, scale: f32) -> Mat4 {
     let s = if scale > 0.0 { scale } else { 1.0 };
-    let pitch = if player { 0.0 } else { -angles.x };
-    entity_matrix(origin, Vec3::new(pitch, angles.y, angles.z), s)
+    entity_matrix(origin, Vec3::new(-angles.x, angles.y, angles.z), s)
 }
 
 /// A number for the entity that is new in every frame. The original takes the random numbers of
@@ -1215,7 +1214,7 @@ pub fn build_pass_draw_lists(
                 entity_index: e.index,
                 model: e.model,
                 origin: e.origin,
-                matrix: studio_matrix(e.origin, e.angles, e.scale, e.player),
+                matrix: studio_matrix(e.origin, e.angles, e.scale),
                 sequence: e.sequence,
                 frame: e.frame,
                 animtime: e.animtime,
@@ -1446,24 +1445,21 @@ mod tests {
 
     #[test]
     fn studio_matrix_scale_and_pitch_sign() {
-        let m = studio_matrix(Vec3::ZERO, Vec3::ZERO, 2.0, false);
+        let m = studio_matrix(Vec3::ZERO, Vec3::ZERO, 2.0);
         assert!(approx(
             m.transform_vector3(Vec3::X),
             Vec3::new(2.0, 0.0, 0.0)
         ));
-        let m0 = studio_matrix(Vec3::ZERO, Vec3::ZERO, 0.0, false);
+        let m0 = studio_matrix(Vec3::ZERO, Vec3::ZERO, 0.0);
         assert!(
             approx(m0.transform_vector3(Vec3::X), Vec3::X),
             "scale 0 means 1"
         );
-        let m = studio_matrix(Vec3::ZERO, Vec3::new(30.0, 0.0, 0.0), 1.0, false);
+        let m = studio_matrix(Vec3::ZERO, Vec3::new(30.0, 0.0, 0.0), 1.0);
         assert!(
             m.transform_vector3(Vec3::X).z > 0.0,
             "negated pitch lifts the nose"
         );
-        // gl_studio.c:543: players only aim, the model is not pitched.
-        let m = studio_matrix(Vec3::ZERO, Vec3::new(30.0, 0.0, 0.0), 1.0, true);
-        assert!(approx(m.transform_vector3(Vec3::X), Vec3::X));
     }
 
     #[test]

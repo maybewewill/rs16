@@ -210,6 +210,7 @@ fn gap_180_target_id_team_colors_health_label_and_multiline_centerid() {
         center: None,
         weapon_switch_timer: 0.0,
         alive: true,
+        suit: true,
         scoped: false,
         origin: glam::Vec3::ZERO,
         yaw_deg: 0.0,
@@ -309,18 +310,21 @@ fn gap_184_hud_chat_killfeed_stride_no_overlap_at_1080p_1440p() {
             victim: 2,
             headshot: false,
             weapon: "ak47".to_string(),
+            ..Default::default()
         },
         DeathNotice {
             killer: 1,
             victim: 2,
             headshot: true,
             weapon: "m4a1".to_string(),
+            ..Default::default()
         },
         DeathNotice {
             killer: 1,
             victim: 2,
             headshot: false,
             weapon: "awp".to_string(),
+            ..Default::default()
         },
     ];
     let chat_entries = vec![
@@ -362,6 +366,7 @@ fn gap_184_hud_chat_killfeed_stride_no_overlap_at_1080p_1440p() {
             center: None,
             weapon_switch_timer: 0.0,
             alive: true,
+            suit: true,
             scoped: false,
             origin: glam::Vec3::ZERO,
             yaw_deg: 0.0,

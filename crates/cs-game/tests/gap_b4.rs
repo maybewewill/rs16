@@ -5,7 +5,6 @@ mod common;
 
 use common::{Bench, command, enter, entity, join, spawns, stub_spawns};
 use cs_assets::bsp::Entity;
-use cs_cvar::CVarRegistry;
 use cs_engine::consts::{FL_PROXY, SOLID_TRIGGER};
 use cs_engine::{EdictId, EngineApi, GameDll, Server, ServerConfig, ServerMap};
 use cs_game::CsGame;
@@ -60,7 +59,7 @@ impl MultiBench {
             map,
             rig,
             DeltaRegistry::cs16_default(),
-            CVarRegistry::new_with_defaults(),
+            common::probe_cvars(),
         );
         Self {
             server,
@@ -397,8 +396,18 @@ fn gap_061_vban_and_vmodenable_drive_req_state_and_voice_mask() {
             .filter(|m| matches!(m, SvcMessage::UserMsg { name, .. } if name == "ReqState"))
             .count()
     };
-    // The client core answers `ReqState` with `VModEnable` itself (client.dll).
-    assert!(req(&b) >= 1, "the server asks the client for VModEnable");
+    // The client core says `VModEnable` by itself as soon as it is in the game, so whether an
+    // update of the masks (0.3 s) finds the question open depends on when it joined.
+    let asked = (0..10).any(|n| {
+        let mut b = MultiBench::new(4, Vec::new());
+        b.step(100 + 3 * n);
+        let a = b.join("Alpha");
+        b.step(80);
+        b.msgs(a)
+            .iter()
+            .any(|m| matches!(m, SvcMessage::UserMsg { name, .. } if name == "ReqState"))
+    });
+    assert!(asked, "the server asks the client for VModEnable");
     // The client bans slot 2.
     b.probes[a].core_mut().voice_bans_changed(0x4);
     b.step(80);

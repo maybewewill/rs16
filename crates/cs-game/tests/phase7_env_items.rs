@@ -8,7 +8,7 @@ mod common;
 
 use common::{Bench, entity, stub_spawns};
 use cs_engine::GameDll;
-use cs_engine::consts::{EF_NODRAW, SOLID_NOT};
+use cs_engine::consts::EF_NODRAW;
 use cs_game::entity::UseType;
 use cs_game::grenade::create_spark_shower;
 use cs_game::player::{ArmorType, Team};
@@ -560,7 +560,7 @@ fn env_render_shooter_blood_bubbles_and_funnel() {
 }
 
 #[test]
-fn ammo_boxes_grant_rounds_and_respawn_on_round_restart() {
+fn ammo_boxes_grant_rounds_once_and_go() {
     let extra = vec![
         entity(&[("classname", "ammo_338magnum")]),
         entity(&[("classname", "ammo_357sig")]),
@@ -604,20 +604,9 @@ fn ammo_boxes_grant_rounds_and_respawn_on_round_restart() {
                 box_amt,
                 "{class} should grant {box_amt} rounds"
             );
-            assert_eq!(eng.ent(box_id).unwrap().solid, SOLID_NOT);
-            assert_ne!(eng.ent(box_id).unwrap().effects & EF_NODRAW, 0);
+            game.touch(eng, box_id, p0);
+            assert_eq!(game.player_ammo(0, idx).unwrap(), after, "{class} once");
         }
-
-        game.restart_round_now(eng);
-        // The `ammo_*` boxes are not restarted by `CleanUpMap` (mp.dll 0x10086D50 restarts only
-        // twelve classes): a taken box stays gone (GAP-088 fix round).
-        assert_ne!(
-            eng.ent(eng.find_by_classname(None, "ammo_9mm").unwrap())
-                .unwrap()
-                .effects
-                & EF_NODRAW,
-            0
-        );
     });
     b.step(4);
 
@@ -631,6 +620,29 @@ fn ammo_boxes_grant_rounds_and_respawn_on_round_restart() {
         ammo_pickups >= 10,
         "expected >= 10 AmmoPickup usermsgs, got {ammo_pickups}"
     );
+    // `DefaultTouch` (mp.dll 0x100beac0) removes a taken box after 0.1 s.
+    b.step(10);
+    b.run(|_, eng| assert!(eng.find_by_classname(None, "ammo_9mm").is_none()));
+}
+
+/// `CBasePlayerAmmo::Spawn` (mp.dll 0x100c1140): in multiplayer every box removes itself 2 s after
+/// its spawn, taken or not.
+#[test]
+fn ammo_boxes_of_a_map_are_gone_after_two_seconds() {
+    let mut b = setup_bench(vec![entity(&[("classname", "ammo_9mm")])], 1, true);
+    let mut last_seen = None;
+    for _ in 0..300 {
+        let (now, there) = b.run(|_, eng| {
+            let there = eng.find_by_classname(None, "ammo_9mm").is_some();
+            (eng.time(), there)
+        });
+        if there {
+            last_seen = Some(now);
+        }
+    }
+    // The map's entities spawn at 1.0, the time a new map starts at.
+    let last_seen = last_seen.expect("the box was there after the setup");
+    assert!((2.9..=3.2).contains(&last_seen), "last seen at {last_seen}");
 }
 
 #[test]

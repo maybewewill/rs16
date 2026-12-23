@@ -104,7 +104,8 @@ fn prop(number: u16, x: f32, animtime: f32) -> GoldSrcEntityState {
     GoldSrcEntityState {
         number,
         entity_type: ENTITY_NORMAL,
-        origin: Vec3::new(x, 0.0, 0.0),
+        // Never exactly at the origin of the map: the original takes that for "no place yet".
+        origin: Vec3::new(x, 8.0, 0.0),
         modelindex: PROP_MODEL,
         // Tossed: the server does not step it, the client interpolates the history.
         movetype: 6,
@@ -247,10 +248,9 @@ fn a_new_entity_waits_for_its_render_time_and_then_appears_in_place() {
     let mut rig = Rig::new();
     let msg = rig.update(false, None, &[player(2, 0.0, 1.0)]);
     rig.packet(1, 1.0, msg);
-    // Entity 21 (MOVETYPE_STEP non-player, e.g. hostage) has no history, so it waits until
-    // render time (client time minus ex_interp) reaches its first update and is not dragged in
-    // from the origin. Prop 20 (MOVETYPE_TOSS, e.g. dropped weapon/C4) clamps to its spawn origin
-    // immediately at t = 0.00s so dropped weapons are never invisible during the ex_interp window.
+    // Neither a hostage (21) nor a dropped gun (20) has a history yet. `CL_InterpolateModel`
+    // (hw.dll `0x1019daf0`) does not draw them until the render time, the client time minus
+    // ex_interp, reaches their first update. They are not dragged in from the origin either.
     let mut npc = prop(21, 500.0, 1.1);
     npc.movetype = movetype::STEP;
     let msg = rig.update(
@@ -260,8 +260,7 @@ fn a_new_entity_waits_for_its_render_time_and_then_appears_in_place() {
     );
     rig.packet(2, 1.1, msg);
     let r = emit_at(&mut rig, 1.15);
-    assert!(r.entities.iter().all(|e| e.number != 21));
-    assert_eq!(find(&r, 20).origin.x, 500.0);
+    assert!(r.entities.iter().all(|e| e.number != 21 && e.number != 20));
     let r = emit_at(&mut rig, 1.25);
     assert_eq!(find(&r, 21).origin.x, 500.0);
     assert_eq!(find(&r, 20).origin.x, 500.0);
@@ -347,22 +346,25 @@ fn deltas_keep_working_past_sequence_255() {
 #[test]
 fn a_packet_without_an_entity_update_changes_nothing() {
     let mut rig = Rig::new();
-    let msg = rig.update(false, None, &[player(2, 0.0, 1.0), prop(20, 0.0, 1.0)]);
-    rig.packet(1, 1.0, msg);
-    let before = emit_at(&mut rig, 1.1);
-    assert!(!before.entities.is_empty());
-    // Packet 2 carries a time and a print only.
+    // Two updates: with one the server's time stands still, and the client's with it.
+    for (n, t) in [(1, 1.0), (2, 1.1)] {
+        let msg = rig.update(false, None, &[player(2, 0.0, t), prop(20, 0.0, t)]);
+        rig.packet(n, t, msg);
+    }
+    let before = emit_at(&mut rig, 1.2);
+    assert_eq!(before.entities.len(), 2);
+    // Packet 3 carries a time and a print only.
     rig.frames
-        .handle(&SvcMessage::Time(1.1), &rig.ctx, &rig.models, 2, 0.0);
+        .handle(&SvcMessage::Time(1.2), &rig.ctx, &rig.models, 3, 0.0);
     rig.frames.handle(
         &SvcMessage::Print("hi".into()),
         &rig.ctx,
         &rig.models,
-        2,
+        3,
         0.0,
     );
-    assert_eq!(rig.frames.parsecount, 1);
-    let after = emit_at(&mut rig, 1.1);
+    assert_eq!(rig.frames.parsecount, 2);
+    let after = emit_at(&mut rig, 1.2);
     assert_eq!(before, after);
 }
 

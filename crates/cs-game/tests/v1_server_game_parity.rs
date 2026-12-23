@@ -49,8 +49,9 @@ fn find_by_targetname(eng: &EngineApi<'_>, name: &str) -> Vec<EdictId> {
 ///   `UTIL_MakeVectors`, mp.dll `0x10095a38`; measured on the retail server) and spawns a persistent `weaponbox` resting on the floor
 ///   in front of the player (zero instant self-pickup deletion!).
 /// - After stepping away and returning onto the box, the thrower cleanly re-equips it.
-/// - Dropping onto a `SOLID_BSP` `func_wall` crate sets `FL_ONGROUND` and widens the `32x32x16`
-///   touch box.
+/// - Dropping onto a `SOLID_BSP` `func_wall` crate sets `FL_ONGROUND`.
+/// - The box reaches 16 units around its origin (`SetObjectCollisionBox`, mp.dll `0x100c0d60`) and
+///   its size stays zero, on the ground too: HLDS never sends a size for a dropped weapon.
 #[test]
 fn dust2_drop_ak47_walking_forward_looking_down_persists_and_re_equips() {
     let Some(vfs) = discover() else {
@@ -107,18 +108,20 @@ fn dust2_drop_ak47_walking_forward_looking_down_persists_and_re_equips() {
         b.step(1);
     }
 
-    let (still_there, on_ground, box_pos, mins, maxs) = b.run(move |game, eng| {
+    let (still_there, on_ground, box_pos, size, reach) = b.run(move |game, eng| {
         assert!(
             !game.carried_weapons(0).contains(&WeaponId::Ak47),
             "thrower walking forward must NOT instantly re-pickup dropped AK47"
         );
         let v = eng.ent(drop_box).expect("weaponbox must persist on floor");
-        (true, v.flags & FL_ONGROUND != 0, v.origin, v.mins, v.maxs)
+        let reach = (v.absmin - v.origin, v.absmax - v.origin);
+        (true, v.flags & FL_ONGROUND != 0, v.origin, v.size, reach)
     });
     assert!(still_there);
     assert!(on_ground, "weaponbox should settle on de_dust2 floor");
-    assert_eq!(mins, Vec3::new(-16.0, -16.0, 0.0), "widened mins");
-    assert_eq!(maxs, Vec3::new(16.0, 16.0, 16.0), "widened maxs");
+    assert_eq!(size, Vec3::ZERO);
+    assert!((reach.0 - Vec3::new(-16.0, -16.0, 0.0)).length() < 0.01);
+    assert!((reach.1 - Vec3::splat(16.0)).length() < 0.01);
     assert!(
         (box_pos - player_origin).length() < 300.0,
         "dropped AK47 should lie in front of player"
@@ -147,7 +150,7 @@ fn dust2_drop_ak47_walking_forward_looking_down_persists_and_re_equips() {
     });
 
     // Track 2.1.d: weaponbox landing on a SOLID_BSP brush entity (`func_wall` / `func_breakable`)
-    // sets `FL_ONGROUND` and widens its `32x32x16` touch box.
+    // sets `FL_ONGROUND`.
     let bsp_box = b.run(|game, eng| {
         let wall = eng
             .entity_ids()
@@ -188,8 +191,7 @@ fn dust2_drop_ak47_walking_forward_looking_down_persists_and_re_equips() {
             0,
             "weaponbox resting on SOLID_BSP brush must set FL_ONGROUND"
         );
-        assert_eq!(v.mins, Vec3::new(-16.0, -16.0, 0.0));
-        assert_eq!(v.maxs, Vec3::new(16.0, 16.0, 16.0));
+        assert_eq!((v.mins, v.maxs), (Vec3::ZERO, Vec3::ZERO));
     });
 
     // Track 3.2.e.3: `impulse 201` on real `de_dust2` BSP floor emits `TE_PLAYERDECAL` + `player/sprayer.wav`!
@@ -791,6 +793,10 @@ fn server_parity_doors_anims_shield_vip_hazards_and_eight_fgd_classes() {
             hp1 < 100.0,
             "first frame in slime must deal damage even if stale dmgtime was high"
         );
+        // The map has no slime: the movement of the first command found the player dry.
+        let v = eng.ent_mut(p0).unwrap();
+        v.waterlevel = 2;
+        v.watertype = -4;
         common::run_cmd(game, eng, 0, &cmd, 0);
         let hp2 = eng.ent(p0).unwrap().health;
         assert_eq!(

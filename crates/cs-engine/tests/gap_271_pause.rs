@@ -213,3 +213,25 @@ fn gap_271_a_client_that_joins_a_paused_server_is_not_sent_setpause() {
     assert!(setpauses(&late).is_empty(), "{:?}", setpauses(&late));
     assert!(h.server.is_paused());
 }
+
+/// `god`, `notarget`, `fly` and `noclip` are the engine's too. On HLDS with `sv_cheats 1` (cs-probe
+/// script `cheats`) they do nothing and get no answer, because `deathmatch` is set.
+#[test]
+fn the_cheats_of_the_engine_are_swallowed() {
+    let mut h = Harness::new(2);
+    let mut a = joined(&mut h, "Alice");
+    a.clear_messages();
+    for command in ["god", "notarget", "fly", "noclip"] {
+        a.send_stringcmd(command);
+    }
+    a.send_stringcmd("after");
+    h.step(&mut [&mut a], 10);
+    let seen: Vec<_> = h.server.game().commands.iter().map(|c| &c[0]).collect();
+    assert_eq!(seen.last().map(|c| c.as_str()), Some("after"));
+    assert!(
+        !seen
+            .iter()
+            .any(|c| ["god", "notarget", "fly", "noclip"].contains(&c.as_str()))
+    );
+    assert!(prints(&a).is_empty());
+}

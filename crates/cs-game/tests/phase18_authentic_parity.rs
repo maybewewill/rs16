@@ -211,11 +211,11 @@ fn drive_cmd(
 }
 
 // -----------------------------------------------------------------------------------------------
-// 1. Server Task 1: Instant Tick-0 Buy (`SIGNAL_BUY` at spawn + freeze time) & Complete Aliases
+// 1. Buying half a second after the spawn, through the freeze time, & Complete Aliases
 // -----------------------------------------------------------------------------------------------
 
 #[test]
-fn tick_zero_buy_and_complete_aliases() {
+fn buying_starts_half_a_second_after_the_spawn_and_complete_aliases() {
     let mut ents = stub_spawns();
     ents.push(entity(&[
         ("classname", "func_buyzone"),
@@ -245,54 +245,72 @@ fn tick_zero_buy_and_complete_aliases() {
         size_zones(eng, "func_buyzone", Vec3::splat(160.0));
     });
 
-    // Tick-0 T spawn: BEFORE any tick/settle elapses, `SIGNAL_BUY` must ALREADY be set and
-    // classic `B-4-2` (`buy` -> `menuselect 4` -> `menuselect 2` -> AK-47) must succeed instantly!
-    let (sig_t, active_t, money_t) = b.run(|game, eng| {
+    // HLDS (cs-probe script `rounds`): the first `HandleSignals` of a life runs before anything
+    // touched the player, so there is no icon and no buying until the next one, 0.5 s later.
+    let buy_at_spawn = b.run(|game, eng| {
         game.restart_round_now(eng);
         assert!(game.spawn_player(eng, 0, Team::Terrorist, 1));
         game.state_mut().players[0].as_mut().unwrap().money = 16_000;
-        let sig = game.state().players[0]
-            .as_ref()
-            .unwrap()
-            .test_zone_signals();
+        for cmd in [&["buy"][..], &["menuselect", "4"], &["menuselect", "2"]] {
+            let args: Vec<String> = cmd.iter().map(|a| a.to_string()).collect();
+            game.client_command(eng, 0, &args);
+        }
+        game.state().players[0].as_ref().unwrap().money
+    });
+    assert_eq!(buy_at_spawn, 16_000, "nothing is sold at the spawn");
+    b.probe.clear_messages();
+    let mut shown_after = None;
+    // `run` is one frame of 10 ms.
+    for tick in 1..=80 {
+        let in_zone = b.run(|game, _| {
+            game.state().players[0]
+                .as_ref()
+                .unwrap()
+                .test_zone_signals()
+                & SIGNAL_BUY
+                != 0
+        });
+        if in_zone {
+            shown_after.get_or_insert(tick);
+        }
+    }
+    let shown_after = shown_after.expect("the buy zone counts");
+    assert!(
+        (45..=56).contains(&shown_after),
+        "after {shown_after} ticks"
+    );
+    let icons = b
+        .messages()
+        .iter()
+        .filter(|m| {
+            matches!(m, CsUserMsg::StatusIcon { status: 1, sprite_name, .. }
+                if sprite_name == "buyzone")
+        })
+        .count();
+    assert_eq!(icons, 1);
+    let (active_t, money_t) = b.run(|game, eng| {
         game.client_command(eng, 0, &["buy".into()]);
         game.client_command(eng, 0, &["menuselect".into(), "4".into()]);
         game.client_command(eng, 0, &["menuselect".into(), "2".into()]);
         let p = game.state().players[0].as_ref().unwrap();
-        (sig, p.active_item(), p.money)
+        (p.active_item(), p.money)
     });
-    assert_ne!(
-        sig_t & SIGNAL_BUY,
-        0,
-        "SIGNAL_BUY must be populated immediately on tick 0 at spawn"
-    );
-    assert_eq!(
-        active_t,
-        Some(WeaponId::Ak47),
-        "tick-0 B-4-2 for Terrorist must immediately buy and auto-equip AK-47"
-    );
+    assert_eq!(active_t, Some(WeaponId::Ak47), "B-4-2 buys an AK-47");
     assert_eq!(money_t, 16_000 - 2500);
 
-    // Tick-0 CT spawn during freeze time (after previous T life ended): `autobuy` (F1) buys M4A1
-    // immediately on tick 0!
-    let (sig_ct, active_ct, money_ct) = b.run(|game, eng| {
+    // The same for a counter-terrorist in the freeze time, with `autobuy` (F1).
+    b.run(|game, eng| {
         game.damage_player(eng, 0, None, 500.0, cs_game::player::dmg::GENERIC);
         assert!(game.spawn_player(eng, 0, Team::Ct, 1));
         game.state_mut().players[0].as_mut().unwrap().money = 16_000;
-        let sig = game.state().players[0]
-            .as_ref()
-            .unwrap()
-            .test_zone_signals();
+    });
+    b.step(80);
+    let (active_ct, money_ct) = b.run(|game, eng| {
         game.client_command(eng, 0, &["autobuy".into()]);
         let p = game.state().players[0].as_ref().unwrap();
-        (sig, p.active_item(), p.money)
+        (p.active_item(), p.money)
     });
-    assert_ne!(sig_ct & SIGNAL_BUY, 0);
-    assert_eq!(
-        active_ct,
-        Some(WeaponId::M4a1),
-        "tick-0 autobuy (F1) for CT must immediately buy and equip M4A1"
-    );
+    assert_eq!(active_ct, Some(WeaponId::M4a1), "autobuy buys an M4A1");
     assert!(
         money_ct < 16_000 - 3100,
         "autobuy should also purchase armor/defuser/ammo"
@@ -374,11 +392,15 @@ fn tick_zero_buy_and_complete_aliases() {
     for (team, aliases) in [(Team::Terrorist, t_aliases), (Team::Ct, ct_aliases)] {
         for &(alias, expected_id) in aliases {
             let expected_cost = weapon_info(expected_id).expect("weapon info").cost;
-            b.probe.clear_messages();
-            let (carried, spent, dropped_models) = b.run(move |game, eng| {
+            b.run(move |game, eng| {
                 // Kill previous life so `spawn_player` resets primary/secondary cleanly.
                 game.damage_player(eng, 0, None, 500.0, cs_game::player::dmg::GENERIC);
                 assert!(game.spawn_player(eng, 0, team, 1));
+            });
+            // Until the buy zone counts.
+            b.step(80);
+            b.probe.clear_messages();
+            let (carried, spent, dropped_models) = b.run(move |game, eng| {
                 game.state_mut().players[0].as_mut().unwrap().money = 16_000;
                 game.client_command(eng, 0, &[alias.into()]);
                 let carried = game.carried_weapons(0);
@@ -425,8 +447,9 @@ fn tick_zero_buy_and_complete_aliases() {
     }
 
     // Buying a second primary drops the first primary as `models/w_ak47.mdl` and auto-equips the new one.
+    b.run(|game, eng| assert!(game.spawn_player(eng, 0, Team::Terrorist, 1)));
+    b.step(80);
     let (active_after_swap, dropped_ak) = b.run(|game, eng| {
-        assert!(game.spawn_player(eng, 0, Team::Terrorist, 1));
         game.state_mut().players[0].as_mut().unwrap().money = 16_000;
         game.client_command(eng, 0, &["ak47".into()]);
         game.client_command(eng, 0, &["awp".into()]);
@@ -449,9 +472,10 @@ fn tick_zero_buy_and_complete_aliases() {
 
     // Equipment + ammo aliases (`primammo`, `secammo`, `buyammo1`, `buyammo2`, `vest`, `vesthelm`,
     // `flash`, `hegren`, `sgren`, `nvgs`, `defuser`, `shield`).
+    b.run(|game, eng| assert!(game.spawn_player(eng, 0, Team::Ct, 1)));
+    b.step(80);
     b.probe.clear_messages();
     let equip_ok = b.run(|game, eng| {
-        assert!(game.spawn_player(eng, 0, Team::Ct, 1));
         game.state_mut().players[0].as_mut().unwrap().money = 16_000;
         for cmd in [
             "m4a1", "primammo", "secammo", "vesthelm", "flash", "hegren", "sgren", "nvgs",
@@ -1463,7 +1487,8 @@ fn run_5v5_zbot_parity_assertions(
         });
     }
     let _ = b.server.console_command("mp_startmoney 10000");
-    let _ = b.server.console_command("mp_freezetime 2");
+    // Longer than the two seconds a bot stands before it buys.
+    let _ = b.server.console_command("mp_freezetime 3");
     let _ = b.server.console_command("bot_join_after_player 0");
     let _ = b.server.console_command("bot_stop 1");
     let _ = b.server.console_command("bot_quota 10");
@@ -1481,7 +1506,7 @@ fn run_5v5_zbot_parity_assertions(
         "{label}: 10 bots must connect"
     );
 
-    // Restart into a clean freeze-time round (`mp_freezetime 2`, `$10000`).
+    // Restart into a clean freeze-time round (`mp_freezetime 3`, `$10000`).
     b.run(|g, eng| g.restart_round_now(eng));
     let _ = b.server.console_command("bot_stop 0");
     b.step(20);
@@ -1500,7 +1525,7 @@ fn run_5v5_zbot_parity_assertions(
             })
             .collect()
     });
-    b.step(120); // 1.2s later, still inside `mp_freezetime 2`.
+    b.step(220); // 2.2s later, still inside `mp_freezetime 3`.
     let freeze_snap_2: Vec<(u8, Vec3, bool, f32, bool)> = b.run(|g, eng| {
         bot_slots(eng)
             .into_iter()

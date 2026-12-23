@@ -726,6 +726,51 @@ fn gap_230_fullupdate_active_only_045s_cooldown_and_userinfo_refresh() {
     assert_eq!(h.server.game().commands.len(), 1);
 }
 
+/// `impulse 204` in a movement command (`SV_RunCmd`, swds.dll `0x1021b436`) asks for the same full
+/// update, under the same 0.45 s limit, but the game gets no command: it sees the impulse.
+#[test]
+fn impulse_204_is_a_full_update_without_the_games_command() {
+    let mut h = Harness::new(4);
+    let mut a = joined(&mut h, "Alpha", &mut []);
+    let mut b = joined(&mut h, "Bravo", &mut [&mut a]);
+    let mut ask = |h: &mut Harness, by_impulse: bool, wait: usize| {
+        h.step(&mut [&mut a, &mut b], wait);
+        a.clear_messages();
+        h.server.game_mut().commands.clear();
+        h.server.game_mut().usercmd_cmds.clear();
+        if by_impulse {
+            a.queue_cmd(GoldSrcUserCmd {
+                msec: 10,
+                impulse: 204,
+                ..Default::default()
+            });
+        } else {
+            a.queue_cmd(GoldSrcUserCmd::default());
+            a.send_stringcmd("fullupdate");
+        }
+        h.step(&mut [&mut a, &mut b], 5);
+        let mut slots: Vec<u8> = a
+            .messages()
+            .iter()
+            .filter_map(|m| match m {
+                SvcMessage::UpdateUserInfo { slot, .. } => Some(*slot),
+                _ => None,
+            })
+            .collect();
+        slots.sort_unstable();
+        let game = h.server.game();
+        // The probe repeats its last command until it gets another one.
+        let seen = game.usercmd_cmds.iter().any(|c| c.impulse == 204);
+        (slots, seen, game.commands.len())
+    };
+    assert_eq!(ask(&mut h, true, 50), (vec![0, 1], true, 0));
+    // Both ways share the limit.
+    assert_eq!(ask(&mut h, true, 5), (vec![], true, 0));
+    assert_eq!(ask(&mut h, false, 5), (vec![], false, 0));
+    assert_eq!(ask(&mut h, false, 50), (vec![0, 1], false, 1));
+    assert_eq!(ask(&mut h, true, 5), (vec![], true, 0));
+}
+
 /// GAP-254: RCON failure table bounded to 32 base IPs (evicting oldest), empty RCON command /
 /// reply emits 0 packets, and RCON brute-force bans propagate into `SV_FilterPacket`.
 #[test]

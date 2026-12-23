@@ -140,7 +140,68 @@ fn func_door_and_func_water_open_return_and_restart() {
     b.step(40);
     b.run(move |game, eng| {
         game.restart_round_now(eng);
+    });
+    // It slides back, as `CBaseDoor::Restart` has it (see the next test).
+    b.step(40);
+    b.run(move |_, eng| {
         assert_eq!(eng.ent(door_id).unwrap().origin, Vec3::new(0.0, 300.0, 0.0));
+    });
+}
+
+/// `CBaseDoor::Restart` (mp.dll `0x1006f040`) is `TS_AT_BOTTOM` and `DoorGoDown`. For a closed
+/// door the move is over at once, so HLDS sends the moving sound, its stop and the arrival at
+/// every round start (cs-probe script "round_vip_dead", as_oilrig). An open one slides back.
+#[test]
+fn a_round_restart_sends_every_func_door_down() {
+    // A door of the map itself: its sounds are precached while the map loads.
+    let map_door = entity(&[
+        ("classname", "func_door"),
+        ("origin", "0 300 0"),
+        ("angles", "0 90 0"),
+        ("lip", "-56"),
+        ("speed", "200"),
+        ("wait", "-1"),
+        ("movesnd", "7"),
+        ("stopsnd", "5"),
+    ]);
+    let mut b = setup_bench(vec![map_door], 1);
+    let door = b.run(|_, eng| {
+        eng.find_by_classname(None, "func_door")
+            .expect("the door of the map")
+    });
+    b.step(5);
+    let sounds = |b: &Bench| -> Vec<(u16, u8)> {
+        b.probe
+            .messages()
+            .iter()
+            .filter_map(|m| match m {
+                SvcMessage::Sound(s) if s.entity == door.index => Some((s.flags & 35, s.volume)),
+                _ => None,
+            })
+            .collect()
+    };
+    b.probe.clear_messages();
+    b.run(move |game, eng| game.restart_round_now(eng));
+    b.step(3);
+    // `SND_VOLUME | SND_ATTENUATION | SND_STOP` is 35.
+    assert_eq!(sounds(&b), [(2, 255), (35, 0), (2, 255)]);
+
+    b.run(move |game, eng| game.test_use_entity(eng, door));
+    b.step(60);
+    b.probe.clear_messages();
+    b.run(move |game, eng| {
+        assert_eq!(eng.ent(door).unwrap().origin.y, 356.0);
+        game.restart_round_now(eng);
+        let v = eng.ent(door).unwrap();
+        assert_eq!((v.origin.y, v.velocity.y), (356.0, -200.0));
+    });
+    b.step(3);
+    assert_eq!(sounds(&b), [(2, 255)]);
+    b.step(40);
+    assert_eq!(sounds(&b), [(2, 255), (35, 0), (2, 255)]);
+    b.run(move |_, eng| {
+        let v = eng.ent(door).unwrap();
+        assert_eq!((v.origin.y, v.velocity), (300.0, Vec3::ZERO));
     });
 }
 
@@ -214,12 +275,20 @@ fn func_door_rotating_and_momentary_door_rotate_and_slide() {
         game.restart_round_now(eng);
         // `CleanUpMap` (mp.dll 0x10086D50) restarts `func_door_rotating`, but not
         // `momentary_door` or `momentary_rot_button` (GAP-088 fix round): they keep where they are.
-        assert_eq!(eng.ent(rot_door_id).unwrap().angles, Vec3::ZERO);
+        // An open door turns back at its speed: `CRotDoor::Restart` calls `DoorGoDown`.
+        let door = eng.ent(rot_door_id).unwrap();
+        assert!(door.angles.y > 15.0, "{:?}", door.angles);
+        assert_eq!(door.avelocity, Vec3::new(0.0, -300.0, 0.0));
         assert_eq!(
             eng.ent(mom_door_id).unwrap().origin,
             Vec3::new(416.0, 0.0, 0.0)
         );
         assert_ne!(eng.ent(mom_btn_id).unwrap().angles, Vec3::ZERO);
+    });
+    b.step(40);
+    b.run(move |_, eng| {
+        let door = eng.ent(rot_door_id).unwrap();
+        assert_eq!((door.angles, door.avelocity), (Vec3::ZERO, Vec3::ZERO));
     });
 }
 

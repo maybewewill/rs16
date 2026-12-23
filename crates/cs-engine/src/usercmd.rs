@@ -445,6 +445,10 @@ impl<G: GameDll> Server<G> {
                 v.impulse = i32::from(step.impulse);
             }
         }
+        // `0x1021b436`: the game is not told, it only finds the impulse in the entvars.
+        if step.impulse == 204 {
+            self.full_update(slot);
+        }
         self.check_moving_ground(player, (f64::from(step.msec) * 0.001) as f32);
         if let Some(v) = self.edicts.get_mut(player).map(|e| &mut e.vars)
             && v.basevelocity.length() > 0.0

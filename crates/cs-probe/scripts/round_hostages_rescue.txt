@@ -1,0 +1,66 @@
+# All four hostages of cs_italy are led to the rescue point; the measured part is the end of the
+# way, the end of the round and the next one.
+team ct
+other t
+map cs_italy
+cvar mp_startmoney 800 16000
+cvar mp_freezetime 0 0
+sync 9000
+goto -400 -736
+goto -288 -512
+goto -192 -416
+goto 128 -416
+goto 160 -384
+goto 352 256
+goto 528 416
+goto 704 416
+goto 736 448
+goto 736 1728
+goto 768 1936
+goto 928 2096
+goto 912 2144
+goto 848 2208
+goto 640 2240
+goto 624 2256
+goto 640 2320
+goto 704 2464
+goto 736 2496
+goto 880 2496
+goto 890 2470
+goto 880 2336 4
+use 30 180
+goto 880 2336 4
+use 30 0
+goto 880 2464
+goto 848 2496
+goto 736 2490
+goto 736 2448
+goto 752 2425
+goto 944 2384 4
+use 30 56
+goto 944 2384 4
+use 30 -63
+goto 784 2368
+goto 640 2304
+goto 624 2256
+goto 672 2208
+goto 896 2160
+goto 928 2128
+goto 896 2016
+goto 752 1872
+goto 736 592
+goto 736 448
+goto 704 416
+goto 384 288
+goto 352 256
+goto 160 -384
+goto 128 -416
+goto -256 -480
+goto -288 -512
+goto -496 -1296
+goto -540 -1600 2
+
+look 0 -110
+wait 200
+press forward 140
+wait 1600

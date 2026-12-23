@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use cs_clientcore::cvars::sort_userinfo;
 use cs_clientcore::events::FiredEvent;
-use cs_clientcore::hud::{ClientEffects, HudState};
+use cs_clientcore::hud::{ClientEffects, HudClientData, HudState};
 use cs_clientcore::{
     ConnState, Connection, ConnectionConfig, ConsoleCommand, CrosshairBody, DemoPlayer,
     MIRRORED_CVARS, SoundCommand, ViewAngleUpdate, VoiceEvent,
@@ -107,6 +107,7 @@ pub struct Session {
     map_name: Option<String>,
     collision: Option<Arc<WorldCollision>>,
     vfs: Option<Vfs>,
+    hud_client_data: HudClientData,
 }
 
 impl Session {
@@ -117,6 +118,7 @@ impl Session {
             map_name: None,
             collision: None,
             vfs: None,
+            hud_client_data: HudClientData::default(),
         }
     }
 
@@ -187,11 +189,11 @@ impl Session {
 
     fn setup_connection(&mut self, _name: &str, local: bool) {
         let vfs = self.vfs.clone();
-        let names = self.view.names();
+        let link = self.view.fx_link();
         let collision = self.collision.clone();
         with_conn_mut!(self, c => {
             c.frames_mut().set_remote_is_local(local);
-            c.set_fx_world(Box::new(MapFxWorld::new(collision, vfs, names)));
+            c.set_fx_world(Box::new(MapFxWorld::new(collision, vfs, link)));
         }, else ());
     }
 
@@ -305,6 +307,10 @@ impl Session {
     /// Steps the session by `dt` real seconds: a local game runs one frame of the
     /// server and the client, as long as the rendered one, a remote one pumps the socket.
     pub fn advance(&mut self, dt: f64) {
+        let told = with_conn!(self, c => c.client_data(), else None);
+        self.hud_client_data = told.map_or(HudClientData::default(), |d| {
+            HudClientData::new(d.weapons, d.iuser1)
+        });
         match &mut self.kind {
             Kind::None => {}
             Kind::Local { game } => game.frame(dt),
@@ -314,8 +320,14 @@ impl Session {
             }
             Kind::Demo { player, fired } => {
                 fired.extend(player.advance(dt));
+                self.hud_client_data = player.hud_client_data();
             }
         }
+    }
+
+    /// What the HUD knows of the client data in this frame.
+    pub fn hud_client_data(&self) -> HudClientData {
+        self.hud_client_data
     }
 
     /// The map the server runs, once the resource list named it.
@@ -361,14 +373,14 @@ impl Session {
         self.view
             .set_world_context(collision.clone(), self.vfs.clone());
         let vfs = self.vfs.clone();
-        let names = self.view.names();
+        let link = self.view.fx_link();
         match &mut self.kind {
             Kind::Demo { player, .. } => {
-                player.set_fx_world(Box::new(MapFxWorld::new(collision, vfs, names)));
+                player.set_fx_world(Box::new(MapFxWorld::new(collision, vfs, link)));
             }
             _ => with_conn_mut!(self, c => {
                 c.set_world_collision(collision.clone());
-                c.set_fx_world(Box::new(MapFxWorld::new(collision, vfs, names)));
+                c.set_fx_world(Box::new(MapFxWorld::new(collision, vfs, link)));
             }, else ()),
         }
     }
@@ -1078,7 +1090,7 @@ mod tests {
     fn a_cvar_the_connection_corrects_is_corrected_in_the_shell() {
         let vfs = cs_assets::demo_pack::build_instant_demo_pack().to_vfs();
         let map = cs_assets::demo_pack::DEMO_MAP_NAME;
-        let mut s = Session::start_local(&vfs, map, &LocalOptions::default()).expect("local");
+        let mut s = Session::start_local(&vfs, map, &LocalOptions::repeatable()).expect("local");
         let mut cvars = CVarRegistry::new_with_defaults();
         s.sync_cvars(&mut cvars, true);
         for (name, value) in [
@@ -1144,7 +1156,7 @@ mod tests {
             bots: 3,
             max_clients: 8,
             text_menus: true,
-            ..LocalOptions::default()
+            ..LocalOptions::repeatable()
         };
         let mut s = Session::start_local(&vfs, "de_dust2", &opts).expect("local game");
         assert!(s.in_game());
@@ -1260,7 +1272,7 @@ mod tests {
         if !vfs.exists("maps/de_dust2.bsp") {
             return;
         }
-        let mut s = Session::start_local(&vfs, "de_dust2", &LocalOptions::default())
+        let mut s = Session::start_local(&vfs, "de_dust2", &LocalOptions::repeatable())
             .expect("local de_dust2");
         s.start_recording("cstrike", -1);
         assert!(s.is_recording());
@@ -1326,7 +1338,7 @@ mod tests {
             eprintln!("skipped: maps/de_dust2.bsp missing");
             return;
         }
-        let mut s = Session::start_local(&vfs, "de_dust2", &LocalOptions::default())
+        let mut s = Session::start_local(&vfs, "de_dust2", &LocalOptions::repeatable())
             .expect("local de_dust2");
         let angles = Vec3::new(0.0, 45.0, 0.0);
         let step = |s: &mut Session| {
@@ -1398,7 +1410,7 @@ mod tests {
             bots: 1,
             max_clients: 8,
             text_menus: true,
-            ..LocalOptions::default()
+            ..LocalOptions::repeatable()
         };
         let mut s = Session::start_local(&vfs, map, &opts).expect("local game");
         let bsp = BspMap::load(&vfs, map).expect("map");
@@ -1507,7 +1519,7 @@ mod tests {
                     bots: 9,
                     max_clients: 16,
                     text_menus: true,
-                    ..LocalOptions::default()
+                    ..LocalOptions::repeatable()
                 };
                 let mut s = Session::start_local(&vfs, cs_assets::demo_pack::DEMO_MAP_NAME, &opts)
                     .expect("Session::start_local(dm_rusthouse) on 1 MiB stack");
@@ -1557,7 +1569,7 @@ mod tests {
                         bots: 9,
                         max_clients: 16,
                         text_menus: true,
-                        ..LocalOptions::default()
+                        ..LocalOptions::repeatable()
                     };
                     let mut s = Session::start_local(&thread_vfs, &map_owned, &opts)
                         .unwrap_or_else(|e| {

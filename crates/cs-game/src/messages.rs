@@ -504,8 +504,12 @@ fn scoreboard_info_to(
 /// The end of `CBasePlayer::UpdateClientData` (mp.dll `0x100A3B50`): a player on a team tells
 /// every player its health and its account for the scoreboards, every 5 seconds and when they
 /// change; a receiver whose setting hides them gets -1 on the timer and nothing on a change.
+///
+/// The clock is `gpGlobals->time`, a float: at a respawn `RemoveAllItems` gets here at the very
+/// time `Spawn` set the timer to, so only the changes go out, and the timer's pair with the next
+/// command.
 fn update_scoreboard_info(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
-    let now = eng.time();
+    let now = eng.time() as f32;
     let index = usize::from(slot);
     let Some(p) = g.players.get_mut(index).and_then(Option::as_mut) else {
         return;
@@ -796,16 +800,10 @@ pub(crate) fn update_client_data(g: &mut GameState, eng: &mut EngineApi<'_>, slo
     if start_over {
         // `m_fInitHUD = FALSE; gInitHUD = FALSE;`
         g.init_hud_global = false;
-        // Vanilla (`m_signals.Update()`): the zones the player touched count as the ones it
-        // stands in, with no icon message for the change. Preserve `SIGNAL_BUY` geometrically so
-        // tick-0 buying stays armed until `handle_signals_when_due` emits the `buyzone` icon.
-        let in_buy_now = crate::buy::is_in_buy_zone_now(g, eng, slot);
+        // `m_signals.Update()` (0x100a3b8e): the zones the player touched count as the ones it
+        // stands in, with no icon message for the change.
         if let Some(p) = g.players.get_mut(index).and_then(Option::as_mut) {
-            if in_buy_now {
-                p.signals.signal(crate::buy::SIGNAL_BUY);
-            }
             p.signals.update();
-            p.shown_zone_signals = p.signals.state() & !crate::buy::SIGNAL_BUY;
         }
         eng.send_usermsg(MsgDest::One(slot), &CsUserMsg::ResetHud);
         if first_entry {
@@ -977,9 +975,8 @@ pub(crate) fn force_client_dll_update(g: &mut GameState, eng: &mut EngineApi<'_>
     p.train_new = true;
     p.f_weapon = false;
     p.init_hud = true;
-    crate::buy::delay_signals(p, eng.time());
     update_client_data(g, eng, slot);
-    crate::buy::handle_signals_again(g, eng, slot);
+    crate::buy::handle_signals(g, eng, slot);
 }
 
 #[cfg(test)]

@@ -225,6 +225,13 @@ impl EngineApi<'_> {
         self.precache.precache_generic(name)
     }
 
+    /// `pfnForceUnmodified`: the clients have to answer for their copy of `name` when
+    /// `mp_consistency` is on (see
+    /// [`PrecacheTables::force_unmodified`](crate::precache::PrecacheTables::force_unmodified)).
+    pub fn force_unmodified(&mut self, name: &str, force: crate::ForceUnmodified) -> bool {
+        self.precache.force_unmodified(name, force)
+    }
+
     /// Index of model `name` (case-insensitive, `\` and `/` alike); `None` if not precached.
     pub fn model_index(&self, name: &str) -> Option<u16> {
         self.precache.model_index(name)
@@ -476,8 +483,13 @@ impl EngineApi<'_> {
                 .clip_to_entity_at(id, true_origin, start, mins, maxs, end, solid == SOLID_BSP)
                 .trace;
             if hit.all_solid {
+                // `PM_PlayerTraceEx`: a trace that starts in solid goes nowhere.
                 return EntTrace {
-                    trace: finish_player_trace(hit),
+                    trace: finish_player_trace(TraceResult {
+                        fraction: 0.0,
+                        end_pos: start,
+                        ..hit
+                    }),
                     ent: Some(id),
                 };
             }

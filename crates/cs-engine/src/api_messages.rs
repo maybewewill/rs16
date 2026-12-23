@@ -637,8 +637,7 @@ impl EngineApi<'_> {
     /// Returns `false`, sending nothing, for a stale entity, a non-finite origin, volume or
     /// attenuation, and a sample that is not valid as above (the original prints and returns).
     /// Assumptions: an empty sample is refused (the original would match slot 0 of its table);
-    /// the volume and the attenuation bytes are held to 0 to 255 (the original's `MSG_WriteByte`
-    /// does not check them in the build we read); the entity must be alive, which the original
+    /// the entity must be alive, which the original
     /// cannot ask.
     #[allow(clippy::too_many_arguments)]
     pub fn emit_ambient_sound(
@@ -651,8 +650,9 @@ impl EngineApi<'_> {
         flags: i32,
         pitch: i32,
     ) -> bool {
-        /// `CVOXFILESENTENCEMAX`: sentence numbers at and above this are not sentences.
-        const SENTENCE_MAX: i64 = 1536;
+        /// `CVOXFILESENTENCEMAX`: numbers from this on are not sentences (`cmp edi, 0x800`,
+        /// `swds.dll 0x101e32a9`).
+        const SENTENCE_MAX: i64 = 2048;
         if !origin.is_finite()
             || !volume.is_finite()
             || !attenuation.is_finite()
@@ -685,10 +685,12 @@ impl EngineApi<'_> {
         w.write_coord(origin.y);
         w.write_coord(origin.z);
         w.write_u16(sound_index);
-        w.write_u8((f64::from(volume) * 255.0).clamp(0.0, 255.0) as u8);
-        w.write_u8((f64::from(attenuation) * 64.0).clamp(0.0, 255.0) as u8);
+        // Single precision and the low byte of the integer, unchecked (0x101e3384, 0x101e339c):
+        // an attenuation of 4 is sent as 0.
+        w.write_u8((volume * 255.0) as i32 as u8);
+        w.write_u8((attenuation * 64.0) as i32 as u8);
         w.write_u16(ent.index);
-        w.write_u8(pitch.clamp(0, 255) as u8);
+        w.write_u8(pitch as u8);
         w.write_u8(flags as u8);
         // Retail `swds.dll` `PF_ambientsound_I` (`0x101e3339`): `flags & SND_SPAWNING (0x100)`
         // writes into `g_psv.signon` (`MsgDest::Init`); runtime updates (e.g. `ramp_think`)
@@ -725,8 +727,8 @@ impl EngineApi<'_> {
             ent,
             channel,
             sample,
-            FULL_VOLUME,
-            1.0,
+            0,
+            0.0,
             NORMAL_PITCH,
             SND_FL_STOP,
             None,

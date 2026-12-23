@@ -130,8 +130,10 @@ pub struct WeatherQuad {
     /// Added to the picture instead of blended over it.
     pub additive: bool,
     /// The box that has to be in the picture: its middle, from before the particle moved, and
-    /// half its side. Of a splash it is a ball with that radius.
+    /// half its side.
     pub cull: (Vec3, f32),
+    /// The ball in that box has to be in the picture instead.
+    pub ball: bool,
     /// From the own player, also before the move.
     pub distance_sq: f32,
 }
@@ -338,6 +340,9 @@ impl Particle {
             brightness: self.brightness.clamp(0.0, 255.0),
             additive: !matches!(self.kind, Kind::Drop | Kind::Puff),
             cull,
+            // Flag 2 of the library, set for these (`client.dll` `0x1006f690`, `0x1006ee60`); drops
+            // and flakes have flag 4, the box (`0x100701f0`, `0x1006fd20`).
+            ball: matches!(self.kind, Kind::Splash | Kind::Ripple | Kind::Puff),
             distance_sq,
         }
     }
@@ -1026,6 +1031,24 @@ mod tests {
     }
 
     /// The same frame twice (a stopped clock, or the second picture) moves nothing.
+    #[test]
+    fn splashes_rings_and_puffs_are_balls_drops_and_flakes_are_boxes() {
+        for (kind, ball) in [
+            (Kind::Drop, false),
+            (Kind::Flake, false),
+            (Kind::Splash, true),
+            (Kind::Ripple, true),
+            (Kind::Puff, true),
+        ] {
+            let p = Particle::new(kind, Vec3::ZERO, 10.0, 255.0, 0.0, 1.0);
+            assert_eq!(
+                p.quad(Vec3::ZERO, (Vec3::ZERO, 2.0), 0.0).ball,
+                ball,
+                "{kind:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_ball_leaves_the_picture_before_its_box() {
         // Along +X with 45 degrees to the left: the plane there is X = Y.

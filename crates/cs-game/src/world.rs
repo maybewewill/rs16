@@ -6,7 +6,7 @@ use cs_engine::consts::{
     EF_NODRAW, FL_CLIENT, FL_WORLDBRUSH, MOVETYPE_NOCLIP, MOVETYPE_NONE, MOVETYPE_PUSH, SOLID_BSP,
     SOLID_NOT,
 };
-use cs_engine::{EdictId, EngineApi};
+use cs_engine::{EdictId, EngineApi, ForceUnmodified};
 use glam::Vec3;
 
 use crate::GameState;
@@ -257,6 +257,134 @@ const CLIENT_GENERIC: [&str; 4] = [
     "sprites/scope_arc_sw.tga",
 ];
 
+/// The files `ClientPrecache` holds the clients to exactly (`mp.dll 0x10063cad`).
+const FORCED_FILES: [&str; 11] = [
+    "sprites/black_smoke1.spr",
+    "sprites/black_smoke2.spr",
+    "sprites/black_smoke3.spr",
+    "sprites/black_smoke4.spr",
+    "sprites/fast_wallpuff1.spr",
+    "sprites/smokepuff.spr",
+    "sprites/gas_puff_01.spr",
+    "sprites/scope_arc.tga",
+    "sprites/scope_arc_nw.tga",
+    "sprites/scope_arc_ne.tga",
+    "sprites/scope_arc_sw.tga",
+];
+
+/// The bounds of [`PLAYER_MODELS`] (`mp.dll 0x10063c27`): mins, maxs.
+const PLAYER_BOUNDS: ([f32; 3], [f32; 3]) = ([-38.0, -24.0, -41.0], [38.0, 24.0, 41.0]);
+
+/// The bounds `ClientPrecache` holds the models of the weapons to (`mp.dll 0x10063d85`, the
+/// values for a game directory other than `czero`): mins, maxs, models.
+const FORCED_BOUNDS: [([f32; 3], [f32; 3], &[&str]); 11] = [
+    (
+        [-12.0, -6.0, -22.0],
+        [12.0, 6.0, 22.0],
+        &[
+            "models/p_deagle.mdl",
+            "models/p_p228.mdl",
+            "models/p_elite.mdl",
+            "models/p_usp.mdl",
+            "models/p_fiveseven.mdl",
+            "models/p_glock18.mdl",
+        ],
+    ),
+    (
+        [-25.0, -19.0, -21.0],
+        [25.0, 23.0, 21.0],
+        &["models/p_xm1014.mdl", "models/p_m3.mdl"],
+    ),
+    (
+        [-23.0, -8.0, -20.0],
+        [23.0, 8.0, 20.0],
+        &[
+            "models/p_mac10.mdl",
+            "models/p_mp5.mdl",
+            "models/p_ump45.mdl",
+            "models/p_tmp.mdl",
+            "models/p_p90.mdl",
+        ],
+    ),
+    (
+        [-31.0, -8.0, -21.0],
+        [31.0, 12.0, 31.0],
+        &[
+            "models/p_ak47.mdl",
+            "models/p_aug.mdl",
+            "models/p_awp.mdl",
+            "models/p_g3sg1.mdl",
+            "models/p_sg550.mdl",
+            "models/p_m4a1.mdl",
+            "models/p_scout.mdl",
+            "models/p_sg552.mdl",
+            "models/p_famas.mdl",
+            "models/p_galil.mdl",
+        ],
+    ),
+    (
+        [-24.0, -10.0, -20.0],
+        [25.0, 10.0, 20.0],
+        &["models/p_m249.mdl"],
+    ),
+    ([-7.0, -7.0, -15.0], [7.0, 7.0, 15.0], &["models/p_c4.mdl"]),
+    ([-4.0, -8.0, -3.0], [3.0, 7.0, 3.0], &["models/w_c4.mdl"]),
+    (
+        [-7.0, -2.0, -18.0],
+        [7.0, 2.0, 18.0],
+        &[
+            "models/p_flashbang.mdl",
+            "models/p_hegrenade.mdl",
+            "models/p_smokegrenade.mdl",
+        ],
+    ),
+    (
+        [-5.0, -5.0, -5.0],
+        [5.0, 5.0, 14.0],
+        &[
+            "models/w_flashbang.mdl",
+            "models/w_hegrenade.mdl",
+            "models/w_smokegrenade.mdl",
+        ],
+    ),
+    (
+        [-7.0, -11.0, -18.0],
+        [7.0, 6.0, 18.0],
+        &["models/p_knife.mdl"],
+    ),
+    (
+        [-16.0, -8.0, -54.0],
+        [16.0, 6.0, 24.0],
+        &[
+            "models/shield/p_shield_deagle.mdl",
+            "models/shield/p_shield_fiveseven.mdl",
+            "models/shield/p_shield_flashbang.mdl",
+            "models/shield/p_shield_glock18.mdl",
+            "models/shield/p_shield_hegrenade.mdl",
+            "models/shield/p_shield_knife.mdl",
+            "models/shield/p_shield_p228.mdl",
+            "models/shield/p_shield_smokegrenade.mdl",
+            "models/shield/p_shield_usp.mdl",
+        ],
+    ),
+];
+
+/// The `FORCE_UNMODIFIED` calls of `ClientPrecache`.
+fn force_client_files(eng: &mut EngineApi<'_>) {
+    let (mins, maxs) = PLAYER_BOUNDS;
+    for name in PLAYER_MODELS {
+        eng.force_unmodified(name, ForceUnmodified::ModelSpecifyBounds { mins, maxs });
+    }
+    for name in FORCED_FILES {
+        eng.force_unmodified(name, ForceUnmodified::ExactFile);
+    }
+    for (mins, maxs, names) in FORCED_BOUNDS {
+        for name in names {
+            eng.force_unmodified(name, ForceUnmodified::ModelSpecifyBounds { mins, maxs });
+        }
+    }
+}
+
 /// The sounds `BotPrecache` precaches (ReGameDLL `game_shared/bot/bot_util.cpp`, vanilla branch,
 /// read 2026-11-22; the `REGAMEDLL_FIXES` branch skips them when no bot can run): the vanilla
 /// server precaches them for every game, bots or not, after its model `sprites/smoke.spr`.
@@ -461,6 +589,7 @@ impl World {
         for name in CLIENT_WEAPON_MODELS {
             precache_model(eng, name);
         }
+        force_client_files(eng);
         for name in CLIENT_HUD_SOUNDS {
             precache_sound(eng, name);
         }
@@ -1099,6 +1228,29 @@ fn kill_spawn_occupants(
     }
 }
 
+/// `UTIL_FindEntityByClassname` of mp.dll for a class it keeps in its list by name (`0x100b8501`):
+/// the first one with a higher edict number than `after`. When there is none, `None` only if
+/// `after` is the last of the class itself; an `after` of another class gives the last one again.
+///
+/// `last_ct_spawn` is of another class once a player without a team has taken the first
+/// `info_player_deathmatch`. Where the map file has the counter-terrorists' points first (cs_italy),
+/// the next one searched for is therefore their last, not their first.
+fn find_spawn_after(
+    eng: &EngineApi<'_>,
+    after: Option<EdictId>,
+    classname: &str,
+) -> Option<EdictId> {
+    let found = eng.find_by_classname(after, classname);
+    if found.is_some() || after.is_none() {
+        return found;
+    }
+    let mut last = eng.find_by_classname(None, classname)?;
+    while let Some(next) = eng.find_by_classname(Some(last), classname) {
+        last = next;
+    }
+    (Some(last) != after).then_some(last)
+}
+
 /// `CBasePlayer::SelectSpawnSpot`: from the spawn point after `last` of class `classname`
 /// (wrapping round to the first), the first one that is free and not at the origin. When every
 /// point is taken the point the search started from is used, after its occupants were killed
@@ -1112,7 +1264,7 @@ fn select_spawn_spot(
     last: Option<EdictId>,
     kill_occupants: bool,
 ) -> Option<EdictId> {
-    let mut spot = eng.find_by_classname(last, classname);
+    let mut spot = find_spawn_after(eng, last, classname);
     if spot.is_none() {
         spot = eng.find_by_classname(None, classname);
     }
@@ -1264,6 +1416,34 @@ fn select_spawn_point_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A demo pack model outside these limits would throw the player out of the own local game.
+    #[test]
+    fn the_models_of_the_demo_pack_fit_the_limits_of_mp_consistency() {
+        let files: std::collections::HashMap<String, Vec<u8>> =
+            cs_assets::demo_pack::build_instant_demo_pack()
+                .files
+                .into_iter()
+                .collect();
+        let players = (PLAYER_BOUNDS.0, PLAYER_BOUNDS.1, &PLAYER_MODELS[..]);
+        let mut checked = 0;
+        let mut wrong = Vec::new();
+        for (mins, maxs, names) in FORCED_BOUNDS.into_iter().chain([players]) {
+            for name in names {
+                let Some(bytes) = files.get(*name) else {
+                    continue;
+                };
+                checked += 1;
+                let (lo, hi) = cs_assets::mdl::studio_bounds(bytes)
+                    .unwrap_or_else(|| panic!("{name}: no bounds"));
+                if (0..3).any(|a| lo[a] < mins[a] || hi[a] > maxs[a]) {
+                    wrong.push(format!("{name}: {lo:?} {hi:?}, limits {mins:?} {maxs:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        assert_eq!(checked, 52, "models of the list in the pack");
+    }
 
     #[test]
     fn atof_reads_the_leading_number() {

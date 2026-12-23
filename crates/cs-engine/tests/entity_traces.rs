@@ -97,6 +97,7 @@ fn line_hits_a_bbox_entity_and_reports_it() {
         )
     });
     assert_eq!(t.ent, Some(world()), "a missed line reports the world");
+    assert_eq!(t.trace.plane_normal, Vec3::ZERO);
     assert_eq!(t.trace.fraction, 1.0);
     assert_eq!(t.trace.end_pos, Vec3::new(200.0, 40.0, 0.0));
 }
@@ -385,7 +386,7 @@ fn world_answers_match_world_only_trace() {
         };
         let hulls = [Hull::Point, Hull::Standing, Hull::Large, Hull::Crouched];
         let (mut hits, mut solids) = (0, 0);
-        for i in 0..50 {
+        for i in 0..1000 {
             let start = Vec3::new(
                 -2000.0 + 4000.0 * unit(),
                 -2000.0 + 4000.0 * unit(),
@@ -398,7 +399,13 @@ fn world_answers_match_world_only_trace() {
                     (unit() * 2.0 - 1.0) * 512.0,
                 );
             let hull = hulls[i % 4];
-            let world = eng.trace_hull(start, end, hull);
+            let mut world = eng.trace_hull(start, end, hull);
+            if world.all_solid {
+                // The raw map trace reports the start; `SV_Move` keeps fraction 1.
+                assert_eq!(world.fraction, 0.0);
+                world.fraction = 1.0;
+                world.end_pos = end;
+            }
             let ents = eng.trace_hull_ents(start, end, hull, MoveFilter::Normal, None);
             assert_eq!(
                 ents.trace.fraction.to_bits(),
@@ -419,7 +426,7 @@ fn world_answers_match_world_only_trace() {
         }
         (hits, solids)
     });
-    assert!(ok.0 > 5, "the traces hit the map: {ok:?}");
+    assert!(ok.0 > 40, "the traces hit the map: {ok:?}");
 }
 
 /// The first brush model of de_dust2 (from 1) that a vertical line through the middle of its
@@ -594,4 +601,23 @@ fn trace_entity_of_the_world_hits_the_world_model() {
         "{:?}",
         t.trace
     );
+}
+
+/// `SV_SingleClipMoveToEntity` (swds.dll 0x10234750) starts from fraction 1 and no plane, and a
+/// trace that never leaves solid keeps both. HLDS shows it: the sparks of an explosion in the
+/// air get no surface normal.
+#[test]
+fn a_line_that_never_leaves_the_solid_world_has_fraction_1_and_no_plane() {
+    let Some(mut h) = dust2_harness() else {
+        return;
+    };
+    let end = Vec3::new(0.0, 0.0, -3400.0);
+    let t = run(&mut h, move |eng| {
+        eng.trace_line(Vec3::new(0.0, 0.0, -3500.0), end, MoveFilter::Normal, None)
+    });
+    assert!(t.trace.all_solid && t.trace.start_solid);
+    assert_eq!(t.trace.fraction, 1.0);
+    assert_eq!(t.trace.end_pos, end);
+    assert_eq!(t.trace.plane_normal, Vec3::ZERO);
+    assert_eq!(t.ent, Some(world()));
 }

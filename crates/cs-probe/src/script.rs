@@ -10,6 +10,8 @@
 //! sync 700             netchan sequence of the packet that carries command 0
 //! goto X Y [R]         walk there before the sync (repeatable: waypoints); R is how near
 //!                      counts as there (8 for the last one, 24 for the ones before)
+//! use PITCH YAW        at the last `goto`: stand still, look there and press the use key once
+//! hop                  the last `goto` is reached with a jump
 //! park X Y             where the observer walks to (repeatable)
 //! expect weapon ID     the run is void unless the player held this weapon id
 //! expect damage        the run is void unless the player lost health
@@ -124,6 +126,15 @@ pub enum Expect {
 /// A place to walk to and, when the script names it, how near counts as there.
 pub type Waypoint = (f32, f32, Option<f32>);
 
+/// What the player does at a `goto` besides going there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Act {
+    /// Stands still, looks at pitch and yaw and presses the use key.
+    Use(f32, f32),
+    /// Jumps on the way.
+    Hop,
+}
+
 /// One scripted command and the string commands that go out in the same packet.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Step {
@@ -135,6 +146,8 @@ pub struct Step {
 
 #[derive(Debug, Clone, Default)]
 pub struct Script {
+    /// What the player does at a waypoint, by its index in `goto`.
+    pub acts: BTreeMap<usize, Act>,
     pub team: Team,
     pub sync: u32,
     pub goto: Vec<Waypoint>,
@@ -360,7 +373,16 @@ pub fn parse(text: &str) -> Result<Script, String> {
         let (word, rest) = (words[0], &words[1..]);
         if matches!(
             word,
-            "team" | "sync" | "goto" | "park" | "expect" | "map" | "othersync" | "cvar"
+            "team"
+                | "sync"
+                | "goto"
+                | "use"
+                | "hop"
+                | "park"
+                | "expect"
+                | "map"
+                | "othersync"
+                | "cvar"
         ) || (word == "other" && matches!(rest, ["t" | "ct"]))
         {
             if timeline {
@@ -384,6 +406,18 @@ pub fn parse(text: &str) -> Result<Script, String> {
                     ]);
                 }
                 "sync" => script.sync = number(rest.first().copied()).map_err(fail)?,
+                "use" | "hop" => {
+                    let act = if word == "hop" {
+                        Act::Hop
+                    } else {
+                        let pitch = float(rest.first().copied()).map_err(fail)?;
+                        let yaw = float(rest.get(1).copied()).map_err(fail)?;
+                        Act::Use(pitch, yaw)
+                    };
+                    let at = script.goto.len().checked_sub(1);
+                    let at = at.ok_or_else(|| fail(format!("`{word}` before any `goto`")))?;
+                    script.acts.insert(at, act);
+                }
                 "goto" | "park" => {
                     let x = float(rest.first().copied()).map_err(fail)?;
                     let y = float(rest.get(1).copied()).map_err(fail)?;

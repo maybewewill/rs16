@@ -3017,6 +3017,8 @@ pub fn render_offscreen_pixels(
         &bsp_dlight_buf[..bsp_dlight_count],
     );
     bsp.prepare_world_pvs(device, queue, camera.position, params.r_vis);
+    // Only a map with brush models needs the batches they are baked into.
+    bsp.set_skip_submodels(map.models.len() <= 1);
     let mut skybox = SkyboxRenderer::new(device, format);
     let gamma_tables = gamma::GammaTables::build(gamma::GoldSrcGammaConfig {
         gamma: params.gamma,

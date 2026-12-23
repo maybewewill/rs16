@@ -226,7 +226,7 @@ fn physical_keybinds_work_identically_in_qwerty_and_russian_jcuken() {
     if let SessionMode::Local { game, .. } = &mut st.session {
         let _ = game.console("sv_restart 1");
     }
-    step_n(&mut st, 220);
+    step_n(&mut st, 300);
     st.buy_team_class_ui.close();
     st.motd_ui.open = false;
 

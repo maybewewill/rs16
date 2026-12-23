@@ -27,7 +27,7 @@ use crate::sound::{
     ATTN_NORM, PITCH_NORM, SoundCommand, SoundQueue, SoundStart, VoiceEvent, VoiceQueue, chan,
 };
 use crate::tempents::{
-    FxRandom, FxTrace, FxWorld, ModelRef, RenderEffect, SmokeCloudConfig, TeTextMessage,
+    Corpse, FxRandom, FxTrace, FxWorld, ModelRef, RenderEffect, SmokeCloudConfig, TeTextMessage,
     TempEntClock, TempEnts,
 };
 
@@ -127,7 +127,28 @@ pub struct WeaponInfo {
     pub flags: u8,
 }
 
-/// `CurWeapon` as the server last sent it.
+/// What the HUD keeps of the client data between two calls of `HUD_UpdateClientData` (client.dll
+/// `0x10047760`): the engine makes the call before it reads the packets of a frame, and in a demo
+/// for every recorded client data. The spectator bars and the parts of the HUD that need the suit
+/// wait for it; everything else follows the messages at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HudClientData {
+    /// `gHUD.m_iWeaponBits & (1 << WEAPON_SUIT)`.
+    pub suit: bool,
+    /// `g_iUser1` at the call: the spectator bars are up while it is not 0 (`0x100ab0a0`).
+    pub observer_mode: i32,
+}
+
+impl HudClientData {
+    pub fn new(weapon_bits: u32, observer_mode: i32) -> Self {
+        Self {
+            suit: weapon_bits >> 31 != 0,
+            observer_mode,
+        }
+    }
+}
+
+/// The active `CurWeapon` the server sent last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CurrentWeapon {
     pub is_active: bool,
@@ -197,13 +218,42 @@ impl StatusIcons {
     }
 }
 
-/// A kill (`DeathMsg`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl PlayerScore {
+    /// The number that colours the player's name (client.dll `0x1002ea10`): `TeamInfo` sets it from
+    /// the name of the team, `ScoreInfo` does not.
+    pub fn team_number(&self) -> u8 {
+        match self.team.as_str() {
+            "TERRORIST" => 1,
+            "CT" => 2,
+            _ => 0,
+        }
+    }
+}
+
+/// A kill (`DeathMsg`, client.dll `0x10048270`). The names and their colours are those of the
+/// moment it came.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeathNotice {
     pub killer: u8,
     pub victim: u8,
     pub headshot: bool,
     pub weapon: String,
+    /// [`PlayerScore::team_number`] of the two.
+    pub killer_team: u8,
+    pub victim_team: u8,
+    /// The names, which the shell knows.
+    pub killer_name: Option<String>,
+    pub victim_name: Option<String>,
+}
+
+impl DeathNotice {
+    /// Keeps the names the players have now; `names` counts from slot 0.
+    pub fn named(mut self, names: &BTreeMap<u8, String>) -> Self {
+        let of = |slot: u8| names.get(&slot.checked_sub(1)?).cloned();
+        self.killer_name = of(self.killer);
+        self.victim_name = of(self.victim);
+        self
+    }
 }
 
 /// A chat line (`SayText`).
@@ -378,29 +428,6 @@ pub struct ScenarioIcon {
     pub flash: Option<(i16, i16)>,
 }
 
-/// A client-side 3D dead body spawned by `CsUserMsg::ClCorpse` (`CBasePlayer::SpawnClientSideCorpse`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct CorpseRecord {
-    /// Player model short name (e.g. `"gign"`, `"leet"` -> `models/player/<model>/<model>.mdl`).
-    pub model: String,
-    /// World-space origin (`wire_origin / 128.0`).
-    pub origin: Vec3,
-    /// Orientation angles in degrees.
-    pub angles: Vec3,
-    /// Animation delay offset in seconds (`time_diff as f32 / 100.0`).
-    pub delay: f32,
-    /// Death sequence index.
-    pub sequence: u8,
-    /// Studio model bodygroup value.
-    pub body: u8,
-    /// Player team id (`1` = T, `2` = CT).
-    pub team: u8,
-    /// 1-based player slot id.
-    pub player_id: u8,
-    /// Client time (`cl.time`) when `ClCorpse` arrived.
-    pub spawn_time: f64,
-}
-
 /// A user message the reducer keeps raw.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnknownUserMsg {
@@ -501,6 +528,8 @@ pub struct HudState {
     /// Monotonic counter incremented each time a `BlinkAcct` message arrives.
     pub blink_account_seq: u32,
     pub current_weapon: Option<CurrentWeapon>,
+    /// Counts the active `CurWeapon`s: each one makes the ammo bright again.
+    pub current_weapon_seq: u32,
     /// The last clip count each weapon was reported with.
     pub clips: BTreeMap<u8, i8>,
     /// `AmmoX`: the ammunition by ammo type.
@@ -611,8 +640,10 @@ pub struct HudState {
     pub custom_sprays: BTreeMap<[u8; 16], Vec<u8>>,
     pub static_entities: Vec<SpawnStaticMsg>,
     pub te_text_messages: Vec<TeTextMessage>,
-    /// `ClCorpse`: client-side 3D dead body records ready for StudioModel rendering.
-    pub corpses: Vec<CorpseRecord>,
+    /// The time of the last picture (`gHUD.m_flTime`); `None` before the first one.
+    pub clock: Option<f64>,
+    /// The time of the picture before: what the lists the shell empties when it draws count from.
+    pub message_time: f64,
     pub server_weapon_anim: Option<ViewAnim>,
     /// Messages nothing here models, in order of arrival.
     pub unknown_messages: VecDeque<UnknownUserMsg>,
@@ -643,6 +674,7 @@ impl Default for HudState {
             blink_account: 0,
             blink_account_seq: 0,
             current_weapon: None,
+            current_weapon_seq: 0,
             clips: BTreeMap::new(),
             ammo: BTreeMap::new(),
             weapons: BTreeMap::new(),
@@ -714,7 +746,8 @@ impl Default for HudState {
             custom_sprays: BTreeMap::new(),
             static_entities: Vec::new(),
             te_text_messages: Vec::new(),
-            corpses: Vec::new(),
+            clock: None,
+            message_time: 0.0,
             server_weapon_anim: None,
             unknown_messages: VecDeque::new(),
             unknown_total: 0,
@@ -889,16 +922,6 @@ impl HudState {
         self.te_text_messages.push(msg);
     }
 
-    /// Removes expired `ClCorpse` records older than `corpse_stay_secs` (`cl_corpsestay`).
-    pub fn prune_corpses(&mut self, now: f64, corpse_stay_secs: f64) {
-        if !corpse_stay_secs.is_finite() || corpse_stay_secs <= 0.0 {
-            self.corpses.clear();
-            return;
-        }
-        self.corpses
-            .retain(|c| now < c.spawn_time || (now - c.spawn_time) < corpse_stay_secs);
-    }
-
     /// Removes expired `TE_TEXTMESSAGE` / DHUD messages whose fade+hold window has elapsed.
     pub fn prune_te_text_messages(&mut self, now: f64) {
         self.te_text_messages.retain(|msg| {
@@ -953,8 +976,9 @@ impl HudState {
                 });
             }
             SvcMessage::Director(bytes) => {
-                if let Some(te) = decode_director_text_message(bytes, now) {
-                    self.push_te_text_message(te, now);
+                let stamp = self.clock.unwrap_or(now);
+                if let Some(te) = decode_director_text_message(bytes, stamp) {
+                    self.push_te_text_message(te, stamp);
                 }
             }
             SvcMessage::UserMsg { id, decoded, .. } => self.user_message(*id, decoded, now),
@@ -971,7 +995,15 @@ impl HudState {
         }
     }
 
+    /// The next messages count from the picture that shows `time` (`CHud::Redraw`).
+    fn drawn(&mut self, time: f64) {
+        self.message_time = self.clock.replace(time).unwrap_or(time);
+    }
+
     fn user_message(&mut self, msg_id: u8, msg: &CsUserMsg, now: f64) {
+        // Most elements of the HUD take the time of the last picture (`gHUD.m_flTime`, client.dll
+        // `0x10117b6c`), not the time the message came.
+        let stamp = self.clock.unwrap_or(now);
         match msg {
             CsUserMsg::Health(h) => self.health = *h,
             CsUserMsg::Battery(a) => self.armor = *a,
@@ -995,14 +1027,15 @@ impl HudState {
                     self.clips.insert(*weapon_id, *clip_ammo);
                 }
                 if *is_active {
+                    self.current_weapon_seq = self.current_weapon_seq.wrapping_add(1);
                     self.current_weapon = Some(CurrentWeapon {
                         is_active: *is_active,
                         weapon_id: *weapon_id,
                         clip: *clip_ammo,
                     });
-                } else if *weapon_id == 0 || (*weapon_id == 0xFF && *clip_ammo == -1) {
-                    self.current_weapon = None;
                 }
+                // Nothing takes `m_pWeapon` away again (client.dll 0x100462a0): without a weapon
+                // the hide flags or the missing suit clear the ammo and the crosshair.
             }
             CsUserMsg::AmmoX { ammo_id, amount } => {
                 self.ammo.insert(*ammo_id, *amount);
@@ -1118,7 +1151,9 @@ impl HudState {
                 headshot,
                 weapon,
             } => {
-                self.died.insert(*victim_id, now);
+                self.died.insert(*victim_id, stamp);
+                let team = |id: &u8| self.players.get(id).map_or(0, PlayerScore::team_number);
+                let (killer_team, victim_team) = (team(killer_id), team(victim_id));
                 if *victim_id != 0 {
                     // client.dll 0x10031ef0: dead, without the bomb and the kit.
                     let row = self.player_row(*victim_id);
@@ -1131,6 +1166,9 @@ impl HudState {
                         victim: *victim_id,
                         headshot: *headshot,
                         weapon: weapon.clone(),
+                        killer_team,
+                        victim_team,
+                        ..DeathNotice::default()
                     },
                 );
             }
@@ -1317,7 +1355,7 @@ impl HudState {
                     if self.damage_history.len() >= 8 {
                         self.damage_history.pop_front();
                     }
-                    self.damage_history.push_back((d, now));
+                    self.damage_history.push_back((d, stamp));
                 }
             }
             CsUserMsg::HudText { text, style } | CsUserMsg::HudTextPro { text, style } => {
@@ -1333,7 +1371,7 @@ impl HudState {
                     } else {
                         HudTextSource::HudTextArgs
                     },
-                    received_at: now,
+                    received_at: stamp,
                 });
             }
             CsUserMsg::HudTextArgs { text, style, args } => {
@@ -1345,7 +1383,7 @@ impl HudState {
                     args: args.clone(),
                     style: *style,
                     source: HudTextSource::HudTextArgs,
-                    received_at: now,
+                    received_at: stamp,
                 });
             }
             CsUserMsg::AllowSpec(allow) => {
@@ -1405,7 +1443,7 @@ impl HudState {
                 flash,
             } => {
                 self.scenario_seq = self.scenario_seq.wrapping_add(1);
-                self.scenario_received_at = now;
+                self.scenario_received_at = stamp;
                 self.scenario = active.then(|| ScenarioIcon {
                     sprite: sprite.clone(),
                     alpha: *alpha,
@@ -1429,36 +1467,7 @@ impl HudState {
             CsUserMsg::ReceiveW(weather) => {
                 self.weather = *weather;
             }
-            CsUserMsg::Brass { .. } => {}
-            CsUserMsg::ClCorpse {
-                model,
-                origin,
-                angles,
-                time_diff,
-                sequence,
-                body,
-                team,
-                player_id,
-            } => {
-                if self.corpses.len() >= LOG_CAPACITY {
-                    self.corpses.remove(0);
-                }
-                self.corpses.push(CorpseRecord {
-                    model: model.clone(),
-                    origin: Vec3::new(
-                        origin[0] as f32 / 128.0,
-                        origin[1] as f32 / 128.0,
-                        origin[2] as f32 / 128.0,
-                    ),
-                    angles: *angles,
-                    delay: *time_diff as f32 / 100.0,
-                    sequence: *sequence,
-                    body: *body,
-                    team: *team,
-                    player_id: *player_id,
-                    spawn_time: now,
-                });
-            }
+            CsUserMsg::Brass { .. } | CsUserMsg::ClCorpse { .. } => {}
             // `ResetHUD` starts a life over: what is drawn from the last one goes. The money is 0
             // until the server sends it (client.dll 0x100456b0); health and ammo stay (assumption).
             CsUserMsg::ResetHud => {
@@ -1498,13 +1507,6 @@ impl HudState {
                 }
                 self.hud_texts.clear();
                 self.te_text_messages.clear();
-            }
-            // `HLTV(0, 0)` is CS 1.6's `NewRound` broadcast; clear round-scoped corpses cleanly.
-            CsUserMsg::Hltv {
-                client: 0,
-                flags: 0,
-            } => {
-                self.corpses.clear();
             }
             CsUserMsg::ViewMode
             | CsUserMsg::GameTitle(_)
@@ -1583,6 +1585,10 @@ impl FxWorld for EntityWorld<'_> {
     fn point_solid(&self, point: Vec3) -> bool {
         self.0.world.point_solid(point)
     }
+
+    fn in_view(&self, model: &ModelRef, origin: Vec3) -> bool {
+        self.0.world.in_view(model, origin)
+    }
 }
 
 /// The state the effect modules build up from the svc stream.
@@ -1611,8 +1617,6 @@ pub struct ClientEffects {
     /// The attachments of the local player's view model as it was last drawn. The shell of the
     /// next shot leaves from one of them.
     pub gun_attachments: Option<[Vec3; 4]>,
-    /// `cl_corpsestay` lifetime in seconds (default `600.0`).
-    pub corpse_stay: f64,
     /// Earliest client time for the next Geiger counter click.
     geiger_next_time: f64,
     /// The last time [`ClientEffects::update`] ran, for the frame time of the next.
@@ -1638,7 +1642,6 @@ impl Default for ClientEffects {
             max_shells: 120,
             shell_times: VecDeque::new(),
             gun_attachments: None,
-            corpse_stay: 600.0,
             geiger_next_time: 0.0,
             last_update: None,
             cleared: 0,
@@ -1663,7 +1666,7 @@ impl ClientEffects {
 
     /// Update `cl_corpsestay` corpse retention duration in seconds.
     pub fn set_corpse_stay(&mut self, secs: f64) {
-        self.corpse_stay = secs;
+        self.tempents.corpse_stay = secs;
     }
 
     /// Forgets the effects of the map that ended (`CL_ClearEffects`); the HUD state stays.
@@ -1799,6 +1802,37 @@ impl ClientEffects {
                         &mut self.rng,
                     );
                 }
+                if let CsUserMsg::ClCorpse {
+                    model,
+                    origin,
+                    angles,
+                    time_diff,
+                    sequence,
+                    body,
+                    team,
+                    player_id,
+                } = decoded
+                {
+                    let stay = self.tempents.corpse_stay;
+                    let corpse = Corpse {
+                        model: model.clone(),
+                        path: None,
+                        team: *team,
+                        player_id: *player_id,
+                        sequence: i32::from(*sequence),
+                        animtime: env.time + f64::from(*time_diff) / 100.0,
+                        stay_until: self.hud.clock.unwrap_or(env.time) + stay,
+                    };
+                    self.tempents.spawn_corpse(
+                        corpse,
+                        Vec3::from_array(origin.map(|v| v as f32 / 128.0)),
+                        *angles,
+                        *body,
+                        stay,
+                        env.world,
+                        env.time,
+                    );
+                }
                 self.hud.handle(msg, env.time);
             }
             _ => {}
@@ -1857,7 +1891,6 @@ impl ClientEffects {
                 EventFx::Vehicle(command) => self.sounds.push(command.clone()),
                 EventFx::DecalReset => {
                     self.tempents.clear_round();
-                    self.hud.corpses.clear();
                 }
                 EventFx::CreateSmoke { first: true, args } => {
                     self.tempents.spawn_smoke_clouds_ex(
@@ -1889,7 +1922,7 @@ impl ClientEffects {
             }
         }
         self.step_geiger_at(env.time, env.local_player, env.local_origin);
-        self.hud.prune_corpses(env.time, self.corpse_stay);
+        self.hud.drawn(env.time);
         fired
     }
 
@@ -2533,6 +2566,74 @@ mod tests {
         assert_eq!(fx.tempents.active().len(), 5);
     }
 
+    /// `gHUD.m_flTime` is the time of the last picture; what counts down on the screen starts there.
+    #[test]
+    fn messages_count_from_the_last_picture() {
+        let precache = crate::precache::PrecacheTables::default();
+        let entities = BTreeMap::new();
+        let mut env = FxEnv::new(1.0, &precache, &entities, &NoWorld);
+        let mut fx = ClientEffects::with_seed(1);
+        fx.update(&env, 800.0);
+        env.time = 1.05;
+        let death = CsUserMsg::DeathMsg {
+            killer_id: 0,
+            victim_id: 2,
+            headshot: false,
+            weapon: "ak47".into(),
+        };
+        fx.handle(&um("DeathMsg", death), &env);
+        fx.handle(&um("RoundTime", CsUserMsg::RoundTime(90)), &env);
+        assert_eq!(fx.hud.died[&2], 1.0);
+        assert_eq!(fx.hud.round_time_at, 1.05);
+        fx.update(&env, 800.0);
+        assert_eq!(fx.hud.message_time, 1.0);
+        env.time = 1.1;
+        fx.update(&env, 800.0);
+        assert_eq!(fx.hud.message_time, 1.05);
+    }
+
+    #[test]
+    fn a_kill_keeps_the_teams_and_names_of_its_time() {
+        let mut h = HudState::default();
+        let say = |h: &mut HudState, name: &str, msg| h.handle(&um(name, msg), 0.0);
+        let info = |player_id, team: &str| CsUserMsg::TeamInfo {
+            player_id,
+            team_name: team.into(),
+        };
+        let kill = || CsUserMsg::DeathMsg {
+            killer_id: 1,
+            victim_id: 2,
+            headshot: false,
+            weapon: "ak47".into(),
+        };
+        // `ScoreInfo` does not name the team, a spectator has no colour.
+        let score = CsUserMsg::ScoreInfo {
+            player_id: 1,
+            frags: 0,
+            deaths: 0,
+            class_id: 0,
+            team_id: 2,
+        };
+        say(&mut h, "ScoreInfo", score);
+        say(&mut h, "TeamInfo", info(2, "SPECTATOR"));
+        say(&mut h, "DeathMsg", kill());
+        say(&mut h, "TeamInfo", info(1, "CT"));
+        say(&mut h, "TeamInfo", info(2, "TERRORIST"));
+        say(&mut h, "DeathMsg", kill());
+        let teams: Vec<_> = h
+            .deaths
+            .iter()
+            .map(|d| (d.killer_team, d.victim_team))
+            .collect();
+        assert_eq!(teams, [(0, 0), (2, 1)]);
+        let names = BTreeMap::from([(0, "a".to_string())]);
+        let kill = h.deaths.pop_back().unwrap().named(&names);
+        assert_eq!(
+            (kill.killer_name, kill.victim_name),
+            (Some("a".into()), None)
+        );
+    }
+
     fn server_info() -> SvcMessage {
         SvcMessage::ServerInfo(Box::new(cs_proto48::messages::ServerInfoMsg {
             protocol: 48,
@@ -2581,7 +2682,7 @@ mod tests {
         let entities = BTreeMap::new();
         let env = FxEnv::new(1.0, &precache, &entities, &NoWorld);
         let mut fx = ClientEffects::with_seed(1);
-        fx.hud.handle(
+        fx.handle(
             &um(
                 "ClCorpse",
                 CsUserMsg::ClCorpse {
@@ -2595,9 +2696,9 @@ mod tests {
                     player_id: 2,
                 },
             ),
-            0.0,
+            &env,
         );
-        assert_eq!(fx.hud.corpses.len(), 1);
+        assert_eq!(fx.tempents.corpses_mut().count(), 1);
         fx.events.queue(
             crate::events::fev::SERVER,
             1,
@@ -2607,7 +2708,7 @@ mod tests {
             Vec3::ZERO,
         );
         fx.update(&env, 800.0);
-        assert!(fx.hud.corpses.is_empty());
+        assert_eq!(fx.tempents.corpses_mut().count(), 0);
     }
 
     #[test]
@@ -2816,7 +2917,7 @@ mod tests {
             ),
             0.0,
         );
-        assert!(h.current_weapon.is_none());
+        assert_eq!(h.current_weapon.unwrap().weapon_id, 16);
     }
 
     #[test]

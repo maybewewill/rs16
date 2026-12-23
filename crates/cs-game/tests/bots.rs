@@ -219,33 +219,119 @@ fn bots_move_and_shoot_an_enemy() {
     );
 }
 
+/// `BuyState` (mp.dll `0x1001204d`): a bot with no enemy in sight stands at its spawn point for
+/// 2 s, and only then buys.
+#[test]
+fn a_bot_stands_still_for_two_seconds_and_then_buys() {
+    let mut b = bot_bench("300 0 36", "-300 0 36", 8);
+    let _ = b.server.console_command("mp_startmoney 5000");
+    let _ = b.server.console_command("bot_add_t");
+    let look = |b: &mut Bench| -> (i32, Vec3) {
+        b.run(|game, eng| {
+            let s = (0..eng.max_clients())
+                .find(|&s| eng.is_fake_client(s))
+                .expect("a bot");
+            let p = game.state().players[usize::from(s)].as_ref().unwrap();
+            (p.money, eng.ent(eng.client_edict(s)).unwrap().origin)
+        })
+    };
+    b.step(20);
+    let (_, start) = look(&mut b);
+    b.step(160);
+    let (money, origin) = look(&mut b);
+    assert_eq!(money, 5000, "nothing is bought in the first 2 s");
+    assert!(
+        origin.truncate().distance(start.truncate()) < 0.1,
+        "{start} -> {origin}"
+    );
+    b.step(50);
+    assert!(look(&mut b).0 < 5000, "the bot buys after 2 s");
+}
+
+/// The seconds (after the start of the bench) at which the only bot got a primary weapon and at
+/// which it got armour.
+fn buy_times(b: &mut Bench, frames: usize) -> (Option<f64>, Option<f64>) {
+    let (mut weapon, mut armour) = (None, None);
+    for _ in 0..frames {
+        b.step(1);
+        let (now, has_primary, armor) = b.run(|game, eng| {
+            let s = (0..eng.max_clients())
+                .find(|&s| eng.is_fake_client(s))
+                .expect("a bot");
+            let p = game.state().players[usize::from(s)].as_ref().unwrap();
+            let has_primary = game.weapons_mask(s).is_some_and(|(_, primary)| primary);
+            (eng.time(), has_primary || p.owns_shield, p.armor)
+        });
+        if has_primary {
+            weapon.get_or_insert(now);
+        }
+        if armor > 0.0 {
+            armour.get_or_insert(now);
+        }
+    }
+    (weapon, armour)
+}
+
+/// `BuyState::OnUpdate` (mp.dll `0x10012020`): one try every 0.2 s. A bot that bought a weapon its
+/// profile prefers looks at it at the next try and buys the rest at the one after.
+#[test]
+fn a_bot_buys_its_preferred_weapon_first_and_the_rest_later() {
+    let mut b = bot_bench("300 0 36", "-300 0 36", 8);
+    let _ = b.server.console_command("mp_startmoney 16000");
+    let _ = b.server.console_command("bot_add_t");
+    let (weapon, armour) = buy_times(&mut b, 600);
+    let (weapon, armour) = (weapon.expect("a weapon"), armour.expect("armour"));
+    assert!(
+        (0.38..0.75).contains(&(armour - weapon)),
+        "weapon {weapon}, armour {armour}"
+    );
+}
+
+/// With every weapon forbidden a bot gives up at its seventh try and buys armour.
+#[test]
+fn a_bot_without_an_allowed_weapon_tries_seven_times() {
+    let mut b = bot_bench("300 0 36", "-300 0 36", 8);
+    let _ = b.server.console_command("mp_startmoney 16000");
+    let _ = b.server.console_command("bot_knives_only");
+    let _ = b.server.console_command("bot_add_t");
+    let start = b.run(|_, eng| eng.time());
+    let (weapon, armour) = buy_times(&mut b, 900);
+    assert_eq!(weapon, None);
+    let armour = armour.expect("armour") - start;
+    assert!((3.2..6.5).contains(&armour), "armour after {armour} s");
+}
+
 #[test]
 fn bots_buy_at_round_start() {
     let mut b = bot_bench("300 0 36", "-300 0 36", 8);
     let _ = b.server.console_command("mp_startmoney 5000");
     let _ = b.server.console_command("bot_add_t");
     let _ = b.server.console_command("bot_add_ct");
-    // Step past initial spawn + buy ticks while bots stand at their spawn points (within OLD buy radius).
-    b.step(80);
-
-    let bought: Vec<(Team, i32, f32, bool)> = b.run(|game, eng| {
-        let vm_usp = eng.model_index("models/v_usp.mdl");
-        let vm_glock = eng.model_index("models/v_glock18.mdl");
-        let vm_knife = eng.model_index("models/v_knife.mdl");
-        (0..eng.max_clients())
-            .filter(|&s| eng.is_fake_client(s))
-            .map(|s| {
-                let p = game.state().players[usize::from(s)].as_ref().unwrap();
-                let v = eng.ent(eng.client_edict(s)).unwrap();
-                let bought_gear = p.owns_shield
-                    || (v.viewmodel != 0
-                        && Some(v.viewmodel) != vm_usp
-                        && Some(v.viewmodel) != vm_glock
-                        && Some(v.viewmodel) != vm_knife);
-                (p.team, p.money, p.armor, bought_gear)
-            })
-            .collect()
-    });
+    // `BuyState` waits 2 s first (mp.dll 0x1001204d) and needs some tries of 0.2 s each: how each
+    // bot stands when it has a weapon and armour, or at the end.
+    let mut seen: Vec<(u8, (Team, i32, f32, bool))> = Vec::new();
+    for _ in 0..70 {
+        b.step(10);
+        let now: Vec<(u8, (Team, i32, f32, bool))> = b.run(|game, eng| {
+            (0..eng.max_clients())
+                .filter(|&s| eng.is_fake_client(s))
+                .map(|s| {
+                    let p = game.state().players[usize::from(s)].as_ref().unwrap();
+                    let gear =
+                        p.owns_shield || game.weapons_mask(s).is_some_and(|(_, primary)| primary);
+                    (s, (p.team, p.money, p.armor, gear))
+                })
+                .collect()
+        });
+        for (slot, state) in now {
+            match seen.iter_mut().find(|(s, _)| *s == slot) {
+                Some((_, (_, _, armor, gear))) if *gear && *armor > 0.0 => {}
+                Some((_, kept)) => *kept = state,
+                None => seen.push((slot, state)),
+            }
+        }
+    }
+    let bought: Vec<_> = seen.into_iter().map(|(_, state)| state).collect();
     assert_eq!(bought.len(), 2);
     for (team, money, armor, has_bought_primary) in bought {
         assert!(

@@ -231,13 +231,7 @@ impl Bench {
             actions: Vec::new(),
             precache_events: events.iter().map(|e| e.to_string()).collect(),
         };
-        let mut server = Server::new(
-            cfg,
-            map,
-            rig,
-            DeltaRegistry::cs16_default(),
-            CVarRegistry::new_with_defaults(),
-        );
+        let mut server = Server::new(cfg, map, rig, DeltaRegistry::cs16_default(), probe_cvars());
         let mut hub = LoopbackHub::new();
         let endpoint = hub.connect();
         let cfg = ProbeConfig {
@@ -363,6 +357,14 @@ impl Bench {
             })
             .collect()
     }
+}
+
+/// The default settings, without the check of the clients' files: a probe has none
+/// (`ConsistencyPolicy::Refuse`).
+pub fn probe_cvars() -> CVarRegistry {
+    let mut cvars = CVarRegistry::new_with_defaults();
+    cvars.set("mp_consistency", "0");
+    cvars
 }
 
 pub fn entity(pairs: &[(&str, &str)]) -> Entity {

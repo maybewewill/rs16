@@ -135,8 +135,6 @@ pub struct ClientEntity {
     pub prevstate: GoldSrcEntityState,
     /// `curstate.msg_time`: the server time of the packet `curstate` came in.
     pub cur_msg_time: f32,
-    /// `prevstate.msg_time`.
-    pub prev_msg_time: f32,
     /// `curstate.messagenum`: the sequence of the packet `curstate` came in (0: never).
     pub messagenum: u32,
     pub latched: Latched,
@@ -160,7 +158,6 @@ impl ClientEntity {
             curstate: GoldSrcEntityState::default(),
             prevstate: GoldSrcEntityState::default(),
             cur_msg_time: 0.0,
-            prev_msg_time: 0.0,
             messagenum: 0,
             latched: Latched::default(),
             ph: [PositionHistory::default(); HISTORY_MAX],
@@ -177,22 +174,15 @@ impl ClientEntity {
         self.curstate.starttime != 0.0 && self.curstate.impacttime != 0.0
     }
 
-    /// `CL_UpdatePositions`: stores the current state in the interpolation ring.
-    ///
-    /// Quirk kept from the source (its comment: "for some reason, this sometimes still may
-    /// happen"): an animtime that goes backwards is replaced by the previous one plus the time
-    /// between the two server messages.
+    /// `CL_UpdatePositions` (hw.dll `0x101a0ce0`): stores the current state in the interpolation
+    /// ring.
     pub fn update_positions(&mut self) {
-        let prev = self.ph[(self.current_position & HISTORY_MASK) as usize];
         self.current_position = (self.current_position + 1) & HISTORY_MASK;
-        let ph = &mut self.ph[self.current_position as usize];
-        ph.origin = self.curstate.origin;
-        ph.angles = self.curstate.angles;
-        ph.animtime = self.curstate.animtime;
-        if ph.animtime < prev.animtime {
-            let diff = (self.cur_msg_time - self.prev_msg_time).max(0.0);
-            ph.animtime = prev.animtime + diff;
-        }
+        self.ph[self.current_position as usize] = PositionHistory {
+            animtime: self.curstate.animtime,
+            origin: self.curstate.origin,
+            angles: self.curstate.angles,
+        };
     }
 
     /// `CL_ResetPositions`: forgets the history after a teleport and starts it again from the
@@ -223,7 +213,6 @@ impl ClientEntity {
             self.latched.prevcontroller = self.curstate.controller;
             self.latched.resets = self.latched.resets.wrapping_add(1);
             self.prevstate = self.curstate.clone();
-            self.prev_msg_time = self.cur_msg_time;
         }
         self.latched.prevanimtime = mtime as f32;
         self.curstate.animtime = mtime as f32;
@@ -253,8 +242,8 @@ impl ClientEntity {
 /// `CL_CompareTimestamps` (in hw.dll `0x1019fd20`): whether two animtimes are the same to within
 /// a millisecond.
 fn compare_timestamps(t1: f32, t2: f32) -> bool {
-    let i1 = (t1 * 1000.0) as i32;
-    let i2 = (t2 * 1000.0) as i32;
+    let i1 = (f64::from(t1) * 1000.0) as i32;
+    let i2 = (f64::from(t2) * 1000.0) as i32;
     i1.wrapping_sub(i2).wrapping_abs() <= 1
 }
 
@@ -389,7 +378,6 @@ impl EntityStore {
 
             // Shuffle the states.
             ent.prevstate = std::mem::replace(&mut ent.curstate, new_state);
-            ent.prev_msg_time = ent.cur_msg_time;
             ent.cur_msg_time = cx.mtime as f32;
             ent.messagenum = cx.parsecount;
 
@@ -422,7 +410,7 @@ fn process_entity_update(
     ent.index = ent.curstate.number;
 
     if ent.curstate.entity_type & ENTITY_NORMAL != 0 {
-        normalize_angles(&mut ent.curstate.angles);
+        ent.curstate.angles = normalize_angles(ent.curstate.angles);
     }
 
     // The source's own remark: follow entities come with a null origin, and the origin of
@@ -452,8 +440,10 @@ fn process_entity_update(
         ent.update_positions();
     }
 
-    // "g-cont. it should be done for all the players?"
-    if ent.player && !cx.settings.compute_studio_lerp {
+    // hw.dll `0x1019fd20`: after the history took the pitch as it came. So other players, which
+    // are drawn from the history, have the pitch of the server; the own body and one that the
+    // server froze have this.
+    if ent.player {
         ent.curstate.angles.x /= -3.0;
     }
 
@@ -474,15 +464,21 @@ fn reset_latched_state(ent: &mut ClientEntity, cx: &ProcessContext<'_>) {
     }
 }
 
-/// `COM_NormalizeAngles`.
-fn normalize_angles(angles: &mut Vec3) {
-    for a in [&mut angles.x, &mut angles.y, &mut angles.z] {
-        if *a > 180.0 {
-            *a -= 360.0;
-        } else if *a < -180.0 {
-            *a += 360.0;
+/// `VectorNormalizeAngles` (hw.dll `0x101b8cb0`): each angle into -180 to 180.
+///
+/// Quirk kept: a whole turn is taken off or added even when the remainder is small already, so
+/// 370 becomes -350.
+pub(crate) fn normalize_angles(angles: Vec3) -> Vec3 {
+    let wrap = |a: f32| {
+        if a > 180.0 {
+            a % 360.0 - 360.0
+        } else if a < -180.0 {
+            a % 360.0 + 360.0
+        } else {
+            a
         }
-    }
+    };
+    Vec3::new(wrap(angles.x), wrap(angles.y), wrap(angles.z))
 }
 
 #[cfg(test)]
@@ -593,17 +589,9 @@ mod tests {
     }
 
     #[test]
-    fn a_backwards_animtime_is_repaired() {
-        let mut e = ClientEntity::new(7);
-        e.curstate.animtime = 2.0;
-        e.prev_msg_time = 1.0;
-        e.cur_msg_time = 1.1;
-        e.update_positions();
-        e.curstate.animtime = 1.5;
-        e.prev_msg_time = 1.1;
-        e.cur_msg_time = 1.2;
-        e.update_positions();
-        let ph = e.ph[(e.current_position & HISTORY_MASK) as usize];
-        assert!((ph.animtime - 2.1).abs() < 1e-5);
+    fn angles_come_into_half_a_turn() {
+        let a = normalize_angles(Vec3::new(190.0, -270.0, 180.0));
+        assert_eq!(a, Vec3::new(-170.0, 90.0, 180.0));
+        assert_eq!(normalize_angles(Vec3::new(370.0, 0.0, 0.0)).x, -350.0);
     }
 }

@@ -61,9 +61,10 @@ fn connected_player_waits_unassigned() {
     assert_ne!(v.flags & FL_CLIENT, 0);
     assert_ne!(v.flags & FL_SPECTATOR, 0);
     assert!(!moved);
-    // It stands at a counter-terrorist spawn point (the first, which the join used), looking
+    // It stands at a counter-terrorist spawn point (the last of the list, see
+    // `a_player_without_a_team_stands_at_the_next_or_the_last_counter_terrorist_point`), looking
     // where the point looks, with the standing view offset.
-    assert_eq!(v.origin, Vec3::new(100.0, 0.0, 1.0));
+    assert_eq!(v.origin, Vec3::new(300.0, 0.0, 1.0));
     // `v_angle` is zero at the join (`ClientPutInServer`: the spawn-point path leaves it); the
     // probe takes the forced view (`svc_setangle`) only with the update after this frame.
     assert_eq!((v.angles.y, v.v_angle), (90.0, Vec3::ZERO));
@@ -107,8 +108,8 @@ fn spawned_player_has_regamedll_defaults() {
     );
     assert_eq!(v.view_ofs, Vec3::new(0.0, 0.0, 17.0));
     // `GetPlayerSpawnSpot`: one unit above the point, at its angles, view angles cleared. The
-    // join took the first counter-terrorist point, so this is the next one.
-    assert_eq!(v.origin, Vec3::new(300.0, 0.0, 1.0));
+    // join took the last counter-terrorist point, so this is the first one.
+    assert_eq!(v.origin, Vec3::new(100.0, 0.0, 1.0));
     assert_eq!(v.angles.y, 90.0);
     assert_eq!(v.v_angle, Vec3::ZERO);
     assert_eq!(v.fixangle, 1);
@@ -487,7 +488,7 @@ fn client_data_reflects_the_player() {
     assert_eq!(data.fov, 90.0);
     assert_eq!(data.deadflag, DEAD_NO);
     assert_eq!(data.view_ofs.z, 17.0);
-    assert_eq!(data.origin, Vec3::new(300.0, 0.0, 1.0));
+    assert_eq!(data.origin, Vec3::new(100.0, 0.0, 1.0));
     assert_eq!(data.waterlevel, 0);
     // The suit bit `PlayerSpawn` sets, nothing else yet.
     assert_eq!(data.weapons, 1 << 31);
@@ -789,6 +790,79 @@ fn a_death_sends_its_messages_in_the_order_of_killed() {
     assert_eq!(names[3..6], ["Health", "CurWeapon", "SetFOV"]);
 }
 
+/// `Killed` zeroes `m_iFOV` and `m_iClientFOV` (mp.dll `0x10099bab`), and the C4 that falls
+/// deploys the next weapon, which sets 90: HLDS sends `SetFOV 90` and every weapon once more
+/// (cs-probe script "rounds"). Without the bomb nothing follows `SetFOV 0`.
+#[test]
+fn the_death_of_the_bomb_carrier_sends_the_fov_and_the_weapons_again() {
+    for bomb in [true, false] {
+        let mut b = Bench::stub(stub_spawns());
+        common::join(&mut b, 0, 1, 1);
+        b.step(20);
+        if bomb {
+            b.run(|game, eng| assert!(game.test_give_c4(eng, 0)));
+        }
+        b.step(20);
+        b.probe.clear_messages();
+        b.run(|game, eng| game.client_command(eng, 0, &["kill".to_string()]));
+        b.step(3);
+        let got: Vec<CsUserMsg> = b
+            .messages()
+            .into_iter()
+            .filter(|m| matches!(m, CsUserMsg::SetFov(_) | CsUserMsg::CurWeapon { .. }))
+            .collect();
+        let weapon = |is_active, weapon_id, clip_ammo| CsUserMsg::CurWeapon {
+            is_active,
+            weapon_id,
+            clip_ammo,
+        };
+        let mut want = vec![weapon(false, 0xFF, -1), CsUserMsg::SetFov(0)];
+        if bomb {
+            want.extend([
+                CsUserMsg::SetFov(90),
+                weapon(true, 17, 20),
+                weapon(false, 29, -1),
+            ]);
+        }
+        want.push(weapon(false, 0, 0));
+        assert_eq!(got, want, "bomb: {bomb}");
+    }
+}
+
+/// A player that respawns gets its new health on the scoreboard at once (`RemoveAllItems` calls
+/// `UpdateClientData` at the very time `Spawn` set the timer to, so only the change goes out) and
+/// the pair of the five second timer with the next command: HLDS sends both at every restart
+/// (cs-probe script "round_vip_dead"). Several rounds, as the times are rounded to floats.
+#[test]
+fn a_respawn_sends_the_scoreboard_health_twice() {
+    let mut b = Bench::stub(stub_spawns());
+    common::join(&mut b, 0, 1, 1);
+    b.step(20);
+    for round in 0..8 {
+        b.run(|game, eng| game.damage_player(eng, 0, None, 500.0, dmg::BULLET));
+        b.step(23 + round);
+        b.probe.clear_messages();
+        b.run(|game, eng| game.restart_round_now(eng));
+        b.step(4);
+        let got: Vec<CsUserMsg> = b
+            .messages()
+            .into_iter()
+            .filter(|m| matches!(m, CsUserMsg::HealthInfo { .. } | CsUserMsg::Account { .. }))
+            .collect();
+        assert!(
+            matches!(
+                got[..],
+                [
+                    CsUserMsg::HealthInfo { health: 100, .. },
+                    CsUserMsg::HealthInfo { health: 100, .. },
+                    CsUserMsg::Account { .. }
+                ]
+            ),
+            "round {round}: {got:?}"
+        );
+    }
+}
+
 /// The player's entity state carries `colormap`, `friction`, `gravity` and `blending` from its
 /// edict: the engine sets the colormap to the edict number when the player is put in the
 /// server, `Spawn` sets friction and gravity, the animation sets the blending every frame
@@ -895,34 +969,27 @@ fn a_corpse_hit_in_the_arm_flies_along_the_attackers_aim() {
 }
 
 #[test]
-fn cheats_notarget_and_fly_and_mirrordamage_and_motd() {
+fn engine_cheats_do_nothing_and_mirrordamage_and_motd() {
     let mut b = Bench::stub(stub_spawns());
     b.enter_second_client();
 
-    // Without sv_cheats, notarget and fly are refused.
+    // HLDS (cs-probe script `cheats`): nothing, with `sv_cheats 1` too, for `deathmatch` is 1.
     b.run(|game, eng| {
         game.spawn_player(eng, 0, Team::Ct, 0);
         game.spawn_player(eng, 1, Team::Ct, 1);
-        game.client_command(eng, 0, &["notarget".to_string()]);
-        game.client_command(eng, 0, &["fly".to_string()]);
-        let v = eng.ent(eng.client_edict(0)).unwrap();
-        assert_eq!(v.flags & cs_engine::consts::FL_NOTARGET, 0);
-        assert_eq!(v.movetype, MOVETYPE_WALK);
     });
-
-    let _ = b.server.console_command("sv_cheats 1");
-    b.run(|game, eng| {
-        game.client_command(eng, 0, &["notarget".to_string()]);
-        game.client_command(eng, 0, &["fly".to_string()]);
-        let v = eng.ent(eng.client_edict(0)).unwrap();
-        assert_ne!(v.flags & cs_engine::consts::FL_NOTARGET, 0);
-        assert_eq!(v.movetype, cs_engine::consts::MOVETYPE_FLY);
-        game.client_command(eng, 0, &["fly".to_string()]);
-        assert_eq!(
-            eng.ent(eng.client_edict(0)).unwrap().movetype,
-            MOVETYPE_WALK
-        );
-    });
+    for cheats in ["sv_cheats 0", "sv_cheats 1"] {
+        let _ = b.server.console_command(cheats);
+        b.run(|game, eng| {
+            for command in ["god", "notarget", "fly", "noclip"] {
+                game.client_command(eng, 0, &[command.to_string()]);
+                let v = eng.ent(eng.client_edict(0)).unwrap();
+                let flags = cs_engine::consts::FL_NOTARGET | cs_engine::consts::FL_GODMODE;
+                assert_eq!(v.flags & flags, 0, "{command}");
+                assert_eq!(v.movetype, MOVETYPE_WALK, "{command}");
+            }
+        });
+    }
 
     // mp_mirrordamage reflects a fraction of teammate damage back to attacker under friendlyfire.
     let _ = b.server.console_command("mp_friendlyfire 1");
@@ -945,4 +1012,48 @@ fn cheats_notarget_and_fly_and_mirrordamage_and_motd() {
         matches!(motd_out, cs_engine::ConsoleOutcome::Output(ref s) if s.contains("Welcome to cs16-rs")),
         "{motd_out:?}"
     );
+}
+
+/// A player without a team takes the first `info_player_deathmatch`, which counts as the last point
+/// of the counter-terrorists. The next search starts from that entity: it finds the next
+/// `info_player_start` by edict number or, when they are all before it, the last of them
+/// (mp.dll `0x100b8501`). HLDS on cs_italy, whose list ends with -1056 -1976, puts a new player
+/// there and the counter-terrorist it becomes on the first point of the list.
+#[test]
+fn a_player_without_a_team_stands_at_the_next_or_the_last_counter_terrorist_point() {
+    let ct = |x: &str| spawn_at("info_player_start", &format!("{x} 0 0"));
+    let t = |x: &str| spawn_at("info_player_deathmatch", &format!("{x} 0 0"));
+    for (points, connected, joined) in [
+        (
+            vec![ct("100"), ct("300"), ct("500"), t("-100"), t("-300")],
+            500.0,
+            [100.0, 300.0],
+        ),
+        (
+            vec![ct("100"), t("-100"), ct("300"), ct("500"), t("-300")],
+            300.0,
+            [500.0, 100.0],
+        ),
+        (
+            vec![t("-100"), t("-300"), ct("100"), ct("300"), ct("500")],
+            100.0,
+            [300.0, 500.0],
+        ),
+    ] {
+        let mut map = vec![entity(&[("classname", "worldspawn")])];
+        map.extend(points);
+        let mut b = Bench::stub(map);
+        let x = b.run(|_, eng| eng.ent(eng.client_edict(0)).unwrap().origin.x);
+        assert_eq!(x, connected);
+        let picks = b.run(|game, eng| {
+            let me = eng.client_edict(0);
+            [(); 2].map(|()| {
+                let team = cs_assets::bsp::SpawnTeam::CounterTerrorist;
+                let spot =
+                    cs_game::world::select_spawn_point(game.state_mut(), eng, me, team).unwrap();
+                eng.ent(spot).unwrap().origin.x
+            })
+        });
+        assert_eq!(picks, joined);
+    }
 }

@@ -60,8 +60,12 @@ pub(crate) const ITEM_KILL_DELAY: f32 = 300.0;
 const ITEM_FLAG_CUSTOM: i32 = ITEM_FLAG_NOFIREUNDERWATER | ITEM_FLAG_EXHAUST_SECONDARYAMMO;
 /// The most a client's command argument is looked at.
 const MAX_COMMAND_NAME: usize = 64;
-/// How often a weapon box looks at itself (to grow its touch box once it lies on the ground).
-const BOX_THINK_INTERVAL: f64 = 0.1;
+/// `CWeaponBox::SetObjectCollisionBox` (mp.dll 0x100c0d60): the box around `origin` in which a
+/// player touches a weapon box, in the air as on the ground. Its size stays zero.
+const WEAPON_BOX_REACH: (Vec3, Vec3) = (Vec3::new(-16.0, -16.0, 0.0), Vec3::splat(16.0));
+/// `CBasePlayerItem::SetObjectCollisionBox` (mp.dll 0x100c0cd0): the same for a weapon on its own.
+pub(crate) const WEAPON_REACH: (Vec3, Vec3) =
+    (Vec3::new(-24.0, -24.0, 0.0), Vec3::new(24.0, 24.0, 16.0));
 
 // ---- the sign-on messages ----
 
@@ -1453,7 +1457,12 @@ pub(crate) fn create_weapon_box(
         v.movetype = MOVETYPE_TOSS;
         v.solid = SOLID_TRIGGER;
         v.velocity = velocity;
-        v.nextthink = now + BOX_THINK_INTERVAL;
+        v.nextthink = if id == WeaponId::C4 {
+            now + 1.0
+        } else {
+            now + f64::from(life_time)
+        };
+        v.collision_box = Some(WEAPON_BOX_REACH);
     }
     // `CWeaponBox::Spawn`.
     eng.set_size(ent, Vec3::ZERO, Vec3::ZERO);
@@ -1705,8 +1714,6 @@ pub(crate) struct WeaponBox {
     /// Where the packed `weapon_c4` lies: the dropper's origin when it was dropped. The weapon
     /// entity inside a box is not moved with it, and `InitHUD` reads its `pev->origin`.
     bomb_weapon_origin: Vec3,
-    /// The touch box has been grown (see [`WeaponBox::think`]).
-    widened: bool,
 }
 
 impl WeaponBox {
@@ -1719,7 +1726,6 @@ impl WeaponBox {
             is_bomb: false,
             next_bomb_think: 0.0,
             bomb_weapon_origin: Vec3::ZERO,
-            widened: false,
         }
     }
 
@@ -1773,19 +1779,9 @@ impl GameEntity for WeaponBox {
     }
 
     /// `CWeaponBox::Kill` at the end of its life (replaced by `CWeaponBox::BombThink` when
-    /// `is_bomb` so a dropped C4 never disappears); before landing, checks every tenth of a
-    /// second until on the ground, then widens the touch box to 32 by 32 by 16.
+    /// `is_bomb` so a dropped C4 never disappears).
     fn think(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
         let now = eng.time();
-        let on_ground = eng.ent(id).is_some_and(|v| v.flags & FL_ONGROUND != 0);
-        if on_ground && !self.widened {
-            self.widened = true;
-            eng.set_size(
-                id,
-                Vec3::new(-16.0, -16.0, 0.0),
-                Vec3::new(16.0, 16.0, 16.0),
-            );
-        }
         if self.is_bomb {
             if now >= self.next_bomb_think {
                 if let Some(origin) = eng.ent(id).map(|v| v.origin) {
@@ -1807,13 +1803,8 @@ impl GameEntity for WeaponBox {
                 }
                 self.next_bomb_think = now + 1.0;
             }
-            let next = if self.widened {
-                self.next_bomb_think
-            } else {
-                (now + BOX_THINK_INTERVAL).min(self.next_bomb_think)
-            };
             if let Some(v) = eng.ent_mut(id) {
-                v.nextthink = next;
+                v.nextthink = self.next_bomb_think;
             }
             return;
         }
@@ -1821,14 +1812,8 @@ impl GameEntity for WeaponBox {
             eng.remove_entity(id);
             return;
         }
-        // Looks every tenth of a second until it has landed, then sleeps until its end.
-        let next = if self.widened {
-            self.kill_time
-        } else {
-            (now + BOX_THINK_INTERVAL).min(self.kill_time)
-        };
         if let Some(v) = eng.ent_mut(id) {
-            v.nextthink = next;
+            v.nextthink = self.kill_time;
         }
     }
 
@@ -2475,6 +2460,7 @@ impl GameEntity for WorldWeapon {
         if let Some(v) = eng.ent_mut(id) {
             v.movetype = MOVETYPE_TOSS;
             v.solid = SOLID_BBOX;
+            v.collision_box = Some(WEAPON_REACH);
             v.nextthink = now + 0.1;
         }
         if let Some(model) = model {
@@ -2554,7 +2540,7 @@ impl GameEntity for WorldWeapon {
     }
 
     /// `FallThink` and, once the weapon is on the ground, `Materialize`: it lies flat, becomes a
-    /// trigger with the pickup box (48 by 48 by 16), and (multiplayer) is gone a second later.
+    /// trigger, and (multiplayer) is gone a second later.
     fn think(&mut self, _g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
         let now = eng.time();
         let Some(v) = eng.ent(id) else {
@@ -2586,11 +2572,9 @@ impl GameEntity for WorldWeapon {
             self.id,
             WeaponId::Knife | WeaponId::HeGrenade | WeaponId::Flashbang | WeaponId::SmokeGrenade
         );
-        eng.set_size(
-            id,
-            Vec3::new(-24.0, -24.0, 0.0),
-            Vec3::new(24.0, 24.0, 16.0),
-        );
+        if let Some(origin) = eng.ent(id).map(|v| v.origin) {
+            eng.set_origin(id, origin);
+        }
     }
 
     /// `DefaultTouch`: a living player takes the weapon when the rules let it; the entity goes.

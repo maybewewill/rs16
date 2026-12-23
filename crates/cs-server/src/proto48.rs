@@ -521,6 +521,7 @@ fn start(args: &[String]) -> Result<(), String> {
         }
     } else {
         let mut game = CsGame::new();
+        game.seed_random(fresh_seed());
         game.load_motd(&vfs);
         game.load_map_cycle(&vfs);
         game.enable_cvar_bot_quota();
@@ -2147,6 +2148,11 @@ fn apply_cli_options<G: GameDll>(server: &mut Server<G>, opts: &Options) {
 }
 
 /// Binds the socket (and optional HTTP/WebSocket host) and runs `game` on `map`.
+/// Another number at every call: `RandomState` has fresh keys in every process.
+fn fresh_seed() -> u32 {
+    std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0_u8) as u32
+}
+
 fn serve<G: GameDll + 'static>(
     opts: &Options,
     vfs: &Vfs,
@@ -2250,6 +2256,7 @@ fn serve<G: GameDll + 'static>(
 
     let initial_collision = map.collision_arc();
     let cfg = ServerConfig {
+        random_seed: fresh_seed(),
         hostname: opts.hostname.clone(),
         max_clients: opts.max_players,
         game_dir: opts

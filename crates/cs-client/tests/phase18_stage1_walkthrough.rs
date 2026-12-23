@@ -84,7 +84,7 @@ fn start_wired_local_cvars(
             .iter()
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect(),
-        ..LocalOptions::default()
+        ..LocalOptions::repeatable()
     };
     let mut game = LocalGame::start(vfs, map, &opts).expect("LocalGame::start");
     // The sign-on is half a second shorter since the client and the server share a frame; the
@@ -107,7 +107,7 @@ fn start_wired_local_cvars(
     conn.set_fx_world(Box::new(MapFxWorld::new(
         Some(Arc::clone(&coll)),
         Some(vfs.clone()),
-        view.names(),
+        view.fx_link(),
     )));
     (game, view, coll)
 }
@@ -280,6 +280,18 @@ fn join_team_and_spawn(game: &mut LocalGame, view: &mut ViewBuilder, team: u8, c
         if fv.alive {
             break;
         }
+    }
+}
+
+/// The buy zone counts from the second `HandleSignals` of a life, half a second after the spawn.
+fn wait_until_buying_works(game: &mut LocalGame, view: &mut ViewBuilder) {
+    for _ in 0..60 {
+        let _ = step_with_view(
+            game,
+            view,
+            Vec3::ZERO,
+            make_cmd(Vec3::ZERO, 0.0, 0.0, 0, 10),
+        );
     }
 }
 
@@ -601,6 +613,7 @@ fn step3_b42_keyboard_and_mouse_vgui2_buying() {
         &[("mp_startmoney", "16000"), ("mp_freezetime", "5")],
     );
     join_team_and_spawn(&mut game_t, &mut view_t, 1, 1);
+    wait_until_buying_works(&mut game_t, &mut view_t);
     assert_eq!(game_t.connection().fx().hud.money, 16000);
     let _ = game_t.connection_mut().fx_mut().sounds.drain();
 
@@ -719,6 +732,7 @@ fn step3_b42_keyboard_and_mouse_vgui2_buying() {
         &[("mp_startmoney", "16000"), ("mp_freezetime", "5")],
     );
     join_team_and_spawn(&mut game_ct, &mut view_ct, 2, 1);
+    wait_until_buying_works(&mut game_ct, &mut view_ct);
 
     let mut buy_ct = BuyClassTeamMenuUi::default();
     buy_ct.open_kind_fresh(VguiMenuKind::BuyRifles, true);
@@ -776,6 +790,7 @@ fn step4_silencers_and_scopes() {
         &[("mp_startmoney", "16000"), ("mp_freezetime", "0")],
     );
     join_team_and_spawn(&mut game, &mut view, 2, 1);
+    wait_until_buying_works(&mut game, &mut view);
 
     // 1. M4A1 silencer attach (`MOUSE2`) + wait 3.1s -> silenced idle (seq 0), fire (1..=3), reload (4).
     game.connection_mut().execute_local("m4a1");
@@ -1207,7 +1222,8 @@ fn step6_zbot_combat_and_crimson_blood_dust2_and_inferno() {
             0,
             &[
                 ("mp_startmoney", "16000"),
-                ("mp_freezetime", "2"),
+                // Longer than the 2 s a bot waits before it buys.
+                ("mp_freezetime", "4"),
                 ("bot_join_after_player", "0"),
             ],
         );
@@ -1216,12 +1232,12 @@ fn step6_zbot_combat_and_crimson_blood_dust2_and_inferno() {
         let _ = game.console("bot_difficulty 1");
         join_team_and_spawn(&mut game, &mut view, 2, 1);
 
-        // Give bots 2.5s to join, buy rifles in freeze time, and start rolling out.
+        // Bots buy 2 s after their spawn (mp.dll 0x1001204d); this is two rounds of it.
         let mut saw_bot_bought_rifle = false;
         let mut saw_bot_rollout_weapon = false;
         let mut saw_smooth_non_cardinal_velocity = false;
 
-        for _ in 0..380 {
+        for _ in 0..1100 {
             let _ = step_with_view(
                 &mut game,
                 &mut view,

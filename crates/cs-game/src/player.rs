@@ -47,9 +47,9 @@
 
 use cs_assets::bsp::SpawnTeam;
 use cs_engine::consts::{
-    FL_CLIENT, FL_DORMANT, FL_DUCKING, FL_FAKECLIENT, FL_INWATER, FL_NOTARGET, FL_ONGROUND,
-    FL_PROXY, FL_SPECTATOR, MOVETYPE_FLY, MOVETYPE_NOCLIP, MOVETYPE_NONE, MOVETYPE_TOSS,
-    MOVETYPE_WALK, SOLID_NOT, SOLID_SLIDEBOX,
+    FL_CLIENT, FL_DORMANT, FL_DUCKING, FL_FAKECLIENT, FL_INWATER, FL_ONGROUND, FL_PROXY,
+    FL_SPECTATOR, MOVETYPE_NOCLIP, MOVETYPE_NONE, MOVETYPE_TOSS, MOVETYPE_WALK, SOLID_NOT,
+    SOLID_SLIDEBOX,
 };
 use cs_engine::{EdictId, EngineApi, EntTrace, MsgDest};
 use cs_pm::pm::consts::{IN_ATTACK, IN_JUMP, IN_USE, PM_VEC_VIEW};
@@ -317,7 +317,7 @@ pub struct Player {
     /// warning is throttled to one per 0.6 s).
     pub(crate) last_attacked_teammate: f64,
     /// `m_flNextSBarUpdate`-style timer of the scoreboard `HealthInfo` / `Account` (every 5 s).
-    pub(crate) info_next_time: f64,
+    pub(crate) info_next_time: f32,
     /// The health and account the other scoreboards were last told.
     pub(crate) info_last_health: i32,
     pub(crate) info_last_account: i32,
@@ -492,10 +492,6 @@ pub struct Player {
     pub hud: crate::hud_misc::HudState,
     /// `m_signals`: the zones the player stands in ([`crate::buy`]).
     pub(crate) signals: crate::buy::Signals,
-    /// Zone icon bits last sent to the client via `StatusIcon` (`SIGNAL_*`), kept separate from
-    /// `signals.state()` so tick-0 spawn `SIGNAL_BUY` enables instant buying without duplicating
-    /// or dropping the HUD icon.
-    pub(crate) shown_zone_signals: u8,
     /// `m_tmHandleSignals`: server time `HandleSignals` runs next.
     pub(crate) next_handle_signals: f64,
     /// `m_bHasC4`: the player carries the bomb.
@@ -694,7 +690,6 @@ impl Player {
             night_vision_on: false,
             hud: Default::default(),
             signals: Default::default(),
-            shown_zone_signals: 0,
             next_handle_signals: 0.0,
             has_c4: false,
             has_defuser: false,
@@ -758,7 +753,7 @@ impl Player {
         self.flash_light_time = 1.0;
         self.geiger_range = 1000.0;
         self.geiger_range_prev = 1000;
-        self.info_next_time = f64::from(now);
+        self.info_next_time = now;
     }
 
     /// `CBasePlayer::Blind(duration, holdTime, fadeTime, alpha)` (`player.cpp` 8257, read
@@ -1305,8 +1300,6 @@ pub(crate) fn spawn(
     p.on_spawn_hud_extras(time as f32);
     observer::on_spawn(p);
     // `m_tmHandleSignals = 0`: the zones are looked at again with the first client data update.
-    p.signals = Default::default();
-    p.shown_zone_signals = 0;
     p.next_handle_signals = 0.0;
     // `Spawn` (player.cpp 5838, 5863, 5870, read 2026-11-23): no bomb, no bomb site, not escaped.
     p.cur_bomb_target = None;
@@ -1406,9 +1399,6 @@ pub(crate) fn spawn(
     }
     eng.set_size(id, HULL_MIN, HULL_MAX);
     eng.set_origin(id, origin);
-    // Populate `SIGNAL_BUY` immediately at tick 0 so instant buy binds (`B-4-2`, `F1`/`autobuy`)
-    // never fail with "not in a buy zone" on the first frame or during `mp_freezetime`.
-    crate::buy::sync_buy_signal_on_spawn(g, eng, slot);
     // `Spawn`: the gait starts over and the sequence is an idle one.
     player_anim::on_spawn(g, eng, slot);
     reset_max_speed_hooked(g, eng, slot);
@@ -2506,8 +2496,9 @@ pub(crate) fn player_use(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
 /// `PlayerUse` ([`player_use`], "Handle use events", first), then impulse 100 (the flashlight,
 /// [`crate::suit::flashlight_toggle`]) and 201 (the spray, [`crate::spray::paint_decal`]);
 /// `pev->impulse` is consumed (set to 0) afterwards, whatever it was. Not ported: impulse 99 (the
-/// logo message, a development switch) and the cheat impulses (`CheatImpulseCommands` needs
-/// `g_flWeaponCheat`, off on a server), so any other impulse is just consumed.
+/// logo message, a development switch) and, of the cheat impulses (`CheatImpulseCommands`, mp.dll
+/// `0x10094a40`, returns without `sv_cheats`), all but 204 ([`blood_splatter`]), so any other
+/// impulse is just consumed. The full update of 204 is the engine's.
 pub(crate) fn impulse_commands(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     // Handle use events.
     player_use(g, eng, slot);
@@ -2518,10 +2509,34 @@ pub(crate) fn impulse_commands(g: &mut GameState, eng: &mut EngineApi<'_>, slot:
         100 => crate::suit::flashlight_toggle(g, eng, slot),
         // "paint decal"
         201 => crate::spray::paint_decal(g, eng, slot),
+        204 if eng.cvar_f32("sv_cheats") != 0.0 => blood_splatter(g, eng, slot),
         _ => {}
     }
     if let Some(v) = eng.ent_mut(id) {
         v.impulse = 0;
+    }
+}
+
+/// Impulse 204 of `CheatImpulseCommands` (mp.dll `0x100950d1`): blood at the player's origin, and
+/// blood decals where 50 random lines each of 50, 100 and 150 units from the eyes meet a wall.
+fn blood_splatter(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
+    let id = eng.client_edict(slot);
+    let Some((origin, eyes)) = eng.ent(id).map(|v| (v.origin, v.origin + v.view_ofs)) else {
+        return;
+    };
+    bullets::blood_drips(eng, origin, bullets::BLOOD_COLOR_RED, 2000);
+    for r in 1..4u8 {
+        for _ in 0..50 {
+            let x = bullets::random_float(g, -1.0, 1.0);
+            let y = bullets::random_float(g, -1.0, 1.0);
+            let z = bullets::random_float(g, -1.0, 1.0);
+            let dir = bullets::normalize_hl(Vec3::new(x, y, z));
+            let end = eyes + dir * (f32::from(r) * 50.0);
+            let tr = eng.trace_line(eyes, end, cs_engine::MoveFilter::NoMonsters, Some(id));
+            if tr.trace.fraction < 1.0 {
+                bullets::blood_decal_trace(g, eng, &tr);
+            }
+        }
     }
 }
 
@@ -3638,7 +3653,12 @@ fn killed(
     throw_corpse(g, eng, slot, attacker);
     messages::health(eng, slot, 0);
     messages::cur_weapon_dead(eng, slot);
-    // `SendFOV(0)`.
+    // `SendFOV(0)` (mp.dll `0x10099bab`): `m_iClientFOV = m_iFOV = 0`. Dropping the C4 below
+    // deploys the next weapon, which sets 90 again, and the HUD gets that and every weapon.
+    if let Some(p) = g.players[index].as_mut() {
+        p.client_fov = 0;
+        p.fov = 0;
+    }
     messages::set_fov(eng, slot, 0);
     // A team may be out of players now (`CheckWinConditions` of `Killed`).
     rules::check_win_conditions(g, eng);
@@ -4191,34 +4211,9 @@ pub(crate) fn client_command(
         client_kill(g, eng, slot);
         return;
     }
-    if command.eq_ignore_ascii_case("notarget") {
-        if eng.cvar_f32("sv_cheats") != 0.0
-            && let Some(v) = eng.ent_mut(eng.client_edict(slot))
-        {
-            if (v.flags & FL_NOTARGET) != 0 {
-                v.flags &= !FL_NOTARGET;
-                eng.client_print(slot, "notarget OFF\n");
-            } else {
-                v.flags |= FL_NOTARGET;
-                eng.client_print(slot, "notarget ON\n");
-            }
-        }
-        return;
-    }
-    if command.eq_ignore_ascii_case("fly") {
-        if eng.cvar_f32("sv_cheats") != 0.0
-            && let Some(v) = eng.ent_mut(eng.client_edict(slot))
-        {
-            if v.movetype == MOVETYPE_FLY {
-                v.movetype = MOVETYPE_WALK;
-                eng.client_print(slot, "fly OFF\n");
-            } else {
-                v.movetype = MOVETYPE_FLY;
-                eng.client_print(slot, "fly ON\n");
-            }
-        }
-        return;
-    }
+    // `god`, `notarget`, `fly` and `noclip` are the engine's: each returns at once while the
+    // global `deathmatch` is set (`swds.dll 0x101cc38c`), as it is on every multiplayer server, and
+    // the game never sees them.
     if command.eq_ignore_ascii_case("rethrow")
         || command.eq_ignore_ascii_case("sv_rethrow_last_grenade")
     {

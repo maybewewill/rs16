@@ -66,7 +66,25 @@ pub struct PrecacheTables {
     studio_by_name: HashMap<String, Arc<StudioPoseData>>,
     /// Frame counts read from `.spr` headers (`IDSP` `numframes`), by model index.
     sprite_frames: HashMap<u16, u32>,
+    /// The files the clients must not have changed (`g_psv.consistency_data`).
+    forced: Vec<(String, ForceUnmodified)>,
 }
+
+/// `FORCE_TYPE`: what a client's copy of a file is held to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ForceUnmodified {
+    /// The same file as the server's.
+    ExactFile,
+    /// A model of the bounds of the server's.
+    ModelSameBounds,
+    /// A model within these bounds.
+    ModelSpecifyBounds { mins: [f32; 3], maxs: [f32; 3] },
+    /// The same, for a client that has the file.
+    ModelSpecifyBoundsIfAvail { mins: [f32; 3], maxs: [f32; 3] },
+}
+
+/// Most files `PF_ForceUnmodified` takes.
+const MAX_FORCED: usize = 512;
 
 /// Most parsed studio models [`PrecacheTables`] keeps by name: the size of the model table,
 /// so the cache holds no more than one map's worth of models plus what the last maps left.
@@ -101,7 +119,33 @@ impl PrecacheTables {
             studio: HashMap::new(),
             studio_by_name: HashMap::new(),
             sprite_frames: HashMap::new(),
+            forced: Vec::new(),
         }
+    }
+
+    /// `PF_ForceUnmodified`: `name` is one of the files the clients are asked about. A file
+    /// already on the list stays as it is; `false` once the map runs or with 512 files listed.
+    pub fn force_unmodified(&mut self, name: &str, force: ForceUnmodified) -> bool {
+        if self.locked || name.is_empty() {
+            return false;
+        }
+        if self
+            .forced
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case(name))
+        {
+            return true;
+        }
+        if self.forced.len() >= MAX_FORCED {
+            return false;
+        }
+        self.forced.push((name.to_string(), force));
+        true
+    }
+
+    /// The files of [`force_unmodified`](Self::force_unmodified), in the order of the calls.
+    pub fn forced(&self) -> &[(String, ForceUnmodified)] {
+        &self.forced
     }
 
     /// Sets the decal list `pfnDecalIndex` answers from (`sv_decalnames`, filled once by

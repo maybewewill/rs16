@@ -408,7 +408,7 @@ mod tests {
             let script = script::parse(&text).unwrap_or_else(|e| panic!("{path:?}: {e}"));
             // Under 20 s of commands each, but for those that wait for a round or the 2 s of a slash.
             let name = path.file_stem().unwrap().to_string_lossy().into_owned();
-            let long = ["c4_", "round", "knife_stab"]
+            let long = ["c4_", "round", "knife_stab", "swim"]
                 .iter()
                 .any(|p| name.starts_with(p));
             assert!(

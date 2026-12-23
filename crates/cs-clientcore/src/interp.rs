@@ -4,10 +4,8 @@
 //! (`CL_FindInterpolationUpdates`, `CL_PureOrigin`, `CL_InterpolateModel`,
 //! `CL_ComputePlayerOrigin`, `CL_ParametricMove`, `CL_LinkPlayers`, `CL_LinkPacketEntities`,
 //! `CL_LinkCustomEntity`, `CL_AddVisibleEntity`) and `engine/client/cl_main.c`
-//! (`CL_ComputeClientInterpolationAmount`: the bounds of `ex_interp`); the quaternion helpers
-//! come from `public/xash3d_mathlib.c` (`QuaternionSlerp`) and `public/xash3d_mathlib.h`
-//! (`AngleQuaternion`, `QuaternionAngle`), `public/matrixlib.c` (`Matrix3x4_FromOriginQuat`,
-//! `Matrix3x4_AnglesFromMatrix`), `VectorAngles`.
+//! (`CL_ComputeClientInterpolationAmount`: the bounds of `ex_interp`), then corrected against
+//! hw.dll of build 10210, which blends angles one by one and works in single precision.
 //!
 //! The render time of an entity is `cl.time - ex_interp`. Players other than the local one are
 //! interpolated between the two position-history entries that bracket it and extrapolated up
@@ -31,12 +29,10 @@ use glam::Vec3;
 use crate::cvars::ClientCvars;
 use crate::entities::{
     ClientEntity, EFLAG_SLERP, EntityStore, HISTORY_MASK, ModelKind, PositionHistory, ef,
-    entity_custom_lerp, movetype,
+    entity_custom_lerp, movetype, normalize_angles,
 };
 use crate::frames::{ClientClock, Frame};
 
-/// `EQUAL_EPSILON`.
-const EQUAL_EPSILON: f64 = 0.001;
 /// `MIN_UPDATERATE`, `MAX_UPDATERATE`, `DEFAULT_UPDATERATE`, `MAX_EX_INTERP*_MS` (`hw.dll:0x101a3c79`).
 pub(crate) const MIN_UPDATERATE: f32 = 10.0;
 pub(crate) const MAX_UPDATERATE: f32 = 102.0;
@@ -183,111 +179,30 @@ pub struct EmitResult {
     pub no_frame: bool,
 }
 
-// ---- quaternions ------------------------------------------------------------------------
+// ---- blending ---------------------------------------------------------------------------
 
-type Quat = [f32; 4];
-
-/// `AngleQuaternion( angles, q, false )`.
-fn angle_quaternion(angles: Vec3) -> Quat {
-    let rad = std::f32::consts::PI / 180.0;
-    let (sy, cy) = (angles.y * rad * 0.5).sin_cos();
-    let (sp, cp) = (angles.x * rad * 0.5).sin_cos();
-    let (sr, cr) = (angles.z * rad * 0.5).sin_cos();
-    [
-        sr * cp * cy - cr * sp * sy,
-        cr * sp * cy + sr * cp * sy,
-        cr * cp * sy - sr * sp * cy,
-        cr * cp * cy + sr * sp * sy,
-    ]
-}
-
-/// `QuaternionAlign` then `QuaternionSlerpNoAlign`: 0 gives `p`, 1 gives `q`.
-fn quaternion_slerp(p: Quat, q: Quat, t: f32) -> Quat {
-    // Make sure the quaternions are within 180 degrees of one another.
-    let (mut a, mut b) = (0.0f32, 0.0f32);
-    for i in 0..4 {
-        a += (p[i] - q[i]) * (p[i] - q[i]);
-        b += (p[i] + q[i]) * (p[i] + q[i]);
-    }
-    let q2: Quat = if a > b { q.map(|v| -v) } else { q };
-
-    let cosom = p[0] * q2[0] + p[1] * q2[1] + p[2] * q2[2] + p[3] * q2[3];
-    let mut qt = [0.0f32; 4];
-    if (1.0 + cosom) > 0.000001 {
-        let (sclp, sclq);
-        if (1.0 - cosom) > 0.000001 {
-            let omega = cosom.acos();
-            let sinom = omega.sin();
-            sclp = ((1.0 - t) * omega).sin() / sinom;
-            sclq = (t * omega).sin() / sinom;
-        } else {
-            sclp = 1.0 - t;
-            sclq = t;
+/// The way from angle `from` to angle `to` the short way round, `frac` of it done. The original
+/// blends each angle on its own (hw.dll `0x101d8e60` for players, `0x1019daf0` for the rest).
+fn lerp_angles(from: Vec3, to: Vec3, frac: f32) -> Vec3 {
+    let blend = |from: f32, to: f32| {
+        let mut d = to - from;
+        if d > 180.0 {
+            d -= 360.0;
+        } else if d < -180.0 {
+            d += 360.0;
         }
-        for i in 0..4 {
-            qt[i] = sclp * p[i] + sclq * q2[i];
-        }
-    } else {
-        qt[0] = -q2[1];
-        qt[1] = q2[0];
-        qt[2] = -q2[3];
-        qt[3] = q2[2];
-        let half_pi = 0.5 * std::f32::consts::PI;
-        let sclp = ((1.0 - t) * half_pi).sin();
-        let sclq = (t * half_pi).sin();
-        for i in 0..3 {
-            qt[i] = sclp * p[i] + sclq * qt[i];
-        }
-    }
-    qt
-}
-
-/// `QuaternionAngle`: `Matrix3x4_FromOriginQuat` then `Matrix3x4_AnglesFromMatrix`.
-fn quaternion_angle(q: Quat) -> Vec3 {
-    let m00 = 1.0 - 2.0 * q[1] * q[1] - 2.0 * q[2] * q[2];
-    let m10 = 2.0 * q[0] * q[1] + 2.0 * q[3] * q[2];
-    let m20 = 2.0 * q[0] * q[2] - 2.0 * q[3] * q[1];
-    let m01 = 2.0 * q[0] * q[1] - 2.0 * q[3] * q[2];
-    let m11 = 1.0 - 2.0 * q[0] * q[0] - 2.0 * q[2] * q[2];
-    let m21 = 2.0 * q[1] * q[2] + 2.0 * q[3] * q[0];
-    let m22 = 1.0 - 2.0 * q[0] * q[0] - 2.0 * q[1] * q[1];
-
-    let deg = 180.0 / std::f32::consts::PI;
-    let xy_dist = (m00 * m00 + m10 * m10).sqrt();
-    if xy_dist > 0.001 {
-        Vec3::new(
-            (-m20).atan2(xy_dist) * deg,
-            m10.atan2(m00) * deg,
-            m21.atan2(m22) * deg,
-        )
-    } else {
-        // Forward is mostly Z: gimbal lock.
-        Vec3::new((-m20).atan2(xy_dist) * deg, (-m01).atan2(m11) * deg, 0.0)
-    }
-}
-
-/// `QuaternionSlerp( AngleQuaternion(from), AngleQuaternion(to), frac )` as angles.
-fn slerp_angles(from: Vec3, to: Vec3, frac: f64) -> Vec3 {
-    quaternion_angle(quaternion_slerp(
-        angle_quaternion(from),
-        angle_quaternion(to),
-        frac as f32,
+        d * frac + from
+    };
+    normalize_angles(Vec3::new(
+        blend(from.x, to.x),
+        blend(from.y, to.y),
+        blend(from.z, to.z),
     ))
 }
 
-/// `VectorMA( base, frac, delta, out )` with a `double` fraction: computed in double, stored
-/// as float.
-fn vector_ma(base: Vec3, frac: f64, delta: Vec3) -> Vec3 {
-    Vec3::new(
-        (f64::from(base.x) + frac * f64::from(delta.x)) as f32,
-        (f64::from(base.y) + frac * f64::from(delta.y)) as f32,
-        (f64::from(base.z) + frac * f64::from(delta.z)) as f32,
-    )
-}
-
-/// `Q_equal( a, b )`.
-fn q_equal(a: f64, b: f64) -> bool {
-    a >= b - EQUAL_EPSILON && a <= b + EQUAL_EPSILON
+/// `VectorMA( base, frac, delta, out )` (hw.dll `0x101d9f70`).
+fn vector_ma(base: Vec3, frac: f32, delta: Vec3) -> Vec3 {
+    delta * frac + base
 }
 
 /// `VectorAngles`.
@@ -314,64 +229,52 @@ fn vector_angles(forward: Vec3) -> Vec3 {
 
 // ---- interpolation ----------------------------------------------------------------------
 
-/// `CL_FindInterpolationUpdates`: the two history entries around `targettime`, newer first.
-/// The flag is `true` when `targettime` is newer than everything remembered (extrapolation).
+/// `CL_FindInterpolationUpdates` (hw.dll `0x101a0920`): the two history entries around
+/// `targettime`, newer first.
 ///
 /// Quirk kept: the search starts one entry behind the newest, so a target that is newer than
-/// the newest entry still finds the pair (newest, one before) and the fraction runs past 1.
+/// the newest entry still finds the pair (newest, one before) and the fraction runs past 1. The
+/// same pair stands for a target older than everything remembered.
 fn find_interpolation_updates(
     ent: &ClientEntity,
-    targettime: f64,
-) -> (PositionHistory, PositionHistory, bool) {
-    let imod = ent.current_position;
-    let mut i0 = imod & HISTORY_MASK;
-    let mut i1 = imod.wrapping_sub(1) & HISTORY_MASK;
-    let mut extrapolate = true;
-
-    for i in 1..(crate::entities::HISTORY_MAX as u32 - 1) {
-        let at = f64::from(ent.ph[(imod.wrapping_sub(i) & HISTORY_MASK) as usize].animtime);
-        if at == 0.0 {
-            break;
-        }
-        if targettime > at {
-            i0 = imod.wrapping_sub(i).wrapping_add(1) & HISTORY_MASK;
-            i1 = imod.wrapping_sub(i) & HISTORY_MASK;
-            extrapolate = false;
-            break;
+    targettime: f32,
+) -> (PositionHistory, PositionHistory) {
+    let at = |back: u32| ent.ph[(ent.current_position.wrapping_sub(back) & HISTORY_MASK) as usize];
+    if at(0).animtime >= targettime {
+        for i in 1..(crate::entities::HISTORY_MAX as u32 - 1) {
+            let older = at(i);
+            if older.animtime == 0.0 {
+                break;
+            }
+            if older.animtime < targettime {
+                return (at(i - 1), older);
+            }
         }
     }
-    (ent.ph[i0 as usize], ent.ph[i1 as usize], extrapolate)
+    (at(0), at(1))
 }
 
-/// `CL_PureOrigin`: where a player is at time `t`: interpolated, and extrapolated up to 1.2
-/// intervals.
-fn pure_origin(ent: &ClientEntity, t: f64) -> (Vec3, Vec3) {
-    // ph0 is the next, ph1 the previous.
-    let (ph0, ph1, _) = find_interpolation_updates(ent, t);
-    let t0 = f64::from(ph0.animtime);
-    let t1 = f64::from(ph1.animtime);
-
-    if t0 != 0.0 {
-        let delta = ph0.origin - ph1.origin;
-        let mut frac = if !q_equal(t0, t1) {
-            (t - t1) / (t0 - t1)
-        } else {
-            1.0
-        };
-        // `bound( 0.0, frac, 1.2 )`
-        frac = if frac >= 0.0 {
-            if frac < 1.2 { frac } else { 1.2 }
-        } else {
-            0.0
-        };
-        (
-            vector_ma(ph1.origin, frac, delta),
-            slerp_angles(ph1.angles, ph0.angles, frac),
-        )
-    } else {
+/// `CL_PureOrigin` (hw.dll `0x101a0a10`): where a player is at time `t`: interpolated, and
+/// extrapolated up to 1.2 intervals.
+fn pure_origin(ent: &ClientEntity, t: f32) -> (Vec3, Vec3) {
+    let (newer, older) = find_interpolation_updates(ent, t);
+    if newer.animtime == 0.0 {
         // No backup found.
-        (ph1.origin, ph1.angles)
+        return (older.origin, older.angles);
     }
+    let frac = if newer.animtime == older.animtime {
+        1.0
+    } else {
+        ((t - older.animtime) / (newer.animtime - older.animtime)).clamp(0.0, 1.2)
+    };
+    (
+        vector_ma(older.origin, frac, newer.origin - older.origin),
+        lerp_angles(
+            normalize_angles(older.angles),
+            normalize_angles(newer.angles),
+            frac,
+        ),
+    )
 }
 
 /// `CL_ComputePlayerOrigin`: interpolates a player that is not the local one.
@@ -381,33 +284,20 @@ pub(crate) fn compute_player_origin(ent: &mut ClientEntity, time: f64, settings:
         return;
     }
     if settings.nointerp {
-        ent.angles = ent.curstate.angles;
-        ent.origin = ent.curstate.origin;
+        let newest = ent.ph[(ent.current_position & HISTORY_MASK) as usize];
+        ent.angles = newest.angles;
+        ent.origin = newest.origin;
         return;
     }
-    let targettime = time - f64::from(settings.interp);
+    let targettime = (time - f64::from(settings.interp)) as f32;
     let (origin, angles) = pure_origin(ent, targettime);
     ent.angles = angles;
     ent.origin = origin;
 }
 
-/// Returns the oldest recorded position history sample with a non-zero `animtime` (the entity's
-/// spawn pose while its history is shorter than `HISTORY_MAX`).
-fn oldest_position_history(ent: &ClientEntity) -> Option<PositionHistory> {
-    let imod = ent.current_position;
-    let mut oldest = None;
-    for i in 0..(crate::entities::HISTORY_MAX as u32) {
-        let ph = ent.ph[(imod.wrapping_sub(i) & HISTORY_MASK) as usize];
-        if ph.animtime == 0.0 {
-            break;
-        }
-        oldest = Some(ph);
-    }
-    oldest
-}
-
-/// `CL_InterpolateModel`: interpolates any other entity; `false` when it is not drawn this
-/// frame (no history that reaches back to the render time).
+/// `CL_InterpolateModel` (hw.dll `0x1019daf0`): interpolates any other entity; `false` when its
+/// history does not reach back to the render time. Such an entity, a gun that was just dropped
+/// or a grenade that was just thrown, is not in the picture for its first `ex_interp`.
 fn interpolate_model(
     ent: &mut ClientEntity,
     time: f64,
@@ -432,63 +322,30 @@ fn interpolate_model(
         return true;
     }
 
-    let t = time - f64::from(settings.interp);
-    let (ph0, ph1, _) = find_interpolation_updates(ent, t);
-    let t1 = f64::from(ph1.animtime);
-    let t2 = f64::from(ph0.animtime);
-    let clamp_newly_spawned = entity_custom_lerp(ent)
-        || matches!(
-            ent.curstate.movetype,
-            movetype::TOSS | movetype::BOUNCE | movetype::BOUNCEMISSILE
-        );
-
-    if t - t1 < 0.0 {
-        if clamp_newly_spawned {
-            // Newly spawned `MOVETYPE_TOSS` weaponboxes and `MOVETYPE_BOUNCE` grenades arrive
-            // with `t < t1` during the initial `ex_interp` window; clamp to their earliest
-            // recorded pose (spawn origin) rather than culling them invisible!
-            let pose = oldest_position_history(ent).unwrap_or(if t1 != 0.0 { ph1 } else { ph0 });
-            ent.origin = pose.origin;
-            ent.angles = pose.angles;
-            return true;
-        }
+    let t = (time - f64::from(settings.interp)) as f32;
+    let (newer, older) = find_interpolation_updates(ent, t);
+    let since = t - older.animtime;
+    if since < 0.0 {
         return false;
     }
-    if t1 == 0.0 {
-        ent.origin = if t2 != 0.0 {
-            ph0.origin
-        } else {
-            ent.curstate.origin
-        };
-        ent.angles = if t2 != 0.0 {
-            ph0.angles
-        } else {
-            ent.curstate.angles
-        };
-        return clamp_newly_spawned;
+    let from_nowhere = older.origin == Vec3::ZERO && newer.origin != Vec3::ZERO;
+    if older.animtime == 0.0 || from_nowhere {
+        ent.origin = newer.origin;
+        ent.angles = newer.angles;
+        return false;
     }
-    if q_equal(t2, t1) {
-        ent.origin = ph0.origin;
-        ent.angles = ph0.angles;
+    if newer.animtime == older.animtime {
+        ent.origin = newer.origin;
+        ent.angles = newer.angles;
         return true;
     }
-
-    let delta = ph0.origin - ph1.origin;
-    let mut frac = (t - t1) / (t2 - t1);
+    let frac = since / (newer.animtime - older.animtime);
     if frac < 0.0 {
-        if clamp_newly_spawned {
-            let pose = oldest_position_history(ent).unwrap_or(ph1);
-            ent.origin = pose.origin;
-            ent.angles = pose.angles;
-            return true;
-        }
         return false;
     }
-    if frac > 1.0 {
-        frac = 1.0;
-    }
-    ent.origin = vector_ma(ph1.origin, frac, delta);
-    ent.angles = slerp_angles(ph1.angles, ph0.angles, frac);
+    let frac = frac.min(1.0);
+    ent.origin = vector_ma(older.origin, frac, newer.origin - older.origin);
+    ent.angles = lerp_angles(older.angles, newer.angles, frac);
     true
 }
 
@@ -593,8 +450,7 @@ fn link_players(
         }
 
         if is_local {
-            // Interpolation is used for the local player's angles only.
-            compute_player_origin(ent, clock.time, settings);
+            // The angles stay those of the state (`0x101a0870` leaves the own player out).
             ent.origin = inputs.simorg.unwrap_or(state.origin);
         } else {
             ent.origin = ent.curstate.origin;
@@ -642,14 +498,10 @@ fn link_packet_entities(
 
         let parametric = ent.is_parametric();
 
-        // Keep `animtime` current without clobbering the synthesized `cur_msg_time` timestamp
-        // that `process_entity_update` assigned to `Brush` and `entity_custom_lerp` entities
-        // (`MOVETYPE_TOSS` weaponboxes, `MOVETYPE_BOUNCE` grenades whose wire `animtime` is 0.0).
-        if model == ModelKind::Brush || (entity_custom_lerp(ent) && !parametric) {
-            ent.curstate.animtime = ent.cur_msg_time;
-        } else {
-            ent.curstate.animtime = state.animtime;
-        }
+        // The original copies the whole state of the packet again. So the message time that
+        // `process_entity_update` gave brushes and flying things lives on in the position
+        // history only, and a grenade is animated from the time the server sent.
+        ent.curstate.animtime = state.animtime;
         ent.curstate.frame = state.frame;
         let mut interpolate = false;
 
@@ -720,7 +572,6 @@ fn link_packet_entities(
             ent.latched.prevorigin = ent.origin;
             ent.latched.prevangles = ent.angles;
             ent.prevstate = ent.curstate.clone();
-            ent.prev_msg_time = ent.cur_msg_time;
             out.entities
                 .push(visible(ent, EntityKind::Beam, model, false, false));
             continue;
@@ -810,35 +661,41 @@ mod tests {
     }
 
     #[test]
-    fn angles_survive_the_quaternion_round_trip() {
-        for a in [
-            Vec3::new(30.0, 45.0, 10.0),
-            Vec3::new(-60.0, 170.0, -20.0),
-            Vec3::new(10.0, -120.0, 80.0),
-        ] {
-            let back = quaternion_angle(angle_quaternion(a));
-            assert!(close(back, a), "{a:?} -> {back:?}");
-        }
+    fn angles_are_blended_one_by_one_the_short_way() {
+        let from = Vec3::new(0.0, 170.0, -20.0);
+        let to = Vec3::new(40.0, -170.0, 20.0);
+        assert_eq!(lerp_angles(from, to, 0.25), Vec3::new(10.0, 175.0, -10.0));
+        assert_eq!(lerp_angles(from, to, 0.75), Vec3::new(30.0, -175.0, 10.0));
+        assert_eq!(lerp_angles(from, to, 1.0), to);
     }
 
     #[test]
-    fn pitch_and_roll_are_slerped() {
-        let from = Vec3::new(0.0, 0.0, 0.0);
-        let to = Vec3::new(40.0, 0.0, 20.0);
-        let mid = slerp_angles(from, to, 0.5);
-        assert!(close(mid, slerp_angles(to, from, 0.5)));
+    fn a_new_flying_thing_shows_after_the_interpolation_time() {
+        let settings = InterpSettings::default();
+        let mut ent = ClientEntity::new(42);
+        ent.model = Some(ModelKind::Studio);
+        ent.curstate.movetype = movetype::TOSS;
+        ent.curstate.origin = Vec3::new(100.0, 200.0, 64.0);
+        ent.curstate.animtime = 10.0;
+        ent.update_positions();
+        ent.reset_positions();
+        let shown =
+            |ent: &mut ClientEntity, time| interpolate_model(ent, time, 32, &settings, None);
+        assert!(!shown(&mut ent, 10.0));
+        assert!(!shown(&mut ent, 10.05));
+        ent.curstate.origin = Vec3::new(120.0, 200.0, 56.0);
+        ent.curstate.animtime = 10.05;
+        ent.update_positions();
+        assert!(!shown(&mut ent, 10.09));
+        assert!(shown(&mut ent, 10.125));
         assert!(
-            mid.x > 15.0 && mid.x < 25.0 && mid.z > 5.0 && mid.z < 15.0,
-            "{mid:?}"
+            close(ent.origin, Vec3::new(110.0, 200.0, 60.0)),
+            "{:?}",
+            ent.origin
         );
-        assert!(close(slerp_angles(from, to, 1.0), to));
-    }
-
-    #[test]
-    fn straight_up_takes_the_gimbal_lock_branch() {
-        let a = quaternion_angle(angle_quaternion(Vec3::new(-90.0, 30.0, 0.0)));
-        assert!((a.x + 90.0).abs() < 0.1, "{a:?}");
-        assert_eq!(a.z, 0.0);
+        // Never further than the newest state.
+        assert!(shown(&mut ent, 10.4));
+        assert_eq!(ent.origin, ent.curstate.origin);
     }
 
     #[test]

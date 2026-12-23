@@ -4,7 +4,6 @@
 mod common;
 
 use cs_assets::bsp::Entity;
-use cs_cvar::CVarRegistry;
 use cs_engine::consts::FL_PROXY;
 use cs_engine::{EdictId, GameDll, Server, ServerConfig, ServerMap};
 use cs_game::CsGame;
@@ -62,7 +61,7 @@ impl MultiBench {
             map,
             rig,
             DeltaRegistry::cs16_default(),
-            CVarRegistry::new_with_defaults(),
+            common::probe_cvars(),
         );
         Self {
             server,

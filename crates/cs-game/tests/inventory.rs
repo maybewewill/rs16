@@ -1081,3 +1081,49 @@ fn guns_start_with_the_accuracy_of_their_spawn() {
         });
     }
 }
+
+/// `CWeaponBox::SetObjectCollisionBox` (mp.dll 0x100c0d60): the box of a dropped weapon reaches 16
+/// units to each side and 16 up from the first moment, while its size stays zero. A player (16
+/// wide, widened by 1) takes it from up to 33 units away.
+#[test]
+fn a_dropped_weapon_is_taken_from_33_units_away() {
+    use cs_engine::consts::{FL_ONGROUND, MOVETYPE_NONE};
+    use glam::Vec3;
+
+    for (distance, taken) in [(32.5_f32, true), (33.5, false)] {
+        let mut b = team_bench(1);
+        b.idle_cmds = true;
+        b.run(|game, eng| game.end_freeze_period(eng));
+        set_money(&mut b, 16000);
+        say(&mut b, "ak47");
+        let gun = b.run(move |game, eng| {
+            game.client_command(eng, 0, &["drop".to_string()]);
+            let gun = eng
+                .find_by_classname(None, "weaponbox")
+                .expect("the dropped weapon box");
+            let v = eng.ent(gun).unwrap();
+            assert_eq!(v.absmin - v.origin, Vec3::new(-16.0, -16.0, 0.0));
+            assert_eq!(v.absmax - v.origin, Vec3::splat(16.0));
+            assert_eq!(v.size, Vec3::ZERO);
+            let me = eng.ent(eng.client_edict(0)).unwrap().origin;
+            let v = eng.ent_mut(gun).unwrap();
+            v.movetype = MOVETYPE_NONE;
+            v.velocity = Vec3::ZERO;
+            v.flags |= FL_ONGROUND;
+            eng.set_origin(gun, me + Vec3::new(distance, 0.0, 0.0));
+            gun
+        });
+        assert!(!carried(&b).contains(&WeaponId::Ak47));
+        // The stub map has no floor: the player is held where it is.
+        b.run(|_, eng| {
+            let me = eng.client_edict(0);
+            eng.link_entity(me, true);
+        });
+        assert_eq!(
+            carried(&b).contains(&WeaponId::Ak47),
+            taken,
+            "from {distance} units"
+        );
+        assert_eq!(boxes(&mut b).contains(&gun), !taken);
+    }
+}

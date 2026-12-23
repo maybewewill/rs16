@@ -798,7 +798,8 @@ fn weapon_restrictions_presets_and_buy() {
     );
 
     b.run(|g, eng| g.restart_round_now(eng));
-    b.step(120);
+    // Bots buy 2 s after the spawn (mp.dll 0x1001204d).
+    b.step(260);
     let bought_primary_or_shield = b.run(|g, eng| {
         bot_slots(eng).into_iter().any(|s| {
             g.weapons_mask(s)
@@ -1030,16 +1031,11 @@ fn bomb_plant_guard_and_defuse_synthetic_arena() {
 fn bots_ignore_players_with_notarget() {
     let map = floor_bsp(spawns(2, 2));
     let mut b = Bench::with_slots(map, 6);
-    let _ = b.server.console_command("sv_cheats 1");
     let _ = b.server.console_command("mp_freezetime 0");
     b.run(|game, eng| {
         assert!(game.spawn_player(eng, 0, Team::Terrorist, 0));
         eng.ent_mut(eng.client_edict(0)).unwrap().origin = Vec3::new(128.0, 0.0, 36.0);
-        game.client_command(eng, 0, &["notarget".to_string()]);
-        assert_ne!(
-            eng.ent(eng.client_edict(0)).unwrap().flags & cs_engine::consts::FL_NOTARGET,
-            0
-        );
+        eng.ent_mut(eng.client_edict(0)).unwrap().flags |= cs_engine::consts::FL_NOTARGET;
     });
     let _ = b.server.console_command("bot_add_ct");
     b.step(40);

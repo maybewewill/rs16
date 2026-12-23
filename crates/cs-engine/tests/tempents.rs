@@ -413,12 +413,12 @@ fn ambient_sound_from_a_point() {
         };
         emit("ambience/fan.wav", Vec3::new(10.0, 20.0, 30.0), 0.5, 0);
         emit("AMBIENCE\\FAN.WAV", Vec3::ZERO, 1.0, 0);
-        // A sentence number below the 1536 sentences.
-        emit("!1535", Vec3::ZERO, 1.0, 0);
+        // A sentence number below the 2048 of `swds.dll` (0x101e32a9).
+        emit("!2047", Vec3::ZERO, 1.0, 0);
         // Spawning: into the init buffer while activating, else to everyone.
         emit("ambience/fan.wav", Vec3::ZERO, 1.0, 1 << 8);
         // Refused.
-        emit("!1536", Vec3::ZERO, 1.0, 0);
+        emit("!2048", Vec3::ZERO, 1.0, 0);
         emit("ambience/none.wav", Vec3::ZERO, 1.0, 0);
         emit("", Vec3::ZERO, 1.0, 0);
         emit("ambience/fan.wav", Vec3::new(f32::NAN, 0.0, 0.0), 1.0, 0);

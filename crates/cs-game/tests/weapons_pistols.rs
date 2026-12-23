@@ -12,7 +12,6 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use common::{run_cmd, spawns};
-use cs_cvar::CVarRegistry;
 use cs_engine::consts::EF_MUZZLEFLASH;
 use cs_engine::{EngineApi, GameDll, Server, ServerConfig, ServerMap};
 use cs_game::CsGame;
@@ -143,7 +142,7 @@ impl Arena {
             map,
             rig,
             DeltaRegistry::cs16_default(),
-            CVarRegistry::new_with_defaults(),
+            common::probe_cvars(),
         );
         let mut hub = LoopbackHub::new();
         let endpoint = hub.connect();

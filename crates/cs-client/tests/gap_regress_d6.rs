@@ -51,6 +51,7 @@ fn hud_shape_count(vfs: &Vfs, pickups: &[Option<PickupHistoryEntry>]) -> usize {
             center: None,
             weapon_switch_timer: 0.0,
             alive: true,
+            suit: true,
             scoped: false,
             origin: Vec3::ZERO,
             yaw_deg: 0.0,

@@ -99,7 +99,9 @@ fn gap_230_fullupdate_force_client_dll_update_resends_hud_and_06s_cooldown() {
     let msgs = b.messages();
     // The list and its order as HLDS sends it (cs-probe script `fullupdate`): no `HideWeapon`,
     // `SetFOV`, `AmmoX`, `FlashBat` or `ScoreInfo`, and `CurWeapon` for the first weapon only.
-    // (The map of the test has no buy zone, whose icon HLDS hides here until the next look.)
+    // The last one is the buy icon of a map without `func_buyzone`: the start over takes the state
+    // away (mp.dll 0x100a3b8e), and the `HandleSignals` at the end of `ForceClientDllUpdate`
+    // (0x100968e0) finds the spawn point again (0x10097634).
     let names: Vec<&str> = msgs
         .iter()
         .map(|m| match m {
@@ -130,6 +132,7 @@ fn gap_230_fullupdate_force_client_dll_update_resends_hud_and_06s_cooldown() {
             "Battery",
             "Train",
             "CurWeapon",
+            "StatusIcon",
         ]
     );
 

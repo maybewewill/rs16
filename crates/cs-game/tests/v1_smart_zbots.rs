@@ -280,9 +280,19 @@ fn scenario_1_a_bot_runs_a_command_every_thirtieth_of_a_second() {
     ];
     let mut b = setup_bot_bench(bsp_with_boxes("v1_30hz", ents, &[]), 4);
     let _ = b.server.console_command("bot_add_ct");
-    b.step(40); // Spawn, accelerate to steady running speed toward +X bombsite.
-
+    b.step(10);
     let bot = b.run(|_, eng| bot_slots(eng)[0]);
+    // The bot stands while it buys (`BuyState`): two seconds and some tries of 0.2 s each. Then up
+    // to steady running speed toward the +X bombsite.
+    let mut running = false;
+    for _ in 0..900 {
+        running = b.run(move |_, eng| eng.ent(eng.client_edict(bot)).unwrap().velocity.x > 200.0);
+        if running {
+            break;
+        }
+    }
+    assert!(running, "the bot runs once it has bought");
+    b.step(30);
     let (mut prev_pos, mut prev_ticks) = b.run(move |g, eng| {
         (
             eng.ent(eng.client_edict(bot)).unwrap().origin,
@@ -394,7 +404,8 @@ fn scenario_2_bot_climbs_vertical_func_ladder_to_top_ledge_with_zero_jumps() {
     let mut jump_presses_on_ladder = 0usize;
     let mut reached_top_ledge = false;
 
-    for _ in 0..900 {
+    // Up to six seconds of buying (`BuyState`) come first.
+    for _ in 0..1300 {
         let (pos, on_lad, buttons) = b.run(move |g, eng| {
             (
                 eng.ent(eng.client_edict(bot)).unwrap().origin,
@@ -499,7 +510,8 @@ fn scenario_3_bot_opens_use_only_door_with_in_use_at_lt_52u_and_passes_through()
     let mut max_door_y = 0.0_f32;
     let mut max_bot_x = 0.0_f32;
 
-    for _ in 0..760 {
+    // Up to six seconds of buying (`BuyState`) come first.
+    for _ in 0..1160 {
         // Inspect every single 10 ms tick so the 1-tick rising IN_USE pulse is always captured.
         let (pos, buttons, door_y, door_box) = b.run(move |g, eng| {
             let pos = eng.ent(eng.client_edict(bot)).unwrap().origin;
@@ -946,7 +958,8 @@ fn scenario_7_human_radio_follow_me_and_hold_position_deduplicated_once() {
         game.place_player(eng, 0, Vec3::new(0.0, 0.0, 36.0));
     });
     let _ = b.server.console_command("bot_add_ct");
-    b.step(20);
+    // The bot obeys once it has bought (`BuyState`): two seconds and some tries of 0.2 s each.
+    b.step(650);
 
     let bot = b.run(|_, eng| bot_slots(eng)[0]);
     b.run(move |game, eng| {

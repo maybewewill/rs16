@@ -1,7 +1,7 @@
 //! Runs a script against a live server: the scripted player and an observer on its team, one
 //! command a packet on a virtual 10 ms clock paced against real time.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write as _;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use cs_proto48::crypto::md5_hex;
 use cs_proto48::delta::GoldSrcUserCmd;
 use cs_transport::{PeerAddr, UdpTransport};
 
-use crate::script::{CMD_MSEC, Script, Step, Team, Waypoint};
+use crate::script::{Act, CMD_MSEC, Script, Step, Team, Waypoint};
 use crate::trace::{Meta, Trace};
 use crate::{CaptureWriter, ProbeClient, ProbeConfig, ProbeState, read_capture};
 
@@ -30,6 +30,10 @@ const STEP_TIMER: u32 = 90;
 const STEP_TIMER_START: i32 = 300;
 /// Commands to stay in the spawn when both teams get their first player.
 const COMMENCE: u32 = 800;
+/// Ticks a player stands at a waypoint before it presses the use key, and after it.
+const USE_AT: u32 = 20;
+/// Ticks from one jump to the next on the way to a `hop` waypoint.
+const HOP: u32 = 90;
 /// Ticks at rest before a player counts as settled.
 const SETTLE: u32 = 30;
 /// Idle ticks after the last scripted command.
@@ -115,6 +119,11 @@ struct Bot {
     phase: Phase,
     join: VecDeque<String>,
     path: VecDeque<Waypoint>,
+    /// What to do at a waypoint, by its number; `reached` of them are behind.
+    acts: BTreeMap<usize, Act>,
+    reached: usize,
+    /// Ticks since the act of the next waypoint began.
+    acting: u32,
     /// Ticks in game.
     ticks: u32,
     still: u32,
@@ -173,6 +182,9 @@ impl Bot {
             phase: Phase::Connecting,
             join: team.join_commands().map(String::from).into(),
             path: path.iter().copied().collect(),
+            acts: BTreeMap::new(),
+            reached: 0,
+            acting: 0,
             ticks: 0,
             still: 0,
             best: (f32::INFINITY, 0),
@@ -275,9 +287,23 @@ impl Bot {
         let near = near.unwrap_or(if self.path.len() > 1 { 24.0 } else { 8.0 });
         // A radius this small asks for a start position other runs can repeat: the player
         // creeps the last units and stands still there before it counts.
-        let precise = near <= PRECISE;
+        let act = self.acts.get(&self.reached).copied();
+        let precise = near <= PRECISE || matches!(act, Some(Act::Use(..)));
         if distance < near {
             if !precise || data.velocity.x.hypot(data.velocity.y) < 1.0 {
+                if let Some(Act::Use(pitch, yaw)) = act {
+                    self.acting += 1;
+                    self.angles = [pitch, yaw, 0.0];
+                    cmd.viewangles = self.angles.into();
+                    if (USE_AT..USE_AT + 3).contains(&self.acting) {
+                        cmd.buttons = 1 << 5;
+                    }
+                    if self.acting < USE_AT * 2 {
+                        return;
+                    }
+                }
+                self.reached += 1;
+                self.acting = 0;
                 self.path.pop_front();
                 self.best = (f32::INFINITY, 0);
             }
@@ -292,6 +318,15 @@ impl Bot {
         // Friction stops a player `speed / 4` units further on, so this arrives.
         cmd.forwardmove = (distance * 4.0).clamp(if precise { 40.0 } else { 100.0 }, 250.0);
         cmd.buttons = 1 << 3;
+        // A jump with the legs drawn in, again and again until it is up there.
+        if act == Some(Act::Hop) {
+            match self.acting % HOP {
+                0..3 => cmd.buttons |= 1 << 1,
+                3..40 => cmd.buttons |= 1 << 2,
+                _ => {}
+            }
+            self.acting += 1;
+        }
         // Somebody or something in the way: step around it.
         if self.best.1 % 200 > 100 && distance > 16.0 {
             cmd.sidemove = if (self.best.1 / 200).is_multiple_of(2) {
@@ -388,6 +423,7 @@ pub fn record(
         first(|s| s.cmd.viewangles.into()),
         &script.goto,
     )?;
+    player.acts = script.acts.clone();
 
     // The first player of the second team makes the game commence: everybody spawns again.
     let stay = match script.other_team {

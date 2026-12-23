@@ -283,7 +283,7 @@ impl EventQueue {
                             if args.angles == Vec3::ZERO {
                                 args.angles = state.angles;
                             }
-                            args.angles = normalize_angles(args.angles);
+                            args.angles = crate::entities::normalize_angles(args.angles);
                             if env.is_player(number) {
                                 args.angles.x *= -3.0;
                                 // The original takes another player's from its two last states,
@@ -359,18 +359,6 @@ impl EventQueue {
         }
         fired
     }
-}
-
-/// `COM_NormalizeAngles`: each angle into -180 to 180.
-fn normalize_angles(angles: Vec3) -> Vec3 {
-    let wrap = |a: f32| {
-        if (-180.0..=180.0).contains(&a) {
-            a
-        } else {
-            a - 360.0 * ((a + 180.0) / 360.0).floor()
-        }
-    };
-    Vec3::new(wrap(angles.x), wrap(angles.y), wrap(angles.z))
 }
 
 /// An event that fired.

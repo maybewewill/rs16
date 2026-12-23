@@ -34,7 +34,7 @@ fn join_counter_terrorists(game: &mut LocalGame, slot: u8) {
 #[test]
 fn local_game_starts_and_spawns_the_player() {
     let Some(vfs) = discover() else { return };
-    let mut game = LocalGame::start(&vfs, "de_dust2", &LocalOptions::default()).expect("start");
+    let mut game = LocalGame::start(&vfs, "de_dust2", &LocalOptions::repeatable()).expect("start");
     let slot = game.connection().player_slot().expect("slot");
     join_counter_terrorists(&mut game, slot);
     // Let the world settle: a few frames of delta updates after the spawn.
@@ -70,7 +70,7 @@ fn local_game_with_bots_plays_a_round() {
     let Some(vfs) = discover() else { return };
     let opts = LocalOptions {
         bots: 4,
-        ..LocalOptions::default()
+        ..LocalOptions::repeatable()
     };
     let mut game = LocalGame::start(&vfs, "de_dust2", &opts).expect("start");
     let slot = game.connection().player_slot().expect("slot");
@@ -141,7 +141,7 @@ fn gap_299_local_game_sets_mod_capability_and_spray_before_connect() {
     let game = LocalGame::start_with_map(
         cs_engine::ServerMap::stub("gap299"),
         Some(vfs),
-        &LocalOptions::default(),
+        &LocalOptions::repeatable(),
     )
     .expect("start");
     assert_eq!(
@@ -158,7 +158,7 @@ fn gap_299_local_game_sets_mod_capability_and_spray_before_connect() {
     let game = LocalGame::start_with_map(
         cs_engine::ServerMap::stub("gap299"),
         Some(vfs),
-        &LocalOptions::default(),
+        &LocalOptions::repeatable(),
     )
     .expect("start");
     assert!(!game.connection().has_custom_spray());

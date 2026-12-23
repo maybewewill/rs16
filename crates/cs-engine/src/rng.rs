@@ -1,20 +1,21 @@
 //! The engine's random numbers: the replacement of the original's `RandomLong`.
 //!
-//! The original's generator is a time-seeded global, so its sequence cannot be reproduced. This
-//! one is a xorshift32 that starts from the same constant whenever a map's world is created
-//! (it lives in `WorldLinks`, the per-map state every `EngineApi` carries), so what the engine
-//! does with random numbers on a map is repeatable and tests can count on it.
+//! The original's generator is a time-seeded global. This one is a xorshift32 that starts from
+//! `ServerConfig::random_seed` and goes on over map changes. It lives in `WorldLinks`, the state
+//! every `EngineApi` carries. A program gives a new seed at every start; the default is
+//! [`FIXED_SEED`], so tests are repeatable.
 
-/// Start of every map's sequence.
-const SEED: u32 = 0x2545_F491;
+/// The seed of a server that is given none.
+pub const FIXED_SEED: u32 = 0x2545_F491;
 
 /// A xorshift32 generator.
 #[derive(Debug, Clone)]
 pub(crate) struct EngineRng(u32);
 
 impl EngineRng {
-    pub(crate) fn new() -> Self {
-        Self(SEED)
+    pub(crate) fn new(seed: u32) -> Self {
+        // Xorshift never leaves zero.
+        Self(seed.max(1))
     }
 
     /// `RandomLong(lo, hi)`: a number in `lo..=hi` (`lo` when `hi <= lo`).
@@ -38,7 +39,7 @@ mod tests {
 
     #[test]
     fn same_seed_same_sequence_and_in_range() {
-        let (mut a, mut b) = (EngineRng::new(), EngineRng::new());
+        let (mut a, mut b) = (EngineRng::new(0), EngineRng::new(1));
         let mut seen = [false; 2];
         for _ in 0..64 {
             let v = a.random_long(0, 1);

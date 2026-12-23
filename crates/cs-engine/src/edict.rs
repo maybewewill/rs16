@@ -222,6 +222,10 @@ pub struct EntVars {
     pub vuser4: Vec3,
     /// `pushmsec`: milliseconds of push the player's movement carries (`clientdata_t`).
     pub pushmsec: i32,
+    /// The absolute box of a class with its own `SetObjectCollisionBox`, relative to `origin`
+    /// (a `weapon_*` or a `weaponbox`, whose reach is not its size). `None`: `mins` and `maxs`
+    /// widened by 1.
+    pub collision_box: Option<(Vec3, Vec3)>,
     /// Server time at which the game's `think` is next called for this entity; 0 means no
     /// think is scheduled. The engine sets it to 0 just before each call.
     pub nextthink: f64,

@@ -13,6 +13,10 @@ use crate::player::{ATTN_NORM, ArmorType, CHAN_ITEM, EF_NODRAW, PITCH_NORM, play
 use crate::weapons::core::give_ammo;
 use crate::weapons::max_ammo_carry;
 
+/// Seconds a box of ammo exists: `CBasePlayerAmmo::Spawn` (`mp.dll 0x100c1140`) lets every one
+/// remove itself after 2 s in multiplayer, so the ones of a map are gone when the players join.
+const AMMO_LIFE: f64 = 2.0;
+
 /// Ground ammo pickup (`ammo_9mm`, `ammo_556nato`, etc.).
 pub(crate) struct AmmoPickupEntity {
     class: &'static str,
@@ -20,8 +24,6 @@ pub(crate) struct AmmoPickupEntity {
     model: &'static str,
     amount: i32,
     picked_up: bool,
-    /// Bought: gone for good 0.1 s after the touch, instead of back with the next round.
-    bought: bool,
 }
 
 /// Plays a sound that retail emits on a weapon the player carries (`EMIT_SOUND(ENT(pev), ...)`).
@@ -78,7 +80,6 @@ pub(crate) fn bought_ammo_sound(eng: &mut EngineApi<'_>, slot: u8, classname: &s
     }
     item.spawn(eng, id, &[]);
     item.picked_up = true;
-    item.bought = true;
     eng.emit_sound(
         id,
         CHAN_ITEM,
@@ -119,7 +120,6 @@ impl AmmoPickupEntity {
             model,
             amount,
             picked_up: false,
-            bought: false,
         })
     }
 }
@@ -138,16 +138,20 @@ impl GameEntity for AmmoPickupEntity {
             Vec3::new(-16.0, -16.0, 0.0),
             Vec3::new(16.0, 16.0, 16.0),
         );
+        let now = eng.time();
         self.picked_up = false;
         if let Some(v) = eng.ent_mut(id) {
             v.solid = SOLID_TRIGGER;
             v.movetype = MOVETYPE_TOSS;
             v.effects &= !EF_NODRAW;
+            v.nextthink = now + AMMO_LIFE;
         }
         eng.link_entity(id, false);
         true
     }
 
+    /// `CBasePlayerAmmo::DefaultTouch` (`0x100beac0`): who can take the ammo does, and the box is
+    /// removed 0.1 s later.
     fn touch(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId, other: EdictId) {
         if self.picked_up {
             return;
@@ -179,31 +183,15 @@ impl GameEntity for AmmoPickupEntity {
             ATTN_NORM,
             PITCH_NORM,
         );
+        let now = eng.time();
         if let Some(v) = eng.ent_mut(id) {
-            v.solid = SOLID_NOT;
-            v.effects |= EF_NODRAW;
+            v.nextthink = now + 0.1;
         }
-        eng.link_entity(id, false);
     }
 
-    /// `SUB_Remove` of a bought clip.
+    /// `SUB_Remove`.
     fn think(&mut self, _g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
-        if self.bought {
-            util_remove(eng, id);
-        }
-    }
-
-    fn restart(&mut self, _g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
-        if self.bought {
-            util_remove(eng, id);
-            return;
-        }
-        self.picked_up = false;
-        if let Some(v) = eng.ent_mut(id) {
-            v.solid = SOLID_TRIGGER;
-            v.effects &= !EF_NODRAW;
-        }
-        eng.link_entity(id, false);
+        util_remove(eng, id);
     }
 }
 

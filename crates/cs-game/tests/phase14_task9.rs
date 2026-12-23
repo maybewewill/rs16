@@ -283,7 +283,8 @@ fn cheats_gating_and_practice_aids() {
         let exit = wb.exit.expect("exit recorded");
         assert!((exit.x - 152.0).abs() < 0.5, "exit at x=152: {exit:?}");
     });
-    b.step(2);
+    // A reliable message waits for the one before it (the buy zone icon).
+    b.step(6);
     let prints = collected_prints(&b).join("\n");
     assert!(
         prints.contains("[wallbang] ak47 penetrated 1 wall (24."),

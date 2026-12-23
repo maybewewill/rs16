@@ -1,0 +1,23 @@
+# The cheat commands of the engine on a server with `sv_cheats 1`: `deathmatch` is 1 there, so none
+# of them does anything.
+team t
+sync 1500
+cvar sv_cheats 1 0
+
+look 0 0
+wait 50
+cmd noclip
+wait 5
+press jump forward 60
+wait 60
+cmd noclip
+wait 20
+cmd fly
+wait 5
+press jump forward 60
+wait 60
+cmd fly
+wait 20
+cmd notarget
+cmd god
+wait 50

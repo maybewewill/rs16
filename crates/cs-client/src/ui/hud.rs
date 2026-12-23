@@ -76,12 +76,14 @@ impl PickupHistory {
     }
 
     /// Adds what was picked up since the last frame (`client.dll:0x10046a70`, `0x10046b10`) and
-    /// frees the places of old cards (`0x10046bc0`). `life` is `hud_drawhistory_time`.
+    /// frees the places of old cards (`0x10046bc0`). The cards came at `stamp`; `life` is
+    /// `hud_drawhistory_time`.
     pub fn update(
         &mut self,
         hud: &mut HudState,
         sprites: Option<&HudSprites>,
         screen_height: f32,
+        stamp: f64,
         now: f64,
         life: f64,
     ) {
@@ -107,7 +109,7 @@ impl PickupHistory {
             }
             *slot = Some(PickupHistoryEntry {
                 kind,
-                end_time: now + life.trunc(),
+                end_time: stamp + life.trunc(),
             });
         }
         for i in 0..self.slots.len() {
@@ -202,9 +204,12 @@ pub struct HudVisibility {
     pub crosshair: bool,
 }
 
+///
+/// client.dll `0x1004d9e0` (health, radar), `0x10046f20` (armour), `0x10043690` (money),
+/// `0x10043a60` (ammo, bar, crosshair): a dead player who is no observer yet still has them.
 pub fn compute_hud_visibility(
-    alive: bool,
-    health: i32,
+    suit: bool,
+    observer_mode: i32,
     hidden: u8,
     timer_visible: bool,
 ) -> HudVisibility {
@@ -220,13 +225,14 @@ pub fn compute_hud_visibility(
         };
     }
     HudVisibility {
-        health_armor: alive && health > 0 && (hidden & HIDEHUD_HEALTH) == 0,
+        health_armor: suit && observer_mode == 0 && (hidden & HIDEHUD_HEALTH) == 0,
         timer: timer_visible && (hidden & HIDEHUD_TIMER) == 0,
-        money: (hidden & HIDEHUD_MONEY) == 0,
-        ammo: alive && (hidden & HIDEHUD_WEAPONS) == 0,
-        weapon_buckets: alive && (hidden & HIDEHUD_WEAPONS) == 0,
-        radar: alive && (hidden & HIDEHUD_HEALTH) == 0,
-        crosshair: alive && (hidden & (HIDEHUD_WEAPONS | HIDEHUD_CROSSHAIR)) == 0,
+        money: observer_mode == 0 && (hidden & HIDEHUD_MONEY) == 0,
+        ammo: suit && observer_mode != 4 && (hidden & HIDEHUD_WEAPONS) == 0,
+        weapon_buckets: suit && observer_mode != 4 && (hidden & HIDEHUD_WEAPONS) == 0,
+        radar: suit && observer_mode == 0 && (hidden & HIDEHUD_HEALTH) == 0,
+        crosshair: (hidden & HIDEHUD_CROSSHAIR) == 0
+            && (observer_mode == 4 || (suit && (hidden & HIDEHUD_WEAPONS) == 0)),
     }
 }
 
@@ -1101,6 +1107,8 @@ pub struct HudView<'a> {
     pub center: Option<&'a str>,
     pub weapon_switch_timer: f32,
     pub alive: bool,
+    /// The suit bit of the client data ([`cs_clientcore::HudClientData`]).
+    pub suit: bool,
     /// A sniper scope is up (the fov is narrow).
     pub scoped: bool,
     /// The player's origin (`gHUD.m_vecOrigin`, not the eye): the radar measures from it.
@@ -1157,8 +1165,7 @@ pub struct HudAnimState {
     pub health_fade: f32,
     pub last_armor: Option<i16>,
     pub armor_fade: f32,
-    /// Weapon, clip and FOV of the last `CurWeapon`.
-    pub last_ammo: Option<(u8, i8, u8)>,
+    pub last_weapon_seq: u32,
     pub ammo_fade: f32,
     pub last_money: i32,
     pub last_hud_resets: u32,
@@ -1227,14 +1234,10 @@ impl HudAnimState {
             }
             self.last_armor = Some(hud.armor);
         }
-        // Every active `CurWeapon` restarts the fade; the server sends one when the weapon, its
-        // clip or the FOV changed (`CBasePlayerWeapon::UpdateClientData`), not for `AmmoX`.
-        let cur_ammo = hud.current_weapon.map(|c| (c.weapon_id, c.clip, hud.fov));
-        if self.last_ammo != cur_ammo {
-            if cur_ammo.is_some() {
-                self.ammo_fade = 200.0;
-            }
-            self.last_ammo = cur_ammo;
+        // Every active `CurWeapon` restarts the fade (client.dll 0x100462a0), `AmmoX` does not.
+        if self.last_weapon_seq != hud.current_weapon_seq {
+            self.last_weapon_seq = hud.current_weapon_seq;
+            self.ammo_fade = 200.0;
         }
         // `ResetHUD` sets the shown money to 0, so the money of a new life fades in as a gain
         // (client.dll 0x100456b0, 0x10046530).
@@ -1354,8 +1357,9 @@ impl HudAnimState {
             self.last_damage_seq = hud.damage_seq;
             if let Some(d) = hud.damage {
                 damage_sides(&d, origin, angles, &mut self.pain_fades);
+                let came = hud.damage_history.back().map_or(now, |(_, at)| *at);
                 for haz in damage_hazard_slots(d.bits) {
-                    if self.hazard_expires.insert(haz, now + 2.0).is_none() {
+                    if self.hazard_expires.insert(haz, came + 2.0).is_none() {
                         self.hazard_order.push(haz);
                     }
                 }
@@ -1427,6 +1431,8 @@ pub struct HudExtrasContext<'a> {
     pub window_open: bool,
     pub cl_radartype: bool,
     pub observer_mode: i32,
+    /// The bars of a spectator are up: they hide the clock.
+    pub spectator_bars: bool,
     pub con_color: [u8; 3],
     pub scr_centertime: f32,
     /// Local player team (`"CT"` / `"TERRORIST"`) used to filter radar allies and hide bomb from CTs.
@@ -1462,6 +1468,7 @@ impl Default for HudExtrasContext<'_> {
             window_open: false,
             cl_radartype: false,
             observer_mode: 0,
+            spectator_bars: false,
             con_color: [255, 180, 30],
             scr_centertime: 2.0,
             local_team: None,
@@ -1695,8 +1702,8 @@ fn draw_cs16_hud_impl(
     }
 
     let vis = compute_hud_visibility(
-        hud.alive,
-        i32::from(state.health),
+        hud.suit,
+        extras.observer_mode,
         state.hidden,
         round_timer_shown(state.bomb),
     );
@@ -1884,9 +1891,8 @@ fn draw_cs16_hud_impl(
     let digits_wide = if screen.width() < 640.0 { 5.0 } else { 4.0 };
     let timer_x = ((screen.width() - digits_wide * digit_w) * 0.5).floor();
     let colon_w = 4.0 * scale;
-    let has_suit = hud.alive || extras.observer_mode != 0;
-    if vis.timer && extras.observer_mode == 0 && !extras.scoreboard_open {
-        let timer_y = if has_suit { bottom_y } else { 42.0 };
+    if vis.timer && !extras.spectator_bars && !extras.scoreboard_open {
+        let timer_y = if hud.suit { bottom_y } else { 42.0 };
         let rem = state.round_seconds_left(hud.now);
         let secs_total = round_timer_seconds(rem);
         let mins = secs_total / 60;
@@ -2004,7 +2010,7 @@ fn draw_cs16_hud_impl(
 
     // 6. Bottom-right: money (`FUN_10043690`) and clip / reserve / weapon ammo icon (`FUN_10043a60`).
     let right_margin = screen.right() - if screen.width() >= 640.0 { 16.0 } else { 12.0 };
-    let money_y = screen.bottom() - num_h * if has_suit { 3.0 } else { 5.0 };
+    let money_y = screen.bottom() - num_h * if hud.suit { 3.0 } else { 5.0 };
     let money_x = right_margin - digit_w * 5.0;
     let draw_account = |sp: &HudSprites, sign: &str, value: i32, y: f32, col: Color32| {
         let sign_w = sp.sprite_size(sign, scale).map_or(18.0 * scale, |s| s.x);
@@ -2012,7 +2018,7 @@ fn draw_cs16_hud_impl(
         let cells = account_number_cells(value);
         sp.draw_cells(&painter, &cells, Pos2::new(money_x, y), scale, col);
     };
-    if vis.money && (hud.alive || extras.observer_mode == 0) {
+    if vis.money {
         let mut mr = 255u8;
         let mut mg = 160u8;
         let mut mb = 0u8;
@@ -2150,7 +2156,7 @@ fn draw_cs16_hud_impl(
     }
 
     // 6b. Pickup history cards (`CHudAmmo::DrawHistory`, FUN_10046bc0).
-    if vis.ammo && hud.alive {
+    if vis.ammo {
         let max_h = PICKUP_CARD_HEIGHT * scale;
         for (slot, entry) in extras.pickup_history.iter().enumerate() {
             let Some(entry) = entry else {
@@ -2403,7 +2409,8 @@ fn draw_cs16_hud_impl(
 
     // 9. Top-right: flashlight icon + clipped battery sprite (`FUN_1004a0a0`), then killfeed. The
     // icon is there with the light off and a full battery too: `mp_flashlight 0` hides it.
-    let show_flashlight = hud.alive
+    let show_flashlight = hud.suit
+        && extras.observer_mode == 0
         && !extras.window_open
         && (state.hidden & (HIDEHUD_FLASHLIGHT | HIDEHUD_ALL)) == 0;
     if show_flashlight {
@@ -2998,12 +3005,13 @@ fn paint_hud_message(
     }
 }
 
-/// Name colour of a player (1-based) in the kill feed (client.dll 0x10048270).
-fn killfeed_team_color(state: &HudState, slot: u8) -> Color32 {
-    match state.players.get(&slot).map_or("", |p| p.team.as_str()) {
-        "CT" => TEAM_CT_COLOR,
-        "TERRORIST" => Color32::from_rgb(255, 63, 63),
-        "SPECTATOR" => Color32::from_rgb(255, 178, 0),
+/// Name colour of a team number in the kill feed (client.dll 0x10048180).
+fn killfeed_team_color(team: u8) -> Color32 {
+    match team {
+        1 => Color32::from_rgb(255, 63, 63),
+        2 => TEAM_CT_COLOR,
+        3 => Color32::from_rgb(255, 178, 0),
+        4 => Color32::from_rgb(153, 255, 153),
         _ => Color32::from_rgb(204, 204, 204),
     }
 }
@@ -3053,11 +3061,10 @@ fn paint_death_notices(
         32.0
     });
     let fallback = (12.5 * scale).clamp(12.0, 17.0);
-    let state = hud.hud;
-    let name_of = |slot: u8| match slot.checked_sub(1) {
-        Some(index) => hud
-            .names
-            .get(&index)
+    let name_of = |kept: &Option<String>, slot: u8| match slot.checked_sub(1) {
+        Some(index) => kept
+            .as_ref()
+            .or_else(|| hud.names.get(&index))
             .cloned()
             .unwrap_or_else(|| format!("player {slot}")),
         None => String::new(),
@@ -3075,7 +3082,7 @@ fn paint_death_notices(
         } else {
             Color32::from_rgb(255, 80, 0)
         };
-        let victim = name_of(entry.victim);
+        let victim = name_of(&entry.victim_name, entry.victim);
         let named = killfeed_sprite_name(&entry.weapon);
         let mut icons = Vec::with_capacity(2);
         if let Some(sp) = sprites {
@@ -3114,13 +3121,13 @@ fn paint_death_notices(
                 width(&written) + gap
             };
         let mut texts = vec![
-            (victim_x, victim, killfeed_team_color(state, entry.victim)),
+            (victim_x, victim, killfeed_team_color(entry.victim_team)),
             (icon_x, written, rgb),
         ];
         if entry.killer != 0 && entry.killer != entry.victim {
-            let killer = name_of(entry.killer);
+            let killer = name_of(&entry.killer_name, entry.killer);
             let x = icon_x - gap - width(&killer);
-            texts.push((x, killer, killfeed_team_color(state, entry.killer)));
+            texts.push((x, killer, killfeed_team_color(entry.killer_team)));
         }
         if let Some(sp) = sprites {
             let mut x = icon_x;
@@ -3788,20 +3795,10 @@ mod tests {
     }
 
     #[test]
-    fn killfeed_team_color_reads_one_based_player_slot() {
-        let mut state = HudState::default();
-        state.players.insert(
-            1,
-            cs_clientcore::hud::PlayerScore {
-                team: "CT".to_string(),
-                ..Default::default()
-            },
-        );
-        assert_eq!(killfeed_team_color(&state, 1), team_color("CT"));
-        assert_eq!(
-            killfeed_team_color(&state, 0),
-            Color32::from_rgb(204, 204, 204)
-        );
+    fn the_kill_feed_colours_names_by_the_number_of_the_team() {
+        assert_eq!(killfeed_team_color(2), team_color("CT"));
+        assert_eq!(killfeed_team_color(1), Color32::from_rgb(255, 63, 63));
+        assert_eq!(killfeed_team_color(0), Color32::from_rgb(204, 204, 204));
     }
 
     #[test]
@@ -3823,7 +3820,7 @@ mod tests {
 
     #[test]
     fn intro_without_hidehud_health_shows_only_money() {
-        let vis = compute_hud_visibility(false, 100, HIDEHUD_FLASHLIGHT, false);
+        let vis = compute_hud_visibility(false, 0, HIDEHUD_FLASHLIGHT, false);
         assert!(vis.money);
         assert!(!vis.health_armor);
         assert!(!vis.timer);
@@ -3851,7 +3848,7 @@ mod tests {
         let ammo = |amount| PickupKind::Ammo { ammo_id: 2, amount };
         let mut step = |new: Vec<PickupKind>, now: f64| {
             hud.pickups.extend(new);
-            history.update(&mut hud, None, 800.0, now, 5.9);
+            history.update(&mut hud, None, 800.0, now, now, 5.9);
             let kinds = history
                 .slots()
                 .iter()
@@ -3994,12 +3991,7 @@ mod tests {
     fn ammo_flashes_when_curweapon_would_be_sent() {
         let mut anim = HudAnimState::default();
         let mut hud = HudState {
-            current_weapon: Some(cs_clientcore::hud::CurrentWeapon {
-                is_active: true,
-                weapon_id: 18,
-                clip: 10,
-            }),
-            fov: 90,
+            current_weapon_seq: 1,
             ..Default::default()
         };
         anim.step(0.0, &hud, 0.0);
@@ -4009,7 +4001,7 @@ mod tests {
         hud.ammo.insert(1, 30); // `AmmoX` alone does not flash
         anim.step(0.25, &hud, 0.5);
         assert_eq!(anim.ammo_fade, 190.0);
-        hud.fov = 40; // zooming resends `CurWeapon`
+        hud.current_weapon_seq = 2; // the same weapon and clip again
         anim.step(0.0, &hud, 0.5);
         assert_eq!(anim.ammo_fade, 200.0);
     }
@@ -4089,6 +4081,7 @@ mod tests {
             victim,
             headshot: false,
             weapon: "ak47".into(),
+            ..Default::default()
         };
         let feed = [notice(1, 2), notice(2, 1), notice(2, 2)];
         let names = [(0, "Ann".to_string()), (1, "Bob".to_string())].into();
@@ -4109,6 +4102,7 @@ mod tests {
                     center: None,
                     weapon_switch_timer: 0.0,
                     alive: true,
+                    suit: true,
                     scoped: false,
                     origin: Default::default(),
                     yaw_deg: 0.0,
@@ -4169,6 +4163,7 @@ mod tests {
                 center: None,
                 weapon_switch_timer: 0.0,
                 alive,
+                suit: alive,
                 scoped: false,
                 origin: Vec3::ZERO,
                 yaw_deg: 0.0,
@@ -4176,6 +4171,7 @@ mod tests {
             let extras = HudExtrasContext {
                 hud_draw: true,
                 observer_mode,
+                spectator_bars: observer_mode != 0,
                 scoreboard_open,
                 ..HudExtrasContext::default()
             };
@@ -4222,6 +4218,7 @@ mod tests {
                 center: None,
                 weapon_switch_timer: 0.0,
                 alive,
+                suit: alive,
                 scoped: false,
                 origin: Vec3::ZERO,
                 yaw_deg: 0.0,
@@ -4432,10 +4429,15 @@ mod tests {
 
     #[test]
     fn health_visibility_layout_and_status_anchor_match_build_10210() {
-        let alive_zero = compute_hud_visibility(true, 0, 0, true);
-        assert!(!alive_zero.health_armor);
-        let alive_pos = compute_hud_visibility(true, 100, 0, true);
-        assert!(alive_pos.health_armor);
+        let shown = |suit, mode| {
+            let v = compute_hud_visibility(suit, mode, 0, true);
+            (v.health_armor, v.money, v.ammo, v.crosshair)
+        };
+        assert_eq!(shown(true, 0), (true, true, true, true));
+        // Killed, watching the own body: the ammo stays until the client data loses the suit.
+        assert_eq!(shown(true, 2), (false, false, true, true));
+        assert_eq!(shown(false, 2), (false, false, false, false));
+        assert_eq!(shown(false, 4), (false, false, false, true));
 
         let (cross_x, digits_x) = health_layout_x(24.0, 20.0);
         assert_eq!(cross_x, 12.0);
@@ -4453,12 +4455,14 @@ mod tests {
                 victim: 2,
                 headshot: false,
                 weapon: "ak47".into(),
+                ..Default::default()
             },
             DeathNotice {
                 killer: 2,
                 victim: 3,
                 headshot: true,
                 weapon: "usp".into(),
+                ..Default::default()
             },
         ];
         let times = [1.0, 6.0];
@@ -4482,6 +4486,7 @@ mod tests {
             center: None,
             weapon_switch_timer: 0.0,
             alive: true,
+            suit: true,
             scoped: false,
             origin: Vec3::ZERO,
             yaw_deg: 0.0,
@@ -4642,6 +4647,7 @@ mod tests {
                 center: None,
                 weapon_switch_timer: 0.0,
                 alive: true,
+                suit: true,
                 scoped: false,
                 origin: Vec3::ZERO,
                 yaw_deg: 0.0,

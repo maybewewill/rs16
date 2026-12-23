@@ -21,6 +21,7 @@ use cs_proto48::messages::{
 use crate::client::{ClientState, SignonStage};
 use crate::console::ConsoleOutcome;
 use crate::game::GameDll;
+use crate::precache::ForceUnmodified;
 use crate::server::Server;
 use crate::signon::write_sendres_stage_with_consistency;
 
@@ -558,6 +559,7 @@ impl<G: GameDll> Server<G> {
     /// Installs the server-side file provider used for `dlfile` transfers and consistency checks.
     pub fn set_file_provider(&mut self, provider: Box<dyn ServerFileProvider>) {
         self.file_provider = Some(provider);
+        self.map_consistency_rules = None;
         self.base_resource_list = None;
     }
 
@@ -565,10 +567,55 @@ impl<G: GameDll> Server<G> {
     pub fn set_consistency_rule(&mut self, filename: impl Into<String>, rule: ConsistencyRule) {
         self.consistency_rules
             .insert(filename.into().to_ascii_lowercase(), rule);
+        self.map_consistency_rules = None;
+    }
+
+    /// `SV_TransferConsistencyInfo`: the rules of this map, with the MD5 or the bounds of the
+    /// server's own files.
+    ///
+    /// A file the server does not have is not asked for, unlike the original: that stops the
+    /// server for a missing sprite or model (`Mod_ForName` with `crash`, swds.dll
+    /// `0x101e3dd8`), and asks for any other missing file with a checksum of 0
+    /// (`0x1021d2ff`..`0x1021d354`), which no client that has the file can answer.
+    fn map_rules(&mut self) -> &BTreeMap<String, ConsistencyRule> {
+        if self
+            .map_consistency_rules
+            .as_ref()
+            .is_none_or(|(count, _)| *count != self.spawn_count)
+        {
+            let mut rules = self.consistency_rules.clone();
+            let files = self.file_provider.as_deref();
+            for (name, force) in self.precache.forced() {
+                let rule = match *force {
+                    ForceUnmodified::ExactFile => files
+                        .and_then(|f| f.md5(name))
+                        .map(|md5| ConsistencyRule::ExactFile { md5 }),
+                    ForceUnmodified::ModelSameBounds => files
+                        .and_then(|f| f.studio_bounds(name))
+                        .map(|(mins, maxs)| ConsistencyRule::ModelSameBounds { mins, maxs }),
+                    ForceUnmodified::ModelSpecifyBounds { mins, maxs } => {
+                        Some(ConsistencyRule::ModelSpecifyBounds { mins, maxs })
+                    }
+                    ForceUnmodified::ModelSpecifyBoundsIfAvail { mins, maxs } => {
+                        Some(ConsistencyRule::ModelSpecifyBoundsIfAvail { mins, maxs })
+                    }
+                };
+                if let Some(rule) = rule {
+                    rules.entry(name.to_ascii_lowercase()).or_insert(rule);
+                }
+            }
+            self.map_consistency_rules = Some((self.spawn_count, rules));
+        }
+        &self
+            .map_consistency_rules
+            .as_ref()
+            .expect("made just above")
+            .1
     }
 
     pub fn clear_consistency_rules(&mut self) {
         self.consistency_rules.clear();
+        self.map_consistency_rules = None;
     }
 
     pub fn customization_store(&self) -> &CustomizationStore {
@@ -672,14 +719,14 @@ impl<G: GameDll> Server<G> {
         // (`maxclients == 1`) and HLTV proxies (`host_client->proxy != 0`, `*hltv\1`) from
         // `mp_consistency` checks so HLTV proxies can sign on without submitting `clc_fileconsistency`.
         let consistency_exempt = self.is_proxy(slot) || self.cfg.max_clients <= 1;
-        let consistency = if !consistency_exempt
-            && self.cvars.get_f32("mp_consistency") > 0.0
-            && !self.consistency_rules.is_empty()
-        {
-            attach_consistency_rules(&mut resources, &self.consistency_rules, self.spawn_count)
-        } else {
-            Vec::new()
-        };
+        // The bounds go into the resource list of every client, whether it is asked or not
+        // (`SV_TransferConsistencyInfo` runs once, when the map starts).
+        let spawn_count = self.spawn_count;
+        let mut consistency =
+            attach_consistency_rules(&mut resources, self.map_rules(), spawn_count);
+        if consistency_exempt || self.cvars.get_f32("mp_consistency") == 0.0 {
+            consistency.clear();
+        }
         let mut w = MsgWriter::new();
         if !dlurl.is_empty() {
             let mut end = dlurl.len().min(255);
@@ -753,13 +800,18 @@ impl<G: GameDll> Server<G> {
             self.clients[usize::from(slot)].consistency_verified = true;
             return;
         }
-        match verify_consistency_response(
-            payload,
-            self.spawn_count,
-            &self.resource_cache,
-            &expected,
-            &self.consistency_rules,
-        ) {
+        let verdict = {
+            self.map_rules();
+            let rules = self.map_consistency_rules.as_ref().map(|(_, r)| r);
+            verify_consistency_response(
+                payload,
+                self.spawn_count,
+                &self.resource_cache,
+                &expected,
+                rules.unwrap_or(&self.consistency_rules),
+            )
+        };
+        match verdict {
             Ok(()) => {
                 self.clients[usize::from(slot)].consistency_verified = true;
             }
@@ -1438,6 +1490,24 @@ mod tests {
         srv.clients[0].consistency_verified = false;
         srv.handle_file_consistency(0, &build_reply([0xFF; 16]));
         assert!(srv.clients[0].is_free());
+    }
+
+    /// `SV_SendConsistencyList` (hw.dll `0x1021e2d0`, swds.dll `0x1021cb10`) leaves at once while
+    /// `maxplayers` is 1.
+    #[test]
+    fn a_one_player_server_asks_for_no_files() {
+        for (max_clients, asked) in [(1, 0), (2, 1)] {
+            let mut srv = dummy_server();
+            srv.cfg.max_clients = max_clients;
+            srv.set_consistency_rule(
+                "models/test.mdl",
+                ConsistencyRule::ExactFile { md5: [7; 16] },
+            );
+            connect_slot0(&mut srv);
+            srv.on_stage_sendres(0);
+            assert_eq!(srv.clients[0].expected_consistency.len(), asked);
+            assert_eq!(srv.stage_spawn_check_consistency(0), asked == 0);
+        }
     }
 
     #[test]

@@ -26,7 +26,7 @@ fn game_with_bots() -> Box<LocalGame> {
             ("mp_limitteams".into(), "0".into()),
             ("mp_autoteambalance".into(), "0".into()),
         ],
-        ..LocalOptions::default()
+        ..LocalOptions::repeatable()
     };
     let mut game = LocalGame::start_boxed(&vfs, map, &options).expect("start");
     let world = cs_local::load_server_map(&vfs, map)

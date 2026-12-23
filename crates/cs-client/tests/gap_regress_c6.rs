@@ -11,17 +11,17 @@ use cs_client::audio::{
     reload_sound_path,
 };
 use cs_client::camera::Camera;
-use cs_client::render::scene::{EntRenderMode, RENDERFX_DEAD_PLAYER};
+use cs_client::render::scene::{EntRenderMode, RenderEntity};
 use cs_client::render::skybox::goldsrc_sky_face_quads;
 use cs_client::view::{ViewBuilder, ViewInputs, resolve_corpse_model_path};
 use cs_client::view_effects::{
     BobParams, BobState, StairSmoothState, ViewIdleAngles, calc_viewmodel_angles,
 };
 use cs_client::weather::{MapWeather, SPLASH_SPRITE, WEATHER_SPRITES, Weather, WeatherFrame};
-use cs_clientcore::events::{EventFx, FiredEvent, ViewAnim, WeaponFireFx};
+use cs_clientcore::events::{EventFx, FiredEvent, FxEnv, ViewAnim, WeaponFireFx};
 use cs_clientcore::interp::EmitResult;
 use cs_clientcore::predict::Prediction;
-use cs_clientcore::tempents::FxRandom;
+use cs_clientcore::tempents::{FxRandom, NoWorld};
 use cs_clientcore::{ClientEffects, PrecacheEntry, PrecacheTables};
 use cs_cvar::CVarRegistry;
 use cs_pm::collision::{
@@ -424,162 +424,79 @@ fn gap_218_cl_corpse_spawns_posed_studio_entity_and_fades_after_corpsestay() {
     );
     assert_eq!(resolve_corpse_model_path(""), None);
 
-    let pack = build_instant_demo_pack();
-    let vfs = pack.to_vfs();
-    let mut builder = ViewBuilder::new();
-    builder.set_world_context(None, Some(vfs));
+    // 2. Two real `ClCorpse` messages: `urban` died 1.5 s ago, `leet` now.
     let precache = PrecacheTables::default();
+    let entities = BTreeMap::new();
+    let mut env = FxEnv::new(10.0, &precache, &entities, &NoWorld);
     let mut fx = ClientEffects::default();
-
-    // 2. Encode and decode two real `ClCorpse` UserMsgs:
-    //    - `urban` with `time_diff = -150` (-1.5s anim offset -> already 1.5s into death sequence)
-    //    - `leet` with `time_diff = 0` (0.0s anim offset -> starts at frame 0)
-    let wire_urban = CsUserMsg::ClCorpse {
-        model: "urban".to_string(),
-        origin: [100 * 128, -50 * 128, 24 * 128],
-        angles: Vec3::new(0.0, 90.0, 0.0),
-        time_diff: -150,
-        sequence: 10,
-        body: 2,
-        team: 2,
-        player_id: 3,
-    };
-    let (name, bytes) = encode_cs_usermsg(&wire_urban);
-    assert_eq!(name, "ClCorpse");
-    let decoded = decode_cs_usermsg("ClCorpse", &bytes).expect("decode ClCorpse urban");
-    fx.hud.handle(
-        &SvcMessage::UserMsg {
+    fx.set_corpse_stay(5.0);
+    for (model, x, time_diff, sequence, body) in
+        [("urban", 100, -150, 10, 2), ("leet", 200, 0, 11, 1)]
+    {
+        let msg = CsUserMsg::ClCorpse {
+            model: model.to_string(),
+            origin: [x * 128, -50 * 128, 24 * 128],
+            angles: Vec3::new(0.0, 90.0, 0.0),
+            time_diff,
+            sequence,
+            body,
+            team: 2,
+            player_id: 3,
+        };
+        let (name, bytes) = encode_cs_usermsg(&msg);
+        assert_eq!(name, "ClCorpse");
+        let decoded = decode_cs_usermsg("ClCorpse", &bytes).expect("decode ClCorpse");
+        let msg = SvcMessage::UserMsg {
             id: 122,
             name: "ClCorpse".into(),
             decoded,
-        },
-        10.0,
-    );
+        };
+        fx.handle(&msg, &env);
+    }
 
-    let wire_leet = CsUserMsg::ClCorpse {
-        model: "leet".to_string(),
-        origin: [200 * 128, 30 * 128, 24 * 128],
-        angles: Vec3::new(0.0, 180.0, 0.0),
-        time_diff: 0,
-        sequence: 11,
-        body: 1,
-        team: 1,
-        player_id: 4,
+    let mut builder = ViewBuilder::new();
+    let mut bodies = |now: f64| {
+        env.time = now;
+        fx.update(&env, 0.0);
+        let (view, _) = builder.build_parts(
+            &precache,
+            &mut fx,
+            &BTreeMap::new(),
+            None,
+            Some(0),
+            None,
+            EmitResult::default(),
+            Vec::new(),
+            Vec3::ZERO,
+            &view_inputs(now),
+        );
+        let named = |e: &RenderEntity| builder.models().get(e.model).unwrap().name.clone();
+        let list: Vec<_> = view
+            .scene
+            .entities
+            .iter()
+            .map(|e| (named(e), e.clone()))
+            .collect();
+        list
     };
-    let (_, bytes_leet) = encode_cs_usermsg(&wire_leet);
-    let decoded_leet = decode_cs_usermsg("ClCorpse", &bytes_leet).expect("decode ClCorpse leet");
-    fx.hud.handle(
-        &SvcMessage::UserMsg {
-            id: 122,
-            name: "ClCorpse".into(),
-            decoded: decoded_leet,
-        },
-        10.0,
-    );
+    let list = bodies(10.0);
+    let [(urban_model, urban), (leet_model, leet)] = &list[..] else {
+        panic!("two bodies")
+    };
+    assert_eq!(urban_model, "models/player/urban/urban.mdl");
+    assert_eq!(leet_model, "models/player/leet/leet.mdl");
+    // `time_diff = -150`: the animation is 1.5 s further.
+    assert!((leet.animtime - urban.animtime - 1.5).abs() < 1e-3);
+    assert_eq!(urban.origin, Vec3::new(100.0, -50.0, 24.0));
+    assert_eq!((urban.sequence, urban.body), (10, 2));
+    assert_eq!(urban.rendermode, EntRenderMode::Normal);
+    assert_eq!(urban.renderamt, 255);
 
-    // Verify `time_diff` decoded into `CorpseRecord.delay` (centiseconds -> seconds).
-    assert!((fx.hud.corpses[0].delay - (-1.5)).abs() < 1e-4);
-    assert!((fx.hud.corpses[1].delay - 0.0).abs() < 1e-4);
-
-    let mut inp = view_inputs(10.0);
-    inp.corpsestay = 5.0;
-    let (fv0, _) = builder.build_parts(
-        &precache,
-        &mut fx,
-        &BTreeMap::new(),
-        None,
-        Some(0),
-        None,
-        EmitResult::default(),
-        Vec::new(),
-        Vec3::ZERO,
-        &inp,
-    );
-    let corpse0 = fv0
-        .scene
-        .entities
-        .iter()
-        .find(|e| e.renderfx == RENDERFX_DEAD_PLAYER && e.sequence == 10)
-        .expect("ClCorpse urban must spawn a posed StudioModel entity");
-    let corpse_leet = fv0
-        .scene
-        .entities
-        .iter()
-        .find(|e| e.renderfx == RENDERFX_DEAD_PLAYER && e.sequence == 11)
-        .expect("ClCorpse leet must spawn a posed StudioModel entity");
-
-    // Assert exact resolved player class model paths on the spawned RenderEntities.
-    assert_eq!(
-        builder.models().get(corpse0.model).map(|m| m.name.as_str()),
-        Some("models/player/urban/urban.mdl"),
-        "urban ClCorpse must resolve to models/player/urban/urban.mdl"
-    );
-    assert_eq!(
-        builder
-            .models()
-            .get(corpse_leet.model)
-            .map(|m| m.name.as_str()),
-        Some("models/player/leet/leet.mdl"),
-        "leet ClCorpse must resolve to models/player/leet/leet.mdl"
-    );
-
-    // Assert `time_diff = -150` advances death animation by 1.5s relative to `time_diff = 0`
-    // (`elapsed = (age - delay).max(0)`, `animtime = entity_time - elapsed`).
-    assert!(
-        ((corpse_leet.animtime - corpse0.animtime) - 1.5).abs() < 1e-3,
-        "time_diff=-150 must shift animtime back by 1.5s vs time_diff=0 (urban={}, leet={})",
-        corpse0.animtime,
-        corpse_leet.animtime
-    );
-
-    assert!((corpse0.origin - Vec3::new(100.0, -50.0, 24.0)).length() < 0.25);
-    assert_eq!(corpse0.angles, Vec3::new(0.0, 90.0, 0.0));
-    assert_eq!(corpse0.sequence, 10);
-    assert_eq!(corpse0.body, 2);
-    assert_eq!(corpse0.rendermode, EntRenderMode::Normal);
-    assert_eq!(corpse0.renderamt, 255);
-
-    // At t = 16.0 (age 6.0s = 1.0s into 2.0s fade after 5.0s corpsestay): translucent fade.
-    inp.now = 16.0;
-    let (fv_fade, _) = builder.build_parts(
-        &precache,
-        &mut fx,
-        &BTreeMap::new(),
-        None,
-        Some(0),
-        None,
-        EmitResult::default(),
-        Vec::new(),
-        Vec3::ZERO,
-        &inp,
-    );
-    let corpse_fade = fv_fade
-        .scene
-        .entities
-        .iter()
-        .find(|e| e.sequence == 10 && e.body == 2)
-        .expect("fading corpse still rendered");
-    assert_eq!(corpse_fade.rendermode, EntRenderMode::TransTexture);
-    assert!((i16::from(corpse_fade.renderamt) - 128).abs() <= 2);
-
-    // After stay + fade: removed from scene.
-    inp.now = 17.5;
-    let (fv_gone, _) = builder.build_parts(
-        &precache,
-        &mut fx,
-        &BTreeMap::new(),
-        None,
-        Some(0),
-        None,
-        EmitResult::default(),
-        Vec::new(),
-        Vec3::ZERO,
-        &inp,
-    );
-    assert!(
-        fv_gone.scene.entities.iter().all(|e| e.sequence != 10),
-        "expired corpse must be removed"
-    );
+    // 3. They last 9 seconds more than `cl_corpsestay` and then fade for two.
+    let list = bodies(25.0);
+    assert_eq!(list[0].1.rendermode, EntRenderMode::TransTexture);
+    assert_eq!(list[0].1.renderamt, 127);
+    assert!(bodies(26.0).is_empty());
 }
 
 #[test]

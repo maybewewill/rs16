@@ -251,7 +251,7 @@ impl TraceResult {
         Self {
             fraction: 1.0,
             end_pos: end,
-            plane_normal: Vec3::Z,
+            plane_normal: Vec3::ZERO,
             all_solid: false,
             start_solid: false,
             hit_sky: false,
@@ -513,7 +513,7 @@ impl WorldCollision {
         let mut ctx = TraceCtx {
             fraction: 1.0,
             end_pos: end,
-            plane_normal: Vec3::Z,
+            plane_normal: Vec3::ZERO,
             all_solid: true,
             start_solid: false,
             in_open: false,
@@ -557,7 +557,7 @@ impl WorldCollision {
         let mut ctx = TraceCtx {
             fraction: 1.0,
             end_pos: end,
-            plane_normal: Vec3::Z,
+            plane_normal: Vec3::ZERO,
             all_solid: true,
             start_solid: false,
             in_open: false,
@@ -1027,14 +1027,22 @@ mod tests {
             let dz = (unit() * 2.0 - 1.0) * 512.0;
             let end = start + Vec3::new(dx, dy, dz);
             let tr = world.trace_world(start, end, hulls[i % 4]);
+            // A trace that met no plane has none, as in `SV_SingleClipMoveToEntity`; it said `Z`
+            // when the hash was recorded.
+            let normal = if tr.plane_normal == Vec3::ZERO {
+                assert!(tr.fraction == 1.0 || tr.all_solid);
+                Vec3::Z
+            } else {
+                tr.plane_normal
+            };
             let v = [
                 tr.fraction,
                 tr.end_pos.x,
                 tr.end_pos.y,
                 tr.end_pos.z,
-                tr.plane_normal.x,
-                tr.plane_normal.y,
-                tr.plane_normal.z,
+                normal.x,
+                normal.y,
+                normal.z,
             ];
             for f in v {
                 feed(&f.to_bits().to_le_bytes());

@@ -343,7 +343,8 @@ fn gap_239_cycler_weapon_touch_gives_the_slot_one_item_sound_and_targets() {
             "the prop went into the player's list"
         );
     });
-    b.step(2);
+    // A reliable message waits for the one before it (the buy zone icon).
+    b.step(6);
     assert!(
         b.messages()
             .iter()

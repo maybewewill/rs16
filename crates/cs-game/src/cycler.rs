@@ -452,6 +452,7 @@ impl GameEntity for WeaponCycler {
         if let Some(v) = eng.ent_mut(id) {
             v.solid = SOLID_SLIDEBOX;
             v.movetype = MOVETYPE_NONE;
+            v.collision_box = Some(crate::inventory::WEAPON_REACH);
         }
         if let Some(origin) = eng.ent(id).map(|v| v.origin) {
             eng.set_origin(id, origin);

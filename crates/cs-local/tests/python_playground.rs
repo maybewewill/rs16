@@ -150,7 +150,7 @@ fn start_modded_demo(bots: u32) -> LocalGame {
         text_menus: true,
         enable_mods: true,
         initial_cvars: vec![("mp_freezetime".to_string(), "0".to_string())],
-        ..LocalOptions::default()
+        ..LocalOptions::repeatable()
     };
     let mut local =
         LocalGame::start(&vfs, DEMO_MAP_NAME, &opts).expect("start modded dm_rusthouse");

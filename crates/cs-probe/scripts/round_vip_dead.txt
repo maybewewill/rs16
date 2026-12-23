@@ -1,0 +1,16 @@
+# Rounds of as_oilrig: the VIP dies twice, then the terrorists.
+team ct
+other t
+map as_oilrig
+cvar mp_startmoney 800 16000
+cvar mp_freezetime 0 0
+sync 1600
+
+look 0 0
+wait 50
+cmd kill
+wait 650
+cmd kill
+wait 650
+other cmd kill
+wait 750

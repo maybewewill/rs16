@@ -992,8 +992,17 @@ pub fn build_world_or_player_weapon_mdl(
         WeaponStyle::Sniper => 24.0,
         WeaponStyle::Ak47 | WeaponStyle::M4a1 | WeaponStyle::Shotgun => 18.0,
         WeaponStyle::Smg => 13.0,
-        WeaponStyle::Pistol | WeaponStyle::Knife => 8.0,
-        WeaponStyle::Grenade | WeaponStyle::C4 => 5.0,
+        WeaponStyle::Pistol => 8.0,
+        WeaponStyle::Knife => 7.0,
+        WeaponStyle::Grenade | WeaponStyle::C4 if is_p_model => 5.0,
+        WeaponStyle::Grenade | WeaponStyle::C4 => 3.0,
+    };
+    // `mp_consistency` limits the size of a grenade and a bomb on the ground, in every pose.
+    let (grip_min, grip_max) = match style {
+        WeaponStyle::Grenade | WeaponStyle::C4 if !is_p_model => {
+            (Vec3::new(0.5, -1.2, -3.0), Vec3::new(2.5, 1.2, -1.0))
+        }
+        _ => (Vec3::new(2.0, -1.2, -3.5), Vec3::new(6.0, 1.2, -1.0)),
     };
     mesh.push_box(
         0,
@@ -1002,13 +1011,7 @@ pub fn build_world_or_player_weapon_mdl(
         Vec3::new(len, 1.5, 2.0),
         (0, 0, 31, 31),
     );
-    mesh.push_box(
-        0,
-        0,
-        Vec3::new(2.0, -1.2, -3.5),
-        Vec3::new(6.0, 1.2, -1.0),
-        (32, 0, 63, 31),
-    );
+    mesh.push_box(0, 0, grip_min, grip_max, (32, 0, 63, 31));
 
     let sequences = if !is_p_model && matches!(style, WeaponStyle::Grenade) {
         // Retail `CGrenade::arm_fuse` picks tumble sequence 3..=6 (`grenade.rs:1568`).

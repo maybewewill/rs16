@@ -27,6 +27,13 @@ use cs_transport::PeerAddr;
 use cs_vfs::{Vfs, VfsConfig};
 use glam::Vec3;
 
+/// The default settings, without the check of the clients' files: a probe has none.
+fn probe_cvars() -> CVarRegistry {
+    let mut cvars = CVarRegistry::new_with_defaults();
+    cvars.set("mp_consistency", "0");
+    cvars
+}
+
 type Action = Box<dyn FnOnce(&mut CsGame, &mut EngineApi<'_>)>;
 
 /// `CsGame` plus the closures the test queued, which run at the start of the next frame.
@@ -120,13 +127,7 @@ impl Bench {
             actions: Vec::new(),
         };
         Self {
-            server: Server::new(
-                cfg,
-                map,
-                rig,
-                DeltaRegistry::cs16_default(),
-                CVarRegistry::new_with_defaults(),
-            ),
+            server: Server::new(cfg, map, rig, DeltaRegistry::cs16_default(), probe_cvars()),
             hub: LoopbackHub::new(),
             now: 0.0,
         }
@@ -778,7 +779,7 @@ fn de_dust2_baselines_are_those_of_rehlds() {
             actions: Vec::new(),
         },
         DeltaRegistry::cs16_default(),
-        CVarRegistry::new_with_defaults(),
+        probe_cvars(),
     );
     let numbers = server.baseline_numbers();
     assert_eq!(numbers.len(), 1 + 8 + brush_entities);

@@ -1,0 +1,12 @@
+# The time runs out on as_oilrig with the VIP where it started.
+team ct
+other t
+map as_oilrig
+cvar mp_startmoney 800 16000
+cvar mp_freezetime 0 0
+cvar mp_roundtime 1 5
+sync 1600
+
+look 0 0
+wait 6100
+wait 700

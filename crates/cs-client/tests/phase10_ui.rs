@@ -419,6 +419,7 @@ fn ui_hud_health_armor_ammo_money_timer_renders_hud_state() {
             center: None,
             weapon_switch_timer: 0.0,
             alive: true,
+            suit: true,
             scoped: false,
             origin: Vec3::ZERO,
             yaw_deg: 0.0,
@@ -451,6 +452,7 @@ fn ui_hud_crosshair_and_awp_scope_adjusts_color_and_renders() {
             center: None,
             weapon_switch_timer: 0.0,
             alive: true,
+            suit: true,
             scoped: true,
             origin: Vec3::ZERO,
             yaw_deg: 0.0,
@@ -496,6 +498,7 @@ fn ui_hud_radar_and_nvg_overlay_renders_teammates_and_radartype() {
             center: None,
             weapon_switch_timer: 0.0,
             alive: true,
+            suit: true,
             scoped: false,
             origin: Vec3::ZERO,
             yaw_deg: 45.0,
@@ -526,6 +529,7 @@ fn ui_hud_killfeed_chat_radio_netgraph_respects_con_color_and_saytext() {
         victim: 2,
         headshot: true,
         weapon: "ak47".into(),
+        ..Default::default()
     }];
     let chat = vec!["Hello team".into()];
     let out = run_egui_frame(|ctx| {
@@ -540,6 +544,7 @@ fn ui_hud_killfeed_chat_radio_netgraph_respects_con_color_and_saytext() {
             center: None,
             weapon_switch_timer: 0.0,
             alive: true,
+            suit: true,
             scoped: false,
             origin: Vec3::ZERO,
             yaw_deg: 0.0,
@@ -1505,6 +1510,7 @@ fn ui_hud_with_runtime_renders_engine_font_lines() {
         victim: 1,
         headshot: true,
         weapon: "ak47".to_string(),
+        ..Default::default()
     }];
     let chat = vec!["Alpha : rush b".to_string()];
     let view = HudView {
@@ -1518,6 +1524,7 @@ fn ui_hud_with_runtime_renders_engine_font_lines() {
         center: Some("Bomb has been planted!"),
         weapon_switch_timer: 0.0,
         alive: true,
+        suit: true,
         scoped: false,
         origin: Vec3::ZERO,
         yaw_deg: 0.0,
@@ -1978,6 +1985,7 @@ fn screen5_hud_saytext_and_pickup_history_with_retail_weapon_cards() {
             center: None,
             weapon_switch_timer: 0.0,
             alive: true,
+            suit: true,
             scoped: false,
             origin: Vec3::ZERO,
             yaw_deg: 0.0,

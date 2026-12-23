@@ -333,52 +333,52 @@ evidence = "crates/cs-game/tests/phase7_env_items.rs::sound_entities_ambient_spe
 [[item]]
 id = "ammo_338magnum"
 status = "tested"
-evidence = "crates/cs-game/tests/phase7_env_items.rs::ammo_boxes_grant_rounds_and_respawn_on_round_restart"
+evidence = "crates/cs-game/tests/phase7_env_items.rs::ammo_boxes_grant_rounds_once_and_go, ammo_boxes_of_a_map_are_gone_after_two_seconds"
 
 [[item]]
 id = "ammo_357sig"
 status = "tested"
-evidence = "crates/cs-game/tests/phase7_env_items.rs::ammo_boxes_grant_rounds_and_respawn_on_round_restart"
+evidence = "crates/cs-game/tests/phase7_env_items.rs::ammo_boxes_grant_rounds_once_and_go, ammo_boxes_of_a_map_are_gone_after_two_seconds"
 
 [[item]]
 id = "ammo_45acp"
 status = "tested"
-evidence = "crates/cs-game/tests/phase7_env_items.rs::ammo_boxes_grant_rounds_and_respawn_on_round_restart"
+evidence = "crates/cs-game/tests/phase7_env_items.rs::ammo_boxes_grant_rounds_once_and_go, ammo_boxes_of_a_map_are_gone_after_two_seconds"
 
 [[item]]
 id = "ammo_50ae"
 status = "tested"
-evidence = "crates/cs-game/tests/phase7_env_items.rs::ammo_boxes_grant_rounds_and_respawn_on_round_restart"
+evidence = "crates/cs-game/tests/phase7_env_items.rs::ammo_boxes_grant_rounds_once_and_go, ammo_boxes_of_a_map_are_gone_after_two_seconds"
 
 [[item]]
 id = "ammo_556nato"
 status = "tested"
-evidence = "crates/cs-game/tests/phase7_env_items.rs::ammo_boxes_grant_rounds_and_respawn_on_round_restart"
+evidence = "crates/cs-game/tests/phase7_env_items.rs::ammo_boxes_grant_rounds_once_and_go, ammo_boxes_of_a_map_are_gone_after_two_seconds"
 
 [[item]]
 id = "ammo_556natobox"
 status = "tested"
-evidence = "crates/cs-game/tests/phase7_env_items.rs::ammo_boxes_grant_rounds_and_respawn_on_round_restart"
+evidence = "crates/cs-game/tests/phase7_env_items.rs::ammo_boxes_grant_rounds_once_and_go, ammo_boxes_of_a_map_are_gone_after_two_seconds"
 
 [[item]]
 id = "ammo_57mm"
 status = "tested"
-evidence = "crates/cs-game/tests/phase7_env_items.rs::ammo_boxes_grant_rounds_and_respawn_on_round_restart"
+evidence = "crates/cs-game/tests/phase7_env_items.rs::ammo_boxes_grant_rounds_once_and_go, ammo_boxes_of_a_map_are_gone_after_two_seconds"
 
 [[item]]
 id = "ammo_762nato"
 status = "tested"
-evidence = "crates/cs-game/tests/phase7_env_items.rs::ammo_boxes_grant_rounds_and_respawn_on_round_restart"
+evidence = "crates/cs-game/tests/phase7_env_items.rs::ammo_boxes_grant_rounds_once_and_go, ammo_boxes_of_a_map_are_gone_after_two_seconds"
 
 [[item]]
 id = "ammo_9mm"
 status = "tested"
-evidence = "crates/cs-game/tests/phase7_env_items.rs::ammo_boxes_grant_rounds_and_respawn_on_round_restart"
+evidence = "crates/cs-game/tests/phase7_env_items.rs::ammo_boxes_grant_rounds_once_and_go, ammo_boxes_of_a_map_are_gone_after_two_seconds"
 
 [[item]]
 id = "ammo_buckshot"
 status = "tested"
-evidence = "crates/cs-game/tests/phase7_env_items.rs::ammo_boxes_grant_rounds_and_respawn_on_round_restart"
+evidence = "crates/cs-game/tests/phase7_env_items.rs::ammo_boxes_grant_rounds_once_and_go, ammo_boxes_of_a_map_are_gone_after_two_seconds"
 
 [[item]]
 id = "beam"

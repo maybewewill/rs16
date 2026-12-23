@@ -16,6 +16,13 @@ use cs_proto48::messages::SvcMessage;
 use cs_proto48::usermsg::{CsUserMsg, USERMSG_BASE_ID, UserMsgRegistry, encode_cs_usermsg};
 use cs_transport::{LoopbackEndpoint, LoopbackHub, PeerAddr};
 
+/// The default settings, without the check of the clients' files: a probe has none.
+fn probe_cvars() -> CVarRegistry {
+    let mut cvars = CVarRegistry::new_with_defaults();
+    cvars.set("mp_consistency", "0");
+    cvars
+}
+
 type Action = Box<dyn FnOnce(&mut CsGame, &mut EngineApi<'_>)>;
 
 /// `CsGame` plus the closures the test queued, which run at the start of the next frame.
@@ -125,13 +132,7 @@ impl Bench {
             }
         }
         let map = ServerMap::stub_with_entities("test", entities);
-        let server = Server::new(
-            cfg,
-            map,
-            rig,
-            DeltaRegistry::cs16_default(),
-            CVarRegistry::new_with_defaults(),
-        );
+        let server = Server::new(cfg, map, rig, DeltaRegistry::cs16_default(), probe_cvars());
         Self {
             server,
             hub: LoopbackHub::new(),

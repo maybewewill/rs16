@@ -112,6 +112,7 @@ fn gap_187_pickup_history_life_follows_hud_drawhistory_time() {
         amount: 30,
     };
     app.session.with_hud_mut(|h| {
+        h.message_time = 100.0;
         h.pickups
             .extend([PickupKind::Weapon { weapon_id: 28 }, picked(4)]);
     });
@@ -123,7 +124,10 @@ fn gap_187_pickup_history_life_follows_hud_drawhistory_time() {
     }
     // Default retail value is 5 seconds.
     app.cvars.set("hud_drawhistory_time", "5");
-    app.session.with_hud_mut(|h| h.pickups.push_back(picked(7)));
+    app.session.with_hud_mut(|h| {
+        h.message_time = 200.0;
+        h.pickups.push_back(picked(7));
+    });
     app.collect_hud_feeds(200.0);
     let fresh = app
         .feeds
@@ -136,7 +140,10 @@ fn gap_187_pickup_history_life_follows_hud_drawhistory_time() {
     assert_eq!(fresh.end_time, 205.0);
     // 0 hides new cards immediately.
     app.cvars.set("hud_drawhistory_time", "0");
-    app.session.with_hud_mut(|h| h.pickups.push_back(picked(9)));
+    app.session.with_hud_mut(|h| {
+        h.message_time = 300.0;
+        h.pickups.push_back(picked(9));
+    });
     app.collect_hud_feeds(300.0);
     assert!(
         app.feeds.pickups.slots().iter().all(Option::is_none),

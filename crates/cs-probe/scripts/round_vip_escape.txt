@@ -1,0 +1,62 @@
+# The VIP of as_oilrig walks to the safety zone; the measured part is the last steps, the end of
+# the round and the next one.
+team ct
+other t
+map as_oilrig
+cvar mp_startmoney 800 16000
+cvar mp_freezetime 0 0
+sync 10500
+goto 352 -24
+goto 400 -24
+goto 416 216
+goto 368 248
+goto 320 232
+goto 304 200
+goto 304 176
+goto 320 136
+goto 496 -136
+goto 496 -160
+goto 320 -216
+goto 176 -232
+goto 160 -760
+goto 367 -976
+goto 799 -976
+goto 831 -1008
+goto 831 -1040
+goto 815 -1056
+goto 623 -1184
+goto 271 -1232
+goto 304 -1208
+goto 528 -1064
+goto 720 -1048
+goto 736 -1000
+goto 688 -968
+goto 144 -920
+goto 128 -856
+goto 96 -568
+goto 48 -536
+goto -144 -520
+goto -160 -488
+goto -208 232
+goto -224 248
+goto -304 264
+goto -336 200
+goto -320 -40
+goto -240 -56
+goto -208 -24
+goto -160 232
+goto -96 264
+goto 560 248
+goto 576 184
+goto 544 -72
+goto 528 -120
+goto 1360 -322 8
+goto 1440 -322
+goto 1480 -660 8
+goto 1545 -660 8
+goto 1540 -518 2
+
+look 0 45
+wait 150
+press forward 120
+wait 900

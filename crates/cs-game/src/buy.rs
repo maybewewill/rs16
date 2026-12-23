@@ -172,17 +172,6 @@ impl Signals {
     pub fn state(&self) -> u8 {
         self.state
     }
-
-    /// Immediately sets `flags` in the active state without touching pending touch signals.
-    pub fn set_state_bit(&mut self, flags: u8) {
-        self.state |= flags;
-    }
-
-    /// Clears `flags` from both pending signals and active state.
-    pub fn clear_bit(&mut self, flags: u8) {
-        self.signal &= !flags;
-        self.state &= !flags;
-    }
 }
 
 /// `func_buyzone` (`CBuyZone`): a trigger brush in which the players of its team (any team for
@@ -314,16 +303,10 @@ fn zone_icon_clear(g: &GameState, eng: &mut EngineApi<'_>, slot: u8, sprite: &st
     }
 }
 
-/// `BuyZoneIcon_Clear`: the `buyzone` icon is hidden (see [`zone_icon_clear`]).
+/// `BuyZoneIcon_Clear` (`mp.dll 0x10094510`): the `buyzone` icon is hidden (see
+/// [`zone_icon_clear`]). The signals stay as they are, so the next `HandleSignals` after a death
+/// hides the icon once more.
 pub(crate) fn buy_zone_icon_clear(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
-    if let Some(p) = g
-        .players
-        .get_mut(usize::from(slot))
-        .and_then(Option::as_mut)
-    {
-        p.shown_zone_signals &= !SIGNAL_BUY;
-        p.signals.clear_bit(SIGNAL_BUY);
-    }
     zone_icon_clear(g, eng, slot, "buyzone");
 }
 
@@ -448,92 +431,18 @@ fn old_check_rescue_zone(g: &mut GameState, eng: &EngineApi<'_>, slot: u8) {
     }
 }
 
-fn aabb_overlaps(a_min: Vec3, a_max: Vec3, b_min: Vec3, b_max: Vec3) -> bool {
-    a_min.x <= b_max.x
-        && a_max.x >= b_min.x
-        && a_min.y <= b_max.y
-        && a_max.y >= b_min.y
-        && a_min.z <= b_max.z
-        && a_max.z >= b_min.z
-}
-
-/// True when the living player in `slot` is geometrically inside a buy zone of their team
-/// (`func_buyzone` AABB overlap, or within [`OLD_BUY_ZONE_RADIUS`] of a team spawn on maps without
-/// `func_buyzone`). Used at spawn (tick 0) and during `mp_freezetime` so instant buy binds never
-/// fail while waiting for the first `HandleSignals` / trigger touch tick.
-pub(crate) fn is_in_buy_zone_now(g: &GameState, eng: &EngineApi<'_>, slot: u8) -> bool {
-    let Some(p) = g.players.get(usize::from(slot)).and_then(Option::as_ref) else {
-        return false;
+/// `OLD_CheckBuyZone`: on a map without a `func_buyzone` the spawn points of the player's team
+/// are one within [`OLD_BUY_ZONE_RADIUS`].
+fn old_check_buy_zone(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
+    let class = match g.players[usize::from(slot)].as_ref().map(|p| p.team) {
+        Some(Team::Terrorist) => crate::world::T_SPAWN_CLASS,
+        Some(Team::Ct) => crate::world::CT_SPAWN_CLASS,
+        _ => return,
     };
-    let team_id = i32::from(p.team.id());
-    if team_id == 0 {
-        return false;
-    }
-    let id = eng.client_edict(slot);
-    let Some(pv) = eng.ent(id) else {
-        return false;
-    };
-    if pv.deadflag != DEAD_NO {
-        return false;
-    }
-    if !g.rules.map_has_buy_zone() {
-        let class = match p.team {
-            Team::Terrorist => crate::world::T_SPAWN_CLASS,
-            Team::Ct => crate::world::CT_SPAWN_CLASS,
-            _ => return false,
-        };
-        return near_any(eng, slot, class, |d| d < OLD_BUY_ZONE_RADIUS);
-    }
-    let mut cursor = None;
-    while let Some(zone_id) = eng.find_by_classname(cursor, "func_buyzone") {
-        cursor = Some(zone_id);
-        let Some(zone_team) = eng
-            .private::<Box<dyn GameEntity>>(zone_id)
-            .and_then(|e| e.buy_zone_team())
-        else {
-            continue;
-        };
-        if zone_team != 0 && zone_team != team_id {
-            continue;
-        }
-        if let Some(zv) = eng.ent(zone_id)
-            && aabb_overlaps(pv.absmin, pv.absmax, zv.absmin, zv.absmax)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Immediately populates `SIGNAL_BUY` in `p.signals.state()` on spawn (tick 0) when the player
-/// spawns inside a buy zone, leaving `shown_zone_signals` clear so `HandleSignals` emits the
-/// `buyzone` `StatusIcon` once on the first client data update.
-pub(crate) fn sync_buy_signal_on_spawn(g: &mut GameState, eng: &EngineApi<'_>, slot: u8) {
-    if is_in_buy_zone_now(g, eng, slot)
-        && let Some(p) = g
-            .players
-            .get_mut(usize::from(slot))
-            .and_then(Option::as_mut)
+    if near_any(eng, slot, class, |d| d < OLD_BUY_ZONE_RADIUS)
+        && let Some(p) = g.players[usize::from(slot)].as_mut()
     {
-        p.signals.set_state_bit(SIGNAL_BUY);
-    }
-}
-
-/// Synchronises `SIGNAL_BUY` in `p.signals` after a test teleport (`place_player`), preserving
-/// `shown_zone_signals` so `HandleSignals` sends the proper show/hide edge.
-#[cfg(feature = "test-hooks")]
-pub(crate) fn sync_buy_signal_after_move(g: &mut GameState, eng: &EngineApi<'_>, slot: u8) {
-    let in_buy = is_in_buy_zone_now(g, eng, slot);
-    if let Some(p) = g
-        .players
-        .get_mut(usize::from(slot))
-        .and_then(Option::as_mut)
-    {
-        if in_buy {
-            p.signals.set_state_bit(SIGNAL_BUY);
-        } else {
-            p.signals.clear_bit(SIGNAL_BUY);
-        }
+        p.signals.signal(SIGNAL_BUY);
     }
 }
 
@@ -544,27 +453,12 @@ pub(crate) fn sync_buy_signal_after_move(g: &mut GameState, eng: &EngineApi<'_>,
 /// become the state and each change of a signal sets or clears its icon, in the order buy, bomb,
 /// rescue, escape, VIP safety.
 ///
-/// For `SIGNAL_BUY`, we also test current buyzone geometry directly so a player who just spawned
-/// or is frozen during `mp_freezetime` always holds `SIGNAL_BUY` immediately from tick 0.
-fn handle_signals(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
-    raise_buy_signal(g, eng, slot);
-    apply_signals(g, eng, slot);
-}
-
-/// Raises [`SIGNAL_BUY`] for a player who stands in a buy zone now.
-fn raise_buy_signal(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
-    if is_in_buy_zone_now(g, eng, slot)
-        && let Some(p) = g
-            .players
-            .get_mut(usize::from(slot))
-            .and_then(Option::as_mut)
-    {
-        p.signals.signal(SIGNAL_BUY);
+/// A player who has just spawned is in no zone at the first call, for nothing has touched the
+/// player yet: the `buyzone` icon and the right to buy come with the next one, half a second later.
+pub(crate) fn handle_signals(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
+    if !g.rules.map_has_buy_zone() {
+        old_check_buy_zone(g, eng, slot);
     }
-}
-
-/// The rest of `HandleSignals`: what was raised becomes the state, and the icons follow.
-fn apply_signals(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     if !g.rules.map_has_bomb_zone() {
         old_check_bomb_target(g, eng, slot);
     }
@@ -579,8 +473,7 @@ fn apply_signals(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
         return;
     };
     let signal = p.signals.pending();
-    let changed = p.shown_zone_signals ^ signal;
-    p.shown_zone_signals = signal;
+    let changed = p.signals.state() ^ signal;
     p.signals.update();
     let on = |bit: u8| signal & bit != 0;
     if changed & SIGNAL_BUY != 0 {
@@ -619,31 +512,6 @@ fn apply_signals(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
             zone_icon_clear(g, eng, slot, "vipsafety");
         }
     }
-}
-
-/// The next regular `HandleSignals` is half a second from `now`.
-pub(crate) fn delay_signals(p: &mut crate::player::Player, now: f64) {
-    if now > p.next_handle_signals {
-        p.next_handle_signals = now + HANDLE_SIGNALS_INTERVAL;
-    }
-}
-
-/// The `HandleSignals` of `ForceClientDllUpdate` (`mp.dll 0x100968e0`), right after the one that
-/// took the touched zones: nothing touched the player since, so it is in no zone (no icon, no
-/// buying) until the next regular call. Without a `func_buyzone` the spawn points are looked at
-/// again and the icon stays.
-pub(crate) fn handle_signals_again(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
-    if let Some(p) = g
-        .players
-        .get_mut(usize::from(slot))
-        .and_then(Option::as_mut)
-    {
-        p.shown_zone_signals = p.signals.state();
-    }
-    if !g.rules.map_has_buy_zone() {
-        raise_buy_signal(g, eng, slot);
-    }
-    apply_signals(g, eng, slot);
 }
 
 /// The call `UpdateClientData` makes at its end: `HandleSignals` when `m_tmHandleSignals` has
@@ -688,8 +556,8 @@ pub(crate) fn can_player_buy(
     }
     let buy_anywhere =
         eng.cvar_f32("mp_buy_anywhere") != 0.0 || eng.cvar_f32("mp_warmup_mode") != 0.0;
-    // Is the player in a buy zone? Check both cached signal state and live geometry (tick-0 safe).
-    if !buy_anywhere && p.signals.state() & SIGNAL_BUY == 0 && !is_in_buy_zone_now(g, eng, slot) {
+    // Is the player in a buy zone?
+    if !buy_anywhere && p.signals.state() & SIGNAL_BUY == 0 {
         return false;
     }
     let mut buy_time = (eng.cvar_f32("mp_buytime") * 60.0) as i32;
@@ -1775,9 +1643,7 @@ pub(crate) fn client_command(
         .and_then(Option::as_ref)
         .map(|p| {
             g.rules.knife_round == crate::rules::KnifeRoundState::Inactive
-                && ((p.signals.state() & SIGNAL_BUY != 0)
-                    || is_in_buy_zone_now(g, eng, slot)
-                    || buy_anywhere)
+                && (p.signals.state() & SIGNAL_BUY != 0 || buy_anywhere)
         });
     let Some(in_zone) = in_zone else {
         return;

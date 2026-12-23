@@ -55,7 +55,7 @@ use cs_client::render::fsr::{FsrConfig, FsrQuality};
 use cs_client::render::mdl_renderer::{StudioInstance, viewmodel_transform_with_angles};
 #[cfg(feature = "rtx")]
 use cs_client::render::rtx::RtxConfig;
-use cs_client::render::scene::{ModelRegistry, RENDERFX_DEAD_PLAYER, angle_vectors};
+use cs_client::render::scene::{ModelRegistry, angle_vectors};
 use cs_client::render::{RenderSettings, Renderer, SceneDynamicData};
 use cs_client::ui::console::{ConsoleRenderCtx, ConsoleUi};
 use cs_client::ui::options::{OptionsRenderCtx, OptionsTab, OptionsUi};
@@ -130,7 +130,7 @@ fn start_local(
             .iter()
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect(),
-        ..LocalOptions::default()
+        ..LocalOptions::repeatable()
     };
     let mut game = LocalGame::start(vfs, map, &opts).expect("LocalGame::start");
     let bsp = Arc::new(BspMap::load(vfs, map).expect("load BSP"));
@@ -150,7 +150,7 @@ fn start_local(
     conn.set_fx_world(Box::new(MapFxWorld::new(
         Some(Arc::clone(&coll)),
         Some(vfs.clone()),
-        view.names(),
+        view.fx_link(),
     )));
     (game, view, bsp, coll)
 }
@@ -225,7 +225,8 @@ fn join_player(game: &mut LocalGame, view: &mut ViewBuilder, team: &str, class: 
     }
     game.connection_mut()
         .send_stringcmd(&format!("joinclass {class}"));
-    for _ in 0..14 {
+    // The spawn, and the half second until the player can buy.
+    for _ in 0..74 {
         let _ = step_view(
             game,
             view,
@@ -973,16 +974,18 @@ fn gate_2_dropped_weapon_g_and_cl_bob_on_dust2() {
         let start_f = first_seen_frame.unwrap_or_else(|| {
             panic!("{label}: dropped {expected_w_mdl} never appeared in FrameView.scene.entities!")
         });
+        // The original draws it once the render time, `ex_interp` (0.1 s) behind, reaches its first
+        // update: about ten frames here.
         assert!(
-            start_f <= 3,
-            "{label}: dropped {expected_w_mdl} took {start_f} frames to appear (must appear at t=0.00s)"
+            (8..=13).contains(&start_f),
+            "{label}: dropped {expected_w_mdl} appeared after {start_f} frames instead of after ex_interp"
         );
         assert_eq!(
             missing_after_spawn, 0,
             "{label}: dropped {expected_w_mdl} vanished on {missing_after_spawn} frames during t=0..5s (ex_interp drop or instant self-pickup!)"
         );
         assert!(
-            total_visible_frames >= 497,
+            total_visible_frames >= 485,
             "{label}: expected continuous visibility across 500 frames, got {total_visible_frames}"
         );
         let wb_pos = last_wb_origin.expect("weaponbox origin");
@@ -1873,7 +1876,7 @@ fn gate_3_third_person_and_first_person_mdl_animations_and_cl_corpse() {
             );
         }
         let _ = game.console("sv_restart 1");
-        for _ in 0..160 {
+        for _ in 0..240 {
             let _ = step_view(
                 &mut game,
                 &mut view,
@@ -1922,7 +1925,7 @@ fn gate_3_third_person_and_first_person_mdl_animations_and_cl_corpse() {
             };
             let (fv, _) = step_view(&mut game, &mut view, aim, make_cmd(aim, 0.0, 0.0, btns, 10));
             let has_corpse = fv.scene.entities.iter().any(|e| {
-                e.renderfx == RENDERFX_DEAD_PLAYER
+                !e.player
                     && view.models().get(e.model).is_some_and(|m| {
                         let n = m.name.to_ascii_lowercase();
                         n.contains("models/player/") && n.ends_with(".mdl")
@@ -1970,7 +1973,7 @@ fn gate_4_zbot_and_stock_map_setpieces() {
             max_clients: 4,
             bots: 0,
             initial_cvars: vec![("mp_freezetime".into(), "0".into())],
-            ..LocalOptions::default()
+            ..LocalOptions::repeatable()
         };
         let mut game = LocalGame::start_with_map(
             bsp_with_boxes("gate4_ladder", ents, &boxes),
@@ -2061,7 +2064,7 @@ fn gate_4_zbot_and_stock_map_setpieces() {
             max_clients: 4,
             bots: 0,
             initial_cvars: vec![("mp_freezetime".into(), "0".into())],
-            ..LocalOptions::default()
+            ..LocalOptions::repeatable()
         };
         let mut game = LocalGame::start_with_map(
             bsp_with_boxes("gate4_door", ents, &boxes),
@@ -2141,7 +2144,7 @@ fn gate_4_zbot_and_stock_map_setpieces() {
             max_clients: 4,
             bots: 0,
             initial_cvars: vec![("mp_freezetime".into(), "0".into())],
-            ..LocalOptions::default()
+            ..LocalOptions::repeatable()
         };
         let mut game = LocalGame::start_with_map(
             bsp_with_boxes("gate4_breakable", ents, &boxes),
@@ -2370,7 +2373,7 @@ fn gate_4_zbot_and_stock_map_setpieces() {
         }
         let _ = game.console("sv_restart 1");
         // Wait for the restart to fully complete — player respawns in CT buyzone.
-        for _ in 0..160 {
+        for _ in 0..240 {
             let _ = step_view(
                 &mut game,
                 &mut view,
@@ -2558,7 +2561,7 @@ fn gate_4_zbot_and_stock_map_setpieces() {
                 ("mp_freezetime".into(), "0".into()),
                 ("bot_defer_to_human".into(), "0".into()),
             ],
-            ..LocalOptions::default()
+            ..LocalOptions::repeatable()
         };
         let mut game = LocalGame::start_with_map(
             bsp_with_boxes("gate4_hostages", ents, &boxes),

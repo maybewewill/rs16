@@ -1744,13 +1744,14 @@ impl Cs16App {
         }
         let _ = self.session.with_hud_mut(|hud| {
             intermission = hud.intermission;
+            let stamp = hud.message_time;
             let local_team = local_slot1
                 .and_then(|s| hud.players.get(&s))
                 .map(|p| p.team.as_str())
                 .filter(|t| *t == "CT" || *t == "TERRORIST")
                 .map(str::to_string);
             for d in hud.deaths.drain(..) {
-                feeds.deaths.push((d, now));
+                feeds.deaths.push((d.named(&names), stamp));
             }
             let mut say = |players: &BTreeMap<u8, cs_clientcore::hud::PlayerScore>,
                            slot: u8,
@@ -1762,7 +1763,7 @@ impl Cs16App {
                         .checked_sub(1)
                         .and_then(|slot| names.get(&slot).cloned()),
                 };
-                feeds.chat.push(entry, now, chat_life, watching)
+                feeds.chat.push(entry, stamp, chat_life, watching)
             };
             for line in hud.chat.drain(..) {
                 let team = hud.players.get(&line.sender).map(|p| p.team.clone());
@@ -1786,7 +1787,7 @@ impl Cs16App {
             }
             feeds
                 .pickups
-                .update(hud, hud_sprites, screen_height, now, pickup_life);
+                .update(hud, hud_sprites, screen_height, stamp, now, pickup_life);
             let mut got_dest4 = false;
             for line in hud.text.drain(..) {
                 let is_chat = line.dest == 3 || line.dest == 5;
@@ -1833,7 +1834,7 @@ impl Cs16App {
             match (&hud.menu, &feeds.menu_since) {
                 (Some(m), _) if m.multipart => feeds.menu_since = None,
                 (Some(m), Some((_, t))) if *t == m.text => {}
-                (Some(m), _) => feeds.menu_since = Some((now, m.text.clone())),
+                (Some(m), _) => feeds.menu_since = Some((stamp, m.text.clone())),
                 (None, _) => feeds.menu_since = None,
             }
             if let Some(m) = &hud.menu
@@ -4021,7 +4022,6 @@ impl Cs16App {
                 view_entity: self.session.view_entity(),
                 predicted_view_anims: self.session.drain_view_anims(),
                 cl_lw: self.cvars.get_bool("cl_lw"),
-                corpsestay,
                 tracer: cs_client::render::particles::TracerParams::from_cvars(&self.cvars),
             };
             let angles = Vec3::new(
@@ -4367,19 +4367,19 @@ impl Cs16App {
         };
         rt.egui_ctx.begin_pass(raw_input);
 
-        let (hud_health, hud_hidden, hud_timer_vis, hud_nvg, hud_money) = self
+        let (hud_hidden, hud_timer_vis, hud_nvg, hud_money) = self
             .session
-            .with_hud(|h| {
-                (
-                    i32::from(h.health),
-                    h.hidden,
-                    h.timer_visible,
-                    h.night_vision,
-                    h.money,
-                )
-            })
-            .unwrap_or((0, 0, false, false, 0));
-        let hud_vis = compute_hud_visibility(alive, hud_health, hud_hidden, hud_timer_vis);
+            .with_hud(|h| (h.hidden, h.timer_visible, h.night_vision, h.money))
+            .unwrap_or((0, false, false, 0));
+        let hud_client_data = self.session.hud_client_data();
+        // The bars go at once with the observer mode (client.dll 0x100552d0).
+        let watching = hud_client_data.observer_mode != 0 && observer_mode != 0;
+        let hud_vis = compute_hud_visibility(
+            hud_client_data.suit,
+            observer_mode,
+            hud_hidden,
+            hud_timer_vis,
+        );
         let mut inset_request: Option<cs_client::render::InsetRequest> = None;
         // Retail draws no part of the HUD while the game menu is open.
         if has_view && !self.menu_ui.visible {
@@ -4394,11 +4394,9 @@ impl Cs16App {
                 || self.password_ui.open
                 || self.disconnect_err_ui.open
                 || self.quit_prompt_open;
-            let allow_crosshair =
-                hud_vis.crosshair || (!alive && observer_mode == 4 && (hud_hidden & (1 << 6)) == 0);
             if !game_ui
                 && wid != 0
-                && allow_crosshair
+                && hud_vis.crosshair
                 && !scoped
                 && should_draw_dynamic_crosshair(v.fov, wid)
             {
@@ -4438,6 +4436,7 @@ impl Cs16App {
                 chat_input_open: self.chat_ui.open,
                 pickup_history: pickups.slots(),
                 observer_mode,
+                spectator_bars: watching,
                 scoreboard_open: show_scores,
                 window_open: self.motd_ui.open || self.buy_team_class_ui.is_open(),
                 local_team: local_team_owned.as_deref(),
@@ -4457,6 +4456,7 @@ impl Cs16App {
                     center: center.as_deref(),
                     weapon_switch_timer: 0.0,
                     alive,
+                    suit: hud_client_data.suit,
                     scoped,
                     origin: v.player_origin,
                     yaw_deg: self.camera.yaw_deg,
@@ -4666,7 +4666,7 @@ impl Cs16App {
             let forced_spectator = self.launch.startup_ui.as_deref().is_some_and(|s| {
                 s.eq_ignore_ascii_case("spectator") || s.eq_ignore_ascii_case("spectator:menu")
             }) && self.startup_ui_applied;
-            let show_spec_gui = (!alive && observer_mode != 0) || forced_spectator;
+            let show_spec_gui = watching || forced_spectator;
             let show_spec_bars =
                 self.cvars.get_bool("spec_hud_bars") && (self.session.is_demo() || show_spec_gui);
             if !show_spec_gui {
@@ -7155,6 +7155,7 @@ mod tests {
                 victim: 2,
                 headshot: false,
                 weapon: "ak47".into(),
+                ..Default::default()
             },
             1.0,
         ));

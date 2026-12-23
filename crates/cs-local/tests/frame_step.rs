@@ -11,7 +11,7 @@ const IN_FORWARD: u16 = 1 << 3;
 fn joined() -> Box<LocalGame> {
     let vfs = cs_assets::demo_pack::build_instant_demo_pack().to_vfs();
     let map = cs_assets::demo_pack::DEMO_MAP_NAME;
-    let mut game = LocalGame::start_boxed(&vfs, map, &LocalOptions::default()).expect("start");
+    let mut game = LocalGame::start_boxed(&vfs, map, &LocalOptions::repeatable()).expect("start");
     let world = cs_local::load_server_map(&vfs, map)
         .expect("map")
         .collision_arc();
@@ -175,7 +175,7 @@ fn a_hitch_is_one_frame_of_at_most_250_ms() {
 fn joining_right_after_the_start_works() {
     let vfs = cs_assets::demo_pack::build_instant_demo_pack().to_vfs();
     let map = cs_assets::demo_pack::DEMO_MAP_NAME;
-    let mut game = LocalGame::start_boxed(&vfs, map, &LocalOptions::default()).expect("start");
+    let mut game = LocalGame::start_boxed(&vfs, map, &LocalOptions::repeatable()).expect("start");
     let slot = usize::from(game.connection().player_slot().expect("slot"));
     game.connection_mut().execute_local("jointeam 2");
     game.run_frames(4);

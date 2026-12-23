@@ -82,7 +82,7 @@ fn gap_285_initial_map_attaches_decals_and_model_loader_before_activate_map() {
         ],
     );
 
-    let mut game = LocalGame::start_with_map(map, Some(vfs), &LocalOptions::default())
+    let mut game = LocalGame::start_with_map(map, Some(vfs), &LocalOptions::repeatable())
         .expect("local server starts on synthetic map 1");
     assert_eq!(
         game.server().decal_index("{crack1"),
@@ -139,7 +139,7 @@ fn gap_285_retail_de_aztec_initial_map_decals_and_sprites() {
 
     // Real retail `de_aztec` contains both `infodecal` (2) and `env_sprite` (72) entities.
     let mut game =
-        LocalGame::start(&vfs, "de_aztec", &LocalOptions::default()).expect("start de_aztec");
+        LocalGame::start(&vfs, "de_aztec", &LocalOptions::repeatable()).expect("start de_aztec");
     assert!(
         game.server().decal_index("{crack1") >= 0,
         "retail decals.wad must be attached on map 1"

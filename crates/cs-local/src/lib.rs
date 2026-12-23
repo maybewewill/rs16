@@ -28,6 +28,9 @@ use cs_transport::{
 };
 use cs_vfs::Vfs;
 
+mod resource_files;
+pub use resource_files::VfsResourceFiles;
+
 /// One server frame, in seconds (the engine's 100 Hz).
 pub const FRAME_SECS: f64 = 0.01;
 /// The longest frame (`host_frametime` is at most this, hw.dll `0x101d43d0`): a longer hitch is
@@ -67,6 +70,27 @@ pub struct LocalOptions {
     /// In-memory Python 3 plugins `(name, source)` loaded before `server_activate` so
     /// `ServerActivate` / `RoundStart` / `PlayerSpawn` hooks run from frame 0.
     pub initial_python_plugins: Vec<(String, String)>,
+    /// Where the random numbers of the engine and the game start. `None`: another place at every
+    /// start, as in the original. In a browser the caller has to give one
+    /// (`std` has no random source there).
+    pub random_seed: Option<u32>,
+}
+
+impl LocalOptions {
+    /// The default options with random numbers that are the same at every start, for tests.
+    pub fn repeatable() -> Self {
+        Self {
+            random_seed: Some(cs_engine::FIXED_SEED),
+            ..Self::default()
+        }
+    }
+
+    fn seed(&self) -> u32 {
+        // `RandomState` has fresh keys at every call.
+        self.random_seed.unwrap_or_else(|| {
+            std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0_u8) as u32
+        })
+    }
 }
 
 impl Default for LocalOptions {
@@ -83,6 +107,7 @@ impl Default for LocalOptions {
             initial_cvars: Vec::new(),
             enable_mods: false,
             initial_python_plugins: Vec::new(),
+            random_seed: None,
         }
     }
 }
@@ -727,6 +752,7 @@ impl LocalGame {
         }
 
         let mut game = CsGame::new();
+        game.seed_random(opts.seed());
         if let Some(vfs) = &vfs {
             game.load_motd(vfs);
             game.load_map_cycle(vfs);
@@ -736,6 +762,7 @@ impl LocalGame {
             hostname: opts.hostname.clone(),
             max_clients: opts.max_clients,
             max_update_rate: 100,
+            random_seed: opts.seed(),
             ..ServerConfig::default()
         };
         let server = LocalServer::Vanilla(new_server_with_boxed(
@@ -770,6 +797,7 @@ impl LocalGame {
         host: ServerModHost,
     ) -> Result<Box<Self>, String> {
         let mut game = CsGame::new();
+        game.seed_random(opts.seed());
         if let Some(vfs) = &vfs {
             game.load_motd(vfs);
             game.load_map_cycle(vfs);
@@ -779,6 +807,7 @@ impl LocalGame {
             hostname: opts.hostname.clone(),
             max_clients: opts.max_clients,
             max_update_rate: 100,
+            random_seed: opts.seed(),
             ..ServerConfig::default()
         };
         let modded = ModdedGame::new(game, host);
@@ -805,6 +834,12 @@ impl LocalGame {
             &md5_hex(b"cs16-rs local game"),
         );
         let mut conn = Box::new(Connection::new(endpoint, PeerAddr::Loopback(0), cfg));
+        // The server asks for checksums of game files (`mp_consistency`), so the client needs them.
+        if let Some(vfs) = vfs {
+            conn.set_files(Box::new(resource_files::ListenServerFiles::new(
+                vfs.clone(),
+            )));
+        }
         if opts.text_menus {
             conn.set_userinfo("_vgui_menus", "0");
         }
@@ -1265,6 +1300,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_start_has_another_seed_unless_one_is_asked_for() {
+        let fresh = LocalOptions::default();
+        assert_ne!(fresh.seed(), fresh.seed());
+        let fixed = LocalOptions::repeatable();
+        assert_eq!(fixed.seed(), fixed.seed());
+    }
+
+    #[test]
     fn vanilla_round_time() {
         // A Protocol 48 server starts at the vanilla 5 minutes, which is now also the shared
         // registry default (retail `mp.dll`, GAP-033).
@@ -1282,7 +1325,7 @@ mod tests {
             max_clients: 4,
             bots: 0,
             text_menus: true,
-            ..LocalOptions::default()
+            ..LocalOptions::repeatable()
         };
         let mut local = LocalGame::start_with_map(ServerMap::stub("de_dust2"), None, &opts)
             .expect("host signs on");
@@ -1320,6 +1363,48 @@ mod tests {
         assert!(!local.is_modded());
     }
 
+    /// The built-in client answers the server's consistency list from the files of the game:
+    /// all of the exact files, some of them, or none; and one player, who is not asked.
+    #[test]
+    fn a_local_game_starts_with_mp_consistency_on() {
+        let files = |names: &[&str]| {
+            Vfs::from_memory(
+                names
+                    .iter()
+                    .map(|n| ((*n).to_string(), format!("contents of {n}").into_bytes())),
+            )
+        };
+        let all = [
+            "sprites/scope_arc.tga",
+            "sprites/scope_arc_nw.tga",
+            "sprites/scope_arc_ne.tga",
+            "sprites/scope_arc_sw.tga",
+            "sprites/smokepuff.spr",
+            "sprites/black_smoke1.spr",
+            "sprites/black_smoke2.spr",
+            "sprites/black_smoke3.spr",
+            "sprites/black_smoke4.spr",
+            "sprites/fast_wallpuff1.spr",
+        ];
+        for max_clients in [1, 4] {
+            for names in [&all[..], &all[5..], &[]] {
+                let opts = LocalOptions {
+                    max_clients,
+                    bots: 0,
+                    text_menus: true,
+                    ..LocalOptions::repeatable()
+                };
+                let local = LocalGame::start_with_map(
+                    ServerMap::stub("de_dust2"),
+                    Some(files(names)),
+                    &opts,
+                )
+                .unwrap_or_else(|e| panic!("{max_clients} slots, {} files: {e}", names.len()));
+                assert_eq!(local.connection().state(), &ConnState::InGame);
+            }
+        }
+    }
+
     #[test]
     fn local_game_supports_unified_modded_host_while_default_stays_vanilla() {
         let host = ServerModHost::new();
@@ -1327,7 +1412,7 @@ mod tests {
             max_clients: 4,
             bots: 0,
             text_menus: true,
-            ..LocalOptions::default()
+            ..LocalOptions::repeatable()
         };
         let mut local = LocalGame::start_with_host(ServerMap::stub("de_dust2"), None, &opts, host)
             .expect("modded local game signs on");
@@ -1416,7 +1501,7 @@ mod tests {
             max_clients: 12,
             bots: 9,
             text_menus: true,
-            ..LocalOptions::default()
+            ..LocalOptions::repeatable()
         };
         let mut local = LocalGame::start(&vfs, DEMO_MAP_NAME, &opts).expect("start dm_rusthouse");
         assert_eq!(local.connection().state(), &ConnState::InGame);
@@ -1567,7 +1652,7 @@ mod tests {
             bots: 0,
             text_menus: true,
             initial_cvars: vec![("mp_freezetime".to_string(), "2".to_string())],
-            ..LocalOptions::default()
+            ..LocalOptions::repeatable()
         };
         let local = LocalGame::start_with_map(ServerMap::stub("de_dust2"), Some(vfs), &opts)
             .expect("listen server starts");
@@ -1592,7 +1677,7 @@ mod tests {
             bots: 0,
             text_menus: true,
             initial_cvars: vec![("sv_alltalk".to_string(), "1".to_string())],
-            ..LocalOptions::default()
+            ..LocalOptions::repeatable()
         };
         let mut local = LocalGame::start_with_map(ServerMap::stub("de_dust2"), None, &opts)
             .expect("host signs on");
