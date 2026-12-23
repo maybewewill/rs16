@@ -15,7 +15,8 @@
 //! name this client has never heard of, is kept in [`HudState::unknown_messages`]: a mod's HUD
 //! reads its own messages from there.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use cs_proto48::messages::{CustomizationMsg, SpawnStaticMsg, SvcMessage};
 use cs_proto48::usermsg::CsUserMsg;
@@ -48,8 +49,69 @@ pub const MAX_MOTD_BYTES: usize = 64 * 1024;
 pub const MAX_MENU_BYTES: usize = 8 * 1024;
 /// Teams with a score.
 pub const MAX_TEAM_SCORES: usize = 16;
-/// `SendAudio` radar flash lifetime (`client.dll` `FUN_10064bc0`: 22 half-cycles @ 0.15s = 3.3s).
-pub const RADIO_FLASH_DURATION_SECS: f64 = 22.0 * 0.15;
+/// Changes of the radar dot of a player who used the radio (client.dll `0x10064bc0`).
+const RADIO_BLINKS: u32 = 22;
+/// Changes of the radar dot of a killed hostage (client.dll `0x10053480`).
+const KILLED_HOSTAGE_BLINKS: u32 = 15;
+/// "Until something stops it": a voice, the bomb, a hostage.
+const ENDLESS_BLINKS: u32 = 99_999;
+/// Hostages the client has room for (client.dll `0x100534d0`).
+const MAX_HOSTAGE_ID: u8 = 24;
+
+/// Blinking of a radar dot (client.dll `0x1004e6c0`). Drawing the dot moves it on, so it stands
+/// still while the radar is hidden.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Blink(Cell<BlinkState>);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct BlinkState {
+    /// When it changes next; `None` while nothing blinks.
+    next: Option<f64>,
+    lit: bool,
+    left: u32,
+}
+
+impl Blink {
+    /// The next change comes at once and `changes` more follow; the dot stays as it is.
+    fn hurry(&mut self, changes: u32) {
+        let s = self.0.get_mut();
+        s.next = Some(f64::NEG_INFINITY);
+        s.left = changes;
+    }
+
+    /// The first drawing turns the dot off, `period` later it is lit for the first time.
+    pub fn start(&mut self, changes: u32) {
+        self.0.set(BlinkState {
+            next: Some(f64::NEG_INFINITY),
+            lit: true,
+            left: changes,
+        });
+    }
+
+    /// Whether the dot is lit in the picture drawn at `now`, with a change every `period` seconds.
+    pub fn step(&self, now: f64, period: f64) -> bool {
+        let mut s = self.0.get();
+        if s.left > 0 && s.next.is_some_and(|next| now > next) {
+            s.next = Some(now + period);
+            s.lit = !s.lit;
+            s.left -= 1;
+            self.0.set(s);
+        }
+        s.lit && s.left > 0
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.0.get().next.is_some()
+    }
+}
+
+/// A hostage on the radar (`HostagePos`, `HostageK`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HostageDot {
+    pub origin: Vec3,
+    pub killed: bool,
+    pub blink: Blink,
+}
 
 /// One weapon of the HUD's weapon table (`WeaponList`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -482,15 +544,18 @@ pub struct HudState {
     /// `svc_centerprint`.
     pub center_print: Option<String>,
     pub audio: VecDeque<(u8, String, i16)>,
-    /// Active radio-sender flash expiry timestamp (`now + 3.3s`, `client.dll:FUN_10064bc0`).
-    pub radio_flashes: HashMap<u8, f64>,
+    /// The blinking radar dots of players who use the radio or talk, by 1-based number.
+    pub player_blinks: BTreeMap<u8, Blink>,
+    /// The players whose voice sounds, by 1-based number.
+    pub talking: BTreeSet<u8>,
     pub reload_sounds: VecDeque<(u8, u8)>,
+    /// `Radar`: where each teammate is.
     pub radar: BTreeMap<u8, Vec3>,
-    /// `HostagePos`: the flag and origin of each hostage.
-    pub hostages: BTreeMap<u8, (u8, Vec3)>,
+    pub hostages: BTreeMap<u8, HostageDot>,
     pub hostages_killed: VecDeque<u8>,
     /// The bomb on the ground (`BombDrop`) or planted; `None` once picked up.
     pub bomb: Option<(Vec3, bool)>,
+    pub bomb_blink: Blink,
     pub bar: Option<BarState>,
     pub menu: Option<MenuState>,
     pub vgui_menu: Option<VguiMenuState>,
@@ -603,12 +668,14 @@ impl Default for HudState {
             text: VecDeque::new(),
             center_print: None,
             audio: VecDeque::new(),
-            radio_flashes: HashMap::new(),
+            player_blinks: BTreeMap::new(),
+            talking: BTreeSet::new(),
             reload_sounds: VecDeque::new(),
             radar: BTreeMap::new(),
             hostages: BTreeMap::new(),
             hostages_killed: VecDeque::new(),
             bomb: None,
+            bomb_blink: Blink::default(),
             bar: None,
             menu: None,
             vgui_menu: None,
@@ -742,6 +809,34 @@ fn decode_director_text_message(bytes: &[u8], now: f64) -> Option<TeTextMessage>
 }
 
 impl HudState {
+    /// The scoreboard row of a player; a new one is dead once the server has sent `InitHUD`.
+    fn player_row(&mut self, number: u8) -> &mut PlayerScore {
+        let attrib = u8::from(self.initialized);
+        self.players.entry(number).or_insert_with(|| PlayerScore {
+            attrib,
+            ..PlayerScore::default()
+        })
+    }
+
+    /// `HUD_VoiceStatus` (client.dll `0x100477a0`) for the players (0-based) whose voice sounds:
+    /// their radar dots blink. The end of a voice also ends a radio blink, and the last player
+    /// slot never blinks.
+    pub fn set_talking_players(&mut self, slots: &[u8], max_clients: u8) {
+        let talking: BTreeSet<u8> = slots
+            .iter()
+            .map(|slot| slot.saturating_add(1))
+            .filter(|&number| number < max_clients)
+            .collect();
+        for number in self.talking.difference(&talking) {
+            self.player_blinks.remove(number);
+        }
+        for &number in talking.difference(&self.talking) {
+            let blink = self.player_blinks.entry(number).or_default();
+            blink.start(ENDLESS_BLINKS);
+        }
+        self.talking = talking;
+    }
+
     /// Seconds the round has left now (`RoundTime` counts down on the client).
     pub fn round_seconds_left(&self, now: f64) -> f64 {
         if let Some((time, end)) = self.round_clock {
@@ -995,20 +1090,20 @@ impl HudState {
                 class_id,
                 team_id,
             } => {
-                let p = self.players.entry(*player_id).or_default();
+                let p = self.player_row(*player_id);
                 p.frags = *frags;
                 p.deaths = *deaths;
                 p.class_id = *class_id;
                 p.team_id = *team_id;
             }
             CsUserMsg::ScoreAttrib { player_id, flags } => {
-                self.players.entry(*player_id).or_default().attrib = *flags;
+                self.player_row(*player_id).attrib = *flags;
             }
             CsUserMsg::TeamInfo {
                 player_id,
                 team_name,
             } => {
-                self.players.entry(*player_id).or_default().team = team_name.clone();
+                self.player_row(*player_id).team = team_name.clone();
             }
             CsUserMsg::TeamScore { team_name, score } => {
                 if self.team_scores.len() < MAX_TEAM_SCORES
@@ -1024,6 +1119,11 @@ impl HudState {
                 weapon,
             } => {
                 self.died.insert(*victim_id, now);
+                if *victim_id != 0 {
+                    // client.dll 0x10031ef0: dead, without the bomb and the kit.
+                    let row = self.player_row(*victim_id);
+                    row.attrib = (row.attrib | 1) & !(2 | 8);
+                }
                 push_bounded(
                     &mut self.deaths,
                     DeathNotice {
@@ -1070,8 +1170,10 @@ impl HudState {
                 pitch,
             } => {
                 if *sender_id > 0 {
-                    self.radio_flashes
-                        .insert(*sender_id, now + RADIO_FLASH_DURATION_SECS);
+                    self.player_blinks
+                        .entry(*sender_id)
+                        .or_default()
+                        .start(RADIO_BLINKS);
                 }
                 push_bounded(&mut self.audio, (*sender_id, audio_code.clone(), *pitch));
             }
@@ -1086,19 +1188,35 @@ impl HudState {
                 hostage_id,
                 origin,
             } => {
-                self.hostages.insert(*hostage_id, (*flag, *origin));
+                // client.dll 0x100534d0: the flag starts the dot, later positions only move it.
+                if *hostage_id <= MAX_HOSTAGE_ID {
+                    let dot = self.hostages.entry(*hostage_id).or_default();
+                    dot.origin = *origin;
+                    dot.killed = false;
+                    if *flag == 1 {
+                        dot.blink.start(ENDLESS_BLINKS);
+                    }
+                }
             }
             CsUserMsg::HostageK(hostage) => {
-                self.hostages.remove(hostage);
+                if *hostage <= MAX_HOSTAGE_ID {
+                    let dot = self.hostages.entry(*hostage).or_default();
+                    dot.killed = true;
+                    dot.blink.hurry(KILLED_HOSTAGE_BLINKS);
+                }
                 push_bounded(&mut self.hostages_killed, *hostage);
             }
             CsUserMsg::BombDrop { origin, planted } => {
                 self.bomb = Some((*origin, *planted));
+                self.bomb_blink.start(ENDLESS_BLINKS);
                 if *planted {
                     self.timer_visible = false;
                 }
             }
-            CsUserMsg::BombPickup => self.bomb = None,
+            CsUserMsg::BombPickup => {
+                self.bomb = None;
+                self.bomb_blink = Blink::default();
+            }
             CsUserMsg::BarTime(duration) => {
                 self.bar = (*duration != 0).then_some(BarState {
                     duration: *duration,
@@ -1357,8 +1475,6 @@ impl HudState {
                 self.menu = None;
                 self.vgui_menu = None;
                 self.buy_closed = false;
-                self.radar.clear();
-                self.radio_flashes.clear();
                 self.center_print = None;
                 self.screen_fade = None;
                 self.screen_shake = ScreenShake::default();
@@ -1373,6 +1489,13 @@ impl HudState {
             }
             CsUserMsg::InitHud => {
                 self.initialized = true;
+                // client.dll 0x1005cbf0: nothing blinks, and all are dead until `ScoreAttrib`.
+                self.player_blinks.clear();
+                self.bomb_blink = Blink::default();
+                self.hostages.clear();
+                for row in self.players.values_mut() {
+                    row.attrib |= 1;
+                }
                 self.hud_texts.clear();
                 self.te_text_messages.clear();
             }
@@ -2230,7 +2353,7 @@ mod tests {
         assert_eq!(h.hud_texts.len(), 1);
         h.handle(&um("ResetHUD", CsUserMsg::ResetHud), 0.0);
         assert!(h.hud_texts.is_empty());
-        assert!(h.bar.is_none() && h.radar.is_empty() && h.center_print.is_none());
+        assert!(h.bar.is_none() && h.center_print.is_none());
         assert_eq!((h.health, h.money), (100, 0));
         assert_eq!(h.hud_resets, 1);
         h.handle(&um("HideWeapon", CsUserMsg::HideWeapon(0x7f)), 0.0);
@@ -2873,7 +2996,7 @@ mod tests {
     }
 
     #[test]
-    fn send_audio_sets_radio_flash_for_positive_sender() {
+    fn send_audio_makes_the_dot_of_its_sender_blink() {
         let mut h = HudState::default();
         h.handle(
             &um(
@@ -2886,7 +3009,12 @@ mod tests {
             ),
             10.0,
         );
-        assert_eq!(h.radio_flashes.get(&3), Some(&(10.0 + 3.3)));
+        // Dark first, then a change every 0.15 s, 22 in all.
+        let lit: Vec<bool> = (0..40)
+            .map(|i| h.player_blinks[&3].step(10.0 + f64::from(i) * 0.1501, 0.15))
+            .collect();
+        let expected: Vec<bool> = (0..40).map(|i| i < 21 && i % 2 == 1).collect();
+        assert_eq!(lit, expected);
 
         h.handle(
             &um(
@@ -2899,7 +3027,7 @@ mod tests {
             ),
             11.0,
         );
-        assert!(!h.radio_flashes.contains_key(&0));
+        assert!(!h.player_blinks.contains_key(&0));
 
         h.handle(&um("NVGToggle", CsUserMsg::NvgToggle(true)), 11.0);
         assert!(h.night_vision);
@@ -2908,7 +3036,54 @@ mod tests {
             !h.night_vision,
             "CHudNightVision::Reset switches the overlay off (gap_219)"
         );
-        assert!(h.radio_flashes.is_empty());
+        assert!(!h.player_blinks.is_empty(), "a new life changes no dot");
+        h.handle(&um("InitHUD", CsUserMsg::InitHud), 13.0);
+        assert!(h.player_blinks.is_empty());
+    }
+
+    #[test]
+    fn the_radar_dot_of_a_talking_player_blinks() {
+        let mut h = HudState::default();
+        let mut lit = |slots: &[u8], now: f64| {
+            h.set_talking_players(slots, 8);
+            h.player_blinks.get(&3).map(|b| b.step(now, 0.15))
+        };
+        assert_eq!(lit(&[2], 1.0), Some(false));
+        assert_eq!(lit(&[2], 1.1), Some(false));
+        assert_eq!(lit(&[2], 1.16), Some(true));
+        assert_eq!(lit(&[2], 1.3), Some(true));
+        assert_eq!(lit(&[2], 1.32), Some(false));
+        assert_eq!(lit(&[], 1.33), None);
+        // The original leaves the last slot out (`entindex < maxclients`).
+        h.set_talking_players(&[7], 8);
+        assert!(h.player_blinks.is_empty());
+    }
+
+    #[test]
+    fn players_are_dead_until_the_server_says_otherwise() {
+        let mut h = HudState::default();
+        let info = |player_id| CsUserMsg::TeamInfo {
+            player_id,
+            team_name: "CT".into(),
+        };
+        h.handle(&um("TeamInfo", info(2)), 0.0);
+        assert_eq!(h.players[&2].attrib, 0);
+        h.handle(&um("InitHUD", CsUserMsg::InitHud), 0.0);
+        h.handle(&um("TeamInfo", info(3)), 0.0);
+        assert_eq!((h.players[&2].attrib, h.players[&3].attrib), (1, 1));
+        let alive = CsUserMsg::ScoreAttrib {
+            player_id: 3,
+            flags: 2 | 4 | 8,
+        };
+        h.handle(&um("ScoreAttrib", alive), 0.0);
+        let death = CsUserMsg::DeathMsg {
+            killer_id: 0,
+            victim_id: 3,
+            headshot: false,
+            weapon: "worldspawn".into(),
+        };
+        h.handle(&um("DeathMsg", death), 0.0);
+        assert_eq!(h.players[&3].attrib, 1 | 4, "the bomb and the kit are gone");
     }
 
     #[test]

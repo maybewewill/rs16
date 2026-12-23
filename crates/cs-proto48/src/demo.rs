@@ -871,7 +871,7 @@ pub fn write_demo(demo: &DemoFile) -> Result<Vec<u8>, ProtoError> {
         out.write_i32(entry.flags);
         out.write_i32(entry.cd_track);
         out.write_f32(entry.track_time);
-        out.write_i32(entry.frames.len() as i32);
+        out.write_i32(entry.frame_count);
         out.write_i32(offsets[idx] as i32);
         out.write_i32(section_blobs[idx].len() as i32);
     }

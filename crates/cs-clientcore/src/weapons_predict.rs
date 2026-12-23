@@ -2616,6 +2616,33 @@ fn item_post_frame(
         _ => {}
     }
 
+    // `ItemPostFrame` (`client.dll` `0x10012930`) idles only with the buttons up: a held trigger, a
+    // held second trigger of a weapon that has one, and the reload key on a full gun all end the
+    // frame before that (`0x10012450` answers no for every weapon).
+    let second_trigger = !matches!(
+        wid,
+        weapon_id::AK47
+            | weapon_id::XM1014
+            | weapon_id::MAC10
+            | weapon_id::ELITE
+            | weapon_id::FIVESEVEN
+            | weapon_id::MP5N
+            | weapon_id::UMP45
+            | weapon_id::M249
+            | weapon_id::M3
+            | weapon_id::TMP
+            | weapon_id::DEAGLE
+            | weapon_id::P228
+            | weapon_id::P90
+            | weapon_id::GALIL
+    );
+    if pressed_attack
+        || (pressed_attack2 && second_trigger)
+        || (pressed_reload && w.m_f_in_reload == 0 && w.m_fl_next_primary_attack < 0.0)
+    {
+        return;
+    }
+
     // `WeaponIdle` across all remaining weapons (every retail `v_*.mdl` idle sequence has
     // `flags == 0` non-looping one-shot triggered when `m_fl_time_weapon_idle <= 0`).
     if w.m_f_in_reload == 0 && w.m_f_in_special_reload == 0 && w.m_fl_time_weapon_idle <= 0.0 {

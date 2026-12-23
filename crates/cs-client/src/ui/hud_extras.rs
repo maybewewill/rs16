@@ -598,8 +598,9 @@ pub fn draw_overview_map(
             );
         }
     }
-    for (flag, pos) in hud.hostages.values() {
-        let col = if *flag == 0 {
+    for dot in hud.hostages.values() {
+        let pos = dot.origin;
+        let col = if dot.killed {
             Color32::from_rgb(255, 60, 60)
         } else {
             Color32::from_rgb(110, 175, 255)

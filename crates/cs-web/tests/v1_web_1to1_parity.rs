@@ -15,7 +15,7 @@
 //! 4. `WebAudioEvent` converts WAV `loop_start_sec`/`loop_end_sec` using the source WAV's
 //!    `sample_rate`, keeps distant `SVC_SPAWNSTATICSOUND` loops tracked & updated per frame and
 //!    stoppable via `StopChannel` (`SND_STOP`), plays & stops `media/gamestartup.mp3` gated by
-//!    `MP3Volume`, handles direct-WAV + `%!MRAD_*` `SendAudio` with radar `radio_flashes`, and
+//!    `MP3Volume`, handles direct-WAV + `%!MRAD_*` `SendAudio`, and
 //!    synthesizes `RoomDsp` (`sx_presets`) IR buffers when `room_type > 0 && !room_off` while
 //!    keeping `room_type == 0` strictly dry.
 
@@ -628,11 +628,9 @@ fn webaudio_converts_loops_tracks_static_ambients_stops_menu_music_and_builds_ro
         "SND_STOP must emit StopChannel(42, 6): {radio_stop_evs:?}"
     );
 
-    // 3. Direct-WAV + `%!MRAD_*` `SendAudio` + radar `radio_flashes`!
-    st.play_send_audio_with_radar("radio/com_go.wav", 0.9, 100, 3, 10.0);
-    st.play_send_audio_with_radar("%!MRAD_GO", 0.9, 100, 4, 10.0);
-    assert!(st.hud_anim.radio_flashes.contains_key(&3));
-    assert!(st.hud_anim.radio_flashes.contains_key(&4));
+    // 3. Direct-WAV + `%!MRAD_*` `SendAudio`.
+    st.play_send_audio("radio/com_go.wav", 0.9, 100);
+    st.play_send_audio("%!MRAD_GO", 0.9, 100);
     let radio_evs = st.take_audio_events();
     let go_count = radio_evs
         .iter()

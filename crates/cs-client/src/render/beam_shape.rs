@@ -434,7 +434,7 @@ mod tests {
             width: 2.0,
             amplitude: 0.0,
             speed: 1.0,
-            clock: [37.25, 0.012_5],
+            clock: [37.25, 0.0125],
             flags: 0x00,
             count: 112,
             picked: [
@@ -450,7 +450,7 @@ mod tests {
             width: 1.0,
             amplitude: 0.0,
             speed: 0.0,
-            clock: [37.25, 0.012_5],
+            clock: [37.25, 0.0125],
             flags: 0x00,
             count: 8,
             picked: [
@@ -466,7 +466,7 @@ mod tests {
             width: 2.0,
             amplitude: 0.2,
             speed: 3.0,
-            clock: [37.25, 0.012_5],
+            clock: [37.25, 0.0125],
             flags: 0x00,
             count: 112,
             picked: [
@@ -482,7 +482,7 @@ mod tests {
             width: 1.5,
             amplitude: 0.75,
             speed: 0.0,
-            clock: [37.25, 0.012_5],
+            clock: [37.25, 0.0125],
             flags: 0x00,
             count: 364,
             picked: [
@@ -498,7 +498,7 @@ mod tests {
             width: 2.0,
             amplitude: 0.1,
             speed: 3.0,
-            clock: [37.25, 0.012_5],
+            clock: [37.25, 0.0125],
             flags: 0x10,
             count: 112,
             picked: [
@@ -514,7 +514,7 @@ mod tests {
             width: 2.0,
             amplitude: 0.0,
             speed: 1.0,
-            clock: [37.25, 0.012_5],
+            clock: [37.25, 0.0125],
             flags: 0xC0,
             count: 112,
             picked: [
@@ -530,7 +530,7 @@ mod tests {
             width: 2.0,
             amplitude: 0.0,
             speed: 1.0,
-            clock: [37.25, 0.012_5],
+            clock: [37.25, 0.0125],
             flags: 0x60,
             count: 112,
             picked: [
@@ -546,7 +546,7 @@ mod tests {
             width: 2.0,
             amplitude: 0.05,
             speed: 1.0,
-            clock: [37.25, 0.012_5],
+            clock: [37.25, 0.0125],
             flags: 0x00,
             count: 228,
             picked: [
@@ -569,11 +569,11 @@ mod tests {
             width: 12.0,
             amplitude: 0.3,
             speed: 1.0,
-            clock: [37.25, 0.012_5],
+            clock: [37.25, 0.0125],
             flags: 0x00,
             count: 80,
             picked: [
-                [3286.786_9, 18_538.387, -1.526_815_4, 1.0, 0.390_705_88, 1.0],
+                [3_286.786_9, 18_538.387, -1.526_815_4, 1.0, 0.390_705_88, 1.0],
                 [-4163.596, -17_945.182, -23.022_12, 1.0, 0.954_808_5, 1.0],
                 [3290.619, 18_541.623, 21.948_704, 0.0, 0.390_706_06, 1.0],
             ],
@@ -617,7 +617,7 @@ mod tests {
             width: 2.0,
             amplitude: 0.2,
             speed: 1.0,
-            clock: [37.25, 0.012_5],
+            clock: [37.25, 0.0125],
             flags: 0x00,
             count: 182,
             picked: [

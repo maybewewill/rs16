@@ -1428,9 +1428,9 @@ fn ui_hud_scenario_and_hostage_indicators_tracks_scenario_bomb_hostages() {
         },
         1.0,
     );
-    assert!(hud.hostages.contains_key(&1));
+    assert!(!hud.hostages[&1].killed);
     push_usermsg(&mut hud, 98, "HostageK", CsUserMsg::HostageK(1), 2.0);
-    assert!(!hud.hostages.contains_key(&1));
+    assert!(hud.hostages[&1].killed);
 }
 
 #[test]
@@ -1800,7 +1800,7 @@ fn screen5_status_bar_strips_prefix_unescapes_percent_and_falls_back() {
 }
 
 #[test]
-fn screen5_hud_anim_fades_and_radio_flash() {
+fn screen5_hud_anim_fades() {
     assert_eq!(hud_fade_alpha(0.0), 100);
     assert_eq!(hud_fade_alpha(100.0), 228);
 
@@ -1827,11 +1827,6 @@ fn screen5_hud_anim_fades_and_radio_flash() {
     hud.money = 1200;
     anim.step(0.016, &hud, 1.2);
     assert!(!anim.money_show_delta);
-
-    anim.trigger_radio(3, 2.0);
-    assert!(anim.radio_flashes.contains_key(&3));
-    anim.step(0.016, &hud, 5.4);
-    assert!(!anim.radio_flashes.contains_key(&3));
 }
 
 #[test]

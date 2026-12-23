@@ -755,7 +755,7 @@ impl FxRenderer {
             } else if b.tex == FxTex::Dot {
                 FxLayer::Tracers
             } else if blend == FxBlend::Alpha {
-                // The rain. Every beam of the engine adds or is solid.
+                // Every beam of the engine adds or is solid.
                 FxLayer::Client
             } else {
                 FxLayer::TempBeams

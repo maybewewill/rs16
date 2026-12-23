@@ -432,6 +432,21 @@ pub struct PredictedSound {
     pub pitch: i32,
 }
 
+/// What a command that runs for the first time asks of the engine and a demo keeps, in the order
+/// of the calls: `PM_PlaySound`, `pfnPlaybackEvent`, `pfnWeaponAnim`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PredictedCall {
+    Sound(PredictedSound),
+    /// With `cl.simvel` and `cl.usehull == 1`, which `pfnPlaybackEvent` (hw.dll `0x10196260`) adds
+    /// itself: both are still those of the prediction before this one.
+    Event {
+        event: PredictedWeaponEvent,
+        velocity: Vec3,
+        ducking: bool,
+    },
+    Anim(PredictedViewAnim),
+}
+
 /// One check of the prediction against the server (`CL_CheckPredictionError`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PredictionCheck {
@@ -594,6 +609,8 @@ pub struct Predictor {
     rng: u32,
     sounds: Vec<PredictedSound>,
     weapon_events: Vec<PredictedWeaponEvent>,
+    /// While a demo is recorded: what goes into it.
+    calls: Option<Vec<PredictedCall>>,
     /// The client's weapon objects, by weapon id: like the original's they belong to no state,
     /// so what the server does not send carries over from one replayed command to the next.
     weapon_objects: BTreeMap<i32, PredictWeaponExtras>,
@@ -690,6 +707,7 @@ impl Predictor {
             rng: 0x2545_f491,
             sounds: Vec::new(),
             weapon_events: Vec::new(),
+            calls: None,
             crosshair_body: None,
             weapon_objects: BTreeMap::new(),
             view_angles: None,
@@ -850,6 +868,18 @@ impl Predictor {
     /// Local weapon events emitted for `runfuncs && cl_lw` steps since the last call.
     pub fn take_weapon_events(&mut self) -> Vec<PredictedWeaponEvent> {
         std::mem::take(&mut self.weapon_events)
+    }
+
+    /// Whether a demo is recorded and [`take_calls`](Self::take_calls) has something to give.
+    pub fn log_calls(&mut self, on: bool) {
+        if on != self.calls.is_some() {
+            self.calls = on.then(Vec::new);
+        }
+    }
+
+    /// The calls for the demo since the last time.
+    pub fn take_calls(&mut self) -> Vec<PredictedCall> {
+        self.calls.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     /// Predicted viewmodel animations (`EV_WeaponAnimation`) emitted on first-time prediction
@@ -1346,6 +1376,11 @@ impl Predictor {
         let old_buttons = from.oldbuttons as u16;
         let mut to = from.clone();
         let mut pm = setup_pmove(ctx, from, cmd, runfuncs, *time, self.movedir);
+        // Only what the movement plays goes into a demo, not the clicks of the weapons.
+        let earlier = self
+            .calls
+            .is_some()
+            .then(|| std::mem::take(&mut self.sounds));
         {
             let mut world = ClientPmWorld {
                 coll: ctx.coll,
@@ -1358,6 +1393,13 @@ impl Predictor {
                 sounds: &mut self.sounds,
             };
             pm_move(&mut pm, &mut self.pm_shared, &mut world, false);
+        }
+        if let (Some(mut sounds), Some(calls)) = (earlier, &mut self.calls) {
+            calls.extend(self.sounds.iter().cloned().map(PredictedCall::Sound));
+            sounds.append(&mut self.sounds);
+            let excess = sounds.len().saturating_sub(MAX_PENDING_SOUNDS);
+            sounds.drain(..excess);
+            self.sounds = sounds;
         }
         self.movedir = pm.movedir;
         finish_pmove(&pm, &mut to);
@@ -1415,6 +1457,18 @@ impl Predictor {
                     ev.args.angles = angles;
                 }
             }
+            if let Some(calls) = &mut self.calls {
+                // The knife of the original only sends an animation (client.dll `0x1001ca10`,
+                // `0x1001c740`): its event comes from the server alone.
+                let events = self.weapon_events[first_new..]
+                    .iter()
+                    .filter(|_| from.weapon.weapon_id != weapon_id::KNIFE);
+                calls.extend(events.map(|event| PredictedCall::Event {
+                    event: event.clone(),
+                    velocity: self.out.simvel,
+                    ducking: self.out.usehull == 1,
+                }));
+            }
             let switched = to.weapon.weapon_id != from.weapon.weapon_id;
             let back_to_life = new_command && self.last_health <= 0.0;
             if back_to_life && !switched {
@@ -1440,6 +1494,10 @@ impl Predictor {
             }
             if new_command {
                 self.settle_view_anim(from.weapon.weapon_id, &to.weapon, first_anim);
+            }
+            if let Some(calls) = &mut self.calls {
+                let anims = self.view_anims[first_anim..].iter().copied();
+                calls.extend(anims.map(PredictedCall::Anim));
             }
         }
         if new_command {
@@ -2624,6 +2682,93 @@ mod tests {
             })
             .collect();
         assert_eq!(drawn.into_iter().collect::<Vec<_>>(), [8, 11]);
+    }
+
+    /// What a demo keeps of a command: the movement's sounds, then the shot, then the animations,
+    /// only the first time the command runs, and of the knife no event.
+    #[test]
+    fn the_calls_for_a_demo_are_in_their_order() {
+        use cs_pm::pm::consts::IN_FORWARD;
+        let coll = flat_floor_world();
+        let mut physents = PmPhysEnts::default();
+        physents.push_physent(world_physent(Some(&coll)));
+        let ctx = RunCtx {
+            coll: &coll,
+            physents: &physents,
+            player_index: 0,
+            multiplayer: true,
+            movevars: MoveVars {
+                footsteps: true,
+                accelerate: 5.0,
+                friction: 4.0,
+                stopspeed: 75.0,
+                maxspeed: 320.0,
+                ..MoveVars::default()
+            },
+            server_origin: Vec3::ZERO,
+            precache: &PrecacheTables::default(),
+        };
+        let run = |weapon: i32, runfuncs: bool| {
+            let mut from = LocalState {
+                origin: Vec3::new(0.0, 0.0, 36.03125),
+                velocity: Vec3::new(250.0, 0.0, 0.0),
+                onground: 0,
+                health: 100.0,
+                ..LocalState::default()
+            };
+            from.weapon.weapon_id = weapon;
+            from.weapon.weaponanim = 1;
+            from.weapon.weapons.insert(
+                weapon as u8,
+                GoldSrcWeaponData {
+                    m_i_id: weapon,
+                    m_i_clip: 30,
+                    ..GoldSrcWeaponData::default()
+                },
+            );
+            let mut p = Predictor {
+                last_health: 100.0,
+                ..Predictor::default()
+            };
+            p.log_calls(true);
+            p.out.simvel = Vec3::X;
+            p.out.usehull = 1;
+            let cmd = GoldSrcUserCmd {
+                msec: 10,
+                buttons: crate::weapons_predict::IN_ATTACK | IN_FORWARD as u16,
+                forwardmove: 250.0,
+                ..GoldSrcUserCmd::default()
+            };
+            let (mut time, mut ground) = (1.0, 0);
+            p.run_usercmd(&ctx, &from, &cmd, 1, runfuncs, 7, &mut time, &mut ground);
+            let calls = p.take_calls();
+            let sounds = calls
+                .iter()
+                .filter(|c| matches!(c, PredictedCall::Sound(_)));
+            // The shell still gets every sound itself.
+            assert!(p.take_sounds().len() >= sounds.count());
+            calls
+        };
+        let order = |calls: &[PredictedCall]| {
+            let mut kinds: Vec<_> = calls
+                .iter()
+                .map(|c| match c {
+                    PredictedCall::Sound(_) => 8,
+                    PredictedCall::Event { .. } => 6,
+                    PredictedCall::Anim(_) => 7,
+                })
+                .collect();
+            kinds.dedup();
+            kinds
+        };
+        let ak47 = run(weapon_id::AK47, true);
+        assert_eq!(order(&ak47), [8, 6, 7], "{ak47:?}");
+        assert!(ak47.iter().any(|c| matches!(
+            c,
+            PredictedCall::Event { velocity, ducking: true, .. } if *velocity == Vec3::X
+        )));
+        assert_eq!(order(&run(weapon_id::KNIFE, true)), [8, 7]);
+        assert_eq!(run(weapon_id::AK47, false), []);
     }
 
     #[test]

@@ -365,10 +365,17 @@ pub struct StudioShadow {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpriteQuad {
     pub sprite: ModelHandle,
+    pub frame: f32,
     pub origin: Vec3,
     pub corners: [Vec3; 4],
     pub color: [f32; 3],
     pub alpha: f32,
+    /// Added to the picture (`kRenderTransAdd`) instead of blended over it.
+    pub additive: bool,
+    /// The library draws the far ones first, seen from the own player and not from the eye.
+    pub distance_sq: f32,
+    /// The pictures it is in, as [`RenderEntity::seen`].
+    pub seen: [bool; 2],
 }
 
 /// Entities of one frame plus the data the render-mode math needs.
@@ -380,7 +387,7 @@ pub struct SceneFrame {
     pub entities: Vec<RenderEntity>,
     /// Ground blob shadows for visible live players and hostages (`cl_shadows 1`).
     pub shadows: Vec<StudioShadow>,
-    /// Upright grass, also `particleman.dll` particles.
+    /// The particles of `particleman.dll`: upright grass and the weather.
     pub quads: Vec<SpriteQuad>,
 }
 
@@ -1321,17 +1328,22 @@ pub fn build_pass_draw_lists(
             quad: Some(shadow.quad),
         });
     }
-    particles.extend(scene.quads.iter().map(|q| SpriteDraw {
+    let quads = scene.quads.iter().filter(|q| q.seen[pass]);
+    particles.extend(quads.map(|q| SpriteDraw {
         model: q.sprite,
         origin: q.origin,
         angles: Vec3::ZERO,
-        frame: 0.0,
+        frame: q.frame,
         scale: 1.0,
-        mode: EntRenderMode::TransAlpha,
+        mode: if q.additive {
+            EntRenderMode::TransAdd
+        } else {
+            EntRenderMode::TransAlpha
+        },
         blend: q.alpha,
         renderfx: RENDERFX_NONE,
         color: q.color,
-        distance_sq: (view.origin - q.origin).length_squared(),
+        distance_sq: q.distance_sq,
         order: u32::MAX,
         attachment_anchor: None,
         quad: Some(q.corners),

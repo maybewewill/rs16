@@ -61,6 +61,63 @@ fn is_hold_action(name: &str) -> bool {
     HOLD_ACTIONS.contains(&name)
 }
 
+/// The commands the original's client DLL registers (`pfnAddCommand`, hw.dll `0x10195450`), except
+/// its [`HOLD_ACTIONS`] pairs. Only these leave their name in a demo (hw.dll `0x1019a6a0`).
+const CLIENT_DLL_COMMANDS: &[&str] = &[
+    "force_centerview",
+    "joyadvancedupdate",
+    "slot1",
+    "slot2",
+    "slot3",
+    "slot4",
+    "slot5",
+    "slot6",
+    "slot7",
+    "slot8",
+    "slot9",
+    "slot10",
+    "cancelselect",
+    "invnext",
+    "invprev",
+    "adjust_crosshair",
+    "trackplayer",
+    "clearplayers",
+    "drawradar",
+    "hideradar",
+    "gunsmoke",
+    "autobuy",
+    "rebuy",
+    "buy",
+    "spec_mode",
+    "spec_toggleinset",
+    "spec_decal",
+    "spec_help",
+    "spec_menu",
+    "togglescores",
+    "spec_drawnames",
+    "spec_drawcone",
+    "spec_drawstatus",
+    "spec_autodirector",
+    "thirdperson",
+    "firstperson",
+    "snapto",
+    "impulse",
+    "+nvgadjust",
+    "-nvgadjust",
+    "hud_saytext",
+    "voice_showbanned",
+];
+
+/// The registered name when `name` is a command of the client DLL. `+voicerecord` belongs to the
+/// engine.
+pub fn client_dll_command(name: &str) -> Option<String> {
+    let name = name.to_ascii_lowercase();
+    let held = name
+        .strip_prefix(['+', '-'])
+        .is_some_and(|action| is_hold_action(action) && action != "voicerecord");
+    (held || CLIENT_DLL_COMMANDS.contains(&name.as_str())).then_some(name)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CVarFlags(u32);
 
@@ -268,7 +325,8 @@ pub enum EngineAction {
     /// `spec_menu <0|1>`: open or close spectator bottom controls.
     SpecMenu(i32),
     /// `record <name>`: start recording a GoldSrc `.dem` demo file.
-    RecordDemo(String),
+    /// With the CD track to play along, when one was given.
+    RecordDemo(String, Option<i32>),
     /// `stop` / `stopdemo`: finish recording/playing the current demo.
     StopDemo,
     /// `playdemo <name>`: start headless/client playback of a `.dem` demo.
@@ -482,6 +540,8 @@ const KNOWN_COMMANDS: &[(&str, &str)] = &[
     ("invprev", "Select previous weapon in inventory"),
     ("drawradar", "Show the radar"),
     ("hideradar", "Hide the radar"),
+    ("trackplayer", "Mark the watched player on the radar"),
+    ("clearplayers", "Remove the marks of trackplayer"),
     (
         "+nvgadjust",
         "Brighten the night vision overlay by 10 (max 220)",
@@ -793,9 +853,14 @@ pub struct CVarRegistry {
     /// `CHudNightVision` brightness global (client.dll 0x1011bba8), moved by `+nvgadjust` /
     /// `-nvgadjust`; zero until the first adjustment, like the retail `.bss` value.
     nvg_adjust: i32,
+    /// The commands of the client DLL that ran, for a demo.
+    client_commands: Vec<String>,
     /// `CHudRadar` enable byte (client.dll `this+128`, set by `drawradar` / `hideradar`); the radar
     /// is only drawn while it is `1`, and `1` after `Init`.
     radar_visible: bool,
+    /// The player watched last (client.dll `0x10117db4`) and those marked with `trackplayer`.
+    watched_player: u8,
+    tracked_players: u32,
 }
 
 /// `CHudNightVision` overlay alpha after `Init` / `Reset` (client.dll `this+24 = 110`).
@@ -825,8 +890,16 @@ impl CVarRegistry {
             cur_raw_args: None,
             exec_context: CvarSetContext::default(),
             nvg_adjust: NVG_ALPHA_DEFAULT,
+            client_commands: Vec::new(),
             radar_visible: true,
+            watched_player: 0,
+            tracked_players: 0,
         }
+    }
+
+    /// The commands of the client DLL that ran since the last call.
+    pub fn take_client_commands(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.client_commands)
     }
 
     /// Alpha (`30..=220`, default 110) of the green night-vision overlay (`FillRGBA 50,225,50`).
@@ -842,6 +915,16 @@ impl CVarRegistry {
     /// Whether the radar is enabled (`drawradar` / `hideradar`).
     pub fn radar_visible(&self) -> bool {
         self.radar_visible
+    }
+
+    /// The player (1-based) a spectator looks at, for `trackplayer`; 0 is nobody.
+    pub fn set_watched_player(&mut self, number: u8) {
+        self.watched_player = number;
+    }
+
+    /// The players with a big red radar dot, bit `n - 1` for number `n`.
+    pub fn tracked_players(&self) -> u32 {
+        self.tracked_players
     }
 
     /// While set, a command nobody knows becomes [`EngineAction::Forward`] instead of an
@@ -1448,6 +1531,12 @@ impl CVarRegistry {
             return None;
         }
 
+        if let Some(name) = client_dll_command(&cmd)
+            && self.client_commands.len() < MAX_WAIT_QUEUE
+        {
+            self.client_commands.push(name);
+        }
+
         // `+nvgadjust` / `-nvgadjust` (client.dll 0x1005cf60 / 0x1005cf40): the overlay alpha
         // (`CHudNightVision` `this+24`) +10 up to 220 / -10 down to 30 per invocation; plain
         // commands, not held inputs.
@@ -1792,6 +1881,13 @@ impl CVarRegistry {
             // `CHudRadar::Redraw` (0x1004d9e0) tests before drawing.
             "drawradar" => self.radar_visible = true,
             "hideradar" => self.radar_visible = false,
+            // client.dll 0x1004fdf0 / 0x1004fdb0.
+            "trackplayer" => {
+                if let Some(bit @ 0..32) = u32::from(self.watched_player).checked_sub(1) {
+                    self.tracked_players |= 1 << bit;
+                }
+            }
+            "clearplayers" => self.tracked_players = 0,
             "sizeup" | "sizedown" => {
                 // `SCR_SizeUp_f` / `SCR_SizeDown_f`: viewsize +/- 10, clamped to 30..=120.
                 let step = if cmd == "sizeup" { 10.0 } else { -10.0 };
@@ -2105,10 +2201,15 @@ impl CVarRegistry {
                 }
             },
             "record" => {
-                if let Some(name) = args.first() {
-                    actions.push(EngineAction::RecordDemo(name.clone()));
-                } else {
-                    self.info("Usage: record <demoname>");
+                // hw.dll 0x1019a740.
+                match args {
+                    [] => self.info("record <demoname> <cd>"),
+                    [name] => actions.push(EngineAction::RecordDemo(name.clone(), None)),
+                    [name, cd] => actions.push(EngineAction::RecordDemo(
+                        name.clone(),
+                        Some(cd.parse().unwrap_or(0)),
+                    )),
+                    _ => self.info("record <demoname> <cd track>"),
                 }
             }
             "stop" | "stopdemo" => actions.push(EngineAction::StopDemo),
@@ -2961,7 +3062,16 @@ mod tests {
         assert!(!reg.radar_visible());
         assert!(reg.execute_script("drawradar").is_empty());
         assert!(reg.radar_visible());
-        for cmd in ["drawradar", "hideradar"] {
+        reg.execute_script("trackplayer");
+        assert_eq!(reg.tracked_players(), 0, "nobody was watched yet");
+        for number in [3, 32, 0] {
+            reg.set_watched_player(number);
+            assert!(reg.execute_script("trackplayer").is_empty());
+        }
+        assert_eq!(reg.tracked_players(), 1 << 2 | 1 << 31);
+        assert!(reg.execute_script("clearplayers").is_empty());
+        assert_eq!(reg.tracked_players(), 0);
+        for cmd in ["drawradar", "hideradar", "trackplayer", "clearplayers"] {
             assert!(
                 CVarRegistry::known_command_names().any(|n| n == cmd),
                 "{cmd} must be completable"
@@ -3148,9 +3258,20 @@ mod tests {
 
         assert_eq!(
             reg.execute_script("record mydemo"),
-            vec![EngineAction::RecordDemo("mydemo".into())]
+            vec![EngineAction::RecordDemo("mydemo".into(), None)]
+        );
+        assert_eq!(
+            reg.execute_script("record mydemo 4"),
+            vec![EngineAction::RecordDemo("mydemo".into(), Some(4))]
         );
         assert_eq!(reg.execute_script("stop"), vec![EngineAction::StopDemo]);
+        // Only commands of the client DLL leave their name for a demo, also out of an alias.
+        reg.take_client_commands();
+        reg.execute_script("alias a \"+Attack; slot3\"; a; +nvgadjust; +voicerecord; echo x; fov");
+        assert_eq!(
+            reg.take_client_commands(),
+            ["+attack", "slot3", "+nvgadjust"]
+        );
         assert_eq!(reg.execute_script("stopdemo"), vec![EngineAction::StopDemo]);
         // `playdemo` shows no window; the speed is optional.
         assert_eq!(

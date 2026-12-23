@@ -662,7 +662,6 @@ fn particles_and_weather_system() {
             position: Vec3::ZERO,
         },
     );
-    ps.step_weather(1.0, 0.05, 2, Vec3::ZERO);
     assert!(!ps.is_empty());
 }
 

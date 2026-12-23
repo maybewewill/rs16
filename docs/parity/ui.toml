@@ -57,7 +57,7 @@ evidence = "crates/cs-client/tests/phase10_ui.rs::ui_hud_crosshair_and_awp_scope
 [[item]]
 id = "ui_hud_radar_and_nvg_overlay"
 status = "verified"
-evidence = "crates/cs-client/tests/phase10_ui.rs::ui_hud_radar_and_nvg_overlay_renders_teammates_and_radartype; crates/cs-client/src/ui/hud.rs::tests::centerprint_and_radar_vip_dot_match_build_10210; crates/cs-clientcore/src/hud.rs::tests::send_audio_sets_radio_flash_for_positive_sender; crates/cs-client/src/audio/native.rs::tests::send_audio_with_radar_arms_3_3s_flash_for_positive_sender; Ghidra client.dll FUN_1004e6c0, FUN_1004efe0 & FUN_10064bc0 + 1280x800 additive radar capture rust_hud_1280x800.png vs orig_chat_1280x800.png"
+evidence = "crates/cs-client/tests/phase10_ui.rs::ui_hud_radar_and_nvg_overlay_renders_teammates_and_radartype; crates/cs-client/src/ui/hud.rs::tests::centerprint_and_radar_vip_dot_match_build_10210; crates/cs-clientcore/src/hud.rs::tests::send_audio_makes_the_dot_of_its_sender_blink; crates/cs-clientcore/src/hud.rs::tests::the_radar_dot_of_a_talking_player_blinks; crates/cs-client/src/ui/hud.rs::tests::the_bomb_and_hostages_blink_on_the_radar_of_the_team_they_matter_to; Ghidra client.dll FUN_1004e6c0, FUN_1004efe0 & FUN_10064bc0 + 1280x800 additive radar capture rust_hud_1280x800.png vs orig_chat_1280x800.png"
 
 [[item]]
 id = "ui_hud_killfeed_chat_radio_netgraph"

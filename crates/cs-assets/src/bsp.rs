@@ -1,6 +1,8 @@
 //! GoldSrc BSP v30 parser, WAD texture resolver, PVS decompressor, and lightmap atlas builder.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::OnceLock;
 
 use cs_vfs::Vfs;
 use glam::Vec3;
@@ -732,26 +734,29 @@ impl TextureAnimTable {
 
 const MOD_FRAMES: usize = 20;
 
-/// GoldSrc `-0..-9` static random-tiling texture lookup (`ref/common/ref_context.c:46-57`
-/// `GL_InitRandomTable` and `ref/gl/gl_rsurf.c:532-538` `R_TextureAnimation`, read 2026-11-24).
+/// The numbers that spread the `-0..-9` textures over walls, `0..=0x7fff`. As in the original
+/// (hw.dll `0x1024c470`) every start of the program has its own.
+fn random_tile_numbers() -> &'static [[u16; MOD_FRAMES]; MOD_FRAMES] {
+    static NUMBERS: OnceLock<[[u16; MOD_FRAMES]; MOD_FRAMES]> = OnceLock::new();
+    NUMBERS.get_or_init(|| {
+        let mut state = RandomState::new().hash_one(MOD_FRAMES) as u32;
+        [[0u16; MOD_FRAMES]; MOD_FRAMES].map(|row| {
+            row.map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((state >> 16) & 0x7FFF) as u16
+            })
+        })
+    })
+}
+
+/// GoldSrc `-0..-9` random tiling: each face takes the texture its place on the wall and
+/// [`random_tile_numbers`] give (`R_TextureAnimation`, hw.dll `0x1024c470`).
 struct RandomTileTable {
-    rtable: [[u16; MOD_FRAMES]; MOD_FRAMES],
     variants: Vec<Vec<usize>>,
 }
 
 impl RandomTileTable {
     fn from_textures(textures: &[DecodedTexture]) -> Self {
-        // assumption: deterministic LCG matching GoldSrc `GL_InitRandomTable` uniform `[0, 0x7FFF]`
-        // distribution (`ref/common/ref_context.c:46-57`, read 2026-11-24).
-        let mut state = 0x1234_5678u32;
-        let mut rtable = [[0u16; MOD_FRAMES]; MOD_FRAMES];
-        for row in &mut rtable {
-            for slot in row {
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                *slot = ((state >> 16) & 0x7FFF) as u16;
-            }
-        }
-
         let mut variants = vec![Vec::new(); textures.len()];
         let mut groups: HashMap<String, Vec<(u8, usize)>> = HashMap::new();
         for (idx, tex) in textures.iter().enumerate() {
@@ -771,7 +776,7 @@ impl RandomTileTable {
                 variants[idx] = ordered.clone();
             }
         }
-        Self { rtable, variants }
+        Self { variants }
     }
 
     fn resolve(
@@ -797,7 +802,7 @@ impl RandomTileTable {
             (mins0.wrapping_add(w.wrapping_shl(16)) / w).rem_euclid(MOD_FRAMES as i64) as usize;
         let ty =
             (mins1.wrapping_add(h.wrapping_shl(16)) / h).rem_euclid(MOD_FRAMES as i64) as usize;
-        chain[usize::from(self.rtable[tx][ty]) % chain.len()]
+        chain[usize::from(random_tile_numbers()[tx][ty]) % chain.len()]
     }
 }
 
@@ -1102,6 +1107,44 @@ impl BspMap {
             }
         }
         visible
+    }
+
+    /// Whether a box touches a leaf that `visible` ([`Self::decompress_pvs`]) shows
+    /// (`TriAPI->BoxInPVS`, `hw.dll` `0x101e7470`).
+    pub fn box_in_pvs(&self, visible: &[bool], mins: Vec3, maxs: Vec3) -> bool {
+        let mut open = vec![self.models.first().map_or(0, |m| m.head_nodes[0])];
+        // As in `find_leaf`: a hostile map may lead back to itself.
+        let mut steps_left = self.nodes.len() + self.leafs.len();
+        while let Some(at) = open.pop() {
+            let Ok(node) = usize::try_from(at) else {
+                // Child -1 is leaf 0, the solid one; the row starts with leaf 1.
+                let row = at.checked_add(2).and_then(i32::checked_neg);
+                let row = row.and_then(|row| usize::try_from(row).ok());
+                if row.and_then(|row| visible.get(row)) == Some(&true) {
+                    return true;
+                }
+                continue;
+            };
+            let Some(node) = self.nodes.get(node).filter(|_| steps_left > 0) else {
+                return false;
+            };
+            let Some(plane) = self.planes.get(node.plane as usize) else {
+                return false;
+            };
+            steps_left -= 1;
+            let (center, half) = ((mins + maxs) * 0.5, (maxs - mins) * 0.5);
+            let middle = plane.normal.dot(center) - plane.dist;
+            let reach = plane.normal.abs().dot(half);
+            // `BoxOnPlaneSide`: a box that only touches the plane is on one side of it.
+            let behind = middle - reach < 0.0;
+            if behind {
+                open.push(i32::from(node.children[1]));
+            }
+            if !behind || middle + reach > 0.0 {
+                open.push(i32::from(node.children[0]));
+            }
+        }
+        false
     }
 
     /// GoldSrc `R_LightPoint(point)` via vertical raycast into BSP faces (`ref/common/ref_light.c:222-440`,
@@ -1763,6 +1806,20 @@ impl BspMap {
             color: at(0.0, 0.0),
             dir: Vec3::new(a - b - c + d, b + a - c - d, down).normalize(),
         }
+    }
+
+    /// The light under `origin` as a movement command carries it (`cl.light_level`, set while the
+    /// gun is drawn, `hw.dll:0x10243150`): the mean of the three colours.
+    pub fn light_level(&self, origin: Vec3, style_values: &[f32; 64]) -> u8 {
+        let head = self.models.first().map_or(-1, |world| world.head_nodes[0]);
+        let end = origin - Vec3::Z * 2048.0;
+        let light = if self.lighting.is_empty() {
+            Vec3::ONE
+        } else {
+            self.recursive_light_point(head, origin, end, style_values, 0)
+                .unwrap_or(Vec3::ZERO)
+        };
+        ((light * 255.0).round().element_sum() as u32 / 3) as u8
     }
 
     /// `RecursiveLightPoint` (`hw.dll:0x10242100`), in `0.0..=1.0`. `None` when no lit face is
@@ -3756,6 +3813,47 @@ mod tests {
         }
     }
 
+    /// The floor of a room at z 0 with a solid leaf below, and a wall at x 100 between leaf 1
+    /// (in front) and leaf 2.
+    #[test]
+    fn a_box_is_in_the_pvs_when_it_reaches_a_leaf_that_shows() {
+        let mut map = brush_fixture("");
+        map.planes.push(Plane {
+            normal: Vec3::X,
+            dist: 100.0,
+            plane_type: 0,
+        });
+        let node = |plane, children| Node {
+            plane,
+            children,
+            mins: [0; 3],
+            maxs: [0; 3],
+            first_face: 0,
+            num_faces: 0,
+        };
+        map.nodes = vec![node(0, [1, -1]), node(1, [-2, -3])];
+        let seen = |visible: [bool; 2], at: Vec3, half: f32| {
+            map.box_in_pvs(&visible, at - Vec3::splat(half), at + Vec3::splat(half))
+        };
+        let (front, back) = (Vec3::new(110.0, 0.0, 50.0), Vec3::new(90.0, 0.0, 50.0));
+        assert!(seen([true, false], front, 5.0) && !seen([false, true], front, 5.0));
+        assert!(seen([false, true], back, 5.0) && !seen([true, false], back, 5.0));
+        assert!(
+            seen([true, false], back, 11.0),
+            "it reaches through the wall"
+        );
+        assert!(!seen([true, false], back, 10.0), "it only touches the wall");
+        assert!(
+            !seen([true, true], Vec3::new(0.0, 0.0, -50.0), 5.0),
+            "solid"
+        );
+        assert!(!seen([false, false], front, 500.0));
+
+        // A map that leads back to itself comes to an end.
+        map.nodes = vec![node(0, [0, 0])];
+        assert!(!map.box_in_pvs(&[true, true], Vec3::splat(-1.0), Vec3::splat(1.0)));
+    }
+
     /// Quad 0 of the fixture with a 5x5 lightmap, below a node tree of two planes.
     fn lit_quad() -> BspMap {
         let mut map = brush_fixture("");
@@ -3963,6 +4061,20 @@ mod tests {
         let mut roof = map.clone();
         roof.faces[1].texinfo = 0;
         assert_eq!(at(&roof, down, Some([200.0; 3])).color, floor);
+    }
+
+    #[test]
+    fn the_light_level_is_the_mean_of_the_floors_colours() {
+        let map = lit_floor_under_sky(|_, _| [100, 50, 25]);
+        let styles = [1.0f32; 64];
+        // Style 0 is 264 / 256: 103, 51 and 25.
+        let level = |z| map.light_level(Vec3::new(32.0, 32.0, z), &styles);
+        assert_eq!(level(36.0), (103 + 51 + 25) / 3);
+        // Nothing below, and a map without light.
+        assert_eq!(level(-36.0), 0);
+        let mut unlit = map.clone();
+        unlit.lighting.clear();
+        assert_eq!(unlit.light_level(Vec3::new(32.0, 32.0, 36.0), &styles), 255);
     }
 
     #[test]

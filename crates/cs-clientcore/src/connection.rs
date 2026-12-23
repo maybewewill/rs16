@@ -45,22 +45,26 @@ use crate::cvars::{
     CVAR_PRIVILEGED, CVAR_PROTECTED, CVAR_SERVER_ONLY, CVAR_USERINFO, ClientCvars,
     RETAIL_BUILD_NUMBER,
 };
-use crate::demo::{DemoRecorder, SignonSpool};
+use crate::demo::{DemoRecorder, SignonSpool, no_picture};
 use crate::events::{EventFx, FiredEvent, FxEnv, fev};
 use crate::frames::{ClientFrames, FrameOutcome};
 use crate::hud::ClientEffects;
 use crate::interp::{MAX_UPDATERATE, MIN_UPDATERATE, interp_bounds, interp_refused};
 use crate::net_graph::NetGraphTelemetry;
 use crate::precache::PrecacheTables;
-use crate::predict::{self, PredictInputs, Predictor};
+use crate::predict::{self, PredictInputs, PredictedCall, Predictor};
 use crate::resources::{
     AllFilesPresent, HttpFetcher, ResourceFiles, ResourceManager, parse_file_stream,
     parse_md5_filename,
 };
 use crate::tempents::{FxWorld, NoWorld};
-use crate::weapons_predict::PredictedViewAnim;
-use cs_proto48::demo::{DemoMoveVars, DemoNetMsgInfo, DemoUserCmd};
+use crate::weapons_predict::{DEFAULT_FOV, PredictedViewAnim};
+use cs_proto48::demo::{
+    DemoClientData, DemoEvent, DemoEventArgs, DemoMoveVars, DemoNetMsgInfo, DemoRefParams,
+    DemoUserCmd,
+};
 use cs_proto48::usermsg::CsUserMsg;
+use glam::Vec3;
 
 /// Reliable bytes the connection lets pile up unacknowledged before it gives the server up:
 /// stuffed commands forwarded to a server that does not answer, mostly.
@@ -365,8 +369,18 @@ pub struct Connection<T: PacketTransport> {
     recorder: Option<DemoRecorder>,
     /// The current connection's signon messages, kept for a `record` typed in game.
     signon_spool: SignonSpool,
-    /// Time of the last inbound packet (the demo clock `record` starts from).
-    demo_clock: f64,
+    /// `host_framecount`: the frames since the connection began.
+    host_frame: i32,
+    /// `record` was typed since the last frame: the recording begins with the next one.
+    demo_starting: bool,
+    /// Commands of the client DLL that ran since the last frame, for the demo.
+    demo_commands: Vec<String>,
+    /// `scr_fov`: the field of view the HUD gave back in the last frame.
+    demo_fov: f32,
+    /// A recording that ended with the connection, until the shell takes it.
+    finished_demo: Option<Vec<u8>>,
+    /// What the last drawn picture leaves for the network frames of a demo.
+    picture: DemoNetMsgInfo,
     /// `record` typed in game: the next uncompressed entity update is answered with
     /// `fullupdate` so the server resends the HUD state into the demo.
     record_fullupdate_pending: bool,
@@ -455,7 +469,12 @@ impl<T: PacketTransport> Connection<T> {
             moves_suppressed: false,
             recorder: None,
             signon_spool: SignonSpool::default(),
-            demo_clock: 0.0,
+            host_frame: 0,
+            demo_starting: false,
+            demo_commands: Vec::new(),
+            demo_fov: DEFAULT_FOV,
+            picture: no_picture(),
+            finished_demo: None,
             record_fullupdate_pending: false,
             http_fetcher: None,
             custom_spray: None,
@@ -531,6 +550,7 @@ impl<T: PacketTransport> Connection<T> {
             return;
         }
         self.print(format!("Commencing connection retry to {}", self.server));
+        self.end_recording();
         self.connect();
     }
 
@@ -572,15 +592,54 @@ impl<T: PacketTransport> Connection<T> {
     fn begin_frame(&mut self, now: f64) {
         self.frametime = (now - self.now).clamp(0.0, MAX_FRAMETIME);
         self.now = now;
+        self.host_frame = self.host_frame.wrapping_add(1);
+        self.signon_spool.begin_host_frame(now, self.host_frame);
+        if let Some(rec) = self.recorder.as_mut() {
+            if std::mem::take(&mut self.demo_starting) {
+                rec.start_at(now, self.host_frame);
+                self.signon_spool.start_at(now, self.host_frame);
+            }
+            rec.begin_host_frame(now, self.host_frame);
+        }
         // `Cbuf_Execute` of the new frame: a `wait` of the last one ends here.
         self.cbuf_wait = false;
+        self.flush_demo_commands();
         self.run_cbuf();
+        self.update_client_data();
         // `CVoiceStatus::Frame` (client.dll `0x1006e0e0`).
         if self.state == ConnState::InGame && now - self.voice.checked_at > VOICE_STATE_INTERVAL {
             self.sync_voice_state(false);
         }
         // The clock the prediction stamps new commands with.
         self.predict.set_now(now);
+    }
+
+    /// `CL_UpdateClientData` (hw.dll `0x10197400`): in every frame of an active client the demo
+    /// gets the zoom of the client DLL and then what the engine handed it: the place of the view
+    /// entity in the newest packet, the view angles, the weapons and the field of view, which is
+    /// still the answer of the frame before.
+    fn update_client_data(&mut self) {
+        if self.state != ConnState::InGame {
+            return;
+        }
+        let zoom = f32::from(self.fx.hud.fov);
+        if let Some(rec) = self.recorder.as_mut() {
+            // The own entity has the place of the client data (`HUD_TxferLocalOverrides`).
+            let origin = match self.view_entity {
+                Some(n) => self.frames.entities.get(n).map(|e| e.curstate.origin),
+                None => self.client_data.as_ref().map(|cd| cd.origin),
+            };
+            let data = DemoClientData {
+                origin: origin.unwrap_or(Vec3::ZERO),
+                viewangles: self.picture.ref_params.cl_viewangles,
+                weapon_bits: self.client_data.as_ref().map_or(0, |cd| cd.weapons as i32),
+                fov: self.demo_fov,
+            };
+            rec.record_zoom(self.now, zoom);
+            rec.record_client_data(self.now, data);
+        }
+        // client.dll `0x100545a0`.
+        self.demo_fov = if zoom == 0.0 { DEFAULT_FOV } else { zoom };
     }
 
     fn receive(&mut self, now: f64) {
@@ -678,6 +737,7 @@ impl<T: PacketTransport> Connection<T> {
         let (ack, outgoing) = (chan.incoming_acknowledged, chan.outgoing_sequence);
         self.predict.apply_cvars(&self.cvars);
         self.predict.set_paused(self.frames.paused);
+        self.predict.log_calls(self.recorder.is_some());
         let poses = if pass == Pass::Packet {
             Vec::new()
         } else {
@@ -732,12 +792,58 @@ impl<T: PacketTransport> Connection<T> {
             .server_info
             .as_ref()
             .map_or(0, |i| i32::from(i.player_slot) + 1);
+        self.record_predicted_calls(local_ent);
         for mut ev in self.predict.take_weapon_events() {
             if let Some(idx) = self.precache.event_index(ev.event_name) {
                 if ev.args.entindex == 0 {
                     ev.args.entindex = local_ent;
                 }
                 self.fx.events.push_local(idx, ev.args);
+            }
+        }
+    }
+
+    /// Writes what the prediction asked of the engine into the demo.
+    fn record_predicted_calls(&mut self, local_ent: i32) {
+        let calls = self.predict.take_calls();
+        let Some(rec) = self.recorder.as_mut() else {
+            return;
+        };
+        for call in calls {
+            match call {
+                PredictedCall::Sound(sound) => rec.record_sound(self.now, &sound),
+                PredictedCall::Anim(anim) => rec.record_weapon_anim(self.now, anim.seq, anim.body),
+                PredictedCall::Event {
+                    event,
+                    velocity,
+                    ducking,
+                } => {
+                    let Some(index) = self.precache.event_index(event.event_name) else {
+                        continue;
+                    };
+                    let args = event.args;
+                    // hw.dll `0x10196260`; every weapon of the client DLL passes `FEV_NOTHOST`.
+                    let event = DemoEvent {
+                        flags: fev::NOTHOST as i32,
+                        index: i32::from(index),
+                        delay: 0.0,
+                        args: DemoEventArgs {
+                            flags: 0,
+                            entity_index: local_ent,
+                            origin: args.origin,
+                            angles: args.angles,
+                            velocity,
+                            ducking: i32::from(ducking),
+                            fparam1: args.fparam1,
+                            fparam2: args.fparam2,
+                            iparam1: args.iparam1,
+                            iparam2: args.iparam2,
+                            bparam1: args.bparam1,
+                            bparam2: args.bparam2,
+                        },
+                    };
+                    rec.record_event(self.now, event);
+                }
             }
         }
     }
@@ -1048,6 +1154,7 @@ impl<T: PacketTransport> Connection<T> {
     /// is told in all of them.
     fn disconnect_with(&mut self, reason: String) {
         if !self.state.is_terminal() {
+            self.end_recording();
             self.send_dropclient();
             self.state = ConnState::Disconnected(reason);
         }
@@ -1267,7 +1374,11 @@ impl<T: PacketTransport> Connection<T> {
         }
         if self.commands.flags(&cmd.name).is_some() {
             if privileged || self.commands.stufftext_may_run(&cmd.name, filter) {
+                let recorded = cs_cvar::client_dll_command(&cmd.name);
                 self.run_command(cmd);
+                if let (Some(name), Some(rec)) = (recorded, self.recorder.as_mut()) {
+                    rec.record_console_command(self.now, &name);
+                }
             } else {
                 self.print(format!("Could not execute privileged command {}", cmd.name));
             }
@@ -1635,11 +1746,6 @@ impl<T: PacketTransport> Connection<T> {
             if matches!(ev.fx, EventFx::DecalReset) {
                 self.view_entity = None;
             }
-            if ev.flags & fev::CLIENT != 0
-                && let Some(rec) = self.recorder.as_mut()
-            {
-                rec.record_fired_event(now, ev);
-            }
         }
         fired
     }
@@ -1748,22 +1854,32 @@ impl<T: PacketTransport> Connection<T> {
 
     /// Starts recording inbound `svc_*` frames to a Protocol 5 `.dem` (`HLDEMO`) buffer.
     pub fn start_recording(&mut self, game_dir: &str) {
-        let (map_name, dir, map_crc) = match &self.server_info {
+        self.start_recording_with_track(game_dir, -1);
+    }
+
+    /// `record <name> <cd>`: like [`start_recording`](Self::start_recording), and the playback
+    /// plays CD track `cd_track` along (-1 for none).
+    pub fn start_recording_with_track(&mut self, game_dir: &str, cd_track: i32) {
+        let (map_path, dir, map_crc) = match &self.server_info {
             Some(info) => (info.map_path.as_str(), info.game_dir.as_str(), info.map_crc),
             None => ("", game_dir, 0),
         };
+        self.demo_commands.clear();
         if self.state == ConnState::InGame && !self.signon_spool.is_empty() {
             // `CL_Record_f`: LOADING = the spooled signon, Playback opens with DEMO_START, and
             // the next uncompressed entity update triggers `fullupdate` (`CL_ParsePacketEntities`).
+            // The header names the map without its folder and ending.
+            let map_name = map_path.rsplit('/').next().unwrap_or_default();
             let rec = DemoRecorder::from_spool(
-                map_name,
+                map_name.strip_suffix(".bsp").unwrap_or(map_name),
                 dir,
                 map_crc,
                 48,
-                &self.signon_spool,
-                self.demo_clock,
+                cd_track,
+                &mut self.signon_spool,
             );
             self.recorder = Some(rec);
+            self.demo_starting = true;
             // No `clc_delta` is sent until the uncompressed update arrives, so the server keeps
             // sending uncompressed entity updates (see `send_netchan_packet`).
             self.record_fullupdate_pending = true;
@@ -1771,7 +1887,7 @@ impl<T: PacketTransport> Connection<T> {
             self.forced_delta_seq = None;
             return;
         }
-        let mut rec = DemoRecorder::new(map_name, dir, map_crc, 48);
+        let mut rec = DemoRecorder::new(map_path, dir, map_crc, 48);
         if self.state == ConnState::InGame {
             rec.mark_signon_complete(0.0);
         }
@@ -1780,81 +1896,135 @@ impl<T: PacketTransport> Connection<T> {
 
     /// Stops any active `.dem` recording and serializes it into valid `HLDEMO` v5 bytes.
     pub fn stop_recording(&mut self) -> Result<Option<Vec<u8>>, cs_proto48::bitbuf::ProtoError> {
+        if let Some(rec) = self.recorder.as_mut() {
+            rec.stop_in_next_frame();
+        }
+        self.finish_recording()
+    }
+
+    fn finish_recording(&mut self) -> Result<Option<Vec<u8>>, cs_proto48::bitbuf::ProtoError> {
         self.record_fullupdate_pending = false;
+        self.flush_demo_commands();
+        self.demo_starting = false;
         let Some(rec) = self.recorder.take() else {
-            return Ok(None);
+            return Ok(self.finished_demo.take());
         };
         rec.finish().map(Some)
     }
 
-    /// Parses, records and handles one inbound `svc_*` stream; true when it did not parse to
-    /// its end.
-    fn process_stream(
-        &mut self,
-        now: f64,
-        stream: &[u8],
-        snap: &(DemoNetMsgInfo, [i32; 7]),
-    ) -> bool {
-        let (messages, error) = parse_svc_stream_partial(stream, &mut self.ctx);
-        if let Some(rec) = self.recorder.as_mut() {
-            // `CL_ParseServerMessage`: while `record` waits for its first uncompressed entity
-            // update (`CL_ParsePacketEntities` clears the flag) no frame is written.
-            if rec.is_waiting_full_update()
-                && messages
-                    .iter()
-                    .any(|m| matches!(m, SvcMessage::PacketEntities(p) if !p.is_delta))
-            {
-                rec.release_full_update_wait();
+    /// `CL_Disconnect` (hw.dll `0x101a2a50`) stops the recording. The shell gets the demo from
+    /// [`stop_recording`](Self::stop_recording).
+    fn end_recording(&mut self) {
+        if self.recorder.is_some() {
+            match self.finish_recording() {
+                Ok(bytes) => self.finished_demo = bytes,
+                Err(e) => self.print(format!("demo encode error: {e}")),
             }
-            rec.record_svc_packet(
-                now,
-                self.state != ConnState::InGame,
-                stream,
-                snap.0.clone(),
-                snap.1,
-            );
         }
+    }
+
+    /// A command of the client DLL ran in the shell; the demo keeps its name at the start of the
+    /// next frame.
+    pub fn note_client_command(&mut self, name: String) {
+        if self.recorder.is_some() {
+            self.demo_commands.push(name);
+        }
+    }
+
+    fn flush_demo_commands(&mut self) {
+        for name in std::mem::take(&mut self.demo_commands) {
+            if let Some(rec) = self.recorder.as_mut() {
+                rec.record_console_command(self.now, &name);
+            }
+        }
+    }
+
+    /// `V_RenderView` (hw.dll `0x102318a0`) keeps the camera of every picture for the demo
+    /// (`0x1019b9e0`), so a network frame tells of the picture before it: `ref_params` as
+    /// `V_CalcRefdef` left it, the place of the gun, and the last command and movement variables.
+    pub fn picture_drawn(&mut self, ref_params: DemoRefParams, gun: Vec3, viewmodel: i32) {
+        let maxclients = self
+            .server_info
+            .as_ref()
+            .map_or(0, |i| i32::from(i.max_clients));
+        let playernum = self
+            .server_info
+            .as_ref()
+            .map_or(0, |i| i32::from(i.player_slot));
+        self.picture = DemoNetMsgInfo {
+            // Never written.
+            timestamp: 0.0,
+            ref_params: DemoRefParams {
+                paused: i32::from(self.frames.paused),
+                health: self.client_data.as_ref().map_or(0, |cd| cd.health as i32),
+                viewsize: 120.0,
+                maxclients,
+                viewentity: self.view_entity.map_or(playernum + 1, i32::from),
+                playernum,
+                // hw.dll `0x101b76e0` with the `edicts` of cstrike's `liblist.gam`.
+                max_entities: 1800 + 15 * (maxclients - 1).max(0),
+                hardware: 1,
+                ..ref_params
+            },
+            cmd: DemoUserCmd::from(&self.last_cmd),
+            movevars: match &self.movevars {
+                Some(mv) => DemoMoveVars::from(mv),
+                None => no_picture().movevars,
+            },
+            view: gun,
+            viewmodel,
+        };
+    }
+
+    /// The camera behind the player, which the shell puts there after the picture was set up. The
+    /// original does it in `V_CalcNormalRefdef`, before the engine keeps the camera.
+    pub fn picture_from_behind(&mut self, eye: Vec3, angles: Vec3) {
+        self.picture.ref_params.vieworg = eye;
+        self.picture.ref_params.viewangles = angles;
+    }
+
+    /// Parses, handles and records one inbound `svc_*` stream; true when it did not parse to
+    /// its end.
+    fn process_stream(&mut self, now: f64, stream: &[u8]) -> bool {
+        let (messages, error) = parse_svc_stream_partial(stream, &mut self.ctx);
+        // While `record` waits for its first uncompressed entity update no network frame is
+        // written; `CL_ParsePacketEntities` and `CL_ParseServerInfo` (hw.dll `0x1019f0d0`,
+        // `0x101a78c0`) clear the flag.
+        if let Some(rec) = self.recorder.as_mut()
+            && messages.iter().any(|m| {
+                matches!(m, SvcMessage::PacketEntities(p) if !p.is_delta)
+                    || matches!(m, SvcMessage::ServerInfo(_))
+            })
+        {
+            rec.release_full_update_wait();
+        }
+        let signon = self.state != ConnState::InGame;
         for message in messages {
             self.opcode_log.push(message.opcode());
             self.log_message(&message);
             self.handle_svc(message, now);
         }
-        // The signon spool (`demoheader.dmf`) takes the stream after it was handled, while the
-        // client is not yet active: the packet that completes the sign-on is not spooled.
+        // A stream that ended the connection never gets here in the original.
+        if self.state.is_terminal() {
+            return error.is_some();
+        }
+        // The end of `CL_ParseServerMessage` (hw.dll `0x101a7cb0`): the stream is kept after it was
+        // handled, in the signon spool (`demoheader.dmf`) while the client is not yet active, so
+        // the packet that completes the sign-on is not spooled, and in a running recording.
+        let sequences = self.demo_sequences();
         if self.state != ConnState::InGame {
             self.signon_spool
-                .record(now, stream, snap.0.clone(), snap.1);
+                .record(stream, self.picture.clone(), sequences);
+        }
+        if let Some(rec) = self.recorder.as_mut() {
+            rec.record_svc_packet(now, signon, stream, self.picture.clone(), sequences);
         }
         error.is_some()
     }
 
-    fn build_demo_info(&self, now: f64) -> (DemoNetMsgInfo, [i32; 7]) {
-        let mut info = DemoNetMsgInfo {
-            timestamp: now as f32,
-            ..Default::default()
-        };
-        if let Some(cd) = &self.client_data {
-            info.ref_params.vieworg = cd.origin + cd.view_ofs;
-            info.ref_params.simorg = cd.origin;
-            info.ref_params.simvel = cd.velocity;
-            info.ref_params.viewheight = cd.view_ofs;
-            info.ref_params.punchangle = cd.punchangle;
-            info.ref_params.health = cd.health as i32;
-            info.ref_params.viewsize = cd.fov;
-            info.viewmodel = cd.viewmodel;
-        }
-        info.ref_params.viewangles = self.last_cmd.viewangles;
-        info.ref_params.time = self.ctx.server_time as f32;
-        info.cmd = DemoUserCmd::from(&self.last_cmd);
-        if let Some(mv) = &self.movevars {
-            info.movevars = DemoMoveVars::from(mv);
-        }
-        if let Some(si) = &self.server_info {
-            info.ref_params.maxclients = i32::from(si.max_clients);
-            info.ref_params.playernum = i32::from(si.player_slot);
-            info.ref_params.viewentity = i32::from(si.player_slot) + 1;
-        }
-        let seqs = match &self.chan {
+    /// The seven numbers of the channel a network frame begins with.
+    fn demo_sequences(&self) -> [i32; 7] {
+        match &self.chan {
             Some(c) => [
                 c.incoming_sequence as i32,
                 c.incoming_acknowledged as i32,
@@ -1865,8 +2035,7 @@ impl<T: PacketTransport> Connection<T> {
                 c.last_reliable_sequence as i32,
             ],
             None => [0; 7],
-        };
-        (info, seqs)
+        }
     }
 
     fn record(&mut self, sent: bool, time: f64, data: &[u8]) {
@@ -1986,12 +2155,10 @@ impl<T: PacketTransport> Connection<T> {
         // A stream that does not parse to its end still yields the messages before the bad
         // one; the rest of that stream is lost (no message boundary), the connection goes on.
         let mut failed = false;
-        self.demo_clock = now;
         self.frames.start_message(incoming.sequence);
-        let rec_snap = self.build_demo_info(now);
         let streams = std::iter::once(incoming.payload).chain(incoming.completed_normal_stream);
         for stream in streams {
-            failed |= self.process_stream(now, &stream, &rec_snap);
+            failed |= self.process_stream(now, &stream);
         }
         if self.opcode_log.len() > 2 * OPCODE_LOG_CAPACITY {
             self.opcode_log.drain(..OPCODE_LOG_CAPACITY);
@@ -2919,12 +3086,16 @@ mod fx_tests {
         assert_eq!(conn.view_entity(), None);
     }
 
-    /// Parses one inbound stream the way `handle_netchan` does: archive it, then handle it.
+    /// One frame of the client that reads one inbound stream.
+    fn client_frame(conn: &mut Connection<cs_transport::LoopbackEndpoint>, now: f64, bytes: &[u8]) {
+        conn.begin_frame(now);
+        gap121_feed(conn, now, bytes);
+    }
+
+    /// Parses one inbound stream the way `handle_netchan` does: handle it, then archive it.
     fn gap121_feed(conn: &mut Connection<cs_transport::LoopbackEndpoint>, now: f64, bytes: &[u8]) {
-        let snap = conn.build_demo_info(now);
-        conn.demo_clock = now;
         assert!(
-            !conn.process_stream(now, bytes, &snap),
+            !conn.process_stream(now, bytes),
             "fixture stream parses to its end"
         );
     }
@@ -3049,6 +3220,122 @@ mod fx_tests {
         // The result is a playable demo: the map comes from the spooled `svc_serverinfo`.
         let player = crate::demo::DemoPlayer::from_bytes(&bytes).expect("playable");
         assert_eq!(player.map_name(), "maps/de_dust2.bsp");
+    }
+
+    /// A client in the game with a sign-on in the spool, and a stream with a print.
+    fn client_in_game() -> (Connection<cs_transport::LoopbackEndpoint>, Vec<u8>) {
+        let mut conn = connection();
+        conn.chan = Some(NetChan::new(FRAGMENT_C2S_SIZE));
+        conn.state = ConnState::Signon;
+        client_frame(&mut conn, 100.0, &gap121_serverinfo_stream());
+        client_frame(&mut conn, 100.5, &gap121_entity_stream(false));
+        let mut w = MsgWriter::new();
+        cs_proto48::messages::write_svc_print(&mut w, "x\n");
+        (conn, w.into_bytes())
+    }
+
+    /// The order inside one frame of the game, its shared time and number, and the values that are
+    /// one frame old: the camera of the last picture, the field of view.
+    #[test]
+    fn a_recording_has_the_frames_of_every_client_frame_in_their_order() {
+        use cs_proto48::demo::{DemoFrameData, parse_demo};
+        let (mut conn, print) = client_in_game();
+        conn.fx.hud.fov = 40;
+        conn.client_data = Some(GoldSrcClientData {
+            origin: Vec3::new(7.0, 8.0, 9.0),
+            weapons: 0xA000_0010,
+            ..Default::default()
+        });
+        conn.note_client_command("+left".into());
+        conn.start_recording("cstrike");
+        conn.note_client_command("+attack".into());
+        client_frame(&mut conn, 110.0, &gap121_entity_stream(false));
+        let picture = DemoRefParams {
+            vieworg: Vec3::new(1.0, 2.0, 3.0),
+            cl_viewangles: Vec3::new(4.0, 5.0, 0.0),
+            only_client_draw: 1,
+            ..Default::default()
+        };
+        conn.picture_drawn(picture, Vec3::X, 7);
+        client_frame(&mut conn, 110.5, &print);
+        // A frame without a packet, and one with an empty one.
+        conn.begin_frame(110.75);
+        client_frame(&mut conn, 111.0, &[]);
+        conn.note_client_command("-attack".into());
+
+        let demo = parse_demo(&conn.stop_recording().unwrap().unwrap()).unwrap();
+        assert_eq!(demo.header.map_name, "de_dust2");
+        assert_eq!(demo.header.map_crc, 0x1234_5678);
+        let play = &demo.directory[1];
+        let order: Vec<_> = play
+            .frames
+            .iter()
+            .map(|f| (f.frame_type_raw, f.time, f.frame))
+            .collect();
+        let expected = [
+            (2, 0.0, 0),
+            (3, 0.0, 0),
+            (9, 0.0, 0),
+            (4, 0.0, 0),
+            (1, 0.0, 0),
+            (9, 0.5, 1),
+            (4, 0.5, 1),
+            (1, 0.5, 1),
+            (9, 0.75, 2),
+            (4, 0.75, 2),
+            (9, 1.0, 3),
+            (4, 1.0, 3),
+            (1, 1.0, 3),
+            (3, 1.25, 4),
+            (5, 1.25, 4),
+        ];
+        assert_eq!(order, expected);
+        assert_eq!((play.track_time, play.frame_count), (1.25, 3));
+
+        let data = |n: usize| &play.frames[n].data;
+        assert_eq!(*data(1), DemoFrameData::ConsoleCommand("+attack".into()));
+        assert_eq!(*data(13), DemoFrameData::ConsoleCommand("-attack".into()));
+        let (DemoFrameData::ClientData(first), DemoFrameData::ClientData(second)) =
+            (data(3), data(6))
+        else {
+            panic!("client data");
+        };
+        assert_eq!((first.fov, first.viewangles), (90.0, Vec3::ZERO));
+        assert_eq!(first.origin, Vec3::new(7.0, 8.0, 9.0));
+        assert_eq!(first.weapon_bits as u32, 0xA000_0010);
+        assert_eq!(
+            (second.fov, second.viewangles),
+            (40.0, Vec3::new(4.0, 5.0, 0.0))
+        );
+        let (DemoFrameData::NetMsg(first), DemoFrameData::NetMsg(second)) = (data(4), data(7))
+        else {
+            panic!("network frames");
+        };
+        assert_eq!(first.info, no_picture());
+        let r = &second.info.ref_params;
+        assert_eq!(
+            (r.vieworg, r.only_client_draw),
+            (Vec3::new(1.0, 2.0, 3.0), 1)
+        );
+        assert_eq!((r.maxclients, r.viewentity, r.playernum), (16, 1, 0));
+        assert_eq!((r.max_entities, r.hardware, r.viewsize), (2025, 1, 120.0));
+        assert_eq!((second.info.view, second.info.viewmodel), (Vec3::X, 7));
+    }
+
+    /// `CL_Disconnect` stops the recording in the frame it happens in; the demo waits for the shell.
+    #[test]
+    fn a_disconnect_ends_the_recording() {
+        use cs_proto48::demo::parse_demo;
+        let (mut conn, print) = client_in_game();
+        conn.start_recording("cstrike");
+        client_frame(&mut conn, 110.0, &gap121_entity_stream(false));
+        client_frame(&mut conn, 110.5, &print);
+        conn.disconnect_with("over".into());
+        assert!(!conn.is_recording());
+        let demo = parse_demo(&conn.stop_recording().unwrap().unwrap()).unwrap();
+        let last = demo.directory[1].frames.last().unwrap();
+        assert_eq!((last.frame_type_raw, last.time, last.frame), (5, 0.5, 1));
+        assert!(conn.stop_recording().unwrap().is_none());
     }
 
     #[test]

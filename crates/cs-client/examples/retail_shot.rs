@@ -12,7 +12,7 @@
 //!             [--entities]
 //!             [--feed ct:NAME/t:NAME/WEAPON[/hs],...]
 //!             [--player MODEL,WEAPON_MODEL,X,Y,Z,PITCH,YAW,GAIT_YAW,SEQUENCE,GAIT,GAIT_FRAME] [--shadow]
-//!             [--crowd COUNT]
+//!             [--crowd COUNT] [--weather 1|2,SECONDS]
 //!             [--muzzle-light RADIUS,RED,GREEN,BLUE]
 //!             [--fit X0,Y0,X1,Y1] [--refine] [--near X0,Y0,X1,Y1[/X0,...]]
 //! ```
@@ -22,6 +22,7 @@
 //! and the frame of the legs until that part of the picture is nearest to the reference.
 //! `--shadow` adds the shadow on the ground. `--crowd` times frames with that many armed players
 //! before the camera, and draws nothing else but the map; use a release build.
+//! `--weather` lets it rain (1) or snow (2) for some seconds before the picture.
 //! `--entities` also draws the map's sprites, and its brush entities with their render modes.
 //! X Y Z is the eye. `--search` tries every spawn point of the map instead and keeps the best
 //! match. The game folder comes from `CS16_GAMEDIR`.
@@ -36,15 +37,64 @@ use cs_client::render::decal_renderer::DecalSpawn;
 use cs_client::render::fx_renderer::{FxBeam, FxPoint, FxTex};
 use cs_client::render::mdl_renderer::StudioInstance;
 use cs_client::render::scene::{
-    EntRenderMode, ModelHandle, ModelRegistry, RenderEntity, SceneFrame, StudioShadow, ViewBasis,
-    studio_matrix, trace_retail_shadow,
+    EntRenderMode, ModelHandle, ModelRegistry, RenderEntity, SceneFrame, SpriteQuad, StudioShadow,
+    ViewBasis, studio_matrix, trace_retail_shadow,
 };
 use cs_client::render::{RenderSettings, Renderer, SceneDynamicData};
 use cs_client::view::studio_player_blend;
-use cs_clientcore::tempents::DynamicLight;
+use cs_client::weather::{MapWeather, WEATHER_SPRITES, Weather, WeatherFrame};
+use cs_clientcore::tempents::{DynamicLight, FxRandom};
 use cs_pm::collision::{Hull, WorldCollision};
 use cs_vfs::{Vfs, VfsConfig};
 use glam::Vec3;
+
+/// The rain or snow around a player who stood still for some seconds, at 100 frames a second.
+fn weather_quads(
+    map: &BspMap,
+    collision: &WorldCollision,
+    (kind, seconds, first_sprite): (u8, f32, u16),
+    eye: Vec3,
+    view_angles: Vec3,
+) -> Vec<SpriteQuad> {
+    let (mut weather, mut rng) = (Weather::default(), FxRandom::new(1));
+    let world = MapWeather {
+        world: collision,
+        contents: &|at| collision.point_contents(at, Hull::Point),
+        box_in_pvs: &|_, _| true,
+    };
+    for i in 0..(seconds * 100.0) as u32 {
+        let frame = WeatherFrame {
+            now: 1.0 + f64::from(i) * 0.01,
+            weather: kind,
+            strength: 1.0,
+            player: eye - Vec3::Z * 17.0,
+            velocity: Vec3::ZERO,
+            watched: None,
+            view_angles,
+            gravity: 800.0,
+            splash_frames: 14,
+        };
+        weather.step(&frame, &mut rng, &world);
+    }
+    let light = |at: Vec3| {
+        map.entity_light(at - Vec3::Z * 8.0, false, Vec3::ZERO, None, &[1.0; 64])
+            .color
+            .element_sum()
+            / 3.0
+    };
+    let quads = weather.quads().iter().map(|q| SpriteQuad {
+        sprite: ModelHandle(first_sprite + q.sprite as u16),
+        frame: q.frame as f32,
+        origin: q.origin,
+        corners: q.corners,
+        color: [q.shade.unwrap_or_else(|| light(q.origin)); 3],
+        alpha: q.alpha(),
+        additive: q.additive,
+        distance_sq: q.distance_sq,
+        seen: [true; 2],
+    });
+    quads.collect()
+}
 
 /// Areas of the reference view, `(name, x0, y0, x1, y1)` at 1280x800.
 const AREAS: [(&str, u32, u32, u32, u32); 4] = [
@@ -883,6 +933,17 @@ fn main() {
     if player.is_some() {
         entities.get_or_insert_default();
     }
+    let weather = arg(&args, "--weather").map(|weather| {
+        let (kind, seconds) = weather.split_once(',').expect("KIND,SECONDS");
+        let first = names.len() as u16;
+        names.extend(WEATHER_SPRITES.map(String::from));
+        entities.get_or_insert_default();
+        (
+            kind.parse::<u8>().expect("kind"),
+            seconds.parse::<f32>().expect("seconds"),
+            first,
+        )
+    });
     let shadow = player
         .as_ref()
         .filter(|_| args.iter().any(|a| a == "--shadow"))
@@ -1017,7 +1078,9 @@ fn main() {
                 view: ViewBasis::from_angles(eye, Vec3::new(pitch, yaw, 0.0)),
                 entities: entities.iter().cloned().chain(posed).collect(),
                 shadows,
-                quads: Vec::new(),
+                quads: weather.map_or_else(Vec::new, |weather| {
+                    weather_quads(&map, &collision, weather, eye, Vec3::new(pitch, yaw, 0.0))
+                }),
             }));
         }
         let mut scene = SceneDynamicData {

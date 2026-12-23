@@ -7,9 +7,9 @@ use std::collections::{BTreeMap, VecDeque};
 use cs_proto48::bitbuf::ProtoError;
 use cs_proto48::delta::{GoldSrcClientData, GoldSrcEntityState, GoldSrcWeaponData};
 use cs_proto48::demo::{
-    DEMO_PROTOCOL, DemoClientData, DemoDirectoryEntry, DemoEvent, DemoEventArgs, DemoFile,
-    DemoFrame, DemoFrameData, DemoHeader, DemoNetMsgFrame, DemoNetMsgInfo, DemoUserCmd, parse_demo,
-    write_demo,
+    DEMO_PROTOCOL, DemoClientData, DemoDirectoryEntry, DemoEvent, DemoFile, DemoFrame,
+    DemoFrameData, DemoHeader, DemoMoveVars, DemoNetMsgFrame, DemoNetMsgInfo, DemoUserCmd,
+    parse_demo, write_demo,
 };
 use cs_proto48::event::EventArgs;
 use cs_proto48::messages::{
@@ -23,6 +23,7 @@ use crate::events::{FiredEvent, FxEnv};
 use crate::frames::ClientFrames;
 use crate::hud::{ClientEffects, HudState};
 use crate::precache::PrecacheTables;
+use crate::predict::PredictedSound;
 use crate::sound::{SoundCommand, SoundStart};
 use crate::tempents::{FxWorld, NoWorld};
 
@@ -41,10 +42,37 @@ pub struct DemoRecorder {
     playback_frames: Vec<DemoFrame>,
     signon_complete: bool,
     frame_counter: i32,
+    /// The frame clock of a `record` typed in game; without one every frame gets a number of its
+    /// own (the recorders of the servers).
+    host: Option<HostClock>,
+    /// `record <name> <cd>`: the track that plays along, -1 for none.
+    cd_track: i32,
     /// A mid-game `record`: nothing but the signon section is written until the first
     /// uncompressed (non-delta) entity update arrives, so playback never starts on a delta
     /// against a frame the demo does not hold.
     waiting_full_update: bool,
+}
+
+/// The clock of a recording (hw.dll `0x1140e6cc`, `0x1140e6d0`): all frames written in one frame of
+/// the game have its time and number, both counted from the frame that began the recording.
+#[derive(Debug, Clone, Copy, Default)]
+struct HostClock {
+    start: f64,
+    base: i32,
+    now: f64,
+    frame: i32,
+    /// How long the last frame of the game took.
+    frametime: f64,
+}
+
+impl HostClock {
+    fn stamp(&self) -> (f32, i32) {
+        // The original subtracts floats.
+        (
+            (self.now as f32 - self.start as f32).max(0.0),
+            self.frame.wrapping_sub(self.base),
+        )
+    }
 }
 
 /// The signon messages (`svc_serverinfo` .. the first full update) of the current connection
@@ -54,14 +82,14 @@ pub struct DemoRecorder {
 #[derive(Debug, Clone, Default)]
 pub struct SignonSpool {
     frames: Vec<DemoFrame>,
-    start_time: Option<f64>,
-    frame_counter: i32,
+    /// The start of the last recording, 0 before the first one: the spool uses the same clock.
+    clock: HostClock,
 }
 
 impl SignonSpool {
     /// `CL_ParseServerInfo`: the header file is reopened empty.
     pub fn clear(&mut self) {
-        *self = Self::default();
+        self.frames.clear();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -72,22 +100,70 @@ impl SignonSpool {
         self.frames.len()
     }
 
-    /// Appends one raw `svc_*` stream (type 0, time, frame, netmsg info, sequence block, data).
-    pub fn record(&mut self, now: f64, raw_svc_bytes: &[u8], info: DemoNetMsgInfo, seq: [i32; 7]) {
+    /// A new frame of the game: `realtime` and `host_framecount`.
+    pub fn begin_host_frame(&mut self, now: f64, frame: i32) {
+        (self.clock.now, self.clock.frame) = (now, frame);
+    }
+
+    /// Appends one raw `svc_*` stream (type 0, time, frame, netmsg info, sequence block, data;
+    /// hw.dll `0x1019c970`).
+    pub fn record(&mut self, raw_svc_bytes: &[u8], info: DemoNetMsgInfo, seq: [i32; 7]) {
         if raw_svc_bytes.is_empty() {
             return;
         }
-        let base = *self.start_time.get_or_insert(now);
-        let frame = self.frame_counter;
-        self.frame_counter = self.frame_counter.saturating_add(1);
-        self.frames.push(netmsg_frame(
-            0,
-            (now - base).max(0.0) as f32,
+        let (time, frame) = self.clock.stamp();
+        self.frames
+            .push(netmsg_frame(0, time, frame, raw_svc_bytes, info, seq));
+    }
+
+    /// `record` ends the section in the spool itself (hw.dll `0x1019a740`), so a second recording
+    /// of the same connection has two of these frames.
+    fn end_section(&mut self) {
+        let (time, frame) = self.clock.stamp();
+        self.frames.push(DemoFrame {
+            frame_type_raw: 5,
+            time,
             frame,
-            raw_svc_bytes,
-            info,
-            seq,
-        ));
+            data: DemoFrameData::NextSection,
+        });
+    }
+
+    /// The frame that begins a recording is number 0 at time 0 from now on.
+    pub fn start_at(&mut self, now: f64, frame: i32) {
+        (self.clock.start, self.clock.base) = (now, frame);
+        self.begin_host_frame(now, frame);
+    }
+}
+
+/// What a network frame tells of the picture before the first one was drawn: nothing (hw.dll
+/// `0x1145e700`).
+pub(crate) fn no_picture() -> DemoNetMsgInfo {
+    DemoNetMsgInfo {
+        movevars: DemoMoveVars {
+            gravity: 0.0,
+            stopspeed: 0.0,
+            maxspeed: 0.0,
+            spectatormaxspeed: 0.0,
+            accelerate: 0.0,
+            airaccelerate: 0.0,
+            wateraccelerate: 0.0,
+            friction: 0.0,
+            edgefriction: 0.0,
+            waterfriction: 0.0,
+            entgravity: 0.0,
+            bounce: 0.0,
+            stepsize: 0.0,
+            maxvelocity: 0.0,
+            zmax: 0.0,
+            wave_height: 0.0,
+            footsteps: 0,
+            sky_name: String::new(),
+            rollangle: 0.0,
+            rollspeed: 0.0,
+            skycolor: [0.0; 3],
+            skyvec: [0.0; 3],
+        },
+        ..Default::default()
     }
 }
 
@@ -134,42 +210,86 @@ impl DemoRecorder {
             playback_frames: Vec::new(),
             signon_complete: false,
             frame_counter: 0,
+            host: None,
+            cd_track: -1,
             waiting_full_update: false,
         }
     }
 
-    /// `CL_Record_f` typed in game: the `LOADING` section is the spooled signon followed by a
-    /// `DEMO_NEXT_SECTION` frame, and the `Playback` section opens with a `DEMO_START` frame
-    /// (`type 2, time, frame`). Playback frames wait for the first full entity update
-    /// (see [`Self::release_full_update_wait`]) so the demo never opens on a delta.
+    /// `CL_Record_f` typed in game (hw.dll `0x1019a740`): the `LOADING` section is the spooled
+    /// signon followed by a `DEMO_NEXT_SECTION` frame, and the `Playback` section opens with a
+    /// `DEMO_START` frame (`type 2, time, frame`). Network frames wait for the first full entity
+    /// update (see [`Self::release_full_update_wait`]) so the demo never opens on a delta.
     pub fn from_spool(
         map_name: impl Into<String>,
         game_dir: impl Into<String>,
         map_crc: u32,
         net_protocol: i32,
-        spool: &SignonSpool,
-        now: f64,
+        cd_track: i32,
+        spool: &mut SignonSpool,
     ) -> Self {
+        spool.end_section();
         let mut rec = Self::new(map_name, game_dir, map_crc, net_protocol);
         rec.signon_frames = spool.frames.clone();
-        rec.frame_counter = spool.frame_counter;
-        let end = rec.signon_frames.last().map_or(0.0, |f| f.time);
-        rec.signon_frames.push(DemoFrame {
-            frame_type_raw: 5,
-            time: end,
-            frame: rec.frame_counter,
-            data: DemoFrameData::NextSection,
-        });
         rec.signon_complete = true;
-        rec.start_time = Some(now);
-        rec.playback_frames.push(DemoFrame {
-            frame_type_raw: 2,
-            time: 0.0,
-            frame: rec.frame_counter,
-            data: DemoFrameData::DemoStart,
-        });
+        rec.cd_track = cd_track;
+        let HostClock { now, frame, .. } = spool.clock;
+        rec.host = Some(HostClock::default());
+        rec.start_at(now, frame);
+        rec.push(now, 2, DemoFrameData::DemoStart);
         rec.waiting_full_update = true;
         rec
+    }
+
+    /// The frame that begins the recording: `record` runs before anything else in it.
+    pub fn start_at(&mut self, now: f64, frame: i32) {
+        if let Some(host) = &mut self.host {
+            *host = HostClock {
+                start: now,
+                base: frame,
+                now,
+                frame,
+                frametime: 0.0,
+            };
+        }
+    }
+
+    /// A new frame of the game: `realtime` and `host_framecount`.
+    pub fn begin_host_frame(&mut self, now: f64, frame: i32) {
+        if let Some(host) = &mut self.host {
+            host.frametime = (now - host.now).max(0.0);
+            (host.now, host.frame) = (now, frame);
+        }
+    }
+
+    /// `stop` is typed between two frames of ours but runs at the start of the next one in the
+    /// original.
+    pub fn stop_in_next_frame(&mut self) {
+        if let Some(host) = &mut self.host {
+            host.now += host.frametime;
+            host.frame = host.frame.wrapping_add(1);
+        }
+    }
+
+    fn stamp(&mut self, now: f64) -> (f32, i32) {
+        if let Some(host) = &self.host {
+            return host.stamp();
+        }
+        let time = self.rel_time(now);
+        let frame = self.frame_counter;
+        self.frame_counter = self.frame_counter.saturating_add(1);
+        (time, frame)
+    }
+
+    /// Appends a frame of the `Playback` section.
+    fn push(&mut self, now: f64, frame_type_raw: u8, data: DemoFrameData) {
+        let (time, frame) = self.stamp(now);
+        self.playback_frames.push(DemoFrame {
+            frame_type_raw,
+            time,
+            frame,
+            data,
+        });
     }
 
     /// True while a mid-game recording still waits for its first full entity update.
@@ -183,6 +303,10 @@ impl DemoRecorder {
     }
 
     pub fn set_map_info(&mut self, map_name: &str, game_dir: &str, map_crc: u32) {
+        // `record` has written the header already.
+        if self.host.is_some() {
+            return;
+        }
         if !map_name.is_empty() {
             self.map_name = map_name.to_string();
         }
@@ -223,94 +347,71 @@ impl DemoRecorder {
         info: DemoNetMsgInfo,
         sequences: [i32; 7],
     ) {
-        if raw_svc_bytes.is_empty() || self.waiting_full_update {
+        // The original writes a packet without messages too (hw.dll `0x1019c840`).
+        if (raw_svc_bytes.is_empty() && self.host.is_none()) || self.waiting_full_update {
             return;
         }
-        let time = self.rel_time(now);
-        let frame_num = self.frame_counter;
-        self.frame_counter = self.frame_counter.saturating_add(1);
-        let frame_type_raw = if is_signon && !self.signon_complete {
-            0
-        } else {
-            1
-        };
+        let (time, frame_num) = self.stamp(now);
+        let signon = is_signon && !self.signon_complete;
         let frame = netmsg_frame(
-            frame_type_raw,
+            u8::from(!signon),
             time,
             frame_num,
             raw_svc_bytes,
             info,
             sequences,
         );
-        if is_signon && !self.signon_complete {
+        if signon {
             self.signon_frames.push(frame);
         } else {
             self.playback_frames.push(frame);
         }
     }
 
+    /// The name of a command of the client DLL that ran (hw.dll `0x1019a6a0`).
     pub fn record_console_command(&mut self, now: f64, cmd: &str) {
-        let time = self.rel_time(now);
-        let frame_num = self.frame_counter;
-        self.frame_counter = self.frame_counter.saturating_add(1);
-        self.playback_frames.push(DemoFrame {
-            frame_type_raw: 3,
-            time,
-            frame: frame_num,
-            data: DemoFrameData::ConsoleCommand(cmd.to_string()),
-        });
+        self.push(now, 3, DemoFrameData::ConsoleCommand(cmd.to_string()));
     }
 
     pub fn record_client_data(&mut self, now: f64, cd: DemoClientData) {
-        let time = self.rel_time(now);
-        let frame_num = self.frame_counter;
-        self.frame_counter = self.frame_counter.saturating_add(1);
-        self.playback_frames.push(DemoFrame {
-            frame_type_raw: 4,
-            time,
-            frame: frame_num,
-            data: DemoFrameData::ClientData(cd),
-        });
+        self.push(now, 4, DemoFrameData::ClientData(cd));
+    }
+
+    /// An animation of the gun the client asked the engine for (hw.dll `0x101986d0`).
+    pub fn record_weapon_anim(&mut self, now: f64, anim: i32, body: i32) {
+        self.push(now, 7, DemoFrameData::WeaponAnim { anim, body });
+    }
+
+    /// A sound of the player's movement (hw.dll `0x10198bf0`).
+    pub fn record_sound(&mut self, now: f64, sound: &PredictedSound) {
+        self.push(
+            now,
+            8,
+            DemoFrameData::Sound {
+                channel: sound.channel,
+                sample: sound.sample.clone().into_bytes(),
+                // The original writes the volume first, but its reader (`0x10198920`) takes the
+                // first number for the attenuation, and the fields are named after the reader.
+                attenuation: sound.volume,
+                volume: sound.attenuation,
+                flags: sound.flags,
+                pitch: sound.pitch,
+            },
+        );
+    }
+
+    /// The zoom of the client DLL (`Demo_WriteBuffer`, hw.dll `0x10197f70`; client.dll
+    /// `0x100506a0`): kind 1 and `g_lastFOV`.
+    pub fn record_zoom(&mut self, now: f64, zoom: f32) {
+        let mut data = 1i32.to_le_bytes().to_vec();
+        data.extend(zoom.to_le_bytes());
+        self.push(now, 9, DemoFrameData::DemoBuffer(data));
     }
 
     /// Records a GoldSrc `DemoFrameData::Event` (opcode 6) frame (e.g. a locally predicted
     /// weapon/effect event fired during `cl_lw 1` gameplay).
     pub fn record_event(&mut self, now: f64, event: DemoEvent) {
-        let time = self.rel_time(now);
-        let frame_num = self.frame_counter;
-        self.frame_counter = self.frame_counter.saturating_add(1);
-        self.playback_frames.push(DemoFrame {
-            frame_type_raw: 6,
-            time,
-            frame: frame_num,
-            data: DemoFrameData::Event(event),
-        });
-    }
-
-    /// Convenience helper converting a [`FiredEvent`] into a [`DemoEvent`] frame.
-    pub fn record_fired_event(&mut self, now: f64, ev: &FiredEvent) {
-        self.record_event(
-            now,
-            DemoEvent {
-                flags: ev.flags as i32,
-                index: i32::from(ev.index),
-                delay: 0.0,
-                args: DemoEventArgs {
-                    flags: ev.args.flags,
-                    entity_index: ev.args.entindex,
-                    origin: ev.args.origin,
-                    angles: ev.args.angles,
-                    velocity: ev.velocity,
-                    ducking: ev.args.ducking,
-                    fparam1: ev.args.fparam1,
-                    fparam2: ev.args.fparam2,
-                    iparam1: ev.args.iparam1,
-                    iparam2: ev.args.iparam2,
-                    bparam1: ev.args.bparam1,
-                    bparam2: ev.args.bparam2,
-                },
-            },
-        );
+        self.push(now, 6, DemoFrameData::Event(event));
     }
 
     pub fn frame_count(&self) -> usize {
@@ -324,6 +425,10 @@ impl DemoRecorder {
             .or_else(|| self.signon_frames.last())
             .map(|f| f.time)
             .unwrap_or(0.0);
+        let (last_t, last_frame) = match &self.host {
+            Some(host) => host.stamp(),
+            None => (last_t, self.frame_counter),
+        };
 
         if !self.playback_frames.is_empty()
             && !matches!(
@@ -334,7 +439,7 @@ impl DemoRecorder {
             self.playback_frames.push(DemoFrame {
                 frame_type_raw: 5,
                 time: last_t,
-                frame: self.frame_counter,
+                frame: last_frame,
                 data: DemoFrameData::NextSection,
             });
         }
@@ -353,14 +458,13 @@ impl DemoRecorder {
                     data: DemoFrameData::NextSection,
                 });
             }
-            let signon_time = self.signon_frames.last().map(|f| f.time).unwrap_or(0.0);
             directory.push(DemoDirectoryEntry {
                 entry_type: 0,
                 description: "LOADING".into(),
                 flags: 0,
-                cd_track: 0,
-                track_time: signon_time,
-                frame_count: self.signon_frames.len() as i32,
+                cd_track: self.cd_track,
+                track_time: 0.0,
+                frame_count: 0,
                 offset: 0,
                 file_length: 0,
                 frames: self.signon_frames,
@@ -381,9 +485,10 @@ impl DemoRecorder {
             entry_type: 1,
             description: "Playback".into(),
             flags: 0,
-            cd_track: 0,
+            cd_track: self.cd_track,
             track_time: last_t,
-            frame_count: play_frames.len() as i32,
+            // The network frames only.
+            frame_count: play_frames.iter().filter(|f| f.frame_type_raw == 1).count() as i32,
             offset: 0,
             file_length: 0,
             frames: play_frames,
@@ -1614,6 +1719,123 @@ mod tests {
 
     /// hw.dll `0x10199cc0`: a frame is read once its time is past, not when it is reached, and the
     /// recorded commands are left for the console.
+    /// The bytes of every kind of frame a recording typed in the game can have.
+    #[test]
+    fn every_frame_type_has_the_bytes_of_the_original() {
+        use cs_proto48::demo::DemoEventArgs;
+        let mut spool = SignonSpool::default();
+        spool.begin_host_frame(10.0, 7);
+        spool.record(b"\x01", no_picture(), [0; 7]);
+        let mut rec = DemoRecorder::from_spool("de_x", "cstrike", 0x1234, 48, 3, &mut spool);
+        rec.start_at(20.0, 100);
+        rec.release_full_update_wait();
+        let now = 20.5;
+        rec.begin_host_frame(now, 103);
+        rec.record_console_command(now, "+attack");
+        rec.record_zoom(now, 40.0);
+        rec.record_client_data(
+            now,
+            DemoClientData {
+                origin: Vec3::new(1.0, 2.0, 3.0),
+                viewangles: Vec3::new(4.0, 5.0, 6.0),
+                weapon_bits: 0xA001_4010u32 as i32,
+                fov: 90.0,
+            },
+        );
+        rec.record_sound(
+            now,
+            &PredictedSound {
+                channel: 4,
+                sample: "a.wav".into(),
+                volume: 0.25,
+                attenuation: 0.8,
+                flags: 0,
+                pitch: 100,
+            },
+        );
+        rec.record_event(
+            now,
+            DemoEvent {
+                flags: 1,
+                index: 9,
+                delay: 0.0,
+                args: DemoEventArgs {
+                    flags: 0,
+                    entity_index: 2,
+                    origin: Vec3::new(1.5, 2.5, 3.5),
+                    angles: Vec3::new(4.5, 5.5, 6.5),
+                    velocity: Vec3::new(7.5, 8.5, 9.5),
+                    ducking: 1,
+                    fparam1: 0.5,
+                    fparam2: 0.75,
+                    iparam1: 11,
+                    iparam2: 12,
+                    bparam1: 1,
+                    bparam2: 0,
+                },
+            },
+        );
+        rec.record_weapon_anim(now, 14, 2);
+        let mut info = no_picture();
+        info.ref_params.vieworg = Vec3::new(10.0, 11.0, 12.0);
+        info.ref_params.only_client_draw = 1;
+        info.view = Vec3::new(13.0, 14.0, 15.0);
+        info.viewmodel = 16;
+        rec.record_svc_packet(now, false, b"\x01\x02", info, [1, 2, 3, 4, 5, 6, 7]);
+        rec.begin_host_frame(20.75, 104);
+        rec.stop_in_next_frame();
+        let bytes = rec.finish().unwrap();
+        let dir = parse_demo(&bytes).unwrap().directory;
+        let head = |e: &DemoDirectoryEntry| (e.cd_track, e.track_time, e.frame_count);
+        assert_eq!(head(&dir[0]), (3, 0.0, 0));
+        assert_eq!(head(&dir[1]), (3, 1.0, 1));
+
+        fn frame(kind: u8, time: f32, frame: i32) -> Vec<u8> {
+            let mut b = vec![kind];
+            b.extend(time.to_le_bytes());
+            b.extend(frame.to_le_bytes());
+            b
+        }
+        let floats = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let ints = |v: &[i32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let mut want = frame(2, 0.0, 0);
+        want.extend(frame(3, 0.5, 3));
+        want.extend(b"+attack");
+        want.extend([0; 57]);
+        want.extend(frame(9, 0.5, 3));
+        want.extend(ints(&[8, 1]));
+        want.extend(floats(&[40.0]));
+        want.extend(frame(4, 0.5, 3));
+        want.extend(floats(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]));
+        want.extend(0xA001_4010u32.to_le_bytes());
+        want.extend(floats(&[90.0]));
+        want.extend(frame(8, 0.5, 3));
+        want.extend(ints(&[4, 5]));
+        want.extend(b"a.wav");
+        // The volume first.
+        want.extend(floats(&[0.25, 0.8]));
+        want.extend(ints(&[0, 100]));
+        want.extend(frame(6, 0.5, 3));
+        want.extend(ints(&[1, 9, 0, 0, 2]));
+        want.extend(floats(&[1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5]));
+        want.extend(ints(&[1]));
+        want.extend(floats(&[0.5, 0.75]));
+        want.extend(ints(&[11, 12, 1, 0]));
+        want.extend(frame(7, 0.5, 3));
+        want.extend(ints(&[14, 2]));
+        want.extend(frame(1, 0.5, 3));
+        let mut demo_info = [0u8; 436];
+        demo_info[4..16].copy_from_slice(&floats(&[10.0, 11.0, 12.0]));
+        demo_info[232..236].copy_from_slice(&ints(&[1]));
+        demo_info[420..436].copy_from_slice(&[floats(&[13.0, 14.0, 15.0]), ints(&[16])].concat());
+        want.extend(demo_info);
+        want.extend(ints(&[1, 2, 3, 4, 5, 6, 7, 2, 0x201]));
+        want.truncate(want.len() - 2);
+        want.extend(frame(5, 1.0, 5));
+        let at = dir[1].offset as usize;
+        assert_eq!(bytes[at..at + dir[1].file_length as usize], want);
+    }
+
     #[test]
     fn a_demo_frame_waits_until_its_time_is_past() {
         let mut p = player_of(vec![

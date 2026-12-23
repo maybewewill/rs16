@@ -1,25 +1,27 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use cs_assets::bsp::{BspMap, BspModel, Leaf, LightmapAtlas, Node, Plane, TexInfo};
+use cs_assets::bsp::{BspMap, BspModel, Face, Leaf, LightmapAtlas, Node, Plane, TexInfo};
 use cs_assets::demo_pack::build_instant_demo_pack;
 use cs_assets::mdl::StudioModel;
 use cs_assets::scheme::{RgbaImageData, SkyboxTextures};
+use cs_assets::wad::DecodedTexture;
 use cs_client::audio::{
     AudioEngine, MusicCommand, MusicController, decode_wav, encode_test_wav_pcm16,
     reload_sound_path,
 };
 use cs_client::camera::Camera;
-use cs_client::render::particles::{ParticleSystem, clip_outdoor_weather_column};
 use cs_client::render::scene::{EntRenderMode, RENDERFX_DEAD_PLAYER};
 use cs_client::render::skybox::goldsrc_sky_face_quads;
 use cs_client::view::{ViewBuilder, ViewInputs, resolve_corpse_model_path};
 use cs_client::view_effects::{
     BobParams, BobState, StairSmoothState, ViewIdleAngles, calc_viewmodel_angles,
 };
+use cs_client::weather::{MapWeather, SPLASH_SPRITE, WEATHER_SPRITES, Weather, WeatherFrame};
 use cs_clientcore::events::{EventFx, FiredEvent, ViewAnim, WeaponFireFx};
 use cs_clientcore::interp::EmitResult;
 use cs_clientcore::predict::Prediction;
+use cs_clientcore::tempents::FxRandom;
 use cs_clientcore::{ClientEffects, PrecacheEntry, PrecacheTables};
 use cs_cvar::CVarRegistry;
 use cs_pm::collision::{
@@ -804,6 +806,7 @@ fn make_weather_test_bsp() -> BspMap {
     // 3: y = 0   (+Y -> water pool >=0, dry floor <0)
     // 4: z = 32  (+Z -> empty >=32, water <32)
     // 5: z = 128 (+Z -> solid roof >=128, empty room <128)
+    // 6: z = 300 (+Z -> solid above the sky, with the face of the sky)
     BspMap {
         name: "weather_test".into(),
         skyname: "desert".into(),
@@ -842,8 +845,18 @@ fn make_weather_test_bsp() -> BspMap {
                 dist: 128.0,
                 plane_type: 2,
             },
+            Plane {
+                normal: Vec3::Z,
+                dist: 300.0,
+                plane_type: 2,
+            },
         ],
-        vertices_raw: Vec::new(),
+        vertices_raw: vec![
+            Vec3::new(0.0, -1024.0, 300.0),
+            Vec3::new(1024.0, -1024.0, 300.0),
+            Vec3::new(1024.0, 1024.0, 300.0),
+            Vec3::new(0.0, 1024.0, 300.0),
+        ],
         visibility: Vec::new(),
         nodes: vec![
             Node {
@@ -856,7 +869,7 @@ fn make_weather_test_bsp() -> BspMap {
             },
             Node {
                 plane: 1,
-                children: [-3, 2],
+                children: [7, 2],
                 mins: [0, -1024, -64],
                 maxs: [1024, 1024, 1024],
                 first_face: 0,
@@ -902,6 +915,14 @@ fn make_weather_test_bsp() -> BspMap {
                 first_face: 0,
                 num_faces: 0,
             },
+            Node {
+                plane: 6,
+                children: [-1, -3],
+                mins: [0, -1024, 256],
+                maxs: [1024, 1024, 1024],
+                first_face: 0,
+                num_faces: 1,
+            },
         ],
         texinfos: vec![TexInfo {
             s_vec: Vec3::X,
@@ -911,7 +932,15 @@ fn make_weather_test_bsp() -> BspMap {
             miptex: 0,
             flags: 0,
         }],
-        faces: Vec::new(),
+        faces: vec![Face {
+            plane: 6,
+            plane_side: 1,
+            first_edge: 0,
+            num_edges: 4,
+            texinfo: 0,
+            styles: [255; 4],
+            lightmap_offset: -1,
+        }],
         lighting: Vec::new(),
         clipnodes: Vec::new(),
         leafs: vec![
@@ -953,8 +982,8 @@ fn make_weather_test_bsp() -> BspMap {
             },
         ],
         mark_surfaces: Vec::new(),
-        edges: Vec::new(),
-        surf_edges: Vec::new(),
+        edges: vec![[0, 1], [1, 2], [2, 3], [3, 0]],
+        surf_edges: vec![0, 1, 2, 3],
         models: vec![BspModel {
             mins: Vec3::splat(-1024.0),
             maxs: Vec3::splat(1024.0),
@@ -962,9 +991,15 @@ fn make_weather_test_bsp() -> BspMap {
             head_nodes: [0, 0, 0, 0],
             vis_leafs: 4,
             first_face: 0,
-            num_faces: 0,
+            num_faces: 1,
         }],
-        textures: Vec::new(),
+        textures: vec![DecodedTexture {
+            name: "sky".into(),
+            width: 16,
+            height: 16,
+            rgba: vec![0; 16 * 16 * 4],
+            alpha_test: false,
+        }],
         lightmap_atlas: LightmapAtlas {
             width: 0,
             height: 0,
@@ -977,116 +1012,73 @@ fn make_weather_test_bsp() -> BspMap {
     }
 }
 
+/// A second of weather around `player`; the sprites drawn in it, with their places.
+fn weather_of_a_second(coll: &WorldCollision, weather: u8, player: Vec3) -> Vec<(usize, Vec3)> {
+    let (mut sky, mut rng) = (Weather::default(), FxRandom::new(7));
+    let world = MapWeather {
+        world: coll,
+        contents: &|at| coll.point_contents(at, Hull::Point),
+        // Every place can be seen but the rock, which is in no leaf that shows.
+        box_in_pvs: &|mins, maxs| {
+            coll.point_contents((mins + maxs) * 0.5, Hull::Point) != CONTENTS_SOLID
+        },
+    };
+    let mut drawn = Vec::new();
+    for step in 0..100 {
+        let frame = WeatherFrame {
+            now: 5.0 + f64::from(step) * 0.01,
+            weather,
+            strength: 2.0,
+            player,
+            velocity: Vec3::ZERO,
+            watched: None,
+            view_angles: Vec3::ZERO,
+            gravity: 800.0,
+            splash_frames: 14,
+        };
+        sky.step(&frame, &mut rng, &world);
+        drawn.extend(sky.quads().iter().map(|q| (q.sprite, q.origin)));
+    }
+    drawn
+}
+
 #[test]
-fn gap_227_outdoor_weather_clips_indoor_roofs_and_emits_wsplash3_on_ground_and_water() {
-    let bsp = make_weather_test_bsp();
-    let coll = Arc::new(WorldCollision::from_bsp(&bsp));
+fn gap_227_weather_stays_outdoors_and_ends_in_splashes_and_rings() {
+    let coll = Arc::new(WorldCollision::from_bsp(&make_weather_test_bsp()));
+    let sprite = |name: &str| WEATHER_SPRITES.iter().position(|s| *s == name).unwrap();
+    let ring = sprite("sprites/effects/ripple.spr");
+    let flake = sprite("sprites/effects/snowflake.spr");
+    let count = |drawn: &[(usize, Vec3)], sprite| drawn.iter().filter(|d| d.0 == sprite).count();
 
-    // 1. Indoor column under solid ceiling (`x = -200`) MUST be rejected (`None`).
-    assert!(
-        clip_outdoor_weather_column(&coll, -200.0, -100.0, 36.0, 120.0).is_none(),
-        "indoor column under solid ceiling must be clipped out"
-    );
-
-    // 2. Outdoor dry ground (`x = 200, y = -200`) -> `kill_z ~= 0.0` (BSP DIST_EPSILON 1/32), `hits_water == false`.
-    let dry = clip_outdoor_weather_column(&coll, 200.0, -200.0, 36.0, 220.0)
-        .expect("outdoor dry column under CONTENTS_SKY must be accepted");
-    assert!((dry.1 - 0.0).abs() < 0.05 && !dry.2, "dry={dry:?}");
-
-    // 3. Outdoor water pool (`x = 200, y = 200`) -> `kill_z == 32.0`, `hits_water == true`.
-    let water = clip_outdoor_weather_column(&coll, 200.0, 200.0, 48.0, 220.0)
-        .expect("outdoor water column under CONTENTS_SKY must be accepted");
-    assert!((water.1 - 32.0).abs() < 1.0 && water.2, "water={water:?}");
-
-    // 4. `step_weather_world` across modes 1 (rain), 2 (snow), 3 (heavy rain):
-    // Indoor camera deep inside (`x = -600`, out of +-384 outdoor reach) spawns ZERO particles;
-    // outdoor camera spawns drops that hit `kill_z` and emit `wsplash3` splashes.
-    for mode in [1u8, 2u8, 3u8] {
-        let mut ps = ParticleSystem::new();
-        for step in 0..10 {
-            ps.step_weather_world(
-                f64::from(step) * 0.05,
-                0.05,
-                mode,
-                2,
-                Vec3::new(-600.0, 0.0, 36.0),
-                Some(&coll),
-            );
-        }
-        assert_eq!(
-            ps.weather_particle_count(),
-            0,
-            "mode {mode} must spawn 0 indoor particles when camera is deep under roof"
-        );
-
-        // 4a. Outdoor WATER pool (`x = 500, y = 500` keeps +-384 inside x > 0, y > 0 water).
-        ps.clear();
-        let mut water_splashes = Vec::new();
-        for step in 0..25 {
-            let now = f64::from(step) * 0.05;
-            ps.step_weather_world(
-                now,
-                0.05,
-                mode,
-                2,
-                Vec3::new(500.0, 500.0, 48.0),
-                Some(&coll),
-            );
-            ps.step(now + 0.05, 0.05);
-            water_splashes.extend(ps.drain_weather_splashes());
-        }
-        assert!(
-            ps.weather_particle_count() > 0,
-            "mode {mode} outdoor water drops"
-        );
-        if mode != 2 {
-            assert!(
-                !water_splashes.is_empty(),
-                "mode {mode} rain over water must emit splash events"
-            );
-            assert!(
-                water_splashes.iter().all(|s| s.on_water),
-                "mode {mode} rain over water pool must set on_water=true, got {water_splashes:?}"
-            );
-        }
-
-        // 4b. Outdoor DRY ground (`x = 500, y = -500` keeps +-384 inside x > 0, y < 0 dry ground).
-        ps.clear();
-        let mut ground_splashes = Vec::new();
-        for step in 0..25 {
-            let now = f64::from(step) * 0.05;
-            ps.step_weather_world(
-                now,
-                0.05,
-                mode,
-                2,
-                Vec3::new(500.0, -500.0, 48.0),
-                Some(&coll),
-            );
-            ps.step(now + 0.05, 0.05);
-            ground_splashes.extend(ps.drain_weather_splashes());
-        }
-        assert!(
-            ps.weather_particle_count() > 0,
-            "mode {mode} outdoor dry drops"
-        );
-        if mode != 2 {
-            assert!(
-                !ground_splashes.is_empty(),
-                "mode {mode} rain over dry ground must emit splash events"
-            );
-            assert!(
-                ground_splashes.iter().all(|s| !s.on_water),
-                "mode {mode} rain over dry ground must set on_water=false, got {ground_splashes:?}"
-            );
+    for weather in [1, 2] {
+        // Deep under the roof nothing of the 400 units around the player is outdoors.
+        let indoors = weather_of_a_second(&coll, weather, Vec3::new(-600.0, 0.0, 36.0));
+        assert!(indoors.is_empty(), "weather {weather}");
+        let pool = weather_of_a_second(&coll, weather, Vec3::new(500.0, 500.0, 48.0));
+        let dry = weather_of_a_second(&coll, weather, Vec3::new(500.0, -500.0, 48.0));
+        assert!(!pool.is_empty() && !dry.is_empty(), "weather {weather}");
+        let rain = weather == 1;
+        assert_eq!(count(&pool, ring) > 0, rain);
+        assert_eq!(count(&dry, SPLASH_SPRITE) > 0, rain);
+        assert_eq!((count(&pool, SPLASH_SPRITE), count(&dry, ring)), (0, 0));
+        for (_, at) in pool.iter().filter(|d| d.0 == ring) {
+            assert!((32.0..=36.0).contains(&at.z), "{at}");
         }
     }
+    assert!(weather_of_a_second(&coll, 3, Vec3::new(500.0, 500.0, 48.0)).is_empty());
 
-    // 5. `ViewBuilder::build_parts` wires `fx.hud.weather = 1` -> `sprites/wsplash3.spr` entities
-    //    with distinct scales for water (`0.22`) vs dry ground (`0.12`).
-    for (label, cam_pos, expected_scale) in [
-        ("water", Vec3::new(500.0, 500.0, 48.0), 0.22f32),
-        ("dry ground", Vec3::new(500.0, -500.0, 48.0), 0.12f32),
+    // The view builder draws them, with the light of the map on splashes and rings.
+    for (label, player, want) in [
+        (
+            "water",
+            Vec3::new(500.0, 500.0, 48.0),
+            "sprites/effects/ripple.spr",
+        ),
+        (
+            "ground",
+            Vec3::new(500.0, -500.0, 48.0),
+            "sprites/wsplash3.spr",
+        ),
     ] {
         let mut builder = ViewBuilder::new();
         builder.set_world_context(Some(Arc::clone(&coll)), None);
@@ -1096,14 +1088,14 @@ fn gap_227_outdoor_weather_clips_indoor_roofs_and_emits_wsplash3_on_ground_and_w
         let cd = GoldSrcClientData {
             health: 100.0,
             weapons: WEAPON_SUIT_BIT,
-            origin: cam_pos,
+            origin: player,
             view_ofs: Vec3::new(0.0, 0.0, 17.0),
             ..Default::default()
         };
-        let mut seen_scales = Vec::new();
-        for step in 0..30 {
-            let mut inp = view_inputs(f64::from(step) * 0.04);
-            inp.frametime = 0.04;
+        let mut seen = std::collections::BTreeSet::new();
+        for step in 0..40 {
+            let mut inp = view_inputs(f64::from(step) * 0.02);
+            inp.frametime = 0.02;
             inp.cl_weather = true;
             inp.cl_weather_density = 2;
             let (fv, _) = builder.build_parts(
@@ -1118,89 +1110,47 @@ fn gap_227_outdoor_weather_clips_indoor_roofs_and_emits_wsplash3_on_ground_and_w
                 Vec3::ZERO,
                 &inp,
             );
-            for e in &fv.scene.entities {
-                if builder
-                    .models()
-                    .get(e.model)
-                    .is_some_and(|m| m.name == "sprites/wsplash3.spr")
-                {
-                    seen_scales.push(e.scale);
-                }
-            }
-            if !seen_scales.is_empty() {
-                break;
+            for q in &fv.scene.quads {
+                let name = &builder.models().get(q.sprite).expect("a sprite").name;
+                assert_eq!(q.additive, name == want, "{name}");
+                seen.insert(name.clone());
             }
         }
-        assert!(
-            !seen_scales.is_empty(),
-            "ViewBuilder must emit sprites/wsplash3.spr entities on {label}"
-        );
-        assert!(
-            seen_scales
-                .iter()
-                .all(|&sc| (sc - expected_scale).abs() < 1e-3),
-            "{label} wsplash3 scale must be {expected_scale}, got {seen_scales:?}"
-        );
+        assert!(seen.contains(want), "{label}: {seen:?}");
+        assert!(seen.contains("sprites/effects/rain.spr"), "{label}");
+        assert!(seen.contains("sprites/gas_puff_01.spr"), "{label}");
+        assert_eq!(seen.len(), 3, "{label}: {seen:?}");
     }
 
-    // 6. Retail `de_aztec` / `cs_office` verification if installed.
-    if let Some(retail) = open_retail_vfs() {
-        let mut loaded_maps = 0usize;
-        for map_name in ["cs_office", "de_aztec"] {
-            let Ok(map) = BspMap::load(&retail, map_name) else {
-                continue;
-            };
-            loaded_maps += 1;
-            let rcoll = WorldCollision::from_bsp(&map);
-            let mut indoor = None;
-            let mut outdoor = None;
-            for ent in &map.entities {
-                let Some(org) = ent.get_vec3("origin") else {
-                    continue;
-                };
-                let probe = org + Vec3::new(0.0, 0.0, 16.0);
-                if rcoll.point_contents(probe, Hull::Point) != CONTENTS_EMPTY {
-                    continue;
-                }
-                let up = rcoll.trace_world(probe, probe + Vec3::new(0.0, 0.0, 4096.0), Hull::Point);
-                if up.all_solid || up.start_solid {
-                    continue;
-                }
-                let sky = up.hit_sky
-                    || rcoll.point_contents(up.end_pos + Vec3::new(0.0, 0.0, 2.0), Hull::Point)
-                        == CONTENTS_SKY
-                    || rcoll
-                        .trace_texture(0, probe, up.end_pos + Vec3::new(0.0, 0.0, 4.0))
-                        .is_some_and(|t| t.eq_ignore_ascii_case("sky"));
-                if sky {
-                    outdoor.get_or_insert(org);
-                } else {
-                    indoor.get_or_insert(org);
+    let Some(retail) = open_retail_vfs() else {
+        return;
+    };
+    for map_name in ["cs_office", "de_aztec"] {
+        let map = BspMap::load(&retail, map_name).expect(map_name);
+        let coll = WorldCollision::from_bsp(&map);
+        let mut outdoors = 0;
+        for player in map.spawns.iter().step_by(5).map(|s| s.position) {
+            for weather in [1, 2] {
+                let drawn = weather_of_a_second(&coll, weather, player);
+                outdoors += usize::from(!drawn.is_empty());
+                // What a drop leaves may lie in a corner: a splash is moved a unit off the face,
+                // and under an edge a ring is looked for from inside the wall.
+                let falling = |d: &&(usize, Vec3)| d.0 != SPLASH_SPRITE && d.0 != ring;
+                for (sprite, at) in drawn.iter().filter(falling) {
+                    // A flake swings up to 0.6 units along x, and is stopped without that move.
+                    let swing: &[f32] = if *sprite == flake {
+                        &[0.0, -0.6, 0.6]
+                    } else {
+                        &[0.0]
+                    };
+                    let open = |x: &f32| {
+                        coll.point_contents(*at + Vec3::X * *x, Hull::Point) != CONTENTS_SOLID
+                    };
+                    assert!(swing.iter().any(open), "{map_name}: {sprite} at {at}");
                 }
             }
-            let ind = indoor.unwrap_or_else(|| {
-                panic!("{map_name} must contain at least one indoor entity under non-sky ceiling")
-            });
-            assert!(
-                clip_outdoor_weather_column(&rcoll, ind.x, ind.y, ind.z, ind.z + 160.0).is_none(),
-                "{map_name} indoor entity {ind:?} must reject weather"
-            );
-            let out = outdoor.unwrap_or_else(|| {
-                panic!("{map_name} must contain at least one outdoor entity under CONTENTS_SKY")
-            });
-            let mut ps = ParticleSystem::new();
-            for step in 0..10 {
-                ps.step_weather_world(f64::from(step) * 0.05, 0.05, 1, 2, out, Some(&rcoll));
-            }
-            assert!(
-                ps.weather_particle_count() > 0,
-                "{map_name} outdoor entity {out:?} must spawn rain"
-            );
         }
-        assert!(
-            loaded_maps > 0,
-            "retail VFS discovered but neither cs_office nor de_aztec loaded"
-        );
+        assert!(outdoors > 0, "{map_name} has spawns outdoors");
     }
 }
 

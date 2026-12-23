@@ -274,6 +274,26 @@ pub struct MoveVarsMsg {
     pub sky_name: String,
 }
 
+impl MoveVarsMsg {
+    /// The direction and colour of the sun, when the map has one. A bright sun is above 255 (de_train
+    /// sends 364 364 239), and the engine lights models with these numbers as they are (hw.dll
+    /// `0x101f1ef0`).
+    pub fn sky_light(&self) -> Option<(Vec3, Option<[f32; 3]>)> {
+        let dir = Vec3::from_array(self.skyvec);
+        let has_dir = dir.is_finite() && dir.length_squared() > 1e-4;
+        let has_color =
+            self.skycolor.iter().all(|c| c.is_finite()) && self.skycolor.iter().any(|&c| c > 0.0);
+        (has_dir || has_color).then(|| {
+            let dir = if has_dir {
+                dir.normalize()
+            } else {
+                Vec3::NEG_Z
+            };
+            (dir, has_color.then(|| self.skycolor.map(|c| c.max(0.0))))
+        })
+    }
+}
+
 impl Default for MoveVarsMsg {
     fn default() -> Self {
         Self {
@@ -3260,6 +3280,31 @@ pub fn entity_delta_differs(schema: &DeltaSchema, a: &DeltaRecord, b: &DeltaReco
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bright_sun_keeps_its_colour() {
+        let sun = |skyvec, skycolor| {
+            MoveVarsMsg {
+                skyvec,
+                skycolor,
+                ..MoveVarsMsg::default()
+            }
+            .sky_light()
+        };
+        // de_train.
+        let color = [364.0, 364.0, 239.0];
+        assert_eq!(
+            sun([0.0, 0.0, -2.0], color),
+            Some((Vec3::NEG_Z, Some(color)))
+        );
+        assert_eq!(
+            sun([1.0, 0.0, 0.0], [0.0; 3]),
+            Some((Vec3::X, None)),
+            "a direction without a colour"
+        );
+        assert_eq!(sun([0.0; 3], [0.0; 3]), None);
+        assert_eq!(sun([f32::NAN; 3], [f32::NAN, 1.0, 1.0]), None);
+    }
 
     #[test]
     fn full_signon_and_gameplay_svc_and_clc_streams_roundtrip() {

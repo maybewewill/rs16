@@ -53,7 +53,6 @@ use cs_client::input::button;
 #[cfg(feature = "fsr")]
 use cs_client::render::fsr::{FsrConfig, FsrQuality};
 use cs_client::render::mdl_renderer::{StudioInstance, viewmodel_transform_with_angles};
-use cs_client::render::particles::{ParticleSystem, clip_outdoor_weather_column};
 #[cfg(feature = "rtx")]
 use cs_client::render::rtx::RtxConfig;
 use cs_client::render::scene::{ModelRegistry, RENDERFX_DEAD_PLAYER, angle_vectors};
@@ -63,7 +62,9 @@ use cs_client::ui::options::{OptionsRenderCtx, OptionsTab, OptionsUi};
 use cs_client::ui::vgui_theme::VguiPalette;
 use cs_client::ui::vgui2::VguiRuntime;
 use cs_client::view::{FrameView, MapFxWorld, ViewBuilder, ViewInputs};
+use cs_client::weather::{MapWeather, Weather, WeatherFrame};
 use cs_clientcore::SoundCommand;
+use cs_clientcore::tempents::FxRandom;
 use cs_cvar::CVarRegistry;
 use cs_engine::ServerMap;
 use cs_engine::collision::Hull as EngHull;
@@ -2893,40 +2894,37 @@ fn gate_4_zbot_and_stock_map_setpieces() {
             }
         }
         assert!(!indoor.is_empty() && !outdoor.is_empty());
-        for &p in &indoor {
-            assert!(
-                clip_outdoor_weather_column(&coll, p.x, p.y, p.z, p.z + 160.0).is_none(),
-                "de_aztec indoor point {p:?} must never spawn rain"
-            );
-        }
-        let mut ps = ParticleSystem::new();
-        for step in 0..12 {
-            ps.step_weather_world(step as f64 * 0.05, 0.05, 1, 2, indoor[0], Some(&coll));
-        }
-        for p in ps.particles() {
-            if p.weather_kind != 0 {
-                let up = coll.trace_world(
-                    p.origin,
-                    p.origin + Vec3::new(0.0, 0.0, 4096.0),
-                    Hull::Point,
-                );
-                let under_sky = up.hit_sky
-                    || coll.point_contents(up.end_pos + Vec3::new(0.0, 0.0, 2.0), Hull::Point)
-                        == CONTENTS_SKY
-                    || coll
-                        .trace_texture(0, p.origin, up.end_pos + Vec3::new(0.0, 0.0, 4.0))
-                        .is_some_and(|t| t.eq_ignore_ascii_case("sky"));
-                assert!(under_sky, "de_aztec rain spawned indoors at {:?}", p.origin);
+        // Two frames: the drops of the first are drawn where they start in the second.
+        let drops_around = |player: Vec3| -> Vec<Vec3> {
+            let (mut sky, mut rng) = (Weather::default(), FxRandom::new(3));
+            let world = MapWeather {
+                world: &coll,
+                contents: &|at| coll.point_contents(at, Hull::Point),
+                box_in_pvs: &|_, _| true,
+            };
+            for now in [5.0, 5.001] {
+                let frame = WeatherFrame {
+                    now,
+                    weather: 1,
+                    strength: 1.0,
+                    player,
+                    velocity: Vec3::ZERO,
+                    watched: None,
+                    view_angles: Vec3::ZERO,
+                    gravity: 800.0,
+                    splash_frames: 14,
+                };
+                sky.step(&frame, &mut rng, &world);
             }
-        }
-        ps.clear();
-        for step in 0..24 {
-            let now = step as f64 * 0.05;
-            ps.step_weather_world(now, 0.05, 1, 2, outdoor[0], Some(&coll));
-            ps.step(now + 0.05, 0.05);
+            let drops = sky.quads().iter().filter(|q| q.sprite == 0);
+            drops.map(|q| q.origin).collect()
+        };
+        for at in indoor.iter().flat_map(|&p| drops_around(p)) {
+            let up = coll.trace_world(at, at + Vec3::Z * 8000.0, Hull::Point);
+            assert!(up.hit_sky, "de_aztec rain spawned indoors at {at}");
         }
         assert!(
-            ps.weather_particle_count() > 0,
+            outdoor.iter().any(|&p| !drops_around(p).is_empty()),
             "de_aztec must spawn outdoor rain"
         );
     }

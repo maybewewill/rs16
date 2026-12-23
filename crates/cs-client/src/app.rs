@@ -886,6 +886,8 @@ impl Cs16App {
         if self.frame_view.alive || main_mode == 0 {
             return;
         }
+        self.cvars
+            .set_watched_player(self.frame_view.observed_target);
         let pip = self.cvars.get_i32("spec_pip");
         let out =
             cs_client::spectator_inset::check_settings(cs_client::spectator_inset::CheckInput {
@@ -1464,8 +1466,37 @@ impl Cs16App {
         any_unmounted
     }
 
+    /// Writes the demo that is recorded, if there is one (hw.dll `0x1019bd30`).
+    fn finish_demo(&mut self) {
+        let Some(name) = self.recording_demo.take() else {
+            return;
+        };
+        let ran = self.cvars.take_client_commands();
+        self.session.note_client_commands(ran);
+        match self.session.stop_recording() {
+            Ok(Some(bytes)) => {
+                let out_path = self
+                    .config_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .join(format!("{name}.dem"));
+                match std::fs::write(&out_path, &bytes) {
+                    Ok(()) => self.cvars.info("Completed demo"),
+                    Err(e) => self
+                        .cvars
+                        .warn(format!("failed to write {}: {e}", out_path.display())),
+                }
+            }
+            Ok(None) => self.cvars.info("Not recording a demo."),
+            Err(e) => self.cvars.warn(format!("demo stop error: {e}")),
+        }
+    }
+
     /// Drops the session and the map; the menu comes back.
     fn end_session(&mut self) {
+        // `CL_Disconnect` (hw.dll `0x101a2a50`) stops the recording first.
+        self.finish_demo();
         self.pending_rcon = None;
         self.unmount_session_mod_assets();
         if !self.session.is_active() {
@@ -1611,7 +1642,7 @@ impl Cs16App {
     /// Plays what the client core queued: server/event sounds, ambient DSP, material bullet
     /// impacts, radio/VOX sentences, reloads, and predicted footsteps using the reused
     /// `self.frame_view` (flat indexed `entity_positions`, zero `HashMap` hashing).
-    fn play_sounds_from_frame_view(&mut self, local_entity: Option<u16>, sess_now: f64) {
+    fn play_sounds_from_frame_view(&mut self, local_entity: Option<u16>) {
         // `S_Update` gets the view: over the overview map that is the map camera.
         let map_view = self.frame_view.map.main;
         let listener_eye = map_view.map_or(self.frame_view.eye, |m| m.eye);
@@ -1652,16 +1683,9 @@ impl Cs16App {
                 occ_ref,
             );
         }
-        for (sender, code, pitch) in &self.frame_view.radio_audio {
-            self.audio.play_send_audio_with_radar(
-                self.vfs.as_ref(),
-                code,
-                1.0,
-                *pitch,
-                *sender,
-                sess_now,
-                &mut self.hud_anim.radio_flashes,
-            );
+        for (_, code, pitch) in &self.frame_view.radio_audio {
+            self.audio
+                .play_send_audio(self.vfs.as_ref(), code, 1.0, *pitch);
         }
         for (vol, kind) in &self.frame_view.reload_sounds {
             self.audio.play_reload_sound(self.vfs.as_ref(), *vol, *kind);
@@ -2125,44 +2149,37 @@ impl Cs16App {
                         self.session
                             .with_hud_mut(|h| ui.show_menu(visible != 0, h, slot, now));
                     }
-                    EngineAction::RecordDemo(name) => {
+                    // The checks and their order: hw.dll `0x1019a740`.
+                    EngineAction::RecordDemo(name, cd_track) => {
                         if name.trim().is_empty() {
-                            self.cvars.warn("usage: record <demoname>");
-                        } else if !self.session.is_active() || self.session.is_demo() {
-                            self.cvars
-                                .warn("must be connected to a server to record a demo");
+                            self.cvars.info("record <demoname> <cd>");
+                        } else if self.recording_demo.is_some() {
+                            self.cvars.info("Already recording.");
+                        } else if self.session.is_demo() {
+                            self.cvars.info("Can't record during demo playback.");
+                        } else if !self.session.in_game() {
+                            self.cvars.info(
+                                "You must be in an active map spawned on a machine that allows \
+                                 creation of files in cstrike",
+                            );
+                        } else if name.contains("..") {
+                            self.cvars.info("Relative pathnames are not allowed.");
                         } else {
+                            if let Some(track) = cd_track {
+                                self.cvars.info(format!("Forcing CD track to {track}"));
+                            }
                             let clean = name.trim().trim_end_matches(".dem").to_string();
-                            self.session.start_recording("cstrike");
+                            // What ran earlier in this frame is not part of it.
+                            self.cvars.take_client_commands();
+                            self.session
+                                .start_recording("cstrike", cd_track.unwrap_or(-1));
                             self.recording_demo = Some(clean.clone());
                             self.cvars.info(format!("recording to {clean}.dem."));
                         }
                     }
                     EngineAction::StopDemo => {
-                        if let Some(name) = self.recording_demo.take() {
-                            match self.session.stop_recording() {
-                                Ok(Some(bytes)) => {
-                                    let file_name = format!("{name}.dem");
-                                    let out_path = self
-                                        .config_path
-                                        .parent()
-                                        .filter(|p| !p.as_os_str().is_empty())
-                                        .unwrap_or_else(|| std::path::Path::new("."))
-                                        .join(&file_name);
-                                    match std::fs::write(&out_path, &bytes) {
-                                        Ok(()) => self.cvars.info(format!(
-                                            "Completed demo {file_name} ({} bytes)",
-                                            bytes.len()
-                                        )),
-                                        Err(e) => self.cvars.warn(format!(
-                                            "failed to write {}: {e}",
-                                            out_path.display()
-                                        )),
-                                    }
-                                }
-                                Ok(None) => self.cvars.info("Not recording a demo."),
-                                Err(e) => self.cvars.warn(format!("demo stop error: {e}")),
-                            }
+                        if self.recording_demo.is_some() {
+                            self.finish_demo();
                         } else if self.session.is_demo() {
                             self.end_session();
                             self.demo_player_ui.state =
@@ -2716,6 +2733,7 @@ impl Cs16App {
             };
             let mut cmd = build_usercmd(&held, angles, params, &speeds);
             cmd.weaponselect = std::mem::take(&mut self.pending_weaponselect);
+            cmd.lightlevel = self.frame_view.light_level;
             // Taken by the first command, zero for the rest.
             let mouse = std::mem::take(&mut self.mouse_move);
             cmd.forwardmove += mouse.x;
@@ -2969,7 +2987,9 @@ impl Cs16App {
         if self.input_state.looks_up_or_down() {
             self.pitch_drift.stop();
         }
-        if !self.input_state.mlook_off || self.hud_intermission() {
+        // The ideal pitch is always there in the original; without the drift only a demo tells it.
+        let drifts = self.input_state.mlook_off && !self.hud_intermission();
+        if !drifts && !self.session.is_recording() {
             return;
         }
         let Some(body) = self.session.pitch_drift_body() else {
@@ -2983,6 +3003,10 @@ impl Cs16App {
                 (!hit.all_solid && hit.fraction != 1.0).then_some(hit.end_pos.z)
             })
         });
+        let idealpitch = self.pitch_drift.idealpitch(ideal);
+        if !drifts {
+            return;
+        }
         // The original clamps the command to the speed of the weapon before it is sent.
         let (wish, max) = (self.last_move.length(), body.maxspeed);
         let clamp = if max > 0.0 && wish > max {
@@ -2997,7 +3021,7 @@ impl Cs16App {
             forwardspeed: self.cvars.get_f32("cl_forwardspeed"),
             centermove: self.cvars.get_f32("v_centermove"),
             centerspeed: self.cvars.get_f32("v_centerspeed"),
-            idealpitch: self.pitch_drift.idealpitch(ideal),
+            idealpitch,
         };
         self.camera.pitch_deg = self.pitch_drift.step(self.camera.pitch_deg, &frame);
     }
@@ -3141,7 +3165,13 @@ impl Cs16App {
                 }
             }
         }
+        let ran = self.cvars.take_client_commands();
+        self.session.note_client_commands(ran);
         self.session.advance(frame_dt);
+        if !self.session.is_recording() {
+            // The connection ended, and the recording with it.
+            self.finish_demo();
+        }
         self.apply_view_angle_updates();
         if self.session.demo_finished() {
             // `Host_EndGame`: back to the main menu.
@@ -3970,6 +4000,15 @@ impl Cs16App {
                         )
                     }),
                 widescreen_yfov: self.cvars.get_bool("gl_widescreen_yfov"),
+                picture_size: self
+                    .runtime
+                    .as_ref()
+                    .and_then(|rt| rt.window.as_ref())
+                    .map_or([640, 480], |win| {
+                        let size = win.inner_size();
+                        [size.width as i32, size.height as i32]
+                    }),
+                idealpitch: self.pitch_drift.idealpitch(None),
                 trace_glow: self.cvars.get_bool("r_traceglow"),
                 third_person: self.third_cam.third_person,
                 default_fov,
@@ -4044,8 +4083,7 @@ impl Cs16App {
                 self.camera.position = self.frame_view.eye;
             }
             let local_entity = self.session.local_slot().map(|s| u16::from(s) + 1);
-            let sess_now_snd = self.session.now();
-            self.play_sounds_from_frame_view(local_entity, sess_now_snd);
+            self.play_sounds_from_frame_view(local_entity);
             for path in &self.frame_view.anim_sounds {
                 self.audio.play_model_event(self.vfs.as_ref(), path);
             }
@@ -4139,11 +4177,9 @@ impl Cs16App {
         self.session
             .view
             .set_talking_players(voice_speakers.clone());
-        self.hud_anim.set_talking_players(
-            &voice_speakers,
-            self.session.max_clients(),
-            sess_now_voice,
-        );
+        let max_clients = self.session.max_clients();
+        self.session
+            .with_hud_mut(|h| h.set_talking_players(&voice_speakers, max_clients));
         let voice_local_talking = self.audio.is_local_transmitting();
         let paused = self.any_modal_open();
         let names = self.session.player_names();
@@ -4415,6 +4451,7 @@ impl Cs16App {
                 scoreboard_open: show_scores,
                 window_open: self.motd_ui.open || self.buy_team_class_ui.is_open(),
                 local_team: local_team_owned.as_deref(),
+                local_number: self.session.local_slot().map_or(0, |s| s.saturating_add(1)),
                 ..Default::default()
             };
             extras.apply_cvars(&self.cvars);
@@ -5291,6 +5328,10 @@ impl Cs16App {
                 render_cam.pitch_deg = angles[0].clamp(-89.0, 89.0);
                 render_cam.yaw_deg = angles[1].rem_euclid(360.0);
                 render_cam.roll_deg = 0.0;
+                self.session.picture_from_behind(
+                    render_cam.position,
+                    Vec3::new(render_cam.pitch_deg, render_cam.yaw_deg, 0.0),
+                );
             }
             let base_fov = finite_or(v.fov, default_fov).clamp(10.0, 150.0);
             fov = base_fov.clamp(10.0, 150.0);

@@ -65,7 +65,7 @@ use cs_client::ui::{
 };
 use cs_client::view::{FrameView, MapFxWorld, ViewBuilder, ViewInputs};
 use cs_clientcore::cvars::sort_userinfo;
-use cs_clientcore::hud::{DeathNotice, HudState, RADIO_FLASH_DURATION_SECS, VguiMenuState};
+use cs_clientcore::hud::{DeathNotice, HudState, VguiMenuState};
 use cs_clientcore::sound::{PITCH_NORM, SoundStart};
 use cs_clientcore::{
     ConnState, Connection, ConnectionConfig, ConsoleCommand, CrosshairBody, SoundCommand,
@@ -513,6 +513,8 @@ pub struct WebClientState {
     hud_center: Option<(String, f64)>,
     hud_pickups: PickupHistory,
     last_hud_resets: u32,
+    /// The light at the gun in the last picture, for the next movement commands.
+    light_level: u8,
     hud_menu_since: Option<(f64, String)>,
     console_notify_lines: Vec<(String, f64)>,
     last_log_seen: usize,
@@ -640,6 +642,7 @@ impl WebClientState {
             hud_center: None,
             hud_pickups: PickupHistory::default(),
             last_hud_resets: 0,
+            light_level: 0,
             hud_menu_since: None,
             console_notify_lines: Vec::new(),
             last_log_seen,
@@ -1492,27 +1495,7 @@ impl WebClientState {
             SessionMode::Local { game } => game.connection().movevars(),
             SessionMode::Remote { conn, .. } => conn.movevars(),
         }?;
-        let v = Vec3::from_array(mv.skyvec);
-        let has_vec = v.is_finite() && v.length_squared() > 1e-4;
-        let col = mv.skycolor;
-        let has_col =
-            col.iter().all(|c| c.is_finite()) && (col[0] > 0.0 || col[1] > 0.0 || col[2] > 0.0);
-        if has_vec || has_col {
-            Some((
-                if has_vec {
-                    v.normalize()
-                } else {
-                    Vec3::new(0.0, 0.0, -1.0)
-                },
-                has_col.then_some([
-                    col[0].clamp(0.0, 255.0),
-                    col[1].clamp(0.0, 255.0),
-                    col[2].clamp(0.0, 255.0),
-                ]),
-            ))
-        } else {
-            None
-        }
+        mv.sky_light()
     }
 
     /// What the crosshair is drawn from, like `Session::local_crosshair_state`.
@@ -2648,6 +2631,7 @@ impl WebClientState {
         if view.alive || main_mode == 0 {
             return;
         }
+        self.cvars.set_watched_player(view.observed_target);
         let pip = self.cvars.get_i32("spec_pip");
         let out =
             cs_client::spectator_inset::check_settings(cs_client::spectator_inset::CheckInput {
@@ -2945,6 +2929,7 @@ impl WebClientState {
             .input
             .build_usercmd(&mut self.camera, dt, interp, &speeds, 180.0);
         cmd.weaponselect = weaponselect;
+        cmd.lightlevel = self.light_level;
 
         let mut local_ticks = 0u32;
         match &mut self.session {
@@ -3147,6 +3132,8 @@ impl WebClientState {
                 self.cvars.get_str("vid_aspect_mode"),
             ),
             widescreen_yfov: self.cvars.get_bool("gl_widescreen_yfov"),
+            picture_size: [self.picture_size.0 as i32, self.picture_size.1 as i32],
+            idealpitch: 0.0,
             trace_glow: self.cvars.get_bool("r_traceglow"),
             third_person: self.third_cam.third_person,
             default_fov,
@@ -3235,6 +3222,7 @@ impl WebClientState {
                 1.0
             };
             self.spec_check_inset(fv, sess_now);
+            self.light_level = fv.light_level;
         } else {
             self.mouse_sens_scale = 1.0;
         }
@@ -3335,8 +3323,8 @@ impl WebClientState {
                 );
             }
             let master = self.master_volume();
-            for (sender, code, pitch) in &fv.radio_audio {
-                self.play_send_audio_with_radar(code, master, *pitch, *sender, sess_now);
+            for (_, code, pitch) in &fv.radio_audio {
+                self.play_send_audio(code, master, *pitch);
             }
             for (vol, kind) in &fv.reload_sounds {
                 if self.audio_unlocked {
@@ -3437,11 +3425,10 @@ impl WebClientState {
             }
         }
         let talking = self.voice.active_speakers(sess_now);
-        self.hud_anim.set_talking_players(
-            &talking,
-            u8::try_from(max_clients).unwrap_or(u8::MAX),
-            sess_now,
-        );
+        let max_clients = u8::try_from(max_clients).unwrap_or(u8::MAX);
+        if let Some(hud) = self.hud_mut() {
+            hud.set_talking_players(&talking, max_clients);
+        }
         self.view.set_talking_players(talking);
 
         self.collect_hud_feeds(sess_now);
@@ -3491,6 +3478,14 @@ impl WebClientState {
             }
         });
         mask
+    }
+
+    fn hud_mut(&mut self) -> Option<&mut HudState> {
+        match &mut self.session {
+            SessionMode::Idle => None,
+            SessionMode::Local { game } => Some(&mut game.connection_mut().fx_mut().hud),
+            SessionMode::Remote { conn, .. } => Some(&mut conn.fx_mut().hud),
+        }
     }
 
     /// Moves what was picked up into the history; it needs the sheets and the screen height.
@@ -4197,21 +4192,8 @@ impl WebClientState {
         });
     }
 
-    /// Dispatches GoldSrc `SendAudio` (`%!MRAD_*` VOX sentences AND direct WAV paths) and arms
-    /// radar `radio_flashes[sender]` for `3.3s` when `sender > 0`.
-    pub fn play_send_audio_with_radar(
-        &mut self,
-        raw_spec: &str,
-        volume: f32,
-        pitch: u8,
-        sender: u8,
-        now: f64,
-    ) {
-        if sender > 0 {
-            self.hud_anim
-                .radio_flashes
-                .insert(sender, now + RADIO_FLASH_DURATION_SECS);
-        }
+    /// Dispatches GoldSrc `SendAudio` (`%!MRAD_*` VOX sentences AND direct WAV paths).
+    pub fn play_send_audio(&mut self, raw_spec: &str, volume: f32, pitch: u8) {
         if !self.audio_unlocked {
             return;
         }
@@ -4770,6 +4752,7 @@ impl WebClientState {
                     scoreboard_open: show_scores,
                     window_open: self.motd_ui.open || self.buy_team_class_ui.is_open(),
                     local_team: local_team_owned.as_deref(),
+                    local_number: self.local_slot().map_or(0, |s| s.saturating_add(1)),
                     ..Default::default()
                 };
                 extras.apply_cvars(&self.cvars);

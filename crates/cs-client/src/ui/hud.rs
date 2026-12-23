@@ -225,7 +225,7 @@ pub fn compute_hud_visibility(
         money: (hidden & HIDEHUD_MONEY) == 0,
         ammo: alive && (hidden & HIDEHUD_WEAPONS) == 0,
         weapon_buckets: alive && (hidden & HIDEHUD_WEAPONS) == 0,
-        radar: alive && (hidden & (HIDEHUD_HEALTH | HIDEHUD_WEAPONS)) == 0,
+        radar: alive && (hidden & HIDEHUD_HEALTH) == 0,
         crosshair: alive && (hidden & (HIDEHUD_WEAPONS | HIDEHUD_CROSSHAIR)) == 0,
     }
 }
@@ -288,10 +288,12 @@ pub fn center_print_layout(screen: Rect) -> (Pos2, Color32) {
 
 /// Retail `CHudRadar::Draw` (client.dll 0x1004e6c0) player dot size and RGBA (`FillRGBA` r,g,b,a):
 /// teammates are violet-blue `150,75,250`, a visible bomb carrier or VIP is red `250,0,0`, both at
-/// the base dot size (2x only for `trackplayer`-ed players, which the client does not expose).
-pub fn radar_player_dot_style(is_vip_or_bomb: bool, dot_sz: i32) -> (i32, [u8; 4]) {
+/// the base dot size; players marked with `trackplayer` have twice the size.
+pub fn radar_player_dot_style(is_vip_or_bomb: bool, tracked: bool, dot_sz: i32) -> (i32, [u8; 4]) {
     if is_vip_or_bomb {
         (dot_sz, [250, 0, 0, 235])
+    } else if tracked {
+        (dot_sz * 2, [185, 20, 20, 235])
     } else {
         (dot_sz, [150, 75, 250, 235])
     }
@@ -1184,11 +1186,6 @@ pub struct HudAnimState {
     pub hazard_expires: BTreeMap<usize, f64>,
     /// The active hazard slots in the order they appeared.
     pub hazard_order: Vec<usize>,
-    /// Active radio-sender flash expiry timestamp (`now + 3.3s`, 22 toggles @ 0.15s) per 1-based sender slot.
-    pub radio_flashes: HashMap<u8, f64>,
-    /// The blinking radar dot of players that talk, by 1-based number: when it changes next and
-    /// whether it is lit.
-    pub voice_flashes: HashMap<u8, (f64, bool)>,
 }
 
 impl HudAnimState {
@@ -1369,43 +1366,13 @@ impl HudAnimState {
             .retain(|_, exp| *exp > now || pulse_a >= 40);
         self.hazard_order
             .retain(|slot| self.hazard_expires.contains_key(slot));
-
-        self.radio_flashes.retain(|_, exp| *exp > now);
-    }
-
-    /// `HUD_VoiceStatus` (client.dll `0x100477a0`) for the players (0-based) whose voice sounds:
-    /// their radar dot blinks every 0.15 s, first dark. The end of the voice also ends a radio
-    /// blink, and the last player slot never blinks.
-    pub fn set_talking_players(&mut self, slots: &[u8], max_clients: u8, now: f64) {
-        let talking = |number: u8| number < max_clients && slots.contains(&(number - 1));
-        let radio = &mut self.radio_flashes;
-        self.voice_flashes.retain(|&number, _| {
-            let on = talking(number);
-            if !on {
-                radio.remove(&number);
-            }
-            on
-        });
-        for number in slots.iter().map(|s| s.saturating_add(1)) {
-            if !talking(number) {
-                continue;
-            }
-            let (next, lit) = self.voice_flashes.entry(number).or_insert((-1.0, true));
-            if now > *next {
-                *next = now + RADAR_BLINK_SECS;
-                *lit = !*lit;
-            }
-        }
-    }
-
-    pub fn trigger_radio(&mut self, sender: u8, now: f64) {
-        self.radio_flashes
-            .insert(sender, now + cs_clientcore::hud::RADIO_FLASH_DURATION_SECS);
     }
 }
 
 /// Seconds between two changes of a blinking radar dot.
 const RADAR_BLINK_SECS: f64 = 0.15;
+/// The same for the dropped bomb and hostages.
+const RADAR_SLOW_BLINK_SECS: f64 = 0.35;
 
 /// GoldSrc `MIN_ALPHA = 100` fade curve used by `CHudHealth` and `CHudBattery`.
 pub fn hud_fade_alpha(fade: f32) -> u8 {
@@ -1464,6 +1431,10 @@ pub struct HudExtrasContext<'a> {
     pub scr_centertime: f32,
     /// Local player team (`"CT"` / `"TERRORIST"`) used to filter radar allies and hide bomb from CTs.
     pub local_team: Option<&'a str>,
+    /// The number of the local player (1-based), who has no dot on the radar.
+    pub local_number: u8,
+    /// Players marked with `trackplayer`, bit `n - 1` for number `n`.
+    pub tracked_players: u32,
     /// `drawradar` / `hideradar`: the `CHudRadar` enable byte (client.dll `this+128`).
     pub radar_visible: bool,
     /// Night-vision overlay alpha (`CHudNightVision` `this+24`: 110, `+/-nvgadjust` 30..=220).
@@ -1494,6 +1465,8 @@ impl Default for HudExtrasContext<'_> {
             con_color: [255, 180, 30],
             scr_centertime: 2.0,
             local_team: None,
+            local_number: 0,
+            tracked_players: 0,
             radar_visible: true,
             nvg_alpha: 110,
         }
@@ -1513,6 +1486,7 @@ impl HudExtrasContext<'_> {
         }
         self.cl_radartype = cvars.get_bool("cl_radartype");
         self.radar_visible = cvars.radar_visible();
+        self.tracked_players = cvars.tracked_players();
         self.nvg_alpha = cvars.nvg_adjust().clamp(0, 255) as u8;
         let ct = cvars.get_f32("scr_centertime");
         if ct.is_finite() && ct > 0.0 {
@@ -3364,77 +3338,56 @@ fn draw_radar_with_extras(
             .and((0..=box_size_i).contains(&iy).then_some((ix, iy)))
     };
 
-    let radio_blink = ((hud.time_sec / 0.15) as i32) % 2 == 0;
-    let local_team = extras.local_team;
-    for (&slot, &pos) in &hud.hud.radar {
-        if let Some(player) = hud.hud.players.get(&slot) {
-            // Hide dead players (`attrib & 1 != 0`) and opposing-team enemies from radar.
-            if (player.attrib & 1) != 0 {
-                continue;
-            }
-            if let Some(lt) = local_team
-                && !lt.is_empty()
-                && !player.team.is_empty()
-                && !player.team.eq_ignore_ascii_case(lt)
-            {
-                continue;
-            }
+    let local_team = extras.local_team.unwrap_or_default();
+    for (&number, player) in &hud.hud.players {
+        let mate = player.team.eq_ignore_ascii_case(local_team);
+        if number == extras.local_number || player.attrib & 1 != 0 || !mate {
+            continue;
         }
+        let pos = hud.hud.radar.get(&number).copied().unwrap_or_default();
         let Some((ix, iy)) = blip_xy(pos) else {
             continue;
         };
         let dz = pos.z - hud.origin.z;
-        let attrib = hud.hud.players.get(&slot).map_or(0, |p| p.attrib);
-        let is_vip_or_bomb = radar_is_bomb_or_vip_blip(attrib, local_team);
-        let (player_dot_sz, [r, g, b, a]) = radar_player_dot_style(is_vip_or_bomb, dot_sz);
-        draw_radar_dot(painter, ix, iy, dz, player_dot_sz, 0, r, g, b, a);
-        let is_radio = extras
-            .anim
-            .and_then(|a| a.radio_flashes.get(&slot))
-            .or_else(|| hud.hud.radio_flashes.get(&slot))
-            .is_some_and(|exp| *exp > hud.now);
-        let lit = extras
-            .anim
-            .and_then(|a| a.voice_flashes.get(&slot))
-            .map_or(is_radio && radio_blink, |&(_, lit)| lit);
-        if lit {
-            draw_radar_dot(painter, ix, iy, dz, dot_sz, 4, 230, 110, 25, 245);
+        let red = radar_is_bomb_or_vip_blip(player.attrib, extras.local_team);
+        let bit = u32::from(number).wrapping_sub(1);
+        let tracked = extras.tracked_players.checked_shr(bit).unwrap_or(0) & 1 != 0;
+        let (size, [r, g, b, a]) = radar_player_dot_style(red, tracked, dot_sz);
+        draw_radar_dot(painter, ix, iy, dz, size, 0, r, g, b, a);
+        let blink = hud.hud.player_blinks.get(&number);
+        if blink.is_some_and(|blink| blink.step(hud.now, RADAR_BLINK_SECS)) {
+            draw_radar_dot(painter, ix, iy, dz, size, 4, 230, 110, 25, 245);
         }
     }
-    for (flag, pos) in hud.hud.hostages.values() {
-        let Some((ix, iy)) = blip_xy(*pos) else {
-            continue;
-        };
-        let dz = pos.z - hud.origin.z;
-        if *flag == 0 {
-            if ((hud.time_sec / 0.15) as i32) % 2 == 0 {
-                draw_radar_dot(painter, ix, iy, dz, dot_sz, 2, 250, 25, 25, 245);
-            }
-        } else {
-            draw_radar_dot(painter, ix, iy, dz, dot_sz, 2, 50, 50, 255, 245);
-        }
-    }
-    // Retail CS 1.6 rule: NEVER show dropped/planted C4 on Counter-Terrorist radar (Terrorist-only).
-    let is_terrorist = local_team.is_some_and(|t| t.eq_ignore_ascii_case("TERRORIST"));
-    if is_terrorist
+    // The bomb on the ground is on the radar of Terrorists only.
+    if local_team.eq_ignore_ascii_case("TERRORIST")
         && let Some((pos, planted)) = hud.hud.bomb
         && let Some((ix, iy)) = blip_xy(pos)
     {
-        let iv = if planted { 0.15 } else { 0.35 };
-        if ((hud.time_sec / iv) as i32) % 2 == 0 {
-            let flags = if planted { 9 } else { 1 };
-            draw_radar_dot(
-                painter,
-                ix,
-                iy,
-                pos.z - hud.origin.z,
-                dot_sz,
-                flags,
-                250,
-                0,
-                0,
-                245,
-            );
+        let (period, flags) = if planted {
+            (RADAR_BLINK_SECS, 9)
+        } else {
+            (RADAR_SLOW_BLINK_SECS, 1)
+        };
+        if hud.hud.bomb_blink.step(hud.now, period) {
+            let dz = pos.z - hud.origin.z;
+            draw_radar_dot(painter, ix, iy, dz, dot_sz, flags, 250, 0, 0, 245);
+        }
+    }
+    // Counter-Terrorists see the hostages; everybody sees where one was killed.
+    for dot in hud.hud.hostages.values() {
+        let shown = local_team.eq_ignore_ascii_case("CT") || dot.killed && dot.blink.is_running();
+        let Some((ix, iy)) = blip_xy(dot.origin).filter(|_| shown) else {
+            continue;
+        };
+        let (period, [r, g, b]) = if dot.killed {
+            (RADAR_BLINK_SECS, [250, 25, 25])
+        } else {
+            (RADAR_SLOW_BLINK_SECS, [50, 50, 255])
+        };
+        if dot.blink.step(hud.now, period) {
+            let dz = dot.origin.z - hud.origin.z;
+            draw_radar_dot(painter, ix, iy, dz, dot_sz, 2, r, g, b, 245);
         }
     }
 }
@@ -3796,25 +3749,6 @@ pub fn draw_voice_speakers_retail(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_radar_dot_of_a_talking_player_blinks() {
-        let mut anim = HudAnimState::default();
-        let mut lit = |slots: &[u8], now: f64| {
-            anim.set_talking_players(slots, 8, now);
-            anim.voice_flashes.get(&3).map(|&(_, lit)| lit)
-        };
-        // Dark first, then a change every 0.15 s.
-        assert_eq!(lit(&[2], 1.0), Some(false));
-        assert_eq!(lit(&[2], 1.1), Some(false));
-        assert_eq!(lit(&[2], 1.16), Some(true));
-        assert_eq!(lit(&[2], 1.3), Some(true));
-        assert_eq!(lit(&[2], 1.32), Some(false));
-        assert_eq!(lit(&[], 1.33), None);
-        // The original leaves the last slot out (`entindex < maxclients`).
-        anim.set_talking_players(&[7], 8, 2.0);
-        assert!(anim.voice_flashes.is_empty());
-    }
 
     fn fade(flags: u16, duration: u16, hold: u16) -> ScreenFade {
         ScreenFade {
@@ -4534,12 +4468,12 @@ mod tests {
         assert!(filter_active_death_notices(&feed, Some(&times), 10.0, 0.0).is_empty());
     }
 
-    fn radar_fill_colors(hud: &mut HudState, local_team: &str, eye: Vec3) -> Vec<Color32> {
+    fn radar_fill_colors(hud: &HudState, local_team: &str, now: f64) -> Vec<Color32> {
         let names = BTreeMap::new();
         let owned = HashSet::new();
         let view = HudView {
             hud,
-            now: 100.0,
+            now,
             time_sec: 0.0,
             names: &names,
             owned: &owned,
@@ -4549,11 +4483,13 @@ mod tests {
             weapon_switch_timer: 0.0,
             alive: true,
             scoped: false,
-            origin: eye,
+            origin: Vec3::ZERO,
             yaw_deg: 0.0,
         };
         let extras = HudExtrasContext {
             local_team: Some(local_team),
+            local_number: 1,
+            tracked_players: 1 << 5,
             ..HudExtrasContext::default()
         };
         let ctx = egui::Context::default();
@@ -4589,6 +4525,7 @@ mod tests {
         };
         let mut hud = HudState::default();
         // T team: a plain teammate, the bomb carrier, a dead teammate; plus a CT enemy.
+        hud.players.insert(1, player("TERRORIST", 0));
         hud.players.insert(2, player("TERRORIST", 0));
         hud.players.insert(3, player("TERRORIST", 2));
         hud.players.insert(4, player("TERRORIST", 1));
@@ -4596,7 +4533,7 @@ mod tests {
         for (slot, x) in [(2u8, 100.0), (3, 200.0), (4, 300.0), (5, 400.0)] {
             hud.radar.insert(slot, Vec3::new(x, 0.0, 0.0));
         }
-        let t_view = radar_fill_colors(&mut hud, "TERRORIST", Vec3::ZERO);
+        let t_view = radar_fill_colors(&hud, "TERRORIST", 100.0);
         assert_eq!(
             t_view.iter().filter(|c| **c == violet).count(),
             1,
@@ -4609,7 +4546,7 @@ mod tests {
         );
 
         // The CT viewer never sees the T bomb carrier or T players (not on the same team).
-        let ct_view = radar_fill_colors(&mut hud, "CT", Vec3::ZERO);
+        let ct_view = radar_fill_colors(&hud, "CT", 100.0);
         assert_eq!(ct_view.iter().filter(|c| **c == red).count(), 0);
         assert_eq!(
             ct_view.iter().filter(|c| **c == violet).count(),
@@ -4617,15 +4554,58 @@ mod tests {
             "only the CT mate"
         );
 
-        // A dropped (not planted) C4 blip is Terrorist-only.
-        hud.radar.clear();
-        hud.bomb = Some((Vec3::new(50.0, 0.0, 0.0), false));
-        let ct_bomb = radar_fill_colors(&mut hud, "CT", Vec3::ZERO);
-        let t_bomb = radar_fill_colors(&mut hud, "TERRORIST", Vec3::ZERO);
-        assert!(
-            t_bomb.len() > ct_bomb.len(),
-            "the T radar draws an extra C4 blip"
-        );
+        // A mate marked with `trackplayer` is red.
+        hud.players.insert(6, player("CT", 0));
+        let marked = hud_additive_color(Color32::from_rgb(185, 20, 20), 235);
+        assert!(radar_fill_colors(&hud, "CT", 100.0).contains(&marked));
+    }
+
+    #[test]
+    fn the_bomb_and_hostages_blink_on_the_radar_of_the_team_they_matter_to() {
+        use cs_proto48::usermsg::CsUserMsg;
+        let color = |r, g, b| hud_additive_color(Color32::from_rgb(r, g, b), 245);
+        let (bomb, alive, killed) = (color(250, 0, 0), color(50, 50, 255), color(250, 25, 25));
+        let mut hud = HudState::default();
+        let send = |hud: &mut HudState, name: &str, msg| {
+            let msg = cs_proto48::messages::SvcMessage::UserMsg {
+                id: 70,
+                name: name.into(),
+                decoded: msg,
+            };
+            hud.handle(&msg, 0.0);
+        };
+        let origin = Vec3::new(50.0, 0.0, 0.0);
+        let dropped = CsUserMsg::BombDrop {
+            origin,
+            planted: false,
+        };
+        let hostage = CsUserMsg::HostagePos {
+            flag: 1,
+            hostage_id: 1,
+            origin,
+        };
+        send(&mut hud, "BombDrop", dropped);
+        send(&mut hud, "HostagePos", hostage);
+        // Dark at first, lit after 0.35 s, dark again after 0.7 s.
+        let shown =
+            |hud: &HudState, team, now, dot| radar_fill_colors(hud, team, now).contains(&dot);
+        let pictures = [
+            (1.0, false),
+            (1.3, false),
+            (1.36, true),
+            (1.7, true),
+            (1.72, false),
+        ];
+        for (now, lit) in pictures {
+            assert_eq!(shown(&hud, "TERRORIST", now, bomb), lit, "{now}");
+            assert_eq!(shown(&hud, "CT", now, alive), lit, "{now}");
+        }
+        assert!(!shown(&hud, "CT", 2.1, bomb));
+        assert!(!shown(&hud, "TERRORIST", 2.1, alive));
+        // Where one was killed blinks for everybody, every 0.15 s and 15 times.
+        send(&mut hud, "HostageK", CsUserMsg::HostageK(1));
+        let lit = (0..40).filter(|i| shown(&hud, "TERRORIST", 3.0 + 0.151 * f64::from(*i), killed));
+        assert_eq!(lit.count(), 7);
     }
 
     #[test]
@@ -4723,8 +4703,10 @@ mod tests {
         assert_eq!(pos, Pos2::new(640.0, 280.0));
         assert_eq!(col, Color32::from_rgb(255, 180, 30));
 
-        assert_eq!(radar_player_dot_style(true, 2), (2, [250, 0, 0, 235]));
-        assert_eq!(radar_player_dot_style(false, 2), (2, [150, 75, 250, 235]));
+        let style = |red, tracked| radar_player_dot_style(red, tracked, 2);
+        assert_eq!(style(true, true), (2, [250, 0, 0, 235]));
+        assert_eq!(style(false, false), (2, [150, 75, 250, 235]));
+        assert_eq!(style(false, true), (4, [185, 20, 20, 235]));
 
         // World/fall deaths map to `d_skull`, never `[world]`.
         assert_eq!(killfeed_sprite_name("world"), "d_skull");

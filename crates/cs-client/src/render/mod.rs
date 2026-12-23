@@ -137,6 +137,9 @@ pub const DEFAULT_PREWARM_SPRITES: &[&str] = &[
     "sprites/wsplash3.spr",
     "sprites/steam1.spr",
     "sprites/zerogxplode.spr",
+    "sprites/effects/rain.spr",
+    "sprites/effects/ripple.spr",
+    "sprites/effects/snowflake.spr",
 ];
 
 /// Common player, shell-casing, gib, and grenade models pre-warmed at map load.

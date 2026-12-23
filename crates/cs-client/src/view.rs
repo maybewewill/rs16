@@ -28,6 +28,7 @@ use cs_clientcore::{
 };
 use cs_pm::collision::{CONTENTS_EMPTY, CONTENTS_SOLID, Hull, TraceResult, WorldCollision};
 use cs_pm::pm::TextureTable;
+use cs_proto48::demo::DemoRefParams;
 use cs_proto48::tempent::TempEffect;
 use cs_transport::PacketTransport;
 use cs_vfs::Vfs;
@@ -54,6 +55,7 @@ use crate::view_effects::{
     BobParams, RefdefCvars, RefdefInput, RefdefState, RefdefView, ViewModelLagState,
     calc_screen_shake,
 };
+use crate::weather::{MapWeather, SPLASH_SPRITE, WEATHER_SPRITES, Weather, WeatherFrame};
 
 /// The first model index the shell hands to models the client loads by itself (shells, the
 /// effect sprites); the server's table ends well below (`MAX_MODELS` is 512).
@@ -93,12 +95,6 @@ const SMOKE_CLOUD_SPRITES: [&str; 6] = [
 const MUZZLEFLASH_LIFE_SECS: f64 = 0.01;
 /// Flash sprites kept at once.
 const MAX_MUZZLE_FLASHES: usize = 64;
-/// Raindrop impact ring sprite emitted from sky-clipped outdoor `cl_weather` splashes.
-const WEATHER_SPLASH_SPRITE: &str = "sprites/wsplash3.spr";
-/// Duration of a spawned raindrop splash ring sprite in seconds.
-const WEATHER_SPLASH_LIFE_SECS: f64 = 0.25;
-/// Cap on simultaneously active weather splash sprites.
-const MAX_WEATHER_SPLASHES: usize = 32;
 const WALL_PUFF_SPRITES: [&str; 4] = [
     "sprites/wall_puff1.spr",
     "sprites/wall_puff2.spr",
@@ -220,6 +216,10 @@ pub struct ViewInputs {
     /// Width over height of the picture, and `gl_widescreen_yfov`.
     pub aspect: f32,
     pub widescreen_yfov: bool,
+    /// The size of the picture and the pitch that looks along the ground (hw.dll `0x101ab760`).
+    /// Nothing is drawn from them, a demo keeps them.
+    pub picture_size: [i32; 2],
+    pub idealpitch: f32,
     /// `r_traceglow`: glow sprites are occluded by studio models as well.
     pub trace_glow: bool,
     /// `CL_IsThirdPerson`: the camera is behind the player, who is drawn (with the `p_` weapon).
@@ -268,6 +268,8 @@ impl Default for ViewInputs {
             draw_viewmodel: true,
             aspect: 4.0 / 3.0,
             widescreen_yfov: true,
+            picture_size: [640, 480],
+            idealpitch: 0.0,
             trace_glow: false,
             third_person: false,
             default_fov: 90.0,
@@ -355,6 +357,8 @@ pub struct FrameView {
     pub elights: Vec<DynamicLight>,
     pub decals: Vec<DecalSpawn>,
     pub lightstyles: [f32; 64],
+    /// The light at the gun, for the next movement commands.
+    pub light_level: u8,
     pub fog: Option<([f32; 3], f32)>,
     pub anim_sounds: Vec<String>,
     pub listener_right: Vec3,
@@ -418,6 +422,7 @@ impl Default for FrameView {
             elights: Vec::new(),
             decals: Vec::new(),
             lightstyles: [1.0; 64],
+            light_level: 0,
             fog: None,
             anim_sounds: Vec::new(),
             listener_right: Vec3::Y,
@@ -650,12 +655,18 @@ impl Default for WallPuffWind {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ActiveWeatherSplash {
-    origin: Vec3,
-    born: f64,
-    die: f64,
-    scale: f32,
+/// What the grass and the weather need to know of a frame.
+struct LibraryFrame<'a> {
+    now: f64,
+    /// The own player's origin.
+    own: Vec3,
+    /// The origin of the player a spectator watches.
+    watched: Option<Vec3>,
+    /// `cl_weather`.
+    strength: f32,
+    eye: Vec3,
+    lightstyles: &'a [f32; 64],
+    views: StudioViews,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1139,6 +1150,9 @@ pub struct ViewBuilder {
     refdef_state: RefdefState,
     /// The view a demo recorded for this frame: it is drawn instead of the one worked out here.
     recorded_camera: Option<RecordedCamera>,
+    /// What a demo keeps of the last picture, and where its gun was.
+    demo_picture: DemoRefParams,
+    demo_gun: Vec3,
     chase_camera: ChaseCamera,
     /// The free overview map. The shell starts it from the overview file and moves it.
     pub map_camera: MapCamera,
@@ -1182,7 +1196,11 @@ pub struct ViewBuilder {
     muzzle_flashes: Vec<ActiveMuzzleFlash>,
     /// `EF_MUZZLEFLASH` on the gun: the next frame that runs its events lights it and clears this.
     gun_flash: bool,
-    weather_splashes: Vec<ActiveWeatherSplash>,
+    weather: Weather,
+    /// Frames of the splash sprite, once it was read.
+    splash_frames: Option<i32>,
+    /// The leaves seen from the leaf the eye was in.
+    pvs: Option<(usize, Vec<bool>)>,
     grass: GrassField,
     grass_rng: FxRandom,
     wall_puffs: Vec<ActiveWallPuff>,
@@ -1818,6 +1836,8 @@ impl ViewBuilder {
             lag_state: ViewModelLagState::default(),
             refdef_state: RefdefState::default(),
             recorded_camera: None,
+            demo_picture: DemoRefParams::default(),
+            demo_gun: Vec3::ZERO,
             chase_camera: ChaseCamera::default(),
             map_camera: MapCamera::default(),
             dead_places: BTreeMap::new(),
@@ -1850,7 +1870,9 @@ impl ViewBuilder {
             last_hud_corpse_len: 0,
             muzzle_flashes: Vec::new(),
             gun_flash: false,
-            weather_splashes: Vec::new(),
+            weather: Weather::default(),
+            splash_frames: None,
+            pvs: None,
             grass: GrassField::default(),
             grass_rng: FxRandom::new(0x6A55_0F1E),
             wall_puffs: Vec::new(),
@@ -1939,7 +1961,8 @@ impl ViewBuilder {
         self.last_hud_corpse_len = 0;
         self.muzzle_flashes.clear();
         self.gun_flash = false;
-        self.weather_splashes.clear();
+        self.weather.clear();
+        self.pvs = None;
         self.grass.clear();
         self.wall_puffs.clear();
         self.puff_times.clear();
@@ -2038,7 +2061,9 @@ impl ViewBuilder {
         for sprite in MUZZLEFLASH_SPRITES {
             let _ = register_client_model_slot(&mut self.client_models, sprite);
         }
-        let _ = register_client_model_slot(&mut self.client_models, WEATHER_SPLASH_SPRITE);
+        for path in WEATHER_SPRITES {
+            let _ = register_client_model_slot(&mut self.client_models, path);
+        }
         let _ = register_client_model_slot(&mut self.client_models, VOICE_ICON_SPRITE);
         for sprite in GRASS_SPRITES {
             let _ = register_client_model_slot(&mut self.client_models, sprite);
@@ -2245,6 +2270,11 @@ impl ViewBuilder {
             server_view,
         );
         conn.predictor_mut().set_view_angles(out.refdef.angles);
+        conn.picture_drawn(
+            self.demo_picture.clone(),
+            self.demo_gun,
+            viewmodel_index.max(0),
+        );
         if added_tempent_model && self.ensure_registry(conn.precache()) {
             registry_changed = true;
         }
@@ -2652,6 +2682,7 @@ impl ViewBuilder {
                         || d.view_ofs.z < 0.0
                         || local_number.is_some_and(|me| u16::from(d.observed_target) == me))
             });
+        let own_punch = punch;
         let (shake_origin, shake_roll) = calc_screen_shake(&fx.hud.screen_shake);
         let refdef_cvars = RefdefCvars {
             bob: BobParams {
@@ -2684,6 +2715,17 @@ impl ViewBuilder {
             shake_origin,
             shake_roll,
             contents: &no_contents,
+        };
+        let (simorg, viewheight, simvel, onground, waterlevel) = match (prediction, cd) {
+            (Some(p), _) if p.predicted => (
+                p.simorg,
+                p.viewheight,
+                p.simvel,
+                p.onground >= 0,
+                p.waterlevel,
+            ),
+            (_, Some(c)) => (c.origin, c.view_ofs, c.velocity, c.onground, c.waterlevel),
+            _ => (eye, Vec3::ZERO, Vec3::ZERO, false, 0),
         };
         // Set when the camera is placed directly instead of by the first-person view set-up.
         let mut placed: Option<Vec3> = None;
@@ -2770,17 +2812,6 @@ impl ViewBuilder {
             }
             placed = Some(view_angles);
         } else {
-            let (simorg, viewheight, simvel, onground, waterlevel) = match (prediction, cd) {
-                (Some(p), _) if p.predicted => (
-                    p.simorg,
-                    p.viewheight,
-                    p.simvel,
-                    p.onground >= 0,
-                    p.waterlevel,
-                ),
-                (_, Some(c)) => (c.origin, c.view_ofs, c.velocity, c.onground, c.waterlevel),
-                _ => (eye, Vec3::ZERO, Vec3::ZERO, false, 0),
-            };
             let finite = |v: Vec3| if v.is_finite() { v } else { Vec3::ZERO };
             refdef_input.simorg = finite(simorg);
             refdef_input.viewheight = finite(viewheight);
@@ -2956,6 +2987,43 @@ impl ViewBuilder {
             }
         };
 
+        // What a demo keeps of the picture (hw.dll `0x1019b9e0`). Only the normal view (`client.dll`
+        // `0x1006ab20`) moves the gun and makes the three axes; every other camera leaves those of
+        // the last one.
+        if placed.is_none() && out.map.main.is_none() && !fx.hud.intermission {
+            self.demo_gun = refdef.gun_origin;
+            let p = &mut self.demo_picture;
+            (p.forward, p.right, p.up) = cs_pm::pm::math::angle_vectors(refdef_input.cl_viewangles);
+        }
+        self.demo_picture = DemoRefParams {
+            vieworg: refdef.eye,
+            viewangles: refdef.angles,
+            forward: self.demo_picture.forward,
+            right: self.demo_picture.right,
+            up: self.demo_picture.up,
+            frametime: dt_view,
+            time: entity_time,
+            intermission: i32::from(fx.hud.intermission),
+            onground: i32::from(onground),
+            waterlevel,
+            simvel: if placed.is_none() {
+                refdef_input.simvel
+            } else {
+                simvel
+            },
+            simorg,
+            viewheight,
+            idealpitch: inputs.idealpitch,
+            cl_viewangles: view_angles,
+            punchangle: own_punch,
+            smoothing: cd.map_or(0, |c| c.pushmsec),
+            viewport: [0, 0, inputs.picture_size[0], inputs.picture_size[1]],
+            // client.dll `0x1006bdb0`: the inset asks for a second pass, the overview for no world.
+            next_view: i32::from(inset_plan.is_some()),
+            only_client_draw: i32::from(out.map.no_world),
+            ..Default::default()
+        };
+
         // Spectator inset (`V_CalcSpectatorRefdef` second pass): over the overview main modes a
         // scene from the watched player, over the 3D modes the map.
         let target_pose = obs_target_ent.map(|t| crate::spectator_inset::TargetPose {
@@ -3035,8 +3103,7 @@ impl ViewBuilder {
 
         let dt = inputs.frametime.clamp(0.0, 0.25) as f32;
         self.dlights.step(now, game_step);
-        self.particles
-            .step(now, if scene_drawn { game_step } else { 0.0 });
+        self.particles.step(now);
 
         // Local player `EF_DIMLIGHT` (flashlight, `impulse 100`) / `EF_BRIGHTLIGHT` (hw.dll):
         // plain point dlights, applied to the world through the lightmap path.
@@ -3290,27 +3357,6 @@ impl ViewBuilder {
             }
         }
         fx.hud.prune_te_text_messages(now);
-        let weather = if inputs.cl_weather { fx.hud.weather } else { 0 };
-        let weather_density = inputs.cl_weather_density.clamp(1, 3);
-        self.particles.step_weather_world(
-            now,
-            dt,
-            weather,
-            weather_density,
-            eye,
-            self.collision.as_deref(),
-        );
-        for splash in self.particles.drain_weather_splashes() {
-            if self.weather_splashes.len() >= MAX_WEATHER_SPLASHES {
-                self.weather_splashes.remove(0);
-            }
-            self.weather_splashes.push(ActiveWeatherSplash {
-                origin: splash.origin + Vec3::new(0.0, 0.0, 1.5),
-                born: now,
-                die: now + WEATHER_SPLASH_LIFE_SECS,
-                scale: if splash.on_water { 0.22 } else { 0.12 },
-            });
-        }
         {
             let ctx = BeamPointCtx {
                 positions: &out.entity_positions,
@@ -3323,23 +3369,50 @@ impl ViewBuilder {
             sys.step(now, &mut |e, a| self.beam_point(&ctx, e, a));
             self.beam_sys = sys;
         }
-        self.emit_weather_splashes(out, now, entity_time);
-        {
+        if scene_drawn {
             let own = match (prediction, cd) {
                 (Some(p), _) if p.predicted => p.simorg,
                 (_, Some(c)) => c.origin,
                 _ => eye,
             };
-            let around = obs_target_ent
-                .filter(|_| !matches!(observer_mode, 0 | 3))
-                .map_or(eye, |e| e.origin);
-            let styles = evaluate_lightstyles(&fx.hud.lightstyles, local_time);
-            let cl_weather = if inputs.cl_weather {
-                f32::from(weather_density)
-            } else {
-                0.0
+            let velocity = match (prediction, cd) {
+                (Some(p), _) if p.predicted => p.simvel,
+                (_, Some(c)) => c.velocity,
+                _ => Vec3::ZERO,
             };
-            self.emit_grass(out, now, [own, around], cl_weather, &styles);
+            let frame = LibraryFrame {
+                now,
+                own,
+                watched: obs_target_ent
+                    .filter(|_| !matches!(observer_mode, 0 | 3))
+                    .map(|e| e.origin),
+                strength: if inputs.cl_weather {
+                    f32::from(inputs.cl_weather_density.clamp(1, 3))
+                } else {
+                    0.0
+                },
+                eye: refdef.eye,
+                lightstyles: &evaluate_lightstyles(&fx.hud.lightstyles, local_time),
+                // The library culls with the picture itself, also without other players.
+                views: StudioViews {
+                    alone: false,
+                    ..studio_views
+                },
+            };
+            if frame.own.is_finite() && frame.watched.is_none_or(Vec3::is_finite) {
+                self.find_pvs(frame.eye);
+                self.emit_grass(out, &frame);
+                let liquids = self.liquid_brushes(&emitted.entities);
+                self.emit_weather(
+                    out,
+                    &frame,
+                    fx.hud.weather,
+                    velocity,
+                    view_angles,
+                    server_view.gravity,
+                    &liquids,
+                );
+            }
         }
         self.emit_wall_puffs(out, now, entity_time);
 
@@ -3426,7 +3499,7 @@ impl ViewBuilder {
         }
         out.beams.append(&mut entity_beams);
         self.beam_sys.emit_fx(now, &mut out.beams);
-        self.particles.emit_fx(now, &mut out.beams, &mut out.points);
+        self.particles.emit_fx(now, &mut out.beams);
         let palette = self.palette;
         self.particles.draw_retail(
             now,
@@ -3484,6 +3557,9 @@ impl ViewBuilder {
             }));
         out.decals.append(&mut self.pending_decals);
         out.lightstyles = evaluate_lightstyles(&fx.hud.lightstyles, local_time);
+        if let Some(bsp) = self.bsp.as_deref() {
+            out.light_level = bsp.light_level(refdef.gun_origin, &out.lightstyles);
+        }
         out.fog = fx.hud.fog.map(|f| {
             (
                 [
@@ -4634,58 +4710,50 @@ impl ViewBuilder {
         }
     }
 
-    fn emit_weather_splashes(&mut self, out: &mut FrameView, now: f64, entity_time: f32) {
-        self.weather_splashes.retain(|s| s.die > now);
-        if self.weather_splashes.is_empty() {
-            return;
-        }
-        let Some(handle) = self.client_handle(WEATHER_SPLASH_SPRITE) else {
+    /// Keeps the leaves that can be seen from `eye`.
+    fn find_pvs(&mut self, eye: Vec3) {
+        let Some(bsp) = self.bsp.as_deref() else {
             return;
         };
-        for (i, &sp) in self.weather_splashes.iter().enumerate() {
-            let frac = ((sp.die - now) / WEATHER_SPLASH_LIFE_SECS).clamp(0.0, 1.0) as f32;
-            let mut r = RenderEntity::new(6100u16.wrapping_add(i as u16), handle, sp.origin);
-            r.frame = ((now - sp.born).max(0.0) as f32 * 18.0).min(4.0);
-            r.animtime = entity_time;
-            r.framerate = 18.0;
-            r.scale = sp.scale;
-            r.rendermode = EntRenderMode::TransAdd;
-            r.renderamt = (frac * 200.0).round() as u8;
-            r.rendercolor = [220, 235, 255];
-            out.scene.entities.push(r);
-            out.stats.sprites += 1;
+        let leaf = bsp.find_leaf(eye);
+        if self.pvs.as_ref().is_none_or(|(at, _)| *at != leaf) {
+            self.pvs = Some((leaf, bsp.decompress_pvs(leaf)));
         }
     }
 
-    /// The client's own grass: `own` is the player's origin, `around` where it searches.
-    fn emit_grass(
-        &mut self,
-        out: &mut FrameView,
-        now: f64,
-        [own, around]: [Vec3; 2],
-        cl_weather: f32,
-        lightstyles: &[f32; 64],
-    ) {
+    fn box_in_pvs(&self, mins: Vec3, maxs: Vec3) -> bool {
+        match (&self.bsp, &self.pvs) {
+            (Some(bsp), Some((_, leaves))) => bsp.box_in_pvs(leaves, mins, maxs),
+            _ => true,
+        }
+    }
+
+    /// `R_LightPoint` from `at`; `entity_light` starts 8 units higher.
+    fn light_point(&self, at: Vec3, lightstyles: &[f32; 64]) -> Vec3 {
+        self.bsp.as_deref().map_or(Vec3::ONE, |bsp| {
+            bsp.entity_light(at - Vec3::Z * 8.0, false, Vec3::ZERO, None, lightstyles)
+                .color
+        })
+    }
+
+    /// The client's own grass.
+    fn emit_grass(&mut self, out: &mut FrameView, frame: &LibraryFrame) {
         let Some(world) = self.collision.clone() else {
             return;
         };
-        if !(own.is_finite() && around.is_finite()) {
-            return;
-        }
         let materials = &self.materials;
         self.grass.step(
-            now,
-            own,
-            around,
-            cl_weather,
+            frame.now,
+            frame.own,
+            frame.watched.unwrap_or(frame.own),
+            frame.strength,
             &mut self.grass_rng,
             |from, to| {
                 let tr = world.trace_world(from, to, Hull::Point);
-                if tr.all_solid {
-                    return None;
-                }
-                let name = world.trace_texture(0, tr.end_pos, to)?;
-                (bullet_texture_type(materials, name) == b'X').then_some(tr.end_pos)
+                // `EV_PlayerTrace`: a line that starts in a wall ends there.
+                let at = if tr.start_solid { from } else { tr.end_pos };
+                let name = world.trace_texture(0, at, to)?;
+                (bullet_texture_type(materials, name) == b'X').then_some(at)
             },
         );
         if self.grass.tufts().is_empty() {
@@ -4696,20 +4764,95 @@ impl ViewBuilder {
             let Some(sprite) = sprites[tuft.sprite] else {
                 continue;
             };
-            // `R_LightPoint` from the middle of the tuft; `entity_light` starts 8 units higher.
-            let light = self.bsp.as_deref().map_or(Vec3::ONE, |bsp| {
-                let at = tuft.origin - Vec3::Z * 8.0;
-                bsp.entity_light(at, false, Vec3::ZERO, None, lightstyles)
-                    .color
-            });
+            let half = Vec3::splat(tuft.size / 5.0);
+            let (mins, maxs) = (tuft.origin - half, tuft.origin + half);
+            let seen = frame.views.see((mins, maxs));
+            if !seen.contains(&true) || !self.box_in_pvs(mins, maxs) {
+                continue;
+            }
             out.scene.quads.push(SpriteQuad {
                 sprite,
+                frame: 0.0,
                 origin: tuft.origin,
                 corners: tuft.corners(),
-                color: tuft_color(light),
+                color: tuft_color(self.light_point(tuft.origin, frame.lightstyles)),
                 alpha: tuft.alpha(),
+                additive: false,
+                distance_sq: (tuft.origin - frame.own).length_squared(),
+                seen,
             });
         }
+    }
+
+    /// Rain, snow and what they leave behind.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_weather(
+        &mut self,
+        out: &mut FrameView,
+        frame: &LibraryFrame,
+        kind: u8,
+        velocity: Vec3,
+        view_angles: Vec3,
+        gravity: f32,
+        liquids: &[LiquidBrush],
+    ) {
+        let Some(world) = self.collision.clone() else {
+            return;
+        };
+        let splash_frames = *self.splash_frames.get_or_insert_with(|| {
+            self.vfs
+                .as_ref()
+                .and_then(|vfs| GoldSrcSprite::load(vfs, WEATHER_SPRITES[SPLASH_SPRITE]).ok())
+                .map_or(14, |s| s.entries.len() as i32)
+        });
+        let mut rng = std::mem::take(&mut self.grass_rng);
+        let mut weather = std::mem::take(&mut self.weather);
+        weather.step(
+            &WeatherFrame {
+                now: frame.now,
+                weather: kind,
+                strength: frame.strength,
+                player: frame.own,
+                velocity,
+                watched: frame.watched,
+                view_angles,
+                gravity,
+                splash_frames,
+            },
+            &mut rng,
+            &MapWeather {
+                world: &world,
+                contents: &|at| view_point_contents(&world, liquids, at),
+                box_in_pvs: &|mins, maxs| self.box_in_pvs(mins, maxs),
+            },
+        );
+        if !weather.quads().is_empty() {
+            let sprites = WEATHER_SPRITES.map(|path| self.client_handle(path));
+            for q in weather.quads() {
+                let (at, half) = (q.cull.0, Vec3::splat(q.cull.1));
+                let seen = frame.views.see((at - half, at + half));
+                let Some(sprite) = sprites[q.sprite].filter(|_| seen.contains(&true)) else {
+                    continue;
+                };
+                let shade = q.shade.unwrap_or_else(|| {
+                    let light = self.light_point(q.origin, frame.lightstyles);
+                    (light.element_sum() / 3.0).min(1.0)
+                });
+                out.scene.quads.push(SpriteQuad {
+                    sprite,
+                    frame: q.frame as f32,
+                    origin: q.origin,
+                    corners: q.corners,
+                    color: [shade; 3],
+                    alpha: q.alpha(),
+                    additive: q.additive,
+                    distance_sq: q.distance_sq,
+                    seen,
+                });
+            }
+        }
+        self.weather = weather;
+        self.grass_rng = rng;
     }
 
     fn sync_and_emit_corpses(
@@ -9782,7 +9925,7 @@ mod tests {
             events: Vec::new(),
         });
         let sequences: Vec<_> = sequences.collect();
-        builder.vm_seq_cache.insert("m".into(), sequences.into());
+        builder.vm_seq_cache.insert("m".into(), sequences);
         let mut e = standing_player(3, Vec3::ZERO, Vec3::ZERO);
         e.latched.prevsequence = 7;
         e.latched.sequencetime = 10.0;
@@ -10020,17 +10163,19 @@ mod tests {
         bsp.texinfos[0].t_vec = Vec3::Y / 128.0;
         let world = Arc::new(WorldCollision::from_bsp(&bsp));
         let watched = [standing_player(3, Vec3::new(500.0, 0.0, 40.0), Vec3::ZERO)];
-        let quads = |materials: &[u8]| {
+        let quads = |materials: &[u8], yaw: f32| {
+            let angles = Vec3::new(0.0, yaw, 0.0);
             let mut builder = ViewBuilder::new();
             builder.set_world_context(Some(world.clone()), None);
             builder.materials = TextureTable::parse(materials);
             // The first frame loads the sprites and looks for places.
-            let _ = observer_frame(&mut builder, &watched, [1, 3, 0], false, Vec3::ZERO);
-            let fv = observer_frame(&mut builder, &watched, [1, 3, 0], false, Vec3::ZERO);
+            let _ = observer_frame(&mut builder, &watched, [2, 3, 0], false, angles);
+            let fv = observer_frame(&mut builder, &watched, [2, 3, 0], false, angles);
             fv.scene.quads
         };
-        assert!(quads(b"D wall\n").is_empty());
-        let grass = quads(b"X wall\n");
+        assert!(quads(b"D wall\n", 180.0).is_empty());
+        assert!(quads(b"X wall\n", 0.0).is_empty(), "behind the camera");
+        let grass = quads(b"X wall\n", 180.0);
         assert!((1..35).contains(&grass.len()), "{}", grass.len());
         for q in &grass {
             // Only those behind the watched player are near enough to the own one at x 10.

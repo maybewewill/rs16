@@ -507,7 +507,7 @@ pub fn build_usercmd(
         sidemove: (key("moveright") - key("moveleft")) * side_speed * walk,
         // +moveup / +movedown: swimming and ladders (jump and duck are buttons).
         upmove: (key("moveup") - key("movedown")) * up_speed,
-        lightlevel: 128,
+        lightlevel: 0,
         buttons,
         impulse: p.impulse,
         weaponselect: 0,

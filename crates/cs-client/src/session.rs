@@ -256,13 +256,23 @@ impl Session {
         }
     }
 
-    #[allow(dead_code)]
     pub fn is_recording(&self) -> bool {
         with_conn!(self, c => c.is_recording(), else false)
     }
 
-    pub fn start_recording(&mut self, game_dir: &str) {
-        with_conn_mut!(self, c => c.start_recording(game_dir), else ());
+    /// `record <name> <cd>` (`cd_track` -1: no track).
+    pub fn start_recording(&mut self, game_dir: &str, cd_track: i32) {
+        with_conn_mut!(self, c => c.start_recording_with_track(game_dir, cd_track), else ());
+    }
+
+    /// The commands of the client DLL that ran in the shell, for a running recording.
+    pub fn note_client_commands(&mut self, names: Vec<String>) {
+        with_conn_mut!(self, c => names.into_iter().for_each(|n| c.note_client_command(n)), else ());
+    }
+
+    /// The third-person camera of the picture just built, for a running recording.
+    pub fn picture_from_behind(&mut self, eye: Vec3, angles: Vec3) {
+        with_conn_mut!(self, c => c.picture_from_behind(eye, angles), else ());
     }
 
     pub fn stop_recording(&mut self) -> Result<Option<Vec<u8>>, String> {
@@ -867,32 +877,9 @@ impl Session {
 
     /// Returns server sun lighting `(sky_vec, sky_color)` from `svc_newmovevars` when populated.
     pub fn movevars_sky_lighting(&self) -> Option<(Vec3, Option<[f32; 3]>)> {
-        let extract = |m: &cs_proto48::messages::MoveVarsMsg| {
-            let v = Vec3::from_array(m.skyvec);
-            let has_vec = v.is_finite() && v.length_squared() > 1e-4;
-            let col = m.skycolor;
-            let has_col =
-                col.iter().all(|c| c.is_finite()) && (col[0] > 0.0 || col[1] > 0.0 || col[2] > 0.0);
-            if has_vec || has_col {
-                Some((
-                    if has_vec {
-                        v.normalize()
-                    } else {
-                        Vec3::new(0.0, 0.0, -1.0)
-                    },
-                    has_col.then_some([
-                        col[0].clamp(0.0, 255.0),
-                        col[1].clamp(0.0, 255.0),
-                        col[2].clamp(0.0, 255.0),
-                    ]),
-                ))
-            } else {
-                None
-            }
-        };
         match &self.kind {
-            Kind::Demo { player, .. } => player.movevars().and_then(extract),
-            _ => with_conn!(self, c => c.movevars().and_then(extract), else None),
+            Kind::Demo { player, .. } => player.movevars().and_then(|m| m.sky_light()),
+            _ => with_conn!(self, c => c.movevars().and_then(|m| m.sky_light()), else None),
         }
     }
 
@@ -1160,6 +1147,7 @@ mod tests {
         assert!(s.in_game());
         let map = BspMap::load(&vfs, "de_dust2").expect("map");
         s.set_map("de_dust2", Some(Arc::new(WorldCollision::from_bsp(&map))));
+        s.view.set_map_bsp(Some(Arc::new(map)));
         assert_eq!(s.server_map().as_deref(), Some("de_dust2"));
         assert_eq!(s.loaded_map(), Some("de_dust2"));
 
@@ -1198,6 +1186,7 @@ mod tests {
         let mut most_studio = 0;
         let mut had_viewmodel = false;
         // 15 s covers freezetime and forward movement before enemy ZBots cross de_dust2 to kill the unarmed player.
+        let mut light_levels = std::collections::BTreeSet::new();
         for frame in 0..1500 {
             // Freeze time first so the bots and the round start; then walk.
             let held = Held {
@@ -1222,8 +1211,13 @@ mod tests {
             last_eye = view.eye;
             most_studio = most_studio.max(view.stats.studio);
             had_viewmodel |= view.viewmodel.is_some();
+            light_levels.insert(view.light_level);
             assert!(view.eye.is_finite());
         }
+        assert!(
+            light_levels.len() > 5,
+            "the light at the gun: {light_levels:?}"
+        );
         let hp = s.with_hud(|h| h.health).expect("hud");
         assert!(hp > 0, "the player is alive");
         assert!(
@@ -1265,7 +1259,7 @@ mod tests {
         }
         let mut s = Session::start_local(&vfs, "de_dust2", &LocalOptions::default())
             .expect("local de_dust2");
-        s.start_recording("cstrike");
+        s.start_recording("cstrike", -1);
         assert!(s.is_recording());
         let angles = Vec3::new(0.0, 45.0, 0.0);
         for _ in 0..80 {
@@ -1346,7 +1340,7 @@ mod tests {
             step(&mut s);
         }
         assert!(s.in_game(), "the loopback client is active");
-        s.start_recording("cstrike");
+        s.start_recording("cstrike", -1);
         assert!(s.is_recording());
         for _ in 0..200 {
             step(&mut s);
@@ -1387,6 +1381,107 @@ mod tests {
             !frame.entities.is_empty(),
             "the first recorded update is uncompressed, so entities decode"
         );
+    }
+
+    /// A recorded game holds what a demo of the original holds: in every frame of the client the
+    /// zoom and the client data, the commands before them, everything else after them, and in a
+    /// network frame the camera of the picture before it.
+    #[test]
+    fn a_recorded_game_has_the_frames_of_the_original() {
+        use cs_proto48::demo::{DemoFrameData, parse_demo};
+        let vfs = cs_assets::demo_pack::build_instant_demo_pack().to_vfs();
+        let map = cs_assets::demo_pack::DEMO_MAP_NAME;
+        let opts = LocalOptions {
+            bots: 1,
+            max_clients: 8,
+            text_menus: true,
+            ..LocalOptions::default()
+        };
+        let mut s = Session::start_local(&vfs, map, &opts).expect("local game");
+        let bsp = BspMap::load(&vfs, map).expect("map");
+        s.set_map(map, Some(Arc::new(WorldCollision::from_bsp(&bsp))));
+        for choice in ["2", "1"] {
+            for _ in 0..600 {
+                s.advance(0.01);
+                if s.with_hud(|h| h.menu.is_some()) == Some(true) {
+                    break;
+                }
+            }
+            s.send_stringcmd(&format!("menuselect {choice}"));
+            s.with_hud_mut(|h| h.menu = None);
+        }
+        let walk = |more: &str| HashSet::from(["forward", more].map(String::from));
+        let (attack, reload) = (walk("attack"), walk("reload"));
+        let mut cameras = Vec::new();
+        for frame in 0..1000 {
+            if frame == 500 {
+                s.start_recording("cstrike", -1);
+                s.note_client_commands(vec!["+attack".into()]);
+            }
+            let held = Held {
+                actions: Some(if frame % 200 < 100 { &attack } else { &reload }),
+                ..Held::default()
+            };
+            let angles = Vec3::new(3.0, frame as f32 * 0.25, 0.0);
+            let p = CmdParams {
+                msec: 10,
+                ..CmdParams::default()
+            };
+            s.queue_cmd(build_usercmd(&held, angles, p, &MoveSpeeds::default()));
+            s.advance(0.01);
+            let inputs = ViewInputs {
+                now: s.now(),
+                frametime: 0.01,
+                ..ViewInputs::default()
+            };
+            let (view, _) = s.build_view(angles, &inputs).expect("a view");
+            if frame >= 499 {
+                cameras.push(view.refdef);
+            }
+        }
+        let bytes = s.stop_recording().unwrap().expect("demo bytes");
+        s.close();
+
+        let demo = parse_demo(&bytes).unwrap();
+        let play = &demo.directory[1].frames;
+        let mut seen = std::collections::BTreeMap::<u8, usize>::new();
+        for f in play {
+            *seen.entry(f.frame_type_raw).or_default() += 1;
+        }
+        eprintln!("frames by type: {seen:?}");
+        assert_eq!((seen[&9], seen[&4], seen[&3]), (500, 500, 1));
+        assert!(seen[&1] > 50 && seen[&6] > 0 && seen[&8] > 0, "{seen:?}");
+        // An idle gun does not start its animation again and again.
+        assert!((1..10).contains(&seen[&7]), "{seen:?}");
+        let rank = |kind: u8| match kind {
+            2 => 0,
+            3 => 1,
+            9 => 2,
+            4 => 3,
+            6..=8 => 4,
+            1 => 5,
+            _ => 6,
+        };
+        for pair in play.windows(2) {
+            let key = |f: &cs_proto48::demo::DemoFrame| (f.frame, rank(f.frame_type_raw));
+            assert!(key(&pair[0]) <= key(&pair[1]), "{pair:?}");
+            assert_eq!(pair[0].frame == pair[1].frame, pair[0].time == pair[1].time);
+        }
+        let (mut angles, mut origin) = (Vec3::ZERO, Vec3::ZERO);
+        for f in play {
+            match &f.data {
+                DemoFrameData::ClientData(cd) => (angles, origin) = (cd.viewangles, cd.origin),
+                DemoFrameData::NetMsg(m) => {
+                    let (r, camera) = (&m.info.ref_params, &cameras[f.frame as usize]);
+                    assert_eq!((r.vieworg, r.viewangles), (camera.eye, camera.angles));
+                    assert_eq!(m.info.view, camera.gun_origin);
+                    // One place is the server's, the other the prediction's.
+                    assert!(r.simorg.distance(origin) < 16.0, "{} {origin}", r.simorg);
+                    assert_eq!((r.cl_viewangles, m.info.cmd.viewangles), (angles, angles));
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Regression test for the Windows 1 MiB default main-thread stack overflow when entering a
