@@ -20,6 +20,7 @@
 //! it banned). There is no `sv_spectalk` here: the retail `mp.dll` has no such cvar (its
 //! strings hold `sv_alltalk` and nothing else of the kind).
 
+use cs_engine::consts::FL_SPECTATOR;
 use cs_engine::{EngineApi, MsgDest};
 
 use crate::GameState;
@@ -151,7 +152,11 @@ fn update_masks(g: &mut GameState, eng: &mut EngineApi<'_>) {
     let all_talk = eng.cvar_f32("sv_alltalk") != 0.0;
     let players = usize::from(eng.max_clients()).min(MAX_PLAYERS);
     for listener in 0..players {
-        if g.players[listener].is_none() {
+        // `CBasePlayer::IsPlayer`: not while the client has yet to pick a team.
+        let picked = eng
+            .ent(eng.client_edict(listener as u8))
+            .is_some_and(|v| v.flags & FL_SPECTATOR == 0);
+        if g.players[listener].is_none() || !picked {
             continue;
         }
         let bit = 1u32 << listener;

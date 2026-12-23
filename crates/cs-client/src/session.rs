@@ -1458,8 +1458,9 @@ mod tests {
         let (attack, reload, none) = (walk("attack"), walk("reload"), walk("forward"));
         let mut cameras = Vec::new();
         // The first round is over after three seconds, the freeze time of the second after six more.
+        // Seven seconds hold a shot and the reload after it, wherever in them the first one falls.
         for frame in 0..1700 {
-            if frame == 1200 {
+            if frame == 1000 {
                 s.start_recording("cstrike", -1);
                 s.note_client_commands(vec!["+attack".into()]);
             }
@@ -1484,7 +1485,7 @@ mod tests {
                 ..ViewInputs::default()
             };
             let (view, _) = s.build_view(angles, &inputs).expect("a view");
-            if frame >= 1199 {
+            if frame >= 999 {
                 cameras.push(view.refdef);
             }
         }
@@ -1498,7 +1499,7 @@ mod tests {
             *seen.entry(f.frame_type_raw).or_default() += 1;
         }
         eprintln!("frames by type: {seen:?}");
-        assert_eq!((seen[&9], seen[&4], seen[&3]), (500, 500, 1));
+        assert_eq!((seen[&9], seen[&4], seen[&3]), (700, 700, 1));
         assert!(seen[&1] > 50 && seen[&6] > 0 && seen[&8] > 0, "{seen:?}");
         // An idle gun does not start its animation again and again.
         assert!((1..10).contains(&seen[&7]), "{seen:?}");

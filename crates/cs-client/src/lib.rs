@@ -9,6 +9,8 @@ pub mod grass;
 pub mod http_dl;
 pub mod hudtext;
 pub mod input;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod launcher;
 pub mod movie;
 pub mod overview;
 pub mod pitch_drift;

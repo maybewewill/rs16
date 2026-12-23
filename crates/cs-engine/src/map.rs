@@ -30,15 +30,13 @@ pub struct ServerMap {
 
 /// Maximum visible leaves pre-decompressed into the flat `u64` PVS table (`MAX_MAP_LEAFS`).
 const MAX_PVS_LEAFS: usize = 8192;
-/// Most visible leaves a PAS is built for. Shipped maps have 1.5 to 3.7 thousand (de_dust2
-/// 1455, cs_office 3672). The table is at most `4097 * 512` bytes (2 MiB), and the PVS matrix
-/// the build needs for a moment is the same size again. A map with more leaves hears
-/// everything instead of making the load allocate or compute without bound.
-const MAX_PAS_LEAFS: usize = 4096;
-/// Most byte ORs the build of a PAS may do (128 MiB; cs_office needs 40 MB). A map whose
-/// visibility is so dense that it would take more hears everything, so the work is bounded,
-/// not only the memory.
-const MAX_PAS_WORK_BYTES: u64 = 128 << 20;
+/// Most visible leaves a PAS is built for: every map with a PVS table. Shipped maps have 460 to
+/// 3706 (de_torn). The table is at most `8193 * 1024` bytes (8 MiB).
+const MAX_PAS_LEAFS: usize = MAX_PVS_LEAFS;
+/// Most byte ORs the build of a PAS may do (8 GiB, about a second; de_torn needs 524 MiB,
+/// cs_havana 357, de_chateau 154). A map whose visibility is so dense that it would take more
+/// hears everything, so the work of a hostile map is bounded, not only the memory.
+const MAX_PAS_WORK_BYTES: u64 = 8 << 30;
 
 /// Uncompressed PVS bit rows for leaves `0..=vis_leafs` stored as flat `u64` words.
 /// Bit `n` (`word = n >> 6`, `bit = n & 63`) of row `leaf` indicates leaf `n + 1` is visible.
@@ -154,14 +152,14 @@ impl Pas {
     /// `CM_CalcPAS` (`rehlds/engine/cmodel.cpp`, read 2026-11-21): each PAS row is its PVS row
     /// ORed with the PVS row of every leaf in it, performed 64 leaves per iteration via `u64`
     /// word ORs. `None` for a map without visibility data, past [`MAX_PAS_LEAFS`] or needing
-    /// more than [`MAX_PAS_WORK_BYTES`] of byte ORs.
+    /// more than `max_work` ([`MAX_PAS_WORK_BYTES`]) byte ORs.
     #[cfg(test)]
-    fn build(bsp: &BspMap) -> Option<Self> {
+    fn build(bsp: &BspMap, max_work: u64) -> Option<Self> {
         let pvs = PvsTable::build(bsp)?;
-        Self::build_from_pvs(&pvs)
+        Self::build_from_pvs(&pvs, max_work)
     }
 
-    fn build_from_pvs(pvs: &PvsTable) -> Option<Self> {
+    fn build_from_pvs(pvs: &PvsTable, max_work: u64) -> Option<Self> {
         let vis_leafs = pvs.vis_leafs;
         if vis_leafs == 0 || vis_leafs > MAX_PAS_LEAFS {
             return None;
@@ -182,7 +180,7 @@ impl Pas {
                         break;
                     }
                     or_rows += 1;
-                    if or_rows * row_bytes > MAX_PAS_WORK_BYTES {
+                    if or_rows * row_bytes > max_work {
                         return None;
                     }
                     let src = (n + 1) * words_per_row;
@@ -326,7 +324,7 @@ impl ServerMap {
     pub fn calc_pas(&self, max_clients: u8) {
         let pvs = self.pvs_table();
         let _ = self.pas.set(if max_clients > 1 {
-            pvs.and_then(Pas::build_from_pvs)
+            pvs.and_then(|pvs| Pas::build_from_pvs(pvs, MAX_PAS_WORK_BYTES))
         } else {
             None
         });
@@ -353,13 +351,16 @@ impl ServerMap {
     }
 
     /// Whether the leaf of `listener` (the client's edict origin) is in the PVS `row`; a
-    /// listener in leaf 0 gets it, as with [`pas_row_contains`](Self::pas_row_contains).
+    /// listener in leaf 0 does not get it, as with [`pas_row_contains`](Self::pas_row_contains).
     pub(crate) fn pvs_row_contains(&self, row: &[u64], listener: Vec3) -> bool {
         let Some(bsp) = self.vis.as_deref() else {
             return true;
         };
         let leaf = bsp.find_leaf(listener);
-        if leaf == 0 || self.pvs_table().is_none_or(|t| leaf > t.vis_leafs) {
+        if leaf == 0 {
+            return false;
+        }
+        if self.pvs_table().is_none_or(|t| leaf > t.vis_leafs) {
             return true;
         }
         crate::world::pvs_bit(row, leaf - 1)
@@ -367,13 +368,17 @@ impl ServerMap {
 
     /// Whether the leaf of `listener` (the client's edict origin) is in the PAS row `row`
     /// (bit `leaf - 1`, `SV_ValidClientMulticast`). A listener in solid or outside the world
-    /// (leaf 0) hears it; HLDS reads the byte before the row there.
+    /// (leaf 0) does not hear it: hw.dll (`0x1020c2d0`) reads bit 7 of the byte before the row
+    /// there, which is the padding of the row above.
     pub(crate) fn pas_row_contains(&self, row: &[u64], listener: Vec3) -> bool {
         let Some(bsp) = self.vis.as_deref() else {
             return true;
         };
         let leaf = bsp.find_leaf(listener);
-        if leaf == 0 || self.pas().is_none_or(|p| leaf > p.vis_leafs) {
+        if leaf == 0 {
+            return false;
+        }
+        if self.pas().is_none_or(|p| leaf > p.vis_leafs) {
             return true;
         }
         crate::world::pvs_bit(row, leaf - 1)
@@ -637,18 +642,21 @@ mod tests {
 
     #[test]
     fn pas_build_is_capped_in_leafs_and_in_work() {
+        let build = |bsp: &BspMap| Pas::build(bsp, MAX_PAS_WORK_BYTES);
         // A small map is built; one leaf past the cap, and everyone hears.
-        assert!(Pas::build(&strip_with_vis()).is_some());
+        assert!(build(&strip_with_vis()).is_some());
         let over = dense_bsp(MAX_PAS_LEAFS + 1);
-        assert!(Pas::build(&over).is_none(), "more leafs than the cap");
-        // Every leaf of 4096 sees every other: 16.7 million row ORs of 512 bytes, far past the
-        // work cap, so the build gives up part of the way.
-        let dense = dense_bsp(MAX_PAS_LEAFS);
-        assert!(Pas::build(&dense).is_none(), "more work than the cap");
-        // The same density with few leaves is fine.
-        let small = dense_bsp(64);
-        let pas = Pas::build(&small).expect("small dense map");
+        assert!(build(&over).is_none(), "more leafs than the cap");
+        // Every leaf of 64 sees every other: 4096 row ORs of 8 bytes.
+        let dense = dense_bsp(64);
+        let pas = build(&dense).expect("small dense map");
         assert_eq!(pas.or_rows, 64 * 64);
+        let work = 64 * 64 * 8;
+        assert!(Pas::build(&dense, work).is_some());
+        assert!(
+            Pas::build(&dense, work - 1).is_none(),
+            "more work than the cap"
+        );
     }
 
     /// A corrupt `vis_leafs` (past the leaves there are, up to the largest `i32`) must not
@@ -717,7 +725,15 @@ mod tests {
 
     #[test]
     fn pas_memory_is_bounded() {
-        for name in ["de_dust2", "cs_office"] {
+        // The last three need the most work of the standard maps: HLDS keeps their sounds from
+        // the far side, so they need their PAS too.
+        for name in [
+            "de_dust2",
+            "cs_office",
+            "de_chateau",
+            "cs_havana",
+            "de_torn",
+        ] {
             let Some((bsp, map)) = real_map(name) else {
                 continue;
             };

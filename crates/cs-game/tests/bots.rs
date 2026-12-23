@@ -277,15 +277,27 @@ fn buy_times(b: &mut Bench, frames: usize) -> (Option<f64>, Option<f64>) {
 /// profile prefers looks at it at the next try and buys the rest at the one after.
 #[test]
 fn a_bot_buys_its_preferred_weapon_first_and_the_rest_later() {
-    let mut b = bot_bench("300 0 36", "-300 0 36", 8);
-    let _ = b.server.console_command("mp_startmoney 16000");
-    let _ = b.server.console_command("bot_add_t");
-    let (weapon, armour) = buy_times(&mut b, 600);
-    let (weapon, armour) = (weapon.expect("a weapon"), armour.expect("armour"));
-    assert!(
-        (0.38..0.75).contains(&(armour - weapon)),
-        "weapon {weapon}, armour {armour}"
-    );
+    // A bot whose profile names no weapon its team can buy gives up at its seventh try and buys
+    // everything at once: which profile the bot gets follows from the frame it is added in.
+    let mut gave_up = 0;
+    for wait in 0..12 {
+        let mut b = bot_bench("300 0 36", "-300 0 36", 8);
+        let _ = b.server.console_command("mp_startmoney 16000");
+        b.step(wait);
+        let _ = b.server.console_command("bot_add_t");
+        let (weapon, armour) = buy_times(&mut b, 600);
+        let (weapon, armour) = (weapon.expect("a weapon"), armour.expect("armour"));
+        if weapon == armour {
+            gave_up += 1;
+            continue;
+        }
+        assert!(
+            (0.38..0.75).contains(&(armour - weapon)),
+            "weapon {weapon}, armour {armour}"
+        );
+        return;
+    }
+    panic!("no bot of {gave_up} bought a preferred weapon");
 }
 
 /// With every weapon forbidden a bot gives up at its seventh try and buys armour.

@@ -1836,11 +1836,18 @@ impl GameEntity for LightEnvironment {
             eng.set_cvar("sv_skycolor_g", &rgb[1].to_string());
             eng.set_cvar("sv_skycolor_b", &rgb[2].to_string());
         }
-        let angles = eng.ent(id).map_or(Vec3::ZERO, |v| v.angles);
-        let pitch = key_str(keys, "pitch").map(atof).unwrap_or(angles.x);
-        let yaw = angles.y;
+        // `pitch` writes `pev->angles.x` like any other key: an `angles` that comes later in the
+        // map takes it back (the sun of de_aztec stands at the horizon).
+        let mut angles = Vec3::ZERO;
+        for (key, value) in keys {
+            if key == "pitch" {
+                angles.x = atof(value);
+            } else {
+                cs_engine::mapents::apply_angle_key(&mut angles, key, value);
+            }
+        }
         // `CEnvLight::Spawn` (`0x10082930`): `pev->angles.x = -pitch; UTIL_MakeVectors(pev->angles);`
-        let (fwd, _, _) = cs_pm::pm::math::angle_vectors(Vec3::new(-pitch, yaw, 0.0));
+        let (fwd, _, _) = cs_pm::pm::math::angle_vectors(Vec3::new(-angles.x, angles.y, 0.0));
         eng.set_cvar("sv_skyvec_x", &fwd.x.to_string());
         eng.set_cvar("sv_skyvec_y", &fwd.y.to_string());
         eng.set_cvar("sv_skyvec_z", &fwd.z.to_string());

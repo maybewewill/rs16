@@ -146,6 +146,31 @@ fn atoi(value: &str) -> i32 {
     n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
+/// Sets `angles` from an `angles` or `angle` key; other keys are not its business. `angle` is
+/// what `ED_ParseEdict` (hw.dll `0x101e8c00`) makes `angles` of: up for -1, down for any other
+/// negative number, else the yaw, and the other two stay as an earlier key left them.
+pub fn apply_angle_key(angles: &mut Vec3, key: &str, value: &str) {
+    match key {
+        "angles" => {
+            if let Some(v) = parse_vec3(value) {
+                *angles = v;
+            }
+        }
+        "angle" => {
+            let Some(angle) = parse_number(value) else {
+                return;
+            };
+            if angle >= 0.0 {
+                angles.y = angle;
+            } else {
+                let pitch = if angle as i32 == -1 { -90.0 } else { 90.0 };
+                *angles = Vec3::new(pitch, 0.0, 0.0);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Writes the keys the engine understands into `vars`; a value that does not parse leaves its
 /// field at the default. Pairs are read as the game's `EntvarsKeyvalue` table does for the
 /// variables [`EntVars`] has: numbers like `atof` / `atoi`, vectors as three numbers. A key that
@@ -167,16 +192,8 @@ pub(crate) fn apply_keys(vars: &mut EntVars, keys: &[(String, String)]) {
     {
         vars.origin = origin;
     }
-    if let Some(angles) = get("angles").and_then(parse_vec3) {
-        vars.angles = angles;
-    } else if let Some(angle) = get("angle").and_then(parse_number) {
-        vars.angles = if angle == -1.0 {
-            Vec3::new(-90.0, 0.0, 0.0)
-        } else if angle == -2.0 {
-            Vec3::new(90.0, 0.0, 0.0)
-        } else {
-            Vec3::new(0.0, angle, 0.0)
-        };
+    for (key, value) in keys {
+        apply_angle_key(&mut vars.angles, key, value);
     }
     if let Some(v) = get("targetname") {
         vars.targetname = v.to_string();
@@ -405,7 +422,7 @@ mod tests {
     }
 
     #[test]
-    fn angle_is_used_only_without_a_valid_angles() {
+    fn angle_and_angles_count_in_the_order_of_the_map() {
         assert_eq!(
             vars_from(&[("angle", "45")]).angles,
             Vec3::new(0.0, 45.0, 0.0)
@@ -422,7 +439,16 @@ mod tests {
             vars_from(&[("angle", "45"), ("angles", "1 2 3")]).angles,
             Vec3::new(1.0, 2.0, 3.0)
         );
-        // A broken `angles` falls back to `angle`.
+        // The later key wins; `angle` keeps the pitch and the roll of an earlier `angles`.
+        assert_eq!(
+            vars_from(&[("angles", "1 2 3"), ("angle", "45")]).angles,
+            Vec3::new(1.0, 45.0, 3.0)
+        );
+        assert_eq!(
+            vars_from(&[("angles", "1 2 3"), ("angle", "-3")]).angles,
+            Vec3::new(90.0, 0.0, 0.0)
+        );
+        // A broken `angles` changes nothing.
         assert_eq!(
             vars_from(&[("angle", "45"), ("angles", "1 2")]).angles,
             Vec3::new(0.0, 45.0, 0.0)

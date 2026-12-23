@@ -2156,7 +2156,7 @@ mod tests {
             batches: Vec::new(),
         };
         // The trace of the engine takes a model whose first node is the last one for empty.
-        bsp.nodes.push(bsp.nodes[0].clone());
+        bsp.nodes.push(bsp.nodes[0]);
         let world = WorldCollision::from_bsp(&bsp);
         let eye = Vec3::ZERO;
 

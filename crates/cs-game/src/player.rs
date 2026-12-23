@@ -598,7 +598,7 @@ impl Player {
             random_seed: 0,
             next_suicide_time: 0.0,
             next_fullupdate: 0.0,
-            client_health: -1,
+            client_health: 0,
             last_hit_group: HITGROUP_GENERIC,
             high_damage: false,
             blast_vector: Vec3::ZERO,
@@ -902,7 +902,10 @@ fn spawn_on_connect(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     // `SendAmmoUpdate` tell the client every ammo count, zeros included (32 `AmmoX`).
     let init_global = g.init_hud_global;
     let now = eng.time() as f32;
+    let freeze = g.rules.is_freeze_period();
     if let Some(p) = g.players[usize::from(slot)].as_mut() {
+        // `Spawn` (mp.dll `0x100a044f`): shooting is allowed outside the freeze period.
+        p.can_shoot = !freeze;
         p.on_spawn_hud_extras(now);
         p.ammo_last = [-1; crate::weapons::MAX_AMMO_SLOTS];
         // `Precache` and `Spawn` (player.cpp:6178, 6030): `m_fInitHUD = TRUE`.
@@ -958,13 +961,13 @@ fn send_room_type(eng: &mut EngineApi<'_>, slot: u8) {
 /// player enters with no team, invisible, not solid and taking no damage, until it is spawned.
 /// With a `trigger_camera` that has a target it stands at the camera, looking at the target, with
 /// no view offset ([`intro::join_view`]); else it stands at the counter-terrorists' spawn point
-/// (the `GetPlayerSpawnSpot` of the original's no-camera path) with `v_angle` zero and the
-/// spot's angles, and keeps the view offset `VEC_VIEW`. It begins with the `Spawn()` of the
+/// (the `GetPlayerSpawnSpot` of the original's no-camera path) with `v_angle` zero, and keeps
+/// the view offset `VEC_VIEW`. It begins with the `Spawn()` of the
 /// original ([`spawn_on_connect`]).
 ///
-/// Known gaps: the original's no-camera path ends with `pev->angles = gpGlobals->v_forward`, a
-/// stale global (the last `MakeVectors`, a direction vector used as angles), which is not
-/// reproduced; the spot's angles stand. Like the original it keeps the player as a
+/// QUIRK kept: the no-camera path ends with `pev->angles = gpGlobals->v_forward` (mp.dll
+/// `0x10064550`), a direction used as angles: on an empty server the joiner looks 1 degree down
+/// along the x axis ([`GameState::view_forward`]). Like the original it keeps the player as a
 /// `MOVETYPE_NOCLIP` spectator with `models/player.mdl` while it looks at the menus (the golden
 /// capture of HLDS: `spectator`, `movetype 8` and the model index in its entity state).
 pub(crate) fn put_in_server(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
@@ -1926,7 +1929,11 @@ fn run_cmd_body(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, cmd: &Gold
     // match is over: `PreThink` returns after `PlayerThink` while `IsGameOver()`, so there is no
     // `JoiningThink`, and `PostThink` skips the fall damage).
     let game_over = g.rules.game_over();
-    // `PreThink` start: a button change is the player's movement (`m_fLastMovement`).
+    // `PreThink` start: `UTIL_MakeVectors(pev->v_angle)`.
+    if let Some(v) = eng.ent(eng.client_edict(slot)) {
+        g.view_forward = cs_pm::pm::math::angle_vectors(v.v_angle).0;
+    }
+    // A button change is the player's movement (`m_fLastMovement`).
     {
         let now = eng.time();
         if let Some(p) = g
@@ -2011,6 +2018,10 @@ fn run_cmd_body(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, cmd: &Gold
         return;
     }
     if !p.in_play() {
+        // `PreThink` has nothing more to do with a player that chooses a team, but the engine
+        // moves it like everybody: it flies through walls at `maxspeed` 1, its entity turns to
+        // where it looks and the step timer runs (recorded on HLDS).
+        pmove::run_pmove(g, eng, slot, &cmd_copy);
         return;
     }
     let alive = p.alive;

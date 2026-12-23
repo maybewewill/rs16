@@ -838,10 +838,12 @@ impl<G: GameDll> Server<G> {
     }
 
     /// The datagram of a client still signing on: its pending reliable data, if any. Unreliable
-    /// messages queued for it are dropped.
+    /// messages queued since its `spawn` wait for its first update.
     fn build_signon_packet(&mut self, slot: u8) -> Vec<u8> {
         let client = &mut self.clients[usize::from(slot)];
-        client.unreliable.clear();
+        if !client.state.is_in_game() {
+            client.unreliable.clear();
+        }
         client.chan.build_packet(&[])
     }
 
@@ -1432,6 +1434,28 @@ mod tests {
             if schema_name == "entity_state_player_t" && to.number == u16::from(viewer) + 1 {
                 marks.unset_mask(marks.entity_animtime_mask());
             }
+        }
+    }
+
+    #[test]
+    fn moves_run_from_the_spawn_command_on() {
+        // `SV_ParseMove` (hw.dll `0x1021b030`) does not wait for `sendents`.
+        let mut server = build_deterministic_server(false);
+        let cmd = cs_proto48::delta::GoldSrcUserCmd {
+            msec: 10,
+            buttons: IN_SCORE,
+            ..Default::default()
+        };
+        server.clients[8].budget.accrue(1.0);
+        for (stage, runs) in [
+            (crate::client::SignonStage::AwaitSendRes, false),
+            (crate::client::SignonStage::AwaitSpawn, false),
+            (crate::client::SignonStage::AwaitSendEnts, true),
+        ] {
+            server.clients[8].state = ClientState::Signon(stage);
+            server.handle_move(8, std::slice::from_ref(&cmd), 0, 0, 1);
+            let ran = server.clients[8].last_cmd.buttons == IN_SCORE;
+            assert_eq!(ran, runs, "{stage:?}");
         }
     }
 

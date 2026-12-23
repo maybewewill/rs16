@@ -241,6 +241,8 @@ fn entity(pairs: &[(&str, &str)]) -> Entity {
 /// `LinkUserMessages` of ReGameDLL `client.cpp` (read 2026-11-22), written out once more here,
 /// so a slip in the table of the game shows.
 const REGAMEDLL_ORDER: &[(&str, i8)] = &[
+    ("VoiceMask", 8),
+    ("ReqState", 0),
     ("CurWeapon", 3),
     ("Geiger", 1),
     ("Flashlight", 2),
@@ -323,9 +325,6 @@ const REGAMEDLL_ORDER: &[(&str, i8)] = &[
     ("HudTextArgs", -1),
     ("Account", 5),
     ("HealthInfo", 5),
-    ("VoiceMask", 8),
-    ("ReqState", 0),
-    ("Logo", 1),
 ];
 
 #[test]
@@ -394,7 +393,8 @@ fn usermsgs_registered_in_regamedll_order() {
 /// ReHLDS `sv_main.cpp`, read 2026-11-22; the golden capture of HLDS has none of them), and what
 /// it sent to everyone (`MSG_ALL`) stays: `TeamInfo` and `ScoreInfo` (player.cpp:6106, 6112), and
 /// then `ClientPutInServer`'s `#Game_connected` (`TextMsg`). They reach the joiner at the end of
-/// the frame of its `spawn` (`sv.reliable_datagram`), whatever the commands that follow send.
+/// the frame of its `spawn` (`sv.reliable_datagram`), after what its first commands, which run in
+/// that frame too, are answered.
 pub const SPAWN_ON_CONNECT: &[&str] = &["TeamInfo", "ScoreInfo"];
 
 /// What the first command's `PlayerPreThink` sends before `UpdateClientData`: the join menus
@@ -476,10 +476,10 @@ const FIRST_UPDATE: &[&str] = &[
     "AmmoX",
 ];
 
-/// What a joining client is sent up to the team menu, as ReGameDLL sends it: the `Spawn()` of
-/// `ClientPutInServer`, `#Game_connected`, the menus of the first command's `PreThink`, the first
-/// `UpdateClientData` (ResetHUD, InitHUD, the rules' `InitHUD`, Money, ..., RoundTime, HideWeapon,
-/// ...). Exact order, and the wire's `ClientData.weapons` has no `WEAPON_SUIT` bit before the
+/// What a joining client is sent up to the team menu, in the order HLDS sends it (recorded on 24
+/// maps): the menus of the first command's `PreThink`, the first `UpdateClientData` (ResetHUD,
+/// InitHUD, the rules' `InitHUD`, Money, ..., RoundTime, HideWeapon, ...), then what the `Spawn()`
+/// of `ClientPutInServer` sent to everyone and `#Game_connected`. Exact order, and the wire's `ClientData.weapons` has no `WEAPON_SUIT` bit before the
 /// player has joined (`PlayerSpawn` gives the suit, and it returns at once for a joiner).
 /// What the original client does with the round timer it is told here is not decided by this
 /// test (see the join-screen report).
@@ -492,10 +492,10 @@ fn join_hud_messages_as_regamedll() {
     let weapon_lists = all.iter().take_while(|n| *n == "WeaponList").count();
     assert_eq!(weapon_lists, cs_game::weapons::item_infos().len());
     let names = &all[weapon_lists..];
-    let mut expected: Vec<&str> = SPAWN_ON_CONNECT.to_vec();
-    expected.push("TextMsg");
-    expected.extend(FIRST_MENU);
+    let mut expected: Vec<&str> = FIRST_MENU.to_vec();
     expected.extend(FIRST_UPDATE);
+    expected.extend(SPAWN_ON_CONNECT);
+    expected.push("TextMsg");
     // The team menu is the second command's `PlayerThink`, after the first update.
     expected.push("VGUIMenu");
     assert_eq!(names[..expected.len()], *expected);
@@ -543,19 +543,11 @@ fn init_hud_sequence_as_regamedll() {
     // What `ClientPutInServer` sends to everyone survives the engine's clearing of the joiner's
     // own messages: `TeamInfo` and `ScoreInfo` of its `Spawn()`, and `#Game_connected` to
     // everyone, the newcomer included. They are the broadcast of the frame of its `spawn`, which
-    // the engine delivers at the end of it (`SV_UpdateToReliableMessages`). Then the client's
-    // first command runs (the engine runs the moves that follow `sendents` in the same packet, as
-    // ReHLDS runs them after `begin`): `PlayerPreThink` runs for every command, so the join menus
+    // the engine delivers at the end of it (`SV_UpdateToReliableMessages`). The client's first
+    // command runs before that (the moves in the packet of the `spawn` command count, without
+    // waiting for `sendents`): `PlayerPreThink` runs for every command, so the join menus
     // (`teams::pre_think`) and the first update (`UpdateClientData`, in `PreThink` too) come out
     // in it, the HUD once; the team menu is the second command's.
-    assert_eq!(
-        names[..SPAWN_ON_CONNECT.len()],
-        *SPAWN_ON_CONNECT,
-        "Spawn() of ClientPutInServer"
-    );
-    let names = &names[SPAWN_ON_CONNECT.len()..];
-    assert_eq!(names[0], "TextMsg");
-    let names = &names[1..];
     assert_eq!(
         names[..FIRST_MENU.len()],
         *FIRST_MENU,
@@ -567,19 +559,24 @@ fn init_hud_sequence_as_regamedll() {
         *FIRST_UPDATE,
         "the first player's HUD"
     );
+    let names = &names[FIRST_UPDATE.len()..];
     assert_eq!(
-        names[FIRST_UPDATE.len()],
-        "VGUIMenu",
-        "the second command's team menu"
+        names[..SPAWN_ON_CONNECT.len()],
+        *SPAWN_ON_CONNECT,
+        "Spawn() of ClientPutInServer"
     );
+    let names = &names[SPAWN_ON_CONNECT.len()..];
+    assert_eq!(names[0], "TextMsg");
+    let names = &names[1..];
+    assert_eq!(names[0], "VGUIMenu", "the second command's team menu");
     // The team menu, and the second `FlashBat 100` 0.2 s after the first (the golden capture of
     // HLDS has two).
     assert!(
-        names[FIRST_UPDATE.len()..]
+        names
             .iter()
             .all(|n| n == "ShowMenu" || n == "VGUIMenu" || n == "FlashBat")
     );
-    assert_eq!(names.iter().filter(|n| *n == "FlashBat").count(), 2);
+    assert_eq!(all.iter().filter(|n| *n == "FlashBat").count(), 2);
 
     let msgs = b.messages(0);
     let find = |name: &str| -> Vec<CsUserMsg> {
@@ -679,22 +676,23 @@ fn init_hud_sequence_as_regamedll() {
     assert_eq!(names.iter().filter(|n| *n == "InitHUD").count(), 1);
     assert_eq!(names.iter().filter(|n| *n == "ScoreInfo").count(), 4);
     // The newcomer's marks go to every player (`SetBombIcon` ends in `SetScoreboardAttributes`).
-    // The first one hears the `Spawn()` of the second's join (its mark, `TeamInfo`, `ScoreInfo`),
-    // the connect line (`#Game_connected`) and the mark of the second's first update.
+    // The first one hears the mark of the second's `Spawn()` and the mark of its first update,
+    // which are written to it at once, then what goes to everyone at the end of that frame: the
+    // `TeamInfo` and `ScoreInfo` of the `Spawn()` and the connect line (`#Game_connected`).
     assert_eq!(
         b.names_from(0, before),
         [
             "ScoreAttrib",
+            "ScoreAttrib",
             "TeamInfo",
             "ScoreInfo",
-            "TextMsg",
-            "ScoreAttrib"
+            "TextMsg"
         ]
     );
     assert_eq!(
         b.messages(0)
             .iter()
-            .rfind(|(name, _)| name != "VoiceMask" && name != "ReqState")
+            .rfind(|(name, _)| name == "ScoreAttrib")
             .unwrap()
             .1,
         CsUserMsg::ScoreAttrib {
@@ -844,12 +842,12 @@ fn health_and_armor_follow_the_player() {
     // A hit of 20 from the world: armor takes some, the health the rest; the HUD is told once.
     let before = b.messages(0).len();
     b.run(|game, eng| game.damage_player(eng, 0, None, 20.0, 1 << 1));
-    b.step(20);
+    b.step(150);
     let after: Vec<(String, CsUserMsg)> = b.messages(0).into_iter().skip(before).collect();
     let names: Vec<&str> = after.iter().map(|(n, _)| n.as_str()).collect();
     // The second `Damage` is the original's: the kinds the HUD was told (a bullet) differ from
     // those kept (a bullet is not a time-based kind), so it is sent once more, empty.
-    // The spawn is over two seconds old: `m_flgeigerDelay` is due, and the Geiger counter tells
+    // By now the spawn is over two seconds old: `m_flgeigerDelay` is due, and the Geiger counter tells
     // the client its starting range (1000 / 4 against the 1000 it was never told).
     // `HealthInfo` of the changed health goes to the own team (itself included), at the end of
     // `UpdateClientData`s health block order: after the `Damage` that follows the `Battery`.

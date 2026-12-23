@@ -63,15 +63,15 @@ const NORMAL_PITCH: u8 = 100;
 pub enum MsgDest {
     /// The reliable stream of one slot, whatever stage its sign-on is in.
     One(u8),
-    /// The unreliable queue of one slot, which must be `Active`.
+    /// The unreliable queue of one slot, which must be in the game (past `spawn`).
     OneUnreliable(u8),
     /// The reliable stream of every client in the game (past `spawn`) at the end of the frame
     /// (`MSG_ALL`, `sv.reliable_datagram`): what the game sends to single clients in the same
     /// frame comes first.
     All,
-    /// The unreliable queue of every non-fake `Active` client. Appended directly at emission time
-    /// so chronological ordering relative to [`MsgDest::OneUnreliable`] is preserved (`sv.datagram`
-    /// delivery order).
+    /// The unreliable queue of every client in the game at the end of the frame (`MSG_BROADCAST`,
+    /// `sv.datagram`): what went to single clients, sounds and effects of the same frame come
+    /// first, whatever the order they were sent in.
     Broadcast,
     /// The unreliable queue of every `Active` client in the potentially visible set of the
     /// point, as `SV_Multicast` with `MSG_FL_PVS` (ReHLDS `sv_main.cpp`, read 2026-11-21): a
@@ -163,7 +163,7 @@ impl EngineApi<'_> {
 
     /// [`send`](Self::send), skipping the client `except` where the destination is the
     /// unreliable queue of many (`SV_Multicast` with `MSG_FL_ONE` skips `host_client`, ReHLDS
-    /// `rehlds/engine/sv_main.cpp`, read 2026-11-22). Only `Broadcast` and `Pas` honour it; the
+    /// `rehlds/engine/sv_main.cpp`, read 2026-11-22). Only `Pas` honours it; the
     /// other destinations are not used with it.
     fn send_except(&mut self, dest: MsgDest, bytes: &[u8], except: Option<usize>) {
         if bytes.is_empty() || bytes.len() > MAX_SEND_BYTES {
@@ -188,11 +188,7 @@ impl EngineApi<'_> {
                 if self.outbox.discard_direct == Some(slot) {
                     return;
                 }
-                if self
-                    .clients
-                    .get(slot)
-                    .is_some_and(|c| c.state == ClientState::Active)
-                {
+                if self.clients.get(slot).is_some_and(|c| c.state.is_in_game()) {
                     self.outbox.push_unreliable(slot, bytes);
                 }
             }
@@ -200,13 +196,7 @@ impl EngineApi<'_> {
             // the clients in the game at the end of the frame (ReHLDS `sv_main.cpp`, read
             // 2026-11-22), after the messages sent to single clients during the frame.
             MsgDest::All => self.outbox.push_reliable_all(bytes),
-            MsgDest::Broadcast => {
-                for (slot, view) in self.clients.iter().enumerate() {
-                    if view.state == ClientState::Active && !view.fake && Some(slot) != except {
-                        self.outbox.push_unreliable(slot, bytes);
-                    }
-                }
-            }
+            MsgDest::Broadcast => self.outbox.push_unreliable_all(bytes),
             MsgDest::Pvs(point) => self.send_in_pvs(point, bytes),
             MsgDest::Pas(point) => {
                 // `SV_Multicast` with `MSG_FL_PAS` (`rehlds/engine/sv_main.cpp`, read
@@ -219,7 +209,7 @@ impl EngineApi<'_> {
                 }
                 let row = self.map.pas_row(point);
                 for slot in 0..self.clients.len() {
-                    if self.clients[slot].state != ClientState::Active || Some(slot) == except {
+                    if !self.clients[slot].state.is_in_game() || Some(slot) == except {
                         continue;
                     }
                     let origin = self
@@ -259,7 +249,7 @@ impl EngineApi<'_> {
             None
         };
         for slot in 0..self.clients.len() {
-            if self.clients[slot].state != ClientState::Active {
+            if !self.clients[slot].state.is_in_game() {
                 continue;
             }
             let origin = self
@@ -284,6 +274,16 @@ impl EngineApi<'_> {
         for slot in 0..self.clients.len() {
             if self.clients[slot].state.is_in_game() && Some(slot) != except {
                 self.outbox.push_reliable(slot, bytes);
+            }
+        }
+    }
+
+    /// The same with `reliable` clear, as on a server with one slot: straight into the clients'
+    /// datagrams.
+    fn send_unreliable_to_active(&mut self, bytes: &[u8], except: Option<usize>) {
+        for slot in 0..self.clients.len() {
+            if self.clients[slot].state.is_in_game() && Some(slot) != except {
+                self.outbox.push_unreliable(slot, bytes);
             }
         }
     }
@@ -423,7 +423,7 @@ impl EngineApi<'_> {
             }
             MsgDest::Broadcast | MsgDest::Pvs(_) | MsgDest::Pas(_) => {
                 for slot in 0..self.clients.len() {
-                    if self.clients[slot].state == ClientState::Active
+                    if self.clients[slot].state.is_in_game()
                         && self.client_supports_mods(slot as u8)
                     {
                         self.outbox.push_unreliable(slot, bytes);
@@ -795,7 +795,7 @@ impl EngineApi<'_> {
         } else if self.clients.len() > 1 {
             self.send_reliable_to_active(w.as_slice(), except);
         } else {
-            self.send_except(MsgDest::Broadcast, w.as_slice(), except);
+            self.send_unreliable_to_active(w.as_slice(), except);
         }
         true
     }
@@ -958,7 +958,7 @@ mod tests {
             outbox.reliable_all.as_slice().is_empty(),
             "non-spawning emit_ambient_sound must use unreliable Broadcast, not reliable All"
         );
-        assert_eq!(outbox.unreliable[0].as_slice(), &want[..]);
+        assert_eq!(outbox.unreliable_all.as_slice(), &want[..]);
     }
 
     #[test]
@@ -1003,7 +1003,7 @@ mod tests {
         ));
         assert!(!outbox.init.as_slice().is_empty());
         assert!(outbox.reliable_all.as_slice().is_empty());
-        assert!(outbox.unreliable[0].as_slice().is_empty());
+        assert!(outbox.unreliable_all.as_slice().is_empty());
 
         // Runtime update (e.g. `SND_CHANGE_VOL` during `ramp_think`) goes to unreliable
         // `MsgDest::Broadcast`, never reliable `MsgDest::All`.
@@ -1022,7 +1022,7 @@ mod tests {
         );
         assert!(eng.emit_ambient_sound(ent, Vec3::ZERO, "ambience/hum.wav", 0.25, 0.8, 0x20, 100,));
         assert!(outbox.reliable_all.as_slice().is_empty());
-        assert!(!outbox.unreliable[0].as_slice().is_empty());
+        assert!(!outbox.unreliable_all.as_slice().is_empty());
     }
 
     #[test]

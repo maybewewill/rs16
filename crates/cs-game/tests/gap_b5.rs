@@ -846,7 +846,7 @@ fn gap_074_amxx_setters_send_the_hud_and_scoreboard_messages() {
         hooks.set_user_deaths(1, eng, 7, true);
         hooks.set_user_deaths(1, eng, 9, false);
     });
-    b.step(2);
+    b.step(8);
     let msgs = b.messages();
     assert!(
         msgs.iter().any(|m| matches!(

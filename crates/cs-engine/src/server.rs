@@ -840,7 +840,7 @@ impl<G: GameDll> Server<G> {
         let Some(client) = self.clients.get_mut(usize::from(slot)) else {
             return;
         };
-        if client.state != ClientState::Active || client.movevars.as_ref() == Some(&current) {
+        if !client.state.is_in_game() || client.movevars.as_ref() == Some(&current) {
             return;
         }
         if client.movevars.is_some() {
@@ -1410,6 +1410,7 @@ impl<G: GameDll> Server<G> {
                 self.replay_svc_packets.push(pkt.into_bytes());
             }
         }
+        self.flush_datagram();
         if self.outbox.reliable_all.is_empty() {
             return;
         }
@@ -1428,6 +1429,25 @@ impl<G: GameDll> Server<G> {
         }
         // The cap applies to what stays unacknowledged.
         self.drain_outbox();
+    }
+
+    /// The other half of `SV_UpdateToReliableMessages` (hw.dll `0x1020f410`): `sv.datagram`,
+    /// behind what the client's own datagram holds, and not at all where it has no room for it.
+    fn flush_datagram(&mut self) {
+        if self.outbox.unreliable_all.is_empty() {
+            return;
+        }
+        let bytes = std::mem::replace(&mut self.outbox.unreliable_all, MsgWriter::new());
+        for client in &mut self.clients {
+            if !client.state.is_in_game() || client.fake {
+                continue;
+            }
+            if client.unreliable.len() + bytes.len() >= crate::frame::MAX_DATAGRAM {
+                self.net_stats.unreliable_dropped += 1;
+            } else {
+                client.unreliable.extend_from_slice(bytes.as_slice());
+            }
+        }
     }
 
     /// `SV_CleanupEnts` (ReHLDS `sv_main.cpp`, read 2026-11-22), the end of

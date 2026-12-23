@@ -215,7 +215,7 @@ impl GameEntity for EscapeZone {
 /// an observer is not one. There is no further `alive` or `escaped` test in the retail touches
 /// (a dead player is `SOLID_NOT` and is never touched; the VIP is made to disappear at its
 /// escape).
-fn touching_player(g: &GameState, eng: &EngineApi<'_>, other: EdictId) -> Option<usize> {
+pub(crate) fn touching_player(g: &GameState, eng: &EngineApi<'_>, other: EdictId) -> Option<usize> {
     let slot = player_slot(g, eng, other)?;
     eng.ent(other)
         .is_some_and(|v| v.flags & FL_SPECTATOR == 0)

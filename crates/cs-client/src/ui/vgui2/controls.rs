@@ -1239,9 +1239,19 @@ pub fn draw_tracker_text_entry_rect(
             )
             .x
     };
+    // Text that is longer than the field loses letters at its start, so that the caret stays in sight.
+    let caret = cursor_char_idx.unwrap_or(0).min(char_count);
+    let caret_x = prefix_w(rt, caret);
+    let mut first = 0;
+    let mut hidden = 0.0;
+    while first < caret && caret_x - hidden > text_rect.width() - 1.0 {
+        first += 1;
+        hidden = prefix_w(rt, first);
+    }
+    let start_x = text_rect.left() - hidden;
     if let Some((s0, s1)) = sel_char_range {
-        let x0 = (text_rect.left() + prefix_w(rt, s0)).round();
-        let x1 = (text_rect.left() + prefix_w(rt, s1)).round();
+        let x0 = (start_x + prefix_w(rt, s0)).round();
+        let x1 = (start_x + prefix_w(rt, s1)).round();
         let sel_r = Rect::from_min_max(
             Pos2::new(x0.max(text_rect.left()), (r.top() + 3.0).round()),
             Pos2::new(x1.min(text_rect.right()), (r.bottom() - 3.0).round()),
@@ -1260,16 +1270,16 @@ pub fn draw_tracker_text_entry_rect(
         "Default",
         tc.screen_h,
         text_rect,
-        &shown,
+        &shown.chars().skip(first).collect::<String>(),
         tc.palette.base_text,
         TextAlignment::West,
         false,
         tc.scale,
     );
-    if let Some(ci) = cursor_char_idx {
+    if cursor_char_idx.is_some() {
         let blink_on = ((tc.ctx.input(|i| i.time) * 2.0) as u64).is_multiple_of(2);
         if blink_on {
-            let cx = (text_rect.left() + prefix_w(rt, ci))
+            let cx = (start_x + caret_x)
                 .clamp(text_rect.left(), text_rect.right() - 1.0)
                 .round();
             ui.painter().rect_filled(

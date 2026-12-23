@@ -761,6 +761,11 @@ fn a_second_weapon_of_a_class_gives_its_ammo_to_the_first() {
         ("classname", "weapon_ak47"),
         ("origin", "900 0 0"),
     ])]);
+    // The map has no floor: without this the rifle falls out of the world.
+    let world = of_class(&mut b, "weapon_ak47");
+    b.run(move |_, eng| {
+        eng.ent_mut(world[0]).unwrap().movetype = cs_engine::consts::MOVETYPE_NONE;
+    });
     join(&mut b, 0, 1, 1);
     b.step(5);
     set_money(&mut b, 16000);

@@ -294,6 +294,8 @@ fn name_change_is_broadcast_sanitized_and_rate_limited() {
     let mut a = joined(&mut h, "A", &mut []);
     let mut b = joined(&mut h, "B", &mut [&mut a]);
     let slot_a = slot_of(&a);
+    // Its own join told about A less than a second ago.
+    h.step(&mut [&mut a, &mut b], 100);
 
     a.send_stringcmd("setinfo name  X\x01Y ");
     h.step(&mut [&mut a, &mut b], 20);
@@ -479,7 +481,8 @@ fn sendinfo_time_spaces_userinfo_broadcasts_by_one_second() {
     let mut h = Harness::new(4);
     let mut a = joined(&mut h, "A", &mut []);
     let mut b = joined(&mut h, "B", &mut [&mut a]);
-    h.step(&mut [&mut a, &mut b], 20);
+    // The joins have told about both players.
+    h.step(&mut [&mut a, &mut b], 120);
     let slot_a = slot_of(&a);
     let updates_before = opcodes(&b, svc::UPDATEUSERINFO);
 

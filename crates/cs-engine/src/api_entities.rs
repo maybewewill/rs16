@@ -260,18 +260,18 @@ impl EngineApi<'_> {
             .strip_prefix('*')
             .and_then(|n| n.parse::<usize>().ok())
             .and_then(|n| self.map.collision()?.model_bounds(n));
+        // The loaded model bounds already carry the one-unit spread of `Mod_LoadSubmodels`.
+        let (mins, maxs) = bounds.unwrap_or_else(|| self.precache.sprite_bounds(index));
         let Some(vars) = self.edicts.get_mut(id).map(|e| &mut e.vars) else {
             return false;
         };
         vars.model = name.to_string();
         vars.modelindex = index;
-        if let Some((mins, maxs)) = bounds {
-            // The loaded model bounds already carry the one-unit spread of `Mod_LoadSubmodels`.
-            vars.mins = mins;
-            vars.maxs = maxs;
-            vars.size = maxs - mins;
-        }
-        // `PF_setmodel_I`: `SetMinMaxSize` for a brush model, then `SV_LinkEdict`.
+        // `PF_setmodel_I` (hw.dll `0x101e6b90`): the entity takes the box of its model, whatever
+        // kind it is, and is linked.
+        vars.mins = mins;
+        vars.maxs = maxs;
+        vars.size = maxs - mins;
         self.link_entity(id, false);
         true
     }
@@ -1104,8 +1104,11 @@ mod tests {
             (v.model.as_str(), v.modelindex),
             ("models/barney.mdl", index)
         );
-        // Not a brush model: the size is left alone.
-        assert_eq!(v.mins, Vec3::splat(-1.0));
+        // A studio model has no box of its own.
+        assert_eq!(
+            (v.mins, v.maxs, v.size),
+            (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO)
+        );
 
         let shot = eng.precache_sound("weapons/shot.wav").unwrap();
         assert_eq!(eng.sound_index("WEAPONS/SHOT.WAV"), Some(shot));

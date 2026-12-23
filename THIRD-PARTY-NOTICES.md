@@ -488,3 +488,11 @@ https://datatracker.ietf.org/ipr/1526/
 | Crate | License | Use |
 |---|---|---|
 | `winsafe` 0.0.29 (Windows only) | MIT | `GetCursorPos`, `SetCursorPos`, `GetClipCursor` and `ClipCursor` for mouse look (`crates/cs-client/src/win_mouse.rs`). |
+
+## Folder dialog of the launcher (`cs16-launcher`)
+
+| Crate | License | Use |
+|---|---|---|
+| `rfd` 0.18 (native only) | MIT | The system's folder dialog and the message box when no window can be opened (`crates/cs-client/src/bin/cs16-launcher/main.rs`). |
+| `pollster` 1.0 (by `rfd`, Linux only) | MIT OR Apache-2.0 | Waits for the answer of the desktop portal. |
+| `objc2-uniform-type-identifiers` 0.3 (by `rfd`, macOS only) | Zlib OR Apache-2.0 OR MIT | Bindings of the macOS dialog. |

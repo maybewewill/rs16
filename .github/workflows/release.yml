@@ -103,7 +103,7 @@ jobs:
           STAGE="release-stage/${NAME}"
           mkdir -p "${STAGE}/mods/std" "${STAGE}/mods/community" "${STAGE}/mods/gamemodes" "${STAGE}/mods/packages" "${STAGE}/docs" "${STAGE}/configs" "${STAGE}/sdk"
 
-          for bin in cs-client cs-server cs-hltv cs-master cs-relay cs-probe; do
+          for bin in cs16-launcher cs-client cs-server cs-hltv cs-master cs-relay cs-probe; do
             cp "target/${TARGET}/release/${bin}${EXT}" "${STAGE}/"
           done
 

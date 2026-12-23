@@ -27,10 +27,11 @@ fn cmd(msec: u8) -> GoldSrcUserCmd {
 #[test]
 fn connected_player_waits_unassigned() {
     let mut b = Bench::stub(stub_spawns());
-    let (player, v, moved) = b.run(|game, eng| {
+    let (player, before, v) = b.run(|game, eng| {
         let id = eng.client_edict(0);
-        let before = eng.ent(id).unwrap().origin;
-        // A command of an unassigned player moves nothing; neither does a stray `kill`.
+        let before = eng.ent(id).unwrap().clone();
+        // The commands of an unassigned player go through the movement code like everybody's, at
+        // `maxspeed` 1; a stray `kill` does nothing.
         let walk = GoldSrcUserCmd {
             msec: 10,
             forwardmove: 250.0,
@@ -40,11 +41,7 @@ fn connected_player_waits_unassigned() {
         game.client_command(eng, 0, &["kill".to_string()]);
         game.client_command(eng, 0, &[]);
         let v = eng.ent(id).unwrap().clone();
-        (
-            game.state().players[0].clone(),
-            v.clone(),
-            v.origin != before,
-        )
+        (game.state().players[0].clone(), before, v)
     });
     let p = player.expect("the player entered the game");
     assert_eq!(p.team, Team::Unassigned);
@@ -60,14 +57,18 @@ fn connected_player_waits_unassigned() {
     assert_eq!(v.deadflag, DEAD_DEAD);
     assert_ne!(v.flags & FL_CLIENT, 0);
     assert_ne!(v.flags & FL_SPECTATOR, 0);
-    assert!(!moved);
+    let drift = v.origin.distance(before.origin);
+    assert!(drift <= 0.0101, "{drift} units in 10 ms");
     // It stands at a counter-terrorist spawn point (the last of the list, see
-    // `a_player_without_a_team_stands_at_the_next_or_the_last_counter_terrorist_point`), looking
-    // where the point looks, with the standing view offset.
-    assert_eq!(v.origin, Vec3::new(300.0, 0.0, 1.0));
-    // `v_angle` is zero at the join (`ClientPutInServer`: the spawn-point path leaves it); the
-    // probe takes the forced view (`svc_setangle`) only with the update after this frame.
-    assert_eq!((v.angles.y, v.v_angle), (90.0, Vec3::ZERO));
+    // `a_player_without_a_team_stands_at_the_next_or_the_last_counter_terrorist_point`), with the
+    // standing view offset. Its first angles were `gpGlobals->v_forward` (mp.dll `0x10064550`),
+    // which the client took for its view: (1, 0, 0), sent in 16 bits.
+    assert!((before.v_angle - Vec3::X).length() < 0.001);
+    // The movement code turns the entity with the view, a third of the pitch the other way.
+    let third = Vec3::new(before.v_angle.x / -3.0, 0.0, 0.0);
+    assert!((before.angles - third).length() < 0.001);
+    // The command above looked straight ahead.
+    assert_eq!(v.angles, Vec3::ZERO);
     assert_eq!(v.view_ofs.z, 17.0);
     // Nobody else is in the game.
     assert!(b.server.game().game.state().players[1].is_none());
@@ -805,7 +806,7 @@ fn the_death_of_the_bomb_carrier_sends_the_fov_and_the_weapons_again() {
         b.step(20);
         b.probe.clear_messages();
         b.run(|game, eng| game.client_command(eng, 0, &["kill".to_string()]));
-        b.step(3);
+        b.step(8);
         let got: Vec<CsUserMsg> = b
             .messages()
             .into_iter()

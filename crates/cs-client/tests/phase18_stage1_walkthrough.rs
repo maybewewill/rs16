@@ -1014,6 +1014,14 @@ fn step5_audio_1to1_footsteps_and_5004_events() {
         &[("mp_startmoney", "16000"), ("mp_freezetime", "0")],
     );
     join_team_and_spawn(&mut game, &mut view, 2, 1);
+    // Nobody moves in the first seconds of a map (`maxspeed` 1).
+    for _ in 0..300 {
+        let still = make_cmd(Vec3::ZERO, 0.0, 0.0, 0, 10);
+        let _ = step_with_view(&mut game, &mut view, Vec3::ZERO, still);
+        if (game.connection().client_data()).is_some_and(|d| d.maxspeed > 1.0) {
+            break;
+        }
+    }
 
     // Clear initial spawn sounds.
     let _ = game.connection_mut().fx_mut().sounds.drain();

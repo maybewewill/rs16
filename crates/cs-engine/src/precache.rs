@@ -1,6 +1,7 @@
 //! Precache tables: the model, sound and generic file names the network
 //! protocol refers to by index.
 
+use glam::Vec3;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -66,6 +67,8 @@ pub struct PrecacheTables {
     studio_by_name: HashMap<String, Arc<StudioPoseData>>,
     /// Frame counts read from `.spr` headers (`IDSP` `numframes`), by model index.
     sprite_frames: HashMap<u16, u32>,
+    /// Half the width and half the height of each sprite (`Mod_LoadSpriteModel`), by model index.
+    sprite_half: HashMap<u16, (f32, f32)>,
     /// The files the clients must not have changed (`g_psv.consistency_data`).
     forced: Vec<(String, ForceUnmodified)>,
 }
@@ -119,6 +122,7 @@ impl PrecacheTables {
             studio: HashMap::new(),
             studio_by_name: HashMap::new(),
             sprite_frames: HashMap::new(),
+            sprite_half: HashMap::new(),
             forced: Vec::new(),
         }
     }
@@ -262,6 +266,14 @@ impl PrecacheTables {
             .unwrap_or(1)
     }
 
+    /// `model_t::mins` and `maxs` of a model that is not a brush model: half the size of a sprite
+    /// on each side (`Mod_LoadSpriteModel`, hw.dll `0x10240d70`), nothing for a studio model.
+    pub fn sprite_bounds(&self, index: u16) -> (Vec3, Vec3) {
+        let (w, h) = self.sprite_half.get(&index).copied().unwrap_or_default();
+        let half = Vec3::new(w, w, h);
+        (-half, half)
+    }
+
     /// `Mod_LoadStudioModel` for the pose data the traces use, plus `.spr` header frame count
     /// (`IDSP` `numframes`): reads and parses each file once per index. A file that cannot be
     /// read or parsed is reported and traced as a box.
@@ -279,8 +291,12 @@ impl PrecacheTables {
                 && bytes.len() >= 32
                 && &bytes[0..4] == b"IDSP"
             {
-                let frames = i32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
-                self.sprite_frames.insert(index, frames.max(1) as u32);
+                let int = |at: usize| {
+                    i32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+                };
+                self.sprite_frames.insert(index, int(28).max(1) as u32);
+                let half = ((int(20) / 2) as f32, (int(24) / 2) as f32);
+                self.sprite_half.insert(index, half);
             }
             return;
         }

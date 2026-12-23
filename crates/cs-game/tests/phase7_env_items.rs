@@ -212,7 +212,9 @@ fn sound_entities_ambient_speaker_and_soundent() {
             0.0,
         );
     });
-    b.step(35);
+    // The first think of an `env_sound` comes up to 0.5 s after its spawn, and the engine names
+    // the client to look at every 0.1 s.
+    b.step(80);
 
     let got_ambient_or_pa = b
         .probe

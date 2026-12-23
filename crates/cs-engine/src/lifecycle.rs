@@ -181,7 +181,10 @@ impl<G: GameDll> Server<G> {
         let mut reconnect = MsgWriter::new();
         write_svc_stufftext(&mut reconnect, "reconnect\n");
         let now = self.real_time;
-        for (i, client) in self.clients.iter_mut().filter(|c| !c.is_free()).enumerate() {
+        for (i, client) in self.clients.iter_mut().enumerate() {
+            if client.is_free() {
+                continue;
+            }
             client.restart_signon(now);
             client.chan.write_reliable(reconnect.as_slice());
             if let Some(t) = self.next_pings_at.get_mut(i) {

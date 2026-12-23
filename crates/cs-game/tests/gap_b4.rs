@@ -345,12 +345,14 @@ fn gap_061_registry_is_the_85_message_table_of_build_10210() {
         .iter()
         .map(|d| (d.name.clone(), d.id, d.size))
         .collect();
-    assert_eq!(ours.len(), 85);
+    assert_eq!(ours.len(), 84);
     assert_eq!(ours, theirs, "the game and the wire share one table");
     let id = |name: &str| ours.iter().find(|(n, ..)| n == name).map(|t| t.1);
-    assert_eq!(id("VoiceMask"), Some(USERMSG_BASE_ID + 82));
-    assert_eq!(id("ReqState"), Some(USERMSG_BASE_ID + 83));
-    assert_eq!(id("Logo"), Some(USERMSG_BASE_ID + 84));
+    // The voice manager registers its two before `LinkUserMessages`; there is no `Logo`.
+    assert_eq!(id("VoiceMask"), Some(USERMSG_BASE_ID));
+    assert_eq!(id("ReqState"), Some(USERMSG_BASE_ID + 1));
+    assert_eq!(id("CurWeapon"), Some(USERMSG_BASE_ID + 2));
+    assert_eq!(id("Logo"), None);
     // `GoingToGuard*` are BotChatter event names in the retail DLL, not user messages.
     assert!(ours.iter().all(|(n, ..)| !n.starts_with("GoingToGuard")));
 }
@@ -396,8 +398,8 @@ fn gap_061_vban_and_vmodenable_drive_req_state_and_voice_mask() {
             .filter(|m| matches!(m, SvcMessage::UserMsg { name, .. } if name == "ReqState"))
             .count()
     };
-    // The client core says `VModEnable` by itself as soon as it is in the game, so whether an
-    // update of the masks (0.3 s) finds the question open depends on when it joined.
+    // Nobody is asked while it has yet to pick a team (`UpdateMasks` skips who is not
+    // `IsPlayer`), and by then the client core has said `VModEnable` by itself.
     let asked = (0..10).any(|n| {
         let mut b = MultiBench::new(4, Vec::new());
         b.step(100 + 3 * n);
@@ -407,7 +409,7 @@ fn gap_061_vban_and_vmodenable_drive_req_state_and_voice_mask() {
             .iter()
             .any(|m| matches!(m, SvcMessage::UserMsg { name, .. } if name == "ReqState"))
     });
-    assert!(asked, "the server asks the client for VModEnable");
+    assert!(!asked, "no question before a team is picked");
     // The client bans slot 2.
     b.probes[a].core_mut().voice_bans_changed(0x4);
     b.step(80);

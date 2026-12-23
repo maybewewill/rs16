@@ -237,7 +237,7 @@ fn kill_reward_and_teamkill_penalty() {
     // An enemy killed: 300, flashing.
     b.probe.clear_messages();
     hurt(&mut b, 1, Some(0));
-    b.step(2);
+    b.step(8);
     assert_eq!(money(&b, 0), 5300);
     assert!(money_msgs(&b).contains(&(5300, true)));
     assert_eq!(
@@ -251,7 +251,7 @@ fn kill_reward_and_teamkill_penalty() {
     // A teammate killed: -3300, the kill counted, the warning on the killer's screen.
     b.probe.clear_messages();
     hurt(&mut b, 2, Some(0));
-    b.step(2);
+    b.step(8);
     assert_eq!(money(&b, 0), 2000);
     assert!(money_msgs(&b).contains(&(2000, true)));
     assert!(said(&b, 4, "#Killed_Teammate"));

@@ -135,13 +135,14 @@ fn player_rides_func_plat_and_func_train() {
         ("classname", "path_corner"),
         ("targetname", "p1"),
         ("target", "p2"),
-        ("origin", "0 0 0"),
+        // The middle of the train, which is 16 units high, its top at 0.
+        ("origin", "0 0 -8"),
     ]));
     train_ents.push(entity(&[
         ("classname", "path_corner"),
         ("targetname", "p2"),
         ("target", "p1"),
-        ("origin", "300 0 0"),
+        ("origin", "300 0 -8"),
     ]));
     train_ents.push(entity(&[
         ("classname", "func_train"),
@@ -159,12 +160,25 @@ fn player_rides_func_plat_and_func_train() {
             Vec3::new(-64.0, -64.0, -16.0),
             Vec3::new(64.0, 64.0, 0.0),
         );
-        eng.set_origin(id, Vec3::ZERO);
         game.spawn_player(eng, 0, Team::Ct, 0);
         game.end_freeze_period(eng);
-        game.place_player(eng, 0, Vec3::new(0.0, 0.0, 36.0));
+        // Out of the way of the train.
+        game.place_player(eng, 0, Vec3::new(0.0, 400.0, 36.0));
         id
     });
+    // The train started by itself at the map start: the player gets on when it leaves `p1`.
+    let boarded = (0..600).any(|_| {
+        tb.run(move |game, eng| {
+            let train = eng.ent(train_id).unwrap();
+            let leaves = train.origin.x.abs() < 8.0 && train.velocity.x > 0.0;
+            if leaves {
+                let top = train.origin + Vec3::new(0.0, 0.0, 36.0);
+                game.place_player(eng, 0, top);
+            }
+            leaves
+        })
+    });
+    assert!(boarded, "func_train should come back to its first corner");
     tb.step(50);
     let (train_x, rider_x) = tb.run(move |_, eng| {
         (

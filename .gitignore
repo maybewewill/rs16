@@ -1,6 +1,7 @@
 /target
 /dist
 /config.cfg
+/launcher.cfg
 /.superpowers/
 *.log
 *.png

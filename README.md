@@ -75,7 +75,13 @@ cargo run --release -p cs-server -- \
 
 Download from [Releases](https://github.com/maybewewill/cs16-rs/releases) or build with Rust `1.100.0`:
 
+The easiest way in is the launcher: start `cs16-launcher`, choose the folder of your Counter-Strike 1.6 (Steam installs are found by themselves) and press **Play**. It lies next to `cs-client` and starts it.
+
 ```bash
+# Build the game and the launcher, then start the launcher
+cargo build --release -p cs-client
+cargo run --release -p cs-client --bin cs16-launcher
+
 # 5v5 Instant Demo on dm_rusthouse (no Steam files needed)
 cargo run --release -p cs-client -- --demo
 

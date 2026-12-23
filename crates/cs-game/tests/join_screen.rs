@@ -153,9 +153,9 @@ fn camera_without_a_target_gives_no_view() {
     let mut b = Bench::with_config(map, config("x"), &[], true);
     let at_join = view(&mut b);
     assert_eq!(at_join.origin, Vec3::new(300.0, 0.0, 1.0));
-    // `v_angle` is zero at the join; the probe has taken the forced view (`svc_setangle` of the
-    // spot's angles) by now, as a client does, and sends its commands looking that way.
-    assert_eq!(at_join.v_angle, at_join.angles);
+    // `v_angle` is zero at the join; the probe has taken the forced view (`svc_setangle` of
+    // `gpGlobals->v_forward`) by now, as a client does, and sends its commands looking that way.
+    assert_eq!(at_join.v_angle, Vec3::new(0.999_755_86, 0.0, 0.0));
     assert_eq!(at_join.view_ofs.z, 17.0);
     b.idle_cmds = true;
     b.step(5);
@@ -166,8 +166,9 @@ fn camera_without_a_target_gives_no_view() {
 
 #[test]
 fn no_camera_join_path_unchanged() {
-    // A map with no `trigger_camera`: the counter-terrorists' last spawn point, its angles,
-    // the standing view offset, and no camera ever.
+    // A map with no `trigger_camera`: the counter-terrorists' last spawn point, the standing
+    // view offset, and no camera ever. The angles are `gpGlobals->v_forward`, (1, 0, 0) on an
+    // empty server: HLDS sends `svc_setangle` 0.99975586 0 0 (1 degree in 16 bits).
     let mut b = Bench::with_config(
         ServerMap::stub_with_entities("test", stub_spawns()),
         config("x"),
@@ -178,12 +179,12 @@ fn no_camera_join_path_unchanged() {
     b.step(5);
     let v = view(&mut b);
     assert_eq!(v.origin, Vec3::new(300.0, 0.0, 1.0));
-    // The spot's angles (the forced view below). `v_angle` is not asserted: it is zero until the
-    // probe's first command and then whatever that command looks along, which depends on how
-    // many frames sign-on took.
-    assert_eq!(v.angles.y, 90.0);
+    // Not the spot's angles. `v_angle` is not asserted: it is zero until the probe's first
+    // command and then whatever that command looks along, which depends on how many frames
+    // sign-on took.
+    assert_eq!(v.angles.y, 0.0);
+    assert_eq!(forced_view(&b), Some(Vec3::new(0.999_755_86, 0.0, 0.0)));
     assert_eq!(v.view_ofs, Vec3::new(0.0, 0.0, 17.0));
-    assert_eq!(forced_view(&b), Some(v.angles));
     assert!(!v.has_camera);
     b.step(700);
     let later = view(&mut b);

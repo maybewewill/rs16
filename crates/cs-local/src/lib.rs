@@ -1679,8 +1679,19 @@ mod tests {
             initial_cvars: vec![("sv_alltalk".to_string(), "1".to_string())],
             ..LocalOptions::repeatable()
         };
-        let mut local = LocalGame::start_with_map(ServerMap::stub("de_dust2"), None, &opts)
-            .expect("host signs on");
+        // A team has no more places than the map has spawn points for it.
+        let entity = |classname: &str, origin: &str| {
+            cs_assets::bsp::Entity::from_pairs([("classname", classname), ("origin", origin)])
+        };
+        let map = ServerMap::stub_with_entities(
+            "de_dust2",
+            vec![
+                entity("worldspawn", "0 0 0"),
+                entity("info_player_start", "100 0 0"),
+                entity("info_player_deathmatch", "-100 0 0"),
+            ],
+        );
+        let mut local = LocalGame::start_with_map(map, None, &opts).expect("host signs on");
         assert_eq!(local.connection().state(), &ConnState::InGame);
 
         // Join an external browser P2P guest (`PeerAddr::Web(1)`).
@@ -1713,11 +1724,19 @@ mod tests {
             }
         }
         assert!(guest_in_game, "P2P browser guest must finish signon");
-
-        // Retail `CVoiceGameMgr` requires `VModEnable 1` and updates masks every 0.3s.
-        local.connection_mut().send_stringcmd("VModEnable 1");
-        guest.send_stringcmd("VModEnable 1");
-        for _ in 0..50 {
+        // Nobody hears a voice before the menus are answered, and retail `CVoiceGameMgr` requires
+        // `VModEnable 1` and updates masks every 0.3s.
+        for step in 0..100 {
+            let (host_says, guest_says) = match step {
+                30 => ("jointeam 2", "jointeam 1"),
+                40 => ("joinclass 1", "joinclass 1"),
+                50 => ("VModEnable 1", "VModEnable 1"),
+                _ => ("", ""),
+            };
+            if !host_says.is_empty() {
+                local.connection_mut().send_stringcmd(host_says);
+                guest.send_stringcmd(guest_says);
+            }
             guest.pump(local.time());
             for pkt in guest_handle.drain_outbound() {
                 assert!(local.push_p2p_packet(1, pkt));

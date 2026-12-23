@@ -495,7 +495,8 @@ fn the_first_kills_of_a_teammate_and_of_an_enemy_are_hints() {
     let mut b = four_players();
     b.run(|game, _| {
         for slot in 0..4 {
-            game.set_display_history(slot, 1 << 1);
+            // Round started, a friend and an enemy seen.
+            game.set_display_history(slot, 1 << 1 | 1 << 7 | 1 << 8);
         }
     });
     b.probe.clear_messages();

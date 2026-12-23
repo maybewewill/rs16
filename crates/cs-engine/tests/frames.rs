@@ -441,6 +441,8 @@ fn signon_at_minimum_rate_reaches_updates_promptly() {
             h.now - active_at
         );
     }
+    // The client counts as in the game from the frame after its first entities.
+    h.step(&mut [&mut probe], 1);
     assert_eq!(probe.state(), &ProbeState::InGame);
 }
 

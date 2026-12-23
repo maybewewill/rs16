@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+# `cargo run -p cs-client` starts the game, not the launcher.
+default-run = "cs-client"
 
 [features]
 default = []
@@ -37,9 +39,12 @@ wgpu.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cpal = "0.18"
+cs-platform.workspace = true
 egui-winit.workspace = true
 opus = "0.4"
 pollster.workspace = true
+# The folder dialog of `cs16-launcher`.
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 rodio.workspace = true
 # HTTPS FastDL (`sv_downloadurl https://...`): rustls with the ring provider already in the tree
 # via wtransport, trusted roots from webpki-roots (no OpenSSL).

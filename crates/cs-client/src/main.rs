@@ -273,6 +273,66 @@ mod tests {
         assert_eq!(cfg.startup_exec, vec!["map de_dust2".to_string()]);
     }
 
+    /// The launcher may only say what this client understands.
+    #[test]
+    fn every_launcher_option_reaches_the_client() {
+        use cs_client::launcher::{Display, Options, client_args};
+        let root = PathBuf::from("D:/Игры/Half Life");
+        let display = Display {
+            desktop: Some((1920, 1080)),
+            modes: vec![(1024, 768, 143_981)],
+        };
+        let parse = |options: &Options| {
+            let args = client_args(&root, options, &display);
+            parse_args_from(args.into_iter().map(|a| a.into_string().unwrap()))
+        };
+
+        let cfg = parse(&Options::default());
+        assert_eq!(cfg.gamedir.as_ref(), Some(&root));
+        assert_eq!(cfg.fullscreen, Some(false));
+        assert_eq!((cfg.width, cfg.height), (1280, 720));
+        assert_eq!((cfg.freq, cfg.startup_map), (None, None));
+        assert!(!cfg.open_console && cfg.startup_exec.is_empty());
+
+        let mut options = Options {
+            fullscreen: true,
+            resolution: Some((1024, 768)),
+            map: Some("de_dust2".into()),
+            bots: 0,
+            console: true,
+            extra: "-nosound +name \"Two Words\"".into(),
+            ..Options::default()
+        };
+        let cfg = parse(&options);
+        assert_eq!(cfg.fullscreen, Some(true));
+        assert_eq!((cfg.width, cfg.height), (1024, 768));
+        assert_eq!(cfg.freq, Some(144));
+        assert_eq!(cfg.startup_map.as_deref(), Some("de_dust2"));
+        assert_eq!(cfg.startup_exec, ["bot_quota 0", "name Two Words"]);
+        assert!(cfg.open_console && cfg.no_sound);
+
+        // The desktop's own size, and a mode the screen does not have.
+        for resolution in [None, Some((800, 600))] {
+            options.resolution = resolution;
+            let cfg = parse(&options);
+            assert_eq!((cfg.width, cfg.height), (1920, 1080));
+            assert_eq!(cfg.freq, None);
+        }
+
+        // A full screen mode that is no size for a window.
+        let window = Options {
+            resolution: Some((1680, 1050)),
+            ..Options::default()
+        };
+        let cfg = parse(&window);
+        assert_eq!((cfg.width, cfg.height), (1920, 1080));
+
+        options.extra = "-windowed --map cs_office".into();
+        let cfg = parse(&options);
+        assert_eq!(cfg.fullscreen, Some(false));
+        assert_eq!(cfg.startup_map.as_deref(), Some("cs_office"));
+    }
+
     #[test]
     fn parse_args_handles_exec_plus_connect_headless_and_resolution() {
         let cfg = parse_args_from([

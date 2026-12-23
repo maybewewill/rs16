@@ -5886,7 +5886,7 @@ mod tests {
             batches: Vec::new(),
         };
         // The trace of the engine takes a model whose first node is the last one for empty.
-        bsp.nodes.push(bsp.nodes[0].clone());
+        bsp.nodes.push(bsp.nodes[0]);
 
         let mut builder = ViewBuilder::new();
         builder.set_world_context(Some(Arc::new(WorldCollision::from_bsp(&bsp))), None);
@@ -6325,7 +6325,7 @@ mod tests {
             plane_type: 0,
         }));
         for (i, children) in [[node as i16 + 1, -2], [-2, -1]].into_iter().enumerate() {
-            let mut n = bsp.nodes[0].clone();
+            let mut n = bsp.nodes[0];
             (n.plane, n.children, n.num_faces) = ((plane + i) as u32, children, 0);
             bsp.nodes.push(n);
         }
@@ -6333,7 +6333,7 @@ mod tests {
             head_nodes: [node as i32, -1, -1, -1],
             mins: Vec3::splat(-16.0),
             maxs: Vec3::splat(16.0),
-            ..bsp.models[0].clone()
+            ..bsp.models[0]
         });
         let mut builder = ViewBuilder::new();
         builder.set_world_context(Some(Arc::new(WorldCollision::from_bsp(&bsp))), None);
@@ -7065,7 +7065,7 @@ mod tests {
             batches: Vec::new(),
         };
         // The trace of the engine takes a model whose first node is the last one for empty.
-        bsp.nodes.push(bsp.nodes[0].clone());
+        bsp.nodes.push(bsp.nodes[0]);
 
         let mut builder = ViewBuilder::new();
         let coll = Arc::new(WorldCollision::from_bsp(&bsp));

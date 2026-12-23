@@ -123,6 +123,10 @@ pub struct GameState {
     /// has run, in the life of the game module (it is not reset with the map). `Precache` makes a
     /// player start its HUD over while it is set; `Spawn` does so whatever it is.
     pub init_hud_global: bool,
+    /// `gpGlobals->v_forward` as the last `UTIL_MakeVectors` of a player's `PreThink` left it:
+    /// `ClientPutInServer` puts it in the angles of a player that joins a map without a camera.
+    /// Straight ahead on an empty server (measured on HLDS on nine maps).
+    pub(crate) view_forward: Vec3,
     /// The map briefings that exist and are not empty: `maps/<map>.txt` and `maps/default.txt`
     /// (`CWorld::Spawn` loads one with `LOAD_FILE_FOR_ME` and precaches it as a generic file).
     /// Read by [`CsGame::load_motd`]; assumption: a file that exists is not empty.
@@ -242,6 +246,7 @@ impl GameState {
             map_cycle_file: String::new(),
             join_counter: 0,
             init_hud_global: true,
+            view_forward: Vec3::X,
             briefings: std::collections::BTreeSet::new(),
             rng: 0x2545_f491,
             pm_shared: boxed_pm_shared(None),

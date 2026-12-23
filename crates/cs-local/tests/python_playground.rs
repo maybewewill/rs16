@@ -353,15 +353,20 @@ fn local_game_python_parachute_pre_think_and_combat_damage_hooks() {
 
     // Note: `load_package` records 1 call for `call_init`, so wait until live ZBot combat fires
     // BOTH `player_take_damage` Pre and Post hooks (`hook_calls >= 3`).
+    // Damage by a teammate calls the hooks too, but this plugin writes a line only for an enemy's.
     let mut saw_damage_hook = false;
-    for _ in 0..900 {
+    let mut logs = String::new();
+    for _ in 0..3000 {
         combat.step();
+        logs.push_str(&combat.drain_mod_logs_json());
         let snap = combat.mod_resmon_snapshot();
         if snap
             .iter()
             .any(|r| r.id == "golden_ak_damager" && r.hook_calls >= 3)
         {
             saw_damage_hook = true;
+        }
+        if saw_damage_hook && logs.contains("hit_dmg=") {
             break;
         }
     }
@@ -369,7 +374,6 @@ fn local_game_python_parachute_pre_think_and_combat_damage_hooks() {
         saw_damage_hook,
         "ZBot combat on dm_rusthouse should fire Python player_take_damage hooks and update ResMon"
     );
-    let logs = combat.drain_mod_logs_json();
     assert!(
         logs.contains("hit_dmg="),
         "expected golden_ak_damager mod.log output from live combat, got: {logs}"

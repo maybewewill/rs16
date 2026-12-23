@@ -94,7 +94,8 @@ fn gap_230_fullupdate_force_client_dll_update_resends_hud_and_06s_cooldown() {
     // Clear warm HUD messages, then issue `fullupdate`.
     b.probe.clear_messages();
     b.probe.send_stringcmd("fullupdate");
-    b.step(5);
+    // The probe asks for 20 updates a second.
+    b.step(8);
 
     let msgs = b.messages();
     // The list and its order as HLDS sends it (cs-probe script `fullupdate`): no `HideWeapon`,
@@ -138,10 +139,10 @@ fn gap_230_fullupdate_force_client_dll_update_resends_hud_and_06s_cooldown() {
 
     // Advance 0.50s (past engine's 0.45s cooldown, but STILL inside mp.dll's 0.6s cooldown):
     // game DLL must NOT emit a second ResetHUD.
-    b.step(45);
+    b.step(42);
     b.probe.clear_messages();
     b.probe.send_stringcmd("fullupdate");
-    b.step(5);
+    b.step(8);
     let mid_msgs = b.messages();
     assert!(
         !mid_msgs.iter().any(|m| matches!(m, CsUserMsg::ResetHud)),
@@ -152,7 +153,7 @@ fn gap_230_fullupdate_force_client_dll_update_resends_hud_and_06s_cooldown() {
     b.step(55);
     b.probe.clear_messages();
     b.probe.send_stringcmd("fullupdate");
-    b.step(5);
+    b.step(8);
     let later_msgs = b.messages();
     assert!(
         later_msgs.iter().any(|m| matches!(m, CsUserMsg::ResetHud)),

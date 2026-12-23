@@ -714,7 +714,8 @@ fn smoke_cloud_createsmoke_event_lifecycle_and_cvars() {
         assert!(name.starts_with("sprites/black_smoke"), "{name}");
     }
 
-    // Retail puffs: grey 155..175 alpha sprites, 175..225 units wide (64 pixel sprite).
+    // Retail puffs: grey 155..175 alpha sprites, 175..225 units wide (64 pixel sprite), which grow
+    // by up to three units a second (one second here).
     for t in fx
         .tempents
         .active()
@@ -726,7 +727,7 @@ fn smoke_cloud_createsmoke_event_lifecycle_and_cvars() {
         if t.smoke.is_some() {
             assert!((155..=175).contains(&t.render_color[0]));
             assert!(
-                t.scale >= 175.0 / 64.0 && t.scale <= 225.0 / 64.0,
+                t.scale >= 175.0 / 64.0 && t.scale <= 228.0 / 64.0,
                 "scale={}",
                 t.scale
             );

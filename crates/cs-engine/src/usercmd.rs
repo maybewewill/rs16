@@ -249,14 +249,14 @@ impl TokenBucket {
 }
 
 impl<G: GameDll> Server<G> {
-    /// Credits `real_dt_secs` of frame time: to the movement budget of every `Active` client
+    /// Credits `real_dt_secs` of frame time: to the movement budget of every client in the game
     /// and to the string command and `setinfo` buckets of every connected one.
     pub(crate) fn accrue_client_time(&mut self, real_dt_secs: f64) {
         for client in self.clients.iter_mut().filter(|c| !c.is_free()) {
             client.stringcmds.refill(real_dt_secs);
             client.setinfos.refill(real_dt_secs);
             client.voice_packets.refill(real_dt_secs);
-            if client.state == ClientState::Active {
+            if client.state.is_in_game() {
                 client.budget.accrue(real_dt_secs);
             }
         }
@@ -290,7 +290,8 @@ impl<G: GameDll> Server<G> {
     }
 
     /// Runs the commands of one `clc_move` from `slot`, which arrived in netchan packet
-    /// `sequence` after `dropped` lost packets. Ignored unless the client is `Active`. A command
+    /// `sequence` after `dropped` lost packets. Ignored before `spawn` (`SV_ParseMove` asks for
+    /// `active` or `spawned`, hw.dll `0x1021b030`; `sendents` is not waited for). A command
     /// failing [`usercmd_is_finite`] is skipped; the others get the time the budget grants and
     /// reach the game as the steps of [`split_usercmd`].
     pub(crate) fn handle_move(
@@ -302,7 +303,7 @@ impl<G: GameDll> Server<G> {
         sequence: u32,
     ) {
         let index = usize::from(slot);
-        if self.clients[index].state != ClientState::Active {
+        if !self.clients[index].state.is_in_game() {
             return;
         }
         // `SV_ParseMove` (ReHLDS `sv_user.cpp`, read 2026-11-22; hw.dll build 10210
@@ -380,7 +381,7 @@ impl<G: GameDll> Server<G> {
                 svtimebase += f64::from((f64::from(step.msec) * 0.001) as f32);
                 self.run_player_cmd(slot, &step, random_seed, svtimebase);
                 let kicked = self.outbox.kicks.iter().any(|(kicked, _)| *kicked == slot);
-                if kicked || self.clients[index].state != ClientState::Active {
+                if kicked || !self.clients[index].state.is_in_game() {
                     // Kicked by the game (a kick queued during the step is not yet carried out:
                     // HLDS stops the move at once), or freed by what a touch did.
                     self.drain_outbox();
@@ -585,11 +586,11 @@ impl<G: GameDll> Server<G> {
         self.world.touch_time = None;
     }
 
-    /// Counts an unparsable payload from `slot` as a bad move; an `Active` client is dropped
+    /// Counts an unparsable payload from `slot` as a bad move; a client in the game is dropped
     /// after [`MAX_CONSECUTIVE_BAD_MOVES`] of them in a row.
     pub(crate) fn count_bad_move(&mut self, slot: u8) {
         let client = &mut self.clients[usize::from(slot)];
-        if client.state != ClientState::Active {
+        if !client.state.is_in_game() {
             return;
         }
         client.bad_moves += 1;

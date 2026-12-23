@@ -1514,6 +1514,43 @@ fn gap_263_light_environment_scales_brightness_and_keeps_named_switchable_entity
     );
 }
 
+/// `CEnvLight::KeyValue` writes `pitch` into `pev->angles.x`, and `angles` writes all three: the
+/// one that comes later in the map wins. Both vectors were recorded from HLDS.
+#[test]
+fn the_sun_takes_its_pitch_from_the_later_of_the_two_keys() {
+    let vector = |keys: [(&str, &str); 2]| -> glam::Vec3 {
+        let mut b = spawned_bench(
+            2,
+            vec![entity(&[
+                ("classname", "light_environment"),
+                keys[0],
+                keys[1],
+                ("_light", "255 255 255 200"),
+            ])],
+        );
+        b.run(|_, eng| {
+            glam::Vec3::new(
+                eng.cvar_f32("sv_skyvec_x"),
+                eng.cvar_f32("sv_skyvec_y"),
+                eng.cvar_f32("sv_skyvec_z"),
+            )
+        })
+    };
+    let near = |a: glam::Vec3, b: [f32; 3]| {
+        assert!(a.distance(b.into()) < 1e-5, "{a} instead of {b:?}");
+    };
+    // de_dust2.
+    near(
+        vector([("angles", "0 43 0"), ("pitch", "-60")]),
+        [0.365_677, 0.340_999, -0.866_025],
+    );
+    // de_aztec: the sun stands at the horizon.
+    near(
+        vector([("pitch", "-60"), ("angles", "0 245 0")]),
+        [-0.422_618, -0.906_308, 0.0],
+    );
+}
+
 // ============================================================================
 // GAP-289: FuncVehicle::Blocked + CLASS_VEHICLE driver kill attribution
 // ============================================================================

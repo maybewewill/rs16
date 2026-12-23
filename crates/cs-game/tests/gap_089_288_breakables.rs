@@ -27,7 +27,7 @@ fn setup() -> Bench {
         game.restart_round_now(eng);
         assert!(game.spawn_player(eng, 0, Team::Ct, 0));
     });
-    b.step(2);
+    b.step(8);
     b.probe.clear_messages();
     b
 }
@@ -123,7 +123,7 @@ fn gap_288_a_grenade_shatters_see_through_glass_but_not_an_opaque_brush() {
             "see-through glass shatters when a grenade touches it"
         );
     });
-    b.step(2);
+    b.step(8);
     let msgs = breakmodels(&b);
     assert_eq!(msgs.len(), 1);
     let raw = &msgs[0];
@@ -261,7 +261,7 @@ fn gap_288_explosion_is_owned_by_the_breakable_not_the_shooter() {
             .expect("ExplosionCreate made an env_explosion");
         assert_eq!(eng.ent(blast).unwrap().owner, Some(barrel));
     });
-    b.step(2);
+    b.step(8);
     assert!(
         b.probe.messages().iter().any(
             |m| matches!(m, SvcMessage::TempEntity { te_type, .. } if *te_type == te::EXPLOSION)
@@ -413,7 +413,7 @@ fn gap_089_materials_send_their_own_break_flags() {
             );
             game.test_use_entity(eng, e);
         });
-        b.step(2);
+        b.step(8);
         let msgs = breakmodels(&b);
         assert_eq!(msgs.len(), 1, "material {material}");
         assert_eq!(*msgs[0].last().unwrap(), flag, "material {material}");

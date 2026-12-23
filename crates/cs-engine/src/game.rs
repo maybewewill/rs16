@@ -99,6 +99,10 @@ pub(crate) struct Outbox {
     /// server appends it to the reliable stream of every client in the game at the end of the
     /// frame (`SV_UpdateToReliableMessages`), after what the game sent to single clients.
     pub(crate) reliable_all: MsgWriter,
+    /// `sv.datagram`: what the game sent to `MsgDest::Broadcast` since the last flush. The server
+    /// appends it to the datagram of every client in the game at the end of the frame, behind
+    /// the sounds and effects written to the clients one by one.
+    pub(crate) unreliable_all: MsgWriter,
     /// Server-side round `.dem` replay-only reliable messages (`HealthInfo`, `Account`, etc.)
     /// captured for HLDEMO playback without leaking to live player connections.
     pub(crate) replay_reliable: MsgWriter,
@@ -150,6 +154,7 @@ impl Outbox {
             event_schema: None,
             discard_direct: None,
             reliable_all: MsgWriter::new(),
+            unreliable_all: MsgWriter::new(),
             replay_reliable: MsgWriter::new(),
             fake_created: Vec::new(),
             fake_moves: Vec::new(),
@@ -191,6 +196,16 @@ impl Outbox {
         }
     }
 
+    /// Appends `bytes` to [`unreliable_all`](Self::unreliable_all) unless it has no room for
+    /// them (`PF_MessageEnd_I`, hw.dll `0x101e50f0`).
+    pub(crate) fn push_unreliable_all(&mut self, bytes: &[u8]) {
+        if self.unreliable_all.len() + bytes.len() > crate::frame::MAX_DATAGRAM {
+            self.dropped += 1;
+        } else {
+            self.unreliable_all.write_bytes(bytes);
+        }
+    }
+
     /// [`push_reliable`](Self::push_reliable) for the unreliable buffer of `slot`.
     pub(crate) fn push_unreliable(&mut self, slot: usize, bytes: &[u8]) {
         let buffer = &mut self.unreliable[slot];
@@ -213,6 +228,7 @@ impl Outbox {
         self.init.clear();
         self.init_open = false;
         self.reliable_all = MsgWriter::new();
+        self.unreliable_all = MsgWriter::new();
         self.replay_reliable = MsgWriter::new();
         self.light_styles = default_light_styles();
     }

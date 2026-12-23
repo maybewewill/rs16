@@ -70,9 +70,7 @@ use crate::menus::{
     MENU_KEY_6, MENU_KEY_7, MENU_KEY_8, Menu, VGUI_MENU_BUY_ITEM,
 };
 use crate::money;
-use crate::player::{
-    ATTN_NORM, ArmorType, CHAN_ITEM, DEAD_NO, EF_NODRAW, PITCH_NORM, Team, player_slot,
-};
+use crate::player::{ATTN_NORM, ArmorType, CHAN_ITEM, DEAD_NO, EF_NODRAW, PITCH_NORM, Team};
 use crate::weapons::{
     AmmoType, FLASHBANG_PRICE, HEGRENADE_PRICE, SMOKEGRENADE_PRICE, WeaponId, ammo_info_by_name,
     is_primary_weapon, max_ammo_carry_for_weapon, weapon_info,
@@ -225,9 +223,10 @@ impl GameEntity for BuyZone {
         true
     }
 
-    /// `CBuyZone::BuyTouch`: a player of the zone's team raises [`SIGNAL_BUY`].
+    /// `CBuyZone::BuyTouch`: a player of the zone's team raises [`SIGNAL_BUY`]; not one that has
+    /// picked the team and still looks at the class menu (`IsPlayer` is false until it spawns).
     fn touch(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, _id: EdictId, other: EdictId) {
-        let Some(slot) = player_slot(g, eng, other) else {
+        let Some(slot) = crate::zones::touching_player(g, eng, other) else {
             return;
         };
         if let Some(p) = g.players[slot].as_mut()
