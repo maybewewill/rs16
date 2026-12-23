@@ -407,6 +407,8 @@ pub struct SceneDynamicData<'a> {
     pub beams: &'a [FxBeam],
     pub points: &'a [FxPoint],
     pub decals: &'a [DecalSpawn],
+    /// All but the permanent decals go before `decals` come (`events/decal_reset.sc`).
+    pub decals_reset: bool,
     pub custom_decals: Option<&'a HashMap<u8, CustomDecalInfo>>,
     pub lightstyles: &'a [f32; 64],
     pub lights: GpuLightsUniform,
@@ -426,6 +428,7 @@ impl<'a> Default for SceneDynamicData<'a> {
             beams: &[],
             points: &[],
             decals: &[],
+            decals_reset: false,
             custom_decals: None,
             lightstyles: &DEFAULT_LIGHTSTYLES_EVAL,
             lights: GpuLightsUniform::default(),
@@ -1641,6 +1644,7 @@ impl Renderer {
                 beams: scene.beams,
                 points: scene.points,
                 decals: &[],
+                decals_reset: false,
                 custom_decals: scene.custom_decals,
                 lightstyles: scene.lightstyles,
                 lights: scene.lights,
@@ -2036,6 +2040,9 @@ impl Renderer {
             let view_proj = proj * view_mat;
 
             self.decals.sync_gamma(gamma_cfg, tex_cfg);
+            if scene.decals_reset {
+                self.decals.clear_round();
+            }
             let brushes = self
                 .entity_scene
                 .as_ref()

@@ -920,6 +920,8 @@ pub struct LocalizationTable {
     tokens: HashMap<String, String>,
     titles_tokens: HashMap<String, String>,
     language: String,
+    /// The values with a carriage return as the file has them, by the value without it.
+    with_returns: HashMap<String, String>,
 }
 
 impl LocalizationTable {
@@ -932,6 +934,7 @@ impl LocalizationTable {
             tokens: HashMap::new(),
             titles_tokens: HashMap::new(),
             language: lang.trim().to_ascii_lowercase(),
+            with_returns: HashMap::new(),
         };
         let load_set = |tbl: &mut Self, l: &str| {
             let paths = [
@@ -1026,13 +1029,24 @@ impl LocalizationTable {
             if depth >= 1 && i + 1 < tokens.len() {
                 let next = &tokens[i + 1];
                 if next != "{" && next != "}" {
-                    self.tokens.insert(tok.to_ascii_lowercase(), next.clone());
+                    let mut value = next.clone();
+                    if value.contains('\r') {
+                        value.retain(|c| c != '\r');
+                        self.with_returns.insert(value.clone(), next.clone());
+                    }
+                    self.tokens.insert(tok.to_ascii_lowercase(), value);
                     i += 2;
                     continue;
                 }
             }
             i += 1;
         }
+    }
+
+    /// A text of this table with the carriage returns of its file. Hints and centre prints count
+    /// them (client.dll 0x10037090, 0x10058d60); everything else takes the text without.
+    pub fn with_returns<'a>(&'a self, text: &'a str) -> &'a str {
+        self.with_returns.get(text).map_or(text, String::as_str)
     }
 
     /// Resolve a `#Token` string (or return the input untouched if not starting with `#` or not found).
@@ -1325,9 +1339,6 @@ fn tokenize_valve_loc(text: &str) -> Vec<String> {
                         }
                     }
                     val.push('\\');
-                    continue;
-                }
-                if ch == '\r' {
                     continue;
                 }
                 if ch == '"' {
@@ -1876,5 +1887,14 @@ mod tests {
             spec_pip.contains('\n') && spec_pip.contains("Picture-In-Picture"),
             "retail multi-line Spec_No_PIP must parse: {spec_pip:?}"
         );
+    }
+
+    #[test]
+    fn a_text_keeps_its_carriage_returns_for_the_screen_only() {
+        let mut table = LocalizationTable::default();
+        table.insert_text("\"lang\" { \"Tokens\" { \"A\" \"one\r\ntwo\" \"B\" \"one\\ntwo.\" } }");
+        assert_eq!(table.resolve("#A"), "one\ntwo");
+        assert_eq!(table.with_returns(table.resolve("#A")), "one\r\ntwo");
+        assert_eq!(table.with_returns(table.resolve("#B")), "one\ntwo.");
     }
 }

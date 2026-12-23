@@ -37,7 +37,9 @@ use crate::audio::{AudioEngine, ListenerState, VoiceGain};
 use crate::session::Session;
 use crate::win_mouse::{self, ClientArea, CursorLook};
 use cs_client::camera::Camera;
-use cs_client::hudtext::{format_message_with_titles, format_say_line, format_saytext_with_titles};
+use cs_client::hudtext::{
+    format_message_with_titles, format_say_line, format_saytext_with_titles, format_screen_text,
+};
 use cs_client::input::{
     CmdClock, CmdParams, ConsoleRoute, FramePacer, HostState, InputActionState, KeyboardLookParams,
     MoveSpeeds, Pace, build_usercmd, effective_fps_limit, frame_seconds, route_unknown,
@@ -890,12 +892,8 @@ impl Cs16App {
             self.cvars.set("spec_pip", out.pip.to_string());
         }
         if out.no_pip_message {
-            let text = format_message_with_titles(
-                "#Spec_No_PIP",
-                &[],
-                self.loc.as_ref(),
-                Some(&self.titles),
-            );
+            let text =
+                format_screen_text("#Spec_No_PIP", &[], self.loc.as_ref(), Some(&self.titles));
             self.feeds.center = Some((text, now));
         }
     }
@@ -1793,10 +1791,13 @@ impl Cs16App {
                 let is_chat = line.dest == 3 || line.dest == 5;
                 let text = if is_chat {
                     format_saytext_with_titles(&line.message, &line.params, loc, titles)
+                } else if line.dest == 4 {
+                    format_screen_text(&line.message, &line.params, loc, titles)
                 } else {
                     format_message_with_titles(&line.message, &line.params, loc, titles)
                 };
-                if text.is_empty() {
+                // An empty centre print takes the last one away (client.dll 0x10059330).
+                if text.is_empty() && line.dest != 4 {
                     continue;
                 }
                 match line.dest {
@@ -1820,7 +1821,7 @@ impl Cs16App {
             if let Some(text) = hud.center_print.take()
                 && !got_dest4
             {
-                let text = format_message_with_titles(&text, &[], loc, titles);
+                let text = format_screen_text(&text, &[], loc, titles);
                 feeds.center = Some((text, now));
             }
             if hud
@@ -2135,10 +2136,10 @@ impl Cs16App {
                     EngineAction::SpecMode(args) => self.spec_mode_command(&args),
                     EngineAction::SpecToggleInset => self.spec_toggle_inset(),
                     EngineAction::SpecMenu(visible) => {
-                        let (slot, now) = (self.session.local_slot(), self.session.now());
+                        let slot = self.session.local_slot();
                         let ui = &mut self.spectator_ui;
                         self.session
-                            .with_hud_mut(|h| ui.show_menu(visible != 0, h, slot, now));
+                            .with_hud_mut(|h| ui.show_menu(visible != 0, h, slot));
                     }
                     // The checks and their order: hw.dll `0x1019a740`.
                     EngineAction::RecordDemo(name, cd_track) => {
@@ -4686,9 +4687,8 @@ impl Cs16App {
                 };
                 let local_slot = self.session.local_slot();
                 let spectator_ui = &mut self.spectator_ui;
-                let observe = |h: &mut HudState| {
-                    spectator_ui.observe(h, &names, observed_target, local_slot, sess_now)
-                };
+                let observe =
+                    |h: &mut HudState| spectator_ui.observe(h, &names, observed_target, local_slot);
                 let (target, money) = if show_spec_gui {
                     self.session.with_hud_mut(observe).unwrap_or_default()
                 } else {
@@ -5470,6 +5470,7 @@ impl Cs16App {
             beams: beams_slice,
             points: points_slice,
             decals: decals_slice,
+            decals_reset: has_view && self.frame_view.decals_reset,
             custom_decals: custom_decals_opt,
             lightstyles: lightstyles_ref,
             lights,

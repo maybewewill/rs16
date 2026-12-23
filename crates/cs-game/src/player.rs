@@ -2043,7 +2043,8 @@ fn run_cmd_body(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, cmd: &Gold
     if deadflag >= DEAD_DYING && deadflag != DEAD_RESPAWNABLE {
         // `PreThink` calls `PlayerDeathThink` before the movement and returns; the dead body
         // then goes through `PM_Move` (`MOVETYPE_TOSS`, or `MOVETYPE_NONE` once it has landed).
-        death_think(g, eng, slot);
+        let now = eng.time();
+        death_think(g, eng, slot, now);
         // When the death camera has just started, the player is an observer now and the
         // movement below is `PM_SpectatorMove` (`PM_Move` follows `PreThink` in `SV_RunCmd`).
     }
@@ -2125,6 +2126,7 @@ fn run_cmd_body(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, cmd: &Gold
     let _ = crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
         sink.on_player_pre_think(g, eng, cs_mod_api::HookPhase::Post, &mut pre_ctx)
     });
+    run_player_think(g, eng, slot, cmd_copy.msec);
     pmove::run_pmove(g, eng, slot, &cmd_copy);
 }
 
@@ -3901,17 +3903,34 @@ fn throw_grenade_on_death(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) 
 /// reschedules itself (`nextthink = time + 0.1`) only in the "wait for all buttons released"
 /// branch, so the think ends when the body is animating, or a button is held, or the player has
 /// no team; a live player (respawned meanwhile) is left alone.
-pub(crate) fn death_think_entity(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
+pub(crate) fn death_think_entity(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, now: f64) {
     if eng
         .ent(eng.client_edict(slot))
         .is_some_and(|v| v.deadflag != DEAD_NO)
     {
-        death_think(g, eng, slot);
+        death_think(g, eng, slot, now);
     }
 }
 
-fn death_think(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
-    let now = eng.time();
+/// `SV_PlayerRunThink` (swds.dll `0x1021b070`), which `SV_RunCmd` calls between `PlayerPreThink`
+/// and the movement: the think of a player runs in the command during which it is due, at that
+/// time. (`SV_Physics` leaves the players out.) So a body on the ground that was slowed down in
+/// `PreThink` is slowed down a second time in the command 0.1 s after the death.
+fn run_player_think(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, msec: u8) {
+    let time = eng.time();
+    let end = time + f64::from((f64::from(msec) * 0.001) as f32);
+    let Some(v) = eng.ent_mut(eng.client_edict(slot)) else {
+        return;
+    };
+    let due = v.nextthink;
+    if due <= 0.0 || due > end {
+        return;
+    }
+    v.nextthink = 0.0;
+    death_think_entity(g, eng, slot, due.max(time));
+}
+
+fn death_think(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, now: f64) {
     let id = eng.client_edict(slot);
     // `if (m_iJoiningState != JOINED) return;`
     if g.players[usize::from(slot)]

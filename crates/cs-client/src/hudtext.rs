@@ -53,7 +53,7 @@ fn fallback_token(token: &str) -> Option<&'static str> {
         "switch_to_fullauto" => Some("Switched to automatic"),
         "not_enough_money" => Some("You have insufficient funds!"),
         "cannot_buy_this" => Some("You cannot buy this item!"),
-        "cant_buy" => Some("%s1 seconds have passed.\nYou can't buy anything now!"),
+        "cant_buy" => Some("%s1 seconds have passed.\r\nYou can't buy anything now!"),
         "c4_plant_at_bomb_spot" => Some("C4 must be planted at a bomb site!"),
         "defusing_bomb_with_defuse_kit" => Some("Defusing bomb WITH Defuse kit."),
         "defusing_bomb_without_defuse_kit" => Some("Defusing bomb WITHOUT Defuse kit."),
@@ -175,7 +175,30 @@ pub fn format_message_with_titles(
     loc: Option<&LocalizationTable>,
     titles: Option<&TitlesTable>,
 ) -> String {
-    format_with_titles_inner(text, params, loc, titles, false)
+    format_with_titles_inner(text, params, loc, titles, TextFor::Line)
+}
+
+/// The text of a hint or a centre print, with the carriage returns of the language file: a hint
+/// gives each the width and the time of a letter (client.dll 0x10037090), a centre print starts a
+/// new line at each and passes over line feeds (0x10058d60).
+pub fn format_screen_text(
+    text: &str,
+    params: &[String],
+    loc: Option<&LocalizationTable>,
+    titles: Option<&TitlesTable>,
+) -> String {
+    format_with_titles_inner(text, params, loc, titles, TextFor::Screen)
+}
+
+/// What a formatted text is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextFor {
+    /// A plain text without control bytes.
+    Line,
+    /// A chat line with its colour codes.
+    Chat,
+    /// A hint or a centre print with its carriage returns.
+    Screen,
 }
 
 /// The text of a `SayText` line (`MsgFunc_SayText`, client.dll 0x100640d0): the server leaves the
@@ -228,7 +251,7 @@ pub fn format_saytext_with_titles(
     loc: Option<&LocalizationTable>,
     titles: Option<&TitlesTable>,
 ) -> String {
-    format_with_titles_inner(text, params, loc, titles, true)
+    format_with_titles_inner(text, params, loc, titles, TextFor::Chat)
 }
 
 fn format_with_titles_inner(
@@ -236,8 +259,9 @@ fn format_with_titles_inner(
     params: &[String],
     loc: Option<&LocalizationTable>,
     titles: Option<&TitlesTable>,
-    keep_color_codes: bool,
+    kind: TextFor,
 ) -> String {
+    let keep_color_codes = kind == TextFor::Chat;
     // GoldSrc `HUD_PRINTRADIO` sends `message = "<sender_entindex>"` with
     // `params = ["#Game_radio" | "#Game_radio_location", sender_name, ...]`.
     let clean_head = text.trim();
@@ -247,12 +271,15 @@ fn format_with_titles_inner(
         && (first.eq_ignore_ascii_case("#Game_radio")
             || first.eq_ignore_ascii_case("#Game_radio_location"))
     {
-        return format_with_titles_inner(first, &params[1..], loc, titles, keep_color_codes);
+        return format_with_titles_inner(first, &params[1..], loc, titles, kind);
     }
     let stripped = text.trim_start_matches(['\u{1}', '\u{2}', '\u{3}', '\u{4}']);
     let prefix_len = text.len() - stripped.len();
     let trimmed = stripped.trim_end_matches(['\r', '\n', ' ', '\t']);
-    let direct = resolve_token(trimmed, loc, titles);
+    let mut direct = resolve_token(trimmed, loc, titles);
+    if let Some(loc) = loc.filter(|_| kind == TextFor::Screen) {
+        direct = loc.with_returns(direct);
+    }
     let template_owned = if direct != trimmed {
         resolve_inline_tokens(direct, loc, titles)
     } else if stripped.contains('#') {
@@ -313,7 +340,10 @@ fn format_with_titles_inner(
             }
         }
     }
-    out.trim_matches(['\n', '\r']).to_string()
+    match kind {
+        TextFor::Screen => out,
+        TextFor::Line | TextFor::Chat => out.trim_matches(['\n', '\r']).replace('\r', ""),
+    }
 }
 
 /// The visible text of a MOTD page: tags dropped, entities of the common few decoded, blank

@@ -574,7 +574,7 @@ pub struct HudState {
     pub died: BTreeMap<u8, f64>,
     pub chat: VecDeque<ChatLine>,
     pub text: VecDeque<TextLine>,
-    /// `svc_centerprint`.
+    /// `svc_centerprint` or a `TextMsg` for the centre; a carriage return ends a line.
     pub center_print: Option<String>,
     pub audio: VecDeque<(u8, String, i16)>,
     /// The blinking radar dots of players who use the radio or talk, by 1-based number.
@@ -604,8 +604,8 @@ pub struct HudState {
     pub hud_texts: VecDeque<HudTextEntry>,
     pub allow_spec: bool,
     pub spec_health: Option<(u8, u8)>,
-    /// Counts `SpecHealth`, `SpecHealth2` and `StatusText`: they make client.dll fill the
-    /// spectator bars anew (0x10051d60, 0x10051d10, 0x10065c00).
+    /// Counts `SpecHealth`, `SpecHealth2`, `StatusText` and `ResetHUD`: they make client.dll fill
+    /// the spectator bars anew (0x10051d60, 0x10051d10, 0x10065c00, 0x10057ca0).
     pub spectator_updates: u32,
     /// `HealthInfo` (build 10210): per-player health keyed by 1-based `player_id`.
     pub player_health: BTreeMap<u8, i32>,
@@ -773,6 +773,12 @@ fn truncated(text: &str, max: usize) -> String {
         end -= 1;
     }
     text[..end].to_string()
+}
+
+/// A centre print of the engine (hw.dll 0x1024d070), which ends its lines with line feeds, for
+/// [`HudState::center_print`], where a carriage return does (client.dll 0x10058d60).
+fn engine_lines(text: &str) -> String {
+    text.replace('\r', "").replace('\n', "\r")
 }
 
 fn push_bounded<T>(log: &mut VecDeque<T>, entry: T) {
@@ -958,7 +964,7 @@ impl HudState {
                     },
                 );
             }
-            SvcMessage::CenterPrint(text) => self.center_print = Some(text.clone()),
+            SvcMessage::CenterPrint(text) => self.center_print = Some(engine_lines(text)),
             // hw.dll `0x101aa000` / `0x101a9fc0` / `0x101a9d60`: `cl.intermission` = 1 / 2 / 3; the
             // finale and cutscene texts go to `SCR_CenterPrint`.
             SvcMessage::Intermission => {
@@ -968,12 +974,12 @@ impl HudState {
             SvcMessage::Finale(text) => {
                 self.intermission = true;
                 self.intermission_kind = 2;
-                self.center_print = Some(text.clone());
+                self.center_print = Some(engine_lines(text));
             }
             SvcMessage::Cutscene(text) => {
                 self.intermission = true;
                 self.intermission_kind = 3;
-                self.center_print = Some(text.clone());
+                self.center_print = Some(engine_lines(text));
             }
             SvcMessage::WeaponAnim { anim, body } => {
                 self.server_weapon_anim = Some(ViewAnim {
@@ -1003,7 +1009,7 @@ impl HudState {
 
     /// The next messages count from the picture that shows `time` (`CHud::Redraw`).
     fn drawn(&mut self, time: f64) {
-        self.message_time = self.clock.replace(time).unwrap_or(time);
+        self.message_time = self.clock.replace(time).unwrap_or(0.0);
     }
 
     /// `MsgFunc_Money` (client.dll `0x10046530`).
@@ -1491,6 +1497,7 @@ impl HudState {
             // until the server sends it (client.dll 0x100456b0); health and ammo stay (assumption).
             CsUserMsg::ResetHud => {
                 self.hud_resets = self.hud_resets.saturating_add(1);
+                self.spectator_updates = self.spectator_updates.wrapping_add(1);
                 // `CHudAmmo::Reset` (client.dll 0x100456e0) keeps only the crosshair bit. A spawn
                 // sends `HideWeapon` again, `fullupdate` does not.
                 self.hidden &= 1 << 6;
@@ -2420,6 +2427,7 @@ mod tests {
         assert!(h.bar.is_none() && h.center_print.is_none());
         assert_eq!((h.health, h.money), (100, 0));
         assert_eq!(h.hud_resets, 1);
+        assert_eq!(h.spectator_updates, 1);
         h.handle(&um("HideWeapon", CsUserMsg::HideWeapon(0x7f)), 0.0);
         h.handle(&um("ResetHUD", CsUserMsg::ResetHud), 0.0);
         assert_eq!(h.hidden, 0x40);

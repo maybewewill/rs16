@@ -76,7 +76,7 @@ evidence = "crates/cs-proto48/src/tempent.rs::tests::te_decals_sprites_hud_and_p
 [[item]]
 id = "TE_IMPLOSION"
 status = "tested"
-evidence = "crates/cs-proto48/src/tempent.rs::tests::te_explosions_sparks_and_lights_roundtrip_and_match_skip; crates/cs-client/src/render/particles.rs::tests::particle_system_spawns_decays_and_weather_works"
+evidence = "crates/cs-proto48/src/tempent.rs::tests::te_explosions_sparks_and_lights_roundtrip_and_match_skip; crates/cs-client/src/render/particles.rs::tests::particles_and_debug_lines_live_and_go"
 
 [[item]]
 id = "TE_SPRITETRAIL"

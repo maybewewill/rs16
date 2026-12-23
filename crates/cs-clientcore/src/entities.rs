@@ -101,6 +101,16 @@ pub struct PositionHistory {
     pub angles: Vec3,
 }
 
+/// What the frame of an animation is worked out from, and the client's time it was asked at.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AnimState {
+    pub sequence: u16,
+    pub frame: f32,
+    pub animtime: f32,
+    pub framerate: f32,
+    pub time: f32,
+}
+
 /// `cl_entity_t::latched`: the previous values the studio renderer interpolates from.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Latched {
@@ -110,6 +120,8 @@ pub struct Latched {
     /// sets `prevframe`, the frame an old sequence fades out from, to the current one; after that
     /// only the bone set-up of a picture writes it, so whoever draws the entity keeps it.
     pub resets: u32,
+    /// The animation at the last of them.
+    pub reset_anim: AnimState,
     pub prevanimtime: f32,
     pub prevsequence: u16,
     pub sequencetime: f32,
@@ -237,7 +249,7 @@ impl ClientEntity {
 
     /// `CL_ResetLatchedVars` (hw.dll `0x101f6100`; studio models only: the source returns early
     /// for the others).
-    pub fn reset_latched_vars(&mut self, full_reset: bool, mtime: f64) {
+    pub fn reset_latched_vars(&mut self, full_reset: bool, mtime: f64, time: f64) {
         if self.model != Some(ModelKind::Studio) {
             return;
         }
@@ -246,6 +258,13 @@ impl ClientEntity {
             self.latched.sequencetime = self.curstate.animtime;
             self.latched.prevcontroller = self.curstate.controller;
             self.latched.resets = self.latched.resets.wrapping_add(1);
+            self.latched.reset_anim = AnimState {
+                sequence: self.curstate.sequence,
+                frame: self.curstate.frame,
+                animtime: self.curstate.animtime,
+                framerate: self.curstate.framerate,
+                time: time as f32,
+            };
             self.prevstate = self.curstate.clone();
             self.prev_msg_time = self.cur_msg_time;
         }
@@ -492,7 +511,7 @@ fn process_entity_update(
 fn reset_latched_state(ent: &mut ClientEntity, cx: &ProcessContext<'_>) {
     ent.latched.prevorigin = ent.curstate.origin;
     ent.latched.prevangles = ent.curstate.angles;
-    ent.reset_latched_vars(true, cx.mtime);
+    ent.reset_latched_vars(true, cx.mtime, cx.time);
     ent.reset_positions();
     // Parametric interpolation starts at this point.
     if ent.is_parametric() {

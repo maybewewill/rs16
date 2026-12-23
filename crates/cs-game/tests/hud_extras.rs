@@ -308,6 +308,42 @@ fn a_body_on_the_ground_slows_down_at_every_command() {
     }
 }
 
+/// `SV_PlayerRunThink` (swds.dll `0x1021b070`): the think `Killed` and `Disappear` set 0.1 s ahead
+/// runs in the command it falls into, after `PreThink`, so that command takes 40 instead of 20.
+/// HLDS shows it once with a button held (cs-probe script "round_vip_escape").
+#[test]
+fn the_scheduled_death_think_slows_the_body_down_once_more() {
+    let mut b = bench();
+    b.idle_cmds = false;
+    assert!(!b.run(|game, eng| game.damage_player(eng, 0, None, 500.0, dmg::BULLET)));
+    let lost = b.run(|game: &mut CsGame, eng: &mut EngineApi<'_>| {
+        let id = eng.client_edict(0);
+        let now = eng.time();
+        let mut out = Vec::new();
+        // Due after this command, within it, and no more.
+        for due in [now + 0.02, now + 0.005, 0.0] {
+            if let Some(v) = eng.ent_mut(id) {
+                v.velocity = Vec3::new(100.0, 0.0, 0.0);
+                v.flags |= FL_ONGROUND;
+                v.movetype = cs_engine::consts::MOVETYPE_NONE;
+                v.button = i32::from(cs_pm::pm::consts::IN_FORWARD as u16);
+                v.nextthink = due;
+            }
+            let cmd = GoldSrcUserCmd {
+                msec: 10,
+                buttons: cs_pm::pm::consts::IN_FORWARD as u16,
+                ..Default::default()
+            };
+            game.run_usercmd(eng, 0, &cmd, 0);
+            let v = eng.ent(id).unwrap();
+            out.push((100.0 - v.velocity.length()).round());
+            assert_eq!(v.nextthink, if due > now + 0.01 { due } else { 0.0 });
+        }
+        out
+    });
+    assert_eq!(lost, [20.0, 40.0, 20.0]);
+}
+
 #[test]
 fn the_dead_are_dead_dead_at_once_without_a_death_animation() {
     // The server has no model loader here, so there is no sequence to wait for: the first

@@ -20,7 +20,9 @@ use cs_client::audio::{
     VoiceManager, normalize_sound_path, parse_wav_loop_points, reload_sound_path,
 };
 use cs_client::camera::Camera;
-use cs_client::hudtext::{format_message_with_titles, format_say_line, format_saytext_with_titles};
+use cs_client::hudtext::{
+    format_message_with_titles, format_say_line, format_saytext_with_titles, format_screen_text,
+};
 use cs_client::input::{
     ConsoleRoute, FramePacer, HostState, KeyboardLookParams, MoveSpeeds, code_to_goldsrc,
     effective_fps_limit, frame_seconds, route_unknown,
@@ -2422,9 +2424,9 @@ impl WebClientState {
                         self.spec_set_modes(-1, next);
                     }
                     EngineAction::SpecMenu(visible) => {
-                        let (slot, now) = (self.local_slot(), self.session_time());
+                        let slot = self.local_slot();
                         if let Some(hud) = session_hud_mut(&mut self.session) {
-                            self.spectator_ui.show_menu(visible != 0, hud, slot, now);
+                            self.spectator_ui.show_menu(visible != 0, hud, slot);
                         }
                     }
                     EngineAction::ShowBriefing => {
@@ -2620,12 +2622,8 @@ impl WebClientState {
             self.cvars.set("spec_pip", out.pip.to_string());
         }
         if out.no_pip_message {
-            let text = format_message_with_titles(
-                "#Spec_No_PIP",
-                &[],
-                self.loc.as_ref(),
-                Some(&self.titles),
-            );
+            let text =
+                format_screen_text("#Spec_No_PIP", &[], self.loc.as_ref(), Some(&self.titles));
             self.hud_center = Some((text, now));
         }
     }
@@ -3566,10 +3564,13 @@ impl WebClientState {
             let is_chat = line.dest == 3 || line.dest == 5;
             let text = if is_chat {
                 format_saytext_with_titles(&line.message, &line.params, loc, titles)
+            } else if line.dest == 4 {
+                format_screen_text(&line.message, &line.params, loc, titles)
             } else {
                 format_message_with_titles(&line.message, &line.params, loc, titles)
             };
-            if text.is_empty() {
+            // An empty centre print takes the last one away (client.dll 0x10059330).
+            if text.is_empty() && line.dest != 4 {
                 continue;
             }
             match line.dest {
@@ -3596,7 +3597,7 @@ impl WebClientState {
         if let Some(text) = hud.center_print.take()
             && !got_dest4
         {
-            let text = format_message_with_titles(&text, &[], loc, titles);
+            let text = format_screen_text(&text, &[], loc, titles);
             if !text.is_empty() {
                 self.hud_center = Some((text, now));
             }
@@ -4948,13 +4949,9 @@ impl WebClientState {
                 };
                 let (target, money) = if show_spec_gui {
                     let local_slot = self.local_slot();
-                    let now = self.session_time();
                     let observed = fv.observed_target;
                     session_hud_mut(&mut self.session)
-                        .map(|h| {
-                            self.spectator_ui
-                                .observe(h, &names, observed, local_slot, now)
-                        })
+                        .map(|h| self.spectator_ui.observe(h, &names, observed, local_slot))
                         .unwrap_or_default()
                 } else {
                     Default::default()

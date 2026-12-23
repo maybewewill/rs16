@@ -371,14 +371,18 @@ pub struct SpectatorVguiUi {
     spec_menu_tree: Option<CommandMenuTree>,
     /// Retail `spectcammenu.txt` (view combo entries).
     cam_menu_tree: Option<CommandMenuTree>,
-    /// `#Spec_Duck` was queued since the bars opened.
+    /// `#Spec_Duck` was queued since the bars opened (client.dll `this + 320` of 0x100afc30).
     hinted: bool,
     /// The text of `extrainfo` in the top bar.
     extra_info: String,
-    /// `HudState::spectator_updates` when the bars opened.
-    updates_at_open: Option<u32>,
-    /// What the bars were filled with last: at which `spectator_updates`, and for whom.
-    filled: Option<(u32, u8, Option<SpectatorTarget>)>,
+    /// The bars are shown.
+    open: bool,
+    /// Mode and player of the last picture.
+    watched: Option<(SpectatorMode, u8)>,
+    /// `HudState::spectator_updates` and `HudState::hud_resets` at the last picture.
+    messages: Option<(u32, u32)>,
+    /// What the bars were filled with last.
+    target: Option<SpectatorTarget>,
 }
 
 impl Default for SpectatorVguiUi {
@@ -394,8 +398,10 @@ impl Default for SpectatorVguiUi {
             cam_menu_tree: None,
             hinted: false,
             extra_info: String::new(),
-            updates_at_open: None,
-            filled: None,
+            open: false,
+            watched: None,
+            messages: None,
+            target: None,
         }
     }
 }
@@ -406,76 +412,87 @@ fn in_a_team(hud: &HudState, local_slot: Option<u8>) -> bool {
         .is_some_and(|p| matches!(p.team.as_str(), "CT" | "TERRORIST"))
 }
 
-/// Queues `#Spec_Duck`, which a player of a team never sees (client.dll 0x10036fd0).
-fn queue_menu_hint(hud: &mut HudState, local_slot: Option<u8>, now: f64) {
+/// Queues `#Spec_Duck`, which a player of a team never sees (client.dll 0x10036fd0). It starts at
+/// the time of the last picture: in a demo that begins with a watched player it is over at once.
+fn queue_menu_hint(hud: &mut HudState, local_slot: Option<u8>, last_picture: f64) {
     if !in_a_team(hud, local_slot) {
         hud.hud_texts.push_back(HudTextEntry {
             text: "#Spec_Duck".into(),
             args: Vec::new(),
             style: 1,
             source: HudTextSource::ClientHint,
-            received_at: now,
+            received_at: last_picture,
         });
     }
 }
 
 impl SpectatorVguiUi {
+    /// Writes the watched player into the bars; the first time somebody is watched the hint how to
+    /// open the menu comes too, known name or not (client.dll 0x100abae0 and 0x100b0da0).
+    fn fill(
+        &mut self,
+        hud: &mut HudState,
+        names: &BTreeMap<u8, String>,
+        observed: u8,
+        local_slot: Option<u8>,
+        reset: bool,
+    ) {
+        self.target = SpectatorTarget::from_hud(hud, names, observed);
+        let watching = observed != 0 && self.mode != SpectatorMode::FreeLook;
+        if watching && !self.menu_visible && !self.hinted {
+            self.hinted = true;
+            // `ResetHUD` fills the bars before it takes the texts away (0x10053770).
+            if !reset {
+                queue_menu_hint(hud, local_slot, hud.message_time);
+            }
+        }
+    }
+
     /// The watched player and the local player's money (only a player of a team has it) for the
-    /// bars. The first time somebody is watched after the bars opened, the hint how to open the
-    /// menu is queued, known name or not (client.dll 0x100abae0, 0x100b0da0 and 0x100afc30).
+    /// bars. They are filled by the messages counted in `spectator_updates` and when another
+    /// player or mode comes (client.dll 0x100ab0a0); opening them afterwards empties the name and
+    /// lets the hint come once more (0x100afc30).
     pub fn observe(
         &mut self,
         hud: &mut HudState,
         names: &BTreeMap<u8, String>,
         observed: u8,
         local_slot: Option<u8>,
-        now: f64,
     ) -> (Option<SpectatorTarget>, Option<i32>) {
-        // Opening the bars empties the name (client.dll 0x100afc30), and the server's change to
-        // the own body after death does not fill it: that takes one of the messages counted in
-        // `spectator_updates`, which come with every other player.
-        let updates = hud.spectator_updates;
-        let at_open = *self.updates_at_open.get_or_insert(updates);
-        let target = match self.filled.take() {
-            Some((at, who, target)) if (at, who) == (updates, observed) => target,
-            _ => {
-                let own = local_slot.is_some_and(|slot| slot + 1 == observed);
-                let mut target = SpectatorTarget::from_hud(hud, names, observed);
-                if let Some(target) = target.as_mut().filter(|_| own && at_open == updates) {
-                    target.name.clear();
-                }
-                target
-            }
-        };
-        self.filled = Some((updates, observed, target.clone()));
-        let money = in_a_team(hud, local_slot).then_some(hud.money);
-        let watching = observed != 0 && self.mode != SpectatorMode::FreeLook;
-        if watching && !self.menu_visible && !self.hinted {
-            self.hinted = true;
-            queue_menu_hint(hud, local_slot, now);
+        let messages = (hud.spectator_updates, hud.hud_resets);
+        let before = self.messages.replace(messages).unwrap_or(messages);
+        if before.0 != messages.0 {
+            let reset = before.1 != messages.1;
+            self.fill(hud, names, observed, local_slot, reset);
         }
-        (target, money)
+        if self.watched.replace((self.mode, observed)) != Some((self.mode, observed)) {
+            self.fill(hud, names, observed, local_slot, false);
+        }
+        if !self.open {
+            self.open = true;
+            self.hinted = false;
+            if let Some(target) = &mut self.target {
+                target.name.clear();
+            }
+        }
+        let money = in_a_team(hud, local_slot).then_some(hud.money);
+        (self.target.clone(), money)
     }
 
     /// `spec_menu`: closing the menu shows the hint again, open or not (client.dll 0x100aa5f0).
-    pub fn show_menu(
-        &mut self,
-        visible: bool,
-        hud: &mut HudState,
-        local_slot: Option<u8>,
-        now: f64,
-    ) {
+    pub fn show_menu(&mut self, visible: bool, hud: &mut HudState, local_slot: Option<u8>) {
         self.menu_visible = visible;
         if !visible {
-            queue_menu_hint(hud, local_slot, now);
+            queue_menu_hint(hud, local_slot, hud.clock.unwrap_or(0.0));
         }
     }
 
     /// The bars are not shown.
     pub fn closed(&mut self) {
-        self.hinted = false;
-        self.updates_at_open = None;
-        self.filled = None;
+        self.open = false;
+        self.watched = None;
+        self.messages = None;
+        self.target = None;
     }
 
     /// Retail fills the bars only while it watches a player (client.dll 0x100ABAE0, never in free
@@ -1473,38 +1490,27 @@ mod tests {
     }
 
     #[test]
-    fn the_own_body_has_no_name_until_the_server_updates_the_bars() {
+    fn opening_the_bars_empties_the_name_until_they_are_filled_again() {
         let mut ui = SpectatorVguiUi::default();
         let mut hud = HudState::default();
-        let names = BTreeMap::from([(0, "me".to_string()), (1, "feel".to_string())]);
+        let mut names = BTreeMap::from([(0, "me".to_string())]);
+        let label = |ui: &mut SpectatorVguiUi, hud: &mut HudState, names: &_, observed| {
+            let (target, _) = ui.observe(hud, names, observed, Some(0));
+            spectator_bottom_label(None, target.as_ref())
+        };
         hud.spectator_updates = 3;
-        let mut label = |hud: &mut HudState, observed, reopen| {
-            if reopen {
-                ui.closed();
-            }
-            let (target, _) = ui.observe(hud, &names, observed, Some(0), 1.0);
-            spectator_bottom_label(None, target.as_ref())
-        };
-        assert_eq!(label(&mut hud, 1, false), "");
-        assert_eq!(label(&mut hud, 2, false), "feel");
-        assert_eq!(label(&mut hud, 1, false), "");
+        // The own body after death.
+        assert_eq!(label(&mut ui, &mut hud, &names, 1), "");
+        assert_eq!(label(&mut ui, &mut hud, &names, 1), "");
         hud.spectator_updates += 1;
-        assert_eq!(label(&mut hud, 1, false), "me");
-        assert_eq!(label(&mut hud, 1, true), "");
-    }
-
-    /// A demo starts before the names have come: the map stands in the bar at once, the name only
-    /// when the server fills the bars again.
-    #[test]
-    fn a_name_that_comes_late_waits_for_the_next_update() {
-        let mut ui = SpectatorVguiUi::default();
-        let mut hud = HudState::default();
-        let mut names = BTreeMap::new();
-        let label = |ui: &mut SpectatorVguiUi, hud: &mut HudState, names: &_| {
-            let (target, _) = ui.observe(hud, names, 2, Some(0), 1.0);
-            spectator_bottom_label(None, target.as_ref())
-        };
-        assert_eq!(label(&mut ui, &mut hud, &names), "");
+        assert_eq!(label(&mut ui, &mut hud, &names, 1), "me");
+        // Another mode fills the bars too.
+        ui.closed();
+        assert_eq!(label(&mut ui, &mut hud, &names, 1), "");
+        ui.mode = SpectatorMode::FirstPerson;
+        assert_eq!(label(&mut ui, &mut hud, &names, 1), "me");
+        // A name that comes late waits for the next message; the map stands in the bar at once.
+        assert_eq!(label(&mut ui, &mut hud, &names, 2), "");
         ui.update_extra_info(&SpectatorRenderCtx {
             map_name: "de_dust2",
             watched: true,
@@ -1512,17 +1518,18 @@ mod tests {
         });
         assert!(ui.extra_info.contains("de_dust2"), "{}", ui.extra_info);
         names.insert(1, "feel".to_string());
-        assert_eq!(label(&mut ui, &mut hud, &names), "");
+        assert_eq!(label(&mut ui, &mut hud, &names, 2), "");
         hud.spectator_updates += 1;
-        assert_eq!(label(&mut ui, &mut hud, &names), "feel");
+        assert_eq!(label(&mut ui, &mut hud, &names, 2), "feel");
     }
 
     #[test]
-    fn menu_hint_comes_with_the_bars_and_not_for_players_of_a_team() {
+    fn the_menu_hint_comes_when_the_bars_are_filled_and_not_for_players_of_a_team() {
         use cs_clientcore::hud::PlayerScore;
         let mut ui = SpectatorVguiUi::default();
         let mut hud = HudState {
             money: 800,
+            message_time: 7.0,
             ..HudState::default()
         };
         let team = |name: &str| PlayerScore {
@@ -1534,7 +1541,8 @@ mod tests {
         hud.spec_health = Some((55, 2));
         let names = BTreeMap::from([(0, "me".to_string()), (1, "feel".to_string())]);
         let observe = |ui: &mut SpectatorVguiUi, hud: &mut HudState, slot| {
-            let out = ui.observe(hud, &names, slot, Some(0), 1.0);
+            hud.spectator_updates += 1;
+            let out = ui.observe(hud, &names, slot, Some(0));
             (out, hud.hud_texts.len())
         };
         let feel = SpectatorTarget {
@@ -1543,9 +1551,10 @@ mod tests {
             team_id: 1,
         };
         // A dead player of a team sees their money and no hint.
+        observe(&mut ui, &mut hud, 2);
         let seen = observe(&mut ui, &mut hud, 2);
         assert_eq!(seen, ((Some(feel.clone()), Some(800)), 0));
-        ui.show_menu(false, &mut hud, Some(0), 1.0);
+        ui.show_menu(false, &mut hud, Some(0));
         assert!(hud.hud_texts.is_empty());
         ui.closed();
         hud.players.insert(1, team("SPECTATOR"));
@@ -1554,15 +1563,26 @@ mod tests {
         assert_eq!(observe(&mut ui, &mut hud, 2).1, 0);
         ui.mode = SpectatorMode::ChaseFree;
         assert_eq!(observe(&mut ui, &mut hud, 2), ((Some(feel), None), 1));
+        assert_eq!(hud.hud_texts[0].received_at, 7.0);
         assert_eq!(observe(&mut ui, &mut hud, 2).1, 1);
-        // Opened again, somebody without a known name; the open menu needs no hint.
+        // Opened again, somebody without a known name: the hint waits for the next message.
         ui.closed();
-        assert_eq!(observe(&mut ui, &mut hud, 3), ((None, None), 2));
+        assert_eq!(observe(&mut ui, &mut hud, 3), ((None, None), 1));
+        assert_eq!(observe(&mut ui, &mut hud, 3).1, 2);
+        assert_eq!(observe(&mut ui, &mut hud, 3).1, 2);
+        // `ResetHUD` fills the bars and takes the texts away afterwards.
         ui.closed();
-        ui.show_menu(true, &mut hud, Some(0), 1.0);
-        assert_eq!(observe(&mut ui, &mut hud, 2).1, 2);
-        ui.show_menu(false, &mut hud, Some(0), 1.0);
-        assert_eq!(hud.hud_texts.len(), 3);
+        observe(&mut ui, &mut hud, 3);
+        hud.hud_texts.clear();
+        hud.hud_resets += 1;
+        assert_eq!(observe(&mut ui, &mut hud, 3).1, 0);
+        assert_eq!(observe(&mut ui, &mut hud, 3).1, 0);
+        // The open menu needs no hint.
+        ui.closed();
+        ui.show_menu(true, &mut hud, Some(0));
+        assert_eq!(observe(&mut ui, &mut hud, 2).1, 0);
+        ui.show_menu(false, &mut hud, Some(0));
+        assert_eq!(hud.hud_texts.len(), 1);
     }
 
     /// Places measured in a 1280x800 capture of retail with `de_dust2` (97 px) in `extrainfo`.

@@ -1487,8 +1487,8 @@ fn run_5v5_zbot_parity_assertions(
         });
     }
     let _ = b.server.console_command("mp_startmoney 10000");
-    // Longer than the two seconds a bot stands before it buys.
-    let _ = b.server.console_command("mp_freezetime 3");
+    // The default: a bot stands two seconds, then buys with some tries of 0.2 s each.
+    let _ = b.server.console_command("mp_freezetime 6");
     let _ = b.server.console_command("bot_join_after_player 0");
     let _ = b.server.console_command("bot_stop 1");
     let _ = b.server.console_command("bot_quota 10");
@@ -1506,7 +1506,7 @@ fn run_5v5_zbot_parity_assertions(
         "{label}: 10 bots must connect"
     );
 
-    // Restart into a clean freeze-time round (`mp_freezetime 3`, `$10000`).
+    // Restart into a clean freeze-time round (`mp_freezetime 6`, `$10000`).
     b.run(|g, eng| g.restart_round_now(eng));
     let _ = b.server.console_command("bot_stop 0");
     b.step(20);
@@ -1525,7 +1525,7 @@ fn run_5v5_zbot_parity_assertions(
             })
             .collect()
     });
-    b.step(220); // 2.2s later, still inside `mp_freezetime 3`.
+    b.step(520); // 5.2 s later, still inside `mp_freezetime 6`.
     let freeze_snap_2: Vec<(u8, Vec3, bool, f32, bool)> = b.run(|g, eng| {
         bot_slots(eng)
             .into_iter()

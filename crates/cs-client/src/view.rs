@@ -14,7 +14,7 @@ use cs_assets::bsp::BspMap;
 use cs_assets::mdl::{MdlSeqEvent, StudioModel, studio_sequence_linear_movements};
 use cs_assets::spr::GoldSrcSprite;
 use cs_clientcore::cvars::ClientCvars;
-use cs_clientcore::entities::{LastMove, ef, movetype};
+use cs_clientcore::entities::{AnimState, LastMove, ef, movetype};
 use cs_clientcore::events::{BulletType, EventFx, FiredEvent, ViewAnim};
 use cs_clientcore::hud::{CustomDecalInfo, evaluate_lightstyles};
 use cs_clientcore::tempents::{
@@ -380,6 +380,8 @@ pub struct FrameView {
     pub lights: GpuLightsUniform,
     pub elights: Vec<DynamicLight>,
     pub decals: Vec<DecalSpawn>,
+    /// A new round began: the marks of the last one go before `decals` come.
+    pub decals_reset: bool,
     pub lightstyles: [f32; 64],
     /// The light at the gun, for the next movement commands.
     pub light_level: u8,
@@ -445,6 +447,7 @@ impl Default for FrameView {
             lights: GpuLightsUniform::default(),
             elights: Vec::new(),
             decals: Vec::new(),
+            decals_reset: false,
             lightstyles: [1.0; 64],
             light_level: 0,
             fog: None,
@@ -501,6 +504,7 @@ impl FrameView {
         self.points.clear();
         self.elights.clear();
         self.decals.clear();
+        self.decals_reset = false;
         self.anim_sounds.clear();
         self.entity_positions.fill(None);
         self.impact_sounds.clear();
@@ -3484,6 +3488,7 @@ impl ViewBuilder {
         let prev_vm_anim = self.anim;
         let show_client_impacts = inputs.sv_cheats && matches!(inputs.sv_showimpacts, 1 | 2);
         self.max_smokepuffs = fx.max_smokepuffs;
+        out.decals_reset = self.forget_marks_of_last_round(fired);
         self.collect_bullet_impacts_into(
             fired,
             &out.scene.entities,
@@ -3675,6 +3680,16 @@ impl ViewBuilder {
             &mut out,
         );
         out
+    }
+
+    /// Whether a new round began (`events/decal_reset.sc`): the marks that are not drawn yet go,
+    /// but not the sprays and those of the map.
+    fn forget_marks_of_last_round(&mut self, fired: &[FiredEvent]) -> bool {
+        let reset = fired.iter().any(|ev| matches!(ev.fx, EventFx::DecalReset));
+        if reset {
+            self.pending_decals.retain(|decal| decal.permanent);
+        }
+        reset
     }
 
     fn collect_bullet_impacts_into(
@@ -5167,16 +5182,23 @@ impl ViewBuilder {
                 .and_then(|v| v.get(usize::try_from(sequence).unwrap_or(0)))
                 .map_or((30.0, 1, false), |m| (m.fps, m.num_frames, m.looping))
         };
-        let frame_from = |animtime: f32| {
-            let (fps, frames, looping) = meta(r.sequence);
-            let (frame, rate) = (r.frame, r.framerate);
-            studio_frame(frame, animtime, rate, entity_time, fps, frames, looping)
+        let frame_of = |a: AnimState| {
+            let (fps, frames, looping) = meta(i32::from(a.sequence));
+            studio_frame(
+                a.frame,
+                a.animtime,
+                a.framerate,
+                a.time,
+                fps,
+                frames,
+                looping,
+            )
         };
         let drawn = self.drawn_frames.entry(e.number).or_default();
         if drawn.resets != e.latched.resets {
             *drawn = DrawnFrame {
                 resets: e.latched.resets,
-                frame: frame_from(e.latched.sequencetime),
+                frame: frame_of(e.latched.reset_anim),
             };
         }
         let old = i32::from(e.latched.prevsequence);
@@ -5193,7 +5215,13 @@ impl ViewBuilder {
                 e.latched.prevseqblending
             });
         } else if r.seen.contains(&true) {
-            drawn.frame = frame_from(r.animtime);
+            drawn.frame = frame_of(AnimState {
+                sequence: r.sequence as u16,
+                frame: r.frame,
+                animtime: r.animtime,
+                framerate: r.framerate,
+                time: entity_time,
+            });
         }
     }
 
@@ -5957,6 +5985,21 @@ mod tests {
         let _ = builder.collect_bullet_impacts(&fired, &[], 1.234, false);
         assert_eq!(builder.pending_decals.len(), 1);
         let p1 = builder.pending_decals[0].origin;
+        // A new round takes the hole away and leaves the spray.
+        let spray = DecalSpawn {
+            permanent: true,
+            ..builder.pending_decals[0].clone()
+        };
+        builder.pending_decals.push(spray);
+        assert!(!builder.forget_marks_of_last_round(&fired));
+        assert_eq!(builder.pending_decals.len(), 2);
+        let round = [FiredEvent {
+            fx: EventFx::DecalReset,
+            ..fired[0].clone()
+        }];
+        assert!(builder.forget_marks_of_last_round(&round));
+        assert_eq!(builder.pending_decals.len(), 1);
+        assert!(builder.pending_decals[0].permanent);
         assert!((p1.x - 128.0).abs() < 0.1, "x={}", p1.x);
         assert!((p1.y - 6.4).abs() < 0.2, "y={}", p1.y);
         assert!((p1.z + 3.2).abs() < 0.2, "z={}", p1.z);
@@ -9945,8 +9988,16 @@ mod tests {
         // A new sequence: the old one stays at the kept frame.
         e.latched.sequencetime = 11.0;
         assert_eq!(draw(&e, true, 11.1), (Some((7, kept)), kept));
-        // A full reset estimates the frame anew and fades too.
+        // A full reset keeps the frame of that moment, however late the entity is drawn, and
+        // fades too.
         e.latched.resets += 1;
+        e.latched.reset_anim = AnimState {
+            sequence: 7,
+            frame: 0.0,
+            animtime: 10.9,
+            framerate: 1.0,
+            time: 11.0,
+        };
         e.latched.sequencetime = 11.0;
         let (fade, frame) = draw(&e, true, 11.1);
         assert!((frame - 3.0).abs() < 1e-3, "{frame}");

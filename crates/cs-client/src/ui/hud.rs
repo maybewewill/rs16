@@ -2590,7 +2590,7 @@ fn draw_cs16_hud_impl(
     // 11. Centre text (`HUD_PRINTCENTER`, the centre print).
     if let Some(raw_center) = hud.center {
         let resolved_center = if raw_center.contains('#') {
-            crate::hudtext::format_message_with_titles(raw_center, &[], extras.loc, extras.titles)
+            crate::hudtext::format_screen_text(raw_center, &[], extras.loc, extras.titles)
         } else {
             raw_center.to_string()
         };
@@ -2602,12 +2602,8 @@ fn draw_cs16_hud_impl(
     for entry in &state.hud_texts {
         let title = extras.titles.and_then(|t| t.get(&entry.text));
         let (message, text) = if entry.source == HudTextSource::ClientHint {
-            let text = crate::hudtext::format_message_with_titles(
-                &entry.text,
-                &entry.args,
-                extras.loc,
-                None,
-            );
+            let text =
+                crate::hudtext::format_screen_text(&entry.text, &entry.args, extras.loc, None);
             (HudMessage::hint(&entry.text, 6.0), text)
         } else if let Some(title) = title {
             (
@@ -2706,7 +2702,7 @@ fn draw_cs16_hud_impl(
             fxtime: seconds(msg.fxtime.unwrap_or(0)),
         };
         let text = if msg.text.contains('#') {
-            crate::hudtext::format_message_with_titles(&msg.text, &[], extras.loc, extras.titles)
+            crate::hudtext::format_screen_text(&msg.text, &[], extras.loc, extras.titles)
         } else {
             msg.text.clone()
         };
@@ -2912,7 +2908,9 @@ fn paint_center_text(
     let (origin, color) = center_print_layout(screen);
     let line_h = hud_line_height(ctx, font_ctx, fallback);
     let mut y = origin.y.floor();
-    for line in text.trim_end_matches(['\r', '\n']).split('\n') {
+    // A carriage return ends a line, a line feed is nothing (client.dll 0x10058d60).
+    let text = text.replace('\n', "");
+    for line in text.trim_end_matches('\r').split('\r') {
         let size = hud_measure_font(ctx, font_ctx, FONT, line, fallback);
         let x = (screen.width() * 0.5 - size.x * 0.5).trunc() + screen.left();
         hud_paint_font(
@@ -2990,7 +2988,7 @@ fn paint_hud_message(
                         font,
                         egui::Align2::LEFT_TOP,
                         Pos2::new(x, y),
-                        part,
+                        part.trim_end_matches('\r'),
                         fallback,
                         additive(color),
                     );
@@ -4645,6 +4643,57 @@ mod tests {
         send(&mut hud, "HostageK", CsUserMsg::HostageK(1));
         let lit = (0..40).filter(|i| shown(&hud, "TERRORIST", 3.0 + 0.151 * f64::from(*i), killed));
         assert_eq!(lit.count(), 7);
+    }
+
+    #[test]
+    fn the_radar_needs_no_suit_but_goes_with_the_dead_mark() {
+        use cs_clientcore::hud::PlayerScore;
+        let (names, owned) = (BTreeMap::new(), HashSet::new());
+        let radar = |suit: bool, attrib: u8, observer_mode: i32| {
+            let mut state = HudState::default();
+            let me = PlayerScore {
+                attrib,
+                ..Default::default()
+            };
+            state.players.insert(1, me);
+            let view = HudView {
+                hud: &state,
+                now: 11.0,
+                time_sec: 11.0,
+                names: &names,
+                owned: &owned,
+                feed: &[],
+                chat: &[],
+                center: None,
+                weapon_switch_timer: 0.0,
+                alive: true,
+                suit,
+                scoped: false,
+                origin: Vec3::ZERO,
+                yaw_deg: 0.0,
+            };
+            let extras = HudExtrasContext {
+                hud_draw: true,
+                local_number: 1,
+                observer_mode,
+                ..HudExtrasContext::default()
+            };
+            let ctx = egui::Context::default();
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                ..Default::default()
+            });
+            draw_cs16_hud_with_extras(&ctx, None, &view, &extras);
+            let mut out = ctx.end_pass();
+            out.textures_delta.clear();
+            out.shapes.iter().any(
+                |s| matches!(&s.shape, egui::Shape::Circle(c) if c.center == Pos2::new(64.0, 64.0)),
+            )
+        };
+        assert!(radar(true, 0, 0));
+        assert!(radar(false, 0, 0), "the picture before the new life");
+        assert!(!radar(true, 1, 0), "marked dead");
+        assert!(!radar(true, 0, 3), "watching");
     }
 
     #[test]

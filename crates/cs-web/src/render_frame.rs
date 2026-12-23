@@ -89,6 +89,7 @@ pub struct WebRenderFramePlan {
     pub beams: Vec<FxBeam>,
     pub points: Vec<FxPoint>,
     pub decals: Vec<DecalSpawn>,
+    pub decals_reset: bool,
     pub custom_decals: HashMap<u8, CustomDecalInfo>,
     pub lightstyles: [f32; 64],
     pub lights: GpuLightsUniform,
@@ -159,6 +160,7 @@ impl WebRenderFramePlan {
             beams: &self.beams,
             points: &self.points,
             decals: &self.decals,
+            decals_reset: self.decals_reset,
             custom_decals: Some(&self.custom_decals),
             lightstyles: &self.lightstyles,
             lights: self.lights,
@@ -227,6 +229,7 @@ pub fn build_web_render_frame(
     let mut beams = Vec::new();
     let mut points = Vec::new();
     let mut decals = Vec::new();
+    let mut decals_reset = false;
     let mut custom_decals = HashMap::new();
     let mut lightstyles = [1.0f32; 64];
     let mut lights = GpuLightsUniform::default();
@@ -315,6 +318,7 @@ pub fn build_web_render_frame(
         beams = v.beams;
         points = v.points;
         decals = v.decals;
+        decals_reset = v.decals_reset;
         custom_decals = v.custom_decals;
         lightstyles = v.lightstyles;
         lights = v.lights;
@@ -411,6 +415,7 @@ pub fn build_web_render_frame(
         beams,
         points,
         decals,
+        decals_reset,
         custom_decals,
         lightstyles,
         lights,

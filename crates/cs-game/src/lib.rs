@@ -1480,7 +1480,8 @@ impl GameDll for CsGame {
     fn think(&mut self, eng: &mut EngineApi<'_>, id: EdictId) {
         // A player's own think is `PlayerDeathThink` (set by `Killed`).
         if let Some(slot) = player::player_slot(&self.state, eng, id) {
-            player::death_think_entity(&mut self.state, eng, slot as u8);
+            let now = eng.time();
+            player::death_think_entity(&mut self.state, eng, slot as u8, now);
             return;
         }
         with_entity(&mut self.state, eng, id, |entity, g, eng| {

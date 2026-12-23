@@ -53,7 +53,7 @@ evidence = "crates/cs-client/src/render/mod.rs (dedicated depth-cleared viewmode
 [[item]]
 id = "render_basic_fx_decals_tracers_smoke_muzzle"
 status = "tested"
-evidence = "crates/cs-client/tests/phase8_render.rs::decals_wad_clipping_and_custom_sprays, particles_and_weather_system; crates/cs-client/src/render/particles.rs::tests::particle_system_spawns_decays_and_weather_works"
+evidence = "crates/cs-client/tests/phase8_render.rs::decals_wad_clipping_and_custom_sprays, particles_and_weather_system; crates/cs-client/src/render/particles.rs::tests::particles_and_debug_lines_live_and_go"
 
 [[item]]
 id = "render_screenshot_gpu_readback"
@@ -88,7 +88,7 @@ evidence = "crates/cs-client/tests/phase8_render.rs::rendermodes_blend_and_alpha
 [[item]]
 id = "render_renderfx_all"
 status = "tested"
-evidence = "crates/cs-client/tests/phase8_render.rs::renderfx_all_modes_and_fade_tracker; crates/cs-client/src/render/scene.rs::tests::fx_blend_pulse_constants_per_id, fx_blend_distort_and_hologram"
+evidence = "crates/cs-client/tests/phase8_render.rs::renderfx_all_modes_and_fades_that_take_one_step; crates/cs-client/src/render/scene.rs::tests::fx_blend_pulse_constants_per_id, fx_blend_distort_and_hologram"
 
 [[item]]
 id = "render_water_warp_and_ripples"
@@ -173,7 +173,7 @@ evidence = "crates/cs-client/tests/phase8_render.rs::sprites_all_orientations_an
 [[item]]
 id = "render_particles_and_tracers"
 status = "tested"
-evidence = "crates/cs-client/tests/phase8_render.rs::particles_and_weather_system; crates/cs-client/src/render/particles.rs::tests::particle_system_spawns_decays_and_weather_works"
+evidence = "crates/cs-client/tests/phase8_render.rs::particles_and_weather_system; crates/cs-client/src/render/particles.rs::tests::particles_and_debug_lines_live_and_go"
 
 [[item]]
 id = "render_brass_shells"

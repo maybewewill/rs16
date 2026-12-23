@@ -441,7 +441,7 @@ fn link_players(
         }
 
         if ent.curstate.effects & ef::NOINTERP != 0 {
-            ent.reset_latched_vars(false, clock.mtime[0]);
+            ent.reset_latched_vars(false, clock.mtime[0], clock.time);
         }
         if ent.teleported() {
             ent.latched.prevorigin = ent.curstate.origin;
@@ -519,7 +519,7 @@ fn link_packet_entities(
                 // The branch without `STUDIO_INTERPOLATION_FIX`.
                 if f64::from(ent.lastmove) >= clock.time {
                     let at = ent.curstate.animtime;
-                    ent.reset_latched_vars(true, clock.mtime[0]);
+                    ent.reset_latched_vars(true, clock.mtime[0], clock.time);
                     if settings.fix_model_interp_artifacts {
                         ent.latched.prevanimtime = at;
                         ent.curstate.animtime = at;
@@ -595,7 +595,7 @@ fn link_packet_entities(
         }
 
         if ent.curstate.effects & ef::NOINTERP != 0 {
-            ent.reset_latched_vars(false, clock.mtime[0]);
+            ent.reset_latched_vars(false, clock.mtime[0], clock.time);
         }
         if ent.teleported() {
             ent.latched.prevorigin = ent.curstate.origin;

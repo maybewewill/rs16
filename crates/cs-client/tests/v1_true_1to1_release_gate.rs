@@ -343,6 +343,7 @@ fn render_fv_into_renderer(
         beams: &fv.beams,
         points: &fv.points,
         decals: &fv.decals,
+        decals_reset: fv.decals_reset,
         custom_decals: Some(&fv.custom_decals),
         lightstyles: &fv.lightstyles,
         lights: fv.lights,
@@ -1257,17 +1258,19 @@ fn gate_3_third_person_and_first_person_mdl_animations_and_cl_corpse() {
         let _ = game.console("bot_add_ct");
         game.run_frames(55);
         let bot = bot_slots(&game)[0];
-        // Warm up: run frames until the bot starts ticking (tick count > 0).
-        let mut prev_ticks = bot_cmd_tick_count(game.cs_game().state(), bot);
-        for _ in 0..200 {
+        // The bot stands while it buys (`BuyState`): two seconds and some tries of 0.2 s each.
+        let mut moving = false;
+        for _ in 0..900 {
             game.step();
-            let t = bot_cmd_tick_count(game.cs_game().state(), bot);
-            if t > prev_ticks && t > 0 {
-                prev_ticks = t;
+            let bot_edict = game.server().edicts().client(bot);
+            let v = &game.server().edicts().get(bot_edict).unwrap().vars;
+            if v.velocity.truncate().length() > 10.0 {
+                moving = true;
                 break;
             }
-            prev_ticks = t;
         }
+        assert!(moving, "the bot walks off once it has bought");
+        let mut prev_ticks = bot_cmd_tick_count(game.cs_game().state(), bot);
         let mut prev_pos = game
             .server()
             .edicts()
@@ -1995,7 +1998,8 @@ fn gate_4_zbot_and_stock_map_setpieces() {
         let mut saw_ladder = false;
         let mut jumps_on_ladder = 0usize;
         let mut reached_top = false;
-        for _ in 0..900 {
+        // Up to six seconds of buying (`BuyState`) come first.
+        for _ in 0..1300 {
             game.step();
             let pos = game
                 .server()
@@ -2078,7 +2082,8 @@ fn gate_4_zbot_and_stock_map_setpieces() {
         let mut use_dists = Vec::new();
         let mut max_door_y = 0.0f32;
         let mut max_bot_x = 0.0f32;
-        for _ in 0..760 {
+        // Up to six seconds of buying (`BuyState`) come first.
+        for _ in 0..1160 {
             game.step();
             let pos = game
                 .server()
