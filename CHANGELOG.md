@@ -8,6 +8,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- **Custom crosshair** (`cl_crosshair_custom 1`, off by default) with the cvars and the ten styles of CS2, its sizes counted in units of CS:GO or in pixels. `print_crosshair_code` gives a `CS16-` code with all its settings; `apply_crosshair_code` also takes the codes of CS:GO and of CS2.
+- **Radar with the overview picture of the map** (`cl_radar_custom 1`, off by default), with cvars for its size, place, zoom, icons and opacity. It shows what the original radar shows, never enemies.
+- **Options, Extras**: both with a live preview of the crosshair before a map, drawn from the installed game files while the page is open.
+- **Buy menu in the manner of CS2** (`cl_buymenu_style 1`, off by default, also in `Options -> Extras`): every category side by side, a number for the column and one for the item, and it stays open. It sends the ordinary buy commands, so it works on every server.
+
+---
+
 ## [1.0.0] - 2026-11-29
 
 First stable `1.0.0` release of **`cs16-rs`**, closing all **304 / 304** items from the exhaustive zero-gap Steam Build 10210 parity audit (`291 VERIFIED` implementations + `13 INVALID-CONFIRMED` claims independently proven against retail Build 10210 DLLs and `cstrike/delta.lst`), completing two rounds of red-team binary disassembly and security hardening (`RT1` + `RT2`), finishing Lane E AMXX/Mod/Browser VGUI2 parity, and adding opt-in FSR 1.0 & Hybrid RTX rendering (`r_fsr 0` / `r_rtx 0`).

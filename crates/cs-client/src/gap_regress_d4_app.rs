@@ -596,14 +596,14 @@ fn gap_222_backend_switch_rebuilds_egui_context_and_clears_texture_caches() {
             {
                 let rt = app.runtime.as_ref().expect("initial runtime");
                 let dummy = egui::ColorImage::filled([8, 8], egui::Color32::WHITE);
-                app.overview_tex = Some(OverviewMapTex {
-                    spec: cs_assets::vgui_scripts::OverviewSpec::parse(""),
-                    texture: rt.egui_ctx.load_texture(
+                app.overview_tex = Some(OverviewMapTex::new(
+                    cs_assets::vgui_scripts::OverviewSpec::parse(""),
+                    rt.egui_ctx.load_texture(
                         "gap222_overview",
                         dummy,
                         egui::TextureOptions::LINEAR,
                     ),
-                });
+                ));
                 app.overview_map_name = DEMO_MAP_NAME.to_string();
                 app.vgui_rt
                     .insert_res("resource/UI/Gap222Dummy.res", "\"Dummy\" { }");

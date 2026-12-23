@@ -1,10 +1,13 @@
 //! Counter-Strike 1.6 CVar registry, command dispatcher, key bindings, and `config.cfg` persistence.
 
+pub mod crosshair_code;
 pub mod defaults;
 pub mod parser;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::{BitAnd, BitOr};
+
+use crosshair_code::Crosshair;
 
 pub const MAX_LOG_LINES: usize = 2000;
 pub const MAX_HISTORY: usize = 200;
@@ -558,6 +561,14 @@ const KNOWN_COMMANDS: &[(&str, &str)] = &[
         "Turn the smoke at the muzzle of your gun on or off",
     ),
     ("trackplayer", "Mark the watched player on the radar"),
+    (
+        "apply_crosshair_code",
+        "Set the custom crosshair from a CS:GO/CS2 share code",
+    ),
+    (
+        "print_crosshair_code",
+        "Print the share code of the custom crosshair",
+    ),
     ("clearplayers", "Remove the marks of trackplayer"),
     (
         "+nvgadjust",
@@ -1920,6 +1931,28 @@ impl CVarRegistry {
                 }
             }
             "clearplayers" => self.tracked_players = 0,
+            "apply_crosshair_code" => match args {
+                [code] => match Crosshair::decode(code) {
+                    Ok(crosshair) => {
+                        crosshair.apply(self);
+                        self.info("Crosshair set, cl_crosshair_custom is 1");
+                    }
+                    Err(error) => self.warn(error.text()),
+                },
+                _ => {
+                    self.info("Usage: apply_crosshair_code <code of this game, of CS:GO or of CS2>")
+                }
+            },
+            "print_crosshair_code" => match args {
+                [] => self.info(Crosshair::from_cvars(self).encode()),
+                [form] if form.eq_ignore_ascii_case("csgo") => {
+                    match Crosshair::from_cvars(self).encode_csgo() {
+                        Ok(code) => self.info(code),
+                        Err(error) => self.warn(error.text()),
+                    }
+                }
+                _ => self.info("Usage: print_crosshair_code [csgo]"),
+            },
             "sizeup" | "sizedown" => {
                 // `SCR_SizeUp_f` / `SCR_SizeDown_f`: viewsize +/- 10, clamped to 30..=120.
                 let step = if cmd == "sizeup" { 10.0 } else { -10.0 };

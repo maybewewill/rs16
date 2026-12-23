@@ -2914,6 +2914,214 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         arch,
         "Additional crosshair gap offset in pixels (0 = vanilla)",
     );
+
+    // The crosshair and the radar in the manner of CS2, both off by default.
+    for (name, value, description) in [
+        (
+            "cl_crosshair_custom",
+            "0",
+            "Draw the custom crosshair of the cl_crosshairstyle family (0 = the original crosshair)",
+        ),
+        (
+            "cl_crosshairstyle",
+            "4",
+            "Custom crosshair: 4 = static cross, 5 = opens while firing, 0 and 2 = dynamic cross, 1 = dynamic circle, 3 = static circle, 6 = dot, 7 = cross in a dynamic ring, 8 = square, 9 = ring of four parts",
+        ),
+        (
+            "cl_crosshairsize",
+            "5",
+            "Custom crosshair: length of the lines, in 1/480 of the screen height or in pixels, see cl_crosshair_screen_height (0 to 480)",
+        ),
+        (
+            "cl_crosshairthickness",
+            "0.5",
+            "Custom crosshair: thickness of the lines, counted like cl_crosshairsize (0 to 480)",
+        ),
+        (
+            "cl_crosshairgap",
+            "1",
+            "Custom crosshair: gap in the middle, in pixels added to 4, or from the middle with cl_crosshair_screen_height (-3840 to 3840)",
+        ),
+        (
+            "cl_crosshair_drawoutline",
+            "0",
+            "Custom crosshair: outline, 1 = all around, 2 = only above and on the left (0 to 2)",
+        ),
+        (
+            "cl_crosshair_outlinethickness",
+            "1",
+            "Custom crosshair: thickness of the outline in pixels (0 to 3)",
+        ),
+        (
+            "cl_crosshairdot",
+            "0",
+            "Custom crosshair: dot in the middle (0 or 1)",
+        ),
+        (
+            "cl_crosshaircolor",
+            "1",
+            "Custom crosshair: 0 = red, 1 = green, 2 = yellow, 3 = blue, 4 = cyan, 5 = cl_crosshaircolor_r/g/b",
+        ),
+        (
+            "cl_crosshaircolor_r",
+            "50",
+            "Custom crosshair: red of colour 5 (0 to 255)",
+        ),
+        (
+            "cl_crosshaircolor_g",
+            "250",
+            "Custom crosshair: green of colour 5 (0 to 255)",
+        ),
+        (
+            "cl_crosshaircolor_b",
+            "50",
+            "Custom crosshair: blue of colour 5 (0 to 255)",
+        ),
+        (
+            "cl_crosshairusealpha",
+            "1",
+            "Custom crosshair: use cl_crosshairalpha (0 = opaque)",
+        ),
+        (
+            "cl_crosshairalpha",
+            "200",
+            "Custom crosshair: opacity (0 to 255)",
+        ),
+        (
+            "cl_crosshair_screen_height",
+            "0",
+            "Custom crosshair: 0 = sizes count like in CS:GO, else they are pixels on a screen of this height like in CS2 (240 to 65535)",
+        ),
+        (
+            "cl_crosshairgap_useweaponvalue",
+            "0",
+            "Custom crosshair: every weapon has its own gap, as with the original crosshair (0 or 1)",
+        ),
+        (
+            "cl_crosshairoutline_r",
+            "0",
+            "Custom crosshair: red of the outline (0 to 255)",
+        ),
+        (
+            "cl_crosshairoutline_g",
+            "0",
+            "Custom crosshair: green of the outline (0 to 255)",
+        ),
+        (
+            "cl_crosshairoutline_b",
+            "0",
+            "Custom crosshair: blue of the outline (0 to 255)",
+        ),
+        (
+            "cl_crosshairoutline_a",
+            "255",
+            "Custom crosshair: opacity of the outline (0 to 255)",
+        ),
+        (
+            "cl_crosshair_dynamic_splitdist",
+            "7",
+            "Custom crosshair, style 2: opened further than this the lines split in two (0 to 127)",
+        ),
+        (
+            "cl_crosshair_dynamic_splitalpha_innermod",
+            "1",
+            "Custom crosshair, style 2: opacity of the inner parts of split lines (0 to 1)",
+        ),
+        (
+            "cl_crosshair_dynamic_splitalpha_outermod",
+            "0.5",
+            "Custom crosshair, style 2: opacity of the outer parts of split lines (0 to 1)",
+        ),
+        (
+            "cl_crosshair_dynamic_maxdist_splitratio",
+            "0.3",
+            "Custom crosshair: share of the outer parts of split lines in style 2, and of the arcs in the ring of style 9 (0 to 1)",
+        ),
+        (
+            "cl_crosshair_dynamic_spread_limit",
+            "255",
+            "Custom crosshair, styles 0, 1 and 7: how far they open at most, counted like cl_crosshairsize (0 to 255)",
+        ),
+        (
+            "cl_crosshair_sniper_width",
+            "1",
+            "Thickness of the lines in the scope of sniper rifles in pixels (0 to 20, 1 = the original)",
+        ),
+        (
+            "cl_radar_custom",
+            "0",
+            "Draw the radar with the map picture (0 = the original radar)",
+        ),
+        ("cl_radar_scale", "0.7", "Custom radar: zoom (0.25 to 3)"),
+        (
+            "cl_radar_always_centered",
+            "1",
+            "Custom radar: keep the player in the middle (0 = do not look past the edge of the map)",
+        ),
+        (
+            "cl_radar_rotate",
+            "1",
+            "Custom radar: turn with the view (0 = north is up)",
+        ),
+        (
+            "cl_radar_icon_scale_min",
+            "0.6",
+            "Custom radar: smallest size of the icons when zoomed out (0.4 to 1)",
+        ),
+        (
+            "cl_radar_square",
+            "0",
+            "Custom radar: square instead of round (0 or 1)",
+        ),
+        (
+            "cl_hud_radar_scale",
+            "1",
+            "Custom radar: size of the panel (0.5 to 3, never larger than the screen)",
+        ),
+        (
+            "cl_hud_radar_x",
+            "0",
+            "Custom radar: place on the screen, 0 = left edge, 1 = right edge; faint where it covers the crosshair",
+        ),
+        (
+            "cl_hud_radar_y",
+            "0",
+            "Custom radar: place on the screen, 0 = upper edge, 1 = lower edge",
+        ),
+        (
+            "cl_hud_radar_alpha",
+            "1",
+            "Custom radar: opacity of all of it (0.1 to 1)",
+        ),
+        (
+            "cl_hud_radar_background_alpha",
+            "0.62",
+            "Custom radar: opacity of the ground under the map (0 to 1)",
+        ),
+        (
+            "cl_radar_map_alpha",
+            "1",
+            "Custom radar: opacity of the picture of the map (0 to 1)",
+        ),
+        (
+            "cl_radar_icon_scale",
+            "1",
+            "Custom radar: size of the icons (0.5 to 3)",
+        ),
+        (
+            "cl_radar_view_cone",
+            "1",
+            "Custom radar: opacity of the cone the player looks into (0 to 1)",
+        ),
+        (
+            "cl_buymenu_style",
+            "0",
+            "Buy menu: 0 = original, 1 = all categories side by side as in CS2",
+        ),
+    ] {
+        reg.register(name, value, arch, description);
+    }
+
     reg.register(
         "cl_mute_enemy_team",
         "0",

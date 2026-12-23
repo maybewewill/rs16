@@ -1026,7 +1026,7 @@ impl VguiRuntime {
     /// The dark area behind the viewport menus: three strips and four corner pictures, open between
     /// `gap.0` and `gap.0 + gap.1`.
     #[allow(clippy::too_many_arguments)]
-    fn paint_round_fill(
+    pub(crate) fn paint_round_fill(
         &mut self,
         ctx: &egui::Context,
         painter: &egui::Painter,

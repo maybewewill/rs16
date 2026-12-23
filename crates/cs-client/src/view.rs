@@ -379,6 +379,14 @@ pub struct ViewStats {
     pub beams: usize,
 }
 
+/// Where a player of the frame stands and looks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerPose {
+    pub number: u8,
+    pub origin: Vec3,
+    pub yaw: f32,
+}
+
 /// Everything a frame draws, apart from the HUD.
 #[derive(Debug, Clone)]
 pub struct FrameView {
@@ -419,6 +427,8 @@ pub struct FrameView {
     pub waterlevel: u8,
     /// Flat `entity_index -> Option<Vec3>` position table sized to `max_edicts` (`O(1)` lookup, zero hashing).
     pub entity_positions: Vec<Option<Vec3>>,
+    /// The players among the entities of this frame.
+    pub player_poses: Vec<PlayerPose>,
     pub impact_sounds: Vec<SoundStart>,
     pub radio_audio: Vec<(u8, String, u8)>,
     pub reload_sounds: Vec<(u8, u8)>,
@@ -486,6 +496,7 @@ impl Default for FrameView {
             listener_right: Vec3::Y,
             waterlevel: 0,
             entity_positions: Vec::new(),
+            player_poses: Vec::new(),
             impact_sounds: Vec::new(),
             radio_audio: Vec::new(),
             reload_sounds: Vec::new(),
@@ -539,6 +550,7 @@ impl FrameView {
         self.decals_reset = false;
         self.anim_sounds.clear();
         self.entity_positions.fill(None);
+        self.player_poses.clear();
         self.impact_sounds.clear();
         self.radio_audio.clear();
         self.reload_sounds.clear();
@@ -3263,6 +3275,15 @@ impl ViewBuilder {
         let mut seen_weapon_players: u32 = 0;
         for e in &emitted.entities {
             out.entity_positions[usize::from(e.number)] = Some(e.origin);
+            if e.kind == EntityKind::Player
+                && let Ok(number) = u8::try_from(e.number)
+            {
+                out.player_poses.push(PlayerPose {
+                    number,
+                    origin: e.origin,
+                    yaw: e.angles.y,
+                });
+            }
             if e.kind == EntityKind::Player
                 && let Some(pid) = u8::try_from(e.number)
                     .ok()

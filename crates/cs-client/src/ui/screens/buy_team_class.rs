@@ -18,6 +18,10 @@ use crate::ui::vgui2::runtime::{
     panel_button_text_inset, scheme_color_or,
 };
 
+mod buy_grid;
+
+pub use buy_grid::{Belongings, BuyGridCtx, GridBind, grid_bind};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VguiMenuKind {
     Team,
@@ -148,6 +152,7 @@ pub struct BuyClassTeamMenuUi {
     key_focus: bool,
     cached_preview: Option<(String, ClassResPanel)>,
     map_scroll_y: f32,
+    grid: buy_grid::BuyGrid,
 }
 
 impl BuyClassTeamMenuUi {
@@ -190,6 +195,7 @@ impl BuyClassTeamMenuUi {
         self.focus_index = 0;
         self.key_focus = false;
         self.map_scroll_y = 0.0;
+        self.grid = Default::default();
     }
 
     /// Retail `BuyClose` user message handler (client.dll 0x10051760) calls
@@ -213,6 +219,7 @@ impl BuyClassTeamMenuUi {
         self.focus_index = 0;
         self.key_focus = false;
         self.map_scroll_y = 0.0;
+        self.grid = Default::default();
     }
 
     /// Resolve `CCSBuyMenu` sub-navigation (both `.res` paths like `Resource/UI/BuyRifles.res`
@@ -1031,9 +1038,13 @@ fn is_hidden_cz_class_button(vfs: Option<&Vfs>, field_name: &str) -> bool {
 /// `as_restrict` is disabled when the level is `maps/as_*`, one flagged `de_useonly` is disabled
 /// on every level that is not `maps/de_*`.
 pub fn map_disables_buy_button(node: &VguiLayoutNode, map_name: &str) -> bool {
+    map_forbids(node.as_restrict, node.de_useonly, map_name)
+}
+
+fn map_forbids(as_restrict: bool, de_useonly: bool, map_name: &str) -> bool {
     let lower = map_name.to_ascii_lowercase();
     let base = lower.strip_prefix("maps/").unwrap_or(&lower);
-    (node.as_restrict && base.starts_with("as_")) || (node.de_useonly && !base.starts_with("de_"))
+    (as_restrict && base.starts_with("as_")) || (de_useonly && !base.starts_with("de_"))
 }
 
 /// Filter TeamMenu buttons by server `allowed_keys` bitmask or `vipbutton` on non-`as_` maps.

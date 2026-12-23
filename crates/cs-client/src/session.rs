@@ -601,6 +601,25 @@ impl Session {
         }
     }
 
+    /// Whether the local player has a tactical shield.
+    pub fn holds_shield(&self) -> bool {
+        let shield = |d: &cs_proto48::delta::GoldSrcClientData| {
+            d.iuser3 & cs_clientcore::weapons_predict::PLAYER_HOLDING_SHIELD != 0
+        };
+        match &self.kind {
+            Kind::Demo { player, .. } => player.client_data().is_some_and(shield),
+            _ => with_conn!(self, c => c.client_data().is_some_and(shield), else false),
+        }
+    }
+
+    /// See [`LocalGame::buy_time_left`]; a server elsewhere does not tell it.
+    pub fn buy_time_left(&self) -> Option<f32> {
+        match &self.kind {
+            Kind::Local { game, .. } => game.buy_time_left(),
+            _ => None,
+        }
+    }
+
     /// The footsteps and other sounds the prediction made.
     pub fn take_predicted_sounds(&mut self) -> Vec<cs_clientcore::predict::PredictedSound> {
         with_conn_mut!(self, c => c.predictor_mut().take_sounds(), else Vec::new())

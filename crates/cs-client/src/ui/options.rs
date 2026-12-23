@@ -10,10 +10,12 @@
 //!   - 1280x800 (`s = 1.111`): `580x493` at `(350, 153)`
 //!   - 1280x1024 (`s = 1.422`): `742x631` at `(269, 196)`
 //! - `PropertySheet` spans `(5, 55, 512, 352) * s` with tabs in order
-//!   `Multiplayer | Audio | Video | Aim | Keyboard | Voice | Content`; active tab sits at `y = 29..55 * s`
+//!   `Multiplayer | Audio | Video | Aim | Keyboard | Voice | Content` and our own `Extras`; active tab sits at `y = 29..55 * s`
 //!   and merges into the sheet top border, inactive tabs sit at `y = 31..55 * s`, `tab_w = max(64*s, text_w + 16*s)`.
 //! - Subpages (`OptionsSub*.res`) resolve all child controls relative to `(dlg_x + 5*s, dlg_y + 55*s)` scaled by `s`.
 //! - Bottom buttons (`OK`, `Cancel`, `Apply`) sit at `(277, 411, 72, 24)*s`, `(357, 411, 72, 24)*s`, `(437, 411, 72, 24)*s`.
+
+mod extras;
 
 use cs_assets::scheme::LocalizationTable;
 use cs_assets::vgui_res::{ControlKind, TextAlignment, VguiResDocument};
@@ -427,6 +429,8 @@ pub enum OptionsTab {
     Video,
     Voice,
     Lock,
+    /// The custom crosshair and radar, not in the original.
+    Extras,
 }
 
 impl OptionsTab {
@@ -439,6 +443,7 @@ impl OptionsTab {
             "keyboard" => Some(Self::Keyboard),
             "voice" => Some(Self::Voice),
             "content" | "lock" => Some(Self::Lock),
+            "extras" => Some(Self::Extras),
             _ => None,
         }
     }
@@ -483,6 +488,7 @@ pub struct OptionsUi {
     was_open: bool,
     snapshot: Option<OptionsSnapshot>,
     adv_snapshot: Option<Vec<(String, String)>>,
+    extras: extras::ExtrasPage,
 }
 
 /// Parse Valve/CS 1.6 `gfx/shell/kb_def.lst` into default `(key, command)` bind pairs.
@@ -689,6 +695,7 @@ impl OptionsUi {
 
     fn capture_snapshot(&self, cvars: &CVarRegistry) -> OptionsSnapshot {
         let mut names: Vec<&str> = MANAGED_OPTION_CVARS.to_vec();
+        names.extend(extras::cvars());
         if let Some(ref scr) = self.user_script {
             for opt in &scr.options {
                 names.push(opt.cvar.as_str());
@@ -837,6 +844,9 @@ impl OptionsUi {
         cvars: &mut CVarRegistry,
         o: &OptionsRenderCtx<'_>,
     ) {
+        if !self.open || self.tab != OptionsTab::Extras {
+            self.extras.close();
+        }
         if !self.open {
             self.was_open = false;
             self.rebinding_cmd = None;
@@ -960,6 +970,7 @@ impl OptionsUi {
                         OptionsTab::Lock,
                         loc_or(o.loc, "#GameUI_Content", "Content"),
                     ),
+                    (OptionsTab::Extras, "Extras".into()),
                 ];
                 let mut tx = dlg_min.x + (5.0 * s).round();
                 let fonts = runtime.tracker_scheme.fonts.clone();
@@ -973,7 +984,17 @@ impl OptionsUi {
                             ctx, o.vfs, &fonts, "tracker", "Default", screen_h, label, s,
                         )
                         .x;
-                    let tab_w = (tw + tab_pad_w).round().max(min_tab_w);
+                    // The tabs of the original leave room for the text of one more only, and in
+                    // some languages not even that.
+                    let (tab_w, inset_x) = if *tab_val == OptionsTab::Extras {
+                        let inset = (6.0 * s).round();
+                        let tab_w = (tw + 2.0 * inset).round();
+                        tx = tx.min(sheet_rect.right() - tab_w);
+                        (tab_w, inset)
+                    } else {
+                        let tab_w = (tw + tab_pad_w).round().max(min_tab_w);
+                        (tab_w, (8.0 * s).round())
+                    };
                     let active = self.tab == *tab_val;
                     let top_y = dlg_min.y
                         + if active {
@@ -1030,7 +1051,6 @@ impl OptionsUi {
                     } else {
                         tc.palette.bright_text
                     };
-                    let inset_x = (8.0 * s).round();
                     let lbl_rect = Rect::from_min_max(
                         Pos2::new(
                             tab_rect.left() + inset_x,
@@ -1074,6 +1094,7 @@ impl OptionsUi {
                     }
                     OptionsTab::Voice => self.show_voice(ui, runtime, &tc, cvars, o, page_origin),
                     OptionsTab::Lock => self.show_content(ui, runtime, &tc, cvars, o, page_origin),
+                    OptionsTab::Extras => self.extras.show(ui, runtime, &tc, cvars, page_origin),
                 }
 
                 // Bottom buttons: `OK` `(277,411,72,24)*s`, `Cancel` `(357,411,72,24)*s`, `Apply` `(437,411,72,24)*s`

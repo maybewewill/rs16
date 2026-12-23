@@ -8,7 +8,9 @@ pub mod server_browser;
 pub mod server_browser_store;
 pub mod spectator;
 
-pub use buy_team_class::{BuyClassTeamMenuUi, BuyMenuRenderCtx, VguiMenuKind};
+pub use buy_team_class::{
+    Belongings, BuyClassTeamMenuUi, BuyGridCtx, BuyMenuRenderCtx, GridBind, VguiMenuKind, grid_bind,
+};
 pub use command_menu::CommandMenuUi;
 pub use dialogs::{
     DemoPlayerUi, DemoTransportState, DemoUiAction, DialogRenderCtx, DisconnectErrorDialog,

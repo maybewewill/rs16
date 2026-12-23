@@ -2,6 +2,8 @@
 
 pub mod chat;
 pub mod console;
+pub mod custom_crosshair;
+pub mod custom_radar;
 pub mod cz_hud;
 pub mod hud;
 pub mod hud_extras;
@@ -261,6 +263,10 @@ pub fn draw_crosshair_vgui(
     inputs: &CrosshairInputs,
 ) {
     if !cvars.get_bool("crosshair") {
+        return;
+    }
+    if cvars.get_bool("cl_crosshair_custom") {
+        custom_crosshair::draw(ctx, cvars, state, inputs);
         return;
     }
     let screen = ctx.content_rect();

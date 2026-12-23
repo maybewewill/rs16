@@ -66,11 +66,11 @@ use cs_client::ui::options::{OptionsRenderCtx, OptionsUi, VideoApplyRequest};
 use cs_client::ui::say_text::{ChatLines, HudChatEntry};
 use cs_client::ui::scoreboard::{ScoreRow, ScoreboardRenderCtx, show_scoreboard_vgui};
 use cs_client::ui::screens::{
-    BuyClassTeamMenuUi, BuyMenuRenderCtx, CommandMenuUi, DemoPlayerUi, DemoUiAction,
-    DialogRenderCtx, DisconnectErrorDialog, LoadingDialogUi, MotdRenderCtx, MotdVguiUi,
-    PlayerListDialogUi, ServerPasswordUi, SpecSidebarPlayer, SpectatorMode, SpectatorRenderCtx,
-    SpectatorVguiUi, VguiMenuKind, collect_spec_sidebar_players, decode_voice_ban_file,
-    encode_voice_ban_file,
+    Belongings, BuyClassTeamMenuUi, BuyGridCtx, BuyMenuRenderCtx, CommandMenuUi, DemoPlayerUi,
+    DemoUiAction, DialogRenderCtx, DisconnectErrorDialog, GridBind, LoadingDialogUi, MotdRenderCtx,
+    MotdVguiUi, PlayerListDialogUi, ServerPasswordUi, SpecSidebarPlayer, SpectatorMode,
+    SpectatorRenderCtx, SpectatorVguiUi, VguiMenuKind, collect_spec_sidebar_players,
+    decode_voice_ban_file, encode_voice_ban_file, grid_bind,
 };
 use cs_client::ui::server_menu::{
     draw_styled_text_menu_vgui, draw_text_menu_vgui, menu_key_enabled,
@@ -1002,6 +1002,42 @@ impl Cs16App {
             || !self.mod_transfer.pending_approvals().is_empty()
     }
 
+    /// The buy menu of `cl_buymenu_style 1` is open and has the keys.
+    fn buy_grid_on_top(&self) -> bool {
+        self.cvars.get_i32("cl_buymenu_style") == 1
+            && self.buy_team_class_ui.is_buy_menu()
+            && !self.menu_ui.visible
+            && !self.console_ui.open
+            && !self.options_ui.open
+            && !self.chat_ui.open
+            && !self.motd_ui.open
+            && !self.player_list_ui.open
+            && !self.demo_player_ui.open
+            && !self.password_ui.open
+            && !self.disconnect_err_ui.open
+            && !self.quit_prompt_open
+    }
+
+    /// The keys bound to buying work while the grid is open, and the one of `buy` closes it.
+    fn buy_grid_takes_key(
+        &mut self,
+        key_name: &str,
+        repeat: bool,
+        event_loop: Option<&ActiveEventLoop>,
+    ) -> bool {
+        match self.cvars.bind_for_key(key_name).and_then(grid_bind) {
+            Some(_) if repeat => true,
+            Some(GridBind::Close) => {
+                self.buy_team_class_ui.close();
+                self.session.with_hud_mut(|h| h.vgui_menu = None);
+                self.sync_cursor_capture();
+                true
+            }
+            Some(GridBind::Run) => self.handle_bound_key(key_name, true, event_loop),
+            None => false,
+        }
+    }
+
     fn wants_mouse_capture(&self) -> bool {
         self.is_in_game() && !self.any_modal_open()
     }
@@ -1922,6 +1958,11 @@ impl Cs16App {
                         let had_page = self.motd_ui.open || self.buy_team_class_ui.is_open();
                         if self.console_ui.open {
                             self.console_ui.open = false;
+                        } else if self.buy_grid_on_top() {
+                            self.buy_team_class_ui.grid_step_back();
+                            if !self.buy_team_class_ui.is_open() {
+                                self.session.with_hud_mut(|h| h.vgui_menu = None);
+                            }
                         } else if had_page && !self.menu_ui.visible {
                             self.motd_ui.open = false;
                             self.feeds.motd_open = false;
@@ -2860,6 +2901,16 @@ impl Cs16App {
         // while any modal menu (Console/Chat/MainMenu/Options/Buy/MOTD/Dialogs) is open.
         if code == KeyCode::Tab && !self.any_modal_open() && self.is_in_game() {
             self.input_state.apply_action_input("showscores", pressed);
+            return true;
+        }
+
+        // The numbers belong to the menu, whatever they are bound to.
+        if pressed
+            && digit_of(code).is_none()
+            && self.buy_grid_on_top()
+            && let Some(key_name) = physical_key_to_goldsrc(code)
+            && self.buy_grid_takes_key(key_name, event.repeat, Some(event_loop))
+        {
             return true;
         }
 
@@ -4081,6 +4132,12 @@ impl Cs16App {
             };
             self.session
                 .with_hud(|h| self.hud_anim.step_with_pose(h, hud_now, origin, angles));
+            if self.cvars.get_bool("cl_radar_custom") && has_view {
+                let number = self.session.local_slot().map_or(0, |s| s.saturating_add(1));
+                let (radar, poses) = (&mut self.hud_anim.radar, &self.frame_view.player_poses);
+                self.session
+                    .with_hud(|h| radar.step(h, number, poses, hud_now));
+            }
         }
 
         if has_view {
@@ -4340,6 +4397,7 @@ impl Cs16App {
         let mut cancel_loading = false;
 
         let host_seconds = self.host_seconds();
+        let grid_has_keys = self.buy_grid_on_top();
         let Some(rt) = &mut self.runtime else {
             return false;
         };
@@ -4942,10 +5000,26 @@ impl Cs16App {
                     can_cancel,
                     money: hud_money,
                 };
+                let grid = (self.cvars.get_i32("cl_buymenu_style") == 1).then(|| BuyGridCtx {
+                    have: self
+                        .session
+                        .with_hud(|h| {
+                            let weapons = self.session.owned_weapons();
+                            Belongings::new(h, weapons, self.session.holds_shield())
+                        })
+                        .unwrap_or_default(),
+                    time_left: self.session.buy_time_left(),
+                    sprites: rt.hud_sprites.as_ref(),
+                    text_menu: styled_menu_now.is_some(),
+                    has_keys: grid_has_keys,
+                });
                 let was_open = self.buy_team_class_ui.is_open();
-                vgui_cmd_out =
-                    self.buy_team_class_ui
-                        .show(&rt.egui_ctx, &mut self.vgui_rt, &buy_ctx);
+                vgui_cmd_out = self.buy_team_class_ui.show_styled(
+                    &rt.egui_ctx,
+                    &mut self.vgui_rt,
+                    &buy_ctx,
+                    grid.as_ref(),
+                );
                 if was_open && !self.buy_team_class_ui.is_open() {
                     vgui_closed = true;
                 }
@@ -7659,6 +7733,69 @@ mod tests {
         assert_eq!(physical_key_to_goldsrc(KeyCode::F1), Some("f1"));
         assert_eq!(physical_key_to_goldsrc(KeyCode::F2), Some("f2"));
         assert_eq!(physical_key_to_goldsrc(KeyCode::ArrowUp), Some("uparrow"));
+    }
+
+    #[test]
+    fn the_buy_grid_opens_from_the_server_and_escape_does_not_open_the_game_menu() {
+        let _gpu = cs_client::render::headless_gpu_test_lock();
+        let Some(mut app) = gap_regress_d4_app::try_new_headless_demo_app(1280, 800) else {
+            return;
+        };
+        gap_regress_d4_app::spawn_on_team(&mut app, "jointeam 2");
+        let open = |app: &mut Cs16App, key: &str| {
+            assert!(app.handle_bound_key(key, true, None));
+            for _ in 0..20 {
+                app.render_and_step(None);
+                if app.buy_team_class_ui.is_open() {
+                    break;
+                }
+            }
+            assert!(app.buy_team_class_ui.is_buy_menu());
+        };
+        let toggle = |app: &mut Cs16App| {
+            let _ = app.process_actions(vec![EngineAction::ToggleMenu], None);
+            assert!(!app.buy_team_class_ui.is_open());
+            app.render_and_step(None);
+            assert!(!app.buy_team_class_ui.is_open());
+            std::mem::take(&mut app.menu_ui.visible)
+        };
+        // The original: the key press goes on to the game menu, and no buying key works.
+        open(&mut app, "b");
+        assert!(!app.buy_grid_on_top());
+        assert!(toggle(&mut app));
+
+        app.cvars.set("cl_buymenu_style", "1");
+        open(&mut app, "b");
+        assert!(app.buy_grid_on_top());
+        assert!(!toggle(&mut app));
+
+        open(&mut app, "b");
+        // The server sells and the menu stays.
+        let money = |app: &Cs16App| app.session.with_hud(|h| h.money).unwrap();
+        let before = money(&app);
+        app.session.send_stringcmd("flash");
+        for _ in 0..20 {
+            app.render_and_step(None);
+        }
+        assert_eq!(before - money(&app), 200);
+        assert!(app.buy_grid_on_top());
+        app.console_ui.open = true;
+        assert!(!app.buy_grid_on_top());
+        app.console_ui.open = false;
+        assert!(app.buy_grid_takes_key("b", true, None), "a held key");
+        assert!(!app.buy_grid_takes_key("w", false, None));
+        assert!(app.buy_team_class_ui.is_open());
+        app.cvars.execute_script("bind F3 buyequip");
+        assert!(app.buy_grid_takes_key("f3", false, None));
+        for _ in 0..20 {
+            app.render_and_step(None);
+        }
+        let page = app.buy_team_class_ui.active_res.clone().unwrap_or_default();
+        assert!(page.contains("BuyEquipment"), "{page}");
+        assert!(app.buy_grid_takes_key("b", false, None));
+        app.render_and_step(None);
+        assert!(!app.buy_team_class_ui.is_open());
+        assert!(app.wants_mouse_capture());
     }
 
     #[test]

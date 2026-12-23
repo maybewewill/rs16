@@ -177,7 +177,7 @@ evidence = "crates/cs-client/tests/phase10_ui.rs::ui_screen_demo_player_dialog_s
 [[item]]
 id = "ui_screen_options_all_tabs"
 status = "tested"
-evidence = "crates/cs-client/tests/phase10_ui.rs::ui_screen_options_all_tabs_covers_7_tabs_and_user_scr"
+evidence = "crates/cs-client/tests/phase10_ui.rs::ui_screen_options_all_tabs_covers_8_tabs_and_user_scr"
 
 [[item]]
 id = "ui_screen_create_server_gameplay_page"

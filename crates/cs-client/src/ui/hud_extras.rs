@@ -5,6 +5,7 @@
 //! - Directional `Damage` chevrons + left-margin `dmg_*` hazard icons
 //! - `titles.txt` / `HudText` / `HudTextArgs` + `TE_TEXTMESSAGE` AMX HUD/DHUD FX (`0` fade, `1` flicker, `2` typewriter)
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
 use cs_assets::scheme::{LocalizationTable, load_overview_image_rgba};
@@ -40,9 +41,27 @@ pub const DMG_SLOWFREEZE: u32 = 1 << 22;
 pub struct OverviewMapTex {
     pub spec: OverviewSpec,
     pub texture: TextureHandle,
+    smaller: OnceCell<Vec<TextureHandle>>,
 }
 
 impl OverviewMapTex {
+    pub fn new(spec: OverviewSpec, texture: TextureHandle) -> Self {
+        Self {
+            spec,
+            texture,
+            smaller: OnceCell::new(),
+        }
+    }
+
+    /// The picture in halves of its size, for a radar that has more than one texel on a pixel.
+    pub(super) fn smaller(&self, ctx: &egui::Context, vfs: &cs_vfs::Vfs) -> &[TextureHandle] {
+        self.smaller.get_or_init(|| {
+            load_overview_image_rgba(vfs, &self.spec.image)
+                .map(|picture| super::custom_radar::smaller_pictures(ctx, &picture))
+                .unwrap_or_default()
+        })
+    }
+
     pub fn load(ctx: &egui::Context, vfs: &cs_vfs::Vfs, map_name: &str) -> Option<Self> {
         let spec = OverviewSpec::load(vfs, map_name)?;
         if spec.image.is_empty() {
@@ -58,7 +77,7 @@ impl OverviewMapTex {
             col,
             egui::TextureOptions::LINEAR,
         );
-        Some(Self { spec, texture })
+        Some(Self::new(spec, texture))
     }
 }
 

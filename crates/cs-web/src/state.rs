@@ -44,7 +44,8 @@ use cs_client::ui::options::{OptionsRenderCtx, OptionsUi};
 use cs_client::ui::say_text::{ChatLines, HudChatEntry};
 use cs_client::ui::scoreboard::{ScoreRow, ScoreboardRenderCtx, show_scoreboard_vgui};
 use cs_client::ui::screens::buy_team_class::{
-    BuyClassTeamMenuUi, BuyMenuRenderCtx, VguiMenuKind, find_button_by_hotkey,
+    Belongings, BuyClassTeamMenuUi, BuyGridCtx, BuyMenuRenderCtx, GridBind, VguiMenuKind,
+    find_button_by_hotkey, grid_bind,
 };
 use cs_client::ui::screens::{
     CommandMenuUi, DemoPlayerUi, DemoTransportState, DemoUiAction, DialogRenderCtx,
@@ -1770,17 +1771,29 @@ impl WebClientState {
 
         // Direct physical digit hotkeys (`0..9`, `F1`, `F2`) when VGUI2 Buy/Team/Class menu is topmost
         // (supports both browser interaction & headless tests regardless of `QWERTY` vs `ЙЦУКЕН`).
-        let buy_topmost = self.buy_team_class_ui.is_open()
-            && !self.console_ui.open
-            && !self.chat_ui.open
-            && !self.options_ui.open
-            && !self.menu_ui.visible
-            && !self.motd_ui.open
-            && !self.player_list_ui.open
-            && !self.demo_player_ui.open
-            && !self.password_ui.open
-            && !self.disconnect_err_ui.open;
-        if buy_topmost && pressed && !repeat {
+        let buy_topmost = self.buy_menu_on_top();
+        if buy_topmost && self.buy_grid_open() {
+            // The numbers belong to the menu, whatever they are bound to; it takes them from egui.
+            if pressed
+                && dom_code_digit(code).is_none()
+                && let Some(key_name) = code_to_goldsrc(code)
+                && let Some(bind) = self.cvars.bind_for_key(key_name).and_then(grid_bind)
+            {
+                if !repeat {
+                    match bind {
+                        GridBind::Close => {
+                            self.buy_team_class_ui.close();
+                            self.clear_vgui_menu();
+                        }
+                        GridBind::Run => {
+                            let actions = self.cvars.handle_key_bind(key_name, true);
+                            self.process_actions(actions);
+                        }
+                    }
+                }
+                return true;
+            }
+        } else if buy_topmost && pressed && !repeat {
             if let Some(digit) = dom_code_digit(code) {
                 self.handle_vgui_menu_digit(digit);
                 return true;
@@ -2214,6 +2227,11 @@ impl WebClientState {
                             self.console_ui.open = false;
                         } else if self.motd_ui.open {
                             self.motd_ui.open = false;
+                        } else if self.buy_grid_open() {
+                            self.buy_team_class_ui.grid_step_back();
+                            if !self.buy_team_class_ui.is_open() {
+                                self.clear_vgui_menu();
+                            }
                         } else if self.buy_team_class_ui.is_open() {
                             self.buy_team_class_ui.close();
                             self.clear_vgui_menu();
@@ -3275,6 +3293,15 @@ impl WebClientState {
                     .step_with_pose(&conn.fx().hud, sess_now, origin, angles);
             }
         }
+        if self.cvars.get_bool("cl_radar_custom")
+            && let Some(fv) = &built_view
+        {
+            let number = self.local_slot().map_or(0, |s| s.saturating_add(1));
+            if let Some(hud) = session_hud(&self.session) {
+                let radar = &mut self.hud_anim.radar;
+                radar.step(hud, number, &fv.player_poses, sess_now);
+            }
+        }
 
         let listener = self.camera.position.to_array();
         let right = if let Some(fv) = &built_view {
@@ -3670,6 +3697,49 @@ impl WebClientState {
             .unwrap_or(true)
     }
 
+    fn buy_menu_on_top(&self) -> bool {
+        self.buy_team_class_ui.is_open()
+            && !self.console_ui.open
+            && !self.chat_ui.open
+            && !self.options_ui.open
+            && !self.menu_ui.visible
+            && !self.motd_ui.open
+            && !self.player_list_ui.open
+            && !self.demo_player_ui.open
+            && !self.password_ui.open
+            && !self.disconnect_err_ui.open
+    }
+
+    /// The open menu is the buy menu of `cl_buymenu_style 1`.
+    fn buy_grid_open(&self) -> bool {
+        self.cvars.get_i32("cl_buymenu_style") == 1 && self.buy_team_class_ui.is_buy_menu()
+    }
+
+    fn buy_grid_ctx<'a>(
+        &self,
+        sprites: Option<&'a HudSprites>,
+        text_menu: bool,
+    ) -> Option<BuyGridCtx<'a>> {
+        if !self.buy_grid_open() {
+            return None;
+        }
+        let (data, time_left) = match &self.session {
+            SessionMode::Idle => (None, None),
+            SessionMode::Local { game } => (game.connection().client_data(), game.buy_time_left()),
+            SessionMode::Remote { conn, .. } => (conn.client_data(), None),
+        };
+        let shield = data
+            .is_some_and(|d| d.iuser3 & cs_clientcore::weapons_predict::PLAYER_HOLDING_SHIELD != 0);
+        let have = self.with_hud(|h| Belongings::new(h, self.owned_weapons(), shield));
+        Some(BuyGridCtx {
+            have: have.unwrap_or_default(),
+            time_left,
+            sprites,
+            text_menu,
+            has_keys: self.buy_menu_on_top(),
+        })
+    }
+
     fn sync_vgui_menu_state(&mut self) {
         let use_vgui = self.cvars.get_bool("_vgui_menus");
         if !use_vgui {
@@ -3737,6 +3807,9 @@ impl WebClientState {
             return;
         }
         if let Some(digit) = parse_slot_cmd(cmd) {
+            if self.buy_grid_open() {
+                return;
+            }
             if self.buy_team_class_ui.is_open() {
                 self.handle_vgui_menu_digit(digit);
                 return;
@@ -5141,10 +5214,14 @@ impl WebClientState {
                     can_cancel,
                     money: hud_money,
                 };
+                let grid = self.buy_grid_ctx(r.hud_sprites, styled_menu_now.is_some());
                 let was_open = self.buy_team_class_ui.is_open();
-                vgui_cmd_out = self
-                    .buy_team_class_ui
-                    .show(ctx, &mut self.vgui_rt, &buy_ctx);
+                vgui_cmd_out = self.buy_team_class_ui.show_styled(
+                    ctx,
+                    &mut self.vgui_rt,
+                    &buy_ctx,
+                    grid.as_ref(),
+                );
                 if was_open && !self.buy_team_class_ui.is_open() {
                     vgui_closed = true;
                 }
@@ -6430,6 +6507,30 @@ mod tests {
             "_vgui_menus 1 must request VGUI menus, not text_menus"
         );
         assert!(!st.weapon_menu.is_open());
+    }
+
+    #[test]
+    fn the_buy_grid_takes_the_numbers_itself_and_escape_steps_back() {
+        let mut st = WebClientState::default();
+        st.menu_ui.visible = false;
+        st.motd_ui.open = false;
+        st.cvars.set("cl_buymenu_style", "1");
+        let press = |st: &mut WebClientState, code: &str, key: &str| {
+            st.on_key_event(code, key, true, false, false, false, false, false)
+        };
+        st.buy_team_class_ui.open_kind(VguiMenuKind::Buy, true);
+        // The original turns 4 into its page of rifles at once.
+        press(&mut st, "Digit4", "4");
+        st.dispatch_command("slot4");
+        let page = st.buy_team_class_ui.active_res.clone();
+        assert_eq!(page.as_deref(), Some("resource/UI/MainBuyMenu.res"));
+        assert!(press(&mut st, "Escape", "Escape"));
+        assert!(!st.buy_team_class_ui.is_open());
+        assert!(!st.menu_ui.visible);
+        // The key of `buy` closes it too.
+        st.buy_team_class_ui.open_kind(VguiMenuKind::Buy, true);
+        assert!(press(&mut st, "KeyB", "b"));
+        assert!(!st.buy_team_class_ui.is_open());
     }
 
     #[test]

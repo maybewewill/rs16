@@ -574,6 +574,21 @@ impl LocalServer {
         }
     }
 
+    fn sv_time(&self) -> f64 {
+        match self {
+            Self::Vanilla(s) => s.sv_time(),
+            Self::Modded(s) => s.sv_time(),
+        }
+    }
+
+    fn cvar_f32(&self, name: &str) -> f32 {
+        let text = match self {
+            Self::Vanilla(s) => s.cvar_str(name),
+            Self::Modded(s) => s.cvar_str(name),
+        };
+        text.trim().parse().unwrap_or(0.0)
+    }
+
     fn take_pending_change_level(&mut self) -> Option<String> {
         match self {
             Self::Vanilla(s) => s.take_pending_change_level(),
@@ -1288,6 +1303,21 @@ impl LocalGame {
         self.now
     }
 
+    /// Seconds of this round in which the server still sells, `None` when it always does.
+    pub fn buy_time_left(&self) -> Option<f32> {
+        let cvar = |name| self.server.cvar_f32(name);
+        if cvar("mp_buy_anywhere") != 0.0 || cvar("mp_warmup_mode") != 0.0 {
+            return None;
+        }
+        let whole = ((cvar("mp_buytime") * 60.0) as i32).max(cs_game::buy::MIN_BUY_TIME) as f32;
+        let rules = &self.cs_game().state().rules;
+        if rules.is_freeze_period() {
+            return Some(whole);
+        }
+        let gone = (self.server.sv_time() - rules.round_start_time()) as f32;
+        Some((whole - gone).clamp(0.0, whole))
+    }
+
     /// Stops the server, telling the client why.
     pub fn shutdown(&mut self) {
         self.server.shutdown(&mut self.net, "Server shutting down");
@@ -1365,6 +1395,33 @@ mod tests {
 
     /// The built-in client answers the server's consistency list from the files of the game:
     /// all of the exact files, some of them, or none; and one player, who is not asked.
+    #[test]
+    fn the_buy_time_runs_out() {
+        let opts = LocalOptions {
+            bots: 0,
+            ..LocalOptions::repeatable()
+        };
+        let map = ServerMap::stub("de_dust2");
+        let mut game = LocalGame::start_with_map(map, None, &opts).expect("host signs on");
+        game.console("mp_warmup_mode 0");
+        game.console("mp_buytime 0.5");
+        game.console("mp_freezetime 0");
+        game.console("sv_restart 1");
+        let steps = |game: &mut LocalGame, count: usize| {
+            for _ in 0..count {
+                game.step();
+            }
+            game.buy_time_left().expect("a time")
+        };
+        let early = steps(&mut game, 200);
+        assert!(early > 0.0 && early <= 30.0, "{early}");
+        assert!(steps(&mut game, 100) < early);
+        assert_eq!(steps(&mut game, 4000), 0.0);
+        game.console("mp_buy_anywhere 1");
+        game.step();
+        assert_eq!(game.buy_time_left(), None);
+    }
+
     #[test]
     fn a_local_game_starts_with_mp_consistency_on() {
         let files = |names: &[&str]| {

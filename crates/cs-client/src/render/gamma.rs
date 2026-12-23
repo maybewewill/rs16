@@ -32,22 +32,22 @@ impl Default for GammaParams {
     }
 }
 
-/// Gamma settings of the last rendered frame, for textures that are not made by the renderer (the
-/// HUD sprite sheets).
-static DISPLAY_GAMMA: std::sync::Mutex<Option<GoldSrcGammaConfig>> = std::sync::Mutex::new(None);
+thread_local! {
+    /// Gamma settings of the last frame this thread has rendered, for textures that are not made by
+    /// the renderer (the HUD sprite sheets). A thread that draws a picture of its own beside the
+    /// game leaves those of the game alone.
+    static DISPLAY_GAMMA: std::cell::Cell<Option<GoldSrcGammaConfig>> =
+        const { std::cell::Cell::new(None) };
+}
 
-fn display_gamma() -> GoldSrcGammaConfig {
-    DISPLAY_GAMMA
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .unwrap_or_default()
+/// The settings of the last frame (the cvar defaults before the first one).
+pub fn display_gamma() -> GoldSrcGammaConfig {
+    DISPLAY_GAMMA.get().unwrap_or_default()
 }
 
 /// Records the settings a frame is drawn with; see [`display_gamma_tables`].
 pub fn publish_display_gamma(cfg: GoldSrcGammaConfig) {
-    *DISPLAY_GAMMA
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cfg);
+    DISPLAY_GAMMA.set(Some(cfg));
 }
 
 /// Tables for the settings of the last frame (the cvar defaults before the first one).

@@ -36,6 +36,7 @@ const CHAT_SPEC_COLOR: Color32 = Color32::from_rgb(204, 204, 204);
 const STATUS_BAR_COLOR: Color32 = Color32::from_rgb(255, 178, 0);
 const CHAT_GREEN_COLOR: Color32 = Color32::from_rgb(0, 204, 0);
 
+use super::custom_radar::{self, RadarMotion, RadarSettings};
 pub use super::say_text::HudChatEntry;
 use super::say_text::{CHAT_LEFT, CHAT_LINES, SayTextSpan, chat_top, say_text_spans, wrap_spans};
 
@@ -1035,7 +1036,7 @@ impl HudSprites {
         Some((self.sheets.get("640hud7")?, [sx, sy, 24.0, 24.0]))
     }
 
-    fn draw_ammo_icon(
+    pub(crate) fn draw_ammo_icon(
         &self,
         painter: &egui::Painter,
         weapon_id: u8,
@@ -1199,6 +1200,8 @@ pub struct HudAnimState {
     /// The `HudState::bar` of the last picture, and when it starts and ends.
     pub last_bar: Option<BarState>,
     pub bar: Option<(f32, f32)>,
+    /// Stepped on its own, while the custom radar is on.
+    pub radar: RadarMotion,
 }
 
 /// Height of the bar of planting and defusing.
@@ -1408,9 +1411,9 @@ impl HudAnimState {
 }
 
 /// Seconds between two changes of a blinking radar dot.
-const RADAR_BLINK_SECS: f64 = 0.15;
+pub(super) const RADAR_BLINK_SECS: f64 = 0.15;
 /// The same for the planted bomb and dead hostages, a `float` in the original.
-const RADAR_FAST_BLINK_SECS: f64 = 0.15_f32 as f64;
+pub(super) const RADAR_FAST_BLINK_SECS: f64 = 0.15_f32 as f64;
 /// The same for the dropped bomb and hostages.
 const RADAR_SLOW_BLINK_SECS: f64 = 0.35_f32 as f64;
 
@@ -1487,6 +1490,10 @@ pub struct HudExtrasContext<'a> {
     pub tracked_players: u32,
     /// `drawradar` / `hideradar`: the `CHudRadar` enable byte (client.dll `this+128`).
     pub radar_visible: bool,
+    /// The custom radar takes the place of the original one.
+    pub custom_radar: Option<RadarSettings>,
+    /// `cl_crosshair_sniper_width`, 1 is the original.
+    pub scope_line: f32,
     /// Night-vision overlay alpha (`CHudNightVision` `this+24`: 110, `+/-nvgadjust` 30..=220).
     pub nvg_alpha: u8,
 }
@@ -1519,6 +1526,8 @@ impl Default for HudExtrasContext<'_> {
             local_number: 0,
             tracked_players: 0,
             radar_visible: true,
+            custom_radar: None,
+            scope_line: 1.0,
             nvg_alpha: 110,
         }
     }
@@ -1537,6 +1546,11 @@ impl HudExtrasContext<'_> {
         }
         self.cl_radartype = cvars.get_bool("cl_radartype");
         self.radar_visible = cvars.radar_visible();
+        self.custom_radar = RadarSettings::from_cvars(cvars);
+        self.scope_line = cvars
+            .get_f32("cl_crosshair_sniper_width")
+            .round()
+            .clamp(0.0, 20.0);
         self.tracked_players = cvars.tracked_players();
         self.nvg_alpha = cvars.nvg_adjust().clamp(0, 255) as u8;
         let ct = cvars.get_f32("scr_centertime");
@@ -1557,6 +1571,13 @@ pub fn parse_con_color(s: &str) -> Option<[u8; 3]> {
         (Some(r), Some(g), Some(b)) => Some([r, g, b]),
         _ => None,
     }
+}
+
+/// The most the list of the weapons takes: five columns, one of them with cards.
+const WEAPON_LIST: Vec2 = Vec2::new(272.0, 240.0);
+
+fn weapon_list_left(screen: Rect) -> f32 {
+    screen.left() + if screen.width() >= 640.0 { 138.0 } else { 70.0 }
 }
 
 struct HudFontCtx<'a> {
@@ -1679,7 +1700,7 @@ fn draw_cs16_hud_impl(
         );
     }
     if first_person_view && hud.scoped {
-        draw_sniper_scope(&painter, screen, sprites);
+        draw_sniper_scope(&painter, screen, sprites, extras.scope_line);
     }
     // The server's screen fade is the renderer's own full-screen pass (`render/screen_fade.rs`,
     // retail blend states), so neither `hud_draw 0` nor the egui layer can skip or approximate it.
@@ -1699,6 +1720,26 @@ fn draw_cs16_hud_impl(
         state.hidden,
         round_timer_shown(state.bomb),
     );
+    let list = extras
+        .buckets
+        .filter(|b| b.is_open() && vis.weapon_buckets)
+        .map(|_| {
+            let from = Pos2::new(weapon_list_left(screen), screen.top() + 10.0);
+            Rect::from_min_size(from, WEAPON_LIST)
+        });
+    let marked_dead = state
+        .players
+        .get(&extras.local_number)
+        .is_some_and(|p| p.attrib & 1 != 0);
+    let radar = vis.radar && state.health_told && extras.radar_visible && !marked_dead;
+    // Before the parts it can be moved under.
+    if let Some(settings) = extras.custom_radar.as_ref()
+        && radar
+        && extras.hud_draw
+    {
+        let vfs = font_ctx.as_ref().and_then(|f| f.vfs);
+        custom_radar::draw(&painter, settings, hud, extras, vfs, list);
+    }
     if vis.radar && state.health_told && extras.hud_draw {
         let pain = extras.anim.map_or([0.0; 4], |a| a.pain_fades);
         let cx = screen.center().x;
@@ -2294,11 +2335,7 @@ fn draw_cs16_hud_impl(
     }
 
     // 7. Top-left: the radar of the teammates the server reports (`Radar`) and the bomb.
-    let marked_dead = state
-        .players
-        .get(&extras.local_number)
-        .is_some_and(|p| p.attrib & 1 != 0);
-    if vis.radar && state.health_told && extras.radar_visible && !marked_dead {
+    if radar && extras.custom_radar.is_none() {
         draw_radar_with_extras(&painter, sprites, hud, extras, scale);
     }
 
@@ -2306,7 +2343,7 @@ fn draw_cs16_hud_impl(
     if let Some(b) = extras.buckets.filter(|b| b.is_open())
         && vis.weapon_buckets
     {
-        let start_x = screen.left() + if screen.width() >= 640.0 { 138.0 } else { 70.0 };
+        let start_x = weapon_list_left(screen);
         let top_y = screen.top() + 10.0;
         let bits = hud.owned.iter().fold(0, |b, id| b | 1u32 << (id & 31));
         let sel_slot = b.open_slot(state, bits).map_or(0, |s| s + 1);
@@ -3422,7 +3459,12 @@ pub fn scope_layout(screen: Rect) -> ScopeLayout {
 /// `CHudSniperScope::Draw`, then the `zoom` crosshair sprite of the weapon script
 /// (`sniper_scope.spr`), which the engine draws over it: the inner cross, the mil dots and the red
 /// centre dot.
-fn draw_sniper_scope(painter: &egui::Painter, screen: Rect, sprites: Option<&HudSprites>) {
+fn draw_sniper_scope(
+    painter: &egui::Painter,
+    screen: Rect,
+    sprites: Option<&HudSprites>,
+    line: f32,
+) {
     let ScopeLayout { round, gap } = scope_layout(screen);
     let black = Color32::BLACK;
     let center = Pos2::new(
@@ -3455,10 +3497,12 @@ fn draw_sniper_scope(painter: &egui::Painter, screen: Rect, sprites: Option<&Hud
     };
     let (l, t, r, b) = (screen.left(), screen.top(), screen.right(), screen.bottom());
     let Pos2 { x: cx, y: cy } = center;
-    rect(cx, t, cx + 1.0, cy - gap);
-    rect(cx, cy + gap, cx + 1.0, b);
-    rect(l, cy + 1.0, cx - gap, cy + 2.0);
-    rect(cx + gap, cy + 1.0, r, cy + 2.0);
+    let x = cx - ((line - 1.0) * 0.5).floor();
+    let y = cy + 1.0 - ((line - 1.0) * 0.5).floor();
+    rect(x, t, x + line, cy - gap);
+    rect(x, cy + gap, x + line, b);
+    rect(l, y, cx - gap, y + line);
+    rect(cx + gap, y, r, y + line);
     rect(l, t, r, round.top() + 1.0);
     rect(l, round.bottom() - 1.0, r, b);
     rect(l, round.top(), round.left() + 1.0, b);
@@ -5032,12 +5076,42 @@ mod tests {
             egui::Order::Background,
             egui::Id::unique("test_sniper_scope"),
         ));
-        draw_sniper_scope(&painter, screen, sprites.as_ref());
+        draw_sniper_scope(&painter, screen, sprites.as_ref(), 1.0);
         let mut out = ctx.end_pass();
         out.textures_delta.clear();
         // Four lines and four borders; with the game files four arcs and the mil-dot sprite,
         // without them a ring.
         assert_eq!(out.shapes.len(), if sprites.is_some() { 13 } else { 9 });
+    }
+
+    #[test]
+    fn the_lines_of_the_scope_get_as_thick_as_asked() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let mut cvars = cs_cvar::CVarRegistry::new_with_defaults();
+        for (value, width) in [("1", 1.0), ("4", 4.0), ("99", 20.0), ("0", 0.0)] {
+            cvars.set("cl_crosshair_sniper_width", value);
+            let mut extras = HudExtrasContext::default();
+            extras.apply_cvars(&cvars);
+            let ctx = egui::Context::default();
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            });
+            let painter = ctx.debug_painter();
+            draw_sniper_scope(&painter, screen, None, extras.scope_line);
+            let mut out = ctx.end_pass();
+            out.textures_delta.clear();
+            let above = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.min.y == 0.0 && r.rect.width() < 30.0 => {
+                    Some(r.rect)
+                }
+                _ => None,
+            });
+            assert_eq!(above.map_or(0.0, |r| r.width()), width);
+            if width == 1.0 {
+                assert_eq!(above.map(|r| r.min.x), Some(640.0));
+            }
+        }
     }
 
     #[test]

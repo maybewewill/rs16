@@ -7,7 +7,7 @@
 //! retail_shot MAP X Y Z PITCH YAW [--ref shot.bmp] [--out ours.bmp] [--search] [--vm models/v_usp.mdl SEQ FRAME_SEC]
 //!             [--gamma 2.5] [--brightness 1] [--ansio 16] [--size 1280x800] [--fov 90]
 //!             [--lang NAME] [--hud] [--scene spawn|usp|awp|zoom1|zoom2|duck|knife|he]
-//!             [--dialog menu|scores|scores3|buy|pistols|shotguns|equip|team|class|motd|spec]
+//!             [--dialog menu|scores|scores3|buy|pistols|shotguns|equip|team|class|motd|spec|grid-ct|grid-t]
 //!             [--decal NAME,PIXEL_X,PIXEL_Y[/NAME,X,Y,Z...]] [--frames COUNT]
 //!             [--entities]
 //!             [--feed ct:NAME/t:NAME/WEAPON[/hs],...]
@@ -512,13 +512,85 @@ fn spawn_hud(
             Some(vfs),
         );
         if let Some(name) = dialog {
-            show_dialog(&ctx, &mut runtime, &mut menu, vfs, name, scene.money);
+            if let Some(team) = name.strip_prefix("grid-") {
+                let mut parts = team.split(':');
+                let is_ct = parts.next() == Some("ct");
+                let keys = parts.next().unwrap_or("");
+                let hud = grid_hud(&state);
+                let grid = cs_client::ui::screens::BuyGridCtx {
+                    have: cs_client::ui::screens::Belongings::new(&hud, GRID_WEAPONS, false),
+                    time_left: Some(67.0),
+                    sprites: Some(&sprites),
+                    text_menu: false,
+                    has_keys: true,
+                };
+                let money = scene.money;
+                show_grid(
+                    &ctx,
+                    &mut runtime,
+                    &mut menu,
+                    vfs,
+                    (is_ct, keys, money),
+                    &grid,
+                );
+            } else {
+                show_dialog(&ctx, &mut runtime, &mut menu, vfs, name, scene.money);
+            }
         }
         let full = ctx.end_pass();
         out.0.append(full.textures_delta);
         out.1 = ctx.tessellate(full.shapes, 1.0);
     }
     out
+}
+
+/// A USP, an AK-47 and a flash grenade.
+const GRID_WEAPONS: u32 = 1 << 16 | 1 << 28 | 1 << 25;
+
+/// The player of `--dialog grid-ct` and `grid-t` has worn a vest and shot a clip.
+fn grid_hud(hud: &cs_clientcore::hud::HudState) -> cs_clientcore::hud::HudState {
+    let mut hud = hud.clone();
+    hud.armor = 100;
+    hud.armor_type = 0;
+    let mut info = hud.weapons.values().next().expect("a weapon").clone();
+    for (id, kind, most, reserve) in [(16, 6, 100, 76), (28, 2, 90, 60), (25, 11, 2, 1)] {
+        (info.weapon_id, info.ammo1_type, info.ammo1_max) = (id, kind, most);
+        hud.weapons.insert(id, info.clone());
+        hud.ammo.insert(kind, reserve);
+    }
+    hud
+}
+
+/// The buy menu of `cl_buymenu_style 1`; `grid-ct:3` has the third column chosen.
+fn show_grid(
+    ctx: &egui::Context,
+    runtime: &mut cs_client::ui::vgui2::VguiRuntime,
+    menu: &mut cs_client::ui::screens::BuyClassTeamMenuUi,
+    vfs: &Vfs,
+    (is_ct, page, money): (bool, &str, i32),
+    grid: &cs_client::ui::screens::BuyGridCtx<'_>,
+) {
+    use cs_client::ui::screens::{BuyMenuRenderCtx, VguiMenuKind};
+    let language = cs_assets::vgui_font::font_language();
+    let loc = cs_assets::scheme::LocalizationTable::load_language(vfs, &language);
+    let b = BuyMenuRenderCtx {
+        vfs: Some(vfs),
+        loc: Some(&loc),
+        map_name: "de_dust2",
+        is_ct,
+        allowed_keys: 0x3FF,
+        can_cancel: true,
+        money,
+    };
+    let kind = match page {
+        "1" => VguiMenuKind::BuyEquipment,
+        "2" => VguiMenuKind::BuyPistols,
+        "3" => VguiMenuKind::BuyShotguns,
+        "4" => VguiMenuKind::BuyRifles,
+        _ => VguiMenuKind::Buy,
+    };
+    menu.open_kind(kind, is_ct);
+    menu.show_styled(ctx, runtime, &b, Some(grid));
 }
 
 /// A dialog over the HUD: `scores` is the board of retail-scores.bmp, one player with a kit.

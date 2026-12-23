@@ -4052,3 +4052,218 @@ evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, 
 id = "sv_allow_legacy_queries"
 status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-engine/tests/gap_253_291_identity.rs::sec_08_sv_allow_legacy_queries_cvar_toggles_via_console_and_rcon (SEC-08 opt-in for legacy unauthenticated OOB queries, default 0)"
+
+[[item]]
+id = "cl_crosshair_custom"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_crosshair.rs"
+
+[[item]]
+id = "cl_crosshairstyle"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_crosshair.rs"
+
+[[item]]
+id = "cl_crosshairsize"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_crosshair.rs"
+
+[[item]]
+id = "cl_crosshairthickness"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_crosshair.rs"
+
+[[item]]
+id = "cl_crosshairgap"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_crosshair.rs"
+
+[[item]]
+id = "cl_crosshair_drawoutline"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_crosshair.rs"
+
+[[item]]
+id = "cl_crosshair_outlinethickness"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_crosshair.rs"
+
+[[item]]
+id = "cl_crosshairdot"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_crosshair.rs"
+
+[[item]]
+id = "cl_crosshaircolor"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_crosshair.rs"
+
+[[item]]
+id = "cl_crosshaircolor_r"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_crosshair.rs"
+
+[[item]]
+id = "cl_crosshaircolor_g"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_crosshair.rs"
+
+[[item]]
+id = "cl_crosshaircolor_b"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_crosshair.rs"
+
+[[item]]
+id = "cl_crosshairusealpha"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_crosshair.rs"
+
+[[item]]
+id = "cl_crosshairalpha"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_crosshair.rs"
+
+[[item]]
+id = "cl_radar_custom"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar.rs"
+
+[[item]]
+id = "cl_radar_scale"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar.rs"
+
+[[item]]
+id = "cl_radar_always_centered"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar.rs"
+
+[[item]]
+id = "cl_radar_rotate"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar.rs"
+
+[[item]]
+id = "cl_radar_icon_scale_min"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar.rs"
+
+[[item]]
+id = "cl_radar_square"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar.rs"
+
+[[item]]
+id = "cl_hud_radar_scale"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar.rs"
+
+[[item]]
+id = "cl_buymenu_style"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/screens/buy_team_class/buy_grid.rs"
+
+[[item]]
+id = "cl_crosshair_screen_height"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_crosshair.rs::tests::every_setting_can_be_seen"
+
+[[item]]
+id = "cl_crosshairgap_useweaponvalue"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_crosshair.rs::tests::every_setting_can_be_seen"
+
+[[item]]
+id = "cl_crosshairoutline_r"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_crosshair.rs::tests::every_setting_can_be_seen"
+
+[[item]]
+id = "cl_crosshairoutline_g"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_crosshair.rs::tests::every_setting_can_be_seen"
+
+[[item]]
+id = "cl_crosshairoutline_b"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_crosshair.rs::tests::every_setting_can_be_seen"
+
+[[item]]
+id = "cl_crosshairoutline_a"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_crosshair.rs::tests::every_setting_can_be_seen"
+
+[[item]]
+id = "cl_crosshair_dynamic_splitdist"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_crosshair.rs::tests::every_setting_can_be_seen"
+
+[[item]]
+id = "cl_crosshair_dynamic_splitalpha_innermod"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_crosshair.rs::tests::every_setting_can_be_seen"
+
+[[item]]
+id = "cl_crosshair_dynamic_splitalpha_outermod"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_crosshair.rs::tests::every_setting_can_be_seen"
+
+[[item]]
+id = "cl_crosshair_dynamic_maxdist_splitratio"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_crosshair.rs::tests::every_setting_can_be_seen"
+
+[[item]]
+id = "cl_crosshair_dynamic_spread_limit"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_crosshair.rs::tests::every_setting_can_be_seen"
+
+[[item]]
+id = "cl_crosshair_sniper_width"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/hud.rs::tests::the_lines_of_the_scope_get_as_thick_as_asked"
+
+[[item]]
+id = "cl_hud_radar_x"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar.rs::tests::every_setting_can_be_seen_and_has_limits"
+
+[[item]]
+id = "cl_hud_radar_y"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar.rs::tests::every_setting_can_be_seen_and_has_limits"
+
+[[item]]
+id = "cl_hud_radar_alpha"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar.rs::tests::every_setting_can_be_seen_and_has_limits"
+
+[[item]]
+id = "cl_hud_radar_background_alpha"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar.rs::tests::every_setting_can_be_seen_and_has_limits"
+
+[[item]]
+id = "cl_radar_map_alpha"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar.rs::tests::every_setting_can_be_seen_and_has_limits"
+
+[[item]]
+id = "cl_radar_icon_scale"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar.rs::tests::every_setting_can_be_seen_and_has_limits"
+
+[[item]]
+id = "cl_radar_view_cone"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar.rs::tests::every_setting_can_be_seen_and_has_limits"
+
+[[item]]
+id = "apply_crosshair_code"
+status = "tested"
+evidence = "crates/cs-cvar/src/crosshair_code.rs"
+
+[[item]]
+id = "print_crosshair_code"
+status = "tested"
+evidence = "crates/cs-cvar/src/crosshair_code.rs"

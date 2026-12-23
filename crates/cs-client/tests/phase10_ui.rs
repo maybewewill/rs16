@@ -1039,7 +1039,7 @@ fn ui_screen_demo_player_dialog_steps_transport_controls() {
 }
 
 #[test]
-fn ui_screen_options_all_tabs_covers_7_tabs_and_user_scr() {
+fn ui_screen_options_all_tabs_covers_8_tabs_and_user_scr() {
     let script = SettingsScript::parse(
         r#"VERSION 1.0
         DESCRIPTION INFO_OPTIONS
@@ -1064,6 +1064,7 @@ fn ui_screen_options_all_tabs_covers_7_tabs_and_user_scr() {
         OptionsTab::Video,
         OptionsTab::Voice,
         OptionsTab::Lock,
+        OptionsTab::Extras,
     ] {
         opts.tab = tab;
         let out = run_egui_frame(|ctx| {
@@ -1557,6 +1558,7 @@ fn ui_screen_options_loads_all_7_res_pages_and_parses_tab_names() {
     assert_eq!(OptionsTab::from_name("voice"), Some(OptionsTab::Voice));
     assert_eq!(OptionsTab::from_name("content"), Some(OptionsTab::Lock));
     assert_eq!(OptionsTab::from_name("lock"), Some(OptionsTab::Lock));
+    assert_eq!(OptionsTab::from_name("extras"), Some(OptionsTab::Extras));
 
     let Some(vfs) = discover_retail_vfs() else {
         eprintln!("SKIPPED retail OptionsSub*.res check: CS16_GAMEDIR not set");
@@ -1577,6 +1579,7 @@ fn ui_screen_options_loads_all_7_res_pages_and_parses_tab_names() {
         OptionsTab::Keyboard,
         OptionsTab::Voice,
         OptionsTab::Lock,
+        OptionsTab::Extras,
     ] {
         opts.tab = tab;
         let out = run_egui_frame(|ctx| {
