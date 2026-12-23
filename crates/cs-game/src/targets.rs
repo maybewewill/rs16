@@ -69,8 +69,9 @@ pub fn find_by_targetname(
         .find(|&id| eng.ent(id).is_some_and(|v| v.targetname == name))
 }
 
-/// `UTIL_IsMasterTriggered(string_t sMaster, CBaseEntity *pActivator)`: returns `true` when
-/// `master` is empty or every named master entity reports `is_triggered == true`.
+/// `UTIL_IsMasterTriggered(sMaster, pActivator)` (mp.dll `0x100B8A00`): what the first entity
+/// named `master` says. No name, no such entity and one that is no master (`FCAP_MASTER`:
+/// `multisource` and `game_team_master` are) lock nothing.
 pub fn is_master_triggered(
     g: &GameState,
     eng: &EngineApi<'_>,
@@ -80,19 +81,12 @@ pub fn is_master_triggered(
     if master.is_empty() {
         return true;
     }
-    let mut after = None;
-    let mut found_any = false;
-    while let Some(id) = find_by_targetname(eng, after, master) {
-        after = Some(id);
-        found_any = true;
-        let ok = eng
-            .private::<Box<dyn GameEntity>>(id)
-            .is_some_and(|e| e.is_triggered(g, eng, id, activator));
-        if !ok {
-            return false;
-        }
-    }
-    found_any
+    let Some(id) = find_by_targetname(eng, None, master) else {
+        return true;
+    };
+    eng.private::<Box<dyn GameEntity>>(id).is_none_or(|e| {
+        e.object_caps() & crate::entity::FCAP_MASTER == 0 || e.is_triggered(g, eng, id, activator)
+    })
 }
 
 /// `FireTargets(targetName, pActivator, pCaller, useType, value)` (`subs.cpp:122`, read
@@ -201,7 +195,7 @@ fn fire_now(
         let mut found = None;
         while let Some(victim) = find_by_targetname(eng, found, name) {
             found = Some(victim);
-            // `UTIL_Remove` (mp.dll `0x100B02E0`): for good, `CleanUpMap` brings nothing back.
+            // `UTIL_Remove` (mp.dll `0x100B8DA0`): for good, `CleanUpMap` brings nothing back.
             util_remove(eng, victim);
         }
     }

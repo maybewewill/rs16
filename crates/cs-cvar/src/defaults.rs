@@ -1167,6 +1167,13 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         srv,
         "Who the status bar names (0 all, 1 teammates, 2 nobody)",
     );
+    // mp.dll's `cvar_t` at `0x100F9550`.
+    reg.register(
+        "sv_pushable_fixed_tick_fudge",
+        "15",
+        CVarFlags::NONE,
+        "Frame rate at which dragging a crate has its old strength (negative: no correction)",
+    );
 
     // Phase 12: Condition Zero / ZBot console variables
     reg.register("bot_enable", "1", srv, "Enable ZBot AI (0 or 1)");

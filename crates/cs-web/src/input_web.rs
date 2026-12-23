@@ -454,8 +454,15 @@ impl WebInputState {
         self.keys.release_attack();
     }
 
+    /// Lets go of everything, as when the window loses the focus.
     pub fn clear_held(&mut self) {
         self.keys.clear();
+        self.clear_pads();
+    }
+
+    /// Lets go of what has no key that goes up later: fingers on a screen control that a menu
+    /// covers, and the game pad.
+    pub fn clear_pads(&mut self) {
         self.mouse1 = false;
         self.mouse2 = false;
         self.strafe_sidemove = 0.0;

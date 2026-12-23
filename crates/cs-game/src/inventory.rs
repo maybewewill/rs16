@@ -1645,13 +1645,13 @@ pub(crate) fn clean_up_map(g: &mut GameState, eng: &mut EngineApi<'_>) {
             break;
         }
         if class_of(eng, id).as_deref() == Some("grenade") {
-            eng.remove_entity(id);
+            crate::entity::util_remove(eng, id);
             grenades += 1;
         }
     }
     for &id in &ids {
         if class_of(eng, id).as_deref() == Some("item_thighpack") {
-            eng.remove_entity(id);
+            crate::entity::util_remove(eng, id);
         }
     }
     // `RemoveGuns` (`0x1008A8F0`, vtable slot 66): `CWeaponBox::Kill` for every weaponbox and
@@ -1659,7 +1659,7 @@ pub(crate) fn clean_up_map(g: &mut GameState, eng: &mut EngineApi<'_>) {
     let now = eng.time();
     for &id in &ids {
         match class_of(eng, id).as_deref() {
-            Some("weaponbox") => eng.remove_entity(id),
+            Some("weaponbox") => crate::entity::util_remove(eng, id),
             Some("weapon_shield") => {
                 if let Some(v) = eng.ent_mut(id) {
                     v.nextthink = now + 0.1;
@@ -2053,12 +2053,12 @@ impl GameEntity for Armoury {
                 _ => {}
             }
         }
+        // A number the rack does not know looks like a vest.
         let model = usize::try_from(self.item)
             .ok()
-            .and_then(|i| ARMOURY_MODELS.get(i).copied());
-        if let Some(model) = model {
-            precache_model(eng, model);
-        }
+            .and_then(|i| ARMOURY_MODELS.get(i).copied())
+            .unwrap_or("models/w_kevlar.mdl");
+        precache_model(eng, model);
         if let Some(v) = eng.ent_mut(id) {
             v.movetype = MOVETYPE_TOSS;
             v.solid = SOLID_TRIGGER;
@@ -2070,9 +2070,8 @@ impl GameEntity for Armoury {
         );
         let origin = eng.ent(id).map_or(Vec3::ZERO, |v| v.origin);
         eng.set_origin(id, origin);
-        if let Some(model) = model {
-            eng.set_model(id, model);
-        }
+        // After the size: a studio model has none, so the rack falls as a point.
+        eng.set_model(id, model);
         if self.count <= 0 {
             self.count = 1;
         }
@@ -2755,16 +2754,16 @@ impl GameEntity for GamePlayerEquip {
         for (k, v) in keys {
             match k.as_str() {
                 "master" => self.master = v.clone(),
+                "angle" => {}
                 // What the engine's `EntvarsKeyvalue` takes before the class sees the key.
-                "classname" | "origin" | "angles" | "angle" | "targetname" | "target"
-                | "spawnflags" | "model" | "rendermode" | "renderamt" | "renderfx"
-                | "rendercolor" | "skin" | "body" | "health" | "speed" | "dmg" | "scale"
-                | "gravity" | "friction" | "framerate" | "frame" | "sequence" | "animtime"
-                | "ltime" | "nextthink" | "effects" | "solid" | "movetype" | "velocity"
-                | "avelocity" | "mins" | "maxs" | "size" | "view_ofs" | "movedir" => {}
+                name if crate::io::ENTVARS_KEYS
+                    .iter()
+                    .any(|e| e.eq_ignore_ascii_case(name)) => {}
                 _ => {
                     if self.items.len() < MAX_EQUIP {
-                        self.items.push((k.clone(), crate::menus::atoi(v).max(1)));
+                        // `UTIL_StripToken`.
+                        let item = k.split('#').next().unwrap_or("").to_string();
+                        self.items.push((item, crate::menus::atoi(v).max(1)));
                     }
                 }
             }

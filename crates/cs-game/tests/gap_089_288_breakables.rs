@@ -202,7 +202,12 @@ fn gap_288_pressure_plate_creaks_then_breaks_at_the_next_think() {
         plate
     });
     b.step(30);
-    b.run(move |_, eng| assert!(broken(eng, plate), "the plate broke after its 0.1 s delay"));
+    // Its think is `Die` (`0x10076340`) itself, which does not hide the brush.
+    b.run(move |_, eng| {
+        let v = eng.ent(plate).unwrap();
+        assert_eq!(v.solid, SOLID_NOT, "the plate broke after its 0.1 s delay");
+        assert_eq!(v.effects & EF_NODRAW, 0);
+    });
 }
 
 #[test]

@@ -294,6 +294,7 @@ fn spawn_brush_box(
         for (k, val) in keys {
             match *k {
                 "targetname" => v.targetname = (*val).to_string(),
+                "speed" => v.speed = val.parse().unwrap(),
                 "target" => v.target = (*val).to_string(),
                 _ => {}
             }
@@ -1989,7 +1990,7 @@ fn a_touch_opens_a_sliding_door_on_its_way_down_after_a_restart() {
                 Vec3::ZERO,
                 Vec3::new(64.0, 16.0, 64.0),
                 0,
-                &[("speed", "50"), ("wait", "0.1")],
+                &[("speed", "50"), ("wait", "0.1"), ("distance", "90")],
             )
         };
         (
@@ -2139,10 +2140,10 @@ fn gap_086_touching_one_unnamed_door_does_not_open_its_neighbour() {
 }
 
 #[test]
-fn gap_086_momentary_rot_button_not_solid_flag_is_bit_0() {
+fn gap_086_momentary_rot_button_is_solid_with_flag_bit_0() {
     let mut b = setup_stub_bench(Vec::new(), 1);
     b.run(|game, eng| {
-        let non_solid = spawn_brush_box(
+        let solid = spawn_brush_box(
             game,
             eng,
             "momentary_rot_button",
@@ -2162,16 +2163,9 @@ fn gap_086_momentary_rot_button_not_solid_flag_is_bit_0() {
             1 << 4,
             &[],
         );
-        assert_eq!(
-            eng.ent(non_solid).unwrap().solid,
-            SOLID_NOT,
-            "momentary_rot_button spawnflags (1 << 0) must set SOLID_NOT"
-        );
-        assert_ne!(
-            eng.ent(bit4_only).unwrap().solid,
-            SOLID_NOT,
-            "momentary_rot_button spawnflags (1 << 4) must NOT set SOLID_NOT"
-        );
+        // `CMomentaryRotButton::Spawn` (`0x1005CB60`): `SF_MOMENTARY_DOOR` makes it `SOLID_BSP`.
+        assert_ne!(eng.ent(solid).unwrap().solid, SOLID_NOT);
+        assert_eq!(eng.ent(bit4_only).unwrap().solid, SOLID_NOT);
     });
 }
 

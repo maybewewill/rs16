@@ -48,6 +48,7 @@ fn spawn_box(
         for (k, val) in keys {
             match *k {
                 "targetname" => v.targetname = (*val).to_string(),
+                "dmg" => v.dmg = val.parse().unwrap(),
                 "target" => v.target = (*val).to_string(),
                 "health" => v.health = val.parse().unwrap(),
                 _ => {}
@@ -285,7 +286,7 @@ fn gap_261_plat_and_platrot_crush_for_one_and_reverse() {
                 Vec3::new(300.0 * i as f32, 300.0, 0.0),
                 Vec3::new(64.0, 64.0, 64.0),
                 0,
-                &[("height", "100")],
+                &[("height", "100"), ("targetname", class)],
             );
             game.test_use_entity(eng, plat);
             plats.push((class, plat));
@@ -296,7 +297,7 @@ fn gap_261_plat_and_platrot_crush_for_one_and_reverse() {
     b.run(move |game, eng| {
         for (class, plat) in plats {
             let moving = eng.ent(plat).unwrap().velocity;
-            assert!(moving.z > 0.0, "{class} goes up first: {moving:?}");
+            assert!(moving.z < 0.0, "{class} goes down first: {moving:?}");
             let h0 = eng.ent(v).unwrap().health;
             game.blocked(eng, plat, v);
             assert!(
@@ -304,8 +305,8 @@ fn gap_261_plat_and_platrot_crush_for_one_and_reverse() {
                 "{class} hurts the blocker by 1"
             );
             assert!(
-                eng.ent(plat).unwrap().velocity.z < 0.0,
-                "{class} reverses when blocked going up"
+                eng.ent(plat).unwrap().velocity.z > 0.0,
+                "{class} reverses when blocked going down"
             );
         }
     });

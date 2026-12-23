@@ -1,21 +1,20 @@
 //! Entity I/O (`multi_manager`, `multisource`, `env_global`), `game_*` map rule entities,
 //! and `player_weaponstrip` ported from ReGameDLL_CS (`subs.cpp`, `triggers.cpp`, `maprules.cpp`).
 
-use cs_engine::consts::{FL_KILLME, SOLID_NOT};
+use cs_engine::collision::Hull;
+use cs_engine::consts::{EF_NODRAW, FL_DUCKING, MOVETYPE_NONE, SOLID_NOT};
 use cs_engine::{EdictId, EngineApi, MsgDest};
 use cs_proto48::bitbuf::MsgWriter;
-use cs_proto48::usermsg::CsUserMsg;
-use glam::Vec3;
 
 use crate::GameState;
-use crate::entity::{FCAP_ACROSS_TRANSITION, GameEntity, UseType, util_remove};
+use crate::entity::{FCAP_ACROSS_TRANSITION, FCAP_MASTER, GameEntity, UseType, util_remove};
 use crate::inventory::remove_all_items;
 use crate::menus::atoi;
 use crate::messages;
-use crate::player::{self, Team, dmg, player_slot};
+use crate::player::{self, dmg, player_slot};
 use crate::rules;
 use crate::targets::{fire_targets, is_master_triggered, use_targets};
-use crate::teams::team_name;
+use crate::triggers::trigger_state;
 use crate::world::atof;
 
 const SF_MULTIMAN_THREAD: u32 = 1 << 0;
@@ -23,73 +22,118 @@ const SF_MULTIMAN_CLONE: u32 = 1 << 31;
 
 const SF_GLOBAL_SET: u32 = 1 << 0;
 
-const SF_GAMECOUNT_FIREONCE: u32 = 1 << 0;
+/// `FIREONCE` of the `game_*` entities.
+const SF_FIREONCE: u32 = 1 << 0;
 const SF_GAMECOUNT_RESET: u32 = 1 << 1;
-
-const SF_PKILL_FIREONCE: u32 = 1 << 0;
-
-const SF_PTEAM_KILL: u32 = 1 << 0;
-const SF_PTEAM_GIB: u32 = 1 << 1;
-const SF_PTEAM_FIREONCE: u32 = 1 << 2;
 
 const SF_SCORE_NEGATIVE: u32 = 1 << 0;
 const SF_SCORE_TEAM: u32 = 1 << 1;
 
-const SF_TEAMMASTER_FIREONCE: u32 = 1 << 0;
+const SF_TEAMMASTER_ANYTEAM: u32 = 1 << 1;
+const SF_TEAMSET_CLEARTEAM: u32 = 1 << 1;
 
 const SF_ENVTEXT_ALLPLAYERS: u32 = 1 << 0;
 
-const SF_GZP_NO_CLIENTS: u32 = 1 << 0;
-
-const STANDARD_KEYS: &[&str] = &[
+/// The keys that never reach `CMultiManager::KeyValue`: the engine keeps `classname`, and
+/// `EntvarsKeyvalue` takes the names of `gEntvarsDescription` (any case). `delay`, `killtarget`
+/// and `master` are not among them: to a manager they are targets like any other key.
+pub(crate) const ENTVARS_KEYS: [&str; 86] = [
     "classname",
+    "globalname",
     "origin",
-    "targetname",
-    "target",
-    "spawnflags",
+    "oldorigin",
+    "velocity",
+    "basevelocity",
+    "movedir",
     "angles",
-    "angle",
-    "delay",
-    "killtarget",
-    "master",
-    "wait",
+    "avelocity",
+    "punchangle",
+    "v_angle",
+    "fixangle",
+    "idealpitch",
+    "pitch_speed",
+    "ideal_yaw",
+    "yaw_speed",
+    "modelindex",
     "model",
+    "viewmodel",
+    "weaponmodel",
+    "absmin",
+    "absmax",
+    "mins",
+    "maxs",
+    "size",
+    "ltime",
+    "nextthink",
+    "solid",
+    "movetype",
+    "skin",
+    "body",
+    "effects",
+    "gravity",
+    "friction",
+    "light_level",
+    "frame",
+    "scale",
+    "sequence",
+    "animtime",
+    "framerate",
+    "controller",
+    "blending",
+    "rendermode",
+    "renderamt",
+    "rendercolor",
+    "renderfx",
+    "health",
+    "frags",
+    "weapons",
+    "takedamage",
+    "deadflag",
+    "view_ofs",
+    "button",
+    "impulse",
+    "chain",
+    "dmg_inflictor",
+    "enemy",
+    "aiment",
+    "owner",
+    "groundentity",
+    "spawnflags",
+    "flags",
+    "colormap",
+    "team",
+    "max_health",
+    "teleport_time",
+    "armortype",
+    "armorvalue",
+    "waterlevel",
+    "watertype",
+    "target",
+    "targetname",
+    "netname",
+    "message",
+    "dmg_take",
+    "dmg_save",
+    "dmg",
+    "dmgtime",
+    "noise",
+    "noise1",
+    "noise2",
+    "noise3",
+    "speed",
+    "air_finished",
+    "pain_finished",
+    "radsuit_finished",
 ];
+
+/// `MAX_MULTI_TARGETS`: a manager drops the keys after the sixteenth.
+const MAX_MULTI_TARGETS: usize = 16;
 
 fn key_str<'a>(keys: &'a [(String, String)], name: &str) -> Option<&'a str> {
     keys.iter()
         .rev()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))
         .map(|(_, v)| v.as_str())
-}
-
-fn parse_rgb(s: &str) -> [u8; 3] {
-    let mut parts = s.split_whitespace().map(|p| atoi(p).clamp(0, 255) as u8);
-    [
-        parts.next().unwrap_or(255),
-        parts.next().unwrap_or(255),
-        parts.next().unwrap_or(255),
-    ]
-}
-
-fn parse_team(s: &str) -> Option<Team> {
-    let trim = s.trim();
-    match trim {
-        "1" => Some(Team::Terrorist),
-        "2" => Some(Team::Ct),
-        "3" => Some(Team::Spectator),
-        _ => {
-            if trim.eq_ignore_ascii_case("TERRORIST") {
-                Some(Team::Terrorist)
-            } else if trim.eq_ignore_ascii_case("CT") {
-                Some(Team::Ct)
-            } else if trim.eq_ignore_ascii_case("SPECTATOR") {
-                Some(Team::Spectator)
-            } else {
-                None
-            }
-        }
-    }
 }
 
 /// `multi_manager` (`CMultiManager`, retail mp.dll `ManagerUse` `0x100b3c60`, `ManagerThink`
@@ -101,7 +145,8 @@ fn parse_team(s: &str) -> Option<Team> {
 pub(crate) struct MultiManager {
     entries: Vec<(String, f32)>,
     index: usize,
-    start_time: f64,
+    /// `m_startTime`, as the `float` it is.
+    start_time: f32,
     activator: Option<EdictId>,
     /// A timeline is running (`Use` disabled until it ends).
     active: bool,
@@ -123,14 +168,17 @@ impl GameEntity for MultiManager {
     fn spawn(&mut self, _eng: &mut EngineApi<'_>, _id: EdictId, keys: &[(String, String)]) -> bool {
         let mut entries = Vec::new();
         for (k, v) in keys {
-            if STANDARD_KEYS.iter().any(|s| s.eq_ignore_ascii_case(k)) {
+            // `angle` became `angles` in the engine; `wait` is a field of its own.
+            if entries.len() == MAX_MULTI_TARGETS
+                || k == "wait"
+                || k == "angle"
+                || ENTVARS_KEYS.iter().any(|s| s.eq_ignore_ascii_case(k))
+            {
                 continue;
             }
+            // `UTIL_StripToken`: `name#1` and `name#2` are two uses of `name`.
             let target = k.split('#').next().unwrap_or(k).to_string();
-            if target.is_empty() {
-                continue;
-            }
-            entries.push((target, atof(v).max(0.0)));
+            entries.push((target, atof(v)));
         }
         entries.sort_by(|a, b| a.1.total_cmp(&b.1));
         self.entries = entries;
@@ -163,31 +211,16 @@ impl GameEntity for MultiManager {
         }
         self.active = true;
         self.index = 0;
-        self.start_time = eng.time();
+        self.start_time = eng.time() as f32;
         self.activator = activator;
         if let Some(v) = eng.ent_mut(id) {
-            v.nextthink = self.start_time;
+            v.nextthink = f64::from(self.start_time);
         }
     }
 
     fn think(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
         if self.active {
             self.fire_due(g, eng, id);
-        }
-    }
-
-    fn restart(&mut self, _g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
-        self.active = false;
-        self.index = 0;
-        self.activator = None;
-        if let Some(v) = eng.ent_mut(id) {
-            v.nextthink = 0.0;
-        }
-        if eng
-            .ent(id)
-            .is_some_and(|v| v.spawnflags & SF_MULTIMAN_CLONE != 0)
-        {
-            util_remove(eng, id);
         }
     }
 }
@@ -212,8 +245,8 @@ impl MultiManager {
     }
 
     fn fire_due(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
-        let elapsed = (eng.time() - self.start_time) as f32;
-        while self.index < self.entries.len() && self.entries[self.index].1 <= elapsed + 1e-4 {
+        let elapsed = eng.time() as f32 - self.start_time;
+        while self.index < self.entries.len() && elapsed >= self.entries[self.index].1 {
             let target = self.entries[self.index].0.clone();
             self.index += 1;
             fire_targets(
@@ -227,9 +260,9 @@ impl MultiManager {
             );
         }
         if self.index < self.entries.len() {
-            let next_delay = f64::from(self.entries[self.index].1);
+            let next = self.entries[self.index].1 + self.start_time;
             if let Some(v) = eng.ent_mut(id) {
-                v.nextthink = self.start_time + next_delay;
+                v.nextthink = f64::from(next);
             }
         } else {
             // All targets fired: allow re-use; a clone is removed.
@@ -271,8 +304,8 @@ impl GameEntity for MultiSource {
         "multisource"
     }
 
-    fn is_delay(&self) -> bool {
-        true
+    fn object_caps(&self) -> i32 {
+        FCAP_MASTER
     }
 
     fn spawn(&mut self, eng: &mut EngineApi<'_>, id: EdictId, keys: &[(String, String)]) -> bool {
@@ -457,13 +490,13 @@ impl GameEntity for EnvGlobal {
     }
 }
 
-/// `game_counter` (`CGameCounter`): increments count on `use_` and fires `target` at threshold.
+/// `game_counter` (`CGameCounter`): counts its uses in `pev->frags` and fires its targets when
+/// that is `pev->health`.
 #[derive(Default)]
 pub(crate) struct GameCounter {
+    /// `pev->dmg`: the count it starts with.
     initial_count: f32,
-    threshold: f32,
     master: String,
-    disabled: bool,
 }
 
 impl GameEntity for GameCounter {
@@ -475,17 +508,19 @@ impl GameEntity for GameCounter {
         true
     }
 
+    /// `Spawn` (`0x10083680`).
     fn spawn(&mut self, eng: &mut EngineApi<'_>, id: EdictId, keys: &[(String, String)]) -> bool {
         self.master = key_str(keys, "master").unwrap_or("").to_string();
-        self.threshold = key_str(keys, "frags").map_or(1.0, atof);
-        self.initial_count = key_str(keys, "health").map_or(0.0, atof);
-        self.disabled = false;
+        let count = key_str(keys, "frags").map_or(0.0, atof);
+        self.initial_count = count.trunc();
         if let Some(v) = eng.ent_mut(id) {
-            v.health = self.initial_count;
+            v.frags = count;
+            v.health = key_str(keys, "health").map_or(0.0, atof);
         }
         true
     }
 
+    /// `Use` (`0x100837F0`).
     fn use_(
         &mut self,
         g: &mut GameState,
@@ -496,41 +531,35 @@ impl GameEntity for GameCounter {
         use_type: UseType,
         value: f32,
     ) {
-        if self.disabled || !is_master_triggered(g, eng, &self.master, activator) {
+        if !is_master_triggered(g, eng, &self.master, activator) {
             return;
         }
         let Some(v) = eng.ent_mut(id) else {
             return;
         };
         match use_type {
-            UseType::Set => v.health = value,
-            UseType::Off => v.health -= 1.0,
-            UseType::On | UseType::Toggle => v.health += 1.0,
+            UseType::Set => v.frags = value.trunc(),
+            UseType::Off => v.frags -= 1.0,
+            UseType::On | UseType::Toggle => v.frags += 1.0,
         }
-        let count = v.health;
-        let spawnflags = v.spawnflags;
-        if count >= self.threshold {
-            if spawnflags & SF_GAMECOUNT_FIREONCE != 0 {
-                self.disabled = true;
-            }
-            if spawnflags & SF_GAMECOUNT_RESET != 0
-                && let Some(v) = eng.ent_mut(id)
-            {
-                v.health = self.initial_count;
-            }
-            use_targets(g, eng, id, activator, UseType::Toggle, 0.0);
+        if v.frags as i32 != v.health as i32 {
+            return;
         }
-    }
-
-    fn restart(&mut self, _g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
-        self.disabled = false;
-        if let Some(v) = eng.ent_mut(id) {
-            v.health = self.initial_count;
+        let flags = v.spawnflags;
+        use_targets(g, eng, id, activator, UseType::Toggle, 0.0);
+        if flags & SF_FIREONCE != 0 {
+            util_remove(eng, id);
+        }
+        if flags & SF_GAMECOUNT_RESET != 0
+            && let Some(v) = eng.ent_mut(id)
+        {
+            v.frags = self.initial_count;
         }
     }
 }
 
-/// `game_counter_set` (`CGameCounterSet`): sets `target` `game_counter` value via `UseType::Set`.
+/// `game_counter_set` (`CGameCounterSet`): sets its `game_counter`s (`USE_SET`) to
+/// `pev->frags`.
 #[derive(Default)]
 pub(crate) struct GameCounterSet {
     master: String,
@@ -542,12 +571,17 @@ impl GameEntity for GameCounterSet {
         "game_counter_set"
     }
 
+    fn is_delay(&self) -> bool {
+        true
+    }
+
     fn spawn(&mut self, _eng: &mut EngineApi<'_>, _id: EdictId, keys: &[(String, String)]) -> bool {
         self.master = key_str(keys, "master").unwrap_or("").to_string();
         self.set_value = key_str(keys, "frags").map_or(0.0, atof);
         true
     }
 
+    /// `Use` (`0x100838E0`).
     fn use_(
         &mut self,
         g: &mut GameState,
@@ -562,6 +596,7 @@ impl GameEntity for GameCounterSet {
             return;
         }
         use_targets(g, eng, id, activator, UseType::Set, self.set_value);
+        remove_on_fire(eng, id, SF_FIREONCE);
     }
 }
 
@@ -597,12 +632,12 @@ impl GameEntity for GameEnd {
     }
 }
 
-/// `game_player_hurt` (`CGamePlayerHurt`): hurts the activating player when used.
+/// `game_player_hurt` (`CGamePlayerHurt`): hurts the player who uses it by `pev->dmg`, or heals
+/// one with a negative `dmg`.
 #[derive(Default)]
 pub(crate) struct GamePlayerHurt {
     master: String,
     damage: f32,
-    disabled: bool,
 }
 
 impl GameEntity for GamePlayerHurt {
@@ -616,11 +651,11 @@ impl GameEntity for GamePlayerHurt {
 
     fn spawn(&mut self, _eng: &mut EngineApi<'_>, _id: EdictId, keys: &[(String, String)]) -> bool {
         self.master = key_str(keys, "master").unwrap_or("").to_string();
-        self.damage = key_str(keys, "dmg").map_or(10.0, atof);
-        self.disabled = false;
+        self.damage = key_str(keys, "dmg").map_or(0.0, atof);
         true
     }
 
+    /// `Use` (`0x10083980`).
     fn use_(
         &mut self,
         g: &mut GameState,
@@ -628,45 +663,38 @@ impl GameEntity for GamePlayerHurt {
         id: EdictId,
         activator: Option<EdictId>,
         _caller: Option<EdictId>,
-        _use_type: UseType,
-        _value: f32,
+        use_type: UseType,
+        value: f32,
     ) {
-        if self.disabled || !is_master_triggered(g, eng, &self.master, activator) {
+        if !is_master_triggered(g, eng, &self.master, activator) {
             return;
         }
-        let Some(act) = activator else {
-            return;
-        };
-        if let Some(slot) = player_slot(g, eng, act) {
-            player::take_damage(
-                g,
-                eng,
-                slot as u8,
-                Some(id),
-                Some(id),
-                self.damage,
-                dmg::GENERIC,
-            );
+        if let Some(slot) = activator.and_then(|a| player_slot(g, eng, a)) {
+            let (slot, me) = (slot as u8, Some(id));
+            if self.damage >= 0.0 {
+                player::take_damage(g, eng, slot, me, me, self.damage, dmg::GENERIC);
+            } else {
+                player::take_health(g, eng, slot, -self.damage, dmg::GENERIC);
+            }
         }
-        if eng
-            .ent(id)
-            .is_some_and(|v| v.spawnflags & SF_PKILL_FIREONCE != 0)
-        {
-            self.disabled = true;
-        }
-        use_targets(g, eng, id, activator, UseType::Toggle, 0.0);
-    }
-
-    fn restart(&mut self, _g: &mut GameState, _eng: &mut EngineApi<'_>, _id: EdictId) {
-        self.disabled = false;
+        use_targets(g, eng, id, activator, use_type, value);
+        remove_on_fire(eng, id, SF_FIREONCE);
     }
 }
 
-/// `game_player_team` (`CGamePlayerTeam`): moves the activating player to the team named by `target`.
+/// Removes a `game_*` entity after its use when `flag` (its `FIREONCE`) is set.
+fn remove_on_fire(eng: &mut EngineApi<'_>, id: EdictId, flag: u32) {
+    if eng.ent(id).is_some_and(|v| v.spawnflags & flag != 0) {
+        util_remove(eng, id);
+    }
+}
+
+/// `game_player_team` (`CGamePlayerTeam`, `Use` `0x10083A20`): asks the game rules to move the
+/// player to the team of a `game_team_master`. `CHalfLifeMultiplay::ChangePlayerTeam`
+/// (`0x1005AAF0`) is empty, so nothing but its own removal is left of it.
 #[derive(Default)]
 pub(crate) struct GamePlayerTeam {
     master: String,
-    disabled: bool,
 }
 
 impl GameEntity for GamePlayerTeam {
@@ -676,7 +704,6 @@ impl GameEntity for GamePlayerTeam {
 
     fn spawn(&mut self, _eng: &mut EngineApi<'_>, _id: EdictId, keys: &[(String, String)]) -> bool {
         self.master = key_str(keys, "master").unwrap_or("").to_string();
-        self.disabled = false;
         true
     }
 
@@ -690,69 +717,15 @@ impl GameEntity for GamePlayerTeam {
         _use_type: UseType,
         _value: f32,
     ) {
-        if self.disabled || !is_master_triggered(g, eng, &self.master, activator) {
+        if !is_master_triggered(g, eng, &self.master, activator) {
             return;
         }
-        let Some(act) = activator else {
-            return;
-        };
-        let Some(slot) = player_slot(g, eng, act) else {
-            return;
-        };
-        let Some((target, spawnflags)) = eng.ent(id).map(|v| (v.target.clone(), v.spawnflags))
-        else {
-            return;
-        };
-        let Some(new_team) = g
-            .global_states
-            .get(&format!("__team_master:{target}"))
-            .copied()
-            .and_then(|t| match t {
-                1 => Some(Team::Terrorist),
-                2 => Some(Team::Ct),
-                3 => Some(Team::Spectator),
-                _ => None,
-            })
-            .or_else(|| parse_team(&target))
-        else {
-            return;
-        };
-
-        if let Some(p) = g.players[slot].as_mut() {
-            p.team = new_team;
-        }
-        eng.send_usermsg(
-            MsgDest::All,
-            &CsUserMsg::TeamInfo {
-                player_id: slot as u8 + 1,
-                team_name: team_name(new_team).to_string(),
-            },
-        );
-        if let Some(p) = g.players[slot].as_ref() {
-            messages::score_info(eng, act.index, p);
-        }
-        if spawnflags & (SF_PTEAM_KILL | SF_PTEAM_GIB) != 0 {
-            player::take_damage(
-                g,
-                eng,
-                slot as u8,
-                Some(id),
-                Some(id),
-                10000.0,
-                dmg::GENERIC,
-            );
-        }
-        if spawnflags & SF_PTEAM_FIREONCE != 0 {
-            self.disabled = true;
-        }
-    }
-
-    fn restart(&mut self, _g: &mut GameState, _eng: &mut EngineApi<'_>, _id: EdictId) {
-        self.disabled = false;
+        remove_on_fire(eng, id, SF_FIREONCE);
     }
 }
 
-/// `game_score` (`CGameScore`): awards frags to a player or their team.
+/// `game_score` (`CGameScore`): adds `points` to the score of the player who uses it, or to those
+/// of the other players of the team.
 #[derive(Default)]
 pub(crate) struct GameScore {
     master: String,
@@ -766,10 +739,12 @@ impl GameEntity for GameScore {
 
     fn spawn(&mut self, _eng: &mut EngineApi<'_>, _id: EdictId, keys: &[(String, String)]) -> bool {
         self.master = key_str(keys, "master").unwrap_or("").to_string();
-        self.points = key_str(keys, "points").map_or(1, atoi);
+        self.points = key_str(keys, "points").map_or(0, atoi);
         true
     }
 
+    /// `Use` (`0x10083CA0`), with `CBasePlayer::AddPoints` (`0x10094070`) and `AddPointsToTeam`
+    /// (`0x10094140`), which leaves out the player itself.
     fn use_(
         &mut self,
         g: &mut GameState,
@@ -783,55 +758,43 @@ impl GameEntity for GameScore {
         if !is_master_triggered(g, eng, &self.master, activator) {
             return;
         }
-        let Some(act) = activator else {
+        let Some(user) = activator.and_then(|a| player_slot(g, eng, a)) else {
             return;
         };
-        let Some(slot) = player_slot(g, eng, act) else {
-            return;
-        };
-        let spawnflags = eng.ent(id).map_or(0, |v| v.spawnflags);
-        let delta = if spawnflags & SF_SCORE_NEGATIVE != 0 {
-            -self.points
-        } else {
-            self.points
-        };
-        if spawnflags & SF_SCORE_TEAM != 0 {
-            let team = g.players[slot].as_ref().map(|p| p.team);
-            if let Some(team) = team {
-                match team {
-                    Team::Terrorist => g.num_terrorist_wins += delta,
-                    Team::Ct => g.num_ct_wins += delta,
-                    _ => {}
+        let flags = eng.ent(id).map_or(0, |v| v.spawnflags);
+        let team = g.players[user].as_ref().map(|p| p.team);
+        for slot in 0..g.players.len() {
+            let wanted = if flags & SF_SCORE_TEAM != 0 {
+                slot != user && g.players[slot].as_ref().map(|p| p.team) == team
+            } else {
+                slot == user
+            };
+            let edict = eng.client_edict(slot as u8).index;
+            let Some(p) = g.players[slot].as_mut().filter(|_| wanted) else {
+                continue;
+            };
+            let mut points = self.points;
+            if points < 0 && flags & SF_SCORE_NEGATIVE == 0 {
+                // "Can't go more negative": a score below 0 stays, any other stops at 0.
+                if p.frags < 0 {
+                    continue;
                 }
-                let score = match team {
-                    Team::Terrorist => g.num_terrorist_wins,
-                    Team::Ct => g.num_ct_wins,
-                    _ => 0,
-                }
-                .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-                eng.send_usermsg(
-                    MsgDest::All,
-                    &CsUserMsg::TeamScore {
-                        team_name: team_name(team).to_string(),
-                        score,
-                    },
-                );
+                points = points.max(-p.frags);
             }
-        } else if let Some(p) = g.players[slot].as_mut() {
-            p.frags += delta;
-            let edict_idx = eng.client_edict(slot as u8).index;
-            messages::score_info(eng, edict_idx, p);
+            p.frags += points;
+            messages::score_info(eng, edict, p);
         }
     }
 }
 
-/// `game_team_master` (`CGameTeamMaster`): master entity checking whether the activator is on a specific team.
+/// `game_team_master` (`CGameTeamMaster`). It was made to compare the team of its activator with
+/// `teamindex`, but `UTIL_TeamsMatch` (`0x100B98A0`) says yes to everybody when the game rules
+/// are not `IsTeamplay`, and those of Counter-Strike never are: it only asks for an activator.
 #[derive(Default)]
 pub(crate) struct GameTeamMaster {
     master: String,
     team_index: i32,
     trigger_type: UseType,
-    disabled: bool,
 }
 
 impl GameEntity for GameTeamMaster {
@@ -839,23 +802,22 @@ impl GameEntity for GameTeamMaster {
         "game_team_master"
     }
 
+    fn object_caps(&self) -> i32 {
+        FCAP_ACROSS_TRANSITION | FCAP_MASTER
+    }
+
     fn is_delay(&self) -> bool {
         true
     }
 
-    fn spawn(&mut self, eng: &mut EngineApi<'_>, id: EdictId, keys: &[(String, String)]) -> bool {
+    fn spawn(&mut self, _eng: &mut EngineApi<'_>, _id: EdictId, keys: &[(String, String)]) -> bool {
         self.master = key_str(keys, "master").unwrap_or("").to_string();
-        self.team_index = key_str(keys, "teamindex").map_or(-1, atoi);
-        self.trigger_type = match key_str(keys, "triggerstate").map_or(0, atoi) {
-            1 => UseType::On,
-            2 => UseType::Toggle,
-            _ => UseType::Off,
-        };
-        self.disabled = false;
-        let _ = (eng, id);
+        self.team_index = key_str(keys, "teamindex").map_or(0, atoi);
+        self.trigger_type = trigger_state(keys);
         true
     }
 
+    /// `Use` (`0x10083D10`).
     fn use_(
         &mut self,
         g: &mut GameState,
@@ -866,75 +828,38 @@ impl GameEntity for GameTeamMaster {
         use_type: UseType,
         value: f32,
     ) {
-        if self.disabled || !is_master_triggered(g, eng, &self.master, activator) {
+        if !is_master_triggered(g, eng, &self.master, activator) {
             return;
         }
         if use_type == UseType::Set {
-            self.team_index = value as i32;
-            if let Some(name) = eng.ent(id).map(|v| v.targetname.clone())
-                && !name.is_empty()
-            {
-                g.global_states
-                    .insert(format!("__team_master:{name}"), self.team_index);
-            }
-            return;
+            // `CHalfLifeMultiplay::GetTeamIndex` knows no team: -1 for any value.
+            self.team_index = -1;
+        } else if self.is_triggered(g, eng, id, activator) {
+            use_targets(g, eng, id, activator, self.trigger_type, value);
+            remove_on_fire(eng, id, SF_FIREONCE);
         }
-        if let Some(name) = eng.ent(id).map(|v| v.targetname.clone())
-            && !name.is_empty()
-        {
-            g.global_states
-                .insert(format!("__team_master:{name}"), self.team_index);
-        }
-        if !self.is_triggered(g, eng, id, activator) {
-            return;
-        }
-        if eng
-            .ent(id)
-            .is_some_and(|v| v.spawnflags & SF_TEAMMASTER_FIREONCE != 0)
-        {
-            self.disabled = true;
-        }
-        use_targets(g, eng, id, activator, self.trigger_type, 0.0);
     }
 
+    /// `IsTriggered` (`0x10082D20`).
     fn is_triggered(
         &self,
-        g: &GameState,
+        _g: &GameState,
         eng: &EngineApi<'_>,
-        _id: EdictId,
+        id: EdictId,
         activator: Option<EdictId>,
     ) -> bool {
-        if !is_master_triggered(g, eng, &self.master, activator) {
-            return false;
-        }
-        if self.team_index < 0 {
-            return true;
-        }
-        let Some(act) = activator else {
-            return false;
-        };
-        let Some(slot) = player_slot(g, eng, act) else {
-            return false;
-        };
-        let team_num = g.players[slot].as_ref().map_or(0, |p| match p.team {
-            Team::Terrorist => 1,
-            Team::Ct => 2,
-            Team::Spectator => 3,
-            Team::Unassigned => 0,
-        });
-        team_num == self.team_index
-    }
-
-    fn restart(&mut self, _g: &mut GameState, _eng: &mut EngineApi<'_>, _id: EdictId) {
-        self.disabled = false;
+        let any_team = eng
+            .ent(id)
+            .is_some_and(|v| v.spawnflags & SF_TEAMMASTER_ANYTEAM != 0);
+        (self.team_index < 0 && any_team) || activator.is_some()
     }
 }
 
-/// `game_team_set` (`CGameTeamSet`): sets `target` `game_team_master` to the activator's team.
+/// `game_team_set` (`CGameTeamSet`): uses its targets with `USE_SET`: 0 for the team of the
+/// activator, -1 to clear it.
 #[derive(Default)]
 pub(crate) struct GameTeamSet {
     master: String,
-    disabled: bool,
 }
 
 impl GameEntity for GameTeamSet {
@@ -942,12 +867,16 @@ impl GameEntity for GameTeamSet {
         "game_team_set"
     }
 
-    fn spawn(&mut self, _eng: &mut EngineApi<'_>, _id: EdictId, keys: &[(String, String)]) -> bool {
-        self.master = key_str(keys, "master").unwrap_or("").to_string();
-        self.disabled = false;
+    fn is_delay(&self) -> bool {
         true
     }
 
+    fn spawn(&mut self, _eng: &mut EngineApi<'_>, _id: EdictId, keys: &[(String, String)]) -> bool {
+        self.master = key_str(keys, "master").unwrap_or("").to_string();
+        true
+    }
+
+    /// `Use` (`0x10083DF0`).
     fn use_(
         &mut self,
         g: &mut GameState,
@@ -958,23 +887,15 @@ impl GameEntity for GameTeamSet {
         _use_type: UseType,
         _value: f32,
     ) {
-        if self.disabled || !is_master_triggered(g, eng, &self.master, activator) {
+        if !is_master_triggered(g, eng, &self.master, activator) {
             return;
         }
-        let team_num = activator
-            .and_then(|act| player_slot(g, eng, act))
-            .and_then(|slot| g.players[slot].as_ref())
-            .map_or(0, |p| match p.team {
-                Team::Terrorist => 1,
-                Team::Ct => 2,
-                Team::Spectator => 3,
-                Team::Unassigned => 0,
-            });
-        use_targets(g, eng, id, activator, UseType::Set, team_num as f32);
-    }
-
-    fn restart(&mut self, _g: &mut GameState, _eng: &mut EngineApi<'_>, _id: EdictId) {
-        self.disabled = false;
+        let clear = eng
+            .ent(id)
+            .is_some_and(|v| v.spawnflags & SF_TEAMSET_CLEARTEAM != 0);
+        let value = if clear { -1.0 } else { 0.0 };
+        use_targets(g, eng, id, activator, UseType::Set, value);
+        remove_on_fire(eng, id, SF_FIREONCE);
     }
 }
 
@@ -986,7 +907,7 @@ pub(crate) struct GameText {
     channel: u8,
     x: f32,
     y: f32,
-    effect: u8,
+    effect: i32,
     color1: [u8; 4],
     color2: [u8; 4],
     fadein: f32,
@@ -1003,18 +924,17 @@ impl GameEntity for GameText {
     fn spawn(&mut self, _eng: &mut EngineApi<'_>, _id: EdictId, keys: &[(String, String)]) -> bool {
         self.master = key_str(keys, "master").unwrap_or("").to_string();
         self.message = key_str(keys, "message").unwrap_or("").to_string();
-        self.channel = key_str(keys, "channel").map_or(1, atoi).clamp(0, 255) as u8;
-        self.x = key_str(keys, "x").map_or(-1.0, atof);
-        self.y = key_str(keys, "y").map_or(-1.0, atof);
-        self.effect = key_str(keys, "effect").map_or(0, atoi).clamp(0, 2) as u8;
-        let c1 = key_str(keys, "color").map_or([255, 255, 255], parse_rgb);
-        let c2 = key_str(keys, "color2").map_or([240, 110, 0], parse_rgb);
-        self.color1 = [c1[0], c1[1], c1[2], 0];
-        self.color2 = [c2[0], c2[1], c2[2], 255];
-        self.fadein = key_str(keys, "fadein").map_or(1.5, atof);
-        self.fadeout = key_str(keys, "fadeout").map_or(0.5, atof);
-        self.holdtime = key_str(keys, "holdtime").map_or(1.2, atof);
-        self.fxtime = key_str(keys, "fxtime").map_or(0.25, atof);
+        self.channel = key_str(keys, "channel").map_or(0, atoi) as u8;
+        let num = |key: &str| key_str(keys, key).map_or(0.0, atof);
+        self.x = num("x");
+        self.y = num("y");
+        self.effect = key_str(keys, "effect").map_or(0, atoi);
+        self.color1 = key_str(keys, "color").map_or([0; 4], parse_color);
+        self.color2 = key_str(keys, "color2").map_or([0; 4], parse_color);
+        self.fadein = num("fadein");
+        self.fadeout = num("fadeout");
+        self.holdtime = num("holdtime");
+        self.fxtime = num("fxtime");
         true
     }
 
@@ -1041,27 +961,37 @@ impl GameEntity for GameText {
         } else {
             return;
         };
+        // `UTIL_HudMessage` (`0x100B86D0`): fixed point, cut off.
+        let position = |v: f32| (v * 8192.0) as i16;
+        let seconds = |v: f32| (v * 256.0) as u16;
         let mut w = MsgWriter::new();
         w.write_u8(self.channel);
-        w.write_i16((self.x * 8192.0).round() as i16);
-        w.write_i16((self.y * 8192.0).round() as i16);
-        w.write_u8(self.effect);
+        w.write_i16(position(self.x));
+        w.write_i16(position(self.y));
+        w.write_u8(self.effect as u8);
         w.write_bytes(&self.color1);
         w.write_bytes(&self.color2);
-        w.write_u16((self.fadein.max(0.0) * 256.0).round() as u16);
-        w.write_u16((self.fadeout.max(0.0) * 256.0).round() as u16);
-        w.write_u16((self.holdtime.max(0.0) * 256.0).round() as u16);
+        w.write_u16(seconds(self.fadein));
+        w.write_u16(seconds(self.fadeout));
+        w.write_u16(seconds(self.holdtime));
         if self.effect == 2 {
-            w.write_u16((self.fxtime.max(0.0) * 256.0).round() as u16);
+            w.write_u16(seconds(self.fxtime));
         }
         w.write_str(&self.message);
         eng.temp_entity(dest, 29, &w.into_bytes());
     }
 }
 
-/// `game_zone_player` (`CGameZonePlayer`): counts living players inside/outside its brush volume.
+/// `UTIL_StringToIntArray(4)` cut to bytes: the numbers between single spaces.
+fn parse_color(text: &str) -> [u8; 4] {
+    let mut numbers = text.split(' ').map(|n| atoi(n) as u8);
+    std::array::from_fn(|_| numbers.next().unwrap_or(0))
+}
+
+/// `game_zone_player` (`CGamePlayerZone`): sorts every player by being in its brush or not.
 #[derive(Default)]
 pub(crate) struct GameZonePlayer {
+    master: String,
     in_target: String,
     out_target: String,
     in_count: String,
@@ -1073,113 +1003,72 @@ impl GameEntity for GameZonePlayer {
         "game_zone_player"
     }
 
+    /// `KeyValue` (`0x10082E30`) and `Spawn` (`0x10083730`).
     fn spawn(&mut self, eng: &mut EngineApi<'_>, id: EdictId, keys: &[(String, String)]) -> bool {
-        self.in_target = key_str(keys, "intarget").unwrap_or("").to_string();
-        self.out_target = key_str(keys, "outtarget").unwrap_or("").to_string();
-        self.in_count = key_str(keys, "incount").unwrap_or("").to_string();
-        self.out_count = key_str(keys, "outcount").unwrap_or("").to_string();
+        let text = |key: &str| key_str(keys, key).unwrap_or("").to_string();
+        self.master = text("master");
+        self.in_target = text("intarget");
+        self.out_target = text("outtarget");
+        self.in_count = text("incount");
+        self.out_count = text("outcount");
+        if let Some(model) = eng.ent(id).map(|v| v.model.clone()) {
+            eng.set_model(id, &model);
+        }
         if let Some(v) = eng.ent_mut(id) {
             v.solid = SOLID_NOT;
+            v.movetype = MOVETYPE_NONE;
+            v.effects = EF_NODRAW;
         }
-        eng.link_entity(id, false);
         true
     }
 
+    /// `Use` (`0x10083B40`).
     fn use_(
         &mut self,
         g: &mut GameState,
         eng: &mut EngineApi<'_>,
         id: EdictId,
-        _activator: Option<EdictId>,
+        activator: Option<EdictId>,
         _caller: Option<EdictId>,
-        _use_type: UseType,
-        _value: f32,
+        use_type: UseType,
+        value: f32,
     ) {
-        let Some((mins, maxs, ignore_clients)) = eng
-            .ent(id)
-            .map(|v| (v.absmin, v.absmax, v.spawnflags & SF_GZP_NO_CLIENTS != 0))
-        else {
+        if !is_master_triggered(g, eng, &self.master, activator) {
             return;
-        };
-        let mut inside = 0_i32;
-        let mut outside = 0_i32;
-        if !ignore_clients {
-            for slot in 0..eng.max_clients() {
-                if !g.players[usize::from(slot)]
-                    .as_ref()
-                    .is_some_and(|p| p.alive)
-                {
-                    continue;
-                }
-                let pe = eng.client_edict(slot);
-                let Some(ev) = eng.ent(pe) else {
-                    continue;
-                };
-                if ev.flags & FL_KILLME != 0 {
-                    continue;
-                }
-                let intersects = intersects_aabb(mins, maxs, ev.absmin, ev.absmax);
-                if intersects {
-                    inside += 1;
-                    if !self.in_target.is_empty() {
-                        fire_targets(
-                            g,
-                            eng,
-                            &self.in_target,
-                            Some(pe),
-                            Some(id),
-                            UseType::Toggle,
-                            0.0,
-                        );
-                    }
-                } else {
-                    outside += 1;
-                    if !self.out_target.is_empty() {
-                        fire_targets(
-                            g,
-                            eng,
-                            &self.out_target,
-                            Some(pe),
-                            Some(id),
-                            UseType::Toggle,
-                            0.0,
-                        );
-                    }
-                }
+        }
+        let (mut inside, mut outside) = (0, 0);
+        for slot in 0..eng.max_clients() {
+            if g.players[usize::from(slot)].is_none() {
+                continue;
+            }
+            let player = eng.client_edict(slot);
+            let Some(v) = eng.ent(player) else {
+                continue;
+            };
+            let hull = if v.flags & FL_DUCKING != 0 {
+                Hull::Crouched
+            } else {
+                Hull::Standing
+            };
+            let is_in = eng.trace_entity(id, v.origin, v.origin, hull);
+            let target = if is_in.trace.start_solid {
+                inside += 1;
+                &self.in_target
+            } else {
+                outside += 1;
+                &self.out_target
+            };
+            if !target.is_empty() {
+                fire_targets(g, eng, target, Some(player), activator, use_type, value);
             }
         }
-        if !self.in_count.is_empty() {
-            fire_targets(
-                g,
-                eng,
-                &self.in_count,
-                None,
-                Some(id),
-                UseType::Set,
-                inside as f32,
-            );
-        }
-        if !self.out_count.is_empty() {
-            fire_targets(
-                g,
-                eng,
-                &self.out_count,
-                None,
-                Some(id),
-                UseType::Set,
-                outside as f32,
-            );
+        for (target, count) in [(&self.in_count, inside), (&self.out_count, outside)] {
+            if !target.is_empty() {
+                let (me, count) = (Some(id), count as f32);
+                fire_targets(g, eng, target, activator, me, UseType::Set, count);
+            }
         }
     }
-}
-
-pub(crate) fn intersects_aabb(a_min: Vec3, a_max: Vec3, b_min: Vec3, b_max: Vec3) -> bool {
-    a_min.x <= b_max.x
-        && a_max.x >= b_min.x
-        && a_min.y <= b_max.y
-        && a_max.y >= b_min.y
-        && a_min.z <= b_max.z
-        && a_max.z >= b_min.z
 }
 
 /// `player_weaponstrip` (`CStripWeapons`): strips all carried weapons from the activating player.

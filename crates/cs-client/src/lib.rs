@@ -21,4 +21,6 @@ pub mod ui;
 pub mod view;
 pub mod view_effects;
 pub mod weather;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod window_events;
 pub mod world_range;

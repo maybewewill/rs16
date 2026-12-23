@@ -153,12 +153,9 @@ export class WebInputController {
         this._lockEscapeKey();
       } else {
         this._unlockEscapeKey();
-        if (this._wasLocked) {
-          if (this._wantsCapture()) {
-            this.cs16Web.onPointerLockLost?.();
-          } else {
-            this.cs16Web.onBlur?.();
-          }
+        // A menu that opened keeps what the player holds, like the original: keys go up by themselves.
+        if (this._wasLocked && this._wantsCapture()) {
+          this.cs16Web.onPointerLockLost?.();
         }
       }
       this._wasLocked = locked;
@@ -222,12 +219,12 @@ export class WebInputController {
     });
 
     window.addEventListener('pointerup', (e) => {
-      if (document.pointerLockElement === this.canvas) {
+      if (document.pointerLockElement === this.canvas || this._wantsCapture()) {
         if (e.button === 3 || e.button === 4) {
           e.preventDefault();
         }
         this.cs16Web.onMouseButton?.(e.button, false);
-      } else if (!this._wantsCapture()) {
+      } else {
         const [x, y] = this._canvasPos(e);
         this.cs16Web.onUiPointerButton?.(
           x,

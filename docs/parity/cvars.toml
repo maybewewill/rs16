@@ -2799,6 +2799,11 @@ status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
+id = "sv_pushable_fixed_tick_fudge"
+status = "implemented"
+evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/defaults.rs; crates/cs-game/src/movers.rs (CPushable::Move, mp.dll)"
+
+[[item]]
 id = "sv_filterban"
 status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"

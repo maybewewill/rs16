@@ -1160,8 +1160,10 @@ fn the_bounce_and_the_blast_leave_edict_state_a_round_restart_clears() {
         throw(game, eng, WeaponId::HeGrenade);
         assert_eq!(game.grenades(eng).len(), 1);
         game.restart_round_now(eng);
-        assert!(game.grenades(eng).is_empty());
     });
+    // `UTIL_Remove`: the edict goes with the next frame.
+    b.step(1);
+    b.run(|game, eng| assert!(game.grenades(eng).is_empty()));
 }
 
 #[test]

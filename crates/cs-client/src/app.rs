@@ -27,7 +27,7 @@ use tracing::{error, info, warn};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{
-    DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent,
+    DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{KeyCode, PhysicalKey};
@@ -88,6 +88,7 @@ use cs_client::ui::{
     draw_showspeed, draw_top_left_console_overlays, should_draw_dynamic_crosshair,
 };
 use cs_client::view::{FrameView, ViewInputs, ViewStats};
+use cs_client::window_events::{LastCursor, always_for_egui};
 use cs_pm::collision::Hull;
 
 const MAX_FEED: usize = 5;
@@ -290,6 +291,7 @@ pub struct Cs16App {
     crosshair_body: CrosshairBody,
     prev_mouse_delta: (f32, f32),
     pending_mouse_delta: (f64, f64),
+    last_cursor: LastCursor,
     frame_view: FrameView,
     active_backend_cvar: String,
     mod_transfer: ClientModTransfer,
@@ -609,6 +611,7 @@ impl Cs16App {
             crosshair_body: CrosshairBody::default(),
             prev_mouse_delta: (0.0, 0.0),
             pending_mouse_delta: (0.0, 0.0),
+            last_cursor: LastCursor::default(),
             frame_view: FrameView::default(),
             active_backend_cvar,
             mod_transfer: ClientModTransfer::default(),
@@ -1038,6 +1041,14 @@ impl Cs16App {
         }
     }
 
+    fn tell_egui(&mut self, event: &WindowEvent) {
+        if let Some(rt) = &mut self.runtime
+            && let (Some(state), Some(win)) = (&mut rt.egui_state, &rt.window)
+        {
+            let _ = self.last_cursor.feed(state, win, event);
+        }
+    }
+
     fn wants_mouse_capture(&self) -> bool {
         self.is_in_game() && !self.any_modal_open()
     }
@@ -1135,9 +1146,6 @@ impl Cs16App {
         if rt.cursor_captured && (!want || by_cursor != use_cursor) {
             self.release_cursor();
             self.pending_mouse_delta = (0.0, 0.0);
-            if !want {
-                self.input_state.clear();
-            }
         }
     }
 
@@ -2814,7 +2822,6 @@ impl Cs16App {
         if ticks.is_empty() {
             return;
         }
-        let capture = self.wants_mouse_capture();
         let health = self.session.with_hud(|h| h.health).unwrap_or(0);
         let angles = command_angles(&mut self.alive_angles, health, view);
         let speeds = MoveSpeeds {
@@ -2829,7 +2836,7 @@ impl Cs16App {
         let joystick = self.cvars.get_f32("joystick") != 0.0;
         let interp = self.session.interp();
         for (idx, msec) in ticks.into_iter().enumerate() {
-            let mut held = self.input_state.held(capture);
+            let mut held = self.input_state.held(true);
             // Taken by the first command, zero for the rest.
             held.mouse_move = std::mem::take(&mut self.mouse_move);
             let lerp_dt = if use_grid { 0.01 } else { dt as f32 };
@@ -2877,44 +2884,48 @@ impl Cs16App {
         true
     }
 
-    fn handle_key_event(&mut self, event: &KeyEvent, event_loop: &ActiveEventLoop) -> bool {
-        let pressed = event.state == ElementState::Pressed;
-        let PhysicalKey::Code(code) = event.physical_key else {
-            return false;
-        };
-
-        if code == KeyCode::Backquote && pressed && !event.repeat {
+    /// A key goes down or up. Returns whether the menus do not get it.
+    fn handle_key(
+        &mut self,
+        code: KeyCode,
+        pressed: bool,
+        repeat: bool,
+        event_loop: Option<&ActiveEventLoop>,
+    ) -> bool {
+        if code == KeyCode::Backquote && pressed && !repeat {
             self.console_ui.toggle();
             self.sync_cursor_capture();
             return true;
         }
 
-        if code == KeyCode::Escape && pressed && !event.repeat {
+        if code == KeyCode::Escape && pressed && !repeat {
             if self.console_ui.dismiss_popup() {
                 return true;
             }
-            let _ = self.process_actions(vec![EngineAction::ToggleMenu], Some(event_loop));
+            let _ = self.process_actions(vec![EngineAction::ToggleMenu], event_loop);
             return true;
         }
 
-        // Allow releasing TAB even while the scoreboard is visible, but block TAB scoreboard
-        // while any modal menu (Console/Chat/MainMenu/Options/Buy/MOTD/Dialogs) is open.
-        if code == KeyCode::Tab && !self.any_modal_open() && self.is_in_game() {
-            self.input_state.apply_action_input("showscores", pressed);
-            return true;
-        }
-
+        let Some(key_name) = physical_key_to_goldsrc(code) else {
+            return false;
+        };
         // The numbers belong to the menu, whatever they are bound to.
         if pressed
             && digit_of(code).is_none()
             && self.buy_grid_on_top()
-            && let Some(key_name) = physical_key_to_goldsrc(code)
-            && self.buy_grid_takes_key(key_name, event.repeat, Some(event_loop))
+            && self.buy_grid_takes_key(key_name, repeat, event_loop)
         {
+            // The key that closed the menu must not open it again when it repeats.
+            self.input_state.flow.key(key_name, true, false);
             return true;
         }
 
-        if !self.wants_mouse_capture() {
+        let menu = !self.wants_mouse_capture();
+        let Some(pressed) = self.input_state.flow.key(key_name, pressed, menu) else {
+            return !menu;
+        };
+        if menu {
+            self.handle_bound_key(key_name, pressed, event_loop);
             return false;
         }
 
@@ -2922,10 +2933,7 @@ impl Cs16App {
         // takes the digit keys its mask enables without switching weapons.
         // VGUI2 Buy/Team/Class (`_vgui_menus 1`) is NEVER intercepted here — `BuyClassTeamMenuUi`
         // handles `1..9`, `0`, `A`, `R`, `Tab`, `Up`, `Down`, `Enter`, `Escape` exclusively.
-        if pressed
-            && !event.repeat
-            && let Some(digit) = digit_of(code)
-        {
+        if pressed && let Some(digit) = digit_of(code) {
             let text_keys = self
                 .session
                 .with_hud(|h| {
@@ -2965,15 +2973,23 @@ impl Cs16App {
             }
         }
 
-        if let Some(key_name) = physical_key_to_goldsrc(code) {
-            if event.repeat {
-                return true;
-            }
-            if self.handle_bound_key(key_name, pressed, Some(event_loop)) {
-                return true;
+        self.handle_bound_key(key_name, pressed, event_loop)
+    }
+
+    /// A mouse button goes down or up. Returns whether the menus do not get it.
+    fn handle_mouse_button(
+        &mut self,
+        button: MouseButton,
+        pressed: bool,
+        event_loop: Option<&ActiveEventLoop>,
+    ) -> bool {
+        let menu = !self.wants_mouse_capture();
+        if let Some(name) = mouse_button_to_goldsrc(button) {
+            for (name, pressed) in self.input_state.flow.button(name, pressed, menu) {
+                let _ = self.handle_bound_key(&name, pressed, event_loop);
             }
         }
-        false
+        !menu
     }
 
     /// The scoreboard rows from the HUD state.
@@ -3237,7 +3253,6 @@ impl Cs16App {
             self.pending_mouse_delta = (0.0, 0.0);
             self.prev_mouse_delta = (0.0, 0.0);
         } else {
-            let capture = self.wants_mouse_capture();
             let klook_params = KeyboardLookParams {
                 dt,
                 yawspeed: finite_or(self.cvars.get_f32("cl_yawspeed"), 210.0),
@@ -3246,14 +3261,14 @@ impl Cs16App {
                 pitch_up: finite_or(self.cvars.get_f32("cl_pitchup"), 89.0),
                 pitch_down: finite_or(self.cvars.get_f32("cl_pitchdown"), 89.0),
             };
-            if capture {
+            if self.is_in_game() {
                 self.input_state
                     .turn_by_keyboard(&mut self.camera, &klook_params);
             }
             if self.is_in_game() && !self.input_state.active_actions.contains("strafe") {
                 self.camera.snap_yaw_to_grid();
             }
-            if capture {
+            if self.wants_mouse_capture() {
                 self.sample_accumulated_mouse_delta();
             }
         }
@@ -6166,6 +6181,11 @@ impl ApplicationHandler for Cs16App {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        self.last_cursor.watch(&event);
+        let for_egui = always_for_egui(&event);
+        if for_egui {
+            self.tell_egui(&event);
+        }
         match &event {
             WindowEvent::CloseRequested => {
                 if self.cvars.is_dirty() {
@@ -6220,11 +6240,8 @@ impl ApplicationHandler for Cs16App {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                if self.wants_mouse_capture() {
-                    let pressed = *state == ElementState::Pressed;
-                    if let Some(key_name) = mouse_button_to_goldsrc(*button) {
-                        let _ = self.handle_bound_key(key_name, pressed, Some(event_loop));
-                    }
+                let pressed = *state == ElementState::Pressed;
+                if self.handle_mouse_button(*button, pressed, Some(event_loop)) {
                     return;
                 }
             }
@@ -6251,8 +6268,20 @@ impl ApplicationHandler for Cs16App {
                     return;
                 }
             }
-            WindowEvent::KeyboardInput { event: key_ev, .. } => {
-                if self.handle_key_event(key_ev, event_loop) {
+            WindowEvent::KeyboardInput {
+                event: key,
+                is_synthetic,
+                ..
+            } => {
+                let pressed = key.state == ElementState::Pressed;
+                // winit makes up presses for the keys that are down when the window gets the focus.
+                // The original only hears the keyboard's own repeats.
+                if pressed && *is_synthetic {
+                    return;
+                }
+                if let PhysicalKey::Code(code) = key.physical_key
+                    && self.handle_key(code, pressed, key.repeat, Some(event_loop))
+                {
                     return;
                 }
             }
@@ -6271,11 +6300,8 @@ impl ApplicationHandler for Cs16App {
             _ => {}
         }
 
-        if !self.wants_mouse_capture()
-            && let Some(rt) = &mut self.runtime
-            && let (Some(state), Some(win)) = (&mut rt.egui_state, &rt.window)
-        {
-            let _ = state.on_window_event(win, &event);
+        if !for_egui && !self.wants_mouse_capture() {
+            self.tell_egui(&event);
         }
     }
 
@@ -7733,6 +7759,72 @@ mod tests {
         assert_eq!(physical_key_to_goldsrc(KeyCode::F1), Some("f1"));
         assert_eq!(physical_key_to_goldsrc(KeyCode::F2), Some("f2"));
         assert_eq!(physical_key_to_goldsrc(KeyCode::ArrowUp), Some("uparrow"));
+    }
+
+    #[test]
+    fn the_player_runs_and_shoots_on_while_a_menu_opens() {
+        let _gpu = cs_client::render::headless_gpu_test_lock();
+        let Some(mut app) = gap_regress_d4_app::try_new_headless_demo_app(1280, 800) else {
+            return;
+        };
+        gap_regress_d4_app::spawn_on_team(&mut app, "jointeam 2");
+        let speed = |app: &mut Cs16App| {
+            app.render_and_step(None);
+            app.render_and_step(None);
+            app.last_move.x
+        };
+        let key = |app: &mut Cs16App, code, pressed| {
+            app.handle_key(code, pressed, false, None);
+        };
+        assert_eq!(speed(&mut app), 0.0);
+        type Toggle = fn(&mut Cs16App, bool);
+        let menus: [Toggle; 4] = [
+            |app, open| app.menu_ui.visible = open,
+            |app, open| app.console_ui.open = open,
+            |app, open| app.chat_ui.open = open,
+            |app, open| match open {
+                true => app.buy_team_class_ui.open_kind(VguiMenuKind::Buy, true),
+                false => app.buy_team_class_ui.close(),
+            },
+        ];
+        for (i, menu) in menus.into_iter().enumerate() {
+            key(&mut app, KeyCode::KeyW, true);
+            let run = speed(&mut app);
+            assert!(run > 0.0, "{i}");
+            menu(&mut app, true);
+            app.sync_cursor_capture();
+            assert!(!app.wants_mouse_capture());
+            assert_eq!(speed(&mut app), run, "{i}");
+            key(&mut app, KeyCode::KeyW, false);
+            assert_eq!(speed(&mut app), 0.0, "{i}");
+            // A press in the menu is not for the game. The keyboard repeats it after the menu.
+            key(&mut app, KeyCode::KeyW, true);
+            assert_eq!(speed(&mut app), 0.0, "{i}");
+            menu(&mut app, false);
+            app.sync_cursor_capture();
+            assert_eq!(speed(&mut app), 0.0, "{i}");
+            app.handle_key(KeyCode::KeyW, true, true, None);
+            assert_eq!(speed(&mut app), run, "{i}");
+            key(&mut app, KeyCode::KeyW, false);
+            assert_eq!(speed(&mut app), 0.0, "{i}");
+        }
+        let fires = |app: &Cs16App| app.input_state.active_actions.contains("attack");
+        assert!(app.handle_mouse_button(MouseButton::Left, true, None));
+        assert!(fires(&app));
+        app.console_ui.open = true;
+        assert!(!app.handle_mouse_button(MouseButton::Left, false, None));
+        app.console_ui.open = false;
+        assert!(fires(&app));
+        app.handle_mouse_button(MouseButton::Left, true, None);
+        app.handle_mouse_button(MouseButton::Left, false, None);
+        assert!(!fires(&app));
+        // The scoreboard goes with its key, too.
+        let scores = |app: &Cs16App| app.input_state.active_actions.contains("showscores");
+        key(&mut app, KeyCode::Tab, true);
+        assert!(scores(&app));
+        app.chat_ui.open = true;
+        key(&mut app, KeyCode::Tab, false);
+        assert!(!scores(&app));
     }
 
     #[test]

@@ -847,6 +847,7 @@ fn gap_194_web_cvar_keybinds_and_all_cs16_standard_keys_dispatch_commands() {
         assert!(has_radio_menu, "{code} must open CS 1.6 radio menu");
         // Escape leaves a text menu alone and opens the game menu; 0 closes it.
         assert!(st.on_key_event("Digit0", "0", true, false, false, false, false, false));
+        st.on_key_event("Digit0", "0", false, false, false, false, false, false);
         let _ = step_until_view(&mut st, 4);
         let closed = match &st.session {
             SessionMode::Local { game, .. } => game.connection().fx().hud.menu.is_none(),

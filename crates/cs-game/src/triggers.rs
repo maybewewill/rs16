@@ -2,16 +2,15 @@
 //! ported from ReGameDLL_CS (`triggers.cpp`, `effects.cpp`, `subs.cpp`).
 
 use cs_engine::consts::{
-    EF_NODRAW, FL_BASEVELOCITY, FL_CLIENT, FL_KILLME, FL_MONSTER, FL_ONGROUND, FL_SPECTATOR,
-    MOVETYPE_FOLLOW, MOVETYPE_NOCLIP, MOVETYPE_NONE, MOVETYPE_PUSH, SOLID_BSP, SOLID_NOT,
-    SOLID_TRIGGER,
+    EF_NODRAW, FL_BASEVELOCITY, FL_CLIENT, FL_MONSTER, FL_ONGROUND, FL_SPECTATOR, MOVETYPE_FOLLOW,
+    MOVETYPE_NOCLIP, MOVETYPE_NONE, MOVETYPE_PUSH, SOLID_BSP, SOLID_NOT, SOLID_TRIGGER,
 };
 use cs_engine::{EdictId, EngineApi, MsgDest};
 use cs_proto48::tempent;
 use glam::Vec3;
 
 use crate::GameState;
-use crate::entity::{GameEntity, UseType};
+use crate::entity::{GameEntity, UseType, util_remove};
 use crate::menus::atoi;
 use crate::player::{self, player_slot};
 use crate::targets::{find_by_targetname, is_master_triggered, use_targets};
@@ -44,7 +43,8 @@ fn key_str<'a>(keys: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
-fn spawn_brush_trigger(eng: &mut EngineApi<'_>, id: EdictId) -> bool {
+/// `CBaseTrigger::InitTrigger` (`0x100B31B0`).
+pub(crate) fn spawn_brush_trigger(eng: &mut EngineApi<'_>, id: EdictId) -> bool {
     let showtriggers = eng.cvar_f32("showtriggers") != 0.0;
     let has_coll = eng.has_world_collision();
     let Some(v) = eng.ent_mut(id) else {
@@ -56,6 +56,9 @@ fn spawn_brush_trigger(eng: &mut EngineApi<'_>, id: EdictId) -> bool {
     {
         return false;
     }
+    if v.angles != Vec3::ZERO {
+        set_movedir(v);
+    }
     v.solid = SOLID_TRIGGER;
     v.movetype = MOVETYPE_NONE;
     if !showtriggers {
@@ -65,37 +68,9 @@ fn spawn_brush_trigger(eng: &mut EngineApi<'_>, id: EdictId) -> bool {
     true
 }
 
-fn can_touch_trigger(
-    g: &GameState,
-    eng: &EngineApi<'_>,
-    trigger_id: EdictId,
-    other: EdictId,
-) -> bool {
-    let Some(tv) = eng.ent(trigger_id) else {
-        return false;
-    };
-    let Some(ov) = eng.ent(other) else {
-        return false;
-    };
-    if ov.flags & FL_KILLME != 0 {
-        return false;
-    }
-    let sf = tv.spawnflags;
-    let is_player = player_slot(g, eng, other).is_some();
-    if is_player {
-        return sf & SF_TRIGGER_NOCLIENTS == 0;
-    }
-    if ov.classname == "func_pushable" {
-        return sf & SF_TRIGGER_PUSHABLES != 0;
-    }
-    sf & SF_TRIGGER_ALLOWMONSTERS != 0
-}
-
-/// Base `trigger` brush placeholder (`CBaseTrigger`).
+/// Base `trigger` brush: `CBaseTrigger` has no `Spawn` of its own, so it does nothing at all.
 #[derive(Default)]
-pub(crate) struct TriggerBase {
-    master: String,
-}
+pub(crate) struct TriggerBase;
 
 impl GameEntity for TriggerBase {
     fn classname(&self) -> &'static str {
@@ -105,79 +80,50 @@ impl GameEntity for TriggerBase {
     fn is_delay(&self) -> bool {
         true
     }
-
-    fn spawn(&mut self, eng: &mut EngineApi<'_>, id: EdictId, keys: &[(String, String)]) -> bool {
-        self.master = key_str(keys, "master").unwrap_or("").to_string();
-        spawn_brush_trigger(eng, id)
-    }
-
-    fn touch(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId, other: EdictId) {
-        if can_touch_trigger(g, eng, id, other)
-            && is_master_triggered(g, eng, &self.master, Some(other))
-        {
-            use_targets(g, eng, id, Some(other), UseType::Toggle, 0.0);
-        }
-    }
 }
 
-/// `trigger_multiple` (`CTriggerMultiple`): fires targets repeatedly with configurable `wait` cooldown.
+/// What `ActivateMultiTrigger` (`0x100B1DE0`) needs of a `trigger_multiple`, `trigger_once` or
+/// `trigger_counter`.
 #[derive(Default)]
-pub(crate) struct TriggerMultiple {
+struct MultiTrigger {
     master: String,
+    /// `m_flWait`: seconds until it can fire again, 0 or less for a trigger that goes away.
     wait: f32,
-    locked_until: f64,
     /// `pev->noise` (key `noise`): played from the trigger when it fires.
     noise: String,
     /// `pev->message`: shown to the player that fired it (`UTIL_ShowMessage`).
     message: String,
+    /// It has fired for the last time: `SetTouch(NULL)`, and `SUB_Remove` is its think.
+    spent: bool,
 }
 
-impl GameEntity for TriggerMultiple {
-    fn classname(&self) -> &'static str {
-        "trigger_multiple"
-    }
-
-    fn is_delay(&self) -> bool {
-        true
-    }
-
-    fn spawn(&mut self, eng: &mut EngineApi<'_>, id: EdictId, keys: &[(String, String)]) -> bool {
-        self.master = key_str(keys, "master").unwrap_or("").to_string();
-        self.wait = key_str(keys, "wait").map_or(0.2, atof);
-        self.locked_until = 0.0;
-        self.noise = key_str(keys, "noise").unwrap_or("").to_string();
-        self.message = key_str(keys, "message").unwrap_or("").to_string();
-        spawn_brush_trigger(eng, id)
-    }
-
-    fn touch(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId, other: EdictId) {
-        self.activate(g, eng, id, Some(other));
-    }
-
-    fn use_(
-        &mut self,
-        g: &mut GameState,
-        eng: &mut EngineApi<'_>,
-        id: EdictId,
-        activator: Option<EdictId>,
-        _caller: Option<EdictId>,
-        _use_type: UseType,
-        _value: f32,
-    ) {
-        self.activate(g, eng, id, activator);
-    }
-
-    fn restart(&mut self, _g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
-        self.locked_until = 0.0;
-        if let Some(v) = eng.ent_mut(id) {
-            v.solid = SOLID_TRIGGER;
-            v.nextthink = 0.0;
+impl MultiTrigger {
+    fn from_keys(keys: &[(String, String)]) -> Self {
+        let text = |name: &str| key_str(keys, name).unwrap_or("").to_string();
+        Self {
+            master: text("master"),
+            wait: key_str(keys, "wait").map_or(0.0, atof),
+            noise: text("noise"),
+            message: text("message"),
+            spent: false,
         }
-        eng.link_entity(id, false);
     }
-}
 
-impl TriggerMultiple {
+    /// `CBaseTrigger::MultiTouch` (`0x100B4100`): players unless `SF_TRIGGER_NOCLIENTS`, monsters
+    /// with `SF_TRIGGER_ALLOWMONSTERS`, crates with `SF_TRIGGER_PUSHABLES`, nothing else.
+    fn touch(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId, other: EdictId) {
+        let (Some(flags), Some(o)) = (eng.ent(id).map(|v| v.spawnflags), eng.ent(other)) else {
+            return;
+        };
+        let wanted = (o.flags & FL_CLIENT != 0 && flags & SF_TRIGGER_NOCLIENTS == 0)
+            || (o.flags & FL_MONSTER != 0 && flags & SF_TRIGGER_ALLOWMONSTERS != 0)
+            || (flags & SF_TRIGGER_PUSHABLES != 0 && o.classname == "func_pushable");
+        if wanted && !self.spent {
+            self.activate(g, eng, id, Some(other));
+        }
+    }
+
+    /// `ActivateMultiTrigger`: the sound, the targets, then the message for a player.
     fn activate(
         &mut self,
         g: &mut GameState,
@@ -185,28 +131,13 @@ impl TriggerMultiple {
         id: EdictId,
         activator: Option<EdictId>,
     ) {
-        if let Some(other) = activator
-            && !can_touch_trigger(g, eng, id, other)
-        {
-            return;
-        }
-        let now = eng.time();
-        if now < self.locked_until {
+        // "still waiting for reset time"
+        if eng.ent(id).is_none_or(|v| v.nextthink > eng.time()) {
             return;
         }
         if !is_master_triggered(g, eng, &self.master, activator) {
             return;
         }
-        if self.wait >= 0.0 {
-            self.locked_until = now + f64::from(self.wait.max(0.05));
-        } else {
-            if let Some(v) = eng.ent_mut(id) {
-                v.solid = SOLID_NOT;
-            }
-            eng.link_entity(id, false);
-        }
-        // `ActivateMultiTrigger` (mp.dll 0x100b1de0): the sound, the targets, then the message
-        // for a player.
         if !self.noise.is_empty() {
             eng.emit_sound(
                 id,
@@ -224,19 +155,48 @@ impl TriggerMultiple {
         {
             crate::messages::hud_text(eng, MsgDest::One(slot as u8), &self.message);
         }
+        let now = eng.time() as f32;
+        let next = if self.wait > 0.0 {
+            now + self.wait
+        } else {
+            // "we can't just remove (self) here, because this is a touch function called while C
+            // code is looping through area links..."
+            self.spent = true;
+            now + 0.1
+        };
+        if let Some(v) = eng.ent_mut(id) {
+            v.nextthink = f64::from(next);
+        }
+    }
+
+    /// `MultiWaitOver` (nothing to do) or `SUB_Remove`.
+    fn think(&self, eng: &mut EngineApi<'_>, id: EdictId) {
+        if self.spent {
+            eng.remove_entity(id);
+        }
     }
 }
 
-/// `trigger_once` (`CTriggerOnce`): fires targets once and disables until round restart.
-#[derive(Default)]
-pub(crate) struct TriggerOnce {
-    master: String,
-    fired: bool,
+/// `trigger_multiple` (`CTriggerMultiple`, `0x100B5020`) and `trigger_once` (`CTriggerOnce`,
+/// `0x100B5050`): use their targets when touched. They have no use, and no `Restart`: a
+/// `trigger_once` that has fired is gone for the rest of the map.
+pub(crate) struct TriggerMultiple {
+    class: &'static str,
+    trigger: MultiTrigger,
 }
 
-impl GameEntity for TriggerOnce {
+impl TriggerMultiple {
+    pub(crate) fn new(class: &'static str) -> Self {
+        Self {
+            class,
+            trigger: MultiTrigger::default(),
+        }
+    }
+}
+
+impl GameEntity for TriggerMultiple {
     fn classname(&self) -> &'static str {
-        "trigger_once"
+        self.class
     }
 
     fn is_delay(&self) -> bool {
@@ -244,56 +204,21 @@ impl GameEntity for TriggerOnce {
     }
 
     fn spawn(&mut self, eng: &mut EngineApi<'_>, id: EdictId, keys: &[(String, String)]) -> bool {
-        self.master = key_str(keys, "master").unwrap_or("").to_string();
-        self.fired = false;
+        self.trigger = MultiTrigger::from_keys(keys);
+        if self.class == "trigger_once" {
+            self.trigger.wait = -1.0;
+        } else if self.trigger.wait == 0.0 {
+            self.trigger.wait = 0.2;
+        }
         spawn_brush_trigger(eng, id)
     }
 
     fn touch(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId, other: EdictId) {
-        if can_touch_trigger(g, eng, id, other) {
-            self.fire_once(g, eng, id, Some(other));
-        }
+        self.trigger.touch(g, eng, id, other);
     }
 
-    fn use_(
-        &mut self,
-        g: &mut GameState,
-        eng: &mut EngineApi<'_>,
-        id: EdictId,
-        activator: Option<EdictId>,
-        _caller: Option<EdictId>,
-        _use_type: UseType,
-        _value: f32,
-    ) {
-        self.fire_once(g, eng, id, activator);
-    }
-
-    fn restart(&mut self, _g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
-        self.fired = false;
-        if let Some(v) = eng.ent_mut(id) {
-            v.solid = SOLID_TRIGGER;
-        }
-        eng.link_entity(id, false);
-    }
-}
-
-impl TriggerOnce {
-    fn fire_once(
-        &mut self,
-        g: &mut GameState,
-        eng: &mut EngineApi<'_>,
-        id: EdictId,
-        activator: Option<EdictId>,
-    ) {
-        if self.fired || !is_master_triggered(g, eng, &self.master, activator) {
-            return;
-        }
-        self.fired = true;
-        if let Some(v) = eng.ent_mut(id) {
-            v.solid = SOLID_NOT;
-        }
-        eng.link_entity(id, false);
-        use_targets(g, eng, id, activator, UseType::Toggle, 0.0);
+    fn think(&mut self, _g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
+        self.trigger.think(eng, id);
     }
 }
 
@@ -522,11 +447,14 @@ impl GameEntity for TriggerPush {
         if self.speed == 0.0 {
             self.speed = 100.0;
         }
+        if let Some(v) = eng.ent_mut(id) {
+            // No angles count as yaw 360, i.e. +X.
+            set_movedir(v);
+        }
         if !spawn_brush_trigger(eng, id) {
             return false;
         }
         let start_off = if let Some(v) = eng.ent_mut(id) {
-            set_movedir(v);
             v.spawnflags & SF_TRIGGER_PUSH_START_OFF != 0
         } else {
             false
@@ -709,41 +637,56 @@ impl GameEntity for TriggerTeleport {
     }
 }
 
-/// `trigger_gravity` (`CTriggerGravity`): applies configured `gravity` multiplier to touching players.
+/// `trigger_gravity` (`CTriggerGravity`, `GravityTouch` `0x100B2D70`): gives any player that
+/// touches it its `gravity`; it has neither a master nor flags.
 #[derive(Default)]
-pub(crate) struct TriggerGravity {
-    master: String,
-    gravity: f32,
-}
+pub(crate) struct TriggerGravity;
 
 impl GameEntity for TriggerGravity {
     fn classname(&self) -> &'static str {
         "trigger_gravity"
     }
 
+    fn is_delay(&self) -> bool {
+        true
+    }
+
+    /// The `gravity` key is `pev->gravity`.
     fn spawn(&mut self, eng: &mut EngineApi<'_>, id: EdictId, keys: &[(String, String)]) -> bool {
-        self.master = key_str(keys, "master").unwrap_or("").to_string();
-        self.gravity = key_str(keys, "gravity").map_or(1.0, atof);
+        if let Some(gravity) = key_str(keys, "gravity")
+            && let Some(v) = eng.ent_mut(id)
+        {
+            v.gravity = atof(gravity);
+        }
         spawn_brush_trigger(eng, id)
     }
 
     fn touch(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId, other: EdictId) {
-        if !can_touch_trigger(g, eng, id, other)
-            || !is_master_triggered(g, eng, &self.master, Some(other))
+        if is_player_not_spectator(g, eng, other)
+            && let Some(gravity) = eng.ent(id).map(|v| v.gravity)
+            && let Some(o) = eng.ent_mut(other)
         {
-            return;
-        }
-        if let Some(ov) = eng.ent_mut(other) {
-            ov.gravity = self.gravity;
+            o.gravity = gravity;
         }
     }
 }
 
-/// `trigger_relay` (`CTriggerRelay`): translates incoming `use_` into a configured `UseType`.
+/// `triggerstate` as `trigger_relay` (`0x100B3AC0`), `trigger_auto` (`0x100B3270`) and
+/// `game_team_master` (`0x10082FF0`) read it: 0 (and no key) `USE_OFF`, 2 `USE_TOGGLE`, any other
+/// number `USE_ON`.
+pub(crate) fn trigger_state(keys: &[(String, String)]) -> UseType {
+    match key_str(keys, "triggerstate").map_or(0, atoi) {
+        0 => UseType::Off,
+        2 => UseType::Toggle,
+        _ => UseType::On,
+    }
+}
+
+/// `trigger_relay` (`CTriggerRelay`, `Use` `0x100B5FB0`): uses its targets with its own use type,
+/// and as their activator.
 #[derive(Default)]
 pub(crate) struct TriggerRelay {
     trigger_type: UseType,
-    fired: bool,
 }
 
 impl GameEntity for TriggerRelay {
@@ -756,12 +699,7 @@ impl GameEntity for TriggerRelay {
     }
 
     fn spawn(&mut self, _eng: &mut EngineApi<'_>, _id: EdictId, keys: &[(String, String)]) -> bool {
-        self.trigger_type = match key_str(keys, "triggerstate").map_or(0, atoi) {
-            1 => UseType::On,
-            2 => UseType::Toggle,
-            _ => UseType::Off,
-        };
-        self.fired = false;
+        self.trigger_type = trigger_state(keys);
         true
     }
 
@@ -770,25 +708,18 @@ impl GameEntity for TriggerRelay {
         g: &mut GameState,
         eng: &mut EngineApi<'_>,
         id: EdictId,
-        activator: Option<EdictId>,
+        _activator: Option<EdictId>,
         _caller: Option<EdictId>,
         _use_type: UseType,
         _value: f32,
     ) {
-        if self.fired {
-            return;
-        }
+        use_targets(g, eng, id, Some(id), self.trigger_type, 0.0);
         if eng
             .ent(id)
             .is_some_and(|v| v.spawnflags & SF_RELAY_FIREONCE != 0)
         {
-            self.fired = true;
+            util_remove(eng, id);
         }
-        use_targets(g, eng, id, activator, self.trigger_type, 0.0);
-    }
-
-    fn restart(&mut self, _g: &mut GameState, _eng: &mut EngineApi<'_>, _id: EdictId) {
-        self.fired = false;
     }
 }
 
@@ -797,10 +728,9 @@ impl GameEntity for TriggerRelay {
 /// runs `ActivateMultiTrigger` (`0x100b1de0`, checking `master`) when reaching zero.
 #[derive(Default)]
 pub(crate) struct TriggerCounter {
-    initial_count: i32,
+    /// `m_cTriggersLeft`.
     remaining: i32,
-    master: String,
-    remove_on_think: bool,
+    trigger: MultiTrigger,
 }
 
 impl GameEntity for TriggerCounter {
@@ -813,20 +743,17 @@ impl GameEntity for TriggerCounter {
     }
 
     fn spawn(&mut self, _eng: &mut EngineApi<'_>, _id: EdictId, keys: &[(String, String)]) -> bool {
-        self.master = key_str(keys, "master").unwrap_or("").to_string();
+        self.trigger = MultiTrigger::from_keys(keys);
+        self.trigger.wait = -1.0;
         // Retail `CTriggerCounter::Spawn` (`mp.dll 0x100b4e70`): `if (m_cTriggersLeft == 0) m_cTriggersLeft = 2;`.
         let raw = key_str(keys, "count").map_or(0, atoi);
         let count = if raw == 0 { 2 } else { raw };
-        self.initial_count = count;
         self.remaining = count;
-        self.remove_on_think = false;
         true
     }
 
     fn think(&mut self, _g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
-        if self.remove_on_think {
-            eng.remove_entity(id);
-        }
+        self.trigger.think(eng, id);
     }
 
     fn use_(
@@ -863,25 +790,7 @@ impl GameEntity for TriggerCounter {
         if tell {
             tracing::debug!(target: "aiconsole", "Sequence completed!");
         }
-        // `ActivateMultiTrigger` (`mp.dll 0x100b1de0`): checks `nextthink` and `master` lock
-        // only when the counter reaches zero, then fires targets and schedules `SUB_Remove` in 0.1 s.
-        if eng.ent(id).is_some_and(|v| v.nextthink > eng.time()) {
-            return;
-        }
-        if !is_master_triggered(g, eng, &self.master, activator) {
-            return;
-        }
-        use_targets(g, eng, id, activator, UseType::Toggle, 0.0);
-        self.remove_on_think = true;
-        let due = f64::from(eng.time() as f32 + 0.1);
-        if let Some(v) = eng.ent_mut(id) {
-            v.nextthink = due;
-        }
-    }
-
-    fn restart(&mut self, _g: &mut GameState, _eng: &mut EngineApi<'_>, _id: EdictId) {
-        self.remaining = self.initial_count;
-        self.remove_on_think = false;
+        self.trigger.activate(g, eng, id, activator);
     }
 }
 
@@ -890,7 +799,6 @@ impl GameEntity for TriggerCounter {
 #[derive(Default)]
 pub(crate) struct TriggerChangeTarget {
     new_target: String,
-    initial_targets: Vec<(EdictId, String)>,
 }
 
 impl GameEntity for TriggerChangeTarget {
@@ -900,7 +808,6 @@ impl GameEntity for TriggerChangeTarget {
 
     fn spawn(&mut self, _eng: &mut EngineApi<'_>, _id: EdictId, keys: &[(String, String)]) -> bool {
         self.new_target = key_str(keys, "m_iszNewTarget").unwrap_or("").to_string();
-        self.initial_targets.clear();
         true
     }
 
@@ -922,28 +829,18 @@ impl GameEntity for TriggerChangeTarget {
         if let Some(e) = find_by_targetname(eng, None, &target)
             && let Some(ev) = eng.ent_mut(e)
         {
-            if !self.initial_targets.iter().any(|(saved, _)| *saved == e) {
-                self.initial_targets.push((e, ev.target.clone()));
-            }
             ev.target.clone_from(&self.new_target);
-        }
-    }
-
-    fn restart(&mut self, _g: &mut GameState, eng: &mut EngineApi<'_>, _id: EdictId) {
-        for (e, old_target) in self.initial_targets.drain(..) {
-            if let Some(ev) = eng.ent_mut(e) {
-                ev.target = old_target;
-            }
         }
     }
 }
 
-/// `trigger_auto` (`CAutoTrigger`): fires automatically right after map load/round restart.
+/// `trigger_auto` (`CAutoTrigger`, think `0x100B5370`): uses its targets once, 0.1 s after the
+/// map has spawned, unless its `globalstate` is off at that moment. A new round does not do it
+/// again.
 #[derive(Default)]
 pub(crate) struct TriggerAuto {
     globalstate: String,
     trigger_type: UseType,
-    fired: bool,
 }
 
 impl GameEntity for TriggerAuto {
@@ -957,12 +854,7 @@ impl GameEntity for TriggerAuto {
 
     fn spawn(&mut self, eng: &mut EngineApi<'_>, id: EdictId, keys: &[(String, String)]) -> bool {
         self.globalstate = key_str(keys, "globalstate").unwrap_or("").to_string();
-        self.trigger_type = match key_str(keys, "triggerstate").map_or(2, atoi) {
-            0 => UseType::Off,
-            1 => UseType::On,
-            _ => UseType::Toggle,
-        };
-        self.fired = false;
+        self.trigger_type = trigger_state(keys);
         let due = eng.time() + 0.1;
         if let Some(v) = eng.ent_mut(id) {
             v.nextthink = due;
@@ -971,37 +863,15 @@ impl GameEntity for TriggerAuto {
     }
 
     fn think(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
-        if self.fired {
+        if !self.globalstate.is_empty() && g.global_states.get(&self.globalstate) != Some(&1) {
             return;
         }
-        if !self.globalstate.is_empty()
-            && g.global_states.get(&self.globalstate).copied().unwrap_or(0) != 1
-        {
-            let due = eng.time() + 0.1;
-            if let Some(v) = eng.ent_mut(id) {
-                v.nextthink = due;
-            }
-            return;
-        }
+        use_targets(g, eng, id, Some(id), self.trigger_type, 0.0);
         if eng
             .ent(id)
             .is_some_and(|v| v.spawnflags & SF_AUTO_FIREONCE != 0)
         {
-            self.fired = true;
-        }
-        use_targets(g, eng, id, None, self.trigger_type, 0.0);
-    }
-
-    fn restart(&mut self, _g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
-        if eng
-            .ent(id)
-            .is_some_and(|v| v.spawnflags & SF_AUTO_FIREONCE == 0)
-        {
-            self.fired = false;
-            let due = eng.time() + 0.1;
-            if let Some(v) = eng.ent_mut(id) {
-                v.nextthink = due;
-            }
+            util_remove(eng, id);
         }
     }
 }

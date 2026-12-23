@@ -184,15 +184,17 @@ fn gap_275_game_player_equip_use_only_still_replaces_the_default_items() {
 fn gap_275_game_player_equip_touch_equips_even_a_survivor_and_master_gates_it() {
     let mut b = bench(
         vec![
+            entity(&[("classname", "multisource"), ("targetname", "locked")]),
+            // A master that is not used: the `multisource` stays off.
             entity(&[
-                ("classname", "game_team_master"),
-                ("targetname", "terrorists_only"),
-                ("teamindex", "1"),
+                ("classname", "trigger_relay"),
+                ("targetname", "key"),
+                ("target", "locked"),
             ]),
             entity(&[
                 ("classname", "game_player_equip"),
                 ("weapon_ak47", "1"),
-                ("master", "terrorists_only"),
+                ("master", "locked"),
             ]),
             entity(&[("classname", "game_player_equip"), ("weapon_deagle", "1")]),
         ],
@@ -208,10 +210,9 @@ fn gap_275_game_player_equip_touch_equips_even_a_survivor_and_master_gates_it() 
         }
         assert!(has(game, 0, WeaponId::Deagle) && has(game, 1, WeaponId::Deagle));
         assert!(
-            !has(game, 0, WeaponId::Ak47),
-            "the master says terrorists only"
+            !has(game, 0, WeaponId::Ak47) && !has(game, 1, WeaponId::Ak47),
+            "the master is off"
         );
-        assert!(has(game, 1, WeaponId::Ak47));
         assert!(
             !has(game, 0, WeaponId::Usp),
             "no defaults: equip entities exist"

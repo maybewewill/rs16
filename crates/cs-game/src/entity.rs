@@ -42,6 +42,15 @@ impl UseType {
             _ => Self::Off,
         }
     }
+
+    /// `CBaseEntity::ShouldToggle(useType, currentState)` (mp.dll `0x1005F610`).
+    pub(crate) fn should_toggle(self, current: bool) -> bool {
+        match self {
+            Self::Toggle | Self::Set => true,
+            Self::On => !current,
+            Self::Off => current,
+        }
+    }
 }
 
 /// `FCAP_*` (`regamedll_const.h`, read 2026-11-23): what an entity can do across a level change
@@ -55,6 +64,8 @@ pub const FCAP_CONTINUOUS_USE: i32 = 0x0000_0010;
 pub const FCAP_ONOFF_USE: i32 = 0x0000_0020;
 /// `FCAP_DIRECTIONAL_USE`: a train a player drives by standing on it (no use key).
 pub const FCAP_DIRECTIONAL_USE: i32 = 0x0000_0040;
+/// `FCAP_MASTER`: it can lock others with its `is_triggered` (`master` key).
+pub const FCAP_MASTER: i32 = 0x0000_0080;
 
 /// `DONT_BLEED` (`util.h`): the `BloodColor` of an entity that has no blood.
 pub const DONT_BLEED: i32 = -1;
@@ -286,16 +297,8 @@ pub trait GameEntity: Send + 'static {
         tr: &EntTrace,
         bits: u32,
     ) {
-        let origin = tr.trace.end_pos - dir * 4.0;
-        if self.takes_damage() {
-            bullets::add_multi_damage(g, eng, mm, attacker, id, damage, bits);
-            let blood = self.blood_color();
-            if blood != DONT_BLEED {
-                // A little surface blood. Assumption: the only blood the game has is red.
-                bullets::spawn_blood(eng, origin, blood as u8, damage);
-                bullets::trace_bleed(g, eng, id, damage, dir, tr.trace.end_pos, bits);
-            }
-        }
+        let blood = self.takes_damage().then(|| self.blood_color());
+        base_trace_attack(g, eng, id, attacker, mm, damage, dir, tr, bits, blood);
     }
 
     /// `CBaseEntity::TakeDamage(pevInflictor, pevAttacker, flDamage, bitsDamageType)`
@@ -391,9 +394,21 @@ pub trait GameEntity: Send + 'static {
     }
 
     /// The `path_corner` data of this entity (`CPathCorner`), for the trains that follow it.
-    fn path_corner(&mut self) -> Option<&mut crate::movers::PathCorner> {
+    fn path_corner(&mut self) -> Option<&mut crate::plats::PathCorner> {
         None
     }
+
+    /// The `path_track` data of this entity (`CPathTrack`), for the trains that run on it.
+    fn path_track(&mut self) -> Option<&mut crate::tracktrain::PathTrack> {
+        None
+    }
+
+    /// Gives a `func_tracktrain` the box its driver stands in, from a `func_traincontrols` at
+    /// `origin` (`CFuncTrainControls::Find`).
+    fn set_controls(&mut self, _origin: Vec3, _mins: Vec3, _maxs: Vec3) {}
+
+    /// `CPlatTrigger::Touch` for the plat it belongs to: a living player stands on it.
+    fn stood_on(&mut self, _eng: &mut EngineApi<'_>, _id: EdictId) {}
 
     /// `CBaseEntity::Activate`: runs once for every entity after all of the map's entities
     /// have spawned (`ServerActivate`).
@@ -411,6 +426,17 @@ pub trait GameEntity: Send + 'static {
         _src: &DoorBlockSource,
     ) -> bool {
         false
+    }
+
+    /// `UpdateSelf` / `UpdateSelfReturn` of a `momentary_rot_button`, which the one that is used
+    /// (`start`) or returns calls on every one with its `target`.
+    fn momentary_update(
+        &mut self,
+        _eng: &mut EngineApi<'_>,
+        _id: EdictId,
+        _value: f32,
+        _start: bool,
+    ) {
     }
 
     /// `CBaseEntity::IsTriggered(pActivator)`: whether this entity is currently active for
@@ -480,6 +506,32 @@ pub fn on_controls_of(eng: &EngineApi<'_>, id: EdictId, tester: EdictId) -> bool
         .is_some_and(|e| e.on_controls(eng, id, tester))
 }
 
+/// What `CBaseEntity::TraceAttack` does for an entity that takes damage and has the blood
+/// colour `blood` (`None`: it takes none).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn base_trace_attack(
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+    id: EdictId,
+    attacker: Option<EdictId>,
+    mm: &mut MultiDamage,
+    damage: f32,
+    dir: Vec3,
+    tr: &EntTrace,
+    bits: u32,
+    blood: Option<i32>,
+) {
+    let Some(blood) = blood else {
+        return;
+    };
+    bullets::add_multi_damage(g, eng, mm, attacker, id, damage, bits);
+    if blood != DONT_BLEED {
+        // A little surface blood. Assumption: the only blood the game has is red.
+        bullets::spawn_blood(eng, tr.trace.end_pos - dir * 4.0, blood as u8, damage);
+        bullets::trace_bleed(g, eng, id, damage, dir, tr.trace.end_pos, bits);
+    }
+}
+
 /// `pev->takedamage != DAMAGE_NO` of an entity that is not a player: what its class says. Like
 /// the source it does not look at `FL_KILLME`: a plain `UTIL_Remove` keeps `takedamage` (only
 /// `Killed` sets `DAMAGE_NO`), and the entity stays damageable until the engine frees it. An
@@ -488,6 +540,14 @@ pub fn on_controls_of(eng: &EngineApi<'_>, id: EdictId, tester: EdictId) -> bool
 pub(crate) fn entity_takes_damage(eng: &EngineApi<'_>, id: EdictId) -> bool {
     eng.private::<Box<dyn GameEntity>>(id)
         .is_some_and(|e| e.takes_damage())
+}
+
+/// `pev->takedamage != DAMAGE_NO` of whichever entity `id` is, a player included.
+pub(crate) fn takes_damage_of(g: &GameState, eng: &EngineApi<'_>, id: EdictId) -> bool {
+    match player_slot(g, eng, id) {
+        Some(slot) => g.players[slot].as_ref().is_some_and(|p| p.takes_damage),
+        None => entity_takes_damage(eng, id),
+    }
 }
 
 /// `BodyTarget(posSrc)` of whichever entity `id` is: a player's is its centre plus `view_ofs *
@@ -565,8 +625,8 @@ pub fn create_entity(classname: &str) -> Option<Box<dyn GameEntity>> {
         "func_water" => Box::new(crate::doors::FuncDoor::new("func_water")),
         "func_door_rotating" => Box::new(crate::doors::FuncDoorRotating::default()),
         "momentary_door" => Box::new(crate::doors::MomentaryDoor::default()),
-        "func_button" => Box::new(crate::buttons::FuncButton::default()),
-        "func_rot_button" => Box::new(crate::buttons::FuncRotButton::default()),
+        "func_button" => Box::new(crate::buttons::Button::new("func_button")),
+        "func_rot_button" => Box::new(crate::buttons::Button::new("func_rot_button")),
         "momentary_rot_button" => Box::new(crate::buttons::MomentaryRotButton::default()),
         "button_target" => Box::new(crate::buttons::ButtonTarget::default()),
         "func_breakable" => Box::new(crate::breakables::FuncBreakable::default()),
@@ -577,19 +637,15 @@ pub fn create_entity(classname: &str) -> Option<Box<dyn GameEntity>> {
         "func_grencatch" => Box::new(crate::breakables::FuncGrenCatch::default()),
         "func_weaponcheck" => Box::new(crate::breakables::FuncWeaponCheck::default()),
         "func_guntarget" => Box::new(crate::breakables::FuncGunTarget::default()),
-        "func_plat" => Box::new(crate::movers::FuncPlat::default()),
-        "func_platrot" => Box::new(crate::movers::FuncPlatRot::default()),
-        "func_train" => Box::new(crate::movers::FuncTrain::default()),
-        "func_tracktrain" => Box::new(crate::movers::FuncTrackTrain::default()),
-        "func_traincontrols" => Box::new(crate::movers::FuncTrainControls::default()),
-        "func_trackchange" => Box::new(crate::movers::FuncTrackChange::new(
-            "func_trackchange",
-            false,
-        )),
-        "func_trackautochange" => Box::new(crate::movers::FuncTrackChange::new(
-            "func_trackautochange",
-            true,
-        )),
+        "func_plat" => Box::new(crate::plats::FuncPlat::default()),
+        "func_platrot" => Box::new(crate::plats::FuncPlatRot::default()),
+        "func_train" => Box::new(crate::plats::FuncTrain::default()),
+        "func_tracktrain" => Box::new(crate::tracktrain::FuncTrackTrain::default()),
+        "func_traincontrols" => Box::new(crate::tracktrain::FuncTrainControls),
+        "func_trackchange" => Box::new(crate::movers::FuncTrackChange::new("func_trackchange")),
+        "func_trackautochange" => {
+            Box::new(crate::movers::FuncTrackChange::new("func_trackautochange"))
+        }
         "func_tank" => Box::new(crate::movers::FuncTank::new(
             "func_tank",
             crate::movers::TankKind::Bullet,
@@ -612,8 +668,8 @@ pub fn create_entity(classname: &str) -> Option<Box<dyn GameEntity>> {
         "func_vehiclecontrols" => Box::new(crate::movers::FuncVehicleControls::default()),
         "func_pushable" => Box::new(crate::movers::FuncPushable::default()),
         "func_conveyor" => Box::new(crate::movers::FuncConveyor::default()),
-        "path_corner" => Box::new(crate::movers::PathCorner::default()),
-        "path_track" => Box::new(crate::movers::PathTrack::default()),
+        "path_corner" => Box::new(crate::plats::PathCorner::default()),
+        "path_track" => Box::new(crate::tracktrain::PathTrack::default()),
         "func_illusionary" => {
             Box::new(StaticBrush::new("func_illusionary", BrushKind::Illusionary))
         }
@@ -647,13 +703,13 @@ pub fn create_entity(classname: &str) -> Option<Box<dyn GameEntity>> {
         "game_text" => Box::new(crate::io::GameText::default()),
         "game_zone_player" => Box::new(crate::io::GameZonePlayer::default()),
         "player_weaponstrip" => Box::new(crate::io::PlayerWeaponStrip),
-        "trigger" => Box::new(crate::triggers::TriggerBase::default()),
-        "trigger_multiple" => Box::new(crate::triggers::TriggerMultiple::default()),
-        "trigger_once" => Box::new(crate::triggers::TriggerOnce::default()),
+        "trigger" => Box::new(crate::triggers::TriggerBase),
+        "trigger_multiple" => Box::new(crate::triggers::TriggerMultiple::new("trigger_multiple")),
+        "trigger_once" => Box::new(crate::triggers::TriggerMultiple::new("trigger_once")),
         "trigger_hurt" => Box::new(crate::triggers::TriggerHurt::default()),
         "trigger_push" => Box::new(crate::triggers::TriggerPush::default()),
         "trigger_teleport" => Box::new(crate::triggers::TriggerTeleport::default()),
-        "trigger_gravity" => Box::new(crate::triggers::TriggerGravity::default()),
+        "trigger_gravity" => Box::new(crate::triggers::TriggerGravity),
         "trigger_relay" => Box::new(crate::triggers::TriggerRelay::default()),
         "trigger_counter" => Box::new(crate::triggers::TriggerCounter::default()),
         "trigger_changetarget" => Box::new(crate::triggers::TriggerChangeTarget::default()),
@@ -668,7 +724,7 @@ pub fn create_entity(classname: &str) -> Option<Box<dyn GameEntity>> {
         "spark_shower" => Box::new(crate::grenade::SparkShower),
         "spraycan" => Box::new(crate::spray::SprayCan),
         "env_sprite" => Box::new(crate::env::EnvSprite::default()),
-        "env_glow" => Box::new(crate::env::EnvGlow),
+        "env_glow" => Box::new(crate::env::EnvGlow::default()),
         "env_bombglow" => Box::new(crate::env::EnvBombGlow::default()),
         "cycler" => Box::new(crate::cycler::Cycler::new(false)),
         "cycler_prdroid" => Box::new(crate::cycler::Cycler::new(true)),
@@ -684,7 +740,7 @@ pub fn create_entity(classname: &str) -> Option<Box<dyn GameEntity>> {
         "env_shake" => Box::new(crate::env::EnvShake::default()),
         "env_fade" => Box::new(crate::env::EnvFade::default()),
         "env_explosion" => Box::new(crate::env::EnvExplosion::default()),
-        "env_render" => Box::new(crate::env::EnvRender::default()),
+        "env_render" => Box::new(crate::env::EnvRender),
         "env_message" => Box::new(crate::env::EnvMessage::default()),
         "env_shooter" => Box::new(crate::gibs::GibShooter::new("env_shooter")),
         "gibshooter" => Box::new(crate::gibs::GibShooter::new("gibshooter")),

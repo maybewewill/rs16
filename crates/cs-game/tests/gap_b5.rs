@@ -551,15 +551,8 @@ fn gap_088_worldspawn_keys_sounds_startdark_gametitle_newunit_chaptertitle() {
         .count();
     assert_eq!(titles, 1, "GameTitle once: {:?}", b.messages());
     // The chapter title is an `env_message` (`SF_MESSAGE_ONCE`) that used itself 0.3 seconds into
-    // the map, before anybody was there to read it: its think is spent.
-    b.run(|_, eng| {
-        let msg = eng
-            .find_by_classname(None, "env_message")
-            .expect("the chapter title's env_message");
-        let v = eng.ent(msg).unwrap();
-        assert_eq!(v.spawnflags, 1);
-        assert_eq!(v.nextthink, 0.0, "it thought at 0.3 s");
-    });
+    // the map, before anybody was there to read it, and went away (`CMessage::Use` 0x10074C00).
+    b.run(|_, eng| assert!(eng.find_by_classname(None, "env_message").is_none()));
     // A map without the keys: no title, `v_dark` 0.
     let mut b = bench_with_world(&[], vec![]);
     b.step(10);
@@ -680,6 +673,8 @@ fn gap_088_trigger_camera_takes_the_players_model_when_used() {
             ("classname", "trigger_camera"),
             ("targetname", "cam"),
             ("origin", "0 0 500"),
+            // `SF_CAMERA_PLAYER_TARGET`: with nothing to look at it takes no view.
+            ("spawnflags", "2"),
         ])],
         1,
     );

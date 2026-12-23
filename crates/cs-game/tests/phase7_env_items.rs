@@ -391,6 +391,8 @@ fn env_shake_fade_and_message() {
     let mut b = setup_bench(extra, 1, true);
     b.run(|game, eng| {
         let p0 = eng.client_edict(0);
+        // The ground shakes only for those who stand on it.
+        eng.ent_mut(p0).unwrap().flags |= cs_engine::consts::FL_ONGROUND;
         for target in ["shk1", "fad1", "msg1"] {
             fire_targets(
                 game.state_mut(),

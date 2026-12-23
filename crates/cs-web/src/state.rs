@@ -991,6 +991,9 @@ impl WebClientState {
     ) {
         self.egui_bridge
             .push_pointer_button(x, y, button, pressed, ctrl, shift, alt, meta);
+        if let Some(name) = WebInputState::mouse_button_to_goldsrc(button) {
+            self.input.keys.flow.button(name, pressed, true);
+        }
     }
 
     /// Forwards a DOM `pointerleave` event to `egui::RawInput`.
@@ -1726,12 +1729,16 @@ impl WebClientState {
         alt: bool,
         meta: bool,
     ) -> bool {
+        // A press can close a menu, and the key goes up in the game: without that egui takes the next
+        // press for a repeat.
+        if !pressed && self.wants_mouse_capture() {
+            self.egui_bridge
+                .push_key(code, key, pressed, repeat, ctrl, shift, alt, meta);
+        }
+
         // Console toggle (`Backquote` — works identically for `` ` `` and Russian `Ё`).
         if code == "Backquote" && pressed && !repeat {
             self.console_ui.toggle();
-            if self.any_modal_open() {
-                self.input.clear_held();
-            }
             return true;
         }
 
@@ -1741,31 +1748,6 @@ impl WebClientState {
                 return true;
             }
             self.process_actions(vec![EngineAction::ToggleMenu]);
-            return true;
-        }
-
-        // Always allow releasing TAB scoreboard even if a modal opened while held.
-        if code == "Tab" {
-            if !pressed {
-                self.input.apply_action_input("showscores", false);
-            }
-            if !self.any_modal_open() && self.is_in_game() {
-                self.input.apply_action_input("showscores", pressed);
-                return true;
-            }
-        }
-
-        // Allow releasing held `+commandmenu` (`H`) even while `command_menu_ui.open == true`.
-        if !pressed
-            && self.command_menu_ui.open
-            && let Some(key_name) = code_to_goldsrc(code)
-            && self
-                .cvars
-                .bind_for_key(key_name)
-                .is_some_and(|b| b.to_ascii_lowercase().contains("+commandmenu"))
-        {
-            let actions = self.cvars.handle_key_bind(key_name, false);
-            self.process_actions(actions);
             return true;
         }
 
@@ -1791,6 +1773,8 @@ impl WebClientState {
                         }
                     }
                 }
+                // The key that closed the menu must not open it again when it repeats.
+                self.input.keys.flow.key(key_name, true, false);
                 return true;
             }
         } else if buy_topmost && pressed && !repeat {
@@ -1807,16 +1791,25 @@ impl WebClientState {
             }
         }
 
+        let menu = !self.wants_mouse_capture();
+        let key_name = code_to_goldsrc(code);
+        let heard = key_name.and_then(|k| self.input.keys.flow.key(k, pressed, menu));
         // When any modal is open (or idle on Main Menu), route key + text into `egui::RawInput`.
-        if !self.wants_mouse_capture() {
+        // What the game already held goes up there as well.
+        if menu {
+            let mut used = false;
+            if let (Some(key_name), Some(pressed)) = (key_name, heard) {
+                let actions = self.cvars.handle_key_bind(key_name, pressed);
+                used = !actions.is_empty();
+                self.process_actions(actions);
+            }
             self.egui_bridge
                 .push_key(code, key, pressed, repeat, ctrl, shift, alt, meta);
-            return false;
+            return used;
         }
 
         // Classic text `ShowMenu` (`_vgui_menus 0`, radio `Z/X/C`, AMXX/Python menus) takes digit keys.
-        if pressed
-            && !repeat
+        if heard == Some(true)
             && let Some(digit) = dom_code_digit(code)
         {
             let text_keys = self
@@ -1857,10 +1850,10 @@ impl WebClientState {
         }
 
         // Layout-independent physical keybind dispatch through `CVarRegistry::handle_key_bind`.
-        if let Some(key_name) = code_to_goldsrc(code) {
-            if repeat {
+        if let Some(key_name) = key_name {
+            let Some(pressed) = heard else {
                 return true;
-            }
+            };
             let is_bound = self.cvars.bind_for_key(key_name).is_some();
             let actions = self.cvars.handle_key_bind(key_name, pressed);
             if !actions.is_empty() {
@@ -1876,20 +1869,14 @@ impl WebClientState {
 
     /// Handles pointer-lock mouse button press/release (`mouse1..mouse5`) via `CVarRegistry` binds.
     pub fn on_mouse_button_event(&mut self, button: u32, pressed: bool) {
-        if !self.wants_mouse_capture() {
-            if !pressed {
-                self.input.clear_held();
-            }
-            return;
-        }
+        let menu = !self.wants_mouse_capture();
         let Some(key_name) = WebInputState::mouse_button_to_goldsrc(button) else {
             return;
         };
-        let actions = self.cvars.handle_key_bind(key_name, pressed);
-        if actions.is_empty() {
-            return;
+        for (key_name, pressed) in self.input.keys.flow.button(key_name, pressed, menu) {
+            let actions = self.cvars.handle_key_bind(&key_name, pressed);
+            self.process_actions(actions);
         }
-        self.process_actions(actions);
     }
 
     /// Accumulates pointer-lock mouse look delta for the current frame; processed in
@@ -1999,7 +1986,6 @@ impl WebClientState {
 
     /// Called when the browser exits pointer lock unexpectedly (e.g. user hit `Escape` to unlock).
     pub fn on_pointer_lock_lost(&mut self) {
-        self.input.clear_held();
         self.pending_mouse_delta = (0.0, 0.0);
         self.prev_mouse_delta = (0.0, 0.0);
         self.egui_bridge.clear_modifiers();
@@ -2218,9 +2204,6 @@ impl WebClientState {
                     EngineAction::WriteConfig => self.save_config(),
                     EngineAction::ToggleConsole => {
                         self.console_ui.toggle();
-                        if self.any_modal_open() {
-                            self.input.clear_held();
-                        }
                     }
                     EngineAction::ToggleMenu => {
                         if self.console_ui.open {
@@ -2262,15 +2245,9 @@ impl WebClientState {
                         } else {
                             queue.extend(self.cvars.execute_script("escape"));
                         }
-                        if self.any_modal_open() {
-                            self.input.clear_held();
-                        }
                     }
                     EngineAction::OpenMenu => {
                         self.menu_ui.visible |= self.is_session_active();
-                        if self.any_modal_open() {
-                            self.input.clear_held();
-                        }
                     }
                     EngineAction::Connect(addr) => {
                         self.last_connect_addr = Some(addr.clone());
@@ -2289,9 +2266,6 @@ impl WebClientState {
                     EngineAction::ActionInput { name, pressed, key } => {
                         if name == "commandmenu" {
                             self.command_menu_ui.set_open(pressed);
-                            if pressed {
-                                self.input.clear_held();
-                            }
                         }
                         self.input.keys.apply_key_input(name, pressed, key);
                     }
@@ -2333,7 +2307,6 @@ impl WebClientState {
                     EngineAction::OpenChat { team_only } => {
                         if self.is_in_game() {
                             self.chat_ui.open_chat(team_only);
-                            self.input.clear_held();
                         }
                     }
                     EngineAction::SelectSlot(slot) => {
@@ -2424,14 +2397,12 @@ impl WebClientState {
                     }
                     EngineAction::OpenPlayerList => {
                         self.player_list_ui.open = true;
-                        self.input.clear_held();
                     }
                     EngineAction::OpenDemoPlayer(path) => {
                         if let Some(p) = path {
                             self.demo_player_ui.load_demo(&p);
                         }
                         self.demo_player_ui.open = true;
-                        self.input.clear_held();
                     }
                     EngineAction::SpecMode(args) => {
                         use cs_client::spectator_inset::{
@@ -2460,7 +2431,6 @@ impl WebClientState {
                     }
                     EngineAction::ShowBriefing => {
                         self.motd_ui.open = true;
-                        self.input.clear_held();
                     }
                     EngineAction::ForceCenterView => {
                         self.camera.pitch_deg = 0.0;
@@ -3445,10 +3415,10 @@ impl WebClientState {
         self.collect_hud_feeds(sess_now);
         self.sync_vgui_menu_state();
 
-        // On rising edge of modal opening, clear held keys so movement doesn't stick.
+        // Held keys stay held when a menu opens, like in the original: they go up by themselves.
         let modal_now = self.any_modal_open();
         if modal_now && !self.was_modal_open {
-            self.input.clear_held();
+            self.input.clear_pads();
             self.pending_mouse_delta = (0.0, 0.0);
             self.prev_mouse_delta = (0.0, 0.0);
         }
@@ -6534,6 +6504,75 @@ mod tests {
     }
 
     #[test]
+    fn held_keys_outlive_the_opening_of_a_menu() {
+        let mut st = WebClientState::default();
+        let _ = st.start_instant_demo(1).expect("start_instant_demo");
+        let key = |st: &mut WebClientState, code: &str, pressed: bool| {
+            st.on_key_event(code, "", pressed, false, false, false, false, false)
+        };
+        let on = |st: &WebClientState, a: &str| st.input.keys.active_actions.contains(a);
+        key(&mut st, "KeyW", true);
+        st.on_mouse_button_event(0, true);
+        // The chat opens and takes the mouse out of the game.
+        st.process_actions(vec![EngineAction::OpenChat { team_only: false }]);
+        assert!(!st.wants_mouse_capture());
+        st.step(0.01);
+        assert!(on(&st, "forward") && on(&st, "attack"));
+        key(&mut st, "KeyW", false);
+        assert!(!on(&st, "forward"));
+        // The button goes up over the menu; the game hears of it with the next click.
+        st.on_ui_pointer_button(5.0, 5.0, 0, false, false, false, false, false);
+        key(&mut st, "KeyS", true);
+        assert!(!on(&st, "back"));
+        st.chat_ui.open = false;
+        assert!(on(&st, "attack"));
+        st.on_mouse_button_event(0, true);
+        st.on_mouse_button_event(0, false);
+        assert!(!on(&st, "attack"));
+        // The menu of `+commandmenu` closes with its key.
+        key(&mut st, "KeyH", true);
+        assert!(st.command_menu_ui.open);
+        key(&mut st, "KeyH", false);
+        assert!(!st.command_menu_ui.open);
+    }
+
+    #[test]
+    fn a_key_that_closed_a_menu_can_be_pressed_again() {
+        let mut st = WebClientState::default();
+        let _ = st.start_instant_demo(1).expect("start_instant_demo");
+        let ctx = egui::Context::default();
+        let presses = |st: &mut WebClientState| {
+            let input = st.egui_bridge.take_raw_input(1280.0, 720.0, 0.5, 0.016);
+            ctx.begin_pass(input);
+            let events = ctx.input(|i| i.events.clone());
+            ctx.end_pass().textures_delta.clear();
+            let first = |e: &egui::Event| match e {
+                egui::Event::Key {
+                    pressed: true,
+                    repeat,
+                    ..
+                } => Some(!repeat),
+                _ => None,
+            };
+            events.iter().find_map(first)
+        };
+        let digit = |st: &mut WebClientState, pressed: bool| {
+            st.on_key_event("Digit1", "1", pressed, false, false, false, false, false)
+        };
+        st.chat_ui.open = true;
+        digit(&mut st, true);
+        assert_eq!(presses(&mut st), Some(true));
+        // The menu is gone before the key goes up.
+        st.chat_ui.open = false;
+        assert!(st.wants_mouse_capture());
+        digit(&mut st, false);
+        assert_eq!(presses(&mut st), None);
+        st.chat_ui.open = true;
+        digit(&mut st, true);
+        assert_eq!(presses(&mut st), Some(true));
+    }
+
+    #[test]
     fn gap_193_on_blur_clears_held_keys_buttons_and_modifiers() {
         let mut st = WebClientState::default();
         // Start a local demo match so gameplay capture is active and keys bind to +forward/+attack.
@@ -6579,11 +6618,11 @@ mod tests {
             "on_blur must emit ModifiersChanged(NONE) to clear stuck Alt/Ctrl/Shift modifiers"
         );
 
-        // Verify on_pointer_lock_lost also clears held inputs and opens the pause menu.
+        // Losing the pointer opens the pause menu; the player runs on until the key goes up.
         st.on_key_event("KeyW", "w", true, false, false, false, false, false);
         assert!(st.input.keys.active_actions.contains("forward"));
         st.on_pointer_lock_lost();
-        assert!(st.input.keys.active_actions.is_empty());
+        assert!(st.input.keys.active_actions.contains("forward"));
         assert!(
             st.menu_ui.visible,
             "pointer lock loss during play opens menu"

@@ -60,6 +60,7 @@ const SF_SPEAKER_START_SILENT: u32 = 1 << 0;
 
 const CHAN_STATIC: u8 = 6;
 const CHAN_VOICE: u8 = 2;
+const CHAN_BODY: u8 = 4;
 
 fn key_str<'a>(keys: &'a [(String, String)], name: &str) -> Option<&'a str> {
     keys.iter()
@@ -233,32 +234,55 @@ impl GameEntity for EnvSprite {
 }
 
 /// Static glowing sprite (`env_glow`, `CGlow`).
-pub(crate) struct EnvGlow;
+#[derive(Default)]
+pub(crate) struct EnvGlow {
+    /// `m_lastTime` and `m_maxFrame`.
+    last_time: f64,
+    max_frame: f32,
+}
 
 impl GameEntity for EnvGlow {
     fn classname(&self) -> &'static str {
         "env_glow"
     }
 
-    fn spawn(&mut self, eng: &mut EngineApi<'_>, id: EdictId, keys: &[(String, String)]) -> bool {
-        let model = key_str(keys, "model").unwrap_or("sprites/glow01.spr");
-        precache_nonempty_model(eng, model);
-        eng.set_model(id, model);
-        let scale = key_str(keys, "scale").map(atof).unwrap_or(1.0);
-        let rendermode = atoi(key_str(keys, "rendermode").unwrap_or("3")).clamp(0, 255) as u8;
-        let renderamt = atoi(key_str(keys, "renderamt").unwrap_or("255")).clamp(0, 255) as u8;
-        let rendercolor = key_str(keys, "rendercolor").map_or([255, 255, 255], parse_rgb);
+    /// `CGlow::Spawn`: the render keys and the scale are the engine's.
+    fn spawn(&mut self, eng: &mut EngineApi<'_>, id: EdictId, _: &[(String, String)]) -> bool {
+        let now = eng.time();
         let Some(v) = eng.ent_mut(id) else {
             return false;
         };
         v.solid = SOLID_NOT;
         v.movetype = MOVETYPE_NONE;
-        v.scale = scale;
-        v.rendermode = rendermode;
-        v.renderamt = renderamt;
-        v.rendercolor = rendercolor;
-        eng.link_entity(id, false);
+        v.effects = 0;
+        v.frame = 0.0;
+        let model = v.model.clone();
+        precache_nonempty_model(eng, &model);
+        eng.set_model(id, &model);
+        let index = eng.ent(id).map_or(0, |v| v.modelindex);
+        self.max_frame = eng.model_frames(index) as f32 - 1.0;
+        self.last_time = now;
+        if self.max_frame > 1.0
+            && let Some(v) = eng.ent_mut(id)
+            && v.framerate != 0.0
+        {
+            v.nextthink = now + 0.1;
+        }
         true
+    }
+
+    /// `CGlow::Think` (`0x10074420`) and `Animate`.
+    fn think(&mut self, _g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
+        let now = eng.time();
+        let Some(v) = eng.ent_mut(id) else {
+            return;
+        };
+        if self.max_frame > 0.0 {
+            let elapsed = (now - self.last_time) as f32;
+            v.frame = (elapsed * v.framerate + v.frame) % self.max_frame;
+        }
+        v.nextthink = now + 0.1;
+        self.last_time = now;
     }
 }
 
@@ -343,7 +367,8 @@ pub(crate) struct BeamEntity {
     texture: String,
     start_target: String,
     end_target: String,
-    width: u8,
+    /// `m_boltWidth`.
+    width: i32,
     noise: u8,
     color: [u8; 3],
     brightness: u8,
@@ -381,7 +406,7 @@ impl BeamEntity {
             texture: "sprites/laserbeam.spr".to_string(),
             start_target: String::new(),
             end_target: String::new(),
-            width: 20,
+            width: 0,
             noise: 0,
             color: [255, 255, 255],
             brightness: 255,
@@ -442,12 +467,8 @@ impl BeamEntity {
         let end_origin = end.and_then(|s| eng.ent(s)).map(|v| v.origin);
         self.start_ent = start;
         self.end_ent = end;
-        let (width, noise, frame, scroll) = (
-            f32::from(self.width),
-            self.noise,
-            self.frame_start,
-            self.scroll,
-        );
+        let (width, noise, frame, scroll) =
+            (self.width as f32, self.noise, self.frame_start, self.scroll);
         let Some(v) = eng.ent_mut(id) else {
             return;
         };
@@ -600,7 +621,7 @@ impl BeamEntity {
             start_frame: 0,
             frame_rate: 10,
             life: life_tenths,
-            width: self.width,
+            width: self.width as u8,
             noise: self.noise,
             color: self.color,
             brightness: self.brightness,
@@ -647,8 +668,7 @@ impl GameEntity for BeamEntity {
             .or_else(|| key_str(keys, "LaserTarget"))
             .unwrap_or("")
             .to_string();
-        self.width =
-            (atof(key_str(keys, "BoltWidth").unwrap_or("20")) * 1.0).clamp(1.0, 255.0) as u8;
+        self.width = key_str(keys, "BoltWidth").map_or(0, atoi);
         self.noise = atoi(key_str(keys, "NoiseAmplitude").unwrap_or("0")).clamp(0, 255) as u8;
         self.color = key_str(keys, "rendercolor").map_or([255, 255, 255], parse_rgb);
         self.brightness = atoi(key_str(keys, "renderamt").unwrap_or("255")).clamp(0, 255) as u8;
@@ -661,8 +681,8 @@ impl GameEntity for BeamEntity {
 
         let now = eng.time();
         let lightning = matches!(self.class, "env_beam" | "env_lightning");
-        self.scroll = key_str(keys, "TextureScroll").map(atof).unwrap_or(0.0);
-        self.frame_start = key_str(keys, "framestart").map(atof).unwrap_or(0.0);
+        self.scroll = key_str(keys, "TextureScroll").map_or(0, atoi) as f32;
+        self.frame_start = key_str(keys, "framestart").map_or(0, atoi) as f32;
         if lightning && key_str(keys, "texture").is_none_or(str::is_empty) {
             // `if (FStringNull(m_iszSpriteName)) { SetThink(SUB_Remove); return; }`
             return false;
@@ -830,7 +850,7 @@ pub(crate) struct EnvSpark {
     thinking: bool,
 }
 
-const SPARK_SOUNDS: [&str; 6] = [
+pub(crate) const SPARK_SOUNDS: [&str; 6] = [
     "buttons/spark1.wav",
     "buttons/spark2.wav",
     "buttons/spark3.wav",
@@ -839,22 +859,22 @@ const SPARK_SOUNDS: [&str; 6] = [
     "buttons/spark6.wav",
 ];
 
-impl EnvSpark {
-    /// `DoSpark(pev, pev->origin)`: sparks in the middle of the box and one of six sounds at a
-    /// volume of `RANDOM_FLOAT(0.25, 0.75) * 0.4`.
-    fn do_spark(g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
-        let Some(v) = eng.ent(id) else {
-            return;
-        };
-        let at = v.origin + v.size * 0.5;
-        eng.send_temp_entity(MsgDest::Pvs(at), &tempent::sparks(at));
-        let volume = crate::bullets::random_float(g, 0.25, 0.75) * 0.4;
-        let pick = (crate::bullets::random_float(g, 0.0, 1.0) * 6.0) as usize;
-        if let Some(sound) = SPARK_SOUNDS.get(pick) {
-            eng.emit_sound(id, CHAN_VOICE, sound, volume, ATTN_NORM, PITCH_NORM);
-        }
+/// `DoSpark(pev, pev->origin)`: sparks in the middle of the box and one of six sounds at a
+/// volume of `RANDOM_FLOAT(0.25, 0.75) * 0.4`.
+pub(crate) fn do_spark(g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
+    let Some(v) = eng.ent(id) else {
+        return;
+    };
+    let at = v.origin + v.size * 0.5;
+    eng.send_temp_entity(MsgDest::Pvs(at), &tempent::sparks(at));
+    let volume = crate::bullets::random_float(g, 0.25, 0.75) * 0.4;
+    let pick = (crate::bullets::random_float(g, 0.0, 1.0) * 6.0) as usize;
+    if let Some(sound) = SPARK_SOUNDS.get(pick) {
+        eng.emit_sound(id, CHAN_VOICE, sound, volume, ATTN_NORM, PITCH_NORM);
     }
+}
 
+impl EnvSpark {
     /// `pev->nextthink = time + 0.1 + RANDOM_FLOAT(0, m_flDelay)`.
     fn schedule(&self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
         let due = eng.time() + f64::from(crate::bullets::random_float(g, 0.0, self.delay)) + 0.1;
@@ -926,11 +946,11 @@ impl GameEntity for EnvSpark {
             return;
         }
         self.schedule(g, eng, id);
-        Self::do_spark(g, eng, id);
+        do_spark(g, eng, id);
     }
 }
 
-/// Screen shake trigger (`env_shake`, `CShake`).
+/// Screen shake trigger (`env_shake`, `CShake`, vtable `0x100DEAB0`).
 #[derive(Default)]
 pub(crate) struct EnvShake {
     amplitude: f32,
@@ -944,18 +964,26 @@ impl GameEntity for EnvShake {
         "env_shake"
     }
 
+    /// `KeyValue` (`0x10071720`) and `Spawn` (`0x100734F0`).
     fn spawn(&mut self, eng: &mut EngineApi<'_>, id: EdictId, keys: &[(String, String)]) -> bool {
-        self.amplitude = key_str(keys, "amplitude").map(atof).unwrap_or(4.0);
-        self.radius = key_str(keys, "radius").map(atof).unwrap_or(500.0);
-        self.duration = key_str(keys, "duration").map(atof).unwrap_or(1.0);
-        self.frequency = key_str(keys, "frequency").map(atof).unwrap_or(2.5);
+        let num = |key: &str| key_str(keys, key).map_or(0.0, atof);
+        self.amplitude = num("amplitude");
+        self.radius = num("radius");
+        self.duration = num("duration");
+        self.frequency = num("frequency");
         if let Some(v) = eng.ent_mut(id) {
             v.solid = SOLID_NOT;
             v.movetype = MOVETYPE_NONE;
+            v.effects = 0;
+            v.frame = 0.0;
+            if v.spawnflags & SF_SHAKE_EVERYONE != 0 {
+                self.radius = 0.0;
+            }
         }
         true
     }
 
+    /// `Use` (`0x10074D10`): `UTIL_ScreenShake`, for those who stand on the ground.
     fn use_(
         &mut self,
         g: &mut GameState,
@@ -966,38 +994,16 @@ impl GameEntity for EnvShake {
         _use_type: UseType,
         _value: f32,
     ) {
-        let Some((origin, flags)) = eng.ent(id).map(|v| (v.origin, v.spawnflags)) else {
-            return;
-        };
-        if flags & SF_SHAKE_EVERYONE != 0 {
-            messages::screen_shake(
-                eng,
-                MsgDest::All,
-                self.amplitude,
-                self.duration,
-                self.frequency,
-            );
-            return;
-        }
-        let max_sq = self.radius * self.radius;
-        for (slot, p) in g.players.iter().enumerate() {
-            if p.is_none() {
-                continue;
-            }
-            let pe = eng.client_edict(slot as u8);
-            if eng
-                .ent(pe)
-                .is_some_and(|v| (v.origin - origin).length_squared() <= max_sq)
-            {
-                messages::screen_shake(
-                    eng,
-                    MsgDest::One(slot as u8),
-                    self.amplitude,
-                    self.duration,
-                    self.frequency,
-                );
-            }
-        }
+        let origin = eng.ent(id).map_or(Vec3::ZERO, |v| v.origin);
+        crate::grenade::screen_shake(
+            g,
+            eng,
+            origin,
+            self.amplitude,
+            self.frequency,
+            self.duration,
+            self.radius,
+        );
     }
 }
 
@@ -1006,7 +1012,6 @@ impl GameEntity for EnvShake {
 pub(crate) struct EnvFade {
     duration: f32,
     hold_time: f32,
-    color: [u8; 4],
 }
 
 impl GameEntity for EnvFade {
@@ -1019,11 +1024,8 @@ impl GameEntity for EnvFade {
     }
 
     fn spawn(&mut self, eng: &mut EngineApi<'_>, id: EdictId, keys: &[(String, String)]) -> bool {
-        self.duration = key_str(keys, "duration").map(atof).unwrap_or(2.0);
-        self.hold_time = key_str(keys, "holdtime").map(atof).unwrap_or(0.0);
-        let rgb = key_str(keys, "rendercolor").map_or([0, 0, 0], parse_rgb);
-        let alpha = atoi(key_str(keys, "renderamt").unwrap_or("255")).clamp(0, 255) as u8;
-        self.color = [rgb[0], rgb[1], rgb[2], alpha];
+        self.duration = key_str(keys, "duration").map_or(0.0, atof);
+        self.hold_time = key_str(keys, "holdtime").map_or(0.0, atof);
         if let Some(v) = eng.ent_mut(id) {
             v.solid = SOLID_NOT;
             v.movetype = MOVETYPE_NONE;
@@ -1041,7 +1043,13 @@ impl GameEntity for EnvFade {
         _use_type: UseType,
         _value: f32,
     ) {
-        let sf = eng.ent(id).map_or(0, |v| v.spawnflags);
+        // `CFade::Use` (`0x10074AC0`).
+        let Some((sf, color, alpha)) = eng
+            .ent(id)
+            .map(|v| (v.spawnflags, v.rendercolor, v.renderamt))
+        else {
+            return;
+        };
         let mut flags = 0_u16;
         if sf & SF_FADE_IN == 0 {
             flags |= 0x0001; // FFADE_OUT
@@ -1049,14 +1057,16 @@ impl GameEntity for EnvFade {
         if sf & SF_FADE_MODULATE != 0 {
             flags |= 0x0002;
         }
-        let dest = if sf & SF_FADE_ONLYONE != 0
-            && let Some(slot) = activator.and_then(|a| player_slot(g, eng, a))
-        {
-            MsgDest::One(slot as u8)
-        } else {
-            MsgDest::All
-        };
-        messages::screen_fade(eng, dest, self.duration, self.hold_time, flags, self.color);
+        let only = activator.and_then(|a| player_slot(g, eng, a));
+        for slot in 0..g.players.len() {
+            let wanted = sf & SF_FADE_ONLYONE == 0 || only == Some(slot);
+            if wanted && g.players[slot].is_some() {
+                let (time, hold) = (self.duration, self.hold_time);
+                crate::observer::screen_fade_color(
+                    eng, slot as u8, color, time, hold, alpha, flags,
+                );
+            }
+        }
         use_targets(g, eng, id, activator, UseType::Toggle, 0.0);
     }
 }
@@ -1241,23 +1251,14 @@ impl GameEntity for EnvExplosion {
 
 /// Entity render property mutator (`env_render`, `CRenderFxManager`).
 #[derive(Default)]
-pub(crate) struct EnvRender {
-    rendermode: u8,
-    renderamt: u8,
-    renderfx: u8,
-    rendercolor: [u8; 3],
-}
+pub(crate) struct EnvRender;
 
 impl GameEntity for EnvRender {
     fn classname(&self) -> &'static str {
         "env_render"
     }
 
-    fn spawn(&mut self, eng: &mut EngineApi<'_>, id: EdictId, keys: &[(String, String)]) -> bool {
-        self.rendermode = atoi(key_str(keys, "rendermode").unwrap_or("0")).clamp(0, 255) as u8;
-        self.renderamt = atoi(key_str(keys, "renderamt").unwrap_or("0")).clamp(0, 255) as u8;
-        self.renderfx = atoi(key_str(keys, "renderfx").unwrap_or("0")).clamp(0, 255) as u8;
-        self.rendercolor = key_str(keys, "rendercolor").map_or([0, 0, 0], parse_rgb);
+    fn spawn(&mut self, eng: &mut EngineApi<'_>, id: EdictId, _: &[(String, String)]) -> bool {
         if let Some(v) = eng.ent_mut(id) {
             v.solid = SOLID_NOT;
             v.movetype = MOVETYPE_NONE;
@@ -1278,6 +1279,12 @@ impl GameEntity for EnvRender {
         let Some((target, sf)) = eng.ent(id).map(|v| (v.target.clone(), v.spawnflags)) else {
             return;
         };
+        let Some((renderfx, renderamt, rendermode, rendercolor)) = eng
+            .ent(id)
+            .map(|v| (v.renderfx, v.renderamt, v.rendermode, v.rendercolor))
+        else {
+            return;
+        };
         if target.is_empty() {
             return;
         }
@@ -1286,16 +1293,16 @@ impl GameEntity for EnvRender {
             cursor = Some(tid);
             if let Some(tv) = eng.ent_mut(tid) {
                 if sf & SF_RENDER_MASKFX == 0 {
-                    tv.renderfx = self.renderfx;
+                    tv.renderfx = renderfx;
                 }
                 if sf & SF_RENDER_MASKAMT == 0 {
-                    tv.renderamt = self.renderamt;
+                    tv.renderamt = renderamt;
                 }
                 if sf & SF_RENDER_MASKMODE == 0 {
-                    tv.rendermode = self.rendermode;
+                    tv.rendermode = rendermode;
                 }
                 if sf & SF_RENDER_MASKCOLOR == 0 {
-                    tv.rendercolor = self.rendercolor;
+                    tv.rendercolor = rendercolor;
                 }
             }
         }
@@ -1308,7 +1315,8 @@ pub(crate) struct EnvMessage {
     message: String,
     sound: String,
     volume: f32,
-    used: bool,
+    /// `pev->speed`: the attenuation.
+    attenuation: f32,
     /// The chapter title's message `CWorld::Precache` makes: its think is `SUB_CallUseToggle`.
     think_use: bool,
 }
@@ -1352,9 +1360,16 @@ impl GameEntity for EnvMessage {
     fn spawn(&mut self, eng: &mut EngineApi<'_>, id: EdictId, keys: &[(String, String)]) -> bool {
         self.message = key_str(keys, "message").unwrap_or("").to_string();
         self.sound = key_str(keys, "messagesound").unwrap_or("").to_string();
-        self.volume = key_str(keys, "messagevolume").map(atof).unwrap_or(10.0) / 10.0;
+        // `CMessage::Spawn` (`0x10073450`).
+        let volume = key_str(keys, "messagevolume").map_or(0.0, |v| atof(v) * 0.1);
+        self.volume = if volume <= 0.0 { 1.0 } else { volume };
+        self.attenuation = match key_str(keys, "messageattenuation").map_or(0, atoi) {
+            1 => 1.25,
+            2 => ATTN_NORM,
+            3 => 0.0,
+            _ => 2.0,
+        };
         precache_nonempty_sound(eng, &self.sound);
-        self.used = false;
         if let Some(v) = eng.ent_mut(id) {
             v.solid = SOLID_NOT;
             v.movetype = MOVETYPE_NONE;
@@ -1372,30 +1387,21 @@ impl GameEntity for EnvMessage {
         _use_type: UseType,
         _value: f32,
     ) {
+        // `CMessage::Use` (`0x10074C00`): without a player who asks it is for the first one.
         let sf = eng.ent(id).map_or(0, |v| v.spawnflags);
-        if sf & SF_MESSAGE_ONCE != 0 && self.used {
-            return;
-        }
-        self.used = true;
-        if !self.message.is_empty() {
-            let dest = if sf & SF_MESSAGE_ALL != 0 {
-                MsgDest::All
-            } else if let Some(slot) = activator.and_then(|a| player_slot(g, eng, a)) {
-                MsgDest::One(slot as u8)
-            } else {
-                MsgDest::All
-            };
-            messages::hud_text(eng, dest, &self.message);
+        let reader = activator.and_then(|a| player_slot(g, eng, a)).unwrap_or(0);
+        for slot in 0..g.players.len() {
+            let wanted = sf & SF_MESSAGE_ALL != 0 || slot == reader;
+            if wanted && g.players[slot].is_some() {
+                messages::hud_text(eng, MsgDest::One(slot as u8), &self.message);
+            }
         }
         if !self.sound.is_empty() {
-            eng.emit_sound(
-                id,
-                CHAN_VOICE,
-                &self.sound,
-                self.volume.clamp(0.0, 1.0),
-                ATTN_NORM,
-                PITCH_NORM,
-            );
+            let (volume, attn) = (self.volume, self.attenuation);
+            eng.emit_sound(id, CHAN_BODY, &self.sound, volume, attn, PITCH_NORM);
+        }
+        if sf & SF_MESSAGE_ONCE != 0 {
+            crate::entity::util_remove(eng, id);
         }
         use_targets(g, eng, id, activator, UseType::Toggle, 0.0);
     }
@@ -1405,10 +1411,6 @@ impl GameEntity for EnvMessage {
             // `SUB_CallUseToggle`: `Use(this, this, USE_TOGGLE, 0)`.
             self.use_(g, eng, id, Some(id), Some(id), UseType::Toggle, 0.0);
         }
-    }
-
-    fn restart(&mut self, _g: &mut GameState, _eng: &mut EngineApi<'_>, _id: EdictId) {
-        self.used = false;
     }
 }
 
@@ -1668,7 +1670,8 @@ impl GameEntity for EnvFog {
     }
 }
 
-/// Map weather marker (`env_rain`, `func_rain`, `env_snow`, `func_snow`).
+/// Map weather marker (`env_rain`, `func_rain`, `env_snow`, `func_snow`: all four are
+/// `CWeather`, vtable `0x100E9ABC`): a trigger brush (`InitTrigger`) with no touch of its own.
 pub(crate) struct EnvWeather {
     class: &'static str,
 }
@@ -1685,11 +1688,7 @@ impl GameEntity for EnvWeather {
     }
 
     fn spawn(&mut self, eng: &mut EngineApi<'_>, id: EdictId, _keys: &[(String, String)]) -> bool {
-        if let Some(v) = eng.ent_mut(id) {
-            v.solid = SOLID_NOT;
-            v.movetype = MOVETYPE_NONE;
-            v.effects |= EF_NODRAW;
-        }
+        crate::triggers::spawn_brush_trigger(eng, id);
         true
     }
 }
@@ -1760,12 +1759,9 @@ impl GameEntity for Light {
         use_type: UseType,
         _value: f32,
     ) {
-        self.on = match use_type {
-            UseType::On => true,
-            UseType::Off => false,
-            _ => !self.on,
-        };
-        if self.style >= 32 {
+        // `CLight::Use` (`0x10082B10`).
+        if self.style >= 32 && use_type.should_toggle(self.on) {
+            self.on = !self.on;
             eng.light_style(self.style, if self.on { &self.pattern } else { "a" });
         }
     }
@@ -2087,30 +2083,230 @@ impl GameEntity for FuncMortarField {
     }
 }
 
-/// Ambient map sound emitter (`ambient_generic`, `CAmbientGeneric`).
+/// `rgdpvpreset` (mp.dll `0x100FA388`): the dynamic pitch and volume presets 1 to 27, as
+/// `pitch`, `pitchstart`, `spinup`, `spindown`, `volrun`, `volstart`, `fadein`, `fadeout`,
+/// `lfotype`, `lforate`, `lfomodpitch`, `lfomodvol`, `cspinup`.
+#[rustfmt::skip]
+const AMBIENT_PRESETS: [[i32; 13]; 27] = [
+    [255, 75, 95, 95, 10, 1, 50, 95, 0, 0, 0, 0, 0],
+    [255, 85, 70, 88, 10, 1, 20, 88, 0, 0, 0, 0, 0],
+    [255, 100, 50, 75, 10, 1, 10, 75, 0, 0, 0, 0, 0],
+    [100, 100, 0, 0, 10, 1, 90, 90, 0, 0, 0, 0, 0],
+    [100, 100, 0, 0, 10, 1, 80, 80, 0, 0, 0, 0, 0],
+    [100, 100, 0, 0, 10, 1, 50, 70, 0, 0, 0, 0, 0],
+    [100, 100, 0, 0, 5, 1, 40, 50, 1, 50, 0, 10, 0],
+    [100, 100, 0, 0, 5, 1, 40, 50, 1, 150, 0, 10, 0],
+    [100, 100, 0, 0, 5, 1, 40, 50, 1, 750, 0, 10, 0],
+    [128, 100, 50, 75, 10, 1, 30, 40, 2, 8, 20, 0, 0],
+    [128, 100, 50, 75, 10, 1, 30, 40, 2, 25, 20, 0, 0],
+    [128, 100, 50, 75, 10, 1, 30, 40, 2, 70, 20, 0, 0],
+    [50, 50, 0, 0, 10, 1, 20, 50, 0, 0, 0, 0, 0],
+    [70, 70, 0, 0, 10, 1, 20, 50, 0, 0, 0, 0, 0],
+    [90, 90, 0, 0, 10, 1, 20, 50, 0, 0, 0, 0, 0],
+    [120, 120, 0, 0, 10, 1, 20, 50, 0, 0, 0, 0, 0],
+    [180, 180, 0, 0, 10, 1, 20, 50, 0, 0, 0, 0, 0],
+    [255, 255, 0, 0, 10, 1, 20, 50, 0, 0, 0, 0, 0],
+    [200, 75, 90, 90, 10, 1, 50, 90, 2, 100, 20, 0, 0],
+    [255, 75, 97, 90, 10, 1, 50, 90, 1, 40, 50, 0, 0],
+    [100, 100, 0, 0, 10, 1, 30, 50, 3, 15, 20, 0, 0],
+    [160, 160, 0, 0, 10, 1, 50, 50, 3, 500, 25, 0, 0],
+    [255, 75, 88, 0, 10, 1, 40, 0, 0, 0, 0, 0, 5],
+    [200, 20, 95, 70, 10, 1, 70, 70, 3, 20, 50, 0, 0],
+    [180, 100, 50, 60, 10, 1, 40, 60, 2, 90, 100, 100, 0],
+    [60, 60, 0, 0, 10, 1, 40, 70, 3, 80, 20, 50, 0],
+    [128, 90, 10, 10, 10, 1, 20, 40, 1, 5, 10, 20, 0],
+];
+
+/// `dynpitchvol_t`: the running state of an `ambient_generic`. Volumes are percent, pitches 100
+/// for normal; a `frac` is the value times 256, and a ramp is what it moves by each think.
+#[derive(Debug, Clone, Default)]
+struct DynPitchVol {
+    preset: i32,
+    pitch_run: i32,
+    pitch_start: i32,
+    spin_up: i32,
+    spin_down: i32,
+    vol_run: i32,
+    vol_start: i32,
+    fade_in: i32,
+    fade_out: i32,
+    /// 1 square, 2 triangle, 3 random.
+    lfo_type: i32,
+    lfo_rate: i32,
+    lfo_mod_pitch: i32,
+    lfo_mod_vol: i32,
+    /// How many uses speed it up before it stays as it is.
+    c_spin_up: i32,
+    c_spin_count: i32,
+    pitch: i32,
+    spin_up_sav: i32,
+    spin_down_sav: i32,
+    pitch_frac: i32,
+    vol: i32,
+    fade_in_sav: i32,
+    fade_out_sav: i32,
+    vol_frac: i32,
+    lfo_frac: i32,
+    lfo_mult: i32,
+}
+
+/// The ramp of a `spinup`, `spindown`, `fadein` or `fadeout` of 1 to 100 (100 is the slowest).
+fn ambient_ramp(value: i32) -> i32 {
+    if value > 0 { (101 - value) << 6 } else { value }
+}
+
+impl DynPitchVol {
+    /// `CAmbientGeneric::KeyValue` (mp.dll `0x100AC730`), in the order of the map.
+    fn key_value(&mut self, key: &str, value: &str) {
+        let n = atoi(value);
+        let ramp = ambient_ramp(n.clamp(0, 100));
+        match key {
+            "preset" => self.preset = n,
+            "pitch" => self.pitch_run = n.clamp(0, 255),
+            "pitchstart" => self.pitch_start = n.clamp(0, 255),
+            "spinup" => (self.spin_up, self.spin_up_sav) = (ramp, ramp),
+            "spindown" => (self.spin_down, self.spin_down_sav) = (ramp, ramp),
+            "volstart" => self.vol_start = n.clamp(0, 10) * 10,
+            "fadein" => (self.fade_in, self.fade_in_sav) = (ramp, ramp),
+            "fadeout" => (self.fade_out, self.fade_out_sav) = (ramp, ramp),
+            "lfotype" => self.lfo_type = if n > 4 { 2 } else { n },
+            "lforate" => self.lfo_rate = n.clamp(0, 1000) << 8,
+            "lfomodpitch" => self.lfo_mod_pitch = n.clamp(0, 100),
+            "lfomodvol" => self.lfo_mod_vol = n.clamp(0, 100),
+            "cspinup" => self.c_spin_up = n.clamp(0, 100),
+            _ => {}
+        }
+    }
+
+    /// `InitModulationParms` (`0x100AC500`): the state at the start of the sound. `health` is
+    /// the volume, 0 to 10.
+    fn init(&mut self, health: f32) {
+        self.vol_run = ((health * 10.0) as i32).clamp(0, 100);
+        let row = usize::try_from(self.preset - 1)
+            .ok()
+            .and_then(|i| AMBIENT_PRESETS.get(i));
+        if let Some(p) = row {
+            *self = Self {
+                preset: self.preset,
+                pitch_run: p[0],
+                pitch_start: p[1],
+                spin_up: p[2],
+                spin_down: p[3],
+                vol_run: p[4] * 10,
+                vol_start: p[5] * 10,
+                fade_in: p[6],
+                fade_out: p[7],
+                lfo_type: p[8],
+                lfo_rate: p[9] << 8,
+                lfo_mod_pitch: p[10],
+                lfo_mod_vol: p[11],
+                c_spin_up: p[12],
+                spin_up_sav: ambient_ramp(p[2]),
+                spin_down_sav: ambient_ramp(p[3]),
+                fade_in_sav: ambient_ramp(p[6]),
+                fade_out_sav: ambient_ramp(p[7]),
+                ..Self::default()
+            };
+        }
+        self.fade_in = self.fade_in_sav;
+        self.fade_out = 0;
+        self.vol = if self.fade_in != 0 {
+            self.vol_start
+        } else {
+            self.vol_run
+        };
+        self.spin_up = self.spin_up_sav;
+        self.spin_down = 0;
+        self.pitch = if self.spin_up != 0 {
+            self.pitch_start
+        } else {
+            self.pitch_run
+        };
+        if self.pitch == 0 {
+            self.pitch = 100;
+        }
+        self.pitch_frac = self.pitch << 8;
+        self.vol_frac = self.vol << 8;
+        self.lfo_frac = 0;
+        self.lfo_rate = self.lfo_rate.abs();
+        self.c_spin_count = 1;
+        if self.c_spin_up != 0 {
+            let step = (255 - self.pitch_start) / self.c_spin_up;
+            self.pitch_run = (self.pitch_start + step).min(255);
+        }
+        // Pitch 100 cannot be changed while it plays, so a sound that will change starts at 101.
+        if (self.spin_up != 0
+            || self.spin_down_sav != 0
+            || (self.lfo_type != 0 && self.lfo_mod_pitch != 0))
+            && self.pitch == 100
+        {
+            self.pitch = 101;
+        }
+    }
+}
+
+/// Ambient map sound emitter (`ambient_generic`, `CAmbientGeneric`, mp.dll vtable `0x100E6A24`).
 #[derive(Default)]
 pub(crate) struct AmbientGeneric {
+    /// `pev->message`.
     sample: String,
-    volume: f32,
-    vol_start: f32,
-    current_vol: f32,
-    pitch: i32,
-    target_pitch: i32,
-    current_pitch: f32,
-    fade_in: f32,
-    fade_out: f32,
-    spin_up: f32,
-    spin_down: f32,
+    dpv: DynPitchVol,
     attenuation: f32,
-    start_active: bool,
-    looping: bool,
+    /// `m_fActive`, `m_fLooping`.
     active: bool,
-    ramping: bool,
+    looping: bool,
 }
 
 impl AmbientGeneric {
-    fn step_ramp(&self) -> bool {
-        self.fade_in > 0.0 || self.fade_out > 0.0 || self.spin_up > 0.0 || self.spin_down > 0.0
+    /// `UTIL_EmitAmbientSound` (`0x100B81B0`) at its origin, `volume` in percent.
+    fn emit(
+        &self,
+        eng: &mut EngineApi<'_>,
+        id: EdictId,
+        volume: i32,
+        attenuation: f32,
+        flags: u32,
+        pitch: i32,
+    ) {
+        let origin = eng.ent(id).map_or(Vec3::ZERO, |v| v.origin);
+        let volume = (f64::from(volume) * 0.01) as f32;
+        eng.emit_ambient_sound(
+            id,
+            origin,
+            &self.sample,
+            volume,
+            attenuation,
+            flags as i32,
+            pitch,
+        );
+    }
+
+    /// `UTIL_EmitAmbientSound(..., 0, 0, SND_STOP, 0)`.
+    fn stop(&self, eng: &mut EngineApi<'_>, id: EdictId) {
+        self.emit(eng, id, 0, 0.0, SND_FL_STOP, 0);
+    }
+
+    fn play(&self, eng: &mut EngineApi<'_>, id: EdictId, flags: u32) {
+        self.emit(
+            eng,
+            id,
+            self.dpv.vol,
+            self.attenuation,
+            flags,
+            self.dpv.pitch,
+        );
+    }
+
+    fn init_modulation(&mut self, eng: &EngineApi<'_>, id: EdictId) {
+        self.dpv.init(eng.ent(id).map_or(0.0, |v| v.health));
+    }
+
+    /// `pev->nextthink = gpGlobals->time + delay`.
+    fn think_in(eng: &mut EngineApi<'_>, id: EdictId, delay: f32) {
+        let next = f64::from(eng.time() as f32 + delay);
+        if let Some(v) = eng.ent_mut(id) {
+            v.nextthink = next;
+        }
     }
 }
 
@@ -2119,26 +2315,31 @@ impl GameEntity for AmbientGeneric {
         "ambient_generic"
     }
 
+    /// `KeyValue`, `Spawn` (`0x100ADDA0`) and `Precache` (`0x100ACDB0`).
     fn spawn(&mut self, eng: &mut EngineApi<'_>, id: EdictId, keys: &[(String, String)]) -> bool {
-        self.sample = key_str(keys, "message").unwrap_or("").to_string();
-        precache_nonempty_sound(eng, &self.sample);
-        self.volume = (key_str(keys, "health").map(atof).unwrap_or(10.0) / 10.0).clamp(0.0, 1.0);
-        self.vol_start =
-            (key_str(keys, "volstart").map(atof).unwrap_or(0.0) / 10.0).clamp(0.0, 1.0);
-        self.pitch = atoi(key_str(keys, "pitchstart").unwrap_or("100")).clamp(1, 255);
-        self.target_pitch =
-            atoi(key_str(keys, "pitch").unwrap_or(&self.pitch.to_string())).clamp(1, 255);
-        self.fade_in = key_str(keys, "fadein").map(atof).unwrap_or(0.0).max(0.0);
-        self.fade_out = key_str(keys, "fadeout").map(atof).unwrap_or(0.0).max(0.0);
-        self.spin_up = key_str(keys, "spinup").map(atof).unwrap_or(0.0).max(0.0);
-        self.spin_down = key_str(keys, "spindown").map(atof).unwrap_or(0.0).max(0.0);
-        let origin = eng.ent(id).map_or(Vec3::ZERO, |v| v.origin);
+        for (key, value) in keys {
+            match key.as_str() {
+                "message" => self.sample.clone_from(value),
+                "health" => {
+                    if let Some(v) = eng.ent_mut(id) {
+                        v.health = atof(value);
+                    }
+                }
+                _ => self.dpv.key_value(key, value),
+            }
+        }
+        // "EMPTY AMBIENT AT": the original removes it 0.1 s later, and it does nothing until then.
+        if self.sample.is_empty() {
+            return false;
+        }
         let Some(v) = eng.ent_mut(id) else {
             return false;
         };
+        v.solid = SOLID_NOT;
+        v.movetype = MOVETYPE_NONE;
         let sf = v.spawnflags;
-        // `CAmbientGeneric::Spawn` (mp.dll 0x100adda0): everywhere 0, small radius (2) 2.0
-        // (`ATTN_IDLE`), medium (4) and the default 1.25 (`ATTN_STATIC`), large (8) 0.8.
+        // Everywhere 0, small radius (2) 2.0 (`ATTN_IDLE`), medium (4) and the default 1.25
+        // (`ATTN_STATIC`), large (8) 0.8.
         self.attenuation = if sf & 1 != 0 {
             0.0
         } else if sf & 2 != 0 {
@@ -2148,37 +2349,20 @@ impl GameEntity for AmbientGeneric {
         } else {
             0.8
         };
-        v.solid = SOLID_NOT;
-        v.movetype = MOVETYPE_NONE;
-        v.effects |= EF_NODRAW;
         self.looping = sf & SF_AMBIENT_NOT_LOOPING == 0;
-        self.start_active = sf & SF_AMBIENT_START_SILENT == 0 && self.looping;
-        self.active = self.start_active;
-        self.current_vol = if self.active {
-            self.volume
-        } else {
-            self.vol_start
-        };
-        self.current_pitch = if self.active {
-            self.target_pitch as f32
-        } else {
-            self.pitch as f32
-        };
-        self.ramping = false;
-        if self.active && !self.sample.is_empty() {
-            eng.emit_ambient_sound(
-                id,
-                origin,
-                &self.sample,
-                self.volume,
-                self.attenuation,
-                cs_proto48::messages::SND_FL_SPAWNING as i32,
-                self.target_pitch,
-            );
+        if self.sample.len() > 1 && !self.sample.starts_with('!') {
+            precache_nonempty_sound(eng, &self.sample);
+        }
+        self.init_modulation(eng, id);
+        self.active = sf & SF_AMBIENT_START_SILENT == 0 && self.looping;
+        if self.active {
+            self.play(eng, id, cs_proto48::messages::SND_FL_SPAWNING);
+            Self::think_in(eng, id, 0.1);
         }
         true
     }
 
+    /// `ToggleUse` (`0x100AED00`).
     fn use_(
         &mut self,
         _g: &mut GameState,
@@ -2187,193 +2371,175 @@ impl GameEntity for AmbientGeneric {
         _activator: Option<EdictId>,
         _caller: Option<EdictId>,
         use_type: UseType,
-        _value: f32,
+        value: f32,
     ) {
-        if self.sample.is_empty() {
-            return;
-        }
-        let origin = eng.ent(id).map_or(Vec3::ZERO, |v| v.origin);
-        if !self.looping {
-            eng.emit_ambient_sound(
-                id,
-                origin,
-                &self.sample,
-                self.volume,
-                self.attenuation,
-                0,
-                self.target_pitch,
-            );
-            return;
-        }
-        self.active = match use_type {
-            UseType::On => true,
-            UseType::Off => false,
-            _ => !self.active,
-        };
-        if self.active && self.fade_in > 0.0 {
-            self.current_vol = self.vol_start.max(0.05);
-            self.current_pitch = self.pitch as f32;
-            self.ramping = true;
-            eng.emit_ambient_sound(
-                id,
-                origin,
-                &self.sample,
-                self.current_vol,
-                self.attenuation,
-                0,
-                self.current_pitch.round() as i32,
-            );
-            let due = eng.time() + 0.1;
-            if let Some(v) = eng.ent_mut(id) {
-                v.nextthink = due;
-            }
-        } else if !self.active && (self.fade_out > 0.0 || self.spin_down > 0.0) {
-            if self.current_vol <= 0.0 {
-                self.current_vol = self.volume;
-            }
-            self.ramping = true;
-            let due = eng.time() + 0.1;
-            if let Some(v) = eng.ent_mut(id) {
-                v.nextthink = due;
-            }
-        } else {
-            self.ramping = false;
-            self.current_vol = if self.active { self.volume } else { 0.0 };
-            self.current_pitch = if self.active {
-                self.target_pitch as f32
-            } else {
-                self.pitch as f32
-            };
-            let flags = if self.active { 0 } else { SND_FL_STOP as i32 };
-            let pitch = if self.active {
-                self.target_pitch
-            } else {
-                self.pitch
-            };
-            eng.emit_ambient_sound(
-                id,
-                origin,
-                &self.sample,
-                self.volume,
-                self.attenuation,
-                flags,
-                pitch,
-            );
-        }
-    }
-
-    fn think(&mut self, _g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
-        if !self.ramping || !self.step_ramp() || self.sample.is_empty() {
-            self.ramping = false;
-            return;
-        }
-        let origin = eng.ent(id).map_or(Vec3::ZERO, |v| v.origin);
-        let dt = 0.1_f32;
-        if self.active {
-            let vol_rate = if self.fade_in > 0.0 {
-                (self.fade_in / 100.0) * dt
-            } else {
-                self.volume
-            };
-            let pitch_rate = if self.spin_up > 0.0 {
-                self.spin_up * dt
-            } else {
-                255.0
-            };
-            self.current_vol = (self.current_vol + vol_rate).min(self.volume);
-            let target_p = self.target_pitch as f32;
-            if self.current_pitch < target_p {
-                self.current_pitch = (self.current_pitch + pitch_rate).min(target_p);
-            } else {
-                self.current_pitch = (self.current_pitch - pitch_rate).max(target_p);
-            }
-            eng.emit_ambient_sound(
-                id,
-                origin,
-                &self.sample,
-                self.current_vol,
-                self.attenuation,
-                (SND_FL_CHANGE_VOL | SND_FL_CHANGE_PITCH) as i32,
-                self.current_pitch.round().clamp(1.0, 255.0) as i32,
-            );
-            if (self.current_vol - self.volume).abs() <= 0.001
-                && (self.current_pitch - target_p).abs() <= 0.5
-            {
-                self.ramping = false;
+        match use_type {
+            UseType::On if self.active => return,
+            UseType::Off if !self.active => return,
+            // "Momentary buttons will pass down a float in here."
+            UseType::Set if self.active => {
+                let value = value.min(1.0);
+                let value = if value < 0.0 { 0.01 } else { value };
+                self.dpv.pitch = (value * 255.0) as i32;
+                self.emit(eng, id, 0, 0.0, SND_FL_CHANGE_PITCH, self.dpv.pitch);
                 return;
             }
-        } else {
-            let vol_rate = if self.fade_out > 0.0 {
-                (self.fade_out / 100.0) * dt
-            } else {
-                self.volume
-            };
-            let pitch_rate = if self.spin_down > 0.0 {
-                self.spin_down * dt
-            } else {
-                0.0
-            };
-            self.current_vol = (self.current_vol - vol_rate).max(0.0);
-            self.current_pitch = (self.current_pitch - pitch_rate).max(self.pitch as f32);
-            if self.current_vol <= 0.001 {
-                self.ramping = false;
-                eng.emit_ambient_sound(
-                    id,
-                    origin,
-                    &self.sample,
-                    0.0,
-                    self.attenuation,
-                    SND_FL_STOP as i32,
-                    self.pitch,
-                );
-                return;
-            }
-            eng.emit_ambient_sound(
-                id,
-                origin,
-                &self.sample,
-                self.current_vol,
-                self.attenuation,
-                (SND_FL_CHANGE_VOL | SND_FL_CHANGE_PITCH) as i32,
-                self.current_pitch.round().clamp(1.0, 255.0) as i32,
-            );
+            _ => {}
         }
-        let due = eng.time() + f64::from(dt);
+        if !self.active {
+            if self.looping {
+                self.active = true;
+            } else {
+                // "shut sound off now - may be interrupting a long non-looping sound"
+                self.stop(eng, id);
+            }
+            self.init_modulation(eng, id);
+            self.play(eng, id, 0);
+            Self::think_in(eng, id, 0.1);
+            return;
+        }
+        let dpv = &mut self.dpv;
+        if dpv.c_spin_up != 0 {
+            // Each use speeds it up, until it has had `cspinup` of them; it never stops.
+            if dpv.c_spin_count <= dpv.c_spin_up {
+                dpv.c_spin_count += 1;
+                let step = (255 - dpv.pitch_start) / dpv.c_spin_up;
+                dpv.spin_up = dpv.spin_up_sav;
+                dpv.spin_down = 0;
+                dpv.pitch_run = (dpv.pitch_start + dpv.c_spin_count * step).min(255);
+                Self::think_in(eng, id, 0.1);
+            }
+            return;
+        }
+        self.active = false;
+        // "HACKHACK - this makes the code in Precache() work properly after a save/restore".
         if let Some(v) = eng.ent_mut(id) {
-            v.nextthink = due;
+            v.spawnflags |= SF_AMBIENT_START_SILENT;
+        }
+        if dpv.spin_down_sav != 0 || dpv.fade_out_sav != 0 {
+            dpv.spin_down = dpv.spin_down_sav;
+            dpv.fade_out = dpv.fade_out_sav;
+            dpv.spin_up = 0;
+            dpv.fade_in = 0;
+            Self::think_in(eng, id, 0.1);
+        } else {
+            self.stop(eng, id);
         }
     }
 
+    /// `RampThink` (`0x100ACEF0`): every 0.2 s while something is ramping or an LFO is set.
+    fn think(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
+        let dpv = &mut self.dpv;
+        let (mut pitch, mut vol) = (dpv.pitch, dpv.vol);
+        let mut flags = 0;
+        let mut changed = false;
+        let spinning = dpv.spin_up != 0 || dpv.spin_down != 0;
+        let fading = dpv.fade_in != 0 || dpv.fade_out != 0;
+        if !spinning && !fading && dpv.lfo_type == 0 {
+            return;
+        }
+        if spinning {
+            let before = dpv.pitch_frac >> 8;
+            if dpv.spin_up > 0 {
+                dpv.pitch_frac += dpv.spin_up;
+            } else if dpv.spin_down > 0 {
+                dpv.pitch_frac -= dpv.spin_down;
+            }
+            pitch = dpv.pitch_frac >> 8;
+            if pitch > dpv.pitch_run {
+                pitch = dpv.pitch_run;
+                dpv.spin_up = 0;
+            }
+            if pitch < dpv.pitch_start {
+                dpv.spin_down = 0;
+                self.stop(eng, id);
+                return;
+            }
+            pitch = pitch.clamp(1, 255);
+            dpv.pitch = pitch;
+            changed |= before != pitch;
+            flags |= SND_FL_CHANGE_PITCH;
+        }
+        if fading {
+            let before = dpv.vol_frac >> 8;
+            if dpv.fade_in > 0 {
+                dpv.vol_frac += dpv.fade_in;
+            } else if dpv.fade_out > 0 {
+                dpv.vol_frac -= dpv.fade_out;
+            }
+            vol = dpv.vol_frac >> 8;
+            if vol > dpv.vol_run {
+                vol = dpv.vol_run;
+                dpv.fade_in = 0;
+            }
+            if vol < dpv.vol_start {
+                dpv.fade_out = 0;
+                self.stop(eng, id);
+                return;
+            }
+            vol = vol.clamp(1, 100);
+            dpv.vol = vol;
+            changed |= before != vol;
+            flags |= SND_FL_CHANGE_VOL;
+        }
+        if dpv.lfo_type != 0 {
+            if dpv.lfo_frac > 0x6fff_ffff {
+                dpv.lfo_frac = 0;
+            }
+            dpv.lfo_frac += dpv.lfo_rate;
+            let mut pos = dpv.lfo_frac >> 8;
+            if dpv.lfo_frac < 0 {
+                dpv.lfo_frac = 0;
+                dpv.lfo_rate = dpv.lfo_rate.abs();
+                pos = 0;
+            } else if pos > 255 {
+                dpv.lfo_frac = 255 << 8;
+                dpv.lfo_rate = -dpv.lfo_rate.abs();
+                pos = 255;
+            }
+            match dpv.lfo_type {
+                1 => dpv.lfo_mult = if pos < 128 { 255 } else { 0 },
+                3 => {
+                    if pos == 255 {
+                        dpv.lfo_mult = g.random_range(0, 255);
+                    }
+                }
+                _ => dpv.lfo_mult = pos,
+            }
+            if dpv.lfo_mod_pitch != 0 {
+                let before = pitch;
+                pitch = (pitch + (dpv.lfo_mult - 128) * dpv.lfo_mod_pitch / 100).clamp(1, 255);
+                changed |= before != pitch;
+                flags |= SND_FL_CHANGE_PITCH;
+            }
+            if dpv.lfo_mod_vol != 0 {
+                let before = vol;
+                vol = (vol + (dpv.lfo_mult - 128) * dpv.lfo_mod_vol / 100).clamp(0, 100);
+                changed |= before != vol;
+                flags |= SND_FL_CHANGE_VOL;
+            }
+        }
+        if flags != 0 && changed {
+            // `PITCH_NORM` would be taken for "no change".
+            let pitch = if pitch == 100 { 101 } else { pitch };
+            self.emit(eng, id, vol, self.attenuation, flags, pitch);
+        }
+        Self::think_in(eng, id, 0.2);
+    }
+
+    /// `Restart` (`0x100AD320`): the sound is stopped, and starts from the beginning unless it is
+    /// `NOT_LOOPING`; one that started silent plays from then on.
     fn restart(&mut self, _g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
-        self.active = self.start_active;
-        self.ramping = false;
-        self.current_vol = if self.active {
-            self.volume
-        } else {
-            self.vol_start
+        self.stop(eng, id);
+        self.init_modulation(eng, id);
+        Self::think_in(eng, id, 0.1);
+        let Some(sf) = eng.ent(id).map(|v| v.spawnflags) else {
+            return;
         };
-        self.current_pitch = if self.active {
-            self.target_pitch as f32
-        } else {
-            self.pitch as f32
-        };
-        if !self.sample.is_empty() {
-            let origin = eng.ent(id).map_or(Vec3::ZERO, |v| v.origin);
-            let flags = if self.active { 0 } else { SND_FL_STOP as i32 };
-            let pitch = if self.active {
-                self.target_pitch
-            } else {
-                self.pitch
-            };
-            eng.emit_ambient_sound(
-                id,
-                origin,
-                &self.sample,
-                self.volume,
-                self.attenuation,
-                flags,
-                pitch,
-            );
+        self.looping = sf & SF_AMBIENT_NOT_LOOPING == 0;
+        self.active = self.looping;
+        if self.looping {
+            self.play(eng, id, 0);
         }
     }
 }

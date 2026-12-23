@@ -243,3 +243,32 @@ fn stock_map_spot_checks() {
         b.step(20);
     }
 }
+
+/// The lift of the cave (`movesnd` 6, `stopsnd` 3) with the sound numbers an HLDS of build 10210
+/// sent: every sound the map's objects precache before it counts, `common/null.wav` included.
+#[test]
+fn cs_siege_lift_has_the_sound_numbers_of_the_original() {
+    let Some(vfs) = discover() else {
+        return;
+    };
+    let mut b = stock_bench(map_named(&vfs, "cs_siege"));
+    b.step(4);
+    let lift = b.run(|game, eng| {
+        assert!(game.spawn_player(eng, 0, Team::Ct, 0));
+        cs_game::targets::find_by_targetname(eng, None, "caveelev").unwrap()
+    });
+    b.step(4);
+    b.probe.clear_messages();
+    b.run(move |game, eng| game.test_use_entity(eng, lift));
+    b.step(900);
+    let sent: Vec<u16> = b
+        .probe
+        .messages()
+        .iter()
+        .filter_map(|m| match m {
+            SvcMessage::Sound(s) if s.entity == lift.index => Some(s.sound_index),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, [322, 322, 323]);
+}

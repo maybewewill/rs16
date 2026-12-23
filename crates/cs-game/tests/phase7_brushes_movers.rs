@@ -73,6 +73,7 @@ fn spawn_box(
             match *k {
                 "targetname" => v.targetname = (*val).to_string(),
                 "target" => v.target = (*val).to_string(),
+                "speed" => v.speed = val.parse().unwrap(),
                 _ => {}
             }
         }
@@ -251,11 +252,14 @@ fn func_door_rotating_and_momentary_door_rotate_and_slide() {
             ],
         );
         game.test_use_entity(eng, rot_door);
-        game.test_use_entity(eng, mom_btn);
         (rot_door, mom_door, mom_btn)
     });
 
-    b.step(8);
+    // `USE_CONTINUOUS`: every use sends the door to where the wheel is by then.
+    for _ in 0..8 {
+        b.run(move |game, eng| game.test_use_entity(eng, mom_btn_id));
+        b.step(1);
+    }
     let (rot_yaw, mom_x) = b.run(move |_, eng| {
         (
             eng.ent(rot_door_id).unwrap().angles.y,
@@ -272,6 +276,7 @@ fn func_door_rotating_and_momentary_door_rotate_and_slide() {
     );
 
     b.run(move |game, eng| {
+        let mom_door_at = eng.ent(mom_door_id).unwrap().origin;
         game.restart_round_now(eng);
         // `CleanUpMap` (mp.dll 0x10086D50) restarts `func_door_rotating`, but not
         // `momentary_door` or `momentary_rot_button` (GAP-088 fix round): they keep where they are.
@@ -279,10 +284,7 @@ fn func_door_rotating_and_momentary_door_rotate_and_slide() {
         let door = eng.ent(rot_door_id).unwrap();
         assert!(door.angles.y > 15.0, "{:?}", door.angles);
         assert_eq!(door.avelocity, Vec3::new(0.0, -300.0, 0.0));
-        assert_eq!(
-            eng.ent(mom_door_id).unwrap().origin,
-            Vec3::new(415.5, 0.0, 0.0)
-        );
+        assert_eq!(eng.ent(mom_door_id).unwrap().origin, mom_door_at);
         assert_ne!(eng.ent(mom_btn_id).unwrap().angles, Vec3::ZERO);
     });
     b.step(40);
@@ -373,7 +375,8 @@ fn func_button_rot_button_momentary_rot_button_and_button_target() {
         );
 
         let p0 = eng.client_edict(0);
-        eng.set_origin(p0, Vec3::new(35.0, 8.0, 28.0));
+        // Clear of the button, which could not go in against a player it touches.
+        eng.set_origin(p0, Vec3::new(30.0, 8.0, 28.0));
         eng.ent_mut(p0).unwrap().v_angle = Vec3::ZERO;
         eng.ent_mut(p0).unwrap().button = 1 << 5;
         common::run_cmd(
@@ -393,7 +396,10 @@ fn func_button_rot_button_momentary_rot_button_and_button_target() {
         (door, rot_door, btn, rot_btn, btarg)
     });
 
-    b.step(8);
+    // The button fires when it is in: 10 units at 40 a second.
+    b.step(20);
+    b.run(move |_, eng| assert_eq!(eng.ent(door_id).unwrap().origin.y, 300.0));
+    b.step(20);
     let (door_y, rot_yaw, btarg_frame) = b.run(move |_, eng| {
         (
             eng.ent(door_id).unwrap().origin.y,
@@ -536,7 +542,8 @@ fn func_friction_rotating_and_pendulum_motion() {
         (rot, pend)
     });
 
-    b.step(15);
+    // `START_ON` is a use 1.5 s after the spawn (`CFuncRotating::Spawn` 0x10059F30).
+    b.step(160);
     b.run(move |_, eng| {
         assert!(
             eng.ent(rot_id).unwrap().avelocity.y.abs() > 100.0,
@@ -546,7 +553,7 @@ fn func_friction_rotating_and_pendulum_motion() {
 
     // `CPendulum`: START_ON is a `SUB_CallUseToggle` think at `time + 0.1`, then it swings about
     // Y (the default axis of `AxisDir`).
-    b.step(285);
+    b.step(140);
     b.run(move |_, eng| {
         let v = eng.ent(pend_id).unwrap();
         assert!(v.angles.y.abs() > 0.0, "func_pendulum should swing about Y");
@@ -690,6 +697,12 @@ fn func_plat_platrot_and_func_train_move_along_paths() {
             ("origin", "300 0 0"),
             ("target", "pc1"),
         ]),
+        // A train sets off when the map starts (`Activate`).
+        entity(&[
+            ("classname", "func_train"),
+            ("target", "pc1"),
+            ("speed", "200"),
+        ]),
     ];
     let mut b = setup_bench(extra, 1);
 
@@ -702,7 +715,7 @@ fn func_plat_platrot_and_func_train_move_along_paths() {
             Vec3::ZERO,
             Vec3::new(64.0, 64.0, 80.0),
             0,
-            &[("height", "60"), ("speed", "200")],
+            &[("targetname", "p"), ("height", "60"), ("speed", "200")],
         );
         let platrot = spawn_box(
             game,
@@ -712,18 +725,14 @@ fn func_plat_platrot_and_func_train_move_along_paths() {
             Vec3::ZERO,
             Vec3::new(64.0, 64.0, 80.0),
             0,
-            &[("height", "60"), ("rotation", "90"), ("speed", "200")],
+            &[
+                ("targetname", "pr"),
+                ("height", "60"),
+                ("rotation", "90"),
+                ("speed", "200"),
+            ],
         );
-        let train = spawn_box(
-            game,
-            eng,
-            "func_train",
-            Vec3::new(100.0, 0.0, 0.0),
-            Vec3::ZERO,
-            Vec3::new(32.0, 32.0, 32.0),
-            0,
-            &[("target", "pc1"), ("speed", "200")],
-        );
+        let train = eng.find_by_classname(None, "func_train").unwrap();
         let conv = spawn_box(
             game,
             eng,
@@ -752,15 +761,16 @@ fn func_plat_platrot_and_func_train_move_along_paths() {
 
     b.step(12);
     b.run(move |_, eng| {
-        assert!(
-            eng.ent(platrot_id).unwrap().angles.y.abs() > 0.0
-                || eng.ent(platrot_id).unwrap().origin.z > 40.0
-        );
+        // Named, they wait at the top; a use sends them down.
+        let (plat, rot) = (eng.ent(plat_id).unwrap(), eng.ent(platrot_id).unwrap());
+        assert!((40.0..99.0).contains(&plat.origin.z), "{}", plat.origin);
+        assert!((40.0..99.0).contains(&rot.origin.z), "{}", rot.origin);
+        assert!((1.0..89.0).contains(&rot.angles.y), "{}", rot.angles);
         assert!(
             eng.ent(train_id).unwrap().velocity.x.abs() > 1.0
                 || eng.ent(train_id).unwrap().origin.x > 100.0
         );
-        let _ = (plat_id, conv_id, push_id);
+        let _ = (conv_id, push_id);
     });
 }
 
@@ -795,9 +805,11 @@ fn func_tracktrain_and_vehicle_controls_drive_and_send_train_hud() {
                 ("targetname", "my_ttrain"),
                 ("target", "pt1"),
                 ("speed", "200"),
+                ("startspeed", "200"),
             ],
         );
-        let tctrl = spawn_box(
+        // It only gives the train its box; the train starts by itself.
+        spawn_box(
             game,
             eng,
             "func_traincontrols",
@@ -829,12 +841,12 @@ fn func_tracktrain_and_vehicle_controls_drive_and_send_train_hud() {
         );
 
         let p0 = eng.client_edict(0);
-        game.test_use_entity_by(eng, tctrl, p0);
         game.test_use_entity_by(eng, vctrl, p0);
         (ttrain, veh)
     });
 
-    b.step(12);
+    // `Find` after 0.1 s, `Next` 0.1 s later.
+    b.step(30);
     let train_msgs: Vec<u8> = b
         .probe
         .messages()
@@ -935,6 +947,10 @@ fn gap_088_clean_up_map_restarts_only_the_retail_classes_and_removes_twenty_gren
     b.run(move |game, eng| {
         assert_eq!(eng.ent(brk).unwrap().solid, SOLID_NOT);
         game.restart_round_now(eng);
+    });
+    // `UTIL_Remove`: the edicts go with the next frame.
+    b.step(1);
+    b.run(move |_, eng| {
         assert_ne!(
             eng.ent(brk).unwrap().solid,
             SOLID_NOT,
@@ -974,8 +990,10 @@ fn gap_088_remove_guns_kills_boxes_and_removes_shields_a_tenth_of_a_second_later
             &[],
         );
         game.restart_round_now(eng);
-        assert!(
-            eng.find_by_classname(None, "weaponbox").is_none(),
+        let weaponbox = eng.find_by_classname(None, "weaponbox").unwrap();
+        assert_ne!(
+            eng.ent(weaponbox).unwrap().flags & cs_engine::consts::FL_KILLME,
+            0,
             "boxes are killed at once"
         );
         assert!(

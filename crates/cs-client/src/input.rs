@@ -1,7 +1,7 @@
 //! Input to `clc_move`: the held actions and the view angles become one `usercmd`, and the
 //! console commands that only the server understands become `clc_stringcmd`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use cs_clientcore::ConsoleCommand;
@@ -103,6 +103,63 @@ pub fn accumulate_wheel_notches(accum: &mut f32, delta_y: f32, is_line_delta: bo
     notches
 }
 
+/// Which presses reach the game while menus come and go: `Key_Event` (hw.dll `0x101d7500`) for
+/// keys, `IN_MouseEvent` (client.dll `0x10036970`) for mouse buttons.
+///
+/// A menu takes new presses, but what the game already holds stays held until the key itself goes
+/// up: the player runs on while buying or chatting. The game does not see mouse buttons at all
+/// while the cursor is out, and compares them again at the next button event after that.
+#[derive(Debug, Clone, Default)]
+pub struct KeyFlow {
+    /// The game has seen them go down (`key_repeats`).
+    down: HashSet<String>,
+    /// They went down in a menu, which then also takes their release.
+    in_menu: HashSet<String>,
+    /// The mouse buttons that are down, and those the game knows of (`mouse_oldbuttonstate`).
+    buttons: BTreeSet<String>,
+    seen_buttons: BTreeSet<String>,
+}
+
+impl KeyFlow {
+    /// A key goes down (`pressed`, also every repeat of the keyboard) or up while a menu has the
+    /// keys (`menu`) or not. Returns the press or release the game runs the binding for.
+    pub fn key(&mut self, name: &str, pressed: bool, menu: bool) -> Option<bool> {
+        // The keys that scroll the console run their binding again with every repeat.
+        const REPEATING: [&str; 6] = ["backspace", "pause", "pgup", "pgdn", "kp_pgup", "kp_pgdn"];
+        if !pressed {
+            self.down.remove(name);
+            let menus = self.in_menu.remove(name);
+            return (!menu || !menus).then_some(false);
+        }
+        if menu {
+            if !self.down.contains(name) {
+                self.in_menu.insert(name.to_string());
+            }
+            return None;
+        }
+        let first = self.down.insert(name.to_string());
+        (first || REPEATING.contains(&name)).then_some(true)
+    }
+
+    /// A mouse button goes down or up. Returns what the game hears of, by button.
+    pub fn button(&mut self, name: &str, pressed: bool, menu: bool) -> Vec<(String, bool)> {
+        if pressed {
+            self.buttons.insert(name.to_string());
+        } else {
+            self.buttons.remove(name);
+        }
+        if menu {
+            return Vec::new();
+        }
+        let changed = self.buttons.symmetric_difference(&self.seen_buttons);
+        let heard = changed
+            .map(|b| (b.clone(), self.buttons.contains(b)))
+            .collect();
+        self.seen_buttons.clone_from(&self.buttons);
+        heard
+    }
+}
+
 /// Quake/GoldSrc `kbutton_t` held + same-frame down-impulse state (`state & 1` and `state & 2`)
 /// and wheel accumulators (`IN_MWheelEvent` / `Key_Event` in Xash3D FWGS
 /// `engine/client/input/input.c` & `in_keys.c`, read 2026-11-25).
@@ -113,6 +170,7 @@ pub struct InputActionState {
     pub released_actions: HashSet<String>,
     /// The two keys that can hold an action at once (`kbutton_t::down`), 0 for none.
     keys: HashMap<String, [i32; 2]>,
+    pub flow: KeyFlow,
     pub wheel_line_accum: f32,
     pub wheel_pixel_accum: f32,
     /// Mouse look was switched off with `-mlook`. The engine runs `+mlook` at startup
@@ -210,7 +268,9 @@ impl InputActionState {
         self.released_actions.clear();
     }
 
+    /// Lets go of everything, as when the window loses the focus.
     pub fn clear(&mut self) {
+        self.flow = KeyFlow::default();
         self.active_actions.clear();
         self.impulse_actions.clear();
         self.released_actions.clear();
@@ -760,6 +820,47 @@ pub fn code_to_goldsrc(code: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    /// What the original did in a game on HLDS (`+attack` stuck until the next click included).
+    #[test]
+    fn menus_leave_held_keys_alone() {
+        let mut f = KeyFlow::default();
+        assert_eq!(f.key("w", true, false), Some(true));
+        assert_eq!(f.key("w", true, false), None, "the keyboard repeats");
+        // A menu opens: the player runs on until the key goes up.
+        assert_eq!(f.key("w", true, true), None);
+        assert_eq!(f.key("w", false, true), Some(false));
+        // Pressed in the menu it does nothing, and its release there neither.
+        assert_eq!(f.key("w", true, true), None);
+        assert_eq!(f.key("w", false, true), None);
+        // The menu closes while the keyboard repeats the key: the player starts to run.
+        assert_eq!(f.key("w", true, true), None);
+        assert_eq!(f.key("w", true, false), Some(true));
+        assert_eq!(f.key("w", true, false), None);
+        assert_eq!(f.key("w", false, false), Some(false));
+        assert_eq!(f.key("pgup", true, false), Some(true));
+        assert_eq!(f.key("pgup", true, false), Some(true));
+    }
+
+    #[test]
+    fn mouse_buttons_are_compared_when_the_cursor_is_gone() {
+        let mut f = KeyFlow::default();
+        let on = |b: &str| vec![(b.to_string(), true)];
+        let off = |b: &str| vec![(b.to_string(), false)];
+        assert_eq!(f.button("mouse1", true, false), on("mouse1"));
+        // Let go in a menu: the gun fires on until the next click is over.
+        assert_eq!(f.button("mouse1", false, true), []);
+        assert_eq!(f.button("mouse1", true, false), []);
+        assert_eq!(f.button("mouse1", false, false), off("mouse1"));
+        // Any other button brings the news as well.
+        assert_eq!(f.button("mouse1", true, false), on("mouse1"));
+        assert_eq!(f.button("mouse1", false, true), []);
+        let both = [off("mouse1"), on("mouse2")].concat();
+        assert_eq!(f.button("mouse2", true, false), both);
+        // A click in the menu that closes it on the press leaves nothing behind.
+        assert_eq!(f.button("mouse1", true, true), []);
+        assert_eq!(f.button("mouse1", false, false), []);
+    }
 
     fn actions(names: &[&str]) -> HashSet<String> {
         names.iter().map(|n| n.to_string()).collect()

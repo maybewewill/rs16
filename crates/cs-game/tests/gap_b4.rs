@@ -1060,30 +1060,31 @@ fn gap_240_nocontrol_tracktrain_toggles_on_use_but_blocks_on_controls() {
             ("origin", "0 800 0"),
             ("speed", "200"),
         ]),
-        entity(&[
-            ("classname", "func_traincontrols"),
-            ("target", "ctrl_train"),
-            ("origin", "0 800 0"),
-        ]),
     ]);
+    // Its box, relative to the train, becomes the train's; then it is gone.
+    b.run(|game, eng| {
+        let id = eng.create_entity("func_traincontrols").unwrap();
+        eng.set_origin(id, Vec3::new(0.0, 800.0, 0.0));
+        eng.set_size(
+            id,
+            Vec3::new(-16.0, 0.0, -16.0),
+            Vec3::new(16.0, 32.0, 16.0),
+        );
+        eng.ent_mut(id).unwrap().target = "ctrl_train".to_string();
+        assert!(game.spawn_entity(eng, id, "func_traincontrols", &[]));
+        assert_eq!(
+            cs_game::entity::object_caps_of(eng, id),
+            0,
+            "retail CFuncTrainControls::ObjectCaps returns 0 (mp.dll:0x10001af0)"
+        );
+    });
     b.step(30);
     b.run(|game, eng| {
         let nocontrol = named(eng, "func_tracktrain", "nocontrol_train");
         let controllable = named(eng, "func_tracktrain", "ctrl_train");
-        let controls = find(eng, "func_traincontrols");
-        assert_eq!(
-            cs_game::entity::object_caps_of(eng, controls),
-            0,
-            "retail CFuncTrainControls::ObjectCaps returns 0 (mp.dll:0x10001af0)"
-        );
-
+        assert!(eng.find_by_classname(None, "func_traincontrols").is_none());
         let p0 = eng.client_edict(0);
         let base_org = eng.ent(controllable).unwrap().origin;
-        eng.set_size(
-            controllable,
-            Vec3::new(-16.0, 0.0, -16.0),
-            Vec3::new(16.0, 32.0, 16.0),
-        );
         eng.set_origin(p0, eng.ent(nocontrol).unwrap().origin);
         assert!(
             !cs_game::entity::on_controls_of(eng, nocontrol, p0),
@@ -1197,22 +1198,18 @@ fn gap_090_train_unconditional_use_plat_no_midflight_reverse_and_pushable_break_
             "UseType::Off on stopped func_train also toggles to moving"
         );
 
-        // `func_plat` (SF_PLAT_TOGGLE): `ShouldToggle(useType, state == AT_BOTTOM)` gates
-        // `UseType::On` when already `AT_BOTTOM`; `UseType::Toggle` moves up and a second
-        // `Use` mid-flight must NOT reverse.
+        // `func_plat` (SF_PLAT_TOGGLE): a named one starts at the top, where `ShouldToggle(useType,
+        // state == AT_BOTTOM)` ignores `UseType::Off`; `UseType::Toggle` moves it down and a
+        // second `Use` on the way must NOT reverse it.
         let plat = named(eng, "func_plat", "p_tog");
-        game.test_use_entity_typed(eng, plat, cs_game::entity::UseType::On);
-        assert_eq!(
-            eng.ent(plat).unwrap().velocity,
-            Vec3::ZERO,
-            "toggle plat at AT_BOTTOM ignores UseType::On per mp.dll:0x10091978"
-        );
+        game.test_use_entity_typed(eng, plat, cs_game::entity::UseType::Off);
+        assert_eq!(eng.ent(plat).unwrap().velocity, Vec3::ZERO);
         game.test_use_entity(eng, plat);
-        let vz_up = eng.ent(plat).unwrap().velocity.z;
-        assert!(vz_up > 50.0, "plat should move up: {vz_up}");
+        let vz = eng.ent(plat).unwrap().velocity.z;
+        assert!(vz < -50.0, "plat should move down: {vz}");
         game.test_use_entity(eng, plat);
         assert!(
-            eng.ent(plat).unwrap().velocity.z > 50.0,
+            eng.ent(plat).unwrap().velocity.z < -50.0,
             "mid-flight Use must not reverse func_plat"
         );
 
@@ -1245,7 +1242,7 @@ fn gap_090_func_train_follows_corner_speed_wait_and_stops_at_the_end() {
         entity(&[
             ("classname", "path_corner"),
             ("targetname", "c2"),
-            ("origin", "0 1200 0"),
+            ("origin", "0 2000 0"),
             ("speed", "50"),
         ]),
         entity(&[
@@ -1264,7 +1261,7 @@ fn gap_090_func_train_follows_corner_speed_wait_and_stops_at_the_end() {
             .collect()
     });
     assert_eq!(table.len(), 2, "{table:?}");
-    // At 400 u/s over 400 units it needs a second; the corner's speed, not the train's 100.
+    // At 400 u/s over 1200 units it needs three seconds; the corner's speed, not the train's 100.
     let v = b.run(|_, eng| eng.ent(find(eng, "func_train")).unwrap().velocity);
     assert!(v.y > 300.0, "uses the corner's speed 400: {v:?}");
     b.step(frames(5.0));
@@ -1273,7 +1270,7 @@ fn gap_090_func_train_follows_corner_speed_wait_and_stops_at_the_end() {
         (t.origin, t.velocity)
     });
     assert!(
-        (pos.y - 1200.0).abs() < 2.0,
+        (pos.y - 2000.0).abs() < 2.0,
         "ended on the last corner: {pos:?}"
     );
     assert_eq!(vel, Vec3::ZERO, "dead end: the train stays");

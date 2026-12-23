@@ -1393,8 +1393,6 @@ mod tests {
         assert!(!local.is_modded());
     }
 
-    /// The built-in client answers the server's consistency list from the files of the game:
-    /// all of the exact files, some of them, or none; and one player, who is not asked.
     #[test]
     fn the_buy_time_runs_out() {
         let opts = LocalOptions {
@@ -1422,6 +1420,8 @@ mod tests {
         assert_eq!(game.buy_time_left(), None);
     }
 
+    /// The built-in client answers the server's consistency list from the files of the game:
+    /// all of the exact files, some of them, or none; and one player, who is not asked.
     #[test]
     fn a_local_game_starts_with_mp_consistency_on() {
         let files = |names: &[&str]| {

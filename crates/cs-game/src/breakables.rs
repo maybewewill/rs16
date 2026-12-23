@@ -7,16 +7,19 @@ use cs_engine::consts::{
     FL_CLIENT, FL_ONGROUND, FL_WORLDBRUSH, MOVETYPE_NONE, MOVETYPE_PUSH, SOLID_BBOX, SOLID_BSP,
     SOLID_NOT, SOLID_TRIGGER,
 };
-use cs_engine::{EdictId, EngineApi, MsgDest};
+use cs_engine::{EdictId, EngineApi, EntTrace, MsgDest};
+use cs_proto48::messages::{SND_FL_CHANGE_PITCH, SND_FL_CHANGE_VOL, SND_FL_STOP};
 use cs_proto48::tempent;
 use glam::Vec3;
 
 use crate::GameState;
+use crate::bullets::MultiDamage;
 use crate::entity::{GameEntity, UseType};
 
 use crate::menus::atoi;
 use crate::player::{self, EF_NODRAW, dmg, player_slot};
 use crate::targets::{find_by_targetname, use_targets};
+use crate::toggle::{axis_delta, axis_dir};
 use crate::weapons::item_info;
 use crate::world::{atof, breakable_precache, brush_model_number};
 
@@ -30,14 +33,16 @@ const SF_ROTATING_START_ON: u32 = 1 << 0;
 const SF_ROTATING_BACKWARDS: u32 = 1 << 1;
 const SF_ROTATING_Z_AXIS: u32 = 1 << 2;
 const SF_ROTATING_X_AXIS: u32 = 1 << 3;
-const SF_ROTATING_HURT: u32 = 1 << 4;
+/// `SF_BRUSH_ACCDCC`: it spins up instead of starting at full speed.
+const SF_ROTATING_ACCDCC: u32 = 1 << 4;
+const SF_ROTATING_HURT: u32 = 1 << 5;
 const SF_ROTATING_NOTSOLID: u32 = 1 << 6;
+const SF_ROTATING_SMALL_RADIUS: u32 = 1 << 7;
+const SF_ROTATING_MEDIUM_RADIUS: u32 = 1 << 8;
 
 const SF_PENDULUM_START_ON: u32 = 1 << 0;
 const SF_PENDULUM_PASSABLE: u32 = 1 << 3;
 const SF_PENDULUM_AUTO_RETURN: u32 = 1 << 4;
-const SF_PENDULUM_Z_AXIS: u32 = 1 << 6;
-const SF_PENDULUM_X_AXIS: u32 = 1 << 7;
 
 const SF_GUNTARGET_START_ON: u32 = 1 << 0;
 
@@ -56,7 +61,6 @@ const BREAK_GLASS: u8 = 0x01;
 const BREAK_METAL: u8 = 0x02;
 const BREAK_FLESH: u8 = 0x04;
 const BREAK_WOOD: u8 = 0x08;
-pub(crate) const BREAK_TRANS: u8 = 0x20;
 const BREAK_CONCRETE: u8 = 0x40;
 
 pub(crate) fn material_break_flags(material: i32) -> u8 {
@@ -197,10 +201,12 @@ pub(crate) fn create_object(
 /// Breakable map brush (`func_breakable`, `CBreakable`). Hidden on break and restored on
 /// round restart so subsequent rounds rebuild broken glass/vents/crates cleanly.
 pub(crate) struct FuncBreakable {
-    material: i32,
+    pub(crate) material: i32,
+    /// `m_flHealth`.
     spawn_health: f32,
     spawn_solid: u8,
-    spawn_takedamage: bool,
+    /// `pev->takedamage != DAMAGE_NO`.
+    takes_damage: bool,
     gib_model: String,
     /// `pev->impulse` (`explodemagnitude`).
     explode_magnitude: f32,
@@ -218,16 +224,15 @@ pub(crate) struct FuncBreakable {
     touch_armed: bool,
     /// A pressure plate was stepped on: `Die` runs at the next think.
     die_pending: bool,
-    broken: bool,
 }
 
 impl Default for FuncBreakable {
     fn default() -> Self {
         Self {
             material: MAT_GLASS,
-            spawn_health: 1.0,
+            spawn_health: 0.0,
             spawn_solid: SOLID_BSP,
-            spawn_takedamage: true,
+            takes_damage: false,
             gib_model: String::new(),
             explode_magnitude: 0.0,
             explosion_directed: false,
@@ -237,7 +242,6 @@ impl Default for FuncBreakable {
             attack_dir: Vec3::ZERO,
             touch_armed: true,
             die_pending: false,
-            broken: false,
         }
     }
 }
@@ -251,10 +255,7 @@ impl FuncBreakable {
     /// `pev->takedamage = DAMAGE_NO; pev->deadflag = DEAD_DEAD; pev->effects = EF_NODRAW;`
     /// followed by `Die`, as `Use`, `BreakTouch` (grenades) and `TakeDamage` all do.
     fn kill(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId, dir: Vec3) {
-        if self.broken {
-            return;
-        }
-        self.broken = true;
+        self.takes_damage = false;
         self.attack_dir = dir;
         if let Some(v) = eng.ent_mut(id) {
             v.deadflag = 2;
@@ -263,12 +264,91 @@ impl FuncBreakable {
         self.die(g, eng, id);
     }
 
-    /// `UTIL_MakeVectors(pev->angles)` with the yaw restored to `m_angle`; the forward vector
-    /// becomes `g_vecAttackDir`.
-    fn forward_dir(&self, eng: &EngineApi<'_>, id: EdictId) -> Vec3 {
-        let pitch = eng.ent(id).map_or(0.0, |v| v.angles.x);
-        let roll = eng.ent(id).map_or(0.0, |v| v.angles.z);
-        cs_pm::pm::math::angle_vectors(Vec3::new(pitch, self.angle_yaw, roll)).0
+    /// `pev->angles.y = m_angle; UTIL_MakeVectors(pev->angles)`; the forward vector becomes
+    /// `g_vecAttackDir`.
+    fn forward_dir(&self, eng: &mut EngineApi<'_>, id: EdictId) -> Vec3 {
+        eng.ent_mut(id).map_or(Vec3::ZERO, |v| {
+            v.angles.y = self.angle_yaw;
+            cs_pm::pm::math::angle_vectors(v.angles).0
+        })
+    }
+
+    /// `CBreakable::Use` (`0x10078230`), and `CPushable::Use` by anything but a player: it goes,
+    /// even a second time.
+    pub(crate) fn break_by_use(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
+        if self.is_breakable() {
+            let dir = self.forward_dir(eng, id);
+            self.kill(g, eng, id, dir);
+        }
+    }
+
+    /// `KeyValue` and `Precache` (`0x100774F0`; the pushable's `0x100776C0` does the same once
+    /// it can break).
+    pub(crate) fn read_keys(&mut self, eng: &mut EngineApi<'_>, keys: &[(String, String)]) {
+        let (material, gib_model) = breakable_precache(eng, keys);
+        self.material = material;
+        self.gib_model = gib_model.unwrap_or_default();
+        // `explodemagnitude` is `atoi`, `explosion` is `directed` or anything else (random),
+        // `spawnobject` indexes `pSpawnObjects` (1..=31).
+        self.explode_magnitude = key_str(keys, "explodemagnitude")
+            .map(|v| atoi(v) as f32)
+            .unwrap_or(0.0);
+        self.explosion_directed =
+            key_str(keys, "explosion").is_some_and(|v| v.eq_ignore_ascii_case("directed"));
+        self.spawn_object = key_str(keys, "spawnobject")
+            .map(atoi)
+            .filter(|n| (1..=31).contains(n))
+            .map(|n| SPAWN_OBJECTS[(n - 1) as usize]);
+        self.delay = key_str(keys, "delay").map(atof).unwrap_or(0.0);
+        if let Some(class) = self.spawn_object {
+            // `UTIL_PrecacheOther`: make it once so its models and sounds are loaded.
+            if let Some(tmp) = create_object(eng, class, Vec3::ZERO, Vec3::ZERO, None) {
+                eng.remove_entity(tmp);
+            }
+        }
+    }
+
+    /// `pev->takedamage` as `Spawn` and `Restart` set it: unbreakable glass takes damage too
+    /// (and `TakeDamage` ignores it).
+    pub(crate) fn set_takes_damage(&mut self, eng: &EngineApi<'_>, id: EdictId) {
+        self.takes_damage = eng
+            .ent(id)
+            .is_some_and(|v| v.spawnflags & SF_BREAK_TRIGGER_ONLY == 0);
+    }
+
+    /// The effects of `TraceAttack`, before the damage.
+    pub(crate) fn hit_effects(
+        &self,
+        g: &mut GameState,
+        eng: &mut EngineApi<'_>,
+        id: EdictId,
+        at: Vec3,
+    ) {
+        if g.random_range(0, 1) == 0 {
+            return;
+        }
+        match self.material {
+            MAT_COMPUTER => {
+                crate::bullets::sparks(eng, at);
+                let volume = crate::bullets::random_float(g, 0.7, 1.0);
+                let sample = ["buttons/spark5.wav", "buttons/spark6.wav"]
+                    [usize::from(g.random_range(0, 1) != 0)];
+                eng.emit_sound(
+                    id,
+                    player::CHAN_VOICE,
+                    sample,
+                    volume,
+                    player::ATTN_NORM,
+                    100,
+                );
+            }
+            MAT_UNBREAKABLE_GLASS => {
+                let scale = crate::bullets::random_float(g, 0.5, 1.5);
+                let te = tempent::armor_ricochet(at, (scale * 10.0) as u8);
+                eng.send_temp_entity(MsgDest::Pvs(at), &te);
+            }
+            _ => {}
+        }
     }
 
     /// `CBreakable::DamageSound`.
@@ -354,9 +434,6 @@ impl FuncBreakable {
         let mut top = absmax;
         top.z += 8.0;
         for other in eng.entities_in_box(absmin, top) {
-            if other == id {
-                continue;
-            }
             if let Some(v) = eng.ent_mut(other)
                 && v.flags & FL_ONGROUND != 0
             {
@@ -368,8 +445,6 @@ impl FuncBreakable {
         if let Some(v) = eng.ent_mut(id) {
             v.solid = SOLID_NOT;
         }
-        eng.link_entity(id, false);
-
         use_targets(g, eng, id, None, UseType::Toggle, 0.0);
 
         if let Some(class) = self.spawn_object {
@@ -392,65 +467,32 @@ impl GameEntity for FuncBreakable {
     }
 
     fn takes_damage(&self) -> bool {
-        !self.broken && self.spawn_takedamage
+        self.takes_damage
     }
 
     fn spawn(&mut self, eng: &mut EngineApi<'_>, id: EdictId, keys: &[(String, String)]) -> bool {
-        let (material, gib_model) = breakable_precache(eng, keys);
-        self.material = material;
-        self.gib_model = gib_model.unwrap_or_default();
-        // `KeyValue`: `explodemagnitude` is `atoi`, `explosion` is `directed` or anything else
-        // (random), `spawnobject` indexes `pSpawnObjects` (1..=31).
-        self.explode_magnitude = key_str(keys, "explodemagnitude")
-            .map(|v| atoi(v) as f32)
-            .unwrap_or(0.0);
-        self.explosion_directed =
-            key_str(keys, "explosion").is_some_and(|v| v.eq_ignore_ascii_case("directed"));
-        self.spawn_object = key_str(keys, "spawnobject")
-            .map(atoi)
-            .filter(|n| (1..=31).contains(n))
-            .map(|n| SPAWN_OBJECTS[(n - 1) as usize]);
-        self.delay = key_str(keys, "delay").map(atof).unwrap_or(0.0);
-        if let Some(class) = self.spawn_object {
-            // `UTIL_PrecacheOther`: make it once so its models and sounds are loaded.
-            if let Some(tmp) = create_object(eng, class, Vec3::ZERO, Vec3::ZERO, None) {
-                eng.remove_entity(tmp);
-            }
-        }
-
+        self.read_keys(eng, keys);
         let Some(solid) = brush_solid_or_bbox(eng, id, false) else {
             return false;
         };
         self.spawn_solid = solid;
-
-        let parsed_health = key_str(keys, "health").map(atof);
+        self.set_takes_damage(eng, id);
         let Some(v) = eng.ent_mut(id) else {
             return false;
         };
-        let trigger_only = v.spawnflags & SF_BREAK_TRIGGER_ONLY != 0;
-        self.spawn_takedamage = !trigger_only && material != MAT_UNBREAKABLE_GLASS;
-
-        if let Some(h) = parsed_health {
-            v.health = h;
-        }
-        if v.health <= 0.0 && self.spawn_takedamage {
-            v.health = 1.0;
-        }
-        self.spawn_health = v.health;
+        // No key is 0: such a brush goes at the first scratch.
+        self.spawn_health = key_str(keys, "health").map_or(0.0, atof);
+        v.health = self.spawn_health;
         v.solid = solid;
         v.movetype = MOVETYPE_PUSH;
-        v.velocity = Vec3::ZERO;
-        v.effects &= !EF_NODRAW;
         // `m_angle = pev->angles.y; pev->angles.y = 0`.
         self.angle_yaw = v.angles.y;
         v.angles.y = 0.0;
         // Unbreakable see-through glass is a world brush so it blocks every traceline.
-        if material == MAT_UNBREAKABLE_GLASS && v.rendermode != 0 {
+        if self.material == MAT_UNBREAKABLE_GLASS && v.rendermode != 0 {
             v.flags |= FL_WORLDBRUSH;
         }
-        self.touch_armed = !trigger_only;
-        self.die_pending = false;
-        self.broken = false;
+        self.touch_armed = self.takes_damage;
         eng.link_entity(id, false);
         true
     }
@@ -465,16 +507,31 @@ impl GameEntity for FuncBreakable {
         _use_type: UseType,
         _value: f32,
     ) {
-        if !self.is_breakable() {
-            return;
-        }
-        let dir = self.forward_dir(eng, id);
-        self.kill(g, eng, id, dir);
+        self.break_by_use(g, eng, id);
+    }
+
+    /// `CBreakable::TraceAttack` (`0x10078100`): every other hit makes a computer spark and
+    /// throws a ricochet off unbreakable glass.
+    fn trace_attack(
+        &mut self,
+        g: &mut GameState,
+        eng: &mut EngineApi<'_>,
+        id: EdictId,
+        attacker: Option<EdictId>,
+        mm: &mut MultiDamage,
+        damage: f32,
+        dir: Vec3,
+        tr: &EntTrace,
+        bits: u32,
+    ) {
+        self.hit_effects(g, eng, id, tr.trace.end_pos);
+        let blood = self.takes_damage.then(|| self.blood_color());
+        crate::entity::base_trace_attack(g, eng, id, attacker, mm, damage, dir, tr, bits, blood);
     }
 
     /// `CBreakable::BreakTouch`.
     fn touch(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId, other: EdictId) {
-        if self.broken || !self.touch_armed {
+        if !self.touch_armed {
             return;
         }
         let is_player = player_slot(g, eng, other).is_some();
@@ -532,9 +589,9 @@ impl GameEntity for FuncBreakable {
 
     fn think(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
         if self.die_pending {
+            // The think is `Die` itself: the brush stops being solid, but it is still drawn.
             self.die_pending = false;
-            let dir = self.attack_dir;
-            self.kill(g, eng, id, dir);
+            self.die(g, eng, id);
         }
     }
 
@@ -549,9 +606,6 @@ impl GameEntity for FuncBreakable {
         damage: f32,
         bits: u32,
     ) -> bool {
-        if !self.takes_damage() {
-            return false;
-        }
         // `vecTemp`: from the middle of the brush to the inflictor.
         let center = eng.ent(id).map_or(Vec3::ZERO, |v| v.absmin + v.size * 0.5);
         let source = inflictor.or(attacker);
@@ -599,21 +653,19 @@ impl GameEntity for FuncBreakable {
     }
 
     fn restart(&mut self, _g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
-        self.broken = false;
-        self.die_pending = false;
         let (health, solid) = (self.spawn_health, self.spawn_solid);
         if let Some(v) = eng.ent_mut(id) {
             v.health = health;
             v.solid = solid;
             v.deadflag = 0;
+            v.movetype = MOVETYPE_PUSH;
             v.effects &= !EF_NODRAW;
+            // The yaw of the map is lost, unless `Use` or a grenade has just put it back.
+            self.angle_yaw = v.angles.y;
             v.angles.y = 0.0;
-            v.nextthink = 0.0;
         }
-        let trigger_only = eng
-            .ent(id)
-            .is_some_and(|v| v.spawnflags & SF_BREAK_TRIGGER_ONLY != 0);
-        self.touch_armed = !trigger_only;
+        self.set_takes_damage(eng, id);
+        self.touch_armed = self.takes_damage;
         eng.link_entity(id, false);
     }
 }
@@ -746,68 +798,128 @@ impl GameEntity for FuncFriction {
     }
 }
 
-/// Continuously rotating brush (`func_rotating`, `CFuncRotating`).
-pub(crate) struct FuncRotating {
-    speed: f32,
-    current_speed: f32,
-    fan_friction: f32,
-    damage: f32,
-    axis: Vec3,
-    start_on: bool,
-    active: bool,
-    hurt_on_touch: bool,
-    spawn_angles: Vec3,
-    rotor_sound: Option<String>,
-    volume: f32,
-    next_touch_hurt: f64,
+/// `m_pfnThink` of a `func_rotating`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum RotatingThink {
+    #[default]
+    None,
+    /// `SUB_CallUseToggle`.
+    UseToggle,
+    SpinUp,
+    SpinDown,
+    /// `Rotate`: nothing but the next think in 10 s, which keeps the brush's clock running.
+    Rotate,
 }
 
-impl Default for FuncRotating {
-    fn default() -> Self {
-        Self {
-            speed: 100.0,
-            current_speed: 0.0,
-            fan_friction: 0.0,
-            damage: 0.0,
-            axis: Vec3::Y,
-            start_on: false,
-            active: false,
-            hurt_on_touch: false,
-            spawn_angles: Vec3::ZERO,
-            rotor_sound: None,
-            volume: 1.0,
-            next_touch_hurt: 0.0,
-        }
-    }
+/// `func_rotating` (`CFuncRotating`, vtable `0x100DA2B0`): a brush that spins about one axis,
+/// with a fan sound that follows its speed. It has no `Restart`: it spins on across a round.
+#[derive(Default)]
+pub(crate) struct FuncRotating {
+    /// `pev->speed`; the brush is at full speed at `movedir * speed`.
+    speed: f32,
+    /// `m_flFanFriction`: the part of the speed gained or lost every 0.1 s.
+    fan_friction: f32,
+    /// `m_flAttenuation`, `m_flVolume`.
+    attenuation: f32,
+    volume: f32,
+    /// `pev->dmg`: what `Blocked` deals; a touch that hurts changes it to a tenth of the speed.
+    damage: f32,
+    /// `pev->noise3`.
+    sound: String,
+    think: RotatingThink,
 }
 
 impl FuncRotating {
-    fn emit_rotor_sound(&self, eng: &mut EngineApi<'_>, id: EdictId, stop: bool) {
-        let Some(sample) = self.rotor_sound.as_deref() else {
+    /// `EMIT_SOUND_DYN(ENT(pev), CHAN_STATIC, pev->noise3, volume, attenuation, flags, pitch)`.
+    fn emit(
+        &self,
+        eng: &mut EngineApi<'_>,
+        id: EdictId,
+        volume: f32,
+        attenuation: f32,
+        flags: u32,
+        pitch: i32,
+    ) {
+        eng.emit_sound_flags(id, 6, &self.sound, volume, attenuation, flags as i32, pitch);
+    }
+
+    /// `RampPitchVol` (`0x10059950`): 30 to 99 % pitch and the volume by the share of the speed.
+    fn ramp_pitch_vol(&self, eng: &mut EngineApi<'_>, id: EdictId) {
+        let Some(v) = eng.ent(id) else {
             return;
         };
-        let Some(origin) = eng.ent(id).map(|v| v.origin) else {
-            return;
+        let first = |w: Vec3| [w.x, w.y, w.z].into_iter().find(|&c| c != 0.0);
+        let current = first(v.avelocity).unwrap_or(0.0).abs();
+        let share = current / (first(v.movedir).unwrap_or(0.0) * self.speed).abs();
+        let pitch = match (share * 70.0 + 30.0) as i32 {
+            100 => 99,
+            pitch => pitch,
         };
-        if stop {
-            eng.emit_ambient_sound(
-                id,
-                origin,
-                sample,
-                0.0,
-                0.0,
-                cs_proto48::messages::SND_FL_STOP as i32,
-                i32::from(player::PITCH_NORM),
-            );
-            return;
+        self.emit(
+            eng,
+            id,
+            share * self.volume,
+            self.attenuation,
+            SND_FL_CHANGE_PITCH | SND_FL_CHANGE_VOL,
+            pitch,
+        );
+    }
+
+    /// `pev->nextthink = pev->ltime + delay`.
+    fn think_in(&mut self, eng: &mut EngineApi<'_>, id: EdictId, think: RotatingThink, delay: f64) {
+        self.think = think;
+        if let Some(v) = eng.ent_mut(id) {
+            v.nextthink = v.ltime + delay;
         }
-        let frac = if self.speed.abs() > 0.01 {
-            (self.current_speed.abs() / self.speed.abs()).clamp(0.0, 1.0)
-        } else {
-            1.0
+    }
+
+    /// `SpinUp` (`0x1005A500`).
+    fn spin_up(&mut self, eng: &mut EngineApi<'_>, id: EdictId) {
+        self.think_in(eng, id, RotatingThink::SpinUp, 0.1);
+        let Some(v) = eng.ent_mut(id) else {
+            return;
         };
-        let pitch = (50.0 + frac * 50.0).clamp(50.0, 100.0) as u8;
-        eng.emit_sound(id, 6, sample, self.volume, player::ATTN_NORM, pitch);
+        v.avelocity += v.movedir * (self.speed * self.fan_friction);
+        let full = v.movedir * self.speed;
+        // "if we've met or exceeded target speed, set target speed and stop thinking"
+        if v.avelocity.abs().cmpge(full.abs()).all() {
+            v.avelocity = full;
+            self.emit(
+                eng,
+                id,
+                self.volume,
+                self.attenuation,
+                SND_FL_CHANGE_PITCH | SND_FL_CHANGE_VOL,
+                100,
+            );
+            self.think_in(eng, id, RotatingThink::Rotate, 10.0);
+        } else {
+            self.ramp_pitch_vol(eng, id);
+        }
+    }
+
+    /// `SpinDown` (`0x1005A370`).
+    fn spin_down(&mut self, eng: &mut EngineApi<'_>, id: EdictId) {
+        self.think_in(eng, id, RotatingThink::SpinDown, 0.1);
+        let Some(v) = eng.ent_mut(id) else {
+            return;
+        };
+        v.avelocity -= v.movedir * (self.speed * self.fan_friction);
+        let (now, dir) = (v.avelocity, v.movedir);
+        let way = [dir.x, dir.y, dir.z]
+            .into_iter()
+            .find(|&c| c != 0.0)
+            .unwrap_or(0.0);
+        // "if we've met or exceeded target speed, set target speed and stop thinking"
+        if (way > 0.0 && now.cmple(Vec3::ZERO).all()) || (way < 0.0 && now.cmpge(Vec3::ZERO).all())
+        {
+            v.avelocity = Vec3::ZERO;
+            // `m_pitch - 1` of the source: `Spawn` leaves 99 in it.
+            self.emit(eng, id, 0.0, 0.0, SND_FL_STOP, 99);
+            self.think_in(eng, id, RotatingThink::Rotate, 10.0);
+        } else {
+            self.ramp_pitch_vol(eng, id);
+        }
     }
 }
 
@@ -816,6 +928,8 @@ impl GameEntity for FuncRotating {
         "func_rotating"
     }
 
+    /// `CFuncRotating::Spawn` (`0x10059F30`), `KeyValue` (`0x100593F0`) and `Precache`
+    /// (`0x100597B0`).
     fn spawn(&mut self, eng: &mut EngineApi<'_>, id: EdictId, keys: &[(String, String)]) -> bool {
         let not_solid = eng
             .ent(id)
@@ -823,47 +937,51 @@ impl GameEntity for FuncRotating {
         let Some(solid) = brush_solid_or_bbox(eng, id, not_solid) else {
             return false;
         };
-        self.speed = key_str(keys, "speed").map(atof).unwrap_or(100.0);
-        self.damage = key_str(keys, "dmg").map(atof).unwrap_or(0.0);
-        self.fan_friction =
-            (key_str(keys, "fanfriction").map(atof).unwrap_or(0.0) / 100.0).clamp(0.0, 1.0);
+        let num = |key: &str| key_str(keys, key).map_or(0.0, atof);
+        self.speed = num("speed").max(0.0);
+        self.damage = num("dmg");
+        // 0 counts as no key: full volume, and full speed at once.
+        let or_one = |v: f32| if v == 0.0 { 1.0 } else { v };
+        self.fan_friction = or_one(num("fanfriction") / 100.0);
         // `CFuncRotating::KeyValue` compares `Volume` case-sensitively.
-        self.volume = (keys
-            .iter()
-            .rev()
-            .find(|(k, _)| k == "Volume")
-            .map_or(10.0, |(_, v)| atof(v))
-            / 10.0)
-            .clamp(0.0, 1.0);
-        self.rotor_sound = key_str(keys, "message")
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| match atoi(key_str(keys, "sounds").unwrap_or("0")) {
-                1 => Some("fans/fan1.wav".to_string()),
-                2 => Some("fans/fan2.wav".to_string()),
-                3 => Some("fans/fan3.wav".to_string()),
-                4 => Some("fans/fan4.wav".to_string()),
-                5 => Some("fans/fan5.wav".to_string()),
-                _ => None,
-            });
-        if let Some(sample) = &self.rotor_sound {
-            let _ = eng.precache_sound(sample);
+        self.volume = or_one(
+            keys.iter()
+                .rev()
+                .find(|(k, _)| k == "Volume")
+                .map_or(0.0, |(_, v)| (atof(v) / 10.0).clamp(0.0, 1.0)),
+        );
+        // `message` names the sound, else `sounds` picks one, else silence.
+        self.sound = match key_str(keys, "message").filter(|s| !s.is_empty()) {
+            Some(sample) => sample.to_string(),
+            None => match atoi(key_str(keys, "sounds").unwrap_or("0")) {
+                n @ 1..=5 => format!("fans/fan{n}.wav"),
+                _ => "common/null.wav".to_string(),
+            },
+        };
+        if self.sound != "common/null.wav" {
+            let _ = eng.precache_sound(&self.sound);
         }
         let Some(v) = eng.ent_mut(id) else {
             return false;
         };
-        let sign = if v.spawnflags & SF_ROTATING_BACKWARDS != 0 {
-            -1.0
+        let flags = v.spawnflags;
+        self.attenuation = if flags & SF_ROTATING_SMALL_RADIUS != 0 {
+            2.0
+        } else if flags & SF_ROTATING_MEDIUM_RADIUS != 0 {
+            1.25
         } else {
-            1.0
+            0.8
         };
-        self.axis = if v.spawnflags & SF_ROTATING_X_AXIS != 0 {
+        v.movedir = if flags & SF_ROTATING_Z_AXIS != 0 {
             Vec3::Z
-        } else if v.spawnflags & SF_ROTATING_Z_AXIS != 0 {
+        } else if flags & SF_ROTATING_X_AXIS != 0 {
             Vec3::X
         } else {
             Vec3::Y
-        } * sign;
+        };
+        if flags & SF_ROTATING_BACKWARDS != 0 {
+            v.movedir = -v.movedir;
+        }
         // `spawnorigin` (after the last `origin` key) moves the brush when it is not `0 0 0`.
         let last_origin = keys.iter().rposition(|(k, _)| k == "origin");
         if let Some((at, (_, value))) = keys
@@ -883,33 +1001,21 @@ impl GameEntity for FuncRotating {
                 v.origin = o;
             }
         }
-        self.spawn_angles = v.angles;
-        self.start_on = v.spawnflags & SF_ROTATING_START_ON != 0;
-        self.hurt_on_touch = v.spawnflags & SF_ROTATING_HURT != 0;
-        self.active = self.start_on;
-        self.next_touch_hurt = 0.0;
         v.solid = solid;
-        v.movetype = MOVETYPE_PUSH;
-        if self.active {
-            if self.fan_friction > 0.0 {
-                self.current_speed = self.speed * 0.1;
-                v.avelocity = self.axis * self.current_speed;
-                v.nextthink = v.ltime + 0.1;
-            } else {
-                self.current_speed = self.speed;
-                v.avelocity = self.axis * self.speed;
-            }
-        } else {
-            self.current_speed = 0.0;
-            v.avelocity = Vec3::ZERO;
+        if not_solid {
+            v.skin = cs_engine::collision::CONTENTS_EMPTY as i16;
         }
+        v.movetype = MOVETYPE_PUSH;
         eng.link_entity(id, false);
-        if self.active {
-            self.emit_rotor_sound(eng, id, false);
+        // "instant-use brush?": a start-on fan is used 1.5 s of its own time from now.
+        if flags & SF_ROTATING_START_ON != 0 {
+            self.think_in(eng, id, RotatingThink::UseToggle, 1.5);
         }
         true
     }
 
+    /// `RotatingUse` (`0x10059B50`): whatever the use type, a brush that turns spins down, one
+    /// that stands starts, at once or (`SF_BRUSH_ACCDCC`) by spinning up.
     fn use_(
         &mut self,
         _g: &mut GameState,
@@ -917,103 +1023,65 @@ impl GameEntity for FuncRotating {
         id: EdictId,
         _activator: Option<EdictId>,
         _caller: Option<EdictId>,
-        use_type: UseType,
+        _use_type: UseType,
         _value: f32,
     ) {
-        self.active = match use_type {
-            UseType::On => true,
-            UseType::Off => false,
-            UseType::Toggle | UseType::Set => !self.active,
+        let Some((turning, flags)) = eng
+            .ent(id)
+            .map(|v| (v.avelocity != Vec3::ZERO, v.spawnflags))
+        else {
+            return;
         };
-        if self.fan_friction > 0.0 {
-            if self.active && self.current_speed == 0.0 {
-                self.current_speed = self.speed * 0.1;
-                self.emit_rotor_sound(eng, id, false);
-            }
-            let avel = self.axis * self.current_speed;
-            if let Some(v) = eng.ent_mut(id) {
-                v.avelocity = avel;
-                v.nextthink = v.ltime + 0.1;
-            }
+        if turning {
+            self.think_in(eng, id, RotatingThink::SpinDown, 0.1);
+        } else if flags & SF_ROTATING_ACCDCC != 0 {
+            // "EMIT_SOUND(... 0.01, ... PITCH 30)": the fan at its lowest.
+            self.emit(eng, id, 0.01, self.attenuation, 0, 30);
+            self.think_in(eng, id, RotatingThink::SpinUp, 0.1);
         } else {
-            self.current_speed = if self.active { self.speed } else { 0.0 };
-            let avel = self.axis * self.current_speed;
+            self.emit(eng, id, self.volume, self.attenuation, 0, 100);
             if let Some(v) = eng.ent_mut(id) {
-                v.avelocity = avel;
-                v.nextthink = 0.0;
+                v.avelocity = v.movedir * self.speed;
             }
-            self.emit_rotor_sound(eng, id, !self.active);
+            self.think_in(eng, id, RotatingThink::Rotate, 10.0);
         }
     }
 
-    fn think(&mut self, _g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
-        let target = if self.active { self.speed } else { 0.0 };
-        let step = (self.speed.abs() * (1.0 - self.fan_friction).max(0.05) * 0.2).max(5.0);
-        if self.current_speed < target {
-            self.current_speed = (self.current_speed + step).min(target);
-        } else if self.current_speed > target {
-            self.current_speed = (self.current_speed - step).max(target);
-        }
-        let avel = self.axis * self.current_speed;
-        let done = (self.current_speed - target).abs() < 0.5;
-        if done {
-            self.current_speed = target;
-        }
-        if let Some(v) = eng.ent_mut(id) {
-            v.avelocity = avel;
-            v.nextthink = if done { 0.0 } else { v.ltime + 0.1 };
-        }
-        if done && !self.active {
-            self.emit_rotor_sound(eng, id, true);
-        } else if self.current_speed.abs() > 0.0 {
-            self.emit_rotor_sound(eng, id, false);
+    fn think(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
+        match self.think {
+            RotatingThink::None => {}
+            RotatingThink::UseToggle => {
+                self.use_(g, eng, id, Some(id), Some(id), UseType::Toggle, 0.0);
+            }
+            RotatingThink::SpinUp => self.spin_up(eng, id),
+            RotatingThink::SpinDown => self.spin_down(eng, id),
+            RotatingThink::Rotate => self.think_in(eng, id, RotatingThink::Rotate, 10.0),
         }
     }
 
+    /// `HurtTouch` (`0x100591B0`, `SF_BRUSH_HURT`): the faster it turns, the harder it hits, and
+    /// it throws what it hits away from its middle.
     fn touch(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId, other: EdictId) {
-        if !self.hurt_on_touch || self.current_speed.abs() < 1.0 {
+        let Some((flags, spin)) = eng.ent(id).map(|v| (v.spawnflags, v.avelocity.length())) else {
+            return;
+        };
+        if flags & SF_ROTATING_HURT == 0 || !crate::entity::takes_damage_of(g, eng, other) {
             return;
         }
-        let now = eng.time();
-        if now < self.next_touch_hurt {
+        self.damage = spin / 10.0;
+        crate::entity::take_damage_of(g, eng, other, Some(id), Some(id), self.damage, dmg::CRUSH);
+        // `VecBModelOrigin(pev)`: the middle of `absmin..absmax`.
+        let Some(middle) = eng.ent(id).map(|v| v.absmin + v.size * 0.5) else {
             return;
-        }
-        if let Some(slot) = player_slot(g, eng, other) {
-            let scale = (self.current_speed.abs() / self.speed.abs().max(1.0)).clamp(0.1, 1.0);
-            let dmg_amt = self.damage.max(2.0) * scale;
-            player::take_damage(g, eng, slot as u8, Some(id), Some(id), dmg_amt, dmg::CRUSH);
-            self.next_touch_hurt = now + 0.25;
+        };
+        if let Some(v) = eng.ent_mut(other) {
+            v.velocity = crate::bullets::normalize_reciprocal(v.origin - middle) * self.damage;
         }
     }
 
+    /// `CFuncRotating::Blocked` (`0x10059170`).
     fn blocked(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId, other: EdictId) {
-        if self.damage > 0.0
-            && let Some(slot) = player_slot(g, eng, other)
-        {
-            player::take_damage(
-                g,
-                eng,
-                slot as u8,
-                Some(id),
-                Some(id),
-                self.damage,
-                dmg::CRUSH,
-            );
-        }
-    }
-
-    fn restart(&mut self, _g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
-        self.active = self.start_on;
-        self.next_touch_hurt = 0.0;
-        self.current_speed = if self.active { self.speed } else { 0.0 };
-        let avel = self.axis * self.current_speed;
-        let angles = self.spawn_angles;
-        if let Some(v) = eng.ent_mut(id) {
-            v.angles = angles;
-            v.avelocity = avel;
-            v.nextthink = 0.0;
-        }
-        self.emit_rotor_sound(eng, id, !self.active);
+        crate::entity::take_damage_of(g, eng, other, Some(id), Some(id), self.damage, dmg::CRUSH);
     }
 }
 
@@ -1074,29 +1142,6 @@ impl Default for FuncPendulum {
     }
 }
 
-/// `CBaseToggle::AxisDir`: the swing axis picked by the spawn flags (`SF_DOOR_ROTATE_Z` 64,
-/// `SF_DOOR_ROTATE_X` 128, otherwise Y).
-fn pendulum_axis_dir(spawnflags: u32) -> Vec3 {
-    if spawnflags & SF_PENDULUM_Z_AXIS != 0 {
-        Vec3::Z
-    } else if spawnflags & SF_PENDULUM_X_AXIS != 0 {
-        Vec3::X
-    } else {
-        Vec3::Y
-    }
-}
-
-/// `CBaseToggle::AxisDelta`: `a - b` on the axis of the spawn flags.
-fn pendulum_axis_delta(spawnflags: u32, a: Vec3, b: Vec3) -> f32 {
-    if spawnflags & SF_PENDULUM_Z_AXIS != 0 {
-        a.z - b.z
-    } else if spawnflags & SF_PENDULUM_X_AXIS != 0 {
-        a.x - b.x
-    } else {
-        a.y - b.y
-    }
-}
-
 impl FuncPendulum {
     /// `CPendulum::PendulumUse`: the use type is ignored, the use toggles the swing.
     fn pendulum_use(&mut self, eng: &mut EngineApi<'_>, id: EdictId) {
@@ -1112,7 +1157,7 @@ impl FuncPendulum {
             self.damp_speed = self.max_speed;
         } else if v.spawnflags & SF_PENDULUM_AUTO_RETURN != 0 {
             // Return to the start angles at full speed, then `Stop`.
-            let delta = pendulum_axis_delta(v.spawnflags, v.angles, self.start);
+            let delta = axis_delta(v.spawnflags, v.angles, self.start);
             v.avelocity = v.movedir * self.max_speed;
             v.nextthink = v.ltime + f64::from(delta / self.max_speed);
             self.think = PendulumThink::Stop;
@@ -1142,7 +1187,7 @@ impl FuncPendulum {
         let Some(v) = eng.ent_mut(id) else {
             return;
         };
-        let delta = pendulum_axis_delta(v.spawnflags, v.angles, self.center);
+        let delta = axis_delta(v.spawnflags, v.angles, self.center);
         if delta > 0.0 && self.accel > 0.0 {
             v.speed -= self.accel * dt;
         } else {
@@ -1190,7 +1235,7 @@ impl GameEntity for FuncPendulum {
         let Some(v) = eng.ent_mut(id) else {
             return false;
         };
-        v.movedir = pendulum_axis_dir(v.spawnflags);
+        v.movedir = axis_dir(v.spawnflags);
         v.solid = solid;
         v.movetype = MOVETYPE_PUSH;
         self.think = PendulumThink::None;
@@ -1250,9 +1295,7 @@ impl GameEntity for FuncPendulum {
         if dmg_value <= 0.0 {
             return;
         }
-        let takes_damage =
-            player_slot(g, eng, other).is_some() || crate::entity::entity_takes_damage(eng, other);
-        if !takes_damage {
+        if !crate::entity::takes_damage_of(g, eng, other) {
             return;
         }
         let damage = (dmg_value * speed * 0.01).abs();

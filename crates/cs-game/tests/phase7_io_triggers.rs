@@ -418,9 +418,10 @@ fn trigger_counter_relay_changetarget_and_auto() {
     });
     b.step(10);
     b.run(|game, eng| {
+        // `CAutoTrigger::Think` (`0x100B5370`) looks at the state once, 0.1 s after the map start.
         assert!(
-            !game.state().dispatch_log.is_empty(),
-            "trigger_auto fires once global state activates"
+            game.state().dispatch_log.is_empty(),
+            "too late for the trigger_auto"
         );
 
         let p0 = eng.client_edict(0);
@@ -759,7 +760,7 @@ fn game_counter_and_game_counter_set() {
         entity(&[
             ("classname", "game_counter"),
             ("targetname", "gc_one"),
-            ("frags", "3"),
+            ("health", "3"),
             ("target", "t_gc_done"),
         ]),
         entity(&[
@@ -865,10 +866,8 @@ fn game_player_hurt_score_team_and_weaponstrip() {
             UseType::Toggle,
             0.0,
         );
-        assert_eq!(
-            game.state().players[0].as_ref().unwrap().team,
-            Team::Terrorist
-        );
+        // `CHalfLifeMultiplay::ChangePlayerTeam` (`0x1005AAF0`) does nothing.
+        assert_eq!(game.state().players[0].as_ref().unwrap().team, Team::Ct);
 
         assert!(game.give_weapon(eng, 0, new_weapon(WeaponId::Ak47).unwrap(), 30, 90));
         assert!(!game.carried_weapons(0).is_empty());
@@ -924,12 +923,14 @@ fn game_team_master_set_and_zone_player() {
         eng.set_origin(z, p0_org);
         eng.set_origin(p1, p0_org + Vec3::new(1000.0, 0.0, 0.0));
 
+        // `UTIL_TeamsMatch` (`0x100B98A0`) is true for everybody without teamplay, which
+        // Counter-Strike never has: the master only wants an activator.
         let tm_before = game.state().dispatch_log.len();
         fire_targets(
             game.state_mut(),
             eng,
             "tm_ct",
-            Some(p1),
+            None,
             Some(p1),
             UseType::Toggle,
             0.0,

@@ -1,7 +1,7 @@
 mod common;
 
 use common::{Bench, entity, stub_spawns};
-use cs_engine::ServerMap;
+use cs_engine::{GameDll, ServerMap};
 use cs_game::player::Team;
 use cs_proto48::delta::GoldSrcUserCmd;
 use glam::Vec3;
@@ -9,11 +9,6 @@ use glam::Vec3;
 #[test]
 fn player_pushes_and_rides_func_pushable() {
     let mut entities = stub_spawns();
-    entities.push(entity(&[
-        ("classname", "func_plat"),
-        ("targetname", "static_floor"),
-        ("origin", "0 0 0"),
-    ]));
     entities.push(entity(&[
         ("classname", "func_pushable"),
         ("targetname", "crate1"),
@@ -24,13 +19,13 @@ fn player_pushes_and_rides_func_pushable() {
     b.idle_cmds = true;
     b.step(4);
     let crate_id = b.run(|game, eng| {
-        let floor = eng.find_by_classname(None, "func_plat").unwrap();
+        let floor = eng.create_entity("func_breakable").unwrap();
         eng.set_size(
             floor,
             Vec3::new(-500.0, -500.0, -16.0),
             Vec3::new(500.0, 500.0, 0.0),
         );
-        eng.set_origin(floor, Vec3::ZERO);
+        assert!(game.spawn_entity(eng, floor, "func_breakable", &[]));
 
         let id = eng.find_by_classname(None, "func_pushable").unwrap();
         eng.set_size(
@@ -90,24 +85,23 @@ fn player_pushes_and_rides_func_pushable() {
 #[test]
 fn player_rides_func_plat_and_func_train() {
     // 1. `func_plat` lifts a standing player smoothly up to pos1.
-    let mut entities = stub_spawns();
-    entities.push(entity(&[
-        ("classname", "func_plat"),
-        ("origin", "0 0 200"),
-        ("speed", "200"),
-        ("height", "200"),
-        ("wait", "2"),
-    ]));
-    let mut b = Bench::with_userinfo(ServerMap::stub_with_entities("test", entities), 2, &[]);
+    let map = ServerMap::stub_with_entities("test", stub_spawns());
+    let mut b = Bench::with_userinfo(map, 2, &[]);
     b.idle_cmds = true;
     b.step(4);
     let plat_id = b.run(|game, eng| {
-        let id = eng.find_by_classname(None, "func_plat").unwrap();
+        // Its trigger takes the size the brush has at the spawn.
+        let id = eng.create_entity("func_plat").unwrap();
+        eng.set_origin(id, Vec3::new(0.0, 0.0, 200.0));
         eng.set_size(
             id,
             Vec3::new(-64.0, -64.0, -16.0),
             Vec3::new(64.0, 64.0, 0.0),
         );
+        eng.ent_mut(id).unwrap().speed = 200.0;
+        let keys = [("speed", "200"), ("height", "200"), ("wait", "2")]
+            .map(|(k, v)| (k.to_string(), v.to_string()));
+        assert!(game.spawn_entity(eng, id, "func_plat", &keys));
         game.spawn_player(eng, 0, Team::Ct, 0);
         game.end_freeze_period(eng);
         game.place_player(eng, 0, Vec3::new(0.0, 0.0, 36.0));

@@ -279,12 +279,10 @@ pub(crate) fn fog(eng: &mut EngineApi<'_>, dest: MsgDest, color: [u8; 3], densit
     send_raw(eng, dest, "Fog", &payload);
 }
 
-/// `gmsgHudText` (`env_message`): null-terminated localized key / text.
+/// `gmsgHudText` (`UTIL_ShowMessage`, `0x100B9480`): the text and a 0 byte (not a hint).
 pub(crate) fn hud_text(eng: &mut EngineApi<'_>, dest: MsgDest, text: &str) {
-    let mut payload = text.as_bytes().to_vec();
-    if !payload.ends_with(&[0]) {
-        payload.push(0);
-    }
+    let mut payload = text.trim_end_matches('\0').as_bytes().to_vec();
+    payload.extend([0, 0]);
     send_raw(eng, dest, "HudText", &payload);
 }
 

@@ -3,8 +3,8 @@
 
 use cs_assets::bsp::SpawnTeam;
 use cs_engine::consts::{
-    EF_NODRAW, FL_CLIENT, FL_WORLDBRUSH, MOVETYPE_NOCLIP, MOVETYPE_NONE, MOVETYPE_PUSH, SOLID_BSP,
-    SOLID_NOT,
+    EF_NODRAW, FL_CLIENT, FL_FROZEN, FL_WORLDBRUSH, MOVETYPE_NOCLIP, MOVETYPE_NONE, MOVETYPE_PUSH,
+    SOLID_BSP, SOLID_NOT,
 };
 use cs_engine::{EdictId, EngineApi, ForceUnmodified};
 use glam::Vec3;
@@ -442,6 +442,11 @@ const LIGHT_STYLES: [(u8, &str); 14] = [
     (63, "a"),
 ];
 
+/// `(int)atof(text)` stored in a `BYTE` member, as the sound keys of doors and buttons are read.
+pub(crate) fn atof_byte(text: &str) -> u8 {
+    atof(text) as i32 as u8
+}
+
 /// C `atof`: the number a string starts with, 0 when it starts with none.
 pub(crate) fn atof(text: &str) -> f32 {
     let text = text.trim_start();
@@ -674,68 +679,116 @@ impl GameEntity for InfoTarget {
     }
 }
 
-/// `trigger_camera` (`CTriggerCamera`, ReGameDLL `triggers.cpp`, read 2026-11-22), as far as the
-/// join screen needs it: the entity exists, with its origin, `target` and `targetname` (the
-/// engine copies them from the map), and the keyvalues of `CTriggerCamera::KeyValue` are kept.
-/// `Spawn` makes it invisible and not solid. Not ported (gap): `Use` (the camera that takes a
-/// player over and follows its `target`/`moveto` path), `FollowTarget`, `Move` and their think;
-/// nothing triggers a camera in a competitive map, so only the intro uses it.
+/// `trigger_camera` (`CTriggerCamera`, mp.dll `Spawn` `0x100B4DF0`, `Use` `0x100B5910`,
+/// `FollowTarget` `0x100B2A80`, `Move` `0x100B3DE0`): takes over a player's view for `wait`
+/// seconds, looking at its target and moving along its `moveto` corners. The join screen looks
+/// through the cameras of the map as well (`crate::intro`), without using them.
 #[derive(Debug, Default)]
 pub(crate) struct TriggerCamera {
-    /// `m_flWait` (`wait`): how long the camera holds the view.
-    pub(crate) wait: f32,
-    /// `m_sPath` (`moveto`): the `path_corner` the camera moves to.
-    pub(crate) moveto: String,
-    /// `m_acceleration` (`acceleration`), 500 when the map gives none.
-    pub(crate) acceleration: f32,
-    /// `m_deceleration` (`deceleration`), 500 when the map gives none.
-    pub(crate) deceleration: f32,
-    /// `m_initialSpeed`: the `speed` the map gave.
-    pub(crate) initial_speed: f32,
-    /// Player edict currently viewing through this camera.
-    viewer: Option<EdictId>,
-    /// Server time when camera returns control to the viewer.
-    return_time: f64,
-    /// Current path corner targetname being followed.
-    active_corner: String,
-    /// Initial spawn origin restored on `restart()`.
-    spawn_origin: Vec3,
+    /// `m_hPlayer`, `m_hTarget`: whose view it has, and what it looks at.
+    player: Option<EdictId>,
+    target: Option<EdictId>,
+    /// `m_sPath` (`moveto`), and `m_pPath`: the corner it is moving to.
+    moveto: String,
+    path: Option<EdictId>,
+    /// `m_flWait`, `m_flReturnTime`, `m_flStopTime`.
+    wait: f32,
+    return_time: f32,
+    stop_time: f32,
+    /// `m_moveDistance`: what is left to the corner.
+    move_distance: f32,
+    /// `m_targetSpeed`, `m_initialSpeed`, `m_acceleration`, `m_deceleration`.
+    target_speed: f32,
+    initial_speed: f32,
+    acceleration: f32,
+    deceleration: f32,
+    /// `m_state`.
+    on: bool,
+}
+
+const SF_CAMERA_PLAYER_POSITION: u32 = 1;
+const SF_CAMERA_PLAYER_TARGET: u32 = 2;
+const SF_CAMERA_PLAYER_TAKECONTROL: u32 = 4;
+/// `SF_CORNER_FIREONCE`: a `path_corner` whose `message` is fired only once.
+const SF_CORNER_FIREONCE: u32 = 4;
+
+/// `UTIL_Approach(target, value, speed)`.
+fn approach(target: f32, value: f32, speed: f32) -> f32 {
+    let delta = target - value;
+    if delta > speed {
+        value + speed
+    } else if delta < -speed {
+        value - speed
+    } else {
+        target
+    }
+}
+
+/// `GetDelay()` of a corner (`m_flWait`), 0 for anything else.
+fn corner_delay(eng: &mut EngineApi<'_>, id: EdictId) -> f32 {
+    eng.private_mut::<Box<dyn GameEntity>>(id)
+        .and_then(|e| e.path_corner())
+        .map_or(0.0, |c| c.wait)
 }
 
 impl TriggerCamera {
-    fn aim_at_target(&self, eng: &mut EngineApi<'_>, id: EdictId) {
-        let Some((cam_org, target_name)) = eng.ent(id).map(|v| (v.origin, v.target.clone())) else {
+    /// `CTriggerCamera::Move`.
+    fn advance(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
+        let Some(corner) = self.path else {
             return;
         };
-        let Some(target_id) = crate::targets::find_by_targetname(eng, None, &target_name) else {
-            return;
-        };
-        let Some(target_org) = eng.ent(target_id).map(|v| v.origin) else {
-            return;
-        };
-        let dir = target_org - cam_org;
-        let yaw = dir.y.atan2(dir.x).to_degrees();
-        let horiz = (dir.x * dir.x + dir.y * dir.y).sqrt();
-        let pitch = -dir.z.atan2(horiz).to_degrees();
-        if let Some(v) = eng.ent_mut(id) {
-            v.angles = Vec3::new(pitch, yaw, 0.0);
-        }
-    }
-
-    fn release_viewer(&mut self, eng: &mut EngineApi<'_>, id: EdictId) {
-        if let Some(player_id) = self.viewer.take() {
-            let viewing_us = player_id
-                .index
-                .checked_sub(1)
-                .is_some_and(|slot| eng.view_entity(slot as u8) == Some(id));
-            if viewing_us {
-                eng.set_view(player_id, player_id);
+        let (now, frametime) = (eng.time() as f32, eng.frametime());
+        self.move_distance -= eng.ent(id).map_or(0.0, |v| v.speed) * frametime;
+        // "Have we moved enough to reach the target?"
+        if self.move_distance <= 0.0 {
+            let message = eng
+                .private_mut::<Box<dyn GameEntity>>(corner)
+                .and_then(|e| e.path_corner())
+                .map_or_else(String::new, |c| c.message.clone());
+            if !message.is_empty() {
+                let (by, toggle) = (Some(id), crate::entity::UseType::Toggle);
+                crate::targets::fire_targets(g, eng, &message, by, by, toggle, 0.0);
+                if eng
+                    .ent(corner)
+                    .is_some_and(|v| v.spawnflags & SF_CORNER_FIREONCE != 0)
+                    && let Some(c) = eng
+                        .private_mut::<Box<dyn GameEntity>>(corner)
+                        .and_then(|e| e.path_corner())
+                {
+                    c.message.clear();
+                }
+            }
+            // "Time to go to the next target".
+            let next = eng.ent(corner).map(|v| v.target.clone());
+            self.path = next.and_then(|name| crate::targets::find_by_targetname(eng, None, &name));
+            let goal = self
+                .path
+                .and_then(|p| eng.ent(p))
+                .map(|p| (p.origin, p.speed));
+            if let (Some(p), Some((origin, speed))) = (self.path, goal) {
+                if speed != 0.0 {
+                    self.target_speed = speed;
+                }
+                if let Some(v) = eng.ent_mut(id) {
+                    let delta = origin - v.origin;
+                    self.move_distance = delta.length();
+                    v.movedir = crate::bullets::normalize_reciprocal(delta);
+                }
+                self.stop_time = now + corner_delay(eng, p);
+            } else if let Some(v) = eng.ent_mut(id) {
+                v.velocity = Vec3::ZERO;
             }
         }
-        if let Some(v) = eng.ent_mut(id) {
-            v.velocity = Vec3::ZERO;
-            v.nextthink = 0.0;
-        }
+        let Some(v) = eng.ent_mut(id) else {
+            return;
+        };
+        v.speed = if self.stop_time > now {
+            approach(0.0, v.speed, self.deceleration * frametime)
+        } else {
+            approach(self.target_speed, v.speed, self.acceleration * frametime)
+        };
+        let fraction = 2.0 * frametime;
+        v.velocity = v.movedir * v.speed * fraction + v.velocity * (1.0 - fraction);
     }
 }
 
@@ -748,40 +801,35 @@ impl GameEntity for TriggerCamera {
         true
     }
 
-    /// `CTriggerCamera::KeyValue` (`wait`, `moveto`, `speed`, `acceleration`, `deceleration`),
-    /// then `CTriggerCamera::Spawn`. Like HLDS `CTriggerCamera::Spawn`, no model is set until
-    /// `Use` activates the camera so `SV_CreateBaseline` matches retail HLDS bit-for-bit.
+    /// It is transparent, not `EF_NODRAW`: a client only gets the entity it looks through when
+    /// it is sent. It has no model before the first `Use`.
     fn spawn(&mut self, eng: &mut EngineApi<'_>, id: EdictId, keys: &[(String, String)]) -> bool {
-        let mut parsed_speed = None;
         for (key, value) in keys {
             match key.as_str() {
                 "wait" => self.wait = atof(value),
                 "moveto" => self.moveto.clone_from(value),
-                "speed" => parsed_speed = Some(atof(value)),
                 "acceleration" => self.acceleration = atof(value),
                 "deceleration" => self.deceleration = atof(value),
+                "speed" => {
+                    if let Some(v) = eng.ent_mut(id) {
+                        v.speed = atof(value);
+                    }
+                }
                 _ => {}
             }
         }
         let Some(v) = eng.ent_mut(id) else {
             return false;
         };
-        self.spawn_origin = v.origin;
-        self.viewer = None;
-        self.return_time = 0.0;
-        self.active_corner = self.moveto.clone();
         v.movetype = MOVETYPE_NOCLIP;
         v.solid = SOLID_NOT;
         v.renderamt = 0;
         v.rendermode = RENDER_TRANS_TEXTURE;
-        v.effects |= cs_engine::consts::EF_NODRAW;
-        self.initial_speed = parsed_speed.unwrap_or(v.speed);
-        v.speed = self.initial_speed;
-        if self.acceleration == 0.0 {
-            self.acceleration = 500.0;
-        }
-        if self.deceleration == 0.0 {
-            self.deceleration = 500.0;
+        self.initial_speed = v.speed;
+        for rate in [&mut self.acceleration, &mut self.deceleration] {
+            if *rate == 0.0 {
+                *rate = 500.0;
+            }
         }
         true
     }
@@ -796,111 +844,143 @@ impl GameEntity for TriggerCamera {
         use_type: crate::entity::UseType,
         _value: f32,
     ) {
-        if use_type == crate::entity::UseType::Off
-            || (self.viewer.is_some()
-                && activator.is_none_or(|a| self.viewer == Some(a))
-                && use_type == crate::entity::UseType::Toggle)
-        {
-            self.release_viewer(eng, id);
+        if !use_type.should_toggle(self.on) {
             return;
         }
-        let Some(act) = activator.filter(|&a| player_slot(g, eng, a).is_some()) else {
-            return;
-        };
-        if self.viewer.is_some() && self.viewer != Some(act) {
-            self.release_viewer(eng, id);
-        }
-        // `CTriggerCamera::Use` (mp.dll `0x100B5910`): `SET_MODEL(camera, STRING(player->pev->model))`
-        // when the camera starts, so the camera has a model index (an entity without one is not
-        // sent to the clients, and `SVC_SETVIEW` needs it).
-        let player_model = eng.ent(act).map(|v| v.model.clone()).unwrap_or_default();
-        let player_model = if player_model.is_empty() {
-            "models/player.mdl".to_string()
-        } else {
-            player_model
-        };
-        eng.set_model(id, &player_model);
-        if let Some(v) = eng.ent_mut(id) {
-            v.effects |= cs_engine::consts::EF_NODRAW;
-        }
-        eng.link_entity(id, false);
-        let hold = if self.wait > 0.0 { self.wait } else { 10.0 };
-        self.viewer = Some(act);
-        self.return_time = eng.time() + f64::from(hold);
-        self.active_corner = self.moveto.clone();
-        self.aim_at_target(eng, id);
-        if let Some(corner_id) = crate::targets::find_by_targetname(eng, None, &self.active_corner)
-            && let Some(corner_org) = eng.ent(corner_id).map(|v| v.origin)
-        {
-            let speed = self.initial_speed.max(100.0);
-            let cam_org = eng.ent(id).map_or(Vec3::ZERO, |v| v.origin);
-            let delta = corner_org - cam_org;
-            let dist = delta.length();
-            if dist > 0.1
-                && let Some(v) = eng.ent_mut(id)
-            {
-                v.velocity = (delta / dist) * speed;
+        self.on = !self.on;
+        let now = eng.time() as f32;
+        let user = activator.and_then(|a| player_slot(g, eng, a));
+        if !self.on {
+            // The next think gives the view back.
+            self.return_time = now;
+            if let Some(slot) = user {
+                crate::player::reset_max_speed(g, eng, slot as u8);
             }
+            return;
         }
-        eng.set_view(act, id);
-        let due = eng.time() + 0.05;
+        // Anything but a player shows it to the first client.
+        let first = eng.client_edict(0);
+        let Some(player) = user
+            .and(activator)
+            .or_else(|| player_slot(g, eng, first).map(|_| first))
+        else {
+            return;
+        };
+        self.player = Some(player);
+        self.return_time = now + self.wait;
+        self.target_speed = self.initial_speed;
+        let Some(v) = eng.ent_mut(id) else {
+            return;
+        };
+        v.speed = self.initial_speed;
+        let (flags, target) = (v.spawnflags, v.target.clone());
+        self.target = if flags & SF_CAMERA_PLAYER_TARGET != 0 {
+            Some(player)
+        } else {
+            crate::targets::find_by_targetname(eng, None, &target)
+        };
+        // "Nothing to look at!"
+        if self.target.is_none() {
+            return;
+        }
+        let Some(p) = eng.ent_mut(player) else {
+            return;
+        };
+        p.max_speed = 0.001;
+        if flags & SF_CAMERA_PLAYER_TAKECONTROL != 0 {
+            p.flags |= FL_FROZEN;
+        }
+        let (eyes, angles, velocity) = (p.origin + p.view_ofs, p.angles, p.velocity);
+        let model = p.model.clone();
+        self.path = crate::targets::find_by_targetname(eng, None, &self.moveto);
+        self.stop_time = now;
+        if let Some(path) = self.path {
+            let speed = eng.ent(path).map_or(0.0, |v| v.speed);
+            if speed != 0.0 {
+                self.target_speed = speed;
+            }
+            self.stop_time += corner_delay(eng, path);
+        }
+        if flags & SF_CAMERA_PLAYER_POSITION != 0 {
+            eng.set_origin(id, eyes);
+            if let Some(v) = eng.ent_mut(id) {
+                v.angles = Vec3::new(-angles.x, angles.y, 0.0);
+                v.velocity = velocity;
+            }
+        } else if let Some(v) = eng.ent_mut(id) {
+            v.velocity = Vec3::ZERO;
+        }
+        eng.set_view(player, id);
+        // "SET_MODEL(ENT(pev), STRING(m_hPlayer->pev->model))": an entity without a model is not
+        // sent.
+        eng.set_model(id, &model);
+        // "follow the player down"
         if let Some(v) = eng.ent_mut(id) {
-            v.nextthink = due;
+            v.nextthink = f64::from(now);
         }
+        self.move_distance = 0.0;
+        self.advance(g, eng, id);
     }
 
+    /// `FollowTarget`, every frame while a player looks through it.
     fn think(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
-        let now = eng.time();
-        let Some(viewer_id) = self.viewer else {
+        let Some(player) = self.player.filter(|&p| eng.ent(p).is_some()) else {
             return;
         };
-        let viewer_alive = player_slot(g, eng, viewer_id).is_some_and(|slot| {
-            g.players
-                .get(slot)
-                .and_then(Option::as_ref)
-                .is_some_and(|p| p.alive)
-                && eng.view_entity(slot as u8) == Some(id)
-        });
-        if now >= self.return_time || !viewer_alive {
-            self.release_viewer(eng, id);
-            return;
-        }
-        let cam_org = eng.ent(id).map_or(Vec3::ZERO, |v| v.origin);
-        let dt = eng.frametime().max(0.01);
-        let vel = eng.ent(id).map_or(Vec3::ZERO, |v| v.velocity);
-        if vel.length_squared() > 0.01 {
-            eng.set_origin(id, cam_org + vel * dt);
-        }
-        self.aim_at_target(eng, id);
-        if let Some(corner_id) = crate::targets::find_by_targetname(eng, None, &self.active_corner)
-            && let Some((c_org, next)) = eng.ent(corner_id).map(|v| (v.origin, v.target.clone()))
-            && (c_org - cam_org).length() < 16.0
-        {
-            self.active_corner = next;
-            if let Some(next_id) =
-                crate::targets::find_by_targetname(eng, None, &self.active_corner)
-                && let Some(next_org) = eng.ent(next_id).map(|v| v.origin)
-            {
-                let delta = next_org - c_org;
-                let dist = delta.length();
-                if dist > 0.1
-                    && let Some(v) = eng.ent_mut(id)
-                {
-                    v.velocity = (delta / dist) * self.initial_speed.max(100.0);
+        let (now, frametime) = (eng.time() as f32, eng.frametime());
+        let goal = self.target.and_then(|t| eng.ent(t)).map(|t| t.origin);
+        let Some(goal) = goal.filter(|_| now <= self.return_time) else {
+            let alive = eng
+                .ent(player)
+                .is_some_and(|p| p.deadflag == 0 && p.health > 0.0);
+            if alive {
+                eng.set_view(player, player);
+                if let Some(p) = eng.ent_mut(player) {
+                    p.flags &= !FL_FROZEN;
                 }
-            } else if let Some(v) = eng.ent_mut(id) {
+                if let Some(slot) = player_slot(g, eng, player) {
+                    crate::player::reset_max_speed(g, eng, slot as u8);
+                }
+            }
+            let toggle = crate::entity::UseType::Toggle;
+            crate::targets::use_targets(g, eng, id, Some(id), toggle, 0.0);
+            if let Some(v) = eng.ent_mut(id) {
+                v.avelocity = Vec3::ZERO;
+            }
+            self.on = false;
+            return;
+        };
+        let Some(v) = eng.ent_mut(id) else {
+            return;
+        };
+        let mut look = crate::intro::vec_to_angles(goal - v.origin);
+        look.x = -look.x;
+        if v.angles.y > 360.0 {
+            v.angles.y -= 360.0;
+        }
+        if v.angles.y < 0.0 {
+            v.angles.y += 360.0;
+        }
+        let turn = |from: f32, to: f32| {
+            let mut d = to - from;
+            if d < -180.0 {
+                d += 360.0;
+            }
+            if d > 180.0 {
+                d -= 360.0;
+            }
+            d * 40.0 * frametime
+        };
+        v.avelocity.x = turn(v.angles.x, look.x);
+        v.avelocity.y = turn(v.angles.y, look.y);
+        if v.spawnflags & SF_CAMERA_PLAYER_TAKECONTROL == 0 {
+            v.velocity *= 0.8;
+            if v.velocity.length() < 10.0 {
                 v.velocity = Vec3::ZERO;
             }
         }
-        if let Some(v) = eng.ent_mut(id) {
-            v.nextthink = now + 0.05;
-        }
-    }
-
-    fn restart(&mut self, _g: &mut GameState, eng: &mut EngineApi<'_>, id: EdictId) {
-        self.release_viewer(eng, id);
-        self.active_corner = self.moveto.clone();
-        eng.set_origin(id, self.spawn_origin);
+        v.nextthink = f64::from(now);
+        self.advance(g, eng, id);
     }
 }
 
@@ -1058,7 +1138,7 @@ impl GameEntity for StaticBrush {
             return;
         }
         if let Some(v) = eng.ent_mut(id)
-            && crate::movers::should_toggle(use_type, v.frame as i32 != 0)
+            && use_type.should_toggle(v.frame as i32 != 0)
         {
             v.frame = 1.0 - v.frame;
         }
