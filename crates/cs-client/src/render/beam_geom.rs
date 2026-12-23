@@ -114,23 +114,6 @@ pub struct BeamClock {
 /// The original draws the beams of this many entities at most.
 const MAX_ENTITY_BEAMS: usize = 64;
 
-/// [`entity_beam`] for a caller that does not know how long the last frame took. The picture on
-/// the beam is then `speed * frame_time` further back, and a hologram beam does not fade with the
-/// distance.
-pub fn entity_beam_fx(
-    e: &VisibleEntity,
-    point: &mut dyn FnMut(u16, u8) -> Option<Vec3>,
-    time: f64,
-    out: &mut Vec<FxBeam>,
-) {
-    let clock = BeamClock {
-        time,
-        frame_time: 0.0,
-        view: ViewBasis::from_angles(e.origin - Vec3::X, Vec3::ZERO),
-    };
-    entity_beam(e, point, &clock, out);
-}
-
 /// Appends the beam of an `ET_BEAM` entity: `scale` wide to each side, noise `body / 100`, speed
 /// `animtime`, colour `rendercolor`, brightness as `renderfx` makes it of `renderamt`, sprite
 /// `modelindex`, frame `frame`; it adds to the picture unless it has [`BEAM_FSOLID`].
@@ -369,9 +352,14 @@ mod tests {
     #[test]
     fn sixty_four_entities_have_a_beam_at_most() {
         let mut out = Vec::new();
+        let clock = BeamClock {
+            time: 2.0,
+            frame_time: 0.0,
+            view: ViewBasis::from_angles(Vec3::ZERO, Vec3::ZERO),
+        };
         for _ in 0..70 {
             let e = beam_entity(0, 0, 0);
-            entity_beam_fx(&e, &mut resolver(Vec::new(), false), 2.0, &mut out);
+            entity_beam(&e, &mut resolver(Vec::new(), false), &clock, &mut out);
         }
         assert_eq!(out.len(), 64);
     }

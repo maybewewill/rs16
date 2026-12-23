@@ -192,6 +192,37 @@ pub fn beam_vertices(
     }
 }
 
+/// The box the original looks for in the picture before it draws the beam; `None` for the kinds
+/// it always draws. Of a line it is the box of the two ends (`0x101e9480`), of a ring one around
+/// the circle that is only as high as the noise reaches (`0x101ec460`).
+pub fn cull_box(beam: &FxBeam) -> Option<(Vec3, Vec3)> {
+    let shape = beam.shape.as_ref()?;
+    match shape.kind {
+        BeamKind::Line => Some(line_box(beam.start, beam.end)),
+        BeamKind::Ring => {
+            let delta = beam.end - beam.start;
+            let picture = picture_length(f64::from(delta.length()) * PI);
+            let half = delta * 0.5;
+            let radius = half.length();
+            let reach = Vec3::new(radius, radius, picture * shape.amplitude * 0.125);
+            let center = beam.start + half;
+            Some((center - reach, center + reach))
+        }
+        BeamKind::Torus | BeamKind::Disk | BeamKind::Cylinder | BeamKind::Trail { .. } => None,
+    }
+}
+
+/// The box of two points, 1 unit thick where it would be flat (`0x101e9480`).
+pub fn line_box(start: Vec3, end: Vec3) -> (Vec3, Vec3) {
+    let (mins, mut maxs) = (start.min(end), start.max(end));
+    for axis in 0..3 {
+        if mins[axis] == maxs[axis] {
+            maxs[axis] += 1.0;
+        }
+    }
+    (mins, maxs)
+}
+
 /// `0x101ecb60`.
 fn line(
     beam: &FxBeam,
@@ -573,7 +604,14 @@ mod tests {
             flags: 0x00,
             count: 80,
             picked: [
-                [3_286.786_9, 18_538.387, -1.526_815_4, 1.0, 0.390_705_88, 1.0],
+                [
+                    3_286.786_9,
+                    18_538.387,
+                    -1.526_815_4,
+                    1.0,
+                    0.390_705_88,
+                    1.0,
+                ],
                 [-4163.596, -17_945.182, -23.022_12, 1.0, 0.954_808_5, 1.0],
                 [3290.619, 18_541.623, 21.948_704, 0.0, 0.390_706_06, 1.0],
             ],
@@ -658,6 +696,46 @@ mod tests {
             software_mode: false,
             fog: None,
         }
+    }
+
+    #[test]
+    fn a_line_and_a_ring_have_a_box_to_look_for() {
+        let of = |kind, amplitude| {
+            let shape = BeamShape {
+                kind,
+                flags: 0,
+                amplitude,
+                speed: 0.0,
+                freq: 0.0,
+            };
+            cull_box(&FxBeam {
+                shape: Some(shape),
+                ..FxBeam::flat(
+                    Vec3::new(400.0, 10.0, 5.0),
+                    Vec3::new(0.0, 310.0, 5.0),
+                    1.0,
+                    [1.0; 4],
+                    true,
+                )
+            })
+        };
+        // Flat in z, so 1 unit is added there.
+        let line = (Vec3::new(0.0, 10.0, 5.0), Vec3::new(400.0, 310.0, 6.0));
+        assert_eq!(of(BeamKind::Line, 4.0), Some(line));
+        // 500 long: a radius of 250 around the middle, and `500 * PI / 100 * 4 / 8` high.
+        let (mins, maxs) = of(BeamKind::Ring, 4.0).unwrap();
+        let reach = Vec3::new(250.0, 250.0, 2.5 * std::f32::consts::PI);
+        let center = Vec3::new(200.0, 160.0, 5.0);
+        assert!((mins - (center - reach)).length() < 1e-3, "{mins}");
+        assert!((maxs - (center + reach)).length() < 1e-3, "{maxs}");
+        let trail = BeamKind::Trail {
+            before: None,
+            fade: [1.0; 2],
+        };
+        for kind in [BeamKind::Torus, BeamKind::Disk, BeamKind::Cylinder, trail] {
+            assert_eq!(of(kind, 4.0), None);
+        }
+        assert_eq!(cull_box(&FxBeam::default()), None, "a tracer");
     }
 
     #[test]

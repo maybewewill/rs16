@@ -37,6 +37,8 @@ use glam::Vec3;
 use crate::chase_camera::{ChaseCamera, ChaseTarget, ChaseTrace};
 use crate::grass::{GRASS_SPRITES, GrassField, tuft_color};
 use crate::overview::{DEAD_ICON_SECONDS, MapCamera, MapFrame, MapIcon, MapSprite, MapView};
+use crate::render::beam_geom::{BeamClock, entity_beam};
+use crate::render::beam_shape::{cull_box, line_box};
 use crate::render::decal_renderer::DecalSpawn;
 use crate::render::fx_renderer::{FxBeam, FxPoint};
 use crate::render::lighting::{
@@ -3478,6 +3480,11 @@ impl ViewBuilder {
         }
 
         let mut entity_beams = Vec::new();
+        let beam_clock = BeamClock {
+            time: client_time,
+            frame_time: f64::from(game_step),
+            view: out.scene.view,
+        };
         for e in emitted
             .entities
             .iter()
@@ -3490,15 +3497,16 @@ impl ViewBuilder {
                 eye,
                 entity_time,
             };
-            crate::render::beam_geom::entity_beam_fx(
+            entity_beam(
                 e,
                 &mut |ent, att| self.beam_point(&ctx, ent, att),
-                inputs.now,
+                &beam_clock,
                 &mut entity_beams,
             );
         }
         out.beams.append(&mut entity_beams);
         self.beam_sys.emit_fx(now, &mut out.beams);
+        self.cull_beams(&mut out.beams, &studio_views);
         self.particles.emit_fx(now, &mut out.beams);
         let palette = self.palette;
         self.particles.draw_retail(
@@ -4728,6 +4736,35 @@ impl ViewBuilder {
         }
     }
 
+    /// Finds the pictures each beam is in ([`cull_box`]).
+    fn cull_beams(&mut self, beams: &mut [FxBeam], views: &StudioViews) {
+        if !beams.iter().any(|b| cull_box(b).is_some()) {
+            return;
+        }
+        let views = StudioViews {
+            alone: false,
+            ..*views
+        };
+        let [picture, inset] = views.cameras.map(|c| c.map(|(eye, ..)| eye));
+        if let Some(eye) = picture {
+            self.find_pvs(eye);
+        }
+        let inset_leaves = inset.zip(self.bsp.as_deref()).map(|(eye, bsp)| {
+            let leaves = bsp.decompress_pvs(bsp.find_leaf(eye));
+            (bsp, leaves)
+        });
+        for beam in beams {
+            let Some((mins, maxs)) = cull_box(beam) else {
+                continue;
+            };
+            beam.seen = views.see((mins, maxs));
+            beam.seen[0] &= self.box_in_pvs(mins, maxs);
+            if let Some((bsp, leaves)) = &inset_leaves {
+                beam.seen[1] &= bsp.box_in_pvs(leaves, mins, maxs);
+            }
+        }
+    }
+
     /// `R_LightPoint` from `at`; `entity_light` starts 8 units higher.
     fn light_point(&self, at: Vec3, lightstyles: &[f32; 64]) -> Vec3 {
         self.bsp.as_deref().map_or(Vec3::ONE, |bsp| {
@@ -5358,7 +5395,21 @@ impl ViewBuilder {
     /// Hands a `TE_BEAM*` / `TE_TRACER` to `BeamSystem`, the single owner of beams and tracers
     /// (GAP-152 removed the second, untextured copy that drew every `TE_BEAMPOINTS` /
     /// `TE_TRACER` twice).
+    ///
+    /// The original makes no beam between two points when none of its box could be seen from the
+    /// last picture (`hw.dll` `0x101ea900`), unless the beam stays for good.
     fn spawn_beam_effect(&mut self, ctx: &BeamPointCtx<'_>, time: f64, effect: &TempEffect) {
+        let points = match effect {
+            TempEffect::BeamPoints { start, end, beam } if beam.life != 0 => Some((start, end)),
+            TempEffect::BeamSprite { start, end, .. } => Some((start, end)),
+            _ => None,
+        };
+        if let Some((start, end)) = points {
+            let (mins, maxs) = line_box(*start, *end);
+            if !self.box_in_pvs(mins, maxs) {
+                return;
+            }
+        }
         let mut sys = std::mem::take(&mut self.beam_sys);
         sys.spawn_from_temp_effect(time, effect, &mut |e, a| self.beam_point(ctx, e, a));
         self.beam_sys = sys;
@@ -5981,7 +6032,7 @@ mod tests {
     }
 
     /// A BSP with one wall slab spanning `x in [near, far]` (solid) in an otherwise empty world.
-    fn slab_bsp(near: f32, far: f32) -> cs_assets::bsp::BspMap {
+    pub(super) fn slab_bsp(near: f32, far: f32) -> cs_assets::bsp::BspMap {
         slabs_bsp(&[(near, far)])
     }
 
@@ -10845,5 +10896,109 @@ mod gap_152_view_tests {
         vb.beam_sys.emit_fx(1.0, &mut out);
         assert_eq!(out.len(), 1, "TE_TRACER must be drawn exactly once");
         assert_eq!(out[0].tex, FxTex::Dot);
+    }
+
+    /// A builder on a map of one leaf, which can be seen from inside it or not.
+    fn builder_that_sees(leaf_seen: bool) -> ViewBuilder {
+        let bsp = super::tests::slab_bsp(5000.0, 5100.0);
+        let leaf = bsp.find_leaf(Vec3::ZERO);
+        let mut vb = ViewBuilder::new();
+        vb.pvs = Some((leaf, vec![leaf_seen; bsp.leafs.len()]));
+        vb.set_map_bsp(Some(Arc::new(bsp)));
+        vb
+    }
+
+    #[test]
+    fn a_beam_between_two_points_out_of_view_is_never_made() {
+        let ctx = BeamPointCtx {
+            positions: &[],
+            scene_entities: &[],
+            local: None,
+            eye: Vec3::ZERO,
+            entity_time: 1.0,
+        };
+        let (start, end) = (Vec3::ZERO, Vec3::new(200.0, 0.0, 0.0));
+        let points = |life| TempEffect::BeamPoints {
+            start,
+            end,
+            beam: BeamParams {
+                life,
+                ..beam_params()
+            },
+        };
+        let sprite = TempEffect::BeamSprite {
+            start,
+            end,
+            beam_sprite: 7,
+            end_sprite: 8,
+        };
+        for (effect, seen, beams) in [
+            (points(10), true, 1),
+            (points(10), false, 0),
+            // One that stays for good may come into view.
+            (points(0), false, 1),
+            (sprite.clone(), true, 1),
+            (sprite, false, 0),
+        ] {
+            let mut vb = builder_that_sees(seen);
+            vb.spawn_beam_effect(&ctx, 1.0, &effect);
+            let mut out = Vec::new();
+            vb.beam_sys.emit_fx(1.0, &mut out);
+            assert_eq!(out.len(), beams, "{effect:?}, seen: {seen}");
+        }
+    }
+
+    #[test]
+    fn a_line_is_drawn_in_the_pictures_it_is_in() {
+        use crate::render::beam_shape::{BeamKind, BeamShape};
+        let beam = |kind, x: f32| FxBeam {
+            shape: Some(BeamShape {
+                kind,
+                flags: 0,
+                amplitude: 0.0,
+                speed: 0.0,
+                freq: 0.0,
+            }),
+            ..FxBeam::flat(
+                Vec3::new(x, -50.0, 0.0),
+                Vec3::new(x, 50.0, 0.0),
+                1.0,
+                [1.0; 4],
+                true,
+            )
+        };
+        // The picture looks along +X, the inset back.
+        let camera = |yaw| Some((Vec3::ZERO, Vec3::new(0.0, yaw, 0.0), 90.0, 4.0 / 3.0));
+        let views = StudioViews {
+            cameras: [camera(0.0), camera(180.0)],
+            widescreen_yfov: false,
+            // Beams are cut at the sides also on a server for one player.
+            alone: true,
+        };
+        let drawn = |leaf_seen, views: &StudioViews| {
+            let mut beams = vec![
+                beam(BeamKind::Line, 500.0),
+                beam(BeamKind::Ring, -500.0),
+                beam(BeamKind::Torus, -500.0),
+                FxBeam::default(),
+            ];
+            builder_that_sees(leaf_seen).cull_beams(&mut beams, views);
+            beams.iter().map(|b| b.seen).collect::<Vec<_>>()
+        };
+        let both = [true; 2];
+        assert_eq!(
+            drawn(true, &views),
+            [[true, false], [false, true], both, both]
+        );
+        // The inset has its own leaves; here the map has no table, so it sees all of them.
+        assert_eq!(
+            drawn(false, &views),
+            [[false; 2], [false, true], both, both]
+        );
+        let beside = StudioViews {
+            cameras: [camera(90.0), None],
+            ..views
+        };
+        assert_eq!(drawn(true, &beside), [[false; 2], [false; 2], both, both]);
     }
 }

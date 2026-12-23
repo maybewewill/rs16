@@ -57,10 +57,11 @@ fn weather_quads(
     view_angles: Vec3,
 ) -> Vec<SpriteQuad> {
     let (mut weather, mut rng) = (Weather::default(), FxRandom::new(1));
+    let leaves = map.decompress_pvs(map.find_leaf(eye));
     let world = MapWeather {
         world: collision,
         contents: &|at| collision.point_contents(at, Hull::Point),
-        box_in_pvs: &|_, _| true,
+        box_in_pvs: &|mins, maxs| map.box_in_pvs(&leaves, mins, maxs),
     };
     for i in 0..(seconds * 100.0) as u32 {
         let frame = WeatherFrame {
@@ -75,6 +76,10 @@ fn weather_quads(
             splash_frames: 14,
         };
         weather.step(&frame, &mut rng, &world);
+    }
+    for (i, name) in WEATHER_SPRITES.iter().enumerate() {
+        let count = weather.quads().iter().filter(|q| q.sprite == i).count();
+        eprintln!("{name}: {count}");
     }
     let light = |at: Vec3| {
         map.entity_light(at - Vec3::Z * 8.0, false, Vec3::ZERO, None, &[1.0; 64])

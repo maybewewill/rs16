@@ -950,7 +950,7 @@ impl StudioModel {
         self.evaluate_bones_into(
             params,
             prev_seq_blending,
-            Vec3::ONE,
+            &mut |root| root,
             &mut PoseScratch::default(),
             &mut world,
         );
@@ -964,13 +964,13 @@ impl StudioModel {
     /// `prev_seq_blending` is what `prev_sequence` is blended with, `params.blending` if `None`.
     /// A player always uses the current one: `0x1004aed0` writes it to both places.
     ///
-    /// `root_scale` stretches the axes of the bones without a parent (`StudioFxTransform`), and
-    /// with them all that hangs on them.
+    /// `root_fx` changes the matrix of each bone without a parent (`StudioFxTransform`), and with
+    /// it all that hangs on that bone.
     pub fn evaluate_bones_into(
         &self,
         params: &BoneEvalParams,
         prev_seq_blending: Option<[u8; 2]>,
-        root_scale: Vec3,
+        root_fx: &mut dyn FnMut(Mat4) -> Mat4,
         scratch: &mut PoseScratch,
         world: &mut [Mat4],
     ) -> usize {
@@ -1019,7 +1019,7 @@ impl StudioModel {
             world[i] = if bone.parent >= 0 && (bone.parent as usize) < i {
                 world[bone.parent as usize] * local
             } else {
-                local * Mat4::from_scale(root_scale)
+                root_fx(local)
             };
         }
         n
@@ -1173,7 +1173,7 @@ impl StudioModel {
             parent,
             parent_bones,
             &BoneEvalParams::default(),
-            Vec3::ONE,
+            &mut |root| root,
             &mut PoseScratch::default(),
             &mut world,
         );
@@ -1184,13 +1184,13 @@ impl StudioModel {
     /// a player (`StudioMergeBones`, `client.dll` `0x10067d70`), and their number. A bone takes
     /// the matrix of the bone of `parent` with its name; the others move by the sequence of this
     /// model, which `params.sequence` and `params.frame` name. Only its first blend counts.
-    /// `root_scale` is for the bones without a parent: see [`StudioModel::evaluate_bones_into`].
+    /// `root_fx` is for the bones without a parent: see [`StudioModel::evaluate_bones_into`].
     pub fn merge_bones_into(
         &self,
         parent: &StudioModel,
         parent_bones: &[Mat4],
         params: &BoneEvalParams,
-        root_scale: Vec3,
+        root_fx: &mut dyn FnMut(Mat4) -> Mat4,
         scratch: &mut PoseScratch,
         world: &mut [Mat4],
     ) -> usize {
@@ -1211,7 +1211,7 @@ impl StudioModel {
                 if bone.parent >= 0 && (bone.parent as usize) < i {
                     world[bone.parent as usize] * local
                 } else {
-                    local * Mat4::from_scale(root_scale)
+                    root_fx(local)
                 }
             };
         }
@@ -2666,7 +2666,7 @@ mod tests {
                                 controller: [controller; 4],
                                 ..BoneEvalParams::default()
                             },
-                            Vec3::ONE,
+                            &mut |root| root,
                             &mut PoseScratch::default(),
                             &mut moved,
                         );
@@ -2703,7 +2703,7 @@ mod tests {
             Mat4::from_translation(Vec3::Y),
             Mat4::from_translation(Vec3::new(5.0, 6.0, 7.0)),
         ];
-        let merge = |sequence, frame, root_scale| {
+        let merge = |sequence, frame, stretch| {
             let mut world = [Mat4::IDENTITY; 3];
             let params = BoneEvalParams {
                 sequence,
@@ -2713,8 +2713,8 @@ mod tests {
                 ..BoneEvalParams::default()
             };
             let scratch = &mut PoseScratch::default();
-            let n =
-                weapon.merge_bones_into(&player, &hand, &params, root_scale, scratch, &mut world);
+            let mut fx = |root| root * Mat4::from_scale(stretch);
+            let n = weapon.merge_bones_into(&player, &hand, &params, &mut fx, scratch, &mut world);
             assert_eq!(n, 3);
             world
         };
@@ -2740,7 +2740,7 @@ mod tests {
         mdl.evaluate_bones_into(
             &BoneEvalParams::default(),
             None,
-            Vec3::new(1.0, 2.0, 1.0),
+            &mut |root| root * Mat4::from_scale(Vec3::new(1.0, 2.0, 1.0)),
             &mut PoseScratch::default(),
             &mut world,
         );

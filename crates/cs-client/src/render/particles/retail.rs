@@ -757,6 +757,7 @@ pub fn streak_beam(s: &Streak, now: f64, tracer: &TracerParams) -> FxBeam {
         entity: false,
         solid: false,
         shape: None,
+        seen: [true; 2],
     }
 }
 

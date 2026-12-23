@@ -70,8 +70,8 @@ use crate::render::mdl_renderer::{DEFAULT_SKY_VEC, MdlPassParams, MdlRenderer, S
 #[cfg(feature = "rtx")]
 use crate::render::rtx::{RtxConfig, RtxFrameParams, RtxRenderer};
 use crate::render::scene::{
-    DrawLists, FramePass, FxFadeTracker, ModelKind, ModelRegistry, SceneFrame, StudioDraw,
-    TransDraw, ViewBasis, build_pass_draw_lists,
+    DrawLists, FramePass, ModelKind, ModelRegistry, SceneFrame, StudioDraw, TransDraw, ViewBasis,
+    build_pass_draw_lists,
 };
 use crate::render::skybox::SkyboxRenderer;
 use crate::render::sprite_renderer::{SpritePassParams, SpriteRenderer};
@@ -485,7 +485,6 @@ pub struct Renderer {
     models: ModelRegistry,
     /// Entities of the scene API for the next frame; `None` draws the world alone.
     entity_scene: Option<SceneFrame>,
-    fx_fade_tracker: FxFadeTracker,
     loaded_map: Option<BspMap>,
     world_collision: Option<WorldCollision>,
     map_wave_height: f32,
@@ -932,7 +931,6 @@ impl Renderer {
             sprites,
             models: ModelRegistry::default(),
             entity_scene: None,
-            fx_fade_tracker: FxFadeTracker::default(),
             surface_format: config_format,
             present_tex: None,
             picture_kept: false,
@@ -1175,7 +1173,6 @@ impl Renderer {
         self.decals.clear();
         let lightmap = self.bsp.lightmap_texture_view();
         self.decals.set_map(&self.device, map, lightmap.as_ref());
-        self.fx_fade_tracker.clear();
         self.map_wave_height = extract_map_wave_height(map);
         let (sky_vec, sky_color) = extract_map_sky_lighting(map);
         self.sky_vec = sky_vec;
@@ -1202,7 +1199,6 @@ impl Renderer {
         self.bsp.clear_map();
         self.decals.clear();
         self.decals.clear_map();
-        self.fx_fade_tracker.clear();
         self.map_wave_height = 0.0;
         self.sky_vec = DEFAULT_SKY_VEC;
         self.sky_color = None;
@@ -1924,11 +1920,6 @@ impl Renderer {
         let mut prepared_scene_studio = None;
         let mut prepared_sprites = None;
 
-        let fade_tracker = if inset_pass {
-            None
-        } else {
-            Some(&mut self.fx_fade_tracker)
-        };
         let pass = if inset_pass {
             FramePass::Inset
         } else {
@@ -1945,9 +1936,10 @@ impl Renderer {
             Some(frame) if !inset_pass => frame.view,
             _ => camera_view,
         };
-        let mut draw_lists: Option<DrawLists> = self.entity_scene.as_ref().map(|frame| {
-            build_pass_draw_lists(frame, &self.models, fade_tracker, &scene_view, pass)
-        });
+        let mut draw_lists: Option<DrawLists> = self
+            .entity_scene
+            .as_ref()
+            .map(|frame| build_pass_draw_lists(frame, &self.models, &scene_view, pass));
         self.bsp.set_skip_submodels(draw_lists.is_some());
 
         let filter_mode = settings.texture_mode;
@@ -2310,6 +2302,7 @@ impl Renderer {
                 &fx_params,
                 scene.beams,
                 scene.points,
+                pass,
             );
         }
 

@@ -26,11 +26,11 @@ use cs_client::render::mdl_renderer::MdlRenderer;
 use cs_client::render::particles::{BeamSystem, ParticleSystem};
 use cs_client::render::render_offscreen_rgba;
 use cs_client::render::scene::{
-    EntRenderMode, FxFadeTracker, ModelRegistry, RENDERFX_CLAMP_MIN_SCALE, RENDERFX_DISTORT,
-    RENDERFX_EXPLODE, RENDERFX_FADE_FAST, RENDERFX_FADE_SLOW, RENDERFX_FLICKER_FAST,
-    RENDERFX_GLOW_SHELL, RENDERFX_HOLOGRAM, RENDERFX_LIGHT_MULTIPLIER, RENDERFX_PULSE_FAST_WIDE,
-    RENDERFX_SOLID_FAST, RENDERFX_STROBE_FAST, RenderEntity, SceneFrame, ViewBasis,
-    build_draw_lists_tracked, fx_blend, glow_blend,
+    EntRenderMode, ModelRegistry, RENDERFX_CLAMP_MIN_SCALE, RENDERFX_DISTORT, RENDERFX_EXPLODE,
+    RENDERFX_FADE_FAST, RENDERFX_FADE_SLOW, RENDERFX_FLICKER_FAST, RENDERFX_GLOW_SHELL,
+    RENDERFX_HOLOGRAM, RENDERFX_LIGHT_MULTIPLIER, RENDERFX_PULSE_FAST_WIDE, RENDERFX_SOLID_FAST,
+    RENDERFX_STROBE_FAST, RenderEntity, SceneFrame, ViewBasis, build_draw_lists, fx_blend,
+    glow_blend,
 };
 use cs_client::render::skybox::SkyboxRenderer;
 use cs_client::render::sprite_renderer::SpriteRenderer;
@@ -380,7 +380,7 @@ fn rendermodes_blend_and_alpha_sorting() {
         entities: vec![solid_ent, trans_near, color_ent, add_far],
         shadows: Vec::new(),
     };
-    let lists = build_draw_lists_tracked(&frame, &reg, None);
+    let lists = build_draw_lists(&frame, &reg);
     assert_eq!(lists.studio.len(), 4);
     assert!(
         lists
@@ -397,12 +397,11 @@ fn rendermodes_blend_and_alpha_sorting() {
 }
 
 #[test]
-fn renderfx_all_modes_and_fade_tracker() {
+fn renderfx_all_modes_and_fades_that_take_one_step() {
     let reg = ModelRegistry::from_precache(&["", "maps/test.bsp", "*1", "models/p.mdl"]);
     let h_mdl = reg.resolve(3).unwrap();
     let view = ViewBasis::from_angles(Vec3::ZERO, Vec3::ZERO);
 
-    let mut tracker = FxFadeTracker::default();
     let mut fade_ent = RenderEntity::new(10, h_mdl, Vec3::new(100.0, 0.0, 0.0));
     fade_ent.rendermode = EntRenderMode::TransTexture;
     fade_ent.renderfx = RENDERFX_FADE_FAST;
@@ -445,7 +444,7 @@ fn renderfx_all_modes_and_fade_tracker() {
         entities: all_entities,
         shadows: Vec::new(),
     };
-    let lists0 = build_draw_lists_tracked(&frame0, &reg, Some(&mut tracker));
+    let lists0 = build_draw_lists(&frame0, &reg);
     assert!(
         lists0.studio.len() >= 8,
         "expected >= 8 visible renderfx draws, got {}",
@@ -488,7 +487,7 @@ fn renderfx_all_modes_and_fade_tracker() {
         entities: vec![fade_ent, solid_ent],
         shadows: Vec::new(),
     };
-    let lists1 = build_draw_lists_tracked(&frame1, &reg, Some(&mut tracker));
+    let lists1 = build_draw_lists(&frame1, &reg);
     let fade_1 = lists1
         .studio
         .iter()
@@ -501,8 +500,10 @@ fn renderfx_all_modes_and_fade_tracker() {
         .find(|s| s.renderfx == RENDERFX_SOLID_FAST)
         .unwrap()
         .blend;
-    assert!(fade_1 < fade_0);
-    assert!(solid_1 > solid_0);
+    // hw.dll `0x101ad510` steps `curstate.renderamt` by 4, and `0x1019dec0` copies the state of
+    // the server over it in the next frame: the model stays one step away from it.
+    assert_eq!([fade_0, fade_1], [196.0 / 255.0; 2]);
+    assert_eq!([solid_0, solid_1], [24.0 / 255.0; 2]);
 }
 
 #[test]
@@ -523,7 +524,7 @@ fn sprites_all_orientations_and_glow_occlusion() {
         entities: vec![spr_glow],
         shadows: Vec::new(),
     };
-    let lists = build_draw_lists_tracked(&frame, &reg, None);
+    let lists = build_draw_lists(&frame, &reg);
     assert_eq!(lists.studio.len(), 0);
     assert_eq!(lists.sprites.len(), 1);
 

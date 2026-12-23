@@ -13,7 +13,6 @@
 //! `R_DrawBrushModel`), `ref/gl/gl_sprite.c` (`R_DrawSpriteModel`, `R_SpriteGlowBlend`).
 //! The Valve HLSDK is read-for-behaviour only and nothing is ported from it.
 
-use std::collections::HashMap;
 use std::ops::Range;
 
 use cs_assets::spr::SpriteType;
@@ -430,54 +429,20 @@ pub fn studio_matrix(origin: Vec3, angles: Vec3, scale: f32, player: bool) -> Ma
     entity_matrix(origin, Vec3::new(pitch, angles.y, angles.z), s)
 }
 
-/// Tracks stateful fade-in/fade-out `renderfx` ramps (`FadeSlow`, `FadeFast`, `SolidSlow`, `SolidFast`).
-#[derive(Debug, Clone, Default)]
-pub struct FxFadeTracker {
-    entries: HashMap<u16, (u8, f32, f32)>, // entity -> (last_fx, start_time, base_amt)
-}
-
-impl FxFadeTracker {
-    pub fn clear(&mut self) {
-        self.entries.clear();
-    }
-
-    pub fn eval_fade(&mut self, entity: u16, fx: u8, base_amt: i32, time: f32) -> i32 {
-        let is_fade = matches!(
-            fx,
-            RENDERFX_FADE_SLOW | RENDERFX_FADE_FAST | RENDERFX_SOLID_SLOW | RENDERFX_SOLID_FAST
-        );
-        if !is_fade {
-            self.entries.remove(&entity);
-            return base_amt;
-        }
-        let entry = self
-            .entries
-            .entry(entity)
-            .or_insert((fx, time, base_amt as f32));
-        if entry.0 != fx {
-            *entry = (fx, time, base_amt as f32);
-        }
-        let elapsed = (time - entry.1).max(0.0);
-        match fx {
-            RENDERFX_FADE_SLOW => (entry.2 - elapsed * 25.0).clamp(0.0, 255.0) as i32,
-            RENDERFX_FADE_FAST => (entry.2 - elapsed * 100.0).clamp(0.0, 255.0) as i32,
-            RENDERFX_SOLID_SLOW => (entry.2 + elapsed * 25.0).clamp(0.0, 255.0) as i32,
-            RENDERFX_SOLID_FAST => (entry.2 + elapsed * 100.0).clamp(0.0, 255.0) as i32,
-            _ => base_amt,
-        }
-    }
-}
-
-/// `RANDOM_LONG( -32, 31 )` of `CL_FxBlend`'s distort and hologram cases, made a pure function
-/// of the entity and the frame time (the engine draws from its global generator).
-fn fx_jitter(index: u16, time: f32) -> i32 {
+/// A number for the entity that is new in every frame. The original takes the random numbers of
+/// its effects from one generator for everything.
+pub(crate) fn fx_seed(index: u16, time: f32) -> u64 {
     let mut x = (u64::from(index) << 32) ^ u64::from(time.to_bits()) ^ 0x9E37_79B9_7F4A_7C15;
     x ^= x >> 33;
     x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
     x ^= x >> 33;
     x = x.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
-    x ^= x >> 33;
-    (x % 64) as i32 - 32
+    x ^ (x >> 33)
+}
+
+/// `RANDOM_LONG( -32, 31 )` of `CL_FxBlend`'s distort and hologram cases.
+fn fx_jitter(index: u16, time: f32) -> i32 {
+    (fx_seed(index, time) % 64) as i32 - 32
 }
 
 /// The clock the world and sprite animations run on: the scene's `cl.time` (it stands still
@@ -488,16 +453,15 @@ pub fn effective_render_time(scene_time: Option<f32>, wall_clock: f32) -> f32 {
         .unwrap_or(wall_clock)
 }
 
-/// Port of hw.dll `CL_FxBlend` (`0x101ad510`), returning 0..=255 blend with optional fade
-/// tracking. `time` is `cl.time`. Like the original every result is clamped to `0..=255`;
-/// `kRenderFxNoDissipation` (14), `kRenderFxExplode` (18) and the other values the switch does
-/// not list fall to the default case and keep the entity's own `renderamt`.
-pub fn fx_blend_tracked(
-    e: &RenderEntity,
-    time: f32,
-    view: &ViewBasis,
-    tracker: Option<&mut FxFadeTracker>,
-) -> i32 {
+/// `CL_FxBlend` (`hw.dll` `0x101ad510`): how strongly the entity is drawn, and the `renderamt` it
+/// has from then on in this frame, both `0..=255`. `time` is `cl.time`.
+///
+/// The fades (5 to 8) take one step away from the amount of the server, distort and hologram set
+/// it to 180. None of that lasts: `CL_LinkPacketEntities` (`0x1019dec0`) puts the state from the
+/// server back in every frame, so a fade never gets further than the first step.
+/// `kRenderFxNoDissipation` (14), `kRenderFxExplode` (18) and the other values the switch does not
+/// list keep the entity's own `renderamt`.
+pub fn fx_blend_amount(e: &RenderEntity, time: f32, view: &ViewBasis) -> (i32, i32) {
     let amt = i32::from(e.renderamt);
     let offset = f32::from(e.index) * 363.0;
     let t = f64::from(time);
@@ -506,18 +470,19 @@ pub fn fx_blend_tracked(
         ((f64::from(amt) + scale * (t * speed + off).sin()) as i32).clamp(0, 255)
     };
     let gate = |v: f64| if (v as i32) < 0 { 0 } else { amt };
-    match e.renderfx {
+    let step = |by: i32| {
+        let amt = (amt + by).clamp(0, 255);
+        (amt, amt)
+    };
+    let blend = match e.renderfx {
+        RENDERFX_FADE_SLOW => return step(-1),
+        RENDERFX_FADE_FAST => return step(-4),
+        RENDERFX_SOLID_SLOW => return step(1),
+        RENDERFX_SOLID_FAST => return step(4),
         RENDERFX_PULSE_SLOW_WIDE => pulse(64.0, 2.0),
         RENDERFX_PULSE_FAST_WIDE => pulse(64.0, 8.0),
         RENDERFX_PULSE_SLOW => pulse(16.0, 2.0),
         RENDERFX_PULSE_FAST => pulse(16.0, 8.0),
-        RENDERFX_FADE_SLOW | RENDERFX_FADE_FAST | RENDERFX_SOLID_SLOW | RENDERFX_SOLID_FAST => {
-            if let Some(tr) = tracker {
-                tr.eval_fade(e.index, e.renderfx, amt, time)
-            } else {
-                amt
-            }
-        }
         RENDERFX_STROBE_SLOW => gate(20.0 * (t * 4.0 + off).sin()),
         RENDERFX_STROBE_FAST => gate(20.0 * (t * 16.0 + off).sin()),
         RENDERFX_STROBE_FASTER => gate(20.0 * (t * 36.0 + off).sin()),
@@ -538,16 +503,18 @@ pub fn fx_blend_tracked(
                 } else {
                     ((1.0 - (dist - 100.0) * 0.0025) * 180.0) as i32
                 };
-                (base + fx_jitter(e.index, time)).clamp(0, 255)
+                let blend = (base + fx_jitter(e.index, time)).clamp(0, 255);
+                return (blend, 180);
             }
         }
         _ => amt,
-    }
+    };
+    (blend, amt)
 }
 
-/// Port of `CL_FxBlend` (`ref/gl/gl_rmain.c`), stateless snapshot variant.
+/// How strongly the entity is drawn: the first half of [`fx_blend_amount`].
 pub fn fx_blend(e: &RenderEntity, time: f32, view: &ViewBasis) -> i32 {
-    fx_blend_tracked(e, time, view, None)
+    fx_blend_amount(e, time, view).0
 }
 
 /// What hw.dll's glow-sprite block (`R_DrawTransEntitiesOnList`, `0x101fa870`) makes of the
@@ -1165,14 +1132,9 @@ pub fn render_color(c: [u8; 3]) -> [f32; 3] {
     }
 }
 
-/// Split the frame's entities into draw lists (`hw.dll` `0x10244130`, `0x101fa870`), updating
-/// stateful per-entity fade ramps when a [`FxFadeTracker`] is provided.
-pub fn build_draw_lists_tracked(
-    scene: &SceneFrame,
-    registry: &ModelRegistry,
-    tracker: Option<&mut FxFadeTracker>,
-) -> DrawLists {
-    build_pass_draw_lists(scene, registry, tracker, &scene.view, FramePass::Picture)
+/// Split the frame's entities into draw lists (`hw.dll` `0x10244130`, `0x101fa870`).
+pub fn build_draw_lists(scene: &SceneFrame, registry: &ModelRegistry) -> DrawLists {
+    build_pass_draw_lists(scene, registry, &scene.view, FramePass::Picture)
 }
 
 /// The two pictures of a frame, in the order of [`RenderEntity::seen`].
@@ -1182,13 +1144,12 @@ pub enum FramePass {
     Inset,
 }
 
-/// [`build_draw_lists_tracked`] for one picture seen from `view`. A studio model that is not in
+/// [`build_draw_lists`] for one picture seen from `view`. A studio model that is not in
 /// view in that picture is left out, with its shadow and the weapon it holds (`hw.dll`
 /// `0x101f1ab0`).
 pub fn build_pass_draw_lists(
     scene: &SceneFrame,
     registry: &ModelRegistry,
-    mut tracker: Option<&mut FxFadeTracker>,
     view: &ViewBasis,
     pass: FramePass,
 ) -> DrawLists {
@@ -1204,18 +1165,16 @@ pub fn build_pass_draw_lists(
         let Some(entry) = registry.get(e.model) else {
             continue;
         };
-        let (blend, amt) = if e.rendermode.is_opaque() {
-            (1.0, 1.0)
+        // An opaque entity keeps its amount: a glow shell is `renderamt * 0.05` thick.
+        let (blend, renderamt) = if e.rendermode.is_opaque() {
+            (255, i32::from(e.renderamt))
         } else {
-            let b = fx_blend_tracked(e, scene.time, view, tracker.as_deref_mut());
-            if b <= 0 {
-                continue;
-            }
-            (
-                b.clamp(0, 255) as f32 / 255.0,
-                f32::from(e.renderamt) / 255.0,
-            )
+            fx_blend_amount(e, scene.time, view)
         };
+        if blend == 0 {
+            continue;
+        }
+        let (blend, amt) = (blend as f32 / 255.0, renderamt as f32 / 255.0);
         let solid = e.rendermode.is_opaque();
         let distance_sq = if matches!(entry.kind, ModelKind::Brush(_))
             && e.rendermode == EntRenderMode::TransAlpha
@@ -1247,8 +1206,8 @@ pub fn build_pass_draw_lists(
                 }
             }
             ModelKind::Studio if !e.seen[pass] => {}
-            // The original looks at the plain amount here, not at what the effect makes of it.
-            ModelKind::Studio if !solid && e.renderamt == 0 => {}
+            // The original looks at the amount here, not at how strongly it is drawn.
+            ModelKind::Studio if !solid && renderamt == 0 => {}
             ModelKind::Studio => lists.studio.push(StudioDraw {
                 entity_index: e.index,
                 model: e.model,
@@ -1392,11 +1351,6 @@ pub fn build_pass_draw_lists(
         lists.push_trans(TransDraw::Sprite(first_particle..lists.sprites.len()));
     }
     lists
-}
-
-/// Stateless wrapper around [`build_draw_lists_tracked`].
-pub fn build_draw_lists(scene: &SceneFrame, registry: &ModelRegistry) -> DrawLists {
-    build_draw_lists_tracked(scene, registry, None)
 }
 
 #[cfg(test)]
@@ -1762,7 +1716,7 @@ mod tests {
             ],
         };
         let drawn = |pass| {
-            let l = build_pass_draw_lists(&scene, &r, None, &scene.view, pass);
+            let l = build_pass_draw_lists(&scene, &r, &scene.view, pass);
             assert_eq!(l.solid_brush.len(), 1);
             assert!(l.studio.iter().all(|d| d.attached == Some(weapon)));
             let models: Vec<u16> = l.studio.iter().map(|d| d.entity_index).collect();
@@ -1791,7 +1745,7 @@ mod tests {
         };
         let from = |x: f32| {
             let eye = ViewBasis::from_angles(Vec3::X * x, Vec3::ZERO);
-            let l = build_pass_draw_lists(&scene, &r, None, &eye, FramePass::Inset);
+            let l = build_pass_draw_lists(&scene, &r, &eye, FramePass::Inset);
             l.sprites.iter().map(|d| d.origin.x).collect::<Vec<_>>()
         };
         assert_eq!(from(0.0), [200.0, 100.0]);
@@ -2023,6 +1977,64 @@ mod tests {
             let v = fx_blend(&e, step as f32 * 0.013, &view());
             assert!((0..=255).contains(&v));
         }
+    }
+
+    #[test]
+    fn an_effect_changes_the_amount_for_one_frame() {
+        let r = registry();
+        let mut e = RenderEntity::new(1, r.resolve(5).unwrap(), Vec3::X * 50.0);
+        let mut amounts = |fx: u8, amt: u8| {
+            (e.renderfx, e.renderamt) = (fx, amt);
+            fx_blend_amount(&e, 4.0, &view())
+        };
+        // hw.dll `0x101ad510`: the fades write their step back and stop at the ends.
+        for (fx, amt, want) in [
+            (RENDERFX_FADE_SLOW, 100, 99),
+            (RENDERFX_FADE_SLOW, 0, 0),
+            (RENDERFX_FADE_FAST, 100, 96),
+            (RENDERFX_FADE_FAST, 3, 0),
+            (RENDERFX_SOLID_SLOW, 0, 1),
+            (RENDERFX_SOLID_SLOW, 255, 255),
+            (RENDERFX_SOLID_FAST, 0, 4),
+            (RENDERFX_SOLID_FAST, 252, 255),
+        ] {
+            assert_eq!(amounts(fx, amt), (want, want), "renderfx {fx} of {amt}");
+        }
+        for fx in [RENDERFX_DISTORT, RENDERFX_HOLOGRAM] {
+            let (blend, amt) = amounts(fx, 0);
+            assert!((148..=211).contains(&blend) && amt == 180, "{blend} {amt}");
+        }
+        assert_eq!(amounts(RENDERFX_PULSE_SLOW, 100).1, 100);
+        e.origin = -Vec3::X;
+        assert_eq!(fx_blend_amount(&e, 4.0, &view()).1, 100);
+    }
+
+    /// The studio models with an amount of 0 are looked for after the effect (`0x101fa870`), and
+    /// an opaque one keeps the thickness of its glow shell.
+    #[test]
+    fn the_amount_of_a_model_is_the_one_its_effect_left() {
+        let r = ModelRegistry::from_precache(&["", "maps/t.bsp", "models/a.mdl"]);
+        let model = r.resolve(2).unwrap();
+        let drawn = |fx: u8, amt: u8, mode: EntRenderMode| {
+            let mut e = RenderEntity::new(1, model, Vec3::X * 50.0);
+            (e.renderfx, e.renderamt, e.rendermode) = (fx, amt, mode);
+            let scene = SceneFrame {
+                quads: Vec::new(),
+                time: 4.0,
+                view: view(),
+                entities: vec![e],
+                shadows: Vec::new(),
+            };
+            let lists = build_draw_lists(&scene, &r);
+            lists.studio.first().map(|d| (d.renderamt * 255.0).round())
+        };
+        let glass = EntRenderMode::TransTexture;
+        assert_eq!(drawn(0, 0, glass), None);
+        assert_eq!(drawn(RENDERFX_SOLID_FAST, 0, glass), Some(4.0));
+        assert_eq!(drawn(RENDERFX_HOLOGRAM, 0, glass), Some(180.0));
+        assert_eq!(drawn(RENDERFX_FADE_FAST, 4, glass), None);
+        let shell = drawn(RENDERFX_GLOW_SHELL, 16, EntRenderMode::Normal);
+        assert_eq!(shell, Some(16.0));
     }
 
     #[test]
@@ -2360,11 +2372,15 @@ mod tests {
             trans_of(vec![cloud, solid, see_through(3, glass, 100.0)], 0.0),
             [Sprite(0..1), Brush(0..1), Sprite(1..2)]
         );
-        // A model without any opacity is left out, whatever its render effect.
+        // A model without any opacity is left out, also when a pulse would show it; but distort
+        // and hologram give it one (hw.dll `0x101ad510` writes 180 before `0x101fa870` looks).
         let mut faint = see_through(1, model, 100.0);
         faint.renderamt = 0;
+        faint.renderfx = RENDERFX_PULSE_SLOW;
+        assert!(fx_blend(&faint, 1.5, &view()) > 0);
+        assert_eq!(trans_of(vec![faint.clone()], 1.5), []);
         faint.renderfx = RENDERFX_HOLOGRAM;
-        assert_eq!(trans_of(vec![faint], 0.0), []);
+        assert_eq!(trans_of(vec![faint], 1.5), [Studio(0..1)]);
     }
 
     #[test]

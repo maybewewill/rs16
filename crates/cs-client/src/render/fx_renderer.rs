@@ -14,7 +14,7 @@ use wgpu::util::DeviceExt;
 
 use crate::render::beam_shape::{BeamShape, BeamVertex, beam_vertices};
 use crate::render::lighting::{TextureFilterMode, create_sampler, upload_rgba_texture_mipmapped};
-use crate::render::scene::ModelRegistry;
+use crate::render::scene::{FramePass, ModelRegistry};
 use crate::render::sprite_renderer::sprite_texels;
 
 #[repr(C)]
@@ -89,6 +89,8 @@ pub struct FxBeam {
     pub solid: bool,
     /// What the engine makes the outline of; `color_end`, `v0` and `v1` mean nothing then.
     pub shape: Option<BeamShape>,
+    /// The pictures it is drawn in, in the order of [`FramePass`].
+    pub seen: [bool; 2],
 }
 
 impl FxBeam {
@@ -108,6 +110,7 @@ impl FxBeam {
             entity: false,
             solid: false,
             shape: None,
+            seen: [true; 2],
         }
     }
 }
@@ -656,6 +659,7 @@ impl FxRenderer {
         params: &FxDrawParams,
         beams: &[FxBeam],
         points: &[FxPoint],
+        pass: FramePass,
     ) {
         self.sync_gamma(GoldSrcGammaConfig {
             gamma: params.gamma,
@@ -665,7 +669,7 @@ impl FxRenderer {
         let mut items: Vec<FxItem> = Vec::with_capacity(beams.len() + points.len());
         let mut prims: Vec<FxPrim> = Vec::with_capacity(beams.len() + points.len());
 
-        for b in beams {
+        for b in beams.iter().filter(|b| b.seen[pass as usize]) {
             let tex = match (b.tex, vfs) {
                 (FxTex::White, _) | (_, None) => (0, 0),
                 (FxTex::Dot, Some(vfs)) => self
@@ -1127,6 +1131,12 @@ mod tests {
             ..green
         };
         assert_eq!(show(&[red, temp], &[]), [true, false, false]);
+        // One that is only in the inset.
+        let inset = FxBeam {
+            seen: [false, true],
+            ..red
+        };
+        assert_eq!(show(&[inset, green], &[]), [false, true, false]);
 
         // The disc is a quarter of the side up and to the right of the particle.
         let dot = |x: f32| FxPoint {

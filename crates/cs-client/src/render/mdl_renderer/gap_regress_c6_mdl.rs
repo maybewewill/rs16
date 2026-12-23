@@ -166,7 +166,7 @@ fn gap_123_mdl_renderer_eval_bones_into_controller_slots_and_deg_to_rad_no_rot_s
         prev_sequence: None,
     };
     let mut scratch = BoneEvalScratch::new();
-    let count = scratch.evaluate(&mdl, &params, None, Vec3::ONE);
+    let count = scratch.evaluate(&mdl, &params, None, &mut |root| root);
     assert_eq!(count, 6);
 
     // Spine slots 0..4 must each rotate by their own slot's full radian angle (15, 30, 45, 60 deg),
@@ -232,7 +232,7 @@ fn gap_123_mdl_renderer_eval_bones_into_controller_slots_and_deg_to_rad_no_rot_s
                 ..BoneEvalParams::default()
             },
             None,
-            Vec3::ONE,
+            &mut |root| root,
         );
         s_hi.evaluate(
             &urban,
@@ -241,7 +241,7 @@ fn gap_123_mdl_renderer_eval_bones_into_controller_slots_and_deg_to_rad_no_rot_s
                 ..BoneEvalParams::default()
             },
             None,
-            Vec3::ONE,
+            &mut |root| root,
         );
         let jaw_angle = Quat::from_mat4(&s_lo.bones[jaw_idx])
             .angle_between(Quat::from_mat4(&s_hi.bones[jaw_idx]))
@@ -265,7 +265,7 @@ fn gap_123_mdl_renderer_eval_bones_into_controller_slots_and_deg_to_rad_no_rot_s
                     ..BoneEvalParams::default()
                 },
                 None,
-                Vec3::ONE,
+                &mut |root| root,
             );
             s_hi.evaluate(
                 &hostage,
@@ -274,7 +274,7 @@ fn gap_123_mdl_renderer_eval_bones_into_controller_slots_and_deg_to_rad_no_rot_s
                     ..BoneEvalParams::default()
                 },
                 None,
-                Vec3::ONE,
+                &mut |root| root,
             );
             let head_span = Quat::from_mat4(&s_lo.bones[head_idx])
                 .angle_between(Quat::from_mat4(&s_hi.bones[head_idx]))
@@ -357,8 +357,8 @@ fn gap_126_mdl_renderer_eval_bones_into_prev_sequence_masked_to_upper_body_when_
     };
     let mut s_no_prev = BoneEvalScratch::new();
     let mut s_with_prev = BoneEvalScratch::new();
-    s_no_prev.evaluate(&mdl, &p_gait_no_prev, None, Vec3::ONE);
-    s_with_prev.evaluate(&mdl, &p_gait_with_prev, None, Vec3::ONE);
+    s_no_prev.evaluate(&mdl, &p_gait_no_prev, None, &mut |root| root);
+    s_with_prev.evaluate(&mdl, &p_gait_with_prev, None, &mut |root| root);
 
     assert!(
         mat_diff(s_no_prev.bones[1], s_with_prev.bones[1]) < 1e-5,
@@ -386,8 +386,8 @@ fn gap_126_mdl_renderer_eval_bones_into_prev_sequence_masked_to_upper_body_when_
         prev_sequence: Some((1, 0.0, true, 0.8)),
         ..BoneEvalParams::default()
     };
-    s_no_prev.evaluate(&mdl, &p_nogait_no_prev, None, Vec3::ONE);
-    s_with_prev.evaluate(&mdl, &p_nogait_with_prev, None, Vec3::ONE);
+    s_no_prev.evaluate(&mdl, &p_nogait_no_prev, None, &mut |root| root);
+    s_with_prev.evaluate(&mdl, &p_nogait_with_prev, None, &mut |root| root);
     assert!(
         mat_diff(s_no_prev.bones[1], s_with_prev.bones[1]) > 0.4,
         "when gait is None, prev_sequence must crossfade lower-body bones too"
@@ -430,7 +430,7 @@ fn gap_126_mdl_renderer_eval_bones_into_prev_sequence_masked_to_upper_body_when_
                 ..BoneEvalParams::default()
             },
             None,
-            Vec3::ONE,
+            &mut |root| root,
         );
         r_blend.evaluate(
             &urban,
@@ -442,7 +442,7 @@ fn gap_126_mdl_renderer_eval_bones_into_prev_sequence_masked_to_upper_body_when_
                 ..BoneEvalParams::default()
             },
             None,
-            Vec3::ONE,
+            &mut |root| root,
         );
         let mut max_lower_diff = 0.0f32;
         let mut max_upper_diff = 0.0f32;

@@ -19,6 +19,7 @@ use cs_assets::mdl::{
     BoneEvalParams, MAXSTUDIOBONES, MdlSeqEvent, PoseScratch, STUDIO_NF_ADDITIVE, STUDIO_NF_CHROME,
     STUDIO_NF_FLATSHADE, STUDIO_NF_FULLBRIGHT, STUDIO_NF_MASKED, STUDIO_NF_TWOSIDE, StudioModel,
 };
+use cs_clientcore::tempents::FxRandom;
 use cs_vfs::Vfs;
 use glam::{Mat4, Quat, Vec3};
 use tracing::warn;
@@ -29,7 +30,8 @@ use crate::render::lighting::{
     upload_rgba_texture_mipmapped, upload_rgba_texture_mipmapped_with_config,
 };
 use crate::render::scene::{
-    EntRenderMode, FramePass, RENDERFX_EXPLODE, RENDERFX_GLOW_SHELL, StudioShadow,
+    EntRenderMode, FramePass, RENDERFX_DISTORT, RENDERFX_EXPLODE, RENDERFX_GLOW_SHELL,
+    RENDERFX_HOLOGRAM, StudioShadow, fx_seed,
 };
 
 /// Maximum posed bones uploaded to the GPU vertex shader per studio instance (`MAXSTUDIOBONES`).
@@ -830,12 +832,12 @@ impl BoneEvalScratch {
         mdl: &StudioModel,
         params: &BoneEvalParams,
         prev_seq_blending: Option<[u8; 2]>,
-        root_scale: Vec3,
+        root_fx: &mut dyn FnMut(Mat4) -> Mat4,
     ) -> usize {
         mdl.evaluate_bones_into(
             params,
             prev_seq_blending,
-            root_scale,
+            root_fx,
             &mut self.pose,
             &mut self.bones[..],
         )
@@ -854,6 +856,38 @@ fn explode_scale(now: f32) -> f32 {
     } else {
         0.001
     }
+}
+
+/// `StudioFxTransform` (`client.dll` `0x1004bba0`): what the effect of `inst` makes of the matrix
+/// of a bone without a parent. In one of 50 calls distort and hologram stretch the model along
+/// the X or the Z of the world, in one of the other 50 they move it up to 10 units along an axis.
+fn studio_fx_root(inst: &StudioInstance, random: &mut FxRandom, root: Mat4) -> Mat4 {
+    match inst.renderfx {
+        RENDERFX_EXPLODE => root * Mat4::from_scale(Vec3::splat(explode_scale(inst.now))),
+        RENDERFX_DISTORT | RENDERFX_HOLOGRAM => {
+            let mut world = inst.transform * root;
+            if random.long(0, 49) == 0 {
+                let axis = if random.long(0, 1) == 1 { 2 } else { 0 };
+                let stretch = random.float(1.0, 1.484);
+                for column in [&mut world.x_axis, &mut world.y_axis, &mut world.z_axis] {
+                    column[axis] *= stretch;
+                }
+            } else if random.long(0, 49) == 0 {
+                let _ = random.long(0, 1);
+                let by = random.float(-10.0, 10.0);
+                world.w_axis[random.long(0, 2) as usize] += by;
+            } else {
+                return root;
+            }
+            inst.transform.inverse() * world
+        }
+        _ => root,
+    }
+}
+
+/// The random numbers [`studio_fx_root`] takes for `inst` in this frame.
+fn studio_fx_random(inst: &StudioInstance) -> FxRandom {
+    FxRandom::new(fx_seed(inst.entity_index, inst.now))
 }
 
 /// How a model that hangs on the bones of `inst` moves: by its own sequence with the number of the
@@ -1703,9 +1737,16 @@ impl MdlRenderer {
             prev_sequence,
             gait,
         };
-        let parent_bones = cached
-            .mdl
-            .evaluate_bones_full_ex(&params, inst.prev_seq_blending);
+        let mut random = studio_fx_random(inst);
+        let mut root_fx = |root| studio_fx_root(inst, &mut random, root);
+        let mut parent_bones = vec![Mat4::IDENTITY; cached.mdl.bones.len()];
+        cached.mdl.evaluate_bones_into(
+            &params,
+            inst.prev_seq_blending,
+            &mut root_fx,
+            &mut PoseScratch::default(),
+            &mut parent_bones,
+        );
         if let Some(att_path) = inst.attached_model
             && let Some(att_id) = self.lookup_model_id(att_path)
             && let Some(Some(att_cached)) = self.models.get(att_id as usize)
@@ -1716,7 +1757,7 @@ impl MdlRenderer {
                 &cached.mdl,
                 &parent_bones,
                 &merged_params(&att_cached.mdl, inst),
-                Vec3::ONE,
+                &mut root_fx,
                 &mut PoseScratch::default(),
                 &mut merged,
             );
@@ -1834,16 +1875,13 @@ impl MdlRenderer {
                 prev_sequence,
                 gait,
             };
-            let root_scale = if inst.renderfx == RENDERFX_EXPLODE {
-                Vec3::splat(explode_scale(inst.now))
-            } else {
-                Vec3::ONE
-            };
+            let mut random = studio_fx_random(inst);
+            let mut root_fx = |root| studio_fx_root(inst, &mut random, root);
             let bone_count = self.bone_scratch.evaluate(
                 &cached.mdl,
                 &eval_params,
                 inst.prev_seq_blending,
-                root_scale,
+                &mut root_fx,
             );
             let base_xf = inst.transform;
             let mirrored = base_xf.determinant() < 0.0;
@@ -2067,7 +2105,7 @@ impl MdlRenderer {
                     &cached.mdl,
                     &bones[..bone_count],
                     &merged_params(&att_cached.mdl, inst),
-                    root_scale,
+                    &mut root_fx,
                     pose,
                     &mut merged_bones[..],
                 );
@@ -2826,7 +2864,7 @@ mod tests {
         let eval_params = BoneEvalParams::default();
         let ref_bones = mdl.evaluate_bones_full(&eval_params);
         let mut scratch = BoneEvalScratch::new();
-        let n = scratch.evaluate(&mdl, &eval_params, None, Vec3::ONE);
+        let n = scratch.evaluate(&mdl, &eval_params, None, &mut |root| root);
         assert_eq!(n, ref_bones.len());
         for i in 0..n {
             assert!((scratch.bones[i] - ref_bones[i]).abs_diff_eq(Mat4::ZERO, 1e-6));
@@ -2968,7 +3006,7 @@ mod tests {
          -> (usize, usize) {
             let ref_bones = mdl.evaluate_bones_full(eval_params);
             let mut scratch = BoneEvalScratch::new();
-            let n = scratch.evaluate(mdl, eval_params, None, Vec3::ONE);
+            let n = scratch.evaluate(mdl, eval_params, None, &mut |root| root);
             assert_eq!(n, ref_bones.len(), "{label}: bone count");
             for i in 0..n {
                 assert!(
@@ -3733,6 +3771,48 @@ mod gap_146_elight_tests {
 #[cfg(test)]
 mod explode_tests {
     use super::*;
+
+    #[test]
+    fn a_hologram_jumps_along_the_axes_of_the_world() {
+        // Turned by 90 degrees: its X is the Y of the world.
+        let turn = Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let mut inst = StudioInstance {
+            transform: Mat4::from_translation(Vec3::new(100.0, 200.0, 300.0)) * turn,
+            renderfx: RENDERFX_HOLOGRAM,
+            ..StudioInstance::default()
+        };
+        let root = Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0));
+        let still = inst.transform * root;
+        let mut random = FxRandom::default();
+        let (mut stretched, mut moved) = ([0; 3], [0; 3]);
+        let calls = 100_000;
+        for _ in 0..calls {
+            let fx = inst.transform * studio_fx_root(&inst, &mut random, root);
+            let by = (fx.w_axis - still.w_axis).truncate();
+            let size = |axis: usize| fx.row(axis).truncate().length();
+            for axis in 0..3 {
+                if (size(axis) - 1.0).abs() > 1e-3 {
+                    assert!((1.0..1.485).contains(&size(axis)), "{fx}");
+                    assert!(by.length() < 1e-3, "a stretch moves nothing: {by}");
+                    stretched[axis] += 1;
+                }
+                if by[axis].abs() > 1e-3 {
+                    assert!(by[axis].abs() < 10.001);
+                    moved[axis] += 1;
+                }
+            }
+        }
+        let near = |n: i32, share: f64| (f64::from(n) / f64::from(calls) - share).abs() < 0.0015;
+        assert!(near(stretched[0], 0.01) && near(stretched[2], 0.01));
+        assert_eq!(stretched[1], 0);
+        let share = 0.98 * 0.02 / 3.0;
+        assert!(moved.iter().all(|&n| near(n, share)), "{moved:?}");
+
+        inst.renderfx = 0;
+        for _ in 0..1000 {
+            assert_eq!(studio_fx_root(&inst, &mut random, root), root);
+        }
+    }
 
     #[test]
     fn an_exploding_model_is_a_point_after_two_seconds_of_client_time() {
