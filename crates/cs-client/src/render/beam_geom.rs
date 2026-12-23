@@ -1,15 +1,12 @@
-//! Beam geometry (GAP-152): the segment strip a retail beam is drawn as.
-//!
-//! Retail beams (`CL_DrawBeam*`, `ET_BEAM` entities and `TE_BEAM*` temp entities) draw a textured
-//! ribbon: `U` runs across the width (`0..1`), `V` advances `length * 0.01` along the beam (never
-//! less than half a texture) and is scrolled by `time * speed`. A non-zero noise amplitude splits
-//! the beam into divisions displaced by fractal noise scaled with `amplitude * length`, fixed at
-//! both ends.
+//! Where the beams of entities (`ET_BEAM`) start and end and what they look like (GAP-152). Their
+//! outline is made in [`beam_shape`](crate::render::beam_shape) when the picture is drawn.
 
 use cs_clientcore::interp::VisibleEntity;
 use glam::Vec3;
 
+use crate::render::beam_shape::{BeamKind, BeamShape};
 use crate::render::fx_renderer::{FxBeam, FxTex};
+use crate::render::scene::{ModelHandle, RenderEntity, ViewBasis, fx_blend};
 
 /// `kRenderFx` style beam type decoded from `entity.rendermode & 0x0F`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,278 +71,107 @@ pub fn beam_endpoint(
     attach(entity, attachment).or(origin)
 }
 
-/// Maximum number of divisions a beam is split into.
-pub const MAX_BEAM_DIVISIONS: usize = 64;
-
-/// One displaced piece of a beam: a quad from `start` to `end` with `V` running `v0 -> v1`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BeamPiece {
-    pub start: Vec3,
-    pub end: Vec3,
-    pub v0: f32,
-    pub v1: f32,
-    /// `1.0`, or the `FSHADEIN` / `FSHADEOUT` fade at the piece start.
-    pub fade0: f32,
-    pub fade1: f32,
-}
-
-/// How a beam is displaced and mapped.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BeamGeomSpec {
-    pub start: Vec3,
-    pub end: Vec3,
-    /// Noise amplitude as a fraction of the beam length (`TE` noise byte `* 0.01`).
-    pub amplitude: f32,
-    /// `V` offset: `fract(time * speed)`.
-    pub scroll: f32,
-    /// `rendermode & 0xF0`.
-    pub flags: u8,
-    /// Changes the noise pattern (per beam, per frame bucket).
-    pub seed: u32,
-}
-
-/// Deterministic xorshift in `[-1, 1]`.
-fn rand_signed(state: &mut u32) -> f32 {
-    let mut x = *state;
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    *state = x;
-    (x as f32 / u32::MAX as f32) * 2.0 - 1.0
-}
-
-/// Midpoint-displacement noise over `n + 1` samples with both ends zero (`FracNoise`).
-fn frac_noise(n: usize, state: &mut u32) -> Vec<f32> {
-    let mut v = vec![0.0f32; n + 1];
-    let mut step = n.next_power_of_two().max(2);
-    let mut range = 1.0f32;
-    while step >= 2 {
-        let half = step / 2;
-        let mut i = 0;
-        while i + step <= n + step {
-            let mid = i + half;
-            if mid < n {
-                let hi = (i + step).min(n);
-                let avg = (v[i] + v[hi]) * 0.5;
-                v[mid] = avg + rand_signed(state) * range;
-            }
-            i += step;
-        }
-        range *= 0.5;
-        step = half;
-    }
-    v[0] = 0.0;
-    v[n] = 0.0;
-    v
-}
-
-/// Number of divisions for a beam of `length` units with the given amplitude.
-pub fn beam_divisions(length: f32, amplitude: f32) -> usize {
-    if amplitude <= 0.0 {
-        1
-    } else {
-        ((length / 12.0).ceil() as usize).clamp(2, MAX_BEAM_DIVISIONS)
-    }
-}
-
-/// `V` span of the whole beam: `length * 0.01`, at least half a texture.
-pub fn beam_v_span(length: f32) -> f32 {
-    (length * 0.01).max(0.5)
-}
-
-/// The pieces of a beam in draw order.
-pub fn build_beam_pieces(spec: &BeamGeomSpec) -> Vec<BeamPiece> {
-    let delta = spec.end - spec.start;
-    let length = delta.length();
-    let divs = beam_divisions(length, spec.amplitude);
-    let v_span = beam_v_span(length);
-    let dir = delta.normalize_or_zero();
-    let mut state = spec.seed.wrapping_mul(2_654_435_761).max(1);
-    // Two perpendicular axes for the displacement.
-    let up_hint = if dir.z.abs() > 0.99 { Vec3::X } else { Vec3::Z };
-    let perp_a = dir.cross(up_hint).normalize_or_zero();
-    let perp_b = dir.cross(perp_a).normalize_or_zero();
-    let noise_a = frac_noise(divs, &mut state);
-    let noise_b = frac_noise(divs, &mut state);
-    let scale = spec.amplitude * length;
-
-    let point = |i: usize| -> Vec3 {
-        let frac = i as f32 / divs as f32;
-        let base = spec.start + delta * frac;
-        if spec.amplitude <= 0.0 || i == 0 || i == divs {
-            return base;
-        }
-        if spec.flags & BEAM_FSINE != 0 {
-            base + perp_a
-                * ((frac * std::f32::consts::TAU * (length / 64.0).max(1.0)).sin() * scale)
-        } else {
-            base + (perp_a * noise_a[i] + perp_b * noise_b[i]) * scale
-        }
-    };
-    let fade = |frac: f32| -> f32 {
-        if spec.flags & BEAM_FSHADEIN != 0 {
-            frac
-        } else if spec.flags & BEAM_FSHADEOUT != 0 {
-            1.0 - frac
-        } else {
-            1.0
-        }
-    };
-
-    (0..divs)
-        .map(|i| {
-            let f0 = i as f32 / divs as f32;
-            let f1 = (i + 1) as f32 / divs as f32;
-            BeamPiece {
-                start: point(i),
-                end: point(i + 1),
-                v0: spec.scroll + v_span * f0,
-                v1: spec.scroll + v_span * f1,
-                fade0: fade(f0),
-                fade1: fade(f1),
-            }
-        })
-        .collect()
-}
-
-/// Start and end point of an `ET_BEAM` entity (`CBeam::GetStartPos` / `GetEndPos`):
+/// Start and end point of an `ET_BEAM` entity (`hw.dll` `0x101ea110`, `0x101e95d0`):
 /// - `BEAM_POINTS` / `BEAM_HOSE`: `origin` -> `angles`.
 /// - `BEAM_ENTPOINT`: `origin` -> the end entity (`skin`).
 /// - `BEAM_ENTS`: the start entity (`sequence`) -> the end entity (`skin`).
 ///
-/// `point(entity, attachment)` resolves an endpoint ([`beam_endpoint`]); an entity that is not
-/// visible falls back to the beam's own `origin` / `angles`.
+/// `point(entity, attachment)` resolves an endpoint ([`beam_endpoint`]). A beam without its start
+/// entity starts at its own origin; one without its end entity is not drawn.
 pub fn entity_beam_endpoints(
     e: &VisibleEntity,
     point: &mut dyn FnMut(u16, u8) -> Option<Vec3>,
-) -> (Vec3, Vec3) {
+) -> Option<(Vec3, Vec3)> {
     let (start_ent, start_att) = decode_signed_beam_attachment(i32::from(e.state.sequence));
     let (end_ent, end_att) = decode_signed_beam_attachment(i32::from(e.state.skin));
     let own_end = e.state.angles;
-    match BeamType::from_rendermode(e.rendermode) {
-        BeamType::Points | BeamType::Hose => (e.origin, own_end),
-        BeamType::EntPoint => (e.origin, point(end_ent, end_att).unwrap_or(own_end)),
+    let (start, end) = match BeamType::from_rendermode(e.rendermode) {
+        BeamType::Points | BeamType::Hose => return Some((e.origin, own_end)),
+        BeamType::EntPoint => (e.origin, point(end_ent, end_att)?),
         BeamType::Ents => (
             point(start_ent, start_att).unwrap_or(e.origin),
-            point(end_ent, end_att).unwrap_or(own_end),
+            point(end_ent, end_att)?,
         ),
+    };
+    // Two points on the same spot leave the way as it was set up before.
+    if (end - start).length() > 1e-7 {
+        Some((start, end))
+    } else {
+        Some((start, start + (own_end - e.origin)))
     }
 }
 
-/// The textured ribbon pieces of an `ET_BEAM` entity: width `scale`, noise `body / 100` of the
-/// length, scroll `animtime * 0.1` texture repeats per second, colour `rendercolor`, brightness
-/// `renderamt`, sprite `modelindex`, frame `frame`; additive
-/// unless it has [`BEAM_FSOLID`].
+/// The clock and the eye of the picture an entity's beam is drawn in.
+#[derive(Debug, Clone, Copy)]
+pub struct BeamClock {
+    /// `cl.time`.
+    pub time: f64,
+    /// `cl.time - cl.oldtime`.
+    pub frame_time: f64,
+    pub view: ViewBasis,
+}
+
+/// The original draws the beams of this many entities at most.
+const MAX_ENTITY_BEAMS: usize = 64;
+
+/// [`entity_beam`] for a caller that does not know how long the last frame took. The picture on
+/// the beam is then `speed * frame_time` further back, and a hologram beam does not fade with the
+/// distance.
 pub fn entity_beam_fx(
     e: &VisibleEntity,
     point: &mut dyn FnMut(u16, u8) -> Option<Vec3>,
     time: f64,
     out: &mut Vec<FxBeam>,
 ) {
-    let (start, end) = entity_beam_endpoints(e, point);
-    let brightness = f32::from(e.renderamt) / 255.0;
-    if brightness <= 0.0 || e.state.scale <= 0.0 {
+    let clock = BeamClock {
+        time,
+        frame_time: 0.0,
+        view: ViewBasis::from_angles(e.origin - Vec3::X, Vec3::ZERO),
+    };
+    entity_beam(e, point, &clock, out);
+}
+
+/// Appends the beam of an `ET_BEAM` entity: `scale` wide to each side, noise `body / 100`, speed
+/// `animtime`, colour `rendercolor`, brightness as `renderfx` makes it of `renderamt`, sprite
+/// `modelindex`, frame `frame`; it adds to the picture unless it has [`BEAM_FSOLID`].
+pub fn entity_beam(
+    e: &VisibleEntity,
+    point: &mut dyn FnMut(u16, u8) -> Option<Vec3>,
+    clock: &BeamClock,
+    out: &mut Vec<FxBeam>,
+) {
+    let solid = e.rendermode & BEAM_FSOLID != 0;
+    let mut look = RenderEntity::new(e.number, ModelHandle(0), e.origin);
+    look.renderamt = e.renderamt;
+    look.renderfx = e.renderfx;
+    let brightness = fx_blend(&look, clock.time as f32, &clock.view) as f32 / 255.0;
+    if out.len() >= MAX_ENTITY_BEAMS || (brightness == 0.0 && !solid) || e.state.scale == 0.0 {
         return;
     }
-    let c = e.rendercolor;
-    let color = [
-        f32::from(c[0]) / 255.0,
-        f32::from(c[1]) / 255.0,
-        f32::from(c[2]) / 255.0,
-        brightness,
-    ];
-    let scroll = (time as f32 * e.state.animtime * 0.1).fract();
-    let tex = if e.modelindex == 0 {
-        FxTex::White
-    } else {
-        FxTex::Model(e.modelindex)
+    let Some((start, end)) = entity_beam_endpoints(e, point) else {
+        return;
     };
-    let pieces = build_beam_pieces(&BeamGeomSpec {
-        start,
-        end,
-        amplitude: f32::from(e.state.body) * 0.01,
-        scroll,
-        flags: e.rendermode & 0xF0,
-        seed: u32::from(e.number).wrapping_add((time * 30.0) as u32),
+    let [r, g, b] = e.rendercolor.map(|c| f32::from(c) / 255.0);
+    let speed = e.state.animtime;
+    out.push(FxBeam {
+        tex: FxTex::Model(e.modelindex),
+        frame: e.frame.trunc(),
+        entity: true,
+        solid,
+        shape: Some(BeamShape {
+            kind: BeamKind::Line,
+            flags: e.rendermode & 0xF0,
+            amplitude: (f64::from(e.state.body) * 0.01) as f32,
+            speed,
+            freq: (f64::from(speed) * clock.time) as f32 + clock.frame_time as f32,
+        }),
+        ..FxBeam::flat(start, end, e.state.scale, [r, g, b, brightness], true)
     });
-    for p in pieces {
-        let faded = |fade: f32| [color[0], color[1], color[2], color[3] * fade];
-        out.push(FxBeam {
-            start: p.start,
-            end: p.end,
-            width: e.state.scale,
-            color: faded(p.fade0),
-            color_end: faded(p.fade1),
-            additive: true,
-            tex,
-            frame: e.frame,
-            v0: p.v0,
-            v1: p.v1,
-            entity: true,
-            solid: e.rendermode & BEAM_FSOLID != 0,
-        });
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn spec(amplitude: f32) -> BeamGeomSpec {
-        BeamGeomSpec {
-            start: Vec3::ZERO,
-            end: Vec3::new(240.0, 0.0, 0.0),
-            amplitude,
-            scroll: 0.25,
-            flags: 0,
-            seed: 7,
-        }
-    }
-
-    #[test]
-    fn gap_152_straight_beam_is_one_piece_with_retail_v_span() {
-        let pieces = build_beam_pieces(&spec(0.0));
-        assert_eq!(pieces.len(), 1);
-        // length 240 * 0.01 = 2.4 texture repeats, scrolled by 0.25.
-        assert!((pieces[0].v0 - 0.25).abs() < 1e-6);
-        assert!((pieces[0].v1 - 2.65).abs() < 1e-5);
-        // Short beams still span half a texture.
-        let mut short = spec(0.0);
-        short.end = Vec3::new(10.0, 0.0, 0.0);
-        let p = build_beam_pieces(&short);
-        assert!((p[0].v1 - p[0].v0 - 0.5).abs() < 1e-6);
-    }
-
-    #[test]
-    fn gap_152_noise_displaces_the_middle_but_pins_both_endpoints() {
-        let pieces = build_beam_pieces(&spec(0.2));
-        assert!(pieces.len() >= 2);
-        assert_eq!(pieces[0].start, Vec3::ZERO);
-        assert_eq!(pieces.last().unwrap().end, Vec3::new(240.0, 0.0, 0.0));
-        let max_off = pieces
-            .iter()
-            .map(|p| p.end.y.abs().max(p.end.z.abs()))
-            .fold(0.0f32, f32::max);
-        assert!(max_off > 1.0, "noise displaces interior points: {max_off}");
-        assert!(
-            max_off <= 0.2 * 240.0 * 2.0,
-            "displacement is bounded by amplitude * length"
-        );
-        // Pieces are contiguous.
-        for w in pieces.windows(2) {
-            assert_eq!(w[0].end, w[1].start);
-            assert!((w[0].v1 - w[1].v0).abs() < 1e-6);
-        }
-    }
-
-    #[test]
-    fn gap_152_noise_changes_with_the_seed() {
-        let a = build_beam_pieces(&spec(0.2));
-        let mut s = spec(0.2);
-        s.seed = 8;
-        let b = build_beam_pieces(&s);
-        assert_ne!(a[1].start, b[1].start);
-    }
 
     #[test]
     fn gap_152_entity_attachment_and_type_decoding() {
@@ -353,19 +179,6 @@ mod tests {
         assert_eq!(decode_beam_attachment((3 << 12) | 0x123), (0x123, 3));
         assert_eq!(BeamType::from_rendermode(0x12), BeamType::Ents);
         assert_eq!(BeamType::from_rendermode(0x01), BeamType::EntPoint);
-    }
-
-    #[test]
-    fn gap_152_shadein_and_shadeout_fade_along_the_beam() {
-        let mut s = spec(0.0);
-        s.flags = BEAM_FSHADEIN;
-        let p = build_beam_pieces(&s);
-        assert_eq!(p[0].fade0, 0.0);
-        assert_eq!(p[0].fade1, 1.0);
-        s.flags = BEAM_FSHADEOUT;
-        let p = build_beam_pieces(&s);
-        assert_eq!(p[0].fade0, 1.0);
-        assert_eq!(p[0].fade1, 0.0);
     }
 
     fn beam_entity(rendermode: u8, sequence: u16, skin: i16) -> VisibleEntity {
@@ -431,26 +244,34 @@ mod tests {
         // BEAM_POINTS: origin -> angles.
         let e = beam_entity(0, 0, 0);
         assert_eq!(
-            entity_beam_endpoints(&e, &mut p),
+            entity_beam_endpoints(&e, &mut p).unwrap(),
             (Vec3::new(1.0, 2.0, 3.0), Vec3::new(10.0, 20.0, 30.0))
         );
         // BEAM_ENTPOINT: origin -> end entity (skin); the attachment bits are decoded.
         let e = beam_entity(1, 0, ((2 << 12) | 4) as i16);
         assert_eq!(
-            entity_beam_endpoints(&e, &mut p),
+            entity_beam_endpoints(&e, &mut p).unwrap(),
             (Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.0, 100.0, 0.0))
         );
         // BEAM_ENTS: start entity (sequence) -> end entity (skin).
         let e = beam_entity(2, 3, 4);
         assert_eq!(
-            entity_beam_endpoints(&e, &mut p),
+            entity_beam_endpoints(&e, &mut p).unwrap(),
             (Vec3::new(100.0, 0.0, 0.0), Vec3::new(0.0, 100.0, 0.0))
         );
-        // A missing entity falls back to the beam's own fields.
+        // Without its start entity it starts at its own origin, without its end it is not drawn.
         let e = beam_entity(2, 11, 4);
         assert_eq!(
-            entity_beam_endpoints(&e, &mut p).0,
+            entity_beam_endpoints(&e, &mut p).unwrap().0,
             Vec3::new(1.0, 2.0, 3.0)
+        );
+        let e = beam_entity(2, 3, 11);
+        assert_eq!(entity_beam_endpoints(&e, &mut p), None);
+        // From an entity to itself it goes the way from its origin to its angles.
+        let e = beam_entity(2, 3, 3);
+        assert_eq!(
+            entity_beam_endpoints(&e, &mut p).unwrap(),
+            (Vec3::new(100.0, 0.0, 0.0), Vec3::new(109.0, 18.0, 27.0))
         );
     }
 
@@ -459,20 +280,20 @@ mod tests {
         let mut p = resolver(positions(), true);
         // BEAM_ENTS from entity 3 attachment 2 to entity 4 attachment 1.
         let e = beam_entity(2, (2 << 12) | 3, ((1 << 12) | 4) as i16);
-        let (s, en) = entity_beam_endpoints(&e, &mut p);
+        let (s, en) = entity_beam_endpoints(&e, &mut p).unwrap();
         assert_eq!(s, Vec3::new(3.0, 2.0, 7.0));
         assert_eq!(en, Vec3::new(4.0, 1.0, 7.0));
         // A model without that attachment falls back to the entity origin.
         let mut p = resolver(positions(), false);
         assert_eq!(
-            entity_beam_endpoints(&e, &mut p).0,
+            entity_beam_endpoints(&e, &mut p).unwrap().0,
             Vec3::new(100.0, 0.0, 0.0)
         );
         // Attachment 0 never asks the model.
         let mut p = resolver(positions(), true);
         let e = beam_entity(2, 3, 4);
         assert_eq!(
-            entity_beam_endpoints(&e, &mut p).0,
+            entity_beam_endpoints(&e, &mut p).unwrap().0,
             Vec3::new(100.0, 0.0, 0.0)
         );
     }
@@ -507,44 +328,51 @@ mod tests {
     }
 
     #[test]
-    fn the_high_bits_of_a_beam_entity_are_solid_shade_in_and_shade_out() {
-        let beam = |bits: u8| {
+    fn an_entity_beam_has_the_look_of_its_fields() {
+        let drawn = |e: &VisibleEntity, frame_time: f64| {
             let mut out = Vec::new();
-            let e = beam_entity(bits, 0, 0);
-            entity_beam_fx(&e, &mut resolver(Vec::new(), false), 2.0, &mut out);
-            (
-                out[0].solid,
-                out[0].color[3] > 0.0,
-                out[0].color_end[3] > 0.0,
-            )
+            let clock = BeamClock {
+                time: 2.0,
+                frame_time,
+                view: ViewBasis::from_angles(Vec3::ZERO, Vec3::ZERO),
+            };
+            entity_beam(e, &mut resolver(Vec::new(), false), &clock, &mut out);
+            out
         };
-        assert_eq!(beam(0), (false, true, true));
-        assert_eq!(beam(0x20), (true, true, true));
-        assert_eq!(beam(0x40), (false, false, true));
-        assert_eq!(beam(0x80), (false, true, false));
-        assert_eq!(beam(0xC0), (false, false, true));
+        let mut e = beam_entity(0xE0, 0, 0);
+        e.state.body = 25;
+        e.frame = 3.7;
+        let b = drawn(&e, 0.5)[0];
+        let shape = b.shape.unwrap();
+        assert_eq!((b.tex, b.width, b.frame), (FxTex::Model(9), 6.0, 3.0));
+        assert_eq!(
+            (b.additive, b.solid, b.entity, shape.flags),
+            (true, true, true, 0xE0)
+        );
+        assert_eq!((shape.amplitude, shape.speed), (0.25, 10.0));
+        // Speed 10 for 2 seconds, and the half second of the frame just as it is.
+        assert_eq!(shape.freq, 20.5);
+        assert!((b.color[3] - 200.0 / 255.0).abs() < 1e-6);
+
+        // Black is nothing where beams add up, but a solid beam is black then.
+        e.renderamt = 0;
+        assert_eq!(drawn(&e, 0.0).len(), 1);
+        e.rendermode = 0;
+        assert!(drawn(&e, 0.0).is_empty());
+        // Render effects work: the slow wide pulse of 200 stays within 64 of it.
+        e.renderamt = 200;
+        e.renderfx = crate::render::scene::RENDERFX_PULSE_SLOW_WIDE;
+        let pulse = drawn(&e, 0.0)[0].color[3] * 255.0;
+        assert!((pulse - 200.0).abs() > 1.0 && (pulse - 200.0).abs() <= 64.0);
     }
 
     #[test]
-    fn gap_152_et_beam_is_textured_with_modelindex_scroll_and_additive() {
-        let e = beam_entity(0, 0, 0);
+    fn sixty_four_entities_have_a_beam_at_most() {
         let mut out = Vec::new();
-        entity_beam_fx(&e, &mut resolver(Vec::new(), false), 2.0, &mut out);
-        assert_eq!(out.len(), 1);
-        let b = out[0];
-        assert_eq!(b.tex, FxTex::Model(9));
-        assert!(b.additive);
-        assert_eq!(b.width, 6.0);
-        // animtime 10 * 0.1 = 1 repeat per second: t = 2.25 s scrolls by 0.25.
-        out.clear();
-        entity_beam_fx(&e, &mut resolver(Vec::new(), false), 2.25, &mut out);
-        assert!((out[0].v0 - 0.25).abs() < 1e-4);
-        assert!((out[0].color[3] - 200.0 / 255.0).abs() < 1e-6);
-        // Invisible beams emit nothing.
-        let mut dark = beam_entity(0, 0, 0);
-        dark.renderamt = 0;
-        out.clear();
-        entity_beam_fx(&dark, &mut resolver(Vec::new(), false), 1.0, &mut out);
-        assert!(out.is_empty());
+        for _ in 0..70 {
+            let e = beam_entity(0, 0, 0);
+            entity_beam_fx(&e, &mut resolver(Vec::new(), false), 2.0, &mut out);
+        }
+        assert_eq!(out.len(), 64);
     }
 }

@@ -77,14 +77,7 @@ pub fn calc_surface_extents(bsp: &BspMap, face: &Face, tex: &TexInfo) -> Option<
             bsp.edges.get(e.unsigned_abs() as usize)?[1]
         };
         let p = *bsp.vertices_raw.get(usize::from(vertex))?;
-        for (j, (vec, shift)) in [(tex.s_vec, tex.s_shift), (tex.t_vec, tex.t_shift)]
-            .into_iter()
-            .enumerate()
-        {
-            let val = (f64::from(p.x) * f64::from(vec.x)
-                + f64::from(p.y) * f64::from(vec.y)
-                + f64::from(p.z) * f64::from(vec.z)
-                + f64::from(shift)) as f32;
+        for (j, val) in tex.size_coords(p).into_iter().enumerate() {
             if val < mins[j] {
                 mins[j] = val;
             }

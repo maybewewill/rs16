@@ -93,6 +93,18 @@ pub struct TexInfo {
     pub flags: i32,
 }
 
+impl TexInfo {
+    /// Where `p` is on the texture, for the size of a light map: hw.dll `0x1023e2a0` adds this up
+    /// in double precision. In single precision a face that ends just beside a step of the light
+    /// map, as many of the stock maps do, gets a column or row less, and its light is sheared.
+    pub fn size_coords(&self, p: Vec3) -> [f32; 2] {
+        [(self.s_vec, self.s_shift), (self.t_vec, self.t_shift)].map(|(axis, shift)| {
+            let sum = p.as_dvec3().dot(axis.as_dvec3()) + f64::from(shift);
+            sum as f32
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Face {
     pub plane: u16,
@@ -2438,10 +2450,11 @@ fn face_extents_and_st(
         if !s.is_finite() || !t.is_finite() {
             return None;
         }
-        min_s = min_s.min(s);
-        max_s = max_s.max(s);
-        min_t = min_t.min(t);
-        max_t = max_t.max(t);
+        let size = texinfo.size_coords(p);
+        min_s = min_s.min(size[0]);
+        max_s = max_s.max(size[0]);
+        min_t = min_t.min(size[1]);
+        max_t = max_t.max(size[1]);
         st_coords.push((s, t));
     }
 
@@ -4192,6 +4205,31 @@ mod tests {
         let _ = map.visible_world_face_mask(Vec3::ZERO);
         map.models[0].head_nodes[0] = i32::MIN;
         let _ = map.find_leaf(Vec3::ZERO);
+
+        // A face as in the stock maps: 48 units at 4/3 texels, a hair past a step of the light map.
+        let mut beside = brush_fixture(BRUSH_ENTS);
+        let corners = [
+            (1728.0, 128.0),
+            (1728.0, 80.0),
+            (1776.0, 80.0),
+            (1776.0, 128.0),
+        ];
+        for (vertex, (y, z)) in beside.vertices_raw.iter_mut().zip(corners) {
+            *vertex = Vec3::new(2416.0, y, z);
+        }
+        beside.texinfos[0].s_vec = Vec3::new(0.0, -1.333_333_4, 0.0);
+        beside.texinfos[0].s_shift = -0.000_122_07;
+        beside.texinfos[0].t_vec = Vec3::new(0.0, 0.0, -1.333_333_4);
+        beside.texinfos[0].t_shift = -21.333_3;
+        let (.., width, height) = face_extents_and_st(
+            &beside.faces[0],
+            &beside.texinfos[0],
+            &beside.vertices_raw,
+            &beside.edges,
+            &beside.surf_edges,
+        )
+        .unwrap();
+        assert_eq!((width, height), (6, 6), "5 wide in single precision");
 
         // BSP-3 & BSP-5: extreme finite coordinates (+/-1e20) & i32::MIN surf_edge in
         // face_shape and face_extents_and_st must neither panic nor hang.

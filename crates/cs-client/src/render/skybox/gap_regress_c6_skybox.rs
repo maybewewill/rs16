@@ -24,13 +24,8 @@ fn open_retail_vfs() -> Option<Vfs> {
 fn whole_box() -> Vec<SkyVertex> {
     (0..6)
         .flat_map(|side| {
-            side_quad(
-                side,
-                &SideBounds::FULL,
-                SIDE_AXES[side],
-                100.0 / 0.577_35,
-            )
-            .expect("a whole side the view looks at")
+            side_quad(side, &SideBounds::FULL, SIDE_AXES[side], 100.0 / 0.577_35)
+                .expect("a whole side the view looks at")
         })
         .map(|v| SkyVertex {
             position: v.position.map(f32::round),

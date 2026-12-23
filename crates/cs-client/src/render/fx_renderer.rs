@@ -7,10 +7,12 @@ use std::collections::HashMap;
 use bytemuck::{Pod, Zeroable};
 use cs_assets::gamma::{GammaTables, GoldSrcGammaConfig};
 use cs_assets::spr::GoldSrcSprite;
+use cs_clientcore::tempents::FxRandom;
 use cs_vfs::Vfs;
 use glam::{Mat4, Vec2, Vec3};
 use wgpu::util::DeviceExt;
 
+use crate::render::beam_shape::{BeamShape, BeamVertex, beam_vertices};
 use crate::render::lighting::{TextureFilterMode, create_sampler, upload_rgba_texture_mipmapped};
 use crate::render::scene::ModelRegistry;
 use crate::render::sprite_renderer::sprite_texels;
@@ -63,12 +65,12 @@ pub struct FxDrawParams {
     pub fog: Option<([f32; 3], f32)>,
 }
 
-/// A ribbon between two points, facing the camera.
+/// A ribbon between two points, facing the camera, or a beam of the engine if it has a `shape`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FxBeam {
     pub start: Vec3,
     pub end: Vec3,
-    /// Full width in world units.
+    /// Full width in world units. A beam with a `shape` is this wide to each side.
     pub width: f32,
     /// Straight (not premultiplied) RGBA at `start`.
     pub color: [f32; 4],
@@ -76,7 +78,7 @@ pub struct FxBeam {
     pub color_end: [f32; 4],
     pub additive: bool,
     pub tex: FxTex,
-    /// Sprite frame (`start_frame + age * frame_rate`), wrapped by the frame count.
+    /// Sprite frame, wrapped by the frame count.
     pub frame: f32,
     /// Texture `V` at the start and end of the ribbon.
     pub v0: f32,
@@ -85,6 +87,8 @@ pub struct FxBeam {
     pub entity: bool,
     /// `BEAM_FSOLID`: covers what is behind it instead of adding to it.
     pub solid: bool,
+    /// What the engine makes the outline of; `color_end`, `v0` and `v1` mean nothing then.
+    pub shape: Option<BeamShape>,
 }
 
 impl FxBeam {
@@ -103,6 +107,7 @@ impl FxBeam {
             v1: 1.0,
             entity: false,
             solid: false,
+            shape: None,
         }
     }
 }
@@ -142,6 +147,8 @@ impl Default for FxPoint {
 pub enum FxBlend {
     Alpha,
     Additive,
+    /// A beam: adds its colour whatever the alpha of its sprite is (`glBlendFunc(1, 1)`).
+    Beam,
     /// No blending, and it writes depth.
     Solid,
     /// A particle: like `Alpha`, but it writes depth wherever its texture is not empty.
@@ -198,10 +205,14 @@ pub struct FxRenderer {
     vertex_cap: usize,
     draws: Vec<FxDraw>,
     scratch_verts: Vec<FxVertex>,
+    scratch_beam: Vec<BeamVertex>,
+    /// For the noise of the beams.
+    random: FxRandom,
     frame_upload_bytes: u64,
 }
 
 struct FxPipelines {
+    beam: wgpu::RenderPipeline,
     alpha: wgpu::RenderPipeline,
     additive: wgpu::RenderPipeline,
     solid: wgpu::RenderPipeline,
@@ -215,14 +226,20 @@ fn create_fx_pipelines(
     color_format: wgpu::TextureFormat,
     sample_count: u32,
 ) -> FxPipelines {
-    let add_blend = Some(wgpu::BlendState {
-        color: wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::SrcAlpha,
-            dst_factor: wgpu::BlendFactor::One,
-            operation: wgpu::BlendOperation::Add,
-        },
-        alpha: wgpu::BlendComponent::OVER,
-    });
+    let add = |src_factor: wgpu::BlendFactor| {
+        Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent::OVER,
+        })
+    };
+    let (add_blend, beam_blend) = (
+        add(wgpu::BlendFactor::SrcAlpha),
+        add(wgpu::BlendFactor::One),
+    );
     let make = |label: &str, entry: &str, blend: Option<wgpu::BlendState>, writes_depth: bool| {
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
@@ -273,6 +290,7 @@ fn create_fx_pipelines(
     };
     let alpha = Some(wgpu::BlendState::ALPHA_BLENDING);
     FxPipelines {
+        beam: make("fx_beam_pipeline", "fs_main", beam_blend, false),
         alpha: make("fx_alpha_pipeline", "fs_main", alpha, false),
         additive: make("fx_additive_pipeline", "fs_main", add_blend, false),
         solid: make("fx_solid_pipeline", "fs_main", None, true),
@@ -526,6 +544,8 @@ impl FxRenderer {
             vertex_cap,
             draws: Vec::new(),
             scratch_verts: Vec::new(),
+            scratch_beam: Vec::new(),
+            random: FxRandom::default(),
             frame_upload_bytes: 0,
         }
     }
@@ -664,6 +684,40 @@ impl FxRenderer {
                 let frames = self.textures[tex.0].as_ref().map_or(1, Vec::len).max(1);
                 (tex.0, (b.frame.max(0.0) as usize) % frames)
             };
+            if let Some(shape) = &b.shape {
+                if tex.0 == 0 && vfs.is_some() && b.tex != FxTex::White {
+                    // The original draws no beam without its sprite.
+                    continue;
+                }
+                let layer = if b.entity {
+                    FxLayer::EntityBeams
+                } else {
+                    FxLayer::TempBeams
+                };
+                let blend = if b.solid {
+                    FxBlend::Solid
+                } else {
+                    FxBlend::Beam
+                };
+                self.scratch_beam.clear();
+                let surface =
+                    beam_vertices(b, shape, params, &mut self.random, &mut self.scratch_beam);
+                let [red, green, blue, alpha] = b.color;
+                for corners in surface.pieces(&self.scratch_beam) {
+                    items.push((layer, blend, tex));
+                    let last = corners[5].brightness;
+                    let vertex = |v: BeamVertex| {
+                        let k = alpha * if b.solid { last } else { v.brightness };
+                        FxVertex {
+                            position: v.position.to_array(),
+                            color: [red * k, green * k, blue * k, 1.0],
+                            uv: v.uv,
+                        }
+                    };
+                    prims.push((corners.map(vertex), 6));
+                }
+                continue;
+            }
             // Corner, colour and texture position; the first and the last corner are at `start`.
             let (q, uv, ends) = if b.tex == FxTex::Dot {
                 let Some(q) = streak_quad(b, params) else {
@@ -817,6 +871,7 @@ impl FxRenderer {
             };
             if last_blend != Some(d.blend) {
                 pass.set_pipeline(match d.blend {
+                    FxBlend::Beam => &self.pipelines.beam,
                     FxBlend::Alpha => &self.pipelines.alpha,
                     FxBlend::Additive => &self.pipelines.additive,
                     FxBlend::Solid => &self.pipelines.solid,
@@ -853,6 +908,7 @@ fn fx_uniforms(params: &FxDrawParams) -> FxUniforms {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::beam_shape::BeamKind;
 
     fn params(fog: Option<([f32; 3], f32)>) -> FxDrawParams {
         FxDrawParams {
@@ -1050,6 +1106,21 @@ mod tests {
         };
         assert_eq!(show(&[green, red], &[]), [true, false, false]);
         assert_eq!(show(&[red, green], &[]), [true, true, false]);
+        // The same with the outline of the original.
+        let shaped = |b: FxBeam| FxBeam {
+            width: 20.0,
+            shape: Some(BeamShape {
+                kind: BeamKind::Line,
+                flags: 0,
+                amplitude: 0.0,
+                speed: 0.0,
+                freq: 0.0,
+            }),
+            ..b
+        };
+        let (thick_green, thick_red) = (shaped(green), shaped(red));
+        assert_eq!(show(&[thick_green, thick_red], &[]), [true, false, false]);
+        assert_eq!(show(&[thick_red, thick_green], &[]), [true, true, false]);
         // A temporary beam comes before the beams of entities.
         let temp = FxBeam {
             entity: false,

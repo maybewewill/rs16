@@ -13,10 +13,11 @@ use cs_assets::mdl::{
 use cs_assets::spr::SpriteType;
 use cs_assets::wad::WadArchive;
 use cs_client::camera::Camera;
+use cs_client::render::beam_shape::beam_vertices;
 use cs_client::render::bsp_renderer::{BspDrawParams, BspRenderer};
 use cs_client::render::decal_place::DecalPlacement;
 use cs_client::render::decal_renderer::DecalRenderer;
-use cs_client::render::fx_renderer::FxRenderer;
+use cs_client::render::fx_renderer::{FxDrawParams, FxRenderer};
 use cs_client::render::gamma::{GammaParams, apply_goldsrc_gamma_rgb};
 use cs_client::render::lighting::{
     DLightPool, GpuLightsUniform, TextureFilterMode, generate_mipmaps_rgba, local_flashlight_dlight,
@@ -44,7 +45,7 @@ use cs_clientcore::tempents::{DynamicLight, ParticleEffect};
 use cs_pm::collision::WorldCollision;
 use cs_proto48::tempent::{BeamParams, TempEffect, te};
 use cs_vfs::Vfs;
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 
 fn sample_test_mdl() -> StudioModel {
     let mut mdl = StudioModel {
@@ -689,11 +690,27 @@ fn beams_and_lasers_subdivision_and_kill() {
     );
     let mut fx_beams = Vec::new();
     bs.emit_fx(1.1, &mut fx_beams);
-    // Noise 4 (0.04 of the length) splits 100 units into ceil(100 / 12) displaced divisions
-    // (GAP-152: retail fractal noise instead of a fixed 10-piece sine).
-    assert_eq!(fx_beams.len(), 9);
+    assert_eq!(fx_beams.len(), 1);
     assert_eq!(fx_beams[0].start, Vec3::ZERO);
-    assert_eq!(fx_beams[8].end, Vec3::new(100.0, 0.0, 0.0));
+    assert_eq!(fx_beams[0].end, Vec3::new(100.0, 0.0, 0.0));
+    // 100 units are 10 segments (100 * 0.075 + 3), which is 9 quads with two vertices per edge.
+    let shape = fx_beams[0].shape.unwrap();
+    assert_eq!(shape.amplitude, 0.04);
+    let params = FxDrawParams {
+        view_proj: Mat4::IDENTITY,
+        cam_pos: Vec3::ZERO,
+        cam_right: Vec3::X,
+        cam_up: Vec3::Z,
+        gamma: 2.5,
+        texgamma: 2.0,
+        brightness: 1.0,
+        software_mode: false,
+        fog: None,
+    };
+    let mut vertices = Vec::new();
+    let mut random = cs_clientcore::tempents::FxRandom::default();
+    let surface = beam_vertices(&fx_beams[0], &shape, &params, &mut random, &mut vertices);
+    assert_eq!(surface.pieces(&vertices).count(), 9);
     assert_eq!(te::EXPLODEMODEL, 107);
 }
 

@@ -375,8 +375,8 @@ pub struct SpectatorVguiUi {
     spec_menu_tree: Option<CommandMenuTree>,
     /// Retail `spectcammenu.txt` (view combo entries).
     cam_menu_tree: Option<CommandMenuTree>,
-    /// The map on which `#Spec_Duck` was shown.
-    hinted_map: Option<String>,
+    /// `#Spec_Duck` was queued since the bars opened.
+    hinted: bool,
     /// The text of `extrainfo` in the top bar.
     extra_info: String,
     /// `HudState::spectator_updates` when the bars opened.
@@ -396,7 +396,7 @@ impl Default for SpectatorVguiUi {
             view_popup: false,
             spec_menu_tree: None,
             cam_menu_tree: None,
-            hinted_map: None,
+            hinted: false,
             extra_info: String::new(),
             updates_at_open: None,
             filled: None,
@@ -404,17 +404,35 @@ impl Default for SpectatorVguiUi {
     }
 }
 
+fn in_a_team(hud: &HudState, local_slot: Option<u8>) -> bool {
+    local_slot
+        .and_then(|slot| hud.players.get(&(slot + 1)))
+        .is_some_and(|p| matches!(p.team.as_str(), "CT" | "TERRORIST"))
+}
+
+/// Queues `#Spec_Duck`, which a player of a team never sees (client.dll 0x10036fd0).
+fn queue_menu_hint(hud: &mut HudState, local_slot: Option<u8>, now: f64) {
+    if !in_a_team(hud, local_slot) {
+        hud.hud_texts.push_back(HudTextEntry {
+            text: "#Spec_Duck".into(),
+            args: Vec::new(),
+            style: 1,
+            source: HudTextSource::ClientHint,
+            received_at: now,
+        });
+    }
+}
+
 impl SpectatorVguiUi {
     /// The watched player and the local player's money (only a player of a team has it) for the
-    /// bars. The first time somebody is watched on a map, the hint how to open the menu is queued,
-    /// but never for a player of a team (client.dll 0x100b0da0 and 0x10036fd0).
+    /// bars. The first time somebody is watched after the bars opened, the hint how to open the
+    /// menu is queued, known name or not (client.dll 0x100abae0, 0x100b0da0 and 0x100afc30).
     pub fn observe(
         &mut self,
         hud: &mut HudState,
         names: &BTreeMap<u8, String>,
         observed: u8,
         local_slot: Option<u8>,
-        map: &str,
         now: f64,
     ) -> (Option<SpectatorTarget>, Option<i32>) {
         // Opening the bars empties the name (client.dll 0x100afc30), and the server's change to
@@ -434,26 +452,32 @@ impl SpectatorVguiUi {
             }
         };
         self.filled = Some((updates, observed, target.clone()));
-        let money = local_slot
-            .and_then(|slot| hud.players.get(&(slot + 1)))
-            .filter(|p| matches!(p.team.as_str(), "CT" | "TERRORIST"))
-            .map(|_| hud.money);
-        let hinted = self.hinted_map.as_deref() == Some(map);
-        if target.is_some() && money.is_none() && !self.menu_visible && !hinted {
-            self.hinted_map = Some(map.to_string());
-            hud.hud_texts.push_back(HudTextEntry {
-                text: "#Spec_Duck".into(),
-                args: Vec::new(),
-                style: 1,
-                source: HudTextSource::ClientHint,
-                received_at: now,
-            });
+        let money = in_a_team(hud, local_slot).then_some(hud.money);
+        let watching = observed != 0 && self.mode != SpectatorMode::FreeLook;
+        if watching && !self.menu_visible && !self.hinted {
+            self.hinted = true;
+            queue_menu_hint(hud, local_slot, now);
         }
         (target, money)
     }
 
+    /// `spec_menu`: closing the menu shows the hint again, open or not (client.dll 0x100aa5f0).
+    pub fn show_menu(
+        &mut self,
+        visible: bool,
+        hud: &mut HudState,
+        local_slot: Option<u8>,
+        now: f64,
+    ) {
+        self.menu_visible = visible;
+        if !visible {
+            queue_menu_hint(hud, local_slot, now);
+        }
+    }
+
     /// The bars are not shown.
     pub fn closed(&mut self) {
+        self.hinted = false;
         self.updates_at_open = None;
         self.filled = None;
     }
@@ -1462,7 +1486,7 @@ mod tests {
             if reopen {
                 ui.closed();
             }
-            let (target, _) = ui.observe(hud, &names, observed, Some(0), "de_dust2", 1.0);
+            let (target, _) = ui.observe(hud, &names, observed, Some(0), 1.0);
             spectator_bottom_label(None, target.as_ref())
         };
         assert_eq!(label(&mut hud, 1, false), "");
@@ -1481,7 +1505,7 @@ mod tests {
         let mut hud = HudState::default();
         let mut names = BTreeMap::new();
         let label = |ui: &mut SpectatorVguiUi, hud: &mut HudState, names: &_| {
-            let (target, _) = ui.observe(hud, names, 2, Some(0), "de_dust2", 1.0);
+            let (target, _) = ui.observe(hud, names, 2, Some(0), 1.0);
             spectator_bottom_label(None, target.as_ref())
         };
         assert_eq!(label(&mut ui, &mut hud, &names), "");
@@ -1498,7 +1522,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_hint_is_queued_once_and_not_for_players_of_a_team() {
+    fn menu_hint_comes_with_the_bars_and_not_for_players_of_a_team() {
         use cs_clientcore::hud::PlayerScore;
         let mut ui = SpectatorVguiUi::default();
         let mut hud = HudState {
@@ -1513,8 +1537,8 @@ mod tests {
         hud.players.insert(2, team("TERRORIST"));
         hud.spec_health = Some((55, 2));
         let names = BTreeMap::from([(0, "me".to_string()), (1, "feel".to_string())]);
-        let mut observe = |hud: &mut HudState, slot, map| {
-            let out = ui.observe(hud, &names, slot, Some(0), map, 1.0);
+        let observe = |ui: &mut SpectatorVguiUi, hud: &mut HudState, slot| {
+            let out = ui.observe(hud, &names, slot, Some(0), 1.0);
             (out, hud.hud_texts.len())
         };
         let feel = SpectatorTarget {
@@ -1523,13 +1547,26 @@ mod tests {
             team_id: 1,
         };
         // A dead player of a team sees their money and no hint.
-        let seen = observe(&mut hud, 2, "de_dust2");
+        let seen = observe(&mut ui, &mut hud, 2);
         assert_eq!(seen, ((Some(feel.clone()), Some(800)), 0));
+        ui.show_menu(false, &mut hud, Some(0), 1.0);
+        assert!(hud.hud_texts.is_empty());
+        ui.closed();
         hud.players.insert(1, team("SPECTATOR"));
-        assert_eq!(observe(&mut hud, 0, "de_dust2"), ((None, None), 0));
-        assert_eq!(observe(&mut hud, 2, "de_dust2"), ((Some(feel), None), 1));
-        assert_eq!(observe(&mut hud, 2, "de_dust2").1, 1);
-        assert_eq!(observe(&mut hud, 2, "de_aztec").1, 2);
+        assert_eq!(observe(&mut ui, &mut hud, 0), ((None, None), 0));
+        ui.mode = SpectatorMode::FreeLook;
+        assert_eq!(observe(&mut ui, &mut hud, 2).1, 0);
+        ui.mode = SpectatorMode::ChaseFree;
+        assert_eq!(observe(&mut ui, &mut hud, 2), ((Some(feel), None), 1));
+        assert_eq!(observe(&mut ui, &mut hud, 2).1, 1);
+        // Opened again, somebody without a known name; the open menu needs no hint.
+        ui.closed();
+        assert_eq!(observe(&mut ui, &mut hud, 3), ((None, None), 2));
+        ui.closed();
+        ui.show_menu(true, &mut hud, Some(0), 1.0);
+        assert_eq!(observe(&mut ui, &mut hud, 2).1, 2);
+        ui.show_menu(false, &mut hud, Some(0), 1.0);
+        assert_eq!(hud.hud_texts.len(), 3);
     }
 
     /// Places measured in a 1280x800 capture of retail with `de_dust2` (97 px) in `extrainfo`.

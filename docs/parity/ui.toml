@@ -52,7 +52,7 @@ evidence = "crates/cs-client/tests/phase10_ui.rs::ui_hud_health_armor_ammo_money
 [[item]]
 id = "ui_hud_crosshair_and_awp_scope"
 status = "verified"
-evidence = "crates/cs-client/tests/phase10_ui.rs::ui_hud_crosshair_and_awp_scope_adjusts_color_and_renders; crates/cs-client/src/ui/mod.rs::tests::nvg_crosshair_honors_cl_crosshair_translucent_and_alpha, sniper_weapons_and_zoomed_fov_suppress_dynamic_crosshair; Ghidra client.dll FUN_10043a60, FUN_10043ff0 & FUN_10064f90 + 1280x800 capture rust_hud_1280x800.png vs orig_chat_1280x800.png"
+evidence = "crates/cs-client/tests/phase10_ui.rs::ui_hud_crosshair_and_awp_scope_adjusts_color_and_renders; crates/cs-client/src/ui/mod.rs::tests::nvg_crosshair_is_red_and_never_additive, sniper_weapons_and_zoomed_fov_suppress_dynamic_crosshair; Ghidra client.dll FUN_10043a60, FUN_10043ff0 & FUN_10064f90 + 1280x800 capture rust_hud_1280x800.png vs orig_chat_1280x800.png"
 
 [[item]]
 id = "ui_hud_radar_and_nvg_overlay"

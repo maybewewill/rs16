@@ -162,7 +162,7 @@ fn hud_state_after_golden_join() {
     assert_eq!(hud.team_scores["CT"], 0);
     assert_eq!(hud.team_scores["TERRORIST"], 0);
     // The buy zone icon, green.
-    let icon = &hud.status_icons["buyzone"];
+    let icon = hud.status_icons.get("buyzone").unwrap();
     assert_eq!((icon.status, icon.color), (1, Some([0, 160, 0])));
     // The text messages and the MOTD, whole.
     let first = &hud.text[0];

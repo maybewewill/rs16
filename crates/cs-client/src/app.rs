@@ -2120,7 +2120,10 @@ impl Cs16App {
                     EngineAction::SpecMode(args) => self.spec_mode_command(&args),
                     EngineAction::SpecToggleInset => self.spec_toggle_inset(),
                     EngineAction::SpecMenu(visible) => {
-                        self.spectator_ui.menu_visible = visible != 0;
+                        let (slot, now) = (self.session.local_slot(), self.session.now());
+                        let ui = &mut self.spectator_ui;
+                        self.session
+                            .with_hud_mut(|h| ui.show_menu(visible != 0, h, slot, now));
                     }
                     EngineAction::RecordDemo(name) => {
                         if name.trim().is_empty() {
@@ -4657,8 +4660,7 @@ impl Cs16App {
                 let local_slot = self.session.local_slot();
                 let spectator_ui = &mut self.spectator_ui;
                 let observe = |h: &mut HudState| {
-                    let map = map_name.as_str();
-                    spectator_ui.observe(h, &names, observed_target, local_slot, map, sess_now)
+                    spectator_ui.observe(h, &names, observed_target, local_slot, sess_now)
                 };
                 let (target, money) = if show_spec_gui {
                     self.session.with_hud_mut(observe).unwrap_or_default()

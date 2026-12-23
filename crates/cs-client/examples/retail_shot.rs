@@ -296,16 +296,16 @@ fn spawn_hud(
     let mut pickups = cs_client::ui::hud::PickupHistory::default();
     pickups.update(&mut state, Some(&sprites), h as f32, 0.0, 5.0);
     if scene.defuser {
-        state.status_icons.insert(
-            "defuser".into(),
+        state.status_icons.set(
+            "defuser",
             StatusIcon {
                 status: 1,
                 color: Some([0, 160, 0]),
             },
         );
     }
-    state.status_icons.insert(
-        "buyzone".into(),
+    state.status_icons.set(
+        "buyzone",
         StatusIcon {
             status: 1,
             color: Some([0, 160, 0]),
@@ -359,12 +359,15 @@ fn spawn_hud(
         ..HudExtrasContext::default()
     };
     let mut out = (egui::TexturesDelta::default(), Vec::new());
-    // Fonts are measured in the first pass. `scores3` is the board held for a while.
-    let (passes, step) = if dialog == Some("scores3") {
-        (12, 0.2)
-    } else {
-        (2, 0.0)
+    // Fonts are measured in the first pass. `scores3` is the board held for a while, and the rows
+    // of the game menu need a moment to come up.
+    let (passes, step) = match dialog {
+        Some("scores3") => (12, 0.2),
+        Some("menu") => (3, 1.0),
+        _ => (2, 0.0),
     };
+    let mut game_menu = cs_client::ui::main_menu::MainMenuUi::default();
+    game_menu.load_resources(vfs, &language);
     let mut menu = cs_client::ui::screens::buy_team_class::BuyClassTeamMenuUi::default();
     for pass in 0..passes {
         let input = egui::RawInput {
@@ -377,9 +380,7 @@ fn spawn_hud(
         };
         ctx.begin_pass(input);
         if dialog == Some("menu") {
-            use cs_client::ui::main_menu::{MainMenuRenderCtx, MainMenuUi};
-            let mut menu = MainMenuUi::default();
-            menu.load_resources(vfs, &language);
+            use cs_client::ui::main_menu::MainMenuRenderCtx;
             // The captures have the fonts of a russian Steam and english texts.
             let loc = cs_assets::scheme::LocalizationTable::load_language(vfs, "english");
             let mut cvars = cs_cvar::CVarRegistry::new_with_defaults();
@@ -394,7 +395,7 @@ fn spawn_hud(
                     cs_assets::scheme::VguiColors::load(vfs),
                 ),
             };
-            menu.show(&ctx, &mut runtime, &mut cvars, &menu_ctx);
+            game_menu.show(&ctx, &mut runtime, &mut cvars, &menu_ctx);
             let full = ctx.end_pass();
             out.0.append(full.textures_delta);
             out.1 = ctx.tessellate(full.shapes, 1.0);
@@ -761,6 +762,7 @@ impl Crowd {
             ("first frame", self.size, true),
             ("unarmed", self.size, false),
             ("effects", self.size, true),
+            ("half of them out of view", self.size, true),
             ("armed", self.size, true),
         ] {
             let effects = label == "effects";
@@ -774,10 +776,16 @@ impl Crowd {
             let (mut cpu, mut all) = (Vec::new(), Vec::new());
             for frame in 0..frames {
                 let now = 1.0 + frame as f32 / 100.0;
+                let mut entities = self.players(size, armed, now, floor);
+                if label.starts_with("half") {
+                    for e in entities.iter_mut().step_by(2) {
+                        e.seen = [false; 2];
+                    }
+                }
                 renderer.set_entity_scene(Some(SceneFrame {
                     time: now,
                     view: ViewBasis::from_angles(self.eye, Vec3::new(self.pitch, self.yaw, 0.0)),
-                    entities: self.players(size, armed, now, floor),
+                    entities,
                     shadows: Vec::new(),
                     quads: Vec::new(),
                 }));

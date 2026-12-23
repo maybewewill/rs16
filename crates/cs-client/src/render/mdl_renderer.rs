@@ -28,7 +28,9 @@ use crate::render::lighting::{
     GpuLightsUniform, TextureFilterMode, TextureKind, TextureUploadConfig, create_sampler,
     upload_rgba_texture_mipmapped, upload_rgba_texture_mipmapped_with_config,
 };
-use crate::render::scene::{EntRenderMode, RENDERFX_EXPLODE, RENDERFX_GLOW_SHELL, StudioShadow};
+use crate::render::scene::{
+    EntRenderMode, FramePass, RENDERFX_EXPLODE, RENDERFX_GLOW_SHELL, StudioShadow,
+};
 
 /// Maximum posed bones uploaded to the GPU vertex shader per studio instance (`MAXSTUDIOBONES`).
 /// `128 * 3 * 16 = 6,144` bytes — strictly inside WebGL2's `16,384`-byte uniform buffer cap.
@@ -2154,6 +2156,7 @@ impl MdlRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         shadows: &[StudioShadow],
+        pass: FramePass,
         params: &MdlPassParams,
     ) {
         let (fog_rgb, fog_density) = params.fog.unwrap_or(([0.0, 0.0, 0.0], 0.0));
@@ -2183,7 +2186,8 @@ impl MdlRenderer {
             return;
         }
         self.scratch_shadow_verts.clear();
-        for s in shadows.iter().filter(|s| s.sprite.is_none()) {
+        let discs = shadows.iter().filter(|s| s.sprite.is_none());
+        for s in discs.filter(|s| s.seen[pass as usize]) {
             push_shadow_disc_vertices(s, &mut self.scratch_shadow_verts);
         }
         self.shadow_vertex_count = self.scratch_shadow_verts.len() as u32;
@@ -2656,6 +2660,7 @@ mod tests {
             radius: 18.0,
             alpha: 0.45,
             sprite: None,
+            seen: [true; 2],
             quad: [Vec3::ZERO; 4],
         };
         let verts = build_shadow_disc_vertices(&shadow);

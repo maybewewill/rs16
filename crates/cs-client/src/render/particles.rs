@@ -8,9 +8,8 @@ use cs_pm::collision::{
 use cs_proto48::tempent::{BeamParams, TempEffect};
 use glam::Vec3;
 
-use crate::render::beam_geom::{
-    BeamGeomSpec, beam_v_span, build_beam_pieces, decode_beam_attachment,
-};
+use crate::render::beam_geom::decode_beam_attachment;
+use crate::render::beam_shape::{BeamKind, BeamShape};
 use crate::render::fx_renderer::{FxBeam, FxPoint, FxTex};
 
 pub mod retail;
@@ -542,34 +541,44 @@ impl ParticleSystem {
 }
 
 #[derive(Debug, Clone)]
-enum BeamShape {
-    Segment {
+enum ClientBeamShape {
+    Beam {
+        kind: BeamKind,
         start: Vec3,
         end: Vec3,
-        start_ent: Option<(u16, u8)>,
-        end_ent: Option<(u16, u8)>,
+        ends: [Option<BeamEnd>; 2],
     },
-    Ring {
-        center: Vec3,
-        axis_radius: Vec3,
-        mode: RingMode,
-    },
-    FollowTrail {
-        entity: (u16, u8),
-        points: Vec<Vec3>,
+    /// `TE_BEAMFOLLOW`, newest point first.
+    Trail {
+        at: Vec3,
+        entity: Option<BeamEnd>,
+        points: Vec<TrailPoint>,
+        /// The way from the entity to the newest point is a piece of its own.
+        to_entity: bool,
     },
     /// `TE_TRACER`: the retail tracer particle (`R_TracerEffect` / `CL_DrawTracers`). `org` is the
     /// tail, which advances with `vel`; the streak is drawn ahead of it.
     Tracer { org: Vec3, vel: Vec3, last: f64 },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RingMode {
-    Torus,
-    Disk,
-    Cylinder,
-    EntityRing,
+/// The entity a beam is tied to.
+#[derive(Debug, Clone, Copy)]
+struct BeamEnd {
+    /// The field of the message, attachment bits and all.
+    raw: u16,
+    seen: bool,
 }
+
+#[derive(Debug, Clone, Copy)]
+struct TrailPoint {
+    at: Vec3,
+    die: f64,
+}
+
+/// How far an entity moves before its trail gets a new point.
+const TRAIL_STEP: f32 = 32.0;
+/// The original has this many beams for messages.
+const MAX_BEAMS: usize = 128;
 
 /// The retail tracer cvars (`tracerspeed`, `traceroffset`, `tracerlength`, `tracerred`,
 /// `tracergreen`, `tracerblue`, `traceralpha`).
@@ -624,47 +633,50 @@ const TRACER_OFFSET_JITTER: (i32, i32) = (-10, 9);
 
 #[derive(Debug, Clone)]
 struct ActiveClientBeam {
-    shape: BeamShape,
-    /// Full ribbon width in world units.
+    shape: ClientBeamShape,
+    /// To each side.
     width: f32,
-    /// Noise amplitude as a fraction of the beam length.
     amplitude: f32,
     color: [f32; 4],
-    born: f64,
+    /// Infinite for a beam that lasts until it is killed.
     die: f64,
-    additive: bool,
-    seed: u32,
-    /// Precache index of the beam sprite (`BeamParams::sprite`); `0` draws a flat colour.
+    /// How long a point of a trail lasts.
+    life: f64,
+    /// Precache index of the beam sprite.
     model: u16,
-    /// `V` units per second (`speed * 0.1`).
-    scroll_speed: f32,
-    start_frame: f32,
-    frame_rate: f32,
-    /// Beams that fade out with their remaining life (follow trails, rings).
-    fades: bool,
+    speed: f32,
+    freq: f32,
+    start_frame: u8,
+    frame_rate: f64,
 }
 
 /// Manages client temporary and entity beams (`TE_BEAM*`, `TE_LIGHTNING`, `TE_KILLBEAM`,
-/// `TE_TRACER`).
+/// `TE_TRACER`; `hw.dll` `0x101ea110` and the functions around it).
 #[derive(Debug, Clone, Default)]
 pub struct BeamSystem {
     beams: Vec<ActiveClientBeam>,
-    seed_counter: u32,
+    /// The colours of the beams that are over, last one last. `TE_LIGHTNING` sets no colour, so
+    /// it gets the one of the beam whose place it takes, and black on a fresh map.
+    old_colors: Vec<[f32; 3]>,
+    /// `cl.time` of the last step.
+    stepped: Option<f64>,
+    random: FxRandom,
     tracer: TracerParams,
 }
 
-fn beam_color_from_params(b: &BeamParams) -> [f32; 4] {
-    [
-        f32::from(b.color[0]) / 255.0,
-        f32::from(b.color[1]) / 255.0,
-        f32::from(b.color[2]) / 255.0,
-        (f32::from(b.brightness) / 255.0).max(0.08),
-    ]
+fn unit_color(color: [u8; 3]) -> [f32; 3] {
+    color.map(|c| f32::from(c) / 255.0)
 }
 
-/// Retail ribbon width: the `TE` width byte is in tenths of a world unit.
-pub fn te_beam_width(width: u8) -> f32 {
-    f32::from(width) * 0.1
+/// When something that lasts `life` seconds from `now` on is over. The original keeps it as a
+/// 32 bit number, which decides whether it is there for one more frame.
+fn dies(now: f64, life: f64) -> f64 {
+    f64::from((now + life) as f32)
+}
+
+/// A byte of a message in tenths.
+fn tenths(byte: u8) -> f32 {
+    (f64::from(byte) * 0.1) as f32
 }
 
 impl BeamSystem {
@@ -679,6 +691,8 @@ impl BeamSystem {
 
     pub fn clear(&mut self) {
         self.beams.clear();
+        self.old_colors.clear();
+        self.stepped = None;
     }
 
     pub fn len(&self) -> usize {
@@ -689,53 +703,123 @@ impl BeamSystem {
         self.beams.is_empty()
     }
 
-    pub fn kill_entity_beams(&mut self, entity: u16) {
-        self.beams.retain(|b| match &b.shape {
-            BeamShape::Segment {
-                start_ent, end_ent, ..
-            } => {
-                start_ent.is_none_or(|(e, _)| e != entity)
-                    && end_ent.is_none_or(|(e, _)| e != entity)
+    /// Takes out the beams `over` is true for.
+    fn remove(&mut self, mut over: impl FnMut(&mut ActiveClientBeam) -> bool) {
+        let old_colors = &mut self.old_colors;
+        self.beams.retain_mut(|b| {
+            let over = over(b);
+            if over && !matches!(b.shape, ClientBeamShape::Tracer { .. }) {
+                old_colors.push([b.color[0], b.color[1], b.color[2]]);
             }
-            BeamShape::FollowTrail { entity: e, .. } => e.0 != entity,
-            BeamShape::Ring { .. } | BeamShape::Tracer { .. } => true,
+            !over
         });
     }
 
-    fn base_beam(shape: BeamShape, now: f64, die: f64, seed: u32) -> ActiveClientBeam {
-        ActiveClientBeam {
-            shape,
-            width: 1.0,
-            amplitude: 0.0,
-            color: [1.0; 4],
-            born: now,
-            die,
-            additive: true,
-            seed,
-            model: 0,
-            scroll_speed: 0.0,
-            start_frame: 0.0,
-            frame_rate: 0.0,
-            fades: false,
-        }
+    /// `TE_KILLBEAM` (`0x101ea800`): `raw` has to be the same field the beam was made with, with
+    /// its attachment. A trail only gets no new points.
+    pub fn kill_entity_beams(&mut self, raw: u16) {
+        let is = |end: &Option<BeamEnd>| end.is_some_and(|end| end.raw == raw);
+        self.remove(|b| match &mut b.shape {
+            ClientBeamShape::Beam { ends, .. } => ends.iter().any(is),
+            ClientBeamShape::Trail { entity, .. } => {
+                if is(entity) {
+                    *entity = None;
+                }
+                false
+            }
+            ClientBeamShape::Tracer { .. } => false,
+        });
     }
 
-    fn from_params(shape: BeamShape, now: f64, beam: &BeamParams, seed: u32) -> ActiveClientBeam {
-        // `life 0` is a beam that lasts until it is killed.
-        let life = if beam.life == 0 {
-            f64::from(u32::MAX)
-        } else {
-            f64::from(beam.life) * 0.1
+    /// A beam that lasts `life` seconds (`0x101eab70`). There is none when all are in use.
+    fn add(
+        &mut self,
+        shape: ClientBeamShape,
+        now: f64,
+        life: f32,
+        speed: f32,
+        set: impl FnOnce(&mut ActiveClientBeam),
+    ) {
+        let in_use = |b: &&ActiveClientBeam| !matches!(b.shape, ClientBeamShape::Tracer { .. });
+        if self.beams.iter().filter(in_use).count() >= MAX_BEAMS {
+            return;
+        }
+        let [r, g, b] = self.old_colors.pop().unwrap_or_default();
+        let mut beam = ActiveClientBeam {
+            shape,
+            width: 0.0,
+            amplitude: 0.0,
+            color: [r, g, b, 1.0],
+            die: dies(now, f64::from(life)),
+            life: f64::from(life),
+            model: 0,
+            speed,
+            freq: (f64::from(speed) * now) as f32,
+            start_frame: 0,
+            frame_rate: 0.0,
         };
-        let mut b = Self::base_beam(shape, now, now + life, seed);
-        b.width = te_beam_width(beam.width);
-        b.amplitude = f32::from(beam.noise) * 0.01;
-        b.color = beam_color_from_params(beam);
-        b.model = beam.sprite;
-        b.scroll_speed = f32::from(beam.speed) * 0.1;
-        b.start_frame = f32::from(beam.start_frame);
-        b.frame_rate = f32::from(beam.frame_rate);
-        b
+        set(&mut beam);
+        self.beams.push(beam);
+    }
+
+    fn add_with_params(&mut self, shape: ClientBeamShape, now: f64, beam: &BeamParams) {
+        // The three that grow take the width as it is.
+        let grows = matches!(
+            shape,
+            ClientBeamShape::Beam {
+                kind: BeamKind::Torus | BeamKind::Disk | BeamKind::Cylinder,
+                ..
+            }
+        );
+        let speed = f32::from(beam.speed / 10);
+        self.add(shape, now, tenths(beam.life), speed, |b| {
+            if beam.life == 0 {
+                b.die = f64::INFINITY;
+            }
+            b.width = if grows {
+                f32::from(beam.width)
+            } else {
+                tenths(beam.width)
+            };
+            b.amplitude = (f64::from(beam.noise) * 0.01) as f32;
+            let [red, green, blue] = unit_color(beam.color);
+            b.color = [red, green, blue, f32::from(beam.brightness) / 255.0];
+            b.model = beam.sprite;
+            b.start_frame = beam.start_frame;
+            b.frame_rate = f64::from(tenths(beam.frame_rate));
+        });
+    }
+
+    /// A beam between points or entities. One to an entity the client does not know is not made,
+    /// unless it lasts forever: then it waits for the entity.
+    fn add_tied(
+        &mut self,
+        kind: BeamKind,
+        [start, end]: [BeamSpot; 2],
+        now: f64,
+        beam: &BeamParams,
+        point: &mut dyn FnMut(u16, u8) -> Option<Vec3>,
+    ) {
+        let mut find = |spot: BeamSpot| match spot {
+            BeamSpot::Point(p) => (Some(p), None),
+            BeamSpot::Entity(raw) => {
+                let (entity, attachment) = decode_beam_attachment(raw);
+                let p = point(entity, attachment);
+                let seen = p.is_some();
+                (p, Some(BeamEnd { raw, seen }))
+            }
+        };
+        let ((start, start_end), (end, end_end)) = (find(start), find(end));
+        if beam.life != 0 && (start.is_none() || end.is_none()) {
+            return;
+        }
+        let shape = ClientBeamShape::Beam {
+            kind,
+            start: start.unwrap_or_default(),
+            end: end.unwrap_or_default(),
+            ends: [start_end, end_end],
+        };
+        self.add_with_params(shape, now, beam);
     }
 
     /// `R_TracerEffect`: start offset by `traceroffset + RandomLong(-10, 9)` along the shot, travel
@@ -754,26 +838,26 @@ impl BeamSystem {
         let dir = delta / len;
         let offset = jitter as f32 + self.tracer.offset;
         let org = start + dir * offset;
-        let mut b = Self::base_beam(
-            BeamShape::Tracer {
+        // `tracer{red,green,blue} * traceralpha` bytes, additive, alpha 255.
+        let [r, g, b] = self.tracer.color.map(|c| c * self.tracer.alpha);
+        let life = f64::from(len / speed);
+        self.beams.push(ActiveClientBeam {
+            shape: ClientBeamShape::Tracer {
                 org,
                 vel: dir * speed,
                 last: now,
             },
-            now,
-            now + f64::from(len / speed),
-            0,
-        );
-        b.width = TRACER_WIDTH;
-        // `tracer{red,green,blue} * traceralpha` bytes, additive, alpha 255.
-        let a = self.tracer.alpha;
-        b.color = [
-            self.tracer.color[0] * a,
-            self.tracer.color[1] * a,
-            self.tracer.color[2] * a,
-            1.0,
-        ];
-        self.beams.push(b);
+            width: TRACER_WIDTH,
+            amplitude: 0.0,
+            color: [r, g, b, 1.0],
+            die: now + life,
+            life,
+            model: 0,
+            speed: 0.0,
+            freq: 0.0,
+            start_frame: 0,
+            frame_rate: 0.0,
+        });
     }
 
     pub fn spawn_from_temp_effect(
@@ -782,65 +866,60 @@ impl BeamSystem {
         effect: &TempEffect,
         point: &mut dyn FnMut(u16, u8) -> Option<Vec3>,
     ) {
-        self.seed_counter = self.seed_counter.wrapping_add(1);
-        let seed = self.seed_counter;
-
+        use BeamSpot::{Entity, Point};
         match effect {
-            TempEffect::KillBeam { entity } => {
-                self.kill_entity_beams(decode_beam_attachment(*entity).0)
-            }
+            TempEffect::KillBeam { entity } => self.kill_entity_beams(*entity),
             TempEffect::BeamPoints { start, end, beam } => {
-                self.beams.push(Self::from_params(
-                    BeamShape::Segment {
-                        start: *start,
-                        end: *end,
-                        start_ent: None,
-                        end_ent: None,
-                    },
-                    now,
-                    beam,
-                    seed,
-                ));
+                let spots = [Point(*start), Point(*end)];
+                self.add_tied(BeamKind::Line, spots, now, beam, point);
             }
             TempEffect::BeamEntPoint {
                 start_entity,
                 end,
                 beam,
             } => {
-                let se = decode_beam_attachment(*start_entity);
-                let start = point(se.0, se.1).unwrap_or(*end);
-                self.beams.push(Self::from_params(
-                    BeamShape::Segment {
-                        start,
-                        end: *end,
-                        start_ent: Some(se),
-                        end_ent: None,
-                    },
-                    now,
-                    beam,
-                    seed,
-                ));
+                let spots = [Entity(*start_entity), Point(*end)];
+                self.add_tied(BeamKind::Line, spots, now, beam, point);
             }
             TempEffect::BeamEnts {
                 start_entity,
                 end_entity,
                 beam,
             } => {
-                let se = decode_beam_attachment(*start_entity);
-                let ee = decode_beam_attachment(*end_entity);
-                let start = point(se.0, se.1).unwrap_or(Vec3::ZERO);
-                let end = point(ee.0, ee.1).unwrap_or(start);
-                self.beams.push(Self::from_params(
-                    BeamShape::Segment {
-                        start,
-                        end,
-                        start_ent: Some(se),
-                        end_ent: Some(ee),
-                    },
-                    now,
-                    beam,
-                    seed,
-                ));
+                let spots = [Entity(*start_entity), Entity(*end_entity)];
+                self.add_tied(BeamKind::Line, spots, now, beam, point);
+            }
+            TempEffect::BeamRing {
+                start_entity,
+                end_entity,
+                beam,
+            } => {
+                let spots = [Entity(*start_entity), Entity(*end_entity)];
+                self.add_tied(BeamKind::Ring, spots, now, beam, point);
+            }
+            TempEffect::BeamTorus {
+                center,
+                axis_radius,
+                beam,
+            } => {
+                let spots = [Point(*center), Point(*axis_radius)];
+                self.add_tied(BeamKind::Torus, spots, now, beam, point);
+            }
+            TempEffect::BeamDisk {
+                center,
+                axis_radius,
+                beam,
+            } => {
+                let spots = [Point(*center), Point(*axis_radius)];
+                self.add_tied(BeamKind::Disk, spots, now, beam, point);
+            }
+            TempEffect::BeamCylinder {
+                center,
+                axis_radius,
+                beam,
+            } => {
+                let spots = [Point(*center), Point(*axis_radius)];
+                self.add_tied(BeamKind::Cylinder, spots, now, beam, point);
             }
             TempEffect::BeamFollow {
                 entity,
@@ -850,84 +929,26 @@ impl BeamSystem {
                 color,
                 brightness,
             } => {
-                let ent = decode_beam_attachment(*entity);
-                let pts = point(ent.0, ent.1).into_iter().collect();
-                let mut b = Self::base_beam(
-                    BeamShape::FollowTrail {
-                        entity: ent,
-                        points: pts,
-                    },
-                    now,
-                    now + f64::from(*life).max(1.0) * 0.1,
-                    seed,
-                );
-                b.width = te_beam_width(*width);
-                b.color = [
-                    f32::from(color[0]) / 255.0,
-                    f32::from(color[1]) / 255.0,
-                    f32::from(color[2]) / 255.0,
-                    (f32::from(*brightness) / 255.0).max(0.1),
-                ];
-                b.model = *sprite;
-                b.fades = true;
-                self.beams.push(b);
-            }
-            TempEffect::BeamTorus {
-                center,
-                axis_radius,
-                beam,
-            }
-            | TempEffect::BeamDisk {
-                center,
-                axis_radius,
-                beam,
-            }
-            | TempEffect::BeamCylinder {
-                center,
-                axis_radius,
-                beam,
-            } => {
-                let mode = match effect {
-                    TempEffect::BeamTorus { .. } => RingMode::Torus,
-                    TempEffect::BeamDisk { .. } => RingMode::Disk,
-                    _ => RingMode::Cylinder,
+                let (number, attachment) = decode_beam_attachment(*entity);
+                let Some(at) = point(number, attachment) else {
+                    return;
                 };
-                let mut b = Self::from_params(
-                    BeamShape::Ring {
-                        center: *center,
-                        axis_radius: *axis_radius,
-                        mode,
-                    },
-                    now,
-                    beam,
-                    seed,
-                );
-                b.fades = true;
-                self.beams.push(b);
-            }
-            TempEffect::BeamRing {
-                start_entity,
-                end_entity,
-                beam,
-            } => {
-                let sa = decode_beam_attachment(*start_entity);
-                let eb = decode_beam_attachment(*end_entity);
-                let a = point(sa.0, sa.1).unwrap_or(Vec3::ZERO);
-                let b_pos = point(eb.0, eb.1).unwrap_or(a + Vec3::X * 32.0);
-                let mid = (a + b_pos) * 0.5;
-                let rad = ((b_pos - a).length() * 0.5).max(8.0);
-                let mut b = Self::from_params(
-                    BeamShape::Ring {
-                        center: mid,
-                        axis_radius: Vec3::new(0.0, 0.0, rad),
-                        mode: RingMode::EntityRing,
-                    },
-                    now,
-                    beam,
-                    seed,
-                );
-                b.fades = true;
-                self.beams.push(b);
+                let shape = ClientBeamShape::Trail {
+                    at,
+                    entity: Some(BeamEnd {
+                        raw: *entity,
+                        seen: true,
+                    }),
+                    points: Vec::new(),
+                    to_entity: false,
+                };
+                self.add(shape, now, tenths(*life), 1.0, |b| {
+                    b.width = f32::from(*width);
+                    let [red, green, blue] = unit_color(*color);
+                    b.color = [red, green, blue, f32::from(*brightness) / 255.0];
+                    b.model = *sprite;
+                    b.frame_rate = 1.0;
+                });
             }
             TempEffect::Lightning {
                 start,
@@ -937,23 +958,15 @@ impl BeamSystem {
                 amplitude,
                 sprite,
             } => {
-                // `TE_LIGHTNING`: white, full brightness, scroll speed 1.
-                let mut b = Self::base_beam(
-                    BeamShape::Segment {
-                        start: *start,
-                        end: *end,
-                        start_ent: None,
-                        end_ent: None,
-                    },
-                    now,
-                    now + f64::from(*life).max(1.0) * 0.1,
-                    seed,
-                );
-                b.width = te_beam_width(*width);
-                b.amplitude = f32::from(*amplitude) * 0.01;
-                b.model = *sprite;
-                b.scroll_speed = 1.0;
-                self.beams.push(b);
+                self.add(line(*start, *end), now, tenths(*life), 3.5, |b| {
+                    if *life == 0 {
+                        b.die = f64::INFINITY;
+                    }
+                    b.width = tenths(*width);
+                    b.amplitude = (f64::from(*amplitude) * 0.01) as f32;
+                    b.color[3] = 0.6;
+                    b.model = *sprite;
+                });
             }
             TempEffect::BeamSprite {
                 start,
@@ -961,160 +974,157 @@ impl BeamSystem {
                 beam_sprite,
                 ..
             } => {
-                let mut b = Self::base_beam(
-                    BeamShape::Segment {
-                        start: *start,
-                        end: *end,
-                        start_ent: None,
-                        end_ent: None,
-                    },
-                    now,
-                    now + 0.25,
-                    seed,
-                );
-                b.width = 2.0;
-                b.model = *beam_sprite;
-                self.beams.push(b);
+                let brightness = self.random.float(0.5, 0.655);
+                self.add(line(*start, *end), now, 0.01, 5.0, |b| {
+                    b.width = 0.4;
+                    b.color = [1.0, 0.0, 0.0, brightness];
+                    b.model = *beam_sprite;
+                });
             }
             TempEffect::Tracer { start, end } => {
-                // `RandomLong(-10, 9)`, derived from the effect seed (deterministic).
-                let span = (TRACER_OFFSET_JITTER.1 - TRACER_OFFSET_JITTER.0 + 1) as u32;
-                let jitter = TRACER_OFFSET_JITTER.0
-                    + (seed.wrapping_mul(2_654_435_761).rotate_left(11) % span) as i32;
+                let (low, high) = TRACER_OFFSET_JITTER;
+                let jitter = self.random.long(low, high);
                 self.spawn_tracer(now, *start, *end, jitter);
             }
             _ => {}
         }
     }
 
+    /// Moves the beams on to `now` (`cl.time`) and to where their entities are.
     pub fn step(&mut self, now: f64, point: &mut dyn FnMut(u16, u8) -> Option<Vec3>) {
-        self.beams.retain_mut(|b| {
-            if now >= b.die {
-                return false;
+        let dt = (now - self.stepped.replace(now).unwrap_or(now)).max(0.0);
+        self.remove(|b| {
+            let over = match b.shape {
+                ClientBeamShape::Tracer { .. } => now >= b.die,
+                _ => now > b.die,
+            };
+            if over {
+                return true;
             }
+            b.freq += dt as f32;
             match &mut b.shape {
-                BeamShape::Segment {
-                    start,
-                    end,
-                    start_ent,
-                    end_ent,
+                ClientBeamShape::Beam {
+                    start, end, ends, ..
                 } => {
-                    if let Some((se, sa)) = *start_ent
-                        && let Some(p) = point(se, sa)
-                    {
-                        *start = p;
-                    }
-                    if let Some((ee, ea)) = *end_ent
-                        && let Some(p) = point(ee, ea)
-                    {
-                        *end = p;
-                    }
-                }
-                BeamShape::FollowTrail { entity, points } => {
-                    if let Some(p) = point(entity.0, entity.1)
-                        && points
-                            .last()
-                            .is_none_or(|last| last.distance_squared(p) > 4.0)
-                    {
-                        if points.len() >= 32 {
-                            points.remove(0);
+                    let way = *end - *start;
+                    for (i, spot) in [&mut *start, &mut *end].into_iter().enumerate() {
+                        let Some(tied) = &mut ends[i] else {
+                            continue;
+                        };
+                        let (entity, attachment) = decode_beam_attachment(tied.raw);
+                        if let Some(p) = point(entity, attachment) {
+                            *spot = p;
+                            tied.seen = true;
+                        } else if i == 0 && tied.seen && attachment == 0 {
+                            // The start entity is gone (`0x101edd10`): so is the beam, or it
+                            // stays where it is if it lasts forever.
+                            *ends = [None; 2];
+                            return b.die.is_finite();
                         }
-                        points.push(p);
+                    }
+                    if (*end - *start).length() <= 1e-7 {
+                        *end = *start + way;
                     }
                 }
-                BeamShape::Tracer { org, vel, last } => {
+                ClientBeamShape::Trail {
+                    at,
+                    entity,
+                    points,
+                    to_entity,
+                } => {
+                    points.retain(|p| now <= p.die);
+                    *to_entity = false;
+                    let Some(tied) = *entity else {
+                        return false;
+                    };
+                    let (number, attachment) = decode_beam_attachment(tied.raw);
+                    match point(number, attachment) {
+                        Some(p) => *at = p,
+                        None if attachment == 0 => {
+                            *entity = None;
+                            return false;
+                        }
+                        None => {}
+                    }
+                    let distance = points.first().map(|p| (p.at - *at).length());
+                    if distance.is_none_or(|d| d >= TRAIL_STEP) {
+                        b.die = dies(now, b.life);
+                        let newest = TrailPoint {
+                            at: *at,
+                            die: b.die,
+                        };
+                        points.insert(0, newest);
+                    } else {
+                        *to_entity = distance != Some(0.0);
+                    }
+                }
+                ClientBeamShape::Tracer { org, vel, last } => {
                     let dt = (now - *last).max(0.0) as f32;
                     *org += *vel * dt;
                     *last = now;
                 }
-                BeamShape::Ring { .. } => {}
             }
-            true
+            false
         });
     }
 
+    /// The newest beam is drawn first.
     pub fn emit_fx(&self, now: f64, out: &mut Vec<FxBeam>) {
-        for b in &self.beams {
-            let total = (b.die - b.born).max(0.01);
-            let frac = if b.fades {
-                (1.0 - (now - b.born) / total).clamp(0.0, 1.0) as f32
-            } else {
-                1.0
-            };
-            let mut color = b.color;
-            color[3] *= frac;
-            let age = (now - b.born) as f32;
-            let tex = if b.model == 0 {
-                FxTex::White
-            } else {
-                FxTex::Model(b.model)
-            };
-            let frame = b.start_frame + age * b.frame_rate;
-            let scroll = (now as f32 * b.scroll_speed).fract();
-            let mk = |start: Vec3, end: Vec3, v0: f32, v1: f32, color: [f32; 4]| FxBeam {
-                start,
-                end,
-                width: b.width,
-                color,
-                color_end: color,
-                additive: b.additive,
-                tex,
-                frame,
-                v0,
-                v1,
-                entity: false,
-                solid: false,
+        for b in self.beams.iter().rev() {
+            let beam = |start: Vec3, end: Vec3, kind: BeamKind| FxBeam {
+                tex: FxTex::Model(b.model),
+                // By the clock, not by the age of the beam.
+                frame: (b.frame_rate * now + f64::from(b.start_frame)).trunc() as f32,
+                shape: Some(BeamShape {
+                    kind,
+                    flags: 0,
+                    amplitude: b.amplitude,
+                    speed: b.speed,
+                    freq: b.freq,
+                }),
+                ..FxBeam::flat(start, end, b.width, b.color, true)
             };
             match &b.shape {
-                BeamShape::Segment { start, end, .. } => {
-                    // The noise pattern re-rolls ~30 times a second like the retail per-frame noise.
-                    let pieces = build_beam_pieces(&BeamGeomSpec {
-                        start: *start,
-                        end: *end,
-                        amplitude: b.amplitude,
-                        scroll,
-                        flags: 0,
-                        seed: b.seed.wrapping_add((now * 30.0) as u32),
-                    });
-                    for p in pieces {
-                        out.push(mk(p.start, p.end, p.v0, p.v1, color));
-                    }
-                }
-                BeamShape::Ring {
-                    center,
-                    axis_radius,
-                    mode,
+                ClientBeamShape::Beam {
+                    kind,
+                    start,
+                    end,
+                    ends,
                 } => {
-                    let progress = ((now - b.born) / total).clamp(0.0, 1.0) as f32;
-                    let max_r = axis_radius.length().max(16.0);
-                    let cur_r = match mode {
-                        RingMode::EntityRing => max_r,
-                        _ => 4.0 + (max_r - 4.0) * progress,
-                    };
-                    let segs = 24usize;
-                    let circumference = std::f32::consts::TAU * cur_r;
-                    let v_span = beam_v_span(circumference);
-                    for i in 0..segs {
-                        let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
-                        let a1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::TAU;
-                        let p0 = *center + Vec3::new(a0.cos() * cur_r, a0.sin() * cur_r, 0.0);
-                        let p1 = *center + Vec3::new(a1.cos() * cur_r, a1.sin() * cur_r, 0.0);
-                        out.push(mk(
-                            p0,
-                            p1,
-                            scroll + v_span * i as f32 / segs as f32,
-                            scroll + v_span * (i + 1) as f32 / segs as f32,
-                            color,
-                        ));
+                    if ends.iter().flatten().all(|end| end.seen) {
+                        out.push(beam(*start, *end, *kind));
                     }
                 }
-                BeamShape::FollowTrail { points, .. } => {
-                    let n = points.len().saturating_sub(1).max(1) as f32;
-                    for (i, w) in points.windows(2).enumerate() {
-                        out.push(mk(w[0], w[1], i as f32 / n, (i + 1) as f32 / n, color));
+                ClientBeamShape::Trail {
+                    at,
+                    points,
+                    to_entity,
+                    ..
+                } => {
+                    let fade = |die: f64| ((die - now) / b.life) as f32;
+                    let mut start = (*at, fade(b.die));
+                    let mut left = &points[..];
+                    if !to_entity {
+                        let Some((first, others)) = points.split_first() else {
+                            continue;
+                        };
+                        start.0 = first.at;
+                        left = others;
+                    }
+                    let mut before = None;
+                    for (i, p) in left.iter().enumerate() {
+                        let last = i + 1 == left.len();
+                        let end = (p.at, if last { 0.0 } else { fade(p.die) });
+                        let kind = BeamKind::Trail {
+                            before,
+                            fade: [start.1, end.1],
+                        };
+                        out.push(beam(start.0, end.0, kind));
+                        before = Some(start.0);
+                        start = end;
                     }
                 }
-                BeamShape::Tracer { org, vel, .. } => {
+                ClientBeamShape::Tracer { org, vel, .. } => {
                     // `CL_DrawTracers`: the streak runs from the particle along its velocity for
                     // `tracerlength * 0.1` seconds, shortened to `(die - now) * tracerlength` in
                     // the last tenth of a second.
@@ -1124,14 +1134,32 @@ impl BeamSystem {
                     } else {
                         self.tracer.length * 0.1
                     };
-                    let mut beam = mk(*org, *org + *vel * dt, 0.0, 1.0, color);
-                    beam.tex = FxTex::Dot;
-                    // The tail is black: an additive streak fades in towards its head.
-                    beam.color = [0.0, 0.0, 0.0, 1.0];
-                    out.push(beam);
+                    out.push(FxBeam {
+                        tex: FxTex::Dot,
+                        // The tail is black: an additive streak fades in towards its head.
+                        color: [0.0, 0.0, 0.0, 1.0],
+                        ..FxBeam::flat(*org, *org + *vel * dt, b.width, b.color, true)
+                    });
                 }
             }
         }
+    }
+}
+
+/// Where a beam of a message starts or ends.
+#[derive(Clone, Copy)]
+enum BeamSpot {
+    Point(Vec3),
+    /// The field of the message.
+    Entity(u16),
+}
+
+fn line(start: Vec3, end: Vec3) -> ClientBeamShape {
+    ClientBeamShape::Beam {
+        kind: BeamKind::Line,
+        start,
+        end,
+        ends: [None; 2],
     }
 }
 
@@ -1201,9 +1229,12 @@ mod tests {
         );
         let mut out = Vec::new();
         bs.emit_fx(1.1, &mut out);
-        // 100 units at 12 units per division, textured with the lightning sprite.
-        assert_eq!(out.len(), 9);
-        assert!(out.iter().all(|b| b.tex == FxTex::Model(1)));
+        // It has no colour of its own and is 1.0 wide to each side.
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].tex, out[0].width), (FxTex::Model(1), 1.0));
+        assert_eq!(out[0].color, [0.0, 0.0, 0.0, 0.6]);
+        let shape = out[0].shape.unwrap();
+        assert_eq!((shape.amplitude, shape.speed), (0.08, 3.5));
 
         bs.spawn_from_temp_effect(
             1.0,
@@ -1218,8 +1249,16 @@ mod tests {
             &mut |_, _| Some(Vec3::new(10.0, 0.0, 0.0)),
         );
         assert_eq!(bs.len(), 2);
+        // The trail stays without new points until its time is over, one second here.
         bs.kill_entity_beams(7);
-        assert_eq!(bs.len(), 1);
+        let far = &mut |_: u16, _: u8| Some(Vec3::splat(500.0));
+        bs.step(1.4, far);
+        assert_eq!(bs.len(), 2);
+        out.clear();
+        bs.emit_fx(1.4, &mut out);
+        assert_eq!(out.len(), 1);
+        bs.step(2.1, far);
+        assert!(bs.is_empty());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1425,11 +1464,170 @@ mod gap_152_tests {
             &mut |_, _| None,
         );
         let mut a = Vec::new();
-        bs.emit_fx(0.25, &mut a);
-        // speed byte 10 = 1.0 V per second: scroll fract(0.25).
-        assert!((a[0].v0 - 0.25).abs() < 1e-5);
-        // frame = start_frame + age * frame_rate.
-        assert!((a[0].frame - 4.5).abs() < 1e-4);
+        let none = &mut |_: u16, _: u8| None;
+        bs.step(0.0, none);
+        bs.step(3.5, none);
+        bs.emit_fx(3.5, &mut a);
+        // Only the time since it was made is in here; the renderer multiplies it by the speed.
+        assert!(a.is_empty(), "it lasts two seconds");
+
+        let long = BeamParams {
+            life: 0,
+            speed: 19,
+            ..beam
+        };
+        let points = TempEffect::BeamPoints {
+            start: Vec3::ZERO,
+            end: Vec3::X,
+            beam: long,
+        };
+        bs.spawn_from_temp_effect(4.0, &points, none);
+        bs.step(4.0, none);
+        bs.step(104.25, none);
+        bs.emit_fx(104.25, &mut a);
+        // Life 0 is forever, and the speed is a whole number: 19 tenths are 1.
+        let shape = a[0].shape.unwrap();
+        assert_eq!((shape.speed, shape.freq), (1.0, 4.0 + 0.5 + 100.25));
+        // The frame goes by the clock: 2 + 104.25 * 1.
+        assert_eq!(a[0].frame, 106.0);
+    }
+
+    fn follow(entity: u16) -> TempEffect {
+        TempEffect::BeamFollow {
+            entity,
+            sprite: 1,
+            life: 5,
+            width: 5,
+            color: [255; 3],
+            brightness: 255,
+        }
+    }
+
+    #[test]
+    fn a_trail_gets_a_point_every_32_units_and_fades_to_its_end() {
+        let mut bs = BeamSystem::new();
+        let at = |x: f32| move |_: u16, _: u8| Some(Vec3::new(x, 0.0, 0.0));
+        bs.spawn_from_temp_effect(8.0, &follow(3), &mut at(0.0));
+        let drawn = |bs: &BeamSystem, now: f64| {
+            let mut out = Vec::new();
+            bs.emit_fx(now, &mut out);
+            out
+        };
+        bs.step(8.0, &mut at(0.0));
+        assert!(drawn(&bs, 8.0).is_empty());
+        // 31 units: from the entity to the point at 0.
+        bs.step(8.125, &mut at(31.0));
+        let out = drawn(&bs, 8.125);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            (out[0].start.x, out[0].end.x, out[0].width),
+            (31.0, 0.0, 5.0)
+        );
+        // 40 units: a new point, which the trail starts from.
+        bs.step(8.25, &mut at(40.0));
+        assert_eq!(drawn(&bs, 8.25)[0].start.x, 40.0);
+        // Then from the entity to it and on to the first one.
+        bs.step(8.375, &mut at(50.0));
+        let out = drawn(&bs, 8.375);
+        let parts: Vec<_> = out.iter().map(|b| (b.start.x, b.end.x)).collect();
+        assert_eq!(parts, [(50.0, 40.0), (40.0, 0.0)]);
+        let fade = |b: &FxBeam| match b.shape.unwrap().kind {
+            BeamKind::Trail { fade, .. } => fade,
+            _ => panic!("not a trail"),
+        };
+        assert_eq!((fade(&out[0]), fade(&out[1])), ([0.75, 0.75], [0.75, 0.0]));
+        // The first point is over after half a second; an entity that stands still then has a
+        // trail until the last one is.
+        bs.step(8.625, &mut at(50.0));
+        assert_eq!(drawn(&bs, 8.625).len(), 1);
+        bs.step(8.76, &mut at(50.0));
+        assert!(bs.is_empty());
+    }
+
+    #[test]
+    fn a_beam_ends_with_its_start_entity() {
+        let ents = |start_entity: u16, life: u8| TempEffect::BeamEnts {
+            start_entity,
+            end_entity: 4,
+            beam: BeamParams {
+                sprite: 3,
+                start_frame: 0,
+                frame_rate: 0,
+                life,
+                width: 10,
+                noise: 0,
+                color: [255; 3],
+                brightness: 255,
+                speed: 0,
+            },
+        };
+        let count = |bs: &BeamSystem| {
+            let mut out = Vec::new();
+            bs.emit_fx(1.0, &mut out);
+            out.len()
+        };
+        let here = &mut |e: u16, _: u8| Some(Vec3::X * f32::from(e));
+        let none = &mut |_: u16, _: u8| None;
+        let only_start = &mut |e: u16, _: u8| (e == 3).then_some(Vec3::Y);
+
+        let mut bs = BeamSystem::new();
+        // Not made without its entities, unless it is there for good: then it waits for them.
+        bs.spawn_from_temp_effect(1.0, &ents(3, 10), only_start);
+        assert!(bs.is_empty());
+        bs.spawn_from_temp_effect(1.0, &ents(3, 0), none);
+        assert_eq!((bs.len(), count(&bs)), (1, 0));
+        bs.step(1.0, here);
+        assert_eq!(count(&bs), 1);
+        // The end entity leaves: the beam stays where it was. The start entity leaves: one for
+        // good stays as well, one with a life does not.
+        bs.spawn_from_temp_effect(1.0, &ents(3, 10), here);
+        bs.step(1.1, only_start);
+        assert_eq!(count(&bs), 2);
+        bs.step(1.2, none);
+        assert_eq!(count(&bs), 1);
+        // With an attachment in the field the original does not find it.
+        bs.clear();
+        bs.spawn_from_temp_effect(1.0, &ents((1 << 12) | 3, 10), here);
+        bs.step(1.1, none);
+        assert_eq!(count(&bs), 1);
+    }
+
+    #[test]
+    fn a_torus_takes_its_width_as_it_is_and_the_newest_beam_is_first() {
+        let mut bs = BeamSystem::new();
+        let beam = BeamParams {
+            sprite: 3,
+            start_frame: 0,
+            frame_rate: 0,
+            life: 10,
+            width: 10,
+            noise: 0,
+            color: [255; 3],
+            brightness: 255,
+            speed: 0,
+        };
+        let (center, axis_radius) = (Vec3::ZERO, Vec3::Z);
+        let torus = TempEffect::BeamTorus {
+            center,
+            axis_radius,
+            beam,
+        };
+        let points = TempEffect::BeamPoints {
+            start: center,
+            end: axis_radius,
+            beam,
+        };
+        let none = &mut |_: u16, _: u8| None;
+        bs.spawn_from_temp_effect(1.0, &points, none);
+        bs.spawn_from_temp_effect(1.0, &torus, none);
+        let mut out = Vec::new();
+        bs.emit_fx(1.0, &mut out);
+        assert_eq!((out[0].width, out[1].width), (10.0, 1.0));
+        assert_eq!(out[0].shape.unwrap().kind, BeamKind::Torus);
+        for _ in 0..200 {
+            bs.spawn_from_temp_effect(1.0, &points, none);
+        }
+        assert_eq!(bs.len(), 128);
     }
 }
 
@@ -1480,7 +1678,7 @@ mod gap_152_endpoint_tests {
         out.clear();
         bs.emit_fx(1.1, &mut out);
         assert_eq!(out[0].start, Vec3::new(30.0, 2.0, 5.0));
-        // TE_KILLBEAM carries the same raw field and kills by the masked entity.
+        // TE_KILLBEAM has to carry the same field, attachment and all.
         bs.spawn_from_temp_effect(
             1.2,
             &TempEffect::KillBeam {
@@ -1488,6 +1686,8 @@ mod gap_152_endpoint_tests {
             },
             &mut moved,
         );
+        assert_eq!(bs.len(), 1);
+        bs.spawn_from_temp_effect(1.2, &TempEffect::KillBeam { entity: 4 }, &mut moved);
         assert!(bs.is_empty());
     }
 

@@ -1856,7 +1856,7 @@ fn draw_cs16_hud_impl(
             let icon_x = sp
                 .sprite_size("cross", scale)
                 .map_or(12.0 * scale, |s| (s.x * 0.5).floor());
-            for (name, icon) in state.status_icons.iter().take(4) {
+            for (name, icon) in state.status_icons.iter() {
                 let Some(col) = status_color(icon, status_flash) else {
                     continue;
                 };

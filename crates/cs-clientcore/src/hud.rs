@@ -46,8 +46,6 @@ pub const UNKNOWN_CAPACITY: usize = 256;
 pub const MAX_MOTD_BYTES: usize = 64 * 1024;
 /// Bytes of a multipart menu kept.
 pub const MAX_MENU_BYTES: usize = 8 * 1024;
-/// Status icons shown at once.
-pub const MAX_STATUS_ICONS: usize = 64;
 /// Teams with a score.
 pub const MAX_TEAM_SCORES: usize = 16;
 /// `SendAudio` radar flash lifetime (`client.dll` `FUN_10064bc0`: 22 half-cycles @ 0.15s = 3.3s).
@@ -101,6 +99,40 @@ pub struct StatusIcon {
     /// 0 hides it, 1 shows it, 2 makes it flash.
     pub status: u8,
     pub color: Option<[u8; 3]>,
+}
+
+/// The four places of the status icons, the first one lowest (client.dll 0x100657f0): an icon keeps
+/// its place, a new one takes the first free place, or the first of all when none is free.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatusIcons([Option<(String, StatusIcon)>; 4]);
+
+impl StatusIcons {
+    fn place(&self, name: &str) -> Option<usize> {
+        self.0.iter().position(|s| {
+            s.as_ref()
+                .is_some_and(|(n, _)| n.eq_ignore_ascii_case(name))
+        })
+    }
+
+    pub fn set(&mut self, name: &str, icon: StatusIcon) {
+        let free = || self.0.iter().position(Option::is_none);
+        let place = self.place(name).or_else(free).unwrap_or(0);
+        self.0[place] = Some((name.to_string(), icon));
+    }
+
+    pub fn remove(&mut self, name: &str) {
+        if let Some(place) = self.place(name) {
+            self.0[place] = None;
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<&StatusIcon> {
+        self.0[self.place(name)?].as_ref().map(|(_, icon)| icon)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &StatusIcon)> {
+        self.0.iter().flatten().map(|(name, icon)| (&**name, icon))
+    }
 }
 
 /// A kill (`DeathMsg`).
@@ -434,7 +466,7 @@ pub struct HudState {
     /// The round timer is drawn: from the start (`client.dll:0x10050ae9`) until the bomb is
     /// planted (`0x10052fa9`), and again after `ShowTimer` (`0x10053826`).
     pub timer_visible: bool,
-    pub status_icons: BTreeMap<String, StatusIcon>,
+    pub status_icons: StatusIcons,
     /// `StatusText`: the format of each status bar line.
     pub status_text: BTreeMap<u8, String>,
     /// `StatusValue`: the numbers the status text refers to.
@@ -560,7 +592,7 @@ impl Default for HudState {
             round_clock_before: None,
             round_time_new: false,
             timer_visible: true,
-            status_icons: BTreeMap::new(),
+            status_icons: StatusIcons::default(),
             status_text: BTreeMap::new(),
             status_values: BTreeMap::new(),
             players: BTreeMap::new(),
@@ -939,11 +971,9 @@ impl HudState {
             } => {
                 if *status == 0 {
                     self.status_icons.remove(sprite_name);
-                } else if self.status_icons.len() < MAX_STATUS_ICONS
-                    || self.status_icons.contains_key(sprite_name)
-                {
-                    self.status_icons.insert(
-                        sprite_name.clone(),
+                } else {
+                    self.status_icons.set(
+                        sprite_name,
                         StatusIcon {
                             status: *status,
                             color: *color,
@@ -1332,7 +1362,7 @@ impl HudState {
                 self.center_print = None;
                 self.screen_fade = None;
                 self.screen_shake = ScreenShake::default();
-                self.status_icons.clear();
+                self.status_icons = StatusIcons::default();
                 self.geiger_range = 0;
                 // `CHudMessage::Reset` (client.dll 0x100378f0) empties every slot. The centre
                 // text of `TextMsg` is another element and stays.
@@ -2043,8 +2073,27 @@ mod tests {
         let p = &h.players[&3];
         assert_eq!((p.frags, p.deaths, p.team_id, p.attrib), (5, 2, 2, 1));
         assert_eq!(p.team, "CT");
-        assert_eq!(h.status_icons.len(), 1);
-        assert!(h.status_icons.contains_key("defuser"));
+        let icons = |h: &HudState| {
+            let names = h.status_icons.iter().map(|(name, _)| name.to_string());
+            names.collect::<Vec<_>>()
+        };
+        assert_eq!(icons(&h), ["defuser"]);
+        // The bomb takes the free place before it; with every place taken the first one goes.
+        for (name, want) in [
+            ("c4", "c4 defuser"),
+            ("DEFUSER", "c4 DEFUSER"),
+            ("rescue", "c4 DEFUSER rescue"),
+            ("escape", "c4 DEFUSER rescue escape"),
+            ("vipsafety", "vipsafety DEFUSER rescue escape"),
+        ] {
+            let icon = CsUserMsg::StatusIcon {
+                status: 1,
+                sprite_name: name.into(),
+                color: None,
+            };
+            h.handle(&um("StatusIcon", icon), 0.0);
+            assert_eq!(icons(&h).join(" "), want);
+        }
     }
 
     #[test]
@@ -2455,7 +2504,7 @@ mod tests {
             );
         }
         assert_eq!(h.motd.len(), MAX_MOTD_BYTES);
-        for i in 0..MAX_STATUS_ICONS + 10 {
+        for i in 0..10 {
             h.handle(
                 &um(
                     "StatusIcon",
@@ -2468,7 +2517,7 @@ mod tests {
                 0.0,
             );
         }
-        assert_eq!(h.status_icons.len(), MAX_STATUS_ICONS);
+        assert_eq!(h.status_icons.iter().count(), 4);
         for i in 0..MAX_TEAM_SCORES + 10 {
             h.handle(
                 &um(

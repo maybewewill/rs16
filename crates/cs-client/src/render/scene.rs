@@ -355,6 +355,9 @@ pub struct StudioShadow {
     pub sprite: Option<ModelHandle>,
     /// The four corners of the retail quad (client.dll `0x10067440`).
     pub quad: [Vec3; 4],
+    /// [`RenderEntity::seen`] of the model that throws it: the client draws the shadow at the end
+    /// of `StudioDrawPlayer` (client.dll `0x1004cc00`), which a model out of view never reaches.
+    pub seen: [bool; 2],
 }
 
 /// A sprite stretched over four corners in the order top left, bottom left, bottom right, top
@@ -858,6 +861,7 @@ pub fn trace_studio_shadow(
     let normal = best_normal.normalize_or_zero();
     Some(StudioShadow {
         sprite: None,
+        seen: [true; 2],
         quad: [Vec3::ZERO; 4],
         origin: hit_pos + normal * SHADOW_NORMAL_OFFSET,
         normal,
@@ -902,6 +906,7 @@ pub fn trace_retail_shadow(
         alpha: 1.0,
         sprite: Some(sprite),
         quad,
+        seen: [true; 2],
     })
 }
 
@@ -1158,8 +1163,29 @@ pub fn render_color(c: [u8; 3]) -> [f32; 3] {
 pub fn build_draw_lists_tracked(
     scene: &SceneFrame,
     registry: &ModelRegistry,
-    mut tracker: Option<&mut FxFadeTracker>,
+    tracker: Option<&mut FxFadeTracker>,
 ) -> DrawLists {
+    build_pass_draw_lists(scene, registry, tracker, &scene.view, FramePass::Picture)
+}
+
+/// The two pictures of a frame, in the order of [`RenderEntity::seen`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FramePass {
+    Picture,
+    Inset,
+}
+
+/// [`build_draw_lists_tracked`] for one picture seen from `view`. A studio model that is not in
+/// view in that picture is left out, with its shadow and the weapon it holds (`hw.dll`
+/// `0x101f1ab0`).
+pub fn build_pass_draw_lists(
+    scene: &SceneFrame,
+    registry: &ModelRegistry,
+    mut tracker: Option<&mut FxFadeTracker>,
+    view: &ViewBasis,
+    pass: FramePass,
+) -> DrawLists {
+    let pass = pass as usize;
     let mut lists = DrawLists::default();
     let mut solid_sprites = Vec::new();
     let mut sorted_sprites = Vec::new();
@@ -1174,7 +1200,7 @@ pub fn build_draw_lists_tracked(
         let (blend, amt) = if e.rendermode.is_opaque() {
             (1.0, 1.0)
         } else {
-            let b = fx_blend_tracked(e, scene.time, &scene.view, tracker.as_deref_mut());
+            let b = fx_blend_tracked(e, scene.time, view, tracker.as_deref_mut());
             if b <= 0 {
                 continue;
             }
@@ -1189,7 +1215,7 @@ pub fn build_draw_lists_tracked(
         {
             1_000_000_000.0
         } else {
-            (scene.view.origin - (e.origin + entry.center)).length_squared()
+            (view.origin - (e.origin + entry.center)).length_squared()
         };
         match entry.kind {
             ModelKind::Brush(n) => {
@@ -1213,6 +1239,7 @@ pub fn build_draw_lists_tracked(
                     lists.trans_brush.push(draw);
                 }
             }
+            ModelKind::Studio if !e.seen[pass] => {}
             // The original looks at the plain amount here, not at what the effect makes of it.
             ModelKind::Studio if !solid && e.renderamt == 0 => {}
             ModelKind::Studio => lists.studio.push(StudioDraw {
@@ -1270,7 +1297,7 @@ pub fn build_draw_lists_tracked(
     }
     // The client draws the shadow right after its player (client.dll `0x1004cc00`), so it is there
     // before the first translucent entity.
-    for shadow in &scene.shadows {
+    for shadow in scene.shadows.iter().filter(|s| s.seen[pass]) {
         let Some(model) = shadow.sprite else {
             continue;
         };
@@ -1288,7 +1315,7 @@ pub fn build_draw_lists_tracked(
             // `shadow_circle.spr` is `IndexAlpha` with white `pal[255]`, so black vertex color
             // modulates the sprite into a dark shadow instead of a white circle.
             color: [0.0; 3],
-            distance_sq: (scene.view.origin - shadow.origin).length_squared(),
+            distance_sq: (view.origin - shadow.origin).length_squared(),
             order: 0,
             attachment_anchor: None,
             quad: Some(shadow.quad),
@@ -1304,7 +1331,7 @@ pub fn build_draw_lists_tracked(
         blend: q.alpha,
         renderfx: RENDERFX_NONE,
         color: q.color,
-        distance_sq: (scene.view.origin - q.origin).length_squared(),
+        distance_sq: (view.origin - q.origin).length_squared(),
         order: u32::MAX,
         attachment_anchor: None,
         quad: Some(q.corners),
@@ -1660,6 +1687,7 @@ mod tests {
                 alpha: 1.0,
                 sprite: Some(sprite),
                 quad,
+                seen: [true; 2],
             }],
         };
         let lists = build_draw_lists(&scene, &r);
@@ -1672,6 +1700,90 @@ mod tests {
             "hw.dll:0x101f3ff0 calls Color4f(0,0,0,1) so IndexAlpha shadow_circle.spr draws black"
         );
         assert_eq!(lists.sprites[0].blend, 1.0);
+    }
+
+    #[test]
+    fn a_model_out_of_view_is_left_out_of_that_picture_only() {
+        let r = ModelRegistry::from_precache(&[
+            "",
+            "maps/t.bsp",
+            "models/player.mdl",
+            "models/p_ak47.mdl",
+            "sprites/shadow_circle.spr",
+            "*1",
+        ]);
+        let [player, weapon, shadow, door] = [2, 3, 4, 5].map(|i| r.resolve(i).unwrap());
+        let at = |index: u16, model: ModelHandle, seen: [bool; 2]| {
+            let mut e = RenderEntity::new(index, model, Vec3::new(100.0, 0.0, 0.0));
+            e.seen = seen;
+            e.attached = (model == player).then_some(weapon);
+            e
+        };
+        let throw = |x: f32, seen: [bool; 2]| StudioShadow {
+            origin: Vec3::X * x,
+            normal: Vec3::Z,
+            radius: 1.0,
+            alpha: 1.0,
+            sprite: Some(shadow),
+            quad: [Vec3::ZERO; 4],
+            seen,
+        };
+        let mut glass = at(4, player, [false, true]);
+        glass.rendermode = EntRenderMode::TransTexture;
+        glass.renderamt = 100;
+        let scene = SceneFrame {
+            quads: Vec::new(),
+            time: 0.0,
+            view: view(),
+            entities: vec![
+                at(1, player, [true, false]),
+                at(2, player, [false, true]),
+                at(3, player, [false, false]),
+                glass,
+                // The box test is for studio models alone.
+                at(5, door, [false, false]),
+            ],
+            shadows: vec![
+                throw(1.0, [true, false]),
+                throw(2.0, [false, true]),
+                throw(3.0, [false, false]),
+            ],
+        };
+        let drawn = |pass| {
+            let l = build_pass_draw_lists(&scene, &r, None, &scene.view, pass);
+            assert_eq!(l.solid_brush.len(), 1);
+            assert!(l.studio.iter().all(|d| d.attached == Some(weapon)));
+            let models: Vec<u16> = l.studio.iter().map(|d| d.entity_index).collect();
+            let shadows: Vec<f32> = l.sprites.iter().map(|d| d.origin.x).collect();
+            (models, shadows)
+        };
+        assert_eq!(drawn(FramePass::Picture), (vec![1], vec![1.0]));
+        assert_eq!(drawn(FramePass::Inset), (vec![2, 4], vec![2.0]));
+    }
+
+    #[test]
+    fn the_inset_is_sorted_from_its_own_eye() {
+        let r = ModelRegistry::from_precache(&["", "maps/t.bsp", "sprites/glow01.spr"]);
+        let sprite = r.resolve(2).unwrap();
+        let at = |index: u16, x: f32| {
+            let mut e = RenderEntity::new(index, sprite, Vec3::new(x, 0.0, 0.0));
+            e.rendermode = EntRenderMode::TransAdd;
+            e
+        };
+        let scene = SceneFrame {
+            quads: Vec::new(),
+            time: 0.0,
+            view: ViewBasis::from_angles(Vec3::ZERO, Vec3::ZERO),
+            entities: vec![at(1, 100.0), at(2, 200.0)],
+            shadows: Vec::new(),
+        };
+        let from = |x: f32| {
+            let eye = ViewBasis::from_angles(Vec3::X * x, Vec3::ZERO);
+            let l = build_pass_draw_lists(&scene, &r, None, &eye, FramePass::Inset);
+            l.sprites.iter().map(|d| d.origin.x).collect::<Vec<_>>()
+        };
+        assert_eq!(from(0.0), [200.0, 100.0]);
+        assert_eq!(from(300.0), [100.0, 200.0]);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

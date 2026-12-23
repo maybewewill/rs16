@@ -2463,7 +2463,10 @@ impl WebClientState {
                         self.spec_set_modes(-1, next);
                     }
                     EngineAction::SpecMenu(visible) => {
-                        self.spectator_ui.menu_visible = visible != 0;
+                        let (slot, now) = (self.local_slot(), self.session_time());
+                        if let Some(hud) = session_hud_mut(&mut self.session) {
+                            self.spectator_ui.show_menu(visible != 0, hud, slot, now);
+                        }
                     }
                     EngineAction::ShowBriefing => {
                         self.motd_ui.open = true;
@@ -4977,12 +4980,11 @@ impl WebClientState {
                 let (target, money) = if show_spec_gui {
                     let local_slot = self.local_slot();
                     let now = self.session_time();
-                    let map = self.loaded_map.as_deref().unwrap_or("");
                     let observed = fv.observed_target;
                     session_hud_mut(&mut self.session)
                         .map(|h| {
                             self.spectator_ui
-                                .observe(h, &names, observed, local_slot, map, now)
+                                .observe(h, &names, observed, local_slot, now)
                         })
                         .unwrap_or_default()
                 } else {

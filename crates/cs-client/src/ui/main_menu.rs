@@ -134,8 +134,44 @@ pub struct MainMenuUi {
     /// Clean-room fallback `cs16-rs` brand emblem rendered only when VFS lacks `game_menu.tga`.
     logo: Option<egui::TextureHandle>,
     logo_tried: bool,
-    /// The armed (highlighted) menu row: the first row until the mouse arms another one.
-    armed_item: usize,
+    /// The armed (highlighted) entry: the first visible one until the mouse arms another one.
+    armed_item: Option<usize>,
+    roll: RowRoll,
+}
+
+/// How the entries of the game menu come up (GameUI.dll 0x10041BA0, 0x10041E40, 0x10040D50): none
+/// for a quarter of a second after a game begins or ends, then from the last to the first, one
+/// each 0.04 s, those that are not in the menu now included. Opening the menu starts it as well.
+#[derive(Default)]
+struct RowRoll {
+    open: bool,
+    in_game: bool,
+    game_changed: Option<f64>,
+    started: Option<f64>,
+}
+
+impl RowRoll {
+    /// The first entry of `count` that is drawn, and whether the last picture still lacked some.
+    fn step(&mut self, open: bool, in_game: bool, now: f64, count: usize) -> (usize, bool) {
+        if in_game != self.in_game {
+            self.game_changed = Some(now);
+        }
+        let changed = self.game_changed.is_some_and(|at| now - at < 0.25);
+        if open && (changed || !self.open) {
+            self.started = Some(now);
+        }
+        (self.open, self.in_game) = (open, in_game);
+        // The menu has two panels an entry and its scroll bar: each shows 0.02 s after the next.
+        let steps = self.started.map(|at| ((now - at) / 0.02) as usize);
+        match steps {
+            None => (0, false),
+            Some(steps) if steps > 2 * count => {
+                self.started = None;
+                (0, true)
+            }
+            Some(steps) => (count - steps / 2, true),
+        }
+    }
 }
 
 impl Default for MainMenuUi {
@@ -170,7 +206,8 @@ impl Default for MainMenuUi {
             game_menu_logo_scale: None,
             logo: None,
             logo_tried: false,
-            armed_item: 0,
+            armed_item: None,
+            roll: RowRoll::default(),
         }
     }
 }
@@ -239,6 +276,15 @@ impl MainMenuUi {
             resume_game: false,
         };
 
+        let source_entries = if self.game_menu.is_empty() {
+            fallback_game_menu()
+        } else {
+            self.game_menu.clone()
+        };
+        let now = ctx.input(|i| i.time);
+        let (first_drawn, rolling) =
+            self.roll
+                .step(self.visible, m.in_game, now, source_entries.len());
         if !self.visible {
             return out;
         }
@@ -314,16 +360,15 @@ impl MainMenuUi {
         let item_pitch = (48.0 * s_menu).trunc();
         let taskbar_top = screen.max.y - (44.0 * s_menu).trunc();
         let loc_ref = m.loc.or(self.loc.as_ref());
-        let source_entries = if self.game_menu.is_empty() {
-            fallback_game_menu()
-        } else {
-            self.game_menu.clone()
-        };
-        let visible_entries: Vec<GameMenuEntry> = source_entries
-            .iter()
-            .filter(|e| game_menu_entry_visible(e, in_game))
-            .cloned()
+        let visible_entries: Vec<(usize, GameMenuEntry)> = source_entries
+            .into_iter()
+            .enumerate()
+            .filter(|(_, e)| game_menu_entry_visible(e, in_game))
             .collect();
+        if rolling {
+            let first = visible_entries.first().map(|&(entry, _)| entry);
+            self.armed_item = first.filter(|_| first_drawn == 0 && self.roll.started.is_none());
+        }
         let rows = visible_entries.len().max(1) as f32;
         let menu_top = taskbar_top - rows * item_pitch;
 
@@ -456,19 +501,26 @@ impl MainMenuUi {
             .show_sized(ctx, Vec2::new(300.0 * s_menu, rows * item_pitch), |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let mut armed = self.armed_item;
-                for (row, entry) in visible_entries.iter().enumerate() {
+                for (row, entry) in &visible_entries {
                     let raw_label =
                         loc_ref.map_or(entry.label.as_str(), |l| l.resolve(&entry.label));
                     let label = raw_label.trim();
-                    if label.is_empty() {
+                    if label.is_empty() || *row < first_drawn {
                         // A blank `GameMenu.res` entry is a spacer of one item height.
                         ui.allocate_exact_size(Vec2::new(10.0, item_pitch), Sense::hover());
                         continue;
                     }
-                    let (clicked, hovered) =
-                        menu_item_vgui(ui, runtime, m.vfs, label, s_menu, item_pitch, armed == row);
+                    let (clicked, hovered) = menu_item_vgui(
+                        ui,
+                        runtime,
+                        m.vfs,
+                        label,
+                        s_menu,
+                        item_pitch,
+                        armed == Some(*row),
+                    );
                     if hovered {
-                        armed = row;
+                        armed = Some(*row);
                     }
                     if clicked {
                         clicked_cmd = Some(entry.command.clone());
@@ -1723,6 +1775,34 @@ mod tests {
         new_game_frame(ctx, ui, rt, cvars, vec![egui::Event::PointerMoved(pos)]);
         new_game_frame(ctx, ui, rt, cvars, vec![button(true)]);
         new_game_frame(ctx, ui, rt, cvars, vec![button(false)]);
+    }
+
+    #[test]
+    fn menu_rows_come_up_one_by_one_when_the_menu_opens() {
+        // Read from the original while Escape was pressed: 8 entries, the last one after 0.04 s,
+        // the first after 0.32 s, and at 0.34 s the first one is armed.
+        let mut roll = RowRoll::default();
+        let mut at = |open, in_game, now| roll.step(open, in_game, now, 8);
+        assert_eq!(
+            at(false, true, 0.0),
+            (0, false),
+            "joined with the menu closed"
+        );
+        assert_eq!(at(true, true, 5.0), (8, true));
+        assert_eq!(at(true, true, 5.039), (8, true));
+        assert_eq!(at(true, true, 5.041), (7, true));
+        assert_eq!(at(true, true, 5.161), (4, true));
+        assert_eq!(at(true, true, 5.321), (0, true));
+        assert_eq!(at(true, true, 5.341), (0, true));
+        assert_eq!(at(true, true, 5.35), (0, false));
+        assert_eq!(at(false, true, 6.0), (0, false));
+        // The game ends and the menu opens: 0.25 s without any entry come first.
+        assert_eq!(at(true, false, 7.0), (8, true));
+        assert_eq!(at(true, false, 7.24), (8, true));
+        assert_eq!(at(true, false, 7.27), (8, true));
+        assert_eq!(at(true, false, 7.29), (7, true));
+        assert_eq!(at(true, false, 7.6), (0, true));
+        assert_eq!(at(true, false, 7.7), (0, false));
     }
 
     #[test]

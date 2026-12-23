@@ -1211,8 +1211,8 @@ fn ui_hud_status_icons_all_tracks_buyzone_c4_defuser_rescue() {
             1.0,
         );
     }
-    assert_eq!(hud.status_icons.len(), 4);
-    assert_eq!(hud.status_icons["c4"].status, 2);
+    assert_eq!(hud.status_icons.iter().count(), 4);
+    assert_eq!(hud.status_icons.get("c4").map(|i| i.status), Some(2));
 }
 
 #[test]

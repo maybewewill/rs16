@@ -3,6 +3,7 @@
 //! view model, and the VGUI2/HUD overlay.
 
 pub mod beam_geom;
+pub mod beam_shape;
 pub mod bsp_renderer;
 pub mod decal_place;
 pub mod decal_renderer;
@@ -69,8 +70,8 @@ use crate::render::mdl_renderer::{DEFAULT_SKY_VEC, MdlPassParams, MdlRenderer, S
 #[cfg(feature = "rtx")]
 use crate::render::rtx::{RtxConfig, RtxFrameParams, RtxRenderer};
 use crate::render::scene::{
-    DrawLists, FxFadeTracker, ModelKind, ModelRegistry, SceneFrame, StudioDraw, TransDraw,
-    build_draw_lists_tracked,
+    DrawLists, FramePass, FxFadeTracker, ModelKind, ModelRegistry, SceneFrame, StudioDraw,
+    TransDraw, ViewBasis, build_pass_draw_lists,
 };
 use crate::render::skybox::SkyboxRenderer;
 use crate::render::sprite_renderer::{SpritePassParams, SpriteRenderer};
@@ -1925,10 +1926,25 @@ impl Renderer {
         } else {
             Some(&mut self.fx_fade_tracker)
         };
-        let mut draw_lists: Option<DrawLists> = self
-            .entity_scene
-            .as_ref()
-            .map(|frame| build_draw_lists_tracked(frame, &self.models, fade_tracker));
+        let pass = if inset_pass {
+            FramePass::Inset
+        } else {
+            FramePass::Picture
+        };
+        // The axes of the picture, turned with a rolled view (`vright` and `vup`).
+        let camera_view = ViewBasis::from_angles(
+            camera.position,
+            Vec3::new(camera.pitch_deg, camera.yaw_deg, camera.roll_deg),
+        );
+        let (cam_right, cam_up) = (camera_view.right, camera_view.up);
+        // The inset is a picture of its own: sprites face its eye and are sorted from there.
+        let scene_view = match &self.entity_scene {
+            Some(frame) if !inset_pass => frame.view,
+            _ => camera_view,
+        };
+        let mut draw_lists: Option<DrawLists> = self.entity_scene.as_ref().map(|frame| {
+            build_pass_draw_lists(frame, &self.models, fade_tracker, &scene_view, pass)
+        });
         self.bsp.set_skip_submodels(draw_lists.is_some());
 
         let filter_mode = settings.texture_mode;
@@ -1943,9 +1959,6 @@ impl Renderer {
             .set_texture_filter(&self.device, filter_mode, aniso);
         self.sprites.set_texture_filter(&self.device, filter_mode);
 
-        let cam_fwd = camera.forward();
-        let cam_right = camera.right();
-        let cam_up = cam_right.cross(cam_fwd).normalize_or_zero();
         let world_proj = camera.proj_matrix_ex_yfov(
             vw,
             vh,
@@ -2225,6 +2238,7 @@ impl Renderer {
                     &self.device,
                     &self.queue,
                     &frame.shadows,
+                    pass,
                     &scene_params,
                 );
 
@@ -2268,7 +2282,7 @@ impl Renderer {
                         vfs,
                         &lists.sprites,
                         &self.models,
-                        &frame.view,
+                        &scene_view,
                         &spr_params,
                     ));
                 }

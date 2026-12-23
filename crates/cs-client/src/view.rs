@@ -1197,7 +1197,7 @@ pub struct ViewBuilder {
     max_smokepuffs: usize,
     // Persistent scratch buffers reused across frames (zero steady-state heap allocations).
     /// `(origin, quad scale)`: 20 for a player, 12 for a hostage.
-    shadow_origins_scratch: Vec<(Vec3, f32)>,
+    shadow_origins_scratch: Vec<(Vec3, f32, [bool; 2])>,
     player_model_handles: [Option<ModelHandle>; 32],
     player_model_extra: Vec<(u8, ModelHandle)>,
     player_model_path_buf: String,
@@ -3193,8 +3193,9 @@ impl ViewBuilder {
                             } else {
                                 e.origin
                             };
+                            let scale = if r.player { 20.0 } else { 12.0 };
                             self.shadow_origins_scratch
-                                .push((shadow_origin, if r.player { 20.0 } else { 12.0 }));
+                                .push((shadow_origin, scale, r.seen));
                         }
                         if r.player
                             && r.renderfx != RENDERFX_DEAD_PLAYER
@@ -3259,8 +3260,9 @@ impl ViewBuilder {
             && let Some(world) = self.collision.as_deref()
             && let Some(sprite) = self.models.resolve(fx.hud.shadow_index)
         {
-            for &(origin, scale) in &self.shadow_origins_scratch {
-                if let Some(sh) = trace_retail_shadow(world, origin, scale, sprite) {
+            for &(origin, scale, seen) in &self.shadow_origins_scratch {
+                if let Some(mut sh) = trace_retail_shadow(world, origin, scale, sprite) {
+                    sh.seen = seen;
                     out.scene.shadows.push(sh);
                 }
             }
@@ -10468,6 +10470,7 @@ mod tests {
         assert_eq!(frame.scene.shadows.len(), 1);
         let sh = frame.scene.shadows[0];
         assert_eq!(sh.sprite, Some(ModelHandle(3)));
+        assert_eq!(sh.seen, [true, false], "there is no inset to draw it in");
 
         // Compute the expected world-space Bip01 Pelvis origin for the same rendered entity.
         let r = &frame.scene.entities[0];
