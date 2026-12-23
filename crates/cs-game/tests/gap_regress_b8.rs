@@ -1905,7 +1905,7 @@ fn gap_086_func_water_defaults_to_contents_water_and_solid_not() {
 }
 
 #[test]
-fn gap_086_func_door_default_lip_is_8() {
+fn gap_086_a_door_without_a_lip_moves_its_size_less_two() {
     let mut b = setup_stub_bench(Vec::new(), 1);
     let door = b.run(|game, eng| {
         let d = spawn_brush_box(
@@ -1921,12 +1921,12 @@ fn gap_086_func_door_default_lip_is_8() {
         game.test_use_entity(eng, d);
         d
     });
-    b.step(40); // 0.40s > 56/200 = 0.28s
+    b.step(40); // 0.40s > 62/200 = 0.31s
     b.run(move |_, eng| {
         let origin = eng.ent(door).unwrap().origin;
         assert!(
-            (origin.x - 56.0).abs() < 0.1,
-            "func_door with size 64 and omitted lip must travel 64 - 8 = 56u, got {}",
+            (origin.x - 62.0).abs() < 0.1,
+            "mp.dll 0x1006f3ff: 64 - 2 and no default lip, got {}",
             origin.x
         );
     });

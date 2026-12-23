@@ -233,6 +233,8 @@ pub(crate) struct ClientView {
     pub(crate) state: ClientState,
     /// Set when the game changed `userinfo`; the server broadcasts it.
     pub(crate) userinfo_dirty: bool,
+    /// The game changed the userinfo (`sendinfo_time = 0`): it goes out without the one second wait.
+    pub(crate) userinfo_at_once: bool,
     /// `client_t::fakeclient`: the slot holds a bot made by `EngineApi::create_fake_client`.
     pub(crate) fake: bool,
     /// `client_t::pViewEntity`: custom view entity set by `EngineApi::set_view` (`None` = own edict).
@@ -390,14 +392,19 @@ impl EngineApi<'_> {
         self.clients.get(usize::from(slot)).map_or(0, |c| c.loss)
     }
 
-    /// Sets a userinfo key and marks the slot's userinfo for broadcast; a free slot is left
-    /// alone.
+    /// `SET_CLIENT_KEY_VALUE` (`swds.dll` `0x101e2930`): sets a userinfo key and marks the slot's
+    /// userinfo to go out at once. A key that has the value already changes and sends nothing; a
+    /// free slot is left alone.
     pub fn set_client_key(&mut self, slot: u8, key: &str, value: &str) {
         if let Some(client) = self.clients.get_mut(usize::from(slot))
             && client.in_use
         {
+            if client.userinfo.get(key).unwrap_or("") == value {
+                return;
+            }
             client.userinfo.set(key, value);
             client.userinfo_dirty = true;
+            client.userinfo_at_once = true;
         }
     }
 
@@ -458,6 +465,7 @@ impl EngineApi<'_> {
             active: true,
             state: ClientState::Active,
             userinfo_dirty: true,
+            userinfo_at_once: false,
             fake: true,
             auth_id: crate::bans::BOT_AUTH_ID.to_string(),
             ..ClientView::default()
@@ -1272,8 +1280,13 @@ mod tests {
         eng.set_client_key(1, "model", "gign");
         assert_eq!(eng.client_key(1, "model"), Some("gign"));
         assert_eq!(eng.client_key(0, "model"), None);
-        assert!(f.clients[1].userinfo_dirty);
+        assert!(f.clients[1].userinfo_dirty && f.clients[1].userinfo_at_once);
         assert!(!f.clients[0].userinfo_dirty);
+
+        // The value it has already: nothing to send.
+        f.clients[1].userinfo_dirty = false;
+        f.api().set_client_key(1, "model", "gign");
+        assert!(!f.clients[1].userinfo_dirty);
     }
 
     #[test]

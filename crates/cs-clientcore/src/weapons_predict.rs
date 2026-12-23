@@ -1136,6 +1136,19 @@ pub fn deploy_delay_for_weapon(wid: i32) -> f32 {
     }
 }
 
+/// The first stage of a shotgun's `Reload` (`client.dll` `0x1001daf0`, `0x10023b50`): only the
+/// XM1014 stops the player's own attack timer as well.
+fn start_shotgun_reload(w: &mut GoldSrcWeaponData, next_attack: &mut f32, wid: i32, seconds: f32) {
+    w.m_f_in_special_reload = 1;
+    w.m_fl_next_primary_attack = seconds;
+    w.m_fl_next_secondary_attack = seconds;
+    w.m_fl_next_reload = seconds;
+    w.m_fl_time_weapon_idle = seconds;
+    if wid == weapon_id::XM1014 {
+        *next_attack = seconds;
+    }
+}
+
 /// Helper matching GoldSrc `EV_WeaponAnimation(seq, body)`: always updates predicted
 /// `state.weapon.weaponanim` (so replays reconcile cleanly), and pushes a [`PredictedViewAnim`]
 /// strictly when `emit_fx` (`runfuncs && cl_lw`) is true.
@@ -2544,11 +2557,7 @@ fn item_post_frame(
                 reload_step_anim, ..
             } => {
                 if w.m_f_in_special_reload == 0 && w.m_fl_next_primary_attack <= 0.0 {
-                    w.m_f_in_special_reload = 1;
-                    state.weapon.next_attack = spec.reload_time;
-                    w.m_fl_next_primary_attack = spec.reload_time;
-                    w.m_fl_next_secondary_attack = spec.reload_time;
-                    w.m_fl_time_weapon_idle = spec.reload_time;
+                    start_shotgun_reload(w, &mut state.weapon.next_attack, wid, spec.reload_time);
                     emit_view_anim(state, reload_step_anim, 0, emit_fx, out_view_anims);
                     return;
                 }
@@ -2574,59 +2583,80 @@ fn item_post_frame(
         }
     }
 
+    // `ItemPostFrame` (`client.dll` `0x10012930`) idles only with the buttons up: a held trigger, a
+    // held second trigger of a weapon that has one, and the reload key all end the frame before
+    // that (`0x10012450` answers no for every weapon).
+    let second_trigger = !matches!(
+        wid,
+        weapon_id::AK47
+            | weapon_id::XM1014
+            | weapon_id::MAC10
+            | weapon_id::ELITE
+            | weapon_id::FIVESEVEN
+            | weapon_id::MP5N
+            | weapon_id::UMP45
+            | weapon_id::M249
+            | weapon_id::M3
+            | weapon_id::TMP
+            | weapon_id::DEAGLE
+            | weapon_id::P228
+            | weapon_id::P90
+            | weapon_id::GALIL
+    );
+    let reload_key = pressed_reload
+        && spec.max_clip > 0
+        && w.m_f_in_reload == 0
+        && w.m_fl_next_primary_attack < 0.0
+        && extra.burst_shots_fired == 0;
+    let shotgun = matches!(spec.kind, WeaponKind::Shotgun { .. });
+    if pressed_attack || (pressed_attack2 && second_trigger) || (reload_key && !shotgun) {
+        return;
+    }
+
     // Special `WeaponIdle` handlers (Shotgun shell-by-shell continuation, Grenade throw, C4 cancel/idle).
     match spec.kind {
         WeaponKind::Shotgun {
             reload_step_anim, ..
         } => {
-            // `CXM1014::WeaponIdle` waits until the time is below zero.
-            if w.m_fl_time_weapon_idle < 0.0
-                || (wid != weapon_id::XM1014 && w.m_fl_time_weapon_idle == 0.0)
-            {
-                let insert_time = if wid == weapon_id::M3 { 0.45 } else { 0.30 };
-                if w.m_i_clip == 0
-                    && w.m_f_in_special_reload == 0
-                    && w.m_fl_next_primary_attack <= 0.0
-                    && reserve > 0
-                {
-                    w.m_f_in_special_reload = 1;
-                    state.weapon.next_attack = spec.reload_time;
-                    w.m_fl_next_primary_attack = spec.reload_time;
-                    w.m_fl_next_secondary_attack = spec.reload_time;
-                    w.m_fl_time_weapon_idle = spec.reload_time;
+            // `WeaponIdle` (`0x1001dc70`, `0x10023d40`) waits until the time is below zero, the
+            // reload key does not wait.
+            if !reload_key && w.m_fl_time_weapon_idle >= 0.0 {
+                return;
+            }
+            let loads = w.m_i_clip < spec.max_clip && reserve > 0;
+            let half_loaded = w.m_f_in_special_reload != 0 && loads;
+            let empty = w.m_f_in_special_reload == 0 && w.m_i_clip == 0 && reserve > 0;
+            if reload_key || half_loaded || empty {
+                // `Reload` (`0x1001daf0`, `0x10023b50`): a full tube is noticed by the next command.
+                if !loads || w.m_fl_next_primary_attack > 0.0 {
+                } else if w.m_f_in_special_reload == 0 {
+                    start_shotgun_reload(w, &mut state.weapon.next_attack, wid, spec.reload_time);
                     emit_view_anim(state, reload_step_anim, 0, emit_fx, out_view_anims);
+                } else if w.m_fl_time_weapon_idle > 0.0 {
                 } else if w.m_f_in_special_reload == 1 {
-                    if w.m_i_clip < spec.max_clip && reserve > 0 {
-                        // Stage 1 -> 2: insert shell tracked in `m_fl_time_weapon_idle` (NOT
-                        // `next_attack`!), so `+attack` mid-reload immediately aborts and fires.
-                        w.m_f_in_special_reload = 2;
-                        w.m_fl_time_weapon_idle = insert_time;
-                        emit_view_anim(state, 3, 0, emit_fx, out_view_anims);
-                    } else {
-                        w.m_f_in_special_reload = 0;
-                        w.m_fl_time_weapon_idle = 1.5;
-                        emit_view_anim(state, 4, 0, emit_fx, out_view_anims);
-                    }
-                } else if w.m_f_in_special_reload == 2 {
-                    w.m_i_clip = (w.m_i_clip + 1).min(spec.max_clip);
-                    state.vuser[3].y = (state.vuser[3].y - 1.0).max(0.0);
-                    // The XM1014 notices the full tube one command later.
-                    if w.m_i_clip < spec.max_clip || wid == weapon_id::XM1014 {
-                        w.m_f_in_special_reload = 1;
-                    } else {
-                        w.m_f_in_special_reload = 0;
-                        w.m_fl_time_weapon_idle = 1.5;
-                        emit_view_anim(state, 4, 0, emit_fx, out_view_anims);
-                    }
+                    // A shell goes in: tracked in `m_fl_time_weapon_idle`, not `next_attack`, so
+                    // the trigger ends the reload at once.
+                    w.m_f_in_special_reload = 2;
+                    let seconds = if wid == weapon_id::M3 { 0.45 } else { 0.3 };
+                    (w.m_fl_time_weapon_idle, w.m_fl_next_reload) = (seconds, seconds);
+                    emit_view_anim(state, 3, 0, emit_fx, out_view_anims);
                 } else {
-                    w.m_fl_time_weapon_idle = 20.0;
-                    emit_view_anim(state, 0, 0, emit_fx, out_view_anims);
+                    w.m_i_clip += 1;
+                    w.m_f_in_special_reload = 1;
+                    state.vuser[3].y -= 1.0;
                 }
+            } else if w.m_f_in_special_reload != 0 {
+                w.m_f_in_special_reload = 0;
+                w.m_fl_time_weapon_idle = 1.5;
+                emit_view_anim(state, 4, 0, emit_fx, out_view_anims);
+            } else {
+                w.m_fl_time_weapon_idle = 20.0;
+                emit_view_anim(state, 0, 0, emit_fx, out_view_anims);
             }
             return;
         }
         WeaponKind::Grenade => {
-            if !pressed_attack && extra.grenade_start_throw {
+            if extra.grenade_start_throw {
                 extra.grenade_released = true;
             }
             if w.m_fl_time_weapon_idle <= 0.0 {
@@ -2665,26 +2695,20 @@ fn item_post_frame(
             return;
         }
         WeaponKind::C4 => {
-            if !pressed_attack && extra.c4_arming {
-                extra.c4_arming = false;
-                let cancel_seq = if extra.c4_drop_anim_sent { 1 } else { 0 };
-                extra.c4_drop_anim_sent = false;
-                if !freeze_locked {
-                    state.maxspeed = spec.max_speed;
-                }
-                w.m_fl_next_primary_attack = 1.0;
-                emit_view_anim(state, cancel_seq, 0, emit_fx, out_view_anims);
-                return;
+            // `client.dll` `0x10017750`: letting go ends the planting, without a pause.
+            let idles = w.m_fl_time_weapon_idle <= 0.0;
+            if idles && reserve > 0 {
+                w.m_fl_time_weapon_idle = 20.0;
             }
-            // `client.dll` `0x10017750`.
-            if !extra.c4_arming && w.m_fl_time_weapon_idle <= 0.0 {
-                if reserve <= 0 {
-                    extra.retired_to = best_other_weapon(state, wid);
-                } else {
-                    w.m_fl_time_weapon_idle = 20.0;
-                    emit_view_anim(state, 1, 0, emit_fx, out_view_anims);
-                    emit_view_anim(state, 0, 0, emit_fx, out_view_anims);
-                }
+            if std::mem::take(&mut extra.c4_arming) {
+                let seq = i32::from(extra.c4_drop_anim_sent);
+                emit_view_anim(state, seq, 0, emit_fx, out_view_anims);
+            }
+            if idles && reserve > 0 {
+                emit_view_anim(state, 1, 0, emit_fx, out_view_anims);
+                emit_view_anim(state, 0, 0, emit_fx, out_view_anims);
+            } else if idles {
+                extra.retired_to = best_other_weapon(state, wid);
             }
             return;
         }
@@ -2699,33 +2723,6 @@ fn item_post_frame(
             return;
         }
         _ => {}
-    }
-
-    // `ItemPostFrame` (`client.dll` `0x10012930`) idles only with the buttons up: a held trigger, a
-    // held second trigger of a weapon that has one, and the reload key on a full gun all end the
-    // frame before that (`0x10012450` answers no for every weapon).
-    let second_trigger = !matches!(
-        wid,
-        weapon_id::AK47
-            | weapon_id::XM1014
-            | weapon_id::MAC10
-            | weapon_id::ELITE
-            | weapon_id::FIVESEVEN
-            | weapon_id::MP5N
-            | weapon_id::UMP45
-            | weapon_id::M249
-            | weapon_id::M3
-            | weapon_id::TMP
-            | weapon_id::DEAGLE
-            | weapon_id::P228
-            | weapon_id::P90
-            | weapon_id::GALIL
-    );
-    if pressed_attack
-        || (pressed_attack2 && second_trigger)
-        || (pressed_reload && w.m_f_in_reload == 0 && w.m_fl_next_primary_attack < 0.0)
-    {
-        return;
     }
 
     // `WeaponIdle` across all remaining weapons (every retail `v_*.mdl` idle sequence has
@@ -3488,6 +3485,61 @@ mod tests {
         assert_eq!(s.weapon.weaponanim, 8);
         let _ = step_cmd(&mut s, &mut ex, IN_RELOAD, 0, 100, 31);
         assert_eq!(s.weapon.weaponanim, 4);
+    }
+
+    /// `ItemPostFrame` (`client.dll` `0x10012930`): no weapon idles while a button it knows is
+    /// held, so nothing comes over the end of a stab, a tube is not finished and a bomb is only
+    /// put away once the button is up.
+    #[test]
+    fn no_weapon_idles_with_a_button_held() {
+        let slot = |s: &LocalState, wid: i32| s.weapon.weapons[&(wid as u8)].clone();
+        let idle_now = |s: &mut LocalState, wid: i32| {
+            let w = s.weapon.weapons.get_mut(&(wid as u8)).unwrap();
+            w.m_fl_time_weapon_idle = -0.001;
+        };
+
+        let (mut s, mut ex) = init_weapon_state(weapon_id::KNIFE, -1, false);
+        let _ = step_cmd(&mut s, &mut ex, IN_ATTACK2, 0, 10, 1);
+        assert_eq!(s.weapon.weaponanim, 5);
+        let _ = step_cmd(&mut s, &mut ex, IN_ATTACK2, IN_ATTACK2, 10, 2);
+        assert_eq!(s.weapon.weaponanim, 5, "still held");
+        // A knife has nothing to reload, so that key does not stop it.
+        let _ = step_cmd(&mut s, &mut ex, IN_RELOAD, IN_ATTACK2, 10, 3);
+        assert_eq!(s.weapon.weaponanim, 0);
+
+        for (wid, max) in [(weapon_id::M3, 8), (weapon_id::XM1014, 7)] {
+            let (mut s, mut ex) = init_weapon_state(wid, max - 1, false);
+            let _ = step_cmd(&mut s, &mut ex, IN_RELOAD, 0, 10, 1);
+            let stops = s.weapon.next_attack > 0.0;
+            assert_eq!(stops, wid == weapon_id::XM1014);
+            s.weapon.next_attack = 0.0;
+            let w = s.weapon.weapons.get_mut(&(wid as u8)).unwrap();
+            w.m_fl_next_primary_attack = -0.5;
+            // The shell is half in, then in, and the full tube is noticed a command later.
+            for want in [(3, max - 1, 2), (3, max, 1)] {
+                idle_now(&mut s, wid);
+                let _ = step_cmd(&mut s, &mut ex, 0, 0, 10, 2);
+                let w = slot(&s, wid);
+                let got = (s.weapon.weaponanim, w.m_i_clip, w.m_f_in_special_reload);
+                assert_eq!(got, want, "weapon {wid}");
+            }
+            let _ = step_cmd(&mut s, &mut ex, IN_RELOAD, 0, 10, 3);
+            assert_eq!(slot(&s, wid).m_f_in_special_reload, 1, "the reload key");
+            let _ = step_cmd(&mut s, &mut ex, 0, 0, 10, 4);
+            assert_eq!(s.weapon.weaponanim, 4);
+            assert_eq!(slot(&s, wid).m_f_in_special_reload, 0);
+        }
+
+        let (mut s, mut ex) = init_weapon_state(weapon_id::C4, -1, false);
+        ex.get_mut(&weapon_id::C4).unwrap().c4_arming = true;
+        let w = s.weapon.weapons.get_mut(&(weapon_id::C4 as u8)).unwrap();
+        (w.m_fl_time_weapon_idle, w.m_fl_next_primary_attack) = (10.0, 0.2);
+        let _ = step_cmd(&mut s, &mut ex, IN_ATTACK2, IN_ATTACK, 10, 1);
+        assert!(ex[&weapon_id::C4].c4_arming, "the other button");
+        let _ = step_cmd(&mut s, &mut ex, 0, IN_ATTACK2, 10, 2);
+        assert!(!ex[&weapon_id::C4].c4_arming);
+        // `0x10017750` does not touch the timer of the next try.
+        assert!(slot(&s, weapon_id::C4).m_fl_next_primary_attack < 0.2);
     }
 
     fn gap112_server_slot(wid: i32) -> GoldSrcWeaponData {

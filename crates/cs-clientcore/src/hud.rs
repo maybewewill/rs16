@@ -1001,13 +1001,17 @@ impl HudState {
         (f64::from(self.round_time) - (now - self.round_time_at)).max(0.0)
     }
 
-    /// The seconds the bar of a spectator shows (client.dll `0x10035090`).
-    pub fn round_seconds_label(&self, now: f64) -> u32 {
-        match self.round_clock_before {
+    /// The seconds the bar of a spectator shows (client.dll `0x10035090`). `None`: no time at all,
+    /// while a planted bomb hides the round timer (`0x10050f90`).
+    pub fn round_seconds_label(&self, now: f64) -> Option<u32> {
+        if matches!(self.bomb, Some((_, true))) {
+            return None;
+        }
+        Some(match self.round_clock_before {
             Some((time, end)) => (end - time).max(0.0) as u32,
             None if self.round_clock.is_some() => 0,
             None => self.round_seconds_left(now) as u32,
-        }
+        })
     }
 
     /// The picture that is about to be drawn shows the client time `time`.
@@ -1999,18 +2003,19 @@ impl ClientEffects {
     /// flash and the bullets' impacts.
     pub fn update(&mut self, env: &FxEnv, gravity: f32) -> Vec<FiredEvent> {
         // Engine screen shake (`sub_10231250`), once per frame.
-        let shake_frametime = if self.shake_last > 0.0 {
-            (env.time - self.shake_last).max(0.0)
-        } else {
-            0.0
+        let shake_frametime = match env.oldtime {
+            Some(old) => (env.time - old).max(0.0),
+            None if self.shake_last > 0.0 => (env.time - self.shake_last).max(0.0),
+            None => 0.0,
         };
         self.shake_last = env.time;
         self.hud
             .screen_shake
             .update(env.time, shake_frametime, &mut self.rng);
 
-        let frametime = self
-            .last_update
+        let frametime = env
+            .oldtime
+            .or(self.last_update)
             .map_or(0.0, |t| (env.time - t).max(0.0) as f32);
         self.last_update = Some(env.time);
         self.tempents.update(
@@ -2311,12 +2316,17 @@ mod tests {
         h.handle(&um("RoundTime", CsUserMsg::RoundTime(90)), 100.0);
         h.draw_at(50.0);
         assert_eq!(h.round_seconds_left(0.0), 90.0);
-        assert_eq!(h.round_seconds_label(0.0), 0);
+        assert_eq!(h.round_seconds_label(0.0), Some(0));
         h.draw_at(50.5);
         assert_eq!(h.round_seconds_left(0.0), 89.5);
-        assert_eq!(h.round_seconds_label(0.0), 90);
+        assert_eq!(h.round_seconds_label(0.0), Some(90));
         h.draw_at(51.5);
-        assert_eq!(h.round_seconds_label(0.0), 89);
+        assert_eq!(h.round_seconds_label(0.0), Some(89));
+        // A planted bomb hides the time (`0x10050f90`), one on the ground does not.
+        h.bomb = Some((Vec3::ZERO, true));
+        assert_eq!(h.round_seconds_label(0.0), None);
+        h.bomb = Some((Vec3::ZERO, false));
+        assert_eq!(h.round_seconds_label(0.0), Some(89));
         h.handle(&um("RoundTime", CsUserMsg::RoundTime(20)), 100.0);
         assert_eq!(h.round_seconds_left(0.0), 88.5);
         h.draw_at(52.0);
@@ -2761,6 +2771,31 @@ mod tests {
             &FxEnv::new(7.01, &precache, &entities, &NoWorld),
         );
         assert_eq!(fx.tempents.active().len(), 5);
+    }
+
+    /// `hw.dll` `0x101b11b0`: the effects of a demo step by `cl.time - cl.oldtime`, which stays the
+    /// frame time when the clock is set back by a millisecond between two pictures.
+    #[test]
+    fn effects_do_not_feel_the_clock_being_set_right() {
+        let precache = crate::precache::PrecacheTables::default();
+        let entities = BTreeMap::new();
+        let frame = |oldtime: Option<f64>| {
+            let mut env = FxEnv::new(1.0, &precache, &entities, &NoWorld);
+            let mut fx = ClientEffects::with_seed(1);
+            fx.update(&env, 800.0);
+            let thrown = crate::events::ShellEject {
+                velocity: Vec3::new(100.0, 0.0, 0.0),
+                ..shell(Some(1))
+            };
+            fx.eject(&thrown, &env);
+            let before = fx.tempents.active()[0].origin;
+            (env.time, env.oldtime) = (1.049, oldtime);
+            fx.update(&env, 0.0);
+            let shell = &fx.tempents.active()[0];
+            (shell.origin - before).length() / shell.velocity.length()
+        };
+        assert!((frame(Some(0.999)) - 0.05).abs() < 1e-5);
+        assert!((frame(None) - 0.049).abs() < 1e-5);
     }
 
     /// `gHUD.m_flTime` is the time of the last picture; what counts down on the screen starts there.

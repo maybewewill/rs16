@@ -131,6 +131,8 @@ pub struct FxLink {
 #[derive(Debug, Clone, Copy)]
 struct FxModel {
     sprite: bool,
+    /// The images of a sprite, the pieces of a studio model to choose from (`hw.dll`
+    /// `0x101f4580`).
     frames: u32,
     /// Half of the size the engine gives the model: a studio model has none.
     half: Vec3,
@@ -169,12 +171,20 @@ impl MapFxWorld {
         if let Some(known) = self.models.borrow().get(path) {
             return Some(*known);
         }
-        let sprite = path.to_ascii_lowercase().ends_with(".spr");
+        let lower = path.to_ascii_lowercase();
+        let sprite = lower.ends_with(".spr");
         let file = self.vfs.as_ref().filter(|_| sprite);
         let file = file.and_then(|vfs| GoldSrcSprite::load(vfs, path).ok());
+        let studio = self.vfs.as_ref().filter(|_| lower.ends_with(".mdl"));
+        let pieces = studio
+            .and_then(|vfs| vfs.read_bytes(path).ok())
+            .map_or(1, |mdl| cs_assets::mdl::studio_body_variations(&mdl));
         let model = FxModel {
             sprite,
-            frames: file.as_ref().map_or(1, |s| s.entries.len().max(1) as u32),
+            frames: file
+                .as_ref()
+                .map_or(pieces, |s| s.entries.len() as u32)
+                .max(1),
             half: file.map_or(Vec3::ZERO, |s| {
                 let (w, h) = ((s.max_width / 2) as f32, (s.max_height / 2) as f32);
                 Vec3::new(w, w, h)
@@ -1592,15 +1602,6 @@ fn resolve_eye_and_vm(
         }
         None => (Vec3::ZERO, Vec3::ZERO, 0.0, false, 0, 0, 0),
     }
-}
-
-fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() {
-        return true;
-    }
-    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
 impl Default for ViewBuilder {
@@ -3365,24 +3366,8 @@ impl ViewBuilder {
                     CoreModelKind::Brush => out.stats.brush += 1,
                     CoreModelKind::Studio => {
                         out.stats.studio += 1;
-                        if cvars.cl_shadows
-                            && seen
-                            && fx.hud.shadow_index > 0
-                            && is_shadow_eligible(e, &r, &self.models, &fx.hud.players)
-                        {
-                            // `client.dll:0x1004d2e3..0x1004d348`: players trace down from the
-                            // posed `"Bip01 Pelvis"` bone transform (falling back to entity
-                            // origin when no VFS/MDL is loaded); hostages (`0x10066f7e`) use
-                            // entity origin directly.
-                            let shadow_origin = if r.player {
-                                self.player_pelvis_world_origin(&r, entity_time)
-                                    .unwrap_or(e.origin)
-                            } else {
-                                e.origin
-                            };
-                            let scale = if r.player { 20.0 } else { 12.0 };
-                            self.shadow_origins_scratch
-                                .push((shadow_origin, scale, r.seen));
+                        if cvars.cl_shadows && seen && fx.hud.shadow_index > 0 {
+                            self.add_shadow(&r, entity_time);
                         }
                         if r.player
                             && r.renderfx != RENDERFX_DEAD_PLAYER
@@ -3426,6 +3411,20 @@ impl ViewBuilder {
                 self.render_tempent(t, out.scene.entities.len() as u16, anim_clock_offset)
             {
                 out.stats.tempents += 1;
+                if t.corpse.is_some() && cvars.cl_shadows && fx.hud.shadow_index > 0 {
+                    let mut body = r.clone();
+                    body.player = true;
+                    if let Some(boxes) = self
+                        .models
+                        .get(r.model)
+                        .and_then(|m| self.model_boxes.get(&m.name.to_ascii_lowercase()))
+                    {
+                        body.seen = studio_views.see(boxes.placed(&body));
+                    }
+                    if body.seen.contains(&true) {
+                        self.add_shadow(&body, entity_time);
+                    }
+                }
                 out.scene.entities.push(r);
             }
         }
@@ -4429,6 +4428,23 @@ impl ViewBuilder {
         let side = if vm.right_hand { 1.0 } else { -1.0 };
         let att_side = if attachment == 1 { -side } else { side };
         view.gun_origin + fwd * 24.0 + right * (6.0 * att_side) - up * 4.0
+    }
+
+    /// Notes the ground shadow of a drawn model. The game's own player renderer (`client.dll`
+    /// `0x1004cc00`) draws one below the pelvis of every player, bodies on the ground included;
+    /// its other one (`0x10066b50`) below the origin of every model with `hostage` in its name,
+    /// dead or alive.
+    fn add_shadow(&mut self, r: &RenderEntity, entity_time: f32) {
+        let Some(scale) = shadow_scale(r, &self.models) else {
+            return;
+        };
+        let origin = if scale == PLAYER_SHADOW {
+            self.player_pelvis_world_origin(r, entity_time)
+                .unwrap_or(r.origin)
+        } else {
+            r.origin
+        };
+        self.shadow_origins_scratch.push((origin, scale, r.seen));
     }
 
     /// World-space origin of `"Bip01 Pelvis"` for a posed player model, matching retail
@@ -5585,35 +5601,20 @@ impl ViewBuilder {
     }
 }
 
-fn is_shadow_eligible(
-    e: &VisibleEntity,
-    r: &RenderEntity,
-    models: &ModelRegistry,
-    players: &BTreeMap<u8, cs_clientcore::hud::PlayerScore>,
-) -> bool {
-    if (r.effects & EF_NODRAW) != 0 || r.rendermode == EntRenderMode::TransAdd {
-        return false;
+/// Half the size of the ground shadow of a player on the ground, and of a hostage.
+const PLAYER_SHADOW: f32 = 20.0;
+const HOSTAGE_SHADOW: f32 = 12.0;
+
+/// How large the ground shadow of a model is; `None` when it has none.
+fn shadow_scale(r: &RenderEntity, models: &ModelRegistry) -> Option<f32> {
+    if (r.effects & EF_NODRAW) != 0 {
+        return None;
     }
-    if r.player {
-        if r.renderfx == RENDERFX_DEAD_PLAYER {
-            return false;
-        }
-        let dead = u8::try_from(e.number)
-            .ok()
-            .and_then(|id| players.get(&id))
-            .is_some_and(|p| (p.attrib & 1) != 0);
-        return !dead;
+    if r.player || r.renderfx == RENDERFX_DEAD_PLAYER {
+        return Some(PLAYER_SHADOW);
     }
-    let Some(entry) = models.get(r.model) else {
-        return false;
-    };
-    if entry.kind != ModelKind::Studio {
-        return false;
-    }
-    let is_hostage = contains_ascii_ignore_case(&entry.name, "scientist")
-        || contains_ascii_ignore_case(&entry.name, "hostage");
-    // Dead hostages switch to MOVETYPE_TOSS (6) + SOLID_NOT (0); live ones stay SOLID_SLIDEBOX (3).
-    is_hostage && !(e.state.solid == 0 && e.state.movetype != 0)
+    let entry = models.get(r.model)?;
+    (entry.kind == ModelKind::Studio && entry.name.contains("hostage")).then_some(HOSTAGE_SHADOW)
 }
 
 /// The engine draws the local player's own model only while `CL_IsThirdPerson` (client.dll
@@ -10873,6 +10874,109 @@ mod tests {
         assert_eq!(lists.sprites[0].color, [0.0; 3]);
         assert_eq!(lists.sprites[0].blend, 1.0);
         assert_eq!(lists.sprites[0].mode, EntRenderMode::TransAlpha);
+
+        // The body of a dead player has the same shadow, below its own pelvis.
+        fx.tempents.spawn_corpse(
+            cs_clientcore::tempents::Corpse {
+                model: "urban".into(),
+                path: Some("models/player/urban/urban.mdl".into()),
+                team: 2,
+                player_id: 2,
+                sequence: 1,
+                animtime: 1.0,
+                stay_until: 600.0,
+            },
+            player_origin,
+            Vec3::new(0.0, 45.0, 0.0),
+            0,
+            600.0,
+            &cs_clientcore::tempents::NoWorld,
+            1.0,
+        );
+        // The first picture only asks for the model.
+        let mut shadows = Vec::new();
+        for now in [1.01, 1.02] {
+            let nobody = BTreeMap::new();
+            let env = cs_clientcore::events::FxEnv::new(
+                now,
+                &precache,
+                &nobody,
+                &cs_clientcore::tempents::NoWorld,
+            );
+            fx.update(&env, 0.0);
+            let (frame, _) = builder.build_parts_with_cvars(
+                &precache,
+                &mut fx,
+                &BTreeMap::new(),
+                None,
+                Some(0),
+                None,
+                EmitResult::default(),
+                Vec::new(),
+                Vec3::ZERO,
+                &inputs(now),
+                Some(&cvars),
+            );
+            shadows = frame.scene.shadows.iter().map(|s| s.radius).collect();
+        }
+        assert_eq!(shadows.len(), 1, "one body, one shadow");
+        assert!(shadows[0] > 10.0, "{shadows:?}");
+    }
+
+    /// `R_BreakModel` (`hw.dll` `0x101b1740`) throws any of the pieces of the model.
+    #[test]
+    fn debris_is_thrown_in_all_the_pieces_of_its_model() {
+        use cs_clientcore::tempents::{FxWorld, ModelRef};
+        let Ok(vfs) = Vfs::discover(None, cs_vfs::VfsConfig::default()) else {
+            assert_ne!(
+                std::env::var("CS16_REQUIRE_RETAIL").as_deref(),
+                Ok("1"),
+                "no game files"
+            );
+            return;
+        };
+        let world = MapFxWorld::new(None, Some(vfs), Rc::default());
+        for (model, pieces) in [
+            ("models/metalplategibs.mdl", 13),
+            ("models/woodgibs.mdl", 3),
+            ("models/shell.mdl", 1),
+        ] {
+            assert_eq!(
+                world.frame_count(&ModelRef::Client(model)),
+                pieces,
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn players_and_whatever_is_called_hostage_have_a_ground_shadow_dead_or_alive() {
+        use super::{HOSTAGE_SHADOW, PLAYER_SHADOW, shadow_scale};
+        use crate::render::scene::{ModelRegistry, RenderEntity};
+        let models = ModelRegistry::from_precache(&[
+            "",
+            "maps/a.bsp",
+            "models/player/gign/gign.mdl",
+            "models/hostage.mdl",
+            "models/scientist.mdl",
+            "sprites/hostage.spr",
+        ]);
+        let entity =
+            |index| RenderEntity::new(3, models.resolve(index).expect("in the list"), Vec3::ZERO);
+        let mut player = entity(2);
+        assert_eq!(shadow_scale(&player, &models), None, "a prop");
+        player.player = true;
+        assert_eq!(shadow_scale(&player, &models), Some(PLAYER_SHADOW));
+        let mut body = entity(2);
+        body.renderfx = RENDERFX_DEAD_PLAYER;
+        assert_eq!(shadow_scale(&body, &models), Some(PLAYER_SHADOW));
+        let mut hostage = entity(3);
+        assert_eq!(shadow_scale(&hostage, &models), Some(HOSTAGE_SHADOW));
+        hostage.solid = 0;
+        hostage.rendermode = EntRenderMode::TransAdd;
+        assert_eq!(shadow_scale(&hostage, &models), Some(HOSTAGE_SHADOW));
+        assert_eq!(shadow_scale(&entity(4), &models), None);
+        assert_eq!(shadow_scale(&entity(5), &models), None, "no model");
     }
 }
 

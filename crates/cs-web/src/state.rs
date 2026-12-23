@@ -1146,6 +1146,7 @@ impl WebClientState {
             initial_cvars,
             enable_mods: true,
             initial_python_plugins,
+            random_seed: Some(start_seed() as u32),
             ..LocalOptions::default()
         }
     }
@@ -4657,7 +4658,7 @@ impl WebClientState {
                         0,
                         None,
                         String::new(),
-                        0,
+                        Some(0),
                         None,
                         None,
                         true,
@@ -5497,7 +5498,7 @@ fn extract_lj_sample<T: cs_transport::PacketTransport>(
     ))
 }
 
-/// The seed of the effects' random numbers, another one at every call.
+/// The seed of the random numbers of the effects and of a local game, another one at every call.
 fn start_seed() -> u64 {
     #[cfg(target_arch = "wasm32")]
     return js_sys::Math::random().to_bits();

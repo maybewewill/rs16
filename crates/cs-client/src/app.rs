@@ -4288,7 +4288,7 @@ impl Cs16App {
         let (round_secs_left, spec_hp) = self
             .session
             .with_hud(|h| (h.round_seconds_label(sess_now), h.spec_health))
-            .unwrap_or((0, None));
+            .unwrap_or((Some(0), None));
         let hostname = self
             .session
             .with_hud(|h| h.server_name.clone())

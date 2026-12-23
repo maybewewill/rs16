@@ -931,7 +931,7 @@ fn ui_screen_spectator_and_bottom_bar_cycles_modes_and_paints_res() {
                 loc: None,
                 ct_score: 3,
                 t_score: 2,
-                round_timer_secs: 75,
+                round_timer_secs: Some(75),
                 players: &players,
                 spec_health: Some((82, 1)),
                 ..Default::default()

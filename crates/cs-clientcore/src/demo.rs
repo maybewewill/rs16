@@ -1262,7 +1262,7 @@ impl DemoPlayer {
             .map(|m| m.gravity)
             .unwrap_or(800.0);
         let watching = self.hltv_client_data();
-        let env = make_fx_env(
+        let mut env = make_fx_env(
             &self.state.precache,
             &self.state.latest_entities,
             self.state.server_info.as_ref(),
@@ -1271,6 +1271,8 @@ impl DemoPlayer {
             (&self.cvars, self.right_hand),
             now,
         );
+        // `hw.dll` `0x101b11b0`: `cl.time - cl.oldtime`.
+        env.oldtime = Some(self.state.frames.clock.oldtime);
         self.state.fx.update(&env, gravity)
     }
 

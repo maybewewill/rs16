@@ -55,6 +55,9 @@ pub const DEFAULT_VIEWHEIGHT: f32 = 17.0;
 pub struct FxEnv<'a> {
     /// Client time now (`cl.time`).
     pub time: f64,
+    /// `cl.oldtime`, which the engine moves along when it sets the clock right: the effects step
+    /// by the time since then. `None`: by the time since the last update.
+    pub oldtime: Option<f64>,
     pub precache: &'a PrecacheTables,
     /// The entities of the latest `svc_packetentities`, by number: the update the events of a
     /// message refer to by position.
@@ -92,6 +95,7 @@ impl<'a> FxEnv<'a> {
     ) -> Self {
         Self {
             time,
+            oldtime: None,
             precache,
             entities,
             max_clients: 32,

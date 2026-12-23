@@ -346,7 +346,8 @@ pub struct SpectatorRenderCtx<'a> {
     pub map_name: &'a str,
     pub ct_score: i16,
     pub t_score: i16,
-    pub round_timer_secs: u32,
+    /// `None` while the bomb is planted: the clock beside the names stays, its text is empty.
+    pub round_timer_secs: Option<u32>,
     pub players: &'a [(u8, String)],
     pub spec_health: Option<(u8, u8)>,
     /// The watched player (bottom bar).
@@ -587,7 +588,10 @@ impl SpectatorVguiUi {
         let ct_text = loc_lbl("#Cstrike_Spec_CT_Score", "Counter-Terrorists :");
         let t_text = loc_lbl("#Cstrike_Spec_Ter_Score", "Terrorists :");
         let (ct_score, t_score) = (s.ct_score.to_string(), s.t_score.to_string());
-        let timer_text = format!("{}:{:02}", s.round_timer_secs / 60, s.round_timer_secs % 60);
+        // `client.dll` `0x10035090`: no time while the round timer is hidden.
+        let timer_text = s.round_timer_secs.map_or(String::new(), |left| {
+            format!("{}:{:02}", left / 60, left % 60)
+        });
         self.update_extra_info(s);
         let extra_text = self.extra_info.clone();
         let mut width = |text: &str| {

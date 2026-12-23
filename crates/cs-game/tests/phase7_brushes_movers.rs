@@ -158,7 +158,7 @@ fn a_round_restart_sends_every_func_door_down() {
         ("classname", "func_door"),
         ("origin", "0 300 0"),
         ("angles", "0 90 0"),
-        ("lip", "-56"),
+        ("lip", "-54"),
         ("speed", "200"),
         ("wait", "-1"),
         ("movesnd", "7"),
@@ -281,7 +281,7 @@ fn func_door_rotating_and_momentary_door_rotate_and_slide() {
         assert_eq!(door.avelocity, Vec3::new(0.0, -300.0, 0.0));
         assert_eq!(
             eng.ent(mom_door_id).unwrap().origin,
-            Vec3::new(416.0, 0.0, 0.0)
+            Vec3::new(415.5, 0.0, 0.0)
         );
         assert_ne!(eng.ent(mom_btn_id).unwrap().angles, Vec3::ZERO);
     });
@@ -992,4 +992,32 @@ fn gap_088_remove_guns_kills_boxes_and_removes_shields_a_tenth_of_a_second_later
         b.run(move |_, eng| eng.ent(shield).is_none()),
         "the shield is removed 0.1 s after the restart"
     );
+}
+
+/// `CBaseDoor::Spawn` (mp.dll `0x1006f3ff`): the size less two along the way, less the lip, and
+/// no lower limit: a lip above the size sends the door the other way. HLDS: the elevator door of
+/// as_oilrig (22 units high in the map, lip -485) stops 507 units down.
+#[test]
+fn a_sliding_door_moves_its_size_less_two_less_its_lip() {
+    let mut b = setup_bench(Vec::new(), 1);
+    for (size, lip, wanted) in [
+        (24.0, "-485", 507.0),
+        (64.0, "8", 54.0),
+        (10.0, "20", -12.0),
+    ] {
+        let moved = b.run(move |game, eng| {
+            let door = spawn_box(
+                game,
+                eng,
+                "func_door",
+                Vec3::ZERO,
+                Vec3::ZERO,
+                Vec3::splat(size),
+                1, // starts open: it stands at its other end
+                &[("lip", lip)],
+            );
+            eng.ent(door).unwrap().origin
+        });
+        assert_eq!(moved, Vec3::new(wanted, 0.0, 0.0), "size {size}, lip {lip}");
+    }
 }

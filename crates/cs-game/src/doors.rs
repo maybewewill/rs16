@@ -3,7 +3,7 @@
 
 use cs_engine::collision::CONTENTS_WATER;
 use cs_engine::consts::{MOVETYPE_PUSH, SOLID_BBOX, SOLID_BSP, SOLID_NOT};
-use cs_engine::{EdictId, EngineApi};
+use cs_engine::{EdictId, EngineApi, EntVars};
 use glam::Vec3;
 
 use crate::GameState;
@@ -307,6 +307,16 @@ fn door_block_partners(
     }
 }
 
+/// Where a sliding door or button ends: its size along `movedir` less `lip`. The size of a brush
+/// model is two units more than in the map (`Mod_LoadSubmodels`), which `CBaseDoor::Spawn`
+/// (`mp.dll` `0x1006f3ff`), `CMomentaryDoor::Spawn` (`0x1006f5c9`) and `CBaseButton::Spawn`
+/// (`0x1005c815`) take off again. A `lip` above the size moves it the other way.
+pub(crate) fn slide_end(v: &EntVars, lip: f32) -> Vec3 {
+    let way = v.movedir * (v.maxs - v.mins - Vec3::splat(2.0));
+    let travel = way.abs().as_dvec3().element_sum() - f64::from(lip);
+    v.origin + v.movedir * travel as f32
+}
+
 /// Sliding brush door (`func_door`) and non-solid water brush (`func_water`).
 pub(crate) struct FuncDoor {
     class: &'static str,
@@ -493,7 +503,7 @@ impl GameEntity for FuncDoor {
             .map(|s| atoi(s).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16);
         let speed = key_str(keys, "speed").map(atof).unwrap_or(100.0);
         let wait = key_str(keys, "wait").map(atof).unwrap_or(3.0);
-        let lip = key_str(keys, "lip").map(atof).unwrap_or(8.0);
+        let lip = key_str(keys, "lip").map(atof).unwrap_or(0.0);
         let dmg = key_str(keys, "dmg").map(atof).unwrap_or(0.0);
         // `CBaseDoor::KeyValue` (`mp.dll` `0x1006e390`): an eighth of the value in the map.
         let wave_height = key_str(keys, "WaveHeight").map(|v| atof(v) * 0.125);
@@ -538,10 +548,8 @@ impl GameEntity for FuncDoor {
         v.movetype = MOVETYPE_PUSH;
         v.velocity = Vec3::ZERO;
 
-        let size = v.maxs - v.mins;
-        let travel = (v.movedir.abs().dot(size) - lip).max(0.0);
         self.pos1 = v.origin;
-        self.pos2 = self.pos1 + v.movedir * travel;
+        self.pos2 = slide_end(v, lip);
         self.start_open = v.spawnflags & SF_DOOR_START_OPEN != 0;
         if self.start_open {
             v.origin = self.pos2;
@@ -1130,10 +1138,8 @@ impl GameEntity for MomentaryDoor {
         set_movedir(v);
         v.solid = solid;
         v.movetype = MOVETYPE_PUSH;
-        let size = v.maxs - v.mins;
-        let travel = (v.movedir.abs().dot(size) - lip).max(0.0);
         self.pos1 = v.origin;
-        self.pos2 = self.pos1 + v.movedir * travel;
+        self.pos2 = slide_end(v, lip);
         self.dest = self.pos1;
         eng.link_entity(id, false);
         true

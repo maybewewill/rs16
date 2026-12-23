@@ -565,7 +565,7 @@ fn show_dialog(
                 vfs: Some(vfs),
                 loc: Some(&loc),
                 map_name: "de_dust2",
-                round_timer_secs: 256,
+                round_timer_secs: Some(256),
                 target: Some(SpectatorTarget {
                     name: "feel".into(),
                     health: 100,

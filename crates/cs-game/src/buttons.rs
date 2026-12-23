@@ -6,7 +6,7 @@ use cs_engine::{EdictId, EngineApi};
 use glam::Vec3;
 
 use crate::GameState;
-use crate::doors::LockSounds;
+use crate::doors::{LockSounds, slide_end};
 use crate::entity::{
     FCAP_ACROSS_TRANSITION, FCAP_CONTINUOUS_USE, FCAP_IMPULSE_USE, GameEntity, UseType,
 };
@@ -250,8 +250,10 @@ impl GameEntity for FuncButton {
             return false;
         };
         let speed = key_str(keys, "speed").map(atof).unwrap_or(40.0);
-        let wait = key_str(keys, "wait").map(atof).unwrap_or(1.0);
-        let lip = key_str(keys, "lip").map(atof).unwrap_or(4.0);
+        // `CBaseButton::Spawn` (`mp.dll` `0x1005c7c3`): 0 counts as no key.
+        let or = |v: f32, default: f32| if v == 0.0 { default } else { v };
+        let wait = or(key_str(keys, "wait").map_or(0.0, atof), 1.0);
+        let lip = or(key_str(keys, "lip").map_or(0.0, atof), 4.0);
         let health = key_str(keys, "health").map(atof).unwrap_or(0.0);
         self.master = key_str(keys, "master").unwrap_or("").to_string();
         self.sound = precache_button_sound(eng, keys, "sounds");
@@ -275,13 +277,12 @@ impl GameEntity for FuncButton {
         self.touch_only = v.spawnflags & SF_BUTTON_TOUCH_ONLY != 0;
         self.stay_pressed = self.wait < 0.0;
 
-        let size = v.maxs - v.mins;
-        let travel = (v.movedir.abs().dot(size) - lip).max(0.0);
         self.pos1 = v.origin;
-        self.pos2 = if self.dont_move {
+        let end = slide_end(v, lip);
+        self.pos2 = if self.dont_move || (end - self.pos1).length() < 1.0 {
             self.pos1
         } else {
-            self.pos1 + v.movedir * travel
+            end
         };
         self.state = ButtonState::Ready;
         eng.link_entity(id, false);

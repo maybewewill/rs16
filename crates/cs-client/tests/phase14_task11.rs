@@ -451,7 +451,7 @@ fn spec_hud_bars_renders_ct_and_t_cards_from_hud_state() {
                     &SpectatorRenderCtx {
                         ct_score: 7,
                         t_score: 5,
-                        round_timer_secs: 92,
+                        round_timer_secs: Some(92),
                         players: &spec_players,
                         spec_health: Some((84, 1)),
                         sidebar_players: &cards,

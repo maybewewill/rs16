@@ -263,7 +263,7 @@ fn cl_shadows_projects_blob_shadow_for_live_players_and_hostages_and_respects_cv
             vis_player(1, Vec3::new(-50.0, 0.0, 36.0), true),
             // Live remote player 2 standing on world floor z = 0 (origin z = 36).
             vis_player(2, Vec3::new(0.0, 0.0, 36.0), false),
-            // Dead remote player 3: must not cast live shadow.
+            // Dead remote player 3: whatever player is drawn casts a shadow.
             vis_player(3, Vec3::new(-100.0, 0.0, 36.0), false),
             // Solid brush platform *1 at (150, 0, 0), top surface at z = 48.
             VisibleEntity {
@@ -329,7 +329,11 @@ fn cl_shadows_projects_blob_shadow_for_live_players_and_hostages_and_respects_cv
         &ViewInputs::default(),
         Some(&cvars),
     );
-    assert_eq!(frame.scene.shadows.len(), 2, "live player + live hostage");
+    assert_eq!(
+        frame.scene.shadows.len(),
+        3,
+        "live player, dead player, hostage"
+    );
     // client.dll `0x10067440`: a world-only trace 150 units down, the quad one unit above the
     // floor, half size `(1 - fraction) * scale` with scale 20 for a player and 12 for a hostage.
     // The hostage stands on a brush platform, which the retail trace does not see.
@@ -340,7 +344,9 @@ fn cl_shadows_projects_blob_shadow_for_live_players_and_hostages_and_respects_cv
         (p_sh.radius - (1.0 - 36.0 / 150.0) * 20.0).abs() < 0.1,
         "player quad: {p_sh:?}"
     );
-    let h_sh = frame.scene.shadows[1];
+    let dead = frame.scene.shadows[1];
+    assert!((dead.radius - p_sh.radius).abs() < 0.1, "{dead:?}");
+    let h_sh = frame.scene.shadows[2];
     assert!(
         (h_sh.origin.z - 1.0).abs() < 0.1,
         "hostage shadow on the world floor: {h_sh:?}"

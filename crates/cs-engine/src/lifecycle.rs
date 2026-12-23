@@ -325,6 +325,7 @@ impl<G: GameDll> Server<G> {
         }
         self.views[index] = ClientView {
             userinfo_dirty: true,
+            userinfo_at_once: false,
             ..ClientView::default()
         };
     }
@@ -436,7 +437,7 @@ impl<G: GameDll> Server<G> {
     /// `SV_FullClientUpdate`, read 2026-11-25). A free slot always goes out immediately with an
     /// empty userinfo; an `Active` slot applies its first update immediately (`next_sendinfo_at
     /// = real_time + 1.0`) and coalesces mid-second changes until `real_time >=
-    /// next_sendinfo_at`.
+    /// next_sendinfo_at`, but for a change by the game (`userinfo_at_once`).
     pub(crate) fn broadcast_userinfo(&mut self) {
         let mut w = MsgWriter::new();
         let now = self.real_time;
@@ -446,10 +447,12 @@ impl<G: GameDll> Server<G> {
             }
             let client = &self.clients[slot];
             let is_active = client.state == ClientState::Active;
-            if is_active && now < self.next_sendinfo_at[slot] {
+            let at_once = self.views[slot].userinfo_at_once;
+            if is_active && !at_once && now < self.next_sendinfo_at[slot] {
                 continue;
             }
             self.views[slot].userinfo_dirty = false;
+            self.views[slot].userinfo_at_once = false;
             let info = if client.is_free() {
                 String::new()
             } else {
