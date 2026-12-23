@@ -507,9 +507,6 @@ struct UploadedMap {
     pvs_ibuf_cap: usize,
     pvs_cached_leaf: usize,
     pvs_batches: Vec<(RenderMode, usize, u32, u32)>,
-    sky_vbuf: wgpu::Buffer,
-    sky_ibuf: wgpu::Buffer,
-    sky_index_count: u32,
     pvs_scratch_pvs: Vec<bool>,
     pvs_scratch_mask: Vec<bool>,
     pvs_scratch_grouped: Vec<(u8, usize, RenderMode, u32, u32)>,
@@ -526,7 +523,6 @@ pub struct BspRenderer {
     transparent_pipeline: wgpu::RenderPipeline,
     additive_pipeline: wgpu::RenderPipeline,
     add_one_pipeline: wgpu::RenderPipeline,
-    sky_mask_pipeline: wgpu::RenderPipeline,
     detail_pipeline: wgpu::RenderPipeline,
     detail_layout: wgpu::PipelineLayout,
     detail_bgl: wgpu::BindGroupLayout,
@@ -706,8 +702,6 @@ impl BspRenderer {
             additive_pipeline,
             add_one_pipeline,
         ) = build_all_pipelines(device, &layout, &shader, color_format, msaa_samples);
-        let sky_mask_pipeline =
-            build_sky_mask_pipeline(device, &layout, &shader, color_format, msaa_samples);
         let detail_pipeline =
             build_detail_pipeline(device, &detail_layout, &shader, color_format, msaa_samples);
 
@@ -754,7 +748,6 @@ impl BspRenderer {
             transparent_pipeline,
             additive_pipeline,
             add_one_pipeline,
-            sky_mask_pipeline,
             detail_pipeline,
             detail_layout,
             detail_bgl,
@@ -833,13 +826,6 @@ impl BspRenderer {
         self.transparent_pipeline = t;
         self.additive_pipeline = add;
         self.add_one_pipeline = add_one;
-        self.sky_mask_pipeline = build_sky_mask_pipeline(
-            device,
-            &self.layout,
-            &self.shader,
-            self.color_format,
-            samples,
-        );
         self.detail_pipeline = build_detail_pipeline(
             device,
             &self.detail_layout,
@@ -1133,38 +1119,6 @@ impl BspRenderer {
             }
         }
 
-        let (sky_verts, sky_indices) = map.build_sky_face_mesh();
-        let gpu_sky: Vec<GpuBspVertex> = sky_verts
-            .iter()
-            .map(|v| GpuBspVertex {
-                position: v.position,
-                normal: v.normal,
-                uv: v.uv,
-                lm_uv: v.lm_uv,
-                alpha: v.alpha,
-                flags: v.flags,
-            })
-            .collect();
-        let sky_index_count = sky_indices.len() as u32;
-        let sky_vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("bsp_sky_mask_vbuf"),
-            contents: if gpu_sky.is_empty() {
-                bytemuck::bytes_of(&fallback_vert)
-            } else {
-                bytemuck::cast_slice(&gpu_sky)
-            },
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let sky_ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("bsp_sky_mask_ibuf"),
-            contents: if sky_indices.is_empty() {
-                bytemuck::bytes_of(&0u32)
-            } else {
-                bytemuck::cast_slice(&sky_indices)
-            },
-            usage: wgpu::BufferUsages::INDEX,
-        });
-
         let dlight_infos = map.build_face_dlight_infos();
         let water_fogs = map
             .batches
@@ -1208,9 +1162,6 @@ impl BspRenderer {
             pvs_ibuf_cap,
             pvs_cached_leaf: usize::MAX,
             pvs_batches: Vec::new(),
-            sky_vbuf,
-            sky_ibuf,
-            sky_index_count,
             pvs_scratch_pvs: Vec::new(),
             pvs_scratch_mask: Vec::new(),
             pvs_scratch_grouped: Vec::new(),
@@ -1730,42 +1681,6 @@ impl BspRenderer {
         }
     }
 
-    /// Depth-only draw of the world's `sky` faces (CONTENTS_SKY brush faces). Issued before the
-    /// world so geometry the PVS keeps visible behind a sky roof fails the depth test and the
-    /// skybox drawn first stays visible there (GAP-136). Writes no colour.
-    pub fn draw_sky_mask<'a>(
-        &'a self,
-        queue: &wgpu::Queue,
-        pass: &mut wgpu::RenderPass<'a>,
-        params: &BspDrawParams,
-    ) -> BspRenderStats {
-        let none = BspRenderStats {
-            draw_calls: 0,
-            triangles: 0,
-        };
-        let Some(map) = &self.uploaded else {
-            return none;
-        };
-        let Some(tex_bg) = map.tex_bgs.first() else {
-            return none;
-        };
-        if map.sky_index_count == 0 {
-            return none;
-        }
-        self.write_frame_uniforms(queue, params);
-        pass.set_pipeline(&self.sky_mask_pipeline);
-        pass.set_bind_group(0, &map.global_bg, &[]);
-        pass.set_bind_group(1, tex_bg, &[]);
-        pass.set_bind_group(2, &self.ent_bg, &[0]);
-        pass.set_vertex_buffer(0, map.sky_vbuf.slice(..));
-        pass.set_index_buffer(map.sky_ibuf.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..map.sky_index_count, 0, 0..1);
-        BspRenderStats {
-            draw_calls: 1,
-            triangles: (map.sky_index_count / 3) as usize,
-        }
-    }
-
     /// Draws the opaque or the translucent half of the world geometry (the opaque half is
     /// followed by the detail-texture pass when `r_detailtextures` is on).
     pub fn draw_world<'a>(
@@ -2020,69 +1935,6 @@ fn build_all_pipelines(
         additive_pipeline,
         add_one_pipeline,
     )
-}
-
-/// Depth-only pipeline for the world's sky faces: no colour output, writes depth so everything
-/// the PVS keeps visible behind a sky roof is rejected (GAP-136). Two-sided: the roof can be
-/// seen from either side of its brush.
-fn build_sky_mask_pipeline(
-    device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
-    color_format: wgpu::TextureFormat,
-    msaa_samples: u32,
-) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("bsp_sky_mask"),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some("vs_main"),
-            compilation_options: Default::default(),
-            buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<GpuBspVertex>() as wgpu::BufferAddress,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![
-                    0 => Float32x3,
-                    1 => Float32x3,
-                    2 => Float32x2,
-                    3 => Float32x2,
-                    4 => Float32,
-                    5 => Uint32,
-                ],
-            })],
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some("fs_depth_only"),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: color_format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::empty(),
-            })],
-        }),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            front_face: wgpu::FrontFace::Ccw,
-            cull_mode: None,
-            ..Default::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Less),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
-        multisample: wgpu::MultisampleState {
-            count: msaa_samples,
-            mask: !0,
-            alpha_to_coverage_enabled: false,
-        },
-        multiview_mask: None,
-        cache: None,
-    })
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -157,12 +157,6 @@ fn bayer4x4(p: vec2<f32>) -> f32 {
     return m[idx] / 16.0;
 }
 
-// Colour-less fragment stage of the sky-face depth mask (GAP-136); the colour write mask is empty.
-@fragment
-fn fs_depth_only(in: VsOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(0.0);
-}
-
 // How much of the colour is left in the fog: GL_EXP2 with a positive density, linear from 0 to
 // -1 / density with a negative one. It counts the depth of the view like the shaders of the
 // original (vs_world.vert), not the distance.

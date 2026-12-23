@@ -11,7 +11,8 @@
 //!             [--decal NAME,PIXEL_X,PIXEL_Y[/NAME,...]]
 //!             [--entities]
 //!             [--feed ct:NAME/t:NAME/WEAPON[/hs],...]
-//!             [--player MODEL,WEAPON_MODEL,X,Y,Z,PITCH,YAW,GAIT_YAW,SEQUENCE,GAIT,GAIT_FRAME]
+//!             [--player MODEL,WEAPON_MODEL,X,Y,Z,PITCH,YAW,GAIT_YAW,SEQUENCE,GAIT,GAIT_FRAME] [--shadow]
+//!             [--crowd COUNT]
 //!             [--muzzle-light RADIUS,RED,GREEN,BLUE]
 //!             [--fit X0,Y0,X1,Y1] [--refine] [--near X0,Y0,X1,Y1[/X0,...]]
 //! ```
@@ -19,6 +20,8 @@
 //! reference.
 //! `--player` draws a player who holds still and looks along PITCH and YAW; `--fit` moves the turn
 //! and the frame of the legs until that part of the picture is nearest to the reference.
+//! `--shadow` adds the shadow on the ground. `--crowd` times frames with that many armed players
+//! before the camera, and draws nothing else but the map; use a release build.
 //! `--entities` also draws the map's sprites, and its brush entities with their render modes.
 //! X Y Z is the eye. `--search` tries every spawn point of the map instead and keeps the best
 //! match. The game folder comes from `CS16_GAMEDIR`.
@@ -26,12 +29,15 @@
 use std::path::Path;
 
 use cs_assets::bsp::BspMap;
+use cs_assets::mdl::{BoneEvalParams, StudioModel};
 use cs_assets::scheme::SkyboxTextures;
 use cs_client::camera::Camera;
 use cs_client::render::decal_renderer::DecalSpawn;
+use cs_client::render::fx_renderer::{FxBeam, FxPoint, FxTex};
 use cs_client::render::mdl_renderer::StudioInstance;
 use cs_client::render::scene::{
-    EntRenderMode, ModelHandle, ModelRegistry, RenderEntity, SceneFrame, ViewBasis,
+    EntRenderMode, ModelHandle, ModelRegistry, RenderEntity, SceneFrame, StudioShadow, ViewBasis,
+    studio_matrix, trace_retail_shadow,
 };
 use cs_client::render::{RenderSettings, Renderer, SceneDynamicData};
 use cs_client::view::studio_player_blend;
@@ -613,6 +619,205 @@ fn still_player(models: [ModelHandle; 2], numbers: &[f32]) -> RenderEntity {
     out
 }
 
+/// The shadow under a player: a sprite below the pelvis, as the client places it.
+fn ground_shadow(
+    model: &StudioModel,
+    player: &RenderEntity,
+    world: &WorldCollision,
+    sprite: ModelHandle,
+) -> Option<StudioShadow> {
+    let bones = model.evaluate_bones_full(&BoneEvalParams {
+        sequence: player.sequence as usize,
+        blending: player.blending,
+        gait: player
+            .gait
+            .map(|(sequence, frame)| (sequence as usize, frame)),
+        ..BoneEvalParams::default()
+    });
+    let place = studio_matrix(player.origin, player.angles, player.scale, true);
+    let pelvis = place * bones[model.pelvis_bone_index()?];
+    trace_retail_shadow(world, pelvis.w_axis.truncate(), 20.0, sprite)
+}
+
+/// All player and all held weapon models of the game, added to `names`.
+fn crowd_model_names(vfs: &Vfs, names: &mut Vec<String>) -> [Vec<ModelHandle>; 2] {
+    let players = [
+        "arctic", "gign", "gsg9", "guerilla", "leet", "sas", "terror", "urban", "vip",
+    ]
+    .map(|name| format!("models/player/{name}/{name}.mdl"));
+    let weapons = vfs.list_dir("models", Some("mdl")).into_iter();
+    let weapons = weapons.filter(|name| name.starts_with("p_") && !name.contains("shield"));
+    let mut add = |name: String| {
+        names.push(name);
+        ModelHandle(names.len() as u16 - 1)
+    };
+    [
+        players.into_iter().map(&mut add).collect(),
+        weapons.map(|name| add(format!("models/{name}"))).collect(),
+    ]
+}
+
+/// `--crowd N`: running players in rows before the camera, and how long their frames take.
+struct Crowd {
+    size: usize,
+    models: [Vec<ModelHandle>; 2],
+    eye: Vec3,
+    pitch: f32,
+    yaw: f32,
+}
+
+impl Crowd {
+    fn players(
+        &self,
+        size: usize,
+        armed: bool,
+        now: f32,
+        floor: &dyn Fn(Vec3) -> Vec3,
+    ) -> Vec<RenderEntity> {
+        let view = ViewBasis::from_angles(self.eye, Vec3::new(0.0, self.yaw, 0.0));
+        let [players, weapons] = &self.models;
+        (0..size)
+            .map(|i| {
+                let (row, column) = (i / 8, i % 8);
+                let ahead = 150.0 + 60.0 * row as f32;
+                let aside = (column as f32 - 3.5) * 40.0 + (row % 2) as f32 * 20.0;
+                let feet = floor(self.eye + view.forward * ahead + view.right * aside);
+                let mut e = still_player(
+                    [players[i % players.len()], weapons[i % weapons.len()]],
+                    &[
+                        feet.x,
+                        feet.y,
+                        feet.z + 36.0,
+                        0.0,
+                        self.yaw + 180.0 + 11.0 * i as f32,
+                        self.yaw + 170.0 + 11.0 * i as f32,
+                        (10 + i % 60) as f32,
+                        4.0,
+                        (now * 30.0 + i as f32) % 20.0,
+                    ],
+                );
+                e.index = i as u16 + 2;
+                e.prev_sequence = Some((1, 0.0, 0.5));
+                e.attached = e.attached.filter(|_| armed);
+                e
+            })
+            .collect()
+    }
+
+    /// More effects than an explosion in the rain has: 4096 particles, 512 tracers, 64 beams and
+    /// 600 pieces of rain, in the order in which the client collects them.
+    fn effects(&self) -> (Vec<FxBeam>, Vec<FxPoint>) {
+        let view = ViewBasis::from_angles(self.eye, Vec3::new(self.pitch, self.yaw, 0.0));
+        let at = |i: usize| {
+            let [ahead, aside, up] =
+                [97, 61, 37].map(|step| (i * step % 1009) as f32 / 1009.0 - 0.5);
+            self.eye
+                + view.forward * (300.0 + 200.0 * ahead)
+                + view.right * (300.0 * aside)
+                + Vec3::Z * (200.0 * up)
+        };
+        let line = |i: usize, width: f32, color: [f32; 4], additive: bool| {
+            FxBeam::flat(at(i), at(i) - Vec3::Z * 40.0, width, color, additive)
+        };
+        let beams = (0..64).map(|i| line(i, 4.0, [0.2, 0.2, 0.8, 1.0], true));
+        let rain = (0..300).map(|i| line(i, 0.5, [0.7, 0.8, 0.9, 0.4], false));
+        let tracers = (0..512).map(|i| FxBeam {
+            tex: FxTex::Dot,
+            ..line(i, 1.5, [0.8, 0.6, 0.2, 1.0], true)
+        });
+        let point = |i: usize, dot: bool| FxPoint {
+            origin: at(i),
+            size: 1.5,
+            color: [0.9, 0.7, 0.3, if dot { 1.0 } else { 0.5 }],
+            additive: false,
+            dot,
+        };
+        (
+            beams.chain(rain).chain(tracers).collect(),
+            (0..300)
+                .map(|i| point(i, false))
+                .chain((0..4096).map(|i| point(i, true)))
+                .collect(),
+        )
+    }
+
+    fn time(
+        &self,
+        renderer: &mut Renderer,
+        vfs: &Vfs,
+        settings: &RenderSettings,
+        floor: &dyn Fn(Vec3) -> Vec3,
+    ) {
+        let cam = Camera {
+            position: self.eye,
+            yaw_deg: self.yaw,
+            pitch_deg: self.pitch,
+            roll_deg: 0.0,
+        };
+        let (beams, points) = self.effects();
+        println!("milliseconds: encode and submit (CPU), then until the GPU is done");
+        for (label, size, armed) in [
+            ("no player", 0, false),
+            ("first frame", self.size, true),
+            ("unarmed", self.size, false),
+            ("effects", self.size, true),
+            ("armed", self.size, true),
+        ] {
+            let effects = label == "effects";
+            let scene = SceneDynamicData {
+                vfs: Some(vfs),
+                beams: if effects { &beams } else { &[] },
+                points: if effects { &points } else { &[] },
+                ..SceneDynamicData::default()
+            };
+            let frames = if label == "first frame" { 1 } else { 600 };
+            let (mut cpu, mut all) = (Vec::new(), Vec::new());
+            for frame in 0..frames {
+                let now = 1.0 + frame as f32 / 100.0;
+                renderer.set_entity_scene(Some(SceneFrame {
+                    time: now,
+                    view: ViewBasis::from_angles(self.eye, Vec3::new(self.pitch, self.yaw, 0.0)),
+                    entities: self.players(size, armed, now, floor),
+                    shadows: Vec::new(),
+                    quads: Vec::new(),
+                }));
+                let start = std::time::Instant::now();
+                renderer
+                    .render_frame(&cam, settings, &scene, Default::default(), &[], 1.0, None)
+                    .expect("frame");
+                cpu.push(start.elapsed().as_secs_f64() * 1000.0);
+                renderer
+                    .device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .expect("GPU");
+                all.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            // The first frames after a change grow buffers; "first frame" shows them.
+            let skip = if frames > 1 { 20 } else { 0 };
+            let numbers = [cpu, all].map(|mut times| {
+                let mut times = times.split_off(skip);
+                times.sort_by(f64::total_cmp);
+                let at = |share: f64| times[((times.len() - 1) as f64 * share) as usize];
+                format!(
+                    "{:6.2} median {:6.2} p99 {:6.2} max",
+                    at(0.5),
+                    at(0.99),
+                    at(1.0)
+                )
+            });
+            let stats = renderer.last_frame_stats();
+            println!(
+                "{label:12} {} | {} | {} draws, {} of models, {} kB up",
+                numbers[0],
+                numbers[1],
+                stats.draw_calls,
+                stats.mdl_draw_calls,
+                stats.bytes_uploaded / 1024
+            );
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let num = |i: usize| -> f32 { args[i].parse().expect("number") };
@@ -631,6 +836,11 @@ fn main() {
     let sky = SkyboxTextures::load(&vfs, &map.skyname);
     let mut renderer = Renderer::new_headless(w, h).expect("GPU");
     renderer.load_map(&map, &sky);
+    // The server sends the `MaxRange` of the map as `sv_zmax`.
+    let world = map.entities.iter().find(|e| e.classname() == "worldspawn");
+    if let Some(range) = world.and_then(|e| e.get_f32("maxrange")) {
+        renderer.set_z_far(range);
+    }
     let reference = arg(&args, "--ref").map(|p| image::open(p).expect("reference").to_rgb8());
     let vm = args.iter().position(|a| a == "--vm");
 
@@ -665,10 +875,49 @@ fn main() {
     if player.is_some() {
         entities.get_or_insert_default();
     }
+    let shadow = player
+        .as_ref()
+        .filter(|_| args.iter().any(|a| a == "--shadow"))
+        .map(|(models, _)| {
+            names.push("sprites/shadow_circle.spr".into());
+            let path = &names[usize::from(models[0].0)];
+            (
+                StudioModel::load(&vfs, path).expect("player model"),
+                ModelHandle(names.len() as u16 - 1),
+            )
+        });
+    let crowd_size = opt("--crowd", 0.0) as usize;
+    let crowd_models = if crowd_size > 0 {
+        crowd_model_names(&vfs, &mut names)
+    } else {
+        Default::default()
+    };
     let mut models = ModelRegistry::from_precache(&names);
     let bounds: Vec<_> = map.models.iter().map(|m| (m.mins, m.maxs)).collect();
     models.set_brush_bounds(&bounds);
     renderer.set_model_registry(models);
+    if crowd_size > 0 {
+        let crowd = Crowd {
+            size: crowd_size,
+            models: crowd_models,
+            eye: Vec3::new(num(1), num(2), num(3)),
+            pitch: num(4),
+            yaw: num(5),
+        };
+        let floor = |at: Vec3| {
+            let down = at - Vec3::Z * 500.0;
+            collision.trace_world(at, down, Hull::Point).end_pos
+        };
+        crowd.time(&mut renderer, &vfs, &settings, &floor);
+        if let Some(out) = arg(&args, "--out") {
+            let (w, h, rgba) = renderer.readback_offscreen_rgba().expect("readback");
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(w, h, rgba).expect("size"))
+                .to_rgb8()
+                .save(out)
+                .expect("save");
+        }
+        return;
+    }
     let mut decals_placed = false;
     let player_legs = player.as_ref().map_or([0.0; 2], |(_, n)| [n[5], n[8]]);
     let mut shoot = |eye: Vec3, pitch: f32, yaw: f32, legs: [f32; 2]| -> image::RgbImage {
@@ -743,19 +992,23 @@ fn main() {
             })
             .collect();
         if let Some(entities) = &entities {
+            let posed = player.as_ref().map(|(models, numbers)| {
+                let mut numbers = numbers.clone();
+                (numbers[5], numbers[8]) = (legs[0], legs[1]);
+                still_player(*models, &numbers)
+            });
+            let shadows = shadow
+                .iter()
+                .zip(&posed)
+                .filter_map(|((model, sprite), player)| {
+                    ground_shadow(model, player, &collision, *sprite)
+                })
+                .collect();
             renderer.set_entity_scene(Some(SceneFrame {
                 time: settings.time_sec,
                 view: ViewBasis::from_angles(eye, Vec3::new(pitch, yaw, 0.0)),
-                entities: entities
-                    .iter()
-                    .cloned()
-                    .chain(player.as_ref().map(|(models, numbers)| {
-                        let mut numbers = numbers.clone();
-                        (numbers[5], numbers[8]) = (legs[0], legs[1]);
-                        still_player(*models, &numbers)
-                    }))
-                    .collect(),
-                shadows: Vec::new(),
+                entities: entities.iter().cloned().chain(posed).collect(),
+                shadows,
                 quads: Vec::new(),
             }));
         }

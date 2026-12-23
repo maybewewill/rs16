@@ -48,8 +48,23 @@ fn bayer4x4(p: vec2<f32>) -> f32 {
     return m[y * 4 + x] / 16.0;
 }
 
+// A particle writes depth, so what its texture leaves empty must not be drawn at all: the original
+// has the alpha test on `alpha != 0`.
+@fragment
+fn fs_dot(in: VsOut) -> @location(0) vec4<f32> {
+    let color = shade(in);
+    if color.a <= 0.0 {
+        discard;
+    }
+    return color;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    return shade(in);
+}
+
+fn shade(in: VsOut) -> vec4<f32> {
     // Beam sprites are tiled along V (scrolling); flat FX sample the 1x1 white texture.
     let tex = textureSample(t_sprite, s_sprite, in.uv);
     var rgb = clamp(in.color.rgb * tex.rgb, vec3<f32>(0.0), vec3<f32>(1.0));

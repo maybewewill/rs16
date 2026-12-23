@@ -18,7 +18,6 @@ use cs_assets::gamma::{GammaTables, GoldSrcGammaConfig};
 use cs_assets::mdl::{
     BoneEvalParams, MAXSTUDIOBONES, MdlSeqEvent, PoseScratch, STUDIO_NF_ADDITIVE, STUDIO_NF_CHROME,
     STUDIO_NF_FLATSHADE, STUDIO_NF_FULLBRIGHT, STUDIO_NF_MASKED, STUDIO_NF_TWOSIDE, StudioModel,
-    goldsrc_angle_quat,
 };
 use cs_vfs::Vfs;
 use glam::{Mat4, Quat, Vec3};
@@ -829,43 +828,57 @@ impl BoneEvalScratch {
         mdl: &StudioModel,
         params: &BoneEvalParams,
         prev_seq_blending: Option<[u8; 2]>,
+        root_scale: Vec3,
     ) -> usize {
         mdl.evaluate_bones_into(
             params,
             prev_seq_blending,
+            root_scale,
             &mut self.pose,
             &mut self.bones[..],
         )
     }
 }
 
-/// Zero-allocation `EF_BONEMERGE` evaluation matching [`StudioModel::evaluate_bones_merged`].
-fn eval_bones_merged_into(
-    child: &StudioModel,
-    parent: &StudioModel,
-    parent_bones: &[Mat4],
-    out: &mut [Mat4; MAX_GPU_BONES],
-) -> usize {
-    let n = child.bones.len().min(MAX_GPU_BONES);
-    for (i, bone) in child.bones.iter().take(n).enumerate() {
-        if let Some(p_idx) = parent
-            .bones
-            .iter()
-            .position(|pb| pb.name.eq_ignore_ascii_case(&bone.name))
-            && let Some(&p_mat) = parent_bones.get(p_idx)
-        {
-            out[i] = p_mat;
-            continue;
-        }
-        let local =
-            Mat4::from_rotation_translation(goldsrc_angle_quat(bone.default_rot), bone.default_pos);
-        out[i] = if bone.parent >= 0 && (bone.parent as usize) < i {
-            out[bone.parent as usize] * local
-        } else {
-            local
-        };
+/// The size of the root bones of a model with `kRenderFxExplode` (`client.dll` `0x1004bba0`, the
+/// same for players and everything else). Retail means to shrink the model for 2 s from the first
+/// use, but the flag that would store that time (`0x1011C738`) is never set, so it counts from
+/// client time 0: later than 2 s into the map the model is a point.
+fn explode_scale(now: f32) -> f32 {
+    if now <= 0.0 {
+        1.0
+    } else if now <= 2.0 {
+        1.0 - now * 0.5
+    } else {
+        0.001
     }
-    n
+}
+
+/// How a model that hangs on the bones of `inst` moves: by its own sequence with the number of the
+/// entity's, 0 if it has none with it (`client.dll` `0x10067d70`).
+fn merged_params(child: &StudioModel, inst: &StudioInstance) -> BoneEvalParams {
+    let sequence = usize::try_from(inst.sequence)
+        .ok()
+        .filter(|&s| s < child.sequences.len())
+        .unwrap_or(0);
+    let (fps, frames, looping) = child.sequences.get(sequence).map_or((0.0, 1, false), |s| {
+        (s.fps, s.num_frames, s.flags & STUDIO_LOOPING != 0)
+    });
+    BoneEvalParams {
+        sequence,
+        frame: studio_frame(
+            inst.frame,
+            inst.animtime,
+            inst.framerate,
+            inst.now,
+            fps,
+            frames,
+            looping,
+        ),
+        controller: inst.controllers,
+        mouth: inst.mouth,
+        ..BoneEvalParams::default()
+    }
 }
 
 pub struct MdlRenderer {
@@ -1696,9 +1709,15 @@ impl MdlRenderer {
             && let Some(Some(att_cached)) = self.models.get(att_id as usize)
             && !att_cached.mdl.attachments.is_empty()
         {
-            let merged = att_cached
-                .mdl
-                .evaluate_bones_merged(&cached.mdl, &parent_bones);
+            let mut merged = vec![Mat4::IDENTITY; att_cached.mdl.bones.len()];
+            att_cached.mdl.merge_bones_into(
+                &cached.mdl,
+                &parent_bones,
+                &merged_params(&att_cached.mdl, inst),
+                Vec3::ONE,
+                &mut PoseScratch::default(),
+                &mut merged,
+            );
             return Some(att_cached.mdl.evaluate_attachments(inst.transform, &merged));
         }
         Some(
@@ -1813,16 +1832,18 @@ impl MdlRenderer {
                 prev_sequence,
                 gait,
             };
-            let bone_count =
-                self.bone_scratch
-                    .evaluate(&cached.mdl, &eval_params, inst.prev_seq_blending);
-
-            let explode_scale = if inst.renderfx == RENDERFX_EXPLODE {
-                Vec3::splat(1.12)
+            let root_scale = if inst.renderfx == RENDERFX_EXPLODE {
+                Vec3::splat(explode_scale(inst.now))
             } else {
                 Vec3::ONE
             };
-            let base_xf = inst.transform * Mat4::from_scale(explode_scale);
+            let bone_count = self.bone_scratch.evaluate(
+                &cached.mdl,
+                &eval_params,
+                inst.prev_seq_blending,
+                root_scale,
+            );
+            let base_xf = inst.transform;
             let mirrored = base_xf.determinant() < 0.0;
             // `kRenderFxLightMultiplier` multiplies by `iuser4 / 10`, which the scene does not
             // carry; 10 is the neutral value.
@@ -2035,11 +2056,18 @@ impl MdlRenderer {
             if let Some(att_id) = attached_id
                 && let Some(Some(att_cached)) = self.models.get(att_id as usize)
             {
-                let merged_count = eval_bones_merged_into(
-                    &att_cached.mdl,
+                let BoneEvalScratch {
+                    bones,
+                    merged_bones,
+                    pose,
+                } = &mut self.bone_scratch;
+                let merged_count = att_cached.mdl.merge_bones_into(
                     &cached.mdl,
-                    &self.bone_scratch.bones[..bone_count],
-                    &mut self.bone_scratch.merged_bones,
+                    &bones[..bone_count],
+                    &merged_params(&att_cached.mdl, inst),
+                    root_scale,
+                    pose,
+                    &mut merged_bones[..],
                 );
                 let att_bone_offset = stage_bone_palette(
                     &mut self.scratch_bone_bytes,
@@ -2793,7 +2821,7 @@ mod tests {
         let eval_params = BoneEvalParams::default();
         let ref_bones = mdl.evaluate_bones_full(&eval_params);
         let mut scratch = BoneEvalScratch::new();
-        let n = scratch.evaluate(&mdl, &eval_params, None);
+        let n = scratch.evaluate(&mdl, &eval_params, None, Vec3::ONE);
         assert_eq!(n, ref_bones.len());
         for i in 0..n {
             assert!((scratch.bones[i] - ref_bones[i]).abs_diff_eq(Mat4::ZERO, 1e-6));
@@ -2935,7 +2963,7 @@ mod tests {
          -> (usize, usize) {
             let ref_bones = mdl.evaluate_bones_full(eval_params);
             let mut scratch = BoneEvalScratch::new();
-            let n = scratch.evaluate(mdl, eval_params, None);
+            let n = scratch.evaluate(mdl, eval_params, None, Vec3::ONE);
             assert_eq!(n, ref_bones.len(), "{label}: bone count");
             for i in 0..n {
                 assert!(
@@ -3089,18 +3117,6 @@ mod tests {
                     ak_chrome > 0,
                     "v_ak47.mdl chrome vertices must be exercised"
                 );
-            }
-        }
-
-        // Also check bonemerge parity if p_ak47.mdl is present.
-        if let Ok(p_ak) = StudioModel::load(&vfs, "models/p_ak47.mdl") {
-            let ref_parent = urban.evaluate_bones_full(&urban_params);
-            let ref_merged = p_ak.evaluate_bones_merged(&urban, &ref_parent);
-            let mut merged_out = [Mat4::IDENTITY; MAX_GPU_BONES];
-            let mn = eval_bones_merged_into(&p_ak, &urban, &ref_parent, &mut merged_out);
-            assert_eq!(mn, ref_merged.len());
-            for i in 0..mn {
-                assert!((merged_out[i] - ref_merged[i]).abs_diff_eq(Mat4::ZERO, 1e-6));
             }
         }
 
@@ -3706,6 +3722,20 @@ mod gap_146_elight_tests {
             ),
             "chrome meshes are lit by elights like plain ones"
         );
+    }
+}
+
+#[cfg(test)]
+mod explode_tests {
+    use super::*;
+
+    #[test]
+    fn an_exploding_model_is_a_point_after_two_seconds_of_client_time() {
+        assert_eq!(explode_scale(0.0), 1.0);
+        assert_eq!(explode_scale(1.0), 0.5);
+        assert_eq!(explode_scale(2.0), 0.0);
+        assert_eq!(explode_scale(2.5), 0.001);
+        assert_eq!(explode_scale(500.0), 0.001);
     }
 }
 

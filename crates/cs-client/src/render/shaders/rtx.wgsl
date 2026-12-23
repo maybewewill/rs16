@@ -356,7 +356,7 @@ fn trace_shadow_vis(ro: vec3<f32>, rd: vec3<f32>, t_min: f32, t_max: f32) -> f32
     return vis;
 }
 
-// Sample the GoldSrc 6-face skybox (`[rt, bk, lf, ft, up, dn]`) matching `build_goldsrc_sky_cube`.
+// Sample the GoldSrc 6-face skybox (`[rt, bk, lf, ft, up, dn]`) matching `skybox.rs`.
 fn sample_skybox(dir_in: vec3<f32>) -> vec3<f32> {
     let d = normalize(dir_in);
     let ad = abs(d);
@@ -465,7 +465,9 @@ fn fs_rtx_trace(@builtin(position) frag_pos: vec4<f32>) -> TraceOut {
     }
 
     let depth = textureLoad(t_depth, pix, 0);
-    if depth >= 0.9998 {
+    // The sky box stands 0.57735 * zmax from the eye along each axis.
+    let to_box = abs(unproject_world(frag_pos.xy, depth) - u.camera_pos_time.xyz);
+    if depth >= 0.9998 || max(to_box.x, max(to_box.y, to_box.z)) >= 0.577 * u.depth_range.y {
         // Skybox pixel: pass through unchanged without denoiser bleed.
         return TraceOut(vec4<f32>(1.0, 1.0, 1.0, 0.0), vec4<f32>(0.0, 0.0, 0.0, 0.0));
     }

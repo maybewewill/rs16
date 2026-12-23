@@ -950,6 +950,7 @@ impl StudioModel {
         self.evaluate_bones_into(
             params,
             prev_seq_blending,
+            Vec3::ONE,
             &mut PoseScratch::default(),
             &mut world,
         );
@@ -962,10 +963,14 @@ impl StudioModel {
     ///
     /// `prev_seq_blending` is what `prev_sequence` is blended with, `params.blending` if `None`.
     /// A player always uses the current one: `0x1004aed0` writes it to both places.
+    ///
+    /// `root_scale` stretches the axes of the bones without a parent (`StudioFxTransform`), and
+    /// with them all that hangs on them.
     pub fn evaluate_bones_into(
         &self,
         params: &BoneEvalParams,
         prev_seq_blending: Option<[u8; 2]>,
+        root_scale: Vec3,
         scratch: &mut PoseScratch,
         world: &mut [Mat4],
     ) -> usize {
@@ -1014,7 +1019,7 @@ impl StudioModel {
             world[i] = if bone.parent >= 0 && (bone.parent as usize) < i {
                 world[bone.parent as usize] * local
             } else {
-                local
+                local * Mat4::from_scale(root_scale)
             };
         }
         n
@@ -1161,32 +1166,56 @@ impl StudioModel {
         }
     }
 
-    /// Authentic GoldSrc `EF_BONEMERGE`: attach a `p_*.mdl` weapon directly to matching bone names
-    /// (e.g. `Bip01 R Hand`, `Bip01 L Hand`) on the parent player model's already-evaluated skeleton!
+    /// [`StudioModel::merge_bones_into`] with sequence 0 of this model at its first frame.
     pub fn evaluate_bones_merged(&self, parent: &StudioModel, parent_bones: &[Mat4]) -> Vec<Mat4> {
-        let n = self.bones.len();
-        let mut world = vec![Mat4::IDENTITY; n];
-        for (i, bone) in self.bones.iter().enumerate() {
-            if let Some(p_idx) = parent
+        let mut world = vec![Mat4::IDENTITY; self.bones.len()];
+        self.merge_bones_into(
+            parent,
+            parent_bones,
+            &BoneEvalParams::default(),
+            Vec3::ONE,
+            &mut PoseScratch::default(),
+            &mut world,
+        );
+        world
+    }
+
+    /// The matrices of a model that hangs on the bones of `parent`, as the weapon in the hands of
+    /// a player (`StudioMergeBones`, `client.dll` `0x10067d70`), and their number. A bone takes
+    /// the matrix of the bone of `parent` with its name; the others move by the sequence of this
+    /// model, which `params.sequence` and `params.frame` name. Only its first blend counts.
+    /// `root_scale` is for the bones without a parent: see [`StudioModel::evaluate_bones_into`].
+    pub fn merge_bones_into(
+        &self,
+        parent: &StudioModel,
+        parent_bones: &[Mat4],
+        params: &BoneEvalParams,
+        root_scale: Vec3,
+        scratch: &mut PoseScratch,
+        world: &mut [Mat4],
+    ) -> usize {
+        let n = self.bones.len().min(world.len());
+        let adj = self.compute_controller_adj(&params.controller, params.mouth);
+        let pose = &mut scratch.pose;
+        self.eval_sequence_pose(params.sequence, params.frame, [0, 0], &adj, n, pose);
+        for (i, bone) in self.bones.iter().take(n).enumerate() {
+            let same = parent
                 .bones
                 .iter()
-                .position(|pb| pb.name.eq_ignore_ascii_case(&bone.name))
-                && let Some(&p_mat) = parent_bones.get(p_idx)
-            {
-                world[i] = p_mat;
-                continue;
-            }
-            let local = Mat4::from_rotation_translation(
-                goldsrc_angle_quat(bone.default_rot),
-                bone.default_pos,
-            );
-            world[i] = if bone.parent >= 0 && (bone.parent as usize) < i {
-                world[bone.parent as usize] * local
+                .position(|other| other.name.eq_ignore_ascii_case(&bone.name));
+            world[i] = if let Some(&matrix) = same.and_then(|p| parent_bones.get(p)) {
+                matrix
             } else {
-                local
+                let (pos, quat) = pose[i];
+                let local = Mat4::from_rotation_translation(quat, pos);
+                if bone.parent >= 0 && (bone.parent as usize) < i {
+                    world[bone.parent as usize] * local
+                } else {
+                    local * Mat4::from_scale(root_scale)
+                }
             };
         }
-        world
+        n
     }
 
     /// Compute the skinned model-space `(min, max)` AABB at `(seq_idx, frame_time)`.
@@ -2580,6 +2609,144 @@ mod tests {
             .position(|b| b.name.eq_ignore_ascii_case("Bip01 R Hand"))
             .expect("p_ak47 Bip01 R Hand");
         assert!((merged[p_rhand] - parent_bones[rhand]).abs_diff_eq(Mat4::ZERO, 1e-5));
+    }
+
+    /// The bones of a held weapon without a counterpart in the player move by the sequence of the
+    /// weapon. In the stock weapons they never leave their default pose, so there every matrix is
+    /// what the default pose gives.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn no_bone_of_a_stock_weapon_moves_in_the_hand() {
+        let Some(vfs) = steam_cstrike_vfs() else {
+            return;
+        };
+        let urban = StudioModel::load(&vfs, "models/player/urban/urban.mdl").expect("urban.mdl");
+        let hand = urban.evaluate_bones_full(&BoneEvalParams {
+            sequence: 20,
+            blending: [100, 50],
+            gait: Some((4, 7.5)),
+            ..BoneEvalParams::default()
+        });
+        let weapons: Vec<String> = vfs
+            .list_dir("models", Some("mdl"))
+            .into_iter()
+            .filter(|name| name.starts_with("p_"))
+            .collect();
+        assert!(weapons.len() >= 40, "only {} weapons", weapons.len());
+        let (mut own_bones, mut worst) = (0, 0.0f32);
+        for name in &weapons {
+            let weapon = StudioModel::load(&vfs, &format!("models/{name}")).expect(name);
+            let mut still = vec![Mat4::IDENTITY; weapon.bones.len()];
+            for (i, bone) in weapon.bones.iter().enumerate() {
+                let same = urban
+                    .bones
+                    .iter()
+                    .position(|b| b.name.eq_ignore_ascii_case(&bone.name));
+                still[i] = if let Some(same) = same {
+                    hand[same]
+                } else {
+                    own_bones += 1;
+                    let local = Mat4::from_rotation_translation(
+                        goldsrc_angle_quat(bone.default_rot),
+                        bone.default_pos,
+                    );
+                    usize::try_from(bone.parent).map_or(local, |parent| still[parent] * local)
+                };
+            }
+            for (sequence, seq) in weapon.sequences.iter().enumerate() {
+                for frame in 0..seq.num_frames {
+                    for controller in [0, 127, 255] {
+                        let mut moved = vec![Mat4::IDENTITY; weapon.bones.len()];
+                        weapon.merge_bones_into(
+                            &urban,
+                            &hand,
+                            &BoneEvalParams {
+                                sequence,
+                                frame: frame as f32,
+                                controller: [controller; 4],
+                                ..BoneEvalParams::default()
+                            },
+                            Vec3::ONE,
+                            &mut PoseScratch::default(),
+                            &mut moved,
+                        );
+                        for (moved, still) in moved.iter().zip(&still) {
+                            worst = moved
+                                .to_cols_array()
+                                .iter()
+                                .zip(still.to_cols_array())
+                                .fold(worst, |worst, (a, b)| worst.max((a - b).abs()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(own_bones > 0, "nothing was tested");
+        println!(
+            "{} weapons, {own_bones} bones of their own, off by {worst} at most",
+            weapons.len()
+        );
+        // Rounding of the blend between two equal frames.
+        assert!(worst < 1e-5, "a bone is off by {worst}");
+    }
+
+    #[test]
+    fn a_held_weapon_moves_the_bones_the_player_does_not_have() {
+        let player = stepped_model(&[("Bip01", -1), ("Bip01 R Hand", 0)], 1, 1, 1);
+        let weapon = stepped_model(
+            &[("bip01 r hand", -1), ("charm", 0), ("loose", -1)],
+            2,
+            2,
+            9,
+        );
+        let hand = [
+            Mat4::from_translation(Vec3::Y),
+            Mat4::from_translation(Vec3::new(5.0, 6.0, 7.0)),
+        ];
+        let merge = |sequence, frame, root_scale| {
+            let mut world = [Mat4::IDENTITY; 3];
+            let params = BoneEvalParams {
+                sequence,
+                frame,
+                // Of the player: a weapon has only its first blend.
+                blending: [255, 255],
+                ..BoneEvalParams::default()
+            };
+            let scratch = &mut PoseScratch::default();
+            let n =
+                weapon.merge_bones_into(&player, &hand, &params, root_scale, scratch, &mut world);
+            assert_eq!(n, 3);
+            world
+        };
+        let [held, charm, loose] = merge(1, 4.0, Vec3::ONE);
+        assert_eq!(held, hand[1]);
+        assert_eq!(charm.w_axis.truncate(), Vec3::new(15.5, 6.0, 7.0));
+        assert_eq!(loose.w_axis.truncate(), Vec3::new(10.5, 0.0, 0.0));
+        // The bone from the player has the stretch already.
+        let [held, _, loose] = merge(0, 0.0, Vec3::new(1.0, 2.0, 1.0));
+        assert_eq!(held, hand[1]);
+        assert_eq!(loose.y_axis.truncate(), Vec3::new(0.0, 2.0, 0.0));
+    }
+
+    /// `StudioFxTransform` gets the finished matrix of a root bone: its columns grow, its place
+    /// stays, and the bones on it move along.
+    #[test]
+    fn a_stretched_root_takes_its_bones_along() {
+        let mut mdl = stepped_model(&[("root", -1), ("tip", 0)], 1, 1, 1);
+        for (bone, x) in mdl.bones.iter_mut().zip([3.0, 0.0]) {
+            bone.default_pos = Vec3::new(x, 4.0, 0.0);
+        }
+        let mut world = [Mat4::IDENTITY; 2];
+        mdl.evaluate_bones_into(
+            &BoneEvalParams::default(),
+            None,
+            Vec3::new(1.0, 2.0, 1.0),
+            &mut PoseScratch::default(),
+            &mut world,
+        );
+        assert_eq!(world[0].w_axis.truncate(), Vec3::new(3.0, 4.0, 0.0));
+        assert_eq!(world[0].y_axis.truncate(), Vec3::new(0.0, 2.0, 0.0));
+        assert_eq!(world[1].w_axis.truncate(), Vec3::new(3.0, 12.0, 0.0));
     }
 
     #[test]

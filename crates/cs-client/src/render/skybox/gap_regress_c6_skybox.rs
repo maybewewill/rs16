@@ -1,5 +1,5 @@
 //! C6 fix-round-2 regression test for GAP-224:
-//! Tests the real production `build_goldsrc_sky_cube()` vertex/UV builder in `skybox.rs`
+//! Tests the real production `side_quad()` vertex/UV builder in `skybox.rs`
 //! (NOT the duplicate `goldsrc_sky_face_quads()` helper).
 
 use super::*;
@@ -20,15 +20,38 @@ fn open_retail_vfs() -> Option<Vfs> {
     None
 }
 
+/// All six whole sides of a box with corners at +-100.
+fn whole_box() -> Vec<SkyVertex> {
+    (0..6)
+        .flat_map(|side| {
+            side_quad(
+                side,
+                &SideBounds::FULL,
+                SIDE_AXES[side],
+                100.0 / 0.577_35,
+            )
+            .expect("a whole side the view looks at")
+        })
+        .map(|v| SkyVertex {
+            position: v.position.map(f32::round),
+            // The corners stay half a texel of a 256 picture inside.
+            uv: v.uv.map(|c| {
+                assert!((c - c.round()).abs() <= 1.0 / 512.0 + 1e-6, "corner at {c}");
+                c.round()
+            }),
+        })
+        .collect()
+}
+
 /// Extract `(tl, tr, br, bl)` positions directly from a 6-vertex face slice emitted by
-/// `build_goldsrc_sky_cube()` using each vertex's actual `uv` coordinates.
+/// `side_quad()` using each vertex's actual `uv` coordinates.
 fn extract_face_quad_from_cube_verts(face_verts: &[SkyVertex]) -> [[f32; 3]; 4] {
     assert_eq!(face_verts.len(), 6);
     let find_uv = |u: f32, v: f32| -> [f32; 3] {
         face_verts
             .iter()
             .find(|vert| (vert.uv[0] - u).abs() < 1e-6 && (vert.uv[1] - v).abs() < 1e-6)
-            .unwrap_or_else(|| panic!("missing UV ({u}, {v}) in build_goldsrc_sky_cube face"))
+            .unwrap_or_else(|| panic!("missing UV ({u}, {v}) in side_quad face"))
             .position
     };
     let tl = find_uv(0.0, 0.0);
@@ -104,29 +127,29 @@ fn seam_mse(faces: &[RgbaImageData; 6], quads: &[[[f32; 3]; 4]; 6], cap_idx: usi
 }
 
 #[test]
-fn gap_224_build_goldsrc_sky_cube_up_and_dn_uv_seams_align_with_sides() {
-    let verts = build_goldsrc_sky_cube();
+fn gap_224_sky_box_up_and_dn_uv_seams_align_with_sides() {
+    let verts = whole_box();
     assert_eq!(verts.len(), 36, "skybox cube must have 6 faces * 6 verts");
 
     let quads: [[[f32; 3]; 4]; 6] =
         std::array::from_fn(|fi| extract_face_quad_from_cube_verts(&verts[fi * 6..(fi + 1) * 6]));
 
-    // Directly pin `up` (+Z) and `dn` (-Z) UV corner mapping on `build_goldsrc_sky_cube()`:
+    // Directly pin `up` (+Z) and `dn` (-Z) UV corner mapping on `side_quad()`:
     // `up` (face 4): TL=(-s, s, s), TR=(-s, -s, s), BR=(s, -s, s), BL=(s, s, s) (90 deg CCW).
     // `dn` (face 5): TL=(s, s, -s), TR=(s, -s, -s), BR=(-s, -s, -s), BL=(-s, s, -s) (90 deg CW).
     let s = 100.0f32;
     assert_eq!(
         quads[4],
         [[-s, s, s], [-s, -s, s], [s, -s, s], [s, s, s]],
-        "build_goldsrc_sky_cube up (+Z) UV corners must match GoldSrc 90 deg CCW orientation"
+        "side_quad up (+Z) UV corners must match GoldSrc 90 deg CCW orientation"
     );
     assert_eq!(
         quads[5],
         [[s, s, -s], [s, -s, -s], [-s, -s, -s], [-s, s, -s]],
-        "build_goldsrc_sky_cube dn (-Z) UV corners must match GoldSrc 90 deg CW orientation"
+        "side_quad dn (-Z) UV corners must match GoldSrc 90 deg CW orientation"
     );
 
-    // Synthetic continuous 3D skybox cube projected onto `build_goldsrc_sky_cube()`'s own UVs.
+    // Synthetic continuous 3D skybox cube projected onto `side_quad()`'s own UVs.
     let w = 16usize;
     let h = 16usize;
     let synth: [RgbaImageData; 6] = std::array::from_fn(|fi| {
@@ -162,7 +185,7 @@ fn gap_224_build_goldsrc_sky_cube_up_and_dn_uv_seams_align_with_sides() {
     assert!(seam_mse(&synth, &unrotated, 4) > 500.0);
     assert!(seam_mse(&synth, &unrotated, 5) > 500.0);
 
-    // Retail skybox seam verification directly against `build_goldsrc_sky_cube()` vertices.
+    // Retail skybox seam verification directly against `side_quad()` vertices.
     if let Some(vfs) = open_retail_vfs() {
         for (name, max_up, max_dn) in [("office", 25.0, 25.0), ("desert", 30.0, 150.0)] {
             let sky = SkyboxTextures::load(&vfs, name);
@@ -172,12 +195,48 @@ fn gap_224_build_goldsrc_sky_cube_up_and_dn_uv_seams_align_with_sides() {
             let bad_dn = seam_mse(&sky.faces, &unrotated, 5);
             assert!(
                 up_mse < max_up && up_mse < bad_up * 0.25,
-                "{name} build_goldsrc_sky_cube up seam MSE={up_mse:.2} (unrotated={bad_up:.2})"
+                "{name} side_quad up seam MSE={up_mse:.2} (unrotated={bad_up:.2})"
             );
             assert!(
                 dn_mse < max_dn && dn_mse < bad_dn * 0.25,
-                "{name} build_goldsrc_sky_cube dn seam MSE={dn_mse:.2} (unrotated={bad_dn:.2})"
+                "{name} side_quad dn seam MSE={dn_mse:.2} (unrotated={bad_dn:.2})"
             );
         }
     }
+}
+
+fn side(side: usize, min: [f32; 2], max: [f32; 2], forward: Vec3) -> Option<[SkyVertex; 6]> {
+    let bounds = SideBounds {
+        min: min.into(),
+        max: max.into(),
+    };
+    side_quad(side, &bounds, forward, 4096.0)
+}
+
+/// `0x102510f0`: the box is 0.57735 * zmax from the eye and ends where the sky surfaces end.
+#[test]
+fn a_side_is_drawn_only_as_far_as_the_sky_is_seen() {
+    let quad = side(0, [0.25, 0.0], [0.5, 0.75], Vec3::X).expect("visible");
+    let half = 4096.0 * 0.577_35;
+    let (tl, br) = (quad[0], quad[2]);
+    let near = |a: [f32; 3], b: [f32; 3]| (Vec3::from(a) - Vec3::from(b)).length() < 0.01;
+    assert!(near(tl.position, [half, 0.5 * half, half]), "{tl:?}");
+    assert!(near(br.position, [half, 0.0, -0.5 * half]), "{br:?}");
+    assert!((tl.uv[0] - 0.25).abs() < 1e-6 && (tl.uv[1] - 1.0 / 512.0).abs() < 1e-6);
+    assert!((br.uv[0] - 0.5).abs() < 1e-6 && (br.uv[1] - 0.75).abs() < 1e-6);
+}
+
+/// `0x102513c0`: no sky surface, no sky; and a side more than 107 degrees off the view is skipped.
+#[test]
+fn a_side_without_sky_or_behind_the_view_is_not_drawn() {
+    assert!(side_quad(0, &SideBounds::EMPTY, Vec3::X, 4096.0).is_none());
+    assert!(
+        side(0, [0.5, 0.0], [0.5, 1.0], Vec3::X).is_none(),
+        "no width"
+    );
+    let off = |degrees: f32| {
+        let a = degrees.to_radians();
+        side(0, [0.0; 2], [1.0; 2], Vec3::new(a.cos(), a.sin(), 0.0)).is_some()
+    };
+    assert!(off(107.0) && !off(107.1) && !off(180.0));
 }

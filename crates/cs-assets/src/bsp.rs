@@ -1586,38 +1586,6 @@ impl BspMap {
         (verts, indices, spans)
     }
 
-    /// Triangulated `sky`-textured faces (CONTENTS_SKY brush faces) of world model `0`: the faces
-    /// [`Self::build_world_face_meshes`] leaves out. The renderer draws them depth-only before
-    /// the world so PVS geometry that lies behind a sky roof is occluded and never bleeds
-    /// through the skybox (GAP-136). Vertices only carry position and face normal.
-    pub fn build_sky_face_mesh(&self) -> (Vec<BspVertex>, Vec<u32>) {
-        let mut verts = Vec::new();
-        let mut indices = Vec::new();
-        for (index, points) in self.sky_face_polygons() {
-            let face = &self.faces[index];
-            let normal = self.planes.get(face.plane as usize).map_or(Vec3::Z, |p| {
-                if face.plane_side != 0 {
-                    -p.normal
-                } else {
-                    p.normal
-                }
-            });
-            let base = verts.len() as u32;
-            verts.extend(points.iter().map(|p| BspVertex {
-                position: p.to_array(),
-                normal: normal.to_array(),
-                uv: [0.0, 0.0],
-                lm_uv: [0.0, 0.0],
-                alpha: 1.0,
-                flags: SURF_FLAG_NO_LIGHTMAP,
-            }));
-            for i in 1..(points.len() as u32 - 1) {
-                indices.extend_from_slice(&[base, base + i, base + i + 1]);
-            }
-        }
-        (verts, indices)
-    }
-
     /// Index into [`Self::faces`] and corners of every `sky` face of the world.
     pub fn sky_face_polygons(&self) -> Vec<(usize, Vec<Vec3>)> {
         let Some(world) = self.models.first() else {
@@ -4094,25 +4062,19 @@ mod tests {
     }
 
     #[test]
-    fn gap_136_sky_faces_form_their_own_depth_mesh_and_leave_the_world_mesh() {
+    fn sky_faces_are_listed_on_their_own_and_leave_the_world_mesh() {
         let map = brush_fixture(BRUSH_ENTS);
-        let (sky_verts, sky_idx) = map.build_sky_face_mesh();
-        assert_eq!(sky_verts.len(), 4, "one quad of sky");
-        assert_eq!(sky_idx.len(), 6);
-        assert!(
-            sky_verts
-                .iter()
-                .all(|v| (200.0..=264.0).contains(&v.position[0])),
-            "sky roof quad is quad 1 (x 200..264)"
-        );
-        assert!(sky_idx.iter().all(|&i| (i as usize) < sky_verts.len()));
-        // The sky face is absent from the colour meshes, present only in the mask.
+        let sky = map.sky_face_polygons();
+        let [(1, corners)] = sky.as_slice() else {
+            panic!("one quad of sky, face 1: {sky:?}");
+        };
+        assert_eq!(corners.len(), 4);
+        assert!(corners.iter().all(|p| (200.0..=264.0).contains(&p.x)));
         let (_, _, spans) = map.build_world_face_meshes();
         assert!(spans[1].is_none());
-        // A map without sky has an empty mask.
         let mut no_sky = brush_fixture(BRUSH_ENTS);
         no_sky.faces[1].texinfo = 0;
-        assert!(no_sky.build_sky_face_mesh().0.is_empty());
+        assert!(no_sky.sky_face_polygons().is_empty());
     }
 
     #[test]

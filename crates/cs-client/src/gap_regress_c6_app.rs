@@ -112,6 +112,16 @@ fn capture_frame_rgba(app: &mut Cs16App) -> Vec<u8> {
     img.into_raw()
 }
 
+/// Where two surfaces do not quite meet, a sample shows the last picture, so with the clock standing
+/// still a picture is the same as another only once a few equal frames have been drawn.
+fn capture_settled_rgba(app: &mut Cs16App) -> Vec<u8> {
+    assert_eq!(app.headless_fixed_dt, Some(0.0), "the clock stands still");
+    for _ in 0..8 {
+        app.render_and_step(None);
+    }
+    capture_frame_rgba(app)
+}
+
 fn diff_pixel_count(a: &[u8], b: &[u8]) -> usize {
     assert_eq!(a.len(), b.len(), "frame buffers must have identical size");
     a.as_chunks::<4>()
@@ -331,7 +341,7 @@ fn gap_223_app_aug_and_sg552_55_deg_zoom_narrows_viewmodel_fov_per_retail() {
     app_aug.cvars.set("default_fov", "90");
     app_aug.cvars.set("viewmodel_fov", "90");
     app_aug.cvars.set("r_drawviewmodel", "1");
-    let zoomed_90_90 = capture_frame_rgba(&mut app_aug);
+    let zoomed_90_90 = capture_settled_rgba(&mut app_aug);
     app_aug.cvars.set("r_drawviewmodel", "0");
     let zoomed_no_vm = capture_frame_rgba(&mut app_aug);
     let (zoomed_px, zoomed_sx, zoomed_sy) =
@@ -344,7 +354,7 @@ fn gap_223_app_aug_and_sg552_55_deg_zoom_narrows_viewmodel_fov_per_retail() {
     app_aug.cvars.set("default_fov", "60");
     app_aug.cvars.set("viewmodel_fov", "60");
     app_aug.cvars.set("r_drawviewmodel", "1");
-    let zoomed_60_60 = capture_frame_rgba(&mut app_aug);
+    let zoomed_60_60 = capture_settled_rgba(&mut app_aug);
     let invariance_diff = diff_pixel_count(&zoomed_90_90, &zoomed_60_60);
     assert_eq!(
         invariance_diff, 0,
@@ -357,7 +367,7 @@ fn gap_223_app_aug_and_sg552_55_deg_zoom_narrows_viewmodel_fov_per_retail() {
     app_aug.cvars.set("default_fov", "90");
     app_aug.cvars.set("viewmodel_fov", "120");
     app_aug.cvars.set("r_drawviewmodel", "1");
-    let zoomed_120_90 = capture_frame_rgba(&mut app_aug);
+    let zoomed_120_90 = capture_settled_rgba(&mut app_aug);
     let wide_diff = diff_pixel_count(&zoomed_90_90, &zoomed_120_90);
 
     assert!(
@@ -394,7 +404,7 @@ fn gap_223_app_aug_and_sg552_55_deg_zoom_narrows_viewmodel_fov_per_retail() {
 
     app_sg.cvars.set("default_fov", "90");
     app_sg.cvars.set("viewmodel_fov", "90");
-    let sg_zoomed_90_90 = capture_frame_rgba(&mut app_sg);
+    let sg_zoomed_90_90 = capture_settled_rgba(&mut app_sg);
     app_sg.cvars.set("r_drawviewmodel", "0");
     let sg_zoomed_no_vm = capture_frame_rgba(&mut app_sg);
     let (sg_zoomed_px, _, _) = viewmodel_mask_stats(&sg_zoomed_90_90, &sg_zoomed_no_vm, w as usize);
@@ -402,7 +412,7 @@ fn gap_223_app_aug_and_sg552_55_deg_zoom_narrows_viewmodel_fov_per_retail() {
     app_sg.cvars.set("default_fov", "60");
     app_sg.cvars.set("viewmodel_fov", "60");
     app_sg.cvars.set("r_drawviewmodel", "1");
-    let sg_zoomed_60_60 = capture_frame_rgba(&mut app_sg);
+    let sg_zoomed_60_60 = capture_settled_rgba(&mut app_sg);
     assert_eq!(
         diff_pixel_count(&sg_zoomed_90_90, &sg_zoomed_60_60),
         0,

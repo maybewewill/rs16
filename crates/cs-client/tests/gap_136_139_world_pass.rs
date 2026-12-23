@@ -1,14 +1,15 @@
 //! GAP-136 / GAP-139 on a real (headless) GPU: a synthetic map is rendered through
-//! `render_offscreen_pixels`, the same sky / sky-depth-mask / opaque / translucent order the
-//! scene pass uses, and the pixels are inspected.
+//! `render_offscreen_pixels`, the same opaque / sky / translucent order the scene pass uses, and
+//! the pixels are inspected.
 //!
-//! * GAP-136: a wall that sits behind a `sky` roof must not bleed through it; the skybox shows.
+//! * The sky box is a real box, 0.57735 * zmax from the eye (`hw.dll` `0x102513c0`): it covers what
+//!   stands outside of it, not what stands behind a `sky` surface, and only where one is seen.
 //! * A `{` texture on the world is drawn solid.
 //!
 //! Skipped (with a note) when the machine has no GPU adapter unless `CS16_REQUIRE_RETAIL=1`.
 
 use cs_assets::bsp::{
-    BspMap, BspModel, BspVertex, Face, LightmapAtlas, Plane, RenderBatch, RenderMode,
+    BspMap, BspModel, BspVertex, Face, Leaf, LightmapAtlas, Node, Plane, RenderBatch, RenderMode,
     SURF_FLAG_ALPHATEST, SURF_FLAG_NO_LIGHTMAP, TexInfo,
 };
 use cs_assets::scheme::{RgbaImageData, SkyboxTextures};
@@ -70,10 +71,19 @@ fn sky_textures() -> SkyboxTextures {
     }
 }
 
-/// A grey wall quad at x = 200 (spans y/z +-400, facing the camera at the origin) and, when
+/// A wall quad at x = `wall_x` (spans y/z +-2 * x, facing the camera at the origin) and, when
 /// `sky` is set, a `sky` quad at x = 100 (+-60) between the camera and the wall. The wall is
 /// registered both-wound so back-face culling cannot hide it.
-fn fixture(sky: bool, wall_rgb: [u8; 3]) -> BspMap {
+fn fixture(sky: bool, wall_x: f32, wall_rgb: [u8; 3]) -> BspMap {
+    let leaf = |contents, num_mark_surfaces| Leaf {
+        contents,
+        vis_offset: -1,
+        mins: [-4000; 3],
+        maxs: [4000; 3],
+        first_mark_surface: 0,
+        num_mark_surfaces,
+        ambient_levels: [0; 4],
+    };
     let sky_quad = [
         Vec3::new(100.0, -60.0, -60.0),
         Vec3::new(100.0, 60.0, -60.0),
@@ -89,11 +99,12 @@ fn fixture(sky: bool, wall_rgb: [u8; 3]) -> BspMap {
         flags: SURF_FLAG_NO_LIGHTMAP,
     };
     let wall = [
-        Vec3::new(200.0, -400.0, -400.0),
-        Vec3::new(200.0, 400.0, -400.0),
-        Vec3::new(200.0, 400.0, 400.0),
-        Vec3::new(200.0, -400.0, 400.0),
-    ];
+        Vec3::new(1.0, -2.0, -2.0),
+        Vec3::new(1.0, 2.0, -2.0),
+        Vec3::new(1.0, 2.0, 2.0),
+        Vec3::new(1.0, -2.0, 2.0),
+    ]
+    .map(|p| p * wall_x);
     let texinfo = |miptex| TexInfo {
         s_vec: Vec3::X,
         s_shift: 0.0,
@@ -116,7 +127,14 @@ fn fixture(sky: bool, wall_rgb: [u8; 3]) -> BspMap {
         }],
         vertices_raw: sky_quad.to_vec(),
         visibility: Vec::new(),
-        nodes: Vec::new(),
+        nodes: vec![Node {
+            plane: 0,
+            children: [-2, -3],
+            mins: [-4000; 3],
+            maxs: [4000; 3],
+            first_face: 0,
+            num_faces: u16::from(sky),
+        }],
         texinfos: vec![texinfo(0), texinfo(1)],
         faces: vec![Face {
             plane: 0,
@@ -129,8 +147,8 @@ fn fixture(sky: bool, wall_rgb: [u8; 3]) -> BspMap {
         }],
         lighting: Vec::new(),
         clipnodes: Vec::new(),
-        leafs: Vec::new(),
-        mark_surfaces: Vec::new(),
+        leafs: vec![leaf(-2, 0), leaf(-1, u16::from(sky)), leaf(-1, 0)],
+        mark_surfaces: vec![0],
         edges: vec![[0, 1], [1, 2], [2, 3], [3, 0]],
         surf_edges: vec![0, 1, 2, 3],
         models: vec![BspModel {
@@ -164,7 +182,8 @@ fn fixture(sky: bool, wall_rgb: [u8; 3]) -> BspMap {
 
 fn params(cam: &Camera, lights: GpuLightsUniform) -> BspDrawParams {
     BspDrawParams {
-        view_proj: cam.proj_matrix(W as f32, H as f32, 90.0, "widescreen") * cam.view_matrix(),
+        view_proj: cam.proj_matrix_ex(W as f32, H as f32, 90.0, "widescreen", 4.0, 4096.0)
+            * cam.view_matrix(),
         camera_pos: cam.position,
         gamma: 2.5,
         texgamma: 2.0,
@@ -217,45 +236,32 @@ fn render(
 }
 
 #[test]
-fn gap_136_sky_roof_occludes_pvs_geometry_behind_it() {
+fn the_sky_box_covers_what_stands_outside_of_it_and_only_where_a_sky_surface_is() {
     let Some((device, queue)) = headless() else {
         assert!(!require(), "CS16_REQUIRE_RETAIL=1 but no GPU adapter");
-        eprintln!("SKIPPED gap_136 GPU test: no adapter");
+        eprintln!("SKIPPED sky box GPU test: no adapter");
         return;
     };
-    // Control: without a sky face the red wall is what the camera sees.
-    let open = render(
-        &device,
-        &queue,
-        &fixture(false, [255, 0, 0]),
-        Default::default(),
-    );
-    let [r, g, b, _] = pixel(&open, W / 2, H / 2);
-    assert!(
-        r > 200 && g < 60 && b < 60,
-        "control should show the wall: {r},{g},{b}"
-    );
-
-    // With a sky roof between camera and wall, the wall fails the depth test and the green
-    // skybox is visible through the roof.
-    let roofed = render(
-        &device,
-        &queue,
-        &fixture(true, [255, 0, 0]),
-        Default::default(),
-    );
-    let [r, g, b, _] = pixel(&roofed, W / 2, H / 2);
-    assert!(
-        g > 200 && r < 60 && b < 60,
-        "geometry behind the sky roof bled through: {r},{g},{b}"
-    );
-    // Outside the roof's angular extent (a corner pixel sees past the 60-unit roof) the wall is
-    // still there.
-    let [r, g, _, _] = pixel(&roofed, 1, 1);
-    assert!(
-        r > 200 && g < 60,
-        "wall beside the roof must stay visible: {r},{g}"
-    );
+    // The sky surface is 60 of 100 units to each side: the corners of the picture see past it.
+    let colours = |sky, wall_x| {
+        let map = fixture(sky, wall_x, [255, 0, 0]);
+        let px = render(&device, &queue, &map, Default::default());
+        [pixel(&px, W / 2, H / 2), pixel(&px, 1, 1)].map(|[r, g, b, _]| {
+            match [r, g, b].map(|c| c > 200) {
+                [true, false, false] => "wall",
+                [false, true, false] => "sky",
+                [false, false, false] => "nothing",
+                _ => panic!("{r},{g},{b}"),
+            }
+        })
+    };
+    // zmax is 4096, the box stands 2365 units from the eye.
+    assert_eq!(colours(false, 200.0), ["wall", "wall"]);
+    assert_eq!(colours(true, 200.0), ["wall", "wall"], "inside the box");
+    assert_eq!(colours(true, 2300.0), ["wall", "wall"], "inside the box");
+    assert_eq!(colours(true, 2400.0), ["sky", "wall"], "outside the box");
+    assert_eq!(colours(false, 2400.0), ["wall", "wall"], "no sky surface");
+    assert_eq!(colours(true, 9000.0), ["sky", "nothing"], "past zmax");
 }
 
 /// hw.dll 0x1024c2c0 turns the alpha test on for brushes with render mode 4 only: the clear part of
@@ -267,7 +273,7 @@ fn a_brace_texture_on_the_world_has_no_holes() {
         eprintln!("SKIPPED brace texture GPU test: no adapter");
         return;
     };
-    let mut map = fixture(false, [255, 0, 0]);
+    let mut map = fixture(false, 200.0, [255, 0, 0]);
     let wall = &mut map.textures[0];
     wall.name = "{wall".into();
     wall.alpha_test = true;

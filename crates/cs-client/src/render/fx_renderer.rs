@@ -81,6 +81,10 @@ pub struct FxBeam {
     /// Texture `V` at the start and end of the ribbon.
     pub v0: f32,
     pub v1: f32,
+    /// The beam of an entity: drawn after every other beam.
+    pub entity: bool,
+    /// `BEAM_FSOLID`: covers what is behind it instead of adding to it.
+    pub solid: bool,
 }
 
 impl FxBeam {
@@ -97,6 +101,8 @@ impl FxBeam {
             frame: 0.0,
             v0: 0.0,
             v1: 1.0,
+            entity: false,
+            solid: false,
         }
     }
 }
@@ -131,18 +137,44 @@ impl Default for FxPoint {
     }
 }
 
+/// How a primitive goes onto the picture (`TriRenderMode`, `hw.dll` `0x101fb100`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FxBlend {
+    Alpha,
+    Additive,
+    /// No blending, and it writes depth.
+    Solid,
+    /// A particle: like `Alpha`, but it writes depth wherever its texture is not empty.
+    Dot,
+}
+
+/// What is drawn after the sorted entities, in the order of the original: the triangles of the
+/// client, then particles, tracers, temporary beams and the beams of entities (`hw.dll`
+/// `0x101fa870`, `0x101ebd80`, `0x101ea110`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FxLayer {
+    Client,
+    Particles,
+    Tracers,
+    TempBeams,
+    EntityBeams,
+}
+
 /// One draw call: a vertex range with one blend mode and one texture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FxDraw {
-    pub additive: bool,
+    pub blend: FxBlend,
     /// `(texture slot, frame)`.
     pub tex: (usize, usize),
     pub first: u32,
     pub count: u32,
 }
 
-/// One quad or triangle: additive, `(slot, frame)`, its corners and how many of them it uses.
-type FxPrim = (bool, (usize, usize), [FxVertex; 6], u32);
+/// One quad or triangle: its corners and how many of them it uses.
+type FxPrim = ([FxVertex; 6], u32);
+
+/// What decides when and how a primitive is drawn; the pair is `(texture slot, frame)`.
+pub type FxItem = (FxLayer, FxBlend, (usize, usize));
 
 /// The texture slot of the particle disc.
 const DOT_SLOT: usize = 1;
@@ -152,8 +184,7 @@ pub struct FxRenderer {
     msaa_samples: u32,
     shader: wgpu::ShaderModule,
     pipeline_layout: wgpu::PipelineLayout,
-    alpha_pipeline: wgpu::RenderPipeline,
-    additive_pipeline: wgpu::RenderPipeline,
+    pipelines: FxPipelines,
     uniform_buf: wgpu::Buffer,
     uniform_bg: wgpu::BindGroup,
     tex_bgl: wgpu::BindGroupLayout,
@@ -170,13 +201,20 @@ pub struct FxRenderer {
     frame_upload_bytes: u64,
 }
 
+struct FxPipelines {
+    alpha: wgpu::RenderPipeline,
+    additive: wgpu::RenderPipeline,
+    solid: wgpu::RenderPipeline,
+    dot: wgpu::RenderPipeline,
+}
+
 fn create_fx_pipelines(
     device: &wgpu::Device,
     shader: &wgpu::ShaderModule,
     layout: &wgpu::PipelineLayout,
     color_format: wgpu::TextureFormat,
     sample_count: u32,
-) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+) -> FxPipelines {
     let add_blend = Some(wgpu::BlendState {
         color: wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::SrcAlpha,
@@ -185,7 +223,7 @@ fn create_fx_pipelines(
         },
         alpha: wgpu::BlendComponent::OVER,
     });
-    let make = |label: &str, blend: Option<wgpu::BlendState>| {
+    let make = |label: &str, entry: &str, blend: Option<wgpu::BlendState>, writes_depth: bool| {
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(layout),
@@ -205,7 +243,7 @@ fn create_fx_pipelines(
             },
             fragment: Some(wgpu::FragmentState {
                 module: shader,
-                entry_point: Some("fs_main"),
+                entry_point: Some(entry),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: color_format,
@@ -220,7 +258,7 @@ fn create_fx_pipelines(
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(false),
+                depth_write_enabled: Some(writes_depth),
                 depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
@@ -233,10 +271,13 @@ fn create_fx_pipelines(
             cache: None,
         })
     };
-    (
-        make("fx_alpha_pipeline", Some(wgpu::BlendState::ALPHA_BLENDING)),
-        make("fx_additive_pipeline", add_blend),
-    )
+    let alpha = Some(wgpu::BlendState::ALPHA_BLENDING);
+    FxPipelines {
+        alpha: make("fx_alpha_pipeline", "fs_main", alpha, false),
+        additive: make("fx_additive_pipeline", "fs_main", add_blend, false),
+        solid: make("fx_solid_pipeline", "fs_main", None, true),
+        dot: make("fx_dot_pipeline", "fs_dot", alpha, true),
+    }
 }
 
 /// Beam quad corners `(start - side, start + side, end + side, end - side)` for a camera at
@@ -307,28 +348,19 @@ fn dot_texels() -> [u8; 256] {
     out
 }
 
-/// Orders the frame's primitives into draw calls: alpha first (submission order), then additive
-/// (submission order); consecutive primitives with the same texture share a call.
+/// Orders the frame's primitives into draw calls: by layer, within a layer as submitted.
+/// Consecutive primitives with the same blending and texture share a call.
 ///
-/// `items` is `(additive, texture, vertex_count)` in submission order; the result lists, for each
-/// draw, the indices (into `items`) it covers in the order they must be emitted.
-pub fn plan_fx_draws(
-    items: &[(bool, (usize, usize), u32)],
-) -> Vec<(bool, (usize, usize), Vec<usize>)> {
-    let mut out: Vec<(bool, (usize, usize), Vec<usize>)> = Vec::new();
-    for additive in [false, true] {
-        let mut cur: Option<usize> = None;
-        for (i, &(add, tex, _)) in items.iter().enumerate() {
-            if add != additive {
-                continue;
-            }
-            match cur {
-                Some(c) if out[c].1 == tex => out[c].2.push(i),
-                _ => {
-                    out.push((additive, tex, vec![i]));
-                    cur = Some(out.len() - 1);
-                }
-            }
+/// The result lists, for each draw, the indices into `items` it covers in drawing order.
+pub fn plan_fx_draws(items: &[FxItem]) -> Vec<(FxBlend, (usize, usize), Vec<usize>)> {
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&i| items[i].0);
+    let mut out: Vec<(FxBlend, (usize, usize), Vec<usize>)> = Vec::new();
+    for i in order {
+        let (_, blend, tex) = items[i];
+        match out.last_mut() {
+            Some(last) if (last.0, last.1) == (blend, tex) => last.2.push(i),
+            _ => out.push((blend, tex, vec![i])),
         }
     }
     out
@@ -388,7 +420,7 @@ impl FxRenderer {
         });
 
         let msaa_samples = 1;
-        let (alpha_pipeline, additive_pipeline) = create_fx_pipelines(
+        let pipelines = create_fx_pipelines(
             device,
             &shader,
             &pipeline_layout,
@@ -482,8 +514,7 @@ impl FxRenderer {
             msaa_samples,
             shader,
             pipeline_layout,
-            alpha_pipeline,
-            additive_pipeline,
+            pipelines,
             uniform_buf,
             uniform_bg,
             tex_bgl,
@@ -509,15 +540,13 @@ impl FxRenderer {
             return;
         }
         self.msaa_samples = samples;
-        let (alpha, additive) = create_fx_pipelines(
+        self.pipelines = create_fx_pipelines(
             device,
             &self.shader,
             &self.pipeline_layout,
             self.color_format,
             samples,
         );
-        self.alpha_pipeline = alpha;
-        self.additive_pipeline = additive;
     }
 
     /// Draw calls planned by the last [`prepare`](Self::prepare).
@@ -613,7 +642,8 @@ impl FxRenderer {
             texgamma: params.texgamma,
             ..GoldSrcGammaConfig::default()
         });
-        let mut prims: Vec<FxPrim> = Vec::new();
+        let mut items: Vec<FxItem> = Vec::with_capacity(beams.len() + points.len());
+        let mut prims: Vec<FxPrim> = Vec::with_capacity(beams.len() + points.len());
 
         for b in beams {
             let tex = match (b.tex, vfs) {
@@ -653,10 +683,31 @@ impl FxRenderer {
             };
             let v = |i: usize| FxVertex {
                 position: q[i].to_array(),
-                color: ends[i],
+                color: if b.solid {
+                    let [r, g, b, a] = ends[i];
+                    [r * a, g * a, b * a, 1.0]
+                } else {
+                    ends[i]
+                },
                 uv: uv[i],
             };
-            prims.push((b.additive, tex, [v(0), v(1), v(2), v(0), v(2), v(3)], 6));
+            let blend = match (b.solid, b.additive) {
+                (true, _) => FxBlend::Solid,
+                (false, true) => FxBlend::Additive,
+                (false, false) => FxBlend::Alpha,
+            };
+            let layer = if b.entity {
+                FxLayer::EntityBeams
+            } else if b.tex == FxTex::Dot {
+                FxLayer::Tracers
+            } else if blend == FxBlend::Alpha {
+                // The rain. Every beam of the engine adds or is solid.
+                FxLayer::Client
+            } else {
+                FxLayer::TempBeams
+            };
+            items.push((layer, blend, tex));
+            prims.push(([v(0), v(1), v(2), v(0), v(2), v(3)], 6));
         }
 
         for p in points {
@@ -669,7 +720,13 @@ impl FxRenderer {
                     uv: uv[i],
                 };
                 let (a, b, c) = (v(0), v(1), v(2));
-                prims.push((p.additive, (DOT_SLOT, 0), [a, b, c, a, b, c], 3));
+                let blend = if p.additive {
+                    FxBlend::Additive
+                } else {
+                    FxBlend::Dot
+                };
+                items.push((FxLayer::Particles, blend, (DOT_SLOT, 0)));
+                prims.push(([a, b, c, a, b, c], 3));
                 continue;
             }
             let right = params.cam_right * p.size;
@@ -687,21 +744,25 @@ impl FxRenderer {
                 color: p.color,
                 uv: uv[i],
             };
-            prims.push((p.additive, (0, 0), [v(0), v(1), v(2), v(0), v(2), v(3)], 6));
+            let blend = if p.additive {
+                FxBlend::Additive
+            } else {
+                FxBlend::Alpha
+            };
+            items.push((FxLayer::Client, blend, (0, 0)));
+            prims.push(([v(0), v(1), v(2), v(0), v(2), v(3)], 6));
         }
 
-        let items: Vec<(bool, (usize, usize), u32)> =
-            prims.iter().map(|&(a, t, _, n)| (a, t, n)).collect();
         self.scratch_verts.clear();
         self.draws.clear();
-        for (additive, tex, idxs) in plan_fx_draws(&items) {
+        for (blend, tex, idxs) in plan_fx_draws(&items) {
             let first = self.scratch_verts.len() as u32;
             for i in idxs {
-                let (_, _, verts, n) = &prims[i];
+                let (verts, n) = &prims[i];
                 self.scratch_verts.extend_from_slice(&verts[..*n as usize]);
             }
             self.draws.push(FxDraw {
-                additive,
+                blend,
                 tex,
                 first,
                 count: self.scratch_verts.len() as u32 - first,
@@ -746,7 +807,7 @@ impl FxRenderer {
         let mut draw_calls = 0usize;
         pass.set_bind_group(0, &self.uniform_bg, &[]);
         pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
-        let mut last_additive: Option<bool> = None;
+        let mut last_blend: Option<FxBlend> = None;
         for d in &self.draws {
             let Some(Some(frames)) = self.textures.get(d.tex.0) else {
                 continue;
@@ -754,13 +815,14 @@ impl FxRenderer {
             let Some(bg) = frames.get(d.tex.1) else {
                 continue;
             };
-            if last_additive != Some(d.additive) {
-                pass.set_pipeline(if d.additive {
-                    &self.additive_pipeline
-                } else {
-                    &self.alpha_pipeline
+            if last_blend != Some(d.blend) {
+                pass.set_pipeline(match d.blend {
+                    FxBlend::Alpha => &self.pipelines.alpha,
+                    FxBlend::Additive => &self.pipelines.additive,
+                    FxBlend::Solid => &self.pipelines.solid,
+                    FxBlend::Dot => &self.pipelines.dot,
                 });
-                last_additive = Some(d.additive);
+                last_blend = Some(d.blend);
             }
             pass.set_bind_group(1, bg, &[]);
             pass.draw(d.first..d.first + d.count, 0..1);
@@ -913,25 +975,126 @@ mod tests {
         assert!(t.as_chunks::<4>().0.iter().all(|p| p[..3] == [255; 3]));
     }
 
+    /// High above the map, where nothing but the effects can be seen.
+    const SPOT: Vec3 = Vec3::new(0.0, 0.0, 20_000.0);
+
+    /// What the middle of the picture shows, seen along +X from [`SPOT`].
+    fn middle(
+        renderer: &mut crate::render::Renderer,
+        beams: &[FxBeam],
+        dots: &[FxPoint],
+    ) -> [u8; 3] {
+        let cam = crate::camera::Camera {
+            position: SPOT,
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
+        };
+        let scene = crate::render::SceneDynamicData {
+            beams,
+            points: dots,
+            ..Default::default()
+        };
+        // A new size, a new picture: nothing here covers the last one.
+        renderer.resize(renderer.config.width, renderer.config.height);
+        renderer
+            .render_frame(
+                &cam,
+                &crate::render::RenderSettings::default(),
+                &scene,
+                Default::default(),
+                &[],
+                1.0,
+                None,
+            )
+            .expect("frame");
+        let (w, h, rgba) = renderer.readback_offscreen_rgba().expect("picture");
+        let at = ((h / 2 * w + w / 2) * 4) as usize;
+        [rgba[at], rgba[at + 1], rgba[at + 2]]
+    }
+
     #[test]
-    fn gap_152_plan_groups_by_blend_then_texture_preserving_order() {
+    fn a_solid_beam_covers_what_was_drawn_and_a_particle_hides_what_is_behind_it() {
+        let _gpu = crate::render::headless_gpu_test_lock();
+        let Ok(mut renderer) = crate::render::Renderer::new_headless(64, 64) else {
+            eprintln!("skipped: no GPU");
+            return;
+        };
+        let vfs = cs_assets::demo_pack::build_instant_demo_pack().to_vfs();
+        let map = cs_assets::bsp::BspMap::load(&vfs, "dm_rusthouse").expect("map");
+        let black = cs_assets::scheme::RgbaImageData {
+            width: 1,
+            height: 1,
+            rgba: vec![0, 0, 0, 255],
+        };
+        let sky = cs_assets::scheme::SkyboxTextures {
+            skyname: "black".into(),
+            faces: std::array::from_fn(|_| black.clone()),
+        };
+        renderer.load_map(&map, &sky);
+        let beam = |x: f32, color: [f32; 4], solid: bool| FxBeam {
+            entity: true,
+            solid,
+            ..FxBeam::flat(
+                SPOT + Vec3::new(x, -200.0, 0.0),
+                SPOT + Vec3::new(x, 200.0, 0.0),
+                40.0,
+                color,
+                true,
+            )
+        };
+        let green = beam(90.0, [0.0, 1.0, 0.0, 1.0], false);
+        let red = beam(100.0, [1.0, 0.0, 0.0, 1.0], true);
+        let mut show = |beams: &[FxBeam], dots: &[FxPoint]| {
+            middle(&mut renderer, beams, dots).map(|v| v > 100)
+        };
+        assert_eq!(show(&[green, red], &[]), [true, false, false]);
+        assert_eq!(show(&[red, green], &[]), [true, true, false]);
+        // A temporary beam comes before the beams of entities.
+        let temp = FxBeam {
+            entity: false,
+            ..green
+        };
+        assert_eq!(show(&[red, temp], &[]), [true, false, false]);
+
+        // The disc is a quarter of the side up and to the right of the particle.
+        let dot = |x: f32| FxPoint {
+            origin: SPOT + Vec3::new(x, 21.0, -21.0),
+            size: 60.0,
+            color: [0.0, 0.0, 1.0, 1.0],
+            additive: false,
+            dot: true,
+        };
+        assert_eq!(show(&[green], &[dot(60.0)]), [false, false, true]);
+        assert_eq!(show(&[green], &[dot(100.0)]), [false, true, true]);
+    }
+
+    #[test]
+    fn effects_are_drawn_in_the_order_of_the_original() {
+        use FxBlend::{Additive, Alpha, Dot, Solid};
+        use FxLayer::{Client, EntityBeams, Particles, TempBeams, Tracers};
+        let (white, dot, streak, beam) = ((0, 0), (DOT_SLOT, 0), (2, 0), (3, 0));
         let items = [
-            (true, (3, 0), 6),
-            (false, (0, 0), 6),
-            (true, (3, 0), 6),
-            (true, (0, 0), 6),
-            (false, (0, 0), 6),
-            (true, (3, 0), 6),
+            (EntityBeams, Additive, beam),
+            (EntityBeams, Solid, beam),
+            (EntityBeams, Additive, beam),
+            (TempBeams, Additive, beam),
+            (Client, Alpha, white),
+            (Tracers, Additive, streak),
+            (Particles, Dot, dot),
+            (Client, Alpha, white),
+            (Tracers, Additive, streak),
+            (Particles, Dot, dot),
         ];
-        let plan = plan_fx_draws(&items);
-        let summary: Vec<(bool, (usize, usize), Vec<usize>)> = plan;
         assert_eq!(
-            summary,
+            plan_fx_draws(&items),
             vec![
-                (false, (0, 0), vec![1, 4]),
-                (true, (3, 0), vec![0, 2]),
-                (true, (0, 0), vec![3]),
-                (true, (3, 0), vec![5]),
+                (Alpha, white, vec![4, 7]),
+                (Dot, dot, vec![6, 9]),
+                (Additive, streak, vec![5, 8]),
+                (Additive, beam, vec![3, 0]),
+                (Solid, beam, vec![1]),
+                (Additive, beam, vec![2]),
             ]
         );
     }

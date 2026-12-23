@@ -1,8 +1,13 @@
 //! GoldSrc 6-face skybox renderer (`gfx/env/<skyname>{rt,bk,lf,ft,up,dn}.tga`).
+//!
+//! `R_DrawSkyChain` (`hw.dll` `0x102513c0`): the sky surfaces of the map are not drawn. They only
+//! say how much of each side is; the sides are real surfaces of a box around the eye, tested
+//! against the depth of the world and written to it. So what stands behind a sky surface but inside
+//! the box is seen, and what stands outside the box is covered.
 
 use bytemuck::{Pod, Zeroable};
 use cs_assets::scheme::SkyboxTextures;
-use glam::Mat4;
+use glam::{Mat4, Vec2, Vec3};
 use wgpu::util::DeviceExt;
 
 use crate::render::gamma::GammaTables;
@@ -10,7 +15,7 @@ use crate::render::lighting::{TextureFilterMode, create_sampler, dither_byte};
 use crate::render::sky_bounds::SideBounds;
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct SkyVertex {
     position: [f32; 3],
     uv: [f32; 2],
@@ -21,7 +26,6 @@ struct SkyVertex {
 struct SkyUniforms {
     view_proj: [[f32; 4]; 4],
     params: [f32; 4],            // unused, unused, unused, software_mode
-    uv_map: [[f32; 4]; 6],       // per side: offset, scale (see `SideBounds::uv_map`)
     fog_color_density: [f32; 4], // rgb, density
 }
 
@@ -104,7 +108,6 @@ impl SkyboxRenderer {
             contents: bytemuck::bytes_of(&SkyUniforms {
                 view_proj: Mat4::IDENTITY.to_cols_array_2d(),
                 params: [0.0; 4],
-                uv_map: [SideBounds::FULL.uv_map(); 6],
                 fog_color_density: [0.0; 4],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -122,11 +125,11 @@ impl SkyboxRenderer {
         let filter_mode = TextureFilterMode::Linear;
         let sampler = create_sampler(device, "sky_sampler", filter_mode, 1, true);
 
-        let verts = build_goldsrc_sky_cube();
-        let vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sky_vertex_buf"),
-            contents: bytemuck::cast_slice(&verts),
-            usage: wgpu::BufferUsages::VERTEX,
+            size: (36 * std::mem::size_of::<SkyVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
 
         Self {
@@ -256,46 +259,52 @@ impl SkyboxRenderer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn draw<'a>(
         &'a self,
         queue: &wgpu::Queue,
         pass: &mut wgpu::RenderPass<'a>,
-        sky_view_proj: Mat4,
-        sides: &[SideBounds; 6],
-        software_mode: bool,
-        fog: Option<([f32; 3], f32)>,
+        view: &SkyView<'_>,
     ) {
-        let _ = self.draw_counted(queue, pass, sky_view_proj, sides, software_mode, fog);
+        let _ = self.draw_counted(queue, pass, view);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Draw calls and uploaded bytes.
     pub(crate) fn draw_counted<'a>(
         &'a self,
         queue: &wgpu::Queue,
         pass: &mut wgpu::RenderPass<'a>,
-        sky_view_proj: Mat4,
-        sides: &[SideBounds; 6],
-        software_mode: bool,
-        fog: Option<([f32; 3], f32)>,
+        view: &SkyView<'_>,
     ) -> (usize, u64) {
         if self.face_bgs.len() != 6 {
             return (0, 0);
         }
-        let uniforms = sky_uniforms(sky_view_proj, sides, software_mode, fog);
+        let mut vertices = Vec::with_capacity(36);
+        let mut drawn = Vec::with_capacity(6);
+        for (side, bounds) in view.sides.iter().enumerate() {
+            if let Some(quad) = side_quad(side, bounds, view.forward, view.z_far) {
+                drawn.push(side);
+                vertices.extend_from_slice(&quad);
+            }
+        }
+        if drawn.is_empty() {
+            return (0, 0);
+        }
+        let uniforms = sky_uniforms(view.view_proj, view.software_mode, view.fog);
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+        let bytes = bytemuck::cast_slice(&vertices);
+        queue.write_buffer(&self.vertex_buf, 0, bytes);
 
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.uniform_bg, &[]);
         pass.set_vertex_buffer(0, self.vertex_buf.slice(..));
-        for (i, bg) in self.face_bgs.iter().enumerate() {
-            pass.set_bind_group(1, bg, &[]);
+        for (i, &side) in drawn.iter().enumerate() {
+            pass.set_bind_group(1, &self.face_bgs[side], &[]);
             let start = (i * 6) as u32;
             pass.draw(start..start + 6, 0..1);
         }
         (
-            self.face_bgs.len(),
-            std::mem::size_of::<SkyUniforms>() as u64,
+            drawn.len(),
+            (std::mem::size_of::<SkyUniforms>() + bytes.len()) as u64,
         )
     }
 }
@@ -352,7 +361,7 @@ fn build_sky_pipeline(
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: Some(false),
+            depth_write_enabled: Some(true),
             depth_compare: Some(wgpu::CompareFunction::LessEqual),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
@@ -367,47 +376,57 @@ fn build_sky_pipeline(
     })
 }
 
-fn build_goldsrc_sky_cube() -> Vec<SkyVertex> {
-    let s = 100.0f32;
-    let quad = |tl: [f32; 3], tr: [f32; 3], br: [f32; 3], bl: [f32; 3]| -> [SkyVertex; 6] {
-        [
-            SkyVertex {
-                position: tl,
-                uv: [0.0, 0.0],
-            },
-            SkyVertex {
-                position: bl,
-                uv: [0.0, 1.0],
-            },
-            SkyVertex {
-                position: br,
-                uv: [1.0, 1.0],
-            },
-            SkyVertex {
-                position: tl,
-                uv: [0.0, 0.0],
-            },
-            SkyVertex {
-                position: br,
-                uv: [1.0, 1.0],
-            },
-            SkyVertex {
-                position: tr,
-                uv: [1.0, 0.0],
-            },
-        ]
-    };
+/// How the sky is seen in one picture.
+pub struct SkyView<'a> {
+    /// Projection of the world times the rotation of the view ([`crate::camera::Camera::sky_view_matrix`]).
+    pub view_proj: Mat4,
+    pub forward: Vec3,
+    /// `movevars.zmax`; it sets the size of the box.
+    pub z_far: f32,
+    pub sides: &'a [SideBounds; 6],
+    pub software_mode: bool,
+    pub fog: Option<([f32; 3], f32)>,
+}
 
-    let mut verts = Vec::with_capacity(36);
-    // Face order matches `SKYBOX_SUFFIXES = ["rt", "bk", "lf", "ft", "up", "dn"]` (`R_DrawSkyBox`).
-    verts.extend_from_slice(&quad([s, s, s], [s, -s, s], [s, -s, -s], [s, s, -s])); // 0: rt (+X)
-    verts.extend_from_slice(&quad([-s, s, s], [s, s, s], [s, s, -s], [-s, s, -s])); // 1: bk (+Y)
-    verts.extend_from_slice(&quad([-s, -s, s], [-s, s, s], [-s, s, -s], [-s, -s, -s])); // 2: lf (-X)
-    verts.extend_from_slice(&quad([s, -s, s], [-s, -s, s], [-s, -s, -s], [s, -s, -s])); // 3: ft (-Y)
-    // GoldSrc `R_DrawSkyBox`: `up` rotated 90° CCW and `dn` rotated 90° CW so all 4 horizon seams align!
-    verts.extend_from_slice(&quad([-s, s, s], [-s, -s, s], [s, -s, s], [s, s, s])); // 4: up (+Z)
-    verts.extend_from_slice(&quad([s, s, -s], [s, -s, -s], [-s, -s, -s], [-s, s, -s])); // 5: dn (-Z)
-    verts
+/// Where the sides of the box point, in [`cs_assets::scheme::SKYBOX_SUFFIXES`] order.
+const SIDE_AXES: [Vec3; 6] = [
+    Vec3::X,
+    Vec3::Y,
+    Vec3::NEG_X,
+    Vec3::NEG_Y,
+    Vec3::Z,
+    Vec3::NEG_Z,
+];
+
+/// The visible part of one side, relative to the eye (`0x102513c0`, `0x102510f0`). `None` when no
+/// sky surface shows it or the view looks away from it.
+fn side_quad(
+    side: usize,
+    bounds: &SideBounds,
+    forward: Vec3,
+    z_far: f32,
+) -> Option<[SkyVertex; 6]> {
+    if bounds.min.cmpge(bounds.max).any() || SIDE_AXES[side].dot(forward) < -0.292_893_22 {
+        return None;
+    }
+    let (min, max) = (
+        bounds.min.clamp(Vec2::ZERO, Vec2::ONE),
+        bounds.max.clamp(Vec2::ZERO, Vec2::ONE),
+    );
+    let [ou, ov, su, sv] = bounds.uv_map();
+    let [tl, tr, _, bl] = goldsrc_sky_face_quads()[side].map(|p| Vec3::from(p) / 100.0);
+    let scale = z_far * 0.577_35;
+    let corner = |u: f32, v: f32| SkyVertex {
+        position: ((tl + (tr - tl) * u + (bl - tl) * v) * scale).to_array(),
+        uv: [ou + u * su, ov + v * sv],
+    };
+    let (tl, tr, br, bl) = (
+        corner(min.x, min.y),
+        corner(max.x, min.y),
+        corner(max.x, max.y),
+        corner(min.x, max.y),
+    );
+    Some([tl, bl, br, tl, br, tr])
 }
 
 /// Export skybox cube face corner coordinates `(tl, tr, br, bl)` for the 6 GoldSrc faces
@@ -427,14 +446,12 @@ pub fn goldsrc_sky_face_quads() -> [[[f32; 3]; 4]; 6] {
 /// Sky uniforms. Retail never fogs the sky box, so the fog density is always zero (GAP-143).
 fn sky_uniforms(
     sky_view_proj: Mat4,
-    sides: &[SideBounds; 6],
     software_mode: bool,
     fog: Option<([f32; 3], f32)>,
 ) -> SkyUniforms {
     SkyUniforms {
         view_proj: sky_view_proj.to_cols_array_2d(),
         params: [0.0, 0.0, 0.0, if software_mode { 1.0 } else { 0.0 }],
-        uv_map: sides.map(|s| s.uv_map()),
         fog_color_density: crate::render::fog::fog_uniform(
             fog,
             crate::render::fog::fog_application(crate::render::fog::FogDrawClass::Sky),
@@ -556,12 +573,7 @@ mod gap_143_tests {
 
     #[test]
     fn gap_143_sky_uniforms_carry_no_fog_so_no_horizon_haze_is_possible() {
-        let u = sky_uniforms(
-            Mat4::IDENTITY,
-            &[SideBounds::FULL; 6],
-            false,
-            Some(([0.5, 0.5, 0.5], 0.01)),
-        );
+        let u = sky_uniforms(Mat4::IDENTITY, false, Some(([0.5, 0.5, 0.5], 0.01)));
         assert_eq!(u.fog_color_density, [0.0; 4]);
     }
 }

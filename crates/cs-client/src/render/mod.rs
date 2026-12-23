@@ -12,6 +12,7 @@ pub mod fog;
 pub mod fsr;
 pub mod fx_renderer;
 pub mod gamma;
+mod last_picture;
 pub mod lighting;
 pub mod mdl_renderer;
 pub mod particles;
@@ -311,12 +312,10 @@ impl Default for RenderSettings<'static> {
 /// One step of the main 3D scene pass, in the order [`SCENE_PASS_ORDER`] runs them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScenePass {
-    /// Skybox cube: paints the whole background before anything else.
-    Skybox,
-    /// Depth-only `sky` faces: geometry behind a sky roof fails the depth test (GAP-136).
-    SkyDepthMask,
     /// World surfaces that are opaque / alpha-tested.
     WorldOpaque,
+    /// The visible part of the sky box, tested against the world (`hw.dll` `0x1024ac90`).
+    Skybox,
     WorldDecals,
     SolidBrushEntities,
     /// Planar shadows and the opaque studio models.
@@ -333,10 +332,9 @@ pub enum ScenePass {
 }
 
 /// Draw order of the main 3D scene pass.
-pub const SCENE_PASS_ORDER: [ScenePass; 10] = [
-    ScenePass::Skybox,
-    ScenePass::SkyDepthMask,
+pub const SCENE_PASS_ORDER: [ScenePass; 9] = [
     ScenePass::WorldOpaque,
+    ScenePass::Skybox,
     ScenePass::WorldDecals,
     ScenePass::SolidBrushEntities,
     ScenePass::OpaqueStudio,
@@ -457,9 +455,12 @@ pub struct Renderer {
     /// Format the surface itself is configured with (differs from `config.format` only on
     /// sRGB-only surfaces, see [`choose_surface_formats`]).
     surface_format: wgpu::TextureFormat,
-    /// sRGB-only surface: frames render into `present_tex` and are copied (raw bytes) to it.
-    present_via_copy: bool,
+    /// The finished picture of the window: frames are drawn into it and copied (raw bytes) to the
+    /// surface, which does not keep its pixels. `None` when the surface cannot be copied into.
     present_tex: Option<wgpu::Texture>,
+    /// The picture texture (`present_tex` or `offscreen_tex`) holds a finished frame.
+    picture_kept: bool,
+    last_picture: last_picture::LastPicture,
     supported_present_modes: Vec<wgpu::PresentMode>,
     depth_view: wgpu::TextureView,
     msaa_samples: u32,
@@ -722,8 +723,7 @@ impl Renderer {
 
         let caps = surface.get_capabilities(&adapter);
         let (surface_format, format) = choose_surface_formats(&caps.formats)?;
-        let present_via_copy = surface_format != format;
-        if present_via_copy && !caps.usages.contains(wgpu::TextureUsages::COPY_DST) {
+        if surface_format != format && !caps.usages.contains(wgpu::TextureUsages::COPY_DST) {
             return Err(
                 "the surface only offers sRGB formats and cannot be copied into".to_string(),
             );
@@ -750,8 +750,8 @@ impl Renderer {
             desired_maximum_frame_latency: SWAPCHAIN_FRAME_LATENCY,
         };
         surface.configure(&device, &config);
-        // Every pipeline renders in the linear-named format; an sRGB-only surface is fed by a
-        // raw copy from `present_tex` so the already gamma-encoded bytes are shown unchanged.
+        // Every pipeline renders in the linear-named format; the surface is fed by a raw
+        // copy from `present_tex` so the already gamma-encoded bytes are shown unchanged.
         config.format = format;
 
         let mut renderer = Self::finish_init(
@@ -767,7 +767,6 @@ impl Renderer {
             max_sample_count(&adapter, format),
         )?;
         renderer.surface_format = surface_format;
-        renderer.present_via_copy = present_via_copy;
         Ok(renderer)
     }
 
@@ -881,6 +880,7 @@ impl Renderer {
         let format = config.format;
         let config_format = config.format;
         let screen_fade = screen_fade::ScreenFadeRenderer::new(&device, format);
+        let last_picture = last_picture::LastPicture::new(&device, format);
         let msaa_samples = 1;
         let depth_view = create_depth_view(&device, config.width, config.height, msaa_samples);
         let bsp = BspRenderer::new(&device, format);
@@ -930,8 +930,9 @@ impl Renderer {
             entity_scene: None,
             fx_fade_tracker: FxFadeTracker::default(),
             surface_format: config_format,
-            present_via_copy: false,
             present_tex: None,
+            picture_kept: false,
+            last_picture,
             loaded_map: None,
             world_collision: None,
             map_wave_height: 0.0,
@@ -1106,6 +1107,7 @@ impl Renderer {
         }
         self.config.width = width;
         self.config.height = height;
+        self.picture_kept = false;
         if let Some(surface) = &self.surface {
             surface.configure(&self.device, &self.surface_configuration());
         } else {
@@ -1732,8 +1734,10 @@ impl Renderer {
             None
         };
 
-        let capture_tex = if self.present_via_copy && output.is_some() {
-            // sRGB-only surface: render into a persistent linear-format texture, copied below.
+        let copied = self.config.usage.contains(wgpu::TextureUsages::COPY_DST);
+        let capture_tex = if output.is_none() {
+            None
+        } else if copied {
             let (w, h) = (self.config.width.max(1), self.config.height.max(1));
             let stale = self
                 .present_tex
@@ -1746,9 +1750,10 @@ impl Renderer {
                     w,
                     h,
                 ));
+                self.picture_kept = false;
             }
             self.present_tex.clone()
-        } else if cfg!(not(target_arch = "wasm32")) && output.is_some() {
+        } else if cfg!(not(target_arch = "wasm32")) {
             screenshot_path.map(|_| {
                 create_offscreen_color(
                     &self.device,
@@ -1760,6 +1765,15 @@ impl Renderer {
         } else {
             None
         };
+        // The texture that still holds the last frame.
+        let picture = if inset_pass {
+            None
+        } else if output.is_some() {
+            capture_tex.as_ref().filter(|_| copied)
+        } else {
+            self.offscreen_tex.as_ref()
+        }
+        .cloned();
 
         let view = if inset_pass {
             self.inset.as_ref()?.color_view.clone()
@@ -1872,6 +1886,24 @@ impl Renderer {
             (0.0, 0.0, render_w as f32, render_h as f32)
         } else {
             compute_viewport(render_w as f32, render_h as f32, settings.aspect_mode)
+        };
+
+        // The bars beside a picture of another shape, the upscaler and the ray tracer have targets
+        // or pixels of their own that nothing fills again.
+        let whole = (vx, vy, vw, vh) == (0.0, 0.0, render_w as f32, render_h as f32);
+        let kept = picture
+            .as_ref()
+            .filter(|_| self.picture_kept && self.bsp.has_map() && whole && !use_fsr && !use_rtx);
+        if let Some(picture) = kept
+            && let Some(msaa) = &self.msaa_color_view
+        {
+            self.last_picture
+                .restore(&self.device, &mut encoder, picture, msaa, self.msaa_samples);
+        }
+        let world_load = if kept.is_some() {
+            wgpu::LoadOp::Load
+        } else {
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK)
         };
 
         // Reset per-frame upload counters before preparing this frame.
@@ -2275,7 +2307,7 @@ impl Renderer {
         let sky_sides = self
             .sky_bounds
             .as_mut()
-            .map_or([sky_bounds::SideBounds::FULL; 6], |b| {
+            .map_or([sky_bounds::SideBounds::EMPTY; 6], |b| {
                 b.visible_sides(camera.position, world_view_proj)
             });
 
@@ -2319,12 +2351,7 @@ impl Renderer {
                     depth_slice: None,
                     resolve_target: world_resolve,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.05,
-                            g: 0.06,
-                            b: 0.05,
-                            a: 1.0,
-                        }),
+                        load: world_load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -2371,18 +2398,17 @@ impl Renderer {
                             let (sky_calls, sky_bytes) = self.skybox.draw_counted(
                                 &self.queue,
                                 &mut pass,
-                                world_sky_view_proj,
-                                &sky_sides,
-                                settings.software_mode,
-                                settings.fog,
+                                &skybox::SkyView {
+                                    view_proj: world_sky_view_proj,
+                                    forward: camera.forward(),
+                                    z_far: self.z_far,
+                                    sides: &sky_sides,
+                                    software_mode: settings.software_mode,
+                                    fog: settings.fog,
+                                },
                             );
                             frame_stats.sky_draw_calls += sky_calls;
                             sky_upload_bytes += sky_bytes;
-                        }
-                        ScenePass::SkyDepthMask => {
-                            let s = self.bsp.draw_sky_mask(&self.queue, &mut pass, &bsp_params);
-                            stats.draw_calls += s.draw_calls;
-                            frame_stats.bsp_draw_calls += s.draw_calls;
                         }
                         ScenePass::WorldOpaque => {
                             let s = self.bsp.draw_world(
@@ -2663,10 +2689,12 @@ impl Renderer {
                 .render(&mut pass_static, egui_jobs, &screen_desc);
         }
 
-        // sRGB-only surface: copy the finished frame's raw bytes into the surface texture.
-        if self.present_via_copy
-            && let (Some(tex), Some(out)) = (capture_tex.as_ref(), output.as_ref())
-        {
+        if !inset_pass {
+            self.picture_kept = picture.is_some();
+        }
+
+        // Copy the finished frame's raw bytes into the surface texture.
+        if copied && let (Some(tex), Some(out)) = (capture_tex.as_ref(), output.as_ref()) {
             encoder.copy_texture_to_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: tex,
@@ -2695,30 +2723,6 @@ impl Renderer {
         let staging = if let (Some(tex), Some(_)) = (readback_src, screenshot_path) {
             let w = self.config.width.max(1);
             let h = self.config.height.max(1);
-            if let Some(ref out) = output
-                && !self.present_via_copy
-                && self.config.usage.contains(wgpu::TextureUsages::COPY_DST)
-            {
-                encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &out.texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::Extent3d {
-                        width: w,
-                        height: h,
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
             let unpadded_bpr = w * 4;
             let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
             let padded_bpr = unpadded_bpr.div_ceil(align) * align;
@@ -2865,7 +2869,9 @@ fn create_offscreen_color(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     })
 }
@@ -3034,17 +3040,28 @@ pub fn render_offscreen_pixels(
             }),
             ..Default::default()
         });
-        // Same order as the main scene pass: sky, sky depth mask, opaque then translucent world.
+        // Same order as the main scene pass: opaque world, sky, translucent world.
+        let mut stats = bsp.draw_world(queue, &mut pass, params, &[], WorldPassKind::Opaque);
+        let sides = sky_bounds::SkyBounds::from_map(map)
+            .map_or([sky_bounds::SideBounds::EMPTY; 6], |mut b| {
+                b.visible_sides(camera.position, params.view_proj)
+            });
         skybox.draw(
             queue,
             &mut pass,
-            camera.proj_matrix(w as f32, h as f32, 90.0, "widescreen") * camera.sky_view_matrix(),
-            &[sky_bounds::SideBounds::FULL; 6],
-            params.software_mode,
-            params.fog,
+            &skybox::SkyView {
+                view_proj: params.view_proj * glam::Mat4::from_translation(camera.position),
+                forward: camera.forward(),
+                z_far: crate::world_range::DEFAULT_Z_FAR,
+                sides: &sides,
+                software_mode: params.software_mode,
+                fog: params.fog,
+            },
         );
-        bsp.draw_sky_mask(queue, &mut pass, params);
-        bsp.draw(queue, &mut pass, params, &[])
+        let water = bsp.draw_world(queue, &mut pass, params, &[], WorldPassKind::Translucent);
+        stats.draw_calls += water.draw_calls;
+        stats.triangles += water.triangles;
+        stats
     };
     let unpadded_bpr = w * 4;
     let padded_bpr = unpadded_bpr.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
@@ -3102,7 +3119,7 @@ mod tests {
     /// GAP-136: the scene pass runs [`SCENE_PASS_ORDER`] verbatim, so these are the real
     /// draw-order guarantees.
     #[test]
-    fn gap_136_scene_pass_order_sky_first_translucent_world_after_opaque_models() {
+    fn gap_136_scene_pass_order_sky_after_the_world_and_before_what_blends() {
         let at = |p: ScenePass| {
             SCENE_PASS_ORDER
                 .iter()
@@ -3113,10 +3130,10 @@ mod tests {
         for p in SCENE_PASS_ORDER {
             assert_eq!(SCENE_PASS_ORDER.iter().filter(|&&x| x == p).count(), 1);
         }
-        // Sky paints first, the sky depth mask follows it and precedes every world surface.
-        assert_eq!(at(ScenePass::Skybox), 0);
-        assert_eq!(at(ScenePass::SkyDepthMask), 1);
-        assert!(at(ScenePass::SkyDepthMask) < at(ScenePass::WorldOpaque));
+        // The sky fills what the opaque world leaves and is there for everything that blends.
+        assert!(at(ScenePass::WorldOpaque) < at(ScenePass::Skybox));
+        assert!(at(ScenePass::Skybox) < at(ScenePass::WorldDecals));
+        assert!(at(ScenePass::Skybox) < at(ScenePass::WorldTranslucent));
         // Translucent world surfaces (water/additive) come after the opaque studio models,
         // the opaque brush entities and the sky, and before translucent entities/sprites.
         assert!(at(ScenePass::OpaqueStudio) < at(ScenePass::WorldTranslucent));

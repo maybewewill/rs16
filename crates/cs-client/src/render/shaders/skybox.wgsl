@@ -1,7 +1,6 @@
 struct SkyUniforms {
     view_proj: mat4x4<f32>,
     params: vec4<f32>,            // w = software_mode
-    uv_map: array<vec4<f32>, 6>,  // per side: offset, scale
     fog_color_density: vec4<f32>, // rgb = 0..1 fog color, w = fog density
 };
 
@@ -25,12 +24,10 @@ struct VsOut {
 };
 
 @vertex
-fn vs_main(in: VsIn, @builtin(vertex_index) vertex: u32) -> VsOut {
+fn vs_main(in: VsIn) -> VsOut {
     var out: VsOut;
-    let p = u.view_proj * vec4<f32>(in.position, 1.0);
-    out.clip_pos = vec4<f32>(p.xy, p.w * 0.99999, p.w);
-    let map = u.uv_map[vertex / 6u];
-    out.uv = map.xy + in.uv * map.zw;
+    out.clip_pos = u.view_proj * vec4<f32>(in.position, 1.0);
+    out.uv = in.uv;
     out.world_dir = in.position;
     return out;
 }

@@ -69,6 +69,11 @@ status = "tested"
 evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-client/src/app.rs::tests::mouse_accel_zoom_sens_and_multiplayer_fps_floor_match_build_10210"
 
 [[item]]
+id = "host_framerate"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-client/src/gap_regress_d6_app.rs::host_framerate_fixes_the_frame_time_of_a_demo"
+
+[[item]]
 id = "gamma"
 status = "tested"
 evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-assets/src/gamma.rs::tests::retail_gamma_default_zero_fallback_and_brightness_clamps; crates/cs-client/src/ui/options.rs::tests::audio_volume_slider_allows_up_to_2_0_and_video_gamma_down_to_1_0"

@@ -1062,6 +1062,8 @@ impl BeamSystem {
                 frame,
                 v0,
                 v1,
+                entity: false,
+                solid: false,
             };
             match &b.shape {
                 BeamShape::Segment { start, end, .. } => {

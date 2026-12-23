@@ -33,10 +33,12 @@ impl BeamType {
 
 /// `BEAM_FSINE` (`rendermode & 0xF0`): sine instead of fractal displacement.
 pub const BEAM_FSINE: u8 = 0x10;
-/// `BEAM_FSHADEIN`.
-pub const BEAM_FSHADEIN: u8 = 0x20;
-/// `BEAM_FSHADEOUT`.
-pub const BEAM_FSHADEOUT: u8 = 0x40;
+/// `BEAM_FSOLID`: no blending (`hw.dll` `0x101e95d0`).
+pub const BEAM_FSOLID: u8 = 0x20;
+/// `BEAM_FSHADEIN`: from black at the start to full at the end (`hw.dll` `0x101ecb60`).
+pub const BEAM_FSHADEIN: u8 = 0x40;
+/// `BEAM_FSHADEOUT`: the other way round; `BEAM_FSHADEIN` wins over it.
+pub const BEAM_FSHADEOUT: u8 = 0x80;
 
 /// Entity number and attachment of a beam endpoint field (`sub_101EA7B0`, hw.dll): the entity is
 /// the low 12 bits, the attachment `1..=15` the next four (`0` = the entity origin itself).
@@ -181,14 +183,13 @@ pub fn build_beam_pieces(spec: &BeamGeomSpec) -> Vec<BeamPiece> {
         }
     };
     let fade = |frac: f32| -> f32 {
-        let mut f = 1.0;
         if spec.flags & BEAM_FSHADEIN != 0 {
-            f *= frac;
+            frac
+        } else if spec.flags & BEAM_FSHADEOUT != 0 {
+            1.0 - frac
+        } else {
+            1.0
         }
-        if spec.flags & BEAM_FSHADEOUT != 0 {
-            f *= 1.0 - frac;
-        }
-        f
     };
 
     (0..divs)
@@ -233,7 +234,8 @@ pub fn entity_beam_endpoints(
 
 /// The textured ribbon pieces of an `ET_BEAM` entity: width `scale`, noise `body / 100` of the
 /// length, scroll `animtime * 0.1` texture repeats per second, colour `rendercolor`, brightness
-/// `renderamt`, sprite `modelindex`, frame `frame`; always additive.
+/// `renderamt`, sprite `modelindex`, frame `frame`; additive
+/// unless it has [`BEAM_FSOLID`].
 pub fn entity_beam_fx(
     e: &VisibleEntity,
     point: &mut dyn FnMut(u16, u8) -> Option<Vec3>,
@@ -267,19 +269,20 @@ pub fn entity_beam_fx(
         seed: u32::from(e.number).wrapping_add((time * 30.0) as u32),
     });
     for p in pieces {
-        let mut c = color;
-        c[3] *= (p.fade0 + p.fade1) * 0.5;
+        let faded = |fade: f32| [color[0], color[1], color[2], color[3] * fade];
         out.push(FxBeam {
             start: p.start,
             end: p.end,
             width: e.state.scale,
-            color: c,
-            color_end: c,
+            color: faded(p.fade0),
+            color_end: faded(p.fade1),
             additive: true,
             tex,
             frame: e.frame,
             v0: p.v0,
             v1: p.v1,
+            entity: true,
+            solid: e.rendermode & BEAM_FSOLID != 0,
         });
     }
 }
@@ -501,6 +504,25 @@ mod tests {
         assert_eq!(decode_signed_beam_attachment(raw).1, 2);
         // Raw u16 TE fields: high bits are the attachment, never an entity index.
         assert_eq!(decode_beam_attachment(0x2005), (5, 2));
+    }
+
+    #[test]
+    fn the_high_bits_of_a_beam_entity_are_solid_shade_in_and_shade_out() {
+        let beam = |bits: u8| {
+            let mut out = Vec::new();
+            let e = beam_entity(bits, 0, 0);
+            entity_beam_fx(&e, &mut resolver(Vec::new(), false), 2.0, &mut out);
+            (
+                out[0].solid,
+                out[0].color[3] > 0.0,
+                out[0].color_end[3] > 0.0,
+            )
+        };
+        assert_eq!(beam(0), (false, true, true));
+        assert_eq!(beam(0x20), (true, true, true));
+        assert_eq!(beam(0x40), (false, false, true));
+        assert_eq!(beam(0x80), (false, true, false));
+        assert_eq!(beam(0xC0), (false, false, true));
     }
 
     #[test]
