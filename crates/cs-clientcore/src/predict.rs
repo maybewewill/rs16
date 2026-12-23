@@ -41,8 +41,8 @@ use std::sync::Arc;
 
 use cs_pm::collision::{NO_COLLISION, WorldCollision, in_world};
 use cs_pm::physent::{
-    self, CONTENTS_LADDER, MAX_MOVEENTS, MAX_PHYSENTS, PM_PLAYER_MAXS, PM_PLAYER_MINS, PhysEnt,
-    PhysEntView, PhysModel, PmPhysEnts, PmTraceResult, world_physent,
+    self, CONTENTS_LADDER, MAX_MOVEENTS, MAX_PHYSENTS, PM_PLAYER_MAXS, PM_PLAYER_MINS,
+    PM_STUDIO_BOX, PhysEnt, PhysEntView, PhysModel, PmPhysEnts, PmTraceResult, world_physent,
 };
 use cs_pm::pm::consts::{CONTENTS_EMPTY, FL_DUCKING, FL_ONGROUND, MOVETYPE_WALK};
 use cs_pm::pm::{MoveVars, PlayerMove, PmCmd, PmShared, PmTrace, PmWorld, pm_init, pm_move};
@@ -58,8 +58,8 @@ use crate::interp::compute_player_origin;
 use crate::precache::{PrecacheEntry, PrecacheTables};
 use crate::weapons_predict::{
     PLAYER_HOLDING_SHIELD, PredictWeaponExtras, PredictedViewAnim, PredictedWeaponEvent,
-    apply_weapon_deploy_ex, has_weapon_step, holster, run_weapon_step, view_model_for_weapon,
-    weapon_id, weapon_step_punch,
+    apply_weapon_deploy_ex, can_deploy, has_weapon_step, holster, run_weapon_step,
+    view_model_for_weapon, weapon_id, weapon_step_punch,
 };
 
 /// `MAX_PREDICTION_ERROR`: a larger error is a teleport (or a pause): nothing is smoothed.
@@ -130,7 +130,7 @@ pub fn movevars_from_msg(m: &MoveVarsMsg) -> MoveVars {
     }
 }
 
-/// `cl_nopred`, `cl_nosmooth`, `cl_smoothtime` and `cl_solid_players`.
+/// `cl_nopred`, `cl_nosmooth`, `cl_smoothtime`, `cl_solid_players` and `cl_idealpitchscale`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PredictSettings {
     pub nopred: bool,
@@ -138,6 +138,7 @@ pub struct PredictSettings {
     pub smoothtime: f32,
     /// `cl_solid_players`: the other players are solid for the prediction.
     pub solid_players: bool,
+    pub idealpitchscale: f32,
 }
 
 impl Default for PredictSettings {
@@ -147,6 +148,7 @@ impl Default for PredictSettings {
             nosmooth: false,
             smoothtime: 0.1,
             solid_players: true,
+            idealpitchscale: 0.8,
         }
     }
 }
@@ -158,6 +160,7 @@ impl PredictSettings {
             nosmooth: cvars.float("cl_nosmooth") != 0.0,
             smoothtime: cvars.float("cl_smoothtime"),
             solid_players: cvars.float("cl_solid_players") != 0.0,
+            idealpitchscale: cvars.float("cl_idealpitchscale"),
         }
     }
 }
@@ -494,6 +497,9 @@ pub struct Prediction {
     pub weapon: WeaponState,
     /// Whether the local player holds a tactical shield (`PLAYER_HOLDING_SHIELD` in `iuser3`).
     pub holding_shield: bool,
+    /// `cl.idealpitch`: the pitch that looks along the slope or the stairs ahead. It stays what
+    /// it was where the ground has no answer.
+    pub idealpitch: f32,
 }
 
 impl Default for Prediction {
@@ -518,6 +524,7 @@ impl Default for Prediction {
             teleported: false,
             weapon: WeaponState::default(),
             holding_shield: false,
+            idealpitch: 0.0,
         }
     }
 }
@@ -618,6 +625,10 @@ pub struct Predictor {
     weapon_objects: BTreeMap<i32, PredictWeaponExtras>,
     /// The angles of the last view that was drawn.
     view_angles: Option<Vec3>,
+    /// The yaw of `cl.viewangles`.
+    look_yaw: f32,
+    /// The zoom the server sent last (`g_lastFOV`).
+    zoom: f32,
     view_anims: Vec<PredictedViewAnim>,
     /// The animation the weapon code sent last and the weapon it was for (`client.dll`
     /// `0x10047c00`).
@@ -715,6 +726,8 @@ impl Predictor {
             crosshair_body: None,
             weapon_objects: BTreeMap::new(),
             view_angles: None,
+            look_yaw: 0.0,
+            zoom: 0.0,
             view_anims: Vec::new(),
             sent_anim: (0, 0),
             last_health: 0.0,
@@ -789,6 +802,7 @@ impl Predictor {
 
     /// A command the input layer made; the prediction runs it at once, before it is sent.
     pub fn push_cmd(&mut self, cmd: GoldSrcUserCmd) {
+        self.look_yaw = cmd.viewangles.y;
         if self.cmds.len() >= MAX_PENDING_CMDS {
             self.cmds.pop_front();
         }
@@ -864,6 +878,17 @@ impl Predictor {
     /// The sounds of the commands run for the first time since the last call.
     pub fn take_sounds(&mut self) -> Vec<PredictedSound> {
         std::mem::take(&mut self.sounds)
+    }
+
+    /// The yaw the player looks at, where the last command does not tell it: a dead player's
+    /// commands keep the angles of its life, and a server may turn the view after them.
+    pub fn set_look_yaw(&mut self, yaw: f32) {
+        self.look_yaw = yaw;
+    }
+
+    /// The last zoom of the server (`SetFOV`), which every predicted command ends with.
+    pub fn set_zoom(&mut self, fov: f32) {
+        self.zoom = fov;
     }
 
     /// The angles of the view just drawn, punch and roll included. The shots of the next commands
@@ -947,6 +972,12 @@ impl Predictor {
             Some((s, st)) if *s == sequence => Some(st.velocity),
             _ => None,
         }
+    }
+
+    /// The pitch along the ground a recording begins with.
+    #[cfg(test)]
+    pub(crate) fn set_idealpitch(&mut self, pitch: f32) {
+        self.out.idealpitch = pitch;
     }
 
     /// Test hook: where the random numbers go on from, and the foot the next step is made with.
@@ -1193,10 +1224,36 @@ impl Predictor {
             // is every frame of a listen server, whose answer to the command of a frame is read
             // in that frame (hw.dll `0x101ac270`).
             self.finish(inp, &base, &base, prev_time, prev_time, frametime);
+        } else {
+            self.out.lastground = lastground;
+            self.finish(inp, &prev, &to, prev_time, to_time, frametime);
+        }
+        self.look_along_the_slope(coll, &physents);
+    }
+
+    /// The end of `CL_PredictMovement`: `cl.idealpitch` from the ground ahead, onto which the
+    /// player's own hull falls. The world and the solid entities stop it, players do not.
+    fn look_along_the_slope(&mut self, coll: &WorldCollision, physents: &PmPhysEnts) {
+        if self.out.onground == -1 {
             return;
         }
-        self.out.lastground = lastground;
-        self.finish(inp, &prev, &to, prev_time, to_time, frametime);
+        let ents = physents.physents_slice();
+        let players = ents.iter().position(|pe| pe.view.player != 0);
+        let ents = &ents[..players.unwrap_or(ents.len())];
+        let (hull, eye) = (
+            self.out.usehull,
+            self.out.simorg + self.out.viewheight.z * Vec3::Z,
+        );
+        let slope = slope_ahead(eye, self.look_yaw, |top, bottom| {
+            if !in_world(top) || !in_world(bottom) {
+                return None;
+            }
+            let t = physent::player_trace(coll, ents, top, bottom, hull, PM_STUDIO_BOX, -1);
+            (!t.allsolid && t.fraction != 1.0).then_some(t.fraction)
+        });
+        if let Some(step) = slope {
+            self.out.idealpitch = -step as f32 * self.settings.idealpitchscale;
+        }
     }
 
     /// `cl.simorg` and the rest from the server's frame.
@@ -1520,8 +1577,8 @@ impl Predictor {
                 holster(&mut to, &mut self.weapon_objects);
             }
             if back_to_life && !switched {
-                // The weapon in hand comes up again; the zoom and the speed are the server's.
-                let (fov, maxspeed) = (to.weapon.fov, to.maxspeed);
+                // The weapon in hand comes up again; the speed is the server's.
+                let maxspeed = to.maxspeed;
                 apply_weapon_deploy_ex(
                     &mut to,
                     &mut self.weapon_objects,
@@ -1530,9 +1587,9 @@ impl Predictor {
                     true,
                     &mut self.view_anims,
                 );
-                (to.weapon.fov, to.maxspeed) = (fov, maxspeed);
+                to.maxspeed = maxspeed;
             }
-            if switched || back_to_life {
+            if (switched || back_to_life) && can_deploy(&self.weapon_objects, drawn) {
                 let shield = to.iuser[2] & PLAYER_HOLDING_SHIELD != 0;
                 let model = view_model_for_weapon(drawn, shield);
                 if let Some(index) = model.and_then(|m| model_index(ctx.precache, m)) {
@@ -1557,9 +1614,46 @@ impl Predictor {
         }
         // `pfnPostRunCmd`: decay timers after `ItemPostFrame`.
         to.weapon.post_run_cmd(cmd.msec);
+        // `HUD_PostRunCmd` (client.dll `0x10014c20`) puts the zoom of the server over what the
+        // weapon made of it: the scope is not predicted.
+        to.weapon.fov = self.zoom;
         *time += f64::from(cmd.msec) / 1000.0;
         to
     }
+}
+
+/// The height in whole units of one step of an even slope or stairs 36 to 96 units ahead of `eye`,
+/// `None` where the ground has no answer: a hole, a single step, or uneven ones. `ground` tells
+/// how much of the way from one place to the other is free.
+fn slope_ahead(
+    eye: Vec3,
+    yaw_deg: f32,
+    mut ground: impl FnMut(Vec3, Vec3) -> Option<f32>,
+) -> Option<i32> {
+    // The original has its own arithmetic here, not that of `AngleVectors`.
+    let half_turns = f64::from(yaw_deg) * std::f64::consts::PI;
+    let (sin, cos) = f64::from(((half_turns + half_turns) / 360.0) as f32).sin_cos();
+    let (sin, cos) = (sin as f32, cos as f32);
+    let mut z = [0.0f32; 6];
+    for (i, z) in z.iter_mut().enumerate() {
+        let steps = (i + 3) as f32;
+        let top = eye + Vec3::new(steps * cos * 12.0, steps * sin * 12.0, 0.0);
+        let bottom = top - Vec3::Z * 160.0;
+        *z = (bottom.z - top.z) * ground(top, bottom)? + top.z;
+    }
+    let (mut dir, mut steps) = (0, 0);
+    for pair in z.windows(2) {
+        let step = (pair[1] - pair[0]) as i32;
+        if step == 0 {
+            continue;
+        }
+        if dir != 0 && step != dir {
+            return None;
+        }
+        steps += 1;
+        dir = step;
+    }
+    (steps != 1).then_some(dir)
 }
 
 /// The number the server gave a model.
@@ -1693,22 +1787,32 @@ fn finish_pmove(pm: &PlayerMove, to: &mut LocalState) {
     to.vuser = [pm.vuser1, pm.vuser2, pm.vuser3, pm.vuser4];
 }
 
-/// `CL_SetSolidEntities` (hw.dll `0x101a00c0`) and `CL_SetSolidPlayers` (`0x101a0450`): the world
-/// and the entities of the frame that have a hull or are a studio model (`visents`, whatever they
-/// are), the solid ones among them and the ladders (`physents`, `moveents`), then the other
-/// players where they are drawn, with the hull they stand or duck in.
-pub fn build_physents(
-    inp: &PredictInputs<'_>,
+/// `CL_SetSolidEntities` (hw.dll `0x101a00c0`): the world and the entities of the frame that have
+/// a hull or are a studio model (`visents`, whatever they are), the solid ones among them and the
+/// ladders (`physents`, `moveents`). The other players are not there: outside of the movement and
+/// the shots the engine's traces go through them.
+pub fn solid_entities(
+    entities: &EntityStore,
+    precache: &PrecacheTables,
     frame: &Frame,
-    coll: &WorldCollision,
-    has_world: bool,
-    solid_players: bool,
+    world: Option<&WorldCollision>,
+) -> PmPhysEnts {
+    let (playernum, max_clients) = (entities.playernum, entities.max_clients);
+    solid_entities_of(playernum, max_clients, precache, frame, world)
+}
+
+fn solid_entities_of(
+    playernum: u8,
+    max_clients: u8,
+    precache: &PrecacheTables,
+    frame: &Frame,
+    world: Option<&WorldCollision>,
 ) -> PmPhysEnts {
     let mut out = PmPhysEnts::default();
-    out.push_physent(world_physent(has_world.then_some(coll)));
-    out.push_visent(world_physent(has_world.then_some(coll)));
-    let local = u16::from(inp.playernum) + 1;
-    let max_clients = u16::from(inp.max_clients);
+    out.push_physent(world_physent(world));
+    out.push_visent(world_physent(world));
+    let local = u16::from(playernum) + 1;
+    let max_clients = u16::from(max_clients);
 
     for fe in &frame.entities {
         let state = &fe.state;
@@ -1716,7 +1820,7 @@ pub fn build_physents(
         if (1..=max_clients).contains(&number) || state.modelindex == 0 {
             continue;
         }
-        let Some(name) = inp.precache.model(state.modelindex) else {
+        let Some(name) = precache.model(state.modelindex) else {
             continue;
         };
         let Some(kind) = ModelKind::from_name(name) else {
@@ -1726,15 +1830,17 @@ pub fn build_physents(
         if state.owner != 0 && state.owner == local {
             continue;
         }
-        let brush = match (
-            kind,
-            name.strip_prefix('*').and_then(|n| n.parse::<usize>().ok()),
-        ) {
-            (ModelKind::Brush, Some(m)) => Some(m),
-            (ModelKind::Brush, None) if state.modelindex == 1 => Some(0),
-            _ => None,
-        }
-        .filter(|&m| has_world && m < coll.model_count());
+        let brush = world.zip(
+            match (
+                kind,
+                name.strip_prefix('*').and_then(|n| n.parse::<usize>().ok()),
+            ) {
+                (ModelKind::Brush, Some(m)) => Some(m),
+                (ModelKind::Brush, None) if state.modelindex == 1 => Some(0),
+                _ => None,
+            },
+        );
+        let brush = brush.filter(|&(coll, m)| m < coll.model_count());
         // A brush model the map does not have has no hull, and a sprite never has one.
         if brush.is_none() && kind != ModelKind::Studio {
             continue;
@@ -1742,11 +1848,13 @@ pub fn build_physents(
         let skin = i32::from(state.skin);
         // `CL_CopyEntityToPhysEnt` (`0x1019d3b0`): a box and a studio model have no hulls.
         let model = match brush {
-            Some(m) if state.solid != SOLID_BBOX => PhysModel::Brush(m),
+            Some((_, m)) if state.solid != SOLID_BBOX => PhysModel::Brush(m),
             _ => PhysModel::None,
         };
-        let (model_mins, model_maxs) = match model {
-            PhysModel::Brush(m) => coll.model_bounds(m).unwrap_or((Vec3::ZERO, Vec3::ZERO)),
+        let (model_mins, model_maxs) = match (model, brush) {
+            (PhysModel::Brush(m), Some((coll, _))) => {
+                coll.model_bounds(m).unwrap_or((Vec3::ZERO, Vec3::ZERO))
+            }
             _ => (Vec3::ZERO, Vec3::ZERO),
         };
         let pe = PhysEnt {
@@ -1790,7 +1898,25 @@ pub fn build_physents(
             out.push_physent(pe);
         }
     }
+    out
+}
 
+/// [`solid_entities`] and `CL_SetSolidPlayers` (`0x101a0450`): the other players where they are
+/// drawn, with the hull they stand or duck in.
+pub fn build_physents(
+    inp: &PredictInputs<'_>,
+    frame: &Frame,
+    coll: &WorldCollision,
+    has_world: bool,
+    solid_players: bool,
+) -> PmPhysEnts {
+    let mut out = solid_entities_of(
+        inp.playernum,
+        inp.max_clients,
+        inp.precache,
+        frame,
+        has_world.then_some(coll),
+    );
     if !solid_players {
         return out;
     }
@@ -2670,8 +2796,9 @@ mod tests {
         }
         from.weapon.weapon_id = weapon_id::GLOCK18;
         (from.weapon.weaponanim, from.weapon.viewmodel) = (8, 41);
-        (from.weapon.fov, from.maxspeed) = (40.0, 123.0);
+        (from.weapon.fov, from.maxspeed) = (90.0, 123.0);
         let mut p = Predictor::default();
+        p.set_zoom(40.0);
         let run = |p: &mut Predictor, from: &LocalState, select: i32, new: bool| {
             let cmd = GoldSrcUserCmd {
                 msec: 10,
@@ -2719,6 +2846,38 @@ mod tests {
         // A weapon the server put in the hands comes with the server's animation.
         (answer.weapon.weapon_id, answer.weapon.weaponanim) = (weapon_id::GLOCK18, 11);
         assert_eq!(run(&mut p, &answer, 0, true).1, [(11, 2)]);
+
+        // The client does not know that there is a grenade before it was in hand once: the knife
+        // goes away and nothing comes up.
+        let grenade = weapon_id::HEGRENADE;
+        let slot = GoldSrcWeaponData {
+            m_i_id: grenade,
+            m_i_clip: -1,
+            ..GoldSrcWeaponData::default()
+        };
+        let mut from = knife.clone();
+        from.weapon.weapons.insert(grenade as u8, slot);
+        (from.weapon.next_attack, from.weapon.weaponanim) = (0.0, 3);
+        from.vuser[3] = Vec3::new(-1.0, 0.0, 0.0);
+        let _ = run(&mut p, &from, 0, true);
+        let _ = run(&mut p, &from, 0, true);
+        let (first, sent) = run(&mut p, &from, grenade, true);
+        assert_eq!(sent, []);
+        assert_eq!(
+            (first.weapon.weapon_id, first.weapon.viewmodel),
+            (grenade, 40)
+        );
+        assert!((first.weapon.next_attack - 0.49).abs() < 1e-4);
+        // The knife's animation is started once more for the weapon that is now in hand.
+        assert_eq!(run(&mut p, &first, 0, true).1, [(3, 2)]);
+        // The server's answer tells of the grenade. From then on it comes up at once.
+        let mut answer = first.clone();
+        answer.vuser[3] = Vec3::new(12.0, 1.0, 0.0);
+        let _ = run(&mut p, &answer, 0, true);
+        let _ = run(&mut p, &from, 0, true);
+        let (second, sent) = run(&mut p, &from, grenade, true);
+        assert_eq!(sent, [(3, 0), (3, 2)]);
+        assert!((second.weapon.next_attack - 0.74).abs() < 1e-4);
 
         // The Glock has two draw animations.
         let drawn: std::collections::BTreeSet<i32> = (0..40)
@@ -3364,5 +3523,26 @@ mod tests {
             "crouch-walking must be silent: {duck_steps:?}"
         );
         assert_eq!(duck_dups, 0);
+    }
+
+    #[test]
+    fn the_ground_ahead_answers_for_an_even_slope_only() {
+        let eye = Vec3::new(100.0, 50.0, 64.0);
+        // Heights by the distance ahead, looking along +y.
+        let along = |height: &dyn Fn(f32) -> Option<f32>| {
+            slope_ahead(eye, 90.0, |top, bottom| {
+                assert!((top.x - 100.0).abs() < 1e-3);
+                assert_eq!((top.z, bottom.z), (64.0, -96.0));
+                height(top.y - 50.0).map(|z| (top.z - z) / 160.0)
+            })
+        };
+        assert_eq!(along(&|_| Some(0.0)), Some(0));
+        // A little over 6 in 12 units: six whole units a step.
+        assert_eq!(along(&|d| Some(d * 0.52)), Some(6));
+        assert_eq!(along(&|d| Some(d * -0.52)), Some(-6));
+        // One stair, stairs of two heights, and a hole.
+        assert_eq!(along(&|d| Some(if d > 65.0 { 16.0 } else { 0.0 })), None);
+        assert_eq!(along(&|d| Some((d / 24.0).floor() * d / 4.0)), None);
+        assert_eq!(along(&|d| (d < 90.0).then_some(0.0)), None);
     }
 }

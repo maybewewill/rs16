@@ -14,7 +14,7 @@ use cs_assets::scheme::{LocalizationTable, SkyboxTextures, VguiColors};
 use cs_assets::vgui_scripts::TitlesTable;
 use cs_clientcore::hud::{DeathNotice, HudState, VguiMenuState};
 use cs_clientcore::{
-    ConnState, ConsoleCommand, CrosshairBody, SoundCommand, ViewAngleUpdate, stufftext_allowed,
+    ConnState, ConsoleCommand, CrosshairBody, SoundCommand, ViewAngleUpdate, tokenize,
 };
 use cs_cvar::{CVarRegistry, EngineAction};
 use cs_local::LocalOptions;
@@ -45,7 +45,7 @@ use cs_client::input::{
     MoveSpeeds, Pace, build_usercmd, effective_fps_limit, frame_seconds, route_unknown,
 };
 use cs_client::movie::{Movie, fixed_frame_seconds};
-use cs_client::pitch_drift::{DriftFrame, PitchDrift, ideal_pitch};
+use cs_client::pitch_drift::{DriftFrame, PitchDrift};
 use cs_client::render::bsp_renderer::BspRenderStats;
 use cs_client::render::lighting::{GpuLightsUniform, TextureFilterMode};
 use cs_client::render::mdl_renderer::{StudioInstance, viewmodel_transform_with_angles};
@@ -270,7 +270,6 @@ pub struct Cs16App {
     audio: AudioEngine,
     audio_precache_warmed: bool,
     render_precache_warmed: bool,
-    buy_scripts_synced: bool,
     runtime: Option<WindowRuntime>,
 
     session: Session,
@@ -591,7 +590,6 @@ impl Cs16App {
             audio,
             audio_precache_warmed: false,
             render_precache_warmed: false,
-            buy_scripts_synced: false,
             runtime: None,
             session: Session::none(),
             camera: Camera::default(),
@@ -1399,7 +1397,6 @@ impl Cs16App {
         self.alive_angles = None;
         self.audio.stop_music_immediate();
         self.audio_precache_warmed = false;
-        self.buy_scripts_synced = false;
         self.sync_client_cvars_to_session(true);
         self.menu_ui.visible = false;
         self.console_ui.open = false;
@@ -1505,7 +1502,6 @@ impl Cs16App {
         self.audio.stop_all();
         self.audio_precache_warmed = false;
         self.render_precache_warmed = false;
-        self.buy_scripts_synced = false;
         self.feeds = HudFeeds::default();
         self.hud_anim.restart();
         self.view_stats = ViewStats::default();
@@ -2669,6 +2665,74 @@ impl Cs16App {
         }
     }
 
+    /// What the connection leaves to the shell of the commands and cvars a server sent.
+    fn run_shell_commands(&mut self, event_loop: Option<&ActiveEventLoop>) -> bool {
+        for cmd in self.session.take_shell_commands() {
+            if let Some(action) = classify_shell_command(&cmd)
+                && self.run_sent_action(action, event_loop)
+            {
+                return true;
+            }
+        }
+        for (name, value) in self.session.take_stuffed_cvars() {
+            if let Err(msg) = self.cvars.set_from_stufftext(&name, &value) {
+                self.cvars.warn(msg);
+            }
+        }
+        false
+    }
+
+    /// A command out of a recording: one of the recording client, or text its server sent.
+    fn run_demo_command(
+        &mut self,
+        cmd: &ConsoleCommand,
+        event_loop: Option<&ActiveEventLoop>,
+    ) -> bool {
+        let of_client = client_command_line(cmd).map(ShellStuffAction::Client);
+        if let Some(action) = of_client.or_else(|| classify_shell_command(cmd)) {
+            return self.run_sent_action(action, event_loop);
+        }
+        if let Some(value) = cmd.args.first()
+            && let Err(msg) = self.cvars.set_from_stufftext(&cmd.name, value)
+        {
+            self.cvars.warn(msg);
+        }
+        false
+    }
+
+    fn run_sent_action(
+        &mut self,
+        action: ShellStuffAction,
+        event_loop: Option<&ActiveEventLoop>,
+    ) -> bool {
+        match action {
+            ShellStuffAction::CloseMenu => {
+                self.buy_team_class_ui.close();
+                self.session.with_hud_mut(|h| {
+                    h.menu = None;
+                    h.vgui_menu = None;
+                });
+            }
+            ShellStuffAction::PlaySound(sample) => {
+                self.audio.play_console(self.vfs.as_ref(), &sample, 1.0);
+            }
+            ShellStuffAction::SpeakSentence { spec, reliable } => self.speak(&spec, reliable),
+            ShellStuffAction::Mp3(args) => self.audio.handle_mp3_command(&args),
+            ShellStuffAction::Cd(args) => self.audio.handle_cd_command(&args),
+            ShellStuffAction::StopSound => self.audio.stop_all(),
+            ShellStuffAction::Echo(text) => self.cvars.info(text),
+            ShellStuffAction::Client(line) => {
+                // The connection has noted this one for a recording.
+                let typed = self.cvars.take_client_commands();
+                let actions = self.cvars.execute_script(&line);
+                self.cvars.take_client_commands();
+                self.session.note_client_commands(typed);
+                return self.process_actions(actions, event_loop);
+            }
+        }
+        false
+    }
+
     /// `CHudAmmo::Think`: in a game once a frame before the command, in a demo with the client data
     /// of every recorded frame (`hw.dll` `0x10197400`, `0x10199cc0`).
     fn think_weapon_menu(&mut self) {
@@ -2703,12 +2767,13 @@ impl Cs16App {
             self.host_state(),
             self.session.max_clients(),
         );
+        let view = Vec3::new(self.camera.pitch_deg, self.camera.yaw_deg, 0.0);
+        self.session.set_look_yaw(view.y);
         let ticks = self.cmd_clock.grid_ticks_100hz(dt, use_grid);
         if ticks.is_empty() {
             return;
         }
         let capture = self.wants_mouse_capture();
-        let view = Vec3::new(self.camera.pitch_deg, self.camera.yaw_deg, 0.0);
         let health = self.session.with_hud(|h| h.health).unwrap_or(0);
         let angles = command_angles(&mut self.alive_angles, health, view);
         let speeds = MoveSpeeds {
@@ -2743,6 +2808,7 @@ impl Cs16App {
             cmd.lightlevel = self.frame_view.light_level;
             self.last_move = Vec3::new(cmd.forwardmove, cmd.sidemove, cmd.upmove);
             self.session.queue_cmd(cmd);
+            self.session.set_look_yaw(view.y);
             if idx == 0 {
                 self.input_state.consume_impulses();
             }
@@ -2989,26 +3055,12 @@ impl Cs16App {
         if self.input_state.looks_up_or_down() {
             self.pitch_drift.stop();
         }
-        // The ideal pitch is always there in the original; without the drift only a demo tells it.
-        let drifts = self.input_state.mlook_off && !self.hud_intermission();
-        if !drifts && !self.session.is_recording() {
+        if !self.input_state.mlook_off || self.hud_intermission() {
             return;
         }
         let Some(body) = self.session.pitch_drift_body() else {
             return;
         };
-        let world = self.session.collision().cloned();
-        let ideal = body.onground.then_some(world).flatten().and_then(|w| {
-            let scale = self.cvars.get_f32("cl_idealpitchscale");
-            ideal_pitch(body.eye, self.camera.yaw_deg, scale, |top, bottom| {
-                let hit = w.trace_world(top, bottom, Hull::Point);
-                (!hit.all_solid && hit.fraction != 1.0).then_some(hit.end_pos.z)
-            })
-        });
-        let idealpitch = self.pitch_drift.idealpitch(ideal);
-        if !drifts {
-            return;
-        }
         let frame = DriftFrame {
             frametime: dt,
             grounded: body.onground && !self.is_noclipping(),
@@ -3016,7 +3068,7 @@ impl Cs16App {
             forwardspeed: self.cvars.get_f32("cl_forwardspeed"),
             centermove: self.cvars.get_f32("v_centermove"),
             centerspeed: self.cvars.get_f32("v_centerspeed"),
-            idealpitch,
+            idealpitch: body.idealpitch,
         };
         self.camera.pitch_deg = self.pitch_drift.step(self.camera.pitch_deg, &frame);
     }
@@ -3117,6 +3169,12 @@ impl Cs16App {
         self.sync_client_cvars_to_session(false);
         // The stufftext command buffer resolves the user's aliases (`alias` / `+alias`).
         self.session.set_aliases(self.cvars.alias_pairs());
+        // `Cbuf_Execute` (hw.dll `0x101b4cf0`): one command of what the server sent, before the
+        // user command is made.
+        self.session.run_server_command();
+        if self.run_shell_commands(event_loop) {
+            return true;
+        }
 
         // 1. Apply pending server-forced view angles, keyboard turn/look, and latest raw mouse
         //    `dx/dy` immediately before `queue_usercmd` so this frame's motion hits same-frame!
@@ -3151,14 +3209,11 @@ impl Cs16App {
         self.think_third_person_camera();
         self.queue_usercmd(frame_dt);
         // What the demo recorded as typed or pressed goes through the console a frame later, like
-        // the text a server sends (`CL_ReadDemoMessage`).
-        for cmd in self.session.take_demo_commands() {
-            if stufftext_allowed(&cmd, self.cvars.get_f32("cl_filterstuffcmd")) {
-                let actions = self.cvars.execute_script(&cmd);
-                if self.process_actions(actions, event_loop) {
-                    return true;
-                }
-            }
+        // the text a server sends (`CL_ReadDemoMessage`): one command in each.
+        if let Some(cmd) = self.session.next_demo_command().and_then(|c| tokenize(&c))
+            && self.run_demo_command(&cmd, event_loop)
+        {
+            return true;
         }
         let ran = self.cvars.take_client_commands();
         self.session.note_client_commands(ran);
@@ -3263,34 +3318,8 @@ impl Cs16App {
             self.end_session();
         }
 
-        // Text the server stuffed: dispatch only an explicit safe allowlist (never re-parse
-        // unquoted server arguments through `CVarRegistry::execute_script`).
-        for cmd in self.session.take_shell_commands() {
-            match classify_shell_command(&cmd) {
-                Some(ShellStuffAction::CloseMenu) => {
-                    self.buy_team_class_ui.close();
-                    self.session.with_hud_mut(|h| {
-                        h.menu = None;
-                        h.vgui_menu = None;
-                    });
-                }
-                Some(ShellStuffAction::PlaySound(sample)) => {
-                    self.audio.play_console(self.vfs.as_ref(), &sample, 1.0);
-                }
-                Some(ShellStuffAction::SpeakSentence { spec, reliable }) => {
-                    self.speak(&spec, reliable);
-                }
-                Some(ShellStuffAction::Mp3(args)) => self.audio.handle_mp3_command(&args),
-                Some(ShellStuffAction::Cd(args)) => self.audio.handle_cd_command(&args),
-                Some(ShellStuffAction::StopSound) => self.audio.stop_all(),
-                Some(ShellStuffAction::Echo(text)) => self.cvars.info(text),
-                None => {}
-            }
-        }
-        for (name, value) in self.session.take_stuffed_cvars() {
-            if let Err(msg) = self.cvars.set_from_stufftext(&name, &value) {
-                self.cvars.warn(msg);
-            }
+        if self.run_shell_commands(event_loop) {
+            return true;
         }
         self.cvars.set_forward_unknown(self.session.is_active());
         for line in self.session.take_console_lines() {
@@ -3381,7 +3410,7 @@ impl Cs16App {
             dt,
         );
 
-        let default_fov = finite_or(self.cvars.get_f32("default_fov"), 90.0).clamp(60.0, 120.0);
+        let default_fov = finite_or(self.cvars.get_f32("default_fov"), 90.0);
 
         // 2. The frame of the session (reusing `self.frame_view` via `build_view_into`).
         let mut has_view = false;
@@ -3421,25 +3450,6 @@ impl Cs16App {
                     let mdl_refs: Vec<&str> = mdl_owned.iter().map(String::as_str).collect();
                     let spr_refs: Vec<&str> = spr_owned.iter().map(String::as_str).collect();
                     let _ = rt.renderer.prewarm_assets(vfs, &mdl_refs, &spr_refs, &[]);
-                }
-            }
-            if !self.buy_scripts_synced {
-                self.buy_scripts_synced = true;
-                if let Some(vfs) = self.vfs.as_ref() {
-                    if let Ok(text) = vfs.read_string_lossy("autobuy.txt") {
-                        let tokens = parse_buy_script_file(&text);
-                        if !tokens.is_empty() {
-                            self.session
-                                .send_stringcmd(&format!("cl_setautobuy {}", tokens.join(" ")));
-                        }
-                    }
-                    if let Ok(text) = vfs.read_string_lossy("rebuy.txt") {
-                        let tokens = parse_buy_script_file(&text);
-                        if !tokens.is_empty() {
-                            self.session
-                                .send_stringcmd(&format!("cl_setrebuy {}", tokens.join(" ")));
-                        }
-                    }
                 }
             }
             self.in_game_frames += 1;
@@ -4006,7 +4016,6 @@ impl Cs16App {
                         let size = win.inner_size();
                         [size.width as i32, size.height as i32]
                     }),
-                idealpitch: self.pitch_drift.idealpitch(None),
                 trace_glow: self.cvars.get_bool("r_traceglow"),
                 third_person: self.third_cam.third_person,
                 default_fov,
@@ -4299,11 +4308,8 @@ impl Cs16App {
             .session
             .with_hud(|h| h.server_name.clone())
             .unwrap_or_default();
-        // Sniper scope overlay applies at <= 40 deg (AWP/Scout/auto-sniper), keeping AUG/SG552 (55 deg) unmasked.
-        let scoped = has_view
-            && self.frame_view.fov.is_finite()
-            && self.frame_view.fov > 0.0
-            && self.frame_view.fov <= 40.0;
+        // client.dll `0x10064f90`: the scope; an AUG or SG552 (55 degrees) has none.
+        let scoped = has_view && self.frame_view.hud_fov < 45;
         let alive = has_view && self.frame_view.alive;
         let observer_mode = if has_view {
             self.frame_view.observer_mode
@@ -4405,7 +4411,7 @@ impl Cs16App {
                 && wid != 0
                 && hud_vis.crosshair
                 && !scoped
-                && should_draw_dynamic_crosshair(v.fov, wid)
+                && should_draw_dynamic_crosshair(v.hud_fov, wid)
             {
                 let ch_inputs = CrosshairInputs {
                     weapon_id: wid,
@@ -5334,7 +5340,7 @@ impl Cs16App {
             let base_fov = finite_or(v.fov, default_fov).clamp(10.0, 150.0);
             fov = base_fov.clamp(10.0, 150.0);
             let zoom_ratio = finite_or(self.cvars.get_f32("zoom_sensitivity_ratio"), 1.2).max(0.0);
-            sensitivity_scale = compute_zoom_sens_scale(base_fov, default_fov, zoom_ratio);
+            sensitivity_scale = compute_zoom_sens_scale(v.hud_fov as f32, default_fov, zoom_ratio);
             if let Some(vm) = &v.viewmodel {
                 let gun = place.gun_angles;
                 let xf = viewmodel_transform_with_angles(
@@ -6566,21 +6572,6 @@ fn exec_startup_config_chain(cvars: &mut CVarRegistry, vfs: Option<&Vfs>, config
     }
 }
 
-/// Parse retail `cstrike/autobuy.txt` or `cstrike/rebuy.txt` into ordered tokens (stripping
-/// `//` comments and blank lines).
-fn parse_buy_script_file(text: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    for raw_line in text.lines() {
-        let code = raw_line.split("//").next().unwrap_or("").trim();
-        for tok in code.split_whitespace() {
-            if !tok.is_empty() {
-                tokens.push(tok.to_string());
-            }
-        }
-    }
-    tokens
-}
-
 fn finite_or(v: f32, fallback: f32) -> f32 {
     if v.is_finite() { v } else { fallback }
 }
@@ -6775,11 +6766,23 @@ fn build_score_rows(
 enum ShellStuffAction {
     CloseMenu,
     PlaySound(String),
-    SpeakSentence { spec: String, reliable: bool },
+    SpeakSentence {
+        spec: String,
+        reliable: bool,
+    },
     Mp3(Vec<String>),
     Cd(Vec<String>),
     StopSound,
     Echo(String),
+    /// A command of the client DLL, fit for `execute_script`.
+    Client(String),
+}
+
+/// The line of a command of the client DLL: its registered name and at most a number.
+fn client_command_line(cmd: &ConsoleCommand) -> Option<String> {
+    let name = cs_cvar::client_dll_command(&cmd.name)?;
+    let number = cmd.args.first().and_then(|arg| arg.parse::<i32>().ok());
+    Some(number.map_or_else(|| name.clone(), |n| format!("{name} {n}")))
 }
 
 /// Allowlisted `svc_stufftext` commands handled by the shell without re-parsing through `execute_script`.
@@ -6826,7 +6829,7 @@ fn classify_shell_command(cmd: &ConsoleCommand) -> Option<ShellStuffAction> {
                 Some(ShellStuffAction::PlaySound(sample.to_string()))
             }
         }
-        _ => None,
+        _ => client_command_line(cmd).map(ShellStuffAction::Client),
     }
 }
 
@@ -7052,6 +7055,19 @@ mod tests {
             classify_shell_command(&slot10),
             Some(ShellStuffAction::CloseMenu)
         );
+
+        let client = |name: &str, args: &[&str]| {
+            classify_shell_command(&ConsoleCommand {
+                name: name.into(),
+                args: args.iter().map(|a| (*a).to_owned()).collect(),
+            })
+        };
+        let line = |line: &str| Some(ShellStuffAction::Client(line.to_owned()));
+        assert_eq!(client("SLOT3", &[]), line("slot3"));
+        assert_eq!(client("+attack", &["241; quit"]), line("+attack"));
+        assert_eq!(client("impulse", &["100"]), line("impulse 100"));
+        assert_eq!(client("+voicerecord", &[]), None);
+        assert_eq!(client("quit", &[]), None);
     }
 
     #[test]
@@ -7212,9 +7228,6 @@ mod tests {
         );
         assert_eq!(cvars.get_str("sensitivity"), "4.5");
         assert_eq!(cvars.get_str("cl_crosshair_size"), "small");
-
-        let autobuy = parse_buy_script_file("// comment\nm4a1\nak47\n\nprimammo\nvesthelm\n");
-        assert_eq!(autobuy, vec!["m4a1", "ak47", "primammo", "vesthelm"]);
 
         // Layout-independent physical key mapping covers every retail gameplay bind (QWERTY & ЙЦУКЕН).
         for (code, expected) in [
@@ -7622,11 +7635,11 @@ mod tests {
     fn aug_keeps_the_crosshair_zoomed_in_and_sniper_rifles_have_none() {
         // AUG (8) and SG552 (27) zoomed to fov=55 keep normal crosshair & no black sniper scope;
         // AWP (18), Scout (3), SG550 (13), G3SG1 (24) hide regular crosshair.
-        assert!(should_draw_dynamic_crosshair(55.0, 8));
-        assert!(should_draw_dynamic_crosshair(55.0, 27));
-        assert!(!should_draw_dynamic_crosshair(40.0, 18));
-        assert!(!should_draw_dynamic_crosshair(90.0, 18));
-        assert!(!should_draw_dynamic_crosshair(40.0, 3));
+        assert!(should_draw_dynamic_crosshair(55, 8));
+        assert!(should_draw_dynamic_crosshair(55, 27));
+        assert!(!should_draw_dynamic_crosshair(40, 18));
+        assert!(!should_draw_dynamic_crosshair(90, 18));
+        assert!(!should_draw_dynamic_crosshair(40, 3));
     }
 
     #[test]

@@ -544,13 +544,27 @@ fn gap_223_scoped_aug_sg552_viewmodel_stays_visible_and_camera_narrows_viewmodel
     );
     let mut fx = ClientEffects::default();
 
-    // Unzoomed (`fov = 90`) vs AUG/SG552 zoomed (`fov = 55`) vs Sniper (`fov = 40`).
-    for (fov, expect_vm) in [(90.0, true), (55.0, true), (40.0, false)] {
+    let awp = PrecacheEntry {
+        name: "models/v_awp.mdl".into(),
+        download_size: 0,
+        flags: 0,
+    };
+    precache.models.insert(11, awp);
+
+    // Unzoomed (`fov = 90`) vs AUG/SG552 zoomed (`fov = 55`) vs Sniper (`fov = 40`). Only the sniper
+    // rifles go away: another weapon picked in the scope shows while the zoom lasts.
+    for (viewmodel, fov, expect_vm) in [
+        (10, 90.0, true),
+        (10, 55.0, true),
+        (10, 40.0, true),
+        (11, 90.0, true),
+        (11, 40.0, false),
+    ] {
         let cd = GoldSrcClientData {
             health: 100.0,
             weapons: WEAPON_SUIT_BIT,
             fov,
-            viewmodel: 10,
+            viewmodel,
             ..Default::default()
         };
         let (fv, _) = builder.build_parts(

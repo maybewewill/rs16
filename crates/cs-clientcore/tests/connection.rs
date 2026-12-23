@@ -169,6 +169,25 @@ fn exchange(
     server.recv_clc()
 }
 
+/// The server sends `text` of `commands` commands. The client runs one in each frame after that.
+fn stuff(
+    server: &mut Server,
+    conn: &mut Connection<LoopbackEndpoint>,
+    now: &mut f64,
+    text: &str,
+    commands: usize,
+) -> Vec<Vec<ClcMessage>> {
+    let mut sent = exchange(server, conn, now, &msg(|w| write_svc_stufftext(w, text)));
+    for _ in 0..commands {
+        let ack = server.chan.build_packet(&[]);
+        server.send_raw(&ack);
+        *now += STEP;
+        conn.pump(*now);
+        sent.extend(server.recv_clc());
+    }
+    sent
+}
+
 /// Plays the sign-on up to `spawn`: from the resource list on the client sends commands.
 fn up_to_spawn(server: &mut Server, conn: &mut Connection<LoopbackEndpoint>) -> f64 {
     let mut now = handshake(server, conn);
@@ -457,21 +476,53 @@ fn a_flood_of_shell_commands_ends_the_connection() {
     conn.register_command("spk", CMD_STUFFTEXT_OK);
     let mut now = handshake(&mut server, &mut conn);
     let text = format!("{}\n", "spk a;".repeat(300));
-    for _ in 0..10 {
-        exchange(
-            &mut server,
-            &mut conn,
-            &mut now,
-            &msg(|w| write_svc_stufftext(w, &text)),
-        );
-        if conn.state() != &ConnState::Signon {
-            break;
-        }
+    for _ in 0..4 {
+        stuff(&mut server, &mut conn, &mut now, &text, 301);
     }
     let ConnState::Disconnected(reason) = conn.state() else {
         panic!("expected Disconnected, got {:?}", conn.state());
     };
     assert!(reason.contains("flood"), "{reason}");
+}
+
+/// hw.dll `0x101b4c50`: a server's text has 16 KB of room.
+#[test]
+fn a_servers_text_that_does_not_fit_is_left_out() {
+    let (mut server, mut conn) = new_pair(config());
+    let mut now = handshake(&mut server, &mut conn);
+    let overflows = |conn: &mut Connection<LoopbackEndpoint>| {
+        let lines = conn.take_console_lines();
+        lines.iter().filter(|l| l.contains("overflow")).count()
+    };
+    let empty_commands = ";".repeat(1000);
+    for _ in 0..16 {
+        stuff(&mut server, &mut conn, &mut now, &empty_commands, 1);
+    }
+    assert_eq!(overflows(&mut conn), 0);
+    stuff(&mut server, &mut conn, &mut now, &empty_commands, 1);
+    assert_eq!(overflows(&mut conn), 1);
+}
+
+/// The shell may run the command of a frame before the frame, which then runs no other.
+#[test]
+fn a_frame_runs_one_command_of_the_server_however_it_is_asked() {
+    let (mut server, mut conn) = new_pair(config());
+    let mut now = handshake(&mut server, &mut conn);
+    server.send_reliable(&msg(|w| {
+        write_svc_stufftext(w, "echo a;echo b;echo c;echo d\n")
+    }));
+    now += STEP;
+    conn.pump(now);
+    conn.take_console_lines();
+    for (early, line) in [(false, "a"), (true, "b"), (true, "c"), (false, "d")] {
+        if early {
+            conn.run_server_command();
+            conn.run_server_command();
+        }
+        now += STEP;
+        conn.pump(now);
+        assert_eq!(conn.take_console_lines(), [line]);
+    }
 }
 
 #[test]
@@ -574,12 +625,7 @@ fn gap_106_cl_filterstuffcmd_0_runs_every_command_but_the_retail_deny_list() {
     // The shell-owned `speak`, `spk`, `slot10` ... reach the shell instead of being forwarded.
     let text = "echo hi; speak \"fvox/hello\"; spk \"vox/x\"; play ambience/a.wav; \
                 stopsound; slot10; chooseteam; menuselect 1; jointeam 2; joinclass 3\n";
-    let reply = exchange(
-        &mut server,
-        &mut conn,
-        &mut now,
-        &msg(|w| write_svc_stufftext(w, text)),
-    );
+    let reply = stuff(&mut server, &mut conn, &mut now, text, 10);
     let shell: Vec<String> = conn
         .take_shell_commands()
         .into_iter()
@@ -597,11 +643,12 @@ fn gap_106_cl_filterstuffcmd_0_runs_every_command_but_the_retail_deny_list() {
             .any(|c| c.starts_with("spk") || c.starts_with("speak"))
     );
     // Cvars of every family are the server's to set at filter 0 ...
-    exchange(
+    stuff(
         &mut server,
         &mut conn,
         &mut now,
-        &msg(|w| write_svc_stufftext(w, "cl_lw 0; name renamed\n")),
+        "cl_lw 0; name renamed\n",
+        2,
     );
     assert_eq!(conn.cvars().string("cl_lw"), "0");
     assert_eq!(conn.cvars().string("name"), "renamed");
@@ -656,7 +703,7 @@ fn gap_106_filter_above_zero_refuses_filtered_prefixes_and_words() {
 }
 
 #[test]
-fn gap_106_builtin_commands_run_before_aliases_and_wait_defers_the_rest() {
+fn gap_106_builtin_commands_run_before_aliases_and_a_server_gets_one_a_frame() {
     let (mut server, mut conn) = new_pair(config());
     let mut now = handshake(&mut server, &mut conn);
     // Retail `hw.dll:0x101b5f54..0x101b5fc6` (`Cmd_ExecuteString`): `cmd_functions` (incl. `wait`)
@@ -690,11 +737,29 @@ fn gap_106_builtin_commands_run_before_aliases_and_wait_defers_the_rest() {
             .cloned()
             .collect()
     };
-    // Built-in `wait` ends this frame's buffer (the `wait` alias is ignored) and `echo` runs
-    // directly rather than expanding the `echo` alias.
-    assert_eq!(seen(&conn), ["one"]);
-    exchange(&mut server, &mut conn, &mut now, &msg(|_| {}));
+    // `echo` and `wait` run themselves rather than their aliases. Of the server's text a frame
+    // runs one command (hw.dll `0x101b4cf0`), and an alias counts as one: the frame that reads the
+    // text runs none, `greet`, one, `wait`, two, three, `+duckjump`, down.
+    let mut lines = Vec::new();
+    for _ in 0..8 {
+        now += STEP;
+        conn.pump(now);
+        lines.push(seen(&conn).len());
+    }
+    assert_eq!(lines, [0, 1, 1, 2, 3, 3, 4, 4]);
     assert_eq!(seen(&conn), ["one", "two", "three", "down"]);
+    // The user's own `wait` holds back what was typed, not what was sent.
+    server.recv_clc();
+    server.send_reliable(&msg(|w| write_svc_stufftext(w, "echo sent\n")));
+    now += STEP;
+    conn.pump(now);
+    conn.execute_local("wait; wait; echo typed");
+    now += STEP;
+    conn.pump(now);
+    assert_eq!(conn.console_log().back().map(String::as_str), Some("sent"));
+    now += STEP;
+    conn.pump(now);
+    assert_eq!(conn.console_log().back().map(String::as_str), Some("typed"));
     // An alias that calls itself stops at the depth guard instead of looping forever.
     conn.set_aliases([("loop", "echo again; loop\n")]);
     conn.execute_local("loop");
@@ -845,12 +910,7 @@ fn stufftext_runs_allowed_commands_only() {
 
     let text = "echo hello; spk \"vox/ready\"; say_team hi; name stolen; \
                 setinfo evil 1; fullserverinfo \"\\\\hostname\\\\x\"; sv_gravity 800\n";
-    let reply = exchange(
-        &mut server,
-        &mut conn,
-        &mut now,
-        &msg(|w| write_svc_stufftext(w, text)),
-    );
+    let reply = stuff(&mut server, &mut conn, &mut now, text, 7);
 
     // `echo` ran, `spk` went to the shell, unknown commands were forwarded to the server.
     assert!(conn.console_log().iter().any(|l| l == "hello"));
@@ -1313,12 +1373,7 @@ fn gap_034_connected_setinfo_live_dedup_and_retail_stufftext_cvar_privileges() {
     // 2) Retail `FCVAR_PRIVILEGED` (5 CVars) are blocked from `svc_stufftext` even at filter=0
     //    and are NOT forwarded to the server.
     let priv_stuff = "rcon_address 1.2.3.4; rcon_password pwned; rcon_port 1234; sv_logsecret 99\n";
-    let reply_priv = exchange(
-        &mut server,
-        &mut conn,
-        &mut now,
-        &msg(|w| write_svc_stufftext(w, priv_stuff)),
-    );
+    let reply_priv = stuff(&mut server, &mut conn, &mut now, priv_stuff, 4);
     assert!(
         string_cmds(&reply_priv).is_empty(),
         "privileged cvars must never forward to server: {:?}",
@@ -1340,12 +1395,8 @@ fn gap_034_connected_setinfo_live_dedup_and_retail_stufftext_cvar_privileges() {
     // 3) At `cl_filterstuffcmd 0`, retail `FCVAR_FILTERABLE` CVars are settable and surfaced via
     //    `take_stuffed_cvars()` for host shell `CVarRegistry::set_from_stufftext` mirroring.
     let _ = conn.take_stuffed_cvars();
-    exchange(
-        &mut server,
-        &mut conn,
-        &mut now,
-        &msg(|w| write_svc_stufftext(w, "fps_max 72; volume 0.5; speak_enabled 0\n")),
-    );
+    let text = "fps_max 72; volume 0.5; speak_enabled 0\n";
+    stuff(&mut server, &mut conn, &mut now, text, 3);
     assert_eq!(conn.cvars().string("fps_max"), "72");
     assert_eq!(conn.cvars().string("volume"), "0.5");
     assert_eq!(conn.cvars().string("speak_enabled"), "0");
@@ -1364,12 +1415,7 @@ fn gap_034_connected_setinfo_live_dedup_and_retail_stufftext_cvar_privileges() {
         "sneaky",
         "fps_max 20; developer 2; volume 0.0; mp3volume 0.0; voice_enable 0; sys_ticrate 10; speak_enabled 1; gl_polyoffset 4\n",
     )]);
-    exchange(
-        &mut server,
-        &mut conn,
-        &mut now,
-        &msg(|w| write_svc_stufftext(w, "sneaky\n")),
-    );
+    stuff(&mut server, &mut conn, &mut now, "sneaky\n", 9);
     assert_eq!(conn.cvars().string("fps_max"), "72");
     assert_eq!(conn.cvars().string("developer"), "0");
     assert_eq!(conn.cvars().string("volume"), "0.5");

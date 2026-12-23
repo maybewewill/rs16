@@ -118,6 +118,15 @@ pub fn client_dll_command(name: &str) -> Option<String> {
     (held || CLIENT_DLL_COMMANDS.contains(&name.as_str())).then_some(name)
 }
 
+/// Every command of the client DLL.
+pub fn client_dll_commands() -> impl Iterator<Item = String> {
+    let held = HOLD_ACTIONS
+        .iter()
+        .filter(|action| **action != "voicerecord")
+        .flat_map(|action| [format!("+{action}"), format!("-{action}")]);
+    held.chain(CLIENT_DLL_COMMANDS.iter().map(ToString::to_string))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CVarFlags(u32);
 

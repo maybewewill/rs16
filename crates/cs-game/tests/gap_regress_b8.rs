@@ -2562,7 +2562,8 @@ fn gap_100_bot_door_use_is_edge_pulsed_inside_52u_and_opens_use_only_door() {
     let mut passed_door = false;
     let mut seen_commands = 0;
 
-    for _ in 0..400 {
+    // It stands at its spawn point for 6 to 7 s first, trying to buy.
+    for _ in 0..600 {
         b.step(1);
         let (pos, buttons, commands) = b.run(move |g, eng| {
             let pos = eng

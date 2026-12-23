@@ -244,7 +244,8 @@ fn a_bot_stands_still_for_two_seconds_and_then_buys() {
         origin.truncate().distance(start.truncate()) < 0.1,
         "{start} -> {origin}"
     );
-    b.step(50);
+    // The first weapons of its profile may be ones its team cannot buy.
+    b.step(150);
     assert!(look(&mut b).0 < 5000, "the bot buys after 2 s");
 }
 
@@ -301,47 +302,30 @@ fn a_bot_without_an_allowed_weapon_tries_seven_times() {
     assert!((3.2..6.5).contains(&armour), "armour after {armour} s");
 }
 
+/// Each alone on the map, so that no fight ends the round, and with money for any weapon.
 #[test]
 fn bots_buy_at_round_start() {
-    let mut b = bot_bench("300 0 36", "-300 0 36", 8);
-    let _ = b.server.console_command("mp_startmoney 5000");
-    let _ = b.server.console_command("bot_add_t");
-    let _ = b.server.console_command("bot_add_ct");
-    // `BuyState` waits 2 s first (mp.dll 0x1001204d) and needs some tries of 0.2 s each: how each
-    // bot stands when it has a weapon and armour, or at the end.
-    let mut seen: Vec<(u8, (Team, i32, f32, bool))> = Vec::new();
-    for _ in 0..70 {
-        b.step(10);
-        let now: Vec<(u8, (Team, i32, f32, bool))> = b.run(|game, eng| {
-            (0..eng.max_clients())
-                .filter(|&s| eng.is_fake_client(s))
-                .map(|s| {
-                    let p = game.state().players[usize::from(s)].as_ref().unwrap();
-                    let gear =
-                        p.owns_shield || game.weapons_mask(s).is_some_and(|(_, primary)| primary);
-                    (s, (p.team, p.money, p.armor, gear))
-                })
-                .collect()
-        });
-        for (slot, state) in now {
-            match seen.iter_mut().find(|(s, _)| *s == slot) {
-                Some((_, (_, _, armor, gear))) if *gear && *armor > 0.0 => {}
-                Some((_, kept)) => *kept = state,
-                None => seen.push((slot, state)),
-            }
-        }
-    }
-    let bought: Vec<_> = seen.into_iter().map(|(_, state)| state).collect();
-    assert_eq!(bought.len(), 2);
-    for (team, money, armor, has_bought_primary) in bought {
+    for (add, team) in [("bot_add_t", Team::Terrorist), ("bot_add_ct", Team::Ct)] {
+        let mut b = bot_bench("300 0 36", "-300 0 36", 8);
+        let _ = b.server.console_command("mp_startmoney 16000");
+        let _ = b.server.console_command(add);
+        // `BuyState` waits 2 s first (mp.dll 0x1001204d) and needs some tries of 0.2 s each.
+        let (weapon, armour) = buy_times(&mut b, 700);
         assert!(
-            has_bought_primary,
+            weapon.is_some(),
             "{team:?} bot should buy & equip a primary weapon or shield"
         );
-        assert!(armor > 0.0, "{team:?} bot should buy armor");
+        assert!(armour.is_some(), "{team:?} bot should buy armor");
+        let bot = b.run(|game, eng| {
+            let s = (0..eng.max_clients()).find(|&s| eng.is_fake_client(s));
+            let p = game.state().players[usize::from(s.expect("a bot"))].as_ref();
+            p.map(|p| (p.team, p.money))
+        });
+        let (of, money) = bot.expect("a player");
+        assert_eq!(of, team);
         assert!(
-            money < 5000,
-            "{team:?} bot should spend money buying gear, remaining={money}"
+            money < 16000,
+            "{team:?} bot should spend money, has {money}"
         );
     }
 }

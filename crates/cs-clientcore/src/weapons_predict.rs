@@ -132,6 +132,9 @@ pub struct PredictWeaponExtras {
     /// The weapon that came up when this one was used up in the last command ([`best_other_weapon`]),
     /// 0 for none.
     pub retired_to: i32,
+    /// `m_rgAmmo` of the weapon's ammo. The server only tells it for the weapon in hand, so this
+    /// is what was left when it was last held, 0 before ([`can_deploy`]).
+    pub ammo_left: i32,
 }
 
 impl Default for PredictWeaponExtras {
@@ -163,6 +166,7 @@ impl Default for PredictWeaponExtras {
             second_reload: false,
             idle_pick: 0.0,
             retired_to: 0,
+            ammo_left: 0,
         }
     }
 }
@@ -1171,6 +1175,33 @@ pub(crate) fn has_weapon_step(wid: i32) -> bool {
     weapon_spec(wid).is_some()
 }
 
+/// `CanDeploy` (`client.dll` `0x1001ba90`, `0x100198b0`, `0x10021910`): a grenade only comes up in
+/// the prediction when the client knows that there is one, which it does not before it was in
+/// hand for the first time. All the other weapons always do (`0x10012490`).
+pub(crate) fn can_deploy(extras: &BTreeMap<i32, PredictWeaponExtras>, wid: i32) -> bool {
+    let grenade = matches!(
+        wid,
+        weapon_id::HEGRENADE | weapon_id::FLASHBANG | weapon_id::SMOKEGRENADE
+    );
+    !grenade || extras.get(&wid).is_some_and(|ex| ex.ammo_left != 0)
+}
+
+/// Takes over what the state says of the ammo of the weapon in hand (`clientdata.vuser4`: its
+/// kind and how much is left).
+fn note_ammo_left(
+    state: &LocalState,
+    extras: &mut BTreeMap<i32, PredictWeaponExtras>,
+    in_hand: i32,
+) {
+    let ammo = state.vuser[3];
+    if (0..32).contains(&(ammo.x as i32)) && weapon_spec(in_hand).is_some() {
+        let ex = extras
+            .entry(in_hand)
+            .or_insert_with(|| PredictWeaponExtras::for_weapon(in_hand));
+        ex.ammo_left = ammo.y as i32;
+    }
+}
+
 /// `GetNextBestWeapon` (`client.dll` `0x10014a20`), which `RetireWeapon` (`0x10012570`) calls for
 /// a thrown grenade and a planted bomb: the weapon with the largest `iWeight` the player has
 /// besides `wid`, the first in the order of the HUD's slots, or 0.
@@ -1232,6 +1263,10 @@ pub(crate) fn holster(state: &mut LocalState, extras: &mut BTreeMap<i32, Predict
     use weapon_id::*;
     let wid = state.weapon.weapon_id;
     let ex = extras.get_mut(&wid);
+    // It only lasts when the next weapon does not come up ([`can_deploy`]).
+    if matches!(wid, KNIFE | HEGRENADE | FLASHBANG | SMOKEGRENADE | C4) {
+        state.weapon.next_attack = 0.5;
+    }
     match wid {
         KNIFE => {}
         HEGRENADE | FLASHBANG | SMOKEGRENADE => {
@@ -1353,6 +1388,7 @@ pub fn apply_weapon_deploy_ex(
         time_since_fire: ex.time_since_fire,
         // A replayed attack still needs the trace of the first run.
         knife_fraction: ex.knife_fraction,
+        ammo_left: ex.ammo_left,
         ..PredictWeaponExtras::for_weapon(new_wid)
     };
     *ex = PredictWeaponExtras {
@@ -1369,6 +1405,11 @@ pub fn apply_weapon_deploy_ex(
         },
         ..fresh
     };
+    // `DefaultDeploy` (`client.dll` `0x10013430`) leaves the model, the animation and the times
+    // of the weapon that was in hand.
+    if !can_deploy(extras, new_wid) {
+        return;
+    }
     let Ok(wid_u8) = u8::try_from(new_wid) else {
         return;
     };
@@ -1593,6 +1634,7 @@ fn predict_weapon_step_inner(
     if let Some(ex) = extras.get_mut(&in_hand) {
         ex.retired_to = 0;
     }
+    note_ammo_left(state, extras, in_hand);
     item_post_frame(
         state,
         extras,
@@ -1607,8 +1649,11 @@ fn predict_weapon_step_inner(
         out_sounds,
         out_view_anims,
     );
+    note_ammo_left(state, extras, in_hand);
     let next = extras.get(&in_hand).map_or(0, |ex| ex.retired_to);
-    if next != 0 {
+    if next != 0 && !can_deploy(extras, next) {
+        extras.entry(in_hand).or_default().retired_to = 0;
+    } else if next != 0 {
         let emit_fx = runfuncs && cl_lw;
         apply_weapon_deploy_ex(state, extras, next, true, emit_fx, out_view_anims);
         // `m_iId` of the state stays what it was until the server changes it.

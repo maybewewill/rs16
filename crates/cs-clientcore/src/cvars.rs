@@ -61,7 +61,7 @@ pub fn parse_float(text: &str) -> f32 {
 
 /// The viewer's settings the connection (or a demo's player) works with besides the userinfo: a
 /// client's shell copies these to it whenever they change.
-pub const MIRRORED_CVARS: [&str; 32] = [
+pub const MIRRORED_CVARS: [&str; 34] = [
     "voice_modenable",
     "voice_loopback",
     "cl_cmdrate",
@@ -91,6 +91,8 @@ pub const MIRRORED_CVARS: [&str; 32] = [
     "max_smokepuffs",
     "cl_filterstuffcmd",
     "cl_solid_players",
+    "cl_idealpitchscale",
+    "default_fov",
     "max_shells",
     "cl_download_ingame",
     "cl_trace_stufftext",
@@ -154,6 +156,8 @@ impl ClientCvars {
             ("cl_smoothtime", "0.1", CVAR_ARCHIVE),
             ("cl_showerror", "0", 0),
             ("cl_solid_players", "1", 0),
+            ("cl_idealpitchscale", "0.8", 0),
+            ("default_fov", "90", CVAR_ARCHIVE),
             ("cl_shadows", "1", CVAR_ARCHIVE),
             // `client.dll` `V_Init`: read by the view set-up.
             ("cl_waterdist", "4", 0),

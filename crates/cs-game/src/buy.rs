@@ -41,8 +41,8 @@
 //! Deviations and what waits for later tasks:
 //! - The shield (`SLOT_ITEM_SHIELD`, $2200) is sold to counter-terrorists (unless carrying Elite),
 //!   dropping any primary weapon (`inventory::give_shield`).
-//! - `autobuy`, `cl_autobuy`, `cl_setautobuy`, `rebuy`, `cl_rebuy`, `cl_setrebuy` buy equipment
-//!   from the player's priority/rebuy lists.
+//! - `cl_setautobuy` and `cl_setrebuy` keep the client's list and buy from it at once,
+//!   `cl_autobuy` and `cl_rebuy` buy from it again.
 //! - The ammo clip is given as the `ammo_*` entity of the original does it
 //!   (`CBasePlayerAmmo::AddAmmo`: `GiveAmmo` of `buyClipSize`, then `items/9mmclip1.wav` from
 //!   that entity).
@@ -600,15 +600,19 @@ pub(crate) fn can_player_buy(
     true
 }
 
-/// `ClientPrint(pev, HUD_PRINTCENTER, text)`.
-fn say(eng: &mut EngineApi<'_>, slot: u8, text: &str) {
-    client_print(eng, slot, HUD_PRINTCENTER, text, &[]);
+/// `if (g_bClientPrintEnable) ClientPrint(pev, HUD_PRINTCENTER, text)`.
+fn say(g: &GameState, eng: &mut EngineApi<'_>, slot: u8, text: &str) {
+    if !g.quick_buying {
+        client_print(eng, slot, HUD_PRINTCENTER, text, &[]);
+    }
 }
 
 /// The player is not given what it asked for: `#Not_Enough_Money` and the account blinks.
-fn not_enough_money(eng: &mut EngineApi<'_>, slot: u8) {
-    say(eng, slot, "#Not_Enough_Money");
-    money::blink_account(eng, slot, BUY_BLINK_AMOUNT);
+fn not_enough_money(g: &GameState, eng: &mut EngineApi<'_>, slot: u8) {
+    if !g.quick_buying {
+        say(g, eng, slot, "#Not_Enough_Money");
+        money::blink_account(eng, slot, BUY_BLINK_AMOUNT);
+    }
 }
 
 /// `SendItemStatus`: what the player carries that the HUD shows (night vision and defuser).
@@ -710,12 +714,12 @@ pub(crate) fn buy_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, ite
     match item_slot {
         SLOT_ITEM_VEST => {
             if full_armor {
-                say(eng, slot, "#Already_Have_Kevlar");
+                say(g, eng, slot, "#Already_Have_Kevlar");
                 return;
             }
             if account >= KEVLAR_PRICE {
                 if has_helmet {
-                    say(eng, slot, "#Already_Have_Helmet_Bought_Kevlar");
+                    say(g, eng, slot, "#Already_Have_Helmet_Bought_Kevlar");
                 }
                 purchase = Some((Purchase::Armor(ArmorItem::Kevlar), KEVLAR_PRICE));
             }
@@ -723,16 +727,16 @@ pub(crate) fn buy_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, ite
         SLOT_ITEM_VESTHELM => {
             if full_armor {
                 if has_helmet {
-                    say(eng, slot, "#Already_Have_Kevlar_Helmet");
+                    say(g, eng, slot, "#Already_Have_Kevlar_Helmet");
                     return;
                 }
                 if account >= HELMET_PRICE {
-                    say(eng, slot, "#Already_Have_Kevlar_Bought_Helmet");
+                    say(g, eng, slot, "#Already_Have_Kevlar_Bought_Helmet");
                     purchase = Some((Purchase::Armor(ArmorItem::AssaultSuit), HELMET_PRICE));
                 }
             } else if has_helmet {
                 if account >= KEVLAR_PRICE {
-                    say(eng, slot, "#Already_Have_Helmet_Bought_Kevlar");
+                    say(g, eng, slot, "#Already_Have_Helmet_Bought_Kevlar");
                     purchase = Some((Purchase::Armor(ArmorItem::AssaultSuit), KEVLAR_PRICE));
                 }
             } else if account >= ASSAULTSUIT_PRICE {
@@ -766,7 +770,7 @@ pub(crate) fn buy_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, ite
                 .and_then(|p| p.ammo.get(ammo as usize).copied())
                 .unwrap_or(0);
             if held >= max_ammo_carry_for_weapon(weapon) {
-                say(eng, slot, "#Cannot_Carry_Anymore");
+                say(g, eng, slot, "#Cannot_Carry_Anymore");
                 return;
             }
             if account >= price {
@@ -779,7 +783,7 @@ pub(crate) fn buy_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, ite
                 WeaponId::ShieldGun,
                 g.rules.map_has_vip_safety_zone(),
             ) {
-                say(eng, slot, "#Cannot_Buy_This");
+                say(g, eng, slot, "#Cannot_Buy_This");
                 return;
             }
             let (owns_shield, has_elite) =
@@ -792,21 +796,20 @@ pub(crate) fn buy_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, ite
                         )
                     });
             if owns_shield {
-                say(eng, slot, "#Already_Have_One");
+                say(g, eng, slot, "#Already_Have_One");
                 return;
             }
             if has_elite {
-                say(eng, slot, "#Cannot_Buy_This");
+                say(g, eng, slot, "#Cannot_Buy_This");
                 return;
             }
             if account < SHIELDGUN_PRICE {
-                not_enough_money(eng, slot);
+                not_enough_money(g, eng, slot);
                 return;
             }
             inventory::drop_primary(g, eng, slot);
             inventory::give_shield(g, eng, slot, true, eng.client_edict(slot));
             money::add_account(g, eng, slot, -SHIELDGUN_PRICE, true);
-            snapshot_rebuy(g, slot);
             return;
         }
         SLOT_ITEM_NVG => {
@@ -814,7 +817,7 @@ pub(crate) fn buy_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, ite
                 .as_ref()
                 .is_some_and(|p| p.has_night_vision)
             {
-                say(eng, slot, "#Already_Have_One");
+                say(g, eng, slot, "#Already_Have_One");
                 return;
             }
             if account >= NVG_PRICE {
@@ -832,7 +835,6 @@ pub(crate) fn buy_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, ite
                 };
                 money::add_account(g, eng, slot, -NVG_PRICE, true);
                 send_item_status(eng, slot, true, has_defuser);
-                snapshot_rebuy(g, slot);
                 return;
             }
         }
@@ -844,7 +846,7 @@ pub(crate) fn buy_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, ite
                 .as_ref()
                 .is_some_and(|p| p.has_defuser)
             {
-                say(eng, slot, "#Already_Have_One");
+                say(g, eng, slot, "#Already_Have_One");
                 return;
             }
             if account >= DEFUSEKIT_PRICE {
@@ -855,14 +857,13 @@ pub(crate) fn buy_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, ite
                 item_sound(eng, slot, "items/kevlar.wav");
                 crate::player::send_defuser_status(g, eng, slot);
                 crate::messages::set_scoreboard_attributes(g, eng, usize::from(slot));
-                snapshot_rebuy(g, slot);
                 return;
             }
         }
         _ => return,
     }
     let Some((item, mut price)) = purchase else {
-        not_enough_money(eng, slot);
+        not_enough_money(g, eng, slot);
         return;
     };
     let item_code = match item_slot {
@@ -889,7 +890,7 @@ pub(crate) fn buy_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, ite
     }
     price = buy_ctx.price.max(0);
     if account < price {
-        not_enough_money(eng, slot);
+        not_enough_money(g, eng, slot);
         return;
     }
     match item {
@@ -899,7 +900,6 @@ pub(crate) fn buy_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, ite
         }
     }
     money::add_account(g, eng, slot, -price, true);
-    snapshot_rebuy(g, slot);
     let _ = crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
         sink.on_can_buy_item(g, eng, cs_mod_api::HookPhase::Post, &mut buy_ctx)
     });
@@ -990,15 +990,15 @@ fn can_buy_this(g: &GameState, eng: &mut EngineApi<'_>, slot: u8, id: WeaponId) 
         return false;
     };
     if p.owns_shield && id == WeaponId::ShieldGun {
-        say(eng, slot, "#Already_Have_One");
+        say(g, eng, slot, "#Already_Have_One");
         return false;
     }
     if p.owns_shield && id == WeaponId::Elite {
-        say(eng, slot, "#Cannot_Buy_This");
+        say(g, eng, slot, "#Cannot_Buy_This");
         return false;
     }
     if id == WeaponId::ShieldGun && inventory::has_player_item(p, WeaponId::Elite) {
-        say(eng, slot, "#Cannot_Buy_This");
+        say(g, eng, slot, "#Cannot_Buy_This");
         return false;
     }
     let owns = |slot_index: usize| {
@@ -1007,11 +1007,11 @@ fn can_buy_this(g: &GameState, eng: &mut EngineApi<'_>, slot: u8, id: WeaponId) 
             .is_some_and(|i| i.weapon.id == id)
     };
     if owns(PRIMARY_WEAPON_SLOT) || owns(PISTOL_SLOT) {
-        say(eng, slot, "#Cstrike_Already_Own_Weapon");
+        say(g, eng, slot, "#Cstrike_Already_Own_Weapon");
         return false;
     }
     if !can_buy_weapon_by_maptype(p.team, id, g.rules.map_has_vip_safety_zone()) {
-        say(eng, slot, "#Cannot_Buy_This");
+        say(g, eng, slot, "#Cannot_Buy_This");
         return false;
     }
     true
@@ -1039,13 +1039,12 @@ pub(crate) fn buy_weapon_by_id(
             .and_then(Option::as_ref)
             .map_or(0, |p| p.money);
         if account < SHIELDGUN_PRICE {
-            not_enough_money(eng, slot);
+            not_enough_money(g, eng, slot);
             return false;
         }
         inventory::drop_primary(g, eng, slot);
         inventory::give_shield(g, eng, slot, true, eng.client_edict(slot));
         money::add_account(g, eng, slot, -SHIELDGUN_PRICE, true);
-        snapshot_rebuy(g, slot);
         return true;
     }
     let Some(info) = weapon_info(id).filter(|i| !i.entity_name.is_empty()) else {
@@ -1069,7 +1068,7 @@ pub(crate) fn buy_weapon_by_id(
         .and_then(Option::as_ref)
         .map_or(0, |p| p.money);
     if account < cost {
-        not_enough_money(eng, slot);
+        not_enough_money(g, eng, slot);
         return false;
     }
     if is_primary_weapon(id) {
@@ -1079,7 +1078,6 @@ pub(crate) fn buy_weapon_by_id(
     }
     inventory::give_named_item(g, eng, slot, info.entity_name);
     money::add_account(g, eng, slot, -cost, true);
-    snapshot_rebuy(g, slot);
     let _ = crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
         sink.on_can_buy_item(g, eng, cs_mod_api::HookPhase::Post, &mut buy_ctx)
     });
@@ -1094,8 +1092,10 @@ fn held_ammo(p: &crate::player::Player, ammo_type: i32) -> i32 {
         .map_or(0, |a| *a)
 }
 
-/// Snapshots the player's currently carried loadout into `m_rebuyStruct` (`rebuy_record`) so
-/// future `rebuy` / `cl_rebuy` commands restore it.
+/// `BuildRebuyStruct` (mp.dll 0x100943f0): writes down what the player carries, for `cl_rebuy`.
+/// It runs after the ammo keys and after every command of a living player that ends in
+/// `HandleBuyAliasCommands` (0x10065530), whether something was bought or not, a radio alias or
+/// an unknown command included. The keys of the weapon and equipment text menus do not run it.
 pub(crate) fn snapshot_rebuy(g: &mut GameState, slot: u8) {
     let Some(p) = g
         .players
@@ -1116,11 +1116,7 @@ pub(crate) fn snapshot_rebuy(g: &mut GameState, slot: u8) {
         secondary_ammo: p.items[PISTOL_SLOT]
             .first()
             .map_or(0, |i| held_ammo(p, i.weapon.primary_ammo_type)),
-        armor: if p.armor > 0.0 {
-            p.kevlar
-        } else {
-            ArmorType::None
-        },
+        armor: p.kevlar,
         defuser: p.has_defuser,
         nvg: p.has_night_vision,
         he_grenade: held_ammo(p, AmmoType::HeGrenade as i32),
@@ -1130,7 +1126,6 @@ pub(crate) fn snapshot_rebuy(g: &mut GameState, slot: u8) {
             .copied()
             .unwrap_or(0),
         smoke_grenade: held_ammo(p, AmmoType::SmokeGrenade as i32),
-        shield: p.owns_shield,
     };
 }
 
@@ -1184,12 +1179,11 @@ fn buy_gun_ammo(
             crate::items::bought_ammo_sound(eng, slot, info.ammo_name1);
         }
         money::add_account(g, eng, slot, -info.clip_cost, true);
-        snapshot_rebuy(g, slot);
         return true;
     }
     if blink_money {
         // Not enough money.. let the player know.
-        not_enough_money(eng, slot);
+        not_enough_money(g, eng, slot);
     }
     false
 }
@@ -1485,8 +1479,14 @@ fn choose_buy_group(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, choice
                 text,
             );
         }
-        SLOT_BUY_PRIMARY_AMMO if in_zone(g) => buy_ammo_all(g, eng, slot, PRIMARY_WEAPON_SLOT),
-        SLOT_BUY_SECONDARY_AMMO if in_zone(g) => buy_ammo_all(g, eng, slot, PISTOL_SLOT),
+        SLOT_BUY_PRIMARY_AMMO if in_zone(g) => {
+            buy_ammo_all(g, eng, slot, PRIMARY_WEAPON_SLOT);
+            snapshot_rebuy(g, slot);
+        }
+        SLOT_BUY_SECONDARY_AMMO if in_zone(g) => {
+            buy_ammo_all(g, eng, slot, PISTOL_SLOT);
+            snapshot_rebuy(g, slot);
+        }
         SLOT_BUY_ITEM if in_zone(g) => show_item_menu(g, eng, slot),
         _ => {}
     }
@@ -1590,20 +1590,20 @@ fn weapon_alias(name: &str) -> Option<&'static (&'static str, &'static str, char
         .find(|(alias, _, _)| alias.eq_ignore_ascii_case(name))
 }
 
-/// The commands of the other buy aliases, which `HandleBuyAliasCommands` takes exactly (plus
-/// `"nvg"` emitted by Steam Build 10210 `resource/UI/BuyEquipment.res`).
+/// The commands of the other buy aliases, which `HandleBuyAliasCommands` takes exactly.
 const EQUIPMENT_ALIASES: &[&str] = &[
-    "primammo", "secammo", "vest", "vesthelm", "flash", "hegren", "sgren", "nvgs", "nvg",
-    "defuser", "shield",
+    "primammo", "secammo", "vest", "vesthelm", "flash", "hegren", "sgren", "nvgs", "defuser",
+    "shield",
 ];
 
-/// Maximum number of tokens accepted by `cl_setautobuy` / `cl_setrebuy`.
-const MAX_BUY_SCRIPT_TOKENS: usize = 32;
-/// Maximum byte length of a single token in `cl_setautobuy` / `cl_setrebuy`.
-const MAX_BUY_SCRIPT_TOKEN_LEN: usize = 32;
+/// `m_autoBuyString` holds 256 bytes with its end.
+const MAX_AUTOBUY_LEN: usize = 255;
+/// The longest list `SetRebuy` (`InitRebuyData`, mp.dll 0x10098320) takes.
+const MAX_REBUY_LEN: usize = 256;
 
 /// Whether `name` is a command of this module: the buy menus' commands, the buy aliases, the
-/// weapon aliases, and `autobuy` / `rebuy` commands.
+/// weapon aliases, and the four commands of quick buying. Plain `autobuy` and `rebuy` belong to
+/// the client; the server does not know them.
 pub(crate) fn is_buy_command(name: &str) -> bool {
     matches!(
         name,
@@ -1613,10 +1613,8 @@ pub(crate) fn is_buy_command(name: &str) -> bool {
             | "buyammo2"
             | "client_buy_open"
             | "client_buy_close"
-            | "autobuy"
             | "cl_autobuy"
             | "cl_setautobuy"
-            | "rebuy"
             | "cl_rebuy"
             | "cl_setrebuy"
     ) || EQUIPMENT_ALIASES.contains(&name)
@@ -1668,17 +1666,9 @@ pub(crate) fn client_command(
             }
             return;
         }
-        "cl_setautobuy" => {
-            parse_buy_script_tokens(&argv[1..], g, slot, true);
-            return;
-        }
-        "cl_setrebuy" => {
-            parse_buy_script_tokens(&argv[1..], g, slot, false);
-            return;
-        }
         _ => {}
     }
-    // The rest is for the living.
+    // The rest is for the living (mp.dll 0x10062972), the lists of quick buying too.
     let alive = eng
         .ent(eng.client_edict(slot))
         .is_some_and(|v| v.deadflag == DEAD_NO);
@@ -1699,49 +1689,89 @@ pub(crate) fn client_command(
         "buyammo1" => {
             if in_zone {
                 buy_ammo(g, eng, slot, PRIMARY_WEAPON_SLOT, true);
+                snapshot_rebuy(g, slot);
             }
         }
         "buyammo2" => {
             if in_zone {
                 buy_ammo(g, eng, slot, PISTOL_SLOT, true);
+                snapshot_rebuy(g, slot);
             }
         }
-        "autobuy" | "cl_autobuy" => handle_autobuy(g, eng, slot),
-        "rebuy" | "cl_rebuy" => handle_rebuy(g, eng, slot),
-        alias => alias_command(g, eng, slot, alias),
+        // mp.dll 0x10063058..0x100631b3: a new list buys at once, wherever the player stands.
+        "cl_setautobuy" => {
+            set_autobuy(g, slot, &argv[1..]);
+            quick_buy(g, eng, slot, handle_autobuy);
+        }
+        "cl_setrebuy" => {
+            if let [_, list] = argv {
+                set_rebuy(g, slot, list);
+                quick_buy(g, eng, slot, handle_rebuy);
+            }
+        }
+        "cl_autobuy" => {
+            if in_zone {
+                quick_buy(g, eng, slot, handle_autobuy);
+            }
+        }
+        "cl_rebuy" => {
+            if in_zone {
+                quick_buy(g, eng, slot, handle_rebuy);
+            }
+        }
+        alias => {
+            alias_command(g, eng, slot, alias);
+            snapshot_rebuy(g, slot);
+        }
     }
 }
 
-/// Parses bounded, ASCII-safe tokens from `cl_setautobuy` / `cl_setrebuy` into the player's list.
-fn parse_buy_script_tokens(args: &[String], g: &mut GameState, slot: u8, is_autobuy: bool) {
-    let mut tokens = Vec::new();
-    for arg in args {
-        for raw in arg.split_ascii_whitespace() {
-            if tokens.len() >= MAX_BUY_SCRIPT_TOKENS {
-                break;
-            }
-            if !raw.is_ascii() || raw.len() > MAX_BUY_SCRIPT_TOKEN_LEN {
-                continue;
-            }
-            let lower = raw.to_ascii_lowercase();
-            if !lower.is_empty() {
-                tokens.push(lower);
-            }
-        }
-        if tokens.len() >= MAX_BUY_SCRIPT_TOKENS {
-            break;
-        }
-    }
-    if let Some(p) = g
+/// Runs `buy` with `g_bClientPrintEnable` off: what quick buying cannot buy is passed over in
+/// silence.
+fn quick_buy(
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+    slot: u8,
+    buy: fn(&mut GameState, &mut EngineApi<'_>, u8),
+) {
+    let was = std::mem::replace(&mut g.quick_buying, true);
+    buy(g, eng, slot);
+    g.quick_buying = was;
+}
+
+/// `ClearAutoBuyData` and an `AddAutoBuyData` (mp.dll 0x10093e50) for each argument: joined by
+/// single spaces, cut where the buffer ends.
+fn set_autobuy(g: &mut GameState, slot: u8, args: &[String]) {
+    let Some(p) = g
         .players
         .get_mut(usize::from(slot))
         .and_then(Option::as_mut)
-    {
-        if is_autobuy {
-            p.autobuy_list = tokens;
-        } else {
-            p.rebuy_order = tokens;
+    else {
+        return;
+    };
+    p.autobuy.clear();
+    for arg in args {
+        if !p.autobuy.is_empty() && p.autobuy.len() < MAX_AUTOBUY_LEN {
+            p.autobuy.push(' ');
         }
+        for c in arg.chars() {
+            if p.autobuy.len() + c.len_utf8() > MAX_AUTOBUY_LEN {
+                return;
+            }
+            p.autobuy.push(c);
+        }
+    }
+}
+
+/// `InitRebuyData` (mp.dll 0x10098320): a list that is too long leaves the old one.
+fn set_rebuy(g: &mut GameState, slot: u8, list: &str) {
+    if list.len() <= MAX_REBUY_LEN
+        && let Some(p) = g
+            .players
+            .get_mut(usize::from(slot))
+            .and_then(Option::as_mut)
+    {
+        p.rebuy = list.to_string();
     }
 }
 
@@ -1801,22 +1831,20 @@ static AUTOBUY_TABLE: [(u32, &str); 34] = [
 /// player already holds counts too, and a held primary does not stop the first primary of the
 /// list from replacing it). The career-task pickers around it (0x1009ac30, 0x1009aca0,
 /// 0x1009b070) walk `TheCareerTasks`, which only the CZ `career_add_task` command fills, so in
-/// this game they add nothing.
+/// this game they add nothing. Each command asks `CanPlayerBuy` for itself, so a player who is
+/// too late is told once for every word.
 fn handle_autobuy(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
-    if !can_player_buy(g, eng, slot, true) {
-        return;
-    }
     let Some(list) = g
         .players
         .get(usize::from(slot))
         .and_then(Option::as_ref)
-        .map(|p| p.autobuy_list.clone())
+        .map(|p| p.autobuy.clone())
     else {
         return;
     };
     let mut bought_primary = false;
     let mut bought_secondary = false;
-    for token in &list {
+    for token in autobuy_words(&list) {
         let Some(&(flags, alias)) = AUTOBUY_TABLE
             .iter()
             .find(|(_, a)| a.eq_ignore_ascii_case(token))
@@ -1828,7 +1856,8 @@ fn handle_autobuy(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
         {
             continue;
         }
-        autobuy_command(g, eng, slot, alias);
+        alias_command(g, eng, slot, alias);
+        snapshot_rebuy(g, slot);
         let Some(p) = g.players.get(usize::from(slot)).and_then(Option::as_ref) else {
             return;
         };
@@ -1854,48 +1883,66 @@ fn handle_autobuy(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     }
 }
 
-/// The buy command an autobuy token stands for (the alias commands, with the HUD prints off).
-fn autobuy_command(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, alias: &str) {
-    let team = team_of(g, slot);
-    if let Some(id) = crate::weapons::buy_alias_to_weapon_id(alias) {
-        if can_buy_weapon_by_maptype(team, id, g.rules.map_has_vip_safety_zone()) {
-            buy_weapon_by_id(g, eng, slot, id);
+/// The words of `ParseAutoBuy`: split at spaces only, a word of more than 31 bytes in pieces.
+fn autobuy_words(list: &str) -> impl Iterator<Item = &str> {
+    list.split(' ').flat_map(|word| {
+        let mut rest = word;
+        std::iter::from_fn(move || {
+            if rest.is_empty() {
+                return None;
+            }
+            let mut end = rest.len().min(31);
+            while !rest.is_char_boundary(end) {
+                end -= 1;
+            }
+            let (piece, after) = rest.split_at(end);
+            rest = after;
+            Some(piece)
+        })
+    })
+}
+
+/// The words of `SharedParse` (mp.dll 0x10089350): split at white space, `{}()',` each a word of
+/// its own, `//` hides the rest of the line.
+fn rebuy_words(list: &str) -> Vec<&str> {
+    const SINGLE: [char; 6] = ['{', '}', '(', ')', '\'', ','];
+    let mut words = Vec::new();
+    let mut rest = list;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c <= ' ');
+        if let Some(comment) = rest.strip_prefix("//") {
+            rest = comment.find('\n').map_or("", |i| &comment[i..]);
+            continue;
         }
-        return;
-    }
-    match alias {
-        "primammo" => buy_ammo_all(g, eng, slot, PRIMARY_WEAPON_SLOT),
-        "secammo" => buy_ammo_all(g, eng, slot, PISTOL_SLOT),
-        "vest" => buy_item(g, eng, slot, SLOT_ITEM_VEST),
-        "vesthelm" => buy_item(g, eng, slot, SLOT_ITEM_VESTHELM),
-        "flash" => buy_item(g, eng, slot, SLOT_ITEM_FLASHGREN),
-        "hegren" => buy_item(g, eng, slot, SLOT_ITEM_HEGREN),
-        "sgren" => buy_item(g, eng, slot, SLOT_ITEM_SMOKEGREN),
-        "nvgs" => buy_item(g, eng, slot, SLOT_ITEM_NVG),
-        "defuser" if team == Team::Ct => buy_item(g, eng, slot, SLOT_ITEM_DEFUSEKIT),
-        "shield" if team == Team::Ct => buy_item(g, eng, slot, SLOT_ITEM_SHIELD),
-        _ => {}
+        let Some(first) = rest.chars().next() else {
+            return words;
+        };
+        let end = if SINGLE.contains(&first) {
+            1
+        } else {
+            rest.find(|c: char| c <= ' ' || SINGLE.contains(&c))
+                .unwrap_or(rest.len())
+        };
+        let (word, after) = rest.split_at(end);
+        words.push(word);
+        rest = after;
     }
 }
 
 /// `Rebuy` (`client.cpp`, mp.dll 0x1009d440): walks the player's `rebuy` script and, for each
 /// word, issues the buy command the recorded loadout asks for when what the player holds falls
-/// short of it. Each command goes through `ClientCommand` ([`alias_command`]), so a refused buy
-/// is told as it is for the player's own `buy` aliases. Words the original does not know
-/// (including `shield`) do nothing.
+/// short of it ([`alias_command`]). Words the original does not know (including `shield`) do
+/// nothing. `m_bIsInRebuy` keeps the record as it was, so nothing here writes it.
 fn handle_rebuy(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
-    if !can_player_buy(g, eng, slot, true) {
-        return;
-    }
     let Some((order, record)) = g
         .players
         .get(usize::from(slot))
         .and_then(Option::as_ref)
-        .map(|p| (p.rebuy_order.clone(), p.rebuy_record.clone()))
+        .map(|p| (p.rebuy.clone(), p.rebuy_record.clone()))
     else {
         return;
     };
-    for token in &order {
+    for token in rebuy_words(&order) {
         // What the player holds, read again at each word: the buys before it changed it.
         let Some(p) = g
             .players
@@ -1985,15 +2032,6 @@ fn handle_rebuy(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
             _ => {}
         }
     }
-    // The buys above recorded the loadout again; `m_bIsInRebuy` keeps the original's record as
-    // it was.
-    if let Some(p) = g
-        .players
-        .get_mut(usize::from(slot))
-        .and_then(Option::as_mut)
-    {
-        p.rebuy_record = record;
-    }
 }
 
 /// `HandleBuyAliasCommands`: the commands that buy one thing, for the players whose scripts
@@ -2006,7 +2044,7 @@ fn alias_command(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, command: 
             if can_buy_weapon_by_maptype(team, id, g.rules.map_has_vip_safety_zone()) {
                 buy_weapon_by_id(g, eng, slot, id);
             } else {
-                client_print(eng, slot, HUD_PRINTCENTER, "#Alias_Not_Avail", &[fail_name]);
+                not_available(g, eng, slot, fail_name);
             }
         }
         return;
@@ -2019,40 +2057,49 @@ fn alias_command(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, command: 
         "flash" => buy_item(g, eng, slot, SLOT_ITEM_FLASHGREN),
         "hegren" => buy_item(g, eng, slot, SLOT_ITEM_HEGREN),
         "sgren" => buy_item(g, eng, slot, SLOT_ITEM_SMOKEGREN),
-        "nvgs" | "nvg" => buy_item(g, eng, slot, SLOT_ITEM_NVG),
+        "nvgs" => buy_item(g, eng, slot, SLOT_ITEM_NVG),
         "defuser" => {
             if team == Team::Ct {
                 buy_item(g, eng, slot, SLOT_ITEM_DEFUSEKIT);
             } else {
-                client_print(
-                    eng,
-                    slot,
-                    HUD_PRINTCENTER,
-                    "#Alias_Not_Avail",
-                    &["#Bomb_Defusal_Kit"],
-                );
+                not_available(g, eng, slot, "#Bomb_Defusal_Kit");
             }
         }
         "shield" => {
             if team == Team::Ct {
                 buy_item(g, eng, slot, SLOT_ITEM_SHIELD);
             } else {
-                client_print(
-                    eng,
-                    slot,
-                    HUD_PRINTCENTER,
-                    "#Alias_Not_Avail",
-                    &["#TactShield_Desc"],
-                );
+                not_available(g, eng, slot, "#TactShield_Desc");
             }
         }
         _ => {}
     }
 }
 
+/// `#Alias_Not_Avail` with the name of what the player's team cannot buy.
+fn not_available(g: &GameState, eng: &mut EngineApi<'_>, slot: u8, name: &str) {
+    if !g.quick_buying {
+        client_print(eng, slot, HUD_PRINTCENTER, "#Alias_Not_Avail", &[name]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lists_of_quick_buying_are_split_like_the_original() {
+        let words = |list| autobuy_words(list).collect::<Vec<_>>();
+        assert_eq!(words("m4a1  ak47 vest "), ["m4a1", "ak47", "vest"]);
+        assert_eq!(words("a\tb"), ["a\tb"], "only a space ends a word");
+        let long = "x".repeat(40);
+        assert_eq!(words(&long), [&long[..31], &long[31..]]);
+        assert_eq!(
+            rebuy_words("PrimaryWeapon,Armor\t// all\n(Defuser"),
+            ["PrimaryWeapon", ",", "Armor", "(", "Defuser"]
+        );
+        assert!(rebuy_words(" // nothing").is_empty());
+    }
 
     #[test]
     fn signals_become_the_state_at_the_update() {
@@ -2077,7 +2124,8 @@ mod tests {
         assert_eq!(weapon_alias("ak47").map(|a| a.2), Some('T'));
         assert_eq!(weapon_alias("awp").map(|a| a.2), Some('B'));
         assert_eq!(weapon_alias("nighthawk").map(|a| a.2), Some('B'));
-        assert!(is_buy_command("nvg"));
+        assert!(is_buy_command("nvgs") && !is_buy_command("nvg"));
+        assert!(!is_buy_command("autobuy") && !is_buy_command("rebuy"));
         assert_eq!(WEAPON_ALIASES.len(), 43);
     }
 }

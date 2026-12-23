@@ -13,7 +13,8 @@ use cs_clientcore::resources::{ReceivedFile, parse_file_stream};
 use cs_clientcore::tempents::{ModelRef, NoWorld, bounce, te_bounce};
 use cs_clientcore::weapons_predict::{
     IN_ATTACK, IN_RELOAD, PLAYER_CAN_SHOOT, PLAYER_HOLDING_SHIELD, PLAYER_IN_BOMB_ZONE,
-    PredictedViewAnim, apply_weapon_deploy_ex, predict_weapon_step_ex, weapon_id,
+    PredictWeaponExtras, PredictedViewAnim, apply_weapon_deploy_ex, predict_weapon_step_ex,
+    weapon_id,
 };
 use cs_proto48::bitbuf::MsgWriter;
 use cs_proto48::crypto::{com_munge2, md5_digest, md5_digest_hex};
@@ -296,6 +297,16 @@ fn gap_113_grenade_pullpin_throw_draw_predicted_for_he_flash_and_smoke() {
         let mut events = Vec::new();
         let mut sounds = Vec::new();
 
+        // The client does not bring up a grenade it knows nothing of.
+        apply_weapon_deploy_ex(&mut state, &mut extras, wid, true, true, &mut anims);
+        assert_eq!(anims, []);
+        extras.insert(
+            wid,
+            PredictWeaponExtras {
+                ammo_left: 2,
+                ..PredictWeaponExtras::for_weapon(wid)
+            },
+        );
         apply_weapon_deploy_ex(&mut state, &mut extras, wid, true, true, &mut anims);
         assert_eq!(anims, vec![PredictedViewAnim { seq: 3, body: 0 }]);
         state.weapon.next_attack = 0.0;

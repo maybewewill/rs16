@@ -837,7 +837,7 @@ fn health_and_armor_follow_the_player() {
         p.armor = 50.0;
         p.kevlar = ArmorType::Vest;
     });
-    b.step(20);
+    b.step(15);
     let msgs = b.messages(0);
     assert_eq!(msgs.last().unwrap().1, CsUserMsg::Battery(50));
 

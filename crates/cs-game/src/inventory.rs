@@ -1268,8 +1268,6 @@ pub(crate) fn give_shield(
         };
         p.owns_shield = true;
         p.has_primary = true;
-        p.rebuy_record.shield = true;
-        p.rebuy_record.primary = None;
         p.active_item
     };
     if deploy && let Some(active_id) = active {
@@ -1377,9 +1375,6 @@ pub(crate) fn drop_shield(
     let v = eng.ent(ent)?;
     let (origin, angles) = (v.origin, v.angles);
     let (forward, ..) = cs_pm::pm::math::angle_vectors(angles);
-    if !deploy && let Some(p) = player_mut(g, slot) {
-        p.rebuy_record.shield = false;
-    }
 
     let now = eng.time();
     let shield_ent = eng.create_entity("weapon_shield")?;

@@ -355,7 +355,7 @@ evidence = "crates/cs-game/tests/bots.rs::bot_add_joins_a_team_and_spawns, bots_
 [[item]]
 id = "weapon_autobuy_rebuy"
 status = "tested"
-evidence = "crates/cs-game/tests/shield_and_autobuy.rs::autobuy_and_rebuy_equip_team_loadouts_and_respect_custom_lists (autobuy, cl_autobuy, cl_setautobuy, rebuy, cl_rebuy, cl_setrebuy commands and team loadouts)."
+evidence = "crates/cs-game/tests/shield_and_autobuy.rs::autobuy_and_rebuy_equip_team_loadouts_and_respect_custom_lists (cl_autobuy, cl_setautobuy, cl_rebuy, cl_setrebuy commands and team loadouts; crates/cs-clientcore/src/quick_buy.rs turns autobuy / rebuy into them)."
 
 [[item]]
 id = "weapon_game_player_equip"

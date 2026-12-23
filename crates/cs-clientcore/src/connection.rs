@@ -37,7 +37,9 @@ use cs_proto48::messages::{
 use cs_proto48::netchan::{FRAGMENT_C2S_SIZE, NetChan, SplitPacketAssembler};
 use cs_transport::{PacketTransport, PeerAddr};
 
-use crate::commands::{CommandRegistry, ConsoleCommand, split_lines, stufftext_allowed, tokenize};
+use crate::commands::{
+    CommandRegistry, ConsoleCommand, FilteredCommands, split_lines, stufftext_allowed, tokenize,
+};
 
 /// How deep alias bodies may call aliases before the buffer refuses (loop guard).
 const MAX_ALIAS_DEPTH: u8 = 32;
@@ -53,6 +55,7 @@ use crate::interp::{MAX_UPDATERATE, MIN_UPDATERATE, interp_bounds, interp_refuse
 use crate::net_graph::NetGraphTelemetry;
 use crate::precache::PrecacheTables;
 use crate::predict::{self, PredictInputs, PredictedCall, Predictor};
+use crate::quick_buy::{self, QuickBuy};
 use crate::resources::{
     AllFilesPresent, HttpFetcher, ResourceFiles, ResourceManager, parse_file_stream,
     parse_md5_filename,
@@ -346,8 +349,12 @@ pub struct Connection<T: PacketTransport> {
     /// The user's aliases (`Cmd_Alias_f` table), lower-case name to body, mirrored by the shell
     /// with [`set_aliases`](Connection::set_aliases). Aliases run before commands and cvars.
     aliases: BTreeMap<String, String>,
-    /// The command buffer (`Cbuf`): `(line, privileged, alias depth)`.
-    cbuf: VecDeque<(String, bool, u8)>,
+    /// The command buffer (`Cbuf`) of the user: `(line, alias depth)`.
+    cbuf: VecDeque<(String, u8)>,
+    /// What the server sent and has yet to run.
+    sent: FilteredCommands,
+    /// This frame has had its command of `sent`.
+    sent_ran: bool,
     /// `wait` was executed: the rest of the buffer runs on the next frame.
     cbuf_wait: bool,
     view_angle_updates: Vec<ViewAngleUpdate>,
@@ -383,7 +390,7 @@ pub struct Connection<T: PacketTransport> {
     /// Commands of the client DLL that ran since the last frame, for the demo.
     demo_commands: Vec<String>,
     /// `scr_fov`: the field of view the HUD gave back in the last frame.
-    demo_fov: f32,
+    view_fov: f32,
     /// The last picture had the own player in it (`CL_IsThirdPerson`).
     picture_from_outside: bool,
     /// A recording that ended with the connection, until the shell takes it.
@@ -411,6 +418,8 @@ impl<T: PacketTransport> Connection<T> {
             commands: CommandRegistry::new(),
             aliases: BTreeMap::new(),
             cbuf: VecDeque::new(),
+            sent: FilteredCommands::default(),
+            sent_ran: false,
             cbuf_wait: false,
             userinfo: InfoString::new(),
             state: ConnState::Idle,
@@ -485,7 +494,7 @@ impl<T: PacketTransport> Connection<T> {
             host_frame: 0,
             demo_starting: false,
             demo_commands: Vec::new(),
-            demo_fov: DEFAULT_FOV,
+            view_fov: DEFAULT_FOV,
             picture_from_outside: false,
             picture: no_picture(),
             finished_demo: None,
@@ -628,8 +637,11 @@ impl<T: PacketTransport> Connection<T> {
         }
         // `Cbuf_Execute` of the new frame: a `wait` of the last one ends here.
         self.cbuf_wait = false;
-        self.flush_demo_commands();
         self.run_cbuf();
+        if !std::mem::take(&mut self.sent_ran) {
+            self.run_sent();
+        }
+        self.flush_demo_commands();
         self.update_client_data();
         // `CVoiceStatus::Frame` (client.dll `0x1006e0e0`).
         if self.state == ConnState::InGame && now - self.voice.checked_at > VOICE_STATE_INTERVAL {
@@ -642,7 +654,8 @@ impl<T: PacketTransport> Connection<T> {
     /// `CL_UpdateClientData` (hw.dll `0x10197400`): in every frame of an active client the demo
     /// gets the zoom of the client DLL and then what the engine handed it: the place of the view
     /// entity in the newest packet, the view angles, the weapons and the field of view, which is
-    /// still the answer of the frame before.
+    /// still the answer of the frame before. The answer to it, the zoom the HUD has by now, is the
+    /// field of view of the coming picture.
     fn update_client_data(&mut self) {
         if self.state != ConnState::InGame {
             return;
@@ -661,13 +674,19 @@ impl<T: PacketTransport> Connection<T> {
                 origin: origin.unwrap_or(Vec3::ZERO),
                 viewangles: self.picture.ref_params.cl_viewangles,
                 weapon_bits: self.client_data.as_ref().map_or(0, |cd| cd.weapons as i32),
-                fov: self.demo_fov,
+                fov: self.view_fov,
             };
             rec.record_zoom(self.now, zoom);
             rec.record_client_data(self.now, data);
         }
-        // client.dll `0x100545a0`.
-        self.demo_fov = if zoom == 0.0 { DEFAULT_FOV } else { zoom };
+        let default_fov = self.cvars.float("default_fov");
+        self.view_fov = self.fx.hud.field_of_view(default_fov) as f32;
+    }
+
+    /// `scr_fov`: the field of view of the picture of the world. A zoom the server sent in this
+    /// frame shows in the next.
+    pub fn view_fov(&self) -> f32 {
+        self.view_fov
     }
 
     fn receive(&mut self, now: f64) {
@@ -771,6 +790,7 @@ impl<T: PacketTransport> Connection<T> {
         let (ack, outgoing) = (chan.incoming_acknowledged, chan.outgoing_sequence);
         self.predict.apply_cvars(&self.cvars);
         self.predict.set_paused(self.frames.paused);
+        self.predict.set_zoom(f32::from(self.fx.hud.fov));
         self.predict.log_calls(self.recorder.is_some());
         let poses = if pass == Pass::Packet {
             Vec::new()
@@ -1100,8 +1120,15 @@ impl<T: PacketTransport> Connection<T> {
     }
 
     /// Queues a reliable string command. Ignored before the server accepted the connection
-    /// (there is no channel to carry it yet).
+    /// (there is no channel to carry it yet). `autobuy` and `rebuy` are commands of the client and
+    /// go out as what they stand for ([`quick_buy`](crate::quick_buy)).
     pub fn send_stringcmd(&mut self, cmd: &str) {
+        let quick_buy = quick_buy::command(cmd, &mut self.fx.hud, self.files.as_ref());
+        let cmd = match &quick_buy {
+            QuickBuy::Other => cmd,
+            QuickBuy::Send(command) => command,
+            QuickBuy::NoList => return,
+        };
         let mut w = MsgWriter::new();
         write_clc_stringcmd(&mut w, cmd);
         self.queue_reliable(&w.into_bytes());
@@ -1311,9 +1338,17 @@ impl<T: PacketTransport> Connection<T> {
     /// Runs a console line typed by the local user: no filtering.
     pub fn execute_local(&mut self, line: &str) {
         for line in split_lines(line) {
-            self.cbuf.push_back((line, true, 0));
+            self.cbuf.push_back((line, 0));
         }
         self.run_cbuf();
+    }
+
+    /// Runs the next command the server sent, at the start of a frame. A shell calls this before
+    /// it makes the user command, which has to see the effect; else the frame does it itself.
+    pub fn run_server_command(&mut self) {
+        if !std::mem::replace(&mut self.sent_ran, true) {
+            self.run_sent();
+        }
     }
 
     /// Commands the connection does not run itself, in arrival order.
@@ -1357,8 +1392,7 @@ impl<T: PacketTransport> Connection<T> {
 
     /// `svc_stufftext` (`sub_101AA3E0`): `allow_autoaim` / `allow_shaders` set their cvar, any
     /// other text must pass [`stufftext_allowed`] or is refused with `Server tried to send
-    /// invalid command`; allowed text joins the command buffer unprivileged and runs straight
-    /// away (up to a `wait`).
+    /// invalid command`; allowed text waits for its turn in [`FilteredCommands`].
     fn stufftext(&mut self, text: &str) {
         if self.cvars.float("cl_trace_stufftext") > 0.0 {
             self.print(format!("Stufftext: {}", text.trim_end_matches('\n')));
@@ -1379,19 +1413,25 @@ impl<T: PacketTransport> Connection<T> {
             self.print(format!("Server tried to send invalid command:\"{text}\""));
             return;
         }
-        for line in split_lines(text) {
-            self.cbuf.push_back((line, false, 0));
+        if !self.sent.add(text) {
+            self.print("Cbuf_AddTextToBuffer: overflow");
         }
-        self.run_cbuf();
     }
 
-    /// `Cbuf_Execute`: runs the buffered lines until it is empty or a `wait` defers the rest.
+    /// `Cbuf_Execute`: runs what the user typed until it is empty or a `wait` defers the rest.
     fn run_cbuf(&mut self) {
         while !self.cbuf_wait {
-            let Some((line, privileged, depth)) = self.cbuf.pop_front() else {
+            let Some((line, depth)) = self.cbuf.pop_front() else {
                 break;
             };
-            self.execute_line(&line, privileged, depth);
+            self.execute_line(&line, true, depth);
+        }
+    }
+
+    /// The other half of `Cbuf_Execute` (hw.dll `0x101b4cf0`): one command of the server's.
+    fn run_sent(&mut self) {
+        if let Some(line) = self.sent.next_command() {
+            self.execute_line(&line, false, 0);
         }
     }
 
@@ -1403,15 +1443,16 @@ impl<T: PacketTransport> Connection<T> {
         };
         let filter = self.cvars.float("cl_filterstuffcmd") > 0.0;
         if cmd.name.eq_ignore_ascii_case("wait") {
-            self.cbuf_wait = true;
+            // A server's text waits after every command anyway.
+            self.cbuf_wait |= privileged;
             return;
         }
         if self.commands.flags(&cmd.name).is_some() {
             if privileged || self.commands.stufftext_may_run(&cmd.name, filter) {
                 let recorded = cs_cvar::client_dll_command(&cmd.name);
                 self.run_command(cmd);
-                if let (Some(name), Some(rec)) = (recorded, self.recorder.as_mut()) {
-                    rec.record_console_command(self.now, &name);
+                if let Some(name) = recorded {
+                    self.note_client_command(name);
                 }
             } else {
                 self.print(format!("Could not execute privileged command {}", cmd.name));
@@ -1419,6 +1460,15 @@ impl<T: PacketTransport> Connection<T> {
             return;
         }
         if let Some(body) = self.aliases.get(&cmd.name.to_ascii_lowercase()).cloned() {
+            if !privileged {
+                if !self
+                    .sent
+                    .insert(&format!("{}\n", body.trim_end_matches('\n')))
+                {
+                    self.print("Cbuf_InsertText: overflow");
+                }
+                return;
+            }
             // `Cbuf_InsertText`: the body runs before whatever followed the alias. The depth
             // cap only stops an alias that expands to itself from growing the buffer forever.
             if depth >= MAX_ALIAS_DEPTH {
@@ -1426,7 +1476,7 @@ impl<T: PacketTransport> Connection<T> {
                 return;
             }
             for l in split_lines(&body).into_iter().rev() {
-                self.cbuf.push_front((l, privileged, depth + 1));
+                self.cbuf.push_front((l, depth + 1));
             }
             return;
         }
@@ -2420,6 +2470,7 @@ impl<T: PacketTransport> Connection<T> {
                     if angles.z.is_finite() { angles.z } else { 0.0 },
                 );
                 self.last_cmd.viewangles = clean;
+                self.predict.set_look_yaw(clean.y);
                 self.view_angle_updates.push(ViewAngleUpdate::Set(clean));
             }
             // `svc_addangle` turns the view by a yaw.
@@ -3378,6 +3429,23 @@ mod fx_tests {
         let mut w = MsgWriter::new();
         cs_proto48::messages::write_svc_print(&mut w, "x\n");
         (conn, w.into_bytes())
+    }
+
+    /// The HUD takes a zoom with the server's message, the picture of the world with the start of
+    /// the next frame (`CL_UpdateClientData`). Without a zoom both have `default_fov`.
+    #[test]
+    fn the_world_zooms_a_frame_after_the_hud() {
+        let (mut conn, _) = client_in_game();
+        conn.cvars.set("default_fov", "100").unwrap();
+        conn.begin_frame(101.0);
+        assert_eq!(conn.view_fov(), 100.0);
+        conn.fx.hud.fov = 40;
+        assert_eq!(
+            (conn.fx.hud.field_of_view(100.0), conn.view_fov()),
+            (40, 100.0)
+        );
+        conn.begin_frame(101.01);
+        assert_eq!(conn.view_fov(), 40.0);
     }
 
     /// The order inside one frame of the game, its shared time and number, and the values that are

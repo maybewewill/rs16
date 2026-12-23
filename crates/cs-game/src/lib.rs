@@ -165,6 +165,8 @@ pub struct GameState {
     pub(crate) kick_votes: [i32; MAX_PLAYERS],
     /// `CHalfLifeMultiplay::m_iMapVotes[1..=100]`: the votes each map of the cycle was last
     /// counted with (`CountMapVotes`); index 0 is unused.
+    /// `!g_bClientPrintEnable`: `cl_autobuy` or `cl_rebuy` is buying, so refusals stay silent.
+    pub(crate) quick_buying: bool,
     /// `gDisplayTitle`: `worldspawn` `gametitle` makes the first client data carry `GameTitle`.
     pub(crate) display_title: bool,
     pub(crate) map_vote_counts: [i32; vote::MAX_MAP_VOTES + 1],
@@ -257,6 +259,7 @@ impl GameState {
             world_sounds: Vec::new(),
             map_votes: [0; MAX_PLAYERS],
             kick_votes: [0; MAX_PLAYERS],
+            quick_buying: false,
             display_title: false,
             map_vote_counts: [0; vote::MAX_MAP_VOTES + 1],
             practice_impacts: std::collections::VecDeque::new(),

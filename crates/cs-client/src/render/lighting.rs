@@ -4,8 +4,11 @@
 use bytemuck::{Pod, Zeroable};
 use cs_assets::gamma::GammaTables;
 use cs_clientcore::tempents::DynamicLight;
-use cs_pm::collision::{Hull, WorldCollision};
+use cs_pm::collision::WorldCollision;
+use cs_pm::physent::{PM_STUDIO_BOX, PmPhysEnts, player_trace};
 use glam::Vec3;
+
+use crate::render::scene::SOLID_BBOX;
 
 pub const MAX_DLIGHTS: usize = 32;
 pub const MAX_ELIGHTS: usize = 64;
@@ -497,19 +500,29 @@ impl DLightPool {
     }
 }
 
-/// Retail `EF_DIMLIGHT` on the local player (hw.dll flashlight): a point dlight at the end of a
+/// Retail `EF_DIMLIGHT` on the local player (hw.dll `0x1019fa40`): a point dlight at the end of a
 /// 2000-unit trace from the eye along the view angles, key 1, radius 80, grey
 /// `(min(1, 500 / dist))^2 * 255`, dying 0.2 s after `now`.
+///
+/// `solids` are the world and what is solid in it, doors and hostages but no players
+/// ([`cs_clientcore::predict::solid_entities`]). A model that is hit has the light at its origin.
 pub fn local_flashlight_dlight(
     eye: Vec3,
     forward: Vec3,
-    collision: Option<&WorldCollision>,
+    solids: Option<(&WorldCollision, &PmPhysEnts)>,
     now: f64,
 ) -> DynamicLight {
     const REACH: f32 = 2000.0;
-    let dir = forward.normalize_or_zero();
-    let end = eye + dir * REACH;
-    let fraction = collision.map_or(1.0, |c| c.trace_world(eye, end, Hull::Point).fraction);
+    const POINT_HULL: i32 = 2;
+    let end = eye + forward.normalize_or_zero() * REACH;
+    let (fraction, origin) = solids.map_or((1.0, end), |(world, solids)| {
+        let ents = solids.physents_slice();
+        let hit = player_trace(world, ents, eye, end, POINT_HULL, PM_STUDIO_BOX, -1);
+        let studio = solids
+            .physent(hit.ent)
+            .filter(|pe| hit.ent > 0 && !pe.is_brush_model && pe.solid != SOLID_BBOX);
+        (hit.fraction, studio.map_or(hit.endpos, |pe| pe.origin))
+    });
     let dist = fraction * REACH;
     let k = if dist > 0.0 {
         (500.0 / dist).min(1.0)
@@ -520,7 +533,7 @@ pub fn local_flashlight_dlight(
     DynamicLight {
         key: 1,
         entity_light: false,
-        origin: eye + dir * dist,
+        origin,
         radius: 80.0,
         color: [grey; 3],
         die: now + 0.2,

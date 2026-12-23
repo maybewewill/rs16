@@ -22,15 +22,17 @@ pub mod interp;
 pub mod net_graph;
 pub mod precache;
 pub mod predict;
+mod quick_buy;
 pub mod rcon;
 pub mod resources;
 pub mod sound;
 pub mod tempents;
+pub mod weapon_menu;
 pub mod weapons_predict;
 
 pub use commands::{
     CMD_FILTERABLE, CMD_PRIVILEGED, CMD_STUFFTEXT_OK, CommandRegistry, ConsoleCommand,
-    stufftext_allowed,
+    stufftext_allowed, tokenize,
 };
 pub use connection::{
     CONNECTION_PROBLEM_TEXT, CONSISTENCY_REASON, ConnState, ConnStats, Connection,

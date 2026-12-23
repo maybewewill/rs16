@@ -29,6 +29,10 @@ impl ResourceFiles for VfsResourceFiles {
             .map(|b| cs_proto48::crypto::md5_digest(&b))
     }
 
+    fn read(&self, path: &str) -> Option<Vec<u8>> {
+        self.0.read_bytes(path).ok()
+    }
+
     fn studio_bounds(&self, path: &str) -> Option<([f32; 3], [f32; 3])> {
         self.0
             .read_bytes(path)
@@ -61,6 +65,10 @@ impl ResourceFiles for ListenServerFiles {
 
     fn md5(&self, path: &str) -> Option<[u8; 16]> {
         self.0.md5(path)
+    }
+
+    fn read(&self, path: &str) -> Option<Vec<u8>> {
+        self.0.read(path)
     }
 
     fn studio_bounds(&self, path: &str) -> Option<([f32; 3], [f32; 3])> {

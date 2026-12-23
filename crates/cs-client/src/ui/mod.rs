@@ -16,7 +16,7 @@ pub mod server_menu;
 pub mod vgui2;
 pub mod vgui_assets;
 pub mod vgui_theme;
-pub mod weapon_menu;
+pub use cs_clientcore::weapon_menu;
 
 use crate::ui::vgui2::fallback_text::{FontSpec, HintedText};
 use cs_clientcore::{NET_TIMINGS, NetGraphTelemetry, PacketSampleStatus};
@@ -247,8 +247,8 @@ pub fn crosshair_color(cvars: &CVarRegistry, night_vision: bool, alpha: u8) -> C
 
 /// Returns `true` when `CHudAmmo::Draw` (`client.dll` `FUN_10043a60`) enables the dynamic
 /// 4-bar crosshair (`m_iFOV > 54` and weapon is not Scout `3`, SG550 `13`, AWP `18`, or G3SG1 `24`).
-pub fn should_draw_dynamic_crosshair(fov: f32, weapon_id: u8) -> bool {
-    fov.is_finite() && fov > 54.0 && !matches!(weapon_id, 3 | 13 | 18 | 24)
+pub fn should_draw_dynamic_crosshair(hud_fov: i32, weapon_id: u8) -> bool {
+    hud_fov > 54 && !matches!(weapon_id, 3 | 13 | 18 | 24)
 }
 
 /// Draw the 1-to-1 `FUN_10043ff0` (`CHudAmmo::DrawCrosshair`) 4-bar dynamic crosshair,
@@ -1182,13 +1182,13 @@ mod tests {
 
     #[test]
     fn sniper_weapons_and_zoomed_fov_suppress_dynamic_crosshair() {
-        assert!(!should_draw_dynamic_crosshair(90.0, 3)); // Scout
-        assert!(!should_draw_dynamic_crosshair(90.0, 13)); // SG550
-        assert!(!should_draw_dynamic_crosshair(90.0, 18)); // AWP
-        assert!(!should_draw_dynamic_crosshair(90.0, 24)); // G3SG1
-        assert!(!should_draw_dynamic_crosshair(54.0, 28)); // FOV <= 54
-        assert!(should_draw_dynamic_crosshair(55.0, 8)); // AUG zoomed (55 deg)
-        assert!(should_draw_dynamic_crosshair(90.0, 28)); // AK47 unzoomed
+        assert!(!should_draw_dynamic_crosshair(90, 3)); // Scout
+        assert!(!should_draw_dynamic_crosshair(90, 13)); // SG550
+        assert!(!should_draw_dynamic_crosshair(90, 18)); // AWP
+        assert!(!should_draw_dynamic_crosshair(90, 24)); // G3SG1
+        assert!(!should_draw_dynamic_crosshair(54, 28)); // FOV <= 54
+        assert!(should_draw_dynamic_crosshair(55, 8)); // AUG zoomed (55 deg)
+        assert!(should_draw_dynamic_crosshair(90, 28)); // AK47 unzoomed
     }
 
     #[test]

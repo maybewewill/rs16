@@ -378,6 +378,8 @@ fn knife_arena_35hp_bots_close_in_and_kill() {
             ("origin", "0 0 36"),
             ("weapon_knife", "1"),
         ]),
+        // Nobody buys. Without it the bots of mp.dll do, whatever the name of the map.
+        entity(&[("classname", "info_map_parameters"), ("buying", "3")]),
     ];
     let mut b = Bench::with_slots(named_floor_bsp("35hp_2", &raw, entities), 6);
     let _ = b.server.console_command("mp_freezetime 0");

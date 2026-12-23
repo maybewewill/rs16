@@ -10,13 +10,14 @@
 //!   begins [`START`] frames after it;
 //! - fitted: the random numbers behind the sample of a step and the idle, reload and draw
 //!   animations of the Glock, and which foot steps first ([`take_the_same_chance`]);
-//! - fitted: the share of a millisecond the first command begins with ([`commands`]);
-//! - set once, from the first picture: the client's clock.
+//! - fitted: the share of a millisecond the first command begins with ([`Commands`]);
+//! - set once, from the first picture: the client's clock and the pitch along the ground.
 //!
 //! The last command is never in a demo, so the comparison ends in front of it.
 
 use super::*;
 use crate::entities::LastMove;
+use crate::weapon_menu::WeaponMenu;
 use cs_assets::bsp::BspMap;
 use cs_pm::collision::WorldCollision;
 use cs_proto48::demo::{DemoClientData, DemoFrameData, DemoNetMsgFrame, DemoUserCmd, parse_demo};
@@ -29,6 +30,10 @@ const START: usize = 3;
 /// More than the rounding of the server's numbers (1/128 of a unit, 1/8 of a unit per second)
 /// makes of a free command.
 const NEAR: f32 = 0.02;
+
+/// After this many answers that no rounding explains the others are not looked into: on a lift the
+/// server moves the player as well, so every answer is another one.
+const LOOKED_INTO: usize = 20;
 
 type Replay = Connection<cs_transport::LoopbackEndpoint>;
 
@@ -98,123 +103,250 @@ fn host_frames(frames: Vec<cs_proto48::demo::DemoFrame>) -> Vec<HostFrame> {
     hosts
 }
 
-/// `kbutton_t`: held, pressed in this frame, let go in this frame.
+/// `kbutton_t`: held, pressed in this frame, let go in this frame; the two keys that hold it.
 #[derive(Default, Clone, Copy)]
-struct Key(bool, bool, bool);
+struct Key(bool, bool, bool, [i32; 2]);
+
+impl Key {
+    /// `KeyDown` and `KeyUp` with the number behind the command.
+    fn press(&mut self, down: bool, number: Option<i32>) {
+        let at = |keys: &[i32; 2], key| keys.iter().position(|k| *k == key);
+        if down {
+            let number = number.unwrap_or(-1);
+            if let (None, Some(free)) = (at(&self.3, number), at(&self.3, 0)) {
+                self.3[free] = number;
+                self.1 |= !self.0;
+                self.0 = true;
+            }
+        } else if let Some(number) = number {
+            if let Some(held) = at(&self.3, number) {
+                self.3[held] = 0;
+                if self.3 == [0; 2] && self.0 {
+                    (self.0, self.2) = (false, true);
+                }
+            }
+        } else {
+            *self = Self(false, false, true, [0; 2]);
+        }
+    }
+}
+
+/// The action keys with their buttons (`IN_*`), 0 for those that have none.
+const KEYS: [(&str, u16); 19] = [
+    ("attack", 0x1),
+    ("jump", 0x2),
+    ("duck", 0x4),
+    ("forward", 0x8),
+    ("back", 0x10),
+    ("use", 0x20),
+    ("left", 0x80),
+    ("right", 0x100),
+    ("moveleft", 0x200),
+    ("moveright", 0x400),
+    ("attack2", 0x800),
+    ("reload", 0x2000),
+    ("alt1", 0x4000),
+    ("score", 0x8000),
+    ("speed", 0),
+    ("strafe", 0),
+    ("klook", 0),
+    ("moveup", 0),
+    ("movedown", 0),
+];
+const ATTACK: usize = 0;
 
 /// The command of every frame. Only frames with a packet have theirs in the demo; between them it
 /// is put together from the key lines, the view angles and the times, which every frame has, the
-/// way client.dll does (`CL_KeyState`, `CL_CreateMove`, `CL_ButtonBits`). Also how many are put
-/// together, and in how many frames with a recorded command the rule gives another one.
-fn commands(hosts: &[HostFrame]) -> (Vec<Option<GoldSrcUserCmd>>, usize, usize) {
-    const KEYS: [(&str, u16); 12] = [
-        ("attack", 0x1),
-        ("jump", 0x2),
-        ("duck", 0x4),
-        ("forward", 0x8),
-        ("back", 0x10),
-        ("use", 0x20),
-        ("left", 0x80),
-        ("right", 0x100),
-        ("moveleft", 0x200),
-        ("moveright", 0x400),
-        ("attack2", 0x800),
-        ("reload", 0x2000),
-    ];
-    let recorded: Vec<Option<GoldSrcUserCmd>> = (0..hosts.len())
-        .map(|n| Some(command(&hosts.get(n + 1)?.packets.first()?.info.cmd)))
-        .collect();
-    // A command counts the whole milliseconds that have gone by. Where in one the demo begins is
-    // not in it; the recorded commands leave only one place.
-    let whole = |n: usize, part: f64| (hosts[n].time * 1000.0 + part).floor();
-    let wrong = |part: f64| {
-        let known = recorded.iter().enumerate().skip(1);
-        known
-            .filter_map(|(n, c)| Some((n, f64::from(c.as_ref()?.msec))))
-            .filter(|&(n, msec)| whole(n, part) - whole(n - 1, part) != msec)
-            .count()
-    };
-    let fit = (0..1000)
-        .map(|i| f64::from(i) / 1000.0)
-        .min_by_key(|&part| wrong(part))
-        .expect("a share");
+/// way client.dll does (`CL_KeyState`, `CL_CreateMove`, `CL_ButtonBits`, `CHudAmmo::Think`).
+struct Commands {
+    recorded: Vec<Option<GoldSrcUserCmd>>,
+    /// The share of a millisecond the first command begins with.
+    fit: f64,
+    keys: [Key; KEYS.len()],
+    menu: WeaponMenu,
+    last: Option<GoldSrcUserCmd>,
+    /// How many are put together.
+    made_up: usize,
+    /// The frames with a recorded command for which the rule gives another one.
+    off: Vec<String>,
+}
 
-    let mut keys = [Key::default(); KEYS.len()];
-    let mut last: Option<GoldSrcUserCmd> = None;
-    let (mut made_up, mut off) = (0, 0);
-    let mut all = Vec::new();
-    for n in 0..hosts.len() {
+impl Commands {
+    fn new(hosts: &[HostFrame]) -> Self {
+        let recorded: Vec<Option<GoldSrcUserCmd>> = (0..hosts.len())
+            .map(|n| Some(command(&hosts.get(n + 1)?.packets.first()?.info.cmd)))
+            .collect();
+        // A command counts the whole milliseconds that have gone by. Where in one the demo begins
+        // is not in it; the recorded commands leave only one place.
+        let wrong = |part: f64| {
+            let known = recorded.iter().enumerate().skip(1);
+            known
+                .filter_map(|(n, c)| Some((n, c.as_ref()?.msec)))
+                .filter(|&(n, msec)| msec_of(hosts, n, part) != msec)
+                .count()
+        };
+        let fit = (0..1000)
+            .map(|i| f64::from(i) / 1000.0)
+            .min_by_key(|&part| wrong(part))
+            .expect("a share");
+        Self {
+            recorded,
+            fit,
+            keys: Default::default(),
+            menu: WeaponMenu::default(),
+            last: None,
+            made_up: 0,
+            off: Vec::new(),
+        }
+    }
+
+    /// The first frame, from `first` on, whose command is not known.
+    fn end(&self, first: usize) -> usize {
+        let last = self.recorded.iter().rposition(Option::is_some);
+        last.expect("a command").max(first) + 1
+    }
+
+    /// The command of frame `n`, before which `conn` has everything of the frames before.
+    fn next(&mut self, n: usize, hosts: &[HostFrame], conn: &Replay) -> Option<GoldSrcUserCmd> {
+        let hud = &conn.fx.hud;
+        let bits = conn.client_data.as_ref().map_or(0, |cd| cd.weapons);
         for line in &hosts[n].keys {
-            let (down, name) = line.split_at(1);
-            let name = name.split(' ').next().unwrap_or("");
-            if let Some(k) = KEYS.iter().position(|k| k.0 == name) {
-                match down {
-                    "+" => (keys[k].0, keys[k].1) = (true, true),
-                    "-" => (keys[k].0, keys[k].2) = (false, true),
-                    _ => {}
+            let mut words = line.split(' ');
+            let name = words.next().unwrap_or("");
+            // The owner of the recordings has `hud_fastswitch 0`.
+            match name {
+                "invnext" | "invprev" => {
+                    self.menu.cycle(hud, bits, name == "invnext", 0.0);
                 }
+                "cancelselect" => {
+                    self.menu.cancel();
+                }
+                _ => {}
+            }
+            if let Some(slot) = name.strip_prefix("slot").and_then(|s| s.parse().ok()) {
+                self.menu.on_slot(hud, bits, slot, 0.0);
+            }
+            let Some((down, name)) = name.split_at_checked(1) else {
+                continue;
+            };
+            if let Some(k) = KEYS.iter().position(|k| k.0 == name) {
+                let number = words.next().and_then(|n| n.parse().ok());
+                self.keys[k].press(down == "+", number);
             }
         }
-        let share = |name: &str| {
-            let k = KEYS.iter().position(|k| k.0 == name).expect("a key");
-            match keys[k] {
-                Key(true, false, _) => 1.0,
-                Key(true, true, false) => 0.5,
-                Key(true, true, true) => 0.75,
-                Key(false, true, true) => 0.25,
-                Key(false, ..) => 0.0,
-            }
-        };
-        let (forward, side) = (
-            400.0 * (share("forward") - share("back")),
-            400.0 * (share("moveright") - share("moveleft")),
-        );
-        let buttons = KEYS
-            .iter()
-            .zip(&keys)
-            .filter(|(_, k)| k.0 || k.1)
-            .fold(0, |b, (k, _)| b | k.1);
-        let maxspeed = 250.0f32;
-        let length = f32::hypot(forward, side);
-        let scale = if length > maxspeed {
-            maxspeed / length
-        } else {
-            1.0
-        };
-        keys.iter_mut().for_each(|k| (k.1, k.2) = (false, false));
+        let attack = self.keys[ATTACK].0 || self.keys[ATTACK].1;
+        let mut weaponselect = 0;
+        if let Some(step) = self.menu.think(hud, bits, attack) {
+            weaponselect = step.weaponselect;
+            let key = &mut self.keys[ATTACK];
+            (key.0, key.1, key.2) = (false, false, false);
+        }
 
-        let next = recorded[n..].iter().flatten().next();
-        let made = last.as_ref().zip(next).map(|(last, next)| GoldSrcUserCmd {
-            msec: if n == 0 {
-                0
-            } else {
-                (whole(n, fit) - whole(n - 1, fit)) as u8
-            },
-            viewangles: match &hosts.get(n + 1).and_then(|h| h.client_data.as_ref()) {
-                Some(cd) if last.viewangles != next.viewangles => cd.viewangles,
-                _ => last.viewangles,
-            },
-            forwardmove: forward * scale,
-            sidemove: side * scale,
-            buttons,
-            impulse: 0,
-            weaponselect: 0,
-            ..last.clone()
+        let key = |name: &str| {
+            let k = KEYS.iter().position(|k| k.0 == name).expect("a key");
+            self.keys[k]
+        };
+        let share = |name: &str| match key(name) {
+            Key(true, false, false, _) => 1.0,
+            Key(true, true, false, _) => 0.5,
+            Key(true, true, true, _) => 0.75,
+            Key(false, true, true, _) => 0.25,
+            Key(..) => 0.0,
+        };
+        let mut wish = Vec3::new(
+            400.0 * share("forward") - 400.0 * share("back"),
+            400.0 * share("moveright") - 400.0 * share("moveleft"),
+            320.0 * share("moveup") - 320.0 * share("movedown"),
+        );
+        if key("strafe").0 {
+            wish.y += 400.0 * share("right") - 400.0 * share("left");
+        }
+        if key("klook").0 {
+            wish.x = 0.0;
+        }
+        let max = conn.client_data.as_ref().map_or(0.0, |cd| cd.maxspeed);
+        if max != 0.0 && wish.length() > max {
+            wish *= max / wish.length();
+        }
+        if key("speed").0 {
+            wish *= 0.52;
+        }
+        let mut buttons = 0;
+        for ((name, bit), key) in KEYS.iter().zip(&self.keys) {
+            // A tap of a key that moves or turns is used up before the buttons are asked for.
+            let moves = matches!(
+                *name,
+                "forward" | "back" | "left" | "right" | "moveleft" | "moveright"
+            );
+            if key.0 || key.1 && !moves {
+                buttons |= bit;
+            }
+        }
+        // The owner has `joystick 1`.
+        if wish.x != 0.0 {
+            buttons |= if wish.x > 0.0 { 0x8 } else { 0x10 };
+        }
+        if hud.health == 0 || hud.intermission {
+            buttons |= 0x8000;
+        }
+        self.keys
+            .iter_mut()
+            .for_each(|k| (k.1, k.2) = (false, false));
+
+        let next = self.recorded[n..].iter().flatten().next();
+        let made = self.last.as_ref().zip(next).map(|(last, next)| {
+            let data = hosts.get(n + 1).and_then(|h| h.client_data.as_ref());
+            GoldSrcUserCmd {
+                msec: if n == 0 {
+                    0
+                } else {
+                    msec_of(hosts, n, self.fit)
+                },
+                viewangles: match data {
+                    Some(cd) if last.viewangles != next.viewangles => cd.viewangles,
+                    _ => last.viewangles,
+                },
+                forwardmove: wish.x,
+                sidemove: wish.y,
+                upmove: wish.z,
+                buttons,
+                impulse: 0,
+                weaponselect,
+                ..last.clone()
+            }
         });
-        if let (Some(made), Some(real)) = (&made, &recorded[n]) {
-            let close = |a: f32, b: f32| (a - b).abs() < 0.001;
+        let real = self.recorded[n].clone();
+        if let (Some(made), Some(real)) = (&made, &real) {
+            let moves = |c: &GoldSrcUserCmd| Vec3::new(c.forwardmove, c.sidemove, c.upmove);
             let same = made.msec == real.msec
                 && (made.viewangles - real.viewangles).length() < 0.001
-                && close(made.forwardmove, real.forwardmove)
-                && close(made.sidemove, real.sidemove)
-                && made.buttons == real.buttons;
-            off += usize::from(!same);
+                && (moves(made) - moves(real)).length() < 0.001
+                && (made.buttons, made.weaponselect) == (real.buttons, real.weaponselect);
+            if !same {
+                let words = |c: &GoldSrcUserCmd| {
+                    format!(
+                        "{} ms {} move {} buttons {:#x} weapon {}",
+                        c.msec,
+                        c.viewangles,
+                        moves(c),
+                        c.buttons,
+                        c.weaponselect
+                    )
+                };
+                self.off
+                    .push(format!("    {n}: {} recorded {}", words(made), words(real)));
+            }
         }
-        made_up += usize::from(recorded[n].is_none() && made.is_some());
-        last = recorded[n].clone().or(last);
-        all.push(recorded[n].clone().or(made));
+        self.made_up += usize::from(real.is_none() && made.is_some());
+        self.last = real.clone().or(self.last.take());
+        real.or(made)
     }
-    (all, made_up, off)
+}
+
+/// The length of the command of frame `n`.
+fn msec_of(hosts: &[HostFrame], n: usize, part: f64) -> u8 {
+    let whole = |n: usize| (hosts[n].time * 1000.0 + part).floor();
+    (whole(n) - whole(n - 1)) as u8
 }
 
 /// The engine's random numbers choose between the sounds of a foot and between the animations of
@@ -380,16 +512,17 @@ fn replay(name: &str, bytes: &[u8], vfs: &Vfs, faults: &mut Vec<String>) {
     conn.enter_game(1.0);
     conn.set_world_collision(Some(world));
 
-    let (commands, made_up, wrong_commands) = commands(&hosts);
+    let mut commands = Commands::new(&hosts);
     let first = hosts.iter().position(|h| !h.packets.is_empty());
     let first = first.expect("a packet");
     let from = first + START;
-    let end = (first..hosts.len())
-        .find(|&n| commands[n].is_none())
-        .expect("a last command");
+    let end = commands.end(first);
     conn.start_recording("cstrike");
+    // Walked up before the recording began.
+    let ground = hosts[first].packets[0].info.ref_params.idealpitch;
+    conn.predict.set_idealpitch(ground);
 
-    const NAMES: [&str; 9] = [
+    const NAMES: [&str; 10] = [
         "simorg",
         "simorg of the dead and of observers",
         "simvel",
@@ -399,6 +532,7 @@ fn replay(name: &str, bytes: &[u8], vfs: &Vfs, faults: &mut Vec<String>) {
         "view angles",
         "client data origin",
         "client data fov",
+        "ideal pitch",
     ];
     let mut tallies: [Tally; NAMES.len()] = Default::default();
     let mut answers = Answers::default();
@@ -436,9 +570,11 @@ fn replay(name: &str, bytes: &[u8], vfs: &Vfs, faults: &mut Vec<String>) {
             // that comes back to life is turned by the server.
             if !*moved {
                 tallies[6].add(n, *view, r.viewangles);
+                let pitch = |p: f32| Vec3::new(p, 0.0, 0.0);
+                tallies[9].add(n, pitch(p.idealpitch), pitch(r.idealpitch));
             }
         }
-        let cmd = commands[n].clone();
+        let cmd = commands.next(n, &hosts, &conn);
         let angles = cmd.as_ref().map_or(Vec3::ZERO, |c| c.viewangles);
         if let Some(cmd) = cmd {
             conn.queue_cmd(cmd);
@@ -483,7 +619,9 @@ fn replay(name: &str, bytes: &[u8], vfs: &Vfs, faults: &mut Vec<String>) {
                     std::mem::replace(&mut chan.incoming_acknowledged, chan.outgoing_sequence - 2);
                 let newest = std::mem::replace(&mut conn.frames.parsecount, sequence);
                 let run = std::mem::replace(&mut conn.predict, unrun);
-                if after.is_some_and(|cd| is_rounding(&mut conn, now, cd.origin)) {
+                if answers.other.len() < LOOKED_INTO
+                    && after.is_some_and(|cd| is_rounding(&mut conn, now, cd.origin))
+                {
                     answers.rounded += 1;
                 } else {
                     answers.other.push((n, error));
@@ -549,14 +687,19 @@ fn replay(name: &str, bytes: &[u8], vfs: &Vfs, faults: &mut Vec<String>) {
         }
     }
 
+    let Commands { made_up, off, .. } = &commands;
     println!(
         "{name} {map}: frames {} to {}, {made_up} commands put together",
         from + 1,
         end - 1
     );
     println!(
-        "  put together otherwise than recorded: {wrong_commands}, clock off by {clock_off:.6}"
+        "  put together otherwise than recorded: {}, clock off by {clock_off:.6}",
+        off.len()
     );
+    for line in off.iter().take(12) {
+        println!("{line}");
+    }
     let Answers {
         near,
         rounded,
@@ -604,7 +747,7 @@ fn replay(name: &str, bytes: &[u8], vfs: &Vfs, faults: &mut Vec<String>) {
             _ => check(t.equal == t.frames, what),
         }
         check(
-            i < 2 || t.frames > 0 || (i == 6 && tallies[1].frames > 0),
+            i < 2 || t.frames > 0 || (matches!(i, 6 | 9) && tallies[1].frames > 0),
             what,
         );
     }

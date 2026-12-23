@@ -57,6 +57,10 @@ pub trait ResourceFiles: Send {
     fn exists(&self, path: &str) -> bool;
     /// The md5 of the file, `None` when it does not exist.
     fn md5(&self, path: &str) -> Option<[u8; 16]>;
+    /// The bytes of a text file of the game, `None` when it does not exist.
+    fn read(&self, _path: &str) -> Option<Vec<u8>> {
+        None
+    }
     /// Bounding box of a studio model, `None` when the file is missing.
     fn studio_bounds(&self, _path: &str) -> Option<([f32; 3], [f32; 3])> {
         None

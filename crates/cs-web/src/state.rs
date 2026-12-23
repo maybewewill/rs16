@@ -279,6 +279,8 @@ pub enum ShellStuffAction {
     Cd(Vec<String>),
     StopSound,
     Echo(String),
+    /// A command of the client DLL, fit for `execute_script`.
+    Client(String),
 }
 
 /// Allowlisted `svc_stufftext` commands handled by the shell without re-parsing through `execute_script`.
@@ -322,7 +324,12 @@ pub fn classify_shell_command(cmd: &ConsoleCommand) -> Option<ShellStuffAction> 
                 Some(ShellStuffAction::PlaySound(sample.to_string()))
             }
         }
-        _ => None,
+        _ => {
+            let name = cs_cvar::client_dll_command(&cmd.name)?;
+            let number = cmd.args.first().and_then(|arg| arg.parse::<i32>().ok());
+            let line = number.map_or_else(|| name.clone(), |n| format!("{name} {n}"));
+            Some(ShellStuffAction::Client(line))
+        }
     }
 }
 
@@ -503,7 +510,6 @@ pub struct WebClientState {
     scoreboard_toggled: bool,
     motd_shown: bool,
     was_modal_open: bool,
-    buy_scripts_synced: bool,
     pub hud_anim: HudAnimState,
     time_sec: f32,
     pub mod_transfer: ClientModTransfer,
@@ -637,7 +643,6 @@ impl WebClientState {
             scoreboard_toggled: false,
             motd_shown: false,
             was_modal_open: true,
-            buy_scripts_synced: false,
             hud_anim: HudAnimState::default(),
             time_sec: 0.0,
             mod_transfer: ClientModTransfer::default(),
@@ -1266,7 +1271,6 @@ impl WebClientState {
         self.overview_tex = None;
         self.overview_map_name.clear();
         self.scoreboard_toggled = false;
-        self.buy_scripts_synced = false;
         self.menu_ui.visible = false;
         self.console_ui.open = false;
         self.options_ui.open = false;
@@ -1422,7 +1426,6 @@ impl WebClientState {
         self.overview_tex = None;
         self.overview_map_name.clear();
         self.scoreboard_toggled = false;
-        self.buy_scripts_synced = false;
         self.menu_ui.visible = true;
         self.cvars.set_forward_unknown(false);
         self.input.clear_held();
@@ -2709,6 +2712,10 @@ impl WebClientState {
                     self.queued_audio.push(WebAudioEvent::StopAll);
                 }
                 Some(ShellStuffAction::Echo(text)) => self.cvars.info(text),
+                Some(ShellStuffAction::Client(line)) => {
+                    let actions = self.cvars.execute_script(&line);
+                    self.process_actions(actions);
+                }
                 None => {}
             }
         }
@@ -3053,25 +3060,6 @@ impl WebClientState {
             self.cvars.info(line);
         }
 
-        // Sync retail `autobuy.txt` / `rebuy.txt` once upon reaching `ConnState::InGame`.
-        if self.is_in_game() && !self.buy_scripts_synced {
-            self.buy_scripts_synced = true;
-            if let Some(vfs) = self.vfs.clone() {
-                if let Ok(text) = vfs.read_string_lossy("autobuy.txt") {
-                    let tokens = parse_buy_script_file(&text);
-                    if !tokens.is_empty() {
-                        self.send_stringcmd(&format!("cl_setautobuy {}", tokens.join(" ")));
-                    }
-                }
-                if let Ok(text) = vfs.read_string_lossy("rebuy.txt") {
-                    let tokens = parse_buy_script_file(&text);
-                    if !tokens.is_empty() {
-                        self.send_stringcmd(&format!("cl_setrebuy {}", tokens.join(" ")));
-                    }
-                }
-            }
-        }
-
         let server_map = match &self.session {
             SessionMode::Idle => None,
             SessionMode::Local { game } => game
@@ -3092,7 +3080,7 @@ impl WebClientState {
         };
 
         let sess_now = self.session_time();
-        let default_fov = self.cvars.get_f32("default_fov").clamp(60.0, 120.0);
+        let default_fov = finite_or(self.cvars.get_f32("default_fov"), 90.0);
         let corpsestay = {
             let v = self.cvars.get_f32("cl_corpsestay");
             if v.is_finite() { v.max(0.0) } else { 600.0 }
@@ -3136,7 +3124,6 @@ impl WebClientState {
             ),
             widescreen_yfov: self.cvars.get_bool("gl_widescreen_yfov"),
             picture_size: [self.picture_size.0 as i32, self.picture_size.1 as i32],
-            idealpitch: 0.0,
             trace_glow: self.cvars.get_bool("r_traceglow"),
             third_person: self.third_cam.third_person,
             default_fov,
@@ -3216,7 +3203,7 @@ impl WebClientState {
         // Update zoom sensitivity multiplier from active FOV (`zoom_sensitivity_ratio`) and
         // clamp `spec_pip` per retail `CHudSpectator::CheckSettings`.
         if let Some(fv) = &built_view {
-            let base_fov = finite_or(fv.fov, default_fov).clamp(10.0, 120.0);
+            let base_fov = fv.hud_fov as f32;
             let zoom_ratio = finite_or(self.cvars.get_f32("zoom_sensitivity_ratio"), 1.2).max(0.0);
             self.mouse_sens_scale = if default_fov > 1.0 && (base_fov - default_fov).abs() > 1e-4 {
                 (base_fov / default_fov) * zoom_ratio
@@ -4560,7 +4547,7 @@ impl WebClientState {
         let local_slot = self.local_slot();
 
         if let Some(fv) = r.view {
-            let scoped = fv.fov.is_finite() && fv.fov > 0.0 && fv.fov <= 40.0;
+            let scoped = fv.hud_fov < 45;
             let alive = fv.alive;
             let observer_mode = fv.observer_mode;
             let show_scores =
@@ -4703,7 +4690,7 @@ impl WebClientState {
                 && wid != 0
                 && hud_vis.crosshair
                 && !scoped
-                && should_draw_dynamic_crosshair(fv.fov, wid)
+                && should_draw_dynamic_crosshair(fv.hud_fov, wid)
             {
                 let ch_inputs = CrosshairInputs {
                     weapon_id: wid,
@@ -5632,20 +5619,6 @@ fn vgui_menu_select_command(menu_id: u8, n: u8) -> String {
         3 | 26 => format!("joinclass {n}"),
         _ => format!("menuselect {n}"),
     }
-}
-
-/// Parse retail `cstrike/autobuy.txt` or `cstrike/rebuy.txt` into ordered tokens.
-pub fn parse_buy_script_file(text: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    for raw_line in text.lines() {
-        let code = raw_line.split("//").next().unwrap_or("").trim();
-        for tok in code.split_whitespace() {
-            if !tok.is_empty() {
-                tokens.push(tok.to_string());
-            }
-        }
-    }
-    tokens
 }
 
 fn quote_chat(text: &str) -> String {
@@ -6923,6 +6896,7 @@ mod tests {
             mk("play", &["/etc/passwd"]),
             mk("play", &["ok.wav;quit"]),
             mk("spk", &["a", "b"]),
+            mk("+voicerecord", &[]),
         ] {
             assert_eq!(
                 classify_shell_command(&blocked),
@@ -6930,6 +6904,11 @@ mod tests {
                 "stufftext command must be blocked: {blocked:?}"
             );
         }
+
+        assert_eq!(
+            classify_shell_command(&mk("+attack", &["241; quit"])),
+            Some(ShellStuffAction::Client("+attack".into()))
+        );
 
         // 2. Shell execution path handles allowed commands and enforces FCVAR_PRIVILEGED / FILTERABLE.
         let mut st = WebClientState::default();

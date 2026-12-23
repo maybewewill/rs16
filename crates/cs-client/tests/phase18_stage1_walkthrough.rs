@@ -933,7 +933,7 @@ fn step4_silencers_and_scopes() {
     assert!(last_fv.fov <= 40.0, "AWP zoom 1 activates sniper_scope");
     assert!(last_fv.viewmodel.is_none(), "AWP zoom must hide viewmodel");
     assert!(
-        !should_draw_dynamic_crosshair(last_fv.fov, 18),
+        !should_draw_dynamic_crosshair(last_fv.hud_fov, 18),
         "AWP zoom must hide regular crosshair"
     );
 
@@ -953,7 +953,7 @@ fn step4_silencers_and_scopes() {
         last_fv.fov
     );
     assert!(last_fv.viewmodel.is_none());
-    assert!(!should_draw_dynamic_crosshair(last_fv.fov, 18));
+    assert!(!should_draw_dynamic_crosshair(last_fv.hud_fov, 18));
 
     // 4. AUG zoom: 55° WITHOUT black sniper scope overlay, normal crosshair STILL visible!
     game.connection_mut().execute_local("aug");
@@ -984,7 +984,7 @@ fn step4_silencers_and_scopes() {
         "AUG 55 deg zoom must NOT activate black sniper_scope overlay"
     );
     assert!(
-        should_draw_dynamic_crosshair(last_fv.fov, 8),
+        should_draw_dynamic_crosshair(last_fv.hud_fov, 8),
         "AUG 55 deg zoom MUST keep normal crosshair visible"
     );
 }

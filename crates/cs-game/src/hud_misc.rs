@@ -247,6 +247,8 @@ pub(crate) fn client_command(
             else {
                 return false;
             };
+            // `HandleBuyAliasCommands` was asked first and wrote the loadout down.
+            crate::buy::snapshot_rebuy(g, slot);
             radio_choice(g, eng, slot, group, choice);
         }
     }

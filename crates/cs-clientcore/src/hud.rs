@@ -629,6 +629,14 @@ impl StatusBar {
     }
 }
 
+pub const HIDEHUD_WEAPONS: u8 = 1 << 0;
+pub const HIDEHUD_FLASHLIGHT: u8 = 1 << 1;
+pub const HIDEHUD_ALL: u8 = 1 << 2;
+pub const HIDEHUD_HEALTH: u8 = 1 << 3;
+pub const HIDEHUD_TIMER: u8 = 1 << 4;
+pub const HIDEHUD_MONEY: u8 = 1 << 5;
+pub const HIDEHUD_CROSSHAIR: u8 = 1 << 6;
+
 /// Everything the HUD shows, as the server's messages left it.
 #[derive(Debug, Clone)]
 pub struct HudState {
@@ -667,6 +675,7 @@ pub struct HudState {
     pub weapons: BTreeMap<u8, WeaponInfo>,
     /// `WeapPickup`, `AmmoPickup` and `ItemPickup` in the order they came, for the pickup history.
     pub pickups: VecDeque<PickupKind>,
+    /// `SetFOV`; in a demo what the recording client had. 0 is `default_fov`.
     pub fov: u8,
     /// `HideWeapon`: the `HIDEHUD_*` bits.
     pub hidden: u8,
@@ -779,6 +788,10 @@ pub struct HudState {
     pub unknown_total: u64,
     /// `InitHUD` arrived (the server's sign-on messages start with it).
     pub initialized: bool,
+    /// The server has the list of `autobuy.txt` (`rebuy.txt`): cleared by `InitHUD`, so that the
+    /// next `autobuy` (`rebuy`) sends it.
+    pub autobuy_list_sent: bool,
+    pub rebuy_list_sent: bool,
     pub hud_resets: u32,
     /// `gHUD.m_iIntermission`: `svc_intermission` arrived (the map is over); reset by the next
     /// `svc_serverinfo` with the rest of the HUD.
@@ -885,6 +898,8 @@ impl Default for HudState {
             unknown_messages: VecDeque::new(),
             unknown_total: 0,
             initialized: false,
+            autobuy_list_sent: true,
+            rebuy_list_sent: true,
             hud_resets: 0,
             intermission: false,
             shadow_index: 0,
@@ -981,6 +996,16 @@ fn decode_director_text_message(bytes: &[u8], now: f64) -> Option<TeTextMessage>
 }
 
 impl HudState {
+    /// `gHUD.m_iFOV` (client.dll `0x10051be0`, `0x100545a0`): the scope, the crosshair, the gun and
+    /// the mouse follow it at once, the picture of the world one frame later.
+    pub fn field_of_view(&self, default_fov: f32) -> i32 {
+        match (self.fov, default_fov as i32) {
+            (0, 0) => 90,
+            (0, default) => default,
+            (fov, _) => i32::from(fov),
+        }
+    }
+
     /// The scoreboard row of a player; a new one is dead once the server has sent `InitHUD`.
     fn player_row(&mut self, number: u8) -> &mut PlayerScore {
         let attrib = u8::from(self.initialized);
@@ -1677,6 +1702,8 @@ impl HudState {
             }
             CsUserMsg::InitHud => {
                 self.initialized = true;
+                self.autobuy_list_sent = false;
+                self.rebuy_list_sent = false;
                 // client.dll 0x1005cbf0: nothing blinks, and all are dead until `ScoreAttrib`.
                 self.player_blinks.clear();
                 self.bomb_blink = Blink::default();

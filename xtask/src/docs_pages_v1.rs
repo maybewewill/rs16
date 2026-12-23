@@ -1347,7 +1347,7 @@ exec training.cfg // Recursive exec protected against cycles up to depth 16"#,
     let autobuy_cfg = render_single_code(
         Lang::Cfg,
         "cstrike/autobuy.txt & cstrike/rebuy.txt Priority Scripts",
-        r#"// cstrike/autobuy.txt — parsed into `cl_setautobuy` on join (F1 default bind)
+        r#"// cstrike/autobuy.txt — sent as `cl_setautobuy` by the first `autobuy` of a map (F1)
 // First affordable primary weapon in order is purchased, followed by armor & gear:
 m4a1
 ak47
@@ -1361,7 +1361,7 @@ hegren
 flash
 sgren
 
-// cstrike/rebuy.txt — parsed into `cl_setrebuy` on join (F2 default bind)
+// cstrike/rebuy.txt — sent as `cl_setrebuy` by the first `rebuy` of a map (F2)
 PrimaryWeapon
 PrimaryAmmo
 SecondaryWeapon
@@ -1623,7 +1623,7 @@ bind "f8" "ng_toggle""#,
 
 <section class="doc-section" id="autobuy-rebuy">
   <h2>3. <code>autobuy.txt</code> &amp; <code>rebuy.txt</code> Weapon Scripts</h2>
-  <p>Parsed on join (stripping <code>//</code> comments and blank lines) and sent via <code>cl_setautobuy</code> and <code>cl_setrebuy</code>:</p>
+  <p>The first <code>autobuy</code> or <code>rebuy</code> after joining a map sends the list (<code>//</code> comments left out) with <code>cl_setautobuy</code> or <code>cl_setrebuy</code>, and the server buys from it at once. Every later one is the short <code>cl_autobuy</code> or <code>cl_rebuy</code>:</p>
   {autobuy_cfg}
 </section>
 

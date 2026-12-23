@@ -18,6 +18,7 @@ use cs_proto48::messages::{
 use cs_proto48::usermsg::CsUserMsg;
 use glam::Vec3;
 
+use crate::commands::{FilteredCommands, stufftext_allowed};
 use crate::connection::ViewAngleUpdate;
 use crate::cvars::ClientCvars;
 use crate::events::{FiredEvent, FxEnv, watched_player};
@@ -27,6 +28,7 @@ use crate::precache::PrecacheTables;
 use crate::predict::PredictedSound;
 use crate::sound::{SoundCommand, SoundStart};
 use crate::tempents::{FxWorld, NoWorld};
+use crate::weapons_predict::DEFAULT_FOV;
 
 const KEYFRAME_INTERVAL_SECS: f64 = 2.0;
 const MAX_DEMO_CONSOLE_LINES: usize = 256;
@@ -577,7 +579,9 @@ struct DemoSnapshotState {
     /// The last recorded client data as the HUD took it.
     hud_client_data: Option<HudClientData>,
     /// The zoom of the recording client (`Demo_ReadBuffer` kind 1).
-    zoom: Option<f32>,
+    zoom: f32,
+    /// `scr_fov`: the field of view of the picture of the world.
+    view_fov: f32,
     /// The cameras of the last network messages, newest first.
     cameras: VecDeque<RecordedCamera>,
     /// Where the gun was drawn last: it stays there while two cameras are not yet known.
@@ -688,7 +692,8 @@ impl Default for DemoSnapshotState {
             latest_cmd: None,
             demo_client_data: None,
             hud_client_data: None,
-            zoom: None,
+            zoom: 0.0,
+            view_fov: DEFAULT_FOV,
             cameras: VecDeque::new(),
             gun_origin: Vec3::ZERO,
             gun_model: 0,
@@ -719,7 +724,7 @@ pub struct DemoPlayer {
     total_duration: f64,
     console_lines: VecDeque<String>,
     /// Recorded console commands the client has yet to run.
-    commands: Vec<String>,
+    commands: FilteredCommands,
     /// The client data of a recorded frame was read since the last question.
     client_data_read: bool,
     pending_view_angles: Vec<ViewAngleUpdate>,
@@ -824,7 +829,7 @@ impl DemoPlayer {
             speed: 1.0,
             total_duration: max_t,
             console_lines: VecDeque::new(),
-            commands: Vec::new(),
+            commands: FilteredCommands::default(),
             client_data_read: false,
             pending_view_angles: Vec::new(),
             timedemo_mode: false,
@@ -1307,7 +1312,7 @@ impl DemoPlayer {
             }
             DemoFrameData::ConsoleCommand(cmd) => {
                 if record_lines {
-                    self.commands.push(cmd.clone());
+                    self.send_text(&format!("{cmd}\n"));
                 }
             }
             DemoFrameData::ClientData(cd) => {
@@ -1316,6 +1321,10 @@ impl DemoPlayer {
                 let mode = self.state.client_data.as_ref().map_or(0, |d| d.iuser1);
                 self.state.hud_client_data = Some(HudClientData::new(cd.weapon_bits as u32, mode));
                 self.state.view_angles = Some(cd.viewangles);
+                // The HUD thinks (client.dll `0x100545a0`) and takes the recorded zoom.
+                self.state.fx.hud.fov = self.state.zoom as u8;
+                let default_fov = self.cvars.float("default_fov");
+                self.state.view_fov = self.state.fx.hud.field_of_view(default_fov) as f32;
             }
             DemoFrameData::WeaponAnim { anim, body } => {
                 let msg = SvcMessage::WeaponAnim {
@@ -1404,7 +1413,7 @@ impl DemoPlayer {
                     && i32::from_le_bytes(*kind) == 1
                     && let Some(zoom) = rest.first_chunk::<4>()
                 {
-                    self.state.zoom = Some(f32::from_le_bytes(*zoom)).filter(|z| z.is_finite());
+                    self.state.zoom = f32::from_le_bytes(*zoom);
                 }
             }
             DemoFrameData::DemoStart | DemoFrameData::NextSection => {}
@@ -1458,6 +1467,9 @@ impl DemoPlayer {
                 self.state.view_entity = None;
                 self.state.gun_model = 0;
                 self.state.server_info = Some(*info);
+            }
+            SvcMessage::StuffText(text) | SvcMessage::Exec(text) if record_lines => {
+                self.send_text(&text);
             }
             SvcMessage::SetView(ent) => {
                 let local_ent = self
@@ -1667,9 +1679,10 @@ impl DemoPlayer {
         self.state.simorg
     }
 
-    /// The zoom the recording client had, 0 without one.
-    pub fn recorded_zoom(&self) -> Option<f32> {
-        self.state.zoom
+    /// The field of view of the picture of the world. It follows the recorded client data, the
+    /// scope the server's message, which comes a frame earlier.
+    pub fn view_fov(&self) -> f32 {
+        self.state.view_fov
     }
 
     /// The time of the game (`cl.time`), which the HUD, the gun and the effects run on.
@@ -1683,9 +1696,19 @@ impl DemoPlayer {
         std::mem::take(&mut self.client_data_read)
     }
 
-    /// The recorded console commands reached since the last call.
-    pub fn take_commands(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.commands)
+    /// The next command of the recording, or of the server in it, that is due. A frame runs one.
+    pub fn next_command(&mut self) -> Option<String> {
+        self.commands.next_command()
+    }
+
+    /// `CL_ReadDemoMessage` (hw.dll `0x10199cc0`) and `svc_stufftext` (`0x101aa3e0`).
+    fn send_text(&mut self, text: &str) {
+        if !stufftext_allowed(text, self.cvars.float("cl_filterstuffcmd")) {
+            return;
+        }
+        if !self.commands.add(text) {
+            self.push_console_line("Cbuf_AddTextToBuffer: overflow".into());
+        }
     }
 
     pub fn take_console_lines(&mut self) -> Vec<String> {
@@ -1925,14 +1948,15 @@ mod tests {
             ],
         ]);
         p.advance(0.25);
-        assert_eq!(p.take_commands(), Vec::<String>::new(), "clock restarted");
+        assert_eq!(p.next_command(), None, "clock restarted");
         p.advance(0.25);
-        assert_eq!(p.take_commands(), Vec::<String>::new(), "at its very time");
+        assert_eq!(p.next_command(), None, "at its very time");
         p.advance(0.125);
-        assert_eq!(p.take_commands(), ["+attack"]);
+        assert_eq!(p.next_command().as_deref(), Some("+attack"));
+        assert_eq!(p.next_command(), None);
         assert!(!p.is_finished());
         p.advance(0.25);
-        assert_eq!(p.take_commands(), ["-attack"]);
+        assert_eq!(p.next_command().as_deref(), Some("-attack"));
         assert!(p.is_finished());
     }
 
@@ -1954,15 +1978,15 @@ mod tests {
         assert_eq!(p.current_time(), 0.0);
         assert_eq!(p.clock(), 0.375);
         p.advance(0.5);
-        assert!(p.take_commands().is_empty());
+        assert_eq!(p.next_command(), None);
         p.advance(0.125);
-        assert_eq!(p.take_commands(), ["first"]);
+        assert_eq!(p.next_command().as_deref(), Some("first"));
         assert_eq!(p.current_time(), 0.5, "the next section goes on from here");
         assert!(!p.is_finished());
         p.advance(0.25);
-        assert!(p.take_commands().is_empty());
+        assert_eq!(p.next_command(), None);
         p.advance(0.125);
-        assert_eq!(p.take_commands(), ["second"]);
+        assert_eq!(p.next_command().as_deref(), Some("second"));
         assert!(p.is_finished());
         assert_eq!(p.clock(), 1.375);
     }
@@ -2011,18 +2035,53 @@ mod tests {
         assert_eq!(RecordedCamera::at(&VecDeque::new(), 1.0), None);
     }
 
-    /// The gun a camera names is drawn from the next picture on.
+    /// The server's message puts the scope up; the world waits for the next recorded client data,
+    /// with which the HUD takes the zoom of the recording client.
     #[test]
-    fn the_recorded_gun_and_zoom_are_shown() {
+    fn the_scope_comes_before_the_view_zooms() {
         let zoom = |fov: f32| {
             let mut d = 1i32.to_le_bytes().to_vec();
             d.extend(fov.to_le_bytes());
             DemoFrameData::DemoBuffer(d)
         };
+        let data = || {
+            DemoFrameData::ClientData(DemoClientData {
+                origin: Vec3::ZERO,
+                viewangles: Vec3::ZERO,
+                weapon_bits: 0,
+                fov: 90.0,
+            })
+        };
         let mut p = player_of(vec![
             vec![next_section(9.0)],
             vec![
-                frame(0.0, zoom(40.0)),
+                frame(0.0, zoom(90.0)),
+                frame(0.0, data()),
+                message(0.0, 1.0, 0.0, 5),
+                message(0.0, 2.0, 0.0, 5),
+                message(0.25, 3.0, 0.0, 6),
+                frame(0.5, zoom(40.0)),
+                frame(0.5, data()),
+                command(5.0, "later"),
+                next_section(5.0),
+            ],
+        ]);
+        p.advance(0.125);
+        let zooms = |p: &DemoPlayer| (p.fx().hud.field_of_view(90.0), p.view_fov());
+        assert_eq!(zooms(&p), (90, 90.0));
+        p.advance(0.25);
+        p.state.fx.hud.fov = 40;
+        assert_eq!(zooms(&p), (40, 90.0));
+        p.advance(0.5);
+        assert_eq!(zooms(&p), (40, 40.0));
+    }
+
+    /// The gun a camera names is drawn from the next picture on.
+    #[test]
+    fn the_recorded_gun_is_shown() {
+        let mut p = player_of(vec![
+            vec![next_section(9.0)],
+            vec![
                 message(0.0, 1.0, 0.0, 5),
                 message(0.0, 2.0, 0.0, 5),
                 message(0.25, 3.0, 0.0, 6),
@@ -2031,9 +2090,7 @@ mod tests {
                 next_section(5.0),
             ],
         ]);
-        assert_eq!(p.recorded_zoom(), None);
         p.advance(0.125);
-        assert_eq!(p.recorded_zoom(), Some(40.0));
         p.advance(0.375);
         p.advance(0.25);
         let c = p.camera().unwrap();

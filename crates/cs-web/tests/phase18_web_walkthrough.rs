@@ -189,10 +189,12 @@ fn web_stage1_walkthrough_dust2_and_inferno() {
     step_web(&mut st, 4);
     st.exec_console("-attack2");
     let mut awp_fov = 90.0f32;
+    let mut awp_hud_fov = 90;
     let mut awp_vm_hidden = false;
     for _ in 0..25 {
         if let Some(fv) = st.step(0.01).view {
             awp_fov = fv.fov;
+            awp_hud_fov = fv.hud_fov;
             awp_vm_hidden = fv.viewmodel.is_none();
         }
         let _ = st.take_audio_events();
@@ -202,7 +204,7 @@ fn web_stage1_walkthrough_dust2_and_inferno() {
         "Browser AWP zoom must be 40 deg (got {awp_fov})"
     );
     assert!(awp_vm_hidden, "Browser AWP zoom must hide viewmodel");
-    assert!(!should_draw_dynamic_crosshair(awp_fov, 18));
+    assert!(!should_draw_dynamic_crosshair(awp_hud_fov, 18));
 
     st.exec_console("aug");
     step_web(&mut st, 120);
@@ -210,9 +212,11 @@ fn web_stage1_walkthrough_dust2_and_inferno() {
     step_web(&mut st, 4);
     st.exec_console("-attack2");
     let mut aug_fov = 90.0f32;
+    let mut aug_hud_fov = 90;
     for _ in 0..25 {
         if let Some(fv) = st.step(0.01).view {
             aug_fov = fv.fov;
+            aug_hud_fov = fv.hud_fov;
         }
         let _ = st.take_audio_events();
     }
@@ -224,7 +228,7 @@ fn web_stage1_walkthrough_dust2_and_inferno() {
         aug_fov > 40.0,
         "Browser AUG zoom must NOT activate black sniper scope"
     );
-    assert!(should_draw_dynamic_crosshair(aug_fov, 8));
+    assert!(should_draw_dynamic_crosshair(aug_hud_fov, 8));
 
     // 4. Footsteps: running produces Play2d local footsteps with ZERO Play3d occluded muffling; walking is silent.
     let _ = st.take_audio_events();

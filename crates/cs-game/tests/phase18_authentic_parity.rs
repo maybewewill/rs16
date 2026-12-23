@@ -298,7 +298,7 @@ fn buying_starts_half_a_second_after_the_spawn_and_complete_aliases() {
     assert_eq!(active_t, Some(WeaponId::Ak47), "B-4-2 buys an AK-47");
     assert_eq!(money_t, 16_000 - 2500);
 
-    // The same for a counter-terrorist in the freeze time, with `autobuy` (F1).
+    // The same for a counter-terrorist in the freeze time, with the list F1 sends.
     b.run(|game, eng| {
         game.damage_player(eng, 0, None, 500.0, cs_game::player::dmg::GENERIC);
         assert!(game.spawn_player(eng, 0, Team::Ct, 1));
@@ -306,7 +306,8 @@ fn buying_starts_half_a_second_after_the_spawn_and_complete_aliases() {
     });
     b.step(80);
     let (active_ct, money_ct) = b.run(|game, eng| {
-        game.client_command(eng, 0, &["autobuy".into()]);
+        let list = "m4a1 ak47 famas galil p90 mp5 primammo secammo defuser vesthelm vest";
+        game.client_command(eng, 0, &["cl_setautobuy".into(), list.into()]);
         let p = game.state().players[0].as_ref().unwrap();
         (p.active_item(), p.money)
     });
@@ -325,7 +326,7 @@ fn buying_starts_half_a_second_after_the_spawn_and_complete_aliases() {
             .test_zone_signals();
         game.state_mut().players[0].as_mut().unwrap().money = 16_000;
         game.client_command(eng, 0, &["nighthawk".into()]);
-        game.client_command(eng, 0, &["nvg".into()]);
+        game.client_command(eng, 0, &["nvgs".into()]);
         let p = game.state().players[0].as_ref().unwrap();
         (
             sig & SIGNAL_BUY != 0,

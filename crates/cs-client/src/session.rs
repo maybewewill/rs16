@@ -33,8 +33,8 @@ pub const DEFAULT_PORT: u16 = 27015;
 /// The own player as the pitch drift sees it ([`Session::pitch_drift_body`]).
 #[derive(Debug, Clone, Copy)]
 pub struct DriftBody {
-    pub eye: Vec3,
     pub onground: bool,
+    pub idealpitch: f32,
 }
 
 /// Predicted local player kinematics sample used by client-side `cl_ljstats`.
@@ -416,6 +416,11 @@ impl Session {
         with_conn_mut!(self, c => c.queue_cmd(cmd), else ());
     }
 
+    /// The yaw of the view, where the last command does not tell it.
+    pub fn set_look_yaw(&mut self, yaw: f32) {
+        with_conn_mut!(self, c => c.predictor_mut().set_look_yaw(yaw), else ());
+    }
+
     /// Mirrors the user's `alias` table into the connection's command buffer (stuffed text may
     /// call an alias; retail resolves aliases before commands).
     pub fn set_aliases<'a>(&mut self, aliases: impl IntoIterator<Item = (&'a str, &'a str)>) {
@@ -425,6 +430,11 @@ impl Session {
 
     pub fn take_shell_commands(&mut self) -> Vec<ConsoleCommand> {
         with_conn_mut!(self, c => c.take_shell_commands(), else Vec::new())
+    }
+
+    /// See `Connection::run_server_command`.
+    pub fn run_server_command(&mut self) {
+        with_conn_mut!(self, c => c.run_server_command(), else ());
     }
 
     /// Drains allowed `(cvar, value)` assignments originating from `svc_stufftext`.
@@ -646,12 +656,15 @@ impl Session {
                 return None;
             }
             let p = c.predictor().prediction();
-            let (eye, onground) = if p.predicted {
-                (p.simorg + p.viewheight, p.onground >= 0)
+            let onground = if p.predicted {
+                p.onground >= 0
             } else {
-                (cd.origin + cd.view_ofs, (cd.flags & 0x200) != 0)
+                (cd.flags & 0x200) != 0
             };
-            Some(DriftBody { eye, onground })
+            Some(DriftBody {
+                onground,
+                idealpitch: p.idealpitch,
+            })
         }, else None)
     }
 
@@ -707,10 +720,8 @@ impl Session {
     }
 
     /// The console commands the demo recorded, reached since the last call.
-    pub fn take_demo_commands(&mut self) -> Vec<String> {
-        self.demo_player_mut()
-            .map(DemoPlayer::take_commands)
-            .unwrap_or_default()
+    pub fn next_demo_command(&mut self) -> Option<String> {
+        self.demo_player_mut().and_then(DemoPlayer::next_command)
     }
 
     /// See [`DemoPlayer::take_client_data_read`]; `false` without a demo.

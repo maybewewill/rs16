@@ -220,7 +220,6 @@ pub(crate) struct RebuyRecord {
     pub(crate) flashbangs: i32,
     /// `m_smokeGrenade`: how many were carried.
     pub(crate) smoke_grenade: i32,
-    pub(crate) shield: bool,
 }
 /// The speed of a player with no active item (`CBasePlayer::ResetMaxSpeed`, ReGameDLL
 /// `player.cpp`); weapons set it themselves once they exist.
@@ -406,11 +405,11 @@ pub struct Player {
     pub owns_shield: bool,
     /// `m_bShieldDrawn`.
     pub shield_drawn: bool,
-    /// `autobuy` alias priority list (from `cl_setautobuy` or CS 1.6 defaults).
-    pub(crate) autobuy_list: Vec<String>,
-    /// `rebuy` token order (from `cl_setrebuy` or CS 1.6 defaults).
-    pub(crate) rebuy_order: Vec<String>,
-    /// Last purchased / held equipment snapshot used by `rebuy`.
+    /// `m_autoBuyString`: the words of the last `cl_setautobuy`, empty until one came.
+    pub(crate) autobuy: String,
+    /// `m_rebuyString`: the list of the last `cl_setrebuy`, empty until one came.
+    pub(crate) rebuy: String,
+    /// `m_rebuyStruct`: what the player carried when it was last written down.
     pub(crate) rebuy_record: RebuyRecord,
     /// `m_bResumeZoom`: a shot closed the scope; it opens again when the weapon may shoot.
     pub(crate) resume_zoom: bool,
@@ -627,31 +626,8 @@ impl Player {
             killed_by_grenade: false,
             owns_shield: false,
             shield_drawn: false,
-            autobuy_list: vec![
-                "m4a1".into(),
-                "ak47".into(),
-                "famas".into(),
-                "galil".into(),
-                "p90".into(),
-                "mp5".into(),
-                "primammo".into(),
-                "secammo".into(),
-                "defuser".into(),
-                "vesthelm".into(),
-                "vest".into(),
-            ],
-            rebuy_order: vec![
-                "PrimaryWeapon".into(),
-                "PrimaryAmmo".into(),
-                "Defuser".into(),
-                "Armor".into(),
-                "HEGrenade".into(),
-                "Flashbang".into(),
-                "SmokeGrenade".into(),
-                "SecondaryWeapon".into(),
-                "SecondaryAmmo".into(),
-                "NightVision".into(),
-            ],
+            autobuy: String::new(),
+            rebuy: String::new(),
             rebuy_record: RebuyRecord::default(),
             resume_zoom: false,
             last_zoom: 90,
@@ -808,8 +784,8 @@ impl Player {
     /// `autobuy` alias priority list. For tests only (cargo feature `test-hooks`).
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
-    pub fn test_autobuy_list(&self) -> &[String] {
-        &self.autobuy_list
+    pub fn test_autobuy(&self) -> &str {
+        &self.autobuy
     }
 
     /// `m_iHideHUD`. For tests only (cargo feature `test-hooks`).
@@ -4341,7 +4317,12 @@ pub(crate) fn client_command(
             {
                 if crate::buy::is_buy_command(command) {
                     crate::buy::client_command(g, eng, slot, argv);
-                } else {
+                } else if eng
+                    .ent(eng.client_edict(slot))
+                    .is_some_and(|v| v.deadflag == DEAD_NO)
+                {
+                    // `HandleBuyAliasCommands` was asked first and wrote the loadout down.
+                    crate::buy::snapshot_rebuy(g, slot);
                     // `ClientCommand_` (`mp.dll` `0x10063236..0x10063264`): truncate to 127 bytes
                     // (`strncpy(..., 0x7f)`) and print `#Game_unknown_command` to console.
                     let truncated = truncate_utf8_bytes(command, 127);

@@ -433,6 +433,38 @@ fn a_predicted_shot_leaves_along_the_view_that_was_drawn() {
     assert_eq!(shoot(None), Vec3::new(-2.0, 41.0, 0.0));
 }
 
+/// `HUD_PostRunCmd` (client.dll `0x10014c20`): the scope is not predicted, only the zoom the server
+/// sent last counts, for the next command as well.
+#[test]
+fn a_zoom_waits_for_the_server() {
+    let mut frame = bare::frame(1, Vec3::new(0.0, 0.0, 36.03125), vec![bare::local_state(1)]);
+    let cd = frame.clientdata.as_mut().unwrap();
+    (cd.m_i_id, cd.fov) = (18, 90.0);
+    let awp = GoldSrcWeaponData {
+        m_i_id: 18,
+        m_i_clip: 10,
+        ..Default::default()
+    };
+    frame.weapon_data.insert(18, awp);
+    let precache = bare::precache();
+    let mut p = Predictor::new();
+    p.set_world(Some(bare::world()));
+    p.set_zoom(90.0);
+    let fov = |p: &mut Predictor, seq: u32, buttons: u16| {
+        let now = f64::from(seq) * 0.01;
+        p.set_now(now);
+        p.push_cmd(walk(10, buttons, 0.0, 0.0, 0.0));
+        p.packet_sent(seq, 1, None);
+        let inputs = bare::inputs(now, 0, seq + 1, Some(&frame), &precache, &[], false);
+        p.update(&inputs);
+        p.prediction().weapon.fov
+    };
+    const ATTACK2: u16 = 1 << 11;
+    assert_eq!(fov(&mut p, 1, ATTACK2), 90.0);
+    p.set_zoom(40.0);
+    assert_eq!(fov(&mut p, 2, 0), 40.0);
+}
+
 /// `client.dll` `0x10013d10`: the draw animation of a weapon the player picks plays at once and is
 /// not started again by the frame in which the server has made the switch, only by one that
 /// disagrees with it.

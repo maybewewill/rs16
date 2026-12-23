@@ -94,8 +94,11 @@ impl CommandRegistry {
         }
         // The commands the shell executes for a server (`classify_shell_command`): they must be
         // known here, or the connection would forward them to the server as unknown commands.
-        for name in ["spk", "speak", "play", "mp3", "cd", "stopsound", "slot10"] {
+        for name in ["spk", "speak", "play", "mp3", "cd", "stopsound"] {
             r.register(name, CMD_STUFFTEXT_OK);
+        }
+        for name in cs_cvar::client_dll_commands() {
+            r.register(&name, CMD_STUFFTEXT_OK);
         }
         // `Cmd_AddRestrictedCommand` in `CL_InitLocal` (slowhack defense).
         for name in [
@@ -300,6 +303,64 @@ pub fn stufftext_allowed(text: &str, filter: f32) -> bool {
     true
 }
 
+/// The text servers and recordings send (`Cbuf_AddFilteredText`, hw.dll `0x101b4c50`). It has a
+/// command buffer of its own: `Cbuf_Execute` (`0x101b4cf0`) runs all of what the user typed and then
+/// one command of this, so a `+attack` and the `-attack` behind it are a frame apart.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FilteredCommands {
+    text: String,
+}
+
+impl FilteredCommands {
+    /// The size of the buffer (`filteredcmd_text`, hw.dll `0x101b4e70`).
+    const CAPACITY: usize = 0x4000;
+    /// Longer commands are cut off.
+    const LONGEST: usize = 1023;
+
+    /// `false` when the text does not fit: then none of it is taken.
+    pub fn add(&mut self, text: &str) -> bool {
+        let fits = self.text.len() + text.len() < Self::CAPACITY;
+        if fits {
+            self.text.push_str(text);
+        }
+        fits
+    }
+
+    /// `Cbuf_InsertText`: the body of an alias goes before what waits already.
+    pub fn insert(&mut self, text: &str) -> bool {
+        let fits = self.text.len() + text.len() < Self::CAPACITY;
+        if fits {
+            self.text.insert_str(0, text);
+        }
+        fits
+    }
+
+    /// Takes the next command (hw.dll `0x101b4d10`): up to a line feed, or a `;` outside quotes.
+    /// An empty one counts as well.
+    pub fn next_command(&mut self) -> Option<String> {
+        if self.text.is_empty() {
+            return None;
+        }
+        let mut quoted = false;
+        let end = self.text.bytes().position(|b| {
+            quoted ^= b == b'"';
+            b == b'\n' || (b == b';' && !quoted)
+        });
+        let mut command = match end {
+            Some(end) => {
+                let rest = self.text.split_off(end + 1);
+                std::mem::replace(&mut self.text, rest)
+            }
+            None => std::mem::take(&mut self.text),
+        };
+        if let Some(end) = end {
+            command.truncate(end);
+        }
+        command.truncate(command.floor_char_boundary(Self::LONGEST));
+        Some(command)
+    }
+}
+
 /// Splits stuffed text into command lines the way `Cbuf_ExecuteCommandsFromBuffer` does: a line
 /// ends at a newline, a carriage return or a `;` outside quotes; `\"` and `\\` inside quotes do
 /// not end the quote; a `//` that follows whitespace starts a comment to the end of the line.
@@ -409,6 +470,30 @@ mod tests {
         assert_eq!(split_lines("echo \"a\\\"b;c\""), vec!["echo \"a\\\"b;c\""]);
         // `//` inside a word is not a comment.
         assert_eq!(split_lines("exec http://x"), vec!["exec http://x"]);
+    }
+
+    /// hw.dll `0x101b4d10` with the limit of one command.
+    #[test]
+    fn sent_text_gives_one_command_at_a_time() {
+        let mut sent = FilteredCommands::default();
+        assert_eq!(sent.next_command(), None);
+        assert!(sent.add("+attack\n-attack\n"));
+        assert_eq!(sent.next_command().as_deref(), Some("+attack"));
+        // The body of an alias comes before the rest; a `;` in quotes parts nothing.
+        assert!(sent.insert("echo \"a;b\"; spk c\n"));
+        assert_eq!(sent.next_command().as_deref(), Some("echo \"a;b\""));
+        assert_eq!(sent.next_command().as_deref(), Some(" spk c"));
+        assert_eq!(sent.next_command().as_deref(), Some("-attack"));
+        assert_eq!(sent.next_command(), None);
+        // Text without an end goes on with the next one; an empty line takes its turn.
+        assert!(sent.add("ec") && sent.add("ho x\n\ny"));
+        let all: Vec<String> = std::iter::from_fn(|| sent.next_command()).collect();
+        assert_eq!(all, ["echo x", "", "y"]);
+        // What does not fit is left out whole, a long command is cut off.
+        assert!(sent.add(&"é".repeat(0x1fff)));
+        assert!(!sent.add("ab") && !sent.insert("ab") && sent.add("a"));
+        assert_eq!(sent.next_command().map(|c| c.len()), Some(1022));
+        assert_eq!(sent.next_command(), None);
     }
 
     #[test]

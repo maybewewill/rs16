@@ -227,7 +227,12 @@ fn all_28_weapons_emit_predicted_view_anims_only_on_first_prediction() {
         // Only a weapon the player has can be selected.
         let owned = state.weapon.weapons.entry(wid as u8).or_default();
         owned.m_i_id = wid;
-        let mut extras = BTreeMap::new();
+        // A grenade comes up at once when it was in hand before.
+        let held = PredictWeaponExtras {
+            ammo_left: 1,
+            ..PredictWeaponExtras::for_weapon(wid)
+        };
+        let mut extras = BTreeMap::from([(wid, held)]);
         let mut events = Vec::new();
         let mut sounds = Vec::new();
         let mut anims = Vec::new();

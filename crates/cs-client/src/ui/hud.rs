@@ -186,13 +186,10 @@ pub fn pickup_history_alpha(now: f64, end_time: f64) -> Option<u8> {
     Some((rem * 80.0).clamp(0.0, 255.0) as u8)
 }
 
-pub const HIDEHUD_WEAPONS: u8 = 1 << 0;
-pub const HIDEHUD_FLASHLIGHT: u8 = 1 << 1;
-pub const HIDEHUD_ALL: u8 = 1 << 2;
-pub const HIDEHUD_HEALTH: u8 = 1 << 3;
-pub const HIDEHUD_TIMER: u8 = 1 << 4;
-pub const HIDEHUD_MONEY: u8 = 1 << 5;
-pub const HIDEHUD_CROSSHAIR: u8 = 1 << 6;
+pub use cs_clientcore::hud::{
+    HIDEHUD_ALL, HIDEHUD_CROSSHAIR, HIDEHUD_FLASHLIGHT, HIDEHUD_HEALTH, HIDEHUD_MONEY,
+    HIDEHUD_TIMER, HIDEHUD_WEAPONS,
+};
 
 /// GoldSrc `HideWeapon` visibility mask resolved from `state.hidden` (`HIDEHUD_*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -17,6 +17,7 @@ use cs_clientcore::cvars::ClientCvars;
 use cs_clientcore::entities::{AnimState, LastMove, ef, movetype};
 use cs_clientcore::events::{BulletType, EventFx, FiredEvent, ViewAnim};
 use cs_clientcore::hud::{CustomDecalInfo, evaluate_lightstyles};
+use cs_clientcore::predict::solid_entities;
 use cs_clientcore::tempents::{
     DynamicLight, FxRandom, FxTrace, FxWorld, ModelRef, ROCKET_FLARE_SPRITE, RenderEffect,
     RenderMode, SmokeList, TempEnt, ftent, goldsrc_palette_rgb, renderfx,
@@ -27,6 +28,7 @@ use cs_clientcore::{
     VisibleEntity,
 };
 use cs_pm::collision::{CONTENTS_EMPTY, CONTENTS_SOLID, Hull, TraceResult, WorldCollision};
+use cs_pm::physent::PmPhysEnts;
 use cs_pm::pm::TextureTable;
 use cs_proto48::demo::DemoRefParams;
 use cs_proto48::tempent::TempEffect;
@@ -270,10 +272,8 @@ pub struct ViewInputs {
     /// Width over height of the picture, and `gl_widescreen_yfov`.
     pub aspect: f32,
     pub widescreen_yfov: bool,
-    /// The size of the picture and the pitch that looks along the ground (hw.dll `0x101ab760`).
-    /// Nothing is drawn from them, a demo keeps them.
+    /// The size of the picture. Nothing is drawn from it, a demo keeps it.
     pub picture_size: [i32; 2],
-    pub idealpitch: f32,
     /// `r_traceglow`: glow sprites are occluded by studio models as well.
     pub trace_glow: bool,
     /// `CL_IsThirdPerson`: the camera is behind the player, who is drawn (with the `p_` weapon).
@@ -321,7 +321,6 @@ impl Default for ViewInputs {
             aspect: 4.0 / 3.0,
             widescreen_yfov: true,
             picture_size: [640, 480],
-            idealpitch: 0.0,
             trace_glow: false,
             third_person: false,
             default_fov: 90.0,
@@ -394,6 +393,9 @@ pub struct FrameView {
     pub refdef: RefdefView,
     pub punch: Vec3,
     pub fov: f32,
+    /// `gHUD.m_iFOV`, what the scope, the crosshair and the mouse go by. At a zoom it is a picture
+    /// ahead of `fov`.
+    pub hud_fov: i32,
     pub bob: f32,
     pub roll_deg: f32,
     /// `pfnApplyShake`: added to the view origin.
@@ -465,6 +467,7 @@ impl Default for FrameView {
             refdef: RefdefView::default(),
             punch: Vec3::ZERO,
             fov: 90.0,
+            hud_fov: 90,
             bob: 0.0,
             roll_deg: 0.0,
             shake_origin: Vec3::ZERO,
@@ -1263,6 +1266,8 @@ pub struct ViewBuilder {
     gun_flash: bool,
     /// The own player had its flashlight on in the last picture.
     own_light: bool,
+    /// What the beam of the own flashlight can hit, while it is on.
+    beam_solids: Option<PmPhysEnts>,
     /// The view angles the world was last drawn with, punch and roll included (`hw.dll`
     /// `0x1063eb94`).
     drawn_angles: Vec3,
@@ -1379,7 +1384,9 @@ struct ClientDataSnapshot {
     view_ofs: Vec3,
     velocity: Vec3,
     punchangle: Vec3,
+    /// The field of view of the world and of the HUD.
     fov: f32,
+    hud_fov: i32,
     weaponanim: i32,
     viewmodel: i32,
     alive: bool,
@@ -1480,6 +1487,7 @@ impl ClientDataSnapshot {
             velocity: cd.velocity,
             punchangle: cd.punchangle,
             fov: cd.fov,
+            hud_fov: cd.fov as i32,
             weaponanim: cd.weaponanim,
             viewmodel: cd.viewmodel,
             alive: is_client_alive(cd),
@@ -1506,12 +1514,12 @@ struct PredictionSnapshot {
     punchangle: Vec3,
     onground: i32,
     waterlevel: i32,
-    weapon_fov: f32,
     weapon_anim: i32,
     weapon_viewmodel: i32,
     weapon_id: i32,
     holding_shield: bool,
     standing_on: Option<u16>,
+    idealpitch: f32,
 }
 
 impl PredictionSnapshot {
@@ -1524,12 +1532,12 @@ impl PredictionSnapshot {
             punchangle: p.punchangle,
             onground: p.onground,
             waterlevel: p.waterlevel,
-            weapon_fov: p.weapon.fov,
             weapon_anim: p.weapon.weaponanim,
             weapon_viewmodel: p.weapon.viewmodel,
             weapon_id: p.weapon.weapon_id,
             holding_shield: p.holding_shield,
             standing_on: p.standing_on(),
+            idealpitch: p.idealpitch,
         }
     }
 }
@@ -1571,15 +1579,10 @@ fn resolve_eye_and_vm(
         Some(cd) => {
             let alive = cd.alive;
             let observer_mode = cd.observer_mode;
-            let (pred_eye, pred_punch, pred_fov, pred_anim, pred_vm) = match prediction {
+            let (pred_eye, pred_punch, pred_anim, pred_vm) = match prediction {
                 Some(p) if p.predicted && alive && observer_mode == 0 => (
                     p.simorg + p.viewheight,
                     p.punchangle,
-                    if p.weapon_fov > 0.0 {
-                        p.weapon_fov
-                    } else {
-                        cd.fov
-                    },
                     p.weapon_anim,
                     if p.weapon_viewmodel > 0 {
                         p.weapon_viewmodel
@@ -1590,14 +1593,12 @@ fn resolve_eye_and_vm(
                 Some(p) if p.predicted => (
                     p.simorg + p.viewheight,
                     p.punchangle,
-                    cd.fov,
                     cd.weaponanim,
                     cd.viewmodel,
                 ),
                 _ => (
                     cd.origin + cd.view_ofs,
                     cd.punchangle,
-                    cd.fov,
                     cd.weaponanim,
                     cd.viewmodel,
                 ),
@@ -1605,7 +1606,7 @@ fn resolve_eye_and_vm(
             (
                 pred_eye,
                 pred_punch,
-                pred_fov,
+                cd.fov,
                 alive,
                 observer_mode,
                 pred_anim,
@@ -1778,6 +1779,19 @@ pub(crate) fn is_client_alive(cd: &cs_proto48::delta::GoldSrcClientData) -> bool
 }
 
 impl ViewBuilder {
+    /// The solid things of the newest update, for the beam of the own flashlight.
+    fn solids_of_beam(
+        &self,
+        frames: &cs_clientcore::ClientFrames,
+        precache: &PrecacheTables,
+        emitted: &cs_clientcore::interp::EmitResult,
+    ) -> Option<PmPhysEnts> {
+        let on = emitted.own_effects & ef::DIMLIGHT != 0;
+        let frame = frames.current_frame().filter(|_| on)?;
+        let world = self.collision.as_deref();
+        Some(solid_entities(&frames.entities, precache, frame, world))
+    }
+
     /// The trace that keeps a chase camera in front of walls: the world and the solid brush
     /// entities stop it, players do not.
     fn chase_trace(&self, entities: &[VisibleEntity], from: Vec3, to: Vec3) -> ChaseTrace {
@@ -1972,6 +1986,7 @@ impl ViewBuilder {
             muzzle_flashes: Vec::new(),
             gun_flash: false,
             own_light: false,
+            beam_solids: None,
             drawn_angles: Vec3::ZERO,
             weather: Weather::default(),
             splash_frames: None,
@@ -2351,7 +2366,11 @@ impl ViewBuilder {
         fx.gun_attachments = self.gun_attachments;
         conn.set_fx_local(weapon_state, holding_shield, inputs.right_hand);
         let fired = conn.update_effects(now);
-        let cd_snap = conn.client_data().map(ClientDataSnapshot::from_cd);
+        let cd_snap = conn.client_data().map(|cd| ClientDataSnapshot {
+            fov: conn.view_fov(),
+            hud_fov: conn.fx().hud.field_of_view(inputs.default_fov),
+            ..ClientDataSnapshot::from_cd(cd)
+        });
         let slot = conn.player_slot();
         let pred_snap = PredictionSnapshot::from_prediction(conn.predictor().prediction());
         let max_clients = conn.server_info().map_or(32, |info| info.max_clients);
@@ -2375,6 +2394,7 @@ impl ViewBuilder {
                 .or_else(|| cd_snap.map(|c| c.origin)),
             standing_on: pred_snap.standing_on,
         });
+        self.beam_solids = self.solids_of_beam(conn.frames(), conn.precache(), &emitted);
         let entities = &conn.frames().entities;
         self.watched_move = cd_snap
             .and_then(|cd| entities.get(u16::from(cd.observed_target)))
@@ -2445,9 +2465,8 @@ impl ViewBuilder {
         self.recorded_camera = player.camera();
         if let (Some(cd), Some(camera)) = (&mut cd_snap, self.recorded_camera) {
             cd.viewmodel = camera.gun_model;
-            if let Some(zoom) = player.recorded_zoom() {
-                cd.fov = zoom;
-            }
+            cd.fov = player.view_fov();
+            cd.hud_fov = player.fx().hud.field_of_view(inputs.default_fov);
         }
         let slot = if hltv_cd.is_some() {
             None
@@ -2474,6 +2493,7 @@ impl ViewBuilder {
             simorg: simorg.or(cd_snap.map(|c| c.origin)),
             standing_on: None,
         });
+        self.beam_solids = self.solids_of_beam(player.frames(), player.precache(), &emitted);
         let entities = &player.frames_mut().entities;
         self.watched_move = cd_snap
             .and_then(|cd| entities.get(u16::from(cd.observed_target)))
@@ -3149,7 +3169,7 @@ impl ViewBuilder {
             },
             simorg,
             viewheight,
-            idealpitch: inputs.idealpitch,
+            idealpitch: prediction.as_ref().map_or(0.0, |p| p.idealpitch),
             cl_viewangles: view_angles,
             punchangle: own_punch,
             smoothing: cd.map_or(0, |c| c.pushmsec),
@@ -3223,6 +3243,7 @@ impl ViewBuilder {
         if !fov.is_finite() || !(10.0..=150.0).contains(&fov) {
             fov = fallback_fov;
         }
+        let hud_fov = cd.map_or(fov as i32, |cd| cd.hud_fov);
 
         // Under the map nothing of the world is drawn: no legs, animations or particles move on.
         let scene_drawn = !out.map.no_world || out.inset_pose.is_some();
@@ -3253,7 +3274,7 @@ impl ViewBuilder {
             self.dlights.add_light(local_flashlight_dlight(
                 refdef_input.simorg + refdef_input.viewheight,
                 fwd,
-                self.collision.as_deref(),
+                self.collision.as_deref().zip(self.beam_solids.as_ref()),
                 now,
             ));
         } else if self.own_light
@@ -3570,7 +3591,7 @@ impl ViewBuilder {
                 Some(camera) => !camera.intermission && has_health,
                 None => (alive || obs_in_eye) && !using_view_entity,
             },
-            fov,
+            hud_fov,
             viewmodel_index,
             inputs,
             viewmodel_is_mirrored(
@@ -3675,6 +3696,7 @@ impl ViewBuilder {
         }
         out.punch = punch;
         out.fov = fov;
+        out.hud_fov = hud_fov;
         out.bob = refdef.bob;
         out.roll_deg = if placed.is_some() || fx.hud.intermission {
             0.0
@@ -5579,7 +5601,7 @@ impl ViewBuilder {
         out: &mut Option<ViewmodelView>,
         time: f32,
         alive: bool,
-        fov: f32,
+        hud_fov: i32,
         viewmodel_index: i32,
         inputs: &ViewInputs,
         mirrored: bool,
@@ -5603,8 +5625,9 @@ impl ViewBuilder {
             anim.started = time;
         }
         let anim = *anim;
-        // Hide the viewmodel at sniper scope zoom tiers (<= 40 deg), keeping AUG/SG552 (55 deg).
-        if fov <= 40.0 {
+        // client.dll `0x10066b50`: the sniper rifles are not drawn while the view is zoomed.
+        let sniper = ["v_awp", "v_scout", "v_g3sg1", "v_sg550"];
+        if hud_fov < 90 && sniper.iter().any(|s| self.vm_path_scratch.contains(s)) {
             *out = None;
             return;
         }
@@ -6265,7 +6288,9 @@ mod tests {
         // Wall 300 units ahead: dlight at the wall, key 1, radius 80, grey (500/300 -> 1)^2 = 255.
         let coll = WorldCollision::from_bsp(&slab_bsp(300.0, 400.0));
         let eye = Vec3::new(0.0, 0.0, 64.0);
-        let near = local_flashlight_dlight(eye, Vec3::X, Some(&coll), 10.0);
+        let mut solids = PmPhysEnts::default();
+        solids.push_physent(cs_pm::physent::world_physent(Some(&coll)));
+        let near = local_flashlight_dlight(eye, Vec3::X, Some((&coll, &solids)), 10.0);
         assert_eq!((near.key, near.radius), (1, 80.0));
         assert!((near.origin.x - 300.0).abs() < 2.0, "{:?}", near.origin);
         assert_eq!(near.color, [255; 3]);
@@ -6286,11 +6311,30 @@ mod tests {
         // The same key updates in place; the uniform carries them as point lights only.
         let mut pool = DLightPool::default();
         pool.add_light(near);
-        pool.add_light(local_flashlight_dlight(eye, Vec3::X, Some(&coll), 10.1));
+        let again = local_flashlight_dlight(eye, Vec3::X, Some((&coll, &solids)), 10.1);
+        pool.add_light(again);
         pool.add_light(d);
         assert_eq!(pool.dlights.len(), 2);
         let u = pool.pack_uniform(Vec3::ZERO);
         assert_eq!((u.counts[0], u.counts[1]), (2, 0));
+
+        // A box in the way has the light on its side, a hostage at its origin.
+        let mut thing = cs_pm::physent::world_physent(None);
+        thing.model = cs_pm::physent::PhysModel::None;
+        thing.view.is_brush_model = false;
+        thing.view.origin = Vec3::new(200.0, 0.0, 28.0);
+        (thing.view.mins, thing.view.maxs) =
+            (Vec3::new(-16.0, -16.0, 0.0), Vec3::new(16.0, 16.0, 72.0));
+        for (solid, at) in [
+            (2, Vec3::new(184.0, 0.0, 64.0)),
+            (3, Vec3::new(200.0, 0.0, 28.0)),
+        ] {
+            thing.view.solid = solid;
+            let mut solids = solids.clone();
+            solids.push_physent(thing.clone());
+            let l = local_flashlight_dlight(eye, Vec3::X, Some((&coll, &solids)), 10.0);
+            assert!(l.origin.abs_diff_eq(at, 0.1), "{solid}: {:?}", l.origin);
+        }
     }
 
     fn slab_builder(near: f32, far: f32) -> ViewBuilder {
@@ -7339,7 +7383,7 @@ mod tests {
         assert!(fv1.viewmodel.is_none());
 
         // Frame 2: Predicted quick-switch AWP -> Knife while cd is still stale (fov=40, vm=10):
-        // Prediction immediately cancels FOV to 90 and switches ViewAnim to Knife deploy (seq=3, animtime=1.02).
+        // the knife comes up at once, the view stays zoomed until the server's word.
         let pred_knife = make_pred(90.0, 11, 3);
         let (fv2, _) = builder.build_parts(
             &precache,
@@ -7353,10 +7397,8 @@ mod tests {
             Vec3::ZERO,
             &inputs(1.02),
         );
-        assert_eq!(fv2.fov, 90.0);
-        let vm2 = fv2
-            .viewmodel
-            .expect("knife viewmodel visible immediately on unzoom");
+        assert_eq!((fv2.fov, fv2.hud_fov), (40.0, 40));
+        let vm2 = fv2.viewmodel.expect("the knife shows in the zoomed view");
         assert_eq!(vm2.path, "models/v_knife.mdl");
         assert_eq!(vm2.sequence, 3);
         assert!((vm2.animtime - 1.02).abs() < 1e-4);

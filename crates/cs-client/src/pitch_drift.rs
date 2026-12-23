@@ -1,11 +1,9 @@
 //! The drift of the view back to level when mouse look is off.
 //!
 //! `V_DriftPitch`, `V_StartPitchDrift` and `V_StopPitchDrift` of retail `client.dll`
-//! (`0x1006ab20`, `0x1006d570`, `0x1006d5e0`) and the ideal pitch of `hw.dll` (`0x101ab760`),
-//! which looks along a slope in front of the player. Retail stops the drift in every frame with
-//! mouse look, so it only shows after `-mlook`.
-
-use glam::Vec3;
+//! (`0x1006ab20`, `0x1006d570`, `0x1006d5e0`). It ends on the ideal pitch of the prediction, along
+//! a slope in front of the player. Retail stops the drift in every frame with mouse look, so it
+//! only shows after `-mlook`.
 
 /// What one frame tells the drift.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -27,7 +25,6 @@ pub struct PitchDrift {
     stopped: bool,
     pitchvel: f32,
     driftmove: f32,
-    idealpitch: f32,
 }
 
 impl PitchDrift {
@@ -43,12 +40,6 @@ impl PitchDrift {
             self.driftmove = 0.0;
             self.pitchvel = centerspeed;
         }
-    }
-
-    /// The ideal pitch, kept from the last frame when this one has no answer.
-    pub fn idealpitch(&mut self, new: Option<f32>) -> f32 {
-        self.idealpitch = new.unwrap_or(self.idealpitch);
-        self.idealpitch
     }
 
     /// One frame; returns the new pitch.
@@ -82,44 +73,6 @@ impl PitchDrift {
             step = delta.abs();
         }
         pitch + step.copysign(delta)
-    }
-}
-
-/// The pitch that looks along the ground ahead, from the heights at six places 36 to 96 units in
-/// front of the eye. `ground(top, bottom)` is the height the line hits, `None` when it hits
-/// nothing or starts in a wall. `None`: the ground is uneven or missing, the old value stays.
-pub fn ideal_pitch(
-    eye: Vec3,
-    yaw_deg: f32,
-    scale: f32,
-    mut ground: impl FnMut(Vec3, Vec3) -> Option<f32>,
-) -> Option<f32> {
-    // hw.dll has its own arithmetic here, not that of `AngleVectors`.
-    let half_turns = f64::from(yaw_deg) * std::f64::consts::PI;
-    let (sin, cos) = f64::from(((half_turns + half_turns) / 360.0) as f32).sin_cos();
-    let (sin, cos) = (sin as f32, cos as f32);
-    let mut z = [0.0f32; 6];
-    for (i, z) in z.iter_mut().enumerate() {
-        let steps = (i + 3) as f32;
-        let top = eye + Vec3::new(steps * cos * 12.0, steps * sin * 12.0, 0.0);
-        *z = ground(top, top - Vec3::Z * 160.0)?;
-    }
-    let (mut dir, mut steps) = (0, 0);
-    for pair in z.windows(2) {
-        let step = (pair[1] - pair[0]) as i32;
-        if step == 0 {
-            continue;
-        }
-        if dir != 0 && step != dir {
-            return None;
-        }
-        steps += 1;
-        dir = step;
-    }
-    match (dir, steps) {
-        (0, _) => Some(0.0),
-        (_, 0 | 1) => None,
-        _ => Some(-dir as f32 * scale),
     }
 }
 
@@ -191,28 +144,5 @@ mod tests {
         assert_eq!(d.step(30.0, &air), 30.0);
         assert_eq!(d.step(30.0, &FRAME), 30.0, "from rest again");
         assert!((d.step(30.0, &FRAME) - 29.95).abs() < 1e-4);
-    }
-
-    #[test]
-    fn the_ideal_pitch_follows_an_even_slope_only() {
-        let eye = Vec3::new(100.0, 50.0, 64.0);
-        // Heights by the distance ahead, looking along +y.
-        let along = |height: &dyn Fn(f32) -> Option<f32>| {
-            ideal_pitch(eye, 90.0, 0.8, |top, bottom| {
-                assert!((top.x - 100.0).abs() < 1e-3);
-                assert_eq!((top.z, bottom.z), (64.0, -96.0));
-                height(top.y - 50.0)
-            })
-        };
-        assert_eq!(along(&|_| Some(0.0)), Some(0.0));
-        // Up by a little over 6 in 12 units: six whole units a step, times 0.8.
-        let up = along(&|d| Some(d * 0.52)).unwrap();
-        assert!((up + 4.8).abs() < 1e-5, "{up}");
-        let down = along(&|d| Some(d * -0.52)).unwrap();
-        assert!((down - 4.8).abs() < 1e-5, "{down}");
-        // One stair, stairs of two heights, and a hole.
-        assert_eq!(along(&|d| Some(if d > 65.0 { 16.0 } else { 0.0 })), None);
-        assert_eq!(along(&|d| Some((d / 24.0).floor() * d)), None);
-        assert_eq!(along(&|d| (d < 90.0).then_some(0.0)), None);
     }
 }

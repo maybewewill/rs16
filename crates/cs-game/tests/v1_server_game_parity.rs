@@ -806,21 +806,20 @@ fn server_parity_doors_anims_shield_vip_hazards_and_eight_fgd_classes() {
         );
     });
 
-    // 6. `cl_setautobuy` works cleanly while dead (moved above alive gate) and applies on next buy.
+    // 6. `cl_setautobuy` of a dead player is thrown away (mp.dll 0x10062972); a living one's
+    //    buys at once.
     b.run(|game, eng| {
+        let player = eng.client_edict(0);
+        eng.ent_mut(player).unwrap().deadflag = cs_game::player::DEAD_DEAD;
         game.state_mut().players[0].as_mut().unwrap().alive = false;
-        let _ = eng;
     });
     command(&mut b, 0, "cl_setautobuy deagle");
     b.run(|game, eng| {
         assert!(game.spawn_player(eng, 0, Team::Ct, 1));
         game.state_mut().players[0].as_mut().unwrap().money = 16000;
     });
-    command(&mut b, 0, "autobuy");
-    b.run(|game, _| {
-        assert!(
-            game.carried_weapons(0).contains(&WeaponId::Deagle),
-            "cl_setautobuy run while dead must persist and buy deagle on autobuy"
-        );
-    });
+    command(&mut b, 0, "cl_autobuy");
+    b.run(|game, _| assert!(!game.carried_weapons(0).contains(&WeaponId::Deagle)));
+    command(&mut b, 0, "cl_setautobuy deagle");
+    b.run(|game, _| assert!(game.carried_weapons(0).contains(&WeaponId::Deagle)));
 }
