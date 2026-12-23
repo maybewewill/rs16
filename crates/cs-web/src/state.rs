@@ -1930,7 +1930,7 @@ impl WebClientState {
         let pitch_up = self.cvars.get_f32("cl_pitchup");
         let pitch_down = self.cvars.get_f32("cl_pitchdown");
         let strafe_mode =
-            self.input.actions.contains("strafe") || self.cvars.get_bool("lookstrafe");
+            self.input.keys.active_actions.contains("strafe") || self.cvars.get_bool("lookstrafe");
         let yaw_delta_x = if strafe_mode {
             let m_side = finite_or(self.cvars.get_f32("m_side"), 0.8);
             self.input.strafe_sidemove += adj_x * sens * m_side;
@@ -2265,14 +2265,14 @@ impl WebClientState {
                         self.cvars.info(format!("Snapshot queued: {name}"));
                         self.pending_screenshot = Some(name);
                     }
-                    EngineAction::ActionInput { name, pressed } => {
+                    EngineAction::ActionInput { name, pressed, key } => {
                         if name == "commandmenu" {
                             self.command_menu_ui.set_open(pressed);
                             if pressed {
                                 self.input.clear_held();
                             }
                         }
-                        self.input.apply_action_input(name, pressed);
+                        self.input.keys.apply_key_input(name, pressed, key);
                     }
                     EngineAction::GetPos => {
                         let p = self.camera.position;
@@ -2548,7 +2548,8 @@ impl WebClientState {
     /// Returns `true` when browser microphone capture should be active (`+voicerecord` or `voice_loopback`).
     pub fn wants_voice_capture(&self) -> bool {
         self.cvars.get_bool("voice_enable")
-            && (self.input.actions.contains("voicerecord") || self.cvars.get_bool("voice_loopback"))
+            && (self.input.keys.active_actions.contains("voicerecord")
+                || self.cvars.get_bool("voice_loopback"))
     }
 
     fn sync_voice_capture_event(&mut self) {
@@ -2721,7 +2722,7 @@ impl WebClientState {
         }
         let voice_enable = self.cvars.get_bool("voice_enable");
         let voice_loopback = self.cvars.get_bool("voice_loopback");
-        let recording = self.input.actions.contains("voicerecord") || voice_loopback;
+        let recording = self.input.keys.active_actions.contains("voicerecord") || voice_loopback;
         if !voice_enable || !recording {
             return;
         }
@@ -2860,7 +2861,7 @@ impl WebClientState {
             }
         };
         let cam_view = [self.camera.pitch_deg, self.camera.yaw_deg, 0.0];
-        let held_actions = &self.input.actions;
+        let held_actions = &self.input.keys.active_actions;
         self.third_cam.think_with_registry(
             &mut self.cvars,
             |n| held_actions.contains(n),
@@ -2906,7 +2907,19 @@ impl WebClientState {
             side: finite_or(self.cvars.get_f32("cl_sidespeed"), 400.0),
             up: finite_or(self.cvars.get_f32("cl_upspeed"), 320.0),
             walk_key: finite_or(self.cvars.get_f32("cl_movespeedkey"), 0.52),
+            max: match &self.session {
+                SessionMode::Idle => None,
+                SessionMode::Local { game } => game.connection().client_data(),
+                SessionMode::Remote { conn, .. } => conn.client_data(),
+            }
+            .map_or(0.0, |cd| cd.maxspeed),
         };
+        let alive = match &self.session {
+            SessionMode::Idle => true,
+            SessionMode::Local { game } => game.connection().fx().hud.health > 0,
+            SessionMode::Remote { conn, .. } => conn.fx().hud.health > 0,
+        };
+        self.input.score = !alive || self.is_intermission();
         let mut cmd = self
             .input
             .build_usercmd(&mut self.camera, dt, interp, &speeds, 180.0);
@@ -3372,7 +3385,7 @@ impl WebClientState {
 
         // Voice playback honoring `voice_enable`, `cl_mute_enemy_team`, and per-slot scales.
         let voice_enable = self.cvars.get_bool("voice_enable");
-        let recording = voice_enable && self.input.actions.contains("voicerecord");
+        let recording = voice_enable && self.input.keys.active_actions.contains("voicerecord");
         if recording && !self.voice.is_local_transmitting() {
             // `CVoiceStatus::UpdateSpeakerStatus` (client.dll `0x1006e890`).
             self.cvars.set("voice_modenable", "1");
@@ -4550,7 +4563,8 @@ impl WebClientState {
             let scoped = fv.fov.is_finite() && fv.fov > 0.0 && fv.fov <= 40.0;
             let alive = fv.alive;
             let observer_mode = fv.observer_mode;
-            let show_scores = self.input.actions.contains("showscores") || self.scoreboard_toggled;
+            let show_scores =
+                self.input.keys.active_actions.contains("showscores") || self.scoreboard_toggled;
             let (
                 hud_hidden,
                 hud_timer_vis,
@@ -5027,19 +5041,19 @@ impl WebClientState {
             if in_game {
                 draw_showspeed(ctx, &self.cvars, local_speed);
                 let keys_disp = KeyDisplayState {
-                    forward: self.input.actions.contains("forward"),
-                    back: self.input.actions.contains("back"),
-                    left: self.input.actions.contains("moveleft"),
-                    right: self.input.actions.contains("moveright"),
-                    jump: self.input.actions.contains("jump")
-                        || self.input.impulse_actions.contains("jump"),
-                    duck: self.input.actions.contains("duck")
-                        || self.input.impulse_actions.contains("duck"),
+                    forward: self.input.keys.active_actions.contains("forward"),
+                    back: self.input.keys.active_actions.contains("back"),
+                    left: self.input.keys.active_actions.contains("moveleft"),
+                    right: self.input.keys.active_actions.contains("moveright"),
+                    jump: self.input.keys.active_actions.contains("jump")
+                        || self.input.keys.impulse_actions.contains("jump"),
+                    duck: self.input.keys.active_actions.contains("duck")
+                        || self.input.keys.impulse_actions.contains("duck"),
                 };
                 draw_showkeys(ctx, &self.cvars, &keys_disp);
                 self.step_ljstats_overlay(ctx, &keys_disp);
             }
-            let graph_held = self.input.actions.contains("graph");
+            let graph_held = self.input.keys.active_actions.contains("graph");
             match &self.session {
                 SessionMode::Local { game } => {
                     draw_net_graph_with_telemetry_held(
@@ -6456,11 +6470,11 @@ mod tests {
         st.on_key_event("KeyW", "w", true, false, false, false, true, false);
         st.on_mouse_button_event(0, true);
         assert!(
-            st.input.actions.contains("forward"),
+            st.input.keys.active_actions.contains("forward"),
             "KeyW should latch +forward"
         );
         assert!(
-            st.input.actions.contains("attack") || st.input.mouse1,
+            st.input.keys.active_actions.contains("attack") || st.input.mouse1,
             "Mouse0 should latch +attack"
         );
 
@@ -6472,11 +6486,11 @@ mod tests {
         // Simulate window blur / tab visibilitychange -> all held inputs & modifiers clear.
         st.on_blur();
         assert!(
-            st.input.actions.is_empty(),
+            st.input.keys.active_actions.is_empty(),
             "on_blur must clear held gameplay actions"
         );
         assert!(
-            st.input.impulse_actions.is_empty(),
+            st.input.keys.impulse_actions.is_empty(),
             "on_blur must clear impulse actions"
         );
         assert!(!st.input.mouse1 && !st.input.mouse2);
@@ -6493,9 +6507,9 @@ mod tests {
 
         // Verify on_pointer_lock_lost also clears held inputs and opens the pause menu.
         st.on_key_event("KeyW", "w", true, false, false, false, false, false);
-        assert!(st.input.actions.contains("forward"));
+        assert!(st.input.keys.active_actions.contains("forward"));
         st.on_pointer_lock_lost();
-        assert!(st.input.actions.is_empty());
+        assert!(st.input.keys.active_actions.is_empty());
         assert!(
             st.menu_ui.visible,
             "pointer lock loss during play opens menu"

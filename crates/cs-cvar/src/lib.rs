@@ -397,9 +397,13 @@ pub enum EngineAction {
     },
     /// Server/admin console command (`maps`, `version`, `ping`, `stats`, `user`, etc.).
     ServerCmd(Vec<String>),
+    /// `+name` or `-name`. `key` is the number behind it: a key that is bound to the command
+    /// says which one it is, so that of two keys for one action either holds it. A command that
+    /// was typed or stands in an alias has none.
     ActionInput {
         name: String,
         pressed: bool,
+        key: Option<i32>,
     },
     /// A command the console does not know, handed on while the client is connected
     /// ([`CVarRegistry::set_forward_unknown`]): the shell sends the line to the server
@@ -1490,16 +1494,14 @@ impl CVarRegistry {
         let Some(cmd) = self.bind_for_key(key).map(str::to_string) else {
             return Vec::new();
         };
-        if pressed {
-            self.execute_script(&cmd)
-        } else {
-            // Same command buffer as a press: a `wait` inside a `-alias` keeps the tail of the
-            // alias (and the other released commands) for the following frames.
-            let items: VecDeque<PendingCmd> = parser::key_up_commands(&cmd)
-                .into_iter()
-                .map(|t| (t, 0, None))
-                .collect();
-            self.queue_or_run(items)
+        // `Key_Event` (hw.dll 0x101d7500): a line that begins with `+` gets the number of the key
+        // at its end, and when the key goes up the same line runs with `-` for that first `+`.
+        let number = parser::key_number(key);
+        match (cmd.strip_prefix('+'), pressed) {
+            (Some(_), true) => self.execute_script(&format!("{cmd} {number}")),
+            (Some(rest), false) => self.execute_script(&format!("-{rest} {number}")),
+            (None, true) => self.execute_script(&cmd),
+            (None, false) => Vec::new(),
         }
     }
 
@@ -1564,12 +1566,18 @@ impl CVarRegistry {
         // `+action` / `-action` input commands
         // Only the registered hold commands are inputs; an undefined `+x` / `-x` (for example the
         // `-name` release of a `+name` alias that has no `-name` partner) is an unknown command.
+        let key = || {
+            args.first()
+                .filter(|a| !a.is_empty())
+                .map(|a| parser::atoi(a))
+        };
         if let Some(rest) = cmd.strip_prefix('+')
             && is_hold_action(rest)
         {
             actions.push(EngineAction::ActionInput {
                 name: rest.to_string(),
                 pressed: true,
+                key: key(),
             });
             return None;
         }
@@ -1579,6 +1587,7 @@ impl CVarRegistry {
             actions.push(EngineAction::ActionInput {
                 name: rest.to_string(),
                 pressed: false,
+                key: key(),
             });
             return None;
         }
@@ -2716,7 +2725,8 @@ mod tests {
             up,
             vec![EngineAction::ActionInput {
                 name: "duck".into(),
-                pressed: false
+                pressed: false,
+                key: None,
             }],
             "only the part before `wait` runs on the release frame"
         );
@@ -2730,10 +2740,33 @@ mod tests {
             next,
             vec![EngineAction::ActionInput {
                 name: "jump".into(),
-                pressed: false
+                pressed: false,
+                key: None,
             }]
         );
         assert_eq!(reg.pending_wait_count(), 0);
+    }
+
+    /// hw.dll 0x101d7500: the whole line runs once more when the key goes up, only its first `+`
+    /// is a `-`, and the number of the key is behind the last command.
+    #[test]
+    fn a_line_of_several_commands_on_a_key_lets_go_of_the_first_only() {
+        let mut reg = CVarRegistry::new_with_defaults();
+        reg.execute_script(r#"bind k "+jump; +duck""#);
+        let input = |name: &str, pressed, key| EngineAction::ActionInput {
+            name: name.into(),
+            pressed,
+            key,
+        };
+        let duck = input("duck", true, Some(107));
+        assert_eq!(
+            reg.handle_key_bind("k", true),
+            [input("jump", true, None), duck.clone()]
+        );
+        assert_eq!(
+            reg.handle_key_bind("k", false),
+            [input("jump", false, None), duck]
+        );
     }
 
     #[test]
@@ -2755,7 +2788,8 @@ mod tests {
         // never a held input.
         reg.set_forward_unknown(true);
         let up = reg.handle_key_bind("k", false);
-        assert_eq!(up, vec![EngineAction::Forward(vec!["-orphan".into()])]);
+        let line = vec!["-orphan".into(), "107".into()];
+        assert_eq!(up, vec![EngineAction::Forward(line)]);
         // Typed directly, an unregistered hold command is rejected too; registered ones work.
         assert_eq!(
             reg.execute_script("+frobnicate"),
@@ -2765,7 +2799,8 @@ mod tests {
             reg.execute_script("-attack"),
             vec![EngineAction::ActionInput {
                 name: "attack".into(),
-                pressed: false
+                pressed: false,
+                key: None,
             }]
         );
     }
@@ -3145,11 +3180,13 @@ mod tests {
             vec![
                 EngineAction::ActionInput {
                     name: "jump".into(),
-                    pressed: true
+                    pressed: true,
+                    key: None,
                 },
                 EngineAction::ActionInput {
                     name: "duck".into(),
-                    pressed: true
+                    pressed: true,
+                    key: None,
                 }
             ]
         );
@@ -3606,6 +3643,7 @@ mod tests {
             vec![EngineAction::ActionInput {
                 name: "graph".into(),
                 pressed: true,
+                key: None,
             }]
         );
         assert_eq!(
@@ -3613,6 +3651,7 @@ mod tests {
             vec![EngineAction::ActionInput {
                 name: "graph".into(),
                 pressed: false,
+                key: None,
             }]
         );
         reg.bind("n", "+graph");
@@ -3621,6 +3660,7 @@ mod tests {
             vec![EngineAction::ActionInput {
                 name: "graph".into(),
                 pressed: true,
+                key: Some(110),
             }]
         );
         assert_eq!(
@@ -3628,6 +3668,7 @@ mod tests {
             vec![EngineAction::ActionInput {
                 name: "graph".into(),
                 pressed: false,
+                key: Some(110),
             }]
         );
     }

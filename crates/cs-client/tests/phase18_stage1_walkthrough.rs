@@ -1146,7 +1146,7 @@ fn step5_audio_1to1_footsteps_and_5004_events() {
             &mut game,
             &mut view,
             walk_angles,
-            make_cmd(walk_angles, 110.0, 0.0, button::FORWARD | button::RUN, 10),
+            make_cmd(walk_angles, 110.0, 0.0, button::FORWARD, 10),
         );
         for ps in game.connection_mut().predictor_mut().take_sounds() {
             if is_player_footstep_sound(&ps.sample) {

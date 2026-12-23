@@ -147,11 +147,14 @@ fn handshake(server: &mut Server, conn: &mut Connection<LoopbackEndpoint>) -> f6
     server.send_raw(&encode_s2c_connection(1, "loopback", false, 6153));
     conn.pump(2.0 * STEP);
     assert_eq!(conn.state(), &ConnState::Signon);
+    // A frame sends before it reads: the answer goes out with the next one.
+    conn.pump(2.0 * STEP);
     assert_eq!(string_cmds(&server.recv_clc()), vec!["new".to_string()]);
     2.0 * STEP
 }
 
-/// Sends `reliable`, lets the client answer once and returns what it sent.
+/// Sends `reliable`, lets the client read it and answer in the next frame, and returns what it
+/// sent.
 fn exchange(
     server: &mut Server,
     conn: &mut Connection<LoopbackEndpoint>,
@@ -159,9 +162,20 @@ fn exchange(
     reliable: &[u8],
 ) -> Vec<Vec<ClcMessage>> {
     server.send_reliable(reliable);
-    *now += STEP;
-    conn.pump(*now);
+    for _ in 0..2 {
+        *now += STEP;
+        conn.pump(*now);
+    }
     server.recv_clc()
+}
+
+/// Plays the sign-on up to `spawn`: from the resource list on the client sends commands.
+fn up_to_spawn(server: &mut Server, conn: &mut Connection<LoopbackEndpoint>) -> f64 {
+    let mut now = handshake(server, conn);
+    up_to_resource_request(server, conn, &mut now);
+    let reply = exchange(server, conn, &mut now, &resource_list(&[], &[]));
+    assert!(string_cmds(&reply)[0].starts_with("spawn 3 "));
+    now
 }
 
 /// `svc_serverinfo` and the request for the resource list.
@@ -322,6 +336,7 @@ fn missing_files_are_requested_then_the_client_spawns_when_they_arrive() {
         now += STEP;
         conn.pump(now);
     }
+    conn.pump(now + STEP);
     let cmds = string_cmds(&server.recv_clc());
     assert_eq!(cmds.len(), 1, "{cmds:?}");
     assert!(cmds[0].starts_with("spawn 3 "), "{cmds:?}");
@@ -412,6 +427,7 @@ fn a_hostile_server_cannot_make_the_client_store_files() {
         b"abc",
     );
     assert_eq!(*stored.lock().unwrap(), vec!["models/wanted.mdl"]);
+    conn.pump(now + STEP);
     let cmds = string_cmds(&server.recv_clc());
     assert!(cmds.iter().any(|c| c.starts_with("spawn 3 ")), "{cmds:?}");
 }
@@ -652,12 +668,11 @@ fn gap_106_builtin_commands_run_before_aliases_and_wait_defers_the_rest() {
         ("greet", "echo one; wait; echo two\n"),
         ("+duckjump", "echo down\n"),
     ]);
-    exchange(
-        &mut server,
-        &mut conn,
-        &mut now,
-        &msg(|w| write_svc_stufftext(w, "greet; echo three; +duckjump\n")),
-    );
+    server.send_reliable(&msg(|w| {
+        write_svc_stufftext(w, "greet; echo three; +duckjump\n");
+    }));
+    now += STEP;
+    conn.pump(now);
     let seen = |conn: &Connection<LoopbackEndpoint>| -> Vec<String> {
         conn.console_log()
             .iter()
@@ -918,7 +933,7 @@ fn server_prints_and_cvar_queries_are_answered() {
 /// Netchan packets the client sends over `seconds` of 1 ms steps with the given `cl_cmdrate`.
 fn packets_over(rate: &str, seconds: usize) -> usize {
     let (mut server, mut conn) = new_pair(config());
-    let mut now = handshake(&mut server, &mut conn);
+    let mut now = up_to_spawn(&mut server, &mut conn);
     server.recv_raw();
     conn.set_cvar("cl_cmdrate", rate);
     let mut count = 0;
@@ -950,7 +965,7 @@ fn cmd_rate_bounds_clc_move() {
 /// a client sends that makes one command per frame of `dt` seconds.
 fn moves_over(cvars: &[(&str, &str)], frames: usize, dt: f64) -> Vec<(u32, usize, u8, Vec<u8>)> {
     let (mut server, mut conn) = new_pair(config());
-    let mut now = handshake(&mut server, &mut conn);
+    let mut now = up_to_spawn(&mut server, &mut conn);
     for (name, value) in cvars {
         conn.set_cvar(name, value);
     }
@@ -1048,7 +1063,7 @@ fn the_server_of_this_process_gets_a_packet_every_frame() {
 #[test]
 fn the_move_tells_the_share_of_lost_updates() {
     let (mut server, mut conn) = new_pair(config());
-    let mut now = handshake(&mut server, &mut conn);
+    let mut now = up_to_spawn(&mut server, &mut conn);
     let mut loss_after = |lost: u32| {
         server.chan.outgoing_sequence += lost;
         server.send_reliable(&[]);
@@ -1078,7 +1093,7 @@ fn the_move_tells_the_share_of_lost_updates() {
 #[test]
 fn cmd_rate_is_clamped_in_the_cvar_too() {
     let (mut server, mut conn) = new_pair(config());
-    let mut now = handshake(&mut server, &mut conn);
+    let mut now = up_to_spawn(&mut server, &mut conn);
     conn.set_cvar("cl_cmdrate", "5000");
     now += 0.5;
     conn.pump(now);
@@ -1521,4 +1536,29 @@ fn leaving_during_the_handshake_sends_nothing() {
     conn.execute_local("disconnect");
     drop(conn);
     assert!(server.recv_raw().is_empty());
+}
+
+/// `CL_ReadPackets` (hw.dll `0x101a4d50`) reads what came in fragments after all the packets of
+/// the frame, also when a later packet lay behind the last fragment.
+#[test]
+fn a_finished_fragment_stream_is_read_after_the_packets_of_the_frame() {
+    let (mut server, mut conn) = new_pair(config());
+    let now = handshake(&mut server, &mut conn);
+    conn.take_console_lines();
+    server
+        .chan
+        .create_fragments(&msg(|w| write_svc_print(w, "in fragments\n")));
+    let fragments = server
+        .chan
+        .build_packet(&msg(|w| write_svc_print(w, "with them\n")));
+    let later = server
+        .chan
+        .build_packet(&msg(|w| write_svc_print(w, "one packet later\n")));
+    server.send_raw(&fragments);
+    server.send_raw(&later);
+    conn.pump(now + STEP);
+    assert_eq!(
+        conn.take_console_lines(),
+        ["with them", "one packet later", "in fragments"]
+    );
 }

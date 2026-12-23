@@ -280,6 +280,10 @@ pub struct BspDlight {
     pub radius: f32,
     pub minlight: f32,
     pub color: [u8; 3],
+    /// Its time is over, but the last picture still had it. It lights only the faces that another
+    /// light falls on: a face keeps the marks of its lights until it is built without them
+    /// (hw.dll 0x10241b10, 0x10247b50).
+    pub lingering: bool,
 }
 
 /// Face lightmap metadata plus surface plane, 3D AABB, and lightmap-basis projection needed for
@@ -545,6 +549,9 @@ impl LightmapAtlas {
         } else {
             faces.mark_lights(dlights)
         };
+        let alive = (dlights.iter().take(32).enumerate())
+            .filter(|(_, light)| !light.lingering)
+            .fold(0u32, |bits, (bit, _)| bits | 1 << bit);
 
         for (i, face) in faces.iter().enumerate() {
             let r = &face.rect;
@@ -560,7 +567,9 @@ impl LightmapAtlas {
 
             let smax = r.width as usize;
             let tmax = r.height as usize;
-            let lights = marks.get(i).copied().unwrap_or(0);
+            let lights = (marks.get(i).copied())
+                .filter(|marks| marks & alive != 0)
+                .unwrap_or(0);
             let dlight_hits = lights != 0;
 
             let was_lit = prev_dlight_faces[i];
@@ -3688,6 +3697,7 @@ mod tests {
             radius: 180.0,
             minlight: 0.0,
             color: [255, 200, 110],
+            lingering: false,
         };
         let styles = [1.0f32; 64];
         let mut prev_faces = Vec::new();
@@ -3912,6 +3922,10 @@ mod tests {
     }
 
     fn light_quad_at(map: &mut BspMap, light: &BspDlight, origin: Vec3) -> usize {
+        light_quad_by(map, std::slice::from_ref(light), origin)
+    }
+
+    fn light_quad_by(map: &mut BspMap, lights: &[BspDlight], origin: Vec3) -> usize {
         let mut faces = map.build_face_dlight_infos();
         assert_eq!(faces.len(), 1);
         faces.place_model(0, origin);
@@ -3928,7 +3942,7 @@ mod tests {
                 &faces,
                 &styles,
                 &styles,
-                std::slice::from_ref(light),
+                lights,
                 &mut Vec::new(),
                 &GammaTables::default(),
                 false,
@@ -3945,6 +3959,7 @@ mod tests {
             radius: 100.0,
             minlight: 0.0,
             color: [255; 3],
+            lingering: false,
         };
         let mut map = lit_quad();
         assert_eq!(light_quad(&mut map, &light(40.0)), 1);
@@ -3955,6 +3970,29 @@ mod tests {
         assert_eq!(light_quad(&mut map, &light(-100.5)), 0);
     }
 
+    /// hw.dll 0x10247b50: a light whose time is over counts once more, but only where another
+    /// light falls.
+    #[test]
+    fn a_lingering_light_needs_another_one_on_the_face() {
+        let light = |z: f32, lingering: bool| BspDlight {
+            origin: Vec3::new(32.0, 32.0, z),
+            radius: 100.0,
+            minlight: 0.0,
+            color: [100; 3],
+            lingering,
+        };
+        let mut map = lit_quad();
+        let mut lit = |lights: &[BspDlight]| {
+            let faces = light_quad_by(&mut map, lights, Vec3::ZERO);
+            (faces, map.lightmap_atlas.rgba.clone())
+        };
+        let (both, one) = (lit(&[light(40.0, false); 2]), lit(&[light(40.0, false)]));
+        assert!(both.1 != one.1);
+        assert!(lit(&[light(40.0, false), light(40.0, true)]) == both);
+        assert_eq!(lit(&[light(40.0, true)]).0, 0);
+        assert_eq!(lit(&[light(500.0, false), light(40.0, true)]).0, 0);
+    }
+
     /// hw.dll 0x10249960 and 0x102473a0 subtract the origin the entity has in this frame.
     #[test]
     fn a_light_falls_on_a_moved_brush_model_where_it_is_now() {
@@ -3963,6 +4001,7 @@ mod tests {
             radius: 100.0,
             minlight: 0.0,
             color: [255; 3],
+            lingering: false,
         };
         let mut map = lit_quad();
         assert_eq!(light_quad(&mut map, &light(40.0)), 1);
@@ -3984,6 +4023,7 @@ mod tests {
             radius: 50.0,
             minlight: 0.0,
             color: [255; 3],
+            lingering: false,
         };
         // 86 units from the edge of the face, but only 21 luxel units, and 50 behind x = 100.
         assert_eq!(light_quad(&mut map, &light(150.0)), 1);
@@ -4000,6 +4040,7 @@ mod tests {
             radius: 100.0,
             minlight: 0.0,
             color: [255, 20, 1],
+            lingering: false,
         };
         let mut sums = vec![0; 5 * 5 * 3];
         add_dynamic_lights(&face, &[light], 1, 5, &mut sums);

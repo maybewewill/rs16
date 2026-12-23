@@ -377,6 +377,7 @@ fn replay(name: &str, bytes: &[u8], vfs: &Vfs, faults: &mut Vec<String>) {
             feed(&mut conn, 1.0, m, true);
         }
     }
+    conn.enter_game(1.0);
     conn.set_world_collision(Some(world));
 
     let (commands, made_up, wrong_commands) = commands(&hosts);

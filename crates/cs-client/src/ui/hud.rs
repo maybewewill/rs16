@@ -1447,6 +1447,13 @@ pub fn hud_additive_color(rgb: Color32, alpha: u8) -> Color32 {
     Color32::from_rgb_additive(r, g, b)
 }
 
+/// What `FillRGBA` adds to the picture: the graphics card rounds the product, while client.dll
+/// cuts it off in the colours of sprites and texts ([`scale_colors`]).
+pub fn fill_additive_color(rgb: Color32, alpha: u8) -> Color32 {
+    let c = |v: u8| ((u32::from(v) * u32::from(alpha) + 127) / 255) as u8;
+    Color32::from_rgb_additive(c(rgb.r()), c(rgb.g()), c(rgb.b()))
+}
+
 pub struct HudExtrasContext<'a> {
     pub titles: Option<&'a cs_assets::vgui_scripts::TitlesTable>,
     pub loc: Option<&'a cs_assets::scheme::LocalizationTable>,
@@ -1671,7 +1678,7 @@ fn draw_cs16_hud_impl(
         painter.rect_filled(
             screen,
             0.0,
-            hud_additive_color(Color32::from_rgb(50, 225, 50), extras.nvg_alpha),
+            fill_additive_color(Color32::from_rgb(50, 225, 50), extras.nvg_alpha),
         );
     }
     if first_person_view && hud.scoped {
@@ -1695,7 +1702,7 @@ fn draw_cs16_hud_impl(
         state.hidden,
         round_timer_shown(state.bomb),
     );
-    if vis.radar && extras.hud_draw {
+    if vis.radar && state.health_told && extras.hud_draw {
         let pain = extras.anim.map_or([0.0; 4], |a| a.pain_fades);
         let cx = screen.center().x;
         let cy = screen.center().y;
@@ -1802,22 +1809,27 @@ fn draw_cs16_hud_impl(
         if let Some(sp) = sprites {
             let cross_w = sp.sprite_size("cross", scale).map_or(24.0 * scale, |s| s.x);
             let (cross_x, digits_x) = health_layout_x(cross_w, digit_w);
-            let _ = sp.draw_sprite(
-                &painter,
-                "cross",
-                Pos2::new(screen.left() + cross_x, bottom_y),
-                scale,
-                hp_color,
-            );
-            sp.draw_hud_number(
-                &painter,
-                Pos2::new(screen.left() + digits_x, bottom_y),
-                DHN_DRAWZERO | DHN_3DIGITS,
-                health,
-                scale,
-                hp_color,
-            );
-
+            if state.health_told {
+                let _ = sp.draw_sprite(
+                    &painter,
+                    "cross",
+                    Pos2::new(screen.left() + cross_x, bottom_y),
+                    scale,
+                    hp_color,
+                );
+                sp.draw_hud_number(
+                    &painter,
+                    Pos2::new(screen.left() + digits_x, bottom_y),
+                    DHN_DRAWZERO | DHN_3DIGITS,
+                    health,
+                    scale,
+                    hp_color,
+                );
+            }
+        }
+        if let Some(sp) = sprites
+            && state.armor_told
+        {
             let armor_x = (screen.width() / 5.0).floor();
             let (empty_spr, full_spr) = if state.armor_type == 1 {
                 ("suithelmet_empty", "suithelmet_full")
@@ -1853,7 +1865,8 @@ fn draw_cs16_hud_impl(
                 scale,
                 armor_color,
             );
-        } else {
+        }
+        if sprites.is_none() && state.health_told {
             let (cross_x, _) = health_layout_x(24.0 * scale, 20.0 * scale);
             let text_col =
                 Color32::from_rgba_unmultiplied(hp_base.r(), hp_base.g(), hp_base.b(), hp_alpha);
@@ -2288,7 +2301,7 @@ fn draw_cs16_hud_impl(
         .players
         .get(&extras.local_number)
         .is_some_and(|p| p.attrib & 1 != 0);
-    if vis.radar && extras.radar_visible && !marked_dead {
+    if vis.radar && state.health_told && extras.radar_visible && !marked_dead {
         draw_radar_with_extras(&painter, sprites, hud, extras, scale);
     }
 
@@ -2332,7 +2345,7 @@ fn draw_cs16_hud_impl(
                 );
             }
 
-            let mut wy = top_y + bh + 5.0 * scale;
+            let mut wy = top_y + bh;
             if slot == sel_slot && !slot_weapons.is_empty() {
                 for w in &slot_weapons {
                     let has_ammo = weapon_has_ammo(state, w);
@@ -2354,7 +2367,7 @@ fn draw_cs16_hud_impl(
                                 "selection",
                                 Pos2::new(slot_x, wy),
                                 scale,
-                                hud_additive_color(HUD_AMBER, 255),
+                                tint,
                             );
                             if sp
                                 .draw_weapon_card_selected(
@@ -2433,9 +2446,9 @@ fn draw_cs16_hud_impl(
                 for w in &slot_weapons {
                     let has_ammo = weapon_has_ammo(state, w);
                     let col = if has_ammo {
-                        hud_additive_color(HUD_AMBER, 128)
+                        fill_additive_color(HUD_AMBER, 128)
                     } else {
-                        hud_additive_color(Color32::from_rgb(255, 16, 16), 96)
+                        fill_additive_color(Color32::from_rgb(255, 16, 16), 96)
                     };
                     painter.rect_filled(
                         Rect::from_min_size(Pos2::new(slot_x, wy), Vec2::new(bw, bh)),
@@ -3147,7 +3160,7 @@ fn draw_ammo_bar(painter: &egui::Painter, x: f32, y: f32, w: f32, h: f32, frac: 
         painter.rect_filled(
             Rect::from_min_size(Pos2::new(cx, y), Vec2::new(fw, h)),
             0.0,
-            hud_additive_color(Color32::from_rgb(0, 160, 0), 255),
+            fill_additive_color(Color32::from_rgb(0, 160, 0), 255),
         );
         cx += fw;
         rem_w -= fw;
@@ -3156,7 +3169,7 @@ fn draw_ammo_bar(painter: &egui::Painter, x: f32, y: f32, w: f32, h: f32, frac: 
         painter.rect_filled(
             Rect::from_min_size(Pos2::new(cx, y), Vec2::new(rem_w, h)),
             0.0,
-            hud_additive_color(HUD_AMBER, 128),
+            fill_additive_color(HUD_AMBER, 128),
         );
     }
     cx + rem_w
@@ -3176,7 +3189,7 @@ fn draw_radar_dot(
     b: u8,
     a: u8,
 ) {
-    let col = hud_additive_color(Color32::from_rgb(r, g, b), a);
+    let col = fill_additive_color(Color32::from_rgb(r, g, b), a);
     if col == Color32::TRANSPARENT {
         return;
     }
@@ -4585,6 +4598,103 @@ mod tests {
         assert!(filter_active_death_notices(&feed, Some(&times), 10.0, 0.0).is_empty());
     }
 
+    /// What the whole HUD draws without its sprites: filled boxes, and where the rest is.
+    fn boxes_and_rest(
+        hud: &HudState,
+        owned: &HashSet<u8>,
+        buckets: Option<&WeaponMenu>,
+    ) -> (Vec<(Rect, Color32)>, Vec<Rect>) {
+        let names = BTreeMap::new();
+        let view = HudView {
+            hud,
+            now: 1.0,
+            time_sec: 0.0,
+            names: &names,
+            owned,
+            feed: &[],
+            chat: &[],
+            center: None,
+            weapon_switch_timer: 0.0,
+            alive: true,
+            suit: true,
+            scoped: false,
+            origin: Vec3::ZERO,
+            yaw_deg: 0.0,
+        };
+        let extras = HudExtrasContext {
+            local_number: 1,
+            radar_visible: true,
+            hud_draw: true,
+            buckets,
+            ..HudExtrasContext::default()
+        };
+        let ctx = egui::Context::default();
+        ctx.begin_pass(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        });
+        draw_cs16_hud_impl(&ctx, None, &view, &extras, None);
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+        let (mut boxes, mut rest) = (Vec::new(), Vec::new());
+        for s in &out.shapes {
+            match &s.shape {
+                egui::epaint::Shape::Rect(r) => boxes.push((r.rect, r.fill)),
+                other => rest.push(other.visual_bounding_rect()),
+            }
+        }
+        (boxes, rest)
+    }
+
+    #[test]
+    fn health_and_radar_wait_for_the_first_health_message() {
+        // client.dll 0x1004ff60: `Health` switches the element on that draws all of these.
+        let mut hud = HudState::default();
+        let owned = HashSet::new();
+        // The number stands in the lower left corner, the radar in the upper left one.
+        let corners = |hud: &HudState| {
+            let (_, rest) = boxes_and_rest(hud, &owned, None);
+            let within = |corner: Rect| rest.iter().any(|r| corner.contains(r.center()));
+            [
+                within(Rect::from_min_max(Pos2::ZERO, Pos2::new(130.0, 130.0))),
+                within(Rect::from_min_max(
+                    Pos2::new(0.0, 740.0),
+                    Pos2::new(400.0, 800.0),
+                )),
+            ]
+        };
+        assert_eq!(corners(&hud), [false, false]);
+        hud.health_told = true;
+        assert_eq!(corners(&hud), [true, true]);
+    }
+
+    #[test]
+    fn weapon_cards_start_right_under_the_number_tiles() {
+        // client.dll 0x10044840: the first card stands at 10 plus the height of a tile (20 here).
+        let mut hud = HudState::default();
+        let usp = cs_clientcore::hud::WeaponInfo {
+            name: "weapon_usp".into(),
+            ammo1_type: 255,
+            ammo1_max: 0,
+            ammo2_type: 255,
+            ammo2_max: 0,
+            slot: 1,
+            position: 4,
+            weapon_id: 16,
+            flags: 0,
+        };
+        hud.weapons.insert(16, usp);
+        let owned = HashSet::from([16, 31]);
+        let mut menu = WeaponMenu::default();
+        menu.on_slot(&hud, 1 << 16 | 1 << 31, 2, 0.0);
+        assert_eq!(menu.selected(), Some(16));
+        let (closed, _) = boxes_and_rest(&hud, &owned, None);
+        let (open, _) = boxes_and_rest(&hud, &owned, Some(&menu));
+        let new: Vec<_> = open.iter().filter(|b| !closed.contains(b)).collect();
+        assert_eq!(new.len(), 1, "{new:?}");
+        assert_eq!(new[0].0.top(), 30.0);
+    }
+
     fn radar_fill_colors(hud: &HudState, local_team: &str, now: f64) -> Vec<Color32> {
         let names = BTreeMap::new();
         let owned = HashSet::new();
@@ -4634,8 +4744,8 @@ mod tests {
     #[test]
     fn gap_179_radar_paints_violet_teammates_red_carriers_and_hides_the_dead_and_enemies() {
         use cs_clientcore::hud::PlayerScore;
-        let violet = hud_additive_color(Color32::from_rgb(150, 75, 250), 235);
-        let red = hud_additive_color(Color32::from_rgb(250, 0, 0), 235);
+        let violet = fill_additive_color(Color32::from_rgb(150, 75, 250), 235);
+        let red = fill_additive_color(Color32::from_rgb(250, 0, 0), 235);
         let player = |team: &str, attrib: u8| PlayerScore {
             team: team.to_string(),
             attrib,
@@ -4674,14 +4784,14 @@ mod tests {
 
         // A mate marked with `trackplayer` is red.
         hud.players.insert(6, player("CT", 0));
-        let marked = hud_additive_color(Color32::from_rgb(185, 20, 20), 235);
+        let marked = fill_additive_color(Color32::from_rgb(185, 20, 20), 235);
         assert!(radar_fill_colors(&hud, "CT", 100.0).contains(&marked));
     }
 
     #[test]
     fn the_bomb_and_hostages_blink_on_the_radar_of_the_team_they_matter_to() {
         use cs_proto48::usermsg::CsUserMsg;
-        let color = |r, g, b| hud_additive_color(Color32::from_rgb(r, g, b), 245);
+        let color = |r, g, b| fill_additive_color(Color32::from_rgb(r, g, b), 245);
         let (bomb, alive, killed) = (color(250, 0, 0), color(50, 50, 255), color(250, 25, 25));
         let mut hud = HudState::default();
         let send = |hud: &mut HudState, name: &str, msg| {
@@ -4731,7 +4841,10 @@ mod tests {
         use cs_clientcore::hud::PlayerScore;
         let (names, owned) = (BTreeMap::new(), HashSet::new());
         let radar = |suit: bool, attrib: u8, observer_mode: i32| {
-            let mut state = HudState::default();
+            let mut state = HudState {
+                health_told: true,
+                ..HudState::default()
+            };
             let me = PlayerScore {
                 attrib,
                 ..Default::default()
@@ -4843,7 +4956,7 @@ mod tests {
         let mut extras = HudExtrasContext::default();
         assert_eq!(
             nvg_fill(&extras),
-            vec![Color32::from_rgb_additive(21, 97, 21)]
+            vec![Color32::from_rgb_additive(22, 97, 22)]
         );
         let mut cvars = cs_cvar::CVarRegistry::new_with_defaults();
         for _ in 0..3 {
@@ -4852,7 +4965,7 @@ mod tests {
         extras.apply_cvars(&cvars);
         assert_eq!(
             nvg_fill(&extras),
-            vec![Color32::from_rgb_additive(27, 123, 27)]
+            vec![Color32::from_rgb_additive(27, 124, 27)]
         );
     }
 

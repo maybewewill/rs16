@@ -370,8 +370,10 @@ fn lights_to_bsp_dlights(lights: &GpuLightsUniform) -> ([BspDlight; MAX_BSP_DLIG
         radius: 0.0,
         minlight: 0.0,
         color: [0, 0, 0],
+        lingering: false,
     });
-    let nd = (lights.counts[0] as usize)
+    let alive = lights.counts[0] as usize;
+    let nd = (alive + lights.counts[2] as usize)
         .min(lights.dlight_pos_rad.len())
         .min(MAX_BSP_DLIGHTS);
     for (i, slot) in buf.iter_mut().take(nd).enumerate() {
@@ -386,6 +388,7 @@ fn lights_to_bsp_dlights(lights: &GpuLightsUniform) -> ([BspDlight; MAX_BSP_DLIG
                 (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
                 (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
             ],
+            lingering: i >= alive,
         };
     }
     (buf, nd)

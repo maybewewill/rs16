@@ -718,27 +718,27 @@ fn gap_194_web_cvar_keybinds_and_all_cs16_standard_keys_dispatch_commands() {
     // DOM button 1 = mouse3, button 3 = mouse4, button 4 = mouse5.
     st.on_mouse_button_event(1, true);
     assert!(
-        st.input.actions.contains("jump"),
+        st.input.keys.active_actions.contains("jump"),
         "mouse3 custom bind must activate +jump"
     );
     st.on_mouse_button_event(1, false);
-    assert!(!st.input.actions.contains("jump"));
+    assert!(!st.input.keys.active_actions.contains("jump"));
 
     st.on_mouse_button_event(3, true);
     assert!(
-        st.input.actions.contains("voicerecord"),
+        st.input.keys.active_actions.contains("voicerecord"),
         "mouse4 custom bind must activate +voicerecord"
     );
     st.on_mouse_button_event(3, false);
-    assert!(!st.input.actions.contains("voicerecord"));
+    assert!(!st.input.keys.active_actions.contains("voicerecord"));
 
     st.on_mouse_button_event(4, true);
     assert!(
-        st.input.actions.contains("duck"),
+        st.input.keys.active_actions.contains("duck"),
         "mouse5 custom bind must activate +duck"
     );
     st.on_mouse_button_event(4, false);
-    assert!(!st.input.actions.contains("duck"));
+    assert!(!st.input.keys.active_actions.contains("duck"));
 
     // 2. Standard CS 1.6 keys enumerated in GAP-194:
     // T (spray impulse 201), F (flashlight impulse 100)
@@ -759,9 +759,9 @@ fn gap_194_web_cvar_keybinds_and_all_cs16_standard_keys_dispatch_commands() {
 
     // K (+voicerecord)
     assert!(st.on_key_event("KeyK", "k", true, false, false, false, false, false));
-    assert!(st.input.actions.contains("voicerecord"));
+    assert!(st.input.keys.active_actions.contains("voicerecord"));
     assert!(st.on_key_event("KeyK", "k", false, false, false, false, false, false));
-    assert!(!st.input.actions.contains("voicerecord"));
+    assert!(!st.input.keys.active_actions.contains("voicerecord"));
 
     // Arrows (+forward, +back, +left, +right)
     for (code, action) in [
@@ -772,12 +772,12 @@ fn gap_194_web_cvar_keybinds_and_all_cs16_standard_keys_dispatch_commands() {
     ] {
         assert!(st.on_key_event(code, code, true, false, false, false, false, false));
         assert!(
-            st.input.actions.contains(action),
+            st.input.keys.active_actions.contains(action),
             "{code} must activate +{action}"
         );
         assert!(st.on_key_event(code, code, false, false, false, false, false, false));
         assert!(
-            !st.input.actions.contains(action),
+            !st.input.keys.active_actions.contains(action),
             "{code} release must clear +{action}"
         );
     }

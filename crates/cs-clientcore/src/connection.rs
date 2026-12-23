@@ -313,6 +313,13 @@ pub struct Connection<T: PacketTransport> {
     last_sent_sequence: u32,
     /// `cls.datagram`: unreliable messages (voice, `vban`) that ride behind the next `clc_move`.
     datagram: Vec<u8>,
+    /// What came complete in fragments since the last frame: read after all packets.
+    late_streams: Vec<Vec<u8>>,
+    late_files: Vec<Vec<u8>>,
+    /// The first entities came in this frame.
+    signed_on: bool,
+    /// The resource list of this map is here (`cls.state` 4): from now on commands go out.
+    resources_listed: bool,
     /// `datagram` holds a `clc_voicedata`.
     voice_queued: bool,
     voice: VoiceStatus,
@@ -439,6 +446,10 @@ impl<T: PacketTransport> Connection<T> {
             history: VecDeque::new(),
             last_sent_sequence: 0,
             datagram: Vec::new(),
+            late_streams: Vec::new(),
+            late_files: Vec::new(),
+            signed_on: false,
+            resources_listed: false,
             voice_queued: false,
             voice: VoiceStatus::default(),
             last_cmd: GoldSrcUserCmd::default(),
@@ -561,15 +572,8 @@ impl<T: PacketTransport> Connection<T> {
     /// `Host_Frame` (hw.dll `0x101d43d0`): sends the commands, then receives everything waiting.
     /// Before that it answers what it received in the same call.
     pub fn pump(&mut self, now: f64) {
-        if self.state == ConnState::InGame {
-            self.pump_send(now);
-            self.pump_read(now);
-        } else {
-            self.begin_frame(now);
-            self.receive(now);
-            self.send_due(now);
-            self.run_prediction(now, Pass::Move);
-        }
+        self.pump_send(now);
+        self.pump_read(now);
     }
 
     /// The first half of a frame against the server of this process, up to the server's own
@@ -578,8 +582,19 @@ impl<T: PacketTransport> Connection<T> {
     /// makes the player's own sounds and weapon effects.
     pub fn pump_send(&mut self, now: f64) {
         self.begin_frame(now);
-        self.send_due(now);
+        if !self.in_handshake() {
+            self.send_due(now);
+        }
         self.run_prediction(now, Pass::Move);
+    }
+
+    /// Still asking for the connection. These packets go out after the frame has read what came
+    /// in (hw.dll `0x101a14c0`, behind `0x101a4d50`).
+    fn in_handshake(&self) -> bool {
+        matches!(
+            self.state,
+            ConnState::AwaitChallenge | ConnState::AwaitConnection
+        )
     }
 
     /// The second half, after the server's frame: what it answered, and the prediction from it
@@ -590,9 +605,13 @@ impl<T: PacketTransport> Connection<T> {
         if self.chan.as_ref().map(|c| c.incoming_sequence) != before {
             self.run_prediction(now, Pass::Redo);
         }
+        if self.in_handshake() {
+            self.send_due(now);
+        }
     }
 
     fn begin_frame(&mut self, now: f64) {
+        self.enter_game(now);
         self.frametime = (now - self.now).clamp(0.0, MAX_FRAMETIME);
         self.now = now;
         self.host_frame = self.host_frame.wrapping_add(1);
@@ -666,6 +685,7 @@ impl<T: PacketTransport> Connection<T> {
             self.handle_datagram(&data, now);
             self.run_prediction(now, Pass::Packet);
         }
+        self.read_fragments(now);
 
         while self.frame_times.front().is_some_and(|&t| t <= now - 1.0) {
             self.frame_times.pop_front();
@@ -722,7 +742,11 @@ impl<T: PacketTransport> Connection<T> {
                         return;
                     }
                 }
-                self.send_commands(now);
+                if self.state == ConnState::Signon && !self.resources_listed {
+                    self.send_empty_packet(now);
+                } else {
+                    self.send_commands(now);
+                }
             }
             ConnState::Idle
             | ConnState::Rejected(_)
@@ -2026,7 +2050,7 @@ impl<T: PacketTransport> Connection<T> {
         }
         // The end of `CL_ParseServerMessage` (hw.dll `0x101a7cb0`): the stream is kept after it was
         // handled, in the signon spool (`demoheader.dmf`) while the client is not yet active, so
-        // the packet that completes the sign-on is not spooled, and in a running recording.
+        // the frame that completes the sign-on is still spooled, and in a running recording.
         let sequences = self.demo_sequences();
         if self.state != ConnState::InGame {
             self.signon_spool
@@ -2170,19 +2194,27 @@ impl<T: PacketTransport> Connection<T> {
         self.buffered_fragments = buffered;
         // A stream that does not parse to its end still yields the messages before the bad
         // one; the rest of that stream is lost (no message boundary), the connection goes on.
-        let mut failed = false;
         self.frames.start_message(incoming.sequence);
-        let streams = std::iter::once(incoming.payload).chain(incoming.completed_normal_stream);
-        for stream in streams {
-            failed |= self.process_stream(now, &stream);
-        }
+        let failed = self.process_stream(now, &incoming.payload);
+        self.late_streams.extend(incoming.completed_normal_stream);
+        self.late_files.extend(incoming.completed_file_stream);
         if self.opcode_log.len() > 2 * OPCODE_LOG_CAPACITY {
             self.opcode_log.drain(..OPCODE_LOG_CAPACITY);
         }
         if failed {
             self.stats.parse_errors += 1;
         }
-        if let Some(file) = incoming.completed_file_stream {
+    }
+
+    /// `CL_ReadPackets` (hw.dll `0x101a4d50`) reads what came in fragments when no packet is left:
+    /// first the messages, then the file.
+    fn read_fragments(&mut self, now: f64) {
+        for stream in std::mem::take(&mut self.late_streams) {
+            if self.process_stream(now, &stream) {
+                self.stats.parse_errors += 1;
+            }
+        }
+        for file in std::mem::take(&mut self.late_files) {
             self.on_file_stream(&file, now);
         }
     }
@@ -2495,6 +2527,7 @@ impl<T: PacketTransport> Connection<T> {
         }
         self.resources.estimate_missing(self.files.as_ref());
         self.awaiting_resources = true;
+        self.resources_listed = true;
         self.request_missing();
     }
 
@@ -2647,10 +2680,14 @@ impl<T: PacketTransport> Connection<T> {
         self.resources.clear();
         self.precache.clear();
         self.awaiting_resources = false;
+        self.resources_listed = false;
         self.signon_num = 0;
         self.signon_progress = None;
         self.download_started = None;
         self.buffered_fragments = 0;
+        self.late_streams.clear();
+        self.late_files.clear();
+        self.signed_on = false;
     }
 
     /// Replaces the entity view with the complete frame the parser rebuilt from this update.
@@ -2679,7 +2716,14 @@ impl<T: PacketTransport> Connection<T> {
         }
         self.frame_times.push_back(now);
         self.last_entity_seq = Some(self.ctx.last_incoming_seq);
-        if self.state == ConnState::Signon {
+        self.signed_on |= self.state == ConnState::Signon;
+    }
+
+    /// The first entities complete the sign-on, but the client is active only from the next frame
+    /// on (hw.dll `0x101a13b0`). What else came in this frame still belongs to the sign-on, also
+    /// in a recording: the server sends most of it together with the first entities.
+    fn enter_game(&mut self, now: f64) {
+        if std::mem::take(&mut self.signed_on) && self.state == ConnState::Signon {
             self.state = ConnState::InGame;
             if let Some(rec) = self.recorder.as_mut() {
                 rec.mark_signon_complete(now);
@@ -2703,6 +2747,13 @@ impl<T: PacketTransport> Connection<T> {
     /// One netchan packet: `clc_move` with every command numbered since the previous packet (or
     /// the last command repeated with `msec = 0`) and `cl_cmdbackup` older ones, then
     /// `clc_delta` when there is a delta base.
+    /// `CL_Move` (hw.dll `0x101a3a40`) before the resource list is here: in every frame a packet
+    /// with nothing but what is reliable, and no command.
+    fn send_empty_packet(&mut self, now: f64) {
+        self.cmd_queue.clear();
+        self.transmit(&[], now);
+    }
+
     fn send_netchan_packet(&mut self, now: f64) {
         if self.can_move() {
             while self.cmd_queue.len() > 1 {
@@ -2723,7 +2774,6 @@ impl<T: PacketTransport> Connection<T> {
             }
         }
         let backups = self.command_backups();
-        let cmd_lerp = self.command_lerp();
         if now >= self.packet_loss_at {
             self.packet_loss = self.net_graph.recent_loss();
             self.packet_loss_at = now + 1.0;
@@ -2799,15 +2849,24 @@ impl<T: PacketTransport> Connection<T> {
         }
         self.datagram.clear();
         self.voice_queued = false;
+        self.transmit(unreliable.as_slice(), now);
+    }
+
+    /// `Netchan_Transmit` with this payload beside the reliable part.
+    fn transmit(&mut self, unreliable: &[u8], now: f64) {
+        let cmd_lerp = self.command_lerp();
+        let Some(chan) = self.chan.as_mut() else {
+            return;
+        };
         let outgoing_seq = chan.outgoing_sequence;
         let packet = match self.withheld_reliable_ack {
             Some(ack) => {
                 let own = std::mem::replace(&mut chan.incoming_reliable_sequence, ack);
-                let packet = chan.build_packet(&unreliable.into_bytes());
+                let packet = chan.build_packet(unreliable);
                 chan.incoming_reliable_sequence = own;
                 packet
             }
-            None => chan.build_packet(&unreliable.into_bytes()),
+            None => chan.build_packet(unreliable),
         };
         let lerp_msec = self.last_cmd.lerp_msec;
         let cmdrate = self.cvars.float("cl_cmdrate");
@@ -3231,11 +3290,16 @@ mod fx_tests {
         let mut pw = MsgWriter::new();
         cs_proto48::messages::write_svc_print(&mut pw, "signon resources\n");
         gap121_feed(&mut conn, 100.2, pw.as_slice());
-        // First uncompressed update ends the sign-on.
+        // The first uncompressed update ends the sign-on, but the client is active only from the
+        // next frame on: what else this frame brings is spooled like the update itself.
         gap121_feed(&mut conn, 100.4, &gap121_entity_stream(false));
+        assert_eq!(conn.state, ConnState::Signon);
+        gap121_feed(&mut conn, 100.4, pw.as_slice());
+        assert_eq!(conn.signon_spool.len(), 4);
+        conn.begin_frame(100.5);
         assert_eq!(conn.state, ConnState::InGame);
-        // The packet that completes the sign-on is not spooled (`state == 5` after the parse).
-        assert_eq!(conn.signon_spool.len(), 2);
+        gap121_feed(&mut conn, 100.5, pw.as_slice());
+        assert_eq!(conn.signon_spool.len(), 4);
         let pending_before = conn.chan.as_ref().unwrap().pending_reliable_bytes();
 
         // `record` typed in game.
@@ -3269,14 +3333,14 @@ mod fx_tests {
         let loading = &demo.directory[0];
         assert_eq!(loading.description, "LOADING");
         assert_eq!(loading.entry_type, 0);
-        // serverinfo + print, then the section terminator.
-        assert_eq!(loading.frames.len(), 3);
+        // serverinfo, print, the first entities and what came with them, then the terminator.
+        assert_eq!(loading.frames.len(), 5);
         assert!(
-            loading.frames[..2]
+            loading.frames[..4]
                 .iter()
                 .all(|f| f.frame_type_raw == 0 && matches!(f.data, DemoFrameData::NetMsg(_)))
         );
-        assert!(matches!(loading.frames[2].data, DemoFrameData::NextSection));
+        assert!(matches!(loading.frames[4].data, DemoFrameData::NextSection));
         let play = &demo.directory[1];
         assert_eq!(play.description, "Playback");
         assert!(matches!(play.frames[0].data, DemoFrameData::DemoStart));
@@ -3310,6 +3374,7 @@ mod fx_tests {
         conn.state = ConnState::Signon;
         client_frame(&mut conn, 100.0, &gap121_serverinfo_stream());
         client_frame(&mut conn, 100.5, &gap121_entity_stream(false));
+        conn.enter_game(100.5);
         let mut w = MsgWriter::new();
         cs_proto48::messages::write_svc_print(&mut w, "x\n");
         (conn, w.into_bytes())
@@ -3428,7 +3493,8 @@ mod fx_tests {
         cs_proto48::messages::write_svc_print(&mut pw, "old map\n");
         gap121_feed(&mut conn, 1.1, pw.as_slice());
         gap121_feed(&mut conn, 1.2, &gap121_entity_stream(false));
-        assert_eq!(conn.signon_spool.len(), 2);
+        conn.enter_game(1.3);
+        assert_eq!(conn.signon_spool.len(), 3);
         // A level change while in game: the next serverinfo clears the spool first.
         gap121_feed(&mut conn, 50.0, &gap121_serverinfo_stream());
         assert_eq!(conn.signon_spool.len(), 1);

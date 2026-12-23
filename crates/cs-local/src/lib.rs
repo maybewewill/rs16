@@ -1553,7 +1553,7 @@ mod tests {
         let mut any_damage_or_kill = false;
         let mut max_moved_bots = 0usize;
 
-        for _ in 0..8 {
+        for _ in 0..20 {
             for _ in 0..100 {
                 local.step();
                 let sv = local.server();

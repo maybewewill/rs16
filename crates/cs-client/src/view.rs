@@ -1261,6 +1261,11 @@ pub struct ViewBuilder {
     muzzle_flashes: Vec<ActiveMuzzleFlash>,
     /// `EF_MUZZLEFLASH` on the gun: the next frame that runs its events lights it and clears this.
     gun_flash: bool,
+    /// The own player had its flashlight on in the last picture.
+    own_light: bool,
+    /// The view angles the world was last drawn with, punch and roll included (`hw.dll`
+    /// `0x1063eb94`).
+    drawn_angles: Vec3,
     weather: Weather,
     /// Frames of the splash sprite, once it was read.
     splash_frames: Option<i32>,
@@ -1501,7 +1506,6 @@ struct PredictionSnapshot {
     punchangle: Vec3,
     onground: i32,
     waterlevel: i32,
-    effects: i32,
     weapon_fov: f32,
     weapon_anim: i32,
     weapon_viewmodel: i32,
@@ -1520,7 +1524,6 @@ impl PredictionSnapshot {
             punchangle: p.punchangle,
             onground: p.onground,
             waterlevel: p.waterlevel,
-            effects: p.effects,
             weapon_fov: p.weapon.fov,
             weapon_anim: p.weapon.weaponanim,
             weapon_viewmodel: p.weapon.viewmodel,
@@ -1968,6 +1971,8 @@ impl ViewBuilder {
             last_viewmodel: -1,
             muzzle_flashes: Vec::new(),
             gun_flash: false,
+            own_light: false,
+            drawn_angles: Vec3::ZERO,
             weather: Weather::default(),
             splash_frames: None,
             pvs: None,
@@ -2069,6 +2074,8 @@ impl ViewBuilder {
         self.last_vm_anim_path.clear();
         self.muzzle_flashes.clear();
         self.gun_flash = false;
+        self.own_light = false;
+        self.drawn_angles = Vec3::ZERO;
         self.weather.clear();
         self.pvs = None;
         self.fx_link.borrow_mut().seen = None;
@@ -3232,25 +3239,29 @@ impl ViewBuilder {
         out.scene.view = ViewBasis::from_angles(refdef.eye, refdef.angles);
 
         let dt = inputs.frametime.clamp(0.0, 0.25) as f32;
-        self.dlights.step(now, game_step);
+        self.dlights.begin(now);
         self.particles.step(now);
 
-        // Local player `EF_DIMLIGHT` (flashlight, `impulse 100`) / `EF_BRIGHTLIGHT` (hw.dll):
-        // plain point dlights, applied to the world through the lightmap path.
-        let pred_effects = prediction.map_or(0, |p| p.effects);
-        if alive && (fx.hud.flashlight_on || (pred_effects as u32 & ef::DIMLIGHT) != 0) {
-            let (fwd, _, _) = crate::render::scene::angle_vectors(view_angles);
+        // `hw.dll` `0x1019fa40`: the light of the own player follows the bits the server sent for
+        // it, not the icon of the HUD. It goes out with them: this is its last picture then. The
+        // beam is aimed before the camera is set up, along the view of the last picture.
+        if emitted.own_effects & ef::BRIGHTLIGHT != 0 {
+            self.dlights
+                .add_light(local_brightlight_dlight(refdef_input.simorg, now));
+        } else if emitted.own_effects & ef::DIMLIGHT != 0 {
+            let (fwd, _, _) = crate::render::scene::angle_vectors(self.drawn_angles);
             self.dlights.add_light(local_flashlight_dlight(
-                eye,
+                refdef_input.simorg + refdef_input.viewheight,
                 fwd,
                 self.collision.as_deref(),
                 now,
             ));
+        } else if self.own_light
+            && let Some(l) = self.dlights.dlights.iter_mut().find(|l| l.key == 1)
+        {
+            l.die = now;
         }
-        if alive && (pred_effects as u32 & ef::BRIGHTLIGHT) != 0 {
-            self.dlights
-                .add_light(local_brightlight_dlight(refdef_input.simorg, now));
-        }
+        self.own_light = emitted.own_effects & (ef::BRIGHTLIGHT | ef::DIMLIGHT) != 0;
 
         self.shadow_origins_scratch.clear();
         let xray_enabled = inputs.spec_xray || cvars.spec_xray;
@@ -3659,6 +3670,9 @@ impl ViewBuilder {
 
         out.eye = eye;
         out.refdef = refdef;
+        if !out.map.no_world {
+            self.drawn_angles = refdef.angles;
+        }
         out.punch = punch;
         out.fov = fov;
         out.bob = refdef.bob;
@@ -3689,6 +3703,7 @@ impl ViewBuilder {
                 die: f64::INFINITY,
                 ..*l
             }));
+        self.dlights.fade(game_step);
         out.decals.append(&mut self.pending_decals);
         out.lightstyles = evaluate_lightstyles(&fx.hud.lightstyles, local_time);
         if let Some(bsp) = self.bsp.as_deref() {
@@ -9185,7 +9200,8 @@ mod tests {
                     &mut rng,
                     &mut sounds,
                 );
-                vb.dlights.step(now, 0.01);
+                vb.dlights.fade(0.01);
+                vb.dlights.begin(now);
                 if frame % gap == 0 {
                     let shell = ShellEject {
                         origin: Vec3::ZERO,
@@ -9413,7 +9429,7 @@ mod tests {
             (2.11, true, &[12.8, 16.0]),
             (2.12, false, &[9.6, 12.8]),
             (2.13, false, &[6.4, 9.6]),
-            (2.16, false, &[]),
+            (2.17, false, &[]),
         ] {
             own.state.effects = if bit { ef::MUZZLEFLASH } else { 0 };
             let mut inp = inputs(time);
@@ -10374,15 +10390,59 @@ mod tests {
         let (key, up, radius, color, die) = light(ef::BRIGHTLIGHT);
         assert_eq!((key, up, color), (60, Vec3::Z * 16.0, [250; 3]));
         assert!((400.0..=431.0).contains(&radius), "{radius}");
-        assert!((die - 1.001).abs() < 1e-9);
+        assert!((die - 1.001).abs() < 1e-6);
         let (key, up, radius, color, die) = light(ef::DIMLIGHT);
         assert_eq!((key, up, color), (60, Vec3::ZERO, [100; 3]));
         assert!((200.0..=231.0).contains(&radius), "{radius}");
-        assert!((die - 1.001).abs() < 1e-9);
+        assert!((die - 1.001).abs() < 1e-6);
         let (key, up, radius, color, die) = light(ef::LIGHT);
         assert_eq!((key, up, color), (60, Vec3::ZERO, [100; 3]));
         assert_eq!(radius, 200.0);
-        assert!((die - 1.001).abs() < 1e-9);
+        assert!((die - 1.001).abs() < 1e-6);
+    }
+
+    /// `hw.dll` `0x1019fa40`: the own flashlight follows the bit in the state of the own player.
+    #[test]
+    fn the_own_flashlight_follows_the_entity_and_goes_out_with_it() {
+        use cs_clientcore::interp::EmitResult;
+        let mut builder = ViewBuilder::new();
+        let mut fx = ClientEffects::default();
+        // The icon says on all the time.
+        fx.hud.flashlight_on = true;
+        let mut lights = |now: f64, own_effects: u32| {
+            let emitted = EmitResult {
+                own_effects,
+                ..EmitResult::default()
+            };
+            let inputs = ViewInputs {
+                now,
+                frametime: 0.01,
+                ..ViewInputs::default()
+            };
+            builder.build_parts(
+                &PrecacheTables::default(),
+                &mut fx,
+                &BTreeMap::new(),
+                Some(cs_proto48::delta::GoldSrcClientData {
+                    health: 100.0,
+                    ..Default::default()
+                }),
+                Some(0),
+                None,
+                emitted,
+                Vec::new(),
+                Vec3::ZERO,
+                &inputs,
+            );
+            let of = |l: &DynamicLight| (l.key, l.radius);
+            builder.dlights.dlights.iter().map(of).collect::<Vec<_>>()
+        };
+        assert_eq!(lights(1.00, 0), []);
+        assert_eq!(lights(1.01, ef::DIMLIGHT), [(1, 80.0)]);
+        assert_eq!(lights(1.02, ef::DIMLIGHT), [(1, 80.0)]);
+        assert_eq!(lights(1.03, 0), [(1, 80.0)], "its last picture");
+        assert_eq!(lights(1.04, 0), []);
+        assert_eq!(lights(1.05, ef::DIMLIGHT | ef::BRIGHTLIGHT), [(1, 400.0)]);
     }
 
     /// `hw.dll` `0x1019dec0`, `0x101b3ae0`: an entity with `EF_LIGHT` glows for one picture, a

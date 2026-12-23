@@ -1972,7 +1972,7 @@ impl Cs16App {
                     }
                     EngineAction::Connect(addr) => self.connect_remote(&addr),
                     EngineAction::Screenshot(custom_path) => self.queue_snapshot(custom_path),
-                    EngineAction::ActionInput { name, pressed } => {
+                    EngineAction::ActionInput { name, pressed, key } => {
                         if name == "commandmenu" {
                             self.command_menu_ui.set_open(pressed);
                             self.sync_cursor_capture();
@@ -1980,7 +1980,7 @@ impl Cs16App {
                         // `lookspring`: letting go of mouse look centres the view.
                         let centre =
                             name == "mlook" && !pressed && self.cvars.get_bool("lookspring");
-                        self.input_state.apply_action_input(name, pressed);
+                        self.input_state.apply_key_input(name, pressed, key);
                         if centre {
                             self.pitch_drift.start(self.cvars.get_f32("v_centerspeed"));
                         }
@@ -2669,6 +2669,19 @@ impl Cs16App {
         }
     }
 
+    /// `CHudAmmo::Think`: in a game once a frame before the command, in a demo with the client data
+    /// of every recorded frame (`hw.dll` `0x10197400`, `0x10199cc0`).
+    fn think_weapon_menu(&mut self) {
+        let attack = self.input_state.attack_down();
+        let bits = self.session.owned_weapons();
+        let menu = &mut self.weapon_menu;
+        let step = self.session.with_hud(|hud| menu.think(hud, bits, attack));
+        if let Some(step) = step.flatten() {
+            self.input_state.release_attack();
+            self.apply_weapon_menu_step(Some(step));
+        }
+    }
+
     /// Queues this frame's usercmd(s). At default `fps_max 100` (`fps_override 0`), emits 1
     /// command per frame; when `fps_override 1` runs above `105 FPS` with `cl_cmd_100hz 1`,
     /// emits commands on a clean `10 ms` (`100 Hz`) cadence.
@@ -2677,13 +2690,8 @@ impl Cs16App {
             self.input_state.consume_impulses();
             return;
         }
-        let attack = self.input_state.attack_down();
-        let bits = self.session.owned_weapons();
-        let menu = &mut self.weapon_menu;
-        let step = self.session.with_hud(|hud| menu.think(hud, bits, attack));
-        if let Some(step) = step.flatten() {
-            self.input_state.release_attack();
-            self.apply_weapon_menu_step(Some(step));
+        if !self.session.is_demo() {
+            self.think_weapon_menu();
         }
         let fps_max = finite_or(self.cvars.get_f32("fps_max"), 100.0);
         let fps_override = self.cvars.get_bool("fps_override");
@@ -2709,10 +2717,15 @@ impl Cs16App {
             side: self.cvars.get_f32("cl_sidespeed"),
             up: self.cvars.get_f32("cl_upspeed"),
             walk_key: self.cvars.get_f32("cl_movespeedkey"),
+            max: self.session.client_maxspeed(),
         };
+        let score = health == 0 || self.hud_intermission();
+        let joystick = self.cvars.get_f32("joystick") != 0.0;
         let interp = self.session.interp();
         for (idx, msec) in ticks.into_iter().enumerate() {
-            let held = self.input_state.held(capture);
+            let mut held = self.input_state.held(capture);
+            // Taken by the first command, zero for the rest.
+            held.mouse_move = std::mem::take(&mut self.mouse_move);
             let lerp_dt = if use_grid { 0.01 } else { dt as f32 };
             let params = CmdParams {
                 msec,
@@ -2722,15 +2735,12 @@ impl Cs16App {
                 } else {
                     0
                 },
+                score,
+                joystick,
             };
             let mut cmd = build_usercmd(&held, angles, params, &speeds);
             cmd.weaponselect = std::mem::take(&mut self.pending_weaponselect);
             cmd.lightlevel = self.frame_view.light_level;
-            // Taken by the first command, zero for the rest.
-            let mouse = std::mem::take(&mut self.mouse_move);
-            cmd.forwardmove += mouse.x;
-            cmd.sidemove += mouse.y;
-            cmd.upmove += mouse.z;
             self.last_move = Vec3::new(cmd.forwardmove, cmd.sidemove, cmd.upmove);
             self.session.queue_cmd(cmd);
             if idx == 0 {
@@ -2999,17 +3009,10 @@ impl Cs16App {
         if !drifts {
             return;
         }
-        // The original clamps the command to the speed of the weapon before it is sent.
-        let (wish, max) = (self.last_move.length(), body.maxspeed);
-        let clamp = if max > 0.0 && wish > max {
-            max / wish
-        } else {
-            1.0
-        };
         let frame = DriftFrame {
             frametime: dt,
             grounded: body.onground && !self.is_noclipping(),
-            forwardmove: self.last_move.x * clamp,
+            forwardmove: self.last_move.x,
             forwardspeed: self.cvars.get_f32("cl_forwardspeed"),
             centermove: self.cvars.get_f32("v_centermove"),
             centerspeed: self.cvars.get_f32("v_centerspeed"),
@@ -3160,6 +3163,9 @@ impl Cs16App {
         let ran = self.cvars.take_client_commands();
         self.session.note_client_commands(ran);
         self.session.advance(frame_dt);
+        if self.session.take_demo_client_data_read() {
+            self.think_weapon_menu();
+        }
         if !self.session.is_recording() {
             // The connection ended, and the recording with it.
             self.finish_demo();

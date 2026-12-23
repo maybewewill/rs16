@@ -173,8 +173,8 @@ pub struct EmitResult {
     /// Players first, then the other entities, each by number (`CL_LinkPlayers`,
     /// `CL_LinkPacketEntities`).
     pub entities: Vec<VisibleEntity>,
-    /// The local player has `EF_MUZZLEFLASH`: the view model flashes too.
-    pub view_muzzleflash: bool,
+    /// The `EF_*` bits of the local player in the newest frame, also when it is not drawn.
+    pub own_effects: u32,
     /// The newest frame cannot be drawn: no entity and no temporary entity is in the picture.
     pub no_frame: bool,
 }
@@ -411,11 +411,8 @@ fn link_players(
 ) {
     let local_number = store.local_entity_number();
 
-    // Apply the muzzle flash to the weapon model.
-    if let Some(local) = store.ents.get(&local_number)
-        && local.curstate.effects & ef::MUZZLEFLASH != 0
-    {
-        out.view_muzzleflash = true;
+    if let Some(local) = store.ents.get(&local_number) {
+        out.own_effects = local.curstate.effects;
     }
 
     for number in 1..=u16::from(store.max_clients) {

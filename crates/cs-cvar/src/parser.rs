@@ -131,22 +131,87 @@ pub fn parse_commands_raw(input: &str) -> Vec<(Vec<String>, String)> {
     commands
 }
 
-/// Convert a key-down bind string (e.g. `"+forward; +speed"`) into its key-up counterpart
-/// (`"-forward; -speed"`). Commands that do not begin with `+` are omitted on key-up,
-/// matching GoldSrc's `Key_Event` behavior.
-pub fn key_up_commands(bind_cmd: &str) -> Vec<Vec<String>> {
-    parse_commands(bind_cmd)
-        .into_iter()
-        .filter_map(|mut tokens| {
-            let first = tokens.first_mut()?;
-            if let Some(rest) = first.strip_prefix('+') {
-                *first = format!("-{rest}");
-                Some(tokens)
-            } else {
-                None
-            }
-        })
-        .collect()
+/// The keys whose number is not their character (hw.dll `0x1031b690`).
+const KEY_NUMBERS: &[(&str, i32)] = &[
+    ("TAB", 9),
+    ("ENTER", 13),
+    ("ESCAPE", 27),
+    ("SPACE", 32),
+    ("SEMICOLON", 59),
+    ("BACKSPACE", 127),
+    ("UPARROW", 128),
+    ("DOWNARROW", 129),
+    ("LEFTARROW", 130),
+    ("RIGHTARROW", 131),
+    ("ALT", 132),
+    ("CTRL", 133),
+    ("SHIFT", 134),
+    ("INS", 147),
+    ("DEL", 148),
+    ("PGDN", 149),
+    ("PGUP", 150),
+    ("HOME", 151),
+    ("END", 152),
+    ("KP_HOME", 160),
+    ("KP_UPARROW", 161),
+    ("KP_PGUP", 162),
+    ("KP_LEFTARROW", 163),
+    ("KP_5", 164),
+    ("KP_RIGHTARROW", 165),
+    ("KP_END", 166),
+    ("KP_DOWNARROW", 167),
+    ("KP_PGDN", 168),
+    ("KP_ENTER", 169),
+    ("KP_INS", 170),
+    ("KP_DEL", 171),
+    ("KP_SLASH", 172),
+    ("KP_MINUS", 173),
+    ("KP_PLUS", 174),
+    ("CAPSLOCK", 175),
+    ("KP_MUL", 176),
+    ("WIN", 177),
+    ("MWHEELDOWN", 239),
+    ("MWHEELUP", 240),
+    ("PAUSE", 255),
+];
+
+/// The number the engine has for a key (`Key_StringToKeynum`); -1 for a name it does not know.
+pub fn key_number(name: &str) -> i32 {
+    if let [c] = name.as_bytes() {
+        return i32::from(c.to_ascii_lowercase());
+    }
+    // F1 to F12, MOUSE1 to MOUSE5, JOY1 to JOY4 and AUX1 to AUX32 follow each other.
+    for (group, first, count) in [
+        ("F", 135, 12),
+        ("MOUSE", 241, 5),
+        ("JOY", 203, 4),
+        ("AUX", 207, 32),
+    ] {
+        let number = name
+            .get(..group.len())
+            .filter(|n| n.eq_ignore_ascii_case(group));
+        let number = number.and_then(|_| name[group.len()..].parse::<i32>().ok());
+        if let Some(n) = number.filter(|n| (1..=count).contains(n)) {
+            return first + n - 1;
+        }
+    }
+    let known = KEY_NUMBERS
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name));
+    known.map_or(-1, |(_, number)| *number)
+}
+
+/// C's `atoi`: the whole number a text begins with, else 0.
+pub fn atoi(text: &str) -> i32 {
+    let text = text.trim_start();
+    let (sign, digits) = match text.strip_prefix('-') {
+        Some(rest) => (-1, rest),
+        None => (1, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    sign * digits[..end].parse::<i32>().unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -187,8 +252,20 @@ mod tests {
     }
 
     #[test]
-    fn generates_key_up_only_for_plus_actions() {
-        let up = key_up_commands("+jump; echo hi; +duck");
-        assert_eq!(up, vec![vec!["-jump"], vec!["-duck"]]);
+    fn keys_have_the_numbers_of_the_engine() {
+        let all = [
+            "w", "W", "SPACE", "uparrow", "f12", "MOUSE1", "mwheelup", "AUX3", "KP_5",
+        ];
+        assert_eq!(
+            all.map(key_number),
+            [119, 119, 32, 128, 146, 241, 240, 209, 164]
+        );
+        assert_eq!((key_number("MOUSE6"), key_number("nokey")), (-1, -1));
+    }
+
+    #[test]
+    fn atoi_reads_the_number_in_front() {
+        let all = ["119", " -5x", "+7", "x", ""];
+        assert_eq!(all.map(atoi), [119, -5, 7, 0, 0]);
     }
 }

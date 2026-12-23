@@ -35,8 +35,6 @@ pub const DEFAULT_PORT: u16 = 27015;
 pub struct DriftBody {
     pub eye: Vec3,
     pub onground: bool,
-    /// The speed limit of the weapon in hand.
-    pub maxspeed: f32,
 }
 
 /// Predicted local player kinematics sample used by client-side `cl_ljstats`.
@@ -628,6 +626,14 @@ impl Session {
         }, else (0, 0, None))
     }
 
+    /// `GetClientMaxspeed` (hw.dll `0x10196430`): what the last client data of the server says; 0
+    /// before the first.
+    pub fn client_maxspeed(&self) -> f32 {
+        with_conn!(self, c => {
+            c.client_data().map_or(0.0, |cd| cd.maxspeed)
+        }, else 0.0)
+    }
+
     /// What [`crate::pitch_drift`] needs of the own player; `None` in a demo, before the first
     /// frame, while paused, and in the cameras that do not go through the normal view.
     pub fn pitch_drift_body(&self) -> Option<DriftBody> {
@@ -645,7 +651,7 @@ impl Session {
             } else {
                 (cd.origin + cd.view_ofs, (cd.flags & 0x200) != 0)
             };
-            Some(DriftBody { eye, onground, maxspeed: cd.maxspeed })
+            Some(DriftBody { eye, onground })
         }, else None)
     }
 
@@ -705,6 +711,12 @@ impl Session {
         self.demo_player_mut()
             .map(DemoPlayer::take_commands)
             .unwrap_or_default()
+    }
+
+    /// See [`DemoPlayer::take_client_data_read`]; `false` without a demo.
+    pub fn take_demo_client_data_read(&mut self) -> bool {
+        self.demo_player_mut()
+            .is_some_and(DemoPlayer::take_client_data_read)
     }
 
     /// The demo is over (`End of demo.`).
@@ -1431,15 +1443,21 @@ mod tests {
             s.with_hud_mut(|h| h.menu = None);
         }
         let walk = |more: &str| HashSet::from(["forward", more].map(String::from));
-        let (attack, reload) = (walk("attack"), walk("reload"));
+        // A pistol fires again only after a command without attack and reload.
+        let (attack, reload, none) = (walk("attack"), walk("reload"), walk("forward"));
         let mut cameras = Vec::new();
-        for frame in 0..1000 {
-            if frame == 500 {
+        // The first round is over after three seconds, the freeze time of the second after six more.
+        for frame in 0..1700 {
+            if frame == 1200 {
                 s.start_recording("cstrike", -1);
                 s.note_client_commands(vec!["+attack".into()]);
             }
             let held = Held {
-                actions: Some(if frame % 200 < 100 { &attack } else { &reload }),
+                actions: Some(match frame % 200 {
+                    0..90 => &attack,
+                    100..190 => &reload,
+                    _ => &none,
+                }),
                 ..Held::default()
             };
             let angles = Vec3::new(3.0, frame as f32 * 0.25, 0.0);
@@ -1455,7 +1473,7 @@ mod tests {
                 ..ViewInputs::default()
             };
             let (view, _) = s.build_view(angles, &inputs).expect("a view");
-            if frame >= 499 {
+            if frame >= 1199 {
                 cameras.push(view.refdef);
             }
         }

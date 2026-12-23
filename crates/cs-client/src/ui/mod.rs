@@ -239,7 +239,7 @@ pub fn crosshair_color(cvars: &CVarRegistry, night_vision: bool, alpha: u8) -> C
     }
     let (r, g, b) = parse_rgb(cvars.get_str("cl_crosshair_color"));
     if cvars.get_bool("cl_crosshair_translucent") {
-        crate::ui::hud::hud_additive_color(Color32::from_rgb(r, g, b), alpha)
+        crate::ui::hud::fill_additive_color(Color32::from_rgb(r, g, b), alpha)
     } else {
         Color32::from_rgba_unmultiplied(r, g, b, alpha)
     }

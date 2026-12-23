@@ -1879,7 +1879,9 @@ fn gate_3_third_person_and_first_person_mdl_animations_and_cl_corpse() {
             );
         }
         let _ = game.console("sv_restart 1");
-        for _ in 0..240 {
+        // The restart of "Game Commencing" can take the place of this one, and buying needs half a
+        // second after the spawn.
+        for _ in 0..320 {
             let _ = step_view(
                 &mut game,
                 &mut view,
@@ -2261,10 +2263,11 @@ fn gate_4_zbot_and_stock_map_setpieces() {
         game.connection_mut().send_stringcmd("sgren");
         game.connection_mut().send_stringcmd("flash");
 
-        // Wait for CT bot to notice T (Attack or InvestigateNoise).
+        // Wait for CT bot to notice T (Attack or InvestigateNoise). A bot that lies in ambush looks
+        // around at its leisure, so this takes a few seconds with some random numbers.
         let mut saw_hostile_state = false;
         let mut pre_smoke_state = None;
-        for _ in 0..300 {
+        for _ in 0..1500 {
             game.set_client_origin(ct, ct_pos);
             game.set_client_origin(t, t_pos);
             game.step();
@@ -2378,7 +2381,9 @@ fn gate_4_zbot_and_stock_map_setpieces() {
         }
         let _ = game.console("sv_restart 1");
         // Wait for the restart to fully complete — player respawns in CT buyzone.
-        for _ in 0..240 {
+        // The restart of "Game Commencing" can take the place of this one, and buying needs half a
+        // second after the spawn.
+        for _ in 0..320 {
             let _ = step_view(
                 &mut game,
                 &mut view,

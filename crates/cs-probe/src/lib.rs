@@ -394,10 +394,13 @@ mod tests {
         server.send_raw(&encode_s2c_connection(1, "loopback", false, 6153));
         probe.pump(0.02);
         assert_eq!(probe.state(), &ProbeState::Signon);
+        // A frame sends before it reads: the answer goes out with the next one.
+        probe.pump(0.02);
         0.02
     }
 
-    /// Sends `reliable` to the probe, lets it answer once and returns its string commands.
+    /// Sends `reliable` to the probe, lets it read it and answer in the next frame, and returns
+    /// what it sent.
     fn exchange(
         server: &mut ScriptedServer,
         probe: &mut ProbeClient<LoopbackEndpoint>,
@@ -405,9 +408,23 @@ mod tests {
         reliable: &[u8],
     ) -> Vec<Vec<ClcMessage>> {
         server.send_reliable(reliable);
-        *now += SEND_INTERVAL;
-        probe.pump(*now);
+        for _ in 0..2 {
+            *now += SEND_INTERVAL;
+            probe.pump(*now);
+        }
         server.recv_clc()
+    }
+
+    /// Plays the sign-on up to `spawn`: from the resource list on the probe sends commands.
+    fn up_to_spawn(server: &mut ScriptedServer, probe: &mut ProbeClient<LoopbackEndpoint>) -> f64 {
+        let mut now = handshake(server, probe);
+        server.recv_clc();
+        let info = msg(|w| write_svc_serverinfo(w, &server_info()));
+        exchange(server, probe, &mut now, &info);
+        let list = msg(|w| write_svc_resourcelist(w, &[]));
+        let reply = exchange(server, probe, &mut now, &list);
+        assert!(string_cmds(&reply)[0].starts_with("spawn 3 "), "{reply:?}");
+        now
     }
 
     #[test]
@@ -445,15 +462,17 @@ mod tests {
         server.send_raw(&encode_s2c_connection(1, "loopback", false, 6153));
         probe.pump(0.02);
         assert_eq!(probe.state(), &ProbeState::Signon);
+        probe.pump(0.021);
         let packets = server.recv_clc();
         assert_eq!(packets.len(), 1);
         assert_eq!(string_cmds(&packets), vec!["new".to_string()]);
-        assert!(
-            packets[0]
-                .iter()
-                .any(|m| matches!(m, ClcMessage::Move { .. })),
-            "every netchan packet carries clc_move: {packets:?}"
-        );
+        // hw.dll `0x101a3a40`: until the resource list is here a packet goes out in every frame,
+        // and it is empty.
+        probe.pump(0.022);
+        let packets = server.recv_clc();
+        assert_eq!(packets.len(), 1);
+        let moves = |m: &ClcMessage| matches!(m, ClcMessage::Move { .. });
+        assert!(!packets[0].iter().any(moves), "{packets:?}");
     }
 
     #[test]
@@ -592,6 +611,10 @@ mod tests {
         let packet = server.chan.build_packet(&entities);
         let entity_seq = (server.chan.outgoing_sequence - 1) as u8;
         server.send_raw(&packet);
+        now += SEND_INTERVAL;
+        probe.pump(now);
+        // Active from the next frame on, like the original.
+        assert_eq!(probe.state(), &ProbeState::Signon);
         now += SEND_INTERVAL;
         probe.pump(now);
         assert_eq!(probe.state(), &ProbeState::InGame);
@@ -755,6 +778,8 @@ mod tests {
         server.send_raw(&packet);
         now += SEND_INTERVAL;
         probe.pump(now);
+        now += SEND_INTERVAL;
+        probe.pump(now);
         server.recv_clc();
         assert_eq!(probe.state(), &ProbeState::InGame);
         assert_eq!(probe.entities().len(), 1);
@@ -763,17 +788,8 @@ mod tests {
         assert!(!probe.core().parse_context().clientdata_history.is_empty());
         probe.force_delta_seq(Some(9));
 
-        // In the game a frame sends before it reads, so the answer goes out with the next one.
-        let sent_first = exchange(
-            &mut server,
-            &mut probe,
-            &mut now,
-            &msg(|w| write_svc_stufftext(w, "reconnect\n")),
-        );
-        assert!(string_cmds(&sent_first).is_empty());
-        now += SEND_INTERVAL;
-        probe.pump(now);
-        let reply = server.recv_clc();
+        let reconnect = msg(|w| write_svc_stufftext(w, "reconnect\n"));
+        let reply = exchange(&mut server, &mut probe, &mut now, &reconnect);
         assert_eq!(string_cmds(&reply), vec!["new".to_string()]);
         assert_eq!(probe.state(), &ProbeState::Signon);
         assert!(probe.entities().is_empty());
@@ -784,6 +800,10 @@ mod tests {
         assert!(probe.core().parse_context().clientdata_history.is_empty());
         assert!(probe.core().last_entity_seq().is_none());
         // The caller's override survives the reconnect.
+        let info = msg(|w| write_svc_serverinfo(w, &server_info()));
+        exchange(&mut server, &mut probe, &mut now, &info);
+        let list = msg(|w| write_svc_resourcelist(w, &[]));
+        let reply = exchange(&mut server, &mut probe, &mut now, &list);
         assert!(reply.iter().flatten().any(|m| m == &ClcMessage::Delta(9)));
     }
 
@@ -856,8 +876,7 @@ mod tests {
     #[test]
     fn corrupt_next_moves_breaks_only_that_many_moves() {
         let (mut server, mut probe) = ScriptedServer::new();
-        let mut now = handshake(&mut server, &mut probe);
-        server.recv_clc();
+        let mut now = up_to_spawn(&mut server, &mut probe);
         assert_eq!(
             probe.outgoing_sequence(),
             Some(server.chan.incoming_sequence + 1)
@@ -880,8 +899,7 @@ mod tests {
     #[test]
     fn suppressed_moves_leave_the_packets_without_a_clc_move() {
         let (mut server, mut probe) = ScriptedServer::new();
-        let mut now = handshake(&mut server, &mut probe);
-        server.recv_clc();
+        let mut now = up_to_spawn(&mut server, &mut probe);
         let schema = server.reg.get("usercmd_t").unwrap().clone();
         let mut moves_in_packets = |probe: &mut ProbeClient<_>, now: &mut f64| {
             *now += SEND_INTERVAL;
@@ -907,8 +925,7 @@ mod tests {
     #[test]
     fn user_commands_carry_backups_and_respect_the_send_rate() {
         let (mut server, mut probe) = ScriptedServer::new();
-        let mut now = handshake(&mut server, &mut probe);
-        server.recv_clc();
+        let mut now = up_to_spawn(&mut server, &mut probe);
 
         let cmd = |msec: u8, forward: f32| GoldSrcUserCmd {
             msec,
@@ -946,13 +963,17 @@ mod tests {
         );
 
         probe.queue_cmd(cmd(10, 40.0));
-        let sent = moves(exchange(&mut server, &mut probe, &mut now, &[]));
+        now += SEND_INTERVAL;
+        probe.pump(now);
+        let sent = moves(server.recv_clc());
         assert_eq!(
             sent,
             vec![(2, vec![cmd(10, 40.0), cmd(10, 30.0), cmd(10, 20.0)])]
         );
 
-        let sent = moves(exchange(&mut server, &mut probe, &mut now, &[]));
+        now += SEND_INTERVAL;
+        probe.pump(now);
+        let sent = moves(server.recv_clc());
         assert_eq!(
             sent,
             vec![(2, vec![cmd(0, 40.0), cmd(10, 40.0), cmd(10, 30.0)])]

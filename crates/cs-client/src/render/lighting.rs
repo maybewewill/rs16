@@ -377,8 +377,11 @@ impl Default for GpuLightsUniform {
 /// Client dynamic point-light & entity-light manager (`R_AddDynamicLights`).
 #[derive(Debug, Clone, Default)]
 pub struct DLightPool {
+    /// By slot; a slot without a light has the radius 0.
     pub dlights: Vec<DynamicLight>,
     pub elights: Vec<DynamicLight>,
+    /// The time of the picture being made.
+    now: f64,
 }
 
 impl DLightPool {
@@ -387,7 +390,10 @@ impl DLightPool {
         self.elights.clear();
     }
 
-    pub fn add_light(&mut self, light: DynamicLight) {
+    pub fn add_light(&mut self, mut light: DynamicLight) {
+        // `dlight_t::die` is a float while the clock is a double, which decides whether a light
+        // that ends with a picture is still in it.
+        light.die = f64::from(light.die as f32);
         if light.entity_light {
             if light.key != 0
                 && let Some(slot) = self.elights.iter_mut().find(|l| l.key == light.key)
@@ -406,28 +412,47 @@ impl DLightPool {
                 *slot = light;
                 return;
             }
-            if self.dlights.len() >= MAX_DLIGHTS {
-                self.dlights.remove(0);
+            // `hw.dll` `0x101a0fc0`: the first slot whose light is over, else the first of all.
+            let now = self.now;
+            let over = |l: &DynamicLight| l.radius <= 0.0 || l.die < now;
+            if let Some(slot) = self.dlights.iter_mut().find(|l| over(l)) {
+                *slot = light;
+            } else if self.dlights.len() < MAX_DLIGHTS {
+                self.dlights.push(light);
+            } else {
+                self.dlights[0] = light;
             }
-            self.dlights.push(light);
         }
     }
 
-    /// `hw.dll` `0x101a2940`: a light goes out when its time is over or its radius reaches 0.
-    pub fn step(&mut self, now: f64, dt: f32) {
-        let decay_dt = dt.max(0.0);
-        for list in [&mut self.dlights, &mut self.elights] {
-            list.retain_mut(|l| {
-                l.radius -= l.decay * decay_dt;
-                l.radius > 0.0 && l.die >= now
-            });
+    /// Starts the picture of `now`. A light of the world whose time ended since the last picture
+    /// lingers in it, see [`BspDlight::lingering`](cs_assets::bsp::BspDlight::lingering).
+    pub fn begin(&mut self, now: f64) {
+        self.now = now;
+        self.elights.retain(|l| l.die >= now);
+    }
+
+    /// `hw.dll` `0x101a2940`: after the picture every light shrinks by the time of this frame, and
+    /// goes out when nothing is left of it or its time was over in this picture.
+    pub fn fade(&mut self, dt: f32) {
+        let (now, dt) = (self.now, dt.max(0.0));
+        for l in self.dlights.iter_mut().chain(&mut self.elights) {
+            l.radius -= l.decay * dt;
+            if l.die < now {
+                l.radius = 0.0;
+            }
+        }
+        self.elights.retain(|l| l.radius > 0.0);
+        while self.dlights.last().is_some_and(|l| l.radius <= 0.0) {
+            self.dlights.pop();
         }
     }
 
     /// Additional entity lighting at `origin` contributed by nearby active `elights` & `dlights`.
     pub fn sample_elights_at(&self, origin: Vec3) -> Vec3 {
         let mut add = Vec3::ZERO;
-        for l in self.elights.iter().chain(self.dlights.iter()) {
+        let dlights = self.dlights.iter().filter(|l| l.radius > 0.0);
+        for l in self.elights.iter().chain(dlights) {
             let r = l.radius.max(1.0);
             let dist = (l.origin - origin).length();
             if dist < r {
@@ -442,16 +467,22 @@ impl DLightPool {
         add
     }
 
+    /// The lights of the picture: `counts[0]` living ones, then `counts[2]` lingering ones that
+    /// only the light maps know.
     pub fn pack_uniform(&self, cam_pos: Vec3) -> GpuLightsUniform {
         let mut out = GpuLightsUniform::default();
         let mut sorted: Vec<&DynamicLight> =
             self.dlights.iter().filter(|l| l.radius > 0.0).collect();
+        let lingers = |l: &DynamicLight| l.die < self.now;
         sorted.sort_by(|a, b| {
-            (a.origin - cam_pos)
-                .length_squared()
-                .total_cmp(&(b.origin - cam_pos).length_squared())
+            lingers(a).cmp(&lingers(b)).then_with(|| {
+                (a.origin - cam_pos)
+                    .length_squared()
+                    .total_cmp(&(b.origin - cam_pos).length_squared())
+            })
         });
         let nd = sorted.len().min(MAX_GPU_DLIGHTS);
+        let alive = sorted.iter().take(nd).filter(|l| !lingers(l)).count();
         for (i, l) in sorted.into_iter().take(nd).enumerate() {
             out.dlight_pos_rad[i] = [l.origin.x, l.origin.y, l.origin.z, l.radius];
             out.dlight_col[i] = [
@@ -461,7 +492,7 @@ impl DLightPool {
                 1.0,
             ];
         }
-        out.counts = [nd as u32, 0, 0, 0];
+        out.counts = [alive as u32, 0, (nd - alive) as u32, 0];
         out
     }
 }
@@ -550,7 +581,7 @@ pub fn night_vision_dlight(origin: Vec3, jitter: u8, now: f64) -> DynamicLight {
         origin,
         radius: 750.0 + f32::from(jitter.min(50)),
         color: [1, 20, 1],
-        die: now + 0.1,
+        die: f64::from(now as f32 + 0.1),
         decay: 0.0,
     }
 }
@@ -624,7 +655,8 @@ mod tests {
             decay: 50.0,
         });
         assert_eq!(pool.dlights.len(), 1);
-        pool.step(2.0, 1.0);
+        pool.fade(1.0);
+        pool.begin(2.0);
         assert!((pool.dlights[0].radius - 130.0).abs() < 1e-4);
 
         let u = pool.pack_uniform(Vec3::ZERO);
@@ -644,9 +676,10 @@ mod tests {
             let mut count = 0;
             for frame in 0..fps {
                 let now = f64::from(frame) / f64::from(fps) + 0.0001 * f64::from(frame % 2);
-                pool.step(now, 1.0 / fps as f32);
+                pool.begin(now);
                 count = pool.pack_uniform(Vec3::ZERO).counts[0];
                 pool.add_light(night_vision_dlight(Vec3::ZERO, 25, now));
+                pool.fade(1.0 / fps as f32);
             }
             count
         };
@@ -654,10 +687,20 @@ mod tests {
         assert!((3..=4).contains(&shown(&mut pool, 32)));
         assert!((9..=10).contains(&shown(&mut pool, 100)));
         assert_eq!(shown(&mut pool, 1000), 32);
+        // Seen in the original at 20 pictures a second: most lights end just after the third
+        // picture, but the end of the second one here is rounded down.
+        let step = f64::from(0.05f32);
+        for (made, over) in [
+            (13.853_931_048_005_828, false),
+            (13.903_931_048_750_886, true),
+        ] {
+            let light = night_vision_dlight(Vec3::ZERO, 0, made);
+            assert_eq!(light.die < made + step + step, over, "{made}");
+        }
         let light = night_vision_dlight(Vec3::X, 200, 1.0);
         assert_eq!(
             (light.radius, light.color, light.die),
-            (800.0, [1, 20, 1], 1.1)
+            (800.0, [1, 20, 1], f64::from(1.1f32))
         );
     }
 
@@ -675,10 +718,11 @@ mod tests {
         let left = |l: DynamicLight| {
             let mut pool = DLightPool::default();
             pool.add_light(l);
-            pool.step(2.0, 0.5);
-            let shown = pool.pack_uniform(Vec3::ZERO).counts[0] as usize;
-            assert_eq!(shown, pool.dlights.len());
-            pool.dlights.first().map(|l| l.radius)
+            pool.fade(0.5);
+            pool.begin(2.0);
+            let u = pool.pack_uniform(Vec3::ZERO);
+            assert_eq!(u.counts[0] + u.counts[2], pool.dlights.len() as u32);
+            (u.counts[0] == 1).then_some(u.dlight_pos_rad[0][3])
         };
         assert_eq!(left(light(10.25, 9.0, 20.0)), Some(0.25));
         assert_eq!(left(light(10.0, 9.0, 20.0)), None);
@@ -686,6 +730,45 @@ mod tests {
         // The last moment still counts.
         assert_eq!(left(light(10.0, 2.0, 0.0)), Some(10.0));
         assert_eq!(left(light(10.0, 1.99, 0.0)), None);
+    }
+
+    /// The flash of an explosion lives for 0.01 s; it is drawn in full in its first picture and
+    /// lingers, smaller, in the next one, unless a new light takes its slot.
+    #[test]
+    fn a_light_lingers_for_one_picture_after_its_time() {
+        let light = |radius, die, decay| DynamicLight {
+            key: 0,
+            entity_light: false,
+            origin: Vec3::ZERO,
+            radius,
+            color: [255; 3],
+            die,
+            decay,
+        };
+        let mut pool = DLightPool::default();
+        let mut picture = |now: f64, new: &[DynamicLight]| {
+            pool.begin(now);
+            for l in new {
+                pool.add_light(l.clone());
+            }
+            let u = pool.pack_uniform(Vec3::ZERO);
+            pool.fade(0.05);
+            let all = (u.counts[0] + u.counts[2]) as usize;
+            let radii: Vec<f32> = u.dlight_pos_rad[..all].iter().map(|l| l[3]).collect();
+            (u.counts[0], radii)
+        };
+        let (flash, glow) = (light(200.0, 1.01, 800.0), light(150.0, 2.0, 200.0));
+        assert_eq!(
+            picture(1.00, &[flash.clone(), glow]),
+            (2, vec![200.0, 150.0])
+        );
+        assert_eq!(picture(1.05, &[]), (1, vec![140.0, 160.0]));
+        assert_eq!(picture(1.10, &[]), (1, vec![130.0]));
+        // The free slot is taken first, then the one of the light that lingers.
+        let short = light(90.0, 1.16, 0.0);
+        assert_eq!(picture(1.15, &[short]), (2, vec![90.0, 120.0]));
+        assert_eq!(picture(1.20, &[flash]).0, 1);
+        assert_eq!(pool.dlights.len(), 2);
     }
 
     /// `hw.dll:0x1023cfa0`: with `gl_dither 1` the two top bits of each palette byte are ORed into

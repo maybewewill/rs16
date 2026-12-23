@@ -720,6 +720,8 @@ pub struct DemoPlayer {
     console_lines: VecDeque<String>,
     /// Recorded console commands the client has yet to run.
     commands: Vec<String>,
+    /// The client data of a recorded frame was read since the last question.
+    client_data_read: bool,
     pending_view_angles: Vec<ViewAngleUpdate>,
     timedemo_mode: bool,
     timedemo_frames: u64,
@@ -823,6 +825,7 @@ impl DemoPlayer {
             total_duration: max_t,
             console_lines: VecDeque::new(),
             commands: Vec::new(),
+            client_data_read: false,
             pending_view_angles: Vec::new(),
             timedemo_mode: false,
             timedemo_frames: 0,
@@ -1309,6 +1312,7 @@ impl DemoPlayer {
             }
             DemoFrameData::ClientData(cd) => {
                 self.state.demo_client_data = Some(*cd);
+                self.client_data_read = true;
                 let mode = self.state.client_data.as_ref().map_or(0, |d| d.iuser1);
                 self.state.hud_client_data = Some(HudClientData::new(cd.weapon_bits as u32, mode));
                 self.state.view_angles = Some(cd.viewangles);
@@ -1671,6 +1675,12 @@ impl DemoPlayer {
     /// The time of the game (`cl.time`), which the HUD, the gun and the effects run on.
     pub fn clock(&self) -> f64 {
         self.state.frames.clock.time
+    }
+
+    /// Whether the client data of a recorded frame was read since the last call. The original runs
+    /// `HUD_UpdateClientData` there (`hw.dll` `0x10199cc0`), and with it the thinking of the HUD.
+    pub fn take_client_data_read(&mut self) -> bool {
+        std::mem::take(&mut self.client_data_read)
     }
 
     /// The recorded console commands reached since the last call.

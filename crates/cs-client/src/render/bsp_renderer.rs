@@ -2437,6 +2437,7 @@ mod tests {
             radius: 180.0,
             minlight: 0.0,
             color: [255, 196, 96],
+            lingering: false,
         };
         bsp.sync_gamma_and_lighting(
             &device,

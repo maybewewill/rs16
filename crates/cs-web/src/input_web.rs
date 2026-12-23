@@ -2,12 +2,11 @@
 //! events for `egui::RawInput`, Web Gamepad API, and touch controls) into CS 1.6 actions and
 //! [`GoldSrcUserCmd`] packets.
 
-use std::collections::HashSet;
-
 use cs_client::camera::Camera;
 pub use cs_client::input::{
-    CmdClock, CmdParams, Held, KeyboardLookParams, MoveSpeeds, accumulate_wheel_notches,
-    build_usercmd, code_to_goldsrc, code_to_goldsrc as physical_key_to_goldsrc,
+    CmdClock, CmdParams, Held, InputActionState, KeyboardLookParams, MoveSpeeds,
+    accumulate_wheel_notches, build_usercmd, code_to_goldsrc,
+    code_to_goldsrc as physical_key_to_goldsrc,
 };
 use cs_cvar::{CVarRegistry, EngineAction};
 use cs_proto48::delta::GoldSrcUserCmd;
@@ -389,10 +388,8 @@ pub fn compute_mouse_move_params(
 /// Action state collected from DOM keyboard/mouse/gamepad/touch events between frames.
 #[derive(Debug, Clone)]
 pub struct WebInputState {
-    pub actions: HashSet<String>,
-    /// Same-frame `+action` impulse latch (`kbutton_t` down-impulse bit) so wheel-scroll
-    /// `+jump`/`-jump` or `+duck`/`-duck` within one frame sets the button bit on the next cmd.
-    pub impulse_actions: HashSet<String>,
+    /// The held actions, as in the desktop client.
+    pub keys: InputActionState,
     pub mouse1: bool,
     pub mouse2: bool,
     /// Accumulated horizontal mouse-strafe sidemove (`+strafe` or `lookstrafe 1`) consumed by the next usercmd.
@@ -404,6 +401,8 @@ pub struct WebInputState {
     pub gamepad_mask: u32,
     pub touch_axes: [f32; 2],
     pub touch_mask: u32,
+    /// The player is dead or the map is over: the command asks for the scoreboard.
+    pub score: bool,
     /// The fire button of the gamepad or touch screen counts as released until it goes up.
     fire_used: bool,
     pub pending_commands: Vec<String>,
@@ -419,8 +418,7 @@ impl Default for WebInputState {
 impl WebInputState {
     pub fn new() -> Self {
         Self {
-            actions: HashSet::new(),
-            impulse_actions: HashSet::new(),
+            keys: InputActionState::default(),
             mouse1: false,
             mouse2: false,
             strafe_sidemove: 0.0,
@@ -431,6 +429,7 @@ impl WebInputState {
             gamepad_mask: 0,
             touch_axes: [0.0; 2],
             touch_mask: 0,
+            score: false,
             fire_used: false,
             pending_commands: Vec::new(),
             clock: CmdClock::default(),
@@ -445,23 +444,18 @@ impl WebInputState {
 
     /// The attack button is down, or was pressed since the last command, by any device.
     pub fn attack_down(&mut self) -> bool {
-        self.pad_fire()
-            || self.mouse1
-            || self.actions.contains("attack")
-            || self.impulse_actions.contains("attack")
+        self.pad_fire() || self.mouse1 || self.keys.attack_down()
     }
 
     /// The attack button counts as released until it is pressed again.
     pub fn release_attack(&mut self) {
         self.fire_used = self.pad_fire();
         self.mouse1 = false;
-        self.actions.remove("attack");
-        self.impulse_actions.remove("attack");
+        self.keys.release_attack();
     }
 
     pub fn clear_held(&mut self) {
-        self.actions.clear();
-        self.impulse_actions.clear();
+        self.keys.clear();
         self.mouse1 = false;
         self.mouse2 = false;
         self.strafe_sidemove = 0.0;
@@ -513,13 +507,13 @@ impl WebInputState {
         match button {
             0 => {
                 if pressed {
-                    self.impulse_actions.insert("attack".to_string());
+                    self.keys.impulse_actions.insert("attack".to_string());
                 }
                 self.mouse1 = pressed;
             }
             2 => {
                 if pressed {
-                    self.impulse_actions.insert("attack2".to_string());
+                    self.keys.impulse_actions.insert("attack2".to_string());
                 }
                 self.mouse2 = pressed;
             }
@@ -575,20 +569,14 @@ impl WebInputState {
     }
 
     pub fn apply_action_input(&mut self, name: impl Into<String>, pressed: bool) {
-        let name = name.into();
-        if pressed {
-            self.impulse_actions.insert(name.clone());
-            self.actions.insert(name);
-        } else {
-            self.actions.remove(&name);
-        }
+        self.keys.apply_action_input(name, pressed);
     }
 
     pub fn apply_engine_actions(&mut self, actions: Vec<EngineAction>) {
         for action in actions {
             match action {
-                EngineAction::ActionInput { name, pressed } => {
-                    self.apply_action_input(name, pressed);
+                EngineAction::ActionInput { name, pressed, key } => {
+                    self.keys.apply_key_input(name, pressed, key);
                 }
                 EngineAction::InvNext => self.pending_commands.push("invnext".to_string()),
                 EngineAction::InvPrev => self.pending_commands.push("invprev".to_string()),
@@ -660,53 +648,7 @@ impl WebInputState {
 
     /// Applies keyboard turn/pitch binds (`+left`, `+right`, `+lookup`, `+lookdown`, `+klook`).
     pub fn apply_keyboard_angles(&self, camera: &mut Camera, p: &KeyboardLookParams) {
-        if !p.dt.is_finite() || p.dt <= 0.0 {
-            return;
-        }
-        let speed_mul = if self.actions.contains("speed") {
-            if p.anglespeedkey.is_finite() {
-                p.anglespeedkey
-            } else {
-                0.67
-            }
-        } else {
-            1.0
-        };
-        let yaw_dir =
-            f32::from(self.actions.contains("left")) - f32::from(self.actions.contains("right"));
-        if yaw_dir != 0.0 && p.yawspeed.is_finite() {
-            let yaw = if camera.yaw_deg.is_finite() {
-                camera.yaw_deg
-            } else {
-                0.0
-            };
-            camera.yaw_deg = (yaw + yaw_dir * p.yawspeed * speed_mul * p.dt).rem_euclid(360.0);
-        }
-        let mut pitch_dir = f32::from(self.actions.contains("lookdown"))
-            - f32::from(self.actions.contains("lookup"));
-        if self.actions.contains("klook") {
-            pitch_dir += f32::from(self.actions.contains("back"))
-                - f32::from(self.actions.contains("forward"));
-        }
-        if pitch_dir != 0.0 && p.pitchspeed.is_finite() {
-            let max_up = if p.pitch_up.is_finite() {
-                p.pitch_up.clamp(1.0, 89.9)
-            } else {
-                89.0
-            };
-            let max_dn = if p.pitch_down.is_finite() {
-                p.pitch_down.clamp(1.0, 89.9)
-            } else {
-                89.0
-            };
-            let pitch = if camera.pitch_deg.is_finite() {
-                camera.pitch_deg
-            } else {
-                0.0
-            };
-            camera.pitch_deg =
-                (pitch + pitch_dir * p.pitchspeed * speed_mul * p.dt).clamp(-max_up, max_dn);
-        }
+        self.keys.apply_keyboard_angles(camera, p);
     }
 
     /// Applies queued analog gamepad right-stick look and generates the frame's [`GoldSrcUserCmd`].
@@ -729,7 +671,7 @@ impl WebInputState {
 
         let mask = self.gamepad_mask | self.touch_mask;
         let pad_fire = self.pad_fire();
-        let mut combined_actions = self.actions.clone();
+        let mut combined_actions = self.keys.active_actions.clone();
         if mask & pad_bit::DUCK != 0 {
             combined_actions.insert("duck".to_string());
         }
@@ -743,9 +685,35 @@ impl WebInputState {
             combined_actions.insert("jump".to_string());
         }
 
+        // An analog stick moves where no key does.
+        let digital = |a: &str, b: &str| {
+            [a, b]
+                .iter()
+                .any(|k| combined_actions.contains(*k) || self.keys.impulse_actions.contains(*k))
+        };
+        let analog_side = (self.gamepad_axes[0] + self.touch_axes[0]).clamp(-1.0, 1.0);
+        let analog_fwd = (-self.gamepad_axes[1] - self.touch_axes[1]).clamp(-1.0, 1.0);
+        let strafe_delta = std::mem::take(&mut self.strafe_sidemove);
+        let mut mouse_move = Vec3::ZERO;
+        if strafe_delta.is_finite() {
+            mouse_move.y = strafe_delta;
+        }
+        if !digital("forward", "back") {
+            let speed = if analog_fwd >= 0.0 {
+                speeds.forward
+            } else {
+                speeds.back
+            };
+            mouse_move.x = analog_fwd * speed;
+        }
+        if mouse_move.y == 0.0 && !digital("moveleft", "moveright") {
+            mouse_move.y = analog_side * speeds.side;
+        }
         let held = Held {
             actions: Some(&combined_actions),
-            impulse_actions: Some(&self.impulse_actions),
+            impulse_actions: Some(&self.keys.impulse_actions),
+            released_actions: Some(&self.keys.released_actions),
+            mouse_move,
             mouse1: self.mouse1 || pad_fire,
             mouse2: self.mouse2 || (mask & pad_bit::ALTFIRE != 0),
         };
@@ -753,29 +721,12 @@ impl WebInputState {
             msec: self.clock.msec(dt_secs),
             lerp_msec: self.clock.lerp_msec(interp, dt_f32),
             impulse: std::mem::take(&mut self.pending_impulse),
+            score: self.score,
+            joystick: false,
         };
         let angles = Vec3::new(camera.pitch_deg, camera.yaw_deg, 0.0);
-        let mut cmd = build_usercmd(&held, angles, params, speeds);
-        let strafe_delta = std::mem::take(&mut self.strafe_sidemove);
-        if strafe_delta.is_finite() {
-            cmd.sidemove += strafe_delta;
-        }
-        self.impulse_actions.clear();
-
-        // Apply analog stick movement when digital keys did not already saturate an axis.
-        let analog_side = (self.gamepad_axes[0] + self.touch_axes[0]).clamp(-1.0, 1.0);
-        let analog_fwd = (-self.gamepad_axes[1] - self.touch_axes[1]).clamp(-1.0, 1.0);
-        if cmd.forwardmove == 0.0 && analog_fwd != 0.0 {
-            let max_fwd = if analog_fwd >= 0.0 {
-                speeds.forward
-            } else {
-                speeds.back
-            };
-            cmd.forwardmove = analog_fwd * max_fwd;
-        }
-        if cmd.sidemove == 0.0 && analog_side != 0.0 {
-            cmd.sidemove = analog_side * speeds.side;
-        }
+        let cmd = build_usercmd(&held, angles, params, speeds);
+        self.keys.consume_impulses();
         cmd
     }
 }
@@ -807,7 +758,8 @@ mod tests {
 
         let cmd = input.build_usercmd(&mut cam, 0.01, 0.1, &MoveSpeeds::default(), 180.0);
         assert_eq!(cmd.msec, 10);
-        assert_eq!(cmd.forwardmove, 400.0);
+        // Pressed in this frame, so half of it.
+        assert_eq!(cmd.forwardmove, 200.0);
         assert_ne!(cmd.buttons & button::FORWARD, 0);
         assert_ne!(cmd.buttons & button::JUMP, 0);
         assert_ne!(cmd.buttons & button::ATTACK, 0);
@@ -824,8 +776,8 @@ mod tests {
         let press = |input: &mut WebInputState, device: u32| match device {
             0 => input.on_mouse_button(0, true),
             1 => {
-                input.actions.insert("attack".into());
-                input.impulse_actions.insert("attack".into());
+                input.keys.active_actions.insert("attack".into());
+                input.keys.impulse_actions.insert("attack".into());
             }
             _ => input.on_gamepad(0.0, 0.0, 0.0, 0.0, pad_bit::FIRE),
         };
@@ -894,7 +846,10 @@ mod tests {
         // Bind mwheelup -> +jump and fire one wheel-up notch (line mode deltaY = -1.0).
         cvars.bind("mwheelup", "+jump");
         let _ = input.on_mouse_wheel(-1.0, 1, &mut cvars);
-        assert!(!input.actions.contains("jump"), "key-up already ran");
+        assert!(
+            !input.keys.active_actions.contains("jump"),
+            "key-up already ran"
+        );
 
         let frame_n = input.build_usercmd(&mut cam, 0.01, 0.1, &MoveSpeeds::default(), 180.0);
         assert_ne!(frame_n.buttons & button::JUMP, 0, "frame N must latch JUMP");
@@ -923,8 +878,8 @@ mod tests {
 
         // DOM button 3 is Browser Back (mouse4).
         let _ = input.on_mouse_button_bound(3, true, &mut cvars);
-        assert!(input.actions.contains("voicerecord"));
+        assert!(input.keys.active_actions.contains("voicerecord"));
         let _ = input.on_mouse_button_bound(3, false, &mut cvars);
-        assert!(!input.actions.contains("voicerecord"));
+        assert!(!input.keys.active_actions.contains("voicerecord"));
     }
 }

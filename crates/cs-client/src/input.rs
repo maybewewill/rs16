@@ -1,7 +1,7 @@
 //! Input to `clc_move`: the held actions and the view angles become one `usercmd`, and the
 //! console commands that only the server understands become `clc_stringcmd`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use cs_clientcore::ConsoleCommand;
@@ -16,11 +16,13 @@ pub mod button {
     pub const FORWARD: u16 = 1 << 3;
     pub const BACK: u16 = 1 << 4;
     pub const USE: u16 = 1 << 5;
+    pub const LEFT: u16 = 1 << 7;
+    pub const RIGHT: u16 = 1 << 8;
     pub const MOVELEFT: u16 = 1 << 9;
     pub const MOVERIGHT: u16 = 1 << 10;
     pub const ATTACK2: u16 = 1 << 11;
-    pub const RUN: u16 = 1 << 12;
     pub const RELOAD: u16 = 1 << 13;
+    pub const ALT1: u16 = 1 << 14;
     pub const SCORE: u16 = 1 << 15;
 }
 
@@ -32,14 +34,44 @@ pub struct Held<'a> {
     /// `button::*` bit to the next `build_usercmd` even if `-action` already arrived in the
     /// same frame (e.g. scroll-wheel `+jump` / `-jump`).
     pub impulse_actions: Option<&'a HashSet<String>>,
+    /// The actions let go of since the last command (`kbutton_t` up-impulse bit).
+    pub released_actions: Option<&'a HashSet<String>>,
     pub mouse1: bool,
     pub mouse2: bool,
+    /// What the mouse adds to the move of the keys: forward, side, up.
+    pub mouse_move: Vec3,
 }
 
 impl Held<'_> {
-    fn on(&self, name: &str) -> bool {
+    /// The key is down now.
+    fn down(&self, name: &str) -> bool {
         self.actions.is_some_and(|a| a.contains(name))
-            || self.impulse_actions.is_some_and(|a| a.contains(name))
+    }
+
+    /// The key is down or was pressed since the last command.
+    fn on(&self, name: &str) -> bool {
+        self.down(name) || self.impulse_actions.is_some_and(|a| a.contains(name))
+    }
+
+    fn key_state(&self, name: &str) -> f32 {
+        let has = |set: Option<&HashSet<String>>| set.is_some_and(|a| a.contains(name));
+        key_state(
+            self.down(name),
+            has(self.impulse_actions),
+            has(self.released_actions),
+        )
+    }
+}
+
+/// `CL_KeyState` (client.dll `0x1005a570`): the part of the frame a key counts as held. A key
+/// that went down in it counts half, one that went up not at all.
+fn key_state(down: bool, pressed: bool, released: bool) -> f32 {
+    match (pressed, released, down) {
+        (false, false, true) => 1.0,
+        (true, false, true) => 0.5,
+        (true, true, true) => 0.75,
+        (true, true, false) => 0.25,
+        (_, _, false) | (false, true, true) => 0.0,
     }
 }
 
@@ -78,6 +110,9 @@ pub fn accumulate_wheel_notches(accum: &mut f32, delta_y: f32, is_line_delta: bo
 pub struct InputActionState {
     pub active_actions: HashSet<String>,
     pub impulse_actions: HashSet<String>,
+    pub released_actions: HashSet<String>,
+    /// The two keys that can hold an action at once (`kbutton_t::down`), 0 for none.
+    keys: HashMap<String, [i32; 2]>,
     pub wheel_line_accum: f32,
     pub wheel_pixel_accum: f32,
     /// Mouse look was switched off with `-mlook`. The engine runs `+mlook` at startup
@@ -86,35 +121,76 @@ pub struct InputActionState {
 }
 
 impl InputActionState {
-    /// Records a `+action` press (setting both held and down-impulse) or `-action` release
-    /// (clearing held while leaving any same-frame down-impulse latched until consumed).
+    /// Presses or lets go of `+name` by what is no key of the engine (a touch, a pad button):
+    /// setting both held and down-impulse, or clearing held while leaving any same-frame
+    /// down-impulse latched until consumed.
     pub fn apply_action_input(&mut self, name: impl Into<String>, pressed: bool) {
-        let name = name.into();
+        const NO_KEY: i32 = -2;
+        self.apply_key_input(name, pressed, Some(NO_KEY));
+    }
+
+    /// `KeyDown` and `KeyUp` (client.dll `0x1005b1f0`, `0x1005b260`) for `+name` and `-name` with
+    /// the number of the key behind it. Either of two keys holds the action; the command without
+    /// a number lets go of both and forgets a press that no command has seen yet.
+    pub fn apply_key_input(&mut self, name: impl Into<String>, pressed: bool, key: Option<i32>) {
+        let mut name = name.into();
+        if name == "score" {
+            name = "showscores".into();
+        }
         if name == "mlook" {
             self.mlook_off = !pressed;
         }
+        let keys = self.keys.entry(name.clone()).or_default();
         if pressed {
-            self.impulse_actions.insert(name.clone());
-            self.active_actions.insert(name);
+            let key = key.unwrap_or(-1);
+            if keys.contains(&key) {
+                return;
+            }
+            let Some(free) = keys.iter_mut().find(|k| **k == 0) else {
+                return;
+            };
+            *free = key;
+            if self.active_actions.insert(name.clone()) {
+                self.impulse_actions.insert(name);
+            }
+        } else if let Some(key) = key {
+            let Some(held) = keys.iter_mut().find(|k| **k == key) else {
+                return;
+            };
+            *held = 0;
+            if *keys == [0; 2] && self.active_actions.remove(&name) {
+                self.released_actions.insert(name);
+            }
         } else {
+            *keys = [0; 2];
             self.active_actions.remove(&name);
+            self.impulse_actions.remove(&name);
+            self.released_actions.insert(name);
         }
+    }
+
+    fn key_state(&self, name: &str) -> f32 {
+        key_state(
+            self.active_actions.contains(name),
+            self.impulse_actions.contains(name),
+            self.released_actions.contains(name),
+        )
     }
 
     /// Whether mouse look or a key holds the pitch in this frame (`V_StopPitchDrift`).
     pub fn looks_up_or_down(&self) -> bool {
         !self.mlook_off
-            || ["klook", "lookup", "lookdown"]
-                .iter()
-                .any(|a| self.active_actions.contains(*a))
+            || self.active_actions.contains("klook")
+            || self.key_state("lookup") != 0.0
+            || self.key_state("lookdown") != 0.0
     }
 
     pub fn held(&self, capture: bool) -> Held<'_> {
         Held {
             actions: capture.then_some(&self.active_actions),
             impulse_actions: capture.then_some(&self.impulse_actions),
-            mouse1: false,
-            mouse2: false,
+            released_actions: capture.then_some(&self.released_actions),
+            ..Held::default()
         }
     }
 
@@ -131,17 +207,22 @@ impl InputActionState {
 
     pub fn consume_impulses(&mut self) {
         self.impulse_actions.clear();
+        self.released_actions.clear();
     }
 
     pub fn clear(&mut self) {
         self.active_actions.clear();
         self.impulse_actions.clear();
+        self.released_actions.clear();
+        self.keys.clear();
         self.wheel_line_accum = 0.0;
         self.wheel_pixel_accum = 0.0;
     }
 
     /// Applies keyboard turn/pitch binds (`+left`, `+right`, `+lookup`, `+lookdown`, and
-    /// `+klook` forward/back) using `cl_yawspeed`, `cl_pitchspeed`, and `cl_anglespeedkey`.
+    /// `+klook` forward/back) using `cl_yawspeed`, `cl_pitchspeed`, and `cl_anglespeedkey`, the
+    /// way `CL_CreateMove` (client.dll `0x1005b320`) does: the speeds count from 50 to 250, and
+    /// during `+strafe` the turn keys move instead ([`build_usercmd`]).
     pub fn apply_keyboard_angles(
         &self,
         camera: &mut crate::camera::Camera,
@@ -157,47 +238,38 @@ impl InputActionState {
         if !p.dt.is_finite() || p.dt <= 0.0 {
             return;
         }
-        let speed_mul = if self.active_actions.contains("speed") {
-            finite_or_zero(p.anglespeedkey)
+        let time = if self.active_actions.contains("speed") {
+            p.dt * finite_or_zero(p.anglespeedkey)
         } else {
-            1.0
+            p.dt
         };
-        let yaw_dir = f32::from(self.active_actions.contains("left"))
-            - f32::from(self.active_actions.contains("right"));
-        if yaw_dir != 0.0 {
-            let yaw = if camera.yaw_deg.is_finite() {
-                camera.yaw_deg
-            } else {
-                0.0
-            };
-            camera.yaw_deg = yaw + yaw_dir * finite_or_zero(p.yawspeed) * speed_mul * p.dt;
+        let speed = |v: f32| finite_or_zero(v).clamp(50.0, 250.0) * time;
+        if !self.active_actions.contains("strafe") {
+            let yaw = finite_or_zero(camera.yaw_deg);
+            let step = speed(p.yawspeed);
+            let turned = yaw - self.key_state("right") * step;
+            camera.yaw_deg = self.key_state("left") * step + turned;
         }
-        let mut pitch_dir = f32::from(self.active_actions.contains("lookdown"))
-            - f32::from(self.active_actions.contains("lookup"));
+        let step = speed(p.pitchspeed);
+        let old = finite_or_zero(camera.pitch_deg);
+        let mut pitch = old;
         if self.active_actions.contains("klook") {
-            pitch_dir += f32::from(self.active_actions.contains("back"))
-                - f32::from(self.active_actions.contains("forward"));
+            pitch -= self.key_state("forward") * step;
+            pitch += self.key_state("back") * step;
         }
-        if pitch_dir != 0.0 {
-            let max_up = if p.pitch_up.is_finite() {
-                p.pitch_up.clamp(1.0, 89.9)
-            } else {
-                89.0
+        pitch -= step * self.key_state("lookup");
+        pitch += step * self.key_state("lookdown");
+        if pitch != old {
+            let limit = |v: f32| {
+                if v.is_finite() {
+                    v.clamp(1.0, 89.9)
+                } else {
+                    89.0
+                }
             };
-            let max_dn = if p.pitch_down.is_finite() {
-                p.pitch_down.clamp(1.0, 89.9)
-            } else {
-                89.0
-            };
-            let pitch = if camera.pitch_deg.is_finite() {
-                camera.pitch_deg
-            } else {
-                0.0
-            };
-            camera.pitch_deg = (pitch
-                + pitch_dir * finite_or_zero(p.pitchspeed) * speed_mul * p.dt)
-                .clamp(-max_up, max_dn);
+            pitch = pitch.clamp(-limit(p.pitch_up), limit(p.pitch_down));
         }
+        camera.pitch_deg = pitch;
     }
 
     /// Accumulates a wheel delta (`LineDelta` when `is_line_delta`, else `PixelDelta` at
@@ -237,7 +309,8 @@ impl Default for KeyboardLookParams {
 }
 
 /// The move speeds of the client cvars (`cl_forwardspeed`, `cl_backspeed`, `cl_sidespeed`,
-/// `cl_upspeed`) and the factor `+speed` (walk) applies (`cl_movespeedkey`).
+/// `cl_upspeed`), the factor `+speed` (walk) applies (`cl_movespeedkey`), and the speed the server
+/// allows the player with the weapon in hand (`GetClientMaxspeed`, 0 for no limit).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MoveSpeeds {
     pub forward: f32,
@@ -245,6 +318,7 @@ pub struct MoveSpeeds {
     pub side: f32,
     pub up: f32,
     pub walk_key: f32,
+    pub max: f32,
 }
 
 impl Default for MoveSpeeds {
@@ -255,6 +329,7 @@ impl Default for MoveSpeeds {
             side: 400.0,
             up: 320.0,
             walk_key: 0.52,
+            max: 0.0,
         }
     }
 }
@@ -266,6 +341,10 @@ pub struct CmdParams {
     pub lerp_msec: i16,
     /// Sent once (`impulse 201`, the spray; `impulse 100`, the flashlight).
     pub impulse: u8,
+    /// The player is dead or the map is over, which counts as asking for the scoreboard.
+    pub score: bool,
+    /// `joystick 1`: the buttons for forward and back also follow the move itself.
+    pub joystick: bool,
 }
 
 /// The frame time of the usercmds in whole milliseconds, without drift: the part of a frame
@@ -455,6 +534,35 @@ fn finite_or_zero(v: f32) -> f32 {
     if v.is_finite() { v } else { 0.0 }
 }
 
+/// The move of `CL_CreateMove` (client.dll `0x1005b320`): forward, side and up from the keys and
+/// the mouse, cut down to the speed the server allows, and only then slowed down for walking.
+fn wish_move(held: &Held<'_>, speeds: &MoveSpeeds) -> Vec3 {
+    let key = |on: &str, speed: f32| held.key_state(on) * finite_or_zero(speed);
+    let mut wish = Vec3::ZERO;
+    if held.down("strafe") {
+        wish.y += key("right", speeds.side);
+        wish.y -= key("left", speeds.side);
+    }
+    wish.y += key("moveright", speeds.side);
+    wish.y -= key("moveleft", speeds.side);
+    // +moveup / +movedown: swimming and ladders (jump and duck are buttons).
+    wish.z += key("moveup", speeds.up);
+    wish.z -= key("movedown", speeds.up);
+    if !held.down("klook") {
+        wish.x += key("forward", speeds.forward);
+        wish.x -= key("back", speeds.back);
+    }
+    wish += held.mouse_move;
+    let (length, max) = (wish.length(), finite_or_zero(speeds.max));
+    if max != 0.0 && length > max {
+        wish *= max / length;
+    }
+    if held.down("speed") {
+        wish *= finite_or_zero(speeds.walk_key).min(0.52);
+    }
+    wish
+}
+
 /// One usercmd.
 pub fn build_usercmd(
     held: &Held<'_>,
@@ -468,45 +576,42 @@ pub fn build_usercmd(
             buttons |= bit;
         }
     };
+    // `CL_ButtonBits` (client.dll `0x1005a3c0`). A press that is over already still counts, but
+    // not that of a move or turn key: asking for its part of the frame has used it up.
     set(held.mouse1 || held.on("attack"), button::ATTACK);
     set(held.mouse2 || held.on("attack2"), button::ATTACK2);
     set(held.on("jump"), button::JUMP);
     set(held.on("duck"), button::DUCK);
-    set(held.on("forward"), button::FORWARD);
-    set(held.on("back"), button::BACK);
-    set(held.on("moveleft"), button::MOVELEFT);
-    set(held.on("moveright"), button::MOVERIGHT);
+    set(held.down("forward"), button::FORWARD);
+    set(held.down("back"), button::BACK);
+    set(held.down("left"), button::LEFT);
+    set(held.down("right"), button::RIGHT);
+    set(held.down("moveleft"), button::MOVELEFT);
+    set(held.down("moveright"), button::MOVERIGHT);
     set(held.on("use"), button::USE);
     set(held.on("reload"), button::RELOAD);
-    set(held.on("speed"), button::RUN);
-    set(held.on("showscores"), button::SCORE);
+    set(held.on("alt1"), button::ALT1);
+    set(p.score || held.on("showscores"), button::SCORE);
 
-    let forward_speed = finite_or_zero(speeds.forward);
-    let back_speed = finite_or_zero(speeds.back);
-    let side_speed = finite_or_zero(speeds.side);
-    let up_speed = finite_or_zero(speeds.up);
-    let walk_key = finite_or_zero(speeds.walk_key);
-    let walk = if held.on("speed") { walk_key } else { 1.0 };
-    // `CL_KeyMove`: each key adds its speed (the forward and back keys cancel).
-    let key = |on: &str| f32::from(held.on(on));
-    let safe_angles = Vec3::new(
-        finite_or_zero(view_angles.x),
-        finite_or_zero(view_angles.y),
-        finite_or_zero(view_angles.z),
-    );
-    let forward_move = if held.on("klook") {
-        0.0
-    } else {
-        (key("forward") * forward_speed - key("back") * back_speed) * walk
-    };
+    let wish = wish_move(held, speeds);
+    if p.joystick && wish.x != 0.0 {
+        buttons |= if wish.x > 0.0 {
+            button::FORWARD
+        } else {
+            button::BACK
+        };
+    }
     GoldSrcUserCmd {
         lerp_msec: p.lerp_msec,
         msec: p.msec,
-        viewangles: safe_angles,
-        forwardmove: forward_move,
-        sidemove: (key("moveright") - key("moveleft")) * side_speed * walk,
-        // +moveup / +movedown: swimming and ladders (jump and duck are buttons).
-        upmove: (key("moveup") - key("movedown")) * up_speed,
+        viewangles: Vec3::new(
+            finite_or_zero(view_angles.x),
+            finite_or_zero(view_angles.y),
+            finite_or_zero(view_angles.z),
+        ),
+        forwardmove: wish.x,
+        sidemove: wish.y,
+        upmove: wish.z,
         lightlevel: 0,
         buttons,
         impulse: p.impulse,
@@ -711,12 +816,17 @@ mod tests {
                 msec: 10,
                 lerp_msec: 100,
                 impulse: 100,
+                ..CmdParams::default()
             },
             &speeds,
         );
         assert!((cmd.forwardmove - 250.0 * 0.52).abs() < 1e-3);
         assert!((cmd.sidemove - 200.0 * 0.52).abs() < 1e-3);
-        assert!(cmd.buttons & button::ATTACK != 0 && cmd.buttons & button::RUN != 0);
+        // Nothing tells the server that the player walks (`IN_RUN` is never sent).
+        assert_eq!(
+            cmd.buttons,
+            button::ATTACK | button::FORWARD | button::MOVERIGHT
+        );
         assert_eq!((cmd.impulse, cmd.lerp_msec), (100, 100));
     }
 
@@ -743,6 +853,201 @@ mod tests {
             build_usercmd(&both, Vec3::ZERO, params(10), &speeds).forwardmove,
             100.0
         );
+    }
+
+    /// What a server with a rifle in hand allows, and the original's own speeds.
+    fn at_250() -> MoveSpeeds {
+        MoveSpeeds {
+            max: 250.0,
+            ..MoveSpeeds::default()
+        }
+    }
+
+    fn command(st: &mut InputActionState, speeds: &MoveSpeeds) -> GoldSrcUserCmd {
+        let cmd = build_usercmd(&st.held(true), Vec3::ZERO, params(10), speeds);
+        st.consume_impulses();
+        cmd
+    }
+
+    #[test]
+    fn a_key_counts_for_the_part_of_the_frame_it_was_down() {
+        let speeds = MoveSpeeds::default();
+        let mut st = InputActionState::default();
+        let mut forward = |edges: &[bool]| {
+            for &down in edges {
+                st.apply_key_input("forward", down, Some(119));
+            }
+            let cmd = command(&mut st, &speeds);
+            (cmd.forwardmove, cmd.buttons & button::FORWARD != 0)
+        };
+        assert_eq!(forward(&[true]), (200.0, true), "pressed in this frame");
+        assert_eq!(forward(&[]), (400.0, true), "held");
+        assert_eq!(forward(&[false]), (0.0, false), "let go of");
+        assert_eq!(
+            forward(&[true, false]),
+            (100.0, false),
+            "a tap has no button"
+        );
+        assert_eq!(forward(&[true]), (200.0, true));
+        assert_eq!(
+            forward(&[false, true]),
+            (300.0, true),
+            "let go of for a moment"
+        );
+        assert_eq!(forward(&[]), (400.0, true));
+    }
+
+    #[test]
+    fn the_speed_limit_of_the_server_comes_before_walking() {
+        let mut st = InputActionState::default();
+        let hold = |st: &mut InputActionState, name: &str| {
+            st.apply_action_input(name, true);
+            st.consume_impulses();
+        };
+        hold(&mut st, "forward");
+        assert_eq!(command(&mut st, &at_250()).forwardmove, 250.0);
+        hold(&mut st, "speed");
+        assert!((command(&mut st, &at_250()).forwardmove - 130.0).abs() < 1e-4);
+        // `cl_movespeedkey` can only slow the walk down further.
+        let fast = MoveSpeeds {
+            walk_key: 1.0,
+            ..at_250()
+        };
+        assert!((command(&mut st, &fast).forwardmove - 130.0).abs() < 1e-4);
+        st.apply_action_input("speed", false);
+        hold(&mut st, "moveright");
+        let cmd = command(&mut st, &at_250());
+        let each = 250.0 / 2f32.sqrt();
+        assert!((cmd.forwardmove - each).abs() < 1e-3);
+        assert!((cmd.sidemove - each).abs() < 1e-3);
+        // The half move of the first frame stays under a limit it does not reach.
+        let mut st = InputActionState::default();
+        st.apply_action_input("forward", true);
+        assert_eq!(command(&mut st, &at_250()).forwardmove, 200.0);
+        // The mouse counts into the limit too.
+        let a = actions(&["forward"]);
+        let held = Held {
+            actions: Some(&a),
+            mouse_move: Vec3::new(0.0, 300.0, 0.0),
+            ..Held::default()
+        };
+        let cmd = build_usercmd(&held, Vec3::ZERO, params(10), &at_250());
+        assert!((cmd.forwardmove - 200.0).abs() < 1e-3 && (cmd.sidemove - 150.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn either_of_two_keys_holds_an_action() {
+        let speeds = MoveSpeeds::default();
+        let mut st = InputActionState::default();
+        let mut forward = |edges: &[(bool, Option<i32>)]| {
+            for &(down, key) in edges {
+                st.apply_key_input("forward", down, key);
+            }
+            command(&mut st, &speeds).forwardmove
+        };
+        assert_eq!(forward(&[(true, Some(119))]), 200.0);
+        assert_eq!(forward(&[(true, Some(128))]), 400.0, "no second press");
+        assert_eq!(
+            forward(&[(false, Some(119))]),
+            400.0,
+            "the other key is down"
+        );
+        assert_eq!(forward(&[(false, Some(119))]), 400.0, "it was up already");
+        assert_eq!(forward(&[(false, Some(128))]), 0.0);
+        // Typed, without a key: `-forward` lets go of everything.
+        assert_eq!(forward(&[(true, Some(119)), (true, None)]), 200.0);
+        assert_eq!(forward(&[(false, None)]), 0.0);
+        assert_eq!(
+            forward(&[(true, None), (false, None)]),
+            0.0,
+            "and forgets the press"
+        );
+    }
+
+    #[test]
+    fn the_buttons_are_those_of_the_original() {
+        let speeds = MoveSpeeds::default();
+        let all = |names: &[&str]| {
+            let a = actions(names);
+            let held = Held {
+                actions: Some(&a),
+                ..Held::default()
+            };
+            build_usercmd(&held, Vec3::ZERO, params(10), &speeds).buttons
+        };
+        assert_eq!(all(&["left", "forward"]), 0x88);
+        assert_eq!(all(&["right", "back"]), 0x110);
+        assert_eq!(all(&["moveleft", "moveright"]), 0x600);
+        assert_eq!(all(&["alt1", "reload"]), 0x6000);
+        assert_eq!(all(&["showscores"]), 0x8000);
+        assert_eq!(all(&["speed", "strafe", "klook", "moveup", "lookup"]), 0);
+        // Dead, or the map is over.
+        let score = CmdParams {
+            score: true,
+            ..params(10)
+        };
+        let cmd = build_usercmd(&Held::default(), Vec3::ZERO, score, &speeds);
+        assert_eq!(cmd.buttons, 0x8000);
+        // With `joystick 1` a tap of a move key has its button all the same.
+        for (joystick, name, bits) in [
+            (false, "forward", 0),
+            (true, "forward", button::FORWARD),
+            (true, "back", button::BACK),
+            (true, "moveleft", 0),
+        ] {
+            let mut st = InputActionState::default();
+            for down in [true, false] {
+                st.apply_key_input(name, down, Some(1));
+            }
+            let p = CmdParams {
+                joystick,
+                ..params(10)
+            };
+            let cmd = build_usercmd(&st.held(true), Vec3::ZERO, p, &speeds);
+            assert_eq!(cmd.buttons, bits, "{name}");
+        }
+        // A tap of any other button still arrives.
+        let mut st = InputActionState::default();
+        for down in [true, false] {
+            st.apply_key_input("score", down, Some(9));
+            st.apply_key_input("use", down, Some(101));
+        }
+        assert_eq!(command(&mut st, &speeds).buttons, 0x8020);
+        assert_eq!(command(&mut st, &speeds).buttons, 0);
+    }
+
+    #[test]
+    fn strafing_with_the_turn_keys_moves_and_does_not_turn() {
+        let mut cam = crate::camera::Camera {
+            yaw_deg: 90.0,
+            pitch_deg: 0.0,
+            ..Default::default()
+        };
+        let mut p = KeyboardLookParams {
+            dt: 0.1,
+            yawspeed: 210.0,
+            pitchspeed: 225.0,
+            anglespeedkey: 0.67,
+            pitch_up: 89.0,
+            pitch_down: 89.0,
+        };
+        let mut st = InputActionState::default();
+        st.apply_action_input("right", true);
+        st.apply_keyboard_angles(&mut cam, &p);
+        assert!((cam.yaw_deg - (90.0 - 10.5)).abs() < 1e-4, "half a frame");
+        assert_eq!(command(&mut st, &at_250()).sidemove, 0.0);
+        // The turn speed counts from 50 to 250.
+        for (speed, turn) in [(1000.0, 25.0), (0.0, 5.0)] {
+            (cam.yaw_deg, p.yawspeed) = (90.0, speed);
+            st.apply_keyboard_angles(&mut cam, &p);
+            assert!((cam.yaw_deg - (90.0 - turn)).abs() < 1e-4, "{speed}");
+        }
+        st.apply_action_input("strafe", true);
+        cam.yaw_deg = 90.0;
+        st.apply_keyboard_angles(&mut cam, &p);
+        assert_eq!(cam.yaw_deg, 90.0);
+        let cmd = command(&mut st, &at_250());
+        assert_eq!((cmd.sidemove, cmd.buttons), (250.0, button::RIGHT));
     }
 
     fn toks(items: &[&str]) -> Vec<String> {
@@ -890,6 +1195,7 @@ mod tests {
                 side: f32::NAN,
                 up: f32::NEG_INFINITY,
                 walk_key: f32::NAN,
+                max: f32::NAN,
             },
         );
         assert!(cmd.viewangles.is_finite());
@@ -944,8 +1250,8 @@ mod tests {
         let dispatch_notch = |reg: &mut cs_cvar::CVarRegistry, state: &mut InputActionState| {
             for pressed in [true, false] {
                 for act in reg.handle_key_bind("mwheelup", pressed) {
-                    if let cs_cvar::EngineAction::ActionInput { name, pressed } = act {
-                        state.apply_action_input(name, pressed);
+                    if let cs_cvar::EngineAction::ActionInput { name, pressed, key } = act {
+                        state.apply_key_input(name, pressed, key);
                     }
                 }
             }
@@ -1007,15 +1313,15 @@ mod tests {
         let mut state = InputActionState::default();
 
         for act in reg.handle_key_bind("mouse4", true) {
-            if let cs_cvar::EngineAction::ActionInput { name, pressed } = act {
-                state.apply_action_input(name, pressed);
+            if let cs_cvar::EngineAction::ActionInput { name, pressed, key } = act {
+                state.apply_key_input(name, pressed, key);
             }
         }
         assert!(state.active_actions.contains("voicerecord"));
 
         for act in reg.handle_key_bind("mouse4", false) {
-            if let cs_cvar::EngineAction::ActionInput { name, pressed } = act {
-                state.apply_action_input(name, pressed);
+            if let cs_cvar::EngineAction::ActionInput { name, pressed, key } = act {
+                state.apply_key_input(name, pressed, key);
             }
         }
         assert!(!state.active_actions.contains("voicerecord"));
@@ -1043,7 +1349,11 @@ mod tests {
         };
 
         let mut st = InputActionState::default();
-        st.apply_action_input("left", true);
+        let hold = |st: &mut InputActionState, name: &str| {
+            st.apply_action_input(name, true);
+            st.consume_impulses();
+        };
+        hold(&mut st, "left");
         let p = KeyboardLookParams {
             dt: 0.5,
             yawspeed: 210.0,
@@ -1055,22 +1365,24 @@ mod tests {
         st.apply_keyboard_angles(&mut cam, &p);
         assert!((cam.yaw_deg - 195.0).abs() < 1e-4);
 
-        st.apply_action_input("speed", true);
+        hold(&mut st, "speed");
         st.apply_keyboard_angles(&mut cam, &p);
         assert!((cam.yaw_deg - (195.0 + 210.0 * 0.67 * 0.5)).abs() < 1e-3);
         st.apply_action_input("left", false);
         st.apply_action_input("speed", false);
+        st.consume_impulses();
 
-        st.apply_action_input("lookup", true);
+        hold(&mut st, "lookup");
         st.apply_keyboard_angles(&mut cam, &p);
         assert!((cam.pitch_deg - (-112.5_f32).clamp(-89.0, 89.0)).abs() < 1e-4);
         st.apply_action_input("lookup", false);
+        st.consume_impulses();
 
         // +klook converts +forward/+back into pitch and zeros usercmd forwardmove.
         cam.pitch_deg = 0.0;
-        st.apply_action_input("klook", true);
-        st.apply_action_input("forward", true);
-        st.apply_action_input("moveup", true);
+        hold(&mut st, "klook");
+        hold(&mut st, "forward");
+        hold(&mut st, "moveup");
         st.apply_keyboard_angles(&mut cam, &p);
         assert!(cam.pitch_deg < -80.0);
         let cmd = build_usercmd(

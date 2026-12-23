@@ -635,8 +635,13 @@ pub struct HudState {
     /// The messages the server registered, by number.
     pub user_messages: BTreeMap<u8, UserMessageInfo>,
     pub health: u8,
+    /// `Health` came: before that nothing of the health display is drawn, the radar included
+    /// (client.dll `0x1004ff60` switches the element on).
+    pub health_told: bool,
     /// `Battery`: the armor points.
     pub armor: i16,
+    /// `Battery` came: before that no armor is drawn (`0x100472e0`).
+    pub armor_told: bool,
     /// `ArmorType`: `0` vest only, `1` vest and helmet (verified via Ghidra retail `client.dll`
     /// `FUN_10046f20`; matches `cs-game` `send_armor_type` and HUD sprite selection).
     pub armor_type: u8,
@@ -789,8 +794,10 @@ impl Default for HudState {
     fn default() -> Self {
         Self {
             user_messages: BTreeMap::new(),
-            health: 0,
+            health: 100,
+            health_told: false,
             armor: 0,
+            armor_told: false,
             armor_type: 0,
             money: 0,
             money_change: 0,
@@ -863,7 +870,8 @@ impl Default for HudState {
             tutor: crate::cz_hud::TutorHud::default(),
             night_vision: false,
             flashlight_on: false,
-            flash_battery: 100,
+            // The icon is red until the server tells the charge.
+            flash_battery: 0,
             fog: None,
             weather: 0,
             lightstyles: default_lightstyles(),
@@ -1164,13 +1172,17 @@ impl HudState {
         // `0x10117b6c`), not the time the message came.
         let stamp = self.clock.unwrap_or(now);
         match msg {
-            CsUserMsg::Health(h) => self.health = *h,
+            CsUserMsg::Health(h) => {
+                self.health = *h;
+                self.health_told = true;
+            }
             CsUserMsg::Battery(a) => {
                 // client.dll 0x100472e0: the helmet goes with the armor.
                 if self.armor != *a && *a <= 0 {
                     self.armor_type = 0;
                 }
                 self.armor = *a;
+                self.armor_told = true;
             }
             CsUserMsg::ArmorType(t) => self.armor_type = *t,
             CsUserMsg::Money { amount, flash } => self.set_money(*amount, *flash),
@@ -1644,6 +1656,8 @@ impl HudState {
                 self.pickups.clear();
                 // `CHudNightVision::Reset` (client.dll 0x1005cf30): the overlay is switched off.
                 self.night_vision = false;
+                // `CHudFlashlight::Reset` (client.dll 0x1004a2d0): off until the next `Flashlight`.
+                self.flashlight_on = false;
                 self.bar = None;
                 self.menu = None;
                 self.vgui_menu = None;
@@ -2605,6 +2619,29 @@ mod tests {
         assert_eq!(h.hidden, 0x40);
     }
 
+    #[test]
+    fn health_armor_and_the_flashlight_start_like_client_dll() {
+        let mut h = HudState::default();
+        // Full health that is not shown before the server tells it, and an empty flashlight.
+        assert_eq!((h.health, h.health_told), (100, false));
+        assert_eq!((h.armor, h.armor_told), (0, false));
+        assert_eq!((h.flash_battery, h.flashlight_on), (0, false));
+        h.handle(&um("Health", CsUserMsg::Health(100)), 0.0);
+        assert!(h.health_told && !h.armor_told);
+        h.handle(&um("Battery", CsUserMsg::Battery(0)), 0.0);
+        assert!(h.armor_told);
+        // `ResetHUD` shows the light off and keeps its charge.
+        let on = CsUserMsg::Flashlight {
+            on: true,
+            battery: 73,
+        };
+        h.handle(&um("Flashlight", on), 0.0);
+        assert_eq!((h.flash_battery, h.flashlight_on), (73, true));
+        h.handle(&um("ResetHUD", CsUserMsg::ResetHud), 1.0);
+        assert_eq!((h.flash_battery, h.flashlight_on), (73, false));
+        assert!(h.health_told && h.armor_told);
+    }
+
     /// client.dll 0x10065c00: `%p` and `%i` also write into the table of the players.
     #[test]
     fn whoever_is_named_in_the_crosshair_is_the_player_looked_at_last() {
@@ -2927,7 +2964,7 @@ mod tests {
         assert_eq!(fx.cleared, 0);
         fx.handle(&server_info(), &env);
         assert_eq!(fx.cleared, 1);
-        assert_eq!(fx.hud.health, 0);
+        assert_eq!((fx.hud.health, fx.hud.health_told), (100, false));
         assert!(fx.tempents.active().is_empty());
     }
 
