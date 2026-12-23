@@ -225,6 +225,8 @@ pub const SURF_FLAG_ALPHATEST: u32 = 1 << 0;
 pub const SURF_FLAG_WATER: u32 = 1 << 1;
 pub const SURF_FLAG_NO_LIGHTMAP: u32 = 1 << 2;
 pub const SURF_FLAG_SCROLL: u32 = 1 << 3;
+/// The side of a brush entity's water that is seen from behind its face.
+pub const SURF_FLAG_WATER_BACK: u32 = 1 << 4;
 
 #[derive(Debug, Clone, Copy)]
 pub struct BspVertex {
@@ -2279,28 +2281,35 @@ impl WaterFace<'_> {
         cut_water_polygon(poly, &mut pieces);
         for piece in &pieces {
             let base = verts.len() as u32;
-            verts.extend(piece.iter().map(|&p| BspVertex {
-                position: p.to_array(),
-                normal: self.normal.to_array(),
-                uv: [
-                    p.dot(self.texinfo.s_vec) / WATER_GRID,
-                    p.dot(self.texinfo.t_vec) / WATER_GRID,
-                ],
-                lm_uv: self.lm_uv,
-                alpha: self.alpha,
-                flags: self.flags,
-            }));
+            let len = piece.len() as u32;
+            let mut corners_of = |flags| {
+                verts.extend(piece.iter().map(|&p| BspVertex {
+                    position: p.to_array(),
+                    normal: self.normal.to_array(),
+                    uv: [
+                        p.dot(self.texinfo.s_vec) / WATER_GRID,
+                        p.dot(self.texinfo.t_vec) / WATER_GRID,
+                    ],
+                    lm_uv: self.lm_uv,
+                    alpha: self.alpha,
+                    flags,
+                }));
+            };
+            corners_of(self.flags);
+            if self.both_sides {
+                corners_of(self.flags | SURF_FLAG_WATER_BACK);
+            }
             let turn = (1..piece.len().saturating_sub(1))
                 .map(|i| (piece[i] - piece[0]).cross(piece[i + 1] - piece[0]))
                 .sum::<Vec3>();
             let flip = turn.dot(self.normal) < 0.0;
-            let last = piece.len() as u32 - 1;
+            let last = len - 1;
             for i in 1..last {
                 let corners = if flip { [0, i + 1, i] } else { [0, i, i + 1] };
                 indices.extend(corners.map(|k| base + k));
                 // From behind retail walks the corners backwards, so the triangles lie differently.
                 if self.both_sides {
-                    indices.extend(corners.map(|k| base + last - k));
+                    indices.extend(corners.map(|k| base + len + last - k));
                 }
             }
         }
@@ -3488,11 +3497,22 @@ mod tests {
         assert_eq!(water.iter().map(|b| b.index_count).sum::<u32>(), 6);
         for b in &water {
             let first = b.first_index as usize;
-            for &k in &i[first..first + b.index_count as usize] {
+            let corners = &i[first..first + b.index_count as usize];
+            for &k in corners {
                 let v = &v[k as usize];
                 assert_eq!(v.position[2], 8.0);
                 assert_eq!(v.uv, [v.position[0] / 64.0, v.position[1] / 64.0]);
             }
+            // The triangles of the two sides turn the other way round and are marked.
+            let sides = corners.as_chunks::<3>().0.iter().map(|t| {
+                let [a, b, c] = t.map(|k| &v[k as usize]);
+                let at = |v: &BspVertex| Vec3::from(v.position);
+                let up = (at(b) - at(a)).cross(at(c) - at(a)).z > 0.0;
+                (up, a.flags & SURF_FLAG_WATER_BACK != 0)
+            });
+            let sides: Vec<_> = sides.collect();
+            assert!(sides.contains(&(true, false)) && sides.contains(&(false, true)));
+            assert_eq!(sides.len(), 2);
         }
         let (v, _, b) = build("2");
         let water = b.iter().find(|b| b.model_index == 1).unwrap();

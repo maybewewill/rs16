@@ -187,7 +187,7 @@ fn make_precache() -> PrecacheTables {
         (1u16, "maps/task5_test.bsp"),
         (2, "*1"),
         (3, "models/player.mdl"),
-        (4, "models/scientist.mdl"),
+        (4, "models/hostage.mdl"),
         (5, "sprites/shadow_circle.spr"),
     ] {
         precache.models.insert(

@@ -4712,6 +4712,28 @@ impl WebClientState {
             let chat: Vec<String> = chat_entries.iter().map(|c| c.text.clone()).collect();
             let center = self.hud_center.as_ref().map(|(c, _)| c.as_str());
 
+            // The bars are filled before the HUD is drawn: their hint is in the same picture.
+            let modal_menu_open = self.motd_ui.open
+                || self.buy_team_class_ui.active_res.is_some()
+                || styled_menu_now.is_some()
+                || fallback_vgui_lines.is_some();
+            if observer_mode != 0 {
+                self.spectator_ui.mode = SpectatorMode::from_i32(observer_mode);
+            }
+            let show_spec_gui = watching;
+            if !show_spec_gui {
+                self.spectator_ui.closed();
+            }
+            let spec_watched = if in_game && !modal_menu_open && show_spec_gui {
+                let local_slot = self.local_slot();
+                let observed = fv.observed_target;
+                session_hud_mut(&mut self.session)
+                    .map(|h| self.spectator_ui.observe(h, &names, observed, local_slot))
+                    .unwrap_or_default()
+            } else {
+                Default::default()
+            };
+
             // Draw HUD + overview map using shared `VguiRuntime` (`VguiFontAtlas`),
             // borrowing `&HudState` disjointly from `self.session` without cloning `HudState`.
             if let Some(h) = session_hud(&self.session) {
@@ -4926,18 +4948,7 @@ impl WebClientState {
                 draw_text_menu_vgui(ctx, &mut self.vgui_rt, self.vfs.as_ref(), lines, scale);
             }
 
-            let modal_menu_open = self.motd_ui.open
-                || self.buy_team_class_ui.active_res.is_some()
-                || styled_menu_now.is_some()
-                || fallback_vgui_lines.is_some();
-            if observer_mode != 0 {
-                self.spectator_ui.mode = SpectatorMode::from_i32(observer_mode);
-            }
-            let show_spec_gui = watching;
             let show_spec_bars = self.cvars.get_bool("spec_hud_bars") && show_spec_gui;
-            if !show_spec_gui {
-                self.spectator_ui.closed();
-            }
             if in_game && !modal_menu_open && (show_spec_gui || show_spec_bars) {
                 let spec_players: Vec<(u8, String)> =
                     names.iter().map(|(&k, v)| (k + 1, v.clone())).collect();
@@ -4955,15 +4966,7 @@ impl WebClientState {
                 } else {
                     Vec::new()
                 };
-                let (target, money) = if show_spec_gui {
-                    let local_slot = self.local_slot();
-                    let observed = fv.observed_target;
-                    session_hud_mut(&mut self.session)
-                        .map(|h| self.spectator_ui.observe(h, &names, observed, local_slot))
-                        .unwrap_or_default()
-                } else {
-                    Default::default()
-                };
+                let (target, money) = spec_watched;
                 let spec_ctx = SpectatorRenderCtx {
                     vfs: self.vfs.as_ref(),
                     loc: self.loc.as_ref(),

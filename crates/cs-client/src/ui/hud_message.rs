@@ -70,9 +70,18 @@ impl HudMessage {
         elapsed > written + self.fadeout + self.holdtime
     }
 
-    /// The colour added to the picture for character `index` (from 0) of `count`; black is
-    /// nothing.
-    pub fn char_color(&self, index: usize, count: usize, elapsed: f32) -> [u8; 3] {
+    /// The colours added to the picture for the `count` characters; black is nothing.
+    pub fn colors(&self, count: usize, elapsed: f32) -> Vec<[u8; 3]> {
+        // The original adds the time of each character up in a `float`.
+        let mut shown_at = 0.0_f32;
+        let each = (0..count).map(|_| {
+            shown_at += self.fadein;
+            self.char_color(shown_at, count, elapsed)
+        });
+        each.collect()
+    }
+
+    fn char_color(&self, shown_at: f32, count: usize, elapsed: f32) -> [u8; 3] {
         let faded = |since: f32| {
             if self.fadeout > 0.0 {
                 (since / self.fadeout * 255.0) as i32
@@ -81,7 +90,6 @@ impl HudMessage {
             }
         };
         let (target, blend) = if self.effect == 2 {
-            let shown_at = (index + 1) as f32 * self.fadein;
             let fade_at = count as f32 * self.fadein + self.holdtime;
             if shown_at > elapsed {
                 return [0; 3];
@@ -154,13 +162,14 @@ mod tests {
     fn scanned_message_writes_holds_and_fades_like_retail() {
         // `#Spec_Duck`: 0.01 s a character, 0.07 s from colour 2 to colour 1, 6 s, 0.7 s.
         let m = HudMessage::hint("#Spec_Duck", 6.0);
-        assert_eq!(m.char_color(3, 44, 0.035), [0; 3]);
-        let new = m.char_color(3, 44, 0.041);
+        let color = |index: usize, elapsed| m.colors(44, elapsed)[index];
+        assert_eq!(color(3, 0.035), [0; 3]);
+        let new = color(3, 0.041);
         assert!(new[1] >= 253 && new[0] < 3, "{new:?}");
         // The engine divides by 256, so full colour is one lower.
-        assert_eq!(m.char_color(3, 44, 1.0), [39, 254, 39]);
-        assert_eq!(m.char_color(43, 44, 6.4), [39, 254, 39]);
-        let half = m.char_color(0, 44, 6.44 + 0.35);
+        assert_eq!(color(3, 1.0), [39, 254, 39]);
+        assert_eq!(color(43, 6.4), [39, 254, 39]);
+        let half = color(0, 6.44 + 0.35);
         assert!(half[1].abs_diff(127) <= 1, "{half:?}");
         // The end counts the characters of the token, not of the shown text.
         assert!(!m.expired(6.79));
@@ -177,10 +186,11 @@ mod tests {
             color1: [200, 100, 0],
             ..HudMessage::hint("x", 0.0)
         };
-        assert_eq!(m.char_color(0, 1, 0.0), [0; 3]);
-        assert_eq!(m.char_color(0, 1, 2.0), [199, 99, 0]);
-        assert!(m.char_color(0, 1, 0.5)[0].abs_diff(100) <= 1);
-        assert!(m.char_color(0, 1, 3.5)[0].abs_diff(100) <= 1);
+        let color = |elapsed| m.colors(1, elapsed)[0];
+        assert_eq!(color(0.0), [0; 3]);
+        assert_eq!(color(2.0), [199, 99, 0]);
+        assert!(color(0.5)[0].abs_diff(100) <= 1);
+        assert!(color(3.5)[0].abs_diff(100) <= 1);
         assert!(m.expired(4.1) && !m.expired(3.9));
         assert!(!m.flickers(1.0));
         let flicker = HudMessage { effect: 1, ..m };

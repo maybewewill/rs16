@@ -10,7 +10,7 @@
 
 use cs_assets::bsp::{
     BspMap, BspModel, BspVertex, Face, Leaf, LightmapAtlas, Node, Plane, RenderBatch, RenderMode,
-    SURF_FLAG_ALPHATEST, SURF_FLAG_NO_LIGHTMAP, TexInfo,
+    SURF_FLAG_ALPHATEST, SURF_FLAG_NO_LIGHTMAP, SURF_FLAG_WATER, TexInfo,
 };
 use cs_assets::scheme::{RgbaImageData, SkyboxTextures};
 use cs_assets::wad::DecodedTexture;
@@ -287,6 +287,28 @@ fn a_leaf_that_sees_no_wall_shows_none() {
     };
     assert!(wall_seen(-1));
     assert!(!wall_seen(0));
+}
+
+/// hw.dll 0x1024b9b0: water is drawn when the eye is in front of its still surface, wherever its
+/// waves turn the triangles.
+#[test]
+fn water_is_only_seen_from_its_own_side() {
+    let Some((device, queue)) = headless() else {
+        assert!(!require(), "CS16_REQUIRE_RETAIL=1 but no GPU adapter");
+        eprintln!("SKIPPED water GPU test: no adapter");
+        return;
+    };
+    let seen = |normal: Vec3| {
+        let mut map = fixture(false, 200.0, [255, 0, 0]);
+        for v in &mut map.render_vertices {
+            v.flags |= SURF_FLAG_WATER;
+            v.normal = normal.to_array();
+        }
+        let px = render(&device, &queue, &map, Default::default());
+        pixel(&px, W / 2, H / 2)[0] > 200
+    };
+    assert!(seen(-Vec3::X));
+    assert!(!seen(Vec3::X));
 }
 
 /// hw.dll 0x1024c2c0 turns the alpha test on for brushes with render mode 4 only: the clear part of

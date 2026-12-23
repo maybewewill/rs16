@@ -3492,7 +3492,7 @@ mod tests {
     /// put away once the button is up.
     #[test]
     fn no_weapon_idles_with_a_button_held() {
-        let slot = |s: &LocalState, wid: i32| s.weapon.weapons[&(wid as u8)].clone();
+        let slot = |s: &LocalState, wid: i32| s.weapon.weapons[&(wid as u8)];
         let idle_now = |s: &mut LocalState, wid: i32| {
             let w = s.weapon.weapons.get_mut(&(wid as u8)).unwrap();
             w.m_fl_time_weapon_idle = -0.001;

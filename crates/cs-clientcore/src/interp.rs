@@ -206,7 +206,7 @@ fn vector_ma(base: Vec3, frac: f32, delta: Vec3) -> Vec3 {
 }
 
 /// `VectorAngles`.
-fn vector_angles(forward: Vec3) -> Vec3 {
+pub(crate) fn vector_angles(forward: Vec3) -> Vec3 {
     let (yaw, pitch);
     if forward.y == 0.0 && forward.x == 0.0 {
         yaw = 0.0;

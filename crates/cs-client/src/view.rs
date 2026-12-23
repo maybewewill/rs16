@@ -221,6 +221,15 @@ impl FxWorld for MapFxWorld {
         })
     }
 
+    fn brush_bounds(&self, model: &ModelRef) -> Option<(Vec3, Vec3)> {
+        let ModelRef::Precached(index) = model else {
+            return None;
+        };
+        let link = self.link.borrow();
+        let submodel = link.names.get(index)?.strip_prefix('*')?.parse().ok()?;
+        self.collision.as_ref()?.model_bounds(submodel)
+    }
+
     fn point_solid(&self, point: Vec3) -> bool {
         self.collision
             .as_ref()
@@ -3341,10 +3350,11 @@ impl ViewBuilder {
                         .rocket_flare(e.origin, frames, &mut self.flash_rng, now);
                 }
             }
-            if (eff & ef::BRIGHTFIELD) != 0 {
+            // Players have no such cloud either.
+            if (eff & ef::BRIGHTFIELD) != 0 && e.kind != EntityKind::Player && client_time_moved {
                 self.particles.spawn_effect(
                     now,
-                    &cs_clientcore::tempents::ParticleEffect::Flicker { position: e.origin },
+                    &cs_clientcore::tempents::ParticleEffect::BrightField { position: e.origin },
                 );
             }
             if !scene_drawn {
@@ -3428,14 +3438,7 @@ impl ViewBuilder {
                 out.scene.entities.push(r);
             }
         }
-        self.move_lights_to_tempents(
-            &out.scene.entities[first_tempent..],
-            &refdef,
-            fov,
-            inputs,
-            !server_view.multiplayer,
-            now,
-        );
+        let tempents = first_tempent..out.scene.entities.len();
         let mut added_tempent_client_model = self.client_models.len() != prev_client_models;
         // client.dll `0x10067440`: the ground shadow is the `ShadowIdx` sprite on a quad; with
         // no `ShadowIdx` yet (or `cl_shadows 0`) nothing is drawn.
@@ -3583,6 +3586,16 @@ impl ViewBuilder {
                 &mut out.anim_sounds,
             );
         }
+        // The gun runs its events before anything is drawn (`hw.dll` `0x10244610`), so the shells
+        // take the light of this very shot along.
+        self.move_lights_to_tempents(
+            &out.scene.entities[tempents],
+            &refdef,
+            fov,
+            inputs,
+            !server_view.multiplayer,
+            now,
+        );
         let prev_mf_models = self.client_models.len();
         self.emit_muzzle_flashes(out, client_time);
         let own = local_number.filter(|_| !inputs.third_person);
@@ -8931,6 +8944,26 @@ mod tests {
     }
 
     #[test]
+    fn the_effects_know_the_size_of_a_brush_model() {
+        let mut bsp = slab_bsp(5000.0, 5100.0);
+        let mut pool = bsp.models[0];
+        (pool.mins, pool.maxs) = (Vec3::new(1.0, 2.0, 3.0), Vec3::new(65.0, 34.0, 103.0));
+        bsp.models.push(pool);
+        let link = Rc::<RefCell<FxLink>>::default();
+        link.borrow_mut().names = [(1, "maps/x.bsp"), (2, "*1"), (3, "*9"), (4, "a.mdl")]
+            .map(|(i, name)| (i, name.to_string()))
+            .into();
+        let map = Some(Arc::new(WorldCollision::from_bsp(&bsp)));
+        let world = MapFxWorld::new(map, None, link);
+        // The engine makes every brush model a unit larger to each side.
+        let known = (Vec3::new(0.0, 1.0, 2.0), Vec3::new(66.0, 35.0, 104.0));
+        assert_eq!(world.brush_bounds(&ModelRef::Precached(2)), Some(known));
+        for other in [0, 1, 3, 4] {
+            assert_eq!(world.brush_bounds(&ModelRef::Precached(other)), None);
+        }
+    }
+
+    #[test]
     fn muzzle_flash_options_follow_the_engine_table() {
         for (options, sprite, scale) in [
             ("10", 1, 0.1),
@@ -9392,6 +9425,60 @@ mod tests {
                 assert!((g - r).abs() < 1e-4, "at {time}: {got:?}");
             }
         }
+
+        // 5. The gun makes its light before the picture is drawn: a shell that is already there
+        // takes it along in the picture of the shot itself.
+        let shell = cs_clientcore::events::ShellEject {
+            origin: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            yaw: 0.0,
+            spin: 0.0,
+            attachment: Some(1),
+            model: "models/pshell.mdl",
+            kind: cs_clientcore::tempents::te_bounce::SHELL,
+        };
+        let mut rng = cs_clientcore::tempents::FxRandom::new(1);
+        let place = Vec3::new(60.0, 5.0, 0.0);
+        let world = cs_clientcore::tempents::NoWorld;
+        fx.tempents
+            .spawn_shell(&shell, place, &world, &mut rng, 2.99);
+        // Its model is there from the second picture on.
+        let mut view = FrameView::default();
+        for (time, shot) in [(3.0, false), (3.01, true)] {
+            let clock = cs_clientcore::tempents::TempEntClock {
+                time,
+                frametime: 0.0,
+                gravity: 800.0,
+            };
+            let mut sounds = cs_clientcore::sound::SoundQueue::default();
+            fx.tempents.update(clock, &world, &mut rng, &mut sounds);
+            let mut inp = inputs(time);
+            inp.frametime = 0.01;
+            if shot {
+                inp.predicted_view_anims = vec![(8, 0)];
+            }
+            let none = (EmitResult::default(), Vec::new());
+            view = builder
+                .build_parts(
+                    &precache,
+                    &mut fx,
+                    &BTreeMap::new(),
+                    Some(cd.clone()),
+                    Some(0),
+                    None,
+                    none.0,
+                    none.1,
+                    Vec3::ZERO,
+                    &inp,
+                )
+                .0;
+        }
+        assert_eq!(view.elights.len(), 1);
+        assert!(
+            view.elights[0].origin.distance(place) < 1.0,
+            "{:?}",
+            view.elights[0].origin
+        );
     }
 
     /// With the installed models: a player firing an AK-47 shows `muzzleflash1.spr` at 0.4 (the
@@ -10329,6 +10416,20 @@ mod tests {
         e.kind = EntityKind::Player;
         assert_eq!(flares(1.04, &e), [], "a player");
         assert!(builder.dlights.dlights.iter().all(|l| l.die < 1.04));
+    }
+
+    /// `hw.dll` `0x1019dec0`, `0x101ed720`: `EF_BRIGHTFIELD` puts a ball of dots around an entity
+    /// that is no player.
+    #[test]
+    fn a_bright_field_surrounds_an_entity_but_no_player() {
+        for (kind, dots) in [(EntityKind::Normal, 162), (EntityKind::Player, 0)] {
+            let mut e = standing_player(60, Vec3::new(100.0, 0.0, 40.0), Vec3::ZERO);
+            e.kind = kind;
+            e.state.effects = ef::BRIGHTFIELD;
+            let mut builder = ViewBuilder::new();
+            observer_frame(&mut builder, &[e], [3, 0, 0], false, Vec3::ZERO);
+            assert_eq!(builder.particles.len(), dots, "{kind:?}");
+        }
     }
 
     /// `client.dll` `0x1006fd20`: ground whose texture is listed as grass grows tufts around the

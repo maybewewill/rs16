@@ -325,7 +325,7 @@ impl Tally {
 struct Answers {
     near: usize,
     rounded: usize,
-    /// The player is dead, watches or comes back to life: the server moves it.
+    /// The player is dead, watches or starts a life (`ResetHUD`): the server moves it.
     moved: usize,
     other: Vec<(usize, f32)>,
 }
@@ -448,6 +448,7 @@ fn replay(name: &str, bytes: &[u8], vfs: &Vfs, faults: &mut Vec<String>) {
         let unrun = conn.predict.clone();
         conn.run_prediction(now, Pass::Move);
         let (sequence, before) = (conn.frames.parsecount, conn.client_data.clone());
+        let lives = conn.fx.hud.hud_resets;
         conn.receive(now);
         for (i, packet) in host.packets.iter().enumerate() {
             let chan = conn.chan.as_mut().expect("a channel");
@@ -464,7 +465,8 @@ fn replay(name: &str, bytes: &[u8], vfs: &Vfs, faults: &mut Vec<String>) {
         let moved = [&before, &after]
             .into_iter()
             .flatten()
-            .any(|cd| cd.health <= 0.0 || cd.iuser1 != 0);
+            .any(|cd| cd.health <= 0.0 || cd.iuser1 != 0)
+            || conn.fx.hud.hud_resets != lives;
         if !host.packets.is_empty() {
             conn.run_prediction(now, Pass::Packet);
             let error = conn.predict.checks().back().map_or(0.0, |c| c.error);

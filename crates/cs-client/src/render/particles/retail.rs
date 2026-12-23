@@ -128,6 +128,45 @@ pub struct ParticleFrame<'a> {
 pub struct RetailParticles {
     pub dots: Vec<Dot>,
     pub streaks: Vec<Streak>,
+    /// For each dot of a bright field where it sits on the ball and how fast its yaw and its pitch
+    /// turn, in radians a second. Made with the first field.
+    field: Vec<(Vec3, [f32; 2])>,
+}
+
+/// The directions of the dots of a bright field (`hw.dll` `0x1031e3d0`): the corners of an
+/// icosahedron whose edges are cut in four, pushed out to the ball around it.
+fn ball_directions() -> Vec<Vec3> {
+    let long = (1.0 + 5.0f32.sqrt()) / 2.0;
+    let mut corners = Vec::with_capacity(12);
+    for (a, b) in [(1.0, long), (-1.0, long), (1.0, -long), (-1.0, -long)] {
+        corners.extend([
+            Vec3::new(a, 0.0, b),
+            Vec3::new(0.0, b, a),
+            Vec3::new(b, a, 0.0),
+        ]);
+    }
+    let joined = |a: Vec3, b: Vec3| (a.distance(b) - 2.0).abs() < 1e-3;
+    let mut out: Vec<Vec3> = Vec::with_capacity(162);
+    for (i, &a) in corners.iter().enumerate() {
+        for (j, &b) in corners.iter().enumerate().skip(i + 1) {
+            for &c in &corners[j + 1..] {
+                if !(joined(a, b) && joined(b, c) && joined(c, a)) {
+                    continue;
+                }
+                for u in 0..=4u8 {
+                    for v in 0..=4 - u {
+                        let w = 4 - u - v;
+                        let p = a * f32::from(u) + b * f32::from(v) + c * f32::from(w);
+                        let p = p.normalize();
+                        if out.iter().all(|q| q.distance(p) > 1e-3) {
+                            out.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// `v` with each axis moved by its own random amount, x first.
@@ -193,6 +232,7 @@ impl RetailParticles {
                 color,
             } => self.run_particle_effect(now, origin, direction, color, count, rng),
             ParticleEffect::Flicker { position } => self.flicker(now, position, rng),
+            ParticleEffect::BrightField { position } => self.bright_field(now, position, rng),
             ParticleEffect::Explosion2 {
                 position,
                 color,
@@ -348,16 +388,47 @@ impl RetailParticles {
 
     fn flicker(&mut self, now: f64, origin: Vec3, rng: &mut FxRandom) {
         for _ in 0..15 {
-            let x = rng.float(-32.0, 32.0);
-            let y = rng.float(-32.0, 32.0);
+            let side = jitter(rng, Vec3::ZERO, 32.0);
+            // The upward speed is thrown twice, the first is lost.
             let z = rng.float(80.0, 143.0);
             if !self.dot(Dot {
                 origin,
-                velocity: Vec3::new(x, y, z),
+                velocity: side.truncate().extend(z),
                 color: 254,
                 ramp: 0.0,
                 die: now + 2.0,
                 kind: DotKind::Blob,
+            }) {
+                break;
+            }
+        }
+    }
+
+    /// `R_EntityParticles` (`hw.dll` `0x101ed720`): dots on a ball of 64 units, each circling
+    /// 16 units around its place, made anew for every picture.
+    fn bright_field(&mut self, now: f64, origin: Vec3, rng: &mut FxRandom) {
+        if self.field.is_empty() {
+            self.field = ball_directions()
+                .into_iter()
+                .map(|direction| {
+                    let turn = [rng.float(0.0, 2.55), rng.float(0.0, 2.55)];
+                    // A third number is thrown and never used.
+                    rng.float(0.0, 2.55);
+                    (direction, turn)
+                })
+                .collect();
+        }
+        for i in 0..self.field.len() {
+            let (direction, turn) = self.field[i];
+            let [(sy, cy), (sp, cp)] = turn.map(|t| (f64::from(t) * now).sin_cos());
+            let around = Vec3::new((cp * cy) as f32, (cp * sy) as f32, -sp as f32);
+            if !self.dot(Dot {
+                origin: origin + direction * 64.0 + around * 16.0,
+                velocity: Vec3::ZERO,
+                color: 111,
+                ramp: 0.0,
+                die: now + 0.01,
+                kind: DotKind::Explode,
             }) {
                 break;
             }
@@ -543,12 +614,12 @@ impl RetailParticles {
     }
 
     fn lava_splash(&mut self, now: f64, position: Vec3, rng: &mut FxRandom) {
-        for i in (-128..128).step_by(8) {
-            for j in (-128..128).step_by(8) {
+        for row in (-128..128).step_by(8) {
+            for column in (-128..128).step_by(8) {
                 let die = now + f64::from(rng.float(2.0, 2.62));
                 let color = rng.long(224, 231) as u8;
-                let x = i as f32 + rng.float(0.0, 7.0);
-                let y = j as f32 + rng.float(0.0, 7.0);
+                let x = column as f32 + rng.float(0.0, 7.0);
+                let y = row as f32 + rng.float(0.0, 7.0);
                 let z = rng.float(0.0, 63.0);
                 let speed = rng.float(50.0, 113.0);
                 if !self.dot(Dot {
@@ -1206,6 +1277,77 @@ mod tests {
         for s in &rig.particles.streaks {
             assert!((s.velocity.x - 45.0).abs() <= 75.0);
             assert_eq!((s.color, s.length), (4, 1.0));
+        }
+    }
+
+    #[test]
+    fn a_bright_field_is_a_ball_of_circling_dots_for_one_picture() {
+        let at = Vec3::new(10.0, 20.0, 30.0);
+        let mut rig = Rig::new();
+        rig.spawn(ParticleEffect::BrightField { position: at }, Vec3::ZERO);
+        let field = rig.particles.field.clone();
+        assert_eq!((field.len(), rig.particles.dots.len()), (162, 162));
+        // The first and the last direction of the original, and one in between.
+        for known in [
+            Vec3::new(-0.525731, 0.0, 0.850651),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(-0.688191, -0.587785, -0.425325),
+        ] {
+            assert!(field.iter().any(|(d, _)| d.distance(known) < 1e-3));
+        }
+        for (dot, (direction, turn)) in rig.particles.dots.iter().zip(&field) {
+            assert_eq!((dot.color, dot.kind), (111, DotKind::Explode));
+            assert_eq!(dot.die, 1.01);
+            assert!(turn.iter().all(|t| (0.0..2.55).contains(t)));
+            let from_place = dot.origin - at - *direction * 64.0;
+            assert!((from_place.length() - 16.0).abs() < 1e-3);
+            let yaw = from_place.y.atan2(from_place.x);
+            let pitch = -from_place.z;
+            assert!((pitch - 16.0 * turn[1].sin()).abs() < 1e-3);
+            if turn[1] < 1.5 {
+                assert!((yaw - turn[0]).abs() < 1e-3);
+            }
+        }
+        // Seen in this picture, gone in the next, and the places stay.
+        assert_eq!(rig.frame(1.0).1.len(), 162);
+        rig.frame(1.02);
+        assert!(rig.particles.is_empty());
+        rig.spawn(ParticleEffect::BrightField { position: at }, Vec3::ZERO);
+        assert_eq!(rig.particles.field, field);
+    }
+
+    #[test]
+    fn a_lava_splash_fills_its_rows_along_x_first() {
+        let mut rig = Rig::new();
+        rig.spawn(
+            ParticleEffect::LavaSplash {
+                position: Vec3::ZERO,
+            },
+            Vec3::ZERO,
+        );
+        for (i, dot) in rig.particles.dots.iter().enumerate() {
+            let corner = Vec3::new(((i % 32) * 8) as f32, ((i / 32) * 8) as f32, 0.0);
+            let from_corner = dot.origin + Vec3::new(128.0, 128.0, 0.0) - corner;
+            assert!((0.0..=7.0).contains(&from_corner.x));
+            assert!((0.0..=7.0).contains(&from_corner.y));
+        }
+    }
+
+    #[test]
+    fn sparks_of_an_explosion_throw_four_numbers_each() {
+        let mut rig = Rig::new();
+        rig.spawn(
+            ParticleEffect::Flicker {
+                position: Vec3::ZERO,
+            },
+            Vec3::ZERO,
+        );
+        let mut rng = FxRandom::new(7);
+        assert_eq!(rig.particles.dots.len(), 15);
+        for dot in &rig.particles.dots {
+            let side = jitter(&mut rng, Vec3::ZERO, 32.0);
+            let up = rng.float(80.0, 143.0);
+            assert_eq!(dot.velocity, Vec3::new(side.x, side.y, up));
         }
     }
 

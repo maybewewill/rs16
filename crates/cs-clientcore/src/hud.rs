@@ -28,8 +28,8 @@ use crate::sound::{
     PITCH_NORM, SoundCommand, SoundQueue, SoundStart, VoiceEvent, VoiceQueue, chan,
 };
 use crate::tempents::{
-    Corpse, FxRandom, FxTrace, FxWorld, ModelRef, RenderEffect, SmokeCloudConfig, TeTextMessage,
-    TempEntClock, TempEnts,
+    Corpse, FizzSource, FxRandom, FxTrace, FxWorld, ModelRef, RenderEffect, SmokeCloudConfig,
+    TeTextMessage, TempEntClock, TempEnts,
 };
 
 /// `FFADE_*` flags (`screenfade.h`).
@@ -66,8 +66,8 @@ pub struct Blink(Cell<BlinkState>);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct BlinkState {
-    /// When it changes next; `None` while nothing blinks.
-    next: Option<f64>,
+    /// When it changes next; `None` while nothing blinks. The original keeps it as a `float`.
+    next: Option<f32>,
     lit: bool,
     left: u32,
 }
@@ -76,14 +76,14 @@ impl Blink {
     /// The next change comes at once and `changes` more follow; the dot stays as it is.
     fn hurry(&mut self, changes: u32) {
         let s = self.0.get_mut();
-        s.next = Some(f64::NEG_INFINITY);
+        s.next = Some(f32::NEG_INFINITY);
         s.left = changes;
     }
 
     /// The first drawing turns the dot off, `period` later it is lit for the first time.
     pub fn start(&mut self, changes: u32) {
         self.0.set(BlinkState {
-            next: Some(f64::NEG_INFINITY),
+            next: Some(f32::NEG_INFINITY),
             lit: true,
             left: changes,
         });
@@ -92,8 +92,9 @@ impl Blink {
     /// Whether the dot is lit in the picture drawn at `now`, with a change every `period` seconds.
     pub fn step(&self, now: f64, period: f64) -> bool {
         let mut s = self.0.get();
+        let now = now as f32;
         if s.left > 0 && s.next.is_some_and(|next| now > next) {
-            s.next = Some(now + period);
+            s.next = Some((f64::from(now) + period) as f32);
             s.lit = !s.lit;
             s.left -= 1;
             self.0.set(s);
@@ -188,7 +189,7 @@ pub struct StatusIcon {
 /// The four places of the status icons, the first one lowest (client.dll 0x100657f0): an icon keeps
 /// its place, a new one takes the first free place, or the first of all when none is free.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct StatusIcons([Option<(String, StatusIcon)>; 4]);
+pub struct StatusIcons([Option<(String, StatusIcon)>; 4], bool);
 
 impl StatusIcons {
     fn place(&self, name: &str) -> Option<usize> {
@@ -202,6 +203,13 @@ impl StatusIcons {
         let free = || self.0.iter().position(Option::is_none);
         let place = self.place(name).or_else(free).unwrap_or(0);
         self.0[place] = Some((name.to_string(), icon));
+        self.1 = true;
+    }
+
+    /// The element is drawn, and counts its flashing, from the first icon after a `ResetHUD`, even
+    /// when no icon is left (client.dll `0x100657f0`, `0x100659b0`).
+    pub fn started(&self) -> bool {
+        self.1
     }
 
     pub fn remove(&mut self, name: &str) {
@@ -1002,9 +1010,9 @@ impl HudState {
     }
 
     /// The seconds the bar of a spectator shows (client.dll `0x10035090`). `None`: no time at all,
-    /// while a planted bomb hides the round timer (`0x10050f90`).
+    /// from the planting of a bomb until `ShowTimer` (`0x10050f90`).
     pub fn round_seconds_label(&self, now: f64) -> Option<u32> {
-        if matches!(self.bomb, Some((_, true))) {
+        if !self.timer_visible {
             return None;
         }
         Some(match self.round_clock_before {
@@ -1739,6 +1747,21 @@ impl FxWorld for EntityWorld<'_> {
         self.0.entities.get(&entity).map(|e| e.origin)
     }
 
+    fn brush_bounds(&self, model: &ModelRef) -> Option<(Vec3, Vec3)> {
+        self.0.world.brush_bounds(model)
+    }
+
+    fn fizz_source(&self, entity: u16) -> Option<FizzSource> {
+        let e = self.0.entities.get(&entity)?;
+        let (mins, maxs) = self.brush_bounds(&ModelRef::Precached(e.modelindex))?;
+        Some(FizzSource {
+            mins,
+            maxs,
+            yaw: e.angles.y,
+            color: e.rendercolor,
+        })
+    }
+
     fn point_solid(&self, point: Vec3) -> bool {
         self.0.world.point_solid(point)
     }
@@ -1856,7 +1879,7 @@ impl ClientEffects {
                         &effect,
                         env.time,
                         env.precache,
-                        env.world,
+                        &EntityWorld(env),
                         &mut self.rng,
                         &mut self.sounds,
                     );
@@ -2322,11 +2345,20 @@ mod tests {
         assert_eq!(h.round_seconds_label(0.0), Some(90));
         h.draw_at(51.5);
         assert_eq!(h.round_seconds_label(0.0), Some(89));
-        // A planted bomb hides the time (`0x10050f90`), one on the ground does not.
-        h.bomb = Some((Vec3::ZERO, true));
-        assert_eq!(h.round_seconds_label(0.0), None);
-        h.bomb = Some((Vec3::ZERO, false));
-        assert_eq!(h.round_seconds_label(0.0), Some(89));
+        // A bomb on the ground leaves the time, a planted one hides it (`0x10050f90`), also after
+        // the explosion.
+        let mut say = |name: &str, msg| {
+            h.handle(&um(name, msg), 100.0);
+            h.round_seconds_label(0.0)
+        };
+        let drop = |planted| CsUserMsg::BombDrop {
+            origin: Vec3::ZERO,
+            planted,
+        };
+        assert_eq!(say("BombDrop", drop(false)), Some(89));
+        assert_eq!(say("BombDrop", drop(true)), None);
+        assert_eq!(say("BombPickup", CsUserMsg::BombPickup), None);
+        assert_eq!(say("ShowTimer", CsUserMsg::ShowTimer), Some(89));
         h.handle(&um("RoundTime", CsUserMsg::RoundTime(20)), 100.0);
         assert_eq!(h.round_seconds_left(0.0), 88.5);
         h.draw_at(52.0);
@@ -3057,6 +3089,79 @@ mod tests {
             &env,
         );
         assert_eq!(fx.tempents.active().len(), 1);
+    }
+
+    #[test]
+    fn a_fizz_takes_box_yaw_and_current_from_the_entity_it_names() {
+        struct Water;
+        impl FxWorld for Water {
+            fn brush_bounds(&self, model: &ModelRef) -> Option<(Vec3, Vec3)> {
+                (*model == ModelRef::Precached(12)).then_some((Vec3::ZERO, Vec3::splat(100.0)))
+            }
+        }
+        let mut precache = crate::precache::PrecacheTables::default();
+        precache.models.insert(
+            20,
+            crate::precache::PrecacheEntry {
+                name: "sprites/bubble.spr".into(),
+                download_size: 0,
+                flags: 0,
+            },
+        );
+        let mut water = cs_proto48::delta::GoldSrcEntityState {
+            modelindex: 12,
+            rendercolor: [0, 50, 0],
+            ..Default::default()
+        };
+        water.angles.y = 180.0;
+        let entities = BTreeMap::from([(77, water)]);
+        let env = FxEnv::new(1.0, &precache, &entities, &Water);
+        let te = cs_proto48::tempent::fizz(77, 20, 3);
+        let mut fx = ClientEffects::with_seed(2);
+        fx.handle(
+            &SvcMessage::TempEntity {
+                te_type: te.te_type,
+                raw: te.payload,
+            },
+            &env,
+        );
+        assert_eq!(fx.tempents.active().len(), 4);
+        for t in fx.tempents.active() {
+            assert!((t.velocity.x + 50.0).abs() < 1e-3 && t.velocity.y.abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn player_sprites_start_where_the_player_is() {
+        let mut precache = crate::precache::PrecacheTables::default();
+        precache.models.insert(
+            20,
+            crate::precache::PrecacheEntry {
+                name: "sprites/x.spr".into(),
+                download_size: 0,
+                flags: 0,
+            },
+        );
+        let player = cs_proto48::delta::GoldSrcEntityState {
+            origin: Vec3::new(500.0, 600.0, 700.0),
+            ..Default::default()
+        };
+        let entities = BTreeMap::from([(3, player.clone())]);
+        let env = FxEnv::new(1.0, &precache, &entities, &NoWorld);
+        let te = cs_proto48::tempent::player_sprites(3, 20, 5, 0);
+        let mut fx = ClientEffects::with_seed(2);
+        fx.handle(
+            &SvcMessage::TempEntity {
+                te_type: te.te_type,
+                raw: te.payload,
+            },
+            &env,
+        );
+        assert_eq!(fx.tempents.active().len(), 5);
+        for t in fx.tempents.active() {
+            let off = t.origin - player.origin;
+            assert!(off.abs().cmple(Vec3::new(10.0, 10.0, 36.0)).all(), "{off}");
+        }
     }
 
     #[test]

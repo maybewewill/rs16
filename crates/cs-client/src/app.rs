@@ -4419,6 +4419,30 @@ impl Cs16App {
                     &ch_inputs,
                 );
             }
+            // The bars are filled before the HUD is drawn: their hint is in the same picture.
+            let modal_menu_open = self.motd_ui.open
+                || self.buy_team_class_ui.active_res.is_some()
+                || styled_menu_now.is_some()
+                || fallback_vgui_lines.is_some();
+            if observer_mode != 0 {
+                self.spectator_ui.mode = SpectatorMode::from_i32(observer_mode);
+            }
+            let forced_spectator = self.launch.startup_ui.as_deref().is_some_and(|s| {
+                s.eq_ignore_ascii_case("spectator") || s.eq_ignore_ascii_case("spectator:menu")
+            }) && self.startup_ui_applied;
+            let show_spec_gui = watching || forced_spectator;
+            if !show_spec_gui {
+                self.spectator_ui.closed();
+            }
+            let spec_watched = if in_game && !modal_menu_open && show_spec_gui {
+                let local_slot = self.session.local_slot();
+                let (ui, observed) = (&mut self.spectator_ui, v.observed_target);
+                self.session
+                    .with_hud_mut(|h| ui.observe(h, &names, observed, local_slot))
+                    .unwrap_or_default()
+            } else {
+                Default::default()
+            };
             let local_team_owned = self.session.local_slot().and_then(|slot0| {
                 let slot1 = slot0.saturating_add(1);
                 self.session
@@ -4657,22 +4681,8 @@ impl Cs16App {
                     scale,
                 );
             }
-            let modal_menu_open = self.motd_ui.open
-                || self.buy_team_class_ui.active_res.is_some()
-                || styled_menu_now.is_some()
-                || fallback_vgui_lines.is_some();
-            if observer_mode != 0 {
-                self.spectator_ui.mode = SpectatorMode::from_i32(observer_mode);
-            }
-            let forced_spectator = self.launch.startup_ui.as_deref().is_some_and(|s| {
-                s.eq_ignore_ascii_case("spectator") || s.eq_ignore_ascii_case("spectator:menu")
-            }) && self.startup_ui_applied;
-            let show_spec_gui = watching || forced_spectator;
             let show_spec_bars =
                 self.cvars.get_bool("spec_hud_bars") && (self.session.is_demo() || show_spec_gui);
-            if !show_spec_gui {
-                self.spectator_ui.closed();
-            }
             if in_game && !modal_menu_open && (show_spec_gui || show_spec_bars) {
                 let player_weapons = &v.player_weapons;
                 let observed_target = v.observed_target;
@@ -4685,15 +4695,7 @@ impl Cs16App {
                 } else {
                     Vec::new()
                 };
-                let local_slot = self.session.local_slot();
-                let spectator_ui = &mut self.spectator_ui;
-                let observe =
-                    |h: &mut HudState| spectator_ui.observe(h, &names, observed_target, local_slot);
-                let (target, money) = if show_spec_gui {
-                    self.session.with_hud_mut(observe).unwrap_or_default()
-                } else {
-                    Default::default()
-                };
+                let (target, money) = spec_watched;
                 let spec_ctx = SpectatorRenderCtx {
                     vfs: self.vfs.as_ref(),
                     loc: self.loc.as_ref(),

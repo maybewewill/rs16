@@ -1337,7 +1337,7 @@ fn ui_hud_hudtext_and_amx_dhud_evaluates_titles_and_fx_0_1_2() {
             holdtime: 2.0,
             ..HudMessage::hint("Hello", 2.0)
         };
-        message.char_color(index, 5, elapsed)
+        message.colors(5, elapsed)[index]
     };
     assert_ne!(at(0, 1.5, 0), [0; 3]);
     assert_ne!(at(1, 1.5, 0), [0; 3]);

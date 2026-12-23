@@ -48,6 +48,7 @@ var<uniform> ent: EntityUniforms;
 const FLAG_WATER: u32 = 2u;
 const FLAG_NO_LIGHTMAP: u32 = 4u;
 const FLAG_SCROLL: u32 = 8u;
+const FLAG_WATER_BACK: u32 = 16u;
 
 // GoldSrc / Xash3D FWGS `TURBSCALE` and 256-entry `r_turbsin` (`engine/warpsin.h`, `ref/gl/gl_rsurf.c`).
 const TURBSCALE: f32 = 40.74366543;
@@ -142,7 +143,22 @@ fn vs_main(in: VsIn) -> VsOut {
     out.flags = in.flags;
     out.world_pos = wp;
     out.world_normal = wn;
+    if (in.flags & FLAG_WATER) != 0u && !water_side_shown(in, wn) {
+        out.clip_pos = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+    }
     return out;
+}
+
+// Of water only the side is drawn that the eye is on, measured from the still surface (hw.dll
+// 0x10249960 for brush entities, 0x1024b9b0 for the world). The waves turn some of its triangles
+// away from an eye close to it: they are missing.
+fn water_side_shown(in: VsIn, normal: vec3<f32>) -> bool {
+    let still = (ent.model * vec4<f32>(in.position, 1.0)).xyz;
+    let ahead = dot(u.camera_pos.xyz - still, normal);
+    if ent.params.z < 0.0 {
+        return ahead >= 0.0;
+    }
+    return (ahead > 0.01) != ((in.flags & FLAG_WATER_BACK) != 0u);
 }
 
 fn bayer4x4(p: vec2<f32>) -> f32 {

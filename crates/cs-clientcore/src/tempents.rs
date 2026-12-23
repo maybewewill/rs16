@@ -173,6 +173,16 @@ pub trait FxWorld {
         None
     }
 
+    /// The corners the engine gives a brush model (`model->mins`, `maxs`).
+    fn brush_bounds(&self, _model: &ModelRef) -> Option<(Vec3, Vec3)> {
+        None
+    }
+
+    /// The brush entity a `TE_FIZZ` names.
+    fn fizz_source(&self, _entity: u16) -> Option<FizzSource> {
+        None
+    }
+
     /// Whether the point is inside solid world (`PM_CL_PointContents == CONTENTS_SOLID`).
     fn point_solid(&self, _point: Vec3) -> bool {
         false
@@ -183,6 +193,18 @@ pub trait FxWorld {
     fn in_view(&self, _model: &ModelRef, _origin: Vec3) -> bool {
         true
     }
+}
+
+/// What the bubbles of a `TE_FIZZ` take from its entity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FizzSource {
+    /// The corners of its brush model.
+    pub mins: Vec3,
+    pub maxs: Vec3,
+    pub yaw: f32,
+    /// The speed of the current, hidden in the render colour: high byte, low byte, and whether it
+    /// runs backwards.
+    pub color: [u8; 3],
 }
 
 /// A world with nothing in it: no collisions, one frame per model.
@@ -532,6 +554,8 @@ pub enum ParticleEffect {
     Gunshot { position: Vec3, count: u16 },
     /// `R_FlickerParticles`, from an explosion or `FTENT_FLICKER`.
     Flicker { position: Vec3 },
+    /// `R_EntityParticles`: the cloud around an entity with `EF_BRIGHTFIELD`.
+    BrightField { position: Vec3 },
     /// `R_ParticleExplosion2`.
     Explosion2 {
         position: Vec3,
@@ -656,7 +680,7 @@ pub enum RenderEffect {
     },
     Particles(ParticleEffect),
     Light(DynamicLight),
-    /// A beam, a killed beam, a tracer or a fizz: the effect as decoded, with the time it came.
+    /// A beam, a killed beam or a tracer: the effect as decoded, with the time it came.
     Beam {
         time: f64,
         effect: TempEffect,
@@ -1675,7 +1699,7 @@ impl TempEnts {
         }
     }
 
-    /// `R_BreakModel`: shards filling a box.
+    /// `R_BreakModel` (`hw.dll` `0x101b1740`): shards filling a box.
     #[allow(clippy::too_many_arguments)]
     fn break_model(
         &mut self,
@@ -1710,19 +1734,6 @@ impl TempEnts {
                     s.rng.float(-0.5, 0.5) * size.y,
                     s.rng.float(-0.5, 0.5) * size.z,
                 );
-            let rotates = s.rng.long(0, 255) < 200;
-            let avelocity = Vec3::new(
-                s.rng.float(-256.0, 255.0),
-                s.rng.float(-256.0, 255.0),
-                s.rng.float(-256.0, 255.0),
-            );
-            let smokes = s.rng.long(0, 255) < 100 && flags & bounce::SMOKE != 0;
-            let velocity = Vec3::new(
-                direction.x + s.rng.float(-random, random),
-                direction.y + s.rng.float(-random, random),
-                direction.z + s.rng.float(0.0, random),
-            );
-            let extra_life = s.rng.float(0.0, 1.0);
             let Some(t) = self.alloc(spot, ModelRef::Precached(model), s.world, now) else {
                 return;
             };
@@ -1730,11 +1741,15 @@ impl TempEnts {
             t.hit_sound = kind;
             random_piece(t, s.world, s.rng);
             t.flags |= ftent::COLLIDEWORLD | ftent::FADEOUT | ftent::SLOWGRAVITY;
-            if rotates {
+            if s.rng.long(0, 255) < 200 {
                 t.flags |= ftent::ROTATE;
-                t.angular_velocity = avelocity;
+                t.angular_velocity = Vec3::new(
+                    s.rng.float(-256.0, 255.0),
+                    s.rng.float(-256.0, 255.0),
+                    s.rng.float(-256.0, 255.0),
+                );
             }
-            if smokes {
+            if s.rng.long(0, 255) < 100 && flags & bounce::SMOKE != 0 {
                 t.flags |= ftent::SMOKETRAIL;
             }
             if kind == bounce::GLASS || flags & bounce::TRANS != 0 {
@@ -1746,8 +1761,12 @@ impl TempEnts {
                 t.render_amt = 255.0;
                 t.base_render_amt = 255.0;
             }
-            t.velocity = velocity;
-            t.die = now + f64::from(life) + f64::from(extra_life);
+            t.velocity = Vec3::new(
+                direction.x + s.rng.float(-random, random),
+                direction.y + s.rng.float(-random, random),
+                direction.z + s.rng.float(0.0, random),
+            );
+            t.die = now + f64::from(life) + f64::from(s.rng.float(0.0, 1.0));
         }
     }
 
@@ -1879,6 +1898,47 @@ impl TempEnts {
         t.render_mode = RenderMode::TransAlpha;
         t.render_amt = 255.0;
         t.scale = 1.0 / s.rng.float(2.0, 5.0);
+    }
+
+    /// `R_FizzEffect` (`hw.dll` `0x101b23e0`): bubbles from the floor of a brush model that rise
+    /// to its top and drift with its current.
+    fn fizz(&mut self, s: &mut Spawn, entity: u16, model: u16, density: u8) {
+        let Some(source) = s.world.fizz_source(entity) else {
+            return;
+        };
+        if model == 0 {
+            return;
+        }
+        if !s.precache.models.contains_key(&model) {
+            self.missing_models = self.missing_models.saturating_add(1);
+            return;
+        }
+        let size = source.maxs - source.mins;
+        let [high, low, back] = source.color;
+        let mut current = f32::from(high) * 256.0 + f32::from(low);
+        if back != 0 {
+            current = -current;
+        }
+        let (sin, cos) = source.yaw.to_radians().sin_cos();
+        for _ in 0..=density {
+            let at = Vec3::new(
+                source.mins.x + s.rng.long(0, size.x as i32 - 1) as f32,
+                source.mins.y + s.rng.long(0, size.y as i32 - 1) as f32,
+                source.mins.z,
+            );
+            let Some(t) = self.alloc(at, ModelRef::Precached(model), s.world, s.now) else {
+                return;
+            };
+            t.flags |= ftent::SINEWAVE;
+            t.wave_origin = at.truncate();
+            let rise = s.rng.long(80, 140) as f32;
+            t.velocity = Vec3::new(cos * current, sin * current, rise);
+            t.die = s.now + f64::from(size.z / rise) - 0.1;
+            t.frame = s.rng.long(0, t.frame_max as i32) as f32;
+            t.scale = 1.0 / s.rng.float(2.0, 5.0);
+            t.render_mode = RenderMode::TransAlpha;
+            t.render_amt = 255.0;
+        }
     }
 
     /// `R_FireField` (`hw.dll` `0x101b2120`).
@@ -2250,7 +2310,6 @@ impl TempEnts {
             | TempEffect::BeamFollow { .. }
             | TempEffect::KillBeam { .. }
             | TempEffect::Tracer { .. }
-            | TempEffect::Fizz { .. }
             | TempEffect::Lightning { .. }
             | TempEffect::BeamSprite { .. }
             | TempEffect::BeamTorus { .. }
@@ -2260,6 +2319,11 @@ impl TempEnts {
                 time: now,
                 effect: effect.clone(),
             }),
+            TempEffect::Fizz {
+                entity,
+                model,
+                density,
+            } => self.fizz(&mut s, *entity, *model, *density),
             TempEffect::TarExplosion { position } => {
                 self.push_effect(RenderEffect::Particles(ParticleEffect::TarExplosion {
                     position: *position,
@@ -2770,13 +2834,16 @@ impl TempEnts {
                 count,
                 decal,
             } => {
-                // `R_MultiGunshot`: every shot is a circular-gaussian pellet traced 4096 units
+                // `R_MultiGunshot` (`hw.dll` `0x101b2e50`): every shot is a circular-gaussian pellet traced 4096 units
                 // out of `origin`; each one that hits the world throws impact particles and
                 // paints the message's decal, and two in four whine. The message carries the
-                // direction in tenths and the spread in hundredths.
+                // direction in tenths and the spread in hundredths. `VectorAngles` counts the pitch
+                // up and `AngleVectors` down, so of a slanted shot the upward spread leans the
+                // wrong way in retail too.
                 let direction = *direction / 10.0;
                 let (x_noise, y_noise) = (*x_noise / 100.0, *y_noise / 100.0);
-                let (right, up) = vector_vectors(direction);
+                let (_, right, up) =
+                    cs_pm::pm::math::angle_vectors(crate::interp::vector_angles(direction));
                 for i in 0..*count {
                     let (x, y) = loop {
                         let x = s.rng.float(-0.5, 0.5) + s.rng.float(-0.5, 0.5);
@@ -3342,14 +3409,6 @@ fn ricochet_sound(s: &mut Spawn, position: Vec3) {
         1.0,
         100,
     )));
-}
-
-/// `VectorVectors`: a `right` and `up` perpendicular to `forward` (and to each other).
-fn vector_vectors(forward: Vec3) -> (Vec3, Vec3) {
-    let mut right = Vec3::new(forward.z, -forward.x, forward.y);
-    right -= forward * forward.dot(right);
-    let right = right.normalize_or(Vec3::Y);
-    (right, right.cross(forward))
 }
 
 fn decal_effect(
@@ -3981,6 +4040,115 @@ mod tests {
     }
 
     #[test]
+    fn shards_draw_their_random_numbers_in_the_original_order() {
+        let world = Floor { frames: 3 };
+        let precache = precache_with_models(&[20]);
+        let mut ents = TempEnts::default();
+        let effect = TempEffect::BreakModel {
+            position: Vec3::ZERO,
+            size: Vec3::splat(40.0),
+            velocity: Vec3::new(0.0, 0.0, 50.0),
+            random_velocity: 3,
+            model: 20,
+            count: 40,
+            life: 20,
+            flags: bounce::SMOKE,
+        };
+        spawn(&mut ents, &effect, 0.0, &precache, &world);
+        // `spawn` seeds its numbers with 7.
+        let mut rng = FxRandom::new(7);
+        let (mut turning, mut smoking) = (0, 0);
+        assert_eq!(ents.active().len(), 40);
+        for t in ents.active() {
+            let at = Vec3::from([0; 3].map(|_| rng.float(-0.5, 0.5) * 40.0));
+            assert_eq!(t.origin, at);
+            assert_eq!(t.body, rng.long(0, 2) as u32);
+            let turns = rng.long(0, 255) < 200;
+            assert_eq!(t.has(ftent::ROTATE), turns);
+            if turns {
+                turning += 1;
+                let speed = Vec3::from([0; 3].map(|_| rng.float(-256.0, 255.0)));
+                assert_eq!(t.angular_velocity, speed);
+            }
+            let smokes = rng.long(0, 255) < 100;
+            assert_eq!(t.has(ftent::SMOKETRAIL), smokes);
+            smoking += i32::from(smokes);
+            let away = Vec3::new(
+                rng.float(-30.0, 30.0),
+                rng.float(-30.0, 30.0),
+                50.0 + rng.float(0.0, 30.0),
+            );
+            assert_eq!(t.velocity, away);
+            assert_eq!(t.die, 2.0 + f64::from(rng.float(0.0, 1.0)));
+        }
+        assert!((1..40).contains(&turning) && (1..40).contains(&smoking));
+    }
+
+    /// A pool of water 64 x 32 and 100 high whose current runs along Y.
+    struct Pool {
+        color: [u8; 3],
+    }
+
+    impl FxWorld for Pool {
+        fn frame_count(&self, _model: &ModelRef) -> u32 {
+            4
+        }
+
+        fn is_sprite(&self, _model: &ModelRef) -> bool {
+            true
+        }
+
+        fn fizz_source(&self, entity: u16) -> Option<FizzSource> {
+            (entity == 77).then_some(FizzSource {
+                mins: Vec3::new(100.0, 200.0, -50.0),
+                maxs: Vec3::new(164.0, 232.0, 50.0),
+                yaw: 90.0,
+                color: self.color,
+            })
+        }
+    }
+
+    #[test]
+    fn a_fizz_fills_the_floor_of_its_brush_with_rising_bubbles() {
+        let precache = precache_with_models(&[20]);
+        let fizz = |entity, model| TempEffect::Fizz {
+            entity,
+            model,
+            density: 59,
+        };
+        for (color, current) in [([1, 4, 0], 260.0), ([0, 30, 1], -30.0), ([0, 0, 0], 0.0)] {
+            let world = Pool { color };
+            let mut ents = TempEnts::default();
+            spawn(&mut ents, &fizz(77, 20), 3.0, &precache, &world);
+            assert_eq!(ents.active().len(), 60, "one more than the density");
+            let mut rng = FxRandom::new(7);
+            for t in ents.active() {
+                let x = 100.0 + rng.long(0, 63) as f32;
+                let y = 200.0 + rng.long(0, 31) as f32;
+                assert_eq!(t.origin, Vec3::new(x, y, -50.0));
+                assert_eq!(t.wave_origin, t.origin.truncate());
+                assert!(t.has(ftent::SINEWAVE));
+                let rise = rng.long(80, 140) as f32;
+                assert!((t.velocity - Vec3::new(0.0, current, rise)).length() < 1e-3);
+                // Gone a tenth of a second before the top.
+                assert_eq!(t.die, 3.0 + f64::from(100.0 / rise) - 0.1);
+                assert_eq!(t.frame, rng.long(0, 3) as f32);
+                assert_eq!(t.scale, 1.0 / rng.float(2.0, 5.0));
+                assert_eq!(t.render_mode, RenderMode::TransAlpha);
+                assert_eq!(t.render_amt, 255.0);
+            }
+            assert!(ents.take_effects().is_empty());
+        }
+        // An entity that is not there or has no brush model, and no sprite.
+        let world = Pool { color: [0; 3] };
+        let mut ents = TempEnts::default();
+        for effect in [fizz(78, 20), fizz(77, 0)] {
+            spawn(&mut ents, &effect, 3.0, &precache, &world);
+        }
+        assert!(ents.active().is_empty());
+    }
+
+    #[test]
     fn sparks_are_streaks_and_a_glow() {
         let mut ents = TempEnts::default();
         spawn(
@@ -4196,6 +4364,46 @@ mod tests {
             }
         }
         assert_eq!(lit, [5, 37]);
+    }
+
+    #[test]
+    fn a_multigunshot_spreads_sideways_and_upwards_by_its_own_noise() {
+        struct Wall;
+        impl FxWorld for Wall {
+            fn trace_line(&self, from: Vec3, to: Vec3) -> Option<FxTrace> {
+                let fraction = (100.0 - from.x) / (to.x - from.x);
+                Some(FxTrace {
+                    fraction,
+                    end: from + (to - from) * fraction,
+                    normal: Vec3::NEG_X,
+                })
+            }
+        }
+        let shoot = |direction: Vec3, x_noise, y_noise| {
+            let effect = TempEffect::MultiGunshot {
+                origin: Vec3::ZERO,
+                direction: direction * 10.0,
+                x_noise,
+                y_noise,
+                count: 50,
+                decal: 9,
+            };
+            let mut ents = TempEnts::default();
+            spawn(&mut ents, &effect, 1.0, &PrecacheTables::default(), &Wall);
+            let hits = ents.take_effects();
+            let hits = hits.iter().filter_map(|e| match e {
+                RenderEffect::Decal { position, .. } => Some(*position),
+                _ => None,
+            });
+            hits.fold(Vec3::ZERO, |wide, p| wide.max(p.abs()))
+        };
+        let level = shoot(Vec3::X, 20.0, 0.0);
+        assert!(level.y > 10.0 && level.z < 1e-3, "{level}");
+        let level = shoot(Vec3::X, 0.0, 20.0);
+        assert!(level.z > 10.0 && level.y < 1e-3, "{level}");
+        // Down by 45 degrees the upward noise only lengthens the shot.
+        let slope = shoot(Vec3::new(1.0, 0.0, -1.0).normalize(), 0.0, 20.0);
+        assert!((slope.z - 100.0).abs() < 1e-2 && slope.y < 1e-2, "{slope}");
     }
 
     #[test]

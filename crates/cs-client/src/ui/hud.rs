@@ -12,7 +12,7 @@ use cs_assets::spr::{GoldSrcSprite, SpriteTexFormat};
 use cs_assets::vgui_font::SchemeFontSet;
 use cs_assets::vgui_res::TextAlignment;
 use cs_clientcore::HudState;
-use cs_clientcore::hud::{DeathNotice, HudTextSource, ScreenFade, StatusIcon};
+use cs_clientcore::hud::{BarState, DeathNotice, HudTextSource, ScreenFade, StatusIcon};
 use cs_vfs::Vfs;
 use egui::{Color32, Pos2, Rect, Stroke, TextureHandle, Vec2};
 use glam::Vec3;
@@ -1180,25 +1180,52 @@ pub struct HudAnimState {
     pub money_delta_fade: f32,
     pub last_blink_seq: u32,
     pub money_blink_amt: i32,
-    pub money_blink_next: f64,
+    pub money_blink_next: f32,
     pub timer_panic_color: bool,
-    pub timer_panic_next: f64,
+    pub timer_panic_next: f32,
     /// `HudState::round_time_at` of the last frame.
     pub last_round_time_at: f64,
-    pub status_flash_on: bool,
-    pub status_flash_next: f64,
+    pub status_flash_red: bool,
+    pub status_flash_next: f32,
     pub last_scenario_seq: u32,
     pub scenario_active: bool,
     pub scenario_alpha: i32,
     pub scenario_flash_alpha: i32,
     pub scenario_flash_interval: f32,
-    pub scenario_next_flash: f64,
+    pub scenario_next_flash: f32,
     pub last_damage_seq: u32,
     pub pain_fades: [f32; 4],
     /// Active hazard icon slots (`giDmgFlags` index) -> expiry time (`CHudHealth::m_dmg[i].fExpireTime`).
     pub hazard_expires: BTreeMap<usize, f64>,
     /// The active hazard slots in the order they appeared.
     pub hazard_order: Vec<usize>,
+    /// The `HudState::bar` of the last picture, and when it starts and ends.
+    pub last_bar: Option<BarState>,
+    pub bar: Option<(f32, f32)>,
+}
+
+/// Height of the bar of planting and defusing.
+const BAR_TALL: f32 = 10.0;
+
+/// When a bar first drawn at `now` starts and ends (client.dll `0x1004dc20`, `0x1004fe50`).
+fn bar_times(bar: &BarState, now: f32) -> (f32, f32) {
+    let duration = f32::from(bar.duration);
+    let done = duration * 0.01 * f32::from(bar.start_percent);
+    (now - done, duration + now - done)
+}
+
+/// Upper left corner and width of the bar: half the picture, in whole pixels (client.dll
+/// `0x1004fb90`).
+fn bar_place(screen: Rect) -> (Pos2, f32) {
+    let wide = (screen.width() * 0.5).trunc();
+    let corner = Vec2::new((wide / 2.0).trunc(), (screen.height() * 0.5 + 64.0).trunc());
+    (screen.min + corner, wide)
+}
+
+/// The filled pixels of the bar at `now`; `None` when it is not drawn.
+fn bar_filled((start, end): (f32, f32), now: f32, screen_wide: f32) -> Option<f32> {
+    let full = (screen_wide * 0.5).trunc() - 4.0;
+    (start <= now && now <= end).then(|| ((now - start) * full / (end - start)).trunc().min(full))
 }
 
 impl HudAnimState {
@@ -1217,14 +1244,14 @@ impl HudAnimState {
     /// What the elements do after they are drawn: ammo (client.dll `0x10043a60`), scenario icon
     /// (`0x10064cc0`), hazard icons (`0x1004e070`) and pain arrows (`0x1004e290`).
     fn after_the_last_picture(&mut self) {
-        let (dt, now) = (self.time_delta, f64::from(self.time));
+        let (dt, now) = (self.time_delta, self.time);
         self.ammo_fade = (self.ammo_fade - dt * 20.0).max(0.0);
         if self.scenario_alpha > 100 {
             self.scenario_alpha = (self.scenario_alpha as f32 * 0.9) as i32;
         }
         if self.scenario_flash_interval != 0.0 && now >= self.scenario_next_flash {
             self.scenario_alpha = self.scenario_flash_alpha;
-            self.scenario_next_flash = now + f64::from(self.scenario_flash_interval);
+            self.scenario_next_flash = self.scenario_flash_interval + now;
         }
         for p in &mut self.pain_fades {
             *p = if *p <= 0.4 {
@@ -1235,7 +1262,7 @@ impl HudAnimState {
         }
         let pulse = ((now * 2.0).sin().abs() * 256.0) as i32;
         self.hazard_expires
-            .retain(|_, exp| *exp > now || pulse >= 40);
+            .retain(|_, exp| *exp > f64::from(now) || pulse >= 40);
         self.hazard_order
             .retain(|slot| self.hazard_expires.contains_key(slot));
     }
@@ -1246,7 +1273,7 @@ impl HudAnimState {
     /// height and no recoil.
     pub fn step_with_pose(&mut self, hud: &HudState, now: f64, origin: Vec3, angles: Vec3) {
         self.after_the_last_picture();
-        let last_picture = f64::from(self.time);
+        let last_picture = self.time;
         self.time_delta = (now as f32 - self.time).max(0.0);
         self.time = now as f32;
 
@@ -1276,6 +1303,9 @@ impl HudAnimState {
             self.money_blink_amt = 0;
             self.timer_panic_color = false;
             self.timer_panic_next = 0.0;
+            // client.dll `0x100659b0`: the first icon of a life starts in red.
+            self.status_flash_red = false;
+            self.status_flash_next = 0.0;
         }
         if self.last_money_seq != hud.money_change_seq {
             self.last_money_seq = hud.money_change_seq;
@@ -1290,14 +1320,23 @@ impl HudAnimState {
         self.money_fade = (self.money_fade - dt).max(0.0);
         self.money_delta_fade = (self.money_delta_fade - dt).max(0.0);
 
+        // The bar counts from the first picture after its message.
+        if self.last_bar != hud.bar {
+            self.last_bar = hud.bar;
+            self.bar = hud.bar.map(|bar| bar_times(&bar, now as f32));
+        }
+
         if hud.blink_account_seq != self.last_blink_seq {
             self.last_blink_seq = hud.blink_account_seq;
             self.money_blink_amt = i32::from(hud.blink_account) * 2;
             self.money_blink_next = 0.0;
         }
-        if self.money_blink_amt > 0 && now > self.money_blink_next {
+        // These clocks are `float`s with a `double` added: at some frame rates the rounding decides
+        // which picture changes.
+        let later = |secs: f64| (f64::from(now as f32) + secs) as f32;
+        if self.money_blink_amt > 0 && now as f32 > self.money_blink_next {
             self.money_blink_amt -= 1;
-            self.money_blink_next = now + 0.1;
+            self.money_blink_next = later(0.1);
         }
 
         // `ResetHUD` (above) and every `RoundTime` make the clock amber again (client.dll
@@ -1322,15 +1361,15 @@ impl HudAnimState {
             } else {
                 0.8
             };
-            if now > self.timer_panic_next {
+            if now as f32 > self.timer_panic_next {
                 self.timer_panic_color = !self.timer_panic_color;
-                self.timer_panic_next = now + iv;
+                self.timer_panic_next = later(iv);
             }
         }
 
-        if now > self.status_flash_next {
-            self.status_flash_on = !self.status_flash_on;
-            self.status_flash_next = now + 0.1;
+        if hud.status_icons.started() && now as f32 > self.status_flash_next {
+            self.status_flash_red = !self.status_flash_red;
+            self.status_flash_next = later(0.1);
         }
 
         // `MsgFunc_Scenario` (client.dll 0x10064e60). The icon that goes leaves its flashing behind.
@@ -1351,7 +1390,7 @@ impl HudAnimState {
                     if self.scenario_next_flash == 0.0 {
                         self.scenario_next_flash = last_picture;
                     }
-                    self.scenario_next_flash += f64::from(delay) * 0.01;
+                    self.scenario_next_flash += f32::from(delay) * 0.01;
                 }
             }
         }
@@ -1373,8 +1412,10 @@ impl HudAnimState {
 
 /// Seconds between two changes of a blinking radar dot.
 const RADAR_BLINK_SECS: f64 = 0.15;
+/// The same for the planted bomb and dead hostages, a `float` in the original.
+const RADAR_FAST_BLINK_SECS: f64 = 0.15_f32 as f64;
 /// The same for the dropped bomb and hostages.
-const RADAR_SLOW_BLINK_SECS: f64 = 0.35;
+const RADAR_SLOW_BLINK_SECS: f64 = 0.35_f32 as f64;
 
 /// GoldSrc `MIN_ALPHA = 100` fade curve used by `CHudHealth` and `CHudBattery`.
 pub fn hud_fade_alpha(fade: f32) -> u8 {
@@ -1828,7 +1869,7 @@ fn draw_cs16_hud_impl(
 
     // 4. Left-margin status icons (`FUN_10065570`) & pulsing hazard icons (`FUN_1004e070`).
     if hud.alive {
-        let status_flash = extras.anim.map_or(flash_on, |a| a.status_flash_on);
+        let status_flash = extras.anim.map_or(flash_on, |a| !a.status_flash_red);
         let mut icon_bot = status_icon_anchor_y(screen.center().y, scale);
         if let Some(sp) = sprites {
             // Half the width of the health cross (`client.dll:0x100659e0`).
@@ -2478,66 +2519,24 @@ fn draw_cs16_hud_impl(
         );
     }
 
-    // 10. The plant / defuse progress bar (`CHudProgressBar::Draw`, `FUN_1004dc20`).
-    if let Some(bar) = &state.bar
-        && bar.duration > 0
+    // 10. The bar of planting and defusing (`CHudProgressBar::Draw`, client.dll `0x1004dc20`).
+    let times = match extras.anim {
+        Some(anim) => anim.bar,
+        None => state.bar.map(|bar| bar_times(&bar, bar.started_at as f32)),
+    };
+    if let Some(filled) = times.and_then(|times| bar_filled(times, hud.now as f32, screen.width()))
     {
-        let elapsed = (hud.now - bar.started_at).max(0.0) as f32;
-        let progress = (f32::from(bar.start_percent) / 100.0 + elapsed / f32::from(bar.duration))
-            .clamp(0.0, 1.0);
-        if progress < 1.0 {
-            let bar_w = 220.0 * scale;
-            let bar_h = 10.0 * scale;
-            let bar_rect = Rect::from_center_size(
-                Pos2::new(center_x, screen.center().y + 92.0 * scale),
-                Vec2::new(bar_w, bar_h),
-            );
-            let border_col = hud_additive_color(HUD_AMBER, 80);
-            let fill_col = hud_additive_color(HUD_AMBER, 160);
-            let t = 1.0 * scale;
-            painter.rect_filled(
-                Rect::from_min_size(bar_rect.min, Vec2::new(t, bar_h)),
-                0.0,
-                border_col,
-            );
-            painter.rect_filled(
-                Rect::from_min_size(
-                    Pos2::new(bar_rect.right() - t, bar_rect.top()),
-                    Vec2::new(t, bar_h),
-                ),
-                0.0,
-                border_col,
-            );
-            painter.rect_filled(
-                Rect::from_min_size(
-                    Pos2::new(bar_rect.left() + t, bar_rect.top()),
-                    Vec2::new(bar_w - 2.0 * t, t),
-                ),
-                0.0,
-                border_col,
-            );
-            painter.rect_filled(
-                Rect::from_min_size(
-                    Pos2::new(bar_rect.left() + t, bar_rect.bottom() - t),
-                    Vec2::new(bar_w - 2.0 * t, t),
-                ),
-                0.0,
-                border_col,
-            );
-            let inner_w = (bar_w - 4.0 * scale).max(1.0);
-            let inner_h = (bar_h - 4.0 * scale).max(1.0);
-            let fill_w = (inner_w * progress).min(inner_w);
-            if fill_w > 0.0 {
-                painter.rect_filled(
-                    Rect::from_min_size(
-                        Pos2::new(bar_rect.left() + 2.0 * scale, bar_rect.top() + 2.0 * scale),
-                        Vec2::new(fill_w, inner_h),
-                    ),
-                    0.0,
-                    fill_col,
-                );
-            }
-        }
+        let (at, wide) = bar_place(screen);
+        let fill = |x: f32, y: f32, w: f32, h: f32, alpha| {
+            let min = at + Vec2::new(x, y);
+            let color = hud_additive_color(HUD_AMBER, alpha);
+            painter.rect_filled(Rect::from_min_size(min, Vec2::new(w, h)), 0.0, color);
+        };
+        fill(0.0, 0.0, 1.0, BAR_TALL, 80);
+        fill(wide - 1.0, 0.0, 1.0, BAR_TALL, 80);
+        fill(1.0, 0.0, wide - 2.0, 1.0, 80);
+        fill(1.0, BAR_TALL - 1.0, wide - 2.0, 1.0, 80);
+        fill(2.0, 2.0, filled, BAR_TALL - 4.0, 160);
     }
 
     // 10b. The name in the crosshair (`CHudStatusBar::Draw`, client.dll `0x10065a30`).
@@ -2601,7 +2600,7 @@ fn draw_cs16_hud_impl(
         } else {
             "CreditsFont"
         };
-        let elapsed = (hud.now - entry.received_at) as f32;
+        let elapsed = hud.now as f32 - entry.received_at as f32;
         paint_hud_message(
             ctx,
             &painter,
@@ -2702,7 +2701,7 @@ fn draw_cs16_hud_impl(
             screen,
             &message,
             &text,
-            (hud.now - msg.received_at) as f32,
+            hud.now as f32 - msg.received_at as f32,
         );
     }
 
@@ -2939,7 +2938,7 @@ fn paint_hud_message(
     let block = widths.iter().copied().fold(0.0, f32::max);
     let line_h = hud_measure_font(ctx, font_ctx, font, "Ay", fallback).y;
     let height = line_h * widths.len() as f32;
-    let count = text.chars().count();
+    let colors = message.colors(text.chars().count(), elapsed);
     let additive = |[r, g, b]: [u8; 3]| Color32::from_rgb_additive(r, g, b);
     let mut y = message_start(message.position[1], screen.height(), height, height) + screen.top();
     let mut index = 0;
@@ -2949,10 +2948,10 @@ fn paint_hud_message(
         let mut rest = line;
         while !rest.is_empty() {
             // Characters of one colour are drawn together.
-            let color = message.char_color(index, count, elapsed);
+            let color = colors[index];
             let mut run = rest.len();
             for (at, _) in rest.char_indices() {
-                if message.char_color(index, count, elapsed) != color {
+                if colors[index] != color {
                     run = at;
                     break;
                 }
@@ -3359,7 +3358,7 @@ fn draw_radar_with_extras(
         && let Some((ix, iy)) = blip_xy(pos)
     {
         let (period, flags) = if planted {
-            (RADAR_BLINK_SECS, 9)
+            (RADAR_FAST_BLINK_SECS, 9)
         } else {
             (RADAR_SLOW_BLINK_SECS, 1)
         };
@@ -3375,7 +3374,7 @@ fn draw_radar_with_extras(
             continue;
         };
         let (period, [r, g, b]) = if dot.killed {
-            (RADAR_BLINK_SECS, [250, 25, 25])
+            (RADAR_FAST_BLINK_SECS, [250, 25, 25])
         } else {
             (RADAR_SLOW_BLINK_SECS, [50, 50, 255])
         };
@@ -4282,6 +4281,92 @@ mod tests {
         anim.restart();
         anim.step(&hud, 2.0);
         assert_eq!(anim.money_fade, 5.0);
+    }
+
+    /// client.dll `0x1004fb90`, `0x1004dc20`, and the film of the original at 1280x800: columns 320
+    /// to 959, rows 464 to 473.
+    #[test]
+    fn the_planting_bar_is_half_as_wide_as_the_picture() {
+        let screen = |w, h| Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
+        assert_eq!(
+            bar_place(screen(1280.0, 800.0)),
+            (Pos2::new(320.0, 464.0), 640.0)
+        );
+        assert_eq!(
+            bar_place(screen(1366.0, 767.0)),
+            (Pos2::new(341.0, 447.0), 683.0)
+        );
+
+        let mut hud = HudState::default();
+        let mut anim = HudAnimState::default();
+        hud.bar = Some(BarState {
+            duration: 3,
+            start_percent: 0,
+            started_at: 10.0,
+        });
+        anim.step(&hud, 10.04);
+        anim.step(&hud, 10.09);
+        let filled = |anim: &HudAnimState, now| bar_filled(anim.bar.unwrap(), now, 1280.0);
+        assert_eq!(filled(&anim, 10.0), None, "before its first picture");
+        assert_eq!(filled(&anim, 10.04), Some(0.0));
+        assert_eq!(filled(&anim, 11.54), Some(318.0));
+        assert_eq!(filled(&anim, 13.05), None);
+        // With a kit half of the time is over.
+        hud.bar = Some(BarState {
+            duration: 10,
+            start_percent: 50,
+            started_at: 20.0,
+        });
+        anim.step(&hud, 20.0);
+        assert_eq!(anim.bar, Some((15.0, 25.0)));
+        assert_eq!(filled(&anim, 20.0), Some(318.0));
+        hud.bar = None;
+        anim.step(&hud, 21.0);
+        assert_eq!(anim.bar, None);
+    }
+
+    /// client.dll `0x10065570`, `0x100659b0`: the first icon of a life starts in red, whenever it
+    /// comes, and changes when a tenth of a second is over in `float`s. At 20 pictures a second
+    /// the rounding makes that two or three pictures.
+    #[test]
+    fn a_flashing_icon_starts_red_with_the_life() {
+        let mut hud = HudState::default();
+        let mut anim = HudAnimState::default();
+        let mut at = |hud: &HudState, picture: u32| {
+            anim.step(hud, 1.0 + f64::from(picture) * 0.05);
+            !anim.status_flash_red
+        };
+        for picture in 0..4 {
+            assert!(at(&hud, picture), "no icon yet");
+        }
+        let icon = StatusIcon {
+            status: 2,
+            color: Some([0, 160, 0]),
+        };
+        hud.status_icons.set("c4", icon);
+        let mut expected = Vec::new();
+        let (mut lit, mut next) = (true, 0.0_f32);
+        for picture in 4..60 {
+            let now = (1.0 + f64::from(picture) * 0.05) as f32;
+            if now > next {
+                lit = !lit;
+                next = (f64::from(now) + 0.1) as f32;
+            }
+            expected.push(lit);
+        }
+        assert!(!expected[0], "red");
+        let runs: std::collections::BTreeSet<usize> =
+            expected.chunk_by(|a, b| a == b).map(<[_]>::len).collect();
+        assert!(runs.contains(&2) && runs.contains(&3), "{runs:?}");
+        let shown: Vec<bool> = (4..60).map(|picture| at(&hud, picture)).collect();
+        assert_eq!(shown, expected);
+        // The icon goes, the flashing runs on; a new life starts over.
+        hud.status_icons.remove("c4");
+        let runs_on: Vec<bool> = (60..66).map(|picture| at(&hud, picture)).collect();
+        assert!(runs_on.contains(&true) && runs_on.contains(&false));
+        hud.hud_resets += 1;
+        hud.status_icons = Default::default();
+        assert!(at(&hud, 66) && at(&hud, 67));
     }
 
     #[test]
