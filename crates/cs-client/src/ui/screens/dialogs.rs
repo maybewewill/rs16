@@ -1851,7 +1851,7 @@ mod tests {
             let ctx = egui::Context::default();
             let mut rt = VguiRuntime::default();
             // Force missing font so `VguiFontAtlas` emits inspectable `Shape::Text` with exact strings.
-            rt.tracker_scheme.fonts.fonts.insert(
+            rt.tracker_scheme.fonts.fonts_mut().insert(
                 "default".into(),
                 vec![cs_assets::vgui_font::SchemeFontVariant {
                     name: "NonExistentTestFont".into(),
@@ -2007,7 +2007,7 @@ mod tests {
             let ctx = egui::Context::default();
             let mut rt = VguiRuntime::default();
             if missing_font {
-                rt.tracker_scheme.fonts.fonts.insert(
+                rt.tracker_scheme.fonts.fonts_mut().insert(
                     "default".into(),
                     vec![cs_assets::vgui_font::SchemeFontVariant {
                         name: "NonExistentTestFont".into(),
@@ -2147,7 +2147,7 @@ mod tests {
         let run_demo = |res: &str| -> (Vec<Rect>, Vec<(String, Pos2)>) {
             let ctx = egui::Context::default();
             let mut rt = VguiRuntime::default();
-            rt.tracker_scheme.fonts.fonts.insert(
+            rt.tracker_scheme.fonts.fonts_mut().insert(
                 "default".into(),
                 vec![cs_assets::vgui_font::SchemeFontVariant {
                     name: "NonExistentTestFont".into(),

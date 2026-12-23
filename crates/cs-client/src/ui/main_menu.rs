@@ -459,7 +459,7 @@ impl MainMenuUi {
 
                 const MENU_LOGO_FONT_FACTOR: f32 = 0.775;
                 let mut tracker_fonts = runtime.tracker_scheme.fonts.clone();
-                if let Some(variants) = tracker_fonts.fonts.get_mut("menularge") {
+                if let Some(variants) = tracker_fonts.fonts_mut().get_mut("menularge") {
                     for v in variants.iter_mut() {
                         v.tall = (v.tall * MENU_LOGO_FONT_FACTOR * s_menu).round();
                     }
@@ -1455,7 +1455,7 @@ fn menu_item_vgui(
     let scale_fonts = false;
     let mut tracker_fonts = runtime.tracker_scheme.fonts.clone();
     for name in ["menularge", "menublurlarge"] {
-        if let Some(variants) = tracker_fonts.fonts.get_mut(name) {
+        if let Some(variants) = tracker_fonts.fonts_mut().get_mut(name) {
             for v in variants.iter_mut() {
                 v.tall = (v.tall * s).trunc();
                 v.blur = (v.blur as f32 * s) as u32;

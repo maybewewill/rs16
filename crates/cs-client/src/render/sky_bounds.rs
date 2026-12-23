@@ -86,42 +86,45 @@ fn side_uv(side: usize, d: Vec3) -> Vec2 {
 }
 
 /// `0x1024fae0`: cuts a polygon (relative to the eye) along the edges of the box and adds each piece
-/// to its side.
-fn add_polygon(poly: &[Vec3], stage: usize, bounds: &mut [SideBounds; 6]) {
-    if poly.is_empty() {
+/// to its side. The polygon is what `work` holds from `start` on; its pieces go behind it, and
+/// nothing of it is left at the end.
+fn add_polygon(work: &mut Vec<Vec3>, start: usize, stage: usize, bounds: &mut [SideBounds; 6]) {
+    let end = work.len();
+    if start == end {
         return;
     }
-    let Some(plane) = SKY_CLIP.get(stage) else {
+    // Retail compares both sides with +0.1.
+    let front = |d: f32| d > 0.1;
+    let split = SKY_CLIP.iter().enumerate().skip(stage).find(|(_, plane)| {
+        let poly = &work[start..];
+        let first = front(poly[0].dot(**plane));
+        poly[1..].iter().any(|p| front(p.dot(**plane)) != first)
+    });
+    let Some((stage, &plane)) = split else {
+        let poly = &work[start..];
         let side = side_of(poly.iter().sum());
         for &p in poly {
             let uv = side_uv(side, p);
             bounds[side].min = bounds[side].min.min(uv);
             bounds[side].max = bounds[side].max.max(uv);
         }
+        work.truncate(start);
         return;
     };
-    // Retail compares both sides with +0.1.
-    let dist: Vec<f32> = poly.iter().map(|p| p.dot(*plane)).collect();
-    let front = |d: f32| d > 0.1;
-    if dist.iter().all(|&d| front(d)) || !dist.iter().any(|&d| front(d)) {
-        return add_polygon(poly, stage + 1, bounds);
-    }
-    let (mut near, mut far) = (Vec::new(), Vec::new());
-    for i in 0..poly.len() {
-        let j = (i + 1) % poly.len();
-        if front(dist[i]) {
-            near.push(poly[i]);
-        } else {
-            far.push(poly[i]);
+    for near in [true, false] {
+        for i in start..end {
+            let (a, b) = (work[i], work[if i + 1 == end { start } else { i + 1 }]);
+            let (da, db) = (a.dot(plane), b.dot(plane));
+            if front(da) == near {
+                work.push(a);
+            }
+            if front(da) != front(db) {
+                work.push(a + (b - a) * (da / (da - db)));
+            }
         }
-        if front(dist[i]) != front(dist[j]) {
-            let mid = poly[i] + (poly[j] - poly[i]) * (dist[i] / (dist[i] - dist[j]));
-            near.push(mid);
-            far.push(mid);
-        }
+        add_polygon(work, end, stage + 1, bounds);
     }
-    add_polygon(&near, stage + 1, bounds);
-    add_polygon(&far, stage + 1, bounds);
+    work.truncate(start);
 }
 
 struct SurfaceNode {
@@ -159,6 +162,8 @@ pub(super) struct SurfaceTree {
     pvs: BspPvsData,
     nodes: Vec<SurfaceNode>,
     leaf_faces: Vec<Vec<usize>>,
+    /// A face hangs on this node or on something below it.
+    used: Vec<bool>,
     /// The face looks against the normal of its plane.
     back: Vec<bool>,
     cached_leaf: Option<usize>,
@@ -173,7 +178,7 @@ impl SurfaceTree {
         let by_map_face: std::collections::HashMap<usize, usize> =
             faces.iter().enumerate().map(|(i, &f)| (f, i)).collect();
         let v = |a: [i16; 3]| Vec3::from(a.map(f32::from));
-        let nodes = map
+        let nodes: Vec<_> = map
             .nodes
             .iter()
             .map(|n| {
@@ -191,7 +196,7 @@ impl SurfaceTree {
                 }
             })
             .collect();
-        let leaf_faces = map
+        let leaf_faces: Vec<Vec<usize>> = map
             .leafs
             .iter()
             .map(|l| {
@@ -207,6 +212,7 @@ impl SurfaceTree {
             .collect();
         Self {
             pvs: BspPvsData::from_map(map),
+            used: used_nodes(&nodes, &leaf_faces),
             nodes,
             leaf_faces,
             back: faces
@@ -265,7 +271,10 @@ impl SurfaceTree {
             return;
         };
         // A broken map may loop; no real tree is as deep as it has nodes.
-        if depth > self.nodes.len() || frustum.culls_box(node.mins, node.maxs) {
+        if !self.used[index as usize]
+            || depth > self.nodes.len()
+            || frustum.culls_box(node.mins, node.maxs)
+        {
             return;
         }
         let back = node.normal.dot(eye) - node.dist < 0.0;
@@ -280,10 +289,38 @@ impl SurfaceTree {
     }
 }
 
+/// See [`SurfaceTree::used`].
+fn used_nodes(nodes: &[SurfaceNode], leaf_faces: &[Vec<usize>]) -> Vec<bool> {
+    let mut parent = vec![None; nodes.len()];
+    for (i, node) in nodes.iter().enumerate() {
+        for &child in &node.children {
+            if let Some(p) = usize::try_from(child).ok().and_then(|c| parent.get_mut(c)) {
+                *p = Some(i);
+            }
+        }
+    }
+    let mut used = vec![false; nodes.len()];
+    for (i, node) in nodes.iter().enumerate() {
+        let leaf_with_faces = |&c: &i32| {
+            let leaf = usize::try_from(-i64::from(c) - 1).ok();
+            leaf.and_then(|l| leaf_faces.get(l))
+                .is_some_and(|f| !f.is_empty())
+        };
+        let mut at =
+            (!node.faces.is_empty() || node.children.iter().any(leaf_with_faces)).then_some(i);
+        while let Some(n) = at.filter(|&n| !used[n]) {
+            used[n] = true;
+            at = parent[n];
+        }
+    }
+    used
+}
+
 /// The sky surfaces of a map with the tree that decides which ones are drawn.
 pub struct SkyBounds {
     tree: SurfaceTree,
     polygons: Vec<Vec<Vec3>>,
+    work: Vec<Vec3>,
 }
 
 impl SkyBounds {
@@ -293,16 +330,18 @@ impl SkyBounds {
         (!faces.is_empty()).then(|| Self {
             tree: SurfaceTree::new(map, &faces),
             polygons,
+            work: Vec::new(),
         })
     }
 
     /// The visible part of every side for an eye and its `clip = view_proj * world` matrix.
     pub fn visible_sides(&mut self, eye: Vec3, view_proj: Mat4) -> [SideBounds; 6] {
         let mut bounds = [SideBounds::EMPTY; 6];
-        let polygons = &self.polygons;
+        let (polygons, work) = (&self.polygons, &mut self.work);
         self.tree.visit(eye, view_proj, &mut |f| {
-            let poly: Vec<Vec3> = polygons[f].iter().map(|p| *p - eye).collect();
-            add_polygon(&poly, 0, &mut bounds);
+            work.clear();
+            work.extend(polygons[f].iter().map(|p| *p - eye));
+            add_polygon(work, 0, 0, &mut bounds);
         });
         bounds
     }
@@ -499,6 +538,83 @@ mod tests {
     }
 
     #[test]
+    fn a_part_of_the_tree_without_a_face_is_left_out_and_changes_nothing() {
+        let map = two_waters();
+        let visits = |tree: &mut SurfaceTree| {
+            let mut all = Vec::new();
+            for x in [-300.0, -50.0, 50.0, 300.0] {
+                for z in [-100.0, 100.0] {
+                    for dir in [Vec3::X, Vec3::Y, Vec3::NEG_X, Vec3::NEG_Y] {
+                        let eye = Vec3::new(x, 0.0, z);
+                        tree.visit(eye, view(eye, eye + dir), &mut |f| all.push((x, z, f)));
+                    }
+                }
+            }
+            all
+        };
+        let mut tree = SurfaceTree::new(&map, &[1]);
+        assert_eq!(tree.used, [true, false, true]);
+        let pruned = visits(&mut tree);
+        tree.used.fill(true);
+        assert!(!pruned.is_empty());
+        assert_eq!(pruned, visits(&mut tree));
+    }
+
+    /// The cut written down plainly, with new lists for the pieces.
+    fn add_plain(poly: &[Vec3], stage: usize, bounds: &mut [SideBounds; 6]) {
+        if poly.is_empty() {
+            return;
+        }
+        let Some(plane) = SKY_CLIP.get(stage) else {
+            let side = side_of(poly.iter().sum());
+            for &p in poly {
+                let uv = side_uv(side, p);
+                bounds[side].min = bounds[side].min.min(uv);
+                bounds[side].max = bounds[side].max.max(uv);
+            }
+            return;
+        };
+        let (mut near, mut far) = (Vec::new(), Vec::new());
+        for (i, &a) in poly.iter().enumerate() {
+            let b = poly[(i + 1) % poly.len()];
+            let (da, db) = (a.dot(*plane), b.dot(*plane));
+            if da > 0.1 { &mut near } else { &mut far }.push(a);
+            if (da > 0.1) != (db > 0.1) {
+                let mid = a + (b - a) * (da / (da - db));
+                near.push(mid);
+                far.push(mid);
+            }
+        }
+        add_plain(&near, stage + 1, bounds);
+        add_plain(&far, stage + 1, bounds);
+    }
+
+    #[test]
+    fn the_pieces_of_a_polygon_are_the_ones_of_the_plain_cut() {
+        let mut seed = 7u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as f32 / 64.0 - 512.0
+        };
+        let mut work = Vec::new();
+        for n in 0..2000 {
+            let (at, u, v) = (
+                Vec3::new(next(), next(), next()),
+                Vec3::new(next(), next(), next()),
+                Vec3::new(next(), next(), next()),
+            );
+            let poly = [at, at + u, at + u + v, at + v];
+            let (mut fast, mut plain) = ([SideBounds::EMPTY; 6], [SideBounds::EMPTY; 6]);
+            work.clear();
+            work.extend(poly);
+            add_polygon(&mut work, 0, 0, &mut fast);
+            add_plain(&poly, 0, &mut plain);
+            assert_eq!(fast, plain, "polygon {n}");
+            assert!(work.is_empty());
+        }
+    }
+
+    #[test]
     fn a_whole_side_keeps_half_a_texel_from_the_edge_and_a_part_only_at_the_edge() {
         let [ou, ov, su, sv] = SideBounds::FULL.uv_map();
         assert_eq!([ou, ov], [EDGE; 2]);
@@ -524,7 +640,7 @@ mod tests {
             Vec3::new(100.0, 200.0, 30.0),
             Vec3::new(100.0, -50.0, 30.0),
         ];
-        add_polygon(&wall, 0, &mut b);
+        add_polygon(&mut wall.to_vec(), 0, 0, &mut b);
         let near = |a: Vec2, x: f32, y: f32| (a - Vec2::new(x, y)).abs().max_element() < 2e-3;
         assert!(
             near(b[0].min, 0.0, 0.35) && near(b[0].max, 0.75, 0.6),

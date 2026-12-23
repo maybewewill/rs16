@@ -6,6 +6,7 @@ pub mod parser;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::{BitAnd, BitOr};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crosshair_code::Crosshair;
 
@@ -859,8 +860,15 @@ pub fn is_never_forwarded(cmd: &str) -> bool {
     NEVER_FORWARDED.contains(&cmd)
 }
 
+/// A number no registry had before.
+fn next_version() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 pub struct CVarRegistry {
     vars: BTreeMap<String, CVar>,
+    version: u64,
     binds: BTreeMap<String, String>,
     aliases: HashMap<String, String>,
     /// Local `setinfo` entries (`_vgui_menus`, `_ah`, `_pw`, ...) persisted in `config.cfg`
@@ -906,6 +914,7 @@ impl CVarRegistry {
     pub fn new_empty() -> Self {
         Self {
             vars: BTreeMap::new(),
+            version: next_version(),
             binds: BTreeMap::new(),
             aliases: HashMap::new(),
             setinfo: BTreeMap::new(),
@@ -926,6 +935,11 @@ impl CVarRegistry {
             watched_player: 0,
             tracked_players: 0,
         }
+    }
+
+    /// Changes with every change of a cvar, and is never the same for two registries.
+    pub fn version(&self) -> u64 {
+        self.version
     }
 
     /// The commands of the client DLL that ran since the last call.
@@ -989,6 +1003,7 @@ impl CVarRegistry {
         description: &str,
     ) {
         let key = name.to_ascii_lowercase();
+        self.version = next_version();
         self.vars.insert(
             key.clone(),
             CVar {
@@ -1002,7 +1017,11 @@ impl CVarRegistry {
     }
 
     pub fn get(&self, name: &str) -> Option<&CVar> {
-        self.vars.get(&name.to_ascii_lowercase())
+        // Asked for by hundreds of literals a frame, nearly all of them in lower case.
+        if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            return self.vars.get(&name.to_ascii_lowercase());
+        }
+        self.vars.get(name)
     }
 
     pub fn get_str(&self, name: &str) -> &str {
@@ -1027,6 +1046,7 @@ impl CVarRegistry {
         let changed = if let Some(cvar) = self.vars.get_mut(&key) {
             if cvar.value != value {
                 cvar.value = value.clone();
+                self.version = next_version();
                 if cvar.flags.contains(CVarFlags::ARCHIVE) {
                     self.dirty = true;
                 }
@@ -1056,6 +1076,7 @@ impl CVarRegistry {
                     && peer.value != value
                 {
                     peer.value = value.clone();
+                    self.version = next_version();
                     if peer.flags.contains(CVarFlags::ARCHIVE) {
                         self.dirty = true;
                     }
@@ -2608,6 +2629,23 @@ fn common_prefix(items: &[String]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_version_changes_with_every_change_and_only_then() {
+        let mut reg = CVarRegistry::new_with_defaults();
+        assert_ne!(reg.version(), CVarRegistry::new_with_defaults().version());
+        let start = reg.version();
+        let value = reg.get_str("cl_cmdrate").to_string();
+        assert_eq!(reg.get_str("CL_CmdRate"), value);
+        reg.set("cl_cmdrate", &value);
+        assert_eq!(reg.version(), start, "the same value again");
+        reg.set("CL_CmdRate", "33");
+        assert_eq!(reg.get_str("cl_cmdrate"), "33");
+        let set = reg.version();
+        assert_ne!(set, start);
+        let _ = reg.execute_script("cl_cmdrate 44");
+        assert_ne!(reg.version(), set);
+    }
+
     #[test]
     fn retail_defaults_binds_and_completion_entries_match_cs16() {
         let mut reg = CVarRegistry::new_with_defaults();

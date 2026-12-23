@@ -3,6 +3,7 @@
 //! (`yres` resolution tiers).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use cs_vfs::Vfs;
@@ -78,10 +79,15 @@ impl Default for SchemeFontVariant {
 #[derive(Debug, Clone, Default)]
 pub struct SchemeFontSet {
     pub custom_font_files: Vec<String>,
-    pub fonts: HashMap<String, Vec<SchemeFontVariant>>,
+    /// Shared by the copies of the set, which the HUD takes in every picture.
+    pub fonts: Arc<HashMap<String, Vec<SchemeFontVariant>>>,
 }
 
 impl SchemeFontSet {
+    pub fn fonts_mut(&mut self) -> &mut HashMap<String, Vec<SchemeFontVariant>> {
+        Arc::make_mut(&mut self.fonts)
+    }
+
     pub fn load(vfs: &Vfs, path: &str) -> Self {
         let Ok(text) = vfs.read_string_lossy(path) else {
             return Self::default();
@@ -187,7 +193,7 @@ impl SchemeFontSet {
                         if i < tokens.len() && tokens[i] == "}" {
                             i += 1;
                         }
-                        set.fonts.insert(font_name, variants);
+                        set.fonts_mut().insert(font_name, variants);
                     }
                 }
                 i += 1;

@@ -26,6 +26,18 @@ impl InfoString {
         Self { entries }
     }
 
+    /// The value of one key, without taking the whole string apart.
+    pub fn value_in<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
+        let mut parts = raw.strip_prefix('\\').unwrap_or(raw).split('\\');
+        while let Some(k) = parts.next().filter(|k| !k.is_empty()) {
+            let v = parts.next().unwrap_or("");
+            if k.eq_ignore_ascii_case(key) {
+                return Some(v);
+            }
+        }
+        None
+    }
+
     /// GoldSrc `Info_IsValid`: non-empty, even number of key/value pairs, no quotes.
     pub fn is_valid(raw: &str) -> bool {
         if raw.is_empty() || raw.contains('"') {
@@ -88,6 +100,25 @@ impl InfoString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_value_is_the_one_of_the_parsed_string() {
+        for raw in [
+            r"\name\Alpha\Model\gign\model\sas",
+            r"name\Alpha\model",
+            r"\name\\model\gign",
+            r"\a\b\\model\gign",
+            "",
+        ] {
+            for key in ["name", "model", "MODEL", "team"] {
+                assert_eq!(
+                    InfoString::value_in(raw, key),
+                    InfoString::parse(raw).get(key),
+                    "{raw} {key}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn parses_validates_and_roundtrips_goldsrc_info_strings() {

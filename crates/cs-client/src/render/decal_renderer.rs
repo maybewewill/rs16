@@ -1165,20 +1165,6 @@ impl DecalRenderer {
         world_faces: Option<&[bool]>,
         brushes: impl Iterator<Item = &'a BrushDraw>,
     ) {
-        let (fog_rgb, fog_density) = fog.unwrap_or(([0.0, 0.0, 0.0], 0.0));
-        let flag = |on: bool| if on { 1.0 } else { 0.0 };
-        queue.write_buffer(
-            &self.uniform_buf,
-            0,
-            bytemuck::bytes_of(&DecalUniforms {
-                view_proj: view_proj.to_cols_array_2d(),
-                camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, self.lod_bias],
-                fog_color_density: [fog_rgb[0], fog_rgb[1], fog_rgb[2], fog_density],
-                params: [flag(gl_overbright), 0.0, 0.0, flag(software_mode)],
-            }),
-        );
-        self.frame_upload_bytes += std::mem::size_of::<DecalUniforms>() as u64;
-
         if self.dirty_vbuf {
             let order = |&slot: &usize| self.placed[slot].as_ref().map(|d| d.order);
             self.by_order.clear();
@@ -1219,6 +1205,25 @@ impl DecalRenderer {
                 ));
             }
         }
+        if self.world_batches.is_empty()
+            && self.solid_entity_batches.is_empty()
+            && self.trans_entity_batches.is_empty()
+        {
+            return;
+        }
+        let (fog_rgb, fog_density) = fog.unwrap_or(([0.0, 0.0, 0.0], 0.0));
+        let flag = |on: bool| if on { 1.0 } else { 0.0 };
+        queue.write_buffer(
+            &self.uniform_buf,
+            0,
+            bytemuck::bytes_of(&DecalUniforms {
+                view_proj: view_proj.to_cols_array_2d(),
+                camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, self.lod_bias],
+                fog_color_density: [fog_rgb[0], fog_rgb[1], fog_rgb[2], fog_density],
+                params: [flag(gl_overbright), 0.0, 0.0, flag(software_mode)],
+            }),
+        );
+        self.frame_upload_bytes += std::mem::size_of::<DecalUniforms>() as u64;
     }
 
     /// All decals of the ring, the hidden ones too: looking around moves no vertices.

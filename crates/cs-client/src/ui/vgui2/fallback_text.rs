@@ -26,7 +26,7 @@ const MONO_FONT: &str = "FallbackMono";
 
 fn fallback_fonts() -> SchemeFontSet {
     let mut set = SchemeFontSet::default();
-    set.fonts.insert(
+    set.fonts_mut().insert(
         "default".to_string(),
         vec![SchemeFontVariant {
             name: "Tahoma".to_string(),
@@ -34,7 +34,7 @@ fn fallback_fonts() -> SchemeFontSet {
             ..SchemeFontVariant::default()
         }],
     );
-    set.fonts.insert(
+    set.fonts_mut().insert(
         MONO_FONT.to_ascii_lowercase(),
         vec![SchemeFontVariant {
             name: "Courier New".to_string(),
@@ -447,7 +447,7 @@ mod tests {
         let mut checked = 0;
         for (family, asc, desc) in RETAIL_FACES {
             let mut set = SchemeFontSet::default();
-            set.fonts.insert(
+            set.fonts_mut().insert(
                 "face".into(),
                 vec![SchemeFontVariant {
                     name: family.to_string(),

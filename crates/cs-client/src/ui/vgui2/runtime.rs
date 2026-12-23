@@ -524,6 +524,22 @@ impl VguiRuntime {
         }
     }
 
+    /// Makes what the HUD and the spectator's bars need for the first time in the middle of a
+    /// round, on a screen `height` pixels high.
+    pub fn warm_game_panels(&mut self, ctx: &egui::Context, vfs: &Vfs, height: u32) {
+        self.load_res(vfs, "resource/UI/Spectator.res");
+        self.load_res(vfs, "resource/UI/BottomSpectator.res");
+        let screen_h = height.max(480);
+        for (scheme, tag, font) in [
+            (&self.tracker_scheme, "tracker", "EngineFont"),
+            (&self.tracker_scheme, "tracker", "CreditsFont"),
+            (&self.client_scheme, "client", "Default"),
+        ] {
+            self.font_atlas
+                .warm(ctx, Some(vfs), &scheme.fonts, tag, font, screen_h);
+        }
+    }
+
     /// Look up a named control's resolved rectangle inside `viewport` from a loaded `.res` document.
     pub fn doc_control_rect(
         &self,

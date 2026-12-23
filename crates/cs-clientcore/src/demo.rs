@@ -544,14 +544,6 @@ impl DemoPlaylist {
     }
 }
 
-/// Result summary of a `timedemo` unthrottled benchmark run.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct TimeDemoReport {
-    pub frames: u64,
-    pub elapsed_secs: f64,
-    pub avg_fps: f64,
-}
-
 #[derive(Debug, Clone)]
 struct TimelineFrame {
     /// Where the section of the frame starts.
@@ -728,9 +720,8 @@ pub struct DemoPlayer {
     /// The client data of a recorded frame was read since the last question.
     client_data_read: bool,
     pending_view_angles: Vec<ViewAngleUpdate>,
-    timedemo_mode: bool,
-    timedemo_frames: u64,
-    timedemo_elapsed: f64,
+    /// `cls.timedemo`: every frame reads one message of the server, however long it took.
+    timedemo: bool,
     /// `dem_forcehltv`: the demo plays as an HLTV (spectator) demo.
     hltv: Option<HltvCamera>,
 }
@@ -832,9 +823,7 @@ impl DemoPlayer {
             commands: FilteredCommands::default(),
             client_data_read: false,
             pending_view_angles: Vec::new(),
-            timedemo_mode: false,
-            timedemo_frames: 0,
-            timedemo_elapsed: 0.0,
+            timedemo: false,
             hltv: None,
         };
 
@@ -1097,37 +1086,40 @@ impl DemoPlayer {
         self.state.finished
     }
 
+    /// `CL_TimeDemo_f` (hw.dll `0x1019c530`): from now on every [`Self::advance`] shows the next
+    /// message of the server, so the demo runs as fast as it is drawn.
     pub fn start_timedemo(&mut self) {
-        self.timedemo_mode = true;
-        self.timedemo_frames = 0;
-        self.timedemo_elapsed = 0.0;
+        self.timedemo = true;
+        self.state.frames.set_timedemo(true);
         self.paused = false;
     }
 
     pub fn is_timedemo(&self) -> bool {
-        self.timedemo_mode
+        self.timedemo
     }
 
-    /// Consumes the remainder of the demo at unthrottled speed (1 frame per tick) and returns
-    /// timing metrics.
-    pub fn run_timedemo_all(&mut self, synthetic_dt_per_frame: f64) -> TimeDemoReport {
-        self.start_timedemo();
-        let step = if synthetic_dt_per_frame.is_finite() && synthetic_dt_per_frame > 0.0 {
-            synthetic_dt_per_frame
-        } else {
-            1.0 / 60.0
-        };
-        while !self.state.finished && self.state.cursor < self.timeline.len() {
-            self.step_frame();
-            self.timedemo_frames = self.timedemo_frames.saturating_add(1);
-            self.timedemo_elapsed += step;
+    /// The frame of a `timedemo`: `CL_ReadDemoMessage` (hw.dll `0x10199cc0`) waits for nothing
+    /// but stops before the second message of the server.
+    fn advance_timedemo(&mut self, dt: f64) -> Vec<FiredEvent> {
+        self.state.clock += dt;
+        self.state.frames.advance(dt);
+        let mut message_read = false;
+        while let Some(entry) = self.timeline.get(self.state.cursor) {
+            if matches!(entry.frame.data, DemoFrameData::NetMsg(_)) {
+                if message_read {
+                    break;
+                }
+                message_read = true;
+            }
+            let TimelineFrame { time, frame, .. } = entry.clone();
+            self.state.playback_time = time;
+            self.apply_demo_frame(&frame, self.state.clock, true);
+            self.state.cursor += 1;
         }
-        let elapsed = self.timedemo_elapsed.max(f64::EPSILON);
-        TimeDemoReport {
-            frames: self.timedemo_frames,
-            elapsed_secs: self.timedemo_elapsed,
-            avg_fps: (self.timedemo_frames as f64) / elapsed,
-        }
+        self.state.clock_start = self.state.clock - self.state.playback_time;
+        self.state.frames.clock.stand_at_update();
+        self.state.finished = self.state.cursor >= self.timeline.len();
+        self.update_effects(self.clock())
     }
 
     /// Advances demo playback by `dt` real seconds (scaled by `speed`, no-op when `paused`).
@@ -1135,11 +1127,8 @@ impl DemoPlayer {
         if self.paused || self.state.finished || !dt.is_finite() || dt <= 0.0 {
             return Vec::new();
         }
-        if self.timedemo_mode {
-            let events = self.step_frame();
-            self.timedemo_frames = self.timedemo_frames.saturating_add(1);
-            self.timedemo_elapsed += dt;
-            return events;
+        if self.timedemo {
+            return self.advance_timedemo(dt);
         }
         let scaled = dt * f64::from(self.speed);
         self.state.clock += scaled;
@@ -1230,6 +1219,7 @@ impl DemoPlayer {
             .unwrap_or_else(|| self.keyframes[0].clone());
         self.state = kf;
         self.state.frames.apply_cvars(&self.cvars);
+        self.state.frames.set_timedemo(self.timedemo);
         self.state.clock_start = 0.0;
         while self.state.cursor < self.timeline.len() {
             let ft = self.timeline[self.state.cursor].time;
@@ -1656,7 +1646,7 @@ impl DemoPlayer {
         // the camera names is drawn from the next picture on. No message of a demo changes it.
         let shown = self.state.gun_model;
         let now = self.state.playback_time as f32;
-        let (mut camera, between) = if self.timedemo_mode {
+        let (mut camera, between) = if self.timedemo {
             (*self.state.cameras.front()?, true)
         } else {
             RecordedCamera::at(&self.state.cameras, now)?
@@ -2155,10 +2145,17 @@ mod tests {
         assert!((player.current_time() - 2.2).abs() < 1e-6);
         assert!((player.view_angles().unwrap().y - 30.0).abs() < 0.01);
 
-        // TimeDemo runs remainder unthrottled to finish.
-        let report = player.run_timedemo_all(1.0 / 100.0);
-        assert!(report.frames >= 4);
-        assert!(report.avg_fps > 10.0);
+        // From there a timedemo shows one message with every frame, however short the frame is.
+        let _ = player.take_console_lines();
+        player.start_timedemo();
+        for (tick, seconds) in [(2, 3.0), (3, 4.0), (4, 5.0), (5, 6.0), (6, 7.0)] {
+            assert!(!player.is_finished());
+            player.advance(0.0005);
+            assert_eq!(player.take_console_lines(), [format!("tick {tick}\n")]);
+            assert_eq!(player.clock(), seconds, "the clock of the server");
+            let yaw = f64::from(player.camera().unwrap().angles.y);
+            assert_eq!(yaw, f64::from(tick) * 30.0, "the camera of that message");
+        }
         assert!(player.is_finished());
     }
 

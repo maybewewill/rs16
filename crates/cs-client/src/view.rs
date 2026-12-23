@@ -31,6 +31,7 @@ use cs_pm::collision::{CONTENTS_EMPTY, CONTENTS_SOLID, Hull, WorldCollision};
 use cs_pm::physent::{PM_NORMAL, PhysEnt, PmPhysEnts, player_trace, world_physent};
 use cs_pm::pm::TextureTable;
 use cs_proto48::demo::DemoRefParams;
+use cs_proto48::info::InfoString;
 use cs_proto48::tempent::TempEffect;
 use cs_transport::PacketTransport;
 use cs_vfs::Vfs;
@@ -711,6 +712,20 @@ struct CachedSeqMeta {
     looping: bool,
     linearmovement: Vec3,
     events: Vec<MdlSeqEvent>,
+}
+
+fn sequence_metas(model: &StudioModel, bytes: &[u8]) -> Vec<CachedSeqMeta> {
+    let linear = studio_sequence_linear_movements(bytes);
+    let sequences = model.sequences.iter().enumerate();
+    let metas = sequences.map(|(i, s)| CachedSeqMeta {
+        fps: s.fps,
+        num_frames: s.num_frames,
+        num_blends: s.num_blends.max(1),
+        looping: (s.flags & STUDIO_LOOPING) != 0,
+        linearmovement: linear.get(i).copied().unwrap_or(Vec3::ZERO),
+        events: s.events.clone(),
+    });
+    metas.collect()
 }
 
 /// The boxes of a studio model that `R_StudioCheckBBox` (`hw.dll` `0x101f1ab0`) puts together.
@@ -1519,22 +1534,6 @@ impl PredictionSnapshot {
     }
 }
 
-/// Zero-alloc lookup for `\key\value` pairs in a GoldSrc info string (`InfoString::parse` parity).
-fn info_value<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
-    let trimmed = raw.strip_prefix('\\').unwrap_or(raw);
-    let mut parts = trimmed.split('\\');
-    while let Some(k) = parts.next() {
-        if k.is_empty() {
-            break;
-        }
-        let v = parts.next().unwrap_or("");
-        if k.eq_ignore_ascii_case(key) {
-            return Some(v);
-        }
-    }
-    None
-}
-
 const VOICE_ICON_SPRITE: &str = "sprites/voiceicon.spr";
 
 fn register_client_model_slot(client_models: &mut Vec<String>, path: &str) -> Option<usize> {
@@ -2192,7 +2191,7 @@ impl ViewBuilder {
             let _ = register_client_model_slot(&mut self.client_models, sprite);
         }
         for raw in userinfos.values() {
-            if let Some(m) = info_value(raw, "model")
+            if let Some(m) = InfoString::value_in(raw, "model")
                 && !m.is_empty()
                 && m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             {
@@ -2229,7 +2228,7 @@ impl ViewBuilder {
         self.player_model_handles = [None; 32];
         self.player_model_extra.clear();
         for (&slot, raw) in userinfos {
-            if let Some(m) = info_value(raw, "model")
+            if let Some(m) = InfoString::value_in(raw, "model")
                 && !m.is_empty()
                 && m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             {
@@ -4255,33 +4254,43 @@ impl ViewBuilder {
         if self.vm_seq_cache.contains_key(lower_path) {
             return;
         }
-        let meta = self
-            .vfs
-            .as_ref()
-            .and_then(|vfs| vfs.read_bytes(lower_path).ok())
-            .and_then(|bytes| {
-                if let Some(boxes) = ModelBoxes::parse(&bytes) {
-                    self.model_boxes.insert(lower_path.to_string(), boxes);
+        self.read_sequences(lower_path, None);
+    }
+
+    /// Reads the boxes and the sequences of a model file. `known`: the model of that file.
+    fn read_sequences(&mut self, lower_path: &str, known: Option<&StudioModel>) {
+        let bytes = (self.vfs.as_ref()).and_then(|vfs| vfs.read_bytes(lower_path).ok());
+        let metas = bytes.and_then(|bytes| {
+            if let Some(boxes) = ModelBoxes::parse(&bytes) {
+                self.model_boxes.insert(lower_path.to_string(), boxes);
+            }
+            match known {
+                Some(model) => Some(sequence_metas(model, &bytes)),
+                None => {
+                    let model = StudioModel::parse(&bytes).ok()?;
+                    Some(sequence_metas(&model, &bytes))
                 }
-                let linear = studio_sequence_linear_movements(&bytes);
-                let m = StudioModel::parse(&bytes).ok()?;
-                Some(
-                    m.sequences
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, s)| CachedSeqMeta {
-                            fps: s.fps,
-                            num_frames: s.num_frames,
-                            num_blends: s.num_blends.max(1),
-                            looping: (s.flags & STUDIO_LOOPING) != 0,
-                            linearmovement: linear.get(i).copied().unwrap_or(Vec3::ZERO),
-                            events: s.events,
-                        })
-                        .collect(),
-                )
-            })
-            .unwrap_or_default();
-        self.vm_seq_cache.insert(lower_path.to_string(), meta);
+            }
+        });
+        self.vm_seq_cache
+            .insert(lower_path.to_string(), metas.unwrap_or_default());
+    }
+
+    /// Takes over the models the renderer read for a new map. A gun or a body that the view reads
+    /// itself when it is first needed, in the middle of a fight, costs up to 30 ms.
+    pub fn share_models<'a>(
+        &mut self,
+        models: impl Iterator<Item = (&'a str, &'a Arc<StudioModel>)>,
+    ) {
+        for (path, model) in models {
+            let path = path.to_ascii_lowercase();
+            if !self.vm_seq_cache.contains_key(&path) {
+                self.read_sequences(&path, Some(model));
+            }
+            self.hitbox_models
+                .entry(path)
+                .or_insert_with(|| Some(Arc::clone(model)));
+        }
     }
 
     fn load_studio_model_cached(&mut self, model_path: &str) -> Option<Arc<StudioModel>> {
@@ -5587,6 +5596,41 @@ mod tests {
         );
         rec.record_svc_packet(2.0, false, pw.as_slice(), DemoNetMsgInfo::default(), [2; 7]);
         rec.finish().unwrap()
+    }
+
+    #[test]
+    fn the_models_of_the_renderer_are_the_ones_the_view_reads_itself() {
+        const GUN: &str = "models/v_ak47.mdl";
+        let style = cs_assets::demo_pack::mdl_builder::WeaponStyle::Ak47;
+        let gun = cs_assets::demo_pack::mdl_builder::build_viewmodel_mdl(GUN, style);
+        let vfs = Vfs::from_memory([(GUN.to_string(), gun)]);
+        let builder = || {
+            let mut view = ViewBuilder::new();
+            view.set_world_context(None, Some(vfs.clone()));
+            view
+        };
+        let mut own = builder();
+        own.ensure_seq_cache_entry(GUN);
+        let gun = own.load_studio_model_cached(GUN).expect("a gun");
+
+        let mut shared = builder();
+        shared.share_models([("models/V_AK47.mdl", &gun)].into_iter());
+        let metas = |v: &ViewBuilder| -> Vec<(usize, f32, usize, bool, usize)> {
+            let sequences = v.vm_seq_cache[GUN].iter();
+            let meta = |s: &CachedSeqMeta| {
+                let events = s.events.len();
+                (s.num_frames, s.fps, s.num_blends, s.looping, events)
+            };
+            sequences.map(meta).collect()
+        };
+        assert!(!metas(&own).is_empty());
+        assert_eq!(metas(&shared), metas(&own));
+        assert_eq!(shared.model_boxes[GUN].hull, own.model_boxes[GUN].hull);
+        let known = shared.load_studio_model_cached(GUN).expect("a gun");
+        assert!(Arc::ptr_eq(&known, &gun), "read once");
+
+        shared.set_world_context(None, None);
+        assert!(shared.vm_seq_cache.is_empty() && shared.hitbox_models.is_empty());
     }
 
     #[test]

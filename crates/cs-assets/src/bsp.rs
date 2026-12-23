@@ -552,27 +552,32 @@ impl LightmapAtlas {
         let alive = (dlights.iter().take(32).enumerate())
             .filter(|(_, light)| !light.lingering)
             .fold(0u32, |bits, (bit, _)| bits | 1 << bit);
+        let changed_styles: [bool; 64] =
+            std::array::from_fn(|s| (style_values[s] - prev_values[s]).abs() > 1e-4);
+        let no_style_changed = !force_all && !changed_styles.contains(&true);
 
         for (i, face) in faces.iter().enumerate() {
+            let lights = (marks.get(i).copied())
+                .filter(|marks| marks & alive != 0)
+                .unwrap_or(0);
+            let dlight_hits = lights != 0;
+            let was_lit = prev_dlight_faces[i];
+            // Before anything of the face is read: in most pictures this is all of them.
+            if no_style_changed && !dlight_hits && !was_lit {
+                continue;
+            }
             let r = &face.rect;
             if r.width == 0 || r.height == 0 {
                 continue;
             }
             let ns = usize::from(r.num_styles.min(4));
             let style_changed = force_all
-                || r.styles[..ns].iter().any(|&s| {
-                    let idx = usize::from(s);
-                    idx < 64 && (style_values[idx] - prev_values[idx]).abs() > 1e-4
-                });
+                || r.styles[..ns]
+                    .iter()
+                    .any(|&s| changed_styles.get(usize::from(s)) == Some(&true));
 
             let smax = r.width as usize;
             let tmax = r.height as usize;
-            let lights = (marks.get(i).copied())
-                .filter(|marks| marks & alive != 0)
-                .unwrap_or(0);
-            let dlight_hits = lights != 0;
-
-            let was_lit = prev_dlight_faces[i];
             if !style_changed && !dlight_hits && !was_lit {
                 continue;
             }
@@ -3968,6 +3973,46 @@ mod tests {
         assert!(front == map.lightmap_atlas.rgba, "same light on both sides");
         assert_eq!(light_quad(&mut map, &light(100.5)), 0);
         assert_eq!(light_quad(&mut map, &light(-100.5)), 0);
+    }
+
+    #[test]
+    fn a_face_is_built_again_only_when_its_light_changes() {
+        let mut map = lit_quad();
+        let faces = map.build_face_dlight_infos();
+        map.lightmap_atlas = LightmapAtlas {
+            width: LIGHTMAP_ATLAS_SIZE,
+            height: LIGHTMAP_ATLAS_SIZE,
+            rgba: vec![0; (LIGHTMAP_ATLAS_SIZE * LIGHTMAP_ATLAS_SIZE * 4) as usize],
+            packed_faces: 1,
+        };
+        let light = BspDlight {
+            origin: Vec3::new(32.0, 32.0, 40.0),
+            radius: 100.0,
+            minlight: 0.0,
+            color: [255; 3],
+            lingering: false,
+        };
+        let steady = [1.0f32; 64];
+        let mut dimmed = steady;
+        dimmed[0] = 0.5;
+        let (mut lit, tables) = (Vec::new(), GammaTables::default());
+        let (atlas, lighting) = (&mut map.lightmap_atlas, &map.lighting);
+        let mut built = |styles: &[f32; 64], before: &[f32; 64], lights: &[BspDlight], all| {
+            let dirty = atlas.rebuild_with_dlights(
+                lighting, &faces, styles, before, lights, &mut lit, &tables, false, all,
+            );
+            (dirty.len(), atlas.rgba.clone())
+        };
+        let (n, plain) = built(&steady, &steady, &[], true);
+        assert_eq!(n, 1, "everything was asked for");
+        assert_eq!(built(&steady, &steady, &[], false).0, 0, "nothing changed");
+        let (n, bright) = built(&steady, &steady, &[light], false);
+        assert!(n == 1 && bright != plain, "a light came");
+        let (n, after) = built(&steady, &steady, &[], false);
+        assert!(n == 1 && after == plain, "it went out");
+        assert_eq!(built(&steady, &steady, &[], false).0, 0);
+        let (n, dark) = built(&dimmed, &steady, &[], false);
+        assert!(n == 1 && dark != plain, "the style of the face changed");
     }
 
     /// hw.dll 0x10247b50: a light whose time is over counts once more, but only where another

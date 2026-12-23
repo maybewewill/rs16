@@ -819,6 +819,23 @@ impl VguiFontAtlas {
     }
 
     /// Paint integer-snapped scheme text inside `rect`, returning rendered `(width, height)`.
+    /// Makes the letters of a font now instead of with the first text in it.
+    pub fn warm(
+        &mut self,
+        ctx: &egui::Context,
+        vfs: Option<&Vfs>,
+        scheme_fonts: &SchemeFontSet,
+        scheme_tag: &str,
+        font_name: &str,
+        screen_h: u32,
+    ) {
+        if let Some(tier) =
+            self.ensure_tier(vfs, scheme_fonts, scheme_tag, font_name, screen_h, false)
+        {
+            tier.ensure_text_and_upload(ctx, "");
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn paint_text(
         &mut self,
@@ -1201,6 +1218,52 @@ mod tests {
     use cs_assets::scheme::VguiScheme;
 
     #[test]
+    fn a_warm_font_has_its_letters_before_the_first_text() {
+        let mut set = SchemeFontSet::default();
+        let variant = SchemeFontVariant {
+            name: "Tahoma".into(),
+            tall: 14.0,
+            ..SchemeFontVariant::default()
+        };
+        set.fonts_mut().insert("enginefont".into(), vec![variant]);
+        let mut atlas = VguiFontAtlas::new();
+        let ctx = egui::Context::default();
+        atlas.warm(&ctx, None, &set, "tracker", "EngineFont", 800);
+        let letters = |atlas: &VguiFontAtlas| {
+            let tier = atlas.tiers.values().next().expect("one size");
+            (
+                tier.glyphs.len(),
+                tier.texture.as_ref().map(TextureHandle::id),
+            )
+        };
+        let warm = letters(&atlas);
+        if atlas.report.missing.is_empty() {
+            assert!(warm.0 >= 90 && warm.1.is_some());
+        }
+        let painter = ctx.debug_painter();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 20.0));
+        let opts = VguiTextDrawOpts {
+            proportional_scale: false,
+            ..VguiTextDrawOpts::default()
+        };
+        atlas.paint_text(
+            &painter,
+            &ctx,
+            None,
+            &set,
+            "tracker",
+            "EngineFont",
+            800,
+            rect,
+            "The bomb has been planted!",
+            Color32::WHITE,
+            opts,
+        );
+        assert_eq!(atlas.tiers.len(), 1, "the size the HUD asks for");
+        assert_eq!(letters(&atlas), warm);
+    }
+
+    #[test]
     fn strip_hotkey_extracts_first_ampersand_position() {
         assert_eq!(
             strip_vgui_hotkey("&1 TERRORIST FORCE"),
@@ -1229,7 +1292,7 @@ mod tests {
             "ClientScheme Title scales proportionally"
         );
         let mut set = SchemeFontSet::default();
-        set.fonts.insert("default".to_string(), vec![v]);
+        set.fonts_mut().insert("default".to_string(), vec![v]);
         assert_eq!(
             VguiFontAtlas::resolved_tall_for_scale(&set, "Default", 720, 1.0),
             16.0,
@@ -1322,7 +1385,7 @@ mod tests {
         ]);
 
         let mut scheme = SchemeFontSet::default();
-        scheme.fonts.insert(
+        scheme.fonts_mut().insert(
             "tahoma_ui".to_string(),
             vec![SchemeFontVariant {
                 name: "Tahoma".to_string(),
@@ -1331,7 +1394,7 @@ mod tests {
                 ..Default::default()
             }],
         );
-        scheme.fonts.insert(
+        scheme.fonts_mut().insert(
             "courier_ui".to_string(),
             vec![SchemeFontVariant {
                 name: "Courier New".to_string(),
@@ -1340,7 +1403,7 @@ mod tests {
                 ..Default::default()
             }],
         );
-        scheme.fonts.insert(
+        scheme.fonts_mut().insert(
             "invented_ms".to_string(),
             vec![SchemeFontVariant {
                 name: "Microsoft Sans Serif".to_string(),
@@ -1349,7 +1412,7 @@ mod tests {
                 ..Default::default()
             }],
         );
-        scheme.fonts.insert(
+        scheme.fonts_mut().insert(
             "invented_lucon".to_string(),
             vec![SchemeFontVariant {
                 name: "Lucida Console".to_string(),

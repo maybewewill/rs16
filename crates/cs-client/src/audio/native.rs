@@ -438,6 +438,45 @@ impl MicCapture {
     }
 }
 
+/// What `voice_inputfromfile` says instead of the microphone, as fast as it was spoken (hw.dll
+/// `0x10234cb0`).
+struct VoiceFile {
+    samples: Vec<f32>,
+    said: usize,
+    since: f64,
+}
+
+impl VoiceFile {
+    const RATE: u32 = 11_025;
+    const MOST_AT_ONCE: usize = 0x2000;
+
+    /// Of the header only the size counts (`0x10233f00`): what follows has to be 16-bit mono.
+    fn new(wav: &[u8], now: f64) -> Option<Self> {
+        let size = u32::from_le_bytes(wav.get(40..44)?.try_into().ok()?) as usize;
+        let data = wav.get(44..)?;
+        let samples = data[..size.min(data.len())]
+            .chunks_exact(2)
+            .map(|s| f32::from(i16::from_le_bytes([s[0], s[1]])) / 32_768.0)
+            .collect();
+        Some(Self {
+            samples,
+            said: 0,
+            since: now,
+        })
+    }
+
+    /// What is said between the last call and `now`.
+    fn take(&mut self, now: f64) -> &[f32] {
+        let left = self.samples.len() - self.said;
+        let due = ((now - self.since) * f64::from(Self::RATE)).max(0.0) as usize;
+        let n = due.min(Self::MOST_AT_ONCE);
+        self.since += n as f64 / f64::from(Self::RATE);
+        let from = self.said;
+        self.said += n.min(left);
+        &self.samples[from..self.said]
+    }
+}
+
 pub struct AudioEngine {
     /// The mixer's stream, open for as long as this lives.
     output: Option<cpal::Stream>,
@@ -457,6 +496,7 @@ pub struct AudioEngine {
     voice_was_enabled: bool,
     mic: Option<MicCapture>,
     mic_attempted: bool,
+    voice_file: Option<VoiceFile>,
     recording: bool,
     sentences_loaded: bool,
     /// `loadas8bit`: 16-bit sounds are cut to 8 bits, which lets them follow a pitch.
@@ -515,6 +555,7 @@ impl AudioEngine {
             voice: VoiceManager::new(),
             voice_was_enabled: true,
             mic: None,
+            voice_file: None,
             mic_attempted: false,
             recording: false,
             sentences_loaded: false,
@@ -636,11 +677,15 @@ impl AudioEngine {
     /// Returns the number of newly decoded WAVs inserted into `wav_cache`.
     pub fn warmup_precache(&mut self, vfs: &Vfs, precache: &PrecacheTables) -> usize {
         let mut warmed = 0usize;
+        // The server names the voices of the radio by sentence, never by file.
+        let radio = vfs.list_dir("sound/radio", Some("wav"));
+        let radio: Vec<String> = radio.iter().map(|file| format!("radio/{file}")).collect();
         let candidates = precache
             .sounds
             .values()
             .map(|e| e.name.as_str())
-            .chain(COMMON_CLIENT_WARMUP_WAVS.iter().copied());
+            .chain(COMMON_CLIENT_WARMUP_WAVS.iter().copied())
+            .chain(radio.iter().map(String::as_str));
 
         for raw in candidates {
             if !is_warmup_candidate(raw) {
@@ -1138,14 +1183,35 @@ impl AudioEngine {
         self.dispatch_sound_start(vfs, &s, false);
     }
 
+    /// See [`VoiceManager::set_speaker`].
+    pub fn set_voice_speaker(&mut self, slot: u8) {
+        self.voice.set_speaker(slot);
+    }
+
     pub fn set_voice_steam_compat(&mut self, enabled: bool) {
         self.voice.set_steam_compat(enabled);
     }
 
-    pub fn set_voice_recording(&mut self, recording: bool, force_mic_record: bool) {
+    /// `file` gives the sound file to talk with when a recording starts, `None` for the microphone,
+    /// which then stays closed.
+    pub fn set_voice_recording(
+        &mut self,
+        recording: bool,
+        force_mic_record: bool,
+        now: f64,
+        file: impl FnOnce() -> Option<Vec<u8>>,
+    ) {
+        if recording != self.recording {
+            let wav = if recording { file() } else { None };
+            self.voice_file = wav.and_then(|wav| VoiceFile::new(&wav, now));
+        }
         self.recording = recording;
         self.voice.set_recording(recording);
-        if recording && self.mic.is_none() && (!self.mic_attempted || force_mic_record) {
+        if recording
+            && self.voice_file.is_none()
+            && self.mic.is_none()
+            && (!self.mic_attempted || force_mic_record)
+        {
             self.mic_attempted = true;
             self.mic = MicCapture::try_open();
         }
@@ -1164,16 +1230,15 @@ impl AudioEngine {
         voice_loopback: bool,
         gain: impl Fn(u8) -> Option<VoiceGain>,
     ) {
-        if let Some(ref mic) = self.mic {
-            let pcm = mic.drain();
+        let heard = self.mic.as_ref().map(|mic| (mic.drain(), mic.sample_rate));
+        if let Some(file) = &mut self.voice_file {
+            let rate = VoiceFile::RATE;
+            let said = file.take(now);
+            (self.voice).push_mic_samples(said, rate, now, voice_enable, voice_loopback);
+        } else if let Some((pcm, sample_rate)) = heard {
             if self.recording && !pcm.is_empty() {
-                self.voice.push_mic_samples(
-                    &pcm,
-                    mic.sample_rate,
-                    now,
-                    voice_enable,
-                    voice_loopback,
-                );
+                self.voice
+                    .push_mic_samples(&pcm, sample_rate, now, voice_enable, voice_loopback);
             }
         }
         if voice_enable != self.voice_was_enabled
@@ -1253,6 +1318,26 @@ mod tests {
             })
             .collect();
         encode_test_wav_pcm16(22_050, 1, &pcm, None, None)
+    }
+
+    #[test]
+    fn a_voice_file_is_said_as_fast_as_it_was_spoken() {
+        let pcm: Vec<i16> = (0..11_025).collect();
+        let wav = encode_test_wav_pcm16(11_025, 1, &pcm, None, None);
+        let mut file = VoiceFile::new(&wav, 5.0).expect("a wav file");
+        let mut said: Vec<i16> = Vec::new();
+        // 0.7 ms are 7.7 samples: the rest must not get lost.
+        for frame in 1..=1000 {
+            let part = file.take(5.0 + f64::from(frame) * 0.0007);
+            assert!(part.len() <= 8);
+            said.extend(part.iter().map(|s| (s * 32_768.0) as i16));
+        }
+        assert!((7716..=7717).contains(&said.len()), "{}", said.len());
+        assert_eq!(said, pcm[..said.len()]);
+        // A long pause says no more than the original's buffer holds, and the end is the end.
+        assert_eq!(file.take(9.0).len(), 11_025 - said.len());
+        assert!(file.take(10.0).is_empty());
+        assert!(VoiceFile::new(&wav[..43], 0.0).is_none());
     }
 
     #[test]
@@ -1542,6 +1627,7 @@ mod tests {
             "sound/ambience/wind_long.wav".to_string(),
             sine_wav(110.0, 2_000),
         );
+        files.insert("sound/radio/bombpl.wav".to_string(), sine_wav(330.0, 1_000));
         let vfs = Vfs::from_backend(Arc::new(CountingVfsBackend {
             files,
             reads: Arc::clone(&reads),
@@ -1567,9 +1653,10 @@ mod tests {
         let (mut engine, mut offline) = AudioEngine::new_offline();
         let warmed = engine.warmup_precache(&vfs, &precache);
         assert_eq!(
-            warmed, 3,
-            "expected ak47, pl_step1, and ui/launch_selectmenu warmed"
+            warmed, 4,
+            "expected ak47, pl_step1, ui/launch_selectmenu and the radio warmed"
         );
+        assert!(engine.is_wav_cached("radio/bombpl.wav"));
         assert!(engine.is_wav_cached("weapons/ak47-1.wav"));
         assert!(engine.is_wav_cached("player/pl_step1.wav"));
         assert!(engine.is_wav_cached("UI/launch_selectmenu.wav"));

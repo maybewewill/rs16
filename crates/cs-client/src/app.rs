@@ -259,6 +259,37 @@ impl HudFeeds {
     }
 }
 
+/// What `timedemo` counts: the frames after the first one and the real time they took
+/// (`cls.td_startframe` and `cls.td_starttime`).
+#[derive(Debug, Default, Clone, Copy)]
+struct TimeDemo {
+    /// The start of the first and of the newest frame.
+    span: Option<(Instant, Instant)>,
+    frames: u32,
+}
+
+impl TimeDemo {
+    fn frame(&mut self, now: Instant) {
+        match &mut self.span {
+            None => self.span = Some((now, now)),
+            Some((_, newest)) => {
+                *newest = now;
+                self.frames += 1;
+            }
+        }
+    }
+
+    /// The line of `CL_FinishTimeDemo` (hw.dll `0x1019ba80`).
+    fn result(&self) -> String {
+        let seconds = self
+            .span
+            .map_or(0.0, |(first, newest)| (newest - first).as_secs_f64());
+        let seconds = if seconds == 0.0 { 1.0 } else { seconds };
+        let fps = f64::from(self.frames) / seconds;
+        format!("{} frames {seconds:5.3} seconds {fps:5.3} fps", self.frames)
+    }
+}
+
 pub struct Cs16App {
     launch: LaunchConfig,
     vfs: Option<Vfs>,
@@ -372,6 +403,7 @@ pub struct Cs16App {
     demo_playlist: Vec<String>,
     demo_playlist_idx: usize,
     last_demo: Option<String>,
+    timedemo: Option<TimeDemo>,
     console_notify_lines: Vec<(String, f64)>,
     last_log_seen: usize,
     /// Forward, side and up move the mouse adds to the next usercmd (`+strafe`, `-mlook`).
@@ -676,6 +708,7 @@ impl Cs16App {
             demo_playlist: Vec::new(),
             demo_playlist_idx: 0,
             last_demo: None,
+            timedemo: None,
             console_notify_lines: Vec::new(),
             last_log_seen,
             mouse_move: Vec3::ZERO,
@@ -1526,6 +1559,9 @@ impl Cs16App {
     fn end_session(&mut self) {
         // `CL_Disconnect` (hw.dll `0x101a2a50`) stops the recording first.
         self.finish_demo();
+        if let Some(run) = self.timedemo.take() {
+            self.cvars.info(run.result());
+        }
         self.pending_rcon = None;
         self.unmount_session_mod_assets();
         if !self.session.is_active() {
@@ -2523,18 +2559,11 @@ impl Cs16App {
                 Ok(mut sess) => {
                     if let Some(p) = sess.demo_player_mut() {
                         p.set_force_hltv(self.demo_force_hltv);
-                    }
-                    if timedemo {
-                        if let Some(report) = sess
-                            .demo_player_mut()
-                            .map(|p| p.run_timedemo_all(1.0 / 60.0))
-                        {
-                            self.cvars.info(format!(
-                                "timedemo {}: {} frames, {:.3}s, {:.1} fps",
-                                fname, report.frames, report.elapsed_secs, report.avg_fps
-                            ));
+                        if timedemo {
+                            p.start_timedemo();
                         }
-                    } else if let Some(p) = sess.demo_player() {
+                    }
+                    if let Some(p) = sess.demo_player() {
                         self.last_demo = Some(fname.clone());
                         self.demo_player_ui.load_demo(&fname);
                         self.demo_player_ui.duration_secs = p.total_duration();
@@ -2543,6 +2572,7 @@ impl Cs16App {
                     }
                     self.end_session();
                     self.session = sess;
+                    self.timedemo = timedemo.then(TimeDemo::default);
                     self.audio_precache_warmed = false;
                     self.menu_ui.visible = false;
                     self.sync_cursor_capture();
@@ -3168,7 +3198,7 @@ impl Cs16App {
 
     /// The shortest frame the current cvars allow.
     fn frame_target(&self) -> Duration {
-        if self.fixed_frame_seconds().is_some() {
+        if self.fixed_frame_seconds().is_some() || self.timedemo.is_some() {
             return Duration::ZERO;
         }
         let fps = effective_fps_limit(
@@ -3284,6 +3314,9 @@ impl Cs16App {
         let ran = self.cvars.take_client_commands();
         self.session.note_client_commands(ran);
         self.session.advance(frame_dt);
+        if let Some(run) = &mut self.timedemo {
+            run.frame(now);
+        }
         if self.session.take_demo_client_data_read() {
             self.think_weapon_menu();
         }
@@ -3516,6 +3549,10 @@ impl Cs16App {
                     let mdl_refs: Vec<&str> = mdl_owned.iter().map(String::as_str).collect();
                     let spr_refs: Vec<&str> = spr_owned.iter().map(String::as_str).collect();
                     let _ = rt.renderer.prewarm_assets(vfs, &mdl_refs, &spr_refs, &[]);
+                    self.session.view.share_models(rt.renderer.studio_models());
+                    let height =
+                        (rt.window.as_ref()).map_or(self.launch.height, |w| w.inner_size().height);
+                    self.vgui_rt.warm_game_panels(&rt.egui_ctx, vfs, height);
                 }
             }
             self.in_game_frames += 1;
@@ -4172,19 +4209,29 @@ impl Cs16App {
         let voice_loopback = self.cvars.get_bool("voice_loopback") && !self.session.is_active();
         let voice_avg = finite_or(self.cvars.get_f32("voice_avggain"), 0.5);
         let voice_max = finite_or(self.cvars.get_f32("voice_maxgain"), 5.0);
-        let recording = in_game
-            && !self.menu_ui.visible
-            && voice_enable
-            && self.input_state.active_actions.contains("voicerecord");
+        // Like every held key it goes on while a menu is open.
+        let recording =
+            in_game && voice_enable && self.input_state.active_actions.contains("voicerecord");
         if recording && !self.audio.is_local_transmitting() {
             // `CVoiceStatus::UpdateSpeakerStatus` (client.dll `0x1006e890`).
             self.cvars.set("voice_modenable", "1");
         }
         self.audio
             .set_voice_steam_compat(self.cvars.get_bool("voice_steam_compat"));
-        self.audio
-            .set_voice_recording(recording, self.cvars.get_bool("voice_forcemicrecord"));
+        if let Some(slot) = self.session.local_slot() {
+            self.audio.set_voice_speaker(slot);
+        }
         let sess_now_voice = self.session.now();
+        let from_file = self.cvars.get_f32("voice_inputfromfile") as i32 != 0;
+        self.audio.set_voice_recording(
+            recording,
+            self.cvars.get_bool("voice_forcemicrecord"),
+            sess_now_voice,
+            || {
+                let vfs = self.vfs.as_ref().filter(|_| from_file)?;
+                vfs.read_bytes("voice_input.wav").ok()
+            },
+        );
         for ve in self.session.take_voice_events() {
             self.audio.push_voice_event(ve, sess_now_voice);
         }
@@ -5633,6 +5680,7 @@ impl Cs16App {
         rt.renderer
             .decals
             .set_local_spray_player(self.session.local_slot().map(|s| s.saturating_add(1)));
+        rt.renderer.set_next_frame_at(self.pacer.next_start());
         let render_result = rt.renderer.render_frame(
             &render_cam,
             &settings,
@@ -6311,11 +6359,17 @@ impl ApplicationHandler for Cs16App {
         };
         let now = Instant::now();
         let pace = self.after_events(now);
-        if pace == Pace::Run {
+        // On Windows a redraw request is a message of its own, sent through the window procedure for
+        // every frame; a minimized window gets none and so draws nothing until it is back.
+        let drawn = cfg!(windows) && pace == Pace::Run && win.is_minimized() != Some(true);
+        if drawn {
+            let _ = self.render_and_step(Some(event_loop));
+        } else if pace == Pace::Run {
             win.request_redraw();
         }
         event_loop.set_control_flow(match pace {
-            // Also keeps a minimized window, which gets no redraw, from spinning.
+            Pace::Run if drawn => ControlFlow::Poll,
+            // Also keeps a minimized window from spinning.
             _ if !win.has_focus() => ControlFlow::WaitUntil(now + UNFOCUSED_WAIT),
             Pace::SleepUntil(t) => ControlFlow::WaitUntil(t),
             Pace::Run | Pace::Poll => ControlFlow::Poll,
@@ -6975,6 +7029,17 @@ fn vgui_menu_select_command(menu_id: u8, n: u8) -> String {
 mod tests {
     use super::*;
     use cs_clientcore::hud::PlayerScore;
+
+    #[test]
+    fn a_timedemo_counts_the_frames_after_the_first_in_real_time() {
+        let mut run = TimeDemo::default();
+        assert_eq!(run.result(), "0 frames 1.000 seconds 0.000 fps");
+        let start = Instant::now();
+        for frame in 0..=2000u32 {
+            run.frame(start + Duration::from_micros(625) * frame);
+        }
+        assert_eq!(run.result(), "2000 frames 1.250 seconds 1600.000 fps");
+    }
 
     #[test]
     fn score_rows_align_one_based_players_with_zero_based_slots_and_names() {

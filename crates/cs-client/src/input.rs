@@ -563,13 +563,17 @@ pub fn effective_fps_limit(
 #[derive(Debug, Clone)]
 pub struct FramePacer {
     frame_start: Instant,
+    next_start: Instant,
 }
 
 impl FramePacer {
     pub const SLEEP_MARGIN: Duration = Duration::from_millis(2);
 
     pub fn new(now: Instant) -> Self {
-        Self { frame_start: now }
+        Self {
+            frame_start: now,
+            next_start: now,
+        }
     }
 
     /// The shortest frame at `fps`.
@@ -577,10 +581,16 @@ impl FramePacer {
         Duration::from_secs_f64(f64::from(timescale) / (f64::from(fps) + 0.5))
     }
 
+    /// When the frame after the one that was last let go may start.
+    pub fn next_start(&self) -> Instant {
+        self.next_start
+    }
+
     pub fn poll(&mut self, now: Instant, target: Duration) -> Pace {
         let deadline = self.frame_start + target;
         if now >= deadline {
             self.frame_start = now;
+            self.next_start = now + target;
             Pace::Run
         } else if deadline - now > Self::SLEEP_MARGIN {
             Pace::SleepUntil(deadline - Self::SLEEP_MARGIN)

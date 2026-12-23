@@ -511,6 +511,22 @@ impl BspPvsData {
     }
 }
 
+/// What a buffer holds, so that it is written only for a new value.
+struct Written<T>(std::cell::Cell<Option<T>>);
+
+impl<T> Default for Written<T> {
+    fn default() -> Self {
+        Self(std::cell::Cell::new(None))
+    }
+}
+
+impl<T: Pod> Written<T> {
+    fn changes(&self, value: &T) -> bool {
+        let known = self.0.replace(Some(*value));
+        known.is_none_or(|known| bytemuck::bytes_of(&known) != bytemuck::bytes_of(value))
+    }
+}
+
 struct UploadedMap {
     world_water: Option<WorldWater>,
     /// Box of each brush model as the original keeps it.
@@ -582,6 +598,10 @@ pub struct BspRenderer {
     tex_bgl: wgpu::BindGroupLayout,
     uniform_buf: wgpu::Buffer,
     lights_buf: wgpu::Buffer,
+    /// What `lights_buf` holds: in most pictures no light changes.
+    lights_written: Written<GpuLightsUniform>,
+    /// Bytes the last [`Self::draw_world`] of the opaque half wrote.
+    uniform_bytes: std::cell::Cell<usize>,
     lightmap_sampler: wgpu::Sampler,
     active_sampler: wgpu::Sampler,
     filter_mode: TextureFilterMode,
@@ -808,6 +828,8 @@ impl BspRenderer {
             tex_bgl,
             uniform_buf,
             lights_buf,
+            lights_written: Written::default(),
+            uniform_bytes: std::cell::Cell::new(0),
             lightmap_sampler,
             active_sampler,
             filter_mode,
@@ -831,7 +853,7 @@ impl BspRenderer {
 
     pub(crate) fn draw_upload_bytes(&self) -> u64 {
         if self.uploaded.is_some() {
-            (std::mem::size_of::<BspUniforms>() + std::mem::size_of::<GpuLightsUniform>()) as u64
+            self.uniform_bytes.get() as u64
         } else {
             0
         }
@@ -1671,7 +1693,13 @@ impl BspRenderer {
             ],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-        queue.write_buffer(&self.lights_buf, 0, bytemuck::bytes_of(&params.lights));
+        self.uniform_bytes.set(std::mem::size_of::<BspUniforms>());
+        let lights = bytemuck::bytes_of(&params.lights);
+        if self.lights_written.changes(&params.lights) {
+            queue.write_buffer(&self.lights_buf, 0, lights);
+            self.uniform_bytes
+                .set(std::mem::size_of::<BspUniforms>() + lights.len());
+        }
     }
 
     /// Whole world in one go (opaque, then translucent). The scene renderer calls the two halves
@@ -1698,7 +1726,8 @@ impl BspRenderer {
     }
 
     /// Draws the opaque or the translucent half of the world geometry (the opaque half is
-    /// followed by the detail-texture pass when `r_detailtextures` is on).
+    /// followed by the detail-texture pass when `r_detailtextures` is on). The opaque half comes
+    /// first and writes what both read.
     pub fn draw_world<'a>(
         &'a self,
         queue: &wgpu::Queue,
@@ -1729,7 +1758,9 @@ impl BspRenderer {
             };
         };
 
-        self.write_frame_uniforms(queue, params);
+        if kind == WorldPassKind::Opaque {
+            self.write_frame_uniforms(queue, params);
+        }
 
         pass.set_bind_group(0, &map.global_bg, &[]);
         pass.set_bind_group(2, &self.ent_bg, &[0]);
@@ -2241,6 +2272,16 @@ mod tests {
             first_index: first,
             ..batch(model_index)
         }
+    }
+
+    #[test]
+    fn a_buffer_is_written_for_every_new_value_and_only_then() {
+        let written = Written::default();
+        assert!(written.changes(&[0.0f32, 1.0]));
+        assert!(!written.changes(&[0.0, 1.0]));
+        assert!(written.changes(&[0.0, 2.0]));
+        assert!(written.changes(&[0.0, 1.0]));
+        assert!(!written.changes(&[0.0, 1.0]));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use glam::Vec3;
 
@@ -686,6 +687,9 @@ impl SvcMessage {
     }
 }
 
+/// Entity number to its kind (`ENTITY_*`) and the record it has.
+pub type EntityRecords = BTreeMap<u16, (u8, DeltaRecord)>;
+
 /// Mutable parsing context maintained across packets of a GoldSrc 48 client session.
 #[derive(Debug, Default, Clone)]
 pub struct SvcParseContext {
@@ -699,7 +703,9 @@ pub struct SvcParseContext {
     /// The `weapon_data_t` list of each `svc_clientdata` parsed, by sequence, as the delta base
     /// of the next ones.
     pub weapondata_history: BTreeMap<u8, WeaponRecords>,
-    pub entity_frames: BTreeMap<u8, BTreeMap<u16, (u8, DeltaRecord)>>,
+    /// The entities after each packet, by sequence. A frame never changes once it is in here, so
+    /// copies of the context share it.
+    pub entity_frames: BTreeMap<u8, Arc<EntityRecords>>,
     pub last_incoming_seq: u8,
 }
 
@@ -1348,7 +1354,7 @@ fn parse_packet_entities(
         .unwrap_or_default();
 
     let mut frame_entities = if is_delta {
-        prev_frame.clone()
+        BTreeMap::clone(&prev_frame)
     } else {
         BTreeMap::new()
     };
@@ -1450,7 +1456,7 @@ fn parse_packet_entities(
     r.end_bit_reading()?;
 
     ctx.entity_frames
-        .insert(ctx.last_incoming_seq, frame_entities.clone());
+        .insert(ctx.last_incoming_seq, Arc::new(frame_entities.clone()));
 
     Ok(PacketEntitiesMsg {
         is_delta,
@@ -3606,7 +3612,7 @@ mod tests {
         );
 
         // Leftover delta history must not survive into the next signon.
-        ctx.entity_frames.insert(3, ctx.baselines.clone());
+        ctx.entity_frames.insert(3, Arc::new(ctx.baselines.clone()));
         ctx.instance_baselines.push(DeltaRecord::default());
         let mut w = MsgWriter::new();
         write_svc_serverinfo(&mut w, &gap_018_server_info(8));
@@ -3616,9 +3622,6 @@ mod tests {
         assert!(ctx.entity_frames.is_empty());
         assert_eq!(ctx.max_clients, 8);
     }
-
-    /// Entity records keyed by number, as the parser keeps frames and baselines.
-    type EntityRecords = BTreeMap<u16, (u8, DeltaRecord)>;
 
     fn entity_schema(reg: &DeltaRegistry, max_clients: u8, num: u16, ent_type: u8) -> &DeltaSchema {
         let name = if wire_entity_type(ent_type) == ENTITY_BEAM {
@@ -3676,7 +3679,7 @@ mod tests {
         ctx.server_time = 12.5;
         ctx.baselines = baselines.clone();
         if let Some((seq, from)) = frame {
-            ctx.entity_frames.insert(seq, from);
+            ctx.entity_frames.insert(seq, Arc::new(from));
             ctx.last_incoming_seq = seq.wrapping_add(1);
         }
         let mut parsed = parse_svc_stream(stream, &mut ctx).unwrap();
@@ -3709,7 +3712,7 @@ mod tests {
             // zero records of each kind, never a base here (the writer picks none).
             ctx.instance_baselines = instances.clone();
             if let Some((seq, from)) = frame {
-                ctx.entity_frames.insert(seq, from);
+                ctx.entity_frames.insert(seq, Arc::new(from));
                 ctx.last_incoming_seq = seq.wrapping_add(1);
             }
             match parse_svc_stream(stream, &mut ctx).unwrap().pop() {

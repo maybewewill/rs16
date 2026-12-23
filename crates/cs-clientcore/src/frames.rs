@@ -20,6 +20,7 @@
 //! interpolation starts over), and the clock the interpolation reads.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use cs_proto48::delta::{GoldSrcClientData, GoldSrcEntityState, GoldSrcWeaponData};
 use cs_proto48::messages::{PacketEntitiesMsg, SvcMessage, SvcParseContext, entity_schema_name};
@@ -137,13 +138,14 @@ pub fn validate_delta_packet(
 /// `cl.frames`.
 #[derive(Debug, Clone)]
 pub struct FrameRing {
-    frames: Vec<Frame>,
+    /// Shared with the copies of the ring (the keyframes of a demo) until one side writes.
+    frames: Vec<Arc<Frame>>,
 }
 
 impl Default for FrameRing {
     fn default() -> Self {
         Self {
-            frames: vec![Frame::default(); UPDATE_BACKUP],
+            frames: vec![Arc::default(); UPDATE_BACKUP],
         }
     }
 }
@@ -169,9 +171,9 @@ impl FrameRing {
     pub(crate) fn begin(&mut self, sequence: u32) -> &mut Frame {
         let f = &mut self.frames[(sequence & UPDATE_MASK) as usize];
         if f.sequence != sequence {
-            *f = Frame::empty(sequence);
+            *f = Arc::new(Frame::empty(sequence));
         }
-        f
+        Arc::make_mut(f)
     }
 }
 
@@ -227,6 +229,14 @@ impl ClientClock {
         if frametime.is_finite() {
             self.time += frametime;
         }
+    }
+
+    /// `CL_LerpPoint` in a `timedemo` (hw.dll `0x1019d660`): the clock stands at the newest update,
+    /// the length of the frame stays.
+    pub fn stand_at_update(&mut self) {
+        let frametime = self.time - self.oldtime;
+        self.time = self.mtime[0];
+        self.oldtime = self.time - frametime;
     }
 
     /// `CL_AdjustClock` (hw.dll `0x101a9350`): moves the clock a little towards the server's,
@@ -314,6 +324,11 @@ impl ClientFrames {
         self.settings.remote_is_local = local;
     }
 
+    /// See [`InterpSettings::timedemo`].
+    pub fn set_timedemo(&mut self, on: bool) {
+        self.settings.timedemo = on;
+    }
+
     /// The client's frame step, before the packets of the frame are read: eases the clock
     /// towards the server's, which is the end of the last frame (`CL_AdjustClock`), and advances
     /// it by `frametime` seconds.
@@ -392,7 +407,10 @@ impl ClientFrames {
     /// parts is several messages with one sequence, and after the last one nothing is drawn
     /// until the next update.
     pub fn start_message(&mut self, incoming_sequence: u32) {
-        self.ring.frames[(incoming_sequence & UPDATE_MASK) as usize].valid = false;
+        let frame = &mut self.ring.frames[(incoming_sequence & UPDATE_MASK) as usize];
+        if frame.valid {
+            Arc::make_mut(frame).valid = false;
+        }
     }
 
     /// `CL_ParseClientData` / `CL_ParsePacketEntitiesGS` start of frame: `cl.parsecount =
@@ -519,6 +537,42 @@ impl ClientFrames {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_timedemo_stands_at_the_update_and_keeps_the_length_of_the_frame() {
+        let mut c = ClientClock::default();
+        c.on_server_time(5.0, 2);
+        for update in 1..=4u8 {
+            c.advance(0.0005);
+            c.on_server_time(5.0 + f32::from(update) * 0.0625, 2);
+            c.stand_at_update();
+            assert_eq!(c.time, 5.0 + f64::from(update) * 0.0625);
+            assert!((c.time - c.oldtime - 0.0005).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn a_copy_of_the_ring_keeps_its_frames_while_the_ring_goes_on() {
+        let mut frames = ClientFrames::default();
+        for sequence in 1..=3 {
+            let frame = frames.ring.begin(sequence);
+            frame.valid = true;
+            frame.time = f64::from(sequence);
+        }
+        let kept = frames.clone();
+        frames.start_message(3);
+        frames.ring.begin(2).time = 20.0;
+        frames.ring.begin(1 + UPDATE_BACKUP as u32).time = 30.0;
+        for sequence in 1..=3u32 {
+            let frame = &kept.ring.frames[sequence as usize];
+            assert_eq!(frame.sequence, sequence);
+            assert!(frame.valid);
+            assert_eq!(frame.time, f64::from(sequence));
+        }
+        assert!(!frames.ring.frames[3].valid);
+        assert_eq!(frames.ring.frames[2].time, 20.0);
+        assert_eq!(frames.ring.frames[1].sequence, 1 + UPDATE_BACKUP as u32);
+    }
 
     #[test]
     fn server_time_resets_a_clock_that_ran_off() {

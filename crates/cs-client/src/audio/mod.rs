@@ -17,6 +17,7 @@ pub mod sfx;
 pub mod snd_mix;
 pub mod speex_codec;
 pub mod voice;
+mod voice_rate;
 pub mod wav;
 
 pub use dsp::{NUM_ROOM_TYPES, ROOM_PRESETS, RoomDsp, RoomPreset};

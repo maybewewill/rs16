@@ -856,6 +856,9 @@ impl FxRenderer {
             });
         }
 
+        if self.scratch_verts.is_empty() {
+            return;
+        }
         queue.write_buffer(
             &self.uniform_buf,
             0,
@@ -872,15 +875,13 @@ impl FxRenderer {
                 mapped_at_creation: false,
             });
         }
-        if !self.scratch_verts.is_empty() {
-            queue.write_buffer(
-                &self.vertex_buf,
-                0,
-                bytemuck::cast_slice(&self.scratch_verts),
-            );
-            self.frame_upload_bytes +=
-                (self.scratch_verts.len() * std::mem::size_of::<FxVertex>()) as u64;
-        }
+        queue.write_buffer(
+            &self.vertex_buf,
+            0,
+            bytemuck::cast_slice(&self.scratch_verts),
+        );
+        self.frame_upload_bytes +=
+            (self.scratch_verts.len() * std::mem::size_of::<FxVertex>()) as u64;
     }
 
     pub fn draw<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {

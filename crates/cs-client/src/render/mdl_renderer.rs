@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use cs_assets::gamma::{GammaTables, GoldSrcGammaConfig};
@@ -461,7 +462,7 @@ struct CachedBodyPartGpu {
 }
 
 struct CachedGpuModel {
-    mdl: StudioModel,
+    mdl: Arc<StudioModel>,
     textures: Vec<CachedGpuTexture>,
     bodyparts: Vec<CachedBodyPartGpu>,
     model_bone_count: usize,
@@ -612,7 +613,7 @@ fn build_cached_gpu_model(
     }
 
     CachedGpuModel {
-        mdl,
+        mdl: Arc::new(mdl),
         textures,
         bodyparts,
         model_bone_count,
@@ -1606,6 +1607,14 @@ impl MdlRenderer {
         self.cached_gamma
     }
 
+    /// The models in the cache by their lower-case path.
+    pub fn studio_models(&self) -> impl Iterator<Item = (&str, &Arc<StudioModel>)> {
+        self.lower_path_to_id.iter().filter_map(|(path, &id)| {
+            let cached = self.models.get(id as usize)?.as_ref()?;
+            Some((path.as_str(), &cached.mdl))
+        })
+    }
+
     /// Number of studio models currently uploaded in GPU cache.
     pub fn cached_model_count(&self) -> usize {
         self.models.iter().filter(|m| m.is_some()).count()
@@ -2201,6 +2210,10 @@ impl MdlRenderer {
         pass: FramePass,
         params: &MdlPassParams,
     ) {
+        if shadows.is_empty() {
+            self.shadow_vertex_count = 0;
+            return;
+        }
         let (fog_rgb, fog_density) = params.fog.unwrap_or(([0.0, 0.0, 0.0], 0.0));
         queue.write_buffer(
             &self.shadow_uniform_buf,
@@ -2223,10 +2236,6 @@ impl MdlRenderer {
             }),
         );
         self.frame_upload_bytes += std::mem::size_of::<ShadowUniforms>() as u64;
-        if shadows.is_empty() {
-            self.shadow_vertex_count = 0;
-            return;
-        }
         self.scratch_shadow_verts.clear();
         let discs = shadows.iter().filter(|s| s.sprite.is_none());
         for s in discs.filter(|s| s.seen[pass as usize]) {

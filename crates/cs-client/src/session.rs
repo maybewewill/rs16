@@ -107,6 +107,8 @@ pub struct Session {
     collision: Option<Arc<WorldCollision>>,
     vfs: Option<Vfs>,
     hud_client_data: HudClientData,
+    /// The versions of the shell's and the session's cvars when their values last agreed.
+    mirrored: Option<(u64, u64)>,
 }
 
 impl Session {
@@ -120,6 +122,7 @@ impl Session {
             collision: None,
             vfs: None,
             hud_client_data: HudClientData::default(),
+            mirrored: None,
         }
     }
 
@@ -424,8 +427,7 @@ impl Session {
     /// Mirrors the user's `alias` table into the connection's command buffer (stuffed text may
     /// call an alias; retail resolves aliases before commands).
     pub fn set_aliases<'a>(&mut self, aliases: impl IntoIterator<Item = (&'a str, &'a str)>) {
-        let pairs: Vec<(&str, &str)> = aliases.into_iter().collect();
-        with_conn_mut!(self, c => c.set_aliases(pairs.iter().copied()), else ());
+        with_conn_mut!(self, c => c.set_aliases(aliases), else ());
     }
 
     pub fn take_shell_commands(&mut self) -> Vec<ConsoleCommand> {
@@ -524,8 +526,7 @@ impl Session {
                     .userinfos()
                     .iter()
                     .filter_map(|(slot, raw)| {
-                        InfoString::parse(raw)
-                            .get("name")
+                        InfoString::value_in(raw, "name")
                             .map(|n| (*slot, n.to_string()))
                     })
                     .collect(),
@@ -534,9 +535,7 @@ impl Session {
         };
         map.iter()
             .filter_map(|(slot, raw)| {
-                InfoString::parse(raw)
-                    .get("name")
-                    .map(|n| (*slot, n.to_string()))
+                InfoString::value_in(raw, "name").map(|n| (*slot, n.to_string()))
             })
             .collect()
     }
@@ -546,8 +545,7 @@ impl Session {
         let pick = |map: &BTreeMap<u8, String>| -> BTreeMap<u8, String> {
             map.iter()
                 .filter_map(|(slot, raw)| {
-                    InfoString::parse(raw)
-                        .get("*sid")
+                    InfoString::value_in(raw, "*sid")
                         .filter(|s| !s.is_empty())
                         .map(|s| (*slot, s.to_string()))
                 })
@@ -785,7 +783,9 @@ impl Session {
     /// Brings the connection's cvars and userinfo in line with the shell's `cvars`: everything
     /// when `full` (a session was just started), otherwise what changed.
     pub fn sync_cvars(&mut self, cvars: &mut CVarRegistry, full: bool) {
-        if let Kind::Demo { player, .. } = &mut self.kind {
+        if let Kind::Demo { player, .. } = &mut self.kind
+            && self.mirrored != Some((cvars.version(), player.cvars().version()))
+        {
             for name in MIRRORED_CVARS {
                 let desired = cvars.get_str(name);
                 if player
@@ -796,6 +796,7 @@ impl Session {
                     player.set_cvar(name, desired);
                 }
             }
+            self.mirrored = Some((cvars.version(), player.cvars().version()));
         }
         if !self.is_active() {
             return;
@@ -826,6 +827,11 @@ impl Session {
                 let _ = self.server_console(&format!("{k} {v}"));
             }
         }
+        let theirs = with_conn!(self, c => Some(c.cvars().version()), else None);
+        let agreed = theirs.is_none_or(|v| self.mirrored == Some((cvars.version(), v)));
+        if agreed && !full {
+            return;
+        }
         for name in MIRRORED_CVARS {
             let desired = cvars.get_str(name);
             // Not `set_client_cvar`: a name the connection lacks must not become a userinfo key.
@@ -834,6 +840,9 @@ impl Session {
                     c.set_cvar(name, desired);
                 }
             }, else ());
+        }
+        if let Some(v) = with_conn!(self, c => Some(c.cvars().version()), else None) {
+            self.mirrored = Some((cvars.version(), v));
         }
     }
 
@@ -1075,6 +1084,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_mirrored_cvar_follows_the_shell_whoever_changed_it() {
+        let mut cvars = CVarRegistry::new_with_defaults();
+        let mut s = Session::connect_remote(None, "127.0.0.1:9", "a", true).expect("session");
+        s.sync_cvars(&mut cvars, true);
+        let theirs = |s: &Session| with_conn!(s, c => c.cvars().string("ex_interp").to_string(), else String::new());
+        assert_eq!(theirs(&s), cvars.get_str("ex_interp"));
+        s.sync_cvars(&mut cvars, false);
+        cvars.set("ex_interp", "0.05");
+        s.sync_cvars(&mut cvars, false);
+        assert_eq!(theirs(&s), "0.05");
+        with_conn_mut!(s, c => { c.set_cvar("ex_interp", "0.07"); }, else ());
+        assert_eq!(theirs(&s), "0.07");
+        s.sync_cvars(&mut cvars, false);
+        assert_eq!(theirs(&s), "0.05", "the shell's value holds");
     }
 
     /// The order of the userinfo in `connect` packets captured from hl.exe 10210, with the
@@ -1361,11 +1387,19 @@ mod tests {
         let mid_t = player.current_time();
         player.seek(mid_t * 0.5);
         assert!(player.current_time() <= mid_t * 0.5 + 1e-4);
-        let report = demo
-            .demo_player_mut()
-            .unwrap()
-            .run_timedemo_all(1.0 / 100.0);
-        assert!(report.frames > 0);
+        let clock = demo.now();
+        demo.demo_player_mut().unwrap().start_timedemo();
+        demo.advance(0.0001);
+        assert!(
+            demo.now() > clock + 0.005,
+            "a whole update in one short frame"
+        );
+        let mut frames = 1;
+        while !demo.demo_finished() {
+            demo.advance(0.0001);
+            frames += 1;
+            assert!(frames < 100_000);
+        }
         demo.close();
     }
 

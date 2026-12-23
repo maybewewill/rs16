@@ -6,7 +6,7 @@
 //! wall or outside of the map) it still shows the last frame, HUD included.
 //!
 //! Here the finished picture is a texture without multisampling. With four samples the world has
-//! its own target, and this puts the last picture into it before the world is drawn.
+//! its own target, and this puts the last picture into it as the first thing of the world's pass.
 
 const SHADER: &str = r"
 @group(0) @binding(0) var last: texture_2d<f32>;
@@ -67,15 +67,8 @@ impl LastPicture {
         }
     }
 
-    /// Fills `target` (`samples` per pixel, the size of `picture`) with `picture`.
-    pub(super) fn restore(
-        &mut self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        picture: &wgpu::Texture,
-        target: &wgpu::TextureView,
-        samples: u32,
-    ) {
+    /// Gets ready to draw `picture` into a target of the same size with `samples` per pixel.
+    pub(super) fn prepare(&mut self, device: &wgpu::Device, picture: &wgpu::Texture, samples: u32) {
         if self.pipeline.as_ref().is_none_or(|(_, s)| *s != samples) {
             self.pipeline = Some((self.build(device, samples), samples));
         }
@@ -91,26 +84,15 @@ impl LastPicture {
             });
             self.bind = Some((picture.clone(), group));
         }
-        let (Some((pipeline, _)), Some((_, bind))) = (&self.pipeline, &self.bind) else {
-            return;
-        };
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("cs16_last_picture_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            ..Default::default()
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, bind, &[]);
-        pass.draw(0..3, 0..1);
+    }
+
+    /// Fills the target of `pass` with the prepared picture and leaves the depth alone.
+    pub(super) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if let (Some((pipeline, _)), Some((_, bind))) = (&self.pipeline, &self.bind) {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
     }
 
     fn build(&self, device: &wgpu::Device, samples: u32) -> wgpu::RenderPipeline {
@@ -130,7 +112,13 @@ impl LastPicture {
                 targets: &[Some(self.format.into())],
             }),
             primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: super::DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
             multisample: wgpu::MultisampleState {
                 count: samples,
                 ..Default::default()

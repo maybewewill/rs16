@@ -8,6 +8,7 @@
 //! named at the definition.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Part of the userinfo string (a change is sent to the server with `setinfo`).
 pub const CVAR_USERINFO: u32 = 1 << 0;
@@ -102,6 +103,13 @@ pub const MIRRORED_CVARS: [&str; 34] = [
 #[derive(Debug, Clone)]
 pub struct ClientCvars {
     vars: BTreeMap<String, Cvar>,
+    version: u64,
+}
+
+/// A number no set of cvars had before.
+fn next_version() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Default for ClientCvars {
@@ -119,6 +127,7 @@ impl ClientCvars {
     pub fn new() -> Self {
         let mut cvars = Self {
             vars: BTreeMap::new(),
+            version: next_version(),
         };
         let userinfo = CVAR_USERINFO | CVAR_ARCHIVE;
         let table: &[(&str, &str, u32)] = &[
@@ -207,6 +216,7 @@ impl ClientCvars {
 
     /// Adds a cvar, or resets the default and flags of one that exists.
     pub fn register(&mut self, name: &str, value: &str, flags: u32) {
+        self.version = next_version();
         self.vars.insert(
             name.to_ascii_lowercase(),
             Cvar {
@@ -219,7 +229,15 @@ impl ClientCvars {
     }
 
     pub fn find(&self, name: &str) -> Option<&Cvar> {
-        self.vars.get(&name.to_ascii_lowercase())
+        if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            return self.vars.get(&name.to_ascii_lowercase());
+        }
+        self.vars.get(name)
+    }
+
+    /// Changes with every change of a cvar. Two sets with the same number are equal.
+    pub fn version(&self) -> u64 {
+        self.version
     }
 
     /// The value of `name`, or `""` when there is no such cvar (`Cvar_VariableString`).
@@ -239,6 +257,7 @@ impl ClientCvars {
         if var.value == value {
             return None;
         }
+        self.version = next_version();
         Some(std::mem::replace(&mut var.value, value.to_string()))
     }
 
@@ -341,6 +360,19 @@ mod tests {
         assert_eq!(c.set("cl_cmdrate", "30"), None);
         assert_eq!(c.set("no_such_cvar", "1"), None);
         assert_eq!(c.float("cl_cmdrate"), 30.0);
+    }
+
+    #[test]
+    fn the_version_changes_with_every_change_and_only_then() {
+        let mut c = ClientCvars::new();
+        assert_ne!(c.version(), ClientCvars::new().version());
+        let (start, copy) = (c.version(), c.clone());
+        c.set("cl_cmdrate", "60");
+        c.set("no_such_cvar", "1");
+        assert_eq!(c.version(), start);
+        c.set("CL_CmdRate", "30");
+        assert_ne!(c.version(), start);
+        assert_eq!(copy.version(), start, "the copy did not change");
     }
 
     #[test]

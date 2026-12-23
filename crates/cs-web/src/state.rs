@@ -3374,6 +3374,9 @@ impl WebClientState {
             // `CVoiceStatus::UpdateSpeakerStatus` (client.dll `0x1006e890`).
             self.cvars.set("voice_modenable", "1");
         }
+        if let Some(slot) = own_slot {
+            self.voice.set_speaker(slot);
+        }
         self.voice.set_recording(recording);
         self.send_recorded_voice();
         let gain = VoiceGain {

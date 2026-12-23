@@ -54,7 +54,7 @@ fn gap_161_tracker_non_yres_exact_tall_and_no_082_shrinkage() {
 
     // 2. resolved_tall_for_scale must NOT apply 0.82x shrinkage.
     let mut set = SchemeFontSet::default();
-    set.fonts
+    set.fonts_mut()
         .insert("default".to_string(), vec![tahoma_16.clone()]);
     assert_eq!(
         VguiFontAtlas::resolved_tall_for_scale(&set, "Default", 720, 1.0),

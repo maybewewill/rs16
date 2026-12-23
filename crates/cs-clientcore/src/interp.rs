@@ -87,6 +87,8 @@ pub struct InterpSettings {
     /// The server is on this machine (`NET_IsLocalAddress`): `MOVETYPE_STEP` entities are
     /// then not lerped from the position history.
     pub remote_is_local: bool,
+    /// `cls.timedemo`: everything but the players stands where the newest update has it.
+    pub timedemo: bool,
     /// Spectator or HLTV playback: raises upper `ex_interp` limit to 200 ms (`hw.dll:0x101a3c79`).
     pub spectator_or_hltv: bool,
 }
@@ -101,6 +103,7 @@ impl Default for InterpSettings {
             compute_studio_lerp: true,
             step_poshistory_lerp: true,
             remote_is_local: false,
+            timedemo: false,
             spectator_or_hltv: false,
         }
     }
@@ -308,8 +311,7 @@ fn interpolate_model(
     ent.origin = ent.curstate.origin;
     ent.angles = ent.curstate.angles;
 
-    // `!e->model`; the timedemo case does not exist here.
-    if ent.model.is_none() {
+    if settings.timedemo || ent.model.is_none() {
         return true;
     }
     if max_clients <= 1 {
@@ -654,6 +656,21 @@ mod tests {
             ..InterpSettings::default()
         };
         assert!(interpolate_model(&mut ent, 2.05, 8, &settings, None));
+        assert_eq!(ent.origin, Vec3::new(100.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn a_timedemo_draws_every_entity_at_its_newest_state() {
+        let mut ent = ClientEntity::new(42);
+        ent.model = Some(ModelKind::Studio);
+        ent.curstate.origin = Vec3::new(100.0, 0.0, 0.0);
+        ent.curstate.animtime = 2.0;
+        ent.update_positions();
+        ent.reset_positions();
+        let mut settings = InterpSettings::default();
+        assert!(!interpolate_model(&mut ent, 2.0, 8, &settings, None));
+        settings.timedemo = true;
+        assert!(interpolate_model(&mut ent, 2.0, 8, &settings, None));
         assert_eq!(ent.origin, Vec3::new(100.0, 0.0, 0.0));
     }
 

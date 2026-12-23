@@ -185,7 +185,7 @@ fn gap_184_hud_chat_killfeed_stride_no_overlap_at_1080p_1440p() {
         runtime.load_scheme_fonts(v);
     } else {
         // Synthetic 24px EngineFont at >=1024p to exercise the EngineFont stride path even without retail.
-        runtime.tracker_scheme.fonts.fonts.insert(
+        runtime.tracker_scheme.fonts.fonts_mut().insert(
             "enginefont".to_string(),
             vec![SchemeFontVariant {
                 name: "Tahoma".to_string(),

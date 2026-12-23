@@ -17,6 +17,8 @@ mod last_picture;
 pub mod lighting;
 pub mod mdl_renderer;
 pub mod particles;
+#[cfg(not(target_arch = "wasm32"))]
+mod present;
 #[cfg(feature = "rtx")]
 pub mod rtx;
 mod sample_blend;
@@ -470,6 +472,9 @@ pub struct RenderFrameStats {
 }
 
 pub struct Renderer {
+    /// Before the surface: dropping it waits until the last frame is shown.
+    #[cfg(not(target_arch = "wasm32"))]
+    presenter: Option<present::Presenter>,
     pub surface: Option<wgpu::Surface<'static>>,
     offscreen_tex: Option<wgpu::Texture>,
     pub device: wgpu::Device,
@@ -485,6 +490,11 @@ pub struct Renderer {
     /// The picture texture (`present_tex` or `offscreen_tex`) holds a finished frame.
     picture_kept: bool,
     last_picture: last_picture::LastPicture,
+    /// See [`Renderer::set_next_frame_at`].
+    #[cfg(not(target_arch = "wasm32"))]
+    next_frame_at: Option<std::time::Instant>,
+    #[cfg(not(target_arch = "wasm32"))]
+    timing: present::Timing,
     /// Blends the samples of a frame; without it the passes do (see [`sample_blend`]).
     sample_blend: Option<sample_blend::SampleBlend>,
     supported_present_modes: Vec<wgpu::PresentMode>,
@@ -533,6 +543,9 @@ pub struct Renderer {
     material_table: Option<MaterialTable>,
     last_render_dimensions: (u32, u32),
     pub egui_renderer: egui_wgpu::Renderer,
+    /// egui destroys a texture at once, and the GPU refuses a frame that still draws with it: these
+    /// go when the frame is out.
+    egui_textures_to_free: Vec<egui::TextureId>,
     pub adapter_name: String,
     pub backend_name: String,
     scratch_solid_brushes: Vec<PreparedBrushEntity>,
@@ -644,6 +657,36 @@ impl BackendPreference {
             Self::Gl => &[wgpu::Backends::GL],
         }
     }
+}
+
+/// A pass over the world's picture and depth, the depth cleared.
+fn begin_world<'e>(
+    encoder: &'e mut wgpu::CommandEncoder,
+    (color, depth): (&wgpu::TextureView, &wgpu::TextureView),
+    resolve_target: Option<&wgpu::TextureView>,
+    load: wgpu::LoadOp<wgpu::Color>,
+) -> wgpu::RenderPass<'e> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("cs16_3d_world_pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: color,
+            depth_slice: None,
+            resolve_target,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: depth,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Clear(1.0),
+                store: wgpu::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        ..Default::default()
+    })
 }
 
 impl Renderer {
@@ -958,6 +1001,12 @@ impl Renderer {
             present_tex: None,
             picture_kept: false,
             last_picture,
+            #[cfg(not(target_arch = "wasm32"))]
+            presenter: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            next_frame_at: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            timing: present::Timing::default(),
             sample_blend,
             loaded_map: None,
             world_collision: None,
@@ -982,6 +1031,7 @@ impl Renderer {
             material_table: None,
             last_render_dimensions: init_dims,
             egui_renderer,
+            egui_textures_to_free: Vec::new(),
             adapter_name,
             backend_name,
             scratch_solid_brushes: Vec::new(),
@@ -992,6 +1042,66 @@ impl Renderer {
             last_inset_stats: None,
             inset_frames: 0,
         }))
+    }
+
+    /// When the frame limiter lets the frame after the next [`Renderer::render_frame`] start. If
+    /// that is at once, it may be worked out while this one still goes to the screen.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_next_frame_at(&mut self, at: std::time::Instant) {
+        self.next_frame_at = Some(at);
+    }
+
+    /// Waits until the last frame is out and the surface is free.
+    fn settle(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(presenter) = &mut self.presenter
+            && let Some(took) = presenter.settle()
+        {
+            self.timing.way_out = took;
+        }
+    }
+
+    /// Waits until the GPU has the last frame. What is written to the queue before that would be
+    /// seen by it.
+    fn settle_queue(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(presenter) = &mut self.presenter {
+            let asked = std::time::Instant::now();
+            presenter.settle_queue();
+            self.timing.queue_wait = asked.elapsed();
+        }
+    }
+
+    /// The next picture of the surface, `None` when it has none to give.
+    fn acquire(&mut self) -> Option<wgpu::SurfaceTexture> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.timing.asks_for_picture(std::time::Instant::now());
+            if let Some(presenter) = &mut self.presenter
+                && let Some(took) = presenter.try_settle().ok()?
+            {
+                self.timing.way_out = took;
+            }
+        }
+        let surface = self.surface.as_ref()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let asked = std::time::Instant::now();
+        let picture = surface.get_current_texture();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.timing.surface_wait = asked.elapsed();
+        }
+        match picture {
+            wgpu::CurrentSurfaceTexture::Success(tex)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => Some(tex),
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                surface.configure(&self.device, &self.surface_configuration());
+                None
+            }
+            wgpu::CurrentSurfaceTexture::Timeout
+            | wgpu::CurrentSurfaceTexture::Occluded
+            | wgpu::CurrentSurfaceTexture::Validation => None,
+        }
     }
 
     /// Counters of the inset pass of the most recent [`Renderer::render_frame`] (`None` when that
@@ -1131,6 +1241,7 @@ impl Renderer {
         if width == 0 || height == 0 {
             return;
         }
+        self.settle();
         self.config.width = width;
         self.config.height = height;
         self.picture_kept = false;
@@ -1165,6 +1276,7 @@ impl Renderer {
         {
             return false;
         }
+        self.settle();
         self.config.present_mode = target_mode;
         self.config.desired_maximum_frame_latency = SWAPCHAIN_FRAME_LATENCY;
         if let Some(surface) = &self.surface {
@@ -1180,6 +1292,7 @@ impl Renderer {
 
     /// Binds the map's `<map>_detail.txt` detail textures (retail `r_detailtextures`).
     pub fn set_detail_textures(&mut self, details: &[cs_assets::detail::DetailTexture]) {
+        self.settle();
         self.bsp
             .set_detail_textures(&self.device, &self.queue, details);
     }
@@ -1190,6 +1303,7 @@ impl Renderer {
     }
 
     pub fn load_map(&mut self, map: &BspMap, sky: &SkyboxTextures) {
+        self.settle();
         self.bsp.upload_map(&self.device, &self.queue, map);
         self.sky_textures = Some((sky.clone(), gamma::display_gamma_key()));
         self.upload_sky();
@@ -1539,6 +1653,7 @@ impl Renderer {
         spr_paths: &[&str],
         decal_names: &[&str],
     ) -> PrewarmReport {
+        self.settle();
         let mut models_loaded = 0usize;
         for &path in mdl_paths {
             let is_vm = path
@@ -1578,6 +1693,7 @@ impl Renderer {
         gamma_cfg: GoldSrcGammaConfig,
         tex_cfg: TextureUploadConfig,
     ) -> PrewarmReport {
+        self.settle();
         self.mdl_view
             .sync_gamma_and_tex_cfg(&self.device, &self.queue, gamma_cfg, tex_cfg);
         self.mdl_scene
@@ -1607,6 +1723,12 @@ impl Renderer {
     /// studio model instance.
     pub fn query_scene_attachments(&self, inst: &StudioInstance<'_>) -> Option<[Vec3; 4]> {
         self.mdl_scene.query_instance_attachments(inst)
+    }
+
+    /// The models read so far: see [`crate::view::ViewBuilder::share_models`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn studio_models(&self) -> impl Iterator<Item = (&str, &Arc<cs_assets::mdl::StudioModel>)> {
+        (self.mdl_view.studio_models()).chain(self.mdl_scene.studio_models())
     }
 
     pub fn clear_model_caches(&mut self) {
@@ -1652,6 +1774,14 @@ impl Renderer {
         pixels_per_point: f32,
         screenshot_path: Option<&Path>,
     ) -> Option<BspRenderStats> {
+        if scene.inset.is_some() {
+            self.settle();
+        } else {
+            self.settle_queue();
+        }
+        for id in self.egui_textures_to_free.drain(..) {
+            self.egui_renderer.free_texture(&id);
+        }
         self.last_inset_stats = None;
         if let Some(req) = &scene.inset
             && self.ensure_inset_target(req.width, req.height).is_some()
@@ -1731,36 +1861,19 @@ impl Renderer {
                     .update_texture(&self.device, &self.queue, id, delta);
             }
         }
-        let textures_to_free: Vec<_> = egui_textures.free.drain().collect();
+        self.egui_textures_to_free
+            .extend(egui_textures.free.drain());
 
-        let output = if inset_pass {
-            None
-        } else if let Some(surface) = &self.surface {
-            match surface.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(tex)
-                | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => Some(tex),
-                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                    surface.configure(&self.device, &self.surface_configuration());
-                    for id in &textures_to_free {
-                        self.egui_renderer.free_texture(id);
-                    }
-                    return None;
-                }
-                wgpu::CurrentSurfaceTexture::Timeout
-                | wgpu::CurrentSurfaceTexture::Occluded
-                | wgpu::CurrentSurfaceTexture::Validation => {
-                    for id in &textures_to_free {
-                        self.egui_renderer.free_texture(id);
-                    }
-                    return None;
-                }
-            }
-        } else {
-            None
-        };
-
+        let on_screen = !inset_pass && self.surface.is_some();
+        // A copied frame asks for the picture of the surface when it is drawn: that waits for the
+        // last frame to go out.
         let copied = self.config.usage.contains(wgpu::TextureUsages::COPY_DST);
-        let capture_tex = if output.is_none() {
+        let mut output = None;
+        if on_screen && !copied {
+            output = self.acquire();
+            output.as_ref()?;
+        }
+        let capture_tex = if !on_screen {
             None
         } else if copied {
             let (w, h) = (self.config.width.max(1), self.config.height.max(1));
@@ -1793,7 +1906,7 @@ impl Renderer {
         // The texture that still holds the last frame.
         let picture = if inset_pass {
             None
-        } else if output.is_some() {
+        } else if on_screen {
             capture_tex.as_ref().filter(|_| copied)
         } else {
             self.offscreen_tex.as_ref()
@@ -1807,13 +1920,9 @@ impl Renderer {
         } else if let Some(ref out) = output {
             out.texture
                 .create_view(&wgpu::TextureViewDescriptor::default())
-        } else if let Some(ref off) = self.offscreen_tex {
-            off.create_view(&wgpu::TextureViewDescriptor::default())
         } else {
-            for id in &textures_to_free {
-                self.egui_renderer.free_texture(id);
-            }
-            return None;
+            let offscreen = self.offscreen_tex.as_ref()?;
+            offscreen.create_view(&wgpu::TextureViewDescriptor::default())
         };
 
         let mut encoder = self
@@ -1826,7 +1935,7 @@ impl Renderer {
             size_in_pixels: [self.config.width, self.config.height],
             pixels_per_point,
         };
-        let extra_cmds = if inset_pass {
+        let mut commands = if inset_pass {
             Vec::new()
         } else {
             self.egui_renderer.update_buffers(
@@ -1919,13 +2028,12 @@ impl Renderer {
         let kept = picture
             .as_ref()
             .filter(|_| self.picture_kept && self.bsp.has_map() && whole && !use_fsr && !use_rtx);
-        if let Some(picture) = kept
-            && let Some(msaa) = &self.msaa_color_view
-        {
+        let restore = kept.filter(|_| self.msaa_color_view.is_some());
+        if let Some(picture) = restore {
             self.last_picture
-                .restore(&self.device, &mut encoder, picture, msaa, self.msaa_samples);
+                .prepare(&self.device, picture, self.msaa_samples);
         }
-        let world_load = if kept.is_some() {
+        let world_load = if kept.is_some() && restore.is_none() {
             wgpu::LoadOp::Load
         } else {
             wgpu::LoadOp::Clear(wgpu::Color::BLACK)
@@ -2398,28 +2506,23 @@ impl Renderer {
                 })
             };
 
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("cs16_3d_world_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: world_color_view,
-                    depth_slice: None,
-                    resolve_target: world_resolve.filter(|_| !blend_light),
-                    ops: wgpu::Operations {
-                        load: world_load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: world_depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-
+            let target = (world_color_view, world_depth_view);
+            let resolve = world_resolve.filter(|_| !blend_light);
+            // A pass cannot read the picture it resolves into.
+            let apart = restore.is_some() && resolve.is_some();
+            if apart {
+                let mut pass = begin_world(&mut encoder, target, None, world_load);
+                self.last_picture.draw(&mut pass);
+            }
+            let load = if apart {
+                wgpu::LoadOp::Load
+            } else {
+                world_load
+            };
+            let mut pass = begin_world(&mut encoder, target, resolve, load);
+            if restore.is_some() && !apart {
+                self.last_picture.draw(&mut pass);
+            }
             if self.bsp.has_map() {
                 pass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
                 pass.set_scissor_rect(vx as u32, vy as u32, vw as u32, vh as u32);
@@ -2579,6 +2682,13 @@ impl Renderer {
                     }
                 }
             }
+            // The gun (hw.dll `0x10243150`). It keeps the world's depth, so what is less than about
+            // five units from the eye covers it.
+            if !use_rtx && let Some(gun) = &prepared_viewmodel {
+                pass.set_viewport(vx, vy, vw, vh, 0.0, VIEWMODEL_DEPTH);
+                pass.set_scissor_rect(vx as u32, vy as u32, vw as u32, vh as u32);
+                frame_stats.mdl_draw_calls += self.mdl_view.draw_counted(&mut pass, gun);
+            }
         }
 
         // 2b. Optional real-time GPU BVH ray-tracing & edge-stopping à-trous denoising pass (`r_rtx > 0`).
@@ -2630,9 +2740,10 @@ impl Renderer {
                 .execute(&self.queue, &mut encoder, rtx_dst_view, &rtx_params);
         }
 
-        // 3. The gun (hw.dll `0x10243150`). It keeps the world's depth, so what is less than about
-        // five units from the eye covers it.
-        if let Some(ref vm_pass_data) = prepared_viewmodel {
+        // 3. Ray tracing has the world, its depth too, in buffers of its own and wrote the picture
+        // after the world's pass: the gun comes on top of it.
+        #[cfg(feature = "rtx")]
+        if use_rtx && let Some(ref vm_pass_data) = prepared_viewmodel {
             let (vm_color_view, vm_resolve, vm_depth_view) = {
                 #[allow(unused_mut)]
                 let mut picked = None;
@@ -2648,11 +2759,6 @@ impl Renderer {
                     None => (&view, None, &self.depth_view),
                 })
             };
-            // Ray tracing has the world in buffers of its own.
-            #[cfg(feature = "rtx")]
-            let world_depth_elsewhere = use_rtx;
-            #[cfg(not(feature = "rtx"))]
-            let world_depth_elsewhere = false;
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("cs16_viewmodel_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2667,11 +2773,7 @@ impl Renderer {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: vm_depth_view,
                     depth_ops: Some(wgpu::Operations {
-                        load: if world_depth_elsewhere {
-                            wgpu::LoadOp::Clear(1.0)
-                        } else {
-                            wgpu::LoadOp::Load
-                        },
+                        load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
@@ -2683,7 +2785,10 @@ impl Renderer {
             frame_stats.mdl_draw_calls += self.mdl_view.draw_counted(&mut pass, vm_pass_data);
         }
 
-        if blend_light && let Some(blend) = &self.sample_blend {
+        // The samples are blended as the first thing of the HUD's pass where that draws into the
+        // same picture.
+        let mut blend_with_hud = false;
+        if blend_light && let Some(blend) = &mut self.sample_blend {
             #[allow(unused_mut)]
             let mut picked = None;
             if inset_pass {
@@ -2701,7 +2806,23 @@ impl Renderer {
             }
             if let (Some(frame), picture) = picked.unwrap_or((self.msaa_color_view.as_ref(), &view))
             {
-                blend.blend(&self.device, &mut encoder, frame, picture);
+                blend.prepare(&self.device, frame);
+                blend_with_hud = !inset_pass && *picture == view;
+                if !blend_with_hud {
+                    blend.draw(&mut encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("cs16_sample_blend_pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: picture,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        ..Default::default()
+                    }));
+                }
             }
         }
 
@@ -2734,41 +2855,33 @@ impl Renderer {
             self.last_frame_stats = frame_stats;
         }
 
-        // 3c. The engine's ScreenFade quad (after the world, before the HUD).
-        if !inset_pass && let Some(fade) = self.pending_fade {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("cs16_screen_fade_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                ..Default::default()
-            });
-            self.screen_fade.draw(&self.queue, &mut pass, fade);
-        }
-
-        // 4. VGUI2 / HUD / Console pass (egui)
+        // 4. What lies flat on the picture: the samples of the world blended, the engine's ScreenFade
+        // quad, then VGUI2, HUD and console (egui).
         if !inset_pass {
-            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("cs16_egui_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
+                        load: if blend_with_hud {
+                            wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+                        } else {
+                            wgpu::LoadOp::Load
+                        },
                         store: wgpu::StoreOp::Store,
                     },
                 })],
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
+            if blend_with_hud && let Some(blend) = &self.sample_blend {
+                blend.draw(&mut pass);
+            }
+            if let Some(fade) = self.pending_fade {
+                self.screen_fade.draw(&self.queue, &mut pass, fade);
+            }
             let mut pass_static = pass.forget_lifetime();
             self.egui_renderer
                 .render(&mut pass_static, egui_jobs, &screen_desc);
@@ -2776,6 +2889,26 @@ impl Renderer {
 
         if !inset_pass {
             self.picture_kept = picture.is_some();
+        }
+        if on_screen && copied {
+            commands.push(encoder.finish());
+            encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("cs16_show_encoder"),
+                });
+            output = self.acquire();
+            if output.is_none() {
+                // Without a submit the memory of what was written to the queue would pile up.
+                #[cfg(not(target_arch = "wasm32"))]
+                let queue_free = self.presenter.as_ref().is_none_or(|p| p.is_settled());
+                #[cfg(target_arch = "wasm32")]
+                let queue_free = true;
+                if queue_free {
+                    self.queue.submit(commands);
+                }
+                return None;
+            }
         }
 
         // Copy the finished frame's raw bytes into the surface texture.
@@ -2845,11 +2978,41 @@ impl Renderer {
         #[cfg(target_arch = "wasm32")]
         let _ = capture_tex;
 
-        self.queue.submit(
-            extra_cmds
-                .into_iter()
-                .chain(std::iter::once(encoder.finish())),
-        );
+        commands.push(encoder.finish());
+        #[cfg(not(target_arch = "wasm32"))]
+        let output = if staging.is_none()
+            && let Some(out) = output
+        {
+            let (queue, screen) = (self.queue.clone(), self.queue.clone());
+            let submit = move || {
+                queue.submit(commands);
+            };
+            let show = move || screen.present(out);
+            let until_next = self
+                .next_frame_at
+                .take()
+                .map(|at| at.saturating_duration_since(std::time::Instant::now()));
+            let overlap = present::may_overlap(until_next, self.config.present_mode, &self.timing);
+            if overlap && self.presenter.is_none() {
+                self.presenter = present::Presenter::new();
+            }
+            match &mut self.presenter {
+                Some(presenter) if overlap => presenter.run(submit, show),
+                _ => {
+                    let start = std::time::Instant::now();
+                    submit();
+                    show();
+                    self.timing.way_out = start.elapsed();
+                }
+            }
+            self.timing.given = Some(std::time::Instant::now());
+            None
+        } else {
+            self.queue.submit(commands);
+            output
+        };
+        #[cfg(target_arch = "wasm32")]
+        self.queue.submit(commands);
 
         #[cfg(not(target_arch = "wasm32"))]
         if let (Some((buf, w, h, padded_bpr)), Some(out_path)) = (staging, screenshot_path) {
@@ -2905,10 +3068,6 @@ impl Renderer {
 
         if let Some(out) = output {
             self.queue.present(out);
-        }
-
-        for id in &textures_to_free {
-            self.egui_renderer.free_texture(id);
         }
 
         Some(stats)

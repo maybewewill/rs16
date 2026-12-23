@@ -15,6 +15,7 @@ pub use super::speex_codec::speex_nb_frame_bytes;
 use super::speex_codec::{
     SPEEX_NB_FRAME_SAMPLES, SPEEX_NB_SAMPLE_RATE, SpeexNbDecoder, SpeexNbEncoder,
 };
+use super::voice_rate::VoiceRate;
 
 pub const VOICE_SAMPLE_RATE: u32 = 24_000;
 pub const VOICE_FRAME_SAMPLES: usize = 480; // 20 ms at 24 kHz
@@ -26,7 +27,9 @@ pub const STEAM_VOICE_TAG_OPUS_PLC: u8 = 0x06;
 pub const STEAM_VOICE_TAG_SAMPLE_RATE: u8 = 0x0B;
 pub const STEAM_VOICE_RESET_LEN: i16 = -1;
 pub const MAX_STEAM_SILENCE_SAMPLES: usize = 48_000;
-pub const DEFAULT_STEAM_VOICE_ID: u64 = 76_561_197_960_265_728;
+/// The id of Steam account 1. Steam's `DecompressVoice` refuses packets of account 0, and those of
+/// two players with one id garble each other: see [`VoiceManager::set_speaker`].
+pub const DEFAULT_STEAM_VOICE_ID: u64 = 76_561_197_960_265_729;
 
 /// Rate voice is played at.
 pub const VOICE_PLAY_RATE: u32 = 11_025;
@@ -479,33 +482,6 @@ pub fn parse_csvo_packet(packet: &[u8]) -> Option<(u16, u8, &[u8])> {
     Some((seq, tag, &packet[7..]))
 }
 
-/// 11025 Hz mono from whatever rate the voice codec decodes at: the mean over each output sample.
-#[derive(Debug, Clone, Default)]
-struct VoiceRate {
-    sum: f32,
-    filled: f32,
-}
-
-impl VoiceRate {
-    fn convert(&mut self, rate: u32, pcm: &[f32]) -> Vec<i16> {
-        let share = VOICE_PLAY_RATE as f32 / rate.max(1) as f32;
-        let mut out = Vec::with_capacity((pcm.len() as f32 * share) as usize + 1);
-        for &s in pcm {
-            let s = if s.is_finite() { s } else { 0.0 };
-            let mut rest = share;
-            while self.filled + rest >= 1.0 {
-                let part = 1.0 - self.filled;
-                out.push(((self.sum + s * part) * 32_768.0) as i16);
-                rest -= part;
-                (self.sum, self.filled) = (0.0, 0.0);
-            }
-            self.sum += s * rest;
-            self.filled += rest;
-        }
-        out
-    }
-}
-
 /// `voice_avggain`, `voice_maxgain` and `voice_scale` (with the player's own volume), read when
 /// a player starts to talk.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -591,7 +567,7 @@ impl VoiceReceiver {
     /// `Voice_AssignChannel` (hw.dll `0x10234ad0`).
     pub fn new(gain: VoiceGain) -> Self {
         Self {
-            rate: VoiceRate::default(),
+            rate: VoiceRate::new(VOICE_SAMPLE_RATE),
             gain: AutoGain::new(gain),
             pos: 0.999,
         }
@@ -789,8 +765,10 @@ impl VoiceManager {
         self.steam_id
     }
 
-    pub fn set_steam_id(&mut self, steam_id: u64) {
-        self.steam_id = steam_id;
+    /// The own player slot. Without a Steam account it makes the id the packets carry, which is
+    /// then valid and nobody else's on the server.
+    pub fn set_speaker(&mut self, slot: u8) {
+        self.steam_id = DEFAULT_STEAM_VOICE_ID + u64::from(slot);
     }
 
     /// Updates `-voicerecord` / `+voicerecord` state. When a transmission spurt ends in
@@ -1148,8 +1126,7 @@ impl VoiceManager {
     }
 
     /// Follows the frame numbers of a player: a lower one than expected starts the decoder anew,
-    /// after a gap at most ten lost frames are concealed. This is what the open ReVoice decoder
-    /// does with Steam's packets; Steam's own was not read.
+    /// after a gap at most ten lost frames are concealed. Steam's `DecompressVoice` does the same.
     fn follow_seq(&mut self, slot: u8, seq: u16, first: u16, rate: u32, opus: bool) -> Vec<f32> {
         let expected = self
             .expected
@@ -1556,24 +1533,6 @@ mod tests {
         max: 5.0,
         scale: 1.0,
     };
-
-    #[test]
-    fn voice_is_averaged_down_to_11025_hz() {
-        let mut v = VoiceRate::default();
-        let out: Vec<i16> = [0.25f32; 160]
-            .chunks(37)
-            .flat_map(|c| v.convert(16_000, c))
-            .collect();
-        assert_eq!(out.len(), 160 * 11_025 / 16_000);
-        assert!(out.iter().all(|&s| (s - 8_192).abs() <= 1), "{out:?}");
-        let up = VoiceRate::default().convert(8_000, &[0.25; 80]);
-        assert_eq!(up.len(), 80 * 11_025 / 8_000);
-        assert!(up.iter().all(|&s| (s - 8_192).abs() <= 1));
-        assert_eq!(
-            VoiceRate::default().convert(11_025, &[2.0, -2.0]),
-            [i16::MAX, i16::MIN]
-        );
-    }
 
     #[test]
     fn the_gain_takes_a_packet_as_a_whole() {

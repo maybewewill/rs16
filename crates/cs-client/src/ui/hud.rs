@@ -454,6 +454,8 @@ fn paint_half_covered_quad(
     tint: Color32,
 ) {
     let mut mesh = egui::Mesh::with_texture(tex);
+    mesh.reserve_vertices(9 * 4);
+    mesh.reserve_triangles(9 * 2);
     let nodes = |len: f32| [0.0, 1.0, len, len + 1.0];
     let (xs, ys) = (nodes(rect.width()), nodes(rect.height()));
     for (j, rows) in ys.windows(2).enumerate() {

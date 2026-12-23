@@ -64,6 +64,8 @@ pub(super) fn target_usage(device: &wgpu::Device) -> wgpu::TextureUsages {
 pub(super) struct SampleBlend {
     bind_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
+    /// The bind group of the last frame and the view it reads.
+    bind: Option<(wgpu::TextureView, wgpu::BindGroup)>,
 }
 
 impl SampleBlend {
@@ -118,18 +120,16 @@ impl SampleBlend {
         Some(Self {
             bind_layout,
             pipeline,
+            bind: None,
         })
     }
 
-    /// Fills `picture` with the four-sample `frame` of the same size.
-    pub(super) fn blend(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        frame: &wgpu::TextureView,
-        picture: &wgpu::TextureView,
-    ) {
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    /// Gets ready to blend the four-sample `frame`.
+    pub(super) fn prepare(&mut self, device: &wgpu::Device, frame: &wgpu::TextureView) {
+        if self.bind.as_ref().is_some_and(|(of, _)| of == frame) {
+            return;
+        }
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sample_blend_bg"),
             layout: &self.bind_layout,
             entries: &[wgpu::BindGroupEntry {
@@ -137,23 +137,16 @@ impl SampleBlend {
                 resource: wgpu::BindingResource::TextureView(frame),
             }],
         });
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("cs16_sample_blend_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: picture,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            ..Default::default()
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &bind, &[]);
-        pass.draw(0..3, 0..1);
+        self.bind = Some((frame.clone(), group));
+    }
+
+    /// Fills the target of `pass`, which has the size of the prepared frame, with its picture.
+    pub(super) fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if let Some((_, bind)) = &self.bind {
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
     }
 }
 
@@ -167,7 +160,7 @@ mod tests {
     /// Draws the bright colour into the samples of `mask` over the dark one and blends them.
     fn edge(renderer: &Renderer, dark: [u8; 3], bright: [u8; 3], mask: u64) -> [u8; 3] {
         let (device, queue) = (&renderer.device, &renderer.queue);
-        let blend = SampleBlend::new(device, FORMAT).expect("a backend that reads samples");
+        let mut blend = SampleBlend::new(device, FORMAT).expect("a backend that reads samples");
         let target = |samples, usage| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
@@ -261,7 +254,16 @@ mod tests {
             pass.set_pipeline(&pipeline);
             pass.draw(0..3, 0..1);
         }
-        blend.blend(device, &mut encoder, &view(&frame), &view(&picture));
+        blend.prepare(device, &view(&frame));
+        blend.draw(&mut encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view(&picture),
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations::default(),
+            })],
+            ..Default::default()
+        }));
         encoder.copy_texture_to_buffer(
             picture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
