@@ -645,9 +645,8 @@ impl GameDll for TestGame {
         }
         if argv.first().is_some_and(|c| c == "bigprint") {
             // Enough `svc_print` messages of `BIG_PRINT` to be sent as a fragmented stream.
-            let text = big_print();
-            for _ in 0..BIG_PRINT_COUNT {
-                eng.send(MsgDest::One(slot), &print_bytes(&text));
+            for i in 0..BIG_PRINT_COUNT {
+                eng.send(MsgDest::One(slot), &print_bytes(&big_print(i)));
             }
         }
         if argv.first().is_some_and(|c| c == "biginfo") {
@@ -681,12 +680,14 @@ impl GameDll for TestGame {
         self.usercmd_msecs.push(cmd.msec);
         self.usercmd_cmds.push(cmd.clone());
         if self.flood_per_usercmd > 0 {
-            // `svc_nop` bytes.
-            send_chunked(
-                eng,
-                MsgDest::One(slot),
-                &vec![svc::NOP; self.flood_per_usercmd],
-            );
+            let mut left = self.flood_per_usercmd;
+            while left > 2 {
+                // Each byte counts: the opcode, the text, its end.
+                let n = (left - 2).min(400);
+                let seed = self.usercmd_msecs.len() * 5 + left / 400;
+                eng.send(MsgDest::One(slot), &print_bytes(&noise_text(n, seed)));
+                left -= n + 2;
+            }
         }
         let id = eng.client_edict(slot);
         if let Some(vars) = eng.ent_mut(id) {
@@ -916,9 +917,21 @@ pub const DEACTIVATE_PRINT: &str = "old map\n";
 /// `svc_print` messages `client_command("bigprint")` writes, each of [`big_print`].
 pub const BIG_PRINT_COUNT: usize = 40;
 
-/// Text of the `svc_print` messages `client_command("bigprint")` writes: 400 bytes.
-pub fn big_print() -> String {
-    format!("{}\n", "b".repeat(399))
+/// Text of the `svc_print` message `i` that `client_command("bigprint")` writes: 400 bytes.
+pub fn big_print(i: usize) -> String {
+    format!("{}\n", noise_text(399, i))
+}
+
+/// `len` letters and digits in no order: packing makes them little shorter.
+pub fn noise_text(len: usize, seed: usize) -> String {
+    let mut x = 0x9e37_79b9_u32 ^ (seed as u32 + 1).wrapping_mul(0x0100_0193);
+    let next = |_| {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        char::from(b'0' + ((x >> 8) % 75) as u8)
+    };
+    (0..len).map(next).collect()
 }
 
 /// Text of the `svc_print` that `print_to_joiner_on_put_in_server` sends to the joiner.

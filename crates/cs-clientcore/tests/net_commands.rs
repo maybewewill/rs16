@@ -135,8 +135,8 @@ fn prediction_stops_after_61_unanswered_commands_and_stays_there() {
     let mut l = Loop::new(map, world);
     let mut chan = NetChan::new(FRAGMENT_S2C_MAX_SIZE);
     let cmd = || walk(10, IN_FORWARD, 250.0, 0.0, 90.0);
-    // An odd number: the server answers not every command, and here it answered the last one.
-    for _ in 0..41 {
+    // An even number: the server answers not every command, and here it answered the last one.
+    for _ in 0..42 {
         l.step(Some(cmd()));
     }
     // From here on the server does not run; its last answer is read in the first frame.

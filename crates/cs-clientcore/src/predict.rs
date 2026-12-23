@@ -1924,34 +1924,45 @@ pub fn build_physents(
         let Some(fe) = frame.entity(pose.number) else {
             continue;
         };
-        let state = &fe.state;
-        if state.modelindex == 0 || state.solid == SOLID_NOT {
-            // Not present, or a dead body.
-            continue;
-        }
-        let hull = usize::from(state.usehull).min(PM_PLAYER_MINS.len() - 1);
-        if out.num_physents() < MAX_PHYSENTS {
-            out.push_physent(PhysEnt {
-                view: PhysEntView {
-                    info: i32::from(pose.number),
-                    player: i32::from(pose.number),
-                    origin: pose.origin,
-                    angles: pose.angles,
-                    mins: PM_PLAYER_MINS[hull],
-                    maxs: PM_PLAYER_MAXS[hull],
-                    solid: i32::from(state.solid),
-                    skin: 0,
-                    rendermode: 0,
-                    movetype: i32::from(state.movetype),
-                    is_brush_model: false,
-                    model_mins: Vec3::ZERO,
-                    model_maxs: Vec3::ZERO,
-                },
-                model: PhysModel::None,
-            });
+        if out.num_physents() < MAX_PHYSENTS
+            && let Some(player) = solid_player(pose.number, &fe.state, pose.origin, pose.angles)
+        {
+            out.push_physent(player);
         }
     }
     out
+}
+
+/// `CL_SetSolidPlayers` (`0x101a0450`) for one player: the hull it stands or ducks in where it is
+/// drawn, `None` when it is not present or a dead body.
+pub fn solid_player(
+    number: u16,
+    state: &GoldSrcEntityState,
+    origin: Vec3,
+    angles: Vec3,
+) -> Option<PhysEnt> {
+    if state.modelindex == 0 || state.solid == SOLID_NOT {
+        return None;
+    }
+    let hull = usize::from(state.usehull).min(PM_PLAYER_MINS.len() - 1);
+    Some(PhysEnt {
+        view: PhysEntView {
+            info: i32::from(number),
+            player: i32::from(number),
+            origin,
+            angles,
+            mins: PM_PLAYER_MINS[hull],
+            maxs: PM_PLAYER_MAXS[hull],
+            solid: i32::from(state.solid),
+            skin: 0,
+            rendermode: 0,
+            movetype: i32::from(state.movetype),
+            is_brush_model: false,
+            model_mins: Vec3::ZERO,
+            model_maxs: Vec3::ZERO,
+        },
+        model: PhysModel::None,
+    })
 }
 
 /// The world as the movement sees it: the physents of the frame and the callbacks.

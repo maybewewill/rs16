@@ -827,10 +827,11 @@ mod tests {
             kinds,
             [
                 "oob:challenge",
-                "svc_newusermsg:Money",
-                "svc_newusermsg:RoundTime",
-                "svc_newusermsg:HideWeapon",
+                // The newest registration goes first, as in the original.
                 "svc_newusermsg:ResetHUD",
+                "svc_newusermsg:HideWeapon",
+                "svc_newusermsg:RoundTime",
+                "svc_newusermsg:Money",
                 "usermsg:Money",
                 "svc_stufftext",
                 "clc_stringcmd",

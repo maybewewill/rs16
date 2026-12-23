@@ -997,30 +997,27 @@ pub(crate) fn put_in_server(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8
     g.players[index] = Some(player);
     let id = eng.client_edict(slot);
     spawn_on_connect(g, eng, slot);
+    // Everyone is told the model of a player on no team, whatever its own settings say
+    // (recorded on HLDS: `model` is `urban` from the first `svc_updateuserinfo` after the join).
+    eng.set_client_key(slot, "model", model_name(Team::Unassigned, 0));
     let (origin, angles, view_ofs) = match view {
         Some((origin, angles)) => (origin, angles, Vec3::ZERO),
         None => {
-            let (origin, angles) =
-                match select_join_spawn_point(g, eng, id, SpawnTeam::CounterTerrorist) {
-                    Some(spot) => {
-                        let v = eng.ent(spot);
-                        (
-                            v.map_or(Vec3::ZERO, |v| v.origin) + Vec3::new(0.0, 0.0, 1.0),
-                            v.map_or(Vec3::ZERO, |v| v.angles),
-                        )
-                    }
-                    None => (Vec3::new(0.0, 0.0, 1.0), Vec3::ZERO),
-                };
-            (origin, angles, Vec3::new(0.0, 0.0, VEC_VIEW))
+            let spot = select_join_spawn_point(g, eng, id, SpawnTeam::CounterTerrorist);
+            let origin = spot
+                .and_then(|s| eng.ent(s))
+                .map_or(Vec3::ZERO, |v| v.origin);
+            (
+                origin + Vec3::new(0.0, 0.0, 1.0),
+                g.view_forward,
+                Vec3::new(0.0, 0.0, VEC_VIEW),
+            )
         }
     };
     let Some(v) = eng.ent_mut(id) else {
         return;
     };
     v.origin = origin;
-    // KNOWN GAP (accepted): the golden capture of HLDS shows zero `angles` for the pre-join
-    // player in its first entity states, though the source sets the camera's angles here (as
-    // this does); what zeroes them there was not found. Ours show the camera's angles.
     v.angles = angles;
     // The camera's `v_angle` is its angles; the spawn point's path leaves it zero.
     v.v_angle = if intro_view { angles } else { Vec3::ZERO };
@@ -1210,22 +1207,6 @@ pub(crate) fn spawn(
     let is_vip = g.players[index].as_ref().is_some_and(|p| p.is_vip);
     let id = eng.client_edict(slot);
     set_player_classname(eng, slot);
-    // `GetPlayerSpawnSpot`.
-    let spot = if is_vip {
-        crate::world::select_vip_spawn_point(g, eng, id)
-    } else {
-        select_spawn_point(g, eng, id, spawn_team)
-    };
-    let (origin, angles) = match spot {
-        Some(spot) => {
-            let v = eng.ent(spot);
-            (
-                v.map_or(Vec3::ZERO, |v| v.origin) + Vec3::new(0.0, 0.0, 1.0),
-                v.map_or(Vec3::ZERO, |v| v.angles),
-            )
-        }
-        None => (Vec3::new(0.0, 0.0, 1.0), Vec3::ZERO),
-    };
     let time = eng.time();
     let freeze = g.rules.is_freeze_period();
     let Some(p) = g.players[index].as_mut() else {
@@ -1356,12 +1337,6 @@ pub(crate) fn spawn(
         v.gravity = 1.0;
         v.fov = f32::from(weapon_core::DEFAULT_FOV);
         v.gamestate = shield_state;
-        v.origin = origin;
-        v.v_angle = Vec3::ZERO;
-        v.velocity = Vec3::ZERO;
-        v.angles = angles;
-        v.punchangle = Vec3::ZERO;
-        v.fixangle = 1;
         v.iuser1 = 0;
         v.iuser2 = 0;
         v.iuser3 = 0;
@@ -1372,6 +1347,31 @@ pub(crate) fn spawn(
         v.fuser1 = 0.0;
         v.fuser2 = 0.0;
         v.fuser3 = 0.0;
+    }
+    // `GetPlayerSpawnSpot` (mp.dll `0x100a05f5`): only now, when the player counts as alive. Who
+    // stands on a point that everybody needs dies here, and that death asks who has won.
+    let spot = if is_vip {
+        crate::world::select_vip_spawn_point(g, eng, id)
+    } else {
+        select_spawn_point(g, eng, id, spawn_team)
+    };
+    let (origin, angles) = match spot {
+        Some(spot) => {
+            let v = eng.ent(spot);
+            (
+                v.map_or(Vec3::ZERO, |v| v.origin) + Vec3::new(0.0, 0.0, 1.0),
+                v.map_or(Vec3::ZERO, |v| v.angles),
+            )
+        }
+        None => (Vec3::new(0.0, 0.0, 1.0), Vec3::ZERO),
+    };
+    if let Some(v) = eng.ent_mut(id) {
+        v.origin = origin;
+        v.v_angle = Vec3::ZERO;
+        v.velocity = Vec3::ZERO;
+        v.angles = angles;
+        v.punchangle = Vec3::ZERO;
+        v.fixangle = 1;
     }
     eng.set_size(id, HULL_MIN, HULL_MAX);
     eng.set_origin(id, origin);

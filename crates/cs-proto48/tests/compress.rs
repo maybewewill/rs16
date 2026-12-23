@@ -1,7 +1,9 @@
-//! BZ2 fragment-stream decompression (`compress.rs`) and its use by `NetChan`.
+//! BZ2 packing of fragment streams (`compress.rs`) and its use by `NetChan`.
 
 use cs_proto48::bitbuf::{MsgWriter, ProtoError};
-use cs_proto48::compress::{decompress_stream, decompress_stream_default};
+use cs_proto48::compress::{
+    compress_bz2, compress_stream, decompress_stream, decompress_stream_default,
+};
 use cs_proto48::crypto::com_munge2;
 use cs_proto48::netchan::{NetChan, make_frag_id};
 
@@ -95,6 +97,68 @@ fn compressed_stream_past_the_channel_limit_is_refused() {
         .unwrap()
         .unwrap();
     assert_eq!(inc.payload[0], 7);
+}
+
+/// Sends everything `server` has queued to `client`; the normal streams that arrived complete, and
+/// how many pieces went over the wire.
+fn deliver(server: &mut NetChan, client: &mut NetChan) -> (Vec<Vec<u8>>, usize) {
+    let (mut streams, mut pieces) = (Vec::new(), 0);
+    while server.has_pending_reliable() {
+        let expected = server.next_packet_reliable_len();
+        let pkt = server.build_packet(&[]);
+        assert_eq!(pkt.len(), expected.max(16));
+        pieces += usize::from(pkt[3] & 0x40 != 0);
+        let inc = client.process_packet(&pkt).unwrap().unwrap();
+        streams.extend(inc.completed_normal_stream);
+        let ack = client.build_packet(&[]);
+        let _ = server.process_packet(&ack).unwrap();
+        assert!(pieces < 1000);
+    }
+    (streams, pieces)
+}
+
+/// `Netchan_CreateFragments` (hw.dll `0x101dbdb0`): what was written before goes out first and on
+/// its own, both are packed, and the receiver gets the plain bytes.
+#[test]
+fn fragmented_messages_are_packed() {
+    let mut server = NetChan::new(1024);
+    let mut client = NetChan::new(1024);
+    let text = b"\"\\name\\player\\model\\urban\" ".repeat(400);
+    server.write_reliable(b"before");
+    server.create_fragments(&text);
+    assert_eq!(
+        deliver(&mut server, &mut client),
+        (vec![b"before".to_vec(), text.clone()], 2)
+    );
+
+    // Bytes that do not pack go as they are.
+    let mut x = 1u32;
+    let noise: Vec<u8> = std::iter::repeat_with(|| {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (x >> 24) as u8
+    })
+    .take(3000)
+    .collect();
+    assert_eq!(compress_stream(&noise), noise);
+    server.create_fragments(&noise);
+    assert_eq!(deliver(&mut server, &mut client), (vec![noise], 3));
+
+    // So does an oversized queue of ordinary reliable messages.
+    server.write_reliable(&text);
+    assert_eq!(deliver(&mut server, &mut client), (vec![text], 1));
+}
+
+#[test]
+fn packing_keeps_to_the_limit_and_does_not_pack_twice() {
+    let text = b"abcabcabc".repeat(100);
+    let body = compress_bz2(&text, text.len()).unwrap();
+    assert_eq!(compress_bz2(&text, body.len()), Some(body.clone()));
+    assert_eq!(compress_bz2(&text, body.len() - 1), None);
+    assert_eq!(compress_bz2(b"", 10), None);
+    let packed = compress_stream(&text).into_owned();
+    assert_eq!(packed, [b"BZ2\0".as_slice(), &body].concat());
+    assert_eq!(compress_stream(&packed), packed);
+    assert_eq!(decompress_stream_default(&packed).unwrap(), text);
 }
 
 #[test]

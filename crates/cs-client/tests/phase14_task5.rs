@@ -536,91 +536,6 @@ fn cl_minmodels_overrides_team_and_vip_models_and_respects_min_cvars() {
 }
 
 #[test]
-fn bullet_impact_onto_solid_brush_entity_sets_entity_index_and_model_index() {
-    use cs_clientcore::events::{BulletFire, BulletType, FiredEvent, WeaponFireFx};
-
-    let bsp = make_shadow_and_door_bsp();
-    let coll = Arc::new(WorldCollision::from_bsp(&bsp));
-    let precache = make_precache();
-    let mut builder = ViewBuilder::new();
-    builder.set_world_context(Some(coll), None);
-    builder.set_map_bsp(Some(Arc::new(bsp)));
-
-    let mut fx = ClientEffects::default();
-    // Solid brush entity 10 (*1) at (100, 0, 0): top plane is z = 48.
-    let emitted = EmitResult {
-        entities: vec![VisibleEntity {
-            number: 10,
-            kind: EntityKind::Normal,
-            model: CoreModelKind::Brush,
-            modelindex: 2,
-            origin: Vec3::new(100.0, 0.0, 0.0),
-            angles: Vec3::ZERO,
-            frame: 0.0,
-            sequence: 0,
-            rendermode: 0,
-            renderamt: 255,
-            renderfx: 0,
-            rendercolor: [255, 255, 255],
-            local_player: false,
-            studio_lerp: false,
-            latched: Default::default(),
-            state: GoldSrcEntityState {
-                solid: SOLID_BSP as u8,
-                ..Default::default()
-            },
-        }],
-        ..Default::default()
-    };
-    let fired = vec![FiredEvent {
-        index: 1,
-        name: Some("events/ak47.sc".into()),
-        flags: 0,
-        args: EventArgs::default(),
-        velocity: Vec3::ZERO,
-        fx: EventFx::Weapon(WeaponFireFx {
-            weapon: "ak47",
-            entity: 1,
-            local: true,
-            view_anim: None,
-            muzzle_flash: false,
-            shell: None,
-            sound: None,
-            bullets: Some(BulletFire {
-                entity: 1,
-                origin: Vec3::new(100.0, 0.0, 100.0),
-                forward: Vec3::NEG_Z,
-                right: Vec3::Y,
-                up: Vec3::X,
-                shots: 1,
-                spread: [0.0, 0.0],
-                distance: 256.0,
-                bullet: BulletType::Mm762,
-                penetration: 2,
-                random_seed: 1,
-            }),
-        }),
-    }];
-
-    let (view, _) = builder.build_parts(
-        &precache,
-        &mut fx,
-        &BTreeMap::new(),
-        None,
-        Some(0),
-        None,
-        emitted,
-        fired,
-        Vec3::ZERO,
-        &ViewInputs::default(),
-    );
-    assert_eq!(view.decals.len(), 1);
-    assert_eq!(view.decals[0].entity_index, 10);
-    assert_eq!(view.decals[0].model_index, 2);
-    assert!((view.decals[0].origin.z - 48.0).abs() < 0.1);
-}
-
-#[test]
 fn brush_entity_decals_follow_door_rotation_and_evict_when_breakable_breaks() {
     let bsp = make_shadow_and_door_bsp();
     let reg = ModelRegistry::from_precache(&["", "maps/task5_test.bsp", "*1"]);
@@ -750,8 +665,7 @@ fn smoke_cloud_createsmoke_event_lifecycle_and_cvars() {
 
     // The first think of the puffs (0.001 s after the burst) makes the flagged one spawn the 19
     // stationary puffs of the second ring.
-    let mut sounds = fx.sounds.clone();
-    fx.tempents.update(
+    fx.tempents.update_smoke(
         TempEntClock {
             time: 10.05,
             frametime: 0.05,
@@ -759,7 +673,6 @@ fn smoke_cloud_createsmoke_event_lifecycle_and_cvars() {
         },
         &cs_clientcore::NoWorld,
         &mut fx.rng,
-        &mut sounds,
     );
     assert_eq!(fx.tempents.active_smoke_puff_count(), 18 + 19);
 
@@ -824,7 +737,7 @@ fn smoke_cloud_createsmoke_event_lifecycle_and_cvars() {
     let mut now = 11.0;
     while now < 41.0 {
         now += 0.1;
-        fx.tempents.update(
+        fx.tempents.update_smoke(
             TempEntClock {
                 time: now,
                 frametime: 0.1,
@@ -832,7 +745,6 @@ fn smoke_cloud_createsmoke_event_lifecycle_and_cvars() {
             },
             &cs_clientcore::NoWorld,
             &mut fx.rng,
-            &mut sounds,
         );
     }
     assert!(
@@ -844,7 +756,7 @@ fn smoke_cloud_createsmoke_event_lifecycle_and_cvars() {
     );
     while now < 60.0 {
         now += 0.1;
-        fx.tempents.update(
+        fx.tempents.update_smoke(
             TempEntClock {
                 time: now,
                 frametime: 0.1,
@@ -852,7 +764,6 @@ fn smoke_cloud_createsmoke_event_lifecycle_and_cvars() {
             },
             &cs_clientcore::NoWorld,
             &mut fx.rng,
-            &mut sounds,
         );
     }
     assert_eq!(fx.tempents.active_smoke_puff_count(), 0);

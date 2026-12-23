@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use cs_assets::hpak::{HpakArchive, HpakResource, validate_spray_wad};
 use cs_proto48::bitbuf::{MsgReader, MsgWriter};
-use cs_proto48::compress::decompress_stream;
+use cs_proto48::compress::{compress_bz2, decompress_stream};
 use cs_proto48::crypto::{com_munge, com_unmunge, md5_digest, md5_digest_hex};
 use cs_proto48::messages::{
     CustomizationMsg, ResourceEntry, write_svc_customization, write_svc_filetxferfailed,
@@ -547,8 +547,47 @@ impl CustomizationStore {
 
 /// Maximum size of a client-uploaded custom decal spray (GoldSrc `tempdecal.wad` limit).
 pub const MAX_CUSTOM_SPRAY_BYTES: usize = 65536;
-/// Maximum file size served via NetChan `dlfile`.
+/// Maximum file size served via NetChan `dlfile`, whatever `sv_filetransfermaxsize` allows.
 pub const MAX_SERVER_DLFILE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Bytes [`PackedFiles`] keeps before it starts over.
+const MAX_PACKED_BYTES: usize = 64 * 1024 * 1024;
+
+/// The bzip2 bodies of the files sent so far, so that each is packed once. The original keeps
+/// them on disk as `NAME.ztmp` next to the file.
+#[derive(Default)]
+pub(crate) struct PackedFiles {
+    /// Per path: a hash of the file it was made from, and the body where packing helped.
+    files: std::collections::HashMap<String, (u64, Option<Vec<u8>>)>,
+    held: usize,
+}
+
+impl PackedFiles {
+    /// The packed form of `bytes`, the contents of the file `path`; `None` when it is not
+    /// smaller.
+    fn get(&mut self, path: &str, bytes: &[u8]) -> Option<Vec<u8>> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        let hash = hasher.finish();
+        if let Some((of, packed)) = self.files.get(path)
+            && *of == hash
+        {
+            return packed.clone();
+        }
+        let packed = compress_bz2(bytes, bytes.len());
+        let len = packed.as_ref().map_or(0, Vec::len);
+        if self.held + len > MAX_PACKED_BYTES {
+            self.files.clear();
+            self.held = 0;
+        }
+        self.held += len;
+        if let Some((_, Some(old))) = self.files.insert(path.to_string(), (hash, packed.clone())) {
+            self.held -= old.len();
+        }
+        packed
+    }
+}
 
 impl<G: GameDll> Server<G> {
     /// The installed file provider, if any.
@@ -745,7 +784,7 @@ impl<G: GameDll> Server<G> {
         let client = &mut self.clients[index];
         client.expected_consistency = consistency;
         client.consistency_verified = client.expected_consistency.is_empty();
-        client.chan.write_reliable(w.as_slice());
+        client.chan.create_fragments(w.as_slice());
         client.state = ClientState::Signon(SignonStage::AwaitSpawn);
     }
 
@@ -778,15 +817,32 @@ impl<G: GameDll> Server<G> {
         } else {
             None
         };
-        let Some(bytes) = payload.filter(|b| !b.is_empty() && b.len() <= MAX_SERVER_DLFILE_BYTES)
-        else {
+        let Some(bytes) = payload.filter(|b| !b.is_empty()) else {
             send_failed(self);
             return;
         };
-        if !self.clients[usize::from(slot)]
-            .chan
-            .create_file_fragments(path, &bytes, false)
-        {
+        // `Netchan_CreateFileFragments` (hw.dll `0x101db790`) looks at the size of files only;
+        // a customization is sent from memory and packed whatever the cvar says.
+        let packed = if path.starts_with("!MD5") {
+            compress_bz2(&bytes, bytes.len())
+        } else {
+            let max = f64::from(self.cvars.get_f32("sv_filetransfermaxsize"));
+            if bytes.len() as f64 > max || bytes.len() > MAX_SERVER_DLFILE_BYTES {
+                tracing::warn!(slot, path, len = bytes.len(), "file is too big to transfer");
+                send_failed(self);
+                return;
+            }
+            if self.cvars.get_f32("sv_filetransfercompression") != 0.0 {
+                self.packed_files.get(path, &bytes)
+            } else {
+                None
+            }
+        };
+        if !self.clients[usize::from(slot)].chan.create_file_fragments(
+            path,
+            &bytes,
+            packed.as_deref(),
+        ) {
             send_failed(self);
         }
     }
@@ -1226,10 +1282,8 @@ fn parse_uploaded_customization(stream: &[u8], max_bytes: usize) -> Option<(Stri
         let mut framed = b"BZ2\0".to_vec();
         framed.extend_from_slice(body);
         decompress_stream(&framed, declared).ok()?
-    } else if compressor.is_empty() {
-        body.to_vec()
     } else {
-        return None;
+        body.to_vec()
     };
     (data.len() == declared).then_some((name, data))
 }
@@ -1455,6 +1509,73 @@ mod tests {
         srv.handle_dlfile(0, &["dlfile".into(), "models/missing.mdl".into()]);
         assert!(srv.clients[0].chan.pending_reliable_bytes() > 0);
         srv.handle_dlfile(0, &["dlfile".into(), "../server.cfg".into()]);
+    }
+
+    /// The file stream slot 0 is sent, as its client receives it.
+    fn delivered_file(srv: &mut Server<EmptyGame>) -> Vec<u8> {
+        use cs_proto48::netchan::{FRAGMENT_C2S_SIZE, NetChan};
+        let mut client = NetChan::new(FRAGMENT_C2S_SIZE);
+        for _ in 0..200 {
+            let pkt = srv.clients[0].chan.build_packet(&[]);
+            let file = client
+                .process_packet(&pkt)
+                .unwrap()
+                .and_then(|inc| inc.completed_file_stream);
+            if let Some(file) = file {
+                return file;
+            }
+            let ack = client.build_packet(&[]);
+            srv.clients[0].chan.process_packet(&ack).unwrap();
+        }
+        panic!("the file did not arrive");
+    }
+
+    #[test]
+    fn files_go_out_packed_as_the_two_cvars_say() {
+        // `Netchan_CreateFileFragments` (hw.dll `0x101db790`).
+        let text = b"the same line again\n".repeat(500);
+        let request = |compression: &str, max: &str| {
+            let mut srv = dummy_server();
+            let files = BTreeMap::from([("models/big.mdl".to_string(), text.clone())]);
+            srv.set_file_provider(Box::new(MapFiles(files)));
+            srv.cvars.set("sv_filetransfercompression", compression);
+            srv.cvars.set("sv_filetransfermaxsize", max);
+            connect_slot0(&mut srv);
+            srv.handle_dlfile(0, &["dlfile".into(), "models/big.mdl".into()]);
+            srv
+        };
+        let header = |word: &[u8]| {
+            let mut h = b"models/big.mdl\0".to_vec();
+            h.extend_from_slice(word);
+            h.push(0);
+            h.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            h
+        };
+
+        let mut srv = request("1", "10485760");
+        let packed = delivered_file(&mut srv);
+        let body = packed
+            .strip_prefix(header(b"bz2").as_slice())
+            .expect("packed");
+        assert!(body.len() < text.len() / 10);
+        let framed = [b"BZ2\0", body].concat();
+        assert_eq!(decompress_stream(&framed, text.len()).unwrap(), text);
+        // Asked for again, the kept body goes out.
+        assert_eq!(
+            srv.packed_files.get("models/big.mdl", &text).as_deref(),
+            Some(body)
+        );
+        assert_eq!(srv.packed_files.held, body.len());
+
+        let plain = delivered_file(&mut request("0", "10485760"));
+        assert_eq!(plain, [header(b"uncompressed"), text.clone()].concat());
+
+        // One byte over the limit is refused, the limit itself is not.
+        for (max, sent) in [(text.len(), true), (text.len() - 1, false)] {
+            let srv = request("1", &max.to_string());
+            let chan = &srv.clients[0].chan;
+            assert_eq!(chan.is_file_transfer_active("models/big.mdl"), sent);
+        }
     }
 
     #[test]

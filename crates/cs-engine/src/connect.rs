@@ -422,10 +422,6 @@ impl<G: GameDll> Server<G> {
         };
         self.clients[index] = Client::connected(from, self.next_userid, self.real_time);
         self.clients[index].auth_id = auth_id;
-        if let Some(entry) = self.last_userinfo_hash.get_mut(index) {
-            entry.0.clear();
-            entry.1 = -100.0;
-        }
         self.logger.log(
             self.real_time,
             &format!(

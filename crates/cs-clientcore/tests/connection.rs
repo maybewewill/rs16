@@ -399,7 +399,7 @@ fn a_hostile_server_cannot_make_the_client_store_files() {
     assert_eq!(string_cmds(&reply), vec!["dlfile models/wanted.mdl"]);
 
     // Names never requested, unsafe names, customizations, a wrong declared size, a size of
-    // zero, a compressor nobody offered.
+    // zero, a packed body that is none.
     for (name, compressor, size, data) in [
         ("models/unrequested.mdl", "", 3, &b"abc"[..]),
         ("!MD5abcdef", "", 3, b"abc"),
@@ -410,7 +410,7 @@ fn a_hostile_server_cannot_make_the_client_store_files() {
         ("../models/wanted.mdl", "", 3, b"abc"),
         ("models/wanted.mdl", "", 99, b"abc"),
         ("models/wanted.mdl", "", 0, b""),
-        ("models/wanted.mdl", "lzss", 3, b"abc"),
+        ("models/wanted.mdl", "bz2", 3, b"abc"),
     ] {
         deliver_file(
             &mut server,

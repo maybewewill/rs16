@@ -49,20 +49,13 @@ impl InfoString {
             .map(|(_, v)| v.as_str())
     }
 
+    /// `Info_SetValueForStarKey` (hw.dll `0x101d5260`): the key is taken out and written again at
+    /// the end, so a changed key becomes the last one; an empty value only takes it out.
     pub fn set(&mut self, key: impl Into<String>, value: impl Into<String>) {
         let key = key.into();
         let value = value.into();
-        if value.is_empty() {
-            self.remove(&key);
-            return;
-        }
-        if let Some((_, existing)) = self
-            .entries
-            .iter_mut()
-            .find(|(k, _)| k.eq_ignore_ascii_case(&key))
-        {
-            *existing = value;
-        } else {
+        self.remove(&key);
+        if !value.is_empty() {
             self.entries.push((key, value));
         }
     }
@@ -108,5 +101,14 @@ mod tests {
         info.set("_cl_autowepswitch", "1");
         info.remove_prefixed('_');
         assert_eq!(info.get("_cl_autowepswitch"), None);
+    }
+
+    #[test]
+    fn a_changed_key_becomes_the_last_one() {
+        let mut info = InfoString::parse(r"\model\gordon\topcolor\0\name\A");
+        info.set("model", "urban");
+        assert_eq!(info.to_wire_string(), r"\topcolor\0\name\A\model\urban");
+        info.set("Topcolor", "");
+        assert_eq!(info.to_wire_string(), r"\name\A\model\urban");
     }
 }

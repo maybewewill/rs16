@@ -1844,8 +1844,11 @@ pub fn write_svc_serverinfo(w: &mut MsgWriter, info: &ServerInfoMsg) {
     w.write_u8(u8::from(info.vac_secure));
 }
 
+/// The descriptions stand in a list that grows at its head (hw.dll `0x1020ddb0`): the last of
+/// `delta.lst` goes first.
 pub fn write_svc_deltadescriptions(w: &mut MsgWriter, reg: &DeltaRegistry) {
-    for schema in reg.iter() {
+    let schemas: Vec<_> = reg.iter().collect();
+    for schema in schemas.into_iter().rev() {
         w.write_u8(svc::DELTADESCRIPTION);
         write_delta_description(w, schema);
     }
@@ -1881,8 +1884,11 @@ pub fn write_svc_newmovevars(w: &mut MsgWriter, mv: &MoveVarsMsg) {
     w.write_str(&mv.sky_name);
 }
 
+/// The messages stand in a list that grows at its head (hw.dll `0x1020e0d0`): the last one
+/// registered goes first.
 pub fn write_svc_userregs(w: &mut MsgWriter, reg: &UserMsgRegistry) {
-    for desc in reg.iter() {
+    let messages: Vec<_> = reg.iter().collect();
+    for desc in messages.into_iter().rev() {
         w.write_u8(svc::NEWUSERMSG);
         w.write_u8(desc.id);
         w.write_i8(desc.size);

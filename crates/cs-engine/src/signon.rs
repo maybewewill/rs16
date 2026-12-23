@@ -12,8 +12,8 @@ use cs_proto48::messages::{
     write_svc_lightstyle, write_svc_newmovevars, write_svc_print,
     write_svc_resourcelist_with_consistency, write_svc_resourcerequest, write_svc_sendextrainfo,
     write_svc_serverinfo, write_svc_setangle, write_svc_setview, write_svc_signonnum,
-    write_svc_spawnbaseline_encoded, write_svc_time, write_svc_updateuserinfo, write_svc_userregs,
-    write_svc_voiceinit,
+    write_svc_spawnbaseline_encoded, write_svc_stufftext, write_svc_time, write_svc_updateuserinfo,
+    write_svc_userregs, write_svc_voiceinit,
 };
 use cs_proto48::usermsg::UserMsgRegistry;
 use glam::Vec3;
@@ -190,8 +190,9 @@ fn write_userinfos(w: &mut MsgWriter, userinfos: &[UserInfoEntry]) {
     }
 }
 
-/// Answer to `new`: banner, server info, extra info, delta descriptions, movement variables,
-/// CD track, view entity, user message registrations and the userinfo of `userinfos`.
+/// Answer to `new` (hw.dll `0x1020c530`): banner, server info, extra info, delta descriptions,
+/// movement variables, CD track, view entity, user message registrations, the server info string
+/// and the two switches of the client, and the userinfo of `userinfos`.
 #[allow(clippy::too_many_arguments)] // one writer per sign-on message group
 pub(crate) fn write_new_stage(
     w: &mut MsgWriter,
@@ -201,18 +202,47 @@ pub(crate) fn write_new_stage(
     move_vars: &MoveVarsMsg,
     cd_track: i32,
     usermsgs: &UserMsgRegistry,
+    switches: ClientSwitches,
     userinfos: &[UserInfoEntry],
 ) {
     write_svc_print(w, &banner(build, info.spawn_count));
     write_svc_serverinfo(w, info);
-    write_svc_sendextrainfo(w, "", false);
+    write_svc_sendextrainfo(w, "", switches.cheats);
     write_svc_deltadescriptions(w, deltas);
     write_svc_newmovevars(w, move_vars);
     // `svc_cdtrack` with `gpGlobals->cdAudioTrack` for the track and for the loop (hw.dll `0x1020DDB0`).
     write_svc_cdtrack(w, cd_track as i8, cd_track as i8);
     write_svc_setview(w, u16::from(info.player_slot) + 1);
     write_svc_userregs(w, usermsgs);
+    let game_dir = &info.game_dir;
+    write_svc_stufftext(w, &format!("fullserverinfo \"\\*gamedir\\{game_dir}\"\n"));
+    let shaders = u8::from(switches.shaders);
+    write_svc_stufftext(w, &format!("allow_shaders {shaders}\n"));
+    let autoaim = u8::from(switches.autoaim);
+    write_svc_stufftext(w, &format!("allow_autoaim {autoaim}\n"));
     write_userinfos(w, userinfos);
+}
+
+/// The server cvars a client is told about at the join.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ClientSwitches {
+    /// `sv_cheats`.
+    pub(crate) cheats: bool,
+    /// `sv_allow_shaders`.
+    pub(crate) shaders: bool,
+    /// `sv_allow_autoaim`.
+    pub(crate) autoaim: bool,
+}
+
+impl ClientSwitches {
+    pub(crate) fn of(cvars: &CVarRegistry) -> Self {
+        let on = |name| cvars.get(name).is_some_and(|c| c.as_f32() != 0.0);
+        Self {
+            cheats: on("sv_cheats"),
+            shaders: on("sv_allow_shaders"),
+            autoaim: on("sv_allow_autoaim"),
+        }
+    }
 }
 
 /// Answer to `sendres`: the resource request and the resource list.
@@ -335,13 +365,17 @@ mod tests {
             &mv,
             0,
             &usermsgs,
+            ClientSwitches {
+                cheats: true,
+                ..ClientSwitches::default()
+            },
             &[entry(0, 4, "\\name\\Other")],
         );
         let msgs = parse(w);
 
         let schemas = deltas.iter().count();
         let regs = usermsgs.iter().count();
-        assert_eq!(msgs.len(), 3 + schemas + 3 + regs + 1);
+        assert_eq!(msgs.len(), 3 + schemas + 3 + regs + 3 + 1);
         assert_eq!(
             msgs[0],
             SvcMessage::Print("\x02\nBUILD 8684 SERVER (0 CRC)\nServer # 3\n".to_string())
@@ -351,14 +385,15 @@ mod tests {
             msgs[2],
             SvcMessage::SendExtraInfo {
                 fallback_dir: String::new(),
-                cheats: false
+                cheats: true
             }
         );
-        assert!(
-            msgs[3..3 + schemas]
-                .iter()
-                .all(|m| m.opcode() == svc::DELTADESCRIPTION)
-        );
+        // HLDS sends both lists from the end.
+        let sent = msgs[3..3 + schemas].iter().map(|m| match m {
+            SvcMessage::DeltaDescription(d) => d.name.as_str(),
+            other => panic!("{other:?}"),
+        });
+        assert!(sent.rev().eq(deltas.iter().map(|d| d.name.as_str())));
         let rest = &msgs[3 + schemas..];
         assert_eq!(rest[0], SvcMessage::NewMoveVars(Box::new(mv)));
         assert_eq!(
@@ -369,13 +404,21 @@ mod tests {
             }
         );
         assert_eq!(rest[2], SvcMessage::SetView(3));
-        assert!(
-            rest[3..3 + regs]
-                .iter()
-                .all(|m| m.opcode() == svc::NEWUSERMSG)
-        );
+        let sent = rest[3..3 + regs].iter().map(|m| match m {
+            SvcMessage::NewUserMsg(d) => d.name.as_str(),
+            other => panic!("{other:?}"),
+        });
+        assert!(sent.rev().eq(usermsgs.iter().map(|d| d.name.as_str())));
+        let texts = [
+            "fullserverinfo \"\\*gamedir\\cstrike\"\n",
+            "allow_shaders 0\n",
+            "allow_autoaim 0\n",
+        ];
+        for (msg, text) in rest[3 + regs..].iter().zip(texts) {
+            assert_eq!(*msg, SvcMessage::StuffText(text.to_string()));
+        }
         assert_eq!(
-            rest[3 + regs],
+            rest[3 + regs + 3],
             SvcMessage::UpdateUserInfo {
                 slot: 0,
                 userid: 4,

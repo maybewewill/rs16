@@ -303,10 +303,6 @@ impl<G: GameDll> Server<G> {
         self.edicts.reset_client(slot);
         self.world.forget(u16::from(slot) + 1);
         self.customizations.remove_slot(slot);
-        if let Some(entry) = self.last_userinfo_hash.get_mut(index) {
-            entry.0.clear();
-            entry.1 = -100.0;
-        }
         if let Some(t) = self.next_pings_at.get_mut(index) {
             *t = 0.0;
         }
@@ -434,10 +430,9 @@ impl<G: GameDll> Server<G> {
     /// was marked, to every client in the game (`client->active`) through the reliable stream, as
     /// `SV_UpdateToReliableMessages` copies `sv.reliable_datagram` (`rehlds/engine/sv_main.cpp`,
     /// `SV_UpdateUserInfo` / `SV_UpdateToReliableMessages` / `SV_ExtractFromUserinfo` /
-    /// `SV_FullClientUpdate`, read 2026-11-25). A free slot always goes out immediately with an
-    /// empty userinfo; an `Active` slot applies its first update immediately (`next_sendinfo_at
-    /// = real_time + 1.0`) and coalesces mid-second changes until `real_time >=
-    /// next_sendinfo_at`, but for a change by the game (`userinfo_at_once`).
+    /// `SV_FullClientUpdate`, read 2026-11-25; hw.dll `0x1020f410`). A free slot always goes out
+    /// immediately with an empty userinfo; the others at most once a second (`sendinfo_time`),
+    /// but for a change by the game (`userinfo_at_once`), and also when nothing changed.
     pub(crate) fn broadcast_userinfo(&mut self) {
         let mut w = MsgWriter::new();
         let now = self.real_time;
@@ -446,9 +441,8 @@ impl<G: GameDll> Server<G> {
                 continue;
             }
             let client = &self.clients[slot];
-            let is_active = client.state == ClientState::Active;
-            let at_once = self.views[slot].userinfo_at_once;
-            if is_active && !at_once && now < self.next_sendinfo_at[slot] {
+            let at_once = client.is_free() || self.views[slot].userinfo_at_once;
+            if !at_once && now < self.next_sendinfo_at[slot] {
                 continue;
             }
             self.views[slot].userinfo_dirty = false;
@@ -458,16 +452,7 @@ impl<G: GameDll> Server<G> {
             } else {
                 crate::signon::public_userinfo(&self.views[slot].userinfo)
             };
-            if !info.is_empty()
-                && let Some((prev, last_at)) = self.last_userinfo_hash.get_mut(slot)
-            {
-                if *prev == info && now - *last_at < 0.5 {
-                    continue;
-                }
-                *prev = info.clone();
-                *last_at = now;
-            }
-            if is_active {
+            if !client.is_free() {
                 self.next_sendinfo_at[slot] = now + SENDINFO_INTERVAL_SECS;
             }
             write_svc_updateuserinfo(&mut w, slot as u8, client.userid, &info, &[0; 16]);

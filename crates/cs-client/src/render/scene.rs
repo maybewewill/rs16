@@ -17,6 +17,7 @@ use std::ops::Range;
 
 use cs_assets::spr::SpriteType;
 use cs_pm::collision::{Hull, WorldCollision};
+use cs_pm::physent::{PM_NORMAL, PhysEnt, PmPhysEnts, player_trace};
 use glam::{Mat4, Vec3, Vec4};
 
 /// `EF_NODRAW` effect bit (`ReHLDS rehlds/common/const.h:138`).
@@ -29,6 +30,9 @@ pub const SOLID_BBOX: i32 = 2;
 pub const SOLID_SLIDEBOX: i32 = 3;
 /// `SOLID_BSP` solid type (`ReHLDS rehlds/common/const.h`): opaque brush submodel collider.
 pub const SOLID_BSP: i32 = 4;
+
+/// The `usehull` of a trace along a line.
+pub const POINT_HULL: i32 = 2;
 
 /// `kRenderFx*` values (`const.h` of the Xash3D FWGS common headers, lines 698-720, read
 /// 2026-11-23).
@@ -549,58 +553,6 @@ pub fn glow_blend(dist: f32, renderfx: u8, renderamt: f32) -> GlowBlend {
     }
 }
 
-/// Opaque `SOLID_BSP` brush submodel entity used as an occluder for `R_SpriteGlowBlend`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BrushCollider {
-    pub submodel: u32,
-    pub origin: Vec3,
-    pub angles: Vec3,
-}
-
-/// Collect active opaque `SOLID_BSP` brush entities (`func_wall`, closed `func_door`,
-/// intact `func_breakable` with `kRenderNormal`) for glow occlusion traces.
-pub fn collect_opaque_brush_colliders(
-    entities: &[RenderEntity],
-    registry: &ModelRegistry,
-) -> Vec<BrushCollider> {
-    collect_brush_colliders_filtered(entities, registry, true)
-}
-
-/// Collect all active `SOLID_BSP` brush entities (including translucent `func_breakable` glass)
-/// for shadow and bullet impact traces.
-pub fn collect_solid_brush_colliders(
-    entities: &[RenderEntity],
-    registry: &ModelRegistry,
-) -> Vec<BrushCollider> {
-    collect_brush_colliders_filtered(entities, registry, false)
-}
-
-fn collect_brush_colliders_filtered(
-    entities: &[RenderEntity],
-    registry: &ModelRegistry,
-    opaque_only: bool,
-) -> Vec<BrushCollider> {
-    entities
-        .iter()
-        .filter(|e| {
-            (e.effects & EF_NODRAW) == 0
-                && e.solid == SOLID_BSP
-                && (!opaque_only || e.rendermode.is_opaque())
-        })
-        .filter_map(|e| {
-            let entry = registry.get(e.model)?;
-            match entry.kind {
-                ModelKind::Brush(submodel) => Some(BrushCollider {
-                    submodel,
-                    origin: e.origin,
-                    angles: e.angles,
-                }),
-                _ => None,
-            }
-        })
-        .collect()
-}
-
 /// Transform a world-space point into a brush submodel entity's local space
 /// (exact inverse of [`brush_matrix`]).
 pub fn world_to_brush_local(point: Vec3, ent_origin: Vec3, ent_angles: Vec3) -> Vec3 {
@@ -624,223 +576,23 @@ pub fn local_normal_to_world(local_normal: Vec3, ent_angles: Vec3) -> Vec3 {
     }
 }
 
-/// Trace `start -> end` against one [`BrushCollider`] using `Hull::Point`, returning the
-/// hit result with `plane_normal` rotated back into world space.
-pub fn trace_brush_collider(
-    world: &WorldCollision,
-    c: &BrushCollider,
-    start: Vec3,
-    end: Vec3,
-) -> cs_pm::collision::TraceResult {
-    let start_l = world_to_brush_local(start, c.origin, c.angles);
-    let end_l = world_to_brush_local(end, c.origin, c.angles);
-    let mut tr = world.trace_model(c.submodel as usize, Vec3::ZERO, start_l, end_l, Hull::Point);
-    if tr.fraction < 1.0 {
-        tr.plane_normal = local_normal_to_world(tr.plane_normal, c.angles);
-        tr.end_pos = start.lerp(end, tr.fraction);
-    }
-    tr
-}
-
-/// Port of `R_SpriteGlowBlend` visibility trace (`ref/gl/gl_sprite.c:228-231`, read 2026-11-25):
-/// traces `Hull::Point` from `eye` to `origin` against world BSP (`model 0`) and opaque
-/// `SOLID_BSP` brush entities (`colliders`). Returns `true` when occluded, ignoring hits within
-/// `8.0` units of `origin` (`(1.0 - fraction) * dist <= 8.0`) so glows attached to surfaces do
-/// not self-occlude.
-pub fn trace_glow_occlusion(
-    world: &WorldCollision,
-    colliders: &[BrushCollider],
-    eye: Vec3,
-    origin: Vec3,
-) -> bool {
-    let world_tr = world.trace_world(eye, origin, Hull::Point);
-    if world_tr.all_solid || world_tr.start_solid {
-        return true;
-    }
-    let mut min_fraction = world_tr.fraction;
-    for c in colliders {
-        let tr = trace_brush_collider(world, c, eye, origin);
-        if tr.all_solid || tr.start_solid {
-            return true;
-        }
-        if tr.fraction < min_fraction {
-            min_fraction = tr.fraction;
-        }
-    }
-    let dist = (origin - eye).length();
-    (1.0 - min_fraction) * dist > 8.0
-}
-
-/// An axis-aligned box a glow's line of sight is blocked by when `r_traceglow` is on: a studio
-/// model's physent (players and the other solid studio entities).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GlowStudioBox {
-    pub mins: Vec3,
-    pub maxs: Vec3,
-}
-
-/// Retail `player_mins` (`hw.dll:0x1031bdb8`) indexed by `usehull` (0 stand, 1 duck, 2 point, 3 large).
-const PLAYER_HULL_MINS: [Vec3; 4] = [
-    Vec3::new(-16.0, -16.0, -36.0),
-    Vec3::new(-16.0, -16.0, -18.0),
-    Vec3::ZERO,
-    Vec3::new(-32.0, -32.0, -32.0),
-];
-
-/// Retail `player_maxs` (`hw.dll:0x1031bde8`) indexed by `usehull` (0 stand, 1 duck, 2 point, 3 large).
-const PLAYER_HULL_MAXS: [Vec3; 4] = [
-    Vec3::new(16.0, 16.0, 36.0),
-    Vec3::new(16.0, 16.0, 18.0),
-    Vec3::ZERO,
-    Vec3::new(32.0, 32.0, 32.0),
-];
-
-/// Resolve local `(mins, maxs)` for a solid studio entity matching `CL_SetSolidPlayers`
-/// (`hw.dll:0x101a050c..0x101a0564`) and `CL_SetSolidEntities` (`hw.dll:0x101a02ee..0x101a0375`).
-fn glow_studio_entity_bounds(e: &RenderEntity) -> Option<(Vec3, Vec3)> {
-    // Retail `CL_SetSolidEntities` (`hw.dll:0x101a02ee..0x101a0375`) rejects dummy `z: 0..1`
-    // bounds and zero-size hulls.
-    let has_explicit_bounds = !(e.mins.z == 0.0 && e.maxs.z == 1.0)
-        && (e.maxs - e.mins).length_squared() > 0.0
-        && e.maxs.cmpge(e.mins).all();
-    if e.player {
-        if e.usehull > 0 {
-            let hull = usize::from(e.usehull).min(PLAYER_HULL_MINS.len() - 1);
-            let mins = PLAYER_HULL_MINS[hull];
-            let maxs = PLAYER_HULL_MAXS[hull];
-            return ((maxs - mins).length_squared() > 0.0).then_some((mins, maxs));
-        }
-        if has_explicit_bounds {
-            return Some((e.mins, e.maxs));
-        }
-        return Some((PLAYER_HULL_MINS[0], PLAYER_HULL_MAXS[0]));
-    }
-    has_explicit_bounds.then_some((e.mins, e.maxs))
-}
-
-/// The studio physents of a scene for `r_traceglow 1` (`hw.dll:_PM_TraceLine` `0x101e2e7e..0x101e3056`
-/// with `flags = 4` `PM_GLASS_IGNORE`, `CL_SetSolidEntities` `0x101a0254`, `CL_SetSolidPlayers`
-/// `0x101a0450`): all opaque solid studio entities (players, hostages, solid studio props),
-/// skipping non-solid (`SOLID_NOT` / `SOLID_TRIGGER`), dead players (`RENDERFX_DEAD_PLAYER`),
-/// translucent entities (`PM_GLASS_IGNORE`), and any hull containing `eye` (the local viewer).
-pub fn collect_glow_studio_boxes(
-    entities: &[RenderEntity],
-    registry: &ModelRegistry,
-    eye: Vec3,
-) -> Vec<GlowStudioBox> {
-    entities
-        .iter()
-        .filter(|e| {
-            (e.effects & EF_NODRAW) == 0
-                && e.rendermode == EntRenderMode::Normal
-                && e.renderfx != RENDERFX_DEAD_PLAYER
-                && matches!(e.solid, SOLID_BBOX | SOLID_SLIDEBOX)
-                && registry
-                    .get(e.model)
-                    .is_some_and(|m| m.kind == ModelKind::Studio)
-        })
-        .filter_map(|e| {
-            let (mins, maxs) = glow_studio_entity_bounds(e)?;
-            let b = GlowStudioBox {
-                mins: e.origin + mins,
-                maxs: e.origin + maxs,
-            };
-            (!(eye.cmpge(b.mins).all() && eye.cmple(b.maxs).all())).then_some(b)
-        })
-        .collect()
-}
-
-/// The first fraction of the segment `from -> to` inside the box (slab test), if any.
-fn segment_box_fraction(from: Vec3, to: Vec3, b: &GlowStudioBox) -> Option<f32> {
-    let d = to - from;
-    let (mut t0, mut t1) = (0.0f32, 1.0f32);
-    for axis in 0..3 {
-        let (s, dir, lo, hi) = (from[axis], d[axis], b.mins[axis], b.maxs[axis]);
-        if dir.abs() < 1e-9 {
-            if s < lo || s > hi {
-                return None;
-            }
-        } else {
-            let (mut near, mut far) = ((lo - s) / dir, (hi - s) / dir);
-            if near > far {
-                std::mem::swap(&mut near, &mut far);
-            }
-            t0 = t0.max(near);
-            t1 = t1.min(far);
-            if t0 > t1 {
-                return None;
-            }
-        }
-    }
-    Some(t0)
-}
-
-/// [`trace_glow_occlusion`] plus the studio boxes `r_traceglow 1` adds.
-pub fn trace_glow_occlusion_with_studio(
-    world: &WorldCollision,
-    colliders: &[BrushCollider],
-    studio: &[GlowStudioBox],
-    eye: Vec3,
-    origin: Vec3,
-) -> bool {
-    if trace_glow_occlusion(world, colliders, eye, origin) {
-        return true;
-    }
-    let dist = (origin - eye).length();
-    studio.iter().any(|b| {
-        segment_box_fraction(eye, origin, b).is_some_and(|fraction| (1.0 - fraction) * dist > 8.0)
+/// The things that can be in front of a glow (`hw.dll` `0x101fa870`): `solids` are the world and
+/// what is solid in it where the newest update has it, which is not where it is drawn. Glass never
+/// is, and a studio model only with `r_traceglow`. One that is `SOLID_BBOX` counts as a plain box.
+pub fn glow_blockers(solids: &PmPhysEnts, trace_glow: bool) -> Vec<PhysEnt> {
+    let ents = solids.physents_slice().iter();
+    ents.filter(|pe| {
+        let studio = !pe.view.is_brush_model && pe.view.solid != SOLID_BBOX;
+        pe.view.rendermode == 0 && (trace_glow || !studio)
     })
+    .cloned()
+    .collect()
 }
 
-/// Trace downward (`origin + (0,0,2)` -> `origin - (0,0,256)`) against world BSP and solid
-/// `SOLID_BSP` brush submodels to project a classic GoldSrc studio blob shadow onto the floor
-/// (`GL_StudioDrawShadow` / `R_StudioRenderShadow` in Xash3D `ref/gl/gl_studio.c`, read 2026-11-25).
-pub fn trace_studio_shadow(
-    world: &WorldCollision,
-    colliders: &[BrushCollider],
-    origin: Vec3,
-    radius: f32,
-) -> Option<StudioShadow> {
-    const SHADOW_TRACE_DIST: f32 = 256.0;
-    const SHADOW_NORMAL_OFFSET: f32 = 0.15;
-    let start = origin + Vec3::new(0.0, 0.0, 2.0);
-    let end = origin - Vec3::new(0.0, 0.0, SHADOW_TRACE_DIST);
-
-    let mut best_fraction = 1.0f32;
-    let mut best_normal = Vec3::Z;
-
-    let world_tr = world.trace_world(start, end, Hull::Point);
-    if !world_tr.start_solid && !world_tr.all_solid && world_tr.fraction < best_fraction {
-        best_fraction = world_tr.fraction;
-        best_normal = world_tr.plane_normal;
-    }
-    for c in colliders {
-        let tr = trace_brush_collider(world, c, start, end);
-        if !tr.start_solid && !tr.all_solid && tr.fraction < best_fraction {
-            best_fraction = tr.fraction;
-            best_normal = tr.plane_normal;
-        }
-    }
-    if best_fraction >= 1.0 || best_normal.z <= 0.1 {
-        return None;
-    }
-    let hit_pos = start.lerp(end, best_fraction);
-    let height = (origin.z - hit_pos.z).max(0.0);
-    let height_attenuation = (1.0 - height / SHADOW_TRACE_DIST).clamp(0.0, 1.0);
-    let alpha = 0.5 * height_attenuation;
-    if alpha <= 0.01 {
-        return None;
-    }
-    let normal = best_normal.normalize_or_zero();
-    Some(StudioShadow {
-        sprite: None,
-        seen: [true; 2],
-        quad: [Vec3::ZERO; 4],
-        origin: hit_pos + normal * SHADOW_NORMAL_OFFSET,
-        normal,
-        radius: radius.max(1.0),
-        alpha,
-    })
+/// Whether something ends the line of sight to a glow more than 8 units in front of it.
+pub fn glow_is_hidden(world: &WorldCollision, blockers: &[PhysEnt], eye: Vec3, at: Vec3) -> bool {
+    let hit = player_trace(world, blockers, eye, at, POINT_HULL, PM_NORMAL, -1);
+    (1.0 - hit.fraction) * (at - eye).length() > 8.0
 }
 
 /// client.dll `sub_10067440`, the ground shadow of a player (`scale` 20) or a hostage (12): a
@@ -1358,6 +1110,7 @@ pub fn build_pass_draw_lists(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cs_pm::physent::{PhysModel, world_physent};
 
     fn registry() -> ModelRegistry {
         ModelRegistry::from_precache(&[
@@ -1822,130 +1575,44 @@ mod tests {
         );
     }
 
+    /// A thing with a box from `mins` to `maxs` at `x` 100 of the line of sight.
+    fn thing(solid: i32, rendermode: i32) -> PhysEnt {
+        let mut pe = world_physent(None);
+        pe.model = PhysModel::None;
+        pe.view.is_brush_model = false;
+        pe.view.origin = Vec3::new(100.0, 0.0, 64.0);
+        pe.view.mins = Vec3::new(-16.0, -16.0, 0.0);
+        pe.view.maxs = Vec3::new(16.0, 16.0, 72.0);
+        (pe.view.solid, pe.view.rendermode) = (solid, rendermode);
+        pe
+    }
+
     #[test]
-    fn gap_151_r_traceglow_adds_players_to_the_line_of_sight() {
-        let reg = ModelRegistry::from_precache(&[
-            "",
-            "maps/t.bsp",
-            "*1",
-            "models/player.mdl",
-            "models/scientist.mdl",
-            "models/prop_crate.mdl",
-            "sprites/glow01.spr",
-        ]);
-        let player_h = reg.resolve(3).unwrap();
-        let hostage_h = reg.resolve(4).unwrap();
-        let prop_h = reg.resolve(5).unwrap();
+    fn gap_151_a_hostage_hides_a_glow_only_with_r_traceglow_and_a_plain_box_always() {
         let world = plane_floor(Vec3::Z, 2);
         let eye = Vec3::new(0.0, 0.0, 100.0);
-        let glow = Vec3::new(200.0, 0.0, 100.0);
-        // Open air: nothing is in the way.
-        assert!(!trace_glow_occlusion(&world, &[], eye, glow));
-
-        let mut player = RenderEntity::new(5, player_h, Vec3::new(100.0, 0.0, 100.0));
-        player.player = true;
-        player.solid = SOLID_SLIDEBOX;
-        let boxes = collect_glow_studio_boxes(std::slice::from_ref(&player), &reg, eye);
-        assert_eq!(boxes.len(), 1);
-        // With `r_traceglow 1` the solid player hull hides the glow behind it, not one beside it.
-        assert!(trace_glow_occlusion_with_studio(
-            &world,
-            &[],
-            &boxes,
-            eye,
-            glow
-        ));
+        let behind = Vec3::new(200.0, 0.0, 100.0);
+        let hidden = |pe: PhysEnt, trace_glow, at| {
+            let mut solids = PmPhysEnts::default();
+            solids.push_physent(world_physent(Some(&world)));
+            solids.push_physent(pe);
+            glow_is_hidden(&world, &glow_blockers(&solids, trace_glow), eye, at)
+        };
+        for (solid, trace_glow, want) in [
+            (SOLID_SLIDEBOX, false, false),
+            (SOLID_SLIDEBOX, true, true),
+            (SOLID_BBOX, false, true),
+            (SOLID_BBOX, true, true),
+        ] {
+            let got = hidden(thing(solid, 0), trace_glow, behind);
+            assert_eq!(got, want, "solid {solid}, r_traceglow {trace_glow}");
+            assert!(!hidden(thing(solid, 2), trace_glow, behind), "glass");
+        }
+        // One beside the line, and one just inside the near side.
         let aside = Vec3::new(200.0, 80.0, 100.0);
-        assert!(!trace_glow_occlusion_with_studio(
-            &world,
-            &[],
-            &boxes,
-            eye,
-            aside
-        ));
-        // Without the boxes (`r_traceglow 0`) the player never blocks.
-        assert!(!trace_glow_occlusion_with_studio(
-            &world,
-            &[],
-            &[],
-            eye,
-            glow
-        ));
-        // A glow right at the near face counts as unobstructed (the 8 unit slack).
-        let near_face = Vec3::new(86.0, 0.0, 100.0);
-        assert!(!trace_glow_occlusion_with_studio(
-            &world,
-            &[],
-            &boxes,
-            eye,
-            near_face
-        ));
-        // The viewer's own box is never an occluder.
-        let mut own = player.clone();
-        own.origin = eye;
-        assert!(collect_glow_studio_boxes(&[own], &reg, eye).is_empty());
-
-        // Dead (`RENDERFX_DEAD_PLAYER`) and non-solid (`SOLID_NOT`) players never occlude.
-        let mut dead = player.clone();
-        dead.renderfx = RENDERFX_DEAD_PLAYER;
-        assert!(collect_glow_studio_boxes(&[dead], &reg, eye).is_empty());
-        let mut non_solid = player.clone();
-        non_solid.solid = SOLID_NOT;
-        assert!(collect_glow_studio_boxes(&[non_solid], &reg, eye).is_empty());
-
-        // Ducking player (`usehull = 1`, ±18 Z) blocks at z+10 but NOT above z+18 (z+25).
-        let mut ducking = player.clone();
-        ducking.usehull = 1;
-        ducking.mins = Vec3::new(-16.0, -16.0, -18.0);
-        ducking.maxs = Vec3::new(16.0, 16.0, 18.0);
-        let duck_boxes = collect_glow_studio_boxes(&[ducking], &reg, eye);
-        assert_eq!(duck_boxes.len(), 1);
-        assert!(trace_glow_occlusion_with_studio(
-            &world,
-            &[],
-            &duck_boxes,
-            Vec3::new(0.0, 0.0, 110.0),
-            Vec3::new(200.0, 0.0, 110.0),
-        ));
-        assert!(!trace_glow_occlusion_with_studio(
-            &world,
-            &[],
-            &duck_boxes,
-            Vec3::new(0.0, 0.0, 125.0),
-            Vec3::new(200.0, 0.0, 125.0),
-        ));
-
-        // Non-player solid studio entities (hostage `SOLID_SLIDEBOX`, prop `SOLID_BBOX`) occlude
-        // with their real `mins`/`maxs`; triggers, non-solid, and glass studio entities do not.
-        let mut hostage = RenderEntity::new(20, hostage_h, Vec3::new(100.0, 0.0, 64.0));
-        hostage.solid = SOLID_SLIDEBOX;
-        hostage.mins = Vec3::new(-16.0, -16.0, 0.0);
-        hostage.maxs = Vec3::new(16.0, 16.0, 72.0);
-        let mut prop = RenderEntity::new(21, prop_h, Vec3::new(100.0, 40.0, 100.0));
-        prop.solid = SOLID_BBOX;
-        prop.mins = Vec3::new(-12.0, -12.0, -12.0);
-        prop.maxs = Vec3::new(12.0, 12.0, 12.0);
-        let mut trigger_prop = prop.clone();
-        trigger_prop.solid = SOLID_TRIGGER;
-        let mut glass_prop = prop.clone();
-        glass_prop.rendermode = EntRenderMode::TransTexture;
-        let studio_boxes =
-            collect_glow_studio_boxes(&[hostage, prop, trigger_prop, glass_prop], &reg, eye);
-        assert_eq!(studio_boxes.len(), 2, "only opaque solid hostage + prop");
-        assert!(trace_glow_occlusion_with_studio(
-            &world,
-            &[],
-            &studio_boxes,
-            eye,
-            glow,
-        ));
-        assert!(trace_glow_occlusion_with_studio(
-            &world,
-            &[],
-            &studio_boxes,
-            Vec3::new(0.0, 40.0, 100.0),
-            Vec3::new(200.0, 40.0, 100.0),
-        ));
+        assert!(!hidden(thing(SOLID_BBOX, 0), true, aside));
+        let near_side = Vec3::new(86.0, 0.0, 100.0);
+        assert!(!hidden(thing(SOLID_BBOX, 0), true, near_side));
     }
 
     #[test]
@@ -2391,7 +2058,7 @@ mod tests {
         use cs_pm::collision::{CONTENTS_EMPTY, CONTENTS_SOLID};
 
         // Model 0 (world): solid at x >= 100. Model 1 (*1): solid at x >= 0 (local).
-        let bsp = BspMap {
+        let mut bsp = BspMap {
             name: "glow_test".into(),
             skyname: String::new(),
             entities: Vec::new(),
@@ -2488,58 +2155,46 @@ mod tests {
             render_indices: Vec::new(),
             batches: Vec::new(),
         };
+        // The trace of the engine takes a model whose first node is the last one for empty.
+        bsp.nodes.push(bsp.nodes[0].clone());
         let world = WorldCollision::from_bsp(&bsp);
         let eye = Vec3::ZERO;
 
         // Unoccluded glow in open space (x = 50) renders with GLARE_FALLOFF brightness.
         let unoccluded_pos = Vec3::new(50.0, 0.0, 0.0);
-        let occ_open = trace_glow_occlusion(&world, &[], eye, unoccluded_pos);
+        let mut solids = PmPhysEnts::default();
+        solids.push_physent(world_physent(Some(&world)));
+        let blockers = glow_blockers(&solids, false);
+        let occ_open = glow_is_hidden(&world, &blockers, eye, unoccluded_pos);
         assert!(!occ_open);
         let bright_open =
             glow_blend_visible((unoccluded_pos - eye).length(), 0, 1.0, occ_open).brightness;
         assert_eq!(bright_open, glow_blend(50.0, 0, 1.0).brightness);
 
         // Surface-attached glow 3 units inside world wall (x = 103) stays visible (<= 8u epsilon).
-        assert!(!trace_glow_occlusion(
-            &world,
-            &[],
-            eye,
-            Vec3::new(103.0, 0.0, 0.0)
-        ));
+        let on_the_wall = Vec3::new(103.0, 0.0, 0.0);
+        assert!(!glow_is_hidden(&world, &blockers, eye, on_the_wall));
 
         // Glow deep behind world BSP wall (x = 150) is occluded -> 0 alpha.
         let occluded_pos = Vec3::new(150.0, 0.0, 0.0);
-        let occ_wall = trace_glow_occlusion(&world, &[], eye, occluded_pos);
+        let occ_wall = glow_is_hidden(&world, &blockers, eye, occluded_pos);
         assert!(occ_wall);
         assert_eq!(
             glow_blend_visible((occluded_pos - eye).length(), 0, 1.0, occ_wall).brightness,
             0.0
         );
 
-        // Opaque SOLID_BSP brush entity at x = 40 blocks glow at x = 80; glass (TransTexture) does not.
-        let reg = ModelRegistry::from_precache(&["", "maps/t.bsp", "*1"]);
-        let brush_h = reg.resolve(2).unwrap();
-        let mut wall_ent = RenderEntity::new(10, brush_h, Vec3::new(40.0, 0.0, 0.0));
-        wall_ent.solid = SOLID_BSP;
-        let mut glass_ent = wall_ent.clone();
-        glass_ent.rendermode = EntRenderMode::TransTexture;
-
-        let glass_colliders = collect_opaque_brush_colliders(&[glass_ent], &reg);
-        assert!(glass_colliders.is_empty());
-        assert!(!trace_glow_occlusion(
-            &world,
-            &glass_colliders,
-            eye,
-            Vec3::new(80.0, 0.0, 0.0)
-        ));
-
-        let wall_colliders = collect_opaque_brush_colliders(&[wall_ent], &reg);
-        assert_eq!(wall_colliders.len(), 1);
-        assert!(trace_glow_occlusion(
-            &world,
-            &wall_colliders,
-            eye,
-            Vec3::new(80.0, 0.0, 0.0)
-        ));
+        // A solid brush model at x = 40 hides a glow at x = 80; one of glass does not.
+        for (rendermode, want) in [(0, true), (2, false)] {
+            let mut wall = world_physent(Some(&world));
+            wall.model = PhysModel::Brush(1);
+            wall.view.origin = Vec3::new(40.0, 0.0, 0.0);
+            wall.view.rendermode = rendermode;
+            let mut solids = solids.clone();
+            solids.push_physent(wall);
+            let blockers = glow_blockers(&solids, false);
+            let at = Vec3::new(80.0, 0.0, 0.0);
+            assert_eq!(glow_is_hidden(&world, &blockers, eye, at), want);
+        }
     }
 }

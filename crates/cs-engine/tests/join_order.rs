@@ -199,6 +199,24 @@ fn what_update_client_data_sends_follows_the_spawn_answer() {
 }
 
 #[test]
+fn every_stage_of_the_join_names_the_joiner_too() {
+    // `SV_SendServerinfo` (hw.dll `0x1020c530`) and `SV_WriteSpawn` (`0x102105a0`) send the
+    // userinfo of everyone connected; at the end of the frame of `spawn` it goes out once more.
+    let (_h, p) = joined_with(TestGame::default());
+    let log = p.opcode_log();
+    let at = |op: u8| log.iter().position(|&o| o == op).expect("sent");
+    let infos = |from: usize, to: usize| {
+        log[from..to]
+            .iter()
+            .filter(|&&o| o == svc::UPDATEUSERINFO)
+            .count()
+    };
+    assert_eq!(infos(0, at(svc::RESOURCELIST)), 1);
+    assert_eq!(infos(at(svc::SPAWNBASELINE), at(svc::VOICEINIT)), 1);
+    assert_eq!(infos(at(svc::VOICEINIT), log.len()), 1);
+}
+
+#[test]
 fn the_broadcast_of_a_frame_follows_what_went_to_single_clients() {
     let (mut h, mut p) = joined_with(TestGame::default());
     p.clear_messages();

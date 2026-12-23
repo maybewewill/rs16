@@ -989,7 +989,10 @@ struct CountingFiles {
 
 impl ServerFileProvider for CountingFiles {
     fn read_file(&self, rel_path: &str) -> Option<Vec<u8>> {
-        self.read_calls.fetch_add(1, Ordering::Relaxed);
+        // The map cycle is read whole for the answer to `new`.
+        if rel_path != "mapcycle.txt" {
+            self.read_calls.fetch_add(1, Ordering::Relaxed);
+        }
         self.files.get(&rel_path.to_ascii_lowercase()).cloned()
     }
 
@@ -1155,4 +1158,30 @@ fn gap_295_console_semicolon_split_comments_quotes_and_rcon_unquoted_password() 
     let _ = net.run(&mut h, admin, &raw_cmd);
     assert_eq!(h.server.hostname(), "Live RCON Server");
     assert_eq!(h.server.cvar_str("sv_gravity"), "555");
+}
+
+/// `PF_SetClientKeyValue` (hw.dll `0x101e55a0`) clears `sendinfo_time`: what the game writes does
+/// not wait for the second to pass, and writing the value a key has already sends nothing.
+#[test]
+fn a_key_the_game_writes_is_told_at_once() {
+    let mut h = Harness::new(4);
+    let mut a = joined(&mut h, "Alpha", &mut []);
+    let mut b = joined(&mut h, "Bravo", &mut [&mut a]);
+    let told = |b: &cs_probe::ProbeClient<cs_transport::LoopbackEndpoint>| {
+        b.messages()
+            .iter()
+            .filter(|m| matches!(m, SvcMessage::UpdateUserInfo { slot: 0, .. }))
+            .count()
+    };
+    h.step(&mut [&mut a, &mut b], 120);
+    a.send_stringcmd("setinfo topcolor 11");
+    h.step(&mut [&mut a, &mut b], 10);
+    for expected in [1, 0] {
+        b.clear_messages();
+        h.server
+            .game_mut()
+            .act(|eng| eng.set_client_key(0, "model", "gign"));
+        h.step(&mut [&mut a, &mut b], 10);
+        assert_eq!(told(&b), expected);
+    }
 }

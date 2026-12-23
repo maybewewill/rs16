@@ -27,8 +27,9 @@ use crate::map::ServerMap;
 use crate::oob::{ChallengeIssuer, OOB_GLOBAL_REPLIES_PER_SEC, OobLimiter, QueryRateLimiter};
 use crate::precache::PrecacheTables;
 use crate::signon::{
-    MAX_SIGNON_BUFFER, SPAWN_TAIL_MAX, UserInfoEntry, move_vars, munged_map_crc, public_userinfo,
-    write_new_stage, write_spawn_baselines, write_spawn_stage, write_spawn_tail_with_voice,
+    ClientSwitches, MAX_SIGNON_BUFFER, SPAWN_TAIL_MAX, UserInfoEntry, move_vars, munged_map_crc,
+    public_userinfo, write_new_stage, write_spawn_baselines, write_spawn_stage,
+    write_spawn_tail_with_voice,
 };
 use crate::usercmd::{TokenBucket, uncovered_drops};
 use crate::world::WorldLinks;
@@ -188,7 +189,7 @@ pub struct Server<G: GameDll> {
     pub(crate) peer_ip_seq: u64,
     pub(crate) logger: crate::logging::ServerLogger,
     pub(crate) paused: bool,
-    pub(crate) last_userinfo_hash: Vec<(String, f64)>,
+    pub(crate) packed_files: crate::downloads::PackedFiles,
     pub(crate) masters: crate::master::MasterRegistration,
     pub(crate) replay_capture: bool,
     pub(crate) replay_svc_packets: Vec<Vec<u8>>,
@@ -502,7 +503,7 @@ impl<G: GameDll> Server<G> {
             peer_ip_seq: 0,
             logger: crate::logging::ServerLogger::default(),
             paused: false,
-            last_userinfo_hash: vec![(String::new(), -100.0); slots],
+            packed_files: crate::downloads::PackedFiles::default(),
             masters: crate::master::MasterRegistration::default(),
             replay_capture: false,
             replay_svc_packets: Vec::new(),
@@ -617,10 +618,40 @@ impl<G: GameDll> Server<G> {
         precache
     }
 
+    /// The text of `mapcyclefile` as the server info carries it (hw.dll `0x1020ddb0`): the
+    /// file as it is, up to 8191 bytes.
+    fn map_cycle_text(&self) -> String {
+        let file = self.cvars.get_str("mapcyclefile").trim();
+        let bytes = self.file_provider().and_then(|p| p.read_file(file));
+        let Some(mut bytes) = bytes.filter(|b| !b.is_empty()) else {
+            return "mapcycle failure".to_string();
+        };
+        bytes.truncate(0x1FFF);
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        // A name that is not UTF-8 is not a map we could change to.
+        String::from_utf8_lossy(&bytes[..end]).into_owned()
+    }
+
     /// Spawns the map's entities, lets the game activate the current map, then locks the
     /// precache tables and computes the spawn baselines.
     pub(crate) fn activate_map(&mut self) {
         self.base_resource_list = None;
+        // The end of `SV_SpawnServer` for a deathmatch game (hw.dll `0x1020e6e0`): the sky and the
+        // sun of the last map are forgotten before the entities of this one set theirs.
+        self.cvars.set("sv_skyname", "desert");
+        for name in [
+            "sv_skycolor_r",
+            "sv_skycolor_g",
+            "sv_skycolor_b",
+            "sv_skyvec_x",
+            "sv_skyvec_y",
+            "sv_skyvec_z",
+            "room_type",
+            "sv_allow_shaders",
+            "sv_allow_autoaim",
+        ] {
+            self.cvars.set(name, "0");
+        }
         if self.logger.enabled && self.cvars.get_f32("sv_log_onefile") == 0.0 {
             let mp_logfile = self.cvars.get_f32("mp_logfile") != 0.0;
             let logsdir = self.cvars.get_str("logsdir").to_string();
@@ -1077,7 +1108,7 @@ impl<G: GameDll> Server<G> {
             game_dir: self.cfg.game_dir.clone(),
             hostname: self.hostname(),
             map_path: self.map.path.clone(),
-            map_cycle: String::new(),
+            map_cycle: self.map_cycle_text(),
             vac_secure: false,
         };
         let userinfos = self.userinfo_entries(|_| true);
@@ -1091,6 +1122,7 @@ impl<G: GameDll> Server<G> {
             &movevars,
             self.world.cd_audio_track,
             &self.usermsgs,
+            ClientSwitches::of(&self.cvars),
             &userinfos,
         );
         w.write_bytes(&self.outbox.init);
@@ -1889,7 +1921,9 @@ impl<G: GameDll> Server<G> {
                 self.stage_spawn(slot, &argv);
             }
             ("sendents", ClientState::Signon(SignonStage::AwaitSendEnts)) => {
-                self.clients[usize::from(slot)].state = ClientState::Active;
+                let client = &mut self.clients[usize::from(slot)];
+                client.state = ClientState::Active;
+                client.set_piece_size(self.views[usize::from(slot)].userinfo.get("cl_dlmax"));
                 self.replay_customizations_to(slot);
             }
             _ if is_stage_cmd => return,
@@ -1981,7 +2015,7 @@ impl<G: GameDll> Server<G> {
             );
         }
         if !w.is_empty() && !self.clients[idx].fake {
-            self.clients[idx].chan.write_reliable(w.as_slice());
+            self.clients[idx].chan.create_fragments(w.as_slice());
         }
         true
     }
@@ -2026,10 +2060,11 @@ impl<G: GameDll> Server<G> {
             game_dir: self.cfg.game_dir.clone(),
             hostname: self.hostname(),
             map_path: self.map.path.clone(),
-            map_cycle: String::new(),
+            map_cycle: self.map_cycle_text(),
             vac_secure: false,
         };
-        let userinfos = self.userinfo_entries(|c| c.state == ClientState::Active);
+        // `SV_SendServerinfo` (hw.dll `0x1020c530`): everyone connected, the joining client too.
+        let userinfos = self.userinfo_entries(|_| true);
         let mut w = MsgWriter::new();
         let movevars = move_vars(&self.cvars, &self.map.entities);
         write_new_stage(
@@ -2040,10 +2075,11 @@ impl<G: GameDll> Server<G> {
             &movevars,
             self.world.cd_audio_track,
             &self.usermsgs,
+            ClientSwitches::of(&self.cvars),
             &userinfos,
         );
         let client = &mut self.clients[usize::from(slot)];
-        client.chan.write_reliable(w.as_slice());
+        client.chan.create_fragments(w.as_slice());
         // `client->pGameClient->SetMoveVars(sv_movevars)` at the end of `SV_SendResources`.
         client.movevars = Some(movevars);
         client.state = ClientState::Signon(SignonStage::AwaitSendRes);
@@ -2153,7 +2189,7 @@ impl<G: GameDll> Server<G> {
         let voice_quality = self.cvars.get_i32("sv_voicequality").clamp(0, 5) as u8;
         write_spawn_tail_with_voice(&mut w, &voice_codec, voice_quality);
         let client = &mut self.clients[index];
-        client.chan.write_reliable(w.as_slice());
+        client.chan.create_fragments(w.as_slice());
         // `host_client->sendinfo = TRUE` (`SV_WriteSpawn`, sv_main.cpp:1464, read 2026-11-22): the
         // others learn of the joiner at the end of this frame (`broadcast_userinfo`).
         self.views[index].userinfo_dirty = true;

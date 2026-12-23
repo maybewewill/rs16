@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::SPLIT_PACKET_HEADER;
 use crate::bitbuf::{MsgReader, MsgWriter, ProtoError};
-use crate::compress::decompress_stream;
+use crate::compress::{compress_stream, decompress_stream};
 use crate::crypto::{com_munge2, com_unmunge2};
 
 /// Mask of the 30-bit packet sequence of a netchan header (bit 30 marks fragments, bit 31 the
@@ -252,12 +252,25 @@ impl NetChan {
         std::mem::take(&mut self.reliable_queue)
     }
 
-    /// Queue a large payload as a GoldSrc `FRAG_NORMAL_STREAM` fragment sequence
-    /// (`Netchan_CreateFragments`).
+    /// Queues a payload as a `FRAG_NORMAL_STREAM` fragment sequence of its own, packed
+    /// (`Netchan_CreateFragments`, hw.dll `0x101dbdb0`). Reliable bytes written before go first,
+    /// as a sequence of their own.
     pub fn create_fragments(&mut self, data: &[u8]) {
+        self.fragment_queue();
+        self.queue_fragments(data);
+    }
+
+    /// Turns the queued reliable bytes into a fragment sequence.
+    fn fragment_queue(&mut self) {
+        let queued = std::mem::take(&mut self.reliable_queue);
+        self.queue_fragments(&queued);
+    }
+
+    fn queue_fragments(&mut self, data: &[u8]) {
         if data.is_empty() {
             return;
         }
+        let data = compress_stream(data);
         let chunk_size = self.fragment_size.max(16);
         let mut frags = VecDeque::new();
         for (idx, chunk) in data.chunks(chunk_size).enumerate() {
@@ -278,10 +291,16 @@ impl NetChan {
             .any(|f| f.eq_ignore_ascii_case(filename))
     }
 
-    /// Queues a file stream transfer on `FRAG_FILE_STREAM` using GoldSrc's `Netchan_CreateFileFragmentsFromBuffer`
-    /// framing: `filename\0` + compressor (`""`) + `u32` uncompressed byte size + payload.
-    /// Rejects empty payloads or duplicate active transfers for the same filename.
-    pub fn create_file_fragments(&mut self, filename: &str, data: &[u8], _try_bz2: bool) -> bool {
+    /// Queues a file stream transfer on `FRAG_FILE_STREAM` in the framing of
+    /// `Netchan_CreateFileFragments` (hw.dll `0x101db790`): the name, the compressor word (`bz2`
+    /// with `packed`, the bzip2 body of `data`; `uncompressed` without), the `u32` size of `data`,
+    /// the bytes. Rejects empty payloads or duplicate active transfers for the same filename.
+    pub fn create_file_fragments(
+        &mut self,
+        filename: &str,
+        data: &[u8],
+        packed: Option<&[u8]>,
+    ) -> bool {
         if filename.is_empty() || filename.contains('\0') || data.is_empty() {
             return false;
         }
@@ -291,14 +310,18 @@ impl NetChan {
         let Ok(uncompressed_len) = u32::try_from(data.len()) else {
             return false;
         };
-        let mut framed = Vec::with_capacity(filename.len() + 6 + data.len());
+        let compressor: &[u8] = if packed.is_some() {
+            b"bz2\0"
+        } else {
+            b"uncompressed\0"
+        };
+        let body = packed.unwrap_or(data);
+        let mut framed = Vec::with_capacity(filename.len() + 1 + compressor.len() + 4 + body.len());
         framed.extend_from_slice(filename.as_bytes());
         framed.push(0);
-        // Workspace `bzip2-rs` only decodes BZ2 streams cleanly without unsafe code, so send
-        // uncompressed with `compressor = ""` (ReHLDS `net_chan.cpp:1156` fallback).
-        framed.push(0);
+        framed.extend_from_slice(compressor);
         framed.extend_from_slice(&uncompressed_len.to_le_bytes());
-        framed.extend_from_slice(data);
+        framed.extend_from_slice(body);
 
         let chunk_size = self.fragment_size.max(16);
         let mut frags = VecDeque::new();
@@ -355,7 +378,7 @@ impl NetChan {
     /// Bytes the next [`build_packet`](Self::build_packet) writes ahead of its unreliable
     /// payload: the 8-byte header, the fragment descriptors and the reliable data it will carry.
     /// The packet is this plus the unreliable bytes, padded to at least 16 bytes.
-    pub fn next_packet_reliable_len(&self) -> usize {
+    pub fn next_packet_reliable_len(&mut self) -> usize {
         const HEADER: usize = 8;
         let resend = self.incoming_acknowledged > self.last_reliable_sequence
             && self.incoming_reliable_acknowledged != self.reliable_sequence;
@@ -368,21 +391,21 @@ impl NetChan {
             return HEADER + descriptors + self.reliable_buf.len();
         }
 
-        // Mirrors the new-data branch of `build_packet` without changing anything.
+        // Mirrors the new-data branch of `build_packet`; an oversized queue is split here
+        // already, as the length of its first piece is only known once it is packed.
+        if self.reliable_queue.len() > MAX_MSGLEN {
+            self.fragment_queue();
+        }
         let queue = self.reliable_queue.len();
-        let queue_fragmented = queue > MAX_MSGLEN;
-        let chunk = self.fragment_size.max(16);
         let first_fragment = |s: usize| -> Option<usize> {
             if let Some(front) = self.fragbufs[s].front() {
                 return Some(front.data.len());
             }
-            if let Some((_, frags)) = self.waitlist[s].front() {
-                return frags.front().map(|f| f.data.len());
-            }
-            (s == FRAG_NORMAL_STREAM && queue_fragmented).then(|| queue.min(chunk))
+            let (_, frags) = self.waitlist[s].front()?;
+            frags.front().map(|f| f.data.len())
         };
         let fronts = [first_fragment(0), first_fragment(1)];
-        let regular = !queue_fragmented && queue > 0 && fronts[FRAG_NORMAL_STREAM].is_none();
+        let regular = queue > 0 && fronts[FRAG_NORMAL_STREAM].is_none();
         let mut reliable = if regular { queue } else { 0 };
         let mut fragments = 0;
         for len in fronts.into_iter().flatten() {
@@ -419,8 +442,7 @@ impl NetChan {
 
         if self.reliable_buf.is_empty() {
             if self.reliable_queue.len() > MAX_MSGLEN {
-                let overflow = std::mem::take(&mut self.reliable_queue);
-                self.create_fragments(&overflow);
+                self.fragment_queue();
             }
 
             self.promote_waitlist();
@@ -431,8 +453,7 @@ impl NetChan {
             if send_from_regular && send_from_frag[FRAG_NORMAL_STREAM] {
                 send_from_regular = false;
                 if self.reliable_queue.len() > MAX_RELIABLE_PAYLOAD {
-                    let overflow = std::mem::take(&mut self.reliable_queue);
-                    self.create_fragments(&overflow);
+                    self.fragment_queue();
                 }
             }
 
@@ -813,6 +834,18 @@ mod tests {
         assert_eq!(assembled, Some(large_signon));
     }
 
+    /// `len` bytes that bzip2 cannot make shorter.
+    fn noise(len: usize) -> Vec<u8> {
+        let mut x = 0x9e37_79b9_u32;
+        let next = |_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        };
+        (0..len).map(next).collect()
+    }
+
     #[test]
     fn pending_reliable_bytes_counts_queue_in_flight_and_fragments() {
         let mut server = NetChan::new(64);
@@ -835,8 +868,8 @@ mod tests {
         assert_eq!(server.pending_reliable_bytes(), 5);
 
         // Two fragment batches: one becomes active, the other waits.
-        server.create_fragments(&[3; 100]);
-        server.create_fragments(&[4; 70]);
+        server.create_fragments(&noise(100));
+        server.create_fragments(&noise(70));
         assert_eq!(server.pending_reliable_bytes(), 175);
         server.build_packet(&[]);
         assert_eq!(server.pending_reliable_bytes(), 175);
@@ -906,7 +939,7 @@ mod tests {
     }
 
     /// `next_packet_reliable_len` matches what `build_packet(&[])` then writes, padding aside.
-    fn assert_next_len_matches(chan: &NetChan) {
+    fn assert_next_len_matches(chan: &mut NetChan) {
         let predicted = chan.next_packet_reliable_len();
         let built = chan.clone().build_packet(&[]).len();
         assert_eq!(
@@ -921,16 +954,16 @@ mod tests {
         let mut server = NetChan::new(FRAGMENT_S2C_MAX_SIZE);
         let mut client = NetChan::new(FRAGMENT_C2S_SIZE);
         assert_eq!(server.next_packet_reliable_len(), 8);
-        assert_next_len_matches(&server);
+        assert_next_len_matches(&mut server);
 
         // A plain reliable message.
         server.write_reliable(&[1; 300]);
         assert_eq!(server.next_packet_reliable_len(), 308);
-        assert_next_len_matches(&server);
+        assert_next_len_matches(&mut server);
         let pkt = server.build_packet(&[]);
         // In flight and not yet acknowledged: nothing reliable goes out.
         assert_eq!(server.next_packet_reliable_len(), 8);
-        assert_next_len_matches(&server);
+        assert_next_len_matches(&mut server);
 
         // The packet is lost; the client acknowledges a later one: the server resends it.
         drop(pkt);
@@ -941,7 +974,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(server.next_packet_reliable_len(), 308);
-        assert_next_len_matches(&server);
+        assert_next_len_matches(&mut server);
 
         // Acknowledged: a queue bigger than MAX_MSGLEN goes out as fragments.
         let pkt = server.build_packet(&[]);
@@ -951,12 +984,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(server.pending_reliable_bytes(), 0);
-        server.write_reliable(&[2; MAX_MSGLEN + 500]);
+        server.write_reliable(&noise(MAX_MSGLEN + 500));
         assert_eq!(
             server.next_packet_reliable_len(),
             8 + 2 + 8 + FRAGMENT_S2C_MAX_SIZE
         );
-        assert_next_len_matches(&server);
+        assert_next_len_matches(&mut server);
         let pkt = server.build_packet(&[]);
         client.process_packet(&pkt).unwrap().unwrap();
         server
@@ -966,10 +999,10 @@ mod tests {
 
         // Fragments under way plus a small queued message: the next fragment goes first.
         server.write_reliable(&[3; 50]);
-        assert_next_len_matches(&server);
+        assert_next_len_matches(&mut server);
         // Fragments of both streams at once, and a queue too large to wait.
         let mut both = NetChan::new(100);
-        both.create_fragments(&[4; 250]);
+        both.create_fragments(&noise(250));
         both.waitlist[FRAG_FILE_STREAM].push_back((
             1,
             VecDeque::from([OutFrag {
@@ -977,8 +1010,8 @@ mod tests {
                 data: vec![5; 40],
             }]),
         ));
-        both.write_reliable(&[6; MAX_RELIABLE_PAYLOAD + 10]);
-        assert_next_len_matches(&both);
+        both.write_reliable(&noise(MAX_RELIABLE_PAYLOAD + 10));
+        assert_next_len_matches(&mut both);
         assert_eq!(both.next_packet_reliable_len(), 8 + 2 + 16 + 100 + 40);
     }
 
@@ -1190,8 +1223,8 @@ mod tests {
         let mut server = NetChan::new(FRAGMENT_S2C_MAX_SIZE);
         let mut client = NetChan::new(FRAGMENT_C2S_SIZE);
         // Both files take several fragments.
-        assert!(server.create_file_fragments("a.bin", &vec![1u8; 3000], false));
-        assert!(server.create_file_fragments("b.bin", &vec![2u8; 3000], false));
+        assert!(server.create_file_fragments("a.bin", &vec![1u8; 3000], None));
+        assert!(server.create_file_fragments("b.bin", &vec![2u8; 3000], None));
         let mut a_done_at = None;
         let mut files = 0;
         for round in 0..200 {
@@ -1221,7 +1254,7 @@ mod tests {
         assert!(!server.is_file_transfer_active("a.bin"));
         // Idle acknowledgements (nothing in flight) never release anything: queue a third file
         // and flood the channel with acks of nothing.
-        assert!(server.create_file_fragments("c.bin", &vec![3u8; 3000], false));
+        assert!(server.create_file_fragments("c.bin", &vec![3u8; 3000], None));
         for _ in 0..10 {
             let ack = client.build_packet(&[]);
             server.process_packet(&ack).unwrap();
@@ -1237,13 +1270,13 @@ mod tests {
         let mut server = NetChan::new(FRAGMENT_S2C_MAX_SIZE);
         let mut client = NetChan::new(FRAGMENT_C2S_SIZE);
         let payload = vec![0xABu8; 2500];
-        assert!(server.create_file_fragments("maps/de_test.bsp", &payload, false));
+        assert!(server.create_file_fragments("maps/de_test.bsp", &payload, None));
         assert!(server.is_file_transfer_active("MAPS/DE_TEST.BSP"));
-        assert!(!server.create_file_fragments("", &payload, false));
-        assert!(!server.create_file_fragments("bad\0name", &payload, false));
-        assert!(!server.create_file_fragments("empty.txt", &[], false));
+        assert!(!server.create_file_fragments("", &payload, None));
+        assert!(!server.create_file_fragments("bad\0name", &payload, None));
+        assert!(!server.create_file_fragments("empty.txt", &[], None));
         // Duplicate active transfer returns true without queuing a second copy.
-        assert!(server.create_file_fragments("maps/de_test.bsp", &payload, false));
+        assert!(server.create_file_fragments("maps/de_test.bsp", &payload, None));
         assert_eq!(server.waitlist[FRAG_FILE_STREAM].len(), 1);
 
         let mut completed_file: Option<Vec<u8>> = None;
@@ -1273,7 +1306,7 @@ mod tests {
         let name_end = raw.iter().position(|&b| b == 0).unwrap();
         assert_eq!(&raw[..name_end], b"maps/de_test.bsp");
         let comp_end = name_end + 1 + raw[name_end + 1..].iter().position(|&b| b == 0).unwrap();
-        assert_eq!(&raw[name_end + 1..comp_end], b"");
+        assert_eq!(&raw[name_end + 1..comp_end], b"uncompressed");
         let size_start = comp_end + 1;
         let declared_len = u32::from_le_bytes(raw[size_start..size_start + 4].try_into().unwrap());
         assert_eq!(declared_len as usize, payload.len());

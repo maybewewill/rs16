@@ -237,7 +237,7 @@ evidence = "crates/cs-client/tests/phase10_ui.rs::ui_hud_hudtext_and_amx_dhud_ev
 [[item]]
 id = "ui_hud_weapon_selection_buckets"
 status = "tested"
-evidence = "crates/cs-client/src/ui/weapon_menu.rs::tests::a_slot_key_opens_the_bar_and_attack_takes_the_weapon"
+evidence = "crates/cs-clientcore/src/weapon_menu.rs::tests::a_slot_key_opens_the_bar_and_attack_takes_the_weapon"
 
 [[item]]
 id = "ui_hud_damage_direction_and_type_icons"

@@ -440,6 +440,16 @@ pub struct SmokePuff {
     pub start: f64,
     /// `+56`: when the puff dies.
     pub die: f64,
+    /// `+240`: how wide the puff was made, in units.
+    pub size: f32,
+    /// `+28`: how fast it grows, in thirtieths of a unit a second.
+    pub growth: f32,
+    /// `+124`: how fast it turns.
+    pub spin: f32,
+    /// Bit `0x20` of `+16`: the puff still hits the world.
+    pub collides: bool,
+    /// `+260`: where it was one frame ago.
+    pub prev: Vec3,
 }
 
 impl TempEnt {
@@ -1254,9 +1264,14 @@ impl TempEnts {
         }
         // `RandomFloat( 175, 225 )` units wide; the sprite is 64 pixels.
         let size = rng.float(175.0, 225.0);
-        let grey = rng.float(155.0, 175.0).clamp(0.0, 255.0) as u8;
         let frame = rng.long(0, 1) as f32;
-        let life = if stationary { 30.0 } else { 20.0 };
+        let (life, growth, turn) = if stationary {
+            (30.0, 0.05, 0.8)
+        } else {
+            (20.0, 0.1, 1.0)
+        };
+        let spin = rng.float(-turn, turn);
+        let grey = rng.float(155.0, 175.0).round() as u8;
         let gas = ModelRef::Client(GAS_PUFF_SPRITE);
         let t = self.insert(origin, gas, Priority::Low, world, now);
         t.flags &= !ftent::NOMODEL;
@@ -1268,6 +1283,7 @@ impl TempEnts {
         t.base_render_amt = 190.0;
         t.render_color = [grey, grey, grey];
         t.scale = size / 64.0;
+        t.angles.z = -1.0;
         t.velocity = velocity;
         t.round_scoped = true;
         t.smoke = Some(SmokePuff {
@@ -1279,6 +1295,11 @@ impl TempEnts {
             alpha: 190.0,
             start: now,
             die: now + life,
+            size,
+            growth,
+            spin,
+            collides: true,
+            prev: origin,
         });
     }
 
@@ -2906,8 +2927,8 @@ impl TempEnts {
         self.frame = (self.frame + 1) & 31;
         if clock.frametime.is_nan() || clock.frametime <= 0.0 {
             // The game stands still: everything is drawn where it is.
-            for t in &mut self.active {
-                t.drawn = t.smoke.is_some() || t.in_view(world);
+            for t in self.active.iter_mut().filter(|t| t.smoke.is_none()) {
+                t.drawn = t.in_view(world);
             }
             return;
         }
@@ -2928,11 +2949,9 @@ impl TempEnts {
             emitted: Vec::new(),
             sparks: Vec::new(),
         };
-        let mut second_rings: Vec<Vec3> = Vec::new();
         self.active.retain_mut(|t| {
             if t.smoke.is_some() {
-                t.drawn = true;
-                return smoke_think(t, step.time, step.dt, world, &mut second_rings);
+                return true;
             }
             t.drawn = false;
             step.entry(t)
@@ -2948,6 +2967,21 @@ impl TempEnts {
             let scale = rng.float(0.5, 1.0);
             self.ricochet_sprite(position, scale, world, rng, clock.time);
         }
+    }
+
+    /// One step of the clouds of smoke grenades. particleman.dll `0x10003260` moves them while it
+    /// draws, after the events of the frame: a burst moves and shows in the frame it is made in.
+    /// The puffs a puff makes wait for the next frame.
+    pub fn update_smoke(&mut self, clock: TempEntClock, world: &dyn FxWorld, rng: &mut FxRandom) {
+        let moves = clock.frametime > 0.0;
+        let mut second_rings: Vec<Vec3> = Vec::new();
+        self.active.retain_mut(|t| {
+            if t.smoke.is_none() {
+                return true;
+            }
+            t.drawn = true;
+            !moves || smoke_think(t, clock.time, clock.frametime, world, &mut second_rings)
+        });
         for origin in second_rings {
             self.spawn_smoke_second_ring(origin, world, rng, clock.time);
         }
@@ -3194,8 +3228,42 @@ fn spray_velocity(direction: Vec3, speed: f32, noise: f32, rng: &mut FxRandom) -
 /// The `0.6` of particleman.dll `0x10003840` (a puff that hit the world keeps this much speed).
 const SMOKE_HIT_SPEED_KEEP: f32 = 0.6;
 
+/// particleman.dll `0x10003840`: what the world (nothing else, trace flags 10) does to a puff that
+/// moved from `s.prev` to `t.origin`. A line that starts in a wall ends there (`EV_PlayerTrace`,
+/// hw.dll `0x101e2dc0`), so a puff made inside a wall stops turning at once.
+fn smoke_hit(t: &mut TempEnt, s: &mut SmokePuff, dt: f32, world: &dyn FxWorld) {
+    if !s.collides {
+        return;
+    }
+    let hit = if world.point_solid(s.prev) {
+        Some((0.0, Vec3::ZERO))
+    } else {
+        let hit = world.trace_line(s.prev, t.origin);
+        hit.filter(|h| h.fraction < 1.0)
+            .map(|h| (h.fraction, h.normal))
+    };
+    if let Some((fraction, normal)) = hit {
+        t.velocity *= SMOKE_HIT_SPEED_KEEP;
+        if t.velocity.length() < 10.0 {
+            t.velocity = Vec3::ZERO;
+            s.spin = 0.0;
+            s.collides = false;
+        }
+        t.origin = s.prev + t.velocity * (dt * fraction);
+        if normal.z > 0.9 && t.velocity.z == 0.0 {
+            t.velocity = Vec3::ZERO;
+            s.spin = 0.0;
+            s.collides = false;
+        }
+        t.velocity = (t.velocity - normal * (2.0 * t.velocity.dot(normal))) * 0.5;
+        t.angles *= 0.9;
+    }
+    s.prev = t.origin;
+}
+
 /// One frame of a `CPartSmokeGrenade`: client.dll `0x1006a540` (think) and particleman.dll
-/// `0x100036b0` (motion) / `0x10003840` (world hit). Returns whether the puff lives on.
+/// `0x100048a0`: `0x10004390` (growth), `0x100047b0` (turn), `0x100036b0` (motion) and
+/// `0x10003840` (world hit). Returns whether the puff lives on.
 fn smoke_think(
     t: &mut TempEnt,
     now: f64,
@@ -3206,32 +3274,23 @@ fn smoke_think(
     let Some(mut s) = t.smoke.take() else {
         return true;
     };
-    // Motion: `origin += velocity * dt` (the puff has no gravity). A hit with the world keeps
-    // 0.6 of the speed, stops a slow puff and reflects the rest at half strength.
-    if t.velocity != Vec3::ZERO && dt > 0.0 {
-        let target = t.origin + t.velocity * dt;
-        match world.trace_line(t.origin, target) {
-            Some(hit) if hit.fraction < 1.0 => {
-                t.origin = hit.end;
-                t.velocity *= SMOKE_HIT_SPEED_KEEP;
-                if t.velocity.length() < 10.0 {
-                    t.velocity = Vec3::ZERO;
-                } else {
-                    let d = t.velocity.dot(hit.normal) * -2.0;
-                    t.velocity = (t.velocity + hit.normal * d) * 0.5;
-                }
-            }
-            _ => t.origin = target,
-        }
-    }
-    // The think proper. The brightness only ever falls in the last 5 s: `+48` stays -1 so the
-    // growth branch of the original never runs.
+    // The brightness only ever falls in the last 5 s: `+48` stays -1, so the original never makes
+    // a puff brighter.
+    let age = (now - s.start) as f32;
     if (s.die - now) <= 5.0 && s.alpha > 0.0 {
-        s.alpha -= ((now - s.start) as f32) * 0.1;
+        s.alpha -= age * 0.1;
     }
-    if s.alpha <= 0.0 {
+    if s.alpha <= 0.0 || now >= s.die {
         return false;
     }
+    t.scale = (s.size + age * s.growth * 30.0) / 64.0;
+    if s.spin != 0.0 {
+        // The library starts at one degree (the `(0, 0, 1)` it is given as angles) and turns the
+        // other way than a sprite's roll.
+        t.angles.z = -(1.0 + age * s.spin.abs() * 30.0 * s.spin);
+    }
+    t.origin += t.velocity * dt;
+    smoke_hit(t, &mut s, dt, world);
     if s.trigger != 0.0 && now >= s.trigger && !s.damped {
         s.damped = true;
         s.trigger = now + 0.2;
@@ -4641,17 +4700,42 @@ mod tests {
     }
 
     fn gap_118_step(ents: &mut TempEnts, rng: &mut FxRandom, t: f64, dt: f32) {
-        let mut sounds = SoundQueue::default();
-        ents.update(
-            TempEntClock {
-                time: t,
-                frametime: dt,
-                gravity: 800.0,
-            },
-            &NoWorld,
-            rng,
-            &mut sounds,
-        );
+        let clock = TempEntClock {
+            time: t,
+            frametime: dt,
+            gravity: 800.0,
+        };
+        ents.update(clock, &NoWorld, rng, &mut SoundQueue::default());
+        ents.update_smoke(clock, &NoWorld, rng);
+    }
+
+    #[test]
+    fn a_smoke_burst_moves_and_shows_in_its_own_frame_and_its_ring_one_frame_later() {
+        let mut rng = FxRandom::new(3);
+        let mut ents = TempEnts::default();
+        let clock = |time| TempEntClock {
+            time,
+            frametime: 0.01,
+            gravity: 800.0,
+        };
+        // The events come between the two updates of a frame.
+        ents.update(clock(10.0), &NoWorld, &mut rng, &mut SoundQueue::default());
+        ents.spawn_smoke_clouds(Vec3::ZERO, &NoWorld, &mut rng, 10.0);
+        ents.update_smoke(clock(10.0), &NoWorld, &mut rng);
+        assert_eq!(ents.render_list().count(), 18);
+        for t in ents.active() {
+            assert!((t.origin - t.velocity * 0.01).length() < 1e-3);
+        }
+        gap_118_step(&mut ents, &mut rng, 10.01, 0.01);
+        assert_eq!(ents.active_smoke_puff_count(), 18 + 19);
+        assert_eq!(ents.render_list().count(), 18, "the ring waits");
+        // A standing clock draws all of them and moves none.
+        let places: Vec<Vec3> = ents.active().iter().map(|t| t.origin).collect();
+        gap_118_step(&mut ents, &mut rng, 10.01, 0.0);
+        assert_eq!(ents.render_list().count(), 18 + 19);
+        assert!(ents.active().iter().map(|t| t.origin).eq(places));
+        gap_118_step(&mut ents, &mut rng, 10.02, 0.01);
+        assert_eq!(ents.render_list().count(), 18 + 19);
     }
 
     #[test]
@@ -4692,6 +4776,87 @@ mod tests {
         assert!(h < 0.035 * 700.0 && h > 0.035 * 300.0, "{h}");
         // They moved far from the origin during the burst.
         assert!(burst.iter().any(|t| t.origin.length() > 40.0));
+    }
+
+    #[test]
+    fn smoke_puffs_grow_and_turn_as_long_as_they_live() {
+        // `0x10004390`: `size + age * growth * 30`, growth 0.1 for the thrown puffs and 0.05 for
+        // the ring. `0x100047b0`: `1 + age * |spin| * 30 * spin` degrees.
+        let mut rng = FxRandom::new(12);
+        let mut ents = TempEnts::default();
+        ents.spawn_smoke_clouds(Vec3::ZERO, &NoWorld, &mut rng, 0.0);
+        for i in 1..=100 {
+            gap_118_step(&mut ents, &mut rng, f64::from(i) * 0.1, 0.1);
+        }
+        let mut turned = 0;
+        for t in ents.active() {
+            let s = t.smoke.as_ref().unwrap();
+            let age = 10.0 - s.start as f32;
+            let grown = t.scale * 64.0 - s.size;
+            let rate = if s.stationary { 1.5 } else { 3.0 };
+            assert!((grown - age * rate).abs() < 0.01, "{grown} after {age} s");
+            assert!(s.spin.abs() <= if s.stationary { 0.8 } else { 1.0 });
+            let angle = 1.0 + age * 30.0 * s.spin * s.spin.abs();
+            assert!((t.angles.z + angle).abs() < 0.01, "{}", t.angles.z);
+            turned += usize::from(angle.abs() > 10.0);
+        }
+        assert!(turned > 20, "only {turned} of 37 turned");
+    }
+
+    #[test]
+    fn a_smoke_puff_stops_short_of_a_wall_and_one_made_in_it_does_not_turn() {
+        /// Solid from x = 95 on.
+        struct Wall;
+        impl FxWorld for Wall {
+            fn trace_line(&self, from: Vec3, to: Vec3) -> Option<FxTrace> {
+                let fraction = (95.0 - from.x) / (to.x - from.x);
+                (to.x > 95.0).then_some(FxTrace {
+                    fraction,
+                    end: from.lerp(to, fraction),
+                    normal: Vec3::NEG_X,
+                })
+            }
+            fn point_solid(&self, point: Vec3) -> bool {
+                point.x > 95.0
+            }
+        }
+        let mut rng = FxRandom::new(12);
+        let mut ents = TempEnts::default();
+        let step = |ents: &mut TempEnts, rng: &mut FxRandom, time: f64, frametime: f32| {
+            let clock = TempEntClock {
+                time,
+                frametime,
+                gravity: 800.0,
+            };
+            ents.update_smoke(clock, &Wall, rng);
+        };
+        ents.spawn_smoke_clouds(Vec3::ZERO, &Wall, &mut rng, 0.0);
+        // The first puff flies at 375 units a second along x: 0.5 s would take it 187.5 units.
+        step(&mut ents, &mut rng, 0.5, 0.5);
+        let first = &ents.active()[0];
+        let fraction = 95.0 / 187.5;
+        assert!((first.origin.x - 375.0 * 0.6 * 0.5 * fraction).abs() < 0.01);
+        // It is thrown back at half of 0.6 of its speed, and then slowed by the think.
+        assert!(first.velocity.x < 0.0);
+        step(&mut ents, &mut rng, 0.51, 0.01);
+        let (mut inside, mut outside) = (0, 0);
+        for t in ents.active() {
+            let s = t.smoke.as_ref().unwrap();
+            if s.stationary && t.origin.x > 95.0 {
+                inside += 1;
+                assert_eq!((s.spin, s.collides), (0.0, false));
+            } else if s.stationary {
+                outside += 1;
+                assert!(s.spin != 0.0 && s.collides);
+            }
+        }
+        assert!(inside > 0 && outside > 10, "{inside} {outside}");
+        let before: Vec<f32> = ents.active().iter().map(|t| t.angles.z).collect();
+        step(&mut ents, &mut rng, 5.0, 0.01);
+        for (t, before) in ents.active().iter().zip(before) {
+            let s = t.smoke.as_ref().unwrap();
+            assert_eq!(s.spin == 0.0, t.angles.z == before);
+        }
     }
 
     #[test]

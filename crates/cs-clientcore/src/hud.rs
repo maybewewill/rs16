@@ -2082,16 +2082,13 @@ impl ClientEffects {
             .or(self.last_update)
             .map_or(0.0, |t| (env.time - t).max(0.0) as f32);
         self.last_update = Some(env.time);
-        self.tempents.update(
-            TempEntClock {
-                time: env.time,
-                frametime,
-                gravity,
-            },
-            &EntityWorld(env),
-            &mut self.rng,
-            &mut self.sounds,
-        );
+        let clock = TempEntClock {
+            time: env.time,
+            frametime,
+            gravity,
+        };
+        self.tempents
+            .update(clock, &EntityWorld(env), &mut self.rng, &mut self.sounds);
 
         let fired = self.events.fire_due(env, &mut self.rng);
         for ev in &fired {
@@ -2138,6 +2135,8 @@ impl ClientEffects {
                 EventFx::Unhandled => {}
             }
         }
+        self.tempents
+            .update_smoke(clock, &EntityWorld(env), &mut self.rng);
         self.step_geiger(env.local_player, env.local_origin);
         self.hud.drawn(env.time);
         fired

@@ -1475,6 +1475,18 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         "Allow clients to download missing files (0 or 1)",
     );
     reg.register(
+        "sv_filetransfercompression",
+        "1",
+        CVarFlags::NONE,
+        "Pack files with bzip2 before they are sent to clients (0 or 1)",
+    );
+    reg.register(
+        "sv_filetransfermaxsize",
+        "10485760",
+        CVarFlags::NONE,
+        "Largest file in bytes the server sends to a client",
+    );
+    reg.register(
         "sv_allowupload",
         "1",
         srv,
@@ -1717,6 +1729,12 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         "0",
         srv,
         "[compat] Allow client auto-aim (0 or 1)",
+    );
+    reg.register(
+        "sv_allow_shaders",
+        "0",
+        srv,
+        "[compat] Allow clients to use the shader renderer (0 or 1)",
     );
     reg.register(
         "sv_allow_joystick",

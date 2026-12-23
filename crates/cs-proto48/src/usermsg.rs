@@ -68,10 +68,11 @@ impl UserMsgRegistry {
 
     /// Standard Counter-Strike 1.6 `UserMsg` table matching `ReGameDLL_CS/dlls/client.cpp:148-231`.
     pub fn cs16_default() -> Self {
-        // Retail Build 10210 `mp.dll`: `LinkUserMessages` (83 `REG_USER_MSG` in this order)
-        // followed by the voice manager's `VoiceMask` and `ReqState`, then the lazily registered
-        // `Logo` (85 in all: IDA of the shipped mp.dll finds 85 `REG_USER_MSG` sites, not 86).
+        // What HLDS build 10210 sends at the join (ids 64 to 147): the voice manager's two
+        // messages, made with the game rules, then `LinkUserMessages` in this order.
         const DEFS: &[(&str, i8)] = &[
+            ("VoiceMask", 8),
+            ("ReqState", 0),
             ("CurWeapon", 3),
             ("Geiger", 1),
             ("Flashlight", 2),
@@ -154,9 +155,6 @@ impl UserMsgRegistry {
             ("HudTextArgs", -1),
             ("Account", 5),
             ("HealthInfo", 5),
-            ("VoiceMask", 8),
-            ("ReqState", 0),
-            ("Logo", 1),
         ];
         let mut reg = Self::new();
         for (idx, &(name, size)) in DEFS.iter().enumerate() {
@@ -1803,7 +1801,7 @@ mod tests {
     #[test]
     fn gap_017_default_registry_has_every_retail_usermsg_and_can_send_the_dropped_ones() {
         let reg = UserMsgRegistry::cs16_default();
-        assert_eq!(reg.iter().count(), 85);
+        assert_eq!(reg.iter().count(), 84);
         for name in [
             "TutorText",
             "TutorLine",
@@ -1811,12 +1809,14 @@ mod tests {
             "TutorClose",
             "CZCareer",
             "CZCareerHUD",
-            "Logo",
         ] {
             assert!(reg.id_for_name(name).is_some(), "{name} missing");
         }
         // Ids follow retail registration order.
-        assert_eq!(reg.id_for_name("CurWeapon"), Some(USERMSG_BASE_ID));
+        assert_eq!(reg.id_for_name("VoiceMask"), Some(USERMSG_BASE_ID));
+        assert_eq!(reg.id_for_name("ReqState"), Some(USERMSG_BASE_ID + 1));
+        assert_eq!(reg.id_for_name("CurWeapon"), Some(USERMSG_BASE_ID + 2));
+        assert_eq!(reg.id_for_name("Logo"), None);
         assert_eq!(
             reg.id_for_name("TutorText").unwrap(),
             reg.id_for_name("VGUIMenu").unwrap() + 1
@@ -1836,10 +1836,16 @@ mod tests {
             b"x"
         ));
         assert!(crate::messages::write_svc_raw_usermsg(
-            &mut w, &reg, "Logo", b"1"
+            &mut w,
+            &reg,
+            "BlinkAcct",
+            b"1"
         ));
         assert!(!crate::messages::write_svc_raw_usermsg(
-            &mut w, &reg, "Logo", b"12"
+            &mut w,
+            &reg,
+            "BlinkAcct",
+            b"12"
         ));
         assert!(!crate::messages::write_svc_raw_usermsg(
             &mut w,

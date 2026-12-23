@@ -288,6 +288,19 @@ impl Client {
         self.last_fullupdate = 0.0;
         self.reset_frames();
         self.chan.clear();
+        self.chan.fragment_size = FRAGMENT_S2C_MAX_SIZE;
+    }
+
+    /// How long the pieces of what does not fit in one packet are (hw.dll `0x1020af50`): 1024
+    /// bytes until the client is fully in the game, then its `cl_dlmax`, from 256 to 1024.
+    pub(crate) fn set_piece_size(&mut self, cl_dlmax: Option<&str>) {
+        self.chan.fragment_size = if self.state == ClientState::Active {
+            cl_dlmax
+                .map_or(0, cs_cvar::parser::atoi)
+                .clamp(256, FRAGMENT_S2C_MAX_SIZE as i32) as usize
+        } else {
+            FRAGMENT_S2C_MAX_SIZE
+        };
     }
 
     /// A fresh connection from `addr` waiting for `new`.
@@ -426,5 +439,24 @@ mod tests {
         assert_eq!(c.chan.outgoing_sequence, outgoing);
         assert_eq!((c.addr, c.userid), (Some(addr), 7));
         assert_eq!((c.clear_time, c.last_heard), (11.0, 9.5));
+    }
+
+    #[test]
+    fn pieces_are_1024_long_until_the_client_is_in_the_game() {
+        let mut c = Client::connected(PeerAddr::Loopback(3), 7, 2.5);
+        for (state, asked, size) in [
+            (ClientState::Signon(SignonStage::AwaitSendEnts), "256", 1024),
+            (ClientState::Active, "512", 512),
+            (ClientState::Active, "100", 256),
+            (ClientState::Active, "9999", 1024),
+        ] {
+            c.state = state;
+            c.set_piece_size(Some(asked));
+            assert_eq!(c.chan.fragment_size, size, "{state:?} {asked}");
+        }
+        c.set_piece_size(None);
+        assert_eq!(c.chan.fragment_size, 256);
+        c.restart_signon(0.0);
+        assert_eq!(c.chan.fragment_size, 1024);
     }
 }

@@ -17,7 +17,7 @@ use cs_clientcore::cvars::ClientCvars;
 use cs_clientcore::entities::{AnimState, LastMove, ef, movetype};
 use cs_clientcore::events::{BulletType, EventFx, FiredEvent, ViewAnim};
 use cs_clientcore::hud::{CustomDecalInfo, evaluate_lightstyles};
-use cs_clientcore::predict::solid_entities;
+use cs_clientcore::predict::{solid_entities, solid_player};
 use cs_clientcore::tempents::{
     DynamicLight, FxRandom, FxTrace, FxWorld, ModelRef, ROCKET_FLARE_SPRITE, RenderEffect,
     RenderMode, SmokeList, TempEnt, ftent, goldsrc_palette_rgb, renderfx,
@@ -27,8 +27,8 @@ use cs_clientcore::{
     ModelKind as CoreModelKind, PrecacheTables, Prediction, RecordedCamera, SoundStart,
     VisibleEntity,
 };
-use cs_pm::collision::{CONTENTS_EMPTY, CONTENTS_SOLID, Hull, TraceResult, WorldCollision};
-use cs_pm::physent::PmPhysEnts;
+use cs_pm::collision::{CONTENTS_EMPTY, CONTENTS_SOLID, Hull, WorldCollision};
+use cs_pm::physent::{PM_NORMAL, PhysEnt, PmPhysEnts, player_trace, world_physent};
 use cs_pm::pm::TextureTable;
 use cs_proto48::demo::DemoRefParams;
 use cs_proto48::tempent::TempEffect;
@@ -52,10 +52,9 @@ use crate::render::lighting::{
 use crate::render::mdl_renderer::{STUDIO_LOOPING, studio_frame, viewmodel_transform_with_angles};
 use crate::render::particles::{BeamSystem, ParticleSystem};
 use crate::render::scene::{
-    BrushCollider, EF_NODRAW, EntRenderMode, ModelHandle, ModelKind, ModelRegistry,
+    EF_NODRAW, EntRenderMode, ModelHandle, ModelKind, ModelRegistry, POINT_HULL,
     RENDERFX_DEAD_PLAYER, RENDERFX_NO_DISSIPATION, RenderEntity, SOLID_BSP, SceneFrame, SpriteQuad,
-    ViewBasis, collect_glow_studio_boxes, collect_opaque_brush_colliders, trace_brush_collider,
-    trace_glow_occlusion_with_studio, trace_retail_shadow,
+    ViewBasis, glow_blockers, glow_is_hidden, trace_retail_shadow,
 };
 use crate::view_effects::{
     BobParams, RefdefCvars, RefdefInput, RefdefState, RefdefView, ViewModelLagState,
@@ -573,86 +572,15 @@ struct ViewAnimState {
     generation: u64,
 }
 
-/// A brush entity bullets can hit this frame.
-#[derive(Debug, Clone, Copy)]
-struct BulletBrushTarget {
-    entity: u16,
-    model: u16,
-    /// `rendermode == kRenderNormal`: an opaque brush takes `{shot1..5`, any other `{bproof1`.
-    plain: bool,
-    /// `physent_t::classnumber` (`entity_state_t::playerclass`, 1 marks a decalable breakable).
-    /// The retail `cstrike/delta.lst` does not put `playerclass` on the wire, so the client
-    /// always sees 0 and the `{break%i` decal is unreachable with real servers.
-    classnumber: u8,
-    collider: BrushCollider,
+/// What a bullet can meet: the solid things of the frame and the players where they are drawn, the
+/// shooter left out (`EV_SetSolidPlayers`, `hw.dll` `0x101a0450`).
+struct BulletWorld<'a> {
+    coll: &'a WorldCollision,
+    ents: Vec<PhysEnt>,
+    visible: &'a [VisibleEntity],
 }
 
-/// A player (or hostage) as the client's shot trace sees it: `CL_SetSolidPlayers` (`hw.dll`
-/// `0x101a0450`) gives players no model, so the point trace meets the plain hull box.
-#[derive(Debug, Clone, Copy)]
-struct BulletBody {
-    entity: u16,
-    min: Vec3,
-    max: Vec3,
-    /// `eflags & EFLAG_FLESH_SOUND`.
-    flesh: bool,
-}
-
-impl BulletBody {
-    fn from_visible(e: &VisibleEntity) -> Option<Self> {
-        let (mins, maxs) = match e.kind {
-            EntityKind::Player if e.state.solid != 0 => {
-                let half = if e.state.usehull == 1 { 18.0 } else { 36.0 };
-                (Vec3::new(-16.0, -16.0, -half), Vec3::new(16.0, 16.0, half))
-            }
-            // Retail tests the hitboxes of other studio models; the bounding box stands in.
-            EntityKind::Normal if matches!(e.state.solid, 2 | 3) => (e.state.mins, e.state.maxs),
-            _ => return None,
-        };
-        (e.modelindex != 0 && mins.cmplt(maxs).all()).then_some(Self {
-            entity: e.number,
-            min: e.origin + mins,
-            max: e.origin + maxs,
-            flesh: e.state.eflags & 2 != 0,
-        })
-    }
-
-    fn contains(&self, p: Vec3) -> bool {
-        p.cmpgt(self.min).all() && p.cmplt(self.max).all()
-    }
-
-    /// `(fraction, normal)` where the segment enters the box, 1/32 unit in front of it.
-    fn entry(&self, start: Vec3, end: Vec3) -> Option<(f32, Vec3)> {
-        let delta = end - start;
-        let (mut enter, mut leave, mut axis) = (f32::NEG_INFINITY, 1.0f32, 0usize);
-        for i in 0..3 {
-            if delta[i] == 0.0 {
-                if start[i] <= self.min[i] || start[i] >= self.max[i] {
-                    return None;
-                }
-                continue;
-            }
-            let (near, far) = if delta[i] > 0.0 {
-                (self.min[i], self.max[i])
-            } else {
-                (self.max[i], self.min[i])
-            };
-            let t = (near - start[i]) / delta[i];
-            if t > enter {
-                (enter, axis) = (t, i);
-            }
-            leave = leave.min((far - start[i]) / delta[i]);
-        }
-        if enter < 0.0 || enter >= leave {
-            return None;
-        }
-        let mut normal = Vec3::ZERO;
-        normal[axis] = -delta[axis].signum();
-        Some(((enter - 0.03125 / delta[axis].abs()).max(0.0), normal))
-    }
-}
-
-/// What a bullet trace hit: the world, or the brush entity `brush` indexes in the frame's targets.
+/// What a bullet trace hit.
 #[derive(Debug, Clone, Copy)]
 struct BulletTrace {
     fraction: f32,
@@ -660,13 +588,47 @@ struct BulletTrace {
     normal: Vec3,
     start_solid: bool,
     all_solid: bool,
+    /// The entity's number; 0 for the world.
     entity: u16,
-    model: u16,
+    /// Its model in the precache list; 0 for the world.
+    modelindex: u16,
+    /// `rendermode == kRenderNormal`: an opaque brush takes `{shot1..5`, any other `{bproof1`.
     plain: bool,
+    /// `physent_t::classnumber` (`entity_state_t::playerclass`, 1 marks a decalable breakable).
+    /// The retail `cstrike/delta.lst` does not put `playerclass` on the wire, so the client
+    /// always sees 0 and the `{break%i` decal is unreachable with real servers.
     classnumber: u8,
-    brush: Option<usize>,
-    /// `Some(flesh)` when a [`BulletBody`] was hit.
+    /// `Some(flesh)` (`eflags & EFLAG_FLESH_SOUND`) for a player, a hostage or another thing that
+    /// is not `SOLID_BSP`.
     body: Option<bool>,
+}
+
+impl BulletWorld<'_> {
+    /// `EV_PlayerTrace` with the point hull. Retail tests the hitboxes of a hostage; the box
+    /// stands in.
+    fn trace(&self, start: Vec3, end: Vec3) -> BulletTrace {
+        let hit = player_trace(self.coll, &self.ents, start, end, POINT_HULL, PM_NORMAL, -1);
+        let pe = usize::try_from(hit.ent)
+            .ok()
+            .filter(|&i| i > 0)
+            .and_then(|i| self.ents.get(i))
+            .map(|pe| pe.view);
+        let drawn = pe.and_then(|pe| self.visible.iter().find(|e| i32::from(e.number) == pe.info));
+        BulletTrace {
+            fraction: hit.fraction,
+            pos: hit.endpos,
+            normal: hit.plane_normal,
+            start_solid: hit.startsolid,
+            all_solid: hit.allsolid,
+            entity: pe.map_or(0, |pe| pe.info as u16),
+            modelindex: drawn.map_or(0, |e| e.modelindex),
+            plain: pe.is_none_or(|pe| pe.rendermode == 0),
+            classnumber: 0,
+            body: pe
+                .filter(|pe| pe.solid != SOLID_BSP)
+                .map(|_| drawn.is_some_and(|e| e.state.eflags & 2 != 0)),
+        }
+    }
 }
 
 /// The smoke colour and size `EV_HLDM_FireBullets` keeps between the pellets of one call.
@@ -1266,8 +1228,11 @@ pub struct ViewBuilder {
     gun_flash: bool,
     /// The own player had its flashlight on in the last picture.
     own_light: bool,
-    /// What the beam of the own flashlight can hit, while it is on.
-    beam_solids: Option<PmPhysEnts>,
+    /// The world and what is solid in it, no players, where the newest update has it. That is a
+    /// little ahead of where it is drawn. The engine fills this list when the packets are read
+    /// (`hw.dll` `0x101a4d50`), and the beam of the own flashlight, the lines of sight to glows,
+    /// the shots and the chase cameras all meet these.
+    solids: PmPhysEnts,
     /// The view angles the world was last drawn with, punch and roll included (`hw.dll`
     /// `0x1063eb94`).
     drawn_angles: Vec3,
@@ -1779,53 +1744,40 @@ pub(crate) fn is_client_alive(cd: &cs_proto48::delta::GoldSrcClientData) -> bool
 }
 
 impl ViewBuilder {
-    /// The solid things of the newest update, for the beam of the own flashlight.
-    fn solids_of_beam(
-        &self,
-        frames: &cs_clientcore::ClientFrames,
-        precache: &PrecacheTables,
-        emitted: &cs_clientcore::interp::EmitResult,
-    ) -> Option<PmPhysEnts> {
-        let on = emitted.own_effects & ef::DIMLIGHT != 0;
-        let frame = frames.current_frame().filter(|_| on)?;
-        let world = self.collision.as_deref();
-        Some(solid_entities(&frames.entities, precache, frame, world))
+    /// Takes over the solid things of the newest update.
+    fn take_solids(&mut self, frames: &cs_clientcore::ClientFrames, precache: &PrecacheTables) {
+        if let Some(frame) = frames.current_frame() {
+            let world = self.collision.as_deref();
+            self.solids = solid_entities(&frames.entities, precache, frame, world);
+        }
     }
 
-    /// The trace that keeps a chase camera in front of walls: the world and the solid brush
-    /// entities stop it, players do not.
-    fn chase_trace(&self, entities: &[VisibleEntity], from: Vec3, to: Vec3) -> ChaseTrace {
-        let Some(coll) = self.collision.as_deref() else {
+    /// The trace that keeps a chase camera in front of walls (`client.dll` `0x1006c510`): what is
+    /// not a `SOLID_BSP` is passed, unless the camera would be less than a unit behind it.
+    fn chase_trace(&self, from: Vec3, to: Vec3) -> ChaseTrace {
+        let Some(world) = self.collision.as_deref() else {
             return ChaseTrace {
                 end: to,
                 normal: Vec3::ZERO,
             };
         };
-        let brushes: Vec<BulletBrushTarget> = entities
-            .iter()
-            .filter(|e| e.model == CoreModelKind::Brush && i32::from(e.state.solid) == SOLID_BSP)
-            .filter_map(|e| {
-                let handle = self.models.resolve(i32::from(e.modelindex))?;
-                let ModelKind::Brush(submodel) = self.models.get(handle)?.kind else {
-                    return None;
-                };
-                Some(BulletBrushTarget {
-                    entity: e.number,
-                    model: handle.0,
-                    plain: true,
-                    classnumber: 0,
-                    collider: BrushCollider {
-                        submodel,
-                        origin: e.origin,
-                        angles: e.angles,
-                    },
-                })
-            })
-            .collect();
-        let hit = Self::trace_bullet(coll, &brushes, &[], from, to);
+        let ents = self.solids.physents_slice();
+        let trace =
+            |from, passed| player_trace(world, ents, from, to, POINT_HULL, PM_NORMAL, passed);
+        let mut hit = trace(from, -1);
+        for _ in 1..8 {
+            let wall = |pe: cs_pm::physent::PhysEntView| pe.solid == SOLID_BSP;
+            if hit.ent <= 0
+                || self.solids.physent(hit.ent).is_none_or(wall)
+                || hit.endpos.distance(to) < 1.0
+            {
+                break;
+            }
+            hit = trace(hit.endpos, hit.ent);
+        }
         ChaseTrace {
-            end: hit.pos,
-            normal: hit.normal,
+            end: hit.endpos,
+            normal: hit.plane_normal,
         }
     }
 
@@ -1833,7 +1785,6 @@ impl ViewBuilder {
     /// along `steer` or, without it, where the player looks.
     fn chase_view(
         &mut self,
-        entities: &[VisibleEntity],
         target: &VisibleEntity,
         steer: Option<Vec3>,
         director: bool,
@@ -1848,7 +1799,7 @@ impl ViewBuilder {
             solid: target.state.solid != 0,
         };
         let mut camera = std::mem::take(&mut self.chase_camera);
-        let trace = |from, to| self.chase_trace(entities, from, to);
+        let trace = |from, to| self.chase_trace(from, to);
         let view = if director {
             camera.directed(&target, frametime, trace)
         } else {
@@ -1986,7 +1937,7 @@ impl ViewBuilder {
             muzzle_flashes: Vec::new(),
             gun_flash: false,
             own_light: false,
-            beam_solids: None,
+            solids: PmPhysEnts::default(),
             drawn_angles: Vec3::ZERO,
             weather: Weather::default(),
             splash_frames: None,
@@ -2017,6 +1968,9 @@ impl ViewBuilder {
     /// `gfx/palette.lmp`, and read studio animation events.
     pub fn set_world_context(&mut self, collision: Option<Arc<WorldCollision>>, vfs: Option<Vfs>) {
         self.collision = collision;
+        self.solids = PmPhysEnts::default();
+        self.solids
+            .push_physent(world_physent(self.collision.as_deref()));
         self.materials = vfs
             .as_ref()
             .and_then(|v| v.read_bytes("sound/materials.txt").ok())
@@ -2394,7 +2348,7 @@ impl ViewBuilder {
                 .or_else(|| cd_snap.map(|c| c.origin)),
             standing_on: pred_snap.standing_on,
         });
-        self.beam_solids = self.solids_of_beam(conn.frames(), conn.precache(), &emitted);
+        self.take_solids(conn.frames(), conn.precache());
         let entities = &conn.frames().entities;
         self.watched_move = cd_snap
             .and_then(|cd| entities.get(u16::from(cd.observed_target)))
@@ -2493,7 +2447,7 @@ impl ViewBuilder {
             simorg: simorg.or(cd_snap.map(|c| c.origin)),
             standing_on: None,
         });
-        self.beam_solids = self.solids_of_beam(player.frames(), player.precache(), &emitted);
+        self.take_solids(player.frames(), player.precache());
         let entities = &player.frames_mut().entities;
         self.watched_move = cd_snap
             .and_then(|cd| entities.get(u16::from(cd.observed_target)))
@@ -2900,7 +2854,6 @@ impl ViewBuilder {
             let locked = observer_mode == 1;
             let director = locked && cvars.director && !fx.hud.director_stopped;
             let (chase_eye, chase_ang) = self.chase_view(
-                &emitted.entities,
                 target_e,
                 (!locked).then_some(view_angles),
                 director,
@@ -2943,7 +2896,7 @@ impl ViewBuilder {
             };
             let mut camera = std::mem::take(&mut self.chase_camera);
             let (death_eye, death_ang) = camera.death(&body, killer_at, dt_view, |from, to| {
-                self.chase_trace(&emitted.entities, from, to)
+                self.chase_trace(from, to)
             });
             self.chase_camera = camera;
             out.view_angles_override = Some(death_ang);
@@ -3019,7 +2972,6 @@ impl ViewBuilder {
             (Some(angles), _) if obs_chase => Some((eye, angles)),
             (_, Some(target_e)) if on_map && matches!(observer_mode, 5 | 6) && inset_chase => {
                 Some(self.chase_view(
-                    &emitted.entities,
                     target_e,
                     Some(view_angles),
                     director,
@@ -3274,7 +3226,7 @@ impl ViewBuilder {
             self.dlights.add_light(local_flashlight_dlight(
                 refdef_input.simorg + refdef_input.viewheight,
                 fwd,
-                self.collision.as_deref().zip(self.beam_solids.as_ref()),
+                self.collision.as_deref().map(|world| (world, &self.solids)),
                 now,
             ));
         } else if self.own_light
@@ -3576,7 +3528,6 @@ impl ViewBuilder {
         out.decals_reset = self.forget_marks_of_last_round(fired);
         self.collect_bullet_impacts_into(
             fired,
-            &out.scene.entities,
             &emitted.entities,
             now,
             show_client_impacts,
@@ -3771,19 +3722,11 @@ impl ViewBuilder {
     fn collect_bullet_impacts(
         &mut self,
         fired: &[FiredEvent],
-        scene_entities: &[RenderEntity],
         now: f64,
         show_client_impacts: bool,
     ) -> Vec<SoundStart> {
         let mut out = Vec::new();
-        self.collect_bullet_impacts_into(
-            fired,
-            scene_entities,
-            &[],
-            now,
-            show_client_impacts,
-            &mut out,
-        );
+        self.collect_bullet_impacts_into(fired, &[], now, show_client_impacts, &mut out);
         out
     }
 
@@ -3800,7 +3743,6 @@ impl ViewBuilder {
     fn collect_bullet_impacts_into(
         &mut self,
         fired: &[FiredEvent],
-        scene_entities: &[RenderEntity],
         visible: &[VisibleEntity],
         now: f64,
         show_client_impacts: bool,
@@ -3815,31 +3757,6 @@ impl ViewBuilder {
         {
             return;
         }
-        let targets: Vec<BulletBrushTarget> = scene_entities
-            .iter()
-            .filter(|e| (e.effects & EF_NODRAW) == 0 && e.solid == SOLID_BSP)
-            .filter_map(|e| {
-                let entry = self.models.get(e.model)?;
-                match entry.kind {
-                    ModelKind::Brush(submodel) => Some(BulletBrushTarget {
-                        entity: e.index,
-                        model: e.model.0,
-                        plain: e.rendermode == EntRenderMode::Normal,
-                        classnumber: 0,
-                        collider: BrushCollider {
-                            submodel,
-                            origin: e.origin,
-                            angles: e.angles,
-                        },
-                    }),
-                    _ => None,
-                }
-            })
-            .collect();
-        let bodies: Vec<BulletBody> = visible
-            .iter()
-            .filter_map(BulletBody::from_visible)
-            .collect();
         for ev in fired {
             let EventFx::Weapon(w) = &ev.fx else {
                 continue;
@@ -3848,104 +3765,27 @@ impl ViewBuilder {
                 continue;
             };
             // `EV_SetSolidPlayers(idx - 1)`: everyone but the shooter, the local player included.
-            let mut bodies = bodies.clone();
-            bodies.retain(|b| i32::from(b.entity) != fire.entity);
-            self.fire_bullets_retail(
-                &coll,
-                &targets,
-                &bodies,
-                fire,
-                now,
-                show_client_impacts,
-                sounds,
-            );
-        }
-    }
-
-    /// Traces the world, the brush entities and the players of the frame from `start` to `end`.
-    fn trace_bullet(
-        coll: &WorldCollision,
-        targets: &[BulletBrushTarget],
-        bodies: &[BulletBody],
-        start: Vec3,
-        end: Vec3,
-    ) -> BulletTrace {
-        // The engine's trace (`hw.dll` `0x101e2dc0`): one that starts in a solid ends there, and
-        // only a surface that was hit gives a normal.
-        let settle = |tr: TraceResult| {
-            let (fraction, pos) = if tr.start_solid {
-                (0.0, start)
-            } else {
-                (tr.fraction, tr.end_pos)
+            let players = visible
+                .iter()
+                .filter(|e| e.kind == EntityKind::Player && i32::from(e.number) != fire.entity);
+            let players = players.filter_map(|e| {
+                let mut state = e.state.clone();
+                state.modelindex = e.modelindex;
+                solid_player(e.number, &state, e.origin, e.angles)
+            });
+            let world = BulletWorld {
+                coll: &coll,
+                ents: self
+                    .solids
+                    .physents_slice()
+                    .iter()
+                    .cloned()
+                    .chain(players)
+                    .collect(),
+                visible,
             };
-            let normal = if tr.fraction < 1.0 && !tr.all_solid {
-                tr.plane_normal
-            } else {
-                Vec3::ZERO
-            };
-            (fraction, pos, normal)
-        };
-        let world = coll.trace_world(start, end, Hull::Point);
-        let (fraction, pos, normal) = settle(world);
-        let mut best = BulletTrace {
-            fraction,
-            pos,
-            normal,
-            start_solid: world.start_solid,
-            all_solid: world.all_solid,
-            entity: 0,
-            model: 0,
-            plain: true,
-            classnumber: 0,
-            brush: None,
-            body: None,
-        };
-        for (i, t) in targets.iter().enumerate() {
-            let tr = trace_brush_collider(coll, &t.collider, start, end);
-            let (fraction, pos, normal) = settle(tr);
-            if fraction < best.fraction {
-                best = BulletTrace {
-                    fraction,
-                    pos,
-                    normal,
-                    start_solid: tr.start_solid,
-                    all_solid: tr.all_solid,
-                    entity: t.entity,
-                    model: t.model,
-                    plain: t.plain,
-                    classnumber: t.classnumber,
-                    brush: Some(i),
-                    body: None,
-                };
-            }
+            self.fire_bullets_retail(&world, fire, now, show_client_impacts, sounds);
         }
-        for b in bodies {
-            // `PM_PlayerTrace`: a trace that starts inside has fraction 0.
-            let inside = b.contains(start);
-            let hit = if inside {
-                Some((0.0, Vec3::ZERO))
-            } else {
-                b.entry(start, end)
-            };
-            if let Some((fraction, normal)) = hit
-                && fraction < best.fraction
-            {
-                best = BulletTrace {
-                    fraction,
-                    pos: start + (end - start) * fraction,
-                    normal,
-                    start_solid: inside,
-                    all_solid: inside && b.contains(end),
-                    entity: b.entity,
-                    model: 0,
-                    plain: true,
-                    classnumber: 0,
-                    brush: None,
-                    body: Some(b.flesh),
-                };
-            }
-        }
-        best
     }
 
     /// `EV_HLDM_FireBullets` of `client.dll` (`0x10001f60`): every pellet is traced; each hit plays the texture sound and the
@@ -3957,9 +3797,7 @@ impl ViewBuilder {
     #[allow(clippy::too_many_arguments)]
     fn fire_bullets_retail(
         &mut self,
-        coll: &WorldCollision,
-        targets: &[BulletBrushTarget],
-        bodies: &[BulletBody],
+        world: &BulletWorld<'_>,
         fire: &cs_clientcore::events::BulletFire,
         now: f64,
         show_client_impacts: bool,
@@ -3996,7 +3834,7 @@ impl ViewBuilder {
             let mut penetration = fire.penetration;
             let mut sparks = false;
             for _pass in 0..16 {
-                let tr = Self::trace_bullet(coll, targets, bodies, src, end);
+                let tr = world.trace(src, end);
                 let travelled = tr.fraction * distance;
                 if travelled <= 0.0 || tr.fraction >= 1.0 {
                     break;
@@ -4012,10 +3850,12 @@ impl ViewBuilder {
                 let buckshot = matches!(fire.bullet, BulletType::Buckshot);
                 let tex = if !buckshot && tr.body == Some(true) {
                     b'F'
-                } else if buckshot || tr.brush.is_some() || tr.body.is_some() {
+                } else if buckshot || tr.entity != 0 {
                     0
                 } else {
-                    coll.trace_texture(0, src, end)
+                    world
+                        .coll
+                        .trace_texture(0, src, end)
                         .map_or(0, |name| bullet_texture_type(&self.materials, name))
                 };
                 if !buckshot {
@@ -4073,13 +3913,12 @@ impl ViewBuilder {
                 for i in 1..power.max(1) {
                     let probe_start = tr.pos + dir * i as f32;
                     let probe_end = probe_start + dir;
-                    let probe = Self::trace_bullet(coll, targets, bodies, probe_start, probe_end);
+                    let probe = world.trace(probe_start, probe_end);
                     if probe.start_solid
                         && !probe.all_solid
-                        && coll.point_contents(probe_end, Hull::Point) == CONTENTS_EMPTY
+                        && world.coll.point_contents(probe_end, Hull::Point) == CONTENTS_EMPTY
                     {
-                        let exit =
-                            Self::trace_bullet(coll, targets, bodies, probe_end, probe_start);
+                        let exit = world.trace(probe_end, probe_start);
                         self.decal_gunshot(
                             &exit,
                             tex,
@@ -4152,7 +3991,10 @@ impl ViewBuilder {
                 permanent: false,
                 player_spray: None,
                 entity_index: hit.entity,
-                model_index: hit.model,
+                model_index: self
+                    .models
+                    .resolve(i32::from(hit.modelindex))
+                    .map_or(0, |handle| handle.0),
             });
         }
         if sparks {
@@ -5391,34 +5233,24 @@ impl ViewBuilder {
         Some(r)
     }
 
-    /// Suppress `EntRenderMode::Glow` entities and `TE_GLOWSPRITE` tempents occluded by world BSP
-    /// or opaque `SOLID_BSP` brush entities (`R_SpriteGlowBlend`, `ref/gl/gl_sprite.c:220-242`,
-    /// read 2026-11-25).
+    /// Hides the glows (`EntRenderMode::Glow`, `TE_GLOWSPRITE` too) that something is in front of
+    /// (`hw.dll` `0x101fa870`).
     fn apply_glow_occlusion(&self, scene: &mut SceneFrame, trace_glow: bool) {
         let Some(world) = self.collision.as_deref() else {
             return;
         };
-        if !scene
+        let eye = scene.view.origin;
+        let mut glows = scene
             .entities
-            .iter()
-            .any(|e| e.rendermode == EntRenderMode::Glow && (e.effects & EF_NODRAW) == 0)
-        {
+            .iter_mut()
+            .filter(|e| e.rendermode == EntRenderMode::Glow && (e.effects & EF_NODRAW) == 0)
+            .peekable();
+        if glows.peek().is_none() {
             return;
         }
-        let colliders = collect_opaque_brush_colliders(&scene.entities, &self.models);
-        let eye = scene.view.origin;
-        // `r_traceglow 1` (hw.dll `0x101fa870` traces with flags 4 instead of 5): studio
-        // models block the line of sight too.
-        let studio = if trace_glow {
-            collect_glow_studio_boxes(&scene.entities, &self.models, eye)
-        } else {
-            Vec::new()
-        };
-        for e in &mut scene.entities {
-            if e.rendermode == EntRenderMode::Glow
-                && (e.effects & EF_NODRAW) == 0
-                && trace_glow_occlusion_with_studio(world, &colliders, &studio, eye, e.origin)
-            {
+        let blockers = glow_blockers(&self.solids, trace_glow);
+        for e in glows {
+            if glow_is_hidden(world, &blockers, eye, e.origin) {
                 e.renderamt = 0;
                 e.effects |= EF_NODRAW;
             }
@@ -5984,7 +5816,7 @@ mod tests {
         use cs_clientcore::{EventFx, FiredEvent};
         use cs_pm::collision::{CONTENTS_EMPTY, CONTENTS_SOLID};
 
-        let bsp = BspMap {
+        let mut bsp = BspMap {
             name: "wall".into(),
             skyname: String::new(),
             entities: Vec::new(),
@@ -6053,6 +5885,8 @@ mod tests {
             render_indices: Vec::new(),
             batches: Vec::new(),
         };
+        // The trace of the engine takes a model whose first node is the last one for empty.
+        bsp.nodes.push(bsp.nodes[0].clone());
 
         let mut builder = ViewBuilder::new();
         builder.set_world_context(Some(Arc::new(WorldCollision::from_bsp(&bsp))), None);
@@ -6086,7 +5920,7 @@ mod tests {
             }),
         }];
 
-        let _ = builder.collect_bullet_impacts(&fired, &[], 1.234, false);
+        let _ = builder.collect_bullet_impacts(&fired, 1.234, false);
         assert_eq!(builder.pending_decals.len(), 1);
         let p1 = builder.pending_decals[0].origin;
         // A new round takes the hole away and leaves the spray.
@@ -6109,7 +5943,7 @@ mod tests {
         assert!((p1.z + 3.2).abs() < 0.2, "z={}", p1.z);
 
         builder.pending_decals.clear();
-        let _ = builder.collect_bullet_impacts(&fired, &[], 99.876, false);
+        let _ = builder.collect_bullet_impacts(&fired, 99.876, false);
         let p2 = builder.pending_decals[0].origin;
         assert!(
             (p1 - p2).length() < 1e-5,
@@ -6388,7 +6222,7 @@ mod tests {
             let mut b = slab_builder(x, x + 500.0);
             b.materials = TextureTable::parse(materials);
             let fired = [bullet_event(bullet, 1, [0.0, 0.0], 8192.0, 1, seed)];
-            let _ = b.collect_bullet_impacts(&fired, &[], 1.0, false);
+            let _ = b.collect_bullet_impacts(&fired, 1.0, false);
             let count = |color| {
                 let streaks = &b.particles.retail().streaks;
                 streaks.iter().filter(|s| s.color == color).count()
@@ -6420,7 +6254,7 @@ mod tests {
         // leaves the wall and the exit face gets its own decal, sparks and smoke.
         let mut builder = slab_builder(128.0, 136.0);
         let fired = [bullet_event(BulletType::Mm762, 1, [0.0, 0.0], 4096.0, 2, 7)];
-        let sounds = builder.collect_bullet_impacts(&fired, &[], 1.0, false);
+        let sounds = builder.collect_bullet_impacts(&fired, 1.0, false);
         let xs: Vec<f32> = builder.pending_decals.iter().map(|d| d.origin.x).collect();
         assert_eq!(xs.len(), 2, "entry and exit decals: {xs:?}");
         // Traces stop 1/32 unit short of the surface.
@@ -6452,6 +6286,146 @@ mod tests {
         assert_eq!(tex, 1, "{sounds:?}");
     }
 
+    /// The solid things of an update that has `visible` where they are drawn.
+    fn solids_of(
+        builder: &ViewBuilder,
+        precache: &PrecacheTables,
+        visible: &[VisibleEntity],
+    ) -> PmPhysEnts {
+        let entities = visible.iter().map(|e| cs_clientcore::frames::FrameEntity {
+            state: cs_proto48::delta::GoldSrcEntityState {
+                number: e.number,
+                modelindex: e.modelindex,
+                origin: e.origin,
+                angles: e.angles,
+                rendermode: e.rendermode,
+                ..e.state.clone()
+            },
+            is_new: false,
+        });
+        let frame = cs_clientcore::frames::Frame {
+            entities: entities.collect(),
+            ..Default::default()
+        };
+        let mut store = cs_clientcore::entities::EntityStore::default();
+        store.max_clients = 4;
+        solid_entities(&store, precache, &frame, builder.collision.as_deref())
+    }
+
+    #[test]
+    fn a_bullet_marks_a_moving_part_of_the_map_with_its_number_and_model() {
+        use cs_assets::bsp::{BspModel, Plane};
+
+        let mut bsp = slab_bsp(400.0, 500.0);
+        // `*1` is a slab from x = -16 to 16.
+        let (plane, node) = (bsp.planes.len(), bsp.nodes.len());
+        bsp.planes.extend([-16.0, 16.0].map(|dist| Plane {
+            normal: Vec3::X,
+            dist,
+            plane_type: 0,
+        }));
+        for (i, children) in [[node as i16 + 1, -2], [-2, -1]].into_iter().enumerate() {
+            let mut n = bsp.nodes[0].clone();
+            (n.plane, n.children, n.num_faces) = ((plane + i) as u32, children, 0);
+            bsp.nodes.push(n);
+        }
+        bsp.models.push(BspModel {
+            head_nodes: [node as i32, -1, -1, -1],
+            mins: Vec3::splat(-16.0),
+            maxs: Vec3::splat(16.0),
+            ..bsp.models[0].clone()
+        });
+        let mut builder = ViewBuilder::new();
+        builder.set_world_context(Some(Arc::new(WorldCollision::from_bsp(&bsp))), None);
+        let mut precache = PrecacheTables::default();
+        for (index, name) in [(1u16, "maps/slab.bsp"), (2, "*1")] {
+            let entry = cs_clientcore::PrecacheEntry {
+                name: name.into(),
+                download_size: 0,
+                flags: 0,
+            };
+            precache.models.insert(index, entry);
+        }
+        let lift = VisibleEntity {
+            number: 10,
+            kind: EntityKind::Normal,
+            model: cs_clientcore::ModelKind::Brush,
+            modelindex: 2,
+            origin: Vec3::X * 100.0,
+            angles: Vec3::ZERO,
+            frame: 0.0,
+            sequence: 0,
+            rendermode: 0,
+            renderamt: 255,
+            renderfx: 0,
+            rendercolor: [255; 3],
+            local_player: false,
+            studio_lerp: false,
+            latched: Default::default(),
+            state: cs_proto48::delta::GoldSrcEntityState {
+                solid: SOLID_BSP as u8,
+                mins: Vec3::splat(-16.0),
+                maxs: Vec3::splat(16.0),
+                ..Default::default()
+            },
+        };
+        builder.solids = solids_of(&builder, &precache, std::slice::from_ref(&lift));
+        let (view, _) = builder.build_parts(
+            &precache,
+            &mut ClientEffects::default(),
+            &BTreeMap::new(),
+            None,
+            Some(0),
+            None,
+            cs_clientcore::interp::EmitResult {
+                entities: vec![lift],
+                ..Default::default()
+            },
+            vec![bullet_event(BulletType::Mm762, 1, [0.0, 0.0], 4096.0, 1, 7)],
+            Vec3::ZERO,
+            &ViewInputs::default(),
+        );
+        let mark = &view.decals[0];
+        assert!((mark.origin.x - 84.0).abs() < 0.1, "{mark:?}");
+        assert_eq!((mark.entity_index, mark.model_index), (10, 2));
+    }
+
+    /// `hw.dll` `0x101a4d50`: the solid list is of the newest update, whatever is drawn.
+    #[test]
+    fn shots_and_cameras_meet_things_where_the_newest_update_has_them() {
+        let mut b = slab_builder(400.0, 500.0);
+        let mut thing = world_physent(None);
+        thing.model = cs_pm::physent::PhysModel::None;
+        thing.view.is_brush_model = false;
+        thing.view.info = 10;
+        thing.view.origin = Vec3::new(100.0, 0.0, 0.0);
+        (thing.view.mins, thing.view.maxs) = (Vec3::splat(-16.0), Vec3::splat(16.0));
+        thing.view.rendermode = 2;
+        let fired = [bullet_event(BulletType::Mm762, 1, [0.0, 0.0], 4096.0, 1, 7)];
+        for (solid, decal, camera) in [(SOLID_BSP, 84.0, 84.0), (3, 400.0, 400.0)] {
+            thing.view.solid = solid;
+            b.solids = PmPhysEnts::default();
+            b.solids.push_physent(world_physent(b.collision.as_deref()));
+            b.solids.push_physent(thing.clone());
+            b.pending_decals.clear();
+            let _ = b.collect_bullet_impacts(&fired, 1.0, false);
+            let marks: Vec<_> = b.pending_decals.iter().collect();
+            // A lift takes the mark; a hostage takes the bullet, but no mark.
+            if solid == SOLID_BSP {
+                assert_eq!(marks.len(), 1);
+                assert!((marks[0].origin.x - decal).abs() < 0.1, "{marks:?}");
+                assert_eq!(marks[0].entity_index, 10);
+                assert_eq!(marks[0].decal_name, "{bproof1");
+            } else {
+                assert!(marks.is_empty(), "{marks:?}");
+            }
+            // The camera stops at the lift and looks past the hostage.
+            let hit = b.chase_trace(Vec3::ZERO, Vec3::X * 450.0);
+            assert!((hit.end.x - camera).abs() < 0.1, "{hit:?}");
+            assert_eq!(hit.normal, Vec3::NEG_X);
+        }
+    }
+
     #[test]
     fn bullet_on_player_plays_bullet_hit() {
         let player = |number: u16, x: f32, eflags: u8, usehull: u8| VisibleEntity {
@@ -6481,7 +6455,7 @@ mod tests {
             let mut b = slab_builder(400.0, 500.0);
             let fired = [bullet_event(bullet, 1, [0.0, 0.0], 4096.0, 2, 7)];
             let mut out = Vec::new();
-            b.collect_bullet_impacts_into(&fired, &[], visible, 1.0, false, &mut out);
+            b.collect_bullet_impacts_into(&fired, visible, 1.0, false, &mut out);
             (out, b.pending_decals.len(), b.wall_puffs.len())
         };
         // The shooter (entity 1) stands around the muzzle and is not hit.
@@ -6526,13 +6500,13 @@ mod tests {
     fn gap_117_thick_wall_and_zero_penetration_stop_at_the_first_surface() {
         let mut builder = slab_builder(128.0, 228.0);
         let fired = [bullet_event(BulletType::Mm762, 1, [0.0, 0.0], 4096.0, 2, 7)];
-        let _ = builder.collect_bullet_impacts(&fired, &[], 1.0, false);
+        let _ = builder.collect_bullet_impacts(&fired, 1.0, false);
         assert_eq!(builder.pending_decals.len(), 1, "19 units cannot cross 100");
         assert_eq!(builder.wall_puffs.len(), 1);
 
         let mut builder = slab_builder(128.0, 136.0);
         let fired = [bullet_event(BulletType::Mm762, 1, [0.0, 0.0], 4096.0, 0, 7)];
-        let sounds = builder.collect_bullet_impacts(&fired, &[], 1.0, false);
+        let sounds = builder.collect_bullet_impacts(&fired, 1.0, false);
         assert!(builder.pending_decals.is_empty() && sounds.is_empty());
     }
 
@@ -6546,7 +6520,7 @@ mod tests {
             let bsp = slabs_bsp(slabs);
             builder.set_world_context(Some(Arc::new(WorldCollision::from_bsp(&bsp))), None);
             let fired = [bullet_event(BulletType::Mm762, 1, [0.0, 0.0], 4096.0, 2, 7)];
-            let _ = builder.collect_bullet_impacts(&fired, &[], 1.0, false);
+            let _ = builder.collect_bullet_impacts(&fired, 1.0, false);
             let at = builder.pending_decals.iter().map(|d| d.origin.x.round());
             at.collect::<Vec<_>>()
         };
@@ -6561,10 +6535,10 @@ mod tests {
         // 9mm goes through walls only within 800 units of the gun.
         let mut near = slab_builder(500.0, 508.0);
         let fired = [bullet_event(BulletType::Nine, 1, [0.0, 0.0], 4096.0, 2, 3)];
-        let _ = near.collect_bullet_impacts(&fired, &[], 1.0, false);
+        let _ = near.collect_bullet_impacts(&fired, 1.0, false);
         assert_eq!(near.pending_decals.len(), 2, "wall at 500: entry + exit");
         let mut far = slab_builder(1200.0, 1208.0);
-        let _ = far.collect_bullet_impacts(&fired, &[], 1.0, false);
+        let _ = far.collect_bullet_impacts(&fired, 1.0, false);
         assert_eq!(
             far.pending_decals.len(),
             1,
@@ -6584,7 +6558,7 @@ mod tests {
                 1,
                 seed,
             )];
-            let _ = b.collect_bullet_impacts(&fired, &[], now, false);
+            let _ = b.collect_bullet_impacts(&fired, now, false);
             b.pending_decals
                 .iter()
                 .map(|d| (d.origin.y, d.origin.z))
@@ -6602,7 +6576,7 @@ mod tests {
             1,
             42,
         )];
-        let sounds = b.collect_bullet_impacts(&fired, &[], 1.0, false);
+        let sounds = b.collect_bullet_impacts(&fired, 1.0, false);
         assert!(
             !sounds
                 .iter()
@@ -6658,7 +6632,7 @@ mod tests {
         }
         builder.ensure_registry(&PrecacheTables::default());
         let fired = [bullet_event(BulletType::Mm762, 1, [0.0, 0.0], 4096.0, 1, 5)];
-        let _ = builder.collect_bullet_impacts(&fired, &[], 10.0, false);
+        let _ = builder.collect_bullet_impacts(&fired, 10.0, false);
         let mut out = FrameView::default();
         builder.puff_clock = 10.0;
         builder.emit_wall_puffs(&mut out, 10.01, 10.01);
@@ -6735,10 +6709,9 @@ mod tests {
             start_solid: false,
             all_solid: false,
             entity: 4,
-            model: 1,
+            modelindex: 1,
             plain,
             classnumber,
-            brush: None,
             body: None,
         };
         let style = ImpactStyle {
@@ -6765,7 +6738,7 @@ mod tests {
     fn gap_117_wall_puffs_drift_play_35fps_and_die_after_thirty_frames() {
         let mut builder = slab_builder(128.0, 228.0);
         let fired = [bullet_event(BulletType::Mm762, 1, [0.0, 0.0], 4096.0, 1, 5)];
-        let _ = builder.collect_bullet_impacts(&fired, &[], 10.0, false);
+        let _ = builder.collect_bullet_impacts(&fired, 10.0, false);
         let p0 = builder.wall_puffs[0];
         assert_eq!(p0.frame, 0.0);
         builder.puff_clock = 10.0;
@@ -6994,7 +6967,7 @@ mod tests {
         use cs_pm::collision::{CONTENTS_EMPTY, CONTENTS_SOLID};
         use cs_proto48::delta::GoldSrcEntityState;
 
-        let bsp = BspMap {
+        let mut bsp = BspMap {
             name: "glow_view".into(),
             skyname: String::new(),
             entities: Vec::new(),
@@ -7091,6 +7064,8 @@ mod tests {
             render_indices: Vec::new(),
             batches: Vec::new(),
         };
+        // The trace of the engine takes a model whose first node is the last one for empty.
+        bsp.nodes.push(bsp.nodes[0].clone());
 
         let mut builder = ViewBuilder::new();
         let coll = Arc::new(WorldCollision::from_bsp(&bsp));
@@ -7156,6 +7131,8 @@ mod tests {
             latched: Default::default(),
             state: GoldSrcEntityState {
                 solid,
+                mins: Vec3::splat(-8.0),
+                maxs: Vec3::splat(8.0),
                 ..Default::default()
             },
         };
@@ -7193,6 +7170,10 @@ mod tests {
         };
 
         step_tempents(&mut fx, &fx_world, 1.05);
+        builder.solids = solids_of(&builder, &precache, &emitted.entities);
+        // The crate is drawn elsewhere: only where the newest update has it counts.
+        let mut emitted = emitted;
+        emitted.entities[0].origin = Vec3::new(20.0, -20.0, 0.0);
         let (frame_view, _) = builder.build_parts(
             &precache,
             &mut fx,
@@ -10718,7 +10699,7 @@ mod tests {
     }
 
     #[test]
-    fn gap_151_view_builder_trace_glow_handles_solid_studio_dead_and_ducking_hulls() {
+    fn gap_151_r_traceglow_hides_glows_behind_hostages_but_not_behind_players() {
         use cs_clientcore::interp::EmitResult;
         use cs_clientcore::{ModelKind as CoreModelKind, PrecacheEntry};
         use cs_proto48::delta::{GoldSrcClientData, GoldSrcEntityState};
@@ -10778,6 +10759,8 @@ mod tests {
             let mut fx = ClientEffects::default();
             let mut inp = inputs(1.0);
             inp.trace_glow = trace_glow;
+            let entities = vec![occluder, glow_ent(50, glow_pos)];
+            builder.solids = solids_of(&builder, &precache, &entities);
             let (frame, _) = builder.build_parts(
                 &precache,
                 &mut fx,
@@ -10786,7 +10769,7 @@ mod tests {
                 Some(0),
                 None,
                 EmitResult {
-                    entities: vec![occluder, glow_ent(50, glow_pos)],
+                    entities,
                     ..Default::default()
                 },
                 Vec::new(),
@@ -10860,8 +10843,8 @@ mod tests {
             "SOLID_TRIGGER studio prop must not occlude"
         );
 
-        // 2. Dead player (RENDERFX_DEAD_PLAYER) and non-solid player (solid = 0) never occlude.
-        let base_player = VisibleEntity {
+        // 2. A player never does: the engine has none in its list when it draws.
+        let player = VisibleEntity {
             number: 2,
             kind: EntityKind::Player,
             model: CoreModelKind::Studio,
@@ -10885,38 +10868,7 @@ mod tests {
                 ..Default::default()
             },
         };
-        let mut dead_player = base_player.clone();
-        dead_player.renderfx = RENDERFX_DEAD_PLAYER;
-        dead_player.state.renderfx = RENDERFX_DEAD_PLAYER;
-        assert!(
-            !run_case(dead_player, Vec3::new(200.0, 0.0, 100.0), true),
-            "RENDERFX_DEAD_PLAYER must not occlude glows"
-        );
-        let mut nonsolid_player = base_player.clone();
-        nonsolid_player.state.solid = 0;
-        assert!(
-            !run_case(nonsolid_player, Vec3::new(200.0, 0.0, 100.0), true),
-            "SOLID_NOT player must not occlude glows"
-        );
-
-        // 3. Ducking player hull (±18 Z): ray from eye (0,0,100) to (200,0,150) passes x=100 at
-        //    z=125 (origin.z + 25 > origin.z + 18) -> NOT occluded when ducking, OCCLUDED standing.
-        let mut ducking_player = base_player.clone();
-        ducking_player.state.usehull = 1;
-        ducking_player.state.mins = Vec3::new(-16.0, -16.0, -18.0);
-        ducking_player.state.maxs = Vec3::new(16.0, 16.0, 18.0);
-        assert!(
-            run_case(ducking_player.clone(), Vec3::new(200.0, 0.0, 100.0), true),
-            "ducking player still occludes ray at origin.z"
-        );
-        assert!(
-            !run_case(ducking_player, Vec3::new(200.0, 0.0, 150.0), true),
-            "ducking player must NOT occlude ray passing above z + 18 (z + 25)"
-        );
-        assert!(
-            run_case(base_player, Vec3::new(200.0, 0.0, 150.0), true),
-            "standing player (±36 Z) DOES occlude ray at z + 25"
-        );
+        assert!(!run_case(player, Vec3::new(200.0, 0.0, 100.0), true));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

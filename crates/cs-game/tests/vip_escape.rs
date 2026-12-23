@@ -40,7 +40,15 @@ fn sized_zone(class: &str, origin: &str) -> Entity {
 }
 
 fn setup_vip_bench(extra: Vec<Entity>, max_clients: u8, vgui: bool) -> Bench {
-    let mut entities = spawns(4, 4);
+    vip_bench_with_spawns(spawns(4, 4), extra, max_clients, vgui)
+}
+
+fn vip_bench_with_spawns(
+    mut entities: Vec<Entity>,
+    extra: Vec<Entity>,
+    max_clients: u8,
+    vgui: bool,
+) -> Bench {
     entities.push(sized_zone("func_vip_safetyzone", "3000 0 0"));
     entities.extend(extra);
     let mut b = Bench::with_config(
@@ -449,6 +457,48 @@ fn vip_killed_rewards_the_killer() {
         b.run(|game, _| game.state().players[0].as_ref().unwrap().money),
         t_before_restart + REWARD_VIP_ASSASSINATED
     );
+}
+
+/// `CBasePlayer::Spawn` (mp.dll `0x100a00e7`, `0x100a05f5`): the player counts as alive before its
+/// spawn point is chosen. A VIP that was dead and whose point is taken kills who stands there; the
+/// win check of that death must not find the VIP dead (as an `as_oilrig` round restart on HLDS).
+#[test]
+fn a_vip_that_spawns_onto_somebody_is_not_assassinated() {
+    // Two points so close together that one player blocks both.
+    let mut points = spawns(1, 1);
+    points.push(spawn_at("info_player_start", "110 0 0"));
+    let mut b = vip_bench_with_spawns(points, Vec::new(), 4, false);
+    enter(&mut b, 1);
+    // The second player is the VIP: it spawns after the other one took the place.
+    join(&mut b, 1, 2, 1);
+    b.run(|game, eng| {
+        game.restart_round_now(eng);
+        game.end_freeze_period(eng);
+    });
+    join(&mut b, 0, 2, 1);
+    b.run(|game, eng| {
+        assert!(game.state().players[1].as_ref().unwrap().is_vip);
+        // Without a terrorist the game never starts, so every death asks who has won.
+        assert!(!game.state().rules.game_started());
+        game.damage_player(eng, 1, None, 1000.0, dmg::GENERIC);
+    });
+    b.step(5);
+    assert!(centre_texts(&b).contains(&"#VIP_Assassinated".to_string()));
+    b.probe.clear_messages();
+    b.run(|game, eng| game.restart_round_now(eng));
+    b.step(5);
+    let deaths = b
+        .messages()
+        .iter()
+        .filter(|m| matches!(m, CsUserMsg::DeathMsg { killer_id: 0, .. }))
+        .count();
+    assert!(deaths > 0, "nobody was crushed: {:?}", b.messages());
+    assert_eq!(centre_texts(&b), Vec::<String>::new());
+    assert_eq!(audio_codes(&b), Vec::<String>::new());
+    b.run(|game, eng| {
+        assert_eq!(eng.ent(eng.client_edict(1)).unwrap().deadflag, DEAD_NO);
+        assert_eq!(game.state().rules.win_status(), WinStatus::None);
+    });
 }
 
 #[test]

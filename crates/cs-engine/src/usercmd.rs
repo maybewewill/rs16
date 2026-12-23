@@ -643,6 +643,7 @@ impl<G: GameDll> Server<G> {
         }
         view.userinfo = info;
         view.userinfo_dirty = true;
+        self.clients[usize::from(slot)].set_piece_size(view.userinfo.get("cl_dlmax"));
         self.call_game(|game, eng| game.client_userinfo_changed(eng, slot));
     }
 }

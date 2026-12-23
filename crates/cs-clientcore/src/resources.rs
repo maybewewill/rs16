@@ -744,10 +744,11 @@ pub fn is_safe_to_download(path: &str) -> bool {
 }
 
 /// Parses an assembled GoldSrc file stream (`Netchan_CopyFileFragments`): the file name, the
-/// compressor name (`bz2` or empty), the declared uncompressed size (`u32`), then the data.
+/// compressor name, the declared uncompressed size (`u32`), then the data: a bzip2 body after
+/// `bz2`, the file itself after anything else (servers send `uncompressed`).
 /// Refused (`None`): an unsafe name, a name starting with `!` (customizations stay in memory
-/// in the original; there is no store for them here), a compressor other than `bz2`, a declared
-/// size of 0 or over [`MAX_FILE_SIZE`], and data whose real size differs from the declared one.
+/// in the original; there is no store for them here), a declared size of 0 or over
+/// [`MAX_FILE_SIZE`], and data whose real size differs from the declared one.
 pub fn parse_file_stream(stream: &[u8]) -> Option<ReceivedFile> {
     let mut pos = 0;
     let cstr = |pos: &mut usize| -> Option<String> {
@@ -772,10 +773,8 @@ pub fn parse_file_stream(stream: &[u8]) -> Option<ReceivedFile> {
         framed.extend_from_slice(body);
         // Bounded by the declared size: a bomb stops at the limit.
         decompress_stream(&framed, declared as usize).ok()?
-    } else if compressor.is_empty() {
-        body.to_vec()
     } else {
-        return None;
+        body.to_vec()
     };
     (data.len() == declared as usize).then_some(ReceivedFile { name, data })
 }
@@ -963,6 +962,16 @@ mod tests {
                 data: b"abc".to_vec()
             })
         );
+        // Every compressor but bz2 means plain data (hw.dll `0x101db1b0`).
+        for compressor in ["uncompressed", "lzss"] {
+            assert_eq!(
+                parse_file_stream(&stream("models/a.mdl", compressor, 3, b"abc")),
+                Some(ReceivedFile {
+                    name: "models/a.mdl".to_string(),
+                    data: b"abc".to_vec()
+                })
+            );
+        }
         assert_eq!(parse_file_stream(b"x"), None);
     }
 
@@ -997,11 +1006,7 @@ mod tests {
             parse_file_stream(&stream("models/a.mdl", "", MAX_FILE_SIZE + 1, b"abc")),
             None
         );
-        // A compressor other than bz2, and bz2 that is not bzip2.
-        assert_eq!(
-            parse_file_stream(&stream("models/a.mdl", "lzss", 3, b"abc")),
-            None
-        );
+        // bz2 that is not bzip2.
         assert_eq!(
             parse_file_stream(&stream("models/a.mdl", "bz2", 3, b"abc")),
             None

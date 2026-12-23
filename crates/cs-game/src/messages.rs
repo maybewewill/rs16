@@ -30,10 +30,12 @@ use crate::teams::team_name;
 /// `LinkUserMessages`: every `REG_USER_MSG` in the order of the source (which fixes the ids the
 /// clients see, `USERMSG_BASE_ID` and up) with its size, -1 for a variable one. The Condition
 /// Zero and bot messages are registered like the others, so the ids stay those of the original
-/// even where the game never sends them. Build 10210's `mp.dll` has 85 `REG_USER_MSG` sites
-/// (`Account` and `HealthInfo` among them; there is no `GoingToGuard*` message: those are
-/// `BotChatter` event names), the same table as `UserMsgRegistry::cs16_default`.
+/// even where the game never sends them. An HLDS of build 10210 registers 84 (`Account` and
+/// `HealthInfo` among them, no `Logo`), the same table as `UserMsgRegistry::cs16_default`.
 pub(crate) const USER_MESSAGES: &[(&str, i8)] = &[
+    // `CVoiceGameMgr::Init`: `InstallGameRules` comes before `LinkUserMessages`.
+    ("VoiceMask", 8),
+    ("ReqState", 0),
     ("CurWeapon", 3),
     ("Geiger", 1),
     ("Flashlight", 2),
@@ -116,11 +118,6 @@ pub(crate) const USER_MESSAGES: &[(&str, i8)] = &[
     ("HudTextArgs", -1),
     ("Account", 5),
     ("HealthInfo", 5),
-    // `CVoiceGameMgr::Init` (the voice manager of `InstallGameRules`) and the lazily registered
-    // `Logo`: 85 `REG_USER_MSG` sites in all (see `UserMsgRegistry::cs16_default`).
-    ("VoiceMask", 8),
-    ("ReqState", 0),
-    ("Logo", 1),
 ];
 
 /// `MAX_MOTD_CHUNK` and `MAX_MOTD_LENGTH` (`gamerules.h`).
@@ -457,7 +454,8 @@ fn scoreboard_settings(eng: &EngineApi<'_>) -> (i32, i32) {
 }
 
 /// `HealthInfo` then `Account` of the player `subject` to `receiver` as `InitHUD` sends them
-/// (mp.dll `0x10088770`): the value when the receiver's scoreboard shows it, -1 when not.
+/// (mp.dll `0x10088770`): the value when the receiver's scoreboard shows it, -1 when not. The
+/// health is `m_iClientHealth`, what the player itself was last told.
 fn scoreboard_info_to(
     g: &GameState,
     eng: &mut EngineApi<'_>,
@@ -473,9 +471,7 @@ fn scoreboard_info_to(
     ) else {
         return;
     };
-    let health = eng
-        .ent(eng.client_edict(subject as u8))
-        .map_or(0, |v| v.health as i32);
+    let health = s.client_health;
     let player_id = entity_index(subject);
     eng.send_usermsg(
         MsgDest::One(receiver),
@@ -1023,7 +1019,7 @@ mod tests {
         for &(name, _) in USER_MESSAGES {
             assert!(name.len() < 16, "{name}");
         }
-        assert_eq!(reg.id_for_name("CurWeapon"), Some(USERMSG_BASE_ID));
+        assert_eq!(reg.id_for_name("VoiceMask"), Some(USERMSG_BASE_ID));
         assert!(USER_MESSAGES.len() + usize::from(USERMSG_BASE_ID) <= 255);
     }
 }

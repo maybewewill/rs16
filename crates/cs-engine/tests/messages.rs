@@ -1039,7 +1039,7 @@ fn sends_within_one_call_stop_at_the_backlog_cap() {
 }
 
 #[test]
-fn msgdest_broadcast_preserves_emission_order_with_one_unreliable() {
+fn msgdest_broadcast_follows_what_went_to_single_clients() {
     let (mut h, mut a, mut b) = two_active(TestGame::default());
     let bot_slot = Rc::new(Cell::new(None));
     let bot_out = Rc::clone(&bot_slot);
@@ -1061,7 +1061,9 @@ fn msgdest_broadcast_preserves_emission_order_with_one_unreliable() {
 
     let a_got: Vec<String> = prints(&a).into_iter().skip(a_before).collect();
     let b_got: Vec<String> = prints(&b).into_iter().skip(b_before).collect();
-    assert_eq!(a_got, vec!["1-one", "2-bcast", "3-one", "4-bcast"]);
+    // `MSG_BROADCAST` goes to `sv.datagram`, which `SV_UpdateToReliableMessages` appends to the
+    // clients' datagrams at the end of the frame.
+    assert_eq!(a_got, vec!["1-one", "3-one", "2-bcast", "4-bcast"]);
     assert_eq!(b_got, vec!["2-bcast", "4-bcast"]);
     assert_eq!(h.server.client_reliable_backlog(bot), 0);
 }

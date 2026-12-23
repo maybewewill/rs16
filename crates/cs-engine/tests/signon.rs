@@ -162,16 +162,22 @@ fn signon_opcode_order_matches_golden_capture() {
 }
 
 #[test]
-fn signon_survives_every_third_packet_dropped() {
+fn signon_survives_a_third_of_the_packets_dropped() {
     let mut h = Harness::new(4);
     let mut probe = h.add_probe("Player");
-    probe.transport_mut().set_faults(Faults {
-        drop_every: 3,
-        ..Faults::default()
-    });
-    step_until(&mut h, &mut [&mut probe], 3000, "InGame", |_, p| {
-        p[0].state() == &ProbeState::InGame
-    });
+    // Not every third packet exactly: a lost piece goes out again three packets later, and a
+    // loss in step with that hits it for ever.
+    for period in [3, 2, 5, 3, 4, 2, 3].into_iter().cycle().take(1000) {
+        if probe.state() == &ProbeState::InGame {
+            break;
+        }
+        probe.transport_mut().set_faults(Faults {
+            drop_every: period,
+            ..Faults::default()
+        });
+        h.step(&mut [&mut probe], 1);
+    }
+    assert_eq!(probe.state(), &ProbeState::InGame);
     assert_eq!(h.server.client_state(0), ClientState::Active);
     assert_eq!(h.server.game().client_put_in_server_calls, 1);
     assert!(probe.transport().fault_stats().dropped > 0);

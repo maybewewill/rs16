@@ -34,7 +34,9 @@ use cs_proto48::messages::{
     write_clc_delta, write_clc_fileconsistency, write_clc_move_ex, write_clc_resourcelist,
     write_clc_stringcmd, write_clc_voicedata,
 };
-use cs_proto48::netchan::{FRAGMENT_C2S_SIZE, NetChan, SplitPacketAssembler};
+use cs_proto48::netchan::{
+    FRAGMENT_C2S_SIZE, FRAGMENT_S2C_MAX_SIZE, NetChan, SplitPacketAssembler,
+};
 use cs_transport::{PacketTransport, PeerAddr};
 
 use crate::commands::{
@@ -1200,9 +1202,11 @@ impl<T: PacketTransport> Connection<T> {
     }
 
     fn queue_reliable(&mut self, bytes: &[u8]) {
+        let piece_size = self.piece_size();
         let Some(chan) = self.chan.as_mut() else {
             return;
         };
+        chan.fragment_size = piece_size;
         if chan.pending_reliable_bytes() + bytes.len() > MAX_RELIABLE_BACKLOG {
             self.disconnect_with("reliable message queue overflow".to_string());
             return;
@@ -1541,12 +1545,15 @@ impl<T: PacketTransport> Connection<T> {
             },
             "setinfo" | "userinfo" => self.setinfo(&cmd),
             "upload" => {
+                let piece_size = self.piece_size();
                 if self.cvars.float("cl_allowupload") > 0.0
                     && let Some((bytes, md5)) = &self.custom_spray
                     && let Some(chan) = self.chan.as_mut()
                 {
                     let name = format!("!MD5{}", md5_digest_hex(md5));
-                    let _ = chan.create_file_fragments(&name, bytes, false);
+                    let packed = cs_proto48::compress::compress_bz2(bytes, bytes.len());
+                    chan.fragment_size = piece_size;
+                    let _ = chan.create_file_fragments(&name, bytes, packed.as_deref());
                 }
             }
             _ => {
@@ -2784,6 +2791,20 @@ impl<T: PacketTransport> Connection<T> {
 
     // ---- sending -----------------------------------------------------------------------
 
+    /// How long the pieces of what does not fit in one packet are (hw.dll `0x101a2f60`): 128
+    /// bytes until the client is in the game, then `cl_dlmax`.
+    fn piece_size(&self) -> usize {
+        if self.state != ConnState::InGame {
+            return FRAGMENT_C2S_SIZE;
+        }
+        let limit = self.cvars.float("cl_dlmax");
+        if limit < 16.0 {
+            256
+        } else {
+            limit.min(FRAGMENT_S2C_MAX_SIZE as f32) as usize
+        }
+    }
+
     /// The interpolation part of a command as the net graph draws it.
     fn command_lerp(&self) -> f32 {
         let interp = self.frames.settings.interp;
@@ -3722,11 +3743,23 @@ mod fx_tests {
     }
 
     #[test]
+    fn pieces_are_128_long_until_the_client_is_in_the_game() {
+        let mut conn = connection();
+        conn.set_cvar("cl_dlmax", "512");
+        conn.state = ConnState::Signon;
+        assert_eq!(conn.piece_size(), 128);
+        conn.state = ConnState::InGame;
+        for (asked, size) in [("512", 512), ("15", 256), ("20", 20), ("5000", 1024)] {
+            conn.set_cvar("cl_dlmax", asked);
+            assert_eq!(conn.piece_size(), size, "{asked}");
+        }
+    }
+
+    #[test]
     fn connection_net_graph_tracks_drops_choke_invalid_delta_rtt_and_lerp() {
         use cs_proto48::messages::{
             write_svc_choke, write_svc_packetentities_delta, write_svc_time,
         };
-        use cs_proto48::netchan::FRAGMENT_S2C_MAX_SIZE;
 
         let mut conn = connection();
         conn.chan = Some(NetChan::new(FRAGMENT_C2S_SIZE));

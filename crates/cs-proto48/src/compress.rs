@@ -1,8 +1,11 @@
-//! BZ2 decompression of reassembled netchan fragment streams (`Netchan_CopyNormalFragments`,
-//! `ReHLDS/engine/net_chan.cpp`): a stream that starts with `b"BZ2\0"` carries a bzip2 body.
+//! BZ2 packing of netchan fragment streams: a stream that starts with `b"BZ2\0"` carries a bzip2
+//! body. Packed by `Netchan_CreateFragments` (hw.dll `0x101dbdf0`), unpacked by
+//! `Netchan_CopyNormalFragments` (`ReHLDS/engine/net_chan.cpp`).
 
+use std::borrow::Cow;
 use std::io::Read;
 
+use bzip2::{Action, Compress, Compression, Status};
 use bzip2_rs::DecoderReader;
 
 use crate::bitbuf::ProtoError;
@@ -11,6 +14,32 @@ use crate::bitbuf::ProtoError;
 pub const MAX_DECOMPRESSED_STREAM: usize = 4 * 1024 * 1024;
 
 const BZ2_PREFIX: &[u8] = b"BZ2\0";
+
+/// `BZ2_bzBuffToBuffCompress(.., 9, 0, 30)`: `data` as one bzip2 body, or `None` when that takes
+/// more than `limit` bytes.
+pub fn compress_bz2(data: &[u8], limit: usize) -> Option<Vec<u8>> {
+    if data.is_empty() || limit == 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(limit);
+    let status = Compress::new(Compression::new(9), 30)
+        .compress_vec(data, &mut out, Action::Finish)
+        .ok()?;
+    (status == Status::StreamEnd && out.len() <= limit).then_some(out)
+}
+
+/// The form `Netchan_CreateFragments` sends `payload` in: `b"BZ2\0"` and the packed body, unless
+/// that is longer than the payload itself or the payload already starts that way.
+pub fn compress_stream(payload: &[u8]) -> Cow<'_, [u8]> {
+    if payload.starts_with(BZ2_PREFIX) {
+        return Cow::Borrowed(payload);
+    }
+    let limit = payload.len().saturating_sub(BZ2_PREFIX.len());
+    match compress_bz2(payload, limit) {
+        Some(body) => Cow::Owned([BZ2_PREFIX, &body].concat()),
+        None => Cow::Borrowed(payload),
+    }
+}
 
 /// Decompress a `b"BZ2\0"`-prefixed stream; any other payload is returned unchanged.
 ///
