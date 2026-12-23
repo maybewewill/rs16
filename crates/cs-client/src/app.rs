@@ -876,11 +876,10 @@ impl Cs16App {
     /// `#Spec_No_PIP` when a team player in in-eye mode asks for the inset.
     fn spec_check_inset(&mut self, now: f64) {
         let main_mode = self.frame_view.observer_mode;
+        self.cvars.set_watched_player(self.frame_view.last_player);
         if self.frame_view.alive || main_mode == 0 {
             return;
         }
-        self.cvars
-            .set_watched_player(self.frame_view.observed_target);
         let pip = self.cvars.get_i32("spec_pip");
         let out =
             cs_client::spectator_inset::check_settings(cs_client::spectator_inset::CheckInput {
@@ -3973,7 +3972,6 @@ impl Cs16App {
             let sess_now_pre = self.session.now();
             self.session.set_corpse_stay(f64::from(corpsestay));
             self.session.set_gun_smoke(self.cvars.gun_smoke());
-            self.session.step_geiger(sess_now_pre);
             let cl_weather_i = self.cvars.get_i32("cl_weather").clamp(0, 3);
             let inputs = ViewInputs {
                 now: sess_now_pre,

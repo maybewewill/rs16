@@ -188,6 +188,7 @@ impl WebRenderFramePlan {
             self.viewmodel_fov,
             &self.aspect_mode,
             self.gl_widescreen_yfov,
+            self.z_far,
         );
         let aspect = if self.aspect_mode.eq_ignore_ascii_case("4:3_stretch") {
             4.0 / 3.0

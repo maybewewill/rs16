@@ -10,6 +10,7 @@ use std::sync::Arc;
 use cs_clientcore::cvars::sort_userinfo;
 use cs_clientcore::events::FiredEvent;
 use cs_clientcore::hud::{ClientEffects, HudClientData, HudState};
+use cs_clientcore::tempents::{FxRandom, fresh_seed};
 use cs_clientcore::{
     ConnState, Connection, ConnectionConfig, ConsoleCommand, CrosshairBody, DemoPlayer,
     MIRRORED_CVARS, SoundCommand, ViewAngleUpdate, VoiceEvent,
@@ -112,9 +113,11 @@ pub struct Session {
 
 impl Session {
     pub fn none() -> Self {
+        let mut view = ViewBuilder::new();
+        view.seed_effects(fresh_seed());
         Self {
             kind: Kind::None,
-            view: ViewBuilder::new(),
+            view,
             map_name: None,
             collision: None,
             vfs: None,
@@ -193,13 +196,15 @@ impl Session {
         let collision = self.collision.clone();
         with_conn_mut!(self, c => {
             c.frames_mut().set_remote_is_local(local);
+            c.fx_mut().rng = FxRandom::new(fresh_seed());
             c.set_fx_world(Box::new(MapFxWorld::new(collision, vfs, link)));
         }, else ());
     }
 
     /// Starts offline `.dem` playback from parsed `HLDEMO` Protocol 5 bytes.
     pub fn start_demo(vfs: Option<&Vfs>, bytes: &[u8]) -> Result<Self, String> {
-        let player = DemoPlayer::from_bytes(bytes).map_err(|e| format!("bad demo: {e}"))?;
+        let mut player = DemoPlayer::from_bytes(bytes).map_err(|e| format!("bad demo: {e}"))?;
+        player.fx_mut().rng = FxRandom::new(fresh_seed());
         let mut s = Self::none();
         s.vfs = vfs.cloned();
         s.kind = Kind::Demo {
@@ -852,14 +857,6 @@ impl Session {
         match &mut self.kind {
             Kind::Demo { player, .. } => player.fx_mut().gun_smoke = on,
             _ => with_conn_mut!(self, c => c.fx_mut().gun_smoke = on, else ()),
-        }
-    }
-
-    /// Steps Geiger radiation clicks on the session's `ClientEffects` (throttled internally).
-    pub fn step_geiger(&mut self, now: f64) {
-        match &mut self.kind {
-            Kind::Demo { player, .. } => player.fx_mut().step_geiger(now),
-            _ => with_conn_mut!(self, c => c.fx_mut().step_geiger(now), else ()),
         }
     }
 

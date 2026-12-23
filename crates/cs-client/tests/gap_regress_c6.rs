@@ -573,8 +573,10 @@ fn gap_223_scoped_aug_sg552_viewmodel_stays_visible_and_camera_narrows_viewmodel
     let cam = Camera::default();
     let base_vm_fov = 90.0f32;
     let zoomed_vm_fov = base_vm_fov * (55.0 / 90.0);
-    let p_unzoomed = cam.viewmodel_proj_matrix_yfov(1280.0, 720.0, base_vm_fov, "widescreen", true);
-    let p_zoomed = cam.viewmodel_proj_matrix_yfov(1280.0, 720.0, zoomed_vm_fov, "widescreen", true);
+    let p_unzoomed =
+        cam.viewmodel_proj_matrix_yfov(1280.0, 720.0, base_vm_fov, "widescreen", true, 4096.0);
+    let p_zoomed =
+        cam.viewmodel_proj_matrix_yfov(1280.0, 720.0, zoomed_vm_fov, "widescreen", true, 4096.0);
     let expected_ratio = (45.0f32.to_radians().tan()) / (27.5f32.to_radians().tan());
     let actual_ratio = p_zoomed.x_axis.x / p_unzoomed.x_axis.x;
     assert!(

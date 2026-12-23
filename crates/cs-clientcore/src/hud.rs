@@ -25,7 +25,7 @@ use glam::Vec3;
 use crate::events::{EventFx, EventQueue, FiredEvent, FxEnv, ViewAnim, WeaponFireFx};
 use crate::gunsmoke::smoke_of_shot;
 use crate::sound::{
-    ATTN_NORM, PITCH_NORM, SoundCommand, SoundQueue, SoundStart, VoiceEvent, VoiceQueue, chan,
+    PITCH_NORM, SoundCommand, SoundQueue, SoundStart, VoiceEvent, VoiceQueue, chan,
 };
 use crate::tempents::{
     Corpse, FxRandom, FxTrace, FxWorld, ModelRef, RenderEffect, SmokeCloudConfig, TeTextMessage,
@@ -510,6 +510,117 @@ pub enum PickupKind {
     Item { classname: String },
 }
 
+/// The line about the player or hostage in the crosshair (`CHudStatusBar`, client.dll
+/// `0x10065c00`): what `StatusText` and `StatusValue` sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusBar {
+    format: String,
+    /// Number 0 stands for the parts without a number.
+    values: [i16; 8],
+    changed: bool,
+}
+
+/// A piece of the status bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatusPart {
+    Text(String),
+    /// `%c`: 1 a friend, 2 an enemy, 3 a hostage.
+    Relation(i16),
+    /// `%h`: the word "Health".
+    Health,
+    /// `%i`
+    Number(i16),
+    /// `%p`: the name of this player, in the colour of the team for the whole line.
+    Player(u8),
+}
+
+impl Default for StatusBar {
+    fn default() -> Self {
+        Self {
+            format: String::new(),
+            values: [1, 0, 0, 0, 0, 0, 0, 0],
+            changed: true,
+        }
+    }
+}
+
+impl StatusBar {
+    /// `StatusText`: only line 0 exists.
+    pub fn set_text(&mut self, line: u8, text: &str) {
+        if line == 0 {
+            self.format = text.to_owned();
+            self.changed = true;
+        }
+    }
+
+    /// `StatusValue`
+    pub fn set_value(&mut self, index: u8, value: i16) {
+        if (1..8).contains(&index) {
+            self.values[usize::from(index)] = value;
+            self.changed = true;
+        }
+    }
+
+    pub fn format(&self) -> &str {
+        &self.format
+    }
+
+    /// The pieces of `format`, all for one line of the screen. A line of the format begins with
+    /// the number of a value and is left out while that is 0.
+    pub fn parts(&self, format: &str) -> Vec<StatusPart> {
+        /// `atoi` of the digits at the front, and what follows them.
+        fn number(text: &str) -> (usize, &str) {
+            let end = text
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(text.len());
+            (text[..end].parse().unwrap_or(0), &text[end..])
+        }
+        let mut parts = Vec::new();
+        let mut plain = String::new();
+        for line in format.split('\n') {
+            let (index, mut rest) = number(line);
+            if self.values.get(index).is_none_or(|&v| v == 0) {
+                continue;
+            }
+            while let Some(c) = rest.chars().next() {
+                rest = &rest[c.len_utf8()..];
+                if c != '%' {
+                    plain.push(c);
+                    continue;
+                }
+                let Some(kind) = rest.chars().next() else {
+                    break;
+                };
+                rest = &rest[kind.len_utf8()..];
+                if kind == '%' {
+                    plain.push('%');
+                    continue;
+                }
+                let (index, after) = number(rest);
+                rest = after;
+                let Some(&value) = self.values.get(index) else {
+                    continue;
+                };
+                let part = match kind {
+                    'c' => StatusPart::Relation(value),
+                    'h' => StatusPart::Health,
+                    'i' => StatusPart::Number(value),
+                    'p' => StatusPart::Player(u8::try_from(value).unwrap_or(0)),
+                    _ => continue,
+                };
+                if !plain.is_empty() {
+                    parts.push(StatusPart::Text(std::mem::take(&mut plain)));
+                }
+                parts.push(part);
+            }
+        }
+        if !plain.is_empty() {
+            parts.push(StatusPart::Text(plain));
+        }
+        parts
+    }
+}
+
 /// Everything the HUD shows, as the server's messages left it.
 #[derive(Debug, Clone)]
 pub struct HudState {
@@ -563,10 +674,9 @@ pub struct HudState {
     /// planted (`0x10052fa9`), and again after `ShowTimer` (`0x10053826`).
     pub timer_visible: bool,
     pub status_icons: StatusIcons,
-    /// `StatusText`: the format of each status bar line.
-    pub status_text: BTreeMap<u8, String>,
-    /// `StatusValue`: the numbers the status text refers to.
-    pub status_values: BTreeMap<u8, i16>,
+    pub status_bar: StatusBar,
+    /// The player a status bar or a spectator looked at last (client.dll `0x10117db4`), 0 at first.
+    pub last_player: u8,
     pub players: BTreeMap<u8, PlayerScore>,
     /// `TeamScore`.
     pub team_scores: BTreeMap<String, i16>,
@@ -697,8 +807,8 @@ impl Default for HudState {
             round_time_new: false,
             timer_visible: true,
             status_icons: StatusIcons::default(),
-            status_text: BTreeMap::new(),
-            status_values: BTreeMap::new(),
+            status_bar: StatusBar::default(),
+            last_player: 0,
             players: BTreeMap::new(),
             team_scores: BTreeMap::new(),
             deaths: VecDeque::new(),
@@ -1011,6 +1121,20 @@ impl HudState {
     /// The next messages count from the picture that shows `time` (`CHud::Redraw`).
     fn drawn(&mut self, time: f64) {
         self.message_time = self.clock.replace(time).unwrap_or(0.0);
+        if std::mem::take(&mut self.status_bar.changed) {
+            // The health of whoever is in the crosshair counts as that of the player named last,
+            // even when it is a hostage's.
+            for part in self.status_bar.parts(&self.status_bar.format) {
+                match part {
+                    StatusPart::Player(number) => self.last_player = number,
+                    StatusPart::Number(health) => {
+                        self.player_health
+                            .insert(self.last_player, i32::from(health));
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// `MsgFunc_Money` (client.dll `0x10046530`).
@@ -1137,10 +1261,10 @@ impl HudState {
             }
             CsUserMsg::StatusText { line, text } => {
                 self.spectator_updates = self.spectator_updates.wrapping_add(1);
-                self.status_text.insert(*line, text.clone());
+                self.status_bar.set_text(*line, text);
             }
             CsUserMsg::StatusValue { index, value } => {
-                self.status_values.insert(*index, *value);
+                self.status_bar.set_value(*index, *value);
             }
             CsUserMsg::ScoreInfo {
                 player_id,
@@ -1516,6 +1640,7 @@ impl HudState {
                 self.screen_fade = None;
                 self.screen_shake = ScreenShake::default();
                 self.status_icons = StatusIcons::default();
+                self.status_bar = StatusBar::default();
                 self.geiger_range = 0;
                 // `CHudMessage::Reset` (client.dll 0x100378f0) empties every slot. The centre
                 // text of `TextMsg` is another element and stays.
@@ -1647,8 +1772,6 @@ pub struct ClientEffects {
     pub gun_attachments: Option<[Vec3; 4]>,
     /// The `gunsmoke` toggle (client.dll `0x1011c2a8`), off at the start.
     pub gun_smoke: bool,
-    /// Earliest client time for the next Geiger counter click.
-    geiger_next_time: f64,
     /// The last time [`ClientEffects::update`] ran, for the frame time of the next.
     last_update: Option<f64>,
     /// Counts [`ClientEffects::clear_effects`]: what else belongs to one server and one map goes
@@ -1673,7 +1796,6 @@ impl Default for ClientEffects {
             shell_times: VecDeque::new(),
             gun_attachments: None,
             gun_smoke: false,
-            geiger_next_time: 0.0,
             last_update: None,
             cleared: 0,
         }
@@ -1706,7 +1828,6 @@ impl ClientEffects {
         self.tempents.clear();
         self.sounds.clear();
         self.voice.clear();
-        self.geiger_next_time = 0.0;
         self.last_update = None;
         self.cleared = self.cleared.wrapping_add(1);
     }
@@ -1925,13 +2046,8 @@ impl ClientEffects {
                     self.tempents.clear_round();
                 }
                 EventFx::CreateSmoke { first: true, args } => {
-                    self.tempents.spawn_smoke_clouds_ex(
+                    self.tempents.spawn_smoke_clouds(
                         args.origin,
-                        SmokeCloudConfig {
-                            light_smoke: args.bparam1 != 0,
-                            max_smokepuffs: self.max_smokepuffs,
-                            fastsprites: self.fastsprites,
-                        },
                         env.world,
                         &mut self.rng,
                         env.time,
@@ -1953,7 +2069,7 @@ impl ClientEffects {
                 EventFx::Unhandled => {}
             }
         }
-        self.step_geiger_at(env.time, env.local_player, env.local_origin);
+        self.step_geiger(env.local_player, env.local_origin);
         self.hud.drawn(env.time);
         fired
     }
@@ -2006,98 +2122,42 @@ impl ClientEffects {
             .spawn_shell(shell, origin, env.world, &mut self.rng, env.time);
     }
 
-    /// Public tick entry for `CHudGeiger::Think` (`cl_dll/geiger.cpp`), throttled by
-    /// `geiger_next_time` so calling alongside [`ClientEffects::update`] never double-emits.
-    pub fn step_geiger(&mut self, now: f64) {
-        self.step_geiger_at(now, 0, Vec3::ZERO);
-    }
-
-    /// `CHudGeiger::Think` (`cl_dll/geiger.cpp`): emits `player/geiger1..6.wav` clicks whose
-    /// frequency and volume increase as radiation distance (`geiger_range * 4`) decreases.
-    fn step_geiger_at(&mut self, now: f64, local_player: u16, local_origin: Vec3) {
+    /// The Geiger counter (`CHudGeiger::Draw`, `client.dll:0x1004d3c0`), once per drawn frame: the
+    /// nearer the radiation, the likelier each of two throws of the dice gives a click. The clicks
+    /// are `player/geiger1.wav` to `3.wav` on the item channel of the player looked through.
+    fn step_geiger(&mut self, viewer: u16, eye: Vec3) {
         let range = u32::from(self.hud.geiger_range) * 4;
-        if range == 0 || range >= 800 || now < self.geiger_next_time {
+        if range == 0 || range > 999 {
             return;
         }
-        self.geiger_next_time = now + 0.08;
-        let (pct, vol, pool): (i32, f32, &[&str]) = if range > 600 {
-            (2, 0.40, &["player/geiger1.wav", "player/geiger2.wav"])
-        } else if range > 500 {
-            (4, 0.50, &["player/geiger1.wav", "player/geiger2.wav"])
-        } else if range > 400 {
-            (
-                8,
-                0.60,
-                &[
-                    "player/geiger1.wav",
-                    "player/geiger2.wav",
-                    "player/geiger3.wav",
-                ],
-            )
-        } else if range > 300 {
-            (
-                8,
-                0.70,
-                &[
-                    "player/geiger2.wav",
-                    "player/geiger3.wav",
-                    "player/geiger4.wav",
-                ],
-            )
-        } else if range > 200 {
-            (
-                28,
-                0.78,
-                &[
-                    "player/geiger2.wav",
-                    "player/geiger3.wav",
-                    "player/geiger4.wav",
-                ],
-            )
-        } else if range > 150 {
-            (
-                40,
-                0.80,
-                &[
-                    "player/geiger3.wav",
-                    "player/geiger4.wav",
-                    "player/geiger5.wav",
-                ],
-            )
-        } else if range > 100 {
-            (
-                60,
-                0.85,
-                &[
-                    "player/geiger3.wav",
-                    "player/geiger4.wav",
-                    "player/geiger5.wav",
-                ],
-            )
-        } else if range > 75 {
-            (
-                80,
-                0.90,
-                &[
-                    "player/geiger4.wav",
-                    "player/geiger5.wav",
-                    "player/geiger6.wav",
-                ],
-            )
-        } else if range > 50 {
-            (90, 0.95, &["player/geiger5.wav", "player/geiger6.wav"])
-        } else {
-            (95, 1.00, &["player/geiger5.wav", "player/geiger6.wav"])
+        // Chance out of 128 per throw, loudness, and whether the third click can come.
+        let (chance, loudness, third) = match range {
+            801.. => (0, 0.0, false),
+            601..=800 => (2, 0.4, false),
+            501..=600 => (4, 0.5, false),
+            401..=500 => (8, 0.6, true),
+            301..=400 => (8, 0.7, true),
+            201..=300 => (28, 0.78, true),
+            151..=200 => (40, 0.8, true),
+            101..=150 => (60, 0.85, true),
+            76..=100 => (80, 0.9, true),
+            51..=75 => (90, 0.95, false),
+            _ => (95, 1.0, false),
         };
-        if self.rng.long(0, 127) < pct {
-            let pick = self.rng.long(0, pool.len() as i32 - 1) as usize;
+        let volume = self.rng.long(0, 127) as f32 * loudness / 255.0 + 0.25;
+        if self.rng.long(0, 127) < chance || self.rng.long(0, 127) < chance {
+            let mut pick = 1 + self.rng.long(0, 1);
+            if third {
+                pick += self.rng.long(0, 1);
+            }
+            // `pfnPlaySoundByName` (`hw.dll:0x10195870`): attenuation 1.
             self.sounds.push(SoundCommand::Start(SoundStart::by_name(
-                pool[pick],
-                local_player,
-                chan::STATIC,
-                local_origin,
-                vol,
-                ATTN_NORM,
+                &format!("player/geiger{pick}.wav"),
+                viewer,
+                chan::ITEM,
+                eye,
+                volume,
+                1.0,
                 PITCH_NORM,
             )));
         }
@@ -2120,6 +2180,53 @@ mod tests {
             id: 70,
             name: name.to_string(),
             decoded,
+        }
+    }
+
+    /// What the Geiger counter plays over `frames` drawn frames at one range byte.
+    fn geiger_clicks(range: u8, frames: usize) -> Vec<SoundStart> {
+        let mut fx = ClientEffects::default();
+        fx.hud.geiger_range = range;
+        let mut clicks = Vec::new();
+        for _ in 0..frames {
+            fx.step_geiger(3, Vec3::new(1.0, 2.0, 3.0));
+            clicks.extend(fx.sounds.drain().into_iter().filter_map(|c| match c {
+                SoundCommand::Start(s) => Some(s),
+                _ => None,
+            }));
+        }
+        clicks
+    }
+
+    #[test]
+    fn the_geiger_counter_throws_the_dice_twice_in_every_frame() {
+        for silent in [0, 201, 250, 255] {
+            assert_eq!(geiger_clicks(silent, 2000).len(), 0, "range byte {silent}");
+        }
+        // Chance of one of two throws: 1 - (1 - p)^2 at 95, 28 and 2 of 128.
+        for (range, share) in [(10, 0.934), (60, 0.390), (180, 0.031)] {
+            let n = geiger_clicks(range, 20_000).len() as f32 / 20_000.0;
+            assert!((n - share).abs() < 0.015, "range byte {range}: {n}");
+        }
+    }
+
+    #[test]
+    fn geiger_clicks_are_the_first_three_and_never_louder_than_three_quarters() {
+        for (range, third) in [
+            (10, false),
+            (15, false),
+            (60, true),
+            (110, true),
+            (140, false),
+        ] {
+            let clicks = geiger_clicks(range, 5000);
+            let has = |n: &str| clicks.iter().any(|s| s.name.as_deref() == Some(n));
+            assert!(has("player/geiger1.wav") && has("player/geiger2.wav"));
+            assert_eq!(has("player/geiger3.wav"), third, "range byte {range}");
+            assert!(clicks.iter().all(|s| (0.25..=0.7481).contains(&s.volume)
+                && s.entity == 3
+                && s.channel == chan::ITEM
+                && s.attenuation == 1.0));
         }
     }
 
@@ -2454,6 +2561,34 @@ mod tests {
         h.handle(&um("HideWeapon", CsUserMsg::HideWeapon(0x7f)), 0.0);
         h.handle(&um("ResetHUD", CsUserMsg::ResetHud), 0.0);
         assert_eq!(h.hidden, 0x40);
+    }
+
+    /// client.dll 0x10065c00: `%p` and `%i` also write into the table of the players.
+    #[test]
+    fn whoever_is_named_in_the_crosshair_is_the_player_looked_at_last() {
+        let mut h = HudState::default();
+        let value = |index, value| um("StatusValue", CsUserMsg::StatusValue { index, value });
+        let text = |line, text: &str| {
+            let text = text.to_string();
+            um("StatusText", CsUserMsg::StatusText { line, text })
+        };
+        h.handle(&text(0, "1 %c1: %p2\n2  %h: %i3%%"), 0.0);
+        h.handle(&text(1, "1 another line does not exist"), 0.0);
+        for (index, number) in [(1, 1), (2, 7), (3, 64), (0, 0), (8, 9)] {
+            h.handle(&value(index, number), 0.0);
+        }
+        assert_eq!(h.last_player, 0, "not before the next picture");
+        h.drawn(1.0);
+        assert_eq!((h.last_player, h.player_health.get(&7)), (7, Some(&64)));
+
+        h.handle(&text(0, "1 %c1  %h: %i3%%"), 1.0);
+        h.handle(&value(1, 3), 1.0);
+        h.handle(&value(3, 20), 1.0);
+        h.drawn(1.1);
+        assert_eq!((h.last_player, h.player_health.get(&7)), (7, Some(&20)));
+
+        h.handle(&um("ResetHUD", CsUserMsg::ResetHud), 2.0);
+        assert!(h.status_bar.parts(h.status_bar.format()).is_empty());
     }
 
     #[test]

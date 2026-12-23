@@ -12,7 +12,7 @@ use cs_assets::spr::GoldSrcSprite;
 use cs_assets::vgui_res::TextAlignment;
 use cs_assets::vgui_scripts::{OverviewSpec, TitlesTable};
 use cs_clientcore::HudState;
-use cs_clientcore::hud::DamageState;
+use cs_clientcore::hud::{DamageState, StatusPart};
 use egui::{Color32, Pos2, Rect, Stroke, TextureHandle, Vec2};
 use glam::Vec3;
 
@@ -349,149 +349,46 @@ impl PausedPlaque {
     }
 }
 
-/// Format GoldSrc `StatusText` (e.g. `"1 %c1: %p2\n2 %h: %i3%%"` or `"1 : %p2\n2 : Health: %i1%%"`)
-/// using `StatusValue` indices.
-///
-/// Returns `(color_kind, formatted_text)` where `color_kind` is:
-/// - `1`: CT target (`[153, 204, 255]`)
-/// - `2`: Terrorist target (`[255, 64, 64]`)
-/// - `3`: Hostage (`[100, 230, 100]`)
-/// - `4`: VIP target (`[255, 220, 60]`)
-/// - `0`: fallback HUD amber
+/// The line about the player or hostage in the crosshair (client.dll `0x10065c00`), and the player
+/// named in it, whose team gives the colour.
 pub fn format_status_bar(
     state: &HudState,
     names: &BTreeMap<u8, String>,
+    titles: Option<&cs_assets::vgui_scripts::TitlesTable>,
     loc: Option<&LocalizationTable>,
-) -> Option<(u8, String)> {
-    let (_, raw_fmt) = state.status_text.iter().next()?;
-    let resolved_fmt = if raw_fmt.contains('#')
-        && let Some(l) = loc
-    {
-        l.resolve_inline(raw_fmt, None)
+) -> Option<(Option<u8>, String)> {
+    let bar = &state.status_bar;
+    let format = if bar.format().contains('#') {
+        crate::hudtext::format_screen_text(bar.format(), &[], loc, titles)
     } else {
-        raw_fmt.clone()
+        bar.format().to_owned()
     };
-    let trimmed = resolved_fmt.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let resolve_lbl = |key: &'static str, fallback: &'static str| -> &str {
-        match loc.map(|l| l.resolve(key)) {
-            Some(s) if !s.is_empty() && !s.starts_with('#') => s,
-            _ => fallback,
-        }
+    let word = |key: &str| {
+        titles
+            .and_then(|t| t.get(key))
+            .map_or_else(|| key.to_owned(), |t| t.text.clone())
     };
-    let team_id = state.status_values.get(&1).copied().unwrap_or(0);
-    // GoldSrc `CHudStatusBar::ParseStatusString` clears the target ID bar when
-    // `StatusValue(1, 0)` (no player under crosshair) or `%pN` resolves to slot 0.
-    if (trimmed.contains("%c") || trimmed.contains("%p")) && team_id <= 0 {
-        return None;
-    }
-    let mut target_slot1: Option<u8> = None;
-    let mut lines_out = Vec::new();
-    for raw_line in trimmed.split(['\n', '\r']) {
-        let mut line = raw_line.trim_start();
-        // GoldSrc StatusText prefixes lines with `"1 "` / `"2 "` alignment/line indices.
-        if let Some(first) = line.chars().next()
-            && first.is_ascii_digit()
-            && line.chars().nth(1).is_some_and(|c| c == ' ' || c == '\t')
-        {
-            line = line[2..].trim_start();
-        }
-        if line.is_empty() {
-            continue;
-        }
-        let mut out = String::new();
-        let chars: Vec<char> = line.chars().collect();
-        let mut i = 0usize;
-        let mut missing_target = false;
-        while i < chars.len() {
-            if chars[i] == '%' && i + 1 < chars.len() {
-                let kind = chars[i + 1];
-                if kind == '%' {
-                    out.push('%');
-                    i += 2;
-                    continue;
+    let mut named = None;
+    let mut line = String::new();
+    for part in bar.parts(&format) {
+        match part {
+            StatusPart::Text(text) => line.push_str(&text),
+            StatusPart::Relation(1) => line.push_str(&word("Friend")),
+            StatusPart::Relation(2) => line.push_str(&word("Enemy")),
+            StatusPart::Relation(3) => line.push_str(&word("Hostage")),
+            StatusPart::Relation(_) => {}
+            StatusPart::Health => line.push_str(&word("Health")),
+            StatusPart::Number(value) => line.push_str(&value.to_string()),
+            StatusPart::Player(number) => {
+                let name = number.checked_sub(1).and_then(|slot| names.get(&slot));
+                if name.is_some() {
+                    named = Some(number);
                 }
-                let idx = chars
-                    .get(i + 2)
-                    .and_then(|c| c.to_digit(10))
-                    .map(|d| d as u8);
-                let val = idx.and_then(|n| state.status_values.get(&n).copied());
-                match kind {
-                    'p' => {
-                        if let Some(slot1) = val.filter(|&v| v > 0) {
-                            target_slot1 = u8::try_from(slot1).ok();
-                            let slot0 = (slot1 - 1) as u8;
-                            let name = names
-                                .get(&slot0)
-                                .cloned()
-                                .unwrap_or_else(|| format!("Player #{slot1}"));
-                            out.push_str(&name);
-                        } else {
-                            missing_target = true;
-                        }
-                        i += if idx.is_some() { 3 } else { 2 };
-                        continue;
-                    }
-                    'c' => {
-                        let lbl = match val.unwrap_or(team_id) {
-                            1 => resolve_lbl("#Cstrike_Status_Friend", "Friend"),
-                            2 => resolve_lbl("#Cstrike_Status_Enemy", "Enemy"),
-                            3 => resolve_lbl("#Cstrike_Status_Hostage", "Hostage"),
-                            _ => "",
-                        };
-                        out.push_str(lbl);
-                        i += if idx.is_some() { 3 } else { 2 };
-                        continue;
-                    }
-                    'i' => {
-                        out.push_str(&val.unwrap_or(0).to_string());
-                        i += if idx.is_some() { 3 } else { 2 };
-                        continue;
-                    }
-                    'h' => {
-                        out.push_str(resolve_lbl("#Cstrike_Status_Health", "Health"));
-                        i += if idx.is_some() { 3 } else { 2 };
-                        continue;
-                    }
-                    _ => {}
-                }
+                line.push_str(name.map_or("******", String::as_str));
             }
-            out.push(chars[i]);
-            i += 1;
-        }
-        if missing_target {
-            return None;
-        }
-        let clean = out.trim();
-        if !clean.is_empty() {
-            lines_out.push(clean.to_string());
         }
     }
-    let clean = lines_out.join("\n");
-    if clean.is_empty() {
-        return None;
-    }
-    // Color by target's actual team (`CT` blue, `TERRORIST` red, VIP yellow, Hostage green).
-    let color_kind = if team_id == 3 {
-        3
-    } else if let Some(slot1) = target_slot1
-        && let Some(player) = state.players.get(&slot1)
-    {
-        if (player.attrib & 4) != 0 {
-            4
-        } else if player.team.eq_ignore_ascii_case("CT") {
-            1
-        } else if player.team.eq_ignore_ascii_case("TERRORIST") {
-            2
-        } else {
-            team_id.max(0) as u8
-        }
-    } else {
-        team_id.max(0) as u8
-    };
-    Some((color_kind, clean))
+    (!line.is_empty()).then_some((named, line))
 }
 
 /// `CHudHealth::CalcDamageDirection` (client.dll 0x1004f6a0): raises the pain arrows

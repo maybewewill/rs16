@@ -32,6 +32,8 @@ const HUD_AMBER: Color32 = Color32::from_rgb(255, 160, 0);
 const TEAM_CT_COLOR: Color32 = Color32::from_rgb(153, 204, 255);
 const TEAM_T_COLOR: Color32 = Color32::from_rgb(255, 64, 64);
 const CHAT_SPEC_COLOR: Color32 = Color32::from_rgb(204, 204, 204);
+/// The name in the crosshair when it is not a player's (client.dll `0x1010635c`: 1, 0.7, 0).
+const STATUS_BAR_COLOR: Color32 = Color32::from_rgb(255, 178, 0);
 const CHAT_GREEN_COLOR: Color32 = Color32::from_rgb(0, 204, 0);
 
 pub use super::say_text::HudChatEntry;
@@ -1417,7 +1419,8 @@ pub struct HudExtrasContext<'a> {
     pub chat_input_open: bool,
     pub pickup_history: &'a [Option<PickupHistoryEntry>],
     pub hud_draw: bool,
-    pub hud_centerid: bool,
+    /// 0 puts the name in the crosshair above the health, others this many lines under the middle.
+    pub hud_centerid: f32,
     pub hud_saytext_internal: bool,
     pub hud_deathnotice_time: f32,
     /// The kill feed is not drawn while the scoreboard is open.
@@ -1457,7 +1460,7 @@ impl Default for HudExtrasContext<'_> {
             chat_input_open: false,
             pickup_history: &[],
             hud_draw: true,
-            hud_centerid: true,
+            hud_centerid: 0.0,
             hud_saytext_internal: true,
             hud_deathnotice_time: 6.0,
             scoreboard_open: false,
@@ -1481,7 +1484,7 @@ impl HudExtrasContext<'_> {
     /// from `CVarRegistry`. Shared across native `cs-client` and WASM `cs-web`.
     pub fn apply_cvars(&mut self, cvars: &cs_cvar::CVarRegistry) {
         self.hud_draw = cvars.get_bool("hud_draw");
-        self.hud_centerid = cvars.get_bool("hud_centerid");
+        self.hud_centerid = cvars.get_f32("hud_centerid");
         self.hud_saytext_internal = cvars.get_bool("hud_saytext_internal");
         let dnt = cvars.get_f32("hud_deathnotice_time");
         if dnt.is_finite() {
@@ -2537,54 +2540,34 @@ fn draw_cs16_hud_impl(
         }
     }
 
-    // 10b. Crosshair target status bar (`StatusText` / `StatusValue` + `hud_centerid`).
-    if hud.alive
-        && let Some((team_rel, line)) = format_status_bar(state, hud.names, extras.loc)
+    // 10b. The name in the crosshair (`CHudStatusBar::Draw`, client.dll `0x10065a30`).
+    if extras.observer_mode == 0
+        && let Some((named, line)) = format_status_bar(state, hud.names, extras.titles, extras.loc)
     {
-        let col = match team_rel {
-            1 => TEAM_CT_COLOR,
-            2 => TEAM_T_COLOR,
-            3 => Color32::from_rgb(100, 230, 100),
-            4 => Color32::from_rgb(255, 220, 60),
-            _ => HUD_AMBER,
-        };
-        let status_lines: Vec<&str> = line.lines().filter(|l| !l.trim().is_empty()).collect();
-        let line_h = hud_measure_text(ctx, &painter, &mut font_ctx, "Ay", 14.5 * scale)
-            .y
-            .max(15.0 * scale);
-        if extras.hud_centerid {
-            let base_y = screen.center().y + 34.0 * scale;
-            for (idx, part) in status_lines.iter().enumerate() {
-                let pos = Pos2::new(center_x, base_y + idx as f32 * (line_h + 2.0));
-                hud_paint_text(
-                    ctx,
-                    &painter,
-                    &mut font_ctx,
-                    egui::Align2::CENTER_TOP,
-                    pos,
-                    part,
-                    14.5 * scale,
-                    col,
-                );
-            }
+        let color = named.map_or(STATUS_BAR_COLOR, |number| {
+            chat_team_color(state.players.get(&number).map(|p| p.team.as_str()))
+        });
+        let fallback = 13.0 * scale;
+        let at = if extras.hud_centerid == 0.0 {
+            Vec2::new(10.0, screen.height() - (num_h * 2.75).trunc())
         } else {
-            let base_y = bottom_y - 34.0 * scale;
-            let count = status_lines.len();
-            for (idx, part) in status_lines.iter().enumerate() {
-                let offset_up = (count.saturating_sub(1 + idx)) as f32 * (line_h + 2.0);
-                let pos = Pos2::new(16.0 * scale, base_y - offset_up);
-                hud_paint_text(
-                    ctx,
-                    &painter,
-                    &mut font_ctx,
-                    egui::Align2::LEFT_BOTTOM,
-                    pos,
-                    part,
-                    14.5 * scale,
-                    col,
-                );
-            }
-        }
+            let width = hud_measure_text(ctx, &painter, &mut font_ctx, &line, fallback).x;
+            let line_h = hud_line_height(ctx, &mut font_ctx, fallback);
+            Vec2::new(
+                ((screen.width() - width).trunc().max(2.0) * 0.5).trunc(),
+                ((screen.height() * 0.5).trunc() + line_h * extras.hud_centerid).trunc(),
+            )
+        };
+        hud_paint_text(
+            ctx,
+            &painter,
+            &mut font_ctx,
+            egui::Align2::LEFT_TOP,
+            screen.min + at,
+            &line,
+            fallback,
+            color,
+        );
     }
 
     // 11. Centre text (`HUD_PRINTCENTER`, the centre print).
@@ -3050,12 +3033,20 @@ fn paint_death_notices(
 ) {
     let units = |n: f32| (n * screen.height() / 480.0).trunc();
     let (row, right, gap) = (units(16.0), units(12.0), units(5.0));
-    // The feed of a spectator starts under the top bar.
-    let top = units(if extras.observer_mode != 0 {
+    // The feed of a spectator starts under the top bar (`0x1002e390`). `Spectator.res` makes that
+    // bar 66 units high; its own layout makes it 64 (`0x100af740`), but only when the bar is
+    // painted for the first time, which is after the feed of that picture.
+    let laid_out = egui::Id::unique("spectator top bar laid out");
+    let top = units(if extras.observer_mode == 0 {
+        32.0
+    } else if ctx.data(|d| d.get_temp(laid_out).unwrap_or(false)) {
         64.0
     } else {
-        32.0
+        66.0
     });
+    if extras.spectator_bars {
+        ctx.data_mut(|d| d.insert_temp(laid_out, true));
+    }
     let fallback = (12.5 * scale).clamp(12.0, 17.0);
     let name_of = |kept: &Option<String>, slot: u8| match slot.checked_sub(1) {
         Some(index) => kept
@@ -4087,9 +4078,9 @@ mod tests {
         let feed = [notice(1, 2), notice(2, 1), notice(2, 2)];
         let names = [(0, "Ann".to_string()), (1, "Bob".to_string())].into();
         let owned = Default::default();
+        let ctx = egui::Context::default();
         let rows = |height: f32, observer_mode: i32| {
             let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, height));
-            let ctx = egui::Context::default();
             let _ = crate::ui::vgui2::fallback_text::take_painted();
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let view = HudView {
@@ -4110,6 +4101,7 @@ mod tests {
                 };
                 let extras = HudExtrasContext {
                     observer_mode,
+                    spectator_bars: observer_mode != 0,
                     ..Default::default()
                 };
                 let painter = ui.ctx().layer_painter(egui::LayerId::background());
@@ -4138,7 +4130,11 @@ mod tests {
             "{at_1080:?}"
         );
         assert_eq!(find(&rows(480.0, 0), 48.0).len(), 3);
-        // A spectator's feed starts under the top bar.
+        // A spectator's feed starts under the top bar, which gets its height after the feed of the
+        // first picture.
+        assert_eq!(find(&rows(800.0, 4), 110.0).len(), 3);
+        assert_eq!(find(&rows(800.0, 4), 106.0).len(), 3);
+        assert_eq!(find(&rows(800.0, 0), 53.0).len(), 3);
         assert_eq!(find(&rows(800.0, 4), 106.0).len(), 3);
     }
 

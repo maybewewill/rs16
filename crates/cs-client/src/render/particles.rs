@@ -59,6 +59,10 @@ impl ParticleSystem {
         }
     }
 
+    pub fn seed(&mut self, seed: u64) {
+        self.rng = FxRandom::new(seed);
+    }
+
     pub fn clear(&mut self) {
         self.lines.clear();
         self.retail.clear();

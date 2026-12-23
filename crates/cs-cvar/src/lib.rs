@@ -929,7 +929,7 @@ impl CVarRegistry {
         self.gun_smoke
     }
 
-    /// The player (1-based) a spectator looks at, for `trackplayer`; 0 is nobody.
+    /// The player (1-based) looked at last, for `trackplayer`; 0 is nobody.
     pub fn set_watched_player(&mut self, number: u8) {
         self.watched_player = number;
     }

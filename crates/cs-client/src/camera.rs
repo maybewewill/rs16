@@ -212,8 +212,9 @@ impl Camera {
         self.proj_matrix_yfov(viewport_w, viewport_h, fov_deg, aspect_mode, true)
     }
 
-    /// The projection of the first-person weapon: the world's, near plane (4 units) included, with
-    /// its own `viewmodel_fov` and a short far plane.
+    /// The projection of the first-person weapon: the world's, near and far plane included, with
+    /// its own `viewmodel_fov`.
+    #[allow(clippy::too_many_arguments)]
     pub fn viewmodel_proj_matrix_yfov(
         &self,
         viewport_w: f32,
@@ -221,6 +222,7 @@ impl Camera {
         viewmodel_fov: f32,
         aspect_mode: &str,
         gl_widescreen_yfov: bool,
+        z_far: f32,
     ) -> Mat4 {
         self.proj_matrix_ex_yfov(
             viewport_w,
@@ -228,8 +230,8 @@ impl Camera {
             viewmodel_fov,
             aspect_mode,
             gl_widescreen_yfov,
-            4.0,
-            256.0,
+            crate::world_range::Z_NEAR,
+            z_far,
         )
     }
 
@@ -241,7 +243,14 @@ impl Camera {
         viewmodel_fov: f32,
         aspect_mode: &str,
     ) -> Mat4 {
-        self.viewmodel_proj_matrix_yfov(viewport_w, viewport_h, viewmodel_fov, aspect_mode, true)
+        self.viewmodel_proj_matrix_yfov(
+            viewport_w,
+            viewport_h,
+            viewmodel_fov,
+            aspect_mode,
+            true,
+            crate::world_range::DEFAULT_Z_FAR,
+        )
     }
 
     /// [`Self::viewmodel_proj_matrix_yfov`] at 90 degrees with `gl_widescreen_yfov` on.
@@ -479,8 +488,10 @@ mod tests {
         );
 
         // Viewmodel projection honors gl_widescreen_yfov identically.
-        let vm_hor = cam.viewmodel_proj_matrix_yfov(1920.0, 1080.0, 90.0, "widescreen", true);
-        let vm_vert = cam.viewmodel_proj_matrix_yfov(1920.0, 1080.0, 90.0, "widescreen", false);
+        let vm_hor =
+            cam.viewmodel_proj_matrix_yfov(1920.0, 1080.0, 90.0, "widescreen", true, 4096.0);
+        let vm_vert =
+            cam.viewmodel_proj_matrix_yfov(1920.0, 1080.0, 90.0, "widescreen", false, 4096.0);
         assert!((vm_hor.x_axis.x - p_169_hor.x_axis.x).abs() < 1e-5);
         assert!((vm_vert.x_axis.x - p_169_vert.x_axis.x).abs() < 1e-5);
     }

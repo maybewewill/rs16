@@ -1,7 +1,5 @@
 use super::*;
-use crate::ui::hud_extras::format_status_bar;
 use crate::ui::vgui2::VguiRuntime;
-use cs_assets::scheme::LocalizationTable;
 use cs_assets::vgui_font::SchemeFontVariant;
 use cs_clientcore::hud::{DeathNotice, HudState, PlayerScore};
 use cs_vfs::{Vfs, VfsConfig};
@@ -74,175 +72,89 @@ fn collect_shape_rects_and_colors(
     out
 }
 
+/// client.dll 0x10065a30 / 0x10065c00: one line, in the colour of the team of the player it names.
 #[test]
-fn gap_180_target_id_team_colors_health_label_and_multiline_centerid() {
-    let mut names = BTreeMap::new();
-    names.insert(0u8, "AlphaT".to_string()); // slot 1
-    names.insert(1u8, "BravoCT".to_string()); // slot 2
-    names.insert(2u8, "VipCT".to_string()); // slot 3
-
-    let mut base_state = HudState::default();
-    base_state
-        .status_text
-        .insert(0, "1 %c1 %p2\n2 %h3: %i3%".to_string());
-    base_state.players.insert(
-        1,
-        PlayerScore {
-            team: "TERRORIST".to_string(),
+fn gap_180_the_name_in_the_crosshair_is_one_line_in_the_colour_of_the_team() {
+    let names = BTreeMap::from([(0u8, "AlphaT".to_string()), (1, "BravoCT".to_string())]);
+    let mut state = HudState::default();
+    for (number, team) in [(1, "TERRORIST"), (2, "CT")] {
+        let row = PlayerScore {
+            team: team.to_string(),
+            attrib: 4, // the VIP has no colour of its own
             ..Default::default()
-        },
-    );
-    base_state.players.insert(
-        2,
-        PlayerScore {
-            team: "CT".to_string(),
-            ..Default::default()
-        },
-    );
-    base_state.players.insert(
-        3,
-        PlayerScore {
-            team: "CT".to_string(),
-            attrib: 4, // VIP bit
-            ..Default::default()
-        },
-    );
-
-    // 1. Terrorist aiming at a Terrorist Friend: StatusValue(1) = 1 (Friend), target slot = 1 (TERRORIST).
-    //    Must return color_kind = 2 (Terrorist red), NOT 1 (CT blue)!
-    //    Must use "Health" (not "HP") and preserve 2-line "\n" split.
-    let mut t_friend = base_state.clone();
-    t_friend.status_values.insert(1, 1); // Friend
-    t_friend.status_values.insert(2, 1); // slot 1 = AlphaT (TERRORIST)
-    t_friend.status_values.insert(3, 87);
-    let (ck, text) = format_status_bar(&t_friend, &names, None)
-        .expect("GAP-180: T friend status bar must format");
-    assert_eq!(
-        ck, 2,
-        "GAP-180: Terrorist friend (StatusValue 1=Friend, team=TERRORIST) must use T color (2), not CT (1)"
-    );
-    assert!(
-        text.contains("Friend AlphaT"),
-        "GAP-180: expected 'Friend AlphaT', got {text:?}"
-    );
-    assert!(
-        text.contains("Health: 87%") && !text.contains("HP"),
-        "GAP-180: %h must resolve to 'Health' (not 'HP'), got {text:?}"
-    );
-    assert_eq!(
-        text.lines().count(),
-        2,
-        "GAP-180: 2-line StatusText must preserve newline (not flatten), got {text:?}"
-    );
-
-    // 2. Terrorist aiming at a CT Enemy: StatusValue(1) = 2 (Enemy), target slot = 2 (CT).
-    //    Must return color_kind = 1 (CT blue), NOT 2 (Terrorist red)!
-    let mut t_enemy = base_state.clone();
-    t_enemy.status_values.insert(1, 2); // Enemy
-    t_enemy.status_values.insert(2, 2); // slot 2 = BravoCT (CT)
-    t_enemy.status_values.insert(3, 100);
-    let (ck_enemy, text_enemy) = format_status_bar(&t_enemy, &names, None)
-        .expect("GAP-180: T aiming at CT enemy must format");
-    assert_eq!(
-        ck_enemy, 1,
-        "GAP-180: CT enemy (StatusValue 1=Enemy, team=CT) must use CT color (1), not T (2)"
-    );
-    assert!(
-        text_enemy.contains("Enemy BravoCT"),
-        "GAP-180: expected 'Enemy BravoCT', got {text_enemy:?}"
-    );
-
-    // 3. Hostage (StatusValue 1 = 3) -> color_kind 3; VIP (attrib & 4) -> color_kind 4.
-    let mut hostage_state = HudState::default();
-    hostage_state
-        .status_text
-        .insert(0, "1 %c1\n2 %h2: %i2%".to_string());
-    hostage_state.status_values.insert(1, 3);
-    hostage_state.status_values.insert(2, 100);
-    let (ck_h, text_h) = format_status_bar(&hostage_state, &names, None)
-        .expect("GAP-180: hostage status bar must format");
-    assert_eq!(ck_h, 3, "GAP-180: hostage must use color_kind 3");
-    assert!(text_h.contains("Hostage") && text_h.contains("Health: 100%"));
-
-    let mut vip_state = base_state.clone();
-    vip_state.status_values.insert(1, 1);
-    vip_state.status_values.insert(2, 3); // VipCT
-    vip_state.status_values.insert(3, 100);
-    let (ck_vip, _) =
-        format_status_bar(&vip_state, &names, None).expect("GAP-180: VIP status bar must format");
-    assert_eq!(ck_vip, 4, "GAP-180: VIP must use color_kind 4");
-
-    // 4. LocalizationTable `#Cstrike_Status_Health` override.
-    let mut loc = LocalizationTable::default();
-    loc.insert_text(
-        r#"
-"lang"
-{
-    "Tokens"
-    {
-        "Cstrike_Status_Health" "Health"
-        "Cstrike_Status_Friend" "Friend"
+        };
+        state.players.insert(number, row);
     }
-}
-"#,
-    );
-    let (_, loc_text) = format_status_bar(&t_friend, &names, Some(&loc)).unwrap();
-    assert!(loc_text.contains("Health: 87%"));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+    let painted = |state: &HudState, hud_centerid: f32, observer_mode: i32| {
+        let ctx = egui::Context::default();
+        let _ = crate::ui::vgui2::fallback_text::take_painted();
+        ctx.begin_pass(egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        });
+        let owned = HashSet::new();
+        let view = HudView {
+            hud: state,
+            now: 10.0,
+            time_sec: 10.0,
+            names: &names,
+            owned: &owned,
+            feed: &[],
+            chat: &[],
+            center: None,
+            weapon_switch_timer: 0.0,
+            alive: observer_mode == 0,
+            suit: true,
+            scoped: false,
+            origin: glam::Vec3::ZERO,
+            yaw_deg: 0.0,
+        };
+        let extras = HudExtrasContext {
+            hud_centerid,
+            observer_mode,
+            ..HudExtrasContext::default()
+        };
+        draw_cs16_hud_with_extras(&ctx, None, &view, &extras);
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+        collect_shape_rects_and_colors(&out.shapes)
+            .into_iter()
+            .rev() // the shadow comes first
+            .find_map(|(rect, color, text)| {
+                text.filter(|t| t.contains("Friend") || t.contains("Enemy") || t.contains("Host"))
+                    .map(|t| (rect, color, t))
+            })
+    };
+    let mut aim = |format: &str, values: [i16; 3], centered: f32, observer_mode: i32| {
+        state.status_bar.set_text(0, format);
+        for (index, value) in (1..).zip(values) {
+            state.status_bar.set_value(index, value);
+        }
+        painted(&state, centered, observer_mode)
+    };
+    const MATE: &str = "1 %c1: %p2\n2  %h: %i3%%";
+    let (rect, color, text) = aim(MATE, [1, 1, 87], 0.0, 0).expect("a mate");
+    assert_eq!(text, " Friend: AlphaT  Health: 87%");
+    assert_eq!(color, Some(TEAM_T_COLOR));
+    // 25 is the height of the digits.
+    assert_eq!((rect.min.x, rect.min.y), (10.0, 800.0 - 68.0));
 
-    // 5. Real `draw_cs16_hud_with_extras` renders 2 separate lines at distinct Y coordinates
-    //    for `hud_centerid = true` (centered below crosshair) and uses TEAM_T_COLOR for T friend.
-    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
-    let ctx = egui::Context::default();
-    let _ = crate::ui::vgui2::fallback_text::take_painted();
-    ctx.begin_pass(egui::RawInput {
-        screen_rect: Some(screen),
-        ..Default::default()
-    });
-    let owned = HashSet::new();
-    let hud_view = HudView {
-        hud: &t_friend,
-        now: 10.0,
-        time_sec: 10.0,
-        names: &names,
-        owned: &owned,
-        feed: &[],
-        chat: &[],
-        center: None,
-        weapon_switch_timer: 0.0,
-        alive: true,
-        suit: true,
-        scoped: false,
-        origin: glam::Vec3::ZERO,
-        yaw_deg: 0.0,
-    };
-    let extras = HudExtrasContext {
-        hud_centerid: true,
-        hud_draw: true,
-        ..HudExtrasContext::default()
-    };
-    draw_cs16_hud_with_extras(&ctx, None, &hud_view, &extras);
-    let mut out = ctx.end_pass();
-    out.textures_delta.clear();
-    let painted = collect_shape_rects_and_colors(&out.shapes);
-    let line1 = painted
-        .iter()
-        .find(|(_, col, txt)| txt.as_deref() == Some("Friend AlphaT") && *col == Some(TEAM_T_COLOR))
-        .expect("GAP-180: line 1 'Friend AlphaT' must be painted in TEAM_T_COLOR");
-    let line2 = painted
-        .iter()
-        .find(|(_, col, txt)| txt.as_deref() == Some("Health: 87%") && *col == Some(TEAM_T_COLOR))
-        .expect("GAP-180: line 2 'Health: 87%' must be painted in TEAM_T_COLOR");
-    assert!(
-        line2.0.min.y > line1.0.min.y + 8.0,
-        "GAP-180: hud_centerid=1 must stack 2 lines vertically (line1={:?}, line2={:?})",
-        line1.0,
-        line2.0
-    );
-    assert!(
-        (line1.0.center().x - screen.center().x).abs() < 20.0,
-        "GAP-180: hud_centerid=1 line 1 must be horizontally centered (rect={:?})",
-        line1.0
-    );
+    let (_, color, text) = aim("1 %c1: %p2", [2, 2, 0], 0.0, 0).expect("an enemy");
+    assert_eq!(text, " Enemy: BravoCT");
+    assert_eq!(color, Some(TEAM_CT_COLOR));
+
+    const HOSTAGE: &str = "1 %c1  %h: %i3%%";
+    let (_, color, text) = aim(HOSTAGE, [3, 0, 100], 0.0, 0).expect("a hostage");
+    assert_eq!(text, " Hostage  Health: 100%");
+    assert_eq!(color, Some(Color32::from_rgb(255, 178, 0)));
+
+    let (rect, ..) = aim(HOSTAGE, [3, 0, 100], 1.0, 0).expect("in the middle");
+    assert!((rect.center().x - 640.0).abs() < 2.0, "{rect:?}");
+    assert!(rect.min.y > 405.0 && rect.min.y < 440.0, "{rect:?}");
+
+    assert!(aim(HOSTAGE, [3, 0, 100], 0.0, 4).is_none(), "a spectator");
+    assert!(aim(MATE, [0, 0, 0], 0.0, 0).is_none(), "nobody there");
 }
 
 /// client.dll 0x10063640: after a leading `\x02` only the name has a colour of its own.

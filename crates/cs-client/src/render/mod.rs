@@ -1,6 +1,6 @@
 //! Top-level wgpu renderer coordinating BSP world, Skybox, the entities of the scene API (brush
-//! models, studio models, sprites), flat 3D FX (beams, glows), the depth-cleared first-person
-//! view model, and the VGUI2/HUD overlay.
+//! models, studio models, sprites), flat 3D FX (beams, glows), the first-person view model, and
+//! the VGUI2/HUD overlay.
 
 pub mod beam_geom;
 pub mod beam_shape;
@@ -360,6 +360,9 @@ pub const SCENE_PASS_ORDER: [ScenePass; 9] = [
 ];
 
 const MAX_BSP_DLIGHTS: usize = 32;
+/// The part of the depth range the first-person gun is drawn in (`glDepthRange` of
+/// `R_DrawViewModel`).
+const VIEWMODEL_DEPTH: f32 = 0.3;
 
 fn lights_to_bsp_dlights(lights: &GpuLightsUniform) -> ([BspDlight; MAX_BSP_DLIGHTS], usize) {
     let mut buf: [BspDlight; MAX_BSP_DLIGHTS] = std::array::from_fn(|_| BspDlight {
@@ -412,7 +415,7 @@ struct InsetTargets {
 /// What the shell hands the renderer next to the entity scene.
 pub struct SceneDynamicData<'a> {
     pub vfs: Option<&'a Vfs>,
-    /// The first-person view model, drawn in its own depth-cleared pass.
+    /// The first-person view model, drawn after the world in the near part of its depth.
     pub viewmodel: Option<StudioInstance<'a>>,
     pub beams: &'a [FxBeam],
     pub points: &'a [FxPoint],
@@ -2084,6 +2087,7 @@ impl Renderer {
                     settings.viewmodel_fov,
                     settings.aspect_mode,
                     settings.gl_widescreen_yfov,
+                    self.z_far,
                 );
                 let vm_vp = vm_proj * view_mat;
                 // The gun has no light of its own rule: it is lit where it stands.
@@ -2623,7 +2627,8 @@ impl Renderer {
                 .execute(&self.queue, &mut encoder, rtx_dst_view, &rtx_params);
         }
 
-        // 3. Dedicated depth-cleared Viewmodel pass (weapons never clip through walls!)
+        // 3. The gun (hw.dll `0x10243150`). It keeps the world's depth, so what is less than about
+        // five units from the eye covers it.
         if let Some(ref vm_pass_data) = prepared_viewmodel {
             let (vm_color_view, vm_resolve, vm_depth_view) = {
                 #[allow(unused_mut)]
@@ -2640,6 +2645,11 @@ impl Renderer {
                     None => (&view, None, &self.depth_view),
                 })
             };
+            // Ray tracing has the world in buffers of its own.
+            #[cfg(feature = "rtx")]
+            let world_depth_elsewhere = use_rtx;
+            #[cfg(not(feature = "rtx"))]
+            let world_depth_elsewhere = false;
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("cs16_viewmodel_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2654,15 +2664,18 @@ impl Renderer {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: vm_depth_view,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
+                        load: if world_depth_elsewhere {
+                            wgpu::LoadOp::Clear(1.0)
+                        } else {
+                            wgpu::LoadOp::Load
+                        },
                         store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
                 }),
                 ..Default::default()
             });
-            // Exact GoldSrc `glDepthRange(0.0, 0.3)` so first-person weapons never clip into walls.
-            pass.set_viewport(vx, vy, vw, vh, 0.0, 0.3);
+            pass.set_viewport(vx, vy, vw, vh, 0.0, VIEWMODEL_DEPTH);
             pass.set_scissor_rect(vx as u32, vy as u32, vw as u32, vh as u32);
             frame_stats.mdl_draw_calls += self.mdl_view.draw_counted(&mut pass, vm_pass_data);
         }
@@ -3186,6 +3199,21 @@ pub fn render_offscreen_pixels(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_wall_right_at_the_eye_covers_the_gun() {
+        let camera = Camera::default();
+        let depth = |far: f32, distance: f32| {
+            let proj = camera.viewmodel_proj_matrix_yfov(800.0, 600.0, 90.0, "native", true, far);
+            let p = proj * glam::Vec4::new(0.0, 0.0, -distance, 1.0);
+            p.z / p.w
+        };
+        for far in [4096.0, 16000.0] {
+            let gun = depth(far, 20.0) * VIEWMODEL_DEPTH;
+            assert!(depth(far, 5.0) < gun, "the wall is in front");
+            assert!(depth(far, 5.5) > gun, "the gun is in front");
+        }
+    }
 
     /// GAP-136: the scene pass runs [`SCENE_PASS_ORDER`] verbatim, so these are the real
     /// draw-order guarantees.

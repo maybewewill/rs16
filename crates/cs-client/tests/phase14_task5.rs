@@ -851,7 +851,7 @@ fn smoke_cloud_createsmoke_event_lifecycle_and_cvars() {
     }
     assert_eq!(fx.tempents.active_smoke_puff_count(), 0);
 
-    // `max_smokepuffs` caps the pool.
+    // `max_smokepuffs` does not thin out the cloud of a grenade.
     fx.set_smoke_cvars(12, 0);
     let env_cap = FxEnv::new(70.0, &precache, &ents, &cs_clientcore::NoWorld);
     fx.events.queue(
@@ -867,5 +867,5 @@ fn smoke_cloud_createsmoke_event_lifecycle_and_cvars() {
         Vec3::ZERO,
     );
     fx.update(&env_cap, 800.0);
-    assert_eq!(fx.tempents.active_smoke_puff_count(), 12);
+    assert_eq!(fx.tempents.active_smoke_puff_count(), 18);
 }

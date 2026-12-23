@@ -5,7 +5,7 @@
 //! One code for every world: nothing here knows whether the server is on this machine.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque, hash_map::DefaultHasher};
+use std::collections::{BTreeMap, HashMap, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -19,7 +19,7 @@ use cs_clientcore::events::{BulletType, EventFx, FiredEvent, ViewAnim};
 use cs_clientcore::hud::{CustomDecalInfo, evaluate_lightstyles};
 use cs_clientcore::tempents::{
     DynamicLight, FxRandom, FxTrace, FxWorld, ModelRef, ROCKET_FLARE_SPRITE, RenderEffect,
-    RenderMode, TempEnt, ftent, goldsrc_palette_rgb, renderfx,
+    RenderMode, SmokeList, TempEnt, ftent, goldsrc_palette_rgb, renderfx,
 };
 use cs_clientcore::{
     ClientEffects, Connection, DemoPlayer, EmitInputs, EntityKind, HudState,
@@ -117,8 +117,6 @@ const WALL_PUFF_SPRITES: [&str; 4] = [
 const WALL_PUFF_FRAMES: f32 = 30.0;
 const WALL_PUFF_FPS: f32 = 35.0;
 const WALL_PUFF_AMT: u8 = 150;
-/// How long a puff counts against `max_smokepuffs`.
-const SMOKE_PUFF_WINDOW: f64 = 1.0;
 
 /// What the effects of a connection share with the view that draws them.
 #[derive(Default)]
@@ -409,6 +407,8 @@ pub struct FrameView {
     pub observer_mode: i32,
     /// Observed target entity index (`cd.iuser2`), 0 when roaming or alive.
     pub observed_target: u8,
+    /// The player this one looked at last, for `trackplayer`.
+    pub last_player: u8,
     /// Camera of the spectator picture-in-picture 3D inset (main overview modes 5/6 with
     /// `spec_pip` 1 or 2 and a remote observed target), `None` otherwise.
     pub inset_pose: Option<crate::spectator_inset::InsetPose>,
@@ -472,6 +472,7 @@ impl Default for FrameView {
             alive: false,
             observer_mode: 0,
             observed_target: 0,
+            last_player: 0,
             inset_pose: None,
             map: MapFrame::default(),
             is_demo: false,
@@ -1252,8 +1253,8 @@ pub struct ViewBuilder {
     puff_wind: WallPuffWind,
     puff_rng: FxRandom,
     puff_clock: f64,
-    /// When the smoke puffs of the last second started, oldest first.
-    puff_times: VecDeque<f64>,
+    /// The list of the connection's effects while the walls are hit; its own only in tests.
+    smoke_list: SmokeList,
     /// The view model's attachments when it was last drawn (`ClientEffects::gun_attachments`).
     gun_attachments: Option<[Vec3; 4]>,
     /// `max_smokepuffs`: no more puffs than this in a second.
@@ -1966,7 +1967,7 @@ impl ViewBuilder {
             puff_wind: WallPuffWind::default(),
             puff_rng: FxRandom::new(0x57A1_1B0F),
             puff_clock: 0.0,
-            puff_times: VecDeque::new(),
+            smoke_list: SmokeList::default(),
             gun_attachments: None,
             max_smokepuffs: 120,
             shadow_origins_scratch: Vec::new(),
@@ -2020,6 +2021,18 @@ impl ViewBuilder {
         &self.models
     }
 
+    /// Starts the random numbers of the grass, the puffs, the flashes and the particles from
+    /// `seed` ([`cs_clientcore::tempents::fresh_seed`]). Without it every start of the program
+    /// grows the same tufts on the same way through a map, which the original never does.
+    pub fn seed_effects(&mut self, seed: u64) {
+        let mut state = FxRandom::new(seed);
+        let mut next = || (u64::from(state.next_u32()) << 32) | u64::from(state.next_u32());
+        self.flash_rng = FxRandom::new(next());
+        self.grass_rng = FxRandom::new(next());
+        self.puff_rng = FxRandom::new(next());
+        self.particles.seed(next());
+    }
+
     /// Drops per-map scene state on map change (`changelevel`).
     pub fn reset_map(&mut self) {
         self.dlights.clear();
@@ -2051,7 +2064,7 @@ impl ViewBuilder {
         self.fx_link.borrow_mut().seen = None;
         self.grass.clear();
         self.wall_puffs.clear();
-        self.puff_times.clear();
+        self.smoke_list = SmokeList::default();
         self.models_key = 0;
         self.pmodel_short_cache.clear();
     }
@@ -3524,6 +3537,8 @@ impl ViewBuilder {
         let prev_vm_anim = self.anim;
         let show_client_impacts = inputs.sv_cheats && matches!(inputs.sv_showimpacts, 1 | 2);
         self.max_smokepuffs = fx.max_smokepuffs;
+        // The puffs of the walls count with the smoke of the guns and grenades.
+        std::mem::swap(&mut self.smoke_list, &mut fx.tempents.smoke_list);
         out.decals_reset = self.forget_marks_of_last_round(fired);
         self.collect_bullet_impacts_into(
             fired,
@@ -3533,6 +3548,7 @@ impl ViewBuilder {
             show_client_impacts,
             &mut out.impact_sounds,
         );
+        std::mem::swap(&mut self.smoke_list, &mut fx.tempents.smoke_list);
         self.update_view_anim(fx, fired, weaponanim, viewmodel_index, inputs, is_demo);
         self.populate_viewmodel_into(
             &mut out.viewmodel,
@@ -3693,6 +3709,10 @@ impl ViewBuilder {
         out.alive = alive;
         out.observer_mode = observer_mode;
         out.observed_target = observed_target;
+        if observed_target != 0 {
+            fx.hud.last_player = observed_target;
+        }
+        out.last_player = fx.hud.last_player;
         out.is_demo = is_demo;
 
         added_tempent_client_model
@@ -4120,13 +4140,9 @@ impl ViewBuilder {
         now: f64,
         rng: &mut FxRandom,
     ) {
-        // A clock that went back (a new map) must not keep the old puffs counted.
-        self.puff_times
-            .retain(|&t| t <= now && now - t <= SMOKE_PUFF_WINDOW);
-        if self.puff_times.len() >= self.max_smokepuffs {
+        if !self.smoke_list.admit(now, self.max_smokepuffs) {
             return;
         }
-        self.puff_times.push_back(now);
         let sprite = WALL_PUFF_SPRITES[rng.long(0, 3) as usize];
         let scale = rng.float(0.0, style.scale * 0.5) + style.scale;
         let speed = speed + rng.long(0, 5);
@@ -10331,9 +10347,12 @@ mod tests {
         bsp.texinfos[0].t_vec = Vec3::Y / 128.0;
         let world = Arc::new(WorldCollision::from_bsp(&bsp));
         let watched = [standing_player(3, Vec3::new(500.0, 0.0, 40.0), Vec3::ZERO)];
-        let quads = |materials: &[u8], yaw: f32| {
+        let quads = |materials: &[u8], yaw: f32, seed: Option<u64>| {
             let angles = Vec3::new(0.0, yaw, 0.0);
             let mut builder = ViewBuilder::new();
+            if let Some(seed) = seed {
+                builder.seed_effects(seed);
+            }
             builder.set_world_context(Some(world.clone()), None);
             builder.materials = TextureTable::parse(materials);
             // The first frame loads the sprites and looks for places.
@@ -10341,9 +10360,23 @@ mod tests {
             let fv = observer_frame(&mut builder, &watched, [2, 3, 0], false, angles);
             fv.scene.quads
         };
-        assert!(quads(b"D wall\n", 180.0).is_empty());
-        assert!(quads(b"X wall\n", 0.0).is_empty(), "behind the camera");
-        let grass = quads(b"X wall\n", 180.0);
+        assert!(quads(b"D wall\n", 180.0, None).is_empty());
+        assert!(
+            quads(b"X wall\n", 0.0, None).is_empty(),
+            "behind the camera"
+        );
+        // Every start of the program has other places.
+        let places = |seed| {
+            let mut places: Vec<_> = quads(b"X wall\n", 180.0, Some(seed))
+                .iter()
+                .map(|q| q.origin.to_array().map(f32::to_bits))
+                .collect();
+            places.sort_unstable();
+            places
+        };
+        assert_eq!(places(1), places(1));
+        assert_ne!(places(1), places(2));
+        let grass = quads(b"X wall\n", 180.0, None);
         assert!((1..35).contains(&grass.len()), "{}", grass.len());
         for q in &grass {
             // Only those behind the watched player are near enough to the own one at x 10.

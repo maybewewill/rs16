@@ -1267,7 +1267,7 @@ fn ui_hud_player_id_status_bar_formats_friend_enemy_hostage_hp() {
         "StatusText",
         CsUserMsg::StatusText {
             line: 0,
-            text: "1 %c1: %p2  %h: %i3%".into(),
+            text: "1 %c1: %p2  %h: %i3%%".into(),
         },
         1.0,
     );
@@ -1297,10 +1297,9 @@ fn ui_hud_player_id_status_bar_formats_friend_enemy_hostage_hp() {
     );
     let mut names = BTreeMap::new();
     names.insert(0, "Alpha".into());
-    let (rel, bar) = format_status_bar(&hud, &names, None).unwrap();
-    assert_eq!(rel, 1);
-    assert!(bar.contains("Friend: Alpha"));
-    assert!(bar.contains("Health: 100%"));
+    let (named, bar) = format_status_bar(&hud, &names, None, None).unwrap();
+    assert_eq!(named, Some(1));
+    assert_eq!(bar, " Friend: Alpha  Health: 100%");
 }
 
 #[test]
@@ -1782,27 +1781,29 @@ fn screen5_crosshair_30_weapon_table_and_1280x800_usp_parity() {
 }
 
 #[test]
-fn screen5_status_bar_strips_prefix_unescapes_percent_and_falls_back() {
+fn screen5_status_bar_leaves_out_what_has_no_value() {
     let mut hud = HudState::default();
-    hud.status_text
-        .insert(0, "1 %c1: %p2\n2  %h: %i3%%".to_string());
-    hud.status_values.insert(1, 2); // Enemy
-    hud.status_values.insert(2, 1); // player slot 1 -> index 0
-    hud.status_values.insert(3, 100);
-    let mut names = BTreeMap::new();
-    names.insert(0, "Minh2".to_string());
-
-    // Empty LocalizationTable returns unresolved "#Cstrike_Status_Enemy" -> must fall back to "Enemy"
-    let empty_loc = LocalizationTable::default();
-    let (team, line) = format_status_bar(&hud, &names, Some(&empty_loc)).expect("formatted");
-    assert_eq!(team, 2);
-    assert_eq!(line, "Enemy: Minh2\nHealth: 100%");
-
-    // When target clears (`StatusValue(1, 0)` / `StatusValue(2, 0)`), status bar hides cleanly.
-    hud.status_values.insert(1, 0);
-    hud.status_values.insert(2, 0);
-    hud.status_values.insert(3, 0);
-    assert_eq!(format_status_bar(&hud, &names, Some(&empty_loc)), None);
+    hud.status_bar.set_text(0, "1 %c1: %p2\n2  %h: %i3%%");
+    hud.status_bar.set_value(1, 2); // Enemy
+    hud.status_bar.set_value(2, 1); // player slot 1 -> index 0
+    hud.status_bar.set_value(3, 100);
+    let names = BTreeMap::from([(0, "Minh2".to_string())]);
+    let line =
+        |hud: &HudState, names: &BTreeMap<u8, String>| format_status_bar(hud, names, None, None);
+    assert_eq!(
+        line(&hud, &names),
+        Some((Some(1), " Enemy: Minh2  Health: 100%".to_string()))
+    );
+    assert_eq!(
+        line(&hud, &BTreeMap::new()),
+        Some((None, " Enemy: ******  Health: 100%".to_string())),
+        "a player without a name"
+    );
+    hud.status_bar.set_value(2, 0);
+    let first = line(&hud, &names).expect("only the first line").1;
+    assert_eq!(first, " Enemy: ******");
+    hud.status_bar.set_value(1, 0);
+    assert_eq!(line(&hud, &names), None);
     let _ = draw_crosshair_vgui;
 }
 

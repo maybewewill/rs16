@@ -17,6 +17,7 @@
 //! the world, which the core does not have; [`FxWorld`] is where the shell provides them.
 
 use std::collections::VecDeque;
+use std::hash::{BuildHasher, RandomState};
 
 use cs_proto48::event::EventArgs;
 use cs_proto48::tempent::TempEffect;
@@ -200,7 +201,7 @@ impl FxRandom {
         Self(seed.max(1))
     }
 
-    fn next_u32(&mut self) -> u32 {
+    pub fn next_u32(&mut self) -> u32 {
         let mut x = self.0;
         x ^= x >> 12;
         x ^= x << 25;
@@ -229,6 +230,14 @@ impl Default for FxRandom {
     fn default() -> Self {
         Self::new(0x9E37_79B9_7F4A_7C15)
     }
+}
+
+/// A seed no other start of the program has. The original takes the clock when it starts (hw.dll
+/// `0x101e7870`), so its grass, puffs and sparks never fall the same way twice; [`FxRandom`] alone
+/// starts from a fixed number, for the tests. In a browser this has no source of its own: the page
+/// brings the seed.
+pub fn fresh_seed() -> u64 {
+    RandomState::new().hash_one(0x5EED_u16)
 }
 
 /// `TENTPRIORITY_*`.
@@ -702,6 +711,28 @@ impl Default for SmokeCloudConfig {
 const MAX_PENDING_EFFECTS: usize = 256;
 
 /// The pool of temp entities and the effects not kept in it.
+/// Particles `particleman.dll` has room for (`0x10003580`); beyond that it makes no more.
+const LIBRARY_PARTICLES: usize = 1875;
+
+/// When the smoke sprites of the last second were made (client.dll `0x10106538`). Wall puffs, the
+/// smoke of guns and the later puffs of a smoke grenade count together against `max_smokepuffs`,
+/// however long they stay.
+#[derive(Debug, Clone, Default)]
+pub struct SmokeList(VecDeque<f64>);
+
+impl SmokeList {
+    /// Counts one more sprite; `false` when the list is full.
+    pub fn admit(&mut self, now: f64, max: usize) -> bool {
+        // A clock that went back (a new map) must not keep the old puffs counted.
+        self.0.retain(|&t| t <= now && now - t <= 1.0);
+        let room = self.0.len() < max;
+        if room {
+            self.0.push_back(now);
+        }
+        room
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TempEnts {
     /// Active entries, oldest first. Xash3D's active list is a stack: the newest is at its
@@ -713,8 +744,7 @@ pub struct TempEnts {
     pub overflows: u32,
     /// Recipes skipped because the server named a model it never precached.
     pub missing_models: u32,
-    /// The smoke settings of the last burst, for the second ring a puff spawns later.
-    smoke_cfg: SmokeCloudConfig,
+    pub smoke_list: SmokeList,
     /// The wobble globals of client.dll `0x10003030`.
     puff_wobble: PuffWobble,
     /// Counts the updates, 0 to 31 (`gTempEntFrame`).
@@ -743,7 +773,7 @@ impl TempEnts {
         Self {
             active: Vec::new(),
             capacity,
-            smoke_cfg: SmokeCloudConfig::default(),
+            smoke_list: SmokeList::default(),
             puff_wobble: PuffWobble::default(),
             frame: 0,
             corpse_stay: 600.0,
@@ -791,7 +821,7 @@ impl TempEnts {
         world: &dyn FxWorld,
         now: f64,
     ) -> Option<&mut TempEnt> {
-        if self.active.len() >= self.capacity {
+        if self.pool_is_full() {
             self.overflows = self.overflows.saturating_add(1);
             return None;
         }
@@ -807,12 +837,12 @@ impl TempEnts {
         world: &dyn FxWorld,
         now: f64,
     ) -> Option<&mut TempEnt> {
-        if self.active.len() >= self.capacity {
+        if self.pool_is_full() {
             // `CL_FreeLowPriorityTempEnt`: the head of the list is the newest entry.
             let victim = self
                 .active
                 .iter()
-                .rposition(|t| t.priority == Priority::Low)?;
+                .rposition(|t| t.priority == Priority::Low && t.smoke.is_none())?;
             self.active.remove(victim);
         }
         Some(self.insert(origin, model, Priority::High, world, now))
@@ -836,6 +866,13 @@ impl TempEnts {
         tent.origin = origin;
         self.active.push(tent);
         self.active.last_mut().expect("an entry was just pushed")
+    }
+
+    /// Whether the engine's pool has no place left. The clouds of the smoke grenades are kept here
+    /// too, but in the original they belong to `particleman.dll` and take no place in the pool.
+    fn pool_is_full(&self) -> bool {
+        self.active.len() >= self.capacity
+            && self.active.len() - self.active_smoke_puff_count() >= self.capacity
     }
 
     // ---- the recipes -------------------------------------------------------------------
@@ -1140,16 +1177,18 @@ impl TempEnts {
 
     /// Count active smoke puff tempents (`sprites/gas_puff_01.spr`).
     pub fn active_smoke_puff_count(&self) -> usize {
-        self.active
-            .iter()
-            .filter(|t| t.model == ModelRef::Client(GAS_PUFF_SPRITE))
-            .count()
+        self.active.iter().filter(|t| t.smoke.is_some()).count()
     }
 
     /// The clouds of a smoke grenade (`EV_CreateSmoke`, `events/event_createsmoke.cpp`,
     /// GPL-2.0-or-later, read 2026-11-23): layered 32-bit grey puffs using `sprites/gas_puff_01.spr`
-    /// that hold ~25s and fade over the final 5s (`~115-130 u` effective cloud radius), honoring
-    /// `max_smokepuffs` and `fastsprites`.
+    /// that hold ~25s and fade over the final 5s (`~115-130 u` effective cloud radius).
+    ///
+    /// The detonation burst of a smoke grenade (`events/createsmoke.sc` with `iparam2 == 1`,
+    /// client.dll `0x10001410`): 18 `CPartSmokeGrenade` puffs thrown outward - two rings of 8 at
+    /// `forward * 375 + up * 165` and `forward * 375 + up * 265`, then one each at yaw 45 and 270
+    /// with `up * 120` (the yaw 270 one also spawns the stationary second ring, see
+    /// [`SmokePuff`]). `max_smokepuffs` does not count here: any number of grenades smokes fully.
     pub fn spawn_smoke_clouds(
         &mut self,
         origin: Vec3,
@@ -1157,23 +1196,6 @@ impl TempEnts {
         rng: &mut FxRandom,
         now: f64,
     ) {
-        self.spawn_smoke_clouds_ex(origin, SmokeCloudConfig::default(), world, rng, now);
-    }
-
-    /// The detonation burst of a smoke grenade (`events/createsmoke.sc` with `iparam2 == 1`,
-    /// client.dll `0x10001410`): 18 `CPartSmokeGrenade` puffs thrown outward - two rings of 8 at
-    /// `forward * 375 + up * 165` and `forward * 375 + up * 265`, then one each at yaw 45 and 270
-    /// with `up * 120` (the yaw 270 one also spawns the stationary second ring, see
-    /// [`SmokePuff`]). `max_smokepuffs` caps the pool as before.
-    pub fn spawn_smoke_clouds_ex(
-        &mut self,
-        origin: Vec3,
-        cfg: SmokeCloudConfig,
-        world: &dyn FxWorld,
-        rng: &mut FxRandom,
-        now: f64,
-    ) {
-        self.smoke_cfg = cfg;
         let mut launches: Vec<(Vec3, bool)> = Vec::with_capacity(18);
         for (up, count) in [(165.0f32, 8), (265.0, 8)] {
             for i in 0..count {
@@ -1187,14 +1209,11 @@ impl TempEnts {
         let (s270, c270) = 270f32.to_radians().sin_cos();
         launches.push((Vec3::new(c270 * 375.0, s270 * 375.0, 120.0), true));
         for (velocity, spawns_ring) in launches {
-            if !self.spawn_retail_puff(origin, velocity, false, spawns_ring, cfg, world, rng, now) {
-                return;
-            }
+            self.spawn_retail_puff(origin, velocity, false, spawns_ring, world, rng, now);
         }
     }
 
-    /// `sub_1006A0C0`: one `CPartSmokeGrenade`. Returns `false` when the pool or
-    /// `max_smokepuffs` is full.
+    /// `sub_1006A0C0`: one `CPartSmokeGrenade`.
     #[allow(clippy::too_many_arguments)]
     fn spawn_retail_puff(
         &mut self,
@@ -1202,22 +1221,20 @@ impl TempEnts {
         velocity: Vec3,
         stationary: bool,
         spawns_ring: bool,
-        cfg: SmokeCloudConfig,
         world: &dyn FxWorld,
         rng: &mut FxRandom,
         now: f64,
-    ) -> bool {
-        if self.active_smoke_puff_count() >= cfg.max_smokepuffs {
-            return false;
+    ) {
+        if self.active_smoke_puff_count() >= LIBRARY_PARTICLES {
+            return;
         }
         // `RandomFloat( 175, 225 )` units wide; the sprite is 64 pixels.
         let size = rng.float(175.0, 225.0);
         let grey = rng.float(155.0, 175.0).clamp(0.0, 255.0) as u8;
         let frame = rng.long(0, 1) as f32;
         let life = if stationary { 30.0 } else { 20.0 };
-        let Some(t) = self.alloc(origin, ModelRef::Client(GAS_PUFF_SPRITE), world, now) else {
-            return false;
-        };
+        let gas = ModelRef::Client(GAS_PUFF_SPRITE);
+        let t = self.insert(origin, gas, Priority::Low, world, now);
         t.flags &= !ftent::NOMODEL;
         t.frame = frame;
         t.framerate = 0.0;
@@ -1239,14 +1256,12 @@ impl TempEnts {
             start: now,
             die: now + life,
         });
-        true
     }
 
     /// `sub_10069c50`: the second ring of 19 stationary puffs around the detonation point.
     fn spawn_smoke_second_ring(
         &mut self,
         origin: Vec3,
-        cfg: SmokeCloudConfig,
         world: &dyn FxWorld,
         rng: &mut FxRandom,
         now: f64,
@@ -1267,9 +1282,7 @@ impl TempEnts {
         spots.push(origin + Vec3::new(c270 * 45.0, s270 * 45.0, 55.0));
         spots.push(origin);
         for spot in spots {
-            if !self.spawn_retail_puff(spot, Vec3::ZERO, true, false, cfg, world, rng, now) {
-                return;
-            }
+            self.spawn_retail_puff(spot, Vec3::ZERO, true, false, world, rng, now);
         }
     }
 
@@ -1292,7 +1305,6 @@ impl TempEnts {
         rng: &mut FxRandom,
         now: f64,
     ) {
-        self.smoke_cfg = cfg;
         let origin = args.origin;
         let drift = Vec3::new(args.fparam1, args.fparam2, args.iparam1 as f32 / 100.0);
         let grey = rng.long(155, 175) as u8;
@@ -1342,7 +1354,7 @@ impl TempEnts {
         );
     }
 
-    /// The live smoke sprites `sub_100017D0` tracks (`dword_10106538`).
+    /// The live smoke sprites of `sub_100017D0`.
     pub fn active_retail_smoke_count(&self) -> usize {
         self.active
             .iter()
@@ -1350,9 +1362,8 @@ impl TempEnts {
             .count()
     }
 
-    /// client.dll `sub_100017D0`: one smoke sprite. `max_smokepuffs` stands for the cap
-    /// `dword_1010653C` the retail list is checked against; the only kind that ignores a full
-    /// list is `0`. Returns whether a sprite was made.
+    /// client.dll `sub_100017D0`: one smoke sprite, unless [`SmokeList`] is full; only kind `0` is
+    /// made even then. Returns whether a sprite was made.
     pub fn spawn_retail_smoke(
         &mut self,
         spec: RetailSmoke,
@@ -1361,9 +1372,8 @@ impl TempEnts {
         rng: &mut FxRandom,
         now: f64,
     ) -> bool {
-        if spec.kind != puff_kind::BLACK_SMOKE_SLOW
-            && self.active_retail_smoke_count() >= cfg.max_smokepuffs
-        {
+        let counted = self.smoke_list.admit(now, cfg.max_smokepuffs);
+        if spec.kind != puff_kind::BLACK_SMOKE_SLOW && !counted {
             return false;
         }
         const WALL_PUFFS: [&str; 4] = [
@@ -1563,7 +1573,7 @@ impl TempEnts {
     /// `R_RocketFlare` (`hw.dll` `0x101b3ae0`): a glow for this picture, of a random frame of a
     /// sprite with `frames` of them. It comes after the update of the pool, so it is drawn at once.
     pub fn rocket_flare(&mut self, position: Vec3, frames: u32, rng: &mut FxRandom, now: f64) {
-        if self.active.len() >= self.capacity {
+        if self.pool_is_full() {
             self.overflows = self.overflows.saturating_add(1);
             return;
         }
@@ -2872,7 +2882,7 @@ impl TempEnts {
             self.ricochet_sprite(position, scale, world, rng, clock.time);
         }
         for origin in second_rings {
-            self.spawn_smoke_second_ring(origin, self.smoke_cfg, world, rng, clock.time);
+            self.spawn_smoke_second_ring(origin, world, rng, clock.time);
         }
     }
 }
@@ -3445,6 +3455,13 @@ mod tests {
     }
 
     /// `hw.dll` `0x101b3ae0`: mode 3, fx 14, alpha 255, scale 1, 0.01 s, a random frame.
+    #[test]
+    fn every_fresh_seed_is_another_one() {
+        let (a, b) = (fresh_seed(), fresh_seed());
+        assert_ne!(a, b);
+        assert_ne!(FxRandom::new(a).next_u32(), FxRandom::new(b).next_u32());
+    }
+
     #[test]
     fn a_rocket_flare_glows_for_one_picture() {
         let mut pool = TempEnts::default();
@@ -4344,17 +4361,11 @@ mod tests {
     }
 
     #[test]
-    fn gap_118_smoke_burst_throws_18_retail_puffs_and_honors_max_smokepuffs() {
+    fn gap_118_smoke_burst_throws_18_retail_puffs_whatever_else_smokes() {
         let world = NoWorld;
         let mut rng = FxRandom::new(9);
         let mut ents = TempEnts::default();
-        ents.spawn_smoke_clouds_ex(
-            Vec3::ZERO,
-            SmokeCloudConfig::default(),
-            &world,
-            &mut rng,
-            10.0,
-        );
+        ents.spawn_smoke_clouds(Vec3::ZERO, &world, &mut rng, 10.0);
         let puffs: Vec<&TempEnt> = ents.active().iter().filter(|t| t.smoke.is_some()).collect();
         assert_eq!(puffs.len(), 18);
         // 8 outward at up 165, 8 at up 265, then yaw 45 and 270 at up 120; horizontal speed 375.
@@ -4383,18 +4394,42 @@ mod tests {
             1
         );
 
-        let mut capped = TempEnts::default();
-        capped.spawn_smoke_clouds_ex(
-            Vec3::ZERO,
-            SmokeCloudConfig {
-                max_smokepuffs: 7,
-                ..SmokeCloudConfig::default()
-            },
-            &world,
-            &mut rng,
-            10.0,
+        // Ten grenades smoke as thick as one, and take no place from the shells and gibs.
+        let mut many = TempEnts::with_capacity(4);
+        for _ in 0..10 {
+            many.spawn_smoke_clouds(Vec3::ZERO, &world, &mut rng, 10.0);
+        }
+        assert_eq!(many.active_smoke_puff_count(), 180);
+        for _ in 0..4 {
+            assert!(
+                many.alloc(Vec3::ZERO, ModelRef::None, &world, 10.0)
+                    .is_some()
+            );
+        }
+        assert!(
+            many.alloc(Vec3::ZERO, ModelRef::None, &world, 10.0)
+                .is_none()
         );
-        assert_eq!(capped.active_smoke_puff_count(), 7);
+        assert!(
+            many.alloc_high(Vec3::ZERO, ModelRef::None, &world, 10.0)
+                .is_some()
+        );
+        assert_eq!(many.active_smoke_puff_count(), 180);
+        for _ in 0..100 {
+            many.spawn_smoke_clouds(Vec3::ZERO, &world, &mut rng, 10.0);
+        }
+        assert_eq!(many.active_smoke_puff_count(), LIBRARY_PARTICLES);
+    }
+
+    #[test]
+    fn a_smoke_sprite_counts_for_a_second_and_not_for_its_life() {
+        let mut list = SmokeList::default();
+        assert!(list.admit(5.0, 2));
+        assert!(list.admit(5.5, 2));
+        assert!(!list.admit(6.0, 2));
+        assert!(list.admit(6.25, 2), "the first one is older than a second");
+        assert!(!list.admit(6.5, 2));
+        assert!(list.admit(1.0, 2), "a new map starts its clock anew");
     }
 
     fn gap_118_step(ents: &mut TempEnts, rng: &mut FxRandom, t: f64, dt: f32) {
@@ -4415,13 +4450,7 @@ mod tests {
     fn gap_118_puffs_burst_out_then_slow_to_3_5_percent_and_the_flagged_one_adds_19_more() {
         let mut rng = FxRandom::new(3);
         let mut ents = TempEnts::default();
-        ents.spawn_smoke_clouds_ex(
-            Vec3::ZERO,
-            SmokeCloudConfig::default(),
-            &NoWorld,
-            &mut rng,
-            10.0,
-        );
+        ents.spawn_smoke_clouds(Vec3::ZERO, &NoWorld, &mut rng, 10.0);
         // First think (`+72 = now + 0.001`): the burst phase starts and the flagged puff
         // spawns the stationary second ring.
         gap_118_step(&mut ents, &mut rng, 10.01, 0.01);
@@ -4461,13 +4490,7 @@ mod tests {
     fn gap_118_puffs_live_20s_and_30s_fading_in_the_last_5s() {
         let mut rng = FxRandom::new(4);
         let mut ents = TempEnts::default();
-        ents.spawn_smoke_clouds_ex(
-            Vec3::ZERO,
-            SmokeCloudConfig::default(),
-            &NoWorld,
-            &mut rng,
-            0.0,
-        );
+        ents.spawn_smoke_clouds(Vec3::ZERO, &NoWorld, &mut rng, 0.0);
         let mut t = 0.0;
         while t < 14.9 {
             t += 0.1;

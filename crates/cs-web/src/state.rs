@@ -69,6 +69,7 @@ use cs_client::view::{FrameView, MapFxWorld, ViewBuilder, ViewInputs};
 use cs_clientcore::cvars::sort_userinfo;
 use cs_clientcore::hud::{DeathNotice, HudClientData, HudState, VguiMenuState};
 use cs_clientcore::sound::{PITCH_NORM, SoundStart};
+use cs_clientcore::tempents::FxRandom;
 use cs_clientcore::{
     ConnState, Connection, ConnectionConfig, ConsoleCommand, CrosshairBody, SoundCommand,
     ViewAngleUpdate, VoiceEvent,
@@ -576,7 +577,11 @@ impl WebClientState {
             third_cam: cs_clientcore::camera::CameraState::default(),
             input: WebInputState::new(),
             egui_bridge: WebEguiBridge::default(),
-            view: ViewBuilder::new(),
+            view: {
+                let mut view = ViewBuilder::new();
+                view.seed_effects(start_seed());
+                view
+            },
             session: SessionMode::Idle,
             hud_client_data: HudClientData::default(),
             farewell_packets: Vec::new(),
@@ -1172,6 +1177,7 @@ impl WebClientState {
         if let Some(txt) = materials_txt {
             conn.predictor_mut().set_materials(&txt);
         }
+        conn.fx_mut().rng = FxRandom::new(start_seed());
         // The custom spray and the mod capability were set before the connect
         // (`LocalGame::finish_start`).
         conn.set_fx_world(Box::new(MapFxWorld::new(coll, vfs, link)));
@@ -1225,6 +1231,7 @@ impl WebClientState {
         };
         conn.set_userinfo("_vgui_menus", vgui_flag);
         conn.set_userinfo(MOD_CAPABILITY_KEY, "1");
+        conn.fx_mut().rng = FxRandom::new(start_seed());
         let link = self.view.fx_link();
         conn.set_fx_world(Box::new(MapFxWorld::new(None, self.vfs.clone(), link)));
         conn.connect();
@@ -2606,10 +2613,10 @@ impl WebClientState {
     /// displays `#Spec_No_PIP` when a team player in in-eye mode requests the inset.
     pub fn spec_check_inset(&mut self, view: &FrameView, now: f64) {
         let main_mode = view.observer_mode;
+        self.cvars.set_watched_player(view.last_player);
         if view.alive || main_mode == 0 {
             return;
         }
-        self.cvars.set_watched_player(view.observed_target);
         let pip = self.cvars.get_i32("spec_pip");
         let out =
             cs_client::spectator_inset::check_settings(cs_client::spectator_inset::CheckInput {
@@ -3083,7 +3090,6 @@ impl WebClientState {
                 let conn = game.connection_mut();
                 conn.fx_mut().set_corpse_stay(f64::from(corpsestay));
                 conn.fx_mut().gun_smoke = self.cvars.gun_smoke();
-                conn.fx_mut().step_geiger(sess_now);
                 (
                     conn.view_entity(),
                     conn.drain_view_anims()
@@ -3095,7 +3101,6 @@ impl WebClientState {
             SessionMode::Remote { conn, .. } => {
                 conn.fx_mut().set_corpse_stay(f64::from(corpsestay));
                 conn.fx_mut().gun_smoke = self.cvars.gun_smoke();
-                conn.fx_mut().step_geiger(sess_now);
                 (
                     conn.view_entity(),
                     conn.drain_view_anims()
@@ -5490,6 +5495,14 @@ fn extract_lj_sample<T: cs_transport::PacketTransport>(
         airaccel,
         maxspeed,
     ))
+}
+
+/// The seed of the effects' random numbers, another one at every call.
+fn start_seed() -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    return js_sys::Math::random().to_bits();
+    #[cfg(not(target_arch = "wasm32"))]
+    cs_clientcore::tempents::fresh_seed()
 }
 
 fn session_hud(session: &SessionMode) -> Option<&HudState> {

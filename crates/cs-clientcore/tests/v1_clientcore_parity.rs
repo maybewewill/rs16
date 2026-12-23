@@ -1198,7 +1198,7 @@ fn clcorpse_geiger_train_scenario_setview_and_demo_event_roundtrip() {
     fx.update(&env, 800.0);
     assert!(fx.tempents.active().is_empty());
 
-    // Geiger emits `player/geiger1..6.wav`, Train updates gear, Scenario tracks `bombticking`.
+    // Geiger emits `player/geiger1..3.wav`, Train updates gear, Scenario tracks `bombticking`.
     fx.handle(
         &SvcMessage::UserMsg {
             id: 65,
@@ -1252,7 +1252,7 @@ fn clcorpse_geiger_train_scenario_setview_and_demo_event_roundtrip() {
             }
         }
     }
-    assert!(saw_geiger, "Geiger must emit player/geiger1..6.wav clicks");
+    assert!(saw_geiger, "Geiger must emit player/geiger1..3.wav clicks");
 
     // DemoFrameData::Event + SvcMessage::SetView roundtrip via DemoRecorder -> DemoPlayer!
     let mut rec = DemoRecorder::new("cs_assault", "cstrike", 0x1234, 48);

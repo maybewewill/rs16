@@ -110,10 +110,16 @@ fn gap_223_cs_web_aug_and_sg552_55_deg_zoom_preserves_viewmodel_and_scales_fov_i
             "{weapon_cmd}: zoomed viewmodel_fov ({zoomed_vm_fov}) must narrow substantially vs unzoomed ({unzoomed_vm_fov})"
         );
         let cam = Camera::default();
-        let p_unzoomed =
-            cam.viewmodel_proj_matrix_yfov(1920.0, 1080.0, unzoomed_vm_fov, "native", false);
+        let p_unzoomed = cam.viewmodel_proj_matrix_yfov(
+            1920.0,
+            1080.0,
+            unzoomed_vm_fov,
+            "native",
+            false,
+            4096.0,
+        );
         let p_zoomed =
-            cam.viewmodel_proj_matrix_yfov(1920.0, 1080.0, zoomed_vm_fov, "native", false);
+            cam.viewmodel_proj_matrix_yfov(1920.0, 1080.0, zoomed_vm_fov, "native", false, 4096.0);
         assert!(
             p_zoomed.y_axis.y > p_unzoomed.y_axis.y * 1.4,
             "{weapon_cmd}: zoomed viewmodel projection must enlarge viewmodel silhouette"
