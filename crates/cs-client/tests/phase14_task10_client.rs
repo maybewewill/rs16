@@ -15,7 +15,7 @@ fn render_lj_hud(cvars: &CVarRegistry, stats: Option<&JumpStats>) -> usize {
             ..Default::default()
         },
         |ui| {
-            draw_ljstats(ui.ctx(), cvars, stats);
+            draw_ljstats(ui.ctx(), cvars, None, stats);
         },
     );
     let shapes = out.shapes.len();

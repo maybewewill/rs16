@@ -39,6 +39,7 @@ struct Table {
     have: Belongings,
     text_menu: Option<u64>,
     has_keys: bool,
+    look: BuyGridLook,
 }
 
 impl Table {
@@ -55,6 +56,7 @@ impl Table {
             have: Belongings::default(),
             text_menu: None,
             has_keys: true,
+            look: BuyGridLook::from_cvars(&CVarRegistry::new_with_defaults()),
         }
     }
 
@@ -70,6 +72,7 @@ impl Table {
             sprites: None,
             text_menu: self.text_menu,
             has_keys: self.has_keys,
+            look: self.look,
         };
         let b = render_ctx(self.is_ct, self.money, self.map);
         let (menu, rt) = (&mut self.menu, &mut self.rt);
@@ -633,5 +636,134 @@ fn the_items_are_those_of_the_original_menus() {
         equipment.sort();
         own.sort();
         assert_eq!(equipment, own);
+    }
+}
+
+/// The game files with one picture, a bright square on black.
+fn one_picture() -> Vfs {
+    let mut tga = vec![0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 32, 0, 32, 8];
+    for i in 0..32 * 32 {
+        let lit = (8..24).contains(&(i % 32)) && (8..24).contains(&(i / 32));
+        let [light, alpha] = if lit { [200, 255] } else { [0, 0] };
+        tga.extend([light, light, light, alpha]);
+    }
+    Vfs::from_memory([("gfx/vgui/kevlar.tga".to_string(), tga)])
+}
+
+/// The colours of everything the grid draws with the cvars in `set`, in the order it is drawn.
+fn colors(set: &[(&str, &str)]) -> Vec<Color32> {
+    colors_with(set, None)
+}
+
+fn colors_with(set: &[(&str, &str)], marked: Option<usize>) -> Vec<Color32> {
+    let vfs = one_picture();
+    let mut cvars = CVarRegistry::new_with_defaults();
+    for (cvar, value) in set {
+        cvars.set(cvar, *value);
+    }
+    let mut table = Table::new(true);
+    table.menu.open_kind(VguiMenuKind::BuyEquipment, true);
+    let before = table.rt.client_scheme.colors.clone();
+    let grid = BuyGridCtx {
+        have: Belongings::default(),
+        time_left: Some(42.0),
+        sprites: None,
+        text_menu: None,
+        has_keys: true,
+        look: BuyGridLook::from_cvars(&cvars),
+    };
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+        ..Default::default()
+    };
+    // Enough for the kevlar and not for the helmet.
+    let b = BuyMenuRenderCtx {
+        vfs: Some(&vfs),
+        ..render_ctx(true, 700, "cs_office")
+    };
+    let (menu, rt) = (&mut table.menu, &mut table.rt);
+    if marked.is_some() {
+        // The first picture chooses the column and no item.
+        let mut first = table.ctx.run_ui(raw.clone(), |ui| {
+            menu.show_styled(ui.ctx(), rt, &b, Some(&grid));
+        });
+        first.textures_delta.clear();
+        menu.grid.row = marked;
+    }
+    let mut out = table.ctx.run_ui(raw, |ui| {
+        menu.show_styled(ui.ctx(), rt, &b, Some(&grid));
+    });
+    out.textures_delta.clear();
+    assert_eq!(
+        table.rt.client_scheme.colors, before,
+        "the scheme is as it was"
+    );
+    let color = |s: &egui::epaint::ClippedShape| match &s.shape {
+        egui::Shape::Rect(r) if r.stroke.width > 0.0 => r.stroke.color,
+        egui::Shape::Rect(r) => r.fill,
+        egui::Shape::Mesh(mesh) => mesh.vertices[0].color,
+        egui::Shape::Noop => Color32::TRANSPARENT,
+        other => panic!("{other:?}"),
+    };
+    out.shapes.iter().map(color).collect()
+}
+
+#[test]
+fn the_grid_has_the_colour_of_the_hud() {
+    let amber = |c: Color32| c.r() > 9 && c.b() == 0 && c.g() < c.r() && c.g() > c.r() / 2;
+    let original = colors(&[]);
+    assert!(original.iter().filter(|c| amber(**c)).count() > 60);
+    assert_eq!(colors(&[("cl_hud_color", "99")]), original);
+    for value in ["1", "3", "8", "11", "12"] {
+        let colored = colors(&[("cl_hud_color", value), ("cl_hud_color_b", "255")]);
+        assert_eq!(colored.len(), original.len());
+        for (before, after) in original.iter().zip(&colored) {
+            if amber(*before) {
+                assert!(!amber(*after), "{value}: {before:?} {after:?}");
+                assert_eq!(before.a(), after.a());
+            } else {
+                assert_eq!(before, after, "{value}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_marked_item_that_is_forbidden_can_be_read() {
+    // The defuser on a map without a bomb.
+    let kit = Some(2);
+    let blue = Shades::of(Color32::from_rgb(0, 0, 200)).disabled;
+    let own = [
+        ("cl_hud_color", "12"),
+        ("cl_hud_color_r", "0"),
+        ("cl_hud_color_g", "0"),
+        ("cl_hud_color_b", "200"),
+    ];
+    let dark = |set: &[(&str, &str)], disabled, marked| {
+        let colors = colors_with(set, marked);
+        colors.iter().filter(|c| **c == disabled).count()
+    };
+    let amber = Color32::from_rgb(80, 48, 0);
+    assert!(dark(&[], amber, None) > 0);
+    assert_eq!(dark(&[], amber, None), dark(&[], amber, kit));
+    // The others that are forbidden stay dark.
+    assert!(dark(&own, blue, None) > dark(&own, blue, kit));
+}
+
+#[test]
+fn the_pictures_and_the_ground_are_a_choice() {
+    // The picture beside the facts has its own colours, with `cl_buymenu_icons 0` the tile too.
+    let own = |set: &[(&str, &str)]| {
+        let colors = colors(set);
+        colors.iter().filter(|c| **c == Color32::WHITE).count()
+    };
+    assert_eq!(own(&[]), 1);
+    assert_eq!(own(&[("cl_buymenu_icons", "0")]), 2);
+    let ground = Color32::from_black_alpha;
+    // `ViewportBG` of the game.
+    assert_eq!(colors(&[])[0], ground(200));
+    for (alpha, seen) in [("0", 0), ("0.5", 128), ("1", 255), ("7", 255), ("-1", 0)] {
+        let set = [("cl_buymenu_background_alpha", alpha)];
+        assert_eq!(colors(&set)[0], ground(seen), "{alpha}");
     }
 }

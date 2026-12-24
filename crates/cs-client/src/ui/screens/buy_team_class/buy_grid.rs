@@ -4,9 +4,11 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use cs_clientcore::hud::{HudState, MenuState};
+use cs_cvar::CVarRegistry;
 
 use super::*;
 use crate::ui::hud::HudSprites;
+use crate::ui::hud_color::{HudColor, Shades};
 
 mod icons;
 
@@ -363,7 +365,42 @@ pub struct BuyGridCtx<'a> {
     pub text_menu: Option<u64>,
     /// Nothing over the menu, like the console, is typed into.
     pub has_keys: bool,
+    pub look: BuyGridLook,
 }
+
+/// The settings of the player for the look of the menu.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BuyGridLook {
+    pub color: HudColor,
+    /// `cl_buymenu_icons`: flat icons instead of the pictures of the original menu.
+    pub icons: bool,
+    /// `cl_buymenu_background_alpha`: the opacity of the ground.
+    pub background: f32,
+}
+
+impl BuyGridLook {
+    pub fn from_cvars(cvars: &CVarRegistry) -> Self {
+        Self {
+            color: HudColor::from_cvars(cvars),
+            icons: cvars.get_bool("cl_buymenu_icons"),
+            background: cvars.get_f32("cl_buymenu_background_alpha").clamp(0.0, 1.0),
+        }
+    }
+}
+
+/// The amber colours of the scheme the menu is drawn with, by the names the scheme keeps, and what
+/// takes their place.
+type SchemeColor = (&'static str, [u8; 4], fn(&Shades) -> Color32);
+const SCHEME_COLORS: [SchemeColor; 8] = [
+    ("controltext", [255, 176, 0, 255], |s| s.text),
+    ("titletext", [255, 174, 0, 255], |s| s.text),
+    ("titleicon", [255, 174, 0, 255], |s| s.text),
+    ("labeldimtext", [255, 176, 0, 164], |s| s.text),
+    ("selectionbg", [255, 176, 0, 100], |s| s.text),
+    ("dimlisttext", [188, 112, 0, 255], |s| s.dim),
+    ("borderbright", [188, 112, 0, 128], |s| s.dim),
+    ("disabledtext1", [80, 48, 0, 255], |s| s.disabled),
+];
 
 /// What a key bound to a command does while the grid is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -784,10 +821,32 @@ impl BuyClassTeamMenuUi {
         b: &BuyMenuRenderCtx<'_>,
         grid: Option<&BuyGridCtx<'_>>,
     ) -> Option<String> {
-        match grid {
-            Some(grid) if self.is_buy_menu() => self.show_grid(ctx, runtime, b, grid),
-            _ => self.show(ctx, runtime, b),
+        let Some(grid) = grid.filter(|_| self.is_buy_menu()) else {
+            return self.show(ctx, runtime, b);
+        };
+        let team = if b.is_ct { "CT" } else { "TERRORIST" };
+        let Some(color) = grid.look.color.chosen(Some(team)) else {
+            return self.show_grid(ctx, runtime, b, grid);
+        };
+        // The buttons and texts take their colours from the scheme, which the other menus share: it
+        // has those of the HUD only while this one is drawn.
+        let shades = Shades::of(color);
+        let before = SCHEME_COLORS.map(|(key, amber, shade)| {
+            let scheme = &mut runtime.client_scheme;
+            let [r, g, b, _] = shade(&shades).to_array();
+            let alpha = scheme.resolve_color(key).unwrap_or(amber)[3];
+            let before = scheme.colors.insert(key.to_string(), [r, g, b, alpha]);
+            (key, before)
+        });
+        let sent = self.show_grid(ctx, runtime, b, grid);
+        for (key, amber) in before {
+            let colors = &mut runtime.client_scheme.colors;
+            match amber {
+                Some(amber) => colors.insert(key.to_string(), amber),
+                None => colors.remove(key),
+            };
         }
+        sent
     }
 
     /// `0` and Escape in the grid: back to the columns, and from there out of the menu.
@@ -912,6 +971,9 @@ impl BuyClassTeamMenuUi {
         };
         let amber = Color32::from_rgb(255, 174, 0);
         let fill = get(runtime, "ViewportBG", Color32::from_black_alpha(200));
+        let [red, green, blue, _] = fill.to_srgba_unmultiplied();
+        let alpha = (g.look.background * 255.0).round() as u8;
+        let fill = Color32::from_rgba_unmultiplied(red, green, blue, alpha);
         let title = get(runtime, "TitleText", amber);
         let icon = get(runtime, "TitleIcon", amber);
         let painter = ui.painter();
@@ -1044,6 +1106,10 @@ impl BuyClassTeamMenuUi {
         let (color, picture_tint) = match tile.state {
             State::Ready => (colors.text, 255),
             State::TooExpensive => (colors.dim.gamma_multiply(0.85), 130),
+            // Many colours are as dark there as the marked ground.
+            State::Forbidden if marked && g.look.color != HudColor::Original => {
+                (colors.dim.gamma_multiply(0.85), 60)
+            }
             State::Forbidden => (colors.disabled, 60),
         };
         let u = |v| layout.u(v);
@@ -1067,7 +1133,7 @@ impl BuyClassTeamMenuUi {
             let space = [middle.width(), middle.height()].map(|v| v.floor().max(1.0) as usize);
             let key = format!("buy_icon:{}@{}x{}", tile.item.art, space[0], space[1]);
             let primary = matches!(column, SMGS | RIFLES);
-            let icon = b.vfs.and_then(|vfs| {
+            let icon = b.vfs.filter(|_| g.look.icons).and_then(|vfs| {
                 runtime.ensure_made_texture(pen.ctx, &key, || {
                     icons::icon(vfs, tile.item, primary, space)
                 })
@@ -1078,7 +1144,7 @@ impl BuyClassTeamMenuUi {
                 let tint = crate::ui::hud::hud_additive_color(color, color.a());
                 draw_vgui_image_panel(painter, at, Some(&tex), tint);
             } else {
-                // Files without these pictures still have the original menu's.
+                // The pictures of the original menu, also for files without these icons.
                 let path = format!("gfx/vgui/{}", tile.item.art);
                 if let Some(tex) = runtime.ensure_texture(pen.ctx, b.vfs, &path) {
                     let at = fit_picture(tex.size_vec2(), middle);

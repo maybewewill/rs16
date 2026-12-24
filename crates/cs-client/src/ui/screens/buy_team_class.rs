@@ -20,7 +20,7 @@ use crate::ui::vgui2::runtime::{
 
 mod buy_grid;
 
-pub use buy_grid::{Belongings, BuyGridCtx, GridBind, grid_bind, text_menu_number};
+pub use buy_grid::{Belongings, BuyGridCtx, BuyGridLook, GridBind, grid_bind, text_menu_number};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VguiMenuKind {

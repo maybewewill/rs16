@@ -233,6 +233,10 @@ test('gap_197 shouldHideTopbar, watchDevicePixelRatio, and fullscreenchange wiri
   const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
   assert.match(html, /#topbar\.hidden\s*\{\s*display:\s*none;/);
   assert.match(html, /body\.fullscreen\s+#topbar/);
+
+  // `cl_touch_buttons 0` hides the buttons of a touch screen, after the rule that shows them.
+  const shown = html.indexOf('(pointer: coarse) { #touch-controls { display: flex; } }');
+  assert.ok(shown > 0 && html.indexOf('.no-touch-buttons #touch-controls { display: none; }') > shown);
 });
 
 test('gap_198 deterministic RoomDsp IR, mic capture lifecycle, and distant ambient async update', async () => {

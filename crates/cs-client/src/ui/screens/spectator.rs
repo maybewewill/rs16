@@ -14,6 +14,7 @@ use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 
 use crate::ui::SizedArea;
 use crate::ui::hud::HudSprites;
+use crate::ui::hud_color::{AMBER, HudColor, Shades};
 use crate::ui::vgui2::font_atlas::VguiTextDrawOpts;
 use crate::ui::vgui2::runtime::{VguiRuntime, scheme_color_or};
 
@@ -398,6 +399,8 @@ pub struct SpectatorRenderCtx<'a> {
     /// The local player's money when they play for a team; shown instead of the map name.
     pub money: Option<i32>,
     pub sidebar_players: &'a [SpecSidebarPlayer],
+    /// The team of the local player, for the colour of the HUD.
+    pub local_team: Option<&'a str>,
     pub hud_sprites: Option<&'a HudSprites>,
     /// Skip the top/bottom letterbox bars (e.g. POV `.dem` playback with `spec_hud_bars 1`).
     pub suppress_letterbox: bool,
@@ -599,6 +602,7 @@ impl SpectatorVguiUi {
                 sy,
                 s.sidebar_players,
                 s.hud_sprites,
+                HudColor::from_cvars(cvars).chosen(s.local_team),
                 &mut actions,
             );
         }
@@ -1159,6 +1163,7 @@ fn draw_spec_hud_bars(
     sy: f32,
     players: &[SpecSidebarPlayer],
     sprites: Option<&HudSprites>,
+    hud_color: Option<Color32>,
     actions: &mut Vec<EngineAction>,
 ) {
     let ct: Vec<&SpecSidebarPlayer> = players.iter().filter(|p| p.team == "CT").collect();
@@ -1184,8 +1189,10 @@ fn draw_spec_hud_bars(
         };
         let fill_alive = Color32::from_rgba_unmultiplied(0, 0, 0, 168);
         let fill_dead = Color32::from_rgba_unmultiplied(0, 0, 0, 118);
-        let hud_amber = Color32::from_rgb(255, 160, 0);
+        let hud_amber = AMBER;
         let con_amber = Color32::from_rgb(255, 180, 30);
+        // The bar of a player with half the health stays amber: there the colour is the sign.
+        let hud_text = hud_color.map(|color| Shades::of(color).text);
 
         for (i, p) in list.iter().take(max_cards).enumerate() {
             let y = (top_y + (i as f32) * (card_h + gap)).floor();
@@ -1237,7 +1244,7 @@ fn draw_spec_hud_bars(
             }
 
             let border = if p.observed {
-                Stroke::new(1.0, hud_amber)
+                Stroke::new(1.0, hud_text.unwrap_or(hud_amber))
             } else if p.alive {
                 Stroke::new(
                     1.0,
@@ -1301,7 +1308,7 @@ fn draw_spec_hud_bars(
                     egui::Align2::LEFT_TOP,
                     format!("${money}"),
                     font_xs,
-                    hud_amber,
+                    hud_text.unwrap_or(hud_amber),
                 );
                 badge_x += (44.0 * sy).round();
             }
@@ -1326,7 +1333,7 @@ fn draw_spec_hud_bars(
                     egui::Align2::LEFT_TOP,
                     bstr,
                     font_xs,
-                    con_amber,
+                    hud_text.unwrap_or(con_amber),
                 );
             }
 
@@ -1404,6 +1411,8 @@ fn flatten_spec_items(items: &[CommandMenuItem]) -> Vec<FlatSpecItem> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     const SPECTCAMMENU: &str = r##"
@@ -1741,6 +1750,61 @@ mod tests {
         ui.menu_visible = true;
         let (_, actions) = frame(&mut ui, Some(LineLook::Sharp), true);
         assert_eq!(toggles(&actions), 1);
+    }
+
+    #[test]
+    fn the_cards_follow_the_colour_of_the_hud() {
+        let player = SpecSidebarPlayer {
+            player_id: 2,
+            slot_key: 1,
+            name: "feel".into(),
+            team: "CT".into(),
+            alive: true,
+            health: 50,
+            money: Some(800),
+            armor: None,
+            has_helmet: false,
+            has_defuser: true,
+            has_c4: false,
+            is_vip: false,
+            weapon: None,
+            frags: 0,
+            deaths: 0,
+            observed: true,
+        };
+        let colors = |value: &str, team: &str| {
+            let ctx = egui::Context::default();
+            let mut cvars = CVarRegistry::new_with_defaults();
+            cvars.set("spec_hud_bars", "1");
+            cvars.set("cl_hud_color", value);
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut ui = SpectatorVguiUi::default();
+            let mut out = ctx.run_ui(input, |egui| {
+                let s = SpectatorRenderCtx {
+                    sidebar_players: std::slice::from_ref(&player),
+                    local_team: Some(team),
+                    ..Default::default()
+                };
+                ui.show(egui.ctx(), &mut VguiRuntime::default(), &mut cvars, &s);
+            });
+            out.textures_delta.clear();
+            let half = filled(&out).into_iter().filter(|(_, fill)| *fill == AMBER);
+            let borders = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.stroke.width > 0.0 => Some(r.stroke.color),
+                _ => None,
+            });
+            (half.count(), borders.collect::<HashSet<_>>())
+        };
+        let (half, original) = colors("0", "CT");
+        assert!(half > 0 && original.contains(&AMBER));
+        let (still, blue) = colors("3", "CT");
+        assert_eq!(still, half, "half the health stays amber");
+        assert!(!blue.contains(&AMBER));
+        assert_ne!(colors("11", "CT").1, colors("11", "TERRORIST").1);
     }
 
     /// Places measured in a 1280x800 capture of retail with `de_dust2` (97 px) in `extrainfo`.

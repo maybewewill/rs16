@@ -4,6 +4,7 @@
 pub mod audio;
 pub mod camera;
 pub mod chase_camera;
+pub mod cvar_watch;
 pub mod demo_files;
 pub mod grass;
 #[cfg(not(target_arch = "wasm32"))]

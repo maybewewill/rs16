@@ -4289,6 +4289,46 @@ status = "tested"
 evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/screens/buy_team_class/buy_grid.rs"
 
 [[item]]
+id = "cl_buymenu_icons"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/screens/buy_team_class/buy_grid/tests.rs::the_pictures_and_the_ground_are_a_choice"
+
+[[item]]
+id = "cl_buymenu_background_alpha"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/screens/buy_team_class/buy_grid/tests.rs::the_pictures_and_the_ground_are_a_choice"
+
+[[item]]
+id = "cl_hud_color"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/hud_color_hud_tests.rs::a_colour_takes_the_place_of_the_amber_alone"
+
+[[item]]
+id = "cl_hud_color_r"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/options/extras.rs::tests::a_colour_of_the_hud_is_chosen_and_picked"
+
+[[item]]
+id = "cl_hud_color_g"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/options/extras.rs::tests::a_colour_of_the_hud_is_chosen_and_picked"
+
+[[item]]
+id = "cl_hud_color_b"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/options/extras.rs::tests::a_colour_of_the_hud_is_chosen_and_picked"
+
+[[item]]
+id = "cl_mod_hud"
+status = "implemented"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/app.rs; crates/cs-web/src/state.rs"
+
+[[item]]
+id = "cl_touch_buttons"
+status = "implemented"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-web/src/wasm_entry.rs; web/ew1.test.mjs"
+
+[[item]]
 id = "cl_crosshair_screen_height"
 status = "tested"
 evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_crosshair.rs::tests::every_setting_can_be_seen"

@@ -280,6 +280,8 @@ pub struct CvarSetContext {
     pub multiplayer: bool,
     pub cheats_enabled: bool,
     pub trusted: bool,
+    /// This process runs the server: its own cvars (`FCVAR_SERVER`) stay open.
+    pub own_server: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -453,6 +455,8 @@ pub enum EngineAction {
     },
     /// Server/admin console command (`maps`, `version`, `ping`, `stats`, `user`, etc.).
     ServerCmd(Vec<String>),
+    /// `cvarlist log` and `cmdlist log`: the lines go to this file of the game folder.
+    WriteList(&'static str, String),
     /// `+name` or `-name`. `key` is the number behind it: a key that is bound to the command
     /// says which one it is, so that of two keys for one action either holds it. A command that
     /// was typed or stands in an alias has none.
@@ -705,7 +709,6 @@ const KNOWN_COMMANDS: &[(&str, &str)] = &[
     ("+commandmenu", "Show CS 1.6 VGUI2 command menu while held"),
     ("-commandmenu", "Hide CS 1.6 VGUI2 command menu"),
     ("force_centerview", "Center view pitch to horizon"),
-    ("centerview", "Center view pitch to horizon"),
     ("adjust_crosshair", "Cycle or set CS 1.6 crosshair color"),
     ("joyadvancedupdate", "Read the joyadvaxis cvars anew"),
     (
@@ -1401,7 +1404,10 @@ impl CVarRegistry {
             return Ok(false);
         };
         if !ctx.trusted {
-            if flags.contains(CVarFlags::SPONLY) && ctx.multiplayer {
+            if flags.contains(CVarFlags::SPONLY)
+                && ctx.multiplayer
+                && !(ctx.own_server && flags.contains(CVarFlags::SERVER))
+            {
                 return Err(format!("Can't set {key} in multiplayer"));
             }
             if flags.contains(CVarFlags::CHEAT) && !ctx.cheats_enabled {
@@ -1428,6 +1434,7 @@ impl CVarRegistry {
     pub fn set_exec_context(&mut self, ctx: CvarSetContext) {
         self.exec_context.multiplayer = ctx.multiplayer;
         self.exec_context.cheats_enabled = ctx.cheats_enabled;
+        self.exec_context.own_server = ctx.own_server;
     }
 
     /// The host-provided console set context.
@@ -1451,6 +1458,7 @@ impl CVarRegistry {
             multiplayer: self.exec_context.multiplayer,
             cheats_enabled: self.exec_context.cheats_enabled || !self.exec_context.multiplayer,
             trusted: false,
+            own_server: self.exec_context.own_server,
         }
     }
 
@@ -1491,13 +1499,28 @@ impl CVarRegistry {
         }
     }
 
+    /// Without the console key and Escape there would be no way back (hw.dll `0x101d7f10`).
     pub fn unbind_all(&mut self) {
-        self.binds.clear();
+        self.binds.values_mut().for_each(String::clear);
+        self.bind("`", "toggleconsole");
+        self.bind("escape", "cancelselect");
         self.dirty = true;
     }
 
+    /// Every new map sets the decal limit anew (`R_ForceCVars` and the serverinfo of hw.dll).
+    pub fn start_decal_limit(&mut self, multiplayer: bool) {
+        let from = if multiplayer {
+            "mp_decals"
+        } else {
+            "sp_decals"
+        };
+        self.set("r_decals", self.get_str(from).to_string());
+    }
+
     pub fn bind_for_key(&self, key: &str) -> Option<&str> {
-        self.binds.get(&normalize_key_name(key)).map(String::as_str)
+        let bound = self.binds.get(&normalize_key_name(key))?;
+        // `unbind` leaves an empty text behind.
+        (!bound.is_empty()).then_some(bound.as_str())
     }
 
     pub fn key_for_command(&self, command: &str) -> Option<&str> {
@@ -1522,6 +1545,27 @@ impl CVarRegistry {
 
     pub fn clear_dirty(&mut self) {
         self.dirty = false;
+    }
+
+    /// `cvarlist` and `cmdlist`: the answer, and with `log` the file and its lines.
+    fn console_list(
+        &self,
+        cvars: bool,
+        args: &[String],
+    ) -> (String, Option<(&'static str, String)>) {
+        if args.first().is_some_and(|a| a == "?") {
+            return (engine_texts::list_help(cvars, false), None);
+        }
+        if cvars {
+            let asked = engine_texts::CvarListArgs::parse(args);
+            let (text, lines) = engine_texts::cvar_list(self.vars.values(), &asked);
+            return (text, asked.log.then_some(("cvarlist", lines)));
+        }
+        let log = args.first().is_some_and(|a| a.eq_ignore_ascii_case("log"));
+        let partial = args.get(usize::from(log)).map(|a| a.to_ascii_lowercase());
+        let names = KNOWN_COMMANDS.iter().map(|(name, _)| *name);
+        let (text, lines) = engine_texts::cmd_list(names, &partial, args.len() == 1);
+        (text, log.then_some(("cmdlist", lines)))
     }
 
     /// The `alias` table as `(name, body)` pairs.
@@ -1816,27 +1860,29 @@ impl CVarRegistry {
                 self.info("Useful commands: map <name>, cvarlist, cmdlist, find <text>, bind <key> <cmd>, noclip, net_graph 1, quit");
             }
             "exec" => {
-                if let Some(file) = args.first() {
-                    actions.push(EngineAction::ExecFile(file.clone()));
+                if let [file] = args {
+                    if let Some(text) = engine_texts::exec_refusal(file) {
+                        self.info(text);
+                    } else {
+                        actions.push(EngineAction::ExecFile(file.clone()));
+                    }
                 } else {
-                    self.info("Usage: exec <filename.cfg>");
+                    self.info("exec <filename> : execute a script file");
                 }
             }
-            "bind" => match args.len() {
-                0 => self.info("Usage: bind <key> [command]"),
-                1 => {
-                    let k = normalize_key_name(&args[0]);
-                    if let Some(bound) = self.binds.get(&k).cloned() {
-                        self.info(format!("\"{k}\" = \"{bound}\""));
-                    } else {
-                        self.info(format!("\"{k}\" is not bound"));
-                    }
+            // hw.dll `Key_Bind_f` (0x101d7210), and `Key_Unbind_f` (0x101d7ea0) below.
+            "bind" => match args {
+                [key, ..] if args.len() <= 2 && !is_key_name(key) => {
+                    self.info(format!("\"{key}\" isn't a valid key"));
                 }
-                _ => {
-                    let key = &args[0];
-                    let body = args[1..].join(" ");
-                    self.bind(key, &body);
-                }
+                [key] => match self.binds.get(&normalize_key_name(key)).cloned() {
+                    Some(bound) => self.info(format!("\"{key}\" = \"{bound}\"")),
+                    None => self.info(format!("\"{key}\" is not bound")),
+                },
+                // Escape keeps its command, whatever it is to be bound to.
+                [key, _] if key.eq_ignore_ascii_case("escape") => self.bind(key, "cancelselect"),
+                [key, body] => self.bind(key, body),
+                _ => self.info("bind <key> [command] : attach a command to a key"),
             },
             "bindtoggle" => {
                 if args.len() >= 2 {
@@ -1901,13 +1947,17 @@ impl CVarRegistry {
             "condump" => {
                 actions.push(EngineAction::ConDump(args.first().cloned()));
             }
-            "unbind" => {
-                if let Some(key) = args.first() {
-                    self.unbind(key);
-                } else {
-                    self.info("Usage: unbind <key>");
+            "unbind" => match args {
+                [key] if !is_key_name(key) => {
+                    self.info(format!("\"{key}\" isn't a valid key"));
                 }
-            }
+                [key] if key.eq_ignore_ascii_case("escape") => {
+                    self.info("Can't unbind ESCAPE key");
+                }
+                // The key stays in the list with nothing behind it.
+                [key] => self.bind(key, ""),
+                _ => self.info("unbind <key> : remove commands from a key"),
+            },
             "unbindall" => {
                 self.unbind_all();
             }
@@ -1975,36 +2025,12 @@ impl CVarRegistry {
                     self.info(format!("\"{key}\" is \"{next}\""));
                 }
             }
-            "cvarlist" => {
-                let prefix = args
-                    .first()
-                    .map(|s| s.to_ascii_lowercase())
-                    .unwrap_or_default();
-                let lines: Vec<String> = self
-                    .vars
-                    .values()
-                    .filter(|c| c.name.starts_with(&prefix))
-                    .map(|c| format!("  {:<26} = {:<24} // {}", c.name, c.value, c.description))
-                    .collect();
-                let count = lines.len();
-                for l in lines {
-                    self.info(l);
+            "cvarlist" | "cmdlist" => {
+                let (text, file) = self.console_list(cmd == "cvarlist", args);
+                self.info(text.trim_end());
+                if let Some((name, lines)) = file {
+                    actions.push(EngineAction::WriteList(name, lines));
                 }
-                self.info(format!("{count} CVars total"));
-            }
-            "cmdlist" => {
-                let prefix = args
-                    .first()
-                    .map(|s| s.to_ascii_lowercase())
-                    .unwrap_or_default();
-                let mut count = 0;
-                for (name, desc) in KNOWN_COMMANDS {
-                    if name.starts_with(&prefix) {
-                        self.info(format!("  {name:<18} // {desc}"));
-                        count += 1;
-                    }
-                }
-                self.info(format!("{count} commands total"));
             }
             "find" => {
                 let Some(needle) = args.first() else {
@@ -2041,7 +2067,7 @@ impl CVarRegistry {
                     self.info(format!("No matches for \"{needle}\""));
                 }
             }
-            "map" | "changelevel" => {
+            "map" => {
                 if let Some(map_name) = args.first() {
                     let clean = map_name
                         .trim()
@@ -2050,7 +2076,15 @@ impl CVarRegistry {
                         .to_string();
                     actions.push(EngineAction::LoadMap(clean));
                 } else {
-                    self.info("Usage: map <mapname> (e.g. map de_dust2)");
+                    self.info("map <levelname> : changes server to specified map");
+                }
+            }
+            // Only the server itself changes its level: the host knows whether it runs one.
+            "changelevel" => {
+                if args.is_empty() {
+                    self.info("changelevel <levelname> : continue game on a new level");
+                } else {
+                    actions.push(EngineAction::ServerCmd(tokens.to_vec()));
                 }
             }
             "disconnect" => actions.push(EngineAction::Disconnect),
@@ -2128,7 +2162,7 @@ impl CVarRegistry {
                 self.set("viewsize", format!("{v}"));
             }
             "status" => actions.push(EngineAction::Status(args.join(" "))),
-            "force_centerview" | "centerview" => actions.push(EngineAction::ForceCenterView),
+            "force_centerview" => actions.push(EngineAction::ForceCenterView),
             "noclip" => actions.push(EngineAction::ToggleNoclip),
             "setinfo" => match args.len() {
                 0 => {
@@ -2136,10 +2170,11 @@ impl CVarRegistry {
                         .userinfo_vars()
                         .map(|(k, v)| (k.to_string(), v.to_string()))
                         .collect();
-                    for (k, v) in entries {
-                        self.info(format!("{k:<20} {v}"));
+                    for (k, v) in entries.into_iter().filter(|(_, v)| !v.is_empty()) {
+                        self.info(format!("{k:<20}{v}"));
                     }
                 }
+                2 if args[0].starts_with('*') => self.info("Can't set * keys"),
                 2 => {
                     if self.set_setinfo(&args[0], &args[1]) && self.forward_unknown {
                         actions.push(EngineAction::Forward(tokens.to_vec()));
@@ -2148,6 +2183,29 @@ impl CVarRegistry {
                 _ => {
                     self.info("usage: setinfo [ <key> <value> ]");
                 }
+            },
+            // hw.dll 0x101cd030.
+            "fullinfo" => match args {
+                [info] => {
+                    // Only the first pair counts, and the server gets the line as it is.
+                    let mut parts = info.strip_prefix('\\').unwrap_or(info).split('\\');
+                    match (parts.next(), parts.next()) {
+                        (Some(""), None) => {}
+                        (_, None) => self.info("MISSING VALUE"),
+                        (key, Some(value)) => {
+                            let key = key.unwrap_or_default();
+                            if key.starts_with('*') {
+                                self.info("Can't set * keys");
+                            } else {
+                                self.set_setinfo(key, value);
+                            }
+                            if self.forward_unknown {
+                                actions.push(EngineAction::Forward(tokens.to_vec()));
+                            }
+                        }
+                    }
+                }
+                _ => self.info("fullinfo <complete info string>"),
             },
             "reset" => {
                 if let Some(target) = args.first() {
@@ -2182,7 +2240,6 @@ impl CVarRegistry {
             | "start"
             | "autobuy"
             | "rebuy"
-            | "fullinfo"
             | "new"
             | "sendres"
             | "spawn"
@@ -2320,10 +2377,11 @@ impl CVarRegistry {
             "radio1" => actions.push(EngineAction::OpenRadio(1)),
             "radio2" => actions.push(EngineAction::OpenRadio(2)),
             "radio3" => actions.push(EngineAction::OpenRadio(3)),
-            "impulse" => match args.first().and_then(|a| a.parse::<u8>().ok()) {
-                Some(n) => actions.push(EngineAction::Impulse(n)),
-                None => self.info("Usage: impulse <0-255>"),
-            },
+            "impulse" => {
+                if let Some(n) = args.first().and_then(|a| a.parse::<u8>().ok()) {
+                    actions.push(EngineAction::Impulse(n));
+                }
+            }
             "chooseteam" => actions.push(EngineAction::ChooseTeam),
             "give" => {
                 if let Some(w) = args.first() {
@@ -2380,8 +2438,6 @@ impl CVarRegistry {
                         sample: sample.clone(),
                         volume: 1.0,
                     });
-                } else {
-                    self.info("Usage: play <filename.wav>");
                 }
             }
             "playvol" => {
@@ -2396,8 +2452,6 @@ impl CVarRegistry {
                         sample: sample.clone(),
                         volume,
                     });
-                } else {
-                    self.info("Usage: playvol <filename.wav> <volume>");
                 }
             }
             "spk" | "speak" => {
@@ -2463,7 +2517,7 @@ impl CVarRegistry {
                 if let Some(name) = args.first() {
                     actions.push(EngineAction::TimeDemo(name.clone()));
                 } else {
-                    self.info("Usage: timedemo <demoname>");
+                    self.info("timedemo <demoname>: gets demo speeds");
                 }
             }
             // hw.dll 0x101a5b00.
@@ -2557,16 +2611,13 @@ impl CVarRegistry {
                 // Check if it is a registered CVar
                 if let Some(existing) = self.vars.get(&cmd).cloned() {
                     if args.is_empty() {
-                        self.info(format!(
-                            "\"{}\" is \"{}\" (default: \"{}\") - {}",
-                            existing.name,
-                            existing.value,
-                            existing.default_value,
-                            existing.description
-                        ));
+                        self.info(format!("\"{}\" is \"{}\"", existing.name, existing.value));
                     } else {
-                        let new_val = args.join(" ");
-                        self.console_set(&cmd, new_val);
+                        // Only the first word counts (hw.dll `Cvar_Command`, 0x101bd970).
+                        self.console_set(&cmd, args[0].clone());
+                        if cmd == "gl_texturemode" && !is_texture_mode(&args[0]) {
+                            self.info("bad filter name");
+                        }
                     }
                 } else if is_never_forwarded(&cmd) {
                     // The user's own: passwords, config and key commands stay on this machine.
@@ -2722,7 +2773,7 @@ impl CVarRegistry {
     /// `config.cfg` format (`hw.dll` `Host_WriteConfiguration` / `Info_WriteVars` `0x101d3ef0`).
     pub fn serialize_config(&self) -> String {
         let mut out = String::from("// Generated by cs16-rs\nunbindall\n");
-        for (key, cmd) in &self.binds {
+        for (key, cmd) in self.binds.iter().filter(|(_, cmd)| !cmd.is_empty()) {
             out.push_str(&format!("bind \"{key}\" \"{cmd}\"\n"));
         }
         out.push('\n');
@@ -2746,8 +2797,14 @@ impl CVarRegistry {
 }
 
 pub fn normalize_key_name(key: &str) -> String {
-    let k = key.trim().to_ascii_lowercase();
+    let k = key.trim();
+    // A capital letter is a key of its own, which no key press gives.
+    if k.len() == 1 && k != "~" {
+        return k.to_string();
+    }
+    let k = k.to_ascii_lowercase();
     match k.as_str() {
+        "semicolon" => ";".to_string(),
         "~" | "tilde" | "grave" | "backquote" => "`".to_string(),
         "esc" => "escape".to_string(),
         "control" | "lctrl" | "rctrl" => "ctrl".to_string(),
@@ -2756,6 +2813,97 @@ pub fn normalize_key_name(key: &str) -> String {
         "return" => "enter".to_string(),
         other => other.to_string(),
     }
+}
+
+/// The names of keys that are more than one character (hw.dll `0x1031b690`).
+pub const KEY_NAMES: &[&str] = &[
+    "tab",
+    "enter",
+    "escape",
+    "space",
+    "backspace",
+    "uparrow",
+    "downarrow",
+    "leftarrow",
+    "rightarrow",
+    "alt",
+    "ctrl",
+    "shift",
+    "f1",
+    "f2",
+    "f3",
+    "f4",
+    "f5",
+    "f6",
+    "f7",
+    "f8",
+    "f9",
+    "f10",
+    "f11",
+    "f12",
+    "ins",
+    "del",
+    "pgdn",
+    "pgup",
+    "home",
+    "end",
+    "mouse1",
+    "mouse2",
+    "mouse3",
+    "mouse4",
+    "mouse5",
+    "kp_home",
+    "kp_uparrow",
+    "kp_pgup",
+    "kp_leftarrow",
+    "kp_5",
+    "kp_rightarrow",
+    "kp_end",
+    "kp_downarrow",
+    "kp_pgdn",
+    "kp_enter",
+    "kp_ins",
+    "kp_del",
+    "kp_slash",
+    "kp_minus",
+    "kp_plus",
+    "capslock",
+    "mwheelup",
+    "mwheeldown",
+    "pause",
+    "semicolon",
+    "kp_mul",
+    "win",
+];
+
+/// Whether `bind` takes this key: one character, a name of the list, `JOY1`..`JOY4` or
+/// `AUX1`..`AUX32`.
+pub fn is_key_name(key: &str) -> bool {
+    let mut chars = key.chars();
+    if chars.next().is_some() && chars.next().is_none() {
+        return true;
+    }
+    let key = key.to_ascii_lowercase();
+    let numbered = |prefix: &str, last: u32| {
+        key.strip_prefix(prefix)
+            .and_then(|n| n.parse::<u32>().ok().filter(|v| v.to_string() == n))
+            .is_some_and(|n| (1..=last).contains(&n))
+    };
+    KEY_NAMES.contains(&key.as_str()) || numbered("joy", 4) || numbered("aux", 32)
+}
+
+/// The names `gl_texturemode` knows (hw.dll `0x1023aa70`).
+fn is_texture_mode(name: &str) -> bool {
+    [
+        "GL_NEAREST",
+        "GL_LINEAR",
+        "GL_NEAREST_MIPMAP_NEAREST",
+        "GL_LINEAR_MIPMAP_NEAREST",
+        "GL_NEAREST_MIPMAP_LINEAR",
+        "GL_LINEAR_MIPMAP_LINEAR",
+    ]
+    .iter()
+    .any(|mode| mode.eq_ignore_ascii_case(name))
 }
 
 fn format_cvar_number(v: f64) -> String {
@@ -2789,6 +2937,102 @@ fn common_prefix(items: &[String]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// Typed into the original (Steam build 10210) and answered by it.
+    #[test]
+    fn the_console_answers_like_the_original() {
+        let usage = "bind <key> [command] : attach a command to a key";
+        let mut reg = CVarRegistry::new_with_defaults();
+        for (line, answer) in [
+            ("unbindall", ""),
+            ("bind `", "\"`\" = \"toggleconsole\""),
+            ("bind escape", "\"escape\" = \"cancelselect\""),
+            ("bind escape \"echo x\"", ""),
+            ("bind escape", "\"escape\" = \"cancelselect\""),
+            ("unbind escape", "Can't unbind ESCAPE key"),
+            ("bind A", "\"A\" is not bound"),
+            ("bind A \"echo x\"", ""),
+            ("bind A", "\"A\" = \"echo x\""),
+            ("bind a", "\"a\" = \"\""),
+            ("bind kp_5", "\"kp_5\" is not bound"),
+            ("bind kp_enter", "\"kp_enter\" is not bound"),
+            ("bind win", "\"win\" is not bound"),
+            ("bind esc", "\"esc\" isn't a valid key"),
+            ("bind x a b", usage),
+            ("bind x \"\"", ""),
+            ("bind x", "\"x\" = \"\""),
+            ("unbind", "unbind <key> : remove commands from a key"),
+            ("unbind a b", "unbind <key> : remove commands from a key"),
+            ("fullinfo a", "MISSING VALUE"),
+            ("exec ../a.cfg", "exec ../a.cfg: invalid path."),
+            ("exec a.txt", "exec a.txt: not a .cfg or .rc file"),
+            ("exec a b", "exec <filename> : execute a script file"),
+            ("play", ""),
+            ("playvol", ""),
+            ("impulse", ""),
+            ("gl_texturemode zzz", "bad filter name"),
+            ("gl_texturemode gl_nearest", ""),
+            ("sensitivity 3 4", ""),
+            ("sensitivity", "\"sensitivity\" is \"3\""),
+        ] {
+            let from = reg.log_count();
+            reg.execute_script(line);
+            let said: Vec<String> = reg.log_since(from).map(|l| l.text.clone()).collect();
+            assert_eq!(said.join("\n"), answer, "{line}");
+        }
+    }
+
+    #[test]
+    fn motd_prints_a_text_file_of_the_game_folder() {
+        let motd = |file: &str| {
+            engine_texts::motd(file, |f| (f == "motd.txt").then(|| b"Hello\nyou".to_vec()))
+        };
+        assert_eq!(motd("motd.txt"), "motd:Hello\nyou");
+        assert_eq!(motd("other.txt"), "Unable to open other.txt");
+        for file in ["/motd.txt", "../motd.txt", "c:motd.txt", "a\\motd.txt"] {
+            let said = format!("Unable to open {file} (contains illegal characters)");
+            assert_eq!(motd(file), said);
+        }
+        assert!(motd("motd.cfg").starts_with("Invalid motdfile name motd.cfg"));
+    }
+
+    #[test]
+    fn an_unbound_key_runs_nothing_and_is_not_saved() {
+        let mut reg = CVarRegistry::new_with_defaults();
+        reg.execute_script("unbind w");
+        assert_eq!(reg.bind_for_key("w"), None);
+        assert!(!reg.serialize_config().contains("bind \"w\""));
+    }
+
+    #[test]
+    fn single_player_cvars_are_locked_on_foreign_servers_only() {
+        let mut reg = CVarRegistry::new_with_defaults();
+        let mut on = CvarSetContext {
+            multiplayer: true,
+            ..CvarSetContext::default()
+        };
+        assert_eq!(
+            reg.set_with_context("sv_cheats", "1", on),
+            Err("Can't set sv_cheats in multiplayer".to_string())
+        );
+        on.own_server = true;
+        assert_eq!(reg.set_with_context("sv_cheats", "1", on), Ok(true));
+        // `sv_zmax` is no server cvar: locked even there.
+        assert!(reg.set_with_context("sv_zmax", "5", on).is_err());
+        on.multiplayer = false;
+        assert_eq!(reg.set_with_context("sv_zmax", "5", on), Ok(true));
+    }
+
+    #[test]
+    fn a_new_map_sets_the_decal_limit_again() {
+        let mut reg = CVarRegistry::new_with_defaults();
+        reg.set("sp_decals", "100");
+        reg.set("mp_decals", "200");
+        reg.start_decal_limit(true);
+        assert_eq!(reg.get_str("r_decals"), "200");
+        reg.start_decal_limit(false);
+        assert_eq!(reg.get_str("r_decals"), "100");
+    }
+
     #[test]
     fn a_cvars_number_is_read_like_the_original_reads_it() {
         for (text, number) in [
@@ -3200,6 +3444,7 @@ mod tests {
             multiplayer: true,
             cheats_enabled: true,
             trusted: false,
+            own_server: false,
         });
         reg.execute_script("cheaty 2");
         assert_eq!(reg.get_str("cheaty"), "2");
@@ -3569,6 +3814,7 @@ mod tests {
             trusted: false,
             multiplayer: true,
             cheats_enabled: false,
+            own_server: false,
         };
         assert!(
             reg.set_with_context("sv_test_sp", "1", mp_no_cheats)
@@ -3586,6 +3832,7 @@ mod tests {
                     trusted: false,
                     multiplayer: true,
                     cheats_enabled: true,
+                    own_server: false,
                 },
             )
             .unwrap()

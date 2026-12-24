@@ -6,11 +6,13 @@ use cs_assets::scheme::VguiScheme;
 use cs_assets::spr::{GoldSrcSprite, SpriteTexFormat};
 use cs_assets::vgui_res::{VguiControlSpec, VguiResDocument};
 use cs_clientcore::cz_hud::{
-    BOT_PROGRESS_MAX, BotProgress, TRAIN_COLOR, train_frame, train_position, train_sprite_path,
+    BOT_PROGRESS_MAX, BotProgress, train_frame, train_position, train_sprite_path,
     train_sprite_resolution,
 };
 use cs_vfs::Vfs;
 use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, TextureHandle, Vec2};
+
+use crate::ui::hud_color::{Shades, as_opaque_as};
 
 /// `resource/UI/CSProgressBar.res`, the layout `CCSProgressBar` loads.
 pub const BOT_PROGRESS_RES: &str = "resource/UI/CSProgressBar.res";
@@ -82,13 +84,14 @@ pub fn train_draw_plan(
     ))
 }
 
-/// Draw the train indicator (`SPR_DrawAdditive`, colour `255 160 0`).
+/// Draw the train indicator (`SPR_DrawAdditive`) in the colour of the HUD (`SPR_Set(h, 255, 160, 0)`).
 pub fn draw_train(
     painter: &egui::Painter,
     sprites: &[TrainSprite],
     screen: Rect,
     train_pos: u8,
     font_height: f32,
+    color: Color32,
 ) {
     let res = train_sprite_resolution(screen.width() as u32);
     let Some(set) = sprites.iter().find(|s| s.resolution == res) else {
@@ -104,12 +107,11 @@ pub fn draw_train(
         return;
     };
     let (tex, [w, h]) = &set.frames[frame];
-    let [r, g, b] = TRAIN_COLOR;
     painter.image(
         tex.id(),
         Rect::from_min_size(pos, Vec2::new(*w, *h)),
         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-        Color32::from_rgb_additive(r, g, b),
+        Color32::from_rgb_additive(color.r(), color.g(), color.b()),
     );
 }
 
@@ -192,24 +194,30 @@ pub fn bot_progress_layout(
 }
 
 /// Paint the bar's boxes (`ProgressBarBorder` with the depressed border, `ProgressBar` filled with
-/// `SelectionBG` and the raised border). The labels are drawn by the caller with the HUD font.
+/// `SelectionBG` and the raised border), with `hud_color` in the place of the scheme's amber. The
+/// labels are drawn by the caller with the HUD font.
 pub fn paint_bot_progress_boxes(
     painter: &egui::Painter,
     assets: &BotProgressAssets,
     layout: &BotProgressLayout,
+    hud_color: Option<Color32>,
 ) {
+    let shades = hud_color.map(Shades::of);
+    let border = |amber| shades.map_or(amber, |s| as_opaque_as(amber, s.dim));
     painter.rect_stroke(
         layout.border,
         0.0,
-        Stroke::new(1.0, assets.border_dark),
+        Stroke::new(1.0, border(assets.border_dark)),
         StrokeKind::Inside,
     );
     if layout.bar.width() > 0.0 {
-        painter.rect_filled(layout.bar, 0.0, assets.selection_bg);
+        let fill = assets.selection_bg;
+        let fill = shades.map_or(fill, |s| as_opaque_as(fill, s.text));
+        painter.rect_filled(layout.bar, 0.0, fill);
         painter.rect_stroke(
             layout.bar,
             0.0,
-            Stroke::new(1.0, assets.border_bright),
+            Stroke::new(1.0, border(assets.border_bright)),
             StrokeKind::Inside,
         );
     }
@@ -223,6 +231,7 @@ pub fn bot_progress_labels(bar: &BotProgress) -> (&str, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::hud_color::AMBER;
 
     const FIXTURE: &str = r#"
 "Resource/UI/CSProgressBar.res"
@@ -357,8 +366,8 @@ mod tests {
             egui::Order::Background,
             egui::Id::unique("gap190_train"),
         ));
-        draw_train(&painter, &sprites, screen, 0, 24.0);
-        draw_train(&painter, &sprites, screen, 3, 24.0);
+        draw_train(&painter, &sprites, screen, 0, 24.0, AMBER);
+        draw_train(&painter, &sprites, screen, 3, 24.0, AMBER);
         let mut out = ctx.end_pass();
         out.textures_delta.clear();
         let meshes: Vec<_> = out

@@ -131,6 +131,8 @@ pub struct MapScreen<'a> {
     pub fov: f32,
     pub aspect_mode: &'a str,
     pub widescreen_yfov: bool,
+    /// The colour of the HUD, for the lines below the players and the camera cone.
+    pub hud_color: Color32,
 }
 
 impl MapScreen<'_> {
@@ -220,9 +222,10 @@ pub fn draw_map(
         );
     }
     // Added to the picture: the colour with no alpha.
-    let orange = |brightness: f32| {
-        let c = |v: f32| (v * brightness * 255.0).round() as u8;
-        Color32::from_rgba_premultiplied(c(1.0), c(0.627_45), 0, 0)
+    let amber = |brightness: f32| {
+        let [r, g, b, _] = screen.hud_color.to_array();
+        let [r, g, b] = [r, g, b].map(|v| (f32::from(v) * brightness).round() as u8);
+        Color32::from_rgba_premultiplied(r, g, b, 0)
     };
     let mut hiders = Vec::new();
     let paint = |texture: &TextureHandle, color: Color32, patches: &[Patch], hiders: &[Hider]| {
@@ -255,12 +258,12 @@ pub fn draw_map(
             writes_depth = false;
             if let Some(texture) = &sprites.line {
                 let line = line_patches(icon, scale, height);
-                paint(texture, orange(0.3), &line, &hiders);
+                paint(texture, amber(0.3), &line, &hiders);
             }
         }
     }
     if let (Some((at, yaw)), Some(texture)) = (frame.cone, &sprites.cone) {
-        paint(texture, orange(1.0), &[cone_patch(at, yaw, scale)], &hiders);
+        paint(texture, amber(1.0), &[cone_patch(at, yaw, scale)], &hiders);
     }
 }
 
@@ -644,11 +647,12 @@ mod tests {
             fov: 90.0,
             aspect_mode: "auto",
             widescreen_yfov: true,
+            hud_color: crate::ui::hud_color::AMBER,
         };
-        let drawn = |layer: &str, picture: Option<&TextureHandle>| {
+        let drawn_on = |screen, layer: &str, picture: Option<&TextureHandle>| {
             let id = egui::LayerId::new(egui::Order::Middle, egui::Id::unique(layer));
             let painter = ctx.layer_painter(id);
-            draw_map(&painter, view, &frame, &spec, picture, &sprites, &screen);
+            draw_map(&painter, view, &frame, &spec, picture, &sprites, screen);
             ctx.graphics(|g| {
                 g.get(id)
                     .unwrap()
@@ -665,6 +669,7 @@ mod tests {
                     .collect::<Vec<_>>()
             })
         };
+        let drawn = |layer: &str, picture| drawn_on(&screen, layer, picture);
         let icon_of = |s: MapSprite| (sprites.icons[&s].id(), Color32::WHITE);
         let mut want = vec![
             (picture.id(), Color32::WHITE),
@@ -684,6 +689,13 @@ mod tests {
         assert_eq!(drawn("with", Some(&picture)), want);
         want[0].0 = sprites.tile.as_ref().unwrap().id();
         assert_eq!(drawn("without", None), want);
+        let blue = MapScreen {
+            hud_color: Color32::from_rgb(20, 160, 240),
+            ..screen
+        };
+        want[4].1 = Color32::from_rgba_premultiplied(6, 48, 72, 0);
+        want[5].1 = Color32::from_rgba_premultiplied(20, 160, 240, 0);
+        assert_eq!(drawn_on(&blue, "blue", None), want);
     }
 
     #[test]

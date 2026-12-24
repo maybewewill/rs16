@@ -793,6 +793,7 @@ async function main() {
 
       if (nowMs - lastPerfAttrMs >= 500) {
         lastPerfAttrMs = nowMs;
+        doc.body?.classList?.toggle('no-touch-buttons', cs16Web.touchButtons?.() === false);
         if (typeof cs16Web.perfStats === 'function' && canvas) {
           canvas.dataset.perf = JSON.stringify(cs16Web.perfStats());
         }

@@ -6,6 +6,7 @@ pub mod custom_crosshair;
 pub mod custom_radar;
 pub mod cz_hud;
 pub mod hud;
+pub mod hud_color;
 pub mod hud_extras;
 pub mod hud_message;
 pub mod main_menu;
@@ -20,6 +21,7 @@ pub mod vgui_assets;
 pub mod vgui_theme;
 pub use cs_clientcore::weapon_menu;
 
+use crate::ui::hud_color::Shades;
 use crate::ui::vgui2::fallback_text::{FontSpec, HintedText};
 use cs_clientcore::{NET_TIMINGS, NetGraphTelemetry, PacketSampleStatus};
 use cs_cvar::CVarRegistry;
@@ -325,8 +327,13 @@ pub struct KeyDisplayState {
 }
 
 /// Draw `cl_showspeed 1` horizontal XY speed (`u/s`) centered above the bottom HUD bar
-/// in authentic CS 1.6 `ClientScheme` HUD amber `(255, 160, 0)` with crisp 0px styling.
-pub fn draw_showspeed(ctx: &egui::Context, cvars: &CVarRegistry, speed_xy: f32) {
+/// in the colour of the HUD (`hud_color`, `None` = its amber) with crisp 0px styling.
+pub fn draw_showspeed(
+    ctx: &egui::Context,
+    cvars: &CVarRegistry,
+    hud_color: Option<Color32>,
+    speed_xy: f32,
+) {
     if cvars.get_f32("cl_showspeed") == 0.0 {
         return;
     }
@@ -350,13 +357,19 @@ pub fn draw_showspeed(ctx: &egui::Context, cvars: &CVarRegistry, speed_xy: f32) 
         egui::Align2::CENTER_BOTTOM,
         &label,
         font,
-        Color32::from_rgb(255, 160, 0),
+        hud_color.map_or(hud_color::AMBER, |color| Shades::of(color).text),
     );
 }
 
 /// Draw `cl_showkeys 1` live `W A S D  JUMP  DUCK` indicator above the bottom HUD bar
-/// using authentic `ClientScheme.res` sharp 0px dark boxes and `1px` amber borders.
-pub fn draw_showkeys(ctx: &egui::Context, cvars: &CVarRegistry, keys: &KeyDisplayState) {
+/// using authentic `ClientScheme.res` sharp 0px dark boxes and `1px` borders in the colour of the
+/// HUD (`hud_color`, `None` = its amber).
+pub fn draw_showkeys(
+    ctx: &egui::Context,
+    cvars: &CVarRegistry,
+    hud_color: Option<Color32>,
+    keys: &KeyDisplayState,
+) {
     if cvars.get_f32("cl_showkeys") == 0.0 {
         return;
     }
@@ -382,10 +395,15 @@ pub fn draw_showkeys(ctx: &egui::Context, cvars: &CVarRegistry, keys: &KeyDispla
     let top_y = (screen.bottom() - 102.0 - box_h).floor();
     let bg_idle = Color32::from_rgba_unmultiplied(0, 0, 0, 153);
     let bg_active = Color32::from_rgba_unmultiplied(0, 0, 0, 195);
-    let border_idle = Color32::from_rgba_unmultiplied(188, 112, 0, 128);
-    let border_active = Color32::from_rgb(255, 160, 0);
+    let mut border_idle = Color32::from_rgba_unmultiplied(188, 112, 0, 128);
+    let mut border_active = hud_color::AMBER;
     let text_idle = Color32::from_rgb(176, 176, 176);
-    let text_active = Color32::from_rgb(255, 180, 30);
+    let mut text_active = Color32::from_rgb(255, 180, 30);
+    if let Some(color) = hud_color {
+        let shades = Shades::of(color);
+        border_idle = hud_color::as_opaque_as(border_idle, shades.dim);
+        (border_active, text_active) = (shades.text, shades.text);
+    }
 
     for (lbl, on, w) in items {
         let r = egui::Rect::from_min_size(Pos2::new(x, top_y), egui::vec2(w, box_h));
@@ -416,10 +434,12 @@ pub fn draw_showkeys(ctx: &egui::Context, cvars: &CVarRegistry, keys: &KeyDispla
 }
 
 /// Draw `cl_ljstats 1` latest completed Kreedz jump summary above the speed/keys HUD
-/// in an authentic `ClientScheme.res` translucent dark box with `1px` amber border and `con_color` text.
+/// in an authentic `ClientScheme.res` translucent dark box with a `1px` border in the colour of the
+/// HUD (`hud_color`, `None` = its amber) and `con_color` text.
 pub fn draw_ljstats(
     ctx: &egui::Context,
     cvars: &CVarRegistry,
+    hud_color: Option<Color32>,
     stats: Option<&cs_pm::ljstats::JumpStats>,
 ) {
     if cvars.get_f32("cl_ljstats") == 0.0 {
@@ -452,11 +472,15 @@ pub fn draw_ljstats(
         ),
         egui::vec2(box_w, box_h),
     );
+    let border = Color32::from_rgba_unmultiplied(188, 112, 0, 145);
+    let border = hud_color.map_or(border, |color| {
+        hud_color::as_opaque_as(border, Shades::of(color).dim)
+    });
     painter.rect(
         rect,
         egui::CornerRadius::ZERO,
         Color32::from_rgba_unmultiplied(0, 0, 0, 165),
-        egui::Stroke::new(1.0, Color32::from_rgba_unmultiplied(188, 112, 0, 145)),
+        egui::Stroke::new(1.0, border),
         egui::StrokeKind::Inside,
     );
     let pos = Pos2::new(rect.center().x.floor(), rect.center().y.floor());

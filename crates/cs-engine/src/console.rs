@@ -1390,26 +1390,10 @@ impl<G: GameDll> Server<G> {
     /// `Cvar_List_f` (`swds.dll:0x101bd940..0x101bdbe8`, strings `0x102b3760..0x102b3904`).
     fn console_cvarlist(&self, args: &[String]) -> ConsoleOutcome {
         if args.first().is_some_and(|a| a == "?") {
-            return output(
-                "CvarList log [Partial] : Logs cvars to file \"cvarlist.txt\" in the gamedir.\n",
-            );
+            return output(cs_cvar::engine_texts::list_help(true, true));
         }
-        let mut archive_only = false;
-        let mut server_only = false;
-        let mut log_to_file = false;
-        let mut partial: Option<String> = None;
-        for arg in args {
-            match arg.as_str() {
-                "-a" => archive_only = true,
-                "-s" => server_only = true,
-                a if a.eq_ignore_ascii_case("log") => log_to_file = true,
-                a => {
-                    if partial.is_none() {
-                        partial = Some(a.to_ascii_lowercase());
-                    }
-                }
-            }
-        }
+        let asked = cs_cvar::engine_texts::CvarListArgs::parse(args);
+        let log_to_file = asked.log;
         #[cfg(not(target_arch = "wasm32"))]
         let log_target: Option<(String, std::path::PathBuf)> = if log_to_file {
             let Some(dir) = self.customizations.hpk_dir() else {
@@ -1437,59 +1421,9 @@ impl<G: GameDll> Server<G> {
         if log_to_file {
             return output("Couldn't open [cvarlist00.txt] for writing!\n");
         }
-        let mut names: Vec<&str> = self.cvars.vars().keys().map(String::as_str).collect();
-        names.sort_unstable();
-        let mut out = String::from("CVar List\n--------------\n");
-        let mut file_lines = String::new();
-        let mut count = 0usize;
-        for name in names {
-            let Some(c) = self.cvars.get(name) else {
-                continue;
-            };
-            if archive_only && !c.flags.contains(cs_cvar::CVarFlags::ARCHIVE) {
-                continue;
-            }
-            if server_only && !c.flags.contains(cs_cvar::CVarFlags::SERVER) {
-                continue;
-            }
-            if let Some(ref p) = partial
-                && !c.name.to_ascii_lowercase().starts_with(p)
-            {
-                continue;
-            }
-            let mut flags = String::new();
-            if c.flags.contains(cs_cvar::CVarFlags::ARCHIVE) {
-                flags.push_str(", a");
-            }
-            if c.flags.contains(cs_cvar::CVarFlags::SERVER) {
-                flags.push_str(", sv");
-            }
-            if c.flags.contains(cs_cvar::CVarFlags::USERINFO) {
-                flags.push_str(", i");
-            }
-            // The value as a number, whatever the text says (hw.dll `0x101bd570`).
-            let value = cs_cvar::q_atof(&c.public_rules_value());
-            let value = if value.trunc() == value {
-                format!("{:>8}", value as i32)
-            } else {
-                format!("{value:>8.3}")
-            };
-            let line = format!("{:<15} : {value}{flags}\n", clean(&c.name));
-            out.push_str(&line);
-            if log_to_file {
-                file_lines.push_str(&line);
-            }
-            count += 1;
-        }
-        match partial {
-            Some(p) => out.push_str(&format!(
-                "--------------\n{count:>3} CVars for [{}]\nCvarList ? for syntax\n",
-                clean(&p)
-            )),
-            None => out.push_str(&format!(
-                "--------------\n{count:>3} Total CVars\nCvarList ? for syntax\n"
-            )),
-        }
+        #[cfg_attr(target_arch = "wasm32", allow(unused))]
+        let (mut out, file_lines) =
+            cs_cvar::engine_texts::cvar_list(self.cvars.vars().values(), &asked);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some((fname, path)) = log_target {
             if std::fs::write(&path, &file_lines).is_err() {
@@ -1503,9 +1437,7 @@ impl<G: GameDll> Server<G> {
     /// `Cmd_List_f` (`swds.dll:0x101b5940..0x101b5b6f`, strings `0x102b2778..0x102b28c8`).
     fn console_cmdlist(&self, args: &[String]) -> ConsoleOutcome {
         if args.first().is_some_and(|a| a == "?") {
-            return output(
-                "CmdList log [Partial] : Logs commands to file \"cmdlist.txt\" in the gamedir.\n",
-            );
+            return output(cs_cvar::engine_texts::list_help(false, true));
         }
         let log_to_file = args.first().is_some_and(|a| a.eq_ignore_ascii_case("log"));
         let partial = if log_to_file {
@@ -1526,33 +1458,12 @@ impl<G: GameDll> Server<G> {
         if log_to_file {
             return output("Couldn't open [cmdlist.txt] for writing!\n");
         }
-        let mut cmds: Vec<&str> = SERVER_CONSOLE_COMMANDS.to_vec();
-        cmds.sort_unstable();
-        let mut out = String::from("Command List\n--------------\n");
-        let mut file_lines = String::new();
-        let mut count = 0usize;
-        for cmd in cmds {
-            if let Some(ref p) = partial
-                && !cmd.starts_with(p)
-            {
-                continue;
-            }
-            let line = format!("{cmd:<16}\n");
-            out.push_str(&line);
-            if log_to_file {
-                file_lines.push_str(&line);
-            }
-            count += 1;
-        }
-        match partial {
-            Some(p) => out.push_str(&format!(
-                "--------------\n{count:>3} Commands for [{}]\nCmdList ? for syntax\n",
-                clean(&p)
-            )),
-            None => out.push_str(&format!(
-                "--------------\n{count:>3} Total Commands\nCmdList ? for syntax\n"
-            )),
-        }
+        #[cfg_attr(target_arch = "wasm32", allow(unused))]
+        let (out, file_lines) = cs_cvar::engine_texts::cmd_list(
+            SERVER_CONSOLE_COMMANDS.iter().copied(),
+            &partial,
+            args.len() == 1,
+        );
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = log_path
             && std::fs::write(&path, &file_lines).is_err()

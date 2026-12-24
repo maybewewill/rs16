@@ -433,7 +433,8 @@ pub(crate) fn host_say(
     if text.is_empty() {
         return;
     }
-    let text = strip_unprintable_and_space(text);
+    // Colours are for plugins: a player who sends the codes would look like one.
+    let text = strip_unprintable_and_space(&text.replace(COLOR_CODES, ""));
     if text.is_empty() {
         return;
     }

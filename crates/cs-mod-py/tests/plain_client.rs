@@ -450,6 +450,15 @@ fn a_tag_of_a_plugin_colours_the_whole_line() {
         "chat: #Cstrike_Chat_All [\"\", \"hello\\n\"]",
         "",
     );
+    // A player cannot make up a tag.
+    b.run(1.0);
+    b.expect(
+        who,
+        "say \u{4}[VIP]\u{1} hello",
+        "chat: #Cstrike_Chat_All [\"\", \"[VIP] hello\\n\"]",
+        "",
+    );
+    b.run(1.0);
     b.players[who].seen.clear();
     b.send(vip, "say_team hello");
     assert_eq!(seen(&b, who, "chat"), [""; 0], "the other team");

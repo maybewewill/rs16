@@ -18,9 +18,6 @@
 //! * `TutorState`: `string key`.
 //! * `TutorClose`: no payload.
 
-/// Colour `CHudTrain::Draw` sets on the sprite (`SPR_Set(h, 255, 160, 0)`, `RGB_YELLOWISH`).
-pub const TRAIN_COLOR: [u8; 3] = [255, 160, 0];
-
 /// Resolution tier of `sprites/%d_train.spr` (`0x1006a930`: `640` when the screen is at least 640
 /// pixels wide, else `320`).
 pub fn train_sprite_resolution(screen_width: u32) -> u32 {

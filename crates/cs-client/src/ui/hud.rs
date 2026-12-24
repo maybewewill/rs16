@@ -19,6 +19,7 @@ use glam::Vec3;
 
 use crate::render::gamma::{GammaTables, display_gamma_key, display_gamma_tables};
 use crate::render::lighting::{TextureKind, TextureUploadConfig, prepare_texture_mips};
+use crate::ui::hud_color::{AMBER, HudColor};
 use crate::ui::hud_extras::{
     OverviewMapTex, damage_hazard_slots, damage_sides, format_hud_text_entry, format_status_bar,
 };
@@ -26,9 +27,6 @@ use crate::ui::hud_message::{HudMessage, message_start};
 use crate::ui::vgui2::{VguiRuntime, VguiTextDrawOpts};
 use crate::ui::weapon_menu::WeaponMenu;
 
-/// Colour of the odd `BlinkAcct` flashes (`client.dll:0x100438ac`): the HUD amber at full alpha.
-pub(crate) const MONEY_BLINK: [u8; 3] = [255, 160, 0];
-const HUD_AMBER: Color32 = Color32::from_rgb(255, 160, 0);
 const TEAM_CT_COLOR: Color32 = Color32::from_rgb(153, 204, 255);
 const TEAM_T_COLOR: Color32 = Color32::from_rgb(255, 64, 64);
 const CHAT_SPEC_COLOR: Color32 = Color32::from_rgb(204, 204, 204);
@@ -1095,6 +1093,53 @@ impl HudSprites {
     }
 }
 
+/// A row of the numbers of the HUD in the middle of `at`: health, armor, the clock and the money,
+/// two in each colour.
+pub(crate) fn paint_sample(
+    painter: &egui::Painter,
+    sprites: Option<&HudSprites>,
+    at: Rect,
+    scale: f32,
+    colors: [Color32; 2],
+) {
+    let step = at.width() / 4.0;
+    for (i, (icon, value, flags)) in [
+        ("cross", 100, DHN_DRAWZERO | DHN_3DIGITS),
+        ("suit_full", 100, DHN_DRAWZERO | DHN_3DIGITS),
+        ("stopwatch", 45, DHN_DRAWZERO | DHN_2DIGITS),
+        ("dollar", 800, DHN_DRAWZERO | DHN_3DIGITS),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let color = colors[i / 2];
+        let left = at.left() + step * i as f32 + 16.0 * scale;
+        let Some((sprites, size)) =
+            sprites.and_then(|sprites| Some((sprites, sprites.sprite_size(icon, scale)?)))
+        else {
+            let middle = Pos2::new(left, at.center().y);
+            let font = FontSpec::monospace(18.0 * scale);
+            painter.hinted_text(
+                middle,
+                egui::Align2::LEFT_CENTER,
+                value.to_string(),
+                font,
+                color,
+            );
+            continue;
+        };
+        let tint = hud_additive_color(color, 100);
+        let top = |tall: f32| (at.center().y - tall / 2.0).round();
+        let _ = sprites.draw_sprite(painter, icon, Pos2::new(left, top(size.y)), scale, tint);
+        let x = left + size.x + 4.0 * scale;
+        let digits = Pos2::new(
+            x,
+            top(sprites.sprite_size("number_0", scale).map_or(0.0, |s| s.y)),
+        );
+        sprites.draw_hud_number(painter, digits, flags, value, scale, tint);
+    }
+}
+
 /// What the HUD draws one frame: the state the server's messages built, the shell's own timed
 /// logs, and the local player's place for the radar.
 pub struct HudView<'a> {
@@ -1147,7 +1192,8 @@ pub fn screen_fade_alpha(fade: &ScreenFade, now: f64) -> f32 {
     v as f32
 }
 
-fn status_color(icon: &StatusIcon, flash_on: bool) -> Option<Color32> {
+/// `amber` is for an icon that came without a colour.
+fn status_color(icon: &StatusIcon, flash_on: bool, amber: Color32) -> Option<Color32> {
     if icon.status == 0 {
         return None;
     }
@@ -1156,7 +1202,7 @@ fn status_color(icon: &StatusIcon, flash_on: bool) -> Option<Color32> {
     }
     Some(match icon.color {
         Some([r, g, b]) => Color32::from_rgb(r, g, b),
-        None => HUD_AMBER,
+        None => amber,
     })
 }
 
@@ -1483,6 +1529,8 @@ pub struct HudExtrasContext<'a> {
     /// The bars of a spectator are up: they hide the clock.
     pub spectator_bars: bool,
     pub con_color: [u8; 3],
+    /// `cl_hud_color`, in the place of the amber of the original.
+    pub hud_color: HudColor,
     pub scr_centertime: f32,
     /// Local player team (`"CT"` / `"TERRORIST"`) used to filter radar allies and hide bomb from CTs.
     pub local_team: Option<&'a str>,
@@ -1523,6 +1571,7 @@ impl Default for HudExtrasContext<'_> {
             observer_mode: 0,
             spectator_bars: false,
             con_color: [255, 180, 30],
+            hud_color: HudColor::Original,
             scr_centertime: 2.0,
             local_team: None,
             local_number: 0,
@@ -1547,6 +1596,7 @@ impl HudExtrasContext<'_> {
             self.hud_deathnotice_time = dnt;
         }
         self.cl_radartype = cvars.get_bool("cl_radartype");
+        self.hud_color = HudColor::from_cvars(cvars);
         self.radar_visible = cvars.radar_visible();
         self.custom_radar = RadarSettings::from_cvars(cvars);
         self.scope_line = if cvars.get_bool("cl_crosshair_custom") {
@@ -1687,6 +1737,9 @@ fn draw_cs16_hud_impl(
         egui::Id::unique("cs16_authentic_hud"),
     ));
     let state = hud.hud;
+    let hud_color = extras.hud_color.chosen(extras.local_team);
+    let amber = hud_color.unwrap_or(AMBER);
+    let amber_at = |a| Color32::from_rgba_unmultiplied(amber.r(), amber.g(), amber.b(), a);
     if let Some(sp) = sprites {
         sp.sync_gamma(ctx);
     }
@@ -1751,7 +1804,7 @@ fn draw_cs16_hud_impl(
         let pain_base = if state.health < 26 {
             Color32::from_rgb(250, 0, 0)
         } else {
-            HUD_AMBER
+            amber
         };
         let r = 135.0 * scale;
         let thick = 6.0 * scale;
@@ -1807,6 +1860,7 @@ fn draw_cs16_hud_impl(
                 screen,
                 state.train_speed,
                 num_h,
+                amber,
             );
         }
         if let Some(bar) = state.bot_progress.as_ref()
@@ -1814,7 +1868,7 @@ fn draw_cs16_hud_impl(
             && let Some(layout) =
                 crate::ui::cz_hud::bot_progress_layout(&assets.doc, screen, bar.percent)
         {
-            crate::ui::cz_hud::paint_bot_progress_boxes(&painter, assets, &layout);
+            crate::ui::cz_hud::paint_bot_progress_boxes(&painter, assets, &layout, hud_color);
             let (title, text) = crate::ui::cz_hud::bot_progress_labels(bar);
             for (rect, label) in [(layout.title, title), (layout.text, text)] {
                 hud_paint_text(
@@ -1825,7 +1879,7 @@ fn draw_cs16_hud_impl(
                     rect.min,
                     label,
                     14.0 * scale,
-                    HUD_AMBER,
+                    amber,
                 );
             }
         }
@@ -1841,11 +1895,11 @@ fn draw_cs16_hud_impl(
         let hp_base = if state.health < 26 {
             Color32::from_rgb(250, 0, 0)
         } else {
-            HUD_AMBER
+            amber
         };
         let hp_color = hud_additive_color(hp_base, hp_alpha);
         let armor_alpha = extras.anim.map_or(100, |a| hud_fade_alpha(a.armor_fade));
-        let armor_color = hud_additive_color(HUD_AMBER, armor_alpha);
+        let armor_color = hud_additive_color(amber, armor_alpha);
         let health = i32::from(state.health);
         let armor = i32::from(state.armor);
         if let Some(sp) = sprites {
@@ -1932,7 +1986,7 @@ fn draw_cs16_hud_impl(
                 .sprite_size("cross", scale)
                 .map_or(12.0 * scale, |s| (s.x * 0.5).floor());
             for (name, icon) in state.status_icons.iter() {
-                let Some(col) = status_color(icon, status_flash) else {
+                let Some(col) = status_color(icon, status_flash, amber) else {
                     continue;
                 };
                 if let Some(sz) = sp.sprite_size(name, scale) {
@@ -1948,7 +2002,7 @@ fn draw_cs16_hud_impl(
                 }
             }
             let pulse_a = (((hud.now * 2.0).sin().abs()) * 256.0).clamp(0.0, 255.0) as u8;
-            let haz_col = hud_additive_color(HUD_AMBER, pulse_a);
+            let haz_col = hud_additive_color(amber, pulse_a);
             // The newest hazard icon is the lowest, two icons above the bottom edge; the others move up
             // by one icon each (`client.dll:0x1004f6a0`).
             let mut slots: Vec<usize> = Vec::new();
@@ -2014,12 +2068,12 @@ fn draw_cs16_hud_impl(
         let timer_col = if panic {
             Color32::from_rgb_additive(255, 16, 16)
         } else {
-            hud_additive_color(HUD_AMBER, 100)
+            hud_additive_color(amber, 100)
         };
         let timer_text_col = if panic {
             Color32::from_rgb(255, 16, 16)
         } else {
-            Color32::from_rgba_unmultiplied(255, 160, 0, 140)
+            amber_at(140)
         };
         if let Some(sp) = sprites {
             let stopwatch_w = sp
@@ -2088,7 +2142,7 @@ fn draw_cs16_hud_impl(
             && let Some(sz) = sp.sprite_size(&sc.sprite, scale)
         {
             let pos = Pos2::new(sx.floor(), bottom_y - ((sz.y - num_h) * 0.5).trunc());
-            let col = hud_additive_color(HUD_AMBER, sc_alpha);
+            let col = hud_additive_color(amber, sc_alpha);
             let _ = sp.draw_sprite(&painter, &sc.sprite, pos, scale, col);
         } else {
             painter.hinted_text(
@@ -2096,7 +2150,7 @@ fn draw_cs16_hud_impl(
                 egui::Align2::CENTER_CENTER,
                 "[C4]",
                 FontSpec::monospace(14.0 * scale),
-                Color32::from_rgba_unmultiplied(255, 160, 0, sc_alpha),
+                amber_at(sc_alpha),
             );
         }
     }
@@ -2112,9 +2166,7 @@ fn draw_cs16_hud_impl(
         sp.draw_cells(&painter, &cells, Pos2::new(money_x, y), scale, col);
     };
     if vis.money {
-        let mut mr = 255u8;
-        let mut mg = 160u8;
-        let mut mb = 0u8;
+        let [mut mr, mut mg, mut mb, _] = amber.to_array();
         let mut ma = 100u8;
         let mut delta_info: Option<(i32, [u8; 3])> = None;
 
@@ -2123,14 +2175,15 @@ fn draw_cs16_hud_impl(
                 let frac = (anim.money_fade / 5.0).clamp(0.0, 1.0);
                 let inv = (5.0 - anim.money_fade) / 5.0;
                 ma = (frac * 128.0 + 100.0).clamp(100.0, 255.0) as u8;
+                // From green after a gain and from red after a loss back to the colour of the HUD.
+                let part = |v: u8| inv * f32::from(v);
                 if state.money_change > 0 {
-                    mr = (inv * 255.0).clamp(0.0, 255.0) as u8;
-                    mg = (inv * 160.0 + frac * 255.0).clamp(0.0, 255.0) as u8;
+                    mg = (part(mg) + frac * 255.0).clamp(0.0, 255.0) as u8;
+                    (mr, mb) = (part(mr) as u8, part(mb) as u8);
                 } else if state.money_change < 0 {
-                    mr = 255;
-                    mg = (inv * 160.0).clamp(0.0, 255.0) as u8;
+                    mr = 255 - part(255 - mr) as u8;
+                    (mg, mb) = (part(mg) as u8, part(mb) as u8);
                 }
-                mb = 0;
             }
             let scaled_main = scale_colors(Color32::from_rgb(mr, mg, mb), ma);
             if state.money_flash && anim.money_delta_fade > 0.0 {
@@ -2141,7 +2194,7 @@ fn draw_cs16_hud_impl(
                 );
                 delta_info = Some((state.money_change, d_scaled));
             }
-            let main_col = money_main_color(anim.money_blink_amt, scaled_main);
+            let main_col = money_main_color(anim.money_blink_amt, scaled_main, amber);
             let money_col = Color32::from_rgb_additive(main_col[0], main_col[1], main_col[2]);
             if let Some(sp) = sprites {
                 draw_account(sp, "dollar", state.money, money_y, money_col);
@@ -2181,7 +2234,7 @@ fn draw_cs16_hud_impl(
                 }
             }
         } else {
-            let money_col = hud_additive_color(HUD_AMBER, 100);
+            let money_col = hud_additive_color(amber, 100);
             if let Some(sp) = sprites {
                 draw_account(sp, "dollar", state.money, money_y, money_col);
             } else {
@@ -2190,7 +2243,7 @@ fn draw_cs16_hud_impl(
                     egui::Align2::RIGHT_TOP,
                     format!("$ {}", state.money),
                     FontSpec::monospace(22.0 * scale),
-                    Color32::from_rgba_unmultiplied(255, 160, 0, 140),
+                    amber_at(140),
                 );
             }
         }
@@ -2206,7 +2259,7 @@ fn draw_cs16_hud_impl(
             .copied()
             .unwrap_or(0);
         let ammo_a = extras.anim.map_or(100, |a| ammo_fade_alpha(a.ammo_fade));
-        let ammo_amber = hud_additive_color(HUD_AMBER, ammo_a);
+        let ammo_amber = hud_additive_color(amber, ammo_a);
         let reserve = i32::from(reserve);
         let clip = i32::from(cur.clip);
         // Retail draws nothing for a weapon without an ammo type (the knife, sent as 255 = -1).
@@ -2243,7 +2296,7 @@ fn draw_cs16_hud_impl(
                 egui::Align2::RIGHT_TOP,
                 format!("{clip} | {reserve}"),
                 FontSpec::monospace(24.0 * scale),
-                Color32::from_rgba_unmultiplied(255, 160, 0, ammo_a),
+                amber_at(ammo_a),
             );
         }
     }
@@ -2266,7 +2319,7 @@ fn draw_cs16_hud_impl(
                         .get(weapon_id)
                         .is_none_or(|w| weapon_has_ammo(state, w));
                     let base_col = if has_ammo {
-                        HUD_AMBER
+                        amber
                     } else {
                         Color32::from_rgb(255, 16, 16)
                     };
@@ -2301,7 +2354,7 @@ fn draw_cs16_hud_impl(
                     }
                 }
                 PickupKind::Ammo { ammo_id, amount } => {
-                    let tint = hud_additive_color(HUD_AMBER, alpha);
+                    let tint = hud_additive_color(amber, alpha);
                     let wid = state
                         .weapons
                         .values()
@@ -2326,7 +2379,7 @@ fn draw_cs16_hud_impl(
                     );
                 }
                 PickupKind::Item { classname } => {
-                    let tint = hud_additive_color(HUD_AMBER, alpha);
+                    let tint = hud_additive_color(amber, alpha);
                     if let Some(sp) = sprites
                         && let Some(sz) = sp.sprite_size(classname, scale)
                     {
@@ -2379,7 +2432,7 @@ fn draw_cs16_hud_impl(
                     &format!("bucket{slot}"),
                     Pos2::new(slot_x, top_y),
                     scale,
-                    hud_additive_color(HUD_AMBER, 255),
+                    hud_additive_color(amber, 255),
                 );
             }
 
@@ -2388,7 +2441,7 @@ fn draw_cs16_hud_impl(
                 for w in &slot_weapons {
                     let has_ammo = weapon_has_ammo(state, w);
                     let base_rgb = if has_ammo {
-                        HUD_AMBER
+                        amber
                     } else {
                         Color32::from_rgb(255, 16, 16)
                     };
@@ -2448,7 +2501,7 @@ fn draw_cs16_hud_impl(
                             box_r.center(),
                             short,
                             11.5 * scale,
-                            if is_hi { Color32::WHITE } else { HUD_AMBER },
+                            if is_hi { Color32::WHITE } else { amber },
                         );
                     }
                     if w.ammo1_max > 0 && w.ammo1_type != 255 {
@@ -2464,6 +2517,7 @@ fn draw_cs16_hud_impl(
                                 bar_w,
                                 bar_h,
                                 f32::from(res) / f32::from(w.ammo1_max.max(1)),
+                                amber,
                             );
                             if w.ammo2_max > 0 && w.ammo2_type != 255 {
                                 let res2 = state.ammo.get(&w.ammo2_type).copied().unwrap_or(0);
@@ -2474,6 +2528,7 @@ fn draw_cs16_hud_impl(
                                     bar_w,
                                     bar_h,
                                     f32::from(res2) / f32::from(w.ammo2_max.max(1)),
+                                    amber,
                                 );
                             }
                         }
@@ -2484,7 +2539,7 @@ fn draw_cs16_hud_impl(
                 for w in &slot_weapons {
                     let has_ammo = weapon_has_ammo(state, w);
                     let col = if has_ammo {
-                        fill_additive_color(HUD_AMBER, 128)
+                        fill_additive_color(amber, 128)
                     } else {
                         fill_additive_color(Color32::from_rgb(255, 16, 16), 96)
                     };
@@ -2511,7 +2566,7 @@ fn draw_cs16_hud_impl(
         let flash_base = if state.flash_battery < 20 {
             Color32::from_rgb(255, 16, 16)
         } else {
-            HUD_AMBER
+            amber
         };
         let flash_col = hud_additive_color(flash_base, flash_a);
         let frac = (f32::from(state.flash_battery) / 100.0).clamp(0.0, 1.0);
@@ -2580,7 +2635,7 @@ fn draw_cs16_hud_impl(
         let (at, wide) = bar_place(screen);
         let fill = |x: f32, y: f32, w: f32, h: f32, alpha| {
             let min = at + Vec2::new(x, y);
-            let color = hud_additive_color(HUD_AMBER, alpha);
+            let color = hud_additive_color(amber, alpha);
             painter.rect_filled(Rect::from_min_size(min, Vec2::new(w, h)), 0.0, color);
         };
         fill(0.0, 0.0, 1.0, BAR_TALL, 80);
@@ -2594,7 +2649,7 @@ fn draw_cs16_hud_impl(
     if extras.observer_mode == 0
         && let Some((named, line)) = format_status_bar(state, hud.names, extras.titles, extras.loc)
     {
-        let color = named.map_or(STATUS_BAR_COLOR, |number| {
+        let color = named.map_or(hud_color.unwrap_or(STATUS_BAR_COLOR), |number| {
             chat_team_color(state.players.get(&number).map(|p| p.team.as_str()))
         });
         let fallback = 13.0 * scale;
@@ -3045,10 +3100,11 @@ fn killfeed_team_color(team: u8) -> Color32 {
     }
 }
 
-/// Colour of the account number: odd `BlinkAcct` phases flash full amber.
-fn money_main_color(blink_amt: i32, normal: [u8; 3]) -> [u8; 3] {
+/// Colour of the account number: odd `BlinkAcct` phases flash in the full amber of the HUD
+/// (`client.dll:0x100438ac`).
+fn money_main_color(blink_amt: i32, normal: [u8; 3], amber: Color32) -> [u8; 3] {
     if blink_amt > 0 && (blink_amt & 1) != 0 {
-        MONEY_BLINK
+        [amber.r(), amber.g(), amber.b()]
     } else {
         normal
     }
@@ -3189,7 +3245,16 @@ fn paint_death_notices(
     }
 }
 
-fn draw_ammo_bar(painter: &egui::Painter, x: f32, y: f32, w: f32, h: f32, frac: f32) -> f32 {
+/// How much ammo is left: green, and the rest in the colour of the HUD.
+fn draw_ammo_bar(
+    painter: &egui::Painter,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    frac: f32,
+    amber: Color32,
+) -> f32 {
     let f = frac.clamp(0.0, 1.0);
     let mut cx = x;
     let mut rem_w = w;
@@ -3207,7 +3272,7 @@ fn draw_ammo_bar(painter: &egui::Painter, x: f32, y: f32, w: f32, h: f32, frac: 
         painter.rect_filled(
             Rect::from_min_size(Pos2::new(cx, y), Vec2::new(rem_w, h)),
             0.0,
-            fill_additive_color(HUD_AMBER, 128),
+            fill_additive_color(amber, 128),
         );
     }
     cx + rem_w
@@ -3530,7 +3595,7 @@ pub fn team_color(team: &str) -> Color32 {
     match team {
         "CT" => TEAM_CT_COLOR,
         "TERRORIST" => TEAM_T_COLOR,
-        _ => HUD_AMBER,
+        _ => AMBER,
     }
 }
 
@@ -3943,12 +4008,12 @@ mod tests {
 
     #[test]
     fn scale_colors_and_additive_color_match_client_dll() {
-        assert_eq!(scale_colors(HUD_AMBER, 100), [100, 62, 0]);
-        assert_eq!(scale_colors(HUD_AMBER, 0), [0, 0, 0]);
-        let add = hud_additive_color(HUD_AMBER, 100);
+        assert_eq!(scale_colors(AMBER, 100), [100, 62, 0]);
+        assert_eq!(scale_colors(AMBER, 0), [0, 0, 0]);
+        let add = hud_additive_color(AMBER, 100);
         assert_eq!(add.a(), 0);
         assert_eq!((add.r(), add.g(), add.b()), (100, 62, 0));
-        assert_eq!(hud_additive_color(HUD_AMBER, 0), Color32::TRANSPARENT);
+        assert_eq!(hud_additive_color(AMBER, 0), Color32::TRANSPARENT);
         assert_eq!(ammo_fade_alpha(200.0), 200);
         assert_eq!(ammo_fade_alpha(40.0), 100);
     }
@@ -4060,11 +4125,11 @@ mod tests {
         let normal = [255, 160, 0];
         // `client.dll:0x100438ac` stores 0xff, 0xa0, 0 and scales them by 0xff.
         let normal_red = [200, 10, 10];
-        assert_eq!(money_main_color(3, normal), [255, 160, 0]);
-        assert_eq!(money_main_color(3, normal_red), [255, 160, 0]);
-        assert_eq!(money_main_color(2, normal_red), normal_red);
-        assert_eq!(money_main_color(2, normal), normal);
-        assert_eq!(money_main_color(0, normal), normal);
+        assert_eq!(money_main_color(3, normal, AMBER), [255, 160, 0]);
+        assert_eq!(money_main_color(3, normal_red, AMBER), [255, 160, 0]);
+        assert_eq!(money_main_color(2, normal_red, AMBER), normal_red);
+        assert_eq!(money_main_color(2, normal, AMBER), normal);
+        assert_eq!(money_main_color(0, normal, AMBER), normal);
     }
 
     #[test]
@@ -4453,13 +4518,19 @@ mod tests {
             status: 2,
             color: Some([0, 160, 0]),
         };
-        assert_eq!(status_color(&c4, true), Some(Color32::from_rgb(0, 160, 0)));
-        assert_eq!(status_color(&c4, false), Some(Color32::from_rgb(250, 0, 0)));
+        assert_eq!(
+            status_color(&c4, true, AMBER),
+            Some(Color32::from_rgb(0, 160, 0))
+        );
+        assert_eq!(
+            status_color(&c4, false, AMBER),
+            Some(Color32::from_rgb(250, 0, 0))
+        );
         let hidden = StatusIcon {
             status: 0,
             color: Some([0, 160, 0]),
         };
-        assert_eq!(status_color(&hidden, false), None);
+        assert_eq!(status_color(&hidden, false, AMBER), None);
     }
 
     #[test]
@@ -5450,3 +5521,7 @@ mod tests {
 #[cfg(test)]
 #[path = "gap_regress_d4_hud.rs"]
 mod gap_regress_d4_hud;
+
+#[cfg(test)]
+#[path = "hud_color_hud_tests.rs"]
+mod hud_color_hud_tests;

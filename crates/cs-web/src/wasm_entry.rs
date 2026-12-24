@@ -579,6 +579,18 @@ pub fn install() {
         );
     }
 
+    // touchButtons() -> bool
+    {
+        let rt_c = Rc::clone(&rt);
+        let closure: Closure<dyn FnMut() -> bool> =
+            Closure::new(move || rt_c.borrow().state.cvars.get_bool("cl_touch_buttons"));
+        let _ = Reflect::set(
+            &api,
+            &JsValue::from_str("touchButtons"),
+            &closure.into_js_value(),
+        );
+    }
+
     // onPointerLockLost()
     {
         let rt_c = Rc::clone(&rt);

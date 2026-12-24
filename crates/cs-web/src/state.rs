@@ -38,6 +38,7 @@ use cs_client::ui::hud::{
     HudAnimState, HudExtrasContext, HudSprites, HudView, PickupHistory, compute_hud_visibility,
     draw_cs16_hud_with_runtime, draw_notify_lines, draw_voice_speakers_retail,
 };
+use cs_client::ui::hud_color::HudColor;
 use cs_client::ui::hud_extras::{OverviewMapTex, PausedPlaque, draw_overview_map};
 use cs_client::ui::main_menu::{MainMenuRenderCtx, MainMenuUi, MenuBackgroundTextures};
 use cs_client::ui::mod_hud::{draw_mod_approval_prompt, draw_mod_hud};
@@ -45,8 +46,8 @@ use cs_client::ui::options::{OptionsRenderCtx, OptionsUi};
 use cs_client::ui::say_text::{ChatLines, HudChatEntry};
 use cs_client::ui::scoreboard::{ScoreRow, ScoreboardRenderCtx, show_scoreboard_vgui};
 use cs_client::ui::screens::buy_team_class::{
-    Belongings, BuyClassTeamMenuUi, BuyGridCtx, BuyMenuRenderCtx, GridBind, VguiMenuKind,
-    find_button_by_hotkey, grid_bind,
+    Belongings, BuyClassTeamMenuUi, BuyGridCtx, BuyGridLook, BuyMenuRenderCtx, GridBind,
+    VguiMenuKind, find_button_by_hotkey, grid_bind,
 };
 use cs_client::ui::screens::{
     CommandMenuUi, DemoPlayerUi, DemoTransportState, DemoUiAction, DialogRenderCtx,
@@ -524,6 +525,7 @@ pub struct WebClientState {
     pub mod_host: ClientModHost,
     mounted_mod_ids: Vec<String>,
     last_mod_hud: Vec<HudDrawCmd>,
+    cvar_watch: cs_client::cvar_watch::CvarWatch,
     p2p_host: bool,
     pending_python_plugins: BTreeMap<String, (String, PythonReloadReport)>,
     mod_log_queue: Vec<ModLogEntry>,
@@ -661,6 +663,7 @@ impl WebClientState {
             mod_host: ClientModHost::new(),
             mounted_mod_ids: Vec::new(),
             last_mod_hud: Vec::new(),
+            cvar_watch: Default::default(),
             p2p_host: false,
             pending_python_plugins: BTreeMap::new(),
             mod_log_queue: Vec::new(),
@@ -1271,6 +1274,9 @@ impl WebClientState {
     }
 
     fn after_session_start(&mut self) {
+        // A server that has not told its size yet counts as one for many players.
+        let multiplayer = self.current_max_clients() != 1;
+        self.cvars.start_decal_limit(multiplayer);
         self.hud_deaths.clear();
         self.hud_chat.clear();
         self.hud_center = None;
@@ -1426,6 +1432,7 @@ impl WebClientState {
         self.mod_transfer = ClientModTransfer::default();
         self.mod_host = ClientModHost::new();
         self.last_mod_hud.clear();
+        self.cvar_watch.new_map();
         self.hud_deaths.clear();
         self.hud_chat.clear();
         self.hud_center = None;
@@ -2175,20 +2182,28 @@ impl WebClientState {
         }
     }
 
+    /// Only developers are told (hw.dll `Con_DPrintf`, 0x101bb8c0).
+    fn say_execing(&mut self, filename: &str) {
+        if self.cvars.get_f32("developer") != 0.0 {
+            self.cvars.info(format!("execing {filename}"));
+        }
+    }
+
     fn exec_cfg_file(&mut self, filename: &str) -> Vec<EngineAction> {
         let norm = filename.trim().replace('\\', "/").to_ascii_lowercase();
         if let Some(content) = self.storage.load(&norm) {
-            self.cvars
-                .info(format!("Executing {filename} (storage)..."));
+            self.say_execing(filename);
             return self.cvars.execute_script(&content);
         }
         if let Some(vfs) = &self.vfs
             && let Ok(content) = vfs.read_string_lossy(filename)
         {
-            self.cvars.info(format!("Executing {filename} (VFS)..."));
+            self.say_execing(filename);
             return self.cvars.execute_script(&content);
         }
-        self.cvars.warn(format!("couldn't exec {filename}"));
+        if !cs_cvar::engine_texts::exec_may_be_missing(filename) {
+            self.cvars.info(format!("couldn't exec {filename}"));
+        }
         Vec::new()
     }
 
@@ -2465,8 +2480,11 @@ impl WebClientState {
                     EngineAction::ForceCenterView => {
                         self.camera.pitch_deg = 0.0;
                     }
+                    // Without a server of its own the client has nothing to start again.
                     EngineAction::RestartMap => {
-                        if let Some(m) = self.loaded_map.clone() {
+                        if matches!(self.session, SessionMode::Local { .. })
+                            && let Some(m) = self.loaded_map.clone()
+                        {
                             let bots = self.cvars.get_i32("bot_quota").clamp(0, 15) as u32;
                             let _ = self.start_local(&m, bots);
                         }
@@ -2487,7 +2505,9 @@ impl WebClientState {
                     EngineAction::ServerCmd(tokens) => {
                         let line = join_command(&tokens);
                         let local = matches!(self.session, SessionMode::Local { .. });
-                        if goes_to_server(&tokens, local) {
+                        if let Some(text) = cs_cvar::engine_texts::without_server(&tokens, local) {
+                            self.cvars.info(text.trim_end().to_string());
+                        } else if goes_to_server(&tokens, local) {
                             if self.is_in_game() {
                                 self.send_stringcmd(&engine_forward(&line));
                             } else {
@@ -2937,6 +2957,7 @@ impl WebClientState {
             multiplayer,
             cheats_enabled: local_cheats,
             trusted: false,
+            own_server: matches!(self.session, SessionMode::Local { .. }),
         });
 
         // Sync dirty userinfo / client CVars into active session.
@@ -3549,6 +3570,7 @@ impl WebClientState {
         self.view.set_talking_players(talking);
 
         self.collect_hud_feeds(sess_now);
+        self.put_cvars_back(sess_now);
         self.sync_vgui_menu_state();
 
         // Held keys stay held when a menu opens, like in the original: they go up by themselves.
@@ -3620,6 +3642,18 @@ impl WebClientState {
         // The page has no `hud_drawhistory_time`; 5 seconds is its default.
         self.hud_pickups
             .update(hud, sprites, screen_height, hud.message_time, now, 5.0);
+    }
+
+    fn put_cvars_back(&mut self, now: f64) {
+        let night_vision = match &self.session {
+            SessionMode::Idle => return,
+            SessionMode::Local { game } => game.connection().fx().hud.night_vision,
+            SessionMode::Remote { conn, .. } => conn.fx().hud.night_vision,
+        };
+        for line in self.cvar_watch.check(now, night_vision, &self.cvars) {
+            let actions = self.cvars.execute_script(&line);
+            self.process_actions(actions);
+        }
     }
 
     fn collect_hud_feeds(&mut self, now: f64) {
@@ -3843,6 +3877,7 @@ impl WebClientState {
             sprites,
             text_menu,
             has_keys: self.buy_menu_on_top(),
+            look: BuyGridLook::from_cvars(&self.cvars),
         })
     }
 
@@ -5109,7 +5144,9 @@ impl WebClientState {
                     self.vfs.as_ref(),
                 );
             }
-            draw_mod_hud(ctx, &self.last_mod_hud);
+            if self.cvars.get_bool("cl_mod_hud") {
+                draw_mod_hud(ctx, &self.last_mod_hud);
+            }
 
             if let Some(styled) = &styled_menu_now {
                 let scale = (ctx.content_rect().height() / 768.0).clamp(0.85, 1.45);
@@ -5158,6 +5195,7 @@ impl WebClientState {
                     target,
                     money,
                     sidebar_players: &sidebar_players,
+                    local_team: local_team_owned.as_deref(),
                     hud_sprites: r.hud_sprites,
                     suppress_letterbox: !show_spec_gui,
                     inset: inset_box,
@@ -5203,7 +5241,9 @@ impl WebClientState {
             draw_showpos(ctx, &self.cvars, &telemetry);
             draw_r_speeds(ctx, &self.cvars, &telemetry);
             if in_game {
-                draw_showspeed(ctx, &self.cvars, local_speed);
+                let hud_color =
+                    HudColor::from_cvars(&self.cvars).chosen(local_team_owned.as_deref());
+                draw_showspeed(ctx, &self.cvars, hud_color, local_speed);
                 let keys_disp = KeyDisplayState {
                     forward: self.input.keys.active_actions.contains("forward"),
                     back: self.input.keys.active_actions.contains("back"),
@@ -5214,8 +5254,8 @@ impl WebClientState {
                     duck: self.input.keys.active_actions.contains("duck")
                         || self.input.keys.impulse_actions.contains("duck"),
                 };
-                draw_showkeys(ctx, &self.cvars, &keys_disp);
-                self.step_ljstats_overlay(ctx, &keys_disp);
+                draw_showkeys(ctx, &self.cvars, hud_color, &keys_disp);
+                self.step_ljstats_overlay(ctx, hud_color, &keys_disp);
             }
             let graph_held = self.input.keys.active_actions.contains("graph");
             match &self.session {
@@ -5564,7 +5604,12 @@ impl WebClientState {
         }
     }
 
-    fn step_ljstats_overlay(&mut self, ctx: &egui::Context, keys_disp: &KeyDisplayState) {
+    fn step_ljstats_overlay(
+        &mut self,
+        ctx: &egui::Context,
+        hud_color: Option<egui::Color32>,
+        keys_disp: &KeyDisplayState,
+    ) {
         if !self.cvars.get_bool("cl_ljstats") {
             self.lj_tracker.invalidate();
             return;
@@ -5624,7 +5669,7 @@ impl WebClientState {
             .as_ref()
             .filter(|(t, _)| f64::from(self.time_sec) - *t <= 5.0)
             .map(|(_, s)| s);
-        draw_ljstats(ctx, &self.cvars, active_stats);
+        draw_ljstats(ctx, &self.cvars, hud_color, active_stats);
     }
 
     /// Backwards-compatible wrapper rendering HUD & VGUI2 UI into `ctx`.

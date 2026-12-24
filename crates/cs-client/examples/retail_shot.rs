@@ -8,6 +8,7 @@
 //!             [--gamma 2.5] [--brightness 1] [--ansio 16] [--size 1280x800] [--fov 90]
 //!             [--lang NAME] [--hud] [--scene spawn|usp|awp|zoom1|zoom2|duck|knife|he]
 //!             [--dialog menu|scores|scores3|buy|pistols|shotguns|equip|team|class|motd|spec|grid-ct|grid-t]
+//!             [--cvars "NAME=VALUE;NAME=VALUE"]
 //!             [--decal NAME,PIXEL_X,PIXEL_Y[/NAME,X,Y,Z...]] [--frames COUNT]
 //!             [--entities]
 //!             [--feed ct:NAME/t:NAME/WEAPON[/hs],...]
@@ -27,6 +28,7 @@
 //! `--streak` draws the streak of a ricochet from one point to another.
 //! `--weather` lets it rain (1) or snow (2) for some seconds before the picture.
 //! `--entities` also draws the map's sprites, and its brush entities with their render modes.
+//! `--cvars` sets the cvars the HUD and the buy grid are drawn with.
 //! X Y Z is the eye. `--search` tries every spawn point of the map instead and keeps the best
 //! match. The game folder comes from `CS16_GAMEDIR`.
 
@@ -346,12 +348,12 @@ fn kill_feed(
 /// The HUD of one of the captures at the CT spawn of de_dust2: 100 health, inside the buy zone.
 fn spawn_hud(
     vfs: &Vfs,
-    w: u32,
-    h: u32,
+    [w, h]: [u32; 2],
     eye: Vec3,
     yaw_deg: f32,
     scene: &HudScene,
     dialog: Option<&str>,
+    cvars: &str,
 ) -> (egui::TexturesDelta, Vec<egui::ClippedPrimitive>) {
     use cs_client::ui::hud::{
         HudAnimState, HudExtrasContext, HudSprites, HudView, draw_cs16_hud_with_runtime,
@@ -365,7 +367,9 @@ fn spawn_hud(
     runtime.load_scheme_fonts(vfs);
     let mut state = HudState {
         health: 100,
+        health_told: true,
         armor: scene.armor,
+        armor_told: true,
         armor_type: u8::from(scene.armor > 0),
         money: scene.money,
         round_time: scene.seconds,
@@ -459,7 +463,11 @@ fn spawn_hud(
         ..HudAnimState::default()
     };
     let chat = chat_lines(&loc, &titles);
-    let extras = HudExtrasContext {
+    let mut chosen = cs_cvar::CVarRegistry::new_with_defaults();
+    for (name, value) in cvars.split(';').filter_map(|pair| pair.split_once('=')) {
+        chosen.set(name, value);
+    }
+    let mut extras = HudExtrasContext {
         hud_draw: true,
         anim: Some(&anim),
         chat_entries: Some(&chat),
@@ -468,8 +476,12 @@ fn spawn_hud(
         titles: Some(&titles),
         loc: Some(&loc),
         observer_mode: i32::from(spectating),
+        local_team: Some("CT"),
         ..HudExtrasContext::default()
     };
+    if !cvars.is_empty() {
+        extras.apply_cvars(&chosen);
+    }
     let mut out = (egui::TexturesDelta::default(), Vec::new());
     // Fonts are measured in the first pass. `scores3` is the board held for a while, and the rows
     // of the game menu need a moment to come up.
@@ -533,6 +545,7 @@ fn spawn_hud(
                     sprites: Some(&sprites),
                     text_menu: None,
                     has_keys: true,
+                    look: cs_client::ui::screens::BuyGridLook::from_cvars(&chosen),
                 };
                 let money = scene.money;
                 show_grid(
@@ -1282,7 +1295,9 @@ fn main() {
             scene.decals = &[];
         }
         let (textures, jobs) = if hud {
-            spawn_hud(&vfs, w, h, eye, yaw, &scene_def, arg(&args, "--dialog"))
+            let (dialog, cvars) = (arg(&args, "--dialog"), arg(&args, "--cvars"));
+            let cvars = cvars.unwrap_or_default();
+            spawn_hud(&vfs, [w, h], eye, yaw, &scene_def, dialog, cvars)
         } else {
             Default::default()
         };

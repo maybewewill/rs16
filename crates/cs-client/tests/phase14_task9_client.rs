@@ -89,10 +89,11 @@ fn qol_hud_crosshair_variants_and_showspeed_showkeys_render() {
         |ui| {
             let ctx = ui.ctx();
             draw_crosshair_vgui(ctx, &cvars, &mut state, &inputs);
-            draw_showspeed(ctx, &cvars, 276.4);
+            draw_showspeed(ctx, &cvars, None, 276.4);
             draw_showkeys(
                 ctx,
                 &cvars,
+                None,
                 &KeyDisplayState {
                     forward: true,
                     jump: true,

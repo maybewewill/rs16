@@ -9,8 +9,8 @@ pub mod server_browser_store;
 pub mod spectator;
 
 pub use buy_team_class::{
-    Belongings, BuyClassTeamMenuUi, BuyGridCtx, BuyMenuRenderCtx, GridBind, VguiMenuKind,
-    grid_bind, text_menu_number,
+    Belongings, BuyClassTeamMenuUi, BuyGridCtx, BuyGridLook, BuyMenuRenderCtx, GridBind,
+    VguiMenuKind, grid_bind, text_menu_number,
 };
 pub use command_menu::CommandMenuUi;
 pub use dialogs::{

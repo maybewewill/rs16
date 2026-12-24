@@ -69,18 +69,8 @@ impl<G: GameDll> Server<G> {
     /// Returns what the commands (and a refused `exec`) printed. A `changelevel` inside the file
     /// is queued like the game's own request ([`Server::take_pending_change_level`]).
     pub fn exec_config_file(&mut self, name: &str) -> String {
-        // Retail's validation order and texts (`exec %s: invalid path.` ...).
-        if name.is_empty()
-            || name.starts_with('/')
-            || name.starts_with('\\')
-            || name.contains("..")
-            || name.contains(':')
-        {
-            return format!("exec {name}: invalid path.\n");
-        }
-        let lower = name.to_ascii_lowercase();
-        if !(lower.ends_with(".cfg") || lower.ends_with(".rc")) {
-            return format!("exec {name}: not a .cfg or .rc file\n");
+        if let Some(text) = cs_cvar::engine_texts::exec_refusal(name) {
+            return text + "\n";
         }
         let bytes = self
             .file_provider()

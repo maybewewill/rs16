@@ -287,7 +287,8 @@ pub fn run(dir: &Path, command: &str, args: &[String], busy: bool) -> Vec<String
         }
         _ => {}
     }
-    if !is_local_name(arg(0)) {
+    // `listdemo` alone looks anywhere (hw.dll 0x10199540).
+    if command != "listdemo" && !is_local_name(arg(0)) {
         return line("Relative pathnames are not allowed.");
     }
     let segment = atoi(arg(1));
@@ -649,7 +650,7 @@ mod tests {
         for name in ["../a", "a/../../b", "c:/a", "C:a", "/a", "\\a"] {
             assert!(!is_local_name(name), "{name}");
             let dir = Folder::new("escape");
-            for command in ["listdemo", "swapdemo", "setdemoinfo"] {
+            for command in ["swapdemo", "setdemoinfo"] {
                 let args = [name.to_string(), "2".to_string(), "3".to_string()];
                 assert_eq!(
                     run(&dir.0, command, &args, false),

@@ -9,7 +9,12 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     let user_arch = CVarFlags::USERINFO | CVarFlags::ARCHIVE;
 
     // Player / Multiplayer
-    reg.register("name", "Player", user_arch, "Player display name");
+    reg.register(
+        "name",
+        "Player",
+        user_arch | CVarFlags::PRINTABLEONLY | CVarFlags::NOEXTRAWHITESPACE,
+        "Player display name",
+    );
     reg.register(
         "_cl_autowepswitch",
         "1",
@@ -121,7 +126,7 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     reg.register(
         "hud_draw",
         "1",
-        CVarFlags::NONE,
+        CVarFlags::ARCHIVE,
         "Draw in-game HUD overlay (0 or 1)",
     );
     reg.register(
@@ -133,13 +138,13 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     reg.register(
         "hud_saytext_time",
         "5",
-        arch,
+        CVarFlags::NONE,
         "Duration chat saytext lines stay visible (seconds)",
     );
     reg.register(
         "hud_deathnotice_time",
         "6",
-        CVarFlags::NONE,
+        CVarFlags::ARCHIVE,
         "Duration death notice entries stay visible (seconds)",
     );
     // GameUI.dll `CBasePanel` (0x1002F1D0): ModData key `hd_background` (default "0"); "1" selects
@@ -203,7 +208,7 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     reg.register(
         "cl_observercrosshair",
         "1",
-        arch,
+        CVarFlags::NONE,
         "Show crosshair while spectating (0 or 1)",
     );
     reg.register(
@@ -283,18 +288,23 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     reg.register(
         "cl_upspeed",
         "320",
-        arch,
+        CVarFlags::NONE,
         "Vertical move speed (+moveup, +movedown)",
     );
     reg.register(
         "cl_movespeedkey",
         "0.52",
-        arch,
+        CVarFlags::NONE,
         "Factor of the move speeds while +speed (walk) is held",
     );
 
     // Mouse / Input
-    reg.register("sensitivity", "3.0", arch, "Mouse sensitivity");
+    reg.register(
+        "sensitivity",
+        "3.0",
+        CVarFlags::ARCHIVE | CVarFlags::FILTERABLE,
+        "Mouse sensitivity",
+    );
     reg.register(
         "zoom_sensitivity_ratio",
         "1.2",
@@ -493,7 +503,7 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     reg.register(
         "r_drawviewmodel",
         "1",
-        arch,
+        CVarFlags::NONE,
         "Draw first-person weapon model (0 or 1)",
     );
     reg.register(
@@ -520,10 +530,15 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         CVarFlags::CHEAT,
         "Disable lightmaps (0 or 1)",
     );
-    reg.register("r_decals", "300", arch, "Maximum simultaneous world decals");
+    reg.register(
+        "r_decals",
+        "4096",
+        CVarFlags::NONE,
+        "Maximum simultaneous world decals",
+    );
     reg.register(
         "gl_ansio",
-        "1",
+        "16",
         arch,
         "Anisotropic texture filtering level (1=OFF..16)",
     );
@@ -603,10 +618,15 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     reg.register(
         "cl_bobcycle",
         "0.8",
-        arch,
+        CVarFlags::NONE,
         "View bobbing cycle duration (seconds)",
     );
-    reg.register("cl_bobup", "0.5", arch, "View bobbing upward bias");
+    reg.register(
+        "cl_bobup",
+        "0.5",
+        CVarFlags::NONE,
+        "View bobbing upward bias",
+    );
     reg.register(
         "cl_rollangle",
         "0.0",
@@ -882,19 +902,19 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     reg.register(
         "max_queries_sec",
         "3.0",
-        srv,
+        CVarFlags::SERVER | CVarFlags::PROTECTED,
         "Max A2S queries per second per IP (swds.dll:FUN_1020b250)",
     );
     reg.register(
         "max_queries_sec_global",
         "30",
-        srv,
+        CVarFlags::SERVER | CVarFlags::PROTECTED,
         "Max A2S queries per second globally (swds.dll:FUN_1020b250)",
     );
     reg.register(
         "max_queries_window",
         "60",
-        srv,
+        CVarFlags::SERVER | CVarFlags::PROTECTED,
         "Window in seconds for A2S query rate limits (swds.dll:FUN_1020b250)",
     );
     reg.register("sv_gravity", "800", srv, "World gravity (units/sec^2)");
@@ -908,7 +928,7 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     // the movevars. ReHLDS `sv_main.cpp` (read 2026-11-22): `sv_skyname` "desert", `sv_zmax`
     // 4096 (FCVAR_SPONLY there, a flag this registry does not have), `sv_wateramp` 0.
     reg.register("sv_skyname", "desert", CVarFlags::NONE, "Sky box name");
-    reg.register("sv_zmax", "4096", CVarFlags::NONE, "Far clip distance");
+    reg.register("sv_zmax", "4096", CVarFlags::SPONLY, "Far clip distance");
     reg.register("sv_wateramp", "0", CVarFlags::NONE, "Water wave height");
     // ReGameDLL `game.cpp` (read 2026-11-22): `showtriggers` "0". The defaults of `room_type`
     // (client DSP preset) and `sv_language` (assumption, from memory: 0 is English) are not
@@ -1000,7 +1020,12 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         CVarFlags::NONE,
         "Sky light direction, z",
     );
-    reg.register("sv_cheats", "0", srv, "Allow cheat commands (0 or 1)");
+    reg.register(
+        "sv_cheats",
+        "0",
+        CVarFlags::SERVER | CVarFlags::SPONLY,
+        "Allow cheat commands (0 or 1)",
+    );
     reg.register(
         "sv_unlag",
         "1",
@@ -1657,13 +1682,13 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     reg.register(
         "mp_timeleft",
         "0",
-        srv,
+        CVarFlags::SERVER | CVarFlags::UNLOGGED,
         "Remaining map time in seconds (updated live)",
     );
     reg.register(
         "mp_fragsleft",
         "0",
-        srv,
+        CVarFlags::SERVER | CVarFlags::UNLOGGED,
         "Remaining frags to fraglimit (updated live)",
     );
     reg.register(
@@ -1744,13 +1769,13 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     reg.register(
         "sv_allow_autoaim",
         "0",
-        srv,
+        CVarFlags::SERVER | CVarFlags::SPONLY,
         "[compat] Allow client auto-aim (0 or 1)",
     );
     reg.register(
         "sv_allow_shaders",
         "0",
-        srv,
+        CVarFlags::SERVER | CVarFlags::SPONLY,
         "[compat] Allow clients to use the shader renderer (0 or 1)",
     );
     reg.register(
@@ -2110,7 +2135,7 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     reg.register(
         "cl_nosmooth",
         "0",
-        arch,
+        CVarFlags::NONE,
         "Disable prediction error smoothing (0 or 1)",
     );
     reg.register(
@@ -2140,7 +2165,7 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     );
     reg.register(
         "net_graphwidth",
-        "192",
+        "150",
         CVarFlags::NONE,
         "net_graph width in pixels",
     );
@@ -2406,25 +2431,25 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     reg.register(
         "gl_lowlatency_debugoutput",
         "0",
-        CVarFlags::NONE,
+        CVarFlags::ARCHIVE,
         "Low-latency debug logging",
     );
     reg.register(
         "gl_lowlatency_maxslop_ms",
         "5",
-        CVarFlags::NONE,
+        CVarFlags::ARCHIVE,
         "Low-latency max slop (ms)",
     );
     reg.register(
         "gl_lowlatency_minslop_ms",
         "2",
-        CVarFlags::NONE,
+        CVarFlags::ARCHIVE,
         "Low-latency min slop (ms)",
     );
     reg.register(
         "gl_monolights",
         "0",
-        CVarFlags::NONE,
+        CVarFlags::ARCHIVE,
         "Monochrome lightmap lighting",
     );
     reg.register("gl_polyoffset", "4", arch, "Decal polygon depth bias");
@@ -2678,7 +2703,12 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         arch,
         "Adjust vertical FOV for aspect ratio",
     );
-    reg.register("r_cachestudio", "1", arch, "Cache decoded studio models");
+    reg.register(
+        "r_cachestudio",
+        "1",
+        CVarFlags::NONE,
+        "Cache decoded studio models",
+    );
     reg.register(
         "_cl_addons_folder",
         "0",
@@ -2688,7 +2718,7 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     reg.register(
         "r_detailtexturessupported",
         "1",
-        CVarFlags::NONE,
+        CVarFlags::SPONLY,
         "Renderer supports detail textures (enables the Options checkbox)",
     );
     reg.register(
@@ -3177,6 +3207,46 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
             "cl_buymenu_style",
             "0",
             "Buy menu: 0 = original, 1 = all categories side by side as in CS2",
+        ),
+        (
+            "cl_buymenu_icons",
+            "1",
+            "CS2-style buy menu: flat icons in the colour of the HUD (0 = the pictures of the original menu)",
+        ),
+        (
+            "cl_buymenu_background_alpha",
+            "0.784",
+            "CS2-style buy menu: opacity of the ground (0 to 1)",
+        ),
+        (
+            "cl_mod_hud",
+            "1",
+            "Draw what mods put over the HUD (0 or 1)",
+        ),
+        (
+            "cl_touch_buttons",
+            "1",
+            "Web client: buttons on the picture on a touch screen (0 or 1)",
+        ),
+        (
+            "cl_hud_color",
+            "0",
+            "Colour of the HUD: 0 = the amber of the original, 1 = white, 2 = light blue, 3 = blue, 4 = purple, 5 = red, 6 = orange, 7 = yellow, 8 = green, 9 = aqua, 10 = pink, 11 = colour of the team, 12 = cl_hud_color_r/g/b",
+        ),
+        (
+            "cl_hud_color_r",
+            "255",
+            "Colour of the HUD: red of colour 12 (0 to 255)",
+        ),
+        (
+            "cl_hud_color_g",
+            "160",
+            "Colour of the HUD: green of colour 12 (0 to 255)",
+        ),
+        (
+            "cl_hud_color_b",
+            "0",
+            "Colour of the HUD: blue of colour 12 (0 to 255)",
         ),
     ] {
         reg.register(name, value, arch, description);

@@ -40,6 +40,7 @@ use crate::audio::{AudioEngine, ListenerState, VoiceGain};
 use crate::session::Session;
 use crate::win_mouse::{self, ClientArea, CursorLook};
 use cs_client::camera::Camera;
+use cs_client::cvar_watch::CvarWatch;
 use cs_client::demo_files;
 use cs_client::hudtext::{
     format_message_with_titles, format_say_line, format_saytext_with_titles, format_screen_text,
@@ -62,6 +63,7 @@ use cs_client::ui::hud::{
     HudAnimState, HudExtrasContext, HudSprites, HudView, PickupHistory, compute_hud_visibility,
     draw_cs16_hud_with_runtime, draw_notify_lines, draw_voice_speakers_retail,
 };
+use cs_client::ui::hud_color::{AMBER, HudColor};
 use cs_client::ui::hud_extras::{
     MapScreen, MapSprites, OverviewMapTex, PausedPlaque, draw_map, draw_map_names,
 };
@@ -71,10 +73,10 @@ use cs_client::ui::options::{OptionsRenderCtx, OptionsUi, VideoApplyRequest};
 use cs_client::ui::say_text::{ChatLines, HudChatEntry};
 use cs_client::ui::scoreboard::{ScoreRow, ScoreboardRenderCtx, show_scoreboard_vgui};
 use cs_client::ui::screens::{
-    Belongings, BuyClassTeamMenuUi, BuyGridCtx, BuyMenuRenderCtx, CommandMenuUi, DemoPlayerUi,
-    DemoUiAction, DialogRenderCtx, DisconnectErrorDialog, GridBind, LoadingDialogUi, MotdRenderCtx,
-    MotdVguiUi, PlayerListDialogUi, ServerPasswordUi, SpecSidebarPlayer, SpectatorMode,
-    SpectatorRenderCtx, SpectatorVguiUi, VguiMenuKind, collect_spec_sidebar_players,
+    Belongings, BuyClassTeamMenuUi, BuyGridCtx, BuyGridLook, BuyMenuRenderCtx, CommandMenuUi,
+    DemoPlayerUi, DemoUiAction, DialogRenderCtx, DisconnectErrorDialog, GridBind, LoadingDialogUi,
+    MotdRenderCtx, MotdVguiUi, PlayerListDialogUi, ServerPasswordUi, SpecSidebarPlayer,
+    SpectatorMode, SpectatorRenderCtx, SpectatorVguiUi, VguiMenuKind, collect_spec_sidebar_players,
     decode_voice_ban_file, encode_voice_ban_file, grid_bind, voice_ban_lines,
 };
 use cs_client::ui::server_menu::{
@@ -369,6 +371,9 @@ pub struct Cs16App {
     view_stats: ViewStats,
     last_stats: BspRenderStats,
     feeds: HudFeeds,
+    cvar_watch: CvarWatch,
+    /// Console lines of `cvar_watch` for the next frame.
+    put_back: Vec<String>,
     hud_anim: HudAnimState,
     crosshair_state: CrosshairState,
     /// What the crosshair knows of the own player. It stays when nothing is predicted, as in a
@@ -663,6 +668,8 @@ impl Cs16App {
                 triangles: 0,
             },
             feeds: HudFeeds::default(),
+            cvar_watch: CvarWatch::default(),
+            put_back: Vec::new(),
             hud_anim: HudAnimState::default(),
             crosshair_state: CrosshairState::default(),
             crosshair_body: CrosshairBody::default(),
@@ -1322,6 +1329,8 @@ impl Cs16App {
         self.session.set_map(&map.name, Some(collision));
         self.session.set_map_bsp(Some(Arc::new(map.clone())));
         self.feeds = HudFeeds::default();
+        self.cvar_watch.new_map();
+        self.cvars.start_decal_limit(self.session.max_clients() > 1);
         self.audio.stop_all();
         // Pre-warm common weapon/ricochet/impact/shell WAVs immediately on map load so the very
         // first shot has zero synchronous VFS/WAV decode stall.
@@ -1335,21 +1344,20 @@ impl Cs16App {
             rt.renderer.clear_model_caches();
             let _ = rt.renderer.prewarm_default_combat_assets(vfs);
         }
-        self.cvars.info(format!(
+        info!(
             "Loaded {} in {:.0} ms ({} faces, {} batches, sky: {})",
             map.name,
             t0.elapsed().as_secs_f32() * 1000.0,
             map.faces.len(),
             map.batches.len(),
             sky.skyname
-        ));
+        );
         Ok(())
     }
 
     #[inline(never)]
     fn start_local_map(&mut self, map_name: &str) {
-        self.cvars
-            .info(format!("Starting local game on \"{map_name}\"..."));
+        info!(map = map_name, "Starting a local game");
         self.end_session();
         let Some(vfs) = self.vfs.clone() else {
             self.cvars
@@ -1572,6 +1580,31 @@ impl Cs16App {
         };
         for line in out {
             self.cvars.info(line);
+        }
+    }
+
+    /// `cvarlist log` counts its files, `cmdlist log` has one (hw.dll `0x101bd940`, `0x101b5620`).
+    fn write_list(&mut self, name: &str, lines: &str) {
+        let dir = self.demo_dir();
+        let file = if name == "cvarlist" {
+            let free = (0..100)
+                .map(|i| format!("cvarlist{i:02}.txt"))
+                .find(|f| !dir.join(f).exists());
+            let Some(file) = free else {
+                self.cvars.info(
+                    "Can't cvarlist! Too many existing cvarlist output files in the gamedir!",
+                );
+                return;
+            };
+            file
+        } else {
+            format!("{name}.txt")
+        };
+        if std::fs::write(dir.join(&file), lines).is_err() {
+            self.cvars
+                .info(format!("Couldn't open [{file}] for writing!"));
+        } else if name == "cvarlist" {
+            self.cvars.info(format!("cvarlist logged to {file}"));
         }
     }
 
@@ -1875,17 +1908,26 @@ impl Cs16App {
     fn exec_cfg_file(&mut self, filename: &str) -> Vec<EngineAction> {
         let local_path = Path::new(filename);
         if let Ok(content) = std::fs::read_to_string(local_path) {
-            self.cvars.info(format!("Executing {filename} (local)..."));
+            self.say_execing(filename);
             return self.cvars.execute_script(&content);
         }
         if let Some(vfs) = &self.vfs
             && let Ok(content) = vfs.read_string_lossy(filename)
         {
-            self.cvars.info(format!("Executing {filename} (VFS)..."));
+            self.say_execing(filename);
             return self.cvars.execute_script(&content);
         }
-        self.cvars.warn(format!("couldn't exec {filename}"));
+        if !cs_cvar::engine_texts::exec_may_be_missing(filename) {
+            self.cvars.info(format!("couldn't exec {filename}"));
+        }
         Vec::new()
+    }
+
+    /// Only developers are told (hw.dll `Con_DPrintf`, 0x101bb8c0).
+    fn say_execing(&mut self, filename: &str) {
+        if self.cvars.get_f32("developer") != 0.0 {
+            self.cvars.info(format!("execing {filename}"));
+        }
     }
 
     /// Plays what the client core queued: server/event sounds, ambient DSP, material bullet
@@ -2348,7 +2390,13 @@ impl Cs16App {
                     }
                     EngineAction::BotKick => self.server_console("bot_kick"),
                     EngineAction::Mp3Command(args) => self.audio.handle_mp3_command(&args),
-                    EngineAction::CdCommand(args) => self.audio.handle_cd_command(&args),
+                    EngineAction::CdCommand(args) => {
+                        if args.first().is_some_and(|a| a.eq_ignore_ascii_case("info")) {
+                            self.cvars.info("29 tracks");
+                            self.cvars.info("Volume is 1.000000");
+                        }
+                        self.audio.handle_cd_command(&args);
+                    }
                     EngineAction::HttpStop => self.session.http_stop(),
                     EngineAction::PlaySound { sample, volume } => {
                         self.audio.play_console(self.vfs.as_ref(), &sample, volume);
@@ -2377,6 +2425,7 @@ impl Cs16App {
                         self.cvars.set("cl_crosshair_color", next);
                     }
                     EngineAction::Engine(command, args) => self.engine_command(&command, &args),
+                    EngineAction::WriteList(name, lines) => self.write_list(name, &lines),
                     EngineAction::ShowVoiceBans => {
                         self.load_voice_bans();
                         for line in voice_ban_lines(&self.player_list_ui.muted_ids) {
@@ -2392,6 +2441,14 @@ impl Cs16App {
                     }
                     EngineAction::OpenDemoPlayer(path) => {
                         if let Some(p) = path {
+                            let (file, bytes) = self.read_demo(p.trim());
+                            self.cvars.info(format!("Playing demo from {file}."));
+                            if bytes.is_err() {
+                                self.cvars.info(format!("Coudn't open demo file {file}."));
+                                self.cvars
+                                    .info(format!("Viewdemo: couldn't load demo {file}."));
+                                continue;
+                            }
                             self.demo_player_ui.load_demo(&p);
                         }
                         self.demo_player_ui.open = true;
@@ -2495,7 +2552,13 @@ impl Cs16App {
                                 .warn("Warning! Could not save game as demo file."),
                         }
                     }
-                    EngineAction::SetMaster(_) => {}
+                    EngineAction::SetMaster(_) => {
+                        let line = ["setmaster".to_string()];
+                        let running = self.session.is_local();
+                        if let Some(text) = cs_cvar::engine_texts::without_server(&line, running) {
+                            self.cvars.info(text);
+                        }
+                    }
                     EngineAction::ForceCenterView => {
                         self.camera.pitch_deg = 0.0;
                     }
@@ -2548,6 +2611,8 @@ impl Cs16App {
                             self.session.execute_local("reconnect");
                         }
                     }
+                    // Without a server of its own the client has nothing to start again.
+                    EngineAction::RestartMap if !self.session.is_local() => {}
                     EngineAction::RestartMap => {
                         if let Some(m) = self.session.loaded_map().map(str::to_string) {
                             self.start_local_map(&m);
@@ -2677,7 +2742,11 @@ impl Cs16App {
                     }
                     EngineAction::ServerCmd(tokens) => {
                         let line = join_command(&tokens);
-                        if goes_to_server(&tokens, self.session.is_local()) {
+                        let running = self.session.is_local();
+                        if let Some(text) = cs_cvar::engine_texts::without_server(&tokens, running)
+                        {
+                            self.cvars.info(text.trim_end().to_string());
+                        } else if goes_to_server(&tokens, running) {
                             if self.session.in_game() {
                                 self.forward_to_server(&line);
                             } else {
@@ -2710,16 +2779,12 @@ impl Cs16App {
         false
     }
 
-    fn start_demo_file(&mut self, raw_name: &str, timedemo: bool) {
-        let trimmed = raw_name.trim();
-        if trimmed.is_empty() {
-            self.cvars.warn("usage: playdemo <filename>");
-            return;
-        }
-        let fname = if trimmed.to_ascii_lowercase().ends_with(".dem") {
-            trimmed.to_string()
+    /// The name with its ending, and the file in the working folder or among the game's.
+    fn read_demo(&self, name: &str) -> (String, std::io::Result<Vec<u8>>) {
+        let fname = if name.to_ascii_lowercase().ends_with(".dem") {
+            name.to_string()
         } else {
-            format!("{trimmed}.dem")
+            format!("{name}.dem")
         };
         let bytes = std::fs::read(&fname).or_else(|_| {
             self.vfs
@@ -2731,6 +2796,16 @@ impl Cs16App {
                     })
                 })
         });
+        (fname, bytes)
+    }
+
+    fn start_demo_file(&mut self, raw_name: &str, timedemo: bool) {
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty() {
+            self.cvars.warn("usage: playdemo <filename>");
+            return;
+        }
+        let (fname, bytes) = self.read_demo(trimmed);
         match bytes {
             Ok(data) => match Session::start_demo(self.vfs.as_ref(), &data) {
                 Ok(mut sess) => {
@@ -2838,6 +2913,13 @@ impl Cs16App {
     }
 
     fn server_console(&mut self, line: &str) {
+        if line.trim().eq_ignore_ascii_case("motd") && !self.session.is_local() {
+            let file = self.cvars.get_str("motdfile");
+            let vfs = self.vfs.as_ref();
+            let text = cs_cvar::engine_texts::motd(file, |f| vfs?.read_bytes(f).ok());
+            self.cvars.info(text.trim_end().to_string());
+            return;
+        }
         match self.session.server_console(line) {
             Some(out) if !out.is_empty() => self.cvars.info(out.trim_end().to_string()),
             Some(_) => {}
@@ -3475,8 +3557,15 @@ impl Cs16App {
             multiplayer,
             cheats_enabled: local_cheats,
             trusted: false,
+            own_server: self.session.is_local(),
         });
 
+        for line in std::mem::take(&mut self.put_back) {
+            let actions = self.cvars.execute_script(&line);
+            if self.process_actions(actions, event_loop) {
+                return true;
+            }
+        }
         let wait_actions = self.cvars.tick_wait_queue();
         if !wait_actions.is_empty() && self.process_actions(wait_actions, event_loop) {
             return true;
@@ -4398,6 +4487,12 @@ impl Cs16App {
                 self.frame_view.map.cone = None;
             }
             self.collect_hud_feeds(inputs.now);
+            let night_vision = self
+                .session
+                .with_hud(|h| h.night_vision)
+                .unwrap_or_default();
+            let put_back = self.cvar_watch.check(inputs.now, night_vision, &self.cvars);
+            self.put_back.extend(put_back);
             self.spec_check_inset(inputs.now);
             self.spec_check_director();
             self.check_spec_scoreboard();
@@ -4876,6 +4971,9 @@ impl Cs16App {
                         fov: v.fov,
                         aspect_mode: self.cvars.get_str("vid_aspect_mode"),
                         widescreen_yfov: self.cvars.get_bool("gl_widescreen_yfov"),
+                        hud_color: HudColor::from_cvars(&self.cvars)
+                            .chosen(local_team_owned.as_deref())
+                            .unwrap_or(AMBER),
                     }
                 };
                 if v.map.no_world {
@@ -5014,7 +5112,9 @@ impl Cs16App {
                 Some(&mut self.vgui_rt),
                 self.vfs.as_ref(),
             );
-            draw_mod_hud(&rt.egui_ctx, &mod_hud_cmds);
+            if self.cvars.get_bool("cl_mod_hud") {
+                draw_mod_hud(&rt.egui_ctx, &mod_hud_cmds);
+            }
             if let Some(styled) = &styled_menu_now {
                 let scale = (rt.egui_ctx.content_rect().height() / 768.0).clamp(0.85, 1.45);
                 draw_styled_text_menu_vgui(
@@ -5063,6 +5163,7 @@ impl Cs16App {
                     watched: show_spec_gui && observed_target != 0,
                     money,
                     sidebar_players: &sidebar_players,
+                    local_team: local_team_owned.as_deref(),
                     hud_sprites: rt.hud_sprites.as_ref(),
                     suppress_letterbox: !show_spec_gui,
                     inset: inset_box,
@@ -5100,7 +5201,9 @@ impl Cs16App {
             draw_showpos(&rt.egui_ctx, &self.cvars, &telemetry);
             draw_r_speeds(&rt.egui_ctx, &self.cvars, &telemetry);
             if in_game {
-                draw_showspeed(&rt.egui_ctx, &self.cvars, local_speed);
+                let hud_color =
+                    HudColor::from_cvars(&self.cvars).chosen(local_team_owned.as_deref());
+                draw_showspeed(&rt.egui_ctx, &self.cvars, hud_color, local_speed);
                 let held = self.input_state.held(!paused);
                 let keys_disp = KeyDisplayState {
                     forward: held.actions.is_some_and(|a| a.contains("forward")),
@@ -5112,7 +5215,7 @@ impl Cs16App {
                     duck: held.actions.is_some_and(|a| a.contains("duck"))
                         || held.impulse_actions.is_some_and(|a| a.contains("duck")),
                 };
-                draw_showkeys(&rt.egui_ctx, &self.cvars, &keys_disp);
+                draw_showkeys(&rt.egui_ctx, &self.cvars, hud_color, &keys_disp);
                 if self.cvars.get_bool("cl_ljstats") {
                     if let Some(s) = self.session.local_lj_sample() {
                         if s.teleported {
@@ -5160,7 +5263,7 @@ impl Cs16App {
                         .as_ref()
                         .filter(|(t, _)| f64::from(time_sec) - *t <= 5.0)
                         .map(|(_, s)| s);
-                    draw_ljstats(&rt.egui_ctx, &self.cvars, active_stats);
+                    draw_ljstats(&rt.egui_ctx, &self.cvars, hud_color, active_stats);
                 } else {
                     self.lj_tracker.invalidate();
                 }
@@ -5300,6 +5403,7 @@ impl Cs16App {
                         .flatten()
                         .filter(|_| styled_menu_now.is_some()),
                     has_keys: grid_has_keys,
+                    look: BuyGridLook::from_cvars(&self.cvars),
                 });
                 let was_open = self.buy_team_class_ui.is_open();
                 vgui_cmd_out = self.buy_team_class_ui.show_styled(
@@ -6831,7 +6935,25 @@ fn physical_key_to_goldsrc(code: KeyCode) -> Option<&'static str> {
         KeyCode::Slash => "/",
         KeyCode::Backslash => "\\",
         KeyCode::Space => "space",
-        KeyCode::Enter | KeyCode::NumpadEnter => "enter",
+        KeyCode::Enter => "enter",
+        KeyCode::NumpadEnter => "kp_enter",
+        KeyCode::NumpadMultiply => "kp_mul",
+        KeyCode::NumpadDivide => "kp_slash",
+        KeyCode::NumpadAdd => "kp_plus",
+        KeyCode::NumpadSubtract => "kp_minus",
+        KeyCode::NumpadDecimal => "kp_del",
+        KeyCode::Numpad0 => "kp_ins",
+        KeyCode::Numpad1 => "kp_end",
+        KeyCode::Numpad2 => "kp_downarrow",
+        KeyCode::Numpad3 => "kp_pgdn",
+        KeyCode::Numpad4 => "kp_leftarrow",
+        KeyCode::Numpad5 => "kp_5",
+        KeyCode::Numpad6 => "kp_rightarrow",
+        KeyCode::Numpad7 => "kp_home",
+        KeyCode::Numpad8 => "kp_uparrow",
+        KeyCode::Numpad9 => "kp_pgup",
+        KeyCode::CapsLock => "capslock",
+        KeyCode::SuperLeft | KeyCode::SuperRight => "win",
         KeyCode::Backspace => "backspace",
         KeyCode::ControlLeft | KeyCode::ControlRight => "ctrl",
         KeyCode::ShiftLeft | KeyCode::ShiftRight => "shift",
@@ -7647,6 +7769,11 @@ mod tests {
             (KeyCode::Digit0, "0"),
             (KeyCode::Digit9, "9"),
             (KeyCode::Pause, "pause"),
+            (KeyCode::Enter, "enter"),
+            (KeyCode::NumpadEnter, "kp_enter"),
+            (KeyCode::NumpadMultiply, "kp_mul"),
+            (KeyCode::Numpad5, "kp_5"),
+            (KeyCode::SuperRight, "win"),
         ] {
             assert_eq!(physical_key_to_goldsrc(code), Some(expected));
         }
@@ -8440,6 +8567,38 @@ mod tests {
     }
 
     #[test]
+    fn a_cvar_the_original_puts_back_is_put_back_on_the_next_frame() {
+        let mut app = Cs16App::new(LaunchConfig::default());
+        app.cvars.set("r_drawviewmodel", "0");
+        let lines = app.cvar_watch.check(1.0, false, &app.cvars);
+        app.put_back.extend(lines);
+        app.render_and_step(None);
+        assert_eq!(app.cvars.get_str("r_drawviewmodel"), "1");
+        assert!(app.put_back.is_empty());
+    }
+
+    #[test]
+    fn a_server_command_without_a_server_is_answered_by_the_client() {
+        let mut app = Cs16App::new(LaunchConfig::default());
+        for (line, answer) in [
+            ("users", "Can't 'users', not running a server"),
+            ("changelevel de_dust", "Only the server may changelevel"),
+            (
+                "setmaster",
+                "Usage:\nSetmaster unavailable, start a server first.",
+            ),
+            ("removeid 1", "removeid: couldn't find 1"),
+            (
+                "viewdemo nothere",
+                "Playing demo from nothere.dem.\nCoudn't open demo file nothere.dem.\n\
+                 Viewdemo: couldn't load demo nothere.dem.",
+            ),
+        ] {
+            assert_eq!(typed(&mut app, line).join("\n"), answer, "{line}");
+        }
+    }
+
+    #[test]
     fn the_engine_commands_print_what_the_original_prints() {
         let mut app = Cs16App::new(LaunchConfig::default());
         assert_eq!(
@@ -8479,7 +8638,7 @@ mod tests {
         );
         assert_eq!(
             typed(&mut app, "listdemo ../a"),
-            ["Relative pathnames are not allowed."]
+            ["Demo contents for ../a.dem.", "ERROR: couldn't open."]
         );
     }
 
