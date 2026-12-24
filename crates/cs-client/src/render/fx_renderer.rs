@@ -17,7 +17,7 @@ use crate::render::lighting::{
     TextureFilterMode, create_sampler, lod_bias, upload_rgba_texture_mipmapped,
 };
 use crate::render::scene::{FramePass, ModelRegistry};
-use crate::render::sprite_renderer::sprite_texels;
+use crate::render::sprite_renderer::{sprite_gamma, sprite_texels};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -630,6 +630,7 @@ impl FxRenderer {
         if let Some(&slot) = self.path_to_slot.get(&lower) {
             return self.textures[slot].as_ref().map(|_| slot);
         }
+        let gamma = sprite_gamma(&lower, &self.gamma);
         let loaded = match GoldSrcSprite::load(vfs, &lower) {
             // One texture per top-level frame (`ent.frame` indexes entries, not images); a group
             // shows its first image here (beam/tracer sprites are never animated groups).
@@ -649,7 +650,7 @@ impl FxRenderer {
                                 &f.rgba,
                                 f.width.max(1),
                                 f.height.max(1),
-                                &self.gamma,
+                                gamma,
                             ),
                         );
                         device.create_bind_group(&wgpu::BindGroupDescriptor {

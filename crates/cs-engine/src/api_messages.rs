@@ -469,7 +469,13 @@ impl EngineApi<'_> {
                 UserMsgIntercept::ReplaceMsg(_) | UserMsgIntercept::Pass => {}
             }
         }
-        self.send(dest, &[&[number], &payload[..]].concat());
+        self.send_engine_message_unhooked(dest, number, &payload);
+    }
+
+    /// The same without asking the [`UserMsgInterceptor`] (`message_begin` of AMX Mod X, against
+    /// `emessage_begin`).
+    pub fn send_engine_message_unhooked(&mut self, dest: MsgDest, number: u8, payload: &[u8]) {
+        self.send(dest, &[&[number], payload].concat());
     }
 
     /// Sends a custom mod user message ONLY to slots whose userinfo advertises mod support

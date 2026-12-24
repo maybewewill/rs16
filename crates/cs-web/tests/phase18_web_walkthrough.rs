@@ -98,16 +98,20 @@ fn web_stage1_walkthrough_dust2_and_inferno() {
     assert_ne!(owned & (1 << 17), 0, "T must spawn with Glock18");
     assert_ne!(owned & (1 << 29), 0, "T must spawn with Knife");
 
-    // 2. Give $16000 & execute B -> 4 -> 2 (`buy` -> `slot4` -> `slot2`) via WebClientState dispatch!
+    // 2. Give $16000 & press B, 4 and 2. The message and the team menu of the join close first: the
+    // buy menu would wait for them.
+    if let SessionMode::Local { game, .. } = &mut st.session {
+        game.connection_mut().fx_mut().hud.close_vgui_menus();
+    }
     web_server_console(&mut st, "mp_startmoney 16000");
     web_server_console(&mut st, "sv_restart 1");
     step_web(&mut st, 240);
 
     st.exec_console("buy");
     step_web(&mut st, 6);
-    st.input.pending_commands.push("slot4".to_string());
+    assert!(st.on_key_event("Digit4", "4", true, false, false, false, false, false));
     step_web(&mut st, 3);
-    st.input.pending_commands.push("slot2".to_string());
+    assert!(st.on_key_event("Digit2", "2", true, false, false, false, false, false));
     let buy_audio = step_web(&mut st, 12);
 
     let (wid_after_buy, money_after_buy) = match &st.session {

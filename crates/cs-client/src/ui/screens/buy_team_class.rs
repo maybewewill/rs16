@@ -7,8 +7,9 @@
 use cs_assets::scheme::{ClassResPanel, LocalizationTable, load_map_briefing};
 use cs_assets::vgui_res::{ControlKind, TextAlignment, VguiCoordMode};
 use cs_vfs::Vfs;
-use egui::{Color32, Key, Pos2, Rect, ScrollArea, Vec2};
+use egui::{Color32, Key, Pos2, Rect, Vec2};
 
+use super::text_window::{TextPane, draw_crisp_border, wrap_preview_lines};
 use crate::ui::SizedArea;
 use crate::ui::vgui2::VguiRuntime;
 use crate::ui::vgui2::controls::draw_vgui_image_panel;
@@ -61,7 +62,7 @@ impl VguiMenuKind {
             Some(Self::BuyMachineguns)
         } else if menu_id == 34 || lower.contains("equip") || lower.contains("buy_item") {
             Some(Self::BuyEquipment)
-        } else if lower.contains("buy") || menu_id == 28 || (4..=10).contains(&menu_id) {
+        } else if lower.contains("buy") || menu_id == 28 {
             Some(Self::Buy)
         } else {
             None
@@ -153,6 +154,8 @@ pub struct BuyClassTeamMenuUi {
     cached_preview: Option<(String, ClassResPanel)>,
     map_scroll_y: f32,
     grid: buy_grid::BuyGrid,
+    /// The page is the HUD's open window, not one opened by hand.
+    from_hud: bool,
 }
 
 impl BuyClassTeamMenuUi {
@@ -213,7 +216,23 @@ impl BuyClassTeamMenuUi {
         false
     }
 
+    /// Shows the HUD's open window `kind`; with none the page it opened closes. Returns whether the
+    /// buy menu opened.
+    pub(super) fn follow(&mut self, kind: Option<VguiMenuKind>, is_ct: bool, on: bool) -> bool {
+        let Some(kind) = kind else {
+            if self.from_hud || !on {
+                self.close();
+            }
+            return false;
+        };
+        let opens = kind.is_buy() && !self.is_open();
+        self.open_kind(kind, is_ct);
+        self.from_hud = true;
+        opens
+    }
+
     pub fn close(&mut self) {
+        self.from_hud = false;
         self.active_res = None;
         self.hovered_class = None;
         self.focus_index = 0;
@@ -577,118 +596,18 @@ impl BuyClassTeamMenuUi {
                         ),
                     );
                     if is_team_menu {
-                        let col = |name: &str, alpha: u8| {
-                            scheme_color_or(
-                                &runtime.client_scheme,
-                                name,
-                                Color32::from_black_alpha(alpha),
-                            )
-                        };
-                        let (box_bg, slider_bg) = (col("WindowBG", 200), col("ControlDarkBG", 128));
-                        ui.painter().rect_filled(clamped_box, 0.0, box_bg);
-                        draw_crisp_border(ui.painter(), clamped_box, border_col);
-
-                        // The bar lies on the frame at the top and the bottom.
-                        let sb_w = (21.0 * s).trunc();
-                        let sb_rect = Rect::from_min_max(
-                            Pos2::new(clamped_box.right() - 2.0 - sb_w, clamped_box.top()),
-                            Pos2::new(clamped_box.right() - 2.0, clamped_box.bottom()),
-                        );
-                        let arrow = Vec2::new(sb_w, sb_w + 1.0);
-                        ui.painter().rect_filled(
-                            sb_rect.shrink2(Vec2::new(0.0, arrow.y)),
-                            0.0,
-                            slider_bg,
-                        );
-                        let top_arrow = Rect::from_min_size(sb_rect.min, arrow);
-                        let bot_arrow = Rect::from_min_size(sb_rect.max - arrow, arrow);
-                        for (rect, up) in [(top_arrow, true), (bot_arrow, false)] {
-                            draw_scrollbar_arrow(
-                                ui,
-                                rect,
-                                border_col,
-                                up,
-                                s,
-                                &mut self.map_scroll_y,
-                            );
+                        // `0x100b2040`: a map without a text has the one of `default`.
+                        let text = b.vfs.and_then(|v| {
+                            load_map_briefing(v, b.map_name)
+                                .or_else(|| load_map_briefing(v, "default"))
+                        });
+                        TextPane {
+                            vfs: b.vfs,
+                            rect: clamped_box,
+                            screen_h,
+                            text: text.as_deref().unwrap_or_default(),
                         }
-
-                        if let Some(v) = b.vfs
-                            && let Some(brief) = load_map_briefing(v, b.map_name)
-                        {
-                            let map_col = scheme_color_or(
-                                &runtime.client_scheme,
-                                "MapDescriptionText",
-                                Color32::from_rgb(255, 176, 0),
-                            );
-                            let text_rect = Rect::from_min_max(
-                                Pos2::new(clamped_box.left() + 6.0, clamped_box.top() + 2.0),
-                                Pos2::new(sb_rect.left() - 6.0, clamped_box.bottom() - 4.0),
-                            );
-                            let line_h = 14.0;
-                            let lines = wrap_preview_lines(
-                                &mut runtime.font_atlas,
-                                ctx,
-                                b.vfs,
-                                &client_fonts,
-                                "Default",
-                                screen_h,
-                                &brief,
-                                text_rect.width(),
-                            );
-                            let max_scroll =
-                                ((lines.len() as f32 * line_h) - text_rect.height()).max(0.0);
-                            self.map_scroll_y = self.map_scroll_y.clamp(0.0, max_scroll);
-                            let scroll_out = ui.scope_builder(
-                                egui::UiBuilder::new().max_rect(text_rect),
-                                |ui| {
-                                    ScrollArea::vertical()
-                                        .id_salt("cs16_team_map_briefing")
-                                        .max_height(text_rect.height())
-                                        .vertical_scroll_offset(self.map_scroll_y)
-                                        .scroll_bar_visibility(
-                                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                                        )
-                                        .show(ui, |ui| {
-                                            let (alloc, _) = ui.allocate_exact_size(
-                                                Vec2::new(
-                                                    text_rect.width(),
-                                                    (lines.len() as f32 * line_h).max(1.0),
-                                                ),
-                                                egui::Sense::hover(),
-                                            );
-                                            let clipped = ui.painter().with_clip_rect(text_rect);
-                                            for (idx, line) in lines.iter().enumerate() {
-                                                if line.is_empty() {
-                                                    continue;
-                                                }
-                                                let y = (alloc.top() + idx as f32 * line_h).round();
-                                                let line_r = Rect::from_min_size(
-                                                    Pos2::new(alloc.left(), y),
-                                                    Vec2::new(alloc.width(), line_h + 4.0),
-                                                );
-                                                runtime.font_atlas.paint_text(
-                                                    &clipped,
-                                                    ctx,
-                                                    b.vfs,
-                                                    &client_fonts,
-                                                    "client",
-                                                    "Default",
-                                                    screen_h,
-                                                    line_r,
-                                                    line,
-                                                    map_col,
-                                                    VguiTextDrawOpts {
-                                                        align: TextAlignment::NorthWest,
-                                                        ..VguiTextDrawOpts::default()
-                                                    },
-                                                );
-                                            }
-                                        })
-                                },
-                            );
-                            self.map_scroll_y = scroll_out.inner.state.clamped_offset().y;
-                        }
+                        .show(ui, runtime, &mut self.map_scroll_y);
                     } else if let Some(hover) = self.hovered_class.clone().or_else(|| {
                         let first = if auto_choice.is_some() {
                             0
@@ -928,80 +847,6 @@ fn resolve_buy_subpage_command(lower: &str, is_ct: bool, vfs: Option<&Vfs>) -> O
     }
 }
 
-fn draw_crisp_border(painter: &egui::Painter, rect: Rect, color: Color32) {
-    let r = Rect::from_min_max(
-        Pos2::new(rect.left().round(), rect.top().round()),
-        Pos2::new(rect.right().round(), rect.bottom().round()),
-    );
-    painter.rect_filled(
-        Rect::from_min_max(r.min, Pos2::new(r.right(), r.top() + 1.0)),
-        0.0,
-        color,
-    );
-    painter.rect_filled(
-        Rect::from_min_max(r.min, Pos2::new(r.left() + 1.0, r.bottom())),
-        0.0,
-        color,
-    );
-    painter.rect_filled(
-        Rect::from_min_max(Pos2::new(r.left(), r.bottom() - 1.0), r.max),
-        0.0,
-        color,
-    );
-    painter.rect_filled(
-        Rect::from_min_max(Pos2::new(r.right() - 1.0, r.top()), r.max),
-        0.0,
-        color,
-    );
-}
-
-/// One end button of the scroll bar. `scale` is the screen height in 480 units.
-fn draw_scrollbar_arrow(
-    ui: &mut egui::Ui,
-    rect: Rect,
-    border_col: Color32,
-    up: bool,
-    scale: f32,
-    scroll_y: &mut f32,
-) {
-    /// The arrow of Marlett at 14 pixels with an empty edge. Retail stretches these pixels to the
-    /// screen, so the edges are soft.
-    const ROWS: [usize; 4] = [1, 3, 5, 7];
-    const SIZE: [usize; 2] = [9, 6];
-    let resp = ui.interact(
-        rect,
-        ui.make_persistent_id(if up { "cs16_sb_up" } else { "cs16_sb_dn" }),
-        egui::Sense::click(),
-    );
-    if resp.clicked() {
-        *scroll_y = (*scroll_y + if up { -28.0 } else { 28.0 }).max(0.0);
-    }
-    draw_crisp_border(ui.painter(), rect, border_col);
-    let id = egui::Id::unique(("cs16_sb_arrow", up));
-    let tex = ui.data(|d| d.get_temp::<egui::TextureHandle>(id));
-    let tex = tex.unwrap_or_else(|| {
-        let mut pixels = vec![Color32::TRANSPARENT; SIZE[0] * SIZE[1]];
-        for (i, width) in ROWS.into_iter().enumerate() {
-            let y = if up { 1 + i } else { SIZE[1] - 2 - i };
-            let x = (SIZE[0] - width) / 2;
-            pixels[y * SIZE[0] + x..][..width].fill(Color32::WHITE);
-        }
-        let image = egui::ColorImage::new(SIZE, pixels);
-        let tex = ui
-            .ctx()
-            .load_texture("cs16_sb_arrow", image, egui::TextureOptions::LINEAR);
-        ui.data_mut(|d| d.insert_temp(id, tex.clone()));
-        tex
-    });
-    let size = Vec2::new(SIZE[0] as f32, SIZE[1] as f32) * scale;
-    ui.painter().image(
-        tex.id(),
-        Rect::from_center_size(rect.center() + Vec2::new(4.0, 0.0), size),
-        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-        Color32::from_rgb(176, 174, 174),
-    );
-}
-
 #[derive(Debug, Clone, Copy)]
 enum KeyNav {
     None,
@@ -1060,59 +905,6 @@ fn is_hidden_team_button(node: &VguiLayoutNode, allowed_keys: u16, map_name: &st
         return false;
     };
     slot < 10 && allowed_keys != 0 && (allowed_keys & (1u16 << (slot - 1))) == 0
-}
-
-/// Split `text` on newlines and word-wrap each paragraph to fit within `max_width`.
-#[allow(clippy::too_many_arguments)]
-fn wrap_preview_lines(
-    font_atlas: &mut crate::ui::vgui2::font_atlas::VguiFontAtlas,
-    ctx: &egui::Context,
-    vfs: Option<&Vfs>,
-    scheme_fonts: &cs_assets::vgui_font::SchemeFontSet,
-    font_name: &str,
-    screen_h: u32,
-    text: &str,
-    max_width: f32,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    for raw_para in text.split('\n') {
-        let para = raw_para.trim_end_matches('\r');
-        if para.trim().is_empty() {
-            out.push(String::new());
-            continue;
-        }
-        // Blanks at the start of a line stay.
-        let body = para.trim_start();
-        let mut current = para[..para.len() - body.len()].to_string();
-        for word in body.split_whitespace() {
-            if current.trim().is_empty() {
-                current.push_str(word);
-                continue;
-            }
-            let candidate = format!("{current} {word}");
-            let w = font_atlas
-                .measure_text(
-                    ctx,
-                    vfs,
-                    scheme_fonts,
-                    "client",
-                    font_name,
-                    screen_h,
-                    &candidate,
-                )
-                .x;
-            if w <= max_width {
-                current = candidate;
-            } else {
-                out.push(current);
-                current = word.to_string();
-            }
-        }
-        if !current.is_empty() {
-            out.push(current);
-        }
-    }
-    out
 }
 
 #[cfg(test)]

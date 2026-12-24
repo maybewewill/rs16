@@ -117,13 +117,116 @@ pub fn fog_message_cvar_values(fog: Option<([f32; 3], f32)>) -> [(&'static str, 
     ]
 }
 
-/// Remembers the last Fog message written into the cvars.
-#[derive(Debug, Clone, Default, PartialEq)]
+/// The fog OpenGL holds while something is drawn.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum HeldFog {
+    #[default]
+    Off,
+    /// The colour and density of the map.
+    Map([f32; 3], f32),
+    /// The fog of the water the player was last in ([`water_fog`]).
+    Water,
+}
+
+impl HeldFog {
+    /// The colour and density to draw with; `water` is the fog of the water.
+    pub fn resolve(self, water: impl FnOnce() -> ([f32; 3], f32)) -> Option<([f32; 3], f32)> {
+        match self {
+            Self::Off => None,
+            Self::Map(rgb, density) => Some((rgb, density)),
+            Self::Water => Some(water()),
+        }
+    }
+}
+
+/// The fog in the parts of one picture.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PictureFog {
+    /// The solid world, models and decals.
+    pub scene: HeldFog,
+    /// Brush models that let light through.
+    pub blended: Option<([f32; 3], f32)>,
+    pub gun: HeldFog,
+}
+
+impl PictureFog {
+    /// The fog of a picture after which nothing changes.
+    pub fn steady(fog: Option<([f32; 3], f32)>) -> Self {
+        let held = fog.map_or(HeldFog::Off, |(rgb, density)| HeldFog::Map(rgb, density));
+        Self {
+            scene: held,
+            blended: fog,
+            gun: held,
+        }
+    }
+
+    /// The first picture with the head under water.
+    pub fn under_water() -> Self {
+        Self {
+            scene: HeldFog::Water,
+            ..Self::default()
+        }
+    }
+}
+
+/// The fog from picture to picture. `R_RenderView` (hw.dll `0x10244130`) hands the numbers to OpenGL
+/// after the solid scene is drawn, and the client DLL reads its cvars only after the blended things
+/// (client.dll `0x1006a7b0`). The gun comes last, and the next picture starts with what is left: a
+/// map's first fog makes the gun black for one picture and the solid scene for the next.
+#[derive(Debug, Clone, PartialEq)]
 pub struct FogSync {
     last_msg: Option<Option<([f32; 3], f32)>>,
+    /// What the client DLL asked for in the last picture.
+    asked: Option<([f32; 3], f32)>,
+    /// The numbers OpenGL has, on or off.
+    numbers: HeldFog,
+}
+
+impl Default for FogSync {
+    fn default() -> Self {
+        Self {
+            last_msg: None,
+            asked: None,
+            // `GL_FOG_COLOR` and `GL_FOG_DENSITY` before anybody sets them.
+            numbers: HeldFog::Map([0.0; 3], 1.0),
+        }
+    }
 }
 
 impl FogSync {
+    /// The fog of the next picture, for the Fog message `msg_fog` and the player's `waterlevel`.
+    pub fn picture(
+        &mut self,
+        cvars: &mut cs_cvar::CVarRegistry,
+        msg_fog: Option<([f32; 3], f32)>,
+        waterlevel: u8,
+    ) -> PictureFog {
+        let fog = self.sync(cvars, msg_fog);
+        self.advance(fog, waterlevel)
+    }
+
+    fn advance(&mut self, fog: Option<([f32; 3], f32)>, waterlevel: u8) -> PictureFog {
+        let head_under_water = waterlevel > 2;
+        if head_under_water {
+            self.numbers = HeldFog::Water;
+        }
+        let blended = self.asked;
+        let scene = if head_under_water || blended.is_some() {
+            self.numbers
+        } else {
+            HeldFog::Off
+        };
+        if let Some((rgb, density)) = blended {
+            self.numbers = HeldFog::Map(rgb, density);
+        }
+        self.asked = fog.filter(|_| waterlevel < 2);
+        PictureFog {
+            scene,
+            blended,
+            gun: self.asked.map_or(HeldFog::Off, |_| self.numbers),
+        }
+    }
+
     /// Writes the Fog message into the `cl_fog_*` cvars when it changed (a new level without fog
     /// zeroes them), then returns the fog the renderer uses, read back from the cvars.
     pub fn sync(
@@ -247,5 +350,39 @@ mod tests {
         cv.set("gl_fog", "1");
         assert_eq!(sync.sync(&mut cv, None), None);
         assert_eq!(cv.get_f32("cl_fog_density"), 0.0);
+    }
+
+    /// Measured in the original picture by picture: gun black, then the world black, then right; at
+    /// the end one more picture with fog, without it on the gun.
+    #[test]
+    fn a_new_fog_reaches_the_gun_and_the_world_one_after_the_other() {
+        let (rgb, density) = FOG.unwrap();
+        let (map, black) = (HeldFog::Map(rgb, density), HeldFog::Map([0.0; 3], 1.0));
+        let look = |scene, blended, gun| PictureFog {
+            scene,
+            blended,
+            gun,
+        };
+        let off = PictureFog::default();
+        let mut sync = FogSync::default();
+        assert_eq!(sync.advance(None, 0), off);
+        assert_eq!(sync.advance(FOG, 0), look(HeldFog::Off, None, black));
+        assert_eq!(sync.advance(FOG, 0), look(black, FOG, map));
+        assert_eq!(sync.advance(FOG, 0), look(map, FOG, map));
+        assert_eq!(sync.advance(FOG, 0), PictureFog::steady(FOG));
+        assert_eq!(sync.advance(None, 0), look(map, FOG, HeldFog::Off));
+        assert_eq!(sync.advance(None, 0), off);
+        // The second fog still finds the numbers of the first.
+        assert_eq!(sync.advance(FOG, 0), look(HeldFog::Off, None, map));
+        // To the waist in water the map's fog goes, under it that of the water comes.
+        assert_eq!(sync.advance(FOG, 2), look(map, FOG, HeldFog::Off));
+        assert_eq!(sync.advance(FOG, 3), PictureFog::under_water());
+        assert_eq!(sync.advance(FOG, 2), off);
+        // Its numbers are the ones left when the map's fog comes back.
+        let water = HeldFog::Water;
+        assert_eq!(sync.advance(FOG, 1), look(HeldFog::Off, None, water));
+        assert_eq!(sync.advance(FOG, 1), look(water, FOG, map));
+        assert_eq!(water.resolve(|| ([0.1; 3], -0.5)), Some(([0.1; 3], -0.5)));
+        assert_eq!(map.resolve(|| unreachable!()), FOG);
     }
 }

@@ -540,23 +540,6 @@ pub fn goldsrc_palette_rgb(index: u8) -> [u8; 3] {
     }
 }
 
-/// A parsed `TE_TEXTMESSAGE` ready for HUD / channel rendering.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TeTextMessage {
-    pub channel: u8,
-    pub x: i16,
-    pub y: i16,
-    pub effect: u8,
-    pub color1: [u8; 4],
-    pub color2: [u8; 4],
-    pub fadein: u16,
-    pub fadeout: u16,
-    pub holdtime: u16,
-    pub fxtime: Option<u16>,
-    pub text: String,
-    pub received_at: f64,
-}
-
 /// Kinds of particle burst the shell draws.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParticleEffect {
@@ -702,8 +685,6 @@ pub enum RenderEffect {
         entity: u16,
         decal: u8,
     },
-    /// `TE_TEXTMESSAGE`: on-screen text message.
-    TextMessage(TeTextMessage),
 }
 
 /// The time of one update of the pool.
@@ -2430,34 +2411,8 @@ impl TempEnts {
                     }
                 }
             }
-            TempEffect::TextMessage {
-                channel,
-                x,
-                y,
-                effect: fx,
-                color1,
-                color2,
-                fadein,
-                fadeout,
-                holdtime,
-                fxtime,
-                text,
-            } => {
-                self.push_effect(RenderEffect::TextMessage(TeTextMessage {
-                    channel: *channel,
-                    x: *x,
-                    y: *y,
-                    effect: *fx,
-                    color1: *color1,
-                    color2: *color2,
-                    fadein: *fadein,
-                    fadeout: *fadeout,
-                    holdtime: *holdtime,
-                    fxtime: *fxtime,
-                    text: text.clone(),
-                    received_at: now,
-                }));
-            }
+            // Text goes to the HUD, not to the pool.
+            TempEffect::TextMessage { .. } => {}
             TempEffect::Line {
                 start,
                 end,

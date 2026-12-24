@@ -60,7 +60,8 @@ pub enum BeamSurface {
 }
 
 impl BeamSurface {
-    /// The corners of the pieces, two triangles each. The last corner is the vertex that gives a
+    /// The corners of the pieces, two triangles each, cut like the driver cuts a four-cornered
+    /// piece: from its first corner to the one across. The last corner is the vertex that gives a
     /// solid beam its one colour (`GL_FLAT`).
     pub fn pieces(self, vertices: &[BeamVertex]) -> impl Iterator<Item = [BeamVertex; 6]> + '_ {
         let step = match self {
@@ -69,7 +70,7 @@ impl BeamSurface {
         };
         vertices.windows(4).step_by(step).map(move |v| match self {
             Self::Quads => [v[0], v[1], v[2], v[0], v[2], v[3]],
-            Self::Strip => [v[0], v[1], v[2], v[2], v[1], v[3]],
+            Self::Strip => [v[0], v[1], v[3], v[2], v[0], v[3]],
         })
     }
 }
@@ -775,5 +776,21 @@ mod tests {
         let pieces: Vec<_> = BeamSurface::Quads.pieces(&quad).collect();
         assert_eq!(pieces.len(), 1);
         assert_eq!(pieces[0][5].brightness, 3.0);
+    }
+
+    #[test]
+    fn a_piece_of_a_strip_is_cut_from_its_first_corner_to_the_one_across() {
+        let strip: Vec<BeamVertex> = (0..6)
+            .map(|i| BeamVertex {
+                position: Vec3::X * i as f32,
+                uv: [0.0; 2],
+                brightness: i as f32,
+            })
+            .collect();
+        let corners: Vec<_> = BeamSurface::Strip
+            .pieces(&strip)
+            .map(|piece| piece.map(|v| v.brightness as i32))
+            .collect();
+        assert_eq!(corners, [[0, 1, 3, 2, 0, 3], [2, 3, 5, 4, 2, 5]]);
     }
 }

@@ -450,7 +450,6 @@ mod tests {
             vfs: None,
             loc: None,
             hostname: "Server",
-            raw_motd: "Welcome",
         };
         let closed = motd.show(&ctx, &mut rt, &motd_ctx);
         let mut out2 = ctx.end_pass();

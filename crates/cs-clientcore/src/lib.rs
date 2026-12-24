@@ -29,6 +29,7 @@ pub mod predict;
 mod quick_buy;
 pub mod rcon;
 pub mod resources;
+pub mod screen_text;
 pub mod sound;
 pub mod tempents;
 pub mod weapon_menu;

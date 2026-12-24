@@ -77,7 +77,7 @@ fn spawn_on_team(app: &mut Cs16App, team: &str) {
         app.menu_ui.visible = false;
         app.motd_ui.open = false;
         app.session.with_hud_mut(|h| {
-            h.vgui_menu = None;
+            h.close_vgui_menus();
             h.menu = None;
         });
         app.buy_team_class_ui.close();

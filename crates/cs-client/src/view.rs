@@ -586,7 +586,8 @@ struct BeamPointCtx<'a> {
     positions: &'a [Option<Vec3>],
     scene_entities: &'a [RenderEntity],
     local: Option<u16>,
-    eye: Vec3,
+    /// `cl.simorg`.
+    own: Vec3,
     entity_time: f32,
 }
 
@@ -1292,6 +1293,8 @@ pub struct ViewBuilder {
     smoke_list: SmokeList,
     /// The view model's attachments when it was last drawn (`ClientEffects::gun_attachments`).
     gun_attachments: Option<[Vec3; 4]>,
+    /// Every player as it was last drawn, and the clock of its animation then.
+    last_drawn_players: HashMap<u16, (RenderEntity, f32)>,
     /// `max_smokepuffs`: no more puffs than this in a second.
     max_smokepuffs: usize,
     // Persistent scratch buffers reused across frames (zero steady-state heap allocations).
@@ -1437,6 +1440,7 @@ struct ServerView {
     wave_height: f32,
     gravity: f32,
     multiplayer: bool,
+    max_clients: u8,
 }
 
 impl ServerView {
@@ -1453,6 +1457,7 @@ impl ServerView {
                 wave_height: 0.0,
                 gravity: 800.0,
                 multiplayer,
+                max_clients,
             },
             |m| Self {
                 rollangle: m.rollangle,
@@ -1460,6 +1465,7 @@ impl ServerView {
                 wave_height: m.wave_height,
                 gravity: m.gravity,
                 multiplayer,
+                max_clients,
             },
         )
     }
@@ -1984,6 +1990,7 @@ impl ViewBuilder {
             puff_clock: 0.0,
             smoke_list: SmokeList::default(),
             gun_attachments: None,
+            last_drawn_players: HashMap::new(),
             max_smokepuffs: 120,
             shadow_origins_scratch: Vec::new(),
             player_model_handles: [None; 32],
@@ -2014,7 +2021,10 @@ impl ViewBuilder {
             .as_ref()
             .and_then(|v| v.read_bytes("gfx/palette.lmp").ok())
             .and_then(|bytes| bytes.get(..768).and_then(|s| <[u8; 768]>::try_from(s).ok()));
+        let colors = self.palette.iter().flat_map(|p| p.as_chunks().0);
+        self.particles.set_palette(colors.copied().collect());
         self.vfs = vfs;
+        self.last_drawn_players.clear();
         self.flare_frames = None;
         self.vm_seq_cache.clear();
         self.model_boxes.clear();
@@ -2794,9 +2804,13 @@ impl ViewBuilder {
             .replace(client_time)
             .is_none_or(|last| client_time > last);
 
-        let non_local_view_ent = inputs
-            .view_entity
-            .filter(|&id| id != 0 && Some(id) != local_number);
+        // `svc_setview` with another player (`attach_view`): the eyes stay the own ones, only the body
+        // that is left out changes. A higher number is a camera (client.dll `0x1006ab20`).
+        let (watched_number, non_local_view_ent) = match inputs.view_entity {
+            Some(id) if id == 0 || Some(id) == local_number => (None, None),
+            Some(id) if id <= u16::from(server_view.max_clients) => (Some(id), None),
+            other => (None, other),
+        };
         let view_camera_ent = non_local_view_ent
             .and_then(|cam_id| emitted.entities.iter().find(|e| e.number == cam_id));
         let using_view_entity = non_local_view_ent.is_some();
@@ -3377,7 +3391,9 @@ impl ViewBuilder {
                 }
             } else if own_entity_hidden(
                 inputs.third_person || own_death,
-                e.local_player || Some(e.number) == local_number,
+                watched_number.map_or(e.local_player || Some(e.number) == local_number, |id| {
+                    id == e.number
+                }),
                 obs_in_eye && e.number == u16::from(observed_target),
             ) {
                 continue;
@@ -3420,6 +3436,7 @@ impl ViewBuilder {
                 e,
                 game_step,
                 entity_time,
+                server_view.max_clients,
                 &studio_views,
                 &mut out.prev_seq_blendings,
             ) {
@@ -3512,19 +3529,23 @@ impl ViewBuilder {
         }
         self.apply_glow_occlusion(&mut out.scene, inputs.trace_glow);
 
+        let own = match (prediction, cd) {
+            (Some(p), _) if p.predicted => p.simorg,
+            (_, Some(c)) => c.origin,
+            _ => eye,
+        };
         // Effects that are not entries of the pool (O(1) flat position lookup).
         let positions = &out.entity_positions;
         self.beam_sys.set_tracer_params(inputs.tracer);
         self.particles.set_tracer_params(inputs.tracer);
         for effect in fx.tempents.take_effects() {
             match effect {
-                RenderEffect::TextMessage(msg) => fx.hud.push_te_text_message(msg, now),
                 RenderEffect::Beam { time, effect } => {
                     let ctx = BeamPointCtx {
                         positions,
                         scene_entities: &out.scene.entities,
                         local: local_number,
-                        eye,
+                        own,
                         entity_time,
                     };
                     self.spawn_beam_effect(&ctx, time.max(now - 0.1), &effect);
@@ -3532,25 +3553,25 @@ impl ViewBuilder {
                 other => self.take_effect(other, now),
             }
         }
-        fx.hud.prune_te_text_messages(now);
         {
             let ctx = BeamPointCtx {
                 positions: &out.entity_positions,
                 scene_entities: &out.scene.entities,
                 local: local_number,
-                eye,
+                own,
                 entity_time,
             };
             let mut sys = std::mem::take(&mut self.beam_sys);
-            sys.step(now, &mut |e, a| self.beam_point(&ctx, e, a));
+            sys.step(now, game_step, &mut |e, a| self.beam_point(&ctx, e, a));
             self.beam_sys = sys;
         }
+        for r in &out.scene.entities {
+            if r.player && r.seen.contains(&true) {
+                self.last_drawn_players
+                    .insert(r.index, (r.clone(), entity_time));
+            }
+        }
         if scene_drawn {
-            let own = match (prediction, cd) {
-                (Some(p), _) if p.predicted => p.simorg,
-                (_, Some(c)) => c.origin,
-                _ => eye,
-            };
             let velocity = match (prediction, cd) {
                 (Some(p), _) if p.predicted => p.simvel,
                 (_, Some(c)) => c.velocity,
@@ -3610,10 +3631,11 @@ impl ViewBuilder {
         self.populate_viewmodel_into(
             &mut out.viewmodel,
             local_time,
-            match recorded {
-                Some(camera) => !camera.intermission && has_health,
-                None => (alive || obs_in_eye) && !using_view_entity,
-            },
+            !using_view_entity
+                && match recorded {
+                    Some(camera) => !camera.intermission && has_health,
+                    None => alive || obs_in_eye,
+                },
             hud_fov,
             viewmodel_index,
             inputs,
@@ -3653,8 +3675,8 @@ impl ViewBuilder {
         );
         let prev_mf_models = self.client_models.len();
         self.emit_muzzle_flashes(out, client_time);
-        let own = local_number.filter(|_| !inputs.third_person);
-        self.emit_voice_icons(out, own);
+        let own_number = local_number.filter(|_| !inputs.third_person);
+        self.emit_voice_icons(out, own_number);
         if self.client_models.len() != prev_mf_models {
             added_tempent_client_model = true;
         }
@@ -3674,7 +3696,7 @@ impl ViewBuilder {
                 positions: &out.entity_positions,
                 scene_entities: &out.scene.entities,
                 local: local_number,
-                eye,
+                own,
                 entity_time,
             };
             entity_beam(
@@ -4046,15 +4068,9 @@ impl ViewBuilder {
         }
         if show_client_impacts {
             let half = Vec3::splat(2.0);
-            self.particles.spawn_effect(
-                now,
-                &cs_clientcore::tempents::ParticleEffect::Box {
-                    min: hit.pos - half,
-                    max: hit.pos + half,
-                    life: 4.0,
-                    color: [60, 140, 255],
-                },
-            );
+            let blue = [60, 140, 255];
+            self.particles
+                .debug_box(now, hit.pos - half, hit.pos + half, 4.0, blue);
         }
         if self.pending_decals.len() < 128 {
             self.pending_decals.push(DecalSpawn {
@@ -4476,10 +4492,25 @@ impl ViewBuilder {
     /// in the hands when it has any, and does not look at the player's then. What the model has no
     /// attachment for is the origin of the entity, where every frame puts all four
     /// (`hw.dll` `0x1019e5e0`), and so are they all when the entity is in none of the pictures.
+    /// Those of a player stay where they were when it was last drawn (`0x1019fa40` leaves them).
     fn entity_attachments(&mut self, r: &RenderEntity, entity_time: f32) -> [Vec3; 4] {
-        self.posed_attachments(r, entity_time)
+        let last = if r.player && !r.seen.contains(&true) {
+            self.last_drawn_players.remove(&r.index)
+        } else {
+            None
+        };
+        let (r, entity_time) = match &last {
+            Some((last, time)) => (last, *time),
+            None => (r, entity_time),
+        };
+        let at = self
+            .posed_attachments(r, entity_time)
             .filter(|at| at.iter().all(|p| p.is_finite()))
-            .unwrap_or([r.origin; 4])
+            .unwrap_or([r.origin; 4]);
+        if let Some(last) = last {
+            self.last_drawn_players.insert(last.0.index, last);
+        }
+        at
     }
 
     fn posed_attachments(&mut self, r: &RenderEntity, entity_time: f32) -> Option<[Vec3; 4]> {
@@ -5071,13 +5102,26 @@ impl ViewBuilder {
         e: &VisibleEntity,
         dt: f32,
         entity_time: f32,
+        max_clients: u8,
         views: &StudioViews,
         out_prev_seq_blendings: &mut Vec<(u16, [u8; 2])>,
     ) -> Option<RenderEntity> {
-        let player_model = (e.kind == EntityKind::Player)
-            .then(|| e.number.checked_sub(1))
-            .flatten()
-            .and_then(|slot| u8::try_from(slot).ok())
+        // `StudioDrawModel` (`client.dll` `0x10066b50`): a thing marked as a dead player looks
+        // like the player number `renderamt`, and is not drawn when there is no such number.
+        let stands_for = (e.kind != EntityKind::Player
+            && e.model == CoreModelKind::Studio
+            && e.renderfx == RENDERFX_DEAD_PLAYER)
+            .then_some(e.renderamt);
+        if stands_for.is_some_and(|number| !(1..=max_clients).contains(&number)) {
+            return None;
+        }
+        let player_model = stands_for
+            .or_else(|| {
+                (e.kind == EntityKind::Player)
+                    .then(|| u8::try_from(e.number).ok())
+                    .flatten()
+            })
+            .and_then(|number| number.checked_sub(1))
             .and_then(|slot| self.player_model_handle(slot));
         let model = match player_model {
             Some(h) => h,
@@ -5107,6 +5151,12 @@ impl ViewBuilder {
         r.mouth = self.entity_mouth(e.number);
         r.blending = s.blending;
         r.scroll_speed = conveyor_scroll_speed(e.rendercolor);
+        if stands_for.is_some() {
+            // It has no legs of its own, like every dead player.
+            r.controllers = [127; 4];
+            r.blending = [127, studio_player_blend(e.angles.x)];
+            r.angles.x = 0.0;
+        }
 
         let lower_model = self
             .models
@@ -5314,16 +5364,22 @@ impl ViewBuilder {
     }
 
     /// Hides the glows (`EntRenderMode::Glow`, `TE_GLOWSPRITE` too) that something is in front of
-    /// (`hw.dll` `0x101fa870`).
+    /// (`hw.dll` `0x101fa870`). Only sprites glow: anything else in that mode is drawn like
+    /// `kRenderTransTexture`.
     fn apply_glow_occlusion(&self, scene: &mut SceneFrame, trace_glow: bool) {
         let Some(world) = self.collision.as_deref() else {
             return;
         };
         let eye = scene.view.origin;
+        let is_sprite = |e: &RenderEntity| {
+            let model = self.models.get(e.model);
+            model.is_some_and(|model| model.kind == ModelKind::Sprite)
+        };
         let mut glows = scene
             .entities
             .iter_mut()
             .filter(|e| e.rendermode == EntRenderMode::Glow && (e.effects & EF_NODRAW) == 0)
+            .filter(|e| is_sprite(e))
             .peekable();
         if glows.peek().is_none() {
             return;
@@ -5338,18 +5394,23 @@ impl ViewBuilder {
     }
 
     /// Where a beam endpoint `(entity, attachment)` is (`sub_101EA7B0`): attachment `1..=4` of the
-    /// entity's posed model, attachment `0` its origin, or the view origin for the local player.
+    /// entity's posed model, attachment `0` its origin. While the player's own body is not drawn
+    /// its attachments are those of the gun as it was last drawn: `StudioDrawModel` copies them.
     fn beam_point(&mut self, ctx: &BeamPointCtx<'_>, entity: u16, attachment: u8) -> Option<Vec3> {
         let entity_time = ctx.entity_time;
         let scene_entities = ctx.scene_entities;
         crate::render::beam_geom::beam_endpoint(
             ctx.positions,
             ctx.local,
-            ctx.eye,
+            ctx.own,
             entity,
             attachment,
             &mut |ent, att| {
-                let r = scene_entities.iter().find(|r| r.index == ent)?;
+                let r = scene_entities.iter().find(|r| r.index == ent);
+                if ctx.local == Some(ent) && r.is_none_or(|r| !r.seen.contains(&true)) {
+                    return Some(self.gun_attachments?[usize::from(att) - 1]);
+                }
+                let r = r?;
                 let attachments = self.entity_attachments(r, entity_time);
                 attachments.get(usize::from(att) - 1).copied()
             },
@@ -5428,7 +5489,6 @@ impl ViewBuilder {
             RenderEffect::Particles(pe) => {
                 self.particles.spawn_effect(now, &pe);
             }
-            RenderEffect::TextMessage(_) => {}
         }
     }
 
@@ -5580,8 +5640,8 @@ fn shadow_scale(r: &RenderEntity, models: &ModelRegistry) -> Option<f32> {
     (entry.kind == ModelKind::Studio && entry.name.contains("hostage")).then_some(HOSTAGE_SHADOW)
 }
 
-/// The engine draws the local player's own model only while `CL_IsThirdPerson` (client.dll
-/// `0x1005a390`) is true; the observed player of `OBS_IN_EYE` is never drawn.
+/// The engine draws the player whose number is the view entity's, usually the local one, only while
+/// `CL_IsThirdPerson` (client.dll `0x1005a390`) is true (hw.dll `0x1019e5e0`); the observed player of `OBS_IN_EYE` is never drawn.
 fn own_entity_hidden(third_person: bool, is_local: bool, observed_in_eye: bool) -> bool {
     (!third_person && is_local) || observed_in_eye
 }
@@ -7303,6 +7363,15 @@ mod tests {
                     3,
                     0,
                 ),
+                // A brush in the same mode behind the wall: only sprites glow.
+                make_vis(
+                    13,
+                    CoreModelKind::Brush,
+                    2,
+                    Vec3::new(180.0, -40.0, 0.0),
+                    3,
+                    0,
+                ),
                 // Occluded env_glow behind world BSP at (180, -40, 0).
                 make_vis(
                     12,
@@ -7347,6 +7416,9 @@ mod tests {
         let origins: Vec<Vec3> = draw_lists.sprites.iter().map(|s| s.origin).collect();
         assert!(origins.contains(&Vec3::new(40.0, -40.0, 0.0)));
         assert!(origins.contains(&Vec3::new(50.0, 0.0, 0.0)));
+        let brushes = &draw_lists.trans_brush;
+        assert_eq!(brushes.len(), 1);
+        assert_eq!(brushes[0].mode, EntRenderMode::Glow);
     }
 
     /// GAP-145 (retail client.dll `StudioDrawModel`/`StudioSetupBones`): the viewmodel mirror is
@@ -8209,7 +8281,7 @@ mod tests {
         };
         let mut prev_blends = Vec::new();
         let rendered = builder
-            .render_entity(&dead, 0.016, 1.0, &NO_VIEWS, &mut prev_blends)
+            .render_entity(&dead, 0.016, 1.0, 32, &NO_VIEWS, &mut prev_blends)
             .expect("dead render entity");
         assert!(
             rendered.gait.is_none(),
@@ -8653,7 +8725,7 @@ mod tests {
         };
         let mut prev_blends = Vec::new();
         let r = builder
-            .render_entity(&ent, 0.016, 1.0, &NO_VIEWS, &mut prev_blends)
+            .render_entity(&ent, 0.016, 1.0, 32, &NO_VIEWS, &mut prev_blends)
             .expect("player");
         assert_eq!(r.blending[0], 128, "straight ahead");
         assert_eq!(
@@ -8667,7 +8739,7 @@ mod tests {
         // pitch, which only bent the upper body until then (`0x100686f0`).
         ent.state.movetype = movetype::NONE;
         let r = builder
-            .render_entity(&ent, 0.016, 1.0, &NO_VIEWS, &mut prev_blends)
+            .render_entity(&ent, 0.016, 1.0, 32, &NO_VIEWS, &mut prev_blends)
             .expect("body");
         assert_eq!(r.angles, Vec3::new(5.0, 91.0, 0.0));
         assert_eq!(r.blending, [128, 255]);
@@ -8713,13 +8785,13 @@ mod tests {
         builder.set_entity_mouths(mouths);
         let mut prev = Vec::new();
         let speaking = builder
-            .render_entity(&mk(5), 0.016, 1.0, &NO_VIEWS, &mut prev)
+            .render_entity(&mk(5), 0.016, 1.0, 32, &NO_VIEWS, &mut prev)
             .expect("p5");
         let silent = builder
-            .render_entity(&mk(6), 0.016, 1.0, &NO_VIEWS, &mut prev)
+            .render_entity(&mk(6), 0.016, 1.0, 32, &NO_VIEWS, &mut prev)
             .expect("p6");
         let beyond = builder
-            .render_entity(&mk(500), 0.016, 1.0, &NO_VIEWS, &mut prev)
+            .render_entity(&mk(500), 0.016, 1.0, 32, &NO_VIEWS, &mut prev)
             .expect("p500");
         assert_eq!(speaking.mouth, 77);
         assert_eq!(silent.mouth, 0);
@@ -8727,6 +8799,65 @@ mod tests {
             beyond.mouth, 0,
             "entities past the table are closed, not a panic"
         );
+    }
+
+    #[test]
+    fn a_thing_marked_as_a_dead_player_looks_like_the_player_of_its_amount_or_is_not_there() {
+        use cs_clientcore::PrecacheEntry;
+        use cs_clientcore::interp::VisibleEntity;
+        use cs_proto48::delta::GoldSrcEntityState;
+
+        let mut builder = ViewBuilder::new();
+        let mut precache = PrecacheTables::default();
+        for (index, name) in [(2, "models/w_c4.mdl"), (3, "models/player/leet/leet.mdl")] {
+            let name = name.into();
+            let entry = PrecacheEntry {
+                name,
+                download_size: 0,
+                flags: 0,
+            };
+            precache.models.insert(index, entry);
+        }
+        builder.ensure_registry(&precache);
+        let leet = builder.models.resolve(3).expect("in the list");
+        builder.player_model_handles[1] = Some(leet);
+        let marked = |amount: u8, model| VisibleEntity {
+            number: 90,
+            kind: EntityKind::Normal,
+            model,
+            modelindex: 2,
+            origin: Vec3::ZERO,
+            angles: Vec3::new(0.0, 30.0, 0.0),
+            frame: 0.0,
+            sequence: 0,
+            rendermode: 0,
+            renderamt: amount,
+            renderfx: RENDERFX_DEAD_PLAYER,
+            rendercolor: [255, 255, 255],
+            local_player: false,
+            studio_lerp: true,
+            latched: Default::default(),
+            state: GoldSrcEntityState::default(),
+        };
+        let mut drawn_as = |amount, model| {
+            builder
+                .render_entity(
+                    &marked(amount, model),
+                    0.016,
+                    1.0,
+                    16,
+                    &NO_VIEWS,
+                    &mut Vec::new(),
+                )
+                .map(|r| (r.model, r.controllers, r.angles.y))
+        };
+        assert_eq!(drawn_as(0, CoreModelKind::Studio), None);
+        assert_eq!(drawn_as(17, CoreModelKind::Studio), None);
+        assert_eq!(
+            drawn_as(2, CoreModelKind::Studio),
+            Some((leet, [127; 4], 30.0))
+        );
+        assert!(drawn_as(0, CoreModelKind::Sprite).is_some(), "a sprite");
     }
 
     /// GAP-154 (`INVALID`): retail has no client `V_CalcDamage`. `v_dmg_pitch/roll/time` and
@@ -9899,6 +10030,67 @@ mod tests {
         );
     }
 
+    /// A view entity above the highest player number is a camera and hides the gun, in a recording
+    /// too; with another player's number (`attach_view`) the picture stays the own one, the own
+    /// body is drawn and that player is not.
+    #[test]
+    fn only_a_view_entity_above_the_players_is_a_camera() {
+        let own = Vec3::new(0.0, 10.0, 0.0);
+        let at = Vec3::new(500.0, -300.0, 180.0);
+        let picture = |view_entity: Option<u16>, demo: bool| {
+            let mut precache = PrecacheTables::default();
+            for (index, name) in [(1, "models/v_ak47.mdl"), (2, "models/player.mdl")] {
+                let entry = cs_clientcore::PrecacheEntry {
+                    name: name.to_string(),
+                    download_size: 0,
+                    flags: 0,
+                };
+                precache.models.insert(index, entry);
+            }
+            let mut builder = ViewBuilder::new();
+            builder.ensure_registry(&precache);
+            if demo {
+                builder.recorded_camera = Some(RecordedCamera::default());
+            }
+            let cd = cs_proto48::delta::GoldSrcClientData {
+                health: 100.0,
+                weapons: WEAPON_SUIT_BIT,
+                viewmodel: 1,
+                view_ofs: [0.0, 0.0, 17.0].into(),
+                ..Default::default()
+            };
+            let mut view = inputs(1.0);
+            view.view_entity = view_entity;
+            let entities = vec![
+                standing_player(1, Vec3::ZERO, own),
+                standing_player(3, at, own),
+                standing_player(42, at, own),
+            ];
+            let (fv, _) = builder.build_parts(
+                &precache,
+                &mut ClientEffects::default(),
+                &BTreeMap::new(),
+                Some(cd),
+                Some(0),
+                None,
+                cs_clientcore::interp::EmitResult {
+                    entities,
+                    ..Default::default()
+                },
+                Vec::new(),
+                own,
+                &view,
+            );
+            let drawn: Vec<_> = fv.scene.entities.iter().map(|e| e.index).collect();
+            (fv.viewmodel.is_some(), fv.eye == at, drawn)
+        };
+        assert_eq!(picture(None, false), (true, false, vec![3, 42]));
+        assert_eq!(picture(Some(3), false), (true, false, vec![1, 42]));
+        assert_eq!(picture(Some(42), false), (false, true, vec![1, 3]));
+        assert!(picture(None, true).0 && picture(Some(3), true).0);
+        assert!(!picture(Some(42), true).0);
+    }
+
     #[test]
     fn gap_177_scene_inset_pose_exists_only_over_overview_main_modes_with_a_remote_target() {
         use cs_clientcore::interp::{EmitResult, VisibleEntity};
@@ -10210,7 +10402,7 @@ mod tests {
             let mut p = standing_player(3, Vec3::new(252.0, y, 0.0), Vec3::ZERO);
             p.modelindex = 2;
             p.state.gaitsequence = 1;
-            let drawn = builder.render_entity(&p, 0.01, 1.0, &NO_VIEWS, &mut Vec::new());
+            let drawn = builder.render_entity(&p, 0.01, 1.0, 32, &NO_VIEWS, &mut Vec::new());
             drawn.expect("a player").angles.y
         };
         assert!((legs(&mut builder, 2169.0) - 83.372_94).abs() < 1e-3);
@@ -11441,7 +11633,7 @@ mod gap_152_view_tests {
             positions: &[],
             scene_entities: &[],
             local: None,
-            eye: Vec3::ZERO,
+            own: Vec3::ZERO,
             entity_time: 1.0,
         };
         vb.spawn_beam_effect(
@@ -11530,8 +11722,14 @@ mod gap_152_view_tests {
         assert!((armed[0] - alone[0]).length() > 1.0, "{armed:?}");
         assert_eq!(armed[1..], [r.origin; 3]);
 
+        // Not drawn any more: where they were when it was, or at its feet if it never was.
+        let drawn = r.clone();
         r.seen = [false; 2];
+        r.origin.x += 50.0;
         assert_eq!(vb.entity_attachments(&r, 0.0), [r.origin; 4]);
+        vb.last_drawn_players.insert(r.index, (drawn, 0.0));
+        assert_eq!(vb.entity_attachments(&r, 0.0), armed);
+        assert_eq!(vb.entity_attachments(&r, 0.0), armed);
     }
 
     #[test]
@@ -11540,7 +11738,7 @@ mod gap_152_view_tests {
             positions: &[],
             scene_entities: &[],
             local: None,
-            eye: Vec3::ZERO,
+            own: Vec3::ZERO,
             entity_time: 1.0,
         };
         let (start, end) = (Vec3::ZERO, Vec3::new(200.0, 0.0, 0.0));

@@ -56,6 +56,7 @@ use cs_client::local_servers::LocalServers;
 use cs_client::movie::{Movie, fixed_frame_seconds};
 use cs_client::pitch_drift::{DriftFrame, PitchDrift};
 use cs_client::render::bsp_renderer::BspRenderStats;
+use cs_client::render::fog::PictureFog;
 use cs_client::render::lighting::{GpuLightsUniform, TextureFilterMode};
 use cs_client::render::mdl_renderer::{StudioInstance, viewmodel_transform_with_angles};
 use cs_client::render::scene::ModelRegistry;
@@ -81,9 +82,10 @@ use cs_client::ui::screen_text::center_text;
 use cs_client::ui::screens::{
     Belongings, BuyClassTeamMenuUi, BuyGridCtx, BuyGridLook, BuyMenuRenderCtx, CommandMenuUi,
     DemoPlayerUi, DemoUiAction, DialogRenderCtx, DisconnectErrorDialog, GridBind, LoadingDialogUi,
-    MotdRenderCtx, MotdVguiUi, PlayerListDialogUi, ServerPasswordUi, SpecSidebarPlayer,
-    SpectatorMode, SpectatorRenderCtx, SpectatorVguiUi, VguiMenuKind, collect_spec_sidebar_players,
-    decode_voice_ban_file, encode_voice_ban_file, grid_bind, voice_ban_lines,
+    MotdRenderCtx, MotdVguiUi, PlayerListDialogUi, ServerPasswordUi, ServerWindowCtx,
+    SpecSidebarPlayer, SpectatorMode, SpectatorRenderCtx, SpectatorVguiUi, VguiMenuKind, WindowKey,
+    collect_spec_sidebar_players, decode_voice_ban_file, encode_voice_ban_file,
+    follow_server_windows, grid_bind, motd::WINDOW_BRIEFING, voice_ban_lines, window_key,
 };
 use cs_client::ui::server_menu::{
     draw_styled_text_menu_vgui, draw_text_menu_vgui, menu_key_enabled,
@@ -225,7 +227,6 @@ struct HudFeeds {
     last_hud_resets: u32,
     center: Option<(String, f64)>,
     menu_since: Option<(f64, String)>,
-    motd_open: bool,
     /// `CHud::m_flShotTime`: when the end-of-map `hud_takesshots` snapshot is due.
     shot_time: Option<f64>,
     shot_taken: bool,
@@ -394,8 +395,6 @@ pub struct Cs16App {
     vgui_rt: VguiRuntime,
     buy_team_class_ui: BuyClassTeamMenuUi,
     motd_ui: MotdVguiUi,
-    /// Title and text `spec_help` put into the MOTD window.
-    help_page: Option<(String, String)>,
     /// `timerefresh` while it turns the view, and when it last did.
     time_refresh: Option<(cs_clientcore::console_dumps::TimeRefresh, Instant)>,
     spectator_ui: SpectatorVguiUi,
@@ -440,6 +439,8 @@ pub struct Cs16App {
     server_cheats: Option<bool>,
     overview_map_name: String,
     scoreboard_toggled: bool,
+    /// The held key of the scoreboard hides the server's window.
+    scores_over_window: bool,
     /// `CAM_Think` state (`thirdperson` / `firstperson`).
     third_cam: cs_clientcore::camera::CameraState,
     startup_ui_applied: bool,
@@ -699,7 +700,6 @@ impl Cs16App {
             vgui_rt,
             buy_team_class_ui: BuyClassTeamMenuUi::default(),
             motd_ui: MotdVguiUi::default(),
-            help_page: None,
             time_refresh: None,
             spectator_ui,
             director_switch: Default::default(),
@@ -731,6 +731,7 @@ impl Cs16App {
             server_cheats: None,
             overview_map_name: String::new(),
             scoreboard_toggled: false,
+            scores_over_window: false,
             third_cam: cs_clientcore::camera::CameraState::default(),
             startup_ui_applied: false,
             in_game_frames: 0,
@@ -1058,8 +1059,7 @@ impl Cs16App {
             || self.console_ui.open
             || self.options_ui.open
             || self.chat_ui.open
-            || self.motd_ui.open
-            || self.buy_team_class_ui.active_res.is_some()
+            || self.server_window_open()
             || self.command_menu_ui.open
             || self.player_list_ui.open
             || self.demo_player_ui.open
@@ -1069,20 +1069,79 @@ impl Cs16App {
             || !self.mod_transfer.pending_approvals().is_empty()
     }
 
+    /// The scoreboard takes the place of the server's window while its key is held.
+    fn server_window_hidden(&self) -> bool {
+        self.scores_over_window && self.input_state.active_actions.contains("showscores")
+    }
+
+    /// A window of the server is in the picture: a menu, the message of the day or a text.
+    fn server_window_open(&self) -> bool {
+        (self.motd_ui.open || self.buy_team_class_ui.is_open())
+            && !self.menu_ui.visible
+            && !self.server_window_hidden()
+    }
+
     /// The buy menu of `cl_buymenu_style 1` is open and has the keys.
     fn buy_grid_on_top(&self) -> bool {
         self.cvars.get_i32("cl_buymenu_style") == 1
             && self.buy_team_class_ui.is_buy_menu()
-            && !self.menu_ui.visible
+            && !self.motd_ui.open
+            && self.server_window_has_keys()
+    }
+
+    /// Nothing covers the window of the server, so it has the keys.
+    fn server_window_has_keys(&self) -> bool {
+        self.server_window_open()
             && !self.console_ui.open
             && !self.options_ui.open
             && !self.chat_ui.open
-            && !self.motd_ui.open
             && !self.player_list_ui.open
             && !self.demo_player_ui.open
             && !self.password_ui.open
             && !self.disconnect_err_ui.open
             && !self.quit_prompt_open
+    }
+
+    fn server_window_takes_key(
+        &mut self,
+        key_name: &str,
+        event_loop: Option<&ActiveEventLoop>,
+    ) -> bool {
+        let bind = self.cvars.bind_for_key(key_name);
+        match window_key(&self.motd_ui, &self.buy_team_class_ui, key_name, bind) {
+            None => return false,
+            Some(WindowKey::Nothing) => {}
+            Some(WindowKey::Scores) => {
+                if !self.scoreboard_toggled && !self.hud_intermission() {
+                    self.scores_over_window = true;
+                    self.input_state.flow.key(key_name, true, false);
+                    self.handle_bound_key(key_name, true, event_loop);
+                    self.sync_cursor_capture();
+                }
+            }
+            Some(WindowKey::Command(command)) => {
+                self.session.send_stringcmd(&engine_forward(command));
+                self.close_open_window();
+            }
+        }
+        true
+    }
+
+    /// The window that is open closes, and the next one opens.
+    fn close_open_window(&mut self) {
+        self.motd_ui.close(None);
+        self.buy_team_class_ui.close();
+        self.session.with_hud_mut(|h| h.close_vgui_menu());
+    }
+
+    /// Every window of the server closes, and its text menu.
+    fn close_server_windows(&mut self) {
+        self.motd_ui.close(None);
+        self.buy_team_class_ui.close();
+        self.session.with_hud_mut(|h| {
+            h.close_vgui_menus();
+            h.menu = None;
+        });
     }
 
     /// The keys bound to buying work while the grid is open, and the one of `buy` closes it.
@@ -1096,8 +1155,14 @@ impl Cs16App {
             Some(_) if repeat => true,
             Some(GridBind::Close) => {
                 self.buy_team_class_ui.close();
-                self.session.with_hud_mut(|h| h.vgui_menu = None);
+                self.session.with_hud_mut(|h| h.close_vgui_menu());
                 self.sync_cursor_capture();
+                true
+            }
+            Some(GridBind::Equipment) => {
+                let is_ct = self.local_is_ct();
+                self.buy_team_class_ui
+                    .open_kind(VguiMenuKind::BuyEquipment, is_ct);
                 true
             }
             Some(GridBind::Run) => self.handle_bound_key(key_name, true, event_loop),
@@ -1116,6 +1181,13 @@ impl Cs16App {
                 let _ = self.last_cursor.feed(state, win, event);
             }
         }
+    }
+
+    fn local_is_ct(&self) -> bool {
+        self.session.local_slot().is_some_and(|slot| {
+            let ct = |h: &HudState| h.players.get(&(slot + 1)).is_some_and(|p| p.team == "CT");
+            self.session.with_hud(ct).unwrap_or(false)
+        })
     }
 
     fn wants_mouse_capture(&self) -> bool {
@@ -1503,7 +1575,7 @@ impl Cs16App {
         self.view_stats = ViewStats::default();
         self.weapon_menu = WeaponMenu::default();
         self.buy_team_class_ui.close();
-        self.motd_ui.open = false;
+        self.motd_ui.close(None);
         self.command_menu_ui.set_open(false);
         self.disconnect_err_ui.open = false;
         self.overview_tex = None;
@@ -1838,7 +1910,7 @@ impl Cs16App {
         self.menu_ui.visible = true;
         self.chat_ui.open = false;
         self.buy_team_class_ui.close();
-        self.motd_ui.open = false;
+        self.motd_ui.close(None);
         self.command_menu_ui.set_open(false);
         self.loading_ui.visible = false;
         self.overview_tex = None;
@@ -2204,19 +2276,6 @@ impl Cs16App {
         trim_feed(&mut self.feeds.deaths);
         let feed_life = f64::from(finite_or(self.cvars.get_f32("hud_deathnotice_time"), 6.0));
         self.feeds.expire(now, feed_life);
-
-        // Every whole MOTD opens the window. A demo opens no windows.
-        if self.is_in_game()
-            && self
-                .session
-                .with_hud_mut(|h| std::mem::take(&mut h.motd_arrived))
-                .unwrap_or(false)
-            && !self.session.is_demo()
-        {
-            self.help_page = None;
-            self.feeds.motd_open = true;
-            self.motd_ui.open = true;
-        }
     }
 
     fn forward_to_server(&mut self, line: &str) {
@@ -2270,13 +2329,10 @@ impl Cs16App {
                         } else if self.buy_grid_on_top() {
                             self.buy_team_class_ui.grid_step_back();
                             if !self.buy_team_class_ui.is_open() {
-                                self.session.with_hud_mut(|h| h.vgui_menu = None);
+                                self.session.with_hud_mut(|h| h.close_vgui_menu());
                             }
                         } else if had_page && !self.menu_ui.visible {
-                            self.motd_ui.open = false;
-                            self.feeds.motd_open = false;
-                            self.buy_team_class_ui.close();
-                            self.session.with_hud_mut(|h| h.vgui_menu = None);
+                            self.close_open_window();
                             self.menu_ui.visible = self.session.is_active();
                         } else if self.command_menu_ui.open {
                             self.command_menu_ui.set_open(false);
@@ -2650,11 +2706,6 @@ impl Cs16App {
                     EngineAction::DlFile(res) => {
                         self.forward_to_server(&format!("dlfile {res}"));
                     }
-                    EngineAction::ShowBriefing => {
-                        self.motd_ui.open = true;
-                        self.feeds.motd_open = true;
-                        self.sync_cursor_capture();
-                    }
                     EngineAction::Demos { kind, args } => match kind.as_str() {
                         "lastdemo" => {
                             if let Some(name) = self.last_demo.clone() {
@@ -2948,10 +2999,9 @@ impl Cs16App {
     }
 
     /// `slot1`..`slot10`: answers an open server text/VGUI menu first, then selects weapon buckets.
+    /// The windows of the server never see these commands (client.dll 0x1002d900): they take the
+    /// number keys themselves.
     fn select_slot(&mut self, slot: u8) {
-        if self.buy_team_class_ui.is_open() {
-            return;
-        }
         let digit = if slot == 10 { 0 } else { slot };
         let text_keys = self
             .session
@@ -2987,7 +3037,7 @@ impl Cs16App {
             if let Some(menu_id) = vgui_target {
                 let cmd = vgui_menu_select_command(menu_id, slot);
                 self.session.send_stringcmd(&engine_forward(&cmd));
-                self.session.with_hud_mut(|h| h.vgui_menu = None);
+                self.session.with_hud_mut(|h| h.close_vgui_menu());
                 return;
             }
         }
@@ -3005,9 +3055,6 @@ impl Cs16App {
 
     /// `invnext` / `invprev`.
     fn cycle_inventory(&mut self, forward: bool) {
-        if self.buy_team_class_ui.is_open() {
-            return;
-        }
         let bits = self.session.owned_weapons();
         let fastswitch = self.cvars.get_f32("hud_fastswitch");
         let menu = &mut self.weapon_menu;
@@ -3082,13 +3129,6 @@ impl Cs16App {
         event_loop: Option<&ActiveEventLoop>,
     ) -> bool {
         match action {
-            ShellStuffAction::CloseMenu => {
-                self.buy_team_class_ui.close();
-                self.session.with_hud_mut(|h| {
-                    h.menu = None;
-                    h.vgui_menu = None;
-                });
-            }
             ShellStuffAction::PlaySound(sample) => {
                 self.audio.play_console(self.vfs.as_ref(), &sample, 1.0);
             }
@@ -3269,6 +3309,15 @@ impl Cs16App {
             return true;
         }
 
+        if pressed
+            && !repeat
+            && self.server_window_has_keys()
+            && !self.buy_grid_on_top()
+            && self.server_window_takes_key(key_name, event_loop)
+        {
+            return true;
+        }
+
         let menu = !self.wants_mouse_capture();
         let Some(pressed) = self.input_state.flow.key(key_name, pressed, menu) else {
             return !menu;
@@ -3316,7 +3365,7 @@ impl Cs16App {
                     let n = if digit == 0 { 10 } else { digit };
                     let cmd = vgui_menu_select_command(menu_id, n);
                     self.session.send_stringcmd(&engine_forward(&cmd));
-                    self.session.with_hud_mut(|h| h.vgui_menu = None);
+                    self.session.with_hud_mut(|h| h.close_vgui_menu());
                     return true;
                 }
             }
@@ -3845,6 +3894,7 @@ impl Cs16App {
         if !actions.is_empty() && self.process_actions(actions, event_loop) {
             return true;
         }
+        self.scores_over_window = self.server_window_hidden();
         // `CHudScoreboard`: the scoreboard is shown for the whole intermission.
         let show_scores = (self.input_state.active_actions.contains("showscores")
             || self.scoreboard_toggled
@@ -3973,13 +4023,7 @@ impl Cs16App {
                     } else if self.in_game_frames == 6 {
                         self.session.send_stringcmd("joinclass 1");
                     } else if self.in_game_frames == 14 {
-                        self.motd_ui.open = false;
-                        self.feeds.motd_open = false;
-                        self.buy_team_class_ui.close();
-                        self.session.with_hud_mut(|h| {
-                            h.vgui_menu = None;
-                            h.menu = None;
-                        });
+                        self.close_server_windows();
                         match m.as_str() {
                             "buy" => {
                                 self.cvars.set("_vgui_menus", "1");
@@ -4039,13 +4083,7 @@ impl Cs16App {
                     } else if self.in_game_frames == 6 {
                         self.session.send_stringcmd("joinclass 1");
                     } else if self.in_game_frames == 12 && m != "preview" {
-                        self.motd_ui.open = false;
-                        self.feeds.motd_open = false;
-                        self.buy_team_class_ui.close();
-                        self.session.with_hud_mut(|h| {
-                            h.vgui_menu = None;
-                            h.menu = None;
-                        });
+                        self.close_server_windows();
                         match m.as_str() {
                             "ak47" | "drop:ak47" => self.session.send_stringcmd("ak47"),
                             "m4a1:silenced" | "blood:bot" => self.session.send_stringcmd("m4a1"),
@@ -4058,13 +4096,7 @@ impl Cs16App {
                         if self.in_game_frames == 220 {
                             self.cvars.set("hud_saytext_time", "0");
                             self.session.send_stringcmd("setinfo _ah 0");
-                            self.motd_ui.open = false;
-                            self.feeds.motd_open = false;
-                            self.buy_team_class_ui.close();
-                            self.session.with_hud_mut(|h| {
-                                h.vgui_menu = None;
-                                h.menu = None;
-                            });
+                            self.close_server_windows();
                             self.feeds.center = None;
                             self.session.with_hud_mut(|h| h.hud_texts.clear());
                             self.session.send_stringcmd("ak47");
@@ -4394,51 +4426,30 @@ impl Cs16App {
                     if self.in_game_frames == 2 {
                         self.session.send_stringcmd("jointeam 2");
                     } else if self.in_game_frames == 10 {
-                        self.motd_ui.open = false;
-                        self.feeds.motd_open = false;
-                        self.buy_team_class_ui.close();
+                        self.close_server_windows();
                         self.cvars.set("_vgui_menus", "1");
-                        self.session.with_hud_mut(|h| {
-                            h.vgui_menu = None;
-                            h.menu = None;
-                        });
                         self.buy_team_class_ui
                             .open_kind(VguiMenuKind::ClassCt, true);
                         self.startup_ui_applied = true;
                         self.sync_cursor_capture();
                     }
                 } else if m == "team" && self.in_game_frames == 10 {
-                    self.motd_ui.open = false;
-                    self.feeds.motd_open = false;
+                    self.close_server_windows();
                     self.cvars.set("_vgui_menus", "1");
-                    self.session.with_hud_mut(|h| {
-                        h.vgui_menu = None;
-                        h.menu = None;
-                    });
                     self.buy_team_class_ui.open_kind(VguiMenuKind::Team, true);
                     self.startup_ui_applied = true;
                     self.sync_cursor_capture();
                 } else if m == "motd" && self.in_game_frames == 10 {
-                    self.buy_team_class_ui.close();
-                    self.session.with_hud_mut(|h| {
-                        h.vgui_menu = None;
-                        h.menu = None;
-                    });
-                    self.motd_ui.open = true;
-                    self.feeds.motd_open = true;
+                    self.close_server_windows();
+                    let motd = self.session.with_hud(|h| h.motd.clone());
+                    self.motd_ui.open_motd(&motd.unwrap_or_default());
                     self.startup_ui_applied = true;
                     self.sync_cursor_capture();
                 } else if matches!(m.as_str(), "spectator" | "spectator:menu") {
                     if self.in_game_frames == 2 {
                         self.session.send_stringcmd("jointeam 6");
                     } else if self.in_game_frames == 14 {
-                        self.motd_ui.open = false;
-                        self.feeds.motd_open = false;
-                        self.buy_team_class_ui.close();
-                        self.session.with_hud_mut(|h| {
-                            h.vgui_menu = None;
-                            h.menu = None;
-                        });
+                        self.close_server_windows();
                         self.spectator_ui.menu_visible = m == "spectator:menu";
                         self.startup_ui_applied = true;
                         self.sync_cursor_capture();
@@ -4449,13 +4460,7 @@ impl Cs16App {
                     } else if self.in_game_frames == 6 {
                         self.session.send_stringcmd("joinclass 1");
                     } else if self.in_game_frames >= 12 {
-                        self.motd_ui.open = false;
-                        self.feeds.motd_open = false;
-                        self.buy_team_class_ui.close();
-                        self.session.with_hud_mut(|h| {
-                            h.vgui_menu = None;
-                            h.menu = None;
-                        });
+                        self.close_server_windows();
                         if self.headless_camera_override.is_none()
                             && let Some(wcam) = self
                                 .runtime
@@ -4476,13 +4481,7 @@ impl Cs16App {
                         self.sync_cursor_capture();
                     }
                 } else if m == "none" && self.in_game_frames == 8 {
-                    self.motd_ui.open = false;
-                    self.feeds.motd_open = false;
-                    self.buy_team_class_ui.close();
-                    self.session.with_hud_mut(|h| {
-                        h.vgui_menu = None;
-                        h.menu = None;
-                    });
+                    self.close_server_windows();
                     self.startup_ui_applied = true;
                     self.sync_cursor_capture();
                 }
@@ -4757,51 +4756,40 @@ impl Cs16App {
             self.session.with_hud_mut(|h| ui.apply_buy_close(h));
         }
         let use_vgui_menus = self.cvars.get_bool("_vgui_menus");
+        if self.session.is_demo() {
+            // A demo opens no windows.
+            self.session.with_hud_mut(|h| h.close_vgui_menus());
+            self.buy_team_class_ui.close();
+        } else if self.is_in_game() {
+            let map = self.session.loaded_map().unwrap_or("").to_string();
+            let is_ct = self.local_is_ct();
+            let ctx = ServerWindowCtx {
+                vfs: self.vfs.as_ref(),
+                loc: self.loc.as_ref(),
+                map: &map,
+                is_ct,
+                vgui_menus: use_vgui_menus,
+            };
+            let (motd, menus) = (&mut self.motd_ui, &mut self.buy_team_class_ui);
+            let buy_opened = self
+                .session
+                .with_hud_mut(|h| follow_server_windows(h, motd, menus, &ctx));
+            if buy_opened == Some(true) {
+                self.feeds.center = None;
+            }
+        }
         let active_vgui_menu = self
             .session
             .with_hud(|h| {
-                h.vgui_menu
-                    .as_ref()
-                    .filter(|v| !v.multipart && v.keys != 0)
-                    .cloned()
+                let menu = h.vgui_menu.as_ref();
+                menu.filter(|m| !MotdVguiUi::shows(m.menu_id)).cloned()
             })
             .flatten();
+        let server_window_open = self.server_window_open();
         let fallback_vgui_lines = if !use_vgui_menus && styled_menu_now.is_none() {
             active_vgui_menu.as_ref().map(vgui_menu_fallback_lines)
         } else {
             None
-        };
-        if self.session.is_demo() {
-            self.buy_team_class_ui.close();
-        } else if use_vgui_menus && let Some(ref vm) = active_vgui_menu {
-            if let Some(kind) = VguiMenuKind::from_vgui_menu_id(vm.menu_id, &vm.name) {
-                let local_ct = self
-                    .session
-                    .local_slot()
-                    .and_then(|s| {
-                        self.session
-                            .with_hud(|h| h.players.get(&(s + 1)).is_some_and(|p| p.team == "CT"))
-                    })
-                    .unwrap_or(false);
-                if kind.is_buy() && !self.buy_team_class_ui.is_open() {
-                    self.feeds.center = None;
-                }
-                self.buy_team_class_ui.open_kind(kind, local_ct);
-            }
-        } else if !use_vgui_menus {
-            self.buy_team_class_ui.close();
-        }
-        if !self.motd_ui.open {
-            self.help_page = None;
-        }
-        let help_title = self.help_page.as_ref().map(|page| page.0.clone());
-        let motd_raw: Option<String> = match &self.help_page {
-            Some(page) => Some(page.1.clone()),
-            None => self
-                .motd_ui
-                .open
-                .then(|| self.session.with_hud(|h| h.motd.clone()))
-                .flatten(),
         };
 
         let local_speed = self.session.local_speed();
@@ -4977,10 +4965,8 @@ impl Cs16App {
                 );
             }
             // The bars are filled before the HUD is drawn: their hint is in the same picture.
-            let modal_menu_open = self.motd_ui.open
-                || self.buy_team_class_ui.active_res.is_some()
-                || styled_menu_now.is_some()
-                || fallback_vgui_lines.is_some();
+            let modal_menu_open =
+                server_window_open || styled_menu_now.is_some() || fallback_vgui_lines.is_some();
             if observer_mode != 0 {
                 self.spectator_ui.mode = SpectatorMode::from_i32(observer_mode);
             }
@@ -5020,7 +5006,7 @@ impl Cs16App {
                 observer_mode,
                 spectator_bars: watching,
                 scoreboard_open: show_scores,
-                window_open: self.motd_ui.open || self.buy_team_class_ui.is_open(),
+                window_open: server_window_open,
                 local_team: local_team_owned.as_deref(),
                 local_number: self.session.local_slot().map_or(0, |s| s.saturating_add(1)),
                 ..Default::default()
@@ -5449,12 +5435,11 @@ impl Cs16App {
                     con_ext.con_color,
                 );
             }
-            if let Some(raw_motd) = &motd_raw {
+            if self.motd_ui.open && server_window_open {
                 let motd_ctx = MotdRenderCtx {
                     vfs: self.vfs.as_ref(),
                     loc: self.loc.as_ref(),
-                    hostname: help_title.as_deref().unwrap_or(&hostname),
-                    raw_motd,
+                    hostname: &hostname,
                 };
                 if self
                     .motd_ui
@@ -5475,8 +5460,9 @@ impl Cs16App {
                     }
                 }
             }
-            if !self.motd_ui.open && !motd_close && self.buy_team_class_ui.is_open() {
-                let can_cancel = if let Some(ref vm) = active_vgui_menu {
+            if !self.motd_ui.open && !motd_close && server_window_open {
+                let keys = active_vgui_menu.as_ref().filter(|menu| menu.keys != 0);
+                let can_cancel = if let Some(vm) = keys {
                     (vm.keys & (1u16 << 9)) != 0
                 } else {
                     let res = self
@@ -5540,8 +5526,8 @@ impl Cs16App {
                 Some(&self.cvars),
             );
             if self.command_menu_ui.take_pending_briefing() {
-                self.motd_ui.open = true;
-                self.feeds.motd_open = true;
+                let briefing = VguiMenuState::window(WINDOW_BRIEFING);
+                self.session.with_hud_mut(|h| h.show_vgui_menu(briefing));
             }
         }
 
@@ -5871,7 +5857,7 @@ impl Cs16App {
         let mut fov = default_fov;
         let mut viewmodel_inst: Option<(&str, glam::Mat4, i32, i32, f32, bool)> = None;
         let default_lightstyles = [1.0f32; 64];
-        let mut fog = None;
+        let mut fog = PictureFog::default();
         let mut sensitivity_scale = 1.0;
         let (
             beams_slice,
@@ -5930,7 +5916,7 @@ impl Cs16App {
                     vm.right_hand,
                 ));
             }
-            fog = self.fog_sync.sync(&mut self.cvars, v.fog);
+            fog = self.fog_sync.picture(&mut self.cvars, v.fog, v.waterlevel);
             (
                 v.beams.as_slice(),
                 v.points.as_slice(),
@@ -6049,7 +6035,6 @@ impl Cs16App {
             debug_mode,
             time_sec: cs_client::render::scene::effective_render_time(scene_time, time_sec),
             fog,
-            underwater: self.frame_view.waterlevel > 2,
         };
         if let Some(ov) = &self.headless_camera_override {
             render_cam = ov.clone();
@@ -6196,14 +6181,14 @@ impl Cs16App {
             self.forward_to_server(&format!("{cmd} \"{}\"", quote_chat(&text)));
         }
         if motd_close {
-            self.feeds.motd_open = false;
-            self.motd_ui.open = false;
+            let motd = &mut self.motd_ui;
+            self.session.with_hud_mut(|h| motd.close(Some(h)));
         }
         if let Some(cmd) = vgui_cmd_out {
             self.session.send_stringcmd(&engine_forward(&cmd));
-            self.session.with_hud_mut(|h| h.vgui_menu = None);
+            self.session.with_hud_mut(|h| h.close_vgui_menu());
         } else if vgui_closed {
-            self.session.with_hud_mut(|h| h.vgui_menu = None);
+            self.session.with_hud_mut(|h| h.close_vgui_menu());
         }
         if let Some(cmd) = cmdmenu_exec {
             pending_actions.extend(self.cvars.execute_script(&cmd));
@@ -7385,7 +7370,6 @@ fn build_score_rows(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ShellStuffAction {
-    CloseMenu,
     PlaySound(String),
     SpeakSentence {
         spec: String,
@@ -7409,7 +7393,6 @@ fn client_command_line(cmd: &ConsoleCommand) -> Option<String> {
 /// Allowlisted `svc_stufftext` commands handled by the shell without re-parsing through `execute_script`.
 fn classify_shell_command(cmd: &ConsoleCommand) -> Option<ShellStuffAction> {
     match cmd.name.to_ascii_lowercase().as_str() {
-        "slot10" => Some(ShellStuffAction::CloseMenu),
         "stopsound" => Some(ShellStuffAction::StopSound),
         "echo" => Some(ShellStuffAction::Echo(cmd.args.join(" "))),
         "mp3"
@@ -7471,7 +7454,7 @@ fn vgui_menu_fallback_lines(menu: &VguiMenuState) -> Vec<String> {
             "1 - 4. Choose Appearance".into(),
             "5. Auto-Select".into(),
         ],
-        4..=10 => vec![
+        28 => vec![
             "Buy Menu".into(),
             String::new(),
             "Press 1-8 to select, 0 to exit".into(),
@@ -7700,15 +7683,6 @@ mod tests {
             Some(ShellStuffAction::PlaySound("radio/ctwin.wav".into()))
         );
 
-        let slot10 = ConsoleCommand {
-            name: "slot10".into(),
-            args: Vec::new(),
-        };
-        assert_eq!(
-            classify_shell_command(&slot10),
-            Some(ShellStuffAction::CloseMenu)
-        );
-
         let client = |name: &str, args: &[&str]| {
             classify_shell_command(&ConsoleCommand {
                 name: name.into(),
@@ -7717,6 +7691,7 @@ mod tests {
         };
         let line = |line: &str| Some(ShellStuffAction::Client(line.to_owned()));
         assert_eq!(client("SLOT3", &[]), line("slot3"));
+        assert_eq!(client("slot10", &[]), line("slot10"));
         assert_eq!(client("+attack", &["241; quit"]), line("+attack"));
         assert_eq!(client("impulse", &["100"]), line("impulse 100"));
         assert_eq!(client("+voicerecord", &[]), None);

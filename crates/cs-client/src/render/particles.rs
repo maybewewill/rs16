@@ -18,7 +18,7 @@ use retail::{ParticleFrame, RetailParticles};
 /// Debug lines kept at once.
 const MAX_LINES: usize = 4096;
 
-/// A line drawn for some seconds (`TE_LINE`, `TE_BOX`).
+/// A line drawn for some seconds.
 #[derive(Debug, Clone)]
 struct DebugLine {
     start: Vec3,
@@ -92,39 +92,32 @@ impl ParticleSystem {
         self.eye = eye;
     }
 
+    /// The colours of the game's palette, which lines and boxes pick the nearest of.
+    pub fn set_palette(&mut self, colors: Vec<[u8; 3]>) {
+        self.retail.palette = colors;
+    }
+
     /// Starts a [`ParticleEffect`].
     pub fn spawn_effect(&mut self, now: f64, effect: &ParticleEffect) {
-        match *effect {
-            ParticleEffect::Line {
-                start,
-                end,
-                life,
-                color,
-            } => self.add_line(now, [start, end], color, life),
-            ParticleEffect::Box {
-                min,
-                max,
-                life,
-                color,
-            } => {
-                let corner = |i: usize| {
-                    Vec3::new(
-                        if i & 1 == 0 { min.x } else { max.x },
-                        if i & 2 == 0 { min.y } else { max.y },
-                        if i & 4 == 0 { min.z } else { max.z },
-                    )
-                };
-                for a in 0..8usize {
-                    for bit in [1, 2, 4] {
-                        if a & bit == 0 {
-                            self.add_line(now, [corner(a), corner(a | bit)], color, life);
-                        }
-                    }
+        self.retail
+            .spawn(now, effect, self.eye, &self.tracer, &mut self.rng);
+    }
+
+    /// The outline of a box in solid lines (`sv_showimpacts`).
+    pub fn debug_box(&mut self, now: f64, min: Vec3, max: Vec3, life: f32, color: [u8; 3]) {
+        let corner = |i: usize| {
+            Vec3::new(
+                if i & 1 == 0 { min.x } else { max.x },
+                if i & 2 == 0 { min.y } else { max.y },
+                if i & 4 == 0 { min.z } else { max.z },
+            )
+        };
+        for a in 0..8usize {
+            for bit in [1, 2, 4] {
+                if a & bit == 0 {
+                    self.add_line(now, [corner(a), corner(a | bit)], color, life);
                 }
             }
-            _ => self
-                .retail
-                .spawn(now, effect, self.eye, &self.tracer, &mut self.rng),
         }
     }
 
@@ -296,8 +289,6 @@ pub struct BeamSystem {
     /// The colours of the beams that are over, last one last. `TE_LIGHTNING` sets no colour, so
     /// it gets the one of the beam whose place it takes, and black on a fresh map.
     old_colors: Vec<[f32; 3]>,
-    /// `cl.time` of the last step.
-    stepped: Option<f64>,
     random: FxRandom,
     tracer: TracerParams,
 }
@@ -330,7 +321,6 @@ impl BeamSystem {
     pub fn clear(&mut self) {
         self.beams.clear();
         self.old_colors.clear();
-        self.stepped = None;
     }
 
     pub fn len(&self) -> usize {
@@ -628,9 +618,14 @@ impl BeamSystem {
         }
     }
 
-    /// Moves the beams on to `now` (`cl.time`) and to where their entities are.
-    pub fn step(&mut self, now: f64, point: &mut dyn FnMut(u16, u8) -> Option<Vec3>) {
-        let dt = (now - self.stepped.replace(now).unwrap_or(now)).max(0.0);
+    /// Moves the beams on to `now` (`cl.time`) and to where their entities are. `frame_time` is
+    /// `cl.time - cl.oldtime`, which is not the way `now` went when the clock was set right.
+    pub fn step(
+        &mut self,
+        now: f64,
+        frame_time: f32,
+        point: &mut dyn FnMut(u16, u8) -> Option<Vec3>,
+    ) {
         self.remove(|b| {
             let over = match b.shape {
                 ClientBeamShape::Tracer { .. } => now >= b.die,
@@ -639,7 +634,7 @@ impl BeamSystem {
             if over {
                 return true;
             }
-            b.freq += dt as f32;
+            b.freq += frame_time;
             match &mut b.shape {
                 ClientBeamShape::Beam {
                     start, end, ends, ..
@@ -833,15 +828,7 @@ mod tests {
         );
         // 10 grains, 12 streaks and one puff of smoke.
         assert_eq!(ps.len(), 23);
-        ps.spawn_effect(
-            1.0,
-            &ParticleEffect::Box {
-                min: Vec3::ZERO,
-                max: Vec3::ONE,
-                life: 1.0,
-                color: [255, 0, 0],
-            },
-        );
+        ps.debug_box(1.0, Vec3::ZERO, Vec3::ONE, 1.0, [255, 0, 0]);
         assert_eq!(ps.len(), 35);
 
         let grey = |i: u8| [i; 3];
@@ -899,12 +886,12 @@ mod tests {
         // The trail stays without new points until its time is over, one second here.
         bs.kill_entity_beams(7);
         let far = &mut |_: u16, _: u8| Some(Vec3::splat(500.0));
-        bs.step(1.4, far);
+        bs.step(1.4, 0.0, far);
         assert_eq!(bs.len(), 2);
         out.clear();
         bs.emit_fx(1.4, &mut out);
         assert_eq!(out.len(), 1);
-        bs.step(2.1, far);
+        bs.step(2.1, 0.0, far);
         assert!(bs.is_empty());
     }
 }
@@ -952,12 +939,12 @@ mod gap_152_tests {
         // The tail adds nothing.
         assert_eq!(b.color, [0.0, 0.0, 0.0, 1.0]);
         // After 0.5 s the particle is 3000 units further on.
-        bs.step(10.5, &mut |_, _| None);
+        bs.step(10.5, 0.0, &mut |_, _| None);
         out.clear();
         bs.emit_fx(10.5, &mut out);
         assert!((out[0].start.x - 3030.0).abs() < 1.0, "{}", out[0].start.x);
         // Past `len / speed` it is gone.
-        bs.step(11.1, &mut |_, _| None);
+        bs.step(11.1, 0.0, &mut |_, _| None);
         assert!(bs.is_empty());
     }
 
@@ -966,7 +953,7 @@ mod gap_152_tests {
         let mut bs = BeamSystem::new();
         bs.spawn_tracer(0.0, Vec3::ZERO, Vec3::new(6000.0, 0.0, 0.0), 0);
         let mut out = Vec::new();
-        bs.step(0.95, &mut |_, _| None);
+        bs.step(0.95, 0.0, &mut |_, _| None);
         bs.emit_fx(0.95, &mut out);
         // 0.05 s left: (die - now) * tracerlength * speed = 0.05 * 0.8 * 6000 = 240 units.
         assert!((out[0].end.x - out[0].start.x - 240.0).abs() < 1.0);
@@ -997,8 +984,8 @@ mod gap_152_tests {
         );
         let mut a = Vec::new();
         let none = &mut |_: u16, _: u8| None;
-        bs.step(0.0, none);
-        bs.step(3.5, none);
+        bs.step(0.0, 0.0, none);
+        bs.step(3.5, 3.5, none);
         bs.emit_fx(3.5, &mut a);
         // Only the time since it was made is in here; the renderer multiplies it by the speed.
         assert!(a.is_empty(), "it lasts two seconds");
@@ -1014,8 +1001,8 @@ mod gap_152_tests {
             beam: long,
         };
         bs.spawn_from_temp_effect(4.0, &points, none);
-        bs.step(4.0, none);
-        bs.step(104.25, none);
+        bs.step(4.0, 0.5, none);
+        bs.step(104.25, 100.25, none);
         bs.emit_fx(104.25, &mut a);
         // Life 0 is forever, and the speed is a whole number: 19 tenths are 1.
         let shape = a[0].shape.unwrap();
@@ -1045,10 +1032,10 @@ mod gap_152_tests {
             bs.emit_fx(now, &mut out);
             out
         };
-        bs.step(8.0, &mut at(0.0));
+        bs.step(8.0, 0.0, &mut at(0.0));
         assert!(drawn(&bs, 8.0).is_empty());
         // 31 units: from the entity to the point at 0.
-        bs.step(8.125, &mut at(31.0));
+        bs.step(8.125, 0.0, &mut at(31.0));
         let out = drawn(&bs, 8.125);
         assert_eq!(out.len(), 1);
         assert_eq!(
@@ -1056,10 +1043,10 @@ mod gap_152_tests {
             (31.0, 0.0, 5.0)
         );
         // 40 units: a new point, which the trail starts from.
-        bs.step(8.25, &mut at(40.0));
+        bs.step(8.25, 0.0, &mut at(40.0));
         assert_eq!(drawn(&bs, 8.25)[0].start.x, 40.0);
         // Then from the entity to it and on to the first one.
-        bs.step(8.375, &mut at(50.0));
+        bs.step(8.375, 0.0, &mut at(50.0));
         let out = drawn(&bs, 8.375);
         let parts: Vec<_> = out.iter().map(|b| (b.start.x, b.end.x)).collect();
         assert_eq!(parts, [(50.0, 40.0), (40.0, 0.0)]);
@@ -1070,9 +1057,9 @@ mod gap_152_tests {
         assert_eq!((fade(&out[0]), fade(&out[1])), ([0.75, 0.75], [0.75, 0.0]));
         // The first point is over after half a second; an entity that stands still then has a
         // trail until the last one is.
-        bs.step(8.625, &mut at(50.0));
+        bs.step(8.625, 0.0, &mut at(50.0));
         assert_eq!(drawn(&bs, 8.625).len(), 1);
-        bs.step(8.76, &mut at(50.0));
+        bs.step(8.76, 0.0, &mut at(50.0));
         assert!(bs.is_empty());
     }
 
@@ -1108,19 +1095,19 @@ mod gap_152_tests {
         assert!(bs.is_empty());
         bs.spawn_from_temp_effect(1.0, &ents(3, 0), none);
         assert_eq!((bs.len(), count(&bs)), (1, 0));
-        bs.step(1.0, here);
+        bs.step(1.0, 0.0, here);
         assert_eq!(count(&bs), 1);
         // The end entity leaves: the beam stays where it was. The start entity leaves: one for
         // good stays as well, one with a life does not.
         bs.spawn_from_temp_effect(1.0, &ents(3, 10), here);
-        bs.step(1.1, only_start);
+        bs.step(1.1, 0.0, only_start);
         assert_eq!(count(&bs), 2);
-        bs.step(1.2, none);
+        bs.step(1.2, 0.0, none);
         assert_eq!(count(&bs), 1);
         // With an attachment in the field the original does not find it.
         bs.clear();
         bs.spawn_from_temp_effect(1.0, &ents((1 << 12) | 3, 10), here);
-        bs.step(1.1, none);
+        bs.step(1.1, 0.0, none);
         assert_eq!(count(&bs), 1);
     }
 
@@ -1206,7 +1193,7 @@ mod gap_152_endpoint_tests {
         assert_eq!(out[0].end, Vec3::new(4.0, 0.0, 0.0));
         // The beam keeps following the attachment every frame.
         let mut moved = |e: u16, a: u8| Some(Vec3::new(f32::from(e) * 10.0, f32::from(a), 5.0));
-        bs.step(1.1, &mut moved);
+        bs.step(1.1, 0.0, &mut moved);
         out.clear();
         bs.emit_fx(1.1, &mut out);
         assert_eq!(out[0].start, Vec3::new(30.0, 2.0, 5.0));

@@ -324,13 +324,12 @@ fn local_game_python_parachute_pre_think_and_combat_damage_hooks() {
         (gravity - 0.12).abs() < 0.05,
         "parachute +use should set low gravity (0.12), got {gravity}"
     );
-    let effects = local.connection_mut().fx_mut().tempents.take_effects();
+    let texts = &local.connection().fx().hud.screen_texts;
     assert!(
-        effects.iter().any(|e| matches!(
-            e,
-            cs_clientcore::tempents::RenderEffect::TextMessage(m) if m.text.contains("PARACHUTE")
-        )),
-        "parachute hook should emit TE_TEXTMESSAGE HUD effect, got: {effects:?}"
+        texts
+            .shown()
+            .any(|(_, text, _)| text.text.contains("PARACHUTE")),
+        "the parachute hook writes on the screen: {texts:?}"
     );
 
     // Now test live combat hooks (`player_take_damage` + `player_killed`) with bots on dm_rusthouse!

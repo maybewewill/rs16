@@ -355,9 +355,7 @@ pub struct RenderSettings<'a> {
     pub wave_height: f32,
     pub debug_mode: f32,
     pub time_sec: f32,
-    pub fog: Option<([f32; 3], f32)>,
-    /// The player is under water (`waterlevel` 3): the solid scene lies in the fog of the water.
-    pub underwater: bool,
+    pub fog: fog::PictureFog,
 }
 
 impl Default for RenderSettings<'static> {
@@ -388,8 +386,7 @@ impl Default for RenderSettings<'static> {
             wave_height: 0.0,
             debug_mode: 0.0,
             time_sec: 0.0,
-            fog: None,
-            underwater: false,
+            fog: fog::PictureFog::default(),
         }
     }
 }
@@ -2362,11 +2359,8 @@ impl Renderer {
         let (bsp_dlight_buf, bsp_dlight_count) = lights_to_bsp_dlights(&scene.lights);
         let bsp_dlights = &bsp_dlight_buf[..bsp_dlight_count];
 
-        let scene_fog = if settings.underwater {
-            Some(self.bsp.water_fog())
-        } else {
-            settings.fog
-        };
+        let scene_fog = settings.fog.scene.resolve(|| self.bsp.water_fog());
+        let gun_fog = settings.fog.gun.resolve(|| self.bsp.water_fog());
 
         let light_at = |pos: Vec3| {
             self.loaded_map.as_ref().map_or(
@@ -2489,7 +2483,7 @@ impl Renderer {
                     gl_max_size: settings.gl_max_size,
                     gl_round_down: settings.gl_round_down,
                     software_mode: settings.software_mode,
-                    fog: settings.fog,
+                    fog: gun_fog,
                     lights: scene.lights,
                     glow_shell_freq: self.glow_shell_freq,
                 };
@@ -2666,7 +2660,7 @@ impl Renderer {
                         texgamma: settings.texgamma,
                         brightness: settings.brightness,
                         software_mode: settings.software_mode,
-                        fog: settings.fog,
+                        fog: settings.fog.blended,
                         time_sec: settings.time_sec,
                     };
                     prepared_sprites = Some(self.sprites.prepare_from_registry(
@@ -2690,7 +2684,7 @@ impl Renderer {
                 texgamma: settings.texgamma,
                 brightness: settings.brightness,
                 software_mode: settings.software_mode,
-                fog: settings.fog,
+                fog: settings.fog.blended,
             };
             self.fx.prepare(
                 &self.device,
@@ -2805,7 +2799,7 @@ impl Renderer {
                     // (kept in step with `movevars.wateramp`) and, offline, the map's `WaveHeight`.
                     wave_height: settings.wave_height,
                     fog: scene_fog,
-                    map_fog: settings.fog,
+                    map_fog: settings.fog.blended,
                     r_vis: settings.culls_world(),
                     lights: scene.lights,
                 };
@@ -2823,7 +2817,7 @@ impl Renderer {
                                     z_far: self.z_far,
                                     sides: &sky_sides,
                                     software_mode: settings.software_mode,
-                                    fog: settings.fog,
+                                    fog: settings.fog.blended,
                                 },
                             );
                             frame_stats.sky_draw_calls += sky_calls;

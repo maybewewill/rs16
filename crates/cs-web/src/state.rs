@@ -55,8 +55,10 @@ use cs_client::ui::screens::buy_team_class::{
 use cs_client::ui::screens::{
     CommandMenuUi, DemoPlayerUi, DemoTransportState, DemoUiAction, DialogRenderCtx,
     DisconnectErrorDialog, LoadingDialogUi, MotdRenderCtx, MotdVguiUi, PlayerListDialogUi,
-    ServerPasswordUi, SpecSidebarPlayer, SpectatorMode, SpectatorRenderCtx, SpectatorVguiUi,
-    collect_spec_sidebar_players,
+    ServerPasswordUi, ServerWindowCtx, SpecSidebarPlayer, SpectatorMode, SpectatorRenderCtx,
+    SpectatorVguiUi, WindowKey, collect_spec_sidebar_players, follow_server_windows,
+    motd::{WINDOW_BRIEFING, WINDOW_SPECTATOR_HELP},
+    window_key,
 };
 use cs_client::ui::server_menu::{
     draw_styled_text_menu_vgui, draw_text_menu_vgui, menu_key_enabled,
@@ -279,7 +281,6 @@ pub enum WebAudioEvent {
 /// server arguments through `CVarRegistry::execute_script` (1-to-1 parity with `cs-client`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShellStuffAction {
-    CloseMenu,
     PlaySound(String),
     SpeakSentence(String),
     Mp3(Vec<String>),
@@ -293,7 +294,6 @@ pub enum ShellStuffAction {
 /// Allowlisted `svc_stufftext` commands handled by the shell without re-parsing through `execute_script`.
 pub fn classify_shell_command(cmd: &ConsoleCommand) -> Option<ShellStuffAction> {
     match cmd.name.to_ascii_lowercase().as_str() {
-        "slot10" => Some(ShellStuffAction::CloseMenu),
         "stopsound" => Some(ShellStuffAction::StopSound),
         "echo" => Some(ShellStuffAction::Echo(cmd.args.join(" "))),
         "mp3"
@@ -520,6 +520,8 @@ pub struct WebClientState {
     paused_plaque: Option<Option<PausedPlaque>>,
     overview_map_name: String,
     scoreboard_toggled: bool,
+    /// The held key of the scoreboard hides the server's window.
+    scores_over_window: bool,
     was_modal_open: bool,
     pub hud_anim: HudAnimState,
     time_sec: f32,
@@ -662,6 +664,7 @@ impl WebClientState {
             paused_plaque: None,
             overview_map_name: String::new(),
             scoreboard_toggled: false,
+            scores_over_window: false,
             was_modal_open: true,
             hud_anim: HudAnimState::default(),
             time_sec: 0.0,
@@ -829,7 +832,7 @@ impl WebClientState {
     pub fn start_instant_demo(&mut self, bots: u32) -> Result<(usize, usize), String> {
         let summary = self.mount_instant_demo();
         self.start_local(DEMO_MAP_NAME, bots)?;
-        self.motd_ui.open = false;
+        self.motd_ui.close(None);
         if let SessionMode::Local { game } = &mut self.session {
             let preserve_mod_menu = !self.pending_python_plugins.is_empty();
             game.connection_mut().execute_local("jointeam 2");
@@ -840,7 +843,7 @@ impl WebClientState {
             if !preserve_mod_menu {
                 hud.menu = None;
             }
-            hud.vgui_menu = None;
+            hud.close_vgui_menus();
         }
         self.buy_team_class_ui.close();
         Ok(summary)
@@ -980,8 +983,7 @@ impl WebClientState {
             || self.console_ui.open
             || self.options_ui.open
             || self.chat_ui.open
-            || self.motd_ui.open
-            || self.buy_team_class_ui.active_res.is_some()
+            || self.server_window_open()
             || self.command_menu_ui.open
             || self.loading_ui.visible
             || self.player_list_ui.open
@@ -1318,7 +1320,7 @@ impl WebClientState {
         self.hud_menu_since = None;
         self.weapon_menu = WeaponMenu::default();
         self.buy_team_class_ui.close();
-        self.motd_ui.open = false;
+        self.motd_ui.close(None);
         self.command_menu_ui.set_open(false);
         self.loading_ui.visible = false;
         self.disconnect_err_ui.open = false;
@@ -1474,7 +1476,7 @@ impl WebClientState {
         self.hud_anim.restart();
         self.weapon_menu = WeaponMenu::default();
         self.buy_team_class_ui.close();
-        self.motd_ui.open = false;
+        self.motd_ui.close(None);
         self.command_menu_ui.set_open(false);
         self.loading_ui.visible = false;
         self.overview_tex = None;
@@ -1823,6 +1825,11 @@ impl WebClientState {
                             self.buy_team_class_ui.close();
                             self.clear_vgui_menu();
                         }
+                        GridBind::Equipment => {
+                            let is_ct = self.local_is_ct();
+                            self.buy_team_class_ui
+                                .open_kind(VguiMenuKind::BuyEquipment, is_ct);
+                        }
                         GridBind::Run => {
                             let actions = self.cvars.handle_key_bind(key_name, true);
                             self.process_actions(actions);
@@ -1850,6 +1857,16 @@ impl WebClientState {
                 self.clear_vgui_menu();
                 return true;
             }
+        }
+
+        if pressed
+            && !repeat
+            && self.server_window_has_keys()
+            && !self.buy_grid_open()
+            && let Some(key_name) = code_to_goldsrc(code)
+            && self.server_window_takes_key(key_name)
+        {
+            return true;
         }
 
         let menu = !self.wants_mouse_capture();
@@ -2278,18 +2295,20 @@ impl WebClientState {
                         self.console_ui.toggle();
                     }
                     EngineAction::ToggleMenu => {
+                        // These pages close, and the same key press opens the game menu.
+                        let had_page = self.motd_ui.open || self.buy_team_class_ui.is_open();
                         if self.console_ui.open {
                             self.console_ui.open = false;
-                        } else if self.motd_ui.open {
-                            self.motd_ui.open = false;
                         } else if self.buy_grid_open() {
                             self.buy_team_class_ui.grid_step_back();
                             if !self.buy_team_class_ui.is_open() {
                                 self.clear_vgui_menu();
                             }
-                        } else if self.buy_team_class_ui.is_open() {
+                        } else if had_page && !self.menu_ui.visible {
+                            self.motd_ui.close(None);
                             self.buy_team_class_ui.close();
                             self.clear_vgui_menu();
+                            self.menu_ui.visible = self.is_session_active();
                         } else if self.command_menu_ui.open {
                             self.command_menu_ui.set_open(false);
                         } else if self.player_list_ui.open {
@@ -2549,9 +2568,6 @@ impl WebClientState {
                         if let Some(hud) = session_hud_mut(&mut self.session) {
                             self.spectator_ui.show_menu(visible != 0, hud, slot);
                         }
-                    }
-                    EngineAction::ShowBriefing => {
-                        self.motd_ui.open = true;
                     }
                     EngineAction::ForceCenterView => {
                         self.camera.pitch_deg = 0.0;
@@ -2887,11 +2903,6 @@ impl WebClientState {
         let suit = self.suit_volume();
         for cmd in cmds {
             match classify_shell_command(&cmd) {
-                Some(ShellStuffAction::CloseMenu) => {
-                    self.buy_team_class_ui.close();
-                    self.clear_vgui_menu();
-                    self.clear_text_menu();
-                }
                 Some(ShellStuffAction::PlaySound(sample)) => {
                     self.push_2d_event(sample, master, PITCH_NORM, 0, 0, 0.0);
                 }
@@ -3765,7 +3776,6 @@ impl WebClientState {
         let mute_enemy = self.cvars.get_bool("cl_mute_enemy_team");
         let feed_life = f64::from(finite_or(self.cvars.get_f32("hud_deathnotice_time"), 6.0));
         let chat_life = f64::from(finite_or(self.cvars.get_f32("hud_saytext_time"), 5.0));
-        let in_game = self.is_in_game();
         let local_slot1 = self.local_slot().map(|s| s + 1);
         let named = |hud: &HudState| {
             !hud.chat.is_empty() || hud.text.iter().any(|l| l.dest == 5) || !hud.deaths.is_empty()
@@ -3910,11 +3920,6 @@ impl WebClientState {
         } else {
             self.hud_deaths.retain(|(_, t)| now - *t <= feed_life);
         }
-
-        // Every whole MOTD opens the window.
-        if in_game && std::mem::take(&mut hud.motd_arrived) {
-            self.motd_ui.open = true;
-        }
     }
 
     fn play_ui_sound(&mut self, path: &str) {
@@ -3930,13 +3935,50 @@ impl WebClientState {
             .unwrap_or(true)
     }
 
+    /// The scoreboard takes the place of the server's window while its key is held.
+    fn server_window_hidden(&self) -> bool {
+        self.scores_over_window && self.input.keys.active_actions.contains("showscores")
+    }
+
+    /// A window of the server is in the picture: a menu, the message of the day or a text.
+    fn server_window_open(&self) -> bool {
+        (self.motd_ui.open || self.buy_team_class_ui.is_open())
+            && !self.menu_ui.visible
+            && !self.server_window_hidden()
+    }
+
+    fn server_window_takes_key(&mut self, key_name: &str) -> bool {
+        let bind = self.cvars.bind_for_key(key_name);
+        match window_key(&self.motd_ui, &self.buy_team_class_ui, key_name, bind) {
+            None => return false,
+            Some(WindowKey::Nothing) => {}
+            Some(WindowKey::Scores) => {
+                if !self.scoreboard_toggled && !self.is_intermission() {
+                    self.scores_over_window = true;
+                    self.input.keys.flow.key(key_name, true, false);
+                    let actions = self.cvars.handle_key_bind(key_name, true);
+                    self.process_actions(actions);
+                }
+            }
+            Some(WindowKey::Command(command)) => {
+                self.send_stringcmd(&engine_forward(command));
+                self.buy_team_class_ui.close();
+                self.clear_vgui_menu();
+            }
+        }
+        true
+    }
+
     fn buy_menu_on_top(&self) -> bool {
-        self.buy_team_class_ui.is_open()
+        self.buy_team_class_ui.is_open() && !self.motd_ui.open && self.server_window_has_keys()
+    }
+
+    /// Nothing covers the window of the server, so it has the keys.
+    fn server_window_has_keys(&self) -> bool {
+        self.server_window_open()
             && !self.console_ui.open
             && !self.chat_ui.open
             && !self.options_ui.open
-            && !self.menu_ui.visible
-            && !self.motd_ui.open
             && !self.player_list_ui.open
             && !self.demo_player_ui.open
             && !self.password_ui.open
@@ -3975,27 +4017,23 @@ impl WebClientState {
     }
 
     fn sync_vgui_menu_state(&mut self) {
-        let use_vgui = self.cvars.get_bool("_vgui_menus");
-        if !use_vgui {
-            self.buy_team_class_ui.close();
+        self.scores_over_window = self.server_window_hidden();
+        if !self.is_in_game() {
             return;
         }
-        let active = self
-            .with_hud(|h| {
-                h.vgui_menu
-                    .as_ref()
-                    .filter(|v| !v.multipart && v.keys != 0)
-                    .cloned()
-            })
-            .flatten();
-        if let Some(vm) = active
-            && let Some(kind) = VguiMenuKind::from_vgui_menu_id(vm.menu_id, &vm.name)
-        {
-            let is_ct = self.local_is_ct();
-            if kind.is_buy() && !self.buy_team_class_ui.is_open() {
+        let map = self.loaded_map.clone().unwrap_or_default();
+        let ctx = ServerWindowCtx {
+            vfs: self.vfs.as_ref(),
+            loc: self.loc.as_ref(),
+            map: &map,
+            is_ct: self.local_is_ct(),
+            vgui_menus: self.cvars.get_bool("_vgui_menus"),
+        };
+        if let Some(hud) = session_hud_mut(&mut self.session) {
+            let menus = &mut self.buy_team_class_ui;
+            if follow_server_windows(hud, &mut self.motd_ui, menus, &ctx) {
                 self.hud_center = None;
             }
-            self.buy_team_class_ui.open_kind(kind, is_ct);
         }
     }
 
@@ -4028,9 +4066,6 @@ impl WebClientState {
 
     fn dispatch_command(&mut self, cmd: &str) {
         if cmd == "invnext" || cmd == "invprev" {
-            if self.buy_team_class_ui.is_open() {
-                return;
-            }
             let forward = cmd == "invnext";
             let fastswitch = self.cvars.get_f32("hud_fastswitch");
             if let Some(step) =
@@ -4041,13 +4076,8 @@ impl WebClientState {
             return;
         }
         if let Some(digit) = parse_slot_cmd(cmd) {
-            if self.buy_grid_open() {
-                return;
-            }
-            if self.buy_team_class_ui.is_open() {
-                self.handle_vgui_menu_digit(digit);
-                return;
-            }
+            // The windows of the server never see these commands (client.dll 0x1002d900): they
+            // take the number keys themselves.
             let menu_open = self
                 .with_hud(|h| {
                     h.menu
@@ -4145,13 +4175,10 @@ impl WebClientState {
         }
     }
 
+    /// The open window closes, and the next one opens.
     fn clear_vgui_menu(&mut self) {
-        match &mut self.session {
-            SessionMode::Idle => {}
-            SessionMode::Local { game } => {
-                game.connection_mut().fx_mut().hud.vgui_menu = None;
-            }
-            SessionMode::Remote { conn, .. } => conn.fx_mut().hud.vgui_menu = None,
+        if let Some(hud) = session_hud_mut(&mut self.session) {
+            hud.close_vgui_menu();
         }
     }
 
@@ -4879,14 +4906,10 @@ impl WebClientState {
                 t_score,
                 sb_health,
                 sb_money,
-                motd_raw,
             ) = self
                 .with_hud(|h| {
-                    let active_vgui = h
-                        .vgui_menu
-                        .as_ref()
-                        .filter(|v| !v.multipart && v.keys != 0)
-                        .cloned();
+                    let menu = h.vgui_menu.as_ref();
+                    let active_vgui = menu.filter(|m| !MotdVguiUi::shows(m.menu_id)).cloned();
                     let styled_menu = h
                         .menu
                         .as_ref()
@@ -4931,7 +4954,6 @@ impl WebClientState {
                             BTreeMap::new(),
                         )
                     };
-                    let motd = self.motd_ui.open.then(|| h.motd.clone());
                     let hostname = if show_scores || self.motd_ui.open {
                         h.server_name.clone()
                     } else {
@@ -4956,7 +4978,6 @@ impl WebClientState {
                         t_s,
                         hp,
                         acct,
-                        motd,
                     )
                 })
                 .unwrap_or_else(|| {
@@ -4979,7 +5000,6 @@ impl WebClientState {
                         0,
                         BTreeMap::new(),
                         BTreeMap::new(),
-                        None,
                     )
                 });
 
@@ -5031,10 +5051,9 @@ impl WebClientState {
             let center = center.as_deref();
 
             // The bars are filled before the HUD is drawn: their hint is in the same picture.
-            let modal_menu_open = self.motd_ui.open
-                || self.buy_team_class_ui.active_res.is_some()
-                || styled_menu_now.is_some()
-                || fallback_vgui_lines.is_some();
+            let server_window_open = self.server_window_open();
+            let modal_menu_open =
+                server_window_open || styled_menu_now.is_some() || fallback_vgui_lines.is_some();
             if observer_mode != 0 {
                 self.spectator_ui.mode = SpectatorMode::from_i32(observer_mode);
             }
@@ -5086,7 +5105,7 @@ impl WebClientState {
                     observer_mode,
                     spectator_bars: watching,
                     scoreboard_open: show_scores,
-                    window_open: self.motd_ui.open || self.buy_team_class_ui.is_open(),
+                    window_open: server_window_open,
                     local_team: local_team_owned.as_deref(),
                     local_number: self.local_slot().map_or(0, |s| s.saturating_add(1)),
                     ..Default::default()
@@ -5425,20 +5444,20 @@ impl WebClientState {
                         .show(ctx, &mut self.vgui_rt, self.vfs.as_ref(), con_ext.con_color);
             }
 
-            if let Some(raw_motd) = &motd_raw {
+            if self.motd_ui.open && server_window_open {
                 let motd_ctx = MotdRenderCtx {
                     vfs: self.vfs.as_ref(),
                     loc: self.loc.as_ref(),
                     hostname: &hostname,
-                    raw_motd,
                 };
                 if self.motd_ui.show(ctx, &mut self.vgui_rt, &motd_ctx) {
                     motd_close = true;
                 }
             }
 
-            if !self.motd_ui.open && !motd_close && self.buy_team_class_ui.is_open() {
-                let can_cancel = if let Some(ref vm) = active_vgui_menu {
+            if !self.motd_ui.open && !motd_close && server_window_open {
+                let keys = active_vgui_menu.as_ref().filter(|menu| menu.keys != 0);
+                let can_cancel = if let Some(vm) = keys {
                     (vm.keys & (1u16 << 9)) != 0
                 } else {
                     let res = self
@@ -5489,8 +5508,10 @@ impl WebClientState {
                 &map_name,
                 Some(&self.cvars),
             );
-            if self.command_menu_ui.take_pending_briefing() {
-                self.motd_ui.open = true;
+            if self.command_menu_ui.take_pending_briefing()
+                && let Some(hud) = session_hud_mut(&mut self.session)
+            {
+                hud.show_vgui_menu(VguiMenuState::window(WINDOW_BRIEFING));
             }
         }
 
@@ -5598,7 +5619,7 @@ impl WebClientState {
             self.send_stringcmd(&format!("{cmd} \"{}\"", quote_chat(&text)));
         }
         if motd_close {
-            self.motd_ui.open = false;
+            self.motd_ui.close(session_hud_mut(&mut self.session));
         }
         if let Some(cmd) = vgui_cmd_out {
             self.send_stringcmd(&cmd);
@@ -7278,7 +7299,7 @@ mod tests {
         // 1. Allowlist accepts safe shell commands and rejects privileged/injected commands.
         assert_eq!(
             classify_shell_command(&mk("slot10", &[])),
-            Some(ShellStuffAction::CloseMenu)
+            Some(ShellStuffAction::Client("slot10".into()))
         );
         assert_eq!(
             classify_shell_command(&mk("stopsound", &[])),
@@ -7347,8 +7368,8 @@ mod tests {
             mk("stopsound", &[]),
         ]);
         assert!(
-            st.buy_team_class_ui.active_res.is_none(),
-            "slot10 stufftext must close active buy/team/class menu"
+            st.buy_team_class_ui.active_res.is_some(),
+            "a sent slot10 is the key 0 of a text menu, not of a window"
         );
         assert!(
             st.cvars
@@ -7380,16 +7401,25 @@ mod tests {
         let _ = st.start_instant_demo(0).expect("start_instant_demo");
         let _ = st.step(0.02);
         let _ = st.take_audio_events();
-        st.buy_team_class_ui.active_res = Some("resource/UI/MainBuyMenu.res".to_string());
         if let SessionMode::Local { game } = &mut st.session {
+            let hud = &mut game.connection_mut().fx_mut().hud;
+            hud.close_vgui_menus();
+            hud.show_vgui_menu(VguiMenuState::window(28));
+            hud.menu = Some(cs_clientcore::hud::MenuState {
+                keys: 1 << 9,
+                display_time: -1,
+                multipart: false,
+                text: "0. Exit".into(),
+            });
             game.connection_mut()
                 .execute_local("play radio/com_go.wav; slot10; echo live-drain-ok");
         }
         let _ = st.step(0.02);
         assert!(
-            st.buy_team_class_ui.active_res.is_none(),
+            st.with_hud(|h| h.menu.is_none()).unwrap(),
             "step() must drain slot10 from connection shell_commands"
         );
+        assert!(st.buy_team_class_ui.is_buy_menu());
         let live_evs = st.take_audio_events();
         assert!(
             live_evs.iter().any(|e| matches!(

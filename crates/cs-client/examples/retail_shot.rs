@@ -39,6 +39,7 @@ use cs_assets::mdl::{BoneEvalParams, StudioModel};
 use cs_assets::scheme::SkyboxTextures;
 use cs_client::camera::{Camera, SidePlanes};
 use cs_client::render::decal_renderer::DecalSpawn;
+use cs_client::render::fog::PictureFog;
 use cs_client::render::fx_renderer::{FxBeam, FxPoint, FxTex};
 use cs_client::render::mdl_renderer::StudioInstance;
 use cs_client::render::scene::{
@@ -680,10 +681,9 @@ fn show_dialog(
                 vfs: Some(vfs),
                 loc: Some(&loc),
                 hostname: "Half-Life",
-                raw_motd: &String::from_utf8_lossy(&raw),
             };
             let mut ui = MotdVguiUi::default();
-            ui.open = true;
+            ui.open_motd(&String::from_utf8_lossy(&raw));
             ui.show(ctx, runtime, &motd);
             return;
         }
@@ -1058,7 +1058,11 @@ fn main() {
         anisotropy: opt("--ansio", 16.0) as u16,
         msaa_samples: opt("--msaa", 4.0) as u32,
         time_sec: opt("--time", 1.0),
-        underwater: args.iter().any(|a| a == "--underwater"),
+        fog: if args.iter().any(|a| a == "--underwater") {
+            PictureFog::under_water()
+        } else {
+            PictureFog::default()
+        },
         fov_deg: opt("--fov", f32::from(scene_def.weapon.5)),
         ..RenderSettings::default()
     };
@@ -1286,7 +1290,7 @@ fn main() {
             elights: &elights,
             ..SceneDynamicData::default()
         };
-        if hud || settings.underwater {
+        if hud || settings.fog != PictureFog::default() {
             // The first frame publishes the gamma settings the HUD sheets are made with, and it finds
             // the fog of the water.
             renderer

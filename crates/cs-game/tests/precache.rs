@@ -4,8 +4,10 @@
 
 mod common;
 
-use common::{Bench, entity, stub_spawns};
+use common::{Bench, command, entity, join, run_cmd, stub_spawns};
+use cs_proto48::delta::GoldSrcUserCmd;
 use cs_proto48::messages::{ResourceEntry, SvcMessage};
+use cs_proto48::usermsg::CsUserMsg;
 
 fn resources(b: &Bench) -> Vec<ResourceEntry> {
     b.probe
@@ -141,13 +143,23 @@ fn a_metal_breakable_precaches_its_sounds_and_the_models_of_the_map() {
 }
 
 fn bench_with_briefings(map_name: &str, files: &[&str]) -> Bench {
-    let vfs = cs_vfs::Vfs::from_memory(files.iter().map(|f| (f.to_string(), b"briefing".to_vec())));
+    let files: Vec<_> = files.iter().map(|f| (*f, "briefing")).collect();
+    let world = vec![entity(&[("classname", "worldspawn")])];
+    bench_with_texts(map_name, &files, world)
+}
+
+fn bench_with_texts(
+    map_name: &str,
+    files: &[(&str, &str)],
+    entities: Vec<cs_assets::bsp::Entity>,
+) -> Bench {
+    let files = files
+        .iter()
+        .map(|(f, t)| (f.to_string(), t.as_bytes().to_vec()));
+    let vfs = cs_vfs::Vfs::from_memory(files);
     let mut game = cs_game::CsGame::new();
     game.load_motd(&vfs);
-    let map = cs_engine::ServerMap::stub_with_entities(
-        map_name,
-        vec![entity(&[("classname", "worldspawn")])],
-    );
+    let map = cs_engine::ServerMap::stub_with_entities(map_name, entities);
     let cfg = cs_engine::ServerConfig {
         max_clients: 2,
         max_edicts: 256,
@@ -165,6 +177,11 @@ fn the_map_briefing_or_the_default_one_is_precached() {
     index_of(&list, GENERIC, "maps/Test.txt");
     assert!(!list.iter().any(|r| r.filename == "maps/default.txt"));
     let b = bench_with_briefings("other", &["maps/default.txt"]);
+    index_of(&resources(&b), GENERIC, "maps/default.txt");
+    // An empty one does not count.
+    let texts = [("maps/other.txt", ""), ("maps/default.txt", "text")];
+    let world = vec![entity(&[("classname", "worldspawn")])];
+    let b = bench_with_texts("other", &texts, world);
     index_of(&resources(&b), GENERIC, "maps/default.txt");
     let b = bench_with_briefings("other", &[]);
     assert!(
@@ -189,4 +206,73 @@ fn a_breakable_defaults_to_glass_and_a_bad_material_is_wood() {
     let list = resources(&brk(&[("material", "42")]));
     index_of(&list, SOUND, "debris/bustcrate1.wav");
     index_of(&list, MODEL, "models/woodgibs.mdl");
+}
+
+/// `showbriefing` (mp.dll `0x100623ef`): the text of the map comes as a text menu in pieces of 50
+/// bytes, at most 510 of them. A fire button (`0x1009c649`) or the next life (`0x100a0584`) takes
+/// it away.
+#[test]
+fn the_briefing_command_shows_the_text_of_the_map_until_a_fire_button_is_pressed() {
+    let menus = |b: &Bench| -> Vec<(u16, i8, bool, String)> {
+        let menu = |m| match m {
+            CsUserMsg::ShowMenu {
+                keys_bitmask,
+                display_time,
+                multipart,
+                text,
+            } => Some((keys_bitmask, display_time, multipart, text)),
+            _ => None,
+        };
+        b.messages().into_iter().filter_map(menu).collect()
+    };
+    let press = |b: &mut Bench, buttons: u16| {
+        b.run(move |game, eng| {
+            let cmd = GoldSrcUserCmd {
+                msec: 10,
+                buttons,
+                ..Default::default()
+            };
+            run_cmd(game, eng, 0, &cmd, 0);
+        });
+        b.step(10);
+    };
+    let text = "0123456789".repeat(12) + "end";
+    let texts = [("maps/test.txt", text.as_str())];
+    let world = || {
+        let mut all = vec![entity(&[("classname", "worldspawn")])];
+        all.extend(stub_spawns());
+        all
+    };
+    let mut b = bench_with_texts("test", &texts, world());
+    b.probe.clear_messages();
+    command(&mut b, 0, "showbriefing");
+    b.step(10);
+    assert_eq!(menus(&b), [], "without a team there is nothing");
+    join(&mut b, 0, 2, 1);
+    b.step(20);
+    b.probe.clear_messages();
+    command(&mut b, 0, "showbriefing");
+    b.step(10);
+    let piece = |from: usize, to: usize| (0xffff, -1, to - from == 50, text[from..to].to_string());
+    assert_eq!(menus(&b), [piece(0, 50), piece(50, 100), piece(100, 123)]);
+    b.probe.clear_messages();
+    let closed = (0, 0, false, String::new());
+    b.step(10);
+    assert_eq!(menus(&b), []);
+    press(&mut b, 1 << 11);
+    assert_eq!(menus(&b), std::slice::from_ref(&closed));
+    press(&mut b, 1);
+    assert_eq!(menus(&b), [closed], "it is closed only once");
+
+    let long = "x".repeat(600);
+    let mut b = bench_with_texts("test", &[("maps/test.txt", &long)], world());
+    join(&mut b, 0, 2, 1);
+    b.step(20);
+    b.probe.clear_messages();
+    command(&mut b, 0, "showbriefing");
+    b.step(10);
+    let sizes: Vec<_> = menus(&b).iter().map(|m| (m.2, m.3.len())).collect();
+    let mut expected = vec![(true, 50); 10];
+    expected.push((false, 10));
+    assert_eq!(sizes, expected);
 }

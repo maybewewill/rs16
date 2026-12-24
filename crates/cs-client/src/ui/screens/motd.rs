@@ -3,6 +3,7 @@
 
 use cs_assets::scheme::LocalizationTable;
 use cs_assets::vgui_res::{ControlKind, TextAlignment, VguiCoordMode};
+use cs_clientcore::hud::HudState;
 use cs_vfs::Vfs;
 use egui::{Color32, Key, Pos2, Rect, ScrollArea, Vec2};
 
@@ -53,22 +54,108 @@ mod gap_282_tests {
     }
 }
 
+/// The windows of `VGUIMenu` that are not menus.
+pub const WINDOW_BRIEFING: u8 = 4;
+pub const WINDOW_MOTD: u8 = 5;
+pub const WINDOW_SPECTATOR_HELP: u8 = 9;
+
 pub struct MotdRenderCtx<'a> {
     pub vfs: Option<&'a Vfs>,
     pub loc: Option<&'a LocalizationTable>,
     pub hostname: &'a str,
-    pub raw_motd: &'a str,
 }
 
 #[derive(Default)]
 pub struct MotdVguiUi {
     pub open: bool,
-    last_raw: String,
+    /// The number of the server's window that is shown.
+    number: Option<u8>,
+    /// The window shows this text instead of the message of the day.
+    text: Option<String>,
+    scroll_y: f32,
     parsed: HtmlDoc,
     pub last_clicked_url: Option<String>,
 }
 
 impl MotdVguiUi {
+    /// Opens the window with the message of the day `raw`. One that comes while the window is open
+    /// is not shown.
+    pub fn open_motd(&mut self, raw: &str) {
+        self.open = true;
+        self.text = None;
+        self.parsed = parse_html_doc(raw);
+    }
+
+    /// Opens the plain window with `text`, a translation name or the text itself.
+    pub fn open_text(&mut self, text: &str, loc: Option<&LocalizationTable>) {
+        let text = match loc {
+            Some(l) if text.starts_with('#') => l.resolve(text),
+            _ => text,
+        };
+        self.open = true;
+        self.text = Some(text.to_string());
+        self.scroll_y = 0.0;
+    }
+
+    /// The help for spectators (client.dll `0x10058320`).
+    pub fn open_spectator_help(&mut self, loc: Option<&LocalizationTable>) {
+        self.open_text("#Spec_Help_Text", loc);
+    }
+
+    /// The briefing of the map (`!MAPBRIEFING` of the command menu); without a text it is empty.
+    pub fn open_briefing(&mut self, vfs: Option<&Vfs>, map: &str) {
+        let text = vfs.and_then(|v| cs_assets::scheme::load_map_briefing(v, map));
+        self.open_text(&text.unwrap_or_default(), None);
+    }
+
+    /// The numbers of `VGUIMenu` this window is for (client.dll `0x100aa640`).
+    pub fn shows(number: u8) -> bool {
+        matches!(
+            number,
+            WINDOW_BRIEFING | WINDOW_MOTD | WINDOW_SPECTATOR_HELP
+        )
+    }
+
+    /// Shows what the HUD's open window is, when it is one of these.
+    pub(super) fn follow(
+        &mut self,
+        hud: &HudState,
+        vfs: Option<&Vfs>,
+        loc: Option<&LocalizationTable>,
+        map: &str,
+    ) {
+        let number = (hud.vgui_menu.as_ref())
+            .map(|menu| menu.menu_id)
+            .filter(|n| Self::shows(*n));
+        if self.number == number {
+            return;
+        }
+        match number {
+            Some(WINDOW_BRIEFING) => self.open_briefing(vfs, map),
+            Some(WINDOW_MOTD) => self.open_motd(&hud.motd),
+            Some(_) => self.open_spectator_help(loc),
+            None => self.open = false,
+        }
+        self.number = number;
+    }
+
+    /// Closes the window; the next one of the HUD's opens.
+    pub fn close(&mut self, hud: Option<&mut HudState>) {
+        self.open = false;
+        let number = self.number.take();
+        if let Some(hud) = hud
+            && number.is_some()
+            && hud.vgui_menu.as_ref().map(|menu| menu.menu_id) == number
+        {
+            hud.close_vgui_menu();
+        }
+    }
+
+    /// The text of the plain window, when that is the one that is open.
+    pub fn plain_text(&self) -> Option<&str> {
+        self.text.as_deref().filter(|_| self.open)
+    }
+
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -78,13 +165,16 @@ impl MotdVguiUi {
         if !self.open {
             return false;
         }
+        if let Some(text) = &self.text {
+            let scroll_y = &mut self.scroll_y;
+            let answered =
+                super::text_window::show_text_window(ctx, runtime, m.vfs, m.loc, text, scroll_y);
+            self.open = !answered;
+            return answered;
+        }
         if let Some(v) = m.vfs {
             runtime.load_res(v, "resource/UI/MOTD.res");
             runtime.load_res(v, "resource/UI/BackgroundPanel.res");
-        }
-        if m.raw_motd != self.last_raw {
-            self.last_raw = m.raw_motd.to_string();
-            self.parsed = parse_html_doc(m.raw_motd);
         }
 
         modal_backdrop(ctx, "cs16_motd_backdrop");

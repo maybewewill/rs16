@@ -52,11 +52,11 @@ pub fn decode_signed_beam_attachment(raw: i32) -> (u16, u8) {
 
 /// Where an endpoint `(entity, attachment)` is: an attachment `1..=4` of a posed model
 /// (`attach`), or for attachment `0` the entity origin, except for the local player whose
-/// attachment `0` is the view origin (`dword_11282B68`, `sub_101EA7B0`).
+/// attachment `0` is its predicted origin (`cl.simorg`, `0x11282b68`, read by `0x101ea7b0`).
 pub fn beam_endpoint(
     positions: &[Option<Vec3>],
     local_entity: Option<u16>,
-    view_origin: Vec3,
+    own_origin: Vec3,
     entity: u16,
     attachment: u8,
     attach: &mut dyn FnMut(u16, u8) -> Option<Vec3>,
@@ -64,7 +64,7 @@ pub fn beam_endpoint(
     let origin = positions.get(usize::from(entity)).copied().flatten();
     if attachment == 0 {
         if Some(entity) == local_entity {
-            return Some(view_origin);
+            return Some(own_origin);
         }
         return origin;
     }
@@ -282,17 +282,17 @@ mod tests {
     }
 
     #[test]
-    fn gap_152_attachment_zero_of_the_local_player_is_the_view_origin() {
+    fn gap_152_attachment_zero_of_the_local_player_is_its_predicted_origin() {
         let pos = positions();
         let mut none = |_: u16, _: u8| None;
-        // Entity 9 is the local player: attachment 0 = view origin, other entities = origin.
+        // Entity 9 is the local player: attachment 0 = predicted origin, others = their origin.
         let v = Vec3::new(0.0, 0.0, 64.0);
         assert_eq!(beam_endpoint(&pos, Some(9), v, 9, 0, &mut none), Some(v));
         assert_eq!(
             beam_endpoint(&pos, Some(9), v, 3, 0, &mut none),
             Some(Vec3::new(100.0, 0.0, 0.0))
         );
-        // An attachment of the local player is its posed attachment, not the view origin.
+        // An attachment of the local player is its posed attachment.
         let mut att = |_: u16, _: u8| Some(Vec3::splat(1.0));
         assert_eq!(
             beam_endpoint(&pos, Some(9), v, 9, 1, &mut att),

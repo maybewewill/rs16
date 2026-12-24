@@ -182,6 +182,10 @@ pub struct MdlVertexRef {
     pub bone: u8,
     pub norm_bone: u8,
     pub uv: [f32; 2],
+    /// The normal the vertex is first drawn with in its submodel, in file order. A glow shell
+    /// takes it for every corner the vertex has a part in.
+    pub first_normal: Vec3,
+    pub first_norm_bone: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +199,10 @@ pub struct MdlMesh {
 pub struct MdlSubModel {
     pub name: String,
     pub meshes: Vec<MdlMesh>,
+    /// Normal number 0 and its bone. An additive entity (`kRenderTransAdd`) reflects with it
+    /// everywhere (`R_StudioDrawPoints`, `hw.dll` `0x101f4b60`).
+    pub normal_zero: Vec3,
+    pub normal_zero_bone: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -714,6 +722,7 @@ impl StudioModel {
                     norm_bones.push(data.get(norm_info_idx + n).copied().unwrap_or(0));
                 }
 
+                let mut first_norms = vec![None; num_verts];
                 let mut meshes = Vec::with_capacity(num_mesh);
                 for mi in 0..num_mesh {
                     let me_base = mesh_index + mi * 20;
@@ -738,6 +747,7 @@ impl StudioModel {
                         &vert_bones,
                         &norms,
                         &norm_bones,
+                        &mut first_norms,
                         inv_w,
                         inv_h,
                         &mut budget,
@@ -752,6 +762,8 @@ impl StudioModel {
                 submodels.push(MdlSubModel {
                     name: m_name,
                     meshes,
+                    normal_zero: norms.first().copied().unwrap_or(Vec3::Z),
+                    normal_zero_bone: norm_bones.first().copied().unwrap_or(0),
                 });
             }
 
@@ -1458,6 +1470,7 @@ fn decode_mesh_tristrips(
     vert_bones: &[u8],
     norms: &[Vec3],
     norm_bones: &[u8],
+    first_norms: &mut [Option<usize>],
     inv_w: f32,
     inv_h: f32,
     budget: &mut DecodeBudget,
@@ -1490,12 +1503,18 @@ fn decode_mesh_tristrips(
 
             let bone = vert_bones.get(v_idx).copied().unwrap_or(0);
             let norm_bone = norm_bones.get(n_idx).copied().unwrap_or(bone);
+            let first = match first_norms.get_mut(v_idx) {
+                Some(first) => *first.get_or_insert(n_idx),
+                None => n_idx,
+            };
             strip.push(MdlVertexRef {
                 pos: verts.get(v_idx).copied().unwrap_or(Vec3::ZERO),
                 normal: norms.get(n_idx).copied().unwrap_or(Vec3::Z),
                 bone,
                 norm_bone,
                 uv: [s * inv_w, t * inv_h],
+                first_normal: norms.get(first).copied().unwrap_or(Vec3::Z),
+                first_norm_bone: norm_bones.get(first).copied().unwrap_or(bone),
             });
         }
 
@@ -2437,6 +2456,48 @@ mod tests {
     }
 
     #[test]
+    fn a_vertex_keeps_the_normal_it_is_first_drawn_with() {
+        // Two strips of a submodel: the second draws vertex 1 with another normal.
+        let strip = |corners: [(i16, i16); 3]| {
+            let mut data = 3i16.to_le_bytes().to_vec();
+            for (vert, norm) in corners {
+                for value in [vert, norm, 0, 0] {
+                    data.extend(value.to_le_bytes());
+                }
+            }
+            data.extend([0, 0]);
+            data
+        };
+        let verts = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
+        let norms = [Vec3::X, Vec3::Y, Vec3::Z];
+        let mut first = vec![None; verts.len()];
+        let mut decode = |corners| {
+            decode_mesh_tristrips(
+                &strip(corners),
+                0,
+                &verts,
+                &[0; 4],
+                &norms,
+                &[5, 6, 7],
+                &mut first,
+                1.0,
+                1.0,
+                &mut DecodeBudget::default(),
+            )
+            .unwrap()
+        };
+        let one = decode([(0, 0), (1, 1), (2, 0)]);
+        assert!(one.iter().all(|v| v.first_normal == v.normal));
+        let two = decode([(1, 2), (3, 2), (2, 1)]);
+        let seen = |pos: Vec3| two.iter().find(|v| v.pos == pos).unwrap();
+        let moved = seen(Vec3::X);
+        assert_eq!((moved.normal, moved.norm_bone), (Vec3::Z, 7));
+        assert_eq!((moved.first_normal, moved.first_norm_bone), (Vec3::Y, 6));
+        assert_eq!(seen(Vec3::Z).first_normal, Vec3::Z);
+        assert_eq!(seen(Vec3::Y).first_normal, Vec3::X);
+    }
+
+    #[test]
     fn gap_245_remap_uses_mesh_skinref_not_texture_index() {
         let vert = MdlVertexRef {
             pos: Vec3::ZERO,
@@ -2444,6 +2505,8 @@ mod tests {
             bone: 0,
             norm_bone: 0,
             uv: [1.0, 1.0],
+            first_normal: Vec3::Z,
+            first_norm_bone: 0,
         };
         // Parse left texture_index == skinref (no textures yet); family 0 maps skinref 1 -> tex 2.
         // A stale texture_index of 0 must not be used for the lookup.
@@ -2451,6 +2514,8 @@ mod tests {
             name: "b".into(),
             submodels: vec![MdlSubModel {
                 name: "s".into(),
+                normal_zero: Vec3::Z,
+                normal_zero_bone: 0,
                 meshes: vec![MdlMesh {
                     texture_index: 0,
                     skinref: 1,

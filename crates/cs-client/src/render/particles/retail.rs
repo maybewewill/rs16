@@ -4,7 +4,7 @@
 //! drops what has died, draws what is left, and only then moves it, so a particle is seen once
 //! exactly where it was made (build 10210, `hw.dll` `0x101ebd80` and `0x101ef930`).
 
-use cs_clientcore::tempents::{FxRandom, ParticleEffect};
+use cs_clientcore::tempents::{FxRandom, ParticleEffect, goldsrc_palette_rgb};
 use glam::Vec3;
 
 use super::TracerParams;
@@ -131,6 +131,34 @@ pub struct RetailParticles {
     /// For each dot of a bright field where it sits on the ball and how fast its yaw and its pitch
     /// turn, in radians a second. Made with the first field.
     field: Vec<(Vec3, [f32; 2])>,
+    /// The game's palette, for [`nearest_color`].
+    pub palette: Vec<[u8; 3]>,
+}
+
+/// Every side of a box as four of its corners (`hw.dll` `0x1031be18`): bit 0 takes x of the first
+/// point, bit 1 y and bit 2 z.
+const BOX_SIDES: [[usize; 4]; 6] = [
+    [0, 4, 6, 2],
+    [0, 1, 5, 4],
+    [0, 2, 3, 1],
+    [7, 5, 1, 3],
+    [7, 3, 2, 6],
+    [7, 6, 4, 5],
+];
+
+/// The first colour of the palette that comes nearest (`hw.dll` `0x101ee260`).
+fn nearest_color(palette: &[[u8; 3]], color: [u8; 3]) -> u8 {
+    let mut best = (999_999.0, 0);
+    for index in 0..=255u8 {
+        let entry = palette.get(usize::from(index)).copied();
+        let entry = entry.unwrap_or_else(|| goldsrc_palette_rgb(index));
+        let [r, g, b] = [0, 1, 2].map(|i| f32::from(color[i]) - f32::from(entry[i]));
+        let far = r * 0.3 * r + g * 0.5 * g + b * 0.2 * b;
+        if far < best.0 {
+            best = (far, index);
+        }
+    }
+    best.1
 }
 
 /// The directions of the dots of a bright field (`hw.dll` `0x1031e3d0`): the corners of an
@@ -337,8 +365,55 @@ impl RetailParticles {
                 }
             }
             ParticleEffect::SmokeTrail { start, end } => self.smoke_trail(now, start, end, rng),
-            // Debug lines, not particles: `ParticleSystem` draws them.
-            ParticleEffect::Line { .. } | ParticleEffect::Box { .. } => {}
+            ParticleEffect::Line {
+                start,
+                end,
+                life,
+                color,
+            } => {
+                let color = nearest_color(&self.palette, color);
+                self.dotted_line(start, end, color, now + f64::from(life));
+            }
+            ParticleEffect::Box {
+                min,
+                max,
+                life,
+                color,
+            } => {
+                let color = nearest_color(&self.palette, color);
+                let corner = |i: usize| {
+                    Vec3::new(
+                        if i & 1 != 0 { min.x } else { max.x },
+                        if i & 2 != 0 { min.y } else { max.y },
+                        if i & 4 != 0 { min.z } else { max.z },
+                    )
+                };
+                for [a, b, c, d] in BOX_SIDES {
+                    for (from, to) in [(b, a), (a, d), (d, c), (c, b)] {
+                        self.dotted_line(corner(from), corner(to), color, now + f64::from(life));
+                    }
+                }
+            }
+        }
+    }
+
+    /// A grain every two units (`R_ParticleLine`, `hw.dll` `0x101e1db0`).
+    fn dotted_line(&mut self, start: Vec3, end: Vec3, color: u8, die: f64) {
+        let length = (end - start).length();
+        let way = (end - start).normalize_or_zero();
+        let mut at = 0.0;
+        while at <= length {
+            if !self.dot(Dot {
+                origin: start + way * at,
+                velocity: Vec3::ZERO,
+                color,
+                ramp: 0.0,
+                die,
+                kind: DotKind::Static,
+            }) {
+                break;
+            }
+            at += 2.0;
         }
     }
 
@@ -902,6 +977,44 @@ mod tests {
 
     const DT: f32 = 0.01;
     const GRAVITY: f32 = 800.0;
+
+    #[test]
+    fn lines_and_boxes_are_rows_of_grains_in_the_nearest_colour_of_the_palette() {
+        let mut rig = Rig::new();
+        rig.particles.palette = vec![[0, 0, 0]; 256];
+        rig.particles.palette[9] = [250, 40, 40];
+        rig.spawn(
+            ParticleEffect::Line {
+                start: Vec3::ZERO,
+                end: Vec3::X * 5.0,
+                life: 0.8,
+                color: [255, 48, 40],
+            },
+            Vec3::ZERO,
+        );
+        let at: Vec<f32> = rig.particles.dots.iter().map(|d| d.origin.x).collect();
+        assert_eq!(at, [0.0, 2.0, 4.0]);
+        let dot = rig.particles.dots[0];
+        assert_eq!((dot.color, dot.kind), (9, DotKind::Static));
+        assert!((dot.die - 1.8).abs() < 1e-6);
+
+        // Every edge belongs to two sides and is drawn for both.
+        let mut rig = Rig::new();
+        rig.spawn(
+            ParticleEffect::Box {
+                min: Vec3::ZERO,
+                max: Vec3::splat(4.0),
+                life: 1.0,
+                color: [0, 255, 255],
+            },
+            Vec3::ZERO,
+        );
+        assert_eq!(rig.particles.dots.len(), 24 * 3);
+        for d in &rig.particles.dots {
+            let on_edge = d.origin.to_array().map(|v| v == 0.0 || v == 4.0);
+            assert!(on_edge.iter().filter(|&&e| e).count() >= 2, "{d:?}");
+        }
+    }
 
     struct Rig {
         particles: RetailParticles,

@@ -27,6 +27,12 @@ impl WebClientState {
                 }
                 String::new()
             }
+            "spec_help" => {
+                if let Some(hud) = session_hud_mut(&mut self.session) {
+                    hud.show_vgui_menu(VguiMenuState::window(WINDOW_SPECTATOR_HELP));
+                }
+                String::new()
+            }
             "fullserverinfo" => {
                 if let [info] = args {
                     match &mut self.session {

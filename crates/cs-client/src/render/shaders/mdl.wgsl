@@ -1,17 +1,18 @@
 struct MdlUniforms {
     view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,          // xyz = world camera position, w = texture level offset (`lighting::lod_bias`)
-    cam_right: vec4<f32>,           // xyz = camera right basis (for chrome)
-    cam_up: vec4<f32>,              // xyz = camera up basis (for chrome)
+    cam_right: vec4<f32>,           // xyz = camera right basis (for chrome), w = 32 / width of the mesh's skin
+    cam_up: vec4<f32>,              // xyz = camera up basis (for chrome), w = 32 / height of the mesh's skin
     fog_color_density: vec4<f32>,   // rgb = fog color, w = fog density
     gamma_params: vec4<f32>,        // x = gamma, y = texgamma, z = brightness, w = software_mode
     light_color: vec4<f32>,         // rgb = normalized entity lightcolor, a = alpha_test_flag
     render_color: vec4<f32>,        // rgb = entity rendercolor, a = entity blend/alpha
-    flags_params: vec4<f32>,        // x = ent_mode (0=Normal,1=TransColor,2=TransAdd,3=TransAlpha,4=Blend,5=GlowShell,6=XRay), y = tex_flags, z = shell_offset, w = what entity lights multiply Y of a bone-space normal with
+    flags_params: vec4<f32>,        // x = ent_mode (0=Normal,2=TransAdd,3=TransAlpha,4=Blend,5=GlowShell,6=XRay), y = tex_flags, z = shell_offset, w = what entity lights multiply Y of a bone-space normal with
     studio_light_vec: vec4<f32>,    // xyz = plightvec (normalized), w = ambientlight
     studio_light_params: vec4<f32>, // x = shadelight, yzw = glow-shell chrome origin (world)
     elight_pos: array<vec4<f32>, 3>, // xyz = entity light origin (world), w = radius^2
     elight_col: array<vec4<f32>, 3>, // xyz = linear colour 0..1023, w = slot used
+    chrome_normal: vec4<f32>,       // xyz = the one normal chrome takes for every vertex, w = its bone + 1 (0 = each its own)
 };
 
 // Packed GoldSrc gamma tables, 1024 entries each (2 x u16 per u32 -> 128 vec4<u32> = 2,048 bytes):
@@ -182,15 +183,20 @@ fn apply_elights(color: vec3<f32>, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
     var out: VsOut;
-    let skinned_pos = skin_point(in.pos_bone, in.position);
     let n = normalize_or_zero(skin_vector(in.norm_bone, in.normal));
-    let wp = skinned_pos + n * u.flags_params.z;
+    // The glow shell pushes the vertex out before its bone moves it (offset 0 otherwise).
+    let wp = skin_point(in.pos_bone, in.position + in.normal * u.flags_params.z);
     out.clip_pos = u.view_proj * vec4<f32>(wp, 1.0);
     out.normal = n;
     let tex_flags = u32(u.flags_params.y + 0.5);
     let lv = r_studio_lighting(tex_flags, n);
     out.color = u.light_color.rgb * lv;
-    let is_shell = i32(u.flags_params.x + 0.5) == 5;
+    let ent_mode = i32(u.flags_params.x + 0.5);
+    if ent_mode == 2 {
+        // `kRenderTransAdd`: the amount takes the place of the light.
+        out.color = vec3<f32>(u.render_color.a);
+    }
+    let is_shell = ent_mode == 5;
     // `sub_101F4B60` runs the elight routine on chrome and plain meshes alike; only the glow
     // shell (its own chrome pass at constant colour) skips it.
     if !is_shell {
@@ -203,7 +209,13 @@ fn vs_main(in: VsIn) -> VsOut {
         // `(camera_pos - bone_origin)` so chrome highlights shift per bone. A glow shell
         // (`kRenderFxGlowShell`) forces the chrome mapping and replaces the viewer with a far
         // chrome origin that circles the model at `r_glowshellfreq`.
-        let b_org = bone_origin(in.norm_bone);
+        var chrome_bone = in.norm_bone;
+        var chrome_n = n;
+        if u.chrome_normal.w > 0.5 {
+            chrome_bone = u32(u.chrome_normal.w - 0.5);
+            chrome_n = normalize_or_zero(skin_vector(chrome_bone, u.chrome_normal.xyz));
+        }
+        let b_org = bone_origin(chrome_bone);
         let chrome_from = select(u.camera_pos.xyz, u.studio_light_params.yzw, is_shell);
         let to_cam = normalize_or_zero(chrome_from - b_org);
         var chrome_up = normalize_or_zero(cross(to_cam, u.cam_right.xyz));
@@ -214,8 +226,8 @@ fn vs_main(in: VsIn) -> VsOut {
         if dot(chrome_right, chrome_right) < 1e-6 {
             chrome_right = u.cam_right.xyz;
         }
-        let cu = dot(n, chrome_right) * 0.5 + 0.5;
-        let cv = -dot(n, chrome_up) * 0.5 + 0.5;
+        let cu = (1.0 + dot(chrome_n, chrome_right)) * u.cam_right.w;
+        let cv = (1.0 - dot(chrome_n, chrome_up)) * u.cam_up.w;
         out.uv = vec2<f32>(cu, cv);
     } else {
         out.uv = in.uv;
@@ -273,17 +285,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         lit = albedo.rgb * u.render_color.rgb;
         alpha = u.render_color.a;
     } else if ent_mode == 2 {
-        // `kRenderTransAdd`: every light value is the render amount, so the result is texture *
-        // amt blended additively; `render_color.a` carries amt.
-        lit = albedo.rgb;
-        alpha = u.render_color.a;
+        // `kRenderTransAdd`: texture * (amount + entity lights) added at full strength
+        // (`glBlendFunc(GL_ONE, GL_ONE)`).
+        alpha = 1.0;
     } else if (tex_flags & TEX_FLAG_ADDITIVE) != 0u {
         // `STUDIO_NF_ADDITIVE` mesh of an opaque model: lit texture, `glBlendFunc(GL_ONE, GL_ONE)`.
         alpha = u.render_color.a;
-    } else if ent_mode == 1 {
-        // `kRenderTransColor`: `GL_ALPHA` texture environment, so the texture contributes only its
-        // alpha; the colour is the render colour lit by the studio light, blended by amt * alpha.
-        lit = u.render_color.rgb * total_light;
     }
 
     var final_rgb = clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0));

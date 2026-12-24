@@ -244,7 +244,7 @@ fn playground_four_starter_templates_hot_reload_under_5ms_and_run_in_instant_dem
     }
 
     // 7. Verify both `player.hud(...)` (TE_TEXTMESSAGE) and `player.dhud(...)` (SVC_DIRECTOR
-    //    DRC_CMD_MESSAGE) propagate through ViewBuilder into `fx.hud.te_text_messages` for
+    //    DRC_CMD_MESSAGE) go into `fx.hud.screen_texts` for
     //    Native + Browser HUD rendering.
     let hud_probe_py = r#"from cs16 import mod, HookAction
 
@@ -272,19 +272,19 @@ def cmd_probe(player, args):
             .connection()
             .fx()
             .hud
-            .te_text_messages
-            .iter()
-            .map(|m| m.text.clone())
+            .screen_texts
+            .shown()
+            .map(|(_, text, _)| text.text.clone())
             .collect(),
         _ => panic!("expected Local session"),
     };
     assert!(
         te_texts.iter().any(|t| t == "HUD_LINE_OK"),
-        "expected TE_TEXTMESSAGE HUD_LINE_OK in hud.te_text_messages, got: {te_texts:?}"
+        "expected TE_TEXTMESSAGE HUD_LINE_OK in hud.screen_texts, got: {te_texts:?}"
     );
     assert!(
         te_texts.iter().any(|t| t == "DHUD_BANNER_OK"),
-        "expected DRC_CMD_MESSAGE DHUD_BANNER_OK in hud.te_text_messages, got: {te_texts:?}"
+        "expected DRC_CMD_MESSAGE DHUD_BANNER_OK in hud.screen_texts, got: {te_texts:?}"
     );
     assert!(st.unload_python_plugin("hud_probe"));
 }

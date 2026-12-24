@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use cs_client::camera::Camera;
 use cs_client::render::decal_renderer::DecalSpawn;
-use cs_client::render::fog::FogSync;
+use cs_client::render::fog::{FogSync, PictureFog};
 use cs_client::render::fx_renderer::{FxBeam, FxPoint};
 use cs_client::render::lighting::{GpuLightsUniform, TextureFilterMode};
 use cs_client::render::mdl_renderer::{StudioInstance, viewmodel_transform_with_angles};
@@ -85,8 +85,7 @@ pub struct WebRenderFramePlan {
     pub z_far: f32,
     pub debug_mode: f32,
     pub render_time_sec: f32,
-    pub fog: Option<([f32; 3], f32)>,
-    pub underwater: bool,
+    pub fog: PictureFog,
     pub vm_light_rgb: Vec3,
     pub viewmodel: Option<WebViewmodelPlan>,
     pub beams: Vec<FxBeam>,
@@ -132,7 +131,6 @@ impl WebRenderFramePlan {
             debug_mode: self.debug_mode,
             time_sec: self.render_time_sec,
             fog: self.fog,
-            underwater: self.underwater,
         }
     }
 
@@ -241,8 +239,7 @@ pub fn build_web_render_frame(
     let mut lightstyles = [1.0f32; 64];
     let mut lights = GpuLightsUniform::default();
     let mut elights = Vec::new();
-    let mut fog = None;
-    let mut underwater = false;
+    let mut fog = PictureFog::default();
     let mut scene = None;
 
     if let Some(v) = view {
@@ -334,8 +331,7 @@ pub fn build_web_render_frame(
         lightstyles = v.lightstyles;
         lights = v.lights;
         elights = v.elights;
-        fog = fog_sync.sync(&mut state.cvars, v.fog);
-        underwater = v.waterlevel > 2;
+        fog = fog_sync.picture(&mut state.cvars, v.fog, v.waterlevel);
         scene = Some(v.scene);
     }
 
@@ -422,7 +418,6 @@ pub fn build_web_render_frame(
         debug_mode,
         render_time_sec,
         fog,
-        underwater,
         vm_light_rgb,
         viewmodel,
         beams,

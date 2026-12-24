@@ -20,7 +20,9 @@ impl Cs16App {
                 String::new()
             }
             "spec_help" => {
-                self.open_spectator_help();
+                let help =
+                    VguiMenuState::window(cs_client::ui::screens::motd::WINDOW_SPECTATOR_HELP);
+                self.session.with_hud_mut(|h| h.show_vgui_menu(help));
                 String::new()
             }
             "soundfade" => {
@@ -82,21 +84,6 @@ impl Cs16App {
             answer.text.push_str(&why);
         }
         answer.text
-    }
-
-    /// `spec_help` (`client.dll` `0x10058320`): the window "Spectator Mode".
-    fn open_spectator_help(&mut self) {
-        let text = |token: &str| {
-            self.loc
-                .as_ref()
-                .map_or_else(|| token.to_string(), |l| l.resolve(token).to_string())
-        };
-        self.help_page = Some((
-            text("#Cstrike_TitlesTXT_Spec_Help_Title"),
-            text("#Cstrike_TitlesTXT_Spec_Help_Text"),
-        ));
-        self.motd_ui.open = true;
-        self.sync_cursor_capture();
     }
 }
 
@@ -162,15 +149,11 @@ mod tests {
     }
 
     #[test]
-    fn hideconsole_closes_the_console_and_spec_help_opens_a_window() {
+    fn hideconsole_closes_the_console() {
         let mut app = Cs16App::new(LaunchConfig::default());
         app.console_ui.open = true;
         typed(&mut app, "hideconsole");
         assert!(!app.console_ui.open);
-        assert!(!app.motd_ui.open);
-        typed(&mut app, "spec_help");
-        assert!(app.motd_ui.open);
-        assert!(app.help_page.is_some());
     }
 
     #[test]

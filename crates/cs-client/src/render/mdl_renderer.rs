@@ -37,6 +37,7 @@ use crate::render::scene::{
 use crate::render::shapes::{
     BoxLight, PushShapes, ShapeVertex, StudioShapes, push_bones, push_hit_boxes,
 };
+use crate::render::sprite_renderer::{sprite_gamma, sprite_texels};
 
 /// Maximum posed bones uploaded to the GPU vertex shader per studio instance (`MAXSTUDIOBONES`).
 /// `128 * 3 * 16 = 6,144` bytes — strictly inside WebGL2's `16,384`-byte uniform buffer cap.
@@ -191,6 +192,8 @@ struct MdlUniforms {
     elight_pos: [[f32; 4]; 3],
     /// xyz = linear colour (`0..=1023`), w = 1 when the slot is used.
     elight_col: [[f32; 4]; 3],
+    /// See [`one_chrome_normal`].
+    chrome_normal: [f32; 4],
 }
 
 /// Packed `GammaTables` (`2 x u16` per `u32`, `2,048` bytes each): `lightgammatable` (entries
@@ -457,6 +460,8 @@ struct CachedSubModelMesh {
 
 struct CachedSubModelGpu {
     vertex_buf: Option<wgpu::Buffer>,
+    /// The vertices with their first normals, made when the model first gets a glow shell.
+    shell_buf: Option<wgpu::Buffer>,
     meshes: Vec<CachedSubModelMesh>,
 }
 
@@ -526,6 +531,43 @@ fn upload_mdl_textures(
     textures
 }
 
+/// The vertices of a mesh as the shader takes them. A glow shell has one normal per vertex, the
+/// first one it is drawn with (`R_StudioDrawPoints`, `hw.dll` `0x101f4b60`).
+fn static_vertices(
+    vertices: &[cs_assets::mdl::MdlVertexRef],
+    model_bone_count: usize,
+    fallback_bone_slot: Option<u32>,
+    shell: bool,
+) -> impl Iterator<Item = MdlStaticVertex> + '_ {
+    let slot = move |bone: u8| {
+        if usize::from(bone) < model_bone_count {
+            u32::from(bone)
+        } else {
+            fallback_bone_slot.unwrap_or(0)
+        }
+    };
+    vertices.iter().map(move |v| {
+        let (normal, norm_bone) = if shell {
+            (v.first_normal, v.first_norm_bone)
+        } else {
+            (v.normal, v.norm_bone)
+        };
+        MdlStaticVertex {
+            position: v.pos.to_array(),
+            normal: normal.to_array(),
+            uv: v.uv,
+            pos_bone: slot(v.bone),
+            norm_bone: slot(norm_bone),
+        }
+    })
+}
+
+/// What `R_StudioChrome` (`hw.dll` `0x101f6f40`) multiplies `1 + cos` by along one side of a skin:
+/// 32 texels of the mesh's own skin, also when the glow shell puts its sprite there.
+fn chrome_scale(skin_size: u32) -> f32 {
+    32.0 / skin_size.max(1) as f32
+}
+
 fn build_cached_gpu_model(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -545,6 +587,7 @@ fn build_cached_gpu_model(
                 for v in &mesh.vertices {
                     if usize::from(v.bone) >= model_bone_count
                         || usize::from(v.norm_bone) >= model_bone_count
+                        || usize::from(v.first_norm_bone) >= model_bone_count
                     {
                         has_oob_bone = true;
                         break 'scan;
@@ -577,26 +620,12 @@ fn build_cached_gpu_model(
                     continue;
                 }
                 let first_vertex = sub_verts.len() as u32;
-                sub_verts.reserve(mesh.vertices.len());
-                for v in &mesh.vertices {
-                    let pos_bone = if usize::from(v.bone) < model_bone_count {
-                        u32::from(v.bone)
-                    } else {
-                        fallback_bone_slot.unwrap_or(0)
-                    };
-                    let norm_bone = if usize::from(v.norm_bone) < model_bone_count {
-                        u32::from(v.norm_bone)
-                    } else {
-                        fallback_bone_slot.unwrap_or(0)
-                    };
-                    sub_verts.push(MdlStaticVertex {
-                        position: v.pos.to_array(),
-                        normal: v.normal.to_array(),
-                        uv: v.uv,
-                        pos_bone,
-                        norm_bone,
-                    });
-                }
+                sub_verts.extend(static_vertices(
+                    &mesh.vertices,
+                    model_bone_count,
+                    fallback_bone_slot,
+                    false,
+                ));
                 meshes.push(CachedSubModelMesh {
                     skinref: mesh.skinref,
                     first_vertex,
@@ -610,7 +639,11 @@ fn build_cached_gpu_model(
                     usage: wgpu::BufferUsages::VERTEX,
                 })
             });
-            submodels.push(CachedSubModelGpu { vertex_buf, meshes });
+            submodels.push(CachedSubModelGpu {
+                vertex_buf,
+                shell_buf: None,
+                meshes,
+            });
         }
         bodyparts.push(CachedBodyPartGpu { submodels });
     }
@@ -729,8 +762,9 @@ fn pack_elight_uniforms(
 const SHELL_CHROME_SPRITE: &str = "sprites/shellchrome.spr";
 
 /// How one studio mesh draws for an entity render mode (retail `R_SetRenderMode` for studio
-/// models: modes 1 to 4 alpha-blend with depth writes, mode 1 with a `GL_ALPHA` texture
-/// environment, mode 5 blends additively without depth writes) plus its fog class.
+/// models, `0x101f8e10`: modes 1 to 4 alpha-blend with depth writes, mode 5 blends additively
+/// without) plus its fog class. Mode 1 asks for a texture mode OpenGL does not have, so the lit
+/// texture stays as in mode 2.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct StudioDrawState {
     /// `ent_mode` of `mdl.wgsl`.
@@ -768,8 +802,9 @@ fn studio_draw_state(
     let (shader_mode, pipe_kind, alpha) = match rendermode {
         EntRenderMode::Normal if additive_tex => (0.0, MdlPipelineKind::Additive, 1.0),
         EntRenderMode::Normal => (0.0, MdlPipelineKind::Opaque, 1.0),
-        EntRenderMode::TransColor => (1.0, MdlPipelineKind::Alpha, renderamt),
-        EntRenderMode::TransTexture | EntRenderMode::Glow => (4.0, MdlPipelineKind::Alpha, blend),
+        EntRenderMode::TransColor | EntRenderMode::TransTexture | EntRenderMode::Glow => {
+            (4.0, MdlPipelineKind::Alpha, blend)
+        }
         EntRenderMode::TransAlpha => (3.0, MdlPipelineKind::Alpha, blend),
         EntRenderMode::TransAdd => (2.0, MdlPipelineKind::Additive, blend),
     };
@@ -783,6 +818,22 @@ fn studio_draw_state(
             additive_mesh: additive_tex,
         },
     }
+}
+
+/// The normal all vertices of a submodel reflect with, and its bone + 1. The original never goes
+/// on to the next normal when it draws an additive entity (`hw.dll` `0x101f4b60`), so chrome and
+/// glow shells of those take everything from normal number 0. All 0: each vertex has its own.
+fn one_chrome_normal(
+    mode: EntRenderMode,
+    submodel: &cs_assets::mdl::MdlSubModel,
+    model_bone_count: usize,
+) -> [f32; 4] {
+    if mode != EntRenderMode::TransAdd {
+        return [0.0; 4];
+    }
+    let bone = usize::from(submodel.normal_zero_bone);
+    let bone = if bone < model_bone_count { bone } else { 0 };
+    submodel.normal_zero.extend(bone as f32 + 1.0).to_array()
 }
 
 /// World position of the glow-shell chrome origin (`hw.dll` `R_StudioDrawPoints`
@@ -1448,7 +1499,8 @@ impl MdlRenderer {
         self.elights.extend_from_slice(elights);
     }
 
-    /// Loads `sprites/shellchrome.spr` once (`kRenderFxGlowShell`).
+    /// Loads `sprites/shellchrome.spr` (`kRenderFxGlowShell`), again after a change of the
+    /// filter.
     fn ensure_shell_texture(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, vfs: &Vfs) {
         if self.shell_tried {
             return;
@@ -1461,13 +1513,20 @@ impl MdlRenderer {
         let Some(f) = spr.frames.first() else {
             return;
         };
+        let (width, height) = (f.width.max(1), f.height.max(1));
         let view = upload_rgba_texture_mipmapped(
             device,
             queue,
             SHELL_CHROME_SPRITE,
-            f.width.max(1),
-            f.height.max(1),
-            &f.rgba,
+            width,
+            height,
+            &sprite_texels(
+                spr.tex_format,
+                &f.rgba,
+                width,
+                height,
+                sprite_gamma(SHELL_CHROME_SPRITE, &self.cached_gamma_tables),
+            ),
         );
         self.shell_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("mdl_shell_chrome"),
@@ -1483,6 +1542,39 @@ impl MdlRenderer {
                 },
             ],
         }));
+    }
+
+    /// Makes the vertices of a model's glow shell, in the order of `vertex_buf`.
+    fn ensure_shell_vertices(&mut self, device: &wgpu::Device, model_id: u32) {
+        let Some(Some(cached)) = self.models.get_mut(model_id as usize) else {
+            return;
+        };
+        for (part, part_gpu) in cached.mdl.bodyparts.iter().zip(&mut cached.bodyparts) {
+            for (sub, sub_gpu) in part.submodels.iter().zip(&mut part_gpu.submodels) {
+                if sub_gpu.vertex_buf.is_none() || sub_gpu.shell_buf.is_some() {
+                    continue;
+                }
+                let verts: Vec<MdlStaticVertex> = sub
+                    .meshes
+                    .iter()
+                    .flat_map(|mesh| {
+                        static_vertices(
+                            &mesh.vertices,
+                            cached.model_bone_count,
+                            cached.fallback_bone_slot,
+                            true,
+                        )
+                    })
+                    .collect();
+                sub_gpu.shell_buf = Some(device.create_buffer_init(
+                    &wgpu::util::BufferInitDescriptor {
+                        label: Some("mdl_shell_submodel_vbuf"),
+                        contents: bytemuck::cast_slice(&verts),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    },
+                ));
+            }
+        }
     }
 
     pub(crate) fn take_upload_bytes(&mut self) -> u64 {
@@ -1525,6 +1617,7 @@ impl MdlRenderer {
         self.anisotropy = clamped_aniso;
         self.sampler = create_sampler(device, "mdl_sampler", mode, clamped_aniso, false);
         self.lod_bias = lod_bias(device, mode, clamped_aniso);
+        self.shell_tried = false;
         for cached in self.models.iter_mut().flatten() {
             for (idx, tex) in cached.textures.iter_mut().enumerate() {
                 tex.bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1849,6 +1942,12 @@ impl MdlRenderer {
             let attached_id = inst
                 .attached_model
                 .and_then(|p| self.ensure_loaded(device, queue, vfs, p, tex_cfg));
+            if inst.renderfx == RENDERFX_GLOW_SHELL {
+                self.ensure_shell_vertices(device, model_id);
+                if let Some(id) = attached_id {
+                    self.ensure_shell_vertices(device, id);
+                }
+            }
 
             let Some(Some(cached)) = self.models.get(model_id as usize) else {
                 continue;
@@ -1976,6 +2075,11 @@ impl MdlRenderer {
                     if sub_gpu.vertex_buf.is_none() || sub_gpu.meshes.is_empty() {
                         continue;
                     }
+                    let chrome_normal = one_chrome_normal(
+                        inst.rendermode,
+                        &cached_m.mdl.bodyparts[bi].submodels[sub_idx],
+                        cached_m.model_bone_count,
+                    );
                     for mesh in &sub_gpu.meshes {
                         let tex_idx = cached_m
                             .mdl
@@ -2009,6 +2113,12 @@ impl MdlRenderer {
                         let shell_chrome =
                             glow_shell_chrome_origin(params.glow_shell_freq, inst.now);
 
+                        let (skin_w, skin_h) = cached_m
+                            .mdl
+                            .textures
+                            .get(tex_idx)
+                            .map_or((64, 64), |t| (t.width, t.height));
+
                         let u = MdlUniforms {
                             view_proj: params.view_proj.to_cols_array_2d(),
                             camera_pos: [
@@ -2021,9 +2131,14 @@ impl MdlRenderer {
                                 params.cam_right.x,
                                 params.cam_right.y,
                                 params.cam_right.z,
-                                0.0,
+                                chrome_scale(skin_w),
                             ],
-                            cam_up: [params.cam_up.x, params.cam_up.y, params.cam_up.z, 0.0],
+                            cam_up: [
+                                params.cam_up.x,
+                                params.cam_up.y,
+                                params.cam_up.z,
+                                chrome_scale(skin_h),
+                            ],
                             fog_color_density: fog_rgbd,
                             gamma_params: gamma_vec,
                             light_color: [
@@ -2063,6 +2178,7 @@ impl MdlRenderer {
                             ],
                             elight_pos: elight_pos_u,
                             elight_col: elight_col_u,
+                            chrome_normal,
                         };
                         let start = self.scratch_uniform_bytes.len();
                         self.scratch_uniform_bytes.resize(start + uniform_stride, 0);
@@ -2364,7 +2480,7 @@ impl MdlRenderer {
         }
         let mut draw_calls = 0usize;
         let mut last_pipe: Option<(MdlPipelineKind, MdlCullMode)> = None;
-        let mut last_vbuf: Option<(u32, u16, u16)> = None;
+        let mut last_vbuf: Option<(u32, u16, u16, bool)> = None;
         let mut last_bone_offset: Option<u32> = None;
         let mut last_tex: Option<(u32, u16)> = None;
 
@@ -2391,7 +2507,12 @@ impl MdlRenderer {
             else {
                 continue;
             };
-            let Some(ref vbuf) = sub_gpu.vertex_buf else {
+            let vbuf = if d.shell {
+                &sub_gpu.shell_buf
+            } else {
+                &sub_gpu.vertex_buf
+            };
+            let Some(vbuf) = vbuf else {
                 continue;
             };
 
@@ -2401,7 +2522,7 @@ impl MdlRenderer {
                 pass.set_pipeline(pipe);
                 last_pipe = Some(pipe_key);
             }
-            let vbuf_key = (d.model_id, d.bodypart_idx, d.submodel_idx);
+            let vbuf_key = (d.model_id, d.bodypart_idx, d.submodel_idx, d.shell);
             if last_vbuf != Some(vbuf_key) {
                 pass.set_vertex_buffer(0, vbuf.slice(..));
                 last_vbuf = Some(vbuf_key);
@@ -2583,9 +2704,33 @@ mod tests {
                 .map(|i| MdlSubModel {
                     name: format!("s{i}"),
                     meshes: Vec::new(),
+                    normal_zero: Vec3::Z,
+                    normal_zero_bone: 0,
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn an_additive_entity_reflects_with_normal_number_0_everywhere() {
+        let mut submodel = part(1).submodels.remove(0);
+        submodel.normal_zero = Vec3::Y;
+        submodel.normal_zero_bone = 7;
+        let of = |mode, bones| one_chrome_normal(mode, &submodel, bones);
+        assert_eq!(of(EntRenderMode::TransAdd, 8), [0.0, 1.0, 0.0, 8.0]);
+        assert_eq!(of(EntRenderMode::TransAdd, 7), [0.0, 1.0, 0.0, 1.0]);
+        for mode in [
+            EntRenderMode::Normal,
+            EntRenderMode::TransColor,
+            EntRenderMode::TransTexture,
+            EntRenderMode::Glow,
+            EntRenderMode::TransAlpha,
+        ] {
+            assert_eq!(of(mode, 8), [0.0; 4]);
+        }
+        let src = include_str!("shaders/mdl.wgsl");
+        assert!(src.contains("dot(chrome_n, chrome_right)"));
+        assert!(src.contains("dot(chrome_n, chrome_up)"));
     }
 
     fn wgsl_lookup_light_gamma(lut: &LightGammaUniform, b_10bit: u32) -> f32 {
@@ -2866,6 +3011,8 @@ mod tests {
                 name: "body".into(),
                 submodels: vec![MdlSubModel {
                     name: "s0".into(),
+                    normal_zero: Vec3::Z,
+                    normal_zero_bone: 0,
                     meshes: vec![
                         MdlMesh {
                             texture_index: 0,
@@ -2876,6 +3023,8 @@ mod tests {
                                 bone: 1,
                                 norm_bone: 1,
                                 uv: [0.25, 0.75],
+                                first_normal: Vec3::X,
+                                first_norm_bone: 0,
                             }],
                         },
                         MdlMesh {
@@ -2887,6 +3036,8 @@ mod tests {
                                 bone: 0,
                                 norm_bone: 0,
                                 uv: [0.5, 0.5],
+                                first_normal: Vec3::X,
+                                first_norm_bone: 0,
                             }],
                         },
                         MdlMesh {
@@ -2898,6 +3049,8 @@ mod tests {
                                 bone: 1,
                                 norm_bone: 1,
                                 uv: [0.1, 0.9],
+                                first_normal: Vec3::X,
+                                first_norm_bone: 0,
                             }],
                         },
                     ],
@@ -3664,6 +3817,7 @@ mod gap_146_147_tests {
         // Retail `R_SetRenderMode`: TransTexture, Glow and TransAlpha alpha-blend with depth
         // writes; only TransAdd is additive.
         for mode in [
+            EntRenderMode::TransColor,
             EntRenderMode::TransTexture,
             EntRenderMode::Glow,
             EntRenderMode::TransAlpha,
@@ -3672,14 +3826,13 @@ mod gap_146_147_tests {
             assert_eq!(s.pipe_kind, MdlPipelineKind::Alpha, "{mode:?}");
             assert_eq!(s.alpha, 0.4);
         }
+        let shader = |mode| studio_draw_state(mode, 0.5, 0.4, false, false).shader_mode;
+        assert_eq!(
+            shader(EntRenderMode::TransColor),
+            shader(EntRenderMode::TransTexture)
+        );
         let add = studio_draw_state(EntRenderMode::TransAdd, 0.5, 0.4, false, false);
         assert_eq!(add.pipe_kind, MdlPipelineKind::Additive);
-        let col = studio_draw_state(EntRenderMode::TransColor, 0.5, 0.4, false, false);
-        assert_eq!(
-            (col.shader_mode, col.pipe_kind),
-            (1.0, MdlPipelineKind::Alpha)
-        );
-        assert_eq!(col.alpha, 0.5);
         let opaque = studio_draw_state(EntRenderMode::Normal, 1.0, 1.0, false, false);
         assert_eq!(opaque.pipe_kind, MdlPipelineKind::Opaque);
         let add_mesh = studio_draw_state(EntRenderMode::Normal, 1.0, 1.0, true, false);
@@ -3694,9 +3847,9 @@ mod gap_146_147_tests {
     }
 
     #[test]
-    fn gap_146_transcolor_shader_has_no_mix_and_transalpha_no_extra_cutout() {
+    fn gap_146_transcolor_has_no_look_of_its_own_and_transalpha_no_extra_cutout() {
         let src = include_str!("shaders/mdl.wgsl");
-        assert!(!src.contains("0.75"), "the invented TransColor mix is gone");
+        assert!(!src.contains("ent_mode == 1"), "no flat colour in mode 1");
         assert!(
             !src.contains("ent_mode == 3"),
             "no render-mode cut-out on studio models"
@@ -3735,6 +3888,32 @@ mod gap_146_147_tests {
             !src.contains("0.35 + 0.65 * rim"),
             "no procedural Fresnel shell"
         );
+    }
+
+    #[test]
+    fn a_glow_shell_takes_the_first_normal_and_the_size_of_the_skin() {
+        let corner = cs_assets::mdl::MdlVertexRef {
+            pos: Vec3::new(1.0, 2.0, 3.0),
+            normal: Vec3::Z,
+            bone: 1,
+            norm_bone: 2,
+            uv: [0.5, 0.25],
+            first_normal: Vec3::Y,
+            first_norm_bone: 9,
+        };
+        let plain = static_vertices(&[corner], 3, Some(0), false)
+            .next()
+            .unwrap();
+        assert_eq!((plain.normal, plain.norm_bone), ([0.0, 0.0, 1.0], 2));
+        let shell = static_vertices(&[corner], 3, Some(0), true).next().unwrap();
+        assert_eq!((shell.normal, shell.norm_bone), ([0.0, 1.0, 0.0], 0));
+        assert_eq!((shell.position, shell.pos_bone), ([1.0, 2.0, 3.0], 1));
+        // A 64-texel skin shows the whole picture, a player's 512-texel skin an eighth of it.
+        assert_eq!(chrome_scale(64) * 2.0, 1.0);
+        assert_eq!(chrome_scale(512) * 2.0, 0.125);
+        let src = include_str!("shaders/mdl.wgsl");
+        assert!(src.contains("(1.0 + dot(chrome_n, chrome_right)) * u.cam_right.w"));
+        assert!(src.contains("in.position + in.normal * u.flags_params.z"));
     }
 
     #[test]

@@ -178,6 +178,83 @@ pub(crate) fn reset_menu_message(eng: &mut EngineApi<'_>, slot: u8) {
     );
 }
 
+/// The command `showbriefing` (mp.dll `0x100623ef`): the text of the map as a text menu, for who is
+/// in a team, has no menu open and is no observer.
+pub(crate) fn show_briefing(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
+    let Some(p) = g
+        .players
+        .get_mut(usize::from(slot))
+        .and_then(Option::as_mut)
+    else {
+        return;
+    };
+    if p.menu != Menu::Off
+        || g.briefing.is_empty()
+        || p.team == crate::player::Team::Unassigned
+        || p.pflag_observer
+    {
+        return;
+    }
+    p.reads_briefing = true;
+    // `CBasePlayer::MenuPrint` (`0x1009a660`): pieces of 50 bytes, the last one shorter.
+    let mut rest = g.briefing.as_str();
+    loop {
+        let multipart = rest.len() >= BRIEFING_PIECE;
+        let mut end = if multipart {
+            BRIEFING_PIECE
+        } else {
+            rest.len()
+        };
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        let (piece, after) = rest.split_at(end);
+        eng.send_usermsg(
+            MsgDest::One(slot),
+            &CsUserMsg::ShowMenu {
+                keys_bitmask: 0xffff,
+                display_time: -1,
+                multipart,
+                text: piece.to_string(),
+            },
+        );
+        if !multipart {
+            return;
+        }
+        rest = after;
+    }
+}
+
+const BRIEFING_PIECE: usize = 50;
+
+/// `CBasePlayer::PreThink` (mp.dll `0x1009c649`): a press of either fire button closes the briefing.
+pub(crate) fn briefing_think(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
+    if let Some(p) = g
+        .players
+        .get_mut(usize::from(slot))
+        .and_then(Option::as_mut)
+        && p.reads_briefing
+        && p.buttons_pressed & BRIEFING_CLOSERS != 0
+    {
+        p.buttons_pressed &= !BRIEFING_CLOSERS;
+        close_briefing(g, eng, slot);
+    }
+}
+
+const BRIEFING_CLOSERS: u16 = (cs_pm::pm::consts::IN_ATTACK | cs_pm::pm::consts::IN_ATTACK2) as u16;
+
+/// Takes the briefing off the screen; `CBasePlayer::Spawn` (mp.dll `0x100a0584`) does it too.
+pub(crate) fn close_briefing(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
+    if let Some(p) = g
+        .players
+        .get_mut(usize::from(slot))
+        .and_then(Option::as_mut)
+        && std::mem::take(&mut p.reads_briefing)
+    {
+        reset_menu_message(eng, slot);
+    }
+}
+
 /// `ClientPrint(HUD_PRINTCENTER, text)`: `text` (a localization key) in the middle of the
 /// screen of `slot`.
 pub(crate) fn print_center(eng: &mut EngineApi<'_>, slot: u8, text: &str) {

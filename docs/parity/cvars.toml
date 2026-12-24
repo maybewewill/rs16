@@ -2429,11 +2429,6 @@ status = "tested"
 evidence = "crates/cs-proto48/src/messages.rs::tests::phase11_remaining_svc_clc_and_bad_opcodes (svc_setpause wire codec)"
 
 [[item]]
-id = "showbriefing"
-status = "implemented"
-evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
-
-[[item]]
 id = "showinfo"
 status = "tested"
 evidence = "crates/cs-engine/tests/console.rs::server_admin_commands_maps_version_ping_stats_user_serverinfo_localinfo_dropclient_pause_resetrcon_tell"

@@ -105,6 +105,8 @@ fn sample_test_mdl() -> StudioModel {
             submodels: vec![
                 MdlSubModel {
                     name: "s0".into(),
+                    normal_zero: Vec3::Z,
+                    normal_zero_bone: 0,
                     meshes: vec![MdlMesh {
                         texture_index: 0,
                         skinref: 0,
@@ -113,6 +115,8 @@ fn sample_test_mdl() -> StudioModel {
                 },
                 MdlSubModel {
                     name: "s1".into(),
+                    normal_zero: Vec3::Z,
+                    normal_zero_bone: 0,
                     meshes: Vec::new(),
                 },
             ],

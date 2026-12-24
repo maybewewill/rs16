@@ -75,6 +75,24 @@ pub fn sprite_blend_for(mode: EntRenderMode) -> SpriteBlend {
     }
 }
 
+/// What the texture of a sprite is multiplied with (`R_DrawSpriteModel`, `hw.dll` `0x10242cb0`,
+/// with the colour from `0x101b3f50`): bytes, as `glColor4ub` takes them.
+fn sprite_vertex_color(mode: EntRenderMode, color: [f32; 3], blend: f32) -> [f32; 4] {
+    let blend = (blend * 255.0) as i32;
+    match mode {
+        // The original asks for a texture mode OpenGL does not have, so the one left by the last
+        // thing drawn stays: `GL_REPLACE`, the texture as it is.
+        EntRenderMode::TransColor => [1.0; 4],
+        // Added to the picture whole, wherever the alpha of the texture is not 0.
+        EntRenderMode::TransAdd | EntRenderMode::Glow => {
+            let [r, g, b] =
+                color.map(|c| ((blend * (c * 255.0).round() as i32) >> 8) as f32 / 255.0);
+            [r, g, b, 1.0]
+        }
+        _ => [color[0], color[1], color[2], blend as f32 / 255.0],
+    }
+}
+
 pub fn clamp_frame(frame: f32, count: usize) -> Option<usize> {
     if count == 0 {
         return None;
@@ -134,6 +152,27 @@ pub(crate) fn sprite_texels(
         fill_transparent_edges(&mut out, width, height);
     }
     out
+}
+
+/// Sprites the original loads when the client starts (`CL_InitTEnts`, `hw.dll` `0x101ada80`), before
+/// it reads `config.cfg`. They are never uploaded again, so they keep the default `gamma`.
+const STARTUP_SPRITES: [&str; 6] = [
+    "sprites/animglow01.spr",
+    "sprites/muzzleflash1.spr",
+    "sprites/muzzleflash2.spr",
+    "sprites/muzzleflash3.spr",
+    "sprites/richo1.spr",
+    "sprites/shellchrome.spr",
+];
+
+/// The tables the texels of the sprite `path` go through, `current` being those of the settings.
+pub(crate) fn sprite_gamma<'a>(path: &str, current: &'a GammaTables) -> &'a GammaTables {
+    static DEFAULT: std::sync::OnceLock<GammaTables> = std::sync::OnceLock::new();
+    if STARTUP_SPRITES.iter().any(|s| s.eq_ignore_ascii_case(path)) {
+        DEFAULT.get_or_init(|| GammaTables::build(GoldSrcGammaConfig::default()))
+    } else {
+        current
+    }
 }
 
 /// Sprites the retail client loads with `SPR_Load`: those have no mip levels (`hw.dll`
@@ -258,7 +297,7 @@ fn create_sprite_pipelines(
     let alpha_blend = Some(wgpu::BlendState::ALPHA_BLENDING);
     let add_blend = Some(wgpu::BlendState {
         color: wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::SrcAlpha,
+            src_factor: wgpu::BlendFactor::One,
             dst_factor: wgpu::BlendFactor::One,
             operation: wgpu::BlendOperation::Add,
         },
@@ -565,6 +604,7 @@ impl SpriteRenderer {
                 .map(|_| id);
         }
 
+        let gamma = sprite_gamma(&lower, &self.gamma);
         let loaded = match GoldSrcSprite::load(vfs, &lower) {
             Ok(spr) if !spr.frames.is_empty() => {
                 let frames = spr
@@ -578,7 +618,7 @@ impl SpriteRenderer {
                             &lower,
                             w,
                             h,
-                            &sprite_texels(spr.tex_format, &f.rgba, w, h, &self.gamma),
+                            &sprite_texels(spr.tex_format, &f.rgba, w, h, gamma),
                             None,
                             TextureUploadConfig {
                                 kind: TextureKind::Rgba,
@@ -753,7 +793,7 @@ impl SpriteRenderer {
                     continue;
                 }
             }
-            let color = [d.color[0], d.color[1], d.color[2], alpha];
+            let color = sprite_vertex_color(d.mode, d.color, alpha);
             let quad = match d.quad {
                 // Explicit ground shadow quad (`hw.dll:0x101f4087..0x101f4102`).
                 Some(c) => explicit_quad_vertices(c),
@@ -1118,6 +1158,35 @@ mod gap_143_tests {
     }
 
     #[test]
+    fn additive_sprites_add_their_whole_colour_and_transcolor_shows_the_texture() {
+        let color = [1.0, 120.0 / 255.0, 0.0];
+        let of = |mode, blend| sprite_vertex_color(mode, color, blend).map(|c| c * 255.0);
+        assert_eq!(of(EntRenderMode::TransAdd, 1.0), [254.0, 119.0, 0.0, 255.0]);
+        assert_eq!(
+            of(EntRenderMode::Glow, 100.0 / 255.0),
+            [99.0, 46.0, 0.0, 255.0]
+        );
+        assert_eq!(
+            of(EntRenderMode::TransTexture, 0.5),
+            [255.0, 120.0, 0.0, 127.0]
+        );
+        assert_eq!(of(EntRenderMode::TransColor, 0.1), [255.0; 4]);
+    }
+
+    #[test]
+    fn sprites_loaded_at_the_start_keep_the_default_gamma() {
+        let current = GammaTables::build(GoldSrcGammaConfig {
+            gamma: 2.5,
+            ..GoldSrcGammaConfig::default()
+        });
+        let gamma = |path| sprite_gamma(path, &current).config.gamma;
+        assert_eq!(gamma("sprites/muzzleflash2.spr"), 2.2);
+        assert_eq!(gamma("sprites/ShellChrome.spr"), 2.2);
+        assert_eq!(gamma("sprites/muzzleflash4.spr"), 2.5);
+        assert_eq!(gamma("sprites/zerogxplode.spr"), 2.5);
+    }
+
+    #[test]
     fn only_sprites_loaded_as_hud_sprites_have_no_mip_levels() {
         assert!(!has_mipmaps("sprites/grass_01.spr"));
         assert!(!has_mipmaps("sprites/grass_03.spr"));
@@ -1418,11 +1487,7 @@ mod gap_143_tests {
             let mapped = readback.slice(..).get_mapped_range().expect("readback");
             (mapped[0] > 0, mapped[1] > 0)
         };
-        for mode in [
-            EntRenderMode::Normal,
-            EntRenderMode::TransColor,
-            EntRenderMode::TransTexture,
-        ] {
+        for mode in [EntRenderMode::Normal, EntRenderMode::TransTexture] {
             assert_eq!(
                 seen("sprites/full.spr", mode, 0..2),
                 (true, false),

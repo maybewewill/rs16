@@ -16,6 +16,9 @@ use crate::natives::{AmxxNativeDispatch, read_amx_vec3, write_amx_vec3};
 use crate::vm::{AmxError, PawnVm};
 
 /// Fakemeta forward return codes (`fakemeta_const.inc`).
+/// The last number of a message of the engine; higher ones belong to messages of the game.
+const LAST_ENGINE_MESSAGE: u8 = 59;
+
 pub const FMRES_IGNORED: i32 = 1;
 pub const FMRES_HANDLED: i32 = 2;
 pub const FMRES_OVERRIDE: i32 = 3;
@@ -1101,6 +1104,17 @@ impl AmxxNativeDispatch<'_, '_> {
         let Some(msg_id_u8) = u8::try_from(builder.msg_id).ok() else {
             return 0;
         };
+        let payload = crate::messages::args_to_wire_payload(&builder.args);
+        // `PF_MessageEnd_I` (`hw.dll` `0x101e50f0`): up to here the numbers are the engine's own.
+        if msg_id_u8 <= LAST_ENGINE_MESSAGE {
+            if builder.hooked {
+                self.eng.send_engine_message(dest, msg_id_u8, &payload);
+            } else {
+                self.eng
+                    .send_engine_message_unhooked(dest, msg_id_u8, &payload);
+            }
+            return 1;
+        }
         let Some(name) = self
             .eng
             .usermsg_registry()
@@ -1109,7 +1123,6 @@ impl AmxxNativeDispatch<'_, '_> {
         else {
             return 0;
         };
-        let payload = crate::messages::args_to_wire_payload(&builder.args);
         let ok = if builder.hooked {
             self.eng.send_raw_usermsg(dest, &name, &payload)
         } else {

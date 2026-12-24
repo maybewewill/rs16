@@ -185,6 +185,23 @@ fn interpolates_between_two_frames() {
     );
 }
 
+/// Black is a colour like any other: a black glow shell is black. Only sprites take it for white,
+/// and that is for the one who draws them.
+#[test]
+fn a_black_render_color_stays_black() {
+    let mut rig = Rig::new();
+    let mut black = prop(20, 0.0, 1.0);
+    (black.renderfx, black.renderamt) = (19, 30);
+    let msg = rig.update(false, None, std::slice::from_ref(&black));
+    rig.packet(1, 1.0, msg);
+    black.animtime = 1.1;
+    let msg = rig.update(true, Some(1), &[black]);
+    rig.packet(2, 1.1, msg);
+    let r = emit_at(&mut rig, 1.15);
+    let shown = find(&r, 20);
+    assert_eq!((shown.renderfx, shown.rendercolor), (19, [0; 3]));
+}
+
 #[test]
 fn angles_are_interpolated_along_the_short_way() {
     let mut rig = Rig::new();

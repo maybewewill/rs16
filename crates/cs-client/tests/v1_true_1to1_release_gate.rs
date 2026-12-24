@@ -334,7 +334,7 @@ fn render_fv_into_renderer(
     let settings = RenderSettings {
         fov_deg: fv.fov.clamp(10.0, 120.0),
         time_sec,
-        fog: fv.fog,
+        fog: cs_client::render::fog::PictureFog::steady(fv.fog),
         ..RenderSettings::default()
     };
     let dyn_data = SceneDynamicData {

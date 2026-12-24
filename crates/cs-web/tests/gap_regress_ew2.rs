@@ -23,7 +23,7 @@ use cs_assets::demo_pack::DEMO_MAP_NAME;
 use cs_assets::hpak::{MAX_SPRAY_WAD_BYTES, validate_spray_wad};
 use cs_assets::scheme::{ClientVguiColors, VguiColors};
 use cs_assets::wad::{DECAL_MIPTEX_TYPE, WAD3_MAGIC};
-use cs_client::render::fog::FogSync;
+use cs_client::render::fog::{FogSync, HeldFog};
 use cs_client::ui::screens::{DemoTransportState, DemoUiAction, ServerBrowserEntry, VguiMenuKind};
 use cs_client::ui::vgui_assets::ClientPalette;
 use cs_client::ui::vgui_theme::{VguiPalette, apply_vgui2_theme};
@@ -171,6 +171,14 @@ fn step_until_view(st: &mut WebClientState, max_frames: usize) -> FrameView {
         }
     }
     last.expect("expected active FrameView from WebClientState::step")
+}
+
+fn escape_closes_the_window_and_opens_the_game_menu(st: &mut WebClientState) {
+    for menu in [true, false] {
+        assert!(st.on_key_event("Escape", "Escape", true, false, false, false, false, false));
+        assert!(!st.buy_team_class_ui.is_open());
+        assert_eq!(st.menu_ui.visible, menu);
+    }
 }
 
 #[test]
@@ -799,11 +807,23 @@ fn gap_194_web_cvar_keybinds_and_all_cs16_standard_keys_dispatch_commands() {
     assert!(st.on_key_event("Escape", "Escape", true, false, false, false, false, false));
     assert!(!st.chat_ui.open);
 
-    // I (showbriefing -> opens MOTD) + Escape cancel
+    // I (showbriefing): the server sends the text of the map as a text menu; a fire button
+    // takes it away.
+    let menu_text = |st: &WebClientState| match &st.session {
+        SessionMode::Local { game, .. } => {
+            let menu = game.connection().fx().hud.menu.as_ref();
+            menu.map(|m| m.text.clone()).unwrap_or_default()
+        }
+        _ => panic!("a local game"),
+    };
     assert!(st.on_key_event("KeyI", "i", true, false, false, false, false, false));
-    assert!(st.motd_ui.open);
-    assert!(st.on_key_event("Escape", "Escape", true, false, false, false, false, false));
+    let _ = step_until_view(&mut st, 12);
     assert!(!st.motd_ui.open);
+    assert!(menu_text(&st).starts_with("Rusthouse"));
+    st.on_mouse_button_event(0, true);
+    let _ = step_until_view(&mut st, 12);
+    st.on_mouse_button_event(0, false);
+    assert_eq!(menu_text(&st), "");
 
     // Backquote (toggleconsole) + Escape close
     assert!(st.on_key_event("Backquote", "`", true, false, false, false, false, false));
@@ -825,8 +845,7 @@ fn gap_194_web_cvar_keybinds_and_all_cs16_standard_keys_dispatch_commands() {
         st.buy_team_class_ui.is_open(),
         "KeyO (buyequip) must open Buy Equipment menu"
     );
-    assert!(st.on_key_event("Escape", "Escape", true, false, false, false, false, false));
-    assert!(!st.buy_team_class_ui.is_open());
+    escape_closes_the_window_and_opens_the_game_menu(&mut st);
 
     assert!(st.on_key_event("KeyM", "m", true, false, false, false, false, false));
     let _ = step_until_view(&mut st, 6);
@@ -834,8 +853,7 @@ fn gap_194_web_cvar_keybinds_and_all_cs16_standard_keys_dispatch_commands() {
         st.buy_team_class_ui.is_open(),
         "KeyM (chooseteam) must open Team Select menu"
     );
-    assert!(st.on_key_event("Escape", "Escape", true, false, false, false, false, false));
-    assert!(!st.buy_team_class_ui.is_open());
+    escape_closes_the_window_and_opens_the_game_menu(&mut st);
 
     for (code, key) in [("KeyZ", "z"), ("KeyX", "x"), ("KeyC", "c")] {
         assert!(st.on_key_event(code, key, true, false, false, false, false, false));
@@ -1040,7 +1058,7 @@ fn gap_199_web_render_frame_sess_now_lighting_bob_idle_fog_wave_attached_and_spr
         0.0,
     );
     assert!(
-        plan_fog_on.render_settings().fog.is_some(),
+        plan_fog_on.fog.gun != HeldFog::Off,
         "gl_fog 1 must enable fog"
     );
     st.cvars.set("gl_fog", "0");
@@ -1053,7 +1071,7 @@ fn gap_199_web_render_frame_sess_now_lighting_bob_idle_fog_wave_attached_and_spr
         0.0,
     );
     assert!(
-        plan_fog_off.render_settings().fog.is_none(),
+        plan_fog_off.fog.gun == HeldFog::Off,
         "gl_fog 0 must disable fog"
     );
 

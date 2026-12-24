@@ -21,7 +21,7 @@ use cs_client::ui::hud::{
 use cs_client::ui::hud_extras::{
     damage_hazard_slots, damage_sides, format_hud_text_entry, format_status_bar,
 };
-use cs_client::ui::hud_message::HudMessage;
+use cs_client::ui::hud_message;
 use cs_client::ui::main_menu::{MainMenuRenderCtx, MainMenuUi};
 use cs_client::ui::options::{
     OptionsRenderCtx, OptionsTab, OptionsUi, parse_kb_act_list, render_scr_options,
@@ -33,8 +33,9 @@ use cs_client::ui::scoreboard::{
 use cs_client::ui::screens::{
     BuyClassTeamMenuUi, CommandMenuUi, DemoPlayerUi, DialogRenderCtx, DisconnectErrorDialog,
     LoadingDialogUi, MotdRenderCtx, MotdVguiUi, ServerBrowserEntry, ServerBrowserTab,
-    ServerBrowserUi, ServerPasswordUi, SpectatorMode, SpectatorRenderCtx, SpectatorVguiUi,
-    VguiMenuKind, dialogs::DemoTransportState, dialogs::PlayerListDialogUi,
+    ServerBrowserUi, ServerPasswordUi, ServerWindowCtx, SpectatorMode, SpectatorRenderCtx,
+    SpectatorVguiUi, VguiMenuKind, WindowKey, dialogs::DemoTransportState,
+    dialogs::PlayerListDialogUi, follow_server_windows, window_key,
 };
 use cs_client::ui::server_menu::{
     MenuSpanColor, menu_key_enabled, menu_styled_lines, retail_menu_layout,
@@ -54,6 +55,7 @@ use cs_client::ui::{
 };
 use cs_clientcore::HudState;
 use cs_clientcore::hud::DeathNotice;
+use cs_clientcore::screen_text::ScreenText;
 use cs_cvar::{CVarRegistry, EngineAction};
 use cs_proto48::messages::SvcMessage;
 use cs_proto48::usermsg::{CsUserMsg, UserMsgDesc};
@@ -864,7 +866,7 @@ fn ui_screen_motd_html_parses_tags_colors_and_renders_res() {
     assert!(!doc.blocks.is_empty());
 
     let mut motd = MotdVguiUi::default();
-    motd.open = true;
+    motd.open_motd("<b>Hello</b>");
     let mut rt = VguiRuntime::new();
     let out = run_egui_frame(|ctx| {
         egui::Area::new(egui::Id::unique("test_html")).show(ctx, |ui| {
@@ -877,12 +879,170 @@ fn ui_screen_motd_html_parses_tags_colors_and_renders_res() {
                 vfs: None,
                 loc: None,
                 hostname: "My Server",
-                raw_motd: "<b>Hello</b>",
             },
         );
         assert!(!closed);
     });
     assert!(out > 0);
+}
+
+/// `CVGUITextWindow`: Enter presses its button; the next message of the day comes in the
+/// other window again.
+#[test]
+fn the_text_window_opens_in_place_of_the_message_and_closes_with_its_button() {
+    let mut motd = MotdVguiUi::default();
+    let mut rt = VguiRuntime::new();
+    let ctx = egui::Context::default();
+    let mut frame = |motd: &mut MotdVguiUi, key: Option<egui::Key>| {
+        let mut input = egui::RawInput::default();
+        input.events.extend(key.map(|key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }));
+        let mut closed = false;
+        let mut out = ctx.run_ui(input, |ui| {
+            let look = MotdRenderCtx {
+                vfs: None,
+                loc: None,
+                hostname: "My Server",
+            };
+            closed = motd.show(ui.ctx(), &mut rt, &look);
+        });
+        out.textures_delta.clear();
+        closed
+    };
+    let vfs = Vfs::from_memory([("maps/test.txt".to_string(), b"go\r\nthere".to_vec())]);
+    motd.open_briefing(Some(&vfs), "test");
+    assert_eq!(motd.plain_text(), Some("go\nthere"));
+    assert!(!frame(&mut motd, None) && motd.open);
+    // Only the message of the day closes with the space bar.
+    assert!(!frame(&mut motd, Some(egui::Key::Space)) && motd.open);
+    assert!(frame(&mut motd, Some(egui::Key::Enter)) && !motd.open);
+    assert_eq!(motd.plain_text(), None);
+    motd.open_briefing(Some(&vfs), "other");
+    assert_eq!(motd.plain_text(), Some(""));
+    motd.open_motd("hello");
+    assert!(motd.open && motd.plain_text().is_none());
+    assert!(frame(&mut motd, Some(egui::Key::Space)) && !motd.open);
+}
+
+fn server_message(hud: &mut HudState, decoded: CsUserMsg) {
+    let msg = SvcMessage::UserMsg {
+        id: 99,
+        name: "x".into(),
+        decoded,
+    };
+    hud.handle(&msg, 0.0);
+}
+
+fn server_window(hud: &mut HudState, menu_id: u8) {
+    let menu = CsUserMsg::VguiMenu {
+        menu_id,
+        keys_bitmask: 0,
+        time: -1,
+        multipart: false,
+        name: String::new(),
+    };
+    server_message(hud, menu);
+}
+
+/// The windows of a server open one after the other, in the order they were sent.
+#[test]
+fn the_windows_of_a_server_wait_for_each_other() {
+    let vfs = Vfs::from_memory([("maps/test.txt".to_string(), b"go".to_vec())]);
+    let ctx = ServerWindowCtx {
+        vfs: Some(&vfs),
+        loc: None,
+        map: "test",
+        is_ct: false,
+        vgui_menus: true,
+    };
+    let (mut motd, mut menus) = (MotdVguiUi::default(), BuyClassTeamMenuUi::default());
+    let mut hud = HudState::default();
+    let message = |text: &str| CsUserMsg::Motd {
+        finished: true,
+        text: text.into(),
+    };
+    server_message(&mut hud, message("hello"));
+    // 200 is no window at all, and the team menu is asked for twice.
+    for number in [2, 4, 200, 2, 9, 28] {
+        server_window(&mut hud, number);
+    }
+    let mut seen = Vec::new();
+    loop {
+        let bought = follow_server_windows(&mut hud, &mut motd, &mut menus, &ctx);
+        assert!(!(motd.open && menus.is_open()));
+        let page = menus.active_res.clone();
+        let text = motd.plain_text().map(str::to_string);
+        assert_eq!(bought, menus.is_buy_menu());
+        seen.push(match (motd.open, page.or(text)) {
+            (false, None) => break,
+            (_, None) => "message".to_string(),
+            (_, Some(what)) => what,
+        });
+        // A second look changes nothing.
+        assert!(!follow_server_windows(
+            &mut hud, &mut motd, &mut menus, &ctx
+        ));
+        if motd.open {
+            motd.close(Some(&mut hud));
+        } else {
+            menus.close();
+            hud.close_vgui_menu();
+        }
+    }
+    let help = "#Spec_Help_Text";
+    let (team, buy) = ("resource/UI/TeamMenu.res", "resource/UI/MainBuyMenu.res");
+    assert_eq!(seen, ["message", team, "go", help, buy]);
+
+    // The end of the map closes them all and lets only the message of the day come up.
+    server_window(&mut hud, 2);
+    server_window(&mut hud, 9);
+    follow_server_windows(&mut hud, &mut motd, &mut menus, &ctx);
+    assert!(menus.is_open());
+    hud.handle(&SvcMessage::Intermission, 0.0);
+    server_window(&mut hud, 26);
+    follow_server_windows(&mut hud, &mut motd, &mut menus, &ctx);
+    assert!(!menus.is_open() && !motd.open);
+    server_message(&mut hud, message("bye"));
+    follow_server_windows(&mut hud, &mut motd, &mut menus, &ctx);
+    assert!(motd.open);
+}
+
+/// The keys the original's windows take themselves, whatever the rest of the game does with them.
+#[test]
+fn the_windows_of_a_server_take_their_own_keys() {
+    let (mut motd, mut menus) = (MotdVguiUi::default(), BuyClassTeamMenuUi::default());
+    let scores = Some("+showscores");
+    let team = Some(WindowKey::Command("jointeam 5"));
+    let class = Some(WindowKey::Command("joinclass 6"));
+    let ignored = Some(WindowKey::Nothing);
+    assert_eq!(window_key(&motd, &menus, "tab", scores), None);
+    for (kind, tab, enter, jump) in [
+        (VguiMenuKind::Team, Some(WindowKey::Scores), team, team),
+        (VguiMenuKind::ClassCt, Some(WindowKey::Scores), class, None),
+        (VguiMenuKind::ClassT, Some(WindowKey::Scores), class, None),
+        (VguiMenuKind::Buy, None, ignored, None),
+        (VguiMenuKind::BuyRifles, None, ignored, None),
+    ] {
+        menus.open_kind_fresh(kind, true);
+        assert_eq!(window_key(&motd, &menus, "tab", scores), tab, "{kind:?}");
+        assert_eq!(window_key(&motd, &menus, "kp_enter", None), enter);
+        assert_eq!(window_key(&motd, &menus, "space", Some("+jump")), jump);
+        assert_eq!(window_key(&motd, &menus, "enter", None), None);
+        assert_eq!(window_key(&motd, &menus, "tab", None), None);
+    }
+    menus.close();
+    motd.open_motd("hello");
+    let tab = window_key(&motd, &menus, "tab", scores);
+    assert_eq!(tab, Some(WindowKey::Scores));
+    assert_eq!(window_key(&motd, &menus, "kp_enter", None), None);
+    motd.open_text("text", None);
+    assert_eq!(window_key(&motd, &menus, "tab", scores), None);
+    assert_eq!(window_key(&motd, &menus, "kp_enter", None), ignored);
 }
 
 #[test]
@@ -1331,14 +1491,14 @@ fn ui_hud_hudtext_and_amx_dhud_evaluates_titles_and_fx_0_1_2() {
     );
     assert_eq!(titles.get("GAMEOVER").unwrap().text, "Round Over");
     let at = |effect: u8, elapsed: f32, index: usize| {
-        let message = HudMessage {
+        let message = ScreenText {
             effect,
             fadein: if effect == 2 { 0.1 } else { 1.0 },
             fadeout: 1.0,
             holdtime: 2.0,
-            ..HudMessage::hint("Hello", 2.0)
+            ..hud_message::hint("Hello", 2.0)
         };
-        message.colors(5, elapsed)[index]
+        hud_message::colors(&message, 5, elapsed)[index]
     };
     assert_ne!(at(0, 1.5, 0), [0; 3]);
     assert_ne!(at(1, 1.5, 0), [0; 3]);

@@ -892,7 +892,9 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[
     }),
     ("set_lights", |d, vm, params_addr| {
         let pattern = vm.param_string(params_addr, 1)?;
-        d.eng.light_style(0, &pattern);
+        // `#OFF` gives the map its own light back, which every world sets to `m`.
+        let off = pattern == "#OFF";
+        d.eng.light_style(0, if off { "m" } else { &pattern });
         Ok(1)
     }),
     ("attach_view", |d, vm, params_addr| {

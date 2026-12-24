@@ -442,6 +442,8 @@ pub struct Player {
     pub intro_cam_time: f64,
     /// `m_iMenu`: the menu the player is looking at.
     pub menu: Menu,
+    /// `m_bMissionBriefing`: `showbriefing` put the text of the map on the screen.
+    pub(crate) reads_briefing: bool,
     /// `m_bTeamChanged`: the player has picked a team since the round began (the round restart
     /// clears it).
     pub team_changed: bool,
@@ -643,6 +645,7 @@ impl Player {
             intro_camera: None,
             intro_cam_time: 0.0,
             menu: Menu::Off,
+            reads_briefing: false,
             team_changed: false,
             num_spawns: 0,
             join_order: 0,
@@ -1351,6 +1354,7 @@ pub(crate) fn spawn(
         v.fuser2 = 0.0;
         v.fuser3 = 0.0;
     }
+    menus::close_briefing(g, eng, slot);
     // `GetPlayerSpawnSpot` (mp.dll `0x100a05f5`): only now, when the player counts as alive. Who
     // stands on a point that everybody needs dies here, and that death asks who has won.
     let spot = if is_vip {
@@ -1953,6 +1957,7 @@ fn run_cmd_body(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, cmd: &Gold
     weapon_player_think(g, eng, slot);
     let id = eng.client_edict(slot);
     if !game_over {
+        menus::briefing_think(g, eng, slot);
         // `ItemPreFrame; WaterMove` come before the velocity modifier.
         weapon_core::player_item_pre_frame(g, eng, slot);
         water_move(g, eng, slot);
@@ -4309,6 +4314,7 @@ pub(crate) fn client_command(
         }
         "menuselect" => menus::menuselect(g, eng, slot, argv),
         "chooseteam" => teams::choose_team(g, eng, slot),
+        "showbriefing" => menus::show_briefing(g, eng, slot),
         "jointeam" => teams::join_team(g, eng, slot, argv),
         "joinclass" => teams::join_class(g, eng, slot, argv),
         "say" => crate::chat::say_command(g, eng, slot, argv, false),

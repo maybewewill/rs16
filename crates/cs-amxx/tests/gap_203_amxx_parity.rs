@@ -1465,3 +1465,98 @@ fn gap_203_classic_menus_and_fun_engine_natives() {
         "expected canonical EV_ENT_OWNER(4) and monotonic register_think handles (1,2,3), prints={prints:?}"
     );
 }
+
+/// `message_begin(MSG_ALL, SVC_TEMPENTITY)`: the effects plugins draw are messages of the engine,
+/// which no message of the game is registered for.
+#[test]
+fn set_lights_off_gives_the_map_its_light_back() {
+    let mut data = DataBuilder::new();
+    let s_on_frame = data.add_str("on_fm_frame");
+    let dark = data.add_str("b");
+    let off = data.add_str("#OFF");
+    let mut code = CodeBuilder::new(&["register_forward", "set_lights"]);
+    code.begin_public("plugin_init");
+    code.call_native(
+        "register_forward",
+        &[
+            Arg::Const(fm_forward::FM_START_FRAME),
+            Arg::Const(s_on_frame as i32),
+            Arg::Const(0),
+        ],
+    );
+    code.ret_const(0);
+    code.begin_public("on_fm_frame");
+    code.call_native("set_lights", &[Arg::Const(dark as i32)]);
+    code.call_native("set_lights", &[Arg::Const(off as i32)]);
+    code.ret_const(FMRES_IGNORED);
+
+    let mut h = StubHarness::new(code.build(&data));
+    h.srv.enable_replay_capture(true);
+    h.tick();
+    let sent = h.srv.take_replay_svc_packets().concat();
+    let wire = b"\x0c\0b\0\x0c\0m\0";
+    assert!(sent.windows(wire.len()).any(|w| w == wire), "{sent:?}");
+}
+
+#[test]
+fn a_plugin_sends_messages_of_the_engine() {
+    const SVC_TEMPENTITY: i32 = 23;
+    const MSG_ALL: i32 = 2;
+    let mut data = DataBuilder::new();
+    let s_on_frame = data.add_str("on_fm_frame");
+    let origin = data.alloc_cells(3);
+    let mut code = CodeBuilder::new(&[
+        "register_forward",
+        "message_begin",
+        "emessage_begin",
+        "write_byte",
+        "ewrite_byte",
+        "write_coord",
+        "message_end",
+        "emessage_end",
+    ]);
+    code.begin_public("plugin_init");
+    code.call_native(
+        "register_forward",
+        &[
+            Arg::Const(fm_forward::FM_START_FRAME),
+            Arg::Const(s_on_frame as i32),
+            Arg::Const(0),
+        ],
+    );
+    code.ret_const(0);
+    code.begin_public("on_fm_frame");
+    let begin = [
+        Arg::Const(MSG_ALL),
+        Arg::Const(SVC_TEMPENTITY),
+        Arg::Const(origin as i32),
+        Arg::Const(0),
+    ];
+    code.call_native("message_begin", &begin);
+    code.call_native("write_byte", &[Arg::Const(9)]); // TE_SPARKS
+    for at in [100, -200, 50] {
+        code.call_native("write_coord", &[Arg::Const(at)]);
+    }
+    code.call_native("message_end", &[]);
+    code.call_native("emessage_begin", &begin);
+    code.call_native("ewrite_byte", &[Arg::Const(125)]); // TE_KILLPLAYERATTACHMENTS
+    code.call_native("ewrite_byte", &[Arg::Const(77)]);
+    code.call_native("emessage_end", &[]);
+    code.ret_const(FMRES_IGNORED);
+
+    let mut h = StubHarness::new(code.build(&data));
+    h.srv.enable_replay_capture(true);
+    h.tick();
+    let sent = h.srv.take_replay_svc_packets().concat();
+    let has = |wire: &[u8]| sent.windows(wire.len()).any(|w| w == wire);
+    let coord = |v: i16| (v * 8).to_le_bytes();
+    let sparks = [
+        &[23, 9][..],
+        &coord(100)[..],
+        &coord(-200)[..],
+        &coord(50)[..],
+    ]
+    .concat();
+    assert!(has(&sparks), "{sent:?}");
+    assert!(has(&[23, 125, 77]), "{sent:?}");
+}

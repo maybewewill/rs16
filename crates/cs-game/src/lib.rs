@@ -131,10 +131,11 @@ pub struct GameState {
     /// `ClientPutInServer` puts it in the angles of a player that joins a map without a camera.
     /// Straight ahead on an empty server (measured on HLDS on nine maps).
     pub(crate) view_forward: Vec3,
-    /// The map briefings that exist and are not empty: `maps/<map>.txt` and `maps/default.txt`
-    /// (`CWorld::Spawn` loads one with `LOAD_FILE_FOR_ME` and precaches it as a generic file).
-    /// Read by [`CsGame::load_motd`]; assumption: a file that exists is not empty.
-    briefings: std::collections::BTreeSet<String>,
+    /// The first 510 bytes of the map briefings that are not empty, `maps/<map>.txt` and
+    /// `maps/default.txt`, read by [`CsGame::load_motd`].
+    briefings: std::collections::BTreeMap<String, String>,
+    /// The one of the map (mp.dll `0x10131598`).
+    briefing: String,
     /// State of the game's own random numbers (`RANDOM_LONG`).
     rng: u32,
     /// The statics of `pm_shared` (the stuck table, the texture materials, the wade-step skip
@@ -259,7 +260,8 @@ impl GameState {
             join_counter: 0,
             init_hud_global: true,
             view_forward: Vec3::X,
-            briefings: std::collections::BTreeSet::new(),
+            briefings: std::collections::BTreeMap::new(),
+            briefing: String::new(),
             rng: 0x2545_f491,
             pm_shared: boxed_pm_shared(None),
             delay_keys: std::collections::HashMap::new(),
@@ -451,7 +453,13 @@ impl CsGame {
             .list_dir("maps", Some("txt"))
             .into_iter()
             // `list_dir` names are lower case (`Vfs::normalize`).
-            .map(|name| format!("maps/{name}"))
+            .filter_map(|name| {
+                let path = format!("maps/{name}");
+                let bytes = vfs.read_bytes(&path).ok().filter(|b| !b.is_empty())?;
+                let text = bytes.split(|b| *b == 0).next().unwrap_or_default();
+                let text = String::from_utf8_lossy(&text[..text.len().min(510)]);
+                Some((path, text.into_owned()))
+            })
             .collect();
         self.state.motd = match vfs.read_bytes(path) {
             Ok(bytes) => bytes,
@@ -1333,7 +1341,7 @@ pub(crate) fn spawn_with_keys(
         zones::register_map_info(g, keys);
     }
     if classname == "worldspawn" {
-        world::precache_briefing(eng, &g.briefings);
+        g.briefing = world::precache_briefing(eng, &g.briefings);
         g.rules
             .init_allow_spectators(eng.cvar_f32("allow_spectators"));
         g.display_title = eng

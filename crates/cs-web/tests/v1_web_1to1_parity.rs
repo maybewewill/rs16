@@ -225,10 +225,11 @@ fn physical_keybinds_work_identically_in_qwerty_and_russian_jcuken() {
     step_n(&mut st, 20);
     if let SessionMode::Local { game, .. } = &mut st.session {
         let _ = game.console("sv_restart 1");
+        // The message and the team menu of the join: the buy menu would wait for them.
+        game.connection_mut().fx_mut().hud.close_vgui_menus();
     }
     step_n(&mut st, 300);
-    st.buy_team_class_ui.close();
-    st.motd_ui.open = false;
+    assert!(!st.motd_ui.open && !st.buy_team_class_ui.is_open());
 
     assert!(st.on_key_event("KeyB", "и", true, false, false, false, false, false));
     step_n(&mut st, 6);

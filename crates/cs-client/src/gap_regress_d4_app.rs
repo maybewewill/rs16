@@ -88,7 +88,7 @@ pub(super) fn spawn_on_team(app: &mut Cs16App, team: &str) {
         app.menu_ui.visible = false;
         app.motd_ui.open = false;
         app.session.with_hud_mut(|h| {
-            h.vgui_menu = None;
+            h.close_vgui_menus();
             h.menu = None;
         });
         app.buy_team_class_ui.close();
@@ -100,7 +100,7 @@ pub(super) fn spawn_on_team(app: &mut Cs16App, team: &str) {
     app.menu_ui.visible = false;
     app.motd_ui.open = false;
     // A spawn leaves the class menu open when the class was not picked in it.
-    app.session.with_hud_mut(|h| h.vgui_menu = None);
+    app.session.with_hud_mut(|h| h.close_vgui_menus());
     app.buy_team_class_ui.close();
     assert!(
         app.wants_mouse_capture(),
@@ -851,6 +851,6 @@ fn every_message_of_the_server_opens_the_window() {
         app.render_and_step(None);
         assert!(app.motd_ui.open, "{text}");
         assert_eq!(app.session.with_hud(|h| h.motd.clone()).unwrap(), text);
-        app.motd_ui.open = false;
+        app.close_server_windows();
     }
 }

@@ -881,18 +881,15 @@ fn far_to_near(a: (f32, u32), b: (f32, u32)) -> std::cmp::Ordering {
     b.0.total_cmp(&a.0).then(a.1.cmp(&b.1))
 }
 
-/// `rendercolor` as 0..1; the engine ignores an all-zero color ("a stupid Valve Hammer Editor
-/// bug", `R_DrawSpriteModel`) and uses white.
-pub fn render_color(c: [u8; 3]) -> [f32; 3] {
-    if c == [0, 0, 0] {
-        [1.0; 3]
-    } else {
-        [
-            f32::from(c[0]) / 255.0,
-            f32::from(c[1]) / 255.0,
-            f32::from(c[2]) / 255.0,
-        ]
-    }
+/// `rendercolor` as 0..1.
+fn render_color(c: [u8; 3]) -> [f32; 3] {
+    c.map(|c| f32::from(c) / 255.0)
+}
+
+/// The colour of a sprite: only there the engine takes black for white ("a stupid Valve Hammer
+/// Editor bug", `R_DrawSpriteModel`).
+fn sprite_color(c: [u8; 3]) -> [f32; 3] {
+    render_color(if c == [0; 3] { [255; 3] } else { c })
 }
 
 /// Split the frame's entities into draw lists (`hw.dll` `0x10244130`, `0x101fa870`).
@@ -1016,7 +1013,7 @@ pub fn build_pass_draw_lists(
                 mode: e.rendermode,
                 blend,
                 renderfx: e.renderfx,
-                color: render_color(e.rendercolor),
+                color: sprite_color(e.rendercolor),
                 distance_sq,
                 order,
                 attachment_anchor: e.attachment_anchor,
@@ -1916,6 +1913,8 @@ mod tests {
             l.sprites[0].color, [1.0; 3],
             "all-zero rendercolor is white"
         );
+        assert_eq!(l.trans_brush[1].color, [0.0; 3], "but only of a sprite");
+        assert_eq!(l.studio[0].rendercolor, [0.0; 3]);
         assert!(l.solid_brush[0].solid);
         // The door's yaw rotated its matrix.
         assert!(approx(

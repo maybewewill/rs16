@@ -406,6 +406,8 @@ const SCHEME_COLORS: [SchemeColor; 8] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GridBind {
     Close,
+    /// The page of equipment opens in the same menu.
+    Equipment,
     Run,
 }
 
@@ -413,7 +415,8 @@ pub enum GridBind {
 pub fn grid_bind(command: &str) -> Option<GridBind> {
     match command.trim().to_ascii_lowercase().as_str() {
         "buy" => Some(GridBind::Close),
-        "buyequip" | "buyammo1" | "buyammo2" | "autobuy" | "rebuy" => Some(GridBind::Run),
+        "buyequip" => Some(GridBind::Equipment),
+        "buyammo1" | "buyammo2" | "autobuy" | "rebuy" => Some(GridBind::Run),
         _ => None,
     }
 }

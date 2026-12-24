@@ -13,6 +13,7 @@ use cs_assets::vgui_font::SchemeFontSet;
 use cs_assets::vgui_res::TextAlignment;
 use cs_clientcore::HudState;
 use cs_clientcore::hud::{BarState, DeathNotice, HudTextSource, ScreenFade, StatusIcon};
+use cs_clientcore::screen_text::{ScreenText, TextPlace};
 use cs_vfs::Vfs;
 use egui::{Color32, Pos2, Rect, Stroke, TextureHandle, Vec2};
 use glam::Vec3;
@@ -23,7 +24,7 @@ use crate::ui::hud_color::{AMBER, HudColor};
 use crate::ui::hud_extras::{
     OverviewMapTex, damage_hazard_slots, damage_sides, format_hud_text_entry, format_status_bar,
 };
-use crate::ui::hud_message::{HudMessage, message_start};
+use crate::ui::hud_message::{self, message_start, shown_text};
 use crate::ui::vgui2::{VguiRuntime, VguiTextDrawOpts};
 use crate::ui::weapon_menu::WeaponMenu;
 
@@ -2729,10 +2730,10 @@ fn draw_cs16_hud_impl(
         let (message, text) = if entry.source == HudTextSource::ClientHint {
             let text =
                 crate::hudtext::format_screen_text(&entry.text, &entry.args, extras.loc, None);
-            (HudMessage::hint(&entry.text, 6.0), text)
+            (hud_message::hint(&entry.text, 6.0), text)
         } else if let Some(title) = title {
             (
-                HudMessage::from_title(&entry.text, title, entry.style != 0),
+                hud_message::from_title(&entry.text, title, entry.style != 0),
                 format_hud_text_entry(&entry.text, &entry.args, extras.titles, extras.loc),
             )
         } else {
@@ -2811,30 +2812,11 @@ fn draw_cs16_hud_impl(
         }
     }
 
-    // 12b. `TE_TEXTMESSAGE` goes to `HudText`; the director's messages (channel 0) use the other font.
-    for msg in &state.te_text_messages {
-        let seconds = |v: u16| f32::from(v) / 256.0;
-        let rgb = |c: [u8; 4]| [c[0], c[1], c[2]];
-        let message = HudMessage {
-            raw: msg.text.clone(),
-            position: [f32::from(msg.x) / 8192.0, f32::from(msg.y) / 8192.0],
-            effect: msg.effect,
-            color1: rgb(msg.color1),
-            color2: rgb(msg.color2),
-            fadein: seconds(msg.fadein),
-            fadeout: seconds(msg.fadeout),
-            holdtime: seconds(msg.holdtime),
-            fxtime: seconds(msg.fxtime.unwrap_or(0)),
-        };
-        let text = if msg.text.contains('#') {
-            crate::hudtext::format_screen_text(&msg.text, &[], extras.loc, extras.titles)
-        } else {
-            msg.text.clone()
-        };
-        let font = if msg.channel == 0 {
-            "CreditsFont"
-        } else {
-            "Legacy_CreditsFont"
+    // 12b. `TE_TEXTMESSAGE` goes to `HudText`; the director's texts use the other font.
+    for (place, text, since) in state.screen_texts.shown() {
+        let font = match place {
+            TextPlace::Channel(_) => "Legacy_CreditsFont",
+            TextPlace::Director(_) => "CreditsFont",
         };
         paint_hud_message(
             ctx,
@@ -2842,9 +2824,9 @@ fn draw_cs16_hud_impl(
             &mut font_ctx,
             font,
             screen,
-            &message,
-            &text,
-            hud.now as f32 - msg.received_at as f32,
+            text,
+            &shown_text(&text.text, extras.loc),
+            (hud.now - since) as f32,
         );
     }
 
@@ -3062,11 +3044,11 @@ fn paint_hud_message(
     font_ctx: &mut Option<HudFontCtx<'_>>,
     font: &str,
     screen: Rect,
-    message: &HudMessage,
+    message: &ScreenText,
     text: &str,
     elapsed: f32,
 ) {
-    if text.is_empty() || message.expired(elapsed) {
+    if text.is_empty() || elapsed > message.duration() {
         return;
     }
     let fallback = 14.0 * (screen.height() / 768.0).clamp(0.85, 1.45);
@@ -3081,7 +3063,7 @@ fn paint_hud_message(
     let block = widths.iter().copied().fold(0.0, f32::max);
     let line_h = hud_measure_font(ctx, font_ctx, font, "Ay", fallback).y;
     let height = line_h * widths.len() as f32;
-    let colors = message.colors(text.chars().count(), elapsed);
+    let colors = hud_message::colors(message, text.chars().count(), elapsed);
     let additive = |[r, g, b]: [u8; 3]| Color32::from_rgb_additive(r, g, b);
     let mut y = message_start(message.position[1], screen.height(), height, height) + screen.top();
     let mut index = 0;
@@ -3102,7 +3084,7 @@ fn paint_hud_message(
             }
             let (part, tail) = rest.split_at(run);
             for (visible, color) in [
-                (message.flickers(elapsed), message.color2),
+                (hud_message::flickers(message, elapsed), message.color2),
                 (color != [0; 3], color),
             ] {
                 if visible {
@@ -4185,9 +4167,9 @@ mod tests {
         let mut texts: Vec<(f32, String)> = Vec::new();
         let _ = crate::ui::vgui2::fallback_text::take_painted();
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 800.0));
-        let message = HudMessage {
+        let message = ScreenText {
             fxtime: 0.0,
-            ..HudMessage::hint("#Cant_buy", 1.0)
+            ..hud_message::hint("#Cant_buy", 1.0)
         };
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx();

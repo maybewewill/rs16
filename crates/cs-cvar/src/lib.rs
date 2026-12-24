@@ -431,8 +431,6 @@ pub enum EngineAction {
     FullUpdate,
     /// `dlfile <resource>`: request a file from the active server.
     DlFile(String),
-    /// `showbriefing`: open map briefing / MOTD.
-    ShowBriefing,
     /// `demos` / `startdemos` / `lastdemo`: demo playlist control.
     Demos {
         kind: String,
@@ -515,7 +513,6 @@ const KNOWN_COMMANDS: &[(&str, &str)] = &[
         "dlfile",
         "Download a resource file from the connected server",
     ),
-    ("showbriefing", "Display map briefing / MOTD window"),
     ("demos", "Cycle/play queued demo playlist"),
     ("startdemos", "Start playing a list of demos"),
     ("lastdemo", "Replay the most recently played demo"),
@@ -2209,7 +2206,6 @@ impl CVarRegistry {
                     actions.push(EngineAction::DlFile(res.clone()));
                 }
             }
-            "showbriefing" => actions.push(EngineAction::ShowBriefing),
             "demos" | "startdemos" | "lastdemo" => {
                 actions.push(EngineAction::Demos {
                     kind: cmd,

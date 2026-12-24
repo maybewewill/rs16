@@ -19,17 +19,19 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use cs_proto48::messages::{CustomizationMsg, SpawnStaticMsg, SvcMessage};
+use cs_proto48::tempent::TempEffect;
 use cs_proto48::usermsg::CsUserMsg;
 use glam::Vec3;
 
 use crate::events::{EventFx, EventQueue, FiredEvent, FxEnv, ViewAnim, WeaponFireFx};
 use crate::gunsmoke::smoke_of_shot;
+use crate::screen_text::{ScreenText, ScreenTexts};
 use crate::sound::{
     PITCH_NORM, SoundCommand, SoundQueue, SoundStart, VoiceEvent, VoiceQueue, chan,
 };
 use crate::tempents::{
     Corpse, FizzSource, FxRandom, FxTrace, FxWorld, ModelRef, RenderEffect, SmokeCloudConfig,
-    TeTextMessage, TempEntClock, TempEnts,
+    TempEntClock, TempEnts,
 };
 
 /// `FFADE_*` flags (`screenfade.h`).
@@ -284,6 +286,7 @@ pub struct TextLine {
 }
 
 /// The graphical buy menu's number in `VGUIMenu`.
+const VGUI_MENU_MOTD: u8 = 5;
 const VGUI_MENU_BUY: u8 = 28;
 
 /// A menu the server asks for (`ShowMenu`).
@@ -304,6 +307,19 @@ pub struct VguiMenuState {
     pub time: i8,
     pub multipart: bool,
     pub name: String,
+}
+
+impl VguiMenuState {
+    /// A window the client opens by its number, like the message of the day.
+    pub fn window(menu_id: u8) -> Self {
+        Self {
+            menu_id,
+            keys: 0x3ff,
+            time: -1,
+            multipart: false,
+            name: String::new(),
+        }
+    }
 }
 
 /// The progress bar of defusing and planting (`BarTime`, `BarTime2`).
@@ -496,19 +512,26 @@ pub fn default_lightstyles() -> [String; 64] {
     std::array::from_fn(default_lightstyle)
 }
 
-/// Evaluate GoldSrc 10 Hz lightstyles (`R_AnimateLight`): `'a' -> 0.0`, `'m' -> 1.0`, `'z' -> 25/12`.
+/// What the lights of the style of a letter below `a` are multiplied with: its negative number,
+/// taken for one without a sign, makes everything they touch as bright as can be.
+const UNSIGNED_LIGHT: f32 = 1.0e4;
+
+/// Evaluate GoldSrc 10 Hz lightstyles (`R_AnimateLight`, `hw.dll` `0x10241900`): `'a' -> 0.0`,
+/// `'m' -> 1.0` (264 there), `'z' -> 25/12`, an empty style 256.
 pub fn evaluate_lightstyles(styles: &[String; 64], time: f32) -> [f32; 64] {
     let mut out = [1.0f32; 64];
     let frame = (time.max(0.0) * 10.0).floor() as usize;
     for (slot, pat) in styles.iter().enumerate() {
         let bytes = pat.as_bytes();
         if bytes.is_empty() {
-            out[slot] = 1.0;
+            out[slot] = 256.0 / 264.0;
             continue;
         }
         let b = bytes[frame % bytes.len()];
-        let val = (f32::from(b.saturating_sub(b'a')) / 12.0).clamp(0.0, 2.5);
-        out[slot] = val;
+        out[slot] = match b.checked_sub(b'a') {
+            Some(steps) => (f32::from(steps) / 12.0).min(2.5),
+            None => UNSIGNED_LIGHT,
+        };
     }
     out
 }
@@ -727,14 +750,14 @@ pub struct HudState {
     pub bomb_blink: Blink,
     pub bar: Option<BarState>,
     pub menu: Option<MenuState>,
+    /// The window that is open: a menu, the message of the day or a text.
     pub vgui_menu: Option<VguiMenuState>,
+    /// The windows that open one after the other when that one closes.
+    pub vgui_waiting: VecDeque<VguiMenuState>,
     pub buy_closed: bool,
     /// `MOTD`, the parts received so far; complete when [`HudState::motd_complete`].
     pub motd: String,
     pub motd_complete: bool,
-    /// A `MOTD` got whole and no window has shown it yet. Every one opens the window, so a
-    /// plugin can show its own (client.dll 0x100acb30).
-    pub motd_arrived: bool,
     pub server_name: String,
     pub damage: Option<DamageState>,
     pub damage_history: VecDeque<(DamageState, f64)>,
@@ -782,7 +805,7 @@ pub struct HudState {
     /// Validated `!MD5<hex>` player spray WADs cached in memory by MD5 digest.
     pub custom_sprays: BTreeMap<[u8; 16], Vec<u8>>,
     pub static_entities: Vec<SpawnStaticMsg>,
-    pub te_text_messages: Vec<TeTextMessage>,
+    pub screen_texts: ScreenTexts,
     /// The time of the last picture (`gHUD.m_flTime`); `None` before the first one.
     pub clock: Option<f64>,
     /// The time of the picture before: what the lists the shell empties when it draws count from.
@@ -862,10 +885,10 @@ impl Default for HudState {
             bar: None,
             menu: None,
             vgui_menu: None,
+            vgui_waiting: VecDeque::new(),
             buy_closed: false,
             motd: String::new(),
             motd_complete: false,
-            motd_arrived: false,
             server_name: String::new(),
             damage: None,
             damage_history: VecDeque::new(),
@@ -898,7 +921,7 @@ impl Default for HudState {
             custom_decals: HashMap::new(),
             custom_sprays: BTreeMap::new(),
             static_entities: Vec::new(),
-            te_text_messages: Vec::new(),
+            screen_texts: ScreenTexts::default(),
             clock: None,
             message_time: 0.0,
             server_weapon_anim: None,
@@ -937,72 +960,67 @@ fn push_bounded<T>(log: &mut VecDeque<T>, entry: T) {
     log.push_back(entry);
 }
 
-const MAX_DHUD_MESSAGES: usize = 8;
-
-fn decode_director_text_message(bytes: &[u8], now: f64) -> Option<TeTextMessage> {
-    // Wire layout (`DRC_CMD_MESSAGE` = 6):
-    // u8 cmd | u8 effect | u32/rgba color | 6 * f32 (x, y, fadein, fadeout, hold, fxtime) | cstr text.
+/// A `DRC_CMD_MESSAGE` (client.dll 0x10054b70): the effect, the colour as `0x00RRGGBB`, six floats
+/// and the text. Both colours are the same.
+fn decode_director_text(bytes: &[u8]) -> Option<ScreenText> {
     if bytes.len() < 31 || bytes[0] != cs_proto48::messages::drc::CMD_MESSAGE {
         return None;
     }
-    let effect = bytes[1];
-    // AMXX `dhudmessage.inc` / `send_dhud_message` packs `0x00RRGGBB` as LE u32 (`[b, g, r, 0]`);
-    // HLTV `encode_director_message` writes raw `[r, g, b, a]` bytes (`bytes[5] != 0`).
-    let color1 = if bytes[5] == 0 {
-        [bytes[4], bytes[3], bytes[2], 255]
-    } else {
-        [bytes[2], bytes[3], bytes[4], bytes[5]]
+    let color = [bytes[4], bytes[3], bytes[2]];
+    let float = |n: usize| {
+        let at = 6 + n * 4;
+        f32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
     };
-    let read_f32 = |off: usize| -> f32 {
-        f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-    };
-    let x_f = read_f32(6);
-    let y_f = read_f32(10);
-    let fadein_f = read_f32(14);
-    let fadeout_f = read_f32(18);
-    let hold_f = read_f32(22);
-    let fxtime_f = read_f32(26);
-    let text_bytes = &bytes[30..];
-    let end = text_bytes
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(text_bytes.len());
-    let text = String::from_utf8_lossy(&text_bytes[..end]).into_owned();
-    if text.is_empty() {
-        return None;
-    }
-    let to_coord = |v: f32| -> i16 {
-        if v.is_finite() {
-            // The cast keeps the value inside the range; -1 centres.
-            (v * 8192.0).round() as i16
-        } else {
-            -8192
-        }
-    };
-    let to_u16_time = |v: f32| -> u16 {
-        if !v.is_finite() || v <= 0.0 {
-            0
-        } else {
-            (v * 256.0).round().clamp(0.0, f32::from(u16::MAX)) as u16
-        }
-    };
-    Some(TeTextMessage {
-        channel: 0,
-        x: to_coord(x_f),
-        y: to_coord(y_f),
-        effect,
-        color1,
-        color2: [255, 255, 255, 255],
-        fadein: to_u16_time(fadein_f),
-        fadeout: to_u16_time(fadeout_f),
-        holdtime: to_u16_time(hold_f),
-        fxtime: (effect == 2).then(|| to_u16_time(fxtime_f)),
-        text,
-        received_at: now,
+    let text = bytes[30..].split(|&b| b == 0).next().unwrap_or_default();
+    Some(ScreenText {
+        position: [float(0), float(1)],
+        effect: bytes[1],
+        color1: color,
+        color2: color,
+        fadein: float(2),
+        fadeout: float(3),
+        holdtime: float(4),
+        fxtime: float(5),
+        text: String::from_utf8_lossy(text).into_owned(),
     })
 }
 
 impl HudState {
+    /// Opens a window, or lets it wait until the one that is open closes. One that is open or
+    /// waits already stays as it is, and the end of a map leaves only the message of the day
+    /// (client.dll 0x100ab5b0).
+    pub fn show_vgui_menu(&mut self, menu: VguiMenuState) {
+        let known = |m: &VguiMenuState| m.menu_id == menu.menu_id;
+        if self.intermission && menu.menu_id != VGUI_MENU_MOTD {
+            return;
+        }
+        if self.vgui_menu.is_none() {
+            self.vgui_menu = Some(menu);
+        } else if !self.vgui_menu.iter().chain(&self.vgui_waiting).any(known) {
+            self.vgui_waiting.push_back(menu);
+        }
+    }
+
+    /// The open window closes, and the next one opens (client.dll 0x100ab0a0).
+    pub fn close_vgui_menu(&mut self) {
+        self.vgui_menu = self.vgui_waiting.pop_front();
+    }
+
+    /// Every window closes (client.dll 0x1002e3f0).
+    pub fn close_vgui_menus(&mut self) {
+        self.vgui_menu = None;
+        self.vgui_waiting.clear();
+    }
+
+    /// The map is over: the windows close for the scoreboard (client.dll 0x10053e80).
+    fn begin_intermission(&mut self, kind: u8) {
+        if !self.intermission {
+            self.close_vgui_menus();
+        }
+        self.intermission = true;
+        self.intermission_kind = kind;
+    }
+
     /// `gHUD.m_iFOV` (client.dll `0x10051be0`, `0x100545a0`): the scope, the crosshair, the gun and
     /// the mouse follow it at once, the picture of the world one frame later.
     pub fn field_of_view(&self, default_fov: f32) -> i32 {
@@ -1072,48 +1090,6 @@ impl HudState {
         self.round_clock_before = self.round_clock.replace((time, end));
     }
 
-    /// Stores a `TE_TEXTMESSAGE` or `SVC_DIRECTOR` `DRC_CMD_MESSAGE` banner for HUD rendering.
-    /// Non-zero channels (`1..=4`) replace any existing message on that channel; channel `0`
-    /// (DHUD / auto-channel) keeps up to 8 concurrent banners.
-    pub fn push_te_text_message(&mut self, mut msg: TeTextMessage, now: f64) {
-        if !msg.received_at.is_finite() || msg.received_at < 0.0 {
-            msg.received_at = now;
-        }
-        self.prune_te_text_messages(now);
-        if msg.channel != 0 {
-            self.te_text_messages.retain(|m| m.channel != msg.channel);
-        } else {
-            let dhud_count = self
-                .te_text_messages
-                .iter()
-                .filter(|m| m.channel == 0)
-                .count();
-            if dhud_count >= MAX_DHUD_MESSAGES
-                && let Some(pos) = self.te_text_messages.iter().position(|m| m.channel == 0)
-            {
-                self.te_text_messages.remove(pos);
-            }
-        }
-        self.te_text_messages.push(msg);
-    }
-
-    /// Removes expired `TE_TEXTMESSAGE` / DHUD messages whose fade+hold window has elapsed.
-    pub fn prune_te_text_messages(&mut self, now: f64) {
-        self.te_text_messages.retain(|msg| {
-            let fade_in = f64::from(msg.fadein) / 256.0;
-            let hold = f64::from(msg.holdtime) / 256.0;
-            let fade_out = f64::from(msg.fadeout) / 256.0;
-            let total = if msg.effect == 2 {
-                // Retail scans out one character per `fadein` (not `fxtime`).
-                fade_in * (msg.text.len() as f64) + hold + fade_out
-            } else {
-                fade_in + hold + fade_out
-            };
-            let elapsed = now - msg.received_at;
-            elapsed < total.max(0.05) + 0.1
-        });
-    }
-
     /// Reacts to one parsed svc message at client time `now`; messages that are not about the
     /// HUD are ignored.
     pub fn handle(&mut self, msg: &SvcMessage, now: f64) {
@@ -1131,17 +1107,14 @@ impl HudState {
             // hw.dll `0x101aa000` / `0x101a9fc0` / `0x101a9d60`: `cl.intermission` = 1 / 2 / 3; the
             // finale and cutscene texts go to `SCR_CenterPrint`.
             SvcMessage::Intermission => {
-                self.intermission = true;
-                self.intermission_kind = 1;
+                self.begin_intermission(1);
             }
             SvcMessage::Finale(text) => {
-                self.intermission = true;
-                self.intermission_kind = 2;
+                self.begin_intermission(2);
                 self.center_print = Some(engine_lines(text));
             }
             SvcMessage::Cutscene(text) => {
-                self.intermission = true;
-                self.intermission_kind = 3;
+                self.begin_intermission(3);
                 self.center_print = Some(engine_lines(text));
             }
             SvcMessage::WeaponAnim { anim, body } => {
@@ -1152,8 +1125,8 @@ impl HudState {
             }
             SvcMessage::Director(bytes) => {
                 let stamp = self.clock.unwrap_or(now);
-                if let Some(te) = decode_director_text_message(bytes, stamp) {
-                    self.push_te_text_message(te, stamp);
+                if let Some(text) = decode_director_text(bytes) {
+                    self.screen_texts.director(text, stamp);
                 }
             }
             SvcMessage::UserMsg { id, decoded, .. } => self.user_message(*id, decoded, now),
@@ -1519,7 +1492,7 @@ impl HudState {
                 multipart,
                 name,
             } => {
-                self.vgui_menu = Some(VguiMenuState {
+                self.show_vgui_menu(VguiMenuState {
                     menu_id: *menu_id,
                     keys: *keys_bitmask,
                     time: *time,
@@ -1531,7 +1504,9 @@ impl HudState {
                 // Only the graphical buy menu closes (client.dll 0x10051760). For its text menu the
                 // server sends `slot10`.
                 self.buy_closed = true;
-                self.vgui_menu.take_if(|menu| menu.menu_id == VGUI_MENU_BUY);
+                if (self.vgui_menu.as_ref()).is_some_and(|menu| menu.menu_id == VGUI_MENU_BUY) {
+                    self.close_vgui_menu();
+                }
             }
             CsUserMsg::Motd { finished, text } => {
                 if self.motd_complete {
@@ -1542,7 +1517,11 @@ impl HudState {
                 let room = MAX_MOTD_BYTES.saturating_sub(self.motd.len());
                 self.motd.push_str(&truncated(text, room));
                 self.motd_complete = *finished;
-                self.motd_arrived |= *finished;
+                // Every whole one opens the window, so a plugin can show its own (client.dll
+                // 0x100acb30).
+                if *finished {
+                    self.show_vgui_menu(VguiMenuState::window(VGUI_MENU_MOTD));
+                }
             }
             CsUserMsg::ServerName(n) => self.server_name = n.clone(),
             CsUserMsg::Damage {
@@ -1705,12 +1684,14 @@ impl HudState {
                 // `CHudMessage::Reset` (client.dll 0x100378f0) empties every slot. The centre
                 // text of `TextMsg` is another element and stays.
                 self.hud_texts.clear();
-                self.te_text_messages.clear();
+                self.screen_texts.clear();
                 // `CHudTrain::Reset` is an empty slot and `VidInit` only drops the sprite
                 // handle: `ResetHUD` does not clear the train indicator (client.dll 0x10069b50).
             }
             CsUserMsg::InitHud => {
                 self.initialized = true;
+                // client.dll 0x100ab060: no window outlives it.
+                self.close_vgui_menus();
                 // client.dll 0x10063ef0 and 0x10048250: what was said and who died before is gone.
                 self.chat.clear();
                 self.text.retain(|line| !matches!(line.dest, 3 | 5));
@@ -1725,7 +1706,7 @@ impl HudState {
                     row.attrib |= 1;
                 }
                 self.hud_texts.clear();
-                self.te_text_messages.clear();
+                self.screen_texts.clear();
             }
             CsUserMsg::ViewMode
             | CsUserMsg::GameTitle(_)
@@ -1928,15 +1909,44 @@ impl ClientEffects {
             SvcMessage::TempEntity { te_type, raw } => {
                 // A payload the reader cannot decode was already consumed by the stream
                 // parser; nothing is spawned for it.
-                if let Ok(effect) = cs_proto48::tempent::TempEffect::parse(*te_type, raw) {
-                    self.tempents.spawn_effect(
+                match TempEffect::parse(*te_type, raw) {
+                    Ok(TempEffect::TextMessage {
+                        channel,
+                        x,
+                        y,
+                        effect,
+                        color1,
+                        color2,
+                        fadein,
+                        fadeout,
+                        holdtime,
+                        fxtime,
+                        text,
+                    }) => {
+                        let seconds = |time: u16| f32::from(time) / 256.0;
+                        let text = ScreenText {
+                            position: [x, y].map(|at| f32::from(at) / 8192.0),
+                            effect,
+                            color1: [color1[0], color1[1], color1[2]],
+                            color2: [color2[0], color2[1], color2[2]],
+                            fadein: seconds(fadein),
+                            fadeout: seconds(fadeout),
+                            holdtime: seconds(holdtime),
+                            fxtime: seconds(fxtime.unwrap_or(0)),
+                            text,
+                        };
+                        let stamp = self.hud.clock.unwrap_or(env.time);
+                        self.hud.screen_texts.channel(channel, text, stamp);
+                    }
+                    Ok(effect) => self.tempents.spawn_effect(
                         &effect,
                         env.time,
                         env.precache,
                         &EntityWorld(env),
                         &mut self.rng,
                         &mut self.sounds,
-                    );
+                    ),
+                    Err(_) => {}
                 }
             }
             SvcMessage::Sound(_)
@@ -2151,6 +2161,8 @@ impl ClientEffects {
         self.tempents
             .update_smoke(clock, &EntityWorld(env), &mut self.rng);
         self.step_geiger(env.local_player, env.local_origin);
+        let last = self.hud.clock.unwrap_or(env.time);
+        self.hud.screen_texts.step(env.time, last);
         self.hud.drawn(env.time);
         fired
     }
@@ -2597,7 +2609,9 @@ mod tests {
         assert_eq!(h.menu.as_ref().unwrap().text, "Choose a team");
         assert!(!h.menu.as_ref().unwrap().multipart);
         assert_eq!(h.motd, "Welcome to the server");
-        assert!(h.motd_complete && h.motd_arrived);
+        assert!(h.motd_complete);
+        assert_eq!(h.vgui_menu, Some(VguiMenuState::window(VGUI_MENU_MOTD)));
+        h.close_vgui_menus();
         h.handle(&um("BarTime", CsUserMsg::BarTime(0)), 9.0);
         assert!(h.bar.is_none());
         // Only the graphical buy menu closes, a text menu waits for the server's `slot10`.
@@ -2612,6 +2626,7 @@ mod tests {
             h.handle(&um("VGUIMenu", menu), 9.0);
             h.handle(&um("BuyClose", CsUserMsg::BuyClose), 9.0);
             assert_eq!(h.vgui_menu.is_some(), stays);
+            h.close_vgui_menus();
             assert!(h.menu.is_some());
         }
         // A second MOTD starts over.
@@ -2752,6 +2767,45 @@ mod tests {
         assert!(h.chat.is_empty() && h.deaths.is_empty());
         let left: Vec<u8> = h.text.iter().map(|line| line.dest).collect();
         assert_eq!(left, [2, 4]);
+    }
+
+    #[test]
+    fn the_windows_of_the_server_open_one_after_the_other() {
+        let mut h = HudState::default();
+        let open = |h: &HudState| h.vgui_menu.as_ref().map(|menu| menu.menu_id);
+        let ask = |h: &mut HudState, menu_id: u8| {
+            let menu = CsUserMsg::VguiMenu {
+                menu_id,
+                keys_bitmask: 0x3ff,
+                time: -1,
+                multipart: false,
+                name: String::new(),
+            };
+            h.handle(&um("VGUIMenu", menu), 0.0);
+        };
+        // One that is open or waits already keeps its place.
+        for menu_id in [2, 28, 2, 9, 28] {
+            ask(&mut h, menu_id);
+            assert_eq!(open(&h), Some(2));
+        }
+        for left in [Some(28), Some(9), None, None] {
+            h.close_vgui_menu();
+            assert_eq!(open(&h), left);
+        }
+        // The HUD of the next map and the end of a map close them all.
+        ask(&mut h, 2);
+        ask(&mut h, 9);
+        h.handle(&um("InitHUD", CsUserMsg::InitHud), 0.0);
+        assert_eq!((open(&h), h.vgui_waiting.len()), (None, 0));
+        ask(&mut h, 2);
+        ask(&mut h, 9);
+        h.handle(&SvcMessage::Intermission, 0.0);
+        assert_eq!((open(&h), h.vgui_waiting.len()), (None, 0));
+        // Then only the message of the day comes up, and it stays when the scoreboard goes on.
+        ask(&mut h, 2);
+        ask(&mut h, VGUI_MENU_MOTD);
+        h.handle(&SvcMessage::Intermission, 0.0);
+        assert_eq!(open(&h), Some(VGUI_MENU_MOTD));
     }
 
     #[test]
@@ -3495,6 +3549,10 @@ mod tests {
         assert_eq!(vals_t0[12], 0.0);
         assert!((vals_t1[12] - 25.0 / 12.0).abs() < 1e-4);
         assert!((vals_t2[12] - 1.0).abs() < 1e-4);
+        let styles = std::array::from_fn(|i| if i == 0 { "#OFF" } else { "" }.to_string());
+        let odd = evaluate_lightstyles(&styles, 0.0);
+        assert!(odd[0] > 255.0);
+        assert!((odd[1] - 256.0 / 264.0).abs() < 1e-6);
 
         fx.handle(
             &SvcMessage::Customization(CustomizationMsg {
@@ -3737,83 +3795,30 @@ mod tests {
         assert_eq!(h.force_cam, Some((1, 0, 0)));
     }
 
+    /// A director's colour is `0x00RRGGBB` whatever the top byte says, for both colours.
     #[test]
-    fn te_text_message_channels_and_director_dhud_decode_and_expire() {
+    fn director_text_keeps_its_floats() {
         let mut h = HudState::default();
-        // Channel 1 replaces channel 1 without clobbering channel 2.
-        let mk_te = |channel: u8, text: &str, hold_sec: u16, received_at: f64| TeTextMessage {
-            channel,
-            x: -1,
-            y: 2048,
-            effect: 0,
-            color1: [255, 176, 0, 255],
-            color2: [255, 255, 255, 255],
-            fadein: 26,
-            fadeout: 51,
-            holdtime: hold_sec * 256,
-            fxtime: None,
-            text: text.to_string(),
-            received_at,
-        };
-        h.push_te_text_message(mk_te(1, "FIRST", 2, 1.0), 1.0);
-        h.push_te_text_message(mk_te(2, "SECOND", 2, 1.0), 1.0);
-        h.push_te_text_message(mk_te(1, "REPLACED", 2, 1.2), 1.2);
-        assert_eq!(h.te_text_messages.len(), 2);
-        assert!(h.te_text_messages.iter().any(|m| m.text == "REPLACED"));
-        assert!(h.te_text_messages.iter().any(|m| m.text == "SECOND"));
-
-        // AMXX / mod `SVC_DIRECTOR` `DRC_CMD_MESSAGE` (LE 0x00RRGGBB color).
-        let mut drc = Vec::new();
-        drc.push(cs_proto48::messages::drc::CMD_MESSAGE);
-        drc.push(0); // fade effect
-        let packed: u32 = (255 << 16) | (120 << 8) | 40;
-        drc.extend_from_slice(&packed.to_le_bytes());
-        for f in [-1.0f32, 0.25, 0.1, 0.2, 2.0, 0.0] {
-            drc.extend_from_slice(&f.to_le_bytes());
+        let mut drc = vec![cs_proto48::messages::drc::CMD_MESSAGE, 2];
+        drc.extend(0x7fff_7828_u32.to_le_bytes());
+        for f in [-1.0f32, 0.25, 0.01, 0.2, 2.0, 0.07] {
+            drc.extend(f.to_le_bytes());
         }
-        drc.extend_from_slice(b"RETAKES BOMBSITE A\0");
+        drc.extend(b"RETAKES BOMBSITE A\0");
         h.handle(&SvcMessage::Director(drc), 1.5);
-        let dhud = h
-            .te_text_messages
-            .iter()
-            .find(|m| m.text == "RETAKES BOMBSITE A")
-            .expect("decoded DRC_CMD_MESSAGE");
-        assert_eq!(dhud.channel, 0);
-        assert_eq!(dhud.color1, [255, 120, 40, 255]);
-        assert_eq!(dhud.x, -8192);
-        assert_eq!(dhud.y, 2048);
-
-        // Expiry cleans up after fadein + hold + fadeout.
-        h.prune_te_text_messages(6.0);
-        assert!(h.te_text_messages.is_empty());
-    }
-
-    #[test]
-    fn gap_264_scanout_message_expires_after_fadein_per_char_not_fxtime() {
-        let mut h = HudState::default();
-        let mut m = TeTextMessage {
-            channel: 0,
-            x: -1,
-            y: -1,
+        let (_, text, since) = h.screen_texts.shown().next().unwrap();
+        let want = ScreenText {
+            position: [-1.0, 0.25],
             effect: 2,
-            color1: [255, 255, 255, 255],
-            color2: [0, 0, 0, 255],
-            // fadein 0.01s/char (2.56/256 rounds to 3), fxtime 0.25s, hold 1s, fadeout 1s.
-            fadein: 3,
-            fadeout: 256,
-            holdtime: 256,
-            fxtime: Some(64),
-            text: "ABCDEFGHIJ".to_string(),
-            received_at: 0.0,
+            color1: [255, 120, 40],
+            color2: [255, 120, 40],
+            fadein: 0.01,
+            fadeout: 0.2,
+            holdtime: 2.0,
+            fxtime: 0.07,
+            text: "RETAKES BOMBSITE A".into(),
         };
-        m.received_at = 0.0;
-        h.push_te_text_message(m, 0.0);
-        // 10 chars * 3/256 + 1 + 1 = ~2.12s (+0.1 slack): alive at 2.0, gone at 2.4. The old
-        // fxtime-based total (10 * 0.25 + 2 = 4.5s) would still keep it.
-        h.prune_te_text_messages(2.0);
-        assert_eq!(h.te_text_messages.len(), 1);
-        h.prune_te_text_messages(2.4);
-        assert!(h.te_text_messages.is_empty());
+        assert_eq!((text, since), (&want, 1.5));
     }
 }
 

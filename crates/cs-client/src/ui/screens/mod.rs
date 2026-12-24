@@ -6,7 +6,9 @@ pub mod dialogs;
 pub mod motd;
 pub mod server_browser;
 pub mod server_browser_store;
+pub mod server_windows;
 pub mod spectator;
+mod text_window;
 
 pub use buy_team_class::{
     Belongings, BuyClassTeamMenuUi, BuyGridCtx, BuyGridLook, BuyMenuRenderCtx, GridBind,
@@ -22,6 +24,7 @@ pub use motd::{MotdRenderCtx, MotdVguiUi};
 pub use server_browser::{
     ServerBrowserEntry, ServerBrowserRenderCtx, ServerBrowserTab, ServerBrowserUi, ServerFilter,
 };
+pub use server_windows::{ServerWindowCtx, WindowKey, follow_server_windows, window_key};
 pub use spectator::{
     InsetBox, LineLook, SpecSidebarPlayer, SpectatorMode, SpectatorRenderCtx, SpectatorTarget,
     SpectatorVguiUi, collect_spec_sidebar_players,

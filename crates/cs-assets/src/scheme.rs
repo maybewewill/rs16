@@ -1887,6 +1887,14 @@ mod tests {
             spec_pip.contains('\n') && spec_pip.contains("Picture-In-Picture"),
             "retail multi-line Spec_No_PIP must parse: {spec_pip:?}"
         );
+        // The help for spectators is in `valve_*.txt`, in every language.
+        let help = loc.resolve("#Spec_Help_Text");
+        assert!(help.lines().count() > 10, "{help:?}");
+        if vfs.exists("resource/valve_russian.txt") {
+            let russian = LocalizationTable::load_language(&vfs, "russian");
+            let text = russian.resolve("#Spec_Help_Text");
+            assert!(text.lines().count() > 10 && !text.is_ascii(), "{text:?}");
+        }
     }
 
     #[test]

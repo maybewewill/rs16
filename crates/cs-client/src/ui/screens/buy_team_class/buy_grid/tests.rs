@@ -484,7 +484,8 @@ fn a_menu_of_a_plugin_takes_the_place_and_its_numbers_buy_nothing() {
 #[test]
 fn only_the_buying_keys_go_on_working() {
     assert_eq!(grid_bind(" BUY "), Some(GridBind::Close));
-    for command in ["buyequip", "buyammo1", "buyammo2", "autobuy", "rebuy"] {
+    assert_eq!(grid_bind("buyequip"), Some(GridBind::Equipment));
+    for command in ["buyammo1", "buyammo2", "autobuy", "rebuy"] {
         assert_eq!(grid_bind(command), Some(GridBind::Run), "{command}");
     }
     for command in ["+moveleft", "m4a1", "lastinv", "drop", "+reload"] {

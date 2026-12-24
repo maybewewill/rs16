@@ -484,21 +484,24 @@ fn precache_sound(eng: &mut EngineApi<'_>, name: &str) {
     }
 }
 
-/// The end of `CWorld::Spawn` (world.cpp 215-272, vanilla branch, read 2026-11-22): the briefing of
-/// the map, `maps/<mapname>.txt`, or else `maps/default.txt`, is loaded and, when it holds
-/// anything, precached as a generic file (the client reads it for the briefing window).
-/// `briefings` are the briefing files that exist.
+/// The end of `CWorld::Spawn` (mp.dll `0x100c2c00`): the briefing of the map, `maps/<mapname>.txt`,
+/// or else `maps/default.txt`, is loaded and, when it holds anything, precached as a generic file
+/// (the client reads it for the briefing window). Returns its text.
 pub(crate) fn precache_briefing(
     eng: &mut EngineApi<'_>,
-    briefings: &std::collections::BTreeSet<String>,
-) {
+    briefings: &std::collections::BTreeMap<String, String>,
+) -> String {
     let map_file = format!("maps/{}.txt", eng.map_name());
     // The names are lower case, the way `Vfs` keys its files; the file system is not case
     // sensitive for the original.
-    if briefings.contains(&map_file.to_ascii_lowercase()) {
+    if let Some(text) = briefings.get(&map_file.to_ascii_lowercase()) {
         precache_generic(eng, &map_file);
-    } else if briefings.contains("maps/default.txt") {
+        text.clone()
+    } else if let Some(text) = briefings.get("maps/default.txt") {
         precache_generic(eng, "maps/default.txt");
+        text.clone()
+    } else {
+        String::new()
     }
 }
 

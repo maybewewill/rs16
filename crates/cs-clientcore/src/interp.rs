@@ -576,14 +576,6 @@ fn link_packet_entities(
             continue;
         }
 
-        if model != ModelKind::Brush {
-            // "NOTE: never pass sprites with rendercolor '0 0 0' it's a stupid Valve Hammer
-            // Editor bug"
-            if ent.curstate.rendercolor == [0, 0, 0] {
-                ent.curstate.rendercolor = [255, 255, 255];
-            }
-        }
-
         // "XASH SPECIFIC"
         if ent.curstate.rendermode == 0 && ent.curstate.renderfx == 0 {
             ent.curstate.renderamt = 255;
