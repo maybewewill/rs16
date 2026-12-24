@@ -15,6 +15,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cs_clientcore::console_dumps::{LoadedSound, SoundFormat};
 use cs_clientcore::{PrecacheTables, SoundCommand, SoundStart, VoiceEvent};
 use cs_vfs::Vfs;
 use glam::Vec3;
@@ -30,7 +31,7 @@ use crate::audio::mouth::MouthTable;
 use crate::audio::music::{MusicCommand, MusicController};
 use crate::audio::resample::OutputResampler;
 use crate::audio::sentences::{SentenceTable, parse_vox_body};
-use crate::audio::sfx::{Sfx, load_sfx};
+use crate::audio::sfx::{Sfx, SfxData, load_sfx};
 use crate::audio::snd_mix::Sample;
 use crate::audio::voice::{VoiceGain, VoiceManager};
 
@@ -670,6 +671,59 @@ impl AudioEngine {
 
     pub fn cached_wav_count(&self) -> usize {
         self.wav_cache.values().filter(|v| v.is_some()).count()
+    }
+
+    /// The sounds in memory, for `soundlist`, in the order of their names.
+    pub fn loaded_sounds(&self) -> Vec<LoadedSound> {
+        let mut list: Vec<LoadedSound> = self
+            .wav_cache
+            .values()
+            .flatten()
+            .map(|sfx| {
+                let bits: u16 = match sfx.data {
+                    SfxData::I8(_) => 8,
+                    SfxData::I16(_) => 16,
+                };
+                LoadedSound {
+                    name: sfx.name.to_string(),
+                    looped: sfx.loop_start >= 0,
+                    bits,
+                    bytes: sfx.len() as usize * usize::from(bits / 8),
+                }
+            })
+            .collect();
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        list
+    }
+
+    /// What the sound goes out as, for `soundinfo`; `None` without an output. The mixer keeps
+    /// no ring buffer of the device, so its two numbers are 0.
+    pub fn sound_format(&self) -> Option<SoundFormat> {
+        self.output.as_ref()?;
+        let mixed = self.format_sound_list();
+        let playing = mixed
+            .lines()
+            .next()
+            .and_then(|l| l.rsplit(' ').next())
+            .and_then(|n| n.parse().ok());
+        Some(SoundFormat {
+            channels: 2,
+            samples: 0,
+            samplepos: 0,
+            samplebits: 16,
+            speed: MIX_SAMPLE_RATE,
+            playing: playing.unwrap_or(0),
+        })
+    }
+
+    /// `soundfade` typed at the console.
+    pub fn console_fade(&mut self, percent: u8, hold_time: u8, fade_out: u8, fade_in: u8) {
+        let _ = self.try_send(AudioCommand::TriggerFade {
+            percent,
+            hold_time,
+            fade_out,
+            fade_in,
+        });
     }
 
     /// Eagerly decodes common weapon, footstep, player, item, debris, radio, and UI WAVs

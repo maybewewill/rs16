@@ -3,6 +3,7 @@
 //! Both run the same [`Connection`]; only the transport differs. Nothing here touches a window
 //! or a GPU, so the tests run headless.
 
+use cs_clientcore::console_dumps;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::ToSocketAddrs;
 use std::sync::Arc;
@@ -875,7 +876,7 @@ impl Session {
     }
 
     pub fn delta_stats_summary(&self) -> String {
-        with_conn!(self, c => c.delta_stats_summary(), else "No active session.".to_string())
+        with_conn!(self, c => c.delta_stats_summary(), else console_dumps::delta_stats(None))
     }
 
     pub fn with_net_graph<R>(
@@ -973,23 +974,34 @@ impl Session {
         }
     }
 
-    pub fn precache_models_summary(&self) -> String {
+    /// `mcache`.
+    pub fn model_list(&self) -> String {
+        self.with_precache(console_dumps::model_list)
+            .unwrap_or_else(|| console_dumps::model_list(&Default::default()))
+    }
+
+    /// `entities`: empty without a game.
+    pub fn entity_list(&self) -> String {
         match &self.kind {
             Kind::Demo { player, .. } => {
-                let mut out = format!("Cached models ({}):\n", player.precache().models.len());
-                for (idx, e) in &player.precache().models {
-                    out.push_str(&format!("  {idx:>3}: {}\n", e.name));
-                }
-                out
+                console_dumps::entity_list(&player.frames().entities, player.precache())
             }
-            _ => with_conn!(self, c => {
-                let mut out = format!("Cached models ({}):\n", c.precache().models.len());
-                for (idx, e) in &c.precache().models {
-                    out.push_str(&format!("  {idx:>3}: {}\n", e.name));
-                }
-                out
-            }, else "No active session.".to_string()),
+            _ => with_conn!(
+                self,
+                c => console_dumps::entity_list(&c.frames().entities, c.precache()),
+                else String::new()
+            ),
         }
+    }
+
+    /// The `fullserverinfo` typed at the console.
+    pub fn set_full_server_info(&mut self, info: &str) {
+        with_conn_mut!(self, c => c.set_full_server_info(info), else ());
+    }
+
+    /// `upload` typed at the console.
+    pub fn upload_custom_decal(&mut self) {
+        with_conn_mut!(self, c => c.upload_custom_decal(), else ());
     }
 
     #[cfg(test)]

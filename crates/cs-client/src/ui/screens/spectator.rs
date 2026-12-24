@@ -1000,7 +1000,9 @@ impl SpectatorVguiUi {
                                     {
                                         if item.command == "spec_menu 0" {
                                             self.settings_popup = false;
-                                        } else if item.is_toggle {
+                                        } else if item.is_toggle
+                                            && !item.command.starts_with("spec_draw")
+                                        {
                                             let cvar = toggled_cvar(&item.command);
                                             let next = !cvars.get_bool(cvar);
                                             cvars.set(cvar, if next { "1" } else { "0" });
@@ -1010,7 +1012,7 @@ impl SpectatorVguiUi {
                                     }
                                 }
                             } else {
-                                for (idx, (cvar, lbl)) in [
+                                for (idx, (name, lbl)) in [
                                     ("spec_autodirector_internal", "Auto Director"),
                                     ("spec_drawnames", "Player Names"),
                                     ("spec_drawcone", "Overview View Cones"),
@@ -1020,6 +1022,7 @@ impl SpectatorVguiUi {
                                 .iter()
                                 .enumerate()
                                 {
+                                    let cvar = toggled_cvar(name);
                                     let on = cvars.get_bool(cvar);
                                     let (rr, _) = ui.allocate_exact_size(
                                         Vec2::new(190.0, 20.0),
@@ -1042,7 +1045,11 @@ impl SpectatorVguiUi {
                                         )
                                         .clicked()
                                     {
-                                        cvars.set(cvar, if on { "0" } else { "1" });
+                                        if name.starts_with("spec_draw") {
+                                            actions.extend(cvars.execute_script(name));
+                                        } else {
+                                            cvars.set(cvar, if on { "0" } else { "1" });
+                                        }
                                     }
                                 }
                             }
@@ -1382,10 +1389,14 @@ struct FlatSpecItem {
     is_toggle: bool,
 }
 
-/// The cvar behind a check item: `spec_autodirector` is a command that toggles another one.
+/// The cvar behind a check item: `spec_autodirector` and the `spec_draw` items are commands that
+/// toggle another one.
 fn toggled_cvar(command: &str) -> &str {
     match command {
         "spec_autodirector" => "spec_autodirector_internal",
+        "spec_drawnames" => "spec_drawnames_internal",
+        "spec_drawcone" => "spec_drawcone_internal",
+        "spec_drawstatus" => "spec_drawstatus_internal",
         other => other,
     }
 }

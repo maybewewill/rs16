@@ -3,6 +3,8 @@
 //! input as a usercmd, steps the session, draws the scene and the HUD the session built, and
 //! plays the sounds it queued.
 
+mod original;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -396,6 +398,10 @@ pub struct Cs16App {
     vgui_rt: VguiRuntime,
     buy_team_class_ui: BuyClassTeamMenuUi,
     motd_ui: MotdVguiUi,
+    /// Title and text `spec_help` put into the MOTD window.
+    help_page: Option<(String, String)>,
+    /// `timerefresh` while it turns the view, and when it last did.
+    time_refresh: Option<(cs_clientcore::console_dumps::TimeRefresh, Instant)>,
     spectator_ui: SpectatorVguiUi,
     director_switch: cs_client::chase_camera::DirectorSwitch,
     command_menu_ui: CommandMenuUi,
@@ -689,6 +695,8 @@ impl Cs16App {
             vgui_rt,
             buy_team_class_ui: BuyClassTeamMenuUi::default(),
             motd_ui: MotdVguiUi::default(),
+            help_page: None,
+            time_refresh: None,
             spectator_ui,
             director_switch: Default::default(),
             command_menu_ui,
@@ -1413,6 +1421,10 @@ impl Cs16App {
             // `_vgui_menus 1` asks server for VGUIMenu dialogs; `_vgui_menus 0` uses ShowMenu.
             text_menus: !self.cvars.get_bool("_vgui_menus"),
             initial_cvars,
+            max_clients: self
+                .cvars
+                .max_players()
+                .unwrap_or(LocalOptions::default().max_clients),
             ..LocalOptions::default()
         };
         match Session::start_local(&vfs, map_name, &opts) {
@@ -1554,7 +1566,7 @@ impl Cs16App {
     fn engine_command(&mut self, command: &str, args: &[String]) {
         let out = match command {
             "appenddemo" => self.append_demo(args),
-            "listdemo" | "swapdemo" | "setdemoinfo" => {
+            "listdemo" | "swapdemo" | "setdemoinfo" | "removedemo" => {
                 let busy = self.recording_demo.is_some() || self.session.is_demo();
                 demo_files::run(&self.demo_dir(), command, args, busy)
             }
@@ -1576,7 +1588,7 @@ impl Cs16App {
                 }
                 out
             }
-            _ => Vec::new(),
+            _ => self.original_command(command, args),
         };
         for line in out {
             self.cvars.info(line);
@@ -1674,6 +1686,22 @@ impl Cs16App {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf()
+    }
+
+    /// `condump` (GameUI.dll `0x10028c40`): the first free number, so no older file is written over.
+    fn dump_console(&mut self) {
+        let dir = self.demo_dir();
+        let names = (0..1000).map(|n| format!("condump{n:03}.txt"));
+        let Some(name) = names.into_iter().find(|n| !dir.join(n).exists()) else {
+            self.cvars
+                .info("Can't condump! Too many existing condump output files in the gamedir!");
+            return;
+        };
+        let said = match std::fs::write(dir.join(&name), self.cvars.format_console_dump()) {
+            Ok(()) => "console dumped to",
+            Err(_) => "Unable to condump to",
+        };
+        self.cvars.info(format!("{said} {name}"));
     }
 
     /// `appenddemo <demoname> <cd track>` (hw.dll `0x10198080`): records, and `stop` adds what was
@@ -1909,13 +1937,13 @@ impl Cs16App {
         let local_path = Path::new(filename);
         if let Ok(content) = std::fs::read_to_string(local_path) {
             self.say_execing(filename);
-            return self.cvars.execute_script(&content);
+            return self.cvars.execute_file(filename, &content);
         }
         if let Some(vfs) = &self.vfs
             && let Ok(content) = vfs.read_string_lossy(filename)
         {
             self.say_execing(filename);
-            return self.cvars.execute_script(&content);
+            return self.cvars.execute_file(filename, &content);
         }
         if !cs_cvar::engine_texts::exec_may_be_missing(filename) {
             self.cvars.info(format!("couldn't exec {filename}"));
@@ -2175,6 +2203,7 @@ impl Cs16App {
             && self.is_in_game()
         {
             self.feeds.motd_shown = true;
+            self.help_page = None;
             self.feeds.motd_open = true;
             self.motd_ui.open = true;
         }
@@ -2203,7 +2232,6 @@ impl Cs16App {
                     EngineAction::LoadMap(name) => self.start_local_map(&name),
                     EngineAction::Disconnect => {
                         self.end_session();
-                        self.cvars.info("Disconnected to main menu.");
                     }
                     EngineAction::QuitPrompt => {
                         self.quit_prompt_open = true;
@@ -2490,15 +2518,18 @@ impl Cs16App {
                             self.cvars.info(format!("recording to {clean}.dem."));
                         }
                     }
-                    EngineAction::StopDemo => {
+                    EngineAction::StopRecording => {
                         if self.recording_demo.is_some() {
                             self.finish_demo();
-                        } else if self.session.is_demo() {
+                        } else {
+                            self.cvars.info("Not recording a demo.");
+                        }
+                    }
+                    EngineAction::StopDemo => {
+                        if self.session.is_demo() {
                             self.end_session();
                             self.demo_player_ui.state =
                                 cs_client::ui::screens::DemoTransportState::Stopped;
-                        } else {
-                            self.cvars.info("Not recording a demo.");
                         }
                     }
                     EngineAction::PlayDemo(name) => {
@@ -2562,26 +2593,7 @@ impl Cs16App {
                     EngineAction::ForceCenterView => {
                         self.camera.pitch_deg = 0.0;
                     }
-                    EngineAction::ConDump(opt_name) => {
-                        let file_name = opt_name
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| "condump000.txt".to_string());
-                        let out_path = self
-                            .config_path
-                            .parent()
-                            .filter(|p| !p.as_os_str().is_empty())
-                            .unwrap_or_else(|| Path::new("."))
-                            .join(&file_name);
-                        let dump = self.cvars.format_console_dump();
-                        match std::fs::write(&out_path, dump) {
-                            Ok(()) => self
-                                .cvars
-                                .info(format!("console dumped to {}", out_path.display())),
-                            Err(e) => self
-                                .cvars
-                                .warn(format!("condump failed ({}): {e}", out_path.display())),
-                        }
-                    }
+                    EngineAction::ConDump => self.dump_console(),
                     EngineAction::Retry => {
                         if let Some(addr) = self.last_connect_addr.clone() {
                             self.connect_remote(&addr);
@@ -2616,8 +2628,6 @@ impl Cs16App {
                     EngineAction::RestartMap => {
                         if let Some(m) = self.session.loaded_map().map(str::to_string) {
                             self.start_local_map(&m);
-                        } else {
-                            self.cvars.warn("restart: no active map");
                         }
                     }
                     EngineAction::ShutdownServer => {
@@ -2648,8 +2658,13 @@ impl Cs16App {
                                 self.demo_playlist = args;
                                 self.demo_playlist_idx = 0;
                             }
+                            // `demos` leaves the server before it looks at its list (hw.dll
+                            // `0x101cceb0`).
+                            if kind == "demos" {
+                                self.end_session();
+                            }
                             if self.demo_playlist.is_empty() {
-                                self.cvars.info("No demos in demo playlist.");
+                                self.cvars.info("No demos listed with startdemos");
                             } else {
                                 let idx = self.demo_playlist_idx % self.demo_playlist.len();
                                 let next = self.demo_playlist[idx].clone();
@@ -2665,7 +2680,7 @@ impl Cs16App {
                         }
                     }
                     EngineAction::MCache => {
-                        let summary = self.session.precache_models_summary();
+                        let summary = self.session.model_list();
                         for line in summary.lines() {
                             self.cvars.info(line);
                         }
@@ -2678,7 +2693,6 @@ impl Cs16App {
                     }
                     EngineAction::DeltaClear => {
                         self.session.delta_clear();
-                        self.cvars.info("Delta frame history cleared.");
                     }
                     EngineAction::StartMovie(name, fps) => self.start_movie(&name, fps),
                     EngineAction::EndMovie => self.end_movie(),
@@ -3201,6 +3215,17 @@ impl Cs16App {
         repeat: bool,
         event_loop: Option<&ActiveEventLoop>,
     ) -> bool {
+        // The Keyboard page gets the next key whatever it does otherwise, as the engine's key
+        // trap does for the original.
+        if pressed
+            && !repeat
+            && self.options_ui.waits_for_key()
+            && let Some(name) = physical_key_to_goldsrc(code)
+        {
+            self.options_ui.take_key(name, &mut self.cvars);
+            return true;
+        }
+
         if code == KeyCode::Backquote && pressed && !repeat {
             self.console_ui.toggle();
             self.sync_cursor_capture();
@@ -3680,6 +3705,10 @@ impl Cs16App {
                     ConnState::Redirect(addr) => Some(addr.clone()),
                     _ => None,
                 };
+                // What the server said in the same packet still belongs to the game that ends.
+                for line in self.session.take_console_lines() {
+                    self.cvars.info(line);
+                }
                 self.end_session();
                 if let Some(addr) = redirect {
                     // Retail `S2C_REDIRECT`: "Redirecting connection to %s." then `connect`.
@@ -3687,7 +3716,11 @@ impl Cs16App {
                         .info(format!("Redirecting connection to {addr}."));
                     self.connect_remote(&addr);
                 } else if let Some((title, why)) = reason {
-                    self.cvars.error(format!("Disconnected: {why}"));
+                    // `COM_ExplainDisconnection` (hw.dll `0x101b77b0`): the reason alone, and
+                    // only when it is not one of the menu's own texts.
+                    if why != cs_clientcore::connection::SERVER_TIMEOUT_REASON {
+                        self.cvars.info(why.clone());
+                    }
                     if why == cs_clientcore::connection::BAD_PASSWORD_REJECT_REASON
                         || why.to_ascii_lowercase().contains("bad password")
                         || why.to_ascii_lowercase().contains("invalid password")
@@ -4483,7 +4516,7 @@ impl Cs16App {
                 }
                 has_view = true;
             }
-            if !self.cvars.get_bool("spec_drawcone") {
+            if !self.cvars.get_bool("spec_drawcone_internal") {
                 self.frame_view.map.cone = None;
             }
             self.collect_hud_feeds(inputs.now);
@@ -4692,11 +4725,18 @@ impl Cs16App {
         } else if !use_vgui_menus {
             self.buy_team_class_ui.close();
         }
-        let motd_raw: Option<String> = self
-            .motd_ui
-            .open
-            .then(|| self.session.with_hud(|h| h.motd.clone()))
-            .flatten();
+        if !self.motd_ui.open {
+            self.help_page = None;
+        }
+        let help_title = self.help_page.as_ref().map(|page| page.0.clone());
+        let motd_raw: Option<String> = match &self.help_page {
+            Some(page) => Some(page.1.clone()),
+            None => self
+                .motd_ui
+                .open
+                .then(|| self.session.with_hud(|h| h.motd.clone()))
+                .flatten(),
+        };
 
         let local_speed = self.session.local_speed();
         let map_name = self.session.loaded_map().unwrap_or("").to_string();
@@ -5071,7 +5111,7 @@ impl Cs16App {
                     });
                 }
                 if let Some(view) = main_map
-                    && self.cvars.get_bool("spec_drawnames")
+                    && self.cvars.get_bool("spec_drawnames_internal")
                 {
                     draw_map_names(
                         &map_painter,
@@ -5338,7 +5378,7 @@ impl Cs16App {
                 let motd_ctx = MotdRenderCtx {
                     vfs: self.vfs.as_ref(),
                     loc: self.loc.as_ref(),
-                    hostname: &hostname,
+                    hostname: help_title.as_deref().unwrap_or(&hostname),
                     raw_motd,
                 };
                 if self
@@ -5752,6 +5792,7 @@ impl Cs16App {
         rt.renderer.set_screen_fade(screen_fade_draw);
 
         let mut render_cam = self.camera.clone();
+        original::step_time_refresh(&mut self.time_refresh, &mut self.cvars, &mut render_cam);
         let mut fov = default_fov;
         let mut viewmodel_inst: Option<(&str, glam::Mat4, i32, i32, f32, bool)> = None;
         let default_lightstyles = [1.0f32; 64];
@@ -7039,7 +7080,7 @@ fn exec_startup_config_chain(cvars: &mut CVarRegistry, vfs: Option<&Vfs>, config
         }
 
         for content in sources {
-            let actions = cvars.execute_script(&content);
+            let actions = cvars.execute_file(&norm, &content);
             let mut nested: Vec<String> = actions
                 .into_iter()
                 .filter_map(|a| match a {
@@ -8593,9 +8634,35 @@ mod tests {
                 "Playing demo from nothere.dem.\nCoudn't open demo file nothere.dem.\n\
                  Viewdemo: couldn't load demo nothere.dem.",
             ),
+            ("demos", "No demos listed with startdemos"),
+            ("connect", "usage: connect <server>"),
+            ("stopdemo", ""),
+            ("stop", "Not recording a demo."),
+            ("dlfile", ""),
+            ("restart", ""),
+            ("disconnect", ""),
         ] {
             assert_eq!(typed(&mut app, line).join("\n"), answer, "{line}");
         }
+    }
+
+    #[test]
+    fn condump_takes_the_first_free_number() {
+        let dir = std::env::temp_dir().join(format!("cs16-condump-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("condump000.txt"), "old").unwrap();
+        let mut app = Cs16App::new(LaunchConfig::default());
+        app.config_path = dir.join("config.cfg");
+        typed(&mut app, "echo first");
+        assert_eq!(
+            typed(&mut app, "condump ../elsewhere.txt"),
+            ["console dumped to condump001.txt"]
+        );
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        assert_eq!(read("condump000.txt"), "old");
+        assert!(read("condump001.txt").contains("first\r\n"));
+        assert!(!dir.join("../elsewhere.txt").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

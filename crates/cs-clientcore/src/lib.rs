@@ -10,6 +10,7 @@
 pub mod camera;
 pub mod commands;
 pub mod connection;
+pub mod console_dumps;
 pub mod cvars;
 pub mod cz_hud;
 pub mod demo;

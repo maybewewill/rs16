@@ -154,7 +154,7 @@ pub fn list_help(cvars: bool, dedicated: bool) -> String {
         return log;
     }
     format!(
-        "{name:<18}: List all {what}\n{name} [Partial] : List {what} starting with 'Partial'\n{log}"
+        "{name}           : List all {what}\n{name} [Partial] : List {what} starting with 'Partial'\n{log}"
     )
 }
 
@@ -275,5 +275,17 @@ pub fn motd(file: &str, read: impl FnOnce(&str) -> Option<Vec<u8>>) -> String {
         Some(text) if text.is_empty() => String::new(),
         Some(text) => format!("motd:{}", String::from_utf8_lossy(&text)),
         None => format!("Unable to open {file}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_list_helps_have_the_colon_of_the_original() {
+        let first = |cvars| list_help(cvars, false).lines().next().unwrap().to_string();
+        assert_eq!(first(true), "CvarList           : List all cvars");
+        assert_eq!(first(false), "CmdList           : List all commands");
     }
 }

@@ -3,6 +3,8 @@
 //! full VGUI2 screens & console autocomplete, layout-independent `CVarRegistry` keybinds,
 //! gesture-gated 1-to-1 WebAudio event queueing, and headless `FrameView` generation.
 
+mod original;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -579,7 +581,7 @@ impl WebClientState {
             );
         }
         if let Some(cfg) = storage.load("config.cfg") {
-            let _ = cvars.execute_script(&cfg);
+            let _ = cvars.execute_file("config.cfg", &cfg);
         }
         cvars.clear_dirty();
         let last_log_seen = cvars.log_lines().len();
@@ -892,7 +894,7 @@ impl WebClientState {
                 sources.push(content);
             }
             for content in sources {
-                let actions = self.cvars.execute_script(&content);
+                let actions = self.cvars.execute_file(&norm, &content);
                 let mut nested: Vec<String> = actions
                     .into_iter()
                     .filter_map(|a| match a {
@@ -1103,7 +1105,8 @@ impl WebClientState {
     }
 
     pub fn start_local(&mut self, map: &str, bots: u32) -> Result<(), String> {
-        self.start_local_mode(map, bots, 16, false)
+        let max_clients = self.cvars.max_players().unwrap_or(16);
+        self.start_local_mode(map, bots, max_clients, false)
     }
 
     /// Starts an in-browser listen server supporting the local host player plus external
@@ -2193,13 +2196,13 @@ impl WebClientState {
         let norm = filename.trim().replace('\\', "/").to_ascii_lowercase();
         if let Some(content) = self.storage.load(&norm) {
             self.say_execing(filename);
-            return self.cvars.execute_script(&content);
+            return self.cvars.execute_file(filename, &content);
         }
         if let Some(vfs) = &self.vfs
             && let Ok(content) = vfs.read_string_lossy(filename)
         {
             self.say_execing(filename);
-            return self.cvars.execute_script(&content);
+            return self.cvars.execute_file(filename, &content);
         }
         if !cs_cvar::engine_texts::exec_may_be_missing(filename) {
             self.cvars.info(format!("couldn't exec {filename}"));
@@ -2230,7 +2233,6 @@ impl WebClientState {
                             self.save_config();
                         }
                         self.disconnect();
-                        self.cvars.info("Disconnected to main menu.");
                     }
                     EngineAction::ExecFile(file) => queue.extend(self.exec_cfg_file(&file)),
                     EngineAction::WriteConfig => self.save_config(),
@@ -2417,6 +2419,39 @@ impl WebClientState {
                         };
                         self.cvars.set("cl_crosshair_color", next);
                     }
+                    EngineAction::MCache => {
+                        let list = match &self.session {
+                            SessionMode::Idle => {
+                                cs_clientcore::console_dumps::model_list(&Default::default())
+                            }
+                            SessionMode::Local { game } => {
+                                cs_clientcore::console_dumps::model_list(
+                                    game.connection().precache(),
+                                )
+                            }
+                            SessionMode::Remote { conn, .. } => {
+                                cs_clientcore::console_dumps::model_list(conn.precache())
+                            }
+                        };
+                        for line in list.lines() {
+                            self.cvars.info(line);
+                        }
+                    }
+                    EngineAction::DeltaStats => {
+                        let stats = match &self.session {
+                            SessionMode::Idle => cs_clientcore::console_dumps::delta_stats(None),
+                            SessionMode::Local { game } => game.connection().delta_stats_summary(),
+                            SessionMode::Remote { conn, .. } => conn.delta_stats_summary(),
+                        };
+                        for line in stats.lines() {
+                            self.cvars.info(line);
+                        }
+                    }
+                    EngineAction::DeltaClear => match &mut self.session {
+                        SessionMode::Idle => {}
+                        SessionMode::Local { game } => game.connection_mut().delta_clear(),
+                        SessionMode::Remote { conn, .. } => conn.delta_clear(),
+                    },
                     // The other engine commands need files or sockets of the machine.
                     EngineAction::Engine(command, _) if command == "cl_messages" => {
                         let load = match &self.session {
@@ -2429,6 +2464,9 @@ impl WebClientState {
                         for line in cs_clientcore::message_load::message_load_lines(&load) {
                             self.cvars.info(line);
                         }
+                    }
+                    EngineAction::Engine(command, args) => {
+                        self.original_command(&command, &args);
                     }
                     EngineAction::ShowVoiceBans => {
                         for line in cs_client::ui::screens::dialogs::voice_ban_lines(
@@ -3120,7 +3158,9 @@ impl WebClientState {
                     self.last_connect_addr = Some(addr.clone());
                     self.pending_remote_connect = Some(addr);
                 } else if let Some((title, why)) = reason {
-                    self.cvars.error(format!("Disconnected: {why}"));
+                    if why != cs_clientcore::connection::SERVER_TIMEOUT_REASON {
+                        self.cvars.info(why.clone());
+                    }
                     if why == cs_clientcore::connection::BAD_PASSWORD_REJECT_REASON
                         || why.to_ascii_lowercase().contains("bad password")
                         || why.to_ascii_lowercase().contains("invalid password")
@@ -5038,8 +5078,8 @@ impl WebClientState {
                         h,
                         fv.eye,
                         self.camera.yaw_deg,
-                        self.cvars.get_bool("spec_drawcone"),
-                        self.cvars.get_bool("spec_drawnames"),
+                        self.cvars.get_bool("spec_drawcone_internal"),
+                        self.cvars.get_bool("spec_drawnames_internal"),
                         &names,
                     );
                 }
@@ -5088,7 +5128,7 @@ impl WebClientState {
                             h,
                             centre,
                             self.camera.yaw_deg,
-                            self.cvars.get_bool("spec_drawcone"),
+                            self.cvars.get_bool("spec_drawcone_internal"),
                             false,
                             &names,
                         );

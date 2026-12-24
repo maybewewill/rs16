@@ -212,24 +212,6 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         "Show crosshair while spectating (0 or 1)",
     );
     reg.register(
-        "spec_drawstatus",
-        "1",
-        arch,
-        "Draw spectator status bar (0 or 1)",
-    );
-    reg.register(
-        "spec_drawcone",
-        "1",
-        arch,
-        "Draw spectator overview view cones (0 or 1)",
-    );
-    reg.register(
-        "spec_drawnames",
-        "1",
-        arch,
-        "Draw player names in spectator overview (0 or 1)",
-    );
-    reg.register(
         "spec_pip",
         "0",
         arch,

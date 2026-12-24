@@ -1028,7 +1028,7 @@ pub fn draw_top_left_console_overlays(
             .iter()
             .filter(|(_, ts)| now_sec - *ts <= notify_time)
             .rev()
-            .take(4)
+            .take(cvars.notify_lines())
             .collect::<Vec<_>>()
             .into_iter()
             .rev()

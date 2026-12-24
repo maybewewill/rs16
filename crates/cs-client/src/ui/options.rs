@@ -1184,6 +1184,22 @@ impl OptionsUi {
         }
     }
 
+    /// The Keyboard page waits for the key of an action.
+    pub fn waits_for_key(&self) -> bool {
+        self.open && self.rebinding_cmd.is_some()
+    }
+
+    /// The awaited key by the name the game has for it. egui calls the keys of the number pad by
+    /// their digits, so the window hands them in itself. Escape leaves everything as it was.
+    pub fn take_key(&mut self, key: &str, cvars: &mut CVarRegistry) {
+        self.rebind_arm_frame = false;
+        if let Some(command) = self.rebinding_cmd.take()
+            && key != "escape"
+        {
+            rebind(&command, key, cvars);
+        }
+    }
+
     fn handle_rebind_input(&mut self, ctx: &egui::Context, cvars: &mut CVarRegistry) {
         let Some(target_cmd) = self.rebinding_cmd.clone() else {
             return;
@@ -1234,10 +1250,7 @@ impl OptionsUi {
         });
         if let Some(maybe_key) = captured {
             if let Some(new_key) = maybe_key {
-                if let Some(old) = cvars.key_for_command(&target_cmd).map(str::to_string) {
-                    cvars.unbind(&old);
-                }
-                cvars.bind(&new_key, &target_cmd);
+                rebind(&target_cmd, &new_key, cvars);
             }
             self.rebinding_cmd = None;
         }
@@ -3617,6 +3630,14 @@ fn egui_mouse_button_to_goldsrc(button: egui::PointerButton) -> &'static str {
     }
 }
 
+/// Gives `command` a new key in place of its first one.
+fn rebind(command: &str, key: &str, cvars: &mut CVarRegistry) {
+    if let Some(old) = cvars.key_for_command(command).map(str::to_string) {
+        cvars.unbind(&old);
+    }
+    cvars.bind(key, command);
+}
+
 fn egui_key_to_goldsrc(key: egui::Key) -> String {
     match key {
         egui::Key::Space => "space".into(),
@@ -4021,6 +4042,30 @@ mod tests {
         let mut out = ctx.run_ui(raw_btn, |ui| opts.handle_rebind_input(ui.ctx(), &mut cvars));
         out.textures_delta.clear();
         assert_eq!(cvars.key_for_command("+voicerecord"), Some("mouse4"));
+    }
+
+    #[test]
+    fn the_keyboard_page_takes_number_pad_keys_by_their_own_names() {
+        let mut cvars = CVarRegistry::new_with_defaults();
+        cvars.bind("space", "+jump");
+        let mut opts = OptionsUi {
+            open: true,
+            tab: OptionsTab::Keyboard,
+            rebinding_cmd: Some("+jump".into()),
+            rebind_arm_frame: true,
+            ..Default::default()
+        };
+        assert!(opts.waits_for_key());
+        opts.take_key("escape", &mut cvars);
+        assert!(!opts.waits_for_key());
+        assert_eq!(cvars.key_for_command("+jump"), Some("space"));
+
+        opts.rebinding_cmd = Some("+jump".into());
+        opts.take_key("kp_enter", &mut cvars);
+        assert!(!opts.waits_for_key());
+        assert_eq!(cvars.bind_for_key("kp_enter"), Some("+jump"));
+        assert_eq!(cvars.bind_for_key("space"), None);
+        assert_ne!(cvars.bind_for_key("enter"), Some("+jump"));
     }
 
     #[test]

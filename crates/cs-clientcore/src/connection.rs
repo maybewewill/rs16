@@ -1316,22 +1316,14 @@ impl<T: PacketTransport> Connection<T> {
         }
     }
 
-    /// Clears the delta frame cache (`delta_clear`).
-    pub fn delta_clear(&mut self) {
-        self.last_entity_seq = None;
-        self.forced_delta_seq = None;
-        self.frames.reset();
+    /// `delta_stats`: how often each field came and went.
+    pub fn delta_stats_summary(&self) -> String {
+        crate::console_dumps::delta_stats(Some(&self.ctx.deltas))
     }
 
-    /// Formats delta compression statistics (`delta_stats`).
-    pub fn delta_stats_summary(&self) -> String {
-        format!(
-            "delta_stats: full_updates={} delta_updates={} last_dgram={}B valid_seq={}",
-            self.stats.full_updates,
-            self.stats.delta_updates,
-            self.stats.last_datagram,
-            self.frames.valid_sequence,
-        )
+    /// `delta_clear`: starts those counts again.
+    pub fn delta_clear(&mut self) {
+        crate::console_dumps::clear_delta_stats(&self.ctx.deltas);
     }
 
     pub fn userinfo(&self) -> &InfoString {
@@ -1591,21 +1583,10 @@ impl<T: PacketTransport> Connection<T> {
             }
             "fullserverinfo" => match cmd.args.as_slice() {
                 [info] => self.full_server_info = info.clone(),
-                _ => self.print("Usage: fullserverinfo <complete info string>"),
+                _ => self.print("usage: fullserverinfo <complete info string>"),
             },
             "setinfo" | "userinfo" => self.setinfo(&cmd),
-            "upload" => {
-                let piece_size = self.piece_size();
-                if self.cvars.float("cl_allowupload") > 0.0
-                    && let Some((bytes, md5)) = &self.custom_spray
-                    && let Some(chan) = self.chan.as_mut()
-                {
-                    let name = format!("!MD5{}", md5_digest_hex(md5));
-                    let packed = cs_proto48::compress::compress_bz2(bytes, bytes.len());
-                    chan.fragment_size = piece_size;
-                    let _ = chan.create_file_fragments(&name, bytes, packed.as_deref());
-                }
-            }
+            "upload" => self.upload_custom_decal(),
             _ => {
                 if self.shell_commands.len() >= MAX_SHELL_COMMANDS {
                     self.disconnect_with(
@@ -1616,6 +1597,25 @@ impl<T: PacketTransport> Connection<T> {
                 }
             }
         }
+    }
+
+    /// Sends the custom decal, as `upload` does.
+    pub fn upload_custom_decal(&mut self) {
+        let piece_size = self.piece_size();
+        if self.cvars.float("cl_allowupload") > 0.0
+            && let Some((bytes, md5)) = &self.custom_spray
+            && let Some(chan) = self.chan.as_mut()
+        {
+            let name = format!("!MD5{}", md5_digest_hex(md5));
+            let packed = cs_proto48::compress::compress_bz2(bytes, bytes.len());
+            chan.fragment_size = piece_size;
+            let _ = chan.create_file_fragments(&name, bytes, packed.as_deref());
+        }
+    }
+
+    /// The `fullserverinfo` typed at the console.
+    pub fn set_full_server_info(&mut self, info: &str) {
+        self.full_server_info = info.to_string();
     }
 
     /// `CL_SetInfo_f`.

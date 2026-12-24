@@ -8,6 +8,7 @@ pub mod demo_pack;
 pub mod detail;
 pub mod gamma;
 pub mod hpak;
+pub mod hpak_console;
 pub mod materials;
 pub mod mdl;
 pub mod nav;

@@ -275,6 +275,18 @@ pub fn generate_mipmaps_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<(u32, 
     prepare_texture_mips(width, height, rgba, None, cfg)
 }
 
+/// Texels of the textures uploaded, for `gl_texels` (the first level of each).
+static UPLOADED_TEXELS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn count_texels(width: u32, height: u32) {
+    let texels = u64::from(width) * u64::from(height);
+    UPLOADED_TEXELS.fetch_add(texels, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn uploaded_texels() -> u64 {
+    UPLOADED_TEXELS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Uploads an RGBA8 texture prepared by [`prepare_texture_mips`].
 #[allow(clippy::too_many_arguments)]
 pub fn upload_rgba_texture_mipmapped_with_config(
@@ -297,6 +309,7 @@ pub fn upload_rgba_texture_mipmapped_with_config(
     mips.drain(..fits);
     let w = mips[0].0;
     let h = mips[0].1;
+    count_texels(w, h);
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {

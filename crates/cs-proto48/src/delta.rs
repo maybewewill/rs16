@@ -10,7 +10,8 @@
 //!   `custom_entity_state_t`, `usercmd_t`, `weapon_data_t`, and `event_t`.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use glam::Vec3;
 
@@ -64,7 +65,28 @@ pub struct DeltaSchema {
     index: FieldIndexCache,
     /// Lazily compiled per-slot field accessor plans for direct struct-to-bitstream codecs.
     plans: CompiledPlanCache,
+    /// How often each field went over the wire (`delta_stats`).
+    counts: FieldCounts,
 }
+
+/// Per field, how often it was sent and received. Copies of a schema count together.
+#[derive(Debug, Clone)]
+struct FieldCounts(Arc<[[AtomicU32; 2]; 64]>);
+
+impl Default for FieldCounts {
+    fn default() -> Self {
+        Self(Arc::new(std::array::from_fn(|_| Default::default())))
+    }
+}
+
+impl PartialEq for FieldCounts {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+const SENT: usize = 0;
+const RECEIVED: usize = 1;
 
 /// The lazily built name -> field index map of a [`DeltaSchema`]: a lookup was a linear scan of
 /// string compares, run about 55 times per entity state decoded.
@@ -229,6 +251,32 @@ impl DeltaSchema {
             fields,
             index: FieldIndexCache::default(),
             plans: CompiledPlanCache::default(),
+            counts: FieldCounts::default(),
+        }
+    }
+
+    /// How often field `i` was sent and received.
+    pub fn field_counts(&self, i: usize) -> (u32, u32) {
+        self.counts.0.get(i).map_or((0, 0), |c| {
+            (
+                c[SENT].load(Ordering::Relaxed),
+                c[RECEIVED].load(Ordering::Relaxed),
+            )
+        })
+    }
+
+    /// `delta_clear`.
+    pub fn clear_counts(&self) {
+        for c in self.counts.0.iter() {
+            c[SENT].store(0, Ordering::Relaxed);
+            c[RECEIVED].store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn count(&self, mut fields: u64, way: usize) {
+        while fields != 0 {
+            self.counts.0[fields.trailing_zeros() as usize][way].fetch_add(1, Ordering::Relaxed);
+            fields &= fields - 1;
         }
     }
 
@@ -1048,6 +1096,9 @@ pub fn write_delta_masked(
     let n = schema.fields.len().min(64);
     let valid_mask = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
     let mut rem = mask & valid_mask;
+    if schema.name == "usercmd_t" {
+        schema.count(rem, SENT);
+    }
     while rem != 0 {
         let i = rem.trailing_zeros() as usize;
         rem &= rem - 1;
@@ -1526,6 +1577,9 @@ pub fn write_struct_delta_masked<T: DeltaStruct>(
 
     let plan = T::compiled_plan(schema);
     let mut rem = mask & plan.valid_mask;
+    if schema.name == "usercmd_t" {
+        schema.count(rem, SENT);
+    }
     while rem != 0 {
         let i = rem.trailing_zeros() as usize;
         rem &= rem - 1;
@@ -1611,6 +1665,7 @@ pub fn read_struct_delta_into<T: DeltaStruct>(
     let plan = T::compiled_plan(schema);
     let unknown = T::unknown_field_id();
     let mut rem = mask & plan.valid_mask;
+    schema.count(rem, RECEIVED);
     while rem != 0 {
         let i = rem.trailing_zeros() as usize;
         rem &= rem - 1;
@@ -1694,6 +1749,7 @@ pub fn read_delta(
     let n = schema.fields.len().min(64);
     let valid_mask = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
     let mut rem = mask & valid_mask;
+    schema.count(rem, RECEIVED);
     while rem != 0 {
         let i = rem.trailing_zeros() as usize;
         rem &= rem - 1;

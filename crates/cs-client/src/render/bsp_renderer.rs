@@ -16,8 +16,8 @@ use wgpu::util::DeviceExt;
 
 use crate::render::fog::{FogApplication, fog_uniform};
 use crate::render::lighting::{
-    GpuLightsUniform, TextureFilterMode, TextureKind, TextureUploadConfig, create_sampler,
-    lod_bias, upload_rgba_texture_mipmapped_with_config,
+    GpuLightsUniform, TextureFilterMode, TextureKind, TextureUploadConfig, count_texels,
+    create_sampler, lod_bias, upload_rgba_texture_mipmapped_with_config,
 };
 use crate::render::scene::{BrushDraw, EntRenderMode};
 use crate::render::sky_bounds::{Frustum, WorldWater};
@@ -2222,6 +2222,7 @@ fn create_rgba_texture(
         height,
         depth_or_array_layers: 1,
     };
+    count_texels(width, height);
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size,

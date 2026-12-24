@@ -11,7 +11,7 @@ use glam::{Mat4, Vec2, Vec3};
 use wgpu::util::DeviceExt;
 
 use crate::render::gamma::GammaTables;
-use crate::render::lighting::{TextureFilterMode, create_sampler, dither_byte};
+use crate::render::lighting::{TextureFilterMode, count_texels, create_sampler, dither_byte};
 use crate::render::sky_bounds::SideBounds;
 
 #[repr(C)]
@@ -214,6 +214,7 @@ impl SkyboxRenderer {
                 height: face.height.max(1),
                 depth_or_array_layers: 1,
             };
+            count_texels(size.width, size.height);
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(&format!("sky_face_{idx}")),
                 size,

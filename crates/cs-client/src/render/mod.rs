@@ -708,6 +708,24 @@ fn begin_world<'e>(
 }
 
 impl Renderer {
+    /// `gl_dump` for the adapter in use: what it is and which features are on.
+    pub fn gl_dump(&self) -> String {
+        let info = self.device.adapter_info();
+        let version = format!("{:?} {} {}", info.backend, info.driver, info.driver_info);
+        let features: Vec<String> = self
+            .device
+            .features()
+            .iter_names()
+            .map(|(name, _)| name.to_string())
+            .collect();
+        cs_clientcore::console_dumps::gl_dump(
+            &cs_clientcore::console_dumps::gpu_vendor(info.vendor),
+            &info.name,
+            version.trim(),
+            &features.join(" "),
+        )
+    }
+
     /// Initializes a desktop window renderer respecting `r_refdll` (`auto`, `vulkan`, `dx12`,
     /// `metal`, `gl`), passing the window display handle into `wgpu::InstanceDescriptor` and
     /// keeping `Backends::PRIMARY` strictly isolated from `Backends::GL` in `auto` mode.

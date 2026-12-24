@@ -282,7 +282,7 @@ impl CameraState {
         };
         let cv = CamCvars {
             command: reg.get_f32("cam_command") as i32,
-            snapto: reg.get_f32("cam_snapto") != 0.0,
+            snapto: reg.cam_snapto(),
             ideal_yaw: f(reg, "cam_idealyaw", d.ideal_yaw),
             ideal_pitch: f(reg, "cam_idealpitch", d.ideal_pitch),
             max_pitch: f(reg, "c_maxpitch", d.max_pitch),

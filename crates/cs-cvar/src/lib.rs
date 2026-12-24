@@ -3,7 +3,10 @@
 pub mod crosshair_code;
 pub mod defaults;
 pub mod engine_texts;
+mod original_commands;
 pub mod parser;
+
+pub use original_commands::migrate_config_cfg;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::{BitAnd, BitOr};
@@ -385,7 +388,9 @@ pub enum EngineAction {
     /// `record <name>`: start recording a GoldSrc `.dem` demo file.
     /// With the CD track to play along, when one was given.
     RecordDemo(String, Option<i32>),
-    /// `stop` / `stopdemo`: finish recording/playing the current demo.
+    /// `stop`: finish the demo that is recorded (hw.dll `0x1019bd30`).
+    StopRecording,
+    /// `stopdemo`: end the demo that is played (hw.dll `0x101d03f0`).
     StopDemo,
     /// `playdemo <name>`: start headless/client playback of a `.dem` demo.
     PlayDemo(String),
@@ -409,8 +414,8 @@ pub enum EngineAction {
     SetMaster(Vec<String>),
     /// `force_centerview` / `centerview`: reset view pitch to 0.
     ForceCenterView,
-    /// `condump [filename]`: dump console log to file.
-    ConDump(Option<String>),
+    /// `condump`: write the console's lines to the next free condumpNNN.txt.
+    ConDump,
     /// `retry`: reconnect to the last server address.
     Retry,
     /// `reconnect`: reconnect to the current or last server.
@@ -483,7 +488,10 @@ const KNOWN_COMMANDS: &[(&str, &str)] = &[
     ("toggle", "Toggle a CVar between 0 and 1 (or cycle values)"),
     ("incrementvar", "Add a delta to a CVar within [min, max]"),
     ("multvar", "Multiply a CVar by a factor within [min, max]"),
-    ("condump", "Save console text buffer to condump000.txt"),
+    (
+        "condump",
+        "Save the console text to the next free condumpNNN.txt",
+    ),
     ("cvarlist", "List registered CVars (optional prefix filter)"),
     ("cmdlist", "List available console commands"),
     ("find", "Search commands and CVars by substring"),
@@ -735,7 +743,7 @@ const KNOWN_COMMANDS: &[(&str, &str)] = &[
     ("list", "List the servers of the local network"),
     ("record", "Start recording a GoldSrc .dem demo file"),
     ("stop", "Stop recording the active demo file"),
-    ("stopdemo", "Stop recording or playing the active demo file"),
+    ("stopdemo", "Stop playing the active demo file"),
     ("timedemo", "Benchmark playback of a .dem demo file"),
     (
         "startmovie",
@@ -882,6 +890,73 @@ const KNOWN_COMMANDS: &[(&str, &str)] = &[
         "mod_stats",
         "Show live per-plugin CPU/memory resource monitor (resmon)",
     ),
+    ("entities", "List the entities of the map"),
+    ("fullserverinfo", "Set the server info string"),
+    ("gamedir", "Print the game folder"),
+    ("gg", "Game gauge: time a demo"),
+    ("listen", "Join a HLTV multicast group"),
+    ("removedemo", "Remove a segment of a demo"),
+    ("upload", "Upload a custom decal"),
+    ("spec_drawstatus", "Toggle the spectator status bar"),
+    ("spec_drawcone", "Toggle the view cones of the overview"),
+    ("spec_drawnames", "Toggle the names of the overview"),
+    ("spec_help", "Show the spectator help"),
+    ("spec_decal", "Spray as a HLTV spectator"),
+    ("hud_saytext", "Toggle the chat lines"),
+    ("snapto", "Toggle cam_snapto"),
+    ("_careeraudio", "Career mode sounds"),
+    ("autosave", "Save a local game"),
+    ("career", "Start a career game on a map"),
+    ("cmd", "Send a command to the server"),
+    ("contimes", "Set the console lines over the game"),
+    ("envmap", "Write an environment map"),
+    ("flush", "Flush the model cache"),
+    ("gl_dump", "Print the graphics driver"),
+    ("gl_reloadshaders", "Reload the shaders"),
+    ("gl_texels", "Print the uploaded texels"),
+    ("hideconsole", "Hide the console"),
+    ("hpkextract", "Extract lumps of a HPAK file"),
+    ("hpklist", "List a HPAK file"),
+    ("hpkremove", "Remove a lump of a HPAK file"),
+    ("hpkval", "Check a HPAK file"),
+    ("inputset_game", "Steam input: game set"),
+    ("inputset_menu", "Steam input: menu set"),
+    ("interp", "Toggle frame interpolation"),
+    ("load", "Load a saved game"),
+    ("save", "Save a local game"),
+    ("maxplayers", "Print or set the player limit"),
+    ("pointfile", "Show the leak file of the map"),
+    ("richpresence_gamemode", "Steam rich presence"),
+    ("richpresence_nicemap", "Steam rich presence"),
+    ("richpresence_override", "Steam rich presence"),
+    ("richpresence_update", "Steam rich presence"),
+    ("show_osk", "Steam on-screen keyboard"),
+    ("soundinfo", "Print the sound format"),
+    ("soundlist", "List the loaded sounds"),
+    ("timerefresh", "Time a full turn of the view"),
+    ("waveplaylen", "Print the length of a wave file"),
+    ("+camdistance", "Button"),
+    ("-camdistance", "Button"),
+    ("+cammousemove", "Button"),
+    ("-cammousemove", "Button"),
+    ("+camout", "Button"),
+    ("-camout", "Button"),
+    ("+camin", "Button"),
+    ("-camin", "Button"),
+    ("+camyawright", "Button"),
+    ("-camyawright", "Button"),
+    ("+camyawleft", "Button"),
+    ("-camyawleft", "Button"),
+    ("+campitchdown", "Button"),
+    ("-campitchdown", "Button"),
+    ("+campitchup", "Button"),
+    ("-campitchup", "Button"),
+    ("+break", "Button"),
+    ("-break", "Button"),
+    ("+score", "Button"),
+    ("-score", "Button"),
+    ("+alt1", "Button"),
+    ("-alt1", "Button"),
 ];
 
 /// Commands that never go to a server, even when the console does not know them: the rcon and
@@ -1010,6 +1085,14 @@ pub struct CVarRegistry {
     /// The player watched last (client.dll `0x10117db4`) and those marked with `trackplayer`.
     watched_player: u8,
     tracked_players: u32,
+    /// `contimes`: console lines over the game.
+    notify_lines: usize,
+    /// `interp` turned the engine's frame interpolation off.
+    interp_off: bool,
+    /// `snapto` turned `cam_snapto` around.
+    snapto_flipped: bool,
+    /// `maxplayers` of the next server here, 0 while it was not typed.
+    max_players: u8,
 }
 
 /// `CHudNightVision` overlay alpha after `Init` / `Reset` (client.dll `this+24 = 110`).
@@ -1046,6 +1129,10 @@ impl CVarRegistry {
             gun_smoke: false,
             watched_player: 0,
             tracked_players: 0,
+            notify_lines: 4,
+            interp_off: false,
+            snapto_flipped: false,
+            max_players: 0,
         }
     }
 
@@ -1181,6 +1268,9 @@ impl CVarRegistry {
     pub fn set(&mut self, name: &str, value: impl Into<String>) -> bool {
         let key = name.to_ascii_lowercase();
         let value = value.into();
+        if key == "cam_snapto" {
+            self.snapto_flipped = false;
+        }
         let changed = if let Some(cvar) = self.vars.get_mut(&key) {
             if cvar.value != value {
                 cvar.value = value.clone();
@@ -1715,8 +1805,8 @@ impl CVarRegistry {
     pub fn format_console_dump(&self) -> String {
         let mut out = String::new();
         for line in &self.log {
-            out.push_str(&line.text);
-            out.push('\n');
+            out.push_str(&line.text.replace('\n', "\r\n"));
+            out.push_str("\r\n");
         }
         out
     }
@@ -1849,6 +1939,10 @@ impl CVarRegistry {
         let cmd = tokens[0].to_ascii_lowercase();
         let args = &tokens[1..];
 
+        if self.original_command(&cmd, args, actions) {
+            return;
+        }
+
         match cmd.as_str() {
             "echo" => {
                 self.info(args.join(" "));
@@ -1945,7 +2039,7 @@ impl CVarRegistry {
                 self.console_set(&key, formatted);
             }
             "condump" => {
-                actions.push(EngineAction::ConDump(args.first().cloned()));
+                actions.push(EngineAction::ConDump);
             }
             "unbind" => match args {
                 [key] if !is_key_name(key) => {
@@ -2096,8 +2190,6 @@ impl CVarRegistry {
             "dlfile" => {
                 if let Some(res) = args.first() {
                     actions.push(EngineAction::DlFile(res.clone()));
-                } else {
-                    self.info("Usage: dlfile <resource>");
                 }
             }
             "showbriefing" => actions.push(EngineAction::ShowBriefing),
@@ -2110,7 +2202,11 @@ impl CVarRegistry {
             "displaysoundlist" => actions.push(EngineAction::DisplaySoundList),
             "mcache" => actions.push(EngineAction::MCache),
             "delta_stats" => actions.push(EngineAction::DeltaStats),
-            "delta_clear" => actions.push(EngineAction::DeltaClear),
+            "delta_clear" => {
+                // 0x101bfa50
+                self.info("Clearing delta stats");
+                actions.push(EngineAction::DeltaClear);
+            }
             // `quit prompt` (F10 in retail config.cfg) asks first; plain `quit` exits at once.
             "quit"
                 if args
@@ -2242,7 +2338,6 @@ impl CVarRegistry {
             | "rebuy"
             | "new"
             | "sendres"
-            | "spawn"
             | "sendents" => {
                 if self.forward_unknown {
                     actions.push(EngineAction::Forward(tokens.to_vec()));
@@ -2344,7 +2439,7 @@ impl CVarRegistry {
                 if let Some(addr) = args.first() {
                     actions.push(EngineAction::Connect(addr.clone()));
                 } else {
-                    self.info("Usage: connect <ip:port>");
+                    self.info("usage: connect <server>");
                 }
             }
             "screenshot" | "snapshot" => {
@@ -2512,7 +2607,8 @@ impl CVarRegistry {
                     _ => self.info("record <demoname> <cd track>"),
                 }
             }
-            "stop" | "stopdemo" => actions.push(EngineAction::StopDemo),
+            "stop" => actions.push(EngineAction::StopRecording),
+            "stopdemo" => actions.push(EngineAction::StopDemo),
             "timedemo" => {
                 if let Some(name) = args.first() {
                     actions.push(EngineAction::TimeDemo(name.clone()));
@@ -2602,9 +2698,9 @@ impl CVarRegistry {
             "toggleconsole" => actions.push(EngineAction::ToggleConsole),
             "cancelselect" => actions.push(EngineAction::ToggleMenu),
             "escape" => actions.push(EngineAction::OpenMenu),
-            "heartbeat" | "reload" | "soundfade" | "key_rotate" | "viewframe" | "viewmodel"
-            | "viewnext" | "viewprev" | "stuffcmds" | "_set_vid_level" | "_setgamedir"
-            | "_sethdmodels" | "_setrenderer" | "_setvideomode" => {
+            "heartbeat" | "reload" | "key_rotate" | "viewframe" | "viewmodel" | "viewnext"
+            | "viewprev" | "stuffcmds" | "_set_vid_level" | "_setgamedir" | "_sethdmodels"
+            | "_setrenderer" | "_setvideomode" => {
                 // Handled/accepted legacy and compatibility commands (no unknown-command warning).
             }
             _ => {
@@ -3870,7 +3966,10 @@ mod tests {
             reg.execute_script("record mydemo 4"),
             vec![EngineAction::RecordDemo("mydemo".into(), Some(4))]
         );
-        assert_eq!(reg.execute_script("stop"), vec![EngineAction::StopDemo]);
+        assert_eq!(
+            reg.execute_script("stop"),
+            vec![EngineAction::StopRecording]
+        );
         // Only commands of the client DLL leave their name for a demo, also out of an alias.
         reg.take_client_commands();
         reg.execute_script("alias a \"+Attack; slot3\"; a; +nvgadjust; +voicerecord; echo x; fov");
@@ -4009,8 +4108,9 @@ mod tests {
         assert_eq!(reg.get_str("sensitivity"), "5");
 
         assert_eq!(
-            reg.execute_script("condump mylog.txt"),
-            vec![EngineAction::ConDump(Some("mylog.txt".into()))]
+            reg.execute_script("condump ../mylog.txt"),
+            vec![EngineAction::ConDump],
+            "it takes no name"
         );
         let _ = reg.execute_console_line("echo dump_probe");
         assert!(reg.format_console_dump().contains("dump_probe"));

@@ -1,5 +1,6 @@
 //! The engine's commands on demo files of the game folder: `listdemo` (hw.dll `0x10199540`),
-//! `swapdemo` (`0x1019bfe0`), `setdemoinfo` (`0x1019b2a0`) and `appenddemo` (`0x10198080`). They
+//! `swapdemo` (`0x1019bfe0`), `setdemoinfo` (`0x1019b2a0`), `removedemo` (`0x1019acd0`) and
+//! `appenddemo` (`0x10198080`). They
 //! work on the bytes, so a demo comes out as it went in but for what was changed. The texts are
 //! the original's, one console line each.
 
@@ -183,6 +184,41 @@ fn swap(data: &mut [u8], name: &str, first: i32, second: i32) -> Result<(), Vec<
     Ok(())
 }
 
+/// `removedemo`: the demo without segment `segment` (counted from 1) and its frames.
+fn remove(data: &[u8], name: &str, segment: i32) -> Result<Vec<u8>, Vec<String>> {
+    let range = check_editable(data, name)?;
+    let (kept, _) = data[range].as_chunks::<ENTRY_LEN>();
+    let count = kept.len();
+    if count == 1 {
+        return Err(line("ERROR: Can't remove last directory entry."));
+    }
+    let gone = (segment as usize).saturating_sub(1);
+    // The original writes past its list here.
+    if gone >= count {
+        return Err(line(format!("ERROR: demo only has {count} entries")));
+    }
+    let mut out = data[..HEADER_LEN].to_vec();
+    let mut directory = (count as i32 - 1).to_le_bytes().to_vec();
+    for (i, entry) in kept.iter().enumerate() {
+        if i == gone {
+            continue;
+        }
+        let at = usize::try_from(int(entry, 84)).unwrap_or(usize::MAX);
+        let len = usize::try_from(int(entry, 88)).unwrap_or(usize::MAX);
+        let Some(frames) = data.get(at..at.saturating_add(len)) else {
+            return Err(line(format!("{name} is not a demo file")));
+        };
+        let mut entry = *entry;
+        put(&mut entry, 84, out.len() as i32);
+        out.extend_from_slice(frames);
+        directory.extend_from_slice(&entry);
+    }
+    let at = out.len() as i32;
+    put(&mut out, 540, at);
+    out.extend(directory);
+    Ok(out)
+}
+
 /// The flags of `setdemoinfo` on one directory entry, and what is said about the wrong ones.
 fn set_info(entry: &mut [u8], words: &[String]) -> Vec<String> {
     let mut out = Vec::new();
@@ -255,13 +291,14 @@ pub fn replace(path: &Path, data: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&temp, path)
 }
 
-/// `listdemo`, `swapdemo` or `setdemoinfo` as typed (`args` without the command's name) on a file
+/// `listdemo`, `swapdemo`, `setdemoinfo` or `removedemo` as typed (`args` without the command's name) on a file
 /// of `dir`. `busy`: a demo is recorded or played.
 pub fn run(dir: &Path, command: &str, args: &[String], busy: bool) -> Vec<String> {
     if busy {
         return line(match command {
             "listdemo" => "Listdemo only available when not running or recording.",
             "swapdemo" => "Swapdemo only available when not running or recording a demo.",
+            "removedemo" => "Removedemo only available when not running or recording a demo.",
             _ => "Setdemoinfo only available when not running or recording a demo.",
         });
     }
@@ -271,6 +308,12 @@ pub fn run(dir: &Path, command: &str, args: &[String], busy: bool) -> Vec<String
             return vec![
                 "Swapdemo <demoname> <seg#> <seg#>".to_string(),
                 "Swaps segments, segment 1 cannot be moved".to_string(),
+            ];
+        }
+        "removedemo" if args.len() != 2 => {
+            return vec![
+                "removedemo <demoname> <segment to remove>".to_string(),
+                "Segment 1 cannot be removed".to_string(),
             ];
         }
         "setdemoinfo" if args.len() < 2 => {
@@ -293,10 +336,10 @@ pub fn run(dir: &Path, command: &str, args: &[String], busy: bool) -> Vec<String
     }
     let segment = atoi(arg(1));
     if command != "listdemo" && segment <= 1 {
-        return line(if command == "swapdemo" {
-            "Cannot swap the STARTUP segment."
-        } else {
-            "Cannot Setdemoinfo the STARTUP segment."
+        return line(match command {
+            "swapdemo" => "Cannot swap the STARTUP segment.",
+            "removedemo" => "Cannot remove the STARTUP segment.",
+            _ => "Cannot Setdemoinfo the STARTUP segment.",
         });
     }
     let name = with_extension(arg(0));
@@ -315,6 +358,25 @@ pub fn run(dir: &Path, command: &str, args: &[String], busy: bool) -> Vec<String
         return line(format!(
             "Error: couldn't open {what}{name}, demo files must have .dem extension."
         ));
+    }
+    if command == "removedemo" {
+        let mut out = line(format!("Removing segment {segment} from demo {name}."));
+        let Ok(data) = std::fs::read(&path) else {
+            out.push(format!(
+                "Error: couldn't open demo file {name} for segment removal."
+            ));
+            return out;
+        };
+        match remove(&data, &name, segment) {
+            Err(error) => out.extend(error),
+            Ok(new) => {
+                out.push("Replacing old demo with edited version.".to_string());
+                if let Err(e) = replace(&path, &new) {
+                    out.push(format!("Error: couldn't open {name}. ({e})"));
+                }
+            }
+        }
+        return out;
     }
     let mut out = line(if swapping {
         format!(
@@ -486,6 +548,43 @@ mod tests {
 
     fn words(text: &str) -> Vec<String> {
         text.split(' ').map(String::from).collect()
+    }
+
+    #[test]
+    fn removedemo_drops_a_segment_and_its_frames() {
+        let dir = Folder::new("remove");
+        std::fs::write(dir.0.join("a.dem"), demo("de_dust2", [b"abc", b"defg"])).unwrap();
+        assert_eq!(
+            run(&dir.0, "removedemo", &words("a"), false),
+            [
+                "removedemo <demoname> <segment to remove>",
+                "Segment 1 cannot be removed"
+            ]
+        );
+        assert_eq!(
+            run(&dir.0, "removedemo", &words("a 1"), false),
+            ["Cannot remove the STARTUP segment."]
+        );
+        assert_eq!(
+            run(&dir.0, "removedemo", &words("a 2"), true),
+            ["Removedemo only available when not running or recording a demo."]
+        );
+        assert_eq!(
+            run(&dir.0, "removedemo", &words("a 2"), false),
+            [
+                "Removing segment 2 from demo a.dem.",
+                "Replacing old demo with edited version."
+            ]
+        );
+        let data = std::fs::read(dir.0.join("a.dem")).unwrap();
+        assert_eq!(data.len(), HEADER_LEN + 3 + 4 + ENTRY_LEN);
+        assert_eq!(&data[HEADER_LEN..HEADER_LEN + 3], b"abc");
+        let entry = entries(&data).unwrap();
+        assert_eq!(int(&data[entry.clone()], 84) as usize, HEADER_LEN);
+        assert_eq!(
+            run(&dir.0, "removedemo", &words("a 2"), false)[1],
+            "ERROR: Can't remove last directory entry."
+        );
     }
 
     #[test]
