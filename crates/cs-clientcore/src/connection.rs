@@ -799,6 +799,11 @@ impl<T: PacketTransport> Connection<T> {
         self.frames.paused
     }
 
+    /// The server's `sv_cheats`, once it said (`svc_sendextrainfo`).
+    pub fn server_cheats(&self) -> Option<bool> {
+        self.frames.server_cheats
+    }
+
     /// The prediction's part of a [`Pass`].
     fn run_prediction(&mut self, now: f64, pass: Pass) {
         if self.state != ConnState::InGame {

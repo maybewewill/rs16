@@ -38,7 +38,8 @@ use cs_client::ui::chat::ChatInputUi;
 use cs_client::ui::console::{ConsoleRenderCtx, ConsoleUi};
 use cs_client::ui::hud::{
     HudAnimState, HudExtrasContext, HudSprites, HudView, PickupHistory, compute_hud_visibility,
-    draw_cs16_hud_with_runtime, draw_notify_lines, draw_voice_speakers_retail,
+    draw_connect_message, draw_cs16_hud_with_runtime, draw_notify_lines,
+    draw_voice_speakers_retail,
 };
 use cs_client::ui::hud_color::HudColor;
 use cs_client::ui::hud_extras::{OverviewMapTex, PausedPlaque, draw_overview_map};
@@ -519,7 +520,6 @@ pub struct WebClientState {
     paused_plaque: Option<Option<PausedPlaque>>,
     overview_map_name: String,
     scoreboard_toggled: bool,
-    motd_shown: bool,
     was_modal_open: bool,
     pub hud_anim: HudAnimState,
     time_sec: f32,
@@ -541,6 +541,11 @@ pub struct WebClientState {
     hud_menu_since: Option<(f64, String)>,
     console_notify_lines: Vec<(String, f64)>,
     last_log_seen: usize,
+    /// The server's word on `sv_cheats` as it was in the last frame.
+    server_cheats: Option<bool>,
+    was_in_game: bool,
+    /// The number of the map the player's own server runs, as in the last frame.
+    own_server_map: Option<u32>,
     voice_player_scales: [f32; 32],
     lj_tracker: JumpTracker,
     last_ljstats: Option<(f64, JumpStats)>,
@@ -657,7 +662,6 @@ impl WebClientState {
             paused_plaque: None,
             overview_map_name: String::new(),
             scoreboard_toggled: false,
-            motd_shown: false,
             was_modal_open: true,
             hud_anim: HudAnimState::default(),
             time_sec: 0.0,
@@ -678,6 +682,9 @@ impl WebClientState {
             hud_menu_since: None,
             console_notify_lines: Vec::new(),
             last_log_seen,
+            server_cheats: None,
+            was_in_game: false,
+            own_server_map: None,
             voice_player_scales: [1.0; 32],
             lj_tracker: JumpTracker::default(),
             last_ljstats: None,
@@ -822,7 +829,6 @@ impl WebClientState {
     pub fn start_instant_demo(&mut self, bots: u32) -> Result<(usize, usize), String> {
         let summary = self.mount_instant_demo();
         self.start_local(DEMO_MAP_NAME, bots)?;
-        self.motd_shown = true;
         self.motd_ui.open = false;
         if let SessionMode::Local { game } = &mut self.session {
             let preserve_mod_menu = !self.pending_python_plugins.is_empty();
@@ -939,6 +945,28 @@ impl WebClientState {
 
     pub fn unlock_audio(&mut self) {
         self.audio_unlocked = true;
+    }
+
+    /// `ui_cmd_on_connect` at the first frame in a game, `disconcfgfile` when the player's own
+    /// server stops or changes the map.
+    fn run_connect_and_disconnect_cvars(&mut self) {
+        let in_game = self.is_in_game();
+        let mut actions = Vec::new();
+        if in_game && !self.was_in_game {
+            actions = cs_cvar::original::run_connect_command(&mut self.cvars);
+        }
+        self.was_in_game = in_game;
+        let own_map = match &self.session {
+            SessionMode::Local { game } => game.connection().server_info().map(|i| i.spawn_count),
+            _ => None,
+        };
+        if own_map != self.own_server_map {
+            if self.own_server_map.is_some() {
+                actions.extend(cs_cvar::original::run_disconnect_config(&mut self.cvars));
+            }
+            self.own_server_map = own_map;
+        }
+        self.process_actions(actions);
     }
 
     pub fn is_in_game(&self) -> bool {
@@ -1130,7 +1158,9 @@ impl WebClientState {
             .clone();
         let opts = self.local_options(bots, max_clients);
         let game = LocalGame::start(&vfs, map, &opts)?;
-        let bsp = BspMap::load(&vfs, map).ok().map(Arc::new);
+        let bsp = BspMap::load_with_textures(&vfs, map, self.cvars.get_bool("r_wadtextures"))
+            .ok()
+            .map(Arc::new);
         self.configure_local_game(game, bsp, Some(vfs), p2p_host);
         Ok(())
     }
@@ -1289,7 +1319,6 @@ impl WebClientState {
         self.weapon_menu = WeaponMenu::default();
         self.buy_team_class_ui.close();
         self.motd_ui.open = false;
-        self.motd_shown = false;
         self.command_menu_ui.set_open(false);
         self.loading_ui.visible = false;
         self.disconnect_err_ui.open = false;
@@ -1446,7 +1475,6 @@ impl WebClientState {
         self.weapon_menu = WeaponMenu::default();
         self.buy_team_class_ui.close();
         self.motd_ui.open = false;
-        self.motd_shown = false;
         self.command_menu_ui.set_open(false);
         self.loading_ui.visible = false;
         self.overview_tex = None;
@@ -1759,7 +1787,13 @@ impl WebClientState {
         }
 
         // Console toggle (`Backquote` — works identically for `` ` `` and Russian `Ё`).
+        let stopped = |keys: &cs_client::input::KeyFlow, cvars: &CVarRegistry, key: &str| {
+            keys.is_down("shift") && cvars.shift_stops_key(key)
+        };
         if code == "Backquote" && pressed && !repeat {
+            if self.wants_mouse_capture() && stopped(&self.input.keys.flow, &self.cvars, "`") {
+                return true;
+            }
             self.console_ui.toggle();
             return true;
         }
@@ -1881,6 +1915,9 @@ impl WebClientState {
             let Some(pressed) = heard else {
                 return true;
             };
+            if pressed && stopped(&self.input.keys.flow, &self.cvars, key_name) {
+                return true;
+            }
             let is_bound = self.cvars.bind_for_key(key_name).is_some();
             let actions = self.cvars.handle_key_bind(key_name, pressed);
             if !actions.is_empty() {
@@ -2151,7 +2188,8 @@ impl WebClientState {
             return;
         }
         if let Some(vfs) = &self.vfs
-            && let Ok(bsp) = BspMap::load(vfs, map_name)
+            && let Ok(bsp) =
+                BspMap::load_with_textures(vfs, map_name, self.cvars.get_bool("r_wadtextures"))
         {
             let bsp_arc = Arc::new(bsp);
             let coll = Arc::new(WorldCollision::from_bsp(&bsp_arc));
@@ -2989,14 +3027,32 @@ impl WebClientState {
         }
 
         let multiplayer = self.current_max_clients() > 1;
-        let local_cheats =
-            matches!(self.session, SessionMode::Local { .. }) && self.cvars.get_bool("sv_cheats");
+        let server_cheats = match &self.session {
+            SessionMode::Idle => None,
+            SessionMode::Local { game } => game.connection().server_cheats(),
+            SessionMode::Remote { conn, .. } => conn.server_cheats(),
+        };
+        if server_cheats != self.server_cheats {
+            self.server_cheats = server_cheats;
+            if let Some(on) = server_cheats {
+                self.cvars.set("sv_cheats", if on { "1" } else { "0" });
+            }
+        }
+        let cheats = if matches!(self.session, SessionMode::Remote { .. }) {
+            server_cheats == Some(true)
+        } else {
+            self.cvars.get_bool("sv_cheats")
+        };
         self.cvars.set_exec_context(cs_cvar::CvarSetContext {
             multiplayer,
-            cheats_enabled: local_cheats,
+            cheats_enabled: cheats,
             trusted: false,
             own_server: matches!(self.session, SessionMode::Local { .. }),
         });
+        if multiplayer {
+            cs_cvar::original::lock_for_multiplayer(&mut self.cvars, cheats);
+        }
+        self.run_connect_and_disconnect_cvars();
 
         // Sync dirty userinfo / client CVars into active session.
         self.sync_client_cvars_to_session(false);
@@ -3292,6 +3348,12 @@ impl WebClientState {
                 )
             }
         };
+        let engine_chase = cs_client::chase_camera::EngineChase::from_cvars(&self.cvars);
+        let paused = match &self.session {
+            SessionMode::Idle => false,
+            SessionMode::Local { game } => game.connection().server_paused(),
+            SessionMode::Remote { conn, .. } => conn.server_paused(),
+        };
         let inputs = ViewInputs {
             now: sess_now,
             frametime: dt,
@@ -3305,7 +3367,8 @@ impl WebClientState {
             widescreen_yfov: self.cvars.get_bool("gl_widescreen_yfov"),
             picture_size: [self.picture_size.0 as i32, self.picture_size.1 as i32],
             trace_glow: self.cvars.get_bool("r_traceglow"),
-            third_person: self.third_cam.third_person,
+            third_person: self.third_cam.third_person || engine_chase.is_some(),
+            engine_chase: engine_chase.filter(|_| !paused),
             default_fov,
             viewmodel_fov: self.cvars.get_f32("viewmodel_fov").clamp(50.0, 120.0),
             cl_bob: self.cvars.get_f32("cl_bob"),
@@ -3316,7 +3379,7 @@ impl WebClientState {
             cl_viewmodel_lag: self.cvars.get_f32("cl_viewmodel_lag"),
             cl_weather: cl_weather_i > 0,
             cl_weather_density: cl_weather_i.max(1) as u8,
-            sv_cheats: self.cvars.get_bool("sv_cheats"),
+            sv_cheats: self.cvars.exec_context().cheats_enabled,
             sv_showimpacts: self.cvars.get_i32("sv_showimpacts"),
             sv_showhitboxes: self.cvars.get_bool("sv_showhitboxes"),
             spec_xray: self.cvars.get_bool("spec_xray"),
@@ -3702,7 +3765,6 @@ impl WebClientState {
         let mute_enemy = self.cvars.get_bool("cl_mute_enemy_team");
         let feed_life = f64::from(finite_or(self.cvars.get_f32("hud_deathnotice_time"), 6.0));
         let chat_life = f64::from(finite_or(self.cvars.get_f32("hud_saytext_time"), 5.0));
-        let center_life = f64::from(self.cvar_f32_clamped("scr_centertime", 2.0, 0.5, 15.0));
         let in_game = self.is_in_game();
         let local_slot1 = self.local_slot().map(|s| s + 1);
         let named = |hud: &HudState| {
@@ -3848,18 +3910,9 @@ impl WebClientState {
         } else {
             self.hud_deaths.retain(|(_, t)| now - *t <= feed_life);
         }
-        if self
-            .hud_center
-            .as_ref()
-            .is_some_and(|(_, t)| now - *t > center_life)
-        {
-            self.hud_center = None;
-        }
 
-        // Open MOTD once when the complete MOTD arrives in-game.
-        let motd_ready = hud.motd_complete && !hud.motd.is_empty();
-        if !self.motd_shown && motd_ready && in_game {
-            self.motd_shown = true;
+        // Every whole MOTD opens the window.
+        if in_game && std::mem::take(&mut hud.motd_arrived) {
             self.motd_ui.open = true;
         }
     }
@@ -4759,6 +4812,7 @@ impl WebClientState {
     /// Options all 7 tabs, Buy/Team/Class, MOTD, Spectator + Overview, Scoreboard, CommandMenu,
     /// Chat, PlayerList, DemoPlayer, New Game, ServerBrowser, Telemetry) into `ctx`.
     pub fn draw_ui(&mut self, ctx: &egui::Context, r: &WebUiRenderCtx<'_>) {
+        cs_client::ui::double_click::set_limits(ctx, &self.cvars);
         self.collect_pickups(r.hud_sprites, ctx.content_rect().height());
         let mut pending_actions: Vec<EngineAction> = Vec::new();
         let mut should_resume = false;
@@ -4965,7 +5019,16 @@ impl WebClientState {
             let chat_entries = self.hud_chat.entries().to_vec();
             let chat_over_bar = self.hud_chat.over_bar();
             let chat: Vec<String> = chat_entries.iter().map(|c| c.text.clone()).collect();
-            let center = self.hud_center.as_ref().map(|(c, _)| c.as_str());
+            let center = self.hud_center.as_ref().and_then(|(text, at)| {
+                cs_client::ui::screen_text::center_text(
+                    text,
+                    sess_now - at,
+                    f64::from(self.cvar_f32_clamped("scr_centertime", 2.0, 0.5, 15.0)),
+                    self.cvars.get_f32("scr_printspeed"),
+                    self.is_intermission(),
+                )
+            });
+            let center = center.as_deref();
 
             // The bars are filled before the HUD is drawn: their hint is in the same picture.
             let modal_menu_open = self.motd_ui.open
@@ -5043,7 +5106,7 @@ impl WebClientState {
                     SessionMode::Local { game } => game.connection().server_paused(),
                     SessionMode::Remote { conn, .. } => conn.server_paused(),
                 };
-                if server_paused {
+                if server_paused && self.cvars.get_bool("showpause") {
                     let plaque = self.paused_plaque.get_or_insert_with(|| {
                         self.vfs
                             .as_ref()
@@ -5268,6 +5331,9 @@ impl WebClientState {
                 triangles: self.last_render_stats.triangles,
             };
             let vfs = self.vfs.as_ref();
+            if self.conn_state() == Some(ConnState::InGame) {
+                draw_connect_message(ctx, &self.cvars, &mut self.vgui_rt, vfs);
+            }
             match &self.session {
                 SessionMode::Local { game } => {
                     let mut lines = game.connection().notify_lines();

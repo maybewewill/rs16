@@ -286,6 +286,8 @@ pub struct ViewInputs {
     pub trace_glow: bool,
     /// `CL_IsThirdPerson`: the camera is behind the player, who is drawn (with the `p_` weapon).
     pub third_person: bool,
+    /// `chase_active`; `third_person` is set with it.
+    pub engine_chase: Option<crate::chase_camera::EngineChase>,
     /// The fov when the server does not send one.
     pub default_fov: f32,
     pub viewmodel_fov: f32,
@@ -331,6 +333,7 @@ impl Default for ViewInputs {
             picture_size: [640, 480],
             trace_glow: false,
             third_person: false,
+            engine_chase: None,
             default_fov: 90.0,
             viewmodel_fov: 90.0,
             cl_bob: 0.01,
@@ -451,6 +454,8 @@ pub struct FrameView {
     /// Camera of the spectator picture-in-picture 3D inset (main overview modes 5/6 with
     /// `spec_pip` 1 or 2 and a remote observed target), `None` otherwise.
     pub inset_pose: Option<crate::spectator_inset::InsetPose>,
+    /// Eye and angles of the picture under `chase_active`, as in [`Self::refdef`].
+    pub engine_chase: Option<(Vec3, Vec3)>,
     /// The overview map: in the picture itself (modes 5 and 6) or in the inset.
     pub map: MapFrame,
     /// Whether this frame was built from `DemoPlayer` (`.dem` playback).
@@ -515,6 +520,7 @@ impl Default for FrameView {
             observed_target: 0,
             last_player: 0,
             inset_pose: None,
+            engine_chase: None,
             map: MapFrame::default(),
             is_demo: false,
             player_weapons: BTreeMap::new(),
@@ -3172,6 +3178,23 @@ impl ViewBuilder {
             ..Default::default()
         };
 
+        // The engine moves the camera of a single player after the client dll and after the demo.
+        out.engine_chase = inputs
+            .engine_chase
+            .filter(|_| !fx.hud.intermission)
+            .map(|chase| {
+                let trace = |from, to| self.chase_trace(from, to).end;
+                chase.place(refdef.eye, refdef.angles, view_angles, trace)
+            });
+        let refdef = match out.engine_chase {
+            Some((eye, angles)) => RefdefView {
+                eye,
+                angles,
+                ..refdef
+            },
+            None => refdef,
+        };
+
         // Spectator inset (`V_CalcSpectatorRefdef` second pass): over the overview main modes a
         // scene from the watched player, over the 3D modes the map.
         let target_pose = obs_target_ent.map(|t| crate::spectator_inset::TargetPose {
@@ -5666,6 +5689,38 @@ mod tests {
         assert!(!own_entity_hidden(true, true, false));
         assert!(!own_entity_hidden(false, false, false));
         assert!(own_entity_hidden(true, false, true));
+    }
+
+    #[test]
+    fn the_engines_chase_camera_moves_the_picture_and_not_the_gun_of_the_demo() {
+        let mut cvars = cs_cvar::CVarRegistry::new_with_defaults();
+        assert!(crate::chase_camera::EngineChase::from_cvars(&cvars).is_none());
+        cvars.set("chase_active", "1");
+        let shoot = |engine_chase| {
+            let inputs = ViewInputs {
+                now: 1.0,
+                frametime: 0.01,
+                default_fov: 90.0,
+                engine_chase,
+                ..ViewInputs::default()
+            };
+            let mut player = cs_clientcore::DemoPlayer::from_bytes(&gap121_demo_bytes()).unwrap();
+            let mut vb = ViewBuilder::new();
+            vb.build_demo(&mut player, Vec::new(), Vec3::ZERO, &inputs)
+                .0
+        };
+        let plain = shoot(None);
+        assert_eq!(plain.engine_chase, None);
+        let chase = shoot(crate::chase_camera::EngineChase::from_cvars(&cvars));
+        let moved = chase.refdef.eye - plain.refdef.eye;
+        assert!((moved.truncate().length() - 100.0).abs() < 0.01, "{moved}");
+        assert!((moved.z - 16.0).abs() < 0.01, "{moved}");
+        assert_eq!(
+            chase.engine_chase,
+            Some((chase.refdef.eye, chase.refdef.angles))
+        );
+        assert_eq!(chase.scene.view.origin, chase.refdef.eye);
+        assert_eq!(chase.refdef.gun_origin, plain.refdef.gun_origin);
     }
 
     #[test]

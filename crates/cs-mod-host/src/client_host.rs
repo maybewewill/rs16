@@ -29,7 +29,13 @@ pub struct ClientModHost {
     mods: BTreeMap<String, ClientMod>,
     order: Vec<String>,
     pending_execs: Vec<String>,
+    /// The newest payload of each message, for the mods that load later: a player may allow a
+    /// mod long after the server has told it its state.
+    newest: BTreeMap<String, Vec<u8>>,
 }
+
+/// Names whose newest payload is kept.
+const NEWEST_CAPACITY: usize = 64;
 
 impl Default for ClientModHost {
     fn default() -> Self {
@@ -44,6 +50,7 @@ impl ClientModHost {
             mods: BTreeMap::new(),
             order: Vec::new(),
             pending_execs: Vec::new(),
+            newest: BTreeMap::new(),
         }
     }
 
@@ -86,7 +93,10 @@ impl ClientModHost {
                 last_hud_cmds: Vec::new(),
             },
         );
-        self.order.push(id);
+        self.order.push(id.clone());
+        for (name, payload) in self.newest.clone() {
+            self.tell(&id, &name, &payload);
+        }
         Ok(())
     }
 
@@ -139,36 +149,39 @@ impl ClientModHost {
         self.mods.get(id)?.storage.get(key).map(String::as_str)
     }
 
+    /// Hands a message of the server to every mod. A mod that loads later gets the newest one
+    /// of each name.
     pub fn on_usermsg(&mut self, msg_name: &str, payload: &[u8]) {
+        if self.newest.len() < NEWEST_CAPACITY || self.newest.contains_key(msg_name) {
+            self.newest.insert(msg_name.to_string(), payload.to_vec());
+        }
+        for id in self.order.clone() {
+            self.tell(&id, msg_name, payload);
+        }
+    }
+
+    fn tell(&mut self, id: &str, msg_name: &str, payload: &[u8]) {
         let snap = EngineSnapshot::default();
         let ev = ActiveEvent {
             str_args: [msg_name.to_string(), String::new(), String::new()],
             payload: payload.to_vec(),
             ..Default::default()
         };
-        let ids = self.order.clone();
-        for id in ids {
-            let res = {
-                let Some(m) = self.mods.get_mut(&id) else {
-                    continue;
-                };
-                let Some(ref mut inst) = m.instance else {
-                    continue;
-                };
-                let ctx = ModExecContext {
-                    snapshot: &snap,
-                    event: &ev,
-                    storage: &m.storage,
-                    fuel_budget: m.manifest.fuel_per_frame,
-                };
-                inst.call_client_usermsg(&ctx)
-            };
-            match res {
-                Ok(out) => {
-                    self.apply_outcome(&id, out.storage_writes, out.ops);
-                }
-                Err(err) => self.fault_mod(&id, err.to_string()),
-            }
+        let Some(m) = self.mods.get_mut(id) else {
+            return;
+        };
+        let Some(ref mut inst) = m.instance else {
+            return;
+        };
+        let ctx = ModExecContext {
+            snapshot: &snap,
+            event: &ev,
+            storage: &m.storage,
+            fuel_budget: m.manifest.fuel_per_frame,
+        };
+        match inst.call_client_usermsg(&ctx) {
+            Ok(out) => self.apply_outcome(id, out.storage_writes, out.ops),
+            Err(err) => self.fault_mod(id, err.to_string()),
         }
     }
 

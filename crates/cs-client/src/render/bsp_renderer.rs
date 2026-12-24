@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use cs_assets::bsp::{
-    BspDlight, BspMap, FaceDlights, Leaf, LightmapAtlas, Node, Plane, RenderBatch, RenderMode,
-    TextureAnimTable, WorldFaceSpan,
+    BspDlight, BspMap, FaceDlights, FaceOutline, Leaf, LightmapAtlas, Node, Plane, RenderBatch,
+    RenderMode, TextureAnimTable, WorldFaceSpan,
 };
 use cs_assets::gamma::{GammaTables, GoldSrcGammaConfig};
 use cs_assets::wad::DecodedTexture;
@@ -91,6 +91,30 @@ pub fn water_wave_offset(
     let nv2 =
         (turbsin_sample(local_pos[0] * 5.0 + time_sec * 171.0 - local_pos[1]) + 8.0) * 0.8 + nv1;
     nv2 * wh
+}
+
+/// The colour of a texture, 0 to 255, between the middles of its texels.
+fn texel(tex: &DecodedTexture, uv: [f32; 2]) -> [f32; 3] {
+    let size = [tex.width.max(1), tex.height.max(1)];
+    let at: [f32; 2] = std::array::from_fn(|i| uv[i].rem_euclid(1.0) * size[i] as f32 - 0.5);
+    let mut out = [0.0; 3];
+    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+        let step = [dx, dy];
+        let place: [usize; 2] = std::array::from_fn(|i| {
+            (at[i].floor() as i32 + step[i]).rem_euclid(size[i] as i32) as usize
+        });
+        let share: f32 = (0..2)
+            .map(|i| 1.0 - (at[i] - (at[i].floor() + step[i] as f32)).abs())
+            .product();
+        let start = (place[1] * size[0] as usize + place[0]) * 4;
+        let Some(px) = tex.rgba.get(start..start + 3) else {
+            return [255.0; 3];
+        };
+        for (sum, &c) in out.iter_mut().zip(px) {
+            *sum += share * f32::from(c);
+        }
+    }
+    out
 }
 
 /// The moved texture coordinates of a water corner in tiles of 64 units (hw.dll 0x102505f0).
@@ -905,6 +929,29 @@ impl BspRenderer {
     }
 
     /// Number of map textures that currently have a detail texture bound.
+    /// The colour of the lines `gl_wireframe` draws around a face. The original switches only the
+    /// light map off for them, so they have the colour that the texture has at the last corner
+    /// (hw.dll `0x1024a3f0`).
+    pub(super) fn outline_color(&self, face: &FaceOutline, time_sec: f32) -> [f32; 3] {
+        let Some(map) = &self.uploaded else {
+            return [1.0; 3];
+        };
+        let texture = map.tex_anim.resolve(face.texture, time_sec, 0.0);
+        let Some(tex) = map.textures_raw.get(texture) else {
+            return [1.0; 3];
+        };
+        let uv = if face.water {
+            water_warp_uv(face.last_uv, time_sec)
+        } else {
+            face.last_uv
+        };
+        texel(tex, uv).map(|c| {
+            let mut px = [c.round() as u8; 4];
+            map.cached_gamma_tables.apply_texgamma_rgba(&mut px);
+            f32::from(px[0]) / 255.0
+        })
+    }
+
     pub fn detail_texture_count(&self) -> usize {
         self.uploaded
             .as_ref()
@@ -1251,6 +1298,7 @@ impl BspRenderer {
         gl_overbright: bool,
         tex_cfg: TextureUploadConfig,
         dlights: &[BspDlight],
+        r_dynamic: bool,
     ) {
         let Some(map) = &mut self.uploaded else {
             return;
@@ -1307,6 +1355,12 @@ impl BspRenderer {
         }
 
         let force_all = gamma_changed || overbright_changed;
+        // hw.dll `0x1024bc10`: with `r_dynamic 0` a face keeps the light it has, whatever the
+        // lights and the light styles do.
+        if !r_dynamic && !force_all {
+            self.last_lightmap_metrics = LightmapUploadMetrics::default();
+            return;
+        }
         let dirty = map.lightmap_atlas.rebuild_with_dlights(
             &map.lighting,
             &map.dlight_infos,
@@ -2256,6 +2310,27 @@ fn create_rgba_texture(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_texel_lies_between_the_four_around_it_and_the_texture_repeats() {
+        let tex = DecodedTexture {
+            name: "t".into(),
+            width: 2,
+            height: 1,
+            rgba: vec![0, 10, 100, 255, 200, 10, 0, 255],
+            alpha_test: false,
+        };
+        let close = |uv, want: [f32; 3]| {
+            let got = texel(&tex, uv);
+            let off = got.iter().zip(want).map(|(a, b)| (a - b).abs());
+            assert!(off.fold(0.0, f32::max) < 0.01, "{uv:?}: {got:?}");
+        };
+        close([0.25, 0.5], [0.0, 10.0, 100.0]);
+        close([0.75, 7.3], [200.0, 10.0, 0.0]);
+        close([0.5, 0.0], [100.0, 10.0, 50.0]);
+        close([-1.0, 0.0], [100.0, 10.0, 50.0]);
+        close([3.375, 0.0], [50.0, 10.0, 75.0]);
+    }
+
     fn batch(model_index: usize) -> RenderBatch {
         RenderBatch {
             texture_index: 0,
@@ -2466,7 +2541,7 @@ mod tests {
         let gamma = GoldSrcGammaConfig::default();
         let tex_cfg = TextureUploadConfig::default();
         // Prime steady state first so initial gamma/style sync is complete.
-        bsp.sync_gamma_and_lighting(&device, &queue, &styles, gamma, false, tex_cfg, &[]);
+        bsp.sync_gamma_and_lighting(&device, &queue, &styles, gamma, false, tex_cfg, &[], true);
 
         let spawn = map
             .entities
@@ -2489,6 +2564,7 @@ mod tests {
             false,
             tex_cfg,
             std::slice::from_ref(&shot),
+            true,
         );
         let m = bsp.last_lightmap_metrics();
         assert!(

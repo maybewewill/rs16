@@ -1389,11 +1389,6 @@ status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
-id = "displaysoundlist"
-status = "tested"
-evidence = "crates/cs-client/tests/phase9_sound.rs::classic_audio_defaults_and_resampling_and_sound_list; crates/cs-client/src/app.rs"
-
-[[item]]
 id = "dlfile"
 status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
@@ -4420,3 +4415,418 @@ evidence = "crates/cs-cvar/src/crosshair_code.rs"
 id = "print_crosshair_code"
 status = "tested"
 evidence = "crates/cs-cvar/src/crosshair_code.rs"
+
+[[item]]
+id = "r_drawentities"
+status = "tested"
+evidence = "hw.dll 0x10244130, 0x101fa870, 0x10244610; client.dll 0x100683b0; locked in 0x102435a0; crates/cs-client/src/render/scene_cvars_tests.rs"
+
+[[item]]
+id = "r_dynamic"
+status = "tested"
+evidence = "hw.dll 0x1024bc10; locked in 0x102435a0; crates/cs-client/src/render/scene_cvars_tests.rs"
+
+[[item]]
+id = "r_novis"
+status = "tested"
+evidence = "hw.dll 0x1024b6c0; locked in 0x102435a0; crates/cs-client/src/render/scene_cvars_tests.rs"
+
+[[item]]
+id = "r_norefresh"
+status = "tested"
+evidence = "hw.dll 0x10244610; crates/cs-client/src/render/scene_cvars_tests.rs"
+
+[[item]]
+id = "gl_wireframe"
+status = "tested"
+evidence = "hw.dll 0x1024a3f0, 0x10246e10, 0x102505f0; locked in 0x102435a0; crates/cs-client/src/render/scene_cvars_tests.rs"
+
+[[item]]
+id = "r_wadtextures"
+status = "tested"
+evidence = "hw.dll 0x10240f50; crates/cs-assets/src/bsp.rs"
+
+[[item]]
+id = "r_wateralpha"
+status = "implemented"
+evidence = "hw.dll 0x1024ac90; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "r_mirroralpha"
+status = "implemented"
+evidence = "hw.dll 0x1024ac90, 0x10244610; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "r_cullsequencebox"
+status = "implemented"
+evidence = "hw.dll 0x101f1ab0; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "r_mmx"
+status = "implemented"
+evidence = "hw.dll, only registered; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "d_spriteskip"
+status = "implemented"
+evidence = "hw.dll, only registered; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "gl_cull"
+status = "implemented"
+evidence = "hw.dll 0x10245010, 0x101f4b60; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "gl_affinemodels"
+status = "implemented"
+evidence = "hw.dll 0x101f8e10, 0x10242510; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "gl_display_lists"
+status = "implemented"
+evidence = "hw.dll 0x1024a3f0; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "gl_palette_tex"
+status = "implemented"
+evidence = "hw.dll 0x1023b510; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "gl_reduce_shader_changes"
+status = "implemented"
+evidence = "hw.dll 0x1024ac90, 0x10249960; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "gl_ztrick_old"
+status = "implemented"
+evidence = "hw.dll 0x10244610; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "chase_active"
+status = "tested"
+evidence = "hw.dll 0x10197b90, 0x102318a0; locked in 0x102435a0; crates/cs-client/src/chase_camera.rs"
+
+[[item]]
+id = "chase_back"
+status = "tested"
+evidence = "hw.dll 0x10197b90; crates/cs-client/src/chase_camera.rs"
+
+[[item]]
+id = "chase_right"
+status = "tested"
+evidence = "hw.dll 0x10197b90; crates/cs-client/src/chase_camera.rs"
+
+[[item]]
+id = "chase_up"
+status = "tested"
+evidence = "hw.dll 0x10197b90; crates/cs-client/src/chase_camera.rs"
+
+[[item]]
+id = "dev_overview"
+status = "tested"
+evidence = "hw.dll 0x101ad020, 0x101ad1c0; crates/cs-client/src/dev_overview.rs"
+
+[[item]]
+id = "scr_connectmsg"
+status = "tested"
+evidence = "hw.dll 0x1024cec0, before the world of 0x102318a0; crates/cs-client/src/ui/screen_text.rs"
+
+[[item]]
+id = "scr_connectmsg1"
+status = "tested"
+evidence = "hw.dll 0x1024cec0, before the world of 0x102318a0; crates/cs-client/src/ui/screen_text.rs"
+
+[[item]]
+id = "scr_connectmsg2"
+status = "tested"
+evidence = "hw.dll 0x1024cec0, before the world of 0x102318a0; crates/cs-client/src/ui/screen_text.rs"
+
+[[item]]
+id = "scr_printspeed"
+status = "tested"
+evidence = "hw.dll 0x1024d070; crates/cs-client/src/ui/screen_text.rs"
+
+[[item]]
+id = "showpause"
+status = "implemented"
+evidence = "hw.dll 0x1024d550; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "con_fastmode"
+status = "implemented"
+evidence = "hw.dll, only registered; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "cl_skipvid"
+status = "implemented"
+evidence = "hw.dll 0x10223990; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "con_shifttoggleconsole"
+status = "tested"
+evidence = "hw.dll 0x101d7500; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "sdl_double_click_time"
+status = "tested"
+evidence = "hw.dll 0x1022cfd0; crates/cs-client/src/ui/double_click.rs"
+
+[[item]]
+id = "sdl_double_click_size"
+status = "tested"
+evidence = "hw.dll 0x1022cfd0; crates/cs-client/src/ui/double_click.rs"
+
+[[item]]
+id = "room_size"
+status = "tested"
+evidence = "hw.dll 0x10200460, 0x10200e30; crates/cs-client/src/audio/room_fx.rs"
+
+[[item]]
+id = "room_refl"
+status = "tested"
+evidence = "hw.dll 0x10200460, 0x10200e30; crates/cs-client/src/audio/room_fx.rs"
+
+[[item]]
+id = "room_rvblp"
+status = "tested"
+evidence = "hw.dll 0x10200460, 0x10200e30; crates/cs-client/src/audio/room_fx.rs"
+
+[[item]]
+id = "room_delay"
+status = "tested"
+evidence = "hw.dll 0x10200190, 0x10200e30; crates/cs-client/src/audio/room_fx.rs"
+
+[[item]]
+id = "room_feedback"
+status = "tested"
+evidence = "hw.dll 0x10200190, 0x10200e30; crates/cs-client/src/audio/room_fx.rs"
+
+[[item]]
+id = "room_dlylp"
+status = "tested"
+evidence = "hw.dll 0x10200190, 0x10200e30; crates/cs-client/src/audio/room_fx.rs"
+
+[[item]]
+id = "room_left"
+status = "tested"
+evidence = "hw.dll 0x10200060, 0x10200e30; crates/cs-client/src/audio/room_fx.rs"
+
+[[item]]
+id = "room_lp"
+status = "tested"
+evidence = "hw.dll 0x10200680, 0x10200e30; crates/cs-client/src/audio/room_fx.rs"
+
+[[item]]
+id = "room_mod"
+status = "tested"
+evidence = "hw.dll 0x10200680, 0x10200e30; crates/cs-client/src/audio/room_fx.rs"
+
+[[item]]
+id = "snd_show"
+status = "implemented"
+evidence = "hw.dll 0x101fec50; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "displaysoundlist"
+status = "implemented"
+evidence = "mp.dll 0x100af4c0; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "ip"
+status = "tested"
+evidence = "hw.dll 0x101df6d0; crates/cs-client/src/session.rs"
+
+[[item]]
+id = "port"
+status = "implemented"
+evidence = "hw.dll 0x101de520, 0x101df6d0; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "hostport"
+status = "implemented"
+evidence = "hw.dll 0x101de520, 0x101df6d0; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "ip_hostport"
+status = "implemented"
+evidence = "hw.dll 0x101de520, 0x101df6d0; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "clientport"
+status = "tested"
+evidence = "hw.dll 0x101df6d0; crates/cs-client/src/session.rs"
+
+[[item]]
+id = "ip_clientport"
+status = "tested"
+evidence = "hw.dll 0x101df6d0; crates/cs-client/src/session.rs"
+
+[[item]]
+id = "multicastport"
+status = "implemented"
+evidence = "hw.dll 0x101df6d0; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "net_address"
+status = "implemented"
+evidence = "hw.dll 0x101df6d0; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "ui_cmd_on_connect"
+status = "tested"
+evidence = "GameUI.dll 0x1002a8a0; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "disconcfgfile"
+status = "tested"
+evidence = "hw.dll 0x1020e130; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "sv_uploadmaxcount"
+status = "tested"
+evidence = "hw.dll 0x1021a360; crates/cs-engine/src/downloads.rs"
+
+[[item]]
+id = "cl_needinstanced"
+status = "implemented"
+evidence = "hw.dll 0x1019f0d0; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "cl_weaponlistfix"
+status = "implemented"
+evidence = "hw.dll 0x101a7cb0; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "net_chokeloop"
+status = "implemented"
+evidence = "hw.dll 0x101db000; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "net_drawslider"
+status = "implemented"
+evidence = "hw.dll 0x101dd520; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "cl_shownet"
+status = "implemented"
+evidence = "hw.dll 0x101a7cb0, 0x101a4d50; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "cl_showmessages"
+status = "implemented"
+evidence = "hw.dll 0x101a7cb0; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "cl_pmanstats"
+status = "implemented"
+evidence = "particleman.dll; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "cl_gg"
+status = "implemented"
+evidence = "hw.dll 0x1019ba80; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "net_log"
+status = "implemented"
+evidence = "hw.dll, only registered; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "net_showdrop"
+status = "implemented"
+evidence = "hw.dll 0x101dc230; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "net_showpackets"
+status = "implemented"
+evidence = "hw.dll 0x101dc230, 0x101dcc00; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "host_killtime"
+status = "implemented"
+evidence = "hw.dll 0x101d43d0; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "host_profile"
+status = "implemented"
+evidence = "hw.dll 0x101d28b0; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "host_speeds"
+status = "implemented"
+evidence = "hw.dll 0x101d43d0; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "fs_lazy_precache"
+status = "implemented"
+evidence = "hw.dll; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "fs_perf_warnings"
+status = "implemented"
+evidence = "hw.dll; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "fs_precache_timings"
+status = "implemented"
+evidence = "hw.dll; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "fs_startup_timings"
+status = "implemented"
+evidence = "hw.dll; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "_sv_override_scientist_mdl"
+status = "implemented"
+evidence = "hw.dll, only registered; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "_tutor_message_repeats"
+status = "implemented"
+evidence = "mp.dll 0x100c3100: only with tutor_enable, which 0x100852a0 registers for czero; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "_tutor_debug_level"
+status = "implemented"
+evidence = "mp.dll 0x100c3100: only with tutor_enable, which 0x100852a0 registers for czero; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "_tutor_view_distance"
+status = "implemented"
+evidence = "mp.dll 0x100c3100: only with tutor_enable, which 0x100852a0 registers for czero; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "_tutor_bomb_viewable_check_interval"
+status = "implemented"
+evidence = "mp.dll 0x100c3100: only with tutor_enable, which 0x100852a0 registers for czero; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "_tutor_look_distance"
+status = "implemented"
+evidence = "mp.dll 0x100c3100: only with tutor_enable, which 0x100852a0 registers for czero; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "_tutor_look_angle"
+status = "implemented"
+evidence = "mp.dll 0x100c3100: only with tutor_enable, which 0x100852a0 registers for czero; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "_tutor_examine_time"
+status = "implemented"
+evidence = "mp.dll 0x100c3100: only with tutor_enable, which 0x100852a0 registers for czero; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "_tutor_message_minimum_display_time"
+status = "implemented"
+evidence = "mp.dll 0x100c3100: only with tutor_enable, which 0x100852a0 registers for czero; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "_tutor_message_character_display_time_coefficient"
+status = "implemented"
+evidence = "mp.dll 0x100c3100: only with tutor_enable, which 0x100852a0 registers for czero; crates/cs-cvar/src/original.rs"
+
+[[item]]
+id = "_tutor_hint_interval_time"
+status = "implemented"
+evidence = "mp.dll 0x100c3100: only with tutor_enable, which 0x100852a0 registers for czero; crates/cs-cvar/src/original.rs"

@@ -99,6 +99,8 @@ pub(super) fn spawn_on_team(app: &mut Cs16App, team: &str) {
     }
     app.menu_ui.visible = false;
     app.motd_ui.open = false;
+    // A spawn leaves the class menu open when the class was not picked in it.
+    app.session.with_hud_mut(|h| h.vgui_menu = None);
     app.buy_team_class_ui.close();
     assert!(
         app.wants_mouse_capture(),
@@ -823,4 +825,32 @@ fn gap_226_adjust_crosshair_cycles_five_presets_and_direct_index() {
         "50 250 50",
         "GAP-226: non-preset color must reset to preset 0"
     );
+}
+
+/// client.dll 0x100acb30: a plugin's `/top15` opens the window again, and so does the same text.
+#[test]
+fn every_message_of_the_server_opens_the_window() {
+    let _gpu = cs_client::render::headless_gpu_test_lock();
+    let Some(mut app) = try_new_headless_demo_app(1280, 800) else {
+        return;
+    };
+    spawn_on_team(&mut app, "jointeam 2");
+    for text in ["welcome", "top 15", "top 15"] {
+        app.render_and_step(None);
+        assert!(!app.motd_ui.open, "{text}");
+        app.session.with_hud_mut(|h| {
+            let decoded = cs_proto48::usermsg::CsUserMsg::Motd {
+                finished: true,
+                text: text.into(),
+            };
+            let name = "MOTD".into();
+            let id = 70;
+            let msg = cs_proto48::messages::SvcMessage::UserMsg { id, name, decoded };
+            h.handle(&msg, 0.0);
+        });
+        app.render_and_step(None);
+        assert!(app.motd_ui.open, "{text}");
+        assert_eq!(app.session.with_hud(|h| h.motd.clone()).unwrap(), text);
+        app.motd_ui.open = false;
+    }
 }

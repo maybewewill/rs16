@@ -238,6 +238,22 @@ pub struct BspVertex {
     pub flags: u32,
 }
 
+/// The edges of a face, for `gl_wireframe`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FaceOutline {
+    /// Index into [`BspMap::faces`].
+    pub face_index: usize,
+    pub water: bool,
+    /// The plane of the face; the normal points out of it.
+    pub normal: Vec3,
+    pub dist: f32,
+    /// One ring of corners, or one for each of the pieces that water is cut into.
+    pub loops: Vec<Vec<Vec3>>,
+    pub texture: usize,
+    /// The texture coordinates of the last corner, in tiles of the texture (64 units of water).
+    pub last_uv: [f32; 2],
+}
+
 /// Contiguous indexed triangle batch sharing one texture, render mode, and optional dynamic brush model (`0` = static world).
 #[derive(Debug, Clone)]
 pub struct RenderBatch {
@@ -940,13 +956,32 @@ pub struct BspMap {
 impl BspMap {
     /// Load and parse a map by name (e.g. `"de_dust2"`) from the VFS, resolving external WADs.
     pub fn load(vfs: &Vfs, map_name: &str) -> Result<Self, BspError> {
+        Self::load_with_textures(vfs, map_name, false)
+    }
+
+    /// With `wad_textures` (`r_wadtextures`) the textures inside the map are taken from its wad
+    /// files too.
+    pub fn load_with_textures(
+        vfs: &Vfs,
+        map_name: &str,
+        wad_textures: bool,
+    ) -> Result<Self, BspError> {
         let clean = map_name.strip_suffix(".bsp").unwrap_or(map_name);
         let rel_path = format!("maps/{clean}.bsp");
         let bytes = vfs.read_bytes(&rel_path)?;
-        Self::parse(clean, &bytes, vfs)
+        Self::parse_with_textures(clean, &bytes, vfs, wad_textures)
     }
 
     pub fn parse(name: &str, data: &[u8], vfs: &Vfs) -> Result<Self, BspError> {
+        Self::parse_with_textures(name, data, vfs, false)
+    }
+
+    fn parse_with_textures(
+        name: &str,
+        data: &[u8],
+        vfs: &Vfs,
+        wad_textures: bool,
+    ) -> Result<Self, BspError> {
         if data.len() < 4 + LUMP_COUNT * 8 {
             return Err(BspError::Truncated("BSP header"));
         }
@@ -1004,8 +1039,13 @@ impl BspMap {
         let models = parse_models(lump_slice(LUMP_MODELS))?;
 
         let mut water_fogs = HashMap::new();
-        let textures =
-            parse_and_resolve_textures(lump_slice(LUMP_TEXTURES), &wad_list, vfs, &mut water_fogs);
+        let textures = parse_and_resolve_textures(
+            lump_slice(LUMP_TEXTURES),
+            &wad_list,
+            vfs,
+            &mut water_fogs,
+            wad_textures,
+        );
         let spawns = extract_spawns(&entities);
         let hostage_spawns = extract_hostage_spawns(&entities);
         let brush_entities = extract_brush_entities(&entities, &models);
@@ -1681,6 +1721,64 @@ impl BspMap {
         (verts, indices, spans)
     }
 
+    /// The outlines of the drawn faces of brush model `model`; 0 is the world.
+    pub fn face_outlines(&self, model: usize) -> Vec<FaceOutline> {
+        let Some(m) = self.models.get(model) else {
+            return Vec::new();
+        };
+        let random_tiles = RandomTileTable::from_textures(&self.textures);
+        let first = m.first_face.max(0) as usize;
+        let count = m.num_faces.max(0) as usize;
+        let faces = self.faces.iter().enumerate().skip(first).take(count);
+        faces
+            .filter_map(|(face_index, face)| {
+                let texinfo = self.texinfos.get(face.texinfo as usize)?;
+                let base = usize::try_from(texinfo.miptex).ok()?;
+                let tex = self.textures.get(base)?;
+                if is_sky_texture(&tex.name) || is_tool_texture(&tex.name) {
+                    return None;
+                }
+                let (points, _, min_s, min_t, ..) = face_extents_and_st(
+                    face,
+                    texinfo,
+                    &self.vertices_raw,
+                    &self.edges,
+                    &self.surf_edges,
+                )?;
+                let texture = random_tiles.resolve(base, &self.textures, min_s, min_t);
+                let plane = self.planes.get(face.plane as usize)?;
+                let side = if face.plane_side != 0 { -1.0 } else { 1.0 };
+                let water = is_water_texture(&tex.name);
+                let mut loops = Vec::new();
+                if water {
+                    cut_water_polygon(&points, &mut loops);
+                } else {
+                    loops.push(points);
+                }
+                let last = *loops.last()?.last()?;
+                let tex = &self.textures[texture];
+                let tile = if water {
+                    [WATER_GRID; 2]
+                } else {
+                    [tex.width.max(1) as f32, tex.height.max(1) as f32]
+                };
+                let last_uv = [
+                    (last.dot(texinfo.s_vec) + texinfo.s_shift) / tile[0],
+                    (last.dot(texinfo.t_vec) + texinfo.t_shift) / tile[1],
+                ];
+                Some(FaceOutline {
+                    texture,
+                    last_uv,
+                    face_index,
+                    water,
+                    normal: plane.normal * side,
+                    dist: plane.dist * side,
+                    loops,
+                })
+            })
+            .collect()
+    }
+
     /// Index into [`Self::faces`] and corners of every `sky` face of the world.
     pub fn sky_face_polygons(&self) -> Vec<(usize, Vec<Vec3>)> {
         let Some(world) = self.models.first() else {
@@ -2105,11 +2203,14 @@ fn compact_fallback_checkerboard(name: &str) -> DecodedTexture {
     }
 }
 
+/// `wad_textures`: also a texture that is in the map comes from the wads the map names, and from
+/// nowhere else (hw.dll `0x10240f50`, `r_wadtextures`).
 fn parse_and_resolve_textures(
     tex_lump: &[u8],
     wad_names: &[String],
     vfs: &Vfs,
     water_fogs: &mut HashMap<usize, [u8; 4]>,
+    wad_textures: bool,
 ) -> Vec<DecodedTexture> {
     if tex_lump.len() < 4 {
         return Vec::new();
@@ -2131,7 +2232,7 @@ fn parse_and_resolve_textures(
     // Load referenced WADs first, plus common CS/HL fallback WADs.
     let mut loaded_wads: Vec<WadArchive> = Vec::new();
     let mut seen_wads: HashMap<String, ()> = HashMap::new();
-    let mut load_wad = |wad_name: &str| {
+    let mut load_wad = |loaded_wads: &mut Vec<WadArchive>, wad_name: &str| {
         let lower = wad_name.to_ascii_lowercase();
         if seen_wads.contains_key(&lower) {
             return;
@@ -2146,10 +2247,11 @@ fn parse_and_resolve_textures(
     };
 
     for w in wad_names {
-        load_wad(w);
+        load_wad(&mut loaded_wads, w);
     }
+    let map_wads = loaded_wads.len();
     for fallback in ["cstrike.wad", "halflife.wad", "liquids.wad", "cs_dust.wad"] {
-        load_wad(fallback);
+        load_wad(&mut loaded_wads, fallback);
     }
 
     const MAX_FULL_FALLBACKS: usize = 64;
@@ -2179,7 +2281,8 @@ fn parse_and_resolve_textures(
             continue;
         }
 
-        if mip0_off != 0 {
+        let replaced = wad_textures && mip0_off != 0;
+        if mip0_off != 0 && !replaced {
             // Check declared miptex dimensions against the cumulative pixel budget BEFORE
             // allocating RGBA output (`BSP-4`).
             let w = read_u32(slice, 16).unwrap_or(0) as usize;
@@ -2209,7 +2312,12 @@ fn parse_and_resolve_textures(
 
         // External texture: look up in loaded WAD archives
         let mut resolved = None;
-        for wad in &loaded_wads {
+        let wads = if replaced {
+            &loaded_wads[..map_wads]
+        } else {
+            &loaded_wads[..]
+        };
+        for wad in wads {
             if let Ok(Some(tex)) = wad.decode_texture(&name) {
                 if let Some(fog) = wad.miptex(&name).and_then(|m| water_fog(&name, m)) {
                     water_fogs.insert(i, fog);
@@ -2220,7 +2328,7 @@ fn parse_and_resolve_textures(
         }
 
         // Last resort: scan any other WADs in VFS root if not found yet
-        if resolved.is_none() && !is_tool_texture(&name) {
+        if resolved.is_none() && !replaced && !is_tool_texture(&name) {
             for wad_file in vfs.list_dir("", Some("wad")) {
                 if seen_wads.contains_key(&wad_file) {
                     continue;
@@ -4013,6 +4121,41 @@ mod tests {
             .len()
     }
 
+    #[test]
+    fn a_face_outline_has_the_ring_the_side_and_the_place_on_the_texture() {
+        let mut map = lit_quad();
+        let faces = map.face_outlines(0);
+        let face = &faces[0];
+        assert_eq!(face.face_index, 0);
+        assert!(!face.water);
+        assert_eq!(face.loops.len(), 1);
+        assert_eq!(face.loops[0].len(), map.faces[0].num_edges as usize);
+        for p in &face.loops[0] {
+            assert!((p.dot(face.normal) - face.dist).abs() < 1e-3);
+        }
+        let last = *face.loops[0].last().expect("corner");
+        let info = &map.texinfos[map.faces[0].texinfo as usize];
+        let wide = map.textures[face.texture].width as f32;
+        let s = (last.dot(info.s_vec) + info.s_shift) / wide;
+        assert_eq!(face.last_uv[0], s);
+        assert!(map.face_outlines(99).is_empty());
+        // The original cuts water into pieces of 64 units.
+        let texture = face.texture;
+        map.textures[texture].name = "!water".into();
+        let water = map.face_outlines(0);
+        assert!(water[0].water);
+        assert_eq!(water[0].last_uv[0], {
+            let last = *water[0]
+                .loops
+                .last()
+                .expect("piece")
+                .last()
+                .expect("corner");
+            let info = &map.texinfos[map.faces[0].texinfo as usize];
+            (last.dot(info.s_vec) + info.s_shift) / 64.0
+        });
+    }
+
     /// hw.dll 0x10241b10 and 0x102473a0 take the distance to the plane without its sign.
     #[test]
     fn a_light_reaches_a_face_from_both_sides_of_its_plane() {
@@ -4388,14 +4531,15 @@ mod tests {
         let mut truncated = Vec::new();
         truncated.extend_from_slice(&1_000_000u32.to_le_bytes());
         truncated.extend_from_slice(&(-1i32).to_le_bytes());
-        let textures = parse_and_resolve_textures(&truncated, &[], &vfs, &mut HashMap::new());
+        let textures =
+            parse_and_resolve_textures(&truncated, &[], &vfs, &mut HashMap::new(), false);
         assert_eq!(textures.len(), 1);
         assert_eq!((textures[0].width, textures[0].height), (2, 2));
         assert_eq!(textures[0].rgba.len(), 16);
 
         // 2. Negative `nummiptex` (e.g. `0xFFFF_FFFF` as `i32::MIN` / `-1`) returns empty.
         let neg = (-5i32).to_le_bytes();
-        assert!(parse_and_resolve_textures(&neg, &[], &vfs, &mut HashMap::new()).is_empty());
+        assert!(parse_and_resolve_textures(&neg, &[], &vfs, &mut HashMap::new(), false).is_empty());
 
         // 3. Large lump with 1,024 out-of-bounds / `i32::MAX` offsets stays bounded in memory
         //    and does not overflow 32-bit `offset + 40`.
@@ -4405,7 +4549,7 @@ mod tests {
             let off: i32 = if i % 2 == 0 { i32::MAX } else { -1 };
             bad_offsets.extend_from_slice(&off.to_le_bytes());
         }
-        let res = parse_and_resolve_textures(&bad_offsets, &[], &vfs, &mut HashMap::new());
+        let res = parse_and_resolve_textures(&bad_offsets, &[], &vfs, &mut HashMap::new(), false);
         assert_eq!(res.len(), 1024);
         let total_rgba_bytes: usize = res.iter().map(|t| t.rgba.len()).sum();
         assert_eq!(
@@ -4602,7 +4746,7 @@ mod tests {
         lump[miptex_off + 36..miptex_off + 40].copy_from_slice(&o3.to_le_bytes());
         let pal_off = miptex_off + o3 as usize + mip3_len;
         lump[pal_off..pal_off + 2].copy_from_slice(&256u16.to_le_bytes());
-        let decoded = parse_and_resolve_textures(&lump, &[], &vfs, &mut HashMap::new());
+        let decoded = parse_and_resolve_textures(&lump, &[], &vfs, &mut HashMap::new(), false);
         assert_eq!(decoded.len(), n_alias);
         let total_pixels: usize = decoded
             .iter()
@@ -4612,5 +4756,42 @@ mod tests {
             total_pixels <= 33 * 1024 * 1024,
             "aliased 512x512 miptex bomb must stay within pixel budget, got {total_pixels}"
         );
+    }
+
+    /// hw.dll `0x10240f50`: a texture inside the map counts unless `r_wadtextures` is set; then
+    /// the wads the map names have to have it.
+    #[test]
+    fn r_wadtextures_takes_the_maps_own_textures_from_its_wads() {
+        use crate::demo_pack::textures::{build_demo_wad, encode_miptex};
+        let plain =
+            |name: &str, color: [u8; 3]| encode_miptex(name, 16, 16, &[0; 256], &[color; 256]);
+        let mut lump = vec![0u8; 12];
+        lump[0..4].copy_from_slice(&2i32.to_le_bytes());
+        for (i, name) in ["wall", "only_here"].into_iter().enumerate() {
+            let at = lump.len() as i32;
+            lump[4 + 4 * i..8 + 4 * i].copy_from_slice(&at.to_le_bytes());
+            lump.extend(plain(name, [200, 0, 0]));
+        }
+        let vfs = Vfs::from_memory([
+            (
+                "own.wad".to_owned(),
+                build_demo_wad(&[("wall", plain("wall", [0, 200, 0]))]),
+            ),
+            (
+                "halflife.wad".to_owned(),
+                build_demo_wad(&[("only_here", plain("only_here", [0, 0, 200]))]),
+            ),
+        ]);
+        let colors = |wad_textures| -> Vec<[u8; 3]> {
+            let wads = ["own.wad".to_owned()];
+            parse_and_resolve_textures(&lump, &wads, &vfs, &mut HashMap::new(), wad_textures)
+                .iter()
+                .map(|t| [t.rgba[0], t.rgba[1], t.rgba[2]])
+                .collect()
+        };
+        assert_eq!(colors(false), [[200, 0, 0], [200, 0, 0]]);
+        let missing = fallback_checkerboard("only_here");
+        let missing = [missing.rgba[0], missing.rgba[1], missing.rgba[2]];
+        assert_eq!(colors(true), [[0, 200, 0], missing]);
     }
 }

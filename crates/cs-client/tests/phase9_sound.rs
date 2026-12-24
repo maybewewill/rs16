@@ -938,7 +938,17 @@ fn classic_audio_defaults_and_resampling_and_sound_list() {
     mixer.start_sound(None, &start, true);
 
     let list = mixer.format_sound_list();
-    assert!(list.contains("weapons/ak47-1.wav"), "{list}");
+    // hw.dll 0x101fec50: "%3i %3i %s" for each sound, then how many there are.
+    let (left, right) = mixer.channel_gains(1, 2).expect("it plays");
+    let volume = |v: f32| (v * 255.0).round() as i32;
+    assert_eq!(
+        list,
+        format!(
+            "{:3} {:3} weapons/ak47-1.wav\n----(1)----\n",
+            volume(left),
+            volume(right)
+        )
+    );
 
     let mut out_occ0 = vec![0.0f32; 512 * 2];
     mixer.mix_frames(&mut out_occ0);

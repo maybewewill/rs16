@@ -1351,6 +1351,9 @@ impl HudAnimState {
             self.money_blink_amt = 0;
             self.timer_panic_color = false;
             self.timer_panic_next = 0.0;
+            // client.dll 0x10064e20.
+            self.scenario_active = false;
+            self.scenario_next_flash = 0.0;
             // client.dll `0x100659b0`: the first icon of a life starts in red.
             self.status_flash_red = false;
             self.status_flash_next = 0.0;
@@ -1722,6 +1725,40 @@ pub fn draw_notify_lines(
             Color32::from_rgb(r, g, b),
         );
     }
+}
+
+/// The box of `scr_connectmsg` (hw.dll `0x1024cec0`). The original draws it before the world, which
+/// covers it: it is seen in a game with `r_norefresh 1` only.
+pub fn draw_connect_message(
+    ctx: &egui::Context,
+    cvars: &cs_cvar::CVarRegistry,
+    runtime: &mut VguiRuntime,
+    vfs: Option<&Vfs>,
+) {
+    const FONT: &str = "EngineFont";
+    const FALLBACK: f32 = 14.0;
+    if cvars.get_f32("r_norefresh") == 0.0 {
+        return;
+    }
+    let lines =
+        ["scr_connectmsg", "scr_connectmsg1", "scr_connectmsg2"].map(|name| cvars.get_str(name));
+    let screen = ctx.content_rect();
+    let tracker_fonts = runtime.tracker_scheme.fonts.clone();
+    let mut font_ctx = Some(HudFontCtx {
+        runtime,
+        vfs,
+        tracker_fonts,
+        screen_h: screen.height().round().max(480.0) as u32,
+    });
+    let shown = crate::ui::screen_text::connect_box(lines, screen, |text| {
+        hud_measure_font(ctx, &mut font_ctx, FONT, text, FALLBACK).x
+    });
+    let Some(shown) = shown else { return };
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Background,
+        egui::Id::unique("cs16_connect_message"),
+    ));
+    painter.rect_filled(shown, 0.0, Color32::BLACK);
 }
 
 fn draw_cs16_hud_impl(

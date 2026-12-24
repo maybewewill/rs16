@@ -2844,8 +2844,8 @@ fn draw_server_browser_list(
         {
             *selected_row = Some(r_idx);
         }
-        if list_hit.double_clicked()
-            && let Some(pos) = list_hit.interact_pointer_pos()
+        if list_hit.is_pointer_button_down_on()
+            && let Some(pos) = crate::ui::double_click::double_press(tc.ctx)
             && row_r.contains(pos)
         {
             *selected_row = Some(r_idx);

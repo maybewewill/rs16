@@ -277,6 +277,8 @@ pub struct ClientFrames {
     pub parsecount: u32,
     /// `cl.paused` (`svc_setpause`).
     pub paused: bool,
+    /// The server's `sv_cheats`, once it said (`svc_sendextrainfo`, hw.dll 0x101aa9d0).
+    pub server_cheats: Option<bool>,
 }
 
 impl Default for ClientFrames {
@@ -296,6 +298,7 @@ impl ClientFrames {
             playback: false,
             parsecount: 0,
             paused: false,
+            server_cheats: None,
         }
     }
 
@@ -356,6 +359,10 @@ impl ClientFrames {
             }
             SvcMessage::Time(t) => {
                 self.clock.on_server_time(*t, self.entities.max_clients);
+                FrameOutcome::Ignored
+            }
+            SvcMessage::SendExtraInfo { cheats, .. } => {
+                self.server_cheats = Some(*cheats);
                 FrameOutcome::Ignored
             }
             SvcMessage::SetPause(paused) => {

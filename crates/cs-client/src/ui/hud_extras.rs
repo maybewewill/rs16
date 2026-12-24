@@ -349,15 +349,17 @@ impl PausedPlaque {
         Some(Self { texture, size })
     }
 
-    /// Where the picture goes on a screen of `screen`: the middle, 24 pixels above the
-    /// vertical centre (`Draw_Pic((width - w) / 2, (height - 48 - h) / 2)`).
+    /// Where the picture goes on a screen of `screen`: the middle (hw.dll `0x1024d550`).
     pub fn rect(&self, screen: Rect) -> Rect {
-        let (w, h) = (self.size[0] as f32, self.size[1] as f32);
-        let min = Pos2::new(
-            (screen.min.x + (screen.width() - w) * 0.5).floor(),
-            (screen.min.y + (screen.height() - 48.0 - h) * 0.5).floor(),
+        let start = |length: f32, size: usize| (length as i32 / 2 - size as i32 / 2) as f32;
+        let at = Vec2::new(
+            start(screen.width(), self.size[0]),
+            start(screen.height(), self.size[1]),
         );
-        Rect::from_min_size(min, Vec2::new(w, h))
+        Rect::from_min_size(
+            screen.min + at,
+            Vec2::new(self.size[0] as f32, self.size[1] as f32),
+        )
     }
 
     /// `SCR_DrawPause`: draws the picture over `screen` through `painter`.
@@ -699,7 +701,7 @@ mod tests {
     }
 
     #[test]
-    fn gap_271_paused_plaque_sits_in_the_middle_24_pixels_above_the_centre() {
+    fn gap_271_paused_plaque_sits_in_the_middle_of_the_screen() {
         let ctx = egui::Context::default();
         let image = egui::ColorImage::filled([64, 64], Color32::WHITE);
         let texture = ctx.load_texture("t", image, egui::TextureOptions::NEAREST);
@@ -708,12 +710,10 @@ mod tests {
             size: [64, 64],
         };
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
-        // `Draw_Pic((vid.width - w) / 2, (vid.height - 48 - h) / 2)`.
+        // `Draw_Pic(vid.width / 2 - w / 2, vid.height / 2 - h / 2)` (hw.dll 0x1024d550).
         let r = plaque.rect(screen);
-        assert_eq!((r.min.x, r.min.y), (608.0, 304.0));
+        assert_eq!((r.min.x, r.min.y), (608.0, 328.0));
         assert_eq!((r.width(), r.height()), (64.0, 64.0));
-        // Not the middle of the screen: 24 above it.
-        assert_eq!(r.center().y, screen.center().y - 24.0);
     }
 
     #[test]

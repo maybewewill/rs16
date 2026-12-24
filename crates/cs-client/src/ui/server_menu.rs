@@ -84,12 +84,13 @@ pub enum MenuSpanColor {
 }
 
 impl MenuSpanColor {
+    /// The colour is added to the picture behind, like every `DrawString` (`hw.dll:0x102309f0`).
     pub fn to_color32(self) -> Color32 {
         match self {
-            Self::White => Color32::from_rgb(255, 255, 255),
-            Self::Yellow => Color32::from_rgb(255, 210, 64),
-            Self::Red => Color32::from_rgb(210, 24, 0),
-            Self::Grey => Color32::from_rgb(100, 100, 100),
+            Self::White => Color32::from_rgb_additive(255, 255, 255),
+            Self::Yellow => Color32::from_rgb_additive(255, 210, 64),
+            Self::Red => Color32::from_rgb_additive(210, 24, 0),
+            Self::Grey => Color32::from_rgb_additive(100, 100, 100),
         }
     }
 }
@@ -402,15 +403,15 @@ mod tests {
         );
         assert_eq!(
             MenuSpanColor::Grey.to_color32(),
-            Color32::from_rgb(100, 100, 100)
+            Color32::from_rgb_additive(100, 100, 100)
         );
         assert_eq!(
             MenuSpanColor::Red.to_color32(),
-            Color32::from_rgb(210, 24, 0)
+            Color32::from_rgb_additive(210, 24, 0)
         );
         assert_eq!(
             MenuSpanColor::Yellow.to_color32(),
-            Color32::from_rgb(255, 210, 64)
+            Color32::from_rgb_additive(255, 210, 64)
         );
     }
 

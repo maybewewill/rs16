@@ -100,6 +100,48 @@ macro_rules! with_conn_mut {
     };
 }
 
+/// Where the client sends from: the cvars `ip`, `ip_clientport` and `clientport` (hw.dll
+/// `0x101df6d0`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalAddress {
+    ip: String,
+    port: u16,
+}
+
+impl LocalAddress {
+    /// Any port of any network card.
+    #[cfg(test)]
+    pub fn any() -> Self {
+        Self {
+            ip: "localhost".into(),
+            port: 0,
+        }
+    }
+
+    pub fn from_cvars(cvars: &CVarRegistry) -> Self {
+        let port = ["ip_clientport", "clientport"]
+            .into_iter()
+            .map(|name| cvars.get_f32(name) as u16)
+            .find(|&port| port != 0);
+        Self {
+            ip: cvars.get_str("ip").to_owned(),
+            port: port.unwrap_or(0),
+        }
+    }
+
+    /// Opens the port, or any other one when it is taken.
+    fn open(&self) -> Result<UdpTransport, String> {
+        let ip = if self.ip.is_empty() || self.ip.eq_ignore_ascii_case("localhost") {
+            "0.0.0.0"
+        } else {
+            &self.ip
+        };
+        UdpTransport::bind(&format!("{ip}:{}", self.port))
+            .or_else(|_| UdpTransport::bind(&format!("{ip}:0")))
+            .map_err(|e| format!("no port at {ip}: {e}"))
+    }
+}
+
 /// A session and the things the shell keeps for it.
 pub struct Session {
     kind: Kind,
@@ -170,6 +212,7 @@ impl Session {
         addr: &str,
         name: &str,
         vgui_menus: bool,
+        local: &LocalAddress,
     ) -> Result<Self, String> {
         let target = if addr.contains(':') {
             addr.to_string()
@@ -181,7 +224,7 @@ impl Session {
             .map_err(|e| format!("cannot resolve {addr}: {e}"))?
             .find(std::net::SocketAddr::is_ipv4)
             .ok_or(format!("{addr} has no IPv4 address"))?;
-        let transport = UdpTransport::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+        let transport = local.open()?;
         let steam_id = 76_561_197_960_265_728 + u64::from(std::process::id());
         let cfg = ConnectionConfig::new(name, steam_id, &md5_hex(b"cs16-rs client"));
         let conn = Self::build_remote_connection(transport, peer, cfg, vfs, vgui_menus);
@@ -282,6 +325,14 @@ impl Session {
 
     pub fn is_local(&self) -> bool {
         matches!(self.kind, Kind::Local { .. })
+    }
+
+    /// The number of the map the player's own server runs (`spawncount`).
+    pub fn own_server_map(&self) -> Option<u32> {
+        match &self.kind {
+            Kind::Local { game, .. } => game.connection().server_info().map(|i| i.spawn_count),
+            _ => None,
+        }
     }
 
     pub fn with_local_game_mut<R>(&mut self, f: impl FnOnce(&mut LocalGame) -> R) -> Option<R> {
@@ -523,6 +574,14 @@ impl Session {
         match &self.kind {
             Kind::Demo { .. } => false,
             _ => with_conn!(self, c => c.server_paused(), else false),
+        }
+    }
+
+    /// The `sv_cheats` of the server or of the demo's server, once it said.
+    pub fn server_cheats(&self) -> Option<bool> {
+        match &self.kind {
+            Kind::Demo { player, .. } => player.server_cheats(),
+            _ => with_conn!(self, c => c.server_cheats(), else None),
         }
     }
 
@@ -1077,6 +1136,35 @@ mod tests {
 
     /// The `connect` userinfo a server gets after the app started a session to it with the cvars
     /// an installed `cstrike/config.cfg` sets, then those of `changed`.
+    #[test]
+    fn the_client_sends_from_the_port_of_its_cvars_or_from_another_one() {
+        let mut cvars = CVarRegistry::new_with_defaults();
+        assert_eq!(
+            LocalAddress::from_cvars(&cvars),
+            LocalAddress {
+                ip: "localhost".into(),
+                port: 27005
+            }
+        );
+        let taken = std::net::UdpSocket::bind("127.0.0.1:0").expect("socket");
+        let port = taken.local_addr().expect("address").port();
+        cvars.set("ip", "127.0.0.1");
+        cvars.set("clientport", port.to_string());
+        let other = LocalAddress::from_cvars(&cvars)
+            .open()
+            .expect("another port");
+        assert_ne!(other.local_addr().port(), port);
+        assert!(other.local_addr().ip().is_loopback());
+        drop(taken);
+        cvars.set("clientport", "1");
+        cvars.set("ip_clientport", port.to_string());
+        let own = LocalAddress::from_cvars(&cvars).open().expect("the port");
+        assert_eq!(own.local_addr().port(), port);
+        drop(own);
+        cvars.set("ip", "no such address");
+        assert!(LocalAddress::from_cvars(&cvars).open().is_err());
+    }
+
     fn connect_userinfo_sent(name: &str, changed: &[(&str, &str)]) -> String {
         use cs_proto48::handshake::{OobPacket, encode_s2c_challenge, parse_oob_packet};
         let server = std::net::UdpSocket::bind("127.0.0.1:0").expect("socket");
@@ -1100,7 +1188,8 @@ mod tests {
         for (k, v) in changed {
             cvars.set(k, *v);
         }
-        let mut s = Session::connect_remote(None, &addr, name, true).expect("session");
+        let mut s = Session::connect_remote(None, &addr, name, true, &LocalAddress::any())
+            .expect("session");
         s.sync_cvars(&mut cvars, true);
         let mut buf = [0u8; 2048];
         loop {
@@ -1121,7 +1210,8 @@ mod tests {
     #[test]
     fn a_mirrored_cvar_follows_the_shell_whoever_changed_it() {
         let mut cvars = CVarRegistry::new_with_defaults();
-        let mut s = Session::connect_remote(None, "127.0.0.1:9", "a", true).expect("session");
+        let mut s = Session::connect_remote(None, "127.0.0.1:9", "a", true, &LocalAddress::any())
+            .expect("session");
         s.sync_cvars(&mut cvars, true);
         let theirs = |s: &Session| with_conn!(s, c => c.cvars().string("ex_interp").to_string(), else String::new());
         assert_eq!(theirs(&s), cvars.get_str("ex_interp"));
@@ -1173,7 +1263,9 @@ mod tests {
             let _ = cvars.execute_script(&String::from_utf8_lossy(&config));
             cvars.set("name", name);
             let vgui = cvars.get_bool("_vgui_menus");
-            let mut s = Session::connect_remote(Some(&vfs), &addr, name, vgui).expect("session");
+            let mut s =
+                Session::connect_remote(Some(&vfs), &addr, name, vgui, &LocalAddress::any())
+                    .expect("session");
             s.sync_cvars(&mut cvars, true);
             let bytes = with_conn!(&s, c => c.userinfo().to_wire_string().len(), else 0);
             let started = std::time::Instant::now();

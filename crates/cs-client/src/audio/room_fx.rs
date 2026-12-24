@@ -2,7 +2,7 @@
 //! calls): integer low-pass, amplitude modulation, two reverb lines, a mono echo and a stereo
 //! delay, run on the whole mix before the master volume.
 
-use super::dsp::ROOM_PRESETS;
+use super::dsp::{ROOM_CVARS, ROOM_PRESETS, RoomPreset, preset};
 use super::sfx::DMA_SPEED;
 use super::snd_mix::SoundRng;
 
@@ -48,6 +48,11 @@ impl Line {
         .wrapped()
     }
 
+    /// A line without a delay is none (`0x10200280`).
+    fn or_none(self) -> Option<Self> {
+        (self.delay != 0).then_some(self)
+    }
+
     fn wrapped(mut self) -> Self {
         self.read %= self.buf.len();
         self
@@ -91,11 +96,60 @@ struct Modulation {
     gain: [i32; 2],
 }
 
+/// The part of `SX_RoomFX` that works on cvars: whenever another room type comes into effect, its
+/// row of the table goes into the nine `room_*` cvars, and it is them that make the sound.
+#[derive(Debug, Clone, Default)]
+pub struct RoomCvars {
+    seen: Option<(f32, bool)>,
+}
+
+impl RoomCvars {
+    /// The room type in effect and the values of [`ROOM_CVARS`], or nothing with `room_off`.
+    pub fn update(
+        &mut self,
+        cvars: &mut cs_cvar::CVarRegistry,
+        under_water: bool,
+    ) -> Option<(f32, [f32; 9])> {
+        if cvars.get_f32("room_off") != 0.0 {
+            return None;
+        }
+        let room_type = cvars.get_f32(if under_water {
+            "waterroom_type"
+        } else {
+            "room_type"
+        });
+        let now = (room_type, cvars.get_bool("hisound"));
+        if self.seen != Some(now) {
+            self.seen = Some(now);
+            if let Some(room) = row(room_type) {
+                for (name, value) in ROOM_CVARS.iter().zip(room.values()) {
+                    // `Cvar_SetValue` (`0x101be110`).
+                    let text = if (value - value.trunc()).abs() >= 0.000_001 {
+                        format!("{value:.6}")
+                    } else {
+                        format!("{value:.0}")
+                    };
+                    cvars.set(name, text);
+                }
+            }
+        }
+        Some((room_type, ROOM_CVARS.map(|name| cvars.get_f32(name))))
+    }
+}
+
+fn row(room_type: f32) -> Option<RoomPreset> {
+    usize::try_from(room_type as i32)
+        .ok()
+        .and_then(|i| ROOM_PRESETS.get(i).copied())
+}
+
 /// The whole effect chain and its state.
 #[derive(Debug, Clone)]
 pub struct RoomFx {
     room_type: f32,
-    preset: usize,
+    room: RoomPreset,
+    /// What the player made of the cvars, and for which room type.
+    own: Option<(f32, RoomPreset)>,
     /// `room_size`, `room_delay` and `room_left` the lines were last set up for. A preset with
     /// the same value leaves its line alone, even one still at an older length.
     applied: [f32; 3],
@@ -112,7 +166,8 @@ impl RoomFx {
     pub fn new(hisound: bool) -> Self {
         Self {
             room_type: 0.0,
-            preset: 0,
+            room: ROOM_PRESETS[0],
+            own: None,
             applied: [-1.0; 3],
             shift: u32::from(hisound),
             history: [0; 4],
@@ -140,12 +195,20 @@ impl RoomFx {
             return;
         }
         self.room_type = room_type;
-        if let Ok(i) = usize::try_from(room_type as i32)
-            && i < ROOM_PRESETS.len()
-        {
-            self.preset = i;
+        if let Some(room) = row(room_type) {
+            self.room = room;
         }
-        let p = ROOM_PRESETS[self.preset];
+        self.set_up();
+    }
+
+    /// The values of the cvars ([`ROOM_CVARS`]) while `room_type` is in effect.
+    pub fn set_values(&mut self, room_type: f32, values: [f32; 9]) {
+        self.own = Some((room_type, preset(values)));
+    }
+
+    /// Makes the delay lines fit the values.
+    fn set_up(&mut self) {
+        let p = self.room;
         let shift = self.shift;
         let applied = std::mem::replace(&mut self.applied, [p.room_size, p.room_dly, p.room_left]);
         if p.room_size != applied[0] {
@@ -159,19 +222,18 @@ impl RoomFx {
                 } else {
                     f64::from(p.room_size) * 0.71
                 };
-                let line = match &mut self.reverb[i] {
-                    Some(line) => {
-                        line.retarget(seconds, 0.1, shift, 32);
-                        line
-                    }
-                    empty => empty.insert(Line::new(seconds, 0.1, shift)),
-                };
-                line.period = period << shift;
-                line.count = line.period;
+                match &mut self.reverb[i] {
+                    Some(line) => line.retarget(seconds, 0.1, shift, 32),
+                    empty => *empty = Line::new(seconds, 0.1, shift).or_none(),
+                }
+                if let Some(line) = &mut self.reverb[i] {
+                    line.period = period << shift;
+                    line.count = line.period;
+                }
             }
         }
         if p.room_dly != applied[1] {
-            self.mono = (p.room_dly != 0.0).then(|| Line::new(f64::from(p.room_dly), 0.4, shift));
+            self.mono = Line::new(f64::from(p.room_dly), 0.4, shift).or_none();
         }
         if p.room_left != applied[2] {
             if p.room_left == 0.0 {
@@ -179,7 +241,7 @@ impl RoomFx {
             } else if let Some(line) = &mut self.stereo {
                 line.retarget(f64::from(p.room_left), 0.1, shift, 128);
             } else {
-                self.stereo = Some(Line::new(f64::from(p.room_left), 0.1, shift));
+                self.stereo = Line::new(f64::from(p.room_left), 0.1, shift).or_none();
             }
         }
     }
@@ -189,7 +251,14 @@ impl RoomFx {
         if self.room_type == 0.0 {
             return;
         }
-        let p = ROOM_PRESETS[self.preset];
+        if let Some((room_type, room)) = self.own
+            && room_type == self.room_type
+            && room != self.room
+        {
+            self.room = room;
+            self.set_up();
+        }
+        let p = self.room;
         if p.room_lp || p.room_mod_depth != 0.0 {
             self.low_pass_and_modulate(buf, p.room_lp, p.room_mod_depth != 0.0, rng);
         }
@@ -279,7 +348,7 @@ impl RoomFx {
                 if !silent {
                     out = l.wrapping_add(r) >> 1;
                     if v != 0 {
-                        out = clamp16(out.wrapping_add((feedback * v) >> 8));
+                        out = clamp16(out.wrapping_add(feedback.wrapping_mul(v) >> 8));
                     }
                     if lp {
                         (out, line.lp[0]) = (line.lp[0].wrapping_add(out) >> 1, out);
@@ -301,7 +370,7 @@ impl RoomFx {
             let (l, r) = (frame[0], frame[1]);
             let mut v = line.buf[line.read];
             if v != 0 || l != 0 || r != 0 {
-                v = clamp16((l.wrapping_add(r) >> 1).wrapping_add((feedback * v) >> 8));
+                v = clamp16((l.wrapping_add(r) >> 1).wrapping_add(feedback.wrapping_mul(v) >> 8));
                 if lp {
                     let out = (line.lp[0] + line.lp[1] + 2 * v) >> 2;
                     line.lp = [v, line.lp[0]];
@@ -314,6 +383,94 @@ impl RoomFx {
                 line.lp = [0; 2];
                 line.put(0);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cs_cvar::CVarRegistry;
+
+    fn text(cvars: &CVarRegistry) -> Vec<String> {
+        ROOM_CVARS
+            .iter()
+            .map(|name| cvars.get_str(name).to_owned())
+            .collect()
+    }
+
+    /// The values of a running original in room 0, and those of rooms 5 and 14.
+    #[test]
+    fn a_new_room_type_fills_the_nine_cvars() {
+        let mut cvars = CVarRegistry::new_with_defaults();
+        let mut room = RoomCvars::default();
+        room.update(&mut cvars, false);
+        assert_eq!(text(&cvars), ["0", "0", "0", "0", "1", "0", "0", "2", "0"]);
+        cvars.set("room_type", "5");
+        let (room_type, values) = room.update(&mut cvars, false).expect("no room_off");
+        assert_eq!(room_type, 5.0);
+        assert_eq!(values, ROOM_PRESETS[5].values());
+        assert_eq!(cvars.get_str("room_refl"), "0.850000");
+        // What the player sets stays until the next room type.
+        cvars.set("room_refl", "0.5");
+        assert_eq!(room.update(&mut cvars, false).expect("on").1[3], 0.5);
+        let (room_type, values) = room.update(&mut cvars, true).expect("on");
+        assert_eq!((room_type, values[0]), (14.0, 1.0));
+        cvars.set("room_off", "1");
+        cvars.set("room_type", "8");
+        assert_eq!(room.update(&mut cvars, false), None);
+        assert_eq!(cvars.get_str("room_lp"), "1");
+    }
+
+    fn heard(fx: &mut RoomFx) -> Vec<i32> {
+        let mut buf = vec![0; 2 * 22_050];
+        buf[..200].fill(20_000);
+        fx.process(&mut buf, &mut SoundRng(0));
+        buf
+    }
+
+    #[test]
+    fn the_cvars_make_the_sound_of_the_room() {
+        let mut table = RoomFx::new(true);
+        table.set_room_type(1.0);
+        let table = heard(&mut table);
+
+        // Room 2 with the values of room 1 is room 1.
+        let mut own = RoomFx::new(true);
+        own.set_values(2.0, ROOM_PRESETS[1].values());
+        own.set_room_type(2.0);
+        assert_eq!(heard(&mut own), table);
+
+        // Values for another room type than the one in effect wait.
+        let mut late = RoomFx::new(true);
+        late.set_room_type(1.0);
+        late.set_values(2.0, ROOM_PRESETS[2].values());
+        assert_eq!(heard(&mut late), table);
+
+        // Room type 0 is dry whatever the cvars say.
+        let mut dry = RoomFx::new(true);
+        dry.set_values(0.0, ROOM_PRESETS[1].values());
+        assert!(heard(&mut dry)[200..].iter().all(|&v| v == 0));
+
+        // Without a delay there is no echo.
+        let mut values = ROOM_PRESETS[1].values();
+        values[5] = 0.0;
+        values[8] = 0.0;
+        let mut plain = RoomFx::new(true);
+        plain.set_room_type(1.0);
+        plain.set_values(1.0, values);
+        assert!(heard(&mut plain)[200..].iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn absurd_values_break_nothing() {
+        for value in [-1.0, 1e-9, 1e30, f32::INFINITY] {
+            let mut fx = RoomFx::new(true);
+            fx.set_room_type(5.0);
+            fx.set_values(5.0, [value; 9]);
+            heard(&mut fx);
+            fx.set_values(5.0, ROOM_PRESETS[5].values());
+            heard(&mut fx);
         }
     }
 }

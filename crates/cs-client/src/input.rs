@@ -135,6 +135,11 @@ enum Focus {
 }
 
 impl KeyFlow {
+    /// Whether the game has the key down.
+    pub fn is_down(&self, name: &str) -> bool {
+        self.down.contains(name)
+    }
+
     /// A key goes down (`pressed`, also every repeat of the keyboard) or up while a menu has the
     /// keys (`menu`) or not. Returns the press or release the game runs the binding for.
     pub fn key(&mut self, name: &str, pressed: bool, menu: bool) -> Option<bool> {

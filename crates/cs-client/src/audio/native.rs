@@ -107,6 +107,8 @@ enum AudioCommand {
     SetSndOcclusion(bool),
     SetRoomType(f32),
     SetWaterRoomType(f32),
+    /// The `room_*` cvars and the room type they are for.
+    SetRoomValues(f32, [f32; 9]),
     SetNoSound(bool),
     /// Whether the window has the focus.
     SetFocus(bool),
@@ -191,6 +193,7 @@ impl MixerFeed {
             AudioCommand::SetSndOcclusion(enabled) => mixer.set_snd_occlusion(enabled),
             AudioCommand::SetRoomType(rt) => mixer.set_room_type(rt),
             AudioCommand::SetWaterRoomType(rt) => mixer.set_water_room_type(rt),
+            AudioCommand::SetRoomValues(rt, values) => mixer.set_room_values(rt, values),
             AudioCommand::SetNoSound(on) => mixer.set_nosound(on),
             AudioCommand::SetFocus(focused) => mixer.set_focus(focused),
             AudioCommand::UpdateListener {
@@ -492,6 +495,7 @@ pub struct AudioEngine {
     last_voice_params: Option<[f32; 3]>,
     last_room_type: Option<f32>,
     last_water_room_type: Option<f32>,
+    last_room_values: Option<(f32, [f32; 9])>,
     last_nosound: Option<bool>,
     music_player: Option<Player>,
     music: MusicController,
@@ -552,6 +556,7 @@ impl AudioEngine {
             last_voice_params: None,
             last_room_type: None,
             last_water_room_type: None,
+            last_room_values: None,
             last_nosound: None,
             music_player: None,
             music: MusicController::new(),
@@ -847,6 +852,15 @@ impl AudioEngine {
             && self.try_send(AudioCommand::SetWaterRoomType(room_type))
         {
             self.last_water_room_type = Some(room_type);
+        }
+    }
+
+    /// The `room_*` cvars and the room type they are for ([`super::room_fx::RoomCvars`]).
+    pub fn set_room_values(&mut self, room_type: f32, values: [f32; 9]) {
+        if self.last_room_values != Some((room_type, values))
+            && self.try_send(AudioCommand::SetRoomValues(room_type, values))
+        {
+            self.last_room_values = Some((room_type, values));
         }
     }
 

@@ -24,7 +24,10 @@ mod present;
 pub mod rtx;
 mod sample_blend;
 pub mod scene;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod scene_cvars_tests;
 pub mod screen_fade;
+mod shapes;
 pub mod sky_bounds;
 pub mod skybox;
 #[cfg(not(target_arch = "wasm32"))]
@@ -72,7 +75,7 @@ use cs_cvar::CVarRegistry;
 use cs_pm::collision::WorldCollision;
 use cs_vfs::Vfs;
 use egui_wgpu::ScreenDescriptor;
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use tracing::info;
 #[cfg(not(target_arch = "wasm32"))]
 use winit::window::Window;
@@ -90,9 +93,10 @@ use crate::render::mdl_renderer::{DEFAULT_SKY_VEC, MdlPassParams, MdlRenderer, S
 #[cfg(feature = "rtx")]
 use crate::render::rtx::{RtxConfig, RtxFrameParams, RtxRenderer};
 use crate::render::scene::{
-    DrawLists, FramePass, ModelKind, ModelRegistry, SceneFrame, StudioDraw, TransDraw, ViewBasis,
-    build_pass_draw_lists,
+    DrawLists, EntRenderMode, FramePass, ModelKind, ModelRegistry, SceneFrame, StudioDraw,
+    TransDraw, ViewBasis, build_pass_draw_lists,
 };
+use crate::render::shapes::StudioShapes;
 use crate::render::skybox::SkyboxRenderer;
 use crate::render::sprite_renderer::{SpritePassParams, SpriteRenderer};
 
@@ -274,6 +278,47 @@ fn extract_map_sky_lighting(map: &BspMap) -> (Vec3, Option<[f32; 3]>) {
     (DEFAULT_SKY_VEC, None)
 }
 
+/// The cvars that leave parts of the scene out or show how it is made.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SceneCvars {
+    /// The picture stays as it is and only the HUD is drawn over it (hw.dll `0x10244610`).
+    pub r_norefresh: bool,
+    /// The light of the world follows the dynamic lights and the light styles.
+    pub r_dynamic: bool,
+    /// The world is drawn whole and not only what the eye may see (hw.dll `0x1024b6c0`).
+    pub r_novis: bool,
+    /// 0 leaves the world alone, without the gun; 2 shows the bones and 3 the hit boxes in place of
+    /// the models, 4 the hit boxes over them.
+    pub r_drawentities: f32,
+    /// Lines around the faces of the world and of brush entities. With 2 nothing covers them.
+    pub gl_wireframe: f32,
+}
+
+impl Default for SceneCvars {
+    fn default() -> Self {
+        Self {
+            r_norefresh: false,
+            r_dynamic: true,
+            r_novis: false,
+            r_drawentities: 1.0,
+            gl_wireframe: 0.0,
+        }
+    }
+}
+
+impl SceneCvars {
+    pub fn from_cvars(cvars: &CVarRegistry) -> Self {
+        let on = |name| cvars.get_f32(name) != 0.0;
+        Self {
+            r_norefresh: on("r_norefresh"),
+            r_dynamic: on("r_dynamic"),
+            r_novis: on("r_novis"),
+            r_drawentities: cvars.get_f32("r_drawentities"),
+            gl_wireframe: cvars.get_f32("gl_wireframe"),
+        }
+    }
+}
+
 pub struct RenderSettings<'a> {
     pub gamma: f32,
     pub texgamma: f32,
@@ -302,6 +347,10 @@ pub struct RenderSettings<'a> {
     pub fullscreen: bool,
     pub software_mode: bool,
     pub r_vis: bool,
+    pub scene: SceneCvars,
+    /// The projection of `dev_overview` ([`crate::dev_overview`]) in place of the usual one. The
+    /// sky and the decals are left out and what nothing covers is green (hw.dll `0x10244130`).
+    pub overview: Option<Mat4>,
     pub r_decals: usize,
     pub wave_height: f32,
     pub debug_mode: f32,
@@ -333,6 +382,8 @@ impl Default for RenderSettings<'static> {
             fullscreen: false,
             software_mode: false,
             r_vis: true,
+            scene: SceneCvars::default(),
+            overview: None,
             r_decals: 1024,
             wave_height: 0.0,
             debug_mode: 0.0,
@@ -340,6 +391,13 @@ impl Default for RenderSettings<'static> {
             fog: None,
             underwater: false,
         }
+    }
+}
+
+impl RenderSettings<'_> {
+    /// Only the faces are drawn that the eye may see.
+    fn culls_world(&self) -> bool {
+        self.r_vis && !self.scene.r_novis
     }
 }
 
@@ -507,6 +565,10 @@ pub struct Renderer {
     /// The picture texture (`present_tex` or `offscreen_tex`) holds a finished frame.
     picture_kept: bool,
     last_picture: last_picture::LastPicture,
+    shapes: shapes::ShapeRenderer,
+    shape_lists: shapes::ShapeLists,
+    /// [`BspMap::face_outlines`] of every brush model, made for the first `gl_wireframe`.
+    outlines: Vec<Vec<cs_assets::bsp::FaceOutline>>,
     /// See [`Renderer::set_next_frame_at`].
     #[cfg(not(target_arch = "wasm32"))]
     next_frame_at: Option<std::time::Instant>,
@@ -985,6 +1047,7 @@ impl Renderer {
         let config_format = config.format;
         let screen_fade = screen_fade::ScreenFadeRenderer::new(&device, format);
         let last_picture = last_picture::LastPicture::new(&device, format);
+        let shapes = shapes::ShapeRenderer::new(format);
         let sample_blend = sample_blend::SampleBlend::new(&device, format);
         let msaa_samples = 1;
         let depth_view = create_depth_view(&device, config.width, config.height, msaa_samples);
@@ -1045,6 +1108,9 @@ impl Renderer {
             timing: present::Timing::default(),
             sample_blend,
             loaded_map: None,
+            shapes,
+            shape_lists: Default::default(),
+            outlines: Vec::new(),
             face_rects: FaceRects::default(),
             world_collision: None,
             map_wave_height: 0.0,
@@ -1385,6 +1451,24 @@ impl Renderer {
             .set_detail_textures(&self.device, &self.queue, details);
     }
 
+    /// Width over height of the scene in the picture.
+    pub fn view_aspect(&self, aspect_mode: &str) -> f32 {
+        let (w, h) = (self.config.width.max(1), self.config.height.max(1));
+        let (.., w, h) = compute_viewport(w as f32, h as f32, aspect_mode);
+        w / h.max(1.0)
+    }
+
+    /// The box around all corners of the map.
+    pub fn map_bounds(&self) -> Option<(Vec3, Vec3)> {
+        let corners = &self.loaded_map.as_ref()?.vertices_raw;
+        let start = (Vec3::splat(32_000.0), Vec3::splat(-32_000.0));
+        Some(
+            corners
+                .iter()
+                .fold(start, |(min, max), &v| (min.min(v), max.max(v))),
+        )
+    }
+
     /// `r_detailtextures` (gated by `r_detailtexturessupported` in the Options menu).
     pub fn set_detail_textures_enabled(&mut self, enabled: bool) {
         self.bsp.set_detail_enabled(enabled);
@@ -1404,6 +1488,7 @@ impl Renderer {
         self.sky_vec = sky_vec;
         self.sky_color = sky_color;
         self.loaded_map = Some(map.clone());
+        self.outlines.clear();
         self.face_rects = map.face_rects();
         self.world_collision = Some(WorldCollision::from_bsp(map));
         #[cfg(feature = "rtx")]
@@ -1430,6 +1515,7 @@ impl Renderer {
         self.sky_vec = DEFAULT_SKY_VEC;
         self.sky_color = None;
         self.loaded_map = None;
+        self.outlines.clear();
         self.world_collision = None;
         #[cfg(feature = "rtx")]
         self.rtx.on_map_unloaded();
@@ -1932,6 +2018,54 @@ impl Renderer {
         )
     }
 
+    /// The lines of `gl_wireframe` around the visible faces of the world and the brush entities.
+    fn push_wireframe(
+        &mut self,
+        lines: &mut Vec<shapes::ShapeVertex>,
+        eye: Vec3,
+        settings: &RenderSettings<'_>,
+        lists: &Option<DrawLists>,
+    ) {
+        if self.outlines.is_empty()
+            && let Some(map) = &self.loaded_map
+        {
+            let models = 0..map.models.len();
+            self.outlines = models.map(|m| map.face_outlines(m)).collect();
+        }
+        let waves = |height| shapes::Waves {
+            height,
+            time: settings.time_sec,
+            eye_z: eye.z,
+        };
+        if let Some(world) = self.outlines.first() {
+            let seen = self.bsp.visible_world_faces(settings.culls_world());
+            let faces = world
+                .iter()
+                .filter(|f| seen.is_none_or(|s| s.get(f.face_index) == Some(&true)));
+            let waves = waves(settings.wave_height);
+            let color = |f: &_| self.bsp.outline_color(f, settings.time_sec);
+            shapes::push_outlines(lines, faces, Mat4::IDENTITY, eye, waves, color);
+        }
+        for draw in lists
+            .iter()
+            .flat_map(|l| l.solid_brush.iter().chain(&l.trans_brush))
+        {
+            if let Some(faces) = self.outlines.get(draw.submodel as usize) {
+                let waves = waves(draw.wave);
+                // Only faces with a light map keep the texture on while the lines are drawn.
+                let lit = matches!(draw.mode, EntRenderMode::Normal | EntRenderMode::TransAlpha);
+                let color = |f: &cs_assets::bsp::FaceOutline| {
+                    if lit || f.water {
+                        self.bsp.outline_color(f, settings.time_sec)
+                    } else {
+                        [1.0; 3]
+                    }
+                };
+                shapes::push_outlines(lines, faces.iter(), draw.matrix, eye, waves, color);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_frame_impl(
         &mut self,
@@ -1944,6 +2078,16 @@ impl Renderer {
         screenshot_path: Option<&Path>,
         inset_pass: bool,
     ) -> Option<BspRenderStats> {
+        if inset_pass && settings.scene.r_norefresh {
+            return None;
+        }
+        if settings.scene.r_drawentities == 0.0
+            && let Some(frame) = &mut self.entity_scene
+        {
+            frame.clear();
+        }
+        let studio_shapes = StudioShapes::of(settings.scene.r_drawentities);
+        let draws_world = self.bsp.has_map() && !settings.scene.r_norefresh;
         for (id, deltas) in egui_textures.set.drain() {
             for delta in &deltas {
                 self.egui_renderer
@@ -2036,12 +2180,11 @@ impl Renderer {
         };
 
         #[cfg(feature = "fsr")]
-        let use_fsr = !inset_pass && self.fsr_config.enabled;
+        let use_fsr = !inset_pass && self.fsr_config.enabled && !settings.scene.r_norefresh;
         #[cfg(not(feature = "fsr"))]
         let use_fsr = false;
         #[cfg(feature = "rtx")]
-        let want_rtx =
-            self.rtx_config.is_enabled() && self.rtx.is_supported() && self.bsp.has_map();
+        let want_rtx = self.rtx_config.is_enabled() && self.rtx.is_supported() && draws_world;
         #[cfg(not(feature = "rtx"))]
         let want_rtx = false;
         #[cfg(feature = "rtx")]
@@ -2113,9 +2256,11 @@ impl Renderer {
         // The bars beside a picture of another shape, the upscaler and the ray tracer have targets
         // or pixels of their own that nothing fills again.
         let whole = (vx, vy, vw, vh) == (0.0, 0.0, render_w as f32, render_h as f32);
+        let nothing_apart = whole && !use_fsr && !use_rtx || settings.scene.r_norefresh;
         let kept = picture
             .as_ref()
-            .filter(|_| self.picture_kept && self.bsp.has_map() && whole && !use_fsr && !use_rtx);
+            .filter(|_| self.picture_kept && self.bsp.has_map() && nothing_apart)
+            .filter(|_| settings.overview.is_none() || settings.scene.r_norefresh);
         let restore = kept.filter(|_| self.msaa_color_view.is_some());
         if let Some(picture) = restore {
             self.last_picture
@@ -2124,7 +2269,11 @@ impl Renderer {
         let world_load = if kept.is_some() && restore.is_none() {
             wgpu::LoadOp::Load
         } else {
-            wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+            wgpu::LoadOp::Clear(if settings.overview.is_some() {
+                wgpu::Color::GREEN
+            } else {
+                wgpu::Color::BLACK
+            })
         };
 
         // Reset per-frame upload counters before preparing this frame.
@@ -2188,6 +2337,7 @@ impl Renderer {
             crate::world_range::Z_NEAR,
             self.z_far,
         );
+        let world_proj = settings.overview.unwrap_or(world_proj);
         let world_view_proj = world_proj * camera.view_matrix();
         let default_sprays = HashMap::new();
         let custom_sprays = scene.custom_decals.unwrap_or(&default_sprays);
@@ -2231,7 +2381,12 @@ impl Renderer {
             )
         };
 
-        if self.bsp.has_map() {
+        let mut shapes = std::mem::take(&mut self.shape_lists);
+        shapes.clear();
+        self.mdl_view.set_shapes(studio_shapes);
+        self.mdl_scene.set_shapes(studio_shapes);
+        let mut gun_view_proj = world_view_proj;
+        if draws_world {
             if let Some(lists) = &draw_lists {
                 self.bsp
                     .place_brush_models(lists.solid_brush.iter().chain(&lists.trans_brush));
@@ -2244,20 +2399,16 @@ impl Renderer {
                 settings.gl_overbright,
                 tex_cfg,
                 bsp_dlights,
+                settings.scene.r_dynamic,
             );
-            self.bsp
-                .prepare_world_pvs(&self.device, &self.queue, camera.position, settings.r_vis);
-            let proj = camera.proj_matrix_ex_yfov(
-                vw,
-                vh,
-                settings.fov_deg,
-                settings.aspect_mode,
-                settings.gl_widescreen_yfov,
-                crate::world_range::Z_NEAR,
-                self.z_far,
+            self.bsp.prepare_world_pvs(
+                &self.device,
+                &self.queue,
+                camera.position,
+                settings.culls_world(),
             );
             let view_mat = camera.view_matrix();
-            let view_proj = proj * view_mat;
+            let view_proj = world_view_proj;
 
             self.decals.sync_gamma(gamma_cfg, tex_cfg);
             if scene.decals_reset {
@@ -2282,7 +2433,8 @@ impl Renderer {
                 );
             }
             let mut vm_muzzle_atts: Option<[Vec3; 4]> = None;
-            if let (Some(vfs), Some(vm)) = (scene.vfs, scene.viewmodel.as_ref()) {
+            let gun = (scene.viewmodel.as_ref()).filter(|_| settings.scene.r_drawentities != 0.0);
+            if let (Some(vfs), Some(vm)) = (scene.vfs, gun) {
                 let vm_proj = camera.viewmodel_proj_matrix_yfov(
                     vw,
                     vh,
@@ -2291,7 +2443,8 @@ impl Renderer {
                     settings.gl_widescreen_yfov,
                     self.z_far,
                 );
-                let vm_vp = vm_proj * view_mat;
+                let vm_vp = settings.overview.unwrap_or(vm_proj) * view_mat;
+                gun_view_proj = vm_vp;
                 // The gun has no light of its own rule: it is lit where it stands.
                 let vm_light = light_at(vm.transform.w_axis.truncate());
                 let vm_inst = StudioInstance {
@@ -2348,6 +2501,7 @@ impl Renderer {
                     std::slice::from_ref(&vm_inst),
                     &vm_params,
                 ));
+                self.mdl_view.take_boxes(&mut shapes.gun_boxes);
                 vm_muzzle_atts = self.query_viewmodel_attachments(&vm_inst);
             }
 
@@ -2383,7 +2537,7 @@ impl Renderer {
                 settings.gl_overbright,
                 settings.software_mode,
                 scene_fog,
-                self.bsp.visible_world_faces(settings.r_vis),
+                self.bsp.visible_world_faces(settings.culls_world()),
                 drawn_brushes,
             );
 
@@ -2471,6 +2625,7 @@ impl Renderer {
                         &studio,
                         &scene_params,
                     ));
+                    self.mdl_scene.take_boxes(&mut shapes.boxes);
                 }
                 self.mdl_scene.prepare_shadows(
                     &self.device,
@@ -2547,7 +2702,21 @@ impl Renderer {
                 scene.points,
                 pass,
             );
+
+            if settings.scene.gl_wireframe != 0.0 {
+                self.push_wireframe(&mut shapes.lines, camera.position, settings, &draw_lists);
+            }
+            shapes.on_top = settings.scene.gl_wireframe == 2.0;
+            shapes.added = studio_shapes == StudioShapes::HitBoxesOver;
         }
+        self.shapes.prepare(
+            &self.device,
+            &shapes,
+            self.msaa_samples,
+            world_view_proj,
+            gun_view_proj,
+        );
+        self.shape_lists = shapes;
 
         // 2. Main 3D world pass: BSP + Decals + Solid MDLs + Skybox + FX + Translucent Brushes/MDLs/Sprites
         let mut stats = BspRenderStats {
@@ -2614,7 +2783,7 @@ impl Renderer {
             if restore.is_some() && !apart {
                 self.last_picture.draw(&mut pass);
             }
-            if self.bsp.has_map() {
+            if draws_world {
                 pass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
                 pass.set_scissor_rect(vx as u32, vy as u32, vw as u32, vh as u32);
 
@@ -2637,11 +2806,13 @@ impl Renderer {
                     wave_height: settings.wave_height,
                     fog: scene_fog,
                     map_fog: settings.fog,
-                    r_vis: settings.r_vis,
+                    r_vis: settings.culls_world(),
                     lights: scene.lights,
                 };
                 for step in SCENE_PASS_ORDER {
                     match step {
+                        ScenePass::Skybox | ScenePass::WorldDecals
+                            if settings.overview.is_some() => {}
                         ScenePass::Skybox => {
                             let (sky_calls, sky_bytes) = self.skybox.draw_counted(
                                 &self.queue,
@@ -2681,15 +2852,20 @@ impl Renderer {
                                 &self.scratch_solid_brushes,
                                 settings.time_sec,
                             );
-                            frame_stats.decal_draw_calls +=
-                                self.decals.draw_solid_entities_counted(&mut pass);
+                            if settings.overview.is_none() {
+                                frame_stats.decal_draw_calls +=
+                                    self.decals.draw_solid_entities_counted(&mut pass);
+                            }
                         }
                         ScenePass::OpaqueStudio => {
                             frame_stats.mdl_draw_calls +=
                                 self.mdl_scene.draw_shadows_counted(&mut pass);
-                            if let (Some(studio), Some(lists)) =
-                                (&prepared_scene_studio, &draw_lists)
-                            {
+                            self.shapes.draw_boxes(&mut pass);
+                            if let (Some(studio), Some(lists), false) = (
+                                &prepared_scene_studio,
+                                &draw_lists,
+                                studio_shapes.replaces_model(),
+                            ) {
                                 frame_stats.mdl_draw_calls +=
                                     self.mdl_scene.draw_instances_counted(
                                         &mut pass,
@@ -2713,6 +2889,7 @@ impl Renderer {
                         }
                         ScenePass::Fx => {
                             frame_stats.fx_draw_calls += self.fx.draw_counted(&mut pass);
+                            self.shapes.draw_lines(&mut pass);
                         }
                         ScenePass::TransEntities => {
                             let Some(lists) = &draw_lists else {
@@ -2742,7 +2919,9 @@ impl Renderer {
                                         }
                                     }
                                     TransDraw::Studio(models) => {
-                                        if let Some(studio) = &prepared_scene_studio {
+                                        if let Some(studio) = &prepared_scene_studio
+                                            && !studio_shapes.replaces_model()
+                                        {
                                             frame_stats.mdl_draw_calls +=
                                                 self.mdl_scene.draw_instances_counted(
                                                     &mut pass,
@@ -2778,7 +2957,10 @@ impl Renderer {
             if !use_rtx && let Some(gun) = &prepared_viewmodel {
                 pass.set_viewport(vx, vy, vw, vh, 0.0, VIEWMODEL_DEPTH);
                 pass.set_scissor_rect(vx as u32, vy as u32, vw as u32, vh as u32);
-                frame_stats.mdl_draw_calls += self.mdl_view.draw_counted(&mut pass, gun);
+                if !studio_shapes.replaces_model() {
+                    frame_stats.mdl_draw_calls += self.mdl_view.draw_counted(&mut pass, gun);
+                }
+                self.shapes.draw_gun_boxes(&mut pass);
             }
         }
 
@@ -2970,7 +3152,7 @@ impl Renderer {
             if blend_with_hud && let Some(blend) = &self.sample_blend {
                 blend.draw(&mut pass);
             }
-            if let Some(fade) = self.pending_fade {
+            if let Some(fade) = self.pending_fade.filter(|_| !settings.scene.r_norefresh) {
                 self.screen_fade.draw(&self.queue, &mut pass, fade);
             }
             let mut pass_static = pass.forget_lifetime();
@@ -3341,6 +3523,7 @@ pub fn render_offscreen_pixels(
         params.gl_overbright,
         TextureUploadConfig::default(),
         &bsp_dlight_buf[..bsp_dlight_count],
+        true,
     );
     bsp.prepare_world_pvs(device, queue, camera.position, params.r_vis);
     // Only a map with brush models needs the batches they are baked into.

@@ -14,7 +14,7 @@ use cs_client::render::fx_renderer::{FxBeam, FxPoint};
 use cs_client::render::lighting::{GpuLightsUniform, TextureFilterMode};
 use cs_client::render::mdl_renderer::{StudioInstance, viewmodel_transform_with_angles};
 use cs_client::render::scene::SceneFrame;
-use cs_client::render::{RenderSettings, SceneDynamicData};
+use cs_client::render::{RenderSettings, SceneCvars, SceneDynamicData};
 use cs_client::view::FrameView;
 use cs_client::view_effects::{calc_view_idle, calc_viewmodel_angles};
 use cs_client::world_range::{
@@ -77,6 +77,9 @@ pub struct WebRenderFramePlan {
     pub msaa_samples: u32,
     pub software_mode: bool,
     pub r_vis: bool,
+    pub scene_cvars: SceneCvars,
+    /// The projection of `dev_overview`.
+    pub overview: Option<Mat4>,
     pub r_decals: usize,
     pub wave_height: f32,
     pub z_far: f32,
@@ -122,6 +125,8 @@ impl WebRenderFramePlan {
             fullscreen: false,
             software_mode: self.software_mode,
             r_vis: self.r_vis,
+            scene: self.scene_cvars,
+            overview: self.overview,
             r_decals: self.r_decals,
             wave_height: self.wave_height,
             debug_mode: self.debug_mode,
@@ -277,6 +282,10 @@ pub fn build_web_render_frame(
             cam.roll_deg =
                 (v.punch.z + v.roll_deg + death_roll + v.shake_roll + idle.roll).clamp(-90.0, 90.0);
         }
+        if let Some((eye, angles)) = v.engine_chase {
+            cam.position = eye;
+            (cam.pitch_deg, cam.yaw_deg, cam.roll_deg) = angles.into();
+        }
         fov = v.fov.clamp(10.0, 120.0);
         if let Some(vm) = v.viewmodel {
             let b = if v.bob.is_finite() { v.bob } else { 0.0 };
@@ -405,6 +414,8 @@ pub fn build_web_render_frame(
         },
         software_mode: state.cvars.get_bool("r_software_mode"),
         r_vis: state.cvars.get_bool("r_vis"),
+        scene_cvars: SceneCvars::from_cvars(&state.cvars),
+        overview: None,
         r_decals: decal_limit,
         wave_height,
         z_far,

@@ -6,7 +6,7 @@ pub const NUM_ROOM_TYPES: usize = 29;
 /// Retail `waterroom_type` default (`hw.dll` cvar registration).
 pub const DEFAULT_WATERROOM_TYPE: usize = 14;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RoomPreset {
     pub room_lp: bool,
     pub room_mod_depth: f32,
@@ -19,13 +19,44 @@ pub struct RoomPreset {
     pub room_left: f32,
 }
 
-const fn preset(row: [f32; 9]) -> RoomPreset {
+/// The cvars of a room's sound, in the order of the retail table.
+pub const ROOM_CVARS: [&str; 9] = [
+    "room_lp",
+    "room_mod",
+    "room_size",
+    "room_refl",
+    "room_rvblp",
+    "room_delay",
+    "room_feedback",
+    "room_dlylp",
+    "room_left",
+];
+
+impl RoomPreset {
+    /// The values for [`ROOM_CVARS`].
+    pub fn values(&self) -> [f32; 9] {
+        [
+            f32::from(u8::from(self.room_lp)),
+            self.room_mod_depth,
+            self.room_size,
+            self.room_refl,
+            f32::from(u8::from(self.room_rvblp)),
+            self.room_dly,
+            self.room_feedback,
+            self.room_dlylp,
+            self.room_left,
+        ]
+    }
+}
+
+/// A room from the values of [`ROOM_CVARS`].
+pub const fn preset(row: [f32; 9]) -> RoomPreset {
     RoomPreset {
         room_lp: row[0] != 0.0,
         room_mod_depth: row[1],
         room_size: row[2],
         room_refl: row[3],
-        room_rvblp: row[4] != 0.0,
+        room_rvblp: row[4] as i32 != 0,
         room_dly: row[5],
         room_feedback: row[6],
         room_dlylp: row[7],

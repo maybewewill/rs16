@@ -563,9 +563,12 @@ fn client_wasm_mod_draws_hud_and_handles_custom_usermsg_and_input() {
     let wasm = compile_wat_to_wasm(client_wat).unwrap();
 
     let mut client_host = ClientModHost::new();
-    client_host.load_client_mod(manifest, &wasm).unwrap();
+    client_host
+        .load_client_mod(manifest.clone(), &wasm)
+        .unwrap();
     assert_eq!(client_host.status("hud"), Some(&ClientModStatus::Active));
 
+    assert_eq!(client_host.render_hud(16, 80, 100, 16000).len(), 2);
     client_host.on_usermsg("CsModEvent", &[99]);
     let cmds = client_host.render_hud(16, 80, 100, 16000);
     assert_eq!(cmds.len(), 3);
@@ -579,6 +582,13 @@ fn client_wasm_mod_draws_hud_and_handles_custom_usermsg_and_input() {
         client_host.take_execs(),
         vec!["say hello_from_mod".to_string()]
     );
+
+    // The player allowed the mod after the server had told it its state: the newest counts.
+    let mut late = ClientModHost::new();
+    late.on_usermsg("CsModEvent", &[0]);
+    late.on_usermsg("CsModEvent", &[99]);
+    late.load_client_mod(manifest, &wasm).unwrap();
+    assert_eq!(late.render_hud(16, 80, 100, 16000).len(), 3);
 }
 
 #[test]

@@ -3,6 +3,7 @@
 pub mod crosshair_code;
 pub mod defaults;
 pub mod engine_texts;
+pub mod original;
 mod original_commands;
 pub mod parser;
 
@@ -164,6 +165,8 @@ impl CVarFlags {
     pub const PRIVILEGED: Self = Self(1 << 12);
     /// Filterable client cvar (`FCVAR_FILTERABLE`, `hw.dll:0x800`): blocked from `svc_stufftext` when `cl_filterstuffcmd > 0`.
     pub const FILTERABLE: Self = Self(1 << 13);
+    /// The value ends at the first `;` or line end (`hw.dll:0x1000`): it becomes part of a command.
+    pub const ONE_COMMAND: Self = Self(1 << 14);
 
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
@@ -435,8 +438,6 @@ pub enum EngineAction {
         kind: String,
         args: Vec<String>,
     },
-    /// `displaysoundlist`: print active mixer sound channels.
-    DisplaySoundList,
     /// `mcache`: print cached studio/BSP models.
     MCache,
     /// `delta_stats`: print delta encoder statistics.
@@ -518,7 +519,6 @@ const KNOWN_COMMANDS: &[(&str, &str)] = &[
     ("demos", "Cycle/play queued demo playlist"),
     ("startdemos", "Start playing a list of demos"),
     ("lastdemo", "Replay the most recently played demo"),
-    ("displaysoundlist", "Print active audio mixer channels"),
     ("mcache", "Print precached/loaded models"),
     ("delta_stats", "Print delta compression statistics"),
     ("delta_clear", "Reset delta compression baseline cache"),
@@ -1203,6 +1203,7 @@ impl CVarRegistry {
     pub fn new_with_defaults() -> Self {
         let mut reg = Self::new_empty();
         defaults::register_default_cvars(&mut reg);
+        original::register_original_cvars(&mut reg);
         defaults::register_default_binds(&mut reg);
         // Retail `cstrike/config.cfg` ships with `setinfo "_ah" "1"` (and `setinfo "_vgui_menus" "1"`,
         // backed by the registered `_vgui_menus` USERINFO|ARCHIVE CVar so `self.setinfo` never
@@ -1515,6 +1516,11 @@ impl CVarRegistry {
         if flags.contains(CVarFlags::NOEXTRAWHITESPACE) {
             sanitized = sanitized.trim().to_string();
         }
+        if flags.contains(CVarFlags::ONE_COMMAND)
+            && let Some(end) = sanitized.find([';', '\n'])
+        {
+            sanitized.truncate(end);
+        }
         Ok(self.set(&key, sanitized))
     }
 
@@ -1809,6 +1815,17 @@ impl CVarRegistry {
             out.push_str("\r\n");
         }
         out
+    }
+
+    /// Whether the key does nothing while shift is held: `Key_Event` (hw.dll `0x101d7500`) leaves
+    /// out a binding that begins like `toggleconsole` in its first four letters unless
+    /// `con_shifttoggleconsole` is set.
+    pub fn shift_stops_key(&self, key: &str) -> bool {
+        self.get_f32("con_shifttoggleconsole") == 0.0
+            && self.bind_for_key(key).is_some_and(|bind| {
+                bind.get(..4)
+                    .is_some_and(|head| head.eq_ignore_ascii_case("togg"))
+            })
     }
 
     /// Trigger a key press or release via the bind table.
@@ -2199,7 +2216,6 @@ impl CVarRegistry {
                     args: args.to_vec(),
                 });
             }
-            "displaysoundlist" => actions.push(EngineAction::DisplaySoundList),
             "mcache" => actions.push(EngineAction::MCache),
             "delta_stats" => actions.push(EngineAction::DeltaStats),
             "delta_clear" => {

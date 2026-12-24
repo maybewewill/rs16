@@ -23,6 +23,41 @@ pub const AFTER_DEATH: u32 = DRC_FLAG_DRAMATIC | DRC_FLAG_FINAL;
 /// Degrees a second the director's camera and the death camera turn with.
 const TURN_RATE: f32 = 120.0;
 
+/// `chase_active`: the engine's own camera behind the player of a single-player game, who is drawn
+/// and has no gun (hw.dll `0x10197b90`). It keeps no distance to walls.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EngineChase {
+    back: f32,
+    right: f32,
+    up: f32,
+}
+
+impl EngineChase {
+    pub fn from_cvars(cvars: &cs_cvar::CVarRegistry) -> Option<Self> {
+        (cvars.get_f32("chase_active") != 0.0).then(|| Self {
+            back: cvars.get_f32("chase_back"),
+            right: cvars.get_f32("chase_right"),
+            up: cvars.get_f32("chase_up"),
+        })
+    }
+
+    /// The eye and the angles of the camera for those of the player. `look` is where the player
+    /// aims; `trace` finds the wall in front of the eye.
+    pub fn place(
+        &self,
+        eye: Vec3,
+        angles: Vec3,
+        look: Vec3,
+        trace: impl Fn(Vec3, Vec3) -> Vec3,
+    ) -> (Vec3, Vec3) {
+        let (forward, right, _) = angle_vectors(look);
+        let place = eye - forward * self.back - right * self.right;
+        let seen = trace(eye, eye + forward * 4096.0) - eye;
+        let pitch = -(seen.z / seen.dot(forward).max(1.0)).atan().to_degrees();
+        (place.with_z(eye.z + self.up), angles.with_x(pitch))
+    }
+}
+
 /// Where a trace towards the camera ended, and the wall's normal (zero without one).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChaseTrace {
@@ -269,6 +304,27 @@ fn smooth_angles(start: Vec3, end: Vec3, rate: f32, frametime: f32) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_engines_camera_keeps_the_yaw_and_looks_at_what_the_player_aims_at() {
+        let mut cvars = cs_cvar::CVarRegistry::new_with_defaults();
+        assert_eq!(EngineChase::from_cvars(&cvars), None);
+        cvars.set("chase_active", "1");
+        cvars.set("chase_right", "10");
+        let chase = EngineChase::from_cvars(&cvars).expect("on");
+        let look = Vec3::new(30.0, 0.0, 0.0);
+        let eye = Vec3::new(0.0, 0.0, 64.0);
+        let (place, angles) = chase.place(eye, Vec3::new(1.0, 2.0, 3.0), look, |_, to| to);
+        let cos = 30f32.to_radians().cos();
+        assert!((place - Vec3::new(-100.0 * cos, 10.0, 80.0)).length() < 1e-3);
+        // Not 30: the original divides by the way along the view, not by the one on the ground.
+        assert!((angles.x - 0.5f32.atan().to_degrees()).abs() < 1e-3);
+        assert_eq!((angles.y, angles.z), (2.0, 3.0));
+        // A wall right in front of the eye: the way counts as one unit at least.
+        let near = |from: Vec3, _| from + Vec3::new(0.0, 0.0, -0.5);
+        let (_, angles) = chase.place(eye, Vec3::ZERO, look, near);
+        assert!((angles.x - 0.5f32.atan().to_degrees()).abs() < 1e-3);
+    }
 
     fn open(_: Vec3, end: Vec3) -> ChaseTrace {
         ChaseTrace {

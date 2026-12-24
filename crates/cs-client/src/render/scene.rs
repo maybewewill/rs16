@@ -394,6 +394,16 @@ pub struct SceneFrame {
     pub quads: Vec<SpriteQuad>,
 }
 
+impl SceneFrame {
+    /// `r_drawentities 0` (hw.dll `0x10244130`, `0x101fa870`): no entity, and nothing of what the
+    /// client dll draws with the translucent ones.
+    pub fn clear(&mut self) {
+        self.entities.clear();
+        self.shadows.clear();
+        self.quads.clear();
+    }
+}
+
 /// Angles are (pitch, yaw, roll) in degrees, positive pitch looks down.
 pub use cs_pm::pm::math::angle_vectors;
 

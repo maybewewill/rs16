@@ -44,8 +44,8 @@ pub const FFADE_LONGFADE: u16 = 0x0008;
 pub const LOG_CAPACITY: usize = 64;
 /// Messages of unknown name kept for mods.
 pub const UNKNOWN_CAPACITY: usize = 256;
-/// Bytes of MOTD kept (a longer one is cut).
-pub const MAX_MOTD_BYTES: usize = 64 * 1024;
+/// Bytes of MOTD kept, a longer one is cut (client.dll 0x100acb30).
+pub const MAX_MOTD_BYTES: usize = 1535;
 /// Bytes of a multipart menu kept.
 pub const MAX_MENU_BYTES: usize = 8 * 1024;
 /// Teams with a score.
@@ -282,6 +282,9 @@ pub struct TextLine {
     pub message: String,
     pub params: Vec<String>,
 }
+
+/// The graphical buy menu's number in `VGUIMenu`.
+const VGUI_MENU_BUY: u8 = 28;
 
 /// A menu the server asks for (`ShowMenu`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -729,6 +732,9 @@ pub struct HudState {
     /// `MOTD`, the parts received so far; complete when [`HudState::motd_complete`].
     pub motd: String,
     pub motd_complete: bool,
+    /// A `MOTD` got whole and no window has shown it yet. Every one opens the window, so a
+    /// plugin can show its own (client.dll 0x100acb30).
+    pub motd_arrived: bool,
     pub server_name: String,
     pub damage: Option<DamageState>,
     pub damage_history: VecDeque<(DamageState, f64)>,
@@ -859,6 +865,7 @@ impl Default for HudState {
             buy_closed: false,
             motd: String::new(),
             motd_complete: false,
+            motd_arrived: false,
             server_name: String::new(),
             damage: None,
             damage_history: VecDeque::new(),
@@ -1521,9 +1528,10 @@ impl HudState {
                 });
             }
             CsUserMsg::BuyClose => {
+                // Only the graphical buy menu closes (client.dll 0x10051760). For its text menu the
+                // server sends `slot10`.
                 self.buy_closed = true;
-                self.menu = None;
-                self.vgui_menu = None;
+                self.vgui_menu.take_if(|menu| menu.menu_id == VGUI_MENU_BUY);
             }
             CsUserMsg::Motd { finished, text } => {
                 if self.motd_complete {
@@ -1534,6 +1542,7 @@ impl HudState {
                 let room = MAX_MOTD_BYTES.saturating_sub(self.motd.len());
                 self.motd.push_str(&truncated(text, room));
                 self.motd_complete = *finished;
+                self.motd_arrived |= *finished;
             }
             CsUserMsg::ServerName(n) => self.server_name = n.clone(),
             CsUserMsg::Damage {
@@ -1684,12 +1693,12 @@ impl HudState {
                 // `CHudFlashlight::Reset` (client.dll 0x1004a2d0): off until the next `Flashlight`.
                 self.flashlight_on = false;
                 self.bar = None;
-                self.menu = None;
-                self.vgui_menu = None;
-                self.buy_closed = false;
-                self.center_print = None;
-                self.screen_fade = None;
-                self.screen_shake = ScreenShake::default();
+                // `CHudMenu::Reset` (client.dll 0x1005cc70) forgets only the parts of a menu that
+                // is not complete: an open menu stays, and so do the graphical menus. The centre
+                // print, the fade and the shake are the engine's, which knows no reset.
+                self.menu.take_if(|menu| menu.multipart);
+                // `CHudScenarioStatus::Reset` (client.dll 0x10064e20).
+                self.scenario = None;
                 self.status_icons = StatusIcons::default();
                 self.status_bar = StatusBar::default();
                 self.geiger_range = 0;
@@ -1702,6 +1711,10 @@ impl HudState {
             }
             CsUserMsg::InitHud => {
                 self.initialized = true;
+                // client.dll 0x10063ef0 and 0x10048250: what was said and who died before is gone.
+                self.chat.clear();
+                self.text.retain(|line| !matches!(line.dest, 3 | 5));
+                self.deaths.clear();
                 self.autobuy_list_sent = false;
                 self.rebuy_list_sent = false;
                 // client.dll 0x1005cbf0: nothing blinks, and all are dead until `ScoreAttrib`.
@@ -2584,11 +2597,23 @@ mod tests {
         assert_eq!(h.menu.as_ref().unwrap().text, "Choose a team");
         assert!(!h.menu.as_ref().unwrap().multipart);
         assert_eq!(h.motd, "Welcome to the server");
-        assert!(h.motd_complete);
+        assert!(h.motd_complete && h.motd_arrived);
         h.handle(&um("BarTime", CsUserMsg::BarTime(0)), 9.0);
         assert!(h.bar.is_none());
-        h.handle(&um("BuyClose", CsUserMsg::BuyClose), 9.0);
-        assert!(h.menu.is_none());
+        // Only the graphical buy menu closes, a text menu waits for the server's `slot10`.
+        for (menu_id, stays) in [(28, false), (2, true)] {
+            let menu = CsUserMsg::VguiMenu {
+                menu_id,
+                keys_bitmask: 0x3ff,
+                time: -1,
+                multipart: false,
+                name: String::new(),
+            };
+            h.handle(&um("VGUIMenu", menu), 9.0);
+            h.handle(&um("BuyClose", CsUserMsg::BuyClose), 9.0);
+            assert_eq!(h.vgui_menu.is_some(), stays);
+            assert!(h.menu.is_some());
+        }
         // A second MOTD starts over.
         h.handle(
             &um(
@@ -2636,13 +2661,97 @@ mod tests {
         assert_eq!(h.hud_texts.len(), 1);
         h.handle(&um("ResetHUD", CsUserMsg::ResetHud), 0.0);
         assert!(h.hud_texts.is_empty());
-        assert!(h.bar.is_none() && h.center_print.is_none());
+        // The centre print is the engine's.
+        assert!(h.bar.is_none() && h.center_print.is_some());
         assert_eq!((h.health, h.money), (100, 0));
         assert_eq!(h.hud_resets, 1);
         assert_eq!(h.spectator_updates, 1);
         h.handle(&um("HideWeapon", CsUserMsg::HideWeapon(0x7f)), 0.0);
         h.handle(&um("ResetHUD", CsUserMsg::ResetHud), 0.0);
         assert_eq!(h.hidden, 0x40);
+    }
+
+    /// A menu, a flash and a shake of the last life go on in the next one: client.dll's
+    /// `ResetHUD` handler (0x10053770) leaves them alone. Only a menu whose parts are still
+    /// coming and the scenario icon go.
+    #[test]
+    fn reset_hud_leaves_menus_and_the_engines_effects() {
+        let menu = |multipart, text: &str| CsUserMsg::ShowMenu {
+            keys_bitmask: 0x3ff,
+            display_time: -1,
+            multipart,
+            text: text.into(),
+        };
+        let mut h = HudState::default();
+        h.handle(&um("ShowMenu", menu(false, "1. AK-47")), 0.0);
+        let team = CsUserMsg::VguiMenu {
+            menu_id: 2,
+            keys_bitmask: 0x3ff,
+            time: -1,
+            multipart: false,
+            name: String::new(),
+        };
+        h.handle(&um("VGUIMenu", team), 0.0);
+        let flash = CsUserMsg::ScreenFade {
+            duration: 4096,
+            hold_time: 4096,
+            flags: 0,
+            color: [255; 4],
+        };
+        h.handle(&um("ScreenFade", flash), 0.0);
+        let shake = CsUserMsg::ScreenShake {
+            amplitude: 4096,
+            duration: 4096,
+            frequency: 256,
+        };
+        h.handle(&um("ScreenShake", shake), 0.0);
+        let icon = CsUserMsg::Scenario {
+            active: true,
+            sprite: "hostage1".into(),
+            alpha: 100,
+            flash: None,
+        };
+        h.handle(&um("Scenario", icon), 0.0);
+        h.handle(&um("ResetHUD", CsUserMsg::ResetHud), 0.5);
+        assert_eq!(h.menu.as_ref().unwrap().text, "1. AK-47");
+        assert!(h.vgui_menu.is_some() && h.screen_fade.is_some());
+        assert!(h.screen_shake.is_active());
+        assert!(h.scenario.is_none());
+
+        h.handle(&um("ShowMenu", menu(true, "1. Lost ")), 0.6);
+        h.handle(&um("ResetHUD", CsUserMsg::ResetHud), 0.7);
+        h.handle(&um("ShowMenu", menu(false, "2. Whole")), 0.8);
+        assert_eq!(h.menu.as_ref().unwrap().text, "2. Whole");
+    }
+
+    #[test]
+    fn init_hud_empties_the_chat_and_the_kill_feed() {
+        let mut h = HudState::default();
+        let say = CsUserMsg::SayText {
+            sender_id: 1,
+            text: "welcome".into(),
+            params: Vec::new(),
+        };
+        h.handle(&um("SayText", say), 0.0);
+        for dest in [2, 3, 4] {
+            let line = CsUserMsg::TextMsg {
+                dest,
+                message: "hello".into(),
+                params: Vec::new(),
+            };
+            h.handle(&um("TextMsg", line), 0.0);
+        }
+        let death = CsUserMsg::DeathMsg {
+            killer_id: 1,
+            victim_id: 2,
+            headshot: false,
+            weapon: "ak47".into(),
+        };
+        h.handle(&um("DeathMsg", death), 0.0);
+        h.handle(&um("InitHUD", CsUserMsg::InitHud), 0.0);
+        assert!(h.chat.is_empty() && h.deaths.is_empty());
+        let left: Vec<u8> = h.text.iter().map(|line| line.dest).collect();
+        assert_eq!(left, [2, 4]);
     }
 
     #[test]

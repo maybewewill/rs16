@@ -34,6 +34,9 @@ use crate::render::scene::{
     EntRenderMode, FramePass, RENDERFX_DISTORT, RENDERFX_EXPLODE, RENDERFX_GLOW_SHELL,
     RENDERFX_HOLOGRAM, StudioShadow, fx_seed,
 };
+use crate::render::shapes::{
+    BoxLight, PushShapes, ShapeVertex, StudioShapes, push_bones, push_hit_boxes,
+};
 
 /// Maximum posed bones uploaded to the GPU vertex shader per studio instance (`MAXSTUDIOBONES`).
 /// `128 * 3 * 16 = 6,144` bytes — strictly inside WebGL2's `16,384`-byte uniform buffer cap.
@@ -954,6 +957,9 @@ pub struct MdlRenderer {
     shadow_vertex_count: u32,
     cached_gamma: GoldSrcGammaConfig,
     cached_gamma_tables: GammaTables,
+    shapes: StudioShapes,
+    /// The bones or hit boxes of the prepared models.
+    boxes: Vec<ShapeVertex>,
     cached_tex_cfg: TextureUploadConfig,
     prepared_draws: Vec<PreparedDraw>,
     scratch_uniform_bytes: Vec<u8>,
@@ -1420,6 +1426,8 @@ impl MdlRenderer {
             shadow_vertex_count: 0,
             cached_gamma,
             cached_gamma_tables,
+            shapes: StudioShapes::None,
+            boxes: Vec::new(),
             cached_tex_cfg: TextureUploadConfig::default(),
             prepared_draws: Vec::new(),
             scratch_uniform_bytes: Vec::new(),
@@ -1804,6 +1812,7 @@ impl MdlRenderer {
         params: &MdlPassParams,
     ) -> PreparedMdlPass {
         self.prepared_draws.clear();
+        self.boxes.clear();
         self.scratch_uniform_bytes.clear();
         self.scratch_bone_bytes.clear();
         let mut uniform_slot: u32 = 0;
@@ -1907,6 +1916,24 @@ impl MdlRenderer {
                 &params.lights,
                 params.direct,
             );
+
+            let box_light = BoxLight {
+                ambient: ambient_light,
+                shade: shade_light,
+                dir: plight_vec,
+                tables: &self.cached_gamma_tables,
+            };
+            let push_shapes = match self.shapes {
+                StudioShapes::None => None,
+                StudioShapes::Bones => Some(push_bones as PushShapes),
+                StudioShapes::HitBoxes | StudioShapes::HitBoxesOver => {
+                    Some(push_hit_boxes as PushShapes)
+                }
+            };
+            if let Some(push) = push_shapes {
+                let bones = &self.bone_scratch.bones[..bone_count];
+                push(&mut self.boxes, &cached.mdl, base_xf, bones, &box_light);
+            }
 
             let (elight_pos_u, elight_col_u) = {
                 let attachments = if self.elights.is_empty() {
@@ -2122,6 +2149,15 @@ impl MdlRenderer {
                     pose,
                     &mut merged_bones[..],
                 );
+                if let Some(push) = push_shapes {
+                    push(
+                        &mut self.boxes,
+                        &att_cached.mdl,
+                        base_xf,
+                        &merged_bones[..merged_count],
+                        &box_light,
+                    );
+                }
                 let att_bone_offset = stage_bone_palette(
                     &mut self.scratch_bone_bytes,
                     bone_align,
@@ -2276,6 +2312,16 @@ impl MdlRenderer {
         pass.set_vertex_buffer(0, self.shadow_vbuf.slice(..));
         pass.draw(0..self.shadow_vertex_count, 0..1);
         1
+    }
+
+    /// The next models show their bones or hit boxes (`r_drawentities`).
+    pub(super) fn set_shapes(&mut self, shapes: StudioShapes) {
+        self.shapes = shapes;
+    }
+
+    /// Those of the models that were prepared last; they are given away.
+    pub(super) fn take_boxes(&mut self, out: &mut Vec<ShapeVertex>) {
+        out.append(&mut self.boxes);
     }
 
     /// The models at these places of the prepared instances, each with its additive meshes and its
@@ -2463,9 +2509,9 @@ fn entity_lighting(
 }
 
 /// CPU reference port of `R_StudioLighting` (`ref/gl/gl_studio.c:1324-1370`,
-/// `SHADE_LAMBERT = 1.4953241`, read 2026-11-24). Kept for GPU vertex-shader parity verification.
-#[cfg(test)]
-fn r_studio_lighting_cpu_ref(
+/// `SHADE_LAMBERT = 1.4953241`, read 2026-11-24). The boxes of `r_drawentities` take
+/// it, and the tests compare the shader with it.
+pub(super) fn r_studio_lighting(
     tables: &GammaTables,
     tex_flags: i32,
     normal: Vec3,
@@ -2909,8 +2955,7 @@ mod tests {
                     let m = xf * ref_bones[usize::from(v.bone)];
                     let cpu_pos = m.transform_point3(v.pos);
                     let cpu_norm = m.transform_vector3(v.normal).normalize_or_zero();
-                    let cpu_lv =
-                        r_studio_lighting_cpu_ref(&tables, flags, cpu_norm, amb, shade, pvec);
+                    let cpu_lv = r_studio_lighting(&tables, flags, cpu_norm, amb, shade, pvec);
                     let cpu_col = lcol * cpu_lv;
                     let cpu_uv = if (flags & STUDIO_NF_CHROME) != 0 {
                         r_studio_chrome_cpu_ref(
@@ -3065,8 +3110,7 @@ mod tests {
                         let m = xf * bm;
                         let cpu_pos = m.transform_point3(v.pos);
                         let cpu_norm = m.transform_vector3(v.normal).normalize_or_zero();
-                        let cpu_lv =
-                            r_studio_lighting_cpu_ref(&tables, flags, cpu_norm, amb, shade, pvec);
+                        let cpu_lv = r_studio_lighting(&tables, flags, cpu_norm, amb, shade, pvec);
                         let cpu_col = lcol * cpu_lv;
                         let cpu_uv = if (flags & STUDIO_NF_CHROME) != 0 {
                             chrome_verts += 1;
@@ -3432,8 +3476,8 @@ mod tests {
         let n_sample = Vec3::new(0.3, 0.4, 0.8660254).normalize();
         let n_left = xf_left.transform_vector3(n_sample).normalize();
         let n_right = xf_right.transform_vector3(n_sample).normalize();
-        let lv_left = r_studio_lighting_cpu_ref(&tables, 0, n_left, amb, shade, pvec);
-        let lv_right = r_studio_lighting_cpu_ref(&tables, 0, n_right, amb, shade, pvec);
+        let lv_left = r_studio_lighting(&tables, 0, n_left, amb, shade, pvec);
+        let lv_right = r_studio_lighting(&tables, 0, n_right, amb, shade, pvec);
         assert!(
             (lv_left - lv_right).abs() < 1e-4,
             "mirror lighting mismatch: left={lv_left} right={lv_right}"

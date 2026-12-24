@@ -908,6 +908,13 @@ impl<G: GameDll> Server<G> {
     }
 
     pub(crate) fn handle_clc_resourcelist(&mut self, slot: u8, entries: &[ResourceEntry]) {
+        // hw.dll `0x1021a360`: what comes after the first `sv_uploadmaxcount` does not count.
+        let most = self.cvars.get_f32("sv_uploadmaxcount");
+        let entries = if most > 0.0 {
+            &entries[..entries.len().min(most as usize)]
+        } else {
+            entries
+        };
         let Some(entry) = entries
             .iter()
             .find(|e| e.res_type == crate::precache::res_type::DECAL && (e.flags & 4) != 0)
@@ -1476,6 +1483,32 @@ mod tests {
             srv.on_stage_sendres(0);
             assert_eq!(srv.clients[0].expected_consistency.len(), asked);
             assert_eq!(srv.stage_spawn_check_consistency(0), asked == 0);
+        }
+    }
+
+    #[test]
+    fn only_the_first_sv_uploadmaxcount_files_of_a_player_count() {
+        let entry = |flags| ResourceEntry {
+            res_type: crate::precache::res_type::DECAL,
+            filename: "!MD5".into(),
+            index: 0,
+            download_size: 100,
+            flags,
+            md5: Some([flags; 16]),
+            reserved: None,
+        };
+        // Two models or sounds, then the spray.
+        let files = [entry(0), entry(0), entry(4)];
+        for (most, asked) in [("10", true), ("3", true), ("2", false), ("0", true)] {
+            let mut srv = dummy_server();
+            connect_slot0(&mut srv);
+            srv.console_command(&format!("sv_uploadmaxcount {most}"));
+            srv.handle_clc_resourcelist(0, &files);
+            assert_eq!(
+                srv.clients[0].expected_spray_md5.is_some(),
+                asked,
+                "sv_uploadmaxcount {most}"
+            );
         }
     }
 

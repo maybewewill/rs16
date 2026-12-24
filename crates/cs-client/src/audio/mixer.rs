@@ -251,6 +251,11 @@ impl GoldSrcMixer {
         self.mix.water_room_type = rt;
     }
 
+    /// The `room_*` cvars while `room_type` is in effect.
+    pub fn set_room_values(&mut self, room_type: f32, values: [f32; 9]) {
+        self.mix.fx.set_values(room_type, values);
+    }
+
     pub fn room_type(&self) -> usize {
         self.mix.room_type as usize
     }
@@ -324,23 +329,21 @@ impl GoldSrcMixer {
 
     // ---- state ---------------------------------------------------------------------------
 
-    /// What plays, for the `soundlist` command.
+    /// What `snd_show` prints: the two volumes and the name of every sound that can be heard, and
+    /// how many there are (hw.dll `0x101fec50`).
     pub fn format_sound_list(&self) -> String {
         let mut out = String::new();
         let mut count = 0usize;
         for c in self.mix.channels() {
-            count += 1;
-            let kind = if c.index >= FIRST_STATIC {
-                "static"
-            } else {
-                "dyn"
-            };
-            out.push_str(&format!(
-                "  [{kind}] ent={} ch={} l={} r={} {}\n",
-                c.entity, c.channel, c.left, c.right, c.name
-            ));
+            if c.left != 0 || c.right != 0 {
+                count += 1;
+                // The original keeps the names without their folder.
+                let name = c.name.strip_prefix("sound/").unwrap_or(&c.name);
+                out.push_str(&format!("{:3} {:3} {name}\n", c.left, c.right));
+            }
         }
-        format!("Active mixer channels: {count}\n{out}")
+        out.push_str(&format!("----({count})----\n"));
+        out
     }
 
     fn channel(&self, entity: u16, channel: u8) -> Option<snd_mix::ChannelInfo> {

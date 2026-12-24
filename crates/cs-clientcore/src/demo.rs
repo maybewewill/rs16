@@ -1056,6 +1056,11 @@ impl DemoPlayer {
         write_demo(&self.demo)
     }
 
+    /// The `sv_cheats` of the recorded server, once it said (`svc_sendextrainfo`).
+    pub fn server_cheats(&self) -> Option<bool> {
+        self.state.frames.server_cheats
+    }
+
     pub fn is_paused(&self) -> bool {
         self.paused
     }

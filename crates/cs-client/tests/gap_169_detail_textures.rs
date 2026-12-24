@@ -194,6 +194,7 @@ fn gap_169_detail_pass_modulates_lit_surfaces_with_dst_color_src_color_blend() {
         false,
         TextureUploadConfig::default(),
         &[],
+        true,
     );
     let spawn = map
         .entities

@@ -39,11 +39,12 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use crate::audio::{AudioEngine, ListenerState, VoiceGain};
-use crate::session::Session;
+use crate::session::{LocalAddress, Session};
 use crate::win_mouse::{self, ClientArea, CursorLook};
 use cs_client::camera::Camera;
 use cs_client::cvar_watch::CvarWatch;
 use cs_client::demo_files;
+use cs_client::dev_overview::{self, OverviewInput};
 use cs_client::hudtext::{
     format_message_with_titles, format_say_line, format_saytext_with_titles, format_screen_text,
 };
@@ -58,12 +59,14 @@ use cs_client::render::bsp_renderer::BspRenderStats;
 use cs_client::render::lighting::{GpuLightsUniform, TextureFilterMode};
 use cs_client::render::mdl_renderer::{StudioInstance, viewmodel_transform_with_angles};
 use cs_client::render::scene::ModelRegistry;
-use cs_client::render::{RenderSettings, Renderer, SceneDynamicData};
+use cs_client::render::{RenderSettings, Renderer, SceneCvars, SceneDynamicData};
 use cs_client::ui::chat::ChatInputUi;
 use cs_client::ui::console::{ConsoleRenderCtx, ConsoleUi};
+use cs_client::ui::double_click::set_limits;
 use cs_client::ui::hud::{
     HudAnimState, HudExtrasContext, HudSprites, HudView, PickupHistory, compute_hud_visibility,
-    draw_cs16_hud_with_runtime, draw_notify_lines, draw_voice_speakers_retail,
+    draw_connect_message, draw_cs16_hud_with_runtime, draw_notify_lines,
+    draw_voice_speakers_retail,
 };
 use cs_client::ui::hud_color::{AMBER, HudColor};
 use cs_client::ui::hud_extras::{
@@ -74,6 +77,7 @@ use cs_client::ui::mod_hud::{draw_mod_approval_prompt, draw_mod_hud};
 use cs_client::ui::options::{OptionsRenderCtx, OptionsUi, VideoApplyRequest};
 use cs_client::ui::say_text::{ChatLines, HudChatEntry};
 use cs_client::ui::scoreboard::{ScoreRow, ScoreboardRenderCtx, show_scoreboard_vgui};
+use cs_client::ui::screen_text::center_text;
 use cs_client::ui::screens::{
     Belongings, BuyClassTeamMenuUi, BuyGridCtx, BuyGridLook, BuyMenuRenderCtx, CommandMenuUi,
     DemoPlayerUi, DemoUiAction, DialogRenderCtx, DisconnectErrorDialog, GridBind, LoadingDialogUi,
@@ -221,7 +225,6 @@ struct HudFeeds {
     last_hud_resets: u32,
     center: Option<(String, f64)>,
     menu_since: Option<(f64, String)>,
-    motd_shown: bool,
     motd_open: bool,
     /// `CHud::m_flShotTime`: when the end-of-map `hud_takesshots` snapshot is due.
     shot_time: Option<f64>,
@@ -254,18 +257,11 @@ impl HudFeeds {
         }
     }
 
-    fn expire(&mut self, now: f64, feed_life: f64, center_life: f64) {
+    fn expire(&mut self, now: f64, feed_life: f64) {
         if feed_life <= 0.0 {
             self.deaths.clear();
         } else {
             self.deaths.retain(|(_, t)| now - t <= feed_life);
-        }
-        if self
-            .center
-            .as_ref()
-            .is_some_and(|(_, t)| now - t > center_life)
-        {
-            self.center = None;
         }
     }
 }
@@ -436,6 +432,12 @@ pub struct Cs16App {
     map_sprites: Option<MapSprites>,
     /// `gfx.wad`'s `PAUSED` picture: not tried yet / tried and absent / loaded.
     paused_plaque: Option<Option<PausedPlaque>>,
+    room_cvars: crate::audio::room_fx::RoomCvars,
+    was_in_game: bool,
+    /// The map of the player's own server and its number, as in the last frame.
+    own_server_map: Option<u32>,
+    /// The server's word on `sv_cheats` as it was in the last frame.
+    server_cheats: Option<bool>,
     overview_map_name: String,
     scoreboard_toggled: bool,
     /// `CAM_Think` state (`thirdperson` / `firstperson`).
@@ -488,6 +490,8 @@ pub struct Cs16App {
     pitch_drift: PitchDrift,
     /// The moves of the last command (forward, side, up).
     last_move: Vec3,
+    last_buttons: u16,
+    dev_overview: Option<cs_client::dev_overview::DevOverview>,
     /// The view angles of the last command sent alive.
     alive_angles: Option<Vec3>,
     voice_player_scales: [f32; 32],
@@ -721,6 +725,10 @@ impl Cs16App {
             map_spec: cs_assets::vgui_scripts::OverviewSpec::parse(""),
             map_sprites: None,
             paused_plaque: None,
+            room_cvars: Default::default(),
+            was_in_game: false,
+            own_server_map: None,
+            server_cheats: None,
             overview_map_name: String::new(),
             scoreboard_toggled: false,
             third_cam: cs_clientcore::camera::CameraState::default(),
@@ -761,6 +769,8 @@ impl Cs16App {
             mouse_move: Vec3::ZERO,
             pitch_drift: PitchDrift::default(),
             last_move: Vec3::ZERO,
+            last_buttons: 0,
+            dev_overview: None,
             alive_angles: None,
             voice_player_scales: [1.0; 32],
             lj_tracker: cs_pm::ljstats::JumpTracker::default(),
@@ -1318,7 +1328,9 @@ impl Cs16App {
         // No frame ends while the map loads: the device would go round what it last held.
         self.audio.stop_all();
         let t0 = Instant::now();
-        let map = BspMap::load(vfs, map_name).map_err(|e| e.to_string())?;
+        let wad_textures = self.cvars.get_bool("r_wadtextures");
+        let map =
+            BspMap::load_with_textures(vfs, map_name, wad_textures).map_err(|e| e.to_string())?;
         let sky = SkyboxTextures::load(vfs, &map.skyname);
         let collision = Arc::new(WorldCollision::from_bsp(&map));
         if let Some(rt) = &mut self.runtime {
@@ -1469,7 +1481,8 @@ impl Cs16App {
         let name = self.cvars.get_str("name").to_string();
         let vgui_menus = self.cvars.get_bool("_vgui_menus");
         self.last_connect_addr = Some(addr.to_string());
-        match Session::connect_remote(self.vfs.as_ref(), addr, &name, vgui_menus) {
+        let local = LocalAddress::from_cvars(&self.cvars);
+        match Session::connect_remote(self.vfs.as_ref(), addr, &name, vgui_menus, &local) {
             Ok(session) => {
                 self.cvars.info(format!("Connecting to {addr}..."));
                 self.session = session;
@@ -2190,19 +2203,16 @@ impl Cs16App {
         }
         trim_feed(&mut self.feeds.deaths);
         let feed_life = f64::from(finite_or(self.cvars.get_f32("hud_deathnotice_time"), 6.0));
-        let center_life = f64::from(finite_or(self.cvars.get_f32("scr_centertime"), 2.0).max(0.5));
-        self.feeds.expire(now, feed_life, center_life);
+        self.feeds.expire(now, feed_life);
 
-        // The MOTD pops up once, when it is whole. A demo opens no windows.
-        if !self.feeds.motd_shown
-            && !self.session.is_demo()
+        // Every whole MOTD opens the window. A demo opens no windows.
+        if self.is_in_game()
             && self
                 .session
-                .with_hud(|h| h.motd_complete && !h.motd.is_empty())
+                .with_hud_mut(|h| std::mem::take(&mut h.motd_arrived))
                 .unwrap_or(false)
-            && self.is_in_game()
+            && !self.session.is_demo()
         {
-            self.feeds.motd_shown = true;
             self.help_page = None;
             self.feeds.motd_open = true;
             self.motd_ui.open = true;
@@ -2673,12 +2683,6 @@ impl Cs16App {
                             }
                         }
                     },
-                    EngineAction::DisplaySoundList => {
-                        let list = self.audio.format_sound_list();
-                        for line in list.lines() {
-                            self.cvars.info(line);
-                        }
-                    }
                     EngineAction::MCache => {
                         let summary = self.session.model_list();
                         for line in summary.lines() {
@@ -3178,6 +3182,7 @@ impl Cs16App {
             cmd.weaponselect = std::mem::take(&mut self.pending_weaponselect);
             cmd.lightlevel = self.frame_view.light_level;
             self.last_move = Vec3::new(cmd.forwardmove, cmd.sidemove, cmd.upmove);
+            self.last_buttons = cmd.buttons;
             self.session.queue_cmd(cmd);
             self.session.set_look_yaw(view.y);
             if idx == 0 {
@@ -3192,6 +3197,9 @@ impl Cs16App {
         pressed: bool,
         event_loop: Option<&ActiveEventLoop>,
     ) -> bool {
+        if pressed && self.shift_stops(key_name) {
+            return true;
+        }
         let mut actions = self.cvars.handle_key_bind(key_name, pressed);
         if !pressed {
             // The engine holds `+mlook` itself, so letting go of a key bound to it changes
@@ -3205,6 +3213,10 @@ impl Cs16App {
         }
         let _ = self.process_actions(actions, event_loop);
         true
+    }
+
+    fn shift_stops(&self, key_name: &str) -> bool {
+        self.input_state.flow.is_down("shift") && self.cvars.shift_stops_key(key_name)
     }
 
     /// A key goes down or up. Returns whether the menus do not get it.
@@ -3227,6 +3239,9 @@ impl Cs16App {
         }
 
         if code == KeyCode::Backquote && pressed && !repeat {
+            if self.wants_mouse_capture() && self.shift_stops("`") {
+                return true;
+            }
             self.console_ui.toggle();
             self.sync_cursor_capture();
             return true;
@@ -3573,17 +3588,30 @@ impl Cs16App {
         self.frame_ms_smooth = self.frame_ms_smooth * 0.9 + (timing_dt * 1000.0) * 0.1;
         self.poll_rcon();
         // `FCVAR_SPONLY` locks apply while the running game has more than one client slot.
-        // Cheats are on for a server this process hosts when its own `sv_cheats` is set; for a
-        // remote server the local cvar says nothing, so they stay off.
+        // Cheats are on for a server this process hosts when its own `sv_cheats` is set; a
+        // remote server says it itself, whatever the player types.
         let multiplayer = self.session.max_clients() > 1;
-        let local_cheats =
-            self.session.remote_udp_addr().is_none() && self.cvars.get_bool("sv_cheats");
+        let server_cheats = self.session.server_cheats();
+        if server_cheats != self.server_cheats {
+            self.server_cheats = server_cheats;
+            if let Some(on) = server_cheats {
+                self.cvars.set("sv_cheats", if on { "1" } else { "0" });
+            }
+        }
+        let cheats = if self.session.remote_udp_addr().is_some() {
+            server_cheats == Some(true)
+        } else {
+            self.cvars.get_bool("sv_cheats")
+        };
         self.cvars.set_exec_context(cs_cvar::CvarSetContext {
             multiplayer,
-            cheats_enabled: local_cheats,
+            cheats_enabled: cheats,
             trusted: false,
             own_server: self.session.is_local(),
         });
+        if multiplayer {
+            cs_cvar::original::lock_for_multiplayer(&mut self.cvars, cheats);
+        }
 
         for line in std::mem::take(&mut self.put_back) {
             let actions = self.cvars.execute_script(&line);
@@ -3802,6 +3830,21 @@ impl Cs16App {
             self.last_log_seen = self.cvars.log_count();
         }
         let in_game = self.is_in_game();
+        let mut actions = Vec::new();
+        if in_game && !self.was_in_game {
+            actions = cs_cvar::original::run_connect_command(&mut self.cvars);
+        }
+        self.was_in_game = in_game;
+        let own_map = self.session.own_server_map();
+        if own_map != self.own_server_map {
+            if self.own_server_map.is_some() {
+                actions.extend(cs_cvar::original::run_disconnect_config(&mut self.cvars));
+            }
+            self.own_server_map = own_map;
+        }
+        if !actions.is_empty() && self.process_actions(actions, event_loop) {
+            return true;
+        }
         // `CHudScoreboard`: the scoreboard is shown for the whole intermission.
         let show_scores = (self.input_state.active_actions.contains("showscores")
             || self.scoreboard_toggled
@@ -3834,6 +3877,12 @@ impl Cs16App {
             .set_room_type(finite_or(self.cvars.get_f32("room_type"), 0.0));
         self.audio
             .set_water_room_type(finite_or(self.cvars.get_f32("waterroom_type"), 14.0));
+        if let Some((room_type, values)) = self
+            .room_cvars
+            .update(&mut self.cvars, self.frame_view.waterlevel > 2)
+        {
+            self.audio.set_room_values(room_type, values);
+        }
         self.audio
             .set_load_as_8bit(self.cvars.get_bool("loadas8bit"));
         self.audio.set_voice_params(
@@ -3842,6 +3891,11 @@ impl Cs16App {
             finite_or(self.cvars.get_f32("voice_fadeouttime"), 0.1),
         );
         self.audio.set_nosound(self.cvars.get_bool("nosound"));
+        if self.cvars.get_bool("snd_show") {
+            for line in self.audio.format_sound_list().lines() {
+                self.cvars.info(line);
+            }
+        }
         let want_menu_music = !self.session.is_active()
             && self.launch.auto_screenshot.is_none()
             && self.launch.record_dir.is_none();
@@ -4438,6 +4492,7 @@ impl Cs16App {
             self.session.set_corpse_stay(f64::from(corpsestay));
             self.session.set_gun_smoke(self.cvars.gun_smoke());
             let cl_weather_i = self.cvars.get_i32("cl_weather").clamp(0, 3);
+            let engine_chase = cs_client::chase_camera::EngineChase::from_cvars(&self.cvars);
             let inputs = ViewInputs {
                 now: sess_now_pre,
                 frametime: f64::from(dt),
@@ -4466,7 +4521,8 @@ impl Cs16App {
                         [size.width as i32, size.height as i32]
                     }),
                 trace_glow: self.cvars.get_bool("r_traceglow"),
-                third_person: self.third_cam.third_person,
+                third_person: self.third_cam.third_person || engine_chase.is_some(),
+                engine_chase: engine_chase.filter(|_| !self.session.server_paused()),
                 default_fov,
                 viewmodel_fov: finite_or(self.cvars.get_f32("viewmodel_fov"), 90.0)
                     .clamp(50.0, 120.0),
@@ -4478,7 +4534,7 @@ impl Cs16App {
                 cl_viewmodel_lag: finite_or(self.cvars.get_f32("cl_viewmodel_lag"), 0.0),
                 cl_weather: cl_weather_i > 0,
                 cl_weather_density: cl_weather_i.max(1) as u8,
-                sv_cheats: self.cvars.get_bool("sv_cheats"),
+                sv_cheats: self.cvars.exec_context().cheats_enabled,
                 sv_showimpacts: self.cvars.get_i32("sv_showimpacts"),
                 sv_showhitboxes: self.cvars.get_bool("sv_showhitboxes"),
                 spec_xray: self.cvars.get_bool("spec_xray"),
@@ -4669,7 +4725,17 @@ impl Cs16App {
         let chat_over_bar = self.feeds.chat.over_bar();
         let chat: Vec<String> = chat_entries.iter().map(|c| c.text.clone()).collect();
         let pickups = self.feeds.pickups.clone();
-        let center = self.feeds.center.as_ref().map(|(c, _)| c.clone());
+        let intermission = self.hud_intermission();
+        let center = self.feeds.center.as_ref().and_then(|(text, at)| {
+            center_text(
+                text,
+                sess_now - at,
+                f64::from(finite_or(self.cvars.get_f32("scr_centertime"), 2.0).max(0.5)),
+                self.cvars.get_f32("scr_printspeed"),
+                intermission,
+            )
+            .map(|text| text.into_owned())
+        });
         let styled_menu_now = self
             .session
             .with_hud(|h| {
@@ -4854,6 +4920,7 @@ impl Cs16App {
             }
         };
         rt.egui_ctx.begin_pass(raw_input);
+        set_limits(&rt.egui_ctx, &self.cvars);
 
         let (hud_hidden, hud_timer_vis, hud_nvg, hud_money) = self
             .session
@@ -4985,7 +5052,7 @@ impl Cs16App {
                     self.vfs.as_ref(),
                 );
                 // `SCR_DrawPause`: the plaque of a paused server (`cl.paused`).
-                if self.session.server_paused() {
+                if self.session.server_paused() && self.cvars.get_bool("showpause") {
                     let plaque = self.paused_plaque.get_or_insert_with(|| {
                         self.vfs
                             .as_ref()
@@ -5235,6 +5302,14 @@ impl Cs16App {
                 draw_calls: self.last_stats.draw_calls,
                 triangles: self.last_stats.triangles,
             };
+            if self.session.in_game() {
+                draw_connect_message(
+                    &rt.egui_ctx,
+                    &self.cvars,
+                    &mut self.vgui_rt,
+                    self.vfs.as_ref(),
+                );
+            }
             self.session.with_notify_lines(|lines| {
                 draw_notify_lines(&rt.egui_ctx, lines, &mut self.vgui_rt, self.vfs.as_ref());
             });
@@ -5925,6 +6000,25 @@ impl Cs16App {
             self.cvars.get_bool("r_detailtextures")
                 && self.cvars.get_bool("r_detailtexturessupported"),
         );
+        let mut overview = None;
+        if let (Some(bounds), Some(map)) = (rt.renderer.map_bounds(), self.session.loaded_map()) {
+            let input = OverviewInput {
+                map,
+                bounds,
+                walk: self.last_move,
+                buttons: self.last_buttons,
+                aspect: rt
+                    .renderer
+                    .view_aspect(self.cvars.get_str("vid_aspect_mode")),
+            };
+            let hltv = self.hltv.is_some();
+            if let Some((camera, projection)) =
+                dev_overview::frame(&mut self.dev_overview, &mut self.cvars, hltv, &input)
+            {
+                render_cam = camera;
+                overview = Some(projection);
+            }
+        }
         let settings = RenderSettings {
             gamma: finite_or(self.cvars.get_f32("gamma"), 2.5).clamp(1.8, 3.0),
             texgamma: finite_or(self.cvars.get_f32("texgamma"), 2.0).clamp(1.8, 3.0),
@@ -5948,6 +6042,8 @@ impl Cs16App {
             fullscreen,
             software_mode: self.cvars.get_bool("r_software_mode"),
             r_vis: self.cvars.get_bool("r_vis"),
+            scene: SceneCvars::from_cvars(&self.cvars),
+            overview,
             r_decals: decal_limit,
             wave_height,
             debug_mode,
@@ -6277,7 +6373,8 @@ impl Cs16App {
         );
         if let Some(ref map_name) = active_map
             && let Some(vfs) = &self.vfs
-            && let Ok(bsp) = BspMap::load(vfs, map_name)
+            && let Ok(bsp) =
+                BspMap::load_with_textures(vfs, map_name, self.cvars.get_bool("r_wadtextures"))
         {
             let sky = SkyboxTextures::load(vfs, &bsp.skyname);
             new_renderer.load_map(&bsp, &sky);
@@ -7746,7 +7843,7 @@ mod tests {
             },
             1.0,
         ));
-        feeds.expire(1.1, 0.0, 2.0);
+        feeds.expire(1.1, 0.0);
         assert!(feeds.deaths.is_empty());
     }
 
