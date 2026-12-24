@@ -2,6 +2,7 @@
 
 pub mod crosshair_code;
 pub mod defaults;
+pub mod engine_texts;
 pub mod parser;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -110,6 +111,7 @@ const CLIENT_DLL_COMMANDS: &[&str] = &[
     "-nvgadjust",
     "hud_saytext",
     "voice_showbanned",
+    "joyadvancedupdate",
 ];
 
 /// The registered name when `name` is a command of the client DLL. `+voicerecord` belongs to the
@@ -290,7 +292,8 @@ pub enum EngineAction {
     ToggleNoclip,
     SetPos([f32; 3]),
     GetPos,
-    Status,
+    /// `status`, with what was typed after it.
+    Status(String),
     Connect(String),
     Screenshot(Option<String>),
     OpenBuyMenu,
@@ -339,6 +342,10 @@ pub enum EngineAction {
     StopSound,
     /// `adjust_crosshair` [color_index].
     AdjustCrosshair(Option<u8>),
+    /// A command of the engine that the client runs itself, with what was typed after it.
+    Engine(String, Vec<String>),
+    /// `voice_showbanned`.
+    ShowVoiceBans,
     /// `togglescores`.
     ToggleScores,
     /// `playerlist`: opens VGUI2 PlayerListDialog (mute players).
@@ -678,10 +685,29 @@ const KNOWN_COMMANDS: &[(&str, &str)] = &[
     ("force_centerview", "Center view pitch to horizon"),
     ("centerview", "Center view pitch to horizon"),
     ("adjust_crosshair", "Cycle or set CS 1.6 crosshair color"),
+    ("joyadvancedupdate", "Read the joyadvaxis cvars anew"),
+    (
+        "voice_showbanned",
+        "List the players you have banned from voice",
+    ),
     ("togglescores", "Toggle the multiplayer scoreboard"),
     ("playerlist", "Open the mute player list dialog"),
     ("viewdemo", "Open the VGUI2 demo playback transport dialog"),
     ("playdemo", "Play a recorded demo file"),
+    ("listdemo", "List the segments of a demo file"),
+    ("swapdemo", "Swap two segments of a demo file"),
+    (
+        "setdemoinfo",
+        "Set the title, CD track or fade of a demo segment",
+    ),
+    ("appenddemo", "Record a further segment onto a demo file"),
+    ("cl_messages", "Count the messages the server sent"),
+    ("condebug", "Also write the console to qconsole.log"),
+    ("spec_pos", "Print where the view is"),
+    ("commentator", "Set the HLTV commentator mode"),
+    ("slist", "Search the local network for servers"),
+    ("pingservers", "Ask the local network for servers"),
+    ("list", "List the servers of the local network"),
     ("record", "Start recording a GoldSrc .dem demo file"),
     ("stop", "Stop recording the active demo file"),
     ("stopdemo", "Stop recording or playing the active demo file"),
@@ -960,6 +986,24 @@ impl CVarRegistry {
     }
 
     /// The commands of the client DLL that ran since the last call.
+    /// `joysupported 0` keeps the sensitivities of the controller at 0: the engine sets them
+    /// before every move (hw.dll `0x10196be0`).
+    pub fn apply_joysupported(&mut self) {
+        if self.get_f32("joysupported") != 0.0 {
+            return;
+        }
+        for name in [
+            "joyforwardsensitivity",
+            "joysidesensitivity",
+            "joypitchsensitivity",
+            "joyyawsensitivity",
+        ] {
+            if self.get_f32(name) != 0.0 {
+                self.set(name, "0");
+            }
+        }
+    }
+
     pub fn take_client_commands(&mut self) -> Vec<String> {
         std::mem::take(&mut self.client_commands)
     }
@@ -2017,7 +2061,7 @@ impl CVarRegistry {
                 let v = (self.get_f32("viewsize") + step).clamp(30.0, 120.0);
                 self.set("viewsize", format!("{v}"));
             }
-            "status" => actions.push(EngineAction::Status),
+            "status" => actions.push(EngineAction::Status(args.join(" "))),
             "force_centerview" | "centerview" => actions.push(EngineAction::ForceCenterView),
             "noclip" => actions.push(EngineAction::ToggleNoclip),
             "setinfo" => match args.len() {
@@ -2305,6 +2349,19 @@ impl CVarRegistry {
                 actions.push(EngineAction::AdjustCrosshair(idx));
             }
             "togglescores" => actions.push(EngineAction::ToggleScores),
+            "voice_showbanned" => actions.push(EngineAction::ShowVoiceBans),
+            "listdemo" | "swapdemo" | "setdemoinfo" | "appenddemo" | "cl_messages" | "condebug"
+            | "spec_pos" | "commentator" | "slist" | "pingservers" | "list" => {
+                actions.push(EngineAction::Engine(cmd, args.to_vec()));
+            }
+            // `Joy_AdvancedUpdate` (client.dll `0x100365b0`) says this and nothing else that is
+            // seen: the axes are read from the cvars when they are used.
+            "joyadvancedupdate" => {
+                let name = self.get_str("joyname").to_string();
+                if self.get_f32("joyadvanced") != 0.0 && name != "joystick" {
+                    self.info(format!("\n{name} configured\n\n"));
+                }
+            }
             "playerlist" => actions.push(EngineAction::OpenPlayerList),
             "viewdemo" => actions.push(EngineAction::OpenDemoPlayer(args.first().cloned())),
             // hw.dll 0x10199890: no window, and an optional speed (too small a one counts as 1).
@@ -3256,6 +3313,31 @@ mod tests {
         }
         assert_eq!(reg.take_client_commands(), ["gunsmoke", "gunsmoke"]);
         assert!(CVarRegistry::known_command_names().any(|n| n == "gunsmoke"));
+    }
+
+    #[test]
+    fn the_controller_commands_and_joysupported_do_what_the_client_and_engine_do() {
+        let mut reg = CVarRegistry::new_with_defaults();
+        for (name, value) in [("joyname", "joystick"), ("joyyawsensitivity", "-1.0")] {
+            assert_eq!(reg.get_str(name), value, "{name}");
+        }
+        assert_eq!(reg.execute_script("joyadvancedupdate"), vec![]);
+        reg.set("joyadvanced", "1");
+        reg.set("joyname", "pad");
+        let before = reg.log_count();
+        reg.execute_script("joyadvancedupdate");
+        let said: Vec<&str> = reg.log_since(before).map(|l| l.text.as_str()).collect();
+        assert_eq!(said, ["\npad configured\n\n"]);
+        assert_eq!(
+            reg.execute_script("voice_showbanned"),
+            vec![EngineAction::ShowVoiceBans]
+        );
+        reg.apply_joysupported();
+        assert_eq!(reg.get_str("joyyawsensitivity"), "-1.0");
+        reg.set("joysupported", "0");
+        reg.apply_joysupported();
+        assert_eq!(reg.get_str("joyyawsensitivity"), "0");
+        assert_eq!(reg.get_str("joyforwardsensitivity"), "0");
     }
 
     #[test]

@@ -784,6 +784,11 @@ pub trait GameDll {
     ) -> bool {
         false
     }
+    /// The frag count of the client in `slot`, as `status` prints it.
+    fn client_frags(&self, _slot: u8) -> i32 {
+        0
+    }
+
     /// A server console command no engine command or cvar claims, with `argv[0]` the command
     /// name as typed (never empty). Return the text to print, or `None` if the game does not
     /// know the command (the console then reports it unknown). The engine replaces control

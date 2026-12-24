@@ -381,6 +381,8 @@ pub fn calc_water_offset(
 /// The cvars the view set-up reads each frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RefdefCvars {
+    /// `scr_ofsx`, `scr_ofsy`, `scr_ofsz`: forward, right and up of the view angles.
+    pub view_ofs: Vec3,
     pub bob: BobParams,
     pub cl_waterdist: f32,
     pub cl_vsmoothing: f32,
@@ -395,6 +397,7 @@ impl Default for RefdefCvars {
             cl_waterdist: 4.0,
             cl_vsmoothing: 0.05,
             idle_scale: 0.0,
+            view_ofs: Vec3::ZERO,
         }
     }
 }
@@ -482,7 +485,12 @@ impl RefdefState {
         eye.z += water;
 
         let idle = calc_view_idle(input.time, cvars.idle_scale);
-        let (forward, right, _) = crate::render::scene::angle_vectors(input.cl_viewangles);
+        let (forward, right, above) = crate::render::scene::angle_vectors(input.cl_viewangles);
+        // In a game of one player only (client.dll `0x1006d610`); the gun does not move with it.
+        if !input.multiplayer {
+            let ofs = cvars.view_ofs;
+            eye += forward * ofs.x + right * ofs.y + above * ofs.z;
+        }
         let mut angles = input.cl_viewangles;
         angles.z += input.shake_roll;
         angles.z += roll_from_side_speed(input.simvel.dot(right), input.rollangle, input.rollspeed);
@@ -526,6 +534,42 @@ impl RefdefState {
 mod tests {
     use super::*;
 
+    #[test]
+    fn scr_ofs_moves_the_eye_of_a_single_player_only() {
+        let cvars = RefdefCvars {
+            view_ofs: Vec3::new(10.0, 20.0, 30.0),
+            ..RefdefCvars::default()
+        };
+        let none = |_: Vec3| 0;
+        let mut input = RefdefInput {
+            frametime: 0.01,
+            time: 0.0,
+            simorg: Vec3::ZERO,
+            viewheight: Vec3::ZERO,
+            simvel: Vec3::ZERO,
+            cl_viewangles: Vec3::ZERO,
+            crosshairangle: Vec3::ZERO,
+            punchangle: Vec3::ZERO,
+            onground: false,
+            waterlevel: 0,
+            water_wave: 0.0,
+            dead: false,
+            smoothing: false,
+            multiplayer: true,
+            rollangle: 0.0,
+            rollspeed: 0.0,
+            shake_origin: Vec3::ZERO,
+            shake_roll: 0.0,
+            contents: &none,
+        };
+        let many = RefdefState::default().calc(&input, &cvars);
+        input.multiplayer = false;
+        let one = RefdefState::default().calc(&input, &cvars);
+        // Yaw 0: forward is +x, right is -y.
+        assert!((one.eye - many.eye - Vec3::new(10.0, -20.0, 30.0)).length() < 1e-4);
+        assert_eq!(one.gun_origin, many.gun_origin);
+    }
+
     /// One frame of `tests/data/refdef_series.txt`: inputs we made up and what the original
     /// function gave for them when it was run in an emulator.
     struct Frame {
@@ -555,6 +599,7 @@ mod tests {
                         cl_waterdist: v[3],
                         cl_vsmoothing: v[4],
                         idle_scale: 0.0,
+                        view_ofs: Vec3::ZERO,
                     },
                     Vec::new(),
                 )),

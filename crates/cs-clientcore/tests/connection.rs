@@ -634,7 +634,7 @@ fn gap_106_cl_filterstuffcmd_0_runs_every_command_but_the_retail_deny_list() {
     assert_eq!(shell, ["speak", "spk", "play", "stopsound", "slot10"]);
     // The game DLL's own commands go to the server.
     let cmds = string_cmds(&reply);
-    for want in ["chooseteam", "menuselect 1", "jointeam 2", "joinclass 3"] {
+    for want in ["chooseteam \n", "menuselect 1", "jointeam 2", "joinclass 3"] {
         assert!(cmds.contains(&want.to_string()), "{want}: {cmds:?}");
     }
     assert!(

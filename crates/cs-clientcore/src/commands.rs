@@ -12,6 +12,7 @@
 //! connection's command buffer. Not ported: `cmd_scripting` `$cvar` substitution (privileged
 //! text only) and conditional `:` prefixes.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::cvars::has_filtered_prefix;
@@ -28,6 +29,21 @@ pub const CMD_STUFFTEXT_OK: u32 = 1 << 2;
 /// Longest command line the buffer accepts (`MAX_CMD_LINE` is 2048 in Xash).
 pub const MAX_CMD_LINE: usize = 2048;
 
+/// An argument with the quotes it needs to stay one.
+fn quoted(arg: &str) -> String {
+    if arg.is_empty() || arg.contains([' ', '\t', ';']) {
+        format!("\"{arg}\"")
+    } else {
+        arg.to_string()
+    }
+}
+
+/// The line of a command and its arguments as tokens.
+pub fn join_command(tokens: &[String]) -> String {
+    let tokens: Vec<String> = tokens.iter().map(|t| quoted(t)).collect();
+    tokens.join(" ")
+}
+
 /// One parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsoleCommand {
@@ -36,17 +52,11 @@ pub struct ConsoleCommand {
 }
 
 impl ConsoleCommand {
-    /// The command line rebuilt the way `Cmd_ForwardToServer` sends it: the name, then the
-    /// arguments (quoted when they hold a space), `cmd <text>` sends just the text.
+    /// The command line rebuilt the way `Cmd_ForwardToServer` (hw.dll `0x101b62d0`) sends it:
+    /// the name, a space, then the arguments (quoted when they hold a space) or, without any, a
+    /// line feed. `cmd <text>` sends just the text.
     pub fn forward_text(&self) -> String {
-        let quote = |a: &String| {
-            if a.is_empty() || a.contains([' ', ';']) {
-                format!("\"{a}\"")
-            } else {
-                a.clone()
-            }
-        };
-        let args: Vec<String> = self.args.iter().map(quote).collect();
+        let args: Vec<String> = self.args.iter().map(|a| quoted(a)).collect();
         if self.name.eq_ignore_ascii_case("cmd") {
             if args.is_empty() {
                 "\n".to_string()
@@ -54,10 +64,35 @@ impl ConsoleCommand {
                 args.join(" ")
             }
         } else if args.is_empty() {
-            self.name.clone()
+            format!("{} \n", self.name)
         } else {
             format!("{} {}", self.name, args.join(" "))
         }
+    }
+}
+
+/// Whether the original's engine sends this command of its own on to the server the client is
+/// connected to (hw.dll `Host_Ping_f` `0x101ce9d0` and its like).
+pub fn goes_to_server(tokens: &[String], local_game: bool) -> bool {
+    let name = tokens.first().map(|t| t.to_ascii_lowercase());
+    match name.as_deref() {
+        Some("ping" | "pause" | "setpause" | "unpause" | "tell" | "showinfo" | "dropclient") => {
+            true
+        }
+        // A local game's server runs these at its own console.
+        Some("kick" | "stat") => !local_game,
+        _ => false,
+    }
+}
+
+/// What goes out for a command line the engine forwards to the server (`Cmd_ForwardToServer`):
+/// one without arguments ends in a space and a line feed. A command of the client DLL goes out as
+/// it is written (`pfnServerCmd`) and is not to be passed through this.
+pub fn engine_forward(line: &str) -> Cow<'_, str> {
+    if line.contains(|c: char| c.is_ascii_whitespace()) {
+        Cow::Borrowed(line)
+    } else {
+        Cow::Owned(format!("{line} \n"))
     }
 }
 
@@ -503,6 +538,32 @@ mod tests {
         assert_eq!(c.args, vec!["hello there", "3"]);
         assert_eq!(c.forward_text(), "say \"hello there\" 3");
         assert_eq!(tokenize("cmd say hi").unwrap().forward_text(), "say hi");
+        // Without arguments: a space and a line feed (retail: `unpause `, `drop `).
+        assert_eq!(tokenize("drop").unwrap().forward_text(), "drop \n");
+        assert_eq!(tokenize("cmd").unwrap().forward_text(), "\n");
+        assert_eq!(engine_forward("kill"), "kill \n");
+        assert_eq!(engine_forward("jointeam 2"), "jointeam 2");
+        assert_eq!(engine_forward("buy\n"), "buy\n");
+        let goes = |line: &str, local| {
+            let tokens: Vec<String> = line.split(' ').map(String::from).collect();
+            goes_to_server(&tokens, local)
+        };
+        for name in [
+            "ping",
+            "Pause",
+            "setpause",
+            "unpause",
+            "tell",
+            "showinfo",
+            "dropclient",
+        ] {
+            assert!(goes(name, true) && goes(name, false), "{name}");
+        }
+        assert!(goes("kick x", false) && !goes("kick x", true));
+        assert!(goes("stat", false) && !goes("stat", true));
+        let typed: Vec<String> = ["tell", "John Smith", "", "hi"].map(String::from).to_vec();
+        assert_eq!(join_command(&typed), "tell \"John Smith\" \"\" hi");
+        assert!(!goes("say hi", false) && !goes("users", false));
         assert_eq!(tokenize("  ").map(|c| c.name), None);
     }
 

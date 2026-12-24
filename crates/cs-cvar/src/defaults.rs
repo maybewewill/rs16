@@ -2578,7 +2578,44 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         arch,
         "[compat] Joystick yaw deadzone",
     );
-    reg.register("joystick", "0", arch, "[compat] Enable joystick");
+    reg.register("joystick", "0", arch, "Use the game controller");
+    // client.dll `0x10035620`: not saved, and no device is read here.
+    for (name, value) in [
+        ("joyname", "joystick"),
+        ("joyadvanced", "0"),
+        ("joyadvaxisx", "0"),
+        ("joyadvaxisy", "0"),
+        ("joyadvaxisz", "0"),
+        ("joyadvaxisr", "0"),
+        ("joyadvaxisu", "0"),
+        ("joyadvaxisv", "0"),
+        ("joysupported", "1"),
+        ("joyforwardthreshold", "0.15"),
+        ("joysidethreshold", "0.15"),
+        ("joypitchthreshold", "0.15"),
+        ("joyyawthreshold", "0.15"),
+        ("joyforwardsensitivity", "-1.0"),
+        ("joysidesensitivity", "-1.0"),
+        ("joypitchsensitivity", "1.0"),
+        ("joyyawsensitivity", "-1.0"),
+        ("joywwhack1", "0.0"),
+        ("joywwhack2", "0.0"),
+    ] {
+        reg.register(name, value, CVarFlags::NONE, "Game controller");
+    }
+    // `V_CalcRefdef` (client.dll `0x1006d610`): moves the eye, in a game of one player only.
+    for name in ["scr_ofsx", "scr_ofsy", "scr_ofsz"] {
+        reg.register(name, "0", CVarFlags::NONE, "View offset in single player");
+    }
+    // `CHud::Redraw` (client.dll `0x10053e80`): every change toggles the scoreboard.
+    reg.register(
+        "spec_scoreboard",
+        "0",
+        CVarFlags::NONE,
+        "Toggle the scoreboard",
+    );
+    // hw.dll: how many seconds `slist` waits for answers.
+    reg.register("cl_slist", "10.0", CVarFlags::NONE, "Server search time");
     reg.register("look_filter", "0", arch, "Smooth look input");
     reg.register(
         "lookspring",

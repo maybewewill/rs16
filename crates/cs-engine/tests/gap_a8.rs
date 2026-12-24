@@ -612,7 +612,7 @@ fn gap_015_console_echo_cvarlist_cmdlist_restart_serverinfo_stats_exec() {
     h.server.set_file_provider(Box::new(MemFiles(cfg_files)));
 
     // `echo`
-    assert_eq!(out(&mut h, "echo hello world"), "hello world\n");
+    assert_eq!(out(&mut h, "echo hello world"), "hello world \n");
 
     // `cvarlist`
     let cv_grav = out(&mut h, "cvarlist sv_grav");
@@ -709,7 +709,7 @@ fn gap_015_console_echo_cvarlist_cmdlist_restart_serverinfo_stats_exec() {
     );
     assert_eq!(out(&mut h, "serverinfo league esl"), "");
     assert!(out(&mut h, "serverinfo").contains("league"));
-    assert!(out(&mut h, "showinfo LEAGUE").contains("\"league\" is \"esl\""));
+    assert!(out(&mut h, "serverinfo").contains("\nleague              esl\n"));
     // Case-folding: setting uppercase `SV_GRAVITY` must update `sv_gravity` without duplicating keys.
     assert_eq!(out(&mut h, "serverinfo SV_GRAVITY 625"), "");
     assert_eq!(h.server.cvar_str("sv_gravity"), "625");
@@ -773,7 +773,7 @@ fn gap_015_console_echo_cvarlist_cmdlist_restart_serverinfo_stats_exec() {
     // `maps` and `localinfo`
     assert!(out(&mut h, "maps *").contains("test"));
     assert_eq!(out(&mut h, "localinfo matchid 42"), "");
-    assert!(out(&mut h, "localinfo matchid").contains("42"));
+    assert!(out(&mut h, "localinfo").contains("matchid             42\n"));
 
     // `mapchangecfgfile` runs on `change_map`
     h.server.console_command("mapchangecfgfile mapchange.cfg");

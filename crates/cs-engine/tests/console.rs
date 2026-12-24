@@ -6,7 +6,8 @@ use common::Harness;
 use cs_engine::{ClientState, ConsoleOutcome, MAX_CONSOLE_LINE};
 use cs_probe::{ProbeClient, ProbeState};
 use cs_proto48::messages::SvcMessage;
-use cs_transport::LoopbackEndpoint;
+use cs_proto48::usermsg::CsUserMsg;
+use cs_transport::{LoopbackEndpoint, PacketTransport, PeerAddr};
 
 type Probe = ProbeClient<LoopbackEndpoint>;
 
@@ -41,47 +42,77 @@ fn prints(p: &Probe) -> Vec<String> {
 }
 
 #[test]
-fn status_lists_connected_clients() {
+fn status_prints_the_originals_table() {
     let mut h = Harness::new(4);
-    let text = out(&mut h, "status");
-    assert_eq!(
-        text,
-        format!("hostname: {}\nmap: test\n", h.server.config().hostname)
-    );
+    let build = h.server.config().build;
+    out(&mut h, "hostname Half-Life");
+    let head = |players: usize| {
+        format!(
+            "hostname:  Half-Life\nversion :  48/1.1.2.7 {build} insecure  (10)\n\
+             tcp/ip  :  loopback\nmap     :  test at: 0 x, 0 y, 0 z\n\
+             players :  {players} active (4 max)\n\n\
+             #      name userid uniqueid frag time ping loss adr\n"
+        )
+    };
+    assert_eq!(out(&mut h, "status"), format!("{}0 users\n", head(0)));
 
     let mut a = joined(&mut h, "Alice", &mut []);
     let mut b = joined(&mut h, "Bob", &mut [&mut a]);
     h.step(&mut [&mut a, &mut b], 5);
-    let text = out(&mut h, "STATUS");
-    let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 4, "{text}");
-    assert!(lines[0].starts_with("hostname: "));
-    assert_eq!(lines[1], "map: test");
+    // `status full` is not a form of its own in the original: the same table.
+    let text = out(&mut h, "STATUS full");
+    let rows = text.strip_prefix(&head(2)).expect(&text);
+    let rows: Vec<&str> = rows.lines().collect();
+    assert_eq!(rows.len(), 3, "{text}");
     let id_a = h.server.client_userid(0).unwrap();
     let id_b = h.server.client_userid(1).unwrap();
-    assert!(
-        lines[2].starts_with(&format!("1 {id_a} \"Alice\" active ")),
-        "{}",
-        lines[2]
-    );
-    assert!(lines[2].contains("ms loopback:"), "{}", lines[2]);
-    assert!(
-        lines[3].starts_with(&format!("2 {id_b} \"Bob\" active ")),
-        "{}",
-        lines[3]
-    );
+    for (row, start) in [
+        (
+            rows[0],
+            format!("# 1  \"Alice\" {id_a} VALVE_ID_LOOPBACK   0 00:"),
+        ),
+        (
+            rows[1],
+            format!("# 2    \"Bob\" {id_b} VALVE_ID_LOOPBACK   0 00:"),
+        ),
+    ] {
+        assert!(row.starts_with(&start), "{row:?}");
+        // Ping and loss end the row: a loopback player has no address to show.
+        assert!(row.ends_with("    0"), "{row:?}");
+    }
+    assert_eq!(rows[2], "2 users");
 
     // One source for the name: the `hostname` cvar. After a console `hostname X`, `status`,
     // the `svc_serverinfo` of the next client and the server's name agree.
     out(&mut h, "hostname \"My Server\"");
     assert_eq!(h.server.hostname(), "My Server");
-    assert!(out(&mut h, "status").starts_with("hostname: My Server\nmap: test\n"));
+    assert!(out(&mut h, "status").starts_with("hostname:  My Server\n"));
     let c = joined(&mut h, "Carol", &mut [&mut a, &mut b]);
     let served = c.messages().iter().find_map(|m| match m {
         SvcMessage::ServerInfo(info) => Some(info.hostname.clone()),
         _ => None,
     });
     assert_eq!(served.as_deref(), Some("My Server"));
+}
+
+#[test]
+fn a_clients_own_status_is_answered_with_the_table() {
+    let mut h = Harness::new(4);
+    let mut a = joined(&mut h, "Alice", &mut []);
+    a.send_stringcmd("status \n");
+    h.step(&mut [&mut a], 8);
+    let got = prints(&a);
+    for line in [
+        "#      name userid uniqueid frag time ping loss adr\n",
+        "\n",
+        "1 users\n",
+    ] {
+        assert!(got.contains(&line.to_string()), "{line:?} in {got:?}");
+    }
+    assert!(
+        got.iter().any(|l| l.starts_with("# 1  \"Alice\" ")),
+        "{got:?}"
+    );
 }
 
 #[test]
@@ -94,52 +125,57 @@ fn status_cleans_client_names() {
     h.step(&mut [&mut a], 3);
     let text = out(&mut h, "status");
     assert!(text.contains("\"ev?[2Jil??9 99 \"forged\"\""), "{text:?}");
-    assert_eq!(text.lines().count(), 3, "forged line: {text:?}");
+    assert_eq!(text.lines().count(), 9, "forged line: {text:?}");
     assert!(!text.contains('\x1b') && !text.contains('\x07'));
 }
 
 #[test]
-fn kick_by_userid_slot_and_name() {
+fn kick_by_userid_and_name_as_the_originals() {
     let mut h = Harness::new(4);
     let mut a = joined(&mut h, "Alice", &mut []);
     let mut b = joined(&mut h, "Bob", &mut [&mut a]);
     let mut c = joined(&mut h, "Carol", &mut [&mut a, &mut b]);
     let id_a = h.server.client_userid(0).unwrap();
+    let id_b = h.server.client_userid(1).unwrap();
 
-    // Nobody is kicked for a bad target.
+    assert_eq!(
+        out(&mut h, "kick"),
+        "usage:  kick < name > | < # userid >\n"
+    );
+    // Nobody of that name or number: nothing is said. A bare number is a name.
     for line in [
-        "kick",
         "kick 99",
-        "kick 0",
+        "kick 2",
         "kick nobody",
         "kick #4242",
         "kick #",
         "kick #x",
+        "kick Al",
     ] {
-        let text = out(&mut h, line);
-        assert!(!text.is_empty() && text.ends_with('\n'), "{line}: {text:?}");
+        assert_eq!(out(&mut h, line), "", "{line}");
     }
     assert_eq!(h.server.client_count(), 3);
 
-    // By userid, with a reason made of the remaining arguments (`Host_Kick_f`:
-    // `SV_ClientPrintf("Kicked by Console: <reason>\n")` + `svc_disconnect("Kicked :<reason>")`).
-    let text = out(&mut h, &format!("kick #{id_a} too   good \"for here\""));
-    assert!(text.contains("Alice"), "{text}");
-    h.step(&mut [&mut a, &mut b, &mut c], 5);
+    // By userid; the reason is the rest of the line as it was typed. Nothing is printed here.
+    assert_eq!(
+        out(&mut h, &format!("kick #{id_a} too   good \"for here\"")),
+        ""
+    );
+    h.step(&mut [&mut a, &mut b, &mut c], 8);
     assert_eq!(
         a.state(),
-        &ProbeState::Disconnected("Kicked :too good for here".to_string())
+        &ProbeState::Disconnected("Kicked :too   good \"for here\"".to_string())
     );
     assert!(
-        prints(&a).contains(&"Kicked by Console: too good for here\n".to_string()),
+        prints(&a).contains(&"Kicked by Console: too   good \"for here\"\n".to_string()),
         "console print before disconnect lost: {:?}",
         prints(&a)
     );
     assert_eq!(h.server.client_state(0), ClientState::Free);
 
-    // By slot as `status` shows it (1-based): Bob is slot 2 (`Host_Kick_f` no-reason default).
-    out(&mut h, "kick 2");
-    h.step(&mut [&mut b, &mut c], 5);
+    // `# <userid>` with the number apart.
+    out(&mut h, &format!("kick # {id_b}"));
+    h.step(&mut [&mut b, &mut c], 8);
     assert_eq!(b.state(), &ProbeState::Disconnected("Kicked".to_string()));
     assert!(
         prints(&b).contains(&"Kicked by Console\n".to_string()),
@@ -149,21 +185,16 @@ fn kick_by_userid_slot_and_name() {
 
     // By name, ignoring case.
     out(&mut h, "kick cAROL bye");
-    h.step(&mut [&mut c], 5);
+    h.step(&mut [&mut c], 8);
     assert_eq!(
         c.state(),
         &ProbeState::Disconnected("Kicked :bye".to_string())
-    );
-    assert!(
-        prints(&c).contains(&"Kicked by Console: bye\n".to_string()),
-        "console print before disconnect lost: {:?}",
-        prints(&c)
     );
     assert_eq!(h.server.client_count(), 0);
 }
 
 #[test]
-fn kick_name_must_match_exactly_one_client() {
+fn kick_takes_the_first_player_of_the_name() {
     let mut h = Harness::new(4);
     let mut a = joined(&mut h, "Twin", &mut []);
     let mut b = joined(&mut h, "Other", &mut [&mut a]);
@@ -172,35 +203,51 @@ fn kick_name_must_match_exactly_one_client() {
         .game_mut()
         .act(|eng| eng.set_client_key(1, "name", "twin"));
     h.step(&mut [&mut a, &mut b], 3);
-    let text = out(&mut h, "kick TWIN");
-    assert!(text.contains("More than one"), "{text}");
-    h.step(&mut [&mut a, &mut b], 5);
-    assert_eq!(h.server.client_count(), 2);
-    assert_eq!(a.state(), &ProbeState::InGame);
+    out(&mut h, "kick TWIN");
+    h.step(&mut [&mut a, &mut b], 8);
+    assert_eq!(h.server.client_count(), 1);
+    assert_eq!(a.state(), &ProbeState::Disconnected("Kicked".to_string()));
     assert_eq!(b.state(), &ProbeState::InGame);
-    // A prefix is not a match.
-    assert!(out(&mut h, "kick Tw").contains("Can't find"));
 }
 
 #[test]
-fn say_reaches_everyone() {
+fn say_reaches_everyone_as_the_hostnames_chat() {
     let mut h = Harness::new(4);
     let mut a = joined(&mut h, "A", &mut []);
     let mut b = joined(&mut h, "B", &mut [&mut a]);
+    out(&mut h, "hostname Home");
+    let said = |p: &Probe| -> Vec<String> {
+        p.messages()
+            .iter()
+            .filter_map(|m| match m {
+                SvcMessage::UserMsg {
+                    decoded:
+                        CsUserMsg::SayText {
+                            sender_id: 0, text, ..
+                        },
+                    ..
+                } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(out(&mut h, "say"), "");
     assert_eq!(out(&mut h, "say hello   \"big world\""), "");
+    // A quote in front takes the last character with it.
+    assert_eq!(out(&mut h, "say \"quoted line\""), "");
+    let long = "x".repeat(80);
+    assert_eq!(out(&mut h, &format!("say {long}")), "");
     h.step(&mut [&mut a, &mut b], 8);
     for p in [&a, &b] {
-        assert!(
-            prints(p).contains(&"Console: hello big world\n".to_string()),
-            "{:?}",
-            prints(p)
+        assert_eq!(
+            said(p),
+            [
+                "\u{1}<Home> hello   \"big world\"\n".to_string(),
+                "\u{1}<Home> quoted line\n".to_string(),
+                format!("\u{1}<Home> {}\n", "x".repeat(63)),
+            ]
         );
     }
-    assert!(out(&mut h, "say").starts_with("Usage"));
-    // An empty quoted argument is still text: an empty line is said.
-    assert_eq!(out(&mut h, "say \"\""), "");
-    h.step(&mut [&mut a, &mut b], 8);
-    assert!(prints(&a).contains(&"Console: \n".to_string()));
 }
 
 #[test]
@@ -214,20 +261,25 @@ fn changelevel_validates_the_name() {
         h.server.console_command("MAP cs_Office-2"),
         ConsoleOutcome::ChangeLevel("cs_Office-2".to_string())
     );
-    let max = "a".repeat(64);
+    let max = "a".repeat(50);
     assert_eq!(
         h.server.console_command(&format!("map {max}")),
         ConsoleOutcome::ChangeLevel(max)
     );
     let invalid = "Invalid map name: use 1 to 64 letters, digits, '_' or '-'\n";
-    let usage = "Usage: changelevel <map>\n";
     for (line, expected) in [
         ("changelevel ../x", invalid),
-        ("changelevel", usage),
+        (
+            "changelevel",
+            "changelevel <levelname> : continue game on a new level\n",
+        ),
+        ("map", "map <levelname> : changes server to specified map\n"),
         ("changelevel \"\"", invalid),
         (&format!("changelevel {}", "a".repeat(65)), invalid),
-        ("changelevel a b", usage),
-        ("map de dust", usage),
+        (
+            &format!("map {}", "a".repeat(55)),
+            "map change failed: command string is too long.\n",
+        ),
         ("changelevel a/b", invalid),
         ("changelevel a\\b", invalid),
         ("changelevel \u{43a}arta", invalid),
@@ -235,6 +287,362 @@ fn changelevel_validates_the_name() {
     ] {
         assert_eq!(out(&mut h, line), expected, "{line}");
     }
+    // `map` takes the file name too; `changelevel` a landmark after the map.
+    assert_eq!(
+        h.server.console_command("map de_dust.bsp"),
+        ConsoleOutcome::ChangeLevel("de_dust".to_string())
+    );
+    h.server.set_available_maps(vec!["de_dust2".into()]);
+    assert_eq!(
+        out(&mut h, "map nowhere"),
+        "map change failed: 'nowhere' not found on server.\n"
+    );
+    assert_eq!(
+        out(&mut h, "changelevel nowhere"),
+        "changelevel failed: 'nowhere' not found on server.\n"
+    );
+    assert_eq!(
+        h.server.console_command("changelevel DE_DUST2 spot"),
+        ConsoleOutcome::ChangeLevel("DE_DUST2".to_string())
+    );
+}
+
+#[test]
+fn log_and_logaddress_answer_as_the_originals() {
+    let mut h = Harness::new(2);
+    assert_eq!(
+        out(&mut h, "log"),
+        "usage:  log < on | off >\nnot currently logging\n"
+    );
+    assert_eq!(out(&mut h, "log off"), "");
+    assert_eq!(
+        out(&mut h, "log maybe"),
+        "log:  unknown parameter maybe, 'on' and 'off' are valid\n"
+    );
+    assert_eq!(out(&mut h, "log on"), "Server logging data to console.\n");
+    assert_eq!(
+        out(&mut h, "logaddress"),
+        "logaddress:  usage\nlogaddress ip port\n"
+    );
+    assert_eq!(
+        out(&mut h, "logaddress 10.0.0.1 x"),
+        "logaddress:  must specify a valid port\n"
+    );
+    assert_eq!(
+        out(&mut h, "logaddress nowhere 27500"),
+        "logaddress:  unable to resolve nowhere:27500\n"
+    );
+    assert_eq!(
+        out(&mut h, "logaddress 10.0.0.1 27500"),
+        "logaddress:  10.0.0.1:27500\n"
+    );
+    assert_eq!(
+        out(&mut h, "logaddress_del 10.0.0.2 27500"),
+        "logaddress_del:  No addresses added yet\n"
+    );
+    assert_eq!(
+        out(&mut h, "logaddress_add 10.0.0.2 27500"),
+        "logaddress_add:  10.0.0.2:27500\n"
+    );
+    assert_eq!(
+        out(&mut h, "logaddress_add 10.0.0.2 27500"),
+        "logaddress_add:  address already in list\n"
+    );
+    // The one address and the list are apart.
+    assert_eq!(
+        out(&mut h, "logaddress"),
+        "logaddress:  usage\nlogaddress ip port\ncurrent:  10.0.0.1:27500\n"
+    );
+    assert_eq!(
+        out(&mut h, "logaddress_add"),
+        "logaddress_add:  usage\nlogaddress_add ip port\ncurrent:  10.0.0.2:27500\n"
+    );
+    assert_eq!(
+        out(&mut h, "logaddress_del 10.0.0.3 27500"),
+        "logaddress_del:  Couldn't find address in list\n"
+    );
+    assert_eq!(
+        out(&mut h, "logaddress_del localhost 1"),
+        "logaddress_del:  Couldn't find address in list\n"
+    );
+    assert_eq!(
+        out(&mut h, "logaddress_del 10.0.0.2 27500"),
+        "deleting:  10.0.0.2:27500\n"
+    );
+    // What is logged goes to the one address and to each of the list.
+    out(&mut h, "logaddress_add 10.0.0.2 27500");
+    out(&mut h, "say hi");
+    let tap = h.step_tapped(&mut []);
+    for last in [1, 2] {
+        let to = PeerAddr::Udp(std::net::SocketAddr::from(([10, 0, 0, last], 27500)));
+        assert!(tap.sent_to(to) > 0, "{to:?}");
+    }
+    assert_eq!(out(&mut h, "log off"), "Server logging disabled.\n");
+}
+
+/// The hub with every peer seen as a computer elsewhere: probe `n` is `10.0.0.n`.
+struct Remote<'a>(&'a mut cs_transport::LoopbackHub);
+
+impl PacketTransport for Remote<'_> {
+    fn recv(&mut self) -> Option<(PeerAddr, Vec<u8>)> {
+        let (from, data) = self.0.recv()?;
+        let from = match from {
+            PeerAddr::Loopback(n) => {
+                PeerAddr::Udp(std::net::SocketAddr::from(([10, 0, 0, n as u8], 27005)))
+            }
+            other => other,
+        };
+        Some((from, data))
+    }
+
+    fn send(&mut self, to: PeerAddr, data: &[u8]) -> Result<(), cs_transport::TransportError> {
+        let to = match to {
+            PeerAddr::Udp(a) => match a.ip() {
+                std::net::IpAddr::V4(ip) => PeerAddr::Loopback(ip.octets()[3].into()),
+                std::net::IpAddr::V6(_) => to,
+            },
+            other => other,
+        };
+        self.0.send(to, data)
+    }
+}
+
+fn step_remote(h: &mut Harness, probes: &mut [&mut Probe], frames: usize) {
+    for _ in 0..frames {
+        h.now += 0.01;
+        for probe in probes.iter_mut() {
+            probe.pump(h.now);
+        }
+        h.server.frame(&mut Remote(&mut h.hub), h.now);
+    }
+}
+
+#[test]
+fn a_player_elsewhere_cannot_kick_and_the_filter_list_can_be_who_stays() {
+    let mut h = Harness::new(4);
+    let mut a = h.add_probe("Alice");
+    step_remote(&mut h, &mut [&mut a], 300);
+    let mut b = h.add_probe("Bob");
+    step_remote(&mut h, &mut [&mut a, &mut b], 300);
+    assert_eq!(
+        (a.state(), b.state()),
+        (&ProbeState::InGame, &ProbeState::InGame)
+    );
+
+    a.send_stringcmd("kick Bob");
+    step_remote(&mut h, &mut [&mut a, &mut b], 20);
+    assert_eq!(h.server.client_count(), 2);
+    assert!(
+        prints(&a)
+            .contains(&"You can't 'kick' because you are not a server operator\n".to_string()),
+        "{:?}",
+        prints(&a)
+    );
+
+    // With `sv_filterban` 0 a new filter drops those it does not name.
+    out(&mut h, "sv_filterban 0");
+    assert_eq!(out(&mut h, "addip 0 10.0.0.1"), "");
+    step_remote(&mut h, &mut [&mut a, &mut b], 20);
+    assert_eq!(a.state(), &ProbeState::InGame);
+    assert_eq!(
+        b.state(),
+        &ProbeState::Disconnected("Added to banned list".to_string())
+    );
+}
+
+#[test]
+fn ban_times_are_read_as_far_as_they_are_numbers() {
+    let mut h = Harness::new(2);
+    out(&mut h, "banid 30m STEAM_0:0:7");
+    out(&mut h, "banid 0x10 STEAM_0:0:8");
+    out(&mut h, "banid x STEAM_0:0:9");
+    assert_eq!(
+        out(&mut h, "listid"),
+        "UserID filter list: 3 entries\n1 STEAM_0:0:7 : 30.000 min\n2 STEAM_0:0:8 : 16.000 min\n3 STEAM_0:0:9 : permanent\n"
+    );
+}
+
+#[test]
+fn the_ban_commands_answer_as_the_originals() {
+    let mut h = Harness::new(4);
+    let mut a = joined(&mut h, "Alice", &mut []);
+    let mut b = joined(&mut h, "Bob", &mut [&mut a]);
+    let id_a = h.server.client_userid(0).unwrap();
+    for (line, said) in [
+        ("listid", "UserID filter list: empty\n"),
+        ("listip", "IP filter list: empty\n"),
+        (
+            "banid",
+            "Usage:  banid <minutes> <uniqueid or #userid> { kick }\nUse 0 minutes for permanent\n",
+        ),
+        ("banid 0 #999", "SV_BanId_f:  Couldn't find #userid 999\n"),
+        ("banid 0 #", "Insufficient arguments to banid\n"),
+        ("banid 15 STEAM_0:0:5", ""),
+        ("banid 0 STEAM_0:0:6", ""),
+        (
+            "listid",
+            "UserID filter list: 2 entries\n1 STEAM_0:0:5 : 15.000 min\n2 STEAM_0:0:6 : permanent\n",
+        ),
+        ("removeid", "Usage:  removeid <uniqueid | #slotnumber>\n"),
+        ("removeid #3", "SV_RemoveId_f:  invalid slot #3\n"),
+        (
+            "removeid #1",
+            "UserID filter removed for #1, id STEAM_0:0:5\n",
+        ),
+        (
+            "removeid STEAM_0:0:6",
+            "UserID filter removed for STEAM_0:0:6\n",
+        ),
+        (
+            "removeid STEAM_0:0:6",
+            "removeid: couldn't find STEAM_0:0:6\n",
+        ),
+        (
+            "addip 0",
+            "Usage: addip <minutes> <ipaddress>\nUse 0 minutes for permanent\n",
+        ),
+        (
+            "addip 0 x",
+            "Bad filter address: x\nInvalid IP address!\nUsage: addip <minutes> <ipaddress>\nUse 0 minutes for permanent\n",
+        ),
+        ("addip 10 198.51.100.7", ""),
+        ("listip", "IP filter list:\n198. 51.100.  7 : 10.000 min\n"),
+        ("removeip 198.51.100.7", "IP filter removed.\n"),
+        (
+            "removeip 198.51.100.7",
+            "removeip: couldn't find 198.51.100.7.\n",
+        ),
+        ("removeip zzz", "Bad filter address: zzz\n"),
+        ("bannedcfgfile pwned.txt", ""),
+        (
+            "writeid",
+            "Couldn't open pwned.txt (wrong file extension, must be .cfg).\n",
+        ),
+        ("bannedcfgfile ../x.cfg", ""),
+        (
+            "writeid",
+            "Couldn't open ../x.cfg (contains illegal characters).\n",
+        ),
+        ("bannedcfgfile \"\"", ""),
+        (
+            "writeid",
+            "Couldn't open banned config file, no file name specified.\n",
+        ),
+    ] {
+        assert_eq!(out(&mut h, line), said, "{line}");
+    }
+
+    assert_eq!(out(&mut h, &format!("banid 0 #{id_a} kick")), "");
+    h.step(&mut [&mut a, &mut b], 8);
+    assert_eq!(
+        a.state(),
+        &ProbeState::Disconnected("Kicked and banned".to_string())
+    );
+    assert!(
+        prints(&a).contains(
+            &"You have been kicked and banned permanently by the server op.\n".to_string()
+        ),
+        "{:?}",
+        prints(&a)
+    );
+
+    // A new filter drops the players it catches.
+    for n in 0..8 {
+        assert_eq!(out(&mut h, &format!("addip 0 loopback:{n}")), "");
+    }
+    h.step(&mut [&mut b], 8);
+    assert_eq!(
+        b.state(),
+        &ProbeState::Disconnected("Added to banned list".to_string())
+    );
+    assert_eq!(h.server.client_count(), 0);
+}
+
+#[test]
+fn a_clients_tell_and_dropclient_are_the_engines() {
+    let mut h = Harness::new(4);
+    let mut a = joined(&mut h, "Alice", &mut []);
+    let mut b = joined(&mut h, "Bob", &mut [&mut a]);
+    let told = |p: &Probe| -> Vec<String> {
+        p.messages()
+            .iter()
+            .filter_map(|m| match m {
+                SvcMessage::UserMsg {
+                    decoded:
+                        CsUserMsg::SayText {
+                            sender_id: 0, text, ..
+                        },
+                    ..
+                } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    a.send_stringcmd("tell bob not the case of the name");
+    a.send_stringcmd("tell Bob are you there");
+    a.send_stringcmd("showinfo \n");
+    h.step(&mut [&mut a, &mut b], 10);
+    // The name is found whatever its case, and is left out of what was typed.
+    assert_eq!(
+        told(&b),
+        [
+            "Alice TELL:  not the case of the name\n".to_string(),
+            "Alice TELL:  are you there\n".to_string(),
+        ]
+    );
+    assert!(told(&a).is_empty());
+    assert!(h.server.game().server_commands.is_empty());
+
+    // A client's `stat` is the table without the addresses.
+    a.send_stringcmd("stat");
+    h.step(&mut [&mut a, &mut b], 10);
+    let rows = prints(&a);
+    assert!(
+        rows.iter()
+            .any(|line| line.contains("\"Bob\"")
+                && line.ends_with(&format!("\t{}\n", " ".repeat(21))))
+            && rows.contains(&"2 users\n".to_string()),
+        "{rows:?}"
+    );
+
+    b.send_stringcmd("dropclient \n");
+    h.step(&mut [&mut a, &mut b], 10);
+    assert!(
+        prints(&a).contains(&"Bob dropped\n".to_string()),
+        "{:?}",
+        prints(&a)
+    );
+    assert_eq!(
+        b.state(),
+        &ProbeState::Disconnected("Client sent 'drop'".to_string())
+    );
+    assert_eq!(h.server.client_count(), 1);
+}
+
+#[test]
+fn a_listen_servers_console_kicks_in_the_hosts_name() {
+    let mut h = Harness::new(4);
+    h.server.set_listen_server(true);
+    let mut host = joined(&mut h, "Host", &mut []);
+    h.server.game_mut().act(|eng| {
+        eng.create_fake_client("Bot");
+    });
+    h.step(&mut [&mut host], 3);
+    assert_eq!(
+        out(&mut h, "kick Host"),
+        "The local player cannot be kicked!\n"
+    );
+    out(&mut h, "log on");
+    assert_eq!(out(&mut h, "kick Bot"), "");
+    assert!(
+        h.server
+            .logger()
+            .history
+            .iter()
+            .any(|l| l.contains("was kicked by \"Host\"")),
+        "{:?}",
+        h.server.logger().history
+    );
 }
 
 #[test]
@@ -407,77 +815,132 @@ fn server_admin_commands_maps_version_ping_stats_user_serverinfo_localinfo_dropc
     let mut b = joined(&mut h, "Bob", &mut [&mut a]);
     h.step(&mut [&mut a, &mut b], 5);
 
-    let maps_all = out(&mut h, "maps *");
-    assert!(
-        maps_all.contains("de_dust2.bsp")
-            && maps_all.contains("cs_office.bsp")
-            && maps_all.contains("de_inferno.bsp"),
-        "{maps_all}"
+    let header = "-------------\n";
+    assert_eq!(
+        out(&mut h, "maps *"),
+        format!("{header}cs_office.bsp\nde_dust2.bsp\nde_inferno.bsp\n")
     );
-    let maps_de = out(&mut h, "maps de_");
-    assert!(
-        maps_de.contains("de_dust2.bsp") && !maps_de.contains("cs_office"),
-        "{maps_de}"
+    // The start of the file name, not any part of it.
+    assert_eq!(
+        out(&mut h, "maps DE_"),
+        format!("{header}de_dust2.bsp\nde_inferno.bsp\n")
+    );
+    assert_eq!(out(&mut h, "maps office"), header);
+    assert_eq!(
+        out(&mut h, "maps"),
+        "Usage:  maps <substring>\nmaps * for full listing\n"
     );
 
-    let ver = out(&mut h, "version");
-    assert!(ver.contains("Protocol version 48"), "{ver}");
-
-    let ping_out = out(&mut h, "ping");
-    assert!(
-        ping_out.contains("Alice") && ping_out.contains("Bob"),
-        "{ping_out}"
+    let build = h.server.config().build;
+    assert_eq!(
+        out(&mut h, "version"),
+        format!(
+            "Protocol version 48\nExe version 1.1.2.7 (cstrike)\nExe build: 19:06:31 Oct  7 2024 ({build})\n"
+        )
     );
+
+    // Typed at the console these go on to a server, which this one is not connected to.
+    for name in [
+        "ping",
+        "pause",
+        "setpause",
+        "unpause",
+        "tell",
+        "showinfo",
+        "dropclient",
+    ] {
+        assert_eq!(
+            out(&mut h, &format!("{name} 1 x")),
+            format!("Can't \"{name}\", not connected\n")
+        );
+    }
+    assert!(!h.server.is_paused());
+    assert_eq!(h.server.client_count(), 2);
+    assert_eq!(out(&mut h, "fullinfo"), "fullinfo <complete info string>\n");
+    assert_eq!(out(&mut h, "heartbeat"), "");
+    assert_eq!(out(&mut h, "echo a  \"b c\""), "a b c \n");
 
     let stats_out = out(&mut h, "stats");
     assert!(
         stats_out.contains("CPU") && stats_out.contains("FPS"),
         "{stats_out}"
     );
-    assert_eq!(out(&mut h, "stat"), stats_out);
+    let stat_out = out(&mut h, "stat");
+    let columns = "# \tname     \tuserid \tuniqueid            \tfrag\ttime    \tping\tloss\tadr                  \n";
+    assert!(stat_out.contains(columns), "{stat_out:?}");
+    let ids = [0, 1].map(|s| h.server.client_userid(s).unwrap());
+    let row = format!(
+        "1 \t\"Alice\"  \t{:<7}\tVALVE_ID_LOOPBACK   \t0   \t00:",
+        ids[0]
+    );
+    assert!(stat_out.contains(&row), "{stat_out:?}");
+    assert!(
+        stat_out.ends_with("\tloopback             \n2 users\n"),
+        "{stat_out:?}"
+    );
 
-    let user_out = out(&mut h, "user 1");
-    assert!(user_out.contains("Alice"), "{user_out}");
+    assert_eq!(
+        out(&mut h, "users"),
+        format!(
+            "userid : uniqueid : name\n------ : ---------: ----\n\
+             {:>6} : VALVE_ID_LOOPBACK : Alice\n{:>6} : VALVE_ID_LOOPBACK : Bob\n2 users\n",
+            ids[0], ids[1]
+        )
+    );
+    assert_eq!(out(&mut h, "user"), "Usage: user <username / userid>\n");
+    assert_eq!(out(&mut h, "user alice"), "User not in server.\n");
+    let user_out = out(&mut h, &format!("user {}", ids[0]));
+    assert!(
+        user_out.contains("name                Alice\n"),
+        "{user_out}"
+    );
+    assert_eq!(out(&mut h, "user Alice"), user_out);
 
     let sinfo = out(&mut h, "serverinfo");
-    assert!(
-        sinfo.contains("sv_cheats") && sinfo.contains("sv_gravity"),
-        "{sinfo}"
-    );
+    assert!(sinfo.starts_with("Server info settings:\n"), "{sinfo}");
+    assert!(sinfo.contains("\nsv_cheats           0\n"), "{sinfo}");
 
+    assert_eq!(out(&mut h, "localinfo"), "Local info settings:\n");
     assert_eq!(out(&mut h, "localinfo nextmap de_nuke"), "");
-    let linfo = out(&mut h, "localinfo");
-    assert!(
-        linfo.contains("nextmap") && linfo.contains("de_nuke"),
-        "{linfo}"
+    assert_eq!(
+        out(&mut h, "localinfo"),
+        "Local info settings:\nnextmap             de_nuke\n"
     );
+    assert_eq!(
+        out(&mut h, "localinfo nextmap"),
+        "usage: localinfo [ <key> <value> ]\n"
+    );
+    assert_eq!(
+        out(&mut h, "setmaster"),
+        "Usage:\nSetmaster <enable | disable>\n"
+    );
+    assert_eq!(out(&mut h, "setmaster disable"), "");
 
-    let showinfo = out(&mut h, "showinfo nextmap");
-    assert!(showinfo.contains("de_nuke"), "{showinfo}");
-
-    out(&mut h, "setpause");
-    assert!(h.server.is_paused());
-    out(&mut h, "unpause");
-    assert!(!h.server.is_paused());
+    // A client's own `ping`, and a `kick` from the computer the server runs on.
+    a.clear_messages();
+    a.send_stringcmd("ping \n");
+    h.step(&mut [&mut a, &mut b], 8);
+    assert!(prints(&a).contains(&"Client ping times:\n".to_string()));
+    assert!(
+        prints(&a).iter().any(|t| t.ends_with(" Bob\n")),
+        "{:?}",
+        prints(&a)
+    );
 
     assert!(
         out(&mut h, "resetrcon").contains("RCON"),
         "resetrcon output"
     );
 
-    a.clear_messages();
-    let _ = out(&mut h, "tell 1 \"secret ping\"");
-    h.step(&mut [&mut a, &mut b], 8);
-    assert!(prints(&a).iter().any(|t| t.contains("secret ping")));
-
     match h.server.console_command("changelevel2 de_dust2") {
         ConsoleOutcome::ChangeLevel(m) => assert_eq!(m, "de_dust2"),
         other => panic!("expected ChangeLevel, got {other:?}"),
     }
 
-    let drop_out = out(&mut h, "dropclient 2");
-    assert!(drop_out.contains("Dropped client in slot 2"), "{drop_out}");
-    h.step(&mut [&mut a, &mut b], 3);
+    a.send_stringcmd("kick Bob");
+    h.step(&mut [&mut a, &mut b], 8);
+    assert_eq!(b.state(), &ProbeState::Disconnected("Kicked".to_string()));
+    assert!(prints(&b).contains(&"Kicked by Alice\n".to_string()));
     assert_eq!(h.server.client_count(), 1);
 }
 

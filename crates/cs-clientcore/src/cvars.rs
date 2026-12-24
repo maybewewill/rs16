@@ -62,7 +62,7 @@ pub fn parse_float(text: &str) -> f32 {
 
 /// The viewer's settings the connection (or a demo's player) works with besides the userinfo: a
 /// client's shell copies these to it whenever they change.
-pub const MIRRORED_CVARS: [&str; 34] = [
+pub const MIRRORED_CVARS: [&str; 37] = [
     "voice_modenable",
     "voice_loopback",
     "cl_cmdrate",
@@ -81,6 +81,9 @@ pub const MIRRORED_CVARS: [&str; 34] = [
     "cl_allowupload",
     "cl_shadows",
     "cl_waterdist",
+    "scr_ofsx",
+    "scr_ofsy",
+    "scr_ofsz",
     "cl_vsmoothing",
     "cl_chasedist",
     "spec_autodirector_internal",
@@ -170,6 +173,9 @@ impl ClientCvars {
             ("cl_shadows", "1", CVAR_ARCHIVE),
             // `client.dll` `V_Init`: read by the view set-up.
             ("cl_waterdist", "4", 0),
+            ("scr_ofsx", "0", 0),
+            ("scr_ofsy", "0", 0),
+            ("scr_ofsz", "0", 0),
             ("cl_vsmoothing", "0.05", 0),
             ("cl_chasedist", "112", 0),
             ("spec_autodirector_internal", "1", CVAR_ARCHIVE),

@@ -1307,6 +1307,8 @@ struct ViewCvarSnapshot {
     spec_xray: bool,
     cl_waterdist: f32,
     cl_vsmoothing: f32,
+    /// `scr_ofsx`, `scr_ofsy`, `scr_ofsz`.
+    scr_ofs: Vec3,
     cl_chasedist: f32,
     /// `spec_autodirector_internal`: the auto director places the chase camera.
     director: bool,
@@ -1322,6 +1324,7 @@ impl Default for ViewCvarSnapshot {
             spec_xray: false,
             cl_waterdist: 4.0,
             cl_vsmoothing: 0.05,
+            scr_ofs: Vec3::ZERO,
             cl_chasedist: crate::chase_camera::DEFAULT_CHASE_DISTANCE,
             director: true,
         }
@@ -1339,6 +1342,11 @@ impl ViewCvarSnapshot {
                 spec_xray: c.float("spec_xray") != 0.0,
                 cl_waterdist: c.float("cl_waterdist"),
                 cl_vsmoothing: c.float("cl_vsmoothing"),
+                scr_ofs: Vec3::new(
+                    c.float("scr_ofsx"),
+                    c.float("scr_ofsy"),
+                    c.float("scr_ofsz"),
+                ),
                 cl_chasedist: c.float("cl_chasedist"),
                 director: c.float("spec_autodirector_internal") != 0.0,
             },
@@ -2811,6 +2819,7 @@ impl ViewBuilder {
             cl_waterdist: cvars.cl_waterdist,
             cl_vsmoothing: cvars.cl_vsmoothing,
             idle_scale: 0.0,
+            view_ofs: cvars.scr_ofs,
         };
         let no_contents = |_: Vec3| CONTENTS_EMPTY;
         let mut refdef_input = RefdefInput {

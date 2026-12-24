@@ -119,7 +119,7 @@ fn password_and_ip_ban_reject_connecting_client() {
 }
 
 #[test]
-fn pause_freezes_sv_time_and_status_full_users_work() {
+fn pause_freezes_sv_time_and_status_users_work() {
     let mut h = Harness::new(4);
     let mut a = h.add_probe("Alice");
     for _ in 0..200 {
@@ -131,10 +131,8 @@ fn pause_freezes_sv_time_and_status_full_users_work() {
     assert_eq!(a.state(), &ProbeState::InGame);
 
     h.server.console_command("pausable 1");
-    assert_eq!(
-        h.server.console_command("pause"),
-        ConsoleOutcome::Output("Server paused\n".into())
-    );
+    a.send_stringcmd("pause");
+    h.step(&mut [&mut a], 8);
     assert!(h.server.is_paused());
     h.step(&mut [&mut a], 15);
     assert!(
@@ -161,16 +159,15 @@ fn pause_freezes_sv_time_and_status_full_users_work() {
         "paused sv_time advanced: {t0} -> {t1}"
     );
 
-    assert_eq!(
-        h.server.console_command("pause"),
-        ConsoleOutcome::Output("Server unpaused\n".into())
-    );
+    a.send_stringcmd("pause");
+    h.step(&mut [&mut a], 8);
+    assert!(!h.server.is_paused());
     let users_out = match h.server.console_command("users") {
         ConsoleOutcome::Output(s) => s,
         _ => panic!(),
     };
     assert!(users_out.contains("Alice"));
-    let full_out = match h.server.console_command("status full") {
+    let full_out = match h.server.console_command("status") {
         ConsoleOutcome::Output(s) => s,
         _ => panic!(),
     };

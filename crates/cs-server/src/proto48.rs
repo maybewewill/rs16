@@ -2271,6 +2271,9 @@ fn serve<G: GameDll + 'static>(
     };
     let mut server = new_server_with_cvars(cfg, map, game, vfs, &opts.initial_cvars);
     server.set_voice_bridge(Box::new(crate::voice_bridge::ServerVoiceBridge::new()));
+    if !udp_addr.ip().is_unspecified() {
+        server.set_net_address(udp_addr);
+    }
     apply_cli_options(&mut server, opts);
     info!(
         addr = %udp_addr,
@@ -2469,7 +2472,8 @@ mod tests {
         match server.console_command("status") {
             ConsoleOutcome::Output(text) => text
                 .lines()
-                .find_map(|l| l.strip_prefix("map: "))
+                .find_map(|l| l.strip_prefix("map     :  "))
+                .and_then(|l| l.split(" at:").next())
                 .unwrap_or_default()
                 .to_string(),
             _ => String::new(),
@@ -3037,7 +3041,7 @@ mod tests {
         );
         let rcon_resp = String::from_utf8(tcp_http_request(http_addr, &rcon_req)).unwrap();
         assert!(rcon_resp.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(rcon_resp.contains("hostname: Phase13 Admin Test"));
+        assert!(rcon_resp.contains("hostname:  Phase13 Admin Test"));
 
         let replay_raw = tcp_http_request(
             http_addr,

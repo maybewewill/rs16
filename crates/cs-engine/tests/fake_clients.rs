@@ -429,21 +429,19 @@ fn real_clients_unchanged() {
     );
     assert!(a.entities().contains_key(&(u16::from(bot) + 1)));
 
-    // `status` lists the bot as `BOT` and the client as before.
+    // `status` lists the bot as `BOT`, without an address, and the client as before.
     let status = console(&mut h, "status");
     let lines: Vec<&str> = status.lines().collect();
-    assert_eq!(lines.len(), 4, "{status}");
+    assert_eq!(lines.len(), 10, "{status}");
+    assert!(lines[4].starts_with("players :  2 active"), "{status}");
+    assert!(lines[7].starts_with("# 1  \"Alice\" "), "{status}");
     assert!(
-        lines[2].starts_with("1 ") && lines[2].contains("\"Alice\"") && lines[2].contains("ms "),
-        "{status}"
-    );
-    assert!(
-        lines[3].starts_with("2 ") && lines[3].ends_with("\"Bot\" active 0ms BOT"),
+        lines[8].starts_with("# 2    \"Bot\" ") && lines[8].contains(" BOT   0 00:"),
         "{status}"
     );
 
     // `kick` finds a bot by name.
-    assert!(console(&mut h, "kick Bot gone").starts_with("Kicked \"Bot\""));
+    assert_eq!(console(&mut h, "kick Bot gone"), "");
     assert_eq!(h.server.client_state(bot), ClientState::Free);
     spawn_bot(&mut h, "Bot");
 

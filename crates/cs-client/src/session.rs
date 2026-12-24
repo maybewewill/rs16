@@ -242,6 +242,21 @@ impl Session {
         with_conn_mut!(self, c => c.start_recording_with_track(game_dir, cd_track), else ());
     }
 
+    /// The counts of `cl_messages`.
+    pub fn message_load(&self) -> cs_proto48::messages::MessageLoad {
+        with_conn!(self, c => c.parse_context().load.clone(), else Default::default())
+    }
+
+    /// Where the player's own entity is and how it is turned.
+    pub fn own_entity(&self) -> Option<(Vec3, Vec3)> {
+        with_conn!(self, c => c.own_entity(), else None)
+    }
+
+    /// A key of the userinfo the next `connect` sends, the engine's own (`*hltv`) included.
+    pub fn set_userinfo(&mut self, key: &str, value: &str) {
+        with_conn_mut!(self, c => c.set_userinfo(key, value), else ());
+    }
+
     /// The commands of the client DLL that ran in the shell, for a running recording.
     pub fn note_client_commands(&mut self, names: Vec<String>) {
         with_conn_mut!(self, c => names.into_iter().for_each(|n| c.note_client_command(n)), else ());

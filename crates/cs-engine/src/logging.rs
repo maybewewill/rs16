@@ -55,7 +55,10 @@ fn system_unix_secs() -> f64 {
 #[derive(Debug)]
 pub struct ServerLogger {
     pub enabled: bool,
+    /// The list of `logaddress_add`.
     pub addresses: Vec<PeerAddr>,
+    /// The one address of `logaddress`, which the list does not touch.
+    pub address: Option<PeerAddr>,
     pending_udp: Vec<String>,
     pub history: VecDeque<String>,
     /// Optional fixed Unix epoch base (seconds) used for deterministic tests or `wasm32` hosts.
@@ -73,6 +76,7 @@ impl Default for ServerLogger {
         Self {
             enabled: false,
             addresses: Vec::new(),
+            address: None,
             pending_udp: Vec::new(),
             history: VecDeque::new(),
             unix_clock_base: None,
@@ -249,14 +253,13 @@ impl ServerLogger {
         {
             let _ = writeln!(file, "{line}");
         }
-        if !self.addresses.is_empty() {
+        if self.address.is_some() || !self.addresses.is_empty() {
             self.pending_udp.push(line);
         }
     }
 
     pub fn set_single_address(&mut self, addr: PeerAddr) {
-        self.addresses.clear();
-        self.addresses.push(addr);
+        self.address = Some(addr);
     }
 
     pub fn add_address(&mut self, addr: PeerAddr) -> bool {
@@ -275,17 +278,15 @@ impl ServerLogger {
 
     pub fn clear_addresses(&mut self) {
         self.addresses.clear();
+        self.address = None;
     }
 
     /// Flushes queued log lines to every configured `logaddress` UDP target.
     pub fn flush(&mut self, net: &mut dyn PacketTransport) {
-        if self.pending_udp.is_empty() || self.addresses.is_empty() {
-            self.pending_udp.clear();
-            return;
-        }
         for line in std::mem::take(&mut self.pending_udp) {
             let pkt = encode_log_packet(&line);
-            for &addr in &self.addresses {
+            // The one address first, then the list (hw.dll `0x10203f50`).
+            for &addr in self.address.iter().chain(&self.addresses) {
                 let _ = net.send(addr, &pkt);
             }
         }

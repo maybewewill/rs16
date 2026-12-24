@@ -707,6 +707,22 @@ pub struct SvcParseContext {
     /// copies of the context share it.
     pub entity_frames: BTreeMap<u8, Arc<EntityRecords>>,
     pub last_incoming_seq: u8,
+    /// What `cl_messages` counts.
+    pub load: MessageLoad,
+}
+
+/// Messages and bytes per `svc_*` number; [`MessageLoad::USER`] is all user messages together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageLoad(pub [(u32, u32); 64]);
+
+impl MessageLoad {
+    pub const USER: usize = 63;
+}
+
+impl Default for MessageLoad {
+    fn default() -> Self {
+        Self([(0, 0); 64])
+    }
 }
 
 impl SvcParseContext {
@@ -751,6 +767,7 @@ fn parse_svc_into(
     let mut r = MsgReader::new(data);
 
     while r.remaining() > 0 {
+        let start = r.pos();
         let op = r.read_u8()?;
         let msg = if op >= USERMSG_BASE_ID {
             let desc = ctx
@@ -776,6 +793,9 @@ fn parse_svc_into(
         } else {
             parse_one_svc(op, &mut r, ctx)?
         };
+        let entry = &mut ctx.load.0[usize::from(op).min(MessageLoad::USER)];
+        entry.0 = entry.0.wrapping_add(1);
+        entry.1 = entry.1.wrapping_add((r.pos() - start) as u32);
         out.push(msg);
     }
 

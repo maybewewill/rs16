@@ -2,6 +2,7 @@
 #include <amxmodx>
 #include <amxmisc>
 #include <cstrike>
+#include <csx>
 #include <engine>
 #include <fakemeta>
 #include <fakemeta_util>
@@ -55,6 +56,23 @@ public bad_player() {
 
 public bad_c4() {
 	cs_get_c4_explode_time(find_ent_by_class(0, "info_target"))
+	g_after = true
+}
+
+public bad_weapon() {
+	new name[8]
+	xmod_get_wpnname(xmod_get_maxweapons(), name, charsmax(name))
+	g_after = true
+}
+
+// `stats_logging` and `statsx` ask for every number below the highest.
+public all_weapons() {
+	new stats[STATSX_MAX_STATS], hits[MAX_BODYHITS], name[32]
+	for (new i = 1; i < xmod_get_maxweapons(); i++) {
+		get_user_wstats(1, i, stats, hits)
+		xmod_get_wpnname(i, name, charsmax(name))
+		xmod_is_melee_wpn(i)
+	}
 	g_after = true
 }
 
@@ -447,6 +465,8 @@ public cmd_player() {
 	cs_set_user_team(1, CS_TEAM_CT, CS_CT_SAS)
 	check(cs_get_user_team(1, model) == CS_TEAM_CT && model == CS_CT_SAS, "cs_set_user_team with a model")
 
+	check(!fails("all_weapons"), "every weapon number")
+	check(fails("bad_weapon"), "a weapon number too high")
 	report("player")
 }
 

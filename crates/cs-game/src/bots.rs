@@ -2782,13 +2782,12 @@ fn bot_speak(
     else {
         return false;
     };
-    crate::hud_misc::radio_with_place(
+    crate::hud_misc::radio_with_pitch(
         g,
         eng,
         slot,
         &file,
         "",
-        None,
         i16::try_from(pitch).unwrap_or(PITCH_NORM as i16),
         false,
     );
@@ -2890,13 +2889,12 @@ fn dispatch_bot_radio(
     if !spoke
         && let Some((sentence, text)) = crate::hud_misc::radio_payload(out_radio.message.alias())
     {
-        crate::hud_misc::radio_with_place(
+        crate::hud_misc::radio_with_pitch(
             g,
             eng,
             slot,
             sentence,
             text,
-            out_radio.place_name.as_deref(),
             i16::try_from(pitch).unwrap_or(PITCH_NORM as i16),
             true,
         );

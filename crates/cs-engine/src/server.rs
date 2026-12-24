@@ -171,6 +171,8 @@ pub struct Server<G: GameDll> {
     pub(crate) exec_depth: u8,
     /// A listen server re-runs `lservercfgfile` on every map change.
     pub(crate) listen_server: bool,
+    /// The address players connect to, as `status` prints it; `loopback` without one.
+    pub(crate) net_address: Option<std::net::SocketAddr>,
     pub(crate) consistency_rules: BTreeMap<String, crate::downloads::ConsistencyRule>,
     /// [`consistency_rules`](Self::consistency_rules) and what the game forced on this map
     /// (`SV_TransferConsistencyInfo`), by the `spawn_count` it was made for.
@@ -494,6 +496,7 @@ impl<G: GameDll> Server<G> {
             file_provider: assets.file_provider,
             exec_depth: 0,
             listen_server: assets.listen_server,
+            net_address: None,
             consistency_rules: BTreeMap::new(),
             map_consistency_rules: None,
             customizations: crate::downloads::CustomizationStore::default(),
@@ -580,6 +583,11 @@ impl<G: GameDll> Server<G> {
             PeerAddr::Udp(sa) => Some(crate::bans::normalize_ip(sa.ip())),
             _ => self.peer_ips.get(addr).map(|(ip, _)| *ip),
         }
+    }
+
+    /// The address the server's socket is bound to, for `status`.
+    pub fn set_net_address(&mut self, address: std::net::SocketAddr) {
+        self.net_address = Some(address);
     }
 
     /// Sets the list of available map names returned by the `maps` console command.
@@ -1984,7 +1992,10 @@ impl<G: GameDll> Server<G> {
                 }
             }
             ("dlfile", _) => self.handle_dlfile(slot, &argv),
-            ("disconnect" | "dropclient", _) => self.release_slot(slot, None),
+            ("disconnect", _) => self.release_slot(slot, None),
+            // `Host_Drop_f` (hw.dll `0x102099d0`), which the original's client also sends as it
+            // leaves.
+            ("dropclient", _) => self.client_drop(slot),
             // `vban` is the game's command when it keeps the voice masks (`CVoiceGameMgr::
             // ClientCommand`), the engine's own mute otherwise.
             ("vban", _) if !self.game.manages_voice() => {
@@ -2007,6 +2018,19 @@ impl<G: GameDll> Server<G> {
             ("pause", _) => self.client_pause(slot),
             ("setpause", _) => self.client_set_pause(slot, true),
             ("unpause", _) => self.client_set_pause(slot, false),
+            // `status` is the engine's for a client too (hw.dll `0x101cff00`).
+            ("status", _) => self.client_status(slot, &argv[1..]),
+            ("ping", _) => self.client_ping(slot),
+            ("stat", _) => self.client_stat(slot, &argv[1..]),
+            ("tell", _) => self.client_tell(slot, crate::console::raw_args(line), &argv[1..]),
+            // `Host_ShowInfo_f` (hw.dll `0x1021ea20`) prints on the server's console, so the
+            // client gets nothing and the game never sees it.
+            ("showinfo", _) => {}
+            // What a refused or mistyped `kick` prints for the server stays there.
+            ("kick", _) => {
+                let raw = crate::console::raw_args(line);
+                self.kick_command(&argv[1..], raw, Some(usize::from(slot)));
+            }
             // An HLTV proxy cannot reach the game's commands (`jointeam`, `joinclass`, `buy`,
             // `say`, ...): it is an observer that only takes part in the protocol.
             _ if self.is_proxy(slot) => {}

@@ -26,12 +26,12 @@ pub(crate) fn command(line: &str, hud: &mut HudState, files: &dyn ResourceFiles)
     let name = line.split_ascii_whitespace().next().unwrap_or("");
     let (sent, file, first, later, skip) = if name.eq_ignore_ascii_case("autobuy") {
         let sent = &mut hud.autobuy_list_sent;
-        (sent, "autobuy.txt", "cl_setautobuy", "cl_autobuy", None)
+        (sent, "autobuy.txt", "cl_setautobuy", "cl_autobuy \n", None)
     } else if name.eq_ignore_ascii_case("rebuy") {
         // `ExtraCash` stands in old files and means nothing to a server.
         let sent = &mut hud.rebuy_list_sent;
         let skip = Some("ExtraCash");
-        (sent, "rebuy.txt", "cl_setrebuy", "cl_rebuy", skip)
+        (sent, "rebuy.txt", "cl_setrebuy", "cl_rebuy \n", skip)
     } else {
         return QuickBuy::Other;
     };
@@ -129,16 +129,16 @@ mod tests {
     fn the_list_goes_out_once_after_every_init_hud() {
         let files = Lists(Some("// names\r\nm4a1 ak47\r\n\tvest // armour\r\n"));
         let mut hud = HudState::default();
-        assert_eq!(command("autobuy", &mut hud, &files), send("cl_autobuy"));
+        assert_eq!(command("autobuy", &mut hud, &files), send("cl_autobuy \n"));
         for _ in 0..2 {
             init_hud(&mut hud);
             let list = send("cl_setautobuy \"m4a1 ak47 vest\"");
             assert_eq!(command("AutoBuy now", &mut hud, &files), list);
-            assert_eq!(command("autobuy", &mut hud, &files), send("cl_autobuy"));
+            assert_eq!(command("autobuy", &mut hud, &files), send("cl_autobuy \n"));
             // The two lists are counted apart.
             let list = send("cl_setrebuy \"m4a1 ak47 vest\"");
             assert_eq!(command("rebuy", &mut hud, &files), list);
-            assert_eq!(command("rebuy\n", &mut hud, &files), send("cl_rebuy"));
+            assert_eq!(command("rebuy\n", &mut hud, &files), send("cl_rebuy \n"));
         }
         assert_eq!(command("rebuys", &mut hud, &files), QuickBuy::Other);
         assert_eq!(command("", &mut hud, &files), QuickBuy::Other);
@@ -151,7 +151,7 @@ mod tests {
             init_hud(&mut hud);
             let out = command(name, &mut hud, &Lists(text));
             let later = command(name, &mut hud, &Lists(text));
-            assert_eq!(later, send(&format!("cl_{name}")));
+            assert_eq!(later, send(&format!("cl_{name} \n")));
             out
         };
         assert_eq!(first("autobuy", None), QuickBuy::NoList);

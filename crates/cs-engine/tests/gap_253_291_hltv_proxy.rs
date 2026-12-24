@@ -152,7 +152,8 @@ fn gap_253_banid_by_userid_of_a_proxy_bans_the_address_id() {
     run(&mut h, &mut [&mut proxy], 200);
     // `banid 0 #<userid>` bans the address-derived id, so the proxy slot cannot be used to
     // hide a banned address behind a shared string.
-    let ConsoleOutcome::Output(out) = h.server.console_command("banid 0 #1") else {
+    h.server.console_command("banid 0 #1");
+    let ConsoleOutcome::Output(out) = h.server.console_command("listid") else {
         panic!();
     };
     assert!(out.contains("VALVE_ID_LOOPBACK"), "{out}");

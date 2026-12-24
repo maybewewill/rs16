@@ -25,12 +25,16 @@ pub struct IpBan {
     pub ipv4_net: Option<(u32, u32)>,
     pub ipv6_net: Option<(u128, u128)>,
     pub expires_at: Option<f64>,
+    /// The length the ban was given, which `listip` prints; 0 is for good.
+    pub minutes: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct IdBan {
     pub auth_id: String,
     pub expires_at: Option<f64>,
+    /// The length the ban was given, which `listid` prints; 0 is for good.
+    pub minutes: f64,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -144,8 +148,10 @@ impl BanList {
         };
         if let Some(existing) = self.ip_bans.iter_mut().find(|b| b.pattern == pat) {
             existing.expires_at = expires_at;
+            existing.minutes = minutes;
         } else {
             self.ip_bans.push(IpBan {
+                minutes,
                 pattern: pat.to_string(),
                 ipv4_net,
                 ipv6_net,
@@ -206,18 +212,27 @@ impl BanList {
         self.ip_bans.iter().any(|ban| ban.pattern == peer_str)
     }
 
+    /// What `listip` prints (hw.dll `0x1020bc60`).
     pub fn list_ip(&mut self, now: f64) -> String {
         self.prune(now);
         if self.ip_bans.is_empty() {
             return "IP filter list: empty\n".to_string();
         }
-        let mut out = format!("IP filter list ({}):\n", self.ip_bans.len());
-        for (i, b) in self.ip_bans.iter().enumerate() {
-            let mins = match b.expires_at {
-                Some(until) => format!("{:.2} min", ((until - now) / 60.0).max(0.0)),
-                None => "permanent".to_string(),
-            };
-            out.push_str(&format!("{}: {} : {}\n", i + 1, b.pattern, mins));
+        let mut out = String::from("IP filter list:\n");
+        for b in &self.ip_bans {
+            // An IPv6 or peer-label pattern has no four numbers to print.
+            let address = b.ipv4_net.map_or_else(
+                || b.pattern.clone(),
+                |(net, _)| {
+                    let [a, b, c, d] = net.to_be_bytes();
+                    format!("{a:>3}.{b:>3}.{c:>3}.{d:>3}")
+                },
+            );
+            if b.expires_at.is_some() {
+                out.push_str(&format!("{address} : {:.3} min\n", b.minutes));
+            } else {
+                out.push_str(&format!("{address} : permanent\n"));
+            }
         }
         out
     }
@@ -230,7 +245,7 @@ impl BanList {
             if b.expires_at.is_some() {
                 continue;
             }
-            out.push_str(&format!("addip 0.00 {}\n", b.pattern));
+            out.push_str(&format!("addip 0.0 {}\n", b.pattern));
         }
         out
     }
@@ -257,8 +272,10 @@ impl BanList {
             .find(|b| b.auth_id.eq_ignore_ascii_case(id))
         {
             existing.expires_at = expires_at;
+            existing.minutes = minutes;
         } else {
             self.id_bans.push(IdBan {
+                minutes,
                 auth_id: id.to_string(),
                 expires_at,
             });
@@ -283,20 +300,29 @@ impl BanList {
             .any(|b| b.auth_id.eq_ignore_ascii_case(auth_id))
     }
 
+    /// What `listid` prints (hw.dll `0x1020bd20`).
     pub fn list_id(&mut self, now: f64) -> String {
         self.prune(now);
         if self.id_bans.is_empty() {
-            return "ID filter list: empty\n".to_string();
+            return "UserID filter list: empty\n".to_string();
         }
-        let mut out = format!("ID filter list ({}):\n", self.id_bans.len());
+        let mut out = format!("UserID filter list: {} entries\n", self.id_bans.len());
         for (i, b) in self.id_bans.iter().enumerate() {
-            let mins = match b.expires_at {
-                Some(until) => format!("{:.2} min", ((until - now) / 60.0).max(0.0)),
-                None => "permanent".to_string(),
-            };
-            out.push_str(&format!("{}: {} : {}\n", i + 1, b.auth_id, mins));
+            if b.expires_at.is_some() {
+                out.push_str(&format!("{} {} : {:.3} min\n", i + 1, b.auth_id, b.minutes));
+            } else {
+                out.push_str(&format!("{} {} : permanent\n", i + 1, b.auth_id));
+            }
         }
         out
+    }
+
+    /// Takes the `number`-th ban of `listid` (from 1) off the list and names it.
+    pub fn remove_id_at(&mut self, number: usize) -> Option<String> {
+        let at = number
+            .checked_sub(1)
+            .filter(|&at| at < self.id_bans.len())?;
+        Some(self.id_bans.remove(at).auth_id)
     }
 
     pub fn write_id_cfg(&mut self, now: f64) -> String {
@@ -307,7 +333,7 @@ impl BanList {
             if b.expires_at.is_some() {
                 continue;
             }
-            out.push_str(&format!("banid 0.00 {}\n", b.auth_id));
+            out.push_str(&format!("banid 0.0 {}\n", b.auth_id));
         }
         out
     }
@@ -455,7 +481,7 @@ mod tests {
         bans.add_id(0.0, "STEAM_0:1:4242", 0.0).unwrap();
         assert!(bans.is_id_banned("steam_0:1:4242", 10.0));
         let cfg = bans.write_id_cfg(10.0);
-        assert!(cfg.contains("banid 0.00 STEAM_0:1:4242"));
+        assert!(cfg.contains("banid 0.0 STEAM_0:1:4242"));
         assert!(bans.remove_id("STEAM_0:1:4242"));
         assert!(!bans.is_id_banned("STEAM_0:1:4242", 10.0));
     }

@@ -607,7 +607,7 @@ fn gap_038_real_log_timestamps_mp_logfile_disk_files_and_writeid_writeip() {
     assert!(wid.contains("Writing banned.cfg."), "got: {wid:?}");
     let banned_cfg = std::fs::read_to_string(root.join("banned.cfg")).unwrap();
     assert!(
-        banned_cfg.contains("banid 0.00 STEAM_0:0:12345"),
+        banned_cfg.contains("banid 0.0 STEAM_0:0:12345"),
         "{banned_cfg:?}"
     );
     assert!(
@@ -622,7 +622,7 @@ fn gap_038_real_log_timestamps_mp_logfile_disk_files_and_writeid_writeip() {
     assert!(wip.contains("Writing listip.cfg."), "got: {wip:?}");
     let listip_cfg = std::fs::read_to_string(root.join("listip.cfg")).unwrap();
     assert!(
-        listip_cfg.contains("addip 0.00 198.51.100.42"),
+        listip_cfg.contains("addip 0.0 198.51.100.42"),
         "{listip_cfg:?}"
     );
     assert!(
@@ -1129,7 +1129,7 @@ fn gap_295_console_semicolon_split_comments_quotes_and_rcon_unquoted_password() 
         "My; CS // 1.6",
         "semicolons and // inside quotes must be preserved"
     );
-    assert!(combined.contains("done\n"), "got: {combined:?}");
+    assert!(combined.contains("done \n"), "got: {combined:?}");
 
     // Unquoted RCON password must preserve quotes in the trailing command (`swds.dll:0x1020b1bf`).
     let raw_unquoted = b"\xff\xff\xff\xffrcon 12345 secret hostname \"My CS 1.6 Server\"\n";

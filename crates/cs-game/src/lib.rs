@@ -1443,6 +1443,11 @@ impl GameDll for CsGame {
         player::disconnect(&mut self.state, eng, slot);
     }
 
+    fn client_frags(&self, slot: u8) -> i32 {
+        let player = self.state.players.get(usize::from(slot));
+        player.and_then(Option::as_ref).map_or(0, |p| p.frags)
+    }
+
     fn client_command(&mut self, eng: &mut EngineApi<'_>, slot: u8, argv: &[String]) {
         // `g_VoiceGameMgr.ClientCommand`: `vban` and `VModEnable`.
         if voice::client_command(&mut self.state, eng, slot, argv) {

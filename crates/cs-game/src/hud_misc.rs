@@ -453,27 +453,27 @@ pub(crate) fn radio(
     msg_id: &str,
     msg_verbose: &str,
 ) {
-    radio_with_place(
+    radio_with_pitch(
         g,
         eng,
         slot,
         msg_id,
         msg_verbose,
-        None,
         i16::from(PITCH_NORM),
         true,
     );
 }
 
-/// Location-aware `CBasePlayer::Radio` used by Condition Zero / ZBot (`#Game_radio_location`).
+/// `CBasePlayer::Radio` (mp.dll `0x1009D140`). With the bot phrases of Condition Zero loaded the
+/// original names the speaker's place (`#Game_radio_location`); Counter-Strike has neither the
+/// phrases nor that text, and its client would print the bare key, so the place is left out.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn radio_with_place(
+pub(crate) fn radio_with_pitch(
     g: &GameState,
     eng: &mut EngineApi<'_>,
     slot: u8,
     msg_id: &str,
     msg_verbose: &str,
-    place: Option<&str>,
     pitch: i16,
     icon: bool,
 ) {
@@ -545,23 +545,13 @@ pub(crate) fn radio_with_place(
             },
         );
         if !msg_verbose.is_empty() {
-            if let Some(place_name) = place.filter(|p| !p.is_empty()) {
-                crate::chat::client_print(
-                    eng,
-                    i as u8,
-                    HUD_PRINTRADIO,
-                    &sender_text,
-                    &["#Game_radio_location", &name, place_name, msg_verbose],
-                );
-            } else {
-                crate::chat::client_print(
-                    eng,
-                    i as u8,
-                    HUD_PRINTRADIO,
-                    &sender_text,
-                    &["#Game_radio", &name, msg_verbose],
-                );
-            }
+            crate::chat::client_print(
+                eng,
+                i as u8,
+                HUD_PRINTRADIO,
+                &sender_text,
+                &["#Game_radio", &name, msg_verbose],
+            );
         }
         // `if (a5)` of mp.dll `0x1009D140`: the radio icon over the speaker's head. A bot's
         // `BotStatement::Update` (`0x1001D970`) calls it with 0.

@@ -806,17 +806,15 @@ pub fn emit_vfx(eng: &mut EngineApi<'_>, op: &VfxOp) {
 // Classic CS 1.6 HUD / DHUD / MOTD / Screen Effects Helpers
 // ---------------------------------------------------------------------------
 
+/// `FixedSigned16` of the SDK: the fraction is cut off and the value kept in range. -1, the
+/// middle of the screen, is -8192 on the wire.
 fn fixed_signed_16(val: f32, scale: f32) -> i16 {
-    if val < 0.0 && (val - (-1.0)).abs() < 0.001 {
-        return -1;
-    }
-    (val * scale)
-        .round()
-        .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+    (val * scale) as i16
 }
 
+/// `FixedUnsigned16` of the SDK.
 fn fixed_unsigned_16(val: f32, scale: f32) -> u16 {
-    (val * scale).round().clamp(0.0, f32::from(u16::MAX)) as u16
+    (val * scale) as u16
 }
 
 /// Sends a classic GoldSrc `TE_TEXTMESSAGE` HUD message (`channels 0..=4`).

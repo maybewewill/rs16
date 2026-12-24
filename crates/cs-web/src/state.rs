@@ -67,6 +67,7 @@ use cs_client::ui::{
     draw_showspeed, draw_top_left_console_overlays, should_draw_dynamic_crosshair,
 };
 use cs_client::view::{FrameView, MapFxWorld, ViewBuilder, ViewInputs};
+use cs_clientcore::commands::{engine_forward, goes_to_server, join_command};
 use cs_clientcore::cvars::sort_userinfo;
 use cs_clientcore::hud::{DeathNotice, HudClientData, HudState, VguiMenuState};
 use cs_clientcore::sound::{PITCH_NORM, SoundStart};
@@ -492,6 +493,8 @@ pub struct WebClientState {
     pub available_maps: Vec<String>,
     pub vgui_rt: VguiRuntime,
     pub menu_ui: MainMenuUi,
+    pause_notices: cs_clientcore::pause::PauseNotices,
+    spec_scoreboard_seen: i32,
     pub console_ui: ConsoleUi,
     pub options_ui: OptionsUi,
     pub chat_ui: ChatInputUi,
@@ -629,6 +632,8 @@ impl WebClientState {
             available_maps: Vec::new(),
             vgui_rt: VguiRuntime::new(),
             menu_ui: MainMenuUi::default(),
+            pause_notices: Default::default(),
+            spec_scoreboard_seen: 0,
             console_ui: ConsoleUi::default(),
             options_ui: OptionsUi::default(),
             chat_ui: ChatInputUi::default(),
@@ -1852,7 +1857,7 @@ impl WebClientState {
                 if let Some(menu_id) = vgui_target {
                     let n = if digit == 0 { 10 } else { digit };
                     let cmd = vgui_menu_select_command(menu_id, n);
-                    self.send_stringcmd(&cmd);
+                    self.send_stringcmd(&engine_forward(&cmd));
                     self.clear_vgui_menu();
                     return true;
                 }
@@ -2286,29 +2291,22 @@ impl WebClientState {
                             p.x, p.y, p.z, self.camera.yaw_deg, self.camera.pitch_deg
                         ));
                     }
-                    EngineAction::Status => {
-                        let state = self.conn_state();
-                        let map = self.loaded_map.as_deref().unwrap_or("<none>");
-                        self.cvars.info(format!(
-                            "map: {map} | state: {state:?} | fps: {:.1}",
-                            self.fps_smooth
-                        ));
-                    }
-                    EngineAction::OpenBuyMenu => self.send_stringcmd("buy"),
-                    EngineAction::OpenBuyEquipMenu => self.send_stringcmd("buyequip"),
-                    EngineAction::BuyItem(item) => self.send_stringcmd(&item),
-                    EngineAction::ChooseTeam => self.send_stringcmd("chooseteam"),
+                    EngineAction::Status(args) => self.status(&args),
+                    EngineAction::OpenBuyMenu => self.send_stringcmd("buy\n"),
+                    EngineAction::OpenBuyEquipMenu => self.send_stringcmd("buyequip \n"),
+                    EngineAction::BuyItem(item) => self.send_stringcmd(&engine_forward(&item)),
+                    EngineAction::ChooseTeam => self.send_stringcmd("chooseteam \n"),
                     EngineAction::GiveWeapon(w) => self.send_stringcmd(&format!("give {w}")),
-                    EngineAction::ToggleGod => self.send_stringcmd("god"),
-                    EngineAction::ToggleNoclip => self.send_stringcmd("noclip"),
-                    EngineAction::Suicide => self.send_stringcmd("kill"),
-                    EngineAction::DropWeapon => self.send_stringcmd("drop"),
-                    EngineAction::LastInv => self.send_stringcmd("lastinv"),
+                    EngineAction::ToggleGod => self.send_stringcmd("god \n"),
+                    EngineAction::ToggleNoclip => self.send_stringcmd("noclip \n"),
+                    EngineAction::Suicide => self.send_stringcmd("kill \n"),
+                    EngineAction::DropWeapon => self.send_stringcmd("drop \n"),
+                    EngineAction::LastInv => self.send_stringcmd("lastinv \n"),
                     EngineAction::InvNext => self.dispatch_command("invnext"),
                     EngineAction::InvPrev => self.dispatch_command("invprev"),
-                    EngineAction::ToggleNightVision => self.send_stringcmd("nightvision"),
+                    EngineAction::ToggleNightVision => self.send_stringcmd("nightvision \n"),
                     EngineAction::OpenRadio(group) => {
-                        self.send_stringcmd(&format!("radio{group}"));
+                        self.send_stringcmd(&format!("radio{group} \n"));
                     }
                     EngineAction::Say { team_only, text } => {
                         let cmd = if team_only { "say_team" } else { "say" };
@@ -2402,6 +2400,26 @@ impl WebClientState {
                         };
                         self.cvars.set("cl_crosshair_color", next);
                     }
+                    // The other engine commands need files or sockets of the machine.
+                    EngineAction::Engine(command, _) if command == "cl_messages" => {
+                        let load = match &self.session {
+                            SessionMode::Local { game } => {
+                                game.connection().parse_context().load.clone()
+                            }
+                            SessionMode::Remote { conn, .. } => conn.parse_context().load.clone(),
+                            SessionMode::Idle => Default::default(),
+                        };
+                        for line in cs_clientcore::message_load::message_load_lines(&load) {
+                            self.cvars.info(line);
+                        }
+                    }
+                    EngineAction::ShowVoiceBans => {
+                        for line in cs_client::ui::screens::dialogs::voice_ban_lines(
+                            &self.player_list_ui.muted_ids,
+                        ) {
+                            self.cvars.info(line);
+                        }
+                    }
                     EngineAction::ToggleScores => {
                         self.scoreboard_toggled = !self.scoreboard_toggled;
                     }
@@ -2465,12 +2483,42 @@ impl WebClientState {
                         }
                     }
                     EngineAction::ServerCmd(tokens) => {
-                        let line = tokens.join(" ");
-                        self.server_console(&line);
+                        let line = join_command(&tokens);
+                        let local = matches!(self.session, SessionMode::Local { .. });
+                        if goes_to_server(&tokens, local) {
+                            if self.is_in_game() {
+                                self.send_stringcmd(&engine_forward(&line));
+                            } else {
+                                let name = &tokens[0];
+                                self.cvars.info(format!("Can't \"{name}\", not connected"));
+                            }
+                        } else {
+                            self.server_console(&line);
+                        }
                     }
                     _ => {}
                 }
             }
+        }
+    }
+
+    /// `status` is the server's (hw.dll `0x101cff00`): a local game prints its table, a
+    /// connected client asks its server.
+    fn status(&mut self, args: &str) {
+        let line = if args.is_empty() {
+            "status".to_string()
+        } else {
+            format!("status {args}")
+        };
+        if let SessionMode::Local { game } = &mut self.session {
+            let out = game.console(&line);
+            for line in out.lines() {
+                self.cvars.info(line.to_string());
+            }
+        } else if self.is_in_game() {
+            self.send_stringcmd(&engine_forward(&line));
+        } else {
+            self.cvars.info("Can't \"status\", not connected");
         }
     }
 
@@ -3008,6 +3056,24 @@ impl WebClientState {
                 *now += dt;
                 conn.pump(*now);
             }
+        }
+
+        if self.is_in_game() {
+            self.cvars.apply_joysupported();
+        }
+        let game_ui = self.menu_ui.visible || self.console_ui.open;
+        // `spec_scoreboard` (client.dll `0x10053e80`): a change runs `togglescores`.
+        let scoreboard = self.cvars.get_f32("spec_scoreboard");
+        if self.is_in_game() && scoreboard != self.spec_scoreboard_seen as f32 {
+            self.scoreboard_toggled = !self.scoreboard_toggled;
+            self.spec_scoreboard_seen = scoreboard as i32;
+        }
+        let buy_menu = self.buy_team_class_ui.is_buy_menu();
+        for cmd in self
+            .pause_notices
+            .update(self.is_in_game(), game_ui, buy_menu)
+        {
+            self.send_stringcmd(cmd);
         }
 
         // Drive LoadingDialogUi / ServerPasswordUi / DisconnectErrorDialog / S2C_REDIRECT from
@@ -3884,7 +3950,7 @@ impl WebClientState {
             }
             return;
         }
-        self.send_stringcmd(cmd);
+        self.send_stringcmd(&engine_forward(cmd));
     }
 
     fn handle_vgui_menu_digit(&mut self, digit: u8) {
@@ -3929,7 +3995,7 @@ impl WebClientState {
                     self.buy_team_class_ui
                         .handle_command(&btn.command, is_ct, self.vfs.as_ref())
             {
-                self.send_stringcmd(&send);
+                self.send_stringcmd(&engine_forward(&send));
                 self.clear_vgui_menu();
             } else if !self.buy_team_class_ui.is_open() {
                 self.clear_vgui_menu();
@@ -3941,7 +4007,7 @@ impl WebClientState {
                 .buy_team_class_ui
                 .handle_command(cmd, is_ct, self.vfs.as_ref())
             {
-                self.send_stringcmd(&send);
+                self.send_stringcmd(&engine_forward(&send));
                 self.clear_vgui_menu();
             } else if !self.buy_team_class_ui.is_open() {
                 self.clear_vgui_menu();

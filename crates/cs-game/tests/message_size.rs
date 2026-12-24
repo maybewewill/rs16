@@ -5,8 +5,10 @@ mod common;
 
 use common::{Bench, entity, join, spawns};
 use cs_engine::GameDll;
-use cs_game::mod_hooks::send_motd_window;
-use cs_mod_api::ShowMotdSpec;
+use cs_game::mod_hooks::{send_hud_message, send_motd_window};
+use cs_mod_api::{HudMessageSpec, ShowMotdSpec};
+use cs_proto48::messages::SvcMessage;
+use cs_proto48::tempent::{TempEffect, te};
 use cs_proto48::usermsg::CsUserMsg;
 
 const NAME: &str = "abcdefghijklmnopqrstuvwxyz01234";
@@ -165,4 +167,41 @@ fn a_long_title_of_a_plugin_window_is_cut() {
     let title = CsUserMsg::ServerName("t".repeat(191));
     let got = b.messages();
     assert!(got.contains(&title), "{got:?}");
+}
+
+/// The client divides by 8192 and centres a text at -1 only; anything else below 0 counts from
+/// the right edge.
+#[test]
+fn a_plugin_text_at_minus_one_is_centred() {
+    let mut b = bench();
+    b.probe.clear_messages();
+    b.run(|_, eng| {
+        let spec = HudMessageSpec {
+            slot: Some(0),
+            channel: 2,
+            x: -1.0,
+            y: 0.55,
+            rgba1: [255, 0, 0, 0],
+            rgba2: [255, 255, 250, 0],
+            effect: 0,
+            fadein: 0.5,
+            hold: 6.0,
+            fadeout: 0.15,
+            fxtime: 6.0,
+            text: "text".to_string(),
+        };
+        send_hud_message(eng, &spec);
+    });
+    b.step(10);
+    let place = b.probe.messages().iter().find_map(|m| match m {
+        SvcMessage::TempEntity { te_type, raw } if *te_type == te::TEXTMESSAGE => {
+            match TempEffect::parse(*te_type, raw) {
+                Ok(TempEffect::TextMessage { x, y, fadeout, .. }) => Some((x, y, fadeout)),
+                other => panic!("{other:?}"),
+            }
+        }
+        _ => None,
+    });
+    // `FixedSigned16` cuts the fraction off: 0.55 * 8192 = 4505.6, 0.15 * 256 = 38.4.
+    assert_eq!(place, Some((-8192, 4505, 38)));
 }

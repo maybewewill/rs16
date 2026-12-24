@@ -99,6 +99,101 @@ status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
 [[item]]
+id = "joyadvanced"
+status = "tested"
+evidence = "crates/cs-clientcore/src/joystick.rs::tests::the_advanced_map_and_the_relative_flag; crates/cs-cvar/src/defaults.rs (client.dll 0x10035620)"
+
+[[item]]
+id = "joyadvaxisr"
+status = "tested"
+evidence = "crates/cs-clientcore/src/joystick.rs::tests::the_advanced_map_and_the_relative_flag; crates/cs-cvar/src/defaults.rs (client.dll 0x10035620)"
+
+[[item]]
+id = "joyadvaxisu"
+status = "tested"
+evidence = "crates/cs-clientcore/src/joystick.rs::tests::the_advanced_map_and_the_relative_flag; crates/cs-cvar/src/defaults.rs (client.dll 0x10035620)"
+
+[[item]]
+id = "joyadvaxisv"
+status = "tested"
+evidence = "crates/cs-clientcore/src/joystick.rs::tests::the_advanced_map_and_the_relative_flag; crates/cs-cvar/src/defaults.rs (client.dll 0x10035620)"
+
+[[item]]
+id = "joyadvaxisx"
+status = "tested"
+evidence = "crates/cs-clientcore/src/joystick.rs::tests::the_advanced_map_and_the_relative_flag; crates/cs-cvar/src/defaults.rs (client.dll 0x10035620)"
+
+[[item]]
+id = "joyadvaxisy"
+status = "tested"
+evidence = "crates/cs-clientcore/src/joystick.rs::tests::the_advanced_map_and_the_relative_flag; crates/cs-cvar/src/defaults.rs (client.dll 0x10035620)"
+
+[[item]]
+id = "joyadvaxisz"
+status = "tested"
+evidence = "crates/cs-clientcore/src/joystick.rs::tests::the_advanced_map_and_the_relative_flag; crates/cs-cvar/src/defaults.rs (client.dll 0x10035620)"
+
+[[item]]
+id = "joyforwardsensitivity"
+status = "tested"
+evidence = "crates/cs-clientcore/src/joystick.rs::tests::the_left_stick_turns_and_walks_by_default; crates/cs-cvar/src/defaults.rs (client.dll 0x10035620)"
+
+[[item]]
+id = "joyforwardthreshold"
+status = "tested"
+evidence = "crates/cs-clientcore/src/joystick.rs::tests::an_axis_within_its_threshold_does_nothing; crates/cs-cvar/src/defaults.rs (client.dll 0x10035620)"
+
+[[item]]
+id = "joyname"
+status = "tested"
+evidence = "crates/cs-cvar/src/lib.rs::tests::the_controller_commands_and_joysupported_do_what_the_client_and_engine_do"
+
+[[item]]
+id = "joypitchsensitivity"
+status = "tested"
+evidence = "crates/cs-clientcore/src/joystick.rs::tests::jlook_and_strafe_change_what_the_stick_does; crates/cs-cvar/src/defaults.rs (client.dll 0x10035620)"
+
+[[item]]
+id = "joypitchthreshold"
+status = "tested"
+evidence = "crates/cs-clientcore/src/joystick.rs::tests::an_axis_within_its_threshold_does_nothing; crates/cs-cvar/src/defaults.rs (client.dll 0x10035620)"
+
+[[item]]
+id = "joysidesensitivity"
+status = "tested"
+evidence = "crates/cs-clientcore/src/joystick.rs::tests::jlook_and_strafe_change_what_the_stick_does; crates/cs-cvar/src/defaults.rs (client.dll 0x10035620)"
+
+[[item]]
+id = "joysidethreshold"
+status = "tested"
+evidence = "crates/cs-clientcore/src/joystick.rs::tests::an_axis_within_its_threshold_does_nothing; crates/cs-cvar/src/defaults.rs (client.dll 0x10035620)"
+
+[[item]]
+id = "joysupported"
+status = "tested"
+evidence = "crates/cs-cvar/src/lib.rs::tests::the_controller_commands_and_joysupported_do_what_the_client_and_engine_do"
+
+[[item]]
+id = "joywwhack1"
+status = "implemented"
+evidence = "crates/cs-cvar/src/defaults.rs: registered only, as in client.dll 10210"
+
+[[item]]
+id = "joywwhack2"
+status = "tested"
+evidence = "crates/cs-clientcore/src/joystick.rs::tests::joywwhack2_curves_the_turn; crates/cs-cvar/src/defaults.rs (client.dll 0x10035620)"
+
+[[item]]
+id = "joyyawsensitivity"
+status = "tested"
+evidence = "crates/cs-clientcore/src/joystick.rs::tests::the_left_stick_turns_and_walks_by_default; crates/cs-cvar/src/defaults.rs (client.dll 0x10035620)"
+
+[[item]]
+id = "joyyawthreshold"
+status = "tested"
+evidence = "crates/cs-clientcore/src/joystick.rs::tests::an_axis_within_its_threshold_does_nothing; crates/cs-cvar/src/defaults.rs (client.dll 0x10035620)"
+
+[[item]]
 id = "m_filter"
 status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
@@ -224,6 +319,21 @@ status = "tested"
 evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-game/tests/phase7_env_items.rs::env_sound_sends_svc_roomtype_and_ambient_generic_ramps; crates/cs-client/tests/phase9_sound.rs::roomtype_29_presets_modulate_wet_reverb"
 
 [[item]]
+id = "scr_ofsx"
+status = "tested"
+evidence = "crates/cs-client/src/view_effects.rs::tests::scr_ofs_moves_the_eye_of_a_single_player_only"
+
+[[item]]
+id = "scr_ofsy"
+status = "tested"
+evidence = "crates/cs-client/src/view_effects.rs::tests::scr_ofs_moves_the_eye_of_a_single_player_only"
+
+[[item]]
+id = "scr_ofsz"
+status = "tested"
+evidence = "crates/cs-client/src/view_effects.rs::tests::scr_ofs_moves_the_eye_of_a_single_player_only"
+
+[[item]]
 id = "sensitivity"
 status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
@@ -232,6 +342,16 @@ evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, 
 id = "showtriggers"
 status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
+
+[[item]]
+id = "cl_slist"
+status = "implemented"
+evidence = "crates/cs-client/src/local_servers.rs (hw.dll 0x101a0da0: answers count for that many seconds)"
+
+[[item]]
+id = "spec_scoreboard"
+status = "tested"
+evidence = "crates/cs-client/src/app.rs::tests::a_changed_spec_scoreboard_toggles_the_scoreboard"
 
 [[item]]
 id = "sv_accelerate"
@@ -1706,7 +1826,7 @@ evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, 
 [[item]]
 id = "kick"
 status = "tested"
-evidence = "crates/cs-engine/tests/console.rs::kick_by_userid_slot_and_name"
+evidence = "crates/cs-engine/tests/console.rs::kick_by_userid_and_name_as_the_originals"
 
 [[item]]
 id = "kill"
@@ -2056,12 +2176,12 @@ evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, 
 [[item]]
 id = "pausable"
 status = "tested"
-evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-engine/tests/phase11_admin.rs::pause_freezes_sv_time_and_status_full_users_work"
+evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-engine/tests/phase11_admin.rs::pause_freezes_sv_time_and_status_users_work"
 
 [[item]]
 id = "pause"
 status = "tested"
-evidence = "crates/cs-engine/tests/phase11_admin.rs::pause_freezes_sv_time_and_status_full_users_work"
+evidence = "crates/cs-engine/tests/phase11_admin.rs::pause_freezes_sv_time_and_status_users_work"
 
 [[item]]
 id = "ping"
@@ -2236,7 +2356,7 @@ evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, 
 [[item]]
 id = "say"
 status = "tested"
-evidence = "crates/cs-engine/tests/console.rs::say_reaches_everyone"
+evidence = "crates/cs-engine/tests/console.rs::say_reaches_everyone_as_the_hostnames_chat"
 
 [[item]]
 id = "say_team"
@@ -2681,7 +2801,7 @@ evidence = "crates/cs-engine/tests/console.rs::server_admin_commands_maps_versio
 [[item]]
 id = "status"
 status = "tested"
-evidence = "crates/cs-engine/tests/console.rs::status_lists_connected_clients"
+evidence = "crates/cs-engine/tests/console.rs::status_prints_the_originals_table"
 
 [[item]]
 id = "stopdemo"
@@ -3056,7 +3176,7 @@ evidence = "crates/cs-engine/tests/console.rs::server_admin_commands_maps_versio
 [[item]]
 id = "users"
 status = "tested"
-evidence = "crates/cs-engine/tests/phase11_admin.rs::pause_freezes_sv_time_and_status_full_users_work; crates/cs-clientcore/tests/loopback.rs::svc_sendcvarvalue2_and_rcon_client_roundtrip_over_loopback"
+evidence = "crates/cs-engine/tests/phase11_admin.rs::pause_freezes_sv_time_and_status_users_work; crates/cs-clientcore/tests/loopback.rs::svc_sendcvarvalue2_and_rcon_client_roundtrip_over_loopback"
 
 [[item]]
 id = "version"

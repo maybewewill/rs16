@@ -7042,6 +7042,10 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
         sent
     }
 
+    fn client_frags(&self, slot: u8) -> i32 {
+        self.inner.client_frags(slot)
+    }
+
     fn server_command(&mut self, eng: &mut EngineApi<'_>, argv: &[String]) -> Option<String> {
         let cmd = argv.first()?.as_str();
         match cmd {

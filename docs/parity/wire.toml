@@ -121,7 +121,7 @@ evidence = "crates/cs-engine/tests/tempents.rs::te_builders_match_the_wire_layou
 [[item]]
 id = "svc_setpause"
 status = "tested"
-evidence = "crates/cs-proto48/src/messages.rs::tests::phase11_remaining_svc_clc_and_bad_opcodes; crates/cs-engine/tests/phase11_admin.rs::pause_freezes_sv_time_and_status_full_users_work"
+evidence = "crates/cs-proto48/src/messages.rs::tests::phase11_remaining_svc_clc_and_bad_opcodes; crates/cs-engine/tests/phase11_admin.rs::pause_freezes_sv_time_and_status_users_work"
 
 [[item]]
 id = "svc_signonnum"

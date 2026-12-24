@@ -273,7 +273,11 @@ fn gap_291_banid_and_addip_reject_injection_text() {
     let ConsoleOutcome::Output(text) = h.server.console_command("addip 0 10.0.0.0/8") else {
         panic!();
     };
-    assert!(text.contains("banned"), "{text:?}");
+    assert_eq!(text, "");
+    let ConsoleOutcome::Output(listing) = h.server.console_command("listip") else {
+        panic!();
+    };
+    assert_eq!(listing, "IP filter list:\n 10.  0.  0.  0 : permanent\n");
 }
 
 #[test]

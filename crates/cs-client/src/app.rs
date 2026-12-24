@@ -12,7 +12,9 @@ use cs_assets::bsp::BspMap;
 use cs_assets::demo_pack::{DEMO_MAP_NAME, build_instant_demo_pack};
 use cs_assets::scheme::{LocalizationTable, SkyboxTextures, VguiColors};
 use cs_assets::vgui_scripts::TitlesTable;
+use cs_clientcore::commands::{engine_forward, goes_to_server, join_command};
 use cs_clientcore::hud::{DeathNotice, HudState, VguiMenuState};
+use cs_clientcore::pause::PauseNotices;
 use cs_clientcore::{
     ConnState, ConsoleCommand, CrosshairBody, SoundCommand, ViewAngleUpdate, tokenize,
 };
@@ -37,6 +39,7 @@ use crate::audio::{AudioEngine, ListenerState, VoiceGain};
 use crate::session::Session;
 use crate::win_mouse::{self, ClientArea, CursorLook};
 use cs_client::camera::Camera;
+use cs_client::demo_files;
 use cs_client::hudtext::{
     format_message_with_titles, format_say_line, format_saytext_with_titles, format_screen_text,
 };
@@ -44,6 +47,7 @@ use cs_client::input::{
     CmdClock, CmdParams, ConsoleRoute, FramePacer, HostState, InputActionState, KeyboardLookParams,
     MoveSpeeds, Pace, build_usercmd, effective_fps_limit, frame_seconds, route_unknown,
 };
+use cs_client::local_servers::LocalServers;
 use cs_client::movie::{Movie, fixed_frame_seconds};
 use cs_client::pitch_drift::{DriftFrame, PitchDrift};
 use cs_client::render::bsp_renderer::BspRenderStats;
@@ -70,7 +74,7 @@ use cs_client::ui::screens::{
     DemoUiAction, DialogRenderCtx, DisconnectErrorDialog, GridBind, LoadingDialogUi, MotdRenderCtx,
     MotdVguiUi, PlayerListDialogUi, ServerPasswordUi, SpecSidebarPlayer, SpectatorMode,
     SpectatorRenderCtx, SpectatorVguiUi, VguiMenuKind, collect_spec_sidebar_players,
-    decode_voice_ban_file, encode_voice_ban_file, grid_bind,
+    decode_voice_ban_file, encode_voice_ban_file, grid_bind, voice_ban_lines,
 };
 use cs_client::ui::server_menu::{
     draw_styled_text_menu_vgui, draw_text_menu_vgui, menu_key_enabled,
@@ -89,6 +93,7 @@ use cs_client::ui::{
 };
 use cs_client::view::{FrameView, ViewInputs, ViewStats};
 use cs_client::window_events::{HeardKeys, LastCursor, always_for_egui};
+use cs_clientcore::message_load::message_load_lines;
 use cs_pm::collision::Hull;
 
 const MAX_FEED: usize = 5;
@@ -278,6 +283,18 @@ impl ConsoleFile {
         Some(Self { file, written: 0 })
     }
 
+    /// The file as it is, to be added to from the console's line `written` on.
+    fn append(path: &Path, written: u64) -> Option<Self> {
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path);
+        let file = file
+            .map_err(|e| warn!(path = %path.display(), "{e}"))
+            .ok()?;
+        Some(Self { file, written })
+    }
+
     fn write(&mut self, cvars: &CVarRegistry) {
         use std::io::Write;
         if self.written == cvars.log_count() {
@@ -387,6 +404,15 @@ pub struct Cs16App {
     quit_prompt_open: bool,
     /// `voice_ban.dt` was read into [`PlayerListDialogUi::muted_ids`].
     voice_ban_loaded: bool,
+    pause_notices: PauseNotices,
+    /// The demo `appenddemo` adds what is recorded to, as it was.
+    append_to: Option<(PathBuf, Vec<u8>)>,
+    /// The servers `slist` found.
+    local_servers: LocalServers,
+    /// What `commentator` set `*hltv` to.
+    hltv: Option<&'static str>,
+    /// `spec_scoreboard`, whole, as it was last acted on.
+    spec_scoreboard_seen: i32,
     /// `ServerBrowser.vdf` favourites were read into the Server Browser.
     favorites_loaded: bool,
     /// `HudState::hud_resets` already applied to the night-vision alpha (`CHudNightVision::Reset`).
@@ -710,6 +736,11 @@ impl Cs16App {
             disconnect_err_ui: DisconnectErrorDialog::default(),
             quit_prompt_open: false,
             voice_ban_loaded: false,
+            pause_notices: PauseNotices::default(),
+            append_to: None,
+            local_servers: LocalServers::default(),
+            hltv: None,
+            spec_scoreboard_seen: 0,
             favorites_loaded: false,
             nvg_resets_seen: 0,
             weapon_menu: WeaponMenu::default(),
@@ -936,6 +967,15 @@ impl Cs16App {
                 self.cvars.set("spec_autodirector_internal", "0");
             }
             self.session.send_stringcmd(&format!("specmode {mode}"));
+        }
+    }
+
+    /// `CHud::Redraw` (client.dll `0x10053e80`): a changed `spec_scoreboard` runs `togglescores`.
+    fn check_spec_scoreboard(&mut self) {
+        let value = self.cvars.get_f32("spec_scoreboard");
+        if self.is_in_game() && value != self.spec_scoreboard_seen as f32 {
+            let _ = self.process_actions(vec![EngineAction::ToggleScores], None);
+            self.spec_scoreboard_seen = value as i32;
         }
     }
 
@@ -1505,6 +1545,9 @@ impl Cs16App {
             Ok(session) => {
                 self.cvars.info(format!("Connecting to {addr}..."));
                 self.session = session;
+                if let Some(mode) = self.hltv {
+                    self.session.set_userinfo("*hltv", mode);
+                }
                 self.menu_ui.find_servers_open = false;
                 self.after_session_start();
             }
@@ -1591,6 +1634,147 @@ impl Cs16App {
         any_unmounted
     }
 
+    /// The engine's commands the client runs itself.
+    fn engine_command(&mut self, command: &str, args: &[String]) {
+        let out = match command {
+            "appenddemo" => self.append_demo(args),
+            "listdemo" | "swapdemo" | "setdemoinfo" => {
+                let busy = self.recording_demo.is_some() || self.session.is_demo();
+                demo_files::run(&self.demo_dir(), command, args, busy)
+            }
+            "cl_messages" => message_load_lines(&self.session.message_load()),
+            "condebug" => {
+                self.toggle_console_file(Path::new("qconsole.log"));
+                Vec::new()
+            }
+            "spec_pos" => vec![self.spec_pos(args)],
+            "commentator" => self.commentator(args).into_iter().collect(),
+            "list" => self.local_servers.lines(),
+            "slist" | "pingservers" => {
+                if command == "slist" {
+                    self.local_servers.clear();
+                }
+                let mut out = vec!["Searching for local servers...".to_string()];
+                if let Err(e) = self.local_servers.ping(Instant::now()) {
+                    out.push(e.to_string());
+                }
+                out
+            }
+            _ => Vec::new(),
+        };
+        for line in out {
+            self.cvars.info(line);
+        }
+    }
+
+    /// Says the servers that answered the last `slist` as they come in.
+    fn poll_local_servers(&mut self, now: Instant) {
+        let window = self.cvars.get_f32("cl_slist");
+        for line in self.local_servers.poll(now, window) {
+            self.cvars.info(line);
+        }
+    }
+
+    /// `spec_pos` (hw.dll `0x101a59e0`): the view's position, pitch and yaw; `spec_pos 2` says
+    /// the player's own entity's.
+    fn spec_pos(&self, args: &[String]) -> String {
+        let own = matches!(args, [a] if cs_cvar::parser::atoi(a) == 2);
+        let (at, pitch, yaw) = match self.session.own_entity().filter(|_| own) {
+            Some((origin, angles)) => (origin, angles.x, angles.y),
+            None => (
+                self.camera.position,
+                self.camera.pitch_deg,
+                self.camera.yaw_deg,
+            ),
+        };
+        format!(
+            "spec_pos {:.1} {:.1} {:.1} {pitch:.1} {yaw:.1}",
+            at.x, at.y, at.z
+        )
+    }
+
+    /// `commentator` (hw.dll `0x101a1b90`): `*hltv` of the userinfo; 1 asks for the mode, 0
+    /// ends it, alone it says which it is.
+    fn commentator(&mut self, args: &[String]) -> Option<String> {
+        let Some(first) = args.first() else {
+            let state = if self.hltv == Some("3") {
+                "enabled"
+            } else {
+                "disabled"
+            };
+            return Some(format!("HLTV commentator mode {state}."));
+        };
+        let value = match cs_cvar::parser::atoi(first) {
+            0 => "0",
+            1 => "3",
+            _ => return None,
+        };
+        self.hltv = Some(value);
+        self.session.set_userinfo("*hltv", value);
+        None
+    }
+
+    /// `condebug` (hw.dll `0x101bba10`): from here on the console also goes to the file, or no
+    /// longer.
+    fn toggle_console_file(&mut self, path: &Path) {
+        if let Some(mut file) = self.console_file.take() {
+            self.cvars.info("condebug disabled");
+            file.write(&self.cvars);
+            return;
+        }
+        self.console_file = ConsoleFile::append(path, self.cvars.log_count());
+        self.cvars.info("condebug enabled");
+    }
+
+    /// Where `record` writes its demos.
+    fn demo_dir(&self) -> PathBuf {
+        self.config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    }
+
+    /// `appenddemo <demoname> <cd track>` (hw.dll `0x10198080`): records, and `stop` adds what was
+    /// recorded to the demo as one segment more.
+    fn append_demo(&mut self, args: &[String]) -> Vec<String> {
+        let say = |text: &str| vec![text.to_string()];
+        if self.recording_demo.is_some() || self.session.is_demo() {
+            return say("Appenddemo only available when not running or recording a demo.");
+        }
+        if !self.session.in_game() {
+            return say(
+                "You must be in an active map spawned on a machine that allows creation \
+                        of files in cstrike",
+            );
+        }
+        let ([name] | [name, _]) = args else {
+            return say("appenddemo <demoname> <cd track>");
+        };
+        if !demo_files::is_local_name(name) {
+            return say("Relative pathnames are not allowed.");
+        }
+        let mut out = Vec::new();
+        let cd_track = args.get(1).map(|a| cs_cvar::parser::atoi(a));
+        if let Some(track) = cd_track {
+            out.push(format!("Forcing CD track to {track}"));
+        }
+        // The header names the map without its folder and ending.
+        let map = self.session.loaded_map().unwrap_or_default();
+        let map = map.rsplit('/').next().unwrap_or_default();
+        let map = map.strip_suffix(".bsp").unwrap_or(map);
+        let (said, open) = demo_files::open_to_append(&self.demo_dir(), name, map);
+        out.extend(said);
+        if let Some(append) = open {
+            self.cvars.take_client_commands();
+            self.session
+                .start_recording("cstrike", cd_track.unwrap_or(-1));
+            self.recording_demo = Some(name.clone());
+            self.append_to = Some(append);
+        }
+        out
+    }
+
     /// Writes the demo that is recorded, if there is one (hw.dll `0x1019bd30`).
     fn finish_demo(&mut self) {
         let Some(name) = self.recording_demo.take() else {
@@ -1598,19 +1782,36 @@ impl Cs16App {
         };
         let ran = self.cvars.take_client_commands();
         self.session.note_client_commands(ran);
+        let append_to = self.append_to.take();
         match self.session.stop_recording() {
             Ok(Some(bytes)) => {
-                let out_path = self
-                    .config_path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| std::path::Path::new("."))
-                    .join(format!("{name}.dem"));
-                match std::fs::write(&out_path, &bytes) {
-                    Ok(()) => self.cvars.info("Completed demo"),
-                    Err(e) => self
+                let written = match append_to {
+                    Some((path, old)) => match demo_files::append(&old, &bytes) {
+                        Some(all) => {
+                            self.cvars.info("Replacing old demo with appended version.");
+                            demo_files::replace(&path, &all).map_err(|e| (path, e))
+                        }
+                        None => Err((path, std::io::ErrorKind::InvalidData.into())),
+                    },
+                    None => {
+                        let path = self.demo_dir().join(format!("{name}.dem"));
+                        std::fs::write(&path, &bytes).map_err(|e| (path, e))
+                    }
+                };
+                match written {
+                    Ok(()) => {
+                        self.cvars.info("Completed demo");
+                        // `Con_DPrintf`: only with `developer`.
+                        if self.cvars.get_f32("developer") != 0.0
+                            && let Some((time, frames)) = demo_files::recorded(&bytes)
+                        {
+                            self.cvars.info(format!("Recording time {time:.2}"));
+                            self.cvars.info(format!("Host frames {frames}"));
+                        }
+                    }
+                    Err((path, e)) => self
                         .cvars
-                        .warn(format!("failed to write {}: {e}", out_path.display())),
+                        .warn(format!("failed to write {}: {e}", path.display())),
                 }
             }
             Ok(None) => self.cvars.info("Not recording a demo."),
@@ -1677,6 +1878,15 @@ impl Cs16App {
     /// `voice_ban.dt` lives next to the config file (retail: in the game directory).
     fn voice_ban_path(&self) -> PathBuf {
         self.config_path.with_file_name("voice_ban.dt")
+    }
+
+    /// Reads `voice_ban.dt` once.
+    fn load_voice_bans(&mut self) {
+        if !std::mem::replace(&mut self.voice_ban_loaded, true)
+            && let Ok(bytes) = std::fs::read(self.voice_ban_path())
+        {
+            self.player_list_ui.muted_ids = decode_voice_ban_file(&bytes);
+        }
     }
 
     /// Retail `platform/config/ServerBrowser.vdf` (active tab + filters only), emulated next to
@@ -2022,7 +2232,7 @@ impl Cs16App {
 
     fn forward_to_server(&mut self, line: &str) {
         if self.session.in_game() {
-            self.session.send_stringcmd(line);
+            self.session.send_stringcmd(&engine_forward(line));
         } else {
             self.cvars.warn(format!("Not connected: \"{line}\""));
         }
@@ -2118,7 +2328,11 @@ impl Cs16App {
                         self.menu_ui.visible |= self.session.is_active();
                         self.sync_cursor_capture();
                     }
-                    EngineAction::Connect(addr) => self.connect_remote(&addr),
+                    EngineAction::Connect(addr) => {
+                        // `connect <n>` takes the n-th of the `slist`.
+                        let listed = self.local_servers.address(&addr).map(str::to_string);
+                        self.connect_remote(listed.as_deref().unwrap_or(&addr));
+                    }
                     EngineAction::Screenshot(custom_path) => self.queue_snapshot(custom_path),
                     EngineAction::ActionInput { name, pressed, key } => {
                         if name == "commandmenu" {
@@ -2140,23 +2354,10 @@ impl Cs16App {
                             p.x, p.y, p.z, self.camera.yaw_deg, self.camera.pitch_deg
                         ));
                     }
-                    EngineAction::Status => {
-                        let state = self.session.state();
-                        let map = self.session.loaded_map().unwrap_or("<none>").to_string();
-                        self.cvars.info(format!(
-                            "map: {map} | state: {state:?} | slots: {} | entities: {} ({} brush, {} studio, {} sprite, {} temp, {} beams) | fps: {:.1}",
-                            self.session.max_clients(),
-                            self.view_stats.entities,
-                            self.view_stats.brush,
-                            self.view_stats.studio,
-                            self.view_stats.sprites,
-                            self.view_stats.tempents,
-                            self.view_stats.beams,
-                            self.fps_smooth
-                        ));
-                    }
+                    EngineAction::Status(args) => self.status(&args),
                     // Commands the server runs: the client sends them as `clc_stringcmd`.
-                    EngineAction::OpenBuyMenu => self.forward_to_server("buy"),
+                    // `buy` is the client's own (client.dll `0x100514d0`), sent as written.
+                    EngineAction::OpenBuyMenu => self.forward_to_server("buy\n"),
                     EngineAction::OpenBuyEquipMenu => self.forward_to_server("buyequip"),
                     EngineAction::BuyItem(item) => self.forward_to_server(&item),
                     EngineAction::ChooseTeam => self.forward_to_server("chooseteam"),
@@ -2267,6 +2468,13 @@ impl Cs16App {
                         };
                         self.cvars.set("cl_crosshair_color", next);
                     }
+                    EngineAction::Engine(command, args) => self.engine_command(&command, &args),
+                    EngineAction::ShowVoiceBans => {
+                        self.load_voice_bans();
+                        for line in voice_ban_lines(&self.player_list_ui.muted_ids) {
+                            self.cvars.info(line);
+                        }
+                    }
                     EngineAction::ToggleScores => {
                         self.scoreboard_toggled = !self.scoreboard_toggled;
                     }
@@ -2302,7 +2510,7 @@ impl Cs16App {
                                 "You must be in an active map spawned on a machine that allows \
                                  creation of files in cstrike",
                             );
-                        } else if name.contains("..") {
+                        } else if !demo_files::is_local_name(&name) {
                             self.cvars.info("Relative pathnames are not allowed.");
                         } else {
                             if let Some(track) = cd_track {
@@ -2560,35 +2768,29 @@ impl Cs16App {
                         }
                     }
                     EngineAction::ServerCmd(tokens) => {
-                        let line = tokens.join(" ");
-                        if self.session.is_local() {
+                        let line = join_command(&tokens);
+                        if goes_to_server(&tokens, self.session.is_local()) {
+                            if self.session.in_game() {
+                                self.forward_to_server(&line);
+                            } else {
+                                let name = &tokens[0];
+                                self.cvars.info(format!("Can't \"{name}\", not connected"));
+                            }
+                        } else if self.session.is_local() {
                             self.server_console(&line);
                         } else {
                             match tokens.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+                                // The client's own `maps` and `version`.
                                 Some("maps") => {
-                                    let pat = tokens.get(1).map(|s| s.to_ascii_lowercase());
-                                    let mut count = 0usize;
-                                    let matches: Vec<String> = self
-                                        .available_maps
-                                        .iter()
-                                        .filter(|m| {
-                                            pat.as_ref().is_none_or(|p| {
-                                                let p = p.trim_matches('*');
-                                                p.is_empty() || m.to_ascii_lowercase().contains(p)
-                                            })
-                                        })
-                                        .cloned()
-                                        .collect();
-                                    for m in matches {
-                                        count += 1;
-                                        self.cvars.info(format!("  {m}.bsp"));
-                                    }
-                                    self.cvars.info(format!("{count} maps"));
+                                    let text = cs_cvar::engine_texts::maps(
+                                        &tokens[1..],
+                                        &self.available_maps,
+                                    );
+                                    self.cvars.info(text.trim_end().to_string());
                                 }
                                 Some("version") => {
-                                    self.cvars.info(
-                                        "Protocol version 48 / cs16-rs Engine (Build 10210 compat)",
-                                    );
+                                    let text = cs_cvar::engine_texts::version(10210);
+                                    self.cvars.info(text.trim_end().to_string());
                                 }
                                 _ => self.server_console(&line),
                             }
@@ -2708,6 +2910,25 @@ impl Cs16App {
         }
     }
 
+    /// `status` is the server's (hw.dll `0x101cff00`): a local game prints its table with the
+    /// addresses, a connected client asks its server.
+    fn status(&mut self, args: &str) {
+        let line = if args.is_empty() {
+            "status".to_string()
+        } else {
+            format!("status {args}")
+        };
+        if let Some(out) = self.session.server_console(&line) {
+            for line in out.lines() {
+                self.cvars.info(line.to_string());
+            }
+        } else if self.session.in_game() {
+            self.forward_to_server(&line);
+        } else {
+            self.cvars.info("Can't \"status\", not connected");
+        }
+    }
+
     fn server_console(&mut self, line: &str) {
         match self.session.server_console(line) {
             Some(out) if !out.is_empty() => self.cvars.info(out.trim_end().to_string()),
@@ -2757,7 +2978,7 @@ impl Cs16App {
                 .flatten();
             if let Some(menu_id) = vgui_target {
                 let cmd = vgui_menu_select_command(menu_id, slot);
-                self.session.send_stringcmd(&cmd);
+                self.session.send_stringcmd(&engine_forward(&cmd));
                 self.session.with_hud_mut(|h| h.vgui_menu = None);
                 return;
             }
@@ -3064,7 +3285,7 @@ impl Cs16App {
                 if let Some(menu_id) = vgui_target {
                     let n = if digit == 0 { 10 } else { digit };
                     let cmd = vgui_menu_select_command(menu_id, n);
-                    self.session.send_stringcmd(&cmd);
+                    self.session.send_stringcmd(&engine_forward(&cmd));
                     self.session.with_hud_mut(|h| h.vgui_menu = None);
                     return true;
                 }
@@ -3403,6 +3624,18 @@ impl Cs16App {
         let ran = self.cvars.take_client_commands();
         self.session.note_client_commands(ran);
         self.session.advance(frame_dt);
+        if self.is_in_game() {
+            self.cvars.apply_joysupported();
+        }
+        self.poll_local_servers(now);
+        let game_ui = self.menu_ui.visible || self.console_ui.open;
+        let buy_menu = self.buy_team_class_ui.is_buy_menu();
+        for cmd in self
+            .pause_notices
+            .update(self.is_in_game(), game_ui, buy_menu)
+        {
+            self.session.send_stringcmd(cmd);
+        }
         if let Some(run) = &mut self.timedemo {
             run.frame(now);
         }
@@ -4258,6 +4491,7 @@ impl Cs16App {
             self.collect_hud_feeds(inputs.now);
             self.spec_check_inset(inputs.now);
             self.spec_check_director();
+            self.check_spec_scoreboard();
             let hud_now = self.session.now();
             let origin = if has_view {
                 self.frame_view.player_origin
@@ -4324,12 +4558,7 @@ impl Cs16App {
             self.nvg_resets_seen = hud_resets;
             self.cvars.reset_nvg_adjust();
         }
-        if !self.voice_ban_loaded {
-            self.voice_ban_loaded = true;
-            if let Ok(bytes) = std::fs::read(self.voice_ban_path()) {
-                self.player_list_ui.muted_ids = decode_voice_ban_file(&bytes);
-            }
-        }
+        self.load_voice_bans();
         let voice_names = self.session.player_names();
         self.player_list_ui.identities = self.session.player_identities();
         let local_slot_now = self.session.local_slot();
@@ -5836,7 +6065,7 @@ impl Cs16App {
             self.motd_ui.open = false;
         }
         if let Some(cmd) = vgui_cmd_out {
-            self.session.send_stringcmd(&cmd);
+            self.session.send_stringcmd(&engine_forward(&cmd));
             self.session.with_hud_mut(|h| h.vgui_menu = None);
         } else if vgui_closed {
             self.session.with_hud_mut(|h| h.vgui_menu = None);
@@ -8276,6 +8505,139 @@ mod tests {
         );
         assert!(!app.vfs.as_ref().unwrap().exists("sprites/srv_b.txt"));
         app.end_session();
+    }
+
+    #[test]
+    fn a_changed_spec_scoreboard_toggles_the_scoreboard() {
+        let mut app = Cs16App::new(LaunchConfig::default());
+        app.vfs = Some(build_instant_demo_pack().to_vfs());
+        app.cvars.set("bot_quota", "0");
+        app.start_local_map(DEMO_MAP_NAME);
+        for _ in 0..200 {
+            if app.is_in_game() {
+                break;
+            }
+            app.session.advance(0.05);
+        }
+        assert!(app.is_in_game());
+        app.check_spec_scoreboard();
+        assert!(
+            !app.scoreboard_toggled,
+            "`spec_scoreboard 0` changes nothing"
+        );
+        for (value, shown) in [("1", true), ("1", true), ("0", false), ("2", true)] {
+            app.cvars.set("spec_scoreboard", value);
+            app.check_spec_scoreboard();
+            assert_eq!(app.scoreboard_toggled, shown, "{value}");
+        }
+        app.end_session();
+    }
+
+    /// What a typed line makes the console say.
+    fn typed(app: &mut Cs16App, line: &str) -> Vec<String> {
+        let from = app.cvars.log_count();
+        let actions = app.cvars.execute_script(line);
+        app.process_actions(actions, None);
+        app.cvars
+            .log_since(from)
+            .map(|l| l.text.trim_end().to_string())
+            .filter(|l| !l.starts_with(']'))
+            .collect()
+    }
+
+    #[test]
+    fn the_engine_commands_print_what_the_original_prints() {
+        let mut app = Cs16App::new(LaunchConfig::default());
+        assert_eq!(
+            typed(&mut app, "commentator"),
+            ["HLTV commentator mode disabled."]
+        );
+        assert!(typed(&mut app, "commentator 1").is_empty());
+        assert_eq!(
+            typed(&mut app, "commentator"),
+            ["HLTV commentator mode enabled."]
+        );
+        app.camera.position = Vec3::new(1.0, -2.25, 64.0);
+        app.camera.pitch_deg = 5.0;
+        app.camera.yaw_deg = 90.0;
+        assert_eq!(
+            typed(&mut app, "spec_pos"),
+            ["spec_pos 1.0 -2.2 64.0 5.0 90.0"]
+        );
+        assert_eq!(
+            typed(&mut app, "list"),
+            ["No local servers in list.", "Try 'slist' to search again."]
+        );
+        assert_eq!(
+            typed(&mut app, "cl_messages"),
+            [
+                "-------- Message Load ---------",
+                "User messages:  0:0.00K",
+                "------ End:  0 Total----",
+            ]
+        );
+        assert_eq!(
+            typed(&mut app, "appenddemo a"),
+            [
+                "You must be in an active map spawned on a machine that allows creation of files \
+              in cstrike"
+            ]
+        );
+        assert_eq!(
+            typed(&mut app, "listdemo ../a"),
+            ["Relative pathnames are not allowed."]
+        );
+    }
+
+    #[test]
+    fn a_server_that_answers_slist_is_listed_and_connect_takes_its_number() {
+        let mut app = Cs16App::new(LaunchConfig::default());
+        let ours = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let theirs = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let answer = cs_proto48::query::encode_s2a_info_src(
+            &cs_proto48::query::cs16_server_query_info("home", "de_dust2", 3, 16, 1),
+        );
+        theirs.send_to(&answer, ours.local_addr().unwrap()).unwrap();
+        let now = Instant::now();
+        app.local_servers.search_on(ours, now);
+        // Loopback delivery takes a moment.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        app.poll_local_servers(now);
+        let listed = typed(&mut app, "list");
+        assert_eq!(listed[1], "1 Name: home");
+        assert_eq!(
+            app.local_servers.address("1"),
+            Some(theirs.local_addr().unwrap().to_string().as_str())
+        );
+    }
+
+    #[test]
+    fn status_without_a_server_says_it_is_not_connected() {
+        let mut app = Cs16App::new(LaunchConfig::default());
+        assert_eq!(
+            typed(&mut app, "status"),
+            ["Can't \"status\", not connected"]
+        );
+        assert_eq!(typed(&mut app, "ping"), ["Can't \"ping\", not connected"]);
+    }
+
+    #[test]
+    fn condebug_adds_to_the_console_file_until_it_is_typed_again() {
+        let path = std::env::temp_dir().join(format!("cs16-condebug-{}.log", std::process::id()));
+        std::fs::write(&path, "before\n").unwrap();
+        let mut app = Cs16App::new(LaunchConfig::default());
+        app.cvars.info("not in the file");
+        app.toggle_console_file(&path);
+        app.cvars.info("in the file");
+        app.toggle_console_file(&path);
+        app.cvars.info("after it");
+        let text = std::fs::read_to_string(&path).unwrap().replace('\r', "");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            text,
+            "before\ncondebug enabled\nin the file\ncondebug disabled\n"
+        );
     }
 
     #[test]

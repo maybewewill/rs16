@@ -273,17 +273,16 @@ fn client(vm: &PawnVm, p: i32, index: usize) -> Result<usize, AmxError> {
     }
 }
 
-fn weapon(s: &AmxxHostState, vm: &PawnVm, p: i32, index: usize) -> Result<usize, AmxError> {
+/// Any number below `xmod_get_maxweapons`: plugins count up to it.
+fn weapon(vm: &PawnVm, p: i32, index: usize) -> Result<usize, AmxError> {
     let id = vm.param(p, index)?;
-    let weapon = usize::try_from(id)
-        .ok()
-        .filter(|&w| w < FIRST_CUSTOM + s.map_stats.custom.len());
+    let weapon = usize::try_from(id).ok().filter(|&w| w < WEAPONS);
     weapon.map_or_else(|| fail(format!("Invalid weapon id {id}")), Ok)
 }
 
 fn custom(s: &AmxxHostState, vm: &PawnVm, p: i32) -> Result<usize, AmxError> {
-    match weapon(s, vm, p, 1)? {
-        w if w >= FIRST_CUSTOM => Ok(w),
+    match weapon(vm, p, 1)? {
+        w if w >= FIRST_CUSTOM && w - FIRST_CUSTOM < s.map_stats.custom.len() => Ok(w),
         w => fail(format!("Invalid custom weapon id {w}")),
     }
 }
@@ -292,7 +291,7 @@ fn custom(s: &AmxxHostState, vm: &PawnVm, p: i32) -> Result<usize, AmxError> {
 fn of_weapon(s: &AmxxHostState, vm: &mut PawnVm, p: i32, round: bool) -> Res {
     let stats = &s.map_stats.players[client(vm, p, 1)?];
     let table = if round { &stats.round } else { &stats.weapons };
-    let counts = table.0[weapon(s, vm, p, 2)?];
+    let counts = table.0[weapon(vm, p, 2)?];
     if counts.shots == 0 && counts.hits == 0 && counts.kills == 0 && counts.deaths == 0 {
         return Ok(0);
     }
@@ -326,7 +325,7 @@ fn of_other(s: &AmxxHostState, vm: &mut PawnVm, p: i32, attackers: bool) -> Res 
 }
 
 fn weapon_name(s: &AmxxHostState, vm: &mut PawnVm, p: i32, log: bool) -> Res {
-    let name = s.map_stats.name(weapon(s, vm, p, 1)?, log).unwrap_or("");
+    let name = s.map_stats.name(weapon(vm, p, 1)?, log).unwrap_or("");
     put(vm, p, 2, name.as_bytes())
 }
 
@@ -366,9 +365,11 @@ pub(crate) const NATIVES: &[(&str, StateFn)] = &[
         Ok(1)
     }),
     ("xmod_is_melee_wpn", |s, vm, p| {
-        let w = weapon(s, vm, p, 1)?;
-        let own = w.checked_sub(FIRST_CUSTOM).map(|i| s.map_stats.custom[i].2);
-        Ok(i32::from(own.unwrap_or(w == 29)))
+        let melee = match weapon(vm, p, 1)?.checked_sub(FIRST_CUSTOM) {
+            Some(i) => s.map_stats.custom.get(i).is_some_and(|c| c.2),
+            None => vm.param(p, 1)? == 29,
+        };
+        Ok(i32::from(melee))
     }),
     ("xmod_get_wpnname", |s, vm, p| weapon_name(s, vm, p, false)),
     ("xmod_get_wpnlogname", |s, vm, p| {

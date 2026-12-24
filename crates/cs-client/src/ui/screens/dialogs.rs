@@ -312,6 +312,23 @@ pub fn encode_voice_ban_file(ids: &std::collections::BTreeSet<[u8; 16]>) -> Vec<
     out
 }
 
+/// The lines of `voice_showbanned` (client.dll `0x1006e530`, `0x1006e020`). The original keeps the
+/// ids in 256 lists by the sum of their bytes; each byte is printed as a signed `char` with `%2x`.
+pub fn voice_ban_lines(ids: &std::collections::BTreeSet<[u8; 16]>) -> Vec<String> {
+    let mut ordered: Vec<&[u8; 16]> = ids.iter().collect();
+    ordered.sort_by_key(|id| id.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)));
+    let mut out = vec!["------- BANNED PLAYERS -------".to_string()];
+    for (n, id) in ordered.into_iter().enumerate() {
+        let bytes: String = id
+            .iter()
+            .map(|b| format!("{:2x}", i32::from(b.cast_signed())))
+            .collect();
+        out.push(format!("Ban {n}: {bytes}").to_ascii_uppercase());
+    }
+    out.push("------------------------------".to_string());
+    out
+}
+
 /// Parse a retail `voice_ban.dt`; a wrong version or a short file yields an empty list.
 pub fn decode_voice_ban_file(bytes: &[u8]) -> std::collections::BTreeSet<[u8; 16]> {
     let mut ids = std::collections::BTreeSet::new();
@@ -1486,6 +1503,21 @@ impl DisconnectErrorDialog {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn voice_showbanned_prints_the_ids_as_the_original_does() {
+        let mut low_sum = [0u8; 16];
+        low_sum[0] = 0x0a;
+        let mut high = [0u8; 16];
+        high[1] = 0x80;
+        let ids = std::collections::BTreeSet::from([high, low_sum]);
+        let lines = super::voice_ban_lines(&ids);
+        assert_eq!(lines[0], "------- BANNED PLAYERS -------");
+        // By the sum of the bytes: 0x0a before 0x80, which sign-extends.
+        assert_eq!(lines[1], format!("BAN 0:  A{}", " 0".repeat(15)));
+        assert_eq!(lines[2], format!("BAN 1:  0FFFFFF80{}", " 0".repeat(14)));
+        assert_eq!(lines[3], "------------------------------");
+    }
+
     use super::*;
 
     fn names(pairs: &[(u8, &str)]) -> BTreeMap<u8, String> {

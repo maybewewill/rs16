@@ -344,6 +344,8 @@ pub struct Connection<T: PacketTransport> {
     awaiting_resources: bool,
     console: VecDeque<String>,
     pending_console: VecDeque<String>,
+    /// `svc_print` text still waiting for the end of its line.
+    print_line: String,
     shell_commands: VecDeque<ConsoleCommand>,
     /// Allowed `(cvar, value)` assignments executed from unprivileged `svc_stufftext`, drained by
     /// the host shell (`cs-client` / `cs-web`) into `CVarRegistry::set_from_stufftext`.
@@ -476,6 +478,7 @@ impl<T: PacketTransport> Connection<T> {
             awaiting_resources: false,
             console: VecDeque::new(),
             pending_console: VecDeque::new(),
+            print_line: String::new(),
             now: 0.0,
             frametime: 0.0,
             shell_commands: VecDeque::new(),
@@ -1397,6 +1400,24 @@ impl<T: PacketTransport> Connection<T> {
         std::mem::take(&mut self.view_angle_updates)
     }
 
+    /// Text of `svc_print`: the console starts a line only at a newline, so the pieces a server
+    /// sends one by one (a `status` row) make one line.
+    fn print_piece(&mut self, text: &str) {
+        self.print_line.push_str(text);
+        while let Some(end) = self.print_line.find('\n') {
+            let line: String = self.print_line.drain(..=end).collect();
+            self.print(&line[..end]);
+        }
+    }
+
+    /// What is left of a line when the server's message ends.
+    fn end_print_line(&mut self) {
+        if !self.print_line.is_empty() {
+            let line = std::mem::take(&mut self.print_line);
+            self.print(line);
+        }
+    }
+
     /// The resets of the spectator HUD (`CHudSpectator::Reset`, client.dll `0x10057ca0`) since the
     /// last call: one for every `ResetHUD` and one for every `InitHUD`, each with the observer
     /// mode it found (`g_iUser1`). The client then asks the server for the mode it remembers.
@@ -1724,6 +1745,12 @@ impl<T: PacketTransport> Connection<T> {
 
     pub fn entities(&self) -> &BTreeMap<u16, GoldSrcEntityState> {
         &self.entities
+    }
+
+    /// Where the player's own entity is and how it is turned (`spec_pos 2`).
+    pub fn own_entity(&self) -> Option<(Vec3, Vec3)> {
+        let own = u16::from(self.player_slot()?) + 1;
+        self.entities.get(&own).map(|e| (e.origin, e.angles))
     }
 
     /// Task 4 hook: the frame ring, the entity store and the clock.
@@ -2130,6 +2157,7 @@ impl<T: PacketTransport> Connection<T> {
             self.log_message(&message);
             self.handle_svc(message, now);
         }
+        self.end_print_line();
         // A stream that ended the connection never gets here in the original.
         if self.state.is_terminal() {
             return error.is_some();
@@ -2242,6 +2270,10 @@ impl<T: PacketTransport> Connection<T> {
     }
 
     fn handle_netchan(&mut self, datagram: &[u8], now: f64) {
+        // `CL_ReadPackets` throws away what still comes from a server the client has left.
+        if self.state.is_terminal() {
+            return;
+        }
         let Some(chan) = self.chan.as_mut() else {
             self.stats.parse_errors += 1;
             return;
@@ -2547,7 +2579,7 @@ impl<T: PacketTransport> Connection<T> {
                 let cmd = String::from_utf8_lossy(&body[..end]);
                 self.stufftext(&cmd);
             }
-            SvcMessage::Print(text) => self.print(text.trim_end_matches('\n').to_string()),
+            SvcMessage::Print(text) => self.print_piece(&text),
             SvcMessage::NewMoveVars(vars) => self.movevars = Some(sanitize_movevars(*vars)),
             SvcMessage::DecalName { index, name } => {
                 self.precache.decals.insert(
@@ -3831,6 +3863,27 @@ mod fx_tests {
         assert_eq!(drained.last().map(String::as_str), Some("line 275"));
         conn.handle_svc(SvcMessage::Print("after full\n".to_string()), 0.0);
         assert_eq!(conn.take_console_lines(), vec!["after full".to_string()]);
+    }
+
+    #[test]
+    fn packets_after_the_goodbye_are_thrown_away() {
+        let mut conn = connection();
+        conn.disconnect_with("bye".to_string());
+        conn.handle_datagram(&[1, 0, 0, 0, 0, 0, 0, 0, 2], 0.1);
+        assert_eq!(conn.stats().parse_errors, 0);
+    }
+
+    #[test]
+    fn printed_pieces_make_one_line_until_its_newline() {
+        let mut conn = connection();
+        for piece in ["# 1 \"a\" 2 BOT", "   0", " 00:05\n", "\n", "1 users"] {
+            conn.handle_svc(SvcMessage::Print(piece.to_string()), 0.0);
+        }
+        conn.end_print_line();
+        assert_eq!(
+            conn.take_console_lines(),
+            ["# 1 \"a\" 2 BOT   0 00:05", "", "1 users"]
+        );
     }
 
     #[test]
