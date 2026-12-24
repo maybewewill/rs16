@@ -54,6 +54,7 @@ M1V1_MATCH_START = "\\x04{tag}\\x01 {p1} vs {p2} — Mode: {mode}"
 M1V1_BANNER_CHAMP = "ARENA 1 [SERVER CHAMPION] — {p1} vs {p2} ({mode})"
 M1V1_BANNER_ARENA = "ARENA {arena} — {p1} vs {p2} ({mode})"
 M1V1_WAIT_QUEUE = "\\x04[Arena Wait]\\x01 Waiting 1 round for the next 1v1 arena."
+M1V1_NO_BUY = "No buying here: choose your weapons with /guns"
 M1V1_DUEL_WIN = "\\x04{tag}\\x01 {winner} defeated {loser}! (+{delta} Elo -> {elo})"
 M1V1_CHAMP_DEFEND = "\\x04[Arena 1]\\x01 {winner} defended the Server Champion crown ({defenses} defenses)!"
 M1V1_PROMOTED = "\\x04[Arena {arena}]\\x01 Promoted UP to Arena {arena}!"
@@ -75,6 +76,7 @@ M1V1_MATCH_START = "\\x04{tag}\\x01 {p1} против {p2} — Режим: {mode
 M1V1_BANNER_CHAMP = "АРЕНА 1 [ЧЕМПИОН СЕРВЕРА] — {p1} против {p2} ({mode})"
 M1V1_BANNER_ARENA = "АРЕНА {arena} — {p1} против {p2} ({mode})"
 M1V1_WAIT_QUEUE = "\\x04[Арена Ожидание]\\x01 Ожидание 1 раунд до следующей дуэли 1v1."
+M1V1_NO_BUY = "Покупка отключена: выберите оружие через /guns"
 M1V1_DUEL_WIN = "\\x04{tag}\\x01 {winner} победил {loser}! (+{delta} Elo -> {elo})"
 M1V1_CHAMP_DEFEND = "\\x04[Арена 1]\\x01 {winner} защитил корону Чемпиона сервера (защит: {defenses})!"
 M1V1_PROMOTED = "\\x04[Арена {arena}]\\x01 Повышение на Арену {arena}!"
@@ -536,18 +538,18 @@ def open_guns_menu(player):
     title = f"{Color.MENU_YELLOW}{player.tr('M1V1_GUNS_TITLE')}{Color.MENU_WHITE}"
     rifle_lbl = pref["rifle"].upper()
     pistol_lbl = pref["pistol"].upper()
-    r_tag = f"{Color.MENU_YELLOW}[ON]{Color.MENU_WHITE}" if pref["allow_rifle"] else f"{Color.MENU_GREY}[OFF]{Color.MENU_WHITE}"
-    p_tag = f"{Color.MENU_YELLOW}[ON]{Color.MENU_WHITE}" if pref["allow_pistol"] else f"{Color.MENU_GREY}[OFF]{Color.MENU_WHITE}"
-    a_tag = f"{Color.MENU_YELLOW}[ON]{Color.MENU_WHITE}" if pref["allow_awp"] else f"{Color.MENU_GREY}[OFF]{Color.MENU_WHITE}"
+    r_tag = f"{Color.MENU_YELLOW}ON{Color.MENU_WHITE}" if pref["allow_rifle"] else f"{Color.MENU_GREY}OFF{Color.MENU_WHITE}"
+    p_tag = f"{Color.MENU_YELLOW}ON{Color.MENU_WHITE}" if pref["allow_pistol"] else f"{Color.MENU_GREY}OFF{Color.MENU_WHITE}"
+    a_tag = f"{Color.MENU_YELLOW}ON{Color.MENU_WHITE}" if pref["allow_awp"] else f"{Color.MENU_GREY}OFF{Color.MENU_WHITE}"
     pref_lbl = pref["prefer"].upper()
 
     menu = Menu(title, callback=on_guns_select, per_page=7)
-    menu.add_item(f"Rifle Choice (AK-47 / M4A1) {Color.MENU_RIGHT}{Color.MENU_YELLOW}[{rifle_lbl}]{Color.MENU_WHITE}", "toggle:rifle")
-    menu.add_item(f"Pistol Choice (Deagle / USP / Glock) {Color.MENU_RIGHT}{Color.MENU_YELLOW}[{pistol_lbl}]{Color.MENU_WHITE}", "toggle:pistol")
-    menu.add_item(f"Rifle Rounds {Color.MENU_RIGHT}{r_tag}", "toggle:allow_rifle")
-    menu.add_item(f"Pistol Rounds {Color.MENU_RIGHT}{p_tag}", "toggle:allow_pistol")
-    menu.add_item(f"AWP Rounds Opt-In {Color.MENU_RIGHT}{a_tag}", "toggle:allow_awp")
-    menu.add_item(f"Preferred Round Type {Color.MENU_RIGHT}{Color.MENU_YELLOW}[{pref_lbl}]{Color.MENU_WHITE}", "toggle:prefer")
+    menu.add_item(f"Rifle Choice (AK-47 / M4A1): {Color.MENU_YELLOW}{rifle_lbl}{Color.MENU_WHITE}", "toggle:rifle")
+    menu.add_item(f"Pistol Choice (Deagle / USP / Glock): {Color.MENU_YELLOW}{pistol_lbl}{Color.MENU_WHITE}", "toggle:pistol")
+    menu.add_item(f"Rifle Rounds: {r_tag}", "toggle:allow_rifle")
+    menu.add_item(f"Pistol Rounds: {p_tag}", "toggle:allow_pistol")
+    menu.add_item(f"AWP Rounds Opt-In: {a_tag}", "toggle:allow_awp")
+    menu.add_item(f"Preferred Round Type: {Color.MENU_YELLOW}{pref_lbl}{Color.MENU_WHITE}", "toggle:prefer")
     menu.show(player, 0, 25)
 
 
@@ -684,6 +686,8 @@ def on_round_start(ev):
 
 @mod.hook("can_buy_item", phase="pre")
 def on_can_buy(ev):
+    ensure_lang()
+    ev.player.center_print(ev.player.tr("M1V1_NO_BUY"))
     return HookAction.SUPERCEDE
 
 

@@ -728,8 +728,8 @@ fn announce_round_banner(
         host.hud_message(&HudMessageSpec {
             slot: Some(slot),
             channel: 2,
-            x: 0.02,
-            y: 0.22,
+            x: -1.0,
+            y: 0.02,
             rgba1: [rgb[0], rgb[1], rgb[2], 255],
             rgba2: [255, 230, 160, 255],
             effect: 0,
@@ -1064,50 +1064,50 @@ fn open_guns_menu(host: &mut impl HostBridge, slot: u8) {
 
     let mark = |active: bool| {
         if active {
-            "\\y[ACTIVE]\\w"
+            " \\y[ACTIVE]\\w"
         } else {
-            "\\d[ ]\\w"
+            ""
         }
     };
     let awp_tag = if pref.awp_opt_in {
-        "\\y[ON]\\w"
+        "\\yON\\w"
     } else {
-        "\\d[OFF]\\w"
+        "\\dOFF\\w"
     };
 
     PaginatedMenu::new(title, CB_GUNS_MENU)
         .per_page(7)
         .item(
             format!(
-                "{ct_lbl}: M4A1 Carbine \\R{}",
+                "{ct_lbl}: M4A1 Carbine{}",
                 mark(pref.ct_rifle == CtRifle::M4a1)
             ),
             "ct:m4a1",
         )
         .item(
             format!(
-                "{ct_lbl}: FAMAS Clarion \\R{}",
+                "{ct_lbl}: FAMAS Clarion{}",
                 mark(pref.ct_rifle == CtRifle::Famas)
             ),
             "ct:famas",
         )
         .item(
             format!(
-                "{ct_lbl}: AUG Bullpup \\R{}",
+                "{ct_lbl}: AUG Bullpup{}",
                 mark(pref.ct_rifle == CtRifle::Aug)
             ),
             "ct:aug",
         )
         .item(
             format!(
-                "{t_lbl}: AK-47 Kalashnikov \\R{}",
+                "{t_lbl}: AK-47 Kalashnikov{}",
                 mark(pref.t_rifle == TRifle::Ak47)
             ),
             "t:ak47",
         )
         .item(
             format!(
-                "{t_lbl}: Galil Defender \\R{}",
+                "{t_lbl}: Galil Defender{}",
                 mark(pref.t_rifle == TRifle::Galil)
             ),
             "t:galil",
@@ -1116,24 +1116,24 @@ fn open_guns_menu(host: &mut impl HostBridge, slot: u8) {
             format!("{pistol_lbl}: \\y[{}]\\w (Cycle)", pref.pistol.label()),
             "pistol:cycle",
         )
-        .item(format!("{awp_lbl} (Max 1/team) \\R{awp_tag}"), "awp:toggle")
+        .item(format!("{awp_lbl} (Max 1/team): {awp_tag}"), "awp:toggle")
         .item(
             format!(
-                "{pistol_lbl}: USP / Glock \\R{}",
+                "{pistol_lbl}: USP / Glock{}",
                 mark(pref.pistol == PistolChoice::DefaultSidearm)
             ),
             "pistol:default",
         )
         .item(
             format!(
-                "{pistol_lbl}: Desert Eagle \\R{}",
+                "{pistol_lbl}: Desert Eagle{}",
                 mark(pref.pistol == PistolChoice::Deagle)
             ),
             "pistol:deagle",
         )
         .item(
             format!(
-                "{pistol_lbl}: P228 / P250 \\R{}",
+                "{pistol_lbl}: P228 / P250{}",
                 mark(pref.pistol == PistolChoice::P228)
             ),
             "pistol:p228",
@@ -1274,7 +1274,12 @@ pub fn dispatch_hook(host: &mut impl HostBridge, hook: HookId, phase: HookPhase)
                 false;
             HookAction::Continue
         }
-        (HookId::CanBuyItem, HookPhase::Pre) => HookAction::Supercede,
+        (HookId::CanBuyItem, HookPhase::Pre) => {
+            let p = Player::new(host.hook_arg_i32(0).clamp(0, 31) as u8);
+            let text = p.tr(host, "RETAKES_NO_BUY", &[]);
+            p.center_print(host, &text);
+            HookAction::Supercede
+        }
         (HookId::RoundStart, HookPhase::Post) => {
             let rn = host.hook_arg_i32(0);
             let explicit = (rn > 0).then_some(rn as u32);

@@ -408,8 +408,9 @@ impl Player {
         })
     }
 
-    /// The text of a box that only a client mod draws, for a client that runs none: it stays
-    /// until the next one on the HUD `channel` (1 to 4), and an empty text takes it away.
+    /// A status line: it stays until the next one on the HUD `channel` (1 to 4), and an empty
+    /// text takes it away. When the mod has a client part, only clients without client mods get
+    /// it. No menu, chat or radar is at `[-1.0, 0.02]`.
     pub fn plain_hud(
         self,
         host: &mut impl HostBridge,

@@ -603,11 +603,10 @@
     <!-- Right Pane: Live Playable cs-web Game Canvas -->
     <section class="vgui-frame game-pane" aria-label="Live Counter-Strike 1.6 Canvas">
       <div class="toolbar">
-        <button id="btn-start-demo" class="amber">&#9654; Start Instant Demo (dm_rusthouse)</button>
-        <button id="btn-mount-steam">Mount Steam Half-Life Folder</button>
+        <button id="btn-mount-steam" class="amber">Mount Steam Half-Life Folder</button>
         <input id="steam-dir-fallback" type="file" webkitdirectory multiple hidden>
         <select id="map-select" aria-label="Map selector" style="min-width:118px;">
-          <option value="dm_rusthouse">dm_rusthouse</option>
+          <option value="">no maps yet</option>
         </select>
         <label for="bots-count" style="color:var(--muted);">Bots</label>
         <input id="bots-count" type="number" min="0" max="15" value="9" style="width:48px;">
@@ -626,8 +625,7 @@
               <code>&lt; 5 ms</code> with zero external Python runtime, zero server upload, and full fuel-metered
               sandbox protection.
             </p>
-            <button id="btn-overlay-demo" class="amber launch-cta">&#9654; Start Instant Demo (dm_rusthouse 5v5 Bots)</button>
-            <button id="btn-overlay-steam">Mount Local Steam Half-Life Folder (de_dust2 &amp; retail maps)</button>
+            <button id="btn-overlay-steam" class="amber launch-cta">Mount Local Steam Half-Life Folder</button>
             <div class="vgui-inset keys-grid">
               <span><b>Click Canvas</b> Lock Aim</span>
               <span><b>Esc</b> Return to Editor</span>
@@ -637,14 +635,14 @@
               <span><b>Ctrl+Enter</b> Hot-Reload .py</span>
             </div>
             <div id="overlay-asset-status" style="font-size:11px;color:var(--muted);">
-              No Steam files needed for Instant Demo &mdash; procedural dm_rusthouse boots in &lt;150 ms.
+              Mount your Half-Life folder (the one with cstrike/ and valve/), then click Launch.
             </div>
           </div>
         </div>
       </div>
 
       <div class="canvas-footer">
-        <span id="game-status">Idle &mdash; click Start Instant Demo to play with your Python mod live</span>
+        <span id="game-status">Idle &mdash; mount your Half-Life folder, then click Launch to play with your Python mod live</span>
         <span>Pure-Rust cs-mod-py &middot; #![forbid(unsafe_code)] &middot; WebGPU / WebGL2</span>
       </div>
     </section>

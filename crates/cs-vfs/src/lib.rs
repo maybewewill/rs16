@@ -673,6 +673,9 @@ impl Vfs {
     /// Mounts in-memory fallback assets strictly BELOW all existing VFS layers (`cstrike`,
     /// `valve`, `platform`, mods, or backend). Existing files are never shadowed.
     /// Returns the number of newly added fallback entries.
+    ///
+    /// Test support: the generated pack of `cs-assets` mounts itself with it.
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub fn mount_fallback_assets(
         &mut self,
         files: impl IntoIterator<Item = (String, Vec<u8>)>,

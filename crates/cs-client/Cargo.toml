@@ -67,6 +67,7 @@ workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 
 [dev-dependencies]
+cs-assets = { workspace = true, features = ["test-fixtures"] }
 cs-bot.workspace = true
 cs-engine.workspace = true
 cs-game.workspace = true

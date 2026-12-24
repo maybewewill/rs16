@@ -20,7 +20,7 @@ use crate::server::Server;
 /// A config line longer than this is cut like a console line.
 const MAX_CFG_FILE_BYTES: usize = 1 << 20;
 /// Deepest `exec` inside `exec` followed.
-const MAX_EXEC_DEPTH: u8 = 8;
+pub(crate) const MAX_EXEC_DEPTH: u8 = 8;
 
 /// Splits config text the way the command buffer does: lines, `//` comments (outside quotes)
 /// and `;` separators (outside quotes).

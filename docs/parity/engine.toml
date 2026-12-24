@@ -418,3 +418,8 @@ evidence = "crates/cs-server/src/proto48.rs::tests::parses_import_amxx_flags, ph
 id = "beyond_resmon_and_web_plugin_studio"
 status = "tested"
 evidence = "crates/cs-server/src/admin_http.rs::tests::mod_studio_sandbox_blocks_traversal_and_symlinks_and_validates_python, routes_mods_resmon_toggle_faults_and_studio_source_endpoints; crates/cs-server/src/proto48.rs::tests::phase15_five_language_polyglot_resmon_and_studio_e2e"
+
+[[item]]
+id = "server_console_answers"
+status = "tested"
+evidence = "the same 161 console lines sent to HLDS 10210 and to cs-server, answers compared; crates/cs-engine/tests/console.rs::an_alias_is_listed_and_run, a_part_of_an_address_bans_the_whole_net; crates/cs-engine/tests/gap_a8.rs; crates/cs-cvar/src/lib.rs::tests::a_cvars_number_is_read_like_the_original_reads_it"

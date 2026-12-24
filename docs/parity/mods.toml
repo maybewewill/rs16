@@ -126,7 +126,7 @@ evidence = "crates/cs-mod-sdk/src/lib.rs::macros_and_sdk_builders_compile_and_sc
 [[item]]
 id = "mods_shown_to_original_clients"
 status = "tested"
-evidence = "crates/cs-mod-py/tests/plain_client.rs::csdm_shows_its_box_as_a_text, zombie_plague_shows_its_box_as_a_text, gungame_shows_the_level_after_every_spawn, retakes_shows_menus_and_banners, multi_1v1_shows_the_match_and_the_table, semiclip_only_changes_who_blocks_whom, the_default_plugins_answer_in_messages_of_the_original_game; crates/cs-mod-host/src/screen.rs::tests::a_line_is_sent_when_it_changes_and_again_before_it_ends, the_menu_of_a_spawn_hook_waits_for_the_reset"
+evidence = "crates/cs-mod-py/tests/plain_client.rs::csdm_shows_its_box_as_a_text, zombie_plague_shows_its_box_as_a_text, gungame_always_shows_the_level, retakes_shows_menus_and_banners, multi_1v1_shows_the_match_and_the_table, semiclip_only_changes_who_blocks_whom, the_default_plugins_answer_in_messages_of_the_original_game, a_tag_of_a_plugin_colours_the_whole_line; crates/cs-mod-host/src/screen.rs::tests::a_line_is_sent_when_it_changes_and_again_before_it_ends, the_menu_of_a_spawn_hook_waits_for_the_reset"
 
 [[item]]
 id = "mods_std_amxx_plus_community_and_gamemodes_suite"

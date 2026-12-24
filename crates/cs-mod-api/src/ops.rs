@@ -321,9 +321,9 @@ pub struct ScreenShakeSpec {
     pub frequency: f32,
 }
 
-/// The text of a box that only a client mod draws, for a client that runs none: it stays on the
-/// screen until the next one on the channel, and an empty text takes it away. A client that runs
-/// client mods never gets it.
+/// A status line: it stays on the screen until the next one on the channel, and an empty text
+/// takes it away. When the mod has a client part, which draws the same itself, only clients
+/// without client mods get it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlainHudSpec {
     pub slot: u8,

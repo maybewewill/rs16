@@ -895,3 +895,12 @@ test('sec_19 WebRTC P2P signal_token sync, X-Lobby-Token auth headers, and invit
     globalThis.RTCPeerConnection = prevRTC;
   }
 });
+
+test('without game files the pages ask for the Half-Life folder', () => {
+  const read = (name) => fs.readFileSync(path.join(__dirname, name), 'utf8');
+  for (const page of ['index.html', 'playground/index.html']) {
+    assert.match(read(page), /[Mm]ount your (Steam )?Half-Life folder/, page);
+  }
+  assert.match(read('app.js'), /if \(!\(cs16Web\.listMaps\?\.\(\) \|\| \[\]\)\.length\) \{\s+setStatus\(NEEDS_GAME_FOLDER\);/);
+  assert.match(read('playground/playground.js'), /if \(maps\.length === 0\) \{\s+askForGameFolder\(\);\s+return false;/);
+});

@@ -9,6 +9,8 @@ ZP_LASER_PLACED = "\x04[ZP]\x01 LaserMine tripwire deployed!"
 ZP_CLASS_TITLE = "Select Zombie Class"
 ZP_CLASS_PICKED = "\x04[ZP]\x01 Zombie class set to {class}."
 ZP_NO_AP = "\x04[ZP]\x01 Not enough Ammo Packs (need {cost} AP, have {have} AP)."
+ZP_HUMANS_ONLY = "\x04[ZP]\x01 Only living humans can buy in the shop."
+ZP_NO_BUY = "Zombies cannot buy"
 
 [ru]
 ZP_COUNTDOWN = "Заражение через {secs} сек..."
@@ -21,3 +23,5 @@ ZP_LASER_PLACED = "\x04[ZP]\x01 Лазерная мина установлена
 ZP_CLASS_TITLE = "Выберите класс зомби"
 ZP_CLASS_PICKED = "\x04[ZP]\x01 Класс зомби: {class}."
 ZP_NO_AP = "\x04[ZP]\x01 Недостаточно Ammo Packs (нужно {cost} AP, у вас {have} AP)."
+ZP_HUMANS_ONLY = "\x04[ZP]\x01 Покупать в магазине могут только живые люди."
+ZP_NO_BUY = "Зомби не могут покупать"

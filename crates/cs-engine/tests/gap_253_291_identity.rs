@@ -82,7 +82,7 @@ fn gap_253_auth_id_ignores_client_supplied_identity_and_is_port_independent() {
         id(PeerAddr::Loopback(3), 5, true, false),
         "VALVE_ID_LOOPBACK"
     );
-    assert_eq!(id(udp([203, 0, 113, 7], 1), 1, true, false), "VALVE_ID_LAN");
+    assert_eq!(id(udp([203, 0, 113, 7], 1), 1, true, false), "STEAM_ID_LAN");
     // No client-chosen flag (such as an HLTV proxy connect) changes the derived id.
     assert_eq!(
         id(udp([203, 0, 113, 7], 1), 1, false, true),

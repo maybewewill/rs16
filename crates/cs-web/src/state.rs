@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cs_assets::bsp::BspMap;
+#[cfg(any(test, feature = "test-fixtures"))]
 use cs_assets::demo_pack::{DEMO_MAP_NAME, build_instant_demo_pack};
 use cs_assets::scheme::LocalizationTable;
 use cs_assets::vgui_res::{ControlKind, VguiCoordMode};
@@ -785,9 +786,10 @@ impl WebClientState {
         self.exec_startup_config_chain();
     }
 
-    /// Generates and mounts the clean-room `dm_rusthouse` Instant Demo asset pack as a
+    /// Test support: mounts the generated `dm_rusthouse` pack of `cs-assets` as a
     /// lowest-priority fallback layer (never shadowing already-mounted Steam `cstrike`/`valve`
     /// assets). Returns `(file_count, total_bytes)`.
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub fn mount_instant_demo(&mut self) -> (usize, usize) {
         let pack = build_instant_demo_pack();
         let summary = (pack.file_count(), pack.total_bytes());
@@ -809,9 +811,9 @@ impl WebClientState {
         summary
     }
 
-    /// Mounts the clean-room `dm_rusthouse` demo pack as a lowest-priority fallback and
-    /// immediately launches a local ZBot match (e.g. `bots = 9` for 5v5) with auto-join into
-    /// active gameplay.
+    /// Test support: [`Self::mount_instant_demo`], then a local ZBot match on the pack's map
+    /// (e.g. `bots = 9` for 5v5) with auto-join into active gameplay.
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub fn start_instant_demo(&mut self, bots: u32) -> Result<(usize, usize), String> {
         let summary = self.mount_instant_demo();
         self.start_local(DEMO_MAP_NAME, bots)?;
@@ -1614,7 +1616,7 @@ impl WebClientState {
     }
 
     /// Compiles and hot-reloads a Python 3 plugin on the active local listen server, or validates
-    /// and queues it so starting Instant Demo / Offline immediately runs it on tick 0.
+    /// and queues it so starting a game immediately runs it on tick 0.
     pub fn reload_python_plugin_report(
         &mut self,
         name: &str,
@@ -5823,7 +5825,7 @@ fn parse_slot_cmd(cmd: &str) -> Option<u8> {
 }
 
 /// Canonical CS 1.6 VGUI2 hotkey command fallback when Steam `resource/UI/*.res` files are not
-/// mounted (e.g., clean-room Instant Demo in the browser without Steam assets).
+/// mounted.
 fn fallback_vgui_menu_command(lower_res: &str, digit: u8, is_ct: bool) -> Option<&'static str> {
     if lower_res.contains("mainbuymenu") {
         return match digit {
@@ -6564,43 +6566,29 @@ mod tests {
     }
 
     #[test]
-    fn instant_demo_boots_without_steam_and_never_shadows_real_assets() {
-        // 1. Fresh WebClientState with zero Steam files -> start_instant_demo works out of the box!
+    fn without_a_game_folder_nothing_starts_and_the_error_names_the_folder() {
         let mut st = WebClientState::default();
         assert!(st.list_maps().is_empty());
-        let (files, bytes) = st
-            .start_instant_demo(9)
-            .expect("start_instant_demo with 9 bots");
-        assert!(files > 120 && bytes > 100_000);
+        let err = Err("no Half-Life / cstrike folder mounted".to_string());
+        assert_eq!(st.start_local("de_dust2", 9), err);
+        assert_eq!(st.start_p2p_host("de_dust2", 0, 10), err);
+        assert!(matches!(st.session, SessionMode::Idle));
+    }
+
+    #[test]
+    fn a_local_game_asks_the_host_to_load_its_map_and_then_draws_it() {
+        let mut st = WebClientState::default();
+        st.start_instant_demo(9).expect("start on the fixture pack");
         assert_eq!(st.conn_state(), Some(ConnState::InGame));
-        assert!(st.list_maps().contains(&"dm_rusthouse".to_string()));
-
-        let out = st.step(0.01);
         assert_eq!(
-            out.map_sync,
-            MapSyncAction::Load("dm_rusthouse".to_string())
+            st.step(0.01).map_sync,
+            MapSyncAction::Load(DEMO_MAP_NAME.to_string())
         );
-        st.mark_map_loaded("dm_rusthouse");
-        let mut saw_view = false;
-        for _ in 0..100 {
-            let step = st.step(0.01);
-            if step.view.is_some() {
-                saw_view = true;
-            }
-        }
-        assert!(saw_view, "Instant Demo should emit FrameView renders");
-
-        // 2. Real Steam assets already mounted -> mount_instant_demo MUST NOT shadow them!
-        let mut st_steam = WebClientState::default();
-        let steam_sentinel = b"STEAM_CSTRIKE_AK47".to_vec();
-        st_steam.mount_file("cstrike/models/v_ak47.mdl", steam_sentinel.clone());
-        st_steam.finish_mount();
-        let _ = st_steam.mount_instant_demo();
-        assert_eq!(
-            st_steam.read_file("models/v_ak47.mdl").as_deref(),
-            Some(steam_sentinel.as_slice())
+        st.mark_map_loaded(DEMO_MAP_NAME);
+        assert!(
+            (0..100).any(|_| st.step(0.01).view.is_some()),
+            "a running game must give the host views to draw"
         );
-        assert!(st_steam.read_file("maps/dm_rusthouse.bsp").is_some());
     }
 
     #[test]

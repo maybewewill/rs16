@@ -717,6 +717,28 @@ impl VguiRuntime {
         Some(tex)
     }
 
+    /// The picture `make` returns, made once for its `key`, to be drawn 1:1.
+    pub fn ensure_made_texture(
+        &mut self,
+        ctx: &egui::Context,
+        key: &str,
+        make: impl FnOnce() -> Option<egui::ColorImage>,
+    ) -> Option<TextureHandle> {
+        if let Some(tex) = self.textures.get(key) {
+            return Some(tex.clone());
+        }
+        if self.missing_textures.contains(key) {
+            return None;
+        }
+        let Some(image) = make() else {
+            self.missing_textures.insert(key.to_string());
+            return None;
+        };
+        let tex = ctx.load_texture(format!("vgui_{key}"), image, egui::TextureOptions::NEAREST);
+        self.textures.insert(key.to_string(), tex.clone());
+        Some(tex)
+    }
+
     /// The picture at `rel_path` scaled to whole pixels, to be drawn 1:1. Retail draws straight
     /// alpha with a bilinear filter, so colour and alpha are filtered apart from each other;
     /// egui's premultiplied textures would make the edges brighter.
@@ -988,7 +1010,7 @@ impl VguiRuntime {
             "gfx/vgui/cs_logo" | "gfx/vgui/cs_logo.tga"
         );
         // Load retail `gfx/vgui/CS_logo.tga` from VFS first; only fall back to the clean-room
-        // brand emblem when VFS lacks Steam assets (e.g. `--demo` mode).
+        // brand emblem when VFS lacks Steam assets (no game folder yet).
         let logo = self.ensure_scaled_texture(ctx, vfs, &img_path, icon_rect.size());
         let panel_logo = logo.or_else(|| {
             if is_cs_brand_logo {

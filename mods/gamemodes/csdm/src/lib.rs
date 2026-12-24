@@ -164,11 +164,11 @@ fn open_guns_menu(host: &mut impl HostBridge, slot: u8) {
         menu = menu.item(label, item);
     }
     let rem_tag = if remember {
-        "\\y[ON]\\w"
+        "\\yON\\w"
     } else {
-        "\\d[OFF]\\w"
+        "\\dOFF\\w"
     };
-    menu = menu.item(format!("{rem_lbl} \\R{rem_tag}"), "__toggle_remember__");
+    menu = menu.item(format!("{rem_lbl}: {rem_tag}"), "__toggle_remember__");
     menu.display_to(host, slot, 0, 20);
 }
 
@@ -193,11 +193,11 @@ fn send_hud_state(host: &mut impl HostBridge, slot: u8, streak: u8, protected: b
     let payload = [streak, u8::from(protected)];
     host.send_custom_usermsg(Some(slot), "csdm_hud", &payload);
     let text = if protected {
-        format!("CSDM\nPROTECTED | STREAK {streak}")
+        format!("CSDM | PROTECTED | STREAK {streak}")
     } else {
-        format!("CSDM\nSTREAK {streak} | /guns")
+        format!("CSDM | STREAK {streak} | /guns")
     };
-    Player::new(slot).plain_hud(host, 4, [0.02, 0.3], [255, 176, 0], &text);
+    Player::new(slot).plain_hud(host, 4, [-1.0, 0.02], [255, 176, 0], &text);
 }
 
 #[cs_mod_init]

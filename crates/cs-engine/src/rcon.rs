@@ -12,7 +12,6 @@ use cs_proto48::bitbuf::MsgWriter;
 use cs_proto48::handshake::{encode_a2a_print, encode_s2c_challenge_rcon};
 use cs_transport::PeerAddr;
 
-const CHALLENGE_TTL_SECS: f64 = 60.0;
 const MAX_CHALLENGE_ENTRIES: usize = 2048;
 /// Maximum tracked failed-RCON IP entries (`swds.dll:0x1020421f`, `SV_AddFailedRcon` fixed
 /// 32-entry table; oldest entry is evicted when full).
@@ -271,11 +270,9 @@ impl RconState {
     }
 
     fn validate_challenge(&self, addr: &PeerAddr, challenge: u32, now: f64) -> bool {
-        self.challenges.get(addr).is_some_and(|e| {
-            e.challenge == challenge
-                && now >= e.issued_at
-                && now - e.issued_at <= CHALLENGE_TTL_SECS
-        })
+        self.challenges
+            .get(addr)
+            .is_some_and(|e| e.challenge == challenge && now >= e.issued_at)
     }
 
     fn record_failure(&mut self, addr: PeerAddr, now: f64, policy: RconPolicy) -> bool {
@@ -471,7 +468,9 @@ mod tests {
             panic!();
         };
         let parsed = parse_rcon_datagram(&encode_rcon(ch, "any", "status")).unwrap();
-        let RconDecision::Reply(r) = rcon.evaluate(peer(2), 1.1, parsed, "", RconPolicy::default())
+        // A challenge has no end, so an operator's tool need not ask again.
+        let RconDecision::Reply(r) =
+            rcon.evaluate(peer(2), 4000.0, parsed, "", RconPolicy::default())
         else {
             panic!("empty rcon_password must fail");
         };

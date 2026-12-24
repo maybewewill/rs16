@@ -409,7 +409,7 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     reg.register(
         "sv_use_steam_networking",
         "1",
-        arch,
+        CVarFlags::NONE,
         "Use Steam networking transport when available (0 or 1)",
     );
     reg.register(
@@ -824,13 +824,18 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     reg.register(
         "voice_serverdebug",
         "0",
-        srv,
+        CVarFlags::NONE,
         "Log server voice relay diagnostics (0 or 1)",
     );
 
     // Server / Physics (exact CS 1.6 defaults; engine `swds.dll:0x103133a4` `sv_accelerate` is "10",
     // overridden to "5" by `cs-game` `RestartRound`/`Think`)
-    reg.register("hostname", "Counter-Strike 1.6 Rust", srv, "Server name");
+    reg.register(
+        "hostname",
+        "Counter-Strike 1.6 Rust",
+        CVarFlags::NONE,
+        "Server name",
+    );
     reg.register(
         "sv_contact",
         "",
@@ -858,13 +863,13 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     reg.register(
         "sv_minrate",
         "0",
-        CVarFlags::NONE,
+        srv,
         "Minimum client bandwidth rate in bytes/sec (swds.dll:0x10312bcc)",
     );
     reg.register(
         "sv_maxrate",
         "0",
-        CVarFlags::NONE,
+        srv,
         "Maximum client bandwidth rate in bytes/sec (swds.dll:0x10312bb8)",
     );
     reg.register("sv_lan", "0", CVarFlags::NONE, "LAN server mode (0 or 1)");
@@ -877,19 +882,19 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     reg.register(
         "max_queries_sec",
         "3.0",
-        CVarFlags::NONE,
+        srv,
         "Max A2S queries per second per IP (swds.dll:FUN_1020b250)",
     );
     reg.register(
         "max_queries_sec_global",
         "30",
-        CVarFlags::NONE,
+        srv,
         "Max A2S queries per second globally (swds.dll:FUN_1020b250)",
     );
     reg.register(
         "max_queries_window",
         "60",
-        CVarFlags::NONE,
+        srv,
         "Window in seconds for A2S query rate limits (swds.dll:FUN_1020b250)",
     );
     reg.register("sv_gravity", "800", srv, "World gravity (units/sec^2)");
@@ -1369,25 +1374,25 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     reg.register(
         "sv_rcon_banpenalty",
         "0",
-        srv,
+        CVarFlags::NONE,
         "Minutes to ban attackers on failed RCON (0=permanent)",
     );
     reg.register(
         "sv_rcon_maxfailures",
         "10",
-        srv,
+        CVarFlags::NONE,
         "Max RCON failures before ban",
     );
     reg.register(
         "sv_rcon_minfailures",
         "5",
-        srv,
+        CVarFlags::NONE,
         "Min RCON failures within window before ban",
     );
     reg.register(
         "sv_rcon_minfailuretime",
         "30",
-        srv,
+        CVarFlags::NONE,
         "Window in seconds for RCON minfailure tracking",
     );
     reg.register(
@@ -1444,7 +1449,12 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         srv,
         "Log player chat messages (0 or 1)",
     );
-    reg.register("sv_logbans", "0", srv, "Log server ban events (0 or 1)");
+    reg.register(
+        "sv_logbans",
+        "0",
+        CVarFlags::NONE,
+        "Log server ban events (0 or 1)",
+    );
     reg.register(
         "sv_log_onefile",
         "0",
@@ -1478,7 +1488,7 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     reg.register(
         "sv_allowdownload",
         "1",
-        srv,
+        CVarFlags::NONE,
         "Allow clients to download missing files (0 or 1)",
     );
     reg.register(
@@ -1527,7 +1537,7 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     reg.register(
         "sv_uploadmax",
         "0.5",
-        CVarFlags::NONE,
+        srv,
         "Maximum custom upload size in megabytes",
     );
     reg.register(
@@ -1721,7 +1731,7 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     reg.register(
         "sv_proxies",
         "1",
-        CVarFlags::NONE,
+        srv,
         "Maximum HLTV proxies allowed on server",
     );
     reg.register(
@@ -1730,7 +1740,7 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         CVarFlags::NONE,
         "Maximum rapid reconnects per IP (0 = unlimited)",
     );
-    reg.register("sv_aim", "0", srv_arch, "[compat] Auto-aim toggle (0 or 1)");
+    reg.register("sv_aim", "0", arch, "[compat] Auto-aim toggle (0 or 1)");
     reg.register(
         "sv_allow_autoaim",
         "0",
@@ -1859,6 +1869,7 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         "Enable hostage AI pathfinding (0 or 1)",
     );
     reg.register("hostage_debug", "0", srv, "Hostage AI debug output level");
+    reg.register("hostage_stop", "0", srv, "Hostages stand still (0 or 1)");
 
     // Task 3 Group D: Client HUD, console, render, prediction & video CVars
     reg.register(
@@ -1895,7 +1906,7 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
     reg.register(
         "con_notifytime",
         "4",
-        arch,
+        CVarFlags::NONE,
         "Seconds recent console lines appear in top-left overlay",
     );
     reg.register(
@@ -2127,7 +2138,12 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         arch,
         "Fill net_graph latency bars solid (0 or 1)",
     );
-    reg.register("net_graphwidth", "192", arch, "net_graph width in pixels");
+    reg.register(
+        "net_graphwidth",
+        "192",
+        CVarFlags::NONE,
+        "net_graph width in pixels",
+    );
     reg.register("net_scale", "5", arch, "net_graph vertical byte scale");
     reg.register(
         "net_speeds",

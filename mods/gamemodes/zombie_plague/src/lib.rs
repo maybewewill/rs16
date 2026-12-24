@@ -113,13 +113,13 @@ fn send_zp_hud(host: &mut impl HostBridge, slot: u8, zombie: bool, ap: u32) {
         (clamped >> 8) as u8,
     ];
     host.send_custom_usermsg(Some(slot), "zp_hud", &payload);
-    let (side, rgb) = if zombie {
-        ("ZOMBIE", [80, 255, 80])
+    let (side, command, rgb) = if zombie {
+        ("ZOMBIE", "/zclass", [80, 255, 80])
     } else {
-        ("HUMAN", [96, 176, 255])
+        ("HUMAN", "/shop", [96, 176, 255])
     };
-    let text = format!("BIOHAZARD ZP\n{side} | AP: {ap} | /shop");
-    Player::new(slot).plain_hud(host, 4, [0.02, 0.3], rgb, &text);
+    let text = format!("BIOHAZARD ZP | {side} | AP: {ap} | {command}");
+    Player::new(slot).plain_hud(host, 4, [-1.0, 0.02], rgb, &text);
 }
 
 fn infect_player(host: &mut impl HostBridge, slot: u8, attacker: Option<u8>) {
@@ -356,7 +356,20 @@ fn tick_pending_frosts(host: &mut impl HostBridge) {
     }
 }
 
+/// The items of the shop are for living humans; tells everybody else so.
+fn may_buy(host: &mut impl HostBridge, slot: u8) -> bool {
+    let zombie = state().lock().unwrap_or_else(|e| e.into_inner()).is_zombie[usize::from(slot)];
+    let ok = !zombie && host.player_is_alive(slot);
+    if !ok {
+        Player::new(slot).say_tr(host, "ZP_HUMANS_ONLY", &[]);
+    }
+    ok
+}
+
 fn open_shop_menu(host: &mut impl HostBridge, slot: u8) {
+    if !may_buy(host, slot) {
+        return;
+    }
     let p = Player::new(slot);
     let ap = state().lock().unwrap_or_else(|e| e.into_inner()).ammo_packs[usize::from(slot)];
     let title = format!("\\y{} \\r[{ap} AP]\\w", p.tr(host, "ZP_SHOP_TITLE", &[]));
@@ -404,6 +417,7 @@ pub fn init_mod(host: &mut impl HostBridge) -> i32 {
     host.hook_register(HookId::ClientDisconnect, HookPhase::Post, 0);
     host.hook_register(HookId::PlayerTakeDamage, HookPhase::Pre, 0);
     host.hook_register(HookId::PlayerTakeDamage, HookPhase::Post, 0);
+    host.hook_register(HookId::CanBuyItem, HookPhase::Pre, 0);
     host.hook_register(HookId::CanHavePlayerItem, HookPhase::Pre, 0);
     host.hook_register(HookId::GrenadeThrow, HookPhase::Post, 0);
     host.hook_register(HookId::PlayerSay, HookPhase::Pre, 0);
@@ -482,6 +496,18 @@ pub fn dispatch_hook(host: &mut impl HostBridge, hook: HookId, phase: HookPhase)
             st.is_zombie[slot] = false;
             st.frost_nades[slot] = 0;
             st.dmg_accum[slot] = 0.0;
+            HookAction::Continue
+        }
+        (HookId::CanBuyItem, HookPhase::Pre) => {
+            let slot = host.hook_arg_i32(0).clamp(0, 31) as u8;
+            let is_z =
+                state().lock().unwrap_or_else(|e| e.into_inner()).is_zombie[usize::from(slot)];
+            if is_z {
+                let p = Player::new(slot);
+                let text = p.tr(host, "ZP_NO_BUY", &[]);
+                p.center_print(host, &text);
+                return HookAction::Supercede;
+            }
             HookAction::Continue
         }
         (HookId::CanHavePlayerItem, HookPhase::Pre) => {
@@ -700,21 +726,24 @@ pub fn dispatch_menu(
     let p = Player::new(slot);
     match cb_id {
         CB_SHOP_MENU => {
+            // The menu may still be open after an infection.
+            if !may_buy(host, slot) {
+                return HookAction::Handled;
+            }
             let cost: u32 = match info.as_str() {
                 "golden_ak47" => 15,
                 "frost_nade" => 8,
                 "lasermine" => 10,
                 _ => return HookAction::Handled,
             };
-            let (ok, have, zombie) = {
+            let (ok, have) = {
                 let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-                let zombie = st.is_zombie[usize::from(slot)];
                 let cur = st.ammo_packs[usize::from(slot)];
                 if cur >= cost {
                     st.ammo_packs[usize::from(slot)] = cur - cost;
-                    (true, cur - cost, zombie)
+                    (true, cur - cost)
                 } else {
-                    (false, cur, zombie)
+                    (false, cur)
                 }
             };
             if !ok {
@@ -723,7 +752,7 @@ pub fn dispatch_menu(
                 p.say_tr(host, "ZP_NO_AP", &[("cost", &c_s), ("have", &h_s)]);
                 return HookAction::Handled;
             }
-            send_zp_hud(host, slot, zombie, have);
+            send_zp_hud(host, slot, false, have);
             match info.as_str() {
                 "golden_ak47" => {
                     p.give_custom_weapon(host, "golden_ak47");

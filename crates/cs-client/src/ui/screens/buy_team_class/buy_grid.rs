@@ -8,9 +8,13 @@ use cs_clientcore::hud::{HudState, MenuState};
 use super::*;
 use crate::ui::hud::HudSprites;
 
+mod icons;
+
 const PRIMARY_AMMO: &str = "primammo";
 const PISTOL_AMMO: &str = "secammo";
 const PISTOLS: usize = 1;
+const SMGS: usize = 2;
+const RIFLES: usize = 3;
 
 /// Something the menu sells.
 struct Item {
@@ -1060,15 +1064,27 @@ impl BuyClassTeamMenuUi {
                 sprites.draw_ammo_icon(painter, gun, icon.min, icon.width() / size, tint);
             }
         } else if !tile.item.is_ammo() {
-            let path = format!("gfx/vgui/{}", tile.item.art);
-            if let Some(tex) = runtime.ensure_texture(pen.ctx, b.vfs, &path) {
-                let tint = Color32::from_white_alpha(picture_tint);
-                draw_vgui_image_panel(
-                    painter,
-                    fit_picture(tex.size_vec2(), middle),
-                    Some(&tex),
-                    tint,
-                );
+            let space = [middle.width(), middle.height()].map(|v| v.floor().max(1.0) as usize);
+            let key = format!("buy_icon:{}@{}x{}", tile.item.art, space[0], space[1]);
+            let primary = matches!(column, SMGS | RIFLES);
+            let icon = b.vfs.and_then(|vfs| {
+                runtime.ensure_made_texture(pen.ctx, &key, || {
+                    icons::icon(vfs, tile.item, primary, space)
+                })
+            });
+            if let Some(tex) = icon {
+                let size = tex.size_vec2();
+                let at = Rect::from_min_size((middle.center() - size / 2.0).round(), size);
+                let tint = crate::ui::hud::hud_additive_color(color, color.a());
+                draw_vgui_image_panel(painter, at, Some(&tex), tint);
+            } else {
+                // Files without these pictures still have the original menu's.
+                let path = format!("gfx/vgui/{}", tile.item.art);
+                if let Some(tex) = runtime.ensure_texture(pen.ctx, b.vfs, &path) {
+                    let at = fit_picture(tex.size_vec2(), middle);
+                    let tint = Color32::from_white_alpha(picture_tint);
+                    draw_vgui_image_panel(painter, at, Some(&tex), tint);
+                }
             }
         }
 

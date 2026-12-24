@@ -1016,6 +1016,7 @@ dependencies = [
  "cs-proto48",
  "cs-transport",
  "cs-vfs",
+ "cs-web",
  "egui",
  "glam",
  "js-sys",

@@ -4,9 +4,10 @@
 //!
 //! Dispatch order for the first token (matched case-insensitively, an assumption about HLDS):
 //! 1. the engine commands `status`, `kick`, `say`, `changelevel`, `map`, `quit`, `exit`;
-//! 2. a registered cvar of that name (shows or sets it);
-//! 3. [`GameDll::server_command`];
-//! 4. otherwise `Unknown command "<name>"`.
+//! 2. an `alias`;
+//! 3. a registered cvar of that name (shows or sets it);
+//! 4. [`GameDll::server_command`];
+//! 5. otherwise nothing: the original says nothing of a command it does not know.
 //!
 //! Text that clients control (their names) or that the operator typed is echoed with every
 //! control character (U+0000 to U+001F and U+007F) replaced by `?`, so a client name cannot
@@ -23,6 +24,8 @@ use crate::server::Server;
 pub const MAX_CONSOLE_LINE: usize = 1024;
 /// Longest map name `changelevel` and `map` accept, in characters.
 const MAX_MAP_NAME: usize = 64;
+/// An alias has a shorter name than this.
+const MAX_ALIAS_NAME: usize = 32;
 /// `PatchVersion` of the game's `steam.inf`.
 const PATCH_VERSION: &str = "1.1.2.7";
 /// Reason a client is told when `kick` is given none (`swds.dll` `Host_Kick_f` `0x1020333f`).
@@ -30,6 +33,7 @@ const DEFAULT_KICK_REASON: &str = "Kicked";
 /// Built-in server console commands listed by `cmdlist`.
 const SERVER_CONSOLE_COMMANDS: &[&str] = &[
     "addip",
+    "alias",
     "banid",
     "changelevel",
     "changelevel2",
@@ -77,6 +81,7 @@ const SERVER_CONSOLE_COMMANDS: &[&str] = &[
     "user",
     "users",
     "version",
+    "wait",
     "writeid",
     "writeip",
 ];
@@ -224,31 +229,12 @@ fn resolve_ban_cfg_filename(raw: &str) -> Result<String, String> {
 
 /// The length of a ban as `banid` and `addip` read it: below 0.01 minutes is for good.
 fn ban_minutes(typed: &str) -> f64 {
-    let minutes = q_atof(typed);
+    let minutes = f64::from(cs_cvar::q_atof(typed));
     if minutes.is_finite() && minutes >= 0.01 {
         minutes
     } else {
         0.0
     }
-}
-
-/// `Q_atof` (hw.dll `0x101bac90`): the number at the front, so `30m` is 30.
-fn q_atof(text: &str) -> f64 {
-    let (sign, rest) = match text.strip_prefix('-') {
-        Some(rest) => (-1.0, rest),
-        None => (1.0, text),
-    };
-    if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
-        let value = hex
-            .chars()
-            .map_while(|c| c.to_digit(16))
-            .fold(0.0, |sum, digit| sum * 16.0 + f64::from(digit));
-        return sign * value;
-    }
-    let end = rest
-        .find(|c: char| !c.is_ascii_digit() && c != '.')
-        .unwrap_or(rest.len());
-    sign * rest[..end].parse::<f64>().unwrap_or(0.0)
 }
 
 /// What `addip` and `removeip` say of an address they cannot read (hw.dll `0x10210a60`).
@@ -426,9 +412,11 @@ impl<G: GameDll> Server<G> {
             "kick" => return output(self.kick_command(&argv[1..], raw_args(line), None)),
             // Typed at the console these go on to a server (`Cmd_ForwardToServer`), which a
             // dedicated one has not got: they work only for a client.
-            "ping" | "pause" | "setpause" | "unpause" | "tell" | "showinfo" | "dropclient" => {
-                return not_connected(name);
-            }
+            "ping" | "pause" | "tell" | "showinfo" | "dropclient" | "god" | "notarget" | "fly"
+            | "noclip" => return not_connected(name),
+            "maxplayers" => return self.console_maxplayers(&argv[1..]),
+            "setpause" | "unpause" | "wait" => return output(""),
+            "alias" => return self.console_alias(&argv[1..]),
             "banid" => return self.console_banid(&argv[1..]),
             "removeid" => return self.console_removeid(&argv[1..]),
             "listid" => return output(self.bans.list_id(self.real_time)),
@@ -476,6 +464,9 @@ impl<G: GameDll> Server<G> {
             "quit" | "exit" => return ConsoleOutcome::Quit,
             _ => {}
         }
+        if let Some(at) = self.alias_at(name) {
+            return self.run_alias(at);
+        }
         if let Some(cvar) = self.cvars.get(name) {
             let cvar_name = cvar.name.clone();
             return match argv.get(1) {
@@ -497,7 +488,63 @@ impl<G: GameDll> Server<G> {
         if let Some(text) = self.with_game(|game, eng| game.server_command(eng, &argv)) {
             return output(clean_multiline(&text));
         }
-        output(format!("Unknown command \"{}\"\n", clean(name)))
+        output("")
+    }
+
+    /// `Host_MaxPlayers_f`: the number of slots is settled when the server starts.
+    fn console_maxplayers(&self, args: &[String]) -> ConsoleOutcome {
+        output(if args.len() == 1 {
+            "maxplayers cannot be changed while a server is running.\n".to_string()
+        } else {
+            format!("\"maxplayers\" is \"{}\"\n", self.clients.len())
+        })
+    }
+
+    fn alias_at(&self, name: &str) -> Option<usize> {
+        self.aliases
+            .iter()
+            .position(|(alias, _)| alias.eq_ignore_ascii_case(name))
+    }
+
+    /// `Cmd_Alias_f` (hw.dll `0x101b52b0`).
+    fn console_alias(&mut self, args: &[String]) -> ConsoleOutcome {
+        let Some((name, words)) = args.split_first() else {
+            let list = self.aliases.iter();
+            let lines = list.map(|(name, text)| {
+                let text = clean_multiline(text);
+                format!("{} : {text}\n", clean(name))
+            });
+            return output(format!(
+                "Current alias commands:\n{}",
+                lines.collect::<String>()
+            ));
+        };
+        if name.len() >= MAX_ALIAS_NAME {
+            return output("Alias name is too long\n");
+        }
+        let taken = ["_special", "special"];
+        if self.cvars.get(name).is_some() || taken.iter().any(|t| name.eq_ignore_ascii_case(t)) {
+            return output("Alias name is invalid\n");
+        }
+        let text: String = words.iter().map(|word| format!("{word} ")).collect();
+        let text = text + "\n";
+        match self.alias_at(name) {
+            Some(at) => self.aliases[at].1 = text,
+            None => self.aliases.insert(0, (name.clone(), text)),
+        }
+        output("")
+    }
+
+    /// Runs the text of an alias. One that calls itself ends at the depth of nested `exec` calls.
+    fn run_alias(&mut self, at: usize) -> ConsoleOutcome {
+        if self.exec_depth >= crate::cfgexec::MAX_EXEC_DEPTH {
+            return output("");
+        }
+        let text = self.aliases[at].1.clone();
+        self.exec_depth += 1;
+        let outcome = self.console_command(&text);
+        self.exec_depth -= 1;
+        outcome
     }
 
     /// `Host_Status_f` (hw.dll `0x101cff00`), one entry for each line it prints. `console` is
@@ -1013,11 +1060,7 @@ impl<G: GameDll> Server<G> {
         let [minutes, pattern] = args else {
             return output(USAGE);
         };
-        let listed = self
-            .bans
-            .ip_bans
-            .iter()
-            .any(|b| b.pattern == pattern.trim());
+        let listed = self.bans.find_ip(pattern).is_some();
         if self
             .bans
             .add_ip(ban_minutes(minutes), pattern, self.real_time)
@@ -1249,7 +1292,10 @@ impl<G: GameDll> Server<G> {
 
     /// `Host_Version_f` (hw.dll `0x101d08a0`).
     fn console_version(&self) -> ConsoleOutcome {
-        output(cs_cvar::engine_texts::version(self.cfg.build))
+        output(cs_cvar::engine_texts::version(
+            self.cfg.build,
+            !self.listen_server,
+        ))
     }
 
     /// Whether `map` can be changed to; any name when the list of maps is not known.
@@ -1418,14 +1464,17 @@ impl<G: GameDll> Server<G> {
             if c.flags.contains(cs_cvar::CVarFlags::SERVER) {
                 flags.push_str(", sv");
             }
-            if c.flags.contains(cs_cvar::CVarFlags::PROTECTED) {
-                flags.push_str(", p");
+            if c.flags.contains(cs_cvar::CVarFlags::USERINFO) {
+                flags.push_str(", i");
             }
-            let line = format!(
-                "{:<24} : {:<12}{flags}\n",
-                clean(&c.name),
-                clean(&c.public_rules_value())
-            );
+            // The value as a number, whatever the text says (hw.dll `0x101bd570`).
+            let value = cs_cvar::q_atof(&c.public_rules_value());
+            let value = if value.trunc() == value {
+                format!("{:>8}", value as i32)
+            } else {
+                format!("{value:>8.3}")
+            };
+            let line = format!("{:<15} : {value}{flags}\n", clean(&c.name));
             out.push_str(&line);
             if log_to_file {
                 file_lines.push_str(&line);
@@ -1538,30 +1587,12 @@ impl<G: GameDll> Server<G> {
         ))
     }
 
-    /// `SV_Serverinfo_f` (hw.dll `0x1020e220`): the server's cvars and what was set here.
+    /// `SV_Serverinfo_f` (hw.dll `0x1020e220`): the game directory and what was set here.
     fn console_serverinfo(&mut self, args: &[String]) -> ConsoleOutcome {
         if args.is_empty() {
-            let mut entries: std::collections::BTreeMap<String, String> = self
-                .cvars
-                .vars()
-                .values()
-                .filter(|c| c.flags.contains(cs_cvar::CVarFlags::SERVER))
-                .map(|c| (c.name.to_ascii_lowercase(), c.public_rules_value()))
-                .collect();
-            for (k, v) in &self.serverinfo {
-                let lower = k.to_ascii_lowercase();
-                if let Some(c) = self.cvars.get(&lower) {
-                    if c.flags.contains(cs_cvar::CVarFlags::PROTECTED) {
-                        continue;
-                    }
-                    entries
-                        .entry(c.name.to_ascii_lowercase())
-                        .or_insert_with(|| c.public_rules_value());
-                } else {
-                    entries.entry(lower).or_insert_with(|| v.clone());
-                }
-            }
-            let pairs = entries.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+            let set = self.serverinfo.iter();
+            let set = set.map(|(k, v)| (k.as_str(), v.as_str()));
+            let pairs = std::iter::once(("*gamedir", self.cfg.game_dir.as_str())).chain(set);
             return output(format!("Server info settings:\n{}", info_print(pairs)));
         }
         if args.len() != 2 {

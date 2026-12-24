@@ -368,7 +368,7 @@ pub(crate) fn render_docs_shell(
             "web-pwa",
             "./web-pwa.html",
             "Browser PWA & HTTP/3",
-            "IndexedDB, dm_rusthouse, WebRTC",
+            "IndexedDB, WebRTC",
         ),
     ];
 
@@ -2797,11 +2797,11 @@ fn build_api_groups(py: &PyStubInfo) -> Vec<ApiGroupDoc> {
                     "Player",
                     "plain_hud",
                     "messages",
-                    "player.plain_hud(text, x=0.02, y=0.3, rgb=..., channel=4)",
+                    "player.plain_hud(text, x=-1.0, y=0.02, rgb=..., channel=4)",
                     "p.plain_hud(host, channel, [x, y], rgb, text)",
                     "p.plain_hud(channel, x, y, col, text)",
                     "p.PlainHUD(channel, x, y, col, text)",
-                    "Status line for original clients only: the text of a box that a client mod draws.",
+                    "Status line that stays; a client that runs the mod's client.wasm does not get it.",
                 ),
                 m(
                     "hud",
@@ -6065,7 +6065,7 @@ fn render_cvars_deployment_page(cvars: &[CVarDoc]) -> String {
     <li><strong>Linux (XDG):</strong> <code>$XDG_CONFIG_HOME/cs16-rs</code>, auto-scans Steam &amp; Flatpak <code>libraryfolders.vdf</code>.</li>
     <li><strong>Steam Deck / SteamOS:</strong> Auto-detects <code>gamescope</code> / SteamOS and microSD mounts under <code>/run/media/mmcblk0p1/SteamLibrary</code>.</li>
     <li><strong>macOS:</strong> <code>~/Library/Application Support/cs16-rs</code> &amp; Steam <code>libraryfolders.vdf</code>.</li>
-    <li><strong>Override anywhere:</strong> Set <code>CS16_GAMEDIR=/path/to/Half-Life</code> or pass <code>--gamedir</code> (or <code>--demo</code> for clean-room <code>dm_rusthouse</code>).</li>
+    <li><strong>Override anywhere:</strong> Set <code>CS16_GAMEDIR=/path/to/Half-Life</code> or pass <code>--gamedir</code>.</li>
   </ul>
 </section>"#,
         total = cvars.len(),

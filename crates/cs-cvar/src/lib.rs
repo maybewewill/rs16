@@ -204,30 +204,52 @@ pub struct CVar {
     pub description: String,
 }
 
+/// `Q_atof` (hw.dll `0x101bac90`), which every cvar's number goes through: the number at the front
+/// of the text (`30m` is 30), with a comma as good as a point (`2,5` is 2.5). Of several points the
+/// last one counts, `0x` starts a hexadecimal number and `'a` is the code of the letter.
+pub fn q_atof(text: &str) -> f32 {
+    let (sign, rest) = match text.strip_prefix('-') {
+        Some(rest) => (-1.0, rest),
+        None => (1.0, text),
+    };
+    if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+        let digits = hex.chars().map_while(|c| c.to_digit(16));
+        let value = digits.fold(0.0, |sum, digit| sum * 16.0 + f64::from(digit));
+        return (sign * value) as f32;
+    }
+    if let Some(letter) = rest.strip_prefix('\'') {
+        let code = letter.bytes().next().unwrap_or(0) as i8;
+        return sign as f32 * f32::from(code);
+    }
+    let mut value = 0.0f64;
+    let mut after_point = None;
+    for byte in rest.bytes() {
+        match byte {
+            b'.' | b',' => after_point = Some(0),
+            b'0'..=b'9' => {
+                value = value * 10.0 + f64::from(byte) - 48.0;
+                after_point = after_point.map(|digits| digits + 1);
+            }
+            _ => break,
+        }
+    }
+    for _ in 0..after_point.unwrap_or(0) {
+        value /= 10.0;
+    }
+    (sign * value) as f32
+}
+
 impl CVar {
     pub fn as_f32(&self) -> f32 {
-        self.value
-            .trim()
-            .parse::<f32>()
-            .ok()
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0)
+        let value = q_atof(&self.value);
+        if value.is_finite() { value } else { 0.0 }
     }
 
     pub fn as_i32(&self) -> i32 {
         self.value
             .trim()
             .parse::<i32>()
-            .or_else(|_| {
-                self.value
-                    .trim()
-                    .parse::<f32>()
-                    .ok()
-                    .filter(|f| f.is_finite())
-                    .map(|f| f as i32)
-                    .ok_or(())
-            })
-            .unwrap_or(0)
+            .unwrap_or_else(|_| self.as_f32() as i32)
     }
 
     pub fn as_bool(&self) -> bool {
@@ -752,7 +774,6 @@ const KNOWN_COMMANDS: &[(&str, &str)] = &[
     ("sendents", "Protocol 48 signon entity request command"),
     ("heartbeat", "Send master server heartbeat"),
     ("reload", "Reload current map / save"),
-    ("hostage_stop", "Toggle hostage movement freeze"),
     ("key_rotate", "[compat] Legacy key rotation toggle"),
     ("viewframe", "[compat] Debug viewmodel frame"),
     ("viewmodel", "[compat] Debug viewmodel"),
@@ -2190,8 +2211,8 @@ impl CVarRegistry {
             | "localinfo" | "showinfo" | "dropclient" | "kick" | "banid" | "removeid"
             | "listid" | "writeid" | "addip" | "removeip" | "listip" | "writeip" | "log"
             | "logaddress" | "logaddress_add" | "logaddress_del" | "pause" | "setpause"
-            | "unpause" | "resetrcon" | "changelevel2" | "motd" | "motd_write" | "tell"
-            | "hostage_stop" | "lo3" | "mp_live_on_three" => {
+            | "unpause" | "resetrcon" | "changelevel2" | "motd" | "motd_write" | "tell" | "lo3"
+            | "mp_live_on_three" => {
                 actions.push(EngineAction::ServerCmd(tokens.to_vec()));
             }
             "demo_timescale" => {
@@ -2768,6 +2789,36 @@ fn common_prefix(items: &[String]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_cvars_number_is_read_like_the_original_reads_it() {
+        for (text, number) in [
+            ("2,5", 2.5),
+            ("30m", 30.0),
+            ("1.5f", 1.5),
+            ("-.25", -0.25),
+            ("0.022", 0.022),
+            ("0x1F", 31.0),
+            ("-0x10", -16.0),
+            ("'a", 97.0),
+            ("127.0.0.1", 12700.1),
+            ("1.1.2.7,48,10210", 112_748.1),
+            ("", 0.0),
+            ("on", 0.0),
+            ("+5", 0.0),
+            (" 5", 0.0),
+        ] {
+            assert_eq!(q_atof(text), number, "{text:?}");
+        }
+        let mut reg = CVarRegistry::new_with_defaults();
+        reg.set("sensitivity", "2,5");
+        assert_eq!(reg.get_f32("sensitivity"), 2.5);
+        reg.set("fps_max", "60fps");
+        assert_eq!(reg.get_i32("fps_max"), 60);
+        // No number a frame can choke on.
+        reg.set("sensitivity", "9".repeat(400));
+        assert_eq!(reg.get_f32("sensitivity"), 0.0);
+    }
+
     #[test]
     fn the_version_changes_with_every_change_and_only_then() {
         let mut reg = CVarRegistry::new_with_defaults();

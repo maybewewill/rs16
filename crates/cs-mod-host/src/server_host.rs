@@ -4102,14 +4102,17 @@ fn apply_ops_core(
                 cs_hooks::send_dhud_message(eng, &spec);
             }
             EngineOp::PlainHud(spec) => {
-                if eng.is_fake_client(spec.slot) || eng.client_supports_mods(spec.slot) {
+                if eng.is_fake_client(spec.slot) {
                     continue;
                 }
                 let line = {
                     let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
                     // The op before may have unloaded the mod.
-                    let active = |m: &HostedMod| m.status == ModStatus::Active;
-                    if !core.mods.get(mod_id).is_some_and(active) {
+                    let active = |m: &&HostedMod| m.status == ModStatus::Active;
+                    let Some(owner) = core.mods.get(mod_id).filter(active) else {
+                        continue;
+                    };
+                    if owner.package.client_wasm.is_some() && eng.client_supports_mods(spec.slot) {
                         continue;
                     }
                     core.screens.set_line(mod_id, spec, eng.time())

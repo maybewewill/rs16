@@ -400,7 +400,7 @@ const CS_SERVER_CLI_FLAGS: &[CliFlagDoc] = &[
         binary: "cs-server",
         flag: "--map <name> | -m <name>",
         value_type: "String",
-        default_range: "de_dust2 (or dm_rusthouse with --demo)",
+        default_range: "de_dust2",
         description: "Initial BSP map loaded on startup (without .bsp extension).",
         side_effect: "Loads maps/<name>.bsp, spawns entities, and activates ServerActivate hooks.",
         example: "cs-server --map de_inferno --maxplayers 16",
@@ -443,15 +443,6 @@ const CS_SERVER_CLI_FLAGS: &[CliFlagDoc] = &[
     },
     CliFlagDoc {
         binary: "cs-server",
-        flag: "--demo",
-        value_type: "bool (flag)",
-        default_range: "false",
-        description: "Boots with the clean-room synthetic dm_rusthouse asset pack requiring zero Valve/Steam files.",
-        side_effect: "Builds dm_rusthouse in memory in < 15 ms; ideal for CI, Docker smoke tests, and instant demos.",
-        example: "cs-server --demo --web-port 27016 --bots 6",
-    },
-    CliFlagDoc {
-        binary: "cs-server",
         flag: "--web-port <u16>",
         value_type: "u16",
         default_range: "Disabled (None)",
@@ -475,7 +466,7 @@ const CS_SERVER_CLI_FLAGS: &[CliFlagDoc] = &[
         default_range: "false",
         description: "Serves built-in embedded web shell assets directly from the single cs-server binary.",
         side_effect: "Allows zero-dependency single-binary browser hosting without an external --web-dir.",
-        example: "cs-server --demo --web-port 27016 --embed-web",
+        example: "cs-server --web-port 27016 --embed-web",
     },
     CliFlagDoc {
         binary: "cs-server",
@@ -644,21 +635,12 @@ const CS_CLIENT_CLI_FLAGS: &[CliFlagDoc] = &[
     },
     CliFlagDoc {
         binary: "cs-client",
-        flag: "--demo",
-        value_type: "bool (flag)",
-        default_range: "false",
-        description: "Launches directly into the clean-room synthetic dm_rusthouse showcase with zero Steam files required.",
-        side_effect: "Generates dm_rusthouse BSP/WAD/sprites/sounds in memory in < 15 ms.",
-        example: "cs-client --demo --resolution 1280x720",
-    },
-    CliFlagDoc {
-        binary: "cs-client",
         flag: "--headless",
         value_type: "bool (flag)",
         default_range: "false",
         description: "Runs off-screen wgpu rendering without creating a desktop window (for CI, visual-diff, and frame capture).",
         side_effect: "Pairs with --screenshot or --record-dir and exits automatically after capture completes.",
-        example: "cs-client --demo --headless --resolution 1280x720 --screenshot out.png",
+        example: "cs-client --map de_dust2 --headless --resolution 1280x720 --screenshot out.png",
     },
     CliFlagDoc {
         binary: "cs-client",
@@ -739,7 +721,7 @@ const CS_CLIENT_CLI_FLAGS: &[CliFlagDoc] = &[
         default_range: "None (>= 0.0)",
         description: "Simulation warm-up time in seconds before capturing --screenshot or starting --record-dir.",
         side_effect: "Allows lighting, entity interpolation, and ZBots to settle before capture.",
-        example: "cs-client --headless --demo --wait-seconds 2.0 --screenshot settled.png",
+        example: "cs-client --headless --map de_dust2 --wait-seconds 2.0 --screenshot settled.png",
     },
     CliFlagDoc {
         binary: "cs-client",
@@ -748,7 +730,7 @@ const CS_CLIENT_CLI_FLAGS: &[CliFlagDoc] = &[
         default_range: "None",
         description: "Directory where sequential PNG frames are written during deterministic headless video recording.",
         side_effect: "Creates the directory and writes frame_000001.png..frame_NNNNNN.png.",
-        example: "cs-client --demo --headless --record-dir ./frames --record-frames 120 --record-fps 30",
+        example: "cs-client --map de_dust2 --headless --record-dir ./frames --record-frames 120 --record-fps 30",
     },
     CliFlagDoc {
         binary: "cs-client",
@@ -757,7 +739,7 @@ const CS_CLIENT_CLI_FLAGS: &[CliFlagDoc] = &[
         default_range: "0",
         description: "Total number of frames captured into --record-dir before exiting cleanly.",
         side_effect: "Steps the deterministic clock by 1 / --record-fps per frame.",
-        example: "cs-client --demo --headless --record-dir ./frames --record-frames 72 --record-fps 24",
+        example: "cs-client --map de_dust2 --headless --record-dir ./frames --record-frames 72 --record-fps 24",
     },
     CliFlagDoc {
         binary: "cs-client",
@@ -766,7 +748,7 @@ const CS_CLIENT_CLI_FLAGS: &[CliFlagDoc] = &[
         default_range: "24.0 (clamped 1.0..=120.0)",
         description: "Fixed frame cadence used during --record-dir offline PNG sequence capture.",
         side_effect: "Decouples headless capture rate from wall-clock GPU speed for jitter-free showcase reels.",
-        example: "cs-client --demo --headless --record-dir ./frames --record-frames 180 --record-fps 60",
+        example: "cs-client --map de_dust2 --headless --record-dir ./frames --record-frames 180 --record-fps 60",
     },
 ];
 
@@ -926,10 +908,10 @@ pub(crate) fn collect_v1_search_entries(out: &mut Vec<SearchEntry>) {
             "r_rtx r_rtx_shadows r_rtx_reflections r_rtx_gi r_rtx_ao r_rtx_bounces r_rtx_spp r_rtx_denoise bvh sah water",
         ),
         (
-            "Browser PWA (cs-web), Instant Demo (dm_rusthouse), WebRTC P2P & HTTP/3 WebTransport",
+            "Browser PWA (cs-web), WebRTC P2P & HTTP/3 WebTransport",
             "./web-pwa.html#zero-upload-vfs",
-            "IndexedDB zero-upload Steam folder mounting, < 15 ms dm_rusthouse pack, ECDSA P-256 WebTransport serverCertificateHashes, cs-relay & GitHub Pages hosting.",
-            "web pwa cs-web indexeddb showdirectorypicker dm_rusthouse webrtc p2p webtransport http3 servercertificatehashes cs-relay github pages docker",
+            "IndexedDB zero-upload Steam folder mounting, ECDSA P-256 WebTransport serverCertificateHashes, cs-relay & GitHub Pages hosting.",
+            "web pwa cs-web indexeddb showdirectorypicker webrtc p2p webtransport http3 servercertificatehashes cs-relay github pages docker",
         ),
         (
             "HTTP/3 WebTransport (--webtransport-port) & ECDSA P-256 serverCertificateHashes",
@@ -1021,7 +1003,7 @@ pub(crate) fn render_parity_architecture_page() -> String {
         (
             "cs-assets",
             "Binary Codecs",
-            "BSP30, WAD3, MDL v10 StudioModel, SPR v2, NAV v5, skrifa TrueType bytecode hinting, VGUI2 .res, dm_rusthouse.",
+            "BSP30, WAD3, MDL v10 StudioModel, SPR v2, NAV v5, skrifa TrueType bytecode hinting, VGUI2 .res.",
         ),
         (
             "cs-proto48",
@@ -1827,7 +1809,6 @@ alias gfx_rtx "r_rtx 1; r_rtx_shadows 1; r_rtx_reflections 1; r_rtx_gi 1; r_rtx_
 pub(crate) fn render_web_pwa_page() -> String {
     let toc = [
         ("zero-upload-vfs", "Zero-Upload Steam Folder & IndexedDB"),
-        ("instant-demo", "< 15 ms Instant Demo (dm_rusthouse)"),
         ("webtransport-http3", "HTTP/3 WebTransport & Cert Hashes"),
         ("webrtc-p2p", "WebRTC P2P & cs-relay Signaling"),
         ("hosting-blueprints", "GitHub Pages, Docker & Reverse Proxy"),
@@ -1927,10 +1908,9 @@ play.example.com {
     let body = format!(
         r#"<section class="page-head">
   <div class="hero-kicker"><code>cs-web</code> &middot; INDEXEDDB VFS &middot; WEBRTC P2P &middot; HTTP/3 WEBTRANSPORT</div>
-  <h1>Browser PWA, Instant Demo &amp; HTTP/3 WebTransport</h1>
-  <p class="hero-lead">Browser client, local listen server, ZBots, and Python 3 runtime on <code>wasm32</code> — with local-only Steam folder mount, <code>dm_rusthouse</code> demo, WebRTC P2P, and HTTP/3 WebTransport datagrams.</p>
+  <h1>Browser PWA &amp; HTTP/3 WebTransport</h1>
+  <p class="hero-lead">Browser client, local listen server, ZBots, and Python 3 runtime on <code>wasm32</code> — with local-only Steam folder mount, WebRTC P2P, and HTTP/3 WebTransport datagrams.</p>
   <div class="stat-strip">
-    <div class="stat-tile"><span class="stat-num">&lt; 15 ms</span><span class="stat-label">dm_rusthouse Pack</span></div>
     <div class="stat-tile"><span class="stat-num">0 B</span><span class="stat-label">Valve Asset Uploads</span></div>
     <div class="stat-tile"><span class="stat-num">4010 B</span><span class="stat-label">WebTransport MTU</span></div>
     <div class="stat-tile"><span class="stat-num">WASM</span><span class="stat-label">Client + Server + Py3</span></div>
@@ -1943,26 +1923,21 @@ play.example.com {
   {vfs_json}
 </section>
 
-<section class="doc-section" id="instant-demo">
-  <h2>2. Clean-Room Instant Demo (<code>dm_rusthouse</code>)</h2>
-  <p><code>cs_assets::demo_pack::build_instant_demo_pack</code> generates a clean-room <code>BSP</code>, <code>WAD3</code>, <code>MDL</code>, <code>SPR</code>, <code>.nav</code>, and <code>.wav</code> pack in memory in <code>&lt; 15 ms</code> for 5v5 ZBot matches and the browser Python Playground without Steam files.</p>
-</section>
-
 <section class="doc-section" id="webtransport-http3">
-  <h2>3. HTTP/3 WebTransport (<code>--webtransport-port</code>) &amp; <code>serverCertificateHashes</code></h2>
+  <h2>2. HTTP/3 WebTransport (<code>--webtransport-port</code>) &amp; <code>serverCertificateHashes</code></h2>
   <p><code>--webtransport-port</code> exposes unreliable QUIC datagrams (up to <code>4010 B</code> per Protocol 48 packet) to avoid WebSocket TCP head-of-line blocking. <code>WebGameTransport</code> reads ephemeral ECDSA P-256 hashes from <code>/api/server-info</code> (or <code>?wt=&amp;wtHash=</code>) and falls back to <code>wss://</code> if UDP is blocked:</p>
   {wt_bash}
   {wt_server_info}
 </section>
 
 <section class="doc-section" id="webrtc-p2p">
-  <h2>4. WebRTC P2P Hosting &amp; <code>cs-relay</code></h2>
+  <h2>3. WebRTC P2P Hosting &amp; <code>cs-relay</code></h2>
   <p><code>WebRtcHostHub</code> runs <code>cs-local</code> + <code>cs-game</code> in the host tab over unordered RTCDataChannels (<code>?p2p=&lt;room&gt;</code>). For native UDP servers, <code>cs-relay</code> bridges WebSockets to explicitly allowlisted targets (<code>--relay-allow</code>) with per-IP rate limits:</p>
   {p2p_bash}
 </section>
 
 <section class="doc-section" id="hosting-blueprints">
-  <h2>5. GitHub Pages, Docker &amp; Reverse Proxy</h2>
+  <h2>4. GitHub Pages, Docker &amp; Reverse Proxy</h2>
   <p>On HTTPS static hosts, <code>web/app.js</code> requires encrypted <code>wss://</code> or HTTP/3 WebTransport and registers <code>sw.js</code> + <code>manifest.webmanifest</code>:</p>
   {build_deploy_bash}
   {proxy_cfg}
@@ -1971,8 +1946,8 @@ play.example.com {
 
     render_docs_shell(
         "web-pwa",
-        "Browser PWA (cs-web), Instant Demo, WebRTC P2P & HTTP/3 WebTransport",
-        "Deployment and architecture guide for the cs16-rs browser PWA: IndexedDB zero-upload Steam mounting, < 15 ms dm_rusthouse demo, HTTP/3 WebTransport serverCertificateHashes, WebRTC P2P, and cs-relay.",
+        "Browser PWA (cs-web), WebRTC P2P & HTTP/3 WebTransport",
+        "Deployment and architecture guide for the cs16-rs browser PWA: IndexedDB zero-upload Steam mounting, HTTP/3 WebTransport serverCertificateHashes, WebRTC P2P, and cs-relay.",
         &toc,
         &body,
         &[],

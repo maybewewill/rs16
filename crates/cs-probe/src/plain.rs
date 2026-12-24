@@ -99,7 +99,16 @@ pub fn shown(msg: &SvcMessage) -> Option<String> {
         SvcMessage::SetView(entity) => format!("view: {entity}"),
         SvcMessage::Director(data) => format!("dhud: {}", director_text(data)?),
         SvcMessage::TempEntity { te_type, raw } => match TempEffect::parse(*te_type, raw) {
-            Ok(TempEffect::TextMessage { channel, text, .. }) => format!("hud {channel}: {text}"),
+            Ok(TempEffect::TextMessage {
+                channel,
+                x,
+                y,
+                text,
+                ..
+            }) => {
+                let [x, y] = [x, y].map(|v| f32::from(v) / 8192.0);
+                format!("hud {channel} at {x:.2} {y:.2}: {text}")
+            }
             _ => format!("effect: {te_type}"),
         },
         SvcMessage::UserMsg { decoded, .. } => match decoded {

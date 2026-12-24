@@ -10,6 +10,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Removed
+
+- **Instant Demo:** the game no longer starts on generated maps and models. Gone are the button of the setup screen and `--demo` of `cs-client`, `--demo` of `cs-server`, the buttons of the web client and of the Python playground. Every program needs your Counter-Strike 1.6 folder; the generated pack stays for tests only and is not compiled into the programs.
+
 ### Added
 
 - **Custom crosshair** (`cl_crosshair_custom 1`, off by default) with the cvars and the ten styles of CS2, its sizes counted in units of CS:GO or in pixels. `print_crosshair_code` gives a `CS16-` code with all its settings; `apply_crosshair_code` also takes the codes of CS:GO and of CS2.

@@ -667,8 +667,66 @@ fn cvars_can_be_read_and_set() {
     assert_eq!(out(&mut h, "SV_Gravity"), "\"sv_gravity\" is \"600\"\n");
     assert_eq!(out(&mut h, "sv_gravity \"700\""), "");
     assert_eq!(out(&mut h, "sv_gravity"), "\"sv_gravity\" is \"700\"\n");
-    assert_eq!(out(&mut h, "nosuch 1"), "Unknown command \"nosuch\"\n");
-    assert_eq!(out(&mut h, "nosuch"), "Unknown command \"nosuch\"\n");
+    // The original says nothing of what it does not know.
+    assert_eq!(out(&mut h, "nosuch 1"), "");
+    assert_eq!(out(&mut h, "nosuch"), "");
+}
+
+#[test]
+fn a_part_of_an_address_bans_the_whole_net() {
+    let mut h = Harness::new(2);
+    assert_eq!(out(&mut h, "addip 5 10.1.3"), "");
+    assert_eq!(out(&mut h, "addip 0 172"), "");
+    let list = "IP filter list:\n 10.  1.  3.  0 : 5.000 min\n172.  0.  0.  0 : permanent\n";
+    assert_eq!(out(&mut h, "listip"), list);
+    let from = |a, b, c, d| PeerAddr::Udp(std::net::SocketAddr::from(([a, b, c, d], 27005)));
+    let mut bans = cs_engine::bans::BanList::default();
+    bans.add_ip(0.0, "10.1.3", 0.0).expect("a net");
+    assert!(bans.is_ip_banned(&from(10, 1, 3, 200), 1.0));
+    assert!(!bans.is_ip_banned(&from(10, 1, 4, 200), 1.0));
+    assert!(bans.write_ip_cfg(1.0).contains("addip 0.0 10.1.3.0\n"));
+    // The same net written in full is the same entry.
+    assert_eq!(out(&mut h, "addip 0 10.1.3.0"), "");
+    assert_eq!(out(&mut h, "removeip 10.1.3.0"), "IP filter removed.\n");
+    assert_eq!(out(&mut h, "removeip 172"), "IP filter removed.\n");
+    assert_eq!(out(&mut h, "listip"), "IP filter list: empty\n");
+    for bad in ["10.1.x", "10..1", "300", "1.2.3.4.5", "10."] {
+        assert!(out(&mut h, &format!("addip 0 {bad}")).starts_with("Bad filter address"));
+    }
+}
+
+#[test]
+fn an_alias_is_listed_and_run() {
+    let mut h = Harness::new(2);
+    let head = "Current alias commands:\n";
+    assert_eq!(out(&mut h, "alias"), head);
+    assert_eq!(
+        out(&mut h, "alias low \"sv_gravity 300; echo floating\""),
+        ""
+    );
+    assert_eq!(out(&mut h, "alias hi echo hi"), "");
+    assert_eq!(
+        out(&mut h, "alias"),
+        format!("{head}hi : echo hi \n\nlow : sv_gravity 300; echo floating \n\n")
+    );
+    assert_eq!(out(&mut h, "LOW"), "floating \n");
+    assert_eq!(h.server.cvar_str("sv_gravity"), "300");
+    // A second one of the name takes the place of the first.
+    assert_eq!(out(&mut h, "alias low echo again"), "");
+    assert_eq!(out(&mut h, "low"), "again \n");
+    assert_eq!(out(&mut h, "alias low"), "");
+    assert_eq!(out(&mut h, "low"), "");
+    // One that calls itself comes to an end.
+    out(&mut h, "alias loop \"loop; echo x\"");
+    assert!(out(&mut h, "loop").ends_with("x \n"));
+
+    let invalid = "Alias name is invalid\n";
+    assert_eq!(out(&mut h, "alias sv_gravity echo"), invalid);
+    assert_eq!(out(&mut h, "alias _special echo"), invalid);
+    assert_eq!(
+        out(&mut h, &format!("alias {} echo", "a".repeat(32))),
+        "Alias name is too long\n"
+    );
 }
 
 #[test]
@@ -690,11 +748,8 @@ fn game_commands_are_dispatched() {
     out(&mut h, "status");
     out(&mut h, "sv_gravity");
     assert!(h.server.game().server_commands.is_empty());
-    // An unclaimed command is offered to the game, then reported with a cleaned name.
-    assert_eq!(
-        out(&mut h, "bogus\x1b[1m"),
-        "Unknown command \"bogus?[1m\"\n"
-    );
+    // An unclaimed command is offered to the game.
+    assert_eq!(out(&mut h, "bogus\x1b[1m"), "");
     assert_eq!(h.server.game().server_commands.len(), 1);
 }
 
@@ -835,19 +890,32 @@ fn server_admin_commands_maps_version_ping_stats_user_serverinfo_localinfo_dropc
     assert_eq!(
         out(&mut h, "version"),
         format!(
-            "Protocol version 48\nExe version 1.1.2.7 (cstrike)\nExe build: 19:06:31 Oct  7 2024 ({build})\n"
+            "Protocol version 48\nExe version 1.1.2.7 (cstrike)\nExe build: 19:00:16 Oct  7 2024 ({build})\n"
         )
+    );
+
+    // The number of slots stays what it was at the start.
+    let slots = h.server.config().max_clients;
+    for name in ["maxplayers", "maxplayers 5 6"] {
+        let text = format!("\"maxplayers\" is \"{slots}\"\n");
+        assert_eq!(out(&mut h, name), text);
+    }
+    assert_eq!(
+        out(&mut h, "maxplayers 5"),
+        "maxplayers cannot be changed while a server is running.\n"
     );
 
     // Typed at the console these go on to a server, which this one is not connected to.
     for name in [
         "ping",
         "pause",
-        "setpause",
-        "unpause",
         "tell",
         "showinfo",
         "dropclient",
+        "god",
+        "notarget",
+        "fly",
+        "noclip",
     ] {
         assert_eq!(
             out(&mut h, &format!("{name} 1 x")),
@@ -896,9 +964,14 @@ fn server_admin_commands_maps_version_ping_stats_user_serverinfo_localinfo_dropc
     );
     assert_eq!(out(&mut h, "user Alice"), user_out);
 
-    let sinfo = out(&mut h, "serverinfo");
-    assert!(sinfo.starts_with("Server info settings:\n"), "{sinfo}");
-    assert!(sinfo.contains("\nsv_cheats           0\n"), "{sinfo}");
+    // The game directory and what was set here, not every cvar of the server.
+    let sinfo = "Server info settings:\n*gamedir            cstrike\n";
+    assert_eq!(out(&mut h, "serverinfo"), sinfo);
+    assert_eq!(out(&mut h, "serverinfo zz 5"), "");
+    assert_eq!(
+        out(&mut h, "serverinfo"),
+        format!("{sinfo}zz                  5\n")
+    );
 
     assert_eq!(out(&mut h, "localinfo"), "Local info settings:\n");
     assert_eq!(out(&mut h, "localinfo nextmap de_nuke"), "");

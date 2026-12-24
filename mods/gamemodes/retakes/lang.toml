@@ -20,6 +20,7 @@ RETAKES_SCRAMBLE = "\x04[Retakes]\x01 {team} hit a {streak}-round streak — rot
 RETAKES_ADMIN_SITE = "\x04[Retakes]\x01 Admin forced next bombsite to {site}."
 RETAKES_ADMIN_ROUND = "\x04[Retakes]\x01 Admin forced next round type to {round}."
 RETAKES_NO_ACCESS = "\x04[Retakes]\x01 Admin privileges required for this command."
+RETAKES_NO_BUY = "No buying here: choose your weapons with /guns"
 RETAKES_TEAM_CT = "CTs"
 RETAKES_TEAM_T = "Terrorists"
 
@@ -45,5 +46,6 @@ RETAKES_SCRAMBLE = "\x04[Retakes]\x01 {team} выиграли {streak} раун�
 RETAKES_ADMIN_SITE = "\x04[Retakes]\x01 Админ установил следующую точку: {site}."
 RETAKES_ADMIN_ROUND = "\x04[Retakes]\x01 Админ установил тип следующего раунда: {round}."
 RETAKES_NO_ACCESS = "\x04[Retakes]\x01 Для этой команды требуются права администратора."
+RETAKES_NO_BUY = "Покупка отключена: выберите оружие через /guns"
 RETAKES_TEAM_CT = "Спецназ"
 RETAKES_TEAM_T = "Террористы"

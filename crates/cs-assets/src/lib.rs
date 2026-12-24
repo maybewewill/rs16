@@ -3,6 +3,7 @@
 
 pub mod bounds;
 pub mod bsp;
+#[cfg(any(test, feature = "test-fixtures"))]
 pub mod demo_pack;
 pub mod detail;
 pub mod gamma;

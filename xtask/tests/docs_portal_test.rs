@@ -1023,7 +1023,6 @@ console.log("GAP-215 DRAWER OK");
         "--out-dir",
         "--embed-web",
         "--sys-ticrate",
-        "--demo",
         "--replay-rounds",
         "--walk-game",
         "--relay-no-rcon",

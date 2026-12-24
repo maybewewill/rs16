@@ -36,7 +36,7 @@ Counter-Strike 1.6 & GoldSrc Protocol 48 engine, client, and dedicated server in
 
 | | |
 |---|---|
-| <img src=".github/assets/shot-dust2-hud.jpg" alt="de_dust2" width="100%"><br><sub><b>de_dust2</b> (1920×1080)</sub> | <img src=".github/assets/shot-instant-demo.jpg" alt="dm_rusthouse Instant Demo" width="100%"><br><sub><b>dm_rusthouse</b> Instant Demo</sub> |
+| <img src=".github/assets/shot-dust2-hud.jpg" alt="de_dust2" width="100%"><br><sub><b>de_dust2</b> (1920×1080)</sub> | |
 | <img src=".github/assets/shot-main-menu.jpg" alt="Main Menu" width="100%"><br><sub><b>Main Menu</b></sub> | <img src=".github/assets/shot-buy-menu.jpg" alt="VGUI2 Buy Menu" width="100%"><br><sub><b>VGUI2 Buy Menu</b></sub> |
 | <img src=".github/assets/shot-inferno-hud.jpg" alt="de_inferno" width="100%"><br><sub><b>de_inferno</b></sub> | <img src=".github/assets/shot-nuke-hud.jpg" alt="de_nuke" width="100%"><br><sub><b>de_nuke</b></sub> |
 | <img src=".github/assets/shot-scoreboard.jpg" alt="Scoreboard" width="100%"><br><sub><b>Scoreboard (5v5 ZBots)</b></sub> | <img src=".github/assets/shot-console.jpg" alt="Developer Console" width="100%"><br><sub><b>Developer Console</b></sub> |
@@ -47,7 +47,7 @@ Counter-Strike 1.6 & GoldSrc Protocol 48 engine, client, and dedicated server in
 
 - **Protocol 48 interop** is partial. The [Build 10210 parity audit (RU)](docs/PARITY_HONEST_ASSESSMENT.md) records successful LAN sessions, connection failures and gaps in testing against Steam CS 1.6. The project includes `de_*`/`cs_*`/`as_*`/`es_*` modes, 28 weapons + shield, `cs-hltv`, `cs-master`, `.dem` demos, HTTP/3 WebTransport, and Steam Voice.
 - **Native & Browser:** `wgpu` desktop client (Vulkan/DX12/Metal) and `wasm32` WebGPU/WebGL2 browser PWA with local read-only Steam folder mount (IndexedDB cached, never uploaded).
-- **Instant Demo & ZBots:** 5v5 `CCSBot` AI and clean-room procedural `dm_rusthouse` arena (`--demo`) — zero Steam files required.
+- **ZBots:** 5v5 `CCSBot` AI.
 - **5-Language Sandboxed Mods:** Run Python 3 (`< 5 ms` hot-reload), Rust, C++20, Go/WASI, and legacy `.amxx` plugins side-by-side, plus 15 built-in mods (`retakes`, `multi_1v1`, `csdm`, `gungame`, `zombie_plague`, `semiclip`, etc.).
 - **Built-In Server Ops:** Single-binary `cs-server`, Docker image (`ghcr.io/maybewewill/cs16-rs`), Web Admin Panel (`/admin`), RCON, ResMon profiler, and 2D round replays.
 - **Opt-In Extras (all `0` by default):** Practice/scrim/KZ CVars (`sv_showimpacts`, `sv_grenade_trajectory`, `rethrow`, `lo3`, `sv_kz_mode`, `cl_ljstats`, `spec_xray`) and optional graphics (`r_fsr`, `r_rtx`).
@@ -56,11 +56,11 @@ Counter-Strike 1.6 & GoldSrc Protocol 48 engine, client, and dedicated server in
 
 ## Quick Start
 
-No Valve assets are stored in this repository. Use `--demo` (or **Play Instant Demo** in the browser) with zero external files, or mount your retail Steam `Half-Life` folder read-only (auto-discovered via Steam `libraryfolders.vdf`, or set via `--gamedir` / `CS16_GAMEDIR`).
+No Valve assets are stored in this repository. Mount your retail Steam `Half-Life` folder read-only (auto-discovered via Steam `libraryfolders.vdf`, or set via `--gamedir` / `CS16_GAMEDIR`).
 
 ### Browser
 
-Open **[https://maybewewill.github.io/cs16-rs/](https://maybewewill.github.io/cs16-rs/)** and click **Play Instant Demo** (or open [/playground/](https://maybewewill.github.io/cs16-rs/playground/) to edit Python mods live).
+Open **[https://maybewewill.github.io/cs16-rs/](https://maybewewill.github.io/cs16-rs/)** and mount your Half-Life folder (or open [/playground/](https://maybewewill.github.io/cs16-rs/playground/) to edit Python mods live).
 
 Self-host the browser client, HTTP/3 WebTransport, and Web Admin (`/admin`):
 
@@ -81,9 +81,6 @@ The easiest way in is the launcher: start `cs16-launcher`, choose the folder of 
 # Build the game and the launcher, then start the launcher
 cargo build --release -p cs-client
 cargo run --release -p cs-client --bin cs16-launcher
-
-# 5v5 Instant Demo on dm_rusthouse (no Steam files needed)
-cargo run --release -p cs-client -- --demo
 
 # Launch with auto-discovered retail Steam Half-Life assets
 cargo run --release -p cs-client -- --map de_dust2
@@ -140,7 +137,7 @@ Measured on identical hardware (Windows 11 `x86_64`, RTX 5070 Laptop / Vulkan, `
 | Tick Rate Ceiling | `646 Hz` (0 bots) | **`2,506 Hz`** (32p + 31 bots, `0.40 ms`) | **3.88x higher** |
 | Headless GPU (`1280×800`) | OpenGL 1.1 | **`0.41 ms`** (`2,440 FPS`, `67` DCs) | GPU skinning + 1-DC smoke |
 | Server Binary Size | `29.83 MiB` (12 files) | **`15.87 MiB`** (1 binary) | **-46.8%** |
-| Browser WASM (`cs_web_bg.wasm`) | — | **`4.67 MiB`** gzip (`14.64 MiB` raw) | `< 150 ms` demo boot |
+| Browser WASM (`cs_web_bg.wasm`) | — | **`4.67 MiB`** gzip (`14.64 MiB` raw) | |
 
 ---
 

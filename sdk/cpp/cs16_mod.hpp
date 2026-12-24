@@ -463,7 +463,8 @@ public:
     int32_t screen_shake(float amplitude, float duration_sec, float frequency) const {
         return cs16_screen_shake(slot, amplitude, duration_sec, frequency);
     }
-    // The text of a box that only a client mod draws, for a client that runs none (channel 1-4).
+    // A status line that stays (channel 1-4). When the mod has a client part, only clients
+    // without client mods get it.
     int32_t plain_hud(int32_t channel, float x, float y, Color col, StrView text) const {
         return cs16_plain_hud(slot, channel, x, y, col.pack_rgb(), text.data(), text.i32_len());
     }

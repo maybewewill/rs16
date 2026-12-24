@@ -616,10 +616,17 @@ fn gap_015_console_echo_cvarlist_cmdlist_restart_serverinfo_stats_exec() {
 
     // `cvarlist`
     let cv_grav = out(&mut h, "cvarlist sv_grav");
-    assert!(
-        cv_grav.contains("sv_gravity") && cv_grav.contains("1 CVars for [sv_grav]"),
-        "{cv_grav}"
+    let foot = "--------------\n  1 CVars for [sv_grav]\nCvarList ? for syntax\n";
+    assert_eq!(
+        cv_grav,
+        format!("CVar List\n--------------\nsv_gravity      :      800, sv\n{foot}")
     );
+    // Numbers with a fraction, texts that are no number, and the marks of the flags.
+    out(&mut h, "sv_gravity 612.5");
+    assert!(out(&mut h, "cvarlist sv_grav").contains("\nsv_gravity      :  612.500, sv\n"));
+    out(&mut h, "sv_gravity 800");
+    assert!(out(&mut h, "cvarlist hostname").contains("\nhostname        :        0"));
+    assert!(out(&mut h, "cvarlist sv_aim").contains("\nsv_aim          :        0, a\n"));
     assert!(out(&mut h, "cvarlist ?").contains("cvarlist.txt"));
     let cv_srv = out(&mut h, "cvarlist -s");
     assert!(

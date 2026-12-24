@@ -1,9 +1,11 @@
 //! Texts of engine commands that a server's console and a client print alike.
 
-/// `Host_Version_f` (hw.dll `0x101d08a0`).
-pub fn version(build: i32) -> String {
+/// `Host_Version_f` (hw.dll `0x101d08a0`). The dedicated server's engine was built six minutes
+/// before the client's.
+pub fn version(build: i32, dedicated: bool) -> String {
+    let time = if dedicated { "19:00:16" } else { "19:06:31" };
     format!(
-        "Protocol version 48\nExe version 1.1.2.7 (cstrike)\nExe build: 19:06:31 Oct  7 2024 ({build})\n"
+        "Protocol version 48\nExe version 1.1.2.7 (cstrike)\nExe build: {time} Oct  7 2024 ({build})\n"
     )
 }
 

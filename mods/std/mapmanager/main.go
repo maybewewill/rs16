@@ -198,6 +198,10 @@ func finishMapVote(_ int32) cs16mod.HookAction {
 }
 
 func openNominationMenu(p cs16mod.Player) {
+	if voteActive {
+		p.SayTr("MAP_VOTE_RUNNING")
+		return
+	}
 	title := cs16mod.MenuYellow + p.Tr("MAP_NOM_TITLE") + cs16mod.MenuWhite
 	menu := cs16mod.NewMenu(title, func(pl cs16mod.Player, _ uint32, itemIndex int32, info string) cs16mod.HookAction {
 		if itemIndex == cs16mod.MenuExit || info == "" {
@@ -220,12 +224,21 @@ func nominateMap(p cs16mod.Player, mapName string) {
 		openNominationMenu(p)
 		return
 	}
+	if voteActive {
+		p.SayTr("MAP_VOTE_RUNNING")
+		return
+	}
+	if clean == currentMapCached {
+		p.SayTr("MAP_NOM_CURRENT", cs16mod.Arg("map", clean))
+		return
+	}
 	if len(nominations) >= 4 {
 		p.SayTr("MAP_NOM_FULL")
 		return
 	}
 	for _, existing := range nominations {
 		if existing == clean {
+			p.SayTr("MAP_NOM_ALREADY", cs16mod.Arg("map", clean))
 			return
 		}
 	}
@@ -235,6 +248,7 @@ func nominateMap(p cs16mod.Player, mapName string) {
 
 func handleRtv(p cs16mod.Player, _ string) cs16mod.HookAction {
 	if voteActive {
+		p.SayTr("MAP_VOTE_RUNNING")
 		return cs16mod.Handled
 	}
 	if rtvVoters[p.Slot] {
@@ -351,7 +365,12 @@ func init() {
 	})
 
 	cs16mod.OnCommand("amx_votemap", func(p cs16mod.Player, _ string) cs16mod.HookAction {
-		if p.HasFlag('j') {
+		switch {
+		case !p.HasFlag('j'):
+			p.SayTr("MAP_NO_ACCESS")
+		case voteActive:
+			p.SayTr("MAP_VOTE_RUNNING")
+		default:
 			startMapVote()
 		}
 		return cs16mod.Handled

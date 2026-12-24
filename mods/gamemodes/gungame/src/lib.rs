@@ -2,12 +2,12 @@
 //!
 //! Full 26-weapon ladder (`glock18 -> ... -> awp -> hegrenade -> knife`), knife level-steal,
 //! instant respawn timer, leader `GlowShell`, cyan `vfx::shockwave_ring` on level-up, and
-//! classic amber HUD level progress bar.
+//! an amber status line with the level, its weapon and the next one.
 
 use std::sync::{Mutex, OnceLock};
 
 use cs_mod_sdk::{
-    ArmorKind, HookAction, HookId, HookPhase, HostBridge, HudMessageSpec, Player, cs_mod_init, vfx,
+    ArmorKind, HookAction, HookId, HookPhase, HostBridge, Player, cs_mod_init, vfx,
 };
 
 cs_mod_sdk::cs16_wasm_host_bridge!();
@@ -64,6 +64,16 @@ fn broadcast_tr(host: &mut impl HostBridge, key: &str, args: &[(&str, &str)]) {
     }
 }
 
+fn show_level(host: &mut impl HostBridge, slot: u8, level: u8) {
+    let idx = usize::from(level).min(LADDER.len() - 1);
+    let weapon = LADDER[idx].to_ascii_uppercase();
+    let next = LADDER
+        .get(idx + 1)
+        .map_or("VICTORY".to_string(), |w| w.to_ascii_uppercase());
+    let text = format!("Level {}/{} {weapon} | Next: {next}", idx + 1, LADDER.len());
+    Player::new(slot).plain_hud(host, 4, [-1.0, 0.02], [255, 160, 0], &text);
+}
+
 fn equip_level(host: &mut impl HostBridge, slot: u8, level: u8) {
     let idx = usize::from(level).min(LADDER.len() - 1);
     let wep = LADDER[idx];
@@ -74,32 +84,7 @@ fn equip_level(host: &mut impl HostBridge, slot: u8, level: u8) {
         p.give_weapon(host, wep);
     }
     p.set_armor(host, 100, ArmorKind::VestHelm);
-    let filled = ((usize::from(level) + 1) * 10) / LADDER.len();
-    let mut bar = String::with_capacity(12);
-    bar.push('[');
-    for i in 0..10 {
-        bar.push(if i < filled { '#' } else { '-' });
-    }
-    bar.push(']');
-    host.hud_message(&HudMessageSpec {
-        slot: Some(slot),
-        channel: 3,
-        x: 0.02,
-        y: 0.25,
-        effect: 0,
-        rgba1: [255, 160, 0, 255],
-        rgba2: [255, 220, 120, 255],
-        fadein: 0.05,
-        hold: 5.0,
-        fadeout: 0.2,
-        fxtime: 0.0,
-        text: format!(
-            "GG LVL {}/26 {} {}",
-            level + 1,
-            wep.to_ascii_uppercase(),
-            bar
-        ),
-    });
+    show_level(host, slot, level);
 }
 
 fn refresh_leader_glow(host: &mut impl HostBridge) {
@@ -150,6 +135,11 @@ fn advance_player(host: &mut impl HostBridge, slot: u8) {
         let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
         st.levels = [0; 32];
         drop(st);
+        for s in 0..host.player_max_clients() {
+            if host.player_is_active(s) {
+                show_level(host, s, 0);
+            }
+        }
         host.server_exec("sv_restart 3");
         return;
     }
@@ -179,7 +169,12 @@ pub fn init_mod(host: &mut impl HostBridge) -> i32 {
 
 pub fn dispatch_hook(host: &mut impl HostBridge, hook: HookId, phase: HookPhase) -> HookAction {
     match (hook, phase) {
-        (HookId::CanBuyItem, HookPhase::Pre) => HookAction::Supercede,
+        (HookId::CanBuyItem, HookPhase::Pre) => {
+            let p = Player::new(host.hook_arg_i32(0).clamp(0, 31) as u8);
+            let text = p.tr(host, "GG_NO_BUY", &[]);
+            p.center_print(host, &text);
+            HookAction::Supercede
+        }
         (HookId::PlayerSpawn, HookPhase::Post) => {
             let slot = host.hook_arg_i32(0).clamp(0, 31) as u8;
             let lv = state().lock().unwrap_or_else(|e| e.into_inner()).levels[usize::from(slot)];
@@ -196,11 +191,13 @@ pub fn dispatch_hook(host: &mut impl HostBridge, hook: HookId, phase: HookPhase)
                 if weapon.eq_ignore_ascii_case("knife") {
                     let v_name = Player::new(victim).name(host);
                     let k_name = Player::new(kslot).name(host);
-                    {
+                    let v_level = {
                         let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
                         let v_lv = &mut st.levels[usize::from(victim)];
                         *v_lv = v_lv.saturating_sub(1);
-                    }
+                        *v_lv
+                    };
+                    show_level(host, victim, v_level);
                     broadcast_tr(
                         host,
                         "GG_STEAL",

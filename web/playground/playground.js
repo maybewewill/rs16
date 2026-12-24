@@ -684,7 +684,6 @@ function refreshMaps(preferredMap = '') {
   const pick =
     (preferredMap && maps.includes(preferredMap) && preferredMap) ||
     (maps.includes('de_dust2') && 'de_dust2') ||
-    (maps.includes('dm_rusthouse') && 'dm_rusthouse') ||
     maps[0];
   for (const m of maps) {
     const opt = document.createElement('option');
@@ -732,43 +731,33 @@ function replaceCanvasElement(oldCanvas) {
   return fresh;
 }
 
-function startInstantDemo() {
-  if (!cs16Web) return;
-  audio?.unlock();
-  cs16Web.unlockAudio?.();
-  hotReloadEditor();
-  const bots = Math.max(0, Math.min(15, Number(botsInput?.value || 9)));
-  const t0 = performance.now();
-  const res = cs16Web.startInstantDemo?.(bots);
-  const ms = Math.max(1, Math.round(performance.now() - t0));
-  if (!res || !res.ok) {
-    setGameStatus(`Instant Demo failed: ${res?.error || 'unavailable'}`);
-    return;
-  }
-  const mapName = res.map || 'dm_rusthouse';
-  refreshMaps(mapName);
-  canvasOverlay?.classList.add('hidden');
-  setGameStatus(`Live: ${mapName} (${bots} bots, booted in ${ms} ms) — Click canvas to aim, Esc to edit`);
-  setOverlayAssetStatus(`Instant Demo ready (${res.files || 0} procedural files)`);
-  pollModTelemetry();
+function askForGameFolder() {
+  const text = 'No game files — mount your Half-Life folder (the one with cstrike/ and valve/) first';
+  canvasOverlay?.classList.remove('hidden');
+  setOverlayAssetStatus(text);
+  setGameStatus(text);
 }
 
 function startSelectedMap() {
-  if (!cs16Web) return;
-  const map = mapSelect?.value || 'dm_rusthouse';
+  if (!cs16Web) return false;
   const maps = cs16Web.listMaps?.() || [];
-  if (map === 'dm_rusthouse' && !maps.includes('dm_rusthouse')) {
-    startInstantDemo();
-    return;
+  if (maps.length === 0) {
+    askForGameFolder();
+    return false;
   }
+  const map = mapSelect?.value || maps[0];
   audio?.unlock();
   cs16Web.unlockAudio?.();
   hotReloadEditor();
   const bots = Math.max(0, Math.min(15, Number(botsInput?.value || 9)));
-  cs16Web.startLocal?.(map, bots);
+  if (!cs16Web.startLocal?.(map, bots)) {
+    setGameStatus(`Could not start ${map} — see the browser console`);
+    return false;
+  }
   canvasOverlay?.classList.add('hidden');
   setGameStatus(`Live: ${map} (${bots} bots) — Click canvas to aim, Esc to edit`);
   pollModTelemetry();
+  return true;
 }
 
 async function mountSteamBatch(loaderPromise) {
@@ -866,9 +855,7 @@ async function main() {
     btn.addEventListener('click', () => {
       const cmd = btn.getAttribute('data-cmd');
       if (!cmd || !cs16Web) return;
-      if (!cs16Web.isSessionActive?.()) {
-        startInstantDemo();
-      }
+      if (!cs16Web.isSessionActive?.() && !startSelectedMap()) return;
       cs16Web.execCommand?.(cmd);
       appendConsole('info', 'cmd', `> ${cmd}`);
       setTimeout(pollModTelemetry, 80);
@@ -878,9 +865,7 @@ async function main() {
   const runQuickCmd = () => {
     const cmd = quickCmdInput?.value?.trim();
     if (!cmd || !cs16Web) return;
-    if (!cs16Web.isSessionActive?.()) {
-      startInstantDemo();
-    }
+    if (!cs16Web.isSessionActive?.() && !startSelectedMap()) return;
     cs16Web.execCommand?.(cmd);
     appendConsole('info', 'cmd', `> ${cmd}`);
     quickCmdInput.value = '';
@@ -976,11 +961,9 @@ async function main() {
     }
   } catch {}
 
-  // Pre-validate & queue the initial editor plugin so starting Instant Demo activates it on tick 0
+  // Pre-validate & queue the initial editor plugin so starting a game activates it on tick 0
   hotReloadEditor();
 
-  document.getElementById('btn-start-demo')?.addEventListener('click', startInstantDemo);
-  document.getElementById('btn-overlay-demo')?.addEventListener('click', startInstantDemo);
   document.getElementById('btn-start-map')?.addEventListener('click', startSelectedMap);
   document.getElementById('btn-fullscreen')?.addEventListener('click', () => {
     canvas?.requestFullscreen?.().catch(() => input?.toggleFullscreen());

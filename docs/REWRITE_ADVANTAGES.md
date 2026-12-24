@@ -39,9 +39,9 @@ Visual parity (`cargo run --release -p xtask -- visual-diff` on `de_dust2` `1280
 | Artifact | Size | Contents |
 |---|---:|---|
 | `cs-server.exe` (`x86_64`) | **`15.87 MiB`** | Protocol 48 engine, ZBots, Web Admin, embedded PWA, WebTransport, 5-lang mod host |
-| `cs-client.exe` (`x86_64`) | **`26.61 MiB`** | `wgpu 30` Vulkan/DX12 client, VGUI2, audio, Steam Voice, listen server, `dm_rusthouse` |
+| `cs-client.exe` (`x86_64`) | **`26.61 MiB`** | `wgpu 30` Vulkan/DX12 client, VGUI2, audio, Steam Voice, listen server |
 | `cs-hltv` / `cs-probe` / `cs-master` / `cs-relay` | **`1.76` / `1.56` / `1.14` / `1.13 MiB`** | Standalone infrastructure binaries |
-| `cs_web_bg.wasm` (Browser PWA) | **`14.64 MiB` raw / `4.67 MiB` `gzip -9`** | Full engine, renderer, ZBots, Python 3 runtime, clean-room `dm_rusthouse` (`< 150 ms` boot) |
+| `cs_web_bg.wasm` (Browser PWA) | **`14.64 MiB` raw / `4.67 MiB` `gzip -9`** | Full engine, renderer, ZBots, Python 3 runtime |
 
 ---
 

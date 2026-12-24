@@ -3,12 +3,16 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 
 use common::{Bench, entity};
 use cs_assets::bsp::{BspMap, BspModel, ClipNode, Entity, Leaf, LightmapAtlas, Node, Plane};
-use cs_engine::{GameDll, ServerMap};
+use cs_engine::{EngineApi, GameDll, ServerMap};
+use cs_game::GameState;
+use cs_game::mod_hooks::CsHookSink;
 use cs_game::player::{DEAD_NO, Team};
+use cs_mod_api::{CanBuyItemCtx, HookAction, HookPhase};
 use glam::Vec3;
 
 const CONTENTS_EMPTY: i32 = -1;
@@ -312,6 +316,46 @@ fn a_bot_without_an_allowed_weapon_tries_seven_times() {
     assert_eq!(weapon, None);
     let armour = armour.expect("armour") - start;
     assert!((3.2..6.5).contains(&armour), "armour after {armour} s");
+}
+
+/// Refuses the shield and keeps who asked for it.
+struct NoShield(Arc<Mutex<BTreeSet<u8>>>);
+
+impl CsHookSink for NoShield {
+    fn on_can_buy_item(
+        &mut self,
+        _g: &mut GameState,
+        _eng: &mut EngineApi<'_>,
+        _phase: HookPhase,
+        ctx: &mut CanBuyItemCtx,
+    ) -> HookAction {
+        if ctx.item_id != 99 {
+            return HookAction::Continue;
+        }
+        self.0.lock().unwrap().insert(ctx.slot);
+        HookAction::Supercede
+    }
+}
+
+#[test]
+fn a_bot_that_a_plugin_refuses_the_shield_buys_a_weapon() {
+    let mut b = bot_bench("300 0 36", "-300 0 36", 8);
+    let refused = Arc::new(Mutex::new(BTreeSet::new()));
+    let sink = Box::new(NoShield(refused.clone()));
+    b.run(move |game, _| {
+        game.set_hook_sink(sink);
+    });
+    let _ = b.server.console_command("mp_startmoney 2600");
+    for _ in 0..5 {
+        let _ = b.server.console_command("bot_add_ct");
+    }
+    b.step(700);
+    let refused = refused.lock().unwrap();
+    assert!(!refused.is_empty(), "no bot asked for a shield");
+    for &slot in refused.iter() {
+        let armed = b.run(move |game, _| game.weapons_mask(slot).is_some_and(|(_, p)| p));
+        assert!(armed, "slot {slot}");
+    }
 }
 
 /// Each alone on the map, so that no fight ends the round, and with money for any weapon.

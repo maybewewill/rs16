@@ -1,6 +1,6 @@
 # Deploying `cs16-rs`
 
-> No Valve assets are bundled with `cs16-rs` or its Docker image. Mount your Half-Life / CS 1.6 directory read-only, or pass `--demo` to run clean-room `dm_rusthouse`.
+> No Valve assets are bundled with `cs16-rs` or its Docker image. Mount your Half-Life / CS 1.6 directory read-only.
 
 ## 1. Single-Binary `cs-server`
 
@@ -26,7 +26,7 @@ cargo build --release -p cs-server --bin cs-server
 | `--proto48` / `-console` | _(switch)_ | Protocol 48 dedicated server mode (HLDS-compatible no-op). |
 | `--gamedir` / `-g` | `<path>` | Half-Life root containing `cstrike/` and `valve/` (or `CS16_GAMEDIR`). |
 | `-game` | `<mod>` | Mod subdir under `--gamedir` (default `cstrike`). |
-| `--map` / `-m` / `+map` | `<name>` | Starting map (default `de_dust2`, or `dm_rusthouse` with `--demo`). |
+| `--map` / `-m` / `+map` | `<name>` | Starting map (default `de_dust2`). |
 | `--ip` / `-ip` / `+ip` | `<addr>` | Bind address (default `0.0.0.0`). |
 | `--port` / `-p` / `-port` / `+port` | `<u16>` | UDP Protocol 48 game, A2S, and RCON port (default `27015`). |
 | `--maxplayers` / `-maxplayers` / `+maxplayers` | `1..32` | Max player slots. |
@@ -51,7 +51,6 @@ cargo build --release -p cs-server --bin cs-server
 | `-insecure` | _(switch)_ | Advertise non-VAC/insecure in `A2S_INFO`. |
 | `--relay-allow` | `<ip:port>` | Allowlisted UDP target for `/relay` WS-to-UDP bridge (repeatable; needs `--web-port`). |
 | `--relay-no-rcon` | _(switch)_ | Block RCON OOB packets on `/relay`. |
-| `--demo` | _(switch)_ | Boot clean-room `dm_rusthouse` with no retail assets. |
 | `--walk-game` | _(switch)_ | Minimal walk-only engine test mode. |
 | `+<cvar> <value>` | `<val>` | Set initial CVar at startup (e.g. `+rcon_password secret +mp_freezetime 0`). |
 

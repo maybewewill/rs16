@@ -246,7 +246,9 @@ fn buy(g: &mut GameState, eng: &mut EngineApi<'_>, slot: usize, state: &mut BuyS
     };
     if !has_primary(g, slot) {
         if state.shield {
+            g.shield_refused = false;
             command(g, eng, slot, "shield");
+            state.shield = !g.shield_refused;
         } else {
             buy_random_primary(g, eng, slot, team, state.retries);
         }

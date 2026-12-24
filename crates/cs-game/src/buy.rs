@@ -57,6 +57,7 @@
 
 use cs_engine::consts::{MOVETYPE_NONE, SOLID_TRIGGER};
 use cs_engine::{EdictId, EngineApi, MsgDest};
+use cs_mod_api::{CanBuyItemCtx, HookPhase};
 use cs_proto48::usermsg::CsUserMsg;
 use glam::Vec3;
 
@@ -691,6 +692,61 @@ fn menu_item(menu: Menu, team: Team, key: i32) -> Option<i32> {
     }
 }
 
+/// The purchase with the price the mods want; `None` when one of them refuses it.
+fn ask_mods(
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+    slot: u8,
+    item_id: u8,
+    price: i32,
+) -> Option<CanBuyItemCtx> {
+    let mut ctx = CanBuyItemCtx {
+        slot,
+        item_id,
+        price,
+    };
+    let action = crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
+        sink.on_can_buy_item(g, eng, HookPhase::Pre, &mut ctx)
+    });
+    ctx.price = ctx.price.max(0);
+    (action != cs_mod_api::HookAction::Supercede).then_some(ctx)
+}
+
+/// Tells the mods that the item is bought.
+fn tell_mods(g: &mut GameState, eng: &mut EngineApi<'_>, mut ctx: CanBuyItemCtx) {
+    let _ = crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
+        sink.on_can_buy_item(g, eng, HookPhase::Post, &mut ctx)
+    });
+}
+
+/// Sells the shield to a player who may have it.
+fn buy_shield(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) -> bool {
+    let Some(ctx) = ask_mods(
+        g,
+        eng,
+        slot,
+        WeaponId::ShieldGun as i32 as u8,
+        SHIELDGUN_PRICE,
+    ) else {
+        g.shield_refused = true;
+        return false;
+    };
+    let player = g.players.get(usize::from(slot)).and_then(Option::as_ref);
+    if player.map_or(0, |p| p.money) < ctx.price {
+        not_enough_money(g, eng, slot);
+        return false;
+    }
+    if buy_stopped(g, eng, slot, CSI_SHIELD) {
+        g.shield_refused = true;
+        return false;
+    }
+    inventory::drop_primary(g, eng, slot);
+    inventory::give_shield(g, eng, slot, true, eng.client_edict(slot));
+    money::add_account(g, eng, slot, -ctx.price, true);
+    tell_mods(g, eng, ctx);
+    true
+}
+
 /// Whether a plugin keeps the player from the item it is about to get.
 fn buy_stopped(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, item: i32) -> bool {
     crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
@@ -892,16 +948,7 @@ pub(crate) fn buy_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, ite
                 say(g, eng, slot, "#Cannot_Buy_This");
                 return;
             }
-            if account < SHIELDGUN_PRICE {
-                not_enough_money(g, eng, slot);
-                return;
-            }
-            if buy_stopped(g, eng, slot, CSI_SHIELD) {
-                return;
-            }
-            inventory::drop_primary(g, eng, slot);
-            inventory::give_shield(g, eng, slot, true, eng.client_edict(slot));
-            money::add_account(g, eng, slot, -SHIELDGUN_PRICE, true);
+            buy_shield(g, eng, slot);
             return;
         }
         SLOT_ITEM_NVG => {
@@ -912,7 +959,10 @@ pub(crate) fn buy_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, ite
                 say(g, eng, slot, "#Already_Have_One");
                 return;
             }
-            if account >= NVG_PRICE {
+            let Some(ctx) = ask_mods(g, eng, slot, 106, NVG_PRICE) else {
+                return;
+            };
+            if account >= ctx.price {
                 if buy_stopped(g, eng, slot, CSI_NVGS) {
                     return;
                 }
@@ -928,8 +978,9 @@ pub(crate) fn buy_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, ite
                 } else {
                     false
                 };
-                money::add_account(g, eng, slot, -NVG_PRICE, true);
+                money::add_account(g, eng, slot, -ctx.price, true);
                 send_item_status(eng, slot, true, has_defuser);
+                tell_mods(g, eng, ctx);
                 return;
             }
         }
@@ -944,23 +995,27 @@ pub(crate) fn buy_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, ite
                 say(g, eng, slot, "#Already_Have_One");
                 return;
             }
-            if account >= DEFUSEKIT_PRICE {
+            let Some(ctx) = ask_mods(g, eng, slot, 107, DEFUSEKIT_PRICE) else {
+                return;
+            };
+            if account >= ctx.price {
                 if buy_stopped(g, eng, slot, CSI_DEFUSER) {
                     return;
                 }
                 // In the order of mp.dll 0x10060bed..0x10060c9a.
                 crate::player::wear_defuser(g, eng, slot);
-                money::add_account(g, eng, slot, -DEFUSEKIT_PRICE, true);
+                money::add_account(g, eng, slot, -ctx.price, true);
                 // Vanilla (`!REGAMEDLL_FIXES`): `CHAN_ITEM` rather than `CHAN_VOICE`.
                 item_sound(eng, slot, "items/kevlar.wav");
                 crate::player::send_defuser_status(g, eng, slot);
                 crate::messages::set_scoreboard_attributes(g, eng, usize::from(slot));
+                tell_mods(g, eng, ctx);
                 return;
             }
         }
         _ => return,
     }
-    let Some((item, mut price)) = purchase else {
+    let Some((item, price)) = purchase else {
         not_enough_money(g, eng, slot);
         return;
     };
@@ -970,24 +1025,12 @@ pub(crate) fn buy_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, ite
         SLOT_ITEM_FLASHGREN => WeaponId::Flashbang as i32 as u8,
         SLOT_ITEM_HEGREN => WeaponId::HeGrenade as i32 as u8,
         SLOT_ITEM_SMOKEGREN => WeaponId::SmokeGrenade as i32 as u8,
-        SLOT_ITEM_NVG => 106u8,
-        SLOT_ITEM_DEFUSEKIT => 107u8,
-        SLOT_ITEM_SHIELD => WeaponId::ShieldGun as i32 as u8,
         _ => 0u8,
     };
-    let mut buy_ctx = cs_mod_api::CanBuyItemCtx {
-        slot,
-        item_id: item_code,
-        price,
-    };
-    if crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
-        sink.on_can_buy_item(g, eng, cs_mod_api::HookPhase::Pre, &mut buy_ctx)
-    }) == cs_mod_api::HookAction::Supercede
-    {
+    let Some(ctx) = ask_mods(g, eng, slot, item_code, price) else {
         return;
-    }
-    price = buy_ctx.price.max(0);
-    if account < price {
+    };
+    if account < ctx.price {
         not_enough_money(g, eng, slot);
         return;
     }
@@ -1000,10 +1043,8 @@ pub(crate) fn buy_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, ite
             inventory::give_named_item(g, eng, slot, class);
         }
     }
-    money::add_account(g, eng, slot, -price, true);
-    let _ = crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
-        sink.on_can_buy_item(g, eng, cs_mod_api::HookPhase::Post, &mut buy_ctx)
-    });
+    money::add_account(g, eng, slot, -ctx.price, true);
+    tell_mods(g, eng, ctx);
 }
 
 /// `CanBuyWeaponByMaptype` (`weapontype.cpp` 596-680): the weapons a team can buy, taking
@@ -1134,44 +1175,20 @@ pub(crate) fn buy_weapon_by_id(
         return false;
     }
     if id == WeaponId::ShieldGun {
-        let account = g
-            .players
-            .get(usize::from(slot))
-            .and_then(Option::as_ref)
-            .map_or(0, |p| p.money);
-        if account < SHIELDGUN_PRICE {
-            not_enough_money(g, eng, slot);
-            return false;
-        }
-        if buy_stopped(g, eng, slot, CSI_SHIELD) {
-            return false;
-        }
-        inventory::drop_primary(g, eng, slot);
-        inventory::give_shield(g, eng, slot, true, eng.client_edict(slot));
-        money::add_account(g, eng, slot, -SHIELDGUN_PRICE, true);
-        return true;
+        return buy_shield(g, eng, slot);
     }
     let Some(info) = weapon_info(id).filter(|i| !i.entity_name.is_empty()) else {
         return false;
     };
-    let mut buy_ctx = cs_mod_api::CanBuyItemCtx {
-        slot,
-        item_id: id as i32 as u8,
-        price: info.cost,
-    };
-    if crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
-        sink.on_can_buy_item(g, eng, cs_mod_api::HookPhase::Pre, &mut buy_ctx)
-    }) == cs_mod_api::HookAction::Supercede
-    {
+    let Some(ctx) = ask_mods(g, eng, slot, id as i32 as u8, info.cost) else {
         return false;
-    }
-    let cost = buy_ctx.price.max(0);
+    };
     let account = g
         .players
         .get(usize::from(slot))
         .and_then(Option::as_ref)
         .map_or(0, |p| p.money);
-    if account < cost {
+    if account < ctx.price {
         not_enough_money(g, eng, slot);
         return false;
     }
@@ -1184,10 +1201,8 @@ pub(crate) fn buy_weapon_by_id(
         inventory::drop_secondary(g, eng, slot);
     }
     inventory::give_named_item(g, eng, slot, info.entity_name);
-    money::add_account(g, eng, slot, -cost, true);
-    let _ = crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
-        sink.on_can_buy_item(g, eng, cs_mod_api::HookPhase::Post, &mut buy_ctx)
-    });
+    money::add_account(g, eng, slot, -ctx.price, true);
+    tell_mods(g, eng, ctx);
     true
 }
 

@@ -103,6 +103,9 @@ function setStatus(text) {
   if (statusEl) statusEl.textContent = text;
 }
 
+const NEEDS_GAME_FOLDER =
+  'No game files — mount your Steam Half-Life folder (the one with cstrike/ and valve/) first';
+
 function setAssetStatus(text) {
   if (assetStatusEl) assetStatusEl.textContent = text;
 }
@@ -328,7 +331,6 @@ function refreshMaps(preferredMap = '') {
   const defaultPick =
     (preferredMap && maps.includes(preferredMap) && preferredMap) ||
     (maps.includes('de_dust2') && 'de_dust2') ||
-    (maps.includes('dm_rusthouse') && 'dm_rusthouse') ||
     maps[0] ||
     '';
   for (const m of maps) {
@@ -527,29 +529,6 @@ async function main() {
     }
   }
 
-  document.getElementById('btn-instant-demo')?.addEventListener('click', () => {
-    audio.unlock();
-    cs16Web.unlockAudio?.();
-    closeActiveTransports();
-    const bots = Math.max(0, Math.min(15, Number(botsInput?.value || 9)));
-    const t0 = performance.now();
-    const res = cs16Web.startInstantDemo?.(bots);
-    const ms = Math.max(1, Math.round(performance.now() - t0));
-    if (!res || !res.ok) {
-      setStatus(`Instant Demo failed: ${res?.error || 'unavailable'}`);
-      return;
-    }
-    const demoMap = res.map || 'dm_rusthouse';
-    audio?.onVfsMounted?.();
-    refreshMaps(demoMap);
-    const kb = Math.round((res.bytes || 0) / 1024);
-    setAssetStatus(`Instant Demo active (${res.files || 0} procedural files, ${kb} KiB in ${ms} ms — zero Steam files needed)`);
-    panelEl?.classList.add('collapsed');
-    syncChromeVisibility();
-    input.lockPointer();
-    setStatus(`Instant Demo: ${demoMap} (${bots} bots)`);
-  });
-
   document.getElementById('btn-pick-dir')?.addEventListener('click', () => {
     mountBatch(
       mountFromDirectoryPicker(
@@ -611,12 +590,20 @@ async function main() {
   });
 
   document.getElementById('btn-start-local')?.addEventListener('click', () => {
+    if (!(cs16Web.listMaps?.() || []).length) {
+      setStatus(NEEDS_GAME_FOLDER);
+      setAssetStatus(NEEDS_GAME_FOLDER);
+      return;
+    }
     audio.unlock();
     cs16Web.unlockAudio?.();
     closeActiveTransports();
     const map = mapSelect?.value || 'de_dust2';
     const bots = Math.max(0, Math.min(15, Number(botsInput?.value || 9)));
-    cs16Web.startLocal?.(map, bots);
+    if (!cs16Web.startLocal?.(map, bots)) {
+      setStatus(`Could not start ${map} — see the browser console`);
+      return;
+    }
     panelEl?.classList.add('collapsed');
     input.lockPointer();
     setStatus(`Offline: ${map} (${bots} bots)`);

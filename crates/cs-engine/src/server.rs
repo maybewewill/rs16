@@ -200,6 +200,8 @@ pub struct Server<G: GameDll> {
     pub(crate) next_replay_snapshot_at: f64,
     pub(crate) localinfo: BTreeMap<String, String>,
     pub(crate) serverinfo: BTreeMap<String, String>,
+    /// Names and texts of `alias`, the newest first.
+    pub(crate) aliases: Vec<(String, String)>,
     pub(crate) perf_stats: ServerPerfStats,
     pub(crate) available_maps: Vec<String>,
     pub(crate) voice_bridge: Option<Box<dyn crate::voice_bridge::VoiceBridge>>,
@@ -516,6 +518,7 @@ impl<G: GameDll> Server<G> {
             next_replay_snapshot_at: 0.0,
             localinfo: BTreeMap::new(),
             serverinfo: BTreeMap::new(),
+            aliases: Vec::new(),
             perf_stats: ServerPerfStats::default(),
             available_maps: Vec::new(),
             voice_bridge: None,

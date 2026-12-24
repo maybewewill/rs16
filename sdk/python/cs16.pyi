@@ -415,8 +415,8 @@ class Player:
     def plain_hud(
         self,
         text: str,
-        x: float = 0.02,
-        y: float = 0.3,
+        x: float = -1.0,
+        y: float = 0.02,
         *,
         rgb: Rgb = (255, 176, 0),
         channel: int = 4,

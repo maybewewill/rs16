@@ -2,8 +2,10 @@
 GG_LEVEL_UP = "\x04[GunGame]\x01 {player} reached Level {level}/26 ({weapon})!"
 GG_STEAL = "\x04[GunGame]\x01 {killer} stole a level from {victim} with a KNIFE!"
 GG_VICTORY = "\x04[GunGame]\x01 {player} WON GunGame!"
+GG_NO_BUY = "Your level gives you the weapon"
 
 [ru]
 GG_LEVEL_UP = "\x04[GunGame]\x01 {player} перешёл на уровень {level}/26 ({weapon})!"
 GG_STEAL = "\x04[GunGame]\x01 {killer} украл уровень у {victim} НОЖОМ!"
 GG_VICTORY = "\x04[GunGame]\x01 {player} ПОБЕДИЛ в GunGame!"
+GG_NO_BUY = "Оружие выдаётся за уровень"

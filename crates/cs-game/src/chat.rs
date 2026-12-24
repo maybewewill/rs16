@@ -511,6 +511,31 @@ pub(crate) fn host_say(
     });
 }
 
+/// The codes that switch the colour of a chat line: normal, team and green.
+const COLOR_CODES: [char; 3] = ['\u{1}', '\u{3}', '\u{4}'];
+
+/// The whole line of a text that a plugin gave colours, as AMXX plugins send it: the original
+/// client takes colours only from a text that is no parameter. A coloured part at the start, up to
+/// the next `\x01`, is a tag and stands before the name.
+fn colored_line(text: &str, prefix: &str, name: &str, place: Option<&str>) -> Option<String> {
+    if !text.contains(COLOR_CODES) {
+        return None;
+    }
+    let (tag, said) = match text.split_once('\u{1}') {
+        Some((tag, said)) if tag.starts_with(COLOR_CODES) && !said.trim().is_empty() => {
+            (format!("{tag} "), said)
+        }
+        _ => (String::new(), text),
+    };
+    let place = place.map_or(String::new(), |p| format!(" @ \u{4}{p}\u{1}"));
+    let said = said.trim();
+    let line = format!("\u{1}{prefix}{tag}\u{3}{name}\u{1}{place} :  {said}");
+    // In a text that is no parameter the client prints one `%` for two, and none for one.
+    let line = line.replace('%', "%%");
+    // Beside it the sender, the newline and the terminator.
+    Some(format!("{}\n", crate::messages::fit(&line, 3)))
+}
+
 /// `SendSayMessage`: cuts the line to what fits the message, sends it to the speaker and to
 /// everyone who hears it, and echoes it to the server console.
 #[allow(clippy::too_many_arguments)]
@@ -548,16 +573,21 @@ fn send_say_message(
         .ent(eng.client_edict(slot))
         .is_some_and(|v| v.flags & FL_PROXY != 0);
 
-    let say_text = |line: &str| CsUserMsg::SayText {
-        sender_id: sender_index,
-        text: format.to_string(),
-        params: {
-            let mut params = vec![String::new(), line.to_string()];
-            if let Some(place) = place {
-                params.push(place.to_string());
-            }
-            params
-        },
+    let colored = colored_line(text, console, &sender_name, place);
+    let say_text = if let Some(line) = &colored {
+        CsUserMsg::SayText {
+            sender_id: sender_index,
+            text: line.clone(),
+            params: Vec::new(),
+        }
+    } else {
+        let mut params = vec![String::new(), line.clone()];
+        params.extend(place.map(str::to_string));
+        CsUserMsg::SayText {
+            sender_id: sender_index,
+            text: format.to_string(),
+            params,
+        }
     };
     for (other, rcv) in g.players.iter().enumerate().take(MAX_PLAYERS) {
         let other_slot = other as u8;
@@ -572,13 +602,16 @@ fn send_say_message(
             dead: is_dead(eng, other_slot),
         };
         if hears(sender_party, proxy, team_only, receiver, rcv.chat.ignore) {
-            eng.send_usermsg(MsgDest::One(other_slot), &say_text(&line));
+            eng.send_usermsg(MsgDest::One(other_slot), &say_text);
         }
     }
     // The speaker hears itself, whatever the rules.
-    eng.send_usermsg(MsgDest::One(slot), &say_text(&line));
+    eng.send_usermsg(MsgDest::One(slot), &say_text);
 
-    if let Some(place) = place.filter(|_| format.ends_with("_Loc")) {
+    if let Some(line) = colored {
+        let line = line.replace("%%", "%");
+        tracing::info!("{}", line.replace(|c: char| c.is_control(), ""));
+    } else if let Some(place) = place.filter(|_| format.ends_with("_Loc")) {
         tracing::info!(
             "{console}{sender_name} @ {place} : {line}",
             line = line.trim_end()

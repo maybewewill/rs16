@@ -46,18 +46,9 @@ impl Cvar {
     }
 }
 
-/// `Q_atof`-like: the leading number of the text, `0.0` otherwise.
+/// `Q_atof`: the number at the front of the text.
 pub fn parse_float(text: &str) -> f32 {
-    let t = text.trim();
-    let mut end = 0;
-    for (i, c) in t.char_indices() {
-        if c.is_ascii_digit() || (i == 0 && (c == '-' || c == '+')) || c == '.' {
-            end = i + c.len_utf8();
-        } else {
-            break;
-        }
-    }
-    t[..end].parse().unwrap_or(0.0)
+    cs_cvar::q_atof(text)
 }
 
 /// The viewer's settings the connection (or a demo's player) works with besides the userinfo: a
@@ -423,7 +414,9 @@ mod tests {
     #[test]
     fn float_parsing_is_lenient() {
         assert_eq!(parse_float("0.1"), 0.1);
-        assert_eq!(parse_float("  25 "), 25.0);
+        assert_eq!(parse_float("25 "), 25.0);
+        // `Q_atof` stops at the first sign that belongs to no number.
+        assert_eq!(parse_float(" 25"), 0.0);
         assert_eq!(parse_float("-3.5x"), -3.5);
         assert_eq!(parse_float("abc"), 0.0);
         assert_eq!(parse_float(""), 0.0);

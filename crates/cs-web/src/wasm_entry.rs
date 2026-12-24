@@ -301,67 +301,6 @@ pub fn install() {
         );
     }
 
-    // mountInstantDemo() -> { files: number, bytes: number, map: string }
-    {
-        let rt_c = Rc::clone(&rt);
-        let closure: Closure<dyn FnMut() -> JsValue> = Closure::new(move || {
-            let mut g = rt_c.borrow_mut();
-            let (files, bytes) = g.state.mount_instant_demo();
-            refresh_ui_assets(&mut g);
-            g.last_ms = None;
-            let res = Object::new();
-            set_prop(&res, "files", JsValue::from_f64(files as f64));
-            set_prop(&res, "bytes", JsValue::from_f64(bytes as f64));
-            set_prop(
-                &res,
-                "map",
-                JsValue::from_str(cs_assets::demo_pack::DEMO_MAP_NAME),
-            );
-            res.into()
-        });
-        let _ = Reflect::set(
-            &api,
-            &JsValue::from_str("mountInstantDemo"),
-            &closure.into_js_value(),
-        );
-    }
-
-    // startInstantDemo(bots) -> { ok: boolean, files: number, bytes: number, map: string, error?: string }
-    {
-        let rt_c = Rc::clone(&rt);
-        let closure: Closure<dyn FnMut(u32) -> JsValue> = Closure::new(move |bots: u32| {
-            let mut g = rt_c.borrow_mut();
-            let res = Object::new();
-            match g.state.start_instant_demo(bots) {
-                Ok((files, bytes)) => {
-                    refresh_ui_assets(&mut g);
-                    g.last_ms = None;
-                    set_prop(&res, "ok", JsValue::from_bool(true));
-                    set_prop(&res, "files", JsValue::from_f64(files as f64));
-                    set_prop(&res, "bytes", JsValue::from_f64(bytes as f64));
-                    set_prop(
-                        &res,
-                        "map",
-                        JsValue::from_str(cs_assets::demo_pack::DEMO_MAP_NAME),
-                    );
-                }
-                Err(err) => {
-                    web_sys::console::error_1(&JsValue::from_str(&format!(
-                        "startInstantDemo failed: {err}"
-                    )));
-                    set_prop(&res, "ok", JsValue::from_bool(false));
-                    set_prop(&res, "error", JsValue::from_str(&err));
-                }
-            }
-            res.into()
-        });
-        let _ = Reflect::set(
-            &api,
-            &JsValue::from_str("startInstantDemo"),
-            &closure.into_js_value(),
-        );
-    }
-
     // listMaps() -> Array<String>
     {
         let rt_c = Rc::clone(&rt);
@@ -397,18 +336,20 @@ pub fn install() {
         );
     }
 
-    // startLocal(map, bots)
+    // startLocal(map, bots) -> bool
     {
         let rt_c = Rc::clone(&rt);
-        let closure: Closure<dyn FnMut(String, u32)> =
+        let closure: Closure<dyn FnMut(String, u32) -> bool> =
             Closure::new(move |map: String, bots: u32| {
                 let mut g = rt_c.borrow_mut();
                 if let Err(err) = g.state.start_local(&map, bots) {
                     web_sys::console::error_1(&JsValue::from_str(&format!(
                         "startLocal failed: {err}"
                     )));
+                    false
                 } else {
                     g.last_ms = None;
+                    true
                 }
             });
         let _ = Reflect::set(

@@ -25,6 +25,7 @@ test-hooks = ["cs-engine/test-hooks"]
 
 [dev-dependencies]
 cs-game = { path = ".", features = ["test-hooks"] }
+cs-assets = { workspace = true, features = ["test-fixtures"] }
 cs-cvar.workspace = true
 cs-probe.workspace = true
 cs-transport.workspace = true

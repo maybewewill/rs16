@@ -8,6 +8,11 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The methods that start a match on the generated test pack. Never enabled in the web build;
+# the integration tests enable it through the self dev-dependency below.
+test-fixtures = ["cs-assets/test-fixtures"]
+
 [dependencies]
 cs-assets = { workspace = true }
 cs-client = { workspace = true }
@@ -35,3 +40,4 @@ web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlC
 
 [dev-dependencies]
 cs-engine = { workspace = true }
+cs-web = { path = ".", features = ["test-fixtures"] }

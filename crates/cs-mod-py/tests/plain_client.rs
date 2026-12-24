@@ -19,6 +19,11 @@ use cs_proto48::delta::{DeltaRegistry, GoldSrcUserCmd};
 use cs_proto48::messages::SvcMessage;
 use cs_transport::{LoopbackEndpoint, LoopbackHub, PeerAddr};
 
+/// The longest name there is.
+const LONG_NAME: &str = "abcdefghijklmnopqrstuvwxyz-long";
+/// Where no menu, chat, radar or kill feed is.
+const FREE_PLACE: &str = "hud 4 at -1.00 0.02: ";
+
 struct Player {
     probe: ProbeClient<LoopbackEndpoint>,
     check: PlainCheck,
@@ -66,6 +71,9 @@ impl Bench {
         admins.load_admins_toml_str(
             "[[admins]]\nauth = \"Admin\"\naccess = \"abcdefghijklmnopqrstu\"\n",
         );
+        admins.load_admins_toml_str(&format!(
+            "[[admins]]\nauth = \"{LONG_NAME}\"\naccess = \"t\"\n"
+        ));
         host.services().lock().admins = admins;
         for path in paths {
             let path = root.join(path);
@@ -77,6 +85,8 @@ impl Bench {
         }
         let mut cvars = CVarRegistry::new_with_defaults();
         cvars.set("mp_freezetime", "0");
+        // The stub map has no buy zone.
+        cvars.set("mp_buy_anywhere", "1");
         // The clients of the test have no game files to answer for.
         cvars.set("mp_consistency", "0");
         let server = Server::new_with_assets(
@@ -203,7 +213,8 @@ fn csdm_shows_its_box_as_a_text() {
     let own = b.join("Ours", 2, true);
     b.run(0.5);
     b.expect_seen(who, "joining", "menu", "CSDM Weapons");
-    b.expect_seen(who, "joining", "hud 4", "PROTECTED | STREAK 0");
+    b.expect_seen(who, "joining", FREE_PLACE, "CSDM | PROTECTED | STREAK 0");
+    b.expect_seen(who, "joining", "menu", ": \\dOFF");
     let after_reset = |b: &Bench, kind: &str| {
         let seen = &b.players[who].seen;
         let reset = seen.iter().rposition(|l| l == "reset").unwrap();
@@ -232,7 +243,7 @@ fn zombie_plague_shows_its_box_as_a_text() {
     let who = b.join("Tester", 1, false);
     let own = b.join("Ours", 2, true);
     b.run(0.5);
-    b.expect_seen(who, "joining", "hud 4", "HUMAN | AP: 25 | /shop");
+    b.expect_seen(who, "joining", FREE_PLACE, "HUMAN | AP: 25 | /shop");
     assert_eq!(seen(&b, own, "hud 4"), [""; 0], "it draws the box itself");
     b.expect(who, "say /shop", "menu", "Zombie Plague Extra Items");
     b.expect(who, "menuselect 1", "chat", "Golden AK-47");
@@ -241,25 +252,58 @@ fn zombie_plague_shows_its_box_as_a_text() {
     b.expect(who, "menuselect 2", "chat", "Raptor Zombie");
     b.expect(who, "say /frost", "effect", "");
     b.expect(who, "say /lm", "effect", "");
-    b.expect(who, "zp_infect", "hud 4", "ZOMBIE | AP: 10 | /shop");
+    b.expect(who, "say /shop", "menu", "Zombie Plague Extra Items");
+    let dead = b.join("Dead", 2, false);
+    b.send(dead, "kill");
+    b.expect(dead, "say /shop", "chat", "Only living humans");
+    b.expect(who, "zp_infect", "hud 4", "ZOMBIE | AP: 10 | /zclass");
+    b.expect(who, "menuselect 2", "chat", "Only living humans");
+    b.expect(who, "say /shop", "chat", "Only living humans");
+    assert_eq!(seen(&b, who, "menu"), [""; 0]);
+    b.expect(who, "deagle", "center", "Zombies cannot buy");
     b.expect(who, "say /frost", "screen fade", "");
-    b.send(who, "say /shop");
-    b.expect(who, "menuselect 2", "hud 4", "ZOMBIE | AP: 2 | /shop");
+    b.run(2.1);
+    b.expect_seen(who, "the refusal", "hud 4", "ZOMBIE | AP: 10 | /zclass");
     b.finish();
 }
 
 #[test]
-fn gungame_shows_the_level_after_every_spawn() {
+fn gungame_always_shows_the_level() {
     let mut b = Bench::new(&["mods/gamemodes/gungame"]);
     let who = b.join("Tester", 1, false);
+    let own = b.join("Ours", 2, true);
+    const FIRST: &str = "Level 1/26 GLOCK18 | Next: USP";
+    b.expect_seen(own, "joining", FREE_PLACE, FIRST);
     let seen = &b.players[who].seen;
     let reset = seen.iter().rposition(|l| l == "reset").unwrap();
     let level = seen
         .iter()
-        .rposition(|l| l.starts_with("hud 3: GG LVL 1/26"));
+        .rposition(|l| l.starts_with(FREE_PLACE) && l.contains(FIRST));
     assert!(level.unwrap() > reset, "{seen:#?}");
-    b.expect(who, "gg_kill", "hud 3", "GG LVL 2/26");
+    b.run(10.0);
+    b.players[who].seen.clear();
+    b.run(2.1);
+    b.expect_seen(who, "ten seconds", FREE_PLACE, FIRST);
+    b.expect(who, "deagle", "center", "Your level gives you the weapon");
+    b.expect(own, "shield", "center", "Your level gives you the weapon");
+    b.players[who].seen.clear();
+    b.send(who, "kill");
+    b.run(4.0);
+    let seen = &b.players[who].seen;
+    let reset = seen.iter().rposition(|l| l == "reset").unwrap();
+    assert!(seen[reset..].iter().any(|l| l.starts_with(FREE_PLACE)));
+    b.expect(who, "gg_kill", FREE_PLACE, "Level 2/26 USP | Next: P228");
     b.expect_seen(who, "gg_kill", "chat", "reached Level 2/26");
+    for _ in 2..26 {
+        b.send(who, "gg_kill");
+    }
+    b.expect_seen(
+        who,
+        "the last",
+        FREE_PLACE,
+        "Level 26/26 KNIFE | Next: VICTORY",
+    );
+    b.expect(who, "gg_kill", FREE_PLACE, FIRST);
     b.finish();
 }
 
@@ -269,7 +313,12 @@ fn retakes_shows_menus_and_banners() {
     let admin = b.join("Admin", 1, false);
     let who = b.join("Tester", 2, false);
     b.expect(who, "say /guns", "menu", "Retakes Loadout Allocator");
-    b.expect(who, "guns", "menu", "Retakes Loadout Allocator");
+    b.expect(who, "guns", "menu", "M4A1 Carbine \\y[ACTIVE]");
+    b.players[who].seen.clear();
+    b.run(8.0);
+    b.expect_seen(who, "the start", "hud 2 at -1.00 0.02: ", "BOMBSITE");
+    b.expect(who, "deagle", "center", "No buying here");
+    b.expect(who, "shield", "center", "No buying here");
     b.expect(admin, "amx_retakes_site b", "chat", "B");
     b.expect(admin, "amx_retakes_round pistol", "chat", "");
     b.finish();
@@ -283,7 +332,8 @@ fn multi_1v1_shows_the_match_and_the_table() {
     b.run(8.0);
     b.expect_seen(who, "the start of a round", "chat", "Tester vs Other");
     b.expect_seen(who, "the start of a round", "dhud", "ARENA 1");
-    b.expect(who, "say /guns", "menu", "");
+    b.expect(who, "say /guns", "menu", "Preferred Round Type: \\yRIFLE");
+    b.expect(who, "usp", "center", "No buying here");
     b.expect(who, "say !rank", "chat", "Elo");
     b.expect(who, "say /top1v1", "chat", "");
     b.finish();
@@ -345,11 +395,69 @@ fn the_default_plugins_answer_in_messages_of_the_original_game() {
         b.run(0.8);
         b.expect(who, &format!("say {say}"), kind, text);
     }
+    b.run(1.0);
+    b.expect(
+        who,
+        "shield",
+        "chat",
+        "Tactical Shield is currently restricted",
+    );
+    for (map, text) in [
+        ("de_dust2", "is the map being played"),
+        ("de_train", "nominated"),
+        ("de_train", "is already nominated"),
+    ] {
+        b.run(0.8);
+        b.expect(who, &format!("say nominate {map}"), "chat", text);
+    }
+    b.run(1.0);
+    b.expect(who, "amx_votemap", "chat", "Admin flag 'j'");
+    b.expect(admin, "amx_votemap", "menu", "Choose Next Map");
+    b.expect(admin, "amx_votemap", "chat", "already running");
+    b.run(1.0);
+    b.expect(who, "say rtv", "chat", "already running");
+    b.run(1.0);
     b.expect(who, "say one", "", "");
     b.expect(who, "say two", "chat", "Stop flooding");
     b.run(1.0);
     b.expect(admin, "say /restmenu", "menu", "Restrict Weapons");
     b.expect(who, "top15", "motd", "<");
+    b.finish();
+}
+
+#[test]
+fn a_tag_of_a_plugin_colours_the_whole_line() {
+    let mut b = Bench::new(&["mods/community/vip_system.py"]);
+    let vip = b.join("Admin", 1, false);
+    let who = b.join("Tester", 2, false);
+    let long = b.join(LONG_NAME, 1, false);
+    b.run(1.0);
+    let line = "chat: \u{1}\u{4}[VIP] \u{3}Admin\u{1} :  hello #1 100%%\n []";
+    b.expect(vip, "say hello #1 100%", line, "");
+    b.expect_seen(who, "say", line, "");
+    b.run(1.0);
+    b.expect(
+        vip,
+        "say_team hello",
+        "chat: \u{1}(Terrorist) \u{4}[VIP] \u{3}Admin",
+        "",
+    );
+    b.expect_seen(long, "say_team", "chat: \u{1}(Terrorist) \u{4}[VIP] ", "");
+    b.run(1.0);
+    b.expect(
+        who,
+        "say hello",
+        "chat: #Cstrike_Chat_All [\"\", \"hello\\n\"]",
+        "",
+    );
+    b.players[who].seen.clear();
+    b.send(vip, "say_team hello");
+    assert_eq!(seen(&b, who, "chat"), [""; 0], "the other team");
+
+    b.send(long, "kill");
+    b.run(1.0);
+    let dead = format!("chat: \u{1}*DEAD*(Terrorist) \u{4}[VIP] \u{3}{LONG_NAME}\u{1} :  xxx");
+    b.expect(long, &format!("say_team {}", "x".repeat(127)), &dead, "");
     b.finish();
 }
 

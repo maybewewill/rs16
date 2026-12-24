@@ -3432,7 +3432,7 @@ fn call_player_method(
             let arg = |i: usize, name: &str| args.get(i).or_else(|| kwargs.get(name));
             let text = arg(0, "text").map(|v| vm.val_to_str(v)).unwrap_or_default();
             let at = |i, name, or: f64| arg(i, name).and_then(PyVal::as_float).unwrap_or(or) as f32;
-            let (x, y) = (at(1, "x", 0.02), at(2, "y", 0.3));
+            let (x, y) = (at(1, "x", -1.0), at(2, "y", 0.02));
             let rgb = kwargs
                 .get("rgb")
                 .map(|v| extract_rgb(vm, v))

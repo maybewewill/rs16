@@ -1,6 +1,6 @@
-//! Clean-room procedural **Instant Demo** asset pack (`dm_rusthouse`) — 100% original bytes,
-//! zero Valve/Steam files required, built in memory in `< 150 ms`, and strictly mounted as a
-//! lowest-priority fallback layer (`demo/...`) so real Steam `cstrike`/`valve` assets are never
+//! Test fixture: a generated asset pack (`dm_rusthouse`), 100% original bytes, built in memory,
+//! so tests run without game files. Only compiled for tests (feature `test-fixtures`). It mounts
+//! as a lowest-priority fallback layer (`demo/...`), so game `cstrike`/`valve` files are never
 //! shadowed.
 
 pub mod bsp_builder;
@@ -22,13 +22,13 @@ use self::textures::{
     build_arena_miptex_list, build_demo_decals_wad, build_demo_wad, build_skybox_tgas,
 };
 
-/// Default arena map shipped by the clean-room Instant Demo pack.
+/// Arena map of the generated pack.
 pub const DEMO_MAP_NAME: &str = "dm_rusthouse";
 
 /// Lowest-priority VFS layer prefix recognized by `Vfs::from_layered_memory` (rank 0 < `platform`/`valve`/`cstrike`).
 pub const DEMO_LAYER_PREFIX: &str = "demo";
 
-/// Complete clean-room in-memory asset bundle for 1-click Instant Demo playback.
+/// The generated in-memory asset bundle.
 #[derive(Debug, Clone)]
 pub struct DemoPack {
     /// Normalized relative GoldSrc paths (e.g. `"maps/dm_rusthouse.bsp"`) and original bytes.
@@ -54,7 +54,7 @@ impl DemoPack {
             .collect()
     }
 
-    /// Build a standalone in-memory [`Vfs`] containing only the clean-room demo pack.
+    /// Build a standalone in-memory [`Vfs`] containing only the generated pack.
     pub fn to_vfs(&self) -> Vfs {
         Vfs::from_layered_memory(self.layered_entries(), VfsConfig::default())
     }
@@ -66,7 +66,7 @@ impl DemoPack {
     }
 }
 
-/// Generate the complete clean-room `dm_rusthouse` Instant Demo asset pack in memory.
+/// Generate the complete `dm_rusthouse` pack in memory.
 pub fn build_instant_demo_pack() -> DemoPack {
     let mut files: Vec<(String, Vec<u8>)> = Vec::with_capacity(240);
 
@@ -350,7 +350,7 @@ pub fn build_instant_demo_pack() -> DemoPack {
     DemoPack { files }
 }
 
-/// Clean-room VGUI2 `.res` menu definitions for standalone `--demo` mode (zero Valve bytes).
+/// Clean-room VGUI2 `.res` menu definitions of the pack (zero Valve bytes).
 fn demo_buy_menu_res_files() -> Vec<(&'static str, &'static str)> {
     vec![
         (

@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# `mount_fallback_assets`, used by the generated test pack of `cs-assets` only.
+test-fixtures = []
+
 [dependencies]
 cs-platform.workspace = true
 thiserror.workspace = true

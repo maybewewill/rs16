@@ -45,6 +45,23 @@ pub struct BanList {
 
 type ParsedIpPattern = (Option<(u32, u32)>, Option<(u128, u128)>);
 
+/// An address of one to three numbers, which stands for a whole net (`StringToFilter`, hw.dll
+/// `0x10210a60`): `10.1.3` is `10.1.3.0`.
+fn partial_address(text: &str) -> Option<Ipv4Addr> {
+    let mut octets = [0; 4];
+    let parts: Vec<&str> = text.split('.').collect();
+    if parts.len() > 3 {
+        return None;
+    }
+    for (octet, part) in octets.iter_mut().zip(parts) {
+        if !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *octet = part.parse().ok()?;
+    }
+    Some(Ipv4Addr::from(octets))
+}
+
 fn parse_ip_pattern(pattern: &str) -> ParsedIpPattern {
     let trimmed = pattern.trim();
     if let Some((ip_part, prefix_str)) = trimmed.split_once('/') {
@@ -89,7 +106,7 @@ fn parse_ip_pattern(pattern: &str) -> ParsedIpPattern {
         }
         return (None, None);
     }
-    if let Ok(ip) = trimmed.parse::<Ipv4Addr>() {
+    if let Some(ip) = trimmed.parse().ok().or_else(|| partial_address(trimmed)) {
         let octets = ip.octets();
         // GoldSrc `addip` treats trailing `.0` octets as subnet wildcards (`192.168.1.0` -> `/24`).
         let mask = if octets == [0, 0, 0, 0] {
@@ -122,8 +139,17 @@ impl BanList {
             .retain(|b| b.expires_at.is_none_or(|until| now < until));
     }
 
-    pub fn add_ip(&mut self, minutes: f64, pattern: &str, now: f64) -> Result<(), String> {
+    /// The entry of `pattern`, however its address is written.
+    pub fn find_ip(&self, pattern: &str) -> Option<usize> {
         let pat = pattern.trim();
+        let net = parse_ip_pattern(pat).0;
+        let same = |b: &IpBan| b.pattern == pat || (net.is_some() && b.ipv4_net == net);
+        self.ip_bans.iter().position(same)
+    }
+
+    pub fn add_ip(&mut self, minutes: f64, pattern: &str, now: f64) -> Result<(), String> {
+        let full = partial_address(pattern.trim()).map(|ip| ip.to_string());
+        let pat = full.as_deref().unwrap_or(pattern.trim());
         if pat.is_empty() {
             return Err("Usage: addip <minutes> <ipaddress>".into());
         }
@@ -146,7 +172,8 @@ impl BanList {
         } else {
             None
         };
-        if let Some(existing) = self.ip_bans.iter_mut().find(|b| b.pattern == pat) {
+        if let Some(at) = self.find_ip(pat) {
+            let existing = &mut self.ip_bans[at];
             existing.expires_at = expires_at;
             existing.minutes = minutes;
         } else {
@@ -162,10 +189,8 @@ impl BanList {
     }
 
     pub fn remove_ip(&mut self, pattern: &str) -> bool {
-        let pat = pattern.trim();
-        let before = self.ip_bans.len();
-        self.ip_bans.retain(|b| b.pattern != pat);
-        self.ip_bans.len() != before
+        let found = self.find_ip(pattern);
+        found.map(|at| self.ip_bans.remove(at)).is_some()
     }
 
     fn matches_ip(&self, ip: IpAddr) -> bool {
@@ -345,16 +370,16 @@ pub const LOOPBACK_AUTH_ID: &str = "VALVE_ID_LOOPBACK";
 /// The uniqueid of a bot made by `create_fake_client`.
 pub const BOT_AUTH_ID: &str = "BOT";
 
-/// The uniqueid of a peer on the LAN server (`sv_lan 1`): retail hands every client the same
+/// The uniqueid of a peer on the LAN server (`sv_lan 1`): retail hands every Steam client the same
 /// string, so only the IP ban list can tell them apart (hw.dll `SV_GetIDString`, 0x1020afe0).
-pub const LAN_AUTH_ID: &str = "VALVE_ID_LAN";
+pub const LAN_AUTH_ID: &str = "STEAM_ID_LAN";
 
 /// Derives the uniqueid of a connecting peer in the formats retail prints
 /// (`SV_GetIDString`, hw.dll 0x1020afe0 / 0x1020aef0), from what the SERVER observes of it.
 ///
 /// * in-process (loopback) peer: `VALVE_ID_LOOPBACK`. Only the in-process transport counts: a
 ///   UDP client on `127.0.0.1` is an ordinary IP client in retail too.
-/// * `sv_lan 1`: `VALVE_ID_LAN` for every client.
+/// * `sv_lan 1`: `STEAM_ID_LAN` for every client.
 /// * an HLTV proxy gets the id of its address like everyone else (retail prints `HLTV` for it
 ///   in `status`, see the console), so a banned address or id can never reconnect as a proxy.
 /// * otherwise `VALVE_%u:%u:%u` (universe 0, low bit, id >> 1) with the 32-bit account number

@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-use cs_assets::demo_pack::{DEMO_MAP_NAME, build_instant_demo_pack};
 use cs_engine::collision::Hull;
 use cs_engine::walk_game::MoveParams;
 use cs_engine::walk_game::WalkGame;
@@ -55,9 +54,7 @@ const DEFAULT_PORT: u16 = 27015;
 struct Options {
     gamedir: Option<PathBuf>,
     game: Option<String>,
-    demo: bool,
     map: String,
-    map_explicit: bool,
     ip: IpAddr,
     port: u16,
     max_players: u8,
@@ -92,9 +89,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut opts = Options {
         gamedir: None,
         game: None,
-        demo: false,
         map: "de_dust2".to_string(),
-        map_explicit: false,
         ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         port: DEFAULT_PORT,
         max_players: 16,
@@ -128,7 +123,6 @@ fn parse(args: &[String]) -> Result<Options, String> {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
             "--proto48" | "-console" => {}
-            "--demo" => opts.demo = true,
             "--walk-game" => opts.walk_game = true,
             "--admin" => opts.admin = true,
             "--embed-web" => opts.embed_web = true,
@@ -156,7 +150,6 @@ fn parse(args: &[String]) -> Result<Options, String> {
             }
             "--map" | "-m" | "+map" => {
                 opts.map = value()?.clone();
-                opts.map_explicit = true;
             }
             "-ip" | "+ip" | "--ip" => {
                 let v = value()?;
@@ -251,9 +244,6 @@ fn parse(args: &[String]) -> Result<Options, String> {
             }
             other => return Err(format!("unknown argument `{other}`")),
         }
-    }
-    if opts.demo && !opts.map_explicit {
-        opts.map = DEMO_MAP_NAME.to_string();
     }
     if !opts.relay_allow.is_empty() && opts.web_port.is_none() {
         return Err("--relay-allow requires --web-port".to_string());
@@ -468,35 +458,8 @@ fn start(args: &[String]) -> Result<(), String> {
         print!("{}", report.summary());
         return Ok(());
     }
-    let mut vfs = if opts.demo {
-        let t0 = std::time::Instant::now();
-        let pack = build_instant_demo_pack();
-        let mut v = match Vfs::discover(opts.gamedir.as_deref(), VfsConfig::default()) {
-            Ok(mut real) => {
-                let added = pack.mount_as_fallback(&mut real);
-                info!(
-                    added,
-                    elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0,
-                    "Mounted clean-room Instant Demo pack as lowest-priority fallback below Steam assets"
-                );
-                real
-            }
-            Err(_) => {
-                info!(
-                    files = pack.file_count(),
-                    bytes = pack.total_bytes(),
-                    elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0,
-                    "Mounted clean-room Instant Demo pack (zero Steam files required)"
-                );
-                pack.to_vfs()
-            }
-        };
-        let _ = &mut v;
-        v
-    } else {
-        Vfs::discover(opts.gamedir.as_deref(), VfsConfig::default())
-            .map_err(|e| format!("cannot find the Half-Life / CS 1.6 directory: {e}"))?
-    };
+    let mut vfs = Vfs::discover(opts.gamedir.as_deref(), VfsConfig::default())
+        .map_err(|e| format!("cannot find the Half-Life / CS 1.6 directory: {e}"))?;
     if let Some(ref game_dir) = opts.game
         && !game_dir.eq_ignore_ascii_case(vfs.game_dir())
     {
@@ -2290,6 +2253,7 @@ fn serve<G: GameDll + 'static>(
         "cs-server (Protocol 48) listening (type quit or press Ctrl+C to stop)"
     );
 
+    server.set_available_maps(vfs.list_maps());
     let commands = console_io::spawn_line_reader(std::io::BufReader::new(std::io::stdin()));
     let interrupted = console_io::interrupt_flag();
     let clock = NativeClock::new();
@@ -3918,21 +3882,20 @@ def on_hang(player, args):
     }
 
     #[test]
-    fn parse_demo_flag_defaults_map_to_dm_rusthouse_unless_explicit() {
-        let to_args = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    fn start_without_a_game_folder_asks_for_it() {
+        let empty = std::env::temp_dir().join(format!("cs-server-no-game-{}", std::process::id()));
+        std::fs::create_dir_all(&empty).expect("create empty game dir");
+        let args: Vec<String> = vec!["--gamedir".to_string(), empty.display().to_string()];
+        let err = start(&args).expect_err("an empty folder must not start a server");
+        let _ = std::fs::remove_dir_all(&empty);
+        assert!(
+            err.starts_with("cannot find the Half-Life / CS 1.6 directory: "),
+            "{err}"
+        );
+        assert!(err.contains("lacks cstrike/valve folders"), "{err}");
 
-        let default_opts = parse(&to_args(&[])).expect("parse empty args");
-        assert!(!default_opts.demo);
-        assert_eq!(default_opts.map, "de_dust2");
-
-        let demo_opts = parse(&to_args(&["--demo"])).expect("parse --demo");
-        assert!(demo_opts.demo);
-        assert_eq!(demo_opts.map, DEMO_MAP_NAME);
-
-        let demo_explicit =
-            parse(&to_args(&["--demo", "--map", "de_inferno"])).expect("parse --demo --map");
-        assert!(demo_explicit.demo);
-        assert_eq!(demo_explicit.map, "de_inferno");
+        let unknown = parse(&["--demo".to_string()]).err();
+        assert_eq!(unknown.as_deref(), Some("unknown argument `--demo`"));
     }
 
     #[test]
@@ -3967,7 +3930,7 @@ def on_hang(player, args):
 
         let redir_q = String::from_utf8(tcp_http_request(
             addr,
-            "HEAD /playground?demo=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "HEAD /playground?mod=vip_menu HTTP/1.1\r\nHost: localhost\r\n\r\n",
         ))
         .unwrap();
         assert!(
@@ -3975,7 +3938,7 @@ def on_hang(player, args):
             "{redir_q}"
         );
         assert!(
-            redir_q.contains("Location: /playground/?demo=1\r\n"),
+            redir_q.contains("Location: /playground/?mod=vip_menu\r\n"),
             "{redir_q}"
         );
 
@@ -4019,7 +3982,6 @@ def on_hang(player, args):
 
         assert_eq!(o.game.as_deref(), Some("cstrike"));
         assert_eq!(o.map, "de_nuke");
-        assert!(o.map_explicit);
         assert_eq!(o.max_players, 24);
         assert_eq!(o.port, 27025);
         assert_eq!(o.ip, "127.0.0.1".parse::<IpAddr>().unwrap());
