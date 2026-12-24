@@ -61,7 +61,7 @@ use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
-use cs_assets::bsp::{BspDlight, BspMap, EntityLight};
+use cs_assets::bsp::{BspDlight, BspMap, EntityLight, FaceRects};
 use cs_assets::gamma::GoldSrcGammaConfig;
 #[cfg(feature = "rtx")]
 use cs_assets::materials::MaterialTable;
@@ -503,7 +503,7 @@ pub struct Renderer {
     surface_format: wgpu::TextureFormat,
     /// The finished picture of the window: frames are drawn into it and copied (raw bytes) to the
     /// surface, which does not keep its pixels. `None` when the surface cannot be copied into.
-    present_tex: Option<wgpu::Texture>,
+    present_tex: Option<(wgpu::Texture, wgpu::TextureView)>,
     /// The picture texture (`present_tex` or `offscreen_tex`) holds a finished frame.
     picture_kept: bool,
     last_picture: last_picture::LastPicture,
@@ -535,6 +535,7 @@ pub struct Renderer {
     /// Entities of the scene API for the next frame; `None` draws the world alone.
     entity_scene: Option<SceneFrame>,
     loaded_map: Option<BspMap>,
+    face_rects: FaceRects,
     world_collision: Option<WorldCollision>,
     map_wave_height: f32,
     /// World projection far plane (`gl_zmax` / `movevars.zmax`).
@@ -1026,6 +1027,7 @@ impl Renderer {
             timing: present::Timing::default(),
             sample_blend,
             loaded_map: None,
+            face_rects: FaceRects::default(),
             world_collision: None,
             map_wave_height: 0.0,
             z_far: crate::world_range::DEFAULT_Z_FAR,
@@ -1086,7 +1088,46 @@ impl Renderer {
             let asked = std::time::Instant::now();
             presenter.settle_queue();
             self.timing.queue_wait = asked.elapsed();
+            self.timing.finish = presenter.finish.take().unwrap_or(self.timing.finish);
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn may_overlap(&self) -> bool {
+        let until_next = self
+            .next_frame_at
+            .map(|at| at.saturating_duration_since(std::time::Instant::now()));
+        present::may_overlap(until_next, self.config.present_mode, &self.timing)
+    }
+
+    /// Ends the recording of a frame, beside this thread if it may and the last frame is out.
+    /// Whoever takes the result waits for it.
+    fn finish(
+        &mut self,
+        encoder: wgpu::CommandEncoder,
+    ) -> std::sync::mpsc::Receiver<wgpu::CommandBuffer> {
+        let (tell, finished) = std::sync::mpsc::channel();
+        let finish = move || {
+            let _ = tell.send(encoder.finish());
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let beside = self.may_overlap() && self.timing.may_finish_beside();
+            let left = match &mut self.presenter {
+                Some(presenter) if beside => presenter.begin(finish),
+                _ => Some(finish),
+            };
+            let start = std::time::Instant::now();
+            self.timing.finish_here = std::time::Duration::ZERO;
+            if let Some(finish) = left {
+                finish();
+                self.timing.finish_here = start.elapsed();
+                self.timing.finish = self.timing.finish_here;
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        finish();
+        finished
     }
 
     /// The next picture of the surface, `None` when it has none to give.
@@ -1345,6 +1386,7 @@ impl Renderer {
         self.sky_vec = sky_vec;
         self.sky_color = sky_color;
         self.loaded_map = Some(map.clone());
+        self.face_rects = map.face_rects();
         self.world_collision = Some(WorldCollision::from_bsp(map));
         #[cfg(feature = "rtx")]
         self.rtx.on_map_loaded(sky);
@@ -1909,17 +1951,14 @@ impl Renderer {
             let stale = self
                 .present_tex
                 .as_ref()
-                .is_none_or(|t| t.width() != w || t.height() != h);
+                .is_none_or(|(t, _)| t.width() != w || t.height() != h);
             if stale {
-                self.present_tex = Some(create_offscreen_color(
-                    &self.device,
-                    self.config.format,
-                    w,
-                    h,
-                ));
+                let tex = create_offscreen_color(&self.device, self.config.format, w, h);
+                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                self.present_tex = Some((tex, view));
                 self.picture_kept = false;
             }
-            self.present_tex.clone()
+            self.present_tex.as_ref().map(|(tex, _)| tex.clone())
         } else if cfg!(not(target_arch = "wasm32")) {
             screenshot_path.map(|_| {
                 create_offscreen_color(
@@ -1944,6 +1983,8 @@ impl Renderer {
 
         let view = if inset_pass {
             self.inset.as_ref()?.color_view.clone()
+        } else if let Some((_, view)) = self.present_tex.as_ref().filter(|_| on_screen && copied) {
+            view.clone()
         } else if let Some(ref tex) = capture_tex {
             tex.create_view(&wgpu::TextureViewDescriptor::default())
         } else if let Some(ref out) = output {
@@ -2165,7 +2206,10 @@ impl Renderer {
                     color: Vec3::ONE,
                     dir: Vec3::NEG_Z,
                 },
-                |m| m.entity_light(pos, false, self.sky_vec, self.sky_color, scene.lightstyles),
+                |m| {
+                    let (rects, sun) = (&self.face_rects, (self.sky_vec, self.sky_color));
+                    m.entity_light(rects, pos, false, sun.0, sun.1, scene.lightstyles)
+                },
             )
         };
 
@@ -2919,21 +2963,24 @@ impl Renderer {
         if !inset_pass {
             self.picture_kept = picture.is_some();
         }
+        let mut finished = None;
         if on_screen && copied {
-            commands.push(encoder.finish());
-            encoder = self
+            let next = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("cs16_show_encoder"),
                 });
+            let encoder = std::mem::replace(&mut encoder, next);
+            finished = Some(self.finish(encoder));
             output = self.acquire();
             if output.is_none() {
                 // Without a submit the memory of what was written to the queue would pile up.
                 #[cfg(not(target_arch = "wasm32"))]
-                let queue_free = self.presenter.as_ref().is_none_or(|p| p.is_settled());
+                let queue_free = self.presenter.as_mut().is_none_or(|p| p.end_begun());
                 #[cfg(target_arch = "wasm32")]
                 let queue_free = true;
                 if queue_free {
+                    commands.extend(finished.into_iter().flatten());
                     self.queue.submit(commands);
                 }
                 return None;
@@ -3007,21 +3054,20 @@ impl Renderer {
         #[cfg(target_arch = "wasm32")]
         let _ = capture_tex;
 
-        commands.push(encoder.finish());
+        let queue = self.queue.clone();
+        let submit = move || {
+            commands.extend(finished.into_iter().flatten());
+            commands.push(encoder.finish());
+            queue.submit(commands);
+        };
         #[cfg(not(target_arch = "wasm32"))]
         let output = if staging.is_none()
             && let Some(out) = output
         {
-            let (queue, screen) = (self.queue.clone(), self.queue.clone());
-            let submit = move || {
-                queue.submit(commands);
-            };
+            let screen = self.queue.clone();
             let show = move || screen.present(out);
-            let until_next = self
-                .next_frame_at
-                .take()
-                .map(|at| at.saturating_duration_since(std::time::Instant::now()));
-            let overlap = present::may_overlap(until_next, self.config.present_mode, &self.timing);
+            let overlap = self.may_overlap();
+            self.next_frame_at = None;
             if overlap && self.presenter.is_none() {
                 self.presenter = present::Presenter::new();
             }
@@ -3037,11 +3083,11 @@ impl Renderer {
             self.timing.given = Some(std::time::Instant::now());
             None
         } else {
-            self.queue.submit(commands);
+            submit();
             output
         };
         #[cfg(target_arch = "wasm32")]
-        self.queue.submit(commands);
+        submit();
 
         #[cfg(not(target_arch = "wasm32"))]
         if let (Some((buf, w, h, padded_bpr)), Some(out_path)) = (staging, screenshot_path) {

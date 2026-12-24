@@ -890,6 +890,24 @@ pub struct EntityLight {
     pub dir: Vec3,
 }
 
+/// Where a face lies in its texture, in texels.
+#[derive(Debug, Clone, Copy)]
+struct FaceRect {
+    corner: [i32; 2],
+    size: [i32; 2],
+}
+
+/// The rectangles of all faces of a map ([`BspMap::face_rects`]), kept beside it: every lit model
+/// and splash asks for some of them in each frame.
+#[derive(Debug, Clone, Default)]
+pub struct FaceRects(Vec<Option<FaceRect>>);
+
+impl FaceRects {
+    fn of(&self, face: usize) -> Option<FaceRect> {
+        self.0.get(face).copied().flatten()
+    }
+}
+
 /// Complete parsed BSP v30 map plus ready-to-upload render geometry, textures, and lightmap atlas.
 #[derive(Debug, Clone)]
 pub struct BspMap {
@@ -1174,6 +1192,7 @@ impl BspMap {
         let styles = [1.0f32; 64];
         if let Some(world) = self.models.first()
             && let Some(rgb) = self.recursive_light_point(
+                None,
                 world.head_nodes[0],
                 point,
                 point - Vec3::new(0.0, 0.0, 2048.0),
@@ -1697,6 +1716,7 @@ impl BspMap {
             return Vec3::splat(0.85);
         };
         if let Some(rgb) = self.recursive_light_point(
+            None,
             world.head_nodes[0],
             point,
             point - Vec3::new(0.0, 0.0, 2048.0),
@@ -1708,22 +1728,19 @@ impl BspMap {
         self.sample_light_point(point)
     }
 
-    fn node_faces(&self, node: &Node) -> &[Face] {
-        let first = usize::from(node.first_face).min(self.faces.len());
-        let end = first
-            .saturating_add(usize::from(node.num_faces))
-            .min(self.faces.len());
-        &self.faces[first..end]
+    /// The faces of `node` with their numbers.
+    fn node_faces(&self, node: &Node) -> impl Iterator<Item = (usize, &Face)> {
+        let first = usize::from(node.first_face);
+        let faces = self.faces.iter().enumerate().skip(first);
+        faces.take(usize::from(node.num_faces))
     }
 
-    /// Texture offset of `p` from the corner of `face` and the size of the face, in texels;
-    /// `None` outside of it. Like the engine this tests the texture rectangle, not the polygon.
-    fn offset_in_face(
-        &self,
-        face: &Face,
-        texinfo: &TexInfo,
-        p: Vec3,
-    ) -> Option<(i32, i32, i32, i32)> {
+    pub fn face_rects(&self) -> FaceRects {
+        FaceRects(self.faces.iter().map(|f| self.face_rect(f)).collect())
+    }
+
+    fn face_rect(&self, face: &Face) -> Option<FaceRect> {
+        let texinfo = self.texinfos.get(face.texinfo as usize)?;
         let first = usize::try_from(face.first_edge).ok()?;
         let edges = self
             .surf_edges
@@ -1746,15 +1763,38 @@ impl BspMap {
         }
         let corner = min.map(|v| (v / 16.0).floor() as i32 * 16);
         let far = max.map(|v| (v / 16.0).ceil() as i32 * 16);
+        Some(FaceRect {
+            corner,
+            size: [
+                far[0].checked_sub(corner[0])?,
+                far[1].checked_sub(corner[1])?,
+            ],
+        })
+    }
+
+    /// Texture offset of `p` from the corner of `face` and the size of the face, in texels;
+    /// `None` outside of it. Like the engine this tests the texture rectangle, not the polygon.
+    fn offset_in_face(
+        rect: Option<FaceRect>,
+        texinfo: &TexInfo,
+        p: Vec3,
+    ) -> Option<(i32, i32, i32, i32)> {
+        let FaceRect { corner, size } = rect?;
         let ds = ((p.dot(texinfo.s_vec) + texinfo.s_shift) as i32).checked_sub(corner[0])?;
         let dt = ((p.dot(texinfo.t_vec) + texinfo.t_shift) as i32).checked_sub(corner[1])?;
-        let ext_s = far[0].checked_sub(corner[0])?;
-        let ext_t = far[1].checked_sub(corner[1])?;
+        let [ext_s, ext_t] = size;
         ((0..=ext_s).contains(&ds) && (0..=ext_t).contains(&dt)).then_some((ds, dt, ext_s, ext_t))
     }
 
     /// The first world face on the way from `start` to `end` (`hw.dll:0x101e79b0`).
-    fn face_on_line(&self, node_idx: i32, start: Vec3, end: Vec3, depth: usize) -> Option<&Face> {
+    fn face_on_line(
+        &self,
+        rects: &FaceRects,
+        node_idx: i32,
+        start: Vec3,
+        end: Vec3,
+        depth: usize,
+    ) -> Option<&Face> {
         if node_idx < 0 || depth > 256 {
             return None;
         }
@@ -1765,25 +1805,36 @@ impl BspMap {
         let side = usize::from(front < 0.0);
         let near = i32::from(node.children[side]);
         if (back < 0.0) == (front < 0.0) {
-            return self.face_on_line(near, start, end, depth + 1);
+            return self.face_on_line(rects, near, start, end, depth + 1);
         }
         let mid = start + (end - start) * (front / (front - back));
-        self.face_on_line(near, start, mid, depth + 1)
+        self.face_on_line(rects, near, start, mid, depth + 1)
             .or_else(|| {
-                self.node_faces(node).iter().find(|face| {
+                let hit = |&(i, face): &(usize, &Face)| {
                     self.texinfos
                         .get(face.texinfo as usize)
-                        .is_some_and(|t| self.offset_in_face(face, t, mid).is_some())
-                })
+                        .is_some_and(|t| Self::offset_in_face(rects.of(i), t, mid).is_some())
+                };
+                self.node_faces(node).find(hit).map(|(_, face)| face)
             })
-            .or_else(|| self.face_on_line(i32::from(node.children[side ^ 1]), mid, end, depth + 1))
+            .or_else(|| {
+                self.face_on_line(
+                    rects,
+                    i32::from(node.children[side ^ 1]),
+                    mid,
+                    end,
+                    depth + 1,
+                )
+            })
     }
 
     /// Light of a studio model at `origin` (`hw.dll:0x101f1ef0`): the sun (`sv_skyvec`,
     /// `sv_skycolor`) when it reaches the model, else the light of the floor below with a
     /// direction from four samples around it. `inverted` is `EF_INVLIGHT`.
+    #[allow(clippy::too_many_arguments)]
     pub fn entity_light(
         &self,
+        rects: &FaceRects,
         origin: Vec3,
         inverted: bool,
         sky_vec: Vec3,
@@ -1795,7 +1846,7 @@ impl BspMap {
         let start = origin - Vec3::new(0.0, 0.0, down * 8.0);
         if let Some(sky) = sky_color {
             let color = Vec3::from_array(sky).trunc();
-            let hit = self.face_on_line(head, start, origin - sky_vec * 8192.0, 0);
+            let hit = self.face_on_line(rects, head, start, origin - sky_vec * 8192.0, 0);
             let is_sky = hit
                 .and_then(|face| self.texinfos.get(face.texinfo as usize))
                 .and_then(|t| self.textures.get(t.miptex as usize))
@@ -1813,7 +1864,7 @@ impl BspMap {
                 return Vec3::ONE;
             }
             let by = Vec3::new(x, y, 0.0);
-            self.recursive_light_point(head, start + by, end + by, style_values, 0)
+            self.recursive_light_point(Some(rects), head, start + by, end + by, style_values, 0)
                 .unwrap_or(Vec3::ZERO)
         };
         let level = |x, y| (at(x, y) * 255.0).round().element_sum() / 768.0;
@@ -1831,13 +1882,13 @@ impl BspMap {
 
     /// The light under `origin` as a movement command carries it (`cl.light_level`, set while the
     /// gun is drawn, `hw.dll:0x10243150`): the mean of the three colours.
-    pub fn light_level(&self, origin: Vec3, style_values: &[f32; 64]) -> u8 {
+    pub fn light_level(&self, rects: &FaceRects, origin: Vec3, style_values: &[f32; 64]) -> u8 {
         let head = self.models.first().map_or(-1, |world| world.head_nodes[0]);
         let end = origin - Vec3::Z * 2048.0;
         let light = if self.lighting.is_empty() {
             Vec3::ONE
         } else {
-            self.recursive_light_point(head, origin, end, style_values, 0)
+            self.recursive_light_point(Some(rects), head, origin, end, style_values, 0)
                 .unwrap_or(Vec3::ZERO)
         };
         ((light * 255.0).round().element_sum() as u32 / 3) as u8
@@ -1845,8 +1896,10 @@ impl BspMap {
 
     /// `RecursiveLightPoint` (`hw.dll:0x10242100`), in `0.0..=1.0`. `None` when no lit face is
     /// hit, which is black in the engine.
+    #[allow(clippy::too_many_arguments)]
     fn recursive_light_point(
         &self,
+        rects: Option<&FaceRects>,
         node_idx: i32,
         start: Vec3,
         end: Vec3,
@@ -1863,6 +1916,7 @@ impl BspMap {
         let side = usize::from(front < 0.0);
         if (back < 0.0) == (front < 0.0) {
             return self.recursive_light_point(
+                rects,
                 i32::from(node.children[side]),
                 start,
                 end,
@@ -1873,6 +1927,7 @@ impl BspMap {
         let frac = (front / (front - back)).clamp(0.0, 1.0);
         let mid = start + (end - start) * frac;
         if let Some(hit) = self.recursive_light_point(
+            rects,
             i32::from(node.children[side]),
             start,
             mid,
@@ -1882,7 +1937,7 @@ impl BspMap {
             return Some(hit);
         }
 
-        for face in self.node_faces(node) {
+        for (i, face) in self.node_faces(node) {
             let Some(texinfo) = self.texinfos.get(face.texinfo as usize) else {
                 continue;
             };
@@ -1890,7 +1945,8 @@ impl BspMap {
             if texinfo.flags & 1 != 0 {
                 continue;
             }
-            let Some((ds, dt, ext_s, ext_t)) = self.offset_in_face(face, texinfo, mid) else {
+            let rect = rects.map_or_else(|| self.face_rect(face), |r| r.of(i));
+            let Some((ds, dt, ext_s, ext_t)) = Self::offset_in_face(rect, texinfo, mid) else {
                 continue;
             };
             let lm_off = usize::try_from(face.lightmap_offset).ok()?;
@@ -1918,6 +1974,7 @@ impl BspMap {
         }
 
         self.recursive_light_point(
+            rects,
             i32::from(node.children[side ^ 1]),
             mid,
             end,
@@ -4156,8 +4213,9 @@ mod tests {
         let styles = [1.0f32; 64];
         let (sun, down) = (Vec3::new(0.6, 0.0, -0.8), Vec3::NEG_Z);
         let origin = Vec3::new(32.0, 32.0, 36.0);
-        let at =
-            |map: &BspMap, sky_vec, color| map.entity_light(origin, false, sky_vec, color, &styles);
+        let at = |map: &BspMap, sky_vec, color| {
+            map.entity_light(&map.face_rects(), origin, false, sky_vec, color, &styles)
+        };
         let lit = at(&map, down, Some([200.7, 180.0, 90.0]));
         assert_eq!(lit.color * 255.0, Vec3::new(200.0, 180.0, 90.0));
         assert_eq!(lit.dir, down);
@@ -4183,13 +4241,16 @@ mod tests {
         let map = lit_floor_under_sky(|_, _| [100, 50, 25]);
         let styles = [1.0f32; 64];
         // Style 0 is 264 / 256: 103, 51 and 25.
-        let level = |z| map.light_level(Vec3::new(32.0, 32.0, z), &styles);
+        let level = |z| map.light_level(&map.face_rects(), Vec3::new(32.0, 32.0, z), &styles);
         assert_eq!(level(36.0), (103 + 51 + 25) / 3);
         // Nothing below, and a map without light.
         assert_eq!(level(-36.0), 0);
         let mut unlit = map.clone();
         unlit.lighting.clear();
-        assert_eq!(unlit.light_level(Vec3::new(32.0, 32.0, 36.0), &styles), 255);
+        assert_eq!(
+            unlit.light_level(&unlit.face_rects(), Vec3::new(32.0, 32.0, 36.0), &styles),
+            255
+        );
     }
 
     #[test]
@@ -4197,6 +4258,7 @@ mod tests {
         // Brighter towards +x: 0, 40, 80, 120, 160.
         let map = lit_floor_under_sky(|x, _| [x as u8 * 40; 3]);
         let light = map.entity_light(
+            &map.face_rects(),
             Vec3::new(40.0, 32.0, 36.0),
             false,
             Vec3::NEG_Z,

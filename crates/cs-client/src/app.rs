@@ -3865,6 +3865,7 @@ impl Cs16App {
                     let spr_refs: Vec<&str> = spr_owned.iter().map(String::as_str).collect();
                     let _ = rt.renderer.prewarm_assets(vfs, &mdl_refs, &spr_refs, &[]);
                     self.session.view.share_models(rt.renderer.studio_models());
+                    self.session.view.warm_effect_sprites(vfs, &spr_refs);
                     let height =
                         (rt.window.as_ref()).map_or(self.launch.height, |w| w.inner_size().height);
                     self.vgui_rt.warm_game_panels(&rt.egui_ctx, vfs, height);

@@ -5,10 +5,8 @@
 
 use cs_clientcore::tempents::FxRandom;
 use cs_pm::collision::{Hull, WorldCollision};
+use cs_pm::pm::math::{angle_vectors, angle_vectors_of, sin_cos_deg};
 use glam::Vec3;
-
-use crate::camera::calc_vertical_fov_rad;
-use crate::render::scene::angle_vectors;
 
 /// The sprites, in the order of [`WeatherQuad::sprite`].
 pub const WEATHER_SPRITES: [&str; 5] = [
@@ -54,6 +52,8 @@ pub trait WeatherWorld {
     fn contents(&self, at: Vec3) -> i32;
     /// Whether the box can be seen from the leaf of the eye.
     fn box_in_pvs(&self, mins: Vec3, maxs: Vec3) -> bool;
+    /// The pictures that show the box `reach` units around `at`, or the ball in it.
+    fn seen(&self, at: Vec3, reach: f32, ball: bool) -> [bool; 2];
 }
 
 /// [`WeatherWorld`] of a loaded map.
@@ -62,6 +62,7 @@ pub struct MapWeather<'a> {
     /// `PM_PointContents`, which also knows the water of brush entities.
     pub contents: &'a dyn Fn(Vec3) -> i32,
     pub box_in_pvs: &'a dyn Fn(Vec3, Vec3) -> bool,
+    pub seen: &'a dyn Fn(Vec3, f32, bool) -> [bool; 2],
 }
 
 impl WeatherWorld for MapWeather<'_> {
@@ -92,6 +93,10 @@ impl WeatherWorld for MapWeather<'_> {
 
     fn box_in_pvs(&self, mins: Vec3, maxs: Vec3) -> bool {
         (self.box_in_pvs)(mins, maxs)
+    }
+
+    fn seen(&self, at: Vec3, reach: f32, ball: bool) -> [bool; 2] {
+        (self.seen)(at, reach, ball)
     }
 }
 
@@ -129,11 +134,8 @@ pub struct WeatherQuad {
     pub brightness: f32,
     /// Added to the picture instead of blended over it.
     pub additive: bool,
-    /// The box that has to be in the picture: its middle, from before the particle moved, and
-    /// half its side.
-    pub cull: (Vec3, f32),
-    /// The ball in that box has to be in the picture instead.
-    pub ball: bool,
+    /// The pictures it is in.
+    pub seen: [bool; 2],
     /// From the own player, also before the move.
     pub distance_sq: f32,
 }
@@ -158,6 +160,42 @@ enum Kind {
     Flake,
 }
 
+impl Kind {
+    /// Culled as a ball: flag 2 of the library (`client.dll` `0x1006f690`, `0x1006ee60`). Drops and
+    /// flakes have flag 4, the box (`0x100701f0`, `0x1006fd20`).
+    fn is_ball(self) -> bool {
+        matches!(self, Self::Splash | Self::Ripple | Self::Puff)
+    }
+}
+
+/// What the particles take from the angles of the view.
+struct Facing {
+    angles: Vec3,
+    /// The sine and cosine of the yaw.
+    yaw: (f32, f32),
+    right: Vec3,
+    up: Vec3,
+}
+
+impl Facing {
+    fn new(angles: Vec3) -> Self {
+        let (_, right, up) = angle_vectors(angles);
+        Self {
+            angles,
+            yaw: sin_cos_deg(angles.y),
+            right,
+            up,
+        }
+    }
+
+    /// The sides of a drop (`0x1006f370`): upright, and along its way in the picture.
+    fn along(&self, velocity: Vec3) -> (Vec3, Vec3) {
+        let lean = (self.right.dot(velocity) / velocity.z).atan() * 57.297_47;
+        let (_, right, up) = angle_vectors_of([(0.0, 1.0), self.yaw, sin_cos_deg(lean)]);
+        (right, up)
+    }
+}
+
 /// `CBaseParticle`, as far as the weather uses it.
 #[derive(Debug, Clone, Copy)]
 struct Particle {
@@ -166,7 +204,7 @@ struct Particle {
     /// Where the last collision test ended.
     prev: Vec3,
     velocity: Vec3,
-    /// Pitch and yaw of a ripple; the others face the view.
+    /// Pitch and yaw of a ripple, roll of a puff.
     angles: Vec3,
     /// Degrees per 1/30 s, times itself.
     spin: f32,
@@ -305,13 +343,26 @@ impl Particle {
         touch.filter(|_| !std::mem::replace(&mut self.touched, true))
     }
 
-    fn quad(&self, view_angles: Vec3, cull: (Vec3, f32), distance_sq: f32) -> WeatherQuad {
-        let angles = match self.kind {
-            Kind::Drop | Kind::Ripple => self.angles,
-            Kind::Splash | Kind::Flake => view_angles,
-            Kind::Puff => view_angles.with_z(self.angles.z),
+    fn quad(
+        &self,
+        now: f32,
+        view: &Facing,
+        drops: &Facing,
+        seen: [bool; 2],
+        distance_sq: f32,
+    ) -> WeatherQuad {
+        let turned = |angles| {
+            let (_, right, up) = angle_vectors(angles);
+            (right, up)
         };
-        let (_, right, up) = angle_vectors(angles);
+        let (right, up) = match self.kind {
+            // It has not moved yet: the clock stands still.
+            Kind::Drop if self.created == now => turned(self.angles),
+            Kind::Drop => drops.along(self.velocity),
+            Kind::Ripple => turned(self.angles),
+            Kind::Splash | Kind::Flake => (view.right, view.up),
+            Kind::Puff => turned(view.angles.with_z(self.angles.z)),
+        };
         // A drop is forty times as high as it is wide, and stands on its origin.
         let stretch = if self.kind == Kind::Drop { 40.0 } else { 1.0 };
         let bottom_left = self.origin - (right + up) * (self.size * 0.5);
@@ -339,34 +390,10 @@ impl Particle {
             },
             brightness: self.brightness.clamp(0.0, 255.0),
             additive: !matches!(self.kind, Kind::Drop | Kind::Puff),
-            cull,
-            // Flag 2 of the library, set for these (`client.dll` `0x1006f690`, `0x1006ee60`); drops
-            // and flakes have flag 4, the box (`0x100701f0`, `0x1006fd20`).
-            ball: matches!(self.kind, Kind::Splash | Kind::Ripple | Kind::Puff),
+            seen,
             distance_sq,
         }
     }
-}
-
-/// Whether a ball is in the picture, by its four side planes (`particleman.dll` `0x10001bc0`).
-pub fn ball_in_frustum(
-    eye: Vec3,
-    angles: Vec3,
-    fov_deg: f32,
-    aspect: f32,
-    gl_widescreen_yfov: bool,
-    center: Vec3,
-    radius: f32,
-) -> bool {
-    let (forward, right, up) = angle_vectors(angles);
-    let v = calc_vertical_fov_rad(fov_deg, aspect, gl_widescreen_yfov) * 0.5;
-    let h = (v.tan() * aspect.max(0.1)).atan();
-    [(h, right), (h, -right), (v, up), (v, -up)]
-        .into_iter()
-        .all(|(angle, side)| {
-            let normal = forward * angle.sin() + side * angle.cos();
-            (center - eye).dot(normal) > -radius
-        })
 }
 
 /// `CONTENTS_WATER` and the six currents.
@@ -440,6 +467,8 @@ pub struct Weather {
     next_drop: f32,
     /// The time of the last frame.
     last: Option<f32>,
+    /// The angles of the view when the drops last moved.
+    drop_angles: Vec3,
 }
 
 impl Weather {
@@ -447,7 +476,7 @@ impl Weather {
         *self = Self::default();
     }
 
-    /// What the last [`Self::step`] draws, the far ones first.
+    /// What the last [`Self::step`] shows in a picture, the far ones first.
     pub fn quads(&self) -> &[WeatherQuad] {
         &self.quads
     }
@@ -494,6 +523,11 @@ impl Weather {
         world: &impl WeatherWorld,
     ) {
         self.quads.clear();
+        if !paused {
+            self.drop_angles = frame.view_angles;
+        }
+        let view = Facing::new(frame.view_angles);
+        let drops = Facing::new(self.drop_angles);
         let mut born = Vec::new();
         let quads = &mut self.quads;
         self.particles.retain_mut(|p| {
@@ -503,12 +537,16 @@ impl Weather {
                 p.next_pvs = now + PVS_INTERVAL;
             }
             let distance_sq = (frame.player - p.origin).length_squared();
-            let cull = (p.origin, p.cull());
+            let seen = if p.in_pvs {
+                world.seen(p.origin, p.cull(), p.kind.is_ball())
+            } else {
+                [false; 2]
+            };
             if !paused {
                 think(p, frame, now, dt, rng, world, &mut born);
             }
-            if p.in_pvs && p.die != now {
-                quads.push(p.quad(frame.view_angles, cull, distance_sq));
+            if seen.contains(&true) && p.die != now {
+                quads.push(p.quad(now, &view, &drops, seen, distance_sq));
             }
             p.die > now
         });
@@ -650,9 +688,6 @@ fn think(
     match p.kind {
         // `0x1006f370`
         Kind::Drop => {
-            let (_, right, _) = angle_vectors(frame.view_angles);
-            let lean = (right.dot(p.velocity) / p.velocity.z).atan() * 57.297_47;
-            p.angles = Vec3::new(0.0, frame.view_angles.y, lean);
             if p.brightness < 155.0 {
                 p.brightness += 6.5;
             }
@@ -781,6 +816,10 @@ mod tests {
 
         fn box_in_pvs(&self, _: Vec3, _: Vec3) -> bool {
             true
+        }
+
+        fn seen(&self, _: Vec3, _: f32, _: bool) -> [bool; 2] {
+            [true, false]
         }
     }
 
@@ -952,6 +991,9 @@ mod tests {
             fn box_in_pvs(&self, _: Vec3, _: Vec3) -> bool {
                 false
             }
+            fn seen(&self, _: Vec3, _: f32, _: bool) -> [bool; 2] {
+                [true; 2]
+            }
         }
         let (mut w, mut rng) = (Weather::default(), FxRandom::new(4));
         let mut p = puff(Vec3::ZERO, 10.0, Vec3::ZERO, &mut rng);
@@ -1040,12 +1082,7 @@ mod tests {
             (Kind::Ripple, true),
             (Kind::Puff, true),
         ] {
-            let p = Particle::new(kind, Vec3::ZERO, 10.0, 255.0, 0.0, 1.0);
-            assert_eq!(
-                p.quad(Vec3::ZERO, (Vec3::ZERO, 2.0), 0.0).ball,
-                ball,
-                "{kind:?}"
-            );
+            assert_eq!(kind.is_ball(), ball, "{kind:?}");
         }
     }
 
@@ -1054,11 +1091,11 @@ mod tests {
         // Along +X with 45 degrees to the left: the plane there is X = Y.
         let seen = |at: Vec3, radius: f32| {
             let half = Vec3::splat(radius);
-            let (zero, wide) = (Vec3::ZERO, 4.0 / 3.0);
-            let (mins, maxs) = (at - half, at + half);
+            let planes =
+                crate::camera::SidePlanes::new(Vec3::ZERO, Vec3::ZERO, 90.0, 4.0 / 3.0, false);
             (
-                ball_in_frustum(zero, zero, 90.0, wide, false, at, radius),
-                crate::camera::box_in_frustum(zero, zero, 90.0, wide, false, mins, maxs),
+                planes.show_ball(at, radius),
+                planes.show_box(at - half, at + half),
             )
         };
         let beside = |off: f32| Vec3::new(100.0, 100.0 + off * std::f32::consts::SQRT_2, 0.0);

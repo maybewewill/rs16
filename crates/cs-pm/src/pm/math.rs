@@ -32,11 +32,14 @@ pub fn sin_cos_deg(degrees: f32) -> (f32, f32) {
 /// `sin`/`cos` are the `double` functions on that `float`, stored in a `float` (client.dll
 /// `0x1005d280`, hw.dll `0x101d8870`); the `float` functions differ from them in the last bit now
 /// and then.
-#[allow(clippy::neg_multiply)] // `-1 * x` is kept as in the source
 pub fn angle_vectors(angles: Vec3) -> (Vec3, Vec3, Vec3) {
-    let (sy, cy) = sin_cos_deg(angles[YAW]);
-    let (sp, cp) = sin_cos_deg(angles[PITCH]);
-    let (sr, cr) = sin_cos_deg(angles[ROLL]);
+    angle_vectors_of(angles.to_array().map(sin_cos_deg))
+}
+
+/// [`angle_vectors`] from the sines and cosines of pitch, yaw and roll, for many that share some.
+#[allow(clippy::neg_multiply)] // `-1 * x` is kept as in the source
+pub fn angle_vectors_of(sines: [(f32, f32); 3]) -> (Vec3, Vec3, Vec3) {
+    let [(sp, cp), (sy, cy), (sr, cr)] = sines;
 
     let forward = Vec3::new(cp * cy, cp * sy, -sp);
     let right = Vec3::new(

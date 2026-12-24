@@ -5,12 +5,11 @@
 //! One code for every world: nothing here knows whether the server is on this machine.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, hash_map::DefaultHasher};
-use std::hash::{Hash, Hasher};
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use cs_assets::bsp::BspMap;
+use cs_assets::bsp::{BspMap, FaceRects};
 use cs_assets::mdl::{MdlSeqEvent, StudioModel, studio_sequence_linear_movements};
 use cs_assets::spr::GoldSrcSprite;
 use cs_clientcore::cvars::ClientCvars;
@@ -37,6 +36,7 @@ use cs_transport::PacketTransport;
 use cs_vfs::Vfs;
 use glam::Vec3;
 
+use crate::camera::SidePlanes;
 use crate::chase_camera::{ChaseCamera, ChaseTarget, ChaseTrace};
 use crate::grass::{GRASS_SPRITES, GrassField, tuft_color};
 use crate::overview::{
@@ -127,6 +127,7 @@ pub struct FxLink {
     names: BTreeMap<u16, String>,
     /// The leaves the last picture could see.
     seen: Option<(Arc<BspMap>, Rc<Vec<bool>>)>,
+    models: HashMap<String, FxModel>,
 }
 
 /// What the pool asks about a model.
@@ -140,13 +141,36 @@ struct FxModel {
     half: Vec3,
 }
 
+impl FxModel {
+    fn load(vfs: Option<&Vfs>, path: &str) -> Self {
+        let lower = path.to_ascii_lowercase();
+        let sprite = lower.ends_with(".spr");
+        let file = vfs.filter(|_| sprite);
+        let file = file.and_then(|vfs| GoldSrcSprite::load(vfs, path).ok());
+        let studio = vfs.filter(|_| lower.ends_with(".mdl"));
+        let pieces = studio
+            .and_then(|vfs| vfs.read_bytes(path).ok())
+            .map_or(1, |mdl| cs_assets::mdl::studio_body_variations(&mdl));
+        Self {
+            sprite,
+            frames: file
+                .as_ref()
+                .map_or(pieces, |s| s.entries.len() as u32)
+                .max(1),
+            half: file.map_or(Vec3::ZERO, |s| {
+                let (w, h) = ((s.max_width / 2) as f32, (s.max_height / 2) as f32);
+                Vec3::new(w, w, h)
+            }),
+        }
+    }
+}
+
 /// The world the temp entities collide with and the models they animate: the map's hull
 /// collision, and the names and visible leaves the shell keeps current.
 pub struct MapFxWorld {
     collision: Option<Arc<WorldCollision>>,
     vfs: Option<Vfs>,
     link: Rc<RefCell<FxLink>>,
-    models: RefCell<HashMap<String, FxModel>>,
 }
 
 impl MapFxWorld {
@@ -155,11 +179,11 @@ impl MapFxWorld {
         vfs: Option<Vfs>,
         link: Rc<RefCell<FxLink>>,
     ) -> Self {
+        link.borrow_mut().models.clear();
         Self {
             collision,
             vfs,
             link,
-            models: RefCell::new(HashMap::new()),
         }
     }
 
@@ -170,29 +194,13 @@ impl MapFxWorld {
             ModelRef::Precached(i) => link.names.get(i)?.as_str(),
             ModelRef::Client(path) => path,
         };
-        if let Some(known) = self.models.borrow().get(path) {
+        if let Some(known) = link.models.get(path) {
             return Some(*known);
         }
-        let lower = path.to_ascii_lowercase();
-        let sprite = lower.ends_with(".spr");
-        let file = self.vfs.as_ref().filter(|_| sprite);
-        let file = file.and_then(|vfs| GoldSrcSprite::load(vfs, path).ok());
-        let studio = self.vfs.as_ref().filter(|_| lower.ends_with(".mdl"));
-        let pieces = studio
-            .and_then(|vfs| vfs.read_bytes(path).ok())
-            .map_or(1, |mdl| cs_assets::mdl::studio_body_variations(&mdl));
-        let model = FxModel {
-            sprite,
-            frames: file
-                .as_ref()
-                .map_or(pieces, |s| s.entries.len() as u32)
-                .max(1),
-            half: file.map_or(Vec3::ZERO, |s| {
-                let (w, h) = ((s.max_width / 2) as f32, (s.max_height / 2) as f32);
-                Vec3::new(w, w, h)
-            }),
-        };
-        self.models.borrow_mut().insert(path.to_string(), model);
+        let path = path.to_string();
+        drop(link);
+        let model = FxModel::load(self.vfs.as_ref(), &path);
+        self.link.borrow_mut().models.insert(path, model);
         Some(model)
     }
 }
@@ -790,9 +798,8 @@ impl ModelBoxes {
 /// The cameras of a frame, for the models that are not in the picture.
 #[derive(Debug, Clone, Copy)]
 struct StudioViews {
-    /// Eye, angles, FOV and aspect of the picture and of the inset; `None` without the world.
-    cameras: [Option<(Vec3, Vec3, f32, f32)>; 2],
-    widescreen_yfov: bool,
+    /// The picture and the inset; `None` without the world.
+    cameras: [Option<SidePlanes>; 2],
     /// The server is for one player.
     alone: bool,
 }
@@ -800,23 +807,18 @@ struct StudioViews {
 impl StudioViews {
     /// The pictures the ball is in.
     fn see_ball(&self, center: Vec3, radius: f32) -> [bool; 2] {
-        self.cameras.map(|camera| {
-            camera.is_some_and(|(eye, angles, fov, aspect)| {
-                let yfov = self.widescreen_yfov;
-                crate::weather::ball_in_frustum(eye, angles, fov, aspect, yfov, center, radius)
-            })
-        })
+        self.cameras
+            .map(|camera| camera.is_some_and(|planes| planes.show_ball(center, radius)))
     }
 
     /// The pictures the box is in.
     fn see(&self, (mins, maxs): (Vec3, Vec3)) -> [bool; 2] {
         self.cameras.map(|camera| {
-            camera.is_some_and(|(eye, angles, fov, aspect)| {
+            camera.is_some_and(|planes| {
                 if self.alone {
-                    crate::camera::box_ahead(eye, angles, mins, maxs)
+                    planes.box_ahead(mins, maxs)
                 } else {
-                    let yfov = self.widescreen_yfov;
-                    crate::camera::box_in_frustum(eye, angles, fov, aspect, yfov, mins, maxs)
+                    planes.show_box(mins, maxs)
                 }
             })
         })
@@ -1190,7 +1192,12 @@ pub fn normalize_mdl_event_sound(raw: &str) -> String {
 /// decals, player gait animation state, and the viewmodel animation + lag state.
 pub struct ViewBuilder {
     models: ModelRegistry,
-    models_key: u64,
+    /// The tables `models` was made of.
+    models_of: Option<(
+        BTreeMap<u16, cs_clientcore::PrecacheEntry>,
+        Vec<String>,
+        usize,
+    )>,
     client_models: Vec<String>,
     brush_bounds: Vec<(Vec3, Vec3)>,
     fx_link: Rc<RefCell<FxLink>>,
@@ -1246,6 +1253,7 @@ pub struct ViewBuilder {
     vfs: Option<Vfs>,
     collision: Option<Arc<WorldCollision>>,
     bsp: Option<Arc<BspMap>>,
+    face_rects: FaceRects,
     /// `sound/materials.txt`, for the texture type of bullet hits.
     materials: TextureTable,
     anim: Option<ViewAnimState>,
@@ -1908,7 +1916,7 @@ impl ViewBuilder {
     pub fn new() -> Self {
         Self {
             models: ModelRegistry::default(),
-            models_key: 0,
+            models_of: None,
             client_models: Vec::new(),
             brush_bounds: Vec::new(),
             fx_link: Rc::default(),
@@ -1950,6 +1958,7 @@ impl ViewBuilder {
             vfs: None,
             collision: None,
             bsp: None,
+            face_rects: FaceRects::default(),
             materials: TextureTable::default(),
             anim: None,
             last_viewmodel: -1,
@@ -2011,12 +2020,23 @@ impl ViewBuilder {
     }
 
     pub fn set_map_bsp(&mut self, bsp: Option<Arc<BspMap>>) {
+        self.face_rects = bsp.as_ref().map(|b| b.face_rects()).unwrap_or_default();
         self.bsp = bsp;
     }
 
     /// What a [`MapFxWorld`] reads of this view.
     pub fn fx_link(&self) -> Rc<RefCell<FxLink>> {
         Rc::clone(&self.fx_link)
+    }
+
+    /// Reads the sprites of the effects while the map loads: the first explosion of a round
+    /// would read its own in the middle of a picture.
+    pub fn warm_effect_sprites(&self, vfs: &Vfs, sprites: &[&str]) {
+        let models = &mut self.fx_link.borrow_mut().models;
+        for path in sprites {
+            let model = || FxModel::load(Some(vfs), path);
+            models.entry(path.to_string()).or_insert_with(model);
+        }
     }
 
     /// Current resolved model registry.
@@ -2070,7 +2090,7 @@ impl ViewBuilder {
         self.grass.clear();
         self.wall_puffs.clear();
         self.smoke_list = SmokeList::default();
-        self.models_key = 0;
+        self.models_of = None;
         self.pmodel_short_cache.clear();
     }
 
@@ -2081,23 +2101,23 @@ impl ViewBuilder {
                 .filter_map(|m| c.model_bounds(m))
                 .collect()
         });
-        self.models_key = 0;
+        self.models_of = None;
     }
 
     fn ensure_registry(&mut self, precache: &cs_clientcore::PrecacheTables) -> bool {
-        let mut h = DefaultHasher::new();
-        precache.models.len().hash(&mut h);
-        for (i, e) in &precache.models {
-            i.hash(&mut h);
-            e.name.hash(&mut h);
-        }
-        self.client_models.hash(&mut h);
-        self.brush_bounds.len().hash(&mut h);
-        let key = h.finish();
-        if key == self.models_key && !self.models.is_empty() {
+        if let Some((models, client_models, brushes)) = &self.models_of
+            && *models == precache.models
+            && *client_models == self.client_models
+            && *brushes == self.brush_bounds.len()
+            && !self.models.is_empty()
+        {
             return false;
         }
-        self.models_key = key;
+        self.models_of = Some((
+            precache.models.clone(),
+            self.client_models.clone(),
+            self.brush_bounds.len(),
+        ));
         let mut names: Vec<String> = vec![String::new(); usize::from(CLIENT_MODEL_BASE)];
         for (&i, e) in &precache.models {
             if usize::from(i) < names.len() {
@@ -3219,13 +3239,13 @@ impl ViewBuilder {
 
         // Under the map nothing of the world is drawn: no legs, animations or particles move on.
         let scene_drawn = !out.map.no_world || out.inset_pose.is_some();
+        let planes =
+            |eye, angles| SidePlanes::new(eye, angles, fov, inputs.aspect, inputs.widescreen_yfov);
         let studio_views = StudioViews {
             cameras: [
-                (!out.map.no_world).then_some((refdef.eye, refdef.angles, fov, inputs.aspect)),
-                out.inset_pose
-                    .map(|p| (p.eye, p.angles, fov, inputs.aspect)),
+                (!out.map.no_world).then(|| planes(refdef.eye, refdef.angles)),
+                out.inset_pose.map(|p| planes(p.eye, p.angles)),
             ],
-            widescreen_yfov: inputs.widescreen_yfov,
             alone: !server_view.multiplayer,
         };
         out.scene.time = entity_time;
@@ -3709,7 +3729,8 @@ impl ViewBuilder {
         out.decals.append(&mut self.pending_decals);
         out.lightstyles = evaluate_lightstyles(&fx.hud.lightstyles, local_time);
         if let Some(bsp) = self.bsp.as_deref() {
-            out.light_level = bsp.light_level(refdef.gun_origin, &out.lightstyles);
+            out.light_level =
+                bsp.light_level(&self.face_rects, refdef.gun_origin, &out.lightstyles);
         }
         out.fog = fx.hud.fog.map(|f| {
             (
@@ -4586,19 +4607,14 @@ impl ViewBuilder {
         }
         // The box of a model without one of its own, which is every shell and gib.
         let half = Vec3::splat(16.0);
+        let yfov = inputs.widescreen_yfov;
+        let planes = SidePlanes::new(view.eye, view.angles, fov, inputs.aspect, yfov);
         let seen = |mins: Vec3, maxs: Vec3| {
             if alone {
-                return crate::camera::box_ahead(view.eye, view.angles, mins, maxs);
+                planes.box_ahead(mins, maxs)
+            } else {
+                planes.show_box(mins, maxs)
             }
-            crate::camera::box_in_frustum(
-                view.eye,
-                view.angles,
-                fov,
-                inputs.aspect,
-                inputs.widescreen_yfov,
-                mins,
-                maxs,
-            )
         };
         let drawn = |e: &&RenderEntity| {
             self.models
@@ -4768,7 +4784,7 @@ impl ViewBuilder {
             alone: false,
             ..*views
         };
-        let [picture, inset] = views.cameras.map(|c| c.map(|(eye, ..)| eye));
+        let [picture, inset] = views.cameras.map(|c| c.map(|planes| planes.eye));
         if let Some(eye) = picture {
             self.find_pvs(eye);
         }
@@ -4791,7 +4807,8 @@ impl ViewBuilder {
     /// `R_LightPoint` from `at`; `entity_light` starts 8 units higher.
     fn light_point(&self, at: Vec3, lightstyles: &[f32; 64]) -> Vec3 {
         self.bsp.as_deref().map_or(Vec3::ONE, |bsp| {
-            bsp.entity_light(at - Vec3::Z * 8.0, false, Vec3::ZERO, None, lightstyles)
+            let from = at - Vec3::Z * 8.0;
+            bsp.entity_light(&self.face_rects, from, false, Vec3::ZERO, None, lightstyles)
                 .color
         })
     }
@@ -4884,19 +4901,20 @@ impl ViewBuilder {
                 world: &world,
                 contents: &|at| view_point_contents(&world, liquids, at),
                 box_in_pvs: &|mins, maxs| self.box_in_pvs(mins, maxs),
+                seen: &|at, reach, ball| {
+                    if ball {
+                        frame.views.see_ball(at, reach)
+                    } else {
+                        let half = Vec3::splat(reach);
+                        frame.views.see((at - half, at + half))
+                    }
+                },
             },
         );
         if !weather.quads().is_empty() {
             let sprites = WEATHER_SPRITES.map(|path| self.client_handle(path));
             for q in weather.quads() {
-                let (at, reach) = q.cull;
-                let seen = if q.ball {
-                    frame.views.see_ball(at, reach)
-                } else {
-                    let half = Vec3::splat(reach);
-                    frame.views.see((at - half, at + half))
-                };
-                let Some(sprite) = sprites[q.sprite].filter(|_| seen.contains(&true)) else {
+                let Some(sprite) = sprites[q.sprite] else {
                     continue;
                 };
                 let shade = q.shade.unwrap_or_else(|| {
@@ -4912,7 +4930,7 @@ impl ViewBuilder {
                     alpha: q.alpha(),
                     additive: q.additive,
                     distance_sq: q.distance_sq,
-                    seen,
+                    seen: q.seen,
                 });
             }
         }
@@ -9055,6 +9073,31 @@ mod tests {
         assert!(world.in_view(&model, Vec3::ZERO), "a new map");
     }
 
+    /// The warmed entry is the one the effects ask for, and it does not outlive its map.
+    #[test]
+    fn the_effects_do_not_read_a_sprite_that_was_warmed() {
+        let Ok(vfs) = Vfs::discover(None, cs_vfs::VfsConfig::default()) else {
+            assert_ne!(
+                std::env::var("CS16_REQUIRE_RETAIL").as_deref(),
+                Ok("1"),
+                "no game files"
+            );
+            return;
+        };
+        let vb = ViewBuilder::new();
+        let path = "sprites/fexplo.spr";
+        vb.fx_link.borrow_mut().names = BTreeMap::from([(3, path.to_string())]);
+        let read = MapFxWorld::new(None, Some(vfs.clone()), Rc::default());
+        let frames = read.frame_count(&ModelRef::Client(path));
+        assert!(frames > 1);
+        // Without files only a warmed entry can know them.
+        let world = MapFxWorld::new(None, None, vb.fx_link());
+        vb.warm_effect_sprites(&vfs, &[path]);
+        assert_eq!(world.frame_count(&ModelRef::Precached(3)), frames);
+        let world = MapFxWorld::new(None, None, vb.fx_link());
+        assert_eq!(world.frame_count(&ModelRef::Precached(3)), 1);
+    }
+
     #[test]
     fn the_effects_know_the_size_of_a_brush_model() {
         let mut bsp = slab_bsp(5000.0, 5100.0);
@@ -9887,7 +9930,6 @@ mod tests {
     /// No camera: only a model without boxes counts as in the picture.
     const NO_VIEWS: StudioViews = StudioViews {
         cameras: [None; 2],
-        widescreen_yfov: true,
         alone: false,
     };
 
@@ -10255,12 +10297,12 @@ mod tests {
         let ahead = (Vec3::new(90.0, -10.0, -10.0), Vec3::new(110.0, 10.0, 10.0));
         let aside = (Vec3::new(10.0, 290.0, -10.0), Vec3::new(30.0, 310.0, 10.0));
         let behind = (Vec3::new(-50.0, -9.0, -9.0), Vec3::new(-30.0, 9.0, 9.0));
+        let camera = |yaw| {
+            let angles = Vec3::new(0.0, yaw, 0.0);
+            Some(SidePlanes::new(Vec3::ZERO, angles, 90.0, 1.6, true))
+        };
         let mut views = StudioViews {
-            cameras: [
-                Some((Vec3::ZERO, Vec3::ZERO, 90.0, 1.6)),
-                Some((Vec3::ZERO, Vec3::new(0.0, 180.0, 0.0), 90.0, 1.6)),
-            ],
-            widescreen_yfov: true,
+            cameras: [camera(0.0), camera(180.0)],
             alone: false,
         };
         assert_eq!(views.see(ahead), [true, false]);
@@ -11497,10 +11539,12 @@ mod gap_152_view_tests {
             )
         };
         // The picture looks along +X, the inset back.
-        let camera = |yaw| Some((Vec3::ZERO, Vec3::new(0.0, yaw, 0.0), 90.0, 4.0 / 3.0));
+        let camera = |yaw| {
+            let angles = Vec3::new(0.0, yaw, 0.0);
+            Some(SidePlanes::new(Vec3::ZERO, angles, 90.0, 4.0 / 3.0, false))
+        };
         let views = StudioViews {
             cameras: [camera(0.0), camera(180.0)],
-            widescreen_yfov: false,
             // Beams are cut at the sides also on a server for one player.
             alone: true,
         };

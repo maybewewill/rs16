@@ -35,7 +35,7 @@ use std::path::Path;
 use cs_assets::bsp::BspMap;
 use cs_assets::mdl::{BoneEvalParams, StudioModel};
 use cs_assets::scheme::SkyboxTextures;
-use cs_client::camera::{Camera, box_in_frustum};
+use cs_client::camera::{Camera, SidePlanes};
 use cs_client::render::decal_renderer::DecalSpawn;
 use cs_client::render::fx_renderer::{FxBeam, FxPoint, FxTex};
 use cs_client::render::mdl_renderer::StudioInstance;
@@ -45,7 +45,7 @@ use cs_client::render::scene::{
 };
 use cs_client::render::{RenderSettings, Renderer, SceneDynamicData};
 use cs_client::view::studio_player_blend;
-use cs_client::weather::{MapWeather, WEATHER_SPRITES, Weather, WeatherFrame, ball_in_frustum};
+use cs_client::weather::{MapWeather, WEATHER_SPRITES, Weather, WeatherFrame};
 use cs_clientcore::tempents::{DynamicLight, FxRandom};
 use cs_pm::collision::{Hull, WorldCollision};
 use cs_vfs::{Vfs, VfsConfig};
@@ -71,10 +71,20 @@ struct Rain<'a> {
 impl Rain<'_> {
     fn step(&mut self) {
         let (map, collision) = (self.map, self.collision);
+        let planes = SidePlanes::new(self.eye, self.view_angles, self.fov, self.aspect, false);
         let world = MapWeather {
             world: collision,
             contents: &|at| collision.point_contents(at, Hull::Point),
             box_in_pvs: &|mins, maxs| map.box_in_pvs(&self.leaves, mins, maxs),
+            seen: &|at, reach, ball| {
+                let half = Vec3::splat(reach);
+                let seen = if ball {
+                    planes.show_ball(at, reach)
+                } else {
+                    planes.show_box(at - half, at + half)
+                };
+                [seen; 2]
+            },
         };
         let frame = WeatherFrame {
             now: 1.0 + f64::from(self.frame) * 0.01,
@@ -105,35 +115,35 @@ impl Rain<'_> {
 
     /// What is in the picture, as the client chooses it.
     fn quads(&self) -> Vec<SpriteQuad> {
+        let rects = self.map.face_rects();
         let light = |at: Vec3| {
             self.map
-                .entity_light(at - Vec3::Z * 8.0, false, Vec3::ZERO, None, &[1.0; 64])
+                .entity_light(
+                    &rects,
+                    at - Vec3::Z * 8.0,
+                    false,
+                    Vec3::ZERO,
+                    None,
+                    &[1.0; 64],
+                )
                 .color
                 .element_sum()
                 / 3.0
         };
-        let (eye, angles, fov, aspect) = (self.eye, self.view_angles, self.fov, self.aspect);
-        let seen = self.weather.quads().iter().filter(|q| {
-            let (at, reach) = q.cull;
-            if q.ball {
-                ball_in_frustum(eye, angles, fov, aspect, false, at, reach)
-            } else {
-                let half = Vec3::splat(reach);
-                box_in_frustum(eye, angles, fov, aspect, false, at - half, at + half)
-            }
-        });
-        seen.map(|q| SpriteQuad {
-            sprite: ModelHandle(self.first_sprite + q.sprite as u16),
-            frame: q.frame as f32,
-            origin: q.origin,
-            corners: q.corners,
-            color: [q.shade.unwrap_or_else(|| light(q.origin)); 3],
-            alpha: q.alpha(),
-            additive: q.additive,
-            distance_sq: q.distance_sq,
-            seen: [true; 2],
-        })
-        .collect()
+        let quads = self.weather.quads().iter();
+        quads
+            .map(|q| SpriteQuad {
+                sprite: ModelHandle(self.first_sprite + q.sprite as u16),
+                frame: q.frame as f32,
+                origin: q.origin,
+                corners: q.corners,
+                color: [q.shade.unwrap_or_else(|| light(q.origin)); 3],
+                alpha: q.alpha(),
+                additive: q.additive,
+                distance_sq: q.distance_sq,
+                seen: [true; 2],
+            })
+            .collect()
     }
 }
 

@@ -4018,7 +4018,7 @@ fn introspect_cvars(workspace_root: &Path) -> Result<Vec<CVarDoc>, String> {
     }
 
     // Include any newly registered CVars from `CVarRegistry` not yet listed in `cvars.toml`.
-    for (lower, cv) in registry.vars() {
+    for (lower, cv) in registry.vars().iter() {
         if seen.insert(lower.clone()) {
             out.push(CVarDoc {
                 id: cv.name.clone(),

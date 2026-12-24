@@ -2914,6 +2914,7 @@ fn gate_4_zbot_and_stock_map_setpieces() {
                 world: &coll,
                 contents: &|at| coll.point_contents(at, Hull::Point),
                 box_in_pvs: &|_, _| true,
+                seen: &|_, _, _| [true; 2],
             };
             for now in [5.0, 5.001] {
                 let frame = WeatherFrame {

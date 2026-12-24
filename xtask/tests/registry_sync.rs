@@ -82,7 +82,7 @@ fn every_cvars_toml_entry_is_registered_as_cvar_or_command() {
         .collect();
     let unresolved: Vec<&String> = registry
         .iter()
-        .filter(|id| !cvars.vars().contains_key(*id) && !commands.contains(*id))
+        .filter(|id| !cvars.vars().contains_key(id) && !commands.contains(*id))
         .collect();
     assert!(
         unresolved.is_empty(),

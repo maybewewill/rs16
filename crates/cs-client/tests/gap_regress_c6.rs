@@ -955,6 +955,7 @@ fn weather_of_a_second(coll: &WorldCollision, weather: u8, player: Vec3) -> Vec<
         box_in_pvs: &|mins, maxs| {
             coll.point_contents((mins + maxs) * 0.5, Hull::Point) != CONTENTS_SOLID
         },
+        seen: &|_, _, _| [true; 2],
     };
     let mut drawn = Vec::new();
     for step in 0..100 {

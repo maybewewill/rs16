@@ -290,35 +290,56 @@ pub fn calc_vertical_fov_rad(fov_deg: f32, aspect: f32, gl_widescreen_yfov: bool
     2.0 * (half_tan / denom).atan()
 }
 
-/// `R_CullBox` with the four side planes of `R_SetFrustum` (`hw.dll` `0x102424d0`, `0x10244d90`):
-/// false when the box lies behind one of them. There is no near or far plane.
-pub fn box_in_frustum(
-    eye: Vec3,
-    angles: Vec3,
-    fov_deg: f32,
-    aspect: f32,
-    gl_widescreen_yfov: bool,
-    mins: Vec3,
-    maxs: Vec3,
-) -> bool {
-    let (forward, right, up) = crate::render::scene::angle_vectors(angles);
-    let v = calc_vertical_fov_rad(fov_deg, aspect, gl_widescreen_yfov) * 0.5;
-    let h = (v.tan() * aspect.max(0.1)).atan();
-    let (center, half) = ((mins + maxs) * 0.5 - eye, (maxs - mins) * 0.5);
-    [(h, right), (h, -right), (v, up), (v, -up)]
-        .into_iter()
-        .all(|(angle, side)| {
-            let normal = forward * angle.sin() + side * angle.cos();
-            center.dot(normal) + half.dot(normal.abs()) >= 0.0
-        })
+/// The four side planes of a picture (`R_SetFrustum`, `hw.dll` `0x10244d90`). There is no near or
+/// far plane.
+#[derive(Debug, Clone, Copy)]
+pub struct SidePlanes {
+    pub eye: Vec3,
+    forward: Vec3,
+    normals: [Vec3; 4],
 }
 
-/// The cull of studio models on a server for one player (`hw.dll` `0x101f1ab0`): false only when
-/// the whole box is behind the eye.
-pub fn box_ahead(eye: Vec3, angles: Vec3, mins: Vec3, maxs: Vec3) -> bool {
-    let (forward, _, _) = crate::render::scene::angle_vectors(angles);
-    let (center, half) = ((mins + maxs) * 0.5 - eye, (maxs - mins) * 0.5);
-    center.dot(forward) + half.dot(forward.abs()) >= 0.0
+impl SidePlanes {
+    pub fn new(
+        eye: Vec3,
+        angles: Vec3,
+        fov_deg: f32,
+        aspect: f32,
+        gl_widescreen_yfov: bool,
+    ) -> Self {
+        let (forward, right, up) = crate::render::scene::angle_vectors(angles);
+        let v = calc_vertical_fov_rad(fov_deg, aspect, gl_widescreen_yfov) * 0.5;
+        let h = (v.tan() * aspect.max(0.1)).atan();
+        let normals = [(h, right), (h, -right), (v, up), (v, -up)]
+            .map(|(angle, side)| forward * angle.sin() + side * angle.cos());
+        Self {
+            eye,
+            forward,
+            normals,
+        }
+    }
+
+    /// `R_CullBox` (`hw.dll` `0x102424d0`): false when the box lies behind one of the planes.
+    pub fn show_box(&self, mins: Vec3, maxs: Vec3) -> bool {
+        let (center, half) = ((mins + maxs) * 0.5 - self.eye, (maxs - mins) * 0.5);
+        self.normals
+            .iter()
+            .all(|n| center.dot(*n) + half.dot(n.abs()) >= 0.0)
+    }
+
+    /// The same for a ball (`particleman.dll` `0x10001bc0`).
+    pub fn show_ball(&self, center: Vec3, radius: f32) -> bool {
+        self.normals
+            .iter()
+            .all(|n| (center - self.eye).dot(*n) > -radius)
+    }
+
+    /// The cull of studio models on a server for one player (`hw.dll` `0x101f1ab0`): false only
+    /// when the whole box is behind the eye.
+    pub fn box_ahead(&self, mins: Vec3, maxs: Vec3) -> bool {
+        let (center, half) = ((mins + maxs) * 0.5 - self.eye, (maxs - mins) * 0.5);
+        center.dot(self.forward) + half.dot(self.forward.abs()) >= 0.0
+    }
 }
 
 /// Right-handed look-to view matrix mapping `dir` to `-Z` and `up` to `+Y` in view space.
@@ -524,7 +545,7 @@ mod tests {
         let eye = Vec3::new(5.0, 6.0, 7.0);
         let at = |angles: Vec3, x: f32, y: f32| {
             let (c, h) = (eye + Vec3::new(x, y, 0.0), Vec3::splat(16.0));
-            box_ahead(eye, angles, c - h, c + h)
+            SidePlanes::new(eye, angles, 90.0, 4.0 / 3.0, true).box_ahead(c - h, c + h)
         };
         // Far to the side, outside the four side planes.
         assert!(at(Vec3::ZERO, 1.0, 5000.0));
@@ -538,7 +559,7 @@ mod tests {
         let at = |angles: Vec3, x: f32, y: f32, z: f32, half: f32| {
             let c = Vec3::new(x, y, z);
             let h = Vec3::splat(half);
-            box_in_frustum(Vec3::ZERO, angles, 90.0, 16.0 / 9.0, true, c - h, c + h)
+            SidePlanes::new(Vec3::ZERO, angles, 90.0, 16.0 / 9.0, true).show_box(c - h, c + h)
         };
         let ahead = Vec3::ZERO;
         // 16:9 with the 4:3 vertical FOV: the slopes of the planes are 4/3 and 3/4.

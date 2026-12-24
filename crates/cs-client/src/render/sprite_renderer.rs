@@ -702,13 +702,18 @@ impl SpriteRenderer {
         self.prepared_batches.clear();
         self.draw_starts.clear();
         let mut sprite_count = 0usize;
+        // Rain and smoke are hundreds of the same few sprites in a row.
+        let mut last: Option<(&str, Option<u32>)> = None;
 
         for (d, path) in items {
             self.draw_starts.push(self.scratch_verts.len() as u32);
             let Some(path) = path else { continue };
-            let Some(sprite_idx) = self.ensure_loaded(device, queue, vfs, path) else {
-                continue;
+            let index = match last {
+                Some((name, index)) if name == path => index,
+                _ => self.ensure_loaded(device, queue, vfs, path),
             };
+            last = Some((path, index));
+            let Some(sprite_idx) = index else { continue };
             let Some(Some(spr)) = self.sprites.get(sprite_idx as usize) else {
                 continue;
             };

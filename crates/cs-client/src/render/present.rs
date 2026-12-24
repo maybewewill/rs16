@@ -11,8 +11,15 @@ use std::time::{Duration, Instant};
 
 use super::driver_thread;
 
-/// What gives the frame to the GPU, then what shows it.
-type Job = [Box<dyn FnOnce() + Send>; 2];
+#[derive(Clone, Copy)]
+enum Part {
+    /// Ends the recording of a frame.
+    Finish,
+    /// Gives it to the GPU, or shows it.
+    WayOut,
+}
+
+type Step = (Part, Box<dyn FnOnce() + Send>);
 
 /// A frame that would wait longer than this for the last one to go out starts after it instead, so
 /// that what it shows is not older for it. The GPU sets the pace then.
@@ -38,8 +45,13 @@ pub(super) struct Timing {
     pub(super) queue_wait: Duration,
     /// How long this frame waited for a picture of the surface.
     pub(super) surface_wait: Duration,
-    /// From giving the last frame away to asking for a picture for this one, without waits.
+    /// From giving the last frame away to asking for a picture for this one, without waits and
+    /// without the end of the recording.
     pub(super) work: Duration,
+    /// How long the end of the recording took, wherever it was done.
+    pub(super) finish: Duration,
+    /// The part of that in this thread for this frame.
+    pub(super) finish_here: Duration,
     /// How long the last frame took to go to the GPU and the screen.
     pub(super) way_out: Duration,
 }
@@ -47,85 +59,132 @@ pub(super) struct Timing {
 impl Timing {
     pub(super) fn asks_for_picture(&mut self, now: Instant) {
         let since = self.given.map(|given| now.saturating_duration_since(given));
-        self.work = since.unwrap_or_default().saturating_sub(self.queue_wait);
+        let not_work = self.queue_wait + self.finish_here;
+        self.work = since.unwrap_or_default().saturating_sub(not_work);
     }
 
     fn gpu_keeps_up(&self) -> bool {
-        self.surface_wait <= GPU_KEEPS_UP && self.way_out <= self.work + GPU_KEEPS_UP
+        self.surface_wait <= GPU_KEEPS_UP && self.way_out <= self.work + self.finish + GPU_KEEPS_UP
+    }
+
+    /// Whether the thread that gives the frames away has less to do than this one, so that the end
+    /// of the recording is better done there.
+    pub(super) fn may_finish_beside(&self) -> bool {
+        self.way_out <= self.work
     }
 }
 
 pub(super) struct Presenter {
-    jobs: Option<SyncSender<Job>>,
+    steps: Option<SyncSender<Step>>,
     /// How long each step took.
-    done: Receiver<Duration>,
+    done: Receiver<(Part, Duration)>,
+    /// How long the last [`Self::begin`] took, until somebody takes it.
+    pub(super) finish: Option<Duration>,
     way_out: Duration,
-    /// Steps of the last job still to be waited for.
+    /// `way_out` is of a frame nobody has asked about yet.
+    news: bool,
+    /// Steps still to be waited for.
     left: usize,
+    /// The last of them that belong to a frame [`Self::run`] did not get yet.
+    begun: usize,
 }
 
 impl Presenter {
     /// `None` when the system gives no thread.
     pub(super) fn new() -> Option<Self> {
-        let (jobs, todo) = sync_channel::<Job>(1);
-        let (tell, done) = sync_channel(2);
+        let (steps, todo) = sync_channel::<Step>(3);
+        let (tell, done) = sync_channel(3);
         let work = move || {
-            for job in todo {
-                for step in job {
-                    let start = Instant::now();
-                    step();
-                    if tell.send(start.elapsed()).is_err() {
-                        return;
-                    }
+            for (part, step) in todo {
+                let start = Instant::now();
+                step();
+                if tell.send((part, start.elapsed())).is_err() {
+                    return;
                 }
             }
         };
         driver_thread::run(work).ok()?;
         Some(Self {
-            jobs: Some(jobs),
+            steps: Some(steps),
             done,
+            finish: None,
             way_out: Duration::ZERO,
+            news: false,
             left: 0,
+            begun: 0,
         })
     }
 
-    /// Starts the job once the last one is done.
+    /// Starts the first step of the next frame if the last one is out, else gives it back.
+    pub(super) fn begin<F: FnOnce() + Send + 'static>(&mut self, finish: F) -> Option<F> {
+        while self.left > 0 {
+            match self.done.try_recv() {
+                Ok(took) => self.step_done(took),
+                Err(_) => return Some(finish),
+            }
+        }
+        self.send((Part::Finish, Box::new(finish)));
+        self.begun = 1;
+        None
+    }
+
+    /// Whether nothing but the step of [`Self::begin`] was under way; then that is over.
+    pub(super) fn end_begun(&mut self) -> bool {
+        let alone = self.left == self.begun;
+        if alone {
+            self.settle();
+        }
+        alone
+    }
+
+    fn send(&mut self, step: Step) {
+        let sent = self.steps.as_ref().map(|steps| steps.send(step));
+        assert!(matches!(sent, Some(Ok(()))), "the present thread is gone");
+        self.left += 1;
+    }
+
+    /// Gives the frame away once the last one is out.
     pub(super) fn run(
         &mut self,
         submit: impl FnOnce() + Send + 'static,
         show: impl FnOnce() + Send + 'static,
     ) {
-        self.settle();
-        let job: Job = [Box::new(submit), Box::new(show)];
-        self.left = job.len();
+        self.wait_until_left(self.begun);
+        self.begun = 0;
         self.way_out = Duration::ZERO;
-        let sent = self.jobs.as_ref().map(|jobs| jobs.send(job));
-        assert!(matches!(sent, Some(Ok(()))), "the present thread is gone");
+        self.news = true;
+        self.send((Part::WayOut, Box::new(submit)));
+        self.send((Part::WayOut, Box::new(show)));
     }
 
     /// Waits until the GPU has the last frame.
     pub(super) fn settle_queue(&mut self) {
+        self.begun = 0;
         self.wait_until_left(1);
     }
 
     /// Waits until the last frame is shown. How long its steps took, `None` when it was not here.
     pub(super) fn settle(&mut self) -> Option<Duration> {
-        let waits = !self.is_settled();
         self.wait_until_left(0);
-        waits.then_some(self.way_out)
+        self.begun = 0;
+        self.take_way_out()
     }
 
-    /// Like [`Self::settle`], but gives up when the window may have to answer messages first.
+    fn take_way_out(&mut self) -> Option<Duration> {
+        std::mem::take(&mut self.news).then_some(self.way_out)
+    }
+
+    /// Waits like [`Self::settle`], but not for what [`Self::begin`] started, and gives up when
+    /// the window may have to answer messages first.
     pub(super) fn try_settle(&mut self) -> Result<Option<Duration>, WindowMayBeAsked> {
-        let waits = !self.is_settled();
-        while self.left > 0 {
+        while self.left > self.begun {
             match self.done.recv_timeout(WINDOW_MAY_BE_ASKED) {
                 Ok(took) => self.step_done(took),
                 Err(RecvTimeoutError::Timeout) => return Err(WindowMayBeAsked),
                 Err(RecvTimeoutError::Disconnected) => panic!("the present thread is gone"),
             }
         }
-        Ok(waits.then_some(self.way_out))
+        Ok(self.take_way_out())
     }
 
     fn wait_until_left(&mut self, steps: usize) {
@@ -135,19 +194,18 @@ impl Presenter {
         }
     }
 
-    pub(super) fn is_settled(&self) -> bool {
-        self.left == 0
-    }
-
-    fn step_done(&mut self, took: Duration) {
-        self.way_out += took;
+    fn step_done(&mut self, (part, took): (Part, Duration)) {
+        match part {
+            Part::Finish => self.finish = Some(took),
+            Part::WayOut => self.way_out += took,
+        }
         self.left -= 1;
     }
 }
 
 impl Drop for Presenter {
     fn drop(&mut self) {
-        self.jobs = None;
+        self.steps = None;
         while self.left > 0 && self.done.recv().is_ok() {
             self.left -= 1;
         }
@@ -215,6 +273,43 @@ mod tests {
     }
 
     #[test]
+    fn a_begun_frame_keeps_its_order_and_is_not_waited_for_when_a_picture_is_asked_for() {
+        let mut p = Presenter::new().expect("a thread");
+        let (go, wait) = mpsc::channel::<()>();
+        let (tell, finished) = mpsc::channel();
+        let finish = move || {
+            let _ = wait.recv();
+            tell.send(1).expect("somebody waits");
+        };
+        assert!(p.begin(finish).is_none(), "the thread had nothing to do");
+        assert_eq!(p.try_settle(), Ok(None), "no frame before this one");
+        let sum = Arc::new(AtomicU32::new(0));
+        let (submitted, shown) = (sum.clone(), sum.clone());
+        let (show, held) = mpsc::channel::<()>();
+        p.run(
+            move || submitted.store(finished.iter().sum(), Ordering::SeqCst),
+            move || {
+                let _ = held.recv();
+                shown.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        go.send(()).expect("it waits");
+        p.settle_queue();
+        assert!(p.finish.take().is_some());
+        assert_eq!(sum.load(Ordering::SeqCst), 1);
+        assert!(p.begin(|| ()).is_some(), "the last frame is not out");
+        assert!(!p.end_begun());
+        show.send(()).expect("it waits");
+        assert!(p.settle().is_some());
+        assert_eq!(sum.load(Ordering::SeqCst), 2);
+
+        // A frame that is given up.
+        assert!(p.begin(|| ()).is_none());
+        assert!(p.end_begun());
+        assert_eq!(p.settle(), None);
+    }
+
+    #[test]
     fn a_frame_that_waits_for_something_goes_out_first() {
         use wgpu::PresentMode::{Fifo, Immediate};
         let us = Duration::from_micros;
@@ -240,6 +335,27 @@ mod tests {
             ..no_picture
         };
         assert!(!may_overlap(now, Immediate, &slow_way_out));
+
+        // The end of the recording goes where less is to do, and where the last one was done does
+        // not change what is decided next.
+        let start = Instant::now();
+        let decide = |finish_here, way_out| {
+            let mut timing = Timing {
+                given: Some(start),
+                finish: us(100),
+                finish_here,
+                way_out,
+                ..quick
+            };
+            timing.asks_for_picture(start + us(300) + finish_here);
+            let beside = timing.may_finish_beside();
+            (may_overlap(now, Immediate, &timing), beside)
+        };
+        for here in [us(0), us(100)] {
+            assert_eq!(decide(here, us(300)), (true, true));
+            assert_eq!(decide(here, us(301)), (true, false));
+            assert_eq!(decide(here, us(551)), (false, false));
+        }
     }
 
     #[test]

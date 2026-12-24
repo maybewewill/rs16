@@ -906,8 +906,53 @@ fn next_version() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// The cvars, in the order of their names. A frame asks for hundreds by name, so these are hashed.
+#[derive(Default)]
+pub struct Vars {
+    list: Vec<CVar>,
+    /// Where in the list.
+    by_name: HashMap<String, usize>,
+    sorted: BTreeMap<String, usize>,
+}
+
+impl Vars {
+    pub fn get(&self, name: &str) -> Option<&CVar> {
+        self.by_name.get(name).map(|&i| &self.list[i])
+    }
+
+    pub fn contains_key(&self, name: &str) -> bool {
+        self.by_name.contains_key(name)
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.sorted.keys()
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &CVar> {
+        self.sorted.values().map(|&i| &self.list[i])
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &CVar)> {
+        self.sorted.iter().map(|(name, &i)| (name, &self.list[i]))
+    }
+
+    fn get_mut(&mut self, name: &str) -> Option<&mut CVar> {
+        self.by_name.get(name).map(|&i| &mut self.list[i])
+    }
+
+    fn insert(&mut self, name: String, cvar: CVar) {
+        if let Some(old) = self.get_mut(&name) {
+            *old = cvar;
+            return;
+        }
+        self.by_name.insert(name.clone(), self.list.len());
+        self.sorted.insert(name, self.list.len());
+        self.list.push(cvar);
+    }
+}
+
 pub struct CVarRegistry {
-    vars: BTreeMap<String, CVar>,
+    vars: Vars,
     version: u64,
     binds: BTreeMap<String, String>,
     aliases: HashMap<String, String>,
@@ -955,7 +1000,7 @@ impl Default for CVarRegistry {
 impl CVarRegistry {
     pub fn new_empty() -> Self {
         Self {
-            vars: BTreeMap::new(),
+            vars: Vars::default(),
             version: next_version(),
             binds: BTreeMap::new(),
             aliases: HashMap::new(),
@@ -1401,7 +1446,7 @@ impl CVarRegistry {
         }
     }
 
-    pub fn vars(&self) -> &BTreeMap<String, CVar> {
+    pub fn vars(&self) -> &Vars {
         &self.vars
     }
 
@@ -2625,7 +2670,7 @@ impl CVarRegistry {
                 });
             }
         }
-        for (name, cvar) in &self.vars {
+        for (name, cvar) in self.vars.iter() {
             if name.starts_with(&lower) {
                 map.insert(
                     name.clone(),
