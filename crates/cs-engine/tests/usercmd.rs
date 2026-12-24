@@ -272,8 +272,8 @@ fn garbage_from_connected_address_never_panics() {
     assert_eq!(h.server.game().client_disconnect_calls, 1);
     assert_eq!(h.server.client_state(1), ClientState::Active);
     assert_eq!(other.state(), &ProbeState::InGame);
-    // 150 frames at the probe's `cl_updaterate` of 60 are 90 updates.
-    assert!(entity_updates(&other) > updates_before + 80);
+    // 150 frames at the probe's `cl_updaterate` of 60 are 75 updates, one in two frames.
+    assert!(entity_updates(&other) > updates_before + 65);
     assert_eq!(other.stats().parse_errors, 0);
 }
 
@@ -512,8 +512,8 @@ fn fragment_flood_stays_bounded() {
     assert!(h.server.net_stats().datagrams_rejected > 0);
     assert_eq!(h.server.client_state(1), ClientState::Active);
     assert_eq!(other.state(), &ProbeState::InGame);
-    // 120 frames at the probe's `cl_updaterate` of 60 are 72 updates.
-    assert!(entity_updates(&other) > updates_before + 60);
+    // 120 frames at the probe's `cl_updaterate` of 60 are 60 updates, one in two frames.
+    assert!(entity_updates(&other) > updates_before + 50);
 }
 
 /// Sends `target` one-piece compressed streams that its netchan refuses, with sequences from

@@ -7,11 +7,14 @@
 //! - `amxx_amx.cpp` (`amx_Init`, `expand`, `amx_GetPublic`, `amx_GetNative`, `amx_GetPubVar`)
 
 use std::io::Read;
+use std::sync::Arc;
 
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use thiserror::Error;
+
+use crate::debug::DebugInfo;
 
 /// Legacy AMXX v1 container magic (`'AMXB'` in little-endian: `0x414D5842`).
 pub const MAGIC_HEADER: u32 = 0x414D_5842;
@@ -85,6 +88,9 @@ pub enum AmxError {
     InvalidIndex,
     #[error("invalid parameter: {0}")]
     Params(String),
+    /// An error number a plugin chose itself (`log_error`, `abort`).
+    #[error("run time error {0}: {1}")]
+    Raised(i32, String),
     #[error("instruction fuel exhausted")]
     FuelExhausted,
     #[error("zlib decompression failed: {0}")]
@@ -92,7 +98,7 @@ pub enum AmxError {
 }
 
 /// Parsed 32-bit `AMX_HEADER` (`amxx_amx.h:263-281`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AmxHeader {
     pub size: i32,
     pub magic: u16,
@@ -131,6 +137,7 @@ pub struct ParsedAmx {
     pub libraries: Vec<SymbolEntry>,
     pub pubvars: Vec<SymbolEntry>,
     pub tags: Vec<SymbolEntry>,
+    pub(crate) debug: Option<Arc<DebugInfo>>,
 }
 
 impl ParsedAmx {
@@ -246,6 +253,11 @@ impl ParsedAmx {
         }
 
         let target_len = (header.stp as usize).max(header.hea as usize);
+        let debug = usize::try_from(header.size)
+            .ok()
+            .filter(|_| header.flags & AMX_FLAG_DEBUG != 0)
+            .and_then(|size| DebugInfo::parse(image.get(size..)?))
+            .map(Arc::new);
         if (header.flags & AMX_FLAG_COMPACT) != 0 {
             if header.size < header.cod || (header.size as usize) > image.len() {
                 return Err(AmxError::Format("compact image truncated".into()));
@@ -262,9 +274,9 @@ impl ParsedAmx {
             if (header.hea as usize) > image.len() {
                 return Err(AmxError::Format("uncompressed image truncated".into()));
             }
-            if image.len() < target_len {
-                image.resize(target_len, 0);
-            }
+            // The debug tables lie where the heap and the stack will be.
+            image.truncate(header.hea as usize);
+            image.resize(target_len, 0);
         }
 
         let publics = parse_table(&image, &header, header.publics, header.natives)?;
@@ -286,6 +298,7 @@ impl ParsedAmx {
             libraries,
             pubvars,
             tags,
+            debug,
         })
     }
 

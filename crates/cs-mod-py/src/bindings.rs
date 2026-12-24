@@ -7,8 +7,8 @@ use cs_mod_api::services::{RpcEventSubscriber, RpcExportEntry};
 use cs_mod_api::{
     AdminFlags, ArmorKind, BarTimeSpec, CustomWeaponSpec, DhudMessageSpec, HookAction, HookId,
     HookPhase, HttpPostJsonSpec, HudMessageSpec, MenuCreateSpec, MenuDisplaySpec, MenuItemSpec,
-    Permission, RpcEmitEventSpec, RpcValue, ScreenFadeSpec, ScreenShakeSpec, ShowMotdSpec,
-    TeamKind, VfxOp,
+    Permission, PlainHudSpec, RpcEmitEventSpec, RpcValue, ScreenFadeSpec, ScreenShakeSpec,
+    ShowMotdSpec, TeamKind, VfxOp,
 };
 use cs_mod_host::natives::{EngineOp, TimerRequest};
 use cs_mod_host::webhook::{WEBHOOK_MAX_REQUEST_BYTES, is_host_allowed, parse_webhook_url};
@@ -3428,6 +3428,34 @@ fn call_player_method(
         }
         "screen_fade" => emit_screen_fade(vm, Some(slot), &args, &kwargs, host),
         "screen_shake" => emit_screen_shake(vm, Some(slot), &args, &kwargs, host),
+        "plain_hud" => {
+            let arg = |i: usize, name: &str| args.get(i).or_else(|| kwargs.get(name));
+            let text = arg(0, "text").map(|v| vm.val_to_str(v)).unwrap_or_default();
+            let at = |i, name, or: f64| arg(i, name).and_then(PyVal::as_float).unwrap_or(or) as f32;
+            let (x, y) = (at(1, "x", 0.02), at(2, "y", 0.3));
+            let rgb = kwargs
+                .get("rgb")
+                .map(|v| extract_rgb(vm, v))
+                .transpose()?
+                .unwrap_or([255, 176, 0]);
+            let channel = kwargs.get("channel").and_then(PyVal::as_int).unwrap_or(4);
+            if !(1..=4).contains(&channel) {
+                return Err(vm.runtime_err("ValueError", "channel must be 1 to 4"));
+            }
+            let Some(h) = host else {
+                return Err(vm.runtime_err("RuntimeError", "no active host context"));
+            };
+            require_perm(vm, h, Permission::Messages)?;
+            h.ops.push(EngineOp::PlainHud(PlainHudSpec {
+                slot,
+                channel: channel as u8,
+                x,
+                y,
+                rgb,
+                text,
+            }));
+            Ok(PyVal::None)
+        }
         "bar_time" => {
             let seconds = args
                 .first()

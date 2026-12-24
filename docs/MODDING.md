@@ -2,7 +2,7 @@
 
 Online portals: [Docs & API (`/docs/`)](https://maybewewill.github.io/cs16-rs/docs/) · [Python Playground (`/playground/`)](https://maybewewill.github.io/cs16-rs/playground/) · [Plugin Hub (`/mods/`)](https://maybewewill.github.io/cs16-rs/mods/)
 
-`cs16-rs` runs **Python 3**, **Rust**, **C++20**, **Go/WASI**, and legacy **AMX Mod X (`.amxx`)** plugins side-by-side on `cs-server`, `cs-local`, and `cs-web`. Each plugin is sandboxed with fuel and memory caps; a fault isolates only that plugin and writes a replayable dump to `logs/mod_faults/`.
+`cs16-rs` runs **Python 3**, **Rust**, **C++20**, **Go/WASI**, and legacy **AMX Mod X (`.amxx`)** plugins side-by-side on `cs-server`, `cs-local`, and `cs-web`. Each plugin is sandboxed with fuel and memory caps (`.amxx`: fuel, and the limits of section 6); a fault isolates only that plugin and writes a replayable dump to `logs/mod_faults/`.
 
 ---
 
@@ -116,6 +116,8 @@ cargo xtask mod new my_go_mod --lang go
 (cd mods/my_go_mod && GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o server.wasm .)
 ```
 
+`fuel_per_frame` in `mod.toml` (500000 unless set, 10000000 at most) is what one call of a hook, timer or command may use. A call that needs more faults the plugin, and it stays unloaded until it is loaded again. Test with a full server: what loops over players or entities needs more there. Give a Go module the most, because its garbage collector can run inside any call.
+
 ---
 
 ## 4. Shared Platform APIs
@@ -132,20 +134,76 @@ cargo xtask mod new my_go_mod --lang go
 
 ---
 
-## 5. Legacy AMX Mod X Migration
+## 5. Players With the Original Client
 
-Convert `users.ini`, `plugins*.ini`, `maps.ini`, `amxx.cfg`, and `data/lang/*.txt` in one command:
+A Steam client of Counter-Strike 1.6 joins `cs-server` and plays with every plugin; it needs nothing. What our own plugins show goes out in the messages that AMX Mod X uses:
+
+| Call | Message |
+|---|---|
+| `show_menu`, `PaginatedMenu` | `ShowMenu`, in parts of 175 bytes; the number keys answer. The client keeps 511 bytes of one page |
+| `say` / `chat` | `SayText` from the player who reads it, so that `\x03` is the colour of the own team; 190 bytes |
+| `hud` | `TE_TEXTMESSAGE`, 511 bytes, channels 1 to 4 |
+| `dhud` | `svc_director`, 224 bytes, of which the original client shows 127 |
+| `show_motd` | `MOTD` (1536 bytes) with the title in `ServerName`; the name of the server is sent again after it |
+| `print`, `center_print`, `bar_time`, `screen_fade`, `screen_shake`, `vfx_*`, `emit_sound` | the message of the original game |
+
+- A box that `client.wasm` draws is seen only by a client with client mods. Send its text with `plain_hud(text, x, y, rgb, channel)` at the same place: only the other clients get it, and it stays until the next one on the channel, the end of the map, or until the mod is paused or unloaded; an empty text takes it away.
+- `send_custom_usermsg` and the client modules never go to an original client. A user message of more than 192 bytes is not sent and logged, because the client would stop with an error; for `send_custom_usermsg` the limit is 255.
+- A spawn sends `ResetHUD`, which closes the menu and clears the HUD texts. What a `player_spawn` hook sends to the player who spawns (not to everybody) therefore waits for it.
+- Gameplay hooks do not nest: when a plugin acts inside one (a chat command counts: `player_say`), the hooks of what it causes are not called. `player.respawn()` from a chat command brings no `player_spawn`; from a console command or a timer it does.
+- The client downloads the models of custom weapons and the sounds of `precache_sound` (call it when the plugin starts) as from any other server (`sv_allowdownload`, `sv_downloadurl`). A file that the server does not have is left out with a warning in the log: a custom weapon then looks like its base weapon.
+
+---
+
+## 6. AMX Mod X Plugins
+
+`cs-server` runs compiled `.amxx` plugins themselves (`cs-amxx`, a Pawn 3.2 machine). Give it a complete AMX Mod X folder and it is used as the original uses it: `configs/plugins.ini` and `plugins-*.ini` (order, `disabled`, `debug`), `users.ini`, `amxx.cfg`, `configs/maps/`, `data/lang/*.txt`, `data/vault.ini`, nVault files, `logs/`.
+
+```bash
+cs-server --gamedir C:/hl --map de_dust2 --amxx-dir C:/hl/cstrike/addons/amxmodx
+```
+
+A folder that holds only `.amxx` files also works: all of them are loaded, in the order of their names.
+
+| | |
+|---|---|
+| Modules present | core, `fun`, `engine`, `fakemeta`, `hamsandwich`, `cstrike`, `csx`, `nvault`, `regex`, `json` |
+| Modules not present | `mysql`/`sqlite` (`sqlx`), `sockets`, `geoip`. A plugin that needs one is not loaded, as with the original when the module is missing |
+| A native this server does not have | The plugin is not started; the error log names the native |
+| A native called with wrong values | Run time error 10 with the text of the original; the call ends, the plugin stays |
+| Private data (`get_pdata_*`, `get_ent_data`) | The offsets and names of players and weapons that the game here has. Any other one is an error, never a guess |
+| `register_forward`, `RegisterHam` | A warning in the log when this server never calls that function |
+| `engfunc` | A function this server does not have is an error in the log (`WalkMove`, `TraceModel`, `GetAttachment`, `RunPlayerMove`, `PlaybackEvent`, ...) |
+| `server_exec` | Sets the cvars at the head of the queue at once; everything from the first other command on runs with the next frame |
+| Limits | 16 calls inside each other, 512 levels in one JSON value, 4096 server commands in one frame, 64 MB for all arrays, stacks, tries, strings and packs of one plugin together (error 10 above it; a plugin uses some hundred KB) |
+| Hooks inside a native | What a plugin native causes itself (`ExecuteHam`, `give_item`, ...) does not call the hooks of plugins, unlike the original |
+
+Natives of the modules above that are missing (845 of 929 are there):
+
+| | |
+|---|---|
+| `cstrike` | hostages (`cs_get_hostage_id`, `cs_get/set_hostage_foll`, `_lastuse`, `_nextuse`), `cs_get/set_no_knives`, `cs_get/set_armoury_type`, `cs_get/set_c4_defusing`, `cs_get_user_driving`, `cs_get_user_stationary`, `cs_set_user_zoom`, `cs_get_weaponbox_item`, `cs_get_translated_item_alias`, `cs_get_weapon_info` |
+| `fakemeta` | `get/set_pdata_byte`, `_short`, `_vector`, `_ehandle`, `_string`; `get/set_ent_data_vector`, `_string`; `get_ent_data_size`, `find_ent_data_info`; `get/set_gamerules_*`, `get_gamerules_size`, `find_gamerules_info`; `pev_serial`, `copy_infokey_buffer`, `lookup_sequence`, `set_controller`, `GetModelBoundingBox` |
+| `hamsandwich` | `Get/SetHamReturnVector`, `Get/SetHamReturnString`, `GetOrigHamReturnVector`, `GetOrigHamReturnString`, `SetHamParamEntity2`, `SetHamParamString`, `SetHamParamTraceResult`, `SetHamParamItemInfo`, `Create/Free/Get/SetHamItemInfo` |
+| `engine` | `get/set_speak`, `get_info_keybuffer`, `get_global_edict`, `get_global_edict2`, `radius_damage`, `trace_forward` |
+| others | `get/set_user_hitzones`, `get_stats2`, `get_user_stats2`, `vdformat`, the natives of `gameconfig.inc` |
+
+`SetHamParamVector` works in `Ham_TraceAttack`. The forwards `inconsistent_file` and `pfn_playbackevent` are never called.
+
+Console: `amxx plugins`, `amxx modules`, `amxx cvars`, `amxx cmds`, `amxx pause|unpause`, `amxx version`.
+
+### Moving to native plugins
+
+`cargo xtask import-amxx` converts `users.ini`, `plugins*.ini`, `maps.ini`, `amxx.cfg` and `data/lang/*.txt` for the plugins of this repository, which replace `admin`, `mapchooser`, `statsx`, `restmenu`, `antiflood` and others:
 
 ```bash
 cargo xtask import-amxx /path/to/cstrike/addons/amxmodx --out-dir .
 cargo run -p cs-server -- --map de_dust2 --plugins-toml configs/plugins.toml --admin
 ```
 
-Stock plugins (`admin.amxx`, `mapchooser.amxx`, `statsx.amxx`, `restmenu.amxx`, `antiflood.amxx`, etc.) map to native equivalents; custom `.amxx` binaries run on `cs-amxx` (Pawn 3.2 VM).
-
 ---
 
-## 6. Crash Replay & Resource Monitor
+## 7. Crash Replay & Resource Monitor
 
 Plugin traps or `OutOfFuel` faults write a `<= 256 KiB` JSON dump to `logs/mod_faults/` (32-slot ring buffer). Replay offline in `< 10 ms`:
 

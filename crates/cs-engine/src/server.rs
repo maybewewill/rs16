@@ -138,6 +138,8 @@ pub struct Server<G: GameDll> {
     pub(crate) real_time: f64,
     /// The client on the loopback gets an update in every frame ([`Server::listen_frame`]).
     pub(crate) local_every_frame: bool,
+    /// The frame is one of a listen server ([`Self::listen_frame`]).
+    pub(crate) listen_frame: bool,
     /// Simulation time (HLDS `sv.time`): [`SV_TIME_AT_MAP_START`] when a map is activated, plus
     /// the frame time after each physics pass. What the game sees as `EngineApi::time`.
     pub(crate) sv_time: f64,
@@ -477,6 +479,7 @@ impl<G: GameDll> Server<G> {
             next_userid: 1,
             real_time: 0.0,
             local_every_frame: false,
+            listen_frame: false,
             sv_time: SV_TIME_AT_MAP_START,
             frametime: 0.0,
             warned_movetypes: BTreeSet::new(),
@@ -704,6 +707,7 @@ impl<G: GameDll> Server<G> {
     /// [`shutdown`](Self::shutdown), does nothing but count in `NetStats::frames_skipped`.
     pub fn frame(&mut self, net: &mut dyn PacketTransport, now: f64) {
         self.local_every_frame = false;
+        self.listen_frame = false;
         let real_dt = now - self.real_time;
         // Retail `swds.dll:FUN_101d2040` (`0x101d221e`): skip early frames when `dt < 1.0 / (ticrate + 1.0)`.
         let ticrate = f64::from(self.cvars.get_f32("sys_ticrate"));
@@ -724,6 +728,7 @@ impl<G: GameDll> Server<G> {
     /// sent an update in every frame, whatever its `cl_updaterate` and rate (`0x1020d83a`).
     pub fn listen_frame(&mut self, net: &mut dyn PacketTransport, now: f64, limit_local: bool) {
         self.local_every_frame = !limit_local;
+        self.listen_frame = true;
         self.run_frame(net, now);
     }
 
@@ -737,6 +742,7 @@ impl<G: GameDll> Server<G> {
         let frame_wall_start = std::time::Instant::now();
         self.real_time = now;
         self.frametime = real_dt.min(MAX_FRAMETIME);
+        self.run_server_commands();
         self.sync_rate_cvars();
         self.accrue_client_time(real_dt);
         self.oob_budget.refill(real_dt);
@@ -1690,7 +1696,12 @@ impl<G: GameDll> Server<G> {
                         request_id,
                         cvar_name,
                         value,
-                    } => self.handle_cvar_value(slot, Some((request_id, cvar_name)), &value),
+                    } => {
+                        self.with_game(|game, eng| {
+                            game.client_cvar_value(eng, slot, request_id, &cvar_name, &value);
+                        });
+                        self.handle_cvar_value(slot, Some((request_id, cvar_name)), &value);
+                    }
                     ClcMessage::VoiceData(data) => self.handle_voice_data(slot, &data),
                     _ => {}
                 }

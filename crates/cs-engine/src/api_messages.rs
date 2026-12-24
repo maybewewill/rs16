@@ -25,6 +25,9 @@ pub const MAX_MESSAGE_TEXT: usize = 1024;
 /// Bytes one `send` may carry: the netchan's `MAX_MSGLEN`, above which queued reliable data
 /// goes out as a fragment stream; a longer message is dropped.
 const MAX_SEND_BYTES: usize = MAX_MSGLEN;
+
+/// `MAX_USER_MSG_DATA` (ReHLDS `host.h`, 192).
+const MAX_USER_MSG_DATA: usize = 192;
 /// Bytes of a light style pattern the engine keeps. ReHLDS `PF_lightstyle_I`
 /// (`rehlds/engine/pr_cmds.cpp`, read 2026-11-21) copies the pattern with `Q_strlcpy` into a
 /// buffer of `MAX_LIGHTSTYLE_SIZE` (64, `rehlds/common/qlimits.h`) bytes, which holds the
@@ -128,6 +131,36 @@ pub trait UserMsgInterceptor: Send {
     ) -> UserMsgIntercept {
         UserMsgIntercept::Pass
     }
+
+    /// The game gives an entity a model (`pfnSetModel`); `post` once it has it. `false` before
+    /// that leaves the entity as it is.
+    fn on_set_model(
+        &mut self,
+        _eng: &mut EngineApi<'_>,
+        _ent: EdictId,
+        _model: &str,
+        _post: bool,
+    ) -> bool {
+        true
+    }
+
+    /// The game plays a sound (`pfnEmitSound`); `post` once it is sent. `false` before that
+    /// keeps everybody from hearing it.
+    fn on_emit_sound(&mut self, _eng: &mut EngineApi<'_>, _: &SoundCall<'_>, _post: bool) -> bool {
+        true
+    }
+}
+
+/// The arguments of `pfnEmitSound`.
+#[derive(Debug, Clone, Copy)]
+pub struct SoundCall<'a> {
+    pub ent: EdictId,
+    pub channel: i32,
+    pub sample: &'a str,
+    pub volume: f32,
+    pub attenuation: f32,
+    pub flags: i32,
+    pub pitch: i32,
 }
 
 /// `client_t::lw` of a client view in use: the one `cl_lw` reader, [`crate::unlag::userinfo_lw`].
@@ -293,6 +326,26 @@ impl EngineApi<'_> {
         self.outbox.usermsg_interceptor = interceptor;
     }
 
+    /// Runs `call` between the two questions `ask` puts to the interceptor; the bool it gets says
+    /// whether the call is done. A refused call counts as done for the game.
+    pub(crate) fn intercepted(
+        &mut self,
+        ask: impl Fn(&mut dyn UserMsgInterceptor, &mut Self, bool) -> bool,
+        call: impl FnOnce(&mut Self) -> bool,
+    ) -> bool {
+        let put = |eng: &mut Self, post: bool| {
+            let Some(mut interceptor) = eng.outbox.usermsg_interceptor.take() else {
+                return true;
+            };
+            let answer = ask(interceptor.as_mut(), eng, post);
+            eng.outbox.usermsg_interceptor = Some(interceptor);
+            answer
+        };
+        let done = !put(self, false) || call(self);
+        put(self, true);
+        done
+    }
+
     /// Returns whether a [`UserMsgInterceptor`] is currently installed.
     pub fn has_usermsg_interceptor(&self) -> bool {
         self.outbox.usermsg_interceptor.is_some()
@@ -317,8 +370,7 @@ impl EngineApi<'_> {
                     if !write_svc_usermsg(&mut w, self.usermsgs, &replaced) {
                         return false;
                     }
-                    self.send(dest, w.as_slice());
-                    return true;
+                    return self.send_checked(dest, w.as_slice());
                 }
                 UserMsgIntercept::ReplacePayload(payload) => {
                     let (name, _) = cs_proto48::usermsg::encode_cs_usermsg(msg);
@@ -330,8 +382,7 @@ impl EngineApi<'_> {
                     ) {
                         return false;
                     }
-                    self.send(dest, w.as_slice());
-                    return true;
+                    return self.send_checked(dest, w.as_slice());
                 }
                 UserMsgIntercept::Pass => {}
             }
@@ -339,7 +390,21 @@ impl EngineApi<'_> {
         if !write_svc_usermsg(&mut w, self.usermsgs, msg) {
             return false;
         }
-        self.send(dest, w.as_slice());
+        self.send_checked(dest, w.as_slice())
+    }
+
+    /// Sends one encoded user message, unless it is longer than a client reads: the original
+    /// client stops with an error there, and the original server refuses such a message.
+    fn send_checked(&mut self, dest: MsgDest, message: &[u8]) -> bool {
+        // The number and the length come first.
+        if message.len() > 2 + MAX_USER_MSG_DATA {
+            let desc = self.usermsgs.get_by_id(message[0]);
+            let name = desc.map_or("?", |d| d.name.as_str());
+            let bytes = message.len() - 2;
+            tracing::warn!(name, bytes, "user message too long for a client, not sent");
+            return false;
+        }
+        self.send(dest, message);
         true
     }
 
@@ -370,8 +435,7 @@ impl EngineApi<'_> {
                     if !write_svc_usermsg(&mut w, self.usermsgs, &replaced) {
                         return false;
                     }
-                    self.send(dest, w.as_slice());
-                    return true;
+                    return self.send_checked(dest, w.as_slice());
                 }
                 UserMsgIntercept::ReplacePayload(new_payload) => {
                     return self.send_raw_usermsg_unhooked(dest, name, &new_payload);
@@ -389,13 +453,34 @@ impl EngineApi<'_> {
         if !cs_proto48::messages::write_svc_raw_usermsg(&mut w, self.usermsgs, name, payload) {
             return false;
         }
-        self.send(dest, w.as_slice());
-        true
+        self.send_checked(dest, w.as_slice())
+    }
+
+    /// Sends one of the engine's own messages for the game (`MESSAGE_BEGIN` with an `SVC_*`
+    /// number). The [`UserMsgInterceptor`] sees it under its number in digits.
+    pub fn send_engine_message(&mut self, dest: MsgDest, number: u8, payload: &[u8]) {
+        let mut payload = std::borrow::Cow::Borrowed(payload);
+        if let Some(mut interceptor) = self.outbox.usermsg_interceptor.take() {
+            let outcome = interceptor.on_raw_usermsg(self, dest, &number.to_string(), &payload);
+            self.outbox.usermsg_interceptor = Some(interceptor);
+            match outcome {
+                UserMsgIntercept::Block => return,
+                UserMsgIntercept::ReplacePayload(new) => payload = new.into(),
+                UserMsgIntercept::ReplaceMsg(_) | UserMsgIntercept::Pass => {}
+            }
+        }
+        self.send(dest, &[&[number], &payload[..]].concat());
     }
 
     /// Sends a custom mod user message ONLY to slots whose userinfo advertises mod support
     /// (`_cs16rs_mods = 1`); original CS 1.6 clients never receive extended mod traffic.
+    /// A payload over 255 bytes, which the length byte cannot tell, is refused.
     pub fn send_mod_usermsg(&mut self, dest: MsgDest, name: &str, payload: &[u8]) -> bool {
+        if payload.len() > 255 {
+            let bytes = payload.len();
+            tracing::warn!(name, bytes, "mod message over 255 bytes, not sent");
+            return false;
+        }
         let mut w = MsgWriter::new();
         if !cs_proto48::messages::write_svc_raw_usermsg(&mut w, self.usermsgs, name, payload) {
             return false;
@@ -455,6 +540,14 @@ impl EngineApi<'_> {
         let mut w = MsgWriter::new();
         cs_proto48::messages::write_svc_setview(&mut w, view.index);
         self.send(MsgDest::One(slot as u8), w.as_slice());
+    }
+
+    /// `pfnQueryClientCvarValue2`: asks the client of `slot` for one of its cvars; the answer
+    /// comes to `GameDll::client_cvar_value` with the same `request`.
+    pub fn query_client_cvar(&mut self, slot: u8, request: i32, cvar: &str) {
+        let mut w = MsgWriter::new();
+        cs_proto48::messages::write_svc_sendcvarvalue2(&mut w, request, cvar);
+        self.send(MsgDest::One(slot), w.as_slice());
     }
 
     /// Prints `text` in the console of `slot` (`svc_print`). The text is cut at its first NUL
@@ -519,8 +612,20 @@ impl EngineApi<'_> {
         if !volume.is_finite() {
             return false;
         }
+        let call = SoundCall {
+            ent,
+            channel: channel.into(),
+            sample,
+            volume,
+            attenuation,
+            flags: 0,
+            pitch: pitch.into(),
+        };
         let volume = wire_volume(volume);
-        self.start_sound(ent, channel, sample, volume, attenuation, pitch, 0, None)
+        self.intercepted(
+            |i, eng, post| i.on_emit_sound(eng, &call, post),
+            |eng| eng.start_sound(ent, channel, sample, volume, attenuation, pitch, 0, None),
+        )
     }
 
     /// `PM_SV_PlaySound` (ReHLDS `rehlds/engine/sv_pmove.cpp`, read 2026-11-22), the sound the
@@ -602,6 +707,15 @@ impl EngineApi<'_> {
         if !volume.is_finite() {
             return false;
         }
+        let call = SoundCall {
+            ent,
+            channel,
+            sample,
+            volume,
+            attenuation,
+            flags,
+            pitch,
+        };
         let volume = wire_volume(volume);
         let channel = match channel {
             ..=-1 => 0,
@@ -610,15 +724,20 @@ impl EngineApi<'_> {
         };
         let pitch = pitch.clamp(0, 255) as u8;
         let flags = (flags as u32) & SND_FIELD_MASK;
-        self.start_sound(
-            ent,
-            channel,
-            sample,
-            volume,
-            attenuation,
-            pitch,
-            flags,
-            None,
+        self.intercepted(
+            |i, eng, post| i.on_emit_sound(eng, &call, post),
+            |eng| {
+                eng.start_sound(
+                    ent,
+                    channel,
+                    sample,
+                    volume,
+                    attenuation,
+                    pitch,
+                    flags,
+                    None,
+                )
+            },
         )
     }
 
@@ -1083,6 +1202,7 @@ mod tests {
         );
         assert!(eng.send_mod_usermsg(MsgDest::All, "CsModEvent", b"ok"));
         assert!(!eng.send_mod_usermsg(MsgDest::Init, "CsModEvent", b"ok"));
+        assert!(!eng.send_mod_usermsg(MsgDest::All, "CsModEvent", &[0; 256]));
         assert!(outbox.reliable[0].as_slice().is_empty());
         assert_eq!(outbox.reliable[1].as_slice(), &[msg_id, 2, b'o', b'k']);
     }

@@ -201,9 +201,7 @@ pub(crate) fn update_queue(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8)
 /// text, `isHint`, the argument count 0) to the player.
 fn show_message_args(eng: &mut EngineApi<'_>, slot: u8, text: &str, is_hint: bool) {
     let mut payload = Vec::with_capacity(text.len() + 3);
-    // A hint text is a short message key; the message is at most 255 bytes.
-    let bytes = text.as_bytes();
-    payload.extend_from_slice(&bytes[..bytes.len().min(250)]);
+    payload.extend_from_slice(crate::messages::fit(text, 3).as_bytes());
     payload.push(0);
     payload.push(u8::from(is_hint));
     payload.push(0);

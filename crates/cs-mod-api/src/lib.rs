@@ -31,8 +31,8 @@ pub use ops::{
     AdminFlags, ArmorKind, BarTimeSpec, CustomWeaponSpec, DhudMessageSpec, HttpPostJsonSpec,
     HttpWebhookResult, HudMessageSpec, LangTrSpec, LeaderboardEntry, LeaderboardRankQuery,
     LeaderboardTopQuery, LeaderboardUpsertSpec, MenuCreateSpec, MenuDisplaySpec, MenuItemSpec,
-    RpcCallSpec, RpcEmitEventSpec, RpcExportSpec, RpcValue, ScreenFadeSpec, ScreenShakeSpec,
-    ShowMotdSpec, TeamKind, VfxOp,
+    PlainHudSpec, RpcCallSpec, RpcEmitEventSpec, RpcExportSpec, RpcValue, ScreenFadeSpec,
+    ScreenShakeSpec, ShowMotdSpec, TeamKind, VfxOp,
 };
 
 /// Minimum supported `api_version` in `mod.toml` (v1 backwards compatibility).

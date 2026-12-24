@@ -59,8 +59,9 @@ fn the_spawn_answer_is_that_of_sv_write_spawn() {
         .expect("baselines");
     assert!(init < baselines);
     // Then `SV_WriteSpawn`: time, userinfos, the 64 light styles, the view of `v_angle`, the
-    // `fixangle` the game set (a second `svc_setangle`, from the client data), the client data,
-    // `svc_signonnum 1` and the voice codec.
+    // `fixangle` the game set (a second `svc_setangle`, from the client data, behind the
+    // `svc_choke` for the frames the big join messages held the client's datagrams back), the
+    // client data, `svc_signonnum 1` and the voice codec.
     let answer = spawn_answer(&p);
     let mut kinds: Vec<u8> = Vec::new();
     for op in answer {
@@ -75,6 +76,8 @@ fn the_spawn_answer_is_that_of_sv_write_spawn() {
             svc::TIME,
             svc::UPDATEUSERINFO,
             svc::LIGHTSTYLE,
+            svc::SETANGLE,
+            svc::CHOKE,
             svc::SETANGLE,
             svc::CLIENTDATA,
             svc::SIGNONNUM,

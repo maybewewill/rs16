@@ -599,7 +599,23 @@ impl<T: PacketTransport> Connection<T> {
         if !self.in_handshake() {
             self.send_due(now);
         }
+        self.voice_frame();
         self.run_prediction(now, Pass::Move);
+    }
+
+    /// `CVoiceStatus::Frame` (client.dll `0x1006e0e0`), which `HUD_Frame` runs between the sending
+    /// and the reading of a frame (hw.dll `0x10196de0`): from the first update of a map on, so at a
+    /// join `VModEnable` is ahead of what the HUD's first messages set off.
+    fn voice_frame(&mut self) {
+        let on_a_map = match self.state {
+            ConnState::InGame => true,
+            // `cl.mtime` starts at 1, and so does the time of a server.
+            ConnState::Signon => self.frames.clock.mtime[0] > 1.0,
+            _ => false,
+        };
+        if on_a_map && self.now - self.voice.checked_at > VOICE_STATE_INTERVAL {
+            self.sync_voice_state(false);
+        }
     }
 
     /// Still asking for the connection. These packets go out after the frame has read what came
@@ -648,10 +664,6 @@ impl<T: PacketTransport> Connection<T> {
         }
         self.flush_demo_commands();
         self.update_client_data();
-        // `CVoiceStatus::Frame` (client.dll `0x1006e0e0`).
-        if self.state == ConnState::InGame && now - self.voice.checked_at > VOICE_STATE_INTERVAL {
-            self.sync_voice_state(false);
-        }
         // The clock the prediction stamps new commands with.
         self.predict.set_now(now);
     }
@@ -3713,22 +3725,28 @@ mod fx_tests {
             conn.userinfos.insert(slot, "\\name\\x".to_string());
         }
         conn.begin_frame(1.0);
+        conn.voice_frame();
         assert_eq!(reliable(&conn), 0, "the first check comes after a second");
         conn.begin_frame(1.01);
+        conn.voice_frame();
         let one = reliable(&conn);
         assert_eq!(one, "VModEnable 1".len() + 2);
         assert!(conn.datagram.is_empty(), "no mutes on either side");
         conn.begin_frame(3.0);
+        conn.voice_frame();
         assert_eq!(reliable(&conn), one, "the game knows");
         // Slot 5 is empty: only the player that is there counts.
         conn.set_voice_bans(0b10_0100);
         conn.begin_frame(4.0);
+        conn.voice_frame();
         assert!(conn.datagram.is_empty(), "exactly a second is not enough");
         conn.begin_frame(4.1);
+        conn.voice_frame();
         assert_eq!(conn.datagram, vban("vban 4"));
         conn.datagram.clear();
         conn.handle_svc(mask(4), 4.2);
         conn.begin_frame(5.2);
+        conn.voice_frame();
         assert!(conn.datagram.is_empty(), "the server confirmed the mute");
         // The mask has no third field, so `VModEnable` goes out again.
         assert_eq!(reliable(&conn), 2 * one);
@@ -3739,6 +3757,27 @@ mod fx_tests {
         conn.datagram.clear();
         conn.voice_bans_changed(0);
         assert_eq!(conn.datagram, vban("vban 0"), "unmuting does not wait");
+    }
+
+    /// Seen on the wire of a join: `VModEnable 1` is ahead of the `specmode` that `ResetHUD` and
+    /// `InitHUD` set off, because the first update already starts the check.
+    #[test]
+    fn the_voice_state_is_told_from_the_first_update_of_a_map_on() {
+        let mut conn = connection();
+        conn.chan = Some(NetChan::new(FRAGMENT_C2S_SIZE));
+        conn.state = ConnState::Signon;
+        let reliable = |conn: &Connection<_>| conn.chan.as_ref().unwrap().pending_reliable_bytes();
+        conn.begin_frame(5.0);
+        conn.voice_frame();
+        assert_eq!(reliable(&conn), 0, "still loading");
+        conn.frames.clock.time = 3.0;
+        conn.begin_frame(5.1);
+        conn.voice_frame();
+        assert_eq!(reliable(&conn), 0, "the clock runs, no update yet");
+        conn.frames.clock.mtime[0] = 40.0;
+        conn.begin_frame(5.2);
+        conn.voice_frame();
+        assert_eq!(reliable(&conn), "VModEnable 1".len() + 2);
     }
 
     /// `ResetHUD` finds the mode of the packet before, `InitHUD` has just forgotten it.

@@ -637,6 +637,96 @@ fn item_sound(eng: &mut EngineApi<'_>, slot: u8, sample: &str) {
     eng.emit_sound(id, CHAN_ITEM, sample, 1.0, ATTN_NORM, PITCH_NORM);
 }
 
+/// Items that are no weapon, by their number in AMXX (`CSI_*`).
+const CSI_VEST: i32 = 31;
+const CSI_VESTHELM: i32 = 32;
+const CSI_DEFUSER: i32 = 33;
+const CSI_NVGS: i32 = 34;
+const CSI_SHIELD: i32 = 35;
+const CSI_PRIAMMO: i32 = 36;
+const CSI_SECAMMO: i32 = 37;
+
+/// `CSI_*` of the slot `item_slot` of the equipment menu.
+fn equipment_item(item_slot: i32) -> Option<i32> {
+    Some(match item_slot {
+        SLOT_ITEM_VEST => CSI_VEST,
+        SLOT_ITEM_VESTHELM => CSI_VESTHELM,
+        SLOT_ITEM_FLASHGREN => WeaponId::Flashbang as i32,
+        SLOT_ITEM_HEGREN => WeaponId::HeGrenade as i32,
+        SLOT_ITEM_SMOKEGREN => WeaponId::SmokeGrenade as i32,
+        SLOT_ITEM_NVG => CSI_NVGS,
+        SLOT_ITEM_DEFUSEKIT => CSI_DEFUSER,
+        SLOT_ITEM_SHIELD => CSI_SHIELD,
+        _ => return None,
+    })
+}
+
+/// `CSI_*` of a buy command.
+fn command_item(command: &str) -> Option<i32> {
+    match command {
+        "primammo" | "buyammo1" => Some(CSI_PRIAMMO),
+        "secammo" | "buyammo2" => Some(CSI_SECAMMO),
+        "vest" => Some(CSI_VEST),
+        "vesthelm" => Some(CSI_VESTHELM),
+        "flash" => equipment_item(SLOT_ITEM_FLASHGREN),
+        "hegren" => equipment_item(SLOT_ITEM_HEGREN),
+        "sgren" => equipment_item(SLOT_ITEM_SMOKEGREN),
+        "nvgs" => Some(CSI_NVGS),
+        "defuser" => Some(CSI_DEFUSER),
+        "shield" => Some(CSI_SHIELD),
+        _ => crate::weapons::buy_alias_to_weapon_id(command).map(|id| id as i32),
+    }
+}
+
+/// `CSI_*` of a key of a buy menu.
+fn menu_item(menu: Menu, team: Team, key: i32) -> Option<i32> {
+    match menu {
+        Menu::Buy if key == SLOT_BUY_PRIMARY_AMMO => Some(CSI_PRIAMMO),
+        Menu::Buy if key == SLOT_BUY_SECONDARY_AMMO => Some(CSI_SECAMMO),
+        Menu::BuyItem => {
+            let for_all = !matches!(key, SLOT_ITEM_DEFUSEKIT | SLOT_ITEM_SHIELD);
+            equipment_item(key).filter(|_| for_all || team == Team::Ct)
+        }
+        _ => menu_weapon(menu, team, key).map(|id| id as i32),
+    }
+}
+
+/// Whether a plugin keeps the player from the item it is about to get.
+fn buy_stopped(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, item: i32) -> bool {
+    crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
+        sink.on_buy(g, eng, slot, item, false)
+    }) == cs_mod_api::HookAction::Supercede
+}
+
+/// Whether a plugin keeps the living player from asking for an item.
+fn attempt_stopped(
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+    slot: u8,
+    item: Option<i32>,
+) -> bool {
+    let alive = eng
+        .ent(eng.client_edict(slot))
+        .is_some_and(|v| v.deadflag == DEAD_NO);
+    let Some(item) = item.filter(|_| alive) else {
+        return false;
+    };
+    crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| sink.on_buy(g, eng, slot, item, true))
+        == cs_mod_api::HookAction::Supercede
+}
+
+/// Whether a plugin takes a command the game itself gives for a player.
+pub(crate) fn internal_stopped(
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+    slot: u8,
+    command: &str,
+) -> bool {
+    crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
+        sink.on_internal_command(g, eng, slot, command)
+    }) == cs_mod_api::HookAction::Supercede
+}
+
 /// The items a player buys by giving it the class of an item to touch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ArmorItem {
@@ -806,6 +896,9 @@ pub(crate) fn buy_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, ite
                 not_enough_money(g, eng, slot);
                 return;
             }
+            if buy_stopped(g, eng, slot, CSI_SHIELD) {
+                return;
+            }
             inventory::drop_primary(g, eng, slot);
             inventory::give_shield(g, eng, slot, true, eng.client_edict(slot));
             money::add_account(g, eng, slot, -SHIELDGUN_PRICE, true);
@@ -820,6 +913,9 @@ pub(crate) fn buy_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, ite
                 return;
             }
             if account >= NVG_PRICE {
+                if buy_stopped(g, eng, slot, CSI_NVGS) {
+                    return;
+                }
                 // The first purchase comes with a hint on how to use the goggles
                 // (client.cpp:1494, read 2026-11-22).
                 if crate::hint::first_time(g, slot, crate::hint::dhf::NIGHTVISION) {
@@ -849,6 +945,9 @@ pub(crate) fn buy_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, ite
                 return;
             }
             if account >= DEFUSEKIT_PRICE {
+                if buy_stopped(g, eng, slot, CSI_DEFUSER) {
+                    return;
+                }
                 // In the order of mp.dll 0x10060bed..0x10060c9a.
                 crate::player::wear_defuser(g, eng, slot);
                 money::add_account(g, eng, slot, -DEFUSEKIT_PRICE, true);
@@ -890,6 +989,9 @@ pub(crate) fn buy_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, ite
     price = buy_ctx.price.max(0);
     if account < price {
         not_enough_money(g, eng, slot);
+        return;
+    }
+    if equipment_item(item_slot).is_some_and(|csi| buy_stopped(g, eng, slot, csi)) {
         return;
     }
     match item {
@@ -1041,6 +1143,9 @@ pub(crate) fn buy_weapon_by_id(
             not_enough_money(g, eng, slot);
             return false;
         }
+        if buy_stopped(g, eng, slot, CSI_SHIELD) {
+            return false;
+        }
         inventory::drop_primary(g, eng, slot);
         inventory::give_shield(g, eng, slot, true, eng.client_edict(slot));
         money::add_account(g, eng, slot, -SHIELDGUN_PRICE, true);
@@ -1068,6 +1173,9 @@ pub(crate) fn buy_weapon_by_id(
         .map_or(0, |p| p.money);
     if account < cost {
         not_enough_money(g, eng, slot);
+        return false;
+    }
+    if buy_stopped(g, eng, slot, id as i32) {
         return false;
     }
     if is_primary_weapon(id) {
@@ -1166,6 +1274,14 @@ fn buy_gun_ammo(
         let Some(ammo) = ammo_info_by_name(info.ammo_name1) else {
             return false;
         };
+        let item = if s == PRIMARY_WEAPON_SLOT {
+            CSI_PRIAMMO
+        } else {
+            CSI_SECAMMO
+        };
+        if buy_stopped(g, eng, slot, item) {
+            return false;
+        }
         if crate::weapons::core::give_ammo(
             g,
             eng,
@@ -1504,6 +1620,10 @@ pub(crate) fn menuselect(
     // The key counts are those of `BuyPistol` (1 to 5), `BuyShotgun` (1 to 2),
     // `BuySubMachineGun` (1 to 4), `BuyRifle` (1 to 6) and `BuyMachineGun` (only 1) in
     // `client.cpp:1177-1285`.
+    let team = team_of(g, slot);
+    if attempt_stopped(g, eng, slot, menu_item(menu, team, choice)) {
+        return;
+    }
     match menu {
         Menu::Buy => {
             choose_buy_group(g, eng, slot, choice);
@@ -1516,7 +1636,6 @@ pub(crate) fn menuselect(
         | Menu::BuySubMachineGun
         | Menu::BuyRifle
         | Menu::BuyMachineGun => {
-            let team = team_of(g, slot);
             if let Some(id) = menu_weapon(menu, team, choice) {
                 buy_weapon_by_id(g, eng, slot, id);
             }
@@ -1620,6 +1739,16 @@ pub(crate) fn is_buy_command(name: &str) -> bool {
         || weapon_alias(name).is_some()
 }
 
+/// Whether the player stands where it can buy; `None` without a player.
+fn in_buy_zone(g: &GameState, eng: &EngineApi<'_>, slot: u8) -> Option<bool> {
+    let p = g.players.get(usize::from(slot))?.as_ref()?;
+    let anywhere = eng.cvar_f32("mp_buy_anywhere") != 0.0 || eng.cvar_f32("mp_warmup_mode") != 0.0;
+    Some(
+        g.rules.knife_round == crate::rules::KnifeRoundState::Inactive
+            && (p.signals.state() & SIGNAL_BUY != 0 || anywhere),
+    )
+}
+
 /// The buy commands of `ClientCommand_` (ReGameDLL `client.cpp`). `client_buy_open` and
 /// `client_buy_close` work for anyone; the rest only for a living player (a dead one's commands
 /// fall through to nothing).
@@ -1632,17 +1761,7 @@ pub(crate) fn client_command(
     let Some(command) = argv.first().map(String::as_str) else {
         return;
     };
-    let buy_anywhere =
-        eng.cvar_f32("mp_buy_anywhere") != 0.0 || eng.cvar_f32("mp_warmup_mode") != 0.0;
-    let in_zone = g
-        .players
-        .get(usize::from(slot))
-        .and_then(Option::as_ref)
-        .map(|p| {
-            g.rules.knife_round == crate::rules::KnifeRoundState::Inactive
-                && (p.signals.state() & SIGNAL_BUY != 0 || buy_anywhere)
-        });
-    let Some(in_zone) = in_zone else {
+    let Some(in_zone) = in_buy_zone(g, eng, slot) else {
         return;
     };
     match command {
@@ -1671,7 +1790,7 @@ pub(crate) fn client_command(
     let alive = eng
         .ent(eng.client_edict(slot))
         .is_some_and(|v| v.deadflag == DEAD_NO);
-    if !alive {
+    if !alive || (in_zone && attempt_stopped(g, eng, slot, command_item(command))) {
         return;
     }
     match command {
@@ -1855,7 +1974,7 @@ fn handle_autobuy(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
         {
             continue;
         }
-        alias_command(g, eng, slot, alias);
+        internal_command(g, eng, slot, alias);
         snapshot_rebuy(g, slot);
         let Some(p) = g.players.get(usize::from(slot)).and_then(Option::as_ref) else {
             return;
@@ -1930,7 +2049,7 @@ fn rebuy_words(list: &str) -> Vec<&str> {
 
 /// `Rebuy` (`client.cpp`, mp.dll 0x1009d440): walks the player's `rebuy` script and, for each
 /// word, issues the buy command the recorded loadout asks for when what the player holds falls
-/// short of it ([`alias_command`]). Words the original does not know (including `shield`) do
+/// short of it ([`internal_command`]). Words the original does not know (including `shield`) do
 /// nothing. `m_bIsInRebuy` keeps the record as it was, so nothing here writes it.
 fn handle_rebuy(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     let Some((order, record)) = g
@@ -1957,14 +2076,14 @@ fn handle_rebuy(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
                 if p.items[PRIMARY_WEAPON_SLOT].is_empty()
                     && let Some(alias) = record.primary.and_then(crate::weapons::weapon_id_to_alias)
                 {
-                    alias_command(g, eng, slot, alias);
+                    internal_command(g, eng, slot, alias);
                 }
             }
             "primaryammo" => {
                 if let Some(item) = p.items[PRIMARY_WEAPON_SLOT].first()
                     && record.primary_ammo > held_ammo(&p, item.weapon.primary_ammo_type)
                 {
-                    alias_command(g, eng, slot, "primammo");
+                    internal_command(g, eng, slot, "primammo");
                 }
             }
             "secondaryweapon" => {
@@ -1973,42 +2092,42 @@ fn handle_rebuy(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
                     .secondary
                     .and_then(crate::weapons::weapon_id_to_alias)
                 {
-                    alias_command(g, eng, slot, alias);
+                    internal_command(g, eng, slot, alias);
                 }
             }
             "secondaryammo" => {
                 if let Some(item) = p.items[PISTOL_SLOT].first()
                     && record.secondary_ammo > held_ammo(&p, item.weapon.primary_ammo_type)
                 {
-                    alias_command(g, eng, slot, "secammo");
+                    internal_command(g, eng, slot, "secammo");
                 }
             }
             "hegrenade" => {
                 let need = record.he_grenade - held_ammo(&p, AmmoType::HeGrenade as i32);
                 for _ in 0..need.max(0) {
-                    alias_command(g, eng, slot, "hegren");
+                    internal_command(g, eng, slot, "hegren");
                 }
             }
             "flashbang" => {
                 let need = record.flashbangs - held_ammo(&p, AmmoType::Flashbang as i32);
                 for _ in 0..need.max(0) {
-                    alias_command(g, eng, slot, "flash");
+                    internal_command(g, eng, slot, "flash");
                 }
             }
             "smokegrenade" => {
                 let need = record.smoke_grenade - held_ammo(&p, AmmoType::SmokeGrenade as i32);
                 for _ in 0..need.max(0) {
-                    alias_command(g, eng, slot, "sgren");
+                    internal_command(g, eng, slot, "sgren");
                 }
             }
             "defuser" => {
                 if record.defuser && !p.has_defuser {
-                    alias_command(g, eng, slot, "defuser");
+                    internal_command(g, eng, slot, "defuser");
                 }
             }
             "nightvision" => {
                 if record.nvg && !p.has_night_vision {
-                    alias_command(g, eng, slot, "nvgs");
+                    internal_command(g, eng, slot, "nvgs");
                 }
             }
             "armor" => {
@@ -2025,11 +2144,22 @@ fn handle_rebuy(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
                     } else {
                         "vesthelm"
                     };
-                    alias_command(g, eng, slot, alias);
+                    internal_command(g, eng, slot, alias);
                 }
             }
             _ => {}
         }
+    }
+}
+
+/// A command quick buying gives for the player.
+fn internal_command(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, command: &str) {
+    if internal_stopped(g, eng, slot, command) {
+        return;
+    }
+    let in_zone = in_buy_zone(g, eng, slot) == Some(true);
+    if !in_zone || !attempt_stopped(g, eng, slot, command_item(command)) {
+        alias_command(g, eng, slot, command);
     }
 }
 

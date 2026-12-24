@@ -84,8 +84,8 @@ fn random_connectionless_datagrams_from_many_addresses() {
     assert_eq!(h.server.client_count(), 1, "no slot is taken");
     assert_eq!(h.server.client_state(0), ClientState::Active);
     assert_eq!(probe.state(), &ProbeState::InGame);
-    // 30 frames at the probe's `cl_updaterate` of 60 are 18 updates.
-    assert!(entity_updates(&probe) > updates_before + 15);
+    // 30 frames at the probe's `cl_updaterate` of 60 are 15 updates, one in two frames.
+    assert!(entity_updates(&probe) > updates_before + 13);
     assert_eq!(probe.stats().parse_errors, 0);
 }
 

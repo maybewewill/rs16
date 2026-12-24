@@ -101,13 +101,15 @@ pub(crate) struct Client {
     pub(crate) frames: FrameRing,
     /// The entities of the last update as encoded, by entity number (see `frame.rs`).
     pub(crate) last_encoded: BTreeMap<u16, EncodedEntity>,
+    /// The client is to be sent a datagram as soon as its `rate` allows (`send_message`).
+    pub(crate) send_message: bool,
     /// Server time the next update is due.
     pub(crate) next_update_at: f64,
     /// Sequence of the update the client last asked deltas from (`clc_delta`).
     pub(crate) delta_seq: Option<u8>,
     /// Server time from which the client's `rate` lets it be sent its next update.
     pub(crate) clear_time: f64,
-    /// Due updates held back by the rate since the last update sent.
+    /// Frames in which the rate held back a due datagram since the last update sent.
     pub(crate) choke_count: u32,
     /// Average round trip of the client in seconds (`client_t::latency`), refreshed with every
     /// datagram accepted from it; what lag compensation rewinds by.
@@ -187,6 +189,7 @@ impl Client {
             pings: PingTracker::default(),
             frames: FrameRing::new(),
             last_encoded: BTreeMap::new(),
+            send_message: false,
             next_update_at: 0.0,
             delta_seq: None,
             clear_time: 0.0,

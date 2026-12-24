@@ -253,6 +253,9 @@ fn unified_server_shares_menus_lang_admins_storage_and_bidirectional_rpc_between
     let g_triple_res = data.add_cell(0);
     let g_flags_res = data.add_cell(0);
     let g_arg_num = data.add_cell(77);
+    let g_viewer = data.add_cell(1);
+    let g_kind_cell = data.add_cell(FP_CELL);
+    let g_kind_string = data.add_cell(FP_STRING);
     let buf_in = data.alloc_cells(64);
     let buf_out = data.alloc_cells(64);
     let buf_info = data.alloc_cells(32);
@@ -316,8 +319,8 @@ fn unified_server_shares_menus_lang_admins_storage_and_bidirectional_rpc_between
         &[
             Arg::Const(s_fwd_name as i32),
             Arg::Const(ET_CONTINUE),
-            Arg::Const(FP_CELL),
-            Arg::Const(FP_STRING),
+            Arg::Const(g_kind_cell as i32),
+            Arg::Const(g_kind_string as i32),
         ],
     );
     code.store_pri(g_fwd);
@@ -378,7 +381,7 @@ fn unified_server_shares_menus_lang_admins_storage_and_bidirectional_rpc_between
             Arg::Param(0),
             Arg::Const(3),
             Arg::Const(s_fmt_lang as i32),
-            Arg::Param(0),
+            Arg::Const(g_viewer as i32),
             Arg::Const(s_key_greet as i32),
         ],
     );
@@ -664,7 +667,7 @@ fn unified_server_shares_menus_lang_admins_storage_and_bidirectional_rpc_between
             .hud
             .text
             .iter()
-            .any(|l| l.message.contains("Privet Unified")),
+            .any(|l| l.message == "%s" && l.params == ["Privet Unified\n"]),
         "slot 0 (ru) should get Russian %L from AMXX, text={:?}",
         c0.fx().hud.text
     );

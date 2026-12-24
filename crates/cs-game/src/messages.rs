@@ -141,7 +141,7 @@ pub(crate) fn link_user_messages() -> UserMsgRegistry {
 
 /// Sends the message `name` of [`USER_MESSAGES`] with `payload` as its bytes. `false`, nothing
 /// sent, for a name that is not registered, a payload of the wrong size for a fixed-size
-/// message, or one over 255 bytes for a variable one.
+/// message, or one over 192 bytes for a variable one.
 pub(crate) fn send_raw(eng: &mut EngineApi<'_>, dest: MsgDest, name: &str, payload: &[u8]) -> bool {
     if !USER_MESSAGES.iter().any(|&(n, _)| n == name) {
         return false;
@@ -279,9 +279,15 @@ pub(crate) fn fog(eng: &mut EngineApi<'_>, dest: MsgDest, color: [u8; 3], densit
     send_raw(eng, dest, "Fog", &payload);
 }
 
+/// `text` cut to what a user message (192 bytes) holds beside `others`: the original server stops
+/// with an error at a longer one.
+pub(crate) fn fit(text: &str, others: usize) -> &str {
+    &text[..text.floor_char_boundary(192 - others)]
+}
+
 /// `gmsgHudText` (`UTIL_ShowMessage`, `0x100B9480`): the text and a 0 byte (not a hint).
 pub(crate) fn hud_text(eng: &mut EngineApi<'_>, dest: MsgDest, text: &str) {
-    let mut payload = text.trim_end_matches('\0').as_bytes().to_vec();
+    let mut payload = fit(text.trim_end_matches('\0'), 2).as_bytes().to_vec();
     payload.extend([0, 0]);
     send_raw(eng, dest, "HudText", &payload);
 }
@@ -618,8 +624,9 @@ fn send_weather_info(g: &GameState, eng: &mut EngineApi<'_>, slot: u8) {
 }
 
 /// `gmsgServerName` to `slot`: the `hostname` cvar.
-fn server_name(eng: &mut EngineApi<'_>, slot: u8) {
+pub(crate) fn server_name(eng: &mut EngineApi<'_>, slot: u8) {
     let name = eng.cvar_str("hostname").unwrap_or_default();
+    let name = fit(&name, 1).to_string();
     eng.send_usermsg(MsgDest::One(slot), &CsUserMsg::ServerName(name));
 }
 
@@ -706,9 +713,10 @@ fn init_hud(g: &GameState, eng: &mut EngineApi<'_>, slot: u8) {
     send_raw(eng, MsgDest::One(slot), "ForceCam", &force_cam);
     // A player that enters while the scoreboard is up sees it too.
     if g.rules.game_over() {
-        eng.send(
+        eng.send_engine_message(
             MsgDest::One(slot),
-            &[cs_proto48::messages::svc::INTERMISSION],
+            cs_proto48::messages::svc::INTERMISSION,
+            &[],
         );
     }
 

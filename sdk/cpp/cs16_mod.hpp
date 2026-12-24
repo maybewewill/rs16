@@ -463,6 +463,10 @@ public:
     int32_t screen_shake(float amplitude, float duration_sec, float frequency) const {
         return cs16_screen_shake(slot, amplitude, duration_sec, frequency);
     }
+    // The text of a box that only a client mod draws, for a client that runs none (channel 1-4).
+    int32_t plain_hud(int32_t channel, float x, float y, Color col, StrView text) const {
+        return cs16_plain_hud(slot, channel, x, y, col.pack_rgb(), text.data(), text.i32_len());
+    }
     int32_t bar_time(int32_t seconds) const { return cs16_bar_time(slot, seconds); }
 };
 

@@ -214,6 +214,16 @@ pub trait GameEntity: Send + 'static {
         false
     }
 
+    /// A member by its name in the original, for plugins.
+    fn member(&self, _name: &str) -> Option<i32> {
+        None
+    }
+
+    /// Changes such a member; `false` when a plugin may not.
+    fn set_member(&mut self, _name: &str, _cell: i32) -> bool {
+        false
+    }
+
     /// Server time at which a live planted C4 will detonate, if applicable.
     fn c4_blow_time(&self) -> Option<f32> {
         None

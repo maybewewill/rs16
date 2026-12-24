@@ -441,6 +441,11 @@ impl EdictPool {
         self.max_clients
     }
 
+    /// Slots there are, live or free.
+    pub fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
     fn id_at(&self, index: u16) -> EdictId {
         EdictId {
             index,

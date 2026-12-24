@@ -14,8 +14,7 @@ use std::rc::Rc;
 use cs_amxx::amxxfile::build_test_amxx_plugin;
 use cs_amxx::fakemeta::{FMRES_IGNORED, dll_func, eng_func, fm_forward, tr_const};
 use cs_amxx::natives::{
-    CMD_CID_BASE, HAM_IGNORED, HamFunction, NoCsHooks, PLUGIN_CONTINUE, PLUGIN_HANDLED, ev_const,
-    pev_const,
+    CMD_CID_BASE, HAM_IGNORED, HamFunction, NoCsHooks, PLUGIN_CONTINUE, PLUGIN_HANDLED,
 };
 use cs_amxx::vm::op::*;
 use cs_amxx::{AmxxGame, AmxxRuntime, encode_weapon_ent};
@@ -78,6 +77,9 @@ impl DataBuilder {
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
 enum Arg {
+    // In the `...` part of a native's parameters the compiler passes addresses.
+    Ref(i32),
+    MemRef(u32),
     Const(i32),
     Param(u32),
     Pri,
@@ -115,8 +117,15 @@ impl CodeBuilder {
 
     fn call_native(&mut self, name: &str, args: &[Arg]) {
         let idx = self.native_idx(name);
+        let mut heap = 0i32;
         for &arg in args.iter().rev() {
             match arg {
+                Arg::Ref(v) => {
+                    self.cells
+                        .extend([OP_CONST_PRI, v as u32, OP_HEAP, 4, OP_STOR_I, OP_PUSH_ALT]);
+                    heap += 4;
+                }
+                Arg::MemRef(addr) => self.cells.extend([OP_PUSH_C, addr]),
                 Arg::Const(v) => {
                     self.cells.push(OP_PUSH_C);
                     self.cells.push(v as u32);
@@ -143,6 +152,9 @@ impl CodeBuilder {
         self.cells.push(idx);
         self.cells.push(OP_STACK);
         self.cells.push(param_bytes + 4);
+        if heap > 0 {
+            self.cells.extend([OP_HEAP, -heap as u32]);
+        }
     }
 
     fn store_pri(&mut self, addr: u32) {
@@ -251,7 +263,15 @@ impl cs_amxx::AmxxCsHooks for StubInner {
     fn get_user_team(&self, _slot: u8) -> i32 {
         0
     }
-    fn set_user_team(&mut self, _slot: u8, _eng: &mut EngineApi<'_>, _team: i32) {}
+    fn set_user_team(
+        &mut self,
+        _slot: u8,
+        _eng: &mut EngineApi<'_>,
+        _team: i32,
+        _model: i32,
+        _tell: bool,
+    ) {
+    }
     fn get_user_deaths(&self, _slot: u8) -> i32 {
         0
     }
@@ -745,21 +765,38 @@ fn gap_203_cmd_access_real_cid_chat_cmds_and_user_flags() {
             Arg::Const(s_kick_info as i32),
         ],
     );
+    // Flags 0: `get_concmdsnum` leaves out commands registered without flags (-1).
     code.call_native(
         "register_clcmd",
-        &[Arg::Const(s_vip as i32), Arg::Const(s_cb_vip as i32)],
+        &[
+            Arg::Const(s_vip as i32),
+            Arg::Const(s_cb_vip as i32),
+            Arg::Const(0),
+        ],
     );
     code.call_native(
         "register_clcmd",
-        &[Arg::Const(s_grant as i32), Arg::Const(s_cb_grant as i32)],
+        &[
+            Arg::Const(s_grant as i32),
+            Arg::Const(s_cb_grant as i32),
+            Arg::Const(0),
+        ],
     );
     code.call_native(
         "register_clcmd",
-        &[Arg::Const(s_revoke as i32), Arg::Const(s_cb_revoke as i32)],
+        &[
+            Arg::Const(s_revoke as i32),
+            Arg::Const(s_cb_revoke as i32),
+            Arg::Const(0),
+        ],
     );
     code.call_native(
         "register_srvcmd",
-        &[Arg::Const(s_srv as i32), Arg::Const(s_cb_srv as i32)],
+        &[
+            Arg::Const(s_srv as i32),
+            Arg::Const(s_cb_srv as i32),
+            Arg::Const(0),
+        ],
     );
     code.ret_const(0);
 
@@ -936,8 +973,9 @@ fn gap_203_cmd_access_real_cid_chat_cmds_and_user_flags() {
         // 5. Revoke ADMIN_KICK -> denied again
         game.client_command(eng, slot, &["revoke_kick".into()]);
         game.client_command(eng, slot, &["amx_kick".into(), "bob".into()]);
-        // 6. Chat command `say /vip gold` -> cb_vip fires with real cid = CMD_CID_BASE + 1
+        // 6. `say /vip` is a command of its own: the first argument must be "/vip", no more.
         game.client_command(eng, slot, &["say".into(), "/vip gold".into()]);
+        game.client_command(eng, slot, &["say".into(), "/vip".into()]);
         // 7. Server command `srv_ping` -> cb_srv fires with id=0, cid=CMD_CID_BASE + 4
         let _ = game.server_command(eng, &["srv_ping".into()]);
     });
@@ -983,7 +1021,8 @@ fn gap_203_cmd_access_real_cid_chat_cmds_and_user_flags() {
     assert!(
         prints
             .iter()
-            .any(|p| p == &format!("VIP:id=1:cid={cid_vip}:args=/vip gold")),
+            .any(|p| p == &format!("VIP:id=1:cid={cid_vip}:args=/vip"))
+            && !prints.iter().any(|p| p.contains("/vip gold")),
         "chat command `say /vip` should fire with real cid={cid_vip}, prints={prints:?}"
     );
     assert!(
@@ -1051,7 +1090,7 @@ fn gap_203_fakemeta_engfunc_dllfunc_and_register_forward() {
         "engfunc",
         &[
             Arg::Const(eng_func::CREATE_NAMED_ENTITY),
-            Arg::Mem(g_str_idx),
+            Arg::MemRef(g_str_idx),
         ],
     );
     code.store_pri(g_ent);
@@ -1059,7 +1098,7 @@ fn gap_203_fakemeta_engfunc_dllfunc_and_register_forward() {
         "engfunc",
         &[
             Arg::Const(eng_func::SET_ORIGIN),
-            Arg::Mem(g_ent),
+            Arg::MemRef(g_ent),
             Arg::Const(v_origin as i32),
         ],
     );
@@ -1067,17 +1106,20 @@ fn gap_203_fakemeta_engfunc_dllfunc_and_register_forward() {
         "engfunc",
         &[
             Arg::Const(eng_func::SET_SIZE),
-            Arg::Mem(g_ent),
+            Arg::MemRef(g_ent),
             Arg::Const(v_mins as i32),
             Arg::Const(v_maxs as i32),
         ],
     );
-    code.call_native("dllfunc", &[Arg::Const(dll_func::THINK), Arg::Mem(g_ent)]);
+    code.call_native(
+        "dllfunc",
+        &[Arg::Const(dll_func::THINK), Arg::MemRef(g_ent)],
+    );
     code.call_native(
         "engfunc",
         &[
             Arg::Const(eng_func::FIND_ENTITY_BY_STRING),
-            Arg::Const(-1),
+            Arg::Ref(-1),
             Arg::Const(s_field_cls as i32),
             Arg::Const(s_cls as i32),
         ],
@@ -1087,9 +1129,9 @@ fn gap_203_fakemeta_engfunc_dllfunc_and_register_forward() {
         "engfunc",
         &[
             Arg::Const(eng_func::FIND_ENTITY_IN_SPHERE),
-            Arg::Const(-1),
+            Arg::Ref(-1),
             Arg::Const(v_origin as i32),
-            Arg::Const(64.0f32.to_bits() as i32),
+            Arg::Ref(64.0f32.to_bits() as i32),
         ],
     );
     code.store_pri(g_sphere);
@@ -1099,9 +1141,9 @@ fn gap_203_fakemeta_engfunc_dllfunc_and_register_forward() {
             Arg::Const(eng_func::TRACE_LINE),
             Arg::Const(v_origin as i32),
             Arg::Const(v_end as i32),
-            Arg::Const(0),
-            Arg::Mem(g_ent),
-            Arg::Const(0),
+            Arg::Ref(0),
+            Arg::MemRef(g_ent),
+            Arg::Ref(0),
         ],
     );
     code.call_native(
@@ -1116,7 +1158,7 @@ fn gap_203_fakemeta_engfunc_dllfunc_and_register_forward() {
     code.store_pri(g_frac);
     code.call_native(
         "engfunc",
-        &[Arg::Const(eng_func::REMOVE_ENTITY), Arg::Mem(g_ent)],
+        &[Arg::Const(eng_func::REMOVE_ENTITY), Arg::MemRef(g_ent)],
     );
     code.call_native(
         "register_forward",
@@ -1286,7 +1328,7 @@ fn gap_203_classic_menus_and_fun_engine_natives() {
     );
     code.call_native(
         "entity_get_int",
-        &[Arg::Param(0), Arg::Const(ev_const::EV_INT_RENDERFX)],
+        &[Arg::Param(0), Arg::Const(33 /* EV_INT_renderfx */)],
     );
     code.store_pri(g_fx);
     // Populate origin = [10, 20, 30] in g_orig_in
@@ -1308,7 +1350,7 @@ fn gap_203_classic_menus_and_fun_engine_natives() {
         &[Arg::Param(0), Arg::Const(g_orig_out as i32), Arg::Const(0)],
     );
     // Also exercise pev(id, pev_renderfx)
-    code.call_native("pev", &[Arg::Param(0), Arg::Const(pev_const::PEV_RENDERFX)]);
+    code.call_native("pev", &[Arg::Param(0), Arg::Const(78 /* pev_renderfx */)]);
     code.call_native(
         "server_print",
         &[
@@ -1330,34 +1372,34 @@ fn gap_203_classic_menus_and_fun_engine_natives() {
         "entity_set_edict",
         &[
             Arg::Param(0),
-            Arg::Const(ev_const::EV_ENT_OWNER),
+            Arg::Const(4 /* EV_ENT_owner */),
             Arg::Param(0),
         ],
     );
     code.call_native(
         "entity_get_edict",
-        &[Arg::Param(0), Arg::Const(ev_const::EV_ENT_OWNER)],
+        &[Arg::Param(0), Arg::Const(4 /* EV_ENT_owner */)],
     );
     code.store_pri(g_ev_own);
     code.call_native(
         "entity_get_edict",
-        &[Arg::Param(0), Arg::Const(ev_const::EV_ENT_AIMENT)],
+        &[Arg::Param(0), Arg::Const(3 /* EV_ENT_aiment */)],
     );
     code.store_pri(g_ev_aim);
     code.call_native(
         "entity_get_edict",
-        &[Arg::Param(0), Arg::Const(ev_const::EV_ENT_GROUNDENTITY)],
+        &[Arg::Param(0), Arg::Const(5 /* EV_ENT_groundentity */)],
     );
     code.store_pri(g_ev_gnd);
     let wpn_ak = encode_weapon_ent(0, 28);
     code.call_native(
         "entity_get_edict",
-        &[Arg::Const(wpn_ak), Arg::Const(ev_const::EV_ENT_OWNER)],
+        &[Arg::Const(wpn_ak), Arg::Const(4 /* EV_ENT_owner */)],
     );
     code.store_pri(g_wpn_own);
     code.call_native(
         "entity_get_edict",
-        &[Arg::Const(wpn_ak), Arg::Const(ev_const::EV_ENT_AIMENT)],
+        &[Arg::Const(wpn_ak), Arg::Const(3 /* EV_ENT_aiment */)],
     );
     code.store_pri(g_wpn_aim);
     code.call_native(

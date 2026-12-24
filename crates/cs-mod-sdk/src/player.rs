@@ -1,6 +1,6 @@
 //! Ergonomic [`Player`] handle wrapper and CS 1.6 chat/menu/rendering constants.
 
-use cs_mod_api::{AdminFlags, ArmorKind, ScreenFadeSpec, ScreenShakeSpec, TeamKind};
+use cs_mod_api::{AdminFlags, ArmorKind, PlainHudSpec, ScreenFadeSpec, ScreenShakeSpec, TeamKind};
 
 use crate::bridge::HostBridge;
 
@@ -405,6 +405,26 @@ impl Player {
             amplitude,
             duration_sec,
             frequency,
+        })
+    }
+
+    /// The text of a box that only a client mod draws, for a client that runs none: it stays
+    /// until the next one on the HUD `channel` (1 to 4), and an empty text takes it away.
+    pub fn plain_hud(
+        self,
+        host: &mut impl HostBridge,
+        channel: u8,
+        [x, y]: [f32; 2],
+        rgb: [u8; 3],
+        text: &str,
+    ) -> i32 {
+        host.plain_hud(&PlainHudSpec {
+            slot: self.0,
+            channel,
+            x,
+            y,
+            rgb,
+            text: text.to_string(),
         })
     }
 

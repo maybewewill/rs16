@@ -110,6 +110,21 @@ impl<G: GameDll> Server<G> {
         printed
     }
 
+    /// `Cbuf_Execute` for what the game queued with `EngineApi::server_command`. `quit` is
+    /// ignored, as in a config.
+    pub(crate) fn run_server_commands(&mut self) {
+        for line in std::mem::take(&mut self.outbox.server_commands) {
+            for command in line.lines() {
+                match self.console_command(command) {
+                    ConsoleOutcome::Output(text) if text.is_empty() => {}
+                    ConsoleOutcome::Output(text) => tracing::info!("{}", text.trim_end()),
+                    ConsoleOutcome::ChangeLevel(map) => self.outbox.change_level = Some(map),
+                    ConsoleOutcome::Quit => {}
+                }
+            }
+        }
+    }
+
     /// The startup config: `servercfgfile` (`server.cfg`) on a dedicated server, `lservercfgfile`
     /// (`listenserver.cfg`) on a listen server. Returns the console output.
     pub fn exec_startup_config(&mut self, listen: bool) -> String {

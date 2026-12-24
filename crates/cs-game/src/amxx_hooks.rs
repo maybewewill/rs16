@@ -7,9 +7,12 @@ use cs_amxx::natives::{
     AmxxCsHooks, CS_ARMOR_KEVLAR, CS_ARMOR_NONE, CS_ARMOR_VESTHELM, HamFunction, HudMessageStyle,
     reapi_member,
 };
-use cs_engine::EngineApi;
+use cs_amxx::natives_modules::decode_weapon_ent;
+use cs_engine::{EdictId, EngineApi};
 use cs_mod_api::{ArmorKind, DhudMessageSpec, HudMessageSpec, TeamKind};
 
+use crate::amxx_members;
+use crate::entity::GameEntity;
 use crate::mod_hooks;
 use crate::player::ArmorType;
 use crate::weapons::{
@@ -18,9 +21,95 @@ use crate::weapons::{
 };
 use crate::{CsGame, GameState};
 
+fn read_member(g: &GameState, ent_index: u16, eng: &EngineApi<'_>, member: i32) -> i32 {
+    if ent_index == 0 || ent_index > u16::from(eng.max_clients()) {
+        return 0;
+    }
+    let slot = (ent_index - 1) as u8;
+    let Some(p) = g.players.get(usize::from(slot)).and_then(Option::as_ref) else {
+        return 0;
+    };
+    match member {
+        reapi_member::M_I_ACCOUNT => p.money,
+        reapi_member::M_I_KEVLAR => match p.kevlar {
+            ArmorType::None => CS_ARMOR_NONE,
+            ArmorType::Vest => CS_ARMOR_KEVLAR,
+            ArmorType::VestHelm => CS_ARMOR_VESTHELM,
+        },
+        reapi_member::M_B_HAS_DEFUSER => i32::from(p.has_defuser),
+        reapi_member::M_B_HAS_NIGHTVISION => i32::from(p.has_night_vision()),
+        reapi_member::M_I_TEAM => i32::from(p.team.id()),
+        reapi_member::M_I_DEATHS => p.deaths,
+        reapi_member::M_I_CLIP => mod_hooks::get_weapon_clip(g, slot, 0).max(0),
+        reapi_member::M_I_FRAGS => p.frags,
+        reapi_member::M_FL_MAXSPEED => eng
+            .ent(eng.client_edict(slot))
+            .map_or(250.0f32, |v| v.max_speed)
+            .to_bits() as i32,
+        reapi_member::M_B_HAS_C4 => i32::from(p.has_c4),
+        _ => 0,
+    }
+}
+
+/// Members that take more than a look at one field of the player.
+fn member_number(name: &str) -> Option<i32> {
+    Some(match name {
+        "m_iAccount" => reapi_member::M_I_ACCOUNT,
+        "m_iKevlar" => reapi_member::M_I_KEVLAR,
+        "m_bHasDefuser" => reapi_member::M_B_HAS_DEFUSER,
+        "m_bHasNightVision" => reapi_member::M_B_HAS_NIGHTVISION,
+        "m_iTeam" => reapi_member::M_I_TEAM,
+        "m_iDeaths" => reapi_member::M_I_DEATHS,
+        _ => return None,
+    })
+}
+
+fn ent_data(
+    g: &GameState,
+    ent: u16,
+    eng: &EngineApi<'_>,
+    member: &str,
+    element: usize,
+) -> Option<i32> {
+    match member_number(member) {
+        Some(id) if ent <= u16::from(eng.max_clients()) => {
+            g.players.get(usize::from(ent.checked_sub(1)?))?.as_ref()?;
+            Some(read_member(g, ent, eng, id))
+        }
+        _ if is_own_entity(eng, ent) => {
+            let id = eng.entity_ids().into_iter().find(|id| id.index == ent)?;
+            eng.private::<Box<dyn GameEntity>>(id)?.member(member)
+        }
+        _ => amxx_members::read(g, ent, member, element),
+    }
+}
+
+/// Neither a player nor a carried weapon.
+fn is_own_entity(eng: &EngineApi<'_>, ent: u16) -> bool {
+    ent > u16::from(eng.max_clients()) && decode_weapon_ent(i32::from(ent)).is_none()
+}
+
 /// Lightweight [`AmxxCsHooks`] adapter over `&mut GameState` so unified `ModdedGame<CsGame>`
 /// can invoke `.amxx` hooks synchronously inside [`CsHookSink`](crate::mod_hooks::CsHookSink).
 pub struct GameStateAmxxHooks<'a>(pub &'a mut GameState);
+
+/// The player models by their number in AMXX (`CsInternalModel`).
+const MODELS: [&str; 12] = [
+    "", "urban", "terror", "leet", "arctic", "gsg9", "gign", "sas", "guerilla", "vip", "militia",
+    "spetsnaz",
+];
+
+pub fn model_id(p: &crate::player::Player) -> i32 {
+    let name = match (&p.custom_model, p.team) {
+        (Some(name), _) => name.as_str(),
+        _ if p.is_vip => "vip",
+        (_, crate::player::Team::Terrorist | crate::player::Team::Ct) => {
+            crate::player::model_name(p.team, p.class)
+        }
+        _ => "",
+    };
+    MODELS.iter().position(|m| *m == name).unwrap_or(0) as i32
+}
 
 impl AmxxCsHooks for GameStateAmxxHooks<'_> {
     fn get_user_money(&self, slot: u8) -> i32 {
@@ -44,7 +133,14 @@ impl AmxxCsHooks for GameStateAmxxHooks<'_> {
             .map_or(0, |p| i32::from(p.team.id()))
     }
 
-    fn set_user_team(&mut self, slot: u8, eng: &mut EngineApi<'_>, team: i32) {
+    fn set_user_team(
+        &mut self,
+        slot: u8,
+        eng: &mut EngineApi<'_>,
+        team: i32,
+        model: i32,
+        tell: bool,
+    ) {
         let Some(p) = self
             .0
             .players
@@ -59,8 +155,35 @@ impl AmxxCsHooks for GameStateAmxxHooks<'_> {
             3 => crate::player::Team::Spectator,
             _ => crate::player::Team::Unassigned,
         };
-        // AMXX `cs_set_user_team`: `TeamInfo` to everyone (and the scoreboard attributes).
-        crate::teams::team_change_update(self.0, eng, slot);
+        let name = usize::try_from(model).ok().and_then(|m| MODELS.get(m));
+        let own = (1..=4).find(|&c| Some(&crate::player::model_name(p.team, c)) == name);
+        match (own, name) {
+            (Some(class), _) => {
+                p.class = class;
+                let _ = mod_hooks::reset_player_model(self.0, eng, slot);
+            }
+            (None, Some(name)) if !name.is_empty() => {
+                let _ = mod_hooks::set_player_model(self.0, eng, slot, name);
+            }
+            _ if model == 0 => crate::player::userinfo_changed(self.0, eng, slot),
+            _ => {}
+        }
+        if tell {
+            // AMXX `cs_set_user_team`: `TeamInfo` to everyone (and the scoreboard attributes).
+            crate::teams::team_change_update(self.0, eng, slot);
+        }
+    }
+
+    fn get_user_model_id(&self, slot: u8) -> i32 {
+        let Some(p) = self
+            .0
+            .players
+            .get(usize::from(slot))
+            .and_then(Option::as_ref)
+        else {
+            return 0;
+        };
+        model_id(p)
     }
 
     fn get_user_deaths(&self, slot: u8) -> i32 {
@@ -158,6 +281,21 @@ impl AmxxCsHooks for GameStateAmxxHooks<'_> {
         crate::inventory::remove_all_items(self.0, eng, slot, remove_suit);
     }
 
+    fn user_weapons(&self, slot: u8) -> u32 {
+        let p = self
+            .0
+            .players
+            .get(usize::from(slot))
+            .and_then(Option::as_ref);
+        p.map_or(0, |p| p.weapons)
+    }
+
+    fn set_user_weapons(&mut self, slot: u8, bits: u32) {
+        if let Some(Some(p)) = self.0.players.get_mut(usize::from(slot)) {
+            p.weapons = bits;
+        }
+    }
+
     fn get_active_weapon(&self, slot: u8) -> (i32, i32, i32) {
         let Some(p) = self
             .0
@@ -189,39 +327,35 @@ impl AmxxCsHooks for GameStateAmxxHooks<'_> {
         let _ = mod_hooks::set_user_bpammo(self.0, eng, slot, weapon_id, amount);
     }
 
+    fn run_client_command(&mut self, slot: u8, eng: &mut EngineApi<'_>, argv: &[String]) {
+        crate::player::client_command(self.0, eng, slot, argv);
+    }
+
+    fn ent_data(&self, ent: u16, eng: &EngineApi<'_>, member: &str, element: usize) -> Option<i32> {
+        ent_data(self.0, ent, eng, member, element)
+    }
+
+    fn set_ent_data(
+        &mut self,
+        ent: u16,
+        eng: &mut EngineApi<'_>,
+        member: &str,
+        element: usize,
+        value: i32,
+    ) -> bool {
+        match member_number(member) {
+            Some(id) if ent <= u16::from(eng.max_clients()) => self.set_member(ent, eng, id, value),
+            _ if is_own_entity(eng, ent) => {
+                let id = eng.entity_ids().into_iter().find(|id| id.index == ent);
+                id.and_then(|id| eng.private_mut::<Box<dyn GameEntity>>(id))
+                    .is_some_and(|e| e.set_member(member, value))
+            }
+            _ => amxx_members::write(self.0, ent, member, element, value),
+        }
+    }
+
     fn get_member(&self, ent_index: u16, eng: &EngineApi<'_>, member: i32) -> i32 {
-        if ent_index == 0 || ent_index > u16::from(eng.max_clients()) {
-            return 0;
-        }
-        let slot = (ent_index - 1) as u8;
-        let Some(p) = self
-            .0
-            .players
-            .get(usize::from(slot))
-            .and_then(Option::as_ref)
-        else {
-            return 0;
-        };
-        match member {
-            reapi_member::M_I_ACCOUNT => p.money,
-            reapi_member::M_I_KEVLAR => match p.kevlar {
-                ArmorType::None => CS_ARMOR_NONE,
-                ArmorType::Vest => CS_ARMOR_KEVLAR,
-                ArmorType::VestHelm => CS_ARMOR_VESTHELM,
-            },
-            reapi_member::M_B_HAS_DEFUSER => i32::from(p.has_defuser),
-            reapi_member::M_B_HAS_NIGHTVISION => i32::from(p.has_night_vision()),
-            reapi_member::M_I_TEAM => i32::from(p.team.id()),
-            reapi_member::M_I_DEATHS => p.deaths,
-            reapi_member::M_I_CLIP => mod_hooks::get_weapon_clip(self.0, slot, 0).max(0),
-            reapi_member::M_I_FRAGS => p.frags,
-            reapi_member::M_FL_MAXSPEED => eng
-                .ent(eng.client_edict(slot))
-                .map_or(250.0f32, |v| v.max_speed)
-                .to_bits() as i32,
-            reapi_member::M_B_HAS_C4 => i32::from(p.has_c4),
-            _ => 0,
-        }
+        read_member(self.0, ent_index, eng, member)
     }
 
     fn set_member(
@@ -426,6 +560,17 @@ impl AmxxCsHooks for GameStateAmxxHooks<'_> {
             .get(usize::from(slot))
             .and_then(Option::as_ref)
             .is_some_and(|p| p.is_vip)
+    }
+
+    fn set_user_vip(
+        &mut self,
+        slot: u8,
+        eng: &mut EngineApi<'_>,
+        vip: bool,
+        model: bool,
+        scoreboard: bool,
+    ) {
+        crate::vip::set_vip(self.0, eng, slot, vip, model, scoreboard);
     }
 
     fn get_user_shield(&self, slot: u8) -> bool {
@@ -652,6 +797,34 @@ impl AmxxCsHooks for GameStateAmxxHooks<'_> {
         true
     }
 
+    fn knows_class(&self, classname: &str) -> bool {
+        crate::entity::create_entity(classname).is_some()
+    }
+
+    fn spawn_created(
+        &mut self,
+        id: EdictId,
+        eng: &mut EngineApi<'_>,
+        classname: &str,
+        keys: &[(String, String)],
+    ) -> bool {
+        crate::spawn_with_keys(self.0, eng, id, classname, keys)
+    }
+
+    fn entity_think(&mut self, id: EdictId, eng: &mut EngineApi<'_>) -> bool {
+        crate::entity::with_entity(self.0, eng, id, |entity, g, eng| {
+            entity.think(g, eng, id);
+        });
+        true
+    }
+
+    fn entity_touch(&mut self, touched: EdictId, other: EdictId, eng: &mut EngineApi<'_>) -> bool {
+        crate::entity::with_entity(self.0, eng, touched, |entity, g, eng| {
+            entity.touch(g, eng, touched, other);
+        });
+        true
+    }
+
     fn get_timeleft(&self, eng: &EngineApi<'_>) -> i32 {
         self.0.rules.time_left(eng)
     }
@@ -727,8 +900,20 @@ impl AmxxCsHooks for CsGame {
             .map_or(0, |p| i32::from(p.team.id()))
     }
 
-    fn set_user_team(&mut self, slot: u8, eng: &mut EngineApi<'_>, team: i32) {
-        GameStateAmxxHooks(&mut self.state).set_user_team(slot, eng, team);
+    fn set_user_team(
+        &mut self,
+        slot: u8,
+        eng: &mut EngineApi<'_>,
+        team: i32,
+        model: i32,
+        tell: bool,
+    ) {
+        GameStateAmxxHooks(&mut self.state).set_user_team(slot, eng, team, model, tell);
+    }
+
+    fn get_user_model_id(&self, slot: u8) -> i32 {
+        let p = self.state.players.get(usize::from(slot));
+        p.and_then(Option::as_ref).map_or(0, model_id)
     }
 
     fn get_user_deaths(&self, slot: u8) -> i32 {
@@ -793,6 +978,19 @@ impl AmxxCsHooks for CsGame {
         GameStateAmxxHooks(&mut self.state).remove_all_items(slot, eng, remove_suit);
     }
 
+    fn user_weapons(&self, slot: u8) -> u32 {
+        let p = self
+            .state
+            .players
+            .get(usize::from(slot))
+            .and_then(Option::as_ref);
+        p.map_or(0, |p| p.weapons)
+    }
+
+    fn set_user_weapons(&mut self, slot: u8, bits: u32) {
+        GameStateAmxxHooks(&mut self.state).set_user_weapons(slot, bits);
+    }
+
     fn get_active_weapon(&self, slot: u8) -> (i32, i32, i32) {
         let Some(p) = self
             .state
@@ -824,39 +1022,27 @@ impl AmxxCsHooks for CsGame {
         GameStateAmxxHooks(&mut self.state).set_user_bpammo(slot, eng, weapon_id, amount);
     }
 
+    fn run_client_command(&mut self, slot: u8, eng: &mut EngineApi<'_>, argv: &[String]) {
+        GameStateAmxxHooks(&mut self.state).run_client_command(slot, eng, argv);
+    }
+
+    fn ent_data(&self, ent: u16, eng: &EngineApi<'_>, member: &str, element: usize) -> Option<i32> {
+        ent_data(&self.state, ent, eng, member, element)
+    }
+
+    fn set_ent_data(
+        &mut self,
+        ent: u16,
+        eng: &mut EngineApi<'_>,
+        member: &str,
+        element: usize,
+        value: i32,
+    ) -> bool {
+        GameStateAmxxHooks(&mut self.state).set_ent_data(ent, eng, member, element, value)
+    }
+
     fn get_member(&self, ent_index: u16, eng: &EngineApi<'_>, member: i32) -> i32 {
-        if ent_index == 0 || ent_index > u16::from(eng.max_clients()) {
-            return 0;
-        }
-        let slot = (ent_index - 1) as u8;
-        let Some(p) = self
-            .state
-            .players
-            .get(usize::from(slot))
-            .and_then(Option::as_ref)
-        else {
-            return 0;
-        };
-        match member {
-            reapi_member::M_I_ACCOUNT => p.money,
-            reapi_member::M_I_KEVLAR => match p.kevlar {
-                ArmorType::None => CS_ARMOR_NONE,
-                ArmorType::Vest => CS_ARMOR_KEVLAR,
-                ArmorType::VestHelm => CS_ARMOR_VESTHELM,
-            },
-            reapi_member::M_B_HAS_DEFUSER => i32::from(p.has_defuser),
-            reapi_member::M_B_HAS_NIGHTVISION => i32::from(p.has_night_vision()),
-            reapi_member::M_I_TEAM => i32::from(p.team.id()),
-            reapi_member::M_I_DEATHS => p.deaths,
-            reapi_member::M_I_CLIP => mod_hooks::get_weapon_clip(&self.state, slot, 0).max(0),
-            reapi_member::M_I_FRAGS => p.frags,
-            reapi_member::M_FL_MAXSPEED => eng
-                .ent(eng.client_edict(slot))
-                .map_or(250.0f32, |v| v.max_speed)
-                .to_bits() as i32,
-            reapi_member::M_B_HAS_C4 => i32::from(p.has_c4),
-            _ => 0,
-        }
+        read_member(&self.state, ent_index, eng, member)
     }
 
     fn set_member(
@@ -946,6 +1132,17 @@ impl AmxxCsHooks for CsGame {
             .get(usize::from(slot))
             .and_then(Option::as_ref)
             .is_some_and(|p| p.is_vip)
+    }
+
+    fn set_user_vip(
+        &mut self,
+        slot: u8,
+        eng: &mut EngineApi<'_>,
+        vip: bool,
+        model: bool,
+        scoreboard: bool,
+    ) {
+        GameStateAmxxHooks(&mut self.state).set_user_vip(slot, eng, vip, model, scoreboard);
     }
 
     fn get_user_shield(&self, slot: u8) -> bool {
@@ -1065,6 +1262,34 @@ impl AmxxCsHooks for CsGame {
 
     fn use_entity(&mut self, used: u16, activator: u16, eng: &mut EngineApi<'_>) -> bool {
         GameStateAmxxHooks(&mut self.state).use_entity(used, activator, eng)
+    }
+
+    fn knows_class(&self, classname: &str) -> bool {
+        crate::entity::create_entity(classname).is_some()
+    }
+
+    fn spawn_created(
+        &mut self,
+        id: EdictId,
+        eng: &mut EngineApi<'_>,
+        classname: &str,
+        keys: &[(String, String)],
+    ) -> bool {
+        crate::spawn_with_keys(&mut self.state, eng, id, classname, keys)
+    }
+
+    fn entity_think(&mut self, id: EdictId, eng: &mut EngineApi<'_>) -> bool {
+        crate::entity::with_entity(&mut self.state, eng, id, |entity, g, eng| {
+            entity.think(g, eng, id);
+        });
+        true
+    }
+
+    fn entity_touch(&mut self, touched: EdictId, other: EdictId, eng: &mut EngineApi<'_>) -> bool {
+        crate::entity::with_entity(&mut self.state, eng, touched, |entity, g, eng| {
+            entity.touch(g, eng, touched, other);
+        });
+        true
     }
 
     fn get_timeleft(&self, eng: &EngineApi<'_>) -> i32 {

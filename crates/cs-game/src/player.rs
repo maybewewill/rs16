@@ -2756,6 +2756,7 @@ pub(crate) fn trace_attack(
     let hit_group = tr.trace.hitgroup;
     let attacker_slot = attacker.and_then(|a| player_slot(g, eng, a));
     let mut damage = damage;
+    let mut dir = dir;
     let mut bits = bits;
     if crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
         sink.on_player_trace_attack(
@@ -2765,7 +2766,7 @@ pub(crate) fn trace_attack(
             slot as u8,
             attacker_slot.map(|a| a as u8),
             &mut damage,
-            dir,
+            &mut dir,
             &mut bits,
         )
     }) == cs_mod_api::HookAction::Supercede
@@ -2870,7 +2871,7 @@ pub(crate) fn trace_attack(
             slot as u8,
             attacker_slot.map(|a| a as u8),
             &mut damage,
-            dir,
+            &mut dir,
             &mut bits,
         )
     });

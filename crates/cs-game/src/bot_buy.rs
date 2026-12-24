@@ -98,7 +98,9 @@ fn has_primary(g: &GameState, slot: usize) -> bool {
 }
 
 fn command(g: &mut GameState, eng: &mut EngineApi<'_>, slot: usize, alias: &str) {
-    player::client_command(g, eng, slot as u8, &[alias.to_string()]);
+    if !crate::buy::internal_stopped(g, eng, slot as u8, alias) {
+        player::client_command(g, eng, slot as u8, &[alias.to_string()]);
+    }
 }
 
 /// `CCSBot::EquipBestWeapon` (`0x1002e430`): the primary weapon if it is allowed and has a round,

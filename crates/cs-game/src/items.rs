@@ -96,6 +96,24 @@ pub(crate) fn bought_ammo_sound(eng: &mut EngineApi<'_>, slot: u8, classname: &s
     crate::entity::attach(eng, id, Box::new(item));
 }
 
+/// `GiveNamedItem` of an `ammo_*` class; false when the player has no room for it.
+pub(crate) fn give_ammo_item(
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+    slot: u8,
+    classname: &str,
+) -> bool {
+    let Some(item) = AmmoPickupEntity::for_class(classname) else {
+        return false;
+    };
+    let max = max_ammo_carry(item.ammo_name);
+    let given = give_ammo(g, eng, slot, item.amount, Some(item.ammo_name), max) != -1;
+    if given {
+        bought_ammo_sound(eng, slot, classname);
+    }
+    given
+}
+
 impl AmmoPickupEntity {
     pub(crate) fn for_class(classname: &str) -> Option<Self> {
         // Retail `mp.dll` (`0x10055e50..0x10055eef`): `ammo_buckshot` uses `models/w_shotbox.mdl`

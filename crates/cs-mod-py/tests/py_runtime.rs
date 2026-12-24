@@ -105,7 +105,7 @@ fn make_sample_snapshot() -> EngineSnapshot {
         map_name: "de_dust2".to_string(),
         entities,
         clients,
-        cvars,
+        cvars: cvars.into(),
         ..EngineSnapshot::default()
     }
 }

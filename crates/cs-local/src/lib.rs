@@ -671,6 +671,7 @@ impl LocalGame {
             cs_mod_py::attach_python_runtime(&mut host);
             if let Some(ref v) = vfs {
                 let _ = host.load_configs_dir(v.root().join("cstrike"));
+                host.set_game_dirs(vec![v.root().join(v.game_dir()), v.root().join("valve")]);
             }
             if let Some(ref toml_path) = opts.plugins_toml {
                 let _ = host.load_plugins_toml(toml_path)?;

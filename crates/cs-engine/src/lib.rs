@@ -45,7 +45,9 @@ pub mod voice_bridge;
 pub mod walk_game;
 mod world;
 
-pub use api_messages::{MAX_MESSAGE_TEXT, MsgDest, UserMsgIntercept, UserMsgInterceptor};
+pub use api_messages::{
+    MAX_MESSAGE_TEXT, MsgDest, SoundCall, UserMsgIntercept, UserMsgInterceptor,
+};
 pub use client::{ClientState, MAX_CLIENT_INCOMING_STREAM, MAX_REFUSED_STREAMS, SignonStage};
 pub use collision::WorldCollision;
 pub use console::{ConsoleOutcome, MAX_CONSOLE_LINE, valid_map_name};

@@ -395,5 +395,12 @@ func (p Player) ScreenShake(amplitude, durationSec, frequency float32) int32 {
 	return rawScreenShake(p.Slot, amplitude, durationSec, frequency)
 }
 
+// PlainHUD is the text of a box that only a client mod draws, for a client that runs none
+// (channel 1-4); an empty text takes it away.
+func (p Player) PlainHUD(channel int32, x, y float32, col Color, text string) int32 {
+	ptr, n := strArg(text)
+	return rawPlainHUD(p.Slot, channel, x, y, col.PackRGB(), ptr, n)
+}
+
 // BarTime shows a progress bar for seconds (0 cancels).
 func (p Player) BarTime(seconds int32) int32 { return rawBarTime(p.Slot, seconds) }

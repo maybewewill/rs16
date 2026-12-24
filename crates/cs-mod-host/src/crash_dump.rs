@@ -424,7 +424,7 @@ impl ModFaultDump {
             return (trimmed, json);
         }
 
-        trimmed.snapshot.cvars.clear();
+        trimmed.snapshot.cvars = Arc::default();
         trimmed.snapshot.clients.truncate(32);
         trimmed.http_hosts.truncate(16);
         let json = trimmed.to_json_compact();
@@ -2388,7 +2388,7 @@ fn snapshot_to_json(snap: &EngineSnapshot) -> JsonValue {
         JsonValue::Array(snap.clients.iter().map(client_to_json).collect()),
     );
     let mut cvars_obj = BTreeMap::new();
-    for (k, v) in &snap.cvars {
+    for (k, v) in snap.cvars.iter() {
         cvars_obj.insert(k.clone(), JsonValue::Str(v.clone()));
     }
     obj.insert("cvars".into(), JsonValue::Object(cvars_obj));
@@ -2429,7 +2429,7 @@ fn snapshot_from_json(val: &JsonValue) -> Result<EngineSnapshot, String> {
         map_name: get_str(obj, "map_name").unwrap_or_default(),
         entities,
         clients,
-        cvars: get_str_map(obj, "cvars"),
+        cvars: Arc::new(get_str_map(obj, "cvars")),
         collision: None,
         client_health: get_i32(obj, "client_health").unwrap_or(0),
         client_armor: get_i32(obj, "client_armor").unwrap_or(0),
@@ -3216,7 +3216,7 @@ mod tests {
                     admin_flags: AdminFlags::parse_str("abct").bits(),
                     lang: "ru".into(),
                 }],
-                cvars,
+                cvars: cvars.into(),
                 collision: None,
                 client_health: 0,
                 client_armor: 0,

@@ -639,6 +639,13 @@ int32_t cs16_screen_fade(int32_t slot, float duration_sec, float hold_sec, int32
 CS16_IMPORT("screen_shake")
 int32_t cs16_screen_shake(int32_t slot, float amplitude, float duration_sec, float frequency);
 
+CS16_IMPORT("plain_hud")
+int32_t cs16_plain_hud(
+    int32_t slot, int32_t channel,
+    float x, float y, int32_t rgb,
+    const char *ptr, int32_t len
+);
+
 CS16_IMPORT("bar_time")
 int32_t cs16_bar_time(int32_t slot, int32_t seconds);
 

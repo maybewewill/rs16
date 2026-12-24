@@ -135,8 +135,24 @@ fn prediction_stops_after_61_unanswered_commands_and_stays_there() {
     let mut l = Loop::new(map, world);
     let mut chan = NetChan::new(FRAGMENT_S2C_MAX_SIZE);
     let cmd = || walk(10, IN_FORWARD, 250.0, 0.0, 90.0);
-    // An even number: the server answers not every command, and here it answered the last one.
     for _ in 0..42 {
+        l.step(Some(cmd()));
+    }
+    // The server answers not every command. An answer is read a step after it was sent, so one
+    // step before the next answer is due to be read, the server has answered the last command.
+    let mut to_next_answer = || {
+        let read = |l: &Loop| l.conn.stats().full_updates + l.conn.stats().delta_updates;
+        let before = read(&l);
+        (1..20)
+            .find(|_| {
+                l.step(Some(cmd()));
+                read(&l) > before
+            })
+            .expect("an answer")
+    };
+    to_next_answer();
+    let spacing = to_next_answer();
+    for _ in 1..spacing {
         l.step(Some(cmd()));
     }
     // From here on the server does not run; its last answer is read in the first frame.

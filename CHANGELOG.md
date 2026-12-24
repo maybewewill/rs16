@@ -17,6 +17,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Options, Extras** (a button below the pages): both with a live preview of the crosshair before a map, drawn from the installed game files while the page is open.
 - **Buy menu in the manner of CS2** (`cl_buymenu_style 1`, off by default, also in `Options -> Extras`): every category side by side, a number for the column and one for the item, and it stays open. It sends the ordinary buy commands, so it works on every server.
 - **`-condebug`** writes the console to `qconsole.log`, like the original.
+- **Update spacing of the original server:** each update waits the whole interval after the last one, so `cl_updaterate 30` at 100 frames a second gives 25 updates a second, as on `hlds.exe`. A joining player gets one packet for each it sends, a player silent for `sv_failuretime` (0.5 s) gets none, packet headers count against `rate`, and every frame held back counts as choke.
 
 ---
 

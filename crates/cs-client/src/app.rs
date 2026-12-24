@@ -3083,11 +3083,32 @@ impl Cs16App {
     ) -> bool {
         let menu = !self.wants_mouse_capture();
         if let Some(name) = mouse_button_to_goldsrc(button) {
-            for (name, pressed) in self.input_state.flow.button(name, pressed, menu) {
-                let _ = self.handle_bound_key(&name, pressed, event_loop);
-            }
+            let heard = self.input_state.flow.button(name, pressed, menu);
+            self.run_buttons(heard, event_loop);
         }
         !menu
+    }
+
+    fn run_buttons(&mut self, heard: Vec<(String, bool)>, event_loop: Option<&ActiveEventLoop>) {
+        for (name, pressed) in heard {
+            let _ = self.handle_bound_key(&name, pressed, event_loop);
+        }
+    }
+
+    /// The window gets or loses the focus.
+    fn focus_changed(&mut self, focused: bool, event_loop: Option<&ActiveEventLoop>) {
+        self.audio.set_focus(focused);
+        if focused {
+            let menu = !self.wants_mouse_capture();
+            let heard = self.input_state.flow.focus_gained(menu);
+            self.run_buttons(heard, event_loop);
+            return;
+        }
+        self.release_cursor();
+        self.pending_mouse_delta = (0.0, 0.0);
+        for key in self.input_state.flow.focus_lost() {
+            let _ = self.handle_bound_key(&key, false, event_loop);
+        }
     }
 
     /// The scoreboard rows from the HUD state.
@@ -6310,13 +6331,7 @@ impl ApplicationHandler for Cs16App {
                 event_loop.exit();
                 return;
             }
-            WindowEvent::Focused(true) => self.audio.set_focus(true),
-            WindowEvent::Focused(false) => {
-                self.audio.set_focus(false);
-                self.release_cursor();
-                self.input_state.clear();
-                self.pending_mouse_delta = (0.0, 0.0);
-            }
+            WindowEvent::Focused(focused) => self.focus_changed(*focused, Some(event_loop)),
             WindowEvent::Resized(new_size) => {
                 if let Some(rt) = &mut self.runtime {
                     // The event can be older than a change of the scale that came after it.
@@ -6389,9 +6404,10 @@ impl ApplicationHandler for Cs16App {
                 ..
             } => {
                 let pressed = key.state == ElementState::Pressed;
-                // winit makes up presses for the keys that are down when the window gets the focus.
-                // The original only hears the keyboard's own repeats.
-                if pressed && *is_synthetic {
+                // winit makes up presses and releases for the keys that are down when the focus
+                // comes and goes. The original only hears the keyboard's own repeats, and the
+                // releases come from `focus_changed`.
+                if *is_synthetic {
                     return;
                 }
                 if let PhysicalKey::Code(code) = key.physical_key
@@ -6421,6 +6437,7 @@ impl ApplicationHandler for Cs16App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.input_state.flow.focus_settled();
         let Some(win) = self.runtime.as_ref().and_then(|rt| rt.window.clone()) else {
             return;
         };
@@ -7970,6 +7987,14 @@ mod tests {
         assert!(fires(&app));
         app.handle_mouse_button(MouseButton::Left, true, None);
         app.handle_mouse_button(MouseButton::Left, false, None);
+        assert!(!fires(&app));
+        // Another window comes to the front: the keys go up, the gun fires on until the return.
+        key(&mut app, KeyCode::KeyW, true);
+        app.handle_mouse_button(MouseButton::Left, true, None);
+        app.focus_changed(false, None);
+        assert_eq!(speed(&mut app), 0.0);
+        assert!(fires(&app));
+        app.focus_changed(true, None);
         assert!(!fires(&app));
         // The scoreboard goes with its key, too.
         let scores = |app: &Cs16App| app.input_state.active_actions.contains("showscores");

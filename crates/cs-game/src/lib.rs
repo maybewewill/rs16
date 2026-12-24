@@ -12,6 +12,7 @@
 //! and the spectators watch through [`observer`].
 
 pub mod amxx_hooks;
+mod amxx_members;
 mod bot_buy;
 pub mod bots;
 pub mod breakables;
@@ -231,6 +232,12 @@ impl GameState {
     #[inline(never)]
     fn new() -> Self {
         *Self::new_boxed()
+    }
+
+    /// Whether the player spawned and has not sent the command yet that brings the `ResetHUD`.
+    pub fn hud_reset_pending(&self, slot: u8) -> bool {
+        let player = self.players.get(usize::from(slot));
+        player.and_then(Option::as_ref).is_some_and(|p| p.init_hud)
     }
 
     #[inline(never)]
@@ -1290,6 +1297,71 @@ impl CsGame {
     }
 }
 
+/// Makes the entity of class `classname` (see [`create_entity`]) and spawns it. A class the
+/// game does not know, and an entity that refuses to spawn, are refused: the engine frees
+/// the edict.
+pub(crate) fn spawn_with_keys(
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+    id: EdictId,
+    classname: &str,
+    keys: &[(String, String)],
+) -> bool {
+    let Some(mut entity) = create_entity(classname) else {
+        tracing::debug!(classname, "map entity of an unknown class removed");
+        return false;
+    };
+    if !entity.spawn(eng, id, keys) {
+        return false;
+    }
+    if entity.is_delay() {
+        targets::note_keys(g, id, keys);
+    }
+    attach(eng, id, entity);
+    if classname == "hostage_entity" || classname == "monster_scientist" {
+        g.next_hostage_number = g.next_hostage_number.saturating_add(1);
+        let hostage_index = g.next_hostage_number;
+        with_entity(g, eng, id, |ent, _, _| {
+            ent.set_hostage_index(hostage_index);
+        });
+        g.hostage_nav.register_hostage(id);
+    }
+    if classname == "info_map_parameters" {
+        zones::register_map_info(g, keys);
+    }
+    if classname == "worldspawn" {
+        world::precache_briefing(eng, &g.briefings);
+        g.rules
+            .init_allow_spectators(eng.cvar_f32("allow_spectators"));
+        g.display_title = eng
+            .ent(id)
+            .is_some_and(|v| v.spawnflags & world::SF_WORLD_TITLE != 0);
+        if let Some((_, title)) = keys.iter().find(|(k, _)| k == "chaptertitle") {
+            env::spawn_chapter_title(g, eng, title);
+        }
+    }
+    match classname {
+        "env_fog" => {
+            let color = keys
+                .iter()
+                .rev()
+                .find(|(k, _)| k.eq_ignore_ascii_case("rendercolor"))
+                .map_or([128, 128, 128], |(_, v)| env::parse_rgb(v));
+            let density = keys
+                .iter()
+                .rev()
+                .find(|(k, _)| k.eq_ignore_ascii_case("density"))
+                .map_or(0.001, |(_, v)| world::atof(v));
+            g.map_fog = Some((color, density));
+        }
+        "env_rain" | "func_rain" => g.weather = 1,
+        "env_snow" | "func_snow" => g.weather = 2,
+        "bodyque" => g.bodyque.push(id),
+        _ => {}
+    }
+    true
+}
+
 impl GameDll for CsGame {
     fn usermsgs(&self) -> UserMsgRegistry {
         messages::link_user_messages()
@@ -1340,9 +1412,6 @@ impl GameDll for CsGame {
         self.pvs_history.clear();
     }
 
-    /// Makes the entity of class `classname` (see [`create_entity`]) and spawns it. A class the
-    /// game does not know, and an entity that refuses to spawn, are refused: the engine frees
-    /// the edict.
     fn spawn_entity(
         &mut self,
         eng: &mut EngineApi<'_>,
@@ -1350,60 +1419,7 @@ impl GameDll for CsGame {
         classname: &str,
         keys: &[(String, String)],
     ) -> bool {
-        let Some(mut entity) = create_entity(classname) else {
-            tracing::debug!(classname, "map entity of an unknown class removed");
-            return false;
-        };
-        if !entity.spawn(eng, id, keys) {
-            return false;
-        }
-        if entity.is_delay() {
-            targets::note_keys(&mut self.state, id, keys);
-        }
-        attach(eng, id, entity);
-        if classname == "hostage_entity" || classname == "monster_scientist" {
-            self.state.next_hostage_number = self.state.next_hostage_number.saturating_add(1);
-            let hostage_index = self.state.next_hostage_number;
-            with_entity(&mut self.state, eng, id, |ent, _, _| {
-                ent.set_hostage_index(hostage_index);
-            });
-            self.state.hostage_nav.register_hostage(id);
-        }
-        if classname == "info_map_parameters" {
-            zones::register_map_info(&mut self.state, keys);
-        }
-        if classname == "worldspawn" {
-            world::precache_briefing(eng, &self.state.briefings);
-            self.state
-                .rules
-                .init_allow_spectators(eng.cvar_f32("allow_spectators"));
-            self.state.display_title = eng
-                .ent(id)
-                .is_some_and(|v| v.spawnflags & world::SF_WORLD_TITLE != 0);
-            if let Some((_, title)) = keys.iter().find(|(k, _)| k == "chaptertitle") {
-                env::spawn_chapter_title(&mut self.state, eng, title);
-            }
-        }
-        match classname {
-            "env_fog" => {
-                let color = keys
-                    .iter()
-                    .rev()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("rendercolor"))
-                    .map_or([128, 128, 128], |(_, v)| env::parse_rgb(v));
-                let density = keys
-                    .iter()
-                    .rev()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("density"))
-                    .map_or(0.001, |(_, v)| world::atof(v));
-                self.state.map_fog = Some((color, density));
-            }
-            "env_rain" | "func_rain" => self.state.weather = 1,
-            "env_snow" | "func_snow" => self.state.weather = 2,
-            "bodyque" => self.state.bodyque.push(id),
-            _ => {}
-        }
-        true
+        spawn_with_keys(&mut self.state, eng, id, classname, keys)
     }
 
     /// `CHalfLifeMultiplay::ClientConnected`: every client may connect.

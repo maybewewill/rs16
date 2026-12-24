@@ -1359,7 +1359,11 @@ mod tests {
             s.queue_cmd(build_usercmd(
                 &Default::default(),
                 angles,
-                Default::default(),
+                // A command without time in it is not sent, and the server stops answering a silent client.
+                CmdParams {
+                    msec: 10,
+                    ..CmdParams::default()
+                },
                 &MoveSpeeds::default(),
             ));
             s.advance(0.01);
@@ -1431,7 +1435,11 @@ mod tests {
             s.queue_cmd(build_usercmd(
                 &Default::default(),
                 angles,
-                Default::default(),
+                // A command without time in it is not sent, and the server stops answering a silent client.
+                CmdParams {
+                    msec: 10,
+                    ..CmdParams::default()
+                },
                 &MoveSpeeds::default(),
             ));
             s.advance(0.01);

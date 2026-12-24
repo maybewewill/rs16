@@ -624,13 +624,14 @@ fn live_rate_and_updaterate_cvars_apply_immediately_in_frame() {
     assert_eq!(h.server.cvar_str("sv_maxupdaterate"), "30");
     let mut probe = joined(&mut h, "A", &mut []);
 
-    // Client asks for 100 Hz; default retail `sv_maxupdaterate 30` caps updates to ~30 Hz.
+    // Client asks for 100 Hz; default retail `sv_maxupdaterate 30` caps updates to 30 Hz, and
+    // as each waits for the whole interval, that is one in four frames of 10 ms.
     probe.send_stringcmd("setinfo cl_updaterate 100");
     h.step(&mut [&mut probe], 150);
     let capped = probe.stats().frames_in_last_second;
     assert!(
-        (26..=32).contains(&capped),
-        "default sv_maxupdaterate 30 should cap 100 Hz client to ~30 Hz, got {capped}"
+        (24..=26).contains(&capped),
+        "default sv_maxupdaterate 30 should cap 100 Hz client to 25 Hz, got {capped}"
     );
 
     // Raising `sv_maxupdaterate` live via console takes effect immediately without restart.
@@ -638,8 +639,8 @@ fn live_rate_and_updaterate_cvars_apply_immediately_in_frame() {
     h.step(&mut [&mut probe], 150);
     let raised = probe.stats().frames_in_last_second;
     assert!(
-        (55..=63).contains(&raised),
-        "live sv_maxupdaterate 60 should allow ~60 Hz updates, got {raised}"
+        (49..=51).contains(&raised),
+        "live sv_maxupdaterate 60 should allow one in two frames, got {raised}"
     );
 
     // Raising `sv_minupdaterate` live floors a low `cl_updaterate` client.

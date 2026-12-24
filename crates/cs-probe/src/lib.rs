@@ -14,6 +14,7 @@ pub mod diff;
 pub mod dump;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod feel;
+pub mod plain;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod run;
 pub mod script;

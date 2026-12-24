@@ -353,6 +353,12 @@ fn generate_template_files(
     files.insert("lang.toml".to_string(), lang_toml);
 
     let side_str = side.as_str();
+    // The garbage collector of Go can run inside any call.
+    let fuel = if lang == ModLang::Go {
+        10_000_000
+    } else {
+        500_000
+    };
     let max_mem = if lang == ModLang::Go {
         16_777_216
     } else {
@@ -383,7 +389,7 @@ fn generate_template_files(
              side = \"{side_str}\"\n\
              {entry_server_line}{entry_client_line}\
              permissions = [\"entities\", \"messages\", \"menus\", \"vfx\", \"commands\", \"storage\"]\n\
-             fuel_per_frame = 500000\n\
+             fuel_per_frame = {fuel}\n\
              max_memory_bytes = {max_mem}\n"
         ),
     );

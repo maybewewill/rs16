@@ -193,6 +193,8 @@ fn gap_297_set_pev_health_only_writes_and_set_user_health_zero_kills() {
     let s_fun = data.add_str("amx_funhp") as i32;
     let s_on_fun = data.add_str("on_funhp") as i32;
 
+    // Values behind `any:...` go by address; an empty string is a cell of 0.
+    let no_health = data.add_str("") as i32;
     let mut code = CodeBuilder::new(&["register_srvcmd", "set_pev", "set_user_health"]);
     code.begin_public("plugin_init");
     code.call_native("register_srvcmd", &[s_pev, s_on_pev, -1, 0]);
@@ -200,7 +202,7 @@ fn gap_297_set_pev_health_only_writes_and_set_user_health_zero_kills() {
     code.ret_const(0);
 
     code.begin_public("on_pevhp");
-    code.call_native("set_pev", &[1, cs_amxx::natives::pev_const::PEV_HEALTH, 0]);
+    code.call_native("set_pev", &[1, 41 /* pev_health */, no_health]);
     code.ret_const(PLUGIN_HANDLED);
 
     code.begin_public("on_funhp");

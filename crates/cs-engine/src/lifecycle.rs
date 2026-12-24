@@ -379,6 +379,9 @@ impl<G: GameDll> Server<G> {
         let samples = self.cvars.get_f32("sv_unlagsamples");
         let client = &mut self.clients[usize::from(slot)];
         client.last_heard = now;
+        // `SV_ReadPackets` (hw.dll `0x1020cd90`): one player's server, and a client not yet fully
+        // in the game, answer every datagram.
+        client.send_message |= self.cfg.max_clients == 1 || client.state != ClientState::Active;
         client.pings.acknowledged(sequence_ack, now);
         // `SV_ExecuteClientMessage`: the ping of the acknowledged frame, then the latency.
         let since_connect = now - client.connected_at;

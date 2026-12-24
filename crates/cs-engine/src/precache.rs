@@ -199,6 +199,14 @@ impl PrecacheTables {
         Ok(index)
     }
 
+    /// Whether the server does not have the file `name` (from the game directory on); `false`
+    /// when it cannot look.
+    pub fn file_missing(&self, name: &str) -> bool {
+        self.loader
+            .as_ref()
+            .is_some_and(|read| read(name).is_none())
+    }
+
     /// Sets where studio models are read from and reads the `.mdl` models precached so far.
     pub fn set_model_loader(&mut self, loader: Option<ModelLoader>) {
         self.loader = loader;
@@ -359,6 +367,13 @@ impl PrecacheTables {
 
     pub fn event_index(&self, name: &str) -> Option<u16> {
         self.events.index(name)
+    }
+
+    pub fn model_name(&self, index: u16) -> Option<&str> {
+        self.models
+            .names
+            .get(usize::from(index))
+            .map(String::as_str)
     }
 
     pub fn model_index(&self, name: &str) -> Option<u16> {

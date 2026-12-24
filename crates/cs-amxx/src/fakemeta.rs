@@ -4,14 +4,15 @@
 //! Clean-room GPL-3.0-or-later implementation referencing AMX Mod X `fakemeta_const.inc`,
 //! `fakemeta.inc`, `engfunc.cpp`, `dllfunc.cpp`, and `forward.cpp` (read 2026-11-28).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use cs_engine::consts::FL_ONGROUND;
+use cs_engine::consts::{EF_NODRAW, FL_KILLME, FL_ONGROUND, SOLID_BBOX, SOLID_NOT};
 use cs_engine::{EdictId, EngineApi, MoveFilter, MsgDest};
 use glam::Vec3;
 
+use crate::entvars::{Value, Var};
 use crate::messages::{AmxxMsgArg, MessageBuilder, amxx_dest_to_msg_dest};
-use crate::natives::{AmxxCsHooks, AmxxNativeDispatch, read_amx_vec3, write_amx_vec3};
+use crate::natives::{AmxxNativeDispatch, read_amx_vec3, write_amx_vec3};
 use crate::vm::{AmxError, PawnVm};
 
 /// Fakemeta forward return codes (`fakemeta_const.inc`).
@@ -200,6 +201,13 @@ pub(crate) struct FakemetaState {
     pub alloc_strings: Vec<String>,
     pub forward_return_val: Option<i32>,
     pub orig_retval: i32,
+    pub structs: crate::structs::Structs,
+    /// `v_forward`, `v_right`, `v_up` since the last `MakeVectors`.
+    pub axes: [Vec3; 3],
+    /// Entities plugins made and have not spawned yet: class and keys.
+    pub created: HashMap<EdictId, (String, Vec<(String, String)>)>,
+    /// Fields of entities only plugins use, with the entity they were set on.
+    pub vars: HashMap<(u16, Var), (EdictId, Value)>,
 }
 
 impl FakemetaState {
@@ -213,15 +221,11 @@ impl FakemetaState {
             alloc_strings: vec![String::new()],
             forward_return_val: None,
             orig_retval: 0,
+            structs: crate::structs::Structs::default(),
+            axes: [Vec3::ZERO; 3],
+            created: HashMap::new(),
+            vars: HashMap::new(),
         }
-    }
-
-    pub(crate) fn clear_map_state(&mut self) {
-        self.forwards.clear();
-        self.traces.clear();
-        self.alloc_strings.truncate(1);
-        self.forward_return_val = None;
-        self.orig_retval = 0;
     }
 
     pub(crate) fn alloc_string(&mut self, s: String) -> i32 {
@@ -357,77 +361,105 @@ pub(crate) fn find_entity_in_sphere(
     0
 }
 
-pub(crate) fn execute_dll_func(
-    func_type: i32,
-    ent_idx: i32,
-    other_idx: i32,
-    eng: &mut EngineApi<'_>,
-    hooks: &mut dyn AmxxCsHooks,
-) -> i32 {
-    match func_type {
-        dll_func::SPAWN => {
-            if ent_idx >= 1 && ent_idx <= i32::from(eng.max_clients()) {
-                return i32::from(hooks.round_respawn((ent_idx - 1) as u8, eng));
-            }
-            if let Ok(idx) = u16::try_from(ent_idx)
-                && let Some(eid) = eng.entity_ids().into_iter().find(|id| id.index == idx)
-            {
-                eng.link_entity(eid, false);
-                return 1;
-            }
-            0
-        }
-        dll_func::THINK => {
-            if let Ok(idx) = u16::try_from(ent_idx)
-                && let Some(eid) = eng.entity_ids().into_iter().find(|id| id.index == idx)
-            {
-                let now = eng.time();
-                if let Some(vars) = eng.ent_mut(eid) {
-                    vars.nextthink = now;
-                }
-                return 1;
-            }
-            0
-        }
-        dll_func::USE => {
-            if let (Ok(used), Ok(activator)) = (u16::try_from(ent_idx), u16::try_from(other_idx)) {
-                return i32::from(hooks.use_entity(used, activator, eng));
-            }
-            0
-        }
-        dll_func::TOUCH => {
-            if let (Ok(a), Ok(b)) = (u16::try_from(ent_idx), u16::try_from(other_idx))
-                && let (Some(ea), Some(eb)) = (
-                    eng.entity_ids().into_iter().find(|id| id.index == a),
-                    eng.entity_ids().into_iter().find(|id| id.index == b),
-                )
-            {
-                eng.link_entity(ea, true);
-                eng.link_entity(eb, true);
-                return 1;
-            }
-            0
-        }
-        dll_func::SET_ABS_BOX => {
-            if let Ok(idx) = u16::try_from(ent_idx)
-                && let Some(eid) = eng.entity_ids().into_iter().find(|id| id.index == idx)
-            {
-                eng.link_entity(eid, false);
-                return 1;
-            }
-            0
-        }
-        dll_func::CLIENT_KILL => {
-            if ent_idx >= 1 && ent_idx <= i32::from(eng.max_clients()) {
-                return i32::from(hooks.set_user_health((ent_idx - 1) as u8, eng, 0.0));
-            }
-            0
-        }
-        _ => 0,
-    }
-}
-
 impl AmxxNativeDispatch<'_, '_> {
+    /// The game library's function `func` for an entity.
+    pub(crate) fn dll_func(&mut self, func: i32, ent: i32, other: i32) -> Result<i32, AmxError> {
+        let player = self.valid_slot(ent);
+        let id = self.resolve_edict(ent);
+        Ok(i32::from(match (func, player, id) {
+            (dll_func::SPAWN, Some(slot), _) => self.hooks.round_respawn(slot, self.eng),
+            (dll_func::SPAWN, None, Some(id)) => {
+                // The game runs its own spawn once, for what a plugin has created.
+                let class = self.state.fakemeta.created.get(&id).map(|(class, _)| class);
+                let known = class.is_some_and(|class| self.hooks.knows_class(class));
+                match known
+                    .then(|| self.state.fakemeta.created.remove(&id))
+                    .flatten()
+                {
+                    Some((class, keys)) => {
+                        let ok = self.hooks.spawn_created(id, self.eng, &class, &keys);
+                        if !ok {
+                            self.eng.remove_entity(id);
+                        }
+                        ok
+                    }
+                    _ => {
+                        self.eng.link_entity(id, false);
+                        true
+                    }
+                }
+            }
+            (dll_func::THINK, _, Some(id)) => self.hooks.entity_think(id, self.eng),
+            (dll_func::TOUCH, _, Some(id)) => match self.resolve_edict(other) {
+                Some(other) => match self.falling_weapon(id, other) {
+                    Some((slot, item)) => {
+                        let given = self.hooks.give_item(slot, self.eng, &item);
+                        if given && let Some(v) = self.eng.ent_mut(id) {
+                            // `fm_give_item` reads `pev_solid` next, so the entity goes later.
+                            v.solid = SOLID_NOT;
+                            v.effects |= EF_NODRAW;
+                            v.flags |= FL_KILLME;
+                        }
+                        given
+                    }
+                    None => self.hooks.entity_touch(id, other, self.eng),
+                },
+                None => false,
+            },
+            (dll_func::USE, _, Some(id)) => {
+                let by = u16::try_from(other).unwrap_or(0);
+                self.hooks.use_entity(id.index, by, self.eng)
+            }
+            (dll_func::KEY_VALUE, _, Some(id)) => {
+                let kv = crate::structs::key_value(self.state, other)?.clone();
+                self.key_value(id, &kv.key, &kv.value);
+                true
+            }
+            (dll_func::SET_ABS_BOX, _, Some(id)) => {
+                self.eng.link_entity(id, false);
+                true
+            }
+            (dll_func::CLIENT_KILL, Some(slot), _) => {
+                self.hooks.set_user_health(slot, self.eng, 0.0)
+            }
+            _ => {
+                let text = format!("DLLFunc {func} of entity {ent} is not known to this server");
+                return Err(AmxError::Native(text));
+            }
+        }))
+    }
+
+    /// The game gives a weapon only once it lies on the ground. `fm_give_item` lets the player
+    /// touch it right after its spawn.
+    fn falling_weapon(&self, touched: EdictId, other: EdictId) -> Option<(u8, String)> {
+        let slot = self.valid_slot(i32::from(other.index))?;
+        let v = self.eng.ent(touched)?;
+        let falling = v.solid == SOLID_BBOX && v.classname.starts_with("weapon_");
+        falling.then(|| (slot, v.classname.clone()))
+    }
+
+    /// `pfnKeyValue`: a key of an entity that is not spawned yet.
+    pub(crate) fn key_value(&mut self, id: EdictId, key: &str, value: &str) {
+        let pair = (key.to_string(), value.to_string());
+        self.eng.apply_map_keys(id, std::slice::from_ref(&pair));
+        if let Some((_, keys)) = self.state.fakemeta.created.get_mut(&id) {
+            keys.push(pair);
+        }
+    }
+
+    /// Makes an entity and remembers it until it is spawned; 0 when there is no room.
+    pub(crate) fn make_entity(&mut self, class: &str) -> i32 {
+        let Some(id) = self.eng.create_entity(class) else {
+            return 0;
+        };
+        let keys = vec![("classname".to_string(), class.to_string())];
+        let eng = &self.eng;
+        let created = &mut self.state.fakemeta.created;
+        created.retain(|&old, _| eng.ent(old).is_some());
+        created.insert(id, (class.to_string(), keys));
+        i32::from(id.index)
+    }
+
     pub(crate) fn native_engfunc(
         &mut self,
         vm: &mut PawnVm,
@@ -449,7 +481,7 @@ impl AmxxNativeDispatch<'_, '_> {
                 Ok(self.eng.precache_generic(&name).map_or(0, i32::from))
             }
             eng_func::SET_MODEL => {
-                let ent_idx = vm.param(params_addr, 2)?;
+                let ent_idx = vm.arg(params_addr, 2)?;
                 let model = vm.param_string(params_addr, 3)?;
                 let Some(eid) = self.resolve_edict(ent_idx) else {
                     return Ok(0);
@@ -467,13 +499,13 @@ impl AmxxNativeDispatch<'_, '_> {
                 Ok(self.eng.model_index(&name).map_or(0, i32::from))
             }
             eng_func::MODEL_FRAMES => {
-                let idx = vm.param(params_addr, 2)?;
+                let idx = vm.arg(params_addr, 2)?;
                 Ok(u16::try_from(idx)
                     .ok()
                     .map_or(0, |m| self.eng.model_frames(m) as i32))
             }
             eng_func::SET_SIZE => {
-                let ent_idx = vm.param(params_addr, 2)?;
+                let ent_idx = vm.arg(params_addr, 2)?;
                 let mins = read_amx_vec3(vm, vm.param(params_addr, 3)?)?;
                 let maxs = read_amx_vec3(vm, vm.param(params_addr, 4)?)?;
                 let Some(eid) = self.resolve_edict(ent_idx) else {
@@ -507,20 +539,23 @@ impl AmxxNativeDispatch<'_, '_> {
                 Ok(1)
             }
             eng_func::FIND_ENTITY_BY_STRING => {
-                let start = vm.param(params_addr, 2)?;
+                let start = vm.arg(params_addr, 2)?;
                 let field = vm.param_string(params_addr, 3)?;
                 let val = vm.param_string(params_addr, 4)?;
                 Ok(find_entity_by_field(self.eng, start, &field, &val))
             }
             eng_func::FIND_ENTITY_IN_SPHERE => {
-                let start = vm.param(params_addr, 2)?;
+                let start = vm.arg(params_addr, 2)?;
                 let origin = read_amx_vec3(vm, vm.param(params_addr, 3)?)?;
-                let radius = vm.param_f32(params_addr, 4)?;
+                let radius = vm.arg_f32(params_addr, 4)?;
                 Ok(find_entity_in_sphere(self.eng, start, origin, radius))
             }
             eng_func::MAKE_VECTORS | eng_func::ANGLE_VECTORS => {
                 let angles = read_amx_vec3(vm, vm.param(params_addr, 2)?)?;
                 let (fwd, right, up) = cs_pm::pm::math::angle_vectors(angles);
+                if func == eng_func::MAKE_VECTORS {
+                    self.state.fakemeta.axes = [fwd, right, up];
+                }
                 if func == eng_func::ANGLE_VECTORS {
                     if argc >= 3 {
                         let a = vm.param(params_addr, 3)?;
@@ -543,12 +578,9 @@ impl AmxxNativeDispatch<'_, '_> {
                 }
                 Ok(1)
             }
-            eng_func::CREATE_ENTITY => Ok(self
-                .eng
-                .create_entity("info_target")
-                .map_or(0, |id| i32::from(id.index))),
+            eng_func::CREATE_ENTITY => Ok(self.make_entity("info_target")),
             eng_func::REMOVE_ENTITY => {
-                let ent_idx = vm.param(params_addr, 2)?;
+                let ent_idx = vm.arg(params_addr, 2)?;
                 if let Some(eid) = self.resolve_edict(ent_idx)
                     && eid.index > u16::from(self.eng.max_clients())
                 {
@@ -558,7 +590,7 @@ impl AmxxNativeDispatch<'_, '_> {
                 Ok(0)
             }
             eng_func::CREATE_NAMED_ENTITY => {
-                let raw = vm.param(params_addr, 2)?;
+                let raw = vm.arg(params_addr, 2)?;
                 let cls = self
                     .state
                     .fakemeta
@@ -572,13 +604,10 @@ impl AmxxNativeDispatch<'_, '_> {
                         }
                     })
                     .unwrap_or_else(|| "info_target".to_string());
-                Ok(self
-                    .eng
-                    .create_entity(&cls)
-                    .map_or(0, |id| i32::from(id.index)))
+                Ok(self.make_entity(&cls))
             }
             eng_func::ENT_IS_ON_FLOOR => {
-                let ent_idx = vm.param(params_addr, 2)?;
+                let ent_idx = vm.arg(params_addr, 2)?;
                 let on_floor = self
                     .resolve_edict(ent_idx)
                     .and_then(|e| self.eng.ent(e))
@@ -586,7 +615,7 @@ impl AmxxNativeDispatch<'_, '_> {
                 Ok(i32::from(on_floor))
             }
             eng_func::DROP_TO_FLOOR => {
-                let ent_idx = vm.param(params_addr, 2)?;
+                let ent_idx = vm.arg(params_addr, 2)?;
                 if let Some(eid) = self.resolve_edict(ent_idx) {
                     Ok(self.eng.drop_to_floor(eid))
                 } else {
@@ -594,7 +623,7 @@ impl AmxxNativeDispatch<'_, '_> {
                 }
             }
             eng_func::SET_ORIGIN => {
-                let ent_idx = vm.param(params_addr, 2)?;
+                let ent_idx = vm.arg(params_addr, 2)?;
                 let origin = read_amx_vec3(vm, vm.param(params_addr, 3)?)?;
                 let Some(eid) = self.resolve_edict(ent_idx) else {
                     return Ok(0);
@@ -603,13 +632,13 @@ impl AmxxNativeDispatch<'_, '_> {
                 Ok(1)
             }
             eng_func::EMIT_SOUND => {
-                let ent_idx = vm.param(params_addr, 2)?;
-                let channel = vm.param(params_addr, 3)?;
+                let ent_idx = vm.arg(params_addr, 2)?;
+                let channel = vm.arg(params_addr, 3)?;
                 let sample = vm.param_string(params_addr, 4)?;
-                let vol = vm.param_f32(params_addr, 5)?;
-                let attn = vm.param_f32(params_addr, 6)?;
-                let flags = vm.param(params_addr, 7)?;
-                let pitch = vm.param(params_addr, 8)?;
+                let vol = vm.arg_f32(params_addr, 5)?;
+                let attn = vm.arg_f32(params_addr, 6)?;
+                let flags = vm.arg(params_addr, 7)?;
+                let pitch = vm.arg(params_addr, 8)?;
                 let Some(eid) = self.resolve_edict(ent_idx) else {
                     return Ok(0);
                 };
@@ -618,13 +647,13 @@ impl AmxxNativeDispatch<'_, '_> {
                 Ok(1)
             }
             eng_func::EMIT_AMBIENT_SOUND => {
-                let ent_idx = vm.param(params_addr, 2)?;
+                let ent_idx = vm.arg(params_addr, 2)?;
                 let pos = read_amx_vec3(vm, vm.param(params_addr, 3)?)?;
                 let sample = vm.param_string(params_addr, 4)?;
-                let vol = vm.param_f32(params_addr, 5)?;
-                let attn = vm.param_f32(params_addr, 6)?;
-                let flags = vm.param(params_addr, 7)?;
-                let pitch = vm.param(params_addr, 8)?;
+                let vol = vm.arg_f32(params_addr, 5)?;
+                let attn = vm.arg_f32(params_addr, 6)?;
+                let flags = vm.arg(params_addr, 7)?;
+                let pitch = vm.arg(params_addr, 8)?;
                 let eid = self
                     .resolve_edict(ent_idx)
                     .unwrap_or_else(|| self.eng.world());
@@ -635,10 +664,10 @@ impl AmxxNativeDispatch<'_, '_> {
             eng_func::TRACE_LINE => {
                 let start = read_amx_vec3(vm, vm.param(params_addr, 2)?)?;
                 let end = read_amx_vec3(vm, vm.param(params_addr, 3)?)?;
-                let no_monsters = vm.param(params_addr, 4)?;
-                let skip_ent = vm.param(params_addr, 5)?;
+                let no_monsters = vm.arg(params_addr, 4)?;
+                let skip_ent = vm.arg(params_addr, 5)?;
                 let tr_handle = if argc >= 6 {
-                    vm.param(params_addr, 6)?
+                    vm.arg(params_addr, 6)?
                 } else {
                     0
                 };
@@ -655,11 +684,11 @@ impl AmxxNativeDispatch<'_, '_> {
             eng_func::TRACE_HULL => {
                 let start = read_amx_vec3(vm, vm.param(params_addr, 2)?)?;
                 let end = read_amx_vec3(vm, vm.param(params_addr, 3)?)?;
-                let no_monsters = vm.param(params_addr, 4)?;
-                let hull_num = vm.param(params_addr, 5)?;
-                let skip_ent = vm.param(params_addr, 6)?;
+                let no_monsters = vm.arg(params_addr, 4)?;
+                let hull_num = vm.arg(params_addr, 5)?;
+                let skip_ent = vm.arg(params_addr, 6)?;
                 let tr_handle = if argc >= 7 {
-                    vm.param(params_addr, 7)?
+                    vm.arg(params_addr, 7)?
                 } else {
                     0
                 };
@@ -681,7 +710,7 @@ impl AmxxNativeDispatch<'_, '_> {
                 Ok(1)
             }
             eng_func::GET_AIM_VECTOR => {
-                let ent_idx = vm.param(params_addr, 2)?;
+                let ent_idx = vm.arg(params_addr, 2)?;
                 let out_addr = vm.param(params_addr, 4)?;
                 let angles = self
                     .resolve_edict(ent_idx)
@@ -692,7 +721,7 @@ impl AmxxNativeDispatch<'_, '_> {
                 Ok(1)
             }
             eng_func::LIGHT_STYLE => {
-                let style = vm.param(params_addr, 2)?.clamp(0, 63) as u8;
+                let style = vm.arg(params_addr, 2)?.clamp(0, 63) as u8;
                 let pattern = vm.param_string(params_addr, 3)?;
                 self.eng.light_style(style, &pattern);
                 Ok(1)
@@ -712,9 +741,9 @@ impl AmxxNativeDispatch<'_, '_> {
                 Ok(self.state.fakemeta.alloc_string(s))
             }
             eng_func::SZ_FROM_INDEX => {
-                let idx = vm.param(params_addr, 2)?;
+                let idx = vm.arg(params_addr, 2)?;
                 let out_addr = vm.param(params_addr, 3)?;
-                let max_len = vm.param(params_addr, 4)?.max(0) as usize;
+                let max_len = vm.arg(params_addr, 4)?.max(0) as usize;
                 let s = self
                     .state
                     .fakemeta
@@ -733,8 +762,8 @@ impl AmxxNativeDispatch<'_, '_> {
                     .map_or(0, i32::from))
             }
             eng_func::SET_VIEW => {
-                let client = vm.param(params_addr, 2)?;
-                let target = vm.param(params_addr, 3)?;
+                let client = vm.arg(params_addr, 2)?;
+                let target = vm.arg(params_addr, 3)?;
                 if let (Some(ce), Some(te)) =
                     (self.resolve_edict(client), self.resolve_edict(target))
                 {
@@ -745,8 +774,8 @@ impl AmxxNativeDispatch<'_, '_> {
             }
             eng_func::TIME => Ok((self.eng.time() as f32).to_bits() as i32),
             eng_func::SET_CLIENT_MAXSPEED => {
-                let ent_idx = vm.param(params_addr, 2)?;
-                let speed = vm.param_f32(params_addr, 3)?;
+                let ent_idx = vm.arg(params_addr, 2)?;
+                let speed = vm.arg_f32(params_addr, 3)?;
                 if let Some(slot) = self.valid_slot(ent_idx)
                     && self.hooks.set_user_maxspeed(slot, self.eng, speed)
                 {
@@ -762,7 +791,7 @@ impl AmxxNativeDispatch<'_, '_> {
             }
             eng_func::NUMBER_OF_ENTITIES => Ok(self.eng.entity_ids().len() as i32),
             eng_func::SET_PHYSICS_KEY_VALUE => {
-                let ent_idx = vm.param(params_addr, 2)?;
+                let ent_idx = vm.arg(params_addr, 2)?;
                 let key = vm.param_string(params_addr, 3)?;
                 let val = vm.param_string(params_addr, 4)?;
                 if let Some(slot) = self.valid_slot(ent_idx) {
@@ -772,9 +801,9 @@ impl AmxxNativeDispatch<'_, '_> {
                 Ok(0)
             }
             eng_func::GET_PHYSICS_INFO_STRING => {
-                let ent_idx = vm.param(params_addr, 2)?;
+                let ent_idx = vm.arg(params_addr, 2)?;
                 let out_addr = vm.param(params_addr, 3)?;
-                let max_len = vm.param(params_addr, 4)?.max(0) as usize;
+                let max_len = vm.arg(params_addr, 4)?.max(0) as usize;
                 let info = self
                     .valid_slot(ent_idx)
                     .map_or_else(String::new, |s| self.eng.physics_info(s));
@@ -782,8 +811,8 @@ impl AmxxNativeDispatch<'_, '_> {
                 Ok(written as i32)
             }
             eng_func::GET_CLIENT_LISTENING => {
-                let receiver = vm.param(params_addr, 2)?;
-                let sender = vm.param(params_addr, 3)?;
+                let receiver = vm.arg(params_addr, 2)?;
+                let sender = vm.arg(params_addr, 3)?;
                 if let (Some(r), Some(s)) = (self.valid_slot(receiver), self.valid_slot(sender)) {
                     Ok(i32::from(self.eng.voice_get_client_listening(r, s)))
                 } else {
@@ -791,9 +820,9 @@ impl AmxxNativeDispatch<'_, '_> {
                 }
             }
             eng_func::SET_CLIENT_LISTENING => {
-                let receiver = vm.param(params_addr, 2)?;
-                let sender = vm.param(params_addr, 3)?;
-                let listen = vm.param(params_addr, 4)? != 0;
+                let receiver = vm.arg(params_addr, 2)?;
+                let sender = vm.arg(params_addr, 3)?;
+                let listen = vm.arg(params_addr, 4)? != 0;
                 if let (Some(r), Some(s)) = (self.valid_slot(receiver), self.valid_slot(sender)) {
                     Ok(i32::from(self.eng.voice_set_client_listening(r, s, listen)))
                 } else {
@@ -801,8 +830,8 @@ impl AmxxNativeDispatch<'_, '_> {
                 }
             }
             eng_func::MESSAGE_BEGIN => {
-                let dest = vm.param(params_addr, 2)?;
-                let msg_id = vm.param(params_addr, 3)?;
+                let dest = vm.arg(params_addr, 2)?;
+                let msg_id = vm.arg(params_addr, 3)?;
                 let origin = if argc >= 4 {
                     let addr = vm.param(params_addr, 4)?;
                     if addr > 0 {
@@ -814,7 +843,7 @@ impl AmxxNativeDispatch<'_, '_> {
                     Vec3::ZERO
                 };
                 let player_id = if argc >= 5 {
-                    vm.param(params_addr, 5)?
+                    vm.arg(params_addr, 5)?
                 } else {
                     0
                 };
@@ -829,28 +858,28 @@ impl AmxxNativeDispatch<'_, '_> {
                 Ok(1)
             }
             eng_func::WRITE_COORD => {
-                let v = vm.param_f32(params_addr, 2)?;
+                let v = vm.arg_f32(params_addr, 2)?;
                 if let Some(b) = &mut self.state.msg_builder {
                     b.args.push(AmxxMsgArg::Coord(v));
                 }
                 Ok(1)
             }
             eng_func::WRITE_ANGLE => {
-                let v = vm.param_f32(params_addr, 2)?;
+                let v = vm.arg_f32(params_addr, 2)?;
                 if let Some(b) = &mut self.state.msg_builder {
                     b.args.push(AmxxMsgArg::Angle(v));
                 }
                 Ok(1)
             }
             eng_func::GET_INFO_KEY_BUFFER => {
-                let ent_idx = vm.param(params_addr, 2)?;
+                let ent_idx = vm.arg(params_addr, 2)?;
                 Ok(ent_idx)
             }
             eng_func::INFO_KEY_VALUE => {
-                let buf_id = vm.param(params_addr, 2)?;
+                let buf_id = vm.arg(params_addr, 2)?;
                 let key = vm.param_string(params_addr, 3)?;
                 let out_addr = vm.param(params_addr, 4)?;
-                let max_len = vm.param(params_addr, 5)?.max(0) as usize;
+                let max_len = vm.arg(params_addr, 5)?.max(0) as usize;
                 let val = self
                     .valid_slot(buf_id)
                     .and_then(|s| self.eng.client_key(s, &key))
@@ -860,7 +889,7 @@ impl AmxxNativeDispatch<'_, '_> {
                 Ok(written as i32)
             }
             eng_func::SET_CLIENT_KEY_VALUE => {
-                let ent_idx = vm.param(params_addr, 2)?;
+                let ent_idx = vm.arg(params_addr, 2)?;
                 let key = vm.param_string(params_addr, 4)?;
                 let val = vm.param_string(params_addr, 5)?;
                 if let Some(slot) = self.valid_slot(ent_idx) {
@@ -875,7 +904,7 @@ impl AmxxNativeDispatch<'_, '_> {
                 Ok(1)
             }
             eng_func::CLIENT_PRINTF => {
-                let ent_idx = vm.param(params_addr, 2)?;
+                let ent_idx = vm.arg(params_addr, 2)?;
                 let text = vm.param_string(params_addr, 4)?;
                 if let Some(slot) = self.valid_slot(ent_idx) {
                     self.eng.client_print(slot, &text);
@@ -888,7 +917,9 @@ impl AmxxNativeDispatch<'_, '_> {
                 self.state.server_prints.push(text);
                 Ok(1)
             }
-            _ => Ok(0),
+            _ => Err(AmxError::Native(format!(
+                "Function {func} of engfunc is not supported by this server"
+            ))),
         }
     }
 
@@ -900,16 +931,16 @@ impl AmxxNativeDispatch<'_, '_> {
         let argc = vm.param_count(params_addr)?;
         let func = vm.param(params_addr, 1)?;
         let ent = if argc >= 2 {
-            vm.param(params_addr, 2)?
+            vm.arg(params_addr, 2)?
         } else {
             0
         };
         let other = if argc >= 3 {
-            vm.param(params_addr, 3)?
+            vm.arg(params_addr, 3)?
         } else {
             0
         };
-        Ok(execute_dll_func(func, ent, other, self.eng, self.hooks))
+        self.dll_func(func, ent, other)
     }
 
     pub(crate) fn native_register_forward(
@@ -921,6 +952,17 @@ impl AmxxNativeDispatch<'_, '_> {
         let forward_type = vm.param(params_addr, 1)?;
         let callback = vm.param_string(params_addr, 2)?;
         let post = argc >= 3 && vm.param(params_addr, 3)? != 0;
+        if vm.find_public(&callback).is_none() {
+            let text = format!("Function not found ({forward_type}, {callback})");
+            return Err(AmxError::Native(text));
+        }
+        if !crate::forwards::CALLED.contains(&forward_type) {
+            tracing::warn!(
+                plugin_idx = self.plugin_idx,
+                forward_type, callback = %callback,
+                "register_forward: this server never calls this forward"
+            );
+        }
         if self.state.fakemeta.next_forward_handle <= 0 {
             self.state.fakemeta.next_forward_handle = 1;
         }
@@ -1025,7 +1067,8 @@ impl AmxxNativeDispatch<'_, '_> {
             (0, 1usize, 2usize)
         };
         let member = vm.param(params_addr, member_param)?;
-        let raw = vm.param(params_addr, val_param)?;
+        let from = vm.param(params_addr, val_param)?;
+        let raw = vm.read_cell(from)?;
         let tr = self.state.fakemeta.trace_mut(handle);
         match member {
             tr_const::TR_ALL_SOLID => tr.all_solid = raw != 0,
@@ -1036,8 +1079,8 @@ impl AmxxNativeDispatch<'_, '_> {
             tr_const::TR_I_HITGROUP => tr.hitgroup = raw,
             tr_const::TR_FL_FRACTION => tr.fraction = f32::from_bits(raw as u32),
             tr_const::TR_FL_PLANE_DIST => tr.plane_dist = f32::from_bits(raw as u32),
-            tr_const::TR_VEC_END_POS => tr.end_pos = read_amx_vec3(vm, raw)?,
-            tr_const::TR_VEC_PLANE_NORMAL => tr.plane_normal = read_amx_vec3(vm, raw)?,
+            tr_const::TR_VEC_END_POS => tr.end_pos = read_amx_vec3(vm, from)?,
+            tr_const::TR_VEC_PLANE_NORMAL => tr.plane_normal = read_amx_vec3(vm, from)?,
             _ => return Ok(0),
         }
         Ok(1)
@@ -1081,10 +1124,5 @@ impl AmxxNativeDispatch<'_, '_> {
             MsgDest::One(s) | MsgDest::OneUnreliable(s) => i32::from(s) + 1,
             _ => 0,
         }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn resolve_entity_id(&self, index: i32) -> Option<EdictId> {
-        self.resolve_edict(index)
     }
 }

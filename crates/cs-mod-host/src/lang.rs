@@ -116,7 +116,7 @@ pub fn handle_lang_chat_command(
     }
 
     let arg = trimmed.split_whitespace().nth(1);
-    let reply = if let Some(code_raw) = arg {
+    let mut reply = if let Some(code_raw) = arg {
         let identity = player_lang_identity(eng, slot);
         if let Some(code) = catalog.set_player_lang(slot, identity.as_deref(), code_raw) {
             if let Some(ref id) = identity {
@@ -145,6 +145,8 @@ pub fn handle_lang_chat_command(
         format!("[cs16-rs] Language: {current} (available: {list}). Usage: /lang <code>")
     };
 
+    // A user message holds 192 bytes, two of them the sender and the end of the text.
+    reply.truncate(reply.floor_char_boundary(190));
     let _ = eng.send_usermsg(
         MsgDest::One(slot),
         &CsUserMsg::SayText {

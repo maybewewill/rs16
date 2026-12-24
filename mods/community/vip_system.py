@@ -140,6 +140,7 @@ def cmd_vip_info(player, args):
 def on_vip_chat(ev):
     msg = ev.message.strip()
     if ev.player.has_flag("t") and not msg.startswith("/") and not msg.startswith("!"):
-        ev.message = f"{Color.GREEN}[VIP] {Color.TEAM}{ev.player.name}{Color.DEFAULT}: {msg}"
+        # The client writes the name in front.
+        ev.message = f"{Color.GREEN}[VIP]{Color.DEFAULT} {msg}"
         return HookAction.OVERRIDE
     return HookAction.CONTINUE

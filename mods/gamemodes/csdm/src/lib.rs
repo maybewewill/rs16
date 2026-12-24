@@ -3,7 +3,8 @@
 //! Features:
 //! - Instant respawn (`1.5 s` timer) at spawn points with `2.0 s` `GlowShell` spawn protection
 //! - Paginated `/guns` / `guns` weapon menu with `"Remember selection"` persisted per player
-//! - Floor weapon cleanup on death and `csdm_hud` killstreak packets for the VGUI2 client HUD.
+//! - Floor weapon cleanup on death and `csdm_hud` killstreak packets for the VGUI2 client HUD
+//!   (original clients get the same as a HUD text).
 
 use std::sync::{Mutex, OnceLock};
 
@@ -191,6 +192,12 @@ fn apply_spawn_protection(host: &mut impl HostBridge, slot: u8) {
 fn send_hud_state(host: &mut impl HostBridge, slot: u8, streak: u8, protected: bool) {
     let payload = [streak, u8::from(protected)];
     host.send_custom_usermsg(Some(slot), "csdm_hud", &payload);
+    let text = if protected {
+        format!("CSDM\nPROTECTED | STREAK {streak}")
+    } else {
+        format!("CSDM\nSTREAK {streak} | /guns")
+    };
+    Player::new(slot).plain_hud(host, 4, [0.02, 0.3], [255, 176, 0], &text);
 }
 
 #[cs_mod_init]

@@ -71,7 +71,7 @@ fn gap_271_a_client_pause_command_pauses_tells_everybody_and_toggles_back() {
     let frames = h.server.game().start_frame_calls;
 
     a.send_stringcmd("pause");
-    h.step(&mut [&mut a, &mut b], 5);
+    h.step(&mut [&mut a, &mut b], 8);
     assert!(h.server.is_paused());
     // Both clients are told, and told who paused; the game saw nothing of the command.
     assert_eq!(setpauses(&a), [true]);
@@ -90,7 +90,7 @@ fn gap_271_a_client_pause_command_pauses_tells_everybody_and_toggles_back() {
     assert!(paused_at >= frames);
 
     b.send_stringcmd("pause");
-    h.step(&mut [&mut a, &mut b], 5);
+    h.step(&mut [&mut a, &mut b], 8);
     assert!(!h.server.is_paused());
     assert_eq!(setpauses(&a), [true, false]);
     assert!(prints(&a).iter().any(|t| t == "Bob unpaused the game\n"));

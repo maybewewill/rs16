@@ -1,5 +1,5 @@
 //! `cs-probe --connect <ip:port> [--name N] [--seconds S] [--capture FILE] [--walk]
-//! [--cmd "<line>"]... [--cmd-gap N]`
+//! [--cmd "<line>"]... [--cmd-gap N] [--plain]`
 //!
 //! Connects to a Protocol 48 server over UDP, runs for `S` seconds (default 10), optionally
 //! walks forward and records every datagram to a capture file. Each `--cmd` line is sent to the
@@ -7,7 +7,8 @@
 //! each after the server has sent `N` more datagrams (default 10) than when the one before it
 //! was sent: a count of what the server did, not of time, so a command is not sent before the
 //! server has had frames to show the menu it answers. Exits with status 0 only when the probe
-//! reached `InGame`.
+//! reached `InGame`. `--plain` prints what a player with the original client sees and every
+//! message that this client could not read; one of those makes the exit status 1.
 //!
 //! Offline, on capture files:
 //!
@@ -55,7 +56,7 @@ mod native {
     use cs_transport::{PeerAddr, UdpTransport};
 
     pub const USAGE: &str = "usage: cs-probe --connect <ip:port> [--name N] [--seconds S] [--capture FILE] [--walk] \
-         [--cmd \"<line>\"]... [--cmd-gap N]\n       cs-probe --dump CAPTURE [--from S] [--to S] \
+         [--cmd \"<line>\"]... [--cmd-gap N] [--plain]\n       cs-probe --dump CAPTURE [--from S] [--to S] \
          [--no-entities]\n       cs-probe --cmds CAPTURE [--from S] [--to S]\n       cs-probe --diff A B [--no-entities]\n       cs-probe --script FILE \
          --connect <ip:port> --capture FILE\n       cs-probe --compare A B [--noise A2]... [--json FILE] \
          [--script FILE]\n       cs-probe --trace CAPTURE\n       cs-probe --feel --retail <ip:port> --ours <ip:port> --out DIR \
@@ -80,6 +81,7 @@ mod native {
         walk: bool,
         cmds: Vec<String>,
         cmd_gap: u64,
+        plain: bool,
     }
 
     fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -90,6 +92,7 @@ mod native {
         let mut walk = false;
         let mut cmds = Vec::new();
         let mut cmd_gap = DEFAULT_CMD_GAP;
+        let mut plain = false;
         while let Some(arg) = args.next() {
             let mut value = || args.next().ok_or(format!("{arg} needs a value"));
             match arg.as_str() {
@@ -111,6 +114,7 @@ mod native {
                 }
                 "--capture" => capture = Some(PathBuf::from(value()?)),
                 "--walk" => walk = true,
+                "--plain" => plain = true,
                 "--cmd" => {
                     let v = value()?;
                     if v.is_empty() || v.len() > MAX_CMD_LEN {
@@ -137,6 +141,7 @@ mod native {
             walk,
             cmds,
             cmd_gap,
+            plain,
         })
     }
 
@@ -537,6 +542,8 @@ mod native {
         let mut pending_cmds: VecDeque<String> = args.cmds.iter().cloned().collect();
         // Datagrams the server had sent when the last command went out (or the probe got in game).
         let mut cmd_baseline = 0;
+        let mut check = cs_probe::plain::PlainCheck::default();
+        let mut problems = 0;
         probe.connect();
         loop {
             let now = clock.now();
@@ -544,6 +551,18 @@ mod native {
                 break;
             }
             probe.pump(now);
+            if args.plain {
+                for msg in probe.messages() {
+                    if let Some(line) = cs_probe::plain::shown(msg) {
+                        println!("{now:.3}s: {line:?}");
+                    }
+                    if let Some(why) = check.problem(msg) {
+                        println!("{now:.3}s: NOT READABLE: {why}");
+                        problems += 1;
+                    }
+                }
+                probe.clear_messages();
+            }
             match probe.state() {
                 ProbeState::InGame => {
                     if !reached_in_game {
@@ -599,7 +618,7 @@ mod native {
             eprintln!("capture failed: {e}");
             return Ok(ExitCode::FAILURE);
         }
-        Ok(if reached_in_game {
+        Ok(if reached_in_game && problems == 0 {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE

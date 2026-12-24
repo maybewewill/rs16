@@ -701,6 +701,10 @@ mod tests {
         };
         let enc_m = manifest.encode().expect("fits usermsg limit");
         assert!(enc_m.len() <= 255);
+        let mut longest = manifest.clone();
+        longest.entry.id = "a".repeat(48);
+        longest.entry.version = "1".repeat(24);
+        assert!(longest.encode().unwrap().len() <= 192);
         assert_eq!(ModManifestPacket::decode(&enc_m), Some(manifest));
 
         let chunk = ModChunkPacket {

@@ -413,6 +413,9 @@ func rawScreenFade(slot int32, durationSec, holdSec float32, flags, rgba int32) 
 //go:wasmimport cs16_mod screen_shake
 func rawScreenShake(slot int32, amplitude, durationSec, frequency float32) int32
 
+//go:wasmimport cs16_mod plain_hud
+func rawPlainHUD(slot, channel int32, x, y float32, rgb int32, ptr unsafe.Pointer, length int32) int32
+
 //go:wasmimport cs16_mod bar_time
 func rawBarTime(slot, seconds int32) int32
 

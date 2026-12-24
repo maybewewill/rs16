@@ -2795,6 +2795,17 @@ fn build_api_groups(py: &PyStubInfo) -> Vec<ApiGroupDoc> {
                 m(
                     "hud",
                     "Player",
+                    "plain_hud",
+                    "messages",
+                    "player.plain_hud(text, x=0.02, y=0.3, rgb=..., channel=4)",
+                    "p.plain_hud(host, channel, [x, y], rgb, text)",
+                    "p.plain_hud(channel, x, y, col, text)",
+                    "p.PlainHUD(channel, x, y, col, text)",
+                    "Status line for original clients only: the text of a box that a client mod draws.",
+                ),
+                m(
+                    "hud",
+                    "Player",
                     "bar_time",
                     "messages",
                     "player.bar_time(seconds: int)",

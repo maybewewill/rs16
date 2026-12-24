@@ -11,43 +11,35 @@ pub use cs_mod_api::services::{ManagedMenu, MenuManager, MenuSelectOutcome, Rend
 /// HLSDK `ShowMenu` 175-byte safety ceiling so 255-byte usermsg limit is never exceeded).
 const MAX_SHOW_MENU_CHUNK_BYTES: usize = 175;
 
-/// Emits a [`RenderedMenu`] to its target slot using authentic GoldSrc multi-part `ShowMenu`
-/// packets when the body exceeds 175 bytes.
+/// Emits a [`RenderedMenu`] to its target slot.
 pub fn send_rendered_menu(eng: &mut EngineApi<'_>, rendered: &RenderedMenu) {
-    let text = rendered.text.as_str();
-    if text.len() <= MAX_SHOW_MENU_CHUNK_BYTES {
-        let _ = eng.send_usermsg(
-            MsgDest::One(rendered.slot),
-            &CsUserMsg::ShowMenu {
-                keys_bitmask: rendered.keys_bitmask,
-                display_time: rendered.time_sec,
-                multipart: false,
-                text: text.to_string(),
-            },
-        );
-        return;
-    }
+    send_menu_text(
+        eng,
+        rendered.slot,
+        rendered.keys_bitmask,
+        rendered.time_sec,
+        &rendered.text,
+    );
+}
 
-    let mut start = 0usize;
-    while start < text.len() {
-        let mut end = (start + MAX_SHOW_MENU_CHUNK_BYTES).min(text.len());
-        while end > start && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        if end == start {
-            break;
-        }
-        let multipart = end < text.len();
+/// Sends a menu as `ShowMenu`: a longer text goes in parts, all but the last marked `multipart`.
+pub fn send_menu_text(eng: &mut EngineApi<'_>, slot: u8, keys: u16, time_sec: i8, text: &str) {
+    let mut rest = text;
+    loop {
+        let (part, next) = rest.split_at(rest.floor_char_boundary(MAX_SHOW_MENU_CHUNK_BYTES));
         let _ = eng.send_usermsg(
-            MsgDest::One(rendered.slot),
+            MsgDest::One(slot),
             &CsUserMsg::ShowMenu {
-                keys_bitmask: rendered.keys_bitmask,
-                display_time: rendered.time_sec,
-                multipart,
-                text: text[start..end].to_string(),
+                keys_bitmask: keys,
+                display_time: time_sec,
+                multipart: !next.is_empty(),
+                text: part.to_string(),
             },
         );
-        start = end;
+        rest = next;
+        if rest.is_empty() {
+            return;
+        }
     }
 }
 

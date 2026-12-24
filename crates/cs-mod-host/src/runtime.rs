@@ -11,8 +11,8 @@ use cs_mod_api::services::{
 use cs_mod_api::{
     ArmorKind, BarTimeSpec, DhudMessageSpec, HOST_MODULE, HookAction, HookId, HookPhase,
     HttpPostJsonSpec, HudDrawCmd, HudMessageSpec, MenuCreateSpec, MenuDisplaySpec, MenuItemSpec,
-    Permission, Permissions, RpcEmitEventSpec, RpcValue, ScreenFadeSpec, ScreenShakeSpec,
-    ShowMotdSpec, TeamKind, VfxOp,
+    Permission, Permissions, PlainHudSpec, RpcEmitEventSpec, RpcValue, ScreenFadeSpec,
+    ScreenShakeSpec, ShowMotdSpec, TeamKind, VfxOp,
 };
 use thiserror::Error;
 use tracing::info;
@@ -3204,6 +3204,39 @@ fn register_v2_vfx_and_ui_natives(linker: &mut Linker<HostCallState>) -> Result<
                     duration_sec: duration_sec.max(0.0),
                     frequency: frequency.max(0.0),
                 }));
+            0
+        },
+    )?;
+
+    linker.func_wrap(
+        HOST_MODULE,
+        "plain_hud",
+        |mut caller: Caller<'_, HostCallState>,
+         slot: i32,
+         channel: i32,
+         x: f32,
+         y: f32,
+         rgb: i32,
+         ptr: i32,
+         len: i32|
+         -> i32 {
+            if !caller.data().has_perm(Permission::Messages) || !x.is_finite() || !y.is_finite() {
+                return -1;
+            }
+            let (Ok(slot), channel @ 1..=4) = (u8::try_from(slot), channel) else {
+                return -1;
+            };
+            let Some(text) = read_guest_str(&caller, ptr, len) else {
+                return -1;
+            };
+            caller.data_mut().ops.push(EngineOp::PlainHud(PlainHudSpec {
+                slot,
+                channel: channel as u8,
+                x,
+                y,
+                rgb: rgb_u24(rgb),
+                text,
+            }));
             0
         },
     )?;

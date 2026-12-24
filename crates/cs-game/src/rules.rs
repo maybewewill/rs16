@@ -2045,7 +2045,7 @@ pub(crate) fn go_to_intermission(g: &mut GameState, eng: &mut EngineApi<'_>) {
         g.num_terrorist_wins as i16, g.rules.num_terrorist
     ));
     // Only a career match also sends `MATCH` messages and runs `setpause`; there is no unpause.
-    eng.send(MsgDest::All, &[svc::INTERMISSION]);
+    eng.send_engine_message(MsgDest::All, svc::INTERMISSION, &[]);
     let chat_time = clamp_chat_time(eng);
     let now = eng.time();
     g.rules.intermission_end_time = now + f64::from(chat_time);

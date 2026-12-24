@@ -163,6 +163,20 @@ impl CVarFlags {
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
     }
+
+    /// The bits that are GoldSrc's own `FCVAR_*` (`ARCHIVE` to `NOEXTRAWHITESPACE`).
+    const FCVAR: u32 = (1 << 10) - 1;
+
+    /// The flags as the `FCVAR_*` number game code and plugins use.
+    pub const fn fcvar(self) -> i32 {
+        (self.0 & Self::FCVAR) as i32
+    }
+
+    /// The same flags with the `FCVAR_*` part replaced; other bits of `bits` are ignored.
+    #[must_use]
+    pub const fn with_fcvar(self, bits: i32) -> Self {
+        Self(self.0 & !Self::FCVAR | bits as u32 & Self::FCVAR)
+    }
 }
 
 impl BitOr for CVarFlags {
@@ -1017,6 +1031,14 @@ impl CVarRegistry {
                 description: description.to_string(),
             },
         );
+    }
+
+    /// Replaces the `FCVAR_*` flags of a cvar.
+    pub fn set_fcvar_flags(&mut self, name: &str, bits: i32) {
+        if let Some(cvar) = self.vars.get_mut(&name.to_ascii_lowercase()) {
+            cvar.flags = cvar.flags.with_fcvar(bits);
+            self.version = next_version();
+        }
     }
 
     pub fn get(&self, name: &str) -> Option<&CVar> {

@@ -6,20 +6,57 @@
 //! `CPlugin.cpp`).
 
 pub mod amxxfile;
-pub mod containers;
+mod camera;
+mod chat;
+mod client_cvars;
+mod clients;
+mod commands;
+mod containers;
+mod cstrike;
+mod csx;
+mod cvars;
+mod debug;
+mod engine;
+mod entvars;
+mod events;
 pub mod fakemeta;
+mod files;
+mod format;
+mod forwards;
+mod globals;
+mod hashes;
+mod hud;
+mod json;
+mod lifecycle;
+mod logevents;
+mod menus;
 pub mod messages;
 pub mod natives;
 pub mod natives_modules;
+mod pdata;
+mod players;
+mod plugins;
+mod regex;
 pub mod runtime;
+mod shared;
+mod sorting;
+mod strings;
+mod structs;
+pub mod table;
+mod tasks;
+mod textparse;
 pub mod vm;
 
 pub use amxxfile::AmxError;
+pub use fakemeta::fm_forward::{FM_EMIT_SOUND, FM_SET_MODEL};
 pub use fakemeta::{FMRES_HANDLED, FMRES_IGNORED, FMRES_OVERRIDE, FMRES_SUPERCEDE};
+pub use files::AmxxFs;
+pub use forwards::StructForwards;
 pub use messages::{
     ARG_ANGLE, ARG_BYTE, ARG_CHAR, ARG_COORD, ARG_ENTITY, ARG_LONG, ARG_SHORT, ARG_STRING,
     AmxxMsgArg, BLOCK_NOT, BLOCK_ONCE, BLOCK_SET, MSG_ALL, MSG_BROADCAST, MSG_INIT, MSG_ONE,
     MSG_ONE_UNRELIABLE, MSG_PAS, MSG_PAS_R, MSG_PVS, MSG_PVS_R, MSG_SPEC, PendingAmxxEvent,
+    is_own_message, message_number,
 };
 pub use natives::{
     AmxxCsHooks, AmxxExternalRpc, CMD_CID_BASE, CsxPlayerStats, HAM_HANDLED, HAM_IGNORED,

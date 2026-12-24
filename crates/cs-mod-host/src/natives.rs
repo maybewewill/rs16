@@ -7,8 +7,8 @@ use std::sync::Arc;
 use cs_mod_api::services::SharedPlatformServices;
 use cs_mod_api::{
     ArmorKind, BarTimeSpec, CustomWeaponSpec, DhudMessageSpec, HookId, HookPhase, HttpPostJsonSpec,
-    HudDrawCmd, HudMessageSpec, MenuDisplaySpec, Permission, Permissions, RpcEmitEventSpec,
-    RpcValue, ScreenFadeSpec, ScreenShakeSpec, ShowMotdSpec, TeamKind, VfxOp,
+    HudDrawCmd, HudMessageSpec, MenuDisplaySpec, Permission, Permissions, PlainHudSpec,
+    RpcEmitEventSpec, RpcValue, ScreenFadeSpec, ScreenShakeSpec, ShowMotdSpec, TeamKind, VfxOp,
 };
 use cs_pm::collision::{Hull, WorldCollision};
 use glam::Vec3;
@@ -69,7 +69,7 @@ pub struct EngineSnapshot {
     pub map_name: String,
     pub entities: BTreeMap<u16, EntitySnap>,
     pub clients: Vec<ClientSnap>,
-    pub cvars: BTreeMap<String, String>,
+    pub cvars: Arc<BTreeMap<String, String>>,
     pub collision: Option<Arc<WorldCollision>>,
     pub client_health: i32,
     pub client_armor: i32,
@@ -321,6 +321,7 @@ pub enum EngineOp {
     MenuDisplay(MenuDisplaySpec),
     HudMessage(HudMessageSpec),
     DhudMessage(DhudMessageSpec),
+    PlainHud(PlainHudSpec),
     ShowMotd(ShowMotdSpec),
     ScreenFade(ScreenFadeSpec),
     ScreenShake(ScreenShakeSpec),

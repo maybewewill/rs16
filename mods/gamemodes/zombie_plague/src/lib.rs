@@ -8,7 +8,8 @@
 //!   - **Golden AK-47** via declarative `CustomWeaponBuilder` (`register_custom_weapon`)
 //!   - **Frost Grenade** (`vfx::shockwave_ring` cyan freeze ring)
 //!   - **LaserMine** (`vfx::laser_beam` tripwire)
-//! - Auto-downloaded VGUI2 Biohazard client HUD (`zp_hud` custom usermsg).
+//! - Auto-downloaded VGUI2 Biohazard client HUD (`zp_hud` custom usermsg); original clients get
+//!   the same as a HUD text.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -112,6 +113,13 @@ fn send_zp_hud(host: &mut impl HostBridge, slot: u8, zombie: bool, ap: u32) {
         (clamped >> 8) as u8,
     ];
     host.send_custom_usermsg(Some(slot), "zp_hud", &payload);
+    let (side, rgb) = if zombie {
+        ("ZOMBIE", [80, 255, 80])
+    } else {
+        ("HUMAN", [96, 176, 255])
+    };
+    let text = format!("BIOHAZARD ZP\n{side} | AP: {ap} | /shop");
+    Player::new(slot).plain_hud(host, 4, [0.02, 0.3], rgb, &text);
 }
 
 fn infect_player(host: &mut impl HostBridge, slot: u8, attacker: Option<u8>) {
@@ -698,14 +706,15 @@ pub fn dispatch_menu(
                 "lasermine" => 10,
                 _ => return HookAction::Handled,
             };
-            let (ok, have) = {
+            let (ok, have, zombie) = {
                 let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+                let zombie = st.is_zombie[usize::from(slot)];
                 let cur = st.ammo_packs[usize::from(slot)];
                 if cur >= cost {
                     st.ammo_packs[usize::from(slot)] = cur - cost;
-                    (true, cur - cost)
+                    (true, cur - cost, zombie)
                 } else {
-                    (false, cur)
+                    (false, cur, zombie)
                 }
             };
             if !ok {
@@ -714,7 +723,7 @@ pub fn dispatch_menu(
                 p.say_tr(host, "ZP_NO_AP", &[("cost", &c_s), ("have", &h_s)]);
                 return HookAction::Handled;
             }
-            send_zp_hud(host, slot, false, have);
+            send_zp_hud(host, slot, zombie, have);
             match info.as_str() {
                 "golden_ak47" => {
                     p.give_custom_weapon(host, "golden_ak47");

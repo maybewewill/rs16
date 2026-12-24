@@ -564,19 +564,21 @@ fn parse_number(value: Option<&str>) -> Option<f64> {
     value?.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
-/// When the update after one due at `due` and sent at `now` is due: one `interval` after
-/// `due`, or after `now` when the client fell a whole interval behind, so it never bursts.
-fn next_due(due: f64, interval: f64, now: f64) -> f64 {
-    let next = due + interval;
-    if next <= now { now + interval } else { next }
-}
+/// How much too early an update may go, in seconds. The frames of HLDS are always a little longer
+/// than its tick; ours are exactly one tick long, where five frames of 0.01 s must be enough for
+/// 20 updates a second, whatever the rounding of their sum.
+const DUE_TOLERANCE: f64 = 1e-6;
+
+/// The bytes of the IP and UDP headers, which count against a client's `rate`.
+const UDP_HEADER_BYTES: usize = 28;
 
 /// When a client may be sent its next datagram, after one of `bytes` went to it at `now` with
 /// `rate` bytes per second: the datagram's transmission time added to the later of
-/// `clear_time` and `now`. Every datagram waits for the clear time, so the debt never exceeds
-/// one datagram's worth.
+/// `clear_time` and `now` (`Netchan_Transmit`, hw.dll `0x101dcc00`). Every datagram waits for
+/// the clear time, so the debt never exceeds one datagram's worth.
 pub(crate) fn advance_clear_time(clear_time: f64, now: f64, bytes: usize, rate: u32) -> f64 {
-    clear_time.max(now) + bytes as f64 / f64::from(rate.max(1))
+    let seconds = (bytes + UDP_HEADER_BYTES) as f64 / f64::from(rate.max(1));
+    clear_time.max(now) + f64::from(seconds as f32)
 }
 
 impl<G: GameDll> Server<G> {
@@ -607,12 +609,6 @@ impl<G: GameDll> Server<G> {
         clamp_rate(self.views[usize::from(slot)].userinfo.get("rate"), &cfg)
     }
 
-    /// Sends each connected client its datagram for this frame, if any. No datagram goes before
-    /// the client's clear time, and every one moves it (see [`advance_clear_time`]). An
-    /// `Active` client is sent only its due updates, which carry its pending reliable data; a
-    /// due update the rate holds back is choked: counted, and announced with `svc_choke` in the
-    /// next update sent. A client still signing on is sent one datagram per frame, so that the
-    /// packets it acknowledges let a lost reliable message be resent.
     /// Pre-filters dead, world, unmodelled, and non-client `EF_NODRAW` edicts once per server
     /// frame before iterating `0..max_clients`.
     fn prefilter_frame_edicts(&mut self) {
@@ -631,13 +627,54 @@ impl<G: GameDll> Server<G> {
         }
     }
 
+    /// Sends each connected client its datagram for this frame, if any (`SV_SendClientMessages`,
+    /// hw.dll `0x1020d7c0`). An `Active` client is due when a whole update interval has gone by
+    /// since its last datagram: a late one moves all that follow, so 30 updates a second asked
+    /// of a server of 100 frames a second are 25. A client still signing on is answered once per
+    /// datagram it sends. A client that is due stays so until its `rate` lets it be sent one
+    /// (see [`advance_clear_time`]); every frame it waits is counted, and announced with
+    /// `svc_choke` in the next update sent.
     pub(crate) fn send_client_frames(&mut self, net: &mut dyn PacketTransport) {
         self.send_client_frames_with_mode(net, true);
     }
 
+    /// Marks the clients due in this frame, and lets those wait that were not heard for
+    /// `sv_failuretime`.
+    fn mark_due_clients(&mut self) {
+        let now = self.real_time;
+        let failure_time = f64::from(self.cvars.get_f32("sv_failuretime"));
+        for index in 0..usize::from(self.cfg.max_clients) {
+            let every_frame = self.sends_every_frame(&self.clients[index]);
+            let client = &mut self.clients[index];
+            client.send_message |= every_frame
+                || client.state == ClientState::Active
+                    && self.frametime + now >= client.next_update_at - DUE_TOLERANCE;
+            client.send_message &= now - client.last_heard <= failure_time;
+        }
+    }
+
+    /// Whether the `rate` of `client` lets it be sent a datagram now (`Netchan_CanPacket`,
+    /// hw.dll `0x101db000`); nothing holds back the client of this process.
+    fn can_packet(&self, client: &Client) -> bool {
+        self.is_local(client) || self.real_time > client.clear_time
+    }
+
+    /// Whether `client` is the player of this process in a listen server.
+    fn is_local(&self, client: &Client) -> bool {
+        self.listen_frame && matches!(client.addr, Some(cs_transport::PeerAddr::Loopback(_)))
+    }
+
+    /// A datagram goes to `slot` in this frame: the next one is due a whole interval after it.
+    fn note_sent(&mut self, slot: u8) {
+        let next = self.frametime + self.real_time + self.client_update_interval(slot);
+        let client = &mut self.clients[usize::from(slot)];
+        client.send_message = false;
+        client.next_update_at = next;
+    }
+
     /// The client of this process is due in every frame of a listen server.
     fn sends_every_frame(&self, client: &Client) -> bool {
-        self.local_every_frame && matches!(client.addr, Some(cs_transport::PeerAddr::Loopback(_)))
+        self.local_every_frame && self.is_local(client)
     }
 
     /// Two-stage snapshot pipeline:
@@ -656,14 +693,12 @@ impl<G: GameDll> Server<G> {
         allow_parallel: bool,
     ) {
         let max_clients = self.cfg.max_clients;
-        let any_due_active = (0..usize::from(max_clients)).any(|index| {
-            let client = &self.clients[index];
-            !client.is_free()
-                && !client.fake
+        self.mark_due_clients();
+        let any_due_active = self.clients.iter().any(|client| {
+            !client.fake
                 && client.state == ClientState::Active
-                && (self.sends_every_frame(client)
-                    || self.real_time >= client.next_update_at
-                        && self.real_time >= client.clear_time)
+                && client.send_message
+                && self.can_packet(client)
         });
         if any_due_active {
             self.prefilter_frame_edicts();
@@ -680,21 +715,20 @@ impl<G: GameDll> Server<G> {
                 works.push(SlotWork::None);
                 continue;
             }
-            let every_frame = self.sends_every_frame(client);
-            let can_send = every_frame || self.real_time >= client.clear_time;
-            if client.state != ClientState::Active {
+            let (due, can_send) = (client.send_message, self.can_packet(client));
+            let active = client.state == ClientState::Active;
+            if !active {
                 // A client that is not in the game is sent no events, and keeps none.
                 self.outbox.events[index].clear();
-                if can_send {
-                    let packet = self.build_signon_packet(slot);
-                    let rate = self.client_rate(slot);
-                    works.push(SlotWork::Signon { rate, packet });
-                } else {
-                    works.push(SlotWork::None);
-                }
-            } else if !every_frame && self.real_time < client.next_update_at {
+            }
+            if !due {
                 works.push(SlotWork::None);
-            } else if can_send {
+            } else if !can_send {
+                let client = &mut self.clients[index];
+                client.choke_count = client.choke_count.saturating_add(1);
+                works.push(SlotWork::None);
+            } else if active {
+                self.note_sent(slot);
                 match self.capture_client_frame_job(slot) {
                     Some(job) => works.push(SlotWork::Active {
                         job: Box::new(job),
@@ -703,8 +737,10 @@ impl<G: GameDll> Server<G> {
                     None => works.push(SlotWork::None),
                 }
             } else {
-                self.choke_update(slot);
-                works.push(SlotWork::None);
+                self.note_sent(slot);
+                let packet = self.build_signon_packet(slot);
+                let rate = self.client_rate(slot);
+                works.push(SlotWork::Signon { rate, packet });
             }
         }
 
@@ -828,15 +864,6 @@ impl<G: GameDll> Server<G> {
         }
     }
 
-    /// Skips the due update of `slot`: its due time advances as if it had been sent.
-    fn choke_update(&mut self, slot: u8) {
-        let index = usize::from(slot);
-        let interval = self.client_update_interval(slot);
-        let client = &mut self.clients[index];
-        client.next_update_at = next_due(client.next_update_at, interval, self.real_time);
-        client.choke_count = client.choke_count.saturating_add(1);
-    }
-
     /// The datagram of a client still signing on: its pending reliable data, if any. Unreliable
     /// messages queued since its `spawn` wait for its first update.
     fn build_signon_packet(&mut self, slot: u8) -> Vec<u8> {
@@ -853,10 +880,6 @@ impl<G: GameDll> Server<G> {
     /// Stage 2 encoding. Returns `None` if the game dropped the client meanwhile.
     fn capture_client_frame_job(&mut self, slot: u8) -> Option<ClientFrameJob> {
         let index = usize::from(slot);
-        let interval = self.client_update_interval(slot);
-        let client = &mut self.clients[index];
-        client.next_update_at = next_due(client.next_update_at, interval, self.real_time);
-
         // `SV_SendClientDatagram`: `svc_time`, then `SV_WriteClientdataToMessage`: the choke
         // byte and the forced view first, and only then the game is asked for the client data.
         let mut header_payload = MsgWriter::new();
@@ -1243,41 +1266,31 @@ mod tests {
     }
 
     #[test]
-    fn next_due_advances_by_interval_and_never_bursts() {
-        let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
-        // Sent a little late: the next update keeps the schedule.
-        assert!(close(next_due(1.0, 0.1, 1.01), 1.1));
-        // More than one interval behind: the schedule restarts from now.
-        assert!(close(next_due(0.0, 0.1, 2.0), 2.1));
-        assert!(close(next_due(1.0, 0.1, 1.1), 1.2));
-    }
-
-    #[test]
     fn clear_time_advances_by_transmission_time() {
-        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
-        // Idle client: counted from now.
-        assert!(close(advance_clear_time(0.0, 5.0, 500, 1000), 5.5));
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        // Idle client: counted from now, with the 28 bytes of the headers below ours.
+        assert!(close(advance_clear_time(0.0, 5.0, 472, 1000), 5.5));
         // Still busy: counted from the clear time.
-        assert!(close(advance_clear_time(5.5, 5.2, 200, 1000), 5.7));
+        assert!(close(advance_clear_time(5.5, 5.2, 172, 1000), 5.7));
         // No cap: a large datagram owes its whole transmission time.
-        assert!(close(advance_clear_time(0.0, 5.0, 4010, 1000), 9.01));
+        assert!(close(advance_clear_time(0.0, 5.0, 3982, 1000), 9.01));
     }
 
     #[test]
     fn clear_time_handles_hostile_inputs() {
         let cfg = ServerConfig::default();
-        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
         let min = clamp_rate(Some("0"), &cfg);
         let max = clamp_rate(Some("1e30"), &cfg);
         assert_eq!((min, max), (cfg.min_rate, cfg.max_rate));
-        assert!(close(advance_clear_time(0.0, 1.0, 1000, min), 2.0));
-        assert!(close(advance_clear_time(0.0, 1.0, 4000, max), 1.04));
-        // A zero-byte datagram costs nothing.
-        assert!(close(advance_clear_time(0.0, 1.0, 0, min), 1.0));
-        assert!(close(advance_clear_time(1.3, 1.0, 0, min), 1.3));
+        assert!(close(advance_clear_time(0.0, 1.0, 972, min), 2.0));
+        assert!(close(advance_clear_time(0.0, 1.0, 3972, max), 1.04));
+        // A zero-byte datagram costs its headers.
+        assert!(close(advance_clear_time(0.0, 1.0, 0, min), 1.028));
+        assert!(close(advance_clear_time(1.3, 1.0, 0, min), 1.328));
         // `now` earlier than the clear time: counted from the clear time.
-        assert!(close(advance_clear_time(1.5, 1.0, 100, min), 1.6));
-        assert!(close(advance_clear_time(3.0, 1.0, 100, min), 3.1));
+        assert!(close(advance_clear_time(1.5, 1.0, 72, min), 1.6));
+        assert!(close(advance_clear_time(3.0, 1.0, 72, min), 3.1));
         // A zero rate (not reachable through clamp_rate) does not divide by zero.
         assert!(advance_clear_time(0.0, 1.0, 10, 0).is_finite());
     }
@@ -1537,6 +1550,11 @@ mod tests {
         server.game.tick = tick;
         server.real_time = 1.0 + f64::from(tick) * 0.1;
         server.sv_time = 1.0 + f64::from(tick) * 0.1;
+        // Every client was heard just now, and the one still signing on waits for its answer.
+        for client in &mut server.clients {
+            client.last_heard = server.real_time;
+        }
+        server.clients[8].send_message = true;
         for slot in 0..8u8 {
             let idx = usize::from(slot);
             if tick > 0 {

@@ -8,7 +8,7 @@ use std::rc::Rc;
 use cs_amxx::amxxfile::build_test_amxx_plugin;
 use cs_amxx::natives::{
     AmxxCsHooks, HAM_IGNORED, HAM_SUPERCEDE, HamFunction, PLUGIN_CONTINUE, PLUGIN_HANDLED,
-    PRINT_CENTER, PRINT_CHAT, PRINT_CONSOLE, ev_const, pev_const,
+    PRINT_CENTER, PRINT_CHAT, PRINT_CONSOLE,
 };
 use cs_amxx::vm::op::*;
 use cs_amxx::{AmxxGame, AmxxRuntime, NoCsHooks};
@@ -213,7 +213,14 @@ impl AmxxCsHooks for MockCsGame {
     fn get_user_team(&self, slot: u8) -> i32 {
         self.team[usize::from(slot)]
     }
-    fn set_user_team(&mut self, slot: u8, _eng: &mut EngineApi<'_>, team: i32) {
+    fn set_user_team(
+        &mut self,
+        slot: u8,
+        _eng: &mut EngineApi<'_>,
+        team: i32,
+        _model: i32,
+        _tell: bool,
+    ) {
         self.team[usize::from(slot)] = team;
     }
     fn get_user_deaths(&self, slot: u8) -> i32 {
@@ -521,7 +528,8 @@ fn lifecycle_forwards_cvars_and_server_cmd_draining() {
         "de_inferno"
     );
 
-    // Check `server_cmd("sv_gravity 250")` drained into engine CVarRegistry!
+    // `server_cmd` waits for the console, which runs it when the next frame starts.
+    server.frame(&mut NullTransport, 0.01);
     assert_eq!(
         server.console_command("sv_gravity"),
         ConsoleOutcome::Output("\"sv_gravity\" is \"250\"\n".to_string())
@@ -536,7 +544,11 @@ fn lifecycle_forwards_cvars_and_server_cmd_draining() {
     let ConsoleOutcome::Output(cvars_out) = server.console_command("amxx cvars") else {
         panic!("expected output");
     };
-    assert!(cvars_out.contains("amx_custom_cvar = \"99\""));
+    let row = cvars_out.lines().find(|l| l.contains("amx_custom_cvar"));
+    assert!(
+        row.is_some_and(|l| l.split_whitespace().any(|w| w == "99")),
+        "{cvars_out}"
+    );
 
     // Check `register_srvcmd`
     assert_eq!(
@@ -896,13 +908,13 @@ fn cstrike_fun_engine_fakemeta_and_player_query_natives() {
     c.call_native("set_user_godmode", &[Arg::Const(1), Arg::Const(1)]);
 
     // Fakemeta pev / set_pev on player 1 & entity 9 (arg 0 is entity index!):
-    c.call_native("pev", &[Arg::Const(1), Arg::Const(pev_const::PEV_HEALTH)]);
+    c.call_native("pev", &[Arg::Const(1), Arg::Const(41 /* pev_health */)]);
     c.store_pri(got_pev_hp);
     c.call_native(
         "set_pev",
         &[
             Arg::Param(0),
-            Arg::Const(pev_const::PEV_CLASSNAME),
+            Arg::Const(1 /* pev_classname */),
             Arg::Const(s_classname as i32),
         ],
     );
@@ -910,7 +922,7 @@ fn cstrike_fun_engine_fakemeta_and_player_query_natives() {
         "set_pev",
         &[
             Arg::Param(0),
-            Arg::Const(pev_const::PEV_ORIGIN),
+            Arg::Const(118 /* pev_origin */),
             Arg::Const(vec_in as i32),
         ],
     );
@@ -920,33 +932,33 @@ fn cstrike_fun_engine_fakemeta_and_player_query_natives() {
         "entity_set_int",
         &[
             Arg::Param(0),
-            Arg::Const(ev_const::EV_INT_IUSER2),
+            Arg::Const(4 /* EV_INT_iuser2 */),
             Arg::Const(555),
         ],
     );
     c.call_native(
         "entity_get_int",
-        &[Arg::Param(0), Arg::Const(ev_const::EV_INT_IUSER2)],
+        &[Arg::Param(0), Arg::Const(4 /* EV_INT_iuser2 */)],
     );
     c.store_pri(got_ev_int);
     c.call_native(
         "entity_set_float",
         &[
             Arg::Param(0),
-            Arg::Const(ev_const::EV_FL_SCALE),
+            Arg::Const(28 /* EV_FL_scale */),
             Arg::Const(2.25f32.to_bits() as i32),
         ],
     );
     c.call_native(
         "entity_get_float",
-        &[Arg::Param(0), Arg::Const(ev_const::EV_FL_SCALE)],
+        &[Arg::Param(0), Arg::Const(28 /* EV_FL_scale */)],
     );
     c.store_pri(got_ev_fl);
     c.call_native(
         "entity_get_vector",
         &[
             Arg::Param(0),
-            Arg::Const(ev_const::EV_VEC_ORIGIN),
+            Arg::Const(0 /* EV_VEC_origin */),
             Arg::Const(vec_out as i32),
         ],
     );
@@ -954,7 +966,7 @@ fn cstrike_fun_engine_fakemeta_and_player_query_natives() {
         "entity_get_string",
         &[
             Arg::Param(0),
-            Arg::Const(ev_const::EV_SZ_CLASSNAME),
+            Arg::Const(0 /* EV_SZ_classname */),
             Arg::Const(sz_out as i32),
             Arg::Const(31),
         ],
@@ -1074,10 +1086,8 @@ fn cstrike_fun_engine_fakemeta_and_player_query_natives() {
     assert_eq!(vm.read_cell(got_armor as i32).unwrap(), 100);
     assert_eq!(vm.read_cell(armor_type_out as i32).unwrap(), 2);
     assert_eq!(vm.read_cell(got_deaths as i32).unwrap(), 7);
-    assert_eq!(
-        f32::from_bits(vm.read_cell(got_pev_hp as i32).unwrap() as u32),
-        150.0
-    );
+    // Without a variable for it, `pev` gives a float field as a whole number.
+    assert_eq!(vm.read_cell(got_pev_hp as i32).unwrap(), 150);
     assert_eq!(vm.read_cell(got_ev_int as i32).unwrap(), 555);
     assert_eq!(
         f32::from_bits(vm.read_cell(got_ev_fl as i32).unwrap() as u32),
@@ -1357,6 +1367,7 @@ fn gap_202_repeating_set_task_and_execute_forward_do_not_leak_heap() {
     let tick_count = d.add_cell(0);
     let fwd_count = d.add_cell(0);
     let fwd_handle = d.add_cell(0);
+    let fwd_kind = d.add_cell(2);
     let fwd_ret = d.add_cell(0);
 
     let mut c = CodeBuilder::new(&[
@@ -1391,7 +1402,11 @@ fn gap_202_repeating_set_task_and_execute_forward_do_not_leak_heap() {
     // CreateMultiForward("on_ping", ET_IGNORE=0, FP_STRING=2)
     c.call_native(
         "CreateMultiForward",
-        &[Arg::Const(s_fwd_name as i32), Arg::Const(0), Arg::Const(2)],
+        &[
+            Arg::Const(s_fwd_name as i32),
+            Arg::Const(0),
+            Arg::Const(fwd_kind as i32),
+        ],
     );
     c.store_pri(fwd_handle);
     c.ret_const(0);
@@ -1422,11 +1437,11 @@ fn gap_202_repeating_set_task_and_execute_forward_do_not_leak_heap() {
 
     let initial_hlw = server.game().game.runtime().plugins[0].vm.heap_low_water();
 
-    // Advance 1,000 repeating task ticks (~64 KiB array args + ~172 KiB forward string args
+    // AMXX looks at its tasks ten times a second. Advance 1,000 repeating task ticks (~64 KiB array args + ~172 KiB forward string args
     // against a 4 KiB AMX heap). Before GAP-202 fix this hit AmxError::OutOfMemory after ~50 ticks.
     let mut net = NullTransport;
     for i in 1..=1_000 {
-        server.frame(&mut net, 0.06 * f64::from(i));
+        server.frame(&mut net, 0.11 * f64::from(i));
     }
 
     let vm = &server.game().game.runtime().plugins[0].vm;
@@ -1509,7 +1524,8 @@ fn gap_246_op_float_round_modes_and_native_parity() {
         (-2.7, 3, -2),
         (2.5, 3, 2),
         (2.7, 3, 2),
-        (-2.5, 0, -3),
+        // `floor(x + 0.5)`, as `floatround` of amxmodx_mm.dll does it.
+        (-2.5, 0, -2),
         (-2.3, 0, -2),
         (-2.7, 0, -3),
         (2.5, 0, 3),

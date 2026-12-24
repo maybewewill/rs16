@@ -15,9 +15,7 @@
 
 use cs_amxx::amxxfile::build_test_amxx_plugin;
 use cs_amxx::fakemeta::eng_func;
-use cs_amxx::natives::{
-    HAM_IGNORED, HamFunction, PLUGIN_CONTINUE, PLUGIN_HANDLED, ev_const, pev_const,
-};
+use cs_amxx::natives::{HAM_IGNORED, HamFunction, PLUGIN_CONTINUE, PLUGIN_HANDLED};
 use cs_amxx::vm::op::*;
 use cs_amxx::{BLOCK_ONCE, encode_weapon_ent};
 use cs_assets::bsp::Entity;
@@ -73,6 +71,10 @@ impl DataBuilder {
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
 enum Arg {
+    // In the `...` part of a native's parameters the compiler passes addresses.
+    Ref(i32),
+    ParamRef(u32),
+    PriRef,
     Const(i32),
     Param(u32),
     Pri,
@@ -110,8 +112,19 @@ impl CodeBuilder {
 
     fn call_native(&mut self, name: &str, args: &[Arg]) {
         let idx = self.native_idx(name);
+        let mut heap = 0i32;
         for &arg in args.iter().rev() {
             match arg {
+                Arg::Ref(v) => {
+                    self.cells
+                        .extend([OP_CONST_PRI, v as u32, OP_HEAP, 4, OP_STOR_I, OP_PUSH_ALT]);
+                    heap += 4;
+                }
+                Arg::ParamRef(p) => self.cells.extend([OP_PUSH_ADR, 12 + p * 4]),
+                Arg::PriRef => {
+                    self.cells.extend([OP_HEAP, 4, OP_STOR_I, OP_PUSH_ALT]);
+                    heap += 4;
+                }
                 Arg::Const(v) => {
                     self.cells.push(OP_PUSH_C);
                     self.cells.push(v as u32);
@@ -138,6 +151,9 @@ impl CodeBuilder {
         self.cells.push(idx);
         self.cells.push(OP_STACK);
         self.cells.push(param_bytes + 4);
+        if heap > 0 {
+            self.cells.extend([OP_HEAP, -heap as u32]);
+        }
     }
 
     fn store_pri(&mut self, addr: u32) {
@@ -364,7 +380,7 @@ fn gap_203_live_register_event_deathmsg_curweapon_resethud_teaminfo() {
     code.store_pri(g_a1);
     code.call_native(
         "read_data",
-        &[Arg::Const(2), Arg::Const(buf_str as i32), Arg::Const(31)],
+        &[Arg::Const(2), Arg::Const(buf_str as i32), Arg::Ref(31)],
     );
     code.call_native(
         "server_print",
@@ -386,7 +402,7 @@ fn gap_203_live_register_event_deathmsg_curweapon_resethud_teaminfo() {
     code.store_pri(g_a3);
     code.call_native(
         "read_data",
-        &[Arg::Const(4), Arg::Const(buf_str as i32), Arg::Const(31)],
+        &[Arg::Const(4), Arg::Const(buf_str as i32), Arg::Ref(31)],
     );
     code.call_native(
         "cs_set_user_money",
@@ -415,10 +431,10 @@ fn gap_203_live_register_event_deathmsg_curweapon_resethud_teaminfo() {
         &[
             Arg::Const(HamFunction::TakeDamage as i32),
             Arg::Const(1),
-            Arg::Param(0),
-            Arg::Param(0),
-            Arg::Const(500.0f32.to_bits() as i32),
-            Arg::Const(0),
+            Arg::ParamRef(0),
+            Arg::ParamRef(0),
+            Arg::Ref(500.0f32.to_bits() as i32),
+            Arg::Ref(0),
         ],
     );
     code.ret_const(PLUGIN_HANDLED);
@@ -1047,11 +1063,11 @@ fn gap_203_live_ham_hooks_and_cstrike_natives() {
     code.cells.push(OP_LOAD_S_PRI);
     code.cells.push(12);
     code.store_pri(g_dep_w);
-    code.call_native("pev", &[Arg::Param(0), Arg::Const(pev_const::PEV_OWNER)]);
+    code.call_native("pev", &[Arg::Param(0), Arg::Const(18 /* pev_owner */)]);
     code.store_pri(g_dep_pev_own);
     code.call_native(
         "entity_get_edict",
-        &[Arg::Param(0), Arg::Const(ev_const::EV_ENT_OWNER)],
+        &[Arg::Param(0), Arg::Const(4 /* EV_ENT_owner */)],
     );
     code.store_pri(g_dep_ev_own);
     code.call_native("cs_get_weapon_id", &[Arg::Param(0)]);
@@ -1060,7 +1076,7 @@ fn gap_203_live_ham_hooks_and_cstrike_natives() {
         "entity_get_string",
         &[
             Arg::Param(0),
-            Arg::Const(ev_const::EV_SZ_CLASSNAME),
+            Arg::Const(0 /* EV_SZ_classname */),
             Arg::Const(buf_wpn_cls as i32),
             Arg::Const(31),
         ],
@@ -1147,7 +1163,7 @@ fn gap_203_live_ham_hooks_and_cstrike_natives() {
     );
     code.call_native(
         "engfunc",
-        &[Arg::Const(eng_func::CREATE_NAMED_ENTITY), Arg::Pri],
+        &[Arg::Const(eng_func::CREATE_NAMED_ENTITY), Arg::PriRef],
     );
     code.store_pri(g_ent);
     code.call_native("get_gametime", &[]);
@@ -1155,8 +1171,8 @@ fn gap_203_live_ham_hooks_and_cstrike_natives() {
         "set_pev",
         &[
             Arg::Mem(g_ent),
-            Arg::Const(pev_const::PEV_NEXTTHINK),
-            Arg::Pri,
+            Arg::Const(33 /* pev_nextthink */),
+            Arg::PriRef,
         ],
     );
     code.ret_const(PLUGIN_HANDLED);

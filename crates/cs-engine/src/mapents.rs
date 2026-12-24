@@ -322,7 +322,7 @@ impl<G: GameDll> Server<G> {
         let total = self.map.entities.len();
         let mut world_taken = false;
         for index in 0..total {
-            let Some(entry) = self.map.entities.get(index).and_then(prepare_entry) else {
+            let Some(mut entry) = self.map.entities.get(index).and_then(prepare_entry) else {
                 continue;
             };
             let is_world = !world_taken && entry.classname == "worldspawn";
@@ -339,6 +339,14 @@ impl<G: GameDll> Server<G> {
                 );
                 break;
             };
+            if !is_world {
+                if let Some(edict) = self.edicts.get_mut(id) {
+                    edict.vars.classname.clone_from(&entry.classname);
+                }
+                self.with_game(|game, eng| {
+                    game.map_entity_keys(eng, id, &entry.classname, &mut entry.keys);
+                });
+            }
             if let Some(edict) = self.edicts.get_mut(id) {
                 apply_keys(&mut edict.vars, &entry.keys);
             }

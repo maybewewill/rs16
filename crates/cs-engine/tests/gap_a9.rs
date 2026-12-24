@@ -748,7 +748,7 @@ fn impulse_204_is_a_full_update_without_the_games_command() {
             a.queue_cmd(GoldSrcUserCmd::default());
             a.send_stringcmd("fullupdate");
         }
-        h.step(&mut [&mut a, &mut b], 5);
+        h.step(&mut [&mut a, &mut b], 8);
         let mut slots: Vec<u8> = a
             .messages()
             .iter()

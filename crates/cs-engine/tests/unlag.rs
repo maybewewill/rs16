@@ -265,6 +265,8 @@ fn round(
 fn run(scn: &Scenario) -> Outcome {
     // On a real map the target runs from a spawn point, where there is room.
     let (mut h, lane) = harness(scn);
+    // The ping is made by holding the shooter's datagrams back; updates must go on meanwhile.
+    h.server.console_command("sv_failuretime 100");
     for &(name, value) in &scn.cvars {
         h.server
             .game_mut()

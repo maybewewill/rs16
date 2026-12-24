@@ -26,10 +26,11 @@ use cs_amxx::vm::op::*;
 use cs_amxx::{AmxxGame, AmxxRuntime};
 use cs_cvar::CVarRegistry;
 use cs_engine::{EdictId, EngineApi, FullPackCtx, GameDll, Server, ServerConfig, ServerMap};
-use cs_mod_api::services::{LANG_PLAYER, LANG_SERVER, mprop};
+use cs_mod_api::services::{LANG_SERVER, mprop};
 use cs_proto48::delta::{DeltaRegistry, GoldSrcClientData, GoldSrcEntityState, GoldSrcUserCmd};
 use cs_proto48::usermsg::UserMsgRegistry;
 use cs_transport::{PacketTransport, PeerAddr, TransportError};
+use glam::Vec3;
 
 struct DataBuilder {
     bytes: Vec<u8>,
@@ -208,7 +209,14 @@ impl AmxxCsHooks for MockHooksGame {
     fn get_user_team(&self, slot: u8) -> i32 {
         self.team[usize::from(slot)]
     }
-    fn set_user_team(&mut self, slot: u8, _eng: &mut EngineApi<'_>, team: i32) {
+    fn set_user_team(
+        &mut self,
+        slot: u8,
+        _eng: &mut EngineApi<'_>,
+        team: i32,
+        _model: i32,
+        _tell: bool,
+    ) {
         self.team[usize::from(slot)] = team;
     }
     fn get_user_deaths(&self, slot: u8) -> i32 {
@@ -281,8 +289,17 @@ impl AmxxCsHooks for SharedMock {
     fn get_user_team(&self, slot: u8) -> i32 {
         self.0.borrow().get_user_team(slot)
     }
-    fn set_user_team(&mut self, slot: u8, eng: &mut EngineApi<'_>, team: i32) {
-        self.0.borrow_mut().set_user_team(slot, eng, team);
+    fn set_user_team(
+        &mut self,
+        slot: u8,
+        eng: &mut EngineApi<'_>,
+        team: i32,
+        model: i32,
+        tell: bool,
+    ) {
+        self.0
+            .borrow_mut()
+            .set_user_team(slot, eng, team, model, tell);
     }
     fn get_user_deaths(&self, slot: u8) -> i32 {
         self.0.borrow().get_user_deaths(slot)
@@ -566,11 +583,6 @@ fn newmenus_pagination_menuselect_item_getinfo_and_player_menu_info() {
         &[Arg::Const(s_title as i32), Arg::Const(s_handler as i32)],
     );
     code.store_pri(g_menu);
-    code.call_native(
-        "menu_addtext",
-        &[Arg::Mem(g_menu), Arg::Const(s_text as i32)],
-    );
-    code.call_native("menu_addblank", &[Arg::Mem(g_menu)]);
     for (lbl, inf) in items {
         code.call_native(
             "menu_additem",
@@ -581,6 +593,11 @@ fn newmenus_pagination_menuselect_item_getinfo_and_player_menu_info() {
             ],
         );
     }
+    code.call_native(
+        "menu_addtext",
+        &[Arg::Mem(g_menu), Arg::Const(s_text as i32)],
+    );
+    code.call_native("menu_addblank", &[Arg::Mem(g_menu)]);
     code.call_native(
         "menu_setprop",
         &[
@@ -656,23 +673,19 @@ fn newmenus_pagination_menuselect_item_getinfo_and_player_menu_info() {
         // Page 0 -> Press 9 ("NextPage") to turn to page 1 (items 7..8)
         game.client_command(eng, 0, &["menuselect".into(), "9".into()]);
         // Verify player_menu_info now shows page 1
-        let info = game.runtime().services().lock().menus.player_menu_info(0);
-        assert_eq!(info, Some((1, 1)));
+        assert_eq!(game.runtime().state.open_menu(0), Some((0, 1)));
         // Press 2 on page 1 -> selects item index 8 ("Gun 8", "info_8")!
         game.client_command(eng, 0, &["menuselect".into(), "2".into()]);
         // Re-open and press 0 -> MENU_EXIT
         game.client_command(eng, 0, &["openmenu".into()]);
         game.client_command(eng, 0, &["menuselect".into(), "0".into()]);
-        assert_eq!(
-            game.runtime().services().lock().menus.player_menu_info(0),
-            None
-        );
+        assert_eq!(game.runtime().state.open_menu(0), None);
         game.client_command(eng, 0, &["destroymenu".into()]);
     });
 
     let prints = h.prints();
     assert!(
-        prints.iter().any(|p| p == "PMINFO:1:1:0"),
+        prints.iter().any(|p| p == "PMINFO:1:0:0"),
         "prints={prints:?}"
     );
     assert!(
@@ -705,7 +718,6 @@ fn lang_register_dictionary_lookup_and_percent_l_en_ru() {
     let g_p1 = data.add_cell(1);
     let g_p2 = data.add_cell(2);
     let g_srv = data.add_cell(LANG_SERVER);
-    let g_plr = data.add_cell(LANG_PLAYER);
 
     let mut code = CodeBuilder::new(&[
         "register_dictionary",
@@ -738,7 +750,7 @@ fn lang_register_dictionary_lookup_and_percent_l_en_ru() {
             Arg::Const(buf_lkp as i32),
             Arg::Const(63),
             Arg::Const(s_key as i32),
-            Arg::Const(1),
+            Arg::Const(g_p1 as i32),
         ],
     );
     code.call_native(
@@ -768,7 +780,7 @@ fn lang_register_dictionary_lookup_and_percent_l_en_ru() {
             Arg::Const(buf_lkp as i32),
             Arg::Const(63),
             Arg::Const(s_key as i32),
-            Arg::Const(LANG_SERVER),
+            Arg::Const(g_srv as i32),
         ],
     );
     code.call_native(
@@ -779,7 +791,6 @@ fn lang_register_dictionary_lookup_and_percent_l_en_ru() {
             Arg::Const(buf_lkp as i32),
         ],
     );
-    let _ = (g_srv, g_plr);
     code.ret_const(0);
 
     let mut rt = AmxxRuntime::new();
@@ -890,10 +901,10 @@ fn csx_forwards_and_leaderboard_backed_stats_and_nvault_full_lifecycle() {
         ],
     );
     code.store_pri(g_perm_ok);
-    // Prune timestamps 0..=100 (should prune k_temp, keeping permanent k_perm!)
+    // Everything with a timestamp goes, which the permanent k_perm does not have.
     code.call_native(
         "nvault_prune",
-        &[Arg::Mem(g_vh), Arg::Const(0), Arg::Const(100)],
+        &[Arg::Mem(g_vh), Arg::Const(0), Arg::Const(i32::MAX)],
     );
     code.store_pri(g_pruned);
     code.call_native(
@@ -1044,6 +1055,10 @@ fn expanded_hamsandwich_overrides_execute_ham_and_reapi_natives() {
     let s_cb_deploy = data.add_str("on_deploy");
     let s_cb_atk = data.add_str("on_atk");
     let s_cb_spawn = data.add_str("on_spawn_post");
+    let s_cb_trace = data.add_str("on_trace");
+    let dir = data.add_cell(0.0f32.to_bits() as i32);
+    data.add_cell(0.6f32.to_bits() as i32);
+    data.add_cell(0.8f32.to_bits() as i32);
     let s_fmt = data.add_str("MEM:%d|SPAWN_HOOK:%d");
     let g_mem = data.add_cell(0);
     let g_spawn_hits = data.add_cell(0);
@@ -1052,6 +1067,7 @@ fn expanded_hamsandwich_overrides_execute_ham_and_reapi_natives() {
         "RegisterHam",
         "SetHamParamFloat",
         "SetHamParamInteger",
+        "SetHamParamVector",
         "ExecuteHam",
         "ExecuteHamB",
         "rg_give_item",
@@ -1110,7 +1126,23 @@ fn expanded_hamsandwich_overrides_execute_ham_and_reapi_natives() {
             Arg::Const(1),
         ],
     );
+    code.call_native(
+        "RegisterHam",
+        &[
+            Arg::Const(HamFunction::TraceAttack as i32),
+            Arg::Const(s_player as i32),
+            Arg::Const(s_cb_trace as i32),
+            Arg::Const(0),
+        ],
+    );
     code.ret_const(0);
+
+    code.begin_public("on_trace");
+    code.call_native(
+        "SetHamParamVector",
+        &[Arg::Const(4), Arg::Const(dir as i32)],
+    );
+    code.ret_const(HAM_HANDLED);
 
     code.begin_public("on_dmg");
     code.call_native(
@@ -1216,6 +1248,19 @@ fn expanded_hamsandwich_overrides_execute_ham_and_reapi_natives() {
         assert_eq!(ret, HAM_HANDLED);
         assert_eq!(dmg, Some(25.0));
         assert_eq!(bits, Some(64));
+        let (mut damage, mut dir, mut bits) = (10.0, Vec3::X, 2);
+        rt.dispatch_ham_trace_attack(
+            eng,
+            inner,
+            1,
+            "player",
+            2,
+            &mut damage,
+            &mut dir,
+            &mut bits,
+            false,
+        );
+        assert_eq!((damage, dir, bits), (10.0, Vec3::new(0.0, 0.6, 0.8), 2));
         assert_eq!(
             rt.dispatch_ham_player_jump(eng, inner, 1, false),
             HAM_SUPERCEDE
@@ -1269,7 +1314,7 @@ fn dynamic_inter_plugin_natives_and_multi_forwards() {
         "format",
         "server_print",
     ]);
-    c0.begin_public("plugin_init");
+    c0.begin_public("plugin_natives");
     c0.call_native(
         "register_native",
         &[Arg::Const(s_nat as i32), Arg::Const(s_cb as i32)],
@@ -1327,6 +1372,8 @@ fn dynamic_inter_plugin_natives_and_multi_forwards() {
     let g_fwd_ret = d1.add_cell(0);
     let g_fwd_arg = d1.add_cell(55);
     let g_destroyed = d1.add_cell(0);
+    let g_cell = d1.add_cell(FP_CELL);
+    let g_string = d1.add_cell(FP_STRING);
     let s_fmt = d1.add_str("NAT:%d:%s|FWD:%d:%d");
 
     let mut c1 = CodeBuilder::new(&[
@@ -1352,8 +1399,8 @@ fn dynamic_inter_plugin_natives_and_multi_forwards() {
         &[
             Arg::Const(s_fwd_name as i32),
             Arg::Const(ET_CONTINUE),
-            Arg::Const(FP_CELL),
-            Arg::Const(FP_STRING),
+            Arg::Const(g_cell as i32),
+            Arg::Const(g_string as i32),
         ],
     );
     c1.store_pri(g_fwd);

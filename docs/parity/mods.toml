@@ -109,6 +109,11 @@ status = "tested"
 evidence = "crates/cs-mod-host/tests/unified_amxx_wasm.rs::unified_server_shares_menus_lang_admins_storage_and_bidirectional_rpc_between_amxx_and_wasm, unified_cs_game_runs_amxx_ham_reapi_csx_alongside_wasm_and_plugins_toml; crates/cs-amxx/tests/phase15_modules.rs::expanded_hamsandwich_overrides_execute_ham_and_reapi_natives, dynamic_inter_plugin_natives_and_multi_forwards, csx_forwards_and_leaderboard_backed_stats_and_nvault_full_lifecycle, newmenus_pagination_menuselect_item_getinfo_and_player_menu_info, lang_register_dictionary_lookup_and_percent_l_en_ru"
 
 [[item]]
+id = "mods_amxx_plugins_of_the_official_compiler"
+status = "tested"
+evidence = "crates/cs-mod-host/tests/sma_fixtures.rs::entities_players_and_forwards_work_as_plugins_expect"
+
+[[item]]
 id = "mods_python_zero_compile_runtime_and_autoreload"
 status = "tested"
 evidence = "crates/cs-mod-py/tests/py_runtime.rs::community_plugin_1_resetscore_en_and_ru, community_plugin_2_vip_system, community_plugin_3_afk_control, community_plugin_4_damager_and_parachute, community_plugin_5_antiflood_admanager, infinite_loop_halts_with_out_of_fuel_and_line_traceback_uncatchable, storage_preserved_across_hot_reload_and_discovery; crates/cs-mod-py/tests/server_host_py.rs::server_mod_host_python_rpc_and_autoreload_preserves_storage"
@@ -117,6 +122,11 @@ evidence = "crates/cs-mod-py/tests/py_runtime.rs::community_plugin_1_resetscore_
 id = "mods_polyglot_sdks_and_xtask_mod_cli"
 status = "tested"
 evidence = "crates/cs-mod-sdk/src/lib.rs::macros_and_sdk_builders_compile_and_scaffold_valid_manifest, wire_helpers_pack_and_parse_exact_host_formats; xtask/src/mod_cli.rs::tests::scaffold_generates_valid_manifests_and_ide_configs_for_all_languages, build_validates_python_and_packs_csmod_and_cpp_prebuilt_fallback"
+
+[[item]]
+id = "mods_shown_to_original_clients"
+status = "tested"
+evidence = "crates/cs-mod-py/tests/plain_client.rs::csdm_shows_its_box_as_a_text, zombie_plague_shows_its_box_as_a_text, gungame_shows_the_level_after_every_spawn, retakes_shows_menus_and_banners, multi_1v1_shows_the_match_and_the_table, semiclip_only_changes_who_blocks_whom, the_default_plugins_answer_in_messages_of_the_original_game; crates/cs-mod-host/src/screen.rs::tests::a_line_is_sent_when_it_changes_and_again_before_it_ends, the_menu_of_a_spawn_hook_waits_for_the_reset"
 
 [[item]]
 id = "mods_std_amxx_plus_community_and_gamemodes_suite"

@@ -4,12 +4,11 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use cs_cvar::parser::parse_commands;
 use cs_engine::{
     EdictId, EngineApi, FullPackCtx, GameDll, MsgDest, UserMsgIntercept, UserMsgInterceptor,
 };
 use cs_mod_api::RpcValue;
-use cs_mod_api::services::{MenuSelectOutcome, PluginRuntimeKind, SharedPlatformServices};
+use cs_mod_api::services::SharedPlatformServices;
 use cs_proto48::delta::{
     DeltaMarks, GoldSrcClientData, GoldSrcEntityState, GoldSrcUserCmd, GoldSrcWeaponData,
 };
@@ -18,16 +17,18 @@ use glam::Vec3;
 use tracing::warn;
 
 use crate::amxxfile::ParsedAmx;
-use crate::fakemeta::{FMRES_IGNORED, FMRES_SUPERCEDE, fm_forward};
+use crate::events::{Receiver, callbacks};
+use crate::fakemeta::{FMRES_SUPERCEDE, fm_forward};
 use crate::messages::{
     ActiveEventCtx, ActiveMessageCtx, AmxxMsgArg, BLOCK_ONCE, BLOCK_SET, MSG_ALL, MSG_ONE,
-    PendingAmxxEvent, cs_usermsg_to_args, event_matches, msg_dest_to_amxx, raw_usermsg_to_args,
+    MSG_ONE_UNRELIABLE, PendingAmxxEvent, cs_usermsg_to_args, is_own_message, message_number,
+    msg_dest_to_amxx, raw_usermsg_to_args,
 };
 use crate::natives::{
     AmxxCsHooks, AmxxExternalRpc, AmxxHostState, AmxxNativeDispatch, HAM_IGNORED, HAM_SUPERCEDE,
-    HamFunction, MENU_EXIT, PLUGIN_CONTINUE, PLUGIN_HANDLED, PluginMeta, PureRpcDispatch,
-    ScheduledTask, send_amxx_rendered_menu,
+    HamFunction, HamReturn, PLUGIN_CONTINUE, PLUGIN_HANDLED, PluginMeta, PureRpcDispatch,
 };
+use crate::plugins::{Arg, NativeFrame, Options, report_fault};
 use crate::vm::{AmxError, ExecEntry, PawnVm};
 
 /// Rolling per-plugin execution profiler (128-sample ring buffer for avg/p99 microseconds).
@@ -127,29 +128,29 @@ pub struct AmxxPluginResmon {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-struct PerfTimer(std::time::Instant);
+pub(crate) struct PerfTimer(std::time::Instant);
 
 #[cfg(not(target_arch = "wasm32"))]
 impl PerfTimer {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         Self(std::time::Instant::now())
     }
 
-    fn elapsed_us(&self) -> u64 {
+    pub(crate) fn elapsed_us(&self) -> u64 {
         self.0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-struct PerfTimer;
+pub(crate) struct PerfTimer;
 
 #[cfg(target_arch = "wasm32")]
 impl PerfTimer {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         Self
     }
 
-    fn elapsed_us(&self) -> u64 {
+    pub(crate) fn elapsed_us(&self) -> u64 {
         0
     }
 }
@@ -161,6 +162,8 @@ pub enum PluginStatus {
     Paused,
     Stopped,
     BadLoad(String),
+    /// `set_fail_state`.
+    Failed(String),
 }
 
 /// One loaded `.amxx` plugin instance with its [`PawnVm`], lifecycle status, and profiler.
@@ -170,12 +173,17 @@ pub struct AmxxPlugin {
     pub status: PluginStatus,
     pub vm: PawnVm,
     pub profiler: AmxxPluginProfiler,
+    pub(crate) options: Options,
     pub(crate) has_server_frame: bool,
     pub(crate) has_client_prethink: bool,
     pub(crate) has_client_postthink: bool,
     pub(crate) has_pfn_think: bool,
     pub(crate) has_pfn_touch: bool,
     pub(crate) has_pfn_spawn: bool,
+    /// It comes from `plugins.ini`, which is read again for every map.
+    pub(crate) listed: bool,
+    /// Libraries it asks for (`#pragma reqlib`), as they stand in the file.
+    pub(crate) required: Vec<String>,
 }
 
 impl AmxxPlugin {
@@ -195,24 +203,116 @@ impl AmxxPlugin {
             status: PluginStatus::Running,
             vm,
             profiler: AmxxPluginProfiler::default(),
+            options: Options::default(),
             has_server_frame,
             has_client_prethink,
             has_client_postthink,
             has_pfn_think,
             has_pfn_touch,
             has_pfn_spawn,
+            listed: false,
+            required: parsed
+                .tags
+                .into_iter()
+                .map(|t| t.name)
+                .filter(|t| t.starts_with("?r"))
+                .collect(),
         })
+    }
+
+    /// The place of a plugin whose file is not good.
+    pub(crate) fn not_loaded(name: impl Into<String>, error: String) -> Self {
+        Self {
+            name: name.into(),
+            status: PluginStatus::BadLoad(error),
+            vm: PawnVm::default(),
+            profiler: AmxxPluginProfiler::default(),
+            options: Options::default(),
+            has_server_frame: false,
+            has_client_prethink: false,
+            has_client_postthink: false,
+            has_pfn_think: false,
+            has_pfn_touch: false,
+            has_pfn_spawn: false,
+            listed: false,
+            required: Vec::new(),
+        }
     }
 
     pub fn is_running(&self) -> bool {
         self.status == PluginStatus::Running
     }
+
+    /// The word `amxx plugins` and `get_plugin` use.
+    pub(crate) fn status_word(&self) -> &'static str {
+        match self.status {
+            PluginStatus::Running if self.options.debug => "debug",
+            PluginStatus::Running => "running",
+            PluginStatus::Paused => "paused",
+            PluginStatus::Stopped => "stopped",
+            PluginStatus::BadLoad(_) => "bad load",
+            PluginStatus::Failed(_) => "error",
+        }
+    }
 }
 
-/// Safely executes `func_name` on `slots[plugin_idx]` while passing the remaining `slots` as
-/// peers so synchronous cross-plugin dynamic natives & multi-forwards work without deadlocks.
+/// How deep plugins may call each other. A call takes far more of the server's own stack than of
+/// the plugin's, so the plugin's stack check comes too late.
+const MAX_NESTED_CALLS: usize = 16;
+
+/// Runs a public function of `slots[idx]`. Its machine is out of its slot meanwhile; a native
+/// that calls other plugins puts it back for that time. A failure is logged here.
+fn invoke(
+    slots: &mut [AmxxPlugin],
+    state: &mut AmxxHostState,
+    idx: usize,
+    func_name: &str,
+    args: &[i32],
+    mut exec: impl FnMut(
+        &mut [AmxxPlugin],
+        &mut AmxxHostState,
+        &mut PawnVm,
+        ExecEntry,
+        &[i32],
+    ) -> Result<i32, AmxError>,
+) -> Result<Option<i32>, AmxError> {
+    let Some(plugin) = slots.get_mut(idx).filter(|p| p.is_running()) else {
+        return Ok(None);
+    };
+    let Some(func) = plugin.vm.find_public(func_name) else {
+        return Ok(None);
+    };
+    let mut vm = std::mem::take(&mut plugin.vm);
+    if state.calls.running.len() >= MAX_NESTED_CALLS {
+        let options = plugin.options;
+        let error = AmxError::StackErr;
+        report_fault(state, idx, options, &mut vm, &error, |_, _, _, _| None);
+        slots[idx].vm = vm;
+        return Err(error);
+    }
+    state.calls.running.push(idx);
+    let timer = PerfTimer::start();
+    let result = exec(slots, state, &mut vm, ExecEntry::Public(func), args);
+    let us = timer.elapsed_us();
+    let profiler = &mut slots[idx].profiler;
+    profiler.record_call(us, vm.last_steps());
+    if let Err(error) = &result {
+        if *error != AmxError::Exit(0) {
+            profiler.record_fault();
+        }
+        let options = slots[idx].options;
+        report_fault(state, idx, options, &mut vm, error, |state, vm, f, args| {
+            exec(slots, state, vm, ExecEntry::Public(f), args).ok()
+        });
+    }
+    state.calls.running.pop();
+    slots[idx].vm = vm;
+    result.map(Some)
+}
+
+/// Runs a public function with everything natives may need.
 pub(crate) fn invoke_plugin_in_slots(
-    slots: &mut [Option<AmxxPlugin>],
+    slots: &mut [AmxxPlugin],
     state: &mut AmxxHostState,
     plugin_idx: usize,
     eng: &mut EngineApi<'_>,
@@ -220,75 +320,48 @@ pub(crate) fn invoke_plugin_in_slots(
     func_name: &str,
     args: &[i32],
 ) -> Result<Option<i32>, AmxError> {
-    let Some(mut plugin) = slots.get_mut(plugin_idx).and_then(Option::take) else {
-        return Ok(None);
-    };
-    let result = if !plugin.is_running() {
-        Ok(None)
-    } else if let Some(pub_idx) = plugin.vm.find_public(func_name) {
-        let timer = PerfTimer::start();
-        let mut dispatch = AmxxNativeDispatch {
-            plugin_idx,
-            state,
-            eng,
-            hooks,
-            peers: slots,
-        };
-        let exec_res = plugin
-            .vm
-            .exec(ExecEntry::Public(pub_idx), args, &mut dispatch)
-            .map(Some);
-        plugin
-            .profiler
-            .record_call(timer.elapsed_us(), plugin.vm.last_steps());
-        if exec_res.is_err() {
-            plugin.profiler.record_fault();
-        }
-        exec_res
-    } else {
-        Ok(None)
-    };
-    slots[plugin_idx] = Some(plugin);
-    result
+    invoke(
+        slots,
+        state,
+        plugin_idx,
+        func_name,
+        args,
+        |peers, state, vm, entry, args| {
+            let mut dispatch = AmxxNativeDispatch {
+                plugin_idx,
+                state,
+                eng: &mut *eng,
+                hooks: &mut *hooks,
+                peers,
+            };
+            vm.exec(entry, args, &mut dispatch)
+        },
+    )
 }
 
-/// Executes `func_name` on `slots[plugin_idx]` with [`PureRpcDispatch`] (no live `EngineApi`
-/// borrow required), enabling synchronous WASM -> AMXX `rpc_call` inside `wasmi` imports.
+/// Runs a public function without the engine ([`PureRpcDispatch`]).
 pub(crate) fn invoke_plugin_pure_in_slots(
-    slots: &mut [Option<AmxxPlugin>],
+    slots: &mut [AmxxPlugin],
     state: &mut AmxxHostState,
     plugin_idx: usize,
     func_name: &str,
     args: &[i32],
 ) -> Result<Option<i32>, AmxError> {
-    let Some(mut plugin) = slots.get_mut(plugin_idx).and_then(Option::take) else {
-        return Ok(None);
-    };
-    let result = if !plugin.is_running() {
-        Ok(None)
-    } else if let Some(pub_idx) = plugin.vm.find_public(func_name) {
-        let timer = PerfTimer::start();
-        let mut dispatch = PureRpcDispatch {
-            plugin_idx,
-            state,
-            peers: slots,
-        };
-        let exec_res = plugin
-            .vm
-            .exec(ExecEntry::Public(pub_idx), args, &mut dispatch)
-            .map(Some);
-        plugin
-            .profiler
-            .record_call(timer.elapsed_us(), plugin.vm.last_steps());
-        if exec_res.is_err() {
-            plugin.profiler.record_fault();
-        }
-        exec_res
-    } else {
-        Ok(None)
-    };
-    slots[plugin_idx] = Some(plugin);
-    result
+    invoke(
+        slots,
+        state,
+        plugin_idx,
+        func_name,
+        args,
+        |peers, state, vm, entry, args| {
+            let mut dispatch = PureRpcDispatch {
+                plugin_idx,
+                state,
+                peers,
+            };
+            vm.exec(entry, args, &mut dispatch)
+        },
+    )
 }
 
 /// Coordinates all loaded `.amxx` plugins, timers, commands, forwards, Ham hooks, CSX stats,
@@ -297,6 +370,10 @@ pub(crate) fn invoke_plugin_pure_in_slots(
 pub struct AmxxRuntime {
     pub plugins: Vec<AmxxPlugin>,
     pub state: AmxxHostState,
+    /// The plugins are loaded for the map that runs.
+    pub(crate) map_started: bool,
+    /// The plugins come from a complete AMX Mod X folder.
+    pub(crate) install: bool,
 }
 
 impl AmxxRuntime {
@@ -308,6 +385,8 @@ impl AmxxRuntime {
         Self {
             plugins: Vec::new(),
             state: AmxxHostState::with_services(services),
+            map_started: false,
+            install: false,
         }
     }
 
@@ -435,74 +514,6 @@ impl AmxxRuntime {
             .collect()
     }
 
-    /// Populates standard AMXX public variables (`MaxClients`, `MapName`) and dispatches
-    /// `plugin_precache` while the engine precache tables are still unlocked.
-    pub fn on_server_activate_precache(
-        &mut self,
-        eng: &mut EngineApi<'_>,
-        hooks: &mut dyn AmxxCsHooks,
-    ) {
-        let max_clients = i32::from(eng.max_clients());
-        let map_name = eng.map_name().to_string();
-        for plugin in &mut self.plugins {
-            if !plugin.is_running() {
-                continue;
-            }
-            if let Some(addr) = plugin.vm.find_pubvar("MaxClients") {
-                let _ = plugin.vm.write_cell(addr, max_clients);
-            }
-            if let Some(addr) = plugin.vm.find_pubvar("MapName") {
-                let _ = plugin.vm.set_amx_string(addr, &map_name, 63);
-            }
-        }
-        self.dispatch_forward_all(eng, hooks, "plugin_precache", &[]);
-    }
-
-    /// Dispatches `plugin_init` and `plugin_cfg` after map entities & game activation.
-    pub fn on_server_activate_init(
-        &mut self,
-        eng: &mut EngineApi<'_>,
-        hooks: &mut dyn AmxxCsHooks,
-    ) {
-        self.dispatch_forward_all(eng, hooks, "plugin_init", &[]);
-        self.dispatch_forward_all(eng, hooks, "plugin_cfg", &[]);
-    }
-
-    /// Dispatches `plugin_end` and clears per-map registrations and scheduled tasks.
-    pub fn on_server_deactivate(&mut self, eng: &mut EngineApi<'_>, hooks: &mut dyn AmxxCsHooks) {
-        self.dispatch_forward_all(eng, hooks, "plugin_end", &[]);
-        self.state.tasks.clear();
-        self.state.clcmds.clear();
-        self.state.concmds.clear();
-        self.state.srvcmds.clear();
-        self.state.next_cmd_id = 1;
-        self.state.events.clear();
-        self.state.messages.clear();
-        self.state.next_msg_handle = 1;
-        self.state.msg_blocks.clear();
-        self.state.active_message = None;
-        self.state.active_event = None;
-        self.state.msg_builder = None;
-        self.state.ham_hooks.clear();
-        self.state.next_ham_handle = 1;
-        self.state.ham_param_overrides.clear();
-        self.state.ham_string_overrides.clear();
-        self.state.ham_vec_overrides.clear();
-        self.state.ham_return_override = None;
-        self.state.containers.clear();
-        self.state.fakemeta.clear_map_state();
-        self.state.classic_menu_ids.clear();
-        self.state.classic_menu_cmds.clear();
-        self.state.active_classic_menus.fill(None);
-        self.state.engine_thinks.clear();
-        self.state.engine_touches.clear();
-        self.state.pending_server_cmds.clear();
-        self.state.connected_slots.fill(false);
-        self.state.authorized_slots.fill(false);
-        self.state.silent_footsteps.fill(false);
-        self.state.last_attackers.fill((0, 0, 0));
-    }
-
     /// Executes a public function by name on one specific plugin index.
     pub fn call_public(
         &mut self,
@@ -515,18 +526,15 @@ impl AmxxRuntime {
         if plugin_idx >= self.plugins.len() {
             return Ok(None);
         }
-        let mut slots: Vec<Option<AmxxPlugin>> = self.plugins.drain(..).map(Some).collect();
-        let res = invoke_plugin_in_slots(
-            &mut slots,
+        invoke_plugin_in_slots(
+            &mut self.plugins,
             &mut self.state,
             plugin_idx,
             eng,
             hooks,
             func_name,
             args,
-        );
-        self.plugins = slots.into_iter().flatten().collect();
-        res
+        )
     }
 
     /// Synchronously invokes an AMXX `register_native` handler on `plugin_idx` from an external
@@ -544,14 +552,17 @@ impl AmxxRuntime {
             let mut svc = self.state.services.lock();
             svc.rpc.push_call_frame(args.to_vec());
         }
+        self.state.calls.frames.push(NativeFrame::from_bus());
         let rc = self
             .call_public(plugin_idx, eng, hooks, callback, &[-1, args.len() as i32])
             .ok()
-            .flatten()?;
+            .flatten();
+        self.state.calls.frames.pop();
         let popped = {
             let mut svc = self.state.services.lock();
             svc.rpc.pop_call_frame()
         };
+        let rc = rc?;
         // If the handler mutated a string param via `set_string`, return that string if changed!
         if let Some(frame) = popped {
             for (i, val) in frame.into_iter().enumerate() {
@@ -581,9 +592,9 @@ impl AmxxRuntime {
             let mut svc = self.state.services.lock();
             svc.rpc.push_call_frame(args.to_vec());
         }
-        let mut slots: Vec<Option<AmxxPlugin>> = self.plugins.drain(..).map(Some).collect();
+        self.state.calls.frames.push(NativeFrame::from_bus());
         let rc = invoke_plugin_pure_in_slots(
-            &mut slots,
+            &mut self.plugins,
             &mut self.state,
             plugin_idx,
             callback,
@@ -591,7 +602,7 @@ impl AmxxRuntime {
         )
         .ok()
         .flatten();
-        self.plugins = slots.into_iter().flatten().collect();
+        self.state.calls.frames.pop();
         let popped = {
             let mut svc = self.state.services.lock();
             svc.rpc.pop_call_frame()
@@ -663,151 +674,6 @@ impl AmxxRuntime {
         }
     }
 
-    /// Dispatches `client_connect(id)`; returns `Err(...)` if a plugin returns `>= PLUGIN_HANDLED`.
-    pub fn on_client_connect(
-        &mut self,
-        eng: &mut EngineApi<'_>,
-        hooks: &mut dyn AmxxCsHooks,
-        slot: u8,
-    ) -> Result<(), String> {
-        let player_id = i32::from(slot) + 1;
-        let ret = self.dispatch_forward_stop(eng, hooks, "client_connect", &[player_id]);
-        if ret >= PLUGIN_HANDLED {
-            Err("Rejected by AMX Mod X plugin".to_string())
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Dispatches `client_authorized(id, const authid[])` once per client connection.
-    pub fn on_client_authorized(
-        &mut self,
-        eng: &mut EngineApi<'_>,
-        hooks: &mut dyn AmxxCsHooks,
-        slot: u8,
-    ) {
-        let idx_slot = usize::from(slot);
-        if self
-            .state
-            .authorized_slots
-            .get(idx_slot)
-            .copied()
-            .unwrap_or(true)
-        {
-            return;
-        }
-        if let Some(flag) = self.state.authorized_slots.get_mut(idx_slot) {
-            *flag = true;
-        }
-        let player_id = i32::from(slot) + 1;
-        let authid = if eng.is_fake_client(slot) {
-            "BOT".to_string()
-        } else {
-            let raw = eng.client_auth_id(slot);
-            if raw.is_empty() {
-                "STEAM_ID_PENDING".to_string()
-            } else {
-                raw.to_string()
-            }
-        };
-        let count = self.plugins.len();
-        for idx in 0..count {
-            let Some(plugin) = self.plugins.get_mut(idx) else {
-                continue;
-            };
-            if !plugin.is_running() || plugin.vm.find_public("client_authorized").is_none() {
-                continue;
-            }
-            let heap_mark = plugin.vm.heap_mark();
-            let auth_addr = plugin.vm.allot_string(&authid).unwrap_or(0);
-            if let Err(err) = self.call_public(
-                idx,
-                eng,
-                hooks,
-                "client_authorized",
-                &[player_id, auth_addr],
-            ) {
-                warn!(
-                    plugin = %self.plugins[idx].name,
-                    error = %err,
-                    "AMXX client_authorized error"
-                );
-            }
-            if let Some(plugin) = self.plugins.get_mut(idx) {
-                plugin.vm.release_heap(heap_mark);
-            }
-        }
-    }
-
-    /// Marks `slot` connected, guarantees `client_authorized` ran, and dispatches
-    /// `client_putinserver(id)`.
-    pub fn on_client_put_in_server(
-        &mut self,
-        eng: &mut EngineApi<'_>,
-        hooks: &mut dyn AmxxCsHooks,
-        slot: u8,
-    ) {
-        if let Some(flag) = self.state.connected_slots.get_mut(usize::from(slot)) {
-            *flag = true;
-        }
-        self.on_client_authorized(eng, hooks, slot);
-        let player_id = i32::from(slot) + 1;
-        self.dispatch_forward_all(eng, hooks, "client_putinserver", &[player_id]);
-        let _ = self.dispatch_fm_forward(
-            eng,
-            hooks,
-            fm_forward::FM_CLIENT_PUT_IN_SERVER,
-            true,
-            &[player_id],
-        );
-    }
-
-    /// Dispatches `client_disconnect(id)` (and `client_disconnected`) and marks `slot` disconnected.
-    pub fn on_client_disconnect(
-        &mut self,
-        eng: &mut EngineApi<'_>,
-        hooks: &mut dyn AmxxCsHooks,
-        slot: u8,
-    ) {
-        let player_id = i32::from(slot) + 1;
-        self.dispatch_forward_all(eng, hooks, "client_disconnect", &[player_id]);
-        self.dispatch_forward_all(eng, hooks, "client_disconnected", &[player_id, 0, 0, 0]);
-        let _ = self.dispatch_fm_forward(
-            eng,
-            hooks,
-            fm_forward::FM_CLIENT_DISCONNECT,
-            false,
-            &[player_id],
-        );
-        let idx = usize::from(slot);
-        if let Some(flag) = self.state.connected_slots.get_mut(idx) {
-            *flag = false;
-        }
-        if let Some(flag) = self.state.authorized_slots.get_mut(idx) {
-            *flag = false;
-        }
-        if let Some(m) = self.state.active_classic_menus.get_mut(idx) {
-            *m = None;
-        }
-        if let Some(s) = self.state.silent_footsteps.get_mut(idx) {
-            *s = false;
-        }
-        if let Some(a) = self.state.last_attackers.get_mut(idx) {
-            *a = (0, 0, 0);
-        }
-    }
-
-    /// Dispatches `server_frame()` (`engine.inc`) and `FM_StartFrame` (Pre/Post).
-    pub fn dispatch_server_frame(&mut self, eng: &mut EngineApi<'_>, hooks: &mut dyn AmxxCsHooks) {
-        let _ = self.dispatch_fm_forward(eng, hooks, fm_forward::FM_START_FRAME, false, &[]);
-        for idx in 0..self.plugins.len() {
-            if self.plugins[idx].is_running() && self.plugins[idx].has_server_frame {
-                let _ = self.call_public(idx, eng, hooks, "server_frame", &[]);
-            }
-        }
-        let _ = self.dispatch_fm_forward(eng, hooks, fm_forward::FM_START_FRAME, true, &[]);
-    }
-
     /// Dispatches `Ham_Player_PreThink`, `FM_PlayerPreThink`, and (on Pre) `client_PreThink(id)`.
     /// Returns `HAM_SUPERCEDE` if a Pre hook requested supercede.
     pub fn dispatch_client_pre_think(
@@ -850,6 +716,8 @@ impl AmxxRuntime {
                     return HAM_SUPERCEDE;
                 }
             }
+        } else {
+            crate::camera::follow(&mut self.state, eng, slot);
         }
         ham_ret
     }
@@ -897,47 +765,6 @@ impl AmxxRuntime {
             }
         }
         ham_ret
-    }
-
-    /// Dispatches registered Fakemeta `register_forward(forward_type, cb, post)` hooks.
-    pub fn dispatch_fm_forward(
-        &mut self,
-        eng: &mut EngineApi<'_>,
-        hooks: &mut dyn AmxxCsHooks,
-        forward_type: i32,
-        post: bool,
-        args: &[i32],
-    ) -> i32 {
-        if self.state.fakemeta.forwards.is_empty() {
-            return FMRES_IGNORED;
-        }
-        let matching: Vec<(usize, String)> = self
-            .state
-            .fakemeta
-            .forwards
-            .iter()
-            .filter(|f| f.forward_type == forward_type && f.post == post)
-            .map(|f| (f.plugin_idx, f.callback.clone()))
-            .collect();
-        if matching.is_empty() {
-            return FMRES_IGNORED;
-        }
-        let mut highest = FMRES_IGNORED;
-        for (plugin_idx, callback) in matching {
-            match self.call_public(plugin_idx, eng, hooks, &callback, args) {
-                Ok(Some(ret)) => {
-                    highest = highest.max(ret);
-                    if !post && ret >= FMRES_SUPERCEDE {
-                        return FMRES_SUPERCEDE;
-                    }
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    warn!(plugin_idx, callback = %callback, error = %err, "FM forward error");
-                }
-            }
-        }
-        highest
     }
 
     /// Dispatches `engine.inc` `register_think`, `pfn_think`, and `FM_Think`.
@@ -1035,10 +862,13 @@ impl AmxxRuntime {
         &mut self,
         eng: &mut EngineApi<'_>,
         hooks: &mut dyn AmxxCsHooks,
-        ent_index: u16,
+        id: EdictId,
         post: bool,
     ) -> i32 {
-        let ent = i32::from(ent_index);
+        let ent = i32::from(id.index);
+        if !post && let Some(v) = eng.ent(id) {
+            self.state.map_classes.insert(v.classname.clone());
+        }
         let fm = self.dispatch_fm_forward(eng, hooks, fm_forward::FM_SPAWN, post, &[ent]);
         if !post && fm >= FMRES_SUPERCEDE {
             return HAM_SUPERCEDE;
@@ -1057,38 +887,57 @@ impl AmxxRuntime {
         HAM_IGNORED
     }
 
-    /// Dispatches `client_infochanged(id)`.
-    pub fn on_client_userinfo_changed(
+    /// `pfn_keyvalue` for the keys of a map entity: a plugin changes a pair or drops it. The key
+    /// that names the class is only shown.
+    pub fn dispatch_map_keys(
         &mut self,
         eng: &mut EngineApi<'_>,
         hooks: &mut dyn AmxxCsHooks,
-        slot: u8,
+        id: EdictId,
+        class: &str,
+        keys: &mut Vec<(String, String)>,
     ) {
-        let player_id = i32::from(slot) + 1;
-        self.dispatch_forward_all(eng, hooks, "client_infochanged", &[player_id]);
+        const NAME: &str = "pfn_keyvalue";
+        let asked = |p: &AmxxPlugin| p.is_running() && p.vm.find_public(NAME).is_some();
+        if !self.plugins.iter().any(asked) {
+            return;
+        }
+        for (key, value) in std::mem::take(keys) {
+            let names_class = key == "classname";
+            self.state.map_key = Some(crate::engine::MapKey {
+                class: class.to_string(),
+                key: key.clone(),
+                value: value.clone(),
+            });
+            let args = [i32::from(id.index)];
+            let dropped = self.dispatch_forward_stop(eng, hooks, NAME, &args) >= PLUGIN_HANDLED;
+            let shown = self.state.map_key.take();
+            if names_class {
+                keys.push((key, value));
+            } else if let Some(shown) = shown
+                && !dropped
+            {
+                keys.push((shown.key, shown.value));
+            }
+        }
     }
 
-    /// Invokes an AMXX `newmenus.inc` handler `public handler(id, menu, item)` directly (used by
-    /// unified `ModdedGame` after resolving `MenuManager::handle_menuselect`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn dispatch_amxx_menu_callback(
+    /// `CS_OnBuyAttempt` (`attempt`) and `CS_OnBuy`; `true`: a plugin stops it.
+    pub fn on_buy(
         &mut self,
         eng: &mut EngineApi<'_>,
         hooks: &mut dyn AmxxCsHooks,
-        plugin_idx: usize,
-        callback_name: &str,
         slot: u8,
-        menu_id: u32,
-        item_index: i32,
-    ) {
-        let player_id = i32::from(slot) + 1;
-        let _ = self.call_public(
-            plugin_idx,
-            eng,
-            hooks,
-            callback_name,
-            &[player_id, menu_id as i32, item_index],
-        );
+        item: i32,
+        attempt: bool,
+    ) -> bool {
+        let name = if attempt {
+            "CS_OnBuyAttempt"
+        } else {
+            "CS_OnBuy"
+        };
+        let args = [i32::from(slot) + 1, item];
+        self.dispatch_forward_stop(eng, hooks, name, &args) >= PLUGIN_HANDLED
     }
 
     /// Calls `func_name` across all running plugins (`ET_IGNORE`: runs all plugins).
@@ -1165,6 +1014,13 @@ impl AmxxRuntime {
         self.state
             .record_csx_damage(eng, attacker_slot, damage, hitplace);
         let attacker = attacker_slot.map_or(0, |s| i32::from(s) + 1);
+        self.state.map_stats.damage(
+            attacker as usize,
+            usize::from(victim_slot) + 1,
+            weapon,
+            damage,
+            hitplace,
+        );
         if let Some(slot_entry) = self.state.last_attackers.get_mut(usize::from(victim_slot)) {
             *slot_entry = (attacker, weapon, hitplace);
         }
@@ -1197,6 +1053,13 @@ impl AmxxRuntime {
             .record_csx_death(eng, killer_slot, victim_slot, hitplace, team_kill);
         let killer = killer_slot.map_or(0, |s| i32::from(s) + 1);
         let victim = i32::from(victim_slot) + 1;
+        self.state.map_stats.death(
+            killer as usize,
+            victim as usize,
+            weapon,
+            hitplace,
+            team_kill,
+        );
         let args = [killer, victim, weapon, hitplace, i32::from(team_kill)];
         self.dispatch_forward_all(eng, hooks, "client_death", &args);
     }
@@ -1280,6 +1143,11 @@ impl AmxxRuntime {
         classname: &str,
         post: bool,
     ) -> i32 {
+        if post && classname == "player" {
+            self.state
+                .map_stats
+                .spawned(usize::from(edict_index), eng.time());
+        }
         self.dispatch_ham(
             eng,
             hooks,
@@ -1502,19 +1370,21 @@ impl AmxxRuntime {
         )
     }
 
+    /// `Ham_TraceAttack`; each hook sees the damage, the direction and the damage bits as the
+    /// hooks before it left them.
     #[allow(clippy::too_many_arguments)]
-    pub fn dispatch_ham_trace_attack_mut(
+    pub fn dispatch_ham_trace_attack(
         &mut self,
         eng: &mut EngineApi<'_>,
         hooks: &mut dyn AmxxCsHooks,
         victim: u16,
         classname: &str,
         attacker: u16,
-        damage: f32,
-        dir: Vec3,
-        damage_bits: i32,
+        damage: &mut f32,
+        dir: &mut Vec3,
+        damage_bits: &mut u32,
         post: bool,
-    ) -> (i32, Option<f32>, Option<i32>) {
+    ) -> i32 {
         let matching: Vec<(usize, String)> = self
             .state
             .ham_hooks
@@ -1527,10 +1397,6 @@ impl AmxxRuntime {
             })
             .map(|h| (h.plugin_idx, h.callback.clone()))
             .collect();
-        if matching.is_empty() {
-            return (HAM_IGNORED, None, None);
-        }
-        self.state.ham_param_overrides.clear();
         let mut highest = HAM_IGNORED;
         for (plugin_idx, callback) in matching {
             let Some(plugin) = self.plugins.get_mut(plugin_idx) else {
@@ -1539,12 +1405,10 @@ impl AmxxRuntime {
             if !plugin.is_running() {
                 continue;
             }
+            self.state.ham_param_overrides.clear();
+            self.state.ham_vector_overrides.clear();
             let heap_mark = plugin.vm.heap_mark();
-            let dir_cells = [
-                dir.x.to_bits() as i32,
-                dir.y.to_bits() as i32,
-                dir.z.to_bits() as i32,
-            ];
+            let dir_cells = dir.to_array().map(|f| f.to_bits() as i32);
             let dir_addr = plugin.vm.allot_array(&dir_cells).unwrap_or(0);
             let args = [
                 i32::from(victim),
@@ -1552,32 +1416,32 @@ impl AmxxRuntime {
                 damage.to_bits() as i32,
                 dir_addr,
                 0, // global TraceResult handle 0
-                damage_bits,
+                *damage_bits as i32,
             ];
             let res = self.call_public(plugin_idx, eng, hooks, &callback, &args);
             if let Some(plugin) = self.plugins.get_mut(plugin_idx) {
                 plugin.vm.release_heap(heap_mark);
             }
+            if let Some(&bits) = self.state.ham_param_overrides.get(&3) {
+                *damage = f32::from_bits(bits as u32).max(0.0);
+            }
+            if let Some(&v) = self.state.ham_vector_overrides.get(&4) {
+                *dir = v;
+            }
+            if let Some(&bits) = self.state.ham_param_overrides.get(&6) {
+                *damage_bits = bits as u32;
+            }
             match res {
-                Ok(Some(ret)) => {
-                    highest = highest.max(ret);
-                    if !post && ret >= HAM_SUPERCEDE {
-                        let overrides = std::mem::take(&mut self.state.ham_param_overrides);
-                        let new_dmg = overrides.get(&3).map(|&b| f32::from_bits(b as u32));
-                        let new_bits = overrides.get(&6).copied();
-                        return (HAM_SUPERCEDE, new_dmg, new_bits);
-                    }
-                }
-                Ok(None) => {}
+                Ok(ret) => highest = highest.max(ret.unwrap_or(HAM_IGNORED)),
                 Err(err) => {
                     warn!(plugin_idx, callback = %callback, error = %err, "Ham_TraceAttack error");
                 }
             }
+            if !post && highest >= HAM_SUPERCEDE {
+                break;
+            }
         }
-        let overrides = std::mem::take(&mut self.state.ham_param_overrides);
-        let new_dmg = overrides.get(&3).map(|&b| f32::from_bits(b as u32));
-        let new_bits = overrides.get(&6).copied();
-        (highest, new_dmg, new_bits)
+        highest
     }
 
     pub fn dispatch_ham_cs_round_respawn(
@@ -1775,14 +1639,16 @@ impl AmxxRuntime {
             .map(|h| (h.plugin_idx, h.callback.clone()))
             .collect();
 
+        if !post {
+            self.state.ham_return = HamReturn::default();
+        }
         let mut highest = HAM_IGNORED;
         for (plugin_idx, callback) in matching {
             match self.call_public(plugin_idx, eng, hooks, &callback, args) {
                 Ok(Some(ret)) => {
                     highest = highest.max(ret);
-                    if !post && ret >= HAM_SUPERCEDE {
-                        return HAM_SUPERCEDE;
-                    }
+                    let status = &mut self.state.ham_return.status;
+                    *status = (*status).max(ret);
                 }
                 Ok(None) => {}
                 Err(err) => {
@@ -1801,7 +1667,10 @@ impl AmxxRuntime {
 
     /// Returns true if any plugin has registered a `register_event` hook for `event_name`.
     pub fn has_event_hook(&self, event_name: &str) -> bool {
-        self.state.events.iter().any(|e| e.event_name == event_name)
+        self.state
+            .events
+            .iter()
+            .any(|e| e.enabled && e.event == event_name)
     }
 
     /// Dispatches registered `register_event` hooks matching `event_name` (backwards-compatible
@@ -1840,25 +1709,17 @@ impl AmxxRuntime {
         if self.state.events.is_empty() {
             return;
         }
-        let is_alive = if ent_index >= 1 && ent_index <= i32::from(eng.max_clients()) {
-            let slot = (ent_index - 1) as u8;
-            Some(
-                eng.ent(eng.client_edict(slot))
-                    .is_some_and(|v| v.deadflag == 0 && v.health > 0.0),
-            )
-        } else {
-            None
-        };
-        let matching: Vec<(usize, String)> = self
-            .state
-            .events
-            .iter()
-            .filter(|e| {
-                e.event_name == event_name
-                    && event_matches(&e.flags, &e.conditions, msg_dest, is_alive, args)
-            })
-            .map(|e| (e.plugin_idx, e.callback.clone()))
-            .collect();
+        let slot = u8::try_from(ent_index - 1)
+            .ok()
+            .filter(|&s| s < eng.max_clients());
+        let to = slot.map(|slot| Receiver {
+            alive: eng
+                .ent(eng.client_edict(slot))
+                .is_some_and(|v| v.deadflag == 0 && v.health > 0.0),
+            bot: eng.is_fake_client(slot),
+        });
+        let to = to.filter(|_| matches!(msg_dest, MSG_ONE | MSG_ONE_UNRELIABLE));
+        let matching = callbacks(&mut self.state.events, eng.time(), event_name, to, args);
         if matching.is_empty() {
             return;
         }
@@ -1976,177 +1837,49 @@ impl AmxxRuntime {
         }
     }
 
-    /// Ticks due `set_task` timers against `eng.time()`.
+    /// Runs the `set_task` calls whose time has come.
     pub fn tick_tasks(&mut self, eng: &mut EngineApi<'_>, hooks: &mut dyn AmxxCsHooks) {
-        let now = eng.time();
-        let mut due_indices = Vec::new();
-        for task in &self.state.tasks {
-            if task.next_run <= now {
-                due_indices.push(task.handle);
-            }
-        }
-        if due_indices.is_empty() {
+        if self.state.tasks.is_empty() {
             return;
         }
+        let limited = eng.cvar_f32("mp_timelimit") > 0.0;
+        let left = limited.then(|| f64::from(hooks.get_timeleft(eng)));
+        let now = eng.time();
+        let due = self.state.tasks.iter().filter(|t| t.is_due(now, left));
+        let due: Vec<i32> = due.map(|t| t.handle).collect();
+        for handle in due {
+            self.run_task(eng, hooks, handle);
+        }
+    }
 
-        for handle in due_indices {
-            let Some(pos) = self.state.tasks.iter().position(|t| t.handle == handle) else {
-                continue;
-            };
-            let task: ScheduledTask = self.state.tasks[pos].clone();
-
-            match task.remaining_repeats {
+    fn run_task(&mut self, eng: &mut EngineApi<'_>, hooks: &mut dyn AmxxCsHooks, handle: i32) {
+        let Some(t) = self.state.tasks.iter_mut().find(|t| t.handle == handle) else {
+            return;
+        };
+        t.running = true;
+        let t = t.clone();
+        if t.calls() {
+            let mut args = vec![Arg::Cell(t.id)];
+            if !t.params.is_empty() {
+                args.insert(0, Arg::Cells(t.params, None));
+            }
+            self.with_host(eng, hooks, |host, vm| {
+                host.call_public(vm, t.plugin, &t.callback, &mut args)
+            });
+        }
+        // The call itself may have removed or changed it.
+        if let Some(i) = self.state.tasks.iter().position(|t| t.handle == handle) {
+            match self.state.tasks[i].next() {
+                Some(next) => self.state.tasks[i] = next,
                 None => {
-                    self.state.tasks[pos].next_run = now + task.interval;
-                }
-                Some(n) if n > 1 => {
-                    self.state.tasks[pos].remaining_repeats = Some(n - 1);
-                    self.state.tasks[pos].next_run = now + task.interval;
-                }
-                _ => {
-                    self.state.tasks.remove(pos);
-                }
-            }
-
-            if let Some(plugin) = self.plugins.get_mut(task.plugin_idx)
-                && plugin.is_running()
-                && plugin.vm.find_public(&task.callback).is_some()
-            {
-                let heap_mark = plugin.vm.heap_mark();
-                let args: Vec<i32> = if task.param_data.is_empty() {
-                    vec![task.task_id]
-                } else {
-                    match plugin.vm.allot_array(&task.param_data) {
-                        Ok(addr) => vec![addr, task.task_id],
-                        Err(err) => {
-                            plugin.vm.release_heap(heap_mark);
-                            warn!(error = %err, "failed to allot set_task param array");
-                            continue;
-                        }
-                    }
-                };
-                if let Err(err) =
-                    self.call_public(task.plugin_idx, eng, hooks, &task.callback, &args)
-                {
-                    warn!(
-                        plugin_idx = task.plugin_idx,
-                        callback = %task.callback,
-                        error = %err,
-                        "AMXX task callback error"
-                    );
-                }
-                if let Some(plugin) = self.plugins.get_mut(task.plugin_idx) {
-                    plugin.vm.release_heap(heap_mark);
+                    self.state.tasks.remove(i);
                 }
             }
         }
     }
 
-    /// Routes `menuselect <choice>` for standalone `AmxxGame` via the shared `MenuManager`.
-    pub fn dispatch_menuselect(
-        &mut self,
-        eng: &mut EngineApi<'_>,
-        hooks: &mut dyn AmxxCsHooks,
-        slot: u8,
-        choice: i32,
-    ) -> bool {
-        let outcome = {
-            let mut svc = self.state.services.lock();
-            svc.menus.handle_menuselect(slot, choice)
-        };
-        let player_id = i32::from(slot) + 1;
-        match outcome {
-            MenuSelectOutcome::NotOwned => false,
-            MenuSelectOutcome::PageTurned(rendered) => {
-                send_amxx_rendered_menu(eng, &rendered);
-                true
-            }
-            MenuSelectOutcome::Ignored => true,
-            MenuSelectOutcome::Selected {
-                owner_runtime,
-                owner_index,
-                menu_id,
-                callback_name,
-                item_index,
-                ..
-            } => {
-                if owner_runtime == PluginRuntimeKind::Amxx {
-                    let _ = self.call_public(
-                        owner_index,
-                        eng,
-                        hooks,
-                        &callback_name,
-                        &[player_id, menu_id as i32, item_index as i32],
-                    );
-                }
-                true
-            }
-            MenuSelectOutcome::Exited {
-                owner_runtime,
-                owner_index,
-                menu_id,
-                callback_name,
-                ..
-            } => {
-                if owner_runtime == PluginRuntimeKind::Amxx {
-                    let _ = self.call_public(
-                        owner_index,
-                        eng,
-                        hooks,
-                        &callback_name,
-                        &[player_id, menu_id as i32, MENU_EXIT],
-                    );
-                }
-                true
-            }
-        }
-    }
-
-    /// Routes `menuselect <choice>` for classic `show_menu` / `register_menucmd` menus.
-    pub fn dispatch_classic_menuselect(
-        &mut self,
-        eng: &mut EngineApi<'_>,
-        hooks: &mut dyn AmxxCsHooks,
-        slot: u8,
-        choice: i32,
-    ) -> bool {
-        let Some((menu_id, keys)) = self
-            .state
-            .active_classic_menus
-            .get(usize::from(slot))
-            .copied()
-            .flatten()
-        else {
-            return false;
-        };
-        if !(1..=10).contains(&choice) {
-            return false;
-        }
-        let key_idx = choice - 1;
-        let key_bit = 1i32 << key_idx;
-        if (keys & key_bit) == 0 {
-            return false;
-        }
-        self.state.active_classic_menus[usize::from(slot)] = None;
-        let matching: Vec<(usize, String)> = self
-            .state
-            .classic_menu_cmds
-            .iter()
-            .filter(|m| m.menu_id == menu_id && (m.keys & key_bit) != 0)
-            .map(|m| (m.plugin_idx, m.callback.clone()))
-            .collect();
-        if matching.is_empty() {
-            return false;
-        }
-        let player_id = i32::from(slot) + 1;
-        for (plugin_idx, callback) in matching {
-            let _ = self.call_public(plugin_idx, eng, hooks, &callback, &[player_id, key_idx]);
-        }
-        true
-    }
-
-    /// Handles a client command (`menuselect`, `register_clcmd`, `register_concmd`, then
-    /// `client_command` forward). Returns `true` if a plugin handled the command.
+    /// A client's command: `client_command`, then the registered commands, then the menus. True
+    /// when a plugin keeps it from the game.
     pub fn dispatch_client_command(
         &mut self,
         eng: &mut EngineApi<'_>,
@@ -2154,95 +1887,46 @@ impl AmxxRuntime {
         slot: u8,
         argv: &[String],
     ) -> bool {
-        let Some(cmd_name) = argv.first().map(|s| s.to_ascii_lowercase()) else {
+        let Some(command) = argv.first() else {
             return false;
         };
-        if cmd_name == "menuselect"
-            && let Some(Ok(choice)) = argv.get(1).map(|s| s.parse::<i32>())
-            && (self.dispatch_menuselect(eng, hooks, slot, choice)
-                || self.dispatch_classic_menuselect(eng, hooks, slot, choice))
-        {
+        if command.eq_ignore_ascii_case("amxx") {
+            eng.client_print(
+                slot,
+                &format!("AMX Mod X {}\n", crate::shared::AMXX_VERSION),
+            );
             return true;
         }
-        self.dispatch_client_command_after_menu(eng, hooks, slot, argv)
+        let kept = self.with_host(eng, hooks, |host, vm| host.client_command(vm, slot, argv));
+        let id = i32::from(slot) + 1;
+        self.state.current_argv = argv.to_vec();
+        let fm = self.dispatch_fm_forward(eng, hooks, fm_forward::FM_CLIENT_COMMAND, false, &[id]);
+        self.state.current_argv.clear();
+        if kept || fm >= FMRES_SUPERCEDE {
+            return true;
+        }
+        command.eq_ignore_ascii_case("kill") && self.client_kill(eng, hooks, id)
     }
 
-    /// Handles a client command after `MenuManager` has already been consulted (`register_clcmd`,
-    /// `register_concmd`, then `client_command` forward).
-    pub fn dispatch_client_command_after_menu(
+    /// The game, or a plugin of another kind, sent `ShowMenu` or `VGUIMenu` to one client.
+    pub fn on_foreign_menu(
         &mut self,
         eng: &mut EngineApi<'_>,
         hooks: &mut dyn AmxxCsHooks,
         slot: u8,
-        argv: &[String],
-    ) -> bool {
-        let Some(cmd_name) = argv.first().map(|s| s.to_ascii_lowercase()) else {
-            return false;
+        name: &str,
+        args: &[AmxxMsgArg],
+    ) {
+        let (id, keys, text) = match (name, args) {
+            ("ShowMenu", [keys, _, _, AmxxMsgArg::Str(text), ..]) => {
+                (0, keys.as_int(), text.as_str())
+            }
+            ("VGUIMenu", [id, keys, ..]) => (-id.as_int(), keys.as_int(), ""),
+            _ => return,
         };
-        if cmd_name == "menuselect"
-            && let Some(Ok(choice)) = argv.get(1).map(|s| s.parse::<i32>())
-            && self.dispatch_classic_menuselect(eng, hooks, slot, choice)
-        {
-            return true;
-        }
-
-        self.state.current_argv = argv.to_vec();
-        let player_id = i32::from(slot) + 1;
-        let chat_payload = if argv.len() >= 2 {
-            argv[1..]
-                .join(" ")
-                .trim()
-                .trim_matches('"')
-                .to_ascii_lowercase()
-        } else {
-            String::new()
-        };
-
-        let matching: Vec<(usize, String, i32, i32)> = self
-            .state
-            .clcmds
-            .iter()
-            .chain(self.state.concmds.iter())
-            .filter(|c| command_matches(&c.command, &cmd_name, &chat_payload))
-            .map(|c| (c.plugin_idx, c.callback.clone(), c.flags, c.cid))
-            .collect();
-
-        let mut handled = false;
-        for (plugin_idx, callback, req_flags, cid) in matching {
-            let level = if req_flags == -1 { 0 } else { req_flags };
-            match self.call_public(plugin_idx, eng, hooks, &callback, &[player_id, level, cid]) {
-                Ok(Some(ret)) if ret >= PLUGIN_HANDLED => {
-                    handled = true;
-                    break;
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    warn!(plugin_idx, callback = %callback, error = %err, "clcmd callback error");
-                }
-            }
-        }
-
-        if !handled {
-            let fwd = self.dispatch_forward_stop(eng, hooks, "client_command", &[player_id]);
-            if fwd >= PLUGIN_HANDLED {
-                handled = true;
-            }
-        }
-        if !handled {
-            let fm = self.dispatch_fm_forward(
-                eng,
-                hooks,
-                fm_forward::FM_CLIENT_COMMAND,
-                false,
-                &[player_id],
-            );
-            if fm >= FMRES_SUPERCEDE {
-                handled = true;
-            }
-        }
-
-        self.state.current_argv.clear();
-        handled
+        self.with_host(eng, hooks, |host, vm| {
+            host.foreign_menu(vm, slot, id, keys, text)
+        });
     }
 
     /// Handles a server console command (`amxx` built-ins, `register_srvcmd`, `register_concmd`,
@@ -2256,7 +1940,7 @@ impl AmxxRuntime {
         let cmd = argv.first()?.to_ascii_lowercase();
 
         if cmd == "amxx" {
-            return Some(self.handle_amxx_meta_cmd(eng, &argv[1..]));
+            return Some(self.amxx_command(eng, hooks, &argv[1..]));
         }
 
         self.state.current_argv = argv.to_vec();
@@ -2269,15 +1953,12 @@ impl AmxxRuntime {
             .map(|c| (c.plugin_idx, c.callback.clone(), c.flags, c.cid))
             .collect();
 
-        let mut handled = false;
-        let print_start = self.state.server_prints.len();
+        let registered = !matching.is_empty();
+        let before = std::mem::take(&mut self.state.server_prints);
         for (plugin_idx, callback, req_flags, cid) in matching {
             let level = if req_flags == -1 { 0 } else { req_flags };
             match self.call_public(plugin_idx, eng, hooks, &callback, &[0, level, cid]) {
-                Ok(Some(ret)) if ret >= PLUGIN_HANDLED => {
-                    handled = true;
-                    break;
-                }
+                Ok(Some(ret)) if ret >= PLUGIN_HANDLED => break,
                 Ok(_) => {}
                 Err(err) => {
                     warn!(plugin_idx, callback = %callback, error = %err, "srvcmd callback error");
@@ -2286,8 +1967,11 @@ impl AmxxRuntime {
         }
         self.state.current_argv.clear();
 
-        if handled {
-            let captured = self.state.server_prints[print_start..].join("\n");
+        let printed = std::mem::replace(&mut self.state.server_prints, before);
+        let captured = printed.join("\n");
+        self.state.server_prints.extend(printed);
+        // Its name is a command of the server now, whatever the plugins return.
+        if registered {
             return Some(if captured.is_empty() {
                 String::new()
             } else {
@@ -2295,127 +1979,8 @@ impl AmxxRuntime {
             });
         }
 
-        if let Some(&idx) = self.state.cvar_by_name.get(&cmd)
-            && self.state.cvars[idx].local_value.is_some()
-        {
-            if argv.len() >= 2 {
-                self.state.cvars[idx].local_value = Some(argv[1].clone());
-                return Some(String::new());
-            } else if let Some(val) = &self.state.cvars[idx].local_value {
-                return Some(format!("\"{cmd}\" is \"{val}\"\n"));
-            }
-        }
-
         None
     }
-
-    /// Drains queued `server_cmd()` strings, applying CVar updates and running registered
-    /// server commands; returns any remaining unhandled commands for the inner game.
-    pub fn drain_pending_server_cmds(
-        &mut self,
-        eng: &mut EngineApi<'_>,
-        hooks: &mut dyn AmxxCsHooks,
-    ) -> Vec<Vec<String>> {
-        let mut unhandled = Vec::new();
-        let mut budget = 64usize;
-        while !self.state.pending_server_cmds.is_empty() && budget > 0 {
-            let batch = std::mem::take(&mut self.state.pending_server_cmds);
-            for line in batch {
-                for tokens in parse_commands(&line) {
-                    if budget == 0 {
-                        break;
-                    }
-                    budget -= 1;
-                    if tokens.is_empty() {
-                        continue;
-                    }
-                    if self.dispatch_server_command(eng, hooks, &tokens).is_some() {
-                        continue;
-                    }
-                    if tokens.len() >= 2 && eng.cvar_str(&tokens[0]).is_some() {
-                        eng.set_cvar(&tokens[0], &tokens[1]);
-                        continue;
-                    }
-                    if tokens[0].eq_ignore_ascii_case("echo") {
-                        self.state.server_prints.push(tokens[1..].join(" "));
-                        continue;
-                    }
-                    unhandled.push(tokens);
-                }
-            }
-        }
-        unhandled
-    }
-
-    fn handle_amxx_meta_cmd(&self, eng: &EngineApi<'_>, args: &[String]) -> String {
-        let sub = args.first().map(|s| s.to_ascii_lowercase());
-        match sub.as_deref() {
-            Some("plugins") => {
-                let mut out = String::from("Currently loaded plugins:\n");
-                for (i, p) in self.plugins.iter().enumerate() {
-                    let meta = &self.state.plugin_metas[i];
-                    let title = if meta.title.is_empty() {
-                        &p.name
-                    } else {
-                        &meta.title
-                    };
-                    let ver = if meta.version.is_empty() {
-                        "unknown"
-                    } else {
-                        &meta.version
-                    };
-                    let author = if meta.author.is_empty() {
-                        "unknown"
-                    } else {
-                        &meta.author
-                    };
-                    out.push_str(&format!(
-                        " [{:2}] {:<24} {:<8} {:<16} {:<18} {:?}\n",
-                        i + 1,
-                        title,
-                        ver,
-                        author,
-                        p.name,
-                        p.status
-                    ));
-                }
-                out.push_str(&format!("{} plugins\n", self.plugins.len()));
-                out
-            }
-            Some("cvars") => {
-                let mut out = String::from("AMXX registered cvars:\n");
-                for c in &self.state.cvars {
-                    let val = c
-                        .local_value
-                        .clone()
-                        .or_else(|| eng.cvar_str(&c.name))
-                        .unwrap_or_default();
-                    out.push_str(&format!("  {} = \"{}\"\n", c.name, val));
-                }
-                out
-            }
-            _ => String::from(
-                "AMX Mod X (cs-amxx pure-Rust Pawn 3.2 host)\nUsage: amxx <plugins|cvars>\n",
-            ),
-        }
-    }
-}
-
-/// Matches a registered AMXX command (e.g. `"amx_kick"` or chat command `"say /rank"`).
-fn command_matches(registered: &str, cmd_name: &str, chat_payload: &str) -> bool {
-    if registered == cmd_name {
-        return true;
-    }
-    if let Some((prefix, rest)) = registered.split_once(' ')
-        && prefix == cmd_name
-        && !rest.is_empty()
-    {
-        return chat_payload == rest
-            || chat_payload
-                .strip_prefix(rest)
-                .is_some_and(|tail| tail.starts_with(char::is_whitespace));
-    }
-    false
 }
 
 struct AmxxGameMsgInterceptor {
@@ -2429,11 +1994,11 @@ impl UserMsgInterceptor for AmxxGameMsgInterceptor {
         dest: MsgDest,
         msg: &CsUserMsg,
     ) -> UserMsgIntercept {
+        if is_own_message() {
+            return UserMsgIntercept::Pass;
+        }
         let (name, args) = cs_usermsg_to_args(msg);
-        let msg_id = eng
-            .usermsg_registry()
-            .id_for_name(name)
-            .map_or(0, i32::from);
+        let msg_id = message_number(eng, name);
         let (msg_dest, ent_index, _) = msg_dest_to_amxx(dest);
         if let Ok(mut q) = self.pending_events.lock() {
             q.push(PendingAmxxEvent {
@@ -2454,10 +2019,7 @@ impl UserMsgInterceptor for AmxxGameMsgInterceptor {
         name: &str,
         payload: &[u8],
     ) -> UserMsgIntercept {
-        let msg_id = eng
-            .usermsg_registry()
-            .id_for_name(name)
-            .map_or(0, i32::from);
+        let msg_id = message_number(eng, name);
         let (msg_dest, ent_index, _) = msg_dest_to_amxx(dest);
         let args = raw_usermsg_to_args(name, payload);
         if let Ok(mut q) = self.pending_events.lock() {
@@ -2656,14 +2218,10 @@ impl<G: GameDll + AmxxCsHooks> GameDll for AmxxGame<G> {
                 pending_events: Arc::clone(&self.pending_events),
             })));
         }
-        self.runtime
-            .on_server_activate_precache(eng, &mut self.inner);
+        self.runtime.start_map(eng, &mut self.inner);
         self.inner.server_activate(eng);
         self.runtime.on_server_activate_init(eng, &mut self.inner);
-        let unhandled = self.runtime.drain_pending_server_cmds(eng, &mut self.inner);
-        for argv in unhandled {
-            let _ = self.inner.server_command(eng, &argv);
-        }
+        self.runtime.flush_server_cmds(eng);
         self.flush_pending_events(eng);
     }
 
@@ -2675,6 +2233,19 @@ impl<G: GameDll + AmxxCsHooks> GameDll for AmxxGame<G> {
         }
     }
 
+    fn map_entity_keys(
+        &mut self,
+        eng: &mut EngineApi<'_>,
+        id: EdictId,
+        classname: &str,
+        keys: &mut Vec<(String, String)>,
+    ) {
+        self.inner.map_entity_keys(eng, id, classname, keys);
+        self.runtime.start_map(eng, &mut self.inner);
+        self.runtime
+            .dispatch_map_keys(eng, &mut self.inner, id, classname, keys);
+    }
+
     fn spawn_entity(
         &mut self,
         eng: &mut EngineApi<'_>,
@@ -2682,9 +2253,10 @@ impl<G: GameDll + AmxxCsHooks> GameDll for AmxxGame<G> {
         classname: &str,
         keys: &[(String, String)],
     ) -> bool {
+        self.runtime.start_map(eng, &mut self.inner);
         let pfn_pre = self
             .runtime
-            .dispatch_pfn_spawn(eng, &mut self.inner, id.index, false);
+            .dispatch_pfn_spawn(eng, &mut self.inner, id, false);
         if pfn_pre >= HAM_SUPERCEDE {
             return false;
         }
@@ -2701,23 +2273,14 @@ impl<G: GameDll + AmxxCsHooks> GameDll for AmxxGame<G> {
                     .dispatch_ham_spawn(eng, &mut self.inner, id.index, classname, true);
             let _ = self
                 .runtime
-                .dispatch_pfn_spawn(eng, &mut self.inner, id.index, true);
+                .dispatch_pfn_spawn(eng, &mut self.inner, id, true);
         }
         self.flush_pending_events(eng);
         keep
     }
 
     fn client_connect(&mut self, eng: &mut EngineApi<'_>, slot: u8) -> Result<(), String> {
-        let player_id = i32::from(slot) + 1;
-        let ret = self.runtime.dispatch_forward_stop(
-            eng,
-            &mut self.inner,
-            "client_connect",
-            &[player_id],
-        );
-        if ret >= PLUGIN_HANDLED {
-            return Err("Rejected by AMX Mod X plugin".to_string());
-        }
+        self.runtime.on_client_connect(eng, &mut self.inner, slot)?;
         let res = self.inner.client_connect(eng, slot);
         if res.is_ok() {
             self.runtime
@@ -2728,14 +2291,6 @@ impl<G: GameDll + AmxxCsHooks> GameDll for AmxxGame<G> {
     }
 
     fn client_put_in_server(&mut self, eng: &mut EngineApi<'_>, slot: u8) {
-        if let Some(flag) = self
-            .runtime
-            .state
-            .connected_slots
-            .get_mut(usize::from(slot))
-        {
-            *flag = true;
-        }
         self.inner.client_put_in_server(eng, slot);
         self.runtime
             .on_client_put_in_server(eng, &mut self.inner, slot);
@@ -2750,6 +2305,7 @@ impl<G: GameDll + AmxxCsHooks> GameDll for AmxxGame<G> {
             svc.menus.clear_slot(slot);
         }
         self.inner.client_disconnect(eng, slot);
+        self.runtime.on_client_removed(eng, &mut self.inner, slot);
         self.flush_pending_events(eng);
     }
 
@@ -2763,10 +2319,23 @@ impl<G: GameDll + AmxxCsHooks> GameDll for AmxxGame<G> {
         self.flush_pending_events(eng);
     }
 
-    fn client_userinfo_changed(&mut self, eng: &mut EngineApi<'_>, slot: u8) {
-        let player_id = i32::from(slot) + 1;
+    fn client_cvar_value(
+        &mut self,
+        eng: &mut EngineApi<'_>,
+        slot: u8,
+        request: i32,
+        cvar: &str,
+        value: &str,
+    ) {
         self.runtime
-            .dispatch_forward_all(eng, &mut self.inner, "client_infochanged", &[player_id]);
+            .on_client_cvar(eng, &mut self.inner, slot, request, cvar, value);
+        self.inner
+            .client_cvar_value(eng, slot, request, cvar, value);
+    }
+
+    fn client_userinfo_changed(&mut self, eng: &mut EngineApi<'_>, slot: u8) {
+        self.runtime
+            .on_client_userinfo_changed(eng, &mut self.inner, slot);
         self.inner.client_userinfo_changed(eng, slot);
         self.flush_pending_events(eng);
     }
@@ -2806,10 +2375,7 @@ impl<G: GameDll + AmxxCsHooks> GameDll for AmxxGame<G> {
     fn start_frame(&mut self, eng: &mut EngineApi<'_>, frametime: f32) {
         self.runtime.tick_tasks(eng, &mut self.inner);
         self.runtime.dispatch_server_frame(eng, &mut self.inner);
-        let unhandled = self.runtime.drain_pending_server_cmds(eng, &mut self.inner);
-        for argv in unhandled {
-            let _ = self.inner.server_command(eng, &argv);
-        }
+        self.runtime.flush_server_cmds(eng);
         self.inner.start_frame(eng, frametime);
         self.flush_pending_events(eng);
     }

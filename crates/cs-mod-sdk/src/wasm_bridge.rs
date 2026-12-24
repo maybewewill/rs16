@@ -337,6 +337,15 @@ macro_rules! cs16_wasm_host_bridge {
                     duration_sec: f32,
                     frequency: f32,
                 ) -> i32;
+                pub safe fn plain_hud(
+                    slot: i32,
+                    channel: i32,
+                    x: f32,
+                    y: f32,
+                    rgb: i32,
+                    ptr: i32,
+                    len: i32,
+                ) -> i32;
                 pub safe fn bar_time(slot: i32, seconds: i32) -> i32;
 
                 // ABI v2 Platform Services (i18n, Admins, RPC, NVault, Leaderboards, Webhooks)
@@ -1202,6 +1211,19 @@ macro_rules! cs16_wasm_host_bridge {
                     spec.amplitude,
                     spec.duration_sec,
                     spec.frequency,
+                )
+            }
+
+            fn plain_hud(&mut self, spec: &$crate::PlainHudSpec) -> i32 {
+                let b = spec.text.as_bytes();
+                raw::plain_hud(
+                    i32::from(spec.slot),
+                    i32::from(spec.channel),
+                    spec.x,
+                    spec.y,
+                    $crate::pack_rgb(spec.rgb),
+                    b.as_ptr() as i32,
+                    b.len() as i32,
                 )
             }
 

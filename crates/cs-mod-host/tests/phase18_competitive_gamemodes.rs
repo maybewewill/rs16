@@ -117,7 +117,7 @@ fn make_7p_snapshot(map_name: &str, streak_cvar: Option<&str>) -> EngineSnapshot
         map_name: map_name.to_string(),
         entities,
         clients,
-        cvars,
+        cvars: cvars.into(),
         ..EngineSnapshot::default()
     }
 }

@@ -17,6 +17,7 @@ pub mod natives;
 pub mod package;
 pub mod rpc;
 pub mod runtime;
+mod screen;
 pub mod server_host;
 pub mod storage;
 pub mod transfer;

@@ -61,6 +61,9 @@ pub enum GameStatEvent {
     },
 }
 
+/// Console lines a game may have waiting ([`EngineApi::server_command`]); further ones are lost.
+pub(crate) const MAX_SERVER_COMMANDS: usize = 4096;
+
 /// Maximum stat events buffered in [`Outbox`] before dropping additional ones.
 const MAX_STAT_EVENTS: usize = 512;
 
@@ -120,6 +123,12 @@ pub(crate) struct Outbox {
     pub(crate) stat_events: Vec<GameStatEvent>,
     /// `UTIL_LogPrintf` lines (`ALERT( at_logged, .. )`) the game wrote; the server logs them.
     pub(crate) log_lines: Vec<String>,
+    /// A copy of the log lines for a plugin host, once it asked for it
+    /// (`EngineApi::watch_log`).
+    pub(crate) log_copy: Option<Vec<String>>,
+    /// Console lines the game asked for (`EngineApi::server_command`), run at the start of the
+    /// next frame.
+    pub(crate) server_commands: Vec<String>,
     /// Slot of the client whose `SV_RunCmd` (`run_player_cmd`) is currently executing, matching
     /// retail `host_client` (`swds.dll:0x10b7a150`) for `FEV_NOTHOST` in `EV_Playback`.
     pub(crate) active_cmd_slot: Option<u8>,
@@ -161,6 +170,8 @@ impl Outbox {
             fake_moves_dropped: 0,
             stat_events: Vec::new(),
             log_lines: Vec::new(),
+            log_copy: None,
+            server_commands: Vec::new(),
             active_cmd_slot: None,
             usermsg_interceptor: None,
         }
@@ -345,8 +356,42 @@ impl EngineApi<'_> {
     /// `UTIL_LogPrintf` (`ALERT( at_logged, .. )`): one line for the server log (`logaddress`
     /// and the log file). The line's trailing newline is dropped when the server writes it.
     pub fn log_print(&mut self, text: &str) {
+        self.log_print_unwatched(text);
+        if let Some(copy) = &mut self.outbox.log_copy
+            && copy.len() < MAX_STAT_EVENTS
+        {
+            copy.push(text.to_string());
+        }
+    }
+
+    /// [`log_print`](Self::log_print) for a line that [`watch_log`](Self::watch_log) leaves out.
+    pub fn log_print_unwatched(&mut self, text: &str) {
         if self.outbox.log_lines.len() < MAX_STAT_EVENTS {
             self.outbox.log_lines.push(text.to_string());
+        }
+    }
+
+    /// Keeps a copy of every line of [`log_print`](Self::log_print) from now on, or stops that.
+    pub fn watch_log(&mut self, on: bool) {
+        if on != self.outbox.log_copy.is_some() {
+            self.outbox.log_copy = on.then(Vec::new);
+        }
+    }
+
+    /// The lines copied since the last call.
+    pub fn take_watched_log(&mut self) -> Vec<String> {
+        self.outbox
+            .log_copy
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// `SERVER_COMMAND`: a line for the server's console. As in the original it only runs when the
+    /// next frame starts, so the game is never called from inside a game call.
+    pub fn server_command(&mut self, line: &str) {
+        if self.outbox.server_commands.len() < MAX_SERVER_COMMANDS {
+            self.outbox.server_commands.push(line.to_string());
         }
     }
 
@@ -644,6 +689,16 @@ pub trait GameDll {
     fn usermsgs(&self) -> UserMsgRegistry;
     fn server_activate(&mut self, eng: &mut EngineApi<'_>);
     fn server_deactivate(&mut self, eng: &mut EngineApi<'_>);
+    /// `pfnKeyValue` for an entry of the map before anything is made of its keys: the game may
+    /// change, add and drop pairs. Not called for the world.
+    fn map_entity_keys(
+        &mut self,
+        _eng: &mut EngineApi<'_>,
+        _id: EdictId,
+        _classname: &str,
+        _keys: &mut Vec<(String, String)>,
+    ) {
+    }
     /// An entry of the map's entity lump, offered before `server_activate`. `id` is a fresh
     /// edict (the world for the first `worldspawn` entry) whose variables the engine has already
     /// filled from `keys`, and `model` is set when it was precached; `keys` are the
@@ -666,6 +721,16 @@ pub trait GameDll {
     fn client_disconnect(&mut self, eng: &mut EngineApi<'_>, slot: u8);
     fn client_command(&mut self, eng: &mut EngineApi<'_>, slot: u8, argv: &[String]);
     fn client_userinfo_changed(&mut self, eng: &mut EngineApi<'_>, slot: u8);
+    /// `pfnCvarValue2`: a client's answer to [`EngineApi::query_client_cvar`].
+    fn client_cvar_value(
+        &mut self,
+        _eng: &mut EngineApi<'_>,
+        _slot: u8,
+        _request: i32,
+        _cvar: &str,
+        _value: &str,
+    ) {
+    }
     fn run_usercmd(
         &mut self,
         eng: &mut EngineApi<'_>,

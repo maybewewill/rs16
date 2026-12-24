@@ -390,6 +390,10 @@ fn build_unified_mod_host(
         return Ok(None);
     }
     let mut host = cs_mod_host::ServerModHost::new();
+    host.set_game_dirs(vec![
+        vfs.root().join(vfs.game_dir()),
+        vfs.root().join("valve"),
+    ]);
     #[cfg(feature = "mod-py")]
     cs_mod_py::attach_python_runtime(&mut host);
     host.set_fault_dump_dir("logs/mod_faults");

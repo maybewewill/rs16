@@ -1851,6 +1851,31 @@ fn gap_289_func_vehicle_blocked_and_driver_kill_attribution() {
 // ============================================================================
 
 #[test]
+fn an_optional_model_of_a_custom_weapon_is_drawn_by_its_name() {
+    let mut game = CsGame::new();
+    register_custom_weapon(
+        game.state_mut(),
+        None,
+        CustomWeaponSpec {
+            id_name: "own".to_string(),
+            v_model: Some("!models/v_m4a1.mdl".to_string()),
+            ..Default::default()
+        },
+    );
+    let map = ServerMap::stub_with_entities("test", spawns(4, 4));
+    let mut b = Bench::with_game(map, ServerConfig::default(), &[], true, &[], game);
+    b.idle_cmds = true;
+    join(&mut b, 0, 2, 1);
+    b.step(100);
+    let (view, own) = b.run(|game, eng| {
+        assert!(give_custom_weapon(game.state_mut(), eng, 0, "own"));
+        let view = eng.ent(eng.client_edict(0)).unwrap().viewmodel;
+        (view, eng.model_index("models/v_m4a1.mdl"))
+    });
+    assert_eq!(Some(view), own);
+}
+
+#[test]
 fn gap_298_custom_weapon_unbinds_on_drop_death_restart_and_preserves_weaponbox_identity() {
     // Register "golden_ak47" with a distinct precached w_model (`models/w_m4a1.mdl`, distinct
     // from stock `models/w_ak47.mdl`) and 2.5x damage multiplier.

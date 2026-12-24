@@ -75,11 +75,16 @@ fn userid(b: &mut Bench, slot: u8) -> i32 {
     b.run(move |_, eng| eng.client_userid(slot))
 }
 
-/// Lets `secs` seconds of server time pass (a frame takes at most 0.25 s of it).
+/// Lets `secs` seconds of server time pass (a frame takes at most 0.25 s of it). The last 0.3 s
+/// go by in short frames: after a long frame a client's next update is due that frame's time and
+/// an interval later, and the tests read what comes after it.
 fn advance(b: &mut Bench, secs: f64) {
     let until = b.now + secs;
-    while b.now < until {
+    while b.now < until - 0.55 {
         b.now += 0.24;
+        b.step(1);
+    }
+    while b.now < until {
         b.step(1);
     }
 }
@@ -837,7 +842,7 @@ fn gap_074_amxx_setters_send_the_hud_and_scoreboard_messages() {
     b.run(|game, eng| {
         let mut hooks = GameStateAmxxHooks(game.state_mut());
         hooks.set_user_money(0, eng, 4321, true);
-        hooks.set_user_team(1, eng, 2);
+        hooks.set_user_team(1, eng, 2, 0, true);
         hooks.set_user_deaths(1, eng, 7, true);
         hooks.set_user_deaths(1, eng, 9, false);
     });

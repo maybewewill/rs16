@@ -125,6 +125,30 @@ pub trait CsHookSink: Send {
         HookAction::Continue
     }
 
+    /// The player asks for the item `CSI_*` (`attempt`), or is about to get it for its money
+    /// (`CS_OnBuyAttempt`, `CS_OnBuy`).
+    fn on_buy(
+        &mut self,
+        _g: &mut GameState,
+        _eng: &mut EngineApi<'_>,
+        _slot: u8,
+        _item: i32,
+        _attempt: bool,
+    ) -> HookAction {
+        HookAction::Continue
+    }
+
+    /// A command the game gives for a bot or while quick buying (`CS_InternalCommand`).
+    fn on_internal_command(
+        &mut self,
+        _g: &mut GameState,
+        _eng: &mut EngineApi<'_>,
+        _slot: u8,
+        _command: &str,
+    ) -> HookAction {
+        HookAction::Continue
+    }
+
     fn on_can_have_player_item(
         &mut self,
         _g: &mut GameState,
@@ -328,7 +352,7 @@ pub trait CsHookSink: Send {
         _victim_slot: u8,
         _attacker: Option<u8>,
         _damage: &mut f32,
-        _dir: Vec3,
+        _dir: &mut Vec3,
         _damage_bits: &mut u32,
     ) -> HookAction {
         HookAction::Continue
@@ -482,45 +506,56 @@ impl CustomWeaponRegistry {
     }
 
     /// Precaches all models and fire sounds declared by registered custom weapons.
-    pub fn precache_all(&self, eng: &mut EngineApi<'_>) {
-        for spec in self.specs.values() {
-            for model in [&spec.v_model, &spec.p_model, &spec.w_model]
-                .into_iter()
-                .flatten()
-            {
-                if !model.is_empty() {
-                    let _ = eng.precache_model(model);
-                }
-            }
-            if let Some(sound) = &spec.fire_sound
-                && !sound.is_empty()
-            {
-                let _ = eng.precache_sound(sound);
-            }
+    pub fn precache_all(&mut self, eng: &mut EngineApi<'_>) {
+        for spec in self.specs.values_mut() {
+            precache_custom_weapon(eng, spec);
         }
     }
+}
+
+/// A client that cannot get a precached model leaves the game, so a weapon does without the files
+/// that the server does not have.
+fn precache_custom_weapon(eng: &mut EngineApi<'_>, spec: &mut CustomWeaponSpec) {
+    for model in [&mut spec.v_model, &mut spec.p_model, &mut spec.w_model] {
+        model.take_if(|m| m.is_empty() || plugin_file_missing(eng, model_name(m)));
+        if let Some(name) = model {
+            let _ = eng.precache_model(name);
+        }
+    }
+    if let Some(sound) = &spec.fire_sound {
+        precache_plugin_sound(eng, sound);
+    }
+}
+
+/// The name of a model of a custom weapon: `!` in front only tells `precache_model` that the
+/// game can do without it.
+pub(crate) fn model_name(model: &str) -> &str {
+    model.strip_prefix('!').unwrap_or(model)
+}
+
+/// Precaches a sound of a plugin, unless the server does not have it.
+pub fn precache_plugin_sound(eng: &mut EngineApi<'_>, sample: &str) {
+    if !sample.is_empty() && !plugin_file_missing(eng, &format!("sound/{sample}")) {
+        let _ = eng.precache_sound(sample);
+    }
+}
+
+fn plugin_file_missing(eng: &EngineApi<'_>, name: &str) -> bool {
+    let missing = eng.file_missing(name);
+    if missing {
+        tracing::warn!(file = name, "a plugin wants a file that is not there");
+    }
+    missing
 }
 
 /// Registers a [`CustomWeaponSpec`] and attempts to precache its assets if the precache table is open.
 pub fn register_custom_weapon(
     g: &mut GameState,
     eng: Option<&mut EngineApi<'_>>,
-    spec: CustomWeaponSpec,
+    mut spec: CustomWeaponSpec,
 ) {
     if let Some(eng) = eng {
-        for model in [&spec.v_model, &spec.p_model, &spec.w_model]
-            .into_iter()
-            .flatten()
-        {
-            if !model.is_empty() {
-                let _ = eng.precache_model(model);
-            }
-        }
-        if let Some(sound) = &spec.fire_sound
-            && !sound.is_empty()
-        {
-            let _ = eng.precache_sound(sound);
-        }
+        precache_custom_weapon(eng, &mut spec);
     }
     g.custom_weapons.register(spec);
 }
@@ -867,13 +902,12 @@ pub fn send_motd_window(eng: &mut EngineApi<'_>, spec: &ShowMotdSpec) {
     if !spec.title.is_empty() {
         eng.send_usermsg(
             MsgDest::One(spec.slot),
-            &CsUserMsg::ServerName(spec.title.clone()),
+            &CsUserMsg::ServerName(messages::fit(&spec.title, 1).to_string()),
         );
     }
     let chunks = messages::motd_chunks(spec.body.as_bytes());
     if chunks.is_empty() {
         let _ = messages::send_raw(eng, MsgDest::One(spec.slot), "MOTD", &[1, 0]);
-        return;
     }
     for (finished, chunk) in chunks {
         let mut payload = Vec::with_capacity(chunk.len() + 2);
@@ -881,6 +915,10 @@ pub fn send_motd_window(eng: &mut EngineApi<'_>, spec: &ShowMotdSpec) {
         payload.extend_from_slice(chunk);
         payload.push(0);
         let _ = messages::send_raw(eng, MsgDest::One(spec.slot), "MOTD", &payload);
+    }
+    // The scoreboard shows the same name.
+    if !spec.title.is_empty() {
+        messages::server_name(eng, spec.slot);
     }
 }
 
@@ -1411,6 +1449,7 @@ pub fn give_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, item: &st
             inventory::give_shield(g, eng, slot, true, eng.client_edict(slot));
             true
         }
+        ammo if ammo.starts_with("ammo_") => crate::items::give_ammo_item(g, eng, slot, ammo),
         other => inventory::give_named_item(g, eng, slot, other),
     }
 }

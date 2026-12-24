@@ -7,14 +7,18 @@
 //! - Packed & unpacked AMX string helpers (`get_amx_string`, `set_amx_string`)
 
 pub use crate::amxxfile::AmxError;
+use std::sync::Arc;
+
 use crate::amxxfile::{AmxHeader, ParsedAmx, SymbolEntry};
+use crate::debug::{DebugInfo, TraceLine};
 
 /// Safety margin kept between heap top (`hea`) and stack pointer (`stk`), in bytes
 /// (`STKMARGIN = 16 * sizeof(cell)` in `amxx_amx.cpp:1561`).
 pub const STKMARGIN: i32 = 16 * 4;
 
-/// Default maximum VM instructions executed per `exec()` call.
-pub const DEFAULT_MAX_STEPS: u64 = 1_000_000;
+/// Default maximum VM instructions per `exec()` call: the original has no limit, this only ends
+/// an endless loop (about half a second) instead of hanging the server.
+pub const DEFAULT_MAX_STEPS: u64 = 50_000_000;
 
 /// Maximum string bytes read by `get_amx_string` to avoid unbounded scans.
 const MAX_AMX_STRING_BYTES: usize = 65_536;
@@ -224,7 +228,7 @@ impl NativeDispatch for NoopNatives {
 }
 
 /// Pure-Rust 32-bit Pawn 3.2 abstract machine.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PawnVm {
     header: AmxHeader,
     code: Vec<u8>,
@@ -253,6 +257,36 @@ pub struct PawnVm {
     exec_depth: usize,
     max_steps: u64,
     last_steps: u64,
+    /// The data segment as it is in the file, for a fresh start on every map.
+    initial_data: Arc<[u8]>,
+    debug: Option<Arc<DebugInfo>>,
+    /// The native that was called last.
+    last_native: usize,
+}
+
+/// `floatround`: to the nearest, a half goes up; or down, up, towards zero.
+pub(crate) fn float_round(x: f32, mode: i32) -> i32 {
+    let x = f64::from(x);
+    let whole = match mode {
+        1 => x.floor(),
+        2 => x.ceil(),
+        3 => x.trunc(),
+        _ => (x + 0.5).floor(),
+    };
+    whole as i32
+}
+
+/// How many of the first `max` bytes to keep so that no multi-byte character is cut in two.
+pub(crate) fn fitting(s: &[u8], max: usize) -> usize {
+    if max >= s.len() || s[max] & 0xC0 != 0x80 {
+        return max.min(s.len());
+    }
+    let start = (0..max).rev().find(|&i| s[i] & 0xC0 != 0x80).unwrap_or(0);
+    let whole = (1..=4).any(|k| {
+        let c = s.get(start..start + k);
+        c.is_some_and(|c| std::str::from_utf8(c).is_ok())
+    });
+    if whole { start } else { max }
 }
 
 impl PawnVm {
@@ -276,6 +310,9 @@ impl PawnVm {
         Ok(Self {
             header: parsed.header,
             code,
+            initial_data: data.clone().into(),
+            debug: parsed.debug.clone(),
+            last_native: 0,
             data,
             publics: parsed.publics.clone(),
             natives: parsed.natives.clone(),
@@ -294,6 +331,67 @@ impl PawnVm {
             max_steps: DEFAULT_MAX_STEPS,
             last_steps: 0,
         })
+    }
+
+    /// Puts the plugin back into the state it was loaded in.
+    pub fn reset(&mut self) {
+        self.data.copy_from_slice(&self.initial_data);
+        self.pri = 0;
+        self.alt = 0;
+        self.frm = 0;
+        self.cip = 0;
+        self.hea = self.hlw;
+        self.stk = self.stp;
+        self.reset_stk = self.stp;
+        self.reset_hea = self.hlw;
+        self.exec_depth = 0;
+    }
+
+    /// True for the address of a global variable.
+    pub(crate) fn is_global(&self, addr: i32) -> bool {
+        (0..self.hlw).contains(&addr)
+    }
+
+    /// Name of the native that was called last.
+    pub(crate) fn last_native_name(&self) -> &str {
+        self.natives
+            .get(self.last_native)
+            .map_or("", |n| n.name.as_str())
+    }
+
+    /// Free bytes between heap and stack.
+    pub(crate) fn free_bytes(&self) -> i32 {
+        self.stk - self.hea
+    }
+
+    /// The calls that led to where the plugin stopped, the innermost first.
+    pub(crate) fn trace(&self) -> Vec<TraceLine> {
+        let Some(debug) = &self.debug else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        // The registers point behind the instruction that failed.
+        let mut addr = (self.cip as u32).saturating_sub(4);
+        let mut frame = self.frm;
+        loop {
+            out.push(TraceLine {
+                line: debug.line(addr).unwrap_or(0),
+                function: debug.function(addr).unwrap_or("<unknown>").to_string(),
+                file: debug.file(addr).unwrap_or("<unknown>").to_string(),
+            });
+            let up = self.read_cell(frame).unwrap_or(0);
+            let ret = self.read_cell(frame.wrapping_add(4)).unwrap_or(0);
+            if ret <= 0 || up <= frame || out.len() >= 64 {
+                return out;
+            }
+            addr = (ret as u32).saturating_sub(4);
+            frame = up;
+        }
+    }
+
+    /// `AMX_FLAG_*` of the file.
+    pub(crate) fn header_flags(&self) -> i32 {
+        i32::from(self.header.flags)
     }
 
     /// Sets the per-invocation instruction fuel limit.
@@ -436,6 +534,17 @@ impl PawnVm {
         self.read_cell(off)
     }
 
+    /// Reads a cell passed in the `...` part of a native's parameters: the compiler passes those
+    /// by reference.
+    pub fn arg(&self, params_addr: i32, index: usize) -> Result<i32, AmxError> {
+        self.read_cell(self.param(params_addr, index)?)
+    }
+
+    /// [`arg`](Self::arg) as a float.
+    pub fn arg_f32(&self, params_addr: i32, index: usize) -> Result<f32, AmxError> {
+        Ok(f32::from_bits(self.arg(params_addr, index)? as u32))
+    }
+
     /// Reads 1-based native parameter `index` as IEEE-754 `f32` cell bits.
     pub fn param_f32(&self, params_addr: i32, index: usize) -> Result<f32, AmxError> {
         Ok(f32::from_bits(self.param(params_addr, index)? as u32))
@@ -449,41 +558,7 @@ impl PawnVm {
 
     /// Reads a packed or unpacked Pawn string starting at `amx_addr` (`amxx_amx.cpp:3848`).
     pub fn get_amx_string(&self, amx_addr: i32) -> Result<String, AmxError> {
-        self.verify_data_addr(amx_addr, 4)?;
-        let first = self.read_cell(amx_addr)? as u32;
-        const UNPACKEDMAX: u32 = 0x00FF_FFFF;
-
-        let mut bytes = Vec::new();
-        if first > UNPACKEDMAX {
-            // Packed string: 4 bytes per cell, big-endian byte order inside each cell.
-            let mut cursor = amx_addr;
-            'outer: while bytes.len() < MAX_AMX_STRING_BYTES {
-                let cell = self.read_cell(cursor)? as u32;
-                for shift in [24, 16, 8, 0] {
-                    let b = ((cell >> shift) & 0xFF) as u8;
-                    if b == 0 {
-                        break 'outer;
-                    }
-                    bytes.push(b);
-                    if bytes.len() >= MAX_AMX_STRING_BYTES {
-                        break 'outer;
-                    }
-                }
-                cursor = cursor.checked_add(4).ok_or(AmxError::MemoryAccess)?;
-            }
-        } else {
-            // Unpacked string: 1 byte per cell.
-            let mut cursor = amx_addr;
-            while bytes.len() < MAX_AMX_STRING_BYTES {
-                let cell = self.read_cell(cursor)?;
-                if cell == 0 {
-                    break;
-                }
-                bytes.push((cell & 0xFF) as u8);
-                cursor = cursor.checked_add(4).ok_or(AmxError::MemoryAccess)?;
-            }
-        }
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok(String::from_utf8_lossy(&self.get_bytes(amx_addr)?).into_owned())
     }
 
     /// Writes an unpacked NUL-terminated string into AMX memory at `amx_addr`, writing at most
@@ -494,275 +569,61 @@ impl PawnVm {
         s: &str,
         max_chars: usize,
     ) -> Result<usize, AmxError> {
-        let src = s.as_bytes();
-        let count = src.len().min(max_chars);
-        for (i, &b) in src.iter().take(count).enumerate() {
-            let cell_addr = amx_addr
-                .checked_add((i as i32) * 4)
-                .ok_or(AmxError::MemoryAccess)?;
-            self.write_cell(cell_addr, i32::from(b))?;
-        }
-        let nul_addr = amx_addr
-            .checked_add((count as i32) * 4)
-            .ok_or(AmxError::MemoryAccess)?;
-        self.write_cell(nul_addr, 0)?;
-        Ok(count)
+        self.set_bytes(amx_addr, s.as_bytes(), max_chars)
     }
 
-    /// Formats an AMX vararg string (`amxx_format`, supporting `%s`, `%d`, `%i`, `%u`, `%f`,
-    /// `%x`, `%X`, `%c`, `%%`, `%L`, width & precision).
-    pub fn format_amx_string(
-        &self,
-        params_addr: i32,
-        fmt_param_idx: usize,
-        first_arg_idx: usize,
-    ) -> Result<String, AmxError> {
-        self.format_amx_string_with_lang(params_addr, fmt_param_idx, first_arg_idx, None, None)
-    }
-
-    /// Formats an AMX vararg string with optional [`cs_mod_api::services::LangCatalog`] support
-    /// for `%L` (`LANG_PLAYER` / `LANG_SERVER` / 1-based player index).
-    pub fn format_amx_string_with_lang(
-        &self,
-        params_addr: i32,
-        fmt_param_idx: usize,
-        first_arg_idx: usize,
-        fallback_slot: Option<u8>,
-        lang: Option<&cs_mod_api::services::LangCatalog>,
-    ) -> Result<String, AmxError> {
-        let fmt = self.param_string(params_addr, fmt_param_idx)?;
-        let argc = self.param_count(params_addr)?;
-        let mut arg_idx = first_arg_idx;
-        self.format_template_with_lang(
-            &fmt,
-            params_addr,
-            argc,
-            &mut arg_idx,
-            fallback_slot,
-            lang,
-            0,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn format_template_with_lang(
-        &self,
-        fmt: &str,
-        params_addr: i32,
-        argc: usize,
-        arg_idx: &mut usize,
-        fallback_slot: Option<u8>,
-        lang: Option<&cs_mod_api::services::LangCatalog>,
-        depth: u8,
-    ) -> Result<String, AmxError> {
-        let mut out = String::with_capacity(fmt.len());
-        let bytes = fmt.as_bytes();
-        let mut i = 0;
-
-        while i < bytes.len() {
-            if bytes[i] != b'%' {
-                // Push UTF-8 chunk cleanly.
-                let ch = fmt[i..].chars().next().unwrap_or('\0');
-                out.push(ch);
-                i += ch.len_utf8();
-                continue;
-            }
-            i += 1;
-            if i >= bytes.len() {
-                out.push('%');
+    /// Reads a packed or unpacked Pawn string as bytes.
+    pub fn get_bytes(&self, amx_addr: i32) -> Result<Vec<u8>, AmxError> {
+        self.verify_data_addr(amx_addr, 4)?;
+        let first = self.read_cell(amx_addr)? as u32;
+        let packed = first > 0x00FF_FFFF;
+        let mut bytes = Vec::new();
+        let mut cursor = amx_addr;
+        while bytes.len() < MAX_AMX_STRING_BYTES {
+            let cell = self.read_cell(cursor)?;
+            if packed {
+                for b in cell.to_be_bytes() {
+                    if b == 0 {
+                        return Ok(bytes);
+                    }
+                    bytes.push(b);
+                }
+            } else if cell == 0 {
                 break;
-            }
-            if bytes[i] == b'%' {
-                out.push('%');
-                i += 1;
-                continue;
-            }
-
-            // Parse optional flags/width/precision.
-            let mut left_align = false;
-            let mut zero_pad = false;
-            while i < bytes.len() && matches!(bytes[i], b'-' | b'0' | b'+' | b' ') {
-                if bytes[i] == b'-' {
-                    left_align = true;
-                } else if bytes[i] == b'0' {
-                    zero_pad = true;
-                }
-                i += 1;
-            }
-            let mut width: Option<usize> = None;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                let d = (bytes[i] - b'0') as usize;
-                width = Some(width.unwrap_or(0).saturating_mul(10).saturating_add(d));
-                i += 1;
-            }
-            let mut precision: Option<usize> = None;
-            if i < bytes.len() && bytes[i] == b'.' {
-                i += 1;
-                let mut prec = 0usize;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    prec = prec
-                        .saturating_mul(10)
-                        .saturating_add((bytes[i] - b'0') as usize);
-                    i += 1;
-                }
-                precision = Some(prec);
-            }
-            if i >= bytes.len() {
-                break;
-            }
-            let spec = bytes[i];
-            i += 1;
-
-            if *arg_idx > argc {
-                return Err(AmxError::Params(
-                    "format string has too few arguments".into(),
-                ));
-            }
-            let cell = self.param(params_addr, *arg_idx)?;
-            *arg_idx += 1;
-
-            let formatted = match spec {
-                b's' => {
-                    let s = self.get_amx_string(cell)?;
-                    if let Some(p) = precision {
-                        s.chars().take(p).collect()
-                    } else {
-                        s
-                    }
-                }
-                b'd' | b'i' => {
-                    let v = self.read_cell_or_val(cell, params_addr, *arg_idx - 1)?;
-                    format!("{v}")
-                }
-                b'u' => {
-                    let v = self.read_cell_or_val(cell, params_addr, *arg_idx - 1)? as u32;
-                    format!("{v}")
-                }
-                b'x' => {
-                    let v = self.read_cell_or_val(cell, params_addr, *arg_idx - 1)? as u32;
-                    format!("{v:x}")
-                }
-                b'X' => {
-                    let v = self.read_cell_or_val(cell, params_addr, *arg_idx - 1)? as u32;
-                    format!("{v:X}")
-                }
-                b'f' => {
-                    let raw = self.read_cell_or_val(cell, params_addr, *arg_idx - 1)? as u32;
-                    let f = f32::from_bits(raw);
-                    let prec = precision.unwrap_or(6).min(16);
-                    format!("{f:.prec$}")
-                }
-                b'c' => {
-                    let v = self.read_cell_or_val(cell, params_addr, *arg_idx - 1)? as u8;
-                    String::from(v as char)
-                }
-                b'L' => {
-                    // Lang key: `%L` consumes target player id (`LANG_PLAYER`/`LANG_SERVER`/`1..=32`) + lang key.
-                    let target_id = if cell < 0 || cell % 4 != 0 {
-                        cell
-                    } else {
-                        self.read_cell(cell).unwrap_or(cell)
-                    };
-                    if *arg_idx <= argc {
-                        let key_addr = self.param(params_addr, *arg_idx)?;
-                        *arg_idx += 1;
-                        let key = self.get_amx_string(key_addr).unwrap_or_default();
-                        if let Some(catalog) = lang {
-                            let target_slot = if target_id == cs_mod_api::services::LANG_SERVER {
-                                None
-                            } else if target_id == cs_mod_api::services::LANG_PLAYER {
-                                fallback_slot
-                            } else if (1..=32).contains(&target_id) {
-                                Some((target_id - 1) as u8)
-                            } else {
-                                None
-                            };
-                            let lang_code = catalog.player_lang(target_slot);
-                            let tmpl = catalog
-                                .lookup_key(lang_code, &key)
-                                .unwrap_or(&key)
-                                .to_string();
-                            if depth < 2 && tmpl.contains('%') {
-                                self.format_template_with_lang(
-                                    &tmpl,
-                                    params_addr,
-                                    argc,
-                                    arg_idx,
-                                    target_slot.or(fallback_slot),
-                                    lang,
-                                    depth + 1,
-                                )?
-                            } else {
-                                tmpl
-                            }
-                        } else {
-                            key
-                        }
-                    } else {
-                        String::new()
-                    }
-                }
-                other => {
-                    let mut tmp = String::from('%');
-                    tmp.push(other as char);
-                    tmp
-                }
-            };
-
-            if let Some(w) = width
-                && formatted.len() < w
-            {
-                let pad = w - formatted.len();
-                let pad_char = if zero_pad && !left_align { '0' } else { ' ' };
-                if left_align {
-                    out.push_str(&formatted);
-                    for _ in 0..pad {
-                        out.push(' ');
-                    }
-                } else {
-                    for _ in 0..pad {
-                        out.push(pad_char);
-                    }
-                    out.push_str(&formatted);
-                }
             } else {
-                out.push_str(&formatted);
+                bytes.push(cell as u8);
             }
+            cursor = cursor.checked_add(4).ok_or(AmxError::MemoryAccess)?;
         }
-
-        Ok(out)
+        Ok(bytes)
     }
 
-    fn read_cell_or_val(
-        &self,
-        cell: i32,
-        _params_addr: i32,
-        _arg_idx: usize,
-    ) -> Result<i32, AmxError> {
-        // In Pawn varargs (`format`, `client_print`, etc.), scalar arguments like `%d`/`%f`
-        // are passed by reference (their address in AMX data/stack) by the Pawn compiler!
-        // However, synthetic callers may also pass direct values or stack/data addresses.
-        // Wait: in Pawn `native format(output[], len, const format[], any:...)`:
-        // Pawn ALWAYS passes varargs (`...`) by reference! Let's check if `cell` is a valid
-        // data/stack cell address when reading from `amxxpc`-compiled plugins vs direct tests:
-        // Actually, for `%d` in real Pawn `format("%d", x)`, `x` is passed by reference (`addr`
-        // into `data`), while `format_amx_string` in AMXX reads `*get_amxaddr(amx, params[i])`.
-        // To support BOTH real Pawn by-ref varargs AND direct integer/float values if someone
-        // passes an out-of-range scalar, wait: what if scalar `5` happens to look like data
-        // address `4`? Address `0` is possible in data!
-        // In Pawn compiler (`sc3.c`), `...` ALWAYS passes by reference (address of variable/const
-        // on heap/stack/data). Let's read by reference if `verify_data_addr(cell, 4)` succeeds
-        // ONLY? Wait: if `x = 12` and `data.len() == 1024`, `12` is a valid data address!
-        // So reading by-reference MUST be the rule for Pawn varargs — wait: what if in our tests
-        // we construct Pawn bytecode with `PUSH_C` pointing to data/stack? Yes! When assembling
-        // Pawn calls to `format` / `client_print`, varargs are placed in data or stack and their
-        // address is pushed, OR let's check `amxx_amx.cpp`!
-        // In `amxx_amx.cpp` (`amxmodx` `format_amxstring`), `*get_amxaddr(amx, params[parm++])`
-        // ALWAYS dereferences the parameter as an address!
-        // Wait: what if a test pushes a small immediate `PUSH_C 42` for `client_print`? No, a real
-        // Pawn compiler creates a stack/data slot and pushes its address for `any:...`!
-        // So dereferencing `cell` via `self.read_cell(cell)` matches real AMX Mod X 100%.
-        self.read_cell(cell)
+    /// Writes at most `max` bytes plus the terminator and returns how many were written. A
+    /// multi-byte character that does not fit is left out whole (`set_amxstring_utf8`).
+    pub fn set_bytes(&mut self, amx_addr: i32, s: &[u8], max: usize) -> Result<usize, AmxError> {
+        let n = fitting(s, max);
+        for (i, &b) in s[..n].iter().chain(std::iter::once(&0)).enumerate() {
+            self.write_cell(amx_addr.wrapping_add(i as i32 * 4), i32::from(b))?;
+        }
+        Ok(n)
+    }
+
+    pub fn param_bytes(&self, params_addr: i32, index: usize) -> Result<Vec<u8>, AmxError> {
+        self.get_bytes(self.param(params_addr, index)?)
+    }
+
+    /// Parameter `index`, or `default` when the plugin was compiled against a shorter signature.
+    pub fn param_or(&self, params_addr: i32, index: usize, default: i32) -> Result<i32, AmxError> {
+        if index <= self.param_count(params_addr)? {
+            self.param(params_addr, index)
+        } else {
+            Ok(default)
+        }
+    }
+
+    /// Address of the argument block of the plugin function that is calling a native.
+    pub fn caller_params(&self) -> i32 {
+        self.frm.wrapping_add(8)
     }
 
     /// Executes `entry` (`ExecEntry::Main`, `ExecEntry::Public(idx)`, or `ExecEntry::Continue`)
@@ -777,16 +638,6 @@ impl PawnVm {
         let saved_reset_stk = self.reset_stk;
         let saved_reset_hea = self.reset_hea;
 
-        // `reset_hea` tracks `hlw` or whatever was allotted before `exec`?
-        // Wait: if caller called `allot_string` before `exec`, `self.hea` is already advanced,
-        // and we should restore `hea` back to `hlw`? No: if caller did NOT call `allot_string`
-        // before `exec`, `reset_hea == self.hea == self.hlw`. If caller DID call `allot_string`
-        // for `exec` args, restoring `self.hea = self.hlw` (if not nested) or keeping caller's
-        // `release_heap` handles it. Even cleaner: `exec` saves `prev_hea = self.hea`, `prev_stk = self.stk`,
-        // and restores them on return (unless `Sleep`), while `allot_string` callers can either
-        // `release_heap` or let `exec_with_strings` clean up! Let's match `amxx_amx.cpp:1724-1725`:
-        // `reset_stk = stk; reset_hea = hea;` (before pushing args, `amx_Push` already pushed args,
-        // so `reset_stk` becomes `stk + args.len() * 4`).
         let mut reset_stk = self.stk;
         let mut reset_hea = self.hea;
 
@@ -1524,13 +1375,7 @@ impl PawnVm {
                 OP_FLOAT_ROUND => {
                     let a = f32::from_bits(self.read_cell(stk.wrapping_add(4))? as u32);
                     let mode = self.read_cell(stk.wrapping_add(8))?;
-                    let rounded = match mode {
-                        1 => a.floor(),
-                        2 => a.ceil(),
-                        3 => a.trunc(),
-                        _ => a.round(),
-                    };
-                    *pri = rounded as i32;
+                    *pri = float_round(a, mode);
                 }
                 OP_FLOAT_CMP => {
                     let a = f32::from_bits(self.read_cell(stk.wrapping_add(4))? as u32);
@@ -1567,11 +1412,19 @@ impl PawnVm {
             .ok_or(AmxError::InvalidIndex)?
             .name
             .clone();
+        self.last_native = idx;
         self.cip = cip;
         self.hea = hea;
         self.frm = frm;
         self.stk = stk;
-        host.call_native(self, idx, &name, stk)
+        let result = host.call_native(self, idx, &name, stk);
+        if result.is_err() {
+            // The native may have run other functions of this plugin.
+            self.last_native = idx;
+            self.cip = cip;
+            self.frm = frm;
+        }
+        result
     }
 
     fn cond_jump(&self, cip: &mut usize, cond: bool) -> Result<(), AmxError> {

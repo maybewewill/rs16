@@ -189,7 +189,9 @@ fn signon_survives_duplicates_and_reordering() {
     let mut probe = h.add_probe("Player");
     probe.transport_mut().set_faults(Faults {
         duplicate_every: 2,
-        swap_every: 3,
+        // Not 2 or 3: a joiner gets one datagram per datagram, and then the one that carries the
+        // reliable data again would always be among the late ones.
+        swap_every: 4,
         ..Faults::default()
     });
     step_until(&mut h, &mut [&mut probe], 1000, "InGame", |_, p| {
@@ -201,6 +203,36 @@ fn signon_survives_duplicates_and_reordering() {
     let stats = probe.transport().fault_stats();
     assert!(stats.duplicated > 0, "{stats:?}");
     assert!(stats.swapped > 0, "{stats:?}");
+}
+
+/// `SV_SendClientMessages` (hw.dll `0x1020d7c0`): whoever is still joining gets one datagram per
+/// datagram, and a player in the game none once `sv_failuretime` went by without a word.
+#[test]
+fn the_server_does_not_talk_to_the_silent() {
+    let mut h = Harness::new(4);
+    let mut probe = h.add_probe("Player");
+    step_until(&mut h, &mut [&mut probe], 200, "sign-on", |_, p| {
+        p[0].state() == &ProbeState::Signon
+    });
+    h.step(&mut [], 5);
+    for _ in 0..20 {
+        assert_eq!(h.step_tapped(&mut []).sent, []);
+    }
+    let tap = h.step_tapped(&mut [&mut probe]);
+    assert!(tap.received > 0);
+    assert_eq!(tap.sent.len(), 1);
+
+    step_until(&mut h, &mut [&mut probe], 300, "InGame", |_, p| {
+        p[0].state() == &ProbeState::InGame
+    });
+    let sent = |h: &mut Harness| {
+        (0..20)
+            .map(|_| h.step_tapped(&mut []).sent.len())
+            .sum::<usize>()
+    };
+    assert!(sent(&mut h) > 0, "half a second is not over");
+    h.step(&mut [], 40);
+    assert_eq!(sent(&mut h), 0);
 }
 
 #[test]

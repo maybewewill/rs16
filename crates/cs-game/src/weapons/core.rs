@@ -483,11 +483,13 @@ impl<'a, 'e> WeaponCtx<'a, 'e> {
         let effective_view = custom
             .as_ref()
             .and_then(|s| s.v_model.as_deref())
+            .map(crate::mod_hooks::model_name)
             .filter(|s| !s.is_empty())
             .unwrap_or(view_model);
         let effective_weapon = custom
             .as_ref()
             .and_then(|s| s.p_model.as_deref())
+            .map(crate::mod_hooks::model_name)
             .filter(|s| !s.is_empty())
             .unwrap_or(weapon_model);
         let deploy_delay = custom

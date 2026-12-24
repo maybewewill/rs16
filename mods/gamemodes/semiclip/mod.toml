@@ -6,5 +6,5 @@ api_version = 2
 side = "server"
 entry_server = "server.wasm"
 permissions = ["entities", "messages"]
-fuel_per_frame = 500000
+fuel_per_frame = 2000000
 max_memory_bytes = 4194304

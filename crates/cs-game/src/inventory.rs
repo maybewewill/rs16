@@ -1492,6 +1492,7 @@ pub(crate) fn create_weapon_box(
         .as_deref()
         .and_then(|cid| g.custom_weapons.get(cid))
         .and_then(|spec| spec.w_model.as_deref())
+        .map(crate::mod_hooks::model_name)
         .filter(|m| !m.is_empty())
         .map(str::to_string);
     let flags = item_info(id).map_or(0, |i| i.flags);

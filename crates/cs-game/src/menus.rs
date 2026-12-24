@@ -46,6 +46,37 @@ pub enum Menu {
     ClientBuy,
 }
 
+impl Menu {
+    /// The values of the original's `_Menu`; `Menu_IGChooseTeam` (2) is the team menu here.
+    const NUMBERS: [(i32, Self); 15] = [
+        (0, Self::Off),
+        (1, Self::ChooseTeam),
+        (2, Self::ChooseTeam),
+        (3, Self::ChooseAppearance),
+        (4, Self::Buy),
+        (5, Self::BuyPistol),
+        (6, Self::BuyRifle),
+        (7, Self::BuyMachineGun),
+        (8, Self::BuyShotgun),
+        (9, Self::BuySubMachineGun),
+        (10, Self::BuyItem),
+        (11, Self::Radio1),
+        (12, Self::Radio2),
+        (13, Self::Radio3),
+        (14, Self::ClientBuy),
+    ];
+
+    pub fn number(self) -> i32 {
+        let known = Self::NUMBERS.iter().find(|(_, m)| *m == self);
+        known.map_or(0, |(n, _)| *n)
+    }
+
+    pub fn from_number(number: i32) -> Self {
+        let known = Self::NUMBERS.iter().find(|(n, _)| *n == number);
+        known.map_or(Self::Off, |(_, m)| *m)
+    }
+}
+
 /// `VGUI_Menu_Team`, `VGUI_Menu_Class_T`, `VGUI_Menu_Class_CT` (`cdll_dll.h`): the ids the
 /// client's `VGUIMenu` handler opens a panel by.
 pub const VGUI_MENU_TEAM: u8 = 2;

@@ -1366,6 +1366,23 @@ impl GameEntity for Grenade {
         self.is_c4
     }
 
+    fn member(&self, name: &str) -> Option<i32> {
+        Some(match name {
+            "m_bIsC4" => i32::from(self.is_c4),
+            "m_bStartDefuse" => i32::from(self.start_defuse),
+            "m_flC4Blow" => self.c4_blow.to_bits() as i32,
+            "m_pentCurBombTarget" => self.cur_bomb_target.map_or(-1, |id| i32::from(id.index)),
+            _ => return None,
+        })
+    }
+
+    fn set_member(&mut self, name: &str, cell: i32) -> bool {
+        if name == "m_flC4Blow" {
+            self.c4_blow = f32::from_bits(cell as u32);
+        }
+        name == "m_flC4Blow"
+    }
+
     fn is_planted_live_c4(&self) -> bool {
         self.is_c4 && !self.just_blew
     }

@@ -7,6 +7,7 @@
 mod common;
 
 use common::{Bench, entity, spawns};
+use cs_amxx::AmxxCsHooks;
 use cs_assets::bsp::Entity;
 use cs_engine::consts::{FL_ONGROUND, SOLID_TRIGGER};
 use cs_engine::{EdictId, EngineApi, GameDll};
@@ -390,6 +391,35 @@ fn releasing_attack_or_leaving_zone_cancels_plant() {
         assert_eq!(eng.ent(eng.client_edict(0)).unwrap().max_speed, 250.0);
         assert!(game.grenades(eng).is_empty());
     });
+}
+
+#[test]
+fn a_plugin_moves_the_time_of_the_bomb() {
+    let mut b = bomb_arena(vec![]);
+    b.run(|game, eng| {
+        game.restart_round_now(eng);
+        game.end_freeze_period(eng);
+        eng.set_origin(eng.client_edict(0), ZONE_AT);
+        eng.set_origin(eng.client_edict(1), Vec3::new(3000.0, 0.0, 0.0));
+        ensure_c4(game, eng, 0);
+    });
+    let bomb = plant_bomb_at_zone(&mut b, 0).index;
+    b.probe.clear_messages();
+    b.run(move |game, eng| {
+        let read = |game: &CsGame, eng: &EngineApi<'_>, name| game.ent_data(bomb, eng, name, 0);
+        assert_eq!(read(game, eng, "m_bIsC4"), Some(1));
+        assert_eq!(read(game, eng, "m_bStartDefuse"), Some(0));
+        let time = f32::from_bits(read(game, eng, "m_flC4Blow").unwrap() as u32);
+        assert!(f64::from(time) > eng.time() + 8.0);
+        let soon = (eng.time() as f32 + 1.0).to_bits() as i32;
+        assert!(game.set_ent_data(bomb, eng, "m_flC4Blow", 0, soon));
+        assert!(!game.set_ent_data(bomb, eng, "m_bIsC4", 0, 0));
+    });
+    let explode = sound_id(&mut b, "weapons/c4_explode1.wav");
+    b.step(80);
+    assert!(!sound_indices(&b).iter().any(|s| s.0 == explode));
+    b.step(120);
+    assert!(sound_indices(&b).iter().any(|s| s.0 == explode));
 }
 
 #[test]

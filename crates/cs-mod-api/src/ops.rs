@@ -321,6 +321,20 @@ pub struct ScreenShakeSpec {
     pub frequency: f32,
 }
 
+/// The text of a box that only a client mod draws, for a client that runs none: it stays on the
+/// screen until the next one on the channel, and an empty text takes it away. A client that runs
+/// client mods never gets it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlainHudSpec {
+    pub slot: u8,
+    /// HUD channel, 1 to 4.
+    pub channel: u8,
+    pub x: f32,
+    pub y: f32,
+    pub rgb: [u8; 3],
+    pub text: String,
+}
+
 /// Classic `BarTime` progress bar usermsg (`seconds`, `0` cancels).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BarTimeSpec {

@@ -257,6 +257,11 @@ impl MenuManager {
         }
     }
 
+    /// Closes the open menu of every player; the menus themselves stay.
+    pub fn close_all(&mut self) {
+        self.active.fill(None);
+    }
+
     pub fn clear_owner(&mut self, owner_id: &str) {
         let owned: Vec<u32> = self
             .menus

@@ -480,3 +480,41 @@ fn server_admin_commands_maps_version_ping_stats_user_serverinfo_localinfo_dropc
     h.step(&mut [&mut a, &mut b], 3);
     assert_eq!(h.server.client_count(), 1);
 }
+
+#[test]
+fn a_line_of_the_game_runs_when_the_next_frame_starts() {
+    let mut h = Harness::new(2);
+    h.server.game_mut().act(|eng| {
+        eng.watch_log(true);
+        eng.server_command("hostname \"Set by the game\"");
+        eng.server_command("no_such_command; hostname");
+        assert_ne!(eng.cvar_str("hostname").as_deref(), Some("Set by the game"));
+        eng.log_print("World triggered \"Test\"");
+        assert_eq!(eng.take_watched_log(), ["World triggered \"Test\""]);
+        assert!(eng.take_watched_log().is_empty());
+    });
+    h.step(&mut [], 1);
+    assert_ne!(h.server.cvar_str("hostname"), "Set by the game");
+    h.step(&mut [], 1);
+    assert_eq!(h.server.cvar_str("hostname"), "Set by the game");
+}
+
+#[test]
+fn flags_of_a_cvar_are_the_ones_of_the_original() {
+    let mut h = Harness::new(2);
+    h.server.game_mut().act(|eng| {
+        const FCVAR_SERVER: i32 = 1 << 2;
+        const FCVAR_PROTECTED: i32 = 1 << 5;
+        assert!(eng.register_cvar("test_new", "1", FCVAR_SERVER));
+        assert!(!eng.register_cvar("test_new", "2", 0));
+        assert_eq!(eng.cvar_str("test_new").as_deref(), Some("1"));
+        assert_eq!(eng.cvar_flags("test_new"), Some(FCVAR_SERVER));
+        eng.set_cvar_flags("test_new", FCVAR_SERVER | FCVAR_PROTECTED);
+        assert_eq!(
+            eng.cvar_flags("test_new"),
+            Some(FCVAR_SERVER | FCVAR_PROTECTED)
+        );
+        assert_eq!(eng.cvar_flags("test_none"), None);
+    });
+    h.step(&mut [], 1);
+}

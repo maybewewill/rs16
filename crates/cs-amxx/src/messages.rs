@@ -4,7 +4,7 @@
 //! Clean-room GPL-3.0-or-later implementation referencing AMX Mod X `message_const.inc`,
 //! `messages.inc`, `messages.cpp`, and `CEvent.cpp` (read 2026-11-28).
 
-use cs_engine::MsgDest;
+use cs_engine::{EngineApi, MsgDest};
 use cs_proto48::bitbuf::MsgWriter;
 use cs_proto48::usermsg::{CsUserMsg, decode_cs_usermsg, encode_cs_usermsg};
 use glam::Vec3;
@@ -35,6 +35,24 @@ pub const ARG_ENTITY: i32 = 8;
 pub const BLOCK_NOT: i32 = 0;
 pub const BLOCK_ONCE: i32 = 1;
 pub const BLOCK_SET: i32 = 2;
+
+thread_local! {
+    static OWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Sends a message of a native. The original calls the engine directly there, so no plugin gets
+/// an event or a message hook for it; without that a plugin could answer itself for ever.
+pub(crate) fn own_message<R>(send: impl FnOnce() -> R) -> R {
+    let before = OWN.replace(true);
+    let r = send();
+    OWN.set(before);
+    r
+}
+
+/// True while [`own_message`] sends.
+pub fn is_own_message() -> bool {
+    OWN.get()
+}
 
 /// One typed GoldSrc `UserMsg` argument exposed to AMXX `register_message` (`get_msg_arg_*`,
 /// `set_msg_arg_*`) and `register_event` (`read_data`).
@@ -176,6 +194,12 @@ pub(crate) struct MessageBuilder {
     pub player_id: i32,
     pub hooked: bool,
     pub args: Vec<AmxxMsgArg>,
+}
+
+/// The number of a message by its name; the engine's own have theirs in digits for a name.
+pub fn message_number(eng: &EngineApi<'_>, name: &str) -> i32 {
+    let user = eng.usermsg_registry().id_for_name(name).map(i32::from);
+    user.or_else(|| name.parse().ok()).unwrap_or(0)
 }
 
 /// Converts a `cs_engine::MsgDest` to AMXX `(MSG_*, ent_index, origin)`.
@@ -623,103 +647,6 @@ pub fn cs_usermsg_to_args(msg: &CsUserMsg) -> (&str, Vec<AmxxMsgArg>) {
         other => {
             let (name, bytes) = encode_cs_usermsg(other);
             (name, bytes.into_iter().map(A::Byte).collect())
-        }
-    }
-}
-
-/// Evaluates AMXX `register_event` flags (`a` global, `b` single client, `d` dead, `e` alive) and
-/// condition filters (`"1=1"`, `"2>0"`, `"1!0"`, `"4&ak47"`, etc.).
-pub fn event_matches(
-    flags: &str,
-    conditions: &[String],
-    msg_dest: i32,
-    is_alive: Option<bool>,
-    args: &[AmxxMsgArg],
-) -> bool {
-    let want_global = flags.contains('a');
-    let want_single = flags.contains('b');
-    let is_single = matches!(msg_dest, MSG_ONE | MSG_ONE_UNRELIABLE);
-    if want_global || want_single {
-        if is_single && !want_single {
-            return false;
-        }
-        if !is_single && !want_global {
-            return false;
-        }
-    }
-    let want_dead = flags.contains('d');
-    let want_alive = flags.contains('e');
-    if (want_dead || want_alive)
-        && let Some(alive) = is_alive
-    {
-        if alive && !want_alive {
-            return false;
-        }
-        if !alive && !want_dead {
-            return false;
-        }
-    }
-    for cond in conditions {
-        if cond.is_empty() {
-            continue;
-        }
-        if !eval_event_condition(cond, args) {
-            return false;
-        }
-    }
-    true
-}
-
-fn eval_event_condition(cond: &str, args: &[AmxxMsgArg]) -> bool {
-    let bytes = cond.as_bytes();
-    let mut split = 0usize;
-    while split < bytes.len() && bytes[split].is_ascii_digit() {
-        split += 1;
-    }
-    if split == 0 || split >= bytes.len() {
-        return true;
-    }
-    let Ok(arg_num) = cond[..split].parse::<usize>() else {
-        return true;
-    };
-    if arg_num == 0 || arg_num > args.len() {
-        return false;
-    }
-    let op = bytes[split] as char;
-    let rhs = &cond[split + 1..];
-    let arg = &args[arg_num - 1];
-    match arg {
-        AmxxMsgArg::Str(s) => match op {
-            '=' => s == rhs,
-            '!' => s != rhs,
-            '&' => s.contains(rhs),
-            _ => true,
-        },
-        AmxxMsgArg::Angle(f) | AmxxMsgArg::Coord(f) => {
-            let Ok(v) = rhs.parse::<f32>() else {
-                return false;
-            };
-            match op {
-                '=' => (*f - v).abs() <= f32::EPSILON,
-                '!' => (*f - v).abs() > f32::EPSILON,
-                '>' => *f > v,
-                '<' => *f < v,
-                _ => true,
-            }
-        }
-        _ => {
-            let lhs = arg.as_int();
-            let Ok(v) = rhs.parse::<i32>() else {
-                return false;
-            };
-            match op {
-                '=' => lhs == v,
-                '!' => lhs != v,
-                '>' => lhs > v,
-                '<' => lhs < v,
-                '&' => (lhs & v) != 0,
-                _ => true,
-            }
         }
     }
 }

@@ -4,7 +4,8 @@
 //! `AddToVIPQueue`/`ResetCurrentVIP`/`PickNextVIP`/`ClientDisconnected`, `client.cpp` `become_vip`,
 //! vanilla `!REGAMEDLL_FIXES` / `!REGAMEDLL_ADD`).
 
-use cs_engine::EngineApi;
+use cs_engine::{EngineApi, MsgDest};
+use cs_proto48::usermsg::CsUserMsg;
 
 use crate::GameState;
 use crate::chat::client_print;
@@ -135,6 +136,53 @@ pub(crate) fn reset_current_vip(g: &mut GameState, eng: &mut EngineApi<'_>) {
     let model_path = crate::player::player_model_path(Team::Ct, class, false);
     if eng.model_index(model_path).is_some() {
         eng.set_model(eng.client_edict(slot), model_path);
+    }
+}
+
+/// `cs_set_user_vip`. Without `vip` the model becomes one of the counter-terrorists', whatever
+/// the team; the scoreboard only hears of the VIP and the dead, as from AMXX.
+pub(crate) fn set_vip(
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+    slot: u8,
+    vip: bool,
+    model: bool,
+    scoreboard: bool,
+) {
+    let class = g.random_range(1, 4) as u8;
+    let Some(p) = g
+        .players
+        .get_mut(usize::from(slot))
+        .and_then(Option::as_mut)
+    else {
+        return;
+    };
+    p.is_vip = vip;
+    let alive = p.alive;
+    if model {
+        p.custom_model = None;
+        if !vip {
+            p.class = class;
+        }
+        let name = if vip {
+            "vip"
+        } else {
+            crate::player::model_name(Team::Ct, class)
+        };
+        eng.set_client_key(slot, "model", name);
+        let path = crate::player::player_model_path(Team::Ct, class, vip);
+        if eng.model_index(path).is_some() {
+            eng.set_model(eng.client_edict(slot), path);
+        }
+    }
+    if scoreboard {
+        let flags = match (vip, alive) {
+            (true, _) => crate::messages::SCORE_STATUS_VIP,
+            (false, false) => crate::messages::SCORE_STATUS_DEAD,
+            (false, true) => 0,
+        };
+        let player_id = slot + 1;
+        eng.send_usermsg(MsgDest::All, &CsUserMsg::ScoreAttrib { player_id, flags });
     }
 }
 

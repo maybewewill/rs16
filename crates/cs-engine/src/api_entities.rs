@@ -62,6 +62,11 @@ impl EngineApi<'_> {
         self.edicts.max_clients()
     }
 
+    /// `gpGlobals->maxEntities`: how many entities there can be.
+    pub fn max_entities(&self) -> usize {
+        self.edicts.capacity()
+    }
+
     /// Name of the current map, without `maps/` and `.bsp`.
     pub fn map_name(&self) -> &str {
         &self.map.name
@@ -219,6 +224,11 @@ impl EngineApi<'_> {
         self.precache.precache_sound(name)
     }
 
+    /// See [`PrecacheTables::file_missing`](crate::precache::PrecacheTables::file_missing).
+    pub fn file_missing(&self, name: &str) -> bool {
+        self.precache.file_missing(name)
+    }
+
     /// Adds `name` to the generic file table; errors as
     /// [`precache_model`](Self::precache_model).
     pub fn precache_generic(&mut self, name: &str) -> Result<u16, PrecacheError> {
@@ -230,6 +240,11 @@ impl EngineApi<'_> {
     /// [`PrecacheTables::force_unmodified`](crate::precache::PrecacheTables::force_unmodified)).
     pub fn force_unmodified(&mut self, name: &str, force: crate::ForceUnmodified) -> bool {
         self.precache.force_unmodified(name, force)
+    }
+
+    /// Name of the precached model with this index.
+    pub fn model_name(&self, index: u16) -> Option<&str> {
+        self.precache.model_name(index)
     }
 
     /// Index of model `name` (case-insensitive, `\` and `/` alike); `None` if not precached.
@@ -253,6 +268,13 @@ impl EngineApi<'_> {
     /// is linked (see [`link_entity`](Self::link_entity)). Returns `false`
     /// and changes nothing for a stale or foreign id or a name not in the table.
     pub fn set_model(&mut self, id: EdictId, name: &str) -> bool {
+        self.intercepted(
+            |i, eng, post| i.on_set_model(eng, id, name, post),
+            |eng| eng.apply_model(id, name),
+        )
+    }
+
+    fn apply_model(&mut self, id: EdictId, name: &str) -> bool {
         let Some(index) = self.precache.model_index(name) else {
             return false;
         };
@@ -288,6 +310,11 @@ impl EngineApi<'_> {
         self.cvars.get(name).map(|c| c.value.clone())
     }
 
+    /// Another number after every change of a server cvar.
+    pub fn cvars_version(&self) -> u64 {
+        self.cvars.version()
+    }
+
     /// Iterates all registered CVars as `(name, value)` pairs, excluding `CVarFlags::PROTECTED`
     /// secrets (such as `rcon_password` and `sv_password`) so sandboxed mod snapshots see every
     /// gameplay and custom CVar without ever exposing server passwords.
@@ -310,6 +337,26 @@ impl EngineApi<'_> {
     /// ignored.
     pub fn set_cvar(&mut self, name: &str, value: &str) {
         self.cvars.set(name, value);
+    }
+
+    /// `CVAR_REGISTER`: makes a cvar with `FCVAR_*` flags. One that is there already keeps its
+    /// value and flags, and `false` is returned.
+    pub fn register_cvar(&mut self, name: &str, value: &str, flags: i32) -> bool {
+        if name.is_empty() || self.cvars.get(name).is_some() {
+            return false;
+        }
+        let flags = cs_cvar::CVarFlags::NONE.with_fcvar(flags);
+        self.cvars.register(name, value, flags, "");
+        true
+    }
+
+    /// The `FCVAR_*` flags of a cvar.
+    pub fn cvar_flags(&self, name: &str) -> Option<i32> {
+        self.cvars.get(name).map(|c| c.flags.fcvar())
+    }
+
+    pub fn set_cvar_flags(&mut self, name: &str, flags: i32) {
+        self.cvars.set_fcvar_flags(name, flags);
     }
 
     /// Traces `hull` from `start` to `end` through the world model only; for a trace that

@@ -118,6 +118,20 @@ pub struct KeyFlow {
     /// The mouse buttons that are down, and those the game knows of (`mouse_oldbuttonstate`).
     buttons: BTreeSet<String>,
     seen_buttons: BTreeSet<String>,
+    /// The buttons whose click under way, or whose next one, the game never hears of.
+    unheard: BTreeSet<String>,
+    focus: Focus,
+}
+
+/// What the window told of its focus; a browser tells nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Focus {
+    #[default]
+    Untold,
+    Lost,
+    /// It came with the events that are being handled.
+    Gained,
+    Held,
 }
 
 impl KeyFlow {
@@ -141,13 +155,59 @@ impl KeyFlow {
         (first || REPEATING.contains(&name)).then_some(true)
     }
 
-    /// A mouse button goes down or up. Returns what the game hears of, by button.
-    pub fn button(&mut self, name: &str, pressed: bool, menu: bool) -> Vec<(String, bool)> {
-        if pressed {
-            self.buttons.insert(name.to_string());
-        } else {
-            self.buttons.remove(name);
+    /// The window loses the focus: every key goes up. Returns those the game holds. Mouse buttons
+    /// stay as they are until the focus comes back.
+    pub fn focus_lost(&mut self) -> Vec<String> {
+        self.focus = Focus::Lost;
+        self.in_menu.clear();
+        let mut held: Vec<_> = self.down.drain().collect();
+        held.sort_unstable();
+        held
+    }
+
+    /// The window gets the focus: the mouse buttons count as released, also those that are down.
+    /// Returns what the game hears of.
+    pub fn focus_gained(&mut self, menu: bool) -> Vec<(String, bool)> {
+        self.focus = Focus::Gained;
+        self.buttons.clear();
+        self.unheard.clear();
+        self.heard_buttons(menu)
+    }
+
+    /// The events that came along with the focus are over.
+    pub fn focus_settled(&mut self) {
+        if self.focus == Focus::Gained {
+            self.focus = Focus::Held;
         }
+    }
+
+    /// A mouse button goes down or up. Returns what the game hears of, by button.
+    ///
+    /// SDL keeps the click from the game that gives the window its focus. It takes a button that
+    /// is down when the focus comes for such a click, misses its release, and so swallows the next
+    /// click.
+    pub fn button(&mut self, name: &str, pressed: bool, menu: bool) -> Vec<(String, bool)> {
+        if self.focus == Focus::Lost {
+            return Vec::new();
+        }
+        if pressed {
+            if self.focus == Focus::Gained {
+                self.unheard.insert(name.to_string());
+            }
+            if self.unheard.contains(name) {
+                return Vec::new();
+            }
+            self.buttons.insert(name.to_string());
+        } else if self.unheard.remove(name) {
+            return Vec::new();
+        } else if !self.buttons.remove(name) && self.focus != Focus::Untold {
+            self.unheard.insert(name.to_string());
+        }
+        self.heard_buttons(menu)
+    }
+
+    /// Compares the mouse buttons with what the game knows of them.
+    fn heard_buttons(&mut self, menu: bool) -> Vec<(String, bool)> {
         if menu {
             return Vec::new();
         }
@@ -268,7 +328,7 @@ impl InputActionState {
         self.released_actions.clear();
     }
 
-    /// Lets go of everything, as when the window loses the focus.
+    /// Lets go of everything, as when a session ends.
     pub fn clear(&mut self) {
         self.flow = KeyFlow::default();
         self.active_actions.clear();
@@ -850,6 +910,54 @@ mod tests {
         assert_eq!(f.key("w", false, false), Some(false));
         assert_eq!(f.key("pgup", true, false), Some(true));
         assert_eq!(f.key("pgup", true, false), Some(true));
+    }
+
+    /// What the original did on HLDS with the focus taken away and given back.
+    #[test]
+    fn the_focus_takes_keys_at_once_and_mouse_buttons_on_its_return() {
+        let on = |b: &str| vec![(b.to_string(), true)];
+        let off = |b: &str| vec![(b.to_string(), false)];
+        let mut f = KeyFlow::default();
+        assert_eq!(f.focus_gained(false), []);
+        f.focus_settled();
+        f.key("w", true, false);
+        f.button("mouse1", true, false);
+        assert_eq!(f.focus_lost(), ["w"], "the gun fires on");
+        // The button goes up outside.
+        assert_eq!(f.button("mouse1", false, false), []);
+        assert_eq!(f.focus_gained(false), off("mouse1"));
+        f.focus_settled();
+        assert_eq!(f.key("w", true, false), Some(true), "the keyboard repeats");
+        assert_eq!(f.button("mouse1", true, false), on("mouse1"));
+        // It stays down all the time: the next click is lost, the one after it is not.
+        assert_eq!(f.focus_lost(), ["w"]);
+        assert_eq!(f.focus_gained(false), off("mouse1"));
+        f.focus_settled();
+        for heard in [false, true] {
+            assert_eq!(f.button("mouse1", false, false), []);
+            let click = if heard { on("mouse1") } else { vec![] };
+            assert_eq!(f.button("mouse1", true, false), click);
+            if heard {
+                assert_eq!(f.button("mouse1", false, false), off("mouse1"));
+                break;
+            }
+        }
+        // The click that brings the window to the front.
+        assert_eq!(f.focus_lost(), [""; 0]);
+        assert_eq!(f.focus_gained(false), []);
+        assert_eq!(f.button("mouse1", true, false), []);
+        f.focus_settled();
+        assert_eq!(f.button("mouse1", false, false), []);
+        assert_eq!(f.button("mouse1", true, false), on("mouse1"));
+    }
+
+    /// A browser says nothing of the focus: a button that went down on the page counts there.
+    #[test]
+    fn a_stray_release_costs_no_click_in_a_browser() {
+        let mut f = KeyFlow::default();
+        assert_eq!(f.button("mouse1", false, false), []);
+        let on = [("mouse1".to_string(), true)];
+        assert_eq!(f.button("mouse1", true, false), on);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 
 use cs_mod_api::{
     AdminFlags, ArmorKind, CustomWeaponSpec, DhudMessageSpec, HookId, HookPhase, HudMessageSpec,
-    LeaderboardEntry, ScreenFadeSpec, ScreenShakeSpec, TeamKind, VfxOp,
+    LeaderboardEntry, PlainHudSpec, ScreenFadeSpec, ScreenShakeSpec, TeamKind, VfxOp,
 };
 
 /// Packs `[r, g, b, a]` into the big-endian `i32` wire format expected by `cs16_mod` host calls.
@@ -450,6 +450,9 @@ pub trait HostBridge {
         0
     }
     fn screen_shake(&mut self, _spec: &ScreenShakeSpec) -> i32 {
+        0
+    }
+    fn plain_hud(&mut self, _spec: &PlainHudSpec) -> i32 {
         0
     }
     fn bar_time(&mut self, _slot: u8, _seconds: u16) -> i32 {

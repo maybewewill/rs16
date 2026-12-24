@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use cs_mod_api::{
     AdminFlags, ArmorKind, BarTimeSpec, CustomWeaponSpec, DhudMessageSpec, HookId, HookPhase,
-    HttpPostJsonSpec, HudDrawCmd, HudMessageSpec, LeaderboardEntry, MenuItemSpec, ScreenFadeSpec,
-    ScreenShakeSpec, ShowMotdSpec, TeamKind, VfxOp,
+    HttpPostJsonSpec, HudDrawCmd, HudMessageSpec, LeaderboardEntry, MenuItemSpec, PlainHudSpec,
+    ScreenFadeSpec, ScreenShakeSpec, ShowMotdSpec, TeamKind, VfxOp,
 };
 
 use crate::bridge::HostBridge;
@@ -163,6 +163,7 @@ pub struct MockHostBridge {
     pub motds: Vec<ShowMotdSpec>,
     pub screen_fades: Vec<ScreenFadeSpec>,
     pub screen_shakes: Vec<ScreenShakeSpec>,
+    pub plain_huds: Vec<PlainHudSpec>,
     pub bar_times: Vec<BarTimeSpec>,
     pub hud_cmds: Vec<HudDrawCmd>,
 
@@ -233,6 +234,7 @@ impl Default for MockHostBridge {
             motds: Vec::new(),
             screen_fades: Vec::new(),
             screen_shakes: Vec::new(),
+            plain_huds: Vec::new(),
             bar_times: Vec::new(),
             hud_cmds: Vec::new(),
             cvars: BTreeMap::new(),
@@ -1010,6 +1012,11 @@ impl HostBridge for MockHostBridge {
 
     fn screen_shake(&mut self, spec: &ScreenShakeSpec) -> i32 {
         self.screen_shakes.push(*spec);
+        0
+    }
+
+    fn plain_hud(&mut self, spec: &PlainHudSpec) -> i32 {
+        self.plain_huds.push(spec.clone());
         0
     }
 
