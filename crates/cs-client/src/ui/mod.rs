@@ -255,7 +255,7 @@ pub fn should_draw_dynamic_crosshair(hud_fov: i32, weapon_id: u8) -> bool {
 
 /// Draw the 1-to-1 `FUN_10043ff0` (`CHudAmmo::DrawCrosshair`) 4-bar dynamic crosshair,
 /// plus optional Task 9 QoL extensions (`cl_crosshair_dot`, `cl_crosshair_outline`,
-/// `cl_crosshair_t`, `cl_crosshair_gap`, all `"0"` by default).
+/// `cl_crosshair_gap`, all `"0"` by default).
 pub fn draw_crosshair_vgui(
     ctx: &egui::Context,
     cvars: &CVarRegistry,
@@ -276,7 +276,6 @@ pub fn draw_crosshair_vgui(
     let color = crosshair_color(cvars, inputs.night_vision, geom.alpha);
     let dot = cvars.get_bool("cl_crosshair_dot");
     let outline = cvars.get_bool("cl_crosshair_outline");
-    let t_shape = cvars.get_bool("cl_crosshair_t");
     let extra_gap = {
         let v = cvars.get_f32("cl_crosshair_gap");
         if v.is_finite() { v } else { 0.0 }
@@ -296,13 +295,8 @@ pub fn draw_crosshair_vgui(
         egui::Rect::from_min_size(Pos2::new(cx - g - l + 1.0, cy), egui::vec2(l, 1.0)),
         egui::Rect::from_min_size(Pos2::new(cx + g, cy), egui::vec2(l, 1.0)),
         egui::Rect::from_min_size(Pos2::new(cx, cy + g), egui::vec2(1.0, l)),
+        egui::Rect::from_min_size(Pos2::new(cx, cy - g - l + 1.0), egui::vec2(1.0, l)),
     ];
-    if !t_shape {
-        rects.push(egui::Rect::from_min_size(
-            Pos2::new(cx, cy - g - l + 1.0),
-            egui::vec2(1.0, l),
-        ));
-    }
     if dot {
         rects.push(egui::Rect::from_min_size(
             Pos2::new(cx, cy),

@@ -291,6 +291,7 @@ mod tests {
     /// 111, 149 and 178 for one, two and three bright samples, the plain average 74, 117 and 159.
     #[test]
     fn an_edge_is_as_bright_as_in_the_original() {
+        let _gpu = crate::render::headless_gpu_test_lock();
         let Ok(renderer) = Renderer::new_headless(8, 8) else {
             eprintln!("skipped: no GPU");
             return;

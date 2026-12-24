@@ -70,7 +70,6 @@ fn qol_hud_crosshair_variants_and_showspeed_showkeys_render() {
     cvars.set("cl_showkeys", "1");
     cvars.set("cl_crosshair_dot", "1");
     cvars.set("cl_crosshair_outline", "1");
-    cvars.set("cl_crosshair_t", "1");
     cvars.set("cl_crosshair_gap", "4");
 
     let mut state = CrosshairState::default();

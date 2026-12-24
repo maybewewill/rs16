@@ -9,7 +9,8 @@ pub mod server_browser_store;
 pub mod spectator;
 
 pub use buy_team_class::{
-    Belongings, BuyClassTeamMenuUi, BuyGridCtx, BuyMenuRenderCtx, GridBind, VguiMenuKind, grid_bind,
+    Belongings, BuyClassTeamMenuUi, BuyGridCtx, BuyMenuRenderCtx, GridBind, VguiMenuKind,
+    grid_bind, text_menu_number,
 };
 pub use command_menu::CommandMenuUi;
 pub use dialogs::{
@@ -22,6 +23,6 @@ pub use server_browser::{
     ServerBrowserEntry, ServerBrowserRenderCtx, ServerBrowserTab, ServerBrowserUi, ServerFilter,
 };
 pub use spectator::{
-    SpecSidebarPlayer, SpectatorMode, SpectatorRenderCtx, SpectatorTarget, SpectatorVguiUi,
-    collect_spec_sidebar_players,
+    InsetBox, LineLook, SpecSidebarPlayer, SpectatorMode, SpectatorRenderCtx, SpectatorTarget,
+    SpectatorVguiUi, collect_spec_sidebar_players,
 };

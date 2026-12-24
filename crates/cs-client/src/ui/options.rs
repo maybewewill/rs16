@@ -837,6 +837,14 @@ impl OptionsUi {
         self.rebind_arm_frame = false;
     }
 
+    fn turn_to(&mut self, tab: OptionsTab, cvars: &mut CVarRegistry) {
+        if self.tab == OptionsTab::Voice && tab != OptionsTab::Voice {
+            cvars.set("voice_loopback", "0");
+        }
+        self.tab = tab;
+        self.rebinding_cmd = None;
+    }
+
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -970,7 +978,6 @@ impl OptionsUi {
                         OptionsTab::Lock,
                         loc_or(o.loc, "#GameUI_Content", "Content"),
                     ),
-                    (OptionsTab::Extras, "Extras".into()),
                 ];
                 let mut tx = dlg_min.x + (5.0 * s).round();
                 let fonts = runtime.tracker_scheme.fonts.clone();
@@ -984,17 +991,7 @@ impl OptionsUi {
                             ctx, o.vfs, &fonts, "tracker", "Default", screen_h, label, s,
                         )
                         .x;
-                    // The tabs of the original leave room for the text of one more only, and in
-                    // some languages not even that.
-                    let (tab_w, inset_x) = if *tab_val == OptionsTab::Extras {
-                        let inset = (6.0 * s).round();
-                        let tab_w = (tw + 2.0 * inset).round();
-                        tx = tx.min(sheet_rect.right() - tab_w);
-                        (tab_w, inset)
-                    } else {
-                        let tab_w = (tw + tab_pad_w).round().max(min_tab_w);
-                        (tab_w, (8.0 * s).round())
-                    };
+                    let tab_w = (tw + tab_pad_w).round().max(min_tab_w);
                     let active = self.tab == *tab_val;
                     let top_y = dlg_min.y
                         + if active {
@@ -1053,7 +1050,7 @@ impl OptionsUi {
                     };
                     let lbl_rect = Rect::from_min_max(
                         Pos2::new(
-                            tab_rect.left() + inset_x,
+                            tab_rect.left() + (8.0 * s).round(),
                             tab_rect.top() + (1.0 * s).round(),
                         ),
                         Pos2::new(tab_rect.right() - (2.0 * s).round(), tab_rect.bottom()),
@@ -1071,11 +1068,7 @@ impl OptionsUi {
                         true,
                     );
                     if tresp.clicked() {
-                        if self.tab == OptionsTab::Voice && *tab_val != OptionsTab::Voice {
-                            cvars.set("voice_loopback", "0");
-                        }
-                        self.tab = *tab_val;
-                        self.rebinding_cmd = None;
+                        self.turn_to(*tab_val, cvars);
                     }
                     tx += tab_w + tab_gap;
                 }
@@ -1104,6 +1097,23 @@ impl OptionsUi {
                 let ok_rect = dlg_subrect(dlg_min, s, 277.0, 411.0, 72.0, 24.0);
                 let cancel_rect = dlg_subrect(dlg_min, s, 357.0, 411.0, 72.0, 24.0);
                 let apply_rect = dlg_subrect(dlg_min, s, 437.0, 411.0, 72.0, 24.0);
+                // The page the original does not have. Beside its tabs is no room for one more.
+                let [x, y, w, h] = extras::BUTTON;
+                if draw_tracker_button_rect(
+                    ui,
+                    runtime,
+                    &tc,
+                    "opt_extras",
+                    dlg_subrect(dlg_min, s, x, y, w, h),
+                    "Extras",
+                    TextAlignment::West,
+                    false,
+                    self.tab != OptionsTab::Extras,
+                )
+                .clicked()
+                {
+                    self.turn_to(OptionsTab::Extras, cvars);
+                }
                 if draw_tracker_button_rect(
                     ui,
                     runtime,

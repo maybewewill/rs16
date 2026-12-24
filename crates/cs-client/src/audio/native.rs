@@ -455,8 +455,10 @@ impl VoiceFile {
         let size = u32::from_le_bytes(wav.get(40..44)?.try_into().ok()?) as usize;
         let data = wav.get(44..)?;
         let samples = data[..size.min(data.len())]
-            .chunks_exact(2)
-            .map(|s| f32::from(i16::from_le_bytes([s[0], s[1]])) / 32_768.0)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|s| f32::from(i16::from_le_bytes(*s)) / 32_768.0)
             .collect();
         Some(Self {
             samples,
@@ -1235,11 +1237,12 @@ impl AudioEngine {
             let rate = VoiceFile::RATE;
             let said = file.take(now);
             (self.voice).push_mic_samples(said, rate, now, voice_enable, voice_loopback);
-        } else if let Some((pcm, sample_rate)) = heard {
-            if self.recording && !pcm.is_empty() {
-                self.voice
-                    .push_mic_samples(&pcm, sample_rate, now, voice_enable, voice_loopback);
-            }
+        } else if let Some((pcm, sample_rate)) = heard
+            && self.recording
+            && !pcm.is_empty()
+        {
+            self.voice
+                .push_mic_samples(&pcm, sample_rate, now, voice_enable, voice_loopback);
         }
         if voice_enable != self.voice_was_enabled
             && (voice_enable || self.try_send(AudioCommand::StopVoices))

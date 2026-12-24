@@ -37,7 +37,7 @@ struct Table {
     money: i32,
     map: &'static str,
     have: Belongings,
-    text_menu: bool,
+    text_menu: Option<u64>,
     has_keys: bool,
 }
 
@@ -53,7 +53,7 @@ impl Table {
             money: 16000,
             map: "de_dust2",
             have: Belongings::default(),
-            text_menu: false,
+            text_menu: None,
             has_keys: true,
         }
     }
@@ -463,14 +463,19 @@ fn what_closes_the_original_closes_the_grid() {
 fn a_menu_of_a_plugin_takes_the_place_and_its_numbers_buy_nothing() {
     let mut table = Table::new(true);
     table.key(Key::Num4);
-    table.text_menu = true;
+    table.text_menu = Some(1);
     assert_eq!(table.frame(vec![key_event(Key::Num1, true)]), None);
     assert!(!table.menu.is_open());
     // One that was there before the player pressed the key lets the menu open.
     let mut table = Table::new(true);
-    table.text_menu = true;
+    table.text_menu = Some(1);
     table.key(Key::Num4);
     assert_eq!(table.key(Key::Num1).as_deref(), Some("famas"));
+    table.key(Key::Num4);
+    // But the numbers are for the next one the plugin shows.
+    table.text_menu = Some(2);
+    assert_eq!(table.frame(vec![key_event(Key::Num1, true)]), None);
+    assert!(!table.menu.is_open());
 }
 
 #[test]

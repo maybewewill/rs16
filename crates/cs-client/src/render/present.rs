@@ -9,6 +9,8 @@
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
+use super::driver_thread;
+
 /// What gives the frame to the GPU, then what shows it.
 type Job = [Box<dyn FnOnce() + Send>; 2];
 
@@ -67,20 +69,18 @@ impl Presenter {
     pub(super) fn new() -> Option<Self> {
         let (jobs, todo) = sync_channel::<Job>(1);
         let (tell, done) = sync_channel(2);
-        std::thread::Builder::new()
-            .name("present".into())
-            .spawn(move || {
-                for job in todo {
-                    for step in job {
-                        let start = Instant::now();
-                        step();
-                        if tell.send(start.elapsed()).is_err() {
-                            return;
-                        }
+        let work = move || {
+            for job in todo {
+                for step in job {
+                    let start = Instant::now();
+                    step();
+                    if tell.send(start.elapsed()).is_err() {
+                        return;
                     }
                 }
-            })
-            .ok()?;
+            }
+        };
+        driver_thread::run(work).ok()?;
         Some(Self {
             jobs: Some(jobs),
             done,

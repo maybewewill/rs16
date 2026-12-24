@@ -24,6 +24,7 @@ const W: u32 = 64;
 const H: u32 = 64;
 
 fn headless() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let _gpu = cs_client::render::headless_gpu_test_lock();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::LowPower,

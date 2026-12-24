@@ -48,6 +48,7 @@ fn gap_177_inset_pass_renders_a_second_world_view_without_touching_the_main_view
     let Ok(map) = BspMap::load(&vfs, "de_dust2") else {
         return skip("de_dust2 not found");
     };
+    let _gpu = cs_client::render::headless_gpu_test_lock();
     let Ok(mut renderer) = Renderer::new_headless(640, 360) else {
         return skip("no GPU adapter");
     };

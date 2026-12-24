@@ -88,7 +88,7 @@ use cs_client::ui::{
     draw_showspeed, draw_top_left_console_overlays, should_draw_dynamic_crosshair,
 };
 use cs_client::view::{FrameView, ViewInputs, ViewStats};
-use cs_client::window_events::{LastCursor, always_for_egui};
+use cs_client::window_events::{HeardKeys, LastCursor, always_for_egui};
 use cs_pm::collision::Hull;
 
 const MAX_FEED: usize = 5;
@@ -155,6 +155,8 @@ pub struct LaunchConfig {
     /// `-nomsaa`: no anti-aliasing on the full screen, whatever `gl_msaa` says (it keeps its
     /// value). In a window the original takes four samples all the same (`hw.dll` `0x10223ff0`).
     pub no_msaa: bool,
+    /// `-condebug`: everything the console says also goes to `qconsole.log`.
+    pub console_file: bool,
 }
 
 impl Default for LaunchConfig {
@@ -185,6 +187,7 @@ impl Default for LaunchConfig {
             no_force_mspd: false,
             no_force_mparms: false,
             no_msaa: false,
+            console_file: false,
         }
     }
 }
@@ -259,6 +262,41 @@ impl HudFeeds {
     }
 }
 
+/// `qconsole.log` of `-condebug`, new at every start (`hw.dll` `0x101bbcf0`, `0x101bb9a0`).
+struct ConsoleFile {
+    file: std::fs::File,
+    /// Lines of the console that are written.
+    written: u64,
+}
+
+impl ConsoleFile {
+    fn create(path: &Path) -> Option<Self> {
+        let file = std::fs::File::create(path);
+        let file = file
+            .map_err(|e| warn!(path = %path.display(), "{e}"))
+            .ok()?;
+        Some(Self { file, written: 0 })
+    }
+
+    fn write(&mut self, cvars: &CVarRegistry) {
+        use std::io::Write;
+        if self.written == cvars.log_count() {
+            return;
+        }
+        let mut text = String::new();
+        for line in cvars.log_since(self.written) {
+            text += line.text.trim_end_matches('\n');
+            text.push('\n');
+        }
+        if cfg!(windows) {
+            text = text.replace('\n', "\r\n");
+        }
+        // The game goes on without it.
+        let _ = self.file.write_all(text.as_bytes());
+        self.written = cvars.log_count();
+    }
+}
+
 /// What `timedemo` counts: the frames after the first one and the real time they took
 /// (`cls.td_startframe` and `cls.td_starttime`).
 #[derive(Debug, Default, Clone, Copy)]
@@ -323,6 +361,7 @@ pub struct Cs16App {
     prev_mouse_delta: (f32, f32),
     pending_mouse_delta: (f64, f64),
     last_cursor: LastCursor,
+    heard_keys: HeardKeys,
     frame_view: FrameView,
     active_backend_cvar: String,
     mod_transfer: ClientModTransfer,
@@ -405,7 +444,8 @@ pub struct Cs16App {
     last_demo: Option<String>,
     timedemo: Option<TimeDemo>,
     console_notify_lines: Vec<(String, f64)>,
-    last_log_seen: usize,
+    last_log_seen: u64,
+    console_file: Option<ConsoleFile>,
     /// Forward, side and up move the mouse adds to the next usercmd (`+strafe`, `-mlook`).
     mouse_move: Vec3,
     /// The view's way back to level without mouse look.
@@ -608,7 +648,10 @@ impl Cs16App {
         }
 
         let now = Instant::now();
-        let last_log_seen = cvars.log_lines().len();
+        let last_log_seen = cvars.log_count();
+        let console_file = (launch.console_file)
+            .then(|| ConsoleFile::create(Path::new("qconsole.log")))
+            .flatten();
         let exit_after_screenshot = launch.auto_screenshot.is_some();
         let active_backend_cvar = cvars.get_str("r_refdll").to_ascii_lowercase();
         let window_px = PhysicalSize::new(launch.width, launch.height);
@@ -644,6 +687,7 @@ impl Cs16App {
             prev_mouse_delta: (0.0, 0.0),
             pending_mouse_delta: (0.0, 0.0),
             last_cursor: LastCursor::default(),
+            heard_keys: HeardKeys::default(),
             frame_view: FrameView::default(),
             active_backend_cvar,
             mod_transfer: ClientModTransfer::default(),
@@ -711,6 +755,7 @@ impl Cs16App {
             timedemo: None,
             console_notify_lines: Vec::new(),
             last_log_seen,
+            console_file,
             mouse_move: Vec3::ZERO,
             pitch_drift: PitchDrift::default(),
             last_move: Vec3::ZERO,
@@ -817,15 +862,6 @@ impl Cs16App {
         self.start_local_map(DEMO_MAP_NAME);
     }
 
-    /// Main observer mode the spectator commands act on (`g_iUser1`).
-    fn spec_main_mode(&self) -> i32 {
-        if self.frame_view.observer_mode != 0 {
-            self.frame_view.observer_mode
-        } else {
-            self.spectator_ui.mode as i32
-        }
-    }
-
     /// `g_iTeamNumber`: 1 = T, 2 = CT, 0 otherwise.
     fn local_team_number(&self) -> i32 {
         let Some(slot1) = self.session.local_slot().map(|s| s.saturating_add(1)) else {
@@ -844,7 +880,8 @@ impl Cs16App {
 
     fn spec_state(&self) -> cs_client::spectator_inset::SpecState {
         cs_client::spectator_inset::SpecState {
-            main_mode: self.spec_main_mode(),
+            // `g_iUser1`: 0 while playing.
+            main_mode: self.frame_view.observer_mode,
             pip: self.cvars.get_i32("spec_pip"),
             // `gHUD.m_iIntermission` is not tracked by the client core.
             intermission: false,
@@ -873,15 +910,32 @@ impl Cs16App {
     /// the server for it with `specmode N` when it changes.
     fn spec_set_modes(&mut self, main: i32, inset: i32) {
         let out = cs_client::spectator_inset::set_modes(self.spec_state(), main, inset);
+        self.spec_apply_modes(out);
+    }
+
+    /// `CHudSpectator::Reset`, once for every one the server caused.
+    fn spec_run_resets(&mut self) {
+        for main_mode in self.session.take_spectator_resets() {
+            let state = cs_client::spectator_inset::SpecState {
+                main_mode,
+                ..self.spec_state()
+            };
+            let saved = self.cvars.get_f32("spec_mode_internal");
+            self.spec_apply_modes(cs_client::spectator_inset::reset_modes(state, saved));
+        }
+    }
+
+    fn spec_apply_modes(&mut self, out: cs_client::spectator_inset::SetModesOutcome) {
         self.cvars.set("spec_pip", out.pip.to_string());
         if out.invalid {
             self.cvars
                 .info(cs_client::spectator_inset::INVALID_MODE_MSG);
         } else if let Some(mode) = out.new_main {
             self.spectator_ui.mode = SpectatorMode::from_i32(mode);
-            if self.is_in_game() {
-                self.session.send_stringcmd(&format!("specmode {mode}"));
+            if out.stop_director {
+                self.cvars.set("spec_autodirector_internal", "0");
             }
+            self.session.send_stringcmd(&format!("specmode {mode}"));
         }
     }
 
@@ -894,6 +948,10 @@ impl Cs16App {
             self.cvars.set("spec_autodirector_internal", "0");
         }
         let mode = self.frame_view.observer_mode;
+        let saved = self.cvars.get_f32("spec_mode_internal");
+        if let Some(mode) = cs_client::spectator_inset::mode_to_save(mode, saved) {
+            self.cvars.set("spec_mode_internal", mode.to_string());
+        }
         let on = self.cvars.get_f32("spec_autodirector_internal");
         let Some(change) = self.director_switch.check(mode, on) else {
             return;
@@ -1078,7 +1136,12 @@ impl Cs16App {
         if let Some(rt) = &mut self.runtime
             && let (Some(state), Some(win)) = (&mut rt.egui_state, &rt.window)
         {
-            let _ = self.last_cursor.feed(state, win, event);
+            let heard = self.heard_keys.hear(event);
+            // The original reacts to the keyboard's repeats, but the numbers of this menu buy.
+            let own_menu = self.cvars.get_i32("cl_buymenu_style") == 1;
+            if heard || !own_menu || !self.buy_team_class_ui.is_open() {
+                let _ = self.last_cursor.feed(state, win, event);
+            }
         }
     }
 
@@ -1561,6 +1624,10 @@ impl Cs16App {
         self.finish_demo();
         if let Some(run) = self.timedemo.take() {
             self.cvars.info(run.result());
+        }
+        // The program may end before the next frame.
+        if let Some(file) = &mut self.console_file {
+            file.write(&self.cvars);
         }
         self.pending_rcon = None;
         self.unmount_session_mod_assets();
@@ -2746,6 +2813,7 @@ impl Cs16App {
 
     /// What the connection leaves to the shell of the commands and cvars a server sent.
     fn run_shell_commands(&mut self, event_loop: Option<&ActiveEventLoop>) -> bool {
+        self.spec_run_resets();
         for cmd in self.session.take_shell_commands() {
             if let Some(action) = classify_shell_command(&cmd)
                 && self.run_sent_action(action, event_loop)
@@ -3430,17 +3498,12 @@ impl Cs16App {
         } else {
             self.host_seconds() as f32
         };
-        let total_logs = self.cvars.log_lines().len();
-        if total_logs > self.last_log_seen {
-            let new_lines: Vec<String> = self
-                .cvars
-                .log_lines()
-                .iter()
-                .skip(self.last_log_seen)
-                .map(|l| l.text.clone())
-                .collect();
-            for line in new_lines {
-                for part in line.split(['\n', '\r']) {
+        if let Some(file) = &mut self.console_file {
+            file.write(&self.cvars);
+        }
+        if self.cvars.log_count() != self.last_log_seen {
+            for line in self.cvars.log_since(self.last_log_seen) {
+                for part in line.text.split(['\n', '\r']) {
                     let clean = part.trim();
                     if !clean.is_empty() {
                         self.console_notify_lines
@@ -3452,9 +3515,7 @@ impl Cs16App {
                 let excess = self.console_notify_lines.len() - 16;
                 self.console_notify_lines.drain(..excess);
             }
-            self.last_log_seen = total_logs;
-        } else if total_logs < self.last_log_seen {
-            self.last_log_seen = total_logs;
+            self.last_log_seen = self.cvars.log_count();
         }
         let in_game = self.is_in_game();
         // `CHudScoreboard`: the scoreboard is shown for the whole intermission.
@@ -4514,6 +4575,9 @@ impl Cs16App {
             hud_timer_vis,
         );
         let mut inset_request: Option<cs_client::render::InsetRequest> = None;
+        let mut inset_box = None;
+        let full = rt.window.as_ref().is_some_and(|w| w.fullscreen().is_some());
+        let line_look = rt.renderer.line_look(full);
         // Retail draws no part of the HUD while the game menu is open.
         if has_view && !self.menu_ui.visible {
             let v = &self.frame_view;
@@ -4716,12 +4780,6 @@ impl Cs16App {
                                     ),
                                     egui::Color32::WHITE,
                                 );
-                                pip_painter.rect_stroke(
-                                    pip_rect,
-                                    0.0,
-                                    egui::Stroke::new(1.0, egui::Color32::from_gray(200)),
-                                    egui::StrokeKind::Outside,
-                                );
                                 inset_request = Some(cs_client::render::InsetRequest {
                                     camera: Camera {
                                         position: pose.eye,
@@ -4750,6 +4808,10 @@ impl Cs16App {
                         );
                     }
                     map_inset_rect = Some(pip_rect);
+                    inset_box = Some(cs_client::ui::screens::InsetBox {
+                        rect: pip_rect,
+                        line: line_look,
+                    });
                 }
                 if let Some(view) = main_map
                     && self.cvars.get_bool("spec_drawnames")
@@ -4844,6 +4906,7 @@ impl Cs16App {
                     sidebar_players: &sidebar_players,
                     hud_sprites: rt.hud_sprites.as_ref(),
                     suppress_letterbox: !show_spec_gui,
+                    inset: inset_box,
                 };
                 let spec_actions = self.spectator_ui.show(
                     &rt.egui_ctx,
@@ -5072,7 +5135,11 @@ impl Cs16App {
                         .unwrap_or_default(),
                     time_left: self.session.buy_time_left(),
                     sprites: rt.hud_sprites.as_ref(),
-                    text_menu: styled_menu_now.is_some(),
+                    text_menu: self
+                        .session
+                        .with_hud(|h| cs_client::ui::screens::text_menu_number(h.menu.as_ref()))
+                        .flatten()
+                        .filter(|_| styled_menu_now.is_some()),
                     has_keys: grid_has_keys,
                 });
                 let was_open = self.buy_team_class_ui.is_open();
@@ -7029,6 +7096,27 @@ fn vgui_menu_select_command(menu_id: u8, n: u8) -> String {
 mod tests {
     use super::*;
     use cs_clientcore::hud::PlayerScore;
+
+    #[test]
+    fn the_console_file_has_every_line_once_also_when_the_console_forgets_them() {
+        let path = std::env::temp_dir().join(format!("cs16-console-{}.log", std::process::id()));
+        let mut cvars = CVarRegistry::new_with_defaults();
+        let mut file = ConsoleFile::create(&path).expect("a file");
+        let mut expected = String::new();
+        for n in 0..5_000 {
+            cvars.info(format!("line {n}\n"));
+            expected += &format!("line {n}\n");
+            if n % 700 == 0 {
+                file.write(&cvars);
+            }
+        }
+        file.write(&cvars);
+        file.write(&cvars);
+        let text = std::fs::read_to_string(&path).expect("text");
+        let _ = std::fs::remove_file(&path);
+        assert!(text.replace("\r\n", "\n").ends_with(&expected));
+        assert_eq!(text.matches("line 4999").count(), 1);
+    }
 
     #[test]
     fn a_timedemo_counts_the_frames_after_the_first_in_real_time() {

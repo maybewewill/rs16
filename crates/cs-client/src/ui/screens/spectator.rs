@@ -337,6 +337,47 @@ pub fn collect_spec_sidebar_players(
     ct
 }
 
+/// How a line between two rows of pixels looks: both rows are half covered by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LineLook {
+    /// Without anti-aliasing it fills one of the rows.
+    #[default]
+    Sharp,
+    /// The full screen: the plain average.
+    Average,
+    /// A window: the driver averages the light, half of white is 188.
+    Light,
+}
+
+/// The little picture (`spec_pip`): `InsetBox` (`0x100b0840`) draws the frame and toggles the
+/// picture with a click.
+#[derive(Debug, Clone, Copy)]
+pub struct InsetBox {
+    pub rect: Rect,
+    pub line: LineLook,
+}
+
+impl InsetBox {
+    fn paint(self, painter: &egui::Painter) {
+        let Rect { min, max } = self.rect;
+        // Behind the frame it is dark as a rule; there this is the average of the light within 4
+        // levels.
+        let (before, color) = match self.line {
+            LineLook::Sharp => (0.0, Color32::WHITE),
+            LineLook::Average => (1.0, Color32::from_rgba_premultiplied(128, 128, 128, 128)),
+            LineLook::Light => (1.0, Color32::from_rgba_premultiplied(188, 188, 188, 230)),
+        };
+        for y in [min.y, max.y] {
+            let line = Rect::from_min_max(Pos2::new(min.x, y - before), Pos2::new(max.x, y + 1.0));
+            painter.rect_filled(line, 0.0, color);
+        }
+        for x in [min.x, max.x] {
+            let line = Rect::from_min_max(Pos2::new(x - before, min.y), Pos2::new(x + 1.0, max.y));
+            painter.rect_filled(line, 0.0, color);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct SpectatorRenderCtx<'a> {
     pub vfs: Option<&'a Vfs>,
@@ -360,6 +401,8 @@ pub struct SpectatorRenderCtx<'a> {
     pub hud_sprites: Option<&'a HudSprites>,
     /// Skip the top/bottom letterbox bars (e.g. POV `.dem` playback with `spec_hud_bars 1`).
     pub suppress_letterbox: bool,
+    /// The little picture, while it is shown.
+    pub inset: Option<InsetBox>,
 }
 
 pub struct SpectatorVguiUi {
@@ -579,7 +622,25 @@ impl SpectatorVguiUi {
             Color32::from_rgb(255, 176, 0),
         );
 
-        painter.rect_filled(top_rect, 0.0, Color32::from_black_alpha(196));
+        // The top bar moves aside for the little picture (`0x100affa0`), its texts stay.
+        let mut dark_top = top_rect;
+        if let Some(inset) = s.inset {
+            inset.paint(&painter);
+            dark_top.min.x = inset.rect.right() + 2.0;
+            if self.menu_visible {
+                egui::Area::new(egui::Id::unique("cs16_spectator_inset"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(inset.rect.min)
+                    .show_sized(ctx, inset.rect.size(), |ui| {
+                        let size = inset.rect.size();
+                        let (_, box_) = ui.allocate_exact_size(size, egui::Sense::click());
+                        if box_.clicked() {
+                            actions.push(EngineAction::SpecToggleInset);
+                        }
+                    });
+            }
+        }
+        painter.rect_filled(dark_top, 0.0, Color32::from_black_alpha(196));
         painter.rect_filled(bot_rect, 0.0, Color32::from_black_alpha(196));
 
         let client_fonts = runtime.client_scheme.fonts.clone();
@@ -1587,6 +1648,99 @@ mod tests {
         assert_eq!(observe(&mut ui, &mut hud, 2).1, 0);
         ui.show_menu(false, &mut hud, Some(0));
         assert_eq!(hud.hud_texts.len(), 1);
+    }
+
+    /// The filled rectangles of a frame, in points.
+    fn filled(out: &egui::FullOutput) -> Vec<(Rect, Color32)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(Rect, Color32)>) {
+            match shape {
+                egui::Shape::Vec(all) => all.iter().for_each(|s| walk(s, out)),
+                egui::Shape::Rect(r) => out.push((r.rect, r.fill)),
+                _ => {}
+            }
+        }
+        let mut all = Vec::new();
+        out.shapes.iter().for_each(|s| walk(&s.shape, &mut all));
+        all
+    }
+
+    /// Measured in a 1280x800 capture of retail: the frame covers x 3, 4, 603, 604 and y 3, 4, 453,
+    /// 454, and the dark top bar begins beside it.
+    #[test]
+    fn the_little_picture_has_a_frame_and_the_top_bar_moves_aside() {
+        let size = Vec2::new(1280.0, 800.0);
+        let inset = Rect::from_min_size(Pos2::new(4.0, 4.0), Vec2::new(600.0, 450.0));
+        let dark = Color32::from_black_alpha(196);
+        let frame = |ui: &mut SpectatorVguiUi, line: Option<LineLook>, click: bool| {
+            let ctx = egui::Context::default();
+            let mut actions = Vec::new();
+            let mut shapes = Vec::new();
+            for step in 0..4 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    ..Default::default()
+                };
+                let at = Pos2::new(300.0, 200.0);
+                if click && step > 0 {
+                    input.events.push(egui::Event::PointerMoved(at));
+                }
+                if click && step > 1 {
+                    input.events.push(egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed: step == 2,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                ctx.begin_pass(input);
+                actions.extend(ui.show(
+                    &ctx,
+                    &mut VguiRuntime::default(),
+                    &mut CVarRegistry::default(),
+                    &SpectatorRenderCtx {
+                        inset: line.map(|line| InsetBox { rect: inset, line }),
+                        ..Default::default()
+                    },
+                ));
+                let mut out = ctx.end_pass();
+                out.textures_delta.clear();
+                shapes = filled(&out);
+            }
+            (shapes, actions)
+        };
+        let mut ui = SpectatorVguiUi::default();
+        let (shapes, _) = frame(&mut ui, None, false);
+        let bars: Vec<Rect> = shapes.iter().filter(|s| s.1 == dark).map(|s| s.0).collect();
+        assert_eq!(
+            bars[0],
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1280.0, 106.0))
+        );
+
+        let (shapes, _) = frame(&mut ui, Some(LineLook::Light), false);
+        let bars: Vec<Rect> = shapes.iter().filter(|s| s.1 == dark).map(|s| s.0).collect();
+        assert_eq!(bars[0].left(), 606.0);
+        assert_eq!(bars[1].left(), 0.0, "the bottom bar stays");
+        let lines: Vec<Rect> = shapes
+            .iter()
+            .filter(|s| s.1.r() == 188 && s.1.a() == 230)
+            .map(|s| s.0)
+            .collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!((lines[0].top(), lines[0].bottom()), (3.0, 5.0));
+        assert_eq!((lines[1].top(), lines[1].bottom()), (453.0, 455.0));
+        assert_eq!((lines[2].left(), lines[2].right()), (3.0, 5.0));
+        assert_eq!((lines[3].left(), lines[3].right()), (603.0, 605.0));
+
+        // Only the open menu has a mouse to click with.
+        let toggles = |a: &[EngineAction]| {
+            let hit = |a: &&EngineAction| matches!(a, EngineAction::SpecToggleInset);
+            a.iter().filter(hit).count()
+        };
+        let (_, actions) = frame(&mut ui, Some(LineLook::Sharp), true);
+        assert_eq!(toggles(&actions), 0);
+        ui.menu_visible = true;
+        let (_, actions) = frame(&mut ui, Some(LineLook::Sharp), true);
+        assert_eq!(toggles(&actions), 1);
     }
 
     /// Places measured in a 1280x800 capture of retail with `de_dust2` (97 px) in `extrainfo`.

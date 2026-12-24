@@ -696,8 +696,7 @@ mod tests {
             rect(640.0, 379.0, 1.0, 10.0),
         ];
         assert_eq!(shown(&cvars), original);
-        // `cl_crosshair_t` is older than the custom crosshair and is for both.
-        for setting in SETTINGS.iter().filter(|s| s.cvar != "cl_crosshair_t") {
+        for setting in SETTINGS {
             cvars.set(setting.cvar, setting.max.to_string());
         }
         assert_eq!(shown(&cvars), original);

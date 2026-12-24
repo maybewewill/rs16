@@ -875,6 +875,8 @@ pub struct CVarRegistry {
     /// (`hw.dll` `Setinfo_f` `0x101cf480` & `Info_WriteVars` `0x101d3ef0`).
     setinfo: BTreeMap<String, String>,
     log: VecDeque<ConsoleLine>,
+    /// Lines ever logged, also those `log` no longer has.
+    logged: u64,
     history: VecDeque<String>,
     dirty: bool,
     forward_unknown: bool,
@@ -919,6 +921,7 @@ impl CVarRegistry {
             aliases: HashMap::new(),
             setinfo: BTreeMap::new(),
             log: VecDeque::with_capacity(256),
+            logged: 0,
             history: VecDeque::with_capacity(MAX_HISTORY),
             dirty: false,
             forward_unknown: false,
@@ -1398,6 +1401,17 @@ impl CVarRegistry {
         &self.log
     }
 
+    /// How many lines were logged so far.
+    pub fn log_count(&self) -> u64 {
+        self.logged
+    }
+
+    /// The lines logged since [`Self::log_count`] was `count`, as far as they are still there.
+    pub fn log_since(&self, count: u64) -> impl Iterator<Item = &ConsoleLine> {
+        let new = self.logged.saturating_sub(count).min(self.log.len() as u64);
+        self.log.iter().skip(self.log.len() - new as usize)
+    }
+
     pub fn history(&self) -> &VecDeque<String> {
         &self.history
     }
@@ -1406,6 +1420,7 @@ impl CVarRegistry {
         if self.log.len() >= MAX_LOG_LINES {
             self.log.pop_front();
         }
+        self.logged += 1;
         self.log.push_back(ConsoleLine {
             level,
             text: text.into(),

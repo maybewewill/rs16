@@ -360,6 +360,8 @@ pub struct Connection<T: PacketTransport> {
     /// `wait` was executed: the rest of the buffer runs on the next frame.
     cbuf_wait: bool,
     view_angle_updates: Vec<ViewAngleUpdate>,
+    /// See [`take_spectator_resets`](Self::take_spectator_resets).
+    spectator_resets: Vec<i32>,
     /// Active `svc_setview` entity override (`Some(ent)` for security cameras / `trigger_camera`,
     /// `None` when viewing the local player).
     view_entity: Option<u16>,
@@ -479,6 +481,7 @@ impl<T: PacketTransport> Connection<T> {
             shell_commands: VecDeque::new(),
             stuffed_cvars: Vec::new(),
             view_angle_updates: Vec::new(),
+            spectator_resets: Vec::new(),
             view_entity: None,
             signon_progress: None,
             download_started: None,
@@ -1380,6 +1383,20 @@ impl<T: PacketTransport> Connection<T> {
     /// Server-forced view angle updates (`svc_setangle`, `svc_addangle`) since the last call.
     pub fn take_view_angle_updates(&mut self) -> Vec<ViewAngleUpdate> {
         std::mem::take(&mut self.view_angle_updates)
+    }
+
+    /// The resets of the spectator HUD (`CHudSpectator::Reset`, client.dll `0x10057ca0`) since the
+    /// last call: one for every `ResetHUD` and one for every `InitHUD`, each with the observer
+    /// mode it found (`g_iUser1`). The client then asks the server for the mode it remembers.
+    pub fn take_spectator_resets(&mut self) -> Vec<i32> {
+        std::mem::take(&mut self.spectator_resets)
+    }
+
+    /// Nobody may listen (a probe), so the list ends somewhere.
+    fn note_spectator_reset(&mut self, mode: i32) {
+        if self.spectator_resets.len() < 64 {
+            self.spectator_resets.push(mode);
+        }
     }
 
     fn print(&mut self, line: impl Into<String>) {
@@ -2465,9 +2482,17 @@ impl<T: PacketTransport> Connection<T> {
             } => {
                 self.view_entity = None;
                 if decoded == CsUserMsg::ResetHud {
+                    // The mode of the packet before: this one's client data comes after.
+                    let mode = self.client_data.as_ref().map_or(0, |cd| cd.iuser1);
+                    self.note_spectator_reset(mode);
                     self.predict.reset_observer();
                 }
             }
+            // `CHudSpectator::InitHUDData` (`0x10057530`) forgets the mode before the reset.
+            SvcMessage::UserMsg {
+                decoded: CsUserMsg::InitHud,
+                ..
+            } => self.note_spectator_reset(0),
             // The client takes the view the server forces (`svc_setangle`), as the engine's
             // client does: the commands it sends from then on look that way.
             SvcMessage::SetAngle(angles) => {
@@ -2733,6 +2758,7 @@ impl<T: PacketTransport> Connection<T> {
             ..VoiceStatus::default()
         };
         self.view_angle_updates.clear();
+        self.spectator_resets.clear();
         self.view_entity = None;
         self.last_entity_seq = None;
         self.resources.clear();
@@ -3713,6 +3739,32 @@ mod fx_tests {
         conn.datagram.clear();
         conn.voice_bans_changed(0);
         assert_eq!(conn.datagram, vban("vban 0"), "unmuting does not wait");
+    }
+
+    /// `ResetHUD` finds the mode of the packet before, `InitHUD` has just forgotten it.
+    #[test]
+    fn every_hud_reset_is_told_with_the_mode_it_found() {
+        let mut conn = connection();
+        let hud = |name: &str, decoded: CsUserMsg| SvcMessage::UserMsg {
+            id: 79,
+            name: name.to_string(),
+            decoded,
+        };
+        conn.handle_svc(hud("ResetHUD", CsUserMsg::ResetHud), 0.0);
+        conn.handle_svc(hud("InitHUD", CsUserMsg::InitHud), 0.0);
+        assert_eq!(conn.take_spectator_resets(), [0, 0], "the join");
+        assert!(conn.take_spectator_resets().is_empty());
+        conn.client_data = Some(GoldSrcClientData {
+            iuser1: 4,
+            ..Default::default()
+        });
+        conn.handle_svc(hud("ResetHUD", CsUserMsg::ResetHud), 1.0);
+        conn.handle_svc(hud("InitHUD", CsUserMsg::InitHud), 1.0);
+        assert_eq!(conn.take_spectator_resets(), [4, 0]);
+        for _ in 0..200 {
+            conn.handle_svc(hud("ResetHUD", CsUserMsg::ResetHud), 2.0);
+        }
+        assert_eq!(conn.take_spectator_resets().len(), 64);
     }
 
     #[test]

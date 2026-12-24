@@ -126,6 +126,8 @@ pub struct SetModesOutcome {
     /// `Some(mode)` when the main mode must change (sent to the server as `specmode N`);
     /// `None` when the main mode is unchanged or rejected.
     pub new_main: Option<i32>,
+    /// The free chase camera was asked for: the auto director is switched off with it.
+    pub stop_director: bool,
     /// `Invalid spectator mode.` was printed.
     pub invalid: bool,
 }
@@ -141,14 +143,30 @@ pub fn set_modes(state: SpecState, main: i32, inset: i32) -> SetModesOutcome {
         return SetModesOutcome {
             pip,
             new_main: None,
+            stop_director: false,
             invalid: true,
         };
     }
+    let new_main = (main != state.main_mode).then_some(main);
     SetModesOutcome {
         pip,
-        new_main: (main != state.main_mode).then_some(main),
+        new_main,
+        stop_director: new_main == Some(2) && !state.intermission,
         invalid: false,
     }
+}
+
+/// `CHudSpectator::Reset` (`0x10057ca0`), run by every `ResetHUD` and `InitHUD`: the client asks
+/// for the main mode it saved (`spec_mode_internal`), so the server knows it before the player
+/// dies. `state.main_mode` is the mode the reset found: 0 while playing.
+pub fn reset_modes(state: SpecState, saved_mode: f32) -> SetModesOutcome {
+    set_modes(state, saved_mode as i32, state.pip)
+}
+
+/// The end of `CHudSpectator::Draw` (`0x100552d0`): the value `spec_mode_internal` takes when the
+/// observer's mode is another than the saved one.
+pub fn mode_to_save(main_mode: i32, saved_mode: f32) -> Option<i32> {
+    (main_mode != 0 && main_mode as f32 != saved_mode).then_some(main_mode)
 }
 
 /// `spec_toggleinset` (`0x100586c0`): the `spec_pip` value that follows `pip`. A map main view
@@ -391,6 +409,33 @@ mod tests {
             2,
         );
         assert_eq!(o.pip, 0);
+    }
+
+    #[test]
+    fn only_the_free_chase_camera_switches_the_director_off() {
+        assert!(set_modes(st(1, 0), 2, -1).stop_director);
+        assert!(!set_modes(st(2, 0), 2, -1).stop_director, "nothing changes");
+        assert!(!set_modes(st(2, 0), 1, -1).stop_director);
+        let over = SpecState {
+            intermission: true,
+            ..st(1, 0)
+        };
+        assert!(!set_modes(over, 2, -1).stop_director);
+    }
+
+    #[test]
+    fn a_hud_reset_asks_for_the_saved_mode() {
+        // Playing (mode 0): always. Observing in that very mode: nothing to ask.
+        assert_eq!(reset_modes(st(0, 3), 1.0).new_main, Some(1));
+        assert_eq!(reset_modes(st(0, 3), 4.0).new_main, Some(4));
+        assert_eq!(reset_modes(st(1, 3), 1.0).new_main, None);
+        assert_eq!(reset_modes(st(2, 3), 1.0).new_main, Some(1));
+        assert_eq!(reset_modes(st(0, 3), 1.0).pip, 3);
+        assert!(reset_modes(st(0, 0), 0.0).invalid);
+
+        assert_eq!(mode_to_save(0, 1.0), None);
+        assert_eq!(mode_to_save(1, 1.0), None);
+        assert_eq!(mode_to_save(4, 1.0), Some(4));
     }
 
     #[test]

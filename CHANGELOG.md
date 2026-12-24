@@ -13,9 +13,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - **Custom crosshair** (`cl_crosshair_custom 1`, off by default) with the cvars and the ten styles of CS2, its sizes counted in units of CS:GO or in pixels. `print_crosshair_code` gives a `CS16-` code with all its settings; `apply_crosshair_code` also takes the codes of CS:GO and of CS2.
-- **Radar with the overview picture of the map** (`cl_radar_custom 1`, off by default), with cvars for its size, place, zoom, icons and opacity. It shows what the original radar shows, never enemies.
-- **Options, Extras**: both with a live preview of the crosshair before a map, drawn from the installed game files while the page is open.
+- **Radar with the overview picture of the map** (`cl_radar_custom 1`, off by default), with cvars for its size, place, zoom, icons and opacity. It shows the same things as the original radar, never enemies; teammates also move between the messages of the server, show where they look while they are in sight, and leave a cross where they died.
+- **Options, Extras** (a button below the pages): both with a live preview of the crosshair before a map, drawn from the installed game files while the page is open.
 - **Buy menu in the manner of CS2** (`cl_buymenu_style 1`, off by default, also in `Options -> Extras`): every category side by side, a number for the column and one for the item, and it stays open. It sends the ordinary buy commands, so it works on every server.
+- **`-condebug`** writes the console to `qconsole.log`, like the original.
 
 ---
 

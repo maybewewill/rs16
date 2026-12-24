@@ -1494,7 +1494,7 @@ pub struct HudExtrasContext<'a> {
     pub radar_visible: bool,
     /// The custom radar takes the place of the original one.
     pub custom_radar: Option<RadarSettings>,
-    /// `cl_crosshair_sniper_width`, 1 is the original.
+    /// `cl_crosshair_sniper_width` with `cl_crosshair_custom`, 1 is the original.
     pub scope_line: f32,
     /// Night-vision overlay alpha (`CHudNightVision` `this+24`: 110, `+/-nvgadjust` 30..=220).
     pub nvg_alpha: u8,
@@ -1549,10 +1549,12 @@ impl HudExtrasContext<'_> {
         self.cl_radartype = cvars.get_bool("cl_radartype");
         self.radar_visible = cvars.radar_visible();
         self.custom_radar = RadarSettings::from_cvars(cvars);
-        self.scope_line = cvars
-            .get_f32("cl_crosshair_sniper_width")
-            .round()
-            .clamp(0.0, 20.0);
+        self.scope_line = if cvars.get_bool("cl_crosshair_custom") {
+            let width = cvars.get_f32("cl_crosshair_sniper_width");
+            width.round().clamp(0.0, 20.0)
+        } else {
+            1.0
+        };
         self.tracked_players = cvars.tracked_players();
         self.nvg_alpha = cvars.nvg_adjust().clamp(0, 255) as u8;
         let ct = cvars.get_f32("scr_centertime");
@@ -5090,7 +5092,14 @@ mod tests {
     fn the_lines_of_the_scope_get_as_thick_as_asked() {
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
         let mut cvars = cs_cvar::CVarRegistry::new_with_defaults();
-        for (value, width) in [("1", 1.0), ("4", 4.0), ("99", 20.0), ("0", 0.0)] {
+        for (custom, value, width) in [
+            ("0", "4", 1.0),
+            ("1", "1", 1.0),
+            ("1", "4", 4.0),
+            ("1", "99", 20.0),
+            ("1", "0", 0.0),
+        ] {
+            cvars.set("cl_crosshair_custom", custom);
             cvars.set("cl_crosshair_sniper_width", value);
             let mut extras = HudExtrasContext::default();
             extras.apply_cvars(&cvars);

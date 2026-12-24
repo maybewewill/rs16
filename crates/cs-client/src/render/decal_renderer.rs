@@ -1388,6 +1388,7 @@ mod tests {
         let map = Vfs::discover(Some(root), cs_vfs::VfsConfig::default())
             .ok()
             .and_then(|vfs| BspMap::load(&vfs, "de_dust2").ok());
+        let _gpu = crate::render::headless_gpu_test_lock();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()));
@@ -1653,6 +1654,7 @@ mod tests {
         let Ok(map) = BspMap::load(&vfs, "de_dust2") else {
             return;
         };
+        let _gpu = crate::render::headless_gpu_test_lock();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let Ok(adapter) =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {

@@ -1,6 +1,8 @@
 //! The custom radar (`cl_radar_custom 1`): the overview picture of the map under the dots of the
-//! original radar, in the manner of CS2. It shows no more than the original radar shows the player
-//! at that moment: [`blips`] is the only place that decides it.
+//! original radar, in the manner of CS2. It shows the things the original radar shows at that
+//! moment and nothing else: [`blips`] is the only place that decides it. Of a teammate it shows
+//! more: the way between two messages of the server and where they look while they are in sight,
+//! the place where they died, and with a small `cl_radar_scale` also those further away.
 
 use std::collections::BTreeMap;
 
@@ -53,6 +55,10 @@ const FORGET_SECS: f64 = 1.5;
 const CROSS_SECS: f64 = 7.0;
 /// Seconds the server leaves at least between two positions of a teammate.
 const MESSAGE_SECS: f64 = 1.0;
+/// A teammate who moved this far since the last message is due for the next one (the server sends
+/// one after 64 units), and this many seconds later the server no longer tells about them.
+const SILENT_WAY: f32 = 128.0;
+const SILENT_SECS: f64 = 2.5;
 /// Seconds in which a dot goes over to the entity of its player.
 const CATCH_UP_SECS: f64 = 0.06;
 /// A dot that is further off than this was not carried there by its player's feet.
@@ -129,6 +135,8 @@ struct Track {
     to: Vec3,
     started: f64,
     takes: f64,
+    /// When the entity was last where the server had told, or the server told something new.
+    agreed: f64,
 }
 
 impl Track {
@@ -141,7 +149,17 @@ impl Track {
             to: at,
             started: now,
             takes: MESSAGE_SECS,
+            agreed: now,
         }
+    }
+
+    /// Whether the server has stopped telling where the player is, for example when everybody
+    /// became everybody's enemy. Then the entity gives nothing away either.
+    fn is_silent(&mut self, pose: &PlayerPose, told: Vec3, now: f64) -> bool {
+        if told != self.told || (pose.origin - told).length() < SILENT_WAY {
+            self.agreed = now;
+        }
+        now - self.agreed > SILENT_SECS
     }
 
     fn follow(&mut self, pose: &PlayerPose, told: Vec3, now: f64, dt: f64) {
@@ -225,6 +243,11 @@ impl RadarMotion {
                 .entry(number)
                 .or_insert_with(|| Track::new(first, told, now));
             match pose {
+                Some(pose) if track.is_silent(pose, told, now) => {
+                    let agreed = track.agreed;
+                    *track = Track::new(told, told, now);
+                    track.agreed = agreed;
+                }
                 Some(pose) => track.follow(pose, told, now, dt),
                 None => track.listen(told, now),
             }
@@ -1101,6 +1124,37 @@ mod tests {
             })
             .count();
         assert!((5..15).contains(&lit), "{lit}");
+    }
+
+    #[test]
+    fn a_player_the_server_no_longer_tells_about_is_not_followed() {
+        let mut hud = round("CT");
+        let told = hud.radar[&2];
+        let mut motion = RadarMotion::default();
+        let mut now = 1.0;
+        let mut walk = |hud: &HudState, from: Vec3, seconds: f64| {
+            let start = now;
+            while now < start + seconds {
+                now += 0.05;
+                let pose = PlayerPose {
+                    number: 2,
+                    origin: from + Vec3::X * ((now - start) * 250.0) as f32,
+                    yaw: 30.0,
+                };
+                motion.step(hud, 1, &[pose], now);
+            }
+            (motion.tracks[&2].at.x, motion.tracks[&2].yaw)
+        };
+        // A second behind is what a server that tells every second is.
+        let (x, yaw) = walk(&hud, told, 1.5);
+        assert!(x > told.x + 300.0 && yaw == Some(30.0), "{x}");
+        let (x, yaw) = walk(&hud, told + Vec3::X * 375.0, 2.0);
+        assert_eq!((x, yaw), (told.x, None), "silent for too long");
+        // The next message brings the dot back.
+        let place = told + Vec3::X * 900.0;
+        hud.radar.insert(2, place);
+        let (x, yaw) = walk(&hud, place, 0.5);
+        assert!(x > place.x && yaw == Some(30.0), "{x}");
     }
 
     #[test]

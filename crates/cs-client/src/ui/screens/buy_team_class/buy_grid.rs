@@ -1,7 +1,9 @@
 //! The optional buy menu in the manner of CS2 (`cl_buymenu_style 1`): every category side by side
 //! in the look of the original panels. It only sends the buy commands the original menu sends.
 
-use cs_clientcore::hud::HudState;
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use cs_clientcore::hud::{HudState, MenuState};
 
 use super::*;
 use crate::ui::hud::HudSprites;
@@ -339,14 +341,22 @@ impl Belongings {
     }
 }
 
+/// A number for a text menu of the server, another one for another menu.
+pub fn text_menu_number(menu: Option<&MenuState>) -> Option<u64> {
+    let menu = menu?;
+    let mut hasher = DefaultHasher::new();
+    (menu.keys, &menu.text).hash(&mut hasher);
+    Some(hasher.finish())
+}
+
 /// What the menu needs beside [`BuyMenuRenderCtx`].
 pub struct BuyGridCtx<'a> {
     pub have: Belongings,
     /// Seconds the server still sells, `None` where the client cannot know it.
     pub time_left: Option<f32>,
     pub sprites: Option<&'a HudSprites>,
-    /// The server shows a text menu (`ShowMenu`).
-    pub text_menu: bool,
+    /// The text menu the server shows, see [`text_menu_number`].
+    pub text_menu: Option<u64>,
     /// Nothing over the menu, like the console, is typed into.
     pub has_keys: bool,
 }
@@ -460,8 +470,8 @@ pub(super) struct BuyGrid {
     row: Option<usize>,
     /// Column and row of the item with its facts at the side.
     shown: (usize, usize),
-    /// There was a text menu at the last picture, `None` before the first.
-    text_menu: Option<bool>,
+    /// The text menu of the last picture, `None` before the first picture.
+    text_menu: Option<Option<u64>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -805,7 +815,8 @@ impl BuyClassTeamMenuUi {
     ) -> Option<String> {
         self.follow_page();
         // A menu of a plugin takes the place of this one, so its numbers buy nothing.
-        if g.text_menu && self.grid.text_menu == Some(false) {
+        let new_menu = |before| g.text_menu.is_some() && g.text_menu != before;
+        if self.grid.text_menu.is_some_and(new_menu) {
             self.close();
             return None;
         }

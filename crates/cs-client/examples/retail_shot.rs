@@ -521,7 +521,7 @@ fn spawn_hud(
                     have: cs_client::ui::screens::Belongings::new(&hud, GRID_WEAPONS, false),
                     time_left: Some(67.0),
                     sprites: Some(&sprites),
-                    text_menu: false,
+                    text_menu: None,
                     has_keys: true,
                 };
                 let money = scene.money;

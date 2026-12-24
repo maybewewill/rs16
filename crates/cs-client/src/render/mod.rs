@@ -7,6 +7,7 @@ pub mod beam_shape;
 pub mod bsp_renderer;
 pub mod decal_place;
 pub mod decal_renderer;
+pub(crate) mod driver_thread;
 pub mod elights;
 pub mod fog;
 #[cfg(feature = "fsr")]
@@ -33,11 +34,27 @@ pub mod sprite_renderer;
 /// Process-wide serializer for headless wgpu/Vulkan/DX12 device creation and teardown in tests.
 /// Windows Vulkan/DX12 ICD drivers can fault (`0xc0000005`) when multiple test threads concurrently
 /// create and destroy independent `wgpu::Instance`/`wgpu::Device` handles in the same process.
+/// The calling thread keeps the lock until the driver has let go of it, see [`driver_thread`];
+/// asking again is fine.
 #[doc(hidden)]
-pub fn headless_gpu_test_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+pub fn headless_gpu_test_lock() -> GpuTestLock {
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+    static LOCK: Mutex<()> = Mutex::new(());
+    // Windows tells the libraries of the end of a thread first and the program itself last.
+    thread_local! {
+        static HELD: std::cell::RefCell<Option<MutexGuard<'static, ()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    HELD.with_borrow_mut(|held| {
+        held.get_or_insert_with(|| LOCK.lock().unwrap_or_else(PoisonError::into_inner));
+    });
+    GpuTestLock(())
 }
+
+/// Shows that the thread holds [`headless_gpu_test_lock`].
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct GpuTestLock(());
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -1199,6 +1216,18 @@ impl Renderer {
 
     pub fn max_samples(&self) -> u32 {
         self.max_samples
+    }
+
+    /// How a line between two rows of pixels looks in a frame like the last one.
+    pub fn line_look(&self, fullscreen: bool) -> crate::ui::screens::LineLook {
+        use crate::ui::screens::LineLook;
+        if self.msaa_samples == 1 {
+            LineLook::Sharp
+        } else if self.sample_blend.is_some() && !fullscreen {
+            LineLook::Light
+        } else {
+            LineLook::Average
+        }
     }
 
     fn ensure_msaa_targets(&mut self, samples: u32) {
@@ -3658,6 +3687,7 @@ mod tests {
     /// environment-dependent tests), so a green run does not prove the WGSL compiles.
     #[cfg(not(target_arch = "wasm32"))]
     fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let _gpu = headless_gpu_test_lock();
         for &backends in BackendPreference::Auto.attempt_order() {
             let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
             desc.backends = backends;

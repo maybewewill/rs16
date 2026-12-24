@@ -184,6 +184,7 @@ mod tests {
 
     #[test]
     fn what_nothing_covers_shows_the_last_frame_with_its_hud() {
+        let _gpu = crate::render::headless_gpu_test_lock();
         let vfs = cs_assets::demo_pack::build_instant_demo_pack().to_vfs();
         let map = cs_assets::bsp::BspMap::load(&vfs, "dm_rusthouse").expect("map");
         let sky = cs_assets::scheme::SkyboxTextures::load(&vfs, &map.skyname);
@@ -240,6 +241,7 @@ mod tests {
     /// The bars of `4:3_bars` lie outside of the world and are black in every frame.
     #[test]
     fn the_bars_beside_the_picture_do_not_keep_the_hud() {
+        let _gpu = crate::render::headless_gpu_test_lock();
         let vfs = cs_assets::demo_pack::build_instant_demo_pack().to_vfs();
         let map = cs_assets::bsp::BspMap::load(&vfs, "dm_rusthouse").expect("map");
         let sky = cs_assets::scheme::SkyboxTextures::load(&vfs, &map.skyname);

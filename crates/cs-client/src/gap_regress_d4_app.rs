@@ -27,6 +27,7 @@ fn open_retail_vfs() -> Option<Vfs> {
 }
 
 pub(super) fn try_new_headless_demo_app(width: u32, height: u32) -> Option<Cs16App> {
+    let _gpu = cs_client::render::headless_gpu_test_lock();
     let renderer = match Renderer::new_headless(width, height) {
         Ok(r) => r,
         Err(err) => {
@@ -709,6 +710,59 @@ fn gap_225_crosshair_opens_with_every_shot_and_closes_again() {
         app.render_and_step(None);
     }
     assert_eq!(app.crosshair_state.crosshair_dist, rest);
+}
+
+/// The server knows the saved camera before the player dies: the first death already ends behind a
+/// team-mate, and the camera picked there is the one of the next death.
+#[test]
+fn a_death_ends_in_the_camera_mode_the_client_saved() {
+    let Some(mut app) = try_new_headless_demo_app(1280, 800) else {
+        return;
+    };
+    spawn_on_team(&mut app, "jointeam 2");
+    // Somebody to watch.
+    app.session.server_console("mp_autoteambalance 0");
+    app.session.server_console("mp_limitteams 0");
+    app.session.server_console("bot_add_ct");
+    let run = |app: &mut Cs16App, done: &dyn Fn(i32) -> bool| {
+        let mut seen = vec![app.frame_view.observer_mode];
+        for _ in 0..1500 {
+            app.render_and_step(None);
+            let mode = app.frame_view.observer_mode;
+            if seen.last() != Some(&mode) {
+                seen.push(mode);
+            }
+            if done(mode) {
+                break;
+            }
+        }
+        seen
+    };
+    // The bot comes with a new round, for which the player is there again.
+    app.session.server_console("sv_restart 1");
+    for _ in 0..200 {
+        app.render_and_step(None);
+    }
+    assert!(app.frame_view.alive);
+    assert_eq!(app.cvars.get_i32("spec_mode_internal"), 1);
+    app.session.send_stringcmd("kill");
+    let seen = run(&mut app, &|mode| mode == 1 || mode == 3);
+    assert_eq!(seen, [0, 2, 1], "the dying camera, then the saved mode");
+
+    // In eye is what this player likes: the next death goes there at once.
+    app.spec_set_modes(4, -1);
+    assert_eq!(run(&mut app, &|mode| mode == 4), [1, 4]);
+    app.render_and_step(None);
+    assert_eq!(app.cvars.get_i32("spec_mode_internal"), 4);
+    app.session.server_console("sv_restart 1");
+    assert_eq!(run(&mut app, &|mode| mode == 0), [4, 0]);
+    for _ in 0..200 {
+        app.render_and_step(None);
+    }
+    assert!(app.frame_view.alive);
+    app.session.send_stringcmd("kill");
+    let seen = run(&mut app, &|mode| mode == 4 || mode == 3 || mode == 1);
+    assert_eq!(seen, [0, 2, 4]);
 }
 
 #[test]

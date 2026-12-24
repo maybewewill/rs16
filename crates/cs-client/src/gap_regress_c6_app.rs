@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static CAPTURE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn try_new_headless_demo_app(width: u32, height: u32) -> Option<Cs16App> {
+    let _gpu = cs_client::render::headless_gpu_test_lock();
     let renderer = match Renderer::new_headless(width, height) {
         Ok(r) => r,
         Err(err) => {

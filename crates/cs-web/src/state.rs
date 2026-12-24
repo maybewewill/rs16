@@ -498,6 +498,9 @@ pub struct WebClientState {
     pub buy_team_class_ui: BuyClassTeamMenuUi,
     pub motd_ui: MotdVguiUi,
     pub spectator_ui: SpectatorVguiUi,
+    /// The observer mode of the last view (`g_iUser1`), 0 while playing.
+    observer_mode: i32,
+    director_switch: cs_client::chase_camera::DirectorSwitch,
     pub command_menu_ui: CommandMenuUi,
     pub loading_ui: LoadingDialogUi,
     pub player_list_ui: PlayerListDialogUi,
@@ -632,6 +635,8 @@ impl WebClientState {
             buy_team_class_ui: BuyClassTeamMenuUi::default(),
             motd_ui: MotdVguiUi::default(),
             spectator_ui: SpectatorVguiUi::default(),
+            observer_mode: 0,
+            director_switch: Default::default(),
             command_menu_ui: CommandMenuUi::default(),
             loading_ui: LoadingDialogUi::default(),
             player_list_ui: PlayerListDialogUi::default(),
@@ -1777,6 +1782,11 @@ impl WebClientState {
                 self.input.keys.flow.key(key_name, true, false);
                 return true;
             }
+            // The menu takes no repeats, and egui would take the first one of a key that is held
+            // since before for a press.
+            if pressed && repeat {
+                return true;
+            }
         } else if buy_topmost && pressed && !repeat {
             if let Some(digit) = dom_code_digit(code) {
                 self.handle_vgui_menu_digit(digit);
@@ -2582,7 +2592,7 @@ impl WebClientState {
 
     fn spec_state(&self) -> cs_client::spectator_inset::SpecState {
         cs_client::spectator_inset::SpecState {
-            main_mode: self.spectator_ui.mode as i32,
+            main_mode: self.observer_mode,
             pip: self.cvars.get_i32("spec_pip"),
             intermission: self.is_intermission(),
         }
@@ -2590,14 +2600,65 @@ impl WebClientState {
 
     fn spec_set_modes(&mut self, main: i32, inset: i32) {
         let out = cs_client::spectator_inset::set_modes(self.spec_state(), main, inset);
+        self.spec_apply_modes(out);
+    }
+
+    /// `CHudSpectator::Reset`, once for every one the server caused (as in `cs-client`).
+    fn spec_run_resets(&mut self) {
+        let resets = match &mut self.session {
+            SessionMode::Idle => Vec::new(),
+            SessionMode::Local { game } => game.connection_mut().take_spectator_resets(),
+            SessionMode::Remote { conn, .. } => conn.take_spectator_resets(),
+        };
+        for main_mode in resets {
+            let state = cs_client::spectator_inset::SpecState {
+                main_mode,
+                ..self.spec_state()
+            };
+            let saved = self.cvars.get_f32("spec_mode_internal");
+            self.spec_apply_modes(cs_client::spectator_inset::reset_modes(state, saved));
+        }
+    }
+
+    fn spec_apply_modes(&mut self, out: cs_client::spectator_inset::SetModesOutcome) {
         self.cvars.set("spec_pip", out.pip.to_string());
         if out.invalid {
             self.cvars
                 .info(cs_client::spectator_inset::INVALID_MODE_MSG);
         } else if let Some(mode) = out.new_main {
             self.spectator_ui.mode = SpectatorMode::from_i32(mode);
-            if self.is_in_game() {
-                self.send_stringcmd(&format!("specmode {mode}"));
+            if out.stop_director {
+                self.cvars.set("spec_autodirector_internal", "0");
+            }
+            self.send_stringcmd(&format!("specmode {mode}"));
+        }
+    }
+
+    /// The parts of `CHudSpectator::Draw` (`0x100552d0`) that save the mode and talk to the
+    /// server's auto director, and `ADStop` (`0x10052f50`).
+    fn spec_check_director(&mut self) {
+        let stopped = match &mut self.session {
+            SessionMode::Idle => false,
+            SessionMode::Local { game } => {
+                std::mem::take(&mut game.connection_mut().fx_mut().hud.director_stopped)
+            }
+            SessionMode::Remote { conn, .. } => {
+                std::mem::take(&mut conn.fx_mut().hud.director_stopped)
+            }
+        };
+        if stopped {
+            self.cvars.set("spec_autodirector_internal", "0");
+        }
+        let mode = self.observer_mode;
+        let saved = self.cvars.get_f32("spec_mode_internal");
+        if let Some(mode) = cs_client::spectator_inset::mode_to_save(mode, saved) {
+            self.cvars.set("spec_mode_internal", mode.to_string());
+        }
+        let on = self.cvars.get_f32("spec_autodirector_internal");
+        if let Some(change) = self.director_switch.check(mode, on) {
+            self.send_stringcmd(&change.command);
+            if let Some(mode) = change.mode {
+                self.spec_set_modes(mode, -1);
             }
         }
     }
@@ -3018,6 +3079,8 @@ impl WebClientState {
             self.loading_ui.visible = false;
         }
 
+        self.spec_run_resets();
+
         // Drain allowlisted `svc_stufftext` shell commands, privilege-checked cvar mutations,
         // and connection console lines (`Con_Printf` / stufftext refusals) matching `cs-client`.
         let (shell_cmds, stuffed_cvars, conn_console_lines) = match &mut self.session {
@@ -3198,7 +3261,9 @@ impl WebClientState {
             } else {
                 1.0
             };
+            self.observer_mode = fv.observer_mode;
             self.spec_check_inset(fv, sess_now);
+            self.spec_check_director();
             self.light_level = fv.light_level;
         } else {
             self.mouse_sens_scale = 1.0;
@@ -3691,7 +3756,7 @@ impl WebClientState {
     fn buy_grid_ctx<'a>(
         &self,
         sprites: Option<&'a HudSprites>,
-        text_menu: bool,
+        text_menu: Option<u64>,
     ) -> Option<BuyGridCtx<'a>> {
         if !self.buy_grid_open() {
             return None;
@@ -4783,6 +4848,7 @@ impl WebClientState {
 
             // Draw HUD + overview map using shared `VguiRuntime` (`VguiFontAtlas`),
             // borrowing `&HudState` disjointly from `self.session` without cloning `HudState`.
+            let mut inset_box = None;
             if let Some(h) = session_hud(&self.session) {
                 let hv = HudView {
                     hud: h,
@@ -4899,12 +4965,6 @@ impl WebClientState {
                                 ),
                                 egui::Color32::WHITE,
                             );
-                            pip_painter.rect_stroke(
-                                pip_rect,
-                                0.0,
-                                egui::Stroke::new(1.0, egui::Color32::from_gray(200)),
-                                egui::StrokeKind::Outside,
-                            );
                         }
                     } else if let Some(ov) = &self.overview_tex {
                         let centre = match pip.plan.camera {
@@ -4929,13 +4989,15 @@ impl WebClientState {
                             false,
                             &names,
                         );
-                        pip_painter.rect_stroke(
-                            pip_rect,
-                            0.0,
-                            egui::Stroke::new(1.0, egui::Color32::from_gray(200)),
-                            egui::StrokeKind::Outside,
-                        );
                     }
+                    inset_box = Some(cs_client::ui::screens::InsetBox {
+                        rect: pip_rect,
+                        line: if self.cvars.get_bool("gl_msaa") {
+                            cs_client::ui::screens::LineLook::Average
+                        } else {
+                            cs_client::ui::screens::LineLook::Sharp
+                        },
+                    });
                 }
             }
 
@@ -5030,6 +5092,7 @@ impl WebClientState {
                     sidebar_players: &sidebar_players,
                     hud_sprites: r.hud_sprites,
                     suppress_letterbox: !show_spec_gui,
+                    inset: inset_box,
                 };
                 let spec_actions =
                     self.spectator_ui
@@ -5187,7 +5250,11 @@ impl WebClientState {
                     can_cancel,
                     money: hud_money,
                 };
-                let grid = self.buy_grid_ctx(r.hud_sprites, styled_menu_now.is_some());
+                let text_menu = self
+                    .with_hud(|h| cs_client::ui::screens::text_menu_number(h.menu.as_ref()))
+                    .flatten()
+                    .filter(|_| styled_menu_now.is_some());
+                let grid = self.buy_grid_ctx(r.hud_sprites, text_menu);
                 let was_open = self.buy_team_class_ui.is_open();
                 vgui_cmd_out = self.buy_team_class_ui.show_styled(
                     ctx,
@@ -6504,6 +6571,16 @@ mod tests {
         st.buy_team_class_ui.open_kind(VguiMenuKind::Buy, true);
         assert!(press(&mut st, "KeyB", "b"));
         assert!(!st.buy_team_class_ui.is_open());
+        // A number held since before the menu opened is no press of the menu.
+        st.buy_team_class_ui.open_kind(VguiMenuKind::Buy, true);
+        let _ = st.egui_bridge.take_raw_input(1280.0, 720.0, 0.5, 0.016);
+        assert!(st.on_key_event("Digit4", "4", true, true, false, false, false, false));
+        let input = st.egui_bridge.take_raw_input(1280.0, 720.0, 0.6, 0.016);
+        let key = |e: &egui::Event| matches!(e, egui::Event::Key { .. } | egui::Event::Text(_));
+        assert!(!input.events.iter().any(key), "{:?}", input.events);
+        press(&mut st, "Digit4", "4");
+        let input = st.egui_bridge.take_raw_input(1280.0, 720.0, 0.7, 0.016);
+        assert!(input.events.iter().any(key));
     }
 
     #[test]

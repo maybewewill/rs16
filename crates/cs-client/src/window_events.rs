@@ -1,7 +1,10 @@
 //! Window events on their way to egui, with what winit and a playing game leave out.
 
+use std::collections::HashSet;
+
 use egui_winit::EventResponse;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::keyboard::PhysicalKey;
 use winit::window::Window;
 
 /// Whether egui has to hear `event` even while the game has the mouse and the keys.
@@ -23,6 +26,44 @@ pub fn always_for_egui(event: &WindowEvent) -> bool {
         } | WindowEvent::ModifiersChanged(_)
             | WindowEvent::Focused(_)
     )
+}
+
+/// The keys whose press egui has got.
+///
+/// A key that is held since before a menu opened only comes as the keyboard's repeat, and egui
+/// takes the first one for a press.
+#[derive(Debug, Default)]
+pub struct HeardKeys(HashSet<PhysicalKey>);
+
+impl HeardKeys {
+    /// Takes note of `event`, which egui is about to get. `false` for the repeat of a key whose
+    /// press it never got.
+    pub fn hear(&mut self, event: &WindowEvent) -> bool {
+        match event {
+            WindowEvent::KeyboardInput { event: key, .. } => {
+                self.key(key.physical_key, key.state, key.repeat)
+            }
+            WindowEvent::Focused(_) => {
+                self.0.clear();
+                true
+            }
+            _ => true,
+        }
+    }
+
+    fn key(&mut self, key: PhysicalKey, state: ElementState, repeat: bool) -> bool {
+        match (state, repeat) {
+            (ElementState::Released, _) => {
+                self.0.remove(&key);
+                true
+            }
+            (ElementState::Pressed, true) => self.0.contains(&key),
+            (ElementState::Pressed, false) => {
+                self.0.insert(key);
+                true
+            }
+        }
+    }
 }
 
 /// The place where the mouse was last seen over the window.
@@ -86,6 +127,21 @@ mod tests {
             device_id: DeviceId::dummy(),
             position: PhysicalPosition::new(x, 20.0),
         }
+    }
+
+    #[test]
+    fn the_repeat_of_a_key_held_since_before_is_no_press() {
+        use winit::keyboard::KeyCode::{Digit4, KeyA};
+        let (a, four) = (PhysicalKey::Code(KeyA), PhysicalKey::Code(Digit4));
+        let mut keys = HeardKeys::default();
+        let (down, up) = (ElementState::Pressed, ElementState::Released);
+        assert!(!keys.key(a, down, true), "held since the game had the keys");
+        assert!(keys.key(four, down, false) && keys.key(four, down, true));
+        assert!(!keys.key(a, down, true));
+        assert!(keys.key(a, up, false) && keys.key(a, down, false));
+        assert!(keys.key(a, down, true));
+        assert!(keys.hear(&WindowEvent::Focused(false)));
+        assert!(!keys.key(a, down, true));
     }
 
     #[test]

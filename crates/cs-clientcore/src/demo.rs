@@ -722,6 +722,10 @@ pub struct DemoPlayer {
     pending_view_angles: Vec<ViewAngleUpdate>,
     /// `cls.timedemo`: every frame reads one message of the server, however long it took.
     timedemo: bool,
+    /// Messages of the server before the recorded game.
+    signon_messages: usize,
+    /// How many of them a `timedemo` still takes a frame for.
+    signon_left: usize,
     /// `dem_forcehltv`: the demo plays as an HLTV (spectator) demo.
     hltv: Option<HltvCamera>,
 }
@@ -824,6 +828,8 @@ impl DemoPlayer {
             client_data_read: false,
             pending_view_angles: Vec::new(),
             timedemo: false,
+            signon_messages: 0,
+            signon_left: 0,
             hltv: None,
         };
 
@@ -832,6 +838,8 @@ impl DemoPlayer {
                 player.apply_demo_frame(f, 0.0, false);
             }
         }
+        let is_message = |f: &&DemoFrame| matches!(f.data, DemoFrameData::NetMsg(_));
+        player.signon_messages = signon_frames.iter().filter(is_message).count();
         player.state.finished = false;
         player.keyframes.push(player.state.clone());
         Ok(player)
@@ -1092,6 +1100,9 @@ impl DemoPlayer {
         self.timedemo = true;
         self.state.frames.set_timedemo(true);
         self.paused = false;
+        if self.state.cursor == 0 {
+            self.signon_left = self.signon_messages;
+        }
     }
 
     pub fn is_timedemo(&self) -> bool {
@@ -1101,6 +1112,11 @@ impl DemoPlayer {
     /// The frame of a `timedemo`: `CL_ReadDemoMessage` (hw.dll `0x10199cc0`) waits for nothing
     /// but stops before the second message of the server.
     fn advance_timedemo(&mut self, dt: f64) -> Vec<FiredEvent> {
+        // They are read since the start, but the original counts a frame for each.
+        if self.signon_left > 0 {
+            self.signon_left -= 1;
+            return Vec::new();
+        }
         self.state.clock += dt;
         self.state.frames.advance(dt);
         let mut message_read = false;
@@ -2129,6 +2145,18 @@ mod tests {
         }
 
         let dem_bytes = rec.finish().unwrap();
+        // From the start a timedemo has as many frames as there are messages of the server, also
+        // of those before the game.
+        let mut player = DemoPlayer::from_bytes(&dem_bytes).unwrap();
+        player.start_timedemo();
+        let mut frames = 0;
+        while !player.is_finished() {
+            player.advance(0.0005);
+            frames += 1;
+            assert_eq!(player.take_console_lines().is_empty(), frames <= 1);
+        }
+        assert_eq!(frames, 1 + 7);
+
         let mut player = DemoPlayer::from_bytes(&dem_bytes).unwrap();
         assert_eq!(player.map_name(), "maps/de_dust2.bsp");
         assert!(player.total_duration() >= 5.9);

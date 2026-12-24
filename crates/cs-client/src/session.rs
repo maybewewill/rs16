@@ -729,6 +729,11 @@ impl Session {
         }
     }
 
+    /// The resets of the spectator HUD since the last call. A demo has no server to tell.
+    pub fn take_spectator_resets(&mut self) -> Vec<i32> {
+        with_conn_mut!(self, c => c.take_spectator_resets(), else Vec::new())
+    }
+
     /// The view angles the demo recorded; `None` when the view is not the recorded one.
     pub fn demo_view_angles(&self) -> Option<Vec3> {
         self.demo_player()

@@ -3571,7 +3571,7 @@ evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/tests/phase10_ui.rs
 [[item]]
 id = "cl_crosshair_t"
 status = "tested"
-evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/tests/phase10_ui.rs"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_crosshair.rs"
 
 [[item]]
 id = "cl_crosshair_gap"
