@@ -995,7 +995,6 @@ impl VguiFontAtlas {
                 (rect.bottom() - total_h).max(rect.top())
             }
             _ if lines.len() == 1 => (rect.center().y - line_h * 0.5).floor(),
-            _ if wrap => rect.top(),
             _ => rect.top() + ((rect.height() - total_h) * 0.5).trunc(),
         };
         // Lines the text itself breaks stay at the left of their block. The original counts the

@@ -69,7 +69,8 @@ pub fn draw_tracker_window_with(
     let grip = ui.interact(caption, id, Sense::DRAG);
     paint_tracker_title(ui.painter(), rt, tc, window, title, icon);
     if parts.grip {
-        paint_tracker_size_grip(ui.painter(), rt, tc, window, tc.t(14.0));
+        // Its picture has the size of the file here.
+        paint_tracker_size_grip(ui.painter(), rt, tc, window, 14.0);
     }
     let close = tracker_close_button_rect(window, tc.scale);
     let closed = parts.close && draw_tracker_close_button(ui, rt, tc, "close", close);

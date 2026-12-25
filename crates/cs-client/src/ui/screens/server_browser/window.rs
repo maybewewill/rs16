@@ -244,15 +244,23 @@ impl ServerBrowserUi {
                     _ => ResizeNeSw,
                 });
             }
-            if !grip.dragged() {
+            let Some(at) = ui.input(|i| i.pointer.interact_pos()) else {
+                continue;
+            };
+            if grip.drag_started() {
+                self.size_from = (window, at);
+            }
+            // The last way of the pointer may come together with the end.
+            if !grip.dragged() && !grip.drag_stopped() {
                 continue;
             }
-            let by = grip.drag_delta();
+            let (from, start) = self.size_from;
+            let by = at - start;
             let least = Vec2::new(tc.t(WINDOW[0]), tc.t(WINDOW[1])).min(screen.size());
-            let size = window.size() + Vec2::new(by.x * x, by.y * y);
+            let size = from.size() + Vec2::new(by.x * x, by.y * y);
             let size = size.clamp(least, screen.size());
-            let more = size - window.size();
-            let min = window.min - Vec2::new(more.x * x.min(0.0).abs(), more.y * y.min(0.0).abs());
+            let more = size - from.size();
+            let min = from.min - Vec2::new(more.x * x.min(0.0).abs(), more.y * y.min(0.0).abs());
             let middle = screen.min + ((screen.size() - size) * 0.5).floor();
             self.custom_size = Some(size);
             self.drag_offset = min - middle;
@@ -315,12 +323,18 @@ impl ServerBrowserUi {
             }
             focus.sleep(sleeps);
             focus.begin(ctx, (TABS.len(), active), &[]);
+            if fresh {
+                focus.open_on("ConnectButton");
+            }
         }
 
         let window = self.window_place(&tc);
-        let mut closed =
-            !sleeps && !self.menu.0.is_open() && ctx.input(|i| i.key_pressed(Key::Escape));
-        let title = localized(s.loc, "#ServerBrowser_ServerBrowserTitle", "Servers");
+        // Escape closes what is in front: a menu, an open list, the window.
+        let mut closed = !sleeps
+            && !self.menu.0.is_open()
+            && ctx.input(|i| i.key_pressed(Key::Escape))
+            && !focus.borrow_mut().close_list();
+        let title = localized(s.loc, "#ServerBrowser_Servers", "Servers");
         let tabs = TABS.map(|(token, name)| localized(s.loc, token, name));
         let entries: Vec<ServerBrowserEntry> = self.active_entries().into_iter().cloned().collect();
         let mut wish = None;
@@ -370,7 +384,13 @@ impl ServerBrowserUi {
         self.show_add_server(runtime, &child, s, window, now);
         let now = asleep(info::AREA, self.front);
         connect_to = (self.show_game_info(runtime, &child, s, window, now)).or(connect_to);
-        self.open &= !closed;
+        if closed {
+            // Its other windows close with it.
+            self.open = false;
+            self.add_server = None;
+            self.game_info = None;
+            self.wrong_address = None;
+        }
         connect_to
     }
 
@@ -825,7 +845,8 @@ impl ServerBrowserUi {
             }
             (Wish::AddCurrent, _) => {
                 if let Some(server) = self.current_server.clone() {
-                    self.add_favorite(server);
+                    self.add_favorite(server.clone());
+                    self.refresh_servers(vec![server]);
                 }
             }
             (Wish::Connect, Some(server)) => return self.join(server),
@@ -886,9 +907,9 @@ mod tests {
                 connected: None,
             };
             let servers = vec![
-                server("10.0.0.1:27015", "Alpha", 16),
-                server("10.0.0.2:27015", "Bravo", 3),
-                server("10.0.0.3:27015", "Charlie", 9),
+                server("127.0.0.1:1", "Alpha", 16),
+                server("127.0.0.1:2", "Bravo", 3),
+                server("127.0.0.1:3", "Charlie", 9),
             ];
             screen.ui.internet.clone_from(&servers);
             screen.ui.favorites = servers;
@@ -914,6 +935,19 @@ mod tests {
                 self.connected = self.connected.take().or(to);
             });
             out.textures_delta.clear();
+        }
+
+        /// Where the browser stands.
+        fn window(&mut self) -> Rect {
+            let tc = TrackerCtx {
+                ctx: &self.ctx,
+                vfs: None,
+                palette: VguiPalette::from(cs_assets::scheme::VguiColors::default()),
+                screen_h: 720,
+                scale: 1.0,
+                focus: None,
+            };
+            self.ui.window_place(&tc)
         }
 
         fn key(&mut self, key: Key) {
@@ -992,13 +1026,13 @@ mod tests {
         assert!(screen.selected().is_some());
         assert_ne!(screen.selected(), second.as_deref());
 
-        screen.ui.selected[0] = Some("10.0.0.2:27015".into());
+        screen.ui.selected[0] = Some("127.0.0.1:2".into());
         screen.key(Key::Enter);
-        assert_eq!(screen.connected.take().as_deref(), Some("10.0.0.2:27015"));
+        assert_eq!(screen.connected.take().as_deref(), Some("127.0.0.1:2"));
         assert!(screen.ui.game_info.is_none());
 
         screen.ui.open = true;
-        screen.ui.selected[0] = Some("10.0.0.1:27015".into());
+        screen.ui.selected[0] = Some("127.0.0.1:1".into());
         screen.key(Key::Enter);
         assert_eq!(screen.connected, None);
         let info = screen.ui.game_info.as_ref().expect("the window tells it");
@@ -1037,6 +1071,53 @@ mod tests {
                 .iter()
                 .all(|s| Some(&s.addr) != marked.as_ref())
         );
+    }
+
+    /// The window follows the place of the pointer and not its way: another place in between, and a
+    /// pointer that has left the window of the game, change nothing.
+    #[test]
+    fn the_corners_make_the_window_larger() {
+        let mut screen = Screen::open(ServerBrowserTab::Lan);
+        let size = Vec2::new(640.0, 384.0);
+        assert_eq!(
+            screen.window(),
+            Rect::from_min_size(Pos2::new(320.0, 168.0), size)
+        );
+        for (from, by, window) in [
+            ((955.0, 547.0), (100.0, 60.0), [320.0, 168.0, 1060.0, 612.0]),
+            (
+                (322.0, 170.0),
+                (-50.0, -40.0),
+                [270.0, 128.0, 1060.0, 612.0],
+            ),
+            // Never smaller than its file.
+            (
+                (1055.0, 607.0),
+                (-500.0, -500.0),
+                [270.0, 128.0, 910.0, 512.0],
+            ),
+        ] {
+            let from = Pos2::from(from);
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            screen.frame(vec![Event::PointerMoved(from)]);
+            screen.frame(vec![Event::PointerGone]);
+            screen.frame(vec![button(from, true)]);
+            screen.frame(vec![
+                Event::PointerMoved(Pos2::new(3.0, 700.0)),
+                Event::PointerGone,
+            ]);
+            let to = from + Vec2::from(by);
+            screen.frame(vec![Event::PointerMoved(to), button(to, false)]);
+            screen.frame(Vec::new());
+            let [x0, y0, x1, y1] = window;
+            let window = Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
+            assert_eq!(screen.window(), window, "from {from}");
+        }
     }
 
     #[test]

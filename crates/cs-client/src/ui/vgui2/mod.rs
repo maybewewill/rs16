@@ -30,13 +30,12 @@ pub use combo::{ComboRows, draw_tracker_combo_box_rect, draw_tracker_combo_box_w
 pub use controls::{
     ListColumn, ListSortDir, TrackerCtx, VguiComboState, VguiControlState, VguiListPanelState,
     VguiPropertySheetState, VguiRichTextState, VguiSliderState, draw_tracker_close_button,
-    draw_tracker_list_panel_rect, draw_tracker_rich_text_rect, draw_tracker_text_entry_rect,
-    focus_tracker_text_entry, paint_tracker_bevel_rect, paint_tracker_label_rect,
-    paint_tracker_size_grip, paint_tracker_title, set_tracker_text_cursor,
-    tracker_close_button_rect, tracker_text_entry_id,
+    draw_tracker_rich_text_rect, draw_tracker_text_entry_rect, focus_tracker_text_entry,
+    paint_tracker_bevel_rect, paint_tracker_label_rect, paint_tracker_size_grip,
+    paint_tracker_title, set_tracker_text_cursor, tracker_close_button_rect, tracker_text_entry_id,
 };
 pub use dialog::{DialogLook, DialogState, MessageTexts, moved_window};
-pub use focus::WindowFocus;
+pub use focus::{WindowFocus, take_key};
 pub use font_atlas::{VguiFontAtlas, VguiTextDrawOpts};
 pub use form::{TrackerForm, localized};
 pub use html::{

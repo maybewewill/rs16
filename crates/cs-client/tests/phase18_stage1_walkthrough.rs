@@ -417,9 +417,6 @@ fn step1_options_video_and_new_game_bots_tab() {
     cvars.set("bot_quota", "9");
     cvars.set("bot_difficulty", "1");
     cvars.set("mp_startmoney", "1200");
-    cvars.set("mp_freezetime", "4");
-    cvars.set("mp_roundtime", "2.5");
-    cvars.set("mp_buytime", "0.5");
 
     let mut menu = MainMenuUi::default();
     menu.load_resources(&vfs, "english");
@@ -459,6 +456,7 @@ fn step1_options_video_and_new_game_bots_tab() {
                 &mut rt,
                 &mut cvars,
                 &MainMenuRenderCtx {
+                    loading: false,
                     vfs: Some(&vfs),
                     loc: Some(&loc),
                     available_maps: &maps,
@@ -487,6 +485,13 @@ fn step1_options_video_and_new_game_bots_tab() {
     );
     assert_eq!(cvars.get_i32("bot_quota"), 9);
     assert_eq!(cvars.get_i32("bot_difficulty"), 1);
+    // The page "Game" has the values of `settings.scr` and not those of the game
+    // (GameUI.dll 0x1001f910).
+    assert_eq!(cvars.get_i32("mp_startmoney"), 800);
+    cvars.set("mp_startmoney", "1200");
+    cvars.set("mp_freezetime", "4");
+    cvars.set("mp_roundtime", "2.5");
+    cvars.set("mp_buytime", "0.5");
 
     // Apply those CVars onto a fresh LocalGame on de_dust2 (just like New Game -> Start) and verify 9 ZBots.
     let cvar_pairs: Vec<(&str, &str)> = [

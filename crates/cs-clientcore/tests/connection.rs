@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use cs_clientcore::resources::{ResourceFiles, res_type};
 use cs_clientcore::{
-    CMD_STUFFTEXT_OK, ConnState, Connection, ConnectionConfig, ConsistencyPolicy, MIN_CMDRATE,
+    Asking, CMD_STUFFTEXT_OK, ConnState, Connection, ConnectionConfig, ConsistencyPolicy,
+    MIN_CMDRATE, NO_ANSWER_REASON,
 };
 use cs_proto48::bitbuf::{MsgReader, MsgWriter};
 use cs_proto48::crypto::{com_munge2, com_unmunge, md5_hex};
@@ -537,6 +538,84 @@ fn gap_235_retry_without_a_connection_says_so_and_does_not_connect() {
             .any(|l| l == "Can't retry, no previous connection")
     );
     assert_eq!(conn.state(), &ConnState::Idle);
+}
+
+/// Runs the client for `seconds` and gives the times and the first words of its packets.
+fn asked(
+    server: &mut Server,
+    conn: &mut Connection<LoopbackEndpoint>,
+    now: &mut f64,
+    seconds: f64,
+) -> Vec<(f64, String)> {
+    let mut sent = Vec::new();
+    for _ in 0..(seconds / 0.25) as u32 {
+        conn.pump(*now);
+        for packet in server.recv_raw() {
+            let words = String::from_utf8_lossy(&packet[4..]).into_owned();
+            let word = words.split_whitespace().next().unwrap_or_default();
+            sent.push((*now, word.to_string()));
+        }
+        *now += 0.25;
+    }
+    sent
+}
+
+/// hw.dll `0x101a14c0`, and photos of the original at an address where nobody answers.
+#[test]
+fn a_server_that_never_answers_is_asked_four_times() {
+    let times = |sent: Vec<(f64, String)>| -> Vec<f64> {
+        assert!(sent.iter().all(|(_, word)| word == "getchallenge"));
+        sent.into_iter().map(|(at, _)| at).collect()
+    };
+    // The cvar, and the seconds between two questions.
+    for (resend, wait) in [("6.0", 6.0), ("0.1", 1.5), ("99", 20.0)] {
+        let mut cfg = config();
+        cfg.asking = Asking::FourTimes;
+        let (mut server, mut conn) = new_pair(cfg);
+        conn.set_cvar("cl_resend", resend);
+        conn.connect();
+        let mut now = 0.0;
+        let sent = times(asked(&mut server, &mut conn, &mut now, wait * 4.0));
+        assert_eq!(sent, [0.0, wait, wait * 2.0, wait * 3.0]);
+        assert_eq!(conn.tries(), 4);
+        assert_eq!(conn.state(), &ConnState::AwaitChallenge);
+        assert!(asked(&mut server, &mut conn, &mut now, 1.0).is_empty());
+        let gone = ConnState::Rejected(NO_ANSWER_REASON.to_string());
+        assert_eq!(conn.state(), &gone);
+
+        // `retry` begins again.
+        conn.execute_local("retry");
+        assert_eq!(times(asked(&mut server, &mut conn, &mut now, 1.0)).len(), 1);
+        assert_eq!(conn.tries(), 1);
+    }
+
+    // Everybody else waits as long as it takes.
+    let (mut server, mut conn) = new_pair(config());
+    conn.connect();
+    let sent = times(asked(&mut server, &mut conn, &mut 0.0, 60.0));
+    assert_eq!(sent.len(), 60);
+    assert_eq!(conn.state(), &ConnState::AwaitChallenge);
+}
+
+#[test]
+fn an_answer_after_the_second_question_makes_the_connection() {
+    let mut cfg = config();
+    cfg.asking = Asking::FourTimes;
+    let (mut server, mut conn) = new_pair(cfg);
+    conn.connect();
+    let mut now = 0.0;
+    assert_eq!(asked(&mut server, &mut conn, &mut now, 7.0).len(), 2);
+    server.send_raw(&encode_s2c_challenge(77, 1, false));
+    let sent = asked(&mut server, &mut conn, &mut now, 1.0);
+    assert_eq!(sent, [(7.0, "connect".to_string())]);
+    assert_eq!(conn.state(), &ConnState::AwaitConnection);
+    // No answer to that: the third question. The answer to `connect` still counts.
+    let sent = asked(&mut server, &mut conn, &mut now, 5.0);
+    assert_eq!(sent, [(12.0, "getchallenge".to_string())]);
+    server.send_raw(&encode_s2c_connection(1, "loopback", false, 6153));
+    asked(&mut server, &mut conn, &mut now, 0.25);
+    assert_eq!(conn.state(), &ConnState::Signon);
+    assert_eq!(conn.tries(), 3);
 }
 
 #[test]

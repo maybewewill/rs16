@@ -25,7 +25,7 @@ use cs_proto48::query::{
     encode_a2s_player_request, query_server_info,
 };
 use cs_vfs::Vfs;
-use egui::{TextureHandle, Vec2};
+use egui::{Pos2, Rect, TextureHandle, Vec2};
 
 use add_server::AddServerUi;
 use window::OpenMenu;
@@ -336,14 +336,23 @@ impl GameInfoDialogState {
     /// applied by [`poll_fetch`](Self::poll_fetch). A refresh already in flight is not doubled.
     pub fn refresh_now(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Ok(sock_addr) = self.entry.addr.parse::<SocketAddr>() {
+        {
             let base = self.entry.clone();
             self.refresh_with(move || {
-                let info = query_server_info(sock_addr, Duration::from_millis(250))
-                    .ok()
-                    .map(|q| entry_from_query(q, base.spectate_port).0);
-                let players = query_server_players(sock_addr, Duration::from_millis(250)).ok();
-                GameInfoFetch { info, players }
+                // It may be a name.
+                let addr = base.addr.to_socket_addrs().ok();
+                let Some(addr) = addr.and_then(|mut all| all.next()) else {
+                    return GameInfoFetch {
+                        info: None,
+                        players: None,
+                    };
+                };
+                let wait = Duration::from_millis(250);
+                let info = query_server_info(addr, wait).ok();
+                GameInfoFetch {
+                    info: info.map(|q| entry_from_query(q, base.spectate_port).0),
+                    players: query_server_players(addr, wait).ok(),
+                }
             });
         }
     }
@@ -484,6 +493,8 @@ pub struct ServerBrowserUi {
     steam_account_by_addr: HashMap<String, bool>,
     drag_offset: Vec2,
     custom_size: Option<Vec2>,
+    /// The window and the pointer when it has taken one of the edges.
+    size_from: (Rect, Pos2),
     focus: WindowFocus,
     /// The last picture with the window, and its page.
     drawn: Option<(u64, ServerBrowserTab)>,
@@ -545,6 +556,7 @@ impl Default for ServerBrowserUi {
             steam_account_by_addr: HashMap::new(),
             drag_offset: Vec2::ZERO,
             custom_size: None,
+            size_from: (Rect::ZERO, Pos2::ZERO),
             focus: WindowFocus::default(),
             drawn: None,
             page_shown: false,
@@ -622,8 +634,12 @@ impl ServerBrowserUi {
             .unwrap_or(srv.vac)
     }
 
-    pub fn set_current_server(&mut self, entry: Option<ServerBrowserEntry>) {
-        self.current_server = entry;
+    /// The server the player is on, for "Add current server".
+    pub fn set_connected(&mut self, addr: Option<std::net::SocketAddr>) {
+        let addr = addr.map(|addr| addr.to_string());
+        if self.current_server.as_ref().map(|now| &now.addr) != addr.as_ref() {
+            self.current_server = addr.map(ServerBrowserEntry::unknown);
+        }
     }
 
     pub fn open_game_info(&mut self, entry: ServerBrowserEntry) {
@@ -1400,7 +1416,7 @@ mod tests {
         sb.set_server_bots(&full_srv.addr, 4);
         assert_eq!(sb.server_bots(&full_srv.addr), 4);
 
-        sb.set_current_server(Some(full_srv.clone()));
+        sb.set_connected(full_srv.addr.parse().ok());
         sb.add_favorite(full_srv.clone());
         sb.show_filters = true;
         sb.hidden_columns[1][Column::Address as usize] = false;

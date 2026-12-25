@@ -40,9 +40,9 @@ pub use commands::{
     stufftext_allowed, tokenize,
 };
 pub use connection::{
-    CONNECTION_PROBLEM_TEXT, CONSISTENCY_REASON, ConnState, ConnStats, Connection,
+    Asking, CONNECTION_PROBLEM_TEXT, CONSISTENCY_REASON, ConnState, ConnStats, Connection,
     ConnectionConfig, ConsistencyPolicy, DatagramTap, MESSAGE_LOG_CAPACITY, MIN_CMDRATE,
-    NO_SERVERINFO_REASON, NotifyLine, SERVER_TIMEOUT_REASON, ViewAngleUpdate,
+    NO_ANSWER_REASON, NO_SERVERINFO_REASON, NotifyLine, SERVER_TIMEOUT_REASON, ViewAngleUpdate,
 };
 pub use cvars::{ClientCvars, Cvar, MIRRORED_CVARS};
 pub use demo::{DemoPlayer, DemoPlaylist, DemoRecorder, RecordedCamera};

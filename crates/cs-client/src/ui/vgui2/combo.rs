@@ -62,7 +62,8 @@ impl ListPlaces {
         // The insets of its border on the right and below; the original takes both for the height.
         let tall = row_h * rows.min(page) as f32 + 2.0;
         let menu = Rect::from_min_size(min, Vec2::new(combo.width() + tc.t(5.0), tall));
-        let wide = tc.t(15.0);
+        // The bar of a menu does not grow with the screen (0x10073f79).
+        let wide = 18.0;
         let bar = (rows > page).then(|| {
             Rect::from_min_max(
                 Pos2::new(menu.right() - wide, menu.top() + 1.0),
@@ -179,12 +180,14 @@ pub fn draw_tracker_combo_box_with_rows(
     };
     paint_entry_line(ui, rt, tc, r, button.left(), &line);
     let icon = Vec2::new(tc.t(9.0), tc.t(6.0));
-    // The picture stands behind an empty text that takes the rest of the button, and is as tall as
-    // a line (0x1004e980, 0x1004dd50).
+    // The picture stands behind an empty text that takes the rest of the button and is one pixel
+    // taller than a line (0x1004e980, 0x1004dd50).
     let line = rt.tracker_font_tall(tc, "Default").max(icon.y);
     let place = Pos2::new(
         button.right() - icon.x - 1.0,
-        button.top() + ((button.height() - line) * 0.5).trunc() + ((line - icon.y) * 0.5).trunc(),
+        button.top()
+            + ((button.height() - line - 1.0) * 0.5).trunc()
+            + ((line - icon.y) * 0.5).trunc(),
     );
     paint_tracker_icon(p, rt, tc, "resource/icon_down", place, icon);
     paint_tracker_border(p, rt, tc, TrackerBorder::Inset, r, None);

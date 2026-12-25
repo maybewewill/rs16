@@ -581,8 +581,7 @@ fn gap_192_web_vgui2_panels_and_titles_table_render_and_wire_actions() {
     t += 0.05;
 
     // 12. DisconnectErrorDialog
-    st.disconnect_err_ui
-        .trigger("Disconnected", "Kicked by console");
+    st.disconnect_err_ui.trigger("Kicked by console");
     assert!(run_ui_frame(&mut st, &ctx, t, Some(&fv)) > 0);
     st.disconnect_err_ui.open = false;
     t += 0.05;
@@ -654,14 +653,14 @@ fn gap_192_web_vgui2_panels_and_titles_table_render_and_wire_actions() {
         .expect("connect_remote for loading test");
     let _ = st.step(0.01);
     assert!(
-        st.loading_ui.visible && st.loading_ui.progress > 0.0,
-        "remote AwaitChallenge must show LoadingDialogUi"
+        st.loading_ui.visible && st.loading_ui.progress == 0.0,
+        "remote AwaitChallenge must show LoadingDialogUi, with an empty bar like the original"
     );
     // Advance AwaitChallenge -> AwaitConnection via real S2C_CHALLENGE, then send S2C_CONNREJECT (`BADPASSWORD`).
     st.push_net_packet(encode_s2c_challenge(4242, 90_071_992_547_409_920, false));
     let _ = st.step(0.01);
     assert!(
-        st.loading_ui.visible && st.loading_ui.progress >= 0.4,
+        st.loading_ui.visible && st.loading_ui.progress > 0.0,
         "remote AwaitConnection must advance LoadingDialogUi progress"
     );
     st.push_net_packet(encode_s2c_badpassword());

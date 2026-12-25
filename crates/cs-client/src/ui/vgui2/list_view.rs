@@ -1,5 +1,6 @@
 //! The list with columns (`vgui2::ListPanel` of GameUI.dll and ServerBrowser.dll).
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use cs_assets::vgui_res::TextAlignment;
@@ -217,8 +218,9 @@ pub fn draw_tracker_list_view(
         x += wide;
         let hit = ui.interact(head, list_id.with(("title", i)), Sense::click());
         if hit.clicked() {
-            sort = Some(ListSort::press(sort, i));
-            tc.ctx.data_mut(|d| d.insert_temp(sort_id, sort));
+            let pressed = ListSort::press(sort, i);
+            tc.ctx.data_mut(|d| d.insert_temp(sort_id, pressed));
+            sort = Some(pressed);
         }
         events.title_menu = (events.title_menu)
             .or(right_press.filter(|at| hit.contains_pointer() && head.contains(*at)));
@@ -266,12 +268,16 @@ pub fn draw_tracker_list_view(
     );
     let at = |selected: Option<usize>| order.iter().position(|&row| Some(row) == selected);
     let right_press = right_press.filter(|at| hit.contains_pointer() && body.contains(*at));
+    // The marked row is bright while the keyboard is anywhere in the panel around the list
+    // (GameUI.dll 0x1006a8e0).
+    let mut bright = false;
     let has_keys = tc.focus.is_some_and(|focus| {
         let mut focus = focus.borrow_mut();
         focus.stop(id_salt, false, true);
         if hit.is_pointer_button_down_on() || right_press.is_some() {
             focus.give(id_salt);
         }
+        bright = focus.page_has();
         focus.has(id_salt)
     });
     if has_keys && !order.is_empty() {
@@ -332,7 +338,7 @@ pub fn draw_tracker_list_view(
         }
         let selected = *selected_row == Some(row);
         if selected {
-            let color = if has_keys {
+            let color = if bright {
                 tc.palette.selection_bg
             } else {
                 Color32::from_rgb(40, 46, 34)
@@ -361,12 +367,13 @@ pub fn draw_tracker_list_view(
                 Pos2::new(left + 3.0, top),
                 Pos2::new((end - tc.t(5.0)).max(left), top + row_h - 1.0),
             );
+            let text = fitting(rt, tc, list.font, text, place.width());
             paint_tracker_label_rect(
                 &rows.with_clip_rect(place.intersect(rows.clip_rect())),
                 rt,
                 tc,
                 place,
-                text,
+                &text,
                 list.font,
                 TextAlignment::West,
                 if selected {
@@ -400,6 +407,48 @@ pub fn draw_tracker_list_view(
     events.menu = right_press;
     paint_tracker_bevel_rect(&p, rect, false, tc.palette);
     events
+}
+
+/// Where a text that is too long for `room` goes on with three dots (`TextImage`,
+/// 0x1005a250). `wide` holds the widths of its letters. The original does not count the first one.
+fn dots_from(wide: &[f32], dots: f32, room: f32) -> Option<usize> {
+    let mut rest: f32 = wide.iter().skip(1).sum();
+    let mut used = 0.0;
+    for (at, wide) in wide.iter().enumerate().skip(1) {
+        if used + wide + dots > room && used + rest > room {
+            return Some(at);
+        }
+        used += wide;
+        rest -= wide;
+    }
+    None
+}
+
+/// The text of a cell, or its beginning and three dots.
+fn fitting<'t>(
+    rt: &mut VguiRuntime,
+    tc: &TrackerCtx<'_>,
+    font: &str,
+    text: &'t str,
+    room: f32,
+) -> Cow<'t, str> {
+    if rt.tracker_text_width(tc, font, text) <= room {
+        return Cow::Borrowed(text);
+    }
+    let mut letter = [0; 4];
+    let wide: Vec<f32> = text
+        .chars()
+        .map(|c| rt.tracker_text_width(tc, font, c.encode_utf8(&mut letter)))
+        .collect();
+    let dots = rt.tracker_text_width(tc, font, "...");
+    match dots_from(&wide, dots, room) {
+        Some(at) => {
+            let mut short: String = text.chars().take(at).collect();
+            short.push_str("...");
+            Cow::Owned(short)
+        }
+        None => Cow::Borrowed(text),
+    }
 }
 
 /// A picture as large as its file says, at the left edge of `place` and in the middle of its
@@ -440,6 +489,16 @@ mod tests {
     }
 
     #[test]
+    fn a_long_text_ends_in_dots() {
+        let ten = [10.0; 8];
+        assert_eq!(dots_from(&ten, 9.0, 70.0), None, "the first letter is free");
+        assert_eq!(dots_from(&ten, 9.0, 69.0), Some(7));
+        assert_eq!(dots_from(&ten, 9.0, 68.0), Some(6));
+        assert_eq!(dots_from(&ten, 9.0, 5.0), Some(1));
+        assert_eq!(dots_from(&[], 9.0, 5.0), None);
+    }
+
+    #[test]
     fn a_growing_column_takes_what_the_others_leave_free() {
         let column = |width, grows| TrackerColumn {
             grows,
@@ -469,6 +528,47 @@ mod tests {
         assert_eq!(wide(&plain, 720.0, 389.0), [128.0, 261.0]);
         // The columns on the right are the first to give up what they have too much of.
         assert_eq!(wide(&plain, 720.0, 140.0), [120.0, 20.0]);
+    }
+
+    /// The player list keeps its yellow row while "Mute" has the keyboard, a page of the server
+    /// browser loses it to its tab.
+    #[test]
+    fn the_marked_row_is_bright_while_the_page_has_the_keys() {
+        use crate::ui::vgui2::focus::WindowFocus;
+        let ctx = egui::Context::default();
+        let mut rt = VguiRuntime::default();
+        let palette = VguiPalette::from(cs_assets::scheme::VguiColors::default());
+        let focus = std::cell::RefCell::new(WindowFocus::default());
+        let mut bright = |to: &dyn Fn(&mut WindowFocus)| {
+            to(&mut focus.borrow_mut());
+            let tc = TrackerCtx {
+                ctx: &ctx,
+                vfs: None,
+                palette,
+                screen_h: 720,
+                scale: 1.0,
+                focus: Some(&focus),
+            };
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                focus.borrow_mut().begin(&ctx, (2, 0), &[("OK", 1)]);
+                let columns = [TrackerColumn::new("", 100.0)];
+                let rows = [vec!["a".to_string()]];
+                let list = TrackerListView::new(&columns, &rows);
+                let place = Rect::from_min_size(Pos2::ZERO, egui::vec2(200.0, 100.0));
+                draw_tracker_list_view(ui, &mut rt, &tc, "list", place, &list, &mut Some(0));
+                focus.borrow_mut().stop("Mute", true, true);
+                focus.borrow_mut().stop("OK", true, true);
+                focus.borrow_mut().end(&ctx);
+            });
+            out.textures_delta.clear();
+            let yellow = palette.selection_bg;
+            (out.shapes.iter())
+                .any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == yellow))
+        };
+        assert!(bright(&|focus| focus.give("list")));
+        assert!(bright(&|focus| focus.give("Mute")));
+        assert!(!bright(&|focus| focus.give("OK")));
+        assert!(!bright(&WindowFocus::give_tab));
     }
 
     #[test]

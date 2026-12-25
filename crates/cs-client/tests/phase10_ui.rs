@@ -151,6 +151,7 @@ fn ui_screen_main_menu_and_new_game_parses_gamemenu_and_settings_scr() {
             &mut rt,
             &mut cvars,
             &MainMenuRenderCtx {
+                loading: false,
                 vfs: None,
                 loc: None,
                 available_maps: &maps,
@@ -1263,7 +1264,7 @@ fn ui_screen_password_and_error_dialogs_submits_password_and_shows_disconnect() 
         ..Default::default()
     };
     let mut err = DisconnectErrorDialog::default();
-    err.trigger("Disconnected", "Server shutting down");
+    err.trigger("Server shutting down");
     assert!(err.open);
     let mut rt = VguiRuntime::new();
     let dlg_ctx = DialogRenderCtx {
@@ -2336,6 +2337,7 @@ fn gap_162_main_screens_emit_no_visible_egui_text() {
             &mut rt,
             &mut cvars,
             &MainMenuRenderCtx {
+                loading: false,
                 vfs: None,
                 loc: None,
                 available_maps: &maps,

@@ -1,7 +1,9 @@
 //! A window or a page of the menu as its layout file has it.
 
 use cs_assets::scheme::LocalizationTable;
-use cs_assets::vgui_res::{AutoResize, PinCorner, TextAlignment, VguiControlSpec, VguiResDocument};
+use cs_assets::vgui_res::{
+    AutoResize, ControlKind, PinCorner, TextAlignment, VguiControlSpec, VguiResDocument,
+};
 use egui::{Color32, Pos2, Rect, Vec2};
 
 use super::border::{TrackerBorder, paint_tracker_border};
@@ -49,8 +51,14 @@ impl<'a> TrackerForm<'a> {
         if let (Some(doc), Some(focus)) = (&doc, tc.focus) {
             let name = |c: &VguiControlSpec| c.field_name.clone();
             let places = doc.controls.iter().map(|c| (name(c), c.tab_position));
-            let default = doc.controls.iter().find(|c| c.default_button).map(name);
-            focus.borrow_mut().page_layout(places.collect(), default);
+            // A check box may say it too.
+            let default = |kind: ControlKind| {
+                let is = |c: &&VguiControlSpec| c.default_button && c.visible && c.kind == kind;
+                doc.controls.iter().rfind(is).map(name)
+            };
+            let mut focus = focus.borrow_mut();
+            focus.page_layout(places.collect(), default(ControlKind::Button));
+            focus.quiet_default(default(ControlKind::CheckButton));
         }
         Self {
             tc: *tc,
@@ -172,15 +180,32 @@ impl<'a> TrackerForm<'a> {
         text: &str,
         or: [f32; 4],
     ) {
+        let align = self.spec(field).map(|s| s.text_alignment);
+        let align = align.unwrap_or(TextAlignment::West);
+        self.label_aligned(ui, rt, field, text, or, align);
+    }
+
+    /// A label whose text stands elsewhere than the file says.
+    pub fn label_aligned(
+        &self,
+        ui: &egui::Ui,
+        rt: &mut VguiRuntime,
+        field: &str,
+        text: &str,
+        or: [f32; 4],
+        align: TextAlignment,
+    ) {
         let spec = self.spec(field);
+        // The text is placed in what the window shows of the label (0x1004dd50).
+        let place = self.rect(field, or).intersect(self.area);
         paint_tracker_label_rect(
             ui.painter(),
             rt,
             &self.tc,
-            self.rect(field, or),
+            place,
             text,
             spec.map_or("Default", |s| s.font.as_str()),
-            spec.map_or(TextAlignment::West, |s| s.text_alignment),
+            align,
             self.label_color(field),
             spec.is_some_and(|s| s.wrap),
             true,
@@ -359,5 +384,50 @@ impl<'a> TrackerForm<'a> {
     /// The upper left corner.
     pub fn min(&self) -> Pos2 {
         self.area.min
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+    use crate::ui::vgui_theme::VguiPalette;
+    use crate::ui::vgui2::WindowFocus;
+
+    /// "EnableBotsCheck" of New game says that it is the default, too.
+    #[test]
+    fn enter_presses_only_a_button_of_the_file() {
+        let control = |kind: &str, name: &str| {
+            format!(
+                r#""{name}" {{ "ControlName" "{kind}" "fieldName" "{name}" "tabPosition" "1" "Default" "1" }}"#
+            )
+        };
+        let page = |controls: &str| format!(r#""Resource/Page.res" {{ {controls} }}"#).into_bytes();
+        let check = control("CheckButton", "Bots");
+        let both = format!("{check} {}", control("Button", "Go"));
+        let vfs = cs_vfs::Vfs::from_memory([
+            ("resource/check.res".to_string(), page(&check)),
+            ("resource/both.res".to_string(), page(&both)),
+        ]);
+        let ctx = egui::Context::default();
+        let mut rt = VguiRuntime::default();
+        for (file, enter) in [("check", None), ("both", Some("Go"))] {
+            let file = format!("resource/{file}.res");
+            rt.load_res(&vfs, &file);
+            let focus = RefCell::new(WindowFocus::default());
+            focus.borrow_mut().begin(&ctx, (0, 0), &[]);
+            let tc = TrackerCtx {
+                ctx: &ctx,
+                vfs: Some(&vfs),
+                palette: VguiPalette::from(cs_assets::scheme::VguiColors::default()),
+                screen_h: 720,
+                scale: 1.0,
+                focus: Some(&focus),
+            };
+            let form = TrackerForm::new(&rt, &tc, None, &file, Rect::ZERO);
+            assert!(form.visible("Bots"));
+            assert_eq!(focus.borrow().default_button(), enter, "{file}");
+        }
     }
 }

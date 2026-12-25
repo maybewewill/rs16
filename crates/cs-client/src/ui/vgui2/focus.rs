@@ -25,6 +25,10 @@ struct Group {
     current: Option<String>,
     /// The button ENTER presses while no other button has the focus.
     default: Option<String>,
+    /// A check box that is the default of its file. The page has it as its button from the start,
+    /// so nothing tells the window to take the black frame off its own one when the focus comes
+    /// here ("EnableSteamNetworkingCheck" of New game).
+    quiet: Option<String>,
 }
 
 impl Group {
@@ -54,7 +58,7 @@ impl Group {
     fn entered(&self) -> Option<&str> {
         let current = self.current.as_deref();
         let at = self.stops.iter().find(|s| Some(s.id.as_str()) == current);
-        at.filter(|s| s.button)
+        at.filter(|s| s.button && self.quiet.as_ref() != Some(&s.id))
             .map(|s| s.id.as_str())
             .or(self.default.as_deref())
     }
@@ -117,6 +121,8 @@ pub struct WindowFocus {
     walked: bool,
     /// A window of this one has taken the black frame.
     frame_gone: bool,
+    /// TAB has gone from the tab to a page without any control. Nothing shows it.
+    on_empty_page: bool,
 }
 
 impl WindowFocus {
@@ -133,10 +139,12 @@ impl WindowFocus {
         if (count, active) != self.tabs {
             self.page = Group::default();
             self.list = None;
+            self.on_empty_page = false;
         }
         self.tabs = (count, active);
         self.page_places = Places::Drawn;
         self.page.default = None;
+        self.page.quiet = None;
         self.frame_places = frame.to_vec();
         self.frame.default = frame.first().map(|(id, _)| (*id).to_string());
         self.listed = Default::default();
@@ -151,6 +159,16 @@ impl WindowFocus {
     pub fn page_layout(&mut self, places: Vec<(String, i32)>, default: Option<String>) {
         self.page_places = Places::File(places);
         self.page.default = default;
+    }
+
+    /// The check box that is the default of the page's file.
+    pub fn quiet_default(&mut self, id: Option<String>) {
+        self.page.quiet = id;
+    }
+
+    /// The window opens on this control of the page, even when it is off.
+    pub fn open_on(&mut self, id: &str) {
+        self.page.current = Some(id.into());
     }
 
     /// Another window is in front of this one, or no more.
@@ -208,6 +226,11 @@ impl WindowFocus {
             Part::Frame => self.frame.current.as_deref() == Some(id),
             Part::Tab => false,
         }
+    }
+
+    /// Whether anything on the page has the keyboard.
+    pub fn page_has(&self) -> bool {
+        !self.asleep && self.part == Part::Page
     }
 
     /// Whether the tab of the open page has the keyboard.
@@ -339,7 +362,9 @@ impl WindowFocus {
                     let stops = self.page.stops.iter().chain(&self.frame.stops);
                     stops.into_iter().any(|stop| stop.id == **id)
                 };
-                self.pressed = self.default_button().filter(on).map(str::to_string);
+                let quiet = self.page.quiet.as_deref().filter(|id| self.has(id));
+                let button = quiet.or(self.default_button());
+                self.pressed = button.filter(on).map(str::to_string);
                 self.held = (self.pressed.clone())
                     .filter(|id| self.at(id))
                     .map(|id| (id, Key::Enter));
@@ -360,7 +385,13 @@ impl WindowFocus {
 
     fn next(&mut self) {
         match self.part {
-            Part::Tab => self.enter_page(),
+            Part::Tab if self.page.after(None).is_none() && !self.on_empty_page => {
+                self.on_empty_page = true;
+            }
+            Part::Tab => {
+                self.on_empty_page = false;
+                self.enter_page();
+            }
             Part::Page => {
                 let current = self.page.current.clone();
                 if let Some(to) = self.page.after(current.as_deref()) {
@@ -400,11 +431,15 @@ impl WindowFocus {
         } else if let Some(first) = self.frame.after(None) {
             self.frame.current = Some(first.id.clone());
             self.part = Part::Frame;
+        } else {
+            // Nothing in the window has a place: the focus goes and does not come back.
+            self.page.current = None;
         }
     }
 
     fn back(&mut self) {
         let last_of = |group: &Group| group.before(None).map(|s| s.id.clone());
+        self.on_empty_page = false;
         match self.part {
             Part::Tab => {
                 if let Some(last) = last_of(&self.frame) {
@@ -567,6 +602,45 @@ mod tests {
         }
         for at in ["tab", "Apply", "Cancel", "OK", "Advanced", "SprayColor"] {
             assert_eq!(press(&mut focus, &[Key::ArrowUp]).0, at);
+        }
+    }
+
+    /// Photos of New game, page "Game": TAB stays on the tab once before it goes to "Start".
+    #[test]
+    fn a_page_without_controls_takes_one_tab() {
+        let ctx = egui::Context::default();
+        let mut focus = WindowFocus::default();
+        let mut picture = |keys: &[Key]| {
+            let event = |key: &Key| Event::Key {
+                key: *key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            let raw = egui::RawInput {
+                events: keys.iter().map(event).collect(),
+                ..Default::default()
+            };
+            ctx.begin_pass(raw);
+            focus.begin(&ctx, (2, 1), &[("OK", 2), ("Cancel", 3)]);
+            focus.stop("OK", true, true);
+            focus.stop("Cancel", true, true);
+            if keys.is_empty() {
+                focus.give_tab();
+            }
+            focus.end(&ctx);
+            ctx.end_pass().drop_without_applying_deltas();
+            (focus.tab_has(), focus.has("OK"), focus.has("Cancel"))
+        };
+        let (tab, ok, cancel) = (
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        );
+        assert_eq!(picture(&[]), tab);
+        for at in [tab, ok, cancel, tab, tab, ok] {
+            assert_eq!(picture(&[Key::Tab]), at);
         }
     }
 

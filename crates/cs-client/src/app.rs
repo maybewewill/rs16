@@ -87,8 +87,8 @@ use cs_client::ui::screens::{
     MenuWindow, MenuWindows, MotdRenderCtx, MotdVguiUi, PlayerListDialogUi, PlayerListSource,
     QuitQuestion, ServerPasswordUi, ServerWindowCtx, SpecSidebarPlayer, SpectatorMode,
     SpectatorRenderCtx, SpectatorVguiUi, VguiMenuKind, WindowKey, collect_spec_sidebar_players,
-    decode_voice_ban_file, encode_voice_ban_file, follow_server_windows, grid_bind,
-    motd::WINDOW_BRIEFING, voice_ban_lines, window_key,
+    decode_voice_ban_file, encode_voice_ban_file, end_of_connection, follow_server_windows,
+    grid_bind, motd::WINDOW_BRIEFING, voice_ban_lines, window_key,
 };
 use cs_client::ui::server_menu::{
     draw_styled_text_menu_vgui, draw_text_menu_vgui, menu_key_enabled,
@@ -2080,6 +2080,9 @@ impl Cs16App {
             self.password_ui.open = true;
         }
         self.menu_ui.server_browser.modal_open = self.password_ui.open;
+        let in_game = self.session.in_game();
+        let connected = self.session.remote_udp_addr().filter(|_| in_game);
+        self.menu_ui.server_browser.set_connected(connected);
         if self.menu_ui.server_browser.take_page_shown() {
             self.menu_ui.server_browser.refresh_shown_page();
         }
@@ -3879,8 +3882,7 @@ impl Cs16App {
         if let Some(state) = self.session.state() {
             if state.is_terminal() {
                 let reason = match &state {
-                    ConnState::Rejected(why) => Some(("Connection Rejected", why.clone())),
-                    ConnState::Disconnected(why) => Some(("Disconnected", why.clone())),
+                    ConnState::Rejected(why) | ConnState::Disconnected(why) => Some(why.clone()),
                     _ => None,
                 };
                 let redirect = match &state {
@@ -3897,7 +3899,7 @@ impl Cs16App {
                     self.cvars
                         .info(format!("Redirecting connection to {addr}."));
                     self.connect_remote(&addr);
-                } else if let Some((title, why)) = reason {
+                } else if let Some(why) = reason {
                     // `COM_ExplainDisconnection` (hw.dll `0x101b77b0`): the reason alone, and
                     // only when it is not one of the menu's own texts.
                     if why != cs_clientcore::connection::SERVER_TIMEOUT_REASON {
@@ -3909,31 +3911,15 @@ impl Cs16App {
                     {
                         self.password_ui.open = true;
                     } else {
-                        self.disconnect_err_ui.trigger(title, why);
+                        self.disconnect_err_ui
+                            .trigger(end_of_connection(&state, why));
                     }
                 }
             } else if !matches!(state, ConnState::InGame) {
                 self.loading_ui.visible = true;
-                let (msg, prog) = match state {
-                    ConnState::AwaitChallenge => (
-                        "Establishing network connection to server...".to_string(),
-                        0.2,
-                    ),
-                    ConnState::AwaitConnection => ("Connecting to server...".to_string(), 0.45),
-                    ConnState::Signon => {
-                        if let Some((pending, cur)) = self.session.download_progress()
-                            && pending > 0
-                        {
-                            let file = cur.unwrap_or_else(|| "resources".to_string());
-                            (format!("Downloading {file} ({pending} left)..."), 0.6)
-                        } else {
-                            ("Downloading resources and precaching...".to_string(), 0.8)
-                        }
-                    }
-                    _ => ("Loading...".to_string(), 0.1),
-                };
-                self.loading_ui.status_text = msg;
-                self.loading_ui.progress = prog;
+                let loads = self.session.download_progress();
+                let tries = self.session.connect_tries();
+                self.loading_ui.follow(&state, tries, loads);
             } else {
                 self.loading_ui.visible = false;
             }
@@ -5641,6 +5627,7 @@ impl Cs16App {
                 steam_icon,
                 palette: self.palette,
                 has_keys: menu_has_keys,
+                loading: self.loading_ui.visible || self.disconnect_err_ui.open,
             },
         );
         pending_actions.extend(menu_cmds.actions);

@@ -60,6 +60,12 @@ pub struct DialogState {
 }
 
 impl DialogState {
+    /// Whether the window was not in the last picture.
+    pub fn is_new(&self, ctx: &egui::Context) -> bool {
+        let now = ctx.cumulative_pass_nr();
+        self.drawn.is_none_or(|last| last + 1 < now)
+    }
+
     /// Draws the window and with `add` what stands in it. Gives whether its close button was
     /// pressed.
     pub fn show(
@@ -70,9 +76,8 @@ impl DialogState {
         add: impl FnOnce(&mut egui::Ui, &mut VguiRuntime, &TrackerCtx<'_>, Rect),
     ) -> bool {
         // The key that has opened the window does nothing in it.
-        let now = tc.ctx.cumulative_pass_nr();
-        let fresh = self.drawn.is_none_or(|last| last + 1 < now);
-        self.drawn = Some(now);
+        let fresh = self.is_new(tc.ctx);
+        self.drawn = Some(tc.ctx.cumulative_pass_nr());
         if fresh {
             self.focus = WindowFocus::default();
             let middle = |over: Rect| over.min + ((over.size() - look.size) * 0.5).floor();
@@ -198,5 +203,73 @@ impl DialogState {
             }
         });
         answer
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::vgui_theme::VguiPalette;
+    use egui::{Event, Key, Modifiers};
+
+    /// Asks a question and presses these keys one after the other.
+    fn answer(keys: &[Key]) -> Option<bool> {
+        let ctx = egui::Context::default();
+        let mut rt = VguiRuntime::new();
+        let mut question = DialogState::default();
+        let mut frame = |events: Vec<Event>| {
+            let mut answer = None;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let tc = TrackerCtx {
+                    ctx: ui.ctx(),
+                    vfs: None,
+                    palette: VguiPalette::from(cs_assets::scheme::VguiColors::default()),
+                    screen_h: 720,
+                    scale: 1.0,
+                    focus: None,
+                };
+                let texts = MessageTexts {
+                    title: "Quit game",
+                    text: "Do you wish to stop playing now?",
+                    ok: "Quit game",
+                    cancel: Some("Cancel"),
+                };
+                let given = question.ask(&mut rt, &tc, "question", None, &texts);
+                answer = answer.or(given);
+            });
+            out.textures_delta.clear();
+            answer
+        };
+        let mut given = frame(Vec::new()).or(frame(Vec::new()));
+        for &key in keys {
+            for pressed in [true, false] {
+                let event = Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                };
+                given = given.or(frame(vec![event]));
+            }
+        }
+        given.or(frame(Vec::new()))
+    }
+
+    /// Photographed in the original: TAB and every arrow go to the other button.
+    #[test]
+    fn the_keys_walk_between_the_two_answers() {
+        assert_eq!(answer(&[]), None);
+        assert_eq!(answer(&[Key::Enter]), Some(true));
+        assert_eq!(answer(&[Key::Space]), Some(true));
+        for key in [Key::Tab, Key::ArrowRight, Key::ArrowLeft] {
+            assert_eq!(answer(&[key, Key::Enter]), Some(false), "{key:?}");
+            assert_eq!(answer(&[key, key, Key::Enter]), Some(true), "{key:?} twice");
+        }
     }
 }

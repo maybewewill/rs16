@@ -59,7 +59,7 @@ use cs_client::ui::screens::{
     DisconnectErrorDialog, LoadingDialogUi, MenuWindow, MenuWindows, MotdRenderCtx, MotdVguiUi,
     PlayerListDialogUi, PlayerListSource, ServerPasswordUi, ServerWindowCtx, SpecSidebarPlayer,
     SpectatorMode, SpectatorRenderCtx, SpectatorVguiUi, WindowKey, collect_spec_sidebar_players,
-    follow_server_windows,
+    end_of_connection, follow_server_windows,
     motd::{WINDOW_BRIEFING, WINDOW_SPECTATOR_HELP},
     window_key,
 };
@@ -3209,8 +3209,7 @@ impl WebClientState {
         if let Some(state) = self.conn_state() {
             if state.is_terminal() {
                 let reason = match &state {
-                    ConnState::Rejected(why) => Some(("Connection Rejected", why.clone())),
-                    ConnState::Disconnected(why) => Some(("Disconnected", why.clone())),
+                    ConnState::Rejected(why) | ConnState::Disconnected(why) => Some(why.clone()),
                     _ => None,
                 };
                 let redirect = match &state {
@@ -3224,7 +3223,7 @@ impl WebClientState {
                         .info(format!("Redirecting connection to {addr}."));
                     self.last_connect_addr = Some(addr.clone());
                     self.pending_remote_connect = Some(addr);
-                } else if let Some((title, why)) = reason {
+                } else if let Some(why) = reason {
                     if why != cs_clientcore::connection::SERVER_TIMEOUT_REASON {
                         self.cvars.info(why.clone());
                     }
@@ -3238,7 +3237,8 @@ impl WebClientState {
                         self.password_ui.password.clear();
                         self.password_ui.open = true;
                     } else {
-                        self.disconnect_err_ui.trigger(title, why);
+                        self.disconnect_err_ui
+                            .trigger(end_of_connection(&state, why));
                     }
                 }
             } else if !matches!(state, ConnState::InGame) {
@@ -3248,26 +3248,7 @@ impl WebClientState {
                     SessionMode::Local { game } => Some(game.connection().download_progress()),
                     SessionMode::Idle => None,
                 };
-                let (msg, prog) = match state {
-                    ConnState::AwaitChallenge => (
-                        "Establishing network connection to server...".to_string(),
-                        0.2,
-                    ),
-                    ConnState::AwaitConnection => ("Connecting to server...".to_string(), 0.45),
-                    ConnState::Signon => {
-                        if let Some((pending, cur)) = dl_progress
-                            && pending > 0
-                        {
-                            let file = cur.unwrap_or_else(|| "resources".to_string());
-                            (format!("Downloading {file} ({pending} left)..."), 0.6)
-                        } else {
-                            ("Downloading resources and precaching...".to_string(), 0.8)
-                        }
-                    }
-                    _ => ("Loading...".to_string(), 0.1),
-                };
-                self.loading_ui.status_text = msg;
-                self.loading_ui.progress = prog;
+                self.loading_ui.follow(&state, 0, dl_progress);
             } else {
                 self.loading_ui.visible = false;
             }
@@ -5603,6 +5584,7 @@ impl WebClientState {
                 steam_icon: r.steam_icon,
                 palette: r.vgui_palette,
                 has_keys,
+                loading: self.loading_ui.visible || self.disconnect_err_ui.open,
             },
         );
         pending_actions.extend(menu_cmds.actions);

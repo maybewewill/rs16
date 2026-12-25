@@ -29,7 +29,7 @@ use cs_client::camera::Camera;
 use cs_client::render::scene::{EntRenderMode, ModelRegistry, RenderEntity, SceneFrame, ViewBasis};
 use cs_client::render::{RenderSettings, Renderer, SceneDynamicData};
 use cs_client::view::{FrameView, MapFxWorld, ViewBuilder, ViewInputs};
-use cs_clientcore::tempents::{FxRandom, ModelRef, NoWorld, SmokeCloudConfig, ftent};
+use cs_clientcore::tempents::{FxRandom, ModelRef, NoWorld, ftent};
 use cs_clientcore::{ConnState, Connection, ConnectionConfig, SoundQueue};
 use cs_cvar::CVarRegistry;
 use cs_engine::{Server, ServerConfig, ServerMap};
@@ -485,20 +485,7 @@ fn run_server_bench(cfg: &BenchConfig) -> Result<ServerBenchReport, String> {
     conn.connect();
 
     let bot_count = cfg.players.saturating_sub(1);
-    let _ = server.console_command(&format!("bot_quota {bot_count}"));
-
-    let mut now = 0.0;
-    for _ in 0..400 {
-        now += 0.01;
-        conn.pump(now);
-        server.frame(&mut net, now);
-        if conn.state() == &ConnState::InGame {
-            break;
-        }
-    }
-    if conn.state() != &ConnState::InGame {
-        return Err("benchmark loopback client failed to reach InGame".to_string());
-    }
+    let mut now = join_game(&mut server, &mut net, &mut conn, bot_count)?;
 
     // Warm up until bots/navmesh are initialized and active in the match.
     for _ in 0..100 {
@@ -914,6 +901,31 @@ fn run_delta_bench(cfg: &BenchConfig) -> Result<DeltaBenchReport, String> {
     })
 }
 
+/// Asks for `bots` bots and lets the client join. Gives the time when it is in the game.
+fn join_game<T: PacketTransport, U: PacketTransport>(
+    server: &mut Server<CsGame>,
+    net: &mut T,
+    conn: &mut Connection<U>,
+    bots: impl std::fmt::Display,
+) -> Result<f64, String> {
+    // The client has no game files to answer the consistency check with.
+    let _ = server.console_command("mp_consistency 0");
+    let _ = server.console_command(&format!("bot_quota {bots}"));
+    let mut now = 0.0;
+    for _ in 0..3000 {
+        now += 0.01;
+        conn.pump(now);
+        server.frame(net, now);
+        if conn.state() == &ConnState::InGame {
+            return Ok(now);
+        }
+    }
+    let state = conn.state();
+    Err(format!(
+        "the client did not get into the game in {now:.0} s: {state:?}"
+    ))
+}
+
 // -----------------------------------------------------------------------------
 // Suite 3: Client Connection + Predictor (5 unacked) + ViewBuilder::build_into
 // -----------------------------------------------------------------------------
@@ -947,19 +959,7 @@ fn run_client_bench(cfg: &BenchConfig) -> Result<ClientBenchReport, String> {
     conn.set_userinfo("rate", "30000");
     conn.connect();
 
-    let _ = server.console_command("bot_quota 31");
-    let mut now = 0.0;
-    for _ in 0..400 {
-        now += 0.01;
-        conn.pump(now);
-        server.frame(&mut net, now);
-        if conn.state() == &ConnState::InGame {
-            break;
-        }
-    }
-    if conn.state() != &ConnState::InGame {
-        return Err("client benchmark loopback client failed to reach InGame".to_string());
-    }
+    let mut now = join_game(&mut server, &mut net, &mut conn, 31)?;
 
     // Join CT team and pump until bots join and initial clientdata + frame arrive.
     conn.send_stringcmd("jointeam 2");
@@ -988,7 +988,7 @@ fn run_client_bench(cfg: &BenchConfig) -> Result<ClientBenchReport, String> {
     conn.set_fx_world(Box::new(MapFxWorld::new(
         Some(Arc::clone(&collision)),
         vfs.clone(),
-        view.names(),
+        view.fx_link(),
     )));
 
     // Resolve a studio player model index from the precache table.
@@ -1134,20 +1134,11 @@ fn run_client_bench(cfg: &BenchConfig) -> Result<ClientBenchReport, String> {
     // Seed 64 active tempents: 3 smoke grenade clouds (60 puffs) + 4 persistent studio shells.
     conn.fx_mut().tempents.clear();
     let mut fx_rng = FxRandom::new(0x16C5_0016);
-    let smoke_cfg = SmokeCloudConfig {
-        light_smoke: false,
-        max_smokepuffs: 120,
-        fastsprites: 0,
-    };
     for c in 0..3 {
         let offset = Vec3::new(120.0 + (c as f32) * 65.0, ((c as f32) - 1.0) * 70.0, 0.0);
-        conn.fx_mut().tempents.spawn_smoke_clouds_ex(
-            base_origin + offset,
-            smoke_cfg,
-            &NoWorld,
-            &mut fx_rng,
-            now,
-        );
+        conn.fx_mut()
+            .tempents
+            .spawn_smoke_clouds(base_origin + offset, &NoWorld, &mut fx_rng, now);
     }
     let existing_temps = conn.fx().tempents.active().len();
     for j in existing_temps..TARGET_TEMPENTS {
@@ -1439,6 +1430,7 @@ fn run_gpu_bench(cfg: &BenchConfig) -> Result<GpuBenchReport, String> {
             view,
             entities: base_entities.clone(),
             shadows: Vec::new(),
+            quads: Vec::new(),
         }));
         let _ = renderer.render_frame(
             &camera,
@@ -1476,6 +1468,7 @@ fn run_gpu_bench(cfg: &BenchConfig) -> Result<GpuBenchReport, String> {
             view,
             entities: base_entities.clone(),
             shadows: Vec::new(),
+            quads: Vec::new(),
         };
         renderer.set_entity_scene(Some(scene_frame));
 

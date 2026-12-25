@@ -68,6 +68,9 @@ pub struct MainMenuRenderCtx<'a> {
     pub palette: VguiPalette,
     /// No other window has the keyboard.
     pub has_keys: bool,
+    /// The loading window or its error is open: the original shows them on the picture alone,
+    /// without the menu.
+    pub loading: bool,
 }
 
 pub struct MainMenuUi {
@@ -223,15 +226,14 @@ impl MainMenuUi {
             self.game_menu.clone()
         };
         let now = ctx.input(|i| i.time);
-        let (first_drawn, rolling) =
-            self.roll
-                .step(self.visible, m.in_game, now, source_entries.len());
-        if !self.visible {
+        let shown = self.visible && !m.loading;
+        let (first_drawn, rolling) = self.roll.step(shown, m.in_game, now, source_entries.len());
+        if !self.visible && !m.loading {
             return out;
         }
 
         let palette = m.palette;
-        let in_game = m.in_game;
+        let in_game = m.in_game && !m.loading;
         let screen = ctx.content_rect();
 
         // 1. Background (full iconic CS 1.6 artwork when on main menu, subtle dim tint when paused over map)
@@ -252,6 +254,10 @@ impl MainMenuUi {
                     painter.rect_filled(screen, 0.0, Color32::from_black_alpha(128));
                 }
             });
+
+        if m.loading {
+            return out;
+        }
 
         // 2. The game menu column (`resource/GameMenu.res`, `TrackerScheme` `MenuLarge`).
         // GameUI.dll 0x1003E590, 0x100410B0, 0x10041BA0 and 0x1003E1D0, every length scaled by
@@ -848,6 +854,7 @@ mod tests {
                     steam_icon: None,
                     palette: VguiPalette::from(cs_assets::scheme::VguiColors::default()),
                     has_keys: true,
+                    loading: false,
                 },
             );
         });
@@ -873,6 +880,50 @@ mod tests {
         new_game_frame(ctx, ui, rt, cvars, vec![egui::Event::PointerMoved(pos)]);
         new_game_frame(ctx, ui, rt, cvars, vec![button(true)]);
         new_game_frame(ctx, ui, rt, cvars, vec![button(false)]);
+    }
+
+    /// While the client connects, and under the window with an error, only the picture is shown,
+    /// also when the menu itself is closed.
+    #[test]
+    fn a_loading_game_shows_the_picture_without_the_menu() {
+        let ctx = egui::Context::default();
+        let mut rt = VguiRuntime::new();
+        let mut cvars = CVarRegistry::new_with_defaults();
+        let mut shapes = |visible: bool, loading: bool| {
+            let mut ui = MainMenuUi {
+                visible,
+                ..Default::default()
+            };
+            let mut drawn = 0;
+            for _ in 0..3 {
+                let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+                let raw = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |egui_ui| {
+                    let m = MainMenuRenderCtx {
+                        vfs: None,
+                        loc: None,
+                        available_maps: &[],
+                        in_game: loading,
+                        background: None,
+                        steam_icon: None,
+                        palette: VguiPalette::from(cs_assets::scheme::VguiColors::default()),
+                        has_keys: true,
+                        loading,
+                    };
+                    let _ = ui.show(egui_ui.ctx(), &mut rt, &mut cvars, &m);
+                });
+                out.textures_delta.clear();
+                drawn = out.shapes.len();
+            }
+            drawn
+        };
+        assert_eq!(shapes(false, false), 0);
+        assert_eq!(shapes(false, true), 1);
+        assert_eq!(shapes(true, true), 1);
+        assert!(shapes(true, false) > 1);
     }
 
     #[test]

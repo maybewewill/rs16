@@ -9,7 +9,7 @@ use super::{
 };
 use crate::ui::vgui2::{
     DialogLook, TrackerColumn, TrackerCtx, TrackerForm, TrackerListView, VguiRuntime, VguiUiSound,
-    WindowParts, draw_tracker_list_view, localized,
+    WindowParts, draw_tracker_list_view, localized, take_key,
 };
 
 const RES: &str = "servers/DialogGameInfo.res";
@@ -50,7 +50,7 @@ impl GameInfoDialogState {
         }
         let wait = if self.is_fetching() { 0.05 } else { 1.0 };
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
-        if !answered {
+        if !answered || self.silent {
             return false;
         }
         let join = self.evaluate_auto_retry().is_some();
@@ -195,6 +195,7 @@ impl GameInfoDialogState {
                 form.toggle(ui, rt, "AutoRetry", token, at, on);
             }
             if file == RETRY_RES {
+                self.walk_choices(tc);
                 for (mode, field, token, y) in [
                     (
                         AutoRetryMode::Alert,
@@ -218,6 +219,26 @@ impl GameInfoDialogState {
         });
         self.window = window;
         if closed { Some(Answer::Close) } else { answer }
+    }
+
+    /// The arrows choose the next or the last button of the two (0x10078940).
+    fn walk_choices(&mut self, tc: &TrackerCtx<'_>) {
+        let Some(focus) = tc.focus else { return };
+        let mut focus = focus.borrow_mut();
+        let (alert, join) = ("AutoRetryAlert", "AutoRetryJoin");
+        let (keys, mode, to) = if focus.has(alert) {
+            let keys = [Key::ArrowDown, Key::ArrowRight];
+            (keys, AutoRetryMode::Join, join)
+        } else if focus.has(join) {
+            let keys = [Key::ArrowUp, Key::ArrowLeft];
+            (keys, AutoRetryMode::Alert, alert)
+        } else {
+            return;
+        };
+        if keys.into_iter().any(|key| take_key(tc.ctx, key)) {
+            focus.give(to);
+            self.retry_mode = mode;
+        }
     }
 
     fn show_players(

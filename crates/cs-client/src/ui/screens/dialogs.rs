@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cs_assets::scheme::LocalizationTable;
+use cs_clientcore::connection::{ConnState, NO_ANSWER_REASON, SERVER_TIMEOUT_REASON};
 use cs_vfs::Vfs;
 use egui::{Key, TextureHandle, Vec2};
 
@@ -57,6 +58,29 @@ pub struct LoadingDialogUi {
 }
 
 impl LoadingDialogUi {
+    /// Says what a connection in this state waits for. The steps are those of twelve the engine
+    /// counts (hw.dll 0x101a1c40, 0x101a51c0, 0x101a44c0); `loads` are the files still to come
+    /// and the name of the one on its way, `tries` how often the server was asked.
+    pub fn follow(&mut self, state: &ConnState, tries: u8, loads: Option<(usize, Option<String>)>) {
+        let asks = match tries {
+            0 | 1 => "#GameUI_EstablishingConnection",
+            2 => "#GameUI_RetryingConnectionToServer",
+            3 => "#GameUI_RetryingConnectionToServer2",
+            _ => "#GameUI_RetryingConnectionToServer3",
+        };
+        let (text, step) = match (state, loads) {
+            (ConnState::Signon, Some((left, file))) if left > 0 => {
+                let file = file.unwrap_or_else(|| "resources".to_string());
+                (format!("Downloading {file} ({left} left)..."), 6.0)
+            }
+            (ConnState::Signon, _) => ("#GameUI_PrecachingResources".to_string(), 7.0),
+            (ConnState::AwaitConnection, _) => (asks.to_string(), 1.0),
+            _ => (asks.to_string(), 0.0),
+        };
+        self.status_text = text;
+        self.progress = step / 12.0;
+    }
+
     /// Gives true when the player stops it.
     pub fn show(
         &mut self,
@@ -104,7 +128,15 @@ impl LoadingDialogUi {
         let mut state = std::mem::take(&mut self.window);
         state.show(runtime, &tc, &look, |ui, rt, tc, window| {
             let form = TrackerForm::new(rt, tc, d.loc, file, window);
-            let status = localized(d.loc, &self.status_text, &self.status_text);
+            let or = match self.status_text.as_str() {
+                "#GameUI_EstablishingConnection" => "Establishing network connection to server...",
+                "#GameUI_RetryingConnectionToServer" => "Retrying connection to server...",
+                "#GameUI_RetryingConnectionToServer2" => "Retrying connection to server (2)...",
+                "#GameUI_RetryingConnectionToServer3" => "Retrying connection to server (3)...",
+                "#GameUI_PrecachingResources" => "Precaching resources...",
+                text => text,
+            };
+            let status = localized(d.loc, &self.status_text, or);
             form.label_with(ui, rt, "InfoLabel", &status, [20.0, 34.0, 340.0, 24.0]);
             let bar = |ui: &egui::Ui, field: &str, or: [f32; 4], done: f32| {
                 let place = form.rect(field, or);
@@ -789,18 +821,68 @@ impl ServerPasswordUi {
     }
 }
 
+/// Why a connection has ended, as the window about it tells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ErrorText {
+    /// These words alone.
+    Plain(String),
+    /// The server has ended it, for this reason.
+    Left(String),
+}
+
+impl Default for ErrorText {
+    fn default() -> Self {
+        Self::Plain(String::new())
+    }
+}
+
+impl From<&str> for ErrorText {
+    fn from(text: &str) -> Self {
+        Self::Plain(text.to_string())
+    }
+}
+
+impl ErrorText {
+    fn shown(&self, loc: Option<&LocalizationTable>) -> String {
+        match self {
+            Self::Plain(text) => match text.as_str() {
+                NO_ANSWER_REASON => localized(loc, "#GameUI_CouldNotContactGameServer", text),
+                SERVER_TIMEOUT_REASON => localized(loc, "#GameUI_ServerConnectionTimeout", text),
+                _ => text.clone(),
+            },
+            Self::Left(why) if why.is_empty() => {
+                let or = "You have been disconnected from the server.";
+                localized(loc, "#GameUI_DisconnectedFrom", or)
+            }
+            Self::Left(why) => {
+                let token = "#GameUI_DisconnectedFromServerExtended";
+                let or = "You have been disconnected from the server.\nReason: %s1";
+                localized(loc, token, or).replace("%s1", why)
+            }
+        }
+    }
+}
+
+/// The text of a connection in the state `state`, which has ended because of `why`.
+pub fn end_of_connection(state: &ConnState, why: String) -> ErrorText {
+    let by_server = matches!(state, ConnState::Disconnected(_));
+    if by_server && why != SERVER_TIMEOUT_REASON {
+        ErrorText::Left(why)
+    } else {
+        ErrorText::Plain(why)
+    }
+}
+
 /// Modal disconnect / VAC / connection error box.
 #[derive(Debug, Clone, Default)]
 pub struct DisconnectErrorDialog {
     pub open: bool,
-    pub title: String,
-    pub message: String,
+    pub message: ErrorText,
     pub window: DialogState,
 }
 
 impl DisconnectErrorDialog {
-    pub fn trigger(&mut self, title: impl Into<String>, message: impl Into<String>) {
-        self.title = title.into();
+    pub fn trigger(&mut self, message: impl Into<ErrorText>) {
         self.message = message.into();
         self.open = true;
     }
@@ -828,10 +910,12 @@ impl DisconnectErrorDialog {
         }
         let tc = dialog_tracker_ctx(ctx, d);
         let has_keys = has_keys(ctx, MenuWindow::DisconnectError);
+        // Every error has this title (0x1002e020).
+        let title = localized(d.loc, "#GameUI_Disconnected", "Disconnected");
         let look = DialogLook {
             area: "cs16_vgui_disconnect_err",
             order: egui::Order::Foreground,
-            title: &self.title,
+            title: &title,
             icon: d.steam_icon,
             size: window_size(runtime, &tc, LOADING_ERROR_RES, [380.0, 136.0]),
             over: None,
@@ -842,10 +926,23 @@ impl DisconnectErrorDialog {
             asleep: !has_keys,
         };
         let mut close = has_keys && ctx.input(|i| i.key_pressed(Key::Escape));
+        let new = self.window.is_new(ctx);
         self.window.show(runtime, &tc, &look, |ui, rt, tc, window| {
             let form = TrackerForm::new(rt, tc, d.loc, LOADING_ERROR_RES, window);
+            if let Some(focus) = tc.focus {
+                // The button has the place 0: TAB leaves it and does not come back.
+                let mut focus = focus.borrow_mut();
+                focus.page_layout(
+                    vec![("CancelButton".into(), 0)],
+                    Some("CancelButton".into()),
+                );
+                if new {
+                    focus.open_on("CancelButton");
+                }
+            }
             let at = [20.0, 32.0, 340.0, 62.0];
-            form.label_with(ui, rt, "InfoLabel", &self.message, at);
+            let text = self.message.shown(d.loc);
+            form.label_with(ui, rt, "InfoLabel", &text, at);
             let at = [288.0, 98.0, 72.0, 24.0];
             let label = Self::close_button_label(d.loc);
             close |= form.button_with(ui, rt, "CancelButton", &label, at, true);
@@ -1289,6 +1386,54 @@ mod tests {
         assert_eq!(demo.formatted_time_label(Some(&loc)), "01:15:40 | 2X | RUN");
     }
 
+    /// "Close" of the error window has the place 0 in its file: it has the keyboard when the window
+    /// opens, and after TAB nothing has it. ENTER belongs to the button with the black frame.
+    #[test]
+    fn the_close_button_of_an_error_has_the_keys_until_tab() {
+        let open_after = |keys: &[Key]| {
+            let ctx = egui::Context::default();
+            let mut rt = VguiRuntime::default();
+            let mut dlg = DisconnectErrorDialog::default();
+            dlg.trigger("Kicked");
+            let mut frame = |events: Vec<egui::Event>| {
+                ctx.begin_pass(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
+                    events,
+                    ..Default::default()
+                });
+                let d = DialogRenderCtx {
+                    vfs: None,
+                    loc: None,
+                    palette: VguiPalette::from(cs_assets::scheme::VguiColors::default()),
+                    steam_icon: None,
+                };
+                dlg.show(&ctx, &mut rt, &d);
+                ctx.end_pass().drop_without_applying_deltas();
+            };
+            frame(Vec::new());
+            frame(Vec::new());
+            for &key in keys {
+                for pressed in [true, false] {
+                    frame(vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }]);
+                }
+                frame(Vec::new());
+            }
+            dlg.open
+        };
+        assert!(open_after(&[]));
+        assert!(!open_after(&[Key::Space]));
+        assert!(!open_after(&[Key::Enter]));
+        assert!(open_after(&[Key::Tab]));
+        assert!(open_after(&[Key::Tab, Key::Space]));
+        assert!(!open_after(&[Key::Tab, Key::Enter]));
+    }
+
     #[test]
     fn gap_171_player_list_error_and_demo_file_dialogs_follow_res_geometry() {
         let d = DialogRenderCtx {
@@ -1403,7 +1548,7 @@ mod tests {
             );
             rt.insert_res(LOADING_ERROR_RES, res);
             let mut dlg = DisconnectErrorDialog::default();
-            dlg.trigger("Error", "Server disconnected");
+            dlg.trigger("Server disconnected");
             let ev = if escape {
                 vec![egui::Event::Key {
                     key: Key::Escape,
@@ -1449,6 +1594,18 @@ mod tests {
         );
         let (after_esc, _, _) = run_err(err_res, true);
         assert!(!after_esc, "Escape must dismiss DisconnectErrorDialog");
+
+        let why = || "Kicked".to_string();
+        let left = end_of_connection(&ConnState::Disconnected(why()), why());
+        let told = "You have been disconnected from the server.\nReason: Kicked";
+        assert_eq!(left.shown(None), told);
+        let silent = end_of_connection(&ConnState::Disconnected(String::new()), String::new());
+        assert_eq!(silent.shown(None), told.split('\n').next().unwrap());
+        let refused = end_of_connection(&ConnState::Rejected(why()), why());
+        assert_eq!(refused.shown(None), "Kicked");
+        let silent = SERVER_TIMEOUT_REASON.to_string();
+        let left = end_of_connection(&ConnState::Disconnected(silent.clone()), silent.clone());
+        assert_eq!(left.shown(None), silent);
 
         // 3. DemoPlayerFileDialog.res drives DemoList/LoadButton/CancelButton geometry + Escape closes.
         let file_res = r#""Resource/DemoPlayerFileDialog"

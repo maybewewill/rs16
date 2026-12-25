@@ -669,7 +669,8 @@ impl VguiTrueTypeFont {
 
     fn skrifa_hinted_advance(&self, ch: char, px: f32) -> Option<i32> {
         let font_ref = FontRef::new(&self.raw).ok()?;
-        let gid = map_skrifa_glyph(&font_ref, ch)?;
+        // GDI draws glyph 0, the box, for a character the font lacks.
+        let gid = map_skrifa_glyph(&font_ref, ch).unwrap_or(GlyphId::NOTDEF);
         let ppem = px.round().max(5.0);
         let size = Size::new(ppem);
         let outlines = font_ref.outline_glyphs();
@@ -795,7 +796,7 @@ impl VguiTrueTypeFont {
         antialias: bool,
     ) -> Option<SkrifaGlyphBitmap> {
         let font_ref = FontRef::new(&self.raw).ok()?;
-        let gid = map_skrifa_glyph(&font_ref, ch)?;
+        let gid = map_skrifa_glyph(&font_ref, ch).unwrap_or(GlyphId::NOTDEF);
         let ppem = px.round().max(5.0);
         let size = Size::new(ppem);
         let outlines = font_ref.outline_glyphs();
@@ -1986,6 +1987,34 @@ fn tokenize_font_kv(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The widths are those of `GetCharWidthI` for glyph 0 of `CreateFont(tall, .., 400, ..)`.
+    #[test]
+    fn a_character_the_font_lacks_is_as_wide_as_its_box() {
+        for (family, widths) in [
+            ("tahoma", [10, 11, 13, 16, 20]),
+            ("verdana", [9, 11, 13, 17, 19]),
+            ("arial", [7, 8, 10, 13, 16]),
+        ] {
+            let Ok(bytes) = std::fs::read(format!("C:/Windows/Fonts/{family}.ttf")) else {
+                eprintln!("SKIPPED: no {family} here");
+                continue;
+            };
+            let font = VguiTrueTypeFont::from_bytes(bytes).unwrap();
+            for (tall, width) in [12.0, 13.0, 16.0, 20.0, 24.0].into_iter().zip(widths) {
+                let opts = RasterizeOptions {
+                    tall,
+                    ..Default::default()
+                };
+                for ch in ['\u{4e2d}', '\u{d55c}', '\u{fffe}'] {
+                    let drawn = font.rasterize_glyph_rgba(ch, &opts).expect("a box");
+                    assert_eq!(drawn.advance_x, width, "{family} {tall}");
+                    assert_eq!(font.advance_i32(ch, tall), width, "{family} {tall}");
+                    assert!(drawn.width > 0 && drawn.width as i32 <= width);
+                }
+            }
+        }
+    }
 
     /// Widths of the lines of the stock message of the day in a retail capture.
     #[test]

@@ -154,6 +154,7 @@ fn gap_164_retail_tga_assets_override_brand_logo_fallback() {
         &mut vgui_rt,
         &mut cvars,
         &MainMenuRenderCtx {
+            loading: false,
             vfs: Some(&vfs_menu),
             loc: None,
             available_maps: &[],

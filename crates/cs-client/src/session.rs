@@ -13,7 +13,7 @@ use cs_clientcore::events::FiredEvent;
 use cs_clientcore::hud::{ClientEffects, HudClientData, HudState};
 use cs_clientcore::tempents::{FxRandom, fresh_seed};
 use cs_clientcore::{
-    ConnState, Connection, ConnectionConfig, ConsoleCommand, CrosshairBody, DemoPlayer,
+    Asking, ConnState, Connection, ConnectionConfig, ConsoleCommand, CrosshairBody, DemoPlayer,
     MIRRORED_CVARS, SoundCommand, ViewAngleUpdate, VoiceEvent,
 };
 use cs_cvar::CVarRegistry;
@@ -226,7 +226,8 @@ impl Session {
             .ok_or(format!("{addr} has no IPv4 address"))?;
         let transport = local.open()?;
         let steam_id = 76_561_197_960_265_728 + u64::from(std::process::id());
-        let cfg = ConnectionConfig::new(name, steam_id, &md5_hex(b"cs16-rs client"));
+        let mut cfg = ConnectionConfig::new(name, steam_id, &md5_hex(b"cs16-rs client"));
+        cfg.asking = Asking::FourTimes;
         let conn = Self::build_remote_connection(transport, peer, cfg, vfs, vgui_menus);
         let mut s = Self::none();
         s.kind = Kind::Remote { conn, now: 0.0 };
@@ -351,6 +352,11 @@ impl Session {
 
     pub fn in_game(&self) -> bool {
         self.state() == Some(ConnState::InGame)
+    }
+
+    /// How often the server was asked for the connection.
+    pub fn connect_tries(&self) -> u8 {
+        with_conn!(self, c => c.tries(), else 0)
     }
 
     pub fn download_progress(&self) -> Option<(usize, Option<String>)> {

@@ -92,6 +92,8 @@ const MAX_VOICE_DATA: usize = 4096;
 const VOICE_STATE_INTERVAL: f64 = 1.0;
 /// `#GameUI_ServerConnectionTimeout`: why a server silent for `cl_timeout` seconds is left.
 pub const SERVER_TIMEOUT_REASON: &str = "Connection to server timed out.";
+/// `#GameUI_CouldNotContactGameServer`: why a server is given up that never answered.
+pub const NO_ANSWER_REASON: &str = "Failed to contact game server";
 /// What retail prints at the top right while [`Connection::connection_problem`] (hw.dll
 /// `0x101a3a40`).
 pub const CONNECTION_PROBLEM_TEXT: &str = "WARNING:  Connection Problem";
@@ -122,8 +124,11 @@ const SHOWN_ERROR: f32 = 0.5;
 const UPDATE_MASK: u32 = 63;
 /// Seconds the downloads of one sign-on may take in all, however many bytes keep coming.
 pub const DOWNLOAD_TIMEOUT: f64 = 300.0;
-/// A connectionless handshake packet is resent when no answer arrived within this time.
+/// A connectionless handshake packet is resent when no answer arrived within this time
+/// ([`Asking::Always`]).
 const HANDSHAKE_RESEND: f64 = 1.0;
+/// How often [`Asking::FourTimes`] asks.
+const MAX_TRIES: u8 = 4;
 /// Commands the connection remembers (`cl.commands`, `CMD_BACKUP`).
 const CMD_HISTORY: usize = 64;
 /// New and backup commands one `clc_move` may carry (`CMD_MAXBACKUP`).
@@ -177,6 +182,17 @@ pub struct ConnectionConfig {
     /// the original client does: a server that stuffs `kill` makes the player kill itself. A
     /// tool that only observes (the probe) turns it off.
     pub forward_stufftext: bool,
+    pub asking: Asking,
+}
+
+/// How a server is asked for the connection while it does not answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asking {
+    /// Every second without an end, for a server or a transport that may start later than the
+    /// client: tools, tests, a game that hosts itself, a page that opens its socket.
+    Always,
+    /// As the original (hw.dll `0x101a14c0`): every `cl_resend` seconds, four times.
+    FourTimes,
 }
 
 impl ConnectionConfig {
@@ -188,6 +204,7 @@ impl ConnectionConfig {
             cvars: ClientCvars::new(),
             consistency: ConsistencyPolicy::Answer,
             forward_stufftext: true,
+            asking: Asking::Always,
         }
     }
 }
@@ -273,6 +290,9 @@ pub struct Connection<T: PacketTransport> {
     /// When the current connectionless handshake packet was last sent; `None` sends it on the
     /// next pump.
     handshake_sent_at: Option<f64>,
+    /// When the server was last asked for a challenge, and how often ([`Asking::FourTimes`]).
+    asked_at: Option<f64>,
+    tries: u8,
     /// Earliest time the next netchan packet may go out.
     next_send_at: f64,
     /// `chan.cleartime`: until when the packets already sent fill [`CLIENT_RATE`].
@@ -436,6 +456,8 @@ impl<T: PacketTransport> Connection<T> {
             splits: SplitPacketAssembler::default(),
             challenge: 0,
             handshake_sent_at: None,
+            asked_at: None,
+            tries: 0,
             next_send_at: f64::NEG_INFINITY,
             cleartime: f64::NEG_INFINITY,
             last_received: f64::NEG_INFINITY,
@@ -571,6 +593,8 @@ impl<T: PacketTransport> Connection<T> {
         self.packet_loss_at = f64::NEG_INFINITY;
         self.state = ConnState::AwaitChallenge;
         self.handshake_sent_at = None;
+        self.asked_at = None;
+        self.tries = 0;
     }
 
     /// hw.dll `CL_Retry_f` (`0x101a5100`): `retry` runs `connect <server>` again, or says
@@ -740,28 +764,60 @@ impl<T: PacketTransport> Connection<T> {
         self.poll_http_downloads(now);
     }
 
+    /// `CL_CheckForResend` (hw.dll `0x101a14c0`). A server that has given its challenge but no
+    /// connection is asked for a challenge again.
+    fn ask_server(&mut self, now: f64) {
+        let due = |sent: Option<f64>, after: f64| sent.is_none_or(|t| now - t >= after);
+        match self.cfg.asking {
+            Asking::Always if !due(self.handshake_sent_at, HANDSHAKE_RESEND) => return,
+            Asking::Always => {}
+            Asking::FourTimes => {
+                let after = self.cvars.float("cl_resend").clamp(1.5, 20.0);
+                if due(self.asked_at, f64::from(after)) {
+                    if self.tries == MAX_TRIES {
+                        self.state = ConnState::Rejected(NO_ANSWER_REASON.to_string());
+                        return;
+                    }
+                    self.tries += 1;
+                    if self.tries > 1 {
+                        self.print(format!("Retrying {}...", self.server));
+                    }
+                    self.asked_at = Some(now);
+                    self.state = ConnState::AwaitChallenge;
+                } else if self.handshake_sent_at.is_some() {
+                    return;
+                }
+            }
+        }
+        let packet = if self.state == ConnState::AwaitChallenge {
+            encode_getchallenge(true)
+        } else {
+            encode_connect_48(
+                self.challenge,
+                &default_cs16_protinfo(&self.cfg.cdkey_md5_hex),
+                &self.connect_userinfo(),
+                &lan_steam_auth_ticket(self.cfg.steam_id),
+            )
+        };
+        self.send(&packet, now);
+        self.handshake_sent_at = Some(now);
+    }
+
+    /// How often the server was asked for this connection ([`Asking::FourTimes`]).
+    pub fn tries(&self) -> u8 {
+        self.tries
+    }
+
+    /// The server has had a `connect` packet: its answer may come after the next question.
+    fn wants_in(&self) -> bool {
+        self.state == ConnState::AwaitConnection
+            || self.state == ConnState::AwaitChallenge && self.challenge != 0
+    }
+
     /// Sends what is due in the current state.
     fn send_due(&mut self, now: f64) {
         match self.state {
-            ConnState::AwaitChallenge | ConnState::AwaitConnection => {
-                if self
-                    .handshake_sent_at
-                    .is_none_or(|t| now - t >= HANDSHAKE_RESEND)
-                {
-                    let packet = if self.state == ConnState::AwaitChallenge {
-                        encode_getchallenge(true)
-                    } else {
-                        encode_connect_48(
-                            self.challenge,
-                            &default_cs16_protinfo(&self.cfg.cdkey_md5_hex),
-                            &self.connect_userinfo(),
-                            &lan_steam_auth_ticket(self.cfg.steam_id),
-                        )
-                    };
-                    self.send(&packet, now);
-                    self.handshake_sent_at = Some(now);
-                }
-            }
+            ConnState::AwaitChallenge | ConnState::AwaitConnection => self.ask_server(now),
             ConnState::Signon | ConnState::InGame => {
                 if self.state == ConnState::Signon {
                     if self
@@ -2231,7 +2287,7 @@ impl<T: PacketTransport> Connection<T> {
                 self.state = ConnState::AwaitConnection;
                 self.handshake_sent_at = None;
             }
-            Ok(OobPacket::S2cConnection { .. }) if self.state == ConnState::AwaitConnection => {
+            Ok(OobPacket::S2cConnection { .. }) if self.wants_in() => {
                 self.state = ConnState::Signon;
                 self.signon_num = 0;
                 if !matches!(self.server, PeerAddr::Loopback(_)) {
@@ -2253,11 +2309,11 @@ impl<T: PacketTransport> Connection<T> {
             }
             // `S2C_CONNREJECT` (retail `swds.dll`): the only reply is `BADPASSWORD`, which the
             // client prints as "Invalid server password." and opens its password prompt for.
-            Ok(OobPacket::S2cConnReject(_)) if self.state == ConnState::AwaitConnection => {
+            Ok(OobPacket::S2cConnReject(_)) if self.wants_in() => {
                 self.state = ConnState::Rejected(BAD_PASSWORD_REJECT_REASON.to_string());
             }
             // `S2C_REDIRECT`: refused when the target could smuggle a second console command.
-            Ok(OobPacket::S2cRedirect(address)) if self.state == ConnState::AwaitConnection => {
+            Ok(OobPacket::S2cRedirect(address)) if self.wants_in() => {
                 self.state = if address.contains('\n') || address.contains(';') {
                     ConnState::Rejected(
                         "Invalid command separator in redirect server name, disconnecting."

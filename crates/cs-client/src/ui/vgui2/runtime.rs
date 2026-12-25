@@ -23,12 +23,12 @@ use crate::ui::vgui2::button::draw_tracker_check_button_rect;
 use crate::ui::vgui2::combo::draw_tracker_combo_box_rect;
 use crate::ui::vgui2::controls::{
     TrackerCtx, VguiComboState, VguiControlState, VguiListPanelState, VguiPropertySheetState,
-    VguiRichTextState, VguiSliderState, draw_tracker_list_panel_rect, draw_tracker_rich_text_rect,
-    draw_tracker_text_entry_rect, draw_vgui_image_panel, draw_vgui_panel, draw_vgui_progress_bar,
-    draw_vgui_property_sheet,
+    VguiRichTextState, VguiSliderState, draw_tracker_rich_text_rect, draw_tracker_text_entry_rect,
+    draw_vgui_image_panel, draw_vgui_panel, draw_vgui_progress_bar, draw_vgui_property_sheet,
 };
 use crate::ui::vgui2::font_atlas::{VguiFontAtlas, VguiTextDrawOpts};
 use crate::ui::vgui2::html::{paint_html_doc_vgui, parse_html_doc};
+use crate::ui::vgui2::list_view::{TrackerColumn, TrackerListView, draw_tracker_list_view};
 use crate::ui::vgui2::slider::draw_tracker_slider_rect;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1587,25 +1587,17 @@ impl VguiRuntime {
                         Some(VguiControlState::List(l)) => l.clone(),
                         _ => default_list_state(&[("Item", 120)]),
                     };
-                    let cols: Vec<(String, f32)> = list
-                        .columns
-                        .iter()
-                        .map(|c| (c.name.clone(), c.width as f32))
+                    let columns: Vec<TrackerColumn<'_>> = (list.columns.iter())
+                        .map(|c| TrackerColumn::new(&c.name, c.width as f32))
                         .collect();
-                    let col_refs: Vec<(&str, f32)> =
-                        cols.iter().map(|(n, w)| (n.as_str(), *w)).collect();
-                    let dbl = draw_tracker_list_panel_rect(
-                        ui,
-                        self,
-                        &tc,
-                        &format!("vgui_lst_{key}"),
-                        rect,
-                        &col_refs,
-                        &list.rows,
-                        &mut list.selected_row,
-                    );
+                    let view = TrackerListView::new(&columns, &list.rows);
+                    let mut selected = list.selected_row;
+                    let id = format!("vgui_lst_{key}");
+                    let events =
+                        draw_tracker_list_view(ui, self, &tc, &id, rect, &view, &mut selected);
+                    list.selected_row = selected;
                     self.states.insert(key, VguiControlState::List(list));
-                    if let Some(row) = dbl {
+                    if let Some(row) = events.opened {
                         out.push(VguiEvent::ListDoubleClicked {
                             field: n.field_name.clone(),
                             row,

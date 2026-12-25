@@ -1,6 +1,7 @@
 //! The pages of the original's options (`COptionsSub*` of GameUI.dll) but for "Keyboard". Each
 //! shows what its layout file has, and nothing else: our own settings are on the pages of Extras.
 
+use cs_assets::vgui_res::TextAlignment;
 use cs_cvar::CVarRegistry;
 use egui::{Color32, Pos2, Rect, Vec2};
 
@@ -131,7 +132,9 @@ impl OptionsUi {
             cvars.set("cl_logocolor", format!("#Valve_{name}"));
         }
         let at = [40.0, 187.0, 230.0, 64.0];
-        form.label(ui, rt, "Label3", "#GameUI_SpraypaintServerNote", at);
+        // The original has this one at the top of its place, unlike every other text of two lines.
+        let note = form.text("Label3", "#GameUI_SpraypaintServerNote");
+        form.label_aligned(ui, rt, "Label3", &note, at, TextAlignment::NorthWest);
 
         let at = [40.0, 260.0, 120.0, 24.0];
         if form.button(ui, rt, "Advanced", "#GameUI_AdvancedEllipsis", at, true) {

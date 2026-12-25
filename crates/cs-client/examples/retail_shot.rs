@@ -510,6 +510,7 @@ fn spawn_hud(
             let loc = cs_assets::scheme::LocalizationTable::load_language(vfs, "english");
             let mut cvars = cs_cvar::CVarRegistry::new_with_defaults();
             let menu_ctx = MainMenuRenderCtx {
+                loading: false,
                 vfs: Some(vfs),
                 loc: Some(&loc),
                 available_maps: &[],

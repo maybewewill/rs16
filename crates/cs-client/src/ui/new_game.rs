@@ -6,11 +6,13 @@
 //! (0x1001f090).
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 
 use cs_assets::scheme::LocalizationTable;
 use cs_assets::vgui_res::TextAlignment;
 use cs_assets::vgui_scripts::{ScrOption, ScrOptionKind, SettingsScript};
-use cs_cvar::{CVarRegistry, EngineAction};
+use cs_cvar::{CVarFlags, CVarRegistry, EngineAction};
+use cs_vfs::Vfs;
 use egui::{Rect, Sense, Vec2};
 
 use super::draft::Draft;
@@ -28,6 +30,7 @@ use crate::ui::SizedArea;
 const SERVER_PAGE: &str = "resource/CreateMultiplayerGameServerPage.res";
 const GAME_PAGE: &str = "resource/CreateMultiplayerGameGameplayPage.res";
 const STEAM_NETWORKING: &str = "sv_use_steam_networking";
+const MAX_PLAYERS: &str = "maxplayers";
 /// The rows of the list of maps that are seen at once.
 const MAP_ROWS: usize = 12;
 
@@ -169,12 +172,63 @@ fn is_on(cvars: &CVarRegistry, name: &str) -> bool {
     cvars.get(name).is_none_or(|v| v.as_bool())
 }
 
+/// The maps to choose from (0x100210a0): those of the game's own folder and what it has downloaded,
+/// without its training map. What lies in `valve` is Half-Life's.
+fn maps_of_the_game(vfs: Option<&Vfs>, maps: &[String]) -> Vec<String> {
+    let of_half_life = |map: &str| {
+        let vfs = vfs.filter(|vfs| vfs.game_dir() != "valve")?;
+        let file = vfs.resolve(&format!("maps/{map}.bsp"))?;
+        let folder = file.parent()?.parent()?.file_name()?;
+        Some(
+            folder
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .starts_with("valve"),
+        )
+    };
+    let own = |map: &&String| !map.contains("tr_1") && of_half_life(map) != Some(true);
+    maps.iter().filter(own).cloned().collect()
+}
+
+/// What the page "Game" shows first (0x1001f910). The original keeps the last choices in
+/// `settings.scr` and never asks the game; here `last` has those since the program began.
+fn first_value(option: &ScrOption, last: &Values, player: &str) -> String {
+    if option.cvar == "hostname" {
+        let name: String = player.chars().filter(char::is_ascii).collect();
+        let name = Some(name.trim_end_matches(' ')).filter(|name| !name.is_empty());
+        return format!("{}'s Server", name.unwrap_or("Someone"));
+    }
+    if let Some(value) = last.get(&option.cvar) {
+        return match &option.kind {
+            ScrOptionKind::Number { .. } => without_zeros(value),
+            _ => value.clone(),
+        };
+    }
+    match &option.kind {
+        ScrOptionKind::Number { .. } => without_zeros(&option.default),
+        // The number of the row.
+        ScrOptionKind::List(rows) => {
+            let at = option.default.trim().parse::<f32>().unwrap_or(0.0) as usize;
+            rows.get(at)
+                .map_or(String::new(), |(_, value)| value.clone())
+        }
+        ScrOptionKind::Bool | ScrOptionKind::String => option.default.clone(),
+    }
+}
+
+fn without_zeros(number: &str) -> String {
+    (number.trim().parse::<f32>()).map_or_else(|_| number.to_string(), |n| n.to_string())
+}
+
+type Values = BTreeMap<String, String>;
+
 /// The dialog while it is open.
 struct Open {
     draft: Draft,
     options: Vec<ScrOption>,
     focus: WindowFocus,
     list: ScriptList,
+    maps: Vec<String>,
     /// The number of the chosen map; the first is "< Random Map >".
     map: usize,
     with_bots: bool,
@@ -182,7 +236,12 @@ struct Open {
 }
 
 impl Open {
-    fn new(game: &CVarRegistry, script: Option<&SettingsScript>) -> Self {
+    fn new(
+        game: &CVarRegistry,
+        script: Option<&SettingsScript>,
+        maps: Vec<String>,
+        last: &Values,
+    ) -> Self {
         let options: Vec<ScrOption> = script.map_or_else(
             || {
                 let option = |(cvar, prompt): (&str, &str)| ScrOption {
@@ -200,12 +259,21 @@ impl Open {
             .chain([STEAM_NETWORKING])
             .chain(BOT_CHECKS.map(|(cvar, ..)| cvar))
             .chain(BOT_VALUES);
-        let draft = Draft::new(game, names);
+        let mut draft = Draft::new(game, names);
+        for option in script.map_or(&[][..], |script| &script.options) {
+            let value = first_value(option, last, game.get_str("name"));
+            let (cvars, name) = (&mut draft.cvars, option.cvar.as_str());
+            if cvars.get(name).is_none() {
+                cvars.register(name, &value, CVarFlags::NONE, "");
+            }
+            cvars.set(name, value);
+        }
         Self {
             draft,
             options,
             focus: WindowFocus::default(),
             list: ScriptList::default(),
+            maps,
             map: 0,
             with_bots: quota > 0,
             quota: if quota > 0 { quota } else { 9 }.to_string(),
@@ -227,20 +295,28 @@ impl Open {
         self.set_quota();
         write_numbers(&self.options, &mut self.draft.cvars);
         self.draft.give(game, |_| true);
+        // This one is a command of the game.
+        if self.options.iter().any(|option| option.cvar == MAX_PLAYERS) {
+            let count = self.draft.cvars.get_f32(MAX_PLAYERS);
+            game.set_max_players(count.clamp(1.0, 32.0) as u8);
+        }
+    }
+
+    fn values(&self) -> Values {
+        let value = |name: &String| self.draft.cvars.get_str(name).to_string();
+        let names = self.options.iter().map(|option| option.cvar.clone());
+        names.map(|name| (name.clone(), value(&name))).collect()
     }
 
     /// `CCreateMultiplayerGameServerPage` (0x100201a0). Its file hides the controls of the bots.
-    fn show_server(
-        &mut self,
-        ui: &mut egui::Ui,
-        rt: &mut VguiRuntime,
-        form: &TrackerForm<'_>,
-        maps: &[String],
-    ) {
+    fn show_server(&mut self, ui: &mut egui::Ui, rt: &mut VguiRuntime, form: &TrackerForm<'_>) {
         let at = [28.0, 28.0, 38.0, 24.0];
         form.label(ui, rt, "Label1", "#Cstrike_Listen_MapName", at);
         let random = localized(form.loc, "#GameUI_RandomMap", "< Random Map >");
-        let items: Vec<String> = [random].into_iter().chain(maps.iter().cloned()).collect();
+        let items: Vec<String> = [random]
+            .into_iter()
+            .chain(self.maps.iter().cloned())
+            .collect();
         self.map = self.map.min(items.len() - 1);
         let rows = ComboRows::new(&items, MAP_ROWS);
         let at = [66.0, 28.0, 174.0, 24.0];
@@ -364,6 +440,8 @@ pub struct NewGameUi {
     tab: Tab,
     drag: Vec2,
     now: Option<Open>,
+    /// What the page "Game" had when a game was started last.
+    last: Values,
     #[cfg(test)]
     places: Vec<Rect>,
     /// How many random maps have been drawn.
@@ -392,7 +470,14 @@ impl NewGameUi {
             return None;
         }
         let fresh = self.now.is_none();
-        let mut now = (self.now.take()).unwrap_or_else(|| Open::new(game, script));
+        let mut now = (self.now.take()).unwrap_or_else(|| {
+            Open::new(
+                game,
+                script,
+                maps_of_the_game(m.vfs, m.available_maps),
+                &self.last,
+            )
+        });
         if let Some(vfs) = m.vfs {
             rt.load_res(vfs, SERVER_PAGE);
             rt.load_res(vfs, GAME_PAGE);
@@ -442,7 +527,7 @@ impl NewGameUi {
                 match self.tab {
                     Tab::Server => {
                         let form = TrackerForm::new(rt, &tc, loc, SERVER_PAGE, page);
-                        now.show_server(ui, rt, &form, m.available_maps);
+                        now.show_server(ui, rt, &form);
                     }
                     Tab::Game => {
                         let form = TrackerForm::new(rt, &tc, loc, GAME_PAGE, page);
@@ -481,13 +566,14 @@ impl NewGameUi {
 
         let action = started.then(|| {
             now.give(game);
+            self.last = now.values();
             let chosen = now.map.checked_sub(1);
-            EngineAction::LoadMap(match chosen.and_then(|at| m.available_maps.get(at)) {
+            EngineAction::LoadMap(match chosen.and_then(|at| now.maps.get(at)) {
                 Some(map) => map.clone(),
                 None => {
                     self.draws = self.draws.wrapping_add(1);
                     let time = ctx.input(|i| (i.time * 1000.0) as u64);
-                    pick_random_classic_map(m.available_maps, time.wrapping_add(self.draws))
+                    pick_random_classic_map(&now.maps, time.wrapping_add(self.draws))
                 }
             })
         });
@@ -541,6 +627,7 @@ mod tests {
             };
             let mut out = self.ctx.run_ui(raw, |ui| {
                 let m = MainMenuRenderCtx {
+                    loading: false,
                     vfs: None,
                     loc: None,
                     available_maps: &maps,
@@ -600,6 +687,98 @@ mod tests {
         let mut game = CVarRegistry::new_with_defaults();
         game.set("bot_quota", "9");
         game
+    }
+
+    #[test]
+    fn the_maps_of_half_life_are_not_offered() {
+        let root = std::env::temp_dir().join(format!("cs16-new-game-{}", std::process::id()));
+        for map in [
+            "valve/maps/crossfire",
+            "cstrike/maps/de_aztec",
+            "cstrike/maps/tr_1",
+        ] {
+            let file = root.join(format!("{map}.bsp"));
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"map").unwrap();
+        }
+        let vfs = Vfs::open(&root, cs_vfs::VfsConfig::default());
+        let maps = vfs.as_ref().map(Vfs::list_maps).unwrap_or_default();
+        let own = maps_of_the_game(vfs.as_ref().ok(), &maps);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(maps, ["crossfire", "de_aztec", "tr_1"]);
+        assert_eq!(own, ["de_aztec"]);
+        assert_eq!(maps_of_the_game(None, &maps), ["crossfire", "de_aztec"]);
+    }
+
+    /// The page "Game" starts from the file and not from the game, and then from the last choice.
+    #[test]
+    fn the_settings_of_a_server_come_from_the_file() {
+        let option = |cvar: &str, default: &str, kind| ScrOption {
+            cvar: cvar.into(),
+            prompt: String::new(),
+            default: default.into(),
+            kind,
+        };
+        let number = ScrOptionKind::Number {
+            min: 0.0,
+            max: -1.0,
+        };
+        let cameras = ["Anyone", "Team", "Me"].iter().zip(["0", "1", "2"]);
+        let cameras = cameras.map(|(name, value)| (name.to_string(), value.to_string()));
+        let cameras = ScrOptionKind::List(cameras.collect());
+        let script = SettingsScript {
+            options: vec![
+                option("hostname", "Old", ScrOptionKind::String),
+                option("maxplayers", "12.000000", number.clone()),
+                option("mp_timelimit", "20.500000", number),
+                option("mp_forcecamera", "2", cameras),
+            ],
+            ..Default::default()
+        };
+        let mut game = CVarRegistry::new_with_defaults();
+        game.set("name", "Zo\u{eb}  ");
+        game.set("mp_timelimit", "45");
+        let mut open = Open::new(&game, Some(&script), Vec::new(), &Values::new());
+        let shown = |open: &Open| {
+            let cvars = ["hostname", "maxplayers", "mp_timelimit", "mp_forcecamera"];
+            cvars.map(|cvar| open.draft.cvars.get_str(cvar).to_string())
+        };
+        assert_eq!(shown(&open), ["Zo's Server", "12", "20.5", "2"]);
+
+        open.draft.cvars.set("maxplayers", "7");
+        open.give(&mut game);
+        assert_eq!(game.get_str("mp_timelimit"), "20.500000");
+        assert_eq!(game.get_str("hostname"), "Zo's Server");
+        assert_eq!(game.max_players(), Some(7));
+        let again = Open::new(&game, Some(&script), Vec::new(), &open.values());
+        assert_eq!(shown(&again), ["Zo's Server", "7", "20.5", "2"]);
+    }
+
+    /// The check box of the page is the default of its file: the original leaves the black frame at
+    /// "Start" while it has the focus, and SPACE and ENTER are its own keys.
+    #[test]
+    fn the_check_box_of_the_server_leaves_the_frame_at_start() {
+        let page = r#""page.res"
+{
+    "EnableSteamNetworkingCheck" { "ControlName" "CheckButton" "fieldName" "EnableSteamNetworkingCheck" "xpos" "28" "ypos" "83" "wide" "320" "tall" "24" "visible" "1" "enabled" "1" "tabPosition" "2" "Default" "1" }
+    "MapList" { "ControlName" "ComboBox" "fieldName" "MapList" "xpos" "66" "ypos" "28" "wide" "174" "tall" "24" "visible" "1" "enabled" "1" "tabPosition" "1" }
+}"#;
+        let mut dialog = Dialog::open(Tab::Server, CVarRegistry::new_with_defaults());
+        dialog.rt.insert_res(SERVER_PAGE, page);
+        dialog.frame(Vec::new());
+        let seen = |dialog: &Dialog| {
+            let now = dialog.ui.now.as_ref().unwrap();
+            let frame = now.focus.default_button().map(str::to_string);
+            (frame, is_on(&now.draft.cvars, STEAM_NETWORKING))
+        };
+        dialog.key(Key::Tab);
+        assert!(dialog.has("EnableSteamNetworkingCheck"));
+        let (frame, on) = seen(&dialog);
+        assert_eq!(frame.as_deref(), Some("OK"));
+        dialog.key(Key::Enter);
+        dialog.frame(Vec::new());
+        assert_eq!(seen(&dialog), (frame, !on));
+        assert_eq!(dialog.started, None);
     }
 
     #[test]

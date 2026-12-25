@@ -550,7 +550,9 @@ fn paint_header(
     let color = tc.palette.bright_control_text;
     let mut x = row.left();
     for (text, wide) in [name, &key, &other].into_iter().zip(columns) {
-        let place = Rect::from_min_size(Pos2::new(x, row.top()), Vec2::new(wide, row.height()));
+        // The odd pixel is above the text.
+        let at = Pos2::new(x, row.top() + 1.0);
+        let place = Rect::from_min_size(at, Vec2::new(wide, row.height()));
         paint_text(p, rt, tc, place, text, "DefaultVerySmall", color);
         x += wide;
     }

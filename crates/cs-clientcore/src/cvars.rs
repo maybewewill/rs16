@@ -53,12 +53,13 @@ pub fn parse_float(text: &str) -> f32 {
 
 /// The viewer's settings the connection (or a demo's player) works with besides the userinfo: a
 /// client's shell copies these to it whenever they change.
-pub const MIRRORED_CVARS: [&str; 37] = [
+pub const MIRRORED_CVARS: [&str; 38] = [
     "voice_modenable",
     "voice_loopback",
     "cl_cmdrate",
     "cl_cmdbackup",
     "cl_timeout",
+    "cl_resend",
     "cl_nopred",
     "cl_nosmooth",
     "cl_smoothtime",
@@ -182,6 +183,7 @@ impl ClientCvars {
             ("max_smokepuffs", "120", CVAR_ARCHIVE),
             ("max_shells", "120", CVAR_ARCHIVE),
             ("cl_timeout", "60", CVAR_ARCHIVE),
+            ("cl_resend", "6.0", 0),
             ("cl_allowdownload", "1", CVAR_ARCHIVE),
             ("cl_allowupload", "1", CVAR_ARCHIVE),
             ("cl_allow_download", "1", CVAR_ARCHIVE),

@@ -50,35 +50,6 @@ pub(super) fn list_cell_cmp(a: &[String], b: &[String], col: usize) -> std::cmp:
     }
 }
 
-/// The display order (indices into `rows`) of a `ListPanel` sorted on `col` (`None` keeps the
-/// insertion order). The sort is stable, as retail's `qsort`-with-index-tiebreak is.
-pub fn list_sort_order(rows: &[Vec<String>], sort: Option<(usize, ListSortDir)>) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..rows.len()).collect();
-    if let Some((col, dir)) = sort {
-        order.sort_by(|&a, &b| {
-            let ord = list_cell_cmp(&rows[a], &rows[b], col);
-            match dir {
-                ListSortDir::Ascending => ord,
-                ListSortDir::Descending => ord.reverse(),
-            }
-        });
-    }
-    order
-}
-
-/// Header click: a new column sorts ascending, the same column toggles ascending/descending.
-pub fn next_list_sort(
-    current: Option<(usize, ListSortDir)>,
-    clicked_col: usize,
-) -> (usize, ListSortDir) {
-    match current {
-        Some((c, ListSortDir::Ascending)) if c == clicked_col => {
-            (clicked_col, ListSortDir::Descending)
-        }
-        _ => (clicked_col, ListSortDir::Ascending),
-    }
-}
-
 impl VguiListPanelState {
     pub fn sort_by(&mut self, col: usize) {
         if col >= self.columns.len() {
@@ -1184,280 +1155,9 @@ pub fn draw_tracker_text_entry_rect(
     changed
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn draw_tracker_list_panel_rect(
-    ui: &mut egui::Ui,
-    rt: &mut VguiRuntime,
-    tc: &TrackerCtx<'_>,
-    id_salt: &str,
-    rect: Rect,
-    columns: &[(&str, f32)],
-    rows: &[Vec<String>],
-    selected_row: &mut Option<usize>,
-) -> Option<usize> {
-    let r = Rect::from_min_max(
-        Pos2::new(rect.left().round(), rect.top().round()),
-        Pos2::new(rect.right().round(), rect.bottom().round()),
-    );
-    let s = tc.scale;
-    let p = ui.painter();
-    p.rect_filled(r, CornerRadius::ZERO, tc.palette.window_bg);
-    paint_tracker_bevel_rect(p, r, false, tc.palette);
-
-    let inner = r.shrink(1.0);
-    let hdr_h = (22.0 * s).round();
-    let row_h = (18.0 * s).round();
-    let sb_w = (16.0 * s).round();
-
-    let hdr_rect = Rect::from_min_size(
-        inner.min,
-        Vec2::new((inner.width() - sb_w).max(20.0), hdr_h),
-    );
-    let fonts = rt.tracker_scheme.fonts.clone();
-    let list_id = ui.make_persistent_id(id_salt);
-    let sort_id = list_id.with("sort");
-    let mut sort: Option<(usize, ListSortDir)> = tc
-        .ctx
-        .data(|d| d.get_temp::<(usize, bool)>(sort_id))
-        .map(|(c, asc)| {
-            (
-                c,
-                if asc {
-                    ListSortDir::Ascending
-                } else {
-                    ListSortDir::Descending
-                },
-            )
-        });
-    let mut col_x = hdr_rect.left() + (6.0 * s).round();
-    for (col_idx, (title, w_unscaled)) in columns.iter().enumerate() {
-        let cw = (*w_unscaled * s).round();
-        let crect = Rect::from_min_size(
-            Pos2::new(col_x, hdr_rect.top() - 1.0),
-            Vec2::new(cw, hdr_h + 2.0),
-        );
-        // Retail `ListPanel` sorts on header click (ascending, then descending on a repeat).
-        let hdr_hit = ui.interact(crect, list_id.with(("hdr", col_idx)), Sense::click());
-        if hdr_hit.clicked() {
-            sort = Some(next_list_sort(sort, col_idx));
-            tc.ctx.data_mut(|d| {
-                d.insert_temp(
-                    sort_id,
-                    (
-                        sort.map_or(0, |(c, _)| c),
-                        sort.is_none_or(|(_, dir)| dir == ListSortDir::Ascending),
-                    ),
-                )
-            });
-        }
-        if let Some((sc, dir)) = sort
-            && sc == col_idx
-        {
-            let ac = Pos2::new(crect.right() - (8.0 * s).round(), crect.center().y);
-            let arrow_glyph = if dir == ListSortDir::Ascending {
-                MarlettGlyph::SMALL_ARROW_UP
-            } else {
-                MarlettGlyph::SMALL_ARROW_DOWN
-            };
-            let arrow_r = Rect::from_center_size(ac, Vec2::splat((12.0 * s).round().max(10.0)));
-            if !paint_tracker_marlett_glyph(
-                p,
-                rt,
-                tc,
-                arrow_r,
-                arrow_glyph,
-                tc.palette.bright_control_text,
-            ) {
-                let h = (2.5 * s).round().max(2.0);
-                let w = (3.5 * s).round().max(2.5);
-                let pts = if dir == ListSortDir::Ascending {
-                    vec![
-                        Pos2::new(ac.x, ac.y - h),
-                        Pos2::new(ac.x + w, ac.y + h),
-                        Pos2::new(ac.x - w, ac.y + h),
-                    ]
-                } else {
-                    vec![
-                        Pos2::new(ac.x - w, ac.y - h),
-                        Pos2::new(ac.x + w, ac.y - h),
-                        Pos2::new(ac.x, ac.y + h),
-                    ]
-                };
-                p.add(egui::Shape::convex_polygon(
-                    pts,
-                    tc.palette.bright_control_text,
-                    Stroke::NONE,
-                ));
-            }
-        }
-        rt.font_atlas.paint_text_with_scale(
-            p,
-            tc.ctx,
-            tc.vfs,
-            &fonts,
-            "tracker",
-            "DefaultSmall",
-            tc.screen_h,
-            crect,
-            title,
-            tc.palette.bright_control_text,
-            TextAlignment::West,
-            false,
-            s,
-        );
-        col_x += cw;
-    }
-
-    let body_rect = Rect::from_min_max(Pos2::new(inner.left(), inner.top() + hdr_h), inner.max);
-    let mut double_clicked = None;
-    let order = list_sort_order(rows, sort);
-    let scroll_id = list_id.with("scroll_off");
-    let visible_rows = ((body_rect.height() / row_h).floor() as usize).max(1);
-    let max_off = rows.len().saturating_sub(visible_rows);
-    let mut scroll_off = tc
-        .ctx
-        .data(|d| d.get_temp::<usize>(scroll_id))
-        .unwrap_or(0)
-        .min(max_off);
-
-    let list_hit = ui.interact(
-        Rect::from_min_max(
-            body_rect.min,
-            Pos2::new(body_rect.right() - sb_w, body_rect.bottom()),
-        ),
-        list_id.with("body"),
-        Sense::click(),
-    );
-    if list_hit.hovered() {
-        let wheel = tc.ctx.input(|i| i.smooth_scroll_delta.y);
-        if wheel.abs() > 2.0 {
-            if wheel < 0.0 {
-                scroll_off = (scroll_off + 2).min(max_off);
-            } else {
-                scroll_off = scroll_off.saturating_sub(2);
-            }
-        }
-    }
-
-    let clipped = p.with_clip_rect(Rect::from_min_max(
-        body_rect.min,
-        Pos2::new(body_rect.right() - sb_w, body_rect.bottom()),
-    ));
-    for vis_idx in 0..=visible_rows {
-        let disp_idx = scroll_off + vis_idx;
-        if disp_idx >= rows.len() {
-            break;
-        }
-        // `selected_row` and the returned double-click are indices into `rows`, not display rows.
-        let r_idx = order[disp_idx];
-        let ry = body_rect.top() + vis_idx as f32 * row_h;
-        let row_r = Rect::from_min_size(
-            Pos2::new(body_rect.left(), ry),
-            Vec2::new((body_rect.width() - sb_w).max(10.0), row_h),
-        );
-        if list_hit.clicked()
-            && let Some(pos) = list_hit.interact_pointer_pos()
-            && row_r.contains(pos)
-        {
-            *selected_row = Some(r_idx);
-        }
-        if list_hit.is_pointer_button_down_on()
-            && let Some(pos) = crate::ui::double_click::double_press(tc.ctx)
-            && row_r.contains(pos)
-        {
-            *selected_row = Some(r_idx);
-            double_clicked = Some(r_idx);
-        }
-        let is_sel = *selected_row == Some(r_idx);
-        if is_sel {
-            clipped.rect_filled(row_r, 0.0, tc.palette.selection_bg);
-        }
-        let mut x = row_r.left() + (6.0 * s).round();
-        let fg = if is_sel {
-            tc.palette.bright_text
-        } else {
-            tc.palette.base_text
-        };
-        for (c_idx, (_, w_unscaled)) in columns.iter().enumerate() {
-            let cw = (*w_unscaled * s).round();
-            let val = rows[r_idx].get(c_idx).map(String::as_str).unwrap_or("");
-            if !val.is_empty() {
-                let crect = Rect::from_min_size(Pos2::new(x, ry), Vec2::new(cw, row_h));
-                rt.font_atlas.paint_text_with_scale(
-                    &clipped,
-                    tc.ctx,
-                    tc.vfs,
-                    &fonts,
-                    "tracker",
-                    "Default",
-                    tc.screen_h,
-                    crect,
-                    val,
-                    fg,
-                    TextAlignment::West,
-                    false,
-                    s,
-                );
-            }
-            x += cw;
-        }
-    }
-
-    // Scrollbar on right (`ControlDarkBG` track + beveled `ControlBG` buttons/thumb).
-    let sb_rect = Rect::from_min_max(Pos2::new(inner.right() - sb_w, inner.top()), inner.max);
-    p.rect_filled(sb_rect, 0.0, tc.palette.control_dark_bg);
-    let btn_h = sb_w;
-    let up_r = Rect::from_min_size(sb_rect.min, Vec2::new(sb_w, btn_h));
-    let dn_r = Rect::from_min_size(
-        Pos2::new(sb_rect.left(), sb_rect.bottom() - btn_h),
-        Vec2::new(sb_w, btn_h),
-    );
-    let up_clicked = draw_tracker_scrollbar_arrow(
-        ui,
-        rt,
-        tc,
-        &format!("{id_salt}_sb_up"),
-        up_r,
-        ScrollBarArrowDir::Up,
-    );
-    let dn_clicked = draw_tracker_scrollbar_arrow(
-        ui,
-        rt,
-        tc,
-        &format!("{id_salt}_sb_dn"),
-        dn_r,
-        ScrollBarArrowDir::Down,
-    );
-    if up_clicked {
-        scroll_off = scroll_off.saturating_sub(2);
-    }
-    if dn_clicked {
-        scroll_off = (scroll_off + 2).min(max_off);
-    }
-    let track_h = (dn_r.top() - up_r.bottom()).max(8.0);
-    if rows.len() > visible_rows {
-        let thumb_h = (track_h * (visible_rows as f32 / rows.len() as f32))
-            .clamp((16.0 * s).round(), track_h);
-        let frac = if max_off > 0 {
-            scroll_off as f32 / max_off as f32
-        } else {
-            0.0
-        };
-        let ty = up_r.bottom() + frac * (track_h - thumb_h);
-        let thumb_r = Rect::from_min_size(
-            Pos2::new(sb_rect.left(), ty.round()),
-            Vec2::new(sb_w, thumb_h.round()),
-        );
-        let thumb_p = ui.painter();
-        thumb_p.rect_filled(thumb_r, 0.0, tc.palette.control_bg);
-        paint_tracker_bevel_rect(thumb_p, thumb_r, true, tc.palette);
-    }
-    tc.ctx.data_mut(|d| d.insert_temp(scroll_id, scroll_off));
-    double_clicked
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::list_view::{TrackerColumn, TrackerListView, draw_tracker_list_view};
     use super::*;
     use crate::ui::vgui2::{draw_tracker_check_button_rect, draw_tracker_combo_box_rect};
 
@@ -1475,22 +1175,6 @@ mod tests {
         assert_eq!(progress_blocks(288.0, 12.0, 0.33), 7);
         assert_eq!(progress_blocks(295.0, 12.0, 1.0), 24);
         assert_eq!(progress_blocks(288.0, 12.0, 0.0), 0);
-    }
-
-    #[test]
-    fn gap_162_list_header_click_sorts_ascending_then_toggles_descending() {
-        let r = rows();
-        assert_eq!(list_sort_order(&r, None), [0, 1, 2]);
-        let first = next_list_sort(None, 0);
-        assert_eq!(first, (0, ListSortDir::Ascending));
-        assert_eq!(list_sort_order(&r, Some(first)), [1, 0, 2]); // a b c
-        let second = next_list_sort(Some(first), 0);
-        assert_eq!(second, (0, ListSortDir::Descending));
-        assert_eq!(list_sort_order(&r, Some(second)), [2, 0, 1]); // c b a
-        // Another column starts ascending again, numerically (9 < 10 < 100).
-        let other = next_list_sort(Some(second), 1);
-        assert_eq!(other, (1, ListSortDir::Ascending));
-        assert_eq!(list_sort_order(&r, Some(other)), [1, 0, 2]);
     }
 
     #[test]
@@ -1517,16 +1201,12 @@ mod tests {
                     scale: 1.0,
                     focus: None,
                 };
-                draw_tracker_list_panel_rect(
-                    ui,
-                    &mut rt,
-                    &tc,
-                    "t_list",
-                    list,
-                    &[("Name", 120.0), ("Value", 60.0)],
-                    &data,
-                    selected,
-                );
+                let columns = [
+                    TrackerColumn::new("Name", 120.0),
+                    TrackerColumn::new("Value", 60.0),
+                ];
+                let view = TrackerListView::new(&columns, &data);
+                draw_tracker_list_view(ui, &mut rt, &tc, "t_list", list, &view, selected);
             });
             out.textures_delta.clear();
         };
@@ -1553,7 +1233,7 @@ mod tests {
             frame(ev, &mut selected);
         }
         frame(vec![], &mut selected);
-        for ev in click(Pos2::new(40.0, 10.0 + 1.0 + 22.0 + 9.0)) {
+        for ev in click(Pos2::new(40.0, 10.0 + 1.0 + 21.0 + 3.0)) {
             frame(ev, &mut selected);
         }
         assert_eq!(
@@ -1566,7 +1246,7 @@ mod tests {
             frame(ev, &mut selected);
         }
         frame(vec![], &mut selected);
-        for ev in click(Pos2::new(40.0, 10.0 + 1.0 + 22.0 + 9.0)) {
+        for ev in click(Pos2::new(40.0, 10.0 + 1.0 + 21.0 + 3.0)) {
             frame(ev, &mut selected);
         }
         assert_eq!(selected, Some(2));
@@ -1733,16 +1413,13 @@ mod tests {
                         &mut combo_sel,
                         true,
                     );
-                    let _ = draw_tracker_list_panel_rect(
-                        ui,
-                        &mut rt,
-                        &tc,
-                        "t_lst",
-                        Rect::from_min_size(Pos2::new(0.0, 110.0), Vec2::new(220.0, 100.0)),
-                        &[("Name", 110.0), ("Val", 80.0)],
-                        &list_rows,
-                        &mut list_sel,
-                    );
+                    let columns = [
+                        TrackerColumn::new("Name", 110.0),
+                        TrackerColumn::new("Val", 80.0),
+                    ];
+                    let view = TrackerListView::new(&columns, &list_rows);
+                    let place = Rect::from_min_size(Pos2::new(0.0, 110.0), Vec2::new(220.0, 100.0));
+                    draw_tracker_list_view(ui, &mut rt, &tc, "t_lst", place, &view, &mut list_sel);
                 });
             out2 = ctx.end_pass();
             out2.textures_delta.clear();
