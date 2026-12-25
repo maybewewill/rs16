@@ -4279,17 +4279,17 @@ evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/hud_color_hu
 [[item]]
 id = "cl_hud_color_r"
 status = "tested"
-evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/options/extras.rs::tests::a_colour_of_the_hud_is_chosen_and_picked"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/options/own_pages.rs::tests::a_colour_of_the_hud_is_chosen_and_picked"
 
 [[item]]
 id = "cl_hud_color_g"
 status = "tested"
-evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/options/extras.rs::tests::a_colour_of_the_hud_is_chosen_and_picked"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/options/own_pages.rs::tests::a_colour_of_the_hud_is_chosen_and_picked"
 
 [[item]]
 id = "cl_hud_color_b"
 status = "tested"
-evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/options/extras.rs::tests::a_colour_of_the_hud_is_chosen_and_picked"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/options/own_pages.rs::tests::a_colour_of_the_hud_is_chosen_and_picked"
 
 [[item]]
 id = "cl_mod_hud"

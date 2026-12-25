@@ -46,7 +46,8 @@ pub use list_view::{ListEvents, TrackerColumn, TrackerListView, draw_tracker_lis
 pub use menu::{MenuRow, PopupMenu};
 pub use property::{
     PROPERTY_BUTTONS, PropertyPlaces, SheetPage, TAB_WIDTH, WindowEvents, WindowParts,
-    draw_property_sheet, draw_tracker_window, draw_tracker_window_with, tracker_client_area,
+    draw_property_sheet, draw_tracker_window, draw_tracker_window_with, property_tabs_width,
+    tracker_client_area,
 };
 pub use runtime::{
     TrackerButtonCfg, VguiEvent, VguiLayoutNode, VguiRuntime, VguiSchemeKind, VguiUiSound,

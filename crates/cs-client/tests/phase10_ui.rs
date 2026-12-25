@@ -1216,7 +1216,9 @@ fn ui_screen_options_all_tabs_covers_8_tabs_and_user_scr() {
         OptionsTab::Video,
         OptionsTab::Voice,
         OptionsTab::Lock,
-        OptionsTab::Extras,
+        OptionsTab::Crosshair,
+        OptionsTab::Radar,
+        OptionsTab::Hud,
     ] {
         opts.tab = tab;
         let out = run_egui_frame(|ctx| {
@@ -1695,7 +1697,7 @@ fn ui_hud_with_runtime_renders_engine_font_lines() {
 }
 
 #[test]
-fn ui_screen_options_loads_all_7_res_pages_and_parses_tab_names() {
+fn ui_screen_options_draws_all_pages_and_parses_tab_names() {
     assert_eq!(
         OptionsTab::from_name("multiplayer"),
         Some(OptionsTab::Multiplayer)
@@ -1711,10 +1713,17 @@ fn ui_screen_options_loads_all_7_res_pages_and_parses_tab_names() {
     assert_eq!(OptionsTab::from_name("voice"), Some(OptionsTab::Voice));
     assert_eq!(OptionsTab::from_name("content"), Some(OptionsTab::Lock));
     assert_eq!(OptionsTab::from_name("lock"), Some(OptionsTab::Lock));
-    assert_eq!(OptionsTab::from_name("extras"), Some(OptionsTab::Extras));
+    assert_eq!(
+        OptionsTab::from_name("crosshair"),
+        Some(OptionsTab::Crosshair)
+    );
+    assert_eq!(OptionsTab::from_name("radar"), Some(OptionsTab::Radar));
+    assert_eq!(OptionsTab::from_name("hud"), Some(OptionsTab::Hud));
+    // The page they were on before.
+    assert_eq!(OptionsTab::from_name("extras"), Some(OptionsTab::Crosshair));
 
     let Some(vfs) = discover_retail_vfs() else {
-        eprintln!("SKIPPED retail OptionsSub*.res check: CS16_GAMEDIR not set");
+        eprintln!("SKIPPED check with the files of the game: CS16_GAMEDIR not set");
         return;
     };
     let mut rt = VguiRuntime::new();
@@ -1732,7 +1741,9 @@ fn ui_screen_options_loads_all_7_res_pages_and_parses_tab_names() {
         OptionsTab::Keyboard,
         OptionsTab::Voice,
         OptionsTab::Lock,
-        OptionsTab::Extras,
+        OptionsTab::Crosshair,
+        OptionsTab::Radar,
+        OptionsTab::Hud,
     ] {
         opts.tab = tab;
         let out = run_egui_frame(|ctx| {
@@ -1751,13 +1762,6 @@ fn ui_screen_options_loads_all_7_res_pages_and_parses_tab_names() {
         assert!(out > 0, "tab {tab:?} produced no shapes");
     }
     for path in [
-        "resource/OptionsSubMultiplayer.res",
-        "resource/OptionsSubAudio.res",
-        "resource/OptionsSubVideo.res",
-        "resource/OptionsSubMouse.res",
-        "resource/OptionsSubKeyboard.res",
-        "resource/OptionsSubVoice.res",
-        "resource/OptionsSubAdvanced.res",
         "resource/MultiplayerAdvancedDialog.res",
         "resource/ContentControlDialog.res",
     ] {

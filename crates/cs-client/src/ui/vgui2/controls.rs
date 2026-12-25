@@ -12,7 +12,7 @@ use egui::{
     Align, Color32, CornerRadius, FontId, Key, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2,
 };
 
-use super::focus::WindowFocus;
+use super::focus::{Control, WindowFocus};
 use super::font_atlas::VguiTextDrawOpts;
 use super::runtime::{VguiRuntime, VguiUiSound};
 use crate::ui::vgui_theme::{VguiPalette, paint_vgui_bevel, paint_vgui_small_button_bevel};
@@ -339,12 +339,17 @@ impl<'a> TrackerCtx<'a> {
     }
 
     /// Tells the window about a control that is drawn, and gives what its keys do with it.
-    pub(super) fn keyboard(&self, id: &str, button: bool, enabled: bool) -> Keyboard {
+    pub(super) fn keyboard(
+        &self,
+        id: &str,
+        control: impl Into<Control>,
+        enabled: bool,
+    ) -> Keyboard {
         let Some(focus) = self.focus else {
             return Keyboard::default();
         };
         let mut focus = focus.borrow_mut();
-        focus.stop(id, button, enabled);
+        focus.stop(id, control, enabled);
         Keyboard {
             has: enabled && focus.has(id),
             default: focus.default_button() == Some(id),

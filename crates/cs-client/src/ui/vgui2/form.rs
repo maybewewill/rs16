@@ -51,14 +51,10 @@ impl<'a> TrackerForm<'a> {
         if let (Some(doc), Some(focus)) = (&doc, tc.focus) {
             let name = |c: &VguiControlSpec| c.field_name.clone();
             let places = doc.controls.iter().map(|c| (name(c), c.tab_position));
-            // A check box may say it too.
-            let default = |kind: ControlKind| {
-                let is = |c: &&VguiControlSpec| c.default_button && c.visible && c.kind == kind;
-                doc.controls.iter().rfind(is).map(name)
-            };
-            let mut focus = focus.borrow_mut();
-            focus.page_layout(places.collect(), default(ControlKind::Button));
-            focus.quiet_default(default(ControlKind::CheckButton));
+            // A check box may say it too ("EnableBotsCheck" of New game), but cannot be it.
+            let default = |c: &&VguiControlSpec| c.default_button && c.kind == ControlKind::Button;
+            let default = doc.controls.iter().find(default).map(name);
+            focus.borrow_mut().page_layout(places.collect(), default);
         }
         Self {
             tc: *tc,

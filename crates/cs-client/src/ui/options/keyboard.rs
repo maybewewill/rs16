@@ -7,6 +7,7 @@ use cs_assets::vgui_res::TextAlignment;
 use cs_cvar::CVarRegistry;
 use egui::{Color32, Key, Pos2, Rect, Sense, Vec2};
 
+use super::pages::notes;
 use super::{KbActEntry, OptionsRenderCtx, OptionsUi, STANDARD_BIND_ACTIONS, parse_kb_def_list};
 use crate::ui::vgui2::focus::take_key;
 use crate::ui::vgui2::{
@@ -17,8 +18,9 @@ use crate::ui::vgui2::{
 
 const LIST: &str = "listpanel_keybindlist";
 
-/// The columns: what a key does, the key, and the other key (0x10034460).
-const COLUMNS: [f32; 3] = [226.0, 128.0, 128.0];
+/// The columns: what a key does, the key, and the other key. The list is wider than that of the
+/// original (0x10034460).
+const COLUMNS: [f32; 3] = [350.0, 194.0, 194.0];
 
 /// The list stands so many pixels from its border, and so many are between two sections.
 const EDGE: f32 = 5.0;
@@ -338,7 +340,7 @@ impl OptionsUi {
         if form.button(ui, rt, "Defaults", token, at, true) {
             self.default_keys(cvars, o);
         }
-        let (token, at) = ("#GameUI_SetNewKey", [310.0, 278.0, 84.0, 24.0]);
+        let (token, at) = ("#GameUI_SetNewKey", [596.0, 278.0, 84.0, 24.0]);
         edit |= form.button(ui, rt, "ChangeKeyButton", token, at, command.is_some());
         if edit && let Some(command) = command {
             self.rebinding_cmd = Some(command.to_string());
@@ -350,13 +352,17 @@ impl OptionsUi {
             form.tc.ctx.request_repaint();
         }
         let bound = command.is_some_and(|c| !self.keyboard.keys_of(cvars, c)[0].is_empty());
-        let (token, at) = ("#GameUI_ClearKey", [408.0, 278.0, 84.0, 24.0]);
+        let (token, at) = ("#GameUI_ClearKey", [694.0, 278.0, 84.0, 24.0]);
         if form.button(ui, rt, "ClearKeyButton", token, at, bound)
             && let Some(command) = command
         {
             self.keyboard.clear(cvars, command);
             self.rebinding_cmd = None;
         }
+        let text = "ENTER or a double click waits for the new key of an action, ESC leaves it as it \
+                    is. DEL takes its keys away. An action can have two keys: a new one moves the \
+                    old one to the last column.";
+        notes(ui, rt, form, &[([12.0, 312.0, 762.0, 34.0], text)]);
         drop(lines);
         self.kb_actions = actions;
     }
@@ -389,7 +395,7 @@ impl OptionsUi {
         o: &OptionsRenderCtx<'_>,
     ) -> bool {
         let tc = &form.tc;
-        let list = form.rect(LIST, [12.0, 12.0, 480.0, 258.0]);
+        let list = form.rect(LIST, [12.0, 12.0, 766.0, 258.0]);
         let id = ui.make_persistent_id(LIST);
         let hit = ui.interact(list, id, Sense::CLICK);
         let has_focus = tc.focus.is_some_and(|focus| {

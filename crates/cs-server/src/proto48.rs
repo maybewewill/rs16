@@ -2152,12 +2152,12 @@ fn apply_cli_options<G: GameDll>(server: &mut Server<G>, opts: &Options) {
     }
 }
 
-/// Binds the socket (and optional HTTP/WebSocket host) and runs `game` on `map`.
 /// Another number at every call: `RandomState` has fresh keys in every process.
 fn fresh_seed() -> u32 {
     std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 0_u8) as u32
 }
 
+/// Binds the socket (and optional HTTP/WebSocket host) and runs `game` on `map`.
 fn serve<G: GameDll + 'static>(
     opts: &Options,
     vfs: &Vfs,

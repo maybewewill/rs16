@@ -8,14 +8,31 @@
 
 use egui::{Event, Key, Modifiers};
 
+/// What ENTER does on a control that has the focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    /// It presses the button with the black frame.
+    Plain,
+    /// It presses the control. A `ToggleButton` never takes the black frame from another button,
+    /// even if its file calls it the default (`CanBeDefaultButton`, 0x10048960).
+    Toggle,
+    /// It presses the control, which has the black frame then (0x1003b1a0).
+    Button,
+}
+
+impl From<bool> for Control {
+    fn from(button: bool) -> Self {
+        if button { Self::Button } else { Self::Plain }
+    }
+}
+
 /// A control that can have the keyboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Stop {
     id: String,
     /// `tabPosition` of the layout file; controls without one are passed over.
     tab: i32,
-    /// ENTER presses the button that has the focus.
-    button: bool,
+    control: Control,
 }
 
 /// The controls of a page, or those of the window around it.
@@ -25,10 +42,6 @@ struct Group {
     current: Option<String>,
     /// The button ENTER presses while no other button has the focus.
     default: Option<String>,
-    /// A check box that is the default of its file. The page has it as its button from the start,
-    /// so nothing tells the window to take the black frame off its own one when the focus comes
-    /// here ("EnableSteamNetworkingCheck" of New game).
-    quiet: Option<String>,
 }
 
 impl Group {
@@ -58,7 +71,7 @@ impl Group {
     fn entered(&self) -> Option<&str> {
         let current = self.current.as_deref();
         let at = self.stops.iter().find(|s| Some(s.id.as_str()) == current);
-        at.filter(|s| s.button && self.quiet.as_ref() != Some(&s.id))
+        at.filter(|s| s.control == Control::Button)
             .map(|s| s.id.as_str())
             .or(self.default.as_deref())
     }
@@ -144,7 +157,6 @@ impl WindowFocus {
         self.tabs = (count, active);
         self.page_places = Places::Drawn;
         self.page.default = None;
-        self.page.quiet = None;
         self.frame_places = frame.to_vec();
         self.frame.default = frame.first().map(|(id, _)| (*id).to_string());
         self.listed = Default::default();
@@ -159,11 +171,6 @@ impl WindowFocus {
     pub fn page_layout(&mut self, places: Vec<(String, i32)>, default: Option<String>) {
         self.page_places = Places::File(places);
         self.page.default = default;
-    }
-
-    /// The check box that is the default of the page's file.
-    pub fn quiet_default(&mut self, id: Option<String>) {
-        self.page.quiet = id;
     }
 
     /// The window opens on this control of the page, even when it is off.
@@ -187,14 +194,15 @@ impl WindowFocus {
     }
 
     /// A control is drawn. Only those that are on are walked through.
-    pub fn stop(&mut self, id: &str, button: bool, enabled: bool) {
+    pub fn stop(&mut self, id: &str, control: impl Into<Control>, enabled: bool) {
         if !enabled {
             return;
         }
+        let control = control.into();
         let stop = |tab| Stop {
             id: id.into(),
             tab,
-            button,
+            control,
         };
         if let Some((_, tab)) = self.frame_places.iter().find(|(name, _)| *name == id) {
             self.listed.1.push(stop(*tab));
@@ -362,8 +370,9 @@ impl WindowFocus {
                     let stops = self.page.stops.iter().chain(&self.frame.stops);
                     stops.into_iter().any(|stop| stop.id == **id)
                 };
-                let quiet = self.page.quiet.as_deref().filter(|id| self.has(id));
-                let button = quiet.or(self.default_button());
+                let mut stops = self.page.stops.iter().chain(&self.frame.stops);
+                let toggle = stops.find(|s| s.control == Control::Toggle && self.has(&s.id));
+                let button = toggle.map(|s| s.id.as_str()).or(self.default_button());
                 self.pressed = button.filter(on).map(str::to_string);
                 self.held = (self.pressed.clone())
                     .filter(|id| self.at(id))
@@ -671,6 +680,37 @@ mod tests {
         focus.give_tab();
         press(&mut focus, &[Key::Enter]);
         assert!(focus.take_press("OK"));
+    }
+
+    /// Photos of Options: the check boxes of Video, Aim and Voice leave the black frame at "OK".
+    #[test]
+    fn a_check_box_takes_enter_and_leaves_the_frame() {
+        let ctx = egui::Context::default();
+        let mut focus = WindowFocus::default();
+        let mut picture = |key: Option<Key>| {
+            let events = key.into_iter().map(|key| Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+            ctx.begin_pass(egui::RawInput {
+                events: events.collect(),
+                ..Default::default()
+            });
+            focus.begin(&ctx, (2, 0), &[("OK", 1)]);
+            focus.stop("Windowed", Control::Toggle, true);
+            focus.stop("Test", true, true);
+            focus.stop("OK", true, true);
+            focus.end(&ctx);
+            ctx.end_pass().drop_without_applying_deltas();
+            let frame = focus.default_button().unwrap_or("").to_string();
+            (frame, focus.take_press("Windowed"), focus.take_press("OK"))
+        };
+        assert_eq!(picture(None), ("OK".into(), false, false));
+        assert_eq!(picture(Some(Key::Enter)), ("OK".into(), true, false));
+        assert_eq!(picture(Some(Key::Tab)).0, "Test");
     }
 
     #[test]

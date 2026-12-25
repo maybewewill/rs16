@@ -10,7 +10,7 @@ use super::border::{
     tracker_color,
 };
 use super::controls::{DISABLED_SHADOW, DISABLED_TEXT, TrackerCtx, paint_tracker_icon, whole};
-use super::focus::take_key;
+use super::focus::{Control, take_key};
 use super::runtime::VguiRuntime;
 
 /// How far a text stands from the edge of its label, or from the picture before it.
@@ -41,6 +41,7 @@ pub fn press_button(
     name: &str,
     rect: Rect,
     enabled: bool,
+    control: Control,
 ) -> Press {
     let id = ui.make_persistent_id(name);
     let sense = if enabled {
@@ -49,7 +50,7 @@ pub fn press_button(
         Sense::empty()
     };
     let mut response = ui.interact(rect, id, sense);
-    let keyboard = tc.keyboard(name, true, enabled);
+    let keyboard = tc.keyboard(name, control, enabled);
     let over = enabled && response.contains_pointer();
     let (pressed, released) = tc
         .ctx
@@ -181,6 +182,7 @@ pub fn draw_tracker_button_rect(
         default: default_btn,
         enabled,
         on: false,
+        control: Control::Button,
     };
     draw_button(ui, rt, tc, id_salt, rect, face, |ui, rt, inside, color| {
         let content = Content {
@@ -214,6 +216,7 @@ pub fn draw_tracker_toggle_button_rect(
         default: false,
         enabled: true,
         on: *on,
+        control: Control::Toggle,
     };
     let response = draw_button(ui, rt, tc, id_salt, rect, face, |ui, rt, inside, color| {
         let content = Content {
@@ -243,6 +246,7 @@ pub fn draw_tracker_icon_button_rect(
         default: false,
         enabled: true,
         on: false,
+        control: Control::Button,
     };
     draw_button(ui, rt, tc, id_salt, rect, face, |ui, rt, inside, _| {
         let Some(texture) = rt.ensure_texture(tc.ctx, tc.vfs, file) else {
@@ -261,6 +265,7 @@ struct ButtonFace {
     enabled: bool,
     /// It stays pressed in.
     on: bool,
+    control: Control,
 }
 
 /// The ground, the frames and the presses of a button. `content` gets the place inside its border
@@ -275,7 +280,7 @@ fn draw_button(
     content: impl FnOnce(&egui::Ui, &mut VguiRuntime, Rect, Color32),
 ) -> egui::Response {
     let r = whole(rect);
-    let press = press_button(ui, tc, id_salt, r, face.enabled);
+    let press = press_button(ui, tc, id_salt, r, face.enabled, face.control);
     let default = press.default || (face.default && tc.focus.is_none());
     // `Button::GetBorder` (0x1004f8e0).
     let border = if press.down || face.on {
@@ -391,7 +396,7 @@ fn press_choice(
     let has = tc.focus.is_some_and(|focus| focus.borrow().has(name)) && enabled;
     // Unlike a button it does not wait until the key is up again.
     let key = has && (take_key(tc.ctx, Key::Space) || take_key(tc.ctx, Key::Enter));
-    let press = press_button(ui, tc, name, rect, enabled);
+    let press = press_button(ui, tc, name, rect, enabled, Control::Toggle);
     (press.clicked() || key, press.has_focus)
 }
 

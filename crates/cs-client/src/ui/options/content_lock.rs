@@ -43,10 +43,10 @@ impl OptionsUi {
     /// What OK does with the passwords of the boxes. True when the lock has turned.
     fn turn_lock(&mut self, cvars: &mut CVarRegistry) -> bool {
         let [first, second] = &self.lock.typed;
-        self.lock.error = if first.is_empty() {
-            Some(("#GameUI_MustEnterPassword", "You must enter a password."))
-        } else if !self.content_locked && first != second {
+        self.lock.error = if !self.content_locked && first != second {
             Some(("#GameUI_PasswordsDontMatch", "The passwords do not match."))
+        } else if first.is_empty() {
+            Some(("#GameUI_MustEnterPassword", "You must enter a password."))
         } else if self.content_locked && *first != self.lock_password {
             Some(("#GameUI_IncorrectPassword", "The password is wrong."))
         } else {
@@ -167,6 +167,8 @@ mod tests {
         assert_eq!(press(&mut opts, "", ""), (false, error, true));
         let error = Some("#GameUI_PasswordsDontMatch");
         assert_eq!(press(&mut opts, "a", "b"), (false, error, true));
+        // The two are compared first (GameUI.dll 0x1001dae0).
+        assert_eq!(press(&mut opts, "", "b"), (false, error, true));
         assert_eq!(press(&mut opts, "a", "a"), (true, None, false));
         assert!(opts.content_locked);
         let error = Some("#GameUI_IncorrectPassword");

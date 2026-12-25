@@ -78,15 +78,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Who says no to a server's mod now sees its plain text, as in the original client. Before, there was neither the panel
   nor the text.
 - An idle server took 1 ms for every frame, most of it for a copy of the list of game files that the bots' settings made.
+  The copies share the list now.
 - The server browser has the windows of the original: the six pages with their columns, sorting, filters and menus, the
   server information with waiting for a free place, and adding a server by its address, which also looks at the usual
   ports. The map filter compares the beginning of the name. Pages with your own servers ask them each time they come up.
 - The windows for New Game, loading, errors, passwords, the player list, demos and quitting have the original's places,
   sizes, texts and keys.
+- New Game offers the game's own maps and starts with the settings saved in `settings.scr`.
+- A server that does not answer is asked four times, once every `cl_resend` seconds (6 by default), and then the
+  client gives up with "Failed to contact game server". It used to ask every second without an end.
 - The dedicated server keeps its frame rate. When Windows ended a sleep late, the next frame came too early for the
   rule of the original and was skipped, so a server at 100 frames made 71 to 79.
 - The updates of a few players are written without starting threads for them in every frame.
-  The copies share the list now.
 - Options opens with the cursor in the box of the player's name, `0` leaves a team or class menu open that has no Cancel button, buttons that cannot be pressed have sunken text, and the windows of the game menu use the original's icons.
 - Every message window a server sends opens (`/top15` of a plugin), not only the first, and holds 1535 characters like the original's. What was said before the HUD starts is gone, as there.
 - A mod the player allows late starts with what the server has already told it.

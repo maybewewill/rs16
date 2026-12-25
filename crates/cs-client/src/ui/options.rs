@@ -1,12 +1,13 @@
-//! The options of the menu (`COptionsDialog` of GameUI.dll): the seven pages of the original, the
-//! windows behind their buttons, and the page "Extras" with what the original does not have.
+//! The options of the menu (`COptionsDialog` of GameUI.dll) with the windows behind their buttons.
+//! The window works and looks like that of the original, but what stands on its pages is what this
+//! client can do.
 //!
 //! The controls of a dialog write into a [`Draft`]; the game gets it with OK and Apply.
 
 mod advanced;
 mod content_lock;
-mod extras;
 mod keyboard;
+mod own_pages;
 mod pages;
 
 use std::cell::RefCell;
@@ -18,6 +19,8 @@ use cs_cvar::CVarRegistry;
 use cs_vfs::Vfs;
 use egui::{Color32, Pos2, Rect, Sense, TextureHandle, Vec2};
 
+use pages::canvas;
+
 use crate::ui::SizedArea;
 use crate::ui::draft::Draft;
 use crate::ui::screens::menu_windows::{MenuWindow, has_keys};
@@ -26,6 +29,7 @@ use crate::ui::vgui_theme::VguiPalette;
 use crate::ui::vgui2::{
     PROPERTY_BUTTONS, PropertyPlaces, TAB_WIDTH, TrackerCtx, TrackerForm, VguiRuntime, WindowFocus,
     draw_property_sheet, draw_tracker_button_rect, draw_tracker_window, localized, moved_window,
+    property_tabs_width,
 };
 
 /// Render context for [`OptionsUi`].
@@ -70,7 +74,7 @@ const VIOLENCE_CVARS: [&str; 4] = [
 ];
 
 const VIDEO_BACKENDS: &[(&str, &str)] = &[
-    ("auto", "Auto / Best"),
+    ("auto", "Automatic"),
     ("vulkan", "Vulkan"),
     ("dx12", "Direct3D 12"),
     ("metal", "Metal"),
@@ -84,16 +88,16 @@ const ASPECT_NAMES: [(&str, &str); 2] = [
 ];
 
 const TEXTURE_STYLES: &[(&str, &str, &str)] = &[
-    ("GL_LINEAR_MIPMAP_LINEAR", "0", "OpenGL 1.6 Trilinear"),
-    ("GL_LINEAR", "0", "OpenGL Bilinear"),
-    ("GL_NEAREST", "1", "Software Retro Nearest"),
+    ("GL_LINEAR_MIPMAP_LINEAR", "0", "Trilinear, smooth"),
+    ("GL_LINEAR", "0", "Bilinear"),
+    ("GL_NEAREST", "1", "None, hard pixels"),
 ];
 
 const ASPECT_MODES: &[(&str, &str)] = &[
-    ("4:3_stretch", "Normal (4:3)"),
-    ("widescreen", "Widescreen (16:9)"),
-    ("16:10", "Widescreen (16:10)"),
-    ("4:3_bars", "Normal (4:3 Bars)"),
+    ("widescreen", "Fills the window"),
+    ("4:3_stretch", "4:3, stretched"),
+    ("4:3_bars", "4:3 with black bars"),
+    ("16:10", "16:10, stretched"),
 ];
 
 /// `(r_fsr, r_fsr_quality, display_label)` entries for Upscaling.
@@ -449,8 +453,10 @@ pub enum OptionsTab {
     Video,
     Voice,
     Lock,
-    /// The custom crosshair and radar, not in the original.
-    Extras,
+    /// These three are not in the original.
+    Crosshair,
+    Radar,
+    Hud,
 }
 
 impl OptionsTab {
@@ -463,80 +469,34 @@ impl OptionsTab {
             "keyboard" => Some(Self::Keyboard),
             "voice" => Some(Self::Voice),
             "content" | "lock" => Some(Self::Lock),
-            "extras" => Some(Self::Extras),
+            "crosshair" | "extras" => Some(Self::Crosshair),
+            "radar" => Some(Self::Radar),
+            "hud" => Some(Self::Hud),
             _ => None,
         }
     }
 }
 
-/// A page of the original.
-#[derive(Clone, Copy)]
-struct OptionsPage {
-    tab: OptionsTab,
-    token: &'static str,
-    name: &'static str,
-    file: &'static str,
-}
-
-const fn page(
-    tab: OptionsTab,
-    token: &'static str,
-    name: &'static str,
-    file: &'static str,
-) -> OptionsPage {
-    OptionsPage {
-        tab,
-        token,
-        name,
-        file,
-    }
-}
-
-/// In the order of their tabs.
-const PAGES: [OptionsPage; 7] = [
-    page(
+/// The pages with the names of their tabs, in this order.
+const PAGES: [(OptionsTab, &str, &str); 10] = [
+    (
         OptionsTab::Multiplayer,
         "#GameUI_Multiplayer",
         "Multiplayer",
-        "resource/OptionsSubMultiplayer.res",
     ),
-    page(
-        OptionsTab::Audio,
-        "#GameUI_Audio",
-        "Audio",
-        "resource/OptionsSubAudio.res",
-    ),
-    page(
-        OptionsTab::Video,
-        "#GameUI_Video",
-        "Video",
-        "resource/OptionsSubVideo.res",
-    ),
-    page(
-        OptionsTab::Mouse,
-        "#GameUI_Mouse",
-        "Aim",
-        "resource/OptionsSubMouse.res",
-    ),
-    page(
-        OptionsTab::Keyboard,
-        "#GameUI_Keyboard",
-        "Keyboard",
-        "resource/OptionsSubKeyboard.res",
-    ),
-    page(
-        OptionsTab::Voice,
-        "#GameUI_Voice",
-        "Voice",
-        "resource/OptionsSubVoice.res",
-    ),
-    page(
-        OptionsTab::Lock,
-        "#GameUI_Content",
-        "Content",
-        "resource/OptionsSubAdvanced.res",
-    ),
+    (OptionsTab::Audio, "#GameUI_Audio", "Audio"),
+    (OptionsTab::Video, "#GameUI_Video", "Video"),
+    (OptionsTab::Mouse, "#GameUI_Mouse", "Aim"),
+    (OptionsTab::Keyboard, "#GameUI_Keyboard", "Keyboard"),
+    (OptionsTab::Voice, "#GameUI_Voice", "Voice"),
+    (OptionsTab::Lock, "#GameUI_Content", "Content"),
+    (OptionsTab::Crosshair, "Crosshair", "Crosshair"),
+    (OptionsTab::Radar, "Radar", "Radar"),
+    (OptionsTab::Hud, "HUD", "HUD"),
 ];
+
+/// The size of the window at 720 lines. It is wider where the names of the tabs need it.
+const WINDOW: [f32; 2] = [800.0, 444.0];
 
 const DIALOG_FILES: [&str; 2] = [
     "resource/ContentControlDialog.res",
@@ -584,7 +544,10 @@ pub struct OptionsUi {
     initial_video: Option<(u32, u32, bool, usize)>,
     was_open: bool,
     draft: Option<Draft>,
-    extras: extras::ExtrasPage,
+    own: own_pages::OwnPages,
+    /// The page of the last picture.
+    shown: Option<OptionsTab>,
+    features: pages::Features,
     /// Where the open page stands.
     #[cfg(test)]
     page_min: Pos2,
@@ -799,7 +762,7 @@ impl OptionsUi {
 
     fn new_draft(&self, cvars: &CVarRegistry) -> Draft {
         let mut names: Vec<&str> = MANAGED_OPTION_CVARS.to_vec();
-        names.extend(extras::cvars());
+        names.extend(own_pages::cvars());
         if let Some(ref scr) = self.user_script {
             for opt in &scr.options {
                 names.push(opt.cvar.as_str());
@@ -940,8 +903,10 @@ impl OptionsUi {
         game: &mut CVarRegistry,
         o: &OptionsRenderCtx<'_>,
     ) {
-        if !self.open || self.tab != OptionsTab::Extras {
-            self.extras.close();
+        let shown = self.open.then_some(self.tab);
+        if self.shown != shown {
+            self.shown = shown;
+            self.own.close();
         }
         if !self.open {
             self.forget();
@@ -966,7 +931,7 @@ impl OptionsUi {
         }
         let cvars = &mut draft.cvars;
         if let Some(vfs) = o.vfs {
-            for file in PAGES.map(|page| page.file).into_iter().chain(DIALOG_FILES) {
+            for file in DIALOG_FILES {
                 runtime.load_res(vfs, file);
             }
         }
@@ -981,7 +946,8 @@ impl OptionsUi {
             scale: (screen.height() / 720.0).max(1.0),
             focus: Some(&focus),
         };
-        let active = PAGES.iter().position(|page| page.tab == self.tab);
+        let active = PAGES.iter().position(|(tab, ..)| *tab == self.tab);
+        let active = active.unwrap_or(0);
         {
             let mut focus = focus.borrow_mut();
             // The key that opened the dialog is not one for it.
@@ -996,11 +962,13 @@ impl OptionsUi {
             } else {
                 self.lock.open.then(|| &*self.lock.focus())
             });
-            // A page of Extras is none of the tabs.
-            let page = active.unwrap_or(PAGES.len() + self.extras.number_of_page());
-            focus.begin(ctx, (PAGES.len(), page), &PROPERTY_BUTTONS);
+            focus.begin(ctx, (PAGES.len(), active), &PROPERTY_BUTTONS);
         }
-        let size = Vec2::new(tc.t(522.0), tc.t(444.0));
+        let tabs = PAGES.map(|(_, token, name)| localized(o.loc, token, name));
+        let frame = 2.0 * tc.t(5.0);
+        let row = property_tabs_width(runtime, &tc, &tabs, TAB_WIDTH) + frame;
+        let wide = tc.t(WINDOW[0]).max(row).min(screen.width());
+        let size = Vec2::new(wide, tc.t(WINDOW[1]));
         let middle = screen.min + ((screen.size() - size) * 0.5).floor();
         let window = Rect::from_min_size(middle, size);
         let window = moved_window(screen, window, &mut self.drag_offset);
@@ -1017,35 +985,34 @@ impl OptionsUi {
                 self.drag_offset += events.dragged;
                 closed = events.closed;
                 let places = PropertyPlaces::new(runtime, &tc, window);
-                let tabs = PAGES.map(|page| localized(o.loc, page.token, page.name));
-                let sheet = places.sheet;
+                let (sheet, active) = (places.sheet, Some(active));
                 let sheet = draw_property_sheet(ui, runtime, &tc, sheet, &tabs, active, TAB_WIDTH);
                 let page = sheet.rect;
                 #[cfg(test)]
                 {
                     self.page_min = page.min;
                 }
-                if let Some(at) = active {
-                    let file = PAGES[at].file;
-                    let form = TrackerForm::new(runtime, &tc, o.loc, file, page);
-                    let (rt, form) = (&mut *runtime, &form);
-                    match self.tab {
-                        OptionsTab::Multiplayer => self.show_multiplayer(ui, rt, form, cvars, o),
-                        OptionsTab::Audio => self.show_audio(ui, rt, form, cvars, o),
-                        OptionsTab::Video => self.show_video(ui, rt, form, cvars, o),
-                        OptionsTab::Mouse => self.show_mouse(ui, rt, form, cvars),
-                        OptionsTab::Keyboard => self.show_keyboard(ui, rt, form, cvars, o),
-                        OptionsTab::Voice => self.show_voice(ui, rt, form, cvars, o),
-                        OptionsTab::Lock => self.show_content(ui, rt, form, cvars),
-                        OptionsTab::Extras => {}
+                let form = &TrackerForm::new(runtime, &tc, o.loc, "", page);
+                let rt = &mut *runtime;
+                match self.tab {
+                    OptionsTab::Multiplayer => self.show_multiplayer(ui, rt, form, cvars, o),
+                    OptionsTab::Audio => self.show_audio(ui, rt, form, cvars, o),
+                    OptionsTab::Video => self.show_video(ui, rt, form, cvars, o),
+                    OptionsTab::Mouse => self.show_mouse(ui, rt, form, cvars),
+                    OptionsTab::Keyboard => self.show_keyboard(ui, rt, form, cvars, o),
+                    OptionsTab::Voice => self.show_voice(ui, rt, form, cvars, o),
+                    OptionsTab::Lock => self.show_content(ui, rt, form, cvars),
+                    OptionsTab::Crosshair => {
+                        self.own.show_crosshair(&mut canvas(ui, rt, form), cvars);
                     }
-                } else {
-                    let machine = extras::Machine::new(self);
-                    let extras = &mut self.extras;
-                    extras.show(ui, runtime, &tc, cvars, page.min, &machine);
+                    OptionsTab::Radar => self.own.show_radar(&mut canvas(ui, rt, form), cvars),
+                    OptionsTab::Hud => {
+                        let touch = self.features.browser;
+                        self.own.show_hud(&mut canvas(ui, rt, form), cvars, touch);
+                    }
                 }
                 if let Some(at) = sheet.turned {
-                    self.turn_to(PAGES[at].tab, cvars);
+                    self.turn_to(PAGES[at].0, cvars);
                 }
 
                 for (i, (name, token)) in [
@@ -1063,31 +1030,11 @@ impl OptionsUi {
                     )
                     .clicked();
                 }
-                // The page the original does not have. Beside its tabs is no room for one more, and
-                // TAB passes its button.
-                let mouse_only = TrackerCtx { focus: None, ..tc };
-                let ok = places.button(2);
-                let at = Pos2::new(window.left() + tc.t(5.0), ok.top());
-                if draw_tracker_button_rect(
-                    ui,
-                    runtime,
-                    &mouse_only,
-                    "opt_extras",
-                    Rect::from_min_size(at, ok.size()),
-                    "Extras",
-                    TextAlignment::West,
-                    false,
-                    self.tab != OptionsTab::Extras,
-                )
-                .clicked()
-                {
-                    self.turn_to(OptionsTab::Extras, cvars);
-                }
             });
         focus.borrow_mut().end(ctx);
         let mut focus = focus.into_inner();
         if let Some(at) = focus.take_turn() {
-            self.turn_to(PAGES[at.min(PAGES.len() - 1)].tab, cvars);
+            self.turn_to(PAGES[at.min(PAGES.len() - 1)].0, cvars);
         }
         self.focus = focus;
 
@@ -1218,7 +1165,7 @@ impl OptionsUi {
     }
 }
 
-/// A place of the page Extras on the screen.
+/// A place of a page on the screen.
 fn dlg_subrect(origin: Pos2, tc: &TrackerCtx<'_>, [x, y, w, h]: [f32; 4]) -> Rect {
     let size = Vec2::new(tc.t(w), tc.t(h));
     Rect::from_min_size(origin + Vec2::new(tc.t(x), tc.t(y)), size)
@@ -1275,7 +1222,7 @@ fn egui_key_to_goldsrc(key: egui::Key) -> String {
     }
 }
 
-/// A line across the page Extras (`vgui2::Divider`, 0x10083e10).
+/// A line across a page (`vgui2::Divider`, 0x10083e10).
 fn paint_etched_divider(
     painter: &egui::Painter,
     origin: Pos2,
@@ -1807,8 +1754,8 @@ mod tests {
     #[test]
     fn the_keys_turn_the_pages_and_press_the_buttons() {
         let mut dialog = Dialog::new(OptionsTab::Audio);
-        // Past the three controls of the page and the three buttons to the tab.
-        for _ in 0..6 {
+        // Past the six controls of the page and the three buttons to the tab.
+        for _ in 0..9 {
             dialog.press(egui::Key::Tab);
         }
         dialog.press(egui::Key::ArrowRight);
@@ -1824,21 +1771,153 @@ mod tests {
     }
 
     #[test]
+    fn eight_keys_lead_to_the_crosshair() {
+        let mut dialog = Dialog::new(OptionsTab::Multiplayer);
+        dialog.press(egui::Key::ArrowUp);
+        for _ in 0..7 {
+            dialog.press(egui::Key::ArrowRight);
+        }
+        assert_eq!(dialog.opts.tab, OptionsTab::Crosshair);
+    }
+
+    /// What the original says about Miles, restarts and switches is not true here.
+    #[test]
+    fn no_sentence_comes_from_the_files_of_the_original() {
+        let pages = include_str!("options/pages.rs");
+        for token in [
+            "Miles",
+            "VideoRestart",
+            "ContentRestart",
+            "SpraypaintServerNote",
+            "ContentLockLabel",
+            "ReverseMouseLabel",
+            "MouseFilterLabel",
+            "AutoaimLabel",
+            "RawInputLabel",
+            "LowLatencyLabel",
+            "UseShaders\"",
+            "BoostMicrophone",
+            "VoiceTransmitVolume",
+        ] {
+            assert!(!pages.contains(&format!("#GameUI_{token}")), "{token}");
+        }
+        assert!(!pages.contains("Miles Sound System"));
+    }
+
+    #[test]
+    fn the_tabs_of_all_pages_fit_into_the_window() {
+        let mut dialog = Dialog::new(OptionsTab::Multiplayer);
+        let mut turned = vec![OptionsTab::Multiplayer];
+        // A click beside the window does nothing.
+        for x in (10..1280).step_by(20) {
+            dialog.click_page(x as f32, -10.0);
+            if turned.last() != Some(&dialog.opts.tab) {
+                turned.push(dialog.opts.tab);
+            }
+        }
+        assert_eq!(turned, PAGES.map(|(tab, ..)| tab));
+    }
+
+    #[test]
+    fn the_page_video_has_the_settings_of_the_picture() {
+        let mut dialog = Dialog::new(OptionsTab::Video);
+        let choose = |dialog: &mut Dialog, [_, [x, y, w, h]]: [[f32; 4]; 2], row: usize| {
+            dialog.click_page(x + w * 0.5, y + h * 0.4);
+            dialog.click_page(x + w * 0.3, y + h + 1.0 + 22.0 * row as f32 + 9.0);
+        };
+        let shown = |dialog: &mut Dialog, cvar: &str| {
+            let draft = dialog.opts.draft_mut().unwrap();
+            draft.get_str(cvar).to_string()
+        };
+        // A build without them does not show the lists.
+        dialog.opts.features.upscaling = false;
+        dialog.opts.features.rays = false;
+        choose(&mut dialog, pages::UPSCALING, 2);
+        choose(&mut dialog, pages::RAYS, 1);
+        assert_eq!(shown(&mut dialog, "r_fsr"), "0");
+        assert_eq!(shown(&mut dialog, "r_rtx"), "0");
+
+        dialog.opts.features.upscaling = true;
+        dialog.opts.features.rays = true;
+        choose(&mut dialog, pages::PICTURE, 2);
+        choose(&mut dialog, pages::TEXTURES, 2);
+        choose(&mut dialog, pages::UPSCALING, 2);
+        choose(&mut dialog, pages::RAYS, 1);
+        for (cvar, value) in [
+            ("vid_aspect_mode", "4:3_bars"),
+            ("gl_texturemode", "GL_NEAREST"),
+            ("r_prefertexturefiltering", "0"),
+            ("r_fsr", "1"),
+            ("r_fsr_quality", "1"),
+            ("r_rtx", "1"),
+            ("r_rtx_reflections", "0"),
+        ] {
+            assert_eq!(shown(&mut dialog, cvar), value, "{cvar}");
+        }
+
+        // Detail textures and the rays are off where the machine has none.
+        let [x, y, ..] = pages::DETAIL;
+        for on in ["0", "1"] {
+            let draft = dialog.opts.draft_mut().unwrap();
+            draft.set("r_detailtexturessupported", on);
+            dialog.click_page(x + 8.0, y + 12.0);
+            assert_eq!(shown(&mut dialog, "r_detailtextures"), on);
+        }
+        dialog.opts.set_rtx_capability(false, None);
+        choose(&mut dialog, pages::RAYS, 0);
+        assert_eq!(shown(&mut dialog, "r_rtx"), "1");
+    }
+
+    /// Volume of the suit, echo, zoom: the original has no control for them.
+    #[test]
+    fn the_settings_of_sound_and_aim_are_on_their_pages() {
+        for (tab, [x, y], cvar) in [
+            (OptionsTab::Audio, [400.0, 172.0], "suitvolume"),
+            (OptionsTab::Audio, [50.0, 276.0], "room_off"),
+            (OptionsTab::Mouse, [290.0, 308.0], "zoom_sensitivity_ratio"),
+            (
+                OptionsTab::Multiplayer,
+                [290.0, 224.0],
+                "cl_dynamiccrosshair",
+            ),
+        ] {
+            let mut dialog = Dialog::new(tab);
+            let before = dialog.cvars.get_f32(cvar);
+            dialog.click_page(x, y);
+            let after = dialog.opts.draft_mut().unwrap().get_f32(cvar);
+            assert!(after != before, "{cvar} {before} {after}");
+        }
+    }
+
+    #[test]
     fn every_option_has_a_control() {
         // What a page or a window sets by another control than one with its own name.
         let pages = include_str!("options/pages.rs");
-        let extras: Vec<&str> = extras::cvars().collect();
+        let own: Vec<&str> = own_pages::cvars().collect();
         let opts = OptionsUi::default();
         let advanced = opts.advanced_cvars();
         let video = ["r_refdll", "width", "height", "fullscreen"];
+        // The list "Texture filter" and those of FSR and ray tracing set more than one.
+        let lists = [
+            "gl_texturemode",
+            "r_software_mode",
+            "r_prefertexturefiltering",
+            "r_fsr",
+            "r_fsr_quality",
+            "r_rtx",
+            "r_rtx_shadows",
+            "r_rtx_reflections",
+            "r_rtx_gi",
+        ];
         // Without a control since the original has none for them.
         let none = ["cl_allowdownload"];
         for cvar in MANAGED_OPTION_CVARS {
             let there = pages.contains(&format!("\"{cvar}\""))
-                || extras.contains(cvar)
+                || own.contains(cvar)
                 || advanced.contains(cvar)
                 || video.contains(cvar)
                 || VIOLENCE_CVARS.contains(cvar)
+                || lists.contains(cvar)
                 || none.contains(cvar)
                 || [LOOPBACK_CVAR, LOW_LATENCY_CVAR].contains(cvar);
             assert!(there, "{cvar}");

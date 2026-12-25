@@ -7,7 +7,7 @@
 //!    (`"п"`, `"и"`, `"щ"`, `"ё"`, `"е"`, `"а"`, `"р"`, `"н"`).
 //! 2. `ConsoleUi` opens in `cs-web`, typing `"cl_b"` populates live `m_pCompletionList`
 //!    suggestions, and `Tab` cycles & completes `"cl_bob"` through `WebEguiBridge` -> `egui::RawInput`.
-//! 3. All VGUI2 screens (`MainMenuUi`, `New Game` Bots tab, `ServerBrowser`, `OptionsUi` all 7 tabs,
+//! 3. All VGUI2 screens (`MainMenuUi`, `New Game` Bots tab, `ServerBrowser`, `OptionsUi` all tabs,
 //!    `BuyClassTeamMenuUi`, `MotdVguiUi`, `SpectatorVguiUi`, `CommandMenuUi`, `PlayerListDialogUi`,
 //!    `DemoPlayerUi`, `show_scoreboard_vgui`) mount & render cleanly in `cs-web`, and
 //!    `write_config_cfg()` persists custom binds + archive CVars across reload (`ConfigStorage`),
@@ -425,7 +425,7 @@ fn all_vgui2_screens_render_cleanly_and_config_cfg_persists_across_reload() {
     st.menu_ui.find_servers_open = false;
     st.menu_ui.visible = false;
 
-    // 2. OptionsUi (all 7 tabs!)
+    // 2. OptionsUi (all tabs!)
     st.menu_ui.visible = true;
     st.options_ui.open = true;
     for (idx, tab) in [
@@ -436,6 +436,9 @@ fn all_vgui2_screens_render_cleanly_and_config_cfg_persists_across_reload() {
         OptionsTab::Video,
         OptionsTab::Voice,
         OptionsTab::Lock,
+        OptionsTab::Crosshair,
+        OptionsTab::Radar,
+        OptionsTab::Hud,
     ]
     .into_iter()
     .enumerate()

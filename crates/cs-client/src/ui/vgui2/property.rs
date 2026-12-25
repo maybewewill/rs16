@@ -146,6 +146,22 @@ impl SheetPage {
     }
 }
 
+fn tab_width(rt: &mut VguiRuntime, tc: &TrackerCtx<'_>, title: &str, least: f32) -> f32 {
+    (rt.tracker_text_width(tc, "Default", title) + tc.t(6.0) + tc.t(10.0)).max(tc.t(least))
+}
+
+/// How wide the row of these tabs is.
+pub fn property_tabs_width(
+    rt: &mut VguiRuntime,
+    tc: &TrackerCtx<'_>,
+    tabs: &[String],
+    least: f32,
+) -> f32 {
+    let tabs = tabs.iter();
+    tabs.map(|title| tab_width(rt, tc, title, least) + 1.0)
+        .sum()
+}
+
 /// Draws the tabs and the frame of the open page (0x10086ac0, 0x10072090). A tab is at least
 /// `least` wide.
 pub fn draw_property_sheet(
@@ -166,16 +182,17 @@ pub fn draw_property_sheet(
     let has_focus = tc.focus.is_some_and(|focus| focus.borrow().tab_has());
     for (i, title) in tabs.iter().enumerate() {
         let open = active == Some(i);
-        let wide =
-            (rt.tracker_text_width(tc, "Default", title) + tc.t(6.0) + tc.t(10.0)).max(tc.t(least));
+        let wide = tab_width(rt, tc, title, least);
         let (top, tall) = if open { (2.0, 27.0) } else { (4.0, 25.0) };
         let tab = whole(Rect::from_min_size(
             Pos2::new(left, sheet.top() + tc.t(top)),
             Vec2::new(wide, tc.t(tall)),
         ));
         let id = ui.make_persistent_id(("tab", i));
+        // egui knows what is under the pointer from the picture before: the tab has to be in each.
+        let over = ui.interact(tab, id, Sense::CLICK).contains_pointer();
         // The page turns when the button goes down (0x10086800).
-        if pressed && ui.interact(tab, id, Sense::CLICK).contains_pointer() {
+        if pressed && over {
             turned = Some(i);
             if let Some(focus) = tc.focus {
                 focus.borrow_mut().give_tab();

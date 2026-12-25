@@ -754,8 +754,8 @@ mod tests {
         assert_eq!(shown(&again), ["Zo's Server", "7", "20.5", "2"]);
     }
 
-    /// The check box of the page is the default of its file: the original leaves the black frame at
-    /// "Start" while it has the focus, and SPACE and ENTER are its own keys.
+    /// The file calls the check box the default, too, but it leaves the black frame at "Start"
+    /// while it has the focus. SPACE and ENTER are its own keys.
     #[test]
     fn the_check_box_of_the_server_leaves_the_frame_at_start() {
         let page = r#""page.res"
