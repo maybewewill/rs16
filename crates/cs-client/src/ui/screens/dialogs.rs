@@ -15,8 +15,8 @@ use super::menu_windows::{MenuWindow, has_keys};
 use crate::ui::vgui_theme::VguiPalette;
 use crate::ui::vgui2::controls::draw_vgui_progress_bar;
 use crate::ui::vgui2::{
-    DialogLook, DialogState, MessageTexts, TrackerCtx, TrackerForm, TrackerListView, VguiRuntime,
-    WindowParts, draw_tracker_list_view, draw_tracker_slider_rect, localized,
+    DialogLook, DialogState, MessageTexts, TrackerColumn, TrackerCtx, TrackerForm, TrackerListView,
+    VguiRuntime, WindowParts, draw_tracker_list_view, draw_tracker_slider_rect, localized,
 };
 
 fn dialog_tracker_ctx<'a>(ctx: &'a egui::Context, d: &'a DialogRenderCtx<'a>) -> TrackerCtx<'a> {
@@ -91,6 +91,7 @@ impl LoadingDialogUi {
             title: &title,
             icon: d.steam_icon,
             size: window_size(runtime, &tc, file, size),
+            over: None,
             parts: WindowParts {
                 close: false,
                 grip: false,
@@ -366,6 +367,7 @@ impl PlayerListDialogUi {
             title: &title,
             icon: d.steam_icon,
             size: window_size(runtime, &tc, PLAYER_LIST_RES, [467.0, 388.0]),
+            over: None,
             parts: WindowParts {
                 close: true,
                 grip: true,
@@ -383,11 +385,12 @@ impl PlayerListDialogUi {
                 "#GameUI_NoOtherPlayersInGame",
                 "There are no other players in the game.",
             );
-            let list = TrackerListView {
-                columns: &[(name.as_str(), 128.0), (props.as_str(), 80.0)],
-                rows: &self.rows,
-                empty_text: &empty,
-            };
+            let columns = [
+                TrackerColumn::new(&name, 128.0),
+                TrackerColumn::new(&props, 80.0),
+            ];
+            let mut list = TrackerListView::new(&columns, &self.rows);
+            list.empty_text = &empty;
             let place = form.rect("PlayerList", [28.0, 38.0, 410.0, 279.0]);
             let before = self.selected_row;
             let row = &mut self.selected_row;
@@ -584,6 +587,7 @@ impl DemoPlayerUi {
             title: &title,
             icon: d.steam_icon,
             size: Vec2::new(tc.t(464.0), tc.t(96.0)),
+            over: None,
             parts: WindowParts {
                 close: true,
                 grip: false,
@@ -667,6 +671,7 @@ impl DemoPlayerUi {
             title: &title,
             icon: d.steam_icon,
             size: Vec2::new(tc.t(278.0), tc.t(380.0)),
+            over: None,
             parts: WindowParts {
                 close: true,
                 grip: false,
@@ -680,13 +685,11 @@ impl DemoPlayerUi {
             .file_window
             .show(runtime, &tc, &look, |ui, rt, tc, window| {
                 let form = TrackerForm::new(rt, tc, d.loc, DEMO_PLAYER_FILE_RES, window);
-                let list = TrackerListView {
-                    columns: &[(column.as_str(), 80.0)],
-                    rows: &rows,
-                    empty_text: "",
-                };
+                let columns = [TrackerColumn::new(&column, 80.0)];
+                let list = TrackerListView::new(&columns, &rows);
                 let place = form.rect("DemoList", [10.0, 32.0, 258.0, 306.0]);
-                load = draw_tracker_list_view(ui, rt, tc, "DemoList", place, &list, row).is_some();
+                let list = draw_tracker_list_view(ui, rt, tc, "DemoList", place, &list, row);
+                load = list.opened.is_some();
                 let at = [136.0, 346.0, 64.0, 24.0];
                 load |= form.button(ui, rt, "LoadButton", "#GameUI_Load", at, true);
                 let at = [204.0, 346.0, 64.0, 24.0];
@@ -755,6 +758,7 @@ impl ServerPasswordUi {
             title: &title,
             icon: d.steam_icon,
             size: window_size(runtime, &tc, SERVER_PASSWORD_RES, [290.0, 176.0]),
+            over: None,
             parts: WindowParts {
                 close: true,
                 grip: false,
@@ -830,6 +834,7 @@ impl DisconnectErrorDialog {
             title: &self.title,
             icon: d.steam_icon,
             size: window_size(runtime, &tc, LOADING_ERROR_RES, [380.0, 136.0]),
+            over: None,
             parts: WindowParts {
                 close: false,
                 grip: false,

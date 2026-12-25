@@ -694,6 +694,8 @@ struct Phase13Runtime {
     replays_enabled: bool,
     stats: MatchStatsTracker,
     players: HashMap<u8, TrackedPlayerMeta>,
+    /// When the statistics and the replay are told about all players again.
+    next_player_sync: f64,
     started_at: f64,
     round_started_at: f64,
     game_port: u16,
@@ -735,6 +737,7 @@ impl Phase13Runtime {
             replays_enabled: replay_rounds > 0,
             stats: MatchStatsTracker::new(map_name),
             players: HashMap::new(),
+            next_player_sync: 0.0,
             started_at,
             round_started_at: started_at,
             game_port,
@@ -854,22 +857,35 @@ impl Phase13Runtime {
         self.replays.mark_signon_complete(now);
     }
 
-    fn sync_players_from_server<G: GameDll>(&mut self, server: &Server<G>) {
-        let infos = server.client_infos();
-        for info in &infos {
+    /// Tells the statistics and the replay who plays: at once when somebody is new, has another
+    /// name or team, otherwise four times a second.
+    fn sync_players_from_server<G: GameDll>(&mut self, server: &Server<G>, now: f64) {
+        let known = |(slot, name, is_bot): (u8, &str, bool)| {
+            let entry = self.players.get(&slot);
+            entry.is_some_and(|e| e.name == name && e.is_bot == is_bot)
+        };
+        // The second case is a clock that was set back.
+        let due = now >= self.next_player_sync || now + 0.25 < self.next_player_sync;
+        if !due && server.client_names().all(known) {
+            return;
+        }
+        self.next_player_sync = now + 0.25;
+        for (slot, name, is_bot) in server.client_names() {
             let entry = self
                 .players
-                .entry(info.slot)
+                .entry(slot)
                 .or_insert_with(|| TrackedPlayerMeta {
-                    name: info.name.clone(),
+                    name: String::new(),
                     team: TeamSide::Unassigned,
                     frags: 0,
                     deaths: 0,
-                    is_bot: info.is_bot,
+                    is_bot,
                 });
-            entry.name = info.name.clone();
-            entry.is_bot = info.is_bot;
-            let key = format!("slot:{}", info.slot);
+            if entry.name != name {
+                entry.name = name.to_string();
+            }
+            entry.is_bot = is_bot;
+            let key = format!("slot:{slot}");
             self.stats
                 .register_player(&key, &entry.name, entry.team, entry.is_bot);
             let team_id = match entry.team {
@@ -879,7 +895,7 @@ impl Phase13Runtime {
                 TeamSide::Unassigned => 0,
             };
             self.replays
-                .set_timeline_player(info.slot + 1, &entry.name, team_id, entry.is_bot);
+                .set_timeline_player(slot + 1, &entry.name, team_id, entry.is_bot);
         }
     }
 
@@ -941,7 +957,7 @@ impl Phase13Runtime {
 
     fn step_from_server<G: GameDll>(&mut self, server: &mut Server<G>, now: f64) {
         self.lobbies.expire_stale(now);
-        self.sync_players_from_server(server);
+        self.sync_players_from_server(server, now);
         let max_clients = server.config().max_clients;
         let mut deathmsgs_seen: Vec<(u8, u8)> = Vec::new();
         let mut bomb_planted_seen = false;
@@ -967,6 +983,7 @@ impl Phase13Runtime {
                                 };
                                 if let Some(entry) = self.players.get_mut(&slot0) {
                                     entry.team = team;
+                                    self.next_player_sync = 0.0;
                                     let tid = match team {
                                         TeamSide::Terrorist => 1,
                                         TeamSide::CounterTerrorist => 2,
@@ -1056,6 +1073,7 @@ impl Phase13Runtime {
         for ev in server.take_stat_events() {
             match ev {
                 GameStatEvent::RoundStart { round_number } => {
+                    self.next_player_sync = 0.0;
                     if self.replays_enabled && self.replays.is_recording() {
                         let (ct, t) = self.stats.scores();
                         let _ = self.replays.finish_round(
@@ -1269,10 +1287,11 @@ impl Phase13Runtime {
             }
 
             // Detect per-frame player firearm shots via animtime/button transition and sample at 10 Hz.
+            let sample_due = self.replays.timeline_sample_due(now);
             let mut samples = Vec::new();
-            for info in server.client_infos() {
-                let slot_idx = usize::from(info.slot);
-                let Some((_, edict)) = server.edicts().by_index(u16::from(info.slot) + 1) else {
+            for (slot, _, _) in server.client_names() {
+                let slot_idx = usize::from(slot);
+                let Some((_, edict)) = server.edicts().by_index(u16::from(slot) + 1) else {
                     continue;
                 };
                 let v = &edict.vars;
@@ -1293,7 +1312,7 @@ impl Phase13Runtime {
                     let to = self.trace_shot_end(eye, v.v_angle);
                     self.last_shot_at[slot_idx] = now;
                     self.replays
-                        .record_timeline_shot(now, info.slot + 1, eye, to, weapon_id);
+                        .record_timeline_shot(now, slot + 1, eye, to, weapon_id);
                 }
                 if slot_idx < 32 {
                     self.prev_animtime[slot_idx] = v.animtime;
@@ -1301,7 +1320,10 @@ impl Phase13Runtime {
                         self.flashed_alpha[slot_idx] = 0;
                     }
                 }
-                let team = self.players.get(&info.slot).map_or(0, |m| match m.team {
+                if !sample_due {
+                    continue;
+                }
+                let team = self.players.get(&slot).map_or(0, |m| match m.team {
                     TeamSide::Terrorist => 1,
                     TeamSide::CounterTerrorist => 2,
                     TeamSide::Spectator => 3,
@@ -1314,7 +1336,7 @@ impl Phase13Runtime {
                     0
                 };
                 samples.push(TimelinePlayerSample {
-                    slot: info.slot + 1,
+                    slot: slot + 1,
                     team,
                     alive,
                     hp: if alive { v.health.round() as i32 } else { 0 },
@@ -4070,6 +4092,86 @@ def on_hang(player, args):
         assert_eq!(FramePacer::margin(0.0006, Some(2)), 0.004);
         assert_eq!(FramePacer::margin(0.0006, Some(3)), f64::INFINITY);
         assert!((0.016..=0.020).contains(&FramePacer::margin(0.0146, None)));
+    }
+
+    #[test]
+    fn statistics_know_a_new_player_a_name_and_a_team_at_once() {
+        use cs_assets::bsp::Entity;
+        use cs_clientcore::connection::{ConnState, Connection, ConnectionConfig};
+        use cs_proto48::crypto::md5_hex;
+        // A team without a place to start is full.
+        let start = Entity {
+            properties: vec![
+                ("classname".into(), "info_player_start".into()),
+                ("origin".into(), "0 0 64".into()),
+            ],
+        };
+        let mut server = Server::new(
+            ServerConfig::default(),
+            ServerMap::stub_with_entities("de_dust2", vec![start]),
+            CsGame::new(),
+            DeltaRegistry::cs16_default(),
+            CVarRegistry::new_with_defaults(),
+        );
+        let mut runtime = Phase13Runtime::new("de_dust2", 4, 0.0, 27015, None, vec![], None);
+        runtime.begin_round_recording(&mut server, 0.0);
+        let mut hub = cs_transport::LoopbackHub::new();
+        let config = ConnectionConfig::new("Alice", 76_561_197_960_265_810, &md5_hex(b"alice"));
+        let mut alice = Connection::new(hub.connect(), PeerAddr::Loopback(0), config);
+        alice.connect();
+        let mut now = 0.0;
+        let mut until =
+            |what: &str, alice: &mut Connection<_>, done: &dyn Fn(&Phase13Runtime) -> bool| {
+                for frames in 0..400 {
+                    if done(&runtime) {
+                        return (frames, now);
+                    }
+                    now += 0.01;
+                    alice.pump(now);
+                    server.frame(&mut hub, now);
+                    runtime.step_from_server(&mut server, now);
+                }
+                panic!("waited four seconds for {what}");
+            };
+        let name_is = |runtime: &Phase13Runtime, name: &str| {
+            runtime
+                .stats
+                .player("slot:0")
+                .is_some_and(|p| p.name == name)
+        };
+        until("the player", &mut alice, &|r| name_is(r, "Alice"));
+        for _ in 0..300 {
+            if alice.state() != &ConnState::InGame {
+                let seen = std::cell::Cell::new(false);
+                until("a frame", &mut alice, &|_| seen.replace(true));
+            }
+        }
+        assert_eq!(alice.state(), &ConnState::InGame);
+
+        alice.send_stringcmd("jointeam 2");
+        alice.send_stringcmd("joinclass 1");
+        until("the team", &mut alice, &|r| {
+            r.players[&0].team == TeamSide::CounterTerrorist
+        });
+        let in_team = |r: &Phase13Runtime| {
+            let player = r.stats.player("slot:0").unwrap();
+            player.team == TeamSide::CounterTerrorist
+        };
+        assert!(until("the team in the statistics", &mut alice, &in_team).0 <= 1);
+
+        // A dead player gets a new name with the next life.
+        for _ in 0..100 {
+            let seen = std::cell::Cell::new(false);
+            until("a life", &mut alice, &|_| seen.replace(true));
+        }
+        alice.send_stringcmd("setinfo name Anna");
+        let (_, at) = until("the new name", &mut alice, &|r| {
+            r.players[&0].name == "Anna"
+        });
+        assert_eq!(
+            until("its statistics", &mut alice, &|r| name_is(r, "Anna")),
+            (0, at)
+        );
     }
 
     #[test]

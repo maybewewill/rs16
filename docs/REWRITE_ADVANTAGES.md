@@ -23,7 +23,7 @@ about the inside.
 ## Server
 
 - One program file without DLLs. It contains the engine, the game, the bots, the web admin page and the plugin host.
-- The updates of four and more players are packed on several threads. The result does not depend on their number.
+- The updates of sixteen and more players are packed on several threads. The result does not depend on their number.
 - Players come over UDP like in the original, or from the browser over WebSocket and WebTransport.
 
 ## Plugins

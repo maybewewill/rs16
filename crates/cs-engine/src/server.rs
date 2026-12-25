@@ -852,20 +852,19 @@ impl<G: GameDll> Server<G> {
         // the clients with their first command of the next one.
         let current = self
             .frame_movevars
-            .get_or_insert_with(|| move_vars(&self.cvars, &self.map.entities))
-            .clone();
+            .get_or_insert_with(|| move_vars(&self.cvars, &self.map.entities));
         let Some(client) = self.clients.get_mut(usize::from(slot)) else {
             return;
         };
-        if !client.state.is_in_game() || client.movevars.as_ref() == Some(&current) {
+        if !client.state.is_in_game() || client.movevars.as_ref() == Some(current) {
             return;
         }
         if client.movevars.is_some() {
             let mut w = MsgWriter::new();
-            write_svc_newmovevars(&mut w, &current);
+            write_svc_newmovevars(&mut w, current);
             client.chan.write_reliable(w.as_slice());
         }
-        client.movevars = Some(current);
+        client.movevars = Some(current.clone());
     }
 
     pub fn config(&self) -> &ServerConfig {
@@ -1057,6 +1056,18 @@ impl<G: GameDll> Server<G> {
 
     pub fn cvar_i32(&self, name: &str) -> i32 {
         self.cvars.get_i32(name)
+    }
+
+    /// Slot, name and whether it is a bot, of everyone connected. Copies nothing, for callers that
+    /// look every frame.
+    pub fn client_names(&self) -> impl Iterator<Item = (u8, &str, bool)> {
+        let clients = self.clients.iter().zip(&self.views).enumerate();
+        clients
+            .filter(|(_, (client, _))| !client.is_free())
+            .map(|(slot, (client, view))| {
+                let name = view.userinfo.get("name").unwrap_or("");
+                (slot as u8, name, client.fake)
+            })
     }
 
     /// Returns snapshots of all currently connected clients and bots.

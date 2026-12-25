@@ -1,15 +1,15 @@
 //! A window or a page of the menu as its layout file has it.
 
 use cs_assets::scheme::LocalizationTable;
-use cs_assets::vgui_res::{TextAlignment, VguiControlSpec, VguiResDocument};
+use cs_assets::vgui_res::{AutoResize, PinCorner, TextAlignment, VguiControlSpec, VguiResDocument};
 use egui::{Color32, Pos2, Rect, Vec2};
 
 use super::border::{TrackerBorder, paint_tracker_border};
 use super::button::{
     draw_tracker_button_rect, draw_tracker_check_button_rect, draw_tracker_icon_button_rect,
-    draw_tracker_radio_button_rect,
+    draw_tracker_radio_button_rect, draw_tracker_toggle_button_rect,
 };
-use super::combo::draw_tracker_combo_box_with_rows;
+use super::combo::{ComboRows, draw_tracker_combo_box_with_rows};
 use super::controls::{TrackerCtx, draw_tracker_text_entry_rect, paint_tracker_label_rect};
 use super::runtime::VguiRuntime;
 use super::slider::draw_tracker_slider_rect;
@@ -32,13 +32,8 @@ pub struct TrackerForm<'a> {
     doc: Option<VguiResDocument>,
     /// The window or the page.
     area: Rect,
-}
-
-/// The rows of a combo box.
-pub struct ComboRows<'a> {
-    pub items: &'a [String],
-    /// How many of them its list shows at once.
-    pub page: usize,
+    /// How much larger it is than its layout file has it.
+    grown: Vec2,
 }
 
 impl<'a> TrackerForm<'a> {
@@ -62,7 +57,15 @@ impl<'a> TrackerForm<'a> {
             loc,
             doc,
             area,
+            grown: Vec2::ZERO,
         }
+    }
+
+    /// The form of a window or a page that its layout file has with this size, but the player may
+    /// make larger. Its controls keep to their corners.
+    pub fn grown_from(mut self, [w, h]: [f32; 2]) -> Self {
+        self.grown = self.area.size() - Vec2::new(self.tc.t(w), self.tc.t(h));
+        self
     }
 
     fn spec(&self, field: &str) -> Option<&VguiControlSpec> {
@@ -94,7 +97,26 @@ impl<'a> TrackerForm<'a> {
             spec.tall.resolve_size(0.0, size.y, 1.0),
             or[3],
         );
-        self.at([x, y, w, h])
+        self.follow(spec, self.at([x, y, w, h]))
+    }
+
+    /// `Panel::OnSizeChanged` for a control that keeps to a corner or grows with its parent.
+    fn follow(&self, spec: &VguiControlSpec, place: Rect) -> Rect {
+        let Vec2 { x, y } = self.grown;
+        let (right, down) = match spec.pin_corner {
+            PinCorner::TopLeft => (0.0, 0.0),
+            PinCorner::TopRight => (x, 0.0),
+            PinCorner::BottomLeft => (0.0, y),
+            PinCorner::BottomRight => (x, y),
+        };
+        let (wider, taller) = match spec.auto_resize {
+            AutoResize::None => (0.0, 0.0),
+            AutoResize::Right => (x, 0.0),
+            AutoResize::Down => (0.0, y),
+            AutoResize::DownAndRight => (x, y),
+        };
+        let place = place.translate(Vec2::new(right, down));
+        Rect::from_min_size(place.min, place.size() + Vec2::new(wider, taller))
     }
 
     /// The text of a control. `token` is for a file that has none.
@@ -207,9 +229,7 @@ impl<'a> TrackerForm<'a> {
         selected: &mut usize,
     ) -> bool {
         let rect = self.rect(field, or);
-        draw_tracker_combo_box_with_rows(
-            ui, rt, &self.tc, field, rect, rows.items, selected, true, rows.page,
-        )
+        draw_tracker_combo_box_with_rows(ui, rt, &self.tc, field, rect, rows, selected)
     }
 
     /// A slider with the texts of the file below its ends, or with its range.
@@ -279,6 +299,22 @@ impl<'a> TrackerForm<'a> {
         let rect = self.rect(field, or);
         draw_tracker_button_rect(ui, rt, &self.tc, field, rect, text, align, false, enabled)
             .clicked()
+    }
+
+    /// A button that stays pressed in.
+    pub fn toggle(
+        &self,
+        ui: &mut egui::Ui,
+        rt: &mut VguiRuntime,
+        field: &str,
+        token: &str,
+        or: [f32; 4],
+        on: &mut bool,
+    ) -> bool {
+        let text = self.text(field, token);
+        let align = (self.spec(field)).map_or(TextAlignment::West, |s| s.text_alignment);
+        let rect = self.rect(field, or);
+        draw_tracker_toggle_button_rect(ui, rt, &self.tc, field, rect, on, &text, align)
     }
 
     /// A button with a picture instead of a text.

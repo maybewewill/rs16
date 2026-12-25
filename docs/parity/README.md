@@ -1,6 +1,6 @@
 # Parity Ledger
 
-These numbers count manually assigned statuses. They cannot tell you how closely a match feels like Steam CS 1.6. See the [Build 10210 audit (RU)](../PARITY_HONEST_ASSESSMENT.md) for measured results, failures and untested scenarios.
+These numbers count manually assigned statuses. They cannot tell you how closely a match feels like Steam CS 1.6. See the [comparison with the original](../COMPARISON.md) for measured results and what still differs.
 
 `weights.toml` assigns category weights summing to 100 across all 15 categories (`wire`, `usermsg`, `delta`, `tempents`, `entities`, `weapons`, `movement`, `cvars`, `render`, `sound`, `ui`, `engine`, `bots`, `web`, `mods`). Each `<category>.toml` lists `[[item]]` entries with `id`, `status`, and optional `evidence`.
 

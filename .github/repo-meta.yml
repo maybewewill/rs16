@@ -1,4 +1,4 @@
-description: "Counter-Strike 1.6 & GoldSrc Protocol 48 rewritten in 100% Safe Rust (#![forbid(unsafe_code)]) — native & WebGPU/WASM PWA, retail hl.exe/hlds.exe compatible, 5-language sandboxed modding (Rust/C++/Go/Python/AMXX)."
+description: "Counter-Strike 1.6 rewritten in Rust and compared with the original picture by picture: game client, dedicated server, bots and plugins. Works with original clients and servers. Needs your own copy of the game."
 homepage: "https://maybewewill.github.io/cs16-rs/"
 topics:
   - rust

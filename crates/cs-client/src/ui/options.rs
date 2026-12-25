@@ -24,7 +24,7 @@ use crate::ui::screens::menu_windows::{MenuWindow, has_keys};
 pub use crate::ui::script_list::{render_scr_options, render_scr_options_tracker};
 use crate::ui::vgui_theme::VguiPalette;
 use crate::ui::vgui2::{
-    PROPERTY_BUTTONS, PropertyPlaces, TrackerCtx, TrackerForm, VguiRuntime, WindowFocus,
+    PROPERTY_BUTTONS, PropertyPlaces, TAB_WIDTH, TrackerCtx, TrackerForm, VguiRuntime, WindowFocus,
     draw_property_sheet, draw_tracker_button_rect, draw_tracker_window, localized, moved_window,
 };
 
@@ -1018,8 +1018,9 @@ impl OptionsUi {
                 closed = events.closed;
                 let places = PropertyPlaces::new(runtime, &tc, window);
                 let tabs = PAGES.map(|page| localized(o.loc, page.token, page.name));
-                let (page, turned) =
-                    draw_property_sheet(ui, runtime, &tc, places.sheet, &tabs, active);
+                let sheet = places.sheet;
+                let sheet = draw_property_sheet(ui, runtime, &tc, sheet, &tabs, active, TAB_WIDTH);
+                let page = sheet.rect;
                 #[cfg(test)]
                 {
                     self.page_min = page.min;
@@ -1043,7 +1044,7 @@ impl OptionsUi {
                     let extras = &mut self.extras;
                     extras.show(ui, runtime, &tc, cvars, page.min, &machine);
                 }
-                if let Some(at) = turned {
+                if let Some(at) = sheet.turned {
                     self.turn_to(PAGES[at].tab, cvars);
                 }
 

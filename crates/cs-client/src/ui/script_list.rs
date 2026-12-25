@@ -11,7 +11,7 @@ use egui::{Pos2, Rect, Sense, Vec2};
 
 use crate::ui::vgui_theme::VguiPalette;
 use crate::ui::vgui2::{
-    ScrollRange, TrackerBorder, TrackerCtx, VguiRuntime, draw_tracker_check_button_rect,
+    ComboRows, ScrollRange, TrackerBorder, TrackerCtx, VguiRuntime, draw_tracker_check_button_rect,
     draw_tracker_combo_box_with_rows, draw_tracker_scroll_bar_by, draw_tracker_text_entry_rect,
     localized, paint_tracker_border, paint_tracker_label_rect, tracker_border_inside,
     wheel_notches,
@@ -87,10 +87,8 @@ fn show_option(
                 tc,
                 cvar,
                 row.control,
-                &names,
+                &ComboRows::new(&names, 5),
                 &mut at,
-                true,
-                5,
             ) {
                 cvars.set(cvar, items[at].1.clone());
             }

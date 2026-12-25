@@ -102,10 +102,10 @@ pub(crate) struct EncodedEntity {
     record: Arc<DeltaRecord>,
 }
 
-/// Minimum due active clients in one server frame before Stage-2 delta compression and `NetChan`
-/// framing fans out across scoped worker threads.
+/// How many clients a worker thread gets at least in Stage 2. One client takes about 20
+/// microseconds, less than starting a thread, so fewer than two shares stay on this thread.
 #[cfg(not(target_arch = "wasm32"))]
-const PARALLEL_SNAPSHOT_MIN_CLIENTS: usize = 4;
+const CLIENTS_PER_WORKER: usize = 8;
 
 /// Precomputed Stage-1 entity delta operations when the game DLL provides conditional encoders
 /// (`GameDll::delta_encode` requires `&mut self` and must execute sequentially in Stage 1).
@@ -681,7 +681,7 @@ impl<G: GameDll> Server<G> {
     /// - **Stage 1 (sequential, `0..max_clients`):** pre-filters live edicts once, executes game
     ///   hooks (`UpdateClientData`, `GetWeaponData`, `SetupVisibility`, `AddToFullPack`, optional
     ///   `DeltaEncode`) and captures each due client's snapshot job.
-    /// - **Stage 2 (parallel when `allow_parallel && due_active >= 4` on native targets):** runs
+    /// - **Stage 2 (parallel when `allow_parallel` and 16 clients are due, on native targets):** runs
     ///   Protocol 48 delta bit-packing, `ClientFrame` storage, and `NetChan` packet framing
     ///   concurrently across disjoint `(&mut Client, &mut ClientFrameJob)` pairs.
     /// - **Stage 3 (sequential, `0..max_clients`):** recycles per-client scratch buffers,
@@ -766,12 +766,8 @@ impl<G: GameDll> Server<G> {
                 .collect();
 
             #[cfg(not(target_arch = "wasm32"))]
-            if allow_parallel && active_tasks.len() >= PARALLEL_SNAPSHOT_MIN_CLIENTS {
-                let workers = std::thread::available_parallelism()
-                    .map(usize::from)
-                    .unwrap_or(4)
-                    .clamp(2, 8)
-                    .min(active_tasks.len());
+            if allow_parallel && active_tasks.len() >= 2 * CLIENTS_PER_WORKER {
+                let workers = active_tasks.len() / CLIENTS_PER_WORKER;
                 let chunk_size = active_tasks.len().div_ceil(workers);
                 std::thread::scope(|scope| {
                     let mut chunks = active_tasks.chunks_mut(chunk_size);
@@ -1454,27 +1450,31 @@ mod tests {
     fn moves_run_from_the_spawn_command_on() {
         // `SV_ParseMove` (hw.dll `0x1021b030`) does not wait for `sendents`.
         let mut server = build_deterministic_server(false);
+        let slot = usize::from(PLAYERS);
         let cmd = cs_proto48::delta::GoldSrcUserCmd {
             msec: 10,
             buttons: IN_SCORE,
             ..Default::default()
         };
-        server.clients[8].budget.accrue(1.0);
+        server.clients[slot].budget.accrue(1.0);
         for (stage, runs) in [
             (crate::client::SignonStage::AwaitSendRes, false),
             (crate::client::SignonStage::AwaitSpawn, false),
             (crate::client::SignonStage::AwaitSendEnts, true),
         ] {
-            server.clients[8].state = ClientState::Signon(stage);
-            server.handle_move(8, std::slice::from_ref(&cmd), 0, 0, 1);
-            let ran = server.clients[8].last_cmd.buttons == IN_SCORE;
+            server.clients[slot].state = ClientState::Signon(stage);
+            server.handle_move(PLAYERS, std::slice::from_ref(&cmd), 0, 0, 1);
+            let ran = server.clients[slot].last_cmd.buttons == IN_SCORE;
             assert_eq!(ran, runs, "{stage:?}");
         }
     }
 
+    /// Clients in the game: enough for worker threads.
+    const PLAYERS: u8 = 2 * CLIENTS_PER_WORKER as u8;
+
     fn build_deterministic_server(use_encoder: bool) -> Server<DeterministicGame> {
         let cfg = ServerConfig {
-            max_clients: 10,
+            max_clients: PLAYERS + 2,
             ..ServerConfig::default()
         };
         let mut server = Server::new(
@@ -1487,8 +1487,8 @@ mod tests {
             DeltaRegistry::cs16_default(),
             cs_cvar::CVarRegistry::new_with_defaults(),
         );
-        // 8 active human clients (slots 0..8), 1 signon client (slot 8), 1 fake bot (slot 9).
-        for slot in 0..8u8 {
+        // The players, then one client signing on and one bot.
+        for slot in 0..PLAYERS {
             let idx = usize::from(slot);
             let client = &mut server.clients[idx];
             client.state = ClientState::Active;
@@ -1522,14 +1522,14 @@ mod tests {
                 ent.vars.avelocity.y = 12.5;
             }
         }
-        // Slot 8: signing on.
-        server.clients[8].state = ClientState::Signon(crate::client::SignonStage::AwaitSpawn);
-        server.clients[8].addr = Some(cs_transport::PeerAddr::Loopback(9));
-        server.clients[8]
+        let signing_on = &mut server.clients[usize::from(PLAYERS)];
+        signing_on.state = ClientState::Signon(crate::client::SignonStage::AwaitSpawn);
+        signing_on.addr = Some(cs_transport::PeerAddr::Loopback(u32::from(PLAYERS) + 1));
+        signing_on
             .chan
             .write_reliable(&[0x09, b's', b'i', b'g', b'n']);
-        // Slot 9: fake client (bot, skipped).
-        server.clients[9] = Client::fake_client(99, 0.0);
+        // Bots are skipped.
+        server.clients[usize::from(PLAYERS) + 1] = Client::fake_client(99, 0.0);
 
         // Spawn 20 world / custom entities so each snapshot compresses a realistic entity set.
         for i in 0..20u16 {
@@ -1554,8 +1554,8 @@ mod tests {
         for client in &mut server.clients {
             client.last_heard = server.real_time;
         }
-        server.clients[8].send_message = true;
-        for slot in 0..8u8 {
+        server.clients[usize::from(PLAYERS)].send_message = true;
+        for slot in 0..PLAYERS {
             let idx = usize::from(slot);
             if tick > 0 {
                 // Acknowledge the previous snapshot so delta compression (`svc_deltapacketentities`)
@@ -1570,7 +1570,8 @@ mod tests {
                 ent.vars.angles.y = (ent.vars.angles.y + 7.5) % 360.0;
             }
         }
-        for n in 11..=30u16 {
+        let first = u16::from(PLAYERS) + 3;
+        for n in first..first + 20 {
             if n.is_multiple_of(2)
                 && let Some(id) = server.edicts.by_index(n).map(|(id, _)| id)
                 && let Some(ent) = server.edicts.get_mut(id)
@@ -1597,15 +1598,15 @@ mod tests {
 
                 assert_eq!(
                     seq_cap.sent.len(),
-                    9,
-                    "expected 8 active + 1 signon datagrams (use_encoder={use_encoder}, tick={tick})"
+                    usize::from(PLAYERS) + 1,
+                    "expected every player and the one signing on (use_encoder={use_encoder}, tick={tick})"
                 );
                 assert_eq!(
                     seq_cap.sent, par_cap.sent,
                     "outgoing UDP packets diverged (use_encoder={use_encoder}, tick={tick})"
                 );
                 assert_eq!(seq_srv.net_stats, par_srv.net_stats);
-                for slot in 0..8usize {
+                for slot in 0..usize::from(PLAYERS) {
                     assert_eq!(
                         seq_srv.clients[slot].clear_time.to_bits(),
                         par_srv.clients[slot].clear_time.to_bits()

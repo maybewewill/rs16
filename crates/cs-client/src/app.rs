@@ -2080,6 +2080,9 @@ impl Cs16App {
             self.password_ui.open = true;
         }
         self.menu_ui.server_browser.modal_open = self.password_ui.open;
+        if self.menu_ui.server_browser.take_page_shown() {
+            self.menu_ui.server_browser.refresh_shown_page();
+        }
     }
 
     fn write_browser_file(&mut self, path: PathBuf, text: &str) {

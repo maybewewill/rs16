@@ -14,6 +14,9 @@ use super::runtime::VguiRuntime;
 /// that ENTER presses.
 pub const PROPERTY_BUTTONS: [(&str, i32); 3] = [("OK", 2), ("Cancel", 3), ("Apply", 4)];
 
+/// How wide a tab is at least, unless its window says something else.
+pub const TAB_WIDTH: f32 = 64.0;
+
 /// What the mouse does with a window.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WindowEvents {
@@ -123,8 +126,27 @@ impl PropertyPlaces {
     }
 }
 
-/// Draws the tabs and the frame of the open page (0x10086ac0, 0x10072090). Gives the place of the
-/// page and the tab that was pressed.
+/// What [`draw_property_sheet`] has drawn.
+#[derive(Debug, Clone, Copy)]
+pub struct SheetPage {
+    /// The place of the page.
+    pub rect: Rect,
+    /// The tab that was pressed.
+    pub turned: Option<usize>,
+    /// Where the tab interrupts the frame.
+    gap: Option<(f32, f32)>,
+}
+
+impl SheetPage {
+    /// The frame of the page. It lies over what stands on the page.
+    pub fn paint_frame(&self, ui: &egui::Ui, rt: &VguiRuntime, tc: &TrackerCtx<'_>) {
+        let raised = TrackerBorder::Raised;
+        paint_tracker_border(ui.painter(), rt, tc, raised, self.rect, self.gap);
+    }
+}
+
+/// Draws the tabs and the frame of the open page (0x10086ac0, 0x10072090). A tab is at least
+/// `least` wide.
 pub fn draw_property_sheet(
     ui: &mut egui::Ui,
     rt: &mut VguiRuntime,
@@ -132,7 +154,8 @@ pub fn draw_property_sheet(
     sheet: Rect,
     tabs: &[String],
     active: Option<usize>,
-) -> (Rect, Option<usize>) {
+    least: f32,
+) -> SheetPage {
     let mut page = sheet;
     page.min.y += tc.t(28.0);
     let mut turned = None;
@@ -143,7 +166,7 @@ pub fn draw_property_sheet(
     for (i, title) in tabs.iter().enumerate() {
         let open = active == Some(i);
         let wide =
-            (rt.tracker_text_width(tc, "Default", title) + tc.t(6.0) + tc.t(10.0)).max(tc.t(64.0));
+            (rt.tracker_text_width(tc, "Default", title) + tc.t(6.0) + tc.t(10.0)).max(tc.t(least));
         let (top, tall) = if open { (2.0, 27.0) } else { (4.0, 25.0) };
         let tab = whole(Rect::from_min_size(
             Pos2::new(left, sheet.top() + tc.t(top)),
@@ -188,6 +211,11 @@ pub fn draw_property_sheet(
         paint_tracker_border(p, rt, tc, border, tab, None);
         left += wide + 1.0;
     }
-    paint_tracker_border(ui.painter(), rt, tc, TrackerBorder::Raised, page, gap);
-    (page, turned)
+    let page = SheetPage {
+        rect: page,
+        turned,
+        gap,
+    };
+    page.paint_frame(ui, rt, tc);
+    page
 }

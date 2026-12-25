@@ -55,7 +55,7 @@ fn slide(
 }
 
 fn rows(items: &[String], page: usize) -> ComboRows<'_> {
-    ComboRows { items, page }
+    ComboRows::new(items, page)
 }
 
 impl OptionsUi {

@@ -158,6 +158,10 @@ impl WindowFocus {
         self.asleep = asleep;
     }
 
+    pub fn is_asleep(&self) -> bool {
+        self.asleep
+    }
+
     /// `child` is an open window that belongs to this one. As soon as the focus moves there, one of
     /// its buttons takes the black frame.
     pub fn share_frame(&mut self, child: Option<&WindowFocus>) {
@@ -330,7 +334,12 @@ impl WindowFocus {
         }
         match (step, self.part) {
             (Step::Enter, _) => {
-                self.pressed = self.default_button().map(str::to_string);
+                // A button that is off has no place in the walk.
+                let on = |id: &&str| {
+                    let stops = self.page.stops.iter().chain(&self.frame.stops);
+                    stops.into_iter().any(|stop| stop.id == **id)
+                };
+                self.pressed = self.default_button().filter(on).map(str::to_string);
                 self.held = (self.pressed.clone())
                     .filter(|id| self.at(id))
                     .map(|id| (id, Key::Enter));

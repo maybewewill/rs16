@@ -15,6 +15,28 @@ use crate::ui::SizedArea;
 /// So many rows of a list are in sight at once, unless the box says something else.
 const LIST_ROWS: usize = 6;
 
+/// The rows of a combo box.
+#[derive(Debug, Clone, Copy)]
+pub struct ComboRows<'a> {
+    pub items: &'a [String],
+    /// How many of them its list shows at once.
+    pub page: usize,
+    pub enabled: bool,
+    /// The first row stands for no choice, and the box is empty then.
+    pub first_is_none: bool,
+}
+
+impl<'a> ComboRows<'a> {
+    pub fn new(items: &'a [String], page: usize) -> Self {
+        Self {
+            items,
+            page,
+            enabled: true,
+            first_is_none: false,
+        }
+    }
+}
+
 /// What an open list keeps from picture to picture.
 #[derive(Debug, Clone, Copy, Default)]
 struct OpenList {
@@ -72,25 +94,29 @@ pub fn draw_tracker_combo_box_rect(
     selected: &mut usize,
     enabled: bool,
 ) -> bool {
-    draw_tracker_combo_box_with_rows(
-        ui, rt, tc, id_salt, rect, items, selected, enabled, LIST_ROWS,
-    )
+    let rows = ComboRows {
+        enabled,
+        ..ComboRows::new(items, LIST_ROWS)
+    };
+    draw_tracker_combo_box_with_rows(ui, rt, tc, id_salt, rect, &rows, selected)
 }
 
-/// `vgui2::ComboBox` (0x10067d70). Its list shows `page` rows at once. Gives whether a row was
-/// chosen.
-#[allow(clippy::too_many_arguments)]
+/// `vgui2::ComboBox` (0x10067d70). Gives whether a row was chosen.
 pub fn draw_tracker_combo_box_with_rows(
     ui: &mut egui::Ui,
     rt: &mut VguiRuntime,
     tc: &TrackerCtx<'_>,
     id_salt: &str,
     rect: Rect,
-    items: &[String],
+    rows: &ComboRows<'_>,
     selected: &mut usize,
-    enabled: bool,
-    page: usize,
 ) -> bool {
+    let ComboRows {
+        items,
+        page,
+        enabled,
+        first_is_none,
+    } = *rows;
     let r = whole(rect);
     let id = ui.make_persistent_id(id_salt);
     let open_id = id.with("combo_open");
@@ -142,7 +168,10 @@ pub fn draw_tracker_combo_box_with_rows(
         Pos2::new(r.right() - tc.t(20.0), r.top() + tc.t(2.0)),
         Vec2::new(tc.t(16.0), r.height() - tc.t(2.0)),
     );
-    let text = items.get(*selected).map_or("", String::as_str);
+    let shown = items
+        .get(*selected)
+        .filter(|_| !first_is_none || *selected > 0);
+    let text = shown.map_or("", String::as_str);
     let line = EntryLine {
         text,
         selected: has_focus && !open && !plain,

@@ -58,6 +58,8 @@ pub enum VguiUiSound {
     DialogOpen,
     /// A number field got a character it does not take (`TextEntry::InsertChar`).
     Rejected,
+    /// A server that was full has room (`CDialogGameInfo`, ServerBrowser.dll 0x1000b340).
+    ServerReady,
 }
 
 impl VguiUiSound {
@@ -66,6 +68,7 @@ impl VguiUiSound {
             Self::MenuItem => "sound/UI/launch_selectmenu.wav",
             Self::DialogOpen => "sound/UI/launch_dnmenu1.wav",
             Self::Rejected => "Resource/warning.wav",
+            Self::ServerReady => "Servers/game_ready.wav",
         }
     }
 }
@@ -282,16 +285,21 @@ pub fn paint_button_border(painter: &egui::Painter, r: Rect, colour: Color32) {
     }
 }
 
-/// The one picture of a control that is loaded without a filter (GameUI.dll 0x10071a1d).
-const UNFILTERED: &str = "resource/icon_emptybox";
+/// Whether a picture is loaded without a filter: the empty check box (GameUI.dll 0x10071a1d) and
+/// those of the server browser (ServerBrowser.dll 0x10002aa0).
+fn is_unfiltered(file: &str) -> bool {
+    file == "resource/icon_emptybox" || file.starts_with("servers/icon_")
+}
 
-/// Scale RGBA pixels, each the one that stands at its middle.
+/// Scale RGBA pixels, each the one that stands at its middle. Between two of them it is the right
+/// one, and the upper one.
 fn scale_nearest(src: &[u8], from: [usize; 2], to: [usize; 2]) -> Vec<u8> {
-    let at = |i: usize, axis: usize| (2 * i + 1) * from[axis] / (2 * to[axis]);
     let mut out = Vec::with_capacity(to[0] * to[1] * 4);
     for y in 0..to[1] {
+        let y = ((2 * y + 1) * from[1] - 1) / (2 * to[1]);
         for x in 0..to[0] {
-            let i = (at(y, 1) * from[0] + at(x, 0)) * 4;
+            let x = (2 * x + 1) * from[0] / (2 * to[0]);
+            let i = (y * from[0] + x) * 4;
             out.extend_from_slice(&src[i..i + 4]);
         }
     }
@@ -750,7 +758,7 @@ impl VguiRuntime {
             return None;
         };
         let source = [img.width as usize, img.height as usize];
-        let pixels = if norm == UNFILTERED {
+        let pixels = if is_unfiltered(&norm) {
             scale_nearest(&img.rgba, source, [w, h])
         } else {
             scale_bilinear(&img.rgba, source, [w, h])

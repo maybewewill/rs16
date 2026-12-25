@@ -4,7 +4,7 @@ All notable changes to `cs16-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **Parity clarification, 2026-12-15.** The 99.7% in v0.2.0 and 100% in v0.3.0 refer to weighted `implemented` ledger coverage. Both tags contain 1,705 entries, including 76 marked `verified`. The 304 findings in v1.0.0 belong to a separate audit. See the [Build 10210 comparison (RU)](docs/PARITY_HONEST_ASSESSMENT.md) for the limits of those counts and current test results.
+> **Parity clarification, 2026-12-15.** The 99.7% in v0.2.0 and 100% in v0.3.0 refer to weighted `implemented` ledger coverage. Both tags contain 1,705 entries, including 76 marked `verified`. The 304 findings in v1.0.0 belong to a separate audit. What was really compared with Steam's game, and what still differs, is in [docs/COMPARISON.md](docs/COMPARISON.md).
 
 ---
 
@@ -78,6 +78,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Who says no to a server's mod now sees its plain text, as in the original client. Before, there was neither the panel
   nor the text.
 - An idle server took 1 ms for every frame, most of it for a copy of the list of game files that the bots' settings made.
+- The server browser has the windows of the original: the six pages with their columns, sorting, filters and menus, the
+  server information with waiting for a free place, and adding a server by its address, which also looks at the usual
+  ports. The map filter compares the beginning of the name. Pages with your own servers ask them each time they come up.
+- The windows for New Game, loading, errors, passwords, the player list, demos and quitting have the original's places,
+  sizes, texts and keys.
+- The dedicated server keeps its frame rate. When Windows ended a sleep late, the next frame came too early for the
+  rule of the original and was skipped, so a server at 100 frames made 71 to 79.
+- The updates of a few players are written without starting threads for them in every frame.
   The copies share the list now.
 - Options opens with the cursor in the box of the player's name, `0` leaves a team or class menu open that has no Cancel button, buttons that cannot be pressed have sunken text, and the windows of the game menu use the original's icons.
 - Every message window a server sends opens (`/top15` of a plugin), not only the first, and holds 1535 characters like the original's. What was said before the HUD starts is gone, as there.

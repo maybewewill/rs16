@@ -180,6 +180,7 @@ pub fn draw_tracker_button_rect(
     let face = ButtonFace {
         default: default_btn,
         enabled,
+        on: false,
     };
     draw_button(ui, rt, tc, id_salt, rect, face, |ui, rt, inside, color| {
         let content = Content {
@@ -191,6 +192,42 @@ pub fn draw_tracker_button_rect(
         };
         paint_content(ui, rt, tc, inside, &content);
     })
+}
+
+/// `vgui2::ToggleButton` (ServerBrowser.dll 0x1001f700): it stays pressed in while it is `on`.
+/// Gives whether it was turned.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tracker_toggle_button_rect(
+    ui: &mut egui::Ui,
+    rt: &mut VguiRuntime,
+    tc: &TrackerCtx<'_>,
+    id_salt: &str,
+    rect: Rect,
+    on: &mut bool,
+    label: &str,
+    align: TextAlignment,
+) -> bool {
+    let has = tc.focus.is_some_and(|focus| focus.borrow().has(id_salt));
+    let key = has && take_key(tc.ctx, Key::Space);
+    *on ^= key;
+    let face = ButtonFace {
+        default: false,
+        enabled: true,
+        on: *on,
+    };
+    let response = draw_button(ui, rt, tc, id_salt, rect, face, |ui, rt, inside, color| {
+        let content = Content {
+            icon: None,
+            text: label,
+            align,
+            color,
+            enabled: true,
+        };
+        paint_content(ui, rt, tc, inside, &content);
+    });
+    let clicked = response.clicked();
+    *on ^= clicked;
+    key || clicked
 }
 
 /// A button with the picture `file` and no text. Gives whether it was pressed.
@@ -205,6 +242,7 @@ pub fn draw_tracker_icon_button_rect(
     let face = ButtonFace {
         default: false,
         enabled: true,
+        on: false,
     };
     draw_button(ui, rt, tc, id_salt, rect, face, |ui, rt, inside, _| {
         let Some(texture) = rt.ensure_texture(tc.ctx, tc.vfs, file) else {
@@ -221,6 +259,8 @@ pub fn draw_tracker_icon_button_rect(
 struct ButtonFace {
     default: bool,
     enabled: bool,
+    /// It stays pressed in.
+    on: bool,
 }
 
 /// The ground, the frames and the presses of a button. `content` gets the place inside its border
@@ -238,14 +278,17 @@ fn draw_button(
     let press = press_button(ui, tc, id_salt, r, face.enabled);
     let default = press.default || (face.default && tc.focus.is_none());
     // `Button::GetBorder` (0x1004f8e0).
-    let border = if press.down {
+    let border = if press.down || face.on {
         TrackerBorder::ButtonDepressed
     } else if press.has_focus || (default && face.enabled) {
         TrackerBorder::ButtonKeyFocus
     } else {
         TrackerBorder::Button
     };
-    let (fg, bg) = button_colors(rt, tc, &press);
+    let (mut fg, bg) = button_colors(rt, tc, &press);
+    if face.on {
+        fg = tc.palette.bright_control_text;
+    }
     ui.painter().rect_filled(r, 0.0, bg);
     let inside = tracker_border_inside(rt, border, r);
     content(ui, rt, inside, fg);

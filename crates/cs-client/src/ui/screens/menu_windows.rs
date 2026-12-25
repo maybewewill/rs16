@@ -44,7 +44,11 @@ impl MenuWindow {
             // Nothing else takes a click while it is open.
             Self::QuitPrompt => &[],
             Self::NewGame => &["cs16_vgui_new_game"],
-            Self::FindServers => &["cs16_vgui_server_browser"],
+            Self::FindServers => &[
+                "cs16_vgui_server_browser",
+                "cs16_vgui_add_server",
+                "cs16_vgui_game_info",
+            ],
         }
     }
 }

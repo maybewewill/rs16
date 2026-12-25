@@ -1051,7 +1051,7 @@ fn ui_screen_server_browser_full_filters_favorites_history_lan() {
         vac: true,
         spectate_port: false,
     });
-    sb.filter.map = "dust2".into();
+    sb.filter.map = "DE_dust".into();
     sb.filter.no_password = true;
     sb.filter.secure_only = true;
     assert_eq!(sb.active_entries().len(), 1);

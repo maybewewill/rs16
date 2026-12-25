@@ -18,8 +18,8 @@ use super::main_menu::MainMenuRenderCtx;
 use super::screens::menu_windows::{MenuWindow, has_keys};
 use super::script_list::{ScriptList, write_numbers};
 use super::vgui2::{
-    ComboRows, PROPERTY_BUTTONS, PropertyPlaces, TrackerCtx, TrackerForm, VguiRuntime, WindowFocus,
-    draw_property_sheet, draw_tracker_button_rect, draw_tracker_check_button_rect,
+    ComboRows, PROPERTY_BUTTONS, PropertyPlaces, TAB_WIDTH, TrackerCtx, TrackerForm, VguiRuntime,
+    WindowFocus, draw_property_sheet, draw_tracker_button_rect, draw_tracker_check_button_rect,
     draw_tracker_combo_box_rect, draw_tracker_radio_button_rect, draw_tracker_text_entry_rect,
     draw_tracker_window, localized, moved_window, paint_tracker_label_rect,
 };
@@ -242,10 +242,7 @@ impl Open {
         let random = localized(form.loc, "#GameUI_RandomMap", "< Random Map >");
         let items: Vec<String> = [random].into_iter().chain(maps.iter().cloned()).collect();
         self.map = self.map.min(items.len() - 1);
-        let rows = ComboRows {
-            items: &items,
-            page: MAP_ROWS,
-        };
+        let rows = ComboRows::new(&items, MAP_ROWS);
         let at = [66.0, 28.0, 174.0, 24.0];
         form.combo(ui, rt, "MapList", at, &rows, &mut self.map);
         form.divider(ui, rt, "Divider1", [28.0, 70.0, 280.0, 2.0]);
@@ -322,19 +319,19 @@ impl Open {
             }
         }
 
-        let lists: [(&str, &str, &str, &[(&str, &str)], f32); 2] = [
+        let lists = [
             (
                 "bot_join_team",
                 "#CStrike_Bot_JoinTeam",
                 "Bots Join Team",
-                &TEAMS,
+                &TEAMS[..],
                 296.0,
             ),
             (
                 "bot_chatter",
                 "#Cstrike_Bot_Chatter",
                 "Bot Radio Chatter",
-                &CHATTER,
+                &CHATTER[..],
                 320.0,
             ),
         ];
@@ -435,8 +432,9 @@ impl NewGameUi {
                 closed = events.closed;
                 let places = PropertyPlaces::new(rt, &tc, window);
                 let tabs = TABS.map(|(_, token, name)| localized(loc, token, name));
-                let (page, turned) =
-                    draw_property_sheet(ui, rt, &tc, places.sheet, &tabs, Some(active));
+                let sheet = places.sheet;
+                let sheet = draw_property_sheet(ui, rt, &tc, sheet, &tabs, Some(active), TAB_WIDTH);
+                let page = sheet.rect;
                 #[cfg(test)]
                 {
                     self.places = vec![page, places.button(1), places.button(0)];
@@ -457,7 +455,7 @@ impl NewGameUi {
                         now.show_bots(ui, rt, &form);
                     }
                 }
-                if let Some(at) = turned {
+                if let Some(at) = sheet.turned {
                     self.tab = TABS[at].0;
                 }
 

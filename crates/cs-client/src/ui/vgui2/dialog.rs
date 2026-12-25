@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 
 use cs_assets::vgui_res::TextAlignment;
-use egui::{Order, Rect, Sense, TextureHandle, Vec2};
+use egui::{Order, Pos2, Rect, Sense, TextureHandle, Vec2};
 
 use super::button::draw_tracker_button_rect;
 use super::controls::{TrackerCtx, paint_tracker_label_rect};
@@ -31,8 +31,10 @@ pub struct DialogLook<'a> {
     pub order: Order,
     pub title: &'a str,
     pub icon: Option<&'a TextureHandle>,
-    /// In pixels of the screen. The window opens in the middle.
+    /// In pixels of the screen.
     pub size: Vec2,
+    /// The window opens in the middle of this one, or of the screen.
+    pub over: Option<Rect>,
     pub parts: WindowParts,
     /// Another window has the keys.
     pub asleep: bool,
@@ -53,6 +55,8 @@ pub struct DialogState {
     drag: Vec2,
     /// The last picture with the window.
     drawn: Option<u64>,
+    /// Where a window over another one has opened. It stays there when that one moves.
+    opened: Option<Pos2>,
 }
 
 impl DialogState {
@@ -71,6 +75,8 @@ impl DialogState {
         self.drawn = Some(now);
         if fresh {
             self.focus = WindowFocus::default();
+            let middle = |over: Rect| over.min + ((over.size() - look.size) * 0.5).floor();
+            self.opened = look.over.map(middle);
         }
         let focus = RefCell::new(std::mem::take(&mut self.focus));
         let mut tc = *tc;
@@ -80,7 +86,7 @@ impl DialogState {
 
         let screen = tc.ctx.content_rect();
         let middle = screen.min + ((screen.size() - look.size) * 0.5).floor();
-        let window = Rect::from_min_size(middle, look.size);
+        let window = Rect::from_min_size(self.opened.unwrap_or(middle), look.size);
         let window = moved_window(screen, window, &mut self.drag);
         let mut closed = false;
         egui::Area::new(egui::Id::unique(look.area))
@@ -132,6 +138,7 @@ impl DialogState {
             title: texts.title,
             icon,
             size,
+            over: None,
             parts: WindowParts {
                 close: false,
                 grip: false,

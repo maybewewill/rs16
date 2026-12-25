@@ -544,13 +544,16 @@ impl Round2dTimelineRecorder {
     }
 
     /// Samples a 10 Hz frame if `TIMELINE_SAMPLE_INTERVAL_SECS` has elapsed since the last sample.
+    /// Whether [`Self::sample_if_due`] would take a sample.
+    pub fn sample_due(&self, now_secs: f64) -> bool {
+        self.frames.len() < MAX_TIMELINE_FRAMES_RAW
+            && self
+                .last_sample_secs
+                .is_none_or(|last| now_secs - last >= TIMELINE_SAMPLE_INTERVAL_SECS - 1e-6)
+    }
+
     pub fn sample_if_due(&mut self, now_secs: f64, players: &[TimelinePlayerSample]) -> bool {
-        if self.frames.len() >= MAX_TIMELINE_FRAMES_RAW {
-            return false;
-        }
-        if let Some(last) = self.last_sample_secs
-            && now_secs - last < TIMELINE_SAMPLE_INTERVAL_SECS - 1e-6
-        {
+        if !self.sample_due(now_secs) {
             return false;
         }
         self.last_sample_secs = Some(now_secs);
@@ -1000,6 +1003,12 @@ impl RoundReplayStore {
         if let Some(active) = &mut self.active {
             active.timeline.set_player_info(slot, name, team, is_bot);
         }
+    }
+
+    /// Whether [`Self::sample_timeline_if_due`] would take a sample.
+    pub fn timeline_sample_due(&self, now_secs: f64) -> bool {
+        let active = self.active.as_ref();
+        active.is_some_and(|active| active.timeline.sample_due(now_secs))
     }
 
     /// Samples a 10 Hz frame of player states into the active round's 2D timeline.
