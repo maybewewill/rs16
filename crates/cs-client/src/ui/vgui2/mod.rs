@@ -6,6 +6,7 @@ pub mod fallback_text;
 pub mod font_atlas;
 pub mod html;
 pub mod runtime;
+pub mod scroll_bar;
 
 pub use controls::{
     ListColumn, ListSortDir, TrackerCtx, TrackerListView, VguiComboState, VguiControlState,
@@ -15,12 +16,16 @@ pub use controls::{
     draw_tracker_radio_button_rect, draw_tracker_rich_text_rect, draw_tracker_slider_rect,
     draw_tracker_text_entry_rect, focus_tracker_text_entry, paint_tracker_bevel_rect,
     paint_tracker_label_rect, paint_tracker_size_grip, paint_tracker_title,
-    tracker_close_button_rect,
+    set_tracker_text_cursor, tracker_close_button_rect, tracker_text_entry_id,
 };
 pub use font_atlas::{VguiFontAtlas, VguiTextDrawOpts};
-pub use html::{HtmlBlock, HtmlDoc, HtmlSpan, paint_html_doc_vgui, parse_html_doc};
+pub use html::{
+    HtmlBarColors, HtmlDoc, HtmlText, HtmlView, paint_html_doc_vgui, parse_html_doc,
+    parse_html_page, show_html_page,
+};
 pub use runtime::{
     TrackerButtonCfg, VguiEvent, VguiLayoutNode, VguiRuntime, VguiSchemeKind, VguiUiSound,
     client_ui_viewport, install_marlett_into_egui, install_scheme_fonts_into_egui, modal_backdrop,
-    paint_vgui_border, resolve_vgui_text_color,
+    resolve_vgui_text_color,
 };
+pub use scroll_bar::{ScrollRange, WHEEL_ROWS, draw_tracker_scroll_bar, wheel_notches};

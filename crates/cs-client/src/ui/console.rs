@@ -1,23 +1,31 @@
-//! Authentic Counter-Strike 1.6 VGUI2 Developer Console (`~`).
+//! The console of the original (`CGameConsoleDialog`, GameUI.dll 0x10027ec0).
+
+mod line;
+mod text;
+
+use std::collections::HashMap;
 
 use cs_assets::scheme::LocalizationTable;
 use cs_assets::vgui_res::TextAlignment;
-use cs_cvar::{CVarRegistry, CompletionEntry, EngineAction, LogLevel};
+use cs_cvar::{CVarRegistry, EngineAction};
 use cs_vfs::Vfs;
-use egui::{
-    Color32, CornerRadius, FontId, Key, Pos2, Rect, ScrollArea, Sense, TextEdit, TextureHandle,
-    Vec2,
-};
+use egui::{Color32, CornerRadius, Event, Key, Pos2, Rect, Sense, TextureHandle, Vec2};
 
 use crate::ui::SizedArea;
+use crate::ui::double_click::double_press;
 use crate::ui::vgui_theme::{VguiPalette, paint_vgui_bevel};
-use crate::ui::vgui2::controls::{ScrollBarArrowDir, draw_tracker_scrollbar_arrow};
 use crate::ui::vgui2::{
-    TrackerCtx, VguiRuntime, draw_tracker_close_button, paint_tracker_size_grip,
-    tracker_close_button_rect,
+    TrackerCtx, VguiRuntime, WHEEL_ROWS, draw_tracker_button_rect, draw_tracker_close_button,
+    draw_tracker_scroll_bar, draw_tracker_text_entry_rect, focus_tracker_text_entry,
+    paint_tracker_size_grip, paint_tracker_title, set_tracker_text_cursor,
+    tracker_close_button_rect, tracker_text_entry_id, wheel_notches,
 };
+use line::TypedLine;
+use text::ConsoleText;
 
-const MAX_POPUP_ROWS: usize = 10;
+/// The scroll bar of the text is so wide at every size of the screen.
+const BAR: f32 = 18.0;
+const ENTRY: &str = "cs16_console_input";
 
 /// Render context for [`ConsoleUi`].
 pub struct ConsoleRenderCtx<'a> {
@@ -28,86 +36,84 @@ pub struct ConsoleRenderCtx<'a> {
     pub steam_icon: Option<&'a TextureHandle>,
 }
 
-/// Default Steam 2003 `CConsoleDialog` bounds `(40, 40, 560, 400) * max(1.0, H / 720.0)`.
-/// Measured across 800x600 `(40,40) 560x400`, 1280x720 `(40,40) 560x400`,
-/// 1280x800 `(44,44) 622x444`, and 1280x1024 `(57,57) 796x569`.
+fn scale_of(screen: Rect) -> f32 {
+    (screen.height() / 720.0).max(1.0)
+}
+
+/// Where the console stands when it opens for the first time.
 pub fn console_default_rect(screen: Rect) -> Rect {
-    let s = (screen.height() / 720.0).max(1.0);
+    let s = scale_of(screen);
+    let scaled = |v: f32| (v * s).trunc();
     Rect::from_min_size(
-        Pos2::new(
-            screen.left() + (40.0 * s).round(),
-            screen.top() + (40.0 * s).round(),
-        ),
-        Vec2::new((560.0 * s).round(), (400.0 * s).round()),
+        screen.min + Vec2::splat(scaled(40.0)),
+        Vec2::new(scaled(560.0), scaled(400.0)),
     )
 }
 
-/// Thumb `(top, length)` of a VGUI2 `ScrollBar` slider inside the track between its two arrow
-/// buttons: length is `visible / total` of the track (never below `min_len`), position follows
-/// `offset / (total - visible)`. `None` when everything fits (nothing to scroll).
-pub(crate) fn scrollbar_thumb(
-    track_top: f32,
-    track_len: f32,
-    view_h: f32,
-    content_h: f32,
-    offset: f32,
-    min_len: f32,
-) -> Option<(f32, f32)> {
-    if !(content_h > view_h && view_h > 0.0 && track_len > 0.0) {
-        return None;
-    }
-    let len = (track_len * view_h / content_h)
-        .max(min_len.min(track_len))
-        .min(track_len);
-    let range = content_h - view_h;
-    let frac = (offset / range).clamp(0.0, 1.0);
-    Some((track_top + (track_len - len) * frac, len))
+/// The parts of the window (0x10029ee0).
+#[derive(Debug, Clone, Copy)]
+struct Layout {
+    text: Rect,
+    entry: Rect,
+    submit: Rect,
+    /// Where the list of suggestions hangs.
+    list: Pos2,
 }
 
-/// Scroll offset after dragging the thumb by `dy` pixels (inverse of [`scrollbar_thumb`]).
-pub(crate) fn scrollbar_drag_to_offset(
-    offset: f32,
-    dy: f32,
-    track_len: f32,
-    thumb_len: f32,
-    view_h: f32,
-    content_h: f32,
-) -> f32 {
-    let travel = track_len - thumb_len;
-    let range = (content_h - view_h).max(0.0);
-    if travel <= 0.0 || range <= 0.0 {
-        return offset.clamp(0.0, range);
+impl Layout {
+    fn new(window: Rect, s: f32) -> Self {
+        let [t4, t8, t24, t28, t32, t64] =
+            [4.0, 8.0, 24.0, 28.0, 32.0, 64.0].map(|v: f32| (v * s).trunc());
+        let row = window.bottom() - 2.0 * t4 - t24;
+        let entry = Rect::from_min_size(
+            Pos2::new(window.left() + t8, row),
+            Vec2::new(window.width() - 3.0 * t8 - t64, t24),
+        );
+        Self {
+            text: Rect::from_min_size(
+                window.min + Vec2::new(t8, t28 + t8),
+                Vec2::new(
+                    window.width() - 2.0 * t8,
+                    window.height() - 2.0 * (t4 + t8) - t28 - t24,
+                ),
+            ),
+            entry,
+            submit: Rect::from_min_size(
+                Pos2::new(window.right() - t64 - t8, row),
+                Vec2::new(t64, t24),
+            ),
+            list: entry.min + Vec2::new(0.0, t32),
+        }
     }
-    (offset + dy * range / travel).clamp(0.0, range)
+}
+
+/// What the keys of the console do in a picture.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineKey {
+    Next,
+    Before,
+    Send,
 }
 
 #[derive(Default)]
 pub struct ConsoleUi {
     pub open: bool,
-    input: String,
-    history_cursor: Option<usize>,
+    text: ConsoleText,
+    line: TypedLine,
     request_focus: bool,
-    scroll_to_bottom: bool,
-    last_log_len: usize,
+    entry_id: Option<egui::Id>,
+    /// The text of the line was not typed: the cursor goes behind it.
+    cursor_to_end: bool,
+    /// The line was filled in before there was a list for it.
+    needs_list: bool,
     drag_offset: Vec2,
     size_delta: Vec2,
-    scroll_y: f32,
-    /// Content/viewport heights of the log `ScrollArea` from the previous frame (drives the
-    /// proportional scrollbar thumb).
-    sb_content_h: f32,
-    sb_view_h: f32,
-    /// Original query prefix preserved while cycling `Tab` / `Shift+Tab` through popup items.
-    tab_prefix: Option<String>,
+    /// Widths of the letters in the font of this height.
+    widths: (f32, HashMap<char, f32>),
+    /// Where the menu of the text with its one entry "Copy" was opened.
+    copy_menu: Option<Pos2>,
     /// It was opened and nothing has hidden it for good since.
     comes_back: bool,
-    /// Currently highlighted row inside the `m_pCompletionList` popup.
-    popup_selected: Option<usize>,
-    /// Input value for which the user explicitly dismissed the popup by closing the window or with the mouse.
-    popup_dismissed_for: String,
-    /// Previous frame's input string to detect manual typing edits.
-    last_input: String,
-    /// Move `TextEdit` caret to end on next pass (after Tab/click/history fill).
-    move_cursor_to_end: bool,
 }
 
 impl ConsoleUi {
@@ -115,21 +121,14 @@ impl ConsoleUi {
         self.open = true;
         self.comes_back = true;
         self.request_focus = true;
-        self.scroll_to_bottom = true;
     }
 
     /// Escape or the button in the corner. A line that was not sent stays in the window, its list
     /// of commands does not.
     pub fn close(&mut self) {
         self.open = false;
-        self.reset_popup_state();
-        self.popup_dismissed_for = self.input.clone();
-    }
-
-    fn reset_popup_state(&mut self) {
-        self.tab_prefix = None;
-        self.popup_selected = None;
-        self.popup_dismissed_for.clear();
+        self.line.menu = false;
+        self.copy_menu = None;
     }
 
     /// `hideconsole`, or a game that takes the place of the menu.
@@ -141,7 +140,7 @@ impl ConsoleUi {
     /// The key of the console, pressed in the console, drops the line, too (GameUI.dll
     /// 0x10029820).
     pub fn close_by_its_key(&mut self) {
-        self.input.clear();
+        self.line.text.clear();
         self.hide();
     }
 
@@ -152,18 +151,12 @@ impl ConsoleUi {
         }
     }
 
-    /// Open the console with a pre-filled prefix and live `m_pCompletionList` highlight
-    /// (used by `--ui console:autocomplete` headless visual-parity captures).
-    pub fn seed_autocomplete_preview(&mut self, prefix: &str, selected: Option<usize>) {
-        self.open = true;
-        self.input = prefix.to_string();
-        self.last_input = prefix.to_string();
-        self.tab_prefix = Some(prefix.to_string());
-        self.popup_selected = selected;
-        self.popup_dismissed_for.clear();
-        self.request_focus = true;
-        self.scroll_to_bottom = true;
-        self.move_cursor_to_end = true;
+    /// Opens the console with `line` in it, as if it was typed (`--ui console:autocomplete`).
+    pub fn open_with_line(&mut self, line: &str) {
+        self.open();
+        self.line.text = line.to_string();
+        self.cursor_to_end = true;
+        self.needs_list = true;
     }
 
     pub fn show(
@@ -177,795 +170,603 @@ impl ConsoleUi {
         if !self.open {
             return actions;
         }
-
-        if cvars.log_lines().len() != self.last_log_len {
-            self.last_log_len = cvars.log_lines().len();
-            self.scroll_to_bottom = true;
-        }
-
         let screen = ctx.content_rect();
-        let screen_h = screen.height().round().max(480.0) as u32;
-        let s = (screen.height() / 720.0).max(1.0);
-        let base_rect = console_default_rect(screen);
-        let w = (base_rect.width() + self.size_delta.x)
-            .clamp(360.0 * s, (screen.width() - 16.0).max(360.0));
-        let h = (base_rect.height() + self.size_delta.y)
-            .clamp(220.0 * s, (screen.height() - 16.0).max(220.0));
-        let min_x = (base_rect.left() + self.drag_offset.x)
-            .clamp(screen.left(), (screen.right() - w).max(screen.left()));
-        let min_y = (base_rect.top() + self.drag_offset.y)
-            .clamp(screen.top(), (screen.bottom() - h).max(screen.top()));
-        let win_rect = Rect::from_min_size(Pos2::new(min_x, min_y), Vec2::new(w, h));
-
-        let palette = c.palette;
-        let available_maps = c.available_maps;
-        let title = c
-            .loc
-            .map(|l| l.resolve("#GameUI_Console"))
-            .filter(|s| !s.is_empty() && !s.starts_with('#'))
-            .unwrap_or("Console")
-            .to_string();
-        let tracker_fonts = runtime.tracker_scheme.fonts.clone();
-        let mut close_clicked = false;
-
-        egui::Area::new(egui::Id::unique("cs16_vgui_console"))
+        let s = scale_of(screen);
+        let tc = TrackerCtx {
+            ctx,
+            vfs: c.vfs,
+            palette: c.palette,
+            screen_h: screen.height().round().max(480.0) as u32,
+            scale: s,
+        };
+        let window = self.window(screen);
+        let area = egui::Id::unique("cs16_vgui_console");
+        let mut close = false;
+        egui::Area::new(area)
             .order(egui::Order::Foreground)
-            .fixed_pos(win_rect.min)
-            .show_sized(ctx, win_rect.size(), |ui| {
-                ui.set_min_size(win_rect.size());
-                let painter = ui.painter();
-
-                painter.rect_filled(win_rect, 0.0, palette.control_bg);
-                paint_vgui_bevel(painter, win_rect, true, palette);
-
-                // Titlebar strip (0..35*s): Steam icon, "Console" (DefaultBold), [X] close button.
-                let title_h = (35.0 * s).round();
-                let icon_sz = (16.0 * s).round();
-                let icon_rect = Rect::from_min_size(
-                    Pos2::new(
-                        win_rect.left() + (8.0 * s).round(),
-                        win_rect.top() + (8.0 * s).round(),
-                    ),
-                    Vec2::splat(icon_sz),
-                );
-                if let Some(icon) = c.steam_icon {
-                    painter.image(
-                        icon.id(),
-                        icon_rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                }
-
-                let title_rect = Rect::from_min_size(
-                    Pos2::new(
-                        win_rect.left() + (28.0 * s).round(),
-                        win_rect.top() + (8.0 * s).round(),
-                    ),
-                    Vec2::new((w - 64.0 * s).max(80.0), (18.0 * s).round()),
-                );
-                runtime.font_atlas.paint_text_with_scale(
-                    painter,
-                    ctx,
-                    c.vfs,
-                    &tracker_fonts,
-                    "tracker",
-                    "DefaultBold",
-                    screen_h,
-                    title_rect,
-                    &title,
-                    palette.bright_text,
-                    TextAlignment::West,
-                    false,
-                    s,
-                );
-
-                let close_rect = tracker_close_button_rect(win_rect, s);
-                let drag_rect = Rect::from_min_max(
-                    win_rect.min,
-                    Pos2::new(close_rect.left() - 4.0, win_rect.top() + title_h),
-                );
-                let drag_resp = ui.interact(
-                    drag_rect,
-                    ui.make_persistent_id("cs16_con_drag"),
-                    Sense::drag(),
-                );
-                if drag_resp.dragged() {
-                    self.drag_offset += drag_resp.drag_delta();
-                }
-
-                let tc = TrackerCtx {
-                    ctx,
-                    vfs: c.vfs,
-                    palette,
-                    screen_h,
-                    scale: s,
-                };
-                if draw_tracker_close_button(ui, runtime, &tc, "cs16_con_close", close_rect) {
-                    close_clicked = true;
-                }
-
-                // Recessed log viewport + right VGUI2 scrollbar (`7*s .. w - 7*s`, `35*s .. h - 38*s`)
-                let margin_x = (7.0 * s).round();
-                let bot_area_h = (38.0 * s).round();
-                let log_rect = Rect::from_min_max(
-                    Pos2::new(win_rect.left() + margin_x, win_rect.top() + title_h),
-                    Pos2::new(win_rect.right() - margin_x, win_rect.bottom() - bot_area_h),
-                );
-                ui.painter().rect_filled(log_rect, 0.0, palette.window_bg);
-                paint_vgui_bevel(ui.painter(), log_rect, false, palette);
-
-                let sb_w = (18.0 * s).round().max(14.0);
-                let sb_rect = Rect::from_min_max(
-                    Pos2::new(log_rect.right() - sb_w - 1.0, log_rect.top() + 1.0),
-                    Pos2::new(log_rect.right() - 1.0, log_rect.bottom() - 1.0),
-                );
-                ui.painter()
-                    .rect_filled(sb_rect, 0.0, Color32::from_rgb(88, 102, 78));
-                let up_btn = Rect::from_min_size(sb_rect.min, Vec2::splat(sb_w));
-                let dn_btn = Rect::from_min_size(
-                    Pos2::new(sb_rect.left(), sb_rect.bottom() - sb_w),
-                    Vec2::splat(sb_w),
-                );
-                if draw_tracker_scrollbar_arrow(
-                    ui,
-                    runtime,
-                    &tc,
-                    "cs16_con_sb_up",
-                    up_btn,
-                    ScrollBarArrowDir::Up,
-                ) {
-                    self.scroll_y = (self.scroll_y - 32.0 * s).max(0.0);
-                    self.scroll_to_bottom = false;
-                }
-                if draw_tracker_scrollbar_arrow(
-                    ui,
-                    runtime,
-                    &tc,
-                    "cs16_con_sb_dn",
-                    dn_btn,
-                    ScrollBarArrowDir::Down,
-                ) {
-                    self.scroll_y += 32.0 * s;
-                    self.scroll_to_bottom = false;
-                }
-
-                // Proportional thumb between the arrow buttons: drag it, or click the track to
-                // page (wheel scrolling is handled by the `ScrollArea` below).
-                let track_top = up_btn.bottom();
-                let track_len = (dn_btn.top() - up_btn.bottom()).max(0.0);
-                let eff_offset = if self.scroll_to_bottom {
-                    (self.sb_content_h - self.sb_view_h).max(0.0)
-                } else {
-                    self.scroll_y
-                };
-                if let Some((thumb_top, thumb_len)) = scrollbar_thumb(
-                    track_top,
-                    track_len,
-                    self.sb_view_h,
-                    self.sb_content_h,
-                    eff_offset,
-                    sb_w,
-                ) {
-                    let track_rect = Rect::from_min_size(
-                        Pos2::new(sb_rect.left(), track_top),
-                        Vec2::new(sb_w, track_len),
-                    );
-                    let track_resp = ui.interact(
-                        track_rect,
-                        ui.make_persistent_id("cs16_con_sb_track"),
-                        Sense::click(),
-                    );
-                    let thumb_rect = Rect::from_min_size(
-                        Pos2::new(sb_rect.left(), thumb_top),
-                        Vec2::new(sb_w, thumb_len),
-                    );
-                    let thumb_resp = ui.interact(
-                        thumb_rect,
-                        ui.make_persistent_id("cs16_con_sb_thumb"),
-                        Sense::click_and_drag(),
-                    );
-                    let held = thumb_resp.dragged();
-                    ui.painter().rect_filled(
-                        thumb_rect,
-                        0.0,
-                        if held {
-                            palette.window_bg
-                        } else if thumb_resp.hovered() {
-                            palette.control_dark_bg
-                        } else {
-                            palette.control_bg
-                        },
-                    );
-                    paint_vgui_bevel(ui.painter(), thumb_rect, !held, palette);
-                    if thumb_resp.dragged() {
-                        self.scroll_y = scrollbar_drag_to_offset(
-                            eff_offset,
-                            thumb_resp.drag_delta().y,
-                            track_len,
-                            thumb_len,
-                            self.sb_view_h,
-                            self.sb_content_h,
-                        );
-                        self.scroll_to_bottom = false;
-                    } else if track_resp.clicked()
-                        && !thumb_resp.clicked()
-                        && let Some(pos) = track_resp.interact_pointer_pos()
-                    {
-                        let dir = if pos.y < thumb_top { -1.0 } else { 1.0 };
-                        let max = (self.sb_content_h - self.sb_view_h).max(0.0);
-                        self.scroll_y = (eff_offset + dir * self.sb_view_h).clamp(0.0, max);
-                        self.scroll_to_bottom = false;
-                    }
-                }
-
-                let inner_log = Rect::from_min_max(
-                    Pos2::new(
-                        log_rect.left() + (6.0 * s).round(),
-                        log_rect.top() + (4.0 * s).round(),
-                    ),
-                    Pos2::new(
-                        sb_rect.left() - (4.0 * s).round(),
-                        log_rect.bottom() - (4.0 * s).round(),
-                    ),
-                );
-                let line_h = runtime
-                    .font_atlas
-                    .measure_text_with_scale(
-                        ctx,
-                        c.vfs,
-                        &tracker_fonts,
-                        "tracker",
-                        "Default",
-                        screen_h,
-                        "Ay",
-                        s,
-                    )
-                    .y
-                    .max((13.0 * s).round());
-                let scroll_out =
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(inner_log), |ui| {
-                        let mut sa = ScrollArea::vertical()
-                            .id_salt("cs16_console_scroll")
-                            .max_height(inner_log.height())
-                            .auto_shrink([false, false])
-                            .scroll_bar_visibility(
-                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                            );
-                        sa = if self.scroll_to_bottom {
-                            sa.stick_to_bottom(true)
-                        } else {
-                            sa.vertical_scroll_offset(self.scroll_y)
-                        };
-                        sa.show(ui, |ui| {
-                            let lines = cvars.log_lines();
-                            let total_h = (lines.len() as f32 * line_h).max(inner_log.height());
-                            let (alloc, _) = ui.allocate_exact_size(
-                                Vec2::new(inner_log.width(), total_h),
-                                Sense::hover(),
-                            );
-                            let clipped = ui.painter().with_clip_rect(inner_log);
-                            for (idx, line) in lines.iter().enumerate() {
-                                let y = (alloc.top() + idx as f32 * line_h).round();
-                                if y + line_h < inner_log.top() || y > inner_log.bottom() {
-                                    continue;
-                                }
-                                let color = match line.level {
-                                    LogLevel::Info => palette.base_text,
-                                    LogLevel::Command => palette.bright_text,
-                                    LogLevel::Warning => Color32::from_rgb(235, 190, 95),
-                                    LogLevel::Error => Color32::from_rgb(235, 105, 95),
-                                };
-                                let lr = Rect::from_min_size(
-                                    Pos2::new(alloc.left(), y),
-                                    Vec2::new(inner_log.width(), line_h + 2.0),
-                                );
-                                runtime.font_atlas.paint_text_with_scale(
-                                    &clipped,
-                                    ctx,
-                                    c.vfs,
-                                    &tracker_fonts,
-                                    "tracker",
-                                    "Default",
-                                    screen_h,
-                                    lr,
-                                    &line.text,
-                                    color,
-                                    TextAlignment::NorthWest,
-                                    false,
-                                    s,
-                                );
-                            }
-                        })
-                    });
-                self.scroll_y = scroll_out.inner.state.clamped_offset().y;
-                self.sb_content_h = scroll_out.inner.content_size.y;
-                self.sb_view_h = scroll_out.inner.inner_rect.height();
-                self.scroll_to_bottom = false;
-
-                // Bottom TextEntry (`7*s .. w - 85*s`, `h - 30*s .. h - 8*s`) + Submit button
-                let ctrl_top = win_rect.bottom() - (30.0 * s).round();
-                let ctrl_h = (22.0 * s).round();
-                let submit_w = (71.0 * s).round();
-                let submit_rect = Rect::from_min_size(
-                    Pos2::new(win_rect.right() - margin_x - submit_w, ctrl_top),
-                    Vec2::new(submit_w, ctrl_h),
-                );
-                let entry_rect = Rect::from_min_max(
-                    Pos2::new(win_rect.left() + margin_x, ctrl_top),
-                    Pos2::new(submit_rect.left() - (7.0 * s).round(), ctrl_top + ctrl_h),
-                );
-
-                ui.painter().rect_filled(entry_rect, 0.0, palette.window_bg);
-                paint_vgui_bevel(ui.painter(), entry_rect, false, palette);
-
-                let inner_entry =
-                    entry_rect.shrink2(Vec2::new((5.0 * s).round(), (2.0 * s).round()));
-                let input_id = ui.make_persistent_id("cs16_console_input");
-                let mut cursor_char_idx: Option<usize> = None;
-                let mut sel_char_range: Option<(usize, usize)> = None;
-                let edit_out = ui
-                    .scope_builder(egui::UiBuilder::new().max_rect(inner_entry), |ui| {
-                        // Hide egui's smooth-antialiased TextEdit glyphs/caret and paint crisp
-                        // TrueType-hinted `TrackerScheme` `Default` glyphs + caret over it.
-                        ui.visuals_mut().text_cursor.stroke.width = 0.0;
-                        ui.visuals_mut().selection.bg_fill = Color32::TRANSPARENT;
-                        let edit = TextEdit::singleline(&mut self.input)
-                            .id(input_id)
-                            .frame(egui::Frame::NONE)
-                            .font(FontId::proportional((12.0 * s).round()))
-                            .text_color(Color32::TRANSPARENT)
-                            .desired_width(inner_entry.width())
-                            .lock_focus(true);
-                        edit.show(ui)
-                    })
-                    .inner;
-                let edit_resp = edit_out.response;
-                if let Some(cr) = edit_out.cursor_range {
-                    let a = usize::from(cr.primary.index);
-                    let b = usize::from(cr.secondary.index);
-                    cursor_char_idx = Some(a);
-                    if a != b {
-                        sel_char_range = Some((a.min(b), a.max(b)));
-                    }
-                }
-
-                if self.request_focus {
-                    edit_resp.request_focus();
-                    self.request_focus = false;
-                }
-
-                // Strip accidental ` or ~ typed while opening/closing the console
-                if self.input.contains('`')
-                    || self.input.contains('~')
-                    || self.input.contains('ё')
-                    || self.input.contains('Ё')
-                {
-                    self.input.retain(|ch| !matches!(ch, '`' | '~' | 'ё' | 'Ё'));
-                }
-
-                // Manual text change clears any active Tab-cycle prefix and dismissal.
-                if self.input != self.last_input {
-                    self.tab_prefix = None;
-                    self.popup_selected = None;
-                    self.popup_dismissed_for.clear();
-                }
-
-                // Compute live `m_pCompletionList` entries for current input (or active Tab prefix).
-                let popup_query = self
-                    .tab_prefix
-                    .as_deref()
-                    .unwrap_or(self.input.as_str())
-                    .to_string();
-                let completion_entries: Vec<CompletionEntry> =
-                    if popup_query.trim().is_empty() || self.popup_dismissed_for == self.input {
-                        Vec::new()
-                    } else {
-                        cvars.completion_entries(&popup_query, available_maps)
-                    };
-                let mut popup_open = !completion_entries.is_empty();
-                if let Some(sel) = self.popup_selected
-                    && sel >= completion_entries.len()
-                {
-                    self.popup_selected = None;
-                }
-
-                // Handle Tab/Shift+Tab, and Up/Down when input is focused.
-                if edit_resp.has_focus() {
-                    let (tab_pressed, shift_held, up_pressed, down_pressed) = ui.input(|i| {
-                        (
-                            i.key_pressed(Key::Tab),
-                            i.modifiers.shift,
-                            i.key_pressed(Key::ArrowUp),
-                            i.key_pressed(Key::ArrowDown),
-                        )
-                    });
-
-                    if tab_pressed {
-                        let base_query = self
-                            .tab_prefix
-                            .clone()
-                            .unwrap_or_else(|| self.input.clone());
-                        let tab_entries = cvars.completion_entries(&base_query, available_maps);
-                        if !tab_entries.is_empty() {
-                            let len = tab_entries.len();
-                            let next_idx = match (self.popup_selected, shift_held) {
-                                (None, false) => 0,
-                                (None, true) => len - 1,
-                                (Some(cur), false) => (cur + 1) % len,
-                                (Some(cur), true) => (cur + len - 1) % len,
-                            };
-                            let entry = &tab_entries[next_idx];
-                            self.input = if len == 1 && !entry.fill.ends_with(' ') {
-                                format!("{} ", entry.fill)
-                            } else {
-                                entry.fill.clone()
-                            };
-                            self.tab_prefix = if len > 1 { Some(base_query) } else { None };
-                            self.popup_selected = if len > 1 { Some(next_idx) } else { None };
-                            self.popup_dismissed_for.clear();
-                            self.move_cursor_to_end = true;
-                            popup_open = len > 1;
-                        }
-                    }
-
-                    if down_pressed {
-                        if popup_open && !completion_entries.is_empty() {
-                            let len = completion_entries.len();
-                            self.popup_selected = Some(match self.popup_selected {
-                                None => 0,
-                                Some(cur) => (cur + 1) % len,
-                            });
-                            self.move_cursor_to_end = true;
-                        } else {
-                            let len = cvars.history().len();
-                            if let Some(idx) = self.history_cursor {
-                                if idx + 1 < len {
-                                    self.history_cursor = Some(idx + 1);
-                                    if let Some(h) = cvars.history().get(idx + 1) {
-                                        self.input = h.clone();
-                                        self.move_cursor_to_end = true;
-                                    }
-                                } else {
-                                    self.history_cursor = None;
-                                    self.input.clear();
-                                }
-                            }
-                        }
-                    }
-
-                    if up_pressed {
-                        if popup_open && !completion_entries.is_empty() {
-                            let len = completion_entries.len();
-                            self.popup_selected = Some(match self.popup_selected {
-                                None => len - 1,
-                                Some(cur) => (cur + len - 1) % len,
-                            });
-                            self.move_cursor_to_end = true;
-                        } else {
-                            let len = cvars.history().len();
-                            if len > 0 {
-                                let next_idx = match self.history_cursor {
-                                    None => len - 1,
-                                    Some(0) => 0,
-                                    Some(idx) => idx - 1,
-                                };
-                                self.history_cursor = Some(next_idx);
-                                if let Some(h) = cvars.history().get(next_idx) {
-                                    self.input = h.clone();
-                                    self.move_cursor_to_end = true;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Paint crisp `TrackerScheme` `Default` text, selection, and blinking caret inside `entry_rect`.
-                let entry_text_rect = entry_rect.shrink2(Vec2::new((5.0 * s).round(), 0.0));
-                let input_chars = self.input.chars().count();
-                let measure_prefix = |rt: &mut VguiRuntime, n: usize| -> f32 {
-                    let prefix: String = self.input.chars().take(n.min(input_chars)).collect();
-                    rt.font_atlas
-                        .measure_text_with_scale(
-                            ctx,
-                            c.vfs,
-                            &tracker_fonts,
-                            "tracker",
-                            "Default",
-                            screen_h,
-                            &prefix,
-                            s,
-                        )
-                        .x
-                };
-                if edit_resp.has_focus()
-                    && let Some((s0, s1)) = sel_char_range
-                {
-                    let x0 = (entry_text_rect.left() + measure_prefix(runtime, s0)).round();
-                    let x1 = (entry_text_rect.left() + measure_prefix(runtime, s1)).round();
-                    let sel_r = Rect::from_min_max(
-                        Pos2::new(
-                            x0.max(entry_text_rect.left()),
-                            (entry_rect.top() + 3.0).round(),
-                        ),
-                        Pos2::new(
-                            x1.min(entry_text_rect.right()),
-                            (entry_rect.bottom() - 3.0).round(),
-                        ),
-                    );
-                    if sel_r.width() > 0.0 {
-                        ui.painter()
-                            .rect_filled(sel_r, CornerRadius::ZERO, palette.selection_bg);
-                    }
-                }
-                runtime.font_atlas.paint_text_with_scale(
-                    ui.painter(),
-                    ctx,
-                    c.vfs,
-                    &tracker_fonts,
-                    "tracker",
-                    "Default",
-                    screen_h,
-                    entry_text_rect,
-                    &self.input,
-                    palette.base_text,
-                    TextAlignment::West,
-                    false,
-                    s,
-                );
-                if edit_resp.has_focus() {
-                    let blink_on = ((ctx.input(|i| i.time) * 2.0) as u64).is_multiple_of(2);
-                    if blink_on {
-                        let ci = if self.move_cursor_to_end {
-                            input_chars
-                        } else {
-                            cursor_char_idx.unwrap_or(input_chars)
-                        };
-                        let cx = (entry_text_rect.left() + measure_prefix(runtime, ci))
-                            .clamp(entry_text_rect.left(), entry_text_rect.right() - 1.0)
-                            .round();
-                        ui.painter().rect_filled(
-                            Rect::from_min_max(
-                                Pos2::new(cx, (entry_rect.top() + 4.0).round()),
-                                Pos2::new(cx + 1.0, (entry_rect.bottom() - 4.0).round()),
-                            ),
-                            CornerRadius::ZERO,
-                            palette.bright_text,
-                        );
-                    }
-                }
-
-                let enter_pressed =
-                    edit_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                let submit_resp = ui.interact(
-                    submit_rect,
-                    ui.make_persistent_id("console_submit_btn"),
-                    Sense::click(),
-                );
-                let sub_down = submit_resp.is_pointer_button_down_on();
-                let sub_bg = if sub_down {
-                    palette.window_bg
-                } else if submit_resp.hovered() {
-                    palette.control_dark_bg
-                } else {
-                    palette.control_bg
-                };
-                ui.painter().rect_filled(submit_rect, 0.0, sub_bg);
-                paint_vgui_bevel(ui.painter(), submit_rect, !sub_down, palette);
-                runtime.font_atlas.paint_text_with_scale(
-                    ui.painter(),
-                    ctx,
-                    c.vfs,
-                    &tracker_fonts,
-                    "tracker",
-                    "Default",
-                    screen_h,
-                    submit_rect.shrink2(Vec2::new((6.0 * s).round(), 0.0)),
-                    "Submit",
-                    if submit_resp.hovered() {
-                        palette.bright_control_text
-                    } else {
-                        palette.base_text
-                    },
-                    TextAlignment::West,
-                    false,
-                    s,
-                );
-
-                if enter_pressed || submit_resp.clicked() {
-                    let cmd = if popup_open
-                        && self.tab_prefix.is_none()
-                        && let Some(sel_idx) = self.popup_selected
-                        && let Some(entry) = completion_entries.get(sel_idx)
-                    {
-                        self.input.clear();
-                        entry.fill.clone()
-                    } else {
-                        std::mem::take(&mut self.input)
-                    };
-                    self.history_cursor = None;
-                    self.reset_popup_state();
-                    popup_open = false;
-                    actions.extend(cvars.execute_console_line(&cmd));
-                    self.scroll_to_bottom = true;
-                    edit_resp.request_focus();
-                }
-
-                // Authentic VGUI2 `m_pCompletionList` live suggestion popup anchored to `entry_rect`.
-                if popup_open && !completion_entries.is_empty() {
-                    let row_h = (18.0 * s).round().max(16.0);
-                    let visible_count = completion_entries.len().min(MAX_POPUP_ROWS);
-                    let window_start = match self.popup_selected {
-                        Some(sel) if sel >= MAX_POPUP_ROWS => {
-                            (sel + 1 - MAX_POPUP_ROWS).min(completion_entries.len() - visible_count)
-                        }
-                        _ => 0,
-                    };
-                    let popup_h = (visible_count as f32 * row_h + 4.0).round();
-                    let popup_w = entry_rect.width().max((260.0 * s).round());
-                    let below_y = entry_rect.bottom() + 1.0;
-                    let popup_y = if below_y + popup_h <= screen.bottom() - 4.0 {
-                        below_y
-                    } else {
-                        (entry_rect.top() - popup_h - 1.0).max(screen.top() + 4.0)
-                    };
-                    let popup_pos = Pos2::new(entry_rect.left().round(), popup_y.round());
-                    let mut clicked_fill: Option<String> = None;
-
-                    egui::Area::new(egui::Id::unique("cs16_vgui_console_completion"))
-                        .order(egui::Order::Tooltip)
-                        .fixed_pos(popup_pos)
-                        .show_sized(ctx, Vec2::new(popup_w, popup_h), |ui| {
-                            let (popup_rect, _) =
-                                ui.allocate_exact_size(Vec2::new(popup_w, popup_h), Sense::hover());
-                            let p = ui.painter();
-                            p.rect_filled(popup_rect, CornerRadius::ZERO, palette.control_bg);
-                            paint_vgui_bevel(p, popup_rect, true, palette);
-                            let inner_clip = p.with_clip_rect(popup_rect.shrink(2.0));
-
-                            for vis_i in 0..visible_count {
-                                let entry_idx = window_start + vis_i;
-                                let entry = &completion_entries[entry_idx];
-                                let ry = popup_rect.top() + 2.0 + vis_i as f32 * row_h;
-                                let row_r = Rect::from_min_size(
-                                    Pos2::new(popup_rect.left() + 2.0, ry),
-                                    Vec2::new((popup_w - 4.0).max(16.0), row_h),
-                                );
-                                let row_resp = ui.interact(
-                                    row_r,
-                                    ui.make_persistent_id(("cs16_con_comp", entry_idx)),
-                                    Sense::click(),
-                                );
-                                let is_sel = self.popup_selected == Some(entry_idx);
-                                let is_hi = is_sel || row_resp.hovered();
-                                if is_hi {
-                                    inner_clip.rect_filled(
-                                        row_r,
-                                        CornerRadius::ZERO,
-                                        palette.selection_bg,
-                                    );
-                                }
-                                let fg = if is_hi {
-                                    palette.bright_text
-                                } else if entry.is_cvar {
-                                    palette.bright_control_text
-                                } else {
-                                    palette.base_text
-                                };
-                                runtime.font_atlas.paint_text_with_scale(
-                                    &inner_clip,
-                                    ctx,
-                                    c.vfs,
-                                    &tracker_fonts,
-                                    "tracker",
-                                    "Default",
-                                    screen_h,
-                                    row_r.shrink2(Vec2::new((5.0 * s).round(), 0.0)),
-                                    &entry.display,
-                                    fg,
-                                    TextAlignment::West,
-                                    false,
-                                    s,
-                                );
-                                if row_resp.clicked() {
-                                    clicked_fill = Some(entry.fill.clone());
-                                }
-                            }
-                        });
-
-                    if let Some(fill) = clicked_fill {
-                        self.input = if fill.ends_with(' ') {
-                            fill
-                        } else {
-                            format!("{fill} ")
-                        };
-                        self.tab_prefix = None;
-                        self.popup_selected = None;
-                        self.popup_dismissed_for = self.input.clone();
-                        self.move_cursor_to_end = true;
-                        edit_resp.request_focus();
-                    }
-                }
-
-                if self.move_cursor_to_end {
-                    self.move_cursor_to_end = false;
-                    let end = self.input.chars().count();
-                    if let Some(mut state) = egui::TextEdit::load_state(ctx, input_id) {
-                        state
-                            .cursor
-                            .set_char_range(Some(egui::text::CCursorRange::one(
-                                egui::text::CCursor::new(end),
-                            )));
-                        state.store(ctx, input_id);
-                    }
-                }
-
-                self.last_input = self.input.clone();
-
-                let grip_sz = (12.0 * s).round();
-                let grip_rect = Rect::from_min_size(
-                    Pos2::new(win_rect.right() - grip_sz, win_rect.bottom() - grip_sz),
-                    Vec2::splat(grip_sz),
-                );
-                let grip_resp = ui.interact(
-                    grip_rect,
-                    ui.make_persistent_id("cs16_con_resize"),
-                    Sense::drag(),
-                );
-                if grip_resp.dragged() {
-                    self.size_delta += grip_resp.drag_delta();
-                }
-                paint_tracker_size_grip(ui.painter(), runtime, &tc, win_rect);
+            .fixed_pos(window.min)
+            .show_sized(ctx, window.size(), |ui| {
+                ui.set_min_size(window.size());
+                close = self.frame(ui, runtime, &tc, c, window);
+                let layout = Layout::new(window, s);
+                self.text_panel(ui, runtime, &tc, layout.text, cvars);
+                self.typed_line(ui, runtime, &tc, &layout, cvars, c, &mut actions);
+                paint_tracker_size_grip(ui.painter(), runtime, &tc, window);
             });
-
-        if close_clicked {
+        // A click anywhere in the window leaves the cursor in the line.
+        let clicked = ctx.input(|i| {
+            let clicks = i.pointer.any_pressed() || i.pointer.any_released();
+            i.pointer.interact_pos().filter(|_| clicks)
+        });
+        if let Some(entry) = self.entry_id
+            && clicked.is_some_and(|pos| ctx.layer_id_at(pos).is_some_and(|l| l.id == area))
+        {
+            ctx.memory_mut(|m| m.request_focus(entry));
+        }
+        self.menus(ctx, runtime, &tc, Layout::new(window, s).list);
+        if close {
             self.close();
         }
         actions
     }
+
+    /// Where the window stands after it was moved and resized.
+    fn window(&self, screen: Rect) -> Rect {
+        let s = scale_of(screen);
+        let place = console_default_rect(screen);
+        let least = (100.0 * s).trunc();
+        let size = (place.size() + self.size_delta)
+            .round()
+            .clamp(Vec2::splat(least), screen.size().max(Vec2::splat(least)));
+        let most = (screen.max - size).max(screen.min);
+        let min = (place.min + self.drag_offset)
+            .round()
+            .clamp(screen.min, most);
+        Rect::from_min_size(min, size)
+    }
+
+    /// The frame with its title and its button. Gives whether that was clicked.
+    fn frame(
+        &mut self,
+        ui: &mut egui::Ui,
+        rt: &mut VguiRuntime,
+        tc: &TrackerCtx<'_>,
+        c: &ConsoleRenderCtx<'_>,
+        window: Rect,
+    ) -> bool {
+        ui.painter()
+            .rect_filled(window, CornerRadius::ZERO, tc.palette.control_bg);
+        paint_vgui_bevel(ui.painter(), window, true, tc.palette);
+        let title = c.loc.map(|l| l.resolve("#GameUI_Console"));
+        let title = title.filter(|t| !t.is_empty() && !t.starts_with('#'));
+        let title = title.unwrap_or("Console");
+        paint_tracker_title(ui.painter(), rt, tc, window, title, c.steam_icon);
+
+        let button = tracker_close_button_rect(window, tc.scale);
+        let bar = Rect::from_min_max(
+            window.min,
+            Pos2::new(window.right(), window.top() + (28.0 * tc.scale).trunc()),
+        );
+        let drag = ui.interact(bar, ui.make_persistent_id("cs16_con_drag"), Sense::drag());
+        if drag.dragged() {
+            self.drag_offset += drag.drag_delta();
+        }
+        let corner = Rect::from_min_max(
+            window.max - Vec2::splat((18.0 * tc.scale).trunc()),
+            window.max,
+        );
+        let grip = ui.interact(
+            corner,
+            ui.make_persistent_id("cs16_con_resize"),
+            Sense::drag(),
+        );
+        if grip.dragged() {
+            self.size_delta += grip.drag_delta();
+        }
+        draw_tracker_close_button(ui, rt, tc, "cs16_con_close", button)
+    }
+
+    fn text_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        rt: &mut VguiRuntime,
+        tc: &TrackerCtx<'_>,
+        panel: Rect,
+        cvars: &CVarRegistry,
+    ) {
+        let palette = tc.palette;
+        ui.painter()
+            .rect_filled(panel, CornerRadius::ZERO, palette.window_bg);
+        let fonts = rt.tracker_scheme.fonts.clone();
+        let measure = |rt: &mut VguiRuntime, text: &str| {
+            rt.font_atlas.measure_text_with_scale(
+                tc.ctx,
+                tc.vfs,
+                &fonts,
+                "tracker",
+                "Default",
+                tc.screen_h,
+                text,
+                tc.scale,
+            )
+        };
+        let tall = measure(rt, "").y;
+        if self.widths.0 != tall {
+            self.widths = (tall, HashMap::new());
+        }
+        let widths = &mut self.widths.1;
+        let mut advance = |c: char| {
+            *widths
+                .entry(c)
+                .or_insert_with(|| measure(rt, c.encode_utf8(&mut [0; 4])).x)
+        };
+        let pitch = tall + 1.0;
+        self.text.follow(cvars);
+        let page = (panel.height() / pitch).trunc().max(1.0) as usize;
+        self.text
+            .lay_out(panel.width() - BAR, page, tall, &mut advance);
+
+        let inner = panel.shrink(1.0);
+        let body = Rect::from_min_max(inner.min, Pos2::new(inner.right() - BAR, inner.bottom()));
+        let hit = ui.interact(
+            body,
+            ui.make_persistent_id("cs16_con_text"),
+            Sense::click_and_drag(),
+        );
+        let held = hit.is_pointer_button_down_on();
+        let (left, right) = tc.ctx.input(|i| {
+            let pressed = |button| i.pointer.button_pressed(button);
+            (
+                (i.pointer.primary_down(), i.pointer.primary_pressed()),
+                pressed(egui::PointerButton::Secondary),
+            )
+        });
+        if let Some(pos) = hit.interact_pointer_pos().filter(|_| held) {
+            let row = ((pos.y - panel.top() - 1.0) / pitch).floor();
+            let (x, row) = if row < 0.0 {
+                (0.0, 0.0)
+            } else {
+                (pos.x - panel.left(), row)
+            };
+            let row = self.text.first + row as usize;
+            if right {
+                self.copy_menu = Some(pos);
+            } else if double_press(tc.ctx).is_some_and(|pos| body.contains(pos)) {
+                self.text.select_word(x, row, &mut advance);
+            } else if left.0 {
+                self.text.select(x, row, left.1, &mut advance);
+            }
+        }
+        if ui.rect_contains_pointer(panel) {
+            let rows = -wheel_notches(tc.ctx) * WHEEL_ROWS;
+            self.text.first = self.text.range().moved(rows);
+        }
+        let bar = Rect::from_min_max(Pos2::new(inner.right() - BAR, inner.top()), inner.max);
+        self.text.first =
+            draw_tracker_scroll_bar(ui, rt, tc, "cs16_con_bar", bar, self.text.range());
+
+        let painter = ui.painter_at(inner.intersect(ui.clip_rect()));
+        let rows = (panel.height() / pitch).ceil() as usize;
+        for row in 0..rows {
+            let line = self.text.first + row;
+            if line >= self.text.lines() {
+                break;
+            }
+            let mut at = panel.min + Vec2::new(text::INDENT, 1.0 + row as f32 * pitch);
+            for (part, selected) in self.text.parts(line) {
+                if part.is_empty() {
+                    continue;
+                }
+                let wide = measure(rt, &part).x;
+                let mut color = palette.base_text;
+                if selected {
+                    let place = Rect::from_min_size(at, Vec2::new(wide, tall + 1.0));
+                    painter.rect_filled(place, CornerRadius::ZERO, palette.selection_bg);
+                    color = palette.bright_text;
+                }
+                paint(rt, tc, &painter, at, &part, color);
+                at.x += wide;
+            }
+        }
+        paint_vgui_bevel(ui.painter(), panel, false, palette);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn typed_line(
+        &mut self,
+        ui: &mut egui::Ui,
+        rt: &mut VguiRuntime,
+        tc: &TrackerCtx<'_>,
+        layout: &Layout,
+        cvars: &mut CVarRegistry,
+        c: &ConsoleRenderCtx<'_>,
+        actions: &mut Vec<EngineAction>,
+    ) {
+        let id = tracker_text_entry_id(ui, ENTRY);
+        self.entry_id = Some(id);
+        if std::mem::take(&mut self.request_focus) {
+            focus_tracker_text_entry(ui, ENTRY);
+        }
+        let mut keys = Vec::new();
+        if ui.memory(|m| m.has_focus(id)) {
+            keys = self.take_keys(ui.ctx());
+        }
+        let typed = draw_tracker_text_entry_rect(
+            ui,
+            rt,
+            tc,
+            ENTRY,
+            layout.entry,
+            &mut self.line.text,
+            false,
+            false,
+            true,
+        );
+        // Tab and the arrows belong to the list, not to the next control.
+        let filter = egui::EventFilter {
+            tab: true,
+            horizontal_arrows: true,
+            vertical_arrows: true,
+            escape: false,
+        };
+        ui.memory_mut(|m| m.set_focus_lock_filter(id, filter));
+        if typed || std::mem::take(&mut self.needs_list) {
+            let before = self.line.text.len();
+            self.line
+                .typed(|text| cvars.completion_entries(text, c.available_maps));
+            self.cursor_to_end |= self.line.text.len() != before;
+        }
+
+        let submit = draw_tracker_button_rect(
+            ui,
+            rt,
+            tc,
+            "console_submit_btn",
+            layout.submit,
+            "Submit",
+            TextAlignment::West,
+            true,
+            true,
+        );
+        if submit.clicked() {
+            keys.push(LineKey::Send);
+            self.request_focus = true;
+        }
+        for key in keys {
+            self.cursor_to_end = true;
+            match key {
+                LineKey::Next => self.line.complete(false),
+                LineKey::Before => self.line.complete(true),
+                LineKey::Send => {
+                    actions.extend(cvars.execute_console_line(&self.line.text));
+                    self.line.sent(cvars.completion_entries("", &[]));
+                    self.text.show_end();
+                }
+            }
+        }
+        if std::mem::take(&mut self.cursor_to_end) {
+            let end = self.line.text.chars().count();
+            set_tracker_text_cursor(ui.ctx(), id, end, end);
+        }
+    }
+
+    /// Takes the keys of the console out of the events before the line sees them.
+    fn take_keys(&mut self, ctx: &egui::Context) -> Vec<LineKey> {
+        let mut keys = Vec::new();
+        let mut copy = false;
+        let mut all = false;
+        let empty = self.line.text.is_empty();
+        ctx.input_mut(|i| {
+            i.events.retain(|event| match event {
+                Event::Key {
+                    key,
+                    pressed,
+                    modifiers,
+                    ..
+                } => {
+                    let taken = match key {
+                        Key::Tab if modifiers.shift => LineKey::Before,
+                        Key::Tab | Key::ArrowDown => LineKey::Next,
+                        Key::ArrowUp => LineKey::Before,
+                        Key::Enter => LineKey::Send,
+                        // With nothing typed these keys are for the text above.
+                        Key::A if empty && modifiers.command => {
+                            all |= *pressed;
+                            return false;
+                        }
+                        _ => return true,
+                    };
+                    if *pressed {
+                        keys.push(taken);
+                    }
+                    false
+                }
+                Event::Copy | Event::Cut if empty => {
+                    copy = true;
+                    false
+                }
+                // The key that opens the console is never typed.
+                Event::Text(text) => !matches!(text.as_str(), "`" | "~" | "ё" | "Ё"),
+                _ => true,
+            });
+        });
+        if copy && let Some(text) = self.text.copied() {
+            ctx.copy_text(text);
+        }
+        if all {
+            self.text.select_all();
+        }
+        keys
+    }
+
+    /// The list of suggestions and the menu of the text.
+    fn menus(
+        &mut self,
+        ctx: &egui::Context,
+        rt: &mut VguiRuntime,
+        tc: &TrackerCtx<'_>,
+        list: Pos2,
+    ) {
+        if self.line.menu {
+            let rows: Vec<String> = self.line.rows().map(String::from).collect();
+            if let Some(row) = draw_menu(ctx, rt, tc, "cs16_vgui_console_completion", list, &rows)
+                && self.line.click(row)
+            {
+                self.cursor_to_end = true;
+                self.request_focus = true;
+            }
+        }
+        if let Some(pos) = self.copy_menu {
+            let rows = ["Copy".to_string()];
+            let clicked = draw_menu(ctx, rt, tc, "cs16_vgui_console_copy", pos, &rows).is_some();
+            if clicked && let Some(text) = self.text.copied() {
+                ctx.copy_text(text);
+            }
+            let menu = ctx.memory(|m| m.area_rect(egui::Id::unique("cs16_vgui_console_copy")));
+            let elsewhere = ctx.input(|i| {
+                let at = i.pointer.interact_pos();
+                i.pointer.primary_pressed()
+                    && !menu.zip(at).is_some_and(|(menu, at)| menu.contains(at))
+            });
+            if clicked || elsewhere {
+                self.copy_menu = None;
+            }
+        }
+    }
+}
+
+fn paint(
+    rt: &mut VguiRuntime,
+    tc: &TrackerCtx<'_>,
+    painter: &egui::Painter,
+    at: Pos2,
+    text: &str,
+    color: Color32,
+) {
+    let fonts = rt.tracker_scheme.fonts.clone();
+    rt.font_atlas.paint_text_with_scale(
+        painter,
+        tc.ctx,
+        tc.vfs,
+        &fonts,
+        "tracker",
+        "Default",
+        tc.screen_h,
+        Rect::from_min_max(at, painter.clip_rect().max.max(at)),
+        text,
+        color,
+        TextAlignment::NorthWest,
+        false,
+        tc.scale,
+    );
+}
+
+/// A `vgui2::Menu` (GameUI.dll 0x10076a40). Gives the row that was clicked.
+fn draw_menu(
+    ctx: &egui::Context,
+    rt: &mut VguiRuntime,
+    tc: &TrackerCtx<'_>,
+    id: &str,
+    at: Pos2,
+    rows: &[String],
+) -> Option<usize> {
+    let fonts = rt.tracker_scheme.fonts.clone();
+    let mut measure = |text: &str| {
+        rt.font_atlas.measure_text_with_scale(
+            ctx,
+            tc.vfs,
+            &fonts,
+            "tracker",
+            "Default",
+            tc.screen_h,
+            text,
+            tc.scale,
+        )
+    };
+    let widest = rows.iter().map(|r| measure(r).x).fold(0.0, f32::max);
+    let tall = measure("").y;
+    let row_h = (22.0 * tc.scale).trunc();
+    let size = Vec2::new(
+        6.0 + widest + 8.0 + (5.0 * tc.scale).trunc(),
+        rows.len() as f32 * row_h + 2.0,
+    );
+    let mut clicked = None;
+    egui::Area::new(egui::Id::unique(id))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(at)
+        .constrain(false)
+        .show_sized(ctx, size, |ui| {
+            let (menu, _) = ui.allocate_exact_size(size, Sense::hover());
+            ui.painter()
+                .rect_filled(menu, CornerRadius::ZERO, tc.palette.control_bg);
+            paint_vgui_bevel(ui.painter(), menu, true, tc.palette);
+            for (i, text) in rows.iter().enumerate() {
+                let row = Rect::from_min_size(
+                    menu.min + Vec2::new(0.0, i as f32 * row_h),
+                    Vec2::new(size.x - 1.0, row_h),
+                );
+                let hit = ui.interact(row, ui.make_persistent_id((id, i)), Sense::click());
+                let mut color = tc.palette.dim_text;
+                if hit.hovered() {
+                    ui.painter()
+                        .rect_filled(row, CornerRadius::ZERO, tc.palette.selection_bg);
+                    color = tc.palette.bright_text;
+                }
+                let place = row.min + Vec2::new(6.0, ((row_h - tall) * 0.5).trunc());
+                paint(rt, tc, ui.painter(), place, text, color);
+                if hit.clicked() {
+                    clicked = Some(i);
+                }
+            }
+        });
+    clicked
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The console on a screen of 1280x720 without files of the game.
+    #[derive(Default)]
+    struct Screen {
+        ctx: egui::Context,
+        rt: VguiRuntime,
+        console: ConsoleUi,
+        time: f64,
+    }
+
+    impl Screen {
+        fn step(&mut self, cvars: &mut CVarRegistry, events: Vec<Event>) -> Vec<EngineAction> {
+            self.time += 0.02;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let render = ConsoleRenderCtx {
+                vfs: None,
+                loc: None,
+                available_maps: &[],
+                palette: VguiPalette::from(cs_assets::scheme::VguiColors::default()),
+                steam_icon: None,
+            };
+            let mut actions = Vec::new();
+            let mut out = self.ctx.clone().run_ui(input, |ui| {
+                actions.extend(self.console.show(ui.ctx(), &mut self.rt, cvars, &render));
+            });
+            out.textures_delta.clear();
+            actions
+        }
+
+        fn write(&mut self, cvars: &mut CVarRegistry, text: &str) {
+            for c in text.chars() {
+                self.step(cvars, vec![Event::Text(c.to_string())]);
+            }
+        }
+
+        fn press(&mut self, cvars: &mut CVarRegistry, key: Key) {
+            for pressed in [true, false] {
+                let event = Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                self.step(cvars, vec![event]);
+            }
+        }
+
+        fn click(&mut self, cvars: &mut CVarRegistry, pos: Pos2) {
+            self.step(cvars, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let event = Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                self.step(cvars, vec![event]);
+            }
+        }
+    }
+
+    fn opened() -> (Screen, CVarRegistry) {
+        let mut cvars = CVarRegistry::new_with_defaults();
+        let mut screen = Screen::default();
+        screen.console.open();
+        screen.step(&mut cvars, Vec::new());
+        screen.step(&mut cvars, Vec::new());
+        (screen, cvars)
+    }
+
+    /// The scene `con5` of the original.
     #[test]
-    fn gap_168_scrollbar_thumb_is_proportional_and_tracks_the_offset() {
-        // Nothing to scroll -> no thumb.
-        assert_eq!(scrollbar_thumb(10.0, 200.0, 100.0, 100.0, 0.0, 18.0), None);
-        // Half of the log visible -> half-length thumb at the top / bottom / middle.
-        let (top, len) = scrollbar_thumb(10.0, 200.0, 100.0, 200.0, 0.0, 18.0).unwrap();
-        assert_eq!((top, len), (10.0, 100.0));
-        let (top, _) = scrollbar_thumb(10.0, 200.0, 100.0, 200.0, 100.0, 18.0).unwrap();
-        assert_eq!(top, 110.0);
-        let (top, _) = scrollbar_thumb(10.0, 200.0, 100.0, 200.0, 50.0, 18.0).unwrap();
-        assert_eq!(top, 60.0);
-        // Huge scrollback: thumb never shrinks below the minimum, stays inside the track.
-        let (top, len) = scrollbar_thumb(10.0, 200.0, 100.0, 100_000.0, 99_900.0, 18.0).unwrap();
-        assert_eq!(len, 18.0);
-        assert!((top + len - 210.0).abs() < 1e-3);
-        // Offsets past the end clamp.
-        let (top, len) = scrollbar_thumb(10.0, 200.0, 100.0, 200.0, 9_999.0, 18.0).unwrap();
-        assert_eq!(top + len, 210.0);
+    fn keys_complete_the_line_and_go_on_behind_it() {
+        let (mut screen, mut cvars) = opened();
+        screen.write(&mut cvars, "`bin");
+        assert_eq!(screen.console.line.text, "bin");
+        assert!(screen.console.line.menu);
+        screen.press(&mut cvars, Key::Tab);
+        assert_eq!(screen.console.line.text, "bind ");
+        // The cursor stands behind the new text.
+        screen.write(&mut cvars, "p");
+        assert_eq!(screen.console.line.text, "bind p");
+        screen.press(&mut cvars, Key::Enter);
+        assert_eq!(screen.console.line.text, "");
+        assert!(!screen.console.line.menu);
+        assert!(cvars.log_lines().iter().any(|l| l.text == "] bind p"));
+        screen.write(&mut cvars, "x");
+        screen.press(&mut cvars, Key::Backspace);
+        screen.press(&mut cvars, Key::ArrowUp);
+        assert_eq!(screen.console.line.text, "bind p");
+        screen.write(&mut cvars, "2");
+        assert_eq!(screen.console.line.text, "bind p2");
     }
 
     #[test]
-    fn gap_168_dragging_the_thumb_moves_the_log_by_the_inverse_ratio() {
-        // 200px track, 100px thumb, 400px of log in a 100px view: 300px range over 100px travel.
-        let off = scrollbar_drag_to_offset(0.0, 10.0, 200.0, 100.0, 100.0, 400.0);
-        assert!((off - 30.0).abs() < 1e-4);
-        // Drag past either end clamps to the valid range.
-        assert_eq!(
-            scrollbar_drag_to_offset(290.0, 500.0, 200.0, 100.0, 100.0, 400.0),
-            300.0
-        );
-        assert_eq!(
-            scrollbar_drag_to_offset(5.0, -500.0, 200.0, 100.0, 100.0, 400.0),
-            0.0
-        );
-        // Thumb drag then re-projection lands on the same offset.
-        let off = scrollbar_drag_to_offset(120.0, 25.0, 200.0, 100.0, 100.0, 400.0);
-        let (top, len) = scrollbar_thumb(0.0, 200.0, 100.0, 400.0, off, 18.0).unwrap();
-        assert!((top - (200.0 - len) * off / 300.0).abs() < 1e-3);
+    fn a_click_on_a_suggestion_takes_it_and_typing_goes_on() {
+        let (mut screen, mut cvars) = opened();
+        screen.write(&mut cvars, "toggleco");
+        assert!(screen.console.line.menu);
+        let window =
+            console_default_rect(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0)));
+        let list = Layout::new(window, 1.0).list;
+        screen.click(&mut cvars, list + Vec2::new(12.0, 11.0));
+        assert_eq!(screen.console.line.text, "toggleconsole ");
+        assert!(!screen.console.line.menu);
+        screen.step(&mut cvars, Vec::new());
+        screen.write(&mut cvars, "z");
+        assert_eq!(screen.console.line.text, "toggleconsole z");
+    }
+
+    #[test]
+    fn a_press_on_the_text_leaves_the_cursor_in_the_line() {
+        let (mut screen, mut cvars) = opened();
+        cvars.info("some words");
+        screen.write(&mut cvars, "ab");
+        screen.click(&mut cvars, Pos2::new(200.0, 200.0));
+        screen.step(&mut cvars, Vec::new());
+        screen.write(&mut cvars, "c");
+        assert_eq!(screen.console.line.text, "abc");
+        // A click into the line puts the cursor there: before the first letter.
+        screen.click(&mut cvars, Pos2::new(51.0, 420.0));
+        screen.write(&mut cvars, "z");
+        assert_eq!(screen.console.line.text, "zabc");
+    }
+
+    /// Measured in the original at 1280x800.
+    #[test]
+    fn the_parts_stand_where_the_original_has_them() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let window = console_default_rect(screen);
+        let rect = |x0, y0, x1, y1| Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
+        assert_eq!(window, rect(44.0, 44.0, 666.0, 488.0));
+        let parts = Layout::new(window, 800.0 / 720.0);
+        assert_eq!(parts.text, rect(52.0, 83.0, 658.0, 446.0));
+        assert_eq!(parts.entry, rect(52.0, 454.0, 579.0, 480.0));
+        assert_eq!(parts.submit, rect(587.0, 454.0, 658.0, 480.0));
+        assert_eq!(parts.list, Pos2::new(52.0, 489.0));
     }
 }

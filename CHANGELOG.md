@@ -41,8 +41,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   choice in the team and class menus; Tab and the arrows no longer highlight a button there. The
   scoreboard shows the money column only when a player on a team has a value, and players without
   a team in grey.
-- **Escape over a game closes the menu together with its windows and the console**, as in the original; at the main menu it closes the window alone. The console opens with the game menu behind it and its own key closes both; at the main menu Escape closes it and brings it back.
+- **Escape closes the window in front**, as in the original, and over a game the menu goes with it. Other open windows are only hidden: the next menu shows them again as they were. The console opens with the game menu behind it and its own key closes both; at the main menu Escape closes it and brings it back.
+- **The options count only after OK or Apply.** Until then neither the game nor the server hears of them; a new name used to reach the server letter by letter. The Advanced and the content lock window write at their own OK, as there.
 - **The player list** has the original's look and rules: the server's name in the title, yourself and the bots (`CPU Player`) in the list, the first row picked, and the arrow keys and Enter to mute. Lists show the players of the moment the window opened.
+- **The console window works like the original's.** It suggests the six first commands and cvars with
+  their values, then "..."; Tab and the arrows walk through all of them, and a blank behind a half
+  word completes it. With nothing typed the arrows bring back the last 100 lines. Long lines wrap,
+  the text can be selected and copied, and it is one stream: every kill is written to it, and texts
+  sent without a line end run on in the same line. Map names behind `map` are suggested with the new
+  `con_complete_maps 1` only.
 - Options opens with the cursor in the box of the player's name, `0` leaves a team or class menu open that has no Cancel button, buttons that cannot be pressed have sunken text, and the windows of the game menu use the original's icons.
 - Every message window a server sends opens (`/top15` of a plugin), not only the first, and holds 1535 characters like the original's. What was said before the HUD starts is gone, as there.
 - A mod the player allows late starts with what the server has already told it.

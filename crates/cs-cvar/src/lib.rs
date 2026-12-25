@@ -1,5 +1,6 @@
 //! Counter-Strike 1.6 CVar registry, command dispatcher, key bindings, and `config.cfg` persistence.
 
+mod completion;
 pub mod crosshair_code;
 pub mod defaults;
 pub mod engine_texts;
@@ -13,10 +14,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::{BitAnd, BitOr};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub use completion::{CompletionEntry, MAX_HISTORY};
 use crosshair_code::Crosshair;
 
 pub const MAX_LOG_LINES: usize = 2000;
-pub const MAX_HISTORY: usize = 200;
 pub const MAX_WAIT_QUEUE: usize = 1024;
 
 /// A command waiting in the command buffer: `(tokens, alias depth, raw argument text)`. The raw
@@ -302,6 +303,8 @@ pub enum LogLevel {
 pub struct ConsoleLine {
     pub level: LogLevel,
     pub text: String,
+    /// It was printed without a line end: the next text goes on behind it.
+    pub open: bool,
 }
 
 /// High-level actions emitted by console commands for the client/server runtime to execute.
@@ -980,17 +983,6 @@ pub const NEVER_FORWARDED: &[&str] = &[
     "changelevel",
 ];
 
-/// A single live autocomplete suggestion entry for `CGameConsoleDialog`'s `m_pCompletionList`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompletionEntry {
-    /// Text inserted into the console input entry when selected.
-    pub fill: String,
-    /// Formatted popup row (`<cvar> = "<val>" (def. "<def>")` or `<cmd>` / `map <bsp>`).
-    pub display: String,
-    /// `true` when this entry is a registered CVar.
-    pub is_cvar: bool,
-}
-
 /// Whether a command (lowercase) must stay local.
 pub fn is_never_forwarded(cmd: &str) -> bool {
     NEVER_FORWARDED.contains(&cmd)
@@ -1003,7 +995,7 @@ fn next_version() -> u64 {
 }
 
 /// The cvars, in the order of their names. A frame asks for hundreds by name, so these are hashed.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Vars {
     list: Vec<CVar>,
     /// Where in the list.
@@ -1058,6 +1050,7 @@ pub struct CVarRegistry {
     log: VecDeque<ConsoleLine>,
     /// Lines ever logged, also those `log` no longer has.
     logged: u64,
+    log_clears: u64,
     history: VecDeque<String>,
     dirty: bool,
     forward_unknown: bool,
@@ -1111,7 +1104,8 @@ impl CVarRegistry {
             setinfo: BTreeMap::new(),
             log: VecDeque::with_capacity(256),
             logged: 0,
-            history: VecDeque::with_capacity(MAX_HISTORY),
+            log_clears: 0,
+            history: VecDeque::new(),
             dirty: false,
             forward_unknown: false,
             userinfo_dirty: BTreeSet::new(),
@@ -1130,6 +1124,15 @@ impl CVarRegistry {
             interp_off: false,
             snapto_flipped: false,
             max_players: 0,
+        }
+    }
+
+    /// The cvars and binds as they are now, for a dialog that hands its changes over later.
+    pub fn copy_of_settings(&self) -> Self {
+        Self {
+            vars: self.vars.clone(),
+            binds: self.binds.clone(),
+            ..Self::new_empty()
         }
     }
 
@@ -1681,8 +1684,9 @@ impl CVarRegistry {
         self.log.iter().skip(self.log.len() - new as usize)
     }
 
-    pub fn history(&self) -> &VecDeque<String> {
-        &self.history
+    /// How often `clear` emptied the console.
+    pub fn log_clears(&self) -> u64 {
+        self.log_clears
     }
 
     pub fn push_log(&mut self, level: LogLevel, text: impl Into<String>) {
@@ -1693,7 +1697,20 @@ impl CVarRegistry {
         self.log.push_back(ConsoleLine {
             level,
             text: text.into(),
+            open: false,
         });
+    }
+
+    /// `Con_Printf`: the console starts a new line only at a line end, so a text without one is
+    /// followed by the next text.
+    pub fn print(&mut self, text: &str) {
+        for piece in text.split_inclusive('\n') {
+            let line = piece.strip_suffix('\n');
+            self.info(line.unwrap_or(piece));
+            if let (None, Some(last)) = (line, self.log.back_mut()) {
+                last.open = true;
+            }
+        }
     }
 
     pub fn info(&mut self, text: impl Into<String>) {
@@ -1708,20 +1725,12 @@ impl CVarRegistry {
         self.push_log(LogLevel::Error, text);
     }
 
-    /// Execute a line typed interactively in the console (records history and echoes `] cmd`).
+    /// Runs a line sent from the console, which also shows and remembers it, even an empty one
+    /// (GameUI.dll 0x100296c0).
     pub fn execute_console_line(&mut self, line: &str) -> Vec<EngineAction> {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            return Vec::new();
-        }
-        self.push_log(LogLevel::Command, format!("] {trimmed}"));
-        if self.history.back().map(String::as_str) != Some(trimmed) {
-            if self.history.len() >= MAX_HISTORY {
-                self.history.pop_front();
-            }
-            self.history.push_back(trimmed.to_string());
-        }
-        self.execute_script(trimmed)
+        self.push_log(LogLevel::Command, format!("] {line}"));
+        self.remember_line(line);
+        self.execute_script(line)
     }
 
     /// Execute a script (multi-line or semicolon-separated), returning actions for the engine.
@@ -1809,7 +1818,9 @@ impl CVarRegistry {
         let mut out = String::new();
         for line in &self.log {
             out.push_str(&line.text.replace('\n', "\r\n"));
-            out.push_str("\r\n");
+            if !line.open {
+                out.push_str("\r\n");
+            }
         }
         out
     }
@@ -1963,6 +1974,7 @@ impl CVarRegistry {
             }
             "clear" => {
                 self.log.clear();
+                self.log_clears += 1;
             }
             "help" => {
                 self.info("Useful commands: map <name>, cvarlist, cmdlist, find <text>, bind <key> <cmd>, noclip, net_graph 1, quit");
@@ -2742,141 +2754,6 @@ impl CVarRegistry {
         }
     }
 
-    /// Tab-complete the current console input string.
-    /// Returns `(completed_text, matching_candidates)`.
-    pub fn complete(
-        &self,
-        input: &str,
-        available_maps: &[String],
-    ) -> (Option<String>, Vec<String>) {
-        let trimmed_start = input.trim_start();
-        if trimmed_start.is_empty() {
-            return (None, Vec::new());
-        }
-
-        // Complete map name after `map ` or `changelevel `
-        for prefix_cmd in ["map ", "changelevel "] {
-            if let Some(rest) = trimmed_start
-                .to_ascii_lowercase()
-                .strip_prefix(prefix_cmd)
-                .map(|r| r.trim_start().to_string())
-            {
-                let matches: Vec<String> = available_maps
-                    .iter()
-                    .filter(|m| m.to_ascii_lowercase().starts_with(&rest))
-                    .cloned()
-                    .collect();
-                let completed = common_prefix(&matches).map(|p| format!("{prefix_cmd}{p}"));
-                return (completed, matches);
-            }
-        }
-
-        // Only complete the first word when no whitespace yet
-        if trimmed_start.contains(char::is_whitespace) {
-            return (None, Vec::new());
-        }
-
-        let needle = trimmed_start.to_ascii_lowercase();
-        let mut matches = Vec::new();
-        for (cmd, _) in KNOWN_COMMANDS {
-            if cmd.starts_with(&needle) {
-                matches.push((*cmd).to_string());
-            }
-        }
-        for name in self.vars.keys() {
-            if name.starts_with(&needle) {
-                matches.push(name.clone());
-            }
-        }
-        for name in self.aliases.keys() {
-            if name.starts_with(&needle) {
-                matches.push(name.clone());
-            }
-        }
-        matches.sort();
-        matches.dedup();
-        let completed = common_prefix(&matches);
-        (completed, matches)
-    }
-
-    /// Live `CGameConsoleDialog` autocomplete dropdown entries matching `input`:
-    /// - For `map <partial>` / `changelevel <partial>`, returns `map <bsp_name>`.
-    /// - For single-word input, returns CVars formatted as `<name> = "<value>" (def. "<default>")`
-    ///   and commands formatted as `<cmd_name>`, sorted alphabetically.
-    pub fn completion_entries(
-        &self,
-        input: &str,
-        available_maps: &[String],
-    ) -> Vec<CompletionEntry> {
-        let trimmed_start = input.trim_start();
-        if trimmed_start.is_empty() {
-            return Vec::new();
-        }
-
-        let lower = trimmed_start.to_ascii_lowercase();
-        for prefix_cmd in ["map ", "changelevel "] {
-            if let Some(rest) = lower.strip_prefix(prefix_cmd) {
-                let needle = rest.trim_start();
-                let mut out: Vec<CompletionEntry> = available_maps
-                    .iter()
-                    .filter(|m| m.to_ascii_lowercase().starts_with(needle))
-                    .map(|m| {
-                        let full = format!("{prefix_cmd}{m}");
-                        CompletionEntry {
-                            display: full.clone(),
-                            fill: full,
-                            is_cvar: false,
-                        }
-                    })
-                    .collect();
-                out.sort_by(|a, b| a.fill.cmp(&b.fill));
-                out.dedup_by(|a, b| a.fill == b.fill);
-                return out;
-            }
-        }
-
-        if trimmed_start.contains(char::is_whitespace) {
-            return Vec::new();
-        }
-
-        let mut map: BTreeMap<String, CompletionEntry> = BTreeMap::new();
-        for (cmd, _) in KNOWN_COMMANDS {
-            if cmd.starts_with(&lower) {
-                let name = (*cmd).to_string();
-                map.entry(name.clone()).or_insert(CompletionEntry {
-                    fill: name.clone(),
-                    display: name,
-                    is_cvar: false,
-                });
-            }
-        }
-        for (name, cvar) in self.vars.iter() {
-            if name.starts_with(&lower) {
-                map.insert(
-                    name.clone(),
-                    CompletionEntry {
-                        fill: name.clone(),
-                        display: format!(
-                            "{name} = \"{}\" (def. \"{}\")",
-                            cvar.value, cvar.default_value
-                        ),
-                        is_cvar: true,
-                    },
-                );
-            }
-        }
-        for (name, body) in &self.aliases {
-            if name.starts_with(&lower) && !self.vars.contains_key(name) {
-                map.entry(name.clone()).or_insert(CompletionEntry {
-                    fill: name.clone(),
-                    display: format!("{name} : {body}"),
-                    is_cvar: false,
-                });
-            }
-        }
-        map.into_values().collect()
-    }
-
     /// Serialize archived CVars, key bindings, and local `setinfo` entries to authentic CS 1.6
     /// `config.cfg` format (`hw.dll` `Host_WriteConfiguration` / `Info_WriteVars` `0x101d3ef0`).
     pub fn serialize_config(&self) -> String {
@@ -3026,23 +2903,6 @@ fn format_cvar_number(v: f64) -> String {
     }
 }
 
-fn common_prefix(items: &[String]) -> Option<String> {
-    let first = items.first()?;
-    let mut prefix = first.clone();
-    for item in &items[1..] {
-        let len = prefix
-            .bytes()
-            .zip(item.bytes())
-            .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
-            .count();
-        prefix.truncate(len);
-        if prefix.is_empty() {
-            return None;
-        }
-    }
-    Some(prefix)
-}
-
 #[cfg(test)]
 mod tests {
     /// Typed into the original (Steam build 10210) and answered by it.
@@ -3189,8 +3049,8 @@ mod tests {
     }
 
     #[test]
-    fn retail_defaults_binds_and_completion_entries_match_cs16() {
-        let mut reg = CVarRegistry::new_with_defaults();
+    fn retail_defaults_and_binds_match_cs16() {
+        let reg = CVarRegistry::new_with_defaults();
         assert_eq!(reg.get_str("developer"), "0");
         assert_eq!(reg.get_str("sv_maxupdaterate"), "30.0");
         assert_eq!(reg.get_str("cl_viewmodel_lag"), "0");
@@ -3218,23 +3078,6 @@ mod tests {
                 "default bind for {key}"
             );
         }
-
-        reg.set("sv_gravity", "700");
-        let cvar_hits = reg.completion_entries("sv_grav", &[]);
-        assert_eq!(cvar_hits.len(), 1);
-        assert!(cvar_hits[0].is_cvar);
-        assert_eq!(cvar_hits[0].fill, "sv_gravity");
-        assert_eq!(cvar_hits[0].display, "sv_gravity = \"700\" (def. \"800\")");
-
-        let maps = vec![
-            "de_dust2".to_string(),
-            "de_inferno".to_string(),
-            "cs_office".to_string(),
-        ];
-        let map_hits = reg.completion_entries("map de_", &maps);
-        assert_eq!(map_hits.len(), 2);
-        assert_eq!(map_hits[0].fill, "map de_dust2");
-        assert_eq!(map_hits[1].fill, "map de_inferno");
     }
 
     #[test]
@@ -3470,19 +3313,6 @@ mod tests {
         assert_eq!(reg.get_str("sensitivity"), "3.0");
         assert!(reg.execute_script("sensitivity 2").is_empty());
         assert_eq!(reg.get_str("sensitivity"), "2");
-    }
-
-    #[test]
-    fn gap_030_aliases_are_tab_completed() {
-        let mut reg = CVarRegistry::new_with_defaults();
-        reg.execute_script(r#"alias my_buy_kit "ak47; vesthelm""#);
-        let (done, list) = reg.complete("my_buy", &[]);
-        assert_eq!(list, vec!["my_buy_kit".to_string()]);
-        assert_eq!(done.as_deref(), Some("my_buy_kit"));
-        let entries = reg.completion_entries("my_buy", &[]);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].fill, "my_buy_kit");
-        assert!(!entries[0].is_cvar);
     }
 
     fn registry_with_locked_cvars() -> CVarRegistry {
@@ -3844,24 +3674,6 @@ mod tests {
         restored.execute_script(&saved);
         assert!((restored.get_f32("sensitivity") - 1.85).abs() < 1e-6);
         assert_eq!(restored.bind_for_key("w"), Some("+forward"));
-    }
-
-    #[test]
-    fn autocompletes_commands_cvars_and_maps() {
-        let reg = CVarRegistry::new_with_defaults();
-        let maps = vec![
-            "de_aztec".to_string(),
-            "de_dust".to_string(),
-            "de_dust2".to_string(),
-            "de_inferno".to_string(),
-        ];
-
-        let (done, list) = reg.complete("map de_d", &maps);
-        assert_eq!(done.as_deref(), Some("map de_dust"));
-        assert_eq!(list, vec!["de_dust", "de_dust2"]);
-
-        let (done_cvar, _) = reg.complete("cl_crosshair_co", &maps);
-        assert_eq!(done_cvar.as_deref(), Some("cl_crosshair_color"));
     }
 
     #[test]

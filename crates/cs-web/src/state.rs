@@ -24,7 +24,8 @@ use cs_client::audio::{
 };
 use cs_client::camera::Camera;
 use cs_client::hudtext::{
-    format_message_with_titles, format_say_line, format_saytext_with_titles, format_screen_text,
+    console_message, format_message_with_titles, format_say_line, format_saytext_with_titles,
+    format_screen_text,
 };
 use cs_client::input::{
     ConsoleRoute, FramePacer, HostState, KeyboardLookParams, MoveSpeeds, code_to_goldsrc,
@@ -54,9 +55,9 @@ use cs_client::ui::screens::buy_team_class::{
 };
 use cs_client::ui::screens::{
     CommandMenuUi, DemoPlayerUi, DemoTransportState, DemoUiAction, DialogRenderCtx,
-    DisconnectErrorDialog, LoadingDialogUi, MotdRenderCtx, MotdVguiUi, PlayerListDialogUi,
-    PlayerListSource, ServerPasswordUi, ServerWindowCtx, SpecSidebarPlayer, SpectatorMode,
-    SpectatorRenderCtx, SpectatorVguiUi, WindowKey, collect_spec_sidebar_players,
+    DisconnectErrorDialog, LoadingDialogUi, MenuWindow, MenuWindows, MotdRenderCtx, MotdVguiUi,
+    PlayerListDialogUi, PlayerListSource, ServerPasswordUi, ServerWindowCtx, SpecSidebarPlayer,
+    SpectatorMode, SpectatorRenderCtx, SpectatorVguiUi, WindowKey, collect_spec_sidebar_players,
     follow_server_windows,
     motd::{WINDOW_BRIEFING, WINDOW_SPECTATOR_HELP},
     window_key,
@@ -503,6 +504,7 @@ pub struct WebClientState {
     spec_scoreboard_seen: i32,
     pub console_ui: ConsoleUi,
     pub options_ui: OptionsUi,
+    menu_windows: MenuWindows,
     pub chat_ui: ChatInputUi,
     pub buy_team_class_ui: BuyClassTeamMenuUi,
     pub motd_ui: MotdVguiUi,
@@ -543,7 +545,7 @@ pub struct WebClientState {
     light_level: u8,
     hud_menu_since: Option<(f64, String)>,
     console_notify_lines: Vec<(String, f64)>,
-    last_log_seen: usize,
+    last_log_seen: u64,
     /// The server's word on `sv_cheats` as it was in the last frame.
     server_cheats: Option<bool>,
     was_in_game: bool,
@@ -592,7 +594,7 @@ impl WebClientState {
             let _ = cvars.execute_file("config.cfg", &cfg);
         }
         cvars.clear_dirty();
-        let last_log_seen = cvars.log_lines().len();
+        let last_log_seen = cvars.log_count();
         Self {
             staged_files: Vec::new(),
             vfs: None,
@@ -649,6 +651,7 @@ impl WebClientState {
             spec_scoreboard_seen: 0,
             console_ui: ConsoleUi::default(),
             options_ui: OptionsUi::default(),
+            menu_windows: MenuWindows::default(),
             chat_ui: ChatInputUi::default(),
             buy_team_class_ui: BuyClassTeamMenuUi::default(),
             motd_ui: MotdVguiUi::default(),
@@ -982,15 +985,10 @@ impl WebClientState {
     pub fn any_modal_open(&self) -> bool {
         self.menu_ui.visible
             || self.console_ui.open
-            || self.options_ui.open
             || self.chat_ui.open
             || self.server_window_open()
             || self.command_menu_ui.open
             || self.loading_ui.visible
-            || self.player_list_ui.open
-            || self.demo_player_ui.open
-            || self.password_ui.open
-            || self.disconnect_err_ui.open
             || !self.mod_transfer.pending_approvals().is_empty()
     }
 
@@ -1330,7 +1328,6 @@ impl WebClientState {
         self.scoreboard_toggled = false;
         self.menu_ui.visible = false;
         self.console_ui.hide();
-        self.options_ui.open = false;
         self.chat_ui.open = false;
         self.stop_music_immediate();
         self.cvars.set_forward_unknown(true);
@@ -2295,15 +2292,15 @@ impl WebClientState {
                     EngineAction::WriteConfig => self.save_config(),
                     EngineAction::ToggleConsole => self.toggle_console(),
                     EngineAction::ToggleMenu => {
-                        if (self.console_ui.open || self.menu_dialog_open()) && self.hide_game_ui()
-                        {
+                        let shown = |window| self.menu_window_shown(window);
+                        if let Some(window) = self.menu_windows.front(shown) {
+                            self.close_menu_window(window);
+                            self.hide_game_ui();
                             continue;
                         }
                         // These pages close, and the same key press opens the game menu.
                         let had_page = self.motd_ui.open || self.buy_team_class_ui.is_open();
-                        if self.console_ui.open {
-                            self.console_ui.close();
-                        } else if self.buy_grid_open() {
+                        if self.buy_grid_open() {
                             self.buy_team_class_ui.grid_step_back();
                             if !self.buy_team_class_ui.is_open() {
                                 self.clear_vgui_menu();
@@ -2315,22 +2312,8 @@ impl WebClientState {
                             self.menu_ui.visible = self.is_session_active();
                         } else if self.command_menu_ui.open {
                             self.command_menu_ui.set_open(false);
-                        } else if self.player_list_ui.open {
-                            self.player_list_ui.open = false;
-                        } else if self.demo_player_ui.open {
-                            self.demo_player_ui.open = false;
-                        } else if self.password_ui.open {
-                            self.password_ui.open = false;
-                        } else if self.disconnect_err_ui.open {
-                            self.disconnect_err_ui.open = false;
                         } else if self.chat_ui.open {
                             self.chat_ui.open = false;
-                        } else if self.options_ui.open {
-                            self.options_ui.cancel_and_close(&mut self.cvars);
-                        } else if self.menu_ui.new_game_open {
-                            self.menu_ui.new_game_open = false;
-                        } else if self.menu_ui.find_servers_open {
-                            self.menu_ui.find_servers_open = false;
                         } else if !self.menu_ui.visible
                             && let Some(snd) = self.weapon_menu.cancel()
                         {
@@ -2541,12 +2524,14 @@ impl WebClientState {
                     }
                     EngineAction::OpenPlayerList => {
                         self.player_list_ui.activate();
+                        self.menu_ui.visible = true;
                     }
                     EngineAction::OpenDemoPlayer(path) => {
                         if let Some(p) = path {
                             self.demo_player_ui.load_demo(&p);
                         }
                         self.demo_player_ui.open = true;
+                        self.menu_ui.visible = true;
                     }
                     EngineAction::SpecMode(args) => {
                         use cs_client::spectator_inset::{
@@ -3019,26 +3004,16 @@ impl WebClientState {
         }
 
         // Capture new console log lines for top-left `developer 1` / `contimes` notify overlay.
-        let log_len = self.cvars.log_lines().len();
-        if log_len > self.last_log_seen {
+        if self.cvars.log_count() != self.last_log_seen {
             let now_t = f64::from(self.time_sec);
-            let new_entries: Vec<String> = self
-                .cvars
-                .log_lines()
-                .iter()
-                .skip(self.last_log_seen)
-                .map(|entry| entry.text.clone())
-                .collect();
-            for text in new_entries {
-                self.console_notify_lines.push((text, now_t));
-            }
+            let new = self.cvars.log_since(self.last_log_seen);
+            self.console_notify_lines
+                .extend(new.map(|line| (line.text.clone(), now_t)));
             if self.console_notify_lines.len() > 16 {
                 let excess = self.console_notify_lines.len() - 16;
                 self.console_notify_lines.drain(..excess);
             }
-            self.last_log_seen = log_len;
-        } else if log_len < self.last_log_seen {
-            self.last_log_seen = log_len;
+            self.last_log_seen = self.cvars.log_count();
         }
 
         let multiplayer = self.current_max_clients() > 1;
@@ -3816,10 +3791,12 @@ impl WebClientState {
             .map(str::to_string);
 
         let stamp = hud.message_time;
-        for d in hud.deaths.drain(..) {
-            self.hud_deaths.push((d.named(&names), stamp));
-        }
         let mut printed = Vec::new();
+        for d in hud.deaths.drain(..) {
+            let kill = d.named(&names);
+            printed.push(kill.console_text());
+            self.hud_deaths.push((kill, stamp));
+        }
         if self.cvars.get_bool("hud_saytext_internal") {
             printed.extend(self.hud_chat.step(now, chat_life));
         }
@@ -3878,12 +3855,12 @@ impl WebClientState {
                     printed.extend(say(&hud.players, slot, text));
                 }
                 // `HUD_PRINTNOTIFY` and `HUD_PRINTCONSOLE` (client.dll 0x10069560).
-                1 | 2 => printed.push(text),
+                1 | 2 => printed.push(console_message(&text, line.dest == 1)),
                 _ => {}
             }
         }
         for text in printed {
-            self.cvars.info(text.trim_end_matches('\n'));
+            self.cvars.print(&text);
         }
         if let Some(text) = hud.center_print.take()
             && !got_dest4
@@ -3982,39 +3959,43 @@ impl WebClientState {
         self.server_window_open() && !self.dialog_has_keys()
     }
 
-    /// A window of the game menu is open.
-    fn menu_dialog_open(&self) -> bool {
-        self.options_ui.open
-            || self.player_list_ui.open
-            || self.demo_player_ui.open
-            || self.password_ui.open
-            || self.disconnect_err_ui.open
-            || self.menu_ui.new_game_open
-            || self.menu_ui.find_servers_open
+    /// A window of the game menu is in the picture. An open one is hidden while the menu is.
+    fn menu_window_shown(&self, window: MenuWindow) -> bool {
+        let open = match window {
+            MenuWindow::Console => return self.console_ui.open,
+            MenuWindow::Options => self.options_ui.open,
+            MenuWindow::PlayerList => self.player_list_ui.open,
+            MenuWindow::DemoPlayer => self.demo_player_ui.open,
+            MenuWindow::Password => self.password_ui.open,
+            MenuWindow::DisconnectError => self.disconnect_err_ui.open,
+            MenuWindow::QuitPrompt => false,
+            MenuWindow::NewGame => self.menu_ui.new_game_open,
+            MenuWindow::FindServers => self.menu_ui.find_servers_open,
+        };
+        open && self.menu_ui.visible
     }
 
-    /// Changes in the options that were not applied are lost.
-    fn close_menu_dialogs(&mut self) {
-        if self.options_ui.open {
-            self.options_ui.cancel_and_close(&mut self.cvars);
+    fn close_menu_window(&mut self, window: MenuWindow) {
+        match window {
+            MenuWindow::Console => self.console_ui.close(),
+            MenuWindow::Options => self.options_ui.close_front(&mut self.cvars),
+            MenuWindow::PlayerList => self.player_list_ui.open = false,
+            MenuWindow::DemoPlayer => self.demo_player_ui.open = false,
+            MenuWindow::Password => self.password_ui.open = false,
+            MenuWindow::DisconnectError => self.disconnect_err_ui.open = false,
+            MenuWindow::QuitPrompt => {}
+            MenuWindow::NewGame => self.menu_ui.new_game_open = false,
+            MenuWindow::FindServers => self.menu_ui.find_servers_open = false,
         }
-        self.player_list_ui.open = false;
-        self.demo_player_ui.open = false;
-        self.password_ui.open = false;
-        self.disconnect_err_ui.open = false;
-        self.menu_ui.new_game_open = false;
-        self.menu_ui.find_servers_open = false;
     }
 
-    /// The menu goes with all its windows and the console (hw.dll 0x1022c0a0), but only over a game.
-    fn hide_game_ui(&mut self) -> bool {
-        if !self.is_session_active() {
-            return false;
+    /// The menu goes with the console and takes its windows along (hw.dll 0x1022c0a0), but only
+    /// over a game. What is open is there again with the next menu.
+    fn hide_game_ui(&mut self) {
+        if self.is_session_active() {
+            self.console_ui.hide();
+            self.menu_ui.visible = false;
         }
-        self.close_menu_dialogs();
-        self.console_ui.hide();
-        self.menu_ui.visible = false;
-        true
     }
 
     /// `toggleconsole`: the console comes with the game menu and goes alone (hw.dll 0x101bc360).
@@ -4039,14 +4020,20 @@ impl WebClientState {
 
     /// A window in front of the game and its menu has the keys.
     fn dialog_has_keys(&self) -> bool {
-        self.console_ui.open
-            || self.chat_ui.open
-            || self.options_ui.open
-            || self.player_list_ui.open
-            || self.demo_player_ui.open
-            || self.password_ui.open
-            || self.disconnect_err_ui.open
+        // The menu itself knows of its other two.
+        let windows = [
+            MenuWindow::Console,
+            MenuWindow::Options,
+            MenuWindow::PlayerList,
+            MenuWindow::DemoPlayer,
+            MenuWindow::Password,
+            MenuWindow::DisconnectError,
+        ];
+        self.chat_ui.open
             || self.loading_ui.visible
+            || windows
+                .into_iter()
+                .any(|window| self.menu_window_shown(window))
     }
 
     /// The open menu is the buy menu of `cl_buymenu_style 1`.
@@ -5617,17 +5604,21 @@ impl WebClientState {
             self.options_ui
                 .set_rtx_capability(r.rtx_supported, r.rtx_unavailable_reason);
         }
-        self.options_ui.show(
-            ctx,
-            &mut self.vgui_rt,
-            &mut self.cvars,
-            &OptionsRenderCtx {
-                vfs: self.vfs.as_ref(),
-                loc: self.loc.as_ref(),
-                palette: r.vgui_palette,
-                steam_icon: r.steam_icon,
-            },
-        );
+        // They wait for the next menu while this one is hidden.
+        let menu_shown = self.menu_ui.visible;
+        if menu_shown {
+            self.options_ui.show(
+                ctx,
+                &mut self.vgui_rt,
+                &mut self.cvars,
+                &OptionsRenderCtx {
+                    vfs: self.vfs.as_ref(),
+                    loc: self.loc.as_ref(),
+                    palette: r.vgui_palette,
+                    steam_icon: r.steam_icon,
+                },
+            );
+        }
 
         // VGUI2 Dialogs: Loading, PlayerList, DemoPlayer, Password, DisconnectError, ModApproval.
         let dlg_ctx = DialogRenderCtx {
@@ -5654,13 +5645,16 @@ impl WebClientState {
             bots: &bots,
             server: server.map(|hud| hud.server_name.as_str()),
         };
-        let vban_cmd = self
-            .player_list_ui
-            .show(ctx, &mut self.vgui_rt, &players, &dlg_ctx);
-        let demo_actions = self.demo_player_ui.show(ctx, &mut self.vgui_rt, &dlg_ctx);
-        let pw_submit = self.password_ui.show(ctx, &mut self.vgui_rt, &dlg_ctx);
-        self.disconnect_err_ui
-            .show(ctx, &mut self.vgui_rt, &dlg_ctx);
+        let mut vban_cmd = None;
+        let mut demo_actions = Vec::new();
+        let mut pw_submit = None;
+        if menu_shown {
+            let vgui = &mut self.vgui_rt;
+            vban_cmd = self.player_list_ui.show(ctx, vgui, &players, &dlg_ctx);
+            demo_actions = self.demo_player_ui.show(ctx, vgui, &dlg_ctx);
+            pw_submit = self.password_ui.show(ctx, vgui, &dlg_ctx);
+            self.disconnect_err_ui.show(ctx, vgui, &dlg_ctx);
+        }
 
         let pending_mod_approvals = self.mod_transfer.pending_approvals();
         let mod_decisions = draw_mod_approval_prompt(ctx, &pending_mod_approvals);
@@ -5678,6 +5672,10 @@ impl WebClientState {
                 steam_icon: r.steam_icon,
             },
         ));
+
+        let mut windows = std::mem::take(&mut self.menu_windows);
+        windows.follow(ctx, |window| self.menu_window_shown(window));
+        self.menu_windows = windows;
 
         // Drain VGUI2 rollover/click UI sounds into WebAudio!
         for ui_snd in self.vgui_rt.take_ui_sounds() {
@@ -5734,9 +5732,7 @@ impl WebClientState {
             self.disconnect();
         }
         if should_resume {
-            self.menu_ui.visible = false;
-            self.options_ui.open = false;
-            self.console_ui.hide();
+            self.hide_game_ui();
             self.chat_ui.open = false;
         }
         if self.options_ui.hd_models_changed {

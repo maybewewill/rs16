@@ -657,7 +657,7 @@ pub fn decode_cs_usermsg(name: &str, payload: &[u8]) -> Result<CsUserMsg, ProtoE
         "ServerName" => CsUserMsg::ServerName(r.read_str()?),
         "MOTD" => CsUserMsg::Motd {
             finished: r.read_u8()? != 0,
-            text: r.read_str()?,
+            text: r.read_str_raw()?,
         },
         "HideWeapon" => CsUserMsg::HideWeapon(r.read_u8()?),
         "ItemStatus" => CsUserMsg::ItemStatus(r.read_u8()?),
@@ -1189,7 +1189,7 @@ pub fn encode_cs_usermsg(msg: &CsUserMsg) -> (&str, Vec<u8>) {
         }
         CsUserMsg::Motd { finished, text } => {
             w.write_u8(u8::from(*finished));
-            w.write_str(text);
+            w.write_str_raw(text);
             "MOTD"
         }
         CsUserMsg::HideWeapon(flags) => {
@@ -1460,6 +1460,22 @@ pub fn encode_cs_usermsg(msg: &CsUserMsg) -> (&str, Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pages of servers often come in Windows-1251, and a letter may be cut between two messages.
+    #[test]
+    fn the_message_of_the_day_keeps_bytes_that_are_no_utf_8() {
+        let mut bytes: Vec<u8> = vec![1];
+        bytes.extend("<b>é</b>".bytes());
+        bytes.extend(0x80..=0xff);
+        bytes.push(0);
+        let msg = decode_cs_usermsg("MOTD", &bytes).unwrap();
+        let CsUserMsg::Motd { finished, text } = &msg else {
+            panic!("{msg:?}")
+        };
+        assert!(*finished && text.starts_with("<b>é</b>\u{f780}\u{f781}"));
+        assert!(text.ends_with("\u{f7fe}\u{f7ff}"));
+        assert_eq!(encode_cs_usermsg(&msg), ("MOTD", bytes));
+    }
 
     #[test]
     fn cs_usermsgs_roundtrip_cleanly() {

@@ -18,6 +18,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
+use cs_proto48::bitbuf::raw_byte;
 use cs_proto48::messages::{CustomizationMsg, SpawnStaticMsg, SvcMessage};
 use cs_proto48::tempent::TempEffect;
 use cs_proto48::usermsg::CsUserMsg;
@@ -264,6 +265,39 @@ impl DeathNotice {
         self.killer_name = of(self.killer);
         self.victim_name = of(self.victim);
         self
+    }
+
+    /// What the console says about it (client.dll `0x10048270`).
+    pub fn console_text(&self) -> String {
+        let killer = self.killer_name.as_deref().unwrap_or_default();
+        let victim = self.victim_name.as_deref().unwrap_or_default();
+        let weapon = self.weapon.as_str();
+        if self.victim == u8::MAX {
+            return format!("{killer} killed a {weapon}\n");
+        }
+        let stars = if self.headshot { " ***" } else { "" };
+        let mut text = if self.killer == self.victim || self.killer == 0 {
+            let how = if weapon == "world" {
+                "died"
+            } else {
+                "killed self"
+            };
+            format!("{victim} {how}")
+        } else if weapon == "teammate" {
+            format!("{killer} killed his teammate {victim}")
+        } else {
+            let before = if self.headshot { "*** " } else { "" };
+            format!("{before}{killer} killed {victim}")
+        };
+        if weapon != "world" && weapon != "teammate" {
+            let with = if self.headshot {
+                "with a headshot from"
+            } else {
+                "with"
+            };
+            text += &format!(" {with} {weapon}");
+        }
+        text + stars + "\n"
     }
 }
 
@@ -758,6 +792,9 @@ pub struct HudState {
     /// `MOTD`, the parts received so far; complete when [`HudState::motd_complete`].
     pub motd: String,
     pub motd_complete: bool,
+    /// The title of the window with the message: [`HudState::server_name`] when it opened. A plugin
+    /// names its page by a `ServerName` before and the real one after it.
+    pub motd_title: String,
     pub server_name: String,
     pub damage: Option<DamageState>,
     pub damage_history: VecDeque<(DamageState, f64)>,
@@ -889,6 +926,7 @@ impl Default for HudState {
             buy_closed: false,
             motd: String::new(),
             motd_complete: false,
+            motd_title: String::new(),
             server_name: String::new(),
             damage: None,
             damage_history: VecDeque::new(),
@@ -996,6 +1034,7 @@ impl HudState {
         }
         if self.vgui_menu.is_none() {
             self.vgui_menu = Some(menu);
+            self.name_message_window();
         } else if !self.vgui_menu.iter().chain(&self.vgui_waiting).any(known) {
             self.vgui_waiting.push_back(menu);
         }
@@ -1004,6 +1043,15 @@ impl HudState {
     /// The open window closes, and the next one opens (client.dll 0x100ab0a0).
     pub fn close_vgui_menu(&mut self) {
         self.vgui_menu = self.vgui_waiting.pop_front();
+        self.name_message_window();
+    }
+
+    /// The message of the day takes its title when it opens, not when it comes (client.dll
+    /// 0x100aa640).
+    fn name_message_window(&mut self) {
+        if (self.vgui_menu.as_ref()).is_some_and(|menu| menu.menu_id == VGUI_MENU_MOTD) {
+            self.motd_title = self.server_name.clone();
+        }
     }
 
     /// Every window closes (client.dll 0x1002e3f0).
@@ -1514,8 +1562,20 @@ impl HudState {
                     self.motd.clear();
                     self.motd_complete = false;
                 }
-                let room = MAX_MOTD_BYTES.saturating_sub(self.motd.len());
-                self.motd.push_str(&truncated(text, room));
+                let bytes = |c: char| {
+                    if raw_byte(c).is_some() {
+                        1
+                    } else {
+                        c.len_utf8()
+                    }
+                };
+                let have: usize = self.motd.chars().map(bytes).sum();
+                let mut room = MAX_MOTD_BYTES.saturating_sub(have);
+                self.motd.extend(text.chars().take_while(|c| {
+                    let fits = bytes(*c) <= room;
+                    room = room.saturating_sub(bytes(*c));
+                    fits
+                }));
                 self.motd_complete = *finished;
                 // Every whole one opens the window, so a plugin can show its own (client.dll
                 // 0x100acb30).
@@ -2527,6 +2587,54 @@ mod tests {
         }
     }
 
+    /// `show_motd` of a plugin sends the name of its page, the page and the name of the server. The
+    /// window has the name that counts when it opens.
+    #[test]
+    fn the_message_window_takes_its_title_when_it_opens() {
+        let name = |name: &str| um("ServerName", CsUserMsg::ServerName(name.into()));
+        let page = |h: &mut HudState| {
+            h.handle(&name("Top players"), 0.0);
+            for finished in [false, true] {
+                let text = "part ".into();
+                h.handle(&um("MOTD", CsUserMsg::Motd { finished, text }), 0.0);
+            }
+            h.handle(&name("The server"), 0.0);
+        };
+        let mut h = HudState::default();
+        h.handle(&name("The server"), 0.0);
+        page(&mut h);
+        assert_eq!(h.motd_title, "Top players");
+        h.close_vgui_menus();
+        // Behind another window it opens later, when the server has its own name again.
+        let menu = CsUserMsg::VguiMenu {
+            menu_id: 2,
+            keys_bitmask: 0x3ff,
+            time: -1,
+            multipart: false,
+            name: String::new(),
+        };
+        h.handle(&um("VGUIMenu", menu), 0.0);
+        page(&mut h);
+        assert_eq!(h.vgui_menu.as_ref().map(|menu| menu.menu_id), Some(2));
+        h.close_vgui_menu();
+        assert_eq!(h.vgui_menu, Some(VguiMenuState::window(VGUI_MENU_MOTD)));
+        assert_eq!(h.motd_title, "The server");
+    }
+
+    /// The limit counts the bytes of the message, also those that are no UTF-8.
+    #[test]
+    fn the_message_of_the_day_is_cut_by_its_bytes() {
+        let mut h = HudState::default();
+        for (text, finished) in [("\u{f7ff}".repeat(1000), false), ("é".repeat(600), true)] {
+            h.handle(&um("MOTD", CsUserMsg::Motd { finished, text }), 0.0);
+        }
+        assert_eq!(h.motd.chars().filter(|c| *c == '\u{f7ff}').count(), 1000);
+        assert_eq!(
+            h.motd.chars().filter(|c| *c == 'é').count(),
+            (MAX_MOTD_BYTES - 1000) / 2
+        );
+    }
+
     #[test]
     fn logs_menus_bars_and_the_motd() {
         let mut h = HudState::default();
@@ -3122,6 +3230,30 @@ mod tests {
             (kill.killer_name, kill.victim_name),
             (Some("a".into()), None)
         );
+    }
+
+    #[test]
+    fn the_console_names_a_kill_like_the_original() {
+        let said = |killer, victim, headshot, weapon: &str| {
+            let kill = DeathNotice {
+                killer,
+                victim,
+                headshot,
+                weapon: weapon.into(),
+                ..DeathNotice::default()
+            };
+            let names = BTreeMap::from([(0, "a".to_string()), (1, "b".to_string())]);
+            kill.named(&names).console_text()
+        };
+        assert_eq!(said(1, 2, false, "usp"), "a killed b with usp\n");
+        assert_eq!(
+            said(1, 2, true, "ak47"),
+            "*** a killed b with a headshot from ak47 ***\n"
+        );
+        assert_eq!(said(1, 2, false, "teammate"), "a killed his teammate b\n");
+        assert_eq!(said(2, 2, false, "grenade"), "b killed self with grenade\n");
+        assert_eq!(said(0, 2, false, "world"), "b died\n");
+        assert_eq!(said(1, 255, false, "scientist"), "a killed a scientist\n");
     }
 
     fn server_info() -> SvcMessage {

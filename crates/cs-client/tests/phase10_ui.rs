@@ -48,7 +48,7 @@ use cs_client::ui::vgui2::controls::{
     ListSortDir, VguiControlState, VguiSliderState, align_to_egui,
 };
 use cs_client::ui::vgui2::{
-    HtmlBlock, VguiEvent, VguiRuntime, client_ui_viewport, install_marlett_into_egui,
+    VguiEvent, VguiRuntime, client_ui_viewport, install_marlett_into_egui,
     install_scheme_fonts_into_egui, paint_html_doc_vgui, parse_html_doc,
 };
 use cs_client::ui::{
@@ -865,8 +865,13 @@ fn ui_screen_motd_html_parses_tags_colors_and_renders_res() {
     let doc = parse_html_doc(
         "<html><body bgcolor=\"#102030\"><h1>Welcome</h1><p><font color=\"#FFAA00\">Rules</font><a href=\"http://example.com\">Link</a></p></body></html>",
     );
-    assert_eq!(doc.bg_color, Some([0x10, 0x20, 0x30, 0xFF]));
-    assert!(!doc.blocks.is_empty());
+    assert_eq!(doc.background(), Some([0x10, 0x20, 0x30, 0xFF]));
+    let texts = doc.texts(600);
+    let words: Vec<_> = texts.iter().map(|t| t.text.as_str()).collect();
+    assert_eq!(words, ["Welcome", "Rules", "Link"]);
+    assert!(texts[0].bold && texts[0].size > texts[1].size);
+    assert_eq!(texts[1].color, [0xFF, 0xAA, 0x00, 0xFF]);
+    assert_eq!(texts[2].link.as_deref(), Some("http://example.com"));
 
     let mut motd = MotdVguiUi::default();
     motd.open_motd("<b>Hello</b>");
@@ -1823,11 +1828,13 @@ fn ui_html_parses_css_font_line_height_and_blank_br() {
         body { background: #000; margin: 8px; color: #FFB000; font: normal 16px/20px Verdana, sans-serif; }
     </style></head><body>Line 1<br><br>Line 3</body></html>"#;
     let doc = parse_html_doc(html);
-    assert_eq!(doc.body_font_size, 16.0);
-    assert_eq!(doc.line_height, Some(20.0));
-    assert_eq!(doc.margin, 8.0);
-    assert_eq!(doc.blocks.len(), 3);
-    assert!(matches!(&doc.blocks[1], HtmlBlock::Paragraph { spans, .. } if spans.is_empty()));
+    let texts = doc.texts(600);
+    let first = &texts[0];
+    let last = texts.last().unwrap();
+    assert_eq!((first.text.as_str(), last.text.as_str()), ("Line", "3"));
+    assert_eq!((first.size, first.x), (16, 8));
+    // The empty line between them is as high as the others.
+    assert_eq!(last.y - first.y, 2 * 20);
 }
 
 #[test]
@@ -1872,7 +1879,7 @@ fn ui_scoreboard_and_console_rects_scale_across_resolutions() {
             con1024.width(),
             con1024.height()
         ),
-        (57.0, 57.0, 796.0, 569.0)
+        (56.0, 56.0, 796.0, 568.0)
     );
 }
 

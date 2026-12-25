@@ -1953,6 +1953,12 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         "Console character encoding codepage",
     );
     reg.register(
+        "con_complete_maps",
+        "0",
+        arch,
+        "The console suggests map names behind map and changelevel",
+    );
+    reg.register(
         "con_mapfilter",
         "1",
         arch,

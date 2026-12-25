@@ -178,6 +178,16 @@ pub fn format_message_with_titles(
     format_with_titles_inner(text, params, loc, titles, TextFor::Line)
 }
 
+/// A message for the console as it is printed there (client.dll 0x10069560): 127 bytes at most, one
+/// of which marks a `notify` message, and a carriage return is a line end.
+pub fn console_message(text: &str, notify: bool) -> String {
+    let mut end = text.len().min(if notify { 126 } else { 127 });
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].replace('\r', "\n")
+}
+
 /// The text of a hint or a centre print, with the carriage returns of the language file: a hint
 /// gives each the width and the time of a letter (client.dll 0x10037090), a centre print starts a
 /// new line at each and passes over line feeds (0x10058d60).
@@ -409,6 +419,15 @@ pub fn strip_html(html: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_console_message_loses_its_end() {
+        assert_eq!(console_message("a\rb\n", false), "a\nb\n");
+        let long = format!("{}\n", "x".repeat(130));
+        assert_eq!(console_message(&long, false), "x".repeat(127));
+        assert_eq!(console_message(&long, true), "x".repeat(126));
+        assert_eq!(console_message(&"щ".repeat(80), false).len(), 126);
+    }
 
     #[test]
     fn titles_entry_wins_over_a_token_of_the_same_name() {

@@ -5,12 +5,14 @@ use cs_assets::scheme::LocalizationTable;
 use cs_assets::vgui_res::{ControlKind, TextAlignment, VguiCoordMode};
 use cs_clientcore::hud::HudState;
 use cs_vfs::Vfs;
-use egui::{Color32, Key, Pos2, Rect, ScrollArea, Vec2};
+use egui::{Color32, Key, Pos2, Rect, Vec2};
 
 use crate::ui::SizedArea;
 use crate::ui::vgui2::font_atlas::VguiTextDrawOpts;
 use crate::ui::vgui2::runtime::{modal_backdrop, scheme_color_or};
-use crate::ui::vgui2::{HtmlDoc, VguiRuntime, paint_html_doc_vgui, parse_html_doc};
+use crate::ui::vgui2::{
+    HtmlBarColors, HtmlDoc, HtmlView, VguiRuntime, parse_html_page, show_html_page,
+};
 
 /// A clicked MOTD `<a href>` target that is safe to hand to the OS browser: `http`/`https`
 /// only, no whitespace or control characters (so it cannot smuggle extra arguments).
@@ -29,9 +31,28 @@ pub fn external_http_url(url: &str) -> Option<String> {
     Some(u.to_string())
 }
 
+/// The title of the window with a message: the name that the server had when the window opened, not
+/// the `<title>` of the page (client.dll `0x100aa640`, `0x100b6e40`).
+fn window_title(name: &str) -> String {
+    let mut end = name.len().min(MAX_TITLE);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    let name = &name[..end];
+    if name.is_empty() { "Half-Life" } else { name }.to_string()
+}
+
 #[cfg(test)]
 mod gap_282_tests {
-    use super::external_http_url;
+    use super::{external_http_url, window_title};
+
+    #[test]
+    fn the_title_is_cut_like_the_original_cuts_it() {
+        let long = "Rules of this server, a long title that has to stop";
+        assert_eq!(window_title(long), "Rules of this server, a long ti");
+        assert_eq!(window_title(""), "Half-Life");
+        assert_eq!(window_title(&"é".repeat(20)), "é".repeat(15));
+    }
 
     #[test]
     fn gap_282_only_plain_http_links_are_opened() {
@@ -59,6 +80,9 @@ pub const WINDOW_BRIEFING: u8 = 4;
 pub const WINDOW_MOTD: u8 = 5;
 pub const WINDOW_SPECTATOR_HELP: u8 = 9;
 
+/// The bytes of a title that the window keeps (client.dll `0x100aa640`).
+const MAX_TITLE: usize = 31;
+
 pub struct MotdRenderCtx<'a> {
     pub vfs: Option<&'a Vfs>,
     pub loc: Option<&'a LocalizationTable>,
@@ -72,7 +96,11 @@ pub struct MotdVguiUi {
     number: Option<u8>,
     /// The window shows this text instead of the message of the day.
     text: Option<String>,
+    /// The name that the server gave the message; without one the name of the server counts.
+    title: Option<String>,
     scroll_y: f32,
+    /// How the window shows its page; the next message starts with the same bars.
+    page_view: HtmlView,
     parsed: HtmlDoc,
     pub last_clicked_url: Option<String>,
 }
@@ -83,7 +111,17 @@ impl MotdVguiUi {
     pub fn open_motd(&mut self, raw: &str) {
         self.open = true;
         self.text = None;
-        self.parsed = parse_html_doc(raw);
+        self.title = None;
+        self.page_view.restart();
+        // The original opens a message that is only an address in its browser. Here it is a link,
+        // as nothing is loaded without a click.
+        self.parsed = match external_http_url(raw) {
+            Some(url) => {
+                let url = url.replace('&', "&amp;").replace('<', "&lt;");
+                parse_html_page(&format!("<a href=\"{url}\">{url}</a>"))
+            }
+            None => parse_html_page(raw),
+        };
     }
 
     /// Opens the plain window with `text`, a translation name or the text itself.
@@ -132,7 +170,10 @@ impl MotdVguiUi {
         }
         match number {
             Some(WINDOW_BRIEFING) => self.open_briefing(vfs, map),
-            Some(WINDOW_MOTD) => self.open_motd(&hud.motd),
+            Some(WINDOW_MOTD) => {
+                self.open_motd(&hud.motd);
+                self.title = Some(window_title(&hud.motd_title));
+            }
             Some(_) => self.open_spectator_help(loc),
             None => self.open = false,
         }
@@ -255,10 +296,10 @@ impl MotdVguiUi {
                     }
                 }
 
-                let title_text = if !m.hostname.is_empty() {
-                    m.hostname.to_string()
-                } else {
-                    res_title.unwrap_or_else(|| "Counter-Strike 1.6 Server".to_string())
+                let title_text = match &self.title {
+                    Some(title) => title.clone(),
+                    None if !m.hostname.is_empty() => m.hostname.to_string(),
+                    None => res_title.unwrap_or_else(|| "Counter-Strike 1.6 Server".to_string()),
                 };
                 let title_col = scheme_color_or(
                     &runtime.client_scheme,
@@ -283,23 +324,14 @@ impl MotdVguiUi {
                     },
                 );
 
-                // Original MOTD HTML box is solid black (or HTML bgcolor) with NO orange border.
-                let html_bg = self.parsed.bg_color.map_or(Color32::BLACK, |[r, g, b, a]| {
-                    Color32::from_rgba_unmultiplied(r, g, b, a)
-                });
-                ui.painter().rect_filled(msg_rect, 0.0, html_bg);
-
-                let pad = self.parsed.margin.round().clamp(0.0, 24.0);
-                let inner_msg = msg_rect.shrink(pad);
-                let mut clicked_url = None;
-                ui.scope_builder(egui::UiBuilder::new().max_rect(inner_msg), |ui| {
-                    ScrollArea::vertical()
-                        .id_salt("cs16_motd_html_scroll")
-                        .max_height(inner_msg.height())
-                        .show(ui, |ui| {
-                            clicked_url = paint_html_doc_vgui(ui, &self.parsed, runtime, m.vfs);
-                        });
-                });
+                let scheme = &runtime.client_scheme;
+                let border = Color32::from_rgba_unmultiplied(188, 112, 0, 128);
+                let colors = HtmlBarColors {
+                    border: scheme_color_or(scheme, "BorderBright", border),
+                    back: scheme_color_or(scheme, "ControlDarkBG", Color32::from_black_alpha(128)),
+                };
+                let view = &mut self.page_view;
+                let clicked_url = show_html_page(ui, msg_rect, &self.parsed, m.vfs, colors, view);
                 if let Some(url) = clicked_url {
                     self.last_clicked_url = Some(url);
                 }

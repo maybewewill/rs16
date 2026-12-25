@@ -183,23 +183,49 @@ fn install_vgui_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// Paint authentic 1px VGUI2 bevel lines (raised = bright top-left / dark bottom-right;
-/// recessed = dark top-left / bright bottom-right).
+/// The border of a panel, one pixel inside `rect`: `RaisedBorder`, or `InsetBorder` with
+/// `ButtonDepressedBorder` when it is not raised (vgui2.dll 0x10001b20 paints the lines). The
+/// line at the right has the upper corner of a raised one, the line at the top that of a sunken.
 pub fn paint_vgui_bevel(painter: &egui::Painter, rect: Rect, raised: bool, palette: VguiPalette) {
-    let (tl, br) = if raised {
+    paint_bevel_lines(painter, rect, raised, raised, palette);
+}
+
+/// `TitleButtonBorder` and `ScrollBarButtonBorder`: the line at the top always has the corner.
+pub fn paint_vgui_small_button_bevel(
+    painter: &egui::Painter,
+    rect: Rect,
+    raised: bool,
+    palette: VguiPalette,
+) {
+    paint_bevel_lines(painter, rect, raised, false, palette);
+}
+
+fn paint_bevel_lines(
+    painter: &egui::Painter,
+    rect: Rect,
+    raised: bool,
+    corner_is_right: bool,
+    palette: VguiPalette,
+) {
+    let r = Rect::from_min_max(rect.min.round(), rect.max.round());
+    if r.width() < 2.0 || r.height() < 2.0 {
+        return;
+    }
+    let (top_left, bottom_right) = if raised {
         (palette.border_bright, palette.border_dark)
     } else {
         (palette.border_dark, palette.border_bright)
     };
-    let s_tl = Stroke::new(1.0, tl);
-    let s_br = Stroke::new(1.0, br);
-
-    let min = rect.min;
-    let max = rect.max;
-    painter.line_segment([Pos2::new(min.x, min.y), Pos2::new(max.x, min.y)], s_tl);
-    painter.line_segment([Pos2::new(min.x, min.y), Pos2::new(min.x, max.y)], s_tl);
-    painter.line_segment([Pos2::new(min.x, max.y), Pos2::new(max.x, max.y)], s_br);
-    painter.line_segment([Pos2::new(max.x, min.y), Pos2::new(max.x, max.y)], s_br);
+    let right_from = r.top() + f32::from(u8::from(!corner_is_right));
+    let lines = [
+        (r.min, Pos2::new(r.left() + 1.0, r.bottom()), top_left),
+        (r.min, Pos2::new(r.right(), r.top() + 1.0), top_left),
+        (Pos2::new(r.right() - 1.0, right_from), r.max, bottom_right),
+        (Pos2::new(r.left(), r.bottom() - 1.0), r.max, bottom_right),
+    ];
+    for (min, max, color) in lines {
+        painter.rect_filled(Rect::from_min_max(min, max), 0.0, color);
+    }
 }
 
 /// Draw a VGUI2 tab button with the signature golden active label.

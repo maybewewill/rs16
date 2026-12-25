@@ -17,6 +17,8 @@
 
 mod extras;
 
+use std::collections::BTreeMap;
+
 use cs_assets::scheme::LocalizationTable;
 use cs_assets::vgui_res::{ControlKind, TextAlignment, VguiResDocument};
 use cs_assets::vgui_scripts::{ScrOptionKind, SettingsScript};
@@ -67,12 +69,51 @@ pub struct VideoApplyRequest {
     pub backend: String,
 }
 
-#[derive(Debug, Clone, Default)]
-struct OptionsSnapshot {
-    cvars: Vec<(String, String)>,
-    binds: Vec<(String, String)>,
-    hd_models: bool,
+/// The settings as the open dialog shows them. The controls of the original write their cvar only
+/// when OK or Apply is pressed, so the game gets just what changed, and only then.
+struct Draft {
+    cvars: CVarRegistry,
+    /// What the game has of the settings the dialog knows.
+    given: Vec<(String, String)>,
+    given_binds: BTreeMap<String, String>,
 }
+
+impl Draft {
+    /// Hands over the changed cvars that `wanted` picks.
+    fn give(&mut self, game: &mut CVarRegistry, wanted: impl Fn(&str) -> bool) {
+        for (name, given) in &mut self.given {
+            let value = self.cvars.get_str(name);
+            if value != given.as_str() && wanted(name) {
+                *given = value.to_string();
+                game.set(name, value);
+            }
+        }
+    }
+
+    fn give_binds(&mut self, game: &mut CVarRegistry) {
+        let binds = self.cvars.binds();
+        for key in self.given_binds.keys() {
+            if !binds.contains_key(key) {
+                game.unbind(key);
+            }
+        }
+        for (key, command) in binds {
+            if self.given_binds.get(key) != Some(command) {
+                game.bind(key, command);
+            }
+        }
+        self.given_binds = binds.clone();
+    }
+}
+
+/// The dialogs behind the buttons of the pages write at their own OK (GameUI.dll 0x1002ff50,
+/// 0x1001dae0).
+const VIOLENCE_CVARS: [&str; 4] = [
+    "violence_hblood",
+    "violence_ablood",
+    "violence_hgibs",
+    "violence_agibs",
+];
 
 const VIDEO_BACKENDS: &[(&str, &str)] = &[
     ("auto", "Auto / Best"),
@@ -114,6 +155,8 @@ const RTX_PRESETS: &[(i32, i32, i32, i32, &str)] = &[
     (1, 1, 0, 1, "Shadows + Contact AO"),
     (1, 1, 1, 1, "Full (Shadows + Reflections + GI)"),
 ];
+
+const LOOPBACK_CVAR: &str = "voice_loopback";
 
 const MANAGED_OPTION_CVARS: &[&str] = &[
     "name",
@@ -490,7 +533,7 @@ pub struct OptionsUi {
     /// The dialog opened in this frame; its name box gets the cursor in the next one, when the key
     /// that opened the dialog is over.
     focus_name_after: Option<u64>,
-    snapshot: Option<OptionsSnapshot>,
+    draft: Option<Draft>,
     adv_snapshot: Option<Vec<(String, String)>>,
     extras: extras::ExtrasPage,
 }
@@ -697,7 +740,12 @@ impl OptionsUi {
         self.rtx_unavailable_reason.is_none()
     }
 
-    fn capture_snapshot(&self, cvars: &CVarRegistry) -> OptionsSnapshot {
+    /// The settings as the open dialog shows them.
+    pub fn draft_mut(&mut self) -> Option<&mut CVarRegistry> {
+        self.draft.as_mut().map(|draft| &mut draft.cvars)
+    }
+
+    fn new_draft(&self, cvars: &CVarRegistry) -> Draft {
         let mut names: Vec<&str> = MANAGED_OPTION_CVARS.to_vec();
         names.extend(extras::cvars());
         if let Some(ref scr) = self.user_script {
@@ -705,21 +753,13 @@ impl OptionsUi {
                 names.push(opt.cvar.as_str());
             }
         }
-        let mut saved = Vec::with_capacity(names.len());
-        for name in names {
-            if let Some(v) = cvars.get(name) {
-                saved.push((name.to_string(), v.value.clone()));
-            }
-        }
-        let binds = cvars
-            .binds()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        OptionsSnapshot {
-            cvars: saved,
-            binds,
-            hd_models: cvars.get_bool("cl_hd_models"),
+        Draft {
+            cvars: cvars.copy_of_settings(),
+            given: names
+                .into_iter()
+                .filter_map(|name| cvars.get(name).map(|v| (name.to_string(), v.value.clone())))
+                .collect(),
+            given_binds: cvars.binds().clone(),
         }
     }
 
@@ -806,32 +846,44 @@ impl OptionsUi {
             });
             self.initial_video = Some(cur_video);
         }
+        if let Some(draft) = &mut self.draft {
+            let hd_models = cvars.get_bool("cl_hd_models");
+            draft.give(cvars, |_| true);
+            draft.give_binds(cvars);
+            self.hd_models_changed |= hd_models != cvars.get_bool("cl_hd_models");
+        }
         // Sync `mp_decals` into `r_decals` so Multiplayer Advanced decal limit takes effect immediately.
         let mp_decals = cvars.get_str("mp_decals").to_string();
         if !mp_decals.is_empty() {
             cvars.set("r_decals", mp_decals);
         }
         self.save_requested = true;
-        self.snapshot = Some(self.capture_snapshot(cvars));
     }
 
-    /// Revert all un-applied Option CVars & keybinds back to the snapshot taken on dialog open
-    /// (or last Apply), disable microphone loopback test, then close the Options dialog cleanly.
-    pub fn cancel_and_close(&mut self, cvars: &mut CVarRegistry) {
-        if let Some(snap) = self.snapshot.take() {
-            let cur_hd = cvars.get_bool("cl_hd_models");
-            for (k, v) in snap.cvars {
-                cvars.set(&k, v);
-            }
-            if cur_hd != snap.hd_models {
-                self.hd_models_changed = true;
-            }
-            cvars.unbind_all();
-            for (k, cmd) in snap.binds {
-                cvars.bind(&k, &cmd);
+    /// Escape closes the dialog in front: that of a button before the pages.
+    pub fn close_front(&mut self, cvars: &mut CVarRegistry) {
+        if self.content_dialog_open {
+            self.content_dialog_open = false;
+        } else if self.advanced_open {
+            self.take_back_advanced();
+        } else {
+            self.cancel_and_close(cvars);
+        }
+    }
+
+    fn take_back_advanced(&mut self) {
+        if let (Some(saved), Some(draft)) = (self.adv_snapshot.take(), &mut self.draft) {
+            for (name, value) in saved {
+                draft.cvars.set(&name, value);
             }
         }
+        self.advanced_open = false;
+    }
+
+    /// Closes the dialog and ends its microphone test. What was not applied is lost.
+    pub fn cancel_and_close(&mut self, cvars: &mut CVarRegistry) {
         cvars.set("voice_loopback", "0");
+        self.draft = None;
         self.open = false;
         self.was_open = false;
         self.advanced_open = false;
@@ -853,7 +905,7 @@ impl OptionsUi {
         &mut self,
         ctx: &egui::Context,
         runtime: &mut VguiRuntime,
-        cvars: &mut CVarRegistry,
+        game: &mut CVarRegistry,
         o: &OptionsRenderCtx<'_>,
     ) {
         if !self.open || self.tab != OptionsTab::Extras {
@@ -861,6 +913,7 @@ impl OptionsUi {
         }
         if !self.open {
             self.was_open = false;
+            self.draft = None;
             self.rebinding_cmd = None;
             self.rebind_arm_frame = false;
             return;
@@ -870,9 +923,20 @@ impl OptionsUi {
             self.was_open = true;
             self.focus_name_after =
                 (self.tab == OptionsTab::Multiplayer).then(|| ctx.cumulative_frame_nr());
-            self.sync_from_cvars(cvars, screen);
-            self.snapshot = Some(self.capture_snapshot(cvars));
+            self.sync_from_cvars(game, screen);
+            self.draft = None;
         }
+        let mut draft = match self.draft.take() {
+            Some(draft) => draft,
+            None => self.new_draft(game),
+        };
+        // The microphone test goes on in the game.
+        if draft.cvars.get_str(LOOPBACK_CVAR) != game.get_str(LOOPBACK_CVAR) {
+            draft
+                .cvars
+                .set(LOOPBACK_CVAR, game.get_str(LOOPBACK_CVAR).to_string());
+        }
+        let cvars = &mut draft.cvars;
 
         if let Some(v) = o.vfs {
             for res in [
@@ -1163,26 +1227,31 @@ impl OptionsUi {
                 }
             });
 
+        if self.advanced_open
+            && self.show_multiplayer_advanced(ctx, runtime, &tc, &mut draft.cvars, o)
+        {
+            let names = self.advanced_cvars();
+            draft.give(game, |name| names.contains(&name));
+            self.save_requested = true;
+        }
+        if self.content_dialog_open
+            && self.show_content_control_dialog(ctx, runtime, &tc, &mut draft.cvars, o)
+        {
+            draft.give(game, |name| VIOLENCE_CVARS.contains(&name));
+            self.save_requested = true;
+        }
+        let loopback = draft.cvars.get_str(LOOPBACK_CVAR);
+        if loopback != game.get_str(LOOPBACK_CVAR) {
+            game.set(LOOPBACK_CVAR, loopback);
+        }
+        self.draft = Some(draft);
         if close_ok {
-            cvars.set("voice_loopback", "0");
-            self.apply_changes(cvars);
-            self.open = false;
-            self.was_open = false;
-            self.advanced_open = false;
-            self.adv_snapshot = None;
-            self.content_dialog_open = false;
-            self.snapshot = None;
-        } else if close_cancel {
-            self.cancel_and_close(cvars);
+            self.apply_changes(game);
+        }
+        if close_ok || close_cancel {
+            self.cancel_and_close(game);
         } else if do_apply {
-            self.apply_changes(cvars);
-        }
-
-        if self.advanced_open {
-            self.show_multiplayer_advanced(ctx, runtime, &tc, cvars, o);
-        }
-        if self.content_dialog_open {
-            self.show_content_control_dialog(ctx, runtime, &tc, cvars, o);
+            self.apply_changes(game);
         }
     }
 
@@ -1193,10 +1262,11 @@ impl OptionsUi {
 
     /// The awaited key by the name the game has for it. egui calls the keys of the number pad by
     /// their digits, so the window hands them in itself. Escape leaves everything as it was.
-    pub fn take_key(&mut self, key: &str, cvars: &mut CVarRegistry) {
+    pub fn take_key(&mut self, key: &str) {
         self.rebind_arm_frame = false;
         if let Some(command) = self.rebinding_cmd.take()
             && key != "escape"
+            && let Some(cvars) = self.draft_mut()
         {
             rebind(&command, key, cvars);
         }
@@ -1980,7 +2050,6 @@ impl OptionsUi {
             true,
         ) {
             cvars.set("cl_hd_models", if hd_models { "1" } else { "0" });
-            self.hd_models_changed = true;
         }
 
         // Etched divider above Modern Graphics (`FSR 1.0` + `RTX BVH`)
@@ -2813,7 +2882,6 @@ impl OptionsUi {
             true,
         ) {
             cvars.set("cl_hd_models", if orig_models { "0" } else { "1" });
-            self.hd_models_changed = true;
         }
 
         let (ad_lbl, _, _, _) = label_or("AddonsFolder", "#GameUI_AddonsFolder");
@@ -2898,7 +2966,7 @@ impl OptionsUi {
         );
     }
 
-    fn capture_advanced_snapshot(&self, cvars: &CVarRegistry) -> Vec<(String, String)> {
+    fn advanced_cvars(&self) -> Vec<&str> {
         let mut names: Vec<&str> = vec![
             "cl_righthand",
             "hud_fastswitch",
@@ -2915,11 +2983,16 @@ impl OptionsUi {
             }
         }
         names
+    }
+
+    fn capture_advanced_snapshot(&self, cvars: &CVarRegistry) -> Vec<(String, String)> {
+        self.advanced_cvars()
             .into_iter()
             .filter_map(|name| cvars.get(name).map(|v| (name.to_string(), v.value.clone())))
             .collect()
     }
 
+    /// True when its OK was pressed.
     fn show_multiplayer_advanced(
         &mut self,
         ctx: &egui::Context,
@@ -2927,7 +3000,7 @@ impl OptionsUi {
         tc: &TrackerCtx<'_>,
         cvars: &mut CVarRegistry,
         o: &OptionsRenderCtx<'_>,
-    ) {
+    ) -> bool {
         if self.adv_snapshot.is_none() {
             self.adv_snapshot = Some(self.capture_advanced_snapshot(cvars));
         }
@@ -2981,7 +3054,7 @@ impl OptionsUi {
                     false,
                     true,
                 );
-                let close_r = dlg_subrect(dlg_min, s, rw - 24.0, 8.0, 18.0, 18.0);
+                let close_r = tracker_close_button_rect(dlg_rect, s);
                 if draw_tracker_close_button(ui, rt, tc, "opt_adv_x", close_r) {
                     adv_cancel = true;
                 }
@@ -3082,8 +3155,10 @@ impl OptionsUi {
             self.adv_snapshot = None;
             self.advanced_open = false;
         }
+        adv_ok
     }
 
+    /// True when its OK was pressed with a password.
     fn show_content_control_dialog(
         &mut self,
         ctx: &egui::Context,
@@ -3091,7 +3166,7 @@ impl OptionsUi {
         tc: &TrackerCtx<'_>,
         cvars: &mut CVarRegistry,
         o: &OptionsRenderCtx<'_>,
-    ) {
+    ) -> bool {
         let doc = rt.doc("resource/ContentControlDialog.res").cloned();
         let (rw, rh) = doc_frame_size(doc.as_ref(), 328.0, 250.0);
         let s = tc.scale;
@@ -3104,6 +3179,7 @@ impl OptionsUi {
         );
         let dlg_rect = Rect::from_min_size(dlg_min, Vec2::new(w, h));
         let mut close_cc = false;
+        let mut ok = false;
 
         egui::Area::new(egui::Id::unique("cs16_vgui_content_control"))
             .order(egui::Order::Foreground)
@@ -3265,10 +3341,10 @@ impl OptionsUi {
                 {
                     self.content_locked = !self.content_locked;
                     let v = if self.content_locked { "0" } else { "1" };
-                    cvars.set("violence_hblood", v);
-                    cvars.set("violence_ablood", v);
-                    cvars.set("violence_hgibs", v);
-                    cvars.set("violence_agibs", v);
+                    for cvar in VIOLENCE_CVARS {
+                        cvars.set(cvar, v);
+                    }
+                    ok = true;
                     close_cc = true;
                 }
                 if draw_tracker_button_rect(
@@ -3290,6 +3366,7 @@ impl OptionsUi {
         if close_cc {
             self.content_dialog_open = false;
         }
+        ok
     }
 }
 
@@ -3870,9 +3947,19 @@ mod tests {
         frame(&mut opts, &mut cvars, "enter");
         frame(&mut opts, &mut cvars, "");
         frame(&mut opts, &mut cvars, "bb");
-        assert_eq!(cvars.get_str("name"), "retailbb");
-        opts.cancel_and_close(&mut cvars);
+        assert_eq!(opts.draft_mut().unwrap().get_str("name"), "retailbb");
         assert_eq!(cvars.get_str("name"), "retail");
+        opts.apply_changes(&mut cvars);
+        assert_eq!(cvars.get_str("name"), "retailbb");
+        // Only what the dialog changed is handed over.
+        cvars.set("volume", "0.3");
+        frame(&mut opts, &mut cvars, "c");
+        opts.apply_changes(&mut cvars);
+        assert_eq!(cvars.get_str("name"), "retailbbc");
+        assert_eq!(cvars.get_str("volume"), "0.3");
+        frame(&mut opts, &mut cvars, "d");
+        opts.cancel_and_close(&mut cvars);
+        assert_eq!(cvars.get_str("name"), "retailbbc");
     }
 
     fn run_options_frame(
@@ -3992,17 +4079,20 @@ mod tests {
 
         // Opening Options captures snapshot.
         assert!(run_options_frame(&mut opts, &mut cvars, &mut rt) > 0);
-        cvars.set("volume", "0.20");
-        cvars.set("hisound", "0");
-        cvars.set("room_off", "1");
-        cvars.set("sv_aim", "1");
-        cvars.set("zoom_sensitivity_ratio", "0.85");
-        cvars.set("voice_forcemicrecord", "0");
-        cvars.set("cl_allowdownload", "0");
-        cvars.set("gl_texturemode", "GL_NEAREST");
-        cvars.set("r_software_mode", "1");
-        cvars.unbind("v");
-        cvars.bind("mouse4", "+voicerecord");
+        let change = |draft: &mut CVarRegistry| {
+            draft.set("volume", "0.20");
+            draft.set("hisound", "0");
+            draft.set("room_off", "1");
+            draft.set("sv_aim", "1");
+            draft.set("zoom_sensitivity_ratio", "0.85");
+            draft.set("voice_forcemicrecord", "0");
+            draft.set("cl_allowdownload", "0");
+            draft.set("gl_texturemode", "GL_NEAREST");
+            draft.set("r_software_mode", "1");
+            draft.unbind("v");
+            draft.bind("mouse4", "+voicerecord");
+        };
+        change(opts.draft_mut().unwrap());
 
         // Cancel reverts EVERY CVar & bind cleanly.
         opts.cancel_and_close(&mut cvars);
@@ -4020,8 +4110,12 @@ mod tests {
         opts.tab = OptionsTab::Audio;
         opts.video_apply_requested = None;
         assert!(run_options_frame(&mut opts, &mut cvars, &mut rt) > 0);
-        cvars.set("volume", "0.60");
+        change(opts.draft_mut().unwrap());
         opts.apply_changes(&mut cvars);
+        assert!((cvars.get_f32("volume") - 0.20).abs() < 1e-3);
+        assert!(!cvars.get_bool("hisound") && cvars.get_bool("sv_aim"));
+        assert_eq!(cvars.bind_for_key("v"), None);
+        assert_eq!(cvars.bind_for_key("mouse4"), Some("+voicerecord"));
         assert_eq!(
             opts.video_apply_requested, None,
             "clicking OK/Apply without changing Video settings must not resize window"
@@ -4117,14 +4211,16 @@ mod tests {
             rebind_arm_frame: true,
             ..Default::default()
         };
+        opts.draft = Some(opts.new_draft(&cvars));
         assert!(opts.waits_for_key());
-        opts.take_key("escape", &mut cvars);
+        opts.take_key("escape");
         assert!(!opts.waits_for_key());
         assert_eq!(cvars.key_for_command("+jump"), Some("space"));
 
         opts.rebinding_cmd = Some("+jump".into());
-        opts.take_key("kp_enter", &mut cvars);
+        opts.take_key("kp_enter");
         assert!(!opts.waits_for_key());
+        opts.apply_changes(&mut cvars);
         assert_eq!(cvars.bind_for_key("kp_enter"), Some("+jump"));
         assert_eq!(cvars.bind_for_key("space"), None);
         assert_ne!(cvars.bind_for_key("enter"), Some("+jump"));
@@ -4185,16 +4281,17 @@ mod tests {
         assert!(run_options_frame(&mut opts, &mut cvars, &mut rt) > 0);
 
         // Select FSR Quality + RTX Shadows+AO + sharpness 0.55.
-        apply_fsr_preset(&mut cvars, 2); // FSR Quality (0.67x)
-        cvars.set("r_fsr_sharpness", "0.55");
-        apply_rtx_preset(&mut cvars, 1); // Shadows + Contact AO
-        assert!(cvars.get_bool("r_fsr"));
-        assert_eq!(cvars.get_i32("r_fsr_quality"), 1);
-        assert_eq!(cvars.get_i32("r_rtx"), 1);
-        assert!(!cvars.get_bool("r_rtx_reflections"));
-        assert!(cvars.get_bool("r_rtx_gi"));
-        assert_eq!(fsr_preset_idx_from_cvars(&cvars), 2);
-        assert_eq!(rtx_preset_idx_from_cvars(&cvars), 1);
+        let draft = opts.draft_mut().unwrap();
+        apply_fsr_preset(draft, 2); // FSR Quality (0.67x)
+        draft.set("r_fsr_sharpness", "0.55");
+        apply_rtx_preset(draft, 1); // Shadows + Contact AO
+        assert!(draft.get_bool("r_fsr"));
+        assert_eq!(draft.get_i32("r_fsr_quality"), 1);
+        assert_eq!(draft.get_i32("r_rtx"), 1);
+        assert!(!draft.get_bool("r_rtx_reflections"));
+        assert!(draft.get_bool("r_rtx_gi"));
+        assert_eq!(fsr_preset_idx_from_cvars(draft), 2);
+        assert_eq!(rtx_preset_idx_from_cvars(draft), 1);
 
         // Cancel reverts all FSR & RTX cvars cleanly back to vanilla!
         opts.cancel_and_close(&mut cvars);
@@ -4209,8 +4306,8 @@ mod tests {
         opts.tab = OptionsTab::Video;
         opts.video_apply_requested = None;
         assert!(run_options_frame(&mut opts, &mut cvars, &mut rt) > 0);
-        apply_fsr_preset(&mut cvars, 1);
-        apply_rtx_preset(&mut cvars, 2);
+        apply_fsr_preset(opts.draft_mut().unwrap(), 1);
+        apply_rtx_preset(opts.draft_mut().unwrap(), 2);
         opts.apply_changes(&mut cvars);
         assert_eq!(
             opts.video_apply_requested, None,
@@ -4285,11 +4382,12 @@ mod tests {
         let ctx = egui::Context::default();
         assert!(run_options_frame(&mut opts, &mut cvars, &mut rt) > 0);
         click_lock_tab(&ctx, &mut opts, &mut rt, &mut cvars, 50.0, 100.0);
-        assert!(cvars.get_bool("r_detailtextures"));
+        assert!(opts.draft_mut().unwrap().get_bool("r_detailtextures"));
         click_lock_tab(&ctx, &mut opts, &mut rt, &mut cvars, 50.0, 76.0);
-        assert!(cvars.get_bool("_cl_addons_folder"));
+        let draft = opts.draft_mut().unwrap();
+        assert!(draft.get_bool("_cl_addons_folder"));
         assert!(
-            cvars.get_bool("cl_allowdownload"),
+            draft.get_bool("cl_allowdownload"),
             "addons check must not touch cl_allowdownload"
         );
         opts.cancel_and_close(&mut cvars);

@@ -3,6 +3,12 @@
 use glam::Vec3;
 use thiserror::Error;
 
+/// The byte that a character of [`MsgReader::read_str_raw`] stands for, when it was no UTF-8.
+pub fn raw_byte(c: char) -> Option<u8> {
+    let value = u32::from(c);
+    (0xf780..=0xf7ff).contains(&value).then_some(value as u8)
+}
+
 #[derive(Debug, Error)]
 pub enum ProtoError {
     #[error("unexpected end of GoldSrc message buffer")]
@@ -129,6 +135,18 @@ impl MsgWriter {
                 break;
             }
             self.buf.push(b);
+        }
+        self.buf.push(0);
+    }
+
+    /// Writes what [`MsgReader::read_str_raw`] has read.
+    pub fn write_str_raw(&mut self, s: &str) {
+        debug_assert!(!self.bit_active, "byte write while bit-writing active");
+        for c in s.chars().take_while(|c| *c != '\0') {
+            match raw_byte(c) {
+                Some(b) => self.buf.push(b),
+                None => self.buf.extend(c.encode_utf8(&mut [0; 4]).bytes()),
+            }
         }
         self.buf.push(0);
     }
@@ -436,6 +454,22 @@ impl<'a> MsgReader<'a> {
             out.push(b);
         }
         Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    /// Like [`Self::read_str`], but a byte that is no UTF-8 comes as the character `U+F700` + byte,
+    /// see [`raw_byte`]: web pages have character sets of their own.
+    pub fn read_str_raw(&mut self) -> Result<String, ProtoError> {
+        debug_assert!(!self.bit_active, "byte read while bit-reading active");
+        let rest = &self.data[self.pos.min(self.data.len())..];
+        let len = rest.iter().position(|b| *b == 0).unwrap_or(rest.len());
+        self.pos = (self.pos + len + 1).min(self.data.len());
+        let mut out = String::with_capacity(len);
+        for part in rest[..len].utf8_chunks() {
+            out.push_str(part.valid());
+            let raw = part.invalid().iter();
+            out.extend(raw.filter_map(|b| char::from_u32(0xf700 + u32::from(*b))));
+        }
+        Ok(out)
     }
 
     /// Read a line terminated by `\n`, `\0`, or EOF (`MSG_ReadStringLine`).

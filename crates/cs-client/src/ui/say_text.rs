@@ -71,7 +71,7 @@ impl ChatLines {
     }
 
     fn scroll(&mut self) -> String {
-        plain(&self.entries.remove(0).text)
+        plain(&self.entries.remove(0).text) + "\n"
     }
 }
 
@@ -260,9 +260,9 @@ mod tests {
         assert_eq!(chat.push(entry("b", None), 11.0, 5.0, true), None);
         assert!(chat.over_bar());
         assert_eq!(chat.step(14.9, 5.0), None);
-        assert_eq!(chat.step(15.0, 5.0).as_deref(), Some("a"));
+        assert_eq!(chat.step(15.0, 5.0).as_deref(), Some("a\n"));
         assert_eq!(chat.step(19.9, 5.0), None);
-        assert_eq!(chat.step(20.0, 5.0).as_deref(), Some("b"));
+        assert_eq!(chat.step(20.0, 5.0).as_deref(), Some("b\n"));
         assert_eq!(chat.step(30.0, 5.0), None);
         for (i, text) in ["1", "2", "3", "4", "5"].iter().enumerate() {
             assert_eq!(
@@ -274,10 +274,10 @@ mod tests {
         let left = chat.push(entry("6", None), 34.5, 5.0, false);
         assert_eq!(
             (left.as_deref(), shown(&chat).as_str()),
-            (Some("1"), "23456")
+            (Some("1\n"), "23456")
         );
-        assert_eq!(chat.step(35.0, 5.0).as_deref(), Some("2"));
-        assert_eq!(chat.step(35.1, 0.0).as_deref(), Some("3"));
+        assert_eq!(chat.step(35.0, 5.0).as_deref(), Some("2\n"));
+        assert_eq!(chat.step(35.1, 0.0).as_deref(), Some("3\n"));
     }
 
     #[test]

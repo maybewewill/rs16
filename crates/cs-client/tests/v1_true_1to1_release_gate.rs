@@ -2970,7 +2970,7 @@ fn gate_5_ui_console_dropdown_options_video_and_fsr_rtx_pipeline() {
     rt.load_scheme_fonts(&vfs);
     let palette = VguiPalette::from(VguiColors::load(&vfs));
     let mut console = ConsoleUi::default();
-    console.seed_autocomplete_preview("cl_b", Some(0));
+    console.open_with_line("cl_b");
     let raw = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,

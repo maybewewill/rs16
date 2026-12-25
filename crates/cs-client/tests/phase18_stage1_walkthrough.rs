@@ -373,9 +373,10 @@ fn step1_options_video_and_new_game_bots_tab() {
     assert_eq!(opts.gpu_backend, "Vulkan");
 
     // Mutate CVars then Cancel -> snapshot reverts cleanly.
-    cvars.set("gl_vsync", "1");
-    cvars.set("cl_crosshair_size", "small");
-    cvars.set("gl_texturemode", "GL_NEAREST");
+    let draft = opts.draft_mut().unwrap();
+    draft.set("gl_vsync", "1");
+    draft.set("cl_crosshair_size", "small");
+    draft.set("gl_texturemode", "GL_NEAREST");
     opts.cancel_and_close(&mut cvars);
     assert!(!opts.open);
     assert!(!cvars.get_bool("gl_vsync"));
@@ -391,10 +392,11 @@ fn step1_options_video_and_new_game_bots_tab() {
     opts.apply_changes(&mut cvars);
     assert_eq!(opts.video_apply_requested, None);
 
-    cvars.set("gl_vsync", "1");
-    cvars.set("cl_crosshair_size", "small");
-    cvars.set("cl_crosshair_color", "50 250 50");
-    cvars.set("gl_texturemode", "GL_LINEAR");
+    let draft = opts.draft_mut().unwrap();
+    draft.set("gl_vsync", "1");
+    draft.set("cl_crosshair_size", "small");
+    draft.set("cl_crosshair_color", "50 250 50");
+    draft.set("gl_texturemode", "GL_LINEAR");
     opts.select_video_mode(1920, 1080, true, "vulkan");
     opts.apply_changes(&mut cvars);
     assert!(opts.save_requested);

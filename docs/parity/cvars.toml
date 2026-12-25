@@ -776,7 +776,7 @@ evidence = "crates/cs-engine/src/bans.rs::tests::ip_and_cidr_and_expiry_work; cr
 [[item]]
 id = "alias"
 status = "tested"
-evidence = "crates/cs-cvar/src/lib.rs::executes_cvars_binds_aliases_and_roundtrips_config, autocompletes_commands_cvars_and_maps"
+evidence = "crates/cs-cvar/src/lib.rs::executes_cvars_binds_aliases_and_roundtrips_config"
 
 [[item]]
 id = "allow_levelshots"
@@ -821,7 +821,7 @@ evidence = "crates/cs-cvar/src/defaults.rs::register_default_cvars; crates/cs-cl
 [[item]]
 id = "bind"
 status = "tested"
-evidence = "crates/cs-cvar/src/lib.rs::executes_cvars_binds_aliases_and_roundtrips_config, autocompletes_commands_cvars_and_maps"
+evidence = "crates/cs-cvar/src/lib.rs::executes_cvars_binds_aliases_and_roundtrips_config"
 
 [[item]]
 id = "bot_allow_grenades"
@@ -1296,7 +1296,7 @@ evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, 
 [[item]]
 id = "cmdlist"
 status = "tested"
-evidence = "crates/cs-cvar/src/lib.rs::executes_cvars_binds_aliases_and_roundtrips_config, autocompletes_commands_cvars_and_maps"
+evidence = "crates/cs-cvar/src/lib.rs::executes_cvars_binds_aliases_and_roundtrips_config"
 
 [[item]]
 id = "con_charset"
@@ -1320,6 +1320,11 @@ evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, 
 
 [[item]]
 id = "con_fontsize"
+status = "implemented"
+evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
+
+[[item]]
+id = "con_complete_maps"
 status = "implemented"
 evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
 
@@ -1356,7 +1361,7 @@ evidence = "crates/cs-client/tests/phase10_ui.rs::cl_showfps_and_con_notifytime_
 [[item]]
 id = "cvarlist"
 status = "tested"
-evidence = "crates/cs-cvar/src/lib.rs::executes_cvars_binds_aliases_and_roundtrips_config, autocompletes_commands_cvars_and_maps"
+evidence = "crates/cs-cvar/src/lib.rs::executes_cvars_binds_aliases_and_roundtrips_config"
 
 [[item]]
 id = "default_fov"
@@ -1426,7 +1431,7 @@ evidence = "crates/cs-clientcore/src/cvars.rs::tests::userinfo_cvars_are_the_pro
 [[item]]
 id = "exec"
 status = "tested"
-evidence = "crates/cs-cvar/src/lib.rs::executes_cvars_binds_aliases_and_roundtrips_config, autocompletes_commands_cvars_and_maps"
+evidence = "crates/cs-cvar/src/lib.rs::executes_cvars_binds_aliases_and_roundtrips_config"
 
 [[item]]
 id = "exit"
@@ -3146,7 +3151,7 @@ evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, 
 [[item]]
 id = "unbind"
 status = "tested"
-evidence = "crates/cs-cvar/src/lib.rs::executes_cvars_binds_aliases_and_roundtrips_config, autocompletes_commands_cvars_and_maps"
+evidence = "crates/cs-cvar/src/lib.rs::executes_cvars_binds_aliases_and_roundtrips_config"
 
 [[item]]
 id = "unbindall"
@@ -3351,7 +3356,7 @@ evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, 
 [[item]]
 id = "writecfg"
 status = "tested"
-evidence = "crates/cs-cvar/src/lib.rs::executes_cvars_binds_aliases_and_roundtrips_config, autocompletes_commands_cvars_and_maps"
+evidence = "crates/cs-cvar/src/lib.rs::executes_cvars_binds_aliases_and_roundtrips_config"
 
 [[item]]
 id = "writeid"

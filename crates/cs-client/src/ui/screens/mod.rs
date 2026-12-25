@@ -3,6 +3,7 @@
 pub mod buy_team_class;
 pub mod command_menu;
 pub mod dialogs;
+pub mod menu_windows;
 pub mod motd;
 pub mod server_browser;
 pub mod server_browser_store;
@@ -20,6 +21,7 @@ pub use dialogs::{
     LoadingDialogUi, PlayerListDialogUi, PlayerListSource, ServerPasswordUi, decode_voice_ban_file,
     encode_voice_ban_file, player_voice_id, voice_ban_lines,
 };
+pub use menu_windows::{MenuWindow, MenuWindows};
 pub use motd::{MotdRenderCtx, MotdVguiUi};
 pub use server_browser::{
     ServerBrowserEntry, ServerBrowserRenderCtx, ServerBrowserTab, ServerBrowserUi, ServerFilter,

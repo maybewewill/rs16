@@ -426,6 +426,7 @@ fn all_vgui2_screens_render_cleanly_and_config_cfg_persists_across_reload() {
     st.menu_ui.visible = false;
 
     // 2. OptionsUi (all 7 tabs!)
+    st.menu_ui.visible = true;
     st.options_ui.open = true;
     for (idx, tab) in [
         OptionsTab::Multiplayer,
@@ -444,6 +445,7 @@ fn all_vgui2_screens_render_cleanly_and_config_cfg_persists_across_reload() {
         assert!(jobs > 0, "OptionsUi tab {tab:?} must render cleanly");
     }
     st.options_ui.open = false;
+    st.menu_ui.visible = false;
 
     // 3. BuyClassTeamMenuUi + MotdVguiUi + SpectatorVguiUi + CommandMenuUi + PlayerListDialogUi + DemoPlayerUi + Scoreboard
     st.buy_team_class_ui.open_kind(VguiMenuKind::Buy, true);
@@ -458,6 +460,7 @@ fn all_vgui2_screens_render_cleanly_and_config_cfg_persists_across_reload() {
     assert!(run_egui_frame(&mut st, &ctx, 2.6, fv) > 0);
     st.command_menu_ui.set_open(false);
 
+    st.menu_ui.visible = true;
     st.player_list_ui.open = true;
     assert!(run_egui_frame(&mut st, &ctx, 2.65, fv) > 0);
     st.player_list_ui.open = false;
@@ -465,6 +468,7 @@ fn all_vgui2_screens_render_cleanly_and_config_cfg_persists_across_reload() {
     st.demo_player_ui.open = true;
     assert!(run_egui_frame(&mut st, &ctx, 2.7, fv) > 0);
     st.demo_player_ui.open = false;
+    st.menu_ui.visible = false;
 
     st.spectator_ui.menu_visible = true;
     st.input.apply_action_input("showscores", true);

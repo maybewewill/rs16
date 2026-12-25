@@ -24,10 +24,9 @@ fn gap_226_adjust_crosshair_command_parses_and_completes() {
     }
 
     // 3. Command is registered in console autocomplete.
-    let (best, candidates) = reg.complete("adjust_cross", &[]);
+    let entries = reg.completion_entries("adjust_cross", &[]);
     assert!(
-        best.as_deref() == Some("adjust_crosshair")
-            || candidates.iter().any(|m| m == "adjust_crosshair"),
-        "GAP-226: `adjust_crosshair` must appear in command completions (best={best:?}, candidates={candidates:?})"
+        entries.iter().any(|e| e.fill == "adjust_crosshair"),
+        "GAP-226: `adjust_crosshair` must be suggested, got {entries:?}"
     );
 }

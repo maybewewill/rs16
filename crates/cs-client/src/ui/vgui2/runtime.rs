@@ -182,67 +182,6 @@ pub fn resolve_client_text_color(spec: &VguiControlSpec, scheme: &VguiScheme) ->
     }
 }
 
-/// Paint a named `Borders` spec (`ButtonBorder`, `InsetBorder`, `RaisedBorder`, etc.) from `VguiScheme`.
-pub fn paint_vgui_border(
-    painter: &egui::Painter,
-    rect: Rect,
-    border_name: &str,
-    scheme: &VguiScheme,
-) {
-    let Some(spec) = scheme.resolve_border(border_name) else {
-        return;
-    };
-    let r = rect.shrink2(Vec2::ZERO);
-    for (idx, line) in spec.top.iter().enumerate() {
-        let Some([cr, cg, cb, ca]) = scheme.resolve_color(&line.color) else {
-            continue;
-        };
-        let col = Color32::from_rgba_unmultiplied(cr, cg, cb, ca);
-        let y = r.top() + idx as f32;
-        let x0 = r.left() + line.offset[0] as f32;
-        let x1 = r.right() - line.offset[1] as f32;
-        if x1 > x0 {
-            painter.line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], Stroke::new(1.0, col));
-        }
-    }
-    for (idx, line) in spec.bottom.iter().enumerate() {
-        let Some([cr, cg, cb, ca]) = scheme.resolve_color(&line.color) else {
-            continue;
-        };
-        let col = Color32::from_rgba_unmultiplied(cr, cg, cb, ca);
-        let y = r.bottom() - idx as f32;
-        let x0 = r.left() + line.offset[0] as f32;
-        let x1 = r.right() - line.offset[1] as f32;
-        if x1 > x0 {
-            painter.line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], Stroke::new(1.0, col));
-        }
-    }
-    for (idx, line) in spec.left.iter().enumerate() {
-        let Some([cr, cg, cb, ca]) = scheme.resolve_color(&line.color) else {
-            continue;
-        };
-        let col = Color32::from_rgba_unmultiplied(cr, cg, cb, ca);
-        let x = r.left() + idx as f32;
-        let y0 = r.top() + line.offset[0] as f32;
-        let y1 = r.bottom() - line.offset[1] as f32;
-        if y1 > y0 {
-            painter.line_segment([Pos2::new(x, y0), Pos2::new(x, y1)], Stroke::new(1.0, col));
-        }
-    }
-    for (idx, line) in spec.right.iter().enumerate() {
-        let Some([cr, cg, cb, ca]) = scheme.resolve_color(&line.color) else {
-            continue;
-        };
-        let col = Color32::from_rgba_unmultiplied(cr, cg, cb, ca);
-        let x = r.right() - idx as f32;
-        let y0 = r.top() + line.offset[0] as f32;
-        let y1 = r.bottom() - line.offset[1] as f32;
-        if y1 > y0 {
-            painter.line_segment([Pos2::new(x, y0), Pos2::new(x, y1)], Stroke::new(1.0, col));
-        }
-    }
-}
-
 /// Block background pointer/scroll interaction behind modal VGUI2 dialogs.
 pub fn modal_backdrop(ctx: &egui::Context, id_salt: &str) {
     let screen = ctx.content_rect();

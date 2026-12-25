@@ -476,10 +476,12 @@ fn gap_192_web_vgui2_panels_and_titles_table_render_and_wire_actions() {
     st.console_ui.open = false;
     t += 0.05;
 
-    // 3. OptionsUi
+    // 3. OptionsUi, which is in the picture with the menu alone
+    st.menu_ui.visible = true;
     st.options_ui.open = true;
     assert!(run_ui_frame(&mut st, &ctx, t, Some(&fv)) > 0);
     st.options_ui.open = false;
+    st.menu_ui.visible = false;
     t += 0.05;
 
     // 4. ChatInputUi
@@ -529,6 +531,7 @@ fn gap_192_web_vgui2_panels_and_titles_table_render_and_wire_actions() {
     t += 0.05;
 
     // 9. PlayerListDialogUi
+    st.menu_ui.visible = true;
     st.player_list_ui.open = true;
     assert!(run_ui_frame(&mut st, &ctx, t, Some(&fv)) > 0);
     st.player_list_ui.open = false;
@@ -551,6 +554,7 @@ fn gap_192_web_vgui2_panels_and_titles_table_render_and_wire_actions() {
     st.apply_demo_ui_actions(vec![DemoUiAction::Stop]);
     assert_eq!(st.demo_player_ui.state, DemoTransportState::Stopped);
     st.demo_player_ui.open = false;
+    st.menu_ui.visible = false;
     t += 0.05;
 
     // 11. ServerPasswordUi + ServerBrowser password request wiring
@@ -825,14 +829,25 @@ fn gap_194_web_cvar_keybinds_and_all_cs16_standard_keys_dispatch_commands() {
     st.on_mouse_button_event(0, false);
     assert_eq!(menu_text(&st), "");
 
-    // The console comes with the game menu. Escape or the console's own key closes both, and the
-    // windows of the menu too.
+    // The console comes with the game menu. Escape or the console's own key closes both. A window
+    // of the menu is hidden with it and there again the next time.
     for close in ["Escape", "Backquote"] {
         assert!(st.on_key_event("Backquote", "`", true, false, false, false, false, false));
         assert!(st.console_ui.open && st.menu_ui.visible);
         st.options_ui.open = true;
+        // What opens last is in front.
+        let ctx = egui::Context::default();
+        st.console_ui.open = false;
+        assert!(run_ui_frame(&mut st, &ctx, 1.0, None) > 0);
+        st.console_ui.open = true;
+        assert!(run_ui_frame(&mut st, &ctx, 1.1, None) > 0);
         assert!(st.on_key_event(close, close, true, false, false, false, false, false));
-        assert!(!st.console_ui.open && !st.options_ui.open);
+        assert!(!st.console_ui.open && st.options_ui.open);
+        assert!(st.wants_mouse_capture(), "{close}");
+        assert!(st.on_key_event("Escape", "Escape", true, false, false, false, false, false));
+        assert!(st.menu_ui.visible && st.options_ui.open);
+        assert!(st.on_key_event("Escape", "Escape", true, false, false, false, false, false));
+        assert!(!st.options_ui.open);
         assert!(st.wants_mouse_capture(), "{close}");
     }
 
