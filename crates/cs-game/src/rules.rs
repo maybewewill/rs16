@@ -2269,7 +2269,16 @@ pub(crate) fn think(g: &mut GameState, eng: &mut EngineApi<'_>) {
     }
 }
 
+/// Shows everyone the hitboxes of the other players. Not their own: the eye is inside those.
 fn emit_hitbox_debug(g: &GameState, eng: &mut EngineApi<'_>) {
+    let viewers: Vec<u8> = (0..eng.max_clients())
+        .filter(|&slot| {
+            g.players
+                .get(usize::from(slot))
+                .is_some_and(Option::is_some)
+                && !eng.is_fake_client(slot)
+        })
+        .collect();
     let mut players_drawn = 0usize;
     for (slot, slot_player) in g
         .players
@@ -2307,7 +2316,9 @@ fn emit_hitbox_debug(g: &GameState, eng: &mut EngineApi<'_>) {
                     _ => [200, 200, 200],
                 };
                 let te = cs_proto48::tempent::box_fx(min, max, 1, color);
-                eng.send_temp_entity(MsgDest::Broadcast, &te);
+                for &viewer in viewers.iter().filter(|&&v| usize::from(v) != slot) {
+                    eng.send_temp_entity(MsgDest::OneUnreliable(viewer), &te);
+                }
             }
         }
     }

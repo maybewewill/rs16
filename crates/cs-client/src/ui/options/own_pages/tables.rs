@@ -149,7 +149,7 @@ pub(super) const CROSSHAIR: Table = Table {
         ),
         number(
             "cl_crosshair_sniper_width",
-            "Lines of the scope",
+            "Scope lines",
             third(2, 130.0),
             [0.0, 20.0],
             0,

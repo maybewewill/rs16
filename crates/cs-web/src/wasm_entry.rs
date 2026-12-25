@@ -976,6 +976,12 @@ fn step_and_render(rt_cell: &Rc<RefCell<WebRuntime>>, now_ms: f64) {
         }
     }
 
+    if std::mem::take(&mut g.state.own_spray_dirty)
+        && let Some(r) = &mut g.renderer
+    {
+        r.decals.forget_own_spray();
+    }
+
     let mut loaded_new_map = false;
     match out.map_sync {
         MapSyncAction::None => {}

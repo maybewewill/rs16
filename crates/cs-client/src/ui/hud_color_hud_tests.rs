@@ -11,7 +11,7 @@ use cs_clientcore::hud::{
 use super::*;
 
 /// A sprite of version 2 whose frames are flat and grey.
-fn flat_sprite(size: i32, frames: i32) -> Vec<u8> {
+pub(super) fn flat_sprite(size: i32, frames: i32) -> Vec<u8> {
     let mut b = b"IDSP".to_vec();
     for v in [2i32, 0, 1] {
         b.extend(v.to_le_bytes());

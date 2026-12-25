@@ -726,6 +726,12 @@ impl DecalRenderer {
         }
     }
 
+    /// To call when the local player has another spray: its file is read again.
+    pub fn forget_own_spray(&mut self) {
+        self.tempdecal_wad = None;
+        self.tex_name_to_id.retain(|k, _| !k.starts_with("spray:"));
+    }
+
     /// Register or replace a per-player custom `tempdecal.wad` spray archive (`TE_PLAYERDECAL`).
     pub fn register_player_spray_wad(&mut self, player: u8, wad_bytes: &[u8]) -> bool {
         let Ok(wad) = WadArchive::parse(wad_bytes.to_vec()) else {

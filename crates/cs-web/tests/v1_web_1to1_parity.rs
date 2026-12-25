@@ -76,11 +76,22 @@ fn run_egui_frame(
     time_secs: f64,
     view: Option<&cs_client::view::FrameView>,
 ) -> usize {
+    run_egui_frame_with(st, ctx, time_secs, view, Vec::new())
+}
+
+fn run_egui_frame_with(
+    st: &mut WebClientState,
+    ctx: &egui::Context,
+    time_secs: f64,
+    view: Option<&cs_client::view::FrameView>,
+    events: Vec<egui::Event>,
+) -> usize {
     ctx.set_zoom_factor(1.0);
     ctx.set_pixels_per_point(1.0);
-    let raw = st
+    let mut raw = st
         .egui_bridge
         .take_raw_input(1280.0, 720.0, time_secs, 0.016);
+    raw.events.extend(events);
     assert_eq!(
         raw.viewports
             .get(&egui::ViewportId::ROOT)
@@ -377,6 +388,47 @@ fn console_opens_populates_completion_dropdown_and_tab_completes_cl_bob() {
         log_text.contains("\"cl_bob\"") && log_text.contains("] cl_bob"),
         "Tab cycling + Enter on \"cl_b\" must complete & execute \"cl_bob\"; console log:\n{log_text}"
     );
+}
+
+#[test]
+fn the_spray_of_the_options_is_there_again_after_a_reload() {
+    use cs_assets::spray::{spray_wad, test_logo};
+    use egui::Key::{ArrowDown, Enter, Tab};
+
+    let storage = SharedMemoryStorage::default();
+    let visit = || {
+        let mut st = WebClientState::new(Box::new(storage.clone()));
+        for (name, side) in [("lambda", 64), ("splatt", 32)] {
+            st.mount_file(format!("cstrike/logos/{name}.bmp"), test_logo(side));
+        }
+        st.mount_file("cstrike/tempdecal.wad", b"of the game".to_vec());
+        st.finish_mount();
+        st
+    };
+    let mut st = visit();
+    assert_eq!(st.read_file("tempdecal.wad").unwrap(), b"of the game");
+    let ctx = egui::Context::default();
+    st.menu_ui.visible = true;
+    st.options_ui.open = true;
+    run_egui_frame(&mut st, &ctx, 1.0, None);
+    let keys = [Tab, Enter, ArrowDown, Enter, Tab, Enter, ArrowDown, Enter];
+    for (key, at) in keys.into_iter().zip(1..) {
+        let event = egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run_egui_frame_with(&mut st, &ctx, 1.0 + f64::from(at), None, vec![event]);
+    }
+    assert_eq!(st.read_file("tempdecal.wad").unwrap(), b"of the game");
+    st.options_ui.apply_changes(&mut st.cvars);
+    run_egui_frame(&mut st, &ctx, 20.0, None);
+    assert!(st.own_spray_dirty);
+    let wad = spray_wad(&test_logo(32), [225, 180, 24]).unwrap();
+    assert_eq!(st.read_file("tempdecal.wad").unwrap(), wad);
+    assert_eq!(visit().read_file("tempdecal.wad").unwrap(), wad);
 }
 
 #[test]

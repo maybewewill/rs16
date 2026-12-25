@@ -14,6 +14,7 @@ pub mod mdl;
 pub mod nav;
 pub mod scheme;
 pub mod spr;
+pub mod spray;
 pub mod vgui_font;
 pub mod vgui_res;
 pub mod vgui_scripts;

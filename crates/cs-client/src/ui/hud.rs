@@ -551,6 +551,8 @@ pub struct HudSprites {
     /// Legacy/weapon-script `zoom` sprite (`sprites/sniper_scope.spr` / `sprites/ch_sniper.spr`),
     /// loaded with GoldSrc `AlphaTest` palette-index 255 transparency.
     sniper_scope_spr: Option<HudSheet>,
+    /// The `crosshair` of `sprites/observer.txt` and its place in the sheet.
+    observer_crosshair: Option<(HudSheet, SpriteRect)>,
     /// `sprites/{320,640}_train.spr` (`CHudTrain`).
     train_sprites: Vec<crate::ui::cz_hud::TrainSprite>,
     /// `CSProgressBar.res` layout + scheme colours, when the VFS has the file.
@@ -576,6 +578,17 @@ pub fn load_sniper_scope_sprite(vfs: &Vfs) -> Option<GoldSrcSprite> {
     GoldSrcSprite::load(vfs, "sprites/sniper_scope.spr")
         .or_else(|_| GoldSrcSprite::load(vfs, "sprites/ch_sniper.spr"))
         .ok()
+}
+
+/// The crosshair of the free look: the sprite and its place there (client.dll `0x10117cf4`).
+fn load_observer_crosshair(vfs: &Vfs) -> Option<(GoldSrcSprite, SpriteRect)> {
+    let list = vfs.read_string_lossy("sprites/observer.txt").ok()?;
+    let entry = parse_hud_txt(&list)
+        .into_iter()
+        .filter(|e| e.name == "crosshair")
+        .max_by_key(|e| e.resolution)?;
+    let sprite = GoldSrcSprite::load(vfs, &format!("sprites/{}.spr", entry.sprite_name)).ok()?;
+    Some((sprite, entry_rect(&entry)))
 }
 
 const WEAPON_CARD_FILES: &[&str] = &[
@@ -758,13 +771,17 @@ impl HudSprites {
             _ => None,
         };
 
-        let sniper_scope_spr = load_sniper_scope_sprite(vfs).and_then(|spr| {
-            HudSheet::load(ctx, "cs16_hud_sniper_scope_spr".into(), &spr, 0).inspect(|sheet| {
+        let load_holes = |name: &str, spr: &GoldSrcSprite| {
+            HudSheet::load(ctx, name.into(), spr, 0).inspect(|sheet| {
                 let img = sheet.holes_image(&display_gamma_tables());
                 let mut tex = sheet.tex.clone();
                 tex.set(img, egui::TextureOptions::LINEAR);
             })
-        });
+        };
+        let sniper_scope_spr = load_sniper_scope_sprite(vfs)
+            .and_then(|spr| load_holes("cs16_hud_sniper_scope_spr", &spr));
+        let observer_crosshair = load_observer_crosshair(vfs)
+            .and_then(|(spr, rect)| Some((load_holes("cs16_hud_observer_crosshair", &spr)?, rect)));
 
         Self {
             sheets,
@@ -780,6 +797,7 @@ impl HudSprites {
             radar_opaque_tex,
             scope_arcs,
             sniper_scope_spr,
+            observer_crosshair,
             train_sprites: crate::ui::cz_hud::load_train_sprites(ctx, vfs),
             bot_progress_assets: crate::ui::cz_hud::load_bot_progress_assets(vfs),
         }
@@ -809,7 +827,8 @@ impl HudSprites {
                 egui::epaint::ImageDelta::full(sheet.image(&tables), egui::TextureOptions::LINEAR),
             );
         }
-        if let Some(sheet) = &self.sniper_scope_spr {
+        let observer = self.observer_crosshair.as_ref().map(|(sheet, _)| sheet);
+        for sheet in self.sniper_scope_spr.iter().chain(observer) {
             let image = sheet.holes_image(&tables);
             textures.set(
                 sheet.tex.id(),
@@ -1548,6 +1567,8 @@ pub struct HudExtrasContext<'a> {
     pub custom_radar: Option<RadarSettings>,
     /// `cl_crosshair_sniper_width` with `cl_crosshair_custom`, 1 is the original.
     pub scope_line: f32,
+    /// `cl_observercrosshair` with `crosshair`.
+    pub observer_crosshair: bool,
     /// Night-vision overlay alpha (`CHudNightVision` `this+24`: 110, `+/-nvgadjust` 30..=220).
     pub nvg_alpha: u8,
 }
@@ -1583,6 +1604,7 @@ impl Default for HudExtrasContext<'_> {
             radar_visible: true,
             custom_radar: None,
             scope_line: 1.0,
+            observer_crosshair: true,
             nvg_alpha: 110,
         }
     }
@@ -1609,6 +1631,8 @@ impl HudExtrasContext<'_> {
         } else {
             1.0
         };
+        self.observer_crosshair =
+            cvars.get_bool("cl_observercrosshair") && cvars.get_bool("crosshair");
         self.tracked_players = cvars.tracked_players();
         self.nvg_alpha = cvars.nvg_adjust().clamp(0, 255) as u8;
         let ct = cvars.get_f32("scr_centertime");
@@ -1777,6 +1801,13 @@ fn draw_cs16_hud_impl(
     }
     if first_person_view && hud.scoped {
         draw_sniper_scope(&painter, screen, sprites, extras.scope_line);
+    }
+    // The server asks for it while the player flies around (client.dll 0x100461f0).
+    if state.crosshair != 0
+        && extras.observer_crosshair
+        && let Some((sheet, rect)) = sprites.and_then(|s| s.observer_crosshair.as_ref())
+    {
+        paint_crosshair_sprite(&painter, screen, sheet, *rect);
     }
     // The server's screen fade is the renderer's own full-screen pass (`render/screen_fade.rs`,
     // retail blend states), so neither `hud_draw 0` nor the egui layer can skip or approximate it.
@@ -3579,15 +3610,27 @@ fn draw_sniper_scope(
 
     if let Some(sheet) = sprites.and_then(|s| s.sniper_scope_spr.as_ref()) {
         let [w, h] = sheet.size;
-        // `DrawCrosshair` centres the sprite and does not scale it.
-        let min = center - Vec2::new((w / 2.0).floor(), (h / 2.0).floor());
-        let uv = |p: Pos2| {
-            let at = |p: f32, len: f32| (0.5 + (p - 0.5) * (len - 1.0) / len) / len;
-            Pos2::new(at(p.x, w), at(p.y, h))
-        };
-        let quad = Rect::from_min_size(min, Vec2::new(w, h));
-        paint_half_covered_quad(painter, sheet.tex.id(), quad, uv, Color32::WHITE);
+        paint_crosshair_sprite(painter, screen, sheet, [0.0, 0.0, w, h]);
     }
+}
+
+/// The crosshair of the engine (hw.dll `DrawCrosshair`): a part of a sprite in the middle of the
+/// screen, not scaled.
+fn paint_crosshair_sprite(
+    painter: &egui::Painter,
+    screen: Rect,
+    sheet: &HudSheet,
+    [x, y, w, h]: SpriteRect,
+) {
+    let half = |len: f32| (len / 2.0).floor();
+    let center = screen.min + Vec2::new(half(screen.width()), half(screen.height()));
+    let [tw, th] = sheet.size;
+    let uv = |p: Pos2| {
+        let at = |start: f32, len: f32, p: f32| start + 0.5 + (p - 0.5) * (len - 1.0) / len;
+        Pos2::new(at(x, w, p.x) / tw, at(y, h, p.y) / th)
+    };
+    let quad = Rect::from_min_size(center - Vec2::new(half(w), half(h)), Vec2::new(w, h));
+    paint_half_covered_quad(painter, sheet.tex.id(), quad, uv, Color32::WHITE);
 }
 
 /// The colour of a `TeamInfo` team name.
@@ -5114,6 +5157,71 @@ mod tests {
     }
 
     #[test]
+    fn the_free_look_has_the_crosshair_of_the_observer() {
+        let ctx = egui::Context::default();
+        let sheet = hud_color_hud_tests::flat_sprite(64, 1);
+        let vfs = Vfs::from_memory([
+            (
+                "sprites/observer.txt".to_string(),
+                b"2\ncrosshair 320 other 0 0 8 8\ncrosshair 640 marks 24 0 24 25\n".to_vec(),
+            ),
+            ("sprites/marks.spr".to_string(), sheet),
+        ]);
+        let sprites = HudSprites::load(&ctx, &vfs);
+        let texture = sprites.observer_crosshair.as_ref().unwrap().0.tex.id();
+        let mut cvars = cs_cvar::CVarRegistry::new_with_defaults();
+        // Where the sprite is drawn, if it is.
+        let place = |crosshair, cvars: &cs_cvar::CVarRegistry| {
+            let hud = HudState {
+                crosshair,
+                ..HudState::default()
+            };
+            let view = HudView {
+                hud: &hud,
+                now: 1.0,
+                time_sec: 1.0,
+                names: &BTreeMap::new(),
+                owned: &std::collections::HashSet::new(),
+                feed: &[],
+                chat: &[],
+                center: None,
+                weapon_switch_timer: 0.0,
+                alive: false,
+                suit: false,
+                scoped: false,
+                origin: Vec3::ZERO,
+                yaw_deg: 0.0,
+            };
+            let mut extras = HudExtrasContext {
+                observer_mode: 3,
+                ..HudExtrasContext::default()
+            };
+            extras.apply_cvars(cvars);
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                ..Default::default()
+            });
+            draw_cs16_hud_with_extras(&ctx, Some(&sprites), &view, &extras);
+            let mut out = ctx.end_pass();
+            out.textures_delta.clear();
+            out.shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id == texture => Some(mesh.calc_bounds()),
+                _ => None,
+            })
+        };
+        // The half covered row and column after the last one belong to it.
+        let middle = Rect::from_min_size(Pos2::new(628.0, 388.0), Vec2::new(25.0, 26.0));
+        assert_eq!(place(1, &cvars), Some(middle));
+        assert_eq!(place(0, &cvars), None);
+        for cvar in ["cl_observercrosshair", "crosshair"] {
+            cvars.set(cvar, "0");
+            assert_eq!(place(1, &cvars), None, "{cvar}");
+            cvars.set(cvar, "1");
+        }
+        assert!(place(1, &cvars).is_some());
+    }
+
+    #[test]
     fn sniper_scope_loads_from_vfs_and_draws_the_zoom_sprite() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
@@ -5137,6 +5245,9 @@ mod tests {
                 loaded.has_sniper_scope_sprite(),
                 "sniper_scope.spr must load in HudSprites"
             );
+            let (sheet, place) = loaded.observer_crosshair.as_ref().expect("observer.txt");
+            assert_eq!(sheet.size, [128.0, 128.0]);
+            assert_eq!(*place, [24.0, 0.0, 24.0, 24.0]);
             sprites = Some(loaded);
         } else {
             eprintln!("SKIPPED retail sniper_scope.spr VFS check: CS16_GAMEDIR not available");

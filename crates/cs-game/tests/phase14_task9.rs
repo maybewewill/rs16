@@ -10,6 +10,7 @@ use cs_assets::bsp::{BspMap, BspModel, Entity, Leaf, LightmapAtlas, Node, Plane}
 use cs_cvar::CVarRegistry;
 use cs_engine::collision::{CONTENTS_EMPTY, CONTENTS_SOLID};
 use cs_engine::{GameDll, ServerMap};
+use cs_game::CsGame;
 use cs_game::bullets::Bullet;
 use cs_game::player::{ArmorType, Team};
 use cs_game::rules::{KnifeRoundState, Lo3State};
@@ -293,6 +294,47 @@ fn cheats_gating_and_practice_aids() {
     let tes = collected_temp_types(&b);
     assert!(tes.contains(&te::BOX));
     assert!(tes.contains(&te::LINE));
+}
+
+#[test]
+fn give_hands_out_weapons_and_items_with_cheats_only() {
+    let mut b = Bench::on(wallbang_bsp_map(spawns(2, 2)));
+    b.run(|game, eng| {
+        assert!(game.spawn_player(eng, 0, Team::Ct, 0));
+        game.end_freeze_period(eng);
+        eng.set_cvar("sv_cheats", "0");
+        game.client_command(eng, 0, &["give".into(), "ak47".into()]);
+        let has =
+            |game: &CsGame, id: WeaponId| game.weapons_mask(0).unwrap().0 & (1 << id as u32) != 0;
+        assert!(!has(game, WeaponId::Ak47));
+
+        eng.set_cvar("sv_cheats", "1");
+        game.client_command(eng, 0, &["give".into(), "ak47".into()]);
+        assert!(has(game, WeaponId::Ak47));
+        // The next rifle takes its place, a grenade does not.
+        game.client_command(eng, 0, &["give".into(), "weapon_M4A1".into()]);
+        assert!(!has(game, WeaponId::Ak47));
+        assert!(has(game, WeaponId::M4a1));
+        game.client_command(eng, 0, &["give".into(), "hegrenade".into()]);
+        assert!(has(game, WeaponId::M4a1));
+        assert_eq!(
+            game.player_ammo(0, ammo_index("HEGrenade") as usize),
+            Some(1)
+        );
+        game.client_command(eng, 0, &["give".into(), "item_assaultsuit".into()]);
+        assert_eq!(game.state().players[0].as_ref().unwrap().armor, 100.0);
+        game.client_command(eng, 0, &["give".into(), "bfg".into()]);
+        game.client_command(eng, 0, &["give".into()]);
+    });
+    b.step(6);
+    let prints = collected_prints(&b).join("\n");
+    for said in [
+        "Can't use give unless sv_cheats is 1",
+        "Can't give \"bfg\"",
+        "Usage: give <weapon>",
+    ] {
+        assert!(prints.contains(said), "{said}: {prints}");
+    }
 }
 
 #[test]

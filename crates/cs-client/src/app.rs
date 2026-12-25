@@ -55,6 +55,7 @@ use cs_client::input::{
 };
 use cs_client::local_servers::LocalServers;
 use cs_client::movie::{Movie, fixed_frame_seconds};
+use cs_client::own_spray;
 use cs_client::pitch_drift::{DriftFrame, PitchDrift};
 use cs_client::render::bsp_renderer::BspRenderStats;
 use cs_client::render::fog::PictureFog;
@@ -603,6 +604,12 @@ impl Cs16App {
             }
         }
 
+        if let Some(vfs) = &mut vfs
+            && let Ok(wad) = std::fs::read(config_path.with_file_name(own_spray::FILE))
+        {
+            own_spray::mount(vfs, wad);
+        }
+
         let mut console_ui = ConsoleUi::default();
         if launch.open_console {
             console_ui.open();
@@ -794,7 +801,10 @@ impl Cs16App {
             language: Some(self.cvars.get_str("cl_language").to_string()),
             ..VfsConfig::default()
         };
-        let vfs = Vfs::discover(Some(dir), vfs_cfg).map_err(|e| format!("{e}"))?;
+        let mut vfs = Vfs::discover(Some(dir), vfs_cfg).map_err(|e| format!("{e}"))?;
+        if let Ok(wad) = std::fs::read(self.own_spray_path()) {
+            own_spray::mount(&mut vfs, wad);
+        }
         let maps = vfs.list_maps();
         let colors = VguiColors::load(&vfs);
         let palette = VguiPalette::from(colors);
@@ -2023,6 +2033,31 @@ impl Cs16App {
     /// `voice_ban.dt` lives next to the config file (retail: in the game directory).
     fn voice_ban_path(&self) -> PathBuf {
         self.config_path.with_file_name("voice_ban.dt")
+    }
+
+    /// The spray chosen in the options lies next to the config file too.
+    fn own_spray_path(&self) -> PathBuf {
+        self.config_path.with_file_name(own_spray::FILE)
+    }
+
+    /// Keeps the spray chosen in the options and shows it to the game.
+    fn store_own_spray(&mut self) {
+        let path = self.own_spray_path();
+        let Some(vfs) = &mut self.vfs else { return };
+        let wad = match self.options_ui.take_spray(vfs) {
+            None => return,
+            Some(Ok(wad)) => wad,
+            Some(Err(err)) => return self.cvars.error(err),
+        };
+        if let Err(err) = std::fs::write(&path, &wad) {
+            let path = path.display();
+            self.cvars.error(format!("Failed to write {path}: {err}"));
+        }
+        self.session.set_own_spray(&wad);
+        own_spray::mount(vfs, wad);
+        if let Some(rt) = &mut self.runtime {
+            rt.renderer.decals.forget_own_spray();
+        }
     }
 
     /// Reads `voice_ban.dt` once.
@@ -6333,6 +6368,7 @@ impl Cs16App {
         if let Some(req) = self.options_ui.video_apply_requested.take() {
             self.apply_video_request(req);
         }
+        self.store_own_spray();
         if self.options_ui.save_requested {
             self.options_ui.save_requested = false;
             self.save_config();
@@ -8846,6 +8882,100 @@ mod tests {
         ] {
             assert_eq!(typed(&mut app, line).join("\n"), answer, "{line}");
         }
+    }
+
+    #[test]
+    fn the_spray_of_the_options_is_kept_next_to_the_config_and_goes_to_servers() {
+        use cs_assets::spray::{spray_wad, test_logo};
+        use egui::Key::{ArrowDown, Enter, Tab};
+
+        let dir = std::env::temp_dir().join(format!("cs16-spray-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = Cs16App::new(LaunchConfig::default());
+        app.config_path = dir.join("config.cfg");
+        app.cvars = CVarRegistry::new_with_defaults();
+        let files = || {
+            [("lambda", 64), ("splatt", 32)]
+                .map(|(name, side)| (format!("logos/{name}.bmp"), test_logo(side)))
+                .into_iter()
+                .chain([("tempdecal.wad".to_string(), b"of the game".to_vec())])
+        };
+        let vfs = Vfs::from_memory(files());
+        app.options_ui.load_resources(&vfs);
+        app.vfs = Some(vfs);
+        let ctx = egui::Context::default();
+        let choose = |app: &mut Cs16App| {
+            app.options_ui.open = true;
+            // The second picture and, one box further, the second colour.
+            let keys = [Tab, Enter, ArrowDown, Enter, Tab, Enter, ArrowDown, Enter];
+            for key in [None].into_iter().chain(keys.map(Some)).chain([None]) {
+                let event = |key| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let input = egui::RawInput {
+                    events: key.into_iter().map(event).collect(),
+                    ..egui::RawInput::default()
+                };
+                let look = OptionsRenderCtx {
+                    vfs: app.vfs.as_ref(),
+                    loc: None,
+                    palette: VguiPalette::from(cs_assets::scheme::VguiColors::default()),
+                    steam_icon: None,
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let (rt, cvars) = (&mut app.vgui_rt, &mut app.cvars);
+                    app.options_ui.show(ui.ctx(), rt, cvars, &look);
+                });
+                out.textures_delta.clear();
+            }
+            app.store_own_spray();
+        };
+        let path = dir.join("tempdecal.wad");
+
+        choose(&mut app);
+        assert!(!path.exists(), "nothing counts before OK or Apply");
+        app.options_ui.cancel_and_close(&mut app.cvars);
+        app.store_own_spray();
+        assert!(!path.exists(), "Cancel");
+        assert_eq!(app.cvars.get_str("cl_logofile"), "lambda");
+
+        choose(&mut app);
+        app.options_ui.apply_changes(&mut app.cvars);
+        app.store_own_spray();
+        assert_eq!(app.cvars.get_str("cl_logofile"), "splatt");
+        assert_eq!(app.cvars.get_str("cl_logocolor"), "#Valve_Yellow");
+        let wad = std::fs::read(&path).unwrap();
+        assert_eq!(wad, spray_wad(&test_logo(32), [225, 180, 24]).unwrap());
+
+        // The next start reads it before the file of the game, and a server gets it.
+        let mut vfs = Vfs::from_memory(files());
+        own_spray::mount(&mut vfs, std::fs::read(app.own_spray_path()).unwrap());
+        for vfs in [app.vfs.take().unwrap(), vfs] {
+            assert_eq!(vfs.read_bytes("tempdecal.wad").unwrap(), wad);
+            let mut game = cs_local::LocalGame::start_with_map(
+                cs_engine::ServerMap::stub("spray"),
+                Some(vfs),
+                &cs_local::LocalOptions::repeatable(),
+            )
+            .expect("start");
+            game.run_frames(200);
+            let sprays = game.server().customization_store();
+            let sent: Vec<_> = sprays.active_customizations().map(|c| c.md5).collect();
+            let md5 = cs_proto48::crypto::md5_digest(&wad);
+            assert_eq!(sent, [Some(md5)]);
+            assert_eq!(sprays.get_spray(&md5), Some(&wad[..]));
+        }
+
+        // Another OK leaves the file alone.
+        std::fs::remove_file(&path).unwrap();
+        app.options_ui.apply_changes(&mut app.cvars);
+        app.store_own_spray();
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

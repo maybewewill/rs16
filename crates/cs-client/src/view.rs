@@ -1248,6 +1248,9 @@ pub struct ViewBuilder {
     gaits_cleared: u32,
     vm_seq_cache: HashMap<String, Vec<CachedSeqMeta>>,
     hitbox_models: HashMap<String, Option<Arc<StudioModel>>>,
+    /// This client draws the hitboxes itself, as they are turned: the server's upright boxes
+    /// for clients that cannot are left out.
+    draws_hitboxes: bool,
     palette: Option<[u8; 768]>,
     /// The client time the gun's animation started at.
     vm_started: f32,
@@ -1959,6 +1962,7 @@ impl ViewBuilder {
             gaits_cleared: 0,
             vm_seq_cache: HashMap::new(),
             hitbox_models: HashMap::new(),
+            draws_hitboxes: false,
             palette: None,
             vm_started: 0.0,
             last_vm_seq: -1,
@@ -3720,7 +3724,8 @@ impl ViewBuilder {
             &mut out.points,
         );
         self.particles.set_eye(refdef.eye);
-        if inputs.sv_cheats && inputs.sv_showhitboxes {
+        self.draws_hitboxes = inputs.sv_cheats && inputs.sv_showhitboxes;
+        if self.draws_hitboxes {
             self.emit_client_hitboxes(&out.scene.entities, &mut out.beams, entity_time);
         }
         out.stats.beams = out.beams.len();
@@ -5487,7 +5492,9 @@ impl ViewBuilder {
                 }
             }
             RenderEffect::Particles(pe) => {
-                self.particles.spawn_effect(now, &pe);
+                if !(self.draws_hitboxes && is_hitbox_of_the_server(&pe)) {
+                    self.particles.spawn_effect(now, &pe);
+                }
             }
         }
     }
@@ -5660,6 +5667,13 @@ fn bullet_texture_type(table: &TextureTable, name: &str) -> u8 {
     }
     let name = &name[..name.len().min(12)];
     table.find(&String::from_utf8_lossy(name))
+}
+
+/// A box that lasts a tenth of a second, which the server sends ten times a second for each
+/// hitbox with `sv_showhitboxes 1`.
+fn is_hitbox_of_the_server(effect: &cs_clientcore::tempents::ParticleEffect) -> bool {
+    use cs_clientcore::tempents::ParticleEffect;
+    matches!(effect, ParticleEffect::Box { life, .. } if *life <= 0.1)
 }
 
 #[cfg(test)]
@@ -11730,6 +11744,26 @@ mod gap_152_view_tests {
         vb.last_drawn_players.insert(r.index, (drawn, 0.0));
         assert_eq!(vb.entity_attachments(&r, 0.0), armed);
         assert_eq!(vb.entity_attachments(&r, 0.0), armed);
+    }
+
+    #[test]
+    fn only_the_short_boxes_of_the_server_are_hitboxes() {
+        use cs_clientcore::tempents::ParticleEffect;
+        let box_for = |tenths: u16| ParticleEffect::Box {
+            min: Vec3::ZERO,
+            max: Vec3::ONE,
+            life: f32::from(tenths) * 0.1,
+            color: [255, 40, 40],
+        };
+        assert!(is_hitbox_of_the_server(&box_for(1)));
+        // Where a bullet went in or a grenade touched the ground.
+        assert!(!is_hitbox_of_the_server(&box_for(80)));
+        assert!(!is_hitbox_of_the_server(&ParticleEffect::Line {
+            start: Vec3::ZERO,
+            end: Vec3::ONE,
+            life: 0.1,
+            color: [255, 40, 40],
+        }));
     }
 
     #[test]

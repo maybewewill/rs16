@@ -1,6 +1,8 @@
 /target
 /dist
 /config.cfg
+/tempdecal.wad
+/voice_ban.dt
 /launcher.cfg
 /.superpowers/
 *.log

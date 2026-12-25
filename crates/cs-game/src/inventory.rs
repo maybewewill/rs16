@@ -847,6 +847,34 @@ pub(crate) fn give_named_item(
     default_touch(g, eng, slot, item)
 }
 
+/// What the `give` command makes: an item by its class (`weapon_ak47`, `ammo_762nato`,
+/// `item_kevlar`) or a weapon by the rest of it (`ak47`). As in a purchase, a gun takes the
+/// place of the one in the player's hands of its kind.
+pub(crate) fn give_by_name(
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+    slot: u8,
+    name: &str,
+) -> bool {
+    let whole = ["weapon_", "ammo_", "item_"]
+        .iter()
+        .any(|kind| name.starts_with(kind));
+    let class = if whole {
+        name.to_string()
+    } else {
+        format!("weapon_{name}")
+    };
+    if let Some(id) = weapon_id_of_class(&class) {
+        let same = player_ref(g, slot).is_some_and(|p| p.find_item(id).is_some());
+        if !same && crate::weapons::is_primary_weapon(id) {
+            drop_primary(g, eng, slot);
+        } else if !same && crate::weapons::is_secondary_weapon(id) {
+            drop_secondary(g, eng, slot);
+        }
+    }
+    crate::mod_hooks::give_item(g, eng, slot, &class)
+}
+
 /// `CBasePlayerItem::DefaultTouch` (`weapons.cpp` 610) for a weapon that is not in the world:
 /// the player takes `item` when `CanHavePlayerItem` allows, with the pickup sound. True when
 /// the weapon was added.

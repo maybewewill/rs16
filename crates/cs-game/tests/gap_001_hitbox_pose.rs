@@ -17,6 +17,8 @@ use cs_assets::mdl::{BoneEvalParams, StudioModel};
 use cs_engine::{EngineApi, GameDll};
 use cs_game::CsGame;
 use cs_proto48::delta::GoldSrcUserCmd;
+use cs_proto48::messages::SvcMessage;
+use cs_proto48::tempent::te;
 use cs_vfs::Vfs;
 use glam::Vec3;
 
@@ -233,3 +235,52 @@ fn gap_001_the_games_player_state_is_what_the_engine_poses_with() {
 
 #[allow(dead_code)]
 fn _unused(_: &CsGame, _: &mut EngineApi<'_>) {}
+
+/// `sv_showhitboxes 1`: everybody sees the boxes of the others. The eye is inside the own ones,
+/// which would cover the picture.
+#[test]
+fn the_shown_hitboxes_are_those_of_the_others() {
+    let Some(vfs) = retail() else {
+        return;
+    };
+    let mut b = arena(&vfs);
+    let far = Vec3::new(600.0, 0.0, 0.0);
+    b.run(|_, eng| {
+        eng.set_cvar("sv_cheats", "1");
+        eng.set_cvar("sv_showhitboxes", "1");
+    });
+    let shown = |b: &Bench| -> Vec<Vec3> {
+        b.probe
+            .messages()
+            .iter()
+            .filter_map(|m| match m {
+                SvcMessage::TempEntity { te_type, raw } if *te_type == te::BOX => {
+                    let coord = |i: usize| {
+                        f32::from(i16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]])) / 8.0
+                    };
+                    Some(Vec3::new(coord(0), coord(1), coord(2)))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    b.probe.clear_messages();
+    b.step(30);
+    assert_eq!(shown(&b), [], "alone in the server");
+
+    common::enter(&mut b, 1);
+    join(&mut b, 1, 1, 2);
+    let own = b.run(move |_, eng| {
+        let own = eng.ent(eng.client_edict(0)).unwrap().origin;
+        eng.set_origin(eng.client_edict(1), own + far);
+        own
+    });
+    b.step(12);
+    b.probe.clear_messages();
+    b.step(30);
+    let boxes = shown(&b);
+    assert!(boxes.len() >= 20, "{} boxes", boxes.len());
+    for at in boxes {
+        assert!((at - own).length() > 400.0, "a box of my own at {at}");
+    }
+}

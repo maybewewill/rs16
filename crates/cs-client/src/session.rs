@@ -1018,6 +1018,11 @@ impl Session {
         }
     }
 
+    /// The server gets this spray the next time it asks: at its next map.
+    pub fn set_own_spray(&mut self, wad: &[u8]) {
+        with_conn_mut!(self, c => { let _ = c.set_custom_spray(wad.to_vec()); }, else {});
+    }
+
     /// Inspects in-memory `!MD5` custom spray WADs received via `svc_customization`.
     pub fn with_custom_sprays<R>(
         &self,

@@ -754,6 +754,7 @@ pub struct HudState {
     pub fov: u8,
     /// `HideWeapon`: the `HIDEHUD_*` bits.
     pub hidden: u8,
+    /// The crosshair of the free look (`Crosshair`): not 0 is on.
     pub crosshair: u8,
     pub item_status: u8,
     /// `RoundTime`: the seconds left when it arrived.
@@ -1288,6 +1289,8 @@ impl HudState {
                         weapon_id: *weapon_id,
                         clip: *clip_ammo,
                     });
+                    // That of the weapon takes the place of the free look's.
+                    self.crosshair = 0;
                 }
                 // Nothing takes `m_pWeapon` away again (client.dll 0x100462a0): without a weapon
                 // the hide flags or the missing suit clear the ammo and the crosshair.
@@ -1338,7 +1341,14 @@ impl HudState {
                 },
             ),
             CsUserMsg::SetFov(fov) => self.fov = *fov,
-            CsUserMsg::HideWeapon(bits) => self.hidden = *bits,
+            CsUserMsg::HideWeapon(bits) => {
+                self.hidden = *bits;
+                // The crosshair of the free look goes, or that of the weapon takes its place, but
+                // not while the weapons are hidden (client.dll 0x10046410).
+                if bits & 0x40 != 0 || bits & 5 == 0 {
+                    self.crosshair = 0;
+                }
+            }
             CsUserMsg::Crosshair(c) => self.crosshair = *c,
             CsUserMsg::ItemStatus(s) => self.item_status = *s,
             CsUserMsg::RoundTime(t) => {
@@ -3004,6 +3014,34 @@ mod tests {
         let before = h.spectator_updates;
         h.handle(&value(1), 1.0);
         assert_eq!(h.spectator_updates, before);
+    }
+
+    /// client.dll 0x100461f0, 0x10046410, 0x100462a0.
+    #[test]
+    fn the_crosshair_of_the_free_look_stays_while_the_weapons_are_hidden() {
+        let mut h = HudState::default();
+        let mut after = |bits| {
+            h.handle(&um("Crosshair", CsUserMsg::Crosshair(1)), 0.0);
+            h.handle(&um("HideWeapon", CsUserMsg::HideWeapon(bits)), 0.0);
+            h.crosshair
+        };
+        assert_eq!([9, 1, 4].map(&mut after), [1, 1, 1]);
+        assert_eq!([0, 8, 0x40, 0x41].map(after), [0, 0, 0, 0]);
+        let mut after = |message| {
+            h.handle(&um("Crosshair", CsUserMsg::Crosshair(1)), 0.0);
+            h.handle(&um("", message), 0.0);
+            h.crosshair
+        };
+        assert_eq!(after(CsUserMsg::Crosshair(0)), 0);
+        let mut weapon = |is_active, weapon_id| {
+            after(CsUserMsg::CurWeapon {
+                is_active,
+                weapon_id,
+                clip_ammo: -1,
+            })
+        };
+        // The dead hold none.
+        assert_eq!((weapon(false, 0xFF), weapon(true, 29)), (1, 0));
     }
 
     /// client.dll 0x10065c00: `%p` and `%i` also write into the table of the players.

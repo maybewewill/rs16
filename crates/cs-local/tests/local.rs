@@ -65,6 +65,40 @@ fn local_game_starts_and_spawns_the_player() {
     assert!(cd.origin.length() > 1.0, "{:?}", cd.origin);
 }
 
+/// The free look of a spectator has a crosshair of its own, a player in the game that of the
+/// weapon.
+#[test]
+fn the_crosshair_of_the_free_look_ends_with_the_spawn() {
+    let entity = |class: &str, x: i32| cs_assets::bsp::Entity {
+        properties: [("classname", class), ("origin", &format!("{x} 0 0"))]
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .to_vec(),
+    };
+    let map = vec![
+        entity("worldspawn", 0),
+        entity("info_player_start", 200),
+        entity("info_player_deathmatch", -200),
+    ];
+    let map = cs_engine::ServerMap::stub_with_entities("spawns", map);
+    let mut game = LocalGame::start_with_map(map, None, &LocalOptions::repeatable()).unwrap();
+    let slot = game.connection().player_slot().expect("slot");
+    let crosshair = |game: &LocalGame| game.connection().fx().hud.crosshair;
+    game.connection_mut().send_stringcmd("jointeam 6");
+    game.run_frames(100);
+    assert_eq!(crosshair(&game), 1);
+    // Another change of the team has to wait for the next round.
+    game.console("sv_restart 1");
+    game.run_frames(300);
+    assert_eq!(crosshair(&game), 1);
+    join_counter_terrorists(&mut game, slot);
+    // Dead until the round starts.
+    assert_eq!(crosshair(&game), 1);
+    game.run_frames(1000);
+    let players = &game.server().game().state().players;
+    assert!(players[usize::from(slot)].as_ref().unwrap().alive);
+    assert_eq!(crosshair(&game), 0);
+}
+
 #[test]
 fn local_game_with_bots_plays_a_round() {
     let Some(vfs) = discover() else { return };

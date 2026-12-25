@@ -4252,6 +4252,26 @@ pub(crate) fn client_command(
         );
         return;
     }
+    if command.eq_ignore_ascii_case("give") {
+        if eng.cvar_f32("sv_cheats") == 0.0 {
+            eng.client_print(slot, "Can't use give unless sv_cheats is 1\n");
+            return;
+        }
+        if eng
+            .ent(eng.client_edict(slot))
+            .is_none_or(|v| v.deadflag != DEAD_NO)
+        {
+            return;
+        }
+        let Some(name) = argv.get(1).map(|n| n.to_ascii_lowercase()) else {
+            eng.client_print(slot, "Usage: give <weapon> (e.g. give ak47)\n");
+            return;
+        };
+        if !crate::inventory::give_by_name(g, eng, slot, &name) {
+            eng.client_print(slot, &format!("Can't give \"{name}\"\n"));
+        }
+        return;
+    }
     if command.eq_ignore_ascii_case("give_all") {
         if eng.cvar_f32("sv_cheats") == 0.0 {
             eng.client_print(slot, "Can't use give_all unless sv_cheats is 1\n");

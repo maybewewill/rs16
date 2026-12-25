@@ -919,7 +919,16 @@ impl DemoPlayer {
             }
             cam.mode = mode;
         }
+        self.show_hltv_crosshair();
         true
+    }
+
+    /// The free look of HLTV has a crosshair, whatever the messages for the recorded player say
+    /// (client.dll 0x10057ef0).
+    fn show_hltv_crosshair(&mut self) {
+        if let Some(cam) = self.hltv {
+            self.state.fx.hud.crosshair = u8::from(cam.mode == 3);
+        }
     }
 
     /// One movement command of the HLTV free camera (`OBS_ROAMING`): the retail spectator
@@ -1260,6 +1269,7 @@ impl DemoPlayer {
         self.state.playback_time = clamped;
         self.state.clock = clamped;
         self.state.finished = self.state.cursor >= self.timeline.len();
+        self.show_hltv_crosshair();
     }
 
     fn maybe_store_keyframe(&mut self) {
@@ -1274,6 +1284,7 @@ impl DemoPlayer {
     }
 
     fn update_effects(&mut self, now: f64) -> Vec<FiredEvent> {
+        self.show_hltv_crosshair();
         let gravity = self
             .state
             .movevars
@@ -2397,8 +2408,10 @@ mod tests {
         // specmode: in eye, roaming, and an invalid mode is refused.
         assert!(player.hltv_command("specmode 4"));
         assert_eq!(player.hltv_client_data().unwrap().iuser1, 4);
+        assert_eq!(player.hud().crosshair, 0);
         assert!(player.hltv_command("specmode 3"));
         assert_eq!(player.hltv_camera().unwrap().mode, 3);
+        assert_eq!(player.hud().crosshair, 1, "only the free look has one");
         assert!(!player.hltv_command("specmode 9"));
         assert_eq!(player.hltv_camera().unwrap().mode, 3);
 
@@ -2452,6 +2465,10 @@ mod tests {
         assert!(o.y > start.y + 20.0, "flew along +y (yaw 90): {o:?}");
         assert!((o.x - start.x).abs() < 1.0 && (o.z - start.z).abs() < 1.0);
         // Speed is capped at the movevars' spectator max speed (default 500 u/s).
+        // The messages for the recorded player do not touch the crosshair.
+        player.state.fx.hud.crosshair = 0;
+        let _ = player.update_effects(0.0);
+        assert_eq!(player.hud().crosshair, 1);
         let v = player.hltv_camera().unwrap().free_velocity.length();
         assert!(v <= 500.0 + 1.0, "{v}");
 

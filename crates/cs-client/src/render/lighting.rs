@@ -54,7 +54,7 @@ impl TextureFilterMode {
 
     /// The `gl_ansio` a sampler may have in this mode: WebGPU allows it only when all three filters
     /// are linear.
-    fn anisotropy(self, wanted: u16) -> u16 {
+    pub fn anisotropy(self, wanted: u16) -> u16 {
         if self == Self::LinearMipmapLinear {
             wanted.clamp(1, 16)
         } else {

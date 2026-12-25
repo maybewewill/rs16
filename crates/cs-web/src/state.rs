@@ -31,6 +31,7 @@ use cs_client::input::{
     ConsoleRoute, FramePacer, HostState, KeyboardLookParams, MoveSpeeds, code_to_goldsrc,
     effective_fps_limit, frame_seconds, route_unknown,
 };
+use cs_client::own_spray;
 use cs_client::render::InsetRequest;
 use cs_client::render::bsp_renderer::BspRenderStats;
 use cs_client::render::scene::ModelRegistry;
@@ -558,6 +559,8 @@ pub struct WebClientState {
     pub pending_remote_connect: Option<String>,
     pub pending_screenshot: Option<String>,
     pub hd_models_dirty: bool,
+    /// The renderer has to read the player's own spray again.
+    pub own_spray_dirty: bool,
     pub last_connect_addr: Option<String>,
     synced_aliases: Vec<(String, String)>,
     wav_loop_cache: HashMap<String, (Option<f64>, Option<f64>)>,
@@ -698,6 +701,7 @@ impl WebClientState {
             pending_remote_connect: None,
             pending_screenshot: None,
             hd_models_dirty: false,
+            own_spray_dirty: false,
             last_connect_addr: None,
             synced_aliases: Vec::new(),
             wav_loop_cache: HashMap::new(),
@@ -792,14 +796,16 @@ impl WebClientState {
     pub fn finish_mount(&mut self) {
         let entries = std::mem::take(&mut self.staged_files);
         if !entries.is_empty() {
-            let vfs = Vfs::from_layered_memory(entries, VfsConfig::default());
+            let mut vfs = Vfs::from_layered_memory(entries, VfsConfig::default());
+            self.mount_own_spray(&mut vfs);
             self.load_vfs_resources(&vfs);
             self.vfs = Some(vfs);
             self.exec_startup_config_chain();
         }
     }
 
-    pub fn set_vfs(&mut self, vfs: Vfs) {
+    pub fn set_vfs(&mut self, mut vfs: Vfs) {
+        self.mount_own_spray(&mut vfs);
         self.load_vfs_resources(&vfs);
         self.vfs = Some(vfs);
         self.exec_startup_config_chain();
@@ -851,6 +857,40 @@ impl WebClientState {
         }
         self.buy_team_class_ui.close();
         Ok(summary)
+    }
+
+    /// The spray chosen in the options, which the storage keeps as text.
+    fn mount_own_spray(&self, vfs: &mut Vfs) {
+        let text = self.storage.load(own_spray::FILE);
+        if let Some(wad) = text.and_then(|text| own_spray::from_text(&text)) {
+            own_spray::mount(vfs, wad);
+        }
+    }
+
+    /// Keeps the spray chosen in the options and shows it to the game.
+    fn store_own_spray(&mut self) {
+        let Some(vfs) = &mut self.vfs else { return };
+        let wad = match self.options_ui.take_spray(vfs) {
+            None => return,
+            Some(Ok(wad)) => wad,
+            Some(Err(err)) => return self.cvars.error(err),
+        };
+        let text = own_spray::to_text(&wad);
+        if let Err(err) = self.storage.save(own_spray::FILE, &text) {
+            let err = format!("The spray is not kept for the next visit: {err}");
+            self.cvars.error(err);
+        }
+        match &mut self.session {
+            SessionMode::Local { game } => {
+                let _ = game.connection_mut().set_custom_spray(wad.clone());
+            }
+            SessionMode::Remote { conn, .. } => {
+                let _ = conn.set_custom_spray(wad.clone());
+            }
+            _ => {}
+        }
+        own_spray::mount(vfs, wad);
+        self.own_spray_dirty = true;
     }
 
     fn load_vfs_resources(&mut self, vfs: &Vfs) {
@@ -5748,6 +5788,7 @@ impl WebClientState {
             }
         }
         let _ = self.options_ui.video_apply_requested.take();
+        self.store_own_spray();
         if self.options_ui.save_requested {
             self.options_ui.save_requested = false;
             self.save_config();

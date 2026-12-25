@@ -13,6 +13,7 @@ mod pages;
 use std::cell::RefCell;
 
 use cs_assets::scheme::LocalizationTable;
+use cs_assets::spray::spray_wad;
 use cs_assets::vgui_res::TextAlignment;
 use cs_assets::vgui_scripts::SettingsScript;
 use cs_cvar::CVarRegistry;
@@ -153,6 +154,10 @@ const MANAGED_OPTION_CVARS: &[&str] = &[
     "r_rtx_gi",
     "gl_widescreen_yfov",
     "gl_vsync",
+    "gl_msaa",
+    "gl_ansio",
+    "fps_max",
+    "fps_override",
     "gl_lowlatency",
     "gl_use_shaders",
     "brightness",
@@ -307,16 +312,17 @@ fn ensure_option_cvars(cvars: &mut CVarRegistry) {
     );
 }
 
+/// The colours of a spray (GameUI.dll `0x100b9bd0`).
 const SPRAY_COLOR_PRESETS: &[(&str, Color32)] = &[
     ("Orange", Color32::from_rgb(255, 120, 24)),
-    ("Yellow", Color32::from_rgb(245, 225, 48)),
-    ("Blue", Color32::from_rgb(64, 150, 255)),
-    ("Ltblue", Color32::from_rgb(100, 225, 255)),
-    ("Green", Color32::from_rgb(64, 225, 96)),
-    ("Red", Color32::from_rgb(235, 64, 56)),
-    ("Brown", Color32::from_rgb(150, 100, 56)),
-    ("Ltgray", Color32::from_rgb(200, 200, 200)),
-    ("Dkgray", Color32::from_rgb(110, 110, 110)),
+    ("Yellow", Color32::from_rgb(225, 180, 24)),
+    ("Blue", Color32::from_rgb(0, 60, 255)),
+    ("Ltblue", Color32::from_rgb(0, 167, 255)),
+    ("Green", Color32::from_rgb(0, 167, 0)),
+    ("Red", Color32::from_rgb(255, 43, 0)),
+    ("Brown", Color32::from_rgb(123, 73, 0)),
+    ("Ltgray", Color32::from_rgb(100, 100, 100)),
+    ("Dkgray", Color32::from_rgb(36, 36, 36)),
 ];
 
 /// Retail GameUI stores the spray colour as the localisation token `#Valve_<Name>` (for example
@@ -513,6 +519,10 @@ pub struct OptionsUi {
     pub user_script: Option<SettingsScript>,
     pub kb_actions: Vec<KbActEntry>,
     pub spray_logos: Vec<String>,
+    /// A picture or colour of the spray was chosen since the dialog opened, and since the last
+    /// [`Self::take_spray`] it was applied.
+    spray_chosen: bool,
+    spray_applied: bool,
     pub selected_spray: String,
     pub spray_color_idx: usize,
     pub lock_password: String,
@@ -853,7 +863,25 @@ impl OptionsUi {
         if !mp_decals.is_empty() {
             cvars.set("r_decals", mp_decals);
         }
+        self.spray_applied |= std::mem::take(&mut self.spray_chosen);
         self.save_requested = true;
+    }
+
+    /// The file of the spray chosen last, once after OK or Apply. The original writes it at each
+    /// of them (GameUI.dll `0x10036f00`), here one that the player made with another program stays
+    /// until they choose another.
+    pub fn take_spray(&mut self, vfs: &Vfs) -> Option<Result<Vec<u8>, String>> {
+        if !std::mem::take(&mut self.spray_applied) {
+            return None;
+        }
+        let path = format!("logos/{}", self.selected_spray);
+        let (_, color) = SPRAY_COLOR_PRESETS.get(self.spray_color_idx)?;
+        let color = [color.r(), color.g(), color.b()];
+        let logo = vfs.read_bytes(&path).ok();
+        let wad = logo.and_then(|logo| spray_wad(&logo, color));
+        Some(wad.ok_or_else(|| {
+            format!("{path} cannot be sprayed: it has to be a bitmap of 256 colors, 16, 32 or 64 pixels wide and high")
+        }))
     }
 
     /// Escape closes what is in front: an open list, the window of a button, the options.
@@ -1072,6 +1100,7 @@ impl OptionsUi {
     /// What the dialog knows only while it is open.
     fn forget(&mut self) {
         self.was_open = false;
+        self.spray_chosen = false;
         self.draft = None;
         self.focus = WindowFocus::default();
         self.keyboard = keyboard::KeyboardPage::default();
@@ -1754,8 +1783,8 @@ mod tests {
     #[test]
     fn the_keys_turn_the_pages_and_press_the_buttons() {
         let mut dialog = Dialog::new(OptionsTab::Audio);
-        // Past the six controls of the page and the three buttons to the tab.
-        for _ in 0..9 {
+        // Past the four controls of the page and the three buttons to the tab.
+        for _ in 0..7 {
             dialog.press(egui::Key::Tab);
         }
         dialog.press(egui::Key::ArrowRight);
@@ -1818,6 +1847,94 @@ mod tests {
         assert_eq!(turned, PAGES.map(|(tab, ..)| tab));
     }
 
+    /// In the font of the English menu, which is larger than that of the Russian one.
+    #[test]
+    fn every_text_fits_into_its_place() {
+        use crate::ui::vgui2::font_atlas::LAID;
+        use cs_assets::vgui_font::{SchemeFontVariant, is_exact_font_source, resolve_font_bytes};
+        use pages::Features;
+
+        let tahoma = resolve_font_bytes(None, &SchemeFontVariant::default(), &[]);
+        if !tahoma.is_ok_and(|(_, file)| is_exact_font_source("tahoma", false, false, &file)) {
+            eprintln!("SKIPPED: only Windows has the font of the menu");
+            return;
+        }
+        // With the files of the game the texts that come from them are measured too.
+        let game = std::env::var_os("CS16_GAMEDIR").map(|root| {
+            let config = cs_vfs::VfsConfig::default();
+            Vfs::discover(Some(std::path::Path::new(&root)), config).expect("the game")
+        });
+        let scheme = br#"Scheme { Fonts { "Default" { "1" { "name" "Tahoma" "tall" "16" } } } }"#;
+        let own = || {
+            Vfs::from_memory([(
+                "resource/TrackerScheme.res".to_string(),
+                scheme.as_slice().into(),
+            )])
+        };
+        let with_words = game.is_some();
+        let vfs = game.unwrap_or_else(own);
+        let loc = with_words.then(|| LocalizationTable::load_language(&vfs, "english"));
+        let mut rt = VguiRuntime::new();
+        rt.load_scheme_fonts(&vfs);
+
+        let mut wrong = std::collections::BTreeSet::new();
+        let mut measured = 0;
+        for (wide, tall) in [(1280.0, 720.0), (1280.0, 800.0), (1808.0, 1130.0)] {
+            for (browser, more) in [(false, false), (false, true), (true, false)] {
+                for (tab, ..) in PAGES {
+                    let ctx = egui::Context::default();
+                    let mut opts = OptionsUi {
+                        open: true,
+                        tab,
+                        features: Features {
+                            browser,
+                            upscaling: more,
+                            rays: more,
+                        },
+                        ..OptionsUi::default()
+                    };
+                    opts.set_gpu_info("NVIDIA GeForce RTX 5070 Laptop GPU", "Vulkan");
+                    let mut cvars = CVarRegistry::new_with_defaults();
+                    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(wide, tall));
+                    for _ in 0..2 {
+                        LAID.set(Some(Vec::new()));
+                        let raw = egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        };
+                        let mut out =
+                            ctx.run_ui(raw, |ui| {
+                                let look = OptionsRenderCtx {
+                                    vfs: Some(&vfs),
+                                    loc: loc.as_ref(),
+                                    palette: VguiPalette::from(
+                                        cs_assets::scheme::VguiColors::default(),
+                                    ),
+                                    steam_icon: None,
+                                };
+                                opts.show(ui.ctx(), &mut rt, &mut cvars, &look);
+                            });
+                        out.textures_delta.clear();
+                    }
+                    for laid in LAID.take().unwrap() {
+                        if laid.text.starts_with('#') {
+                            continue;
+                        }
+                        measured += 1;
+                        let (place, size) = (laid.place.size(), laid.size);
+                        if size.x > place.x || size.y > place.y {
+                            let text = laid.text;
+                            wrong.insert(format!("{tall} {tab:?} {size} in {place}: {text}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(measured > 900, "{measured}");
+        let wrong: Vec<String> = wrong.into_iter().collect();
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
     #[test]
     fn the_page_video_has_the_settings_of_the_picture() {
         let mut dialog = Dialog::new(OptionsTab::Video);
@@ -1868,24 +1985,88 @@ mod tests {
         assert_eq!(shown(&mut dialog, "r_rtx"), "1");
     }
 
+    #[test]
+    fn the_picture_is_smoothed_and_limited_by_the_page_video() {
+        let mut dialog = Dialog::new(OptionsTab::Video);
+        let choose = |dialog: &mut Dialog, [_, [x, y, w, h]]: [[f32; 4]; 2], row: usize| {
+            dialog.click_page(x + w * 0.5, y + h * 0.4);
+            dialog.click_page(x + w * 0.3, y + h + 1.0 + 22.0 * row as f32 + 9.0);
+        };
+        let shown = |dialog: &mut Dialog| {
+            let draft = dialog.opts.draft_mut().unwrap();
+            ["gl_ansio", "gl_msaa", "fps_max", "fps_override"]
+                .map(|cvar| draft.get_str(cvar).to_string())
+        };
+        assert_eq!(shown(&mut dialog), ["16", "4", "100", "0"]);
+        choose(&mut dialog, pages::SLANTED, 2);
+        choose(&mut dialog, pages::EDGES, 0);
+        // 60 needs `fps_override` too: with `gl_vsync` the original draws 100 whatever it says.
+        choose(&mut dialog, pages::LIMIT, 0);
+        assert_eq!(shown(&mut dialog), ["4", "1", "60", "1"]);
+        choose(&mut dialog, pages::LIMIT, 2);
+        assert_eq!(shown(&mut dialog), ["4", "1", "100", "0"]);
+
+        // Without the trilinear filter there is no anisotropic one, and rays have no samples.
+        let draft = dialog.opts.draft_mut().unwrap();
+        draft.set("gl_texturemode", "GL_LINEAR");
+        draft.set("r_rtx", "1");
+        dialog.opts.features.rays = true;
+        choose(&mut dialog, pages::SLANTED, 4);
+        choose(&mut dialog, pages::EDGES, 1);
+        assert_eq!(shown(&mut dialog), ["4", "1", "100", "0"]);
+
+        // The game has them only after Apply.
+        assert_eq!(dialog.cvars.get_str("gl_msaa"), "4");
+        dialog.opts.apply_changes(&mut dialog.cvars);
+        assert_eq!(dialog.cvars.get_str("gl_msaa"), "1");
+        assert_eq!(dialog.cvars.get_str("gl_ansio"), "4");
+    }
+
     /// Volume of the suit, echo, zoom: the original has no control for them.
     #[test]
     fn the_settings_of_sound_and_aim_are_on_their_pages() {
-        for (tab, [x, y], cvar) in [
-            (OptionsTab::Audio, [400.0, 172.0], "suitvolume"),
-            (OptionsTab::Audio, [50.0, 276.0], "room_off"),
-            (OptionsTab::Mouse, [290.0, 308.0], "zoom_sensitivity_ratio"),
+        let moving = "cl_dynamiccrosshair";
+        for (tab, browser, [x, y], cvar) in [
+            (OptionsTab::Audio, true, [400.0, 172.0], "suitvolume"),
+            (OptionsTab::Audio, true, [50.0, 276.0], "room_off"),
+            (OptionsTab::Audio, false, [50.0, 216.0], "room_off"),
             (
-                OptionsTab::Multiplayer,
-                [290.0, 224.0],
-                "cl_dynamiccrosshair",
+                OptionsTab::Mouse,
+                false,
+                [290.0, 308.0],
+                "zoom_sensitivity_ratio",
             ),
+            (OptionsTab::Multiplayer, false, [290.0, 224.0], moving),
         ] {
             let mut dialog = Dialog::new(tab);
+            dialog.opts.features.browser = browser;
             let before = dialog.cvars.get_f32(cvar);
             dialog.click_page(x, y);
             let after = dialog.opts.draft_mut().unwrap().get_f32(cvar);
             assert!(after != before, "{cvar} {before} {after}");
+        }
+    }
+
+    /// Only the client in the browser has a sound that `suitvolume` counts for.
+    #[test]
+    fn the_volume_of_the_suit_is_only_in_the_browser() {
+        let mut dialog = Dialog::new(OptionsTab::Audio);
+        for x in [60.0, 200.0, 400.0] {
+            dialog.click_page(x, 172.0);
+        }
+        let draft = dialog.opts.draft_mut().unwrap();
+        let fresh = CVarRegistry::new_with_defaults();
+        assert_eq!(draft.get_str("suitvolume"), fresh.get_str("suitvolume"));
+    }
+
+    #[test]
+    fn the_star_of_the_original_leads_nowhere_here() {
+        for (text, shown) in [
+            ("MP3 volume *", "MP3 volume"),
+            ("Lautstärke*", "Lautstärke"),
+            ("2 * 3", "2 * 3"),
+        ] {
+            assert_eq!(pages::without_star(text), shown);
         }
     }
 

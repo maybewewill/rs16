@@ -15,6 +15,8 @@ use super::{
     fsr_preset_idx_from_cvars, is_wide, parse_resolution_label, rtx_preset_idx_from_cvars,
     texture_style_idx_from_cvars, without_bmp,
 };
+use crate::input::{HostState, effective_fps_limit};
+use crate::render::lighting::TextureFilterMode;
 use crate::ui::parse_rgb;
 use crate::ui::vgui2::{
     ComboRows, TrackerBorder, TrackerForm, VguiRuntime, VguiUiSound, localized,
@@ -32,10 +34,20 @@ const fn right(y: f32) -> [[f32; 4]; 2] {
 }
 
 pub(super) const PICTURE: [[f32; 4]; 2] = right(16.0);
-pub(super) const TEXTURES: [[f32; 4]; 2] = right(50.0);
-pub(super) const DETAIL: [f32; 4] = [590.0, 84.0, 184.0, 24.0];
+pub(super) const TEXTURES: [[f32; 4]; 2] = right(46.0);
+pub(super) const SLANTED: [[f32; 4]; 2] = right(76.0);
+pub(super) const EDGES: [[f32; 4]; 2] = right(106.0);
+pub(super) const LIMIT: [[f32; 4]; 2] = right(136.0);
+const LIMIT_NOTE: [f32; 4] = [470.0, 162.0, 304.0, 32.0];
+pub(super) const DETAIL: [f32; 4] = [590.0, 194.0, 184.0, 24.0];
 pub(super) const UPSCALING: [[f32; 4]; 2] = right(222.0);
 pub(super) const RAYS: [[f32; 4]; 2] = right(276.0);
+
+/// `gl_ansio`.
+const SLANTED_LEVELS: [i32; 5] = [1, 2, 4, 8, 16];
+
+/// The frames a second to choose from.
+pub(super) const LIMITS: [u32; 10] = [60, 72, 100, 120, 144, 165, 240, 360, 500, 1000];
 
 /// Numbers with a slider and a field that the original does not have.
 const SOFTNESS: Number = number(
@@ -95,6 +107,11 @@ impl Default for Features {
     }
 }
 
+/// The text of a label whose star led to a note of the original about the sound library it had.
+pub(super) fn without_star(text: &str) -> String {
+    text.strip_suffix('*').unwrap_or(text).trim_end().into()
+}
+
 /// Whether a renderer can be there at all on this system.
 fn has_backend(name: &str, features: Features) -> bool {
     match name {
@@ -117,6 +134,20 @@ pub(super) fn canvas<'a, 'b>(
         tc: &form.tc,
         origin: form.min(),
     }
+}
+
+/// The frames a second that a game with these settings draws at most.
+fn frame_limit(cvars: &CVarRegistry) -> u32 {
+    let fps = cvars.get_f32("fps_max");
+    let fps = if fps.is_finite() { fps } else { 100.0 };
+    let [more, vsync] = ["fps_override", "gl_vsync"].map(|cvar| cvars.get_bool(cvar));
+    effective_fps_limit(fps, more, vsync, HostState::Active, 32).round() as u32
+}
+
+/// Without `fps_override` the limit is 100 at most, and with vertical sync always 100.
+fn set_frame_limit(cvars: &mut CVarRegistry, fps: u32) {
+    cvars.set("fps_max", fps.to_string());
+    cvars.set("fps_override", if fps == 100 { "0" } else { "1" });
 }
 
 /// The sentences of a page.
@@ -223,6 +254,7 @@ impl OptionsUi {
         {
             cvars.set("cl_logofile", without_bmp(chosen));
             self.selected_spray.clone_from(chosen);
+            self.spray_chosen = true;
         }
         let color_name = |name: &str| localized(o.loc, &format!("#Valve_{name}"), name);
         let colors: Vec<String> = SPRAY_COLOR_PRESETS
@@ -240,6 +272,7 @@ impl OptionsUi {
         ) && let Some((name, _)) = SPRAY_COLOR_PRESETS.get(self.spray_color_idx)
         {
             cvars.set("cl_logocolor", format!("#Valve_{name}"));
+            self.spray_chosen = true;
         }
         let at = [281.0, 94.0, 181.0, 24.0];
         form.label(ui, rt, "CrosshairLabel", "#GameUI_CrosshairDescription", at);
@@ -301,8 +334,7 @@ impl OptionsUi {
         let texts = [
             (
                 [40.0, 190.0, 220.0, 64.0],
-                "This choice is only stored so far. The game sprays the picture in your file \
-                 tempdecal.wad.",
+                "What you spray on walls. A server gets a new picture when its next map starts.",
             ),
             (
                 [490.0, 120.0, 284.0, 68.0],
@@ -336,26 +368,33 @@ impl OptionsUi {
         let range = [VOLUME_SLIDER_MIN, VOLUME_SLIDER_MAX];
         slide(ui, rt, form, cvars, slider, "volume", range);
         let at = [40.0, 76.0, 140.0, 24.0];
-        form.label(ui, rt, "mp3 label", "#GameUI_MP3Volume", at);
+        let text = without_star(&localized(o.loc, "#GameUI_MP3Volume", "MP3 volume"));
+        form.label_with(ui, rt, "mp3 label", &text, at);
         let slider = ("MP3 Volume", [40.0, 98.0, 420.0, 36.0], [" ", " "]);
         slide(ui, rt, form, cvars, slider, "mp3volume", [0.0, 1.0]);
 
-        self.own.number(&mut canvas(ui, rt, form), cvars, &SUIT);
+        // Only the client in the browser has a sound of its own for the suit. Without the slider
+        // the rest moves up.
+        let browser = self.features.browser;
+        if browser {
+            self.own.number(&mut canvas(ui, rt, form), cvars, &SUIT);
+        }
+        let below = if browser { 0.0 } else { 60.0 };
 
-        let at = [40.0, 200.0, 179.0, 24.0];
+        let at = [40.0, 200.0 - below, 179.0, 24.0];
         form.label(ui, rt, "Label1", "#GameUI_SoundQuality", at);
         let names = [("#GameUI_High", "High"), ("#GameUI_Low", "Low")];
         let names = names.map(|(token, name)| localized(o.loc, token, name));
         let mut chosen = usize::from(!cvars.get_bool("hisound"));
-        let at = [40.0, 226.0, 180.0, 24.0];
+        let at = [40.0, 226.0 - below, 180.0, 24.0];
         let names = rows(&names, ROWS);
         if form.combo(ui, rt, "Sound Quality", at, &names, &mut chosen) {
             cvars.set("hisound", if chosen == 0 { "1" } else { "0" });
         }
-        let check = ("room", "No echo in rooms", [40.0, 264.0, 300.0, 24.0]);
+        let at = [40.0, 264.0 - below, 300.0, 24.0];
+        let check = ("room", "No echo in rooms", at);
         toggle(ui, rt, form, cvars, check, "room_off");
 
-        let browser = self.features.browser;
         let texts = [
             (
                 [490.0, 40.0, 284.0, 34.0],
@@ -366,28 +405,24 @@ impl OptionsUi {
                 if browser {
                     "Music of the menu and of maps. Your browser plays the MP3 files."
                 } else {
-                    "Music of the menu and of maps. The MP3 files are played with the free \
-                     libraries rodio and Symphonia."
+                    "Music of the menu and of maps, played by the free libraries rodio and \
+                     Symphonia."
                 },
             ),
             (
-                [490.0, 162.0, 284.0, 34.0],
-                if browser {
-                    "The voice of the command \"speak\"."
-                } else {
-                    "No sound of this client uses it yet; only the one in the browser does."
-                },
-            ),
-            (
-                [490.0, 226.0, 284.0, 34.0],
+                [490.0, 226.0 - below, 284.0, 34.0],
                 "High plays the sounds at 22 kHz, Low at 11 kHz and duller.",
             ),
             (
-                [490.0, 266.0, 284.0, 34.0],
+                [490.0, 266.0 - below, 284.0, 34.0],
                 "Leaves out the echo that maps give to halls and tunnels.",
             ),
         ];
         notes(ui, rt, form, &texts);
+        if browser {
+            let text = "The voice of the command \"speak\".";
+            notes(ui, rt, form, &[([490.0, 162.0, 284.0, 34.0], text)]);
+        }
     }
 
     /// `COptionsSubVideo` (0x10037ed0). Its box of the renderer has those of this system.
@@ -490,15 +525,15 @@ impl OptionsUi {
             (adapter, backend) => format!("Graphics card: {adapter} ({backend})"),
         };
         let at = if self.features.browser {
-            "The browser chooses the renderer, the size and the display mode. All else counts as \
-             soon as you press OK or Apply."
+            "The browser chooses the renderer, the size and the display mode. All else counts \
+             after OK or Apply."
         } else {
-            "Everything here counts as soon as you press OK or Apply; nothing needs a restart. \
-             After a change of the renderer the map loads again, which takes a few seconds."
+            "Everything counts after OK or Apply, without a restart. A new renderer loads the \
+             map again."
         };
         let texts = [
             ([40.0, 304.0, 734.0, 18.0], card.as_str()),
-            ([40.0, 322.0, 734.0, 30.0], at),
+            ([40.0, 324.0, 734.0, 18.0], at),
         ];
         notes(ui, rt, form, &texts);
     }
@@ -536,6 +571,43 @@ impl OptionsUi {
         ) {
             apply_texture_style(cvars, at);
         }
+        let level = cvars.get_i32("gl_ansio").clamp(1, 16);
+        let at = SLANTED_LEVELS.iter().rposition(|known| *known <= level);
+        let mode = TextureFilterMode::parse(cvars.get_str("gl_texturemode"));
+        // The other texture filters have none.
+        let there = mode.anisotropy(16) > 1;
+        let mut at = if there { at.unwrap_or(0) } else { 0 };
+        let levels = names(vec!["Off", "2x", "4x", "8x", "16x"]);
+        let text = "Anisotropic filter";
+        if on.list("slanted", SLANTED, text, &levels, &mut at, there) {
+            cvars.set("gl_ansio", SLANTED_LEVELS[at].to_string());
+        }
+
+        // The rays are drawn without it.
+        let there = !(self.features.rays && cvars.get_bool("r_rtx"));
+        let mut at = usize::from(there && cvars.get_i32("gl_msaa") >= 4);
+        let samples = names(vec!["Off", "4x MSAA"]);
+        if on.list("edges", EDGES, "Smooth edges", &samples, &mut at, there) {
+            cvars.set("gl_msaa", if at == 1 { "4" } else { "1" });
+        }
+
+        on.label(LIMIT[0], "Frames a second");
+        let limit = frame_limit(cvars);
+        let mut known = LIMITS.to_vec();
+        // A number from the console.
+        if let Err(at) = known.binary_search(&limit) {
+            known.insert(at, limit);
+        }
+        let at = known.iter().position(|fps| *fps == limit);
+        let (mut at, limits) = (at.unwrap_or(0), known.iter().map(|fps| fps.to_string()));
+        let limits: Vec<String> = limits.collect();
+        if form.combo(ui, rt, "limit", LIMIT[1], &rows(&limits, ROWS), &mut at) {
+            set_frame_limit(cvars, known[at]);
+        }
+        let text = "At most; the original draws 100. Vertical sync holds it to what your screen \
+                    shows.";
+        notes(ui, rt, form, &[(LIMIT_NOTE, text)]);
+
         let mut detail = cvars.get_bool("r_detailtextures");
         let there = cvars.get_bool("r_detailtexturessupported");
         let token = "#GameUI_DetailTextures";
@@ -704,7 +776,9 @@ impl OptionsUi {
         let slider = ("VoiceVolume", [40.0, 122.0, 420.0, 42.0], ["More", "Less"]);
         slide(ui, rt, form, cvars, slider, "voice_avggain", [0.0, 1.0]);
         let at = [40.0, 160.0, 180.0, 24.0];
-        form.label(ui, rt, "ReceiveLabel", "#GameUI_VoiceReceiveVolume", at);
+        let token = "#GameUI_VoiceReceiveVolume";
+        let text = without_star(&localized(o.loc, token, "Voice receive volume"));
+        form.label_with(ui, rt, "ReceiveLabel", &text, at);
         let slider = ("VoiceReceive", [40.0, 180.0, 420.0, 42.0], [" ", " "]);
         slide(ui, rt, form, cvars, slider, "voice_scale", [0.0, 1.0]);
 

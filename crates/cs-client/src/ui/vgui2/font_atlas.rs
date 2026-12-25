@@ -31,6 +31,36 @@ struct AtlasTierKey {
     tall_px: u32,
 }
 
+/// A text and the place it was given, for tests that measure whether it fits.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct LaidText {
+    pub(crate) text: String,
+    pub(crate) place: Rect,
+    /// Of all its lines.
+    pub(crate) size: Vec2,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Filled while there is a list.
+    pub(crate) static LAID: std::cell::RefCell<Option<Vec<LaidText>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn note_laid(text: &str, place: Rect, size: impl FnOnce() -> Vec2) {
+    LAID.with_borrow_mut(|laid| {
+        if let Some(laid) = laid {
+            laid.push(LaidText {
+                text: text.to_string(),
+                place,
+                size: size(),
+            });
+        }
+    });
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PackedGlyph {
     uv_min: [f32; 2],
@@ -898,6 +928,19 @@ impl VguiFontAtlas {
         tall_scale: f32,
     ) -> Vec2 {
         let tall = Self::resolved_tall_for_scale(scheme_fonts, font_name, screen_h, tall_scale);
+        #[cfg(test)]
+        note_laid(text, rect, || {
+            self.measure_text_with_scale(
+                ctx,
+                vfs,
+                scheme_fonts,
+                scheme_tag,
+                font_name,
+                screen_h,
+                text,
+                tall_scale,
+            )
+        });
         self.paint_text_at_tall(
             painter,
             ctx,
@@ -987,6 +1030,24 @@ impl VguiFontAtlas {
             .y
             .max(12.0 * tall_scale);
         let total_h = lines.len() as f32 * line_h;
+        #[cfg(test)]
+        note_laid(text, rect, || {
+            let mut wide = 0.0f32;
+            for line in &lines {
+                let size = self.measure_text_with_scale(
+                    ctx,
+                    vfs,
+                    scheme_fonts,
+                    scheme_tag,
+                    font_name,
+                    screen_h,
+                    line,
+                    tall_scale,
+                );
+                wide = wide.max(size.x);
+            }
+            Vec2::new(wide, total_h)
+        });
         let start_y = match align {
             TextAlignment::NorthWest | TextAlignment::North | TextAlignment::NorthEast => {
                 rect.top()

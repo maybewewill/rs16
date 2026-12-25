@@ -18,6 +18,7 @@ pub mod launcher;
 pub mod local_servers;
 pub mod movie;
 pub mod overview;
+pub mod own_spray;
 pub mod pitch_drift;
 pub mod render;
 pub mod resource_files;
