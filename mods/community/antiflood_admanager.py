@@ -1,7 +1,6 @@
-# cs16-rs Community Plugin: AntiFlood, Rotating Localized AdManager & Async /report Webhook
+# cs16-rs Community Plugin: AntiFlood, Rotating Localized AdManager & /report
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-import json
 from cs16 import mod, HookAction
 
 
@@ -10,8 +9,8 @@ from cs16 import mod, HookAction
     name="AntiFlood & AdManager",
     version="1.0.0",
     author="cs16-rs",
-    description="0.75s chat flood guard, rotating localized EN/RU server tips, and non-blocking /report webhook",
-    permissions=["entities", "messages", "timers", "commands", "cvars", "http:discord.com"],
+    description="0.75s chat flood guard, rotating localized EN/RU server tips, and /report to the log and the admins",
+    permissions=["entities", "messages", "timers", "commands", "cvars", "admins"],
 )
 def _meta():
     pass
@@ -59,13 +58,9 @@ def cmd_report(player, args):
     parts = trimmed.split(" ", 1)
     target = parts[0]
     reason = parts[1].strip() if len(parts) > 1 else "unspecified"
-    payload = json.dumps({
-        "content": f"[cs16-rs Report] {player.name} reported {target}: {reason} (map={mod.map_name})",
-        "reporter": player.name,
-        "target": target,
-        "reason": reason,
-        "map": mod.map_name,
-    })
-    mod.http_post_json("https://discord.com/api/webhooks/cs16-rs/reports", payload)
+    mod.log(f"report: {player.name} about {target}: {reason} (map {mod.map_name})")
+    for p in mod.players():
+        if p.has_flag("c"):
+            p.chat(p.tr("REPORT_ADMIN", name=player.name, target=target, reason=reason))
     player.chat(player.tr("REPORT_SENT", target=target))
     return HookAction.SUPERCEDE

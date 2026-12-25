@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-25
+
 ### Removed
 
 - **Instant Demo:** the game no longer starts on generated maps and models. Gone are the button of the setup screen and `--demo` of `cs-client`, `--demo` of `cs-server`, the buttons of the web client and of the Python playground. Every program needs your Counter-Strike 1.6 folder; the generated pack stays for tests only and is not compiled into the programs.
@@ -113,6 +115,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `give` hands out weapons and items (`give ak47`, `give item_assaultsuit`) with `sv_cheats 1`. The server did not know the command.
 - `sv_showhitboxes` no longer covers the picture with the boxes around one's own eye.
 - A click on a tab of a menu window turns the page again.
+- The spray picture and color chosen in the options are sprayed. Before, the choice was only stored. The client keeps the picture as `tempdecal.wad` next to its `config.cfg`; the game's own file stays as it is.
+- The crosshair of a spectator's free look (`cl_observercrosshair`) is drawn, and goes with the first weapon. The name in the bar below stays that of the player watched before.
+- **A server loads plugins only when told to:** `--plugins-toml`, `--mods-dir`, `--amxx-dir`, or a `cstrike/configs/plugins.toml` in the game folder. The `configs/plugins.toml` beside the program no longer counts by itself, so a plain start is the original game. A server built without Python (`--features mod-py`) leaves Python plugins out and says so instead of stopping; the downloads and the Docker image have Python.
+- `/report` writes to the server log and tells the admins in the game. Before, it said "sent" and sent nothing.
+- The health check of the Docker image works.
 - **Retakes and Multi-1v1 put no player inside a wall:** Retakes finds its bomb sites and places in the map itself instead of using guessed tables, and Multi-1v1 checks every place it picks. Mods get `stand_spot`, `walk_area`, `ent_get_bounds` and `ent_set_angles`; Retakes now needs the `traces` permission.
 
 ## [1.0.0] - 2026-11-29

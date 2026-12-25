@@ -7,7 +7,8 @@
 
 # cs16-rs
 
-Counter-Strike 1.6 & GoldSrc Protocol 48 engine, client, and dedicated server in safe Rust (`#![forbid(unsafe_code)]`) — native desktop (`wgpu`) and browser (`WebGPU` / `WebGL2`).
+Counter-Strike 1.6 rewritten in Rust: game client, dedicated server, bots and plugins.
+It uses the game files of your own Counter-Strike 1.6 and talks to original clients and servers.
 
 [![CI](https://github.com/maybewewill/cs16-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/maybewewill/cs16-rs/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/maybewewill/cs16-rs?include_prereleases&color=c4b550)](https://github.com/maybewewill/cs16-rs/releases)
@@ -17,96 +18,146 @@ Counter-Strike 1.6 & GoldSrc Protocol 48 engine, client, and dedicated server in
 [![Rust 1.100](https://img.shields.io/badge/Rust-1.100-dea584?logo=rust)](rust-toolchain.toml)
 [![unsafe: forbidden](https://img.shields.io/badge/unsafe-forbidden-2e7d32.svg)](Cargo.toml)
 
-[Play in Browser](https://maybewewill.github.io/cs16-rs/) · [Docs](https://maybewewill.github.io/cs16-rs/docs/) · [Playground](https://maybewewill.github.io/cs16-rs/playground/) · [Mods](https://maybewewill.github.io/cs16-rs/mods/) · [Releases](https://github.com/maybewewill/cs16-rs/releases) · [Quick Start](#quick-start) · [Deployment](docs/DEPLOYMENT.md)
-
 </div>
-
----
-
-## Screenshots & Footage
 
 <div align="center">
-  <picture>
-    <source srcset=".github/assets/gameplay-preview.webp" type="image/webp">
-    <img src=".github/assets/gameplay-preview.gif" alt="cs16-rs Vulkan gameplay on de_dust2" width="100%">
-  </picture>
-  <br>
-  <sub>1280×720 30 FPS Vulkan capture on <code>de_dust2</code> — ZBots, AK-47 viewmodel, HUD, and <code>net_graph 1</code>.</sub>
+
+<a href="https://github.com/maybewewill/cs16-rs/releases/download/v2.0.0/comparison-1440p.mp4"><img src=".github/assets/compare.webp" alt="Counter-Strike 1.6 from Steam on the left, cs16-rs on the right, playing the same recording" width="100%"></a>
+
+The same recording in both games: Counter-Strike 1.6 from Steam on the left, cs16-rs on the right.
+[Whole comparison](https://github.com/maybewewill/cs16-rs/releases/download/v2.0.0/comparison-1440p.mp4) · [What is new, as a film](https://github.com/maybewewill/cs16-rs/releases/download/v2.0.0/promo-1440p.mp4)
+
 </div>
+
+The goal is a game that feels like the original, not one that resembles it. So the rewrite is compared with
+Steam's Counter-Strike 1.6 (build 10210) by measuring, on the same PC and with the same game files. The results
+are below, together with what still differs.
+
+You need Counter-Strike 1.6 from Steam. No file of Valve is in this repository.
+
+## How it compares with the original
+
+Every row is a comparison with `hl.exe` or `hlds.exe` that was really run (December 2026, Windows 11,
+RTX 5070 Laptop). How each one was done: [docs/COMPARISON.md](docs/COMPARISON.md).
+
+| What | How it was compared | Result |
+|---|---|---|
+| Picture | The same recordings played in both games, picture by picture: tours of all 26 maps and 29 weapon and effect scenes | Typical difference of a picture 0.006 of 255 brightness steps |
+| Movement | Recordings of the original replayed through our prediction | 95,805 of 95,805 frames equal in speed, view height and recoil |
+| View | Camera of the original against ours, 22 maps | about 61,000 frames identical |
+| Keys and mouse | Commands sent to the server while the same real keys were pressed | 76 of 76 and 82 of 82 stretches equal |
+| Server | The same players on `hlds.exe` and on our server | doors, lifts and buttons: 338 of 339 events equal; all objects and ambient sounds of nine idle maps equal |
+| Joining | Time from the command to the game | 1.30 s, original 1.56 s |
+| Voice | A test sound of 6 s sent by our client, played by the original | 5.98 s heard |
+
+### Speed
+
+Pictures per second with the same recording and settings in both games: RTX 5070 Laptop, 1280×800 in a window, 4x MSAA, 16x anisotropic filtering, no limit. Middle values of four runs each, on December 25, 2026.
+
+| Recording | Original | cs16-rs | | Lowest half second | 99.9 % of frames within |
+|---|---:|---:|---:|---:|---:|
+| de_dust2 | 2355 | 3769 | +60 % | 1814 → 2998 | 0.93 → 0.99 ms |
+| de_aztec, rain | 1766 | 3042 | +72 % | 1134 → 2462 | 1.31 → 1.06 ms |
+| de_inferno | 2132 | 3314 | +55 % | 1770 → 2932 | 0.99 → 1.04 ms |
+| Rifles | 1829 | 3350 | +83 % | 1434 → 2670 | 1.21 → 1.02 ms |
+| Pistols | 2052 | 3574 | +74 % | 1718 → 3120 | 1.00 → 0.99 ms |
+| Grenades | 1888 | 3403 | +80 % | 1636 → 2874 | 1.06 → 1.03 ms |
+| Bomb | 1746 | 3106 | +78 % | 639 → 1094 | 1.82 → 1.19 ms |
+
+The original's runs of de_aztec lie far apart (1322 to 2018), so that row is the least certain one.
+The longest single frame changes from run to run in both games: 1.2 to 113.5 ms in the original, 1.7 to 18.3 ms here. The middle value is 2.1 ms and 2.6 ms.
+
+| Server, de_dust2, 32 slots | `hlds.exe` | `cs-server` |
+|---|---:|---:|
+| Start until it answers | 332 ms | 191 ms |
+| Memory, empty / 10 players | 98 / 311 MB | 73 / 78 MB |
+| One processor core, 100 frames a second, empty / 10 players | 4.3 / 7.0 % | 0.7 / 5.0 % |
+| The same with 1000 frames a second | 5.8 / 8.4 % | 6.5 / 11.1 % |
+| Frames it really makes when set to 1000 | 564 to 662 | 995 to 998 |
+
+### What still differs
+
+- The options menu looks like the original's, but has its own pages and texts: it also holds the settings that are new here.
+- Bots are our own. Steam's Counter-Strike 1.6 has none to compare with.
+- The original changes the mouse acceleration of Windows while it runs. The rewrite never touches it, so compare with `hl.exe -noforcemparms`.
+- Things that are random in the original (muzzle flash angle, sparks, blood, smoke puffs, rain) are random here too and never match picture by picture.
+- Steam avatars and muting by Steam account do not work, because the server cannot check Steam logins.
+- Command line arguments, menus and plugins for other Half-Life mods are not a goal.
+- Game controllers are not read, although their settings exist.
+- Camera paths of HLTV are not followed.
+
+## What it adds
+
+Everything here is off until you switch it on. Without it the game looks and plays like the original.
 
 | | |
 |---|---|
-| <img src=".github/assets/shot-dust2-hud.jpg" alt="de_dust2" width="100%"><br><sub><b>de_dust2</b> (1920×1080)</sub> | |
-| <img src=".github/assets/shot-main-menu.jpg" alt="Main Menu" width="100%"><br><sub><b>Main Menu</b></sub> | <img src=".github/assets/shot-buy-menu.jpg" alt="VGUI2 Buy Menu" width="100%"><br><sub><b>VGUI2 Buy Menu</b></sub> |
-| <img src=".github/assets/shot-inferno-hud.jpg" alt="de_inferno" width="100%"><br><sub><b>de_inferno</b></sub> | <img src=".github/assets/shot-nuke-hud.jpg" alt="de_nuke" width="100%"><br><sub><b>de_nuke</b></sub> |
-| <img src=".github/assets/shot-scoreboard.jpg" alt="Scoreboard" width="100%"><br><sub><b>Scoreboard (5v5 ZBots)</b></sub> | <img src=".github/assets/shot-console.jpg" alt="Developer Console" width="100%"><br><sub><b>Developer Console</b></sub> |
+| <img src=".github/assets/new-crosshair.jpg" alt="Crosshair editor" width="100%"><br><sub>Crosshair editor</sub> | <img src=".github/assets/new-radar.jpg" alt="Radar" width="100%"><br><sub>Radar</sub> |
+| <img src=".github/assets/new-buymenu.jpg" alt="Buy menu in the style of CS2" width="100%"><br><sub>Buy menu in the style of CS2</sub> | <img src=".github/assets/new-colour.jpg" alt="HUD in another colour" width="100%"><br><sub>HUD in another colour</sub> |
+| <img src=".github/assets/new-launcher.png" alt="Launcher" width="100%"><br><sub>Launcher</sub> | <img src=".github/assets/new-plugins.jpg" alt="A plugin seen by a player with the normal Steam game" width="100%"><br><sub>A plugin seen by a player with the normal Steam game</sub> |
 
----
+- **Crosshair** as in newer Counter-Strike games: editor with preview on real maps, share codes, import of CS:GO and CS2 codes.
+- **Radar** with the overview picture of the map, round or square, with rotation, zoom, size and position.
+- **Buy menu** in the style of CS2. The original one stays the default.
+- **Colour of the HUD**: ten colours, the colour of your team or your own. The new buy menu follows it.
+- **Launcher** that finds your Counter-Strike folder and starts the game.
+- **Plugins** in Python, Rust, C++, Go and compiled AMX Mod X files (`.amxx`), side by side. Players who join with the normal Steam game see their menus and texts too.
+- **Server** with web admin page, replays of rounds and a browser client.
+- **Practice**: bullet impacts, grenade paths, hitboxes, checkpoints for climbing maps.
 
-## Features
+## Start
 
-- **Protocol 48 interop** is partial. The [Build 10210 parity audit (RU)](docs/PARITY_HONEST_ASSESSMENT.md) records successful LAN sessions, connection failures and gaps in testing against Steam CS 1.6. The project includes `de_*`/`cs_*`/`as_*`/`es_*` modes, 28 weapons + shield, `cs-hltv`, `cs-master`, `.dem` demos, HTTP/3 WebTransport, and Steam Voice.
-- **Native & Browser:** `wgpu` desktop client (Vulkan/DX12/Metal) and `wasm32` WebGPU/WebGL2 browser PWA with local read-only Steam folder mount (IndexedDB cached, never uploaded).
-- **ZBots:** 5v5 `CCSBot` AI.
-- **5-Language Sandboxed Mods:** Run Python 3 (`< 5 ms` hot-reload), Rust, C++20, Go/WASI, and legacy `.amxx` plugins side-by-side, plus 15 built-in mods (`retakes`, `multi_1v1`, `csdm`, `gungame`, `zombie_plague`, `semiclip`, etc.).
-- **Built-In Server Ops:** Single-binary `cs-server`, Docker image (`ghcr.io/maybewewill/cs16-rs`), Web Admin Panel (`/admin`), RCON, ResMon profiler, and 2D round replays.
-- **Opt-In Extras (all `0` by default):** Practice/scrim/KZ CVars (`sv_showimpacts`, `sv_grenade_trajectory`, `rethrow`, `lo3`, `sv_kz_mode`, `cl_ljstats`, `spec_xray`) and optional graphics (`r_fsr`, `r_rtx`).
+### Play
 
----
-
-## Quick Start
-
-No Valve assets are stored in this repository. Mount your retail Steam `Half-Life` folder read-only (auto-discovered via Steam `libraryfolders.vdf`, or set via `--gamedir` / `CS16_GAMEDIR`).
-
-### Browser
-
-Open **[https://maybewewill.github.io/cs16-rs/](https://maybewewill.github.io/cs16-rs/)** and mount your Half-Life folder (or open [/playground/](https://maybewewill.github.io/cs16-rs/playground/) to edit Python mods live).
-
-Self-host the browser client, HTTP/3 WebTransport, and Web Admin (`/admin`):
+Ready programs for Windows, Linux and macOS are on the [release page](https://github.com/maybewewill/cs16-rs/releases). To build them yourself:
 
 ```bash
-cargo xtask web-build --release
-cargo run --release -p cs-server -- \
-  --map de_dust2 --port 27015 --web-port 27016 --webtransport-port 27017 \
-  --web-dir dist/web --admin --bots 9
-```
-
-### Native Desktop
-
-Download from [Releases](https://github.com/maybewewill/cs16-rs/releases) or build with Rust `1.100.0`:
-
-The easiest way in is the launcher: start `cs16-launcher`, choose the folder of your Counter-Strike 1.6 (Steam installs are found by themselves) and press **Play**. It lies next to `cs-client` and starts it.
-
-```bash
-# Build the game and the launcher, then start the launcher
 cargo build --release -p cs-client
 cargo run --release -p cs-client --bin cs16-launcher
+```
 
-# Launch with auto-discovered retail Steam Half-Life assets
+Choose the folder of your Counter-Strike 1.6 (Steam installs are found by themselves) and press **Play**.
+
+Without the launcher:
+
+```bash
 cargo run --release -p cs-client -- --map de_dust2
-
-# Connect to a local Protocol 48 server
 cargo run --release -p cs-client -- --exec "connect 127.0.0.1:27015"
 ```
 
-### Dedicated Server & Docker
+### Run a server
 
 ```bash
-# Dedicated server with plugins + Web Admin
-cargo xtask mod build
-cargo run --release -p cs-server -- \
-  --map de_dust2 --port 27015 --maxplayers 16 --plugins-toml configs/plugins.toml --admin
-
-# Docker Compose
-CS16_GAMEDIR=/srv/steam/Half-Life docker compose up -d
-
-# Import an existing AMX Mod X server
-cargo xtask import-amxx /path/to/cstrike/addons/amxmodx --out-dir .
+cargo run --release -p cs-server -- --map de_dust2 --port 27015 --maxplayers 16 --bots 9
 ```
 
-### Minimal Python Plugin
+With plugins and the web admin page:
 
-Save to `mods/community/hello.py` (hot-reloads on save with `sv_mod_autoreload 1`):
+```bash
+cargo xtask mod build
+cargo run --release -p cs-server --features mod-py -- --map de_dust2 --plugins-toml configs/plugins.toml --web-port 27016 --admin +rcon_password your-secret
+```
+
+The admin page is `http://127.0.0.1:27016/admin`; it asks for that password. `configs/plugins.toml` says which plugins run.
+
+An existing AMX Mod X folder works as it is: `--amxx-dir path/to/addons/amxmodx`.
+Of the 26 plugins that come with AMX Mod X 1.10 (build 5484), 25 load and run. Of its 929 functions for plugins, 845
+exist. The modules `sqlx`, `sockets` and `geoip` do not, so `admin_sql` cannot run.
+
+Docker: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
+### Play in the browser
+
+```bash
+cargo xtask web-build --release
+cargo run --release -p cs-server -- --map de_dust2 --web-port 27016 --webtransport-port 27017 --web-dir dist/web
+```
+
+Open the page and choose your game folder. It is read on your PC and not uploaded.
+
+## A small plugin
+
+Save it as `my_plugins/hello.py`. The server loads it again whenever you save.
 
 ```python
 from cs16 import mod, vfx, Color, HookAction
@@ -122,41 +173,28 @@ def cmd_rs(player, args):
     return HookAction.SUPERCEDE
 ```
 
-Rust, C++20, Go/WASI, and `.amxx` examples: [`docs/MODDING.md`](docs/MODDING.md).
+```bash
+cargo run --release -p cs-server --features mod-py -- --map de_dust2 --mods-dir my_plugins
+```
 
----
+More: [docs/MODDING.md](docs/MODDING.md).
 
-## Benchmarks
+## More to read
 
-Measured on identical hardware (Windows 11 `x86_64`, RTX 5070 Laptop / Vulkan, `de_dust2`) against retail Steam `hlds.exe` Build 10210. Full report: [`docs/REWRITE_ADVANTAGES.md`](docs/REWRITE_ADVANTAGES.md).
+- [What the Rust version does differently inside](docs/REWRITE_ADVANTAGES.md)
+- [Changes of every version](CHANGELOG.md)
+- On the website: [documentation](https://maybewewill.github.io/cs16-rs/docs/), [plugins](https://maybewewill.github.io/cs16-rs/mods/) and a
+  [place to try Python plugins](https://maybewewill.github.io/cs16-rs/playground/) in the browser
 
-| Metric | Retail `hlds.exe` | `cs16-rs` (`--release`) | Delta |
-|---|---:|---:|---|
-| Startup → `A2S_INFO` (32p) | `324.3 ms` | **`152.4 ms`** (`156.9 ms` w/ 31 bots) | **2.13x faster** |
-| Server RAM (WS, idle / active) | `89.9` / `110.4 MiB` (1p) | **`77.3`** / **`77.5 MiB`** (31 bots) | **-14% / -30%** |
-| Tick Rate Ceiling | `646 Hz` (0 bots) | **`2,506 Hz`** (32p + 31 bots, `0.40 ms`) | **3.88x higher** |
-| Headless GPU (`1280×800`) | OpenGL 1.1 | **`0.41 ms`** (`2,440 FPS`, `67` DCs) | GPU skinning + 1-DC smoke |
-| Server Binary Size | `29.83 MiB` (12 files) | **`15.87 MiB`** (1 binary) | **-46.8%** |
-| Browser WASM (`cs_web_bg.wasm`) | — | **`4.67 MiB`** gzip (`14.64 MiB` raw) | |
+## Tests
 
----
+```bash
+cargo test --workspace --exclude cs-mod-py
+```
 
-## Controls
+More than 4,300 tests. The comparisons with the original need your own copy of the game and are described in [docs/COMPARISON.md](docs/COMPARISON.md).
 
-| Key | Action |
-|---|---|
-| `WASD` / `Space` / `Ctrl` / `Shift` | Move / Jump / Crouch / Walk |
-| `Mouse1` / `Mouse2` / `R` | Fire / Alt-fire (zoom, silencer, burst) / Reload |
-| `1`–`5` / `Q` / `G` / `MWheel` | Weapon slots / Last weapon / Drop / Scroll cycle |
-| `B` / `O` / `,` / `.` | Buy menu / Equipment / Primary & Secondary ammo |
-| `E` / `N` / `T` / `Z` `X` `C` | Use (C4, doors, hostages) / NightVision / Spray / Radio |
-| `TAB` / `M` / `Y` / `U` | Scoreboard / Team select / Say / Team say |
-| `` ` `` (or `Ё`) / `Esc` / `F5` | Console / Main Menu / Screenshot |
+## License
 
----
-
-## Documentation & License
-
-- **Web Portals:** [Docs & API (`/docs/`)](https://maybewewill.github.io/cs16-rs/docs/) · [Python Playground (`/playground/`)](https://maybewewill.github.io/cs16-rs/playground/) · [Plugin Hub (`/mods/`)](https://maybewewill.github.io/cs16-rs/mods/)
-- **Guides:** [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) · [`docs/MODDING.md`](docs/MODDING.md) · [`docs/REWRITE_ADVANTAGES.md`](docs/REWRITE_ADVANTAGES.md) · [`CHANGELOG.md`](CHANGELOG.md)
-- **License:** **GPL-3.0-or-later** ([`LICENSE`](LICENSE), [`docs/LICENSING.md`](docs/LICENSING.md), [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md))
+GPL-3.0-or-later. See [LICENSE](LICENSE), [docs/LICENSING.md](docs/LICENSING.md) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+Counter-Strike and Half-Life belong to Valve. This project is not connected with Valve.

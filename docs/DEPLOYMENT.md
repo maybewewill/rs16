@@ -4,8 +4,10 @@
 
 ## 1. Single-Binary `cs-server`
 
+`--features mod-py` adds the Python plugins; the downloads and the Docker image have them. Without `--plugins-toml`, `--mods-dir` or `--amxx-dir` (or a `cstrike/configs/plugins.toml` in the game folder) the server loads no plugin and plays like the original.
+
 ```bash
-cargo build --release -p cs-server --bin cs-server
+cargo build --release -p cs-server --features mod-py --bin cs-server
 ./target/release/cs-server \
   --proto48 \
   --gamedir /path/to/Half-Life \
@@ -41,7 +43,7 @@ cargo build --release -p cs-server --bin cs-server
 | `--wt-cert` / `--wt-key` | `<pem>` | TLS cert/key PEM pair for `--webtransport-port` (omitted → ephemeral 13-day ECDSA P-256 cert). |
 | `--admin` | _(switch)_ | Enable `/admin` UI and authenticated `/api/*` endpoints. |
 | `--replay-rounds` | `<usize>` | Round `.dem` replay ring buffer capacity (default `32`; `0` disables). |
-| `--mods-dir` | `<dir>` | Load WASM (`.wasm`/`.csmod`) and Python (`.py`) mods from directory. |
+| `--mods-dir` | `<dir>` | Load every WASM (`.wasm`/`.csmod`) and Python (`.py`) mod of a directory. |
 | `--amxx-dir` | `<dir>` | Load `.amxx` plugins from directory (incompatible with `--walk-game`). |
 | `--plugins-toml` | `<file>` | Load plugins and paths from a manifest (e.g. `configs/plugins.toml`). |
 | `--import-amxx` | `<dir>` | Import `addons/amxmodx` into `cs16-rs` configs and exit. |
@@ -58,7 +60,7 @@ cargo build --release -p cs-server --bin cs-server
 
 ## 2. Docker & Docker Compose
 
-`Dockerfile` builds `cs-server` and the `cs-web` WASM bundle in a multi-stage `--locked` Rust build and runs as unprivileged user `cs16` on `debian:bookworm-slim`.
+`Dockerfile` builds `cs-server` and the `cs-web` WASM bundle in a multi-stage `--locked` Rust build and runs as unprivileged user `cs16` on `debian:bookworm-slim`. It starts with the plugins of `configs/plugins.toml`; leave out `--plugins-toml` for the original game.
 
 ```bash
 # Docker Compose

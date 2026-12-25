@@ -5831,7 +5831,7 @@ fn render_amxx_page(natives: &[AmxxNativeDoc]) -> String {
         cli_code = render_single_code(
             Lang::Bash,
             "One-Command AMXX Server Migration",
-            "cargo xtask import-amxx /path/to/cstrike/addons/amxmodx --out-dir .\n# Boots all upgraded native plugins + custom .amxx binaries side-by-side:\ncargo run --release -p cs-server -- --map de_dust2 --plugins-toml configs/plugins.toml --admin",
+            "cargo xtask import-amxx /path/to/cstrike/addons/amxmodx --out-dir .\n# Boots all upgraded native plugins + custom .amxx binaries side-by-side:\ncargo run --release -p cs-server --features mod-py -- --map de_dust2 --plugins-toml configs/plugins.toml --admin",
         ),
     );
 
@@ -6122,7 +6122,7 @@ fn render_cvars_deployment_page(cvars: &[CVarDoc]) -> String {
         server_cli = render_single_code(
             Lang::Bash,
             "Single-Binary Production Launch",
-            "cargo build --release -p cs-server --bin cs-server\n./target/release/cs-server \\\n  --gamedir /srv/steam/Half-Life \\\n  --port 27015 \\\n  --web-port 27016 \\\n  --web-dir ./dist/web \\\n  --webtransport-port 27017 \\\n  --wt-cert /etc/ssl/fullchain.pem \\\n  --wt-key /etc/ssl/privkey.pem \\\n  --plugins-toml configs/plugins.toml \\\n  --admin \\\n  --map de_dust2 --maxplayers 16 --bots 4 \\\n  --hostname \"cs16-rs 100Hz Dedicated\"",
+            "cargo build --release -p cs-server --features mod-py --bin cs-server\n./target/release/cs-server \\\n  --gamedir /srv/steam/Half-Life \\\n  --port 27015 \\\n  --web-port 27016 \\\n  --web-dir ./dist/web \\\n  --webtransport-port 27017 \\\n  --wt-cert /etc/ssl/fullchain.pem \\\n  --wt-key /etc/ssl/privkey.pem \\\n  --plugins-toml configs/plugins.toml \\\n  --admin \\\n  --map de_dust2 --maxplayers 16 --bots 4 \\\n  --hostname \"cs16-rs 100Hz Dedicated\"",
         ),
         tls_code = render_single_code(
             Lang::Bash,

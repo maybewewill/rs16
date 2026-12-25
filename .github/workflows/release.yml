@@ -82,9 +82,11 @@ jobs:
             ${{ runner.os }}-release-${{ matrix.target }}-
 
       - name: Build release binaries
-        run: >-
-          cargo build --locked --release --target ${{ matrix.target }}
-          -p cs-client -p cs-server -p cs-hltv -p cs-master -p cs-relay -p cs-probe
+        shell: bash
+        run: |
+          cargo build --locked --release --target ${{ matrix.target }} \
+            -p cs-client -p cs-hltv -p cs-master -p cs-relay -p cs-probe
+          cargo build --locked --release --target ${{ matrix.target }} -p cs-server --features mod-py
 
       - name: Build showcase .csmod bundles
         run: cargo xtask mod build
@@ -132,8 +134,10 @@ jobs:
           fi
           cp -R configs/. "${STAGE}/configs/"
           cp -R sdk/. "${STAGE}/sdk/"
-          cp README.md LICENSE THIRD-PARTY-NOTICES.md "${STAGE}/"
-          cp docs/MODDING.md docs/DEPLOYMENT.md "${STAGE}/docs/"
+          cp README.md CHANGELOG.md LICENSE THIRD-PARTY-NOTICES.md "${STAGE}/"
+          cp docs/MODDING.md docs/DEPLOYMENT.md docs/COMPARISON.md docs/LICENSING.md docs/REWRITE_ADVANTAGES.md "${STAGE}/docs/"
+          mkdir -p "${STAGE}/.github"
+          cp -R .github/assets "${STAGE}/.github/assets"
 
           mkdir -p release-out
           if [ "${ARCHIVE}" = "zip" ]; then

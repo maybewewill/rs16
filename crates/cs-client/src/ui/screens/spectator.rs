@@ -579,7 +579,8 @@ fn queue_menu_hint(hud: &mut HudState, local_slot: Option<u8>, last_picture: f64
 
 impl SpectatorVguiUi {
     /// Writes the watched player into the bars; the first time somebody is watched the hint how to
-    /// open the menu comes too, known name or not (client.dll 0x100abae0 and 0x100b0da0).
+    /// open the menu comes too, known name or not (client.dll 0x100abae0 and 0x100b0da0). The free
+    /// look watches nobody and writes nothing: the player before stays in the bar.
     fn fill(
         &mut self,
         hud: &mut HudState,
@@ -588,10 +589,12 @@ impl SpectatorVguiUi {
         local_slot: Option<u8>,
         reset: bool,
     ) {
+        if observed == 0 || self.mode == SpectatorMode::FreeLook {
+            return;
+        }
         self.target = SpectatorTarget::from_hud(hud, names, observed);
-        let watching = observed != 0 && self.mode != SpectatorMode::FreeLook;
-        self.filled |= watching;
-        if watching && !self.menu_visible && !self.hinted {
+        self.filled = true;
+        if !self.menu_visible && !self.hinted {
             self.hinted = true;
             // `ResetHUD` fills the bars before it takes the texts away (0x10053770).
             if !reset {
@@ -707,7 +710,7 @@ impl SpectatorVguiUi {
     /// Retail fills the bars only while it watches a player (client.dll 0x100ABAE0, never in free
     /// look); the money or the map name then stays until the next player is watched.
     fn update_extra_info(&mut self, s: &SpectatorRenderCtx<'_>) {
-        if (s.watched || s.target.is_some()) && self.mode != SpectatorMode::FreeLook {
+        if s.watched && self.mode != SpectatorMode::FreeLook {
             self.extra_info = s.money.map_or_else(
                 || spectator_map_label(s.loc, s.titles, s.map_name),
                 |money| format!("${money}"),
@@ -817,10 +820,8 @@ impl SpectatorVguiUi {
         }
 
         // `bottombarblank`: the bar stays empty except for the `playerlabel` (`c-175`, 350 x 26) in
-        // the team colour. The free camera watches nobody.
-        let target = (self.mode != SpectatorMode::FreeLook)
-            .then_some(s.target.as_ref())
-            .flatten();
+        // the team colour.
+        let target = s.target.as_ref();
         let label = spectator_bottom_label(s.loc, target);
         if !label.is_empty() {
             let client_fonts = runtime.client_scheme.fonts.clone();
@@ -1144,6 +1145,10 @@ mod tests {
             health: 100,
             team_id: 2,
         });
+        // A name left over from the player before is not a watched player.
+        ui.update_extra_info(&s);
+        assert_eq!(ui.extra_info, "");
+        s.watched = true;
         ui.mode = SpectatorMode::FreeLook;
         ui.update_extra_info(&s);
         assert_eq!(ui.extra_info, "");
@@ -1153,7 +1158,7 @@ mod tests {
         s.money = Some(800);
         ui.update_extra_info(&s);
         assert_eq!(ui.extra_info, "$800");
-        s.target = None;
+        s.watched = false;
         s.money = None;
         ui.update_extra_info(&s);
         assert_eq!(ui.extra_info, "$800");
@@ -1450,6 +1455,26 @@ mod tests {
         assert_eq!(label(&mut ui, &mut hud, &names, 2), "");
         hud.spectator_updates += 1;
         assert_eq!(label(&mut ui, &mut hud, &names, 2), "feel");
+    }
+
+    /// Measured next to hl.exe on one server: chase, free look, first person, free look.
+    #[test]
+    fn the_free_look_keeps_the_name_of_the_player_before() {
+        let mut ui = SpectatorVguiUi::default();
+        let mut hud = HudState::default();
+        let names = BTreeMap::from([(1, "feel".to_string()), (2, "other".to_string())]);
+        let mut label = |mode, observed| {
+            ui.mode = mode;
+            hud.spectator_updates += 1;
+            ui.observe(&mut hud, &names, observed, Some(0), 32);
+            let (target, _) = ui.observe(&mut hud, &names, observed, Some(0), 32);
+            spectator_bottom_label(None, target.as_ref())
+        };
+        assert_eq!(label(SpectatorMode::FreeLook, 0), "");
+        assert_eq!(label(SpectatorMode::ChaseLocked, 2), "feel");
+        assert_eq!(label(SpectatorMode::FreeLook, 0), "feel");
+        assert_eq!(label(SpectatorMode::FirstPerson, 3), "other");
+        assert_eq!(label(SpectatorMode::FreeLook, 0), "other");
     }
 
     #[test]

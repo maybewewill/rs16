@@ -1020,7 +1020,7 @@ fn build_go_wasm(
         .current_dir(dir)
         .env("GOOS", "wasip1")
         .env("GOARCH", "wasm")
-        .args(["build", "-buildmode=c-shared", "-o"])
+        .args(["build", "-trimpath", "-buildmode=c-shared", "-o"])
         .arg(&tmp_path)
         .arg(".")
         .status();

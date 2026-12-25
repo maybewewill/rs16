@@ -32,7 +32,7 @@ Build and validate all 15 plugins with `cargo xtask mod build`:
 
 ## 1. Python 3 (`mods/*.py`)
 
-Zero-compile pure-Rust interpreter (`cs-mod-py`). Drop `.py` files in `mods/community/` — edits hot-reload in `< 5 ms` with `sv_mod_autoreload 1` while keeping `mod.storage`. Type stubs: [`sdk/python/cs16.pyi`](../sdk/python/cs16.pyi).
+Zero-compile pure-Rust interpreter (`cs-mod-py`). Put `.py` files into a folder and start the server with `--mods-dir <folder>`, or name them in `configs/plugins.toml`. A server you build yourself needs `--features mod-py`. Edits hot-reload in `< 5 ms` with `sv_mod_autoreload 1` while keeping `mod.storage`. Type stubs: [`sdk/python/cs16.pyi`](../sdk/python/cs16.pyi).
 
 ```python
 from cs16 import mod, vfx, Color, HookAction
@@ -202,7 +202,7 @@ Console: `amxx plugins`, `amxx modules`, `amxx cvars`, `amxx cmds`, `amxx pause|
 
 ```bash
 cargo xtask import-amxx /path/to/cstrike/addons/amxmodx --out-dir .
-cargo run -p cs-server -- --map de_dust2 --plugins-toml configs/plugins.toml --admin
+cargo run -p cs-server --features mod-py -- --map de_dust2 --plugins-toml configs/plugins.toml --admin
 ```
 
 ---

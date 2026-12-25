@@ -1078,10 +1078,10 @@ impl ServerModHost {
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("py"))
             {
-                if !py_enabled && is_native {
+                if !py_enabled {
                     warn!(
                         path = %p.display(),
-                        "native Python mod enabled in plugins.toml skipped (Python runtime not attached)"
+                        "Python plugin of plugins.toml left out: built without --features mod-py"
                     );
                     continue;
                 }
@@ -1090,10 +1090,10 @@ impl ServerModHost {
                 continue;
             }
             if p.is_dir() && !p.join("mod.toml").is_file() && p.join("main.py").is_file() {
-                if !py_enabled && is_native {
+                if !py_enabled {
                     warn!(
                         path = %p.display(),
-                        "native Python mod enabled in plugins.toml skipped (Python runtime not attached)"
+                        "Python plugin of plugins.toml left out: built without --features mod-py"
                     );
                     continue;
                 }

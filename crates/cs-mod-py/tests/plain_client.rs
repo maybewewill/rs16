@@ -414,6 +414,11 @@ fn the_default_plugins_answer_in_messages_of_the_original_game() {
         ("/vip", "motd", "VIP PRIVILEGES"),
         ("/damager", "chat", "indicator disabled"),
         ("/report", "chat", "Usage: /report"),
+        (
+            "/report Bob aimbot",
+            "chat",
+            "Your report about Bob is in the",
+        ),
     ] {
         b.run(0.8);
         b.expect(who, &format!("say {say}"), kind, text);

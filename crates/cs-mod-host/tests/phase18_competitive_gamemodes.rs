@@ -960,3 +960,11 @@ fn retakes_live_server_integration_and_configs_registration() {
         ModStatus::Active
     );
 }
+
+/// A server built without Python starts with the list that is shipped, minus the Python plugins.
+#[test]
+fn the_shipped_plugin_list_loads_without_python() {
+    let mut host = ServerModHost::new();
+    let loaded = host.load_plugins_toml(&repo_root().join("configs/plugins.toml"));
+    assert_eq!(loaded, Ok((4, 0)));
+}

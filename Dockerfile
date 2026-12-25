@@ -27,7 +27,7 @@ COPY configs ./configs
 COPY docs ./docs
 COPY sdk ./sdk
 
-RUN cargo build --locked --release -p cs-server --bin cs-server \
+RUN cargo build --locked --release -p cs-server --features mod-py --bin cs-server \
     && strip /src/target/release/cs-server \
     && cargo run --locked --release -p xtask -- build-web --release --out /src/dist/web
 
@@ -56,7 +56,7 @@ EXPOSE 27016/tcp
 EXPOSE 27017/udp
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD ["sh", "-c", "exec 3<>/dev/tcp/127.0.0.1/27016 && printf 'GET /api/server-info HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q '200'"]
+    CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/27016 && printf 'GET /api/server-info HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q '200'"]
 
 ENTRYPOINT ["/usr/local/bin/cs-server"]
 CMD [ \

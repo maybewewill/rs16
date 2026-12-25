@@ -345,6 +345,8 @@ fn run_console<G: GameDll>(
     quit
 }
 
+/// The plugin list to load: the one of the command line, else the one an admin put into the game
+/// folder. Without either the server is the original game.
 fn discover_plugins_toml(explicit: Option<&Path>, vfs: &Vfs) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return Some(p.to_path_buf());
@@ -354,11 +356,7 @@ fn discover_plugins_toml(explicit: Option<&Path>, vfs: &Vfs) -> Option<PathBuf> 
         .join("cstrike")
         .join("configs")
         .join("plugins.toml");
-    if cstrike.is_file() {
-        return Some(cstrike);
-    }
-    let cwd = Path::new("configs").join("plugins.toml");
-    cwd.is_file().then_some(cwd)
+    cstrike.is_file().then_some(cstrike)
 }
 
 #[cfg(test)]
@@ -368,6 +366,15 @@ fn load_mods_into_vfs(
 ) -> Result<cs_mod_host::ServerModHost, String> {
     build_unified_mod_host(Some(mods_dir), None, None, vfs)?
         .ok_or_else(|| "expected unified mod host".to_string())
+}
+
+#[cfg(not(feature = "mod-py"))]
+fn has_python_files(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| e.path().extension().is_some_and(|x| x == "py"))
+    })
 }
 
 fn build_unified_mod_host(
@@ -437,7 +444,12 @@ fn build_unified_mod_host(
             }
         }
         #[cfg(not(feature = "mod-py"))]
-        let _ = &loaded_ids;
+        if has_python_files(dir) {
+            tracing::warn!(
+                dir = %dir.display(),
+                "Python plugins left out: this server was built without --features mod-py"
+            );
+        }
         info!(dir = %dir.display(), count = loaded, "loaded server mods");
     }
 
@@ -468,6 +480,13 @@ fn start(args: &[String]) -> Result<(), String> {
     }
     let map = load_server_map(&vfs, &opts.map)?;
     let plugins_toml = discover_plugins_toml(opts.plugins_toml.as_deref(), &vfs);
+    if plugins_toml.is_none()
+        && opts.mods_dir.is_none()
+        && opts.amxx_dir.is_none()
+        && Path::new("configs/plugins.toml").is_file()
+    {
+        info!("no plugins; --plugins-toml configs/plugins.toml loads those of that list");
+    }
     let host = build_unified_mod_host(
         opts.mods_dir.as_deref(),
         opts.amxx_dir.as_deref(),
@@ -2713,6 +2732,26 @@ mod tests {
             ]
         );
         assert!(parse(&args(&["--master", "not-an-addr"])).is_err());
+    }
+
+    #[test]
+    fn plugins_load_only_from_the_command_line_or_the_game_folder() {
+        let root = std::env::temp_dir().join(format!("cs16_plugin_list_{}", std::process::id()));
+        let configs = root.join("cstrike/configs");
+        std::fs::create_dir_all(&configs).unwrap();
+        std::fs::create_dir_all(root.join("valve")).unwrap();
+        let vfs = Vfs::open(&root, VfsConfig::default()).unwrap();
+        assert_eq!(discover_plugins_toml(None, &vfs), None);
+        let list = configs.join("plugins.toml");
+        std::fs::write(&list, "").unwrap();
+        let found = discover_plugins_toml(None, &vfs).unwrap();
+        assert_eq!(found.canonicalize().unwrap(), list.canonicalize().unwrap());
+        let named = Path::new("other.toml");
+        assert_eq!(
+            discover_plugins_toml(Some(named), &vfs).as_deref(),
+            Some(named)
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
