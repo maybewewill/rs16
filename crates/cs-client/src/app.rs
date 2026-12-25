@@ -62,6 +62,7 @@ use cs_client::render::lighting::{GpuLightsUniform, TextureFilterMode};
 use cs_client::render::mdl_renderer::{StudioInstance, viewmodel_transform_with_angles};
 use cs_client::render::scene::ModelRegistry;
 use cs_client::render::{RenderSettings, Renderer, SceneCvars, SceneDynamicData};
+use cs_client::spectator_keys::{SpecKey, SpecKeys, is_duck_key};
 use cs_client::ui::chat::ChatInputUi;
 use cs_client::ui::console::{ConsoleRenderCtx, ConsoleUi};
 use cs_client::ui::double_click::set_limits;
@@ -423,6 +424,7 @@ pub struct Cs16App {
     hltv: Option<&'static str>,
     /// `spec_scoreboard`, whole, as it was last acted on.
     spec_scoreboard_seen: i32,
+    spec_keys: SpecKeys,
     /// `ServerBrowser.vdf` favourites were read into the Server Browser.
     favorites_loaded: bool,
     /// `HudState::hud_resets` already applied to the night-vision alpha (`CHudNightVision::Reset`).
@@ -722,6 +724,7 @@ impl Cs16App {
             local_servers: LocalServers::default(),
             hltv: None,
             spec_scoreboard_seen: 0,
+            spec_keys: SpecKeys::default(),
             favorites_loaded: false,
             nvg_resets_seen: 0,
             weapon_menu: WeaponMenu::default(),
@@ -854,9 +857,32 @@ impl Cs16App {
             // `g_iUser1`: 0 while playing.
             main_mode: self.frame_view.observer_mode,
             pip: self.cvars.get_i32("spec_pip"),
-            // `gHUD.m_iIntermission` is not tracked by the client core.
-            intermission: false,
+            intermission: self.session.with_hud(|h| h.intermission) == Some(true),
         }
+    }
+
+    /// A movement key of a spectator goes down (`HandleButtonsDown`).
+    fn spectator_key(&mut self, name: &str) {
+        let Some(key) = SpecKey::from_action(name).filter(|_| !self.session.is_demo()) else {
+            return;
+        };
+        let (state, now) = (self.spec_state(), self.host_seconds());
+        let Some(press) = self.spec_keys.press(key, state, now) else {
+            return;
+        };
+        if press.opens_menu && !self.spectator_ui.menu_visible {
+            self.spectator_ui.menu_visible = true;
+            self.sync_cursor_capture();
+        }
+        self.spec_set_modes(-1, press.pip);
+        if press.moves_map {
+            self.session.view.map_camera.press(key);
+        }
+    }
+
+    /// The open menu of a spectator has the keys.
+    fn spectator_menu_on_top(&self) -> bool {
+        self.spectator_ui.menu_visible && self.is_in_game() && !self.any_modal_open()
     }
 
     /// `spec_mode <Main Mode> [<Inset Mode>]` (`client.dll` `0x10058380` -> `SetModes`).
@@ -907,6 +933,8 @@ impl Cs16App {
                 self.cvars.set("spec_autodirector_internal", "0");
             }
             self.session.send_stringcmd(&format!("specmode {mode}"));
+        } else {
+            self.spectator_ui.fill_again();
         }
     }
 
@@ -1261,7 +1289,7 @@ impl Cs16App {
     }
 
     fn wants_mouse_capture(&self) -> bool {
-        self.is_in_game() && !self.any_modal_open()
+        self.is_in_game() && !self.any_modal_open() && !self.spectator_ui.menu_visible
     }
 
     /// `snapshot` / `screenshot` (F5): the next free `<map>NNNN.bmp` in the game directory
@@ -2447,6 +2475,9 @@ impl Cs16App {
                         // `lookspring`: letting go of mouse look centres the view.
                         let centre =
                             name == "mlook" && !pressed && self.cvars.get_bool("lookspring");
+                        if pressed {
+                            self.spectator_key(&name);
+                        }
                         self.input_state.apply_key_input(name, pressed, key);
                         if centre {
                             self.pitch_drift.start(self.cvars.get_f32("v_centerspeed"));
@@ -2613,11 +2644,11 @@ impl Cs16App {
                     }
                     EngineAction::SpecMode(args) => self.spec_mode_command(&args),
                     EngineAction::SpecToggleInset => self.spec_toggle_inset(),
-                    EngineAction::SpecMenu(visible) => {
+                    EngineAction::SpecMenu(value) => {
                         let slot = self.session.local_slot();
                         let ui = &mut self.spectator_ui;
-                        self.session
-                            .with_hud_mut(|h| ui.show_menu(visible != 0, h, slot));
+                        self.session.with_hud_mut(|h| ui.spec_menu(value, h, slot));
+                        self.sync_cursor_capture();
                     }
                     // The checks and their order: hw.dll `0x1019a740`.
                     EngineAction::RecordDemo(name, cd_track) => {
@@ -3380,6 +3411,20 @@ impl Cs16App {
             && !self.buy_grid_on_top()
             && self.server_window_takes_key(key_name, event_loop)
         {
+            return true;
+        }
+
+        // The duck key closes the menu of a spectator, but not while one of its lists is open.
+        if pressed
+            && self.spectator_menu_on_top()
+            && self.spectator_ui.duck_closes()
+            && is_duck_key(&self.cvars, key_name)
+        {
+            self.input_state.flow.key(key_name, true, true);
+            if !repeat {
+                self.spectator_ui.close_menu();
+                self.sync_cursor_capture();
+            }
             return true;
         }
 
@@ -4840,6 +4885,10 @@ impl Cs16App {
                 self.feeds.center = None;
             }
         }
+        let help_closed = |h: &mut HudState| std::mem::take(&mut h.spec_help_closed);
+        if self.session.with_hud_mut(help_closed) == Some(true) {
+            self.spectator_ui.help_closed();
+        }
         let active_vgui_menu = self
             .session
             .with_hud(|h| {
@@ -4889,12 +4938,14 @@ impl Cs16App {
                     .flatten()
             })
             .unwrap_or((true, false));
-        let spec_players: Vec<(u8, String)> =
-            names.iter().map(|(&k, v)| (k + 1, v.clone())).collect();
-        let (round_secs_left, spec_hp) = self
+        let spectator_has_keys = self.spectator_menu_on_top();
+        if !spectator_has_keys {
+            self.spectator_ui.lost_keys();
+        }
+        let round_secs_left = self
             .session
-            .with_hud(|h| (h.round_seconds_label(sess_now), h.spec_health))
-            .unwrap_or((Some(0), None));
+            .with_hud(|h| h.round_seconds_label(sess_now))
+            .unwrap_or(Some(0));
         let hostname = self
             .session
             .with_hud(|h| h.server_name.clone())
@@ -5022,8 +5073,8 @@ impl Cs16App {
                 );
             }
             // The bars are filled before the HUD is drawn: their hint is in the same picture.
-            let modal_menu_open =
-                server_window_open || styled_menu_now.is_some() || fallback_vgui_lines.is_some();
+            // Only a window takes them away (`0x100ab5b0`), a text menu lies over them.
+            let modal_menu_open = server_window_open || fallback_vgui_lines.is_some();
             if observer_mode != 0 {
                 self.spectator_ui.mode = SpectatorMode::from_i32(observer_mode);
             }
@@ -5031,14 +5082,15 @@ impl Cs16App {
                 s.eq_ignore_ascii_case("spectator") || s.eq_ignore_ascii_case("spectator:menu")
             }) && self.startup_ui_applied;
             let show_spec_gui = watching || forced_spectator;
-            if !show_spec_gui {
+            if !show_spec_gui || modal_menu_open {
                 self.spectator_ui.closed();
             }
             let spec_watched = if in_game && !modal_menu_open && show_spec_gui {
                 let local_slot = self.session.local_slot();
                 let (ui, observed) = (&mut self.spectator_ui, v.observed_target);
+                let slots = self.session.max_clients();
                 self.session
-                    .with_hud_mut(|h| ui.observe(h, &names, observed, local_slot))
+                    .with_hud_mut(|h| ui.observe(h, &names, observed, local_slot, slots))
                     .unwrap_or_default()
             } else {
                 Default::default()
@@ -5307,8 +5359,6 @@ impl Cs16App {
                     ct_score,
                     t_score,
                     round_timer_secs: round_secs_left,
-                    players: &spec_players,
-                    spec_health: spec_hp,
                     target,
                     watched: show_spec_gui && observed_target != 0,
                     money,
@@ -5317,6 +5367,8 @@ impl Cs16App {
                     hud_sprites: rt.hud_sprites.as_ref(),
                     suppress_letterbox: !show_spec_gui,
                     inset: inset_box,
+                    menu_has_keys: spectator_has_keys,
+                    scores_open: self.scoreboard_toggled,
                 };
                 let spec_actions = self.spectator_ui.show(
                     &rt.egui_ctx,
@@ -5588,6 +5640,16 @@ impl Cs16App {
             }
         }
 
+        self.spectator_ui.show_left_over(
+            &rt.egui_ctx,
+            &mut self.vgui_rt,
+            &SpectatorRenderCtx {
+                vfs: self.vfs.as_ref(),
+                loc: self.loc.as_ref(),
+                titles: Some(&self.titles),
+                ..Default::default()
+            },
+        );
         let steam_icon = rt.vgui_bank.steam_icon.as_ref();
         let menu_cmds = self.menu_ui.show(
             &rt.egui_ctx,

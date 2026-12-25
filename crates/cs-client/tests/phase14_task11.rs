@@ -431,7 +431,6 @@ fn spec_hud_bars_renders_ct_and_t_cards_from_hud_state() {
     let mut rt = VguiRuntime::new();
     let mut cvars = CVarRegistry::new_with_defaults();
     cvars.set("spec_hud_bars", "1");
-    let spec_players = vec![(1, "AlphaCT".into()), (2, "BravoT".into())];
     let ctx = egui::Context::default();
     let mut shapes = 0usize;
     for _ in 0..2 {
@@ -452,8 +451,6 @@ fn spec_hud_bars_renders_ct_and_t_cards_from_hud_state() {
                         ct_score: 7,
                         t_score: 5,
                         round_timer_secs: Some(92),
-                        players: &spec_players,
-                        spec_health: Some((84, 1)),
                         sidebar_players: &cards,
                         ..Default::default()
                     },

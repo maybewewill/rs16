@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use cs_assets::scheme::LocalizationTable;
 use cs_assets::vgui_res::TextAlignment;
-use cs_assets::vgui_scripts::{CommandMenuAction, CommandMenuItem, CommandMenuTree, TitlesTable};
+use cs_assets::vgui_scripts::{CommandMenuTree, TitlesTable};
 use cs_clientcore::hud::{HudState, HudTextEntry, HudTextSource};
 use cs_cvar::{CVarRegistry, EngineAction};
 use cs_vfs::Vfs;
@@ -17,6 +17,8 @@ use crate::ui::hud::HudSprites;
 use crate::ui::hud_color::{AMBER, HudColor, Shades};
 use crate::ui::vgui2::font_atlas::VguiTextDrawOpts;
 use crate::ui::vgui2::runtime::{VguiRuntime, scheme_color_or};
+
+use super::spectator_menu::{Control, Entry, SpectatorMenu};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SpectatorMode {
@@ -97,24 +99,6 @@ fn spec_loc(
     fallback.to_string()
 }
 
-/// Camera-mode entries of retail `spectcammenu.txt`, in file order: `(label token, mode)` for
-/// every `spec_mode N` command (the view combo of the bottom bar).
-pub fn cam_menu_modes(tree: &CommandMenuTree) -> Vec<(String, SpectatorMode)> {
-    flatten_spec_items(&tree.items)
-        .into_iter()
-        .filter_map(|it| {
-            let mut parts = it.command.split_whitespace();
-            if !parts.next()?.eq_ignore_ascii_case("spec_mode") {
-                return None;
-            }
-            let n: i32 = parts.next()?.parse().ok()?;
-            (1..=6)
-                .contains(&n)
-                .then(|| (it.label, SpectatorMode::from_i32(n)))
-        })
-        .collect()
-}
-
 /// `extrainfo` text of the top bar (client.dll `CSpectatorGUI::Update`, 0x100b0da0): the localized
 /// `#Spec_Map` string (`"Map: %s1"` in `valve_english.txt`) constructed with the map name.
 pub fn spectator_map_label(
@@ -181,6 +165,57 @@ pub fn spectator_bottom_label(
         .replace("%s1", &target.name)
 }
 
+/// `GetClientColor`: the colour of a team's names in the bottom bar.
+fn team_color(team_id: Option<u8>) -> Color32 {
+    match team_id {
+        Some(1) => Color32::from_rgb(255, 64, 64),
+        Some(2) => Color32::from_rgb(153, 204, 255),
+        Some(3) => Color32::from_rgb(255, 178, 0),
+        Some(4) => Color32::from_rgb(153, 255, 153),
+        _ => Color32::from_rgb(204, 204, 204),
+    }
+}
+
+/// The players of the menu's list with their teams (client.dll `0x100b0ff0`): everybody alive but
+/// the local player. The loop ends before the last slot of the server.
+fn roster(
+    hud: &HudState,
+    names: &BTreeMap<u8, String>,
+    local_slot: Option<u8>,
+    max_clients: u8,
+) -> Vec<(String, String)> {
+    let line = |slot: u8| {
+        let name = names.get(&(slot - 1)).filter(|n| !n.is_empty())?;
+        let score = hud.players.get(&slot);
+        let dead = score.is_some_and(|p| p.attrib & 1 != 0);
+        let own = local_slot == Some(slot - 1);
+        let team = score.map_or(String::new(), |p| p.team.clone());
+        (!dead && !own).then(|| (name.clone(), team))
+    };
+    (1..max_clients).filter_map(line).collect()
+}
+
+/// The lines of the player list. The original has room for 127 characters of a command.
+fn roster_entries(loc: Option<&LocalizationTable>, players: &[(String, String)]) -> Vec<Entry> {
+    let line = |(name, team): &(String, String)| {
+        let text = if team.is_empty() {
+            spec_loc(loc, None, "#Spec_PlayerItem", "%s1")
+        } else {
+            let team = spec_loc(loc, None, &format!("#{team}"), team);
+            spec_loc(loc, None, "#Spec_PlayerItem_Team", "%s1 (%s2)").replace("%s2", &team)
+        };
+        // A name must not end the command and begin another one.
+        let plain = |c: &char| *c != '"' && !c.is_control();
+        let who: String = name.chars().filter(plain).take(118).collect();
+        Entry {
+            text: text.replace("%s1", name),
+            command: format!("follow \"{who}\""),
+            ..Entry::default()
+        }
+    };
+    players.iter().map(line).collect()
+}
+
 /// The places of the top bar's panels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct TopBar {
@@ -224,6 +259,82 @@ impl TopBar {
             timer_label: left(place(42.0, 24.0, 40.0, 15.0), by_extra),
             extra: widen(extra, by_extra),
         }
+    }
+}
+
+/// `CSpectatorGUI`: both bars are 64 units high, cut to whole pixels.
+fn dark_bars(screen: Rect) -> [Rect; 2] {
+    let tall = (64.0 * screen.height() / 480.0).floor();
+    [screen.top(), screen.bottom() - tall]
+        .map(|y| Rect::from_min_size(Pos2::new(screen.left(), y), Vec2::new(screen.width(), tall)))
+}
+
+/// Both `dark` bars and the top one's texts: the scores of the two teams, the time and `extrainfo`.
+fn paint_bars(
+    painter: &egui::Painter,
+    ctx: &egui::Context,
+    runtime: &mut VguiRuntime,
+    s: &SpectatorRenderCtx<'_>,
+    dark: [Rect; 2],
+    [ct_score, t_score, time, extra]: [&str; 4],
+) {
+    for bar in dark {
+        painter.rect_filled(bar, 0.0, Color32::from_black_alpha(196));
+    }
+    let border = scheme_color_or(
+        &runtime.client_scheme,
+        "BorderBright",
+        Color32::from_rgba_unmultiplied(188, 112, 0, 160),
+    );
+    let amber = scheme_color_or(
+        &runtime.client_scheme,
+        "ControlText",
+        Color32::from_rgb(255, 176, 0),
+    );
+    let screen = ctx.content_rect();
+    let screen_h = screen.height().round().max(480.0) as u32;
+    let fonts = runtime.client_scheme.fonts.clone();
+    let say = |token: &str, stock: &str| spec_loc(s.loc, s.titles, token, stock);
+    let ct = say("#Cstrike_Spec_CT_Score", "Counter-Terrorists :");
+    let t = say("#Cstrike_Spec_Ter_Score", "Terrorists :");
+    let atlas = &mut runtime.font_atlas;
+    let mut width = |text: &str| {
+        let size = atlas.measure_text(ctx, s.vfs, &fonts, "client", "Default", screen_h, text);
+        size.x
+    };
+    let score_width = width(ct_score).max(width(t_score));
+    let bar = TopBar::new(screen, score_width, width(extra));
+    for (rect, text, align) in [
+        (bar.ct_label, ct.as_str(), TextAlignment::East),
+        (bar.t_label, t.as_str(), TextAlignment::East),
+        (bar.ct_value, ct_score, TextAlignment::West),
+        (bar.t_value, t_score, TextAlignment::West),
+        (bar.timer_label, time, TextAlignment::West),
+        (bar.extra, extra, TextAlignment::West),
+    ] {
+        runtime.font_atlas.paint_text(
+            painter,
+            ctx,
+            s.vfs,
+            &fonts,
+            "client",
+            "Default",
+            screen_h,
+            rect,
+            text,
+            amber,
+            VguiTextDrawOpts {
+                align,
+                process_hotkey: false,
+                proportional_scale: false,
+            },
+        );
+    }
+    painter.rect_filled(bar.divider, 0.0, border);
+    let image = bar.timer_image;
+    if let Some(tex) = runtime.ensure_scaled_texture(ctx, s.vfs, "gfx/vgui/timer", image.size()) {
+        let whole = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        painter.image(tex.id(), image, whole, Color32::WHITE);
     }
 }
 
@@ -390,8 +501,6 @@ pub struct SpectatorRenderCtx<'a> {
     pub t_score: i16,
     /// `None` while the bomb is planted: the clock beside the names stays, its text is empty.
     pub round_timer_secs: Option<u32>,
-    pub players: &'a [(u8, String)],
-    pub spec_health: Option<(u8, u8)>,
     /// The watched player (bottom bar).
     pub target: Option<SpectatorTarget>,
     /// Somebody is watched, also a player whose name has not come yet.
@@ -406,15 +515,17 @@ pub struct SpectatorRenderCtx<'a> {
     pub suppress_letterbox: bool,
     /// The little picture, while it is shown.
     pub inset: Option<InsetBox>,
+    /// Nothing lies over the open menu, so it has the keys and the mouse.
+    pub menu_has_keys: bool,
+    /// The scoreboard stays open (`togglescores`).
+    pub scores_open: bool,
 }
 
+#[derive(Default)]
 pub struct SpectatorVguiUi {
+    /// The bottom bar is a menu.
     pub menu_visible: bool,
     pub mode: SpectatorMode,
-    pub target_index: usize,
-    pub settings_popup: bool,
-    pub player_popup: bool,
-    pub view_popup: bool,
     spec_menu_tree: Option<CommandMenuTree>,
     /// Retail `spectcammenu.txt` (view combo entries).
     cam_menu_tree: Option<CommandMenuTree>,
@@ -424,33 +535,26 @@ pub struct SpectatorVguiUi {
     extra_info: String,
     /// The bars are shown.
     open: bool,
+    /// The bars were shown since the program started.
+    shown: bool,
+    /// The empty bars of `help_closed` are shown.
+    left_over: bool,
     /// Mode and player of the last picture.
     watched: Option<(SpectatorMode, u8)>,
     /// `HudState::spectator_updates` and `HudState::hud_resets` at the last picture.
     messages: Option<(u32, u32)>,
+    /// The bars are to be filled with the next picture.
+    refill: bool,
     /// What the bars were filled with last.
     target: Option<SpectatorTarget>,
-}
-
-impl Default for SpectatorVguiUi {
-    fn default() -> Self {
-        Self {
-            menu_visible: false,
-            mode: SpectatorMode::ChaseFree,
-            target_index: 0,
-            settings_popup: false,
-            player_popup: false,
-            view_popup: false,
-            spec_menu_tree: None,
-            cam_menu_tree: None,
-            hinted: false,
-            extra_info: String::new(),
-            open: false,
-            watched: None,
-            messages: None,
-            target: None,
-        }
-    }
+    menu: SpectatorMenu,
+    /// `show` has painted the menu since it opened, and it did so in an earlier opening.
+    menu_shown: bool,
+    menu_known: bool,
+    /// Name and team of the players in the list, until `show` has made its lines.
+    players: Option<Vec<(String, String)>>,
+    /// The bars were filled: the boxes of the menu get their texts.
+    filled: bool,
 }
 
 fn in_a_team(hud: &HudState, local_slot: Option<u8>) -> bool {
@@ -486,6 +590,7 @@ impl SpectatorVguiUi {
     ) {
         self.target = SpectatorTarget::from_hud(hud, names, observed);
         let watching = observed != 0 && self.mode != SpectatorMode::FreeLook;
+        self.filled |= watching;
         if watching && !self.menu_visible && !self.hinted {
             self.hinted = true;
             // `ResetHUD` fills the bars before it takes the texts away (0x10053770).
@@ -495,9 +600,14 @@ impl SpectatorVguiUi {
         }
     }
 
+    /// `SetModes` with the mode there is (client.dll 0x10057ef0), as every movement key does it.
+    pub fn fill_again(&mut self) {
+        self.refill = true;
+    }
+
     /// The watched player and the local player's money (only a player of a team has it) for the
-    /// bars. They are filled by the messages counted in `spectator_updates` and when another
-    /// player or mode comes (client.dll 0x100ab0a0); opening them afterwards empties the name and
+    /// bars. They are filled by the messages counted in `spectator_updates`, by `fill_again` and when
+    /// another player or mode comes (client.dll 0x100ab0a0); opening them afterwards empties the name and
     /// lets the hint come once more (0x100afc30).
     pub fn observe(
         &mut self,
@@ -505,10 +615,11 @@ impl SpectatorVguiUi {
         names: &BTreeMap<u8, String>,
         observed: u8,
         local_slot: Option<u8>,
+        max_clients: u8,
     ) -> (Option<SpectatorTarget>, Option<i32>) {
         let messages = (hud.spectator_updates, hud.hud_resets);
         let before = self.messages.replace(messages).unwrap_or(messages);
-        if before.0 != messages.0 {
+        if std::mem::take(&mut self.refill) || before.0 != messages.0 {
             let reset = before.1 != messages.1;
             self.fill(hud, names, observed, local_slot, reset);
         }
@@ -517,28 +628,79 @@ impl SpectatorVguiUi {
         }
         if !self.open {
             self.open = true;
+            self.shown = true;
             self.hinted = false;
             if let Some(target) = &mut self.target {
                 target.name.clear();
             }
         }
+        if self.menu_visible && (self.filled || !self.menu_shown) {
+            self.players = Some(roster(hud, names, local_slot, max_clients));
+        }
         let money = in_a_team(hud, local_slot).then_some(hud.money);
         (self.target.clone(), money)
     }
 
-    /// `spec_menu`: closing the menu shows the hint again, open or not (client.dll 0x100aa5f0).
-    pub fn show_menu(&mut self, visible: bool, hud: &mut HudState, local_slot: Option<u8>) {
-        self.menu_visible = visible;
-        if !visible {
+    /// `spec_menu`: 0 closes the menu and shows the hint, open or not (client.dll 0x100aa5f0).
+    /// Anything else opens the bars again, without the menu (0x10058340).
+    pub fn spec_menu(&mut self, value: i32, hud: &mut HudState, local_slot: Option<u8>) {
+        self.close_menu();
+        if value == 0 {
             queue_menu_hint(hud, local_slot, hud.clock.unwrap_or(0.0));
+        } else {
+            self.open = false;
+        }
+    }
+
+    /// The duck key closes the open menu (client.dll 0x100b05d0). An open list has the keys to
+    /// itself: there it is a key like any other.
+    pub fn duck_closes(&self) -> bool {
+        self.menu_visible && !self.menu.list_open()
+    }
+
+    /// Another window has the keys: an open list closes, the menu stays.
+    pub fn lost_keys(&mut self) {
+        self.menu.close_list();
+    }
+
+    /// Closes the menu without a hint.
+    pub fn close_menu(&mut self) {
+        self.menu_visible = false;
+        self.menu_shown = false;
+    }
+
+    /// The window of `spec_help` closed: it shows the spectator panel it knows (client.dll
+    /// 0x100ab030). Until the bars were shown for the first time (0x100ab520) that is one nobody
+    /// else uses, so nothing fills it and nothing hides it again, not even `disconnect`.
+    pub fn help_closed(&mut self) {
+        self.left_over |= !self.shown;
+    }
+
+    /// The empty bars that `help_closed` left, over the game and the main menu.
+    pub fn show_left_over(
+        &self,
+        ctx: &egui::Context,
+        runtime: &mut VguiRuntime,
+        s: &SpectatorRenderCtx<'_>,
+    ) {
+        if self.left_over {
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Middle,
+                egui::Id::unique("cs16_spectator_left_over"),
+            ));
+            // The texts of `Spectator.res`.
+            let dark = dark_bars(ctx.content_rect());
+            paint_bars(&painter, ctx, runtime, s, dark, ["", "", "00:00", ""]);
         }
     }
 
     /// The bars are not shown.
     pub fn closed(&mut self) {
+        self.close_menu();
         self.open = false;
         self.watched = None;
         self.messages = None;
+        self.refill = false;
         self.target = None;
     }
 
@@ -575,13 +737,7 @@ impl SpectatorVguiUi {
         let screen_h = screen.height().round().max(480.0) as u32;
         let sy = (screen.height() / 480.0).max(0.5);
 
-        // `CSpectatorGUI`: both bars are 64 units high, cut to whole pixels.
-        let bar_h = (64.0 * screen.height() / 480.0).floor();
-        let top_rect = Rect::from_min_size(screen.min, Vec2::new(screen.width(), bar_h));
-        let bot_rect = Rect::from_min_size(
-            Pos2::new(screen.left(), screen.bottom() - bar_h),
-            Vec2::new(screen.width(), bar_h),
-        );
+        let [top_rect, bot_rect] = dark_bars(screen);
 
         if cvars.get_bool("spec_hud_bars") && !s.sidebar_players.is_empty() {
             let side_top = if s.suppress_letterbox {
@@ -615,16 +771,6 @@ impl SpectatorVguiUi {
             egui::Order::Middle,
             egui::Id::unique("cs16_spectator_letterbox"),
         ));
-        let border_col = scheme_color_or(
-            &runtime.client_scheme,
-            "BorderBright",
-            Color32::from_rgba_unmultiplied(188, 112, 0, 160),
-        );
-        let amber = scheme_color_or(
-            &runtime.client_scheme,
-            "ControlText",
-            Color32::from_rgb(255, 176, 0),
-        );
 
         // The top bar moves aside for the little picture (`0x100affa0`), its texts stay.
         let mut dark_top = top_rect;
@@ -644,45 +790,48 @@ impl SpectatorVguiUi {
                     });
             }
         }
-        painter.rect_filled(dark_top, 0.0, Color32::from_black_alpha(196));
-        painter.rect_filled(bot_rect, 0.0, Color32::from_black_alpha(196));
-
-        let client_fonts = runtime.client_scheme.fonts.clone();
-        let loc_lbl = |token: &str, fb: &str| -> String { spec_loc(s.loc, s.titles, token, fb) };
-
-        let ct_text = loc_lbl("#Cstrike_Spec_CT_Score", "Counter-Terrorists :");
-        let t_text = loc_lbl("#Cstrike_Spec_Ter_Score", "Terrorists :");
         let (ct_score, t_score) = (s.ct_score.to_string(), s.t_score.to_string());
         // `client.dll` `0x10035090`: no time while the round timer is hidden.
-        let timer_text = s.round_timer_secs.map_or(String::new(), |left| {
+        let time = s.round_timer_secs.map_or(String::new(), |left| {
             format!("{}:{:02}", left / 60, left % 60)
         });
         self.update_extra_info(s);
-        let extra_text = self.extra_info.clone();
-        let mut width = |text: &str| {
-            runtime
-                .font_atlas
-                .measure_text(
-                    ctx,
-                    s.vfs,
-                    &client_fonts,
-                    "client",
-                    "Default",
-                    screen_h,
-                    text,
-                )
-                .x
-        };
-        let score_width = width(&ct_score).max(width(&t_score));
-        let bar = TopBar::new(screen, score_width, width(&extra_text));
-        for (rect, text, align) in [
-            (bar.ct_label, &ct_text, TextAlignment::East),
-            (bar.t_label, &t_text, TextAlignment::East),
-            (bar.ct_value, &ct_score, TextAlignment::West),
-            (bar.t_value, &t_score, TextAlignment::West),
-            (bar.timer_label, &timer_text, TextAlignment::West),
-            (bar.extra, &extra_text, TextAlignment::West),
-        ] {
+        let values = [&ct_score, &t_score, &time, &self.extra_info].map(String::as_str);
+        paint_bars(&painter, ctx, runtime, s, [dark_top, bot_rect], values);
+
+        self.fill_menu(s);
+        if self.menu_visible {
+            let marked = |command: &str| match command.split_whitespace().next() {
+                Some("spec_mode") => cvars.get_i32("spec_pip") > 0,
+                Some("togglescores") => s.scores_open,
+                Some(name) => cvars.get_f32(&format!("{name}_internal")) > 0.0,
+                None => false,
+            };
+            let keys = s.menu_has_keys;
+            let menu = &mut self.menu;
+            let commands = menu.show(ctx, runtime, s.vfs, &painter, screen, keys, &marked);
+            for command in commands {
+                actions.extend(cvars.execute_script(&command));
+            }
+            return actions;
+        }
+
+        // `bottombarblank`: the bar stays empty except for the `playerlabel` (`c-175`, 350 x 26) in
+        // the team colour. The free camera watches nobody.
+        let target = (self.mode != SpectatorMode::FreeLook)
+            .then_some(s.target.as_ref())
+            .flatten();
+        let label = spectator_bottom_label(s.loc, target);
+        if !label.is_empty() {
+            let client_fonts = runtime.client_scheme.fonts.clone();
+            let prop = |units: f32| (units * screen.height() / 480.0).floor();
+            let lbl_rect = Rect::from_min_size(
+                Pos2::new(
+                    (screen.center().x).floor() - prop(175.0),
+                    screen.top() + prop(441.0),
+                ),
+                Vec2::new(prop(350.0), prop(26.0)),
+            );
             runtime.font_atlas.paint_text(
                 &painter,
                 ctx,
@@ -691,473 +840,50 @@ impl SpectatorVguiUi {
                 "client",
                 "Default",
                 screen_h,
-                rect,
-                text,
-                amber,
+                lbl_rect,
+                &label,
+                team_color(target.map(|t| t.team_id)),
                 VguiTextDrawOpts {
-                    align,
+                    align: TextAlignment::Center,
                     process_hotkey: false,
                     proportional_scale: false,
                 },
             );
         }
-        painter.rect_filled(bar.divider, 0.0, border_col);
-        let image = bar.timer_image;
-        if let Some(tex) = runtime.ensure_scaled_texture(ctx, s.vfs, "gfx/vgui/timer", image.size())
-        {
-            painter.image(
-                tex.id(),
-                image,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
-        }
-
-        if !self.menu_visible {
-            // `bottombarblank`: the bar stays empty except for the `playerlabel` (`c-175`, 350 x 26)
-            // in the team colour. The free camera watches nobody.
-            let target = (self.mode != SpectatorMode::FreeLook)
-                .then_some(s.target.as_ref())
-                .flatten();
-            let label = spectator_bottom_label(s.loc, target);
-            if !label.is_empty() {
-                let prop = |units: f32| (units * screen.height() / 480.0).floor();
-                let lbl_rect = Rect::from_min_size(
-                    Pos2::new(
-                        (screen.center().x).floor() - prop(175.0),
-                        screen.top() + prop(441.0),
-                    ),
-                    Vec2::new(prop(350.0), prop(26.0)),
-                );
-                let color = match target.map(|t| t.team_id) {
-                    Some(1) => Color32::from_rgb(255, 64, 64),
-                    Some(2) => Color32::from_rgb(153, 204, 255),
-                    Some(3) => Color32::from_rgb(255, 178, 0),
-                    Some(4) => Color32::from_rgb(153, 255, 153),
-                    _ => Color32::from_rgb(204, 204, 204),
-                };
-                runtime.font_atlas.paint_text(
-                    &painter,
-                    ctx,
-                    s.vfs,
-                    &client_fonts,
-                    "client",
-                    "Default",
-                    screen_h,
-                    lbl_rect,
-                    &label,
-                    color,
-                    VguiTextDrawOpts {
-                        align: TextAlignment::Center,
-                        process_hotkey: false,
-                        proportional_scale: false,
-                    },
-                );
-            }
-            let toggle_hit = ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Middle,
-                egui::Id::unique("cs16_spec_bot_hit"),
-            ));
-            let _ = toggle_hit;
-            egui::Area::new(egui::Id::unique("cs16_spectator_bottom_toggle"))
-                .order(egui::Order::Middle)
-                .fixed_pos(bot_rect.min)
-                .show_sized(ctx, bot_rect.size(), |ui| {
-                    let (_, resp) = ui.allocate_exact_size(bot_rect.size(), egui::Sense::click());
-                    if resp.clicked() {
-                        self.menu_visible = true;
-                    }
-                });
-            return actions;
-        }
-
-        let sx = (screen.width() / 640.0).max(0.5);
-        let bottom_doc = runtime.doc("resource/UI/BottomSpectator.res").cloned();
-        let bot_rect_of = |field: &str, fb: Rect| -> Rect {
-            if let Some(ref doc) = bottom_doc
-                && let Some(spec) = doc.find(field)
-            {
-                let x = spec
-                    .xpos
-                    .resolve_pos(bot_rect.left(), bot_rect.width(), sx.min(sy));
-                let y = bot_rect.top()
-                    + match spec.ypos {
-                        cs_assets::vgui_res::VguiCoord::Abs(v) => v * sy,
-                        other => other.resolve_pos(0.0, bot_rect.height(), sy),
-                    };
-                let w = spec
-                    .wide
-                    .resolve_size(x - bot_rect.left(), bot_rect.width(), sx);
-                let h = spec.tall.resolve_size(0.0, bot_rect.height(), sy);
-                return Rect::from_min_size(Pos2::new(x, y), Vec2::new(w.max(18.0), h.max(18.0)));
-            }
-            fb
-        };
-
-        let r_settings = bot_rect_of(
-            "settingscombo",
-            Rect::from_min_size(
-                Pos2::new(bot_rect.left() + 8.0, bot_rect.top() + 20.0),
-                Vec2::new(135.0, 22.0),
-            ),
-        );
-        let r_prev = bot_rect_of(
-            "playerprev",
-            Rect::from_min_size(
-                Pos2::new(bot_rect.center().x - 175.0, bot_rect.top() + 20.0),
-                Vec2::new(22.0, 22.0),
-            ),
-        );
-        let r_player = bot_rect_of(
-            "playercombo",
-            Rect::from_min_size(
-                Pos2::new(bot_rect.center().x - 150.0, bot_rect.top() + 20.0),
-                Vec2::new(300.0, 22.0),
-            ),
-        );
-        let r_next = bot_rect_of(
-            "playernext",
-            Rect::from_min_size(
-                Pos2::new(bot_rect.center().x + 155.0, bot_rect.top() + 20.0),
-                Vec2::new(22.0, 22.0),
-            ),
-        );
-        let r_view = bot_rect_of(
-            "viewcombo",
-            Rect::from_min_size(
-                Pos2::new(bot_rect.right() - 144.0, bot_rect.top() + 20.0),
-                Vec2::new(135.0, 22.0),
-            ),
-        );
-
-        let view_label = loc_lbl(self.mode.obs_token(), self.mode.label());
-        let target_label = if s.players.is_empty() {
-            "Spectating".to_string()
-        } else {
-            let idx = self.target_index.min(s.players.len() - 1);
-            let (slot, name) = &s.players[idx];
-            if let Some((hp, tgt)) = s.spec_health
-                && (tgt == 0 || tgt == *slot)
-            {
-                format!("{name} ({hp})")
-            } else {
-                name.clone()
-            }
-        };
-
-        egui::Area::new(egui::Id::unique("cs16_spectator_bottom_controls"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(bot_rect.min)
-            .show_sized(ctx, bot_rect.size(), |ui| {
-                ui.set_min_size(bot_rect.size());
-                let opt_label = loc_lbl("#Valve_Settings", "Options");
-                if runtime
-                    .draw_client_button(
-                        ui,
-                        ctx,
-                        s.vfs,
-                        "spec_settings_btn",
-                        r_settings,
-                        &opt_label,
-                        false,
-                        true,
-                        self.settings_popup,
-                        "DefaultSmall",
-                        TextAlignment::Center,
-                        screen_h,
-                    )
-                    .clicked()
-                {
-                    self.settings_popup = !self.settings_popup;
-                    self.player_popup = false;
-                    self.view_popup = false;
-                }
-                if runtime
-                    .draw_client_button(
-                        ui,
-                        ctx,
-                        s.vfs,
-                        "spec_prev_btn",
-                        r_prev,
-                        "<",
-                        false,
-                        !s.players.is_empty(),
-                        false,
-                        "DefaultSmall",
-                        TextAlignment::Center,
-                        screen_h,
-                    )
-                    .clicked()
-                    && !s.players.is_empty()
-                {
-                    self.target_index = (self.target_index + s.players.len() - 1) % s.players.len();
-                    actions.push(EngineAction::Forward(vec!["spec_prev".into()]));
-                }
-                if runtime
-                    .draw_client_button(
-                        ui,
-                        ctx,
-                        s.vfs,
-                        "spec_player_btn",
-                        r_player,
-                        &target_label,
-                        false,
-                        !s.players.is_empty(),
-                        self.player_popup,
-                        "DefaultSmall",
-                        TextAlignment::Center,
-                        screen_h,
-                    )
-                    .clicked()
-                    && !s.players.is_empty()
-                {
-                    self.player_popup = !self.player_popup;
-                    self.settings_popup = false;
-                    self.view_popup = false;
-                }
-                if runtime
-                    .draw_client_button(
-                        ui,
-                        ctx,
-                        s.vfs,
-                        "spec_next_btn",
-                        r_next,
-                        ">",
-                        false,
-                        !s.players.is_empty(),
-                        false,
-                        "DefaultSmall",
-                        TextAlignment::Center,
-                        screen_h,
-                    )
-                    .clicked()
-                    && !s.players.is_empty()
-                {
-                    self.target_index = (self.target_index + 1) % s.players.len();
-                    actions.push(EngineAction::Forward(vec!["spec_next".into()]));
-                }
-                if runtime
-                    .draw_client_button(
-                        ui,
-                        ctx,
-                        s.vfs,
-                        "spec_view_btn",
-                        r_view,
-                        &view_label,
-                        false,
-                        true,
-                        self.view_popup,
-                        "DefaultSmall",
-                        TextAlignment::Center,
-                        screen_h,
-                    )
-                    .clicked()
-                {
-                    self.view_popup = !self.view_popup;
-                    self.settings_popup = false;
-                    self.player_popup = false;
-                }
-            });
-
-        if self.settings_popup {
-            let popup_pos = Pos2::new(r_settings.left(), bot_rect.top() - 180.0);
-            egui::Area::new(egui::Id::unique("cs16_spec_settings_popup"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(popup_pos)
-                .show_sized(ctx, Vec2::splat(180.0), |ui| {
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 227))
-                        .stroke(Stroke::new(1.0, border_col))
-                        .inner_margin(egui::Margin::same(4))
-                        .show(ui, |ui| {
-                            if let Some(ref tree) = self.spec_menu_tree {
-                                let entries = flatten_spec_items(&tree.items);
-                                for (idx, item) in entries.iter().enumerate() {
-                                    let lbl = loc_lbl(&item.label, &item.label);
-                                    let checked = item.is_toggle
-                                        && cvars.get_bool(toggled_cvar(&item.command));
-                                    let show_lbl = if checked { format!("[x] {lbl}") } else { lbl };
-                                    let (rr, _) = ui.allocate_exact_size(
-                                        Vec2::new(190.0, 20.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    if runtime
-                                        .draw_client_button(
-                                            ui,
-                                            ctx,
-                                            s.vfs,
-                                            &format!("spec_opt_{idx}"),
-                                            rr,
-                                            &show_lbl,
-                                            false,
-                                            true,
-                                            checked,
-                                            "DefaultSmall",
-                                            TextAlignment::West,
-                                            screen_h,
-                                        )
-                                        .clicked()
-                                    {
-                                        if item.command == "spec_menu 0" {
-                                            self.settings_popup = false;
-                                        } else if item.is_toggle
-                                            && !item.command.starts_with("spec_draw")
-                                        {
-                                            let cvar = toggled_cvar(&item.command);
-                                            let next = !cvars.get_bool(cvar);
-                                            cvars.set(cvar, if next { "1" } else { "0" });
-                                        } else {
-                                            actions.extend(cvars.execute_script(&item.command));
-                                        }
-                                    }
-                                }
-                            } else {
-                                for (idx, (name, lbl)) in [
-                                    ("spec_autodirector_internal", "Auto Director"),
-                                    ("spec_drawnames", "Player Names"),
-                                    ("spec_drawcone", "Overview View Cones"),
-                                    ("spec_drawstatus", "Status Bar"),
-                                    ("cl_observercrosshair", "Observer Crosshair"),
-                                ]
-                                .iter()
-                                .enumerate()
-                                {
-                                    let cvar = toggled_cvar(name);
-                                    let on = cvars.get_bool(cvar);
-                                    let (rr, _) = ui.allocate_exact_size(
-                                        Vec2::new(190.0, 20.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    if runtime
-                                        .draw_client_button(
-                                            ui,
-                                            ctx,
-                                            s.vfs,
-                                            &format!("spec_fb_{idx}"),
-                                            rr,
-                                            &format!("{} {lbl}", if on { "[x]" } else { "[ ]" }),
-                                            false,
-                                            true,
-                                            on,
-                                            "DefaultSmall",
-                                            TextAlignment::West,
-                                            screen_h,
-                                        )
-                                        .clicked()
-                                    {
-                                        if name.starts_with("spec_draw") {
-                                            actions.extend(cvars.execute_script(name));
-                                        } else {
-                                            cvars.set(cvar, if on { "0" } else { "1" });
-                                        }
-                                    }
-                                }
-                            }
-                        });
-                });
-        }
-
-        if self.view_popup {
-            let popup_pos = Pos2::new(r_view.left(), bot_rect.top() - 148.0);
-            egui::Area::new(egui::Id::unique("cs16_spec_view_popup"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(popup_pos)
-                .show_sized(ctx, Vec2::new(180.0, 148.0), |ui| {
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 227))
-                        .stroke(Stroke::new(1.0, border_col))
-                        .inner_margin(egui::Margin::same(4))
-                        .show(ui, |ui| {
-                            let entries: Vec<(String, SpectatorMode)> = match &self.cam_menu_tree {
-                                Some(tree) if !cam_menu_modes(tree).is_empty() => {
-                                    cam_menu_modes(tree)
-                                        .into_iter()
-                                        .map(|(tok, m)| (loc_lbl(&tok, m.label()), m))
-                                        .collect()
-                                }
-                                _ => SpectatorMode::ALL
-                                    .iter()
-                                    .map(|(m, l)| (loc_lbl(m.obs_token(), l), *m))
-                                    .collect(),
-                            };
-                            for (label, m) in entries.iter().map(|(l, m)| (l.as_str(), *m)) {
-                                let (rr, _) = ui.allocate_exact_size(
-                                    Vec2::new(r_view.width().max(145.0), 20.0),
-                                    egui::Sense::hover(),
-                                );
-                                if runtime
-                                    .draw_client_button(
-                                        ui,
-                                        ctx,
-                                        s.vfs,
-                                        &format!("spec_mode_{}", m as i32),
-                                        rr,
-                                        label,
-                                        false,
-                                        true,
-                                        self.mode == m,
-                                        "DefaultSmall",
-                                        TextAlignment::West,
-                                        screen_h,
-                                    )
-                                    .clicked()
-                                {
-                                    self.mode = m;
-                                    self.view_popup = false;
-                                    actions
-                                        .push(EngineAction::SpecMode(vec![(m as i32).to_string()]));
-                                }
-                            }
-                        });
-                });
-        }
-
-        if self.player_popup && !s.players.is_empty() {
-            let h_pop = (s.players.len().min(12) as f32 * 22.0 + 10.0).max(32.0);
-            egui::Area::new(egui::Id::unique("cs16_spec_player_popup"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(Pos2::new(r_player.left(), bot_rect.top() - h_pop))
-                .show_sized(
-                    ctx,
-                    Vec2::new(r_player.width().max(200.0) + 10.0, h_pop),
-                    |ui| {
-                        egui::Frame::NONE
-                            .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 227))
-                            .stroke(Stroke::new(1.0, border_col))
-                            .inner_margin(egui::Margin::same(4))
-                            .show(ui, |ui| {
-                                for (i, (_, name)) in s.players.iter().enumerate() {
-                                    let (rr, _) = ui.allocate_exact_size(
-                                        Vec2::new(r_player.width().max(200.0), 20.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    if runtime
-                                        .draw_client_button(
-                                            ui,
-                                            ctx,
-                                            s.vfs,
-                                            &format!("spec_pl_{i}"),
-                                            rr,
-                                            name,
-                                            false,
-                                            true,
-                                            self.target_index == i,
-                                            "DefaultSmall",
-                                            TextAlignment::West,
-                                            screen_h,
-                                        )
-                                        .clicked()
-                                    {
-                                        self.target_index = i;
-                                        self.player_popup = false;
-                                    }
-                                }
-                            });
-                    },
-                );
-        }
-
         actions
+    }
+
+    /// Gives the menu what `observe` found and opens it.
+    fn fill_menu(&mut self, s: &SpectatorRenderCtx<'_>) {
+        let say = |token: &str| spec_loc(s.loc, s.titles, token, token);
+        if std::mem::take(&mut self.filled) {
+            let label = spectator_bottom_label(s.loc, self.target.as_ref());
+            let color = team_color(self.target.as_ref().map(|t| t.team_id));
+            self.menu.set_text(Control::Player, &label, Some(color));
+            let mode = spec_loc(s.loc, s.titles, self.mode.obs_token(), self.mode.label());
+            self.menu.set_text(Control::View, &mode, None);
+        }
+        if let Some(players) = self.players.take() {
+            let entries = roster_entries(s.loc, &players);
+            self.menu.set_entries(Control::Player, entries);
+        }
+        if !self.menu_visible || std::mem::replace(&mut self.menu_shown, true) {
+            return;
+        }
+        for (of, tree) in [
+            (Control::View, &self.cam_menu_tree),
+            (Control::Settings, &self.spec_menu_tree),
+        ] {
+            let items = tree.as_ref().map_or(&[][..], |t| &t.items);
+            self.menu.set_entries(of, Entry::from_menu(items, &say));
+        }
+        let title = spec_loc(s.loc, s.titles, "#SPECT_OPTIONS", "Options");
+        self.menu.set_text(Control::Settings, &title, None);
+        // The first opening gives the controls the colours of the scheme.
+        if !std::mem::replace(&mut self.menu_known, true) {
+            self.menu.set_color(Control::Player, None);
+        }
+        self.menu.open();
     }
 }
 
@@ -1383,43 +1109,6 @@ fn draw_spec_hud_bars(
     draw_team_column(&t, screen.right() - card_w - margin_x, false);
 }
 
-struct FlatSpecItem {
-    label: String,
-    command: String,
-    is_toggle: bool,
-}
-
-/// The cvar behind a check item: `spec_autodirector` and the `spec_draw` items are commands that
-/// toggle another one.
-fn toggled_cvar(command: &str) -> &str {
-    match command {
-        "spec_autodirector" => "spec_autodirector_internal",
-        "spec_drawnames" => "spec_drawnames_internal",
-        "spec_drawcone" => "spec_drawcone_internal",
-        "spec_drawstatus" => "spec_drawstatus_internal",
-        other => other,
-    }
-}
-
-fn flatten_spec_items(items: &[CommandMenuItem]) -> Vec<FlatSpecItem> {
-    let mut out = Vec::new();
-    for it in items {
-        match &it.action {
-            CommandMenuAction::Command(cmd) => {
-                out.push(FlatSpecItem {
-                    label: it.label.clone(),
-                    command: cmd.clone(),
-                    is_toggle: it.toggle_default.is_some(),
-                });
-            }
-            CommandMenuAction::Submenu(sub) => {
-                out.extend(flatten_spec_items(sub));
-            }
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -1473,24 +1162,179 @@ mod tests {
     #[test]
     fn gap_177_view_combo_entries_come_from_spectcammenu_in_file_order() {
         let tree = CommandMenuTree::parse(SPECTCAMMENU);
-        let modes = cam_menu_modes(&tree);
+        let entries = Entry::from_menu(&tree.items, &str::to_string);
+        let lines: Vec<_> = entries
+            .iter()
+            .map(|e| (e.text.as_str(), e.command.as_str()))
+            .collect();
         assert_eq!(
-            modes,
-            vec![
-                ("#Spec_Mode6".to_string(), SpectatorMode::MapOverviewChase),
-                ("#Spec_Mode5".to_string(), SpectatorMode::MapOverviewFree),
-                ("#Spec_Mode4".to_string(), SpectatorMode::FirstPerson),
-                ("#Spec_Mode3".to_string(), SpectatorMode::FreeLook),
-                ("#Spec_Mode2".to_string(), SpectatorMode::ChaseFree),
-                ("#Spec_Mode1".to_string(), SpectatorMode::ChaseLocked),
+            lines,
+            [
+                ("#Spec_Mode6", "spec_mode 6"),
+                ("#Spec_Mode5", "spec_mode 5"),
+                ("#Spec_Mode4", "spec_mode 4"),
+                ("#Spec_Mode3", "spec_mode 3"),
+                ("#Spec_Mode2", "spec_mode 2"),
+                ("#Spec_Mode1", "spec_mode 1"),
             ]
         );
-        // The settings menu (`spectatormenu.txt`) has no `spec_mode N` entry that is a camera mode.
-        let settings = CommandMenuTree::parse(
-            r##""6" "#Valve_Close" "spec_menu 0"
-"3" "#Valve_PIP" "spec_mode -1 -1""##,
+    }
+
+    fn score(team: &str, attrib: u8) -> cs_clientcore::hud::PlayerScore {
+        cs_clientcore::hud::PlayerScore {
+            team: team.into(),
+            attrib,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_player_list_has_the_living_but_not_oneself_nor_the_last_slot() {
+        let mut hud = HudState::default();
+        for (slot, team, attrib) in [
+            (1, "SPECTATOR", 0),
+            (2, "CT", 0),
+            (3, "TERRORIST", 1),
+            (4, "TERRORIST", 0),
+            (6, "CT", 0),
+        ] {
+            hud.players.insert(slot, score(team, attrib));
+        }
+        let names = ["me", "Ann", "Dead", "Bob; \"quit\"", "", "Last"];
+        let names = (0..).zip(names.map(String::from)).collect();
+        let list = roster(&hud, &names, Some(0), 6);
+        let entries = roster_entries(None, &list);
+        let lines: Vec<_> = entries
+            .iter()
+            .map(|e| (e.text.as_str(), e.command.as_str()))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                ("Ann (CT)", "follow \"Ann\""),
+                ("Bob; \"quit\" (TERRORIST)", "follow \"Bob; quit\""),
+            ]
         );
-        assert!(cam_menu_modes(&settings).is_empty());
+        assert_eq!(roster(&hud, &names, Some(0), 7).len(), 3);
+        // The words of the game's language.
+        let loc = loc_from(
+            "\"lang\"
+{
+\"Tokens\"
+{
+\"Spec_PlayerItem_Team\"	\"%s1 [%s2]\"
+\"CT\"	\"Counter\"
+}
+}
+",
+        );
+        assert_eq!(roster_entries(Some(&loc), &list)[0].text, "Ann [Counter]");
+    }
+
+    /// Frames of the bars with keys and letters, on a screen of 1280x800.
+    fn frame(
+        ui: &mut SpectatorVguiUi,
+        ctx: &egui::Context,
+        s: &SpectatorRenderCtx<'_>,
+        events: Vec<egui::Event>,
+    ) -> Vec<EngineAction> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            events,
+            ..Default::default()
+        };
+        let mut cvars = CVarRegistry::new_with_defaults();
+        cvars.set_forward_unknown(true);
+        let mut actions = Vec::new();
+        let mut out = ctx.run_ui(input, |egui| {
+            let mut runtime = VguiRuntime::default();
+            actions.extend(ui.show(egui.ctx(), &mut runtime, &mut cvars, s));
+        });
+        out.textures_delta.clear();
+        actions
+    }
+
+    fn tap(key: egui::Key) -> Vec<egui::Event> {
+        [true, false]
+            .map(|pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .to_vec()
+    }
+
+    #[test]
+    fn the_open_menu_follows_the_watched_player_and_sends_the_picked_one() {
+        let mut ui = SpectatorVguiUi {
+            mode: SpectatorMode::ChaseFree,
+            ..Default::default()
+        };
+        let mut hud = HudState::default();
+        hud.players.insert(2, score("CT", 0));
+        hud.players.insert(3, score("TERRORIST", 0));
+        hud.spec_health = Some((100, 2));
+        let names = ["me", "Ann", "Bob"].map(String::from);
+        let names = (0..).zip(names).collect();
+        let ctx = egui::Context::default();
+        let step = |ui: &mut SpectatorVguiUi, hud: &mut HudState, watched, keys, events| {
+            hud.spectator_updates += 1;
+            let (target, money) = ui.observe(hud, &names, watched, Some(0), 32);
+            let s = SpectatorRenderCtx {
+                target,
+                money,
+                watched: true,
+                menu_has_keys: keys,
+                ..Default::default()
+            };
+            frame(ui, &ctx, &s, events)
+        };
+        step(&mut ui, &mut hud, 2, true, vec![]);
+        step(&mut ui, &mut hud, 2, true, vec![]);
+        assert_eq!(ui.menu.text(Control::Player), "Ann (100)");
+        assert_eq!(ui.menu.text(Control::View), "Free Chase Cam");
+        assert!(!ui.duck_closes());
+
+        // Without the menu, or below another window, the keys do nothing.
+        assert!(step(&mut ui, &mut hud, 2, true, tap(egui::Key::Enter)).is_empty());
+        ui.menu_visible = true;
+        step(&mut ui, &mut hud, 2, false, tap(egui::Key::Enter));
+        assert!(ui.duck_closes());
+
+        // An open list keeps the duck key to itself.
+        step(&mut ui, &mut hud, 2, true, tap(egui::Key::Enter));
+        assert!(ui.menu_visible && !ui.duck_closes());
+        step(&mut ui, &mut hud, 2, true, tap(egui::Key::ArrowDown));
+        step(&mut ui, &mut hud, 2, true, tap(egui::Key::ArrowDown));
+        let sent = step(&mut ui, &mut hud, 2, true, tap(egui::Key::Enter));
+        assert_eq!(
+            sent,
+            [EngineAction::Forward(vec!["follow".into(), "Bob".into()])]
+        );
+
+        // Another player and another health arrive while it is open.
+        hud.spec_health = Some((37, 3));
+        step(&mut ui, &mut hud, 3, true, vec![]);
+        step(&mut ui, &mut hud, 3, true, vec![]);
+        assert_eq!(ui.menu.text(Control::Player), "Bob (37)");
+        // A key asks for the same without a message.
+        for (asks, label) in [(false, "Bob (37)"), (true, "Bob (36)")] {
+            hud.spec_health = Some((36, 3));
+            hud.spectator_updates -= 1;
+            if asks {
+                ui.fill_again();
+            }
+            step(&mut ui, &mut hud, 3, true, vec![]);
+            assert_eq!(ui.menu.text(Control::Player), label);
+        }
+        // The free camera fills nothing.
+        ui.mode = SpectatorMode::FreeLook;
+        hud.spec_health = Some((5, 3));
+        step(&mut ui, &mut hud, 3, true, vec![]);
+        assert_eq!(ui.menu.text(Control::Player), "Bob (36)");
+        assert!(ui.menu_visible);
     }
 
     #[test]
@@ -1580,7 +1424,7 @@ mod tests {
         let mut hud = HudState::default();
         let mut names = BTreeMap::from([(0, "me".to_string())]);
         let label = |ui: &mut SpectatorVguiUi, hud: &mut HudState, names: &_, observed| {
-            let (target, _) = ui.observe(hud, names, observed, Some(0));
+            let (target, _) = ui.observe(hud, names, observed, Some(0), 32);
             spectator_bottom_label(None, target.as_ref())
         };
         hud.spectator_updates = 3;
@@ -1609,25 +1453,51 @@ mod tests {
     }
 
     #[test]
+    fn the_help_window_leaves_empty_bars_until_the_own_ones_were_shown_once() {
+        let ctx = egui::Context::default();
+        let mut runtime = VguiRuntime::default();
+        let mut painted = |ui: &SpectatorVguiUi| {
+            ctx.begin_pass(egui::RawInput::default());
+            ui.show_left_over(&ctx, &mut runtime, &SpectatorRenderCtx::default());
+            let mut picture = ctx.end_pass();
+            picture.textures_delta.clear();
+            !picture.shapes.is_empty()
+        };
+        let (mut hud, names) = (HudState::default(), BTreeMap::new());
+
+        let mut player = SpectatorVguiUi::default();
+        assert!(!painted(&player));
+        player.help_closed();
+        assert!(painted(&player));
+        // Nothing takes them away: not `spec_menu 0`, not death, not a new life.
+        player.spec_menu(0, &mut hud, Some(0));
+        player.observe(&mut hud, &names, 1, Some(0), 32);
+        player.closed();
+        assert!(painted(&player));
+
+        let mut spectator = SpectatorVguiUi::default();
+        spectator.observe(&mut hud, &names, 1, Some(0), 32);
+        spectator.closed();
+        spectator.help_closed();
+        assert!(!painted(&spectator));
+    }
+
+    #[test]
     fn the_menu_hint_comes_when_the_bars_are_filled_and_not_for_players_of_a_team() {
-        use cs_clientcore::hud::PlayerScore;
         let mut ui = SpectatorVguiUi::default();
         let mut hud = HudState {
             money: 800,
             message_time: 7.0,
             ..HudState::default()
         };
-        let team = |name: &str| PlayerScore {
-            team: name.into(),
-            ..PlayerScore::default()
-        };
+        let team = |name: &str| score(name, 0);
         hud.players.insert(1, team("CT"));
         hud.players.insert(2, team("TERRORIST"));
         hud.spec_health = Some((55, 2));
         let names = BTreeMap::from([(0, "me".to_string()), (1, "feel".to_string())]);
         let observe = |ui: &mut SpectatorVguiUi, hud: &mut HudState, slot| {
             hud.spectator_updates += 1;
-            let out = ui.observe(hud, &names, slot, Some(0));
+            let out = ui.observe(hud, &names, slot, Some(0), 32);
             (out, hud.hud_texts.len())
         };
         let feel = SpectatorTarget {
@@ -1639,7 +1509,7 @@ mod tests {
         observe(&mut ui, &mut hud, 2);
         let seen = observe(&mut ui, &mut hud, 2);
         assert_eq!(seen, ((Some(feel.clone()), Some(800)), 0));
-        ui.show_menu(false, &mut hud, Some(0));
+        ui.spec_menu(0, &mut hud, Some(0));
         assert!(hud.hud_texts.is_empty());
         ui.closed();
         hud.players.insert(1, team("SPECTATOR"));
@@ -1662,12 +1532,32 @@ mod tests {
         hud.hud_resets += 1;
         assert_eq!(observe(&mut ui, &mut hud, 3).1, 0);
         assert_eq!(observe(&mut ui, &mut hud, 3).1, 0);
-        // The open menu needs no hint.
-        ui.closed();
-        ui.show_menu(true, &mut hud, Some(0));
-        assert_eq!(observe(&mut ui, &mut hud, 2).1, 0);
-        ui.show_menu(false, &mut hud, Some(0));
-        assert_eq!(hud.hud_texts.len(), 1);
+        // `spec_menu 1` opens the bars again and not the menu: the name goes and the hint comes
+        // with the next message.
+        ui.menu_visible = true;
+        ui.spec_menu(1, &mut hud, Some(0));
+        assert!(!ui.menu_visible);
+        let ((target, _), hints) = observe(&mut ui, &mut hud, 2);
+        assert_eq!(
+            (spectator_bottom_label(None, target.as_ref()), hints),
+            (String::new(), 0)
+        );
+        assert_eq!(observe(&mut ui, &mut hud, 2).1, 1);
+        // `spec_menu 0` closes the menu and shows the hint, also when it was closed.
+        for open in [true, false] {
+            hud.hud_texts.clear();
+            ui.menu_visible = open;
+            ui.spec_menu(0, &mut hud, Some(0));
+            assert!(!ui.menu_visible);
+            assert_eq!(hud.hud_texts.len(), 1);
+        }
+        // The duck key closes it without one, and so does another window.
+        for close in [SpectatorVguiUi::close_menu, SpectatorVguiUi::closed] {
+            hud.hud_texts.clear();
+            ui.menu_visible = true;
+            close(&mut ui);
+            assert!(!ui.menu_visible && hud.hud_texts.is_empty());
+        }
     }
 
     /// The filled rectangles of a frame, in points.

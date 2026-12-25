@@ -22,6 +22,7 @@ pub mod pitch_drift;
 pub mod render;
 pub mod resource_files;
 pub mod spectator_inset;
+pub mod spectator_keys;
 pub mod ui;
 pub mod view;
 pub mod view_effects;

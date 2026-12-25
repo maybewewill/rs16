@@ -11,6 +11,7 @@ use glam::{Mat4, Vec3, Vec4};
 
 use crate::camera::Camera;
 use crate::render::scene::angle_vectors;
+use crate::spectator_keys::SpecKey;
 
 /// Half the side of an icon, in world units.
 const ICON_HALF: f32 = 64.0;
@@ -113,37 +114,35 @@ impl MapCamera {
         }
     }
 
-    /// The movement keys (`0x10057070`, `0x100572b0`): a key pressed in the free map sets the
-    /// step, and letting go of either key of the pair ends it.
-    fn keys(&mut self, held: MapKeys, free_map: bool) {
+    /// A key that `SpecKeys` let through goes down in the free map (`0x10057070`).
+    pub fn press(&mut self, key: SpecKey) {
+        match key {
+            SpecKey::Forward => self.zoom_step = 0.01,
+            SpecKey::Back => self.zoom_step = -0.01,
+            SpecKey::MoveLeft => self.side_step = -12.0,
+            SpecKey::MoveRight => self.side_step = 12.0,
+            _ => {}
+        }
+    }
+
+    /// Letting go of either key of a pair ends its step (`0x100572b0`).
+    fn releases(&mut self, held: MapKeys) {
         let was = std::mem::replace(&mut self.held, held);
-        if (was.forward && !held.forward) || (was.back && !held.back) {
+        let ends = |was: [bool; 2], held: [bool; 2]| {
+            held == [false; 2] || (was[0] && !held[0]) || (was[1] && !held[1])
+        };
+        if ends([was.forward, was.back], [held.forward, held.back]) {
             self.zoom_step = 0.0;
         }
-        if (was.left && !held.left) || (was.right && !held.right) {
+        if ends([was.left, was.right], [held.left, held.right]) {
             self.side_step = 0.0;
-        }
-        if !free_map {
-            return;
-        }
-        if held.forward && !was.forward {
-            self.zoom_step = 0.01;
-        }
-        if held.back && !was.back {
-            self.zoom_step = -0.01;
-        }
-        if held.left && !was.left {
-            self.side_step = -12.0;
-        }
-        if held.right && !was.right {
-            self.side_step = 12.0;
         }
     }
 
     /// One picture (`CHudSpectator::Draw`, `0x100552d0`) in observer mode `mode`, for a view that
     /// looks along `yaw`.
     pub fn frame(&mut self, held: MapKeys, mode: i32, yaw: f32, frametime: f32) {
-        self.keys(held, mode == 5);
+        self.releases(held);
         let steps = if frametime.is_finite() {
             frametime.clamp(0.0, 0.25) * STEPS_PER_SECOND
         } else {
@@ -764,6 +763,10 @@ mod tests {
             right: true,
             ..none
         };
+        // A key held without a press the original listens to does nothing.
+        camera.frame(forward, 5, 90.0, 0.01);
+        assert_eq!(camera.zoom, 1.5);
+        camera.press(SpecKey::Forward);
         for _ in 0..10 {
             camera.frame(forward, 5, 90.0, 0.01);
         }
@@ -773,6 +776,7 @@ mod tests {
         }
         assert_eq!(camera.zoom, 3.0);
         camera.frame(none, 5, 90.0, 0.01);
+        camera.press(SpecKey::Back);
         for _ in 0..500 {
             camera.frame(back, 5, 90.0, 0.01);
         }
@@ -780,6 +784,7 @@ mod tests {
         camera.frame(none, 5, 90.0, 0.01);
         // Looking along +Y, right is +X: 12 units in every picture at 100 pictures a second, and
         // the same way for any other rate.
+        camera.press(SpecKey::MoveRight);
         for _ in 0..10 {
             camera.frame(right, 5, 90.0, 0.01);
         }
@@ -789,10 +794,24 @@ mod tests {
         }
         near(camera.origin, [17.0, 1097.0, -192.0]);
         camera.frame(none, 5, 90.0, 0.01);
-        // A key pressed in another mode does nothing, not even when the free map comes.
-        for mode in [6, 5] {
-            camera.frame(right, mode, 90.0, 0.01);
+        // A press and a release within one picture leave no step behind, and letting go of one key
+        // stops the other one of the pair too.
+        camera.press(SpecKey::MoveRight);
+        for _ in 0..3 {
+            camera.frame(none, 5, 90.0, 0.01);
         }
+        near(camera.origin, [17.0, 1097.0, -192.0]);
+        camera.press(SpecKey::MoveRight);
+        camera.frame(right, 5, 90.0, 0.01);
+        near(camera.origin, [29.0, 1097.0, -192.0]);
+        let both = MapKeys {
+            left: true,
+            ..right
+        };
+        camera.press(SpecKey::MoveLeft);
+        camera.frame(both, 5, 90.0, 0.01);
+        near(camera.origin, [17.0, 1097.0, -192.0]);
+        camera.frame(right, 5, 90.0, 0.01);
         near(camera.origin, [17.0, 1097.0, -192.0]);
         assert_eq!(camera.zoom, 0.5);
     }

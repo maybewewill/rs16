@@ -2239,6 +2239,9 @@ impl<T: PacketTransport> Connection<T> {
             Ok(OobPacket::S2cConnection { .. }) if self.state == ConnState::AwaitConnection => {
                 self.state = ConnState::Signon;
                 self.signon_num = 0;
+                if !matches!(self.server, PeerAddr::Loopback(_)) {
+                    self.print(format!("Connection accepted by {}", self.server));
+                }
                 self.chan = Some(NetChan::new(FRAGMENT_C2S_SIZE));
                 self.last_received = self.now;
                 self.net_graph.reset();

@@ -560,17 +560,15 @@ pub fn paint_tracker_size_grip(
     rt: &mut VguiRuntime,
     tc: &TrackerCtx<'_>,
     window: Rect,
+    icon: f32,
 ) {
     let Some(tex) = rt.ensure_texture(tc.ctx, tc.vfs, "resource/icon_resizer.tga") else {
         return;
     };
-    let scaled = |v: f32| (v * tc.scale).trunc();
+    let corner = Vec2::splat((18.0 * tc.scale).trunc());
     painter.image(
         tex.id(),
-        Rect::from_min_size(
-            window.max - Vec2::splat(scaled(18.0)),
-            Vec2::splat(scaled(14.0)),
-        ),
+        Rect::from_min_size(window.max - corner, Vec2::splat(icon)),
         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
         Color32::WHITE,
     );

@@ -1088,7 +1088,6 @@ fn ui_screen_spectator_and_bottom_bar_cycles_modes_and_paints_res() {
     assert_eq!(spec.mode, SpectatorMode::FirstPerson);
     let mut rt = VguiRuntime::new();
     let mut cvars = CVarRegistry::new_with_defaults();
-    let players = vec![(1, "Alpha".into()), (2, "Bravo".into())];
     let out = run_egui_frame(|ctx| {
         let acts = spec.show(
             ctx,
@@ -1100,8 +1099,6 @@ fn ui_screen_spectator_and_bottom_bar_cycles_modes_and_paints_res() {
                 ct_score: 3,
                 t_score: 2,
                 round_timer_secs: Some(75),
-                players: &players,
-                spec_health: Some((82, 1)),
                 ..Default::default()
             },
         );

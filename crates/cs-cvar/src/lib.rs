@@ -389,7 +389,7 @@ pub enum EngineAction {
     SpecMode(Vec<String>),
     /// `spec_toggleinset`: step the spectator picture-in-picture inset (`0x100586c0`).
     SpecToggleInset,
-    /// `spec_menu <0|1>`: open or close spectator bottom controls.
+    /// `spec_menu <0|1>`: 0 closes the menu of a spectator, anything else opens the bars again.
     SpecMenu(i32),
     /// `record <name>`: start recording a GoldSrc `.dem` demo file.
     /// With the CD track to play along, when one was given.
@@ -1194,8 +1194,8 @@ impl CVarRegistry {
         self.tracked_players
     }
 
-    /// While set, a command nobody knows becomes [`EngineAction::Forward`] instead of an
-    /// "Unknown command" warning: a connected client sends it to the server.
+    /// While set, a command nobody knows becomes [`EngineAction::Forward`]: a connected client
+    /// sends it to the server. Without a server it does nothing.
     pub fn set_forward_unknown(&mut self, forward: bool) {
         self.forward_unknown = forward;
     }
@@ -2699,11 +2699,11 @@ impl CVarRegistry {
                 self.set("spec_autodirector_internal", next);
             }
             "spec_menu" => {
-                let vis = args
-                    .first()
-                    .and_then(|s| s.parse::<i32>().ok())
-                    .unwrap_or(1);
-                actions.push(EngineAction::SpecMenu(vis));
+                // client.dll `0x10058340`.
+                match args.first() {
+                    Some(value) => actions.push(EngineAction::SpecMenu(parser::atoi(value))),
+                    None => self.info("usage:  spec_menu <0|1>"),
+                }
             }
             "_setaddons_folder" => {
                 let on = args
@@ -2746,10 +2746,8 @@ impl CVarRegistry {
                     ));
                 } else if self.forward_unknown {
                     actions.push(EngineAction::Forward(tokens.to_vec()));
-                } else {
-                    // Print classic GoldSrc message so interactive console feedback is clear.
-                    self.warn(format!("Unknown command: {}", tokens[0]));
                 }
+                // Without a server nobody answers (hw.dll 0x101b5e50).
             }
         }
     }
@@ -3235,7 +3233,7 @@ mod tests {
     }
 
     #[test]
-    fn gap_030_release_of_an_undefined_minus_alias_is_an_unknown_command_not_an_input() {
+    fn gap_030_release_of_an_undefined_minus_alias_is_not_an_input() {
         let mut reg = CVarRegistry::new_with_defaults();
         reg.execute_script(r#"alias +orphan "echo down"; bind k +orphan"#);
         let up = reg.handle_key_bind("k", false);
@@ -3245,9 +3243,9 @@ mod tests {
             "{up:?}"
         );
         assert!(
-            reg.log_lines()
+            !reg.log_lines()
                 .iter()
-                .any(|l| l.text.contains("Unknown command") && l.text.contains("-orphan"))
+                .any(|l| l.text.contains("Unknown command"))
         );
         // In game the unknown release is handed to the server like any unknown command, still
         // never a held input.
@@ -3514,6 +3512,27 @@ mod tests {
                 .iter()
                 .any(|e| e.fill == "spec_toggleinset" && !e.is_cvar)
         );
+    }
+
+    /// client.dll `0x10058340`: the argument goes through `atoi`, and without one it is explained.
+    #[test]
+    fn spec_menu_needs_a_number() {
+        let mut reg = CVarRegistry::new_with_defaults();
+        for (line, value) in [
+            ("spec_menu 0", 0),
+            ("spec_menu 1", 1),
+            ("spec_menu x", 0),
+            ("spec_menu 2x", 2),
+        ] {
+            let a = reg.execute_console_line(line);
+            assert!(
+                matches!(a.as_slice(), [EngineAction::SpecMenu(v)] if *v == value),
+                "{line}: {a:?}"
+            );
+        }
+        assert!(reg.execute_console_line("spec_menu").is_empty());
+        let last = reg.log_lines().iter().last().map(|l| l.text.as_str());
+        assert_eq!(last, Some("usage:  spec_menu <0|1>"));
     }
 
     #[test]

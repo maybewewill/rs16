@@ -25,6 +25,8 @@ use text::ConsoleText;
 
 /// The scroll bar of the text is so wide at every size of the screen.
 const BAR: f32 = 18.0;
+/// And so is the picture of the corner that resizes the window.
+const GRIP: f32 = 14.0;
 const ENTRY: &str = "cs16_console_input";
 
 /// Render context for [`ConsoleUi`].
@@ -191,7 +193,7 @@ impl ConsoleUi {
                 let layout = Layout::new(window, s);
                 self.text_panel(ui, runtime, &tc, layout.text, cvars);
                 self.typed_line(ui, runtime, &tc, &layout, cvars, c, &mut actions);
-                paint_tracker_size_grip(ui.painter(), runtime, &tc, window);
+                paint_tracker_size_grip(ui.painter(), runtime, &tc, window, GRIP);
             });
         // A click anywhere in the window leaves the cursor in the line.
         let clicked = ctx.input(|i| {
@@ -307,7 +309,7 @@ impl ConsoleUi {
             .lay_out(panel.width() - BAR, page, tall, &mut advance);
 
         let inner = panel.shrink(1.0);
-        let body = Rect::from_min_max(inner.min, Pos2::new(inner.right() - BAR, inner.bottom()));
+        let body = Rect::from_min_max(inner.min, Pos2::new(panel.right() - BAR, inner.bottom()));
         let hit = ui.interact(
             body,
             ui.make_persistent_id("cs16_con_text"),
@@ -341,7 +343,11 @@ impl ConsoleUi {
             let rows = -wheel_notches(tc.ctx) * WHEEL_ROWS;
             self.text.first = self.text.range().moved(rows);
         }
-        let bar = Rect::from_min_max(Pos2::new(inner.right() - BAR, inner.top()), inner.max);
+        // Its last column lies under the edge of the panel.
+        let bar = Rect::from_min_max(
+            Pos2::new(panel.right() - BAR, inner.top()),
+            Pos2::new(panel.right(), inner.bottom()),
+        );
         self.text.first =
             draw_tracker_scroll_bar(ui, rt, tc, "cs16_con_bar", bar, self.text.range());
 

@@ -35,6 +35,7 @@ use cs_client::render::InsetRequest;
 use cs_client::render::bsp_renderer::BspRenderStats;
 use cs_client::render::scene::ModelRegistry;
 use cs_client::resource_files::VfsResourceFiles;
+use cs_client::spectator_keys::{SpecKey, SpecKeys, is_duck_key};
 use cs_client::ui::chat::ChatInputUi;
 use cs_client::ui::console::{ConsoleRenderCtx, ConsoleUi};
 use cs_client::ui::hud::{
@@ -502,6 +503,7 @@ pub struct WebClientState {
     pub menu_ui: MainMenuUi,
     pause_notices: cs_clientcore::pause::PauseNotices,
     spec_scoreboard_seen: i32,
+    spec_keys: SpecKeys,
     pub console_ui: ConsoleUi,
     pub options_ui: OptionsUi,
     menu_windows: MenuWindows,
@@ -649,6 +651,7 @@ impl WebClientState {
             menu_ui: MainMenuUi::default(),
             pause_notices: Default::default(),
             spec_scoreboard_seen: 0,
+            spec_keys: SpecKeys::default(),
             console_ui: ConsoleUi::default(),
             options_ui: OptionsUi::default(),
             menu_windows: MenuWindows::default(),
@@ -994,7 +997,12 @@ impl WebClientState {
 
     /// Returns `true` when the browser canvas should hold pointer lock for live FPS gameplay.
     pub fn wants_mouse_capture(&self) -> bool {
-        self.is_in_game() && !self.any_modal_open()
+        self.is_in_game() && !self.any_modal_open() && !self.spectator_ui.menu_visible
+    }
+
+    /// The open menu of a spectator has the keys.
+    fn spectator_menu_on_top(&self) -> bool {
+        self.spectator_ui.menu_visible && self.is_in_game() && !self.any_modal_open()
     }
 
     /// Returns the number of tracked 3D ambient/looping channels kept alive for per-frame updates.
@@ -1868,6 +1876,20 @@ impl WebClientState {
             return true;
         }
 
+        // The duck key closes the menu of a spectator, but not while one of its lists is open.
+        if pressed
+            && self.spectator_menu_on_top()
+            && self.spectator_ui.duck_closes()
+            && let Some(key_name) = code_to_goldsrc(code)
+            && is_duck_key(&self.cvars, key_name)
+        {
+            self.input.keys.flow.key(key_name, true, true);
+            if !repeat {
+                self.spectator_ui.close_menu();
+            }
+            return true;
+        }
+
         let menu = !self.wants_mouse_capture();
         let key_name = code_to_goldsrc(code);
         let heard = key_name.and_then(|k| self.input.keys.flow.key(k, pressed, menu));
@@ -2345,6 +2367,9 @@ impl WebClientState {
                         if name == "commandmenu" {
                             self.command_menu_ui.set_open(pressed);
                         }
+                        if pressed {
+                            self.spectator_key(&name);
+                        }
                         self.input.keys.apply_key_input(name, pressed, key);
                     }
                     EngineAction::GetPos => {
@@ -2552,10 +2577,10 @@ impl WebClientState {
                         let next = cs_client::spectator_inset::toggle_inset(st.main_mode, st.pip);
                         self.spec_set_modes(-1, next);
                     }
-                    EngineAction::SpecMenu(visible) => {
+                    EngineAction::SpecMenu(value) => {
                         let slot = self.local_slot();
                         if let Some(hud) = session_hud_mut(&mut self.session) {
-                            self.spectator_ui.show_menu(visible != 0, hud, slot);
+                            self.spectator_ui.spec_menu(value, hud, slot);
                         }
                     }
                     EngineAction::ForceCenterView => {
@@ -2749,6 +2774,18 @@ impl WebClientState {
         }
     }
 
+    /// A movement key of a spectator goes down (`HandleButtonsDown`).
+    fn spectator_key(&mut self, name: &str) {
+        let Some(key) = SpecKey::from_action(name) else {
+            return;
+        };
+        let now = f64::from(self.time_sec);
+        if let Some(press) = self.spec_keys.press(key, self.spec_state(), now) {
+            self.spectator_ui.menu_visible |= press.opens_menu;
+            self.spec_set_modes(-1, press.pip);
+        }
+    }
+
     fn spec_set_modes(&mut self, main: i32, inset: i32) {
         let out = cs_client::spectator_inset::set_modes(self.spec_state(), main, inset);
         self.spec_apply_modes(out);
@@ -2782,6 +2819,8 @@ impl WebClientState {
                 self.cvars.set("spec_autodirector_internal", "0");
             }
             self.send_stringcmd(&format!("specmode {mode}"));
+        } else {
+            self.spectator_ui.fill_again();
         }
     }
 
@@ -4085,6 +4124,9 @@ impl WebClientState {
             if follow_server_windows(hud, &mut self.motd_ui, menus, &ctx) {
                 self.hud_center = None;
             }
+            if std::mem::take(&mut hud.spec_help_closed) {
+                self.spectator_ui.help_closed();
+            }
         }
     }
 
@@ -4931,6 +4973,11 @@ impl WebClientState {
             ),
         };
         let local_slot = self.local_slot();
+        let max_clients = self.current_max_clients();
+        let menu_has_keys = self.spectator_menu_on_top();
+        if !menu_has_keys {
+            self.spectator_ui.lost_keys();
+        }
 
         if let Some(fv) = r.view {
             let scoped = fv.hud_fov < 45;
@@ -4946,7 +4993,6 @@ impl WebClientState {
                 active_vgui_menu,
                 hostname,
                 round_secs_left,
-                spec_hp,
                 local_team_owned,
                 local_is_ct,
                 local_has_team,
@@ -5018,7 +5064,6 @@ impl WebClientState {
                         active_vgui,
                         hostname,
                         h.round_seconds_label(sess_now),
-                        h.spec_health,
                         l_team,
                         is_ct,
                         has_team,
@@ -5040,7 +5085,6 @@ impl WebClientState {
                         None,
                         String::new(),
                         Some(0),
-                        None,
                         None,
                         true,
                         false,
@@ -5102,21 +5146,24 @@ impl WebClientState {
             let center = center.as_deref();
 
             // The bars are filled before the HUD is drawn: their hint is in the same picture.
+            // Only a window takes them away (`0x100ab5b0`), a text menu lies over them.
             let server_window_open = self.server_window_open();
-            let modal_menu_open =
-                server_window_open || styled_menu_now.is_some() || fallback_vgui_lines.is_some();
+            let modal_menu_open = server_window_open || fallback_vgui_lines.is_some();
             if observer_mode != 0 {
                 self.spectator_ui.mode = SpectatorMode::from_i32(observer_mode);
             }
             let show_spec_gui = watching;
-            if !show_spec_gui {
+            if !show_spec_gui || modal_menu_open {
                 self.spectator_ui.closed();
             }
             let spec_watched = if in_game && !modal_menu_open && show_spec_gui {
                 let local_slot = self.local_slot();
                 let observed = fv.observed_target;
                 session_hud_mut(&mut self.session)
-                    .map(|h| self.spectator_ui.observe(h, &names, observed, local_slot))
+                    .map(|h| {
+                        let ui = &mut self.spectator_ui;
+                        ui.observe(h, &names, observed, local_slot, max_clients)
+                    })
                     .unwrap_or_default()
             } else {
                 Default::default()
@@ -5337,8 +5384,6 @@ impl WebClientState {
 
             let show_spec_bars = self.cvars.get_bool("spec_hud_bars") && show_spec_gui;
             if in_game && !modal_menu_open && (show_spec_gui || show_spec_bars) {
-                let spec_players: Vec<(u8, String)> =
-                    names.iter().map(|(&k, v)| (k + 1, v.clone())).collect();
                 let sidebar_players: Vec<SpecSidebarPlayer> = if show_spec_bars {
                     session_hud(&self.session)
                         .map(|h| {
@@ -5362,8 +5407,6 @@ impl WebClientState {
                     ct_score,
                     t_score,
                     round_timer_secs: round_secs_left,
-                    players: &spec_players,
-                    spec_health: spec_hp,
                     watched: target.is_some(),
                     target,
                     money,
@@ -5372,6 +5415,8 @@ impl WebClientState {
                     hud_sprites: r.hud_sprites,
                     suppress_letterbox: !show_spec_gui,
                     inset: inset_box,
+                    menu_has_keys,
+                    scores_open: self.scoreboard_toggled,
                 };
                 let spec_actions =
                     self.spectator_ui

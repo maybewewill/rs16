@@ -319,8 +319,9 @@ pub struct TextLine {
     pub params: Vec<String>,
 }
 
-/// The graphical buy menu's number in `VGUIMenu`.
+/// Numbers of windows in `VGUIMenu`.
 const VGUI_MENU_MOTD: u8 = 5;
+const VGUI_MENU_SPEC_HELP: u8 = 9;
 const VGUI_MENU_BUY: u8 = 28;
 
 /// A menu the server asks for (`ShowMenu`).
@@ -586,6 +587,8 @@ pub struct StatusBar {
     /// Number 0 stands for the parts without a number.
     values: [i16; 8],
     changed: bool,
+    /// A text came since the last `ResetHUD`: without one the line is not drawn (`0x10066050`).
+    active: bool,
 }
 
 /// A piece of the status bar.
@@ -608,6 +611,7 @@ impl Default for StatusBar {
             format: String::new(),
             values: [1, 0, 0, 0, 0, 0, 0, 0],
             changed: true,
+            active: false,
         }
     }
 }
@@ -618,6 +622,7 @@ impl StatusBar {
         if line == 0 {
             self.format = text.to_owned();
             self.changed = true;
+            self.active = true;
         }
     }
 
@@ -627,6 +632,11 @@ impl StatusBar {
             self.values[usize::from(index)] = value;
             self.changed = true;
         }
+    }
+
+    /// The next picture makes the line anew.
+    fn will_be_read(&self) -> bool {
+        self.active && self.changed
     }
 
     pub fn format(&self) -> &str {
@@ -795,6 +805,8 @@ pub struct HudState {
     /// The title of the window with the message: [`HudState::server_name`] when it opened. A plugin
     /// names its page by a `ServerName` before and the real one after it.
     pub motd_title: String,
+    /// The player closed the help for spectators; the client takes this back.
+    pub spec_help_closed: bool,
     pub server_name: String,
     pub damage: Option<DamageState>,
     pub damage_history: VecDeque<(DamageState, f64)>,
@@ -803,8 +815,9 @@ pub struct HudState {
     pub hud_texts: VecDeque<HudTextEntry>,
     pub allow_spec: bool,
     pub spec_health: Option<(u8, u8)>,
-    /// Counts `SpecHealth`, `SpecHealth2`, `StatusText` and `ResetHUD`: they make client.dll fill
-    /// the spectator bars anew (0x10051d60, 0x10051d10, 0x10065c00, 0x10057ca0).
+    /// Counts `SpecHealth`, `SpecHealth2`, `ResetHUD` and, while there is a status bar, `StatusText`
+    /// and `StatusValue`: they make client.dll fill the spectator bars anew (0x10051d60,
+    /// 0x10051d10, 0x10057ca0, 0x10065c00).
     pub spectator_updates: u32,
     /// `HealthInfo` (build 10210): per-player health keyed by 1-based `player_id`.
     pub player_health: BTreeMap<u8, i32>,
@@ -927,6 +940,7 @@ impl Default for HudState {
             motd: String::new(),
             motd_complete: false,
             motd_title: String::new(),
+            spec_help_closed: false,
             server_name: String::new(),
             damage: None,
             damage_history: VecDeque::new(),
@@ -1042,6 +1056,8 @@ impl HudState {
 
     /// The open window closes, and the next one opens (client.dll 0x100ab0a0).
     pub fn close_vgui_menu(&mut self) {
+        let help = |menu: &VguiMenuState| menu.menu_id == VGUI_MENU_SPEC_HELP;
+        self.spec_help_closed |= self.vgui_menu.as_ref().is_some_and(help);
         self.vgui_menu = self.vgui_waiting.pop_front();
         self.name_message_window();
     }
@@ -1191,6 +1207,13 @@ impl HudState {
         }
     }
 
+    /// `CHudStatusBar::Draw` (client.dll `0x10065a30`) fills the spectator bars with the new line.
+    fn count_status_bar(&mut self) {
+        if self.status_bar.will_be_read() {
+            self.spectator_updates = self.spectator_updates.wrapping_add(1);
+        }
+    }
+
     /// The next messages count from the picture that shows `time` (`CHud::Redraw`).
     fn drawn(&mut self, time: f64) {
         self.message_time = self.clock.replace(time).unwrap_or(0.0);
@@ -1337,11 +1360,12 @@ impl HudState {
                 }
             }
             CsUserMsg::StatusText { line, text } => {
-                self.spectator_updates = self.spectator_updates.wrapping_add(1);
                 self.status_bar.set_text(*line, text);
+                self.count_status_bar();
             }
             CsUserMsg::StatusValue { index, value } => {
                 self.status_bar.set_value(*index, *value);
+                self.count_status_bar();
             }
             CsUserMsg::ScoreInfo {
                 player_id,
@@ -2621,6 +2645,20 @@ mod tests {
         assert_eq!(h.motd_title, "The server");
     }
 
+    /// Only the player closes the help for spectators; the end of a map takes it away.
+    #[test]
+    fn a_closed_help_for_spectators_is_told_once() {
+        let mut h = HudState::default();
+        let mut closed = |close: fn(&mut HudState), number: u8| {
+            h.show_vgui_menu(VguiMenuState::window(number));
+            close(&mut h);
+            std::mem::take(&mut h.spec_help_closed)
+        };
+        assert!(closed(HudState::close_vgui_menu, VGUI_MENU_SPEC_HELP));
+        assert!(!closed(HudState::close_vgui_menu, VGUI_MENU_MOTD));
+        assert!(!closed(HudState::close_vgui_menus, VGUI_MENU_SPEC_HELP));
+    }
+
     /// The limit counts the bytes of the message, also those that are no UTF-8.
     #[test]
     fn the_message_of_the_day_is_cut_by_its_bytes() {
@@ -2937,6 +2975,30 @@ mod tests {
         h.handle(&um("ResetHUD", CsUserMsg::ResetHud), 1.0);
         assert_eq!((h.flash_battery, h.flashlight_on), (73, false));
         assert!(h.health_told && h.armor_told);
+    }
+
+    /// client.dll 0x10065a30: the bars of a spectator are filled when the line is made anew, which
+    /// a value does too, but not before the first text.
+    #[test]
+    fn a_new_status_bar_fills_the_spectator_bars() {
+        let mut h = HudState::default();
+        let value = |index| um("StatusValue", CsUserMsg::StatusValue { index, value: 3 });
+        let text = |line| {
+            let text = "1 %p2".to_string();
+            um("StatusText", CsUserMsg::StatusText { line, text })
+        };
+        let mut seen = Vec::new();
+        for msg in [value(1), text(1), text(0), value(2), value(9)] {
+            let before = h.spectator_updates;
+            h.handle(&msg, 0.0);
+            h.drawn(0.1);
+            seen.push(h.spectator_updates != before);
+        }
+        assert_eq!(seen, [false, false, true, true, false]);
+        h.handle(&um("ResetHUD", CsUserMsg::ResetHud), 1.0);
+        let before = h.spectator_updates;
+        h.handle(&value(1), 1.0);
+        assert_eq!(h.spectator_updates, before);
     }
 
     /// client.dll 0x10065c00: `%p` and `%i` also write into the table of the players.

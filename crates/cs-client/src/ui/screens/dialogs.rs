@@ -549,7 +549,8 @@ impl PlayerListDialogUi {
                 let p = ui.painter();
                 p.rect_filled(dlg_rect, CornerRadius::ZERO, tc.palette.control_bg);
                 paint_tracker_bevel_rect(p, dlg_rect, true, tc.palette);
-                paint_tracker_size_grip(p, runtime, &tc, dlg_rect);
+                let grip = (14.0 * tc.scale).trunc();
+                paint_tracker_size_grip(p, runtime, &tc, dlg_rect, grip);
 
                 let title_drag = Rect::from_min_size(
                     dlg_rect.min,

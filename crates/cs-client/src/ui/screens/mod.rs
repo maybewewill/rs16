@@ -9,6 +9,7 @@ pub mod server_browser;
 pub mod server_browser_store;
 pub mod server_windows;
 pub mod spectator;
+mod spectator_menu;
 mod text_window;
 
 pub use buy_team_class::{
