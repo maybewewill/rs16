@@ -42,7 +42,7 @@ use cs_proto48::delta::{
 };
 use cs_proto48::usermsg::{CsUserMsg, UserMsgRegistry};
 use glam::Vec3;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::admins::{load_admins_from_dir, sync_player_admin};
 use crate::crash_dump::{
@@ -320,6 +320,19 @@ impl ServerModHostCore {
             && self.storage.save(LEADERBOARD_STORAGE_KEY, &json).is_ok()
         {
             self.last_persisted_leaderboard_rev = rev;
+        }
+    }
+}
+
+impl ServerModHostCore {
+    /// Prints what a mod logged on the server's console, and keeps up to 256 lines
+    /// for [`ServerModHost::take_wasi_logs`].
+    fn keep_logs(&mut self, mod_id: &str, lines: &[String]) {
+        for line in lines {
+            info!("[{mod_id}] {}", line.trim_end());
+            if self.wasi_logs.len() < 256 {
+                self.wasi_logs.push((mod_id.to_string(), line.clone()));
+            }
         }
     }
 }
@@ -1500,9 +1513,7 @@ impl ServerModHost {
                 _ => {}
             }
         }
-        for line in &init_outcome.wasi_logs {
-            core.wasi_logs.push((id.clone(), line.clone()));
-        }
+        core.keep_logs(&id, &init_outcome.wasi_logs);
 
         #[cfg(not(target_arch = "wasm32"))]
         if is_py && let Some(py_path) = resolve_python_watch_path(&pkg) {
@@ -2178,11 +2189,7 @@ fn flush_rpc_side_effects_core(
             if let Some(m) = core.mods.get_mut(&callee_id) {
                 m.total_fuel_used = m.total_fuel_used.saturating_add(callee_out.fuel_used);
             }
-            for line in &callee_out.wasi_logs {
-                if core.wasi_logs.len() < 256 {
-                    core.wasi_logs.push((callee_id.clone(), line.clone()));
-                }
-            }
+            core.keep_logs(&callee_id, &callee_out.wasi_logs);
             persist_storage_writes_core(&mut core, &callee_id, &callee_out.storage_writes);
             schedule_timers_core(&mut core, &callee_id, now_secs, &callee_out);
             if !callee_out.ops.is_empty() {
@@ -3004,11 +3011,7 @@ fn finalize_outcome_core(
         m.profiler.record_call(elapsed_us);
         m.last_memory_bytes = mem_bytes;
     }
-    for line in &outcome.wasi_logs {
-        if core.wasi_logs.len() < 256 {
-            core.wasi_logs.push((mod_id.to_string(), line.clone()));
-        }
-    }
+    core.keep_logs(mod_id, &outcome.wasi_logs);
     persist_storage_writes_core(&mut core, mod_id, &outcome.storage_writes);
     schedule_timers_core(&mut core, mod_id, now_secs, outcome);
 
@@ -3023,11 +3026,7 @@ fn finalize_outcome_core(
         if let Some(m) = core.mods.get_mut(&callee_id) {
             m.total_fuel_used = m.total_fuel_used.saturating_add(callee_out.fuel_used);
         }
-        for line in &callee_out.wasi_logs {
-            if core.wasi_logs.len() < 256 {
-                core.wasi_logs.push((callee_id.clone(), line.clone()));
-            }
-        }
+        core.keep_logs(&callee_id, &callee_out.wasi_logs);
         persist_storage_writes_core(&mut core, &callee_id, &callee_out.storage_writes);
         schedule_timers_core(&mut core, &callee_id, now_secs, &callee_out);
         if !callee_out.ops.is_empty() {

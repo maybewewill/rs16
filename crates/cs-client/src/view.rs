@@ -27,7 +27,7 @@ use cs_clientcore::{
     VisibleEntity,
 };
 use cs_pm::collision::{CONTENTS_EMPTY, CONTENTS_SOLID, Hull, WorldCollision};
-use cs_pm::physent::{PM_NORMAL, PhysEnt, PmPhysEnts, player_trace, world_physent};
+use cs_pm::physent::{PM_NORMAL, PhysEnt, PhysModel, PmPhysEnts, player_trace, world_physent};
 use cs_pm::pm::TextureTable;
 use cs_proto48::demo::DemoRefParams;
 use cs_proto48::info::InfoString;
@@ -36,12 +36,13 @@ use cs_transport::PacketTransport;
 use cs_vfs::Vfs;
 use glam::Vec3;
 
-use crate::camera::SidePlanes;
+use crate::camera::{SidePlanes, calc_vertical_fov_rad};
 use crate::chase_camera::{ChaseCamera, ChaseTarget, ChaseTrace};
 use crate::grass::{GRASS_SPRITES, GrassField, tuft_color};
 use crate::overview::{
     DEAD_ICON_SECONDS, MapCamera, MapFrame, MapIcon, MapList, MapSprite, MapView,
 };
+use crate::player_sight::{Body, Cloud, Sight};
 use crate::render::beam_geom::{BeamClock, entity_beam};
 use crate::render::beam_shape::{cull_box, line_box};
 use crate::render::decal_renderer::DecalSpawn;
@@ -54,8 +55,8 @@ use crate::render::mdl_renderer::{STUDIO_LOOPING, studio_frame, viewmodel_transf
 use crate::render::particles::{BeamSystem, ParticleSystem};
 use crate::render::scene::{
     EF_NODRAW, EntRenderMode, ModelHandle, ModelKind, ModelRegistry, POINT_HULL,
-    RENDERFX_DEAD_PLAYER, RENDERFX_NO_DISSIPATION, RenderEntity, SOLID_BSP, SceneFrame, SpriteQuad,
-    ViewBasis, glow_blockers, glow_is_hidden, trace_retail_shadow,
+    RENDERFX_DEAD_PLAYER, RENDERFX_NO_DISSIPATION, RenderEntity, SOLID_BSP, SOLID_TRIGGER,
+    SceneFrame, SpriteQuad, ViewBasis, glow_blockers, glow_is_hidden, trace_retail_shadow,
 };
 use crate::view_effects::{
     BobParams, RefdefCvars, RefdefInput, RefdefState, RefdefView, ViewModelLagState,
@@ -319,6 +320,8 @@ pub struct ViewInputs {
     pub cl_lw: bool,
     /// The retail `tracer*` cvars (`TE_TRACER`).
     pub tracer: crate::render::particles::TracerParams,
+    /// Whether [`PlayerPose::seen`] is wanted (the custom radar).
+    pub player_sight: bool,
 }
 
 impl Default for ViewInputs {
@@ -354,6 +357,7 @@ impl Default for ViewInputs {
             predicted_view_anims: Vec::new(),
             cl_lw: true,
             tracer: crate::render::particles::TracerParams::default(),
+            player_sight: false,
         }
     }
 }
@@ -397,6 +401,8 @@ pub struct PlayerPose {
     pub number: u8,
     pub origin: Vec3,
     pub yaw: f32,
+    /// Really to be seen in the picture; only asked for with [`ViewInputs::player_sight`].
+    pub seen: bool,
 }
 
 /// Everything a frame draws, apart from the HUD.
@@ -441,6 +447,8 @@ pub struct FrameView {
     pub entity_positions: Vec<Option<Vec3>>,
     /// The players among the entities of this frame.
     pub player_poses: Vec<PlayerPose>,
+    /// The player through whose eyes a spectator looks.
+    pub watched: Option<PlayerPose>,
     pub impact_sounds: Vec<SoundStart>,
     pub radio_audio: Vec<(u8, String, u8)>,
     pub reload_sounds: Vec<(u8, u8)>,
@@ -511,6 +519,7 @@ impl Default for FrameView {
             waterlevel: 0,
             entity_positions: Vec::new(),
             player_poses: Vec::new(),
+            watched: None,
             impact_sounds: Vec::new(),
             radio_audio: Vec::new(),
             reload_sounds: Vec::new(),
@@ -2044,6 +2053,10 @@ impl ViewBuilder {
         self.bsp = bsp;
     }
 
+    pub fn map_bsp(&self) -> Option<&Arc<BspMap>> {
+        self.bsp.as_ref()
+    }
+
     /// What a [`MapFxWorld`] reads of this view.
     pub fn fx_link(&self) -> Rc<RefCell<FxLink>> {
         Rc::clone(&self.fx_link)
@@ -3351,6 +3364,7 @@ impl ViewBuilder {
                     number,
                     origin: e.origin,
                     yaw: e.angles.y,
+                    seen: false,
                 });
             }
             if e.kind == EntityKind::Player
@@ -3792,6 +3806,23 @@ impl ViewBuilder {
                 f.density,
             )
         });
+        // From the eyes of the player or of the one watched, and not over the map.
+        if inputs.player_sight
+            && (alive && observer_mode == 0 || obs_in_eye)
+            && !inputs.third_person
+            && out.engine_chase.is_none()
+            && !using_view_entity
+            && !out.map.no_world
+            && !fx.hud.intermission
+        {
+            let eye = planes(refdef.eye, refdef.angles);
+            let half = calc_vertical_fov_rad(fov, inputs.aspect, inputs.widescreen_yfov) * 0.5;
+            // The black around the round picture of a sniper scope.
+            let scope = (hud_fov < 45).then(|| half.tan());
+            self.mark_players_seen(out, eye, scope);
+        }
+        let eyes = |p: &&PlayerPose| obs_in_eye && p.number == observed_target;
+        out.watched = out.player_poses.iter().find(eyes).copied();
         out.listener_right = out.scene.view.right;
         out.waterlevel = waterlevel;
         out.radio_audio.extend(
@@ -5398,6 +5429,104 @@ impl ViewBuilder {
         }
     }
 
+    /// Tells of every player whether they are really to be seen.
+    fn mark_players_seen(&self, out: &mut FrameView, planes: SidePlanes, scope: Option<f32>) {
+        let Some(world) = self.collision.as_deref() else {
+            return;
+        };
+        // What is drawn, not what is solid: an illusion hides as well as a wall.
+        let mut blockers = vec![world_physent(Some(world))];
+        let (mut clouds, mut bodies, mut things) = (Vec::new(), Vec::new(), Vec::new());
+        for e in &out.scene.entities {
+            if e.effects & EF_NODRAW != 0 {
+                continue;
+            }
+            // Glass counts as clear up to half its opacity.
+            let opaque = match e.rendermode {
+                EntRenderMode::Normal | EntRenderMode::TransAlpha => true,
+                EntRenderMode::Glow | EntRenderMode::TransAdd => false,
+                _ => e.renderamt >= 128,
+            };
+            if e.player {
+                if opaque && e.solid != 0 {
+                    bodies.push((
+                        e.seen[0],
+                        Body {
+                            number: e.index,
+                            origin: e.origin,
+                            ducking: e.usehull == 1,
+                        },
+                    ));
+                }
+                continue;
+            }
+            match self.models.get(e.model).map(|m| m.kind) {
+                Some(ModelKind::Brush(model)) => {
+                    let model = model as usize;
+                    let Some((mins, maxs)) = world.model_bounds(model) else {
+                        continue;
+                    };
+                    let mut blocker = world_physent(Some(world));
+                    let view = &mut blocker.view;
+                    view.info = i32::from(e.index);
+                    (view.origin, view.angles) = (e.origin, e.angles);
+                    (view.model_mins, view.model_maxs) = (mins, maxs);
+                    // Only water is asked for by its contents, and it hides nothing itself.
+                    let fluid = (-5..=-3).contains(&e.skin);
+                    if fluid {
+                        (view.solid, view.skin) = (0, e.skin);
+                    }
+                    blocker.model = PhysModel::Brush(model);
+                    if opaque || fluid {
+                        blockers.push(blocker);
+                    }
+                }
+                Some(ModelKind::Sprite)
+                    if !matches!(e.rendermode, EntRenderMode::Glow | EntRenderMode::TransAdd) =>
+                {
+                    let scale = if e.scale > 0.0 { e.scale } else { 1.0 };
+                    clouds.push(Cloud {
+                        at: e.origin,
+                        // Half the side of the pictures of smoke.
+                        radius: scale * if e.particle { 32.0 } else { 64.0 },
+                        cover: if e.rendermode == EntRenderMode::Normal {
+                            1.0
+                        } else {
+                            f32::from(e.renderamt) / 255.0
+                        },
+                    });
+                }
+                // Not what lies on the ground to be taken: that is a trigger.
+                Some(ModelKind::Studio) if opaque && e.solid > SOLID_TRIGGER => {
+                    things.push([e.origin + e.mins, e.origin + e.maxs]);
+                }
+                _ => {}
+            }
+        }
+        let all: Vec<Body> = bodies.iter().map(|(_, body)| *body).collect();
+        let sight = Sight {
+            forward: out.scene.view.forward,
+            scope,
+            planes,
+            world,
+            blockers: &blockers,
+            clouds: &clouds,
+            bodies: &all,
+            things: &things,
+            fog_density: out.fog.map_or(0.0, |(_, density)| density),
+        };
+        for (_, body) in bodies.iter().filter(|(in_view, _)| *in_view) {
+            if sight.shows(body)
+                && let Some(pose) = out
+                    .player_poses
+                    .iter_mut()
+                    .find(|p| u16::from(p.number) == body.number)
+            {
+                pose.seen = true;
+            }
+        }
+    }
+
     /// Where a beam endpoint `(entity, attachment)` is (`sub_101EA7B0`): attachment `1..=4` of the
     /// entity's posed model, attachment `0` its origin. While the player's own body is not drawn
     /// its attachments are those of the gun as it was last drawn: `StudioDrawModel` copies them.
@@ -5677,7 +5806,7 @@ fn is_hitbox_of_the_server(effect: &cs_clientcore::tempents::ParticleEffect) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use cs_proto48::tempent::TempEffect;
 
@@ -6173,7 +6302,7 @@ mod tests {
     }
 
     /// A BSP with one wall slab spanning `x in [near, far]` (solid) in an otherwise empty world.
-    pub(super) fn slab_bsp(near: f32, far: f32) -> cs_assets::bsp::BspMap {
+    pub(crate) fn slab_bsp(near: f32, far: f32) -> cs_assets::bsp::BspMap {
         slabs_bsp(&[(near, far)])
     }
 
@@ -10300,6 +10429,306 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    /// A player at the origin of the map who looks along +X, and player 2 in front of them.
+    struct Lookout {
+        builder: ViewBuilder,
+        precache: PrecacheTables,
+        fx: ClientEffects,
+        now: f64,
+        inputs: ViewInputs,
+        cd: cs_proto48::delta::GoldSrcClientData,
+        yaw: f32,
+        entities: Vec<VisibleEntity>,
+    }
+
+    impl Lookout {
+        /// The world is a wall 5000 units away. Its brush model `*1` is one 300 to 400 away.
+        fn new() -> Self {
+            Self::before(5000.0)
+        }
+
+        /// The world is a wall `near` away.
+        fn before(near: f32) -> Self {
+            let mut bsp = slabs_bsp(&[(300.0, 400.0), (near.max(500.0), 5100.0)]);
+            let mut wall = bsp.models[0];
+            (wall.mins, wall.maxs) = (
+                Vec3::new(300.0, -500.0, -500.0),
+                Vec3::new(400.0, 500.0, 500.0),
+            );
+            if near > 400.0 {
+                bsp.models[0].head_nodes[0] = 2;
+            }
+            bsp.models.push(wall);
+            let mut precache = PrecacheTables::default();
+            for (index, name) in [
+                (1, "maps/slab.bsp"),
+                (2, "models/player/urban/urban.mdl"),
+                (3, "*1"),
+            ] {
+                let entry = cs_clientcore::PrecacheEntry {
+                    name: name.into(),
+                    download_size: 0,
+                    flags: 0,
+                };
+                precache.models.insert(index, entry);
+            }
+            precache.add(&[cs_proto48::messages::ResourceEntry {
+                res_type: cs_clientcore::res_type::EVENTSCRIPT,
+                filename: "events/createsmoke.sc".into(),
+                index: 1,
+                download_size: 0,
+                flags: 0,
+                md5: None,
+                reserved: None,
+            }]);
+            let mut builder = ViewBuilder::new();
+            builder.set_world_context(Some(Arc::new(WorldCollision::from_bsp(&bsp))), None);
+            let mut out = Self {
+                builder,
+                precache,
+                fx: ClientEffects::default(),
+                now: 1.0,
+                inputs: ViewInputs {
+                    player_sight: true,
+                    aspect: 16.0 / 9.0,
+                    ..inputs(1.0)
+                },
+                cd: cs_proto48::delta::GoldSrcClientData {
+                    health: 100.0,
+                    weapons: WEAPON_SUIT_BIT,
+                    fov: 90.0,
+                    ..Default::default()
+                },
+                yaw: 0.0,
+                entities: vec![standing_player(2, Vec3::new(800.0, 0.0, 0.0), Vec3::ZERO)],
+            };
+            // The first frame loads.
+            out.sees();
+            out
+        }
+
+        fn wall(rendermode: u8, renderamt: u8) -> VisibleEntity {
+            let mut wall = standing_player(60, Vec3::ZERO, Vec3::ZERO);
+            wall.kind = EntityKind::Normal;
+            wall.model = CoreModelKind::Brush;
+            wall.modelindex = 3;
+            wall.rendermode = rendermode;
+            wall.renderamt = renderamt;
+            wall.state.solid = 4;
+            wall.state.rendermode = rendermode;
+            wall.state.renderamt = renderamt;
+            wall
+        }
+
+        fn frame(&mut self) -> FrameView {
+            self.now += 0.02;
+            self.inputs.now = self.now;
+            self.inputs.frametime = 0.02;
+            let emitted = cs_clientcore::interp::EmitResult {
+                entities: self.entities.clone(),
+                ..Default::default()
+            };
+            let (view, _) = self.builder.build_parts_with_cvars(
+                &self.precache,
+                &mut self.fx,
+                &BTreeMap::new(),
+                Some(self.cd.clone()),
+                Some(0),
+                None,
+                emitted,
+                Vec::new(),
+                Vec3::new(0.0, self.yaw, 0.0),
+                &self.inputs,
+                Some(&ClientCvars::new()),
+            );
+            view
+        }
+
+        /// Whether player 2 is to be seen. The client has their entity in any case.
+        fn sees(&mut self) -> bool {
+            let view = self.frame();
+            let pose = view.player_poses.iter().find(|p| p.number == 2);
+            pose.expect("the client knows where they are").seen
+        }
+    }
+
+    #[test]
+    fn who_is_behind_something_is_not_seen() {
+        assert!(Lookout::new().sees(), "in the open");
+        assert!(!Lookout::before(300.0).sees(), "behind a wall");
+
+        // A wall of the map that is an entity, and glass.
+        let mut lookout = Lookout::new();
+        for (mode, amount, seen) in [
+            (0, 0, false),
+            (4, 255, false),
+            (2, 60, true),
+            (2, 200, false),
+        ] {
+            lookout.entities.truncate(1);
+            lookout.entities.push(Lookout::wall(mode, amount));
+            assert_eq!(lookout.sees(), seen, "mode {mode}, amount {amount}");
+        }
+        // It moves away, to where it is behind them.
+        lookout.entities[1] = Lookout::wall(0, 0);
+        lookout.entities[1].origin.x = 900.0;
+        assert!(lookout.sees());
+
+        // Another player before them, and one beside.
+        let mut lookout = Lookout::new();
+        let other = |y| standing_player(3, Vec3::new(400.0, y, 0.0), Vec3::ZERO);
+        lookout.entities.push(other(0.0));
+        assert!(!lookout.sees());
+        lookout.entities[1] = other(80.0);
+        assert!(lookout.sees());
+
+        // A hostage or a truck, and a gun on the ground.
+        let mut lookout = Lookout::new();
+        for (solid, y, seen) in [
+            (3, 0.0, false),
+            (2, 0.0, false),
+            (1, 0.0, true),
+            (2, 80.0, true),
+        ] {
+            let mut thing = standing_player(70, Vec3::new(400.0, y, -36.0), Vec3::ZERO);
+            thing.kind = EntityKind::Normal;
+            thing.state.solid = solid;
+            thing.state.mins = Vec3::new(-10.0, -10.0, 0.0);
+            thing.state.maxs = Vec3::new(10.0, 10.0, 62.0);
+            lookout.entities.truncate(1);
+            lookout.entities.push(thing);
+            assert_eq!(lookout.sees(), seen, "solid {solid} at {y}");
+        }
+    }
+
+    #[test]
+    fn who_is_not_in_the_picture_is_not_seen() {
+        let mut lookout = Lookout::new();
+        // Half the picture is 45 degrees wide, or 53 with the wide view.
+        for (yaw, seen) in [
+            (0.0, true),
+            (180.0, false),
+            (90.0, false),
+            (57.0, false),
+            (-57.0, false),
+            (40.0, true),
+        ] {
+            lookout.yaw = yaw;
+            assert_eq!(lookout.sees(), seen, "turned by {yaw}");
+        }
+        // Outside of the round picture of a scope.
+        for (fov, yaw, seen) in [(40.0, 0.0, true), (40.0, 14.0, true), (40.0, 19.0, false)] {
+            lookout.cd.fov = fov;
+            lookout.yaw = yaw;
+            assert_eq!(lookout.sees(), seen, "scoped, turned by {yaw}");
+        }
+    }
+
+    #[test]
+    fn who_is_not_drawn_is_not_seen() {
+        let mut lookout = Lookout::new();
+        lookout.entities[0].state.effects = EF_NODRAW;
+        assert!(!lookout.sees());
+        let mut lookout = Lookout::new();
+        lookout.entities[0].rendermode = 2;
+        lookout.entities[0].renderamt = 20;
+        assert!(!lookout.sees(), "nearly invisible");
+    }
+
+    #[test]
+    fn nobody_is_looked_for_from_a_place_that_is_not_the_players() {
+        let look = |change: fn(&mut Lookout)| {
+            let mut lookout = Lookout::new();
+            change(&mut lookout);
+            lookout.sees()
+        };
+        assert!(look(|_| {}));
+        assert!(!look(|l| l.inputs.player_sight = false));
+        assert!(!look(|l| l.inputs.third_person = true));
+        assert!(!look(|l| l.fx.hud.intermission = true));
+        // Dead, or a free camera.
+        assert!(!look(|l| l.cd.health = 0.0));
+        assert!(!look(|l| l.cd.iuser1 = 3));
+        // Through the eyes of player 3, and over the shoulder.
+        let watching = |l: &mut Lookout, mode| {
+            let watched = standing_player(3, Vec3::new(100.0, 0.0, 0.0), Vec3::ZERO);
+            l.entities.push(watched);
+            (l.cd.iuser1, l.cd.iuser2) = (mode, 3);
+        };
+        let watched = |l: &mut Lookout| l.frame().watched.map(|w| (w.number, w.origin.x));
+        let mut lookout = Lookout::new();
+        assert_eq!(watched(&mut lookout), None);
+        watching(&mut lookout, 4);
+        assert!(lookout.sees());
+        assert_eq!(watched(&mut lookout), Some((3, 100.0)));
+        let mut lookout = Lookout::new();
+        watching(&mut lookout, 1);
+        assert!(!lookout.sees());
+        assert_eq!(watched(&mut lookout), None);
+    }
+
+    #[test]
+    fn who_is_behind_smoke_or_in_fog_is_not_seen() {
+        let mut lookout = Lookout::new();
+        let fog = |density| {
+            Some(cs_clientcore::hud::FogState {
+                color: [128; 3],
+                density,
+            })
+        };
+        lookout.fx.hud.fog = fog(0.0003);
+        assert!(lookout.sees(), "a little fog");
+        lookout.fx.hud.fog = fog(0.002);
+        assert!(!lookout.sees(), "thick fog");
+
+        // The sprites of the smoke are files of the game.
+        let Ok(vfs) = Vfs::discover(None, cs_vfs::VfsConfig::default()) else {
+            eprintln!("SKIPPED: no game directory (set CS16_GAMEDIR)");
+            return;
+        };
+        let mut lookout = Lookout::new();
+        lookout.fx.set_smoke_cvars(120, 0);
+        let link = lookout.builder.fx_link();
+        let world = MapFxWorld::new(lookout.builder.collision.clone(), Some(vfs), link);
+        let sees = |lookout: &mut Lookout| {
+            let none = BTreeMap::new();
+            let env =
+                cs_clientcore::events::FxEnv::new(lookout.now, &lookout.precache, &none, &world);
+            lookout.fx.update(&env, 800.0);
+            lookout.sees()
+        };
+        for _ in 0..50 {
+            assert!(sees(&mut lookout), "without smoke, at {}", lookout.now);
+        }
+        // The event of the server that makes the cloud on the screen.
+        let args = cs_proto48::event::EventArgs {
+            origin: Vec3::new(400.0, 0.0, 0.0),
+            iparam2: 1,
+            ..Default::default()
+        };
+        let flags = cs_clientcore::events::fev::SERVER;
+        let events = &mut lookout.fx.events;
+        events.queue(flags, 1, 0.0, lookout.now, args, Vec3::ZERO);
+        let start = lookout.now;
+        let mut hidden = Vec::new();
+        while lookout.now < start + 40.0 {
+            let seen = sees(&mut lookout);
+            hidden.push((lookout.now - start, !seen));
+        }
+        let at = |from: f64, to: f64| {
+            let part = hidden.iter().filter(move |(t, _)| (from..to).contains(t));
+            part.map(|(_, hidden)| *hidden).collect::<Vec<_>>()
+        };
+        // The seconds of the smoke in which they are hidden the whole time.
+        let whole = |second: u8| {
+            let from = f64::from(second);
+            at(from, from + 1.0).iter().all(|hidden| *hidden)
+        };
+        let whole: Vec<u8> = (0..40).filter(|s| whole(*s)).collect();
+        assert!((2..15).all(|s| whole.contains(&s)), "{whole:?}");
+        assert!(at(35.0, 40.0).iter().all(|hidden| !*hidden), "it is gone");
     }
 
     /// `client.dll` `0x1006c660`; the numbers come from its formulas, evaluated separately.

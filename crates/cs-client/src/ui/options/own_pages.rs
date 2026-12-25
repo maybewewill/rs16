@@ -252,7 +252,11 @@ impl OwnPages {
         }
         for c in table.choices {
             let names: Vec<String> = c.names.iter().map(|name| name.to_string()).collect();
-            let mut at = Crosshair::from_cvars(cvars).get(c.cvar) as usize;
+            let mut at = if SETTINGS.iter().any(|s| s.cvar == c.cvar) {
+                Crosshair::from_cvars(cvars).get(c.cvar) as usize
+            } else {
+                (cvars.get_i32(c.cvar).max(0) as usize).min(names.len() - 1)
+            };
             if on.list(c.cvar, c.places, c.label, &names, &mut at, true) {
                 cvars.set(c.cvar, at.to_string());
             }
@@ -695,6 +699,18 @@ mod tests {
     /// The place of a row of an open list.
     fn list_row([_, [x, y, w, h]]: [Place; 2], row: usize) -> Place {
         [x, y + h + 1.0 + 22.0 * row as f32, w - 20.0, 22.0]
+    }
+
+    #[test]
+    fn the_colours_of_teammates_are_chosen_from_a_list() {
+        let mut dialog = Dialog::new(OptionsTab::Radar);
+        let choice = &tables::RADAR.choices[0];
+        assert_eq!(dialog.shown().get_i32(choice.cvar), 1);
+        for (row, wanted) in [(2, 2), (0, 0), (1, 1)] {
+            dialog.click(choice.places[1], 0.5);
+            dialog.click(list_row(choice.places, row), 0.3);
+            assert_eq!(dialog.shown().get_i32(choice.cvar), wanted);
+        }
     }
 
     #[test]

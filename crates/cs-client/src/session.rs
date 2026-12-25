@@ -435,6 +435,10 @@ impl Session {
         self.map_name.as_deref()
     }
 
+    pub fn map_bsp(&self) -> Option<&Arc<cs_assets::bsp::BspMap>> {
+        self.view.map_bsp()
+    }
+
     pub fn set_map_bsp(&mut self, bsp: Option<Arc<cs_assets::bsp::BspMap>>) {
         self.view.set_map_bsp(bsp);
     }
@@ -1713,14 +1717,18 @@ mod tests {
             assert!(key(&pair[0]) <= key(&pair[1]), "{pair:?}");
             assert_eq!(pair[0].frame == pair[1].frame, pair[0].time == pair[1].time);
         }
-        let (mut angles, mut origin) = (Vec3::ZERO, Vec3::ZERO);
+        let (mut angles, mut origin, mut gun) = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
         for f in play {
             match &f.data {
                 DemoFrameData::ClientData(cd) => (angles, origin) = (cd.viewangles, cd.origin),
                 DemoFrameData::NetMsg(m) => {
                     let (r, camera) = (&m.info.ref_params, &cameras[f.frame as usize]);
                     assert_eq!((r.vieworg, r.viewangles), (camera.eye, camera.angles));
-                    assert_eq!(m.info.view, camera.gun_origin);
+                    // The camera of a dead player leaves the gun where the player's own had it.
+                    if r.health > 0 {
+                        gun = camera.gun_origin;
+                    }
+                    assert_eq!(m.info.view, gun);
                     // One place is the server's, the other the prediction's.
                     assert!(r.simorg.distance(origin) < 16.0, "{} {origin}", r.simorg);
                     assert_eq!((r.cl_viewangles, m.info.cmd.viewangles), (angles, angles));

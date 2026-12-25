@@ -170,63 +170,107 @@ pub(super) const CROSSHAIR: Table = Table {
 };
 
 pub(super) const RADAR: Table = Table {
-    columns: &TWO,
+    columns: &THREE,
     checks: &[
         Check(
             "cl_radar_custom",
             "Radar with the map",
-            [16.0, 10.0, 360.0, 20.0],
+            [16.0, 10.0, 240.0, 20.0],
         ),
         Check(
             "cl_radar_rotate",
             "Turn the map with the view",
-            [16.0, 76.0, 360.0, 20.0],
+            [16.0, 76.0, 240.0, 20.0],
         ),
         Check(
             "cl_radar_always_centered",
             "Keep the player in the middle",
-            [16.0, 100.0, 360.0, 20.0],
+            [16.0, 100.0, 240.0, 20.0],
         ),
         Check(
             "cl_radar_square",
             "Square instead of round",
-            [16.0, 124.0, 360.0, 20.0],
+            [16.0, 124.0, 240.0, 20.0],
+        ),
+        Check(
+            "cl_radar_square_with_scoreboard",
+            "Square with the scoreboard",
+            [16.0, 148.0, 240.0, 20.0],
+        ),
+        Check(
+            "cl_radar_north",
+            "Mark for north",
+            [16.0, 172.0, 240.0, 20.0],
+        ),
+        Check(
+            "cl_radar_sites",
+            "Bomb places and rescue zones",
+            [16.0, 196.0, 240.0, 20.0],
+        ),
+        Check(
+            "cl_radar_place_name",
+            "Name of the place",
+            [16.0, 220.0, 240.0, 20.0],
+        ),
+        Check(
+            "cl_radar_enemies",
+            "Enemies you see",
+            [16.0, 244.0, 240.0, 20.0],
+        ),
+        Check(
+            "cl_radar_scale_dynamic",
+            "Zoom out for teammates",
+            [16.0, 268.0, 240.0, 20.0],
         ),
     ],
-    choices: &[],
+    choices: &[Choice {
+        cvar: "cl_teammate_colors_show",
+        label: "Teammates",
+        places: list(0, 292.0),
+        names: &["One color", "Own colors", "With letters"],
+    }],
     numbers: &[
-        number("cl_hud_radar_scale", "Size", half(0, 156.0), [0.5, 3.0], 2),
-        number("cl_radar_scale", "Zoom", half(0, 180.0), [0.25, 3.0], 2),
-        part("cl_hud_radar_x", "Left to right", half(0, 204.0)),
-        part("cl_hud_radar_y", "Top to bottom", half(0, 228.0)),
+        number("cl_hud_radar_scale", "Size", third(1, 76.0), [0.5, 3.0], 2),
+        number("cl_radar_scale", "Zoom", third(1, 100.0), [0.25, 3.0], 2),
+        number(
+            "cl_radar_scale_alternate",
+            "Second zoom",
+            third(1, 124.0),
+            [0.25, 1.0],
+            2,
+        ),
+        part("cl_hud_radar_x", "Left to right", third(1, 148.0)),
+        part("cl_hud_radar_y", "Top to bottom", third(1, 172.0)),
         number(
             "cl_radar_icon_scale",
-            "Size of the icons",
-            half(1, 76.0),
+            "Icon size",
+            third(1, 196.0),
             [0.5, 3.0],
             2,
         ),
         number(
             "cl_radar_icon_scale_min",
             "Least icon size",
-            half(1, 100.0),
+            third(1, 220.0),
             [0.4, 1.0],
             2,
         ),
         number(
             "cl_hud_radar_alpha",
             "Opacity",
-            half(1, 156.0),
+            third(2, 76.0),
             [0.1, 1.0],
             2,
         ),
         part(
             "cl_hud_radar_background_alpha",
             "Background",
-            half(1, 180.0),
+            third(2, 100.0),
         ),
-        part("cl_radar_map_alpha", "Map", half(1, 204.0)),
-        part("cl_radar_view_cone", "View cone", half(1, 228.0)),
+        part("cl_radar_map_alpha", "Map", third(2, 124.0)),
+        part("cl_radar_view_cone", "View cone", third(2, 148.0)),
+        part("cl_radar_noise", "Noise rings", third(2, 172.0)),
+        part("cl_radar_map_edge", "Map edge", third(2, 196.0)),
     ],
     notes: &[
         Note(
@@ -235,9 +279,14 @@ pub(super) const RADAR: Table = Table {
             [16.0, 32.0, 758.0, 34.0],
         ),
         Note(
+            "A noise ring grows from you as far as others can hear the sound you just made. \
+             Walking and crouching make none.",
+            [275.0, 254.0, 499.0, 34.0],
+        ),
+        Note(
             "\"Left to right\" and \"Top to bottom\" say where on the screen the radar stands. It \
              turns faint where it would cover the crosshair.",
-            [16.0, 264.0, 758.0, 34.0],
+            [275.0, 292.0, 499.0, 34.0],
         ),
     ],
     dividers: &[],

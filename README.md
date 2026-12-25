@@ -97,7 +97,7 @@ Everything here is off until you switch it on. Without it the game looks and pla
 | <img src=".github/assets/new-launcher.png" alt="Launcher" width="100%"><br><sub>Launcher</sub> | <img src=".github/assets/new-plugins.jpg" alt="A plugin seen by a player with the normal Steam game" width="100%"><br><sub>A plugin seen by a player with the normal Steam game</sub> |
 
 - **Crosshair** as in newer Counter-Strike games: editor with preview on real maps, share codes, import of CS:GO and CS2 codes.
-- **Radar** with the overview picture of the map, round or square, with rotation, zoom, size and position.
+- **Radar** in the style of CS2 on the overview picture of the map: noise rings, bomb places, enemies you see, on every custom map, too. Round or square, with rotation, zoom, size and position.
 - **Buy menu** in the style of CS2. The original one stays the default.
 - **Colour of the HUD**: ten colours, the colour of your team or your own. The new buy menu follows it.
 - **Launcher** that finds your Counter-Strike folder and starts the game.

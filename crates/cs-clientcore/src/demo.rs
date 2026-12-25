@@ -1373,21 +1373,22 @@ impl DemoPlayer {
                         .as_ref()
                         .map(|c| c.origin)
                         .unwrap_or(Vec3::ZERO);
-                    self.state
-                        .fx
-                        .sounds
-                        .push(SoundCommand::Start(SoundStart::by_name(
-                            &name,
-                            self.state
-                                .server_info
-                                .as_ref()
-                                .map_or(0, |i| u16::from(i.player_slot) + 1),
-                            (*channel).clamp(0, 255) as u8,
-                            origin,
-                            volume.clamp(0.0, 1.0),
-                            *attenuation,
-                            (*pitch).clamp(2, 255) as u8,
-                        )));
+                    let sound = SoundStart::by_name(
+                        &name,
+                        self.state
+                            .server_info
+                            .as_ref()
+                            .map_or(0, |i| u16::from(i.player_slot) + 1),
+                        (*channel).clamp(0, 255) as u8,
+                        origin,
+                        volume.clamp(0.0, 1.0),
+                        *attenuation,
+                        (*pitch).clamp(2, 255) as u8,
+                    );
+                    self.state.fx.sounds.push(SoundCommand::Start(SoundStart {
+                        from_demo: true,
+                        ..sound
+                    }));
                 }
             }
             DemoFrameData::Event(ev) => {

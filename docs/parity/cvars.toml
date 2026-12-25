@@ -4364,37 +4364,87 @@ evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/hud.rs::test
 [[item]]
 id = "cl_hud_radar_x"
 status = "tested"
-evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar.rs::tests::every_setting_can_be_seen_and_has_limits"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar/tests.rs::every_setting_can_be_seen_and_has_limits"
 
 [[item]]
 id = "cl_hud_radar_y"
 status = "tested"
-evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar.rs::tests::every_setting_can_be_seen_and_has_limits"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar/tests.rs::every_setting_can_be_seen_and_has_limits"
 
 [[item]]
 id = "cl_hud_radar_alpha"
 status = "tested"
-evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar.rs::tests::every_setting_can_be_seen_and_has_limits"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar/tests.rs::every_setting_can_be_seen_and_has_limits"
 
 [[item]]
 id = "cl_hud_radar_background_alpha"
 status = "tested"
-evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar.rs::tests::every_setting_can_be_seen_and_has_limits"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar/tests.rs::every_setting_can_be_seen_and_has_limits"
 
 [[item]]
 id = "cl_radar_map_alpha"
 status = "tested"
-evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar.rs::tests::every_setting_can_be_seen_and_has_limits"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar/tests.rs::every_setting_can_be_seen_and_has_limits"
 
 [[item]]
 id = "cl_radar_icon_scale"
 status = "tested"
-evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar.rs::tests::every_setting_can_be_seen_and_has_limits"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar/tests.rs::every_setting_can_be_seen_and_has_limits"
 
 [[item]]
 id = "cl_radar_view_cone"
 status = "tested"
-evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar.rs::tests::every_setting_can_be_seen_and_has_limits"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar/tests.rs::every_setting_can_be_seen_and_has_limits"
+
+[[item]]
+id = "cl_radar_map_edge"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar/tests.rs::the_map_has_a_thin_line_around_it"
+
+[[item]]
+id = "cl_radar_noise"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar/tests.rs::every_setting_can_be_seen_and_has_limits"
+
+[[item]]
+id = "cl_radar_north"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar/tests.rs::every_setting_can_be_seen_and_has_limits"
+
+[[item]]
+id = "cl_radar_enemies"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar/tests.rs::every_setting_can_be_seen_and_has_limits"
+
+[[item]]
+id = "cl_radar_place_name"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar/tests.rs::every_setting_can_be_seen_and_has_limits"
+
+[[item]]
+id = "cl_radar_scale_alternate"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar/tests.rs::every_setting_can_be_seen_and_has_limits"
+
+[[item]]
+id = "cl_radar_scale_dynamic"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar/tests.rs::every_setting_can_be_seen_and_has_limits"
+
+[[item]]
+id = "cl_radar_sites"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar/tests.rs::every_setting_can_be_seen_and_has_limits"
+
+[[item]]
+id = "cl_radar_square_with_scoreboard"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar/tests.rs::every_setting_can_be_seen_and_has_limits"
+
+[[item]]
+id = "cl_teammate_colors_show"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/custom_radar/tests.rs::every_setting_can_be_seen_and_has_limits"
 
 [[item]]
 id = "apply_crosshair_code"

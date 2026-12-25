@@ -62,6 +62,9 @@ pub struct SoundStart {
     pub pitch: u8,
     /// `SND_FL_*` bits as sent, minus the large-index bit, which only tells the reader.
     pub flags: u16,
+    /// A sound frame of a demo. The original reads its numbers the other way round than it writes
+    /// them, so here the attenuation is what the volume was, and the volume the attenuation.
+    pub from_demo: bool,
 }
 
 impl SoundStart {
@@ -101,6 +104,7 @@ impl SoundStart {
             attenuation,
             pitch,
             flags: 0,
+            from_demo: false,
         }
     }
 }
@@ -312,6 +316,7 @@ impl SoundQueue {
                     attenuation: s.attenuation,
                     pitch: s.pitch,
                     flags,
+                    from_demo: false,
                 };
                 if s.channel == chan::STATIC {
                     self.push(SoundCommand::Ambient(start));
@@ -335,6 +340,7 @@ impl SoundQueue {
                     attenuation: s.attenuation(),
                     pitch: s.pitch,
                     flags: u16::from(s.flags),
+                    from_demo: false,
                 }));
             }
             // `svc_goldsrc_stopsound`: `S_StopSound( param1 >> 3, param1 & 7 )`.

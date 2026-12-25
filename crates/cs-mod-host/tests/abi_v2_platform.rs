@@ -561,6 +561,44 @@ fn paginated_menus_multilang_admins_rpc_and_leaderboards_share_platform_services
     assert_eq!(vh, Some("val42"));
 }
 
+/// Collects the text of every log line written while `run` runs.
+fn printed_lines(run: impl FnOnce()) -> Vec<String> {
+    use std::sync::{Arc, Mutex};
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Metadata, Subscriber};
+
+    struct Text(Arc<Mutex<Vec<String>>>);
+    impl Visit for Text {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0.lock().unwrap().push(format!("{value:?}"));
+            }
+        }
+    }
+
+    struct Lines(Arc<Mutex<Vec<String>>>);
+    impl Subscriber for Lines {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _span: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _span: &Id, _values: &Record<'_>) {}
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            event.record(&mut Text(Arc::clone(&self.0)));
+        }
+        fn enter(&self, _span: &Id) {}
+        fn exit(&self, _span: &Id) {}
+    }
+
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    tracing::subscriber::with_default(Lines(Arc::clone(&lines)), run);
+    std::mem::take(&mut *lines.lock().unwrap())
+}
+
 #[test]
 fn wasi_preview1_shims_log_stdout_clock_and_isolate_proc_exit() {
     let wasi_wat = r#"
@@ -595,8 +633,14 @@ fn wasi_preview1_shims_log_stdout_clock_and_isolate_proc_exit() {
     "#;
 
     let mut host = ServerModHost::new();
-    host.load_package(make_v2_pkg("wasi_go_mod", "", wasi_wat))
-        .unwrap();
+    let printed = printed_lines(|| {
+        host.load_package(make_v2_pkg("wasi_go_mod", "", wasi_wat))
+            .unwrap();
+    });
+    assert!(
+        printed.contains(&"[wasi_go_mod] hello-from-wasi".to_string()),
+        "the server's console shows what a mod prints: {printed:?}"
+    );
     let logs = host.take_wasi_logs();
     assert_eq!(
         logs,

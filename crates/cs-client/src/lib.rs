@@ -20,6 +20,7 @@ pub mod movie;
 pub mod overview;
 pub mod own_spray;
 pub mod pitch_drift;
+pub(crate) mod player_sight;
 pub mod render;
 pub mod resource_files;
 pub mod spectator_inset;

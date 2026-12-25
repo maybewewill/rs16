@@ -10,6 +10,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- **The custom radar looks and works like the one of CS2** (`cl_radar_custom 1`, the picture of the map stays): one thin rim in the color of the HUD with a white mark for north outside of it (`cl_radar_north`), and for every player of the team a disc in a color of their own with a white point to where they look (`cl_teammate_colors_show`: 0 one color, 1 a color each, 2 with a letter). A teammate outside is a triangle on the rim that turns with them; the player with the bomb is an orange square.
+- **Rings on the custom radar show how far your noise is heard** (`cl_radar_noise` sets their opacity). Every step, landing, shot or other sound you make that others can hear sends one from your disc, as wide as the original's rule for volume over distance lets it be heard. Walking and crouching make none. They also show in demos, and without a sound device.
+- **The custom radar shows enemies you see** (`cl_radar_enemies 1`, until now it never showed any): a red disc while an enemy is really to be seen in your picture, then a red `?` at that place that fades within 5 seconds, and a red cross where you saw one die. Nothing is shown of an enemy behind a wall, a door, another player, a hostage, smoke or fog, outside of the picture or the scope, or while you are blind.
+- **Places of the map on the custom radar:** a thin red outline around every bomb place and a green one around rescue zones (`cl_radar_sites`), with the letters A and B, which stay at the rim when the place is outside. The letters are those painted in the map or named in its `.nav` file; where neither says it, there is none. Under the radar stands the name of the place you are at (`cl_radar_place_name`).
+- **Zoom of the custom radar:** `toggleradarscale` switches between `cl_radar_scale` and the new `cl_radar_scale_alternate`, and `cl_radar_scale_dynamic 1` zooms out until your team and the bomb are on it. While the scoreboard is open the radar is square and larger (`cl_radar_square_with_scoreboard`).
+- **The custom radar works on every map.** One without an overview picture gets a picture drawn from the floors of the map, of the storey you are on, which changes when you climb. It is made beside the game.
+- **The custom radar is there for spectators**, too, while they look through the eyes of a player: with that player in the middle, their noise, and what they see.
+- **The map stands out on the custom radar** before a bright sky and on dark maps: the ground is darker (`cl_hud_radar_background_alpha` is now 0.85, was 0.62), and a thin pale line runs around the map (`cl_radar_map_edge`, 0 takes it away).
+
 ## [2.0.0] - 2026-12-25
 
 ### Removed
@@ -118,6 +129,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The spray picture and color chosen in the options are sprayed. Before, the choice was only stored. The client keeps the picture as `tempdecal.wad` next to its `config.cfg`; the game's own file stays as it is.
 - The crosshair of a spectator's free look (`cl_observercrosshair`) is drawn, and goes with the first weapon. The name in the bar below stays that of the player watched before.
 - **A server loads plugins only when told to:** `--plugins-toml`, `--mods-dir`, `--amxx-dir`, or a `cstrike/configs/plugins.toml` in the game folder. The `configs/plugins.toml` beside the program no longer counts by itself, so a plain start is the original game. A server built without Python (`--features mod-py`) leaves Python plugins out and says so instead of stopping; the downloads and the Docker image have Python.
+- What a plugin prints or logs (`print`, `mod.log`, standard output of a WASM plugin) appears on the server's console with the plugin's name. A dedicated server used to drop it.
+- Bots drop to the floor in the freeze time like in the original. They used to float at the height of their spawn point until the round went live.
 - `/report` writes to the server log and tells the admins in the game. Before, it said "sent" and sent nothing.
 - The health check of the Docker image works.
 - **Retakes and Multi-1v1 put no player inside a wall:** Retakes finds its bomb sites and places in the map itself instead of using guessed tables, and Multi-1v1 checks every place it picks. Mods get `stand_spot`, `walk_area`, `ent_get_bounds` and `ent_set_angles`; Retakes now needs the `traces` permission.

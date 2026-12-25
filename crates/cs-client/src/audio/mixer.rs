@@ -636,6 +636,20 @@ pub fn snd_spatialize(
     (side(1.0 - dot), side(1.0 + dot))
 }
 
+/// How far away a sound can be heard at most: from there on [`snd_spatialize`], cut to whole
+/// 255ths, gives nothing for the nearer ear of a listener who has it at their side. The volume
+/// changes little about it. Without attenuation there is no end.
+pub fn hearing_distance(volume: f32, attenuation: f32) -> f32 {
+    let volume = ((volume * 255.0) as i32).min(255) as f32;
+    if volume < 1.0 {
+        return 0.0;
+    }
+    if attenuation <= 0.0 {
+        return f32::INFINITY;
+    }
+    (1.0 - 0.5 / volume) * SOUND_NOMINAL_CLIP_DIST / attenuation
+}
+
 pub fn normalize_sound_path(rel: &str) -> String {
     let lower = rel.trim().replace('\\', "/").to_ascii_lowercase();
     let trimmed = lower.trim_start_matches(['/', '*']);
@@ -886,6 +900,41 @@ mod tests {
         m.start_sound(None, &s, false);
         let (l, r) = m.channel_gains(9, chan::BODY).expect("playing");
         assert!((l - 0.5).abs() < 0.01 && (r - 0.5).abs() < 0.01, "{l} {r}");
+    }
+
+    #[test]
+    fn a_sound_is_heard_up_to_its_hearing_distance() {
+        for (volume, attenuation) in [(1.0, 0.8), (0.35, 0.8), (1.0, 0.28), (0.02, 2.0)] {
+            let reach = hearing_distance(volume, attenuation);
+            let heard = |distance: f32| {
+                let mut m = GoldSrcMixer::new();
+                m.insert_cached_wav("a.wav", &dc_wav(22_050, 8_000));
+                // At the side, where it is loudest.
+                let ears = ListenerState {
+                    right: Vec3::Y,
+                    ..listener()
+                };
+                let at = ears.origin + Vec3::Y * distance;
+                m.update_listener_and_entities(ears, &HashMap::from([(9, at)]));
+                let s = SoundStart::by_name(
+                    "a.wav",
+                    9,
+                    chan::BODY,
+                    at,
+                    volume,
+                    attenuation,
+                    PITCH_NORM,
+                );
+                m.start_sound(None, &s, false);
+                m.channel_gains(9, chan::BODY)
+                    .is_some_and(|(l, r)| l + r > 0.0)
+            };
+            assert!(heard(reach - 1.0), "{volume} {attenuation} {reach}");
+            assert!(!heard(reach + 1.0), "{volume} {attenuation} {reach}");
+        }
+        assert_eq!(hearing_distance(0.003, 0.8), 0.0);
+        assert_eq!(hearing_distance(f32::NAN, 0.8), 0.0);
+        assert_eq!(hearing_distance(1.0, 0.0), f32::INFINITY);
     }
 
     #[test]

@@ -27,6 +27,7 @@ use crate::ui::hud_extras::{
 use crate::ui::hud_message::{self, message_start, shown_text};
 use crate::ui::vgui2::{VguiRuntime, VguiTextDrawOpts};
 use crate::ui::weapon_menu::WeaponMenu;
+use crate::view::PlayerPose;
 
 const TEAM_CT_COLOR: Color32 = Color32::from_rgb(153, 204, 255);
 const TEAM_T_COLOR: Color32 = Color32::from_rgb(255, 64, 64);
@@ -35,7 +36,7 @@ const CHAT_SPEC_COLOR: Color32 = Color32::from_rgb(204, 204, 204);
 const STATUS_BAR_COLOR: Color32 = Color32::from_rgb(255, 178, 0);
 const CHAT_GREEN_COLOR: Color32 = Color32::from_rgb(0, 204, 0);
 
-use super::custom_radar::{self, RadarMotion, RadarSettings};
+use super::custom_radar::{self, RadarMap, RadarMotion, RadarSettings};
 pub use super::say_text::HudChatEntry;
 use super::say_text::{CHAT_LEFT, CHAT_LINES, SayTextSpan, chat_top, say_text_spans, wrap_spans};
 
@@ -1565,6 +1566,11 @@ pub struct HudExtrasContext<'a> {
     pub radar_visible: bool,
     /// The custom radar takes the place of the original one.
     pub custom_radar: Option<RadarSettings>,
+    /// The player a spectator looks through, for the custom radar: in the original there is no
+    /// radar for spectators.
+    pub watched: Option<PlayerPose>,
+    /// What the custom radar knows of the map.
+    pub radar_map: Option<&'a RadarMap>,
     /// `cl_crosshair_sniper_width` with `cl_crosshair_custom`, 1 is the original.
     pub scope_line: f32,
     /// `cl_observercrosshair` with `crosshair`.
@@ -1603,6 +1609,8 @@ impl Default for HudExtrasContext<'_> {
             tracked_players: 0,
             radar_visible: true,
             custom_radar: None,
+            watched: None,
+            radar_map: None,
             scope_line: 1.0,
             observer_crosshair: true,
             nvg_alpha: 110,
@@ -1839,13 +1847,33 @@ fn draw_cs16_hud_impl(
         .get(&extras.local_number)
         .is_some_and(|p| p.attrib & 1 != 0);
     let radar = vis.radar && state.health_told && extras.radar_visible && !marked_dead;
+    let watching = extras.watched.is_some_and(|watched| {
+        let player = state.players.get(&watched.number);
+        // The server hides the health of a spectator, and with it the original radar.
+        let hidden = state.hidden & HIDEHUD_ALL != 0 || extras.observer_mode != 4;
+        !hidden && extras.radar_visible && player.is_some_and(|p| p.attrib & 1 == 0)
+    });
     // Before the parts it can be moved under.
     if let Some(settings) = extras.custom_radar.as_ref()
-        && radar
+        && (radar || watching)
         && extras.hud_draw
     {
         let vfs = font_ctx.as_ref().and_then(|f| f.vfs);
-        custom_radar::draw(&painter, settings, hud, extras, vfs, list);
+        let name = custom_radar::draw(&painter, settings, hud, extras, vfs, list);
+        if let Some(name) = name {
+            let anchor = egui::Align2::CENTER_TOP;
+            let (at, fallback) = (name.at, ENGINE_TEXT_FALLBACK);
+            hud_paint_text(
+                ctx,
+                &painter,
+                &mut font_ctx,
+                anchor,
+                at,
+                name.text,
+                fallback,
+                name.color,
+            );
+        }
     }
     if vis.radar && state.health_told && extras.hud_draw {
         let pain = extras.anim.map_or([0.0; 4], |a| a.pain_fades);

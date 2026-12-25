@@ -39,6 +39,7 @@ use cs_client::resource_files::VfsResourceFiles;
 use cs_client::spectator_keys::{SpecKey, SpecKeys, is_duck_key};
 use cs_client::ui::chat::ChatInputUi;
 use cs_client::ui::console::{ConsoleRenderCtx, ConsoleUi};
+use cs_client::ui::custom_radar::{Eyes, RadarMap, RadarSettings};
 use cs_client::ui::hud::{
     HudAnimState, HudExtrasContext, HudSprites, HudView, PickupHistory, compute_hud_visibility,
     draw_connect_message, draw_cs16_hud_with_runtime, draw_voice_speakers_retail,
@@ -77,7 +78,7 @@ use cs_client::ui::{
     draw_ljstats, draw_r_speeds, draw_showkeys, draw_showpos, draw_showspeed,
     should_draw_dynamic_crosshair,
 };
-use cs_client::view::{FrameView, MapFxWorld, ViewBuilder, ViewInputs};
+use cs_client::view::{FrameView, MapFxWorld, PlayerPose, ViewBuilder, ViewInputs};
 use cs_clientcore::commands::{engine_forward, goes_to_server, join_command};
 use cs_clientcore::cvars::sort_userinfo;
 use cs_clientcore::hud::{DeathNotice, HudClientData, HudState, VguiMenuState};
@@ -522,6 +523,7 @@ pub struct WebClientState {
     pub password_ui: ServerPasswordUi,
     pub disconnect_err_ui: DisconnectErrorDialog,
     overview_tex: Option<OverviewMapTex>,
+    radar_map: RadarMap,
     /// `gfx.wad`'s `PAUSED` picture: not tried yet / tried and absent / loaded.
     paused_plaque: Option<Option<PausedPlaque>>,
     overview_map_name: String,
@@ -669,6 +671,7 @@ impl WebClientState {
             password_ui: ServerPasswordUi::default(),
             disconnect_err_ui: DisconnectErrorDialog::default(),
             overview_tex: None,
+            radar_map: RadarMap::default(),
             paused_plaque: None,
             overview_map_name: String::new(),
             scoreboard_toggled: false,
@@ -912,6 +915,7 @@ impl WebClientState {
         self.spectator_ui.load_assets(vfs);
         self.command_menu_ui.load_from_vfs(vfs);
         self.overview_tex = None;
+        self.radar_map = RadarMap::default();
         self.overview_map_name.clear();
         self.wav_loop_cache.clear();
         self.wav_dur_cache.clear();
@@ -1369,6 +1373,7 @@ impl WebClientState {
         self.loading_ui.visible = false;
         self.disconnect_err_ui.open = false;
         self.overview_tex = None;
+        self.radar_map = RadarMap::default();
         self.overview_map_name.clear();
         self.scoreboard_toggled = false;
         self.menu_ui.visible = false;
@@ -1523,6 +1528,7 @@ impl WebClientState {
         self.command_menu_ui.set_open(false);
         self.loading_ui.visible = false;
         self.overview_tex = None;
+        self.radar_map = RadarMap::default();
         self.overview_map_name.clear();
         self.scoreboard_toggled = false;
         self.menu_ui.visible = true;
@@ -2821,6 +2827,11 @@ impl WebClientState {
         }
     }
 
+    /// Whose radar a spectator gets. None with the little picture, which is a map itself.
+    fn radar_watches(&self, view: &FrameView) -> Option<PlayerPose> {
+        view.watched.filter(|_| self.cvars.get_i32("spec_pip") == 0)
+    }
+
     fn spec_set_modes(&mut self, main: i32, inset: i32) {
         let out = cs_client::spectator_inset::set_modes(self.spec_state(), main, inset);
         self.spec_apply_modes(out);
@@ -3421,6 +3432,8 @@ impl WebClientState {
             predicted_view_anims,
             cl_lw: self.cvars.get_bool("cl_lw"),
             tracer: cs_client::render::particles::TracerParams::from_cvars(&self.cvars),
+            player_sight: self.cvars.get_bool("cl_radar_custom")
+                && self.cvars.get_bool("cl_radar_enemies"),
         };
         let view_angles = Vec3::new(self.camera.pitch_deg, self.camera.yaw_deg, 0.0);
 
@@ -3552,13 +3565,19 @@ impl WebClientState {
                     .step_with_pose(&conn.fx().hud, sess_now, origin, angles);
             }
         }
-        if self.cvars.get_bool("cl_radar_custom")
+        if let Some(settings) = RadarSettings::from_cvars(&self.cvars)
             && let Some(fv) = &built_view
         {
-            let number = self.local_slot().map_or(0, |s| s.saturating_add(1));
+            let watched = self.radar_watches(fv);
+            let own = self.local_slot().map_or(0, |s| s.saturating_add(1));
+            let eyes = Eyes {
+                number: watched.map_or(own, |w| w.number),
+                origin: watched.map_or(origin, |w| w.origin),
+                watched: watched.is_some(),
+            };
             if let Some(hud) = session_hud(&self.session) {
                 let radar = &mut self.hud_anim.radar;
-                radar.step(hud, number, &fv.player_poses, sess_now);
+                radar.step(&settings, hud, eyes, &fv.player_poses, sess_now);
             }
         }
 
@@ -3579,7 +3598,14 @@ impl WebClientState {
             built_view.as_ref().is_some_and(|v| v.waterlevel >= 3),
         );
 
+        // The custom radar shows how far the own noise goes, also while the page may not play any.
+        let rings = self.cvars.get_bool("cl_radar_custom");
         for sc in drained_sounds {
+            if let SoundCommand::Start(start) = &sc
+                && rings
+            {
+                self.hud_anim.radar.hear(start, local_entity, sess_now);
+            }
             self.push_sound_event(sc, listener, right, local_entity);
         }
 
@@ -3634,6 +3660,9 @@ impl WebClientState {
                     ps.attenuation,
                     ps.pitch.clamp(2, 255) as u8,
                 );
+                if rings {
+                    self.hud_anim.radar.hear(&start, local_entity, sess_now);
+                }
                 self.push_sound_event(SoundCommand::Start(start), listener, right, local_entity);
             }
         }
@@ -4957,6 +4986,18 @@ impl WebClientState {
             self.overview_map_name = map_name.clone();
             self.overview_tex = OverviewMapTex::load(ctx, vfs, &map_name);
         }
+        if self.cvars.get_bool("cl_radar_custom") && !map_name.is_empty() {
+            let line = self.radar_map.step(
+                ctx,
+                self.loaded_bsp.as_ref(),
+                self.vfs.as_ref(),
+                self.overview_tex.is_some(),
+                self.hud_anim.radar.me(),
+            );
+            if let Some(line) = line {
+                self.cvars.info(line);
+            }
+        }
 
         let (names, owned, local_ping_ms) = match &self.session {
             SessionMode::Idle => (BTreeMap::new(), HashSet::new(), 0u16),
@@ -5197,6 +5238,8 @@ impl WebClientState {
                     titles: Some(&self.titles),
                     loc: self.loc.as_ref(),
                     overview: self.overview_tex.as_ref(),
+                    radar_map: Some(&self.radar_map),
+                    watched: self.radar_watches(fv),
                     buckets: Some(&self.weapon_menu),
                     anim: Some(&self.hud_anim),
                     chat_entries: Some(&chat_entries),

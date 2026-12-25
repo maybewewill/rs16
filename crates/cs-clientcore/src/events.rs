@@ -1121,6 +1121,7 @@ fn vehicle(ev: &QueuedEvent) -> EventFx {
         attenuation: ATTN_NORM,
         pitch: pitch.max(2),
         flags: 0,
+        from_demo: false,
     }))
 }
 

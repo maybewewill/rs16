@@ -27,7 +27,8 @@ pub use impacts::{
 };
 pub use mixer::{
     GoldSrcMixer, ListenerState, MAX_DYNAMIC_CHANNELS, MAX_STATIC_CHANNELS, MIX_SAMPLE_RATE,
-    SOUND_NOMINAL_CLIP_DIST, SoundFadeState, normalize_sound_path, snd_spatialize,
+    SOUND_NOMINAL_CLIP_DIST, SoundFadeState, hearing_distance, normalize_sound_path,
+    snd_spatialize,
 };
 pub use music::{MusicCommand, MusicController};
 #[cfg(not(target_arch = "wasm32"))]

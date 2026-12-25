@@ -75,6 +75,7 @@ const COMMAND_ORDER: &[&str] = &[
     "hud_saytext",
     "hideradar",
     "drawradar",
+    "toggleradarscale",
     "clearplayers",
     "trackplayer",
     "adjust_crosshair",

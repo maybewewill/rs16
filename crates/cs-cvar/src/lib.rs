@@ -94,6 +94,7 @@ const CLIENT_DLL_COMMANDS: &[&str] = &[
     "clearplayers",
     "drawradar",
     "hideradar",
+    "toggleradarscale",
     "gunsmoke",
     "autobuy",
     "rebuy",
@@ -615,6 +616,10 @@ const KNOWN_COMMANDS: &[(&str, &str)] = &[
     ("drawradar", "Show the radar"),
     ("hideradar", "Hide the radar"),
     (
+        "toggleradarscale",
+        "Switch the custom radar between cl_radar_scale and cl_radar_scale_alternate",
+    ),
+    (
         "gunsmoke",
         "Turn the smoke at the muzzle of your gun on or off",
     ),
@@ -1074,6 +1079,8 @@ pub struct CVarRegistry {
     /// `CHudRadar` enable byte (client.dll `this+128`, set by `drawradar` / `hideradar`); the radar
     /// is only drawn while it is `1`, and `1` after `Init`.
     radar_visible: bool,
+    /// `toggleradarscale`: `cl_radar_scale_alternate` counts.
+    radar_scale_alternate: bool,
     /// The byte `gunsmoke` toggles (client.dll `0x1011c2a8`), 0 at the start.
     gun_smoke: bool,
     /// The player watched last (client.dll `0x10117db4`) and those marked with `trackplayer`.
@@ -1122,6 +1129,7 @@ impl CVarRegistry {
             nvg_adjust: NVG_ALPHA_DEFAULT,
             client_commands: Vec::new(),
             radar_visible: true,
+            radar_scale_alternate: false,
             gun_smoke: false,
             watched_player: 0,
             tracked_players: 0,
@@ -1182,6 +1190,11 @@ impl CVarRegistry {
     /// Whether the radar is enabled (`drawradar` / `hideradar`).
     pub fn radar_visible(&self) -> bool {
         self.radar_visible
+    }
+
+    /// Whether `cl_radar_scale_alternate` is the zoom of the custom radar (`toggleradarscale`).
+    pub fn radar_scale_alternate(&self) -> bool {
+        self.radar_scale_alternate
     }
 
     /// Whether the gun on the screen smokes (`gunsmoke`).
@@ -2276,6 +2289,7 @@ impl CVarRegistry {
             // `CHudRadar::Redraw` (0x1004d9e0) tests before drawing.
             "drawradar" => self.radar_visible = true,
             "hideradar" => self.radar_visible = false,
+            "toggleradarscale" => self.radar_scale_alternate = !self.radar_scale_alternate,
             // client.dll 0x100515b0.
             "gunsmoke" => self.gun_smoke = !self.gun_smoke,
             // client.dll 0x1004fdf0 / 0x1004fdb0.
@@ -3604,6 +3618,21 @@ mod tests {
         assert_eq!(reg.nvg_adjust(), 120);
         reg.handle_key_bind("j", false);
         assert_eq!(reg.nvg_adjust(), 110);
+    }
+
+    #[test]
+    fn toggleradarscale_switches_between_the_two_zooms() {
+        let mut reg = CVarRegistry::new_with_defaults();
+        reg.set_forward_unknown(true);
+        assert!(!reg.radar_scale_alternate());
+        for on in [true, false, true] {
+            assert!(
+                reg.execute_script("toggleradarscale").is_empty(),
+                "not forwarded"
+            );
+            assert_eq!(reg.radar_scale_alternate(), on);
+        }
+        assert!(CVarRegistry::known_command_names().any(|n| n == "toggleradarscale"));
     }
 
     #[test]

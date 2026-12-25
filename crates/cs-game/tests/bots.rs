@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use common::{Bench, entity};
 use cs_assets::bsp::{BspMap, BspModel, ClipNode, Entity, Leaf, LightmapAtlas, Node, Plane};
+use cs_engine::consts::FL_ONGROUND;
 use cs_engine::{EngineApi, GameDll, ServerMap};
 use cs_game::GameState;
 use cs_game::mod_hooks::CsHookSink;
@@ -147,6 +148,39 @@ fn bot_bench(ct_pos: &str, t_pos: &str, max_clients: u8) -> Bench {
     let _ = b.server.console_command("bot_difficulty 1");
     b.idle_cmds = true;
     b
+}
+
+/// The original runs a bot's command with its real length every frame, frozen or not, so a bot
+/// that spawns above the floor has dropped to it long before the round goes live.
+#[test]
+fn bots_drop_to_the_floor_during_the_freeze_time() {
+    let mut b = bot_bench("200 0 80", "-200 0 80", 8);
+    let _ = b.server.console_command("mp_freezetime 6");
+    let _ = b.server.console_command("bot_add_t");
+    let _ = b.server.console_command("bot_add_ct");
+    b.step(40);
+    b.run(|g, eng| g.restart_round_now(eng));
+    let bots = |b: &mut Bench| -> Vec<(f32, bool)> {
+        b.run(|game, eng| {
+            assert!(game.state().rules.is_freeze_period());
+            (0..eng.max_clients())
+                .filter(|&s| eng.is_fake_client(s))
+                .map(|s| {
+                    let v = eng.ent(eng.client_edict(s)).unwrap();
+                    (v.origin.z, v.flags & FL_ONGROUND != 0)
+                })
+                .collect()
+        })
+    };
+    let spawned = bots(&mut b);
+    assert_eq!(spawned.len(), 2);
+    assert!(spawned.iter().any(|&(z, _)| z > 70.0), "{spawned:?}");
+    b.step(100);
+    let landed = bots(&mut b);
+    assert!(
+        landed.iter().all(|&(z, on)| (z - 36.0).abs() < 0.1 && on),
+        "a bot floats at its spawn point: {landed:?}"
+    );
 }
 
 #[test]

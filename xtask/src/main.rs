@@ -266,7 +266,10 @@ fn run_web_build(args: impl Iterator<Item = String>) -> Result<ExitCode, String>
     }
 
     let profile_dir = if release { "release" } else { "debug" };
-    let wasm_path = PathBuf::from("target/wasm32-unknown-unknown")
+    let target_dir =
+        std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| "target".into(), PathBuf::from);
+    let wasm_path = target_dir
+        .join("wasm32-unknown-unknown")
         .join(profile_dir)
         .join("cs-web.wasm");
     if !wasm_path.exists() {

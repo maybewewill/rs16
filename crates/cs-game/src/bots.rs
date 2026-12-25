@@ -3149,6 +3149,8 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
         // orientation (zero twitching, spinning, firing, or radio spam) until FreezeTimeEnd.
         if freeze_period {
             let id = eng.client_edict(slot_u8);
+            // The command keeps its real length, so gravity takes a bot down to the floor.
+            let msec;
             let spawn_yaw = {
                 let ent_yaw = eng.ent(id).map_or(0.0, |v| v.angles.y);
                 let Some(b) = g.bots.slots[slot].as_mut() else {
@@ -3168,8 +3170,8 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
                     pitch_deg: 0.0,
                     ..BotCmd::default()
                 };
-                b.prev_cmd_time = now_f32;
                 b.next_full_think = now_f32;
+                msec = b.take_msec(now_f32);
                 yaw
             };
             let viewangles = Vec3::new(0.0, spawn_yaw, 0.0);
@@ -3177,7 +3179,7 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
                 v.v_angle = viewangles;
                 v.angles = viewangles;
             }
-            eng.run_player_move(slot_u8, viewangles, 0.0, 0.0, 0.0, 0, 0, 0);
+            eng.run_player_move(slot_u8, viewangles, 0.0, 0.0, 0.0, 0, 0, msec);
             continue;
         }
 

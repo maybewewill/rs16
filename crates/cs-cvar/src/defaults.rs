@@ -3166,13 +3166,18 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         ),
         (
             "cl_hud_radar_background_alpha",
-            "0.62",
+            "0.85",
             "Custom radar: opacity of the ground under the map (0 to 1)",
         ),
         (
             "cl_radar_map_alpha",
             "1",
             "Custom radar: opacity of the picture of the map (0 to 1)",
+        ),
+        (
+            "cl_radar_map_edge",
+            "1",
+            "Custom radar: opacity of the thin line around the map (0 to 1, 0 = none)",
         ),
         (
             "cl_radar_icon_scale",
@@ -3183,6 +3188,51 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
             "cl_radar_view_cone",
             "1",
             "Custom radar: opacity of the cone the player looks into (0 to 1)",
+        ),
+        (
+            "cl_radar_noise",
+            "1",
+            "Custom radar: opacity of the rings that show how far your noise is heard (0 to 1)",
+        ),
+        (
+            "cl_radar_sites",
+            "1",
+            "Custom radar: outlines of the bomb places with their letters, and of the rescue zones",
+        ),
+        (
+            "cl_radar_place_name",
+            "1",
+            "Custom radar: the name of the place you are at, as far as the map tells it",
+        ),
+        (
+            "cl_radar_enemies",
+            "1",
+            "Custom radar: enemies you see right now, and for 5 seconds where you saw them last",
+        ),
+        (
+            "cl_radar_square_with_scoreboard",
+            "1",
+            "Custom radar: square and larger while the scoreboard is open",
+        ),
+        (
+            "cl_radar_scale_alternate",
+            "1",
+            "Custom radar: the other zoom, toggleradarscale switches to it (0.25 to 1)",
+        ),
+        (
+            "cl_radar_scale_dynamic",
+            "0",
+            "Custom radar: zooms out until teammates and the bomb are on it",
+        ),
+        (
+            "cl_radar_north",
+            "1",
+            "Custom radar: a white triangle on the rim points north",
+        ),
+        (
+            "cl_teammate_colors_show",
+            "1",
+            "Custom radar: 0 = one color for the team, 1 = one for each player, 2 = also letters",
         ),
         (
             "cl_buymenu_style",

@@ -66,6 +66,7 @@ use cs_client::render::{RenderSettings, Renderer, SceneCvars, SceneDynamicData};
 use cs_client::spectator_keys::{SpecKey, SpecKeys, is_duck_key};
 use cs_client::ui::chat::ChatInputUi;
 use cs_client::ui::console::{ConsoleRenderCtx, ConsoleUi};
+use cs_client::ui::custom_radar::{Eyes, RadarMap, RadarSettings};
 use cs_client::ui::double_click::set_limits;
 use cs_client::ui::hud::{
     HudAnimState, HudExtrasContext, HudSprites, HudView, PickupHistory, compute_hud_visibility,
@@ -106,7 +107,7 @@ use cs_client::ui::{
     draw_ljstats, draw_r_speeds, draw_showkeys, draw_showpos, draw_showspeed,
     should_draw_dynamic_crosshair,
 };
-use cs_client::view::{FrameView, ViewInputs, ViewStats};
+use cs_client::view::{FrameView, PlayerPose, ViewInputs, ViewStats};
 use cs_client::window_events::{HeardKeys, LastCursor, always_for_egui};
 use cs_clientcore::message_load::message_load_lines;
 use cs_pm::collision::Hull;
@@ -433,6 +434,7 @@ pub struct Cs16App {
     weapon_menu: WeaponMenu,
     titles: TitlesTable,
     overview_tex: Option<OverviewMapTex>,
+    radar_map: RadarMap,
     /// The map whose overview file `map_spec` holds; the map camera started from it.
     map_spec_name: String,
     map_spec: cs_assets::vgui_scripts::OverviewSpec,
@@ -735,6 +737,7 @@ impl Cs16App {
             weapon_menu: WeaponMenu::default(),
             titles,
             overview_tex: None,
+            radar_map: RadarMap::default(),
             map_spec_name: String::new(),
             map_spec: cs_assets::vgui_scripts::OverviewSpec::parse(""),
             map_sprites: None,
@@ -857,6 +860,11 @@ impl Cs16App {
                 })
             })
             .unwrap_or(0)
+    }
+
+    /// Whose radar a spectator gets. None with the little picture, which is a map itself.
+    fn radar_watches(&self, view: &FrameView) -> Option<PlayerPose> {
+        view.watched.filter(|_| self.cvars.get_i32("spec_pip") == 0)
     }
 
     fn spec_state(&self) -> cs_client::spectator_inset::SpecState {
@@ -1684,6 +1692,7 @@ impl Cs16App {
         self.command_menu_ui.set_open(false);
         self.disconnect_err_ui.open = false;
         self.overview_tex = None;
+        self.radar_map = RadarMap::default();
         self.overview_map_name.clear();
         self.map_spec_name.clear();
         self.scoreboard_toggled = false;
@@ -2015,6 +2024,7 @@ impl Cs16App {
         self.command_menu_ui.set_open(false);
         self.loading_ui.visible = false;
         self.overview_tex = None;
+        self.radar_map = RadarMap::default();
         self.overview_map_name.clear();
         self.map_spec_name.clear();
         self.scoreboard_toggled = false;
@@ -2203,9 +2213,17 @@ impl Cs16App {
         } else {
             None
         };
+        // The custom radar shows how far the own noise goes, also without a sound device.
+        let rings = self.cvars.get_bool("cl_radar_custom");
+        let now = self.session.now();
         for cmd in self.session.take_sounds() {
             if let SoundCommand::RoomType(rt) = &cmd {
                 self.cvars.set("room_type", rt.to_string());
+            }
+            if let SoundCommand::Start(start) = &cmd
+                && rings
+            {
+                self.hud_anim.radar.hear(start, local_entity, now);
             }
             self.audio
                 .handle_sound_command(self.vfs.as_ref(), &cmd, occ_ref);
@@ -2235,6 +2253,9 @@ impl Cs16App {
                     s.attenuation,
                     s.pitch.clamp(2, 255) as u8,
                 );
+                if rings {
+                    self.hud_anim.radar.hear(&start, local_entity, now);
+                }
                 self.audio.handle_sound_command(
                     self.vfs.as_ref(),
                     &SoundCommand::Start(start),
@@ -4652,6 +4673,8 @@ impl Cs16App {
                 predicted_view_anims: self.session.drain_view_anims(),
                 cl_lw: self.cvars.get_bool("cl_lw"),
                 tracer: cs_client::render::particles::TracerParams::from_cvars(&self.cvars),
+                player_sight: self.cvars.get_bool("cl_radar_custom")
+                    && self.cvars.get_bool("cl_radar_enemies"),
             };
             let angles = Vec3::new(
                 finite_or(self.camera.pitch_deg, 0.0),
@@ -4701,11 +4724,19 @@ impl Cs16App {
             };
             self.session
                 .with_hud(|h| self.hud_anim.step_with_pose(h, hud_now, origin, angles));
-            if self.cvars.get_bool("cl_radar_custom") && has_view {
-                let number = self.session.local_slot().map_or(0, |s| s.saturating_add(1));
+            if let Some(settings) = RadarSettings::from_cvars(&self.cvars).filter(|_| has_view) {
+                let watched = self.radar_watches(&self.frame_view);
+                let eyes = Eyes {
+                    number: watched.map_or_else(
+                        || self.session.local_slot().map_or(0, |s| s.saturating_add(1)),
+                        |w| w.number,
+                    ),
+                    origin: watched.map_or(origin, |w| w.origin),
+                    watched: watched.is_some(),
+                };
                 let (radar, poses) = (&mut self.hud_anim.radar, &self.frame_view.player_poses);
                 self.session
-                    .with_hud(|h| radar.step(h, number, poses, hud_now));
+                    .with_hud(|h| radar.step(&settings, h, eyes, poses, hud_now));
             }
         }
 
@@ -4913,6 +4944,21 @@ impl Cs16App {
                 self.map_sprites = Some(MapSprites::load(&rt.egui_ctx, vfs));
             }
         }
+        if self.cvars.get_bool("cl_radar_custom")
+            && !map_name.is_empty()
+            && let Some(rt) = &self.runtime
+        {
+            let line = self.radar_map.step(
+                &rt.egui_ctx,
+                self.session.map_bsp(),
+                self.vfs.as_ref(),
+                self.overview_tex.is_some(),
+                self.hud_anim.radar.me(),
+            );
+            if let Some(line) = line {
+                self.cvars.info(line);
+            }
+        }
         if !map_name.is_empty() && self.map_spec_name != map_name {
             self.map_spec_name = map_name.clone();
             self.map_spec = self
@@ -4983,6 +5029,7 @@ impl Cs16App {
 
         let host_seconds = self.host_seconds();
         let grid_has_keys = self.buy_grid_on_top();
+        let radar_watched = self.radar_watches(&self.frame_view);
         let Some(rt) = &mut self.runtime else {
             return false;
         };
@@ -5105,6 +5152,8 @@ impl Cs16App {
                 titles: Some(&self.titles),
                 loc: self.loc.as_ref(),
                 overview: self.overview_tex.as_ref(),
+                radar_map: Some(&self.radar_map),
+                watched: radar_watched,
                 buckets: Some(&self.weapon_menu),
                 anim: Some(&self.hud_anim),
                 chat_entries: Some(&chat_entries),
@@ -6446,6 +6495,7 @@ impl Cs16App {
         self.vgui_rt.invalidate_cache();
         self.map_sprites = None;
         self.overview_tex = None;
+        self.radar_map = RadarMap::default();
         self.overview_map_name.clear();
         self.menu_ui.clear_texture_caches();
 
@@ -9149,3 +9199,7 @@ mod gap_regress_d4_app;
 #[cfg(test)]
 #[path = "gap_regress_d6_app.rs"]
 mod gap_regress_d6_app;
+
+#[cfg(test)]
+#[path = "noise_rings_app.rs"]
+mod noise_rings_app;
