@@ -42,7 +42,7 @@ impl Cs16App {
             ),
             // 0x101bbce0
             "hideconsole" => {
-                self.console_ui.open = false;
+                self.console_ui.hide();
                 self.sync_cursor_capture();
                 String::new()
             }

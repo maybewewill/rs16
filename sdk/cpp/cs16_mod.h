@@ -265,6 +265,13 @@ int32_t cs16_ent_get_origin(int32_t idx, float *out_xyz);
 CS16_IMPORT("ent_set_origin")
 int32_t cs16_ent_set_origin(int32_t idx, float x, float y, float z);
 
+CS16_IMPORT("ent_set_angles")
+int32_t cs16_ent_set_angles(int32_t idx, float pitch, float yaw, float roll);
+
+/* out_box: mins x y z, maxs x y z. */
+CS16_IMPORT("ent_get_bounds")
+int32_t cs16_ent_get_bounds(int32_t idx, float *out_box);
+
 CS16_IMPORT("ent_get_velocity")
 int32_t cs16_ent_get_velocity(int32_t idx, float *out_xyz);
 
@@ -352,6 +359,16 @@ int32_t cs16_timer_cancel(int32_t timer_id);
 
 CS16_IMPORT("trace_line")
 float cs16_trace_line(float x1, float y1, float z1, float x2, float y2, float z2);
+
+/* 1: a standing player dropped from the point stands at out_xyz; 0: it does not fit there;
+ * -1: no collision data or permission. */
+CS16_IMPORT("stand_spot")
+int32_t cs16_stand_spot(float x, float y, float z, float max_drop, float *out_xyz);
+
+/* Writes at most cap records of 20 bytes: float origin[3], float distance, int32_t parent. */
+CS16_IMPORT("walk_area")
+int32_t cs16_walk_area(float x1, float y1, float z1, float x2, float y2, float z2,
+                       float max_distance, void *out_spots, int32_t cap);
 
 CS16_IMPORT("precache_sound")
 int32_t cs16_precache_sound(const char *ptr, int32_t len);

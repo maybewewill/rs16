@@ -18,6 +18,8 @@ from cs16 import mod, vfx, Color, HookAction, Armor, Team, Menu
     id="multi_1v1",
     name="Multi-1v1 Arena Ladder",
     version="1.0.0",
+    # Placing a full server on a map short of room takes more than the default.
+    fuel_per_frame=3000000,
     author="cs16-rs",
     description="Competitive Arena 1..N 1v1 duel ladder with /guns preferences, arena isolation, and Elo leaderboard",
     permissions=[
@@ -44,6 +46,10 @@ LEADERBOARD_TABLE = "multi_1v1_elo"
 ARENA_SPACING = 1200.0
 ARENA_ROW_SPACING = 640.0
 DUEL_HALF_DIST = 320.0
+DUEL_MIN_DIST = 256.0
+# Horizontal distance two players keep, unless they stand on different floors.
+SPOT_APART = 48.0
+FLOOR_APART = 72.0
 WORLD_SAFE_LIMIT = 3600.0
 
 FALLBACK_LANG_TOML = """
@@ -260,18 +266,11 @@ def _point_in_bounds(pt):
     )
 
 
-def _spawn_is_clear(pt):
+def _standing_spot(pt):
+    """Where a duelist dropped from ``pt`` stands, or ``None`` if it does not fit there."""
     if not _point_in_bounds(pt):
-        return False
-    try:
-        # Verify vertical head clearance isn't embedded in solid world geometry.
-        frac = mod.trace_fraction(
-            (pt[0], pt[1], pt[2] + 8.0),
-            (pt[0], pt[1], pt[2] + 56.0),
-        )
-        return frac >= 0.95
-    except Exception:
-        return True
+        return None
+    return mod.stand_spot(pt, 512.0)
 
 
 def _dist_sq(a, b):
@@ -281,58 +280,41 @@ def _dist_sq(a, b):
     return dx * dx + dy * dy + dz * dz
 
 
-def _collect_map_spawns():
-    t_pts = []
-    ct_pts = []
-    try:
-        for ent in mod.entities("info_player_deathmatch"):
-            pos = ent.origin
-            if _spawn_is_clear(pos):
-                t_pts.append(pos)
-        for ent in mod.entities("info_player_start"):
-            pos = ent.origin
-            if _spawn_is_clear(pos):
-                ct_pts.append(pos)
-    except Exception:
-        return [], []
-    return t_pts, ct_pts
+def _apart(a, b):
+    """Whether two players at ``a`` and ``b`` are clear of each other."""
+    dx = a[0] - b[0]
+    dy = a[1] - b[1]
+    return dx * dx + dy * dy >= SPOT_APART * SPOT_APART or abs(a[2] - b[2]) >= FLOOR_APART
 
 
-def _select_map_arena_pair(arena_num, t_pts, ct_pts):
-    idx = max(0, arena_num - 1)
-    if t_pts and ct_pts:
-        a = t_pts[idx % len(t_pts)]
-        # Pick the CT spawn matching this arena index (or the farthest distinct point
-        # if the naive pairing is too close).
-        b = ct_pts[idx % len(ct_pts)]
-        if _dist_sq(a, b) < 256.0 * 256.0 and len(ct_pts) > 1:
-            best = b
-            best_d2 = _dist_sq(a, b)
-            for cand in ct_pts:
-                d2 = _dist_sq(a, cand)
-                if d2 > best_d2:
-                    best = cand
-                    best_d2 = d2
-            b = best
-        return a, b
-    all_pts = t_pts if t_pts else ct_pts
-    if len(all_pts) >= 2:
-        half = len(all_pts) // 2
-        a = all_pts[idx % len(all_pts)]
-        b = all_pts[(idx + max(1, half)) % len(all_pts)]
-        return a, b
-    return None
+def _claim(pt, pool, taken):
+    if pt is None or not all(_apart(pt, other) for other in taken):
+        return
+    pool.append(pt)
+    taken.append(pt)
 
 
-def arena_spawns(arena_num):
-    t_pts, ct_pts = _collect_map_spawns()
-    pair = _select_map_arena_pair(arena_num, t_pts, ct_pts)
-    if pair is not None:
-        return pair
+def _spawn_places(classname, count, taken):
+    """Up to ``count`` places of one side: its spawn points, then the room around them."""
+    spawns = [ent.origin for ent in mod.entities(classname)]
+    pool = []
+    for pos in spawns:
+        _claim(_standing_spot(pos), pool, taken)
+    for pos in spawns:
+        if len(pool) >= count:
+            break
+        low = (pos[0] - 8.0, pos[1] - 8.0, pos[2] - 40.0)
+        high = (pos[0] + 8.0, pos[1] + 8.0, pos[2])
+        for spot in mod.walk_area(low, high, 192.0):
+            if len(pool) >= count:
+                break
+            _claim(spot["origin"], pool, taken)
+    return pool
 
-    # Fallback for synthetic/stub maps without spawn entities: arrange arenas in a
-    # bounded grid well inside GoldSrc +-4096 world coordinates instead of unbounded
-    # `(k * 1600, 0, 64)` offsets that exceed map bounds and clip into solid walls.
+
+def _grid_pair(arena_num):
+    # For synthetic/stub maps without spawn entities: arenas in a bounded grid well inside
+    # GoldSrc +-4096 world coordinates.
     idx = max(0, arena_num - 1)
     col_offsets = (0.0, ARENA_SPACING, -ARENA_SPACING)
     col = idx % len(col_offsets)
@@ -347,6 +329,33 @@ def arena_spawns(arena_num):
         (base_x - DUEL_HALF_DIST, base_y, 64.0),
         (base_x + DUEL_HALF_DIST, base_y, 64.0),
     )
+
+
+def arena_places(count, occupied=()):
+    """The two places of each arena, ``None`` for an arena the map has no room for."""
+    if not mod.entities("info_player_deathmatch") and not mod.entities("info_player_start"):
+        return [_grid_pair(n) for n in range(1, count + 1)]
+    taken = list(occupied)
+    t_pts = _spawn_places("info_player_deathmatch", count, taken)
+    ct_pts = _spawn_places("info_player_start", count, taken)
+    if not t_pts or not ct_pts:
+        half = len(t_pts + ct_pts) // 2
+        t_pts, ct_pts = (t_pts + ct_pts)[:half], (t_pts + ct_pts)[half:]
+
+    pairs = []
+    # A side short of places lends from the other.
+    spare = t_pts[count:] + ct_pts[count:]
+    for n in range(count):
+        a = t_pts[n] if n < len(t_pts) else (spare.pop() if spare else None)
+        choice = ct_pts if ct_pts else spare
+        if a is None or not choice:
+            pairs.append(None)
+            continue
+        far = [p for p in choice if _dist_sq(a, p) >= DUEL_MIN_DIST * DUEL_MIN_DIST]
+        b = far[0] if far else max(choice, key=lambda p: _dist_sq(a, p))
+        choice.remove(b)
+        pairs.append((a, b))
+    return pairs
 
 
 def equip_duelist(player, pref, mode):
@@ -402,6 +411,15 @@ def start_arena_round():
     waiting_slot = None
 
     num_pairs = len(ladder) // 2
+    # The player waiting for a duel keeps the spawn point the game gave.
+    waiting = by_slot.get(ladder[-1]) if len(ladder) % 2 == 1 else None
+    occupied = [waiting.origin] if waiting is not None else []
+    places = arena_places(num_pairs, occupied)
+    if None in places:
+        # An arena the map has no room for keeps its spawn points, so the places are chosen
+        # again clear of where anybody stands now.
+        occupied += [by_slot[s].origin for s in ladder[: num_pairs * 2] if s in by_slot]
+        places = arena_places(num_pairs, occupied)
     for idx in range(num_pairs):
         arena_num = idx + 1
         slot_a = ladder[idx * 2]
@@ -424,11 +442,12 @@ def start_arena_round():
         pa.set_team(Team.TERRORIST)
         pb.set_team(Team.CT)
 
-        spawn_a, spawn_b = arena_spawns(arena_num)
-        pa.set_origin(spawn_a)
-        pa.set_velocity((0.0, 0.0, 0.0))
-        pb.set_origin(spawn_b)
-        pb.set_velocity((0.0, 0.0, 0.0))
+        if places[idx] is not None:
+            spawn_a, spawn_b = places[idx]
+            pa.set_origin(spawn_a)
+            pa.set_velocity((0.0, 0.0, 0.0))
+            pb.set_origin(spawn_b)
+            pb.set_velocity((0.0, 0.0, 0.0))
 
         equip_duelist(pa, pref_a, mode)
         equip_duelist(pb, pref_b, mode)

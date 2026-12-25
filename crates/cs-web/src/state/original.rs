@@ -56,7 +56,7 @@ impl WebClientState {
                     .to_string()
             }
             "hideconsole" => {
-                self.console_ui.open = false;
+                self.console_ui.hide();
                 String::new()
             }
             _ => self.host_answer(command, args),

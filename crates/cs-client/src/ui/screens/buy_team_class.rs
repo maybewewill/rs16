@@ -148,9 +148,8 @@ pub struct BuyMenuRenderCtx<'a> {
 pub struct BuyClassTeamMenuUi {
     pub active_res: Option<String>,
     pub hovered_class: Option<String>,
-    pub focus_index: usize,
-    /// An arrow or Tab moved the focus; only then a button is highlighted without the mouse.
-    key_focus: bool,
+    /// An arrow or Tab took the focus off the page: Enter no longer cancels a buy page.
+    focus_lost: bool,
     cached_preview: Option<(String, ClassResPanel)>,
     map_scroll_y: f32,
     grid: buy_grid::BuyGrid,
@@ -184,8 +183,7 @@ impl BuyClassTeamMenuUi {
         {
             self.active_res = Some(path.to_string());
             self.hovered_class = None;
-            self.focus_index = 0;
-            self.key_focus = false;
+            self.focus_lost = false;
             self.map_scroll_y = 0.0;
         }
     }
@@ -195,8 +193,7 @@ impl BuyClassTeamMenuUi {
         let path = kind.res_path(is_ct);
         self.active_res = Some(path.to_string());
         self.hovered_class = None;
-        self.focus_index = 0;
-        self.key_focus = false;
+        self.focus_lost = false;
         self.map_scroll_y = 0.0;
         self.grid = Default::default();
     }
@@ -235,8 +232,7 @@ impl BuyClassTeamMenuUi {
         self.from_hud = false;
         self.active_res = None;
         self.hovered_class = None;
-        self.focus_index = 0;
-        self.key_focus = false;
+        self.focus_lost = false;
         self.map_scroll_y = 0.0;
         self.grid = Default::default();
     }
@@ -259,8 +255,7 @@ impl BuyClassTeamMenuUi {
         if let Some(sub_res) = resolve_buy_subpage_command(&lower, is_ct, vfs) {
             self.active_res = Some(sub_res);
             self.hovered_class = None;
-            self.focus_index = 0;
-            self.key_focus = false;
+            self.focus_lost = false;
             return None;
         }
         self.close();
@@ -422,7 +417,8 @@ impl BuyClassTeamMenuUi {
                     is_buy_submenu && btn.cost.is_some_and(|c| b.money < c as i32)
                 };
 
-                // The team and class menus open with the focus on the automatic choice.
+                // The team and class menus have the focus on the automatic choice, their only
+                // button with a tab position.
                 let auto_choice = (is_team_menu || is_class_menu)
                     .then(|| {
                         buttons.iter().position(|btn| {
@@ -434,13 +430,9 @@ impl BuyClassTeamMenuUi {
                         })
                     })
                     .flatten();
-                if let Some(index) = auto_choice
-                    && !self.key_focus
-                {
-                    self.focus_index = index;
-                }
 
-                // Keyboard navigation: Tab / Up / Down, Enter, 1..9, 0 (Cancel), and &A / &R (Autobuy / Rebuy).
+                // 1..9, 0 (Cancel), &A / &R (Autobuy / Rebuy) and Enter. No button of a buy page has
+                // a tab position, so Tab and the arrows only take the focus off the page.
                 let key_action = ctx.input(|i| {
                     let digit_map = [
                         (Key::Num1, '1'),
@@ -468,14 +460,15 @@ impl BuyClassTeamMenuUi {
                     if is_main_buy && i.key_pressed(Key::R) {
                         return KeyNav::Hotkey('r');
                     }
-                    if i.key_pressed(Key::ArrowDown)
-                        || (i.key_pressed(Key::Tab) && !i.modifiers.shift)
-                    {
-                        return KeyNav::Next;
-                    }
-                    if i.key_pressed(Key::ArrowUp) || (i.key_pressed(Key::Tab) && i.modifiers.shift)
-                    {
-                        return KeyNav::Prev;
+                    let moves = [
+                        Key::Tab,
+                        Key::ArrowUp,
+                        Key::ArrowDown,
+                        Key::ArrowLeft,
+                        Key::ArrowRight,
+                    ];
+                    if moves.into_iter().any(|key| i.key_pressed(key)) {
+                        return KeyNav::Move;
                     }
                     if i.key_pressed(Key::Enter) {
                         return KeyNav::Activate;
@@ -483,7 +476,17 @@ impl BuyClassTeamMenuUi {
                     KeyNav::None
                 });
 
-                if matches!(key_action, KeyNav::Cancel) {
+                let cancels = match key_action {
+                    // Without a Cancel button the key does nothing in the team and class menus
+                    // (client.dll 0x100b1f00, 0x100ad8d0).
+                    KeyNav::Cancel => {
+                        !(is_team_menu || is_class_menu) || b.can_cancel || buttons.is_empty()
+                    }
+                    // The default button of a buy page is Cancel.
+                    KeyNav::Activate => auto_choice.is_none() && !self.focus_lost,
+                    _ => false,
+                };
+                if cancels {
                     let cmd = buttons
                         .iter()
                         .find(|btn| extract_vgui_hotkey(&btn.label) == Some('0'))
@@ -492,24 +495,8 @@ impl BuyClassTeamMenuUi {
                         .unwrap_or("vguicancel");
                     out_cmd = self.handle_command(cmd, b.is_ct, b.vfs);
                 } else if !buttons.is_empty() {
-                    if self.focus_index >= buttons.len() {
-                        self.focus_index = 0;
-                    }
                     match key_action {
-                        // The first arrow or Tab only shows the focus.
-                        KeyNav::Next | KeyNav::Prev if !self.key_focus => {
-                            self.key_focus = true;
-                            self.hovered_class = Some(buttons[self.focus_index].field_name.clone());
-                        }
-                        KeyNav::Next => {
-                            self.focus_index = (self.focus_index + 1) % buttons.len();
-                            self.hovered_class = Some(buttons[self.focus_index].field_name.clone());
-                        }
-                        KeyNav::Prev => {
-                            self.focus_index =
-                                (self.focus_index + buttons.len() - 1) % buttons.len();
-                            self.hovered_class = Some(buttons[self.focus_index].field_name.clone());
-                        }
+                        KeyNav::Move => self.focus_lost = true,
                         KeyNav::Hotkey(ch) => {
                             if let Some(btn) = find_button_by_hotkey(&buttons, ch, is_team_menu)
                                 && btn.enabled
@@ -522,7 +509,7 @@ impl BuyClassTeamMenuUi {
                         }
                         KeyNav::Cancel => {}
                         KeyNav::Activate => {
-                            if let Some(btn) = buttons.get(self.focus_index)
+                            if let Some(btn) = auto_choice.and_then(|at| buttons.get(at))
                                 && btn.enabled
                                 && !is_unaffordable(btn)
                                 && let Some(send) =
@@ -555,8 +542,8 @@ impl BuyClassTeamMenuUi {
                         &btn.label,
                         btn.default_button,
                         btn.enabled,
-                        // Nothing is armed until the mouse or a key picks a button.
-                        self.key_focus && idx == self.focus_index,
+                        // Only the mouse arms a button.
+                        false,
                         unaffordable,
                         font_name,
                         btn.align,
@@ -567,14 +554,10 @@ impl BuyClassTeamMenuUi {
                             BUTTON_TEXT_INSET
                         },
                     );
-                    if auto_choice.is_some() && idx == self.focus_index {
+                    if auto_choice == Some(idx) {
                         paint_focus_dots(ui.painter(), rect);
                     }
                     if resp.hovered() {
-                        self.key_focus = false;
-                        if auto_choice.is_none() {
-                            self.focus_index = idx;
-                        }
                         self.hovered_class = Some(btn.field_name.clone());
                     }
                     if btn.enabled
@@ -608,17 +591,11 @@ impl BuyClassTeamMenuUi {
                             text: text.as_deref().unwrap_or_default(),
                         }
                         .show(ui, runtime, &mut self.map_scroll_y);
-                    } else if let Some(hover) = self.hovered_class.clone().or_else(|| {
-                        let first = if auto_choice.is_some() {
-                            0
-                        } else {
-                            self.focus_index
-                        };
-                        buttons
-                            .get(first)
-                            .or_else(|| buttons.first())
-                            .map(|btn| btn.field_name.clone())
-                    }) && let Some(panel) = self.preview_panel(b.vfs, b.loc, &hover)
+                    } else if let Some(hover) = self
+                        .hovered_class
+                        .clone()
+                        .or_else(|| buttons.first().map(|btn| btn.field_name.clone()))
+                        && let Some(panel) = self.preview_panel(b.vfs, b.loc, &hover)
                     {
                         let origin = clamped_box.min;
                         let place = |[x, y, w, h]: [f32; 4]| {
@@ -798,6 +775,12 @@ pub fn find_button_by_hotkey(
             .iter()
             .find(|btn| btn.command.eq_ignore_ascii_case("rebuy"));
     }
+    let has_hotkeys = buttons
+        .iter()
+        .any(|btn| extract_vgui_hotkey(&btn.label).is_some());
+    if has_hotkeys {
+        return None;
+    }
     if let Some(d) = needle.to_digit(10).filter(|&d| (1..=9).contains(&d)) {
         let slot_num = d as usize;
         let slot_idx = slot_num - 1;
@@ -850,8 +833,7 @@ fn resolve_buy_subpage_command(lower: &str, is_ct: bool, vfs: Option<&Vfs>) -> O
 #[derive(Debug, Clone, Copy)]
 enum KeyNav {
     None,
-    Next,
-    Prev,
+    Move,
     Activate,
     Cancel,
     Hotkey(char),
@@ -1034,6 +1016,55 @@ mod tests {
         assert_eq!(extract_vgui_hotkey("Plain Label"), None);
     }
 
+    /// Seen in the original: Enter closes a buy page like its Cancel button, but not after Tab or an
+    /// arrow, and a page opened by its number starts anew. In the team menu Enter is always the
+    /// automatic choice.
+    #[test]
+    fn enter_presses_the_default_button_and_the_arrows_highlight_nothing() {
+        const TEAM_RES: &str = r#"
+    "Resource/UI/Teammenu.res"
+    {
+        "terbutton"  { "ControlName" "Button" "fieldName" "terbutton" "xpos" "76" "ypos" "116" "wide" "148" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&1 TERRORIST" "command" "jointeam 1" }
+        "autobutton" { "ControlName" "Button" "fieldName" "autobutton" "xpos" "76" "ypos" "212" "wide" "148" "tall" "20" "visible" "1" "enabled" "1" "tabPosition" "1" "labelText" "&5 AUTO" "command" "jointeam 5" }
+        "CancelButton" { "ControlName" "Button" "fieldName" "CancelButton" "xpos" "76" "ypos" "276" "wide" "148" "tall" "20" "visible" "1" "enabled" "1" "labelText" "&0 CANCEL" "command" "vguicancel" "Default" "1" }
+    }
+    "#;
+        let mut rt = VguiRuntime::new();
+        rt.insert_res("resource/UI/MainBuyMenu.res", MAIN_BUY_RES);
+        rt.insert_res("resource/UI/BuyRifles_TER.res", BUY_RIFLES_TER_RES);
+        rt.insert_res("resource/UI/Teammenu.res", TEAM_RES);
+        let vfs = Vfs::from_memory([(
+            "resource/UI/BuyRifles_TER.res".to_string(),
+            BUY_RIFLES_TER_RES.as_bytes().to_vec(),
+        )]);
+        let mut open_after = |keys: &[Key]| {
+            let mut ui = BuyClassTeamMenuUi::default();
+            ui.open_kind(VguiMenuKind::Buy, false);
+            for &key in keys {
+                let sent = press_key(&mut ui, &mut rt, Some(&vfs), key, false, 16000);
+                assert_eq!(sent, None, "{keys:?}");
+                assert_eq!(ui.hovered_class, None, "{keys:?}");
+            }
+            ui.is_open()
+        };
+        assert!(!open_after(&[Key::Enter]));
+        assert!(!open_after(&[Key::Num4, Key::Enter]));
+        assert!(!open_after(&[Key::ArrowDown, Key::Num4, Key::Enter]));
+        for key in [Key::Tab, Key::ArrowDown, Key::ArrowUp] {
+            assert!(open_after(&[key, Key::Enter]));
+            assert!(open_after(&[Key::Num4, key, Key::Enter]));
+            assert!(!open_after(&[key, Key::Num0]));
+        }
+
+        let mut ui = BuyClassTeamMenuUi::default();
+        ui.open_kind(VguiMenuKind::Team, false);
+        for key in [Key::ArrowDown, Key::ArrowDown, Key::ArrowUp] {
+            assert_eq!(press_key(&mut ui, &mut rt, None, key, false, 0), None);
+        }
+        let sent = press_key(&mut ui, &mut rt, None, Key::Enter, false, 0);
+        assert_eq!(sent.as_deref(), Some("jointeam 5"));
+    }
+
     #[test]
     fn b_4_2_navigates_submenus_stays_open_and_enforces_affordability() {
         let vfs = Vfs::from_memory([
@@ -1156,6 +1187,80 @@ mod tests {
         assert!(find("defuser").de_useonly && !find("defuser").as_restrict);
         assert!(find("awp").as_restrict && !find("awp").de_useonly);
         assert!(!find("kevlar").as_restrict && !find("kevlar").de_useonly);
+    }
+
+    /// Seen in the original: before a team is picked 0 and 3 do nothing in the team menu, and 0
+    /// and 9 nothing in the class menu.
+    #[test]
+    fn number_keys_without_a_button_leave_the_team_and_class_menus_open() {
+        let button = |name: &str, x: i32, label: &str, command: &str| {
+            format!(
+                "\"{name}\" {{ \"ControlName\" \"Button\" \"fieldName\" \"{name}\" \"xpos\" \"{x}\" \
+                 \"ypos\" \"100\" \"wide\" \"90\" \"tall\" \"20\" \"visible\" \"1\" \"enabled\" \"1\" \
+                 \"labelText\" \"{label}\" \"command\" \"{command}\" }}"
+            )
+        };
+        let team = format!(
+            "\"Resource/UI/TeamMenu.res\" {{ {} {} {} }}",
+            button("terbutton", 10, "&1 TERRORIST", "jointeam 1"),
+            button("ctbutton", 110, "&2 CT", "jointeam 2"),
+            button("autobutton", 210, "&5 AUTO", "jointeam 5"),
+        );
+        let class = format!(
+            "\"Resource/UI/ClassMenu_TER.res\" {{ {} {} }}",
+            button("terror", 10, "&1 PHOENIX", "joinclass 1"),
+            button("autoselect_t", 110, "&6 AUTO", "joinclass 6"),
+        );
+        let ctx = egui::Context::default();
+        let press = |kind: VguiMenuKind, key: Key, can_cancel: bool| {
+            let mut rt = VguiRuntime::new();
+            rt.insert_res("resource/ui/teammenu.res", &team);
+            rt.insert_res("resource/ui/classmenu_ter.res", &class);
+            let mut ui = BuyClassTeamMenuUi::default();
+            ui.open_kind(kind, false);
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let mut sent = None;
+            let mut out = ctx.run_ui(raw, |egui_ui| {
+                sent = ui.show(
+                    egui_ui.ctx(),
+                    &mut rt,
+                    &BuyMenuRenderCtx {
+                        vfs: None,
+                        loc: None,
+                        is_ct: false,
+                        allowed_keys: 0x3FF,
+                        can_cancel,
+                        money: 800,
+                        map_name: "de_dust2",
+                    },
+                );
+            });
+            out.textures_delta.clear();
+            (sent, ui.is_open())
+        };
+        for (kind, key) in [
+            (VguiMenuKind::Team, Key::Num0),
+            (VguiMenuKind::Team, Key::Num3),
+            (VguiMenuKind::ClassT, Key::Num0),
+            (VguiMenuKind::ClassT, Key::Num9),
+        ] {
+            assert_eq!(press(kind, key, false), (None, true), "{kind:?} {key:?}");
+        }
+        assert_eq!(
+            press(VguiMenuKind::Team, Key::Num2, false).0.as_deref(),
+            Some("jointeam 2")
+        );
+        assert!(!press(VguiMenuKind::Team, Key::Num0, true).1);
     }
 
     #[test]

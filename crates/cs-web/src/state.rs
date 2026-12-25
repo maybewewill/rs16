@@ -5,7 +5,7 @@
 
 mod original;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
@@ -55,8 +55,9 @@ use cs_client::ui::screens::buy_team_class::{
 use cs_client::ui::screens::{
     CommandMenuUi, DemoPlayerUi, DemoTransportState, DemoUiAction, DialogRenderCtx,
     DisconnectErrorDialog, LoadingDialogUi, MotdRenderCtx, MotdVguiUi, PlayerListDialogUi,
-    ServerPasswordUi, ServerWindowCtx, SpecSidebarPlayer, SpectatorMode, SpectatorRenderCtx,
-    SpectatorVguiUi, WindowKey, collect_spec_sidebar_players, follow_server_windows,
+    PlayerListSource, ServerPasswordUi, ServerWindowCtx, SpecSidebarPlayer, SpectatorMode,
+    SpectatorRenderCtx, SpectatorVguiUi, WindowKey, collect_spec_sidebar_players,
+    follow_server_windows,
     motd::{WINDOW_BRIEFING, WINDOW_SPECTATOR_HELP},
     window_key,
 };
@@ -1328,7 +1329,7 @@ impl WebClientState {
         self.overview_map_name.clear();
         self.scoreboard_toggled = false;
         self.menu_ui.visible = false;
-        self.console_ui.open = false;
+        self.console_ui.hide();
         self.options_ui.open = false;
         self.chat_ui.open = false;
         self.stop_music_immediate();
@@ -1796,16 +1797,17 @@ impl WebClientState {
             if self.wants_mouse_capture() && stopped(&self.input.keys.flow, &self.cvars, "`") {
                 return true;
             }
-            self.console_ui.toggle();
+            self.console_key();
             return true;
         }
 
-        // Escape: dismiss console completion popup first, otherwise cascade-close modals / toggle Main Menu.
+        // Escape closes the window in front, or shows and hides the game menu.
         if code == "Escape" && pressed && !repeat {
-            if self.console_ui.dismiss_popup() {
-                return true;
-            }
+            let comes_back = !self.is_session_active() && !self.console_ui.open;
             self.process_actions(vec![EngineAction::ToggleMenu]);
+            if comes_back {
+                self.console_ui.come_back();
+            }
             return true;
         }
 
@@ -2291,14 +2293,16 @@ impl WebClientState {
                     }
                     EngineAction::ExecFile(file) => queue.extend(self.exec_cfg_file(&file)),
                     EngineAction::WriteConfig => self.save_config(),
-                    EngineAction::ToggleConsole => {
-                        self.console_ui.toggle();
-                    }
+                    EngineAction::ToggleConsole => self.toggle_console(),
                     EngineAction::ToggleMenu => {
+                        if (self.console_ui.open || self.menu_dialog_open()) && self.hide_game_ui()
+                        {
+                            continue;
+                        }
                         // These pages close, and the same key press opens the game menu.
                         let had_page = self.motd_ui.open || self.buy_team_class_ui.is_open();
                         if self.console_ui.open {
-                            self.console_ui.open = false;
+                            self.console_ui.close();
                         } else if self.buy_grid_open() {
                             self.buy_team_class_ui.grid_step_back();
                             if !self.buy_team_class_ui.is_open() {
@@ -2536,7 +2540,7 @@ impl WebClientState {
                         self.scoreboard_toggled = !self.scoreboard_toggled;
                     }
                     EngineAction::OpenPlayerList => {
-                        self.player_list_ui.open = true;
+                        self.player_list_ui.activate();
                     }
                     EngineAction::OpenDemoPlayer(path) => {
                         if let Some(p) = path {
@@ -3627,7 +3631,7 @@ impl WebClientState {
             SessionMode::Remote { conn, .. } => extract_names(conn.userinfos()),
         };
         let own_slot = self.local_slot();
-        self.player_list_ui.refresh_mask(&present, own_slot);
+        self.player_list_ui.refresh_mask(&present);
         let bans = self.player_list_ui.muted_mask;
         match &mut self.session {
             SessionMode::Idle => {}
@@ -3975,14 +3979,74 @@ impl WebClientState {
 
     /// Nothing covers the window of the server, so it has the keys.
     fn server_window_has_keys(&self) -> bool {
-        self.server_window_open()
-            && !self.console_ui.open
-            && !self.chat_ui.open
-            && !self.options_ui.open
-            && !self.player_list_ui.open
-            && !self.demo_player_ui.open
-            && !self.password_ui.open
-            && !self.disconnect_err_ui.open
+        self.server_window_open() && !self.dialog_has_keys()
+    }
+
+    /// A window of the game menu is open.
+    fn menu_dialog_open(&self) -> bool {
+        self.options_ui.open
+            || self.player_list_ui.open
+            || self.demo_player_ui.open
+            || self.password_ui.open
+            || self.disconnect_err_ui.open
+            || self.menu_ui.new_game_open
+            || self.menu_ui.find_servers_open
+    }
+
+    /// Changes in the options that were not applied are lost.
+    fn close_menu_dialogs(&mut self) {
+        if self.options_ui.open {
+            self.options_ui.cancel_and_close(&mut self.cvars);
+        }
+        self.player_list_ui.open = false;
+        self.demo_player_ui.open = false;
+        self.password_ui.open = false;
+        self.disconnect_err_ui.open = false;
+        self.menu_ui.new_game_open = false;
+        self.menu_ui.find_servers_open = false;
+    }
+
+    /// The menu goes with all its windows and the console (hw.dll 0x1022c0a0), but only over a game.
+    fn hide_game_ui(&mut self) -> bool {
+        if !self.is_session_active() {
+            return false;
+        }
+        self.close_menu_dialogs();
+        self.console_ui.hide();
+        self.menu_ui.visible = false;
+        true
+    }
+
+    /// `toggleconsole`: the console comes with the game menu and goes alone (hw.dll 0x101bc360).
+    fn toggle_console(&mut self) {
+        if self.console_ui.open {
+            self.console_ui.hide();
+        } else {
+            self.menu_ui.visible |= self.is_session_active();
+            self.console_ui.open();
+        }
+    }
+
+    /// The console's key: inside the console it closes the menu, too.
+    fn console_key(&mut self) {
+        if self.console_ui.open {
+            self.console_ui.close_by_its_key();
+            self.hide_game_ui();
+        } else {
+            self.toggle_console();
+        }
+    }
+
+    /// A window in front of the game and its menu has the keys.
+    fn dialog_has_keys(&self) -> bool {
+        self.console_ui.open
+            || self.chat_ui.open
+            || self.options_ui.open
+            || self.player_list_ui.open
+            || self.demo_player_ui.open
+            || self.password_ui.open
+            || self.disconnect_err_ui.open
+            || self.loading_ui.visible
     }
 
     /// The open menu is the buy menu of `cl_buymenu_style 1`.
@@ -5517,6 +5581,7 @@ impl WebClientState {
 
         // Main Menu (`game_menu.tga` + `CS_logo.tga` + `New Game` with Bots tab + `ServerBrowser`).
         let session_active = self.is_session_active();
+        let has_keys = !self.dialog_has_keys();
         let menu_cmds = self.menu_ui.show(
             ctx,
             &mut self.vgui_rt,
@@ -5529,6 +5594,7 @@ impl WebClientState {
                 background: r.menu_background,
                 steam_icon: r.steam_icon,
                 palette: r.vgui_palette,
+                has_keys,
             },
         );
         pending_actions.extend(menu_cmds.actions);
@@ -5536,7 +5602,7 @@ impl WebClientState {
             self.options_ui.open = true;
         }
         if menu_cmds.open_player_list {
-            self.player_list_ui.open = true;
+            self.player_list_ui.activate();
         }
         if menu_cmds.open_demo_player {
             self.demo_player_ui.open = true;
@@ -5573,9 +5639,24 @@ impl WebClientState {
         if self.loading_ui.show(ctx, &mut self.vgui_rt, &dlg_ctx) {
             cancel_loading = true;
         }
-        let vban_cmd =
-            self.player_list_ui
-                .show(ctx, &mut self.vgui_rt, &names, local_slot, &dlg_ctx);
+        let (bots, server) = match &self.session {
+            SessionMode::Idle => (BTreeSet::new(), None),
+            SessionMode::Local { game } => {
+                let conn = game.connection();
+                (extract_bots(conn.userinfos()), Some(&conn.fx().hud))
+            }
+            SessionMode::Remote { conn, .. } => {
+                (extract_bots(conn.userinfos()), Some(&conn.fx().hud))
+            }
+        };
+        let players = PlayerListSource {
+            names: &names,
+            bots: &bots,
+            server: server.map(|hud| hud.server_name.as_str()),
+        };
+        let vban_cmd = self
+            .player_list_ui
+            .show(ctx, &mut self.vgui_rt, &players, &dlg_ctx);
         let demo_actions = self.demo_player_ui.show(ctx, &mut self.vgui_rt, &dlg_ctx);
         let pw_submit = self.password_ui.show(ctx, &mut self.vgui_rt, &dlg_ctx);
         self.disconnect_err_ui
@@ -5655,7 +5736,7 @@ impl WebClientState {
         if should_resume {
             self.menu_ui.visible = false;
             self.options_ui.open = false;
-            self.console_ui.open = false;
+            self.console_ui.hide();
             self.chat_ui.open = false;
         }
         if self.options_ui.hd_models_changed {
@@ -6107,6 +6188,20 @@ fn normalize_map_name(world_model: &str) -> String {
         .trim_start_matches("maps/")
         .trim_end_matches(".bsp")
         .to_string()
+}
+
+/// Slots whose `*bot` is set.
+fn extract_bots(userinfos: &BTreeMap<u8, String>) -> BTreeSet<u8> {
+    userinfos
+        .iter()
+        .filter(|(_, raw)| {
+            InfoString::parse(raw)
+                .get("*bot")
+                .and_then(|v| v.trim().parse::<i32>().ok())
+                .is_some_and(|v| v > 0)
+        })
+        .map(|(slot, _)| *slot)
+        .collect()
 }
 
 fn extract_names(userinfos: &BTreeMap<u8, String>) -> BTreeMap<u8, String> {

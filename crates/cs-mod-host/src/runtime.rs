@@ -12,7 +12,7 @@ use cs_mod_api::{
     ArmorKind, BarTimeSpec, DhudMessageSpec, HOST_MODULE, HookAction, HookId, HookPhase,
     HttpPostJsonSpec, HudDrawCmd, HudMessageSpec, MenuCreateSpec, MenuDisplaySpec, MenuItemSpec,
     Permission, Permissions, PlainHudSpec, RpcEmitEventSpec, RpcValue, ScreenFadeSpec,
-    ScreenShakeSpec, ShowMotdSpec, TeamKind, VfxOp,
+    ScreenShakeSpec, ShowMotdSpec, StandSpot, TeamKind, VfxOp, WALK_SPOT_BYTES,
 };
 use thiserror::Error;
 use tracing::info;
@@ -833,6 +833,53 @@ fn register_v1_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::
 
     linker.func_wrap(
         HOST_MODULE,
+        "ent_get_bounds",
+        |mut caller: Caller<'_, HostCallState>, idx: i32, out_ptr: i32| -> i32 {
+            if !caller.data().has_perm(Permission::Entities) {
+                return -1;
+            }
+            let Some(b) = u16::try_from(idx)
+                .ok()
+                .and_then(|i| caller.data().snapshot.boxes.get(&i).copied())
+            else {
+                return -1;
+            };
+            let mut raw = Vec::with_capacity(24);
+            for v in b.absmin.into_iter().chain(b.absmax) {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            if write_guest_bytes(&mut caller, out_ptr, 24, &raw) == 24 {
+                1
+            } else {
+                -1
+            }
+        },
+    )?;
+
+    linker.func_wrap(
+        HOST_MODULE,
+        "ent_set_angles",
+        |mut caller: Caller<'_, HostCallState>, idx: i32, x: f32, y: f32, z: f32| -> i32 {
+            if !caller.data().has_perm(Permission::Entities)
+                || !x.is_finite()
+                || !y.is_finite()
+                || !z.is_finite()
+            {
+                return -1;
+            }
+            let Ok(index) = u16::try_from(idx) else {
+                return -1;
+            };
+            caller.data_mut().ops.push(EngineOp::SetAngles {
+                index,
+                angles: [x, y, z],
+            });
+            0
+        },
+    )?;
+
+    linker.func_wrap(
+        HOST_MODULE,
         "ent_set_origin",
         |mut caller: Caller<'_, HostCallState>, idx: i32, x: f32, y: f32, z: f32| -> i32 {
             if !caller.data().has_perm(Permission::Entities)
@@ -1366,6 +1413,72 @@ fn register_v1_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::
                 return -1.0;
             }
             caller.data().trace_fraction([x1, y1, z1], [x2, y2, z2])
+        },
+    )?;
+
+    linker.func_wrap(
+        HOST_MODULE,
+        "stand_spot",
+        |mut caller: Caller<'_, HostCallState>,
+         x: f32,
+         y: f32,
+         z: f32,
+         max_drop: f32,
+         out_ptr: i32|
+         -> i32 {
+            if !caller.data().has_perm(Permission::Traces) {
+                return -1;
+            }
+            match caller.data().snapshot.stand_spot([x, y, z], max_drop) {
+                StandSpot::At(origin) => write_guest_f32_array3(&mut caller, out_ptr, origin),
+                StandSpot::Blocked => 0,
+                StandSpot::Unknown => -1,
+            }
+        },
+    )?;
+
+    linker.func_wrap(
+        HOST_MODULE,
+        "walk_area",
+        |mut caller: Caller<'_, HostCallState>,
+         x1: f32,
+         y1: f32,
+         z1: f32,
+         x2: f32,
+         y2: f32,
+         z2: f32,
+         max_distance: f32,
+         out_ptr: i32,
+         cap: i32|
+         -> i32 {
+            if !caller.data().has_perm(Permission::Traces) {
+                return -1;
+            }
+            let spots = caller
+                .data()
+                .snapshot
+                .walk_area([x1, y1, z1], [x2, y2, z2], max_distance);
+            let count = spots.len().min(usize::try_from(cap).unwrap_or(0));
+            let mut raw = Vec::with_capacity(count * WALK_SPOT_BYTES);
+            for spot in &spots[..count] {
+                for v in [
+                    spot.origin[0],
+                    spot.origin[1],
+                    spot.origin[2],
+                    spot.distance,
+                ] {
+                    raw.extend_from_slice(&v.to_le_bytes());
+                }
+                raw.extend_from_slice(&spot.parent.to_le_bytes());
+            }
+            if raw.is_empty() {
+                return 0;
+            }
+            if write_guest_bytes(&mut caller, out_ptr, raw.len() as i32, &raw) == raw.len() as i32 {
+                count as i32
+            } else {
+                -1
+            }
         },
     )?;
 

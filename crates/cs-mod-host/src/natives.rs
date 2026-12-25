@@ -8,11 +8,14 @@ use cs_mod_api::services::SharedPlatformServices;
 use cs_mod_api::{
     ArmorKind, BarTimeSpec, CustomWeaponSpec, DhudMessageSpec, HookId, HookPhase, HttpPostJsonSpec,
     HudDrawCmd, HudMessageSpec, MenuDisplaySpec, Permission, Permissions, PlainHudSpec,
-    RpcEmitEventSpec, RpcValue, ScreenFadeSpec, ScreenShakeSpec, ShowMotdSpec, TeamKind, VfxOp,
+    RpcEmitEventSpec, RpcValue, ScreenFadeSpec, ScreenShakeSpec, ShowMotdSpec, StandSpot, TeamKind,
+    VfxOp, WalkSpot,
 };
 use cs_pm::collision::{Hull, WorldCollision};
 use glam::Vec3;
 use wasmi::{Caller, Extern, Memory, StoreLimits};
+
+use crate::places::{EntBox, PlaceWorld};
 
 pub const MAX_HOST_STR_BYTES: usize = 4096;
 pub const MAX_HOST_PAYLOAD_BYTES: usize = 65_536;
@@ -68,6 +71,8 @@ pub struct EngineSnapshot {
     pub max_clients: u8,
     pub map_name: String,
     pub entities: BTreeMap<u16, EntitySnap>,
+    /// Boxes and brush models of the entities, by entity index.
+    pub boxes: BTreeMap<u16, EntBox>,
     pub clients: Vec<ClientSnap>,
     pub cvars: Arc<BTreeMap<String, String>>,
     pub collision: Option<Arc<WorldCollision>>,
@@ -79,6 +84,28 @@ pub struct EngineSnapshot {
 impl EngineSnapshot {
     pub fn client(&self, slot: u8) -> Option<&ClientSnap> {
         self.clients.iter().find(|c| c.slot == slot)
+    }
+
+    fn place_world(&self) -> Option<PlaceWorld<'_>> {
+        let coll = self.collision.as_deref()?;
+        Some(PlaceWorld::new(coll, &self.boxes))
+    }
+
+    /// `stand_spot`: see [`PlaceWorld::stand`].
+    pub fn stand_spot(&self, point: [f32; 3], max_drop: f32) -> StandSpot {
+        match self.place_world() {
+            Some(w) => w
+                .stand(Vec3::from_array(point), max_drop)
+                .map_or(StandSpot::Blocked, |p| StandSpot::At(p.to_array())),
+            None => StandSpot::Unknown,
+        }
+    }
+
+    /// `walk_area`: see [`PlaceWorld::walk_area`].
+    pub fn walk_area(&self, mins: [f32; 3], maxs: [f32; 3], max_distance: f32) -> Vec<WalkSpot> {
+        self.place_world().map_or_else(Vec::new, |w| {
+            w.walk_area(Vec3::from_array(mins), Vec3::from_array(maxs), max_distance)
+        })
     }
 }
 
@@ -132,6 +159,11 @@ pub enum EngineOp {
     SetOrigin {
         index: u16,
         origin: [f32; 3],
+    },
+    /// Pitch, yaw and roll; a player's view is turned there too.
+    SetAngles {
+        index: u16,
+        angles: [f32; 3],
     },
     SetVelocity {
         index: u16,

@@ -1,18 +1,21 @@
 //! Authentic Counter-Strike 1.6 VGUI2 Developer Console (`~`).
 
 use cs_assets::scheme::LocalizationTable;
-use cs_assets::vgui_font::MarlettGlyph;
 use cs_assets::vgui_res::TextAlignment;
 use cs_cvar::{CVarRegistry, CompletionEntry, EngineAction, LogLevel};
 use cs_vfs::Vfs;
 use egui::{
-    Color32, CornerRadius, FontId, Key, Pos2, Rect, ScrollArea, Sense, Stroke, TextEdit,
-    TextureHandle, Vec2,
+    Color32, CornerRadius, FontId, Key, Pos2, Rect, ScrollArea, Sense, TextEdit, TextureHandle,
+    Vec2,
 };
 
 use crate::ui::SizedArea;
 use crate::ui::vgui_theme::{VguiPalette, paint_vgui_bevel};
-use crate::ui::vgui2::VguiRuntime;
+use crate::ui::vgui2::controls::{ScrollBarArrowDir, draw_tracker_scrollbar_arrow};
+use crate::ui::vgui2::{
+    TrackerCtx, VguiRuntime, draw_tracker_close_button, paint_tracker_size_grip,
+    tracker_close_button_rect,
+};
 
 const MAX_POPUP_ROWS: usize = 10;
 
@@ -95,12 +98,12 @@ pub struct ConsoleUi {
     sb_view_h: f32,
     /// Original query prefix preserved while cycling `Tab` / `Shift+Tab` through popup items.
     tab_prefix: Option<String>,
+    /// It was opened and nothing has hidden it for good since.
+    comes_back: bool,
     /// Currently highlighted row inside the `m_pCompletionList` popup.
     popup_selected: Option<usize>,
-    /// Input value for which the user explicitly dismissed the popup via `Esc` or mouse click.
+    /// Input value for which the user explicitly dismissed the popup by closing the window or with the mouse.
     popup_dismissed_for: String,
-    /// Tracks whether the live suggestion popup was open on the most recent frame.
-    popup_was_open: bool,
     /// Previous frame's input string to detect manual typing edits.
     last_input: String,
     /// Move `TextEdit` caret to end on next pass (after Tab/click/history fill).
@@ -108,20 +111,45 @@ pub struct ConsoleUi {
 }
 
 impl ConsoleUi {
-    pub fn toggle(&mut self) {
-        self.open = !self.open;
-        if self.open {
-            self.request_focus = true;
-            self.scroll_to_bottom = true;
-        } else {
-            self.reset_popup_state();
-        }
-    }
-
     pub fn open(&mut self) {
         self.open = true;
+        self.comes_back = true;
         self.request_focus = true;
         self.scroll_to_bottom = true;
+    }
+
+    /// Escape or the button in the corner. A line that was not sent stays in the window, its list
+    /// of commands does not.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.reset_popup_state();
+        self.popup_dismissed_for = self.input.clone();
+    }
+
+    fn reset_popup_state(&mut self) {
+        self.tab_prefix = None;
+        self.popup_selected = None;
+        self.popup_dismissed_for.clear();
+    }
+
+    /// `hideconsole`, or a game that takes the place of the menu.
+    pub fn hide(&mut self) {
+        self.close();
+        self.comes_back = false;
+    }
+
+    /// The key of the console, pressed in the console, drops the line, too (GameUI.dll
+    /// 0x10029820).
+    pub fn close_by_its_key(&mut self) {
+        self.input.clear();
+        self.hide();
+    }
+
+    /// Escape in the main menu shows a console again that Escape has closed (hw.dll 0x1022be60).
+    pub fn come_back(&mut self) {
+        if self.comes_back && !self.open {
+            self.open();
+        }
     }
 
     /// Open the console with a pre-filled prefix and live `m_pCompletionList` highlight
@@ -136,26 +164,6 @@ impl ConsoleUi {
         self.request_focus = true;
         self.scroll_to_bottom = true;
         self.move_cursor_to_end = true;
-    }
-
-    /// Dismiss the live autocomplete popup without closing the console (`Esc` first-press behavior).
-    /// Returns `true` if a popup was open and consumed the `Esc` key.
-    pub fn dismiss_popup(&mut self) -> bool {
-        if self.open && self.popup_was_open {
-            self.popup_dismissed_for = self.input.clone();
-            self.tab_prefix = None;
-            self.popup_selected = None;
-            self.popup_was_open = false;
-            return true;
-        }
-        false
-    }
-
-    fn reset_popup_state(&mut self) {
-        self.tab_prefix = None;
-        self.popup_selected = None;
-        self.popup_dismissed_for.clear();
-        self.popup_was_open = false;
     }
 
     pub fn show(
@@ -252,14 +260,7 @@ impl ConsoleUi {
                     s,
                 );
 
-                let close_sz = (18.0 * s).round();
-                let close_rect = Rect::from_min_size(
-                    Pos2::new(
-                        win_rect.right() - (25.0 * s).round(),
-                        win_rect.top() + (8.0 * s).round(),
-                    ),
-                    Vec2::splat(close_sz),
-                );
+                let close_rect = tracker_close_button_rect(win_rect, s);
                 let drag_rect = Rect::from_min_max(
                     win_rect.min,
                     Pos2::new(close_rect.left() - 4.0, win_rect.top() + title_h),
@@ -273,57 +274,14 @@ impl ConsoleUi {
                     self.drag_offset += drag_resp.drag_delta();
                 }
 
-                let close_resp = ui.interact(
-                    close_rect,
-                    ui.make_persistent_id("cs16_con_close"),
-                    Sense::click(),
-                );
-                let close_down = close_resp.is_pointer_button_down_on();
-                let close_bg = if close_down {
-                    palette.window_bg
-                } else if close_resp.hovered() {
-                    palette.control_dark_bg
-                } else {
-                    palette.control_bg
-                };
-                ui.painter().rect_filled(close_rect, 0.0, close_bg);
-                paint_vgui_bevel(ui.painter(), close_rect, !close_down, palette);
-                let x_col = if close_resp.hovered() {
-                    palette.bright_text
-                } else {
-                    palette.base_text
-                };
-                let marlett_ok = crate::ui::vgui2::controls::paint_marlett_symbol_in_rect(
-                    ui.painter(),
+                let tc = TrackerCtx {
                     ctx,
-                    runtime,
-                    c.vfs,
+                    vfs: c.vfs,
+                    palette,
                     screen_h,
-                    s,
-                    close_rect,
-                    MarlettGlyph::CLOSE,
-                    x_col,
-                );
-                if !marlett_ok {
-                    let cc = close_rect.center();
-                    let x_half = (3.5 * s).round().max(3.0);
-                    let xs = Stroke::new((1.5 * s).clamp(1.2, 2.5), x_col);
-                    ui.painter().line_segment(
-                        [
-                            cc + Vec2::new(-x_half, -x_half),
-                            cc + Vec2::new(x_half, x_half),
-                        ],
-                        xs,
-                    );
-                    ui.painter().line_segment(
-                        [
-                            cc + Vec2::new(x_half, -x_half),
-                            cc + Vec2::new(-x_half, x_half),
-                        ],
-                        xs,
-                    );
-                }
-                if close_resp.clicked() {
+                    scale: s,
+                };
+                if draw_tracker_close_button(ui, runtime, &tc, "cs16_con_close", close_rect) {
                     close_clicked = true;
                 }
 
@@ -349,11 +307,25 @@ impl ConsoleUi {
                     Pos2::new(sb_rect.left(), sb_rect.bottom() - sb_w),
                     Vec2::splat(sb_w),
                 );
-                if draw_tracker_sb_arrow(ui, runtime, c.vfs, screen_h, s, up_btn, palette, true) {
+                if draw_tracker_scrollbar_arrow(
+                    ui,
+                    runtime,
+                    &tc,
+                    "cs16_con_sb_up",
+                    up_btn,
+                    ScrollBarArrowDir::Up,
+                ) {
                     self.scroll_y = (self.scroll_y - 32.0 * s).max(0.0);
                     self.scroll_to_bottom = false;
                 }
-                if draw_tracker_sb_arrow(ui, runtime, c.vfs, screen_h, s, dn_btn, palette, false) {
+                if draw_tracker_scrollbar_arrow(
+                    ui,
+                    runtime,
+                    &tc,
+                    "cs16_con_sb_dn",
+                    dn_btn,
+                    ScrollBarArrowDir::Down,
+                ) {
                     self.scroll_y += 32.0 * s;
                     self.scroll_to_bottom = false;
                 }
@@ -572,7 +544,7 @@ impl ConsoleUi {
                     self.input.retain(|ch| !matches!(ch, '`' | '~' | 'ё' | 'Ё'));
                 }
 
-                // Manual text change clears any active Tab-cycle prefix / Esc dismissal.
+                // Manual text change clears any active Tab-cycle prefix and dismissal.
                 if self.input != self.last_input {
                     self.tab_prefix = None;
                     self.popup_selected = None;
@@ -598,25 +570,18 @@ impl ConsoleUi {
                     self.popup_selected = None;
                 }
 
-                // Handle Esc, Tab/Shift+Tab, and Up/Down when input is focused.
+                // Handle Tab/Shift+Tab, and Up/Down when input is focused.
                 if edit_resp.has_focus() {
-                    let (tab_pressed, shift_held, up_pressed, down_pressed, esc_pressed) = ui
-                        .input(|i| {
-                            (
-                                i.key_pressed(Key::Tab),
-                                i.modifiers.shift,
-                                i.key_pressed(Key::ArrowUp),
-                                i.key_pressed(Key::ArrowDown),
-                                i.key_pressed(Key::Escape),
-                            )
-                        });
+                    let (tab_pressed, shift_held, up_pressed, down_pressed) = ui.input(|i| {
+                        (
+                            i.key_pressed(Key::Tab),
+                            i.modifiers.shift,
+                            i.key_pressed(Key::ArrowUp),
+                            i.key_pressed(Key::ArrowDown),
+                        )
+                    });
 
-                    if esc_pressed && popup_open {
-                        self.popup_dismissed_for = self.input.clone();
-                        self.tab_prefix = None;
-                        self.popup_selected = None;
-                        popup_open = false;
-                    } else if tab_pressed {
+                    if tab_pressed {
                         let base_query = self
                             .tab_prefix
                             .clone()
@@ -919,7 +884,6 @@ impl ConsoleUi {
                         self.popup_dismissed_for = self.input.clone();
                         self.move_cursor_to_end = true;
                         edit_resp.request_focus();
-                        popup_open = false;
                     }
                 }
 
@@ -936,10 +900,8 @@ impl ConsoleUi {
                     }
                 }
 
-                self.popup_was_open = popup_open;
                 self.last_input = self.input.clone();
 
-                // Bottom-right 3x3 dotted resize grip (`w - 9*s, h - 9*s`)
                 let grip_sz = (12.0 * s).round();
                 let grip_rect = Rect::from_min_size(
                     Pos2::new(win_rect.right() - grip_sz, win_rect.bottom() - grip_sz),
@@ -953,102 +915,14 @@ impl ConsoleUi {
                 if grip_resp.dragged() {
                     self.size_delta += grip_resp.drag_delta();
                 }
-                let gx0 = win_rect.right() - (9.0 * s).round();
-                let gy0 = win_rect.bottom() - (9.0 * s).round();
-                let step = (3.0 * s).round().max(2.0);
-                for r in 0..3 {
-                    for c_i in (2 - r)..3 {
-                        let px = gx0 + c_i as f32 * step;
-                        let py = gy0 + r as f32 * step;
-                        ui.painter().rect_filled(
-                            Rect::from_min_size(Pos2::new(px, py), Vec2::splat(1.0)),
-                            0.0,
-                            palette.border_bright,
-                        );
-                    }
-                }
+                paint_tracker_size_grip(ui.painter(), runtime, &tc, win_rect);
             });
 
         if close_clicked {
-            self.open = false;
+            self.close();
         }
         actions
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_tracker_sb_arrow(
-    ui: &mut egui::Ui,
-    runtime: &mut VguiRuntime,
-    vfs: Option<&Vfs>,
-    screen_h: u32,
-    scale: f32,
-    rect: Rect,
-    palette: VguiPalette,
-    up: bool,
-) -> bool {
-    let resp = ui.interact(
-        rect,
-        ui.make_persistent_id(if up {
-            "cs16_con_sb_up"
-        } else {
-            "cs16_con_sb_dn"
-        }),
-        Sense::click(),
-    );
-    let down = resp.is_pointer_button_down_on();
-    ui.painter().rect_filled(
-        rect,
-        0.0,
-        if down {
-            palette.window_bg
-        } else if resp.hovered() {
-            palette.control_dark_bg
-        } else {
-            palette.control_bg
-        },
-    );
-    paint_vgui_bevel(ui.painter(), rect, !down, palette);
-    let glyph = if up {
-        MarlettGlyph::ARROW_UP
-    } else {
-        MarlettGlyph::ARROW_DOWN
-    };
-    if !crate::ui::vgui2::controls::paint_marlett_symbol_in_rect(
-        ui.painter(),
-        ui.ctx(),
-        runtime,
-        vfs,
-        screen_h,
-        scale,
-        rect,
-        glyph,
-        palette.bright_text,
-    ) {
-        let hw = (rect.width() * 0.22).round().max(3.0);
-        let hh = (rect.height() * 0.14).round().max(2.0);
-        let cx = rect.center().x.round();
-        let cy = rect.center().y.round();
-        let pts = if up {
-            vec![
-                Pos2::new(cx, cy - hh),
-                Pos2::new(cx - hw, cy + hh),
-                Pos2::new(cx + hw, cy + hh),
-            ]
-        } else {
-            vec![
-                Pos2::new(cx - hw, cy - hh),
-                Pos2::new(cx + hw, cy - hh),
-                Pos2::new(cx, cy + hh),
-            ]
-        };
-        ui.painter().add(egui::Shape::convex_polygon(
-            pts,
-            palette.bright_text,
-            Stroke::NONE,
-        ));
-    }
-    resp.clicked()
 }
 
 #[cfg(test)]

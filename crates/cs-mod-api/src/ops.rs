@@ -50,6 +50,33 @@ impl TeamKind {
     }
 }
 
+/// What `stand_spot` found at a point.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StandSpot {
+    /// The host has no collision data, or the mod may not trace.
+    Unknown,
+    /// A standing player does not fit there.
+    Blocked,
+    /// The origin of a player standing on the floor under the point.
+    At([f32; 3]),
+}
+
+/// A spot of `walk_area`: a place a standing player fits and can walk to.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WalkSpot {
+    pub origin: [f32; 3],
+    /// Length of the way on foot from the box the walk started in.
+    pub distance: f32,
+    /// Index of the spot the way back to the box goes through next, `-1` in the box.
+    pub parent: i32,
+}
+
+/// Bytes of one [`WalkSpot`] in guest memory: origin, distance, parent, little endian.
+pub const WALK_SPOT_BYTES: usize = 20;
+
+/// The most spots one `walk_area` call returns.
+pub const MAX_WALK_SPOTS: usize = 6144;
+
 /// Declarative custom weapon archetype registered by plugins (`register_custom_weapon`) and
 /// granted via `give_custom_weapon(slot, id_name)`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

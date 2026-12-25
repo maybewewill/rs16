@@ -2,8 +2,8 @@
 //!
 //! Features:
 //! - Post-plant Bombsite A / B scenarios (`3T vs 4CT` ratio, auto-balanced for any player count)
-//!   with curated map presets for `de_dust2`, `de_inferno`, `de_nuke`, `de_mirage`, `de_train`
-//!   plus safe dynamic fallback around map bomb targets / spawn points on custom maps
+//!   on any map: terrorists in and around the bomb site, counter-terrorists a walk away from it,
+//!   every place checked against the map (see [`places`])
 //! - Crisp amber/red DHUD site callout banner (`RETAKES — BOMBSITE A [3T vs 4CT]` /
 //!   `РЕТЕЙК — ТОЧКА А`), per-player `en`/`ru` localization, and CT defuse kit distribution
 //! - Pistol / Force-Buy / Full-Buy round cycle & authentic GoldSrc `/guns` (`!guns`) paginated
@@ -13,12 +13,16 @@
 //!   (`retakes_scramble_streak`, default `4`) plus admin overrides (`amx_retakes_site`,
 //!   `amx_retakes_round`).
 
+pub mod places;
+
 use std::sync::{Mutex, OnceLock};
 
 use cs_mod_sdk::{
     ArmorKind, DhudMessageSpec, HookAction, HookId, HookPhase, HostBridge, HudMessageSpec,
-    MENU_EXIT, PaginatedMenu, Player, TeamKind, cs_mod_init, vfx, weapon_id,
+    MENU_EXIT, PaginatedMenu, Player, StandSpot, TeamKind, cs_mod_init, vfx, weapon_id,
 };
+
+use places::{MapFacts, Place, SitePlan};
 
 cs_mod_sdk::cs16_wasm_host_bridge!();
 
@@ -272,255 +276,6 @@ impl LoadoutPref {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct SitePreset {
-    bomb_origin: [f32; 3],
-    t_spawns: [[f32; 3]; 4],
-    ct_spawns: [[f32; 3]; 5],
-}
-
-fn map_preset(map_name: &str, site: Bombsite) -> Option<SitePreset> {
-    let lower = map_name.trim().to_ascii_lowercase();
-    match (lower.as_str(), site) {
-        ("de_dust2", Bombsite::A) => Some(SitePreset {
-            bomb_origin: [1120.0, 2460.0, 128.0],
-            t_spawns: [
-                [1040.0, 2680.0, 128.0], // Goose
-                [1320.0, 2320.0, 128.0], // A Ramp
-                [1180.0, 2520.0, 128.0], // Site boxes
-                [920.0, 2420.0, 128.0],  // Short barrels
-            ],
-            ct_spawns: [
-                [420.0, 2180.0, 64.0],  // CT Spawn approach
-                [640.0, 1860.0, 64.0],  // Short catwalk
-                [1460.0, 1540.0, 64.0], // Long A corner
-                [260.0, 2340.0, 64.0],  // Mid-to-CT
-                [1280.0, 1800.0, 64.0], // Long cross
-            ],
-        }),
-        ("de_dust2", Bombsite::B) => Some(SitePreset {
-            bomb_origin: [-1560.0, 2600.0, 64.0],
-            t_spawns: [
-                [-1680.0, 2820.0, 64.0], // Back plat
-                [-1360.0, 2520.0, 64.0], // B Window
-                [-1800.0, 2440.0, 64.0], // Big box
-                [-1480.0, 2760.0, 64.0], // Car / fence
-            ],
-            ct_spawns: [
-                [-940.0, 2260.0, 64.0],  // B Doors
-                [-1140.0, 2580.0, 96.0], // Mid window jump
-                [-1420.0, 1680.0, 64.0], // Upper tunnels
-                [-720.0, 2120.0, 64.0],  // Mid-to-B
-                [-1280.0, 1960.0, 64.0], // Lower tunnel flank
-            ],
-        }),
-        ("de_inferno", Bombsite::A) => Some(SitePreset {
-            bomb_origin: [2080.0, 420.0, 160.0],
-            t_spawns: [
-                [2260.0, 240.0, 160.0], // Pit
-                [1980.0, 600.0, 160.0], // Graveyard
-                [2140.0, 500.0, 160.0], // Site truck
-                [1880.0, 320.0, 224.0], // Balcony
-            ],
-            ct_spawns: [
-                [1520.0, 1180.0, 160.0], // Library
-                [1340.0, 860.0, 160.0],  // Arch
-                [1120.0, 440.0, 160.0],  // Mid boil
-                [1680.0, 1020.0, 160.0], // Moto
-                [1440.0, 220.0, 224.0],  // Apartments
-            ],
-        }),
-        ("de_inferno", Bombsite::B) => Some(SitePreset {
-            bomb_origin: [440.0, 2660.0, 160.0],
-            t_spawns: [
-                [640.0, 2860.0, 160.0], // Newbox
-                [280.0, 2940.0, 160.0], // Dark
-                [520.0, 2540.0, 160.0], // First oranges
-                [360.0, 2420.0, 160.0], // Fountain
-            ],
-            ct_spawns: [
-                [1180.0, 2580.0, 160.0], // CT Speed
-                [1020.0, 2960.0, 160.0], // Ruins / Construction
-                [320.0, 1920.0, 160.0],  // Banana top
-                [1320.0, 2420.0, 160.0], // Well
-                [880.0, 2720.0, 160.0],  // Coffins
-            ],
-        }),
-        ("de_nuke", Bombsite::A) => Some(SitePreset {
-            bomb_origin: [520.0, -960.0, -400.0],
-            t_spawns: [
-                [380.0, -820.0, -400.0],  // Hut roof/exit
-                [660.0, -1040.0, -400.0], // Squeaky side
-                [520.0, -1120.0, -240.0], // Rafters
-                [460.0, -900.0, -400.0],  // Silo
-            ],
-            ct_spawns: [
-                [1080.0, -760.0, -240.0],  // Heaven
-                [1140.0, -1180.0, -400.0], // Hell / Lockers
-                [860.0, -1480.0, -400.0],  // Main
-                [180.0, -1380.0, -400.0],  // Mini
-                [1220.0, -420.0, -400.0],  // Ramp
-            ],
-        }),
-        ("de_nuke", Bombsite::B) => Some(SitePreset {
-            bomb_origin: [540.0, -1020.0, -760.0],
-            t_spawns: [
-                [380.0, -920.0, -760.0],  // Dark
-                [680.0, -1140.0, -760.0], // Control room
-                [480.0, -1200.0, -760.0], // Back reactor
-                [620.0, -880.0, -760.0],  // Decon
-            ],
-            ct_spawns: [
-                [1080.0, -640.0, -760.0], // Ramp lower
-                [240.0, -1460.0, -760.0], // Secret tunnel
-                [880.0, -1360.0, -760.0], // Double doors
-                [500.0, -680.0, -760.0],  // Vents drop
-                [1180.0, -980.0, -760.0], // Single door
-            ],
-        }),
-        ("de_mirage", Bombsite::A) => Some(SitePreset {
-            bomb_origin: [-420.0, -2060.0, -160.0],
-            t_spawns: [
-                [-560.0, -1980.0, -160.0], // Triple
-                [-260.0, -2140.0, -160.0], // Firebox
-                [-340.0, -1840.0, -160.0], // Tetris
-                [-140.0, -2280.0, -96.0],  // Palace
-            ],
-            ct_spawns: [
-                [-1140.0, -2260.0, -160.0], // CT Spawn
-                [-980.0, -1680.0, -160.0],  // Jungle
-                [-780.0, -1420.0, -160.0],  // Connector
-                [-1080.0, -1980.0, -160.0], // Ticket booth
-                [-540.0, -1320.0, -160.0],  // Stairs flank
-            ],
-        }),
-        ("de_mirage", Bombsite::B) => Some(SitePreset {
-            bomb_origin: [-2020.0, 260.0, -160.0],
-            t_spawns: [
-                [-2180.0, 440.0, -160.0], // Bench
-                [-1880.0, 520.0, -160.0], // Van
-                [-2120.0, 140.0, -160.0], // Pillar
-                [-1940.0, 380.0, -96.0],  // Balcony apps
-            ],
-            ct_spawns: [
-                [-1460.0, -280.0, -160.0], // Market door
-                [-1340.0, 120.0, -160.0],  // Market window
-                [-1380.0, 420.0, -160.0],  // Catwalk short
-                [-1620.0, -420.0, -160.0], // Kitchen
-                [-1180.0, 240.0, -160.0],  // Arches
-            ],
-        }),
-        ("de_train", Bombsite::A) => Some(SitePreset {
-            bomb_origin: [280.0, -220.0, -160.0],
-            t_spawns: [
-                [140.0, -120.0, -160.0], // Red train
-                [420.0, -340.0, -160.0], // Electric
-                [360.0, -80.0, -160.0],  // Old bomb
-                [120.0, -420.0, -160.0], // Popdog exit
-            ],
-            ct_spawns: [
-                [960.0, -180.0, -160.0],  // Ivy
-                [820.0, -680.0, -160.0],  // Connector / Z
-                [1080.0, -520.0, -160.0], // CT Spawn
-                [640.0, -760.0, -64.0],   // Heaven
-                [520.0, 420.0, -160.0],   // Main flank
-            ],
-        }),
-        ("de_train", Bombsite::B) => Some(SitePreset {
-            bomb_origin: [160.0, -1420.0, -224.0],
-            t_spawns: [
-                [60.0, -1320.0, -224.0],  // Oil train
-                [300.0, -1540.0, -224.0], // Back B
-                [220.0, -1260.0, -128.0], // Upper catwalk
-                [-60.0, -1480.0, -224.0], // Blue train
-            ],
-            ct_spawns: [
-                [840.0, -1180.0, -224.0], // Z connector
-                [760.0, -1580.0, -224.0], // Lower CT ramp
-                [680.0, -1320.0, -128.0], // Upper CT
-                [980.0, -1420.0, -224.0], // CT stairs
-                [460.0, -1880.0, -224.0], // Halls flank
-            ],
-        }),
-        _ => None,
-    }
-}
-
-fn dynamic_fallback_preset(host: &impl HostBridge, site: Bombsite) -> SitePreset {
-    let mut bomb_targets: Vec<[f32; 3]> = Vec::new();
-    let mut t_ents: Vec<[f32; 3]> = Vec::new();
-    let mut ct_ents: Vec<[f32; 3]> = Vec::new();
-
-    let scan_limit = (host.ent_count().clamp(0, 256) as u16)
-        .saturating_add(64)
-        .min(256);
-    for idx in 1..=scan_limit {
-        if let Some(pos) = host.ent_get_origin(idx)
-            && let Some(cls) = host.ent_classname(idx)
-        {
-            if cls == "func_bomb_target" || cls == "info_bomb_target" {
-                bomb_targets.push(pos);
-            } else if cls == "info_player_deathmatch" {
-                t_ents.push(pos);
-            } else if cls == "info_player_start" {
-                ct_ents.push(pos);
-            }
-        }
-    }
-
-    let anchor = if !bomb_targets.is_empty() {
-        let pick = match site {
-            Bombsite::A => 0,
-            Bombsite::B => 1.min(bomb_targets.len() - 1),
-        };
-        bomb_targets[pick]
-    } else if !t_ents.is_empty() {
-        t_ents[0]
-    } else if !ct_ents.is_empty() {
-        ct_ents[0]
-    } else {
-        match site {
-            Bombsite::A => [256.0, 256.0, 64.0],
-            Bombsite::B => [-256.0, 256.0, 64.0],
-        }
-    };
-
-    let t_spawns = [
-        [anchor[0] - 96.0, anchor[1] + 64.0, anchor[2]],
-        [anchor[0] + 96.0, anchor[1] + 64.0, anchor[2]],
-        [anchor[0], anchor[1] + 128.0, anchor[2]],
-        [anchor[0] - 64.0, anchor[1] - 64.0, anchor[2]],
-    ];
-
-    let ct_spawns = if ct_ents.len() >= 2 {
-        [
-            ct_ents[0],
-            ct_ents[1 % ct_ents.len()],
-            ct_ents[2 % ct_ents.len()],
-            ct_ents[3 % ct_ents.len()],
-            [anchor[0], anchor[1] - 384.0, anchor[2]],
-        ]
-    } else {
-        [
-            [anchor[0] - 320.0, anchor[1] - 280.0, anchor[2]],
-            [anchor[0] + 320.0, anchor[1] - 280.0, anchor[2]],
-            [anchor[0], anchor[1] - 420.0, anchor[2]],
-            [anchor[0] - 180.0, anchor[1] - 360.0, anchor[2]],
-            [anchor[0] + 180.0, anchor[1] - 360.0, anchor[2]],
-        ]
-    };
-
-    SitePreset {
-        bomb_origin: anchor,
-        t_spawns,
-        ct_spawns,
-    }
-}
-
-fn resolve_preset(host: &impl HostBridge, map_name: &str, site: Bombsite) -> SitePreset {
-    map_preset(map_name, site).unwrap_or_else(|| dynamic_fallback_preset(host, site))
-}
-
 struct RetakesState {
     map_name: String,
     round_num: u32,
@@ -539,12 +294,18 @@ struct RetakesState {
     last_t_count: usize,
     last_ct_count: usize,
     prefs: [LoadoutPref; 32],
+    /// The map's bomb sites and spawn points.
+    map: Option<MapFacts>,
+    /// The places of site A and site B on this map, found when first needed.
+    plans: [Option<SitePlan>; 2],
+    /// The place each slot has this round, in its team's list.
+    held: [Option<(TeamKind, usize)>; 32],
 }
 
 impl Default for RetakesState {
     fn default() -> Self {
         Self {
-            map_name: "de_dust2".to_string(),
+            map_name: String::new(),
             round_num: 0,
             active_site: Bombsite::A,
             active_round: RoundType::Pistol,
@@ -561,6 +322,9 @@ impl Default for RetakesState {
             last_t_count: 0,
             last_ct_count: 0,
             prefs: [LoadoutPref::default(); 32],
+            map: None,
+            plans: [None, None],
+            held: [None; 32],
         }
     }
 }
@@ -623,6 +387,63 @@ fn save_pref(host: &mut impl HostBridge, slot: u8, pref: LoadoutPref) {
     }
     let key = pref_storage_key(host, slot);
     host.storage_set(&key, &stored.encode());
+}
+
+fn site_plan(host: &impl HostBridge, site: Bombsite) -> SitePlan {
+    let i = usize::from(site == Bombsite::B);
+    let (map, map_name) = {
+        let st = state().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(plan) = &st.plans[i] {
+            return plan.clone();
+        }
+        (st.map.clone(), st.map_name.clone())
+    };
+    // Read here only if the map's start did not: the plugin was loaded since.
+    let map = map.unwrap_or_else(|| places::read_map(host, &map_name));
+    let plan = places::plan_site(host, &map, site == Bombsite::B);
+    state().lock().unwrap_or_else(|e| e.into_inner()).map = Some(map);
+    state().lock().unwrap_or_else(|e| e.into_inner()).plans[i] = Some(plan.clone());
+    plan
+}
+
+/// Puts `slot` on the place of its team's list that it `wants`, or on the next one nobody has,
+/// stands near (`occupied`) and a player still fits. A slot that finds none stays where the game
+/// spawned it.
+fn move_to_place(
+    host: &mut impl HostBridge,
+    slot: u8,
+    team: TeamKind,
+    plan: &SitePlan,
+    wants: usize,
+    occupied: &[[f32; 3]],
+) {
+    let list: &[Place] = match team {
+        TeamKind::Terrorist => &plan.t,
+        _ => &plan.ct,
+    };
+    let taken: Vec<usize> = {
+        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+        st.held[usize::from(slot)] = None;
+        st.held
+            .iter()
+            .filter_map(|h| h.filter(|h| h.0 == team).map(|h| h.1))
+            .collect()
+    };
+    let found = (0..list.len()).map(|k| (wants + k) % list.len()).find(|i| {
+        !taken.contains(i)
+            && occupied
+                .iter()
+                .all(|&p| places::apart(p, list[*i].origin, 40.0))
+            && host.stand_spot(list[*i].origin, 8.0) != StandSpot::Blocked
+    });
+    let Some(i) = found else {
+        return;
+    };
+    state().lock().unwrap_or_else(|e| e.into_inner()).held[usize::from(slot)] = Some((team, i));
+    let edict = Player::new(slot).edict_index();
+    host.ent_set_origin(edict, list[i].origin);
+    host.ent_set_velocity(edict, [0.0, 0.0, 0.0]);
+    host.ent_set_angles(edict, [0.0, list[i].yaw, 0.0]);
 }
 
 fn scramble_streak_limit(host: &impl HostBridge) -> u32 {
@@ -853,7 +674,7 @@ fn pick_awp_winner(candidates: &[u8], cursor: usize) -> Option<u8> {
 
 fn setup_retake_round(host: &mut impl HostBridge, explicit_round: Option<u32>) {
     let active = active_combat_slots(host);
-    let (map_name, site, round_type, should_balance, lottery_cursor) = {
+    let (round_num, site, round_type, should_balance, lottery_cursor) = {
         let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
         st.round_num = match explicit_round {
             Some(r) if r > 0 => r,
@@ -876,8 +697,9 @@ fn setup_retake_round(host: &mut impl HostBridge, explicit_round: Option<u32>) {
         if round_type == RoundType::FullBuy {
             st.awp_lottery_cursor = st.awp_lottery_cursor.wrapping_add(1);
         }
+        st.held = [None; 32];
         (
-            st.map_name.clone(),
+            st.round_num as usize,
             site,
             round_type,
             should_balance,
@@ -953,20 +775,40 @@ fn setup_retake_round(host: &mut impl HostBridge, explicit_round: Option<u32>) {
         st.last_ct_count = ct_slots.len();
     }
 
-    let preset = resolve_preset(host, &map_name, site);
-    vfx::aura_light(host, preset.bomb_origin, 22, site.banner_rgb(), 20, 4, None);
-    // Actually plant a live armed C4 entity at the selected bombsite for true post-plant retakes.
-    host.server_exec(&format!(
-        "csmod_plant_c4 {:.1} {:.1} {:.1}",
-        preset.bomb_origin[0], preset.bomb_origin[1], preset.bomb_origin[2]
-    ));
+    let plan = site_plan(host, site);
+    if let Some(bomb) = plan.bomb {
+        vfx::aura_light(host, bomb, 22, site.banner_rgb(), 20, 4, None);
+        // Actually plant a live armed C4 entity at the selected bombsite for true post-plant
+        // retakes.
+        host.server_exec(&format!(
+            "csmod_plant_c4 {:.1} {:.1} {:.1}",
+            bomb[0], bomb[1], bomb[2]
+        ));
+    }
+
+    // A team with more players than places leaves some where they stand: nobody goes there.
+    let occupied: Vec<[f32; 3]> = if t_slots.len() > plan.t.len() || ct_slots.len() > plan.ct.len()
+    {
+        t_slots
+            .iter()
+            .chain(&ct_slots)
+            .filter_map(|&s| Player::new(s).origin(host))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let mut defuser_cache: Vec<(String, String)> = Vec::new();
     for (idx, &slot) in t_slots.iter().enumerate() {
-        let spawn = preset.t_spawns[idx % preset.t_spawns.len()];
-        let p = Player::new(slot);
-        host.ent_set_origin(p.edict_index(), spawn);
-        host.ent_set_velocity(p.edict_index(), [0.0, 0.0, 0.0]);
+        // The terrorists take turns at all the places around the site.
+        move_to_place(
+            host,
+            slot,
+            TeamKind::Terrorist,
+            &plan,
+            idx + round_num,
+            &occupied,
+        );
         equip_player_loadout(
             host,
             slot,
@@ -981,10 +823,9 @@ fn setup_retake_round(host: &mut impl HostBridge, explicit_round: Option<u32>) {
 
     let pistol_kit_limit = ct_slots.len().div_ceil(2).max(1);
     for (idx, &slot) in ct_slots.iter().enumerate() {
-        let spawn = preset.ct_spawns[idx % preset.ct_spawns.len()];
-        let p = Player::new(slot);
-        host.ent_set_origin(p.edict_index(), spawn);
-        host.ent_set_velocity(p.edict_index(), [0.0, 0.0, 0.0]);
+        // The counter-terrorists swap among the best places, one per player.
+        let turn = (idx + round_num) % ct_slots.len();
+        move_to_place(host, slot, TeamKind::Ct, &plan, turn, &occupied);
         let has_kit = match round_type {
             RoundType::Pistol => idx < pistol_kit_limit,
             RoundType::ForceBuy | RoundType::FullBuy => true,
@@ -1063,11 +904,7 @@ fn open_guns_menu(host: &mut impl HostBridge, slot: u8) {
     let awp_lbl = p.tr(host, "RETAKES_MENU_AWP", &[]);
 
     let mark = |active: bool| {
-        if active {
-            " \\y[ACTIVE]\\w"
-        } else {
-            ""
-        }
+        if active { " \\y[ACTIVE]\\w" } else { "" }
     };
     let awp_tag = if pref.awp_opt_in {
         "\\yON\\w"
@@ -1238,6 +1075,10 @@ fn handle_admin_round(host: &mut impl HostBridge, slot: Option<u8>, arg: &str) -
 #[cs_mod_init]
 pub fn init_mod(host: &mut impl HostBridge) -> i32 {
     host.lang_load_toml(LANG_TOML);
+    // Loaded while a map runs: no activation will name it.
+    if let Some(map) = host.hook_arg_str(0).filter(|m| !m.trim().is_empty()) {
+        state().lock().unwrap_or_else(|e| e.into_inner()).map_name = map.trim().to_string();
+    }
     host.hook_register(HookId::ServerActivate, HookPhase::Post, 0);
     host.hook_register(HookId::ClientPutInServer, HookPhase::Post, 0);
     host.hook_register(HookId::ClientDisconnect, HookPhase::Post, 0);
@@ -1262,8 +1103,12 @@ pub fn dispatch_hook(host: &mut impl HostBridge, hook: HookId, phase: HookPhase)
             if let Some(map) = host.hook_arg_str(0)
                 && !map.trim().is_empty()
             {
+                let facts = places::read_map(host, map.trim());
                 let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
                 st.map_name = map.trim().to_string();
+                st.map = Some(facts).filter(|f| !f.is_empty());
+                st.plans = [None, None];
+                st.held = [None; 32];
             }
             HookAction::Continue
         }
@@ -1309,25 +1154,27 @@ pub fn dispatch_hook(host: &mut impl HostBridge, hook: HookId, phase: HookPhase)
             let slot = host.hook_arg_i32(0).clamp(0, 31) as u8;
             let team = Player::new(slot).team(host);
             if matches!(team, TeamKind::Terrorist | TeamKind::Ct) {
-                let (round_type, t_awp, ct_awp, site, map_name) = {
+                let (round_type, t_awp, ct_awp, site, held) = {
                     let st = state().lock().unwrap_or_else(|e| e.into_inner());
                     (
                         st.active_round,
                         st.t_awp_slot,
                         st.ct_awp_slot,
                         st.active_site,
-                        st.map_name.clone(),
+                        st.held[usize::from(slot)],
                     )
                 };
-                let preset = resolve_preset(host, &map_name, site);
-                let spawn = match team {
-                    TeamKind::Terrorist => {
-                        preset.t_spawns[usize::from(slot) % preset.t_spawns.len()]
-                    }
-                    _ => preset.ct_spawns[usize::from(slot) % preset.ct_spawns.len()],
-                };
-                let p = Player::new(slot);
-                host.ent_set_origin(p.edict_index(), spawn);
+                let plan = site_plan(host, site);
+                let wants = held
+                    .filter(|h| h.0 == team)
+                    .map_or(usize::from(slot), |h| h.1);
+                // A late spawn must not land in somebody who has walked onto a place.
+                let occupied: Vec<[f32; 3]> = (0..32)
+                    .map(Player::new)
+                    .filter(|p| p.slot() != slot && p.is_active(host) && p.is_alive(host))
+                    .filter_map(|p| p.origin(host))
+                    .collect();
+                move_to_place(host, slot, team, &plan, wants, &occupied);
                 let awp_win = match team {
                     TeamKind::Terrorist => t_awp == Some(slot),
                     _ => ct_awp == Some(slot),

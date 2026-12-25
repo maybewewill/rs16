@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use cs_mod_api::{
     AdminFlags, ArmorKind, BarTimeSpec, CustomWeaponSpec, DhudMessageSpec, HookId, HookPhase,
     HttpPostJsonSpec, HudDrawCmd, HudMessageSpec, LeaderboardEntry, MenuItemSpec, PlainHudSpec,
-    ScreenFadeSpec, ScreenShakeSpec, ShowMotdSpec, TeamKind, VfxOp,
+    ScreenFadeSpec, ScreenShakeSpec, ShowMotdSpec, StandSpot, TeamKind, VfxOp, WalkSpot,
 };
 
 use crate::bridge::HostBridge;
@@ -176,6 +176,16 @@ pub struct MockHostBridge {
     pub precached_sounds: Vec<String>,
     pub emitted_sounds: Vec<(u16, u8, String, f32)>,
     pub trace_fraction: f32,
+    /// Whether `stand_spot` knows the world; without that it answers `Unknown`.
+    pub has_collision: bool,
+    /// Boxes a standing player does not fit in and a `trace_line` does not pass.
+    pub blocked: Vec<([f32; 3], [f32; 3])>,
+    /// What `walk_area` answers.
+    pub walk_spots: Vec<WalkSpot>,
+    /// Boxes of `ent_get_bounds`, by entity index.
+    pub bounds: BTreeMap<u16, ([f32; 3], [f32; 3])>,
+    /// What `ent_set_angles` last gave each entity.
+    pub angle_sets: BTreeMap<u16, [f32; 3]>,
 
     pub server_lang: String,
     pub lang_tables: BTreeMap<String, BTreeMap<String, String>>,
@@ -246,6 +256,11 @@ impl Default for MockHostBridge {
             precached_sounds: Vec::new(),
             emitted_sounds: Vec::new(),
             trace_fraction: 1.0,
+            has_collision: false,
+            blocked: Vec::new(),
+            walk_spots: Vec::new(),
+            bounds: BTreeMap::new(),
+            angle_sets: BTreeMap::new(),
             server_lang: "en".to_string(),
             lang_tables: BTreeMap::new(),
             rpc_exports: BTreeMap::new(),
@@ -888,8 +903,58 @@ impl HostBridge for MockHostBridge {
         0
     }
 
-    fn trace_line(&self, _start: [f32; 3], _end: [f32; 3]) -> f32 {
-        self.trace_fraction
+    fn trace_line(&self, start: [f32; 3], end: [f32; 3]) -> f32 {
+        // Slab test of the line against each blocked box.
+        self.blocked
+            .iter()
+            .filter_map(|(mins, maxs)| {
+                let (mut enter, mut leave) = (0.0f32, 1.0f32);
+                for i in 0..3 {
+                    let d = end[i] - start[i];
+                    if d == 0.0 {
+                        if start[i] < mins[i] || start[i] > maxs[i] {
+                            return None;
+                        }
+                        continue;
+                    }
+                    let (a, b) = ((mins[i] - start[i]) / d, (maxs[i] - start[i]) / d);
+                    enter = enter.max(a.min(b));
+                    leave = leave.min(a.max(b));
+                }
+                (enter <= leave).then_some(enter)
+            })
+            .fold(self.trace_fraction, f32::min)
+    }
+
+    fn stand_spot(&self, point: [f32; 3], _max_drop: f32) -> StandSpot {
+        if !self.has_collision {
+            return StandSpot::Unknown;
+        }
+        let inside = |(mins, maxs): &([f32; 3], [f32; 3])| {
+            (0..3).all(|i| point[i] >= mins[i] && point[i] <= maxs[i])
+        };
+        if self.blocked.iter().any(inside) {
+            StandSpot::Blocked
+        } else {
+            StandSpot::At(point)
+        }
+    }
+
+    fn walk_area(&self, _mins: [f32; 3], _maxs: [f32; 3], max_distance: f32) -> Vec<WalkSpot> {
+        self.walk_spots
+            .iter()
+            .filter(|s| s.distance <= max_distance)
+            .copied()
+            .collect()
+    }
+
+    fn ent_set_angles(&mut self, index: u16, angles: [f32; 3]) -> i32 {
+        self.angle_sets.insert(index, angles);
+        0
+    }
+
+    fn ent_get_bounds(&self, index: u16) -> Option<([f32; 3], [f32; 3])> {
+        self.bounds.get(&index).copied()
     }
 
     fn precache_sound(&mut self, sample: &str) -> i32 {

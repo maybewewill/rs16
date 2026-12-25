@@ -825,11 +825,16 @@ fn gap_194_web_cvar_keybinds_and_all_cs16_standard_keys_dispatch_commands() {
     st.on_mouse_button_event(0, false);
     assert_eq!(menu_text(&st), "");
 
-    // Backquote (toggleconsole) + Escape close
-    assert!(st.on_key_event("Backquote", "`", true, false, false, false, false, false));
-    assert!(st.console_ui.open);
-    assert!(st.on_key_event("Escape", "Escape", true, false, false, false, false, false));
-    assert!(!st.console_ui.open);
+    // The console comes with the game menu. Escape or the console's own key closes both, and the
+    // windows of the menu too.
+    for close in ["Escape", "Backquote"] {
+        assert!(st.on_key_event("Backquote", "`", true, false, false, false, false, false));
+        assert!(st.console_ui.open && st.menu_ui.visible);
+        st.options_ui.open = true;
+        assert!(st.on_key_event(close, close, true, false, false, false, false, false));
+        assert!(!st.console_ui.open && !st.options_ui.open);
+        assert!(st.wants_mouse_capture(), "{close}");
+    }
 
     // Escape in live gameplay opens Main Menu, second Escape resumes gameplay
     assert!(st.on_key_event("Escape", "Escape", true, false, false, false, false, false));

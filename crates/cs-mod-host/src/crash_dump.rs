@@ -2428,6 +2428,8 @@ fn snapshot_from_json(val: &JsonValue) -> Result<EngineSnapshot, String> {
         max_clients: get_u8(obj, "max_clients").unwrap_or(0),
         map_name: get_str(obj, "map_name").unwrap_or_default(),
         entities,
+        // Like the collision, the entity boxes are not part of a dump.
+        boxes: BTreeMap::new(),
         clients,
         cvars: Arc::new(get_str_map(obj, "cvars")),
         collision: None,
@@ -3217,6 +3219,7 @@ mod tests {
                     lang: "ru".into(),
                 }],
                 cvars: cvars.into(),
+                boxes: BTreeMap::new(),
                 collision: None,
                 client_health: 0,
                 client_armor: 0,

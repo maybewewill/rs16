@@ -161,6 +161,7 @@ fn gap_164_retail_tga_assets_override_brand_logo_fallback() {
             background: None,
             steam_icon: None,
             palette: VguiPalette::from(cs_assets::scheme::VguiColors::default()),
+            has_keys: true,
         },
     );
     let mut out_menu = menu_ctx.end_pass();

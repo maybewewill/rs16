@@ -82,10 +82,11 @@ use cs_client::ui::screen_text::center_text;
 use cs_client::ui::screens::{
     Belongings, BuyClassTeamMenuUi, BuyGridCtx, BuyGridLook, BuyMenuRenderCtx, CommandMenuUi,
     DemoPlayerUi, DemoUiAction, DialogRenderCtx, DisconnectErrorDialog, GridBind, LoadingDialogUi,
-    MotdRenderCtx, MotdVguiUi, PlayerListDialogUi, ServerPasswordUi, ServerWindowCtx,
-    SpecSidebarPlayer, SpectatorMode, SpectatorRenderCtx, SpectatorVguiUi, VguiMenuKind, WindowKey,
-    collect_spec_sidebar_players, decode_voice_ban_file, encode_voice_ban_file,
-    follow_server_windows, grid_bind, motd::WINDOW_BRIEFING, voice_ban_lines, window_key,
+    MotdRenderCtx, MotdVguiUi, PlayerListDialogUi, PlayerListSource, ServerPasswordUi,
+    ServerWindowCtx, SpecSidebarPlayer, SpectatorMode, SpectatorRenderCtx, SpectatorVguiUi,
+    VguiMenuKind, WindowKey, collect_spec_sidebar_players, decode_voice_ban_file,
+    encode_voice_ban_file, follow_server_windows, grid_bind, motd::WINDOW_BRIEFING,
+    voice_ban_lines, window_key,
 };
 use cs_client::ui::server_menu::{
     draw_styled_text_menu_vgui, draw_text_menu_vgui, menu_key_enabled,
@@ -1091,15 +1092,77 @@ impl Cs16App {
 
     /// Nothing covers the window of the server, so it has the keys.
     fn server_window_has_keys(&self) -> bool {
-        self.server_window_open()
-            && !self.console_ui.open
-            && !self.options_ui.open
-            && !self.chat_ui.open
-            && !self.player_list_ui.open
-            && !self.demo_player_ui.open
-            && !self.password_ui.open
-            && !self.disconnect_err_ui.open
-            && !self.quit_prompt_open
+        self.server_window_open() && !self.dialog_has_keys()
+    }
+
+    /// A window of the game menu is open.
+    fn menu_dialog_open(&self) -> bool {
+        self.options_ui.open
+            || self.player_list_ui.open
+            || self.demo_player_ui.open
+            || self.password_ui.open
+            || self.disconnect_err_ui.open
+            || self.quit_prompt_open
+            || self.menu_ui.new_game_open
+            || self.menu_ui.find_servers_open
+    }
+
+    /// Changes in the options that were not applied are lost.
+    fn close_menu_dialogs(&mut self) {
+        if self.options_ui.open {
+            self.options_ui.cancel_and_close(&mut self.cvars);
+        }
+        self.player_list_ui.open = false;
+        self.demo_player_ui.open = false;
+        self.password_ui.open = false;
+        self.disconnect_err_ui.open = false;
+        self.quit_prompt_open = false;
+        self.menu_ui.new_game_open = false;
+        self.menu_ui.find_servers_open = false;
+    }
+
+    /// The menu goes with all its windows and the console (hw.dll 0x1022c0a0), but only over a game.
+    fn hide_game_ui(&mut self) -> bool {
+        if !self.session.is_active() {
+            return false;
+        }
+        self.close_menu_dialogs();
+        self.console_ui.hide();
+        self.menu_ui.visible = false;
+        true
+    }
+
+    /// `toggleconsole`: the console comes with the game menu and goes alone (hw.dll 0x101bc360).
+    fn toggle_console(&mut self) {
+        if self.console_ui.open {
+            self.console_ui.hide();
+        } else {
+            self.menu_ui.visible |= self.session.is_active();
+            self.console_ui.open();
+        }
+    }
+
+    /// The console's key: inside the console it closes the menu, too.
+    fn console_key(&mut self) {
+        if self.console_ui.open {
+            self.console_ui.close_by_its_key();
+            self.hide_game_ui();
+        } else {
+            self.toggle_console();
+        }
+    }
+
+    /// A window in front of the game and its menu has the keys.
+    fn dialog_has_keys(&self) -> bool {
+        self.console_ui.open
+            || self.options_ui.open
+            || self.chat_ui.open
+            || self.player_list_ui.open
+            || self.demo_player_ui.open
+            || self.password_ui.open
+            || self.disconnect_err_ui.open
+            || self.loading_ui.visible
+            || self.quit_prompt_open
     }
 
     fn server_window_takes_key(
@@ -1595,7 +1658,7 @@ impl Cs16App {
         self.audio_precache_warmed = false;
         self.sync_client_cvars_to_session(true);
         self.menu_ui.visible = false;
-        self.console_ui.open = false;
+        self.console_ui.hide();
         self.options_ui.open = false;
         self.chat_ui.open = false;
         self.sync_cursor_capture();
@@ -2318,14 +2381,19 @@ impl Cs16App {
                     EngineAction::ExecFile(file) => queue.extend(self.exec_cfg_file(&file)),
                     EngineAction::WriteConfig => self.save_config(),
                     EngineAction::ToggleConsole => {
-                        self.console_ui.toggle();
+                        self.toggle_console();
                         self.sync_cursor_capture();
                     }
                     EngineAction::ToggleMenu => {
+                        if (self.console_ui.open || self.menu_dialog_open()) && self.hide_game_ui()
+                        {
+                            self.sync_cursor_capture();
+                            continue;
+                        }
                         // These pages close, and the same key press opens the game menu.
                         let had_page = self.motd_ui.open || self.buy_team_class_ui.is_open();
                         if self.console_ui.open {
-                            self.console_ui.open = false;
+                            self.console_ui.close();
                         } else if self.buy_grid_on_top() {
                             self.buy_team_class_ui.grid_step_back();
                             if !self.buy_team_class_ui.is_open() {
@@ -2530,7 +2598,7 @@ impl Cs16App {
                         self.scoreboard_toggled = !self.scoreboard_toggled;
                     }
                     EngineAction::OpenPlayerList => {
-                        self.player_list_ui.open = true;
+                        self.player_list_ui.activate();
                         self.sync_cursor_capture();
                     }
                     EngineAction::OpenDemoPlayer(path) => {
@@ -3282,16 +3350,17 @@ impl Cs16App {
             if self.wants_mouse_capture() && self.shift_stops("`") {
                 return true;
             }
-            self.console_ui.toggle();
+            self.console_key();
             self.sync_cursor_capture();
             return true;
         }
 
         if code == KeyCode::Escape && pressed && !repeat {
-            if self.console_ui.dismiss_popup() {
-                return true;
-            }
+            let comes_back = !self.session.is_active() && !self.console_ui.open;
             let _ = self.process_actions(vec![EngineAction::ToggleMenu], event_loop);
+            if comes_back {
+                self.console_ui.come_back();
+            }
             return true;
         }
 
@@ -4037,7 +4106,6 @@ impl Cs16App {
                                 self.session.with_hud_mut(|h| h.hud_texts.clear());
                                 self.buy_team_class_ui
                                     .open_kind_fresh(VguiMenuKind::BuyRifles, true);
-                                self.buy_team_class_ui.focus_index = 2;
                                 self.buy_team_class_ui.hovered_class = Some("m4a1".to_string());
                             }
                             "scoreboard" => {
@@ -4653,9 +4721,7 @@ impl Cs16App {
         self.load_voice_bans();
         let voice_names = self.session.player_names();
         self.player_list_ui.identities = self.session.player_identities();
-        let local_slot_now = self.session.local_slot();
-        self.player_list_ui
-            .refresh_mask(&voice_names, local_slot_now);
+        self.player_list_ui.refresh_mask(&voice_names);
         self.session
             .set_voice_bans(self.player_list_ui.muted_mask, false);
         let mut muted_mask = self.player_list_ui.muted_mask;
@@ -4786,6 +4852,7 @@ impl Cs16App {
             })
             .flatten();
         let server_window_open = self.server_window_open();
+        let menu_has_keys = !self.dialog_has_keys();
         let fallback_vgui_lines = if !use_vgui_menus && styled_menu_now.is_none() {
             active_vgui_menu.as_ref().map(vgui_menu_fallback_lines)
         } else {
@@ -5544,6 +5611,7 @@ impl Cs16App {
                 background: rt.menu_background.as_ref(),
                 steam_icon,
                 palette: self.palette,
+                has_keys: menu_has_keys,
             },
         );
         pending_actions.extend(menu_cmds.actions);
@@ -5551,7 +5619,7 @@ impl Cs16App {
             self.options_ui.open = true;
         }
         if menu_cmds.open_player_list {
-            self.player_list_ui.open = true;
+            self.player_list_ui.activate();
         }
         if menu_cmds.open_demo_player {
             self.demo_player_ui.open = true;
@@ -5588,13 +5656,14 @@ impl Cs16App {
         {
             cancel_loading = true;
         }
-        let vban_cmd = self.player_list_ui.show(
-            &rt.egui_ctx,
-            &mut self.vgui_rt,
-            &names,
-            self.session.local_slot(),
-            &dlg_ctx,
-        );
+        let players = PlayerListSource {
+            names: &names,
+            bots: &self.session.bot_slots(),
+            server: self.session.is_active().then_some(hostname.as_str()),
+        };
+        let vban_cmd =
+            self.player_list_ui
+                .show(&rt.egui_ctx, &mut self.vgui_rt, &players, &dlg_ctx);
         let demo_actions = self
             .demo_player_ui
             .show(&rt.egui_ctx, &mut self.vgui_rt, &dlg_ctx);
@@ -6213,7 +6282,7 @@ impl Cs16App {
         if should_resume {
             self.menu_ui.visible = false;
             self.options_ui.open = false;
-            self.console_ui.open = false;
+            self.console_ui.hide();
             self.chat_ui.open = false;
         }
         let want_addons = self.cvars.get_bool("_cl_addons_folder");
@@ -8366,6 +8435,71 @@ mod tests {
         app.chat_ui.open = true;
         key(&mut app, KeyCode::Tab, false);
         assert!(!scores(&app));
+    }
+
+    /// Seen in the original (hw.dll 0x1022b7a0, 0x101bc360, GameUI.dll 0x10029820).
+    #[test]
+    fn escape_closes_the_menu_with_its_windows_only_over_a_game() {
+        let press = |app: &mut Cs16App, code| {
+            assert!(app.handle_key(code, true, false, None));
+            app.handle_key(code, false, false, None);
+        };
+        let mut idle = Cs16App::new(LaunchConfig::default());
+        idle.menu_ui.visible = true;
+        idle.player_list_ui.open = true;
+        press(&mut idle, KeyCode::Backquote);
+        assert!(idle.console_ui.open);
+        press(&mut idle, KeyCode::Escape);
+        assert!(!idle.console_ui.open && idle.player_list_ui.open);
+        // The console comes back with the same key press, until its own key has closed it.
+        press(&mut idle, KeyCode::Escape);
+        assert!(!idle.player_list_ui.open && idle.menu_ui.visible);
+        assert!(idle.console_ui.open);
+        press(&mut idle, KeyCode::Backquote);
+        press(&mut idle, KeyCode::Escape);
+        assert!(!idle.console_ui.open);
+
+        let _gpu = cs_client::render::headless_gpu_test_lock();
+        let Some(mut app) = gap_regress_d4_app::try_new_headless_demo_app(1280, 800) else {
+            return;
+        };
+        gap_regress_d4_app::spawn_on_team(&mut app, "jointeam 2");
+        assert!(!app.any_modal_open());
+        let windows: [fn(&mut Cs16App); 5] = [
+            |app| app.options_ui.open = true,
+            |app| app.player_list_ui.open = true,
+            |app| app.quit_prompt_open = true,
+            |app| app.menu_ui.new_game_open = true,
+            |app| app.menu_ui.find_servers_open = true,
+        ];
+        for open in windows {
+            press(&mut app, KeyCode::Escape);
+            assert!(app.menu_ui.visible);
+            open(&mut app);
+            press(&mut app, KeyCode::Escape);
+            assert!(!app.any_modal_open(), "back in the game");
+        }
+
+        // What was not applied is lost.
+        let name = app.cvars.get_str("name").to_string();
+        press(&mut app, KeyCode::Escape);
+        app.options_ui.open = true;
+        app.render_and_step(None);
+        app.cvars.set("name", "other");
+        press(&mut app, KeyCode::Escape);
+        assert_eq!(app.cvars.get_str("name"), name);
+
+        for close in [KeyCode::Escape, KeyCode::Backquote] {
+            press(&mut app, KeyCode::Backquote);
+            assert!(app.console_ui.open && app.menu_ui.visible);
+            press(&mut app, close);
+            assert!(!app.any_modal_open());
+        }
+        // The command closes the console alone.
+        let _ = app.process_actions(vec![EngineAction::ToggleConsole], None);
+        assert!(app.console_ui.open && app.menu_ui.visible);
+        let _ = app.process_actions(vec![EngineAction::ToggleConsole], None);
+        assert!(!app.console_ui.open && app.menu_ui.visible);
     }
 
     #[test]

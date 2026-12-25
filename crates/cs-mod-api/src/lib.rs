@@ -30,9 +30,10 @@ pub use manifest::{
 pub use ops::{
     AdminFlags, ArmorKind, BarTimeSpec, CustomWeaponSpec, DhudMessageSpec, HttpPostJsonSpec,
     HttpWebhookResult, HudMessageSpec, LangTrSpec, LeaderboardEntry, LeaderboardRankQuery,
-    LeaderboardTopQuery, LeaderboardUpsertSpec, MenuCreateSpec, MenuDisplaySpec, MenuItemSpec,
-    PlainHudSpec, RpcCallSpec, RpcEmitEventSpec, RpcExportSpec, RpcValue, ScreenFadeSpec,
-    ScreenShakeSpec, ShowMotdSpec, TeamKind, VfxOp,
+    LeaderboardTopQuery, LeaderboardUpsertSpec, MAX_WALK_SPOTS, MenuCreateSpec, MenuDisplaySpec,
+    MenuItemSpec, PlainHudSpec, RpcCallSpec, RpcEmitEventSpec, RpcExportSpec, RpcValue,
+    ScreenFadeSpec, ScreenShakeSpec, ShowMotdSpec, StandSpot, TeamKind, VfxOp, WALK_SPOT_BYTES,
+    WalkSpot,
 };
 
 /// Minimum supported `api_version` in `mod.toml` (v1 backwards compatibility).

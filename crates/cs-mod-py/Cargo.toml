@@ -25,3 +25,4 @@ cs-game = { workspace = true }
 cs-probe = { workspace = true }
 cs-proto48 = { workspace = true }
 cs-transport = { workspace = true }
+cs-vfs = { workspace = true }

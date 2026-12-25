@@ -106,6 +106,29 @@ fn make_7p_snapshot(map_name: &str, streak_cvar: Option<&str>) -> EngineSnapshot
             ..ClientSnap::default()
         });
     }
+    // The map's own points: without collision data the plugin takes the bomb targets and the
+    // spawn points as they are.
+    let mut place = |classname: &str, origin: [f32; 3]| {
+        let index = 40 + entities.len() as u16;
+        entities.insert(
+            index,
+            EntitySnap {
+                index,
+                classname: classname.to_string(),
+                origin,
+                velocity: [0.0; 3],
+                health: 0.0,
+                flags: 0,
+            },
+        );
+    };
+    place("info_bomb_target", [1100.0, 2450.0, 128.0]);
+    place("info_bomb_target", [-1500.0, 2600.0, 64.0]);
+    for i in 0..8 {
+        let x = i as f32 * 96.0;
+        place("info_player_deathmatch", [x, 1800.0, 100.0]);
+        place("info_player_start", [x, -800.0, 100.0]);
+    }
     let mut cvars = BTreeMap::new();
     if let Some(sc) = streak_cvar {
         cvars.insert("retakes_scramble_streak".to_string(), sc.to_string());
@@ -207,7 +230,7 @@ fn retakes_wasm_cycles_pistol_force_fullbuy_with_bombsite_callouts_and_defusers(
                 && spec.text.contains("ПИСТОЛЕТНЫЙ")
     )));
 
-    // All 7 players positioned around de_dust2 Bombsite A
+    // All 7 players positioned around Bombsite A
     let origin_ops: Vec<u16> = out1
         .ops
         .iter()
@@ -691,78 +714,91 @@ fn retakes_win_streak_scramble_and_admin_commands_work() {
 }
 
 #[test]
-fn retakes_all_five_competitive_map_presets_and_custom_map_fallback() {
+fn retakes_without_collision_uses_the_bomb_targets_and_the_maps_spawn_points() {
     let services = make_services_7p();
     let (mut inst, mut storage) = load_retakes_instance(services);
-
-    for map in ["de_dust2", "de_inferno", "de_nuke", "de_mirage", "de_train"] {
-        let snap = make_7p_snapshot(map, None);
-        activate_map(&mut inst, &snap, &mut storage, map);
+    let start_round = |inst: &mut Box<dyn ModInstance>,
+                       storage: &mut BTreeMap<String, String>,
+                       snap: &EngineSnapshot| {
+        activate_map(inst, snap, storage, "de_custom_arena");
         let rs = ActiveEvent {
             i32_args: [1, 0, 0, 0, 0, 0],
             ..Default::default()
         };
-        let out = inst
-            .call_hook(
-                HookId::RoundStart,
-                HookPhase::Post,
-                &ModExecContext {
-                    snapshot: &snap,
-                    event: &rs,
-                    storage: &storage,
-                    fuel_budget: RETAKES_TEST_FUEL,
-                },
-            )
-            .unwrap();
-        let moved = out
-            .ops
-            .iter()
-            .filter(|op| matches!(op, EngineOp::SetOrigin { .. }))
-            .count();
-        assert_eq!(moved, 7, "map {map} must position all 7 players");
-    }
-
-    // Custom map with func_bomb_target fallback
-    let mut custom_snap = make_7p_snapshot("de_custom_arena", None);
-    custom_snap.entities.insert(
-        20,
-        EntitySnap {
-            index: 20,
-            classname: "func_bomb_target".to_string(),
-            origin: [500.0, -500.0, 128.0],
-            velocity: [0.0; 3],
-            health: 0.0,
-            flags: 0,
-        },
-    );
-    activate_map(&mut inst, &custom_snap, &mut storage, "de_custom_arena");
-    let rs = ActiveEvent {
-        i32_args: [1, 0, 0, 0, 0, 0],
-        ..Default::default()
+        let ctx = ModExecContext {
+            snapshot: snap,
+            event: &rs,
+            storage,
+            fuel_budget: RETAKES_TEST_FUEL,
+        };
+        inst.call_hook(HookId::RoundStart, HookPhase::Post, &ctx)
+            .expect("round start")
     };
-    let out = inst
-        .call_hook(
-            HookId::RoundStart,
-            HookPhase::Post,
-            &ModExecContext {
-                snapshot: &custom_snap,
-                event: &rs,
-                storage: &storage,
-                fuel_budget: RETAKES_TEST_FUEL,
-            },
-        )
-        .unwrap();
-    let t0_origin = out
+
+    let snap = make_7p_snapshot("de_custom_arena", None);
+    let points: Vec<[f32; 3]> = snap
+        .entities
+        .values()
+        .filter(|e| e.classname.starts_with("info_player_"))
+        .map(|e| e.origin)
+        .collect();
+    let out = start_round(&mut inst, &mut storage, &snap);
+    let mut used = Vec::new();
+    for op in &out.ops {
+        if let EngineOp::SetOrigin { origin, .. } = op {
+            assert!(points.contains(origin), "not a spawn point: {origin:?}");
+            assert!(!used.contains(origin), "two players at {origin:?}");
+            used.push(*origin);
+        }
+    }
+    assert_eq!(used.len(), 7);
+    assert!(out.ops.iter().any(|op| matches!(
+        op,
+        EngineOp::ServerExec { line } if line == "csmod_plant_c4 1100.0 2450.0 128.0"
+    )));
+
+    // Somebody has walked onto the place of slot 0, who spawns late: it goes elsewhere.
+    let taken = out
         .ops
         .iter()
         .find_map(|op| match op {
             EngineOp::SetOrigin { index: 1, origin } => Some(*origin),
             _ => None,
         })
-        .expect("T0 placed near custom func_bomb_target");
+        .expect("slot 0 placed");
+    let mut walked = snap.clone();
+    walked.entities.get_mut(&2).expect("slot 1").origin = taken;
+    let spawn = ActiveEvent {
+        i32_args: [0; 6],
+        ..Default::default()
+    };
+    let ctx = ModExecContext {
+        snapshot: &walked,
+        event: &spawn,
+        storage: &storage,
+        fuel_budget: RETAKES_TEST_FUEL,
+    };
+    let late = inst
+        .call_hook(HookId::PlayerSpawn, HookPhase::Post, &ctx)
+        .expect("player spawn");
+    let to = late
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            EngineOp::SetOrigin { index: 1, origin } => Some(*origin),
+            _ => None,
+        })
+        .expect("slot 0 placed again");
+    assert_ne!(to, taken);
+
+    // A map with nothing to go by: nobody is moved and no bomb is planted.
+    let mut bare = make_7p_snapshot("de_custom_arena", None);
+    bare.entities.retain(|_, e| e.classname == "player");
+    let out = start_round(&mut inst, &mut storage, &bare);
     assert!(
-        (t0_origin[0] - 500.0).abs() < 200.0 && (t0_origin[1] + 500.0).abs() < 200.0,
-        "T0 spawned near custom bomb target: {t0_origin:?}"
+        !out.ops
+            .iter()
+            .any(|op| matches!(op, EngineOp::SetOrigin { .. } | EngineOp::ServerExec { .. }))
     );
 }
 

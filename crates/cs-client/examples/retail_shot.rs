@@ -519,6 +519,7 @@ fn spawn_hud(
                 palette: cs_client::ui::vgui_theme::VguiPalette::from(
                     cs_assets::scheme::VguiColors::load(vfs),
                 ),
+                has_keys: true,
             };
             game_menu.show(&ctx, &mut runtime, &mut cvars, &menu_ctx);
             let full = ctx.end_pass();

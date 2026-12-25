@@ -30,8 +30,9 @@ use crate::ui::vgui_theme::VguiPalette;
 use crate::ui::vgui2::{
     TrackerCtx, VguiRuntime, VguiUiSound, draw_tracker_button_rect, draw_tracker_check_button_rect,
     draw_tracker_close_button, draw_tracker_combo_box_rect, draw_tracker_list_panel_rect,
-    draw_tracker_slider_rect, draw_tracker_text_entry_rect, paint_tracker_bevel_rect,
-    paint_tracker_label_rect, paint_tracker_title,
+    draw_tracker_slider_rect, draw_tracker_text_entry_rect, focus_tracker_text_entry,
+    paint_tracker_bevel_rect, paint_tracker_label_rect, paint_tracker_title,
+    tracker_close_button_rect,
 };
 
 /// Render context for [`OptionsUi`].
@@ -486,6 +487,9 @@ pub struct OptionsUi {
     windowed: bool,
     initial_video: Option<(u32, u32, bool, usize)>,
     was_open: bool,
+    /// The dialog opened in this frame; its name box gets the cursor in the next one, when the key
+    /// that opened the dialog is over.
+    focus_name_after: Option<u64>,
     snapshot: Option<OptionsSnapshot>,
     adv_snapshot: Option<Vec<(String, String)>>,
     extras: extras::ExtrasPage,
@@ -864,6 +868,8 @@ impl OptionsUi {
         let screen = ctx.content_rect();
         if !self.was_open {
             self.was_open = true;
+            self.focus_name_after =
+                (self.tab == OptionsTab::Multiplayer).then(|| ctx.cumulative_frame_nr());
             self.sync_from_cvars(cvars, screen);
             self.snapshot = Some(self.capture_snapshot(cvars));
         }
@@ -941,11 +947,7 @@ impl OptionsUi {
                 }
                 paint_tracker_title(ui.painter(), runtime, &tc, dlg_rect, &title, o.steam_icon);
 
-                // Close `[X]` button: measured `(497, 8, 18, 18) * s`
-                let close_rect = Rect::from_min_size(
-                    dlg_min + Vec2::new((497.0 * s).round(), (8.0 * s).round()),
-                    Vec2::splat((18.0 * s).round()),
-                );
+                let close_rect = tracker_close_button_rect(dlg_rect, s);
                 if draw_tracker_close_button(ui, runtime, &tc, "opt_close", close_rect) {
                     close_cancel = true;
                 }
@@ -1289,6 +1291,13 @@ impl OptionsUi {
         );
 
         let mut player_name = cvars.get_str("name").to_string();
+        if self
+            .focus_name_after
+            .is_some_and(|opened| opened < tc.ctx.cumulative_frame_nr())
+        {
+            self.focus_name_after = None;
+            focus_tracker_text_entry(ui, "opt_mp_name");
+        }
         if draw_tracker_text_entry_rect(
             ui,
             rt,
@@ -3812,6 +3821,59 @@ fn paint_etched_divider(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// In the original the cursor stands behind the name as soon as the dialog is open; what is
+    /// typed counts only after OK or Apply.
+    #[test]
+    fn the_name_box_has_the_cursor_when_the_dialog_opens() {
+        let ctx = egui::Context::default();
+        let mut rt = VguiRuntime::default();
+        let mut cvars = CVarRegistry::new_with_defaults();
+        cvars.set("name", "retail");
+        let mut opts = OptionsUi {
+            open: true,
+            ..Default::default()
+        };
+        let mut frame = |opts: &mut OptionsUi, cvars: &mut CVarRegistry, typed: &str| {
+            let mut events = Vec::new();
+            if typed == "enter" {
+                events.push(egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            } else if !typed.is_empty() {
+                events.push(egui::Event::Text(typed.to_string()));
+            }
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                opts.show(
+                    ui.ctx(),
+                    &mut rt,
+                    cvars,
+                    &OptionsRenderCtx {
+                        vfs: None,
+                        loc: None,
+                        palette: VguiPalette::from(cs_assets::scheme::VguiColors::default()),
+                        steam_icon: None,
+                    },
+                );
+            });
+            out.textures_delta.clear();
+        };
+        frame(&mut opts, &mut cvars, "enter");
+        frame(&mut opts, &mut cvars, "");
+        frame(&mut opts, &mut cvars, "bb");
+        assert_eq!(cvars.get_str("name"), "retailbb");
+        opts.cancel_and_close(&mut cvars);
+        assert_eq!(cvars.get_str("name"), "retail");
+    }
 
     fn run_options_frame(
         opts: &mut OptionsUi,

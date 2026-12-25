@@ -125,6 +125,7 @@ cargo xtask mod new my_go_mod --lang go
 | Primitive | Summary |
 |---|---|
 | `vfx_*` | Protocol 48 `SVC_TEMPENTITY` helpers (`laser_beam`, `shockwave_ring`, `explosion`, `aura_light`, `screen_fade`, etc.) |
+| Places (`traces`) | `stand_spot` (where a standing player dropped from a point fits, on a floor, out of walls, water, sky and `trigger_hurt`) and `walk_area` (the spots that can be walked to from a box, with walking distance); `ent_get_bounds` and `ent_set_angles` under `entities` |
 | `CustomWeaponSpec` | Declarative custom `v_`/`p_`/`w_` models, sound, damage, clip, recoil, knockback, and cost |
 | `i18n` | `configs/lang/*.toml` + AMXX `data/lang/*.txt`; players switch via `/lang en` or `/lang ru` |
 | RBAC Admins | `configs/admins.toml` + `users.ini` (`a..z` flags by SteamID, IP, or Name + `_pw`) |

@@ -1,7 +1,7 @@
 //! Phase 10 UI & VGUI2 granular parity test suite (`docs/parity/ui.toml`).
 //! Each `#[test]` asserts one concrete UI/HUD/VGUI2 parity behaviour in isolation.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 
 use cs_assets::scheme::{
@@ -34,8 +34,10 @@ use cs_client::ui::screens::{
     BuyClassTeamMenuUi, CommandMenuUi, DemoPlayerUi, DialogRenderCtx, DisconnectErrorDialog,
     LoadingDialogUi, MotdRenderCtx, MotdVguiUi, ServerBrowserEntry, ServerBrowserTab,
     ServerBrowserUi, ServerPasswordUi, ServerWindowCtx, SpectatorMode, SpectatorRenderCtx,
-    SpectatorVguiUi, VguiMenuKind, WindowKey, dialogs::DemoTransportState,
-    dialogs::PlayerListDialogUi, follow_server_windows, window_key,
+    SpectatorVguiUi, VguiMenuKind, WindowKey,
+    dialogs::DemoTransportState,
+    dialogs::{PlayerListDialogUi, PlayerListSource},
+    follow_server_windows, window_key,
 };
 use cs_client::ui::server_menu::{
     MenuSpanColor, menu_key_enabled, menu_styled_lines, retail_menu_layout,
@@ -159,6 +161,7 @@ fn ui_screen_main_menu_and_new_game_parses_gamemenu_and_settings_scr() {
                 background: None,
                 steam_icon: None,
                 palette: palette(),
+                has_keys: true,
             },
         );
         assert!(!cmds.resume_game);
@@ -1158,12 +1161,17 @@ fn ui_screen_player_list_mute_toggles_vban_bitmask() {
     let mut names = BTreeMap::new();
     names.insert(0, "Me".into());
     names.insert(2, "LoudPlayer".into());
-    dlg.sync_players(&names, Some(0));
-    assert_eq!(dlg.list.rows.len(), 1);
-    dlg.list.selected_row = Some(0);
-    let cmd = dlg.toggle_mute_selected();
+    let players = PlayerListSource {
+        names: &names,
+        bots: &BTreeSet::new(),
+        server: Some("Server"),
+    };
+    dlg.list_players(&players);
+    assert_eq!(dlg.rows().len(), 2);
+    dlg.selected_row = Some(1);
+    let cmd = dlg.toggle_mute_selected(&players);
     assert_eq!(cmd.as_deref(), Some("vban 4"));
-    let cmd2 = dlg.toggle_mute_selected();
+    let cmd2 = dlg.toggle_mute_selected(&players);
     assert_eq!(cmd2.as_deref(), Some("vban 0"));
 
     let mut rt = VguiRuntime::new();
@@ -1174,7 +1182,7 @@ fn ui_screen_player_list_mute_toggles_vban_bitmask() {
         steam_icon: None,
     };
     let out = run_egui_frame(|ctx| {
-        let _ = dlg.show(ctx, &mut rt, &names, Some(0), &dlg_ctx);
+        let _ = dlg.show(ctx, &mut rt, &players, &dlg_ctx);
     });
     assert!(out > 0);
 }
@@ -2360,6 +2368,7 @@ fn gap_162_main_screens_emit_no_visible_egui_text() {
                 background: None,
                 steam_icon: None,
                 palette,
+                has_keys: true,
             },
         );
         browser.show(

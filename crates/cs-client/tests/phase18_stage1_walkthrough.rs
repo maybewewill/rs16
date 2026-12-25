@@ -464,6 +464,7 @@ fn step1_options_video_and_new_game_bots_tab() {
                     background: None,
                     steam_icon: None,
                     palette: pal,
+                    has_keys: true,
                 },
             );
             actions.extend(cmds.actions);

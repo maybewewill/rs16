@@ -15,6 +15,7 @@ pub mod lang;
 pub mod menu;
 pub mod natives;
 pub mod package;
+pub mod places;
 pub mod rpc;
 pub mod runtime;
 mod screen;

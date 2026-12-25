@@ -37,6 +37,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **The map's text on `i`** (`showbriefing`) is a text menu the server sends, as in the original; a fire button or the next life takes it away. The help for spectators and the map briefing of the command menu open the original's plain text window, and a server can open them, too (`VGUIMenu` 4, 5 and 9).
 - **A camera of a plugin** (`attach_view`, `set_view`) shows the gun only through a player's own eyes, and fog that is switched on or off reaches the gun and the world one picture after the other, like in the original.
 - **The windows of a server wait for each other** (welcome message, team, class, buy menu, briefing), as in the original: one opens when the one before it closes. The key of the scoreboard shows it over the message, the team and the class menu while it is held, a text window closes with Enter or its button, Escape closes a window and opens the game menu, and a `slot10` sent by the server no longer closes the buy menu at a new round.
+- The arrow keys and Enter work the game menu. Enter closes the buy menu and picks the automatic
+  choice in the team and class menus; Tab and the arrows no longer highlight a button there. The
+  scoreboard shows the money column only when a player on a team has a value, and players without
+  a team in grey.
+- **Escape over a game closes the menu together with its windows and the console**, as in the original; at the main menu it closes the window alone. The console opens with the game menu behind it and its own key closes both; at the main menu Escape closes it and brings it back.
+- **The player list** has the original's look and rules: the server's name in the title, yourself and the bots (`CPU Player`) in the list, the first row picked, and the arrow keys and Enter to mute. Lists show the players of the moment the window opened.
+- Options opens with the cursor in the box of the player's name, `0` leaves a team or class menu open that has no Cancel button, buttons that cannot be pressed have sunken text, and the windows of the game menu use the original's icons.
 - Every message window a server sends opens (`/top15` of a plugin), not only the first, and holds 1535 characters like the original's. What was said before the HUD starts is gone, as there.
 - A mod the player allows late starts with what the server has already told it.
 - A lost connection prints the server's reason alone, after everything the server said before it, and the Keyboard page of the options takes the keys of the number pad, numpad Enter and the Windows key by their own names.
@@ -53,6 +60,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **`slist`, `pingservers`, `list` and `connect <n>`** for servers of the local network (`cl_slist`), **`cl_messages`**, **`condebug`**, **`spec_pos`** and **`commentator`**.
 
 ---
+
+### Fixed
+
+- **Retakes and Multi-1v1 put no player inside a wall:** Retakes finds its bomb sites and places in the map itself instead of using guessed tables, and Multi-1v1 checks every place it picks. Mods get `stand_spot`, `walk_area`, `ent_get_bounds` and `ent_set_angles`; Retakes now needs the `traces` permission.
 
 ## [1.0.0] - 2026-11-29
 

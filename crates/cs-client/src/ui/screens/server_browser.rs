@@ -37,6 +37,7 @@ use crate::ui::vgui2::{
     TrackerCtx, VguiRuntime, draw_tracker_button_rect, draw_tracker_check_button_rect,
     draw_tracker_close_button, draw_tracker_combo_box_rect, draw_tracker_text_entry_rect,
     paint_tracker_bevel_rect, paint_tracker_label_rect, paint_tracker_title,
+    tracker_close_button_rect,
 };
 
 /// Render context for [`ServerBrowserUi`].
@@ -1173,13 +1174,7 @@ impl ServerBrowserUi {
                     self.drag_offset += drag_resp.drag_delta();
                 }
                 paint_tracker_title(ui.painter(), runtime, &tc, dlg_rect, &title, s.steam_icon);
-                let close_r = Rect::from_min_size(
-                    Pos2::new(
-                        dlg_rect.right() - (25.0 * s_chrome).round(),
-                        dlg_min.y + (8.0 * s_chrome).round(),
-                    ),
-                    Vec2::splat((18.0 * s_chrome).round()),
-                );
+                let close_r = tracker_close_button_rect(dlg_rect, s_chrome);
                 if draw_tracker_close_button(ui, runtime, &tc, "sb_close", close_r) {
                     close_now = true;
                 }
@@ -1925,13 +1920,7 @@ impl ServerBrowserUi {
                         runtime,
                         &tc,
                         "sb_add_x",
-                        Rect::from_min_size(
-                            Pos2::new(
-                                arect.right() - (25.0 * s_chrome).round(),
-                                amin.y + (8.0 * s_chrome).round(),
-                            ),
-                            Vec2::splat((18.0 * s_chrome).round()),
-                        ),
+                        tracker_close_button_rect(arect, s_chrome),
                     ) {
                         close_add = true;
                     }
@@ -2160,13 +2149,7 @@ fn draw_game_info_dialog(
                 runtime,
                 tc,
                 "sb_gi_x",
-                Rect::from_min_size(
-                    Pos2::new(
-                        grect.right() - (25.0 * s).round(),
-                        gmin.y + (8.0 * s).round(),
-                    ),
-                    Vec2::splat((18.0 * s).round()),
-                ),
+                tracker_close_button_rect(grect, s),
             ) {
                 *keep_open = false;
             }

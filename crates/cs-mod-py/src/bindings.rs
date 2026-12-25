@@ -8,7 +8,7 @@ use cs_mod_api::{
     AdminFlags, ArmorKind, BarTimeSpec, CustomWeaponSpec, DhudMessageSpec, HookAction, HookId,
     HookPhase, HttpPostJsonSpec, HudMessageSpec, MenuCreateSpec, MenuDisplaySpec, MenuItemSpec,
     Permission, PlainHudSpec, RpcEmitEventSpec, RpcValue, ScreenFadeSpec, ScreenShakeSpec,
-    ShowMotdSpec, TeamKind, VfxOp,
+    ShowMotdSpec, StandSpot, TeamKind, VfxOp,
 };
 use cs_mod_host::natives::{EngineOp, TimerRequest};
 use cs_mod_host::webhook::{WEBHOOK_MAX_REQUEST_BYTES, is_host_allowed, parse_webhook_url};
@@ -855,6 +855,11 @@ fn get_entity_attr(
         )),
         "health" => Ok(PyVal::Float(ent.map_or(0.0, |e| f64::from(e.health)))),
         "flags" => Ok(PyVal::Int(ent.map_or(0, |e| i64::from(e.flags)))),
+        "bounds" => Ok(host
+            .and_then(|h| h.snapshot.boxes.get(&index))
+            .map_or(PyVal::None, |b| {
+                PyVal::Tuple(vec![py_vec3(b.absmin), py_vec3(b.absmax)])
+            })),
         "origin" => {
             let o = ent.map_or([0.0; 3], |e| e.origin);
             Ok(PyVal::Tuple(vec![
@@ -1224,6 +1229,12 @@ fn set_entity_attr(
         "flags" => {
             let fl = val.as_int().unwrap_or(0) as u32;
             h.ops.push(EngineOp::SetFlags { index, flags: fl });
+        }
+        "angles" => {
+            h.ops.push(EngineOp::SetAngles {
+                index,
+                angles: extract_vec3(vm, &val)?,
+            });
         }
         _ => {
             return Err(vm.runtime_err(
@@ -2044,6 +2055,65 @@ fn call_mod_method(
                 1.0
             };
             Ok(PyVal::Float(f64::from(frac)))
+        }
+        "stand_spot" => {
+            let point = args.first().ok_or_else(|| {
+                vm.runtime_err("TypeError", "stand_spot(point, max_drop) requires a point")
+            })?;
+            let point = extract_vec3(vm, point)?;
+            let max_drop = args
+                .get(1)
+                .or_else(|| kwargs.get("max_drop"))
+                .and_then(PyVal::as_float)
+                .unwrap_or(64.0) as f32;
+            let Some(h) = host else {
+                return Ok(py_vec3(point));
+            };
+            require_perm(vm, h, Permission::Traces)?;
+            Ok(match h.snapshot.stand_spot(point, max_drop) {
+                StandSpot::At(origin) => py_vec3(origin),
+                StandSpot::Unknown => py_vec3(point),
+                StandSpot::Blocked => PyVal::None,
+            })
+        }
+        "walk_area" => {
+            let corner = |i: usize| {
+                args.get(i).ok_or_else(|| {
+                    vm.runtime_err("TypeError", "walk_area(mins, maxs, max_distance)")
+                })
+            };
+            let mins = extract_vec3(vm, corner(0)?)?;
+            let maxs = extract_vec3(vm, corner(1)?)?;
+            let max_distance = args
+                .get(2)
+                .or_else(|| kwargs.get("max_distance"))
+                .and_then(PyVal::as_float)
+                .ok_or_else(|| vm.runtime_err("TypeError", "walk_area needs max_distance"))?
+                as f32;
+            let spots = match host {
+                Some(h) => {
+                    require_perm(vm, h, Permission::Traces)?;
+                    h.snapshot.walk_area(mins, maxs, max_distance)
+                }
+                None => Vec::new(),
+            };
+            let mut out = Vec::with_capacity(spots.len());
+            for spot in spots {
+                let dict = vm.alloc(HeapObj::Dict(vec![
+                    (PyKey::Str("origin".to_string()), py_vec3(spot.origin)),
+                    (
+                        PyKey::Str("distance".to_string()),
+                        PyVal::Float(f64::from(spot.distance)),
+                    ),
+                    (
+                        PyKey::Str("parent".to_string()),
+                        PyVal::Int(i64::from(spot.parent)),
+                    ),
+                ]))?;
+                out.push(PyVal::Handle(dict));
+            }
+            let list = vm.alloc(HeapObj::List(out))?;
+            Ok(PyVal::Handle(list))
         }
         "log" => {
             let msg = args
@@ -3337,6 +3407,23 @@ fn call_player_method(
             h.ops.push(EngineOp::ResetPlayerModel { slot });
             Ok(PyVal::None)
         }
+        "set_angles" => {
+            let angles = extract_vec3(
+                vm,
+                args.first().ok_or_else(|| {
+                    vm.runtime_err("TypeError", "set_angles(angles) requires 3-tuple")
+                })?,
+            )?;
+            let Some(h) = host else {
+                return Err(vm.runtime_err("RuntimeError", "no active host context"));
+            };
+            require_perm(vm, h, Permission::Entities)?;
+            h.ops.push(EngineOp::SetAngles {
+                index: ent_idx,
+                angles,
+            });
+            Ok(PyVal::None)
+        }
         "set_origin" => {
             let origin = extract_vec3(
                 vm,
@@ -4197,6 +4284,10 @@ fn extract_ent_index(vm: &PyVm, val: &PyVal) -> Result<u16, PyError> {
             .and_then(|n| u16::try_from(n).ok())
             .ok_or_else(|| vm.runtime_err("TypeError", "expected entity index")),
     }
+}
+
+fn py_vec3(v: [f32; 3]) -> PyVal {
+    PyVal::Tuple(v.iter().map(|&c| PyVal::Float(f64::from(c))).collect())
 }
 
 fn extract_vec3(vm: &PyVm, val: &PyVal) -> Result<[f32; 3], PyError> {

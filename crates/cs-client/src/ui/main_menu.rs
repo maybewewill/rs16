@@ -16,7 +16,7 @@ use crate::ui::vgui2::{
     TrackerCtx, VguiRuntime, VguiTextDrawOpts, VguiUiSound, draw_tracker_button_rect,
     draw_tracker_check_button_rect, draw_tracker_close_button, draw_tracker_combo_box_rect,
     draw_tracker_radio_button_rect, draw_tracker_text_entry_rect, paint_tracker_bevel_rect,
-    paint_tracker_label_rect, paint_tracker_title,
+    paint_tracker_label_rect, paint_tracker_title, tracker_close_button_rect,
 };
 
 /// The menu background: every tile is a picture of its own.
@@ -71,6 +71,8 @@ pub struct MainMenuRenderCtx<'a> {
     pub background: Option<&'a MenuBackgroundTextures>,
     pub steam_icon: Option<&'a TextureHandle>,
     pub palette: VguiPalette,
+    /// No other window has the keyboard.
+    pub has_keys: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -177,8 +179,11 @@ pub struct MainMenuUi {
     /// Clean-room fallback `cs16-rs` brand emblem rendered only when VFS lacks `game_menu.tga`.
     logo: Option<egui::TextureHandle>,
     logo_tried: bool,
-    /// The armed (highlighted) entry: the first visible one until the mouse arms another one.
+    /// The armed (highlighted) entry: the first visible one until the mouse or an arrow key arms
+    /// another one.
     armed_item: Option<usize>,
+    /// An arrow key armed it: the mouse arms nothing until it moves.
+    armed_by_key: bool,
     roll: RowRoll,
 }
 
@@ -250,6 +255,7 @@ impl Default for MainMenuUi {
             logo: None,
             logo_tried: false,
             armed_item: None,
+            armed_by_key: false,
             roll: RowRoll::default(),
         }
     }
@@ -396,6 +402,7 @@ impl MainMenuUi {
         if rolling {
             let first = visible_entries.first().map(|&(entry, _)| entry);
             self.armed_item = first.filter(|_| first_drawn == 0 && self.roll.started.is_none());
+            self.armed_by_key = false;
         }
         let rows = visible_entries.len().max(1) as f32;
         let menu_top = taskbar_top - rows * item_pitch;
@@ -522,6 +529,19 @@ impl MainMenuUi {
         }
 
         let mut clicked_cmd: Option<String> = None;
+        if m.has_keys && !self.new_game_open && !self.find_servers_open {
+            clicked_cmd = menu_keys(
+                &mut self.armed_item,
+                &mut self.armed_by_key,
+                ctx,
+                &visible_entries,
+                loc_ref,
+            );
+        }
+        if ctx.input(|i| i.pointer.delta() != Vec2::ZERO) {
+            self.armed_by_key = false;
+        }
+        let mouse_arms = !self.armed_by_key;
         egui::Area::new(egui::Id::unique("cs16_main_menu_items"))
             .fade_in(false)
             .order(egui::Order::Middle)
@@ -546,8 +566,9 @@ impl MainMenuUi {
                         s_menu,
                         item_pitch,
                         armed == Some(*row),
+                        mouse_arms,
                     );
-                    if hovered {
+                    if hovered && mouse_arms {
                         armed = Some(*row);
                     }
                     if clicked {
@@ -667,10 +688,7 @@ impl MainMenuUi {
                         self.new_game_drag_offset += drag_resp.drag_delta();
                     }
                     paint_tracker_title(ui.painter(), runtime, &tc, dlg_rect, &title, m.steam_icon);
-                    let close_rect = Rect::from_min_size(
-                        dlg_min + Vec2::new(((448.0 - 25.0) * s).round(), (8.0 * s).round()),
-                        Vec2::splat((18.0 * s).round()),
-                    );
+                    let close_rect = tracker_close_button_rect(dlg_rect, s);
                     if draw_tracker_close_button(ui, runtime, &tc, "ng_close", close_rect) {
                         close_now = true;
                     }
@@ -1418,6 +1436,51 @@ pub fn game_menu_entry_visible(e: &GameMenuEntry, in_game: bool) -> bool {
     !(e.only_in_game && !in_game) && !(e.not_multi && in_game) && !(e.not_single && !in_game)
 }
 
+/// `Menu::OnKeyCodeTyped` (GameUI.dll 0x10076080, 0x10075ad0): the up and down arrows arm the
+/// next entry, past blank rows and round the ends, and Enter chooses the armed one. Returns the
+/// chosen command.
+fn menu_keys(
+    armed_item: &mut Option<usize>,
+    armed_by_key: &mut bool,
+    ctx: &egui::Context,
+    entries: &[(usize, GameMenuEntry)],
+    loc: Option<&LocalizationTable>,
+) -> Option<String> {
+    let rows: Vec<&(usize, GameMenuEntry)> = entries
+        .iter()
+        .filter(|(_, e)| {
+            let label = loc.map_or(e.label.as_str(), |l| l.resolve(&e.label));
+            !label.trim().is_empty()
+        })
+        .collect();
+    let pressed: Vec<egui::Key> = ctx.input(|i| {
+        i.events
+            .iter()
+            .filter_map(|event| match event {
+                egui::Event::Key {
+                    key, pressed: true, ..
+                } => Some(*key),
+                _ => None,
+            })
+            .collect()
+    });
+    for key in pressed {
+        let armed = rows.iter().position(|(row, _)| *armed_item == Some(*row));
+        let next = match key {
+            egui::Key::ArrowDown => armed.map_or(0, |at| at + 1) % rows.len().max(1),
+            egui::Key::ArrowUp => armed.filter(|&at| at > 0).unwrap_or(rows.len()).max(1) - 1,
+            egui::Key::Enter => match armed {
+                Some(at) => return Some(rows[at].1.command.clone()),
+                None => continue,
+            },
+            _ => continue,
+        };
+        *armed_item = rows.get(next).map(|(row, _)| *row);
+        *armed_by_key = true;
+    }
+    None
+}
+
 /// Text colour of a game-menu row: the pressed row uses `DepressedMenuColor`, a hovered/armed
 /// row `ArmedMenuColor`, any other `MenuColor` (`Button::GetButtonFgColor`).
 fn menu_item_text_color(
@@ -1438,8 +1501,8 @@ fn menu_item_text_color(
 
 /// One game-menu row (`TrackerScheme`: `MenuLarge` text in `MenuColor`, the armed row in
 /// `ArmedMenuColor` over an additive `MenuBlurLarge` glow in `BlurMenuColor`). The row is
-/// `pitch` tall and the text baseline sits three quarters down it; fonts scale with `s`.
-/// Returns `(clicked, hovered)`.
+/// `pitch` tall and the text baseline sits three quarters down it; fonts scale with `s`. The mouse
+/// over it lights it too when `mouse_arms`. Returns `(clicked, hovered)`.
 #[allow(clippy::too_many_arguments)]
 fn menu_item_vgui(
     ui: &mut egui::Ui,
@@ -1449,6 +1512,7 @@ fn menu_item_vgui(
     s: f32,
     pitch: f32,
     armed: bool,
+    mouse_arms: bool,
 ) -> (bool, bool) {
     let ctx = ui.ctx().clone();
     let screen_h = 480;
@@ -1486,8 +1550,10 @@ fn menu_item_vgui(
     let text_inset = (4.0 * s).trunc();
     let desired = Vec2::new(measured.x.max(40.0) + text_inset, pitch);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    // Tab does nothing here, but egui would let Enter click the widget it stops at.
+    response.surrender_focus();
     let hovered = response.hovered();
-    let lit = armed || hovered;
+    let lit = armed || (hovered && mouse_arms);
     let pressed = response.is_pointer_button_down_on();
     let text_rect = Rect::from_min_size(
         Pos2::new(
@@ -1777,6 +1843,7 @@ mod tests {
                     background: None,
                     steam_icon: None,
                     palette: VguiPalette::from(cs_assets::scheme::VguiColors::default()),
+                    has_keys: true,
                 },
             );
         });
@@ -1831,6 +1898,54 @@ mod tests {
         assert_eq!(at(true, false, 7.29), (7, true));
         assert_eq!(at(true, false, 7.6), (0, true));
         assert_eq!(at(true, false, 7.7), (0, false));
+    }
+
+    #[test]
+    fn the_arrow_keys_and_enter_work_the_menu() {
+        let ctx = egui::Context::default();
+        let mut ui = MainMenuUi::default();
+        let mut rt = VguiRuntime::new();
+        let mut cvars = CVarRegistry::new_with_defaults();
+        let mut frame = |ui: &mut MainMenuUi, key: Option<egui::Key>| {
+            let event = |key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let events = key.map(event).into_iter().collect();
+            new_game_frame(&ctx, ui, &mut rt, &mut cvars, events);
+        };
+        while ui.armed_item.is_none() {
+            frame(&mut ui, None);
+        }
+        let label = |ui: &MainMenuUi| fallback_game_menu()[ui.armed_item.unwrap()].label.clone();
+        let mut seen = vec![label(&ui)];
+        for key in [
+            egui::Key::ArrowDown,
+            egui::Key::ArrowUp,
+            egui::Key::ArrowUp,
+            egui::Key::ArrowUp,
+            egui::Key::ArrowDown,
+            egui::Key::ArrowDown,
+            egui::Key::Tab,
+        ] {
+            frame(&mut ui, Some(key));
+            seen.push(label(&ui));
+        }
+        let [new, find, options, quit] = ["NewGame", "FindServers", "Options", "Quit"]
+            .map(|name| format!("#GameUI_GameMenu_{name}"));
+        assert_eq!(
+            seen,
+            [&new, &find, &new, &quit, &options, &quit, &new, &new].map(String::clone)
+        );
+        assert!(!ui.new_game_open);
+        frame(&mut ui, Some(egui::Key::Enter));
+        assert!(ui.new_game_open);
+        // The window that came up has the keys now.
+        frame(&mut ui, Some(egui::Key::ArrowDown));
+        assert_eq!(label(&ui), new);
     }
 
     #[test]

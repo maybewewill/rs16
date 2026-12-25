@@ -277,6 +277,11 @@ struct Section<'a> {
     numbers: bool,
 }
 
+/// The player is a Terrorist, a Counter-Terrorist or a spectator.
+fn has_team(row: &ScoreRow) -> bool {
+    matches!(row.team.as_str(), "TERRORIST" | "CT" | "SPECTATOR")
+}
+
 /// How long the health and money values are drawn without columns of their own: the client gives
 /// them a width at the first refresh after they came in, and refreshes once a second.
 const REFRESH_SECONDS: f64 = 1.0;
@@ -319,8 +324,10 @@ pub fn show_scoreboard_vgui(
     let health_of =
         |row: &ScoreRow| value(s.player_health, row).filter(|_| s.show_health && !row.dead);
     let money_of = |row: &ScoreRow| value(s.player_money, row).filter(|_| s.show_money);
-    let has_health = s.players.iter().any(|p| health_of(p).is_some());
-    let has_money = s.players.iter().any(|p| money_of(p).is_some());
+    // A player who has not picked a team opens no column (client.dll 0x10032070).
+    let mut on_a_team = s.players.iter().filter(|p| has_team(p));
+    let has_health = on_a_team.clone().any(|p| health_of(p).is_some());
+    let has_money = on_a_team.any(|p| money_of(p).is_some());
     let now = ctx.input(|i| i.time);
     let (health_open, money_open) = ctx.data_mut(|d| {
         // Map and the times the first health and money value were shown.
@@ -533,7 +540,13 @@ pub fn show_scoreboard_vgui(
         line(y, line_col);
         y += heading_h;
         for p in &section.rows {
-            let (ty, colour) = (y + row_text, section.row_colour);
+            // Who has not picked a team stands grey among the spectators (0x100aeb60).
+            let colour = if section.numbers || has_team(p) {
+                section.row_colour
+            } else {
+                Color32::from_rgb(204, 204, 204)
+            };
+            let ty = y + row_text;
             if own_marked && s.local_slot == Some(p.slot) {
                 painter.rect_filled(
                     Rect::from_min_size(Pos2::new(left, y), Vec2::new(width, line_h)),
@@ -909,6 +922,63 @@ mod tests {
         let open = Columns::new(800.0, false, true, true);
         assert!(open.class < closed.class && open.health < open.money);
         assert!((open.ping - closed.ping).abs() <= 2.0);
+    }
+
+    /// client.dll 0x10032070: a player without a team opens no column, whatever it has.
+    #[test]
+    fn a_player_without_a_team_opens_no_money_column() {
+        let money_shown = |team: &str| {
+            let row = ScoreRow {
+                slot: 0,
+                name: "Someone".into(),
+                frags: 0,
+                deaths: 0,
+                ping: 20,
+                team: team.into(),
+                dead: true,
+                bomb: false,
+                vip: false,
+                defuser: false,
+                bot: false,
+            };
+            let ctx = egui::Context::default();
+            let mut runtime = VguiRuntime::new();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                show_scoreboard_vgui(
+                    ui.ctx(),
+                    &mut runtime,
+                    &ScoreboardRenderCtx {
+                        vfs: None,
+                        loc: None,
+                        hostname: "",
+                        map_name: "de_dust2",
+                        ct_score: 0,
+                        t_score: 0,
+                        players: std::slice::from_ref(&row),
+                        local_slot: Some(0),
+                        short_headers: false,
+                        show_health: true,
+                        show_money: true,
+                        player_health: None,
+                        player_money: Some(&BTreeMap::from([(1, 800)])),
+                        fallback_palette: ClientPalette::from(
+                            cs_assets::scheme::ClientVguiColors::default(),
+                        ),
+                    },
+                );
+            });
+            out.textures_delta.clear();
+            ctx.data(|d| {
+                d.get_temp::<(String, Option<f64>, Option<f64>)>(egui::Id::unique(
+                    "cs16_scoreboard_seen",
+                ))
+            })
+            .unwrap()
+            .2
+            .is_some()
+        };
+        assert!(money_shown("TERRORIST") && money_shown("CT") && money_shown("SPECTATOR"));
+        assert!(!money_shown("UNASSIGNED") && !money_shown(""));
     }
 
     #[test]

@@ -1184,6 +1184,8 @@ impl VguiRuntime {
             Sense::hover()
         };
         let resp = ui.interact(rect, id, sense);
+        // The windows say themselves what Enter does; egui would click the button Tab stops at.
+        resp.surrender_focus();
 
         let scheme = &self.client_scheme;
         let armed = interactive && (resp.is_pointer_button_down_on() || resp.hovered() || selected);

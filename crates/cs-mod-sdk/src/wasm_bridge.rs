@@ -41,6 +41,20 @@ macro_rules! cs16_wasm_host_bridge {
                 pub safe fn ent_set_health(idx: i32, health: f32) -> i32;
                 pub safe fn ent_get_origin(idx: i32, out_ptr: i32) -> i32;
                 pub safe fn ent_set_origin(idx: i32, x: f32, y: f32, z: f32) -> i32;
+                pub safe fn ent_set_angles(idx: i32, x: f32, y: f32, z: f32) -> i32;
+                pub safe fn ent_get_bounds(idx: i32, out_ptr: i32) -> i32;
+                pub safe fn stand_spot(x: f32, y: f32, z: f32, max_drop: f32, out_ptr: i32) -> i32;
+                pub safe fn walk_area(
+                    x1: f32,
+                    y1: f32,
+                    z1: f32,
+                    x2: f32,
+                    y2: f32,
+                    z2: f32,
+                    max_distance: f32,
+                    out_ptr: i32,
+                    cap: i32,
+                ) -> i32;
                 pub safe fn ent_get_velocity(idx: i32, out_ptr: i32) -> i32;
                 pub safe fn ent_set_velocity(idx: i32, x: f32, y: f32, z: f32) -> i32;
                 pub safe fn ent_get_flags(idx: i32) -> i32;
@@ -611,6 +625,76 @@ macro_rules! cs16_wasm_host_bridge {
                 raw::ent_set_origin(i32::from(index), origin[0], origin[1], origin[2])
             }
 
+            fn ent_set_angles(&mut self, index: u16, angles: [f32; 3]) -> i32 {
+                raw::ent_set_angles(i32::from(index), angles[0], angles[1], angles[2])
+            }
+
+            fn ent_get_bounds(&self, index: u16) -> Option<([f32; 3], [f32; 3])> {
+                let mut raw_bytes = [0u8; 24];
+                if raw::ent_get_bounds(i32::from(index), raw_bytes.as_mut_ptr() as i32) < 0 {
+                    return None;
+                }
+                let v = |i: usize| {
+                    let b = &raw_bytes[i * 4..i * 4 + 4];
+                    f32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                };
+                Some(([v(0), v(1), v(2)], [v(3), v(4), v(5)]))
+            }
+
+            fn stand_spot(&self, point: [f32; 3], max_drop: f32) -> $crate::StandSpot {
+                let mut raw_bytes = [0u8; 12];
+                let found = raw::stand_spot(
+                    point[0],
+                    point[1],
+                    point[2],
+                    max_drop,
+                    raw_bytes.as_mut_ptr() as i32,
+                );
+                let v = |i: usize| {
+                    let b = &raw_bytes[i * 4..i * 4 + 4];
+                    f32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                };
+                match found {
+                    1 => $crate::StandSpot::At([v(0), v(1), v(2)]),
+                    0 => $crate::StandSpot::Blocked,
+                    _ => $crate::StandSpot::Unknown,
+                }
+            }
+
+            fn walk_area(
+                &self,
+                mins: [f32; 3],
+                maxs: [f32; 3],
+                max_distance: f32,
+            ) -> Vec<$crate::WalkSpot> {
+                let cap = $crate::MAX_WALK_SPOTS;
+                let mut raw_bytes = vec![0u8; cap * $crate::WALK_SPOT_BYTES];
+                let count = raw::walk_area(
+                    mins[0],
+                    mins[1],
+                    mins[2],
+                    maxs[0],
+                    maxs[1],
+                    maxs[2],
+                    max_distance,
+                    raw_bytes.as_mut_ptr() as i32,
+                    cap as i32,
+                );
+                raw_bytes
+                    .chunks_exact($crate::WALK_SPOT_BYTES)
+                    .take(usize::try_from(count).unwrap_or(0))
+                    .map(|c| {
+                        let w = |i: usize| [c[i * 4], c[i * 4 + 1], c[i * 4 + 2], c[i * 4 + 3]];
+                        let v = |i: usize| f32::from_le_bytes(w(i));
+                        $crate::WalkSpot {
+                            origin: [v(0), v(1), v(2)],
+                            distance: v(3),
+                            parent: i32::from_le_bytes(w(4)),
+                        }
+                    })
+                    .collect()
+            }
+
             fn ent_get_velocity(&self, index: u16) -> Option<[f32; 3]> {
                 Self::read_vec3_with(|p| raw::ent_get_velocity(i32::from(index), p))
             }
@@ -628,7 +712,11 @@ macro_rules! cs16_wasm_host_bridge {
             }
 
             fn ent_classname(&self, index: u16) -> Option<String> {
-                Self::read_str_with(256, |p, c| raw::ent_classname(i32::from(index), p, c))
+                // On the stack: mods walk every entity with this, and fuel is per call.
+                let mut buf = [0u8; 64];
+                let n = raw::ent_classname(i32::from(index), buf.as_mut_ptr() as i32, 64);
+                let name = buf.get(..usize::try_from(n).ok()?.min(buf.len()))?;
+                std::str::from_utf8(name).ok().map(str::to_owned)
             }
 
             fn player_max_clients(&self) -> u8 {

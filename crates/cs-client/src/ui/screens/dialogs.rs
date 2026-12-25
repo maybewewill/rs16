@@ -5,7 +5,7 @@
 //! - `ServerPasswordUi` (`Servers/DialogServerPassword.res`)
 //! - `DisconnectErrorDialog`
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cs_assets::scheme::LocalizationTable;
 use cs_assets::vgui_res::TextAlignment;
@@ -15,13 +15,12 @@ use egui::{Color32, CornerRadius, Key, Pos2, Rect, Sense, TextureHandle, Vec2};
 use crate::ui::SizedArea;
 use crate::ui::vgui_assets::{TrackerWindowCfg, show_tracker_window, show_tracker_window_ordered};
 use crate::ui::vgui_theme::{VguiPalette, paint_vgui_bevel};
-use crate::ui::vgui2::controls::{
-    ListColumn, VguiListPanelState, draw_tracker_text_entry_rect, draw_vgui_progress_bar,
-};
+use crate::ui::vgui2::controls::{draw_tracker_text_entry_rect, draw_vgui_progress_bar};
 use crate::ui::vgui2::{
-    TrackerCtx, VguiRuntime, draw_tracker_button_rect, draw_tracker_close_button,
-    draw_tracker_list_panel_rect, paint_tracker_bevel_rect, paint_tracker_label_rect,
-    paint_tracker_title,
+    TrackerCtx, TrackerListView, VguiRuntime, draw_tracker_button_rect, draw_tracker_close_button,
+    draw_tracker_list_panel_rect, draw_tracker_list_view, paint_tracker_bevel_rect,
+    paint_tracker_label_rect, paint_tracker_size_grip, paint_tracker_title,
+    tracker_close_button_rect,
 };
 
 fn dialog_tracker_ctx<'a>(ctx: &'a egui::Context, d: &'a DialogRenderCtx<'a>) -> TrackerCtx<'a> {
@@ -344,7 +343,17 @@ pub fn decode_voice_ban_file(bytes: &[u8]) -> std::collections::BTreeSet<[u8; 16
     ids
 }
 
-#[derive(Debug, Clone)]
+/// Who is on the server now, for the "Current players" window.
+pub struct PlayerListSource<'a> {
+    pub names: &'a BTreeMap<u8, String>,
+    pub bots: &'a BTreeSet<u8>,
+    /// The name of the server while in a game.
+    pub server: Option<&'a str>,
+}
+
+/// The "Current players" window (GameUI.dll 0x1003a8d0). It lists the players of the moment it is
+/// opened, the own one too, and only their properties change while it is open.
+#[derive(Debug, Clone, Default)]
 pub struct PlayerListDialogUi {
     pub open: bool,
     /// Slot bitmask (bit = 0-based slot) of the players muted right now, derived from
@@ -352,43 +361,29 @@ pub struct PlayerListDialogUi {
     pub muted_mask: u32,
     /// Muted players by identity (survives disconnects, reconnects with another slot and map
     /// changes; persisted as `voice_ban.dt`).
-    pub muted_ids: std::collections::BTreeSet<[u8; 16]>,
+    pub muted_ids: BTreeSet<[u8; 16]>,
     /// `*sid` userinfo per slot (identity source; the player name is the fallback).
     pub identities: BTreeMap<u8, String>,
-    pub list: VguiListPanelState,
+    pub selected_row: Option<usize>,
+    rows: Vec<Vec<String>>,
     slot_order: Vec<u8>,
-    names_snapshot: BTreeMap<u8, String>,
+    /// The rows belong to this opening of the window.
+    listed: bool,
     drag_offset: Vec2,
 }
 
-impl Default for PlayerListDialogUi {
-    fn default() -> Self {
-        Self {
-            open: false,
-            muted_mask: 0,
-            muted_ids: Default::default(),
-            identities: BTreeMap::new(),
-            list: VguiListPanelState {
-                columns: vec![
-                    ListColumn {
-                        name: "Player Name".into(),
-                        width: 240,
-                    },
-                    ListColumn {
-                        name: "Properties".into(),
-                        width: 150,
-                    },
-                ],
-                ..Default::default()
-            },
-            slot_order: Vec::new(),
-            names_snapshot: BTreeMap::new(),
-            drag_offset: Vec2::ZERO,
-        }
-    }
-}
-
 impl PlayerListDialogUi {
+    /// Opens the window with the players of now.
+    pub fn activate(&mut self) {
+        self.open = true;
+        self.listed = false;
+    }
+
+    /// Names and properties as the window shows them.
+    pub fn rows(&self) -> &[Vec<String>] {
+        &self.rows
+    }
+
     fn id_for_slot(&self, slot: u8, names: &BTreeMap<u8, String>) -> Option<[u8; 16]> {
         let ident = self
             .identities
@@ -400,11 +395,10 @@ impl PlayerListDialogUi {
 
     /// Recompute [`Self::muted_mask`] from the identity ban list for the players now in the game.
     /// Returns `true` when the mask changed (the server `vban` must be re-sent).
-    pub fn refresh_mask(&mut self, names: &BTreeMap<u8, String>, local_slot: Option<u8>) -> bool {
+    pub fn refresh_mask(&mut self, names: &BTreeMap<u8, String>) -> bool {
         let mut mask = 0u32;
         for &slot in names.keys() {
             if slot < 32
-                && Some(slot) != local_slot
                 && self
                     .id_for_slot(slot, names)
                     .is_some_and(|id| self.muted_ids.contains(&id))
@@ -417,41 +411,63 @@ impl PlayerListDialogUi {
         changed
     }
 
-    pub fn sync_players(&mut self, names: &BTreeMap<u8, String>, local_slot: Option<u8>) {
-        self.refresh_mask(names, local_slot);
-        self.names_snapshot = names.clone();
-        self.slot_order.clear();
-        self.list.rows.clear();
-        for (&slot, name) in names {
-            if Some(slot) == local_slot {
-                continue;
+    /// Lists the players of now and picks the first (GameUI.dll 0x1003ac20).
+    pub fn list_players(&mut self, players: &PlayerListSource<'_>) {
+        self.listed = true;
+        self.slot_order = players
+            .names
+            .iter()
+            .filter(|(_, name)| !name.is_empty())
+            .map(|(&slot, _)| slot)
+            .collect();
+        self.rows = self
+            .slot_order
+            .iter()
+            .map(|slot| vec![players.names[slot].clone(), String::new()])
+            .collect();
+        self.selected_row = (!self.rows.is_empty()).then_some(0);
+        self.refresh_properties(players);
+    }
+
+    /// The second column (GameUI.dll 0x1003b050); its words are not translated.
+    fn refresh_properties(&mut self, players: &PlayerListSource<'_>) {
+        self.refresh_mask(players.names);
+        for (row, &slot) in self.rows.iter_mut().zip(&self.slot_order) {
+            let muted = slot < 32 && self.muted_mask & (1u32 << slot) != 0;
+            row[1] = if !Self::present(players, slot) {
+                "Disconnected"
+            } else if players.bots.contains(&slot) {
+                "CPU Player"
+            } else if muted {
+                "Muted"
+            } else {
+                ""
             }
-            let muted = (slot < 32) && (self.muted_mask & (1u32 << slot)) != 0;
-            self.slot_order.push(slot);
-            self.list.rows.push(vec![
-                name.clone(),
-                if muted {
-                    "Muted".into()
-                } else {
-                    "Active".into()
-                },
-            ]);
+            .to_string();
         }
     }
 
-    pub fn toggle_mute_selected(&mut self) -> Option<String> {
-        let row = self.list.selected_row?;
-        let &slot = self.slot_order.get(row)?;
-        if slot < 32 {
-            let id = self.id_for_slot(slot, &self.names_snapshot)?;
-            if !self.muted_ids.remove(&id) {
-                self.muted_ids.insert(id);
-            }
-            self.muted_mask ^= 1u32 << slot;
-            Some(self.vban_command())
-        } else {
-            None
+    fn present(players: &PlayerListSource<'_>, slot: u8) -> bool {
+        players
+            .names
+            .get(&slot)
+            .is_some_and(|name| !name.is_empty())
+    }
+
+    /// The slot the mute button works on: a player who is still here and no bot.
+    fn mutable_slot(&self, players: &PlayerListSource<'_>) -> Option<u8> {
+        let slot = *self.slot_order.get(self.selected_row?)?;
+        (slot < 32 && !players.bots.contains(&slot) && Self::present(players, slot)).then_some(slot)
+    }
+
+    pub fn toggle_mute_selected(&mut self, players: &PlayerListSource<'_>) -> Option<String> {
+        let slot = self.mutable_slot(players)?;
+        let id = self.id_for_slot(slot, players.names)?;
+        if !self.muted_ids.remove(&id) {
+            self.muted_ids.insert(id);
         }
+        self.refresh_properties(players);
+        Some(self.vban_command())
     }
 
     pub fn vban_command(&self) -> String {
@@ -462,17 +478,21 @@ impl PlayerListDialogUi {
         &mut self,
         ctx: &egui::Context,
         runtime: &mut VguiRuntime,
-        names: &BTreeMap<u8, String>,
-        local_slot: Option<u8>,
+        players: &PlayerListSource<'_>,
         d: &DialogRenderCtx<'_>,
     ) -> Option<String> {
         if !self.open {
+            self.listed = false;
             return None;
         }
         if let Some(v) = d.vfs {
             runtime.load_res(v, PLAYER_LIST_RES);
         }
-        self.sync_players(names, local_slot);
+        // The key that opened the window does nothing in it.
+        let opened_now = !self.listed;
+        if opened_now {
+            self.list_players(players);
+        }
 
         let loc_or = |tok: &str, fb: &str| -> String {
             if let Some(l) = d.loc {
@@ -484,68 +504,42 @@ impl PlayerListDialogUi {
             fb.to_string()
         };
 
+        let tc = dialog_tracker_ctx(ctx, d);
+        let scaled = |v: f32| (v * tc.scale).trunc();
         let screen = ctx.content_rect();
-        let s = (screen.height() / 720.0).max(1.0);
-        let screen_h = screen.height().round().max(480.0) as u32;
-        let tc = TrackerCtx {
-            ctx,
-            vfs: d.vfs,
-            palette: d.palette,
-            screen_h,
-            scale: s,
-        };
-
         let frame_base = runtime.doc_window_size(PLAYER_LIST_RES, [467.0, 388.0]);
-        let dlg_w = (frame_base[0] * s).round();
-        let dlg_h = (frame_base[1] * s).round();
-        let default_x = screen.left() + ((screen.width() - dlg_w) * 0.5).floor();
-        let default_y = screen.top() + ((screen.height() - dlg_h) * 0.5).floor();
-        let max_x = (screen.right() - dlg_w).max(screen.left());
-        let max_y = (screen.bottom() - dlg_h).max(screen.top());
-        let dlg_min = Pos2::new(
-            (default_x + self.drag_offset.x)
-                .clamp(screen.left(), max_x)
-                .round(),
-            (default_y + self.drag_offset.y)
-                .clamp(screen.top(), max_y)
-                .round(),
-        );
-        let dlg_rect = Rect::from_min_size(dlg_min, Vec2::new(dlg_w, dlg_h));
+        let size = Vec2::new(scaled(frame_base[0]), scaled(frame_base[1]));
+        let free = (screen.size() - size).max(Vec2::ZERO);
+        let place = ((free * 0.5).floor() + self.drag_offset).clamp(Vec2::ZERO, free);
+        let dlg_rect = Rect::from_min_size(screen.min + place.round(), size);
 
         let mut close_now = ctx.input(|i| i.key_pressed(Key::Escape));
         let mut out_vban = None;
-        let title = loc_or("#GameUI_CurrentPlayers", "Current Players");
-        let col_name = loc_or("#GameUI_PlayerName", "Player Name");
+        let title = match players.server {
+            Some(server) => loc_or("#GameUI_PlayerListDialogTitle", "Current players - %s1")
+                .replace("%s1", server),
+            None => loc_or("#GameUI_CurrentPlayers", "Current players"),
+        };
+        let col_name = loc_or("#GameUI_PlayerName", "Player name");
         let col_props = loc_or("#GameUI_Properties", "Properties");
         let empty_lbl = loc_or(
             "#GameUI_NoOtherPlayersInGame",
             "There are no other players in the game.",
         );
-        let mute_lbl = runtime
-            .doc_label(PLAYER_LIST_RES, "MuteButton", d.loc)
-            .unwrap_or_else(|| loc_or("#GameUI_MuteIngameVoice", "Mute in-game voice"));
         let close_lbl = runtime
             .doc_label(PLAYER_LIST_RES, "Button1", d.loc)
             .unwrap_or_else(|| loc_or("#GameUI_Close", "Close"));
 
-        let list_base = res_abs_rect(
-            runtime,
-            PLAYER_LIST_RES,
-            "PlayerList",
-            [28.0, 38.0, 410.0, 279.0],
-        );
-        let mute_base = res_abs_rect(
-            runtime,
-            PLAYER_LIST_RES,
-            "MuteButton",
-            [173.0, 326.0, 144.0, 24.0],
-        );
-        let close_base = res_abs_rect(
-            runtime,
-            PLAYER_LIST_RES,
-            "Button1",
-            [352.0, 352.0, 86.0, 24.0],
-        );
+        let place_of = |field: &str, fallback: [f32; 4]| {
+            let r = res_abs_rect(runtime, PLAYER_LIST_RES, field, fallback);
+            Rect::from_min_size(
+                dlg_rect.min + Vec2::new(scaled(r[0]), scaled(r[1])),
+                Vec2::new(scaled(r[2]), scaled(r[3])),
+            )
+        };
+        let list_r = place_of("PlayerList", [28.0, 38.0, 410.0, 279.0]);
+        let mute_r = place_of("MuteButton", [173.0, 326.0, 144.0, 24.0]);
+        let close_btn_r = place_of("Button1", [352.0, 352.0, 86.0, 24.0]);
 
         egui::Area::new(egui::Id::unique("cs16_vgui_playerlist"))
             .order(egui::Order::Foreground)
@@ -555,10 +549,11 @@ impl PlayerListDialogUi {
                 let p = ui.painter();
                 p.rect_filled(dlg_rect, CornerRadius::ZERO, tc.palette.control_bg);
                 paint_tracker_bevel_rect(p, dlg_rect, true, tc.palette);
+                paint_tracker_size_grip(p, runtime, &tc, dlg_rect);
 
                 let title_drag = Rect::from_min_size(
-                    dlg_min,
-                    Vec2::new((dlg_w - 28.0 * s).max(40.0), (29.0 * s).round()),
+                    dlg_rect.min,
+                    Vec2::new(dlg_rect.width() - scaled(28.0), scaled(28.0)),
                 );
                 let drag_resp = ui.interact(
                     title_drag,
@@ -569,53 +564,40 @@ impl PlayerListDialogUi {
                     self.drag_offset += drag_resp.drag_delta();
                 }
                 paint_tracker_title(ui.painter(), runtime, &tc, dlg_rect, &title, d.steam_icon);
-                let close_r = Rect::from_min_size(
-                    dlg_min + Vec2::new(((frame_base[0] - 25.0) * s).round(), (8.0 * s).round()),
-                    Vec2::splat((18.0 * s).round()),
-                );
+                let close_r = tracker_close_button_rect(dlg_rect, tc.scale);
                 if draw_tracker_close_button(ui, runtime, &tc, "plist_close", close_r) {
                     close_now = true;
                 }
 
-                let list_r = Rect::from_min_size(
-                    dlg_min + Vec2::new((list_base[0] * s).round(), (list_base[1] * s).round()),
-                    Vec2::new((list_base[2] * s).round(), (list_base[3] * s).round()),
-                );
-                let cols = [(col_name.as_str(), 240.0), (col_props.as_str(), 150.0)];
-                let _ = draw_tracker_list_panel_rect(
+                // Another control or window that took the keys keeps them.
+                let has_keys = !opened_now && ctx.memory(|m| m.focused().is_none());
+                let before = self.selected_row;
+                draw_tracker_list_view(
                     ui,
                     runtime,
                     &tc,
                     "cs16_playerlist",
                     list_r,
-                    &cols,
-                    &self.list.rows,
-                    &mut self.list.selected_row,
+                    &TrackerListView {
+                        columns: &[(col_name.as_str(), 128.0), (col_props.as_str(), 80.0)],
+                        rows: &self.rows,
+                        empty_text: &empty_lbl,
+                        has_keys: has_keys || opened_now,
+                    },
+                    &mut self.selected_row,
                 );
-                if self.list.rows.is_empty() {
-                    let empty_r = Rect::from_min_size(
-                        list_r.min + Vec2::new((10.0 * s).round(), (28.0 * s).round()),
-                        Vec2::new((list_r.width() - 36.0 * s).max(40.0), (22.0 * s).round()),
-                    );
-                    paint_tracker_label_rect(
-                        ui.painter(),
-                        runtime,
-                        &tc,
-                        empty_r,
-                        &empty_lbl,
-                        "Default",
-                        TextAlignment::West,
-                        tc.palette.dim_text,
-                        false,
-                        true,
-                    );
+                if self.selected_row != before {
+                    self.refresh_properties(players);
                 }
 
-                let mute_r = Rect::from_min_size(
-                    dlg_min + Vec2::new((mute_base[0] * s).round(), (mute_base[1] * s).round()),
-                    Vec2::new((mute_base[2] * s).round(), (mute_base[3] * s).round()),
-                );
-                if draw_tracker_button_rect(
+                let target = self.mutable_slot(players);
+                let is_muted = target.is_some_and(|slot| self.muted_mask & (1u32 << slot) != 0);
+                let mute_lbl = if is_muted {
+                    loc_or("#GameUI_UnmuteIngameVoice", "Unmute in-game voice")
+                } else {
+                    loc_or("#GameUI_MuteIngameVoice", "Mute in-game voice")
+                };
+                let clicked = draw_tracker_button_rect(
                     ui,
                     runtime,
                     &tc,
@@ -623,18 +605,15 @@ impl PlayerListDialogUi {
                     mute_r,
                     &mute_lbl,
                     TextAlignment::West,
-                    true,
-                    self.list.selected_row.is_some(),
+                    target.is_some(),
+                    target.is_some(),
                 )
-                .clicked()
-                {
-                    out_vban = self.toggle_mute_selected();
+                .clicked();
+                // It is the default button of the window.
+                if clicked || has_keys && ctx.input(|i| i.key_pressed(Key::Enter)) {
+                    out_vban = self.toggle_mute_selected(players);
                 }
 
-                let close_btn_r = Rect::from_min_size(
-                    dlg_min + Vec2::new((close_base[0] * s).round(), (close_base[1] * s).round()),
-                    Vec2::new((close_base[2] * s).round(), (close_base[3] * s).round()),
-                );
                 if draw_tracker_button_rect(
                     ui,
                     runtime,
@@ -1532,30 +1511,126 @@ mod tests {
         ids.insert(5u8, "STEAM_0:0:42".to_string());
         dlg.identities = ids;
         let n = names(&[(0, "Me"), (3, "Loud"), (5, "Quiet")]);
-        dlg.sync_players(&n, Some(0));
-        dlg.list.selected_row = Some(0); // slot 3
-        assert_eq!(dlg.toggle_mute_selected().as_deref(), Some("vban 8"));
+        dlg.list_players(&source(&n, &[]));
+        dlg.selected_row = Some(1); // slot 3
+        assert_eq!(
+            dlg.toggle_mute_selected(&source(&n, &[])).as_deref(),
+            Some("vban 8")
+        );
         assert_eq!(dlg.muted_mask, 1 << 3);
 
         // Loud disconnects, then rejoins on slot 7 after a map change: still muted.
         let n2 = names(&[(0, "Me"), (5, "Quiet")]);
         dlg.identities.remove(&3);
-        assert!(dlg.refresh_mask(&n2, Some(0)));
+        assert!(dlg.refresh_mask(&n2));
         assert_eq!(dlg.muted_mask, 0, "nobody muted while the player is gone");
         dlg.identities.insert(7, "STEAM_0:1:777".to_string());
         let n3 = names(&[(0, "Me"), (5, "Quiet"), (7, "loud-renamed")]);
-        assert!(dlg.refresh_mask(&n3, Some(0)));
+        assert!(dlg.refresh_mask(&n3));
         assert_eq!(dlg.muted_mask, 1 << 7);
         // Another player taking the old slot 3 is NOT muted.
         dlg.identities.insert(3, "STEAM_0:1:9999".to_string());
         let n4 = names(&[(0, "Me"), (3, "Stranger"), (7, "x")]);
-        dlg.refresh_mask(&n4, Some(0));
+        dlg.refresh_mask(&n4);
         assert_eq!(dlg.muted_mask, 1 << 7);
         // Unmuting by identity.
-        dlg.sync_players(&n4, Some(0));
-        dlg.list.selected_row = dlg.slot_order.iter().position(|&s| s == 7);
-        assert_eq!(dlg.toggle_mute_selected().as_deref(), Some("vban 0"));
+        dlg.list_players(&source(&n4, &[]));
+        dlg.selected_row = dlg.slot_order.iter().position(|&s| s == 7);
+        assert_eq!(
+            dlg.toggle_mute_selected(&source(&n4, &[])).as_deref(),
+            Some("vban 0")
+        );
         assert!(dlg.muted_ids.is_empty());
+    }
+
+    fn source<'a>(names: &'a BTreeMap<u8, String>, bots: &[u8]) -> PlayerListSource<'a> {
+        PlayerListSource {
+            names,
+            bots: Box::leak(Box::new(bots.iter().copied().collect())),
+            server: Some("My server"),
+        }
+    }
+
+    /// The rules of GameUI.dll 0x1003ac20, 0x1003b050 and 0x1003aee0, seen in the original too.
+    #[test]
+    fn the_player_list_shows_everyone_of_the_moment_it_was_opened() {
+        let mut dlg = PlayerListDialogUi::default();
+        let ctx = egui::Context::default();
+        let mut rt = VguiRuntime::default();
+        let d = DialogRenderCtx {
+            vfs: None,
+            loc: None,
+            palette: VguiPalette::from(cs_assets::scheme::VguiColors::default()),
+            steam_icon: None,
+        };
+        let mut press = |dlg: &mut PlayerListDialogUi, players: &PlayerListSource<'_>, key| {
+            let mut sent = None;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                events: Option::into_iter(key)
+                    .map(|key| egui::Event::Key {
+                        key,
+                        physical_key: Some(key),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                sent = dlg.show(ui.ctx(), &mut rt, players, &d);
+            });
+            out.textures_delta.clear();
+            sent
+        };
+        let properties =
+            |dlg: &PlayerListDialogUi| dlg.rows().iter().map(|r| r[1].clone()).collect::<Vec<_>>();
+
+        let n = names(&[(0, "Me"), (1, "Bot"), (4, "Other"), (6, "")]);
+        let players = source(&n, &[1]);
+        dlg.activate();
+        // The Enter that chose the menu entry does not press the button of the new window.
+        assert_eq!(press(&mut dlg, &players, Some(Key::Enter)), None);
+        assert_eq!(dlg.selected_row, Some(0));
+        assert_eq!(
+            dlg.rows().len(),
+            3,
+            "the own player is in it, an empty slot is not"
+        );
+        assert_eq!(properties(&dlg), ["", "CPU Player", ""]);
+
+        // Enter mutes, the own player too, and once more takes it back.
+        let sent = press(&mut dlg, &players, Some(Key::Enter));
+        assert_eq!(sent.as_deref(), Some("vban 1"));
+        assert_eq!(properties(&dlg), ["Muted", "CPU Player", ""]);
+        let sent = press(&mut dlg, &players, Some(Key::Enter));
+        assert_eq!(sent.as_deref(), Some("vban 0"));
+
+        // A bot cannot be muted.
+        press(&mut dlg, &players, Some(Key::ArrowDown));
+        assert_eq!(dlg.selected_row, Some(1));
+        assert_eq!(press(&mut dlg, &players, Some(Key::Enter)), None);
+
+        // Who comes later is not in it; who left is named so when another row is picked.
+        let later = names(&[(0, "Me"), (1, "Bot"), (8, "New")]);
+        let players = source(&later, &[1]);
+        press(&mut dlg, &players, None);
+        assert_eq!(properties(&dlg), ["", "CPU Player", ""]);
+        press(&mut dlg, &players, Some(Key::End));
+        assert_eq!(dlg.selected_row, Some(2));
+        assert_eq!(properties(&dlg), ["", "CPU Player", "Disconnected"]);
+        assert_eq!(press(&mut dlg, &players, Some(Key::Enter)), None);
+        press(&mut dlg, &players, Some(Key::ArrowDown));
+        assert_eq!(dlg.selected_row, Some(2), "the last row is the end");
+        press(&mut dlg, &players, Some(Key::Home));
+        assert_eq!(dlg.selected_row, Some(0));
+
+        press(&mut dlg, &players, Some(Key::Escape));
+        assert!(!dlg.open);
+        dlg.activate();
+        press(&mut dlg, &players, None);
+        assert_eq!(dlg.rows().last().unwrap()[0], "New");
     }
 
     #[test]
@@ -1812,7 +1887,7 @@ mod tests {
                     screen_rect: Some(screen),
                     ..Default::default()
                 });
-                let _ = dlg.show(&ctx, &mut rt, &n, Some(0), &d);
+                let _ = dlg.show(&ctx, &mut rt, &source(&n, &[]), &d);
                 out = ctx.end_pass();
                 out.textures_delta.clear();
             }

@@ -93,6 +93,18 @@ func rawEntGetOrigin(idx int32, outPtr unsafe.Pointer) int32
 //go:wasmimport cs16_mod ent_set_origin
 func rawEntSetOrigin(idx int32, x, y, z float32) int32
 
+//go:wasmimport cs16_mod ent_set_angles
+func rawEntSetAngles(idx int32, x, y, z float32) int32
+
+//go:wasmimport cs16_mod ent_get_bounds
+func rawEntGetBounds(idx int32, outPtr unsafe.Pointer) int32
+
+//go:wasmimport cs16_mod stand_spot
+func rawStandSpot(x, y, z, maxDrop float32, outPtr unsafe.Pointer) int32
+
+//go:wasmimport cs16_mod walk_area
+func rawWalkArea(x1, y1, z1, x2, y2, z2, maxDistance float32, outPtr unsafe.Pointer, cap int32) int32
+
 //go:wasmimport cs16_mod ent_get_velocity
 func rawEntGetVelocity(idx int32, outPtr unsafe.Pointer) int32
 
@@ -608,6 +620,64 @@ func TimerRepeat(intervalMs, cbID, arg int32) int32 { return rawTimerRepeat(inte
 
 // TimerCancel cancels a previously scheduled timer by ID.
 func TimerCancel(timerID int32) int32 { return rawTimerCancel(timerID) }
+
+// EntSetAngles turns an entity (pitch, yaw, roll); a player's view is turned there too.
+func EntSetAngles(index int, angles Vec3) bool {
+	return rawEntSetAngles(int32(index), angles.X, angles.Y, angles.Z) >= 0
+}
+
+// EntGetBounds returns the absolute box of an entity.
+func EntGetBounds(index int) (mins, maxs Vec3, ok bool) {
+	var raw [24]byte
+	if rawEntGetBounds(int32(index), unsafe.Pointer(&raw[0])) < 0 {
+		return Vec3{}, Vec3{}, false
+	}
+	v := func(i int) float32 {
+		return math.Float32frombits(binary.LittleEndian.Uint32(raw[i*4 : i*4+4]))
+	}
+	return Vec3{X: v(0), Y: v(1), Z: v(2)}, Vec3{X: v(3), Y: v(4), Z: v(5)}, true
+}
+
+// StandSpot drops a standing player from point onto a floor at most maxDrop below it; false
+// if it does not fit there or the host cannot tell.
+func StandSpot(point Vec3, maxDrop float32) (Vec3, bool) {
+	var raw [12]byte
+	if rawStandSpot(point.X, point.Y, point.Z, maxDrop, unsafe.Pointer(&raw[0])) != 1 {
+		return Vec3{}, false
+	}
+	return readVec3(func(out unsafe.Pointer) int32 {
+		*(*[12]byte)(out) = raw
+		return 0
+	})
+}
+
+// WalkSpot is a place a standing player can walk to.
+type WalkSpot struct {
+	Origin   Vec3
+	Distance float32
+	Parent   int
+}
+
+// WalkArea lists the spots that can be walked to from inside a box, nearest first.
+func WalkArea(mins, maxs Vec3, maxDistance float32) []WalkSpot {
+	const size, most = 20, 6144
+	raw := make([]byte, size*most)
+	count := int(rawWalkArea(mins.X, mins.Y, mins.Z, maxs.X, maxs.Y, maxs.Z, maxDistance,
+		unsafe.Pointer(&raw[0]), most))
+	if count < 0 {
+		return nil
+	}
+	spots := make([]WalkSpot, count)
+	for i := range spots {
+		w := func(j int) uint32 {
+			at := i*size + j*4
+			return binary.LittleEndian.Uint32(raw[at : at+4])
+		}
+		v := func(j int) float32 { return math.Float32frombits(w(j)) }
+		spots[i] = WalkSpot{Origin: Vec3{X: v(0), Y: v(1), Z: v(2)}, Distance: v(3), Parent: int(int32(w(4)))}
+	}
+	return spots
+}
 
 // TraceLine traces a world ray and returns the hit fraction in [0, 1].
 func TraceLine(start, end Vec3) float32 {

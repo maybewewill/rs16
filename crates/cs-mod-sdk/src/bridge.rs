@@ -3,7 +3,8 @@
 
 use cs_mod_api::{
     AdminFlags, ArmorKind, CustomWeaponSpec, DhudMessageSpec, HookId, HookPhase, HudMessageSpec,
-    LeaderboardEntry, PlainHudSpec, ScreenFadeSpec, ScreenShakeSpec, TeamKind, VfxOp,
+    LeaderboardEntry, PlainHudSpec, ScreenFadeSpec, ScreenShakeSpec, StandSpot, TeamKind, VfxOp,
+    WalkSpot,
 };
 
 /// Packs `[r, g, b, a]` into the big-endian `i32` wire format expected by `cs16_mod` host calls.
@@ -183,6 +184,14 @@ pub trait HostBridge {
     }
     fn ent_set_origin(&mut self, _index: u16, _origin: [f32; 3]) -> i32 {
         0
+    }
+    /// Pitch, yaw and roll; a player's view is turned there too.
+    fn ent_set_angles(&mut self, _index: u16, _angles: [f32; 3]) -> i32 {
+        0
+    }
+    /// The absolute box of an entity, as `(mins, maxs)`.
+    fn ent_get_bounds(&self, _index: u16) -> Option<([f32; 3], [f32; 3])> {
+        None
     }
     fn ent_get_velocity(&self, _index: u16) -> Option<[f32; 3]> {
         None
@@ -394,6 +403,17 @@ pub trait HostBridge {
     }
     fn trace_line(&self, _start: [f32; 3], _end: [f32; 3]) -> f32 {
         1.0
+    }
+    /// The origin of a standing player dropped from `point` onto a floor at most `max_drop`
+    /// below it, if it fits there and would not be in water, on the sky or in harm
+    /// (permission `traces`).
+    fn stand_spot(&self, _point: [f32; 3], _max_drop: f32) -> StandSpot {
+        StandSpot::Unknown
+    }
+    /// The spots a standing player can walk to from inside the box `mins..maxs`, nearest first,
+    /// no further than `max_distance` on foot (permission `traces`).
+    fn walk_area(&self, _mins: [f32; 3], _maxs: [f32; 3], _max_distance: f32) -> Vec<WalkSpot> {
+        Vec::new()
     }
     fn precache_sound(&mut self, _sample: &str) -> i32 {
         0

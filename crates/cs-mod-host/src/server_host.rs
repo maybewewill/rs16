@@ -18,6 +18,7 @@ use cs_amxx::{
     AmxxCsHooks, AmxxExternalRpc, AmxxMsgArg, AmxxRuntime, HAM_SUPERCEDE, HudMessageStyle,
     MENU_EXIT, NoCsHooks, PLUGIN_HANDLED, PendingAmxxEvent, StructForwards, encode_weapon_ent,
 };
+use cs_engine::consts::{FL_WORLDBRUSH, SOLID_BBOX, SOLID_BSP};
 use cs_engine::{
     EdictId, EngineApi, FullPackCtx, GameDll, MsgDest, SoundCall, UserMsgIntercept,
     UserMsgInterceptor,
@@ -56,6 +57,7 @@ use crate::natives::{
     ActiveEvent, ClientSnap, EngineOp, EngineSnapshot, EntitySnap, RpcDispatcher,
 };
 use crate::package::{LoadedPackage, PackageError, discover_packages};
+use crate::places::{BrushEnt, BrushKind, EntBox};
 use crate::runtime::{
     ModCallOutcome, ModExecContext, ModInstance, ModRuntime, PythonModRuntime, WasmiRuntime,
 };
@@ -1705,6 +1707,12 @@ impl ServerModHost {
             }
             results
         }
+    }
+
+    /// What the mods last read of the game.
+    pub fn latest_snapshot(&self) -> Arc<EngineSnapshot> {
+        let core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&core.latest_snapshot)
     }
 
     pub fn list_mods(&self) -> Vec<ModInfo> {
@@ -3710,6 +3718,21 @@ fn apply_ops_core(
                     && let Some(vars) = eng.ent_mut(id)
                 {
                     vars.origin = Vec3::from_array(origin);
+                }
+            }
+            EngineOp::SetAngles { index, angles } => {
+                if let Some(id) = resolve_edict(eng, index) {
+                    let player = (1..=u16::from(eng.max_clients())).contains(&id.index);
+                    if let Some(vars) = eng.ent_mut(id) {
+                        let angles = Vec3::from_array(angles);
+                        vars.angles = angles;
+                        if player {
+                            // A player's model leans a third of its view's pitch.
+                            vars.angles.x = -angles.x / 3.0;
+                            vars.v_angle = angles;
+                            vars.fixangle = 1;
+                        }
+                    }
                 }
             }
             EngineOp::SetVelocity { index, velocity } => {
@@ -7290,8 +7313,33 @@ fn capture_snapshot(
     cvars: Arc<BTreeMap<String, String>>,
 ) -> EngineSnapshot {
     let mut entities = BTreeMap::new();
+    let mut boxes = BTreeMap::new();
     for id in eng.entity_ids() {
         if let Some(vars) = eng.ent(id) {
+            let brush = vars
+                .model
+                .strip_prefix('*')
+                .and_then(|n| n.parse().ok())
+                .map(|model| BrushEnt {
+                    model,
+                    origin: vars.origin.to_array(),
+                    kind: BrushKind::of(
+                        &vars.classname,
+                        vars.solid == SOLID_BSP || vars.solid == SOLID_BBOX,
+                        i32::from(vars.skin),
+                        // A breakable of the trigger only, or unbreakable glass.
+                        vars.classname == "func_breakable"
+                            && (vars.spawnflags & 1 != 0 || vars.flags & FL_WORLDBRUSH != 0),
+                    ),
+                });
+            boxes.insert(
+                id.index,
+                EntBox {
+                    absmin: vars.absmin.to_array(),
+                    absmax: vars.absmax.to_array(),
+                    brush,
+                },
+            );
             entities.insert(
                 id.index,
                 EntitySnap {
@@ -7375,6 +7423,7 @@ fn capture_snapshot(
         max_clients: eng.max_clients(),
         map_name: eng.map_name().to_string(),
         entities,
+        boxes,
         clients,
         cvars,
         collision: eng.world_collision_arc(),
