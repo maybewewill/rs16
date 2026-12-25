@@ -98,6 +98,61 @@ pub mod explflag {
     pub const ROTATE: u8 = 32;
 }
 
+/// The fields of a temp entity's payload in the order the game writes them, one letter each: `b`
+/// byte, `s` short, `c` coordinate, `a` angle, `t` text. `None` for a type nobody sends. Two types
+/// have a field more in one case, which the payload tells.
+pub fn fields(te_type: u8, payload: &[u8]) -> Option<&'static str> {
+    Some(match te_type {
+        te::BEAMPOINTS | te::BEAMTORUS | te::BEAMDISK | te::BEAMCYLINDER => "ccccccsbbbbbbbbbb",
+        te::BEAMENTPOINT => "scccsbbbbbbbbbb",
+        te::BEAMENTS | te::BEAMRING => "sssbbbbbbbbbb",
+        te::GUNSHOT | te::TAREXPLOSION | te::SPARKS | te::LAVASPLASH | te::TELEPORT => "ccc",
+        te::EXPLOSION | te::GLOWSPRITE => "cccsbbb",
+        te::SMOKE | te::SPRITE => "cccsbb",
+        te::TRACER | te::SHOWLINE => "cccccc",
+        te::LIGHTNING => "ccccccbbbs",
+        te::EXPLOSION2 => "cccbb",
+        // The model comes with an entity other than the world.
+        te::BSPDECAL if payload.get(8..10).is_some_and(|e| e != [0, 0]) => "cccsss",
+        te::BSPDECAL => "cccss",
+        te::IMPLOSION => "cccbbb",
+        te::SPRITETRAIL => "ccccccsbbbbb",
+        te::BEAMSPRITE => "ccccccss",
+        te::BEAMFOLLOW => "ssbbbbbb",
+        te::STREAK_SPLASH => "ccccccbsss",
+        te::DLIGHT => "cccbbbbbb",
+        te::ELIGHT => "sccccbbbbc",
+        // The time of the effect comes with the effect that writes letter by letter.
+        te::TEXTMESSAGE if payload.get(5) == Some(&2) => "bssbbbbbbbbbsssst",
+        te::TEXTMESSAGE => "bssbbbbbbbbbssst",
+        te::LINE | te::BOX => "ccccccsbbb",
+        te::KILLBEAM => "s",
+        te::LARGEFUNNEL => "cccss",
+        te::BLOODSTREAM | te::BLOOD => "ccccccbb",
+        te::DECAL | te::DECALHIGH => "cccbs",
+        te::FIZZ => "ssb",
+        te::MODEL => "ccccccasbb",
+        te::EXPLODEMODEL => "ccccssb",
+        te::BREAKMODEL => "cccccccccbsbbb",
+        te::GUNSHOTDECAL => "cccsb",
+        te::SPRITE_SPRAY => "ccccccsbbb",
+        te::ARMOR_RICOCHET | te::WORLDDECAL | te::WORLDDECALHIGH => "cccb",
+        te::PLAYERDECAL => "bcccsb",
+        te::BUBBLES | te::BUBBLETRAIL => "cccccccsbc",
+        te::BLOODSPRITE => "cccssbb",
+        te::PROJECTILE => "ccccccsbb",
+        te::SPRAY => "ccccccsbbbb",
+        te::PLAYERSPRITES => "ssbb",
+        te::PARTICLEBURST => "cccsbb",
+        te::FIREFIELD => "cccssbbb",
+        te::PLAYERATTACHMENT => "bcss",
+        te::KILLPLAYERATTACHMENTS => "b",
+        te::MULTIGUNSHOT => "ccccccccbb",
+        te::USERTRACER => "ccccccbbb",
+        _ => return None,
+    })
+}
+
 /// One temp entity: the `TE_*` byte and the payload that follows it in `svc_temp_entity`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TempEntity {
@@ -2427,6 +2482,23 @@ mod tests {
         for (te, expected) in cases() {
             assert_eq!(te.decode().unwrap(), expected, "te {}", te.te_type);
         }
+    }
+
+    #[test]
+    fn the_list_of_fields_covers_every_payload() {
+        for (te, effect) in cases() {
+            let fields = fields(te.te_type, &te.payload).expect("known type");
+            let mut r = MsgReader::new(&te.payload);
+            for field in fields.bytes() {
+                match field {
+                    b'b' | b'a' => drop(r.read_u8().expect("byte")),
+                    b's' | b'c' => drop(r.read_u16().expect("two bytes")),
+                    _ => drop(r.read_str().expect("text")),
+                }
+            }
+            assert_eq!(r.remaining(), 0, "{effect:?}");
+        }
+        assert_eq!(fields(16, &[]), None);
     }
 
     #[test]

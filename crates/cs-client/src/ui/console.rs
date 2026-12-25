@@ -359,18 +359,22 @@ impl ConsoleUi {
                 break;
             }
             let mut at = panel.min + Vec2::new(text::INDENT, 1.0 + row as f32 * pitch);
-            for (part, selected) in self.text.parts(line) {
-                if part.is_empty() {
+            for part in self.text.parts(line) {
+                if part.text.is_empty() {
                     continue;
                 }
-                let wide = measure(rt, &part).x;
-                let mut color = palette.base_text;
-                if selected {
+                let wide = measure(rt, &part.text).x;
+                let mut color = if part.developer {
+                    palette.bright_control_text
+                } else {
+                    palette.base_text
+                };
+                if part.selected {
                     let place = Rect::from_min_size(at, Vec2::new(wide, tall + 1.0));
                     painter.rect_filled(place, CornerRadius::ZERO, palette.selection_bg);
                     color = palette.bright_text;
                 }
-                paint(rt, tc, &painter, at, &part, color);
+                paint(rt, tc, &painter, at, &part.text, color);
                 at.x += wide;
             }
         }

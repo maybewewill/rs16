@@ -957,7 +957,7 @@ fn set_physics_keys(eng: &mut EngineApi<'_>, slot: u8) {
 fn send_room_type(eng: &mut EngineApi<'_>, slot: u8) {
     let room_type = eng.cvar_f32("room_type") as i32 as i16 as u16;
     let [lo, hi] = room_type.to_le_bytes();
-    eng.send(MsgDest::One(slot), &[svc::ROOMTYPE, lo, hi]);
+    eng.send_engine_message(MsgDest::One(slot), svc::ROOMTYPE, &[lo, hi]);
 }
 
 /// `ClientPutInServer` of a multiplayer game (ReGameDLL `client.cpp`, read 2026-11-22): the

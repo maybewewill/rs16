@@ -2626,8 +2626,10 @@ mod tests {
         );
     }
 
+    /// Six players of one address may be joining at a time. The next is not refused but gets no
+    /// answer, so its game asks again and is let in once one of the others plays.
     #[test]
-    fn rejects_more_than_five_pending_connections_from_same_ip() {
+    fn the_seventh_player_joining_from_one_address_gets_no_answer() {
         use cs_proto48::crypto::md5_hex;
         use cs_proto48::handshake::{
             OobPacket, default_cs16_protinfo, default_cs16_userinfo, encode_connect_48,
@@ -2649,32 +2651,33 @@ mod tests {
         server.frame(&mut hub, 0.02);
 
         let prot = default_cs16_protinfo(&md5_hex(b"key"));
-        for port in 27010..27016u16 {
+        let mut ask = |server: &mut Server<WorstCaseGame>, port: u16| {
             let from = PeerAddr::Udp(SocketAddr::from(([192, 168, 1, 50], port)));
             server.handle_connectionless(&mut hub, from, &encode_getchallenge(true));
-            let ch = server.challenges.issue(&from, server.real_time);
             let req = encode_connect_48(
-                ch,
+                server.challenges.issue(&from, server.real_time),
                 &prot,
                 &default_cs16_userinfo(&format!("P{port}")),
                 &lan_steam_auth_ticket(1000 + u64::from(port)),
             );
-            let out = server.handle_oob_connect_for_test(from, &req);
-            if port < 27015 {
-                assert!(
-                    matches!(
-                        parse_oob_packet(&out).unwrap(),
-                        OobPacket::S2cConnection { .. }
-                    ),
-                    "port {port} should be accepted: {out:?}"
-                );
-            } else {
-                assert!(
-                    matches!(parse_oob_packet(&out).unwrap(), OobPacket::S2cReject(_)),
-                    "6th pending connection from same IP should be rejected"
-                );
-            }
+            let answer = server.handle_oob_connect_for_test(from, &req);
+            let accepted = |answer: &[u8]| {
+                matches!(
+                    parse_oob_packet(answer),
+                    Ok(OobPacket::S2cConnection { .. })
+                )
+            };
+            (!answer.is_empty()).then(|| accepted(&answer))
+        };
+        for port in 27010..27016 {
+            assert_eq!(ask(&mut server, port), Some(true), "port {port}");
         }
+        assert_eq!(ask(&mut server, 27016), None);
+        assert_eq!(server.client_count(), 6);
+
+        server.clients[2].state = ClientState::Active;
+        assert_eq!(ask(&mut server, 27016), Some(true));
+        assert_eq!(server.client_count(), 7);
     }
 
     #[test]

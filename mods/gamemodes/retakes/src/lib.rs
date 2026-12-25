@@ -18,8 +18,8 @@ pub mod places;
 use std::sync::{Mutex, OnceLock};
 
 use cs_mod_sdk::{
-    ArmorKind, DhudMessageSpec, HookAction, HookId, HookPhase, HostBridge, HudMessageSpec,
-    MENU_EXIT, PaginatedMenu, Player, StandSpot, TeamKind, cs_mod_init, vfx, weapon_id,
+    ArmorKind, DhudMessageSpec, HookAction, HookId, HookPhase, HostBridge, MENU_EXIT,
+    PaginatedMenu, Player, StandSpot, TeamKind, cs_mod_init, vfx, weapon_id,
 };
 
 use places::{MapFacts, Place, SitePlan};
@@ -28,7 +28,8 @@ cs_mod_sdk::cs16_wasm_host_bridge!();
 
 const LANG_TOML: &str = include_str!("../lang.toml");
 const CB_GUNS_MENU: i32 = 1;
-const TIMER_REANNOUNCE: i32 = 40;
+/// How long the banner stays, with its fades.
+const BANNER_MS: i64 = 4000;
 const DEFAULT_SCRAMBLE_STREAK: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,6 +301,11 @@ struct RetakesState {
     plans: [Option<SitePlan>; 2],
     /// The place each slot has this round, in its team's list.
     held: [Option<(TeamKind, usize)>; 32],
+    /// When the game last began to start a round. It respawns everybody at that moment, and the round's own setup
+    /// equips them right after.
+    restart_ms: Option<i64>,
+    /// When the banner was last shown.
+    banner_ms: Option<i64>,
 }
 
 impl Default for RetakesState {
@@ -325,6 +331,8 @@ impl Default for RetakesState {
             map: None,
             plans: [None, None],
             held: [None; 32],
+            restart_ms: None,
+            banner_ms: None,
         }
     }
 }
@@ -507,6 +515,7 @@ fn announce_round_banner(
     ct_count: usize,
     include_chat: bool,
 ) {
+    state().lock().unwrap_or_else(|e| e.into_inner()).banner_ms = Some(host.time_ms());
     let t_str = t_count.to_string();
     let ct_str = ct_count.to_string();
     let rgb = site.banner_rgb();
@@ -543,20 +552,6 @@ fn announce_round_banner(
             fadein: 0.1,
             hold: 3.5,
             fadeout: 0.4,
-            fxtime: 0.0,
-            text: banner.clone(),
-        });
-        host.hud_message(&HudMessageSpec {
-            slot: Some(slot),
-            channel: 2,
-            x: -1.0,
-            y: 0.02,
-            rgba1: [rgb[0], rgb[1], rgb[2], 255],
-            rgba2: [255, 230, 160, 255],
-            effect: 0,
-            fadein: 0.05,
-            hold: 6.0,
-            fadeout: 0.3,
             fxtime: 0.0,
             text: banner,
         });
@@ -1082,6 +1077,7 @@ pub fn init_mod(host: &mut impl HostBridge) -> i32 {
     host.hook_register(HookId::ServerActivate, HookPhase::Post, 0);
     host.hook_register(HookId::ClientPutInServer, HookPhase::Post, 0);
     host.hook_register(HookId::ClientDisconnect, HookPhase::Post, 0);
+    host.hook_register(HookId::RoundStart, HookPhase::Pre, 0);
     host.hook_register(HookId::RoundStart, HookPhase::Post, 0);
     host.hook_register(HookId::FreezeTimeEnd, HookPhase::Post, 0);
     host.hook_register(HookId::RoundEnd, HookPhase::Post, 0);
@@ -1125,18 +1121,26 @@ pub fn dispatch_hook(host: &mut impl HostBridge, hook: HookId, phase: HookPhase)
             p.center_print(host, &text);
             HookAction::Supercede
         }
+        (HookId::RoundStart, HookPhase::Pre) => {
+            let now = host.time_ms();
+            state().lock().unwrap_or_else(|e| e.into_inner()).restart_ms = Some(now);
+            HookAction::Continue
+        }
         (HookId::RoundStart, HookPhase::Post) => {
+            state().lock().unwrap_or_else(|e| e.into_inner()).restart_ms = None;
             let rn = host.hook_arg_i32(0);
             let explicit = (rn > 0).then_some(rn as u32);
             setup_retake_round(host, explicit);
-            host.timer_after(250, TIMER_REANNOUNCE, 0);
             HookAction::Continue
         }
         (HookId::FreezeTimeEnd, HookPhase::Post) => {
-            let (round_num, site, rt, t_c, ct_c) = {
+            let now = host.time_ms();
+            let (round_num, showing, site, rt, t_c, ct_c) = {
                 let st = state().lock().unwrap_or_else(|e| e.into_inner());
                 (
                     st.round_num,
+                    st.banner_ms
+                        .is_some_and(|at| (at..at + BANNER_MS).contains(&now)),
                     st.active_site,
                     st.active_round,
                     st.last_t_count,
@@ -1145,7 +1149,7 @@ pub fn dispatch_hook(host: &mut impl HostBridge, hook: HookId, phase: HookPhase)
             };
             if round_num == 0 {
                 setup_retake_round(host, Some(1));
-            } else {
+            } else if !showing {
                 announce_round_banner(host, site, rt, t_c, ct_c, false);
             }
             HookAction::Continue
@@ -1153,7 +1157,10 @@ pub fn dispatch_hook(host: &mut impl HostBridge, hook: HookId, phase: HookPhase)
         (HookId::PlayerSpawn, HookPhase::Post) => {
             let slot = host.hook_arg_i32(0).clamp(0, 31) as u8;
             let team = Player::new(slot).team(host);
-            if matches!(team, TeamKind::Terrorist | TeamKind::Ct) {
+            let now = host.time_ms();
+            let restarting =
+                state().lock().unwrap_or_else(|e| e.into_inner()).restart_ms == Some(now);
+            if !restarting && matches!(team, TeamKind::Terrorist | TeamKind::Ct) {
                 let (round_type, t_awp, ct_awp, site, held) = {
                     let st = state().lock().unwrap_or_else(|e| e.into_inner());
                     (
@@ -1356,24 +1363,6 @@ pub fn dispatch_hook(host: &mut impl HostBridge, hook: HookId, phase: HookPhase)
     }
 }
 
-pub fn dispatch_timer(host: &mut impl HostBridge, cb_id: i32, _arg: i32) -> HookAction {
-    if cb_id == TIMER_REANNOUNCE {
-        let (site, rt, t_c, ct_c) = {
-            let st = state().lock().unwrap_or_else(|e| e.into_inner());
-            (
-                st.active_site,
-                st.active_round,
-                st.last_t_count,
-                st.last_ct_count,
-            )
-        };
-        if t_c + ct_c > 0 {
-            announce_round_banner(host, site, rt, t_c, ct_c, false);
-        }
-    }
-    HookAction::Continue
-}
-
 pub fn dispatch_menu(
     host: &mut impl HostBridge,
     cb_id: i32,
@@ -1411,7 +1400,6 @@ pub fn dispatch_menu(
 cs_mod_sdk::cs16_wasm_exports! {
     init: init_mod,
     hook: dispatch_hook,
-    timer: dispatch_timer,
     menu: dispatch_menu,
 }
 
@@ -1419,6 +1407,14 @@ cs_mod_sdk::cs16_wasm_exports! {
 mod tests {
     use super::*;
     use cs_mod_sdk::{AdminFlags, MockHostBridge};
+
+    /// A fresh plugin. Its state is one for the whole program, so these tests take turns.
+    fn fresh() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: Mutex<()> = Mutex::new(());
+        let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        *state().lock().unwrap_or_else(|e| e.into_inner()) = RetakesState::default();
+        turn
+    }
 
     #[test]
     fn target_ratio_hits_3t_vs_4ct_for_seven_players() {
@@ -1430,6 +1426,7 @@ mod tests {
 
     #[test]
     fn retakes_cycle_loadouts_guns_menu_and_streak_scramble() {
+        let _turn = fresh();
         let mut host = MockHostBridge::default();
         assert_eq!(init_mod(&mut host), 0);
 
@@ -1470,5 +1467,54 @@ mod tests {
         host.active_str_args[0] = "awp:toggle".to_string();
         dispatch_menu(&mut host, CB_GUNS_MENU, 3, 1, 6);
         assert!(load_pref(&host, 3).awp_opt_in);
+    }
+
+    /// A round start respawns everybody and then sets the round up: weapons, the kit line and the banner come once.
+    #[test]
+    fn a_round_start_equips_and_tells_everybody_once() {
+        let _turn = fresh();
+        let mut host = MockHostBridge::default();
+        assert_eq!(init_mod(&mut host), 0);
+        for s in 0..4u8 {
+            host.add_player(s, format!("P{s}"));
+            host.players.get_mut(&s).unwrap().team = if s < 2 {
+                TeamKind::Terrorist
+            } else {
+                TeamKind::Ct
+            };
+        }
+        host.now_ms = 60_000;
+        host.active_i32_args[0] = 2;
+        dispatch_hook(&mut host, HookId::RoundStart, HookPhase::Pre);
+        for s in 0..4 {
+            host.active_i32_args[0] = s;
+            dispatch_hook(&mut host, HookId::PlayerSpawn, HookPhase::Post);
+        }
+        assert!(host.dhud_messages.is_empty() && host.say_texts.is_empty());
+        assert_eq!(host.players[&2].items, ["weapon_knife"]);
+        host.active_i32_args[0] = 2;
+        dispatch_hook(&mut host, HookId::RoundStart, HookPhase::Post);
+        dispatch_hook(&mut host, HookId::FreezeTimeEnd, HookPhase::Post);
+        assert_eq!(host.dhud_messages.len(), 4, "one banner each");
+        assert!(host.hud_messages.is_empty());
+        let kits = [0, 1, 2, 3].map(|slot| {
+            let mine = host.say_texts.iter().filter(|t| t.0 == Some(slot));
+            mine.filter(|t| t.1.contains("Defuse Kit")).count()
+        });
+        assert_eq!(kits.iter().max(), Some(&1), "{kits:?}");
+        let equipped = host.players[&2].items.clone();
+        assert!(equipped.len() > 1, "{equipped:?}");
+
+        // Somebody who joins during the round gets the weapons with the spawn.
+        host.now_ms += 1000;
+        host.players.get_mut(&2).unwrap().items.clear();
+        host.active_i32_args[0] = 2;
+        dispatch_hook(&mut host, HookId::PlayerSpawn, HookPhase::Post);
+        assert_eq!(host.players[&2].items, equipped);
+
+        // Freeze time over later than the banner: it is shown again.
+        host.now_ms += 6000;
+        dispatch_hook(&mut host, HookId::FreezeTimeEnd, HookPhase::Post);
+        assert_eq!(host.dhud_messages.len(), 8);
     }
 }

@@ -709,6 +709,64 @@ pub struct SvcParseContext {
     pub last_incoming_seq: u8,
     /// What `cl_messages` counts.
     pub load: MessageLoad,
+    /// What `net_graph` counts of the update being read.
+    pub update_load: UpdateLoad,
+    /// How much of the message being read are the deltas of players.
+    player_bits: u32,
+}
+
+/// Bytes of one update by kind (hw.dll `0x101a7cb0`). `svc_clientdata` starts it anew.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UpdateLoad {
+    pub client: u16,
+    pub players: u16,
+    pub entities: u16,
+    pub temp_entities: u16,
+    pub sounds: u16,
+    pub events: u16,
+    pub user_messages: u16,
+    pub voice: u16,
+}
+
+impl UpdateLoad {
+    /// Counts a message of `bytes`, its number included; `player_bits` of it are players.
+    fn count(&mut self, op: u8, bytes: u16, player_bits: u32) {
+        let (kind, bytes) = match op {
+            svc::CLIENTDATA => {
+                *self = Self::default();
+                (&mut self.client, bytes)
+            }
+            svc::PACKETENTITIES | svc::DELTAPACKETENTITIES => {
+                let players = (player_bits / 8) as u16;
+                self.players = self.players.wrapping_add(players);
+                (&mut self.entities, bytes.wrapping_sub(players))
+            }
+            svc::TEMP_ENTITY => (&mut self.temp_entities, bytes),
+            svc::SOUND => (&mut self.sounds, bytes),
+            svc::EVENT | svc::EVENT_RELIABLE => (&mut self.events, bytes),
+            // Counted behind its number.
+            svc::VOICEDATA => (&mut self.voice, bytes.wrapping_sub(1)),
+            USERMSG_BASE_ID.. => (&mut self.user_messages, bytes),
+            _ => return,
+        };
+        *kind = kind.wrapping_add(bytes);
+    }
+
+    /// Adds what a further part of the same update held.
+    pub fn add(&mut self, more: &Self) {
+        for (sum, more) in [
+            (&mut self.client, more.client),
+            (&mut self.players, more.players),
+            (&mut self.entities, more.entities),
+            (&mut self.temp_entities, more.temp_entities),
+            (&mut self.sounds, more.sounds),
+            (&mut self.events, more.events),
+            (&mut self.user_messages, more.user_messages),
+            (&mut self.voice, more.voice),
+        ] {
+            *sum = sum.wrapping_add(more);
+        }
+    }
 }
 
 /// Messages and bytes per `svc_*` number; [`MessageLoad::USER`] is all user messages together.
@@ -768,6 +826,7 @@ fn parse_svc_into(
 
     while r.remaining() > 0 {
         let start = r.pos();
+        ctx.player_bits = 0;
         let op = r.read_u8()?;
         let msg = if op >= USERMSG_BASE_ID {
             let desc = ctx
@@ -796,6 +855,8 @@ fn parse_svc_into(
         let entry = &mut ctx.load.0[usize::from(op).min(MessageLoad::USER)];
         entry.0 = entry.0.wrapping_add(1);
         entry.1 = entry.1.wrapping_add((r.pos() - start) as u32);
+        let bytes = (r.pos() - start) as u16;
+        ctx.update_load.count(op, bytes, ctx.player_bits);
         out.push(msg);
     }
 
@@ -1467,7 +1528,11 @@ fn parse_packet_entities(
             schema.zero_record()
         };
 
+        let before = r.current_bit();
         let rec = read_delta(r, schema, &base_rec, ctx.server_time)?;
+        if !custom && (1..=u16::from(ctx.max_clients)).contains(&entnum) {
+            ctx.player_bits += (r.current_bit() - before) as u32;
+        }
         if full {
             ordered_full.push(rec.clone());
         }
@@ -3905,6 +3970,50 @@ mod tests {
         assert_eq!(pe.expected_count, 3);
         assert_eq!(pe.removed, vec![5]);
         assert_eq!(decode_entities(&reg, max_clients, &pe.entities), to);
+    }
+
+    /// Player 3 and entity 40 in one update, behind messages that came before `svc_clientdata`.
+    #[test]
+    fn the_bytes_of_an_update_are_counted_by_kind() {
+        let reg = DeltaRegistry::cs16_default();
+        let mut ctx = SvcParseContext::new();
+        ctx.deltas = reg.clone();
+        ctx.max_clients = 16;
+        let parsed = |ctx: &mut SvcParseContext, w: MsgWriter| {
+            let (_, error) = parse_svc_stream_partial(&w.into_bytes(), ctx);
+            assert!(error.is_none(), "{error:?}");
+            ctx.update_load
+        };
+        let entities = |to: &[GoldSrcEntityState]| {
+            let mut w = MsgWriter::new();
+            let none = BTreeMap::new();
+            write_svc_packetentities_full(&mut w, &reg, 16, &none, to, 1.0);
+            w
+        };
+        let whole = |w: &MsgWriter| w.as_slice().len() as u16;
+
+        let player = normal_ent(3, 100.0, 12);
+        let other = normal_ent(40, 100.0, 12);
+        let alone = entities(std::slice::from_ref(&other));
+        let without = whole(&alone);
+        let load = parsed(&mut ctx, alone);
+        assert_eq!((load.entities, load.players), (without, 0));
+
+        let mut w = MsgWriter::new();
+        let schema = reg.get("clientdata_t").unwrap();
+        write_svc_clientdata(&mut w, schema, None, &GoldSrcClientData::default(), 1.0);
+        let client = whole(&w);
+        let both = entities(&[player, other]);
+        let all = whole(&both);
+        w.write_bytes(both.as_slice());
+        let load = parsed(&mut ctx, w);
+        assert_eq!(load.client, client, "and nothing is left from before");
+        assert_eq!(load.entities + load.players, all);
+        assert!(load.players > 0 && load.players <= all - without);
+
+        let mut more = load;
+        more.add(&load);
+        assert_eq!((more.client, more.players), (2 * client, 2 * load.players));
     }
 
     #[test]

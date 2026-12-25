@@ -2017,66 +2017,55 @@ impl ServerTickClock {
     }
 }
 
-/// Hybrid sleep + yield/spin deadline pacer maintaining 100+ Hz tick rates without `unsafe` FFI
-/// even when the OS sleep granularity is coarse (such as the default 15.625 ms Windows timer).
+/// Waits for the next frame. A system that wakes a sleeper on time is slept on to the deadline,
+/// which costs nothing (HLDS sleeps in steps of a millisecond). With a coarse timer (15.6 ms on an
+/// old Windows) or `-pingboost` the last part of the wait is spun away.
 struct FramePacer {
-    sleep_margin_secs: f64,
-    spin_tail_secs: f64,
-    spin_only: bool,
+    /// How long before the deadline the sleep ends.
+    margin: f64,
 }
 
 impl FramePacer {
     fn probe(clock: &dyn Clock, pingboost: Option<u8>) -> Self {
-        if pingboost == Some(3) {
-            return Self {
-                sleep_margin_secs: f64::INFINITY,
-                spin_tail_secs: 0.0005,
-                spin_only: true,
-            };
-        }
-        // Two back-to-back 1 ms sleeps: the first aligns with an OS tick boundary so the second
-        // deterministically measures the true sleep quantum (15.6 ms on default Windows vs ~1 ms).
-        let mut worst = 0.001_f64;
-        for _ in 0..2 {
-            let t0 = clock.now();
+        // The first sleep only finds the edge of a timer tick; the median ignores a busy moment.
+        let mut late = [0.0_f64; 5];
+        for each in &mut late {
+            let before = clock.now();
             std::thread::sleep(Duration::from_millis(1));
-            worst = worst.max(clock.now() - t0);
+            *each = clock.now() - before - 0.001;
         }
-        let base_margin = if worst > 0.003 {
-            (worst + 0.002).clamp(0.016, 0.020)
-        } else {
-            0.0025
-        };
-        let sleep_margin_secs = match pingboost {
-            Some(2) => (base_margin * 1.5).max(0.004),
-            Some(1) => base_margin.max(0.003),
-            _ => base_margin,
-        };
+        late.sort_by(f64::total_cmp);
         Self {
-            sleep_margin_secs,
-            spin_tail_secs: 0.0005,
-            spin_only: false,
+            margin: Self::margin(late[2], pingboost),
         }
     }
 
-    fn sleep_until(&mut self, clock: &dyn Clock, deadline: f64) {
+    /// The margin on a system that wakes a sleeper `late` seconds after the time asked for.
+    fn margin(late: f64, pingboost: Option<u8>) -> f64 {
+        let coarse = late > 0.002;
+        let base = if coarse {
+            (late + 0.003).clamp(0.016, 0.020)
+        } else {
+            0.0025
+        };
+        match pingboost {
+            Some(3) => f64::INFINITY,
+            Some(2) => (base * 1.5).max(0.004),
+            Some(1) => base.max(0.003),
+            _ if coarse => base,
+            _ => 0.0,
+        }
+    }
+
+    fn sleep_until(&self, clock: &dyn Clock, deadline: f64) {
         loop {
-            let now = clock.now();
-            let remaining = deadline - now;
+            let remaining = deadline - clock.now();
             if remaining <= 0.0 {
                 break;
             }
-            if !self.spin_only && remaining > self.sleep_margin_secs + 0.001 {
-                let sleep_for = remaining - self.sleep_margin_secs;
-                let before = now;
-                std::thread::sleep(Duration::from_secs_f64(sleep_for));
-                let actual = clock.now() - before;
-                let overshoot = actual - sleep_for;
-                if overshoot > 0.0015 {
-                    self.sleep_margin_secs =
-                        self.sleep_margin_secs.max((overshoot + 0.002).min(0.020));
-                }
-            } else if remaining > self.spin_tail_secs {
+            if self.margin == 0.0 || remaining > self.margin + 0.001 {
+                std::thread::sleep(Duration::from_secs_f64(remaining - self.margin));
+            } else if remaining > 0.0005 {
                 std::thread::yield_now();
             } else {
                 std::hint::spin_loop();
@@ -2257,7 +2246,7 @@ fn serve<G: GameDll + 'static>(
     let commands = console_io::spawn_line_reader(std::io::BufReader::new(std::io::stdin()));
     let interrupted = console_io::interrupt_flag();
     let clock = NativeClock::new();
-    let mut pacer = FramePacer::probe(&clock, opts.pingboost);
+    let pacer = FramePacer::probe(&clock, opts.pingboost);
     let start_now = clock.now();
     let mut tick_clock = ServerTickClock::new(start_now, current_ticrate(&server));
     let mut runtime = Phase13Runtime::new(
@@ -4034,7 +4023,7 @@ def on_hang(player, args):
     #[test]
     fn gap_039_hybrid_pacer_maintains_100hz_tickrate_above_windows_64hz_cap() {
         let clock = NativeClock::new();
-        let mut pacer = FramePacer::probe(&clock, None);
+        let pacer = FramePacer::probe(&clock, None);
         let frame_secs = 0.010; // 100 Hz
         let frames = 15;
         let t0 = clock.now();
@@ -4049,6 +4038,16 @@ def on_hang(player, args):
             (8.5..=12.5).contains(&avg_ms),
             "100 Hz pacer averaged {avg_ms:.2} ms/frame (would be ~15.6 ms if capped at 64 Hz)"
         );
+    }
+
+    #[test]
+    fn the_server_sleeps_between_frames_where_the_timer_is_good_enough() {
+        assert_eq!(FramePacer::margin(0.0006, None), 0.0);
+        assert_eq!(FramePacer::margin(0.0006, Some(0)), 0.0);
+        assert_eq!(FramePacer::margin(0.0006, Some(1)), 0.003);
+        assert_eq!(FramePacer::margin(0.0006, Some(2)), 0.004);
+        assert_eq!(FramePacer::margin(0.0006, Some(3)), f64::INFINITY);
+        assert!((0.016..=0.020).contains(&FramePacer::margin(0.0146, None)));
     }
 
     #[test]

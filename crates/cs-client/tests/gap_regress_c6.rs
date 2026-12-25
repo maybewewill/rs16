@@ -1114,7 +1114,16 @@ fn connection_problem_is_drawn_where_retail_draws_it() {
             ..Default::default()
         });
         let mut lines = [(slot, &warning)].into_iter();
-        cs_client::ui::hud::draw_notify_lines(&ctx, &mut lines, &mut runtime, Some(&vfs));
+        let cvars = cs_cvar::CVarRegistry::new_with_defaults();
+        cs_client::ui::overlay::EngineOverlay::default().draw_notify(
+            &ctx,
+            &cvars,
+            0.0,
+            &mut lines,
+            false,
+            &mut runtime,
+            Some(&vfs),
+        );
         let mut out = ctx.end_pass();
         out.textures_delta.clear();
         out.shapes

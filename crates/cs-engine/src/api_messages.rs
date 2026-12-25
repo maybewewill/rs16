@@ -7,7 +7,7 @@ use cs_proto48::bitbuf::MsgWriter;
 use cs_proto48::messages::{
     SND_FL_ATTENUATION, SND_FL_PITCH, SND_FL_SENTENCE, SND_FL_SPAWNING, SND_FL_STOP, SND_FL_VOLUME,
     SoundMsg, svc, write_svc_centerprint, write_svc_lightstyle, write_svc_print, write_svc_sound,
-    write_svc_stufftext, write_svc_temp_entity, write_svc_usermsg,
+    write_svc_stufftext, write_svc_usermsg,
 };
 use cs_proto48::netchan::MAX_MSGLEN;
 use cs_proto48::tempent::TempEntity;
@@ -929,9 +929,8 @@ impl EngineApi<'_> {
     /// `payload` as is, which the caller encodes for that effect. A message over `MAX_MSGLEN`
     /// bytes is dropped.
     pub fn temp_entity(&mut self, dest: MsgDest, te_type: u8, payload: &[u8]) {
-        let mut w = MsgWriter::new();
-        write_svc_temp_entity(&mut w, te_type, payload);
-        self.send(dest, w.as_slice());
+        let message = [&[te_type], payload].concat();
+        self.send_engine_message(dest, svc::TEMP_ENTITY, &message);
     }
 
     /// `svc_weaponanim` to the client of `slot`: the view model plays `sequence` with bodygroup
@@ -941,9 +940,10 @@ impl EngineApi<'_> {
     /// `cl_lw` predicts its own animations and is not sent them) is the game's, see
     /// [`client_lw`](Self::client_lw). A slot that is out of range or free gets nothing.
     pub fn weapon_anim(&mut self, slot: u8, sequence: i32, body: i32) {
-        self.send(
+        self.send_engine_message(
             MsgDest::One(slot),
-            &[svc::WEAPONANIM, sequence as u8, body as u8],
+            svc::WEAPONANIM,
+            &[sequence as u8, body as u8],
         );
     }
 
@@ -1211,5 +1211,71 @@ mod tests {
         assert!(!eng.send_mod_usermsg(MsgDest::All, "CsModEvent", &[0; 256]));
         assert!(outbox.reliable[0].as_slice().is_empty());
         assert_eq!(outbox.reliable[1].as_slice(), &[msg_id, 2, b'o', b'k']);
+    }
+
+    /// Moves sparks, keeps tracers from everybody and lets the rest pass.
+    struct Effects;
+
+    impl UserMsgInterceptor for Effects {
+        fn on_usermsg(
+            &mut self,
+            _: &mut EngineApi<'_>,
+            _: MsgDest,
+            _: &CsUserMsg,
+        ) -> UserMsgIntercept {
+            UserMsgIntercept::Pass
+        }
+
+        fn on_raw_usermsg(
+            &mut self,
+            _: &mut EngineApi<'_>,
+            _: MsgDest,
+            name: &str,
+            payload: &[u8],
+        ) -> UserMsgIntercept {
+            match (name, payload[0]) {
+                ("23", 9) => UserMsgIntercept::ReplacePayload(vec![9, 1, 0, 2, 0, 3, 0]),
+                ("23", 6) => UserMsgIntercept::Block,
+                _ => UserMsgIntercept::Pass,
+            }
+        }
+    }
+
+    #[test]
+    fn an_interceptor_sees_the_effects_of_the_game() {
+        let map = ServerMap::stub("de_test");
+        let mut world = WorldLinks::new(map.world_bounds());
+        let mut edicts = EdictPool::new(1, DEFAULT_MAX_EDICTS);
+        let mut precache = PrecacheTables::new(&map.path, map.submodel_count);
+        let mut cvars = CVarRegistry::new_empty();
+        let usermsgs = UserMsgRegistry::cs16_default();
+        let mut outbox = Outbox::new(1);
+        let mut clients = vec![ClientView::default()];
+        clients[0].state = ClientState::Active;
+        let mut eng = EngineApi::new(
+            &mut edicts,
+            &mut precache,
+            &mut cvars,
+            &usermsgs,
+            &map,
+            &mut world,
+            1.0,
+            0.0,
+            &mut outbox,
+            &mut clients,
+        );
+        eng.set_usermsg_interceptor(Some(Box::new(Effects)));
+        let (a, b) = (Vec3::ZERO, Vec3::splat(8.0));
+        eng.send_temp_entity(MsgDest::One(0), &cs_proto48::tempent::sparks(b));
+        eng.send_temp_entity(MsgDest::One(0), &cs_proto48::tempent::tracer(a, b));
+        eng.send_temp_entity(MsgDest::One(0), &cs_proto48::tempent::kill_beam(5));
+        eng.weapon_anim(0, 3, 1);
+        assert!(eng.has_usermsg_interceptor());
+        let want = [
+            vec![23, 9, 1, 0, 2, 0, 3, 0],
+            vec![23, 99, 5, 0],
+            vec![35, 3, 1],
+        ];
+        assert_eq!(outbox.reliable[0].as_slice(), want.concat());
     }
 }

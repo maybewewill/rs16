@@ -51,10 +51,7 @@ use cs_client::ui::vgui2::{
     VguiEvent, VguiRuntime, client_ui_viewport, install_marlett_into_egui,
     install_scheme_fonts_into_egui, paint_html_doc_vgui, parse_html_doc,
 };
-use cs_client::ui::{
-    CrosshairInputs, CrosshairState, FrameTelemetry, draw_crosshair, draw_crosshair_vgui,
-    draw_net_graph,
-};
+use cs_client::ui::{CrosshairInputs, CrosshairState, draw_crosshair, draw_crosshair_vgui};
 use cs_clientcore::HudState;
 use cs_clientcore::hud::DeathNotice;
 use cs_clientcore::screen_text::ScreenText;
@@ -514,9 +511,8 @@ fn ui_hud_radar_and_nvg_overlay_renders_teammates_and_radartype() {
 }
 
 #[test]
-fn ui_hud_killfeed_chat_radio_netgraph_respects_con_color_and_saytext() {
+fn ui_hud_killfeed_chat_radio_respects_con_color_and_saytext() {
     let mut cvars = CVarRegistry::new_with_defaults();
-    cvars.set("net_graph", "1");
     cvars.set("hud_saytext_internal", "1");
     cvars.set("con_color", "100 220 120");
     let mut extras = HudExtrasContext::default();
@@ -555,22 +551,6 @@ fn ui_hud_killfeed_chat_radio_netgraph_respects_con_color_and_saytext() {
             yaw_deg: 0.0,
         };
         draw_cs16_hud_with_extras(ctx, None, &hv, &extras);
-        draw_net_graph(
-            ctx,
-            &cvars,
-            &FrameTelemetry {
-                fps: 100.0,
-                frame_ms: 10.0,
-                map_name: "de_dust2",
-                pos: [0.0; 3],
-                yaw_deg: 0.0,
-                pitch_deg: 0.0,
-                speed: 250.0,
-                draw_calls: 42,
-                triangles: 12000,
-            },
-            palette(),
-        );
     });
     assert!(out > 0);
 }
@@ -2175,27 +2155,15 @@ fn screen5_hud_saytext_and_pickup_history_with_retail_weapon_cards() {
 }
 
 #[test]
-fn cl_showfps_and_con_notifytime_overlay_and_crosshair_toggle() {
+fn crosshair_0_draws_no_crosshair() {
     let mut cvars = CVarRegistry::new_with_defaults();
-    cvars.set("cl_showfps", "1");
-    cvars.set("con_notifytime", "4");
     cvars.set("crosshair", "0");
-    let notify = vec![("hello notify".to_string(), 1.0)];
-
-    let prims = run_egui_frame(|ctx| {
-        cs_client::ui::draw_top_left_console_overlays(ctx, &cvars, 99.7, &notify, 2.0, false);
-    });
-    assert!(
-        prims > 0,
-        "cl_showfps 1 + notify lines should draw primitives"
-    );
-
     let mut ch = CrosshairState::default();
     let ch_inputs = CrosshairInputs::default();
     let ch_prims = run_egui_frame(|ctx| {
         draw_crosshair_vgui(ctx, &cvars, &mut ch, &ch_inputs);
     });
-    assert_eq!(ch_prims, 0, "crosshair 0 must suppress crosshair drawing");
+    assert_eq!(ch_prims, 0);
 }
 
 #[test]

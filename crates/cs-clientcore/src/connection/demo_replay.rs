@@ -75,7 +75,7 @@ fn feed(conn: &mut Replay, now: f64, packet: &DemoNetMsgFrame, first: bool) {
         conn.frames.start_message(packet.incoming_sequence as u32);
     }
     assert!(
-        !conn.process_stream(now, &packet.msg),
+        !conn.process_stream(now, &packet.msg, packet.msg.len()),
         "packet {} parses to its end",
         packet.incoming_sequence
     );

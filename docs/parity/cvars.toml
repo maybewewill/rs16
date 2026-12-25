@@ -280,13 +280,13 @@ evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, 
 
 [[item]]
 id = "net_graph"
-status = "implemented"
-evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
+status = "tested"
+evidence = "crates/cs-client/src/ui/net_graph.rs::every_update_and_command_has_its_column, the_numbers_stand_over_the_graph"
 
 [[item]]
 id = "net_graphpos"
-status = "implemented"
-evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
+status = "tested"
+evidence = "crates/cs-client/src/ui/net_graph.rs::the_place_follows_the_cvars_and_the_screen"
 
 [[item]]
 id = "r_drawviewmodel"
@@ -1216,7 +1216,7 @@ evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, 
 [[item]]
 id = "cl_showfps"
 status = "tested"
-evidence = "crates/cs-client/tests/phase10_ui.rs::cl_showfps_and_con_notifytime_overlay_and_crosshair_toggle"
+evidence = "crates/cs-client/src/ui/overlay.rs::the_frame_rate_is_white_and_eased"
 
 [[item]]
 id = "cl_showpacketloss"
@@ -1306,7 +1306,7 @@ evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, 
 [[item]]
 id = "con_color"
 status = "tested"
-evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/console.rs; crates/cs-client/src/ui/hud.rs; crates/cs-client/tests/phase10_ui.rs::ui_hud_killfeed_chat_radio_netgraph_respects_con_color_and_saytext"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/console.rs; crates/cs-client/src/ui/hud.rs; crates/cs-client/tests/phase10_ui.rs::ui_hud_killfeed_chat_radio_respects_con_color_and_saytext"
 
 [[item]]
 id = "con_fontnum"
@@ -1341,7 +1341,7 @@ evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, 
 [[item]]
 id = "con_notifytime"
 status = "tested"
-evidence = "crates/cs-client/tests/phase10_ui.rs::cl_showfps_and_con_notifytime_overlay_and_crosshair_toggle"
+evidence = "crates/cs-client/src/ui/overlay.rs::the_last_print_stands_over_the_game_with_developer"
 
 [[item]]
 id = "connect"
@@ -1356,7 +1356,7 @@ evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, 
 [[item]]
 id = "crosshair"
 status = "tested"
-evidence = "crates/cs-client/tests/phase10_ui.rs::cl_showfps_and_con_notifytime_overlay_and_crosshair_toggle"
+evidence = "crates/cs-client/tests/phase10_ui.rs::crosshair_0_draws_no_crosshair"
 
 [[item]]
 id = "cvarlist"
@@ -1620,8 +1620,8 @@ evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, 
 
 [[item]]
 id = "graphheight"
-status = "implemented"
-evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
+status = "tested"
+evidence = "crates/cs-client/src/ui/net_graph.rs::the_second_graph_stacks_what_an_update_is_made_of"
 
 [[item]]
 id = "heartbeat"
@@ -1701,7 +1701,7 @@ evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, 
 [[item]]
 id = "hud_saytext_internal"
 status = "tested"
-evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/hud.rs; crates/cs-client/tests/phase10_ui.rs::ui_hud_killfeed_chat_radio_netgraph_respects_con_color_and_saytext"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/ui/hud.rs; crates/cs-client/tests/phase10_ui.rs::ui_hud_killfeed_chat_radio_respects_con_color_and_saytext"
 
 [[item]]
 id = "hud_scale"
@@ -2124,24 +2124,14 @@ status = "tested"
 evidence = "crates/cs-game/tests/weapon_core.rs::mp_infinite_ammo_1_and_2_and_timeleft_fragsleft"
 
 [[item]]
-id = "net_graphheight"
-status = "implemented"
-evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
-
-[[item]]
-id = "net_graphsolid"
-status = "implemented"
-evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
-
-[[item]]
 id = "net_graphwidth"
-status = "implemented"
-evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
+status = "tested"
+evidence = "crates/cs-client/src/ui/net_graph.rs::the_place_follows_the_cvars_and_the_screen"
 
 [[item]]
 id = "net_scale"
-status = "implemented"
-evidence = "xtask/tests/registry_sync.rs::every_registered_cvar_is_in_registry, every_cvars_toml_entry_is_registered_as_cvar_or_command; crates/cs-cvar/src/{defaults.rs, lib.rs}"
+status = "tested"
+evidence = "crates/cs-client/src/ui/net_graph.rs::the_second_graph_stacks_what_an_update_is_made_of"
 
 [[item]]
 id = "net_speeds"

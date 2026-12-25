@@ -58,6 +58,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   small second picture, and `spec_menu 1` alone no longer opens the menu.
 - A command nobody knows does nothing without a server, as there, and the console says who accepted
   a connection.
+- `net_graph`, `cl_showfps` and the text of `developer 1` over the game look like the original's.
+  The graph has its places, colours, numbers and rows for the bytes of every kind of message; loss
+  and choke stand in `net_graph 3` only. Its height is the original's `graphheight`;
+  `net_graphheight` and `net_graphsolid` are gone. The frame rate is white. `developer 1` shows the
+  last thing printed, not the last lines, and texts for developers are yellow in the console.
+- The client tells the server the share of lost updates like the original: what came before the
+  first update of a map counts as lost.
+- The Retakes plugin equips everybody once at a round start instead of twice, so the line about the defuse kit and the
+  weapon pictures at the right come once, and its banner is one text instead of two.
+- The dedicated server sleeps between its frames instead of waiting in a busy loop, which cost a third of a processor core
+  with nobody on it. `-pingboost 1` to `3` still trade processor time for the exact moment.
+- Six players of one address can join at the same time, and the next gets no answer and asks again, as on `hlds.exe`. The
+  sixth used to be refused with "Invalid connection.".
+- The admin menu and the map vote offer `de_dust` instead of `de_mirage`, which the game does not have.
+- Message hooks and events of AMX Mod X plugins (`register_message(SVC_TEMPENTITY, ...)`, `register_event("23", ...)`) see
+  the effects, weapon animations and room sounds the game itself sends, and can change or stop them. Plugins for coloured
+  smoke, other explosions or no blood need that.
 - Options opens with the cursor in the box of the player's name, `0` leaves a team or class menu open that has no Cancel button, buttons that cannot be pressed have sunken text, and the windows of the game menu use the original's icons.
 - Every message window a server sends opens (`/top15` of a plugin), not only the first, and holds 1535 characters like the original's. What was said before the HUD starts is gone, as there.
 - A mod the player allows late starts with what the server has already told it.

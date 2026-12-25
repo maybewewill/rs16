@@ -1343,9 +1343,9 @@ impl AmxxNativeDispatch<'_, '_> {
             let text = format!("Could not find function \"{callback}\"");
             return Err(AmxError::Native(text));
         }
-        // Of the engine's own messages the game here shows the hooks this one.
-        let intermission = i32::from(cs_proto48::messages::svc::INTERMISSION);
-        if msg_id < i32::from(cs_proto48::usermsg::USERMSG_BASE_ID) && msg_id != intermission {
+        let shown =
+            u8::try_from(msg_id).is_ok_and(|n| crate::messages::ENGINE_MESSAGES.contains(&n));
+        if msg_id < i32::from(cs_proto48::usermsg::USERMSG_BASE_ID) && !shown {
             warn!(msg_id, callback = %callback, "register_message: hooks never see this message");
         }
         if self.state.next_msg_handle <= 0 {

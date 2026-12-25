@@ -267,8 +267,13 @@ impl DeathNotice {
         self
     }
 
-    /// What the console says about it (client.dll `0x10048270`).
-    pub fn console_text(&self) -> String {
+    /// What the console gets of it (client.dll `0x10048270`): the line end is a print of its own.
+    pub fn console_prints(&self) -> [String; 2] {
+        let text = self.console_text();
+        [text.trim_end_matches('\n').to_string(), "\n".to_string()]
+    }
+
+    fn console_text(&self) -> String {
         let killer = self.killer_name.as_deref().unwrap_or_default();
         let victim = self.victim_name.as_deref().unwrap_or_default();
         let weapon = self.weapon.as_str();

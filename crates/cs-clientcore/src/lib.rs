@@ -54,10 +54,7 @@ pub use events::{
 pub use frames::{ClientClock, ClientFrames, DeltaRefusal, Frame, FrameOutcome, FrameRing};
 pub use hud::{ClientEffects, HudClientData, HudState};
 pub use interp::{EmitInputs, EmitResult, EntityKind, InterpSettings, VisibleEntity};
-pub use net_graph::{
-    IncomingTimingSample, NET_TIMINGS, NET_TIMINGS_MASK, NetGraphTelemetry, OutgoingTimingSample,
-    PacketSampleStatus,
-};
+pub use net_graph::{CommandSample, NetGraphTelemetry, UPDATE_BACKUP, UpdateSample};
 pub use precache::{PrecacheEntry, PrecacheTables};
 pub use predict::{
     CrosshairBody, LocalState, PlayerPose, PredictInputs, PredictSettings, PredictedSound,

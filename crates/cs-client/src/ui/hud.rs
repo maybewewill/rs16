@@ -1638,11 +1638,60 @@ fn weapon_list_left(screen: Rect) -> f32 {
     screen.left() + if screen.width() >= 640.0 { 138.0 } else { 70.0 }
 }
 
-struct HudFontCtx<'a> {
+pub(super) struct HudFontCtx<'a> {
     runtime: &'a mut VguiRuntime,
     vfs: Option<&'a Vfs>,
     tracker_fonts: SchemeFontSet,
     screen_h: u32,
+}
+
+impl<'a> HudFontCtx<'a> {
+    pub(super) fn new(
+        ctx: &egui::Context,
+        runtime: &'a mut VguiRuntime,
+        vfs: Option<&'a Vfs>,
+    ) -> Self {
+        Self {
+            tracker_fonts: runtime.tracker_scheme.fonts.clone(),
+            runtime,
+            vfs,
+            screen_h: ctx.content_rect().height().round().max(480.0) as u32,
+        }
+    }
+}
+
+/// The HUD and the texts of the engine that lie under every window.
+pub(super) fn hud_layer() -> egui::LayerId {
+    egui::LayerId::new(
+        egui::Order::Background,
+        egui::Id::unique("cs16_authentic_hud"),
+    )
+}
+
+/// Where no font of the game is there.
+const ENGINE_TEXT_FALLBACK: f32 = 14.0;
+
+/// The size of `text` in the font of the engine's own texts.
+pub(super) fn hud_measure_engine_text(
+    ctx: &egui::Context,
+    font_ctx: &mut Option<HudFontCtx<'_>>,
+    text: &str,
+) -> Vec2 {
+    hud_measure_font(ctx, font_ctx, "EngineFont", text, ENGINE_TEXT_FALLBACK)
+}
+
+/// A text of the engine with its upper left corner at `at`.
+pub(super) fn hud_paint_engine_text(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    font_ctx: &mut Option<HudFontCtx<'_>>,
+    at: Pos2,
+    text: &str,
+    color: Color32,
+) {
+    let anchor = egui::Align2::LEFT_TOP;
+    let fallback = ENGINE_TEXT_FALLBACK;
+    hud_paint_text(ctx, painter, font_ctx, anchor, at, text, fallback, color);
 }
 
 pub fn draw_cs16_hud(ctx: &egui::Context, sprites: Option<&HudSprites>, hud: &HudView<'_>) {
@@ -1667,65 +1716,8 @@ pub fn draw_cs16_hud_with_runtime(
     runtime: &mut VguiRuntime,
     vfs: Option<&Vfs>,
 ) {
-    let screen_h = ctx.content_rect().height().round().max(480.0) as u32;
-    let tracker_fonts = runtime.tracker_scheme.fonts.clone();
-    draw_cs16_hud_impl(
-        ctx,
-        sprites,
-        hud,
-        extras,
-        Some(HudFontCtx {
-            runtime,
-            vfs,
-            tracker_fonts,
-            screen_h,
-        }),
-    );
-}
-
-/// The lines of `Con_NPrintf` (`Con_DrawNotify`, hw.dll `0x101bba50`): each ends 10 pixels from
-/// the right edge, slot `n` is `n` font heights below 20; none in the lowest 20 pixels. The shadow
-/// belongs to the font.
-pub fn draw_notify_lines(
-    ctx: &egui::Context,
-    lines: &mut dyn Iterator<Item = (usize, &cs_clientcore::NotifyLine)>,
-    runtime: &mut VguiRuntime,
-    vfs: Option<&Vfs>,
-) {
-    const FONT: &str = "EngineFont";
-    const FALLBACK: f32 = 14.0;
-    let screen = ctx.content_rect();
-    let painter = ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Foreground,
-        egui::Id::unique("cs16_con_nprintf"),
-    ));
-    let tracker_fonts = runtime.tracker_scheme.fonts.clone();
-    let mut font_ctx = Some(HudFontCtx {
-        runtime,
-        vfs,
-        tracker_fonts,
-        screen_h: screen.height().round().max(480.0) as u32,
-    });
-    for (slot, line) in lines {
-        let size = hud_measure_font(ctx, &mut font_ctx, FONT, &line.text, FALLBACK);
-        let y = 20.0 + slot as f32 * size.y;
-        if y > screen.height() - 20.0 {
-            continue;
-        }
-        let at = screen.min + Vec2::new((screen.width() - size.x - 10.0).trunc(), y);
-        let [r, g, b] = line.color.map(|c| (c * 255.0) as u8);
-        hud_paint_font(
-            ctx,
-            &painter,
-            &mut font_ctx,
-            FONT,
-            egui::Align2::LEFT_TOP,
-            at,
-            &line.text,
-            FALLBACK,
-            Color32::from_rgb(r, g, b),
-        );
-    }
+    let font = HudFontCtx::new(ctx, runtime, vfs);
+    draw_cs16_hud_impl(ctx, sprites, hud, extras, Some(font));
 }
 
 /// The box of `scr_connectmsg` (hw.dll `0x1024cec0`). The original draws it before the world, which
@@ -1736,23 +1728,15 @@ pub fn draw_connect_message(
     runtime: &mut VguiRuntime,
     vfs: Option<&Vfs>,
 ) {
-    const FONT: &str = "EngineFont";
-    const FALLBACK: f32 = 14.0;
     if cvars.get_f32("r_norefresh") == 0.0 {
         return;
     }
     let lines =
         ["scr_connectmsg", "scr_connectmsg1", "scr_connectmsg2"].map(|name| cvars.get_str(name));
     let screen = ctx.content_rect();
-    let tracker_fonts = runtime.tracker_scheme.fonts.clone();
-    let mut font_ctx = Some(HudFontCtx {
-        runtime,
-        vfs,
-        tracker_fonts,
-        screen_h: screen.height().round().max(480.0) as u32,
-    });
+    let mut font_ctx = Some(HudFontCtx::new(ctx, runtime, vfs));
     let shown = crate::ui::screen_text::connect_box(lines, screen, |text| {
-        hud_measure_font(ctx, &mut font_ctx, FONT, text, FALLBACK).x
+        hud_measure_engine_text(ctx, &mut font_ctx, text).x
     });
     let Some(shown) = shown else { return };
     let painter = ctx.layer_painter(egui::LayerId::new(
@@ -1770,10 +1754,7 @@ fn draw_cs16_hud_impl(
     mut font_ctx: Option<HudFontCtx<'_>>,
 ) {
     let screen = ctx.content_rect();
-    let painter = ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Background,
-        egui::Id::unique("cs16_authentic_hud"),
-    ));
+    let painter = ctx.layer_painter(hud_layer());
     let state = hud.hud;
     let hud_color = extras.hud_color.chosen(extras.local_team);
     let amber = hud_color.unwrap_or(AMBER);

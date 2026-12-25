@@ -62,7 +62,7 @@ evidence = "crates/cs-client/tests/phase10_ui.rs::ui_hud_radar_and_nvg_overlay_r
 [[item]]
 id = "ui_hud_killfeed_chat_radio_netgraph"
 status = "verified"
-evidence = "crates/cs-client/tests/phase10_ui.rs::ui_hud_killfeed_chat_radio_netgraph_respects_con_color_and_saytext; crates/cs-client/src/ui/hud.rs::tests::deathnotice_expires_and_respects_zero_cvar; crates/cs-client/src/app.rs::tests::hud_feeds_expire_respects_zero_deathnotice; CHudSayText + 1280x800 capture comparison"
+evidence = "crates/cs-client/tests/phase10_ui.rs::ui_hud_killfeed_chat_radio_respects_con_color_and_saytext; crates/cs-client/src/ui/net_graph.rs::the_numbers_stand_over_the_graph; crates/cs-client/src/ui/hud.rs::tests::deathnotice_expires_and_respects_zero_cvar; crates/cs-client/src/app.rs::tests::hud_feeds_expire_respects_zero_deathnotice; CHudSayText + 1280x800 capture comparison"
 
 [[item]]
 id = "ui_vgui2_res_layout_interpreter"

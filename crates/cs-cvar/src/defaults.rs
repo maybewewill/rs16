@@ -2144,13 +2144,6 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         CVarFlags::NONE,
         "Interpolation period mirror",
     );
-    reg.register("net_graphheight", "64", arch, "net_graph height in pixels");
-    reg.register(
-        "net_graphsolid",
-        "1",
-        arch,
-        "Fill net_graph latency bars solid (0 or 1)",
-    );
     reg.register(
         "net_graphwidth",
         "150",

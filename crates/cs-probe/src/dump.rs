@@ -370,7 +370,10 @@ fn clc_line(msg: &ClcMessage, time: f64, record: usize) -> DumpLine {
     let new = |kind: &str| DumpLine::new(time, Direction::Sent, record, kind);
     match msg {
         ClcMessage::Move {
-            num_backup, cmds, ..
+            packet_loss,
+            num_backup,
+            cmds,
+            ..
         } => {
             let mut line = new("clc_move").field(
                 "cmds",
@@ -385,6 +388,7 @@ fn clc_line(msg: &ClcMessage, time: f64, record: usize) -> DumpLine {
                     .field("impulse", newest.impulse.to_string())
                     .field("weaponselect", newest.weaponselect.to_string());
             }
+            line = line.field("loss", packet_loss.to_string());
             line.per_update = true;
             line
         }

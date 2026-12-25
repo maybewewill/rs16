@@ -1,413 +1,243 @@
-//! Rolling NetChan telemetry ring buffer (`NET_TIMINGS = 256`) for GoldSrc `net_graph 1/2/3`.
-//!
-//! Ported from Xash3D FWGS (GPL-3.0-or-later; read 2026-11-25):
-//! - `engine/client/cl_netgraph.c` (`NET_TIMINGS`, `NetGraph_GetFrameData`, `LATENCY_AVG_FRAC`,
-//!   `PACKETLOSS_AVG_FRAC`, `PACKETCHOKE_AVG_FRAC`, `NUM_LATENCY_SAMPLES`)
-//! - `engine/client/parse/cl_parse.c` (`CL_ParseClientData` latency & drop tracking, `svc_choke`)
-//! - `engine/common/net_chan.c` (`Netchan_UpdateFlow`)
+//! What the engine keeps for `net_graph` (hw.dll): the last updates (`cl.frames`), the last commands
+//! (`cl.commands`) and the flow in both directions (`Netchan_UpdateFlow`).
 
-use std::collections::VecDeque;
+use cs_proto48::messages::UpdateLoad;
 
-/// Number of entries in the `net_graph` timing ring buffers (`cl_netgraph.c`).
-pub const NET_TIMINGS: usize = 256;
-pub const NET_TIMINGS_MASK: usize = NET_TIMINGS - 1;
+/// So many updates and commands are remembered.
+pub const UPDATE_BACKUP: u32 = 64;
 
-/// `MULTIPLAYER_BACKUP` (`netchan.h` / `frames.rs`): window over which loss and choke % are computed.
-const UPDATE_BACKUP: u32 = 64;
-
-/// Smoothing fractions from `engine/client/cl_netgraph.c` (read 2026-11-25).
-pub const PACKETLOSS_AVG_FRAC: f32 = 0.5;
-pub const PACKETCHOKE_AVG_FRAC: f32 = 0.5;
-pub const NUM_LATENCY_SAMPLES: u32 = 8;
-
-/// Classification of an incoming frame slot in `NetGraphTelemetry`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum PacketSampleStatus {
-    #[default]
-    Empty,
-    Valid,
-    Dropped,
-    InvalidDelta,
-    Skipped,
-}
-
-/// Telemetry for one incoming `NetChan` sequence slot (`sequence & NET_TIMINGS_MASK`).
+/// One update of the server, under its number in the channel.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct IncomingTimingSample {
-    pub sequence: u32,
-    pub status: PacketSampleStatus,
+pub struct UpdateSample {
+    /// It brought no entities, or some that could not be used.
+    pub refused: bool,
+    /// It never came.
+    pub lost: bool,
+    /// The server had held updates back before it.
     pub choked: bool,
-    pub latency_sec: f32,
-    pub bytes: u32,
-    pub received_at: f64,
+    /// Seconds from the command it answers to its arrival.
+    pub latency: f64,
+    pub load: UpdateLoad,
+    /// The whole packet.
+    pub bytes: u16,
 }
 
-/// Telemetry for one outgoing `NetChan` sequence slot (`sequence & NET_TIMINGS_MASK`).
+/// One command, under its number in the channel.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct OutgoingTimingSample {
-    pub sequence: u32,
+pub struct CommandSample {
     pub sent_at: f64,
+    /// How far the picture had gone from one update to the next: over 1 it guessed.
+    pub lerp: f32,
+    /// It waited for a later packet.
+    pub held: bool,
+    /// `clc_move` and `clc_delta`, 0 when it was held.
     pub bytes: u32,
-    pub sent: bool,
-    pub cmd_lerp: f32,
-    pub lerp_msec: i16,
 }
 
-/// Rolling `NET_TIMINGS = 256` NetChan telemetry maintained by `Connection`.
+/// `flow_t` of one direction.
+#[derive(Debug, Clone, Default)]
+struct Flow {
+    /// When a packet passed and how large it was.
+    packets: [(f64, u32); 32],
+    next: usize,
+    counted_at: f64,
+    average: f32,
+}
+
+impl Flow {
+    /// The size of a packet's IP and UDP headers.
+    const HEADERS: usize = 28;
+
+    fn add(&mut self, bytes: usize, now: f64) {
+        self.packets[self.next % 32] = (now, (bytes + Self::HEADERS) as u32);
+        self.next = self.next.wrapping_add(1);
+    }
+
+    /// Kilobytes a second over fifteen packets, eased (hw.dll `0x101dd3f0`).
+    fn count(&mut self, now: f64) {
+        if now - self.counted_at < 0.1 {
+            return;
+        }
+        self.counted_at = now + 0.1;
+        let packet = |back: usize| self.packets[self.next.wrapping_sub(back) % 32];
+        let bytes: u32 = (2..17).map(|back| packet(back).1).sum();
+        let seconds: f64 = (2..17)
+            .map(|back| packet(back - 1).0 - packet(back).0)
+            .sum();
+        let rate = if seconds == 0.0 {
+            0.0
+        } else {
+            (f64::from(bytes) / seconds) as f32 / 1024.0
+        };
+        self.average = (f64::from(self.average) * (2.0 / 3.0) + f64::from(rate) / 3.0) as f32;
+    }
+}
+
+/// The numbers behind `net_graph`, kept by the connection.
 #[derive(Debug, Clone)]
 pub struct NetGraphTelemetry {
-    incoming: [IncomingTimingSample; NET_TIMINGS],
-    outgoing: [OutgoingTimingSample; NET_TIMINGS],
-    in_window: VecDeque<(f64, usize)>,
-    out_window: VecDeque<(f64, usize)>,
-    latest_incoming_seq: u32,
-    latest_outgoing_seq: u32,
-    has_incoming: bool,
-    last_in_bytes: u32,
-    last_out_bytes: u32,
-    ping_ms: f32,
-    loss_percent: f32,
-    choke_percent: f32,
-    lerp_msec: i16,
-    updaterate: f32,
-    cmdrate: f32,
-    max_msg_bytes: u32,
-    total_dropped: u64,
-    total_choked: u64,
-    total_invalid_delta: u64,
+    updates: [UpdateSample; UPDATE_BACKUP as usize],
+    commands: [CommandSample; UPDATE_BACKUP as usize],
+    incoming: u32,
+    outgoing: u32,
+    /// The last update that described the player.
+    described: u32,
+    flow_in: Flow,
+    flow_out: Flow,
 }
 
 impl Default for NetGraphTelemetry {
     fn default() -> Self {
-        Self::new()
+        Self {
+            updates: [UpdateSample::default(); UPDATE_BACKUP as usize],
+            commands: [CommandSample::default(); UPDATE_BACKUP as usize],
+            incoming: 0,
+            outgoing: 0,
+            described: 0,
+            flow_in: Flow::default(),
+            flow_out: Flow::default(),
+        }
     }
 }
 
 impl NetGraphTelemetry {
-    pub fn new() -> Self {
-        Self {
-            incoming: [IncomingTimingSample::default(); NET_TIMINGS],
-            outgoing: [OutgoingTimingSample::default(); NET_TIMINGS],
-            in_window: VecDeque::new(),
-            out_window: VecDeque::new(),
-            latest_incoming_seq: 0,
-            latest_outgoing_seq: 0,
-            has_incoming: false,
-            last_in_bytes: 0,
-            last_out_bytes: 0,
-            ping_ms: 0.0,
-            loss_percent: 0.0,
-            choke_percent: 0.0,
-            lerp_msec: 0,
-            updaterate: 60.0,
-            cmdrate: 60.0,
-            max_msg_bytes: 0,
-            total_dropped: 0,
-            total_choked: 0,
-            total_invalid_delta: 0,
-        }
+    /// The number of the newest update.
+    pub fn incoming(&self) -> u32 {
+        self.incoming
     }
 
-    pub fn reset(&mut self) {
-        *self = Self::new();
+    /// The number the next command gets.
+    pub fn outgoing(&self) -> u32 {
+        self.outgoing
     }
 
-    /// Prune 1-second rolling traffic windows at `now`.
-    pub fn prune_windows(&mut self, now: f64) {
-        while self.in_window.front().is_some_and(|&(t, _)| t <= now - 1.0) {
-            self.in_window.pop_front();
-        }
-        while self
-            .out_window
-            .front()
-            .is_some_and(|&(t, _)| t <= now - 1.0)
-        {
-            self.out_window.pop_front();
+    /// The update of that number, or the one 64 before it.
+    pub fn update(&self, sequence: u32) -> &UpdateSample {
+        &self.updates[(sequence % UPDATE_BACKUP) as usize]
+    }
+
+    /// The command of that number, or the one 64 before it.
+    pub fn command(&self, sequence: u32) -> &CommandSample {
+        &self.commands[(sequence % UPDATE_BACKUP) as usize]
+    }
+
+    fn update_mut(&mut self, sequence: u32) -> &mut UpdateSample {
+        &mut self.updates[(sequence % UPDATE_BACKUP) as usize]
+    }
+
+    /// Kilobytes a second from the server.
+    pub fn in_rate(&self) -> f32 {
+        self.flow_in.average
+    }
+
+    /// Kilobytes a second to the server.
+    pub fn out_rate(&self) -> f32 {
+        self.flow_out.average
+    }
+
+    /// Milliseconds the server took to answer, over the last eight updates.
+    pub fn ping_ms(&self) -> f32 {
+        let answered = (0..8)
+            .map(|back| self.update(self.incoming.wrapping_sub(back)))
+            .filter(|u| !u.refused && !u.lost);
+        let (count, sum) = answered.fold((0, 0.0), |(n, sum), u| (n + 1, sum + u.latency));
+        if count == 0 {
+            0.0
+        } else {
+            (sum * 1000.0 / f64::from(count)) as f32
         }
     }
 
     /// The percentage lost of the last 64 updates (`clc_move` tells the server; hw.dll
     /// `0x101a3a40`), cut to a whole number.
     pub fn recent_loss(&self) -> u8 {
-        let lost = (0..64u32)
-            .filter_map(|back| self.latest_incoming_seq.checked_sub(back))
-            .filter(|&seq| {
-                let sample = &self.incoming[seq as usize & NET_TIMINGS_MASK];
-                sample.sequence == seq && sample.status == PacketSampleStatus::Dropped
-            })
-            .count();
-        (lost * 100 / 64) as u8
+        let lost = self.updates.iter().filter(|u| u.lost).count();
+        (lost * 100 / UPDATE_BACKUP as usize) as u8
     }
 
-    /// Record a newly accepted incoming `NetChan` packet (`CL_ReadNetMessage` / `CL_ParseClientData`).
-    pub fn record_incoming(
-        &mut self,
-        sequence: u32,
-        prev_sequence: u32,
-        sequence_ack: u32,
-        bytes: usize,
-        now: f64,
-        updaterate: f32,
-    ) {
-        if updaterate.is_finite() && updaterate > 0.0 {
-            self.updaterate = updaterate;
+    /// A packet of the server came.
+    pub fn packet_in(&mut self, bytes: usize, now: f64) {
+        self.flow_in.add(bytes, now);
+        self.count_flows(now);
+    }
+
+    /// A packet went to the server.
+    pub fn packet_out(&mut self, bytes: usize, now: f64) {
+        self.flow_out.add(bytes, now);
+        self.count_flows(now);
+    }
+
+    fn count_flows(&mut self, now: f64) {
+        self.flow_out.count(now);
+        self.flow_in.count(now);
+    }
+
+    /// The messages of update `sequence` are about to be read (`CL_ParseServerMessage`, hw.dll
+    /// `0x101a7cb0`). In a game it counts as refused until its entities were taken.
+    pub fn begin_update(&mut self, sequence: u32, in_game: bool) {
+        self.incoming = sequence;
+        let update = self.update_mut(sequence);
+        if in_game {
+            update.refused = true;
+            update.choked = false;
+        } else {
+            *update = UpdateSample::default();
         }
+    }
 
-        // Mark any sequence gap as dropped (`cl_parse.c:1007-1018`).
-        // Skip the very first packet when `prev_sequence == 0` so an arbitrary initial server seq
-        // is not miscounted as dropped packets.
-        if self.has_incoming && prev_sequence > 0 && sequence > prev_sequence.saturating_add(1) {
-            let gap = sequence - prev_sequence - 1;
-            let mark_count = gap.min(NET_TIMINGS as u32);
-            let start = sequence - mark_count;
-            for missed in start..sequence {
-                let slot = &mut self.incoming[(missed as usize) & NET_TIMINGS_MASK];
-                *slot = IncomingTimingSample {
-                    sequence: missed,
-                    status: PacketSampleStatus::Dropped,
-                    choked: false,
-                    latency_sec: 0.0,
-                    bytes: 0,
-                    received_at: now,
-                };
-            }
-            self.total_dropped += u64::from(gap);
-        }
-
-        self.has_incoming = true;
-        self.latest_incoming_seq = sequence;
-        let byte_u32 = bytes.min(u32::MAX as usize) as u32;
-        self.last_in_bytes = byte_u32;
-        self.max_msg_bytes = self.max_msg_bytes.max(byte_u32).min(1000);
-        self.in_window.push_back((now, bytes));
-        self.prune_windows(now);
-
-        // RTT from matching outgoing packet (`cl_parse.c:1076-1090`).
-        let mut latency_sec = 0.0f32;
-        if sequence_ack > 0 {
-            let ack_slot = self.outgoing[(sequence_ack as usize) & NET_TIMINGS_MASK];
-            if ack_slot.sent && ack_slot.sequence == sequence_ack && now >= ack_slot.sent_at {
-                let rtt = (now - ack_slot.sent_at) as f32;
-                if rtt.is_finite() && (0.0..=2.0).contains(&rtt) {
-                    latency_sec = rtt;
+    /// `svc_clientdata` (hw.dll `0x1019eb50`): the updates since the last one are lost.
+    pub fn client_data(&mut self, acknowledged: u32, now: f64) {
+        let first = self.described.wrapping_add(1);
+        if self.incoming > first {
+            for missed in first.max(self.incoming.saturating_sub(UPDATE_BACKUP))..self.incoming {
+                let update = self.update_mut(missed);
+                if !update.lost {
+                    update.lost = true;
+                    update.latency = 0.0;
                 }
             }
         }
-
-        let slot = &mut self.incoming[(sequence as usize) & NET_TIMINGS_MASK];
-        *slot = IncomingTimingSample {
-            sequence,
-            status: PacketSampleStatus::Valid,
-            choked: false,
-            latency_sec,
-            bytes: byte_u32,
-            received_at: now,
-        };
-
-        self.recompute_averages();
+        self.described = self.incoming;
+        let latency = now - self.command(acknowledged).sent_at;
+        let update = self.update_mut(self.incoming);
+        update.lost = false;
+        update.latency = latency;
+        update.load = UpdateLoad::default();
+        update.bytes = 0;
     }
 
-    /// Mark an incoming sequence as `svc_choke` (`cl_parse.c:2480-2483`).
-    pub fn mark_choked(&mut self, sequence: u32) {
-        if sequence == 0 {
-            return;
-        }
-        let slot = &mut self.incoming[(sequence as usize) & NET_TIMINGS_MASK];
-        if slot.sequence == sequence && !slot.choked {
-            slot.choked = true;
-            self.total_choked += 1;
-            self.recompute_averages();
-        }
+    /// The entities of the newest update were taken, or not.
+    pub fn entities(&mut self, taken: bool) {
+        self.update_mut(self.incoming).refused = !taken;
     }
 
-    /// Mark an incoming sequence as having an invalid/refused delta frame (`cl_netgraph.c:197-199`).
-    pub fn mark_invalid_delta(&mut self, sequence: u32) {
-        if sequence == 0 {
-            return;
-        }
-        let slot = &mut self.incoming[(sequence as usize) & NET_TIMINGS_MASK];
-        if slot.sequence == sequence && slot.status != PacketSampleStatus::InvalidDelta {
-            slot.status = PacketSampleStatus::InvalidDelta;
-            self.total_invalid_delta += 1;
-            self.recompute_averages();
+    /// `svc_choke`.
+    pub fn mark_choked(&mut self) {
+        self.update_mut(self.incoming).choked = true;
+    }
+
+    /// The messages were read; `bytes` of the packet count in a game only.
+    pub fn end_update(&mut self, load: &UpdateLoad, bytes: usize, in_game: bool) {
+        let update = self.update_mut(self.incoming);
+        update.load.add(load);
+        if in_game {
+            update.bytes = update.bytes.wrapping_add(bytes as u16);
         }
     }
 
-    /// Record an outgoing `NetChan` packet (`CL_WritePacket` / `Netchan_Transmit`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_outgoing(
-        &mut self,
-        sequence: u32,
-        bytes: usize,
-        now: f64,
-        sent: bool,
-        cmd_lerp: f32,
-        lerp_msec: i16,
-        cmdrate: f32,
-    ) {
-        if cmdrate.is_finite() && cmdrate > 0.0 {
-            self.cmdrate = cmdrate;
-        }
-        self.lerp_msec = lerp_msec;
-        self.latest_outgoing_seq = sequence;
-        let byte_u32 = bytes.min(u32::MAX as usize) as u32;
-        if sent {
-            self.last_out_bytes = byte_u32;
-            self.out_window.push_back((now, bytes));
-        }
-        self.prune_windows(now);
-
-        let slot = &mut self.outgoing[(sequence as usize) & NET_TIMINGS_MASK];
-        *slot = OutgoingTimingSample {
-            sequence,
-            sent_at: now,
-            bytes: byte_u32,
-            sent,
-            cmd_lerp: if cmd_lerp.is_finite() { cmd_lerp } else { 0.0 },
-            lerp_msec,
-        };
+    /// Command `sequence` went out with `bytes`, or was held back (`CL_Move`, hw.dll `0x101a3a40`).
+    pub fn command_made(&mut self, sequence: u32, now: f64, sent: Option<usize>) {
+        self.outgoing = sequence.wrapping_add(1);
+        let command = &mut self.commands[(sequence % UPDATE_BACKUP) as usize];
+        command.sent_at = now;
+        command.held = sent.is_none();
+        command.bytes = sent.unwrap_or(0) as u32;
     }
 
-    fn recompute_averages(&mut self) {
-        if !self.has_incoming {
-            return;
-        }
-        let head = self.latest_incoming_seq;
-        let start = head.saturating_sub(UPDATE_BACKUP - 1).max(1);
-        let mut choke_count = 0u32;
-        let mut loss_count = 0u32;
-        let mut lat_sum_ms = 0.0f32;
-        let mut lat_count = 0u32;
-        let lat_start = head.saturating_sub(NUM_LATENCY_SAMPLES - 1).max(1);
-
-        for seq in start..=head {
-            let s = self.incoming[(seq as usize) & NET_TIMINGS_MASK];
-            if s.sequence != seq {
-                continue;
-            }
-            if s.choked {
-                choke_count += 1;
-            }
-            match s.status {
-                PacketSampleStatus::Dropped => loss_count += 1,
-                PacketSampleStatus::Valid if seq >= lat_start && s.latency_sec > 0.0 => {
-                    lat_sum_ms += s.latency_sec * 1000.0;
-                    lat_count += 1;
-                }
-                _ => {}
-            }
-        }
-
-        if lat_count > 0 {
-            self.ping_ms = lat_sum_ms / (lat_count as f32);
-        }
-
-        // `NetGraph_GetFrameData` (`cl_netgraph.c:239-244`)
-        let raw_loss = 100.0 * (loss_count as f32) / (UPDATE_BACKUP as f32);
-        self.loss_percent =
-            PACKETLOSS_AVG_FRAC * self.loss_percent + (1.0 - PACKETLOSS_AVG_FRAC) * raw_loss;
-
-        let raw_choke = 100.0 * (choke_count as f32) / (UPDATE_BACKUP as f32);
-        self.choke_percent =
-            PACKETCHOKE_AVG_FRAC * self.choke_percent + (1.0 - PACKETCHOKE_AVG_FRAC) * raw_choke;
-    }
-
-    pub fn latest_incoming_seq(&self) -> u32 {
-        self.latest_incoming_seq
-    }
-
-    pub fn latest_outgoing_seq(&self) -> u32 {
-        self.latest_outgoing_seq
-    }
-
-    pub fn incoming_sample(&self, sequence: u32) -> IncomingTimingSample {
-        let s = self.incoming[(sequence as usize) & NET_TIMINGS_MASK];
-        if s.sequence == sequence {
-            s
-        } else {
-            IncomingTimingSample::default()
-        }
-    }
-
-    pub fn outgoing_sample(&self, sequence: u32) -> OutgoingTimingSample {
-        let s = self.outgoing[(sequence as usize) & NET_TIMINGS_MASK];
-        if s.sequence == sequence {
-            s
-        } else {
-            OutgoingTimingSample::default()
-        }
-    }
-
-    pub fn last_in_bytes(&self) -> u32 {
-        self.last_in_bytes
-    }
-
-    pub fn last_out_bytes(&self) -> u32 {
-        self.last_out_bytes
-    }
-
-    pub fn in_bytes_per_sec(&self) -> f32 {
-        self.in_window.iter().map(|(_, b)| *b as f32).sum()
-    }
-
-    pub fn in_kbs(&self) -> f32 {
-        self.in_bytes_per_sec() / 1024.0
-    }
-
-    pub fn in_packets_per_sec(&self) -> f32 {
-        self.in_window.len() as f32
-    }
-
-    pub fn out_bytes_per_sec(&self) -> f32 {
-        self.out_window.iter().map(|(_, b)| *b as f32).sum()
-    }
-
-    pub fn out_kbs(&self) -> f32 {
-        self.out_bytes_per_sec() / 1024.0
-    }
-
-    pub fn out_packets_per_sec(&self) -> f32 {
-        self.out_window.len() as f32
-    }
-
-    pub fn ping_ms(&self) -> f32 {
-        self.ping_ms
-    }
-
-    pub fn loss_percent(&self) -> f32 {
-        self.loss_percent
-    }
-
-    pub fn choke_percent(&self) -> f32 {
-        self.choke_percent
-    }
-
-    pub fn lerp_msec(&self) -> i16 {
-        self.lerp_msec
-    }
-
-    pub fn updaterate(&self) -> f32 {
-        self.updaterate
-    }
-
-    pub fn cmdrate(&self) -> f32 {
-        self.cmdrate
-    }
-
-    pub fn max_msg_bytes(&self) -> u32 {
-        self.max_msg_bytes
-    }
-
-    pub fn total_dropped(&self) -> u64 {
-        self.total_dropped
-    }
-
-    pub fn total_choked(&self) -> u64 {
-        self.total_choked
-    }
-
-    pub fn total_invalid_delta(&self) -> u64 {
-        self.total_invalid_delta
+    /// How far the picture after the newest command is between two updates (hw.dll `0x1019d660`).
+    pub fn picture(&mut self, lerp: f32) {
+        let newest = self.outgoing.wrapping_sub(1);
+        self.commands[(newest % UPDATE_BACKUP) as usize].lerp = lerp;
     }
 }
 
@@ -416,57 +246,89 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ring_records_drops_choke_invalid_delta_latency_and_rolling_rates() {
-        let mut ng = NetGraphTelemetry::new();
-        ng.record_outgoing(10, 80, 1.000, true, 0.5, 50, 100.0);
-        ng.record_outgoing(11, 96, 1.010, true, 1.2, 50, 100.0);
-        assert_eq!(ng.last_out_bytes(), 96);
-        assert_eq!(ng.lerp_msec(), 50);
-        assert_eq!(ng.out_bytes_per_sec(), 176.0);
-        assert_eq!(ng.out_packets_per_sec(), 2.0);
+    fn an_update_is_refused_until_its_entities_came_and_a_gap_is_lost() {
+        let mut net = NetGraphTelemetry::default();
+        net.command_made(10, 1.0, Some(30));
+        net.begin_update(1, true);
+        net.client_data(10, 1.045);
+        assert!(net.update(1).refused);
+        net.entities(true);
+        let load = UpdateLoad {
+            client: 20,
+            ..UpdateLoad::default()
+        };
+        net.end_update(&load, 70, true);
+        let first = *net.update(1);
+        assert!(!first.refused && !first.lost && !first.choked);
+        assert!((first.latency - 0.045).abs() < 1e-9);
+        assert_eq!((first.load.client, first.bytes), (20, 70));
+        // Over eight updates, of which seven are still empty.
+        assert!((net.ping_ms() - 45.0 / 8.0).abs() < 1e-3);
 
-        // First packet seq 1 acks outgoing 10 at 1.045 -> 45 ms RTT.
-        ng.record_incoming(1, 0, 10, 200, 1.045, 60.0);
-        assert!((ng.ping_ms() - 45.0).abs() < 0.1);
-        assert_eq!(ng.last_in_bytes(), 200);
-        assert_eq!(ng.total_dropped(), 0);
-
-        // Jump from seq 1 to seq 4 -> seq 2 and 3 dropped!
-        ng.record_incoming(4, 1, 11, 300, 1.060, 60.0);
-        assert_eq!(ng.total_dropped(), 2);
-        assert_eq!(ng.incoming_sample(2).status, PacketSampleStatus::Dropped);
-        assert_eq!(ng.incoming_sample(3).status, PacketSampleStatus::Dropped);
-        assert!(ng.loss_percent() > 0.0);
-
-        ng.mark_choked(4);
-        assert_eq!(ng.total_choked(), 1);
-        assert!(ng.incoming_sample(4).choked);
-        assert!(ng.choke_percent() > 0.0);
-
-        ng.mark_invalid_delta(4);
-        assert_eq!(ng.total_invalid_delta(), 1);
+        net.begin_update(4, true);
+        net.mark_choked();
+        net.client_data(10, 1.1);
+        net.entities(true);
         assert_eq!(
-            ng.incoming_sample(4).status,
-            PacketSampleStatus::InvalidDelta
+            [1, 2, 3, 4].map(|n| net.update(n).lost),
+            [false, true, true, false]
         );
+        assert!(net.update(4).choked);
+        assert_eq!(net.recent_loss(), 3, "2 of 64");
 
-        // Pruning past 1.0 second removes old samples from rolling 1s window.
-        ng.prune_windows(2.100);
-        assert_eq!(ng.in_bytes_per_sec(), 0.0);
-        assert_eq!(ng.in_packets_per_sec(), 0.0);
-        assert_eq!(ng.out_bytes_per_sec(), 0.0);
-        assert_eq!(ng.out_packets_per_sec(), 0.0);
+        // Nothing of the player and no entities in it: refused, and lost for the next one.
+        net.begin_update(5, true);
+        net.end_update(&load, 30, true);
+        assert!(net.update(5).refused && !net.update(5).lost);
+        net.begin_update(6, true);
+        net.client_data(10, 1.2);
+        assert!(net.update(5).lost);
+        net.entities(false);
+        assert!(net.update(6).refused);
+    }
+
+    /// Every update of the sign-on counts as lost with the first one of the game.
+    #[test]
+    fn the_first_client_data_loses_what_came_before_it() {
+        let mut net = NetGraphTelemetry::default();
+        for sequence in 1..=100 {
+            net.begin_update(sequence, false);
+            net.end_update(&UpdateLoad::default(), 500, false);
+        }
+        assert_eq!((net.recent_loss(), net.update(100).bytes), (0, 0));
+        net.begin_update(101, true);
+        net.client_data(1, 2.0);
+        assert_eq!(net.recent_loss(), 98, "63 of 64");
     }
 
     #[test]
-    fn ring_wraps_cleanly_at_net_timings_256() {
-        let mut ng = NetGraphTelemetry::new();
-        for seq in 1..=300u32 {
-            ng.record_incoming(seq, seq - 1, 0, 128, f64::from(seq) * 0.01, 60.0);
+    fn a_held_command_has_no_size_and_the_newest_gets_the_lerp() {
+        let mut net = NetGraphTelemetry::default();
+        net.command_made(7, 1.0, Some(44));
+        net.picture(0.5);
+        net.command_made(8, 1.01, None);
+        net.picture(1.5);
+        assert_eq!(net.outgoing(), 9);
+        let of = |n| {
+            let c = net.command(n);
+            (c.held, c.bytes, c.lerp)
+        };
+        assert_eq!((of(7), of(8)), ((false, 44, 0.5), (true, 0, 1.5)));
+    }
+
+    /// 100 bytes and the 28 of the headers every hundredth of a second are 12.5 kilobytes a second.
+    #[test]
+    fn the_flow_is_eased_and_counted_five_times_a_second() {
+        let mut net = NetGraphTelemetry::default();
+        let mut seen = Vec::new();
+        for i in 1..=400 {
+            net.packet_out(100, 10.0 + f64::from(i) * 0.01);
+            if seen.last() != Some(&net.out_rate()) {
+                seen.push(net.out_rate());
+            }
         }
-        assert_eq!(ng.latest_incoming_seq(), 300);
-        // Slot 44 (300 & 255) now holds seq 300, not seq 44.
-        assert_eq!(ng.incoming_sample(300).sequence, 300);
-        assert_eq!(ng.incoming_sample(44).status, PacketSampleStatus::Empty);
+        assert!((18..=22).contains(&seen.len()), "{}", seen.len());
+        assert!((net.out_rate() - 12.5).abs() < 0.05, "{}", net.out_rate());
+        assert_eq!(net.in_rate(), 0.0);
     }
 }

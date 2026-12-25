@@ -1,7 +1,9 @@
 //! The text of the console, broken into lines like the original's `vgui2::RichText`
 //! (GameUI.dll 0x100a7d78).
 
-use cs_cvar::CVarRegistry;
+use std::ops::Range;
+
+use cs_cvar::{CVarRegistry, LogLevel};
 
 use crate::ui::vgui2::scroll_bar::ScrollRange;
 
@@ -37,9 +39,20 @@ impl Default for Wrap {
     }
 }
 
+/// A piece of a line in one colour.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Part {
+    pub text: String,
+    pub selected: bool,
+    /// `Con_DPrintf` printed it.
+    pub developer: bool,
+}
+
 #[derive(Default)]
 pub(super) struct ConsoleText {
     chars: Vec<char>,
+    /// Where the texts of `Con_DPrintf` are.
+    developer: Vec<Range<usize>>,
     /// Where the second line and those after it begin.
     breaks: Vec<usize>,
     wrap: Wrap,
@@ -86,14 +99,23 @@ impl ConsoleText {
             return;
         }
         for line in cvars.log_since(self.seen) {
+            let from = self.chars.len();
             self.chars.extend(line.text.chars());
+            if line.level == LogLevel::Developer {
+                self.developer.push(from..self.chars.len());
+            }
             if !line.open {
                 self.chars.push('\n');
             }
         }
         self.seen = cvars.log_count();
         while self.chars.len() > MAX_CHARS {
-            self.chars.drain(..MAX_CHARS / 2);
+            const LOST: usize = MAX_CHARS / 2;
+            self.chars.drain(..LOST);
+            self.developer.retain_mut(|text| {
+                *text = text.start.saturating_sub(LOST)..text.end.saturating_sub(LOST);
+                text.start < text.end
+            });
             self.selected = None;
             self.break_again();
         }
@@ -163,20 +185,28 @@ impl ConsoleText {
         (start, end.unwrap_or(self.chars.len()))
     }
 
-    /// The parts of `line` that are drawn, each with whether it is selected.
-    pub fn parts(&self, line: usize) -> [(String, bool); 3] {
+    /// The parts of `line` that are drawn.
+    pub fn parts(&self, line: usize) -> Vec<Part> {
         let (start, end) = self.span(line);
         let (from, to) = self.selection().unwrap_or((start, start));
-        let (from, to) = (from.clamp(start, end), to.clamp(start, end));
-        let text = |from: usize, to: usize| -> String {
-            let chars = self.chars[from..to].iter();
-            chars.filter(|c| !c.is_control()).collect()
+        let mut cuts = vec![start, from.clamp(start, end), to.clamp(start, end), end];
+        let first = self.developer.partition_point(|text| text.end <= start);
+        let developer = self.developer[first..].iter();
+        let developer: Vec<_> = developer.take_while(|text| text.start < end).collect();
+        for text in &developer {
+            cuts.extend([text.start.max(start), text.end.min(end)]);
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        let part = |cut: &[usize]| {
+            let chars = self.chars[cut[0]..cut[1]].iter();
+            Part {
+                text: chars.filter(|c| !c.is_control()).collect(),
+                selected: (from..to).contains(&cut[0]),
+                developer: developer.iter().any(|text| text.contains(&cut[0])),
+            }
         };
-        [
-            (text(start, from), false),
-            (text(from, to), true),
-            (text(to, end), false),
-        ]
+        cuts.windows(2).map(part).collect()
     }
 
     /// The place in the text under a point of the panel (0x1005ec20): the right half of a letter
@@ -255,7 +285,7 @@ mod tests {
     }
 
     fn shown(text: &ConsoleText) -> Vec<String> {
-        let line = |i| text.parts(i).map(|(part, _)| part).concat();
+        let line = |i| -> String { text.parts(i).into_iter().map(|part| part.text).collect() };
         (0..text.lines()).map(line).collect()
     }
 
@@ -272,6 +302,49 @@ mod tests {
     fn prints_without_a_line_end_run_together() {
         let text = printed(&["a joined", "b joined", "c\nd\n"], 500.0, 9);
         assert_eq!(shown(&text), ["a joinedb joinedc", "d", ""]);
+    }
+
+    #[test]
+    fn texts_for_developers_are_parts_of_their_own() {
+        let mut cvars = CVarRegistry::new_with_defaults();
+        let mut text = ConsoleText::default();
+        let parts = |cvars: &CVarRegistry, text: &mut ConsoleText, line: usize| {
+            text.follow(cvars);
+            text.lay_out(500.0, 9, 1.0, ten);
+            let parts = text.parts(line).into_iter();
+            parts
+                .map(|part| (part.text, part.selected, part.developer))
+                .collect::<Vec<_>>()
+        };
+        let of = |text: &str, selected, developer| (text.to_string(), selected, developer);
+        cvars.developer("unseen");
+        cvars.set("developer", "1");
+        cvars.print("one ");
+        cvars.developer("execing");
+        cvars.info("two");
+        assert_eq!(
+            parts(&cvars, &mut text, 0),
+            [of("one ", false, false), of("execing", false, true)]
+        );
+        assert_eq!(parts(&cvars, &mut text, 1), [of("two", false, false)]);
+        text.selected = Some((2, 6));
+        assert_eq!(
+            parts(&cvars, &mut text, 0)[..4],
+            [
+                of("on", false, false),
+                of("e ", true, false),
+                of("ex", true, true),
+                of("ecing", false, true)
+            ]
+        );
+        // The first half of a too long text goes, the marks go with their letters.
+        cvars.info("x".repeat(MAX_CHARS));
+        cvars.developer("late");
+        let _ = parts(&cvars, &mut text, 0);
+        let late = text.lines() - 2;
+        assert_eq!(text.developer.len(), 1);
+        let late = parts(&cvars, &mut text, late).pop();
+        assert_eq!(late, Some(of("late", false, true)));
     }
 
     #[test]
@@ -357,7 +430,12 @@ mod tests {
         text.select(9.0, 0, true, ten);
         text.select(24.0, 1, false, ten);
         assert_eq!(text.copied().as_deref(), Some("ne two\r\nt"));
-        assert_eq!(text.parts(0)[1], ("ne two".to_string(), true));
+        let part = |text: &str, selected| Part {
+            text: text.to_string(),
+            selected,
+            developer: false,
+        };
+        assert_eq!(text.parts(0)[1], part("ne two", true));
         text.select_word(50.0, 0, ten);
         assert_eq!(text.copied().as_deref(), Some("two"));
         text.select_all();

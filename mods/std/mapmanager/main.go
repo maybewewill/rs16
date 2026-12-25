@@ -60,7 +60,7 @@ var (
 		"de_inferno",
 		"de_nuke",
 		"de_train",
-		"de_mirage",
+		"de_dust",
 		"de_cbble",
 		"de_aztec",
 		"cs_office",

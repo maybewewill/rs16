@@ -9,11 +9,12 @@ use cs_clientcore::{
 };
 use cs_proto48::bitbuf::{MsgReader, MsgWriter};
 use cs_proto48::crypto::{com_munge2, com_unmunge, md5_hex};
-use cs_proto48::delta::{DeltaRegistry, GoldSrcUserCmd};
+use cs_proto48::delta::{DeltaRegistry, GoldSrcClientData, GoldSrcUserCmd};
 use cs_proto48::handshake::{encode_s2c_challenge, encode_s2c_connection};
 use cs_proto48::messages::{
-    ClcMessage, ResourceEntry, ServerInfoMsg, parse_clc_stream, svc, write_svc_print,
-    write_svc_resourcerequest, write_svc_serverinfo, write_svc_signonnum, write_svc_stufftext,
+    ClcMessage, ResourceEntry, ServerInfoMsg, parse_clc_stream, svc, write_svc_clientdata,
+    write_svc_print, write_svc_resourcerequest, write_svc_serverinfo, write_svc_signonnum,
+    write_svc_stufftext,
 };
 use cs_proto48::netchan::{FRAGMENT_S2C_MAX_SIZE, NetChan};
 use cs_transport::{LoopbackEndpoint, LoopbackHub, PacketTransport, PeerAddr};
@@ -1124,9 +1125,23 @@ fn the_server_of_this_process_gets_a_packet_every_frame() {
 fn the_move_tells_the_share_of_lost_updates() {
     let (mut server, mut conn) = new_pair(config());
     let mut now = up_to_spawn(&mut server, &mut conn);
+    // An update that describes the player finds out what is missing before it.
+    let update = |server: &mut Server| {
+        let schema = server.reg.get("clientdata_t").unwrap();
+        let data = GoldSrcClientData::default();
+        let update = msg(|w| {
+            write_svc_clientdata(w, schema, None, &data, 0.0);
+        });
+        let packet = server.chan.build_packet(&update);
+        server.send_raw(&packet);
+    };
+    // The first one makes everything of the sign-on lost.
+    for _ in 0..64 {
+        update(&mut server);
+    }
     let mut loss_after = |lost: u32| {
         server.chan.outgoing_sequence += lost;
-        server.send_reliable(&[]);
+        update(&mut server);
         // The count is made once a second.
         for _ in 0..2 {
             now += 1.01;

@@ -27,7 +27,7 @@ const STOCK_MAPS: [&str; 6] = [
     "de_inferno",
     "de_nuke",
     "de_train",
-    "de_mirage",
+    "de_dust",
     "cs_office",
 ];
 

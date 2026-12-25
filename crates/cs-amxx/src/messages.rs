@@ -5,7 +5,8 @@
 //! `messages.inc`, `messages.cpp`, and `CEvent.cpp` (read 2026-11-28).
 
 use cs_engine::{EngineApi, MsgDest};
-use cs_proto48::bitbuf::MsgWriter;
+use cs_proto48::bitbuf::{MsgReader, MsgWriter};
+use cs_proto48::messages::svc;
 use cs_proto48::usermsg::{CsUserMsg, decode_cs_usermsg, encode_cs_usermsg};
 use glam::Vec3;
 
@@ -255,9 +256,54 @@ pub fn args_to_wire_payload(args: &[AmxxMsgArg]) -> Vec<u8> {
     w.into_bytes()
 }
 
-/// Converts a raw user message `(name, payload)` into typed [`AmxxMsgArg`] values by decoding
-/// known CS 1.6 messages via [`decode_cs_usermsg`].
+/// The engine's own messages the game sends (`MESSAGE_BEGIN` with an `SVC_*` number), which hooks
+/// see under their number.
+pub(crate) const ENGINE_MESSAGES: [u8; 4] = [
+    svc::TEMP_ENTITY,
+    svc::INTERMISSION,
+    svc::WEAPONANIM,
+    svc::ROOMTYPE,
+];
+
+/// The arguments of one of the [`ENGINE_MESSAGES`], or `None` when it is none of them or does not
+/// have the fields it should.
+fn engine_message_to_args(number: u8, payload: &[u8]) -> Option<Vec<AmxxMsgArg>> {
+    let fields = match number {
+        svc::TEMP_ENTITY => {
+            let (&te_type, rest) = payload.split_first()?;
+            let fields = cs_proto48::tempent::fields(te_type, rest)?;
+            return read_fields(&format!("b{fields}"), payload);
+        }
+        svc::WEAPONANIM => "bb",
+        svc::ROOMTYPE => "s",
+        svc::INTERMISSION => "",
+        _ => return None,
+    };
+    read_fields(fields, payload)
+}
+
+fn read_fields(fields: &str, payload: &[u8]) -> Option<Vec<AmxxMsgArg>> {
+    use AmxxMsgArg as A;
+    let mut r = MsgReader::new(payload);
+    let mut read = |field| {
+        Some(match field {
+            b'b' => A::Byte(r.read_u8().ok()?),
+            b's' => A::Short(r.read_u16().ok()? as i16),
+            b'c' => A::Coord(r.read_coord().ok()?),
+            b'a' => A::Angle(r.read_angle().ok()?),
+            _ => A::Str(r.read_str().ok()?),
+        })
+    };
+    let args = fields.bytes().map(&mut read).collect::<Option<Vec<_>>>()?;
+    (r.remaining() == 0).then_some(args)
+}
+
+/// Converts a raw message `(name, payload)` into typed [`AmxxMsgArg`] values: known CS 1.6
+/// messages via [`decode_cs_usermsg`], the engine's own by their number.
 pub fn raw_usermsg_to_args(name: &str, payload: &[u8]) -> Vec<AmxxMsgArg> {
+    if let Some(args) = (name.parse().ok()).and_then(|n| engine_message_to_args(n, payload)) {
+        return args;
+    }
     if let Ok(decoded) = decode_cs_usermsg(name, payload) {
         return cs_usermsg_to_args(&decoded).1;
     }

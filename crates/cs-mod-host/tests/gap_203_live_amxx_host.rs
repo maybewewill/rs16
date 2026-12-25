@@ -222,6 +222,13 @@ fn spawn_map() -> ServerMap {
                 ("angles".into(), "0 180 0".into()),
             ],
         },
+        Entity {
+            properties: vec![
+                ("classname".into(), "env_spark".into()),
+                ("origin".into(), "64 32 80".into()),
+                ("MaxDelay".into(), "0.1".into()),
+            ],
+        },
     ];
     ServerMap::stub_with_entities("de_dust2", ents)
 }
@@ -692,6 +699,101 @@ fn gap_203_live_register_message_modify_and_block() {
         prints.iter().any(|p| p.starts_with("MSG_HOOK:cnt=2:")),
         "register_message should run on 2nd SayText before blocking, prints={prints:?}"
     );
+}
+
+/// The engine's own messages reach the hooks when the game sends them: the sparks of an
+/// `env_spark` (`SVC_TEMPENTITY`, 23) and the room sound of a spawn (`SVC_ROOMTYPE`, 37).
+#[test]
+fn hooks_and_events_see_the_effects_the_game_sends() {
+    let mut data = DataBuilder::new();
+    let on_te = data.add_str("on_te") as i32;
+    let on_room = data.add_str("on_room") as i32;
+    let ev_te = data.add_str("ev_te") as i32;
+    let (number, global, is_sparks) = (data.add_str("23"), data.add_str("a"), data.add_str("1=9"));
+    let te_line = data.add_str("TE:%d:%d:%d") as i32;
+    let room_line = data.add_str("ROOM:%d:%d") as i32;
+    let ev_line = data.add_str("EV:%d:%d") as i32;
+    let (args, kind, count) = (data.add_cell(0), data.add_cell(0), data.add_cell(0));
+
+    let mut code = CodeBuilder::new(&[
+        "register_message",
+        "register_event",
+        "get_msg_args",
+        "get_msg_argtype",
+        "get_msg_arg_int",
+        "set_msg_arg_float",
+        "read_data",
+        "server_print",
+    ]);
+    code.begin_public("plugin_init");
+    code.call_native("register_message", &[Arg::Const(23), Arg::Const(on_te)]);
+    code.call_native("register_message", &[Arg::Const(37), Arg::Const(on_room)]);
+    let event = [number as i32, ev_te, global as i32, is_sparks as i32];
+    code.call_native("register_event", &event.map(Arg::Const));
+    code.ret_const(0);
+
+    // Moves the first five sparks to x = 500 and keeps the others from everybody.
+    code.begin_public("on_te");
+    code.call_native("get_msg_args", &[]);
+    code.store_pri(args);
+    code.call_native("get_msg_argtype", &[Arg::Const(2)]);
+    code.store_pri(kind);
+    code.call_native("get_msg_arg_int", &[Arg::Const(1)]);
+    let (args, kind) = (Arg::Const(args as i32), Arg::Const(kind as i32));
+    code.call_native(
+        "server_print",
+        &[Arg::Const(te_line), Arg::PriRef, args, kind],
+    );
+    code.load_pri(count);
+    code.add_const(1);
+    code.store_pri(count);
+    code.eq_const(6);
+    let more = code.jzer_placeholder();
+    code.add_const(4);
+    code.store_pri(count);
+    code.ret_const(PLUGIN_HANDLED);
+    code.patch_jump(more);
+    let x = 500.0_f32.to_bits() as i32;
+    code.call_native("set_msg_arg_float", &[2, 6, x].map(Arg::Const));
+    code.ret_const(PLUGIN_CONTINUE);
+
+    code.begin_public("on_room");
+    code.call_native("get_msg_args", &[]);
+    let line = [Arg::Const(room_line), Arg::PriRef, Arg::ParamRef(2)];
+    code.call_native("server_print", &line);
+    code.ret_const(PLUGIN_CONTINUE);
+
+    code.begin_public("ev_te");
+    code.call_native("read_data", &[Arg::Const(2)]);
+    let line = [Arg::Const(ev_line), Arg::PriRef, Arg::Const(count as i32)];
+    code.call_native("server_print", &line);
+    code.ret_const(PLUGIN_CONTINUE);
+
+    let mut srv = start_live_server(code.build(&data));
+    let mut hub = LoopbackHub::new();
+    let client = |name: &str, id: u64| {
+        let config = ConnectionConfig::new(name, id, &md5_hex(name.as_bytes()));
+        let mut c = Connection::new(hub.connect(), PeerAddr::Loopback(0), config);
+        c.connect();
+        c
+    };
+    let mut c0 = client("One", 76561198000000201);
+    let mut c1 = client("Two", 76561198000000202);
+    let mut now = 0.0f64;
+    pump_two(&mut srv, &mut hub, &mut c0, &mut c1, &mut now, 200);
+    c0.send_stringcmd("jointeam 2");
+    pump_two(&mut srv, &mut hub, &mut c0, &mut c1, &mut now, 20);
+    c0.send_stringcmd("joinclass 1");
+    pump_two(&mut srv, &mut hub, &mut c0, &mut c1, &mut now, 400);
+
+    let prints = srv.game().host.amxx_server_prints();
+    let count = |start: &str| prints.iter().filter(|p| p.starts_with(start)).count();
+    // Type 9 and three coordinates (6 is `ARG_COORD`).
+    assert!(count("TE:9:4:6") > 5, "{prints:?}");
+    assert_eq!(count("TE:"), count("TE:9:4:6"), "{prints:?}");
+    assert_eq!(count("EV:"), 5, "{prints:?}");
+    assert_eq!(count("EV:500:"), 5, "{prints:?}");
+    assert!(count("ROOM:1:1") > 0, "one short to player 1: {prints:?}");
 }
 
 #[test]

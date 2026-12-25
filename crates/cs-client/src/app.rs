@@ -68,8 +68,7 @@ use cs_client::ui::console::{ConsoleRenderCtx, ConsoleUi};
 use cs_client::ui::double_click::set_limits;
 use cs_client::ui::hud::{
     HudAnimState, HudExtrasContext, HudSprites, HudView, PickupHistory, compute_hud_visibility,
-    draw_connect_message, draw_cs16_hud_with_runtime, draw_notify_lines,
-    draw_voice_speakers_retail,
+    draw_connect_message, draw_cs16_hud_with_runtime, draw_voice_speakers_retail,
 };
 use cs_client::ui::hud_color::{AMBER, HudColor};
 use cs_client::ui::hud_extras::{
@@ -78,6 +77,7 @@ use cs_client::ui::hud_extras::{
 use cs_client::ui::main_menu::{MainMenuRenderCtx, MainMenuUi, MenuBackgroundTextures};
 use cs_client::ui::mod_hud::{draw_mod_approval_prompt, draw_mod_hud};
 use cs_client::ui::options::{OptionsRenderCtx, OptionsUi, VideoApplyRequest};
+use cs_client::ui::overlay::EngineOverlay;
 use cs_client::ui::say_text::{ChatLines, HudChatEntry};
 use cs_client::ui::scoreboard::{ScoreRow, ScoreboardRenderCtx, show_scoreboard_vgui};
 use cs_client::ui::screen_text::center_text;
@@ -102,8 +102,8 @@ use cs_client::ui::vgui2::{
 use cs_client::ui::weapon_menu::{WeaponMenu, WeaponMenuStep};
 use cs_client::ui::{
     CrosshairInputs, CrosshairState, FrameTelemetry, KeyDisplayState, draw_crosshair_vgui,
-    draw_ljstats, draw_net_graph_with_telemetry_held, draw_r_speeds, draw_showkeys, draw_showpos,
-    draw_showspeed, draw_top_left_console_overlays, should_draw_dynamic_crosshair,
+    draw_ljstats, draw_r_speeds, draw_showkeys, draw_showpos, draw_showspeed,
+    should_draw_dynamic_crosshair,
 };
 use cs_client::view::{FrameView, ViewInputs, ViewStats};
 use cs_client::window_events::{HeardKeys, LastCursor, always_for_egui};
@@ -489,8 +489,7 @@ pub struct Cs16App {
     demo_playlist_idx: usize,
     last_demo: Option<String>,
     timedemo: Option<TimeDemo>,
-    console_notify_lines: Vec<(String, f64)>,
-    last_log_seen: u64,
+    overlay: EngineOverlay,
     console_file: Option<ConsoleFile>,
     /// Forward, side and up move the mouse adds to the next usercmd (`+strafe`, `-mlook`).
     mouse_move: Vec3,
@@ -653,7 +652,6 @@ impl Cs16App {
         }
 
         let now = Instant::now();
-        let last_log_seen = cvars.log_count();
         let console_file = (launch.console_file)
             .then(|| ConsoleFile::create(Path::new("qconsole.log")))
             .flatten();
@@ -773,8 +771,7 @@ impl Cs16App {
             demo_playlist_idx: 0,
             last_demo: None,
             timedemo: None,
-            console_notify_lines: Vec::new(),
-            last_log_seen,
+            overlay: EngineOverlay::default(),
             console_file,
             mouse_move: Vec3::ZERO,
             pitch_drift: PitchDrift::default(),
@@ -1952,12 +1949,9 @@ impl Cs16App {
                 match written {
                     Ok(()) => {
                         self.cvars.info("Completed demo");
-                        // `Con_DPrintf`: only with `developer`.
-                        if self.cvars.get_f32("developer") != 0.0
-                            && let Some((time, frames)) = demo_files::recorded(&bytes)
-                        {
-                            self.cvars.info(format!("Recording time {time:.2}"));
-                            self.cvars.info(format!("Host frames {frames}"));
+                        if let Some((time, frames)) = demo_files::recorded(&bytes) {
+                            self.cvars.developer(format!("Recording time {time:.2}"));
+                            self.cvars.developer(format!("Host frames {frames}"));
                         }
                     }
                     Err((path, e)) => self
@@ -2135,9 +2129,7 @@ impl Cs16App {
 
     /// Only developers are told (hw.dll `Con_DPrintf`, 0x101bb8c0).
     fn say_execing(&mut self, filename: &str) {
-        if self.cvars.get_f32("developer") != 0.0 {
-            self.cvars.info(format!("execing {filename}"));
-        }
+        self.cvars.developer(format!("execing {filename}"));
     }
 
     /// Plays what the client core queued: server/event sounds, ambient DSP, material bullet
@@ -2263,7 +2255,7 @@ impl Cs16App {
                 .map(str::to_string);
             for d in hud.deaths.drain(..) {
                 let kill = d.named(&names);
-                printed.push(kill.console_text());
+                printed.extend(kill.console_prints());
                 feeds.deaths.push((kill, stamp));
             }
             let mut say = |players: &BTreeMap<u8, cs_clientcore::hud::PlayerScore>,
@@ -3972,22 +3964,6 @@ impl Cs16App {
         if let Some(file) = &mut self.console_file {
             file.write(&self.cvars);
         }
-        if self.cvars.log_count() != self.last_log_seen {
-            for line in self.cvars.log_since(self.last_log_seen) {
-                for part in line.text.split(['\n', '\r']) {
-                    let clean = part.trim();
-                    if !clean.is_empty() {
-                        self.console_notify_lines
-                            .push((clean.to_string(), f64::from(time_sec)));
-                    }
-                }
-            }
-            if self.console_notify_lines.len() > 16 {
-                let excess = self.console_notify_lines.len() - 16;
-                self.console_notify_lines.drain(..excess);
-            }
-            self.last_log_seen = self.cvars.log_count();
-        }
         let in_game = self.is_in_game();
         let mut actions = Vec::new();
         if in_game && !self.was_in_game {
@@ -5378,14 +5354,6 @@ impl Cs16App {
                 );
                 pending_actions.extend(spec_actions);
             }
-            draw_top_left_console_overlays(
-                &rt.egui_ctx,
-                &self.cvars,
-                self.fps_smooth,
-                &self.console_notify_lines,
-                f64::from(time_sec),
-                self.console_ui.open,
-            );
             let telemetry = FrameTelemetry {
                 fps: self.fps_smooth,
                 frame_ms: self.frame_ms_smooth,
@@ -5397,17 +5365,6 @@ impl Cs16App {
                 draw_calls: self.last_stats.draw_calls,
                 triangles: self.last_stats.triangles,
             };
-            if self.session.in_game() {
-                draw_connect_message(
-                    &rt.egui_ctx,
-                    &self.cvars,
-                    &mut self.vgui_rt,
-                    self.vfs.as_ref(),
-                );
-            }
-            self.session.with_notify_lines(|lines| {
-                draw_notify_lines(&rt.egui_ctx, lines, &mut self.vgui_rt, self.vfs.as_ref());
-            });
             draw_showpos(&rt.egui_ctx, &self.cvars, &telemetry);
             draw_r_speeds(&rt.egui_ctx, &self.cvars, &telemetry);
             if in_game {
@@ -5477,30 +5434,6 @@ impl Cs16App {
                 } else {
                     self.lj_tracker.invalidate();
                 }
-            }
-            let graph_held = self.input_state.active_actions.contains("graph");
-            if self
-                .session
-                .with_net_graph(|ng| {
-                    draw_net_graph_with_telemetry_held(
-                        &rt.egui_ctx,
-                        &self.cvars,
-                        &telemetry,
-                        Some(ng),
-                        self.palette,
-                        graph_held,
-                    );
-                })
-                .is_none()
-            {
-                draw_net_graph_with_telemetry_held(
-                    &rt.egui_ctx,
-                    &self.cvars,
-                    &telemetry,
-                    None,
-                    self.palette,
-                    graph_held,
-                );
             }
             if show_scores {
                 let (sb_health, sb_money) = self
@@ -5637,6 +5570,47 @@ impl Cs16App {
             if self.command_menu_ui.take_pending_briefing() {
                 let briefing = VguiMenuState::window(WINDOW_BRIEFING);
                 self.session.with_hud_mut(|h| h.show_vgui_menu(briefing));
+            }
+        }
+
+        // The engine's own texts: the last print lies under the windows, the graph over them.
+        if self.session.in_game() {
+            draw_connect_message(
+                &rt.egui_ctx,
+                &self.cvars,
+                &mut self.vgui_rt,
+                self.vfs.as_ref(),
+            );
+            self.session.with_notify_lines(|lines| {
+                self.overlay.draw_notify(
+                    &rt.egui_ctx,
+                    &self.cvars,
+                    f64::from(time_sec),
+                    lines,
+                    self.menu_ui.visible,
+                    &mut self.vgui_rt,
+                    self.vfs.as_ref(),
+                );
+            });
+        } else {
+            self.overlay.forget_print(&self.cvars);
+        }
+        if !self.loading_ui.visible {
+            let graph_held = self.input_state.active_actions.contains("graph");
+            let mut draw_top = |net: Option<&cs_clientcore::NetGraphTelemetry>| {
+                self.overlay.draw_top(
+                    &rt.egui_ctx,
+                    &self.cvars,
+                    frame_dt,
+                    net,
+                    graph_held,
+                    &mut self.vgui_rt,
+                    self.vfs.as_ref(),
+                );
+            };
+            let drawn = self.session.with_net_graph(|net| draw_top(Some(net)));
+            if drawn.is_none() {
+                draw_top(None);
             }
         }
 

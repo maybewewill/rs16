@@ -40,14 +40,14 @@ use cs_client::ui::chat::ChatInputUi;
 use cs_client::ui::console::{ConsoleRenderCtx, ConsoleUi};
 use cs_client::ui::hud::{
     HudAnimState, HudExtrasContext, HudSprites, HudView, PickupHistory, compute_hud_visibility,
-    draw_connect_message, draw_cs16_hud_with_runtime, draw_notify_lines,
-    draw_voice_speakers_retail,
+    draw_connect_message, draw_cs16_hud_with_runtime, draw_voice_speakers_retail,
 };
 use cs_client::ui::hud_color::HudColor;
 use cs_client::ui::hud_extras::{OverviewMapTex, PausedPlaque, draw_overview_map};
 use cs_client::ui::main_menu::{MainMenuRenderCtx, MainMenuUi, MenuBackgroundTextures};
 use cs_client::ui::mod_hud::{draw_mod_approval_prompt, draw_mod_hud};
 use cs_client::ui::options::{OptionsRenderCtx, OptionsUi};
+use cs_client::ui::overlay::EngineOverlay;
 use cs_client::ui::say_text::{ChatLines, HudChatEntry};
 use cs_client::ui::scoreboard::{ScoreRow, ScoreboardRenderCtx, show_scoreboard_vgui};
 use cs_client::ui::screens::buy_team_class::{
@@ -73,8 +73,8 @@ use cs_client::ui::vgui2::VguiRuntime;
 use cs_client::ui::weapon_menu::{WeaponMenu, WeaponMenuStep};
 use cs_client::ui::{
     CrosshairInputs, CrosshairState, FrameTelemetry, KeyDisplayState, draw_crosshair_vgui,
-    draw_ljstats, draw_net_graph_with_telemetry_held, draw_r_speeds, draw_showkeys, draw_showpos,
-    draw_showspeed, draw_top_left_console_overlays, should_draw_dynamic_crosshair,
+    draw_ljstats, draw_r_speeds, draw_showkeys, draw_showpos, draw_showspeed,
+    should_draw_dynamic_crosshair,
 };
 use cs_client::view::{FrameView, MapFxWorld, ViewBuilder, ViewInputs};
 use cs_clientcore::commands::{engine_forward, goes_to_server, join_command};
@@ -546,8 +546,7 @@ pub struct WebClientState {
     /// The light at the gun in the last picture, for the next movement commands.
     light_level: u8,
     hud_menu_since: Option<(f64, String)>,
-    console_notify_lines: Vec<(String, f64)>,
-    last_log_seen: u64,
+    overlay: EngineOverlay,
     /// The server's word on `sv_cheats` as it was in the last frame.
     server_cheats: Option<bool>,
     was_in_game: bool,
@@ -596,7 +595,6 @@ impl WebClientState {
             let _ = cvars.execute_file("config.cfg", &cfg);
         }
         cvars.clear_dirty();
-        let last_log_seen = cvars.log_count();
         Self {
             staged_files: Vec::new(),
             vfs: None,
@@ -690,8 +688,7 @@ impl WebClientState {
             last_hud_resets: 0,
             light_level: 0,
             hud_menu_since: None,
-            console_notify_lines: Vec::new(),
-            last_log_seen,
+            overlay: EngineOverlay::default(),
             server_cheats: None,
             was_in_game: false,
             own_server_map: None,
@@ -2263,9 +2260,7 @@ impl WebClientState {
 
     /// Only developers are told (hw.dll `Con_DPrintf`, 0x101bb8c0).
     fn say_execing(&mut self, filename: &str) {
-        if self.cvars.get_f32("developer") != 0.0 {
-            self.cvars.info(format!("execing {filename}"));
-        }
+        self.cvars.developer(format!("execing {filename}"));
     }
 
     fn exec_cfg_file(&mut self, filename: &str) -> Vec<EngineAction> {
@@ -3040,19 +3035,6 @@ impl WebClientState {
             let inst_ms = (dt * 1000.0) as f32;
             self.fps_smooth = self.fps_smooth * 0.9 + inst_fps * 0.1;
             self.frame_ms_smooth = self.frame_ms_smooth * 0.9 + inst_ms * 0.1;
-        }
-
-        // Capture new console log lines for top-left `developer 1` / `contimes` notify overlay.
-        if self.cvars.log_count() != self.last_log_seen {
-            let now_t = f64::from(self.time_sec);
-            let new = self.cvars.log_since(self.last_log_seen);
-            self.console_notify_lines
-                .extend(new.map(|line| (line.text.clone(), now_t)));
-            if self.console_notify_lines.len() > 16 {
-                let excess = self.console_notify_lines.len() - 16;
-                self.console_notify_lines.drain(..excess);
-            }
-            self.last_log_seen = self.cvars.log_count();
         }
 
         let multiplayer = self.current_max_clients() > 1;
@@ -3833,7 +3815,7 @@ impl WebClientState {
         let mut printed = Vec::new();
         for d in hud.deaths.drain(..) {
             let kill = d.named(&names);
-            printed.push(kill.console_text());
+            printed.extend(kill.console_prints());
             self.hud_deaths.push((kill, stamp));
         }
         if self.cvars.get_bool("hud_saytext_internal") {
@@ -4979,7 +4961,8 @@ impl WebClientState {
             self.spectator_ui.lost_keys();
         }
 
-        if let Some(fv) = r.view {
+        // Retail draws no part of the HUD while the game menu is open.
+        if let Some(fv) = r.view.filter(|_| !self.menu_ui.visible) {
             let scoped = fv.hud_fov < 45;
             let alive = fv.alive;
             let observer_mode = fv.observer_mode;
@@ -5424,15 +5407,6 @@ impl WebClientState {
                 pending_actions.extend(spec_actions);
             }
 
-            // Telemetry overlays (`cl_showfps`, `developer`, `cl_showpos`, `r_speeds`, `cl_showspeed`, `cl_showkeys`, `cl_ljstats`, `net_graph`).
-            draw_top_left_console_overlays(
-                ctx,
-                &self.cvars,
-                self.fps_smooth,
-                &self.console_notify_lines,
-                f64::from(self.time_sec),
-                self.console_ui.open,
-            );
             let local_speed = self.local_speed();
             let telemetry = FrameTelemetry {
                 fps: self.fps_smooth,
@@ -5448,16 +5422,6 @@ impl WebClientState {
             let vfs = self.vfs.as_ref();
             if self.conn_state() == Some(ConnState::InGame) {
                 draw_connect_message(ctx, &self.cvars, &mut self.vgui_rt, vfs);
-            }
-            match &self.session {
-                SessionMode::Local { game } => {
-                    let mut lines = game.connection().notify_lines();
-                    draw_notify_lines(ctx, &mut lines, &mut self.vgui_rt, vfs);
-                }
-                SessionMode::Remote { conn, .. } => {
-                    draw_notify_lines(ctx, &mut conn.notify_lines(), &mut self.vgui_rt, vfs);
-                }
-                SessionMode::Idle => {}
             }
             draw_showpos(ctx, &self.cvars, &telemetry);
             draw_r_speeds(ctx, &self.cvars, &telemetry);
@@ -5478,40 +5442,6 @@ impl WebClientState {
                 draw_showkeys(ctx, &self.cvars, hud_color, &keys_disp);
                 self.step_ljstats_overlay(ctx, hud_color, &keys_disp);
             }
-            let graph_held = self.input.keys.active_actions.contains("graph");
-            match &self.session {
-                SessionMode::Local { game } => {
-                    draw_net_graph_with_telemetry_held(
-                        ctx,
-                        &self.cvars,
-                        &telemetry,
-                        Some(game.connection().net_graph()),
-                        r.vgui_palette,
-                        graph_held,
-                    );
-                }
-                SessionMode::Remote { conn, .. } => {
-                    draw_net_graph_with_telemetry_held(
-                        ctx,
-                        &self.cvars,
-                        &telemetry,
-                        Some(conn.net_graph()),
-                        r.vgui_palette,
-                        graph_held,
-                    );
-                }
-                SessionMode::Idle => {
-                    draw_net_graph_with_telemetry_held(
-                        ctx,
-                        &self.cvars,
-                        &telemetry,
-                        None,
-                        r.vgui_palette,
-                        graph_held,
-                    );
-                }
-            }
-
             if show_scores {
                 let sb_ctx = ScoreboardRenderCtx {
                     vfs: self.vfs.as_ref(),
@@ -5614,6 +5544,52 @@ impl WebClientState {
         // Main Menu (`game_menu.tga` + `CS_logo.tga` + `New Game` with Bots tab + `ServerBrowser`).
         let session_active = self.is_session_active();
         let has_keys = !self.dialog_has_keys();
+        // The engine's own texts: the last print lies under the windows, the graph over them.
+        let (net, lines): (_, Vec<_>) = match &self.session {
+            SessionMode::Local { game } => {
+                let conn = game.connection();
+                (Some(conn.net_graph()), conn.notify_lines().collect())
+            }
+            SessionMode::Remote { conn, .. } => {
+                (Some(conn.net_graph()), conn.notify_lines().collect())
+            }
+            SessionMode::Idle => (None, Vec::new()),
+        };
+        if self.conn_state() == Some(ConnState::InGame) {
+            self.overlay.draw_notify(
+                ctx,
+                &self.cvars,
+                f64::from(self.time_sec),
+                &mut lines.into_iter(),
+                self.menu_ui.visible,
+                &mut self.vgui_rt,
+                self.vfs.as_ref(),
+            );
+        } else {
+            self.overlay.forget_print(&self.cvars);
+        }
+        if !self.loading_ui.visible {
+            self.overlay.draw_top(
+                ctx,
+                &self.cvars,
+                f64::from(self.last_dt),
+                net,
+                self.input.keys.active_actions.contains("graph"),
+                &mut self.vgui_rt,
+                self.vfs.as_ref(),
+            );
+        }
+
+        self.spectator_ui.show_left_over(
+            ctx,
+            &mut self.vgui_rt,
+            &SpectatorRenderCtx {
+                vfs: self.vfs.as_ref(),
+                loc: self.loc.as_ref(),
+                titles: Some(&self.titles),
+                ..Default::default()
+            },
+        );
         let menu_cmds = self.menu_ui.show(
             ctx,
             &mut self.vgui_rt,

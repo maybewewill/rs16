@@ -273,7 +273,9 @@ impl<G: GameDll> Server<G> {
             OobOutcome::Connect(request) => self.connect(from, request),
             OobOutcome::Ignore => return,
         };
-        self.net_stats.send(net, from, &reply);
+        if !reply.is_empty() {
+            self.net_stats.send(net, from, &reply);
+        }
     }
 
     /// The player list and server info that A2S queries are answered with.
@@ -312,7 +314,7 @@ impl<G: GameDll> Server<G> {
         (players, query)
     }
 
-    /// Accepts a checked connect request and returns the reply for it.
+    /// Accepts a checked connect request and returns the reply for it, empty for none.
     fn connect(&mut self, from: PeerAddr, request: ConnectRequest) -> Vec<u8> {
         let remote_ip = self.peer_ip(&from);
         if self
@@ -382,8 +384,8 @@ impl<G: GameDll> Server<G> {
             }
             // `handle_oob` already rejected a full server.
             None => {
-                // Retail `swds.dll:FUN_10205640`, `FUN_10206040`: reject `> 5` simultaneous
-                // pending connections from the same IP.
+                // `SV_CheckIPConnectionReuse` (swds.dll `0x10206040`): with more than five players of
+                // one address still joining, the next gets no answer, and its game asks again.
                 let pending_same_ip = self
                     .clients
                     .iter()
@@ -393,8 +395,10 @@ impl<G: GameDll> Server<G> {
                             && c.addr.as_ref().is_some_and(|a| same_ip(a, &from))
                     })
                     .count();
-                if pending_same_ip >= 5 {
-                    return encode_s2c_reject("Invalid connection.\n");
+                if pending_same_ip > 5 {
+                    let line = format!("Too many connect packets from {from}");
+                    self.logger.log(self.real_time, &line);
+                    return Vec::new();
                 }
                 match self.free_slot_index() {
                     Some(slot) => slot,

@@ -854,3 +854,29 @@ fn every_message_of_the_server_opens_the_window() {
         app.close_server_windows();
     }
 }
+
+/// The HUD goes with the game menu, `cl_showfps` stays over it.
+#[test]
+fn the_frame_rate_stays_over_the_game_menu() {
+    let _gpu = cs_client::render::headless_gpu_test_lock();
+    let Some(mut app) = try_new_headless_demo_app(640, 480) else {
+        return;
+    };
+    spawn_on_team(&mut app, "jointeam 2");
+    for menu in [false, true] {
+        app.menu_ui.visible = menu;
+        let mut white = ["0", "1"].map(|value| {
+            app.cvars.set("cl_showfps", value);
+            app.render_and_step(None);
+            app.render_and_step(None);
+            let renderer = &app.runtime.as_ref().unwrap().renderer;
+            let (w, _, rgba) = renderer.readback_offscreen_rgba().expect("picture");
+            let corner = (0..20).flat_map(|y| (0..60).map(move |x| (y * w as usize + x) * 4));
+            corner
+                .filter(|&at| rgba[at..at + 3].iter().all(|&c| c > 250))
+                .count()
+        });
+        white[1] -= white[0].min(white[1]);
+        assert!(white[1] > 20, "menu {menu}: {white:?}");
+    }
+}

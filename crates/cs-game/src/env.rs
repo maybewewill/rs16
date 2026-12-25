@@ -2710,7 +2710,7 @@ impl EnvSound {
                 p.snd_range = new_range;
             }
             let [lo, hi] = (self.room_type as i32 as i16 as u16).to_le_bytes();
-            eng.send(MsgDest::One(slot as u8), &[svc::ROOMTYPE, lo, hi]);
+            eng.send_engine_message(MsgDest::One(slot as u8), svc::ROOMTYPE, &[lo, hi]);
         }
         0.25
     }

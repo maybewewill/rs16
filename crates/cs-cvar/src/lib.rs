@@ -295,6 +295,8 @@ pub struct CvarSetContext {
 pub enum LogLevel {
     Info,
     Command,
+    /// `Con_DPrintf`.
+    Developer,
     Warning,
     Error,
 }
@@ -1050,6 +1052,8 @@ pub struct CVarRegistry {
     log: VecDeque<ConsoleLine>,
     /// Lines ever logged, also those `log` no longer has.
     logged: u64,
+    /// The last print made while `developer` was on, and how many those were.
+    last_print: (u64, String),
     log_clears: u64,
     history: VecDeque<String>,
     dirty: bool,
@@ -1104,6 +1108,7 @@ impl CVarRegistry {
             setinfo: BTreeMap::new(),
             log: VecDeque::with_capacity(256),
             logged: 0,
+            last_print: (0, String::new()),
             log_clears: 0,
             history: VecDeque::new(),
             dirty: false,
@@ -1706,23 +1711,48 @@ impl CVarRegistry {
     pub fn print(&mut self, text: &str) {
         for piece in text.split_inclusive('\n') {
             let line = piece.strip_suffix('\n');
-            self.info(line.unwrap_or(piece));
+            self.push_log(LogLevel::Info, line.unwrap_or(piece));
             if let (None, Some(last)) = (line, self.log.back_mut()) {
                 last.open = true;
             }
         }
+        self.keep_print(text);
     }
 
     pub fn info(&mut self, text: impl Into<String>) {
-        self.push_log(LogLevel::Info, text);
+        self.print_line(LogLevel::Info, text.into());
     }
 
     pub fn warn(&mut self, text: impl Into<String>) {
-        self.push_log(LogLevel::Warning, text);
+        self.print_line(LogLevel::Warning, text.into());
     }
 
     pub fn error(&mut self, text: impl Into<String>) {
-        self.push_log(LogLevel::Error, text);
+        self.print_line(LogLevel::Error, text.into());
+    }
+
+    fn print_line(&mut self, level: LogLevel, text: String) {
+        self.keep_print(&text);
+        self.push_log(level, text);
+    }
+
+    /// `Con_DPrintf` (hw.dll `0x101bb8c0`): only with `developer`, and not over the game.
+    pub fn developer(&mut self, text: impl Into<String>) {
+        if self.get_f32("developer") != 0.0 {
+            self.push_log(LogLevel::Developer, text);
+        }
+    }
+
+    /// What `Con_Printf` (hw.dll `0x101bc070`) keeps for `Con_DrawNotify`: the text of one call.
+    fn keep_print(&mut self, text: &str) {
+        if self.get_f32("developer") != 0.0 {
+            self.last_print = (self.last_print.0 + 1, text.to_string());
+        }
+    }
+
+    /// How many prints were made while `developer` was on, and the last of them.
+    pub fn last_print(&self) -> (u64, &str) {
+        (self.last_print.0, &self.last_print.1)
     }
 
     /// Runs a line sent from the console, which also shows and remembers it, even an empty one
@@ -1970,7 +2000,9 @@ impl CVarRegistry {
 
         match cmd.as_str() {
             "echo" => {
-                self.info(args.join(" "));
+                self.push_log(LogLevel::Info, args.join(" "));
+                // Word by word, then the line end: a print of its own.
+                self.keep_print("");
             }
             "clear" => {
                 self.log.clear();

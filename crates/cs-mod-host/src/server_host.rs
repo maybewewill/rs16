@@ -2585,6 +2585,11 @@ impl ServerHostUserMsgInterceptor {
             // `user_kill`, `cs_user_spawn`, `give_item`): skip synchronous `register_message`
             // recursion, but still record the event so `register_event` fires immediately once
             // the outer AMXX callback unwinds.
+            // The engine's own messages (their name is a number) are only effects, and would crowd
+            // out the others.
+            if msg_name.starts_with(|c: char| c.is_ascii_digit()) {
+                return UserMsgIntercept::Pass;
+            }
             let msg_id = cs_amxx::message_number(eng, msg_name);
             let (msg_dest, ent_index, _) = msg_dest_to_amxx(dest);
             let mut bridge = self.bridge.lock().unwrap_or_else(|e| e.into_inner());

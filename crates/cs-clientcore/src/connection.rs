@@ -30,9 +30,9 @@ use cs_proto48::handshake::{
 use cs_proto48::info::InfoString;
 use cs_proto48::messages::{
     MoveVarsMsg, PacketEntitiesMsg, ResourceEntry, ServerInfoMsg, SvcMessage, SvcParseContext,
-    WeaponRecords, clc, entity_schema_name, parse_svc_stream_partial, write_clc_cvarvalue2,
-    write_clc_delta, write_clc_fileconsistency, write_clc_move_ex, write_clc_resourcelist,
-    write_clc_stringcmd, write_clc_voicedata,
+    UpdateLoad, WeaponRecords, clc, entity_schema_name, parse_svc_stream_partial,
+    write_clc_cvarvalue2, write_clc_delta, write_clc_fileconsistency, write_clc_move_ex,
+    write_clc_resourcelist, write_clc_stringcmd, write_clc_voicedata,
 };
 use cs_proto48::netchan::{
     FRAGMENT_C2S_SIZE, FRAGMENT_S2C_MAX_SIZE, NetChan, SplitPacketAssembler,
@@ -510,7 +510,7 @@ impl<T: PacketTransport> Connection<T> {
             http_fetcher: None,
             custom_spray: None,
             requested_sprays: BTreeSet::new(),
-            net_graph: NetGraphTelemetry::new(),
+            net_graph: NetGraphTelemetry::default(),
         };
         conn.userinfo = conn.base_userinfo();
         conn
@@ -638,6 +638,7 @@ impl<T: PacketTransport> Connection<T> {
         if self.chan.as_ref().map(|c| c.incoming_sequence) != before {
             self.run_prediction(now, Pass::Redo);
         }
+        self.note_picture();
         if self.in_handshake() {
             self.send_due(now);
         }
@@ -736,7 +737,6 @@ impl<T: PacketTransport> Connection<T> {
         {
             self.disconnect_with(SERVER_TIMEOUT_REASON.to_string());
         }
-        self.net_graph.prune_windows(now);
         self.poll_http_downloads(now);
     }
 
@@ -1070,22 +1070,12 @@ impl<T: PacketTransport> Connection<T> {
 
     /// The numbered command goes out with a later packet: its sequence is used up all the same.
     fn choke_command(&mut self, now: f64) {
-        let cmd_lerp = self.command_lerp();
-        let cmdrate = self.cvars.float("cl_cmdrate");
         let Some(chan) = self.chan.as_mut() else {
             return;
         };
         let sequence = chan.outgoing_sequence;
         chan.outgoing_sequence = sequence.wrapping_add(1);
-        self.net_graph.record_outgoing(
-            sequence,
-            0,
-            now,
-            false,
-            cmd_lerp,
-            self.last_cmd.lerp_msec,
-            cmdrate,
-        );
+        self.net_graph.command_made(sequence, now, None);
     }
 
     /// `cl_cmdbackup` as `CL_Move` reads it: truncated, 0..=8.
@@ -2143,7 +2133,9 @@ impl<T: PacketTransport> Connection<T> {
 
     /// Parses, handles and records one inbound `svc_*` stream; true when it did not parse to
     /// its end.
-    fn process_stream(&mut self, now: f64, stream: &[u8]) -> bool {
+    /// Reads the messages of `stream`; for the net graph it is `bytes` long.
+    fn process_stream(&mut self, now: f64, stream: &[u8], bytes: usize) -> bool {
+        self.ctx.update_load = UpdateLoad::default();
         let (messages, error) = parse_svc_stream_partial(stream, &mut self.ctx);
         // While `record` waits for its first uncompressed entity update no network frame is
         // written; `CL_ParsePacketEntities` and `CL_ParseServerInfo` (hw.dll `0x1019f0d0`,
@@ -2163,6 +2155,9 @@ impl<T: PacketTransport> Connection<T> {
             self.handle_svc(message, now);
         }
         self.end_print_line();
+        let in_game = self.state == ConnState::InGame;
+        self.net_graph
+            .end_update(&self.ctx.update_load, bytes, in_game);
         // A stream that ended the connection never gets here in the original.
         if self.state.is_terminal() {
             return error.is_some();
@@ -2244,7 +2239,7 @@ impl<T: PacketTransport> Connection<T> {
                 }
                 self.chan = Some(NetChan::new(FRAGMENT_C2S_SIZE));
                 self.last_received = self.now;
-                self.net_graph.reset();
+                self.net_graph = NetGraphTelemetry::default();
                 self.next_send_at = f64::NEG_INFINITY;
                 self.send_stringcmd("new");
             }
@@ -2286,7 +2281,6 @@ impl<T: PacketTransport> Connection<T> {
             self.stats.parse_errors += 1;
             return;
         };
-        let prev_in_seq = chan.incoming_sequence;
         let incoming = match chan.process_packet(datagram) {
             Ok(Some(incoming)) => incoming,
             // Duplicate or out-of-order packet.
@@ -2298,15 +2292,7 @@ impl<T: PacketTransport> Connection<T> {
         };
         self.last_received = now;
         self.ctx.last_incoming_seq = (incoming.sequence & 0xFF) as u8;
-        let updaterate = self.cvars.float("cl_updaterate").clamp(10.0, 102.0);
-        self.net_graph.record_incoming(
-            incoming.sequence,
-            prev_in_seq,
-            incoming.sequence_ack,
-            datagram.len(),
-            now,
-            updaterate,
-        );
+        self.net_graph.packet_in(datagram.len(), now);
 
         // While a download is pending, progress is fragment bytes arriving (or a finished
         // file), not just any datagram: a server that sends nothing useful times out.
@@ -2321,7 +2307,9 @@ impl<T: PacketTransport> Connection<T> {
         // A stream that does not parse to its end still yields the messages before the bad
         // one; the rest of that stream is lost (no message boundary), the connection goes on.
         self.frames.start_message(incoming.sequence);
-        let failed = self.process_stream(now, &incoming.payload);
+        let in_game = self.state == ConnState::InGame;
+        self.net_graph.begin_update(incoming.sequence, in_game);
+        let failed = self.process_stream(now, &incoming.payload, datagram.len());
         self.late_streams.extend(incoming.completed_normal_stream);
         self.late_files.extend(incoming.completed_file_stream);
         if self.opcode_log.len() > 2 * OPCODE_LOG_CAPACITY {
@@ -2336,7 +2324,7 @@ impl<T: PacketTransport> Connection<T> {
     /// first the messages, then the file.
     fn read_fragments(&mut self, now: f64) {
         for stream in std::mem::take(&mut self.late_streams) {
-            if self.process_stream(now, &stream) {
+            if self.process_stream(now, &stream, stream.len()) {
                 self.stats.parse_errors += 1;
             }
         }
@@ -2495,13 +2483,16 @@ impl<T: PacketTransport> Connection<T> {
             SvcMessage::PacketEntities(_) if matches!(frame_outcome, FrameOutcome::Refused(_)) => {
                 self.last_entity_seq = None;
                 self.notify(0, FLUSH_TEXT.to_string(), 1.0, WARNING_COLOR);
-                self.net_graph.mark_invalid_delta(sequence);
+                self.net_graph.entities(false);
             }
-            SvcMessage::Choke => {
-                self.net_graph.mark_choked(sequence);
+            SvcMessage::Choke => self.net_graph.mark_choked(),
+            SvcMessage::PacketEntities(update) => {
+                self.net_graph.entities(true);
+                self.apply_entities(&update, now);
             }
-            SvcMessage::PacketEntities(update) => self.apply_entities(&update, now),
             SvcMessage::ClientData { parsed, .. } => {
+                let acknowledged = self.chan.as_ref().map_or(0, |c| c.incoming_acknowledged);
+                self.net_graph.client_data(acknowledged, now);
                 self.client_data = Some(parsed);
                 self.weapon_records = self
                     .ctx
@@ -2883,27 +2874,31 @@ impl<T: PacketTransport> Connection<T> {
         }
     }
 
-    /// The interpolation part of a command as the net graph draws it.
-    fn command_lerp(&self) -> f32 {
-        let interp = self.frames.settings.interp;
-        if interp > 0.001 && self.frames.clock.time > 0.0 {
-            ((self.frames.clock.time - self.frames.clock.mtime[0]) / f64::from(interp))
-                .clamp(0.0, 3.0) as f32
-        } else {
-            (f32::from(self.last_cmd.lerp_msec) / 100.0).clamp(0.0, 3.0)
+    /// How far the coming picture is between two updates, for the net graph (hw.dll `0x1019d660`).
+    fn note_picture(&mut self) {
+        if self.state != ConnState::InGame || self.frames.valid_sequence == 0 {
+            return;
         }
+        let clock = &self.frames.clock;
+        let interp = self.frames.settings.interp;
+        let lerp = if clock.mtime[0] == clock.mtime[1] || interp <= 0.001 {
+            1.0
+        } else {
+            ((clock.time - clock.mtime[0]) / f64::from(interp)) as f32
+        };
+        self.net_graph.picture(lerp);
+    }
+
+    /// `CL_Move` (hw.dll `0x101a3a40`) before the resource list is here: in every frame a packet
+    /// with nothing but what is reliable, and no command.
+    fn send_empty_packet(&mut self, now: f64) {
+        self.cmd_queue.clear();
+        self.transmit(&[], 0, now);
     }
 
     /// One netchan packet: `clc_move` with every command numbered since the previous packet (or
     /// the last command repeated with `msec = 0`) and `cl_cmdbackup` older ones, then
     /// `clc_delta` when there is a delta base.
-    /// `CL_Move` (hw.dll `0x101a3a40`) before the resource list is here: in every frame a packet
-    /// with nothing but what is reliable, and no command.
-    fn send_empty_packet(&mut self, now: f64) {
-        self.cmd_queue.clear();
-        self.transmit(&[], now);
-    }
-
     fn send_netchan_packet(&mut self, now: f64) {
         if self.can_move() {
             while self.cmd_queue.len() > 1 {
@@ -2993,18 +2988,19 @@ impl<T: PacketTransport> Connection<T> {
         {
             write_clc_delta(&mut unreliable, seq);
         }
+        let own = unreliable.as_slice().len();
         // All of it or nothing; what does not fit is lost.
         if self.datagram.len() + unreliable.as_slice().len() <= MAX_MOVE_PACKET {
             unreliable.write_bytes(&self.datagram);
         }
         self.datagram.clear();
         self.voice_queued = false;
-        self.transmit(unreliable.as_slice(), now);
+        self.transmit(unreliable.as_slice(), own, now);
     }
 
-    /// `Netchan_Transmit` with this payload beside the reliable part.
-    fn transmit(&mut self, unreliable: &[u8], now: f64) {
-        let cmd_lerp = self.command_lerp();
+    /// `Netchan_Transmit` with this payload beside the reliable part; `own` bytes of it are the
+    /// commands.
+    fn transmit(&mut self, unreliable: &[u8], own: usize, now: f64) {
         let Some(chan) = self.chan.as_mut() else {
             return;
         };
@@ -3018,20 +3014,11 @@ impl<T: PacketTransport> Connection<T> {
             }
             None => chan.build_packet(unreliable),
         };
-        let lerp_msec = self.last_cmd.lerp_msec;
-        let cmdrate = self.cvars.float("cl_cmdrate");
         self.send(&packet, now);
         self.cleartime =
             self.cleartime.max(now) + (packet.len() + UDP_HEADER_BYTES) as f64 / CLIENT_RATE;
-        self.net_graph.record_outgoing(
-            outgoing_seq,
-            packet.len(),
-            now,
-            true,
-            cmd_lerp,
-            lerp_msec,
-            cmdrate,
-        );
+        self.net_graph.command_made(outgoing_seq, now, Some(own));
+        self.net_graph.packet_out(packet.len(), now);
     }
 }
 
@@ -3385,7 +3372,7 @@ mod fx_tests {
     /// Parses one inbound stream the way `handle_netchan` does: handle it, then archive it.
     fn gap121_feed(conn: &mut Connection<cs_transport::LoopbackEndpoint>, now: f64, bytes: &[u8]) {
         assert!(
-            !conn.process_stream(now, bytes),
+            !conn.process_stream(now, bytes, bytes.len()),
             "fixture stream parses to its end"
         );
     }
@@ -3696,40 +3683,35 @@ mod fx_tests {
         // leaves no room for are lost, not sent later under a number of another command.
         assert!(conn.cmd_queue.is_empty());
         assert_eq!(conn.chan.as_ref().unwrap().outgoing_sequence, 17);
-        assert_eq!(conn.net_graph().outgoing_sample(15).bytes, 0);
-        assert!((100..400).contains(&conn.net_graph().outgoing_sample(16).bytes));
+        assert!(conn.net_graph().command(15).held);
+        assert!((100..400).contains(&conn.net_graph().command(16).bytes));
     }
 
     #[test]
     fn voice_waits_in_the_client_datagram_and_goes_whole_or_not_at_all() {
-        let mut conn = connection();
+        let mut hub = LoopbackHub::new();
+        let cfg = ConnectionConfig::new("t", 1, "0123456789abcdef0123456789abcdef");
+        let mut conn = Connection::new(hub.connect(), PeerAddr::Loopback(0), cfg);
         conn.chan = Some(NetChan::new(FRAGMENT_C2S_SIZE));
-        let bytes = |conn: &Connection<_>| {
-            let seq = conn.chan.as_ref().unwrap().outgoing_sequence - 1;
-            conn.net_graph().outgoing_sample(seq).bytes
-        };
+        let mut bytes = || std::iter::from_fn(|| hub.recv()).last().unwrap().1.len();
         // The first packets have fewer backup commands.
         for i in 0..4 {
             conn.send_netchan_packet(0.5 + 0.1 * f64::from(i));
         }
-        let empty = bytes(&conn);
+        let empty = bytes();
         conn.send_voice_data(&[7; 100]);
         assert!(conn.voice_queued());
         conn.send_netchan_packet(1.1);
-        assert_eq!(bytes(&conn), empty + 103);
+        assert_eq!(bytes(), empty + 103);
         assert!(!conn.voice_queued() && conn.datagram.is_empty());
         // The packet has 2048 bytes for moves and datagram together, after a header of 8.
-        let room = 2048 - (empty as usize - 8) - 3;
+        let room = 2048 - (empty - 8) - 3;
         conn.send_voice_data(&vec![7; room]);
         conn.send_netchan_packet(1.2);
-        assert_eq!(bytes(&conn), 8 + 2048);
+        assert_eq!(bytes(), 8 + 2048);
         conn.send_voice_data(&vec![7; room + 1]);
         conn.send_netchan_packet(1.3);
-        assert_eq!(
-            bytes(&conn),
-            empty,
-            "too long: lost with everything beside it"
-        );
+        assert_eq!(bytes(), empty, "too long: lost with everything beside it");
         assert!(conn.datagram.is_empty());
         // `cls.datagram` has 6000 bytes; a frame that does not fit is the one that is lost.
         conn.send_voice_data(&[7; 4000]);
@@ -3908,71 +3890,55 @@ mod fx_tests {
     }
 
     #[test]
-    fn connection_net_graph_tracks_drops_choke_invalid_delta_rtt_and_lerp() {
+    fn the_net_graph_hears_of_every_update_and_command() {
         use cs_proto48::messages::{
-            write_svc_choke, write_svc_packetentities_delta, write_svc_time,
+            write_svc_choke, write_svc_clientdata, write_svc_packetentities_delta, write_svc_time,
         };
 
         let mut conn = connection();
         conn.chan = Some(NetChan::new(FRAGMENT_C2S_SIZE));
         let reg = cs_proto48::delta::DeltaRegistry::cs16_default();
         conn.ctx.deltas = reg.clone();
-        conn.queue_cmd(GoldSrcUserCmd {
-            msec: 10,
-            lerp_msec: 33,
-            ..Default::default()
-        });
-        conn.send_netchan_packet(1.000);
-        assert_eq!(conn.net_graph().lerp_msec(), 33);
-        assert!(conn.net_graph().last_out_bytes() > 0);
-        assert_eq!(conn.net_graph().out_packets_per_sec(), 1.0);
+        conn.state = ConnState::InGame;
+        conn.queue_cmd(GoldSrcUserCmd::default());
+        conn.queue_cmd(GoldSrcUserCmd::default());
+        conn.send_netchan_packet(1.0);
+        assert!(conn.net_graph().command(1).held);
+        assert!(!conn.net_graph().command(2).held && conn.net_graph().command(2).bytes > 0);
 
-        // Simulate server NetChan sending seq 1 (acking client seq 1 at t=1.040 -> 40 ms RTT).
+        // The update answers the second command after 40 ms.
         let mut srv = NetChan::new(FRAGMENT_S2C_MAX_SIZE);
-        srv.incoming_sequence = 1;
-        let mut payload1 = MsgWriter::new();
-        write_svc_time(&mut payload1, 1.04);
-        let pkt1 = srv.build_packet(&payload1.into_bytes());
-        conn.handle_datagram(&pkt1, 1.040);
+        srv.incoming_sequence = 2;
+        let mut update = |choked: bool| {
+            let mut w = MsgWriter::new();
+            write_svc_time(&mut w, 1.04);
+            if choked {
+                write_svc_choke(&mut w);
+            }
+            let schema = reg.get("clientdata_t").unwrap();
+            write_svc_clientdata(&mut w, schema, None, &GoldSrcClientData::default(), 1.04);
+            srv.build_packet(&w.into_bytes())
+        };
+        let first = update(false);
+        let _lost = update(false);
+        let third = update(true);
+        conn.handle_datagram(&first, 1.04);
+        let seen = *conn.net_graph().update(1);
+        assert_eq!(usize::from(seen.bytes), first.len());
+        assert!(seen.load.client > 0 && (seen.latency - 0.04).abs() < 1e-6);
+        assert!(seen.refused && !seen.lost, "it had no entities");
+        conn.handle_datagram(&third, 1.06);
+        assert!(conn.net_graph().update(2).lost);
+        assert!(conn.net_graph().update(3).choked);
 
-        assert_eq!(conn.net_graph().last_in_bytes(), pkt1.len() as u32);
-        assert!((conn.net_graph().ping_ms() - 40.0).abs() < 0.1);
-        assert_eq!(conn.net_graph().total_dropped(), 0);
-
-        // Drop server seq 2 by advancing server outgoing_sequence once without delivering it.
-        let _dropped = srv.build_packet(&[]);
-        // Seq 3 carries `svc_choke` and a delta referencing unknown frame 99 (refused -> InvalidDelta).
-        let empty_base: BTreeMap<u16, (u8, cs_proto48::delta::DeltaRecord)> = BTreeMap::new();
-        let mut payload3 = MsgWriter::new();
-        write_svc_choke(&mut payload3);
-        write_svc_packetentities_delta(
-            &mut payload3,
-            &reg,
-            32,
-            99,
-            &empty_base,
-            &empty_base,
-            &[],
-            1.06,
-        );
-        let pkt3 = srv.build_packet(&payload3.into_bytes());
-        conn.handle_datagram(&pkt3, 1.060);
-
-        assert_eq!(conn.net_graph().total_dropped(), 1);
-        assert_eq!(
-            conn.net_graph().incoming_sample(2).status,
-            crate::net_graph::PacketSampleStatus::Dropped
-        );
-        assert_eq!(conn.net_graph().total_choked(), 1);
-        assert!(conn.net_graph().incoming_sample(3).choked);
-        assert_eq!(conn.net_graph().total_invalid_delta(), 1);
-        assert_eq!(
-            conn.net_graph().incoming_sample(3).status,
-            crate::net_graph::PacketSampleStatus::InvalidDelta
-        );
-        assert_eq!(conn.net_graph().in_packets_per_sec(), 2.0);
-        assert!(conn.net_graph().loss_percent() > 0.0);
-        assert!(conn.net_graph().choke_percent() > 0.0);
+        // Entities against an update nobody has.
+        let none: BTreeMap<u16, (u8, cs_proto48::delta::DeltaRecord)> = BTreeMap::new();
+        let mut w = MsgWriter::new();
+        write_svc_packetentities_delta(&mut w, &reg, 32, 99, &none, &none, &[], 1.06);
+        let refused = srv.build_packet(&w.into_bytes());
+        conn.handle_datagram(&refused, 1.08);
+        let seen = conn.net_graph().update(4);
+        assert!(seen.refused && seen.load.entities > 0);
     }
 
     #[test]
