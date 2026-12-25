@@ -17,6 +17,7 @@ mod csx;
 mod cvars;
 mod debug;
 mod engine;
+pub mod entities;
 mod entvars;
 mod events;
 pub mod fakemeta;

@@ -71,7 +71,8 @@ cs-pm = { path = "crates/cs-pm" }
 cs-engine = { path = "crates/cs-engine" }
 cs-probe = { path = "crates/cs-probe" }
 cs-clientcore = { path = "crates/cs-clientcore" }
-cs-client = { path = "crates/cs-client" }
+# The web build takes it without the traced light.
+cs-client = { path = "crates/cs-client", default-features = false }
 cs-local = { path = "crates/cs-local" }
 cs-bot = { path = "crates/cs-bot" }
 cs-game = { path = "crates/cs-game" }

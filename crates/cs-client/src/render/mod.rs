@@ -33,6 +33,8 @@ pub mod skybox;
 #[cfg(not(target_arch = "wasm32"))]
 mod snapshot;
 pub mod sprite_renderer;
+#[cfg(feature = "rtx")]
+pub mod traced;
 
 /// Process-wide serializer for headless wgpu/Vulkan/DX12 device creation and teardown in tests.
 /// Windows Vulkan/DX12 ICD drivers can fault (`0xc0000005`) when multiple test threads concurrently
@@ -93,8 +95,8 @@ use crate::render::mdl_renderer::{DEFAULT_SKY_VEC, MdlPassParams, MdlRenderer, S
 #[cfg(feature = "rtx")]
 use crate::render::rtx::{RtxConfig, RtxFrameParams, RtxRenderer};
 use crate::render::scene::{
-    DrawLists, EntRenderMode, FramePass, ModelKind, ModelRegistry, SceneFrame, StudioDraw,
-    TransDraw, ViewBasis, build_pass_draw_lists,
+    BrushDraw, DrawLists, EntRenderMode, FramePass, ModelKind, ModelRegistry, SceneFrame,
+    StudioDraw, TransDraw, ViewBasis, build_pass_draw_lists,
 };
 use crate::render::shapes::StudioShapes;
 use crate::render::skybox::SkyboxRenderer;
@@ -617,6 +619,8 @@ pub struct Renderer {
     #[cfg(feature = "rtx")]
     rtx_config: RtxConfig,
     #[cfg(feature = "rtx")]
+    live: traced::live::Live,
+    #[cfg(feature = "rtx")]
     material_table: Option<MaterialTable>,
     last_render_dimensions: (u32, u32),
     pub egui_renderer: egui_wgpu::Renderer,
@@ -634,12 +638,35 @@ pub struct Renderer {
     inset_frames: u64,
 }
 
+fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    #[cfg(feature = "rtx")]
+    return traced::features(adapter);
+    #[cfg(not(feature = "rtx"))]
+    {
+        let _ = adapter;
+        wgpu::Features::empty()
+    }
+}
+
 /// Selects WebGL2 downlevel limits on GL backends so browser WebGL2 fallback stays within caps.
 pub fn required_limits_for_adapter(adapter: &wgpu::Adapter) -> wgpu::Limits {
     if adapter.get_info().backend == wgpu::Backend::Gl {
         wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits())
     } else {
-        wgpu::Limits::default().using_resolution(adapter.limits())
+        #[allow(unused_mut)]
+        let mut limits = wgpu::Limits::default().using_resolution(adapter.limits());
+        #[cfg(feature = "rtx")]
+        {
+            let can = adapter.limits();
+            limits.max_storage_buffers_per_shader_stage =
+                can.max_storage_buffers_per_shader_stage.clamp(8, 16);
+            limits.max_storage_buffer_binding_size = can
+                .max_storage_buffer_binding_size
+                .min(1 << 30)
+                .max(limits.max_storage_buffer_binding_size);
+            limits.max_buffer_size = can.max_buffer_size.min(1 << 30).max(limits.max_buffer_size);
+        }
+        limits
     }
 }
 
@@ -737,6 +764,43 @@ impl BackendPreference {
 }
 
 /// A pass over the world's picture and depth, the depth cleared.
+/// Has holes but cannot be seen through elsewhere.
+fn is_lattice(d: &BrushDraw) -> bool {
+    d.mode == EntRenderMode::TransAlpha && d.blend >= 1.0
+}
+
+/// `debug_mode` of the world for textures without light.
+const UNLIT: f32 = 2.0;
+
+/// Goes on in a picture that is there already.
+#[cfg(feature = "rtx")]
+fn over_world<'e>(
+    encoder: &'e mut wgpu::CommandEncoder,
+    (color, depth): (&wgpu::TextureView, &wgpu::TextureView),
+) -> wgpu::RenderPass<'e> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("cs16_3d_over_pass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: color,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: depth,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        ..Default::default()
+    })
+}
+
 fn begin_world<'e>(
     encoder: &'e mut wgpu::CommandEncoder,
     (color, depth): (&wgpu::TextureView, &wgpu::TextureView),
@@ -877,7 +941,7 @@ impl Renderer {
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("cs16-device"),
-                required_features: wgpu::Features::empty(),
+                required_features: wanted_features(&adapter),
                 required_limits: limits,
                 ..Default::default()
             })
@@ -983,7 +1047,7 @@ impl Renderer {
             let (device, queue) =
                 match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                     label: Some("cs16-headless-device"),
-                    required_features: wgpu::Features::empty(),
+                    required_features: wanted_features(&adapter),
                     required_limits: limits,
                     ..Default::default()
                 })) {
@@ -1127,6 +1191,8 @@ impl Renderer {
             fsr_config: FsrConfig::default(),
             #[cfg(feature = "rtx")]
             rtx_config: RtxConfig::default(),
+            #[cfg(feature = "rtx")]
+            live: traced::live::Live::new(config_format),
             #[cfg(feature = "rtx")]
             material_table: None,
             last_render_dimensions: init_dims,
@@ -1489,7 +1555,10 @@ impl Renderer {
         self.face_rects = map.face_rects();
         self.world_collision = Some(WorldCollision::from_bsp(map));
         #[cfg(feature = "rtx")]
-        self.rtx.on_map_loaded(sky);
+        {
+            self.rtx.on_map_loaded(sky);
+            self.live.forget_map();
+        }
         #[cfg(not(feature = "rtx"))]
         let _ = sky;
     }
@@ -1515,7 +1584,10 @@ impl Renderer {
         self.outlines.clear();
         self.world_collision = None;
         #[cfg(feature = "rtx")]
-        self.rtx.on_map_unloaded();
+        {
+            self.rtx.on_map_unloaded();
+            self.live.forget_map();
+        }
     }
 
     /// Configures AMD FidelityFX Super Resolution 1.0 (`r_fsr`, `r_fsr_quality`, `r_fsr_sharpness`).
@@ -1541,6 +1613,51 @@ impl Renderer {
         }
     }
 
+    /// All light of the world by rays (`r_rtx 3`) at a quality of 1 to 4; 0 = off.
+    #[cfg(feature = "rtx")]
+    pub fn set_traced_light(&mut self, level: i32) {
+        let can = self.device.limits().max_storage_buffers_per_shader_stage >= 16;
+        self.live.set_level(if can { level } else { 0 });
+    }
+
+    /// Shows only the light, on grey walls.
+    #[cfg(feature = "rtx")]
+    pub fn show_only_light(&mut self, on: bool) {
+        self.live.plain = on;
+    }
+
+    /// Shows only the paint of the walls, without light; white elsewhere.
+    #[cfg(feature = "rtx")]
+    pub fn show_only_paint(&mut self, on: bool) {
+        self.live.paint = on;
+    }
+
+    /// Leaves the walls as flat as they are.
+    #[cfg(feature = "rtx")]
+    pub fn show_flat_walls(&mut self, on: bool) {
+        self.live.flat = on;
+    }
+
+    /// For films: the picture waits for the traced light.
+    #[cfg(feature = "rtx")]
+    pub fn wait_for_traced_light(&mut self, on: bool) {
+        self.live.wait = on;
+    }
+
+    /// True while the light of the map is made ready; until then it is drawn as always.
+    #[cfg(feature = "rtx")]
+    pub fn traced_light_is_preparing(&self) -> bool {
+        self.live.is_preparing()
+    }
+
+    /// Why `r_rtx 3` draws this map as always, told once for each map.
+    pub fn take_traced_light_trouble(&mut self) -> Option<&'static str> {
+        #[cfg(feature = "rtx")]
+        return self.live.take_trouble();
+        #[cfg(not(feature = "rtx"))]
+        None
+    }
+
     #[cfg(feature = "rtx")]
     pub fn rtx_config(&self) -> RtxConfig {
         self.rtx_config
@@ -1563,8 +1680,15 @@ impl Renderer {
         }
         #[cfg(feature = "rtx")]
         {
+            // 3 has nothing in common with the two others.
+            let mode = cvars.get_i32("r_rtx");
+            self.set_traced_light(if mode >= 3 {
+                cvars.get_i32("r_rtx_quality").clamp(1, 4)
+            } else {
+                0
+            });
             self.set_rtx_config(RtxConfig {
-                mode: cvars.get_i32("r_rtx").clamp(0, 2),
+                mode: if mode >= 3 { 0 } else { mode.clamp(0, 2) },
                 shadows: cvars.get_bool("r_rtx_shadows"),
                 reflections: cvars.get_bool("r_rtx_reflections"),
                 gi: cvars.get_bool("r_rtx_gi"),
@@ -1636,6 +1760,22 @@ impl Renderer {
         let lm_view = self.bsp.lightmap_texture_view();
         self.rtx
             .ensure_scene_uploaded(&self.device, &self.queue, map, lm_view.as_ref(), mats)
+    }
+
+    #[cfg(feature = "rtx")]
+    fn prepare_traced_light(&mut self, vfs: Option<&Vfs>, styles: &[f32; 64]) -> bool {
+        let (map, sky, table) = (&self.loaded_map, &self.sky_textures, &self.material_table);
+        self.live.prepare(&self.device, &self.queue, || {
+            Some(traced::scene::Input {
+                map: map.clone()?,
+                sky: sky.as_ref()?.0.clone(),
+                materials: table
+                    .clone()
+                    .or_else(|| vfs.map(MaterialTable::load))
+                    .unwrap_or_default(),
+                styles: *styles,
+            })
+        })
     }
 
     /// Reads back the headless offscreen color target as tightly packed RGBA8 pixels
@@ -1946,6 +2086,15 @@ impl Renderer {
         pixels_per_point: f32,
         screenshot_path: Option<&Path>,
     ) -> Option<BspRenderStats> {
+        #[cfg(feature = "rtx")]
+        {
+            let kind = match (self.bsp.has_map(), self.live.is_ready()) {
+                (false, _) => "menu",
+                (_, false) => "normal",
+                _ => "traced",
+            };
+            self.live.frames.tick(kind);
+        }
         if scene.inset.is_some() {
             self.settle();
         } else {
@@ -2195,13 +2344,25 @@ impl Renderer {
         };
         #[cfg(not(feature = "rtx"))]
         let use_rtx = false;
+        #[cfg(feature = "rtx")]
+        let want_live = self.live.is_on()
+            && self.max_samples == traced::live::SAMPLES
+            && !use_rtx
+            && draws_world
+            && settings.overview.is_none();
+        #[cfg(feature = "rtx")]
+        let use_live =
+            want_live && !inset_pass && self.prepare_traced_light(scene.vfs, scene.lightstyles);
+        #[cfg(not(feature = "rtx"))]
+        let (want_live, use_live) = (false, false);
 
         // When `r_rtx` is active, resolve 3D world to single-sampled color+depth for BVH depth reads;
         // when `r_rtx == 0`, honor `gl_msaa` identically to vanilla GoldSrc.
         // The inset must not flip the sample count the main pass (maybe `r_rtx`, single sampled) uses.
+        // The traced light always works with all samples.
         let effective_msaa = if use_rtx || (inset_pass && want_rtx) {
             1
-        } else if settings.msaa_samples >= 4 {
+        } else if settings.msaa_samples >= 4 || want_live {
             self.max_samples
         } else {
             1
@@ -2244,7 +2405,14 @@ impl Renderer {
                 .ensure_screen_targets(&self.device, render_w, render_h);
         }
 
-        let (vx, vy, vw, vh) = if inset_pass {
+        #[cfg(feature = "rtx")]
+        let live_targets = if use_live {
+            self.live.targets(&self.device, (render_w, render_h))
+        } else {
+            None
+        };
+
+        let (vx, vy, vw, vh) = if inset_pass || use_live {
             (0.0, 0.0, render_w as f32, render_h as f32)
         } else {
             compute_viewport(render_w as f32, render_h as f32, settings.aspect_mode)
@@ -2253,7 +2421,8 @@ impl Renderer {
         // The bars beside a picture of another shape, the upscaler and the ray tracer have targets
         // or pixels of their own that nothing fills again.
         let whole = (vx, vy, vw, vh) == (0.0, 0.0, render_w as f32, render_h as f32);
-        let nothing_apart = whole && !use_fsr && !use_rtx || settings.scene.r_norefresh;
+        let nothing_apart =
+            whole && !use_fsr && !use_rtx && !use_live || settings.scene.r_norefresh;
         let kept = picture
             .as_ref()
             .filter(|_| self.picture_kept && self.bsp.has_map() && nothing_apart)
@@ -2311,7 +2480,7 @@ impl Renderer {
 
         let filter_mode = settings.texture_mode;
         let aniso = settings.anisotropy.clamp(1, 16);
-        let blend_light = self.sample_blend.is_some() && !settings.fullscreen;
+        let blend_light = self.sample_blend.is_some() && !settings.fullscreen && !use_live;
         self.bsp
             .set_texture_filter(&self.device, filter_mode, aniso);
         self.skybox.set_texture_filter(&self.device, filter_mode);
@@ -2359,8 +2528,18 @@ impl Renderer {
         let (bsp_dlight_buf, bsp_dlight_count) = lights_to_bsp_dlights(&scene.lights);
         let bsp_dlights = &bsp_dlight_buf[..bsp_dlight_count];
 
-        let scene_fog = settings.fog.scene.resolve(|| self.bsp.water_fog());
-        let gun_fog = settings.fog.gun.resolve(|| self.bsp.water_fog());
+        // Fog would lie under the light of the rays.
+        let fog_of = |fog: fog::HeldFog| {
+            (!use_live)
+                .then(|| fog.resolve(|| self.bsp.water_fog()))
+                .flatten()
+        };
+        let scene_fog = fog_of(settings.fog.scene);
+        let gun_fog = fog_of(settings.fog.gun);
+        #[cfg(feature = "rtx")]
+        for mdl in [&mut self.mdl_view, &mut self.mdl_scene] {
+            mdl.set_traced(use_live);
+        }
 
         let light_at = |pos: Vec3| {
             self.loaded_map.as_ref().map_or(
@@ -2653,6 +2832,8 @@ impl Renderer {
                     }
                 }
 
+                #[cfg(feature = "rtx")]
+                self.sprites.fires.clear();
                 if !lists.sprites.is_empty() {
                     let spr_params = SpritePassParams {
                         view_proj,
@@ -2744,6 +2925,10 @@ impl Renderer {
                 {
                     picked = Some((rtx_col, None, rtx_dep));
                 }
+                #[cfg(feature = "rtx")]
+                if let Some((color, depth)) = &live_targets {
+                    picked = Some((color, None, depth));
+                }
                 #[cfg(feature = "fsr")]
                 if picked.is_none()
                     && use_fsr
@@ -2760,6 +2945,10 @@ impl Renderer {
                 })
             };
 
+            #[cfg(feature = "rtx")]
+            let lit = self.live.lit();
+            #[cfg(feature = "rtx")]
+            let world_lit_view = lit.as_ref().unwrap_or(world_color_view);
             let target = (world_color_view, world_depth_view);
             let resolve = world_resolve.filter(|_| !blend_light);
             // A pass cannot read the picture it resolves into.
@@ -2781,7 +2970,8 @@ impl Renderer {
                 pass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
                 pass.set_scissor_rect(vx as u32, vy as u32, vw as u32, vh as u32);
 
-                let bsp_params = BspDrawParams {
+                #[allow(unused_mut)]
+                let mut bsp_params = BspDrawParams {
                     view_proj: world_view_proj,
                     camera_pos: camera.position,
                     gamma: settings.gamma,
@@ -2803,8 +2993,48 @@ impl Renderer {
                     r_vis: settings.culls_world(),
                     lights: scene.lights,
                 };
+                if use_live {
+                    bsp_params.debug_mode = UNLIT;
+                }
                 for step in SCENE_PASS_ORDER {
+                    // The rays light what is solid. The rest comes on top of the finished picture.
+                    #[cfg(feature = "rtx")]
+                    if use_live && step == ScenePass::WorldTranslucent {
+                        drop(pass);
+                        if let Some(gun) = &prepared_viewmodel {
+                            let target = (world_color_view, world_depth_view);
+                            let mut pass = over_world(&mut encoder, target);
+                            pass.set_viewport(vx, vy, vw, vh, 0.0, VIEWMODEL_DEPTH);
+                            frame_stats.mdl_draw_calls +=
+                                self.mdl_view.draw_counted(&mut pass, gun);
+                        }
+                        // What is written for the solid world must not be overwritten before use.
+                        let next = self.device.create_command_encoder(&Default::default());
+                        let solid = std::mem::replace(&mut encoder, next);
+                        self.queue.submit([solid.finish()]);
+                        let light_view = traced::live::View {
+                            view_proj: world_view_proj,
+                            gun_view_proj,
+                            gun_depth: VIEWMODEL_DEPTH,
+                            eye: camera.position,
+                            sky_box: skybox::box_scale(self.z_far),
+                            time: settings.time_sec,
+                            lights: &scene.lights,
+                            fires: &self.sprites.fires,
+                            styles: scene.lightstyles,
+                            boxes: self.mdl_scene.traced_boxes(),
+                            brushes: draw_lists
+                                .as_ref()
+                                .map(|l| [&l.solid_brush[..], &l.trans_brush[..]]),
+                            map: self.loaded_map.as_ref(),
+                        };
+                        self.live.draw(&self.queue, &mut encoder, &light_view);
+                        bsp_params.debug_mode = settings.debug_mode;
+                        pass = over_world(&mut encoder, (world_lit_view, world_depth_view));
+                        pass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
+                    }
                     match step {
+                        ScenePass::WorldTranslucent if use_live => {}
                         ScenePass::Skybox | ScenePass::WorldDecals
                             if settings.overview.is_some() => {}
                         ScenePass::Skybox => {
@@ -2846,14 +3076,31 @@ impl Renderer {
                                 &self.scratch_solid_brushes,
                                 settings.time_sec,
                             );
+                            if use_live && let Some(lists) = &draw_lists {
+                                // Lattices are solid too, though they are sorted with the glass.
+                                for p in &self.scratch_trans_brushes {
+                                    let at =
+                                        (p.slot as usize).checked_sub(lists.solid_brush.len() + 1);
+                                    if at.is_some_and(|at| is_lattice(&lists.trans_brush[at])) {
+                                        frame_stats.bsp_draw_calls +=
+                                            self.bsp.draw_entities_counted(
+                                                &mut pass,
+                                                std::slice::from_ref(p),
+                                                settings.time_sec,
+                                            );
+                                    }
+                                }
+                            }
                             if settings.overview.is_none() {
                                 frame_stats.decal_draw_calls +=
                                     self.decals.draw_solid_entities_counted(&mut pass);
                             }
                         }
                         ScenePass::OpaqueStudio => {
-                            frame_stats.mdl_draw_calls +=
-                                self.mdl_scene.draw_shadows_counted(&mut pass);
+                            if !use_live {
+                                frame_stats.mdl_draw_calls +=
+                                    self.mdl_scene.draw_shadows_counted(&mut pass);
+                            }
                             self.shapes.draw_boxes(&mut pass);
                             if let (Some(studio), Some(lists), false) = (
                                 &prepared_scene_studio,
@@ -2893,6 +3140,13 @@ impl Renderer {
                                 match run {
                                     TransDraw::Brush(brushes) => {
                                         for i in brushes.clone() {
+                                            #[cfg(feature = "rtx")]
+                                            if use_live
+                                                && (is_lattice(&lists.trans_brush[i])
+                                                    || self.live.draws_pane(&lists.trans_brush[i]))
+                                            {
+                                                continue;
+                                            }
                                             let slot = (lists.solid_brush.len() + i + 1) as u32;
                                             if let Ok(at) = self
                                                 .scratch_trans_brushes
@@ -2948,7 +3202,10 @@ impl Renderer {
             }
             // The gun (hw.dll `0x10243150`). It keeps the world's depth, so what is less than about
             // five units from the eye covers it.
-            if !use_rtx && let Some(gun) = &prepared_viewmodel {
+            if !use_rtx
+                && !use_live
+                && let Some(gun) = &prepared_viewmodel
+            {
                 pass.set_viewport(vx, vy, vw, vh, 0.0, VIEWMODEL_DEPTH);
                 pass.set_scissor_rect(vx as u32, vy as u32, vw as u32, vh as u32);
                 if !studio_shapes.replaces_model() {
@@ -2956,6 +3213,18 @@ impl Renderer {
                 }
                 self.shapes.draw_gun_boxes(&mut pass);
             }
+        }
+
+        #[cfg(feature = "rtx")]
+        if use_live {
+            #[cfg(feature = "fsr")]
+            let to = match self.fsr.scene_views() {
+                Some((color, ..)) if use_fsr => color,
+                _ => &view,
+            };
+            #[cfg(not(feature = "fsr"))]
+            let to = &view;
+            self.live.finish(&mut encoder, to);
         }
 
         // 2b. Optional real-time GPU BVH ray-tracing & edge-stopping à-trous denoising pass (`r_rtx > 0`).

@@ -1,0 +1,241 @@
+//! The hooks that came with the plugin core: each is called, with what the guide promises.
+
+mod bench;
+
+use bench::{Bench, host_with, logged, map, plugin, said};
+
+/// Notes the first call of each hook.
+const LISTENER: &str = r#"
+seen = []
+
+def first(name, text):
+    if name not in seen:
+        seen.append(name)
+        note(name + ":" + text)
+
+@mod.hook("player_duck", 0)
+def duck(e):
+    first("duck", str(e.player.slot == e.slot))
+
+@mod.hook("player_reset_max_speed", 1)
+def speed(e):
+    first("speed", str(e.player.slot == e.slot))
+
+@mod.hook("player_respawn", 0)
+def respawn(e):
+    first("respawn", str(e.player.slot == e.slot))
+
+@mod.hook("weapon_animation", 1)
+def anim(e):
+    first("anim", str(e.anim >= 0 and e.weapon_id > 0))
+
+@mod.hook("weapon_idle", 0)
+def idle(e):
+    first("idle", str(e.weapon_id > 0))
+"#;
+
+#[test]
+fn what_happens_all_the_time_is_told() {
+    let source = plugin("listener", LISTENER);
+    let mut b = Bench::with_host(host_with(&[("listener", &source)]));
+    b.add_bots(4);
+    b.run(3.0);
+    let _ = b.server.console_command("sv_restart 1");
+    b.run(3.0);
+    let said = b.stored("listener", "said").unwrap();
+    let words = ["duck", "speed", "respawn", "anim", "idle"];
+    for word in words.map(|w| format!("{w}:True")) {
+        assert!(said.contains(&word), "no {word} in {said}");
+    }
+}
+
+const WHO: &str = r#"
+@mod.hook("client_authorized", 1)
+def authorized(e):
+    note(f"{e.slot}={e.authid}")
+
+@mod.hook("post_usercmd", 1)
+def command(e):
+    if e.msec > 0 and not mod.storage.get("ran"):
+        mod.storage["ran"] = "yes"
+"#;
+
+#[test]
+fn bots_are_known_once_on_every_map() {
+    let source = plugin("who", WHO);
+    let mut b = Bench::with_host(host_with(&[("who", &source)]));
+    b.add_bots(2);
+    b.run(1.0);
+    let known = |b: &Bench| b.stored("who", "said").unwrap().matches("=BOT").count();
+    assert_eq!(known(&b), 2, "{:?}", b.stored("who", "said"));
+    assert_eq!(b.stored("who", "ran").as_deref(), Some("yes"));
+    b.server.change_map(map());
+    b.run(1.0);
+    b.add_bots(1);
+    let after = b.server.fake_client_count();
+    assert!(after > 0);
+    assert_eq!(known(&b), 2 + after);
+}
+
+const STOPPER: &str = r#"
+@mod.hook("player_duck", 0)
+def duck(e):
+    return HookAction.SUPERCEDE
+
+@mod.hook("weapon_holster", 0)
+def holster(e):
+    note(f"holster:{e.weapon_id > 0}")
+    return HookAction.SUPERCEDE
+
+@mod.hook("player_trace_attack", 0)
+def hit(e):
+    note(f"hit:{e.hitgroup}:{e.damage > 0}:{e.attacker_slot != e.victim_slot}:{len(e.direction)}")
+    e.damage = 0
+"#;
+
+#[test]
+fn a_plugin_may_stop_them() {
+    // It has to run, whatever the bots do.
+    let source = plugin("stopper", STOPPER);
+    let mut b = Bench::with_host(host_with(&[("stopper", &source)]));
+    b.add_bots(6);
+    b.run(20.0);
+    assert!(b.active("stopper"));
+    let said = b.stored("stopper", "said").unwrap_or_default();
+    println!("{said}");
+    assert!(!said.contains("False"), "{said}");
+}
+
+const TEAMS: &str = r#"
+spot = []
+
+@mod.hook("team_change", 1)
+def changed(e):
+    if spot:
+        note(f"{e.old_team}->{e.team}:{e.player.team == e.team}")
+
+@mod.hook("spawn_point", 0)
+def where(e):
+    if spot:
+        e.spot = spot[0]
+
+@mod.timer(2.0, repeat=False)
+def go():
+    e = mod.create_entity("info_target")
+    e.origin = (900.0, 800.0, 700.0)
+    spot.append(e)
+    p = mod.players()[0]
+    new = 3 - p.team
+    p.set_team(new)
+    p.respawn()
+
+@mod.hook("player_spawn", 1)
+def spawned(e):
+    if spot:
+        note(f"at:{int(e.player.entity.origin[0])}:{int(e.player.entity.origin[2])}")
+"#;
+
+#[test]
+fn a_new_team_is_told_and_the_spawn_point_is_the_plugins() {
+    let said = &said(&[("teams", TEAMS)], 1, 2.5)[0];
+    assert!(
+        said.contains("1->2:True") || said.contains("2->1:True"),
+        "{said}"
+    );
+    assert!(said.contains("at:900:701"), "{said}");
+}
+
+const BOXES: &str = r#"
+@mod.hook("weapon_box_dropped", 1)
+def dropped(e):
+    note(f"{e.entity.classname}:{e.entity.model}:{e.player.slot == e.slot}:{e.weapon_id > 0}")
+    e.entity.netname = "mine"
+
+@mod.timer(2.0, repeat=False)
+def drop():
+    mod.players()[0].drop_slot(2)
+
+@mod.timer(2.2, repeat=False)
+def look():
+    note(" ".join([b.netname for b in mod.entities("weaponbox")]))
+"#;
+
+#[test]
+fn a_dropped_weapon_has_its_model_when_it_is_told() {
+    let said = &said(&[("boxes", BOXES)], 1, 2.5)[0];
+    assert!(said.contains("weaponbox:models/w_"), "{said}");
+    assert!(!said.contains("w_weaponbox"), "{said}");
+    assert!(
+        said.contains(":True:True") && said.contains("mine"),
+        "{said}"
+    );
+}
+
+const ENDLESS: &str = r#"
+@mod.hook("round_end_check", 0)
+def check(e):
+    if mod.cvar("mp_c4timer") == "45":
+        note("kept")
+        return HookAction.SUPERCEDE
+
+@mod.hook("round_end", 1)
+def over(e):
+    note("over")
+
+@mod.timer(3.0, repeat=False)
+def kill():
+    for p in mod.players():
+        p.slay()
+"#;
+
+#[test]
+fn a_round_goes_on_while_a_plugin_wants_it() {
+    let run = |timer: &str| {
+        let source = plugin("endless", ENDLESS);
+        let mut b = Bench::with_host(host_with(&[("endless", &source)]));
+        let _ = b.server.console_command(&format!("mp_c4timer {timer}"));
+        b.add_bots(4);
+        b.run(3.5);
+        b.stored("endless", "said").unwrap_or_default()
+    };
+    let (kept, vanilla) = (run("45"), run("30"));
+    assert!(kept.contains("kept") && !kept.contains("over"), "{kept}");
+    assert!(vanilla.contains("over"), "{vanilla}");
+}
+
+const CVARS: &str = r#"
+@mod.hook("cvar_changed", 1)
+def changed(e):
+    note(f"{e.cvar}:{e.old}:{e.new}")
+"#;
+
+#[test]
+fn a_changed_cvar_is_told_once_and_the_password_never() {
+    let source = plugin("cvars", CVARS);
+    let mut b = Bench::with_host(host_with(&[("cvars", &source)]));
+    b.run(0.2);
+    for line in ["mp_c4timer 21", "rcon_password hidden", "mp_c4timer 22"] {
+        let _ = b.server.console_command(line);
+        b.run(0.1);
+    }
+    let _ = b.server.console_command("mp_c4timer 22");
+    b.run(0.1);
+    let said = b.stored("cvars", "said").unwrap();
+    assert!(said.contains(":21 mp_c4timer:21:22 "), "{said}");
+    assert_eq!(said.matches("mp_c4timer").count(), 2, "{said}");
+    assert!(
+        !said.contains("hidden") && !said.contains("rcon_password"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_hook_that_never_comes_is_named_in_the_log() {
+    let body = "@mod.hook('log_event', 1)\ndef a(e):\n    pass\n\n\
+                @mod.hook('team_change', 0)\ndef b(e):\n    pass\n\n\
+                @mod.hook('team_change', 1)\ndef c(e):\n    pass\n";
+    let source = plugin("deaf", body);
+    let (_, lines) = logged(|| host_with(&[("deaf", &source)]));
+    let told: Vec<_> = lines.iter().filter(|l| l.contains("never calls")).collect();
+    assert_eq!(told.len(), 2, "{lines:#?}");
+}

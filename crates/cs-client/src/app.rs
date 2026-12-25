@@ -6007,6 +6007,10 @@ impl Cs16App {
         });
         rt.renderer.sync_swapchain_latency(gl_vsync);
         rt.renderer.sync_modern_graphics(&self.cvars);
+        if let Some(why) = rt.renderer.take_traced_light_trouble() {
+            self.cvars
+                .error(format!("r_rtx 3: {why}, drawn without ray tracing"));
+        }
         let scene_time = scene_for_frame.as_ref().map(|s| s.time);
         rt.renderer.set_entity_scene(scene_for_frame);
         let screen_fade_draw = self
@@ -6290,6 +6294,8 @@ impl Cs16App {
             .decals
             .set_local_spray_player(self.session.local_slot().map(|s| s.saturating_add(1)));
         rt.renderer.set_next_frame_at(self.pacer.next_start());
+        #[cfg(feature = "rtx")]
+        rt.renderer.wait_for_traced_light(self.movie.is_some());
         let render_result = rt.renderer.render_frame(
             &render_cam,
             &settings,

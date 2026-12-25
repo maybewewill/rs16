@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 
 use cs_mod_api::{
     AdminFlags, ArmorKind, BarTimeSpec, CustomWeaponSpec, DhudMessageSpec, HookId, HookPhase,
-    HttpPostJsonSpec, HudDrawCmd, HudMessageSpec, LeaderboardEntry, MenuItemSpec, PlainHudSpec,
-    ScreenFadeSpec, ScreenShakeSpec, ShowMotdSpec, StandSpot, TeamKind, VfxOp, WalkSpot,
+    HttpPostJsonSpec, HudDrawCmd, HudMessageSpec, LeaderboardEntry, LiveValue, MenuItemSpec,
+    PlainHudSpec, ScreenFadeSpec, ScreenShakeSpec, ShowMotdSpec, StandSpot, TeamKind, VfxOp,
+    WalkSpot,
 };
 
 use crate::bridge::HostBridge;
@@ -17,6 +18,7 @@ pub struct MockPlayer {
     pub slot: u8,
     pub active: bool,
     pub alive: bool,
+    pub is_bot: bool,
     pub name: String,
     pub health: f32,
     pub max_health: f32,
@@ -53,6 +55,7 @@ impl MockPlayer {
             slot,
             active: true,
             alive: true,
+            is_bot: false,
             name: name.into(),
             health: 100.0,
             max_health: 100.0,
@@ -138,6 +141,12 @@ pub struct MockHostBridge {
     pub active_f32_args: [f32; 4],
     pub active_str_args: [String; 3],
     pub active_bytes: Vec<u8>,
+    /// What live calls answer, by name. `ent_get` without an answer here gives what `ent_set` set,
+    /// everything else nothing.
+    pub live_answers: BTreeMap<String, Result<LiveValue, String>>,
+    pub live_calls: Vec<(String, Vec<LiveValue>)>,
+    /// Models and other files the plugin wants the clients to have.
+    pub precached_files: Vec<String>,
     pub override_i32: Option<i32>,
     pub override_i32_2: Option<i32>,
     pub override_f32: Option<f32>,
@@ -220,6 +229,9 @@ impl Default for MockHostBridge {
             active_i32_args: [0; 6],
             active_f32_args: [0.0; 4],
             active_str_args: Default::default(),
+            live_answers: BTreeMap::new(),
+            live_calls: Vec::new(),
+            precached_files: Vec::new(),
             active_bytes: Vec::new(),
             override_i32: None,
             override_i32_2: None,
@@ -637,6 +649,10 @@ impl HostBridge for MockHostBridge {
         self.players.get(&slot).is_some_and(|p| p.alive)
     }
 
+    fn player_is_bot(&self, slot: u8) -> bool {
+        self.players.get(&slot).is_some_and(|p| p.is_bot)
+    }
+
     fn player_respawn(&mut self, slot: u8) -> i32 {
         self.respawns.push(slot);
         if let Some(p) = self.players.get_mut(&slot) {
@@ -960,6 +976,36 @@ impl HostBridge for MockHostBridge {
     fn precache_sound(&mut self, sample: &str) -> i32 {
         self.precached_sounds.push(sample.to_string());
         0
+    }
+
+    fn precache_model(&mut self, file: &str) -> i32 {
+        self.precached_files.push(file.to_string());
+        0
+    }
+
+    fn precache_generic(&mut self, file: &str) -> i32 {
+        self.precached_files.push(file.to_string());
+        0
+    }
+
+    fn live(&mut self, name: &str, args: &[LiveValue]) -> Result<LiveValue, String> {
+        let set = |calls: &[(String, Vec<LiveValue>)]| {
+            let of_field = |call: &&(String, Vec<LiveValue>)| {
+                call.0 == "ent_set" && call.1.len() == 3 && call.1.starts_with(args)
+            };
+            calls
+                .iter()
+                .rev()
+                .find(of_field)
+                .map(|call| call.1[2].clone())
+        };
+        let answer = match self.live_answers.get(name) {
+            Some(answer) => answer.clone(),
+            None if name == "ent_get" => Ok(set(&self.live_calls).unwrap_or_default()),
+            None => Ok(LiveValue::None),
+        };
+        self.live_calls.push((name.to_string(), args.to_vec()));
+        answer
     }
 
     fn emit_sound(&mut self, ent_idx: u16, channel: u8, sample: &str, volume: f32) -> i32 {

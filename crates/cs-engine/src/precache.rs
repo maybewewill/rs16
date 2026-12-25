@@ -105,10 +105,9 @@ impl PrecacheTables {
         // `rehlds/engine/sv_main.cpp`, read 2026-11-22).
         let mut model_flags = vec![0];
         for name in names {
-            if models.insert(&name, false).is_err() {
-                break;
+            if models.insert(&name, false).is_ok() {
+                model_flags.push(RES_FATALIFMISSING);
             }
-            model_flags.push(RES_FATALIFMISSING);
         }
         Self {
             models,
@@ -205,6 +204,13 @@ impl PrecacheTables {
         self.loader
             .as_ref()
             .is_some_and(|read| read(name).is_none())
+    }
+
+    /// Whether the server has the file `name`; `false` when it cannot look.
+    pub fn has_file(&self, name: &str) -> bool {
+        self.loader
+            .as_ref()
+            .is_some_and(|read| read(name).is_some())
     }
 
     /// Sets where studio models are read from and reads the `.mdl` models precached so far.
@@ -363,6 +369,24 @@ impl PrecacheTables {
     /// Whether `index` names a precached event (`g_psv.event_precache[index].pszScript`).
     pub fn event_exists(&self, index: u16) -> bool {
         index >= 1 && usize::from(index) < self.events.names.len()
+    }
+
+    /// The models, sounds and other files of the map, each without the empty entry 0.
+    pub fn model_names(&self) -> &[String] {
+        &self.models.names[1..]
+    }
+
+    pub fn sound_names(&self) -> &[String] {
+        &self.sounds.names[1..]
+    }
+
+    pub fn generic_names(&self) -> &[String] {
+        &self.generic.names[1..]
+    }
+
+    /// The models, sounds and other files that found their table full.
+    pub fn left_out(&self) -> [&[String]; 3] {
+        [&self.models, &self.sounds, &self.generic].map(|table| table.left_out.as_slice())
     }
 
     pub fn event_index(&self, name: &str) -> Option<u16> {
@@ -563,7 +587,12 @@ struct Table {
     names: Vec<String>,
     /// Lowercased, `/`-separated name to index.
     lookup: HashMap<String, u16>,
+    /// Names that found the table full, for a report. At most [`MAX_LEFT_OUT`].
+    left_out: Vec<String>,
 }
+
+/// Most names [`Table::left_out`] keeps.
+const MAX_LEFT_OUT: usize = 1024;
 
 impl Table {
     fn new(kind: &'static str, capacity: usize) -> Self {
@@ -572,6 +601,7 @@ impl Table {
             capacity,
             names: vec![String::new()],
             lookup: HashMap::from([(String::new(), 0)]),
+            left_out: Vec::new(),
         }
     }
 
@@ -588,6 +618,9 @@ impl Table {
             return Err(PrecacheError::TooLate);
         }
         if self.names.len() >= self.capacity {
+            if self.left_out.len() < MAX_LEFT_OUT && !self.left_out.iter().any(|n| n == name) {
+                self.left_out.push(name.to_string());
+            }
             return Err(PrecacheError::TableFull(self.kind));
         }
         // Lossless: capacity is at most 512.

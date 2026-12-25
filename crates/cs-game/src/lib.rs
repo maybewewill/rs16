@@ -231,6 +231,21 @@ fn boxed_kz_state() -> Box<kz::KzState> {
 }
 
 impl GameState {
+    /// Installs a hook sink while the usual one is taken, which is so inside of every hook. False
+    /// when one is there.
+    pub fn connect_hooks(&mut self, sink: impl FnOnce() -> Box<dyn mod_hooks::CsHookSink>) -> bool {
+        let taken = self.hook_sink.is_none();
+        if taken {
+            self.hook_sink = Some(sink());
+        }
+        taken
+    }
+
+    /// Ends what [`connect_hooks`](Self::connect_hooks) began.
+    pub fn disconnect_hooks(&mut self) {
+        self.hook_sink = None;
+    }
+
     #[cfg(test)]
     #[inline(never)]
     fn new() -> Self {

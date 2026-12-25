@@ -34,6 +34,11 @@ pub const LUMP_MODELS: usize = 14;
 
 pub const LIGHTMAP_ATLAS_SIZE: u32 = 2048;
 
+/// What the log says for a texture that is neither in the map nor in a wad.
+pub const TEXTURE_NOT_FOUND: &str = "texture is neither in the map nor in a wad file";
+/// What the log says when faces find no room in the light atlas.
+pub const LIGHT_LEFT_OUT: &str = "light of the map does not fit";
+
 #[derive(Debug, Error)]
 pub enum BspError {
     #[error("unsupported BSP version {0} (expected GoldSrc version 30)")]
@@ -2360,6 +2365,9 @@ fn parse_and_resolve_textures(
                 textures.push(compact_fallback_checkerboard(&name));
             }
         } else {
+            if !is_tool_texture(&name) {
+                warn!(texture = %name, "{TEXTURE_NOT_FOUND}");
+            }
             textures.push(if full_fallbacks < MAX_FULL_FALLBACKS {
                 full_fallbacks += 1;
                 fallback_checkerboard(&name)
@@ -2743,6 +2751,7 @@ fn build_render_geometry(
 
     let mut packer = ShelfPacker::new(LIGHTMAP_ATLAS_SIZE, LIGHTMAP_ATLAS_SIZE);
     let mut packed_faces = 0usize;
+    let mut left_out = 0usize;
 
     let neutral_rgb = [255u8; 2 * 2 * 3];
     let neutral_slot = packer.pack_rgb(2, 2, &neutral_rgb).unwrap_or((1, 1));
@@ -2848,6 +2857,8 @@ fn build_render_geometry(
                     let slot = packer.pack_rgb(lm_w, lm_h, &lm_rgb);
                     if slot.is_some() {
                         packed_faces += 1;
+                    } else {
+                        left_out += 1;
                     }
                     slot
                 } else {
@@ -2991,6 +3002,9 @@ fn build_render_geometry(
         });
     }
 
+    if left_out > 0 {
+        warn!(faces = left_out, "{LIGHT_LEFT_OUT}");
+    }
     let atlas = LightmapAtlas {
         width: LIGHTMAP_ATLAS_SIZE,
         height: LIGHTMAP_ATLAS_SIZE,

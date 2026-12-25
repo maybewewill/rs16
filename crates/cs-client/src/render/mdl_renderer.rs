@@ -1011,6 +1011,10 @@ pub struct MdlRenderer {
     shapes: StudioShapes,
     /// The bones or hit boxes of the prepared models.
     boxes: Vec<ShapeVertex>,
+    /// While rays light the picture the models are drawn without light, and their hit boxes are
+    /// noted here for the shadows: cubes from -1 to 1, one list a model.
+    #[cfg(feature = "rtx")]
+    traced: Option<Vec<Vec<Mat4>>>,
     cached_tex_cfg: TextureUploadConfig,
     prepared_draws: Vec<PreparedDraw>,
     scratch_uniform_bytes: Vec<u8>,
@@ -1489,11 +1493,24 @@ impl MdlRenderer {
             shell_bg: None,
             shell_tried: false,
             elights: Vec::new(),
+            #[cfg(feature = "rtx")]
+            traced: None,
         }
     }
 
     /// The frame's entity lights; each studio entity lights itself with up to three of them
     /// (`R_StudioEntityLight`).
+    #[cfg(feature = "rtx")]
+    pub(super) fn set_traced(&mut self, on: bool) {
+        self.traced = on.then(Vec::new);
+    }
+
+    /// The hit boxes of the prepared models.
+    #[cfg(feature = "rtx")]
+    pub(super) fn traced_boxes(&self) -> &[Vec<Mat4>] {
+        self.traced.as_deref().unwrap_or_default()
+    }
+
     pub fn set_elights(&mut self, elights: &[cs_clientcore::tempents::DynamicLight]) {
         self.elights.clear();
         self.elights.extend_from_slice(elights);
@@ -2015,6 +2032,26 @@ impl MdlRenderer {
                 &params.lights,
                 params.direct,
             );
+            #[cfg(feature = "rtx")]
+            let (ambient_light, shade_light, light_color) = if self.traced.is_some() {
+                (255.0, 0.0, Vec3::ONE)
+            } else {
+                (ambient_light, shade_light, light_color)
+            };
+            #[cfg(feature = "rtx")]
+            if let Some(all) = &mut self.traced {
+                let bones = &self.bone_scratch.bones[..bone_count];
+                let cube = |hit: &cs_assets::mdl::MdlHitbox| {
+                    let (lo, hi) = (hit.bbmin, hit.bbmax);
+                    Some(
+                        base_xf
+                            * *bones.get(hit.bone)?
+                            * Mat4::from_translation((lo + hi) * 0.5)
+                            * Mat4::from_scale((hi - lo) * 0.5),
+                    )
+                };
+                all.push(cached.mdl.hitboxes.iter().filter_map(cube).collect());
+            }
 
             let box_light = BoxLight {
                 ambient: ambient_light,

@@ -10,6 +10,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- **Classes for whole features in plugins**, the same in Python, Rust, Go and C++ (the C++ headers are not compiled yet), each with an example in `mods/examples/`. See section 4 of [the modding guide](docs/MODDING.md):
+  - `Scheduler`: functions that run later, once or again and again, for a player or with a name, to cancel and to move.
+  - `PlayerData`: values for each player, `data[player].points += 10`, there again when the player comes back; one plugin's own or shared by several.
+  - `Skins`: player models and weapons in the hands and on the ground, chosen by each player in a menu (`/skins`), for a team or for admins only, and remembered.
+- What plugins store is put into its files by the thread that writes them, so that a large file no longer holds up a frame.
+- **A check for maps**: `cargo xtask map-check FILE|FOLDER...` loads each map in a process of its own, starts a server on it, lets bots of both teams play for half a minute and says in plain sentences what is wrong: missing textures, models, sounds and sky, entities nobody knows, too few places to start, light that is missing, and limits past which an original client cannot join.
+
 ### Changed
 
 - **The custom radar looks and works like the one of CS2** (`cl_radar_custom 1`, the picture of the map stays): one thin rim in the color of the HUD with a white mark for north outside of it (`cl_radar_north`), and for every player of the team a disc in a color of their own with a white point to where they look (`cl_teammate_colors_show`: 0 one color, 1 a color each, 2 with a letter). A teammate outside is a triangle on the rim that turns with them; the player with the bomb is an orange square.
@@ -29,7 +38,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Plugins can tell bots from people: `player.is_bot`, `is_bot()`, `IsBot()`.
+- **Entities and traces for plugins, answered at once** in Python, Rust, Go and C++ (the C++ headers are checked by a compiler, but no module in C++ ran yet): make an entity and get it, read and set every field of `entvars_t`, find entities by class and within a radius, trace a line or a box and learn what it hit. Models and other files for the players to download: `precache_model`, `precache_generic`. See section 4 of [the modding guide](docs/MODDING.md).
+- **Sixteen more hooks for plugins:** hits before armour counts (`player_trace_attack`), ducking, idle, holstered and secondary fire of weapons, their animations, the speed of a player, respawn, buying, the choice of the spawn point, whether the round is won, a change of the team, a dropped weapon, a known Steam id, the answer of a client about a cvar, a changed cvar. A plugin that asks for a hook that never comes is told so in the log.
 - **83 cvars of the original that were unknown here**, with its defaults and flags, so that an old `autoexec.cfg` no longer sends them to the server. These have an effect: `r_dynamic`, `r_novis`, `r_norefresh`, `r_drawentities` (0, 2 bones, 3 and 4 hit boxes), `gl_wireframe` (1, 2), `r_wadtextures`, `chase_active`, `chase_back/right/up`, `dev_overview`, `scr_connectmsg/1/2` (with `r_norefresh 1` only, as there), `scr_printspeed`, `showpause`, `con_shifttoggleconsole`, `sdl_double_click_time/size`, the nine `room_*` of the reverb, `snd_show`, `ip`, `clientport`, `ip_clientport`, `ui_cmd_on_connect`, `disconcfgfile` and `sv_uploadmaxcount`. The descriptions of the others say that they do nothing. As in the original, a game with more than one place puts `r_dynamic`, `r_novis`, `gl_wireframe`, `chase_active` and `snd_show` back, and `r_drawentities` too unless the server allows cheats.
+- **All light traced, live in the game** (`r_rtx 3`, off by default, `Options -> Video -> Ray tracing`, desktop client only): sun, sky, lamps, bounced light, muzzle flashes, explosions and the flashlight are followed as rays instead of taken from the light the map was built with; metal, wet floors, water and glass mirror what is really there. Models and textures stay the original ones. It needs no special graphics card: the rays are ordinary compute shaders. `r_rtx_quality` goes from 1 (fast) over 2 (good, the default) and 3 (better) to 4 (max), which adds sun beams in the air, relief in stone and brick and sharp shadows of the sun for every pixel.
 - **Custom crosshair** (`cl_crosshair_custom 1`, off by default) with the cvars and the ten styles of CS2, its sizes counted in units of CS:GO or in pixels. `print_crosshair_code` gives a `CS16-` code with all its settings; `apply_crosshair_code` also takes the codes of CS:GO and of CS2.
 - **Radar with the overview picture of the map** (`cl_radar_custom 1`, off by default), with cvars for its size, place, zoom, icons and opacity. It shows the same things as the original radar, never enemies; teammates also move between the messages of the server, show where they look while they are in sight, and leave a cross where they died.
 - **Options with pages and texts of our own.** Crosshair, Radar and HUD are tabs beside the others, the crosshair with a live preview before a map, drawn from the installed game files while the page is open. Every setting says in plain words what it does in this client. Anti-aliasing, the anisotropic filter, the frame limit, the graphics card, and in builds that have them FSR and ray tracing, are on the page Video.
@@ -123,6 +136,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- **`run_usercmd` and `post_usercmd` in Python** gave the length of the command under the name `oldbuttons`; it is `ev.msec` now, and `oldbuttons` is in `player_pre_think` only.
+- **What plugins store is there after a restart.** `mod.storage`, the vaults and the leaderboards (`/rank`, `/top15`) of a `cs-server` were in memory only. They are files in `data/storage/` now, written beside the old one and at most every two seconds; a broken file is put aside and does not stop the server, and a second server in the same folder saves nothing there and says so. Keys may hold Steam ids: one with a `:` was dropped without a word.
+- **One error no longer ends a plugin.** It ends the callback it is in; the plugin keeps its other callbacks, its timers and its variables. A WASM module that trapped is started again. Only a flood of errors (100 in ten seconds) pauses a plugin, and `mod_reload` brings it back. Before, one bad line for one player unloaded the whole plugin until the next restart.
+- **Mistakes of a plugin are on the server's console** with its name, the file, the line and the message. An unknown name on a player, an entity or `mod` in Python is an error; `if not player.is_bto:` just never ran before. A WASM plugin without a permission is named there too, and calls made while a plugin is loaded are done when the map starts instead of being dropped.
 - `give` hands out weapons and items (`give ak47`, `give item_assaultsuit`) with `sv_cheats 1`. The server did not know the command.
 - `sv_showhitboxes` no longer covers the picture with the boxes around one's own eye.
 - A click on a tab of a menu window turns the page again.

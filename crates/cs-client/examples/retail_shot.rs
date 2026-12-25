@@ -15,6 +15,7 @@
 //!             [--player MODEL,WEAPON_MODEL,X,Y,Z,PITCH,YAW,GAIT_YAW,SEQUENCE,GAIT,GAIT_FRAME] [--shadow]
 //!             [--crowd COUNT] [--weather 1|2,SECONDS] [--streak X,Y,Z,X2,Y2,Z2[/X,...]]
 //!             [--muzzle-light RADIUS,RED,GREEN,BLUE]
+//!             [--rtx 1|2|3]
 //!             [--fit X0,Y0,X1,Y1] [--refine] [--near X0,Y0,X1,Y1[/X0,...]]
 //! ```
 //! `--refine` moves the eye (`--turn`: and turns it) until the parts of the picture named by `--near` are nearest to the
@@ -26,6 +27,11 @@
 //! `--decal` puts decals on the wall behind a pixel or at a point of the world. `--frames` draws the
 //! picture that many times and prints how long that takes; use a release build.
 //! `--streak` draws the streak of a ricochet from one point to another.
+//! `--rtx` lights it by rays at that quality (needs the feature `rtx`); use it with `--frames`.
+//! `--fly X,Y,Z,PITCH,YAW` comes from there in `--fly-frames` pictures; `--fly-out DIR` keeps the last ten.
+//! `--tour DIR` takes pictures to four sides from places all over the map instead, `--tour-places` of them.
+//! `--tour-clear DIR` does so before one of each kind of thing one can see through; with
+//! `--without-clear` those things are missing.
 //! `--weather` lets it rain (1) or snow (2) for some seconds before the picture.
 //! `--entities` also draws the map's sprites, and its brush entities with their render modes.
 //! `--cvars` sets the cvars the HUD and the buy grid are drawn with.
@@ -34,7 +40,7 @@
 
 use std::path::Path;
 
-use cs_assets::bsp::BspMap;
+use cs_assets::bsp::{BspMap, RenderBatch, RenderMode};
 use cs_assets::mdl::{BoneEvalParams, StudioModel};
 use cs_assets::scheme::SkyboxTextures;
 use cs_client::camera::{Camera, SidePlanes};
@@ -148,6 +154,79 @@ impl Rain<'_> {
             })
             .collect()
     }
+}
+
+/// Places where a player can stand, as far from each other as possible.
+fn places(map: &BspMap, collision: &WorldCollision, count: usize) -> Vec<Vec3> {
+    let all: Vec<Vec3> = map
+        .leafs
+        .iter()
+        .skip(1)
+        .filter(|l| l.contents == -1)
+        .filter_map(|l| {
+            let [low, high] = [l.mins, l.maxs].map(|v| Vec3::from(v.map(f32::from)));
+            let middle = (low + high) * 0.5;
+            let down = middle - Vec3::Z * 1000.0;
+            let stand = collision.trace_world(middle, down, Hull::Standing);
+            (!stand.start_solid && stand.fraction < 1.0).then(|| stand.end_pos + Vec3::Z * 17.0)
+        })
+        .collect();
+    let mut far = vec![f32::MAX; all.len()];
+    let mut out = Vec::new();
+    while out.len() < count {
+        let Some((i, _)) = far.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)) else {
+            break;
+        };
+        if far[i] < 32.0 {
+            break;
+        }
+        out.push(all[i]);
+        for (f, p) in far.iter_mut().zip(&all) {
+            *f = f.min(p.distance(all[i]));
+        }
+    }
+    out
+}
+
+/// A place before each kind of thing one can see through, looking at it: `(kind, eye, pitch, yaw)`.
+fn before_clear(map: &BspMap, collision: &WorldCollision) -> Vec<(String, Vec3, f32, f32)> {
+    let eyes = places(map, collision, 600);
+    let mut out: Vec<(String, Vec3, f32, f32)> = Vec::new();
+    for e in &map.entities {
+        let model = e.get("model").unwrap_or_default();
+        let brush = model
+            .strip_prefix('*')
+            .and_then(|n| map.models.get(n.parse::<usize>().ok()?));
+        let mode = e.get_i32("rendermode").unwrap_or(0);
+        if !matches!(mode, 1 | 2 | 3 | 5) {
+            continue;
+        }
+        let middle = brush.map_or_else(
+            || e.get_vec3("origin").unwrap_or_default(),
+            |m| (Vec3::from(m.mins) + Vec3::from(m.maxs)) * 0.5,
+        );
+        let kind = format!(
+            "{} {mode} {} {}",
+            e.classname(),
+            e.get("renderamt").unwrap_or("0"),
+            if brush.is_some() { "" } else { model }
+        );
+        if out.iter().any(|o| o.0 == kind) {
+            continue;
+        }
+        let sees = |eye: &&Vec3| {
+            let to = middle + (**eye - middle).clamp_length_max(20.0);
+            (60.0..900.0).contains(&eye.distance(middle))
+                && collision.trace_world(**eye, to, Hull::Point).fraction >= 1.0
+        };
+        let near = |a: &&Vec3, b: &&Vec3| a.distance(middle).total_cmp(&b.distance(middle));
+        if let Some(&eye) = eyes.iter().filter(sees).min_by(near) {
+            let d = (middle - eye).normalize_or(Vec3::X);
+            let pitch = -d.z.asin().to_degrees();
+            out.push((kind, eye, pitch, d.y.atan2(d.x).to_degrees()));
+        }
+    }
+    out
 }
 
 fn median(times: &mut [f64]) -> f64 {
@@ -1039,9 +1118,29 @@ fn main() {
     let mut vfs =
         Vfs::discover(Some(Path::new(&gamedir)), VfsConfig::default()).expect("game folder");
     vfs.set_language(Some(arg(&args, "--lang").unwrap_or("russian")));
-    let map = BspMap::load(&vfs, &args[0]).expect("map");
+    let mut map = BspMap::load(&vfs, &args[0]).expect("map");
     let sky = SkyboxTextures::load(&vfs, &map.skyname);
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
     let mut renderer = Renderer::new_headless(w, h).expect("GPU");
+    let before_clear = before_clear(&map, &WorldCollision::from_bsp(&map));
+    let without_clear = args.iter().any(|a| a == "--without-clear");
+    if without_clear {
+        let clear = |b: &&mut RenderBatch| {
+            matches!(
+                b.render_mode,
+                RenderMode::Transparent | RenderMode::Additive
+            )
+        };
+        for batch in map.batches.iter_mut().filter(clear) {
+            batch.index_count = 0;
+        }
+        map.entities.retain(|e| {
+            e.get("model").is_none_or(|m| m.starts_with('*'))
+                || !matches!(e.get_i32("rendermode"), Some(1 | 2 | 3 | 5))
+        });
+    }
     renderer.load_map(&map, &sky);
     // The server sends the `MaxRange` of the map as `sv_zmax`.
     let world = map.entities.iter().find(|e| e.classname() == "worldspawn");
@@ -1054,7 +1153,8 @@ fn main() {
     let hud = args.iter().any(|a| a == "--hud");
     cs_assets::vgui_font::set_font_language(arg(&args, "--lang").unwrap_or("russian"));
     let scene_def = hud_scene(arg(&args, "--scene").unwrap_or("spawn"));
-    let settings = RenderSettings {
+    #[cfg_attr(not(feature = "rtx"), expect(unused_mut))]
+    let mut settings = RenderSettings {
         gamma: opt("--gamma", 2.5),
         brightness: opt("--brightness", 1.0),
         anisotropy: opt("--ansio", 16.0) as u16,
@@ -1085,6 +1185,24 @@ fn main() {
     });
     if player.is_some() {
         entities.get_or_insert_default();
+    }
+    // SPRITE,X,Y,Z,FRAME,SCALE|...
+    for fire in arg(&args, "--fire").iter().flat_map(|f| f.split('|')) {
+        let (sprite, rest) = fire
+            .split_once(',')
+            .expect("--fire SPRITE,X,Y,Z,FRAME,SCALE");
+        let n: Vec<f32> = rest
+            .split(',')
+            .map(|v| v.parse().expect("number"))
+            .collect();
+        names.push(sprite.to_lowercase());
+        let model = ModelHandle(names.len() as u16 - 1);
+        let at = Vec3::new(n[0], n[1], n[2]);
+        let mut out = RenderEntity::new(cs_client::view::FIRST_TEMPENT, model, at);
+        out.rendermode = EntRenderMode::TransAdd;
+        out.frame = n[3];
+        out.scale = n[4];
+        entities.get_or_insert_default().push(out);
     }
     let weather = arg(&args, "--weather").map(|weather| {
         let (kind, seconds) = weather.split_once(',').expect("KIND,SECONDS");
@@ -1307,6 +1425,60 @@ fn main() {
         } else {
             Default::default()
         };
+        #[cfg(feature = "rtx")]
+        if let Some(level) = arg(&args, "--rtx") {
+            // `RUST_LOG=cs_client=debug` tells how strong the lamps are.
+            renderer.set_traced_light(level.parse().expect("--rtx 1 to 4"));
+            renderer.show_only_light(args.iter().any(|a| a == "--plain"));
+            renderer.show_only_paint(args.iter().any(|a| a == "--paint"));
+            renderer.show_flat_walls(args.iter().any(|a| a == "--flat"));
+            let mut waiting = true;
+            while waiting {
+                renderer
+                    .render_frame(&cam, &settings, &scene, Default::default(), &[], 1.0, None)
+                    .expect("frame");
+                waiting = renderer.traced_light_is_preparing();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if let Some(from) = arg(&args, "--fly") {
+                let v: Vec<f32> = from
+                    .split(',')
+                    .map(|v| v.parse().expect("number"))
+                    .collect();
+                let count = opt("--fly-frames", 60.0) as u32;
+                for i in 0..count {
+                    let left = 1.0 - (i + 1) as f32 / count as f32;
+                    let mut cam = cam.clone();
+                    cam.position += (Vec3::new(v[0], v[1], v[2]) - eye) * left;
+                    cam.pitch_deg += (v[3] - pitch) * left;
+                    cam.yaw_deg += (v[4] - yaw) * left;
+                    settings.time_sec = opt("--time", 1.0) + i as f32 / 60.0;
+                    if let Some(gun) = &mut scene.viewmodel {
+                        gun.transform =
+                            cs_client::render::mdl_renderer::viewmodel_transform_with_angles(
+                                cam.position - Vec3::Z * opt("--vmdrop", 1.0),
+                                cam.yaw_deg,
+                                cam.pitch_deg,
+                                0.0,
+                                Vec3::ZERO,
+                                mirrored,
+                            );
+                    }
+                    renderer
+                        .render_frame(&cam, &settings, &scene, Default::default(), &[], 1.0, None)
+                        .expect("frame");
+                    if let Some(dir) = arg(&args, "--fly-out")
+                        && i + 10 >= count
+                    {
+                        let (w, h, rgba) = renderer.readback_offscreen_rgba().expect("readback");
+                        let picture = image::RgbaImage::from_raw(w, h, rgba).expect("size");
+                        picture
+                            .save(format!("{dir}/fly{}.png", i + 10 - count))
+                            .expect("save");
+                    }
+                }
+            }
+        }
         renderer
             .render_frame(&cam, &settings, &scene, textures, &jobs, 1.0, None)
             .expect("frame");
@@ -1318,6 +1490,13 @@ fn main() {
             let mut times = [(); 2].map(|()| (Vec::new(), Vec::new()));
             let ms = |since: std::time::Instant| since.elapsed().as_secs_f64() * 1000.0;
             for _ in 0..frames {
+                if arg(&args, "--tour")
+                    .or(arg(&args, "--tour-clear"))
+                    .is_some()
+                {
+                    // The eye gets used to the light of the place.
+                    settings.time_sec += 0.05;
+                }
                 for (cpu, all) in &mut times[usize::from(rain.is_none())..] {
                     if let Some(rain) = &mut rain {
                         let mut quads = Vec::new();
@@ -1375,6 +1554,33 @@ fn main() {
             .to_rgb8()
     };
 
+    if let Some(dir) = arg(&args, "--tour-clear") {
+        for (i, (kind, eye, pitch, yaw)) in before_clear.iter().enumerate() {
+            shoot(*eye, *pitch, *yaw, player_legs)
+                .save(format!("{dir}/{i:02}.png"))
+                .expect("save");
+            println!(
+                "clear {i}: {kind} | {} {} {} {pitch} {yaw}",
+                eye.x, eye.y, eye.z
+            );
+        }
+        return;
+    }
+    if let Some(dir) = arg(&args, "--tour") {
+        for (i, eye) in places(&map, &collision, opt("--tour-places", 24.0) as usize)
+            .into_iter()
+            .enumerate()
+        {
+            for side in 0..4 {
+                let yaw = side as f32 * 90.0 + 20.0;
+                shoot(eye, 0.0, yaw, player_legs)
+                    .save(format!("{dir}/{i:02}-{side}.png"))
+                    .expect("save");
+            }
+            println!("place {i}: {} {} {}", eye.x, eye.y, eye.z);
+        }
+        return;
+    }
     let mut legs = player_legs;
     let (mut eye, mut pitch, mut yaw) = (Vec3::new(num(1), num(2), num(3)), num(4), num(5));
     if args.iter().any(|a| a == "--search") {

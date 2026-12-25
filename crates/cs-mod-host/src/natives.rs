@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+pub use cs_game::mod_hooks::PluginFile;
 use cs_mod_api::services::SharedPlatformServices;
 use cs_mod_api::{
     ArmorKind, BarTimeSpec, CustomWeaponSpec, DhudMessageSpec, HookId, HookPhase, HttpPostJsonSpec,
@@ -15,6 +16,7 @@ use cs_pm::collision::{Hull, WorldCollision};
 use glam::Vec3;
 use wasmi::{Caller, Extern, Memory, StoreLimits};
 
+use crate::live::{LiveError, LiveValue, at_load};
 use crate::places::{EntBox, PlaceWorld};
 
 pub const MAX_HOST_STR_BYTES: usize = 4096;
@@ -24,6 +26,8 @@ pub const MAX_HOST_PAYLOAD_BYTES: usize = 65_536;
 #[derive(Debug, Clone)]
 pub struct EntitySnap {
     pub index: u16,
+    /// Tells the entity from others that had or get its index.
+    pub serial: u32,
     pub classname: String,
     pub origin: [f32; 3],
     pub velocity: [f32; 3],
@@ -47,6 +51,8 @@ pub struct ClientSnap {
     pub deaths: i32,
     pub team: u8,
     pub alive: bool,
+    /// A bot or another fake client: nobody sits there.
+    pub is_bot: bool,
     pub active_weapon: u8,
     pub clip: i32,
     pub bpammo: i32,
@@ -61,6 +67,20 @@ pub struct ClientSnap {
     pub aim_origin: [f32; 3],
     pub admin_flags: u32,
     pub lang: String,
+}
+
+impl EntitySnap {
+    /// Its number for live calls.
+    pub fn handle(&self) -> i64 {
+        entity_handle(self.index, self.serial)
+    }
+}
+
+/// The number of an entity for plugins: its index and, from bit 16 on, its serial number plus one.
+/// It never means another entity that got the place later. A number below 65536 is an index and
+/// means who has the place now.
+pub fn entity_handle(index: u16, serial: u32) -> i64 {
+    (i64::from(serial) + 1) << 16 | i64::from(index)
 }
 
 /// Snapshot of engine state exposed read-only to WASM natives during a single invocation.
@@ -212,6 +232,13 @@ pub enum EngineOp {
     PrecacheSound {
         sample: String,
     },
+    /// While the plugin is loaded: a model or another file for the clients to have.
+    PrecacheFile(PluginFile),
+    /// A live call made while the plugin is loaded, see [`at_load`](crate::live::at_load).
+    Live {
+        name: String,
+        args: Vec<LiveValue>,
+    },
     Kick {
         slot: u8,
         reason: String,
@@ -362,10 +389,27 @@ pub enum EngineOp {
     HttpPostJson(HttpPostJsonSpec),
 }
 
+/// A live call on its way out of the module, which waits for the answer.
+#[derive(Debug)]
+pub struct LiveCall {
+    pub name: String,
+    pub args: Vec<LiveValue>,
+}
+
+impl std::fmt::Display for LiveCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "live call `{}`", self.name)
+    }
+}
+
+impl wasmi::errors::HostError for LiveCall {}
+
 /// Per-store host state accessible to `"cs16_mod"` and `"wasi_snapshot_preview1"` native imports.
 pub struct HostCallState {
     pub mod_id: String,
     pub permissions: Permissions,
+    /// The permissions this call needed and did not have, as bits.
+    pub refused: std::cell::Cell<u32>,
     pub http_hosts: Vec<String>,
     pub limits: StoreLimits,
     pub snapshot: EngineSnapshot,
@@ -373,6 +417,11 @@ pub struct HostCallState {
     pub storage_cache: BTreeMap<String, String>,
     pub storage_writes: Vec<(String, Option<String>)>,
     pub ops: Vec<EngineOp>,
+    /// Whether the server answers live calls now.
+    pub live: bool,
+    /// The answer to the last live call, until the module has read it: a value, or the text of
+    /// the error.
+    pub live_result: Vec<u8>,
     pub hooks: Vec<HookRegistration>,
     pub timers: Vec<TimerRequest>,
     pub cancel_timers: Vec<u32>,
@@ -391,7 +440,57 @@ pub struct HostCallState {
 
 impl HostCallState {
     pub fn has_perm(&self, perm: Permission) -> bool {
-        self.permissions.contains(perm)
+        let has = self.permissions.contains(perm);
+        if !has {
+            self.refused.set(self.refused.get() | perm as u32);
+        }
+        has
+    }
+
+    /// Asks for a file; -1 for a name that cannot be read and without the permission.
+    pub(crate) fn want_file(&mut self, file: Option<PluginFile>) -> i32 {
+        let Some(file) = file.filter(|_| self.has_perm(Permission::Entities)) else {
+            return -1;
+        };
+        self.ops.push(EngineOp::PrecacheFile(file));
+        0
+    }
+
+    /// Keeps the answer of a live call for `live_result`; its length, or -1 for an error.
+    pub(crate) fn answer(&mut self, result: Result<LiveValue, LiveError>) -> i32 {
+        self.live_result.clear();
+        match result {
+            Ok(value) => {
+                value.encode(&mut self.live_result);
+                self.live_result.len() as i32
+            }
+            Err(error) => {
+                if let LiveError::Permission(p) = error {
+                    self.refused.set(self.refused.get() | p as u32);
+                }
+                self.live_result.extend(error.to_string().into_bytes());
+                -1
+            }
+        }
+    }
+
+    /// A live call where nothing can be answered: done later if that makes sense, or an error.
+    pub(crate) fn call_later(&mut self, name: String, args: Vec<LiveValue>) -> i32 {
+        let result = match at_load(&name) {
+            None => Err(LiveError::nowhere(&name)),
+            Some(p) if !self.permissions.contains(p) => Err(LiveError::Permission(p)),
+            Some(_) => {
+                self.ops.push(EngineOp::Live { name, args });
+                Ok(LiveValue::None)
+            }
+        };
+        self.answer(result)
+    }
+
+    /// Asks the engine for something, and shows the module its own change at once.
+    pub fn ask(&mut self, op: EngineOp) {
+        self.snapshot.own_change(&op);
+        self.ops.push(op);
     }
 
     pub fn trace_fraction(&self, start: [f32; 3], end: [f32; 3]) -> f32 {

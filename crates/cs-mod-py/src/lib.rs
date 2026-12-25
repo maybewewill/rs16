@@ -14,6 +14,7 @@ pub mod bindings;
 pub mod error;
 pub mod json_codec;
 pub mod lexer;
+mod live;
 pub mod parser;
 pub mod reload;
 pub mod runtime;

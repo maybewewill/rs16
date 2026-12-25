@@ -1,0 +1,246 @@
+//! What the classes of plugins (tasks and so on) have in common: their state, the functions of
+//! plugins they call back, and when a map, a player or a plugin goes.
+
+use super::super::*;
+use super::{Call, data, looks, menus, skins, tasks};
+use crate::live::{LiveError, LiveValue};
+use crate::runtime::{CALL_DROP, CALL_LAST};
+use cs_mod_api::AdminFlags;
+
+#[derive(Default)]
+pub(in crate::server_host) struct Classes {
+    pub data: data::Data,
+    pub looks: looks::Looks,
+    pub menus: menus::Menus,
+    pub skins: skins::Skins,
+    pub tasks: tasks::Tasks,
+    /// Functions that will not be called again; the plugins do not know it yet.
+    unused: Vec<(String, i32)>,
+    /// The plugin whose calls from its loading are being done.
+    loading: Option<String>,
+}
+
+impl Classes {
+    /// The plugin is gone, stopped or loaded anew: nothing of it stays.
+    pub fn forget_mod(&mut self, mod_id: &str) {
+        self.data.forget_mod(mod_id);
+        self.skins.forget_mod(mod_id);
+        self.looks.all_changed();
+        self.tasks.forget_mod(mod_id);
+        self.unused.retain(|(owner, _)| owner != mod_id);
+    }
+
+    pub fn client_left(&mut self, slot: u8) {
+        self.data.client_left(slot);
+        self.looks.client_left(slot);
+        self.menus.client_left(slot);
+        let ended = self.tasks.client_left(slot);
+        self.unused.extend(ended);
+    }
+
+    pub fn map_end(&mut self, now: f64) {
+        self.looks.map_end();
+        self.menus.map_end();
+        let ended = self.tasks.map_end(now);
+        self.unused.extend(ended);
+    }
+
+    pub fn map_start(&mut self, now: f64) {
+        self.tasks.map_start(now);
+    }
+
+    /// The plugin that has this command for the chat.
+    pub fn command_owner(&self, command: &str) -> Option<&str> {
+        self.skins.owner_of(command)
+    }
+
+    pub fn free_command(&self, command: &str) -> Result<(), LiveError> {
+        match self.command_owner(command) {
+            None => Ok(()),
+            Some(owner) => Err(LiveError::value(format!(
+                "the command {command} belongs to the plugin `{owner}`"
+            ))),
+        }
+    }
+
+    /// The function `cb` of a plugin is not needed any more.
+    pub fn unused(&mut self, mod_id: &str, cb: i32) {
+        self.unused.push((mod_id.to_string(), cb));
+    }
+
+    pub fn set_loading(&mut self, mod_id: Option<&str>) {
+        self.loading = mod_id.map(str::to_string);
+    }
+
+    /// Whether `mod_id` asks for this while it is loaded. Then it is for every map.
+    pub fn is_loading(&self, mod_id: &str) -> bool {
+        self.loading.as_deref() == Some(mod_id)
+    }
+}
+
+/// Once per frame.
+pub(in crate::server_host) fn tick(
+    core_arc: &Arc<Mutex<ServerModHostCore>>,
+    mut game: Option<&mut GameState>,
+    eng: &mut EngineApi<'_>,
+) {
+    menus::tick(core_arc, game.as_deref(), eng);
+    tasks::tick(core_arc, game.as_deref_mut(), eng);
+    looks::tick(core_arc, game.as_deref_mut(), eng);
+    let unused = {
+        let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut core.classes.unused)
+    };
+    if unused.is_empty() {
+        return;
+    }
+    let mut plugins = Plugins::new(core_arc, game, eng);
+    for (mod_id, cb) in unused {
+        plugins.call_with(&mod_id, cb, CALL_DROP, &[]);
+    }
+}
+
+/// Calls functions that plugins gave to live calls.
+pub(super) struct Plugins<'a, 'e> {
+    core: &'a Arc<Mutex<ServerModHostCore>>,
+    game: Option<&'a mut GameState>,
+    eng: &'a mut EngineApi<'e>,
+    snapshot: Arc<EngineSnapshot>,
+}
+
+impl<'a, 'e> Plugins<'a, 'e> {
+    pub fn new(
+        core: &'a Arc<Mutex<ServerModHostCore>>,
+        game: Option<&'a mut GameState>,
+        eng: &'a mut EngineApi<'e>,
+    ) -> Self {
+        let services = {
+            let core = core.lock().unwrap_or_else(|e| e.into_inner());
+            core.services.clone()
+        };
+        let snapshot = take_snapshot(core, game.as_deref(), eng, &services);
+        Self {
+            core,
+            game,
+            eng,
+            snapshot,
+        }
+    }
+
+    /// `last`: the plugin will not be asked for this function again.
+    pub fn call(
+        &mut self,
+        mod_id: &str,
+        cb: i32,
+        last: bool,
+        args: &[LiveValue],
+    ) -> Option<LiveValue> {
+        self.call_with(mod_id, cb, if last { CALL_LAST } else { 0 }, args)
+    }
+
+    fn call_with(
+        &mut self,
+        mod_id: &str,
+        cb_id: i32,
+        flags: i32,
+        args: &[LiveValue],
+    ) -> Option<LiveValue> {
+        let mut event = ActiveEvent::default();
+        args.iter().for_each(|x| x.encode(&mut event.payload));
+        let done = run_callback(
+            self.core,
+            self.game.as_deref_mut(),
+            self.eng,
+            &mut self.snapshot,
+            mod_id,
+            InvocationTrigger::Callback { cb_id, flags },
+            &event,
+            |i, ctx| i.call_back(cb_id, flags, ctx),
+        );
+        done.map(|done| done.answer)
+    }
+}
+
+/// A player as an argument for a plugin.
+pub(super) fn player_value(slot: u8) -> LiveValue {
+    LiveValue::Entity(i64::from(slot) + 1)
+}
+
+impl Call<'_, '_> {
+    /// What the classes keep, for this one call.
+    pub(super) fn classes<R>(&self, f: impl FnOnce(&mut Classes) -> R) -> R {
+        f(&mut self.core.lock().unwrap_or_else(|e| e.into_inner()).classes)
+    }
+
+    /// The number of a function of the plugin.
+    pub(super) fn func(&self, at: usize) -> Result<i32, LiveError> {
+        let id = i32::try_from(self.int(at).unwrap_or(0)).unwrap_or(0);
+        match id > 0 {
+            true => Ok(id),
+            false => Err(self.wrong(at, "a function")),
+        }
+    }
+
+    /// Yes or no; no when it is left out.
+    pub(super) fn yes(&self, at: usize) -> Result<bool, LiveError> {
+        match self.arg(at) {
+            LiveValue::None => Ok(false),
+            _ => Ok(self.int(at)? != 0),
+        }
+    }
+
+    /// A command for the chat: one word.
+    pub(super) fn command(&self, at: usize) -> Result<String, LiveError> {
+        let text = self.text(at)?.to_lowercase();
+        let good = |c: char| !c.is_whitespace() && !c.is_control() && c != '"';
+        match (1..=32).contains(&text.len()) && text.chars().all(good) {
+            true => Ok(text),
+            false => Err(self.wrong(at, "one word for the chat, like \"/skins\"")),
+        }
+    }
+
+    /// "t" or "ct", or nothing for both.
+    pub(super) fn team(&self, at: usize) -> Result<Option<Team>, LiveError> {
+        match self.arg(at) {
+            LiveValue::None => Ok(None),
+            LiveValue::Int(1) => Ok(Some(Team::Terrorist)),
+            LiveValue::Int(2) => Ok(Some(Team::Ct)),
+            LiveValue::Text(name) if name.eq_ignore_ascii_case("t") => Ok(Some(Team::Terrorist)),
+            LiveValue::Text(name) if name.eq_ignore_ascii_case("ct") => Ok(Some(Team::Ct)),
+            _ => Err(self.wrong(at, "\"t\" or \"ct\"")),
+        }
+    }
+
+    /// Letters of admin flags, or nothing for everybody.
+    pub(super) fn access(&self, at: usize) -> Result<AdminFlags, LiveError> {
+        if *self.arg(at) == LiveValue::None {
+            return Ok(AdminFlags::from_bits(0));
+        }
+        let flags = self.text(at)?;
+        match !flags.is_empty() && flags.bytes().all(|b| b.is_ascii_lowercase()) {
+            true => Ok(AdminFlags::parse_str(&flags)),
+            false => Err(self.wrong(at, "letters of admin flags, like \"t\"")),
+        }
+    }
+
+    /// The slot of a player who is in the game, or nobody.
+    pub(super) fn player_or_none(&self, at: usize) -> Result<Option<u8>, LiveError> {
+        match self.arg(at) {
+            LiveValue::None => Ok(None),
+            _ => self.player(at).map(Some),
+        }
+    }
+
+    /// The slot of a player who is in the game.
+    pub(super) fn player(&self, at: usize) -> Result<u8, LiveError> {
+        let id = self.entity(at)?;
+        let slot = u8::try_from(i32::from(id.index) - 1).ok();
+        // Who is just joining counts, too: the hook `client_put_in_server` is a good place to
+        // begin with a player.
+        let here = |s: u8| self.eng.is_client_active(s) || !self.eng.client_auth_id(s).is_empty();
+        match slot.filter(|s| *s < self.eng.max_clients() && here(*s)) {
+            Some(slot) => Ok(slot),
+            None => Err(self.wrong(at, "a player who is in the game")),
+        }
+    }
+}

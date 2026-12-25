@@ -774,6 +774,7 @@ pub struct AmxxHostState {
     pub services: SharedPlatformServices,
     pub lang_search_dirs: Vec<PathBuf>,
     pub external_rpc: Option<Arc<dyn AmxxExternalRpc>>,
+    pub entities: crate::entities::SharedEntityMemory,
     pub(crate) calls: PluginCalls,
     /// Files, folders and the vault plugins have open.
     pub(crate) files: FileStore,
@@ -879,6 +880,8 @@ impl AmxxHostState {
         self.plugin_metas = old.plugin_metas;
         self.lang_search_dirs = old.lang_search_dirs;
         self.external_rpc = old.external_rpc;
+        // The host shares it with the other plugins and empties it.
+        self.entities = old.entities;
         self.fs = old.fs;
         self.localinfo = old.localinfo;
         self.error_logs = old.error_logs;
@@ -899,6 +902,7 @@ impl AmxxHostState {
             services,
             lang_search_dirs: Vec::new(),
             external_rpc: None,
+            entities: Default::default(),
             calls: PluginCalls::default(),
             files: FileStore::default(),
             fs: AmxxFs::default(),

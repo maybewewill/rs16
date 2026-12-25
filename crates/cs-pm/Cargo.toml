@@ -11,6 +11,7 @@ cs-assets.workspace = true
 glam.workspace = true
 
 [dev-dependencies]
+cs-assets = { workspace = true, features = ["test-fixtures"] }
 cs-vfs.workspace = true
 
 [lints]

@@ -812,6 +812,8 @@ pub struct StudioDraw {
 /// A sprite entity ready to draw.
 #[derive(Debug, Clone)]
 pub struct SpriteDraw {
+    /// [`RenderEntity::index`].
+    pub index: u16,
     pub model: ModelHandle,
     pub origin: Vec3,
     pub angles: Vec3,
@@ -1005,6 +1007,7 @@ pub fn build_pass_draw_lists(
                 &mut sorted_sprites
             }
             .push(SpriteDraw {
+                index: e.index,
                 model: e.model,
                 origin: e.origin,
                 angles: e.angles,
@@ -1029,6 +1032,7 @@ pub fn build_pass_draw_lists(
             continue;
         };
         lists.sprites.push(SpriteDraw {
+            index: 0,
             model,
             origin: shadow.origin,
             angles: Vec3::ZERO,
@@ -1050,6 +1054,7 @@ pub fn build_pass_draw_lists(
     }
     let quads = scene.quads.iter().filter(|q| q.seen[pass]);
     particles.extend(quads.map(|q| SpriteDraw {
+        index: 0,
         model: q.sprite,
         origin: q.origin,
         angles: Vec3::ZERO,

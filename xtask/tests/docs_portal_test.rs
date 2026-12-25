@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use cs_mod_api::HookId;
+use cs_mod_api::{HookId, HookPhase};
 use xtask::docs_gen;
 use xtask::mods_hub_gen;
 use xtask::parity;
@@ -34,7 +34,12 @@ fn fresh_temp_dir(label: &str) -> PathBuf {
 
 /// Exhaustively enumerates every numeric `HookId` discriminant defined in `cs-mod-api`.
 fn all_cs_mod_api_hooks() -> Vec<HookId> {
-    (0u32..=256).filter_map(HookId::from_u32).collect()
+    let called = |h: &HookId| {
+        [HookPhase::Pre, HookPhase::Post]
+            .iter()
+            .any(|p| h.is_called(*p))
+    };
+    HookId::ALL.iter().copied().filter(called).collect()
 }
 
 fn collect_expected_mod_ids(root: &Path) -> BTreeSet<String> {
@@ -187,7 +192,8 @@ fn docs_portal_and_mods_hub_are_complete_valid_and_link_checked() {
 
     // 1. Every HookId variant in cs-mod-api is a structured Mintlify/Rustdoc card in hooks.html & search-index.json.
     let hooks_in_api = all_cs_mod_api_hooks();
-    assert_eq!(hooks_in_api.len(), 52, "expected 52 HookId variants");
+    // The pages name this number in their text.
+    assert_eq!(hooks_in_api.len(), 68);
     assert_eq!(docs_stats.hooks, hooks_in_api.len());
 
     let hooks_html =

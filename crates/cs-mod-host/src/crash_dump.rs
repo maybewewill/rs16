@@ -171,6 +171,11 @@ pub enum InvocationTrigger {
         cb_id: i32,
         status_code: i32,
     },
+    /// A function that the plugin gave to a live call; its arguments are in the payload.
+    Callback {
+        cb_id: i32,
+        flags: i32,
+    },
     AmxxPublic {
         function: String,
         args: Vec<i32>,
@@ -196,6 +201,7 @@ impl InvocationTrigger {
                 format!("event_{}", sanitize_id_segment(event_name, 24))
             }
             Self::Webhook { cb_id, .. } => format!("webhook_{cb_id}"),
+            Self::Callback { cb_id, .. } => format!("callback_{cb_id}"),
             Self::AmxxPublic { function, .. } => {
                 format!("amxx_{}", sanitize_id_segment(function, 28))
             }
@@ -230,6 +236,7 @@ impl InvocationTrigger {
             Self::RpcEvent { cb_id, event_name } => {
                 format!("rpc_event(cb={cb_id}, event={event_name})")
             }
+            Self::Callback { cb_id, flags } => format!("callback(cb={cb_id}, flags={flags})"),
             Self::Webhook { cb_id, status_code } => {
                 format!("webhook(cb={cb_id}, status={status_code})")
             }
@@ -1227,6 +1234,7 @@ pub fn replay_fault_dump_with_instance(
         event: &event,
         storage: &dump.storage_cache,
         fuel_budget: dump.fuel_budget,
+        live: None,
     };
 
     let timer = ReplayTimer::start();
@@ -1257,6 +1265,7 @@ pub fn replay_fault_dump_with_instance(
         InvocationTrigger::Webhook { cb_id, status_code } => {
             instance.call_webhook(*cb_id, *status_code, &ctx)
         }
+        InvocationTrigger::Callback { cb_id, flags } => instance.call_back(*cb_id, *flags, &ctx),
         InvocationTrigger::AmxxPublic { function, .. } => Err(RuntimeError::Fault(format!(
             "trigger amxx_public({function}) requires an AMXX replay target"
         ))),
@@ -1294,6 +1303,7 @@ pub fn replay_fault_dump_wasm(dump: &ModFaultDump, wasm_or_wat: &[u8]) -> Replay
             event: &init_ev,
             storage: &dump.storage_cache,
             fuel_budget: dump.fuel_budget,
+            live: None,
         };
         if let Err(err) = catch_mod_call(|| inst.call_init(&init_ctx)) {
             let err_str = format!("replay init failed before target trigger: {err}");
@@ -1348,6 +1358,7 @@ pub fn replay_fault_dump_python_with_runtime(
             event: &init_ev,
             storage: &dump.storage_cache,
             fuel_budget: dump.fuel_budget.max(500_000),
+            live: None,
         };
         if let Err(err) = catch_mod_call(|| inst.call_init(&init_ctx)) {
             let err_str = format!("replay init failed before target trigger: {err}");
@@ -1405,6 +1416,7 @@ pub fn replay_fault_dump_amxx(dump: &ModFaultDump, amxx_bytes: &[u8]) -> ReplayR
         InvocationTrigger::RpcEvent { event_name, .. } => {
             (event_name.clone(), dump.event.i32_args.to_vec())
         }
+        InvocationTrigger::Callback { cb_id, .. } => (format!("callback_{cb_id}"), Vec::new()),
         InvocationTrigger::Webhook { cb_id, status_code } => {
             (format!("webhook_{cb_id}"), vec![*status_code])
         }
@@ -1805,6 +1817,9 @@ pub fn format_stack_trace(
         }
         InvocationTrigger::Webhook { cb_id, status_code } => {
             format!("cs_mod_webhook(cb={cb_id}, status={status_code})")
+        }
+        InvocationTrigger::Callback { cb_id, flags } => {
+            format!("cs_mod_call(cb={cb_id}, flags={flags})")
         }
         InvocationTrigger::AmxxPublic { function, .. } => format!("amxx::{function}()"),
     };
@@ -2236,6 +2251,11 @@ fn trigger_to_json(trigger: &InvocationTrigger) -> JsonValue {
                 JsonValue::int(i64::from(*status_code)),
             );
         }
+        InvocationTrigger::Callback { cb_id, flags } => {
+            obj.insert("kind".into(), JsonValue::Str("callback".into()));
+            obj.insert("cb_id".into(), JsonValue::int(i64::from(*cb_id)));
+            obj.insert("flags".into(), JsonValue::int(i64::from(*flags)));
+        }
         InvocationTrigger::AmxxPublic { function, args } => {
             obj.insert("kind".into(), JsonValue::Str("amxx_public".into()));
             obj.insert("function".into(), JsonValue::Str(function.clone()));
@@ -2304,6 +2324,10 @@ fn trigger_from_json(val: &JsonValue) -> Result<InvocationTrigger, String> {
         "webhook" => Ok(InvocationTrigger::Webhook {
             cb_id: get_i32(obj, "cb_id").unwrap_or(0),
             status_code: get_i32(obj, "status_code").unwrap_or(0),
+        }),
+        "callback" => Ok(InvocationTrigger::Callback {
+            cb_id: get_i32(obj, "cb_id").unwrap_or(0),
+            flags: get_i32(obj, "flags").unwrap_or(0),
         }),
         "amxx_public" => Ok(InvocationTrigger::AmxxPublic {
             function: get_req_str(obj, "function")?,
@@ -2447,6 +2471,7 @@ fn entity_to_json(ent: &EntitySnap) -> JsonValue {
     obj.insert("velocity".into(), vec3_to_json(ent.velocity));
     obj.insert("health".into(), JsonValue::f32_val(ent.health));
     obj.insert("flags".into(), JsonValue::uint(u64::from(ent.flags)));
+    obj.insert("serial".into(), JsonValue::uint(u64::from(ent.serial)));
     JsonValue::Object(obj)
 }
 
@@ -2454,6 +2479,7 @@ fn entity_from_json(val: &JsonValue) -> Result<EntitySnap, String> {
     let obj = val.as_object().ok_or("entity snapshot must be an object")?;
     Ok(EntitySnap {
         index: get_u16(obj, "index").unwrap_or(0),
+        serial: get_u32(obj, "serial").unwrap_or(0),
         classname: get_str(obj, "classname").unwrap_or_default(),
         origin: get_vec3(obj, "origin"),
         velocity: get_vec3(obj, "velocity"),
@@ -2480,6 +2506,7 @@ fn client_to_json(c: &ClientSnap) -> JsonValue {
     obj.insert("deaths".into(), JsonValue::int(i64::from(c.deaths)));
     obj.insert("team".into(), JsonValue::uint(u64::from(c.team)));
     obj.insert("alive".into(), JsonValue::Bool(c.alive));
+    obj.insert("is_bot".into(), JsonValue::Bool(c.is_bot));
     obj.insert(
         "active_weapon".into(),
         JsonValue::uint(u64::from(c.active_weapon)),
@@ -2519,6 +2546,7 @@ fn client_from_json(val: &JsonValue) -> Result<ClientSnap, String> {
         deaths: get_i32(obj, "deaths").unwrap_or(0),
         team: get_u8(obj, "team").unwrap_or(0),
         alive: get_bool(obj, "alive").unwrap_or(false),
+        is_bot: get_bool(obj, "is_bot").unwrap_or(false),
         active_weapon: get_u8(obj, "active_weapon").unwrap_or(0),
         clip: get_i32(obj, "clip").unwrap_or(0),
         bpammo: get_i32(obj, "bpammo").unwrap_or(0),
@@ -2684,7 +2712,7 @@ fn get_str_map(obj: &BTreeMap<String, JsonValue>, key: &str) -> BTreeMap<String,
 // ===========================================================================
 
 #[derive(Debug, Clone)]
-enum JsonValue {
+pub(crate) enum JsonValue {
     Null,
     Bool(bool),
     Number(String),
@@ -2724,7 +2752,7 @@ impl JsonValue {
         Self::Number(s)
     }
 
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Self::Str(s) => Some(s.as_str()),
             _ => None,
@@ -2759,7 +2787,7 @@ impl JsonValue {
         }
     }
 
-    fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
+    pub(crate) fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
         match self {
             Self::Object(m) => Some(m),
             _ => None,
@@ -2772,7 +2800,7 @@ impl JsonValue {
         out
     }
 
-    fn to_string_pretty(&self) -> String {
+    pub(crate) fn to_string_pretty(&self) -> String {
         let mut out = String::with_capacity(512);
         self.write_json(&mut out, Some(2), 0);
         out
@@ -2863,13 +2891,13 @@ fn write_json_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
-struct JsonParser<'a> {
+pub(crate) struct JsonParser<'a> {
     src: &'a [u8],
     pos: usize,
 }
 
 impl<'a> JsonParser<'a> {
-    fn parse(raw: &'a str) -> Result<JsonValue, String> {
+    pub(crate) fn parse(raw: &'a str) -> Result<JsonValue, String> {
         let mut p = Self {
             src: raw.as_bytes(),
             pos: 0,
@@ -3135,6 +3163,7 @@ mod tests {
             1,
             EntitySnap {
                 index: 1,
+                serial: 0,
                 classname: "player".into(),
                 origin: [10.5, -20.25, 64.0],
                 velocity: [1.0, 2.0, 0.0],
@@ -3203,6 +3232,7 @@ mod tests {
                     deaths: 3,
                     team: 2,
                     alive: true,
+                    is_bot: true,
                     active_weapon: 28,
                     clip: 30,
                     bpammo: 90,
@@ -3267,6 +3297,7 @@ mod tests {
                 i,
                 EntitySnap {
                     index: i,
+                    serial: 0,
                     classname: format!("func_breakable_{i}"),
                     origin: [i as f32, 0.0, 0.0],
                     velocity: [0.0; 3],

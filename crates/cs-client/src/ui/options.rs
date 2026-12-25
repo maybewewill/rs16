@@ -110,12 +110,16 @@ const FSR_UPSCALING_PRESETS: &[(i32, i32, &str)] = &[
     (1, 3, "FSR 1.0 - Performance (0.50x)"),
 ];
 
-/// `(r_rtx, r_rtx_shadows, r_rtx_reflections, r_rtx_gi, display_label)` entries for
-/// Ray tracing.
-const RTX_PRESETS: &[(i32, i32, i32, i32, &str)] = &[
-    (0, 1, 1, 1, "Off (Classic GoldSrc)"),
-    (1, 1, 0, 1, "Shadows + Contact AO"),
-    (1, 1, 1, 1, "Full (Shadows + Reflections + GI)"),
+/// `(r_rtx, r_rtx_quality, r_rtx_shadows, r_rtx_reflections, r_rtx_gi, display_label)` entries for
+/// Ray tracing. The quality counts only for `r_rtx 3`, the three after it only for less.
+const RTX_PRESETS: &[(i32, i32, i32, i32, i32, &str)] = &[
+    (0, 2, 1, 1, 1, "Off (Classic GoldSrc)"),
+    (1, 2, 1, 0, 1, "Shadows + Contact AO"),
+    (1, 2, 1, 1, 1, "Full (Shadows + Reflections + GI)"),
+    (3, 1, 1, 1, 1, "All light traced: fast"),
+    (3, 2, 1, 1, 1, "All light traced: good"),
+    (3, 3, 1, 1, 1, "All light traced: better"),
+    (3, 4, 1, 1, 1, "All light traced: max"),
 ];
 
 const LOOPBACK_CVAR: &str = "voice_loopback";
@@ -149,6 +153,7 @@ const MANAGED_OPTION_CVARS: &[&str] = &[
     "r_fsr_quality",
     "r_fsr_sharpness",
     "r_rtx",
+    "r_rtx_quality",
     "r_rtx_shadows",
     "r_rtx_reflections",
     "r_rtx_gi",
@@ -290,7 +295,13 @@ fn ensure_option_cvars(cvars: &mut CVarRegistry) {
         cvars,
         "r_rtx",
         "0",
-        "Enable real-time GPU BVH ray tracing (0=Off, 1=Enabled, 2=Full)",
+        "Enable real-time GPU BVH ray tracing (0=Off, 1=Enabled, 2=Full, 3=All light traced)",
+    );
+    ensure_cvar(
+        cvars,
+        "r_rtx_quality",
+        "2",
+        "Quality of the traced light when r_rtx is 3 (1=Fast, 2=Good, 3=Better, 4=Max)",
     );
     ensure_cvar(
         cvars,
@@ -425,6 +436,8 @@ fn rtx_preset_idx_from_cvars(cvars: &CVarRegistry) -> usize {
     let mode = cvars.get_i32("r_rtx");
     if mode <= 0 {
         0
+    } else if mode >= 3 {
+        2 + cvars.get_i32("r_rtx_quality").clamp(1, 4) as usize
     } else if mode >= 2 || cvars.get_bool("r_rtx_reflections") {
         2
     } else {
@@ -433,9 +446,12 @@ fn rtx_preset_idx_from_cvars(cvars: &CVarRegistry) -> usize {
 }
 
 fn apply_rtx_preset(cvars: &mut CVarRegistry, idx: usize) {
-    let (mode, shadows, refl, gi, _) = RTX_PRESETS.get(idx).copied().unwrap_or(RTX_PRESETS[0]);
+    let preset = RTX_PRESETS.get(idx).copied();
+    let (mode, quality, shadows, refl, gi, _) = preset.unwrap_or(RTX_PRESETS[0]);
     cvars.set("r_rtx", mode.to_string());
-    if mode > 0 {
+    if mode >= 3 {
+        cvars.set("r_rtx_quality", quality.to_string());
+    } else if mode > 0 {
         cvars.set("r_rtx_shadows", shadows.to_string());
         cvars.set("r_rtx_reflections", refl.to_string());
         cvars.set("r_rtx_gi", gi.to_string());
@@ -1666,6 +1682,23 @@ mod tests {
         assert_eq!(cvars.get_i32("r_rtx"), 1);
         assert!(cvars.get_bool("r_rtx_reflections"));
 
+        // All light traced: the four qualities, and back.
+        let draft = opts.draft_mut().unwrap();
+        for quality in 1..=4 {
+            let at = 2 + quality as usize;
+            apply_rtx_preset(draft, at);
+            assert_eq!(draft.get_i32("r_rtx"), 3);
+            assert_eq!(draft.get_i32("r_rtx_quality"), quality);
+            assert_eq!(rtx_preset_idx_from_cvars(draft), at);
+        }
+        opts.apply_changes(&mut cvars);
+        assert_eq!(opts.video_apply_requested, None);
+        assert_eq!(cvars.get_i32("r_rtx"), 3);
+        assert_eq!(cvars.get_i32("r_rtx_quality"), 4);
+        apply_rtx_preset(opts.draft_mut().unwrap(), 0);
+        opts.apply_changes(&mut cvars);
+        assert_eq!(cvars.get_i32("r_rtx"), 0);
+
         // Unsupported GPU capability gracefully disables RTX dropdown without panicking.
         opts.set_rtx_capability(false, Some("WebGL2 storage buffers unavailable"));
         assert!(!opts.rtx_supported());
@@ -2086,6 +2119,7 @@ mod tests {
             "r_fsr",
             "r_fsr_quality",
             "r_rtx",
+            "r_rtx_quality",
             "r_rtx_shadows",
             "r_rtx_reflections",
             "r_rtx_gi",

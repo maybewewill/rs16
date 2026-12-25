@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 
 use cs_engine::consts::{FL_GODMODE, MOVETYPE_NOCLIP, MOVETYPE_WALK};
+use cs_engine::downloads::is_safe_server_download;
 use cs_engine::{EdictId, EngineApi, MoveFilter, MsgDest};
 use cs_mod_api::{
     ArmorKind, BarTimeSpec, BombEventCtx, CanBuyItemCtx, CanHavePlayerItemCtx, CustomWeaponSpec,
@@ -354,8 +355,47 @@ pub trait CsHookSink: Send {
         _damage: &mut f32,
         _dir: &mut Vec3,
         _damage_bits: &mut u32,
+        _hitgroup: i32,
     ) -> HookAction {
         HookAction::Continue
+    }
+
+    /// Before the game looks whether the round is won; `Supercede` lets it go on.
+    fn on_round_end_check(&mut self, _g: &mut GameState, _eng: &mut EngineApi<'_>) -> HookAction {
+        HookAction::Continue
+    }
+
+    /// The player is in the team `new` (0..=3, as `TeamName`) now.
+    fn on_team_change(
+        &mut self,
+        _g: &mut GameState,
+        _eng: &mut EngineApi<'_>,
+        _slot: u8,
+        _old: u8,
+        _new: u8,
+    ) {
+    }
+
+    /// A weapon lies on the ground in `ent`, which has its model.
+    fn on_weapon_box_dropped(
+        &mut self,
+        _g: &mut GameState,
+        _eng: &mut EngineApi<'_>,
+        _ent: EdictId,
+        _owner: Option<u8>,
+        _weapon_id: u8,
+    ) {
+    }
+
+    /// The entity at which the player spawns, instead of the game's choice.
+    fn on_spawn_point(
+        &mut self,
+        _g: &mut GameState,
+        _eng: &mut EngineApi<'_>,
+        _slot: u8,
+        _team: u8,
+    ) -> Option<EdictId> {
+        None
     }
 
     fn on_player_round_respawn(
@@ -431,6 +471,33 @@ pub trait CsHookSink: Send {
     ) -> HookAction {
         HookAction::Continue
     }
+}
+
+/// Tells the plugins that the player of `slot`, who was in the team `old`, is in another one.
+pub(crate) fn team_changed(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, old: Team) {
+    let player = g.players.get(usize::from(slot)).and_then(Option::as_ref);
+    let Some(new) = player.map(|p| p.team).filter(|new| *new != old) else {
+        return;
+    };
+    fire_hook(g, eng, |sink, g, eng| {
+        sink.on_team_change(g, eng, slot, old.id(), new.id());
+        HookAction::Continue
+    });
+}
+
+/// The spawn point that a plugin wants for the player of `slot`.
+pub(crate) fn wanted_spawn_point(
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+    slot: u8,
+    team: Team,
+) -> Option<EdictId> {
+    let mut spot = None;
+    fire_hook(g, eng, |sink, g, eng| {
+        spot = sink.on_spawn_point(g, eng, slot, team.id());
+        HookAction::Continue
+    });
+    spot.filter(|spot| eng.ent(*spot).is_some())
 }
 
 /// Safely invokes `f` against `g.hook_sink` without holding a borrow on `g`.
@@ -537,6 +604,59 @@ pub(crate) fn model_name(model: &str) -> &str {
 pub fn precache_plugin_sound(eng: &mut EngineApi<'_>, sample: &str) {
     if !sample.is_empty() && !plugin_file_missing(eng, &format!("sound/{sample}")) {
         let _ = eng.precache_sound(sample);
+    }
+}
+
+/// A file that a plugin wants the clients to have, from the game directory on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginFile {
+    /// A model or sprite that entities and players can show.
+    Model(String),
+    /// Anything else, or a model that is only named to the client, as the sky.
+    Generic(String),
+}
+
+/// Precaches a file of a plugin. A client that cannot get a precached file leaves the game, so
+/// this says no to names that the server would not send and to files it does not have.
+pub fn precache_plugin_file(eng: &mut EngineApi<'_>, mod_id: &str, file: &PluginFile) {
+    let (PluginFile::Model(name) | PluginFile::Generic(name)) = file;
+    let is_model = matches!(file, PluginFile::Model(_));
+    let shown = [".mdl", ".spr"].iter().any(|ext| name.ends_with(ext));
+    // `MAX_QPATH` of the client is 64 bytes with the end.
+    if name.len() > 63 || !is_safe_server_download(name) || is_model && !shown {
+        tracing::warn!(
+            mod_id,
+            file = name,
+            "a plugin wants a file that no client would take"
+        );
+        return;
+    }
+    if plugin_file_missing(eng, name) {
+        return;
+    }
+    let done = match is_model {
+        true => eng.precache_model(name),
+        false => eng.precache_generic(name),
+    };
+    if let Err(why) = done {
+        tracing::warn!(
+            mod_id,
+            file = name,
+            ?why,
+            "a file of a plugin is not precached: the table is full, or the map has started"
+        );
+        return;
+    }
+    // Where a model keeps its textures and animations beside itself, the client wants these too.
+    let Some(stem) = name.strip_suffix(".mdl").filter(|_| is_model) else {
+        return;
+    };
+    let animations = (1..32).map(|n| format!("{stem}{n:02}.mdl"));
+    let animations = animations.take_while(|part| eng.has_file(part));
+    let textures = Some(format!("{stem}T.mdl")).filter(|part| eng.has_file(part));
+    let parts: Vec<String> = textures.into_iter().chain(animations).collect();
+    for part in parts {
+        let _ = eng.precache_generic(&part);
     }
 }
 
@@ -1169,7 +1289,7 @@ pub fn set_player_team(
             g.rules.vip_slot = None;
         }
     }
-    let class = {
+    let (old, class) = {
         let Some(p) = g
             .players
             .get_mut(usize::from(slot))
@@ -1177,14 +1297,15 @@ pub fn set_player_team(
         else {
             return false;
         };
-        p.team = new_team;
+        let old = std::mem::replace(&mut p.team, new_team);
         if let Some(c) = model_class {
             p.class = c;
         }
-        p.class
+        (old, p.class)
     };
     player::apply_model(eng, slot, new_team, class);
     teams::team_change_update(g, eng, slot);
+    team_changed(g, eng, slot, old);
     true
 }
 

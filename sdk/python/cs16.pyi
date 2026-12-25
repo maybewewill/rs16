@@ -65,6 +65,14 @@ class HookId:
     GET_WEAPON_DATA: int = 16
     SERVER_COMMAND: int = 17
     ADD_TO_FULL_PACK: int = 18
+    MAP_KEY_VALUES: int = 19
+    CLIENT_AUTHORIZED: int = 20
+    CLIENT_CVAR_VALUE: int = 21
+    CVAR_CHANGED: int = 22
+    LOG_EVENT: int = 23
+    USER_MESSAGE: int = 24
+    ENTITY_USE: int = 25
+    SET_MODEL: int = 26
     PLAYER_DEATH: int = 30
     ROUND_START: int = 31
     PLAYER_SPAWN: int = 32
@@ -91,6 +99,27 @@ class HookId:
     HOSTAGE_TOUCHED: int = 53
     HOSTAGE_RESCUED: int = 54
     GRENADE_THROW: int = 55
+    PLAYER_TRACE_ATTACK: int = 56
+    PLAYER_DUCK: int = 57
+    PLAYER_RESET_MAX_SPEED: int = 58
+    PLAYER_RESPAWN: int = 59
+    WEAPON_SECONDARY_ATTACK: int = 60
+    WEAPON_IDLE: int = 61
+    WEAPON_HOLSTER: int = 62
+    WEAPON_ANIMATION: int = 63
+    BUY_ATTEMPT: int = 64
+    ROUND_END_CHECK: int = 65
+    TEAM_CHANGE: int = 66
+    SPAWN_POINT: int = 67
+    WEAPON_BOX_DROPPED: int = 68
+    ENG_EMIT_SOUND: int = 100
+    ENG_SEND_USERMSG: int = 101
+    ENG_CLIENT_PRINT: int = 102
+    ENG_CENTER_PRINT: int = 103
+    ENG_CREATE_ENTITY: int = 104
+    ENG_REMOVE_ENTITY: int = 105
+    ENG_KICK: int = 106
+    ENG_CHANGE_LEVEL: int = 107
 
 
 class Armor:
@@ -257,24 +286,281 @@ class Menu:
     def destroy(self) -> None: ...
 
 
+# One class per topic and kind of object, so that each topic is in one place; `Mod`, `Player` and
+# `Entity` are made of them.
+
+class Trace:
+    """What a trace hit."""
+
+    fraction: float
+    """How far it came: 1.0 is the whole way."""
+    end: Vec3
+    normal: Vec3
+    entity: Optional["Entity"]
+    """The world is the entity 0."""
+    hitgroup: int
+    all_solid: bool
+    start_solid: bool
+
+
+class _ModEntities:
+    def create_entity(self, classname: str) -> Optional["Entity"]:
+        """``None`` if another plugin forbids it. While the plugin is loaded it is made when the
+        map starts, and the answer is ``None``, too."""
+        ...
+    def entities_in_sphere(
+        self, origin: Vec3, radius: float, classname: Optional[str] = None
+    ) -> list["Entity"]: ...
+    def trace_line(
+        self,
+        start: Vec3,
+        end: Vec3,
+        ignore: int = 0,
+        skip: Optional[Union["Entity", "Player", int]] = None,
+    ) -> Trace:
+        """``ignore``: 0 nothing, 1 players and everything else that is no brush, 2 like the
+        flight of a missile. ``skip`` is left out."""
+        ...
+    def trace_hull(
+        self,
+        start: Vec3,
+        end: Vec3,
+        hull: int,
+        ignore: int = 0,
+        skip: Optional[Union["Entity", "Player", int]] = None,
+    ) -> Trace:
+        """``hull``: 0 a point, 1 a standing player, 2 a large monster, 3 a crouched player."""
+        ...
+
+
+class _ModFiles:
+    def precache_model(self, file: str) -> None:
+        """A model (``models/x.mdl``) or sprite for the players to download. Only while the plugin
+        is loaded. A file the server does not have is left out with a line in the log."""
+        ...
+    def precache_generic(self, file: str) -> None:
+        """Any other file for the players to download."""
+        ...
+
+
+class _ModClients: ...
+
+
+class _ModCvars: ...
+
+
+class _ModMessages: ...
+
+
+class _ModRound: ...
+
+
+class _ModWeapons: ...
+
+
+class _PlayerEntities:
+    entity: "Entity"
+    """The entity of the player, with all its fields."""
+
+
+class _PlayerClients: ...
+
+
+class _PlayerCvars: ...
+
+
+class _PlayerFiles: ...
+
+
+class _PlayerMessages: ...
+
+
+class _PlayerRound: ...
+
+
+class _PlayerWeapons: ...
+
+
+class Task:
+    """A function that waits (`Scheduler`)."""
+
+    def cancel(self) -> bool:
+        """``False`` when it has ended already."""
+        ...
+    def change(self, seconds: float) -> bool:
+        """It runs after this time, and from then on in this distance."""
+        ...
+    def exists(self) -> bool: ...
+    def left(self) -> Optional[float]:
+        """The seconds until it runs next."""
+        ...
+
+
+class Scheduler:
+    """Functions that run later (`from cs16 import Scheduler`). Without ``func`` the calls are
+    decorators. ``player``: the function gets them, and the task ends when they leave. ``name``: a
+    new task takes the place of the old one with its name. ``keep``: it goes on after a map change
+    with the time that was left."""
+
+    def after(
+        self,
+        seconds: float,
+        func: Optional[Callable[..., Any]] = None,
+        player: Optional[Union["Player", int]] = None,
+        name: Optional[str] = None,
+        keep: bool = False,
+    ) -> Any: ...
+    def every(
+        self,
+        seconds: float,
+        func: Optional[Callable[..., Any]] = None,
+        times: int = 0,
+        player: Optional[Union["Player", int]] = None,
+        name: Optional[str] = None,
+        keep: bool = False,
+    ) -> Any:
+        """``times`` 0 is without end."""
+        ...
+    def next_frame(
+        self,
+        func: Optional[Callable[..., Any]] = None,
+        player: Optional[Union["Player", int]] = None,
+    ) -> Any: ...
+    def cancel(self, task: Union[Task, str]) -> bool: ...
+    def change(self, task: Union[Task, str], seconds: float) -> bool: ...
+    def exists(self, task: Union[Task, str]) -> bool: ...
+    def left(self, task: Union[Task, str]) -> Optional[float]: ...
+
+
+class PlayerData:
+    """Values for each player: ``data = PlayerData(points=0)``, then ``data[player].points += 10``.
+    The defaults give the kinds. With a name every plugin can open them:
+    ``PlayerData("bank", money=100)``."""
+
+    def __init__(self, name: str = ..., /, **fields: Union[int, float, str, bool]) -> None: ...
+    def __getitem__(self, player: Union["Player", int]) -> Any: ...
+    def get(self, player: Union["Player", int], field: str) -> Union[int, float, str]: ...
+    def set(
+        self,
+        player: Union["Player", int],
+        field: str,
+        value: Union[int, float, str, bool],
+    ) -> None: ...
+    def add(
+        self, player: Union["Player", int], field: str, amount: Union[int, float]
+    ) -> Union[int, float]:
+        """Adds and gives the new value."""
+        ...
+    def saved(self, player: Union["Player", int]) -> bool:
+        """Whether the values are there when the player comes again. Not for bots, on a LAN server
+        and for who plays at the machine of the server."""
+        ...
+
+
+class Skins:
+    """Models for players and weapons, chosen in a menu that ``command`` opens. The server keeps
+    what each player chooses."""
+
+    def __init__(self, command: str = "/skins", title: str = "Skins") -> None: ...
+    def add(
+        self,
+        name: str,
+        model: Optional[str] = None,
+        weapon: Optional[str] = None,
+        view: Optional[str] = None,
+        hand: Optional[str] = None,
+        world: Optional[str] = None,
+        team: Optional[str] = None,
+        access: Optional[str] = None,
+    ) -> None:
+        """While the plugin is loaded. ``model``: a folder in models/player. For a ``weapon`` like
+        ``"ak47"``: the model as its owner sees it, as the others see it, and on the ground.
+        ``team``: ``"t"`` or ``"ct"``. ``access``: letters of admin flags."""
+        ...
+    def show(self, player: Union["Player", int]) -> None:
+        """Opens the menu."""
+        ...
+    def choose(
+        self,
+        player: Union["Player", int],
+        name: Optional[str] = None,
+        weapon: Optional[str] = None,
+    ) -> None:
+        """Without ``name`` the usual look, without ``weapon`` the player model."""
+        ...
+    def chosen(
+        self, player: Union["Player", int], weapon: Optional[str] = None
+    ) -> Optional[str]: ...
+
+
 class Entity:
-    """Handle to a server edict captured in the current engine snapshot."""
+    """One entity. When it is gone, ``valid`` is false and writes are a ``ValueError``, also when
+    its place in the server's table has a new entity.
+
+    Every field of the original's ``entvars_t`` is an attribute: ``health``, ``solid``,
+    ``movetype``, ``nextthink``, ``owner``, ``sequence``, ``iuser1`` to ``iuser4`` and so on. Here
+    are the usual ones. An unknown name is an ``AttributeError``."""
 
     index: int
+    valid: bool
     classname: str
+    targetname: str
+    netname: str
     health: float
     flags: int
     origin: Vec3
     velocity: Vec3
     angles: Vec3
-    """Write only: pitch, yaw, roll."""
+    """Pitch, yaw, roll."""
+    model: str
+    """Has to be precached, as ``viewmodel`` and ``weaponmodel``."""
+    viewmodel: str
+    weaponmodel: str
+    skin: int
+    body: int
+    sequence: int
+    frame: float
+    framerate: float
+    solid: int
+    """0 not, 1 trigger, 2 box, 3 box for monsters, 4 brush."""
+    movetype: int
+    nextthink: float
+    """A time of ``mod.time``; then the hook ``think`` comes."""
+    owner: Optional["Entity"]
+    deadflag: int
+    mins: Vec3
+    maxs: Vec3
+    absmin: Vec3
+    absmax: Vec3
     bounds: Optional[tuple[Vec3, Vec3]]
     """The absolute box ``(mins, maxs)``."""
+    iuser1: int
+    fuser1: float
+    vuser1: Vec3
+    euser1: Optional["Entity"]
 
+    def __getattr__(self, name: str) -> Any: ...
+    def __setattr__(self, name: str, value: Any) -> None: ...
+
+    def set_size(self, mins: Vec3, maxs: Vec3) -> None: ...
+    def key_value(self, key: str, value: str) -> None:
+        """A key and value as in a map, before ``spawn``."""
+        ...
+    def spawn(self) -> bool:
+        """Lets the game start the entity; false if it did not want to live."""
+        ...
     def remove(self) -> None: ...
 
 
-class Player:
+class Player(
+    _PlayerClients,
+    _PlayerCvars,
+    _PlayerEntities,
+    _PlayerFiles,
+    _PlayerMessages,
+    _PlayerRound,
+    _PlayerWeapons,
+):
     """Handle to a CS 1.6 player slot (`0..31`) exposing state reads, mutations, i18n, and UI."""
 
     slot: int
@@ -297,6 +583,7 @@ class Player:
     team: int
     alive: bool
     is_alive: bool
+    is_bot: bool
     active_weapon: int
     clip: int
     bpammo: int
@@ -491,6 +778,23 @@ class Event:
     in_pvs: bool
     is_self: bool
     included: bool
+    msec: int
+    victim_slot: int
+    attacker_slot: int
+    direction: Vec3
+    anim: int
+    predicted: bool
+    old_team: int
+    team: int
+    spot: Union["Entity", int, None]
+    entity: "Entity"
+    other: "Entity"
+    authid: str
+    request: int
+    cvar: str
+    value: str
+    old: str
+    new: str
 
 
 class Vfx:
@@ -626,7 +930,15 @@ class Leaderboard:
     def remove(self, table: str, key: str) -> bool: ...
 
 
-class Mod:
+class Mod(
+    _ModClients,
+    _ModCvars,
+    _ModEntities,
+    _ModFiles,
+    _ModMessages,
+    _ModRound,
+    _ModWeapons,
+):
     """Singleton plugin host interface (`from cs16 import mod`)."""
 
     vfx: Vfx
@@ -686,7 +998,6 @@ class Mod:
     def player(self, slot: int) -> Optional[Player]: ...
     def entity(self, index: int) -> Optional[Entity]: ...
     def entities(self, classname: Optional[str] = None) -> list[Entity]: ...
-    def create_entity(self, classname: str) -> None: ...
     def remove_entity(self, index: int) -> None: ...
 
     def menu(

@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use cs_mod_api::services::{PluginRuntimeKind, SharedPlatformServices};
 use cs_mod_api::{CustomWeaponSpec, HookId, HookPhase, Permissions};
-use cs_mod_host::natives::{ActiveEvent, EngineOp, EngineSnapshot, RpcDispatcher, TimerRequest};
+use cs_mod_host::live::{LiveError, LiveHost, LiveValue, at_load};
+use cs_mod_host::natives::{ActiveEvent, EngineOp, RpcDispatcher, TimerRequest};
+use cs_mod_host::view::View;
 
 use crate::ast::{
     BinOp, BoolOp, CallArg, CmpOp, Comprehension, Expr, ExprKind, FStringPart, Program, SlicePart,
@@ -170,7 +172,8 @@ pub struct RegisteredStartupTimer {
 /// Transient per-invocation bridge to `ServerModHost` snapshot, services, and transactional ops.
 pub struct HostBridge<'a> {
     pub mod_id: String,
-    pub snapshot: &'a EngineSnapshot,
+    pub snapshot: View<'a>,
+    pub live: Option<&'a dyn LiveHost>,
     pub event: &'a ActiveEvent,
     pub storage_read: &'a BTreeMap<String, String>,
     pub storage_overlay: BTreeMap<String, Option<String>>,
@@ -195,6 +198,28 @@ pub struct HostBridge<'a> {
 impl<'a> HostBridge<'a> {
     pub fn has_perm(&self, perm: cs_mod_api::Permission) -> bool {
         self.permissions.contains(perm)
+    }
+
+    /// Asks the engine for something, and shows the plugin its own change at once.
+    pub fn ask(&mut self, op: EngineOp) {
+        self.snapshot.own_change(&op);
+        self.ops.push(op);
+    }
+
+    /// Asks the engine something that it answers at once, after what was asked for before.
+    pub fn live(&mut self, name: &str, args: &[LiveValue]) -> Result<LiveValue, LiveError> {
+        let Some(live) = self.live else {
+            let needed = at_load(name).ok_or_else(|| LiveError::nowhere(name))?;
+            if !self.has_perm(needed) {
+                return Err(LiveError::Permission(needed));
+            }
+            let (name, args) = (name.to_string(), args.to_vec());
+            self.ops.push(EngineOp::Live { name, args });
+            return Ok(LiveValue::None);
+        };
+        let (result, refresh) = live.call(std::mem::take(&mut self.ops), name, args);
+        self.snapshot.refresh(refresh);
+        result
     }
 
     pub fn storage_get(&self, key: &str) -> Option<String> {
@@ -280,6 +305,8 @@ pub struct PyVm {
     pub rpc_exports: BTreeMap<i32, (String, PyVal)>,
     pub event_callbacks: BTreeMap<i32, (String, PyVal)>,
     pub webhook_callbacks: BTreeMap<i32, PyVal>,
+    /// Functions given to live calls, until the server is done with them.
+    pub callbacks: BTreeMap<i32, PyVal>,
     pub next_cb_id: i32,
     pub init_ops: Vec<EngineOp>,
     pub init_custom_weapons: Vec<CustomWeaponSpec>,
@@ -315,6 +342,7 @@ impl PyVm {
             rpc_exports: BTreeMap::new(),
             event_callbacks: BTreeMap::new(),
             webhook_callbacks: BTreeMap::new(),
+            callbacks: BTreeMap::new(),
             next_cb_id: 1,
             init_ops: Vec::new(),
             init_custom_weapons: Vec::new(),
@@ -520,6 +548,7 @@ impl PyVm {
             roots.push(f.clone());
         }
         roots.extend(self.webhook_callbacks.values().cloned());
+        roots.extend(self.callbacks.values().cloned());
         self.heap.gc_collect(&roots);
         self.tracked_growth_bytes = 0;
         self.recompute_globals_bytes();
@@ -1732,15 +1761,24 @@ impl PyVm {
         args: Vec<PyVal>,
         host: Option<&mut HostBridge<'_>>,
     ) -> Result<PyVal, PyError> {
-        let trimmed = if let PyVal::Handle(id) = &cb
-            && let Some(HeapObj::Function(f)) = self.heap.get(*id)
-            && f.params.vararg.is_none()
-            && args.len() > f.params.positional.len()
-        {
-            args.into_iter().take(f.params.positional.len()).collect()
-        } else {
-            args
+        let object = |val: &PyVal| match val {
+            PyVal::Handle(id) => self.heap.get(*id),
+            _ => None,
         };
+        let taken = |func: Option<&HeapObj>| match func {
+            Some(HeapObj::Function(f)) if f.params.vararg.is_none() => {
+                Some(f.params.positional.len())
+            }
+            _ => None,
+        };
+        let most = match object(&cb) {
+            // `self` is there already.
+            Some(HeapObj::BoundMethod { func, .. }) => {
+                taken(object(func)).map(|n| n.saturating_sub(1))
+            }
+            func => taken(func),
+        };
+        let trimmed = args.into_iter().take(most.unwrap_or(usize::MAX)).collect();
         self.call_value(cb, trimmed, BTreeMap::new(), host)
     }
 
@@ -2300,6 +2338,10 @@ impl PyVm {
                     h.storage_get(key).map(PyVal::Str).ok_or_else(|| {
                         self.runtime_err("KeyError", format!("storage key '{key}' not found"))
                     })
+                }
+                Some(HeapObj::Native(NativeObjKind::Made { class, key })) => {
+                    let made = (*class, key.clone());
+                    crate::live::get_item(self, made, idx)
                 }
                 _ => Err(self.runtime_err(
                     "TypeError",
@@ -3487,6 +3529,7 @@ impl PyVm {
                     NativeObjKind::CustomWeapon(_) => "CustomWeapon".to_string(),
                     NativeObjKind::Module { name, .. } => format!("module '{name}'"),
                     NativeObjKind::Decorator(_) => "decorator".to_string(),
+                    NativeObjKind::Made { class, .. } => class.to_string(),
                     NativeObjKind::ExceptionType(_) => "type".to_string(),
                     NativeObjKind::ExceptionObj { kind, .. } => kind.clone(),
                 },
@@ -3625,7 +3668,7 @@ impl PyVm {
                     out.push_str(&format!("<Player slot={slot}>"));
                 }
                 Some(HeapObj::Native(NativeObjKind::Entity(idx))) => {
-                    out.push_str(&format!("<Entity index={idx}>"));
+                    out.push_str(&format!("<Entity index={}>", idx & 0xffff));
                 }
                 Some(HeapObj::Native(NativeObjKind::ExceptionObj { message, .. })) => {
                     out.push_str(message);

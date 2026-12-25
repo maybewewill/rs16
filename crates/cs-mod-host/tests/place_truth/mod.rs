@@ -377,6 +377,7 @@ pub fn snapshot_of(bsp: &BspMap, entities: &[Entity]) -> EngineSnapshot {
             index,
             EntitySnap {
                 index,
+                serial: 0,
                 classname: class,
                 origin,
                 velocity: [0.0; 3],

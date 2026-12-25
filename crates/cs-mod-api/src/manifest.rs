@@ -32,10 +32,16 @@ pub enum Permission {
     Admins = 1 << 14,
     Rpc = 1 << 15,
     Http = 1 << 16,
+    /// Commands on a player's client, and in the name of a player on the server.
+    ClientCmd = 1 << 17,
+    /// The plugin's own folder of files.
+    Files = 1 << 18,
+    /// Messages to the clients field by field.
+    RawMessages = 1 << 19,
 }
 
 impl Permission {
-    pub const ALL_VARIANTS: [Self; 17] = [
+    pub const ALL_VARIANTS: [Self; 20] = [
         Self::Entities,
         Self::Messages,
         Self::Cvars,
@@ -53,29 +59,17 @@ impl Permission {
         Self::Admins,
         Self::Rpc,
         Self::Http,
+        Self::ClientCmd,
+        Self::Files,
+        Self::RawMessages,
     ];
 
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "entities" => Some(Self::Entities),
-            "messages" => Some(Self::Messages),
-            "cvars" => Some(Self::Cvars),
-            "commands" => Some(Self::Commands),
-            "menus" => Some(Self::Menus),
-            "timers" => Some(Self::Timers),
-            "traces" => Some(Self::Traces),
-            "sound" => Some(Self::Sound),
-            "storage" => Some(Self::Storage),
-            "hud" => Some(Self::Hud),
-            "input" => Some(Self::Input),
-            "net_custom" | "netcustom" => Some(Self::NetCustom),
-            "vfx" => Some(Self::Vfx),
-            "weapons" => Some(Self::Weapons),
-            "admins" => Some(Self::Admins),
-            "rpc" => Some(Self::Rpc),
-            "http" => Some(Self::Http),
-            _ => None,
+        let name = raw.trim().to_ascii_lowercase();
+        if name == "netcustom" {
+            return Some(Self::NetCustom);
         }
+        Self::ALL_VARIANTS.into_iter().find(|p| p.as_str() == name)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -97,6 +91,9 @@ impl Permission {
             Self::Admins => "admins",
             Self::Rpc => "rpc",
             Self::Http => "http",
+            Self::ClientCmd => "client_cmd",
+            Self::Files => "files",
+            Self::RawMessages => "raw_messages",
         }
     }
 }
@@ -663,6 +660,19 @@ pub fn is_safe_rel_path(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_permission_is_known_by_its_name() {
+        for (bit, p) in Permission::ALL_VARIANTS.into_iter().enumerate() {
+            assert_eq!(p as u32, 1 << bit);
+            assert_eq!(Permission::parse(p.as_str()), Some(p));
+        }
+        assert_eq!(
+            Permission::parse(" NetCustom "),
+            Some(Permission::NetCustom)
+        );
+        assert_eq!(Permission::parse("root"), None);
+    }
 
     #[test]
     fn manifest_parses_valid_toml_and_rejects_bad_paths_or_abi() {

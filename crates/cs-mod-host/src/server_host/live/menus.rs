@@ -1,0 +1,226 @@
+//! The menus and chat commands of the classes. A menu is made for one player when it opens. What
+//! players choose waits for the next frame, when no plugin is in the middle of something.
+
+use super::super::*;
+use super::skins;
+use cs_mod_api::{AdminFlags, MenuCreateSpec, MenuItemSpec};
+
+/// Lines on one page of a menu.
+const PER_PAGE: usize = 7;
+
+/// What the menu belongs to, and so who gets the choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Skins,
+}
+
+/// Something that waits for the next frame.
+pub(super) enum Event {
+    /// `/skins` in the chat.
+    Said { slot: u8, command: String },
+    /// `what` is the `info` of the chosen line; `None` when the menu was closed.
+    Chose { slot: u8, what: Option<String> },
+}
+
+pub(super) struct Line {
+    pub label: String,
+    /// What comes back when it is chosen; `None` for a line that cannot be.
+    pub what: Option<String>,
+}
+
+impl Line {
+    pub fn new(label: impl Into<String>, what: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            what: Some(what.into()),
+        }
+    }
+
+    pub fn grey(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            what: None,
+        }
+    }
+}
+
+struct Open {
+    kind: Kind,
+    menu: u32,
+    page: u16,
+    /// Which shop, for instance.
+    of: String,
+}
+
+#[derive(Default)]
+pub(in crate::server_host) struct Menus {
+    open: BTreeMap<u8, Open>,
+    /// Menus nobody looks at any more.
+    gone: Vec<u32>,
+    pub(super) waiting: Vec<Event>,
+}
+
+impl Menus {
+    pub fn client_left(&mut self, slot: u8) {
+        self.gone.extend(self.open.remove(&slot).map(|o| o.menu));
+        self.waiting.retain(|event| event.slot() != slot);
+    }
+
+    pub fn map_end(&mut self) {
+        let open = std::mem::take(&mut self.open);
+        self.gone.extend(open.into_values().map(|o| o.menu));
+        self.waiting.clear();
+    }
+}
+
+impl Event {
+    fn slot(&self) -> u8 {
+        match self {
+            Self::Said { slot, .. } | Self::Chose { slot, .. } => *slot,
+        }
+    }
+}
+
+/// The text `key` in the language of the player, or the English one.
+pub(super) fn words(core: &ServerModHostCore, slot: u8, key: &str, english: &str) -> String {
+    let svc = core.services.lock();
+    let lang = svc.lang.player_lang(Some(slot));
+    svc.lang
+        .lookup_key(lang, key)
+        .unwrap_or(english)
+        .to_string()
+}
+
+pub(super) fn has_access(core: &ServerModHostCore, slot: u8, flags: AdminFlags) -> bool {
+    core.services
+        .lock()
+        .admins
+        .player_flags(slot)
+        .contains(flags)
+}
+
+/// Shows a menu to `slot`. `owner`: the plugin with which it goes. A menu of the same thing stays
+/// at its page.
+pub(super) fn show(
+    core: &mut ServerModHostCore,
+    eng: &mut EngineApi<'_>,
+    slot: u8,
+    (kind, of, owner): (Kind, &str, &str),
+    title: String,
+    lines: Vec<Line>,
+) {
+    let old = core.classes.menus.open.remove(&slot);
+    let page = old.as_ref().filter(|o| o.kind == kind && o.of == of);
+    let page = page.map_or(0, |o| o.page);
+    let spec = MenuCreateSpec {
+        title,
+        items: lines
+            .into_iter()
+            .map(|line| {
+                let open = line.what.is_some();
+                MenuItemSpec::selectable(line.label, line.what.unwrap_or_default(), open)
+            })
+            .collect(),
+        per_page: PER_PAGE as u8,
+        ..MenuCreateSpec::default()
+    };
+    let rendered = {
+        let menus = &mut core.services.lock().menus;
+        if let Some(old) = old {
+            menus.destroy_menu(old.menu);
+        }
+        let menu = menus.create_menu(owner, PluginRuntimeKind::Host, 0, spec);
+        let of = of.to_string();
+        let open = Open {
+            kind,
+            menu,
+            page,
+            of,
+        };
+        core.classes.menus.open.insert(slot, open);
+        menus.display(slot, menu, page, -1)
+    };
+    if let Some(rendered) = rendered {
+        send_rendered_menu(eng, &rendered);
+    }
+}
+
+/// A line of a player's chat. True when it is a command of a class.
+pub(in crate::server_host) fn said(
+    core_arc: &Arc<Mutex<ServerModHostCore>>,
+    slot: u8,
+    text: &str,
+) -> bool {
+    let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
+    let command = text.trim().to_ascii_lowercase();
+    let known = core.classes.command_owner(&command).is_some();
+    if known {
+        let said = Event::Said { slot, command };
+        core.classes.menus.waiting.push(said);
+    }
+    known
+}
+
+/// A key in the menu `menu`, which belongs to a class.
+pub(in crate::server_host) fn chose(
+    core_arc: &Arc<Mutex<ServerModHostCore>>,
+    slot: u8,
+    menu: u32,
+    what: Option<(usize, &str)>,
+) {
+    let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
+    let open = core.classes.menus.open.get_mut(&slot);
+    if let Some(open) = open.filter(|open| open.menu == menu) {
+        if let Some((line, _)) = what {
+            open.page = (line / PER_PAGE) as u16;
+        }
+        let what = what.map(|(_, what)| what.to_string());
+        let chose = Event::Chose { slot, what };
+        core.classes.menus.waiting.push(chose);
+    }
+}
+
+/// Does what was said and chosen since the last frame.
+pub(super) fn tick(
+    core_arc: &Arc<Mutex<ServerModHostCore>>,
+    game: Option<&GameState>,
+    eng: &mut EngineApi<'_>,
+) {
+    let waiting = {
+        let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let menus = &mut core.classes.menus;
+        let (gone, waiting) = (
+            std::mem::take(&mut menus.gone),
+            std::mem::take(&mut menus.waiting),
+        );
+        for menu in gone {
+            core.services.lock().menus.destroy_menu(menu);
+        }
+        waiting
+    };
+    for event in waiting {
+        if !eng.is_client_active(event.slot()) {
+            continue;
+        }
+        let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let core = &mut *core;
+        match event {
+            Event::Said { slot, command } => skins::open(core, game, eng, slot, &command, None),
+            Event::Chose { slot, what } => {
+                let menus = &mut core.classes.menus;
+                let Some(open) = menus.open.get(&slot) else {
+                    continue;
+                };
+                let (kind, of, menu) = (open.kind, open.of.clone(), open.menu);
+                let Some(what) = what else {
+                    menus.open.remove(&slot);
+                    core.services.lock().menus.destroy_menu(menu);
+                    continue;
+                };
+                match kind {
+                    Kind::Skins => skins::chose(core, game, eng, slot, &of, &what),
+                }
+            }
+        }
+    }
+}

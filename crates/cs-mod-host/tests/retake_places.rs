@@ -69,6 +69,7 @@ fn run_plugin(mut snap: EngineSnapshot, map: &str) -> Run {
             u16::from(slot) + 1,
             EntitySnap {
                 index: u16::from(slot) + 1,
+                serial: 0,
                 classname: "player".to_string(),
                 origin: [0.0; 3],
                 velocity: [0.0; 3],
@@ -94,6 +95,7 @@ fn run_plugin(mut snap: EngineSnapshot, map: &str) -> Run {
             event: &ev,
             storage: &storage,
             fuel_budget: fuel,
+            live: None,
         };
         let out = match hook {
             Some(hook) => inst.call_hook(hook, HookPhase::Post, &ctx),
@@ -384,6 +386,7 @@ fn a_wide_open_map_stays_within_the_plugins_fuel() {
                 index,
                 EntitySnap {
                     index,
+                    serial: 0,
                     classname: "info_target".to_string(),
                     origin: [0.0; 3],
                     velocity: [0.0; 3],

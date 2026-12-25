@@ -7,6 +7,7 @@
 pub mod abi;
 pub mod archive;
 pub mod hash;
+pub mod live;
 pub mod manifest;
 pub mod ops;
 #[cfg(feature = "services")]
@@ -23,6 +24,7 @@ pub use abi::{
 };
 pub use archive::{ArchiveError, CsModArchive};
 pub use hash::{sha256_digest, sha256_hex};
+pub use live::LiveValue;
 pub use manifest::{
     DEFAULT_FUEL_PER_FRAME, DEFAULT_MEMORY_BYTES, MAX_FUEL_PER_FRAME, MAX_MEMORY_CAP,
     ManifestError, ModManifest, Permission, Permissions,

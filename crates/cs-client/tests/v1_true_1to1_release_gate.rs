@@ -53,7 +53,7 @@ use cs_client::input::button;
 #[cfg(feature = "fsr")]
 use cs_client::render::fsr::{FsrConfig, FsrQuality};
 use cs_client::render::mdl_renderer::{StudioInstance, viewmodel_transform_with_angles};
-#[cfg(feature = "rtx")]
+#[cfg(all(feature = "rtx", feature = "fsr"))]
 use cs_client::render::rtx::RtxConfig;
 use cs_client::render::scene::{ModelRegistry, angle_vectors};
 use cs_client::render::{RenderSettings, Renderer, SceneDynamicData};

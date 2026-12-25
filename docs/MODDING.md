@@ -54,6 +54,8 @@ def on_damage(ev):
     return HookAction.CONTINUE
 ```
 
+An error ends the callback it is in, and what the callback did before it stays done. The plugin goes on, with its other callbacks and its timers. The server's console shows the file, the line and the message; the same place once in five seconds, with the number of errors left out. A call without the permission it needs is an error too, and so is a name that does not exist (`player.is_bto`). 100 errors within ten seconds pause the plugin (a call that used up its fuel counts as ten); `mod_reload <id>` starts it again. An error in `on_init`, or outside of all functions, means that the plugin does not start. `player.is_bot` tells bots from people.
+
 ---
 
 ## 2. Rust WASM (`cs-mod-sdk`)
@@ -116,7 +118,7 @@ cargo xtask mod new my_go_mod --lang go
 (cd mods/my_go_mod && GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o server.wasm .)
 ```
 
-`fuel_per_frame` in `mod.toml` (500000 unless set, 10000000 at most) is what one call of a hook, timer or command may use. A call that needs more faults the plugin, and it stays unloaded until it is loaded again. Test with a full server: what loops over players or entities needs more there. Give a Go module the most, because its garbage collector can run inside any call.
+`fuel_per_frame` in `mod.toml` (500000 unless set, 10000000 at most) is what one call of a hook, timer or command may use. A call that needs more ends there with an error. Test with a full server: what loops over players or entities needs more there. Give a Go module the most, because its garbage collector can run inside any call.
 
 ---
 
@@ -132,6 +134,130 @@ cargo xtask mod new my_go_mod --lang go
 | Paginated Menus | `MenuManager` (`1..7`, `8. Back`, `9. More`, `0. Exit`, `\y`/`\w`/`\r`/`\d`/`\R` styling) |
 | Cross-Lang RPC | Synchronous `rpc_export`/`rpc_call` and events across Python, Rust, C++, Go, and AMXX |
 | Webhooks | Non-blocking HTTP POST gated by `permissions = ["http:<host>"]` |
+
+### Hooks
+
+All hooks are listed in the generated documentation and in `cs16.pyi`. The newer ones, in Python with the fields of the event and in the other languages with the arguments in this order (`hook_arg_i32`, `hook_arg_f32`, `hook_arg_str`):
+
+| Hook | Phase | Event | Can be |
+|---|---|---|---|
+| `player_trace_attack` | both | `victim_slot`, `attacker_slot` (-1 none), `hitgroup`, unused, `damage_bits`; `damage`, `direction` | stopped, `damage` changed |
+| `player_duck`, `player_reset_max_speed`, `player_respawn` (for a new round) | both | `slot` | stopped |
+| `weapon_secondary_attack`, `weapon_idle`, `weapon_holster` | both | `slot`, `weapon_id` | stopped |
+| `weapon_animation` | both | `slot`, `weapon_id`, `anim`, `predicted` | stopped |
+| `buy_attempt` | pre | `slot`, `item_id` | stopped |
+| `round_end_check` | pre | nothing; the game looks whether a team has won. The end of the round time and `round_end` are apart from it | stopped: the round goes on |
+| `spawn_point` | pre | `slot`, `team`; set `ev.spot` to an entity, or `Override` with its index | chosen |
+| `team_change` | post | `slot`, `old_team`, `team` | |
+| `weapon_box_dropped` | post | `entity`, `slot` of the owner (-1 none), `weapon_id`; the box has its model and may get another | |
+| `client_authorized` | post | `slot`; `authid`, `BOT` for a bot; once for every player and map | |
+| `client_cvar_value` | post | `slot`, `request`; `cvar`, `value` | |
+| `cvar_changed` | post | `cvar`, `old`, `new`; once a frame, without passwords | |
+
+`map_key_values`, `log_event`, `user_message`, `entity_use` and `set_model` have their numbers, but are not called yet. A plugin that asks for a hook or a phase that never comes is named in the log.
+
+### Entities, traces and the order of things
+
+`player.entity`, `mod.entity(index)`, `mod.entities("func_door")`, `mod.entities_in_sphere(origin, radius)` and `mod.create_entity("info_target")` give entities, whose attributes are all fields of the original's `entvars_t`, to read and to write. `mod.trace_line` and `mod.trace_hull` say where a line or a box stops and at what. In Rust it is `Entity` with `get` and `set`, `trace_line` and `trace_hull`, in Go `Entity`, `TraceLineFull` and `TraceHullFull`, in C++ `live.hpp`.
+
+```python
+@mod.chat_command("/lamp")
+def lamp(player, args):
+    e = mod.create_entity("info_target")
+    e.origin = mod.trace_line(player.origin, player.aim_origin, skip=player).end
+    e.model = "models/w_c4.mdl"
+    e.owner = player
+    e.nextthink = mod.time + 5
+
+@mod.hook("think")
+def on_think(ev):
+    if ev.entity.model == "models/w_c4.mdl":
+        ev.entity.remove()
+```
+
+- These calls are answered at once, in the middle of the callback, and everything the callback asked for before them is done first. Without them the changes of a callback (`player.slay()`, `player.armor = 50`) are done when it returns. What was written is what a read gives, in both cases; what the game works out itself (dead after `slay`) shows after the next call of this kind. What such a call has done stays done if the callback fails later.
+- While the plugin is loaded there is no map yet. `create_entity` then waits for the start of the map and gives no entity; other calls of this kind are an error that says so. Set things up in the hook `server_activate`.
+- An entity that is gone stays gone: `valid` is false and a write is a `ValueError`, also when a new entity has its place. Of a gone entity `origin`, `velocity`, `health`, `flags` and `classname` are empty; to read another field is an error. What would end the game of a player is refused with the reason: a model that was not precached, `solid 4` without a brush model, a `movetype` that does not exist.
+- What a plugin causes calls the hooks of all plugins, wherever it was caused. The plugin itself hears of it (`post` phase) when its callback is over, never in the middle of it. Hooks go four deep at most and 256 calls for one event; what comes after that happens without hooks, and the log names the plugin.
+- Plugins get an event in the order of `priority`, then as they were loaded, AMX Mod X plugins last. Each sees what the one before it changed.
+
+### Classes for whole features
+
+What AMX Mod X never had, with the same names in every language. The server does the work, so a feature needs a few lines. What a class has made belongs to the plugin and ends with it: when the plugin is unloaded, loaded anew or stopped by an error. Each class has a small example in `mods/examples/`, off in `configs/plugins.toml`.
+
+**`Scheduler`** (permission `timers`): functions that run later.
+
+```python
+from cs16 import Scheduler
+tasks = Scheduler()
+
+tasks.after(5, open_door)                       # once, in five seconds
+tasks.every(1, count_down, times=10)            # ten times; without `times` it has no end
+tasks.next_frame(look)                          # once, with the next frame
+tasks.after(3, protect_end, player=player)      # the function gets the player
+task = tasks.after(60, boom, name="bomb")       # takes the place of the older task "bomb"
+task.change(5)                                  # now in five seconds
+task.cancel(); task.exists(); task.left()       # or tasks.cancel("bomb") by its name
+
+@tasks.every(120)                               # as a decorator
+def tip(): ...
+```
+
+- A task with a player ends when they leave. All tasks end with the map; `keep=True` goes on after it with the time that was left. What is asked for while the plugin is loaded starts again with every map.
+- A task that is late runs once, it does not catch up. An error in one ends this run only. A plugin can have 512; one more is an error.
+- Rust: `Scheduler::after(5.0).run(host, |host| ...)`, `Scheduler::every(1.0, 10).name("x").run_for(host, player, |host, player| ...)`. Go: `Scheduler{}.After(5, fn)`, `Scheduler{Name: "x"}.EveryFor(player, 1, 10, fn)`. C++: `Scheduler().after(5.0f, fn)`, `Scheduler{.name = "x"}.every(player, 1.0f, 10, fn)`, where the function is one without captures.
+
+**`PlayerData`** (permission `storage`): values that are kept for each player.
+
+```python
+from cs16 import PlayerData
+data = PlayerData(points=0, skin="", quiet=False)   # names, and what a new player has
+
+me = data[player]
+me.points += 10
+me.skin = "pirate"
+
+bank = PlayerData("bank", money=100)                # every plugin can open this one by its name
+bank.add(player, "money", 50)                       # the same as bank[player].money += 50
+data.saved(player)                                  # are they there when the player comes again?
+```
+
+- The default gives the kind: a whole number, a number, a text of at most 255 bytes, or yes and no (which come back as 1 and 0). Another kind, or a name that was not declared, is an error. A value whose kind has changed since the last version of the plugin starts with its default.
+- Everything is read when the server starts, so the values are there before a player spawns. They are in `data/storage/players-<plugin>.json` or `shared-<name>.json`, written as described below, and a plugin that is loaded anew finds them again.
+- A player is known by the id that `player.steamid` and `status` show. Bots, everybody on a server with `sv_lan 1` and who plays at the machine of the server have none: their values end when they leave, and the log says so. The server makes the id from the address of the player, so two players behind one address have the same one. The first of them has the values of that id. Who comes while the first is there gets values of their own, which they find again by their name.
+- Rust: `PlayerData::own()` and `::shared("bank")` with `open`, `get`, `set`, `add`, `saved`. Go: `PlayerData{Name: "bank"}` with `Open`, `Int`, `Float`, `Text`, `Bool`, `Set`, `Add`, `Saved`. C++: `PlayerData{"bank"}` with `open`, `integer`, `number`, `get(...).text()`, `set`, `add`, `saved`.
+
+**`Skins`** (permission `entities`): models for players and weapons. Players choose in a menu, the server puts the models on and remembers the choice as `PlayerData` does.
+
+```python
+from cs16 import Skins
+skins = Skins("/skins", title="Skins")          # what players write in the chat, and the title
+
+skins.add("Arctic", model="arctic", team="t")   # models/player/arctic/arctic.mdl
+skins.add("VIP", model="vip", access="t")       # only for admins with this flag
+skins.add("Gold", weapon="ak47", view="models/v_gold.mdl", hand="models/p_gold.mdl", world="models/w_gold.mdl")
+
+skins.show(player)                              # opens the menu
+skins.choose(player, "Gold", weapon="ak47")     # without a name: the usual look
+skins.chosen(player, weapon="ak47")             # "Gold", or None
+```
+
+- `view` is the weapon as its owner sees it, `hand` as the others see it, `world` on the ground; each may be left out. A shield in the hand keeps its own models.
+- The files go into the folder of the server. Players with the original game download them (`sv_allowdownload 1`, or `sv_downloadurl` for a fast one). A file the server does not have is named in the log, and its skin is left out. A skin that is new in the middle of a map is there with the next one.
+- A player model needs the 111 sequences of a Counter-Strike player model in the same order. The original client looks for it in `models/player/NAME/NAME.mdl` only.
+- A map can have 511 models with those of the game and the map; from 450 on the log warns.
+- Who chose a skin of another team wears the usual model until they are back. A model that another plugin sets with `player.set_model` stays.
+- Rust: `Skins("/skins")` with `open(host, title)`, `add(host, Skin { name, model, ..Skin::default() })`, `show`, `choose`, `chosen`. Go: `Skins{Command: "/skins"}`, `Skin{Name: ...}`. C++: `Skins{"/skins"}`, `skins.add({.name = "Arctic", .model = "arctic"})`.
+
+### What plugins keep
+
+`mod.storage` (up to 16 MB per plugin; a key has 1 to 128 bytes, so a Steam id is one), the vaults and the leaderboards are files in `data/storage/` of the folder `cs-server` runs in: `plugin-<id>.json`, `vaults.json`, `leaderboards.json`. They are read at the start and written at most every two seconds, at a map change and at the end; a server that is killed loses what came after the last write. A file that cannot be read is renamed to `.json.broken0` with a line in the log, and that part starts empty. Two servers need two working folders: while one runs, a second one in the same folder saves nothing and says so in its log. In a local game of `cs-client` and in the browser plugins keep things only until the game ends.
+
+What a plugin asks for while it is loaded (`on_init`, `cs_mod_init`: a cvar, a command of the server) is done when the map starts, or with the next frame if one runs.
+
+A WASM plugin (Rust, C++, Go) that panics or traps cannot go on with its memory: it is started again with the next frame, with its `cs_mod_init` and what it keeps in `storage`, but without its variables, and the console says so. After five times within a minute it stays stopped until `mod_reload <id>`.
+
+A WASM plugin that calls a function without the permission gets -1, and the server's console names the permission, once.
 
 ---
 
@@ -154,8 +280,7 @@ A Steam client of Counter-Strike 1.6 joins `cs-server` and plays with every plug
 - The original client takes colours only from a chat line that comes whole, not from the parameters of `#Cstrike_Chat_All`. When a `player_say` hook puts colour codes into the message, the server therefore sends one whole line to the same players: `*DEAD* [VIP] name :  text`. A coloured part at the start, up to `\x01`, is a tag and goes before the name.
 - `send_custom_usermsg` and the client modules never go to an original client. A user message of more than 192 bytes is not sent and logged, because the client would stop with an error; for `send_custom_usermsg` the limit is 255.
 - A spawn sends `ResetHUD`, which closes the menu and clears the HUD texts. What a `player_spawn` hook sends to the player who spawns (not to everybody) therefore waits for it.
-- Gameplay hooks do not nest: when a plugin acts inside one (a chat command counts: `player_say`), the hooks of what it causes are not called. `player.respawn()` from a chat command brings no `player_spawn`; from a console command or a timer it does.
-- The client downloads the models of custom weapons and the sounds of `precache_sound` (call it when the plugin starts) as from any other server (`sv_allowdownload`, `sv_downloadurl`). A file that the server does not have is left out with a warning in the log: a custom weapon then looks like its base weapon.
+- The client downloads the models of custom weapons, the sounds of `precache_sound` and the files of `precache_model` and `precache_generic` (call them when the plugin starts) as from any other server (`sv_allowdownload`, `sv_downloadurl`). A file that the server does not have is left out with a warning in the log: a custom weapon then looks like its base weapon.
 
 ---
 

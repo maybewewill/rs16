@@ -364,7 +364,7 @@ fn load_mods_into_vfs(
     mods_dir: &Path,
     vfs: &mut Vfs,
 ) -> Result<cs_mod_host::ServerModHost, String> {
-    build_unified_mod_host(Some(mods_dir), None, None, vfs)?
+    build_unified_mod_host(Some(mods_dir), None, None, None, vfs)?
         .ok_or_else(|| "expected unified mod host".to_string())
 }
 
@@ -377,16 +377,24 @@ fn has_python_files(dir: &Path) -> bool {
     })
 }
 
+/// Where plugins' storage, vaults and leaderboards are kept, beside `configs/` and `logs/`.
+const PLUGIN_STORAGE_DIR: &str = "data/storage";
+
+/// Without `storage_dir` what plugins store is only in memory.
 fn build_unified_mod_host(
     mods_dir: Option<&Path>,
     amxx_dir: Option<&Path>,
     plugins_toml: Option<&Path>,
+    storage_dir: Option<&Path>,
     vfs: &mut Vfs,
 ) -> Result<Option<cs_mod_host::ServerModHost>, String> {
     if mods_dir.is_none() && amxx_dir.is_none() && plugins_toml.is_none() {
         return Ok(None);
     }
-    let mut host = cs_mod_host::ServerModHost::new();
+    let mut host = storage_dir.map_or_else(
+        cs_mod_host::ServerModHost::new,
+        cs_mod_host::ServerModHost::with_data_dir,
+    );
     host.set_game_dirs(vec![
         vfs.root().join(vfs.game_dir()),
         vfs.root().join("valve"),
@@ -491,6 +499,7 @@ fn start(args: &[String]) -> Result<(), String> {
         opts.mods_dir.as_deref(),
         opts.amxx_dir.as_deref(),
         plugins_toml.as_deref(),
+        Some(Path::new(PLUGIN_STORAGE_DIR)),
         &mut vfs,
     )?;
     if opts.walk_game {
@@ -3524,7 +3533,7 @@ def on_hang(player, args):
             ConsoleOutcome::Output(s) if s.contains("unpaused")
         ));
 
-        // Trigger Python infinite-loop OutOfFuel fault -> server stays alive + emits ModFaultDump.
+        // An endless loop in Python runs out of fuel -> the server and the plugin go on + ModFaultDump.
         c0.send_stringcmd("say /hangme");
         step(&mut server, &mut hub, &mut c0, &mut c1, &mut now, 85);
         assert!(
@@ -3533,8 +3542,8 @@ def on_hang(player, args):
                 .host
                 .list_mods()
                 .iter()
-                .any(|m| m.id == "py_looper" && matches!(m.status, ModStatus::Faulted(_))),
-            "py_looper must fault cleanly on OutOfFuel"
+                .any(|m| m.id == "py_looper" && m.status == ModStatus::Active),
+            "one endless loop ends the command, not the plugin"
         );
         let faults = server.game().host.list_faults();
         let py_dump_summary = faults

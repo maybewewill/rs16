@@ -16,7 +16,8 @@ const USAGE: &str = "usage: cargo xtask parity [--dir <path>] [--min <pct>]\n   
                      cargo xtask mod build [dir] [--out <dir>]\n       \
                      cargo xtask mod replay <dump.json> [--mod-path <override>] [--json]\n       \
                      cargo xtask mod-build [--out <dir>]\n       \
-                     cargo xtask import-amxx <cstrike_or_amxmodx_dir> [--out-dir <dir>]";
+                     cargo xtask import-amxx <cstrike_or_amxmodx_dir> [--out-dir <dir>]\n       \
+                     cargo xtask map-check <map file or folder>... --gamedir <Half-Life folder> [--jobs 8] [--seconds 30] [--out target/map-check.json]";
 
 const DEFAULT_DIR: &str = "docs/parity";
 const DEFAULT_WEB_OUT: &str = "dist/web";
@@ -55,6 +56,20 @@ fn main() -> ExitCode {
             }
         },
         Some("docs-build" | "build-docs") => match run_docs_build(args) {
+            Ok(code) => code,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                ExitCode::from(2)
+            }
+        },
+        Some("map-check") => match xtask::map_check::run_map_check(args) {
+            Ok(code) => code,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                ExitCode::from(2)
+            }
+        },
+        Some(xtask::map_check::ONE_MAP) => match xtask::map_check::run_one(args) {
             Ok(code) => code,
             Err(msg) => {
                 eprintln!("error: {msg}");

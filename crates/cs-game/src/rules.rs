@@ -1150,6 +1150,11 @@ pub(crate) fn check_win_conditions(g: &mut GameState, eng: &mut EngineApi<'_>) {
     if g.rules.game_started && g.rules.round_win_status != WinStatus::None {
         return;
     }
+    if crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| sink.on_round_end_check(g, eng))
+        == cs_mod_api::HookAction::Supercede
+    {
+        return;
+    }
     let counts = initialize_player_counts(g);
     g.rules.needed_players = false;
     // Other players' check.
@@ -1508,7 +1513,7 @@ fn switch_team(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
         Team::Terrorist => Team::Ct,
         _ => return,
     };
-    p.team = new_team;
+    let old = std::mem::replace(&mut p.team, new_team);
     p.class = switched_class(p.class);
     let class = p.class;
     player::apply_model(eng, slot, new_team, class);
@@ -1526,6 +1531,7 @@ fn switch_team(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     {
         player::remove_defuser(g, eng, slot);
     }
+    crate::mod_hooks::team_changed(g, eng, slot, old);
 }
 
 /// Gives C4 to a specific living player slot (`CBasePlayer::MakeBomber`).

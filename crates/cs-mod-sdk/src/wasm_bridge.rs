@@ -101,6 +101,15 @@ macro_rules! cs16_wasm_host_bridge {
                 pub safe fn trace_line(x1: f32, y1: f32, z1: f32, x2: f32, y2: f32, z2: f32)
                 -> f32;
                 pub safe fn precache_sound(ptr: i32, len: i32) -> i32;
+                pub safe fn precache_model(ptr: i32, len: i32) -> i32;
+                pub safe fn precache_generic(ptr: i32, len: i32) -> i32;
+                pub safe fn live_call(
+                    name_ptr: i32,
+                    name_len: i32,
+                    args_ptr: i32,
+                    args_len: i32,
+                ) -> i32;
+                pub safe fn live_result(out_ptr: i32, cap: i32) -> i32;
                 pub safe fn emit_sound(
                     ent_idx: i32,
                     channel: i32,
@@ -160,6 +169,7 @@ macro_rules! cs16_wasm_host_bridge {
                 pub safe fn player_get_team(slot: i32) -> i32;
                 pub safe fn player_set_team(slot: i32, team: i32, model_class: i32) -> i32;
                 pub safe fn player_is_alive(slot: i32) -> i32;
+                pub safe fn player_is_bot(slot: i32) -> i32;
                 pub safe fn player_respawn(slot: i32) -> i32;
                 pub safe fn player_slap(slot: i32, power: i32, random_dir: i32) -> i32;
                 pub safe fn player_slay(slot: i32, preserve_frags: i32) -> i32;
@@ -810,6 +820,10 @@ macro_rules! cs16_wasm_host_bridge {
                 raw::player_is_alive(i32::from(slot)) != 0
             }
 
+            fn player_is_bot(&self, slot: u8) -> bool {
+                raw::player_is_bot(i32::from(slot)) != 0
+            }
+
             fn player_respawn(&mut self, slot: u8) -> i32 {
                 raw::player_respawn(i32::from(slot))
             }
@@ -1013,6 +1027,35 @@ macro_rules! cs16_wasm_host_bridge {
             fn precache_sound(&mut self, sample: &str) -> i32 {
                 let b = sample.as_bytes();
                 raw::precache_sound(b.as_ptr() as i32, b.len() as i32)
+            }
+
+            fn precache_model(&mut self, file: &str) -> i32 {
+                let b = file.as_bytes();
+                raw::precache_model(b.as_ptr() as i32, b.len() as i32)
+            }
+
+            fn precache_generic(&mut self, file: &str) -> i32 {
+                let b = file.as_bytes();
+                raw::precache_generic(b.as_ptr() as i32, b.len() as i32)
+            }
+
+            fn live(
+                &mut self,
+                name: &str,
+                args: &[$crate::LiveValue],
+            ) -> Result<$crate::LiveValue, String> {
+                let args = $crate::live::encode(args);
+                let len = raw::live_call(
+                    name.as_ptr() as i32,
+                    name.len() as i32,
+                    args.as_ptr() as i32,
+                    args.len() as i32,
+                );
+                // -1 is an error, whose text is waiting.
+                let mut out = vec![0u8; usize::try_from(len).unwrap_or(512)];
+                let got = raw::live_result(out.as_mut_ptr() as i32, out.len() as i32);
+                out.truncate(usize::try_from(got).unwrap_or(0));
+                $crate::live::decode(len >= 0, &out)
             }
 
             fn emit_sound(&mut self, ent_idx: u16, channel: u8, sample: &str, volume: f32) -> i32 {
@@ -1588,6 +1631,15 @@ macro_rules! cs16_wasm_host_bridge {
                     cb_id,
                 )
             }
+        }
+
+        /// The server calls a function that the module gave to a live call.
+        #[cfg(target_arch = "wasm32")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn cs_mod_call(cb_id: i32, flags: i32, len: i32) -> i32 {
+            let mut args = vec![0u8; usize::try_from(len).unwrap_or(0)];
+            raw::live_result(args.as_mut_ptr() as i32, args.len() as i32);
+            $crate::live::call::call_back(&mut WasmHostBridge, cb_id, flags, &args)
         }
     };
 }

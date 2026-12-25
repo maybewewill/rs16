@@ -36,6 +36,14 @@ struct StrView {
     constexpr bool empty() const { return len == 0; }
     constexpr char operator[](size_t i) const { return ptr[i]; }
 
+    friend constexpr bool operator==(StrView a, StrView b) {
+        if (a.len != b.len) return false;
+        for (size_t i = 0; i < a.len; ++i) {
+            if (a.ptr[i] != b.ptr[i]) return false;
+        }
+        return true;
+    }
+
     static constexpr char ascii_lower(char c) {
         return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
     }
@@ -239,6 +247,14 @@ enum class HookId : int32_t {
     GetWeaponData = CS16_HOOK_GET_WEAPON_DATA,
     ServerCommand = CS16_HOOK_SERVER_COMMAND,
     AddToFullPack = CS16_HOOK_ADD_TO_FULL_PACK,
+    MapKeyValues = CS16_HOOK_MAP_KEY_VALUES,
+    ClientAuthorized = CS16_HOOK_CLIENT_AUTHORIZED,
+    ClientCvarValue = CS16_HOOK_CLIENT_CVAR_VALUE,
+    CvarChanged = CS16_HOOK_CVAR_CHANGED,
+    LogEvent = CS16_HOOK_LOG_EVENT,
+    UserMessage = CS16_HOOK_USER_MESSAGE,
+    EntityUse = CS16_HOOK_ENTITY_USE,
+    SetModel = CS16_HOOK_SET_MODEL,
     PlayerDeath = CS16_HOOK_PLAYER_DEATH,
     RoundStart = CS16_HOOK_ROUND_START,
     PlayerSpawn = CS16_HOOK_PLAYER_SPAWN,
@@ -265,6 +281,19 @@ enum class HookId : int32_t {
     HostageTouched = CS16_HOOK_HOSTAGE_TOUCHED,
     HostageRescued = CS16_HOOK_HOSTAGE_RESCUED,
     GrenadeThrow = CS16_HOOK_GRENADE_THROW,
+    PlayerTraceAttack = CS16_HOOK_PLAYER_TRACE_ATTACK,
+    PlayerDuck = CS16_HOOK_PLAYER_DUCK,
+    PlayerResetMaxSpeed = CS16_HOOK_PLAYER_RESET_MAX_SPEED,
+    PlayerRespawn = CS16_HOOK_PLAYER_RESPAWN,
+    WeaponSecondaryAttack = CS16_HOOK_WEAPON_SECONDARY_ATTACK,
+    WeaponIdle = CS16_HOOK_WEAPON_IDLE,
+    WeaponHolster = CS16_HOOK_WEAPON_HOLSTER,
+    WeaponAnimation = CS16_HOOK_WEAPON_ANIMATION,
+    BuyAttempt = CS16_HOOK_BUY_ATTEMPT,
+    RoundEndCheck = CS16_HOOK_ROUND_END_CHECK,
+    TeamChange = CS16_HOOK_TEAM_CHANGE,
+    SpawnPoint = CS16_HOOK_SPAWN_POINT,
+    WeaponBoxDropped = CS16_HOOK_WEAPON_BOX_DROPPED,
     EngEmitSound = CS16_HOOK_ENG_EMIT_SOUND,
     EngSendUserMsg = CS16_HOOK_ENG_SEND_USERMSG,
     EngClientPrint = CS16_HOOK_ENG_CLIENT_PRINT,
@@ -302,6 +331,8 @@ public:
     bool is_valid() const { return slot >= 0 && slot < 32; }
     bool is_active() const { return cs16_player_is_active(slot) != 0; }
     bool is_alive() const { return cs16_player_is_alive(slot) != 0; }
+    /// A bot: nobody sits there.
+    bool is_bot() const { return cs16_player_is_bot(slot) != 0; }
 
     Buf<64> name() const {
         Buf<64> b;

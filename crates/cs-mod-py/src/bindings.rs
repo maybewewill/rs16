@@ -10,11 +10,13 @@ use cs_mod_api::{
     Permission, PlainHudSpec, RpcEmitEventSpec, RpcValue, ScreenFadeSpec, ScreenShakeSpec,
     ShowMotdSpec, StandSpot, TeamKind, VfxOp,
 };
-use cs_mod_host::natives::{EngineOp, TimerRequest};
+use cs_mod_host::live::{LiveValue, is_entity_field};
+use cs_mod_host::natives::{EngineOp, EngineSnapshot, EntitySnap, PluginFile, TimerRequest};
 use cs_mod_host::webhook::{WEBHOOK_MAX_REQUEST_BYTES, is_host_allowed, parse_webhook_url};
 
 use crate::error::PyError;
 use crate::json_codec::json_dumps;
+use crate::live;
 use crate::value::{
     HeapObj, NativeObjKind, ObjId, PyDecoratorKind, PyEventObj, PyKey, PyMenuObj, PyPluginMeta,
     PyVal,
@@ -179,89 +181,12 @@ pub fn install_cs16_module(vm: &mut PyVm) -> Result<(), PyError> {
         ],
     )?;
 
-    let hook_id_mod = make_namespace(
-        vm,
-        "HookId",
-        vec![
-            ("SERVER_ACTIVATE", PyVal::Int(HookId::ServerActivate as i64)),
-            (
-                "SERVER_DEACTIVATE",
-                PyVal::Int(HookId::ServerDeactivate as i64),
-            ),
-            ("SPAWN_ENTITY", PyVal::Int(HookId::SpawnEntity as i64)),
-            ("CLIENT_CONNECT", PyVal::Int(HookId::ClientConnect as i64)),
-            (
-                "CLIENT_PUT_IN_SERVER",
-                PyVal::Int(HookId::ClientPutInServer as i64),
-            ),
-            (
-                "CLIENT_DISCONNECT",
-                PyVal::Int(HookId::ClientDisconnect as i64),
-            ),
-            ("CLIENT_COMMAND", PyVal::Int(HookId::ClientCommand as i64)),
-            (
-                "CLIENT_USERINFO_CHANGED",
-                PyVal::Int(HookId::ClientUserinfoChanged as i64),
-            ),
-            ("RUN_USERCMD", PyVal::Int(HookId::RunUsercmd as i64)),
-            ("POST_USERCMD", PyVal::Int(HookId::PostUsercmd as i64)),
-            ("START_FRAME", PyVal::Int(HookId::StartFrame as i64)),
-            ("THINK", PyVal::Int(HookId::Think as i64)),
-            ("TOUCH", PyVal::Int(HookId::Touch as i64)),
-            ("BLOCKED", PyVal::Int(HookId::Blocked as i64)),
-            (
-                "UPDATE_CLIENT_DATA",
-                PyVal::Int(HookId::UpdateClientData as i64),
-            ),
-            ("GET_WEAPON_DATA", PyVal::Int(HookId::GetWeaponData as i64)),
-            ("SERVER_COMMAND", PyVal::Int(HookId::ServerCommand as i64)),
-            ("ADD_TO_FULL_PACK", PyVal::Int(HookId::AddToFullPack as i64)),
-            ("PLAYER_DEATH", PyVal::Int(HookId::PlayerDeath as i64)),
-            ("ROUND_START", PyVal::Int(HookId::RoundStart as i64)),
-            ("PLAYER_SPAWN", PyVal::Int(HookId::PlayerSpawn as i64)),
-            (
-                "PLAYER_TAKE_DAMAGE",
-                PyVal::Int(HookId::PlayerTakeDamage as i64),
-            ),
-            ("PLAYER_KILLED", PyVal::Int(HookId::PlayerKilled as i64)),
-            (
-                "PLAYER_PRE_THINK",
-                PyVal::Int(HookId::PlayerPreThink as i64),
-            ),
-            (
-                "PLAYER_POST_THINK",
-                PyVal::Int(HookId::PlayerPostThink as i64),
-            ),
-            ("PLAYER_JUMP", PyVal::Int(HookId::PlayerJump as i64)),
-            (
-                "PLAYERS_SHOULD_COLLIDE",
-                PyVal::Int(HookId::PlayersShouldCollide as i64),
-            ),
-            ("CAN_BUY_ITEM", PyVal::Int(HookId::CanBuyItem as i64)),
-            (
-                "CAN_HAVE_PLAYER_ITEM",
-                PyVal::Int(HookId::CanHavePlayerItem as i64),
-            ),
-            ("WEAPON_DEPLOY", PyVal::Int(HookId::WeaponDeploy as i64)),
-            (
-                "WEAPON_PRIMARY_ATTACK",
-                PyVal::Int(HookId::WeaponPrimaryAttack as i64),
-            ),
-            ("WEAPON_RELOAD", PyVal::Int(HookId::WeaponReload as i64)),
-            ("PLAYER_SAY", PyVal::Int(HookId::PlayerSay as i64)),
-            ("MENU_SELECT", PyVal::Int(HookId::MenuSelect as i64)),
-            ("FREEZE_TIME_END", PyVal::Int(HookId::FreezeTimeEnd as i64)),
-            ("ROUND_END", PyVal::Int(HookId::RoundEnd as i64)),
-            ("BOMB_PLANTING", PyVal::Int(HookId::BombPlanting as i64)),
-            ("BOMB_PLANTED", PyVal::Int(HookId::BombPlanted as i64)),
-            ("BOMB_DEFUSING", PyVal::Int(HookId::BombDefusing as i64)),
-            ("BOMB_DEFUSED", PyVal::Int(HookId::BombDefused as i64)),
-            ("BOMB_EXPLODED", PyVal::Int(HookId::BombExploded as i64)),
-            ("HOSTAGE_TOUCHED", PyVal::Int(HookId::HostageTouched as i64)),
-            ("HOSTAGE_RESCUED", PyVal::Int(HookId::HostageRescued as i64)),
-            ("GRENADE_THROW", PyVal::Int(HookId::GrenadeThrow as i64)),
-        ],
-    )?;
+    let hook_ids: Vec<(String, PyVal)> = HookId::ALL
+        .iter()
+        .map(|h| (h.as_name().to_ascii_uppercase(), PyVal::Int(*h as i64)))
+        .collect();
+    let hook_ids = hook_ids.iter().map(|(n, v)| (n.as_str(), v.clone()));
+    let hook_id_mod = make_namespace(vm, "HookId", hook_ids.collect())?;
 
     let mut cs16_attrs = BTreeMap::new();
     cs16_attrs.insert("mod".to_string(), PyVal::Handle(mod_id));
@@ -279,6 +204,11 @@ pub fn install_cs16_module(vm: &mut PyVm) -> Result<(), PyError> {
     cs16_attrs.insert("Button".to_string(), button_mod);
     cs16_attrs.insert("RenderFx".to_string(), render_fx_mod);
     cs16_attrs.insert("RenderMode".to_string(), render_mode_mod);
+
+    for class in live::classes() {
+        let make = vm.alloc(HeapObj::NativeFn(format!("cs16.new.{class}")))?;
+        cs16_attrs.insert(class.to_string(), PyVal::Handle(make));
+    }
 
     let cs16_id = vm.alloc(HeapObj::Native(NativeObjKind::Module {
         name: "cs16".to_string(),
@@ -310,8 +240,11 @@ pub fn call_cs16_fn(
     name: &str,
     args: Vec<PyVal>,
     kwargs: BTreeMap<String, PyVal>,
-    _host: Option<&mut HostBridge<'_>>,
+    host: Option<&mut HostBridge<'_>>,
 ) -> Result<PyVal, PyError> {
+    if let Some(class) = name.strip_prefix("new.") {
+        return live::make(vm, class, args, kwargs, host);
+    }
     match name {
         "Player" => {
             let slot_val = args
@@ -479,6 +412,11 @@ pub fn apply_decorator(
         .next()
         .ok_or_else(|| vm.runtime_err("TypeError", "decorator expects a function"))?;
     match dec {
+        PyDecoratorKind::Live {
+            method,
+            args,
+            func_at,
+        } => live::decorate(vm, method, args, func_at, target, host),
         PyDecoratorKind::Info(patch) => {
             merge_meta(&mut vm.meta, patch);
             Ok(target)
@@ -596,6 +534,69 @@ fn merge_meta(dst: &mut PyPluginMeta, patch: PyPluginMeta) {
     }
 }
 
+/// The methods of the objects a plugin works with. Every other name is an `AttributeError` where
+/// it is read: a method object is true, so `if not player.is_bto:` would never run and never say
+/// why. A test compares the lists with the `call_*_method` functions.
+#[rustfmt::skip]
+mod methods {
+    pub const MOD: &[&str] = &[
+        "info", "hook", "chat_command", "console_command", "timer", "export_fn", "on_event",
+        "subscribe_event", "players", "all_players", "player", "entity", "entities",
+        "create_entity", "precache_model", "precache_generic", "remove_entity", "menu", "chat_all", "say_all", "print_all",
+        "center_print", "hud", "dhud", "screen_fade", "screen_shake", "tr", "load_lang_toml",
+        "load_lang_amxx", "cvar", "cvar_float", "cvar_int", "set_cvar", "set_timer", "after",
+        "repeat", "cancel_timer", "register_custom_weapon", "call_fn", "emit_event",
+        "http_post_json", "precache_sound", "register_sound", "emit_sound", "change_level",
+        "server_exec", "trace_fraction", "stand_spot", "walk_area", "log",
+    ];
+    pub const VFX: &[&str] = &[
+        "shockwave_ring", "laser_beam", "follow_trail", "kill_beam", "aura_light", "sparks",
+        "implosion", "teleport_splash", "lava_splash", "explosion", "blood_stream", "world_decal",
+    ];
+    pub const STORAGE: &[&str] = &[
+        "get", "set", "delete", "remove", "pop", "keys", "items",
+    ];
+    pub const LEADERBOARD: &[&str] = &[
+        "upsert", "rank", "top", "count", "remove",
+    ];
+    pub const MENU: &[&str] = &[
+        "add_item", "add_blank", "add_text", "set_labels", "show", "display", "destroy",
+    ];
+    pub const PLAYER: &[&str] = &[
+        "tr", "has_flag", "has_weapon", "weapon_clip", "bpammo_of", "get_bpammo", "set_health",
+        "set_max_health", "set_armor", "set_money", "add_money", "reset_score", "set_score",
+        "set_team", "give_item", "give_custom_weapon", "strip_weapons", "set_weapon_clip",
+        "set_bpammo", "set_defuser", "set_nvg", "drop_slot", "slap", "slay", "respawn", "damage",
+        "set_godmode", "set_noclip", "set_maxspeed", "set_gravity", "set_footsteps",
+        "set_rendering", "set_model", "reset_model", "set_angles", "set_origin", "set_velocity",
+        "chat", "say", "print", "console", "center_print", "hud", "dhud", "show_motd",
+        "screen_fade", "screen_shake", "plain_hud", "bar_time", "show_menu", "emit_sound", "kick",
+        "set_lang",
+    ];
+    pub const ENTITY: &[&str] = &["remove"];
+}
+
+/// The method `attr` of a native object, if there is one.
+fn native_method(
+    vm: &mut PyVm,
+    obj_id: ObjId,
+    kind: &str,
+    known: &[&str],
+    attr: &str,
+) -> Result<PyVal, PyError> {
+    if !known.contains(&attr) && !live::is_method(kind, attr) {
+        return Err(vm.runtime_err(
+            "AttributeError",
+            format!("'{kind}' has no attribute '{attr}'"),
+        ));
+    }
+    let id = vm.alloc(HeapObj::BoundNativeMethod {
+        receiver: PyVal::Handle(obj_id),
+        method: format!("{kind}.{attr}"),
+    })?;
+    Ok(PyVal::Handle(id))
+}
+
 pub fn get_native_attr(
     vm: &mut PyVm,
     obj_id: ObjId,
@@ -640,37 +641,31 @@ pub fn get_native_attr(
                     .map(|h| h.snapshot.map_name.clone())
                     .unwrap_or_default(),
             )),
-            _ => {
-                let mid = vm.alloc(HeapObj::BoundNativeMethod {
-                    receiver: PyVal::Handle(obj_id),
-                    method: format!("mod.{attr}"),
-                })?;
-                Ok(PyVal::Handle(mid))
-            }
+            _ => native_method(vm, obj_id, "mod", methods::MOD, attr),
         },
-        NativeObjKind::Vfx => {
-            let mid = vm.alloc(HeapObj::BoundNativeMethod {
+        NativeObjKind::Made { class, key } => {
+            if !live::has_method(class, attr) {
+                return live::get_attr(vm, (class, key), attr, host);
+            }
+            let id = vm.alloc(HeapObj::BoundNativeMethod {
                 receiver: PyVal::Handle(obj_id),
-                method: format!("vfx.{attr}"),
+                method: format!("made.{attr}"),
             })?;
-            Ok(PyVal::Handle(mid))
+            Ok(PyVal::Handle(id))
         }
-        NativeObjKind::Storage => {
-            let mid = vm.alloc(HeapObj::BoundNativeMethod {
-                receiver: PyVal::Handle(obj_id),
-                method: format!("storage.{attr}"),
-            })?;
-            Ok(PyVal::Handle(mid))
-        }
+        NativeObjKind::Vfx => native_method(vm, obj_id, "vfx", methods::VFX, attr),
+        NativeObjKind::Storage => native_method(vm, obj_id, "storage", methods::STORAGE, attr),
         NativeObjKind::Leaderboard => {
-            let mid = vm.alloc(HeapObj::BoundNativeMethod {
-                receiver: PyVal::Handle(obj_id),
-                method: format!("leaderboard.{attr}"),
-            })?;
-            Ok(PyVal::Handle(mid))
+            native_method(vm, obj_id, "leaderboard", methods::LEADERBOARD, attr)
         }
-        NativeObjKind::Player(slot) => get_player_attr(vm, obj_id, slot, attr, host.as_deref()),
-        NativeObjKind::Entity(index) => get_entity_attr(vm, obj_id, index, attr, host.as_deref()),
+        NativeObjKind::Player(slot) => match live::player_attr(attr) {
+            Some(a) => {
+                let value = live::call(vm, host, a.get, &[LiveValue::Entity(i64::from(slot) + 1)])?;
+                live::from_live(vm, value)
+            }
+            None => get_player_attr(vm, obj_id, slot, attr, host.as_deref()),
+        },
+        NativeObjKind::Entity(handle) => get_entity_attr(vm, obj_id, handle, attr, host),
         NativeObjKind::Event(ev) => {
             if let Some(v) = ev.fields.get(attr) {
                 return Ok(v.clone());
@@ -698,13 +693,7 @@ pub fn get_native_attr(
             "id" => Ok(m
                 .created_id
                 .map_or(PyVal::None, |i| PyVal::Int(i64::from(i)))),
-            _ => {
-                let mid = vm.alloc(HeapObj::BoundNativeMethod {
-                    receiver: PyVal::Handle(obj_id),
-                    method: format!("menu.{attr}"),
-                })?;
-                Ok(PyVal::Handle(mid))
-            }
+            _ => native_method(vm, obj_id, "menu", methods::MENU, attr),
         },
         NativeObjKind::CustomWeapon(spec) => match attr {
             "id_name" | "id" => Ok(PyVal::Str(spec.id_name)),
@@ -742,10 +731,15 @@ fn get_player_attr(
 ) -> Result<PyVal, PyError> {
     let ent_idx = u16::from(slot) + 1;
     let client = host.and_then(|h| h.snapshot.client(slot));
-    let ent = host.and_then(|h| h.snapshot.entities.get(&ent_idx));
+    let ent = host.and_then(|h| h.snapshot.entity(ent_idx));
     match attr {
         "slot" => Ok(PyVal::Int(i64::from(slot))),
         "index" | "ent_index" => Ok(PyVal::Int(i64::from(ent_idx))),
+        "entity" => {
+            let handle = ent.map_or(ent_idx.into(), EntitySnap::handle);
+            let id = vm.alloc(HeapObj::Native(NativeObjKind::Entity(handle)))?;
+            Ok(PyVal::Handle(id))
+        }
         "active" => Ok(PyVal::Bool(client.is_some_and(|c| c.active))),
         "name" => Ok(PyVal::Str(
             client.map(|c| c.name.clone()).unwrap_or_default(),
@@ -777,6 +771,7 @@ fn get_player_attr(
             PyVal::Int(client.map_or(0, |c| i64::from(c.deaths))),
         ])),
         "team" => Ok(PyVal::Int(client.map_or(0, |c| i64::from(c.team)))),
+        "is_bot" => Ok(PyVal::Bool(client.is_some_and(|c| c.is_bot))),
         "alive" | "is_alive" => Ok(PyVal::Bool(client.is_some_and(|c| c.alive))),
         "active_weapon" => Ok(PyVal::Int(client.map_or(0, |c| i64::from(c.active_weapon)))),
         "clip" => Ok(PyVal::Int(client.map_or(0, |c| i64::from(c.clip)))),
@@ -830,59 +825,51 @@ fn get_player_attr(
                 .map_or(0, |h| i64::from(h.event.i32_args[1]));
             Ok(PyVal::Int(btn))
         }
-        _ => {
-            let mid = vm.alloc(HeapObj::BoundNativeMethod {
-                receiver: PyVal::Handle(player_id),
-                method: format!("player.{attr}"),
-            })?;
-            Ok(PyVal::Handle(mid))
-        }
+        _ => native_method(vm, player_id, "player", methods::PLAYER, attr),
     }
+}
+
+/// The index of an entity from its handle.
+fn index_of(handle: i64) -> u16 {
+    (handle & 0xffff) as u16
+}
+
+/// The entity of a handle in the copy the plugin reads; `None` when it is gone.
+fn entity_of<'h>(h: &'h HostBridge<'_>, handle: i64) -> Option<&'h EntitySnap> {
+    let entity = h.snapshot.entity(index_of(handle))?;
+    (handle < 0x1_0000 || entity.handle() == handle).then_some(entity)
 }
 
 fn get_entity_attr(
     vm: &mut PyVm,
     ent_id: ObjId,
-    index: u16,
+    handle: i64,
     attr: &str,
-    host: Option<&HostBridge<'_>>,
+    host: Option<&mut HostBridge<'_>>,
 ) -> Result<PyVal, PyError> {
-    let ent = host.and_then(|h| h.snapshot.entities.get(&index));
+    let ent = host.as_deref().and_then(|h| entity_of(h, handle));
     match attr {
-        "index" => Ok(PyVal::Int(i64::from(index))),
+        "index" => Ok(PyVal::Int(index_of(handle).into())),
+        "valid" => Ok(PyVal::Bool(ent.is_some())),
         "classname" => Ok(PyVal::Str(
             ent.map(|e| e.classname.clone()).unwrap_or_default(),
         )),
         "health" => Ok(PyVal::Float(ent.map_or(0.0, |e| f64::from(e.health)))),
         "flags" => Ok(PyVal::Int(ent.map_or(0, |e| i64::from(e.flags)))),
         "bounds" => Ok(host
-            .and_then(|h| h.snapshot.boxes.get(&index))
+            .as_deref()
+            .and_then(|h| h.snapshot.boxes.get(&ent?.index))
             .map_or(PyVal::None, |b| {
                 PyVal::Tuple(vec![py_vec3(b.absmin), py_vec3(b.absmax)])
             })),
-        "origin" => {
-            let o = ent.map_or([0.0; 3], |e| e.origin);
-            Ok(PyVal::Tuple(vec![
-                PyVal::Float(f64::from(o[0])),
-                PyVal::Float(f64::from(o[1])),
-                PyVal::Float(f64::from(o[2])),
-            ]))
+        "origin" => Ok(py_vec3(ent.map_or([0.0; 3], |e| e.origin))),
+        "velocity" => Ok(py_vec3(ent.map_or([0.0; 3], |e| e.velocity))),
+        _ if is_entity_field(attr) => {
+            let args = [LiveValue::Entity(handle), LiveValue::Text(attr.to_string())];
+            let value = live::call(vm, host, "ent_get", &args)?;
+            live::from_live(vm, value)
         }
-        "velocity" => {
-            let v = ent.map_or([0.0; 3], |e| e.velocity);
-            Ok(PyVal::Tuple(vec![
-                PyVal::Float(f64::from(v[0])),
-                PyVal::Float(f64::from(v[1])),
-                PyVal::Float(f64::from(v[2])),
-            ]))
-        }
-        _ => {
-            let mid = vm.alloc(HeapObj::BoundNativeMethod {
-                receiver: PyVal::Handle(ent_id),
-                method: format!("entity.{attr}"),
-            })?;
-            Ok(PyVal::Handle(mid))
-        }
+        _ => native_method(vm, ent_id, "entity", methods::ENTITY, attr),
     }
 }
 
@@ -903,6 +890,14 @@ pub fn set_native_attr(
             let float_val = val.as_float();
             let int_val = val.as_int();
             let bool_val = vm.is_truthy(&val);
+            // An entity by its handle, whose low half is the index; or the index itself.
+            let index_val = match &val {
+                PyVal::Handle(id) => match vm.heap.get(*id) {
+                    Some(HeapObj::Native(NativeObjKind::Entity(handle))) => Some(handle & 0xffff),
+                    _ => None,
+                },
+                other => other.as_int(),
+            };
             if let Some(HeapObj::Native(NativeObjKind::Event(ev))) = vm.heap.get_mut(obj_id) {
                 ev.fields.insert(attr.to_string(), val);
                 match attr {
@@ -937,6 +932,12 @@ pub fn set_native_attr(
                         if let Some(i) = int_val {
                             ev.fields
                                 .insert("__mutated_viewmodel".to_string(), PyVal::Int(i));
+                        }
+                    }
+                    "spot" => {
+                        if let Some(i) = index_val {
+                            ev.fields
+                                .insert("__mutated_spot".to_string(), PyVal::Int(i));
                         }
                     }
                     "included" => {
@@ -980,8 +981,20 @@ pub fn set_native_attr(
             }
             Ok(())
         }
-        NativeObjKind::Player(slot) => set_player_attr(vm, slot, attr, val, host),
-        NativeObjKind::Entity(index) => set_entity_attr(vm, index, attr, val, host),
+        NativeObjKind::Player(slot) => {
+            match live::player_attr(attr).filter(|a| !a.set.is_empty()) {
+                Some(a) => {
+                    let args = [
+                        LiveValue::Entity(i64::from(slot) + 1),
+                        live::to_live(vm, &val)?,
+                    ];
+                    live::call(vm, host, a.set, &args).map(drop)
+                }
+                None => set_player_attr(vm, slot, attr, val, host),
+            }
+        }
+        NativeObjKind::Entity(handle) => set_entity_attr(vm, handle, attr, val, host),
+        NativeObjKind::Made { class, key } => live::set_attr(vm, (class, key), attr, &val, host),
         _ => Err(vm.runtime_err(
             "AttributeError",
             format!("cannot set attribute '{attr}' on native object"),
@@ -1006,7 +1019,7 @@ fn set_player_attr(
             let hp = val
                 .as_float()
                 .ok_or_else(|| vm.runtime_err("TypeError", "health must be numeric"))?;
-            h.ops.push(EngineOp::SetPlayerHealth {
+            h.ask(EngineOp::SetPlayerHealth {
                 slot,
                 health: hp as f32,
             });
@@ -1016,7 +1029,7 @@ fn set_player_attr(
             let hp = val
                 .as_float()
                 .ok_or_else(|| vm.runtime_err("TypeError", "max_health must be numeric"))?;
-            h.ops.push(EngineOp::SetPlayerMaxHealth {
+            h.ask(EngineOp::SetPlayerMaxHealth {
                 slot,
                 max_health: hp as f32,
             });
@@ -1026,7 +1039,7 @@ fn set_player_attr(
             let a = val
                 .as_int()
                 .ok_or_else(|| vm.runtime_err("TypeError", "armor must be int"))?;
-            h.ops.push(EngineOp::SetPlayerArmor {
+            h.ask(EngineOp::SetPlayerArmor {
                 slot,
                 armor: a.max(0) as i32,
                 kind: if a > 0 {
@@ -1041,7 +1054,7 @@ fn set_player_attr(
             let m = val
                 .as_int()
                 .ok_or_else(|| vm.runtime_err("TypeError", "money must be int"))?;
-            h.ops.push(EngineOp::SetPlayerMoney {
+            h.ask(EngineOp::SetPlayerMoney {
                 slot,
                 amount: m.max(0) as i32,
                 flash: true,
@@ -1054,7 +1067,7 @@ fn set_player_attr(
                 .ok_or_else(|| vm.runtime_err("TypeError", "frags must be int"))?
                 as i32;
             let deaths = h.snapshot.client(slot).map_or(0, |c| c.deaths);
-            h.ops.push(EngineOp::SetPlayerScore {
+            h.ask(EngineOp::SetPlayerScore {
                 slot,
                 frags,
                 deaths,
@@ -1067,7 +1080,7 @@ fn set_player_attr(
                 .ok_or_else(|| vm.runtime_err("TypeError", "deaths must be int"))?
                 as i32;
             let frags = h.snapshot.client(slot).map_or(0, |c| c.frags);
-            h.ops.push(EngineOp::SetPlayerScore {
+            h.ask(EngineOp::SetPlayerScore {
                 slot,
                 frags,
                 deaths,
@@ -1081,7 +1094,7 @@ fn set_player_attr(
             }
             let frags = pair[0].as_int().unwrap_or(0) as i32;
             let deaths = pair[1].as_int().unwrap_or(0) as i32;
-            h.ops.push(EngineOp::SetPlayerScore {
+            h.ask(EngineOp::SetPlayerScore {
                 slot,
                 frags,
                 deaths,
@@ -1090,7 +1103,7 @@ fn set_player_attr(
         "team" => {
             require_perm(vm, h, Permission::Entities)?;
             let t = val.as_int().unwrap_or(0) as i32;
-            h.ops.push(EngineOp::SetPlayerTeam {
+            h.ask(EngineOp::SetPlayerTeam {
                 slot,
                 team: TeamKind::from_i32(t),
                 model_class: None,
@@ -1099,7 +1112,7 @@ fn set_player_attr(
         "origin" => {
             require_perm(vm, h, Permission::Entities)?;
             let vec3 = extract_vec3(vm, &val)?;
-            h.ops.push(EngineOp::SetOrigin {
+            h.ask(EngineOp::SetOrigin {
                 index: ent_idx,
                 origin: vec3,
             });
@@ -1107,7 +1120,7 @@ fn set_player_attr(
         "velocity" => {
             require_perm(vm, h, Permission::Entities)?;
             let vec3 = extract_vec3(vm, &val)?;
-            h.ops.push(EngineOp::SetVelocity {
+            h.ask(EngineOp::SetVelocity {
                 index: ent_idx,
                 velocity: vec3,
             });
@@ -1117,7 +1130,7 @@ fn set_player_attr(
             let g = val
                 .as_float()
                 .ok_or_else(|| vm.runtime_err("TypeError", "gravity must be numeric"))?;
-            h.ops.push(EngineOp::SetPlayerGravity {
+            h.ask(EngineOp::SetPlayerGravity {
                 slot,
                 gravity: g as f32,
             });
@@ -1127,42 +1140,42 @@ fn set_player_attr(
             let sp = val
                 .as_float()
                 .ok_or_else(|| vm.runtime_err("TypeError", "maxspeed must be numeric"))?;
-            h.ops.push(EngineOp::SetPlayerMaxspeed {
+            h.ask(EngineOp::SetPlayerMaxspeed {
                 slot,
                 maxspeed: sp as f32,
             });
         }
         "godmode" => {
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SetPlayerGodmode {
+            h.ask(EngineOp::SetPlayerGodmode {
                 slot,
                 enabled: vm.is_truthy(&val),
             });
         }
         "noclip" => {
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SetPlayerNoclip {
+            h.ask(EngineOp::SetPlayerNoclip {
                 slot,
                 enabled: vm.is_truthy(&val),
             });
         }
         "footsteps" => {
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SetPlayerFootsteps {
+            h.ask(EngineOp::SetPlayerFootsteps {
                 slot,
                 silent: !vm.is_truthy(&val),
             });
         }
         "has_defuser" => {
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SetUserDefuser {
+            h.ask(EngineOp::SetUserDefuser {
                 slot,
                 has: vm.is_truthy(&val),
             });
         }
         "has_nvg" => {
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SetUserNvg {
+            h.ask(EngineOp::SetUserNvg {
                 slot,
                 has: vm.is_truthy(&val),
             });
@@ -1170,9 +1183,9 @@ fn set_player_attr(
         "model" => {
             require_perm(vm, h, Permission::Entities)?;
             if matches!(val, PyVal::None) {
-                h.ops.push(EngineOp::ResetPlayerModel { slot });
+                h.ask(EngineOp::ResetPlayerModel { slot });
             } else {
-                h.ops.push(EngineOp::SetPlayerModel {
+                h.ask(EngineOp::SetPlayerModel {
                     slot,
                     model: vm.val_to_str(&val),
                 });
@@ -1195,7 +1208,7 @@ fn set_player_attr(
 
 fn set_entity_attr(
     vm: &mut PyVm,
-    index: u16,
+    handle: i64,
     attr: &str,
     val: PyVal,
     host: Option<&mut HostBridge<'_>>,
@@ -1204,37 +1217,49 @@ fn set_entity_attr(
         return Err(vm.runtime_err("RuntimeError", "cannot mutate entity outside active hook"));
     };
     require_perm(vm, h, Permission::Entities)?;
+    let index = index_of(handle);
+    if entity_of(h, handle).is_none() {
+        return Err(vm.runtime_err(
+            "ValueError",
+            format!("the entity {index} is not there any more"),
+        ));
+    }
     match attr {
         "health" => {
             let hp = val
                 .as_float()
                 .ok_or_else(|| vm.runtime_err("TypeError", "health must be numeric"))?;
-            h.ops.push(EngineOp::SetHealth {
+            h.ask(EngineOp::SetHealth {
                 index,
                 health: hp as f32,
             });
         }
         "origin" => {
-            h.ops.push(EngineOp::SetOrigin {
+            h.ask(EngineOp::SetOrigin {
                 index,
                 origin: extract_vec3(vm, &val)?,
             });
         }
         "velocity" => {
-            h.ops.push(EngineOp::SetVelocity {
+            h.ask(EngineOp::SetVelocity {
                 index,
                 velocity: extract_vec3(vm, &val)?,
             });
         }
         "flags" => {
             let fl = val.as_int().unwrap_or(0) as u32;
-            h.ops.push(EngineOp::SetFlags { index, flags: fl });
+            h.ask(EngineOp::SetFlags { index, flags: fl });
         }
         "angles" => {
-            h.ops.push(EngineOp::SetAngles {
+            h.ask(EngineOp::SetAngles {
                 index,
                 angles: extract_vec3(vm, &val)?,
             });
+        }
+        _ if is_entity_field(attr) => {
+            let name = LiveValue::Text(attr.to_string());
+            let args = [LiveValue::Entity(handle), name, live::to_live(vm, &val)?];
+            live::call(vm, Some(h), "ent_set", &args)?;
         }
         _ => {
             return Err(vm.runtime_err(
@@ -1254,7 +1279,13 @@ pub fn call_native_method(
     kwargs: BTreeMap<String, PyVal>,
     host: Option<&mut HostBridge<'_>>,
 ) -> Result<PyVal, PyError> {
+    if let Some(m) = method.strip_prefix("made.") {
+        return live::run_made(vm, &receiver, m, args, kwargs, host);
+    }
     if let Some(m) = method.strip_prefix("mod.") {
+        if let Some(method) = live::method(live::On::Mod, m) {
+            return live::run(vm, method, None, args, kwargs, host);
+        }
         return call_mod_method(vm, m, args, kwargs, host);
     }
     if let Some(m) = method.strip_prefix("vfx.") {
@@ -1274,6 +1305,10 @@ pub fn call_native_method(
             },
             _ => return Err(vm.runtime_err("TypeError", "expected Player")),
         };
+        if let Some(method) = live::method(live::On::Player, m) {
+            let player = LiveValue::Entity(i64::from(slot) + 1);
+            return live::run(vm, method, Some(player), args, kwargs, host);
+        }
         return call_player_method(vm, slot, m, args, kwargs, host);
     }
     if let Some(m) = method.strip_prefix("menu.") {
@@ -1283,20 +1318,32 @@ pub fn call_native_method(
         return call_menu_method(vm, menu_obj_id, m, args, kwargs, host);
     }
     if let Some(m) = method.strip_prefix("entity.") {
-        let idx = match receiver {
+        let handle = match receiver {
             PyVal::Handle(id) => match vm.heap.get(id) {
                 Some(HeapObj::Native(NativeObjKind::Entity(i))) => *i,
                 _ => return Err(vm.runtime_err("TypeError", "expected Entity")),
             },
             _ => return Err(vm.runtime_err("TypeError", "expected Entity")),
         };
+        let ent = LiveValue::Entity(handle);
         if m == "remove" {
             let Some(h) = host else {
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::RemoveEntity { index: idx });
+            if entity_of(h, handle).is_none() {
+                return Ok(PyVal::None);
+            }
+            if h.live.is_some() {
+                live::call(vm, Some(h), "ent_remove", &[ent])?;
+            } else {
+                let index = index_of(handle);
+                h.ask(EngineOp::RemoveEntity { index });
+            }
             return Ok(PyVal::None);
+        }
+        if let Some(method) = live::method(live::On::Entity, m) {
+            return live::run(vm, method, Some(ent), args, kwargs, host);
         }
     }
     Err(vm.runtime_err(
@@ -1540,13 +1587,11 @@ fn call_mod_method(
             let Ok(idx) = u16::try_from(idx_n) else {
                 return Ok(PyVal::None);
             };
-            let exists = host
-                .as_deref()
-                .is_some_and(|h| h.snapshot.entities.contains_key(&idx));
-            if !exists {
+            let ent = host.as_deref().and_then(|h| h.snapshot.entity(idx));
+            let Some(handle) = ent.map(EntitySnap::handle) else {
                 return Ok(PyVal::None);
-            }
-            let id = vm.alloc(HeapObj::Native(NativeObjKind::Entity(idx)))?;
+            };
+            let id = vm.alloc(HeapObj::Native(NativeObjKind::Entity(handle)))?;
             Ok(PyVal::Handle(id))
         }
         "entities" => {
@@ -1555,19 +1600,19 @@ fn call_mod_method(
                 .or_else(|| kwargs.get("classname"))
                 .and_then(PyVal::as_str)
                 .map(str::to_string);
-            let indices: Vec<u16> = match host.as_deref() {
+            let handles: Vec<i64> = match host.as_deref() {
                 Some(h) => h
                     .snapshot
                     .entities
                     .values()
                     .filter(|e| cls_filter.as_deref().is_none_or(|c| e.classname == c))
-                    .map(|e| e.index)
+                    .map(EntitySnap::handle)
                     .collect(),
                 None => Vec::new(),
             };
-            let mut out = Vec::with_capacity(indices.len());
-            for idx in indices {
-                let id = vm.alloc(HeapObj::Native(NativeObjKind::Entity(idx)))?;
+            let mut out = Vec::with_capacity(handles.len());
+            for handle in handles {
+                let id = vm.alloc(HeapObj::Native(NativeObjKind::Entity(handle)))?;
                 out.push(PyVal::Handle(id));
             }
             let lid = vm.alloc(HeapObj::List(out))?;
@@ -1577,12 +1622,24 @@ fn call_mod_method(
             let cls = args.first().map(|v| vm.val_to_str(v)).ok_or_else(|| {
                 vm.runtime_err("TypeError", "create_entity(classname) requires classname")
             })?;
-            let Some(h) = host else {
-                vm.init_ops.push(EngineOp::CreateEntity { classname: cls });
-                return Ok(PyVal::None);
-            };
-            require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::CreateEntity { classname: cls });
+            let made = live::call(vm, host, "ent_create", &[LiveValue::Text(cls)])?;
+            live::from_live(vm, made)
+        }
+        "precache_model" | "precache_generic" => {
+            let name = args.first().map(|v| vm.val_to_str(v)).ok_or_else(|| {
+                vm.runtime_err("TypeError", format!("{method}(file) requires str"))
+            })?;
+            let op = EngineOp::PrecacheFile(match method {
+                "precache_model" => PluginFile::Model(name),
+                _ => PluginFile::Generic(name),
+            });
+            match host {
+                Some(h) => {
+                    require_perm(vm, h, Permission::Entities)?;
+                    h.ask(op);
+                }
+                None => vm.init_ops.push(op),
+            }
             Ok(PyVal::None)
         }
         "remove_entity" => {
@@ -1597,7 +1654,7 @@ fn call_mod_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::RemoveEntity { index: idx });
+            h.ask(EngineOp::RemoveEntity { index: idx });
             Ok(PyVal::None)
         }
         "menu" => make_menu_obj(vm, args, kwargs),
@@ -1607,7 +1664,7 @@ fn call_mod_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Messages)?;
-            h.ops.push(EngineOp::SayText { slot: None, text });
+            h.ask(EngineOp::SayText { slot: None, text });
             Ok(PyVal::None)
         }
         "print_all" => {
@@ -1616,7 +1673,7 @@ fn call_mod_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Messages)?;
-            h.ops.push(EngineOp::PrintAll { text });
+            h.ask(EngineOp::PrintAll { text });
             Ok(PyVal::None)
         }
         "center_print" => {
@@ -1629,7 +1686,7 @@ fn call_mod_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Messages)?;
-            h.ops.push(EngineOp::CenterPrint { slot, text });
+            h.ask(EngineOp::CenterPrint { slot, text });
             Ok(PyVal::None)
         }
         "hud" => {
@@ -1693,7 +1750,7 @@ fn call_mod_method(
                 .unwrap_or_default();
             let val = host
                 .as_deref()
-                .and_then(|h| h.snapshot.cvars.get(&name).cloned())
+                .and_then(|h| h.snapshot.cvar(&name).cloned())
                 .unwrap_or(default);
             Ok(PyVal::Str(val))
         }
@@ -1709,7 +1766,7 @@ fn call_mod_method(
                 .unwrap_or(0.0);
             let val = host
                 .as_deref()
-                .and_then(|h| h.snapshot.cvars.get(&name))
+                .and_then(|h| h.snapshot.cvar(&name))
                 .and_then(|s| s.trim().parse::<f64>().ok())
                 .unwrap_or(default);
             Ok(PyVal::Float(val))
@@ -1726,7 +1783,7 @@ fn call_mod_method(
                 .unwrap_or(0);
             let val = host
                 .as_deref()
-                .and_then(|h| h.snapshot.cvars.get(&name))
+                .and_then(|h| h.snapshot.cvar(&name))
                 .and_then(|s| s.trim().parse::<i64>().ok())
                 .unwrap_or(default);
             Ok(PyVal::Int(val))
@@ -1743,7 +1800,7 @@ fn call_mod_method(
                 return Ok(PyVal::None);
             };
             require_perm(vm, h, Permission::Cvars)?;
-            h.ops.push(EngineOp::SetCvar { name, value });
+            h.ask(EngineOp::SetCvar { name, value });
             Ok(PyVal::None)
         }
         "set_timer" | "after" | "repeat" => {
@@ -1841,7 +1898,7 @@ fn call_mod_method(
                 if !(h.has_perm(Permission::Weapons) || h.has_perm(Permission::Entities)) {
                     return Err(vm.runtime_err("PermissionError", "weapons permission required"));
                 }
-                h.ops.push(EngineOp::RegisterCustomWeapon(spec));
+                h.ask(EngineOp::RegisterCustomWeapon(spec));
             } else {
                 vm.init_custom_weapons.push(spec);
             }
@@ -1895,7 +1952,7 @@ fn call_mod_method(
                 );
             };
             require_perm(vm, h, Permission::Rpc)?;
-            h.ops.push(EngineOp::RpcEmitEvent(RpcEmitEventSpec {
+            h.ask(EngineOp::RpcEmitEvent(RpcEmitEventSpec {
                 event_name: ev_name,
                 payload_json: payload_json.clone(),
                 args: vec![RpcValue::Str(payload_json)],
@@ -1949,7 +2006,7 @@ fn call_mod_method(
             } else {
                 0
             };
-            h.ops.push(EngineOp::HttpPostJson(HttpPostJsonSpec {
+            h.ask(EngineOp::HttpPostJson(HttpPostJsonSpec {
                 url,
                 body,
                 callback_id: cb_id,
@@ -1962,7 +2019,7 @@ fn call_mod_method(
             })?;
             if let Some(h) = host {
                 require_perm(vm, h, Permission::Sound)?;
-                h.ops.push(EngineOp::PrecacheSound { sample });
+                h.ask(EngineOp::PrecacheSound { sample });
             } else {
                 vm.init_ops.push(EngineOp::PrecacheSound { sample });
             }
@@ -1974,7 +2031,7 @@ fn call_mod_method(
                 .and_then(|v| match v {
                     PyVal::Handle(id) => match vm.heap.get(*id) {
                         Some(HeapObj::Native(NativeObjKind::Player(s))) => Some(u16::from(*s) + 1),
-                        Some(HeapObj::Native(NativeObjKind::Entity(e))) => Some(*e),
+                        Some(HeapObj::Native(NativeObjKind::Entity(e))) => Some(index_of(*e)),
                         _ => None,
                     },
                     _ => v.as_int().and_then(|n| u16::try_from(n).ok()),
@@ -2000,7 +2057,7 @@ fn call_mod_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Sound)?;
-            h.ops.push(EngineOp::EmitSound {
+            h.ask(EngineOp::EmitSound {
                 ent_index,
                 channel,
                 sample,
@@ -2016,7 +2073,7 @@ fn call_mod_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Commands)?;
-            h.ops.push(EngineOp::ChangeLevel { map });
+            h.ask(EngineOp::ChangeLevel { map });
             Ok(PyVal::None)
         }
         "server_exec" => {
@@ -2028,7 +2085,7 @@ fn call_mod_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Commands)?;
-            h.ops.push(EngineOp::ServerExec { line });
+            h.ask(EngineOp::ServerExec { line });
             Ok(PyVal::None)
         }
         "trace_fraction" => {
@@ -2478,7 +2535,7 @@ fn call_vfx_method(
             ));
         }
     };
-    h.ops.push(EngineOp::EmitVfx(op));
+    h.ask(EngineOp::EmitVfx(op));
     Ok(PyVal::None)
 }
 
@@ -2830,7 +2887,7 @@ fn show_menu_to_slot(
     if let Some(HeapObj::Native(NativeObjKind::Menu(mm))) = vm.heap.get_mut(menu_obj_id) {
         mm.created_id = Some(menu_id);
     }
-    h.ops.push(EngineOp::MenuDisplay(MenuDisplaySpec {
+    h.ask(EngineOp::MenuDisplay(MenuDisplaySpec {
         slot,
         menu_id,
         page,
@@ -2931,7 +2988,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SetPlayerHealth {
+            h.ask(EngineOp::SetPlayerHealth {
                 slot,
                 health: hp as f32,
             });
@@ -2946,7 +3003,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SetPlayerMaxHealth {
+            h.ask(EngineOp::SetPlayerMaxHealth {
                 slot,
                 max_health: hp as f32,
             });
@@ -2969,7 +3026,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SetPlayerArmor {
+            h.ask(EngineOp::SetPlayerArmor {
                 slot,
                 armor: armor.max(0) as i32,
                 kind: ArmorKind::from_i32(kind_n as i32),
@@ -2990,7 +3047,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SetPlayerMoney {
+            h.ask(EngineOp::SetPlayerMoney {
                 slot,
                 amount: amount.max(0) as i32,
                 flash,
@@ -3011,7 +3068,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::AddPlayerMoney {
+            h.ask(EngineOp::AddPlayerMoney {
                 slot,
                 delta: delta as i32,
                 flash,
@@ -3023,7 +3080,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SetPlayerScore {
+            h.ask(EngineOp::SetPlayerScore {
                 slot,
                 frags: 0,
                 deaths: 0,
@@ -3049,7 +3106,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SetPlayerScore {
+            h.ask(EngineOp::SetPlayerScore {
                 slot,
                 frags: frags as i32,
                 deaths: deaths as i32,
@@ -3070,7 +3127,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SetPlayerTeam {
+            h.ask(EngineOp::SetPlayerTeam {
                 slot,
                 team: TeamKind::from_i32(team as i32),
                 model_class,
@@ -3086,7 +3143,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::GiveItem { slot, item });
+            h.ask(EngineOp::GiveItem { slot, item });
             Ok(PyVal::None)
         }
         "give_custom_weapon" => {
@@ -3099,7 +3156,7 @@ fn call_player_method(
             if !(h.has_perm(Permission::Weapons) || h.has_perm(Permission::Entities)) {
                 return Err(vm.runtime_err("PermissionError", "weapons permission required"));
             }
-            h.ops.push(EngineOp::GiveCustomWeapon { slot, id_name });
+            h.ask(EngineOp::GiveCustomWeapon { slot, id_name });
             Ok(PyVal::None)
         }
         "strip_weapons" => {
@@ -3111,9 +3168,9 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::StripUserWeapons { slot });
+            h.ask(EngineOp::StripUserWeapons { slot });
             if keep_knife {
-                h.ops.push(EngineOp::GiveItem {
+                h.ask(EngineOp::GiveItem {
                     slot,
                     item: "weapon_knife".to_string(),
                 });
@@ -3131,7 +3188,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SetWeaponClip {
+            h.ask(EngineOp::SetWeaponClip {
                 slot,
                 weapon_id: wid,
                 clip,
@@ -3149,7 +3206,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SetUserBpAmmo {
+            h.ask(EngineOp::SetUserBpAmmo {
                 slot,
                 weapon_id: wid,
                 amount,
@@ -3162,7 +3219,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SetUserDefuser { slot, has });
+            h.ask(EngineOp::SetUserDefuser { slot, has });
             Ok(PyVal::None)
         }
         "set_nvg" => {
@@ -3171,7 +3228,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SetUserNvg { slot, has });
+            h.ask(EngineOp::SetUserNvg { slot, has });
             Ok(PyVal::None)
         }
         "drop_slot" => {
@@ -3184,7 +3241,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::DropSlot { slot, inv_slot });
+            h.ask(EngineOp::DropSlot { slot, inv_slot });
             Ok(PyVal::None)
         }
         "slap" => {
@@ -3205,7 +3262,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SlapPlayer {
+            h.ask(EngineOp::SlapPlayer {
                 slot,
                 power,
                 random_dir,
@@ -3221,7 +3278,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SlayPlayer {
+            h.ask(EngineOp::SlayPlayer {
                 slot,
                 preserve_frags,
             });
@@ -3232,7 +3289,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::RespawnPlayer { slot });
+            h.ask(EngineOp::RespawnPlayer { slot });
             Ok(PyVal::None)
         }
         "damage" => {
@@ -3256,7 +3313,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::DamagePlayer {
+            h.ask(EngineOp::DamagePlayer {
                 victim: slot,
                 attacker,
                 damage: amount.max(0.0) as f32,
@@ -3270,7 +3327,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SetPlayerGodmode { slot, enabled });
+            h.ask(EngineOp::SetPlayerGodmode { slot, enabled });
             Ok(PyVal::None)
         }
         "set_noclip" => {
@@ -3279,7 +3336,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SetPlayerNoclip { slot, enabled });
+            h.ask(EngineOp::SetPlayerNoclip { slot, enabled });
             Ok(PyVal::None)
         }
         "set_maxspeed" => {
@@ -3291,7 +3348,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SetPlayerMaxspeed { slot, maxspeed });
+            h.ask(EngineOp::SetPlayerMaxspeed { slot, maxspeed });
             Ok(PyVal::None)
         }
         "set_gravity" => {
@@ -3304,7 +3361,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SetPlayerGravity { slot, gravity });
+            h.ask(EngineOp::SetPlayerGravity { slot, gravity });
             Ok(PyVal::None)
         }
         "set_footsteps" => {
@@ -3317,7 +3374,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SetPlayerFootsteps { slot, silent });
+            h.ask(EngineOp::SetPlayerFootsteps { slot, silent });
             Ok(PyVal::None)
         }
         "set_rendering" => {
@@ -3378,7 +3435,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SetPlayerRendering {
+            h.ask(EngineOp::SetPlayerRendering {
                 slot,
                 fx,
                 rgb,
@@ -3396,7 +3453,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SetPlayerModel { slot, model });
+            h.ask(EngineOp::SetPlayerModel { slot, model });
             Ok(PyVal::None)
         }
         "reset_model" => {
@@ -3404,7 +3461,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::ResetPlayerModel { slot });
+            h.ask(EngineOp::ResetPlayerModel { slot });
             Ok(PyVal::None)
         }
         "set_angles" => {
@@ -3418,7 +3475,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SetAngles {
+            h.ask(EngineOp::SetAngles {
                 index: ent_idx,
                 angles,
             });
@@ -3435,7 +3492,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SetOrigin {
+            h.ask(EngineOp::SetOrigin {
                 index: ent_idx,
                 origin,
             });
@@ -3452,7 +3509,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Entities)?;
-            h.ops.push(EngineOp::SetVelocity {
+            h.ask(EngineOp::SetVelocity {
                 index: ent_idx,
                 velocity,
             });
@@ -3464,7 +3521,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Messages)?;
-            h.ops.push(EngineOp::SayText {
+            h.ask(EngineOp::SayText {
                 slot: Some(slot),
                 text,
             });
@@ -3476,7 +3533,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Messages)?;
-            h.ops.push(EngineOp::PrintClient { slot, text });
+            h.ask(EngineOp::PrintClient { slot, text });
             Ok(PyVal::None)
         }
         "center_print" => {
@@ -3485,7 +3542,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Messages)?;
-            h.ops.push(EngineOp::CenterPrint {
+            h.ask(EngineOp::CenterPrint {
                 slot: Some(slot),
                 text,
             });
@@ -3509,8 +3566,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Messages)?;
-            h.ops
-                .push(EngineOp::ShowMotd(ShowMotdSpec { slot, title, body }));
+            h.ask(EngineOp::ShowMotd(ShowMotdSpec { slot, title, body }));
             Ok(PyVal::None)
         }
         "screen_fade" => emit_screen_fade(vm, Some(slot), &args, &kwargs, host),
@@ -3533,7 +3589,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Messages)?;
-            h.ops.push(EngineOp::PlainHud(PlainHudSpec {
+            h.ask(EngineOp::PlainHud(PlainHudSpec {
                 slot,
                 channel: channel as u8,
                 x,
@@ -3553,7 +3609,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Messages)?;
-            h.ops.push(EngineOp::BarTime(BarTimeSpec { slot, seconds }));
+            h.ask(EngineOp::BarTime(BarTimeSpec { slot, seconds }));
             Ok(PyVal::None)
         }
         "show_menu" => {
@@ -3595,7 +3651,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Sound)?;
-            h.ops.push(EngineOp::EmitSound {
+            h.ask(EngineOp::EmitSound {
                 ent_index: ent_idx,
                 channel,
                 sample,
@@ -3613,7 +3669,7 @@ fn call_player_method(
                 return Err(vm.runtime_err("RuntimeError", "no active host context"));
             };
             require_perm(vm, h, Permission::Commands)?;
-            h.ops.push(EngineOp::Kick { slot, reason });
+            h.ask(EngineOp::Kick { slot, reason });
             Ok(PyVal::None)
         }
         "set_lang" => {
@@ -3733,7 +3789,7 @@ fn emit_hud_message(
         return Err(vm.runtime_err("RuntimeError", "no active host context"));
     };
     require_perm(vm, h, Permission::Messages)?;
-    h.ops.push(EngineOp::HudMessage(HudMessageSpec {
+    h.ask(EngineOp::HudMessage(HudMessageSpec {
         slot,
         channel,
         x,
@@ -3807,7 +3863,7 @@ fn emit_dhud_message(
         return Err(vm.runtime_err("RuntimeError", "no active host context"));
     };
     require_perm(vm, h, Permission::Messages)?;
-    h.ops.push(EngineOp::DhudMessage(DhudMessageSpec {
+    h.ask(EngineOp::DhudMessage(DhudMessageSpec {
         slot,
         x,
         y,
@@ -3858,7 +3914,7 @@ fn emit_screen_fade(
         return Err(vm.runtime_err("RuntimeError", "no active host context"));
     };
     require_perm(vm, h, Permission::Messages)?;
-    h.ops.push(EngineOp::ScreenFade(ScreenFadeSpec {
+    h.ask(EngineOp::ScreenFade(ScreenFadeSpec {
         slot,
         duration_sec,
         hold_sec,
@@ -3897,7 +3953,7 @@ fn emit_screen_shake(
         return Err(vm.runtime_err("RuntimeError", "no active host context"));
     };
     require_perm(vm, h, Permission::Messages)?;
-    h.ops.push(EngineOp::ScreenShake(ScreenShakeSpec {
+    h.ask(EngineOp::ScreenShake(ScreenShakeSpec {
         slot,
         amplitude,
         duration_sec,
@@ -3912,6 +3968,7 @@ pub fn build_hook_event(
     hook: HookId,
     phase: HookPhase,
     ev: &cs_mod_host::natives::ActiveEvent,
+    snapshot: &EngineSnapshot,
 ) -> Result<ObjId, PyError> {
     let mut fields = BTreeMap::new();
     let mut single_player_slot = None;
@@ -3925,10 +3982,23 @@ pub fn build_hook_event(
         }
     };
 
+    let make_entity = |vm: &mut PyVm, index: i32| -> Result<PyVal, PyError> {
+        let entity = u16::try_from(index)
+            .ok()
+            .and_then(|i| snapshot.entities.get(&i));
+        Ok(match entity.map(EntitySnap::handle) {
+            Some(e) => PyVal::Handle(vm.alloc(HeapObj::Native(NativeObjKind::Entity(e)))?),
+            None => PyVal::None,
+        })
+    };
+
     match hook {
         HookId::PlayerSpawn
         | HookId::PlayerPostThink
         | HookId::PlayerJump
+        | HookId::PlayerDuck
+        | HookId::PlayerResetMaxSpeed
+        | HookId::PlayerRespawn
         | HookId::ClientPutInServer
         | HookId::ClientDisconnect
         | HookId::ClientUserinfoChanged => {
@@ -4001,10 +4071,12 @@ pub fn build_hook_event(
             fields.insert("slot".to_string(), PyVal::Int(i64::from(ev.i32_args[0])));
             fields.insert("player".to_string(), make_player(vm, ev.i32_args[0])?);
             fields.insert("buttons".to_string(), PyVal::Int(i64::from(ev.i32_args[1])));
-            fields.insert(
-                "oldbuttons".to_string(),
-                PyVal::Int(i64::from(ev.i32_args[2])),
-            );
+            // Only the think of a player knows the buttons of the command before.
+            let third = match hook {
+                HookId::PlayerPreThink => "oldbuttons",
+                _ => "msec",
+            };
+            fields.insert(third.to_string(), PyVal::Int(i64::from(ev.i32_args[2])));
         }
         HookId::PlayersShouldCollide => {
             fields.insert("slot_a".to_string(), PyVal::Int(i64::from(ev.i32_args[0])));
@@ -4025,13 +4097,85 @@ pub fn build_hook_event(
         HookId::CanHavePlayerItem
         | HookId::WeaponDeploy
         | HookId::WeaponPrimaryAttack
-        | HookId::WeaponReload => {
+        | HookId::WeaponSecondaryAttack
+        | HookId::WeaponReload
+        | HookId::WeaponIdle
+        | HookId::WeaponHolster
+        | HookId::WeaponAnimation => {
             fields.insert("slot".to_string(), PyVal::Int(i64::from(ev.i32_args[0])));
             fields.insert("player".to_string(), make_player(vm, ev.i32_args[0])?);
             fields.insert(
                 "weapon_id".to_string(),
                 PyVal::Int(i64::from(ev.i32_args[1])),
             );
+            if hook == HookId::WeaponAnimation {
+                fields.insert("anim".to_string(), PyVal::Int(i64::from(ev.i32_args[2])));
+                fields.insert("predicted".to_string(), PyVal::Bool(ev.i32_args[3] != 0));
+            }
+        }
+        HookId::PlayerTraceAttack => {
+            let [damage, x, y, z] = ev.f32_args.map(|v| PyVal::Float(f64::from(v)));
+            fields.insert("victim".to_string(), make_player(vm, ev.i32_args[0])?);
+            fields.insert("attacker".to_string(), make_player(vm, ev.i32_args[1])?);
+            for (at, name) in ["victim_slot", "attacker_slot", "hitgroup"]
+                .iter()
+                .enumerate()
+            {
+                fields.insert(name.to_string(), PyVal::Int(i64::from(ev.i32_args[at])));
+            }
+            fields.insert(
+                "damage_bits".to_string(),
+                PyVal::Int(i64::from(ev.i32_args[4])),
+            );
+            fields.insert("damage".to_string(), damage);
+            fields.insert("direction".to_string(), PyVal::Tuple(vec![x, y, z]));
+        }
+        HookId::BuyAttempt => {
+            fields.insert("slot".to_string(), PyVal::Int(i64::from(ev.i32_args[0])));
+            fields.insert("player".to_string(), make_player(vm, ev.i32_args[0])?);
+            fields.insert("item_id".to_string(), PyVal::Int(i64::from(ev.i32_args[1])));
+        }
+        HookId::TeamChange => {
+            fields.insert("slot".to_string(), PyVal::Int(i64::from(ev.i32_args[0])));
+            fields.insert("player".to_string(), make_player(vm, ev.i32_args[0])?);
+            fields.insert(
+                "old_team".to_string(),
+                PyVal::Int(i64::from(ev.i32_args[1])),
+            );
+            fields.insert("team".to_string(), PyVal::Int(i64::from(ev.i32_args[2])));
+        }
+        HookId::SpawnPoint => {
+            fields.insert("slot".to_string(), PyVal::Int(i64::from(ev.i32_args[0])));
+            fields.insert("player".to_string(), make_player(vm, ev.i32_args[0])?);
+            fields.insert("team".to_string(), PyVal::Int(i64::from(ev.i32_args[1])));
+            fields.insert("spot".to_string(), PyVal::None);
+        }
+        HookId::RoundEndCheck => {}
+        HookId::WeaponBoxDropped => {
+            fields.insert("entity".to_string(), make_entity(vm, ev.i32_args[0])?);
+            fields.insert("slot".to_string(), PyVal::Int(i64::from(ev.i32_args[1])));
+            fields.insert("player".to_string(), make_player(vm, ev.i32_args[1])?);
+            fields.insert(
+                "weapon_id".to_string(),
+                PyVal::Int(i64::from(ev.i32_args[2])),
+            );
+        }
+        HookId::ClientAuthorized => {
+            fields.insert("slot".to_string(), PyVal::Int(i64::from(ev.i32_args[0])));
+            fields.insert("player".to_string(), make_player(vm, ev.i32_args[0])?);
+            fields.insert("authid".to_string(), PyVal::Str(ev.str_args[0].clone()));
+        }
+        HookId::ClientCvarValue => {
+            fields.insert("slot".to_string(), PyVal::Int(i64::from(ev.i32_args[0])));
+            fields.insert("player".to_string(), make_player(vm, ev.i32_args[0])?);
+            fields.insert("request".to_string(), PyVal::Int(i64::from(ev.i32_args[1])));
+            fields.insert("cvar".to_string(), PyVal::Str(ev.str_args[0].clone()));
+            fields.insert("value".to_string(), PyVal::Str(ev.str_args[1].clone()));
+        }
+        HookId::CvarChanged => {
+            fields.insert("cvar".to_string(), PyVal::Str(ev.str_args[0].clone()));
+            fields.insert("old".to_string(), PyVal::Str(ev.str_args[1].clone()));
+            fields.insert("new".to_string(), PyVal::Str(ev.str_args[2].clone()));
         }
         HookId::PlayerSay => {
             fields.insert("slot".to_string(), PyVal::Int(i64::from(ev.i32_args[0])));
@@ -4132,6 +4276,8 @@ pub fn build_hook_event(
         HookId::Touch | HookId::Blocked => {
             fields.insert("ent_a".to_string(), PyVal::Int(i64::from(ev.i32_args[0])));
             fields.insert("ent_b".to_string(), PyVal::Int(i64::from(ev.i32_args[1])));
+            fields.insert("entity".to_string(), make_entity(vm, ev.i32_args[0])?);
+            fields.insert("other".to_string(), make_entity(vm, ev.i32_args[1])?);
         }
         HookId::UpdateClientData => {
             if let Ok(s) = u8::try_from(ev.i32_args[0]) {
@@ -4179,6 +4325,9 @@ pub fn build_hook_event(
             fields.insert("included".to_string(), PyVal::Bool(ev.i32_args[5] != 0));
         }
         _ => {
+            if hook == HookId::Think {
+                fields.insert("entity".to_string(), make_entity(vm, ev.i32_args[0])?);
+            }
             fields.insert("arg0".to_string(), PyVal::Int(i64::from(ev.i32_args[0])));
             fields.insert("arg1".to_string(), PyVal::Int(i64::from(ev.i32_args[1])));
             fields.insert("str0".to_string(), PyVal::Str(ev.str_args[0].clone()));
@@ -4276,7 +4425,7 @@ fn extract_ent_index(vm: &PyVm, val: &PyVal) -> Result<u16, PyError> {
     match val {
         PyVal::Handle(id) => match vm.heap.get(*id) {
             Some(HeapObj::Native(NativeObjKind::Player(s))) => Ok(u16::from(*s) + 1),
-            Some(HeapObj::Native(NativeObjKind::Entity(e))) => Ok(*e),
+            Some(HeapObj::Native(NativeObjKind::Entity(e))) => Ok(index_of(*e)),
             _ => Err(vm.runtime_err("TypeError", "expected entity index, Entity, or Player")),
         },
         _ => val
@@ -4286,7 +4435,7 @@ fn extract_ent_index(vm: &PyVm, val: &PyVal) -> Result<u16, PyError> {
     }
 }
 
-fn py_vec3(v: [f32; 3]) -> PyVal {
+pub(crate) fn py_vec3(v: [f32; 3]) -> PyVal {
     PyVal::Tuple(v.iter().map(|&c| PyVal::Float(f64::from(c))).collect())
 }
 
@@ -4366,5 +4515,39 @@ fn pyval_to_rpc(vm: &PyVm, val: &PyVal) -> RpcValue {
         PyVal::Float(f) => RpcValue::Float(*f as f32),
         PyVal::Str(s) => RpcValue::Str(s.clone()),
         other => RpcValue::Str(vm.val_to_str(other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::methods;
+
+    /// The names `call_<kind>_method` answers to, read from this file.
+    fn answered(kind: &str) -> Vec<&'static str> {
+        let source = include_str!("bindings.rs");
+        let head = format!("\nfn call_{kind}_method(");
+        let from = source.find(&head).expect("the function");
+        let body = &source[from + 1..];
+        let body = &body[..body.find("\n}").expect("its end")];
+        body.lines()
+            .filter(|l| l.starts_with("        \""))
+            .filter_map(|l| l.split_once(" =>"))
+            .flat_map(|(names, _)| names.split('|'))
+            .map(|n| n.trim().trim_matches('"'))
+            .collect()
+    }
+
+    #[test]
+    fn every_method_can_be_read_and_every_name_be_called() {
+        for (kind, known) in [
+            ("mod", methods::MOD),
+            ("vfx", methods::VFX),
+            ("storage", methods::STORAGE),
+            ("leaderboard", methods::LEADERBOARD),
+            ("menu", methods::MENU),
+            ("player", methods::PLAYER),
+        ] {
+            assert_eq!(answered(kind), known, "{kind}");
+        }
     }
 }

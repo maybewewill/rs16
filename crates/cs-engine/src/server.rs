@@ -925,6 +925,11 @@ impl<G: GameDll> Server<G> {
         Some(client.frames.record_counts())
     }
 
+    /// The models, sounds and files of the current map.
+    pub fn precache(&self) -> &PrecacheTables {
+        &self.precache
+    }
+
     /// Bytes in the init buffer: what the game sent to `MsgDest::Init` while activating the
     /// current map, at most [`INIT_BUFFER_BUDGET`](crate::INIT_BUFFER_BUDGET).
     pub fn init_buffer_len(&self) -> usize {

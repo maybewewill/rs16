@@ -1,220 +1,16 @@
 //! Every plugin of `mods/` as a player with the original client sees it: menus, chat, HUD texts and
 //! windows come as messages of the original game, and nothing comes that the client cannot read.
 
+mod plain;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cs_assets::bsp::Entity;
-use cs_cvar::CVarRegistry;
-use cs_engine::game::MOD_CAPABILITY_KEY;
-use cs_engine::{Server, ServerAssets, ServerConfig, ServerMap};
-use cs_game::CsGame;
+use cs_engine::ServerAssets;
 use cs_mod_api::CMD_MOD_REQUEST;
-use cs_mod_api::services::{AdminRegistry, MenuSelectOutcome};
-use cs_mod_host::{ModStatus, ModdedGame, ServerModHost, load_package_dir};
-use cs_mod_py::attach_python_runtime;
-use cs_probe::plain::{PlainCheck, shown};
-use cs_probe::{ProbeClient, ProbeConfig, ProbeState};
-use cs_proto48::crypto::md5_hex;
-use cs_proto48::delta::{DeltaRegistry, GoldSrcUserCmd};
-use cs_proto48::messages::SvcMessage;
-use cs_transport::{LoopbackEndpoint, LoopbackHub, PeerAddr};
+use cs_mod_api::services::MenuSelectOutcome;
 
-/// The longest name there is.
-const LONG_NAME: &str = "abcdefghijklmnopqrstuvwxyz-long";
-/// Where no menu, chat, radar or kill feed is.
-const FREE_PLACE: &str = "hud 4 at -1.00 0.02: ";
-
-struct Player {
-    probe: ProbeClient<LoopbackEndpoint>,
-    check: PlainCheck,
-    seen: Vec<String>,
-}
-
-struct Bench {
-    server: Server<ModdedGame<CsGame>>,
-    hub: LoopbackHub,
-    players: Vec<Player>,
-    now: f64,
-}
-
-fn entity(class: &str, origin: &str) -> Entity {
-    let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
-    Entity {
-        properties: vec![pair("classname", class), pair("origin", origin)],
-    }
-}
-
-fn map(path: &str) -> ServerMap {
-    let entities = vec![
-        entity("worldspawn", "0 0 0"),
-        entity("info_player_start", "0 0 64"),
-        entity("info_player_start", "0 128 64"),
-        entity("info_player_deathmatch", "128 0 64"),
-        entity("info_player_deathmatch", "128 128 64"),
-    ];
-    ServerMap::stub_with_entities(path, entities)
-}
-
-impl Bench {
-    /// A server with the plugins of `paths` (under the repository) and an admin called "Admin".
-    fn new(paths: &[&str]) -> Self {
-        Self::with_files(paths, ServerAssets::default())
-    }
-
-    fn with_files(paths: &[&str], files: ServerAssets) -> Self {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let mut host = ServerModHost::new();
-        attach_python_runtime(&mut host);
-        host.load_configs_dir(root.join("configs"));
-        // Without the example entry that makes every player of this machine an admin.
-        let mut admins = AdminRegistry::new();
-        admins.load_admins_toml_str(
-            "[[admins]]\nauth = \"Admin\"\naccess = \"abcdefghijklmnopqrstu\"\n",
-        );
-        admins.load_admins_toml_str(&format!(
-            "[[admins]]\nauth = \"{LONG_NAME}\"\naccess = \"t\"\n"
-        ));
-        host.services().lock().admins = admins;
-        for path in paths {
-            let path = root.join(path);
-            if path.is_dir() {
-                host.load_package(load_package_dir(&path).unwrap()).unwrap();
-            } else {
-                host.load_python_file(&path).unwrap();
-            }
-        }
-        let mut cvars = CVarRegistry::new_with_defaults();
-        cvars.set("mp_freezetime", "0");
-        // The stub map has no buy zone.
-        cvars.set("mp_buy_anywhere", "1");
-        // The clients of the test have no game files to answer for.
-        cvars.set("mp_consistency", "0");
-        let server = Server::new_with_assets(
-            ServerConfig {
-                max_clients: 8,
-                ..ServerConfig::default()
-            },
-            map("de_dust2"),
-            ModdedGame::new(CsGame::new(), host),
-            DeltaRegistry::cs16_default(),
-            cvars,
-            files,
-        );
-        Self {
-            server,
-            hub: LoopbackHub::new(),
-            players: Vec::new(),
-            now: 0.0,
-        }
-    }
-
-    /// A player with the original client, or with ours, which takes the panels of the mods.
-    fn join(&mut self, name: &str, team: u8, client_mods: bool) -> usize {
-        self.join_with(name, team, client_mods, client_mods)
-    }
-
-    fn join_with(&mut self, name: &str, team: u8, client_mods: bool, takes_panel: bool) -> usize {
-        let endpoint = self.hub.connect();
-        let config = ProbeConfig {
-            name: name.to_string(),
-            steam_id: 76_561_197_960_265_728 + u64::from(endpoint.id()),
-            cdkey_md5_hex: md5_hex(name.as_bytes()),
-        };
-        let mut probe = ProbeClient::new(endpoint, PeerAddr::Loopback(0), config);
-        if client_mods {
-            probe.set_userinfo(MOD_CAPABILITY_KEY, "1");
-        }
-        probe.connect();
-        self.players.push(Player {
-            probe,
-            check: PlainCheck::default(),
-            seen: Vec::new(),
-        });
-        let who = self.players.len() - 1;
-        for _ in 0..500 {
-            self.run(0.01);
-            if self.players[who].probe.state() == &ProbeState::InGame {
-                break;
-            }
-        }
-        assert_eq!(self.players[who].probe.state(), &ProbeState::InGame);
-        if takes_panel {
-            self.send(who, &format!("{CMD_MOD_REQUEST} 0 0"));
-            self.players[who].seen.clear();
-        }
-        self.send(who, &format!("jointeam {team}"));
-        self.send(who, "joinclass 1");
-        who
-    }
-
-    fn run(&mut self, seconds: f64) {
-        for _ in 0..(seconds * 100.0).round() as u32 {
-            for p in &mut self.players {
-                if p.probe.state() == &ProbeState::InGame {
-                    p.probe.queue_cmd(GoldSrcUserCmd {
-                        msec: 10,
-                        ..GoldSrcUserCmd::default()
-                    });
-                }
-                p.probe.pump(self.now);
-                let plain = p.probe.core().userinfo().get(MOD_CAPABILITY_KEY).is_none();
-                for msg in p.probe.messages() {
-                    p.seen.extend(shown(msg));
-                    if let SvcMessage::ResourceList { resources, .. } = msg {
-                        let names = resources.iter().map(|r| format!("file {}", r.filename));
-                        p.seen.extend(names);
-                        // 1 is `RES_FATALIFMISSING`: a client without the file leaves.
-                        let needed = resources.iter().filter(|r| r.flags & 1 != 0);
-                        p.seen
-                            .extend(needed.map(|r| format!("needs {}", r.filename)));
-                    }
-                    if plain && let Some(why) = p.check.problem(msg) {
-                        panic!("the original client cannot read {why}");
-                    }
-                }
-                p.probe.clear_messages();
-                assert_eq!(p.probe.stats().parse_errors, 0);
-            }
-            self.now += 0.01;
-            self.server.frame(&mut self.hub, self.now);
-        }
-    }
-
-    fn send(&mut self, who: usize, command: &str) {
-        self.players[who].probe.send_stringcmd(command);
-        self.run(0.4);
-    }
-
-    /// Sends the command and expects a line that starts with `kind` and has `text` in it.
-    fn expect(&mut self, who: usize, command: &str, kind: &str, text: &str) {
-        self.players[who].seen.clear();
-        self.send(who, command);
-        self.expect_seen(who, command, kind, text);
-    }
-
-    fn expect_seen(&self, who: usize, after: &str, kind: &str, text: &str) {
-        let seen = &self.players[who].seen;
-        assert!(
-            seen.iter().any(|l| l.starts_with(kind) && l.contains(text)),
-            "after `{after}` no {kind} with {text:?}: {seen:#?}"
-        );
-    }
-
-    fn finish(&self) {
-        let host = &self.server.game().host;
-        for m in host.list_mods() {
-            assert_eq!(m.status, ModStatus::Active, "{}", m.id);
-        }
-        assert!(host.list_faults().is_empty());
-    }
-}
-
-/// The lines of `who` since the last command that start with `kind`.
-fn seen<'a>(b: &'a Bench, who: usize, kind: &str) -> Vec<&'a str> {
-    let lines = b.players[who].seen.iter().map(String::as_str);
-    lines.filter(|l| l.starts_with(kind)).collect()
-}
+use plain::{Bench, FREE_PLACE, LONG_NAME, map, seen};
 
 #[test]
 fn csdm_shows_its_box_as_a_text() {
@@ -638,6 +434,53 @@ fn a_plain_client_is_only_asked_for_files_that_the_server_has() {
     let mut b = Bench::with_files(&[path.to_str().unwrap()], files);
     let who = b.join("Tester", 1, false);
     assert_eq!(seen(&b, who, "file own/"), ["file own/here.wav"]);
+    b.finish();
+    std::fs::remove_file(path).unwrap();
+}
+
+const LISTENER: &str = r#"
+from cs16 import mod, HookAction
+
+@mod.info(id="listener", version="1.0.0", permissions=["entities", "messages"])
+def _meta():
+    pass
+
+@mod.hook("client_authorized", 1)
+def known(e):
+    mod.print_all(f"known {e.slot} {len(e.authid) > 0}")
+
+@mod.hook("buy_attempt", 0)
+def ask(e):
+    mod.print_all(f"wants {e.item_id} {e.player.slot}")
+    return HookAction.SUPERCEDE
+
+@mod.hook("client_cvar_value", 1)
+def answer(e):
+    mod.print_all(f"has {e.request} {e.cvar} {e.value}")
+"#;
+
+#[test]
+fn a_plugin_hears_what_a_client_asks_and_answers() {
+    let path = plugin("listener.py", LISTENER);
+    let mut b = Bench::new(&[path.to_str().unwrap()]);
+    let first = b.join("Tester", 1, false);
+    b.players[first].seen.clear();
+    b.join("Second", 2, false);
+    let known = seen(&b, first, "console");
+    let known = known.iter().filter(|l| l.contains("known 1 True"));
+    assert_eq!(known.count(), 1, "{:#?}", b.players[first].seen);
+    // The Desert Eagle, which the player does not get.
+    b.expect(first, "deagle", "console", "wants 26 0");
+    assert!(b.server.query_client_cvar2(0, 7, "rate"));
+    b.run(0.4);
+    b.expect_seen(first, "the question", "console", "has 7 rate ");
+    // On the next map they are known again, without a new connection.
+    b.players[first].seen.clear();
+    b.server.change_map(map("de_dust2"));
+    b.run(5.0);
+    let known = seen(&b, first, "console");
+    let known = known.iter().filter(|l| l.contains("known 0 True"));
+    assert_eq!(known.count(), 1, "{:#?}", b.players[first].seen);
     b.finish();
     std::fs::remove_file(path).unwrap();
 }

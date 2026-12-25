@@ -307,10 +307,10 @@ fn player_take_damage_divide_by_zero_dump_and_replay_fix_end_to_end() {
     let mods = server.game().host.list_mods();
     let buggy_info = mods.iter().find(|m| m.id == "damage_calc").unwrap();
     let healthy_info = mods.iter().find(|m| m.id == "healthy_watch").unwrap();
-    assert!(
-        matches!(buggy_info.status, ModStatus::Faulted(ref r) if r.to_ascii_lowercase().contains("divide")),
-        "expected divide-by-zero fault, got {:?}",
-        buggy_info.status
+    assert_eq!(
+        buggy_info.status,
+        ModStatus::Active,
+        "it is started again after the trap"
     );
     assert_eq!(healthy_info.status, ModStatus::Active);
     assert!(healthy_info.total_fuel_used > 0);
@@ -632,6 +632,61 @@ impl ModRuntime for PanickingRuntime {
     ) -> Result<Box<dyn ModInstance>, RuntimeError> {
         Ok(Box::new(PanickingInst))
     }
+}
+
+/// A module that asks for a task: it gets the number of its function back, and the call that
+/// trapped can be replayed.
+#[test]
+fn a_module_is_called_back_and_the_call_can_be_replayed() {
+    // `task_after(0.02, 7)`: a number and a whole number.
+    let module = |then: &str| {
+        let code = r#"(module
+            (import "cs16_mod" "live_call" (func $live (param i32 i32 i32 i32) (result i32)))
+            (import "cs16_mod" "print_all" (func $say (param i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 0) "task_after")
+            (data (i32.const 16) "\02\0a\d7\a3\3c\01\07\00\00\00\00\00\00\00")
+            (data (i32.const 64) "called")
+            (func (export "cs_mod_init") (result i32)
+                (drop (call $live (i32.const 0) (i32.const 10) (i32.const 16) (i32.const 14)))
+                (i32.const 0))
+            (func (export "cs_mod_call") (param $cb i32) (param $flags i32) (param $len i32)
+                (result i32)
+                (if (i32.ne (local.get $cb) (i32.const 7)) (then (return (i32.const 0))))
+                THEN
+                (drop (call $say (i32.const 64) (i32.const 6)))
+                (i32.const 1)))"#;
+        code.replace("THEN", then)
+    };
+    let mut host = ServerModHost::new();
+    host.load_package(make_v2_pkg(
+        "callback_bug",
+        "permissions = [\"timers\", \"messages\"]\n",
+        &module("(unreachable)"),
+    ))
+    .unwrap();
+    let mut server = Server::new(
+        ServerConfig::default(),
+        ServerMap::stub("de_dust2"),
+        ModdedGame::new(WalkGame::new(MoveParams::default()), host),
+        DeltaRegistry::cs16_default(),
+        CVarRegistry::new_with_defaults(),
+    );
+    let mut hub = LoopbackHub::new();
+    for i in 1..=10 {
+        server.frame(&mut hub, f64::from(i) * 0.01);
+    }
+    let dump = server.game().host.latest_fault();
+    let dump = dump.expect("the trap is kept");
+    let task = InvocationTrigger::Callback { cb_id: 7, flags: 0 };
+    assert_eq!(dump.trigger, task);
+    let dump = ModFaultDump::from_json(&dump.to_json()).unwrap();
+    assert_eq!(dump.trigger, task);
+    let fixed = compile_wat_to_wasm(&module("")).unwrap();
+    let replay = replay_fault_dump(&dump, ReplayTarget::WasmBytes(&fixed));
+    assert_eq!(replay.outcome, ReplayOutcome::Pass(HookAction::Continue));
+    let text = "called".into();
+    assert_eq!(replay.emitted_ops, vec![EngineOp::PrintAll { text }]);
 }
 
 #[test]

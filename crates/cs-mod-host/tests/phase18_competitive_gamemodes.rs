@@ -53,6 +53,7 @@ fn load_retakes_instance(
             event: &ev,
             storage: &storage,
             fuel_budget: RETAKES_TEST_FUEL,
+            live: None,
         })
         .expect("retakes init");
     apply_storage(&mut storage, &out.storage_writes);
@@ -81,6 +82,7 @@ fn make_7p_snapshot(map_name: &str, streak_cvar: Option<&str>) -> EngineSnapshot
             u16::from(slot) + 1,
             EntitySnap {
                 index: u16::from(slot) + 1,
+                serial: 0,
                 classname: "player".to_string(),
                 origin: [0.0, 0.0, 64.0],
                 velocity: [0.0, 0.0, 0.0],
@@ -114,6 +116,7 @@ fn make_7p_snapshot(map_name: &str, streak_cvar: Option<&str>) -> EngineSnapshot
             index,
             EntitySnap {
                 index,
+                serial: 0,
                 classname: classname.to_string(),
                 origin,
                 velocity: [0.0; 3],
@@ -181,6 +184,7 @@ fn activate_map(
                 event: &ev,
                 storage,
                 fuel_budget: RETAKES_TEST_FUEL,
+                live: None,
             },
         )
         .expect("server_activate");
@@ -208,6 +212,7 @@ fn retakes_wasm_cycles_pistol_force_fullbuy_with_bombsite_callouts_and_defusers(
                 event: &ev1,
                 storage: &storage,
                 fuel_budget: RETAKES_TEST_FUEL,
+                live: None,
             },
         )
         .expect("round 1 start");
@@ -295,6 +300,7 @@ fn retakes_wasm_cycles_pistol_force_fullbuy_with_bombsite_callouts_and_defusers(
                 event: &ev2,
                 storage: &storage,
                 fuel_budget: RETAKES_TEST_FUEL,
+                live: None,
             },
         )
         .expect("round 2 start");
@@ -353,6 +359,7 @@ fn retakes_wasm_cycles_pistol_force_fullbuy_with_bombsite_callouts_and_defusers(
                 event: &ev3,
                 storage: &storage,
                 fuel_budget: RETAKES_TEST_FUEL,
+                live: None,
             },
         )
         .expect("round 3 start");
@@ -392,6 +399,7 @@ fn retakes_guns_menu_persists_preferences_and_caps_awp_lottery_to_one_per_team()
                 event: &say_ev,
                 storage: &storage,
                 fuel_budget: RETAKES_TEST_FUEL,
+                live: None,
             },
         )
         .expect("/guns say");
@@ -447,6 +455,7 @@ fn retakes_guns_menu_persists_preferences_and_caps_awp_lottery_to_one_per_team()
                     event: &ev,
                     storage: &storage,
                     fuel_budget: RETAKES_TEST_FUEL,
+                    live: None,
                 },
             )
             .expect("menu pick");
@@ -476,6 +485,7 @@ fn retakes_guns_menu_persists_preferences_and_caps_awp_lottery_to_one_per_team()
                 event: &full_ev,
                 storage: &storage,
                 fuel_budget: RETAKES_TEST_FUEL,
+                live: None,
             },
         )
         .expect("full buy round");
@@ -541,6 +551,7 @@ fn retakes_win_streak_scramble_and_admin_commands_work() {
                 event: &rs,
                 storage: &storage,
                 fuel_budget: RETAKES_TEST_FUEL,
+                live: None,
             },
         )
         .unwrap();
@@ -560,6 +571,7 @@ fn retakes_win_streak_scramble_and_admin_commands_work() {
                     event: &ct_win,
                     storage: &storage,
                     fuel_budget: RETAKES_TEST_FUEL,
+                    live: None,
                 },
             )
             .unwrap();
@@ -581,6 +593,7 @@ fn retakes_win_streak_scramble_and_admin_commands_work() {
                 event: &ct_win,
                 storage: &storage,
                 fuel_budget: RETAKES_TEST_FUEL,
+                live: None,
             },
         )
         .unwrap();
@@ -635,6 +648,7 @@ fn retakes_win_streak_scramble_and_admin_commands_work() {
                 event: &non_admin,
                 storage: &storage,
                 fuel_budget: RETAKES_TEST_FUEL,
+                live: None,
             },
         )
         .unwrap();
@@ -662,6 +676,7 @@ fn retakes_win_streak_scramble_and_admin_commands_work() {
                 event: &force_site,
                 storage: &storage,
                 fuel_budget: RETAKES_TEST_FUEL,
+                live: None,
             },
         )
         .unwrap();
@@ -683,6 +698,7 @@ fn retakes_win_streak_scramble_and_admin_commands_work() {
                 event: &force_round,
                 storage: &storage,
                 fuel_budget: RETAKES_TEST_FUEL,
+                live: None,
             },
         )
         .unwrap();
@@ -701,6 +717,7 @@ fn retakes_win_streak_scramble_and_admin_commands_work() {
                 event: &forced_rs,
                 storage: &storage,
                 fuel_budget: RETAKES_TEST_FUEL,
+                live: None,
             },
         )
         .unwrap();
@@ -730,6 +747,7 @@ fn retakes_without_collision_uses_the_bomb_targets_and_the_maps_spawn_points() {
             event: &rs,
             storage,
             fuel_budget: RETAKES_TEST_FUEL,
+            live: None,
         };
         inst.call_hook(HookId::RoundStart, HookPhase::Post, &ctx)
             .expect("round start")
@@ -777,6 +795,7 @@ fn retakes_without_collision_uses_the_bomb_targets_and_the_maps_spawn_points() {
         event: &spawn,
         storage: &storage,
         fuel_budget: RETAKES_TEST_FUEL,
+        live: None,
     };
     let late = inst
         .call_hook(HookId::PlayerSpawn, HookPhase::Post, &ctx)

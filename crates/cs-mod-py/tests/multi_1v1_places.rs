@@ -55,6 +55,7 @@ fn round_start(mut snap: EngineSnapshot) -> (BTreeMap<u8, Vec3>, u64, u64) {
             u16::from(slot) + 1,
             EntitySnap {
                 index: u16::from(slot) + 1,
+                serial: 0,
                 classname: "player".to_string(),
                 origin: [0.0; 3],
                 velocity: [0.0; 3],
@@ -81,6 +82,7 @@ fn round_start(mut snap: EngineSnapshot) -> (BTreeMap<u8, Vec3>, u64, u64) {
         event: &ActiveEvent::default(),
         storage: &storage,
         fuel_budget: fuel,
+        live: None,
     })
     .expect("init");
     let out = inst
@@ -95,6 +97,7 @@ fn round_start(mut snap: EngineSnapshot) -> (BTreeMap<u8, Vec3>, u64, u64) {
                 },
                 storage: &storage,
                 fuel_budget: fuel,
+                live: None,
             },
         )
         .expect("round start");

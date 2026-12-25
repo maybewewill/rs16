@@ -98,250 +98,169 @@ impl HookAction {
     }
 }
 
-/// Every hook point across `GameDll`, ReAPI CS 1.6 gameplay lifecycle, and `EngineApi`.
-///
-/// All ABI v1 discriminants (`1..=18`, `30..=31`, `100..=107`) are preserved verbatim for
-/// backwards compatibility with v1 `.wasm` mods.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[repr(u32)]
-pub enum HookId {
+/// The one list of the hooks: number and name of each.
+macro_rules! hook_ids {
+    ($($(#[$doc:meta])* $hook:ident = $id:literal, $name:literal;)*) => {
+        /// Every hook point across `GameDll`, ReAPI CS 1.6 gameplay lifecycle, and `EngineApi`.
+        ///
+        /// All ABI v1 discriminants (`1..=18`, `30..=31`, `100..=107`) are preserved verbatim for
+        /// backwards compatibility with v1 `.wasm` mods.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[repr(u32)]
+        pub enum HookId {
+            $($(#[$doc])* $hook = $id,)*
+        }
+
+        impl HookId {
+            pub const ALL: &'static [Self] = &[$(Self::$hook,)*];
+
+            pub fn from_u32(v: u32) -> Option<Self> {
+                match v {
+                    $($id => Some(Self::$hook),)*
+                    _ => None,
+                }
+            }
+
+            pub fn as_name(self) -> &'static str {
+                match self {
+                    $(Self::$hook => $name,)*
+                }
+            }
+        }
+    };
+}
+
+hook_ids! {
     // GameDll hooks (v1)
-    ServerActivate = 1,
-    ServerDeactivate = 2,
-    SpawnEntity = 3,
-    ClientConnect = 4,
-    ClientPutInServer = 5,
-    ClientDisconnect = 6,
-    ClientCommand = 7,
-    ClientUserinfoChanged = 8,
-    RunUsercmd = 9,
-    PostUsercmd = 10,
-    StartFrame = 11,
-    Think = 12,
-    Touch = 13,
-    Blocked = 14,
-    UpdateClientData = 15,
-    GetWeaponData = 16,
-    ServerCommand = 17,
-    AddToFullPack = 18,
+    ServerActivate = 1, "server_activate";
+    ServerDeactivate = 2, "server_deactivate";
+    SpawnEntity = 3, "spawn_entity";
+    ClientConnect = 4, "client_connect";
+    ClientPutInServer = 5, "client_put_in_server";
+    ClientDisconnect = 6, "client_disconnect";
+    ClientCommand = 7, "client_command";
+    ClientUserinfoChanged = 8, "client_userinfo_changed";
+    RunUsercmd = 9, "run_usercmd";
+    PostUsercmd = 10, "post_usercmd";
+    StartFrame = 11, "start_frame";
+    Think = 12, "think";
+    Touch = 13, "touch";
+    Blocked = 14, "blocked";
+    UpdateClientData = 15, "update_client_data";
+    GetWeaponData = 16, "get_weapon_data";
+    ServerCommand = 17, "server_command";
+    AddToFullPack = 18, "add_to_full_pack";
+    /// The keys of an entity of the map, before it spawns.
+    MapKeyValues = 19, "map_key_values";
+    /// The Steam id of a player is known.
+    ClientAuthorized = 20, "client_authorized";
+    /// A client answers what one of its cvars is.
+    ClientCvarValue = 21, "client_cvar_value";
+    /// A cvar of the server has another value than in the last frame.
+    CvarChanged = 22, "cvar_changed";
+    /// A line of the server log.
+    LogEvent = 23, "log_event";
+    /// A message of the game to its clients.
+    UserMessage = 24, "user_message";
+    /// A player or an entity uses an entity.
+    EntityUse = 25, "entity_use";
+    /// The game gives an entity its model.
+    SetModel = 26, "set_model";
     // Gameplay hooks (v1 + v2 ReAPI)
-    PlayerDeath = 30,
-    RoundStart = 31,
-    PlayerSpawn = 32,
-    PlayerTakeDamage = 33,
-    PlayerKilled = 34,
-    PlayerPreThink = 35,
-    PlayerPostThink = 36,
-    PlayerJump = 37,
-    PlayersShouldCollide = 38,
-    CanBuyItem = 39,
-    CanHavePlayerItem = 40,
-    WeaponDeploy = 41,
-    WeaponPrimaryAttack = 42,
-    WeaponReload = 43,
-    PlayerSay = 44,
-    MenuSelect = 45,
-    FreezeTimeEnd = 46,
-    RoundEnd = 47,
-    BombPlanting = 48,
-    BombPlanted = 49,
-    BombDefusing = 50,
-    BombDefused = 51,
-    BombExploded = 52,
-    HostageTouched = 53,
-    HostageRescued = 54,
-    GrenadeThrow = 55,
+    PlayerDeath = 30, "player_death";
+    RoundStart = 31, "round_start";
+    PlayerSpawn = 32, "player_spawn";
+    PlayerTakeDamage = 33, "player_take_damage";
+    PlayerKilled = 34, "player_killed";
+    PlayerPreThink = 35, "player_pre_think";
+    PlayerPostThink = 36, "player_post_think";
+    PlayerJump = 37, "player_jump";
+    PlayersShouldCollide = 38, "players_should_collide";
+    CanBuyItem = 39, "can_buy_item";
+    CanHavePlayerItem = 40, "can_have_player_item";
+    WeaponDeploy = 41, "weapon_deploy";
+    WeaponPrimaryAttack = 42, "weapon_primary_attack";
+    WeaponReload = 43, "weapon_reload";
+    PlayerSay = 44, "player_say";
+    MenuSelect = 45, "menu_select";
+    FreezeTimeEnd = 46, "freeze_time_end";
+    RoundEnd = 47, "round_end";
+    BombPlanting = 48, "bomb_planting";
+    BombPlanted = 49, "bomb_planted";
+    BombDefusing = 50, "bomb_defusing";
+    BombDefused = 51, "bomb_defused";
+    BombExploded = 52, "bomb_exploded";
+    HostageTouched = 53, "hostage_touched";
+    HostageRescued = 54, "hostage_rescued";
+    GrenadeThrow = 55, "grenade_throw";
+    /// A hit of a player, before armour and hit group count.
+    PlayerTraceAttack = 56, "player_trace_attack";
+    /// Every command of a living player: how it ducks.
+    PlayerDuck = 57, "player_duck";
+    /// The speed of a player is worked out again.
+    PlayerResetMaxSpeed = 58, "player_reset_max_speed";
+    /// A player is about to spawn for a new round.
+    PlayerRespawn = 59, "player_respawn";
+    WeaponSecondaryAttack = 60, "weapon_secondary_attack";
+    WeaponIdle = 61, "weapon_idle";
+    WeaponHolster = 62, "weapon_holster";
+    /// A weapon shows an animation in the hands of its owner.
+    WeaponAnimation = 63, "weapon_animation";
+    /// A living player asks for an item, before anything is checked.
+    BuyAttempt = 64, "buy_attempt";
+    /// The game looks whether the round is won.
+    RoundEndCheck = 65, "round_end_check";
+    /// A player is in another team.
+    TeamChange = 66, "team_change";
+    /// The game chooses where a player spawns.
+    SpawnPoint = 67, "spawn_point";
+    /// A weapon lies on the ground in its box, which has its model.
+    WeaponBoxDropped = 68, "weapon_box_dropped";
     // EngineApi hooks (v1)
-    EngEmitSound = 100,
-    EngSendUserMsg = 101,
-    EngClientPrint = 102,
-    EngCenterPrint = 103,
-    EngCreateEntity = 104,
-    EngRemoveEntity = 105,
-    EngKick = 106,
-    EngChangeLevel = 107,
+    EngEmitSound = 100, "eng_emit_sound";
+    EngSendUserMsg = 101, "eng_send_usermsg";
+    EngClientPrint = 102, "eng_client_print";
+    EngCenterPrint = 103, "eng_center_print";
+    EngCreateEntity = 104, "eng_create_entity";
+    EngRemoveEntity = 105, "eng_remove_entity";
+    EngKick = 106, "eng_kick";
+    EngChangeLevel = 107, "eng_change_level";
 }
 
 impl HookId {
     pub fn from_i32(v: i32) -> Option<Self> {
-        let u = u32::try_from(v).ok()?;
-        Self::from_u32(u)
+        Self::from_u32(u32::try_from(v).ok()?)
     }
 
-    pub fn from_u32(v: u32) -> Option<Self> {
-        match v {
-            1 => Some(Self::ServerActivate),
-            2 => Some(Self::ServerDeactivate),
-            3 => Some(Self::SpawnEntity),
-            4 => Some(Self::ClientConnect),
-            5 => Some(Self::ClientPutInServer),
-            6 => Some(Self::ClientDisconnect),
-            7 => Some(Self::ClientCommand),
-            8 => Some(Self::ClientUserinfoChanged),
-            9 => Some(Self::RunUsercmd),
-            10 => Some(Self::PostUsercmd),
-            11 => Some(Self::StartFrame),
-            12 => Some(Self::Think),
-            13 => Some(Self::Touch),
-            14 => Some(Self::Blocked),
-            15 => Some(Self::UpdateClientData),
-            16 => Some(Self::GetWeaponData),
-            17 => Some(Self::ServerCommand),
-            18 => Some(Self::AddToFullPack),
-            30 => Some(Self::PlayerDeath),
-            31 => Some(Self::RoundStart),
-            32 => Some(Self::PlayerSpawn),
-            33 => Some(Self::PlayerTakeDamage),
-            34 => Some(Self::PlayerKilled),
-            35 => Some(Self::PlayerPreThink),
-            36 => Some(Self::PlayerPostThink),
-            37 => Some(Self::PlayerJump),
-            38 => Some(Self::PlayersShouldCollide),
-            39 => Some(Self::CanBuyItem),
-            40 => Some(Self::CanHavePlayerItem),
-            41 => Some(Self::WeaponDeploy),
-            42 => Some(Self::WeaponPrimaryAttack),
-            43 => Some(Self::WeaponReload),
-            44 => Some(Self::PlayerSay),
-            45 => Some(Self::MenuSelect),
-            46 => Some(Self::FreezeTimeEnd),
-            47 => Some(Self::RoundEnd),
-            48 => Some(Self::BombPlanting),
-            49 => Some(Self::BombPlanted),
-            50 => Some(Self::BombDefusing),
-            51 => Some(Self::BombDefused),
-            52 => Some(Self::BombExploded),
-            53 => Some(Self::HostageTouched),
-            54 => Some(Self::HostageRescued),
-            55 => Some(Self::GrenadeThrow),
-            100 => Some(Self::EngEmitSound),
-            101 => Some(Self::EngSendUserMsg),
-            102 => Some(Self::EngClientPrint),
-            103 => Some(Self::EngCenterPrint),
-            104 => Some(Self::EngCreateEntity),
-            105 => Some(Self::EngRemoveEntity),
-            106 => Some(Self::EngKick),
-            107 => Some(Self::EngChangeLevel),
-            _ => None,
-        }
-    }
-
+    /// Case and underscores do not count.
     pub fn from_name(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "server_activate" => Some(Self::ServerActivate),
-            "server_deactivate" => Some(Self::ServerDeactivate),
-            "spawn_entity" => Some(Self::SpawnEntity),
-            "client_connect" => Some(Self::ClientConnect),
-            "client_put_in_server" => Some(Self::ClientPutInServer),
-            "client_disconnect" => Some(Self::ClientDisconnect),
-            "client_command" => Some(Self::ClientCommand),
-            "client_userinfo_changed" => Some(Self::ClientUserinfoChanged),
-            "run_usercmd" => Some(Self::RunUsercmd),
-            "post_usercmd" => Some(Self::PostUsercmd),
-            "start_frame" => Some(Self::StartFrame),
-            "think" => Some(Self::Think),
-            "touch" => Some(Self::Touch),
-            "blocked" => Some(Self::Blocked),
-            "update_client_data" => Some(Self::UpdateClientData),
-            "get_weapon_data" => Some(Self::GetWeaponData),
-            "server_command" => Some(Self::ServerCommand),
-            "add_to_full_pack" => Some(Self::AddToFullPack),
-            "player_death" => Some(Self::PlayerDeath),
-            "round_start" => Some(Self::RoundStart),
-            "player_spawn" | "playerspawn" => Some(Self::PlayerSpawn),
-            "player_take_damage" | "playertakedamage" | "take_damage" => {
-                Some(Self::PlayerTakeDamage)
-            }
-            "player_killed" | "playerkilled" => Some(Self::PlayerKilled),
-            "player_pre_think" | "playerprethink" => Some(Self::PlayerPreThink),
-            "player_post_think" | "playerpostthink" => Some(Self::PlayerPostThink),
-            "player_jump" | "playerjump" => Some(Self::PlayerJump),
-            "players_should_collide" | "playersshouldcollide" | "should_collide" => {
-                Some(Self::PlayersShouldCollide)
-            }
-            "can_buy_item" | "canbuyitem" => Some(Self::CanBuyItem),
-            "can_have_player_item" | "canhaveplayeritem" => Some(Self::CanHavePlayerItem),
-            "weapon_deploy" | "weapondeploy" => Some(Self::WeaponDeploy),
-            "weapon_primary_attack" | "weaponprimaryattack" => Some(Self::WeaponPrimaryAttack),
-            "weapon_reload" | "weaponreload" => Some(Self::WeaponReload),
-            "player_say" | "playersay" => Some(Self::PlayerSay),
-            "menu_select" | "menuselect" => Some(Self::MenuSelect),
-            "freeze_time_end" | "freezetimeend" => Some(Self::FreezeTimeEnd),
-            "round_end" | "roundend" => Some(Self::RoundEnd),
-            "bomb_planting" | "bombplanting" => Some(Self::BombPlanting),
-            "bomb_planted" | "bombplanted" => Some(Self::BombPlanted),
-            "bomb_defusing" | "bombdefusing" => Some(Self::BombDefusing),
-            "bomb_defused" | "bombdefused" => Some(Self::BombDefused),
-            "bomb_exploded" | "bombexploded" => Some(Self::BombExploded),
-            "hostage_touched" | "hostagetouched" => Some(Self::HostageTouched),
-            "hostage_rescued" | "hostagerescued" => Some(Self::HostageRescued),
-            "grenade_throw" | "grenadethrow" => Some(Self::GrenadeThrow),
-            "eng_emit_sound" => Some(Self::EngEmitSound),
-            "eng_send_usermsg" => Some(Self::EngSendUserMsg),
-            "eng_client_print" => Some(Self::EngClientPrint),
-            "eng_center_print" => Some(Self::EngCenterPrint),
-            "eng_create_entity" => Some(Self::EngCreateEntity),
-            "eng_remove_entity" => Some(Self::EngRemoveEntity),
-            "eng_kick" => Some(Self::EngKick),
-            "eng_change_level" => Some(Self::EngChangeLevel),
-            _ => None,
+        let plain = |s: &str| s.trim().replace('_', "").to_ascii_lowercase();
+        let name = plain(name);
+        match name.as_str() {
+            "takedamage" => return Some(Self::PlayerTakeDamage),
+            "shouldcollide" => return Some(Self::PlayersShouldCollide),
+            _ => {}
         }
+        let mut all = Self::ALL.iter().copied();
+        all.find(|hook| plain(hook.as_name()) == name)
     }
 
-    pub fn as_name(self) -> &'static str {
+    /// Whether the server calls this hook in this phase. A plugin that asks for another one is told.
+    pub fn is_called(self, phase: HookPhase) -> bool {
         match self {
-            Self::ServerActivate => "server_activate",
-            Self::ServerDeactivate => "server_deactivate",
-            Self::SpawnEntity => "spawn_entity",
-            Self::ClientConnect => "client_connect",
-            Self::ClientPutInServer => "client_put_in_server",
-            Self::ClientDisconnect => "client_disconnect",
-            Self::ClientCommand => "client_command",
-            Self::ClientUserinfoChanged => "client_userinfo_changed",
-            Self::RunUsercmd => "run_usercmd",
-            Self::PostUsercmd => "post_usercmd",
-            Self::StartFrame => "start_frame",
-            Self::Think => "think",
-            Self::Touch => "touch",
-            Self::Blocked => "blocked",
-            Self::UpdateClientData => "update_client_data",
-            Self::GetWeaponData => "get_weapon_data",
-            Self::ServerCommand => "server_command",
-            Self::AddToFullPack => "add_to_full_pack",
-            Self::PlayerDeath => "player_death",
-            Self::RoundStart => "round_start",
-            Self::PlayerSpawn => "player_spawn",
-            Self::PlayerTakeDamage => "player_take_damage",
-            Self::PlayerKilled => "player_killed",
-            Self::PlayerPreThink => "player_pre_think",
-            Self::PlayerPostThink => "player_post_think",
-            Self::PlayerJump => "player_jump",
-            Self::PlayersShouldCollide => "players_should_collide",
-            Self::CanBuyItem => "can_buy_item",
-            Self::CanHavePlayerItem => "can_have_player_item",
-            Self::WeaponDeploy => "weapon_deploy",
-            Self::WeaponPrimaryAttack => "weapon_primary_attack",
-            Self::WeaponReload => "weapon_reload",
-            Self::PlayerSay => "player_say",
-            Self::MenuSelect => "menu_select",
-            Self::FreezeTimeEnd => "freeze_time_end",
-            Self::RoundEnd => "round_end",
-            Self::BombPlanting => "bomb_planting",
-            Self::BombPlanted => "bomb_planted",
-            Self::BombDefusing => "bomb_defusing",
-            Self::BombDefused => "bomb_defused",
-            Self::BombExploded => "bomb_exploded",
-            Self::HostageTouched => "hostage_touched",
-            Self::HostageRescued => "hostage_rescued",
-            Self::GrenadeThrow => "grenade_throw",
-            Self::EngEmitSound => "eng_emit_sound",
-            Self::EngSendUserMsg => "eng_send_usermsg",
-            Self::EngClientPrint => "eng_client_print",
-            Self::EngCenterPrint => "eng_center_print",
-            Self::EngCreateEntity => "eng_create_entity",
-            Self::EngRemoveEntity => "eng_remove_entity",
-            Self::EngKick => "eng_kick",
-            Self::EngChangeLevel => "eng_change_level",
+            // The number is taken; the event is not told yet.
+            Self::MapKeyValues
+            | Self::LogEvent
+            | Self::UserMessage
+            | Self::EntityUse
+            | Self::SetModel => false,
+            Self::ClientAuthorized
+            | Self::ClientCvarValue
+            | Self::CvarChanged
+            | Self::TeamChange
+            | Self::WeaponBoxDropped => phase == HookPhase::Post,
+            Self::BuyAttempt | Self::RoundEndCheck | Self::SpawnPoint => phase == HookPhase::Pre,
+            _ => true,
         }
     }
 }
@@ -663,6 +582,21 @@ impl ModChunkPacket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_hook_is_known_by_its_number_and_its_name() {
+        for hook in HookId::ALL.iter().copied() {
+            assert_eq!(HookId::from_u32(hook as u32), Some(hook));
+            assert_eq!(HookId::from_name(hook.as_name()), Some(hook));
+            assert!((hook as u32) < 128, "the mask of the host ends there");
+        }
+        assert_eq!(HookId::from_name("PlayerSpawn"), Some(HookId::PlayerSpawn));
+        assert_eq!(
+            HookId::from_name("take_damage"),
+            Some(HookId::PlayerTakeDamage)
+        );
+        assert_eq!(HookId::from_name("eng"), None);
+    }
 
     #[test]
     fn hook_action_and_wire_codecs_roundtrip() {

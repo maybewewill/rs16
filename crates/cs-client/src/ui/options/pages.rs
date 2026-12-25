@@ -583,9 +583,14 @@ impl OptionsUi {
             cvars.set("gl_ansio", SLANTED_LEVELS[at].to_string());
         }
 
-        // The rays are drawn without it.
-        let there = !(self.features.rays && cvars.get_bool("r_rtx"));
-        let mut at = usize::from(there && cvars.get_i32("gl_msaa") >= 4);
+        // The rays are drawn without it, or always with it when all light is traced.
+        let rays = if self.features.rays {
+            cvars.get_i32("r_rtx")
+        } else {
+            0
+        };
+        let there = rays <= 0;
+        let mut at = usize::from(rays >= 3 || there && cvars.get_i32("gl_msaa") >= 4);
         let samples = names(vec!["Off", "4x MSAA"]);
         if on.list("edges", EDGES, "Smooth edges", &samples, &mut at, there) {
             cvars.set("gl_msaa", if at == 1 { "4" } else { "1" });

@@ -149,6 +149,7 @@ impl AmxxCsHooks for GameStateAmxxHooks<'_> {
         else {
             return;
         };
+        let old = p.team;
         p.team = match team {
             1 => crate::player::Team::Terrorist,
             2 => crate::player::Team::Ct,
@@ -172,6 +173,7 @@ impl AmxxCsHooks for GameStateAmxxHooks<'_> {
             // AMXX `cs_set_user_team`: `TeamInfo` to everyone (and the scoreboard attributes).
             crate::teams::team_change_update(self.0, eng, slot);
         }
+        mod_hooks::team_changed(self.0, eng, slot, old);
     }
 
     fn get_user_model_id(&self, slot: u8) -> i32 {

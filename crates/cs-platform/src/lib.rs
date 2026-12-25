@@ -118,6 +118,15 @@ pub trait ConfigStorage {
     fn load(&self, key: &str) -> Option<String>;
     fn save(&mut self, key: &str, value: &str) -> Result<(), String>;
     fn remove(&mut self, key: &str) -> Result<(), String>;
+
+    /// Whether a value that is dear to write as a whole (a table that changes at every kill)
+    /// may be saved now. A backend on a disk says no for a while after each write.
+    fn ready(&self) -> bool {
+        true
+    }
+
+    /// Writes what is still held back. With `wait` it returns once everything is written.
+    fn flush(&mut self, _wait: bool) {}
 }
 
 /// Returns the [`ConfigStorage`] key for a cached `.nav` mesh (`nav_cache_<map>_<crc>.nav`).

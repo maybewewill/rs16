@@ -4,7 +4,10 @@ use std::collections::{BTreeMap, HashSet};
 
 use cs_mod_api::{CustomWeaponSpec, HookId, HookPhase, MenuItemSpec};
 
+use cs_mod_host::live::LiveValue;
+
 use crate::ast::{Params, Stmt};
+use crate::live::Method;
 
 /// Handle into the VM's owned object arena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -241,6 +244,12 @@ pub enum PyDecoratorKind {
     OnEvent {
         event_name: String,
     },
+    /// A live call that waits for its function, which goes to `func_at`.
+    Live {
+        method: &'static Method,
+        args: Vec<LiveValue>,
+        func_at: usize,
+    },
 }
 
 /// Native host / stdlib objects backed by Rust.
@@ -251,7 +260,8 @@ pub enum NativeObjKind {
     Storage,
     Leaderboard,
     Player(u8),
-    Entity(u16),
+    /// Its handle, see `cs_mod_host::natives::entity_handle`, or only its index.
+    Entity(i64),
     Event(PyEventObj),
     Menu(PyMenuObj),
     CustomWeapon(CustomWeaponSpec),
@@ -260,6 +270,11 @@ pub enum NativeObjKind {
         attrs: BTreeMap<String, PyVal>,
     },
     Decorator(PyDecoratorKind),
+    /// An object of a class in `live`; `key` is what its live calls start with.
+    Made {
+        class: &'static str,
+        key: LiveValue,
+    },
     ExceptionType(String),
     ExceptionObj {
         kind: String,

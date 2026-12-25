@@ -1,0 +1,274 @@
+//! The functions behind the live calls of plugins, one file per topic. A new function is one line in
+//! `FUNCTIONS` of its topic and a method of [`Call`] beside it.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use cs_amxx::entities::SharedEntityMemory;
+use cs_mod_api::Permission;
+use glam::Vec3;
+
+use super::*;
+use crate::live::{LiveError, LiveHost, LiveValue};
+use crate::natives::entity_handle;
+
+mod classes;
+mod clients;
+mod cvars;
+mod data;
+mod entities;
+mod files;
+mod looks;
+mod menus;
+mod messages;
+mod round;
+mod skins;
+mod tasks;
+mod weapons;
+
+const TOPICS: &[&[Function]] = &[
+    clients::FUNCTIONS,
+    cvars::FUNCTIONS,
+    data::FUNCTIONS,
+    entities::FUNCTIONS,
+    files::FUNCTIONS,
+    messages::FUNCTIONS,
+    round::FUNCTIONS,
+    skins::FUNCTIONS,
+    tasks::FUNCTIONS,
+    weapons::FUNCTIONS,
+];
+
+/// What plugins can call: the name, what they need to be allowed for it, when, and what it does.
+type Function = (
+    &'static str,
+    Permission,
+    When,
+    fn(&mut Call<'_, '_>) -> Answer,
+);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum When {
+    /// While the server runs.
+    Live,
+    /// Also while the plugin is loaded: then it is done when the map starts, without an answer.
+    Load,
+}
+use When::{Live, Load};
+
+pub(super) use classes::{Classes, tick as tick_classes};
+pub(super) use data::joined as player_joined;
+pub(super) use looks::{box_dropped, deployed as weapon_deployed, spawned as player_spawned};
+pub(super) use menus::{chose as chose_in_menu, said as said_in_chat};
+
+type Answer = Result<LiveValue, LiveError>;
+
+fn function(name: &str) -> Option<&'static Function> {
+    static ALL: OnceLock<HashMap<&str, &Function>> = OnceLock::new();
+    let all = ALL.get_or_init(|| TOPICS.iter().copied().flatten().map(|f| (f.0, f)).collect());
+    all.get(name).copied()
+}
+
+/// See [`crate::live::at_load`].
+pub(crate) fn at_load(name: &str) -> Option<Permission> {
+    function(name).filter(|f| f.2 == Load).map(|f| f.1)
+}
+
+/// The game, lent to the callback of `mod_id`.
+pub(super) struct HostLive<'a, 'e> {
+    core: &'a Arc<Mutex<ServerModHostCore>>,
+    mod_id: &'a str,
+    reach: RefCell<Reach<'a, 'e>>,
+}
+
+struct Reach<'a, 'e> {
+    game: Option<&'a mut GameState>,
+    eng: &'a mut EngineApi<'e>,
+    touched: Touched,
+}
+
+impl<'a, 'e> HostLive<'a, 'e> {
+    pub fn new(
+        core: &'a Arc<Mutex<ServerModHostCore>>,
+        mod_id: &'a str,
+        game: Option<&'a mut GameState>,
+        eng: &'a mut EngineApi<'e>,
+    ) -> Self {
+        let touched = Touched::default();
+        Self {
+            core,
+            mod_id,
+            reach: RefCell::new(Reach { game, eng, touched }),
+        }
+    }
+
+    /// What the calls have changed.
+    pub fn touched(self) -> Touched {
+        self.reach.into_inner().touched
+    }
+}
+
+impl LiveHost for HostLive<'_, '_> {
+    fn call(
+        &self,
+        ops: Vec<EngineOp>,
+        name: &str,
+        args: &[LiveValue],
+    ) -> (Result<LiveValue, LiveError>, Refresh) {
+        let mut reach = self.reach.borrow_mut();
+        let Reach { game, eng, touched } = &mut *reach;
+        let mut new = apply_ops_core(self.core, game.as_deref_mut(), eng, self.mod_id, ops);
+        let (function, memory) = {
+            let core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+            let permissions = core.mods.get(self.mod_id);
+            let permissions = permissions.map(|m| m.package.manifest.permissions);
+            let allowed = |p| permissions.is_some_and(|all| all.contains(p));
+            let function = function(name).map(|f| (f, allowed(f.1)));
+            (function, Arc::clone(&core.entities))
+        };
+        let result = match function {
+            None => Err(LiveError::value(format!("there is no function `{name}`"))),
+            Some((f, false)) => Err(LiveError::Permission(f.1)),
+            Some((f, true)) => {
+                let (result, done) = acting(
+                    self.core,
+                    game.as_deref_mut(),
+                    eng,
+                    self.mod_id,
+                    |game, eng| {
+                        let mut call = Call {
+                            core: self.core,
+                            mod_id: self.mod_id,
+                            memory: &memory,
+                            game,
+                            eng,
+                            args,
+                            touched: Touched::default(),
+                        };
+                        let result = (f.3)(&mut call);
+                        (result, call.touched)
+                    },
+                );
+                new.add(done);
+                result
+            }
+        };
+        if new.is_empty() {
+            return (result, Refresh::default());
+        }
+        touched.add(new.clone());
+        (result, read_touched(self.core, game.as_deref(), eng, new))
+    }
+}
+
+/// One live call on its way: the game and the arguments, with the readers for them.
+struct Call<'a, 'e> {
+    core: &'a Arc<Mutex<ServerModHostCore>>,
+    /// Who calls.
+    mod_id: &'a str,
+    memory: &'a SharedEntityMemory,
+    game: Option<&'a mut GameState>,
+    eng: &'a mut EngineApi<'e>,
+    args: &'a [LiveValue],
+    touched: Touched,
+}
+
+fn entity_value(id: Option<EdictId>) -> LiveValue {
+    id.map_or(LiveValue::None, |id| {
+        LiveValue::Entity(entity_handle(id.index, id.serial))
+    })
+}
+
+impl Call<'_, '_> {
+    fn with_hooks<R>(
+        &mut self,
+        f: impl FnOnce(&mut EngineApi<'_>, &mut dyn AmxxCsHooks) -> R,
+    ) -> R {
+        match self.game.as_deref_mut() {
+            Some(g) => f(self.eng, &mut GameStateAmxxHooks(g)),
+            None => f(self.eng, &mut NoCsHooks),
+        }
+    }
+
+    fn is_class(&self, id: EdictId, class: &str) -> bool {
+        self.eng.ent(id).is_some_and(|v| v.classname == class)
+    }
+
+    fn arg(&self, at: usize) -> &LiveValue {
+        self.args.get(at).unwrap_or(&LiveValue::None)
+    }
+
+    fn wrong(&self, at: usize, wanted: &str) -> LiveError {
+        LiveError::value(format!("argument {} must be {wanted}", at + 1))
+    }
+
+    fn int(&self, at: usize) -> Result<i64, LiveError> {
+        match self.arg(at) {
+            LiveValue::Int(x) => Ok(*x),
+            _ => Err(self.wrong(at, "a whole number")),
+        }
+    }
+
+    fn float(&self, at: usize) -> Result<f32, LiveError> {
+        match self.arg(at) {
+            LiveValue::Int(x) => Ok(*x as f32),
+            LiveValue::Float(x) if x.is_finite() => Ok(*x),
+            _ => Err(self.wrong(at, "a number")),
+        }
+    }
+
+    fn vec3(&self, at: usize) -> Result<Vec3, LiveError> {
+        match self.arg(at) {
+            LiveValue::Vec3(v) if Vec3::from_array(*v).is_finite() => Ok(Vec3::from_array(*v)),
+            _ => Err(self.wrong(at, "three numbers")),
+        }
+    }
+
+    fn text(&self, at: usize) -> Result<String, LiveError> {
+        match self.arg(at) {
+            LiveValue::Text(text) if text.contains('\0') || text.len() > 255 => {
+                Err(self.wrong(at, "a text of at most 255 bytes"))
+            }
+            LiveValue::Text(text) => Ok(text.clone()),
+            _ => Err(self.wrong(at, "a text")),
+        }
+    }
+
+    /// The name of a model that the clients have, or no name.
+    fn model(&self, at: usize) -> Result<String, LiveError> {
+        let name = self.text(at)?;
+        if name.is_empty() || self.eng.model_index(&name).is_some() {
+            return Ok(name);
+        }
+        Err(LiveError::value(format!(
+            "the players do not have the model `{name}`: `precache_model` it while the plugin is \
+             loaded, and look into the log whether the server has the file"
+        )))
+    }
+
+    /// The entity of a handle or index, if it is there.
+    fn find(&self, at: usize) -> Result<Option<EdictId>, LiveError> {
+        let number = match self.arg(at) {
+            LiveValue::None => return Ok(None),
+            LiveValue::Int(x) | LiveValue::Entity(x) => *x,
+            _ => return Err(self.wrong(at, "an entity")),
+        };
+        let index = (number & 0xffff) as u16;
+        let id = match u32::try_from((number >> 16) - 1) {
+            Ok(serial) => Some(EdictId { index, serial }),
+            Err(_) if (0..0x1_0000).contains(&number) => resolve_edict(self.eng, index),
+            Err(_) => None,
+        };
+        Ok(id.filter(|id| self.eng.ent(*id).is_some()))
+    }
+
+    fn entity(&self, at: usize) -> Result<EdictId, LiveError> {
+        self.find(at)?.ok_or_else(|| match self.arg(at) {
+            LiveValue::Int(x) | LiveValue::Entity(x) => {
+                LiveError::value(format!("the entity {} is not there any more", x & 0xffff))
+            }
+            _ => self.wrong(at, "an entity"),
+        })
+    }
+}

@@ -128,6 +128,9 @@ func (p Player) IsActive() bool { return rawPlayerIsActive(p.Slot) != 0 }
 // IsAlive reports whether the player is currently alive.
 func (p Player) IsAlive() bool { return rawPlayerIsAlive(p.Slot) != 0 }
 
+// IsBot reports whether this is a bot: nobody sits there.
+func (p Player) IsBot() bool { return rawPlayerIsBot(p.Slot) != 0 }
+
 // Name returns the player's current display name.
 func (p Player) Name() string {
 	s, _ := readString(128, func(out unsafe.Pointer, cap int32) int32 {

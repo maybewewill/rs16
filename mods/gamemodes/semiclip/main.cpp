@@ -77,9 +77,9 @@ CS16_ON_HOOK(cs16::HookId::PlayerPostThink, cs16::HookPhase::Post, on_post_think
     if (g_last_alpha[slot] != target_alpha) {
         g_last_alpha[slot] = target_alpha;
         if (target_alpha < 255) {
-            p.set_rendering(CS16_RENDERFX_NONE, 255, 255, 255, CS16_RENDER_TRANSALPHA, target_alpha);
+            p.set_trans_alpha(target_alpha);
         } else {
-            p.set_rendering(CS16_RENDERFX_NONE, 255, 255, 255, CS16_RENDER_NORMAL, 255);
+            p.clear_rendering();
         }
     }
     return cs16::HookAction::Continue;

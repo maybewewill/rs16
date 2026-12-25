@@ -188,10 +188,42 @@ struct GpuFrame {
     down: f32,
     view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
+    /// The light all its texels give together, for each square unit of the frame.
+    #[cfg(feature = "rtx")]
+    glow: glam::Vec3,
+}
+
+/// Fire that is drawn: an explosion or the flash of a shot.
+#[cfg(feature = "rtx")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fire {
+    pub at: glam::Vec3,
+    pub radius: f32,
+    /// The light of the picture times its area.
+    pub power: glam::Vec3,
+}
+
+/// Numbers from here on belong to what the client makes itself: explosions, shots, sparks. What
+/// the map places has a lamp of the map beside it.
+#[cfg(feature = "rtx")]
+const FIRST_OWN_INDEX: u16 = 4096;
+
+#[cfg(feature = "rtx")]
+fn glow_of(rgba: &[u8]) -> glam::Vec3 {
+    let light = |c: u8| (f32::from(c) / 255.0).powf(2.2);
+    let texels = rgba.as_chunks::<4>().0;
+    let sum: glam::Vec3 = texels
+        .iter()
+        .map(|&[r, g, b, _]| glam::Vec3::new(light(r), light(g), light(b)))
+        .sum();
+    sum / texels.len().max(1) as f32
 }
 
 struct GpuSprite {
     sprite_type: SpriteType,
+    /// Red and yellow, as fire is. Smoke, water and glass are grey.
+    #[cfg(feature = "rtx")]
+    burns: bool,
     frames: Vec<GpuFrame>,
     /// Top-level frames; `SpriteDraw::frame` indexes these (a group is one entry).
     entries: Vec<cs_assets::spr::SpriteEntry>,
@@ -273,6 +305,9 @@ pub struct SpriteRenderer {
     gamma: GammaTables,
     scratch_verts: Vec<SpriteVertex>,
     prepared_batches: Vec<PreparedSpriteBatch>,
+    /// The fire among the sprites of the frame.
+    #[cfg(feature = "rtx")]
+    pub(crate) fires: Vec<Fire>,
     /// The first vertex of each draw of the frame, and the end.
     draw_starts: Vec<u32>,
     frame_upload_bytes: u64,
@@ -470,6 +505,8 @@ impl SpriteRenderer {
             gamma: GammaTables::build(GoldSrcGammaConfig::default()),
             scratch_verts: Vec::new(),
             prepared_batches: Vec::new(),
+            #[cfg(feature = "rtx")]
+            fires: Vec::new(),
             draw_starts: Vec::new(),
             frame_upload_bytes: 0,
         }
@@ -642,6 +679,8 @@ impl SpriteRenderer {
                         let (left, right, up, down) =
                             frame_extents(f.origin_x, f.origin_y, f.width, f.height);
                         GpuFrame {
+                            #[cfg(feature = "rtx")]
+                            glow: glow_of(&f.rgba),
                             left,
                             right,
                             up,
@@ -650,8 +689,12 @@ impl SpriteRenderer {
                             bind_group,
                         }
                     })
-                    .collect();
+                    .collect::<Vec<GpuFrame>>();
+                #[cfg(feature = "rtx")]
+                let all: glam::Vec3 = frames.iter().map(|f| f.glow).sum();
                 Some(GpuSprite {
+                    #[cfg(feature = "rtx")]
+                    burns: all.x > all.z * 1.3,
                     sprite_type: spr.sprite_type,
                     frames,
                     entries: spr.entries.clone(),
@@ -740,6 +783,8 @@ impl SpriteRenderer {
         );
         self.scratch_verts.clear();
         self.prepared_batches.clear();
+        #[cfg(feature = "rtx")]
+        self.fires.clear();
         self.draw_starts.clear();
         let mut sprite_count = 0usize;
         // Rain and smoke are hundreds of the same few sprites in a row.
@@ -794,6 +839,22 @@ impl SpriteRenderer {
                 }
             }
             let color = sprite_vertex_color(d.mode, d.color, alpha);
+            #[cfg(feature = "rtx")]
+            if spr.burns
+                && d.index >= FIRST_OWN_INDEX
+                && matches!(d.mode, EntRenderMode::TransAdd | EntRenderMode::Glow)
+            {
+                let (w, h) = (frame.right - frame.left, frame.up - frame.down);
+                let area = w * h * scale * scale;
+                let mid =
+                    axes.right * (frame.left + frame.right) + axes.up * (frame.up + frame.down);
+                let tint = glam::Vec3::new(color[0], color[1], color[2]).powf(2.2);
+                self.fires.push(Fire {
+                    at: axes.origin + mid * 0.5 * scale,
+                    radius: (area / std::f32::consts::PI).sqrt() * 0.5,
+                    power: frame.glow * tint * area,
+                });
+            }
             let quad = match d.quad {
                 // Explicit ground shadow quad (`hw.dll:0x101f4087..0x101f4102`).
                 Some(c) => explicit_quad_vertices(c),
@@ -1014,6 +1075,7 @@ mod tests {
         let mut renderer = SpriteRenderer::new(&device, format);
         let draws: Vec<SpriteDraw> = (0..45)
             .map(|i| SpriteDraw {
+                index: 0,
                 model: ModelHandle(1),
                 origin: Vec3::new(150.0 + (i as f32) * 2.0, ((i % 7) as f32 - 3.0) * 12.0, 0.0),
                 angles: Vec3::ZERO,
@@ -1260,6 +1322,7 @@ mod gap_143_tests {
         let mut renderer = SpriteRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
         let view = ViewBasis::from_angles(Vec3::ZERO, Vec3::ZERO);
         let draw = |frame: f32| SpriteDraw {
+            index: 0,
             model: ModelHandle(1),
             origin: Vec3::new(100.0, 0.0, 0.0),
             angles: Vec3::ZERO,
@@ -1404,6 +1467,7 @@ mod gap_143_tests {
         // A red sprite before a green one, the red one drawn first: which colours are seen?
         let mut seen = |near: &str, mode: EntRenderMode, range: Range<usize>| -> (bool, bool) {
             let draw = |z: f32, mode, color| SpriteDraw {
+                index: 0,
                 model: ModelHandle(1),
                 origin: Vec3::new(0.0, 0.0, z),
                 angles: Vec3::ZERO,

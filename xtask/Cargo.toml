@@ -10,7 +10,7 @@ publish = false
 default = []
 # Opt-in GPU/GUI tooling (`bench`, `visual-diff`) so headless server/CI/Docker builds of `xtask`
 # never pull `cs-client`, `wgpu`, `egui`, `rodio`/ALSA, or `image`.
-gpu = ["dep:cs-client", "dep:cs-clientcore", "dep:cs-local", "dep:egui", "dep:image", "dep:wgpu"]
+gpu = ["dep:cs-client", "dep:cs-clientcore", "dep:egui", "dep:image", "dep:wgpu"]
 
 [dependencies]
 cs-assets.workspace = true
@@ -19,7 +19,7 @@ cs-clientcore = { workspace = true, optional = true }
 cs-cvar.workspace = true
 cs-engine.workspace = true
 cs-game.workspace = true
-cs-local = { workspace = true, optional = true }
+cs-local.workspace = true
 cs-mod-api.workspace = true
 cs-mod-host.workspace = true
 cs-mod-py.workspace = true
@@ -31,8 +31,14 @@ egui = { workspace = true, optional = true }
 glam.workspace = true
 image = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
 toml = "1.2.1"
+tracing.workspace = true
 wgpu = { workspace = true, optional = true }
+
+# Safe wrapper for the peak memory of a process.
+[target.'cfg(windows)'.dependencies]
+winsafe = { version = "0.0.29", features = ["psapi"] }
 
 [dev-dependencies]
 

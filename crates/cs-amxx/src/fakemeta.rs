@@ -4,13 +4,13 @@
 //! Clean-room GPL-3.0-or-later implementation referencing AMX Mod X `fakemeta_const.inc`,
 //! `fakemeta.inc`, `engfunc.cpp`, `dllfunc.cpp`, and `forward.cpp` (read 2026-11-28).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
-use cs_engine::consts::{EF_NODRAW, FL_KILLME, FL_ONGROUND, SOLID_BBOX, SOLID_NOT};
+use cs_engine::consts::FL_ONGROUND;
 use cs_engine::{EdictId, EngineApi, MoveFilter, MsgDest};
 use glam::Vec3;
 
-use crate::entvars::{Value, Var};
+use crate::entities;
 use crate::messages::{AmxxMsgArg, MessageBuilder, amxx_dest_to_msg_dest};
 use crate::natives::{AmxxNativeDispatch, read_amx_vec3, write_amx_vec3};
 use crate::vm::{AmxError, PawnVm};
@@ -207,10 +207,6 @@ pub(crate) struct FakemetaState {
     pub structs: crate::structs::Structs,
     /// `v_forward`, `v_right`, `v_up` since the last `MakeVectors`.
     pub axes: [Vec3; 3],
-    /// Entities plugins made and have not spawned yet: class and keys.
-    pub created: HashMap<EdictId, (String, Vec<(String, String)>)>,
-    /// Fields of entities only plugins use, with the entity they were set on.
-    pub vars: HashMap<(u16, Var), (EdictId, Value)>,
 }
 
 impl FakemetaState {
@@ -226,8 +222,6 @@ impl FakemetaState {
             orig_retval: 0,
             structs: crate::structs::Structs::default(),
             axes: [Vec3::ZERO; 3],
-            created: HashMap::new(),
-            vars: HashMap::new(),
         }
     }
 
@@ -372,41 +366,11 @@ impl AmxxNativeDispatch<'_, '_> {
         Ok(i32::from(match (func, player, id) {
             (dll_func::SPAWN, Some(slot), _) => self.hooks.round_respawn(slot, self.eng),
             (dll_func::SPAWN, None, Some(id)) => {
-                // The game runs its own spawn once, for what a plugin has created.
-                let class = self.state.fakemeta.created.get(&id).map(|(class, _)| class);
-                let known = class.is_some_and(|class| self.hooks.knows_class(class));
-                match known
-                    .then(|| self.state.fakemeta.created.remove(&id))
-                    .flatten()
-                {
-                    Some((class, keys)) => {
-                        let ok = self.hooks.spawn_created(id, self.eng, &class, &keys);
-                        if !ok {
-                            self.eng.remove_entity(id);
-                        }
-                        ok
-                    }
-                    _ => {
-                        self.eng.link_entity(id, false);
-                        true
-                    }
-                }
+                entities::spawn(self.eng, self.hooks, &self.state.entities, id)
             }
             (dll_func::THINK, _, Some(id)) => self.hooks.entity_think(id, self.eng),
             (dll_func::TOUCH, _, Some(id)) => match self.resolve_edict(other) {
-                Some(other) => match self.falling_weapon(id, other) {
-                    Some((slot, item)) => {
-                        let given = self.hooks.give_item(slot, self.eng, &item);
-                        if given && let Some(v) = self.eng.ent_mut(id) {
-                            // `fm_give_item` reads `pev_solid` next, so the entity goes later.
-                            v.solid = SOLID_NOT;
-                            v.effects |= EF_NODRAW;
-                            v.flags |= FL_KILLME;
-                        }
-                        given
-                    }
-                    None => self.hooks.entity_touch(id, other, self.eng),
-                },
+                Some(other) => entities::touch(self.eng, self.hooks, id, other),
                 None => false,
             },
             (dll_func::USE, _, Some(id)) => {
@@ -432,35 +396,15 @@ impl AmxxNativeDispatch<'_, '_> {
         }))
     }
 
-    /// The game gives a weapon only once it lies on the ground. `fm_give_item` lets the player
-    /// touch it right after its spawn.
-    fn falling_weapon(&self, touched: EdictId, other: EdictId) -> Option<(u8, String)> {
-        let slot = self.valid_slot(i32::from(other.index))?;
-        let v = self.eng.ent(touched)?;
-        let falling = v.solid == SOLID_BBOX && v.classname.starts_with("weapon_");
-        falling.then(|| (slot, v.classname.clone()))
-    }
-
     /// `pfnKeyValue`: a key of an entity that is not spawned yet.
     pub(crate) fn key_value(&mut self, id: EdictId, key: &str, value: &str) {
-        let pair = (key.to_string(), value.to_string());
-        self.eng.apply_map_keys(id, std::slice::from_ref(&pair));
-        if let Some((_, keys)) = self.state.fakemeta.created.get_mut(&id) {
-            keys.push(pair);
-        }
+        entities::key_value(self.eng, &self.state.entities, id, key, value);
     }
 
     /// Makes an entity and remembers it until it is spawned; 0 when there is no room.
     pub(crate) fn make_entity(&mut self, class: &str) -> i32 {
-        let Some(id) = self.eng.create_entity(class) else {
-            return 0;
-        };
-        let keys = vec![("classname".to_string(), class.to_string())];
-        let eng = &self.eng;
-        let created = &mut self.state.fakemeta.created;
-        created.retain(|&old, _| eng.ent(old).is_some());
-        created.insert(id, (class.to_string(), keys));
-        i32::from(id.index)
+        let made = entities::create(self.eng, &self.state.entities, class);
+        made.map_or(0, |id| i32::from(id.index))
     }
 
     pub(crate) fn native_engfunc(

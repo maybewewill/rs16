@@ -812,6 +812,7 @@ dependencies = [
  "cs-game",
  "cs-mod-host",
  "cs-mod-py",
+ "cs-platform",
  "cs-probe",
  "cs-proto48",
  "cs-transport",
@@ -5262,8 +5263,11 @@ dependencies = [
  "glam",
  "image",
  "serde",
+ "serde_json",
  "toml",
+ "tracing",
  "wgpu",
+ "winsafe",
 ]
 
 [[package]]

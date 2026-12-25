@@ -1357,10 +1357,10 @@ pub(crate) fn spawn(
     menus::close_briefing(g, eng, slot);
     // `GetPlayerSpawnSpot` (mp.dll `0x100a05f5`): only now, when the player counts as alive. Who
     // stands on a point that everybody needs dies here, and that death asks who has won.
-    let spot = if is_vip {
-        crate::world::select_vip_spawn_point(g, eng, id)
-    } else {
-        select_spawn_point(g, eng, id, spawn_team)
+    let spot = match crate::mod_hooks::wanted_spawn_point(g, eng, slot, team) {
+        Some(spot) => Some(spot),
+        None if is_vip => crate::world::select_vip_spawn_point(g, eng, id),
+        None => select_spawn_point(g, eng, id, spawn_team),
     };
     let (origin, angles) = match spot {
         Some(spot) => {
@@ -2773,6 +2773,7 @@ pub(crate) fn trace_attack(
             &mut damage,
             &mut dir,
             &mut bits,
+            hit_group,
         )
     }) == cs_mod_api::HookAction::Supercede
     {
@@ -2878,6 +2879,7 @@ pub(crate) fn trace_attack(
             &mut damage,
             &mut dir,
             &mut bits,
+            hit_group,
         )
     });
 }

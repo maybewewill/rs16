@@ -10,8 +10,11 @@ pub mod admins;
 pub mod amxx_import;
 pub mod client_host;
 pub mod crash_dump;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod data_dir;
 pub mod hookchain;
 pub mod lang;
+pub mod live;
 pub mod menu;
 pub mod natives;
 pub mod package;
@@ -22,10 +25,13 @@ mod screen;
 pub mod server_host;
 pub mod storage;
 pub mod transfer;
+pub mod view;
 pub mod webhook;
 
 pub use admins::{AdminFlags, AdminRegistry};
 pub use client_host::{ClientModHost, ClientModStatus};
+#[cfg(not(target_arch = "wasm32"))]
+pub use data_dir::DataDirStorage;
 pub use lang::{LANG_PLAYER, LANG_SERVER, LangCatalog};
 pub use menu::{MenuManager, MenuSelectOutcome, RenderedMenu};
 pub use package::{

@@ -9,6 +9,7 @@
 //!   rule.
 
 pub mod bridge;
+pub mod live;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mock;
 pub mod player;
@@ -23,6 +24,9 @@ pub use bridge::{
 };
 pub use cs_mod_api::*;
 pub use cs_mod_macros::{cs_mod_chat, cs_mod_cmd, cs_mod_hook, cs_mod_hud, cs_mod_init};
+pub use live::{
+    Entity, Ignore, PlayerData, Reply, Scheduler, Skin, Skins, Task, Trace, trace_hull, trace_line,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use mock::{MockEntity, MockHostBridge, MockPaginatedMenu, MockPlayer, MockTimer};
 pub use player::{Player, color, render_fx, render_mode, weapon_id};

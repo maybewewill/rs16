@@ -465,140 +465,25 @@ fn aabb_grow(min: &mut [f32; 3], max: &mut [f32; 3], o_min: [f32; 3], o_max: [f3
     }
 }
 
-/// Builds a compact flat 8-bin SAH BVH over world BSP + brush submodel triangles.
-pub fn build_sah_bvh(map: &BspMap, materials: &MaterialTable) -> BuiltRtxBvh {
-    // Precompute texture average colors & material classifications once per texture.
-    let tex_meta: Vec<([f32; 3], f32, u32, f32, f32)> = map
-        .textures
+/// Bounding volume tree over triangles with the corners `(min, max)`: the nodes, the triangle
+/// numbers in leaf order and the depth. Node 0 is the root; an empty list gives one empty node.
+pub fn build_sah_tree(bounds: &[(Vec3, Vec3)]) -> (Vec<BvhNode>, Vec<u32>, usize) {
+    if bounds.is_empty() {
+        return (vec![BvhNode::zeroed()], Vec::new(), 0);
+    }
+    let bounds: Vec<TriBounds> = bounds
         .iter()
-        .map(|tex| {
-            let (avg_rgb, opacity) = average_texture_color_and_opacity(tex);
-            let (flags, gloss, emissive) = classify_material(tex, 0, avg_rgb, materials);
-            (avg_rgb, opacity, flags, gloss, emissive)
+        .map(|&(min, max)| TriBounds {
+            min: min.to_array(),
+            max: max.to_array(),
+            centroid: ((min + max) * 0.5).to_array(),
         })
         .collect();
+    sah_nodes(&bounds)
+}
 
-    let est_tris: usize = map
-        .batches
-        .iter()
-        .filter(|b| b.render_mode != RenderMode::Additive)
-        .map(|b| (b.index_count / 3) as usize)
-        .sum();
-    let mut raw_tris = Vec::with_capacity(est_tris);
-    let mut tri_bounds = Vec::with_capacity(est_tris);
-    let mut water_tri_count = 0usize;
-    let mut glossy_tri_count = 0usize;
-
-    for batch in &map.batches {
-        if batch.render_mode == RenderMode::Additive {
-            continue;
-        }
-        let Some(tex) = map.textures.get(batch.texture_index) else {
-            continue;
-        };
-        let (avg_rgb, opacity, base_flags, base_gloss, base_emissive) =
-            tex_meta[batch.texture_index];
-
-        let first = batch.first_index as usize;
-        let end = first
-            .saturating_add(batch.index_count as usize)
-            .min(map.render_indices.len());
-        let mut idx = first;
-        while idx + 2 < end {
-            let i0 = map.render_indices[idx] as usize;
-            let i1 = map.render_indices[idx + 1] as usize;
-            let i2 = map.render_indices[idx + 2] as usize;
-            idx += 3;
-
-            let (Some(v0), Some(v1), Some(v2)) = (
-                map.render_vertices.get(i0),
-                map.render_vertices.get(i1),
-                map.render_vertices.get(i2),
-            ) else {
-                continue;
-            };
-
-            let p0 = Vec3::from_array(v0.position);
-            let p1 = Vec3::from_array(v1.position);
-            let p2 = Vec3::from_array(v2.position);
-            let e1 = p1 - p0;
-            let e2 = p2 - p0;
-            let cross_n = e1.cross(e2);
-            if cross_n.length_squared() < 1e-6 {
-                continue;
-            }
-            let normal = Vec3::from_array(v0.normal)
-                .try_normalize()
-                .unwrap_or_else(|| cross_n.normalize());
-
-            let (mut flags, mut gloss, mut emissive) = (base_flags, base_gloss, base_emissive);
-            if (v0.flags & SURF_FLAG_WATER) != 0 {
-                flags |= RTX_MAT_WATER;
-                gloss = 0.90;
-                emissive = 0.0;
-            }
-            if (v0.flags & SURF_FLAG_ALPHATEST) != 0
-                || batch.render_mode == RenderMode::AlphaTest
-                || tex.alpha_test
-            {
-                flags |= RTX_MAT_ALPHATEST;
-            }
-            if (v0.flags & SURF_FLAG_NO_LIGHTMAP) != 0 {
-                flags |= RTX_MAT_NO_LIGHTMAP;
-            }
-            // Skip non-water glass/translucent brush decals from occluding solid shadows unless alpha-tested.
-            if batch.render_mode == RenderMode::Transparent
-                && (flags & RTX_MAT_WATER) == 0
-                && v0.alpha < 0.45
-            {
-                flags |= RTX_MAT_ALPHATEST;
-            }
-
-            if (flags & RTX_MAT_WATER) != 0 {
-                water_tri_count += 1;
-            } else if (flags & RTX_MAT_GLOSSY) != 0 {
-                glossy_tri_count += 1;
-            }
-
-            let min = p0.min(p1).min(p2);
-            let max = p0.max(p1).max(p2);
-            let centroid = (min + max) * 0.5;
-
-            raw_tris.push(RtxTri {
-                v0: p0.to_array(),
-                flags,
-                e1: e1.to_array(),
-                albedo_packed: pack_rgba8(avg_rgb[0], avg_rgb[1], avg_rgb[2], emissive),
-                e2: e2.to_array(),
-                gloss,
-                normal: normal.to_array(),
-                model_id: batch.model_index as u32,
-                lm0: v0.lm_uv,
-                lm_e1: [v1.lm_uv[0] - v0.lm_uv[0], v1.lm_uv[1] - v0.lm_uv[1]],
-                lm_e2: [v2.lm_uv[0] - v0.lm_uv[0], v2.lm_uv[1] - v0.lm_uv[1]],
-                extra: [opacity, 0.0],
-            });
-            tri_bounds.push(TriBounds {
-                min: min.to_array(),
-                max: max.to_array(),
-                centroid: centroid.to_array(),
-            });
-        }
-    }
-
-    let map_lights = extract_map_lights(map);
-    let tri_count = raw_tris.len();
-    if tri_count == 0 {
-        return BuiltRtxBvh {
-            nodes: vec![BvhNode::zeroed()],
-            tris: vec![RtxTri::zeroed()],
-            max_depth: 0,
-            water_tri_count: 0,
-            glossy_tri_count: 0,
-            map_lights,
-        };
-    }
-
+fn sah_nodes(tri_bounds: &[TriBounds]) -> (Vec<BvhNode>, Vec<u32>, usize) {
+    let tri_count = tri_bounds.len();
     let mut indices: Vec<u32> = (0..tri_count as u32).collect();
     let mut nodes: Vec<BvhNode> = Vec::with_capacity(tri_count * 2);
     nodes.push(BvhNode::zeroed());
@@ -758,6 +643,145 @@ pub fn build_sah_bvh(map: &BspMap, materials: &MaterialTable) -> BuiltRtxBvh {
         stack.push((right_idx, mid, right_count, depth + 1));
         stack.push((left_idx, first, left_count, depth + 1));
     }
+
+    (nodes, indices, max_depth)
+}
+
+/// Builds a compact flat 8-bin SAH BVH over world BSP + brush submodel triangles.
+pub fn build_sah_bvh(map: &BspMap, materials: &MaterialTable) -> BuiltRtxBvh {
+    // Precompute texture average colors & material classifications once per texture.
+    let tex_meta: Vec<([f32; 3], f32, u32, f32, f32)> = map
+        .textures
+        .iter()
+        .map(|tex| {
+            let (avg_rgb, opacity) = average_texture_color_and_opacity(tex);
+            let (flags, gloss, emissive) = classify_material(tex, 0, avg_rgb, materials);
+            (avg_rgb, opacity, flags, gloss, emissive)
+        })
+        .collect();
+
+    let est_tris: usize = map
+        .batches
+        .iter()
+        .filter(|b| b.render_mode != RenderMode::Additive)
+        .map(|b| (b.index_count / 3) as usize)
+        .sum();
+    let mut raw_tris = Vec::with_capacity(est_tris);
+    let mut tri_bounds = Vec::with_capacity(est_tris);
+    let mut water_tri_count = 0usize;
+    let mut glossy_tri_count = 0usize;
+
+    for batch in &map.batches {
+        if batch.render_mode == RenderMode::Additive {
+            continue;
+        }
+        let Some(tex) = map.textures.get(batch.texture_index) else {
+            continue;
+        };
+        let (avg_rgb, opacity, base_flags, base_gloss, base_emissive) =
+            tex_meta[batch.texture_index];
+
+        let first = batch.first_index as usize;
+        let end = first
+            .saturating_add(batch.index_count as usize)
+            .min(map.render_indices.len());
+        let mut idx = first;
+        while idx + 2 < end {
+            let i0 = map.render_indices[idx] as usize;
+            let i1 = map.render_indices[idx + 1] as usize;
+            let i2 = map.render_indices[idx + 2] as usize;
+            idx += 3;
+
+            let (Some(v0), Some(v1), Some(v2)) = (
+                map.render_vertices.get(i0),
+                map.render_vertices.get(i1),
+                map.render_vertices.get(i2),
+            ) else {
+                continue;
+            };
+
+            let p0 = Vec3::from_array(v0.position);
+            let p1 = Vec3::from_array(v1.position);
+            let p2 = Vec3::from_array(v2.position);
+            let e1 = p1 - p0;
+            let e2 = p2 - p0;
+            let cross_n = e1.cross(e2);
+            if cross_n.length_squared() < 1e-6 {
+                continue;
+            }
+            let normal = Vec3::from_array(v0.normal)
+                .try_normalize()
+                .unwrap_or_else(|| cross_n.normalize());
+
+            let (mut flags, mut gloss, mut emissive) = (base_flags, base_gloss, base_emissive);
+            if (v0.flags & SURF_FLAG_WATER) != 0 {
+                flags |= RTX_MAT_WATER;
+                gloss = 0.90;
+                emissive = 0.0;
+            }
+            if (v0.flags & SURF_FLAG_ALPHATEST) != 0
+                || batch.render_mode == RenderMode::AlphaTest
+                || tex.alpha_test
+            {
+                flags |= RTX_MAT_ALPHATEST;
+            }
+            if (v0.flags & SURF_FLAG_NO_LIGHTMAP) != 0 {
+                flags |= RTX_MAT_NO_LIGHTMAP;
+            }
+            // Skip non-water glass/translucent brush decals from occluding solid shadows unless alpha-tested.
+            if batch.render_mode == RenderMode::Transparent
+                && (flags & RTX_MAT_WATER) == 0
+                && v0.alpha < 0.45
+            {
+                flags |= RTX_MAT_ALPHATEST;
+            }
+
+            if (flags & RTX_MAT_WATER) != 0 {
+                water_tri_count += 1;
+            } else if (flags & RTX_MAT_GLOSSY) != 0 {
+                glossy_tri_count += 1;
+            }
+
+            let min = p0.min(p1).min(p2);
+            let max = p0.max(p1).max(p2);
+            let centroid = (min + max) * 0.5;
+
+            raw_tris.push(RtxTri {
+                v0: p0.to_array(),
+                flags,
+                e1: e1.to_array(),
+                albedo_packed: pack_rgba8(avg_rgb[0], avg_rgb[1], avg_rgb[2], emissive),
+                e2: e2.to_array(),
+                gloss,
+                normal: normal.to_array(),
+                model_id: batch.model_index as u32,
+                lm0: v0.lm_uv,
+                lm_e1: [v1.lm_uv[0] - v0.lm_uv[0], v1.lm_uv[1] - v0.lm_uv[1]],
+                lm_e2: [v2.lm_uv[0] - v0.lm_uv[0], v2.lm_uv[1] - v0.lm_uv[1]],
+                extra: [opacity, 0.0],
+            });
+            tri_bounds.push(TriBounds {
+                min: min.to_array(),
+                max: max.to_array(),
+                centroid: centroid.to_array(),
+            });
+        }
+    }
+
+    let map_lights = extract_map_lights(map);
+    let tri_count = raw_tris.len();
+    if tri_count == 0 {
+        return BuiltRtxBvh {
+            nodes: vec![BvhNode::zeroed()],
+            tris: vec![RtxTri::zeroed()],
+            max_depth: 0,
+            water_tri_count: 0,
+            glossy_tri_count: 0,
+            map_lights,
+        };
+    }
+
+    let (nodes, indices, max_depth) = sah_nodes(&tri_bounds);
 
     let ordered_tris: Vec<RtxTri> = indices.into_iter().map(|i| raw_tris[i as usize]).collect();
     BuiltRtxBvh {

@@ -229,6 +229,11 @@ impl EngineApi<'_> {
         self.precache.file_missing(name)
     }
 
+    /// See [`PrecacheTables::has_file`](crate::precache::PrecacheTables::has_file).
+    pub fn has_file(&self, name: &str) -> bool {
+        self.precache.has_file(name)
+    }
+
     /// Adds `name` to the generic file table; errors as
     /// [`precache_model`](Self::precache_model).
     pub fn precache_generic(&mut self, name: &str) -> Result<u16, PrecacheError> {

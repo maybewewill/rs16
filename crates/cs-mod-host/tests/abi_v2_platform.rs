@@ -599,6 +599,30 @@ fn printed_lines(run: impl FnOnce()) -> Vec<String> {
     std::mem::take(&mut *lines.lock().unwrap())
 }
 
+/// Before, a WASM plugin got -1 and the owner of the server no word about it.
+#[test]
+fn a_refused_permission_is_named_once() {
+    let wat = r#"
+        (module
+            (import "cs16_mod" "player_set_health" (func $hp (param i32 f32) (result i32)))
+            (import "cs16_mod" "player_is_bot" (func $bot (param i32) (result i32)))
+            (memory (export "memory") 1)
+            (func (export "cs_mod_init") (result i32)
+                (drop (call $bot (i32.const 0)))
+                (drop (call $hp (i32.const 0) (f32.const 50)))
+                (call $hp (i32.const 1) (f32.const 50))
+            )
+        )
+    "#;
+    let mut host = ServerModHost::new();
+    let printed = printed_lines(|| {
+        let loaded = host.load_package(make_v2_pkg("poor", "", wat));
+        assert!(loaded.is_err(), "it gives up with the -1 it got");
+    });
+    let named = |l: &&String| l.contains("[poor]") && l.contains("permission `entities`");
+    assert_eq!(printed.iter().filter(named).count(), 1, "{printed:#?}");
+}
+
 #[test]
 fn wasi_preview1_shims_log_stdout_clock_and_isolate_proc_exit() {
     let wasi_wat = r#"

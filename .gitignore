@@ -1,6 +1,7 @@
 /target
 /dist
 /config.cfg
+/data/storage/
 /tempdecal.wad
 /voice_ban.dt
 /launcher.cfg

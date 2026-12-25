@@ -28,6 +28,8 @@ use cs_transport::{
 };
 use cs_vfs::Vfs;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod map_check;
 mod resource_files;
 pub use resource_files::VfsResourceFiles;
 
@@ -70,6 +72,8 @@ pub struct LocalOptions {
     /// In-memory Python 3 plugins `(name, source)` loaded before `server_activate` so
     /// `ServerActivate` / `RoundStart` / `PlayerSpawn` hooks run from frame 0.
     pub initial_python_plugins: Vec<(String, String)>,
+    /// Folder for what plugins store. `None`: only in memory.
+    pub data_dir: Option<PathBuf>,
     /// Where the random numbers of the engine and the game start. `None`: another place at every
     /// start, as in the original. In a browser the caller has to give one
     /// (`std` has no random source there).
@@ -107,6 +111,7 @@ impl Default for LocalOptions {
             initial_cvars: Vec::new(),
             enable_mods: false,
             initial_python_plugins: Vec::new(),
+            data_dir: None,
             random_seed: None,
         }
     }
@@ -666,6 +671,12 @@ impl LocalGame {
             || opts.amxx_dir.is_some()
             || opts.plugins_toml.is_some()
         {
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut host = opts
+                .data_dir
+                .as_ref()
+                .map_or_else(ServerModHost::new, ServerModHost::with_data_dir);
+            #[cfg(target_arch = "wasm32")]
             let mut host = ServerModHost::new();
             #[cfg(feature = "mod-py")]
             cs_mod_py::attach_python_runtime(&mut host);

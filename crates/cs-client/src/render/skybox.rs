@@ -399,6 +399,11 @@ const SIDE_AXES: [Vec3; 6] = [
     Vec3::NEG_Z,
 ];
 
+/// Half the size of the box the sky is painted on.
+pub(super) fn box_scale(z_far: f32) -> f32 {
+    z_far * 0.577_35
+}
+
 /// The visible part of one side, relative to the eye (`0x102513c0`, `0x102510f0`). `None` when no
 /// sky surface shows it or the view looks away from it.
 fn side_quad(
@@ -416,7 +421,7 @@ fn side_quad(
     );
     let [ou, ov, su, sv] = bounds.uv_map();
     let [tl, tr, _, bl] = goldsrc_sky_face_quads()[side].map(|p| Vec3::from(p) / 100.0);
-    let scale = z_far * 0.577_35;
+    let scale = box_scale(z_far);
     let corner = |u: f32, v: f32| SkyVertex {
         position: ((tl + (tr - tl) * u + (bl - tl) * v) * scale).to_array(),
         uv: [ou + u * su, ov + v * sv],

@@ -113,6 +113,7 @@ def on_atfp_post(ev):
         event: &empty_ev,
         storage: &storage,
         fuel_budget: 500_000,
+        live: None,
     };
     let init_out = inst.call_init(&init_ctx).expect("call_init");
 
@@ -142,6 +143,7 @@ def on_atfp_post(ev):
             event: ev,
             storage: &storage,
             fuel_budget: 500_000,
+            live: None,
         };
         inst.call_hook(hook, phase, &ctx).expect("call_hook")
     };

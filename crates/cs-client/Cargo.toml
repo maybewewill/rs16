@@ -8,8 +8,8 @@ rust-version.workspace = true
 default-run = "cs-client"
 
 [features]
-default = []
-# Opt-in Tier 2 non-vanilla visual pipelines (`r_rtx`, `r_fsr`). Disabled in default GoldSrc builds.
+default = ["rtx"]
+# Non-vanilla visual pipelines. `r_rtx` is in every desktop build and off until the cvar is set.
 rtx = []
 fsr = []
 
@@ -73,3 +73,7 @@ cs-bot.workspace = true
 cs-engine.workspace = true
 cs-game.workspace = true
 cs-probe.workspace = true
+
+[[example]]
+name = "pathtrace"
+required-features = ["rtx"]

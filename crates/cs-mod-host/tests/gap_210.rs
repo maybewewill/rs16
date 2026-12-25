@@ -911,6 +911,7 @@ fn gap_210_zombie_plague_golden_ak_lasermine_tripwire_frost_detonation_and_class
         1,
         EntitySnap {
             index: 1,
+            serial: 0,
             classname: "player".into(),
             origin: [0.0, 0.0, 64.0],
             velocity: [0.0; 3],
@@ -922,6 +923,7 @@ fn gap_210_zombie_plague_golden_ak_lasermine_tripwire_frost_detonation_and_class
         2,
         EntitySnap {
             index: 2,
+            serial: 0,
             classname: "player".into(),
             origin: [350.0, 0.0, 64.0],
             velocity: [0.0; 3],
@@ -934,6 +936,7 @@ fn gap_210_zombie_plague_golden_ak_lasermine_tripwire_frost_detonation_and_class
         42,
         EntitySnap {
             index: 42,
+            serial: 0,
             classname: "grenade".into(),
             origin: [340.0, 0.0, 64.0],
             velocity: [0.0; 3],
@@ -949,6 +952,7 @@ fn gap_210_zombie_plague_golden_ak_lasermine_tripwire_frost_detonation_and_class
             event: &ActiveEvent::default(),
             storage: &storage,
             fuel_budget: DEFAULT_FUEL_PER_FRAME,
+            live: None,
         })
         .unwrap();
 
@@ -980,6 +984,7 @@ fn gap_210_zombie_plague_golden_ak_lasermine_tripwire_frost_detonation_and_class
                 event: &infect_ev,
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             },
         )
         .unwrap();
@@ -998,6 +1003,7 @@ fn gap_210_zombie_plague_golden_ak_lasermine_tripwire_frost_detonation_and_class
                 event: &tank_ev,
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             },
         )
         .unwrap();
@@ -1026,6 +1032,7 @@ fn gap_210_zombie_plague_golden_ak_lasermine_tripwire_frost_detonation_and_class
                 event: &buy_frost_ev,
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             },
         )
         .unwrap();
@@ -1056,6 +1063,7 @@ fn gap_210_zombie_plague_golden_ak_lasermine_tripwire_frost_detonation_and_class
                 event: &throw_ev,
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             },
         )
         .unwrap();
@@ -1073,6 +1081,7 @@ fn gap_210_zombie_plague_golden_ak_lasermine_tripwire_frost_detonation_and_class
                 event: &ActiveEvent::default(),
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             },
         )
         .unwrap();
@@ -1107,6 +1116,7 @@ fn gap_210_zombie_plague_golden_ak_lasermine_tripwire_frost_detonation_and_class
                 event: &lm_ev,
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             },
         )
         .unwrap();
@@ -1123,6 +1133,7 @@ fn gap_210_zombie_plague_golden_ak_lasermine_tripwire_frost_detonation_and_class
                 event: &ActiveEvent::default(),
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             },
         )
         .unwrap();
@@ -1177,6 +1188,7 @@ fn gap_210_csdm_identity_keyed_prefs_and_weaponbox_cleanup() {
         40,
         EntitySnap {
             index: 40,
+            serial: 0,
             classname: "weaponbox".into(),
             origin: [10.0, 20.0, 30.0],
             velocity: [0.0; 3],
@@ -1192,6 +1204,7 @@ fn gap_210_csdm_identity_keyed_prefs_and_weaponbox_cleanup() {
             event: &ActiveEvent::default(),
             storage: &storage,
             fuel_budget: DEFAULT_FUEL_PER_FRAME,
+            live: None,
         })
         .unwrap();
     assert!(init_out.timers.iter().any(|t| t.cb_id == 13 && t.repeat));
@@ -1213,6 +1226,7 @@ fn gap_210_csdm_identity_keyed_prefs_and_weaponbox_cleanup() {
                     event: &ev,
                     storage: &storage,
                     fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                    live: None,
                 },
             )
             .unwrap();
@@ -1243,6 +1257,7 @@ fn gap_210_csdm_identity_keyed_prefs_and_weaponbox_cleanup() {
                 },
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             },
         )
         .unwrap();
@@ -1261,6 +1276,7 @@ fn gap_210_csdm_identity_keyed_prefs_and_weaponbox_cleanup() {
                 },
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             },
         )
         .unwrap();
@@ -1302,6 +1318,7 @@ fn gap_210_csdm_identity_keyed_prefs_and_weaponbox_cleanup() {
                 },
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             },
         )
         .unwrap();
@@ -1363,6 +1380,7 @@ fn gap_210_std_admin_ban_menu_issues_banid_and_kick() {
             event: &ActiveEvent::default(),
             storage: &storage,
             fuel_budget: DEFAULT_FUEL_PER_FRAME,
+            live: None,
         })
         .unwrap();
 
@@ -1382,6 +1400,7 @@ fn gap_210_std_admin_ban_menu_issues_banid_and_kick() {
                 event: &ban_ev,
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             },
         )
         .unwrap();

@@ -1,0 +1,14 @@
+# The menus of the classes for plugins (Skins, Shop, Zone, ...).
+[en]
+MENU_BACK = "Back to the list"
+NO_ACCESS = "you have no access"
+OTHER_TEAM = "not for your team"
+SKINS_USUAL = "Usual"
+SKINS_PLAYER = "Player model"
+
+[ru]
+MENU_BACK = "Назад к списку"
+NO_ACCESS = "нет доступа"
+OTHER_TEAM = "не для вашей команды"
+SKINS_USUAL = "Обычный"
+SKINS_PLAYER = "Модель игрока"

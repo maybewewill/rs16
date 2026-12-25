@@ -274,6 +274,7 @@ pub fn replay_dump_file(
                 event: &init_ev,
                 storage: &dump.storage_cache,
                 fuel_budget: dump.fuel_budget.max(500_000),
+                live: None,
             };
             let _ = inst.call_init(&init_ctx);
         }
@@ -1554,6 +1555,7 @@ def on_dmg(ev):
             event: &say_ev,
             storage: &storage,
             fuel_budget: 200_000,
+            live: None,
         };
         let out = inst
             .call_hook(HookId::PlayerSay, HookPhase::Pre, &ctx)

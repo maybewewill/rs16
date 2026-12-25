@@ -1,6 +1,7 @@
 //! Priority-ordered ReAPI-style pre/post hook chains across [`HookId`].
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use cs_mod_api::{HookId, HookPhase};
 
@@ -56,23 +57,34 @@ impl HookTable {
             .is_some_and(|list| !list.is_empty())
     }
 
-    /// Bitmask of low `HookId`s (`0..64`) that have at least one Pre or Post subscriber.
-    /// Used on hot per-frame engine callbacks (`UpdateClientData`, `GetWeaponData`,
-    /// `AddToFullPack`) to skip lock/snapshot/event work in O(1) when unsubscribed.
-    pub fn low_hook_mask(&self) -> u64 {
-        self.low_hook_mask_where(|_| true)
-    }
-
-    /// Bitmask of low `HookId`s (`0..64`) that have at least one Pre or Post subscriber
-    /// satisfying `predicate`.
-    pub fn low_hook_mask_where(&self, mut predicate: impl FnMut(&str) -> bool) -> u64 {
-        let mut mask = 0u64;
+    /// The hooks that a plugin for which `active` is true asked for.
+    pub fn wanted(&self, mut active: impl FnMut(&str) -> bool) -> [u64; 2] {
+        let mut wanted = [0u64; 2];
         for (&(hook, _), list) in &self.entries {
-            let bit = hook as u32;
-            if bit < 64 && list.iter().any(|s| predicate(&s.mod_id)) {
-                mask |= 1u64 << bit;
+            if list.iter().any(|s| active(&s.mod_id)) {
+                let bit = hook as usize;
+                wanted[bit / 64] |= 1 << (bit % 64);
             }
         }
-        mask
+        wanted
+    }
+}
+
+/// One bit for every hook: whether a running plugin asked for it. What happens for every player and
+/// frame looks here first, without a lock.
+#[derive(Debug, Default)]
+pub struct HookMask([AtomicU64; 2]);
+
+impl HookMask {
+    pub fn set(&self, wanted: [u64; 2]) {
+        for (word, bits) in self.0.iter().zip(wanted) {
+            word.store(bits, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub fn has(&self, hook: HookId) -> bool {
+        let bit = hook as usize;
+        self.0[bit / 64].load(Ordering::Acquire) & (1 << (bit % 64)) != 0
     }
 }

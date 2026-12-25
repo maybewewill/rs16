@@ -78,6 +78,7 @@ impl ClientModHost {
             event: &ev,
             storage: &storage,
             fuel_budget: manifest.fuel_per_frame,
+            live: None,
         };
         let init_out = instance.call_init(&ctx).map_err(|e| e.to_string())?;
         Self::apply_storage_writes(&mut storage, init_out.storage_writes);
@@ -118,6 +119,11 @@ impl ClientModHost {
 
     fn push_client_execs(&mut self, ops: Vec<EngineOp>) {
         for op in ops {
+            if let EngineOp::Live { name, .. } = &op {
+                tracing::warn!(
+                    "`{name}` is for plugins on the server; on a client it does nothing"
+                );
+            }
             if let EngineOp::ClientExec { line } = op {
                 self.pending_execs.push(line);
             }
@@ -178,6 +184,7 @@ impl ClientModHost {
             event: &ev,
             storage: &m.storage,
             fuel_budget: m.manifest.fuel_per_frame,
+            live: None,
         };
         match inst.call_client_usermsg(&ctx) {
             Ok(out) => self.apply_outcome(id, out.storage_writes, out.ops),
@@ -203,6 +210,7 @@ impl ClientModHost {
                     event: &ev,
                     storage: &m.storage,
                     fuel_budget: m.manifest.fuel_per_frame,
+                    live: None,
                 };
                 inst.call_client_input(key, pressed, &ctx)
             };
@@ -252,6 +260,7 @@ impl ClientModHost {
                     event: &ev,
                     storage: &m.storage,
                     fuel_budget: m.manifest.fuel_per_frame,
+                    live: None,
                 };
                 inst.call_client_hud(dt_ms, &ctx)
             };

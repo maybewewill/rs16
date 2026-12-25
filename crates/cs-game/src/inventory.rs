@@ -1554,7 +1554,12 @@ pub(crate) fn create_weapon_box(
     }
     eng.set_model(ent, custom_w_model.as_deref().unwrap_or(model));
     attach(eng, ent, Box::new(weapon_box));
-    Some(ent)
+    crate::mod_hooks::fire_hook(g, eng, |sink, g, eng| {
+        sink.on_weapon_box_dropped(g, eng, ent, owner, id as u8);
+        cs_mod_api::HookAction::Continue
+    });
+    // A plugin may have removed it.
+    eng.ent(ent).is_some().then_some(ent)
 }
 
 /// `PackPlayerItem` (`player.cpp` 1453): a box with the weapon `id` at the player's feet,

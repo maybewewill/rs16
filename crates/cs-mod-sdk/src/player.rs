@@ -99,6 +99,11 @@ impl Player {
         host.player_is_alive(self.0)
     }
 
+    /// Whether this is a bot: nobody sits there.
+    pub fn is_bot(self, host: &impl HostBridge) -> bool {
+        host.player_is_bot(self.0)
+    }
+
     pub fn name(self, host: &impl HostBridge) -> String {
         host.player_name(self.0).unwrap_or_default()
     }

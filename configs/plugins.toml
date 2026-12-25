@@ -87,6 +87,22 @@ path = "../mods/gamemodes/multi_1v1.py"
 enabled = false
 runtime = "python"
 
+# --- Part D: Examples, one small plugin for each class of section 4 of docs/MODDING.md ---
+[[plugins]]
+path = "../mods/examples/scheduler.py"
+enabled = false
+runtime = "python"
+
+[[plugins]]
+path = "../mods/examples/playerdata.py"
+enabled = false
+runtime = "python"
+
+[[plugins]]
+path = "../mods/examples/skins.py"
+enabled = false
+runtime = "python"
+
 # --- Legacy AMX Mod X (.amxx) Plugins ---
 # Drop compiled third-party .amxx plugins into `plugins/` or migrate with:
 #   cs-server --import-amxx <path/to/cstrike>

@@ -28,7 +28,7 @@ pub const WALL_HEIGHT: f32 = 256.0;
 pub const BRIDGE_Z: f32 = 64.0;
 
 /// Hull half-extents matching GoldSrc (`Hull::Point/Standing/Large/Crouched`).
-const HULL_EXTENTS: [Vec3; 4] = [
+pub(crate) const HULL_EXTENTS: [Vec3; 4] = [
     Vec3::ZERO,
     Vec3::new(16.0, 16.0, 36.0),
     Vec3::new(32.0, 32.0, 32.0),
@@ -37,9 +37,9 @@ const HULL_EXTENTS: [Vec3; 4] = [
 
 /// An outward-facing half-space `normal · p <= dist`.
 #[derive(Debug, Clone, Copy)]
-struct HalfSpace {
-    normal: Vec3,
-    dist: f32,
+pub(crate) struct HalfSpace {
+    pub(crate) normal: Vec3,
+    pub(crate) dist: f32,
 }
 
 /// A solid convex brush (axis-aligned box or sloped ramp wedge).
@@ -492,12 +492,12 @@ pub(crate) fn dm_rusthouse_spawns() -> (Vec<SpawnPair>, Vec<SpawnPair>) {
 
 /// Bounded convex cell represented by its boundary polygons for exact half-space splitting.
 #[derive(Clone)]
-struct ConvexCell {
-    faces: Vec<Vec<Vec3>>,
+pub(crate) struct ConvexCell {
+    pub(crate) faces: Vec<Vec<Vec3>>,
 }
 
 impl ConvexCell {
-    fn from_aabb(mins: Vec3, maxs: Vec3) -> Self {
+    pub(crate) fn from_aabb(mins: Vec3, maxs: Vec3) -> Self {
         let (x0, y0, z0) = (mins.x, mins.y, mins.z);
         let (x1, y1, z1) = (maxs.x, maxs.y, maxs.z);
         Self {
@@ -542,7 +542,7 @@ impl ConvexCell {
         }
     }
 
-    fn bounds(&self) -> (Vec3, Vec3) {
+    pub(crate) fn bounds(&self) -> (Vec3, Vec3) {
         let mut mn = Vec3::splat(f32::INFINITY);
         let mut mx = Vec3::splat(f32::NEG_INFINITY);
         for f in &self.faces {
@@ -555,7 +555,7 @@ impl ConvexCell {
     }
 
     /// True if every vertex of this cell is inside (or on the boundary of) the convex brush.
-    fn contained_in(&self, brush_planes: &[HalfSpace]) -> bool {
+    pub(crate) fn contained_in(&self, brush_planes: &[HalfSpace]) -> bool {
         const EPS: f32 = 1e-2;
         for p in brush_planes {
             for f in &self.faces {
@@ -570,7 +570,7 @@ impl ConvexCell {
     }
 
     /// True if all vertices lie strictly outside (or on the outside of) at least one plane of `brush_planes`.
-    fn disjoint_from(&self, brush_planes: &[HalfSpace]) -> bool {
+    pub(crate) fn disjoint_from(&self, brush_planes: &[HalfSpace]) -> bool {
         const EPS: f32 = 1e-2;
         for p in brush_planes {
             let mut all_out = true;
@@ -593,7 +593,7 @@ impl ConvexCell {
     }
 
     /// Classify how plane `(normal, dist)` cuts this cell: `(has_front, has_back)`.
-    fn classify_plane(&self, normal: Vec3, dist: f32) -> (bool, bool) {
+    pub(crate) fn classify_plane(&self, normal: Vec3, dist: f32) -> (bool, bool) {
         const EPS: f32 = 1e-2;
         let mut front = false;
         let mut back = false;
@@ -611,7 +611,7 @@ impl ConvexCell {
     }
 
     /// Split this convex cell into `(front: d >= 0, back: d <= 0)`.
-    fn split(&self, normal: Vec3, dist: f32) -> (ConvexCell, ConvexCell) {
+    pub(crate) fn split(&self, normal: Vec3, dist: f32) -> (ConvexCell, ConvexCell) {
         const EPS: f32 = 1e-3;
         let mut front_faces = Vec::new();
         let mut back_faces = Vec::new();
@@ -711,14 +711,14 @@ fn order_coplanar_ccw(pts: &[Vec3], normal: Vec3) -> Vec<Vec3> {
 
 /// Canonical GoldSrc plane table ensuring `plane_type` 0/1/2 ALWAYS have positive `+X/+Y/+Z` normal.
 #[derive(Default)]
-struct PlaneTable {
-    planes: Vec<Plane>,
+pub(crate) struct PlaneTable {
+    pub(crate) planes: Vec<Plane>,
 }
 
 impl PlaneTable {
     /// Intern a plane, returning `(plane_index, flipped)` where `flipped` is true when the
     /// stored canonical plane has the opposite normal of `(normal, dist)`.
-    fn intern(&mut self, normal: Vec3, dist: f32) -> (usize, bool) {
+    pub(crate) fn intern(&mut self, normal: Vec3, dist: f32) -> (usize, bool) {
         let n = normal.normalize();
         // Canonicalize: exact axial planes use +X/+Y/+Z; non-axial planes keep largest component > 0.
         let (cn, cd, ptype, flipped) = if n.x.abs() > 0.9999 {
@@ -1194,7 +1194,7 @@ fn choose_split_plane(cell: &ConvexCell, brushes: &[Vec<HalfSpace>]) -> Option<H
     best.map(|(_, hs)| hs)
 }
 
-fn clamp_i16_vec(v: Vec3) -> [i16; 3] {
+pub(crate) fn clamp_i16_vec(v: Vec3) -> [i16; 3] {
     [
         v.x.round().clamp(-32000.0, 32000.0) as i16,
         v.y.round().clamp(-32000.0, 32000.0) as i16,
@@ -1712,7 +1712,7 @@ fn build_entities_string(ct_spawns: &[(Vec3, f32)], t_spawns: &[(Vec3, f32)]) ->
     s
 }
 
-fn build_textures_lump(miptex_list: &[(&str, Vec<u8>)]) -> Vec<u8> {
+pub(crate) fn build_textures_lump(miptex_list: &[(&str, Vec<u8>)]) -> Vec<u8> {
     let count = miptex_list.len();
     let header_len = 4 + count * 4;
     let mut out = vec![0u8; header_len];
@@ -1728,18 +1728,18 @@ fn build_textures_lump(miptex_list: &[(&str, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
-struct BspModelSpec {
-    mins: Vec3,
-    maxs: Vec3,
-    origin: Vec3,
-    head_nodes: [i32; 4],
-    vis_leafs: i32,
-    first_face: i32,
-    num_faces: i32,
+pub(crate) struct BspModelSpec {
+    pub(crate) mins: Vec3,
+    pub(crate) maxs: Vec3,
+    pub(crate) origin: Vec3,
+    pub(crate) head_nodes: [i32; 4],
+    pub(crate) vis_leafs: i32,
+    pub(crate) first_face: i32,
+    pub(crate) num_faces: i32,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn serialize_bsp_v30(
+pub(crate) fn serialize_bsp_v30(
     entities: &[u8],
     planes: &[Plane],
     textures: &[u8],

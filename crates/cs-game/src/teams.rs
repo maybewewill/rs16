@@ -644,7 +644,7 @@ pub(crate) fn handle_menu_choose_team(
         return false;
     };
     p.team_changed = true;
-    p.team = team;
+    let old = std::mem::replace(&mut p.team, team);
     // Vanilla keeps `m_bIsVIP`, `m_pVIP` and `m_iConsecutiveVIP` through a team change (nothing in
     // `CBasePlayer::JoiningThink`/`HandleMenu_ChooseTeam` clears them, read 2026-11-23).
     team_change_update(g, eng, slot);
@@ -654,6 +654,7 @@ pub(crate) fn handle_menu_choose_team(
         "#Game_join_ct"
     };
     menus::print_all_notify(eng, text, &name);
+    crate::mod_hooks::team_changed(g, eng, slot, old);
     true
 }
 
@@ -693,7 +694,7 @@ fn choose_spectator(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) -> boo
     };
     // `m_bIsVIP`, `m_pVIP` and `m_iConsecutiveVIP` are left alone, as `CMD_Spectate`/`CBasePlayer::
     // StartObserver` leave them (read 2026-11-23).
-    p.team = Team::Spectator;
+    let old = std::mem::replace(&mut p.team, Team::Spectator);
     p.joining = JoinState::Joined;
     // The account is emptied.
     p.money = 0;
@@ -730,6 +731,7 @@ fn choose_spectator(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) -> boo
     if eng.cvar_f32("mp_fadetoblack") as i32 == observer::FADETOBLACK_STAY {
         observer::screen_fade(eng, slot, 0.001, 0.0, 0, observer::FFADE_IN);
     }
+    crate::mod_hooks::team_changed(g, eng, slot, old);
     true
 }
 

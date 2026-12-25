@@ -15,6 +15,8 @@ pub mod nav;
 pub mod scheme;
 pub mod spr;
 pub mod spray;
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod test_maps;
 pub mod vgui_font;
 pub mod vgui_res;
 pub mod vgui_scripts;

@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use cs_game::mod_hooks::PluginFile;
 use cs_mod_api::services::{
     MenuManager, PluginRuntimeKind, RpcEventSubscriber, RpcExportEntry, SharedPlatformServices,
 };
@@ -15,14 +16,18 @@ use cs_mod_api::{
     ScreenShakeSpec, ShowMotdSpec, StandSpot, TeamKind, VfxOp, WALK_SPOT_BYTES,
 };
 use thiserror::Error;
-use tracing::info;
-use wasmi::{Caller, Config, Engine, Instance, Linker, Module, Store, StoreLimitsBuilder};
+use tracing::{info, warn};
+use wasmi::{
+    Caller, Config, Engine, Instance, Linker, Module, Store, StoreLimitsBuilder, TrapCode,
+    TypedFunc, TypedResumableCall, Val, WasmParams, WasmResults,
+};
 
+use crate::live::{LiveError, LiveHost, LiveValue};
 use crate::natives::{
-    ActiveEvent, EngineOp, EngineSnapshot, HookRegistration, HostCallState, MAX_HOST_PAYLOAD_BYTES,
-    RpcDispatcher, TimerRequest, parse_custom_weapon_spec, parse_lang_args, read_guest_bytes,
-    read_guest_str, read_guest_u32, write_guest_bytes, write_guest_f32_array3, write_guest_u32,
-    write_guest_u64,
+    ActiveEvent, EngineOp, EngineSnapshot, HookRegistration, HostCallState, LiveCall,
+    MAX_HOST_PAYLOAD_BYTES, MAX_HOST_STR_BYTES, RpcDispatcher, TimerRequest,
+    parse_custom_weapon_spec, parse_lang_args, read_guest_bytes, read_guest_str, read_guest_u32,
+    write_guest_bytes, write_guest_f32_array3, write_guest_u32, write_guest_u64,
 };
 use crate::webhook::{WEBHOOK_MAX_REQUEST_BYTES, is_host_allowed, parse_webhook_url};
 
@@ -44,6 +49,9 @@ pub struct ModExecContext<'a> {
     pub event: &'a ActiveEvent,
     pub storage: &'a BTreeMap<String, String>,
     pub fuel_budget: u64,
+    /// Answers live calls; `None` while the plugin is loaded, in functions other plugins call, and
+    /// in the client.
+    pub live: Option<&'a dyn LiveHost>,
 }
 
 /// Side-effects and control decision collected from one successful guest invocation.
@@ -61,9 +69,16 @@ pub struct ModCallOutcome {
     pub override_f32: Option<f32>,
     pub override_str: Option<String>,
     pub rpc_return_str: Option<String>,
+    /// What a function of [`ModInstance::call_back`] gave back: nothing, yes or no, or a text.
+    pub answer: LiveValue,
     pub wasi_logs: Vec<String>,
     pub fuel_used: u64,
 }
+
+/// A function that is called back will not be called again: the plugin may forget it afterwards.
+pub const CALL_LAST: i32 = 1;
+/// Only forget the function, do not call it.
+pub const CALL_DROP: i32 = 2;
 
 impl Default for ModCallOutcome {
     fn default() -> Self {
@@ -80,6 +95,7 @@ impl Default for ModCallOutcome {
             override_f32: None,
             override_str: None,
             rpc_return_str: None,
+            answer: LiveValue::None,
             wasi_logs: Vec::new(),
             fuel_used: 0,
         }
@@ -140,6 +156,17 @@ pub trait ModInstance: Send {
     ) -> Result<ModCallOutcome, RuntimeError> {
         Ok(ModCallOutcome::default())
     }
+    /// Calls the function that the plugin gave to a live call under the number `cb_id`. Its
+    /// arguments are the values in `ctx.event.payload`; `flags` are [`CALL_LAST`] and
+    /// [`CALL_DROP`].
+    fn call_back(
+        &mut self,
+        _cb_id: i32,
+        _flags: i32,
+        _ctx: &ModExecContext<'_>,
+    ) -> Result<ModCallOutcome, RuntimeError> {
+        Ok(ModCallOutcome::default())
+    }
     fn call_client_hud(
         &mut self,
         dt_ms: i32,
@@ -155,6 +182,12 @@ pub trait ModInstance: Send {
         pressed: bool,
         ctx: &ModExecContext<'_>,
     ) -> Result<ModCallOutcome, RuntimeError>;
+    /// After a call that ended with an error: what the callback had asked for until then. `None`
+    /// when the instance must not be called again, as a WASM module that trapped: its stack
+    /// pointer and what it was changing stay as they were at the trap.
+    fn after_error(&mut self) -> Option<ModCallOutcome> {
+        None
+    }
     fn memory_bytes(&self) -> usize;
     /// Seeds this guest instance's deterministic PRNG before the next invocation (used for
     /// per-call live seeding and exact offline fault-dump replay).
@@ -237,6 +270,7 @@ impl ModRuntime for WasmiRuntime {
         let state = HostCallState {
             mod_id: mod_id.to_string(),
             permissions,
+            refused: std::cell::Cell::new(0),
             http_hosts: Vec::new(),
             limits,
             snapshot: EngineSnapshot::default(),
@@ -244,6 +278,8 @@ impl ModRuntime for WasmiRuntime {
             storage_cache: BTreeMap::new(),
             storage_writes: Vec::new(),
             ops: Vec::new(),
+            live: false,
+            live_result: Vec::new(),
             hooks: Vec::new(),
             timers: Vec::new(),
             cancel_timers: Vec::new(),
@@ -290,13 +326,19 @@ impl ModRuntime for WasmiRuntime {
             })?;
         }
 
-        Ok(Box::new(WasmiInstance { store, instance }))
+        Ok(Box::new(WasmiInstance {
+            store,
+            instance,
+            told: 0,
+        }))
     }
 }
 
 struct WasmiInstance {
     store: Store<HostCallState>,
     instance: Instance,
+    /// The refused permissions the log already names.
+    told: u32,
 }
 
 impl WasmiInstance {
@@ -317,12 +359,62 @@ impl WasmiInstance {
         s.override_str = None;
         s.rpc_return_str = None;
         s.wasi_logs.clear();
+        s.live = ctx.live.is_some();
+        s.live_result.clear();
         self.store
             .set_fuel(ctx.fuel_budget)
             .map_err(|e| RuntimeError::Fault(e.to_string()))
     }
 
+    /// Runs an export until its end. At a live call the module waits while the server answers;
+    /// nobody can enter it meanwhile, for its lock is held.
+    fn run<P: WasmParams, R: WasmResults>(
+        &mut self,
+        func: TypedFunc<P, R>,
+        params: P,
+        ctx: &ModExecContext<'_>,
+    ) -> Result<R, RuntimeError> {
+        let fault = |e: wasmi::Error| RuntimeError::Fault(e.to_string());
+        let mut state = func
+            .call_resumable(&mut self.store, params)
+            .map_err(fault)?;
+        loop {
+            let waiting = match state {
+                TypedResumableCall::Finished(result) => return Ok(result),
+                TypedResumableCall::HostTrap(waiting) => waiting,
+                TypedResumableCall::OutOfFuel(_) => return Err(fault(TrapCode::OutOfFuel.into())),
+            };
+            let call = waiting.host_error().downcast_ref::<LiveCall>();
+            let (Some(call), Some(live)) = (call, ctx.live) else {
+                return Err(RuntimeError::Fault(waiting.host_error().to_string()));
+            };
+            let ops = std::mem::take(&mut self.store.data_mut().ops);
+            let (result, refresh) = live.call(ops, &call.name, &call.args);
+            let state_now = self.store.data_mut();
+            state_now.snapshot.refresh(refresh);
+            let answer = state_now.answer(result);
+            state = waiting
+                .resume(&mut self.store, &[Val::I32(answer)])
+                .map_err(fault)?;
+        }
+    }
+
+    /// Names each permission the module needed and does not have, once.
+    fn tell_refused(&mut self) {
+        let s = self.store.data();
+        let new = Permissions::from_bits_truncate(s.refused.take() & !self.told);
+        self.told |= new.bits();
+        for name in new.names() {
+            warn!(
+                "[{}] calls a function that needs the permission `{name}`; its manifest does not \
+                 list it, so the call does nothing",
+                s.mod_id
+            );
+        }
+    }
+
     fn finish_call(&mut self, budget: u64, action: HookAction) -> ModCallOutcome {
+        self.tell_refused();
         let remaining = self.store.get_fuel().unwrap_or(0);
         let fuel_used = budget.saturating_sub(remaining);
         let s = self.store.data_mut();
@@ -339,6 +431,7 @@ impl WasmiInstance {
             override_f32: s.override_f32.take(),
             override_str: s.override_str.take(),
             rpc_return_str: s.rpc_return_str.take(),
+            answer: LiveValue::None,
             wasi_logs: std::mem::take(&mut s.wasi_logs),
             fuel_used,
         }
@@ -366,9 +459,10 @@ impl ModInstance for WasmiInstance {
             return Ok(ModCallOutcome::default());
         };
         self.prepare_call(ctx)?;
-        let rc = func
-            .call(&mut self.store, ())
-            .map_err(|e| RuntimeError::Fault(e.to_string()))?;
+        let called = self.run(func, (), ctx);
+        // A module often gives up over a refused call, and this is the reason then.
+        self.tell_refused();
+        let rc = called?;
         if rc < 0 {
             return Err(RuntimeError::Fault(format!(
                 "cs_mod_init returned error {rc}"
@@ -390,9 +484,7 @@ impl ModInstance for WasmiInstance {
             return Ok(ModCallOutcome::default());
         };
         self.prepare_call(ctx)?;
-        let rc = func
-            .call(&mut self.store, (hook as i32, phase as i32))
-            .map_err(|e| RuntimeError::Fault(e.to_string()))?;
+        let rc = self.run(func, (hook as i32, phase as i32), ctx)?;
         Ok(self.finish_call(ctx.fuel_budget, HookAction::from_i32(rc)))
     }
 
@@ -409,9 +501,7 @@ impl ModInstance for WasmiInstance {
             return Ok(ModCallOutcome::default());
         };
         self.prepare_call(ctx)?;
-        let rc = func
-            .call(&mut self.store, (cb_id, arg))
-            .map_err(|e| RuntimeError::Fault(e.to_string()))?;
+        let rc = self.run(func, (cb_id, arg), ctx)?;
         Ok(self.finish_call(ctx.fuel_budget, HookAction::from_i32(rc)))
     }
 
@@ -430,12 +520,11 @@ impl ModInstance for WasmiInstance {
             return Ok(ModCallOutcome::default());
         };
         self.prepare_call(ctx)?;
-        let rc = func
-            .call(
-                &mut self.store,
-                (cb_id, i32::from(slot), menu_id as i32, item_index),
-            )
-            .map_err(|e| RuntimeError::Fault(e.to_string()))?;
+        let rc = self.run(
+            func,
+            (cb_id, i32::from(slot), menu_id as i32, item_index),
+            ctx,
+        )?;
         Ok(self.finish_call(ctx.fuel_budget, HookAction::from_i32(rc)))
     }
 
@@ -451,9 +540,7 @@ impl ModInstance for WasmiInstance {
             return Ok((0, ModCallOutcome::default()));
         };
         self.prepare_call(ctx)?;
-        let rc = func
-            .call(&mut self.store, cb_id)
-            .map_err(|e| RuntimeError::Fault(e.to_string()))?;
+        let rc = self.run(func, cb_id, ctx)?;
         Ok((rc, self.finish_call(ctx.fuel_budget, HookAction::Continue)))
     }
 
@@ -469,9 +556,7 @@ impl ModInstance for WasmiInstance {
             return Ok(ModCallOutcome::default());
         };
         self.prepare_call(ctx)?;
-        let rc = func
-            .call(&mut self.store, cb_id)
-            .map_err(|e| RuntimeError::Fault(e.to_string()))?;
+        let rc = self.run(func, cb_id, ctx)?;
         Ok(self.finish_call(ctx.fuel_budget, HookAction::from_i32(rc)))
     }
 
@@ -488,10 +573,36 @@ impl ModInstance for WasmiInstance {
             return Ok(ModCallOutcome::default());
         };
         self.prepare_call(ctx)?;
-        let rc = func
-            .call(&mut self.store, (cb_id, status))
-            .map_err(|e| RuntimeError::Fault(e.to_string()))?;
+        let rc = self.run(func, (cb_id, status), ctx)?;
         Ok(self.finish_call(ctx.fuel_budget, HookAction::from_i32(rc)))
+    }
+
+    /// `cs_mod_call(cb_id, flags, len)`: the arguments wait in `live_result`, `len` bytes long.
+    /// It gives 0 for nothing, 1 for yes, 2 for no, 3 for the text in `hook_set_override_str`.
+    fn call_back(
+        &mut self,
+        cb_id: i32,
+        flags: i32,
+        ctx: &ModExecContext<'_>,
+    ) -> Result<ModCallOutcome, RuntimeError> {
+        let Ok(func) = self
+            .instance
+            .get_typed_func::<(i32, i32, i32), i32>(&self.store, "cs_mod_call")
+        else {
+            return Ok(ModCallOutcome::default());
+        };
+        self.prepare_call(ctx)?;
+        let args = &ctx.event.payload;
+        self.store.data_mut().live_result.extend(args);
+        let rc = self.run(func, (cb_id, flags, args.len() as i32), ctx)?;
+        let mut done = self.finish_call(ctx.fuel_budget, HookAction::Continue);
+        done.answer = match rc {
+            1 => LiveValue::Int(1),
+            2 => LiveValue::Int(0),
+            3 => LiveValue::Text(done.override_str.take().unwrap_or_default()),
+            _ => LiveValue::None,
+        };
+        Ok(done)
     }
 
     fn call_client_hud(
@@ -530,9 +641,7 @@ impl ModInstance for WasmiInstance {
             return Ok(ModCallOutcome::default());
         };
         self.prepare_call(ctx)?;
-        let rc = func
-            .call(&mut self.store, ())
-            .map_err(|e| RuntimeError::Fault(e.to_string()))?;
+        let rc = self.run(func, (), ctx)?;
         Ok(self.finish_call(ctx.fuel_budget, HookAction::from_i32(rc)))
     }
 
@@ -549,9 +658,7 @@ impl ModInstance for WasmiInstance {
             return Ok(ModCallOutcome::default());
         };
         self.prepare_call(ctx)?;
-        let rc = func
-            .call(&mut self.store, (key, i32::from(pressed)))
-            .map_err(|e| RuntimeError::Fault(e.to_string()))?;
+        let rc = self.run(func, (key, i32::from(pressed)), ctx)?;
         Ok(self.finish_call(ctx.fuel_budget, HookAction::from_i32(rc)))
     }
 
@@ -601,7 +708,68 @@ fn opt_slot(slot: i32) -> Result<Option<u8>, ()> {
     }
 }
 
+/// What a live call costs beside the work of the module, so that a loop of them ends as any other.
+const LIVE_CALL_FUEL: u64 = 1_000;
+
+fn register_live_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::Error> {
+    // The length of the answer, which `live_result` then gives, or -1 for an error, whose text
+    // `live_result` gives as well. The arguments are values one after another, as `LiveValue`
+    // writes them.
+    linker.func_wrap(
+        HOST_MODULE,
+        "live_call",
+        |mut caller: Caller<'_, HostCallState>,
+         name: i32,
+         name_len: i32,
+         args: i32,
+         args_len: i32|
+         -> Result<i32, wasmi::Error> {
+            let fuel = caller.get_fuel()?;
+            if fuel < LIVE_CALL_FUEL {
+                return Err(TrapCode::OutOfFuel.into());
+            }
+            caller.set_fuel(fuel - LIVE_CALL_FUEL)?;
+            let bytes = read_guest_bytes(&caller, args, args_len, MAX_HOST_STR_BYTES);
+            let args = bytes.and_then(|bytes| LiveValue::decode_all(&bytes));
+            let (Some(name), Some(args)) = (read_guest_str(&caller, name, name_len), args) else {
+                let error = LiveError::value("the name or the arguments cannot be read");
+                return Ok(caller.data_mut().answer(Err(error)));
+            };
+            if !caller.data().live {
+                return Ok(caller.data_mut().call_later(name, args));
+            }
+            Err(wasmi::Error::host(LiveCall { name, args }))
+        },
+    )?;
+    linker.func_wrap(
+        HOST_MODULE,
+        "live_result",
+        |mut caller: Caller<'_, HostCallState>, out: i32, cap: i32| -> i32 {
+            let bytes = std::mem::take(&mut caller.data_mut().live_result);
+            write_guest_bytes(&mut caller, out, cap, &bytes)
+        },
+    )?;
+    linker.func_wrap(
+        HOST_MODULE,
+        "precache_model",
+        |mut caller: Caller<'_, HostCallState>, ptr: i32, len: i32| -> i32 {
+            let name = read_guest_str(&caller, ptr, len);
+            caller.data_mut().want_file(name.map(PluginFile::Model))
+        },
+    )?;
+    linker.func_wrap(
+        HOST_MODULE,
+        "precache_generic",
+        |mut caller: Caller<'_, HostCallState>, ptr: i32, len: i32| -> i32 {
+            let name = read_guest_str(&caller, ptr, len);
+            caller.data_mut().want_file(name.map(PluginFile::Generic))
+        },
+    )?;
+    Ok(())
+}
+
 fn register_host_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::Error> {
+    register_live_natives(linker)?;
     register_v1_natives(linker)?;
     register_v2_player_and_weapon_natives(linker)?;
     register_v2_vfx_and_ui_natives(linker)?;
@@ -758,10 +926,7 @@ fn register_v1_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::
             let Some(classname) = read_guest_str(&caller, cls_ptr, cls_len) else {
                 return -1;
             };
-            caller
-                .data_mut()
-                .ops
-                .push(EngineOp::CreateEntity { classname });
+            caller.data_mut().ask(EngineOp::CreateEntity { classname });
             0
         },
     )?;
@@ -776,7 +941,7 @@ fn register_v1_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::
             let Ok(index) = u16::try_from(idx) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::RemoveEntity { index });
+            caller.data_mut().ask(EngineOp::RemoveEntity { index });
             0
         },
     )?;
@@ -805,10 +970,7 @@ fn register_v1_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::
             let Ok(index) = u16::try_from(idx) else {
                 return -1;
             };
-            caller
-                .data_mut()
-                .ops
-                .push(EngineOp::SetHealth { index, health });
+            caller.data_mut().ask(EngineOp::SetHealth { index, health });
             0
         },
     )?;
@@ -870,7 +1032,7 @@ fn register_v1_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::
             let Ok(index) = u16::try_from(idx) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::SetAngles {
+            caller.data_mut().ask(EngineOp::SetAngles {
                 index,
                 angles: [x, y, z],
             });
@@ -892,7 +1054,7 @@ fn register_v1_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::
             let Ok(index) = u16::try_from(idx) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::SetOrigin {
+            caller.data_mut().ask(EngineOp::SetOrigin {
                 index,
                 origin: [x, y, z],
             });
@@ -932,7 +1094,7 @@ fn register_v1_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::
             let Ok(index) = u16::try_from(idx) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::SetVelocity {
+            caller.data_mut().ask(EngineOp::SetVelocity {
                 index,
                 velocity: [x, y, z],
             });
@@ -964,7 +1126,7 @@ fn register_v1_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::
             let Ok(index) = u16::try_from(idx) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::SetFlags {
+            caller.data_mut().ask(EngineOp::SetFlags {
                 index,
                 flags: flags as u32,
             });
@@ -1046,7 +1208,7 @@ fn register_v1_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::
             let Some(reason) = read_guest_str(&caller, ptr, len) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::Kick {
+            caller.data_mut().ask(EngineOp::Kick {
                 slot: slot_u8,
                 reason,
             });
@@ -1068,7 +1230,7 @@ fn register_v1_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::
             let Some(text) = read_guest_str(&caller, ptr, len) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::PrintClient {
+            caller.data_mut().ask(EngineOp::PrintClient {
                 slot: slot_u8,
                 text,
             });
@@ -1086,7 +1248,7 @@ fn register_v1_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::
             let Some(text) = read_guest_str(&caller, ptr, len) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::PrintAll { text });
+            caller.data_mut().ask(EngineOp::PrintAll { text });
             0
         },
     )?;
@@ -1106,8 +1268,7 @@ fn register_v1_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::
             };
             caller
                 .data_mut()
-                .ops
-                .push(EngineOp::CenterPrint { slot: target, text });
+                .ask(EngineOp::CenterPrint { slot: target, text });
             0
         },
     )?;
@@ -1127,8 +1288,7 @@ fn register_v1_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::
             };
             caller
                 .data_mut()
-                .ops
-                .push(EngineOp::SayText { slot: target, text });
+                .ask(EngineOp::SayText { slot: target, text });
             0
         },
     )?;
@@ -1156,7 +1316,7 @@ fn register_v1_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::
             else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::SendCustomUserMsg {
+            caller.data_mut().ask(EngineOp::SendCustomUserMsg {
                 slot: target,
                 name,
                 data,
@@ -1196,7 +1356,7 @@ fn register_v1_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::
             let Some(name) = read_guest_str(&caller, ptr, len) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::SetCvar {
+            caller.data_mut().ask(EngineOp::SetCvar {
                 name,
                 value: val.to_string(),
             });
@@ -1244,10 +1404,7 @@ fn register_v1_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::
             let Some(value) = read_guest_str(&caller, val_ptr, val_len) else {
                 return -1;
             };
-            caller
-                .data_mut()
-                .ops
-                .push(EngineOp::SetCvar { name, value });
+            caller.data_mut().ask(EngineOp::SetCvar { name, value });
             0
         },
     )?;
@@ -1263,10 +1420,7 @@ fn register_v1_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::
             let Some(name) = read_guest_str(&caller, ptr, len) else {
                 return -1;
             };
-            caller
-                .data_mut()
-                .ops
-                .push(EngineOp::RegisterCommand { name });
+            caller.data_mut().ask(EngineOp::RegisterCommand { name });
             0
         },
     )?;
@@ -1281,7 +1435,7 @@ fn register_v1_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::
             let Some(line) = read_guest_str(&caller, ptr, len) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::ServerExec { line });
+            caller.data_mut().ask(EngineOp::ServerExec { line });
             0
         },
     )?;
@@ -1296,7 +1450,7 @@ fn register_v1_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::
             let Some(map) = read_guest_str(&caller, ptr, len) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::ChangeLevel { map });
+            caller.data_mut().ask(EngineOp::ChangeLevel { map });
             0
         },
     )?;
@@ -1321,7 +1475,7 @@ fn register_v1_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::
             let Some(text) = read_guest_str(&caller, ptr, len) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::ShowMenu {
+            caller.data_mut().ask(EngineOp::ShowMenu {
                 slot: slot_u8,
                 keys: keys as u16,
                 time_sec: time_sec.clamp(-1, 127) as i8,
@@ -1493,10 +1647,7 @@ fn register_v1_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::
             let Some(sample) = read_guest_str(&caller, ptr, len) else {
                 return -1;
             };
-            caller
-                .data_mut()
-                .ops
-                .push(EngineOp::PrecacheSound { sample });
+            caller.data_mut().ask(EngineOp::PrecacheSound { sample });
             0
         },
     )?;
@@ -1523,7 +1674,7 @@ fn register_v1_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::
             let Some(sample) = read_guest_str(&caller, ptr, len) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::EmitSound {
+            caller.data_mut().ask(EngineOp::EmitSound {
                 ent_index,
                 channel: ch,
                 sample,
@@ -1722,7 +1873,7 @@ fn register_v1_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::
             let Some(line) = read_guest_str(&caller, ptr, len) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::ClientExec { line });
+            caller.data_mut().ask(EngineOp::ClientExec { line });
             0
         },
     )?;
@@ -1759,8 +1910,7 @@ fn register_v2_player_and_weapon_natives(
             };
             caller
                 .data_mut()
-                .ops
-                .push(EngineOp::SetPlayerHealth { slot, health });
+                .ask(EngineOp::SetPlayerHealth { slot, health });
             0
         },
     )?;
@@ -1777,8 +1927,7 @@ fn register_v2_player_and_weapon_natives(
             };
             caller
                 .data_mut()
-                .ops
-                .push(EngineOp::SetPlayerMaxHealth { slot, max_health });
+                .ask(EngineOp::SetPlayerMaxHealth { slot, max_health });
             0
         },
     )?;
@@ -1821,7 +1970,7 @@ fn register_v2_player_and_weapon_natives(
             let Ok(slot) = u8::try_from(slot) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::SetPlayerArmor {
+            caller.data_mut().ask(EngineOp::SetPlayerArmor {
                 slot,
                 armor,
                 kind: ArmorKind::from_i32(kind),
@@ -1854,7 +2003,7 @@ fn register_v2_player_and_weapon_natives(
             let Ok(slot) = u8::try_from(slot) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::SetPlayerMoney {
+            caller.data_mut().ask(EngineOp::SetPlayerMoney {
                 slot,
                 amount,
                 flash: flash != 0,
@@ -1873,7 +2022,7 @@ fn register_v2_player_and_weapon_natives(
             let Ok(slot) = u8::try_from(slot) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::AddPlayerMoney {
+            caller.data_mut().ask(EngineOp::AddPlayerMoney {
                 slot,
                 delta,
                 flash: flash != 0,
@@ -1920,7 +2069,7 @@ fn register_v2_player_and_weapon_natives(
             let Ok(slot) = u8::try_from(slot) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::SetPlayerScore {
+            caller.data_mut().ask(EngineOp::SetPlayerScore {
                 slot,
                 frags,
                 deaths,
@@ -1954,7 +2103,7 @@ fn register_v2_player_and_weapon_natives(
                 return -1;
             };
             let cls = (model_class >= 0).then(|| model_class.min(255) as u8);
-            caller.data_mut().ops.push(EngineOp::SetPlayerTeam {
+            caller.data_mut().ask(EngineOp::SetPlayerTeam {
                 slot,
                 team: TeamKind::from_i32(team),
                 model_class: cls,
@@ -1976,6 +2125,17 @@ fn register_v2_player_and_weapon_natives(
 
     linker.func_wrap(
         HOST_MODULE,
+        "player_is_bot",
+        |caller: Caller<'_, HostCallState>, slot: i32| -> i32 {
+            u8::try_from(slot)
+                .ok()
+                .and_then(|s| caller.data().snapshot.client(s))
+                .map_or(0, |c| i32::from(c.is_bot))
+        },
+    )?;
+
+    linker.func_wrap(
+        HOST_MODULE,
         "player_respawn",
         |mut caller: Caller<'_, HostCallState>, slot: i32| -> i32 {
             if !caller.data().has_perm(Permission::Entities) {
@@ -1984,7 +2144,7 @@ fn register_v2_player_and_weapon_natives(
             let Ok(slot) = u8::try_from(slot) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::RespawnPlayer { slot });
+            caller.data_mut().ask(EngineOp::RespawnPlayer { slot });
             0
         },
     )?;
@@ -1999,7 +2159,7 @@ fn register_v2_player_and_weapon_natives(
             let Ok(slot) = u8::try_from(slot) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::SlapPlayer {
+            caller.data_mut().ask(EngineOp::SlapPlayer {
                 slot,
                 power: power.max(0),
                 random_dir: random_dir != 0,
@@ -2018,7 +2178,7 @@ fn register_v2_player_and_weapon_natives(
             let Ok(slot) = u8::try_from(slot) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::SlayPlayer {
+            caller.data_mut().ask(EngineOp::SlayPlayer {
                 slot,
                 preserve_frags: preserve_frags != 0,
             });
@@ -2045,7 +2205,7 @@ fn register_v2_player_and_weapon_natives(
             let Ok(attacker) = opt_slot(attacker) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::DamagePlayer {
+            caller.data_mut().ask(EngineOp::DamagePlayer {
                 victim,
                 attacker,
                 damage,
@@ -2065,7 +2225,7 @@ fn register_v2_player_and_weapon_natives(
             let Ok(slot) = u8::try_from(slot) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::SetPlayerGodmode {
+            caller.data_mut().ask(EngineOp::SetPlayerGodmode {
                 slot,
                 enabled: enabled != 0,
             });
@@ -2083,7 +2243,7 @@ fn register_v2_player_and_weapon_natives(
             let Ok(slot) = u8::try_from(slot) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::SetPlayerNoclip {
+            caller.data_mut().ask(EngineOp::SetPlayerNoclip {
                 slot,
                 enabled: enabled != 0,
             });
@@ -2103,8 +2263,7 @@ fn register_v2_player_and_weapon_natives(
             };
             caller
                 .data_mut()
-                .ops
-                .push(EngineOp::SetPlayerMaxspeed { slot, maxspeed });
+                .ask(EngineOp::SetPlayerMaxspeed { slot, maxspeed });
             0
         },
     )?;
@@ -2121,8 +2280,7 @@ fn register_v2_player_and_weapon_natives(
             };
             caller
                 .data_mut()
-                .ops
-                .push(EngineOp::SetPlayerGravity { slot, gravity });
+                .ask(EngineOp::SetPlayerGravity { slot, gravity });
             0
         },
     )?;
@@ -2137,7 +2295,7 @@ fn register_v2_player_and_weapon_natives(
             let Ok(slot) = u8::try_from(slot) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::SetPlayerFootsteps {
+            caller.data_mut().ask(EngineOp::SetPlayerFootsteps {
                 slot,
                 silent: silent != 0,
             });
@@ -2161,7 +2319,7 @@ fn register_v2_player_and_weapon_natives(
             let Ok(slot) = u8::try_from(slot) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::SetPlayerRendering {
+            caller.data_mut().ask(EngineOp::SetPlayerRendering {
                 slot,
                 fx: fx.clamp(0, 255) as u8,
                 rgb: rgb_u24(rgb_packed),
@@ -2187,8 +2345,7 @@ fn register_v2_player_and_weapon_natives(
             };
             caller
                 .data_mut()
-                .ops
-                .push(EngineOp::SetPlayerModel { slot, model });
+                .ask(EngineOp::SetPlayerModel { slot, model });
             0
         },
     )?;
@@ -2203,10 +2360,7 @@ fn register_v2_player_and_weapon_natives(
             let Ok(slot) = u8::try_from(slot) else {
                 return -1;
             };
-            caller
-                .data_mut()
-                .ops
-                .push(EngineOp::ResetPlayerModel { slot });
+            caller.data_mut().ask(EngineOp::ResetPlayerModel { slot });
             0
         },
     )?;
@@ -2297,10 +2451,7 @@ fn register_v2_player_and_weapon_natives(
             let Some(item) = read_guest_str(&caller, ptr, len) else {
                 return -1;
             };
-            caller
-                .data_mut()
-                .ops
-                .push(EngineOp::GiveItem { slot, item });
+            caller.data_mut().ask(EngineOp::GiveItem { slot, item });
             0
         },
     )?;
@@ -2315,10 +2466,7 @@ fn register_v2_player_and_weapon_natives(
             let Ok(slot) = u8::try_from(slot) else {
                 return -1;
             };
-            caller
-                .data_mut()
-                .ops
-                .push(EngineOp::StripUserWeapons { slot });
+            caller.data_mut().ask(EngineOp::StripUserWeapons { slot });
             0
         },
     )?;
@@ -2358,7 +2506,7 @@ fn register_v2_player_and_weapon_natives(
                 return -1;
             };
             let wid = u8::try_from(weapon_id.max(0)).unwrap_or(0);
-            caller.data_mut().ops.push(EngineOp::SetWeaponClip {
+            caller.data_mut().ask(EngineOp::SetWeaponClip {
                 slot,
                 weapon_id: wid,
                 clip: clip.max(0),
@@ -2402,7 +2550,7 @@ fn register_v2_player_and_weapon_natives(
                 return -1;
             };
             let wid = u8::try_from(weapon_id.max(0)).unwrap_or(0);
-            caller.data_mut().ops.push(EngineOp::SetUserBpAmmo {
+            caller.data_mut().ask(EngineOp::SetUserBpAmmo {
                 slot,
                 weapon_id: wid,
                 amount: amount.max(0),
@@ -2421,7 +2569,7 @@ fn register_v2_player_and_weapon_natives(
             let Ok(slot) = u8::try_from(slot) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::SetUserDefuser {
+            caller.data_mut().ask(EngineOp::SetUserDefuser {
                 slot,
                 has: has != 0,
             });
@@ -2439,7 +2587,7 @@ fn register_v2_player_and_weapon_natives(
             let Ok(slot) = u8::try_from(slot) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::SetUserNvg {
+            caller.data_mut().ask(EngineOp::SetUserNvg {
                 slot,
                 has: has != 0,
             });
@@ -2460,10 +2608,7 @@ fn register_v2_player_and_weapon_natives(
             let Ok(inv_slot) = u8::try_from(inv_slot) else {
                 return -1;
             };
-            caller
-                .data_mut()
-                .ops
-                .push(EngineOp::DropSlot { slot, inv_slot });
+            caller.data_mut().ask(EngineOp::DropSlot { slot, inv_slot });
             0
         },
     )?;
@@ -2484,10 +2629,7 @@ fn register_v2_player_and_weapon_natives(
             let Some(spec) = parse_custom_weapon_spec(&raw) else {
                 return -1;
             };
-            caller
-                .data_mut()
-                .ops
-                .push(EngineOp::RegisterCustomWeapon(spec));
+            caller.data_mut().ask(EngineOp::RegisterCustomWeapon(spec));
             0
         },
     )?;
@@ -2509,8 +2651,7 @@ fn register_v2_player_and_weapon_natives(
             };
             caller
                 .data_mut()
-                .ops
-                .push(EngineOp::GiveCustomWeapon { slot, id_name });
+                .ask(EngineOp::GiveCustomWeapon { slot, id_name });
             0
         },
     )?;
@@ -2546,8 +2687,7 @@ fn register_v2_vfx_and_ui_natives(linker: &mut Linker<HostCallState>) -> Result<
             };
             caller
                 .data_mut()
-                .ops
-                .push(EngineOp::EmitVfx(VfxOp::ShockwaveRing {
+                .ask(EngineOp::EmitVfx(VfxOp::ShockwaveRing {
                     origin: [x, y, z],
                     radius,
                     rgba: rgba_u32(rgba),
@@ -2588,18 +2728,15 @@ fn register_v2_vfx_and_ui_natives(linker: &mut Linker<HostCallState>) -> Result<
             let Ok(target) = opt_slot(slot) else {
                 return -1;
             };
-            caller
-                .data_mut()
-                .ops
-                .push(EngineOp::EmitVfx(VfxOp::LaserBeam {
-                    start: [x1, y1, z1],
-                    end: [x2, y2, z2],
-                    rgba: rgba_u32(rgba),
-                    life_decisec: life.clamp(1, 255) as u8,
-                    width: width.clamp(1, 255) as u8,
-                    noise: noise.clamp(0, 255) as u8,
-                    slot: target,
-                }));
+            caller.data_mut().ask(EngineOp::EmitVfx(VfxOp::LaserBeam {
+                start: [x1, y1, z1],
+                end: [x2, y2, z2],
+                rgba: rgba_u32(rgba),
+                life_decisec: life.clamp(1, 255) as u8,
+                width: width.clamp(1, 255) as u8,
+                noise: noise.clamp(0, 255) as u8,
+                slot: target,
+            }));
             0
         },
     )?;
@@ -2623,16 +2760,13 @@ fn register_v2_vfx_and_ui_natives(linker: &mut Linker<HostCallState>) -> Result<
             let Ok(target) = opt_slot(slot) else {
                 return -1;
             };
-            caller
-                .data_mut()
-                .ops
-                .push(EngineOp::EmitVfx(VfxOp::FollowTrail {
-                    ent_index,
-                    rgba: rgba_u32(rgba),
-                    life_decisec: life.clamp(1, 255) as u8,
-                    width: width.clamp(1, 255) as u8,
-                    slot: target,
-                }));
+            caller.data_mut().ask(EngineOp::EmitVfx(VfxOp::FollowTrail {
+                ent_index,
+                rgba: rgba_u32(rgba),
+                life_decisec: life.clamp(1, 255) as u8,
+                width: width.clamp(1, 255) as u8,
+                slot: target,
+            }));
             0
         },
     )?;
@@ -2650,13 +2784,10 @@ fn register_v2_vfx_and_ui_natives(linker: &mut Linker<HostCallState>) -> Result<
             let Ok(target) = opt_slot(slot) else {
                 return -1;
             };
-            caller
-                .data_mut()
-                .ops
-                .push(EngineOp::EmitVfx(VfxOp::KillBeam {
-                    ent_index,
-                    slot: target,
-                }));
+            caller.data_mut().ask(EngineOp::EmitVfx(VfxOp::KillBeam {
+                ent_index,
+                slot: target,
+            }));
             0
         },
     )?;
@@ -2684,17 +2815,14 @@ fn register_v2_vfx_and_ui_natives(linker: &mut Linker<HostCallState>) -> Result<
             let Ok(target) = opt_slot(slot) else {
                 return -1;
             };
-            caller
-                .data_mut()
-                .ops
-                .push(EngineOp::EmitVfx(VfxOp::AuraLight {
-                    origin: [x, y, z],
-                    radius: radius.clamp(1, 255) as u8,
-                    rgb: rgb_u24(rgb),
-                    life_decisec: life.clamp(1, 255) as u8,
-                    decay: decay.clamp(0, 255) as u8,
-                    slot: target,
-                }));
+            caller.data_mut().ask(EngineOp::EmitVfx(VfxOp::AuraLight {
+                origin: [x, y, z],
+                radius: radius.clamp(1, 255) as u8,
+                rgb: rgb_u24(rgb),
+                life_decisec: life.clamp(1, 255) as u8,
+                decay: decay.clamp(0, 255) as u8,
+                slot: target,
+            }));
             0
         },
     )?;
@@ -2713,7 +2841,7 @@ fn register_v2_vfx_and_ui_natives(linker: &mut Linker<HostCallState>) -> Result<
             let Ok(target) = opt_slot(slot) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::EmitVfx(VfxOp::Sparks {
+            caller.data_mut().ask(EngineOp::EmitVfx(VfxOp::Sparks {
                 origin: [x, y, z],
                 slot: target,
             }));
@@ -2743,16 +2871,13 @@ fn register_v2_vfx_and_ui_natives(linker: &mut Linker<HostCallState>) -> Result<
             let Ok(target) = opt_slot(slot) else {
                 return -1;
             };
-            caller
-                .data_mut()
-                .ops
-                .push(EngineOp::EmitVfx(VfxOp::Implosion {
-                    origin: [x, y, z],
-                    radius: radius.clamp(1, 255) as u8,
-                    count: count.clamp(1, 255) as u8,
-                    life_decisec: life.clamp(1, 255) as u8,
-                    slot: target,
-                }));
+            caller.data_mut().ask(EngineOp::EmitVfx(VfxOp::Implosion {
+                origin: [x, y, z],
+                radius: radius.clamp(1, 255) as u8,
+                count: count.clamp(1, 255) as u8,
+                life_decisec: life.clamp(1, 255) as u8,
+                slot: target,
+            }));
             0
         },
     )?;
@@ -2773,8 +2898,7 @@ fn register_v2_vfx_and_ui_natives(linker: &mut Linker<HostCallState>) -> Result<
             };
             caller
                 .data_mut()
-                .ops
-                .push(EngineOp::EmitVfx(VfxOp::TeleportSplash {
+                .ask(EngineOp::EmitVfx(VfxOp::TeleportSplash {
                     origin: [x, y, z],
                     slot: target,
                 }));
@@ -2796,13 +2920,10 @@ fn register_v2_vfx_and_ui_natives(linker: &mut Linker<HostCallState>) -> Result<
             let Ok(target) = opt_slot(slot) else {
                 return -1;
             };
-            caller
-                .data_mut()
-                .ops
-                .push(EngineOp::EmitVfx(VfxOp::LavaSplash {
-                    origin: [x, y, z],
-                    slot: target,
-                }));
+            caller.data_mut().ask(EngineOp::EmitVfx(VfxOp::LavaSplash {
+                origin: [x, y, z],
+                slot: target,
+            }));
             0
         },
     )?;
@@ -2828,15 +2949,12 @@ fn register_v2_vfx_and_ui_natives(linker: &mut Linker<HostCallState>) -> Result<
             let Ok(target) = opt_slot(slot) else {
                 return -1;
             };
-            caller
-                .data_mut()
-                .ops
-                .push(EngineOp::EmitVfx(VfxOp::Explosion {
-                    origin: [x, y, z],
-                    scale: scale.clamp(1, 255) as u8,
-                    flags: flags.clamp(0, 255) as u8,
-                    slot: target,
-                }));
+            caller.data_mut().ask(EngineOp::EmitVfx(VfxOp::Explosion {
+                origin: [x, y, z],
+                scale: scale.clamp(1, 255) as u8,
+                flags: flags.clamp(0, 255) as u8,
+                slot: target,
+            }));
             0
         },
     )?;
@@ -2868,16 +2986,13 @@ fn register_v2_vfx_and_ui_natives(linker: &mut Linker<HostCallState>) -> Result<
             let Ok(target) = opt_slot(slot) else {
                 return -1;
             };
-            caller
-                .data_mut()
-                .ops
-                .push(EngineOp::EmitVfx(VfxOp::BloodStream {
-                    origin: [x, y, z],
-                    dir: [dx, dy, dz],
-                    color: color.clamp(0, 255) as u8,
-                    speed: speed.clamp(0, 255) as u8,
-                    slot: target,
-                }));
+            caller.data_mut().ask(EngineOp::EmitVfx(VfxOp::BloodStream {
+                origin: [x, y, z],
+                dir: [dx, dy, dz],
+                color: color.clamp(0, 255) as u8,
+                speed: speed.clamp(0, 255) as u8,
+                slot: target,
+            }));
             0
         },
     )?;
@@ -2906,14 +3021,11 @@ fn register_v2_vfx_and_ui_natives(linker: &mut Linker<HostCallState>) -> Result<
             let Some(decal_name) = read_guest_str(&caller, name_ptr, name_len) else {
                 return -1;
             };
-            caller
-                .data_mut()
-                .ops
-                .push(EngineOp::EmitVfx(VfxOp::WorldDecal {
-                    origin: [x, y, z],
-                    decal_name,
-                    slot: target,
-                }));
+            caller.data_mut().ask(EngineOp::EmitVfx(VfxOp::WorldDecal {
+                origin: [x, y, z],
+                decal_name,
+                slot: target,
+            }));
             0
         },
     )?;
@@ -3088,8 +3200,7 @@ fn register_v2_vfx_and_ui_natives(linker: &mut Linker<HostCallState>) -> Result<
             };
             caller
                 .data_mut()
-                .ops
-                .push(EngineOp::MenuDisplay(MenuDisplaySpec {
+                .ask(EngineOp::MenuDisplay(MenuDisplaySpec {
                     slot,
                     menu_id: id,
                     page: page.max(0).min(i32::from(u16::MAX)) as u16,
@@ -3154,23 +3265,20 @@ fn register_v2_vfx_and_ui_natives(linker: &mut Linker<HostCallState>) -> Result<
             };
             let channel = (channel_effect & 0xFF) as u8;
             let effect = ((channel_effect >> 8) & 0xFF) as u8;
-            caller
-                .data_mut()
-                .ops
-                .push(EngineOp::HudMessage(HudMessageSpec {
-                    slot: target,
-                    channel,
-                    x,
-                    y,
-                    rgba1: rgba_u32(rgba1),
-                    rgba2: rgba_u32(rgba2),
-                    effect,
-                    fadein: fadein.max(0.0),
-                    hold: hold.max(0.0),
-                    fadeout: fadeout.max(0.0),
-                    fxtime: fxtime.max(0.0),
-                    text,
-                }));
+            caller.data_mut().ask(EngineOp::HudMessage(HudMessageSpec {
+                slot: target,
+                channel,
+                x,
+                y,
+                rgba1: rgba_u32(rgba1),
+                rgba2: rgba_u32(rgba2),
+                effect,
+                fadein: fadein.max(0.0),
+                hold: hold.max(0.0),
+                fadeout: fadeout.max(0.0),
+                fxtime: fxtime.max(0.0),
+                text,
+            }));
             0
         },
     )?;
@@ -3209,8 +3317,7 @@ fn register_v2_vfx_and_ui_natives(linker: &mut Linker<HostCallState>) -> Result<
             let effect = (((rgb_effect as u32) >> 24) & 0xFF) as u8;
             caller
                 .data_mut()
-                .ops
-                .push(EngineOp::DhudMessage(DhudMessageSpec {
+                .ask(EngineOp::DhudMessage(DhudMessageSpec {
                     slot: target,
                     x,
                     y,
@@ -3250,8 +3357,7 @@ fn register_v2_vfx_and_ui_natives(linker: &mut Linker<HostCallState>) -> Result<
             };
             caller
                 .data_mut()
-                .ops
-                .push(EngineOp::ShowMotd(ShowMotdSpec { slot, title, body }));
+                .ask(EngineOp::ShowMotd(ShowMotdSpec { slot, title, body }));
             0
         },
     )?;
@@ -3275,16 +3381,13 @@ fn register_v2_vfx_and_ui_natives(linker: &mut Linker<HostCallState>) -> Result<
             let Ok(target) = opt_slot(slot) else {
                 return -1;
             };
-            caller
-                .data_mut()
-                .ops
-                .push(EngineOp::ScreenFade(ScreenFadeSpec {
-                    slot: target,
-                    duration_sec: duration_sec.max(0.0),
-                    hold_sec: hold_sec.max(0.0),
-                    flags: flags.clamp(0, i32::from(u16::MAX)) as u16,
-                    rgba: rgba_u32(rgba),
-                }));
+            caller.data_mut().ask(EngineOp::ScreenFade(ScreenFadeSpec {
+                slot: target,
+                duration_sec: duration_sec.max(0.0),
+                hold_sec: hold_sec.max(0.0),
+                flags: flags.clamp(0, i32::from(u16::MAX)) as u16,
+                rgba: rgba_u32(rgba),
+            }));
             0
         },
     )?;
@@ -3310,8 +3413,7 @@ fn register_v2_vfx_and_ui_natives(linker: &mut Linker<HostCallState>) -> Result<
             };
             caller
                 .data_mut()
-                .ops
-                .push(EngineOp::ScreenShake(ScreenShakeSpec {
+                .ask(EngineOp::ScreenShake(ScreenShakeSpec {
                     slot: target,
                     amplitude: amplitude.max(0.0),
                     duration_sec: duration_sec.max(0.0),
@@ -3342,7 +3444,7 @@ fn register_v2_vfx_and_ui_natives(linker: &mut Linker<HostCallState>) -> Result<
             let Some(text) = read_guest_str(&caller, ptr, len) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::PlainHud(PlainHudSpec {
+            caller.data_mut().ask(EngineOp::PlainHud(PlainHudSpec {
                 slot,
                 channel: channel as u8,
                 x,
@@ -3364,7 +3466,7 @@ fn register_v2_vfx_and_ui_natives(linker: &mut Linker<HostCallState>) -> Result<
             let Ok(slot) = u8::try_from(slot) else {
                 return -1;
             };
-            caller.data_mut().ops.push(EngineOp::BarTime(BarTimeSpec {
+            caller.data_mut().ask(EngineOp::BarTime(BarTimeSpec {
                 slot,
                 seconds: seconds.clamp(0, i32::from(u16::MAX)) as u16,
             }));
@@ -3636,8 +3738,7 @@ fn register_v2_platform_natives(linker: &mut Linker<HostCallState>) -> Result<()
             };
             caller
                 .data_mut()
-                .ops
-                .push(EngineOp::RpcEmitEvent(RpcEmitEventSpec {
+                .ask(EngineOp::RpcEmitEvent(RpcEmitEventSpec {
                     event_name,
                     payload_json: payload_json.clone(),
                     args: vec![RpcValue::Str(payload_json)],
@@ -3876,8 +3977,7 @@ fn register_v2_platform_natives(linker: &mut Linker<HostCallState>) -> Result<()
             }
             caller
                 .data_mut()
-                .ops
-                .push(EngineOp::HttpPostJson(HttpPostJsonSpec {
+                .ask(EngineOp::HttpPostJson(HttpPostJsonSpec {
                     url,
                     body,
                     callback_id: cb_id,

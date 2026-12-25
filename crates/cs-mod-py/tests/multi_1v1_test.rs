@@ -63,6 +63,7 @@ fn load_multi_1v1(services: SharedPlatformServices) -> (PyModInstance, BTreeMap<
             event: &ev,
             storage: &storage,
             fuel_budget: DEFAULT_FUEL_PER_FRAME,
+            live: None,
         })
         .expect("multi_1v1 init");
     apply_storage(&mut storage, &init.storage_writes);
@@ -97,6 +98,7 @@ fn make_arena_snapshot(players: &[(&str, &str, &str)]) -> (EngineSnapshot, Share
                 u16::from(slot) + 1,
                 EntitySnap {
                     index: u16::from(slot) + 1,
+                    serial: 0,
                     classname: "player".to_string(),
                     origin: [0.0, 0.0, 64.0],
                     velocity: [0.0; 3],
@@ -162,6 +164,7 @@ fn multi_1v1_syntax_manifest_fuel_and_hot_reload() {
                 event: &rs_ev,
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             },
         )
         .expect("round start within fuel budget");
@@ -205,6 +208,7 @@ fn multi_1v1_arena_pairing_isolation_and_winner_up_loser_down_promotion() {
                 event: &rs1,
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             },
         )
         .expect("round 1");
@@ -265,6 +269,7 @@ fn multi_1v1_arena_pairing_isolation_and_winner_up_loser_down_promotion() {
                 event: &cross_dmg,
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             },
         )
         .unwrap();
@@ -285,6 +290,7 @@ fn multi_1v1_arena_pairing_isolation_and_winner_up_loser_down_promotion() {
                 event: &same_dmg,
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             },
         )
         .unwrap();
@@ -305,6 +311,7 @@ fn multi_1v1_arena_pairing_isolation_and_winner_up_loser_down_promotion() {
                 event: &kill1,
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             },
         )
         .unwrap();
@@ -336,6 +343,7 @@ fn multi_1v1_arena_pairing_isolation_and_winner_up_loser_down_promotion() {
                 event: &kill2,
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             },
         )
         .unwrap();
@@ -363,6 +371,7 @@ fn multi_1v1_arena_pairing_isolation_and_winner_up_loser_down_promotion() {
                 event: &rs2,
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             },
         )
         .unwrap();
@@ -401,6 +410,7 @@ fn multi_1v1_guns_menu_resolves_rifle_pistol_and_awp_duels() {
                 event: &guns_say,
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             },
         )
         .unwrap();
@@ -441,6 +451,7 @@ fn multi_1v1_guns_menu_resolves_rifle_pistol_and_awp_duels() {
                         event: &ev,
                         storage,
                         fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                        live: None,
                     },
                 )
                 .unwrap();
@@ -458,6 +469,7 @@ fn multi_1v1_guns_menu_resolves_rifle_pistol_and_awp_duels() {
                 event: &ActiveEvent::default(),
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             },
         )
         .unwrap();
@@ -490,6 +502,7 @@ fn multi_1v1_guns_menu_resolves_rifle_pistol_and_awp_duels() {
                 event: &ActiveEvent::default(),
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             },
         )
         .unwrap();
@@ -525,6 +538,7 @@ fn multi_1v1_guns_menu_resolves_rifle_pistol_and_awp_duels() {
                 event: &ActiveEvent::default(),
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             },
         )
         .unwrap();
@@ -546,6 +560,7 @@ fn multi_1v1_guns_menu_resolves_rifle_pistol_and_awp_duels() {
                 event: &ActiveEvent::default(),
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             },
         )
         .unwrap();
@@ -578,6 +593,7 @@ fn multi_1v1_elo_leaderboard_top1v1_rank_and_server_host_load() {
                 event: &ActiveEvent::default(),
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             },
         )
         .unwrap();
@@ -601,6 +617,7 @@ fn multi_1v1_elo_leaderboard_top1v1_rank_and_server_host_load() {
                 event: &kill,
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             },
         )
         .unwrap();
@@ -620,6 +637,7 @@ fn multi_1v1_elo_leaderboard_top1v1_rank_and_server_host_load() {
                 },
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             },
         )
         .unwrap();
@@ -643,6 +661,7 @@ fn multi_1v1_elo_leaderboard_top1v1_rank_and_server_host_load() {
                 },
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             },
         )
         .unwrap();

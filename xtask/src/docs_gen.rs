@@ -5,7 +5,7 @@
 //! `cs-server --web-dir dist/web`.
 //!
 //! All reference content is introspected directly from live workspace sources:
-//! - Every [`cs_mod_api::HookId`] variant (52 hooks across GameDll, ReAPI Gameplay, EngineApi)
+//! - Every [`cs_mod_api::HookId`] variant (68 hooks across GameDll, ReAPI Gameplay, EngineApi)
 //! - Every [`cs_mod_api::Permission`] capability and [`cs_mod_api::AdminFlags`] RBAC flag
 //! - Python SDK classes, methods, and signatures from `sdk/python/cs16.pyi`
 //! - AMX Mod X native dispatches from `crates/cs-amxx/src/natives.rs` and
@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use cs_cvar::{CVarFlags, CVarRegistry};
 use cs_mod_api::{
-    ABI_VERSION, AdminFlags, DEFAULT_FUEL_PER_FRAME, DEFAULT_MEMORY_BYTES, HookId,
+    ABI_VERSION, AdminFlags, DEFAULT_FUEL_PER_FRAME, DEFAULT_MEMORY_BYTES, HookId, HookPhase,
     MAX_FUEL_PER_FRAME, MAX_MEMORY_CAP, Permission,
 };
 use cs_mod_host::amxx_import::STOCK_AMXX_PLUGINS;
@@ -271,7 +271,7 @@ pub(crate) fn render_top_navbar(active: &str, subtitle: &str, has_search: bool) 
         let _ = write!(nav_links, r#"<a class="{cls}" href="{href}">{label}</a>"#);
     }
     let search_btn = if has_search {
-        r#"<button type="button" class="vgui-btn search-trigger" id="btn-open-search" title="Search docs, 52 hooks, 110+ SDK APIs, 740+ CVars, CLI flags &amp; AMXX natives (Ctrl+K or /)">Search <kbd>Ctrl+K</kbd></button>"#
+        r#"<button type="button" class="vgui-btn search-trigger" id="btn-open-search" title="Search docs, 68 hooks, 110+ SDK APIs, 740+ CVars, CLI flags &amp; AMXX natives (Ctrl+K or /)">Search <kbd>Ctrl+K</kbd></button>"#
     } else {
         r#"<a class="vgui-btn search-trigger" href="../docs/#search" title="Open full Docs &amp; API search">Search Docs</a>"#
     };
@@ -319,7 +319,7 @@ pub(crate) fn render_docs_shell(
         (
             "hooks",
             "./hooks.html",
-            "Hooks Encyclopedia (52)",
+            "Hooks Encyclopedia (68)",
             "Pre/Post chains & overrides",
         ),
         (
@@ -479,7 +479,7 @@ pub(crate) fn render_docs_shell(
   <div class="search-backdrop hidden" id="search-modal" role="dialog" aria-modal="true" aria-label="Search documentation">
     <div class="search-dialog">
       <div class="search-header">
-        <input type="search" id="search-input" placeholder="Search guides, 52 hooks, 110+ APIs, 740+ CVars, CLI flags, AMXX natives..." autocomplete="off">
+        <input type="search" id="search-input" placeholder="Search guides, 68 hooks, 110+ APIs, 740+ CVars, CLI flags, AMXX natives..." autocomplete="off">
         <button type="button" class="vgui-btn" id="btn-close-search">Esc</button>
       </div>
       <div class="search-cats" id="search-cats">
@@ -541,7 +541,7 @@ pub(crate) fn render_single_code(lang: Lang, label: &str, code: &str) -> String 
 }
 
 // ===========================================================================
-// 1. Exhaustive Hook Introspection (`cs_mod_api::HookId` — all 52 variants)
+// 1. Exhaustive Hook Introspection (`cs_mod_api::HookId` — all 68 variants)
 // ===========================================================================
 
 struct HookDoc {
@@ -564,66 +564,65 @@ struct HookDoc {
     amxx_code: String,
 }
 
-const ALL_HOOK_IDS: [HookId; 52] = [
-    // GameDll (18)
-    HookId::ServerActivate,
-    HookId::ServerDeactivate,
-    HookId::SpawnEntity,
-    HookId::ClientConnect,
-    HookId::ClientPutInServer,
-    HookId::ClientDisconnect,
-    HookId::ClientCommand,
-    HookId::ClientUserinfoChanged,
-    HookId::RunUsercmd,
-    HookId::PostUsercmd,
-    HookId::StartFrame,
-    HookId::Think,
-    HookId::Touch,
-    HookId::Blocked,
-    HookId::UpdateClientData,
-    HookId::GetWeaponData,
-    HookId::ServerCommand,
-    HookId::AddToFullPack,
-    // Gameplay / ReAPI (26)
-    HookId::PlayerDeath,
-    HookId::RoundStart,
-    HookId::PlayerSpawn,
-    HookId::PlayerTakeDamage,
-    HookId::PlayerKilled,
-    HookId::PlayerPreThink,
-    HookId::PlayerPostThink,
-    HookId::PlayerJump,
-    HookId::PlayersShouldCollide,
-    HookId::CanBuyItem,
-    HookId::CanHavePlayerItem,
-    HookId::WeaponDeploy,
-    HookId::WeaponPrimaryAttack,
-    HookId::WeaponReload,
-    HookId::PlayerSay,
-    HookId::MenuSelect,
-    HookId::FreezeTimeEnd,
-    HookId::RoundEnd,
-    HookId::BombPlanting,
-    HookId::BombPlanted,
-    HookId::BombDefusing,
-    HookId::BombDefused,
-    HookId::BombExploded,
-    HookId::HostageTouched,
-    HookId::HostageRescued,
-    HookId::GrenadeThrow,
-    // EngineApi (8)
-    HookId::EngEmitSound,
-    HookId::EngSendUserMsg,
-    HookId::EngClientPrint,
-    HookId::EngCenterPrint,
-    HookId::EngCreateEntity,
-    HookId::EngRemoveEntity,
-    HookId::EngKick,
-    HookId::EngChangeLevel,
-];
-
+/// Every hook that the server calls; a number that is only taken has nothing to read about.
 fn collect_all_hooks() -> Vec<HookDoc> {
-    ALL_HOOK_IDS.iter().copied().map(describe_hook).collect()
+    let called = |h: &HookId| h.is_called(HookPhase::Pre) || h.is_called(HookPhase::Post);
+    HookId::ALL
+        .iter()
+        .copied()
+        .filter(called)
+        .map(describe_hook)
+        .collect()
+}
+
+/// What `describe_hook` says of a hook without examples of its own.
+type HookText = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    bool,
+    &'static str,
+    &'static str,
+    &'static str,
+    Vec<(&'static str, &'static str, &'static str)>,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+);
+
+fn plain_hook(
+    pascal: &'static str,
+    phases: &'static str,
+    amxx: &'static str,
+    summary: &'static str,
+    args: &[(&'static str, &'static str, &'static str)],
+    change: &'static str,
+) -> HookText {
+    (
+        pascal,
+        "Gameplay / ReAPI (v2)",
+        "gameplay",
+        phases,
+        phases != "Post",
+        "ActiveEvent",
+        amxx,
+        summary,
+        args.to_vec(),
+        change,
+        "pass",
+        "HookAction::Continue",
+        "return cs16::HookAction::Continue;",
+        "return cs16mod.Continue",
+        if amxx == "none" {
+            "// AMX Mod X has nothing like it."
+        } else {
+            "// The forward or the hook of the same meaning is named above."
+        },
+    )
 }
 
 fn describe_hook(hook: HookId) -> HookDoc {
@@ -1733,6 +1732,202 @@ fn describe_hook(hook: HookId) -> HookDoc {
             "cs16mod.VFX.FollowTrail(cs16mod.HookArgI32(2), cs16mod.Color{255, 64, 64, 220}, 14, 5, -1)\n    return cs16mod.Continue",
             "public grenade_throw(id, greindex, wId) { /* TE_BEAMFOLLOW */ }",
         ),
+        HookId::PlayerTraceAttack => plain_hook(
+            "PlayerTraceAttack",
+            "Pre / Post",
+            "Ham_TraceAttack",
+            "A bullet, a knife or anything else that is traced hits a player, before armour and hit group count.",
+            &[
+                ("arg_i32(0) / ev.victim", "u8 / Player", "Who is hit"),
+                (
+                    "arg_i32(1) / ev.attacker",
+                    "i32 / Player",
+                    "Who hits; -1 is nobody",
+                ),
+                ("arg_i32(2) / ev.hitgroup", "i32", "Hit group"),
+                ("arg_i32(4) / ev.damage_bits", "i32", "DMG_* bits"),
+                ("arg_f32(0) / ev.damage", "f32", "Damage"),
+                (
+                    "arg_f32(1..=3) / ev.direction",
+                    "vec3",
+                    "Direction of the hit",
+                ),
+            ],
+            "Return Supercede in Pre to let the hit pass, or Override with another damage.",
+        ),
+        HookId::PlayerDuck => plain_hook(
+            "PlayerDuck",
+            "Pre / Post",
+            "Ham_Player_Duck",
+            "Every command of a living player: how it ducks.",
+            &[("arg_i32(0) / ev.player", "u8 / Player", "Player slot")],
+            "Return Supercede in Pre to stop it.",
+        ),
+        HookId::PlayerResetMaxSpeed => plain_hook(
+            "PlayerResetMaxSpeed",
+            "Pre / Post",
+            "Ham_CS_Player_ResetMaxSpeed",
+            "The speed of a player is worked out again.",
+            &[("arg_i32(0) / ev.player", "u8 / Player", "Player slot")],
+            "Return Supercede in Pre to stop it.",
+        ),
+        HookId::PlayerRespawn => plain_hook(
+            "PlayerRespawn",
+            "Pre / Post",
+            "Ham_CS_RoundRespawn",
+            "A player is about to spawn for a new round.",
+            &[("arg_i32(0) / ev.player", "u8 / Player", "Player slot")],
+            "Return Supercede in Pre to stop it.",
+        ),
+        HookId::WeaponSecondaryAttack => plain_hook(
+            "WeaponSecondaryAttack",
+            "Pre / Post",
+            "Ham_Weapon_SecondaryAttack",
+            "The second attack of a weapon.",
+            &[
+                ("arg_i32(0) / ev.player", "u8 / Player", "Player slot"),
+                ("arg_i32(1) / ev.weapon_id", "u8", "Weapon id"),
+            ],
+            "Return Supercede in Pre to stop it.",
+        ),
+        HookId::WeaponIdle => plain_hook(
+            "WeaponIdle",
+            "Pre / Post",
+            "Ham_Weapon_WeaponIdle",
+            "A weapon has nothing to do.",
+            &[
+                ("arg_i32(0) / ev.player", "u8 / Player", "Player slot"),
+                ("arg_i32(1) / ev.weapon_id", "u8", "Weapon id"),
+            ],
+            "Return Supercede in Pre to stop it.",
+        ),
+        HookId::WeaponHolster => plain_hook(
+            "WeaponHolster",
+            "Pre / Post",
+            "Ham_Item_Holster",
+            "A weapon is put away.",
+            &[
+                ("arg_i32(0) / ev.player", "u8 / Player", "Player slot"),
+                ("arg_i32(1) / ev.weapon_id", "u8", "Weapon id"),
+            ],
+            "Return Supercede in Pre to stop it.",
+        ),
+        HookId::WeaponAnimation => plain_hook(
+            "WeaponAnimation",
+            "Pre / Post",
+            "Ham_CS_Weapon_SendWeaponAnim",
+            "A weapon shows an animation in the hands of its owner.",
+            &[
+                ("arg_i32(0) / ev.player", "u8 / Player", "Player slot"),
+                ("arg_i32(1) / ev.weapon_id", "u8", "Weapon id"),
+                ("arg_i32(2) / ev.anim", "i32", "Number of the animation"),
+                (
+                    "arg_i32(3) / ev.predicted",
+                    "bool",
+                    "The client may show it by itself",
+                ),
+            ],
+            "Return Supercede in Pre to stop it.",
+        ),
+        HookId::BuyAttempt => plain_hook(
+            "BuyAttempt",
+            "Pre",
+            "CS_OnBuyAttempt",
+            "A living player asks for an item, before anything is checked.",
+            &[
+                ("arg_i32(0) / ev.player", "u8 / Player", "Player slot"),
+                ("arg_i32(1) / ev.item_id", "i32", "Item id"),
+            ],
+            "Return Supercede in Pre to stop it.",
+        ),
+        HookId::RoundEndCheck => plain_hook(
+            "RoundEndCheck",
+            "Pre",
+            "none",
+            "The game looks whether a team has won the round. The end of the round time is apart from it.",
+            &[],
+            "Return Supercede to let the round go on.",
+        ),
+        HookId::TeamChange => plain_hook(
+            "TeamChange",
+            "Post",
+            "none",
+            "A player is in another team.",
+            &[
+                ("arg_i32(0) / ev.player", "u8 / Player", "Player slot"),
+                ("arg_i32(1) / ev.old_team", "i32", "Team before"),
+                ("arg_i32(2) / ev.team", "i32", "Team now"),
+            ],
+            "Observation hook.",
+        ),
+        HookId::SpawnPoint => plain_hook(
+            "SpawnPoint",
+            "Pre",
+            "none",
+            "The game chooses where a player spawns.",
+            &[
+                ("arg_i32(0) / ev.player", "u8 / Player", "Player slot"),
+                ("arg_i32(1) / ev.team", "i32", "Team of the player"),
+            ],
+            "Set ev.spot to an entity, or return Override with its index.",
+        ),
+        HookId::WeaponBoxDropped => plain_hook(
+            "WeaponBoxDropped",
+            "Post",
+            "none",
+            "A weapon lies on the ground in its box, which has its model.",
+            &[
+                ("arg_i32(0) / ev.entity", "u16 / Entity", "The box"),
+                (
+                    "arg_i32(1) / ev.player",
+                    "i32 / Player",
+                    "Owner; -1 is nobody",
+                ),
+                ("arg_i32(2) / ev.weapon_id", "u8", "Weapon id"),
+            ],
+            "The box may get another model.",
+        ),
+        HookId::ClientAuthorized => plain_hook(
+            "ClientAuthorized",
+            "Post",
+            "client_authorized",
+            "The Steam id of a player is known. Once for every player and map.",
+            &[
+                ("arg_i32(0) / ev.player", "u8 / Player", "Player slot"),
+                ("arg_str(0) / ev.authid", "str", "Steam id"),
+            ],
+            "Observation hook.",
+        ),
+        HookId::ClientCvarValue => plain_hook(
+            "ClientCvarValue",
+            "Post",
+            "query_client_cvar",
+            "A client answers what one of its cvars is.",
+            &[
+                ("arg_i32(0) / ev.player", "u8 / Player", "Player slot"),
+                ("arg_i32(1) / ev.request", "i32", "Number of the question"),
+                ("arg_str(0) / ev.cvar", "str", "Name"),
+                ("arg_str(1) / ev.value", "str", "Value"),
+            ],
+            "Observation hook.",
+        ),
+        HookId::CvarChanged => plain_hook(
+            "CvarChanged",
+            "Post",
+            "hook_cvar_change",
+            "A cvar of the server has another value than in the last frame. Passwords are left out.",
+            &[
+                ("arg_str(0) / ev.cvar", "str", "Name"),
+                ("arg_str(1) / ev.old", "str", "Value before"),
+                ("arg_str(2) / ev.new", "str", "Value now"),
+            ],
+            "Observation hook.",
+        ),
+        HookId::MapKeyValues
+        | HookId::LogEvent
+        | HookId::UserMessage
+        | HookId::EntityUse
+        | HookId::SetModel => plain_hook("", "", "", "Not called yet.", &[], ""),
         HookId::EngEmitSound => (
             "EngEmitSound",
             "EngineApi (v1)",
@@ -2101,7 +2296,7 @@ fn build_api_groups(py: &PyStubInfo) -> Vec<ApiGroupDoc> {
                     "#[cs_mod_hook(HookId, pre|post, prio)]",
                     "CS16_ON_HOOK(HookId, Phase, fn)",
                     "cs16mod.OnHook(hook, phase, prio, fn)",
-                    "Subscribes to any of the 52 ABI v1/v2 Pre or Post hooks.",
+                    "Subscribes to any of the 68 ABI v1/v2 Pre or Post hooks.",
                 ),
                 m(
                     "mod",
@@ -4745,7 +4940,7 @@ public plugin_natives() {
   <div class="arch-diagram"><pre class="arch-ascii">+--------------------------------------------------------------------------------+
 |             100 Hz Protocol 48 Engine (cs-server / cs-local / cs-web)          |
 +--------------------------------------------------------------------------------+
-         |  52 ReAPI / GameDll / EngineApi Hooks (Pre &amp; Post, Priority Chain)
+         |  68 ReAPI / GameDll / EngineApi Hooks (Pre &amp; Post, Priority Chain)
          v
 +-----------------------+  +------------------------+  +-------------------------+
 | cs-mod-py (Python 3)  |  | wasmi WASM Sandbox     |  | cs-amxx (Pawn 3.2 VM)   |
@@ -4928,6 +5123,11 @@ fn permission_description(perm: Permission) -> &'static str {
         Permission::Http => {
             "Send non-blocking async HTTP POST JSON webhooks strictly to allowlisted http:<host> domains"
         }
+        Permission::ClientCmd => {
+            "Run commands on a player's client, and on the server in the name of a player"
+        }
+        Permission::Files => "Read and write files in the plugin's own folder",
+        Permission::RawMessages => "Build messages to the clients field by field",
     }
 }
 
@@ -5000,7 +5200,7 @@ fn render_hooks_page(hooks: &[HookDoc]) -> String {
 
     let toc = [
         ("hook-semantics", "HookPhase & HookAction"),
-        ("hook-filter", "Filter All 52 Hooks"),
+        ("hook-filter", "Filter All 68 Hooks"),
         ("hooks-list", "Complete Hook Reference"),
     ];
 
@@ -5143,7 +5343,7 @@ fn render_hooks_page(hooks: &[HookDoc]) -> String {
 
     render_docs_shell(
         "hooks",
-        "All 52 Hooks Encyclopedia",
+        "All 68 Hooks Encyclopedia",
         "Complete ABI v2 Pre & Post hooks encyclopedia for cs16-rs with Mintlify/Rustdoc cards and 5-language syntax-highlighted examples.",
         &toc,
         &body,

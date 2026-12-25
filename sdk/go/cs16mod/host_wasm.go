@@ -262,6 +262,9 @@ func rawPlayerSetTeam(slot, team, modelClass int32) int32
 //go:wasmimport cs16_mod player_is_alive
 func rawPlayerIsAlive(slot int32) int32
 
+//go:wasmimport cs16_mod player_is_bot
+func rawPlayerIsBot(slot int32) int32
+
 //go:wasmimport cs16_mod player_respawn
 func rawPlayerRespawn(slot int32) int32
 

@@ -11,13 +11,18 @@ use cs_mod_api::{
     ABI_VERSION, DEFAULT_FUEL_PER_FRAME, DEFAULT_MEMORY_BYTES, HookAction, HookId, HookPhase,
     ModManifest, ModSide, Permission, Permissions,
 };
+use cs_mod_host::live::{LiveValue, at_load};
 use cs_mod_host::natives::{EngineOp, HookRegistration, RpcDispatcher, TimerRequest};
 use cs_mod_host::runtime::{
-    ModCallOutcome, ModExecContext, ModInstance, ModRuntime, PythonModRuntime, RuntimeError,
+    CALL_DROP, CALL_LAST, ModCallOutcome, ModExecContext, ModInstance, ModRuntime,
+    PythonModRuntime, RuntimeError,
 };
+
+use cs_mod_host::view::View;
 
 use crate::bindings::build_hook_event;
 use crate::error::PyError;
+use crate::live;
 use crate::parser::parse_source;
 use crate::value::{HeapObj, NativeObjKind, PyPluginMeta, PyVal};
 use crate::vm::{HostBridge, PyVm};
@@ -235,6 +240,8 @@ pub struct PyModInstance {
     runtime_kind: PluginRuntimeKind,
     vm: PyVm,
     last_error: Option<PyError>,
+    /// What the call that ended with an error had asked for.
+    unfinished: Option<ModCallOutcome>,
 }
 
 impl PyModInstance {
@@ -267,6 +274,7 @@ impl PyModInstance {
             runtime_kind: PluginRuntimeKind::Python,
             vm,
             last_error: None,
+            unfinished: None,
         })
     }
 
@@ -313,6 +321,22 @@ impl PyModInstance {
         self.last_error = Some(err.clone());
         err.into_host_error(&self.mod_id)
     }
+
+    /// The end of a call. After errors it keeps what was done for
+    /// [`after_error`](ModInstance::after_error).
+    fn ended(
+        &mut self,
+        done: ModCallOutcome,
+        errors: Vec<PyError>,
+    ) -> Result<ModCallOutcome, RuntimeError> {
+        let Some(last) = errors.last() else {
+            return Ok(done);
+        };
+        self.last_error = Some(last.clone());
+        self.unfinished = Some(done);
+        let texts: Vec<String> = errors.iter().map(PyError::format_traceback).collect();
+        Err(RuntimeError::Fault(texts.join("\n")))
+    }
 }
 
 fn make_bridge<'a>(
@@ -326,7 +350,8 @@ fn make_bridge<'a>(
 ) -> HostBridge<'a> {
     HostBridge {
         mod_id: mod_id.to_string(),
-        snapshot: ctx.snapshot,
+        snapshot: View::new(ctx.snapshot),
+        live: ctx.live,
         event: ctx.event,
         storage_read: ctx.storage,
         storage_overlay: BTreeMap::new(),
@@ -371,6 +396,7 @@ fn finish_outcome(
         override_f32: bridge.override_f32,
         override_str: bridge.override_str,
         rpc_return_str: bridge.rpc_return_str,
+        answer: LiveValue::None,
         wasi_logs,
         fuel_used,
     };
@@ -405,7 +431,24 @@ impl ModInstance for PyModInstance {
         );
 
         // Flush ops & custom weapons queued at top-level import time
-        bridge.ops.extend(std::mem::take(&mut self.vm.init_ops));
+        for op in std::mem::take(&mut self.vm.init_ops) {
+            let needed = match &op {
+                EngineOp::Live { name, .. } => at_load(name).unwrap_or(Permission::Entities),
+                EngineOp::SetCvar { .. } => Permission::Cvars,
+                EngineOp::PrecacheSound { .. } => Permission::Sound,
+                _ => Permission::Entities,
+            };
+            if bridge.has_perm(needed) {
+                bridge.ops.push(op);
+            } else {
+                tracing::warn!(
+                    "[{}] needs the permission `{}` for what it does while it is loaded; the \
+                     manifest does not list it, so this is left out: {op:?}",
+                    self.mod_id,
+                    needed.as_str()
+                );
+            }
+        }
         for cw in std::mem::take(&mut self.vm.init_custom_weapons) {
             bridge.ops.push(EngineOp::RegisterCustomWeapon(cw));
         }
@@ -529,6 +572,8 @@ impl ModInstance for PyModInstance {
             ctx,
         );
         let mut combined_action = HookAction::Continue;
+        // A callback that fails ends; the others of the plugin still run, while there is fuel.
+        let mut errors: Vec<PyError> = Vec::new();
 
         // 1. Dispatch `@mod.chat_command(...)` on `PlayerSay` Pre
         if hook == HookId::PlayerSay && phase == HookPhase::Pre && !self.vm.chat_commands.is_empty()
@@ -555,8 +600,10 @@ impl ModInstance for PyModInstance {
                 let player_id = match self.vm.alloc(HeapObj::Native(NativeObjKind::Player(slot))) {
                     Ok(id) => id,
                     Err(e) => {
-                        drop(bridge);
-                        return Err(self.record_err(e));
+                        errors.push(e);
+                        let done =
+                            finish_outcome(&mut self.vm, bridge, combined_action, Vec::new());
+                        return self.ended(done, errors);
                     }
                 };
                 for (suppress, func) in matched {
@@ -572,8 +619,12 @@ impl ModInstance for PyModInstance {
                     let ret = match call_res {
                         Ok(v) => v,
                         Err(err) => {
-                            drop(bridge);
-                            return Err(self.record_err(err));
+                            let spent = err.is_out_of_fuel();
+                            errors.push(err);
+                            if spent {
+                                break;
+                            }
+                            continue;
                         }
                     };
                     let act = match ret {
@@ -588,12 +639,9 @@ impl ModInstance for PyModInstance {
                     };
                     combined_action = merge_hook_action(combined_action, act);
                     if combined_action == HookAction::Supercede {
-                        return Ok(finish_outcome(
-                            &mut self.vm,
-                            bridge,
-                            combined_action,
-                            Vec::new(),
-                        ));
+                        let done =
+                            finish_outcome(&mut self.vm, bridge, combined_action, Vec::new());
+                        return self.ended(done, errors);
                     }
                 }
             }
@@ -622,8 +670,10 @@ impl ModInstance for PyModInstance {
                     let id = match self.vm.alloc(HeapObj::Native(NativeObjKind::Player(slot))) {
                         Ok(id) => id,
                         Err(e) => {
-                            drop(bridge);
-                            return Err(self.record_err(e));
+                            errors.push(e);
+                            let done =
+                                finish_outcome(&mut self.vm, bridge, combined_action, Vec::new());
+                            return self.ended(done, errors);
                         }
                     };
                     PyVal::Handle(id)
@@ -639,8 +689,10 @@ impl ModInstance for PyModInstance {
                 let list_id = match self.vm.alloc(HeapObj::List(arg_list)) {
                     Ok(id) => id,
                     Err(e) => {
-                        drop(bridge);
-                        return Err(self.record_err(e));
+                        errors.push(e);
+                        let done =
+                            finish_outcome(&mut self.vm, bridge, combined_action, Vec::new());
+                        return self.ended(done, errors);
                     }
                 };
                 for func in matched {
@@ -651,8 +703,12 @@ impl ModInstance for PyModInstance {
                     ) {
                         Ok(v) => v,
                         Err(err) => {
-                            drop(bridge);
-                            return Err(self.record_err(err));
+                            let spent = err.is_out_of_fuel();
+                            errors.push(err);
+                            if spent {
+                                break;
+                            }
+                            continue;
                         }
                     };
                     let act = match ret {
@@ -665,12 +721,9 @@ impl ModInstance for PyModInstance {
                     };
                     combined_action = merge_hook_action(combined_action, act);
                     if combined_action == HookAction::Supercede {
-                        return Ok(finish_outcome(
-                            &mut self.vm,
-                            bridge,
-                            combined_action,
-                            Vec::new(),
-                        ));
+                        let done =
+                            finish_outcome(&mut self.vm, bridge, combined_action, Vec::new());
+                        return self.ended(done, errors);
                     }
                 }
             }
@@ -686,12 +739,13 @@ impl ModInstance for PyModInstance {
             .collect();
         matching_hooks.sort_by_key(|(prio, _)| *prio);
 
-        if !matching_hooks.is_empty() {
-            let ev_id = match build_hook_event(&mut self.vm, hook, phase, ctx.event) {
+        if !matching_hooks.is_empty() && !errors.iter().any(PyError::is_out_of_fuel) {
+            let ev_id = match build_hook_event(&mut self.vm, hook, phase, ctx.event, ctx.snapshot) {
                 Ok(id) => id,
                 Err(e) => {
-                    drop(bridge);
-                    return Err(self.record_err(e));
+                    errors.push(e);
+                    let done = finish_outcome(&mut self.vm, bridge, combined_action, Vec::new());
+                    return self.ended(done, errors);
                 }
             };
             for (_, func) in matching_hooks {
@@ -702,8 +756,12 @@ impl ModInstance for PyModInstance {
                 ) {
                     Ok(v) => v,
                     Err(err) => {
-                        drop(bridge);
-                        return Err(self.record_err(err));
+                        let spent = err.is_out_of_fuel();
+                        errors.push(err);
+                        if spent {
+                            break;
+                        }
+                        PyVal::None
                     }
                 };
                 let mut act = extract_hook_action(&ret);
@@ -745,6 +803,10 @@ impl ModInstance for PyModInstance {
                         bridge.override_i32 = Some(vm as i32);
                         mutated = true;
                     }
+                    if let Some(PyVal::Int(spot)) = ev_obj.fields.get("__mutated_spot") {
+                        bridge.override_i32 = Some(*spot as i32);
+                        mutated = true;
+                    }
                     if let Some(PyVal::Bool(inc)) = ev_obj.fields.get("__mutated_included") {
                         bridge.override_i32 = Some(i32::from(*inc));
                         mutated = true;
@@ -764,12 +826,8 @@ impl ModInstance for PyModInstance {
             }
         }
 
-        Ok(finish_outcome(
-            &mut self.vm,
-            bridge,
-            combined_action,
-            Vec::new(),
-        ))
+        let done = finish_outcome(&mut self.vm, bridge, combined_action, Vec::new());
+        self.ended(done, errors)
     }
 
     fn call_timer(
@@ -798,8 +856,8 @@ impl ModInstance for PyModInstance {
         ) {
             Ok(v) => v,
             Err(err) => {
-                drop(bridge);
-                return Err(self.record_err(err));
+                let done = finish_outcome(&mut self.vm, bridge, HookAction::Continue, Vec::new());
+                return self.ended(done, vec![err]);
             }
         };
         let act = extract_hook_action(&ret);
@@ -830,8 +888,8 @@ impl ModInstance for PyModInstance {
         let player_id = match self.vm.alloc(HeapObj::Native(NativeObjKind::Player(slot))) {
             Ok(id) => id,
             Err(e) => {
-                drop(bridge);
-                return Err(self.record_err(e));
+                let done = finish_outcome(&mut self.vm, bridge, HookAction::Continue, Vec::new());
+                return self.ended(done, vec![e]);
             }
         };
         let info = ctx.event.str_args[0].clone();
@@ -865,8 +923,8 @@ impl ModInstance for PyModInstance {
         {
             Ok(v) => v,
             Err(err) => {
-                drop(bridge);
-                return Err(self.record_err(err));
+                let done = finish_outcome(&mut self.vm, bridge, HookAction::Continue, Vec::new());
+                return self.ended(done, vec![err]);
             }
         };
         let act = extract_hook_action(&ret);
@@ -902,8 +960,8 @@ impl ModInstance for PyModInstance {
         {
             Ok(v) => v,
             Err(err) => {
-                drop(bridge);
-                return Err(self.record_err(err));
+                let done = finish_outcome(&mut self.vm, bridge, HookAction::Continue, Vec::new());
+                return self.ended(done, vec![err]).map(|done| (0, done));
             }
         };
         let rc = match ret {
@@ -953,8 +1011,8 @@ impl ModInstance for PyModInstance {
         ) {
             Ok(v) => v,
             Err(err) => {
-                drop(bridge);
-                return Err(self.record_err(err));
+                let done = finish_outcome(&mut self.vm, bridge, HookAction::Continue, Vec::new());
+                return self.ended(done, vec![err]);
             }
         };
         let act = extract_hook_action(&ret);
@@ -993,12 +1051,62 @@ impl ModInstance for PyModInstance {
         ) {
             Ok(v) => v,
             Err(err) => {
-                drop(bridge);
-                return Err(self.record_err(err));
+                let done = finish_outcome(&mut self.vm, bridge, HookAction::Continue, Vec::new());
+                return self.ended(done, vec![err]);
             }
         };
         let act = extract_hook_action(&ret);
         Ok(finish_outcome(&mut self.vm, bridge, act, Vec::new()))
+    }
+
+    fn call_back(
+        &mut self,
+        cb_id: i32,
+        flags: i32,
+        ctx: &ModExecContext<'_>,
+    ) -> Result<ModCallOutcome, RuntimeError> {
+        let func = match flags & (CALL_LAST | CALL_DROP) {
+            0 => self.vm.callbacks.get(&cb_id).cloned(),
+            _ => self.vm.callbacks.remove(&cb_id),
+        };
+        if flags & CALL_DROP != 0 {
+            return Ok(ModCallOutcome::default());
+        }
+        let Some(func) = func else {
+            // In a replay, which only runs what a plugin does while it is loaded.
+            let why = format!("the function number {cb_id} was made later, in a callback");
+            let err = self.vm.runtime_err("LookupError", why);
+            return self.ended(ModCallOutcome::default(), vec![err]);
+        };
+        self.vm.reset_fuel(ctx.fuel_budget);
+        let mut bridge = make_bridge(
+            &self.mod_id,
+            self.permissions,
+            &self.http_hosts,
+            &self.services,
+            self.rpc_dispatcher.as_ref(),
+            self.runtime_kind,
+            ctx,
+        );
+        let args = LiveValue::decode_all(&ctx.event.payload).unwrap_or_default();
+        let args = args.into_iter().map(|x| live::from_live(&mut self.vm, x));
+        let result = args.collect::<Result<Vec<_>, _>>().and_then(|args| {
+            self.vm
+                .call_callback_flexible(func, args, Some(&mut bridge))
+        });
+        let answer = result.map(|value| match value {
+            PyVal::None => LiveValue::None,
+            PyVal::Str(text) => LiveValue::Text(text),
+            value => LiveValue::from(self.vm.is_truthy(&value)),
+        });
+        let mut done = finish_outcome(&mut self.vm, bridge, HookAction::Continue, Vec::new());
+        match answer {
+            Ok(answer) => {
+                done.answer = answer;
+                Ok(done)
+            }
+            Err(err) => self.ended(done, vec![err]),
+        }
     }
 
     fn call_client_hud(
@@ -1023,6 +1131,10 @@ impl ModInstance for PyModInstance {
         _ctx: &ModExecContext<'_>,
     ) -> Result<ModCallOutcome, RuntimeError> {
         Ok(ModCallOutcome::default())
+    }
+
+    fn after_error(&mut self) -> Option<ModCallOutcome> {
+        self.unfinished.take()
     }
 
     fn memory_bytes(&self) -> usize {
@@ -1070,6 +1182,7 @@ mod tests {
     fn ent_snap(index: u16, classname: &str, origin: [f32; 3]) -> EntitySnap {
         EntitySnap {
             index,
+            serial: 0,
             classname: classname.to_string(),
             origin,
             velocity: [0.0; 3],
@@ -1117,6 +1230,7 @@ def on_gwd(ev):
                 event: &empty_ev,
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             })
             .unwrap();
 
@@ -1134,6 +1248,7 @@ def on_gwd(ev):
                     event: &ucd_ev,
                     storage: &storage,
                     fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                    live: None,
                 },
             )
             .unwrap();
@@ -1154,6 +1269,7 @@ def on_gwd(ev):
                     event: &afp_ev,
                     storage: &storage,
                     fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                    live: None,
                 },
             )
             .unwrap();
@@ -1173,6 +1289,7 @@ def on_gwd(ev):
                     event: &gwd_ev,
                     storage: &storage,
                     fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                    live: None,
                 },
             )
             .unwrap();
@@ -1254,6 +1371,7 @@ def on_gwd(ev):
                 event: &ev,
                 storage: &storage,
                 fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                live: None,
             })
             .unwrap();
         let out = inst
@@ -1265,6 +1383,7 @@ def on_gwd(ev):
                     event: &ev,
                     storage: &storage,
                     fuel_budget: DEFAULT_FUEL_PER_FRAME,
+                    live: None,
                 },
             )
             .unwrap();

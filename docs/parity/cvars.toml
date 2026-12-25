@@ -3887,6 +3887,11 @@ status = "tested"
 evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/render/rtx.rs; crates/cs-client/src/ui/options.rs; crates/cs-client/tests/v1_fsr_rtx_test.rs"
 
 [[item]]
+id = "r_rtx_quality"
+status = "tested"
+evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/render/traced/live.rs; crates/cs-client/src/ui/options.rs"
+
+[[item]]
 id = "r_rtx_shadows"
 status = "tested"
 evidence = "crates/cs-cvar/src/defaults.rs; crates/cs-client/src/render/rtx.rs; crates/cs-client/src/ui/options.rs; crates/cs-client/tests/v1_fsr_rtx_test.rs"

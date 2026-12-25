@@ -576,7 +576,13 @@ pub fn register_default_cvars(reg: &mut CVarRegistry) {
         "r_rtx",
         "0",
         arch,
-        "Enable real-time GPU BVH ray tracing (0=Off, 1=Enabled, 2=Full)",
+        "Enable real-time GPU BVH ray tracing (0=Off, 1=Enabled, 2=Full, 3=All light traced)",
+    );
+    reg.register(
+        "r_rtx_quality",
+        "2",
+        arch,
+        "Quality of the traced light when r_rtx is 3 (1=Fast, 2=Good, 3=Better, 4=Max)",
     );
     reg.register(
         "r_rtx_shadows",

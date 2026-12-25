@@ -75,6 +75,14 @@ enum Cs16HookId {
     CS16_HOOK_GET_WEAPON_DATA = 16,
     CS16_HOOK_SERVER_COMMAND = 17,
     CS16_HOOK_ADD_TO_FULL_PACK = 18,
+    CS16_HOOK_MAP_KEY_VALUES = 19,
+    CS16_HOOK_CLIENT_AUTHORIZED = 20,
+    CS16_HOOK_CLIENT_CVAR_VALUE = 21,
+    CS16_HOOK_CVAR_CHANGED = 22,
+    CS16_HOOK_LOG_EVENT = 23,
+    CS16_HOOK_USER_MESSAGE = 24,
+    CS16_HOOK_ENTITY_USE = 25,
+    CS16_HOOK_SET_MODEL = 26,
     /* Gameplay & ReAPI hooks (v1 + v2) */
     CS16_HOOK_PLAYER_DEATH = 30,
     CS16_HOOK_ROUND_START = 31,
@@ -102,6 +110,19 @@ enum Cs16HookId {
     CS16_HOOK_HOSTAGE_TOUCHED = 53,
     CS16_HOOK_HOSTAGE_RESCUED = 54,
     CS16_HOOK_GRENADE_THROW = 55,
+    CS16_HOOK_PLAYER_TRACE_ATTACK = 56,
+    CS16_HOOK_PLAYER_DUCK = 57,
+    CS16_HOOK_PLAYER_RESET_MAX_SPEED = 58,
+    CS16_HOOK_PLAYER_RESPAWN = 59,
+    CS16_HOOK_WEAPON_SECONDARY_ATTACK = 60,
+    CS16_HOOK_WEAPON_IDLE = 61,
+    CS16_HOOK_WEAPON_HOLSTER = 62,
+    CS16_HOOK_WEAPON_ANIMATION = 63,
+    CS16_HOOK_BUY_ATTEMPT = 64,
+    CS16_HOOK_ROUND_END_CHECK = 65,
+    CS16_HOOK_TEAM_CHANGE = 66,
+    CS16_HOOK_SPAWN_POINT = 67,
+    CS16_HOOK_WEAPON_BOX_DROPPED = 68,
     /* EngineApi hooks (v1) */
     CS16_HOOK_ENG_EMIT_SOUND = 100,
     CS16_HOOK_ENG_SEND_USERMSG = 101,
@@ -373,6 +394,23 @@ int32_t cs16_walk_area(float x1, float y1, float z1, float x2, float y2, float z
 CS16_IMPORT("precache_sound")
 int32_t cs16_precache_sound(const char *ptr, int32_t len);
 
+/* While the module is loaded: files for the clients to download. */
+CS16_IMPORT("precache_model")
+int32_t cs16_precache_model(const char *ptr, int32_t len);
+
+CS16_IMPORT("precache_generic")
+int32_t cs16_precache_generic(const char *ptr, int32_t len);
+
+/* A call the server answers at once: values one after another go in, each a tag byte and the value,
+ * little endian: 0 nothing, 1 int64, 2 float, 3 text (uint32 length, bytes), 4 three floats, 5 list
+ * (uint32 count, values), 6 entity (int64). Returns the length of the answer, or -1 for an error;
+ * live_result writes the answer or the text of the error. See live.hpp. */
+CS16_IMPORT("live_call")
+int32_t cs16_live_call(const char *name_ptr, int32_t name_len, const void *args_ptr, int32_t args_len);
+
+CS16_IMPORT("live_result")
+int32_t cs16_live_result(void *out_ptr, int32_t cap);
+
 CS16_IMPORT("emit_sound")
 int32_t cs16_emit_sound(int32_t ent_idx, int32_t channel, const char *ptr, int32_t len, float volume);
 
@@ -448,6 +486,9 @@ int32_t cs16_player_set_team(int32_t slot, int32_t team, int32_t model_class);
 
 CS16_IMPORT("player_is_alive")
 int32_t cs16_player_is_alive(int32_t slot);
+
+CS16_IMPORT("player_is_bot")
+int32_t cs16_player_is_bot(int32_t slot);
 
 CS16_IMPORT("player_respawn")
 int32_t cs16_player_respawn(int32_t slot);

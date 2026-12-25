@@ -1,10 +1,14 @@
 //! The fields of an entity (`entvars_t`) as `pev` and `entity_get_*` number them.
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use cs_engine::consts::FL_GODMODE;
-use cs_engine::{EdictId, EntVars};
+use cs_engine::{EdictId, EngineApi, EntVars};
 use glam::Vec3;
 
-use crate::natives::{AmxxNativeDispatch, read_amx_vec3, write_amx_vec3};
+use crate::entities::{SharedEntityMemory, lock};
+use crate::natives::{AmxxCsHooks, AmxxNativeDispatch, read_amx_vec3, write_amx_vec3};
 use crate::natives_modules::{csw_to_weapon_name, decode_weapon_ent};
 use crate::table::NativeFn;
 use crate::vm::{AmxError, PawnVm};
@@ -12,7 +16,7 @@ use crate::vm::{AmxError, PawnVm};
 type Res = Result<i32, AmxError>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum Var {
+pub enum Var {
     Classname,
     Globalname,
     Model,
@@ -149,7 +153,7 @@ pub(crate) enum Var {
 use Var::*;
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Value {
+pub enum Value {
     Int(i32),
     Float(f32),
     Vector(Vec3),
@@ -693,107 +697,164 @@ fn fail<T>(text: String) -> Result<T, AmxError> {
     Err(AmxError::Native(text))
 }
 
-impl AmxxNativeDispatch<'_, '_> {
-    /// What the game keeps about a player beside the entity.
-    fn player_var(&self, slot: u8, var: Var) -> Option<Value> {
-        let flags = || self.eng.ent(self.eng.client_edict(slot)).map(|v| v.flags);
-        Some(match var {
-            Armorvalue => Value::Float(self.hooks.get_user_armor(slot, self.eng) as f32),
-            Frags => Value::Float(self.hooks.get_user_frags(slot, self.eng) as f32),
-            Takedamage if flags()? & FL_GODMODE != 0 => Value::Float(0.0),
-            Takedamage => Value::Float(2.0),
-            MaxHealth => Value::Float(100.0),
-            Team => Value::Int(self.hooks.get_user_team(slot)),
-            Weapons => Value::Int(self.hooks.user_weapons(slot) as i32),
-            Netname => Value::Text(self.eng.client_key(slot, "name").unwrap_or("").to_string()),
-            _ => return None,
-        })
-    }
+fn player_slot(eng: &EngineApi<'_>, id: EdictId) -> Option<u8> {
+    let player = (1..=u16::from(eng.max_clients())).contains(&id.index);
+    player.then(|| (id.index - 1) as u8)
+}
 
-    /// True once the game has taken over the value.
-    fn set_player_var(&mut self, slot: u8, var: Var, value: &Value) -> bool {
-        let Value::Float(x) = *value else {
-            return false;
-        };
-        match var {
-            Health => self.hooks.set_pev_health(slot, self.eng, x),
-            Maxspeed => self.hooks.set_user_maxspeed(slot, self.eng, x),
-            Frags => {
-                self.hooks.set_user_frags(slot, self.eng, x as i32);
-                true
-            }
-            Armorvalue => {
-                let ent = u16::from(slot) + 1;
-                let kind = self.hooks.ent_data(ent, self.eng, "m_iKevlar", 0);
-                let kind = kind.unwrap_or(0);
-                self.hooks.set_user_armor(slot, self.eng, x as i32, kind);
-                true
-            }
-            Takedamage => {
-                let id = self.eng.client_edict(slot);
-                if let Some(v) = self.eng.ent_mut(id) {
-                    v.flags &= !FL_GODMODE;
-                    if x == 0.0 {
-                        v.flags |= FL_GODMODE;
-                    }
+/// What the game keeps about a player beside the entity.
+fn player_var(eng: &EngineApi<'_>, hooks: &dyn AmxxCsHooks, slot: u8, var: Var) -> Option<Value> {
+    let flags = || eng.ent(eng.client_edict(slot)).map(|v| v.flags);
+    Some(match var {
+        Armorvalue => Value::Float(hooks.get_user_armor(slot, eng) as f32),
+        Frags => Value::Float(hooks.get_user_frags(slot, eng) as f32),
+        Takedamage if flags()? & FL_GODMODE != 0 => Value::Float(0.0),
+        Takedamage => Value::Float(2.0),
+        MaxHealth => Value::Float(100.0),
+        Team => Value::Int(hooks.get_user_team(slot)),
+        Weapons => Value::Int(hooks.user_weapons(slot) as i32),
+        Netname => Value::Text(eng.client_key(slot, "name").unwrap_or("").to_string()),
+        _ => return None,
+    })
+}
+
+/// True once the game has taken over the value.
+fn set_player_var(
+    eng: &mut EngineApi<'_>,
+    hooks: &mut dyn AmxxCsHooks,
+    slot: u8,
+    var: Var,
+    value: &Value,
+) -> bool {
+    let Value::Float(x) = *value else {
+        return false;
+    };
+    match var {
+        Health => hooks.set_pev_health(slot, eng, x),
+        Maxspeed => hooks.set_user_maxspeed(slot, eng, x),
+        Frags => {
+            hooks.set_user_frags(slot, eng, x as i32);
+            true
+        }
+        Armorvalue => {
+            let ent = u16::from(slot) + 1;
+            let kind = hooks.ent_data(ent, eng, "m_iKevlar", 0);
+            let kind = kind.unwrap_or(0);
+            hooks.set_user_armor(slot, eng, x as i32, kind);
+            true
+        }
+        Takedamage => {
+            let id = eng.client_edict(slot);
+            if let Some(v) = eng.ent_mut(id) {
+                v.flags &= !FL_GODMODE;
+                if x == 0.0 {
+                    v.flags |= FL_GODMODE;
                 }
-                true
             }
-            _ => false,
+            true
         }
+        _ => false,
     }
+}
 
-    pub(crate) fn entity_var(&self, id: EdictId, var: Var) -> Value {
-        if let Some(value) = self
-            .valid_slot(id.index.into())
-            .and_then(|slot| self.player_var(slot, var))
-        {
-            return value;
+/// A field of an entity, as every kind of plugin sees it.
+pub fn get(
+    eng: &EngineApi<'_>,
+    hooks: &dyn AmxxCsHooks,
+    memory: &SharedEntityMemory,
+    id: EdictId,
+    var: Var,
+) -> Value {
+    if let Some(value) = player_slot(eng, id).and_then(|slot| player_var(eng, hooks, slot, var)) {
+        return value;
+    }
+    let Some(v) = eng.ent(id) else {
+        return default_of(var);
+    };
+    let model = |index| Value::Text(eng.model_name(index).unwrap_or("").to_string());
+    match var {
+        Viewmodel2 => return model(v.viewmodel),
+        Weaponmodel2 => return model(v.weaponmodel),
+        ContainingEntity => return Value::Edict(Some(id)),
+        _ => {}
+    }
+    read(v, var).unwrap_or_else(|| {
+        let memory = lock(memory);
+        let kept = memory.vars.get(&(id.index, var));
+        match kept.filter(|(owner, _)| *owner == id) {
+            Some((_, value)) => value.clone(),
+            None => default_of(var),
         }
-        let Some(v) = self.eng.ent(id) else {
-            return default_of(var);
-        };
-        let model = |index| Value::Text(self.eng.model_name(index).unwrap_or("").to_string());
-        match var {
-            Viewmodel2 => return model(v.viewmodel),
-            Weaponmodel2 => return model(v.weaponmodel),
-            ContainingEntity => return Value::Edict(Some(id)),
-            _ => {}
-        }
-        read(v, var).unwrap_or_else(|| {
-            let kept = self.state.fakemeta.vars.get(&(id.index, var));
-            match kept.filter(|(owner, _)| *owner == id) {
-                Some((_, value)) => value.clone(),
-                None => default_of(var),
+    })
+}
+
+/// Writes a field. `value` has the kind that [`get`] gives.
+pub fn set(
+    eng: &mut EngineApi<'_>,
+    hooks: &mut dyn AmxxCsHooks,
+    memory: &SharedEntityMemory,
+    id: EdictId,
+    var: Var,
+    value: Value,
+) {
+    if let Some(slot) = player_slot(eng, id)
+        && set_player_var(eng, hooks, slot, var, &value)
+    {
+        return;
+    }
+    if let (Viewmodel2 | Weaponmodel2, Value::Text(name)) = (var, &value) {
+        let index = eng.model_index(name).unwrap_or(0);
+        if let Some(v) = eng.ent_mut(id) {
+            if var == Viewmodel2 {
+                v.viewmodel = index;
+            } else {
+                v.weaponmodel = index;
             }
-        })
+        }
+        return;
+    }
+    let Some(v) = eng.ent_mut(id) else {
+        return;
+    };
+    if !write(v, var, &value) {
+        // The engine and the game never look at this one: it is kept for the plugins.
+        lock(memory).vars.insert((id.index, var), (id, value));
+    }
+}
+
+/// The field with this name of `entvars_t`, in small letters with the words apart: `nextthink`,
+/// `max_health`, `v_angle`. The models in the hands of a player are `viewmodel` and `weaponmodel`.
+pub fn field(name: &str) -> Option<Var> {
+    static NAMES: OnceLock<HashMap<String, Var>> = OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        let all = PEV.iter().flat_map(|(_, vars)| vars.iter().copied());
+        let hidden = [Viewmodel, Weaponmodel, Viewmodel2, Weaponmodel2];
+        let plain = all.filter(|v| !hidden.contains(v)).map(|v| {
+            let mut name = String::new();
+            for (at, c) in format!("{v:?}").char_indices() {
+                if c.is_ascii_uppercase() && at > 0 {
+                    name.push('_');
+                }
+                name.push(c.to_ascii_lowercase());
+            }
+            (name, v)
+        });
+        let models = [
+            ("viewmodel".to_string(), Viewmodel2),
+            ("weaponmodel".to_string(), Weaponmodel2),
+        ];
+        plain.chain(models).collect()
+    });
+    names.get(name).copied()
+}
+
+impl AmxxNativeDispatch<'_, '_> {
+    pub(crate) fn entity_var(&self, id: EdictId, var: Var) -> Value {
+        get(self.eng, self.hooks, &self.state.entities, id, var)
     }
 
     pub(crate) fn set_entity_var(&mut self, id: EdictId, var: Var, value: Value) {
-        if let Some(slot) = self.valid_slot(id.index.into())
-            && self.set_player_var(slot, var, &value)
-        {
-            return;
-        }
-        if let (Viewmodel2 | Weaponmodel2, Value::Text(name)) = (var, &value) {
-            let index = self.eng.model_index(name).unwrap_or(0);
-            if let Some(v) = self.eng.ent_mut(id) {
-                if var == Viewmodel2 {
-                    v.viewmodel = index;
-                } else {
-                    v.weaponmodel = index;
-                }
-            }
-            return;
-        }
-        let Some(v) = self.eng.ent_mut(id) else {
-            return;
-        };
-        if !write(v, var, &value) {
-            // The engine and the game never look at this one: it is kept for the plugins.
-            let vars = &mut self.state.fakemeta.vars;
-            vars.insert((id.index, var), (id, value));
-        }
+        set(self.eng, self.hooks, &self.state.entities, id, var, value);
     }
 
     /// An int field; those that hold a string give its number in the string table.

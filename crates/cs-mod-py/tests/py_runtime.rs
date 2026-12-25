@@ -32,6 +32,7 @@ fn make_sample_snapshot() -> EngineSnapshot {
         1,
         EntitySnap {
             index: 1,
+            serial: 0,
             classname: "player".to_string(),
             origin: [100.0, 200.0, 64.0],
             velocity: [0.0, 0.0, -320.0],
@@ -43,6 +44,7 @@ fn make_sample_snapshot() -> EngineSnapshot {
         2,
         EntitySnap {
             index: 2,
+            serial: 0,
             classname: "player".to_string(),
             origin: [150.0, 200.0, 64.0],
             velocity: [180.0, 0.0, 0.0],
@@ -152,6 +154,7 @@ fn exec_ctx<'a>(
         event,
         storage,
         fuel_budget: DEFAULT_FUEL_PER_FRAME,
+        live: None,
     }
 }
 
@@ -366,6 +369,7 @@ def on_round(ev):
         event: &ev,
         storage: &storage,
         fuel_budget: 2_000,
+        live: None,
     };
     let err = inst
         .call_hook(HookId::RoundStart, HookPhase::Post, &ctx)
