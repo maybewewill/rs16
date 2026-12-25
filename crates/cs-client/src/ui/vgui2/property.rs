@@ -5,8 +5,8 @@ use egui::{Pos2, Rect, Sense, TextureHandle, Vec2};
 
 use super::border::{TrackerBorder, paint_tracker_border, paint_tracker_focus_frame};
 use super::controls::{
-    TrackerCtx, draw_tracker_close_button, paint_tracker_label_rect, paint_tracker_title,
-    tracker_close_button_rect, whole,
+    TrackerCtx, draw_tracker_close_button, paint_tracker_label_rect, paint_tracker_size_grip,
+    paint_tracker_title, tracker_close_button_rect, whole,
 };
 use super::runtime::VguiRuntime;
 
@@ -22,7 +22,16 @@ pub struct WindowEvents {
     pub dragged: Vec2,
 }
 
-/// The ground, the caption and the frame of a window (`Frame::Paint`, 0x10055090).
+/// What a window has besides its caption.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowParts {
+    /// The button that closes it.
+    pub close: bool,
+    /// The dots in the corner of a window with a size of its own.
+    pub grip: bool,
+}
+
+/// The ground, the caption and the frame of a window with a close button.
 pub fn draw_tracker_window(
     ui: &mut egui::Ui,
     rt: &mut VguiRuntime,
@@ -30,6 +39,23 @@ pub fn draw_tracker_window(
     window: Rect,
     title: &str,
     icon: Option<&TextureHandle>,
+) -> WindowEvents {
+    let parts = WindowParts {
+        close: true,
+        grip: false,
+    };
+    draw_tracker_window_with(ui, rt, tc, window, title, icon, parts)
+}
+
+/// The ground, the caption and the frame of a window (`Frame::Paint`, 0x10055090).
+pub fn draw_tracker_window_with(
+    ui: &mut egui::Ui,
+    rt: &mut VguiRuntime,
+    tc: &TrackerCtx<'_>,
+    window: Rect,
+    title: &str,
+    icon: Option<&TextureHandle>,
+    parts: WindowParts,
 ) -> WindowEvents {
     ui.painter().rect_filled(window, 0.0, tc.palette.control_bg);
     let caption = Rect::from_min_max(
@@ -39,8 +65,11 @@ pub fn draw_tracker_window(
     let id = ui.make_persistent_id("caption");
     let grip = ui.interact(caption, id, Sense::DRAG);
     paint_tracker_title(ui.painter(), rt, tc, window, title, icon);
+    if parts.grip {
+        paint_tracker_size_grip(ui.painter(), rt, tc, window, tc.t(14.0));
+    }
     let close = tracker_close_button_rect(window, tc.scale);
-    let closed = draw_tracker_close_button(ui, rt, tc, "close", close);
+    let closed = parts.close && draw_tracker_close_button(ui, rt, tc, "close", close);
     paint_tracker_border(ui.painter(), rt, tc, TrackerBorder::Raised, window, None);
     WindowEvents {
         closed,

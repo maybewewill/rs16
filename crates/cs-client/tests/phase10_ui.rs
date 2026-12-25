@@ -1122,6 +1122,7 @@ fn ui_screen_loading_dialog_reads_res_and_cancels() {
         progress: 0.65,
         secondary_progress: Some(("sound/weapons/ak47-1.wav".into(), 0.4)),
         vac_secure: true,
+        ..Default::default()
     };
     let mut rt = VguiRuntime::new();
     let dlg_ctx = DialogRenderCtx {
@@ -1259,6 +1260,7 @@ fn ui_screen_password_and_error_dialogs_submits_password_and_shows_disconnect() 
         open: true,
         target_addr: "127.0.0.1:27015".into(),
         password: "secret".into(),
+        ..Default::default()
     };
     let mut err = DisconnectErrorDialog::default();
     err.trigger("Disconnected", "Server shutting down");
@@ -2296,6 +2298,7 @@ fn gap_162_main_screens_emit_no_visible_egui_text() {
         open: true,
         target_addr: "10.0.0.1:27015".into(),
         password: String::new(),
+        ..Default::default()
     };
     let mut loading = LoadingDialogUi {
         visible: true,

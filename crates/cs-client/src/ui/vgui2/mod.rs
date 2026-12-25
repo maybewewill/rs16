@@ -5,6 +5,7 @@ pub mod border;
 pub mod button;
 pub mod combo;
 pub mod controls;
+pub mod dialog;
 pub mod fallback_text;
 pub mod focus;
 pub mod font_atlas;
@@ -16,11 +17,12 @@ pub mod scroll_bar;
 pub mod slider;
 
 pub use border::{
-    TrackerBorder, paint_tracker_border, paint_tracker_focus_frame, tracker_border_inset,
+    TrackerBorder, paint_tracker_border, paint_tracker_focus_frame, tracker_border_inside,
     tracker_color,
 };
 pub use button::{
-    draw_tracker_button_rect, draw_tracker_check_button_rect, draw_tracker_radio_button_rect,
+    draw_tracker_button_rect, draw_tracker_check_button_rect, draw_tracker_icon_button_rect,
+    draw_tracker_radio_button_rect,
 };
 pub use combo::{draw_tracker_combo_box_rect, draw_tracker_combo_box_with_rows};
 pub use controls::{
@@ -31,6 +33,7 @@ pub use controls::{
     paint_tracker_bevel_rect, paint_tracker_label_rect, paint_tracker_size_grip,
     paint_tracker_title, set_tracker_text_cursor, tracker_close_button_rect, tracker_text_entry_id,
 };
+pub use dialog::{DialogLook, DialogState, MessageTexts, moved_window};
 pub use focus::WindowFocus;
 pub use font_atlas::{VguiFontAtlas, VguiTextDrawOpts};
 pub use form::{ComboRows, TrackerForm, localized};
@@ -39,8 +42,8 @@ pub use html::{
     parse_html_page, show_html_page,
 };
 pub use property::{
-    PROPERTY_BUTTONS, PropertyPlaces, WindowEvents, draw_property_sheet, draw_tracker_window,
-    tracker_client_area,
+    PROPERTY_BUTTONS, PropertyPlaces, WindowEvents, WindowParts, draw_property_sheet,
+    draw_tracker_window, draw_tracker_window_with, tracker_client_area,
 };
 pub use runtime::{
     TrackerButtonCfg, VguiEvent, VguiLayoutNode, VguiRuntime, VguiSchemeKind, VguiUiSound,

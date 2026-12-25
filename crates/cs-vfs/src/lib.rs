@@ -178,12 +178,13 @@ pub struct Vfs {
     config: VfsConfig,
     /// Mounted subdirectories from highest to lowest priority.
     layers: Vec<PathBuf>,
-    /// Normalized lowercase relative path -> winning (highest-priority) file source.
-    index: HashMap<String, Source>,
+    /// Normalized lowercase relative path -> winning (highest-priority) file source. Copies of
+    /// the `Vfs` share the list: with a full game it has thousands of names.
+    index: Arc<HashMap<String, Source>>,
     /// Lower-priority sources shadowed by `index` (stored lowest-to-highest priority) so
     /// [`Vfs::read_all_layers`] can layer `valve/` + `cstrike/` text tables identically on native
     /// and `wasm32`.
-    shadowed: HashMap<String, Vec<Source>>,
+    shadowed: Arc<HashMap<String, Vec<Source>>>,
     /// Mod asset overlay layers above base GoldSrc directories (highest priority last).
     mod_overlays: Vec<(String, HashMap<String, Source>)>,
     /// Optional backend for lazy lookups outside static `index` enumeration.
@@ -241,8 +242,8 @@ impl Vfs {
             root,
             config,
             layers: Vec::new(),
-            index: HashMap::new(),
-            shadowed: HashMap::new(),
+            index: Arc::default(),
+            shadowed: Arc::default(),
             mod_overlays: Vec::new(),
             backend: None,
             in_memory: false,
@@ -266,8 +267,8 @@ impl Vfs {
             root: PathBuf::new(),
             config: VfsConfig::default(),
             layers: Vec::new(),
-            index,
-            shadowed: HashMap::new(),
+            index: Arc::new(index),
+            shadowed: Arc::default(),
             mod_overlays: Vec::new(),
             backend: None,
             in_memory: true,
@@ -315,8 +316,8 @@ impl Vfs {
             root: PathBuf::new(),
             config,
             layers: Vec::new(),
-            index,
-            shadowed,
+            index: Arc::new(index),
+            shadowed: Arc::new(shadowed),
             mod_overlays: Vec::new(),
             backend: None,
             in_memory: true,
@@ -337,8 +338,8 @@ impl Vfs {
             root: PathBuf::new(),
             config: VfsConfig::default(),
             layers: Vec::new(),
-            index,
-            shadowed: HashMap::new(),
+            index: Arc::new(index),
+            shadowed: Arc::default(),
             mod_overlays: Vec::new(),
             backend: Some(backend),
             in_memory: true,
@@ -474,8 +475,8 @@ impl Vfs {
             return;
         }
         self.layers.clear();
-        self.index.clear();
-        self.shadowed.clear();
+        let mut index = HashMap::new();
+        let mut shadowed = HashMap::new();
 
         let game = self.game.clone();
         let addons = self.addons_folder || self.config.enable_addons;
@@ -547,8 +548,8 @@ impl Vfs {
         // `pak0.pak` .. `pak(N-1).pak` first and loose files last so higher pak numbers override
         // lower ones and loose files override all PACK archives in that directory.
         for layer in self.layers.iter().rev() {
-            index_layer_paks(layer, &mut self.index, Some(&mut self.shadowed));
-            walk_layer_inner(layer, layer, &mut self.index, Some(&mut self.shadowed));
+            index_layer_paks(layer, &mut index, Some(&mut shadowed));
+            walk_layer_inner(layer, layer, &mut index, Some(&mut shadowed));
         }
 
         // Only walk `<root>/mods/<id>` asset packs when explicitly opted in via `VfsConfig::enable_mods`.
@@ -570,17 +571,14 @@ impl Vfs {
                     } else {
                         &dir
                     };
-                    index_layer_paks(scan_root, &mut self.index, Some(&mut self.shadowed));
-                    walk_layer_inner(
-                        scan_root,
-                        scan_root,
-                        &mut self.index,
-                        Some(&mut self.shadowed),
-                    );
+                    index_layer_paks(scan_root, &mut index, Some(&mut shadowed));
+                    walk_layer_inner(scan_root, scan_root, &mut index, Some(&mut shadowed));
                 }
             }
         }
 
+        self.index = Arc::new(index);
+        self.shadowed = Arc::new(shadowed);
         debug!(
             root = %self.root.display(),
             layers = self.layers.len(),
@@ -691,7 +689,7 @@ impl Vfs {
             {
                 continue;
             }
-            self.index.insert(key, Source::Memory(bytes));
+            Arc::make_mut(&mut self.index).insert(key, Source::Memory(bytes));
             added += 1;
         }
         added

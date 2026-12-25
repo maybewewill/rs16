@@ -49,6 +49,15 @@ impl MenuWindow {
     }
 }
 
+/// Where the picture keeps the window in front.
+const FRONT: &str = "cs16_vgui_front";
+
+/// Whether the keys are for this window: no other one is in front of it.
+pub fn has_keys(ctx: &egui::Context, window: MenuWindow) -> bool {
+    let front = ctx.data(|data| data.get_temp::<Option<MenuWindow>>(egui::Id::unique(FRONT)));
+    front.flatten().is_none_or(|front| front == window)
+}
+
 /// The open windows, the one in front last.
 #[derive(Debug, Default)]
 pub struct MenuWindows {
@@ -56,7 +65,8 @@ pub struct MenuWindows {
 }
 
 impl MenuWindows {
-    /// Every frame: a window comes to the front when it opens and when it is clicked.
+    /// Every frame: a window comes to the front when it opens and when it is clicked. The next
+    /// picture knows it from [`has_keys`].
     pub fn follow(&mut self, ctx: &egui::Context, open: impl Fn(MenuWindow) -> bool) {
         self.order.retain(|&window| open(window));
         for window in MenuWindow::ALL {
@@ -79,6 +89,8 @@ impl MenuWindows {
             let window = self.order.remove(at);
             self.order.push(window);
         }
+        let front = self.order.last().copied();
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique(FRONT), front));
     }
 
     /// The window in front. One that has just opened is.
@@ -133,8 +145,10 @@ mod tests {
         let (console, options) = (MenuWindow::Console, MenuWindow::Options);
         assert_eq!(frame(&mut windows, &[], None), None);
         assert_eq!(frame(&mut windows, &[options], None), Some(options));
+        assert!(has_keys(&ctx, options));
         let both = [console, options];
         assert_eq!(frame(&mut windows, &both, None), Some(console));
+        assert!(has_keys(&ctx, console) && !has_keys(&ctx, options));
         assert_eq!(frame(&mut windows, &both, Some(250.0)), Some(options));
         assert_eq!(frame(&mut windows, &both, Some(50.0)), Some(console));
         assert_eq!(frame(&mut windows, &both, Some(500.0)), Some(console));

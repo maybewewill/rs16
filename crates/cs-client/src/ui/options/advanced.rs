@@ -9,7 +9,7 @@ use egui::{Rect, Sense, Vec2};
 
 use super::{OptionsRenderCtx, OptionsUi};
 use crate::ui::SizedArea;
-use crate::ui::script_list::ScriptList;
+use crate::ui::script_list::{ScriptList, write_numbers};
 use crate::ui::vgui2::{
     TrackerCtx, TrackerForm, VguiRuntime, WindowFocus, draw_tracker_window, localized,
 };
@@ -99,7 +99,7 @@ impl OptionsUi {
 
         let [x, y, w, h] = WINDOW.map(|n| tc.t(n));
         let screen = tc.ctx.content_rect();
-        let window = super::moved_window(
+        let window = crate::ui::vgui2::moved_window(
             screen,
             Rect::from_min_size(screen.min + Vec2::new(x, y), Vec2::new(w, h)),
             &mut dialog.drag,
@@ -126,6 +126,7 @@ impl OptionsUi {
         focus.borrow_mut().end(tc.ctx);
         dialog.focus = focus.into_inner();
         if ok {
+            write_numbers(options, cvars);
             self.advanced_open = false;
         } else if cancel {
             self.take_back_advanced(cvars);

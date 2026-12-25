@@ -10,7 +10,6 @@ mod keyboard;
 mod pages;
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 
 use cs_assets::scheme::LocalizationTable;
 use cs_assets::vgui_res::TextAlignment;
@@ -20,11 +19,13 @@ use cs_vfs::Vfs;
 use egui::{Color32, Pos2, Rect, Sense, TextureHandle, Vec2};
 
 use crate::ui::SizedArea;
+use crate::ui::draft::Draft;
+use crate::ui::screens::menu_windows::{MenuWindow, has_keys};
 pub use crate::ui::script_list::{render_scr_options, render_scr_options_tracker};
 use crate::ui::vgui_theme::VguiPalette;
 use crate::ui::vgui2::{
     PROPERTY_BUTTONS, PropertyPlaces, TrackerCtx, TrackerForm, VguiRuntime, WindowFocus,
-    draw_property_sheet, draw_tracker_button_rect, draw_tracker_window, localized,
+    draw_property_sheet, draw_tracker_button_rect, draw_tracker_window, localized, moved_window,
 };
 
 /// Render context for [`OptionsUi`].
@@ -57,43 +58,6 @@ pub struct VideoApplyRequest {
     pub height: u32,
     pub fullscreen: bool,
     pub backend: String,
-}
-
-/// The settings as the open dialog shows them. The controls of the original write their cvar only
-/// when OK or Apply is pressed, so the game gets just what changed, and only then.
-struct Draft {
-    cvars: CVarRegistry,
-    /// What the game has of the settings the dialog knows.
-    given: Vec<(String, String)>,
-    given_binds: BTreeMap<String, String>,
-}
-
-impl Draft {
-    /// Hands over the changed cvars that `wanted` picks.
-    fn give(&mut self, game: &mut CVarRegistry, wanted: impl Fn(&str) -> bool) {
-        for (name, given) in &mut self.given {
-            let value = self.cvars.get_str(name);
-            if value != given.as_str() && wanted(name) {
-                *given = value.to_string();
-                game.set(name, value);
-            }
-        }
-    }
-
-    fn give_binds(&mut self, game: &mut CVarRegistry) {
-        let binds = self.cvars.binds();
-        for key in self.given_binds.keys() {
-            if !binds.contains_key(key) {
-                game.unbind(key);
-            }
-        }
-        for (key, command) in binds {
-            if self.given_binds.get(key) != Some(command) {
-                game.bind(key, command);
-            }
-        }
-        self.given_binds = binds.clone();
-    }
 }
 
 /// The dialogs behind the buttons of the pages write at their own OK (GameUI.dll 0x1002ff50,
@@ -841,14 +805,7 @@ impl OptionsUi {
                 names.push(opt.cvar.as_str());
             }
         }
-        Draft {
-            cvars: cvars.copy_of_settings(),
-            given: names
-                .into_iter()
-                .filter_map(|name| cvars.get(name).map(|v| (name.to_string(), v.value.clone())))
-                .collect(),
-            given_binds: cvars.binds().clone(),
-        }
+        Draft::new(cvars, names)
     }
 
     fn sync_from_cvars(&mut self, cvars: &mut CVarRegistry, screen: Rect) {
@@ -1028,7 +985,17 @@ impl OptionsUi {
         {
             let mut focus = focus.borrow_mut();
             // The key that opened the dialog is not one for it.
-            focus.sleep(fresh || self.advanced_open || self.lock.open);
+            focus.sleep(
+                fresh
+                    || self.advanced_open
+                    || self.lock.open
+                    || !has_keys(ctx, MenuWindow::Options),
+            );
+            focus.share_frame(if self.advanced_open {
+                Some(&self.advanced.focus)
+            } else {
+                self.lock.open.then(|| &*self.lock.focus())
+            });
             // A page of Extras is none of the tabs.
             let page = active.unwrap_or(PAGES.len() + self.extras.number_of_page());
             focus.begin(ctx, (PAGES.len(), page), &PROPERTY_BUTTONS);
@@ -1248,17 +1215,6 @@ impl OptionsUi {
             self.rebinding_cmd = None;
         }
     }
-}
-
-/// The place of a window that may have been dragged, but not off the screen.
-fn moved_window(screen: Rect, window: Rect, drag: &mut Vec2) -> Rect {
-    let free = (screen.size() - window.size()).max(Vec2::ZERO);
-    let min = (window.min + *drag).round();
-    let min = min.clamp(screen.min, screen.min + free);
-    if min != (window.min + *drag).round() {
-        *drag = min - window.min;
-    }
-    Rect::from_min_size(min, window.size())
 }
 
 /// A place of the page Extras on the screen.

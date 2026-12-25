@@ -13,7 +13,8 @@ use crate::ui::vgui_theme::VguiPalette;
 use crate::ui::vgui2::{
     ScrollRange, TrackerBorder, TrackerCtx, VguiRuntime, draw_tracker_check_button_rect,
     draw_tracker_combo_box_with_rows, draw_tracker_scroll_bar_by, draw_tracker_text_entry_rect,
-    localized, paint_tracker_border, paint_tracker_label_rect, tracker_border_inset, wheel_notches,
+    localized, paint_tracker_border, paint_tracker_label_rect, tracker_border_inside,
+    wheel_notches,
 };
 
 /// Where the parts of an option stand in its row (0x1003c380). The numbers are pixels of the
@@ -156,8 +157,7 @@ impl ScriptList {
         loc: Option<&LocalizationTable>,
     ) {
         let border = TrackerBorder::ButtonDepressed;
-        let inset = tracker_border_inset(rt, tc, border);
-        let inner = Rect::from_min_max(list.min + inset, list.max - Vec2::splat(1.0));
+        let inner = tracker_border_inside(rt, border, list);
         let tall = tc.t(28.0);
         let mut range = ScrollRange {
             first: self.first,
@@ -190,6 +190,18 @@ impl ScriptList {
         }
         ui.set_clip_rect(clip);
         paint_tracker_border(ui.painter(), rt, tc, border, list, None);
+    }
+}
+
+/// How the original writes the numbers of a script when its dialog is left with OK
+/// (`CScriptObject`, 0x1003d3f0): with six places.
+pub(crate) fn write_numbers(options: &[ScrOption], cvars: &mut CVarRegistry) {
+    for option in options {
+        if matches!(option.kind, ScrOptionKind::Number { .. })
+            && let Ok(number) = cvars.get_str(&option.cvar).trim().parse::<f32>()
+        {
+            cvars.set(&option.cvar, format!("{number:.6}"));
+        }
     }
 }
 

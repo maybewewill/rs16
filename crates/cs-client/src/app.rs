@@ -85,10 +85,10 @@ use cs_client::ui::screens::{
     Belongings, BuyClassTeamMenuUi, BuyGridCtx, BuyGridLook, BuyMenuRenderCtx, CommandMenuUi,
     DemoPlayerUi, DemoUiAction, DialogRenderCtx, DisconnectErrorDialog, GridBind, LoadingDialogUi,
     MenuWindow, MenuWindows, MotdRenderCtx, MotdVguiUi, PlayerListDialogUi, PlayerListSource,
-    ServerPasswordUi, ServerWindowCtx, SpecSidebarPlayer, SpectatorMode, SpectatorRenderCtx,
-    SpectatorVguiUi, VguiMenuKind, WindowKey, collect_spec_sidebar_players, decode_voice_ban_file,
-    encode_voice_ban_file, follow_server_windows, grid_bind, motd::WINDOW_BRIEFING,
-    voice_ban_lines, window_key,
+    QuitQuestion, ServerPasswordUi, ServerWindowCtx, SpecSidebarPlayer, SpectatorMode,
+    SpectatorRenderCtx, SpectatorVguiUi, VguiMenuKind, WindowKey, collect_spec_sidebar_players,
+    decode_voice_ban_file, encode_voice_ban_file, follow_server_windows, grid_bind,
+    motd::WINDOW_BRIEFING, voice_ban_lines, window_key,
 };
 use cs_client::ui::server_menu::{
     draw_styled_text_menu_vgui, draw_text_menu_vgui, menu_key_enabled,
@@ -411,7 +411,7 @@ pub struct Cs16App {
     password_ui: ServerPasswordUi,
     disconnect_err_ui: DisconnectErrorDialog,
     /// `quit prompt` confirmation (GameUI `QuitConfirmation`).
-    quit_prompt_open: bool,
+    quit_ui: QuitQuestion,
     menu_windows: MenuWindows,
     /// `voice_ban.dt` was read into [`PlayerListDialogUi::muted_ids`].
     voice_ban_loaded: bool,
@@ -714,7 +714,7 @@ impl Cs16App {
             demo_player_ui: DemoPlayerUi::default(),
             password_ui: ServerPasswordUi::default(),
             disconnect_err_ui: DisconnectErrorDialog::default(),
-            quit_prompt_open: false,
+            quit_ui: QuitQuestion::default(),
             menu_windows: MenuWindows::default(),
             voice_ban_loaded: false,
             pause_notices: PauseNotices::default(),
@@ -1128,7 +1128,7 @@ impl Cs16App {
             MenuWindow::DemoPlayer => self.demo_player_ui.open,
             MenuWindow::Password => self.password_ui.open,
             MenuWindow::DisconnectError => self.disconnect_err_ui.open,
-            MenuWindow::QuitPrompt => self.quit_prompt_open,
+            MenuWindow::QuitPrompt => self.quit_ui.open,
             MenuWindow::NewGame => self.menu_ui.new_game_open,
             MenuWindow::FindServers => self.menu_ui.find_servers_open,
         };
@@ -1143,7 +1143,7 @@ impl Cs16App {
             MenuWindow::DemoPlayer => self.demo_player_ui.open = false,
             MenuWindow::Password => self.password_ui.open = false,
             MenuWindow::DisconnectError => self.disconnect_err_ui.open = false,
-            MenuWindow::QuitPrompt => self.quit_prompt_open = false,
+            MenuWindow::QuitPrompt => self.quit_ui.open = false,
             MenuWindow::NewGame => self.menu_ui.new_game_open = false,
             MenuWindow::FindServers => self.menu_ui.find_servers_open = false,
         }
@@ -2394,7 +2394,7 @@ impl Cs16App {
                         self.end_session();
                     }
                     EngineAction::QuitPrompt => {
-                        self.quit_prompt_open = true;
+                        self.quit_ui.open = true;
                         self.menu_ui.visible = true;
                     }
                     EngineAction::Quit => {
@@ -5700,24 +5700,14 @@ impl Cs16App {
         let mut vban_cmd = None;
         let mut demo_actions = Vec::new();
         let mut pw_submit = None;
+        let mut quit_from_prompt = false;
         if menu_shown {
             let (ctx, vgui) = (&rt.egui_ctx, &mut self.vgui_rt);
             vban_cmd = self.player_list_ui.show(ctx, vgui, &players, &dlg_ctx);
             demo_actions = self.demo_player_ui.show(ctx, vgui, &dlg_ctx);
             pw_submit = self.password_ui.show(ctx, vgui, &dlg_ctx);
             self.disconnect_err_ui.show(ctx, vgui, &dlg_ctx);
-        }
-        let mut quit_from_prompt = false;
-        if self.quit_prompt_open && menu_shown {
-            let labels = quit_prompt_texts(self.loc.as_ref());
-            match draw_quit_prompt(&rt.egui_ctx, &labels) {
-                Some(true) => {
-                    self.quit_prompt_open = false;
-                    quit_from_prompt = true;
-                }
-                Some(false) => self.quit_prompt_open = false,
-                None => {}
-            }
+            quit_from_prompt = self.quit_ui.show(ctx, vgui, &dlg_ctx);
         }
         let mod_decisions = draw_mod_approval_prompt(&rt.egui_ctx, &pending_mod_approvals);
         let mut mount_path_requested: Option<PathBuf> = None;
@@ -7379,61 +7369,6 @@ fn should_use_100hz_cmd_grid(
     effective_fps_limit(fps_max, fps_override, false, state, max_clients) > 105.0
 }
 
-/// Title, body and OK/Cancel labels of the `quit prompt` message box (`#GameUI_QuitConfirmation*`).
-fn quit_prompt_texts(loc: Option<&LocalizationTable>) -> [String; 4] {
-    let get = |token: &str, fb: &str| {
-        loc.map(|l| l.resolve(token))
-            .filter(|r| !r.is_empty() && !r.starts_with('#'))
-            .unwrap_or(fb)
-            .to_string()
-    };
-    [
-        get("#GameUI_QuitConfirmationTitle", "Quit game"),
-        get(
-            "#GameUI_QuitConfirmationText",
-            "Do you wish to stop playing now?",
-        ),
-        get("#GameUI_OK", "OK"),
-        get("#GameUI_Cancel", "Cancel"),
-    ]
-}
-
-/// Modal OK/Cancel quit confirmation: `Some(true)` = quit, `Some(false)` = stay, `None` = undecided.
-fn draw_quit_prompt(ctx: &egui::Context, labels: &[String; 4]) -> Option<bool> {
-    let [title, text, ok, cancel] = labels;
-    let mut decision = None;
-    egui::Window::new(title.as_str())
-        .title_bar(false)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .show(ctx, |ui| {
-            let fg = ui.visuals().text_color();
-            fallback_text::label(ui, title.as_str(), 13.0, fg);
-            let widgets = &ui.visuals().widgets;
-            let style = fallback_text::ButtonStyle {
-                text: fg,
-                fill: widgets.inactive.weak_bg_fill,
-                fill_hover: widgets.hovered.weak_bg_fill,
-                border: widgets.inactive.bg_stroke.color,
-            };
-            fallback_text::label(ui, text.as_str(), 13.0, fg);
-            ui.horizontal(|ui| {
-                let min = egui::vec2(60.0, 22.0);
-                if fallback_text::button(ui, ok.as_str(), 13.0, style, min).clicked() {
-                    decision = Some(true);
-                }
-                if fallback_text::button(ui, cancel.as_str(), 13.0, style, min).clicked() {
-                    decision = Some(false);
-                }
-            });
-        });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        decision = Some(false);
-    }
-    decision
-}
-
 /// Converts 1-based `HudState.players` entity keys to 0-based `ScoreRow.slot` and `names` keys.
 ///
 /// `bots` are the 0-based slots whose userinfo has `*bot > 0`; `local_slot` is the viewer's
@@ -7654,10 +7589,13 @@ mod tests {
 
     #[test]
     fn gap_032_quit_prompt_uses_gameui_quit_confirmation_strings_with_ok_cancel() {
-        let none = quit_prompt_texts(None);
+        let none = QuitQuestion::texts(None);
         assert_eq!(none[0], "Quit game");
         assert_eq!(none[1], "Do you wish to stop playing now?");
-        assert_eq!((none[2].as_str(), none[3].as_str()), ("OK", "Cancel"));
+        assert_eq!(
+            (none[2].as_str(), none[3].as_str()),
+            ("Quit game", "Cancel")
+        );
         let mut loc = LocalizationTable::default();
         loc.insert_text(
             "\"lang\"
@@ -7665,14 +7603,14 @@ mod tests {
 \"Tokens\"
 {
 \"GameUI_QuitConfirmationTitle\"	\"Spiel beenden\"
-\"GameUI_OK\"	\"Okay\"
+\"GameUI_Quit\"	\"Beenden\"
 }
 }
 ",
         );
-        let some = quit_prompt_texts(Some(&loc));
+        let some = QuitQuestion::texts(Some(&loc));
         assert_eq!(some[0], "Spiel beenden");
-        assert_eq!(some[2], "Okay");
+        assert_eq!(some[2], "Beenden");
         assert_eq!(some[3], "Cancel", "missing tokens fall back to English");
     }
 
@@ -8518,7 +8456,7 @@ mod tests {
         let windows: [fn(&mut Cs16App); 5] = [
             |app| app.options_ui.open = true,
             |app| app.player_list_ui.open = true,
-            |app| app.quit_prompt_open = true,
+            |app| app.quit_ui.open = true,
             |app| app.menu_ui.new_game_open = true,
             |app| app.menu_ui.find_servers_open = true,
         ];

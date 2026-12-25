@@ -11,7 +11,8 @@ use super::{KbActEntry, OptionsRenderCtx, OptionsUi, STANDARD_BIND_ACTIONS, pars
 use crate::ui::vgui2::focus::take_key;
 use crate::ui::vgui2::{
     ScrollRange, TrackerBorder, TrackerCtx, TrackerForm, VguiRuntime, draw_tracker_scroll_bar_by,
-    localized, paint_tracker_border, paint_tracker_label_rect, tracker_border_inset, wheel_notches,
+    localized, paint_tracker_border, paint_tracker_label_rect, tracker_border_inside,
+    wheel_notches,
 };
 
 const LIST: &str = "listpanel_keybindlist";
@@ -400,7 +401,6 @@ impl OptionsUi {
         let header = rt.tracker_font_tall(tc, "DefaultVerySmall") + 7.0;
         let layout = Layout::new(lines, header, tc.t(20.0));
         let border = TrackerBorder::ButtonDepressed;
-        let inset = tracker_border_inset(rt, tc, border);
         let mut range = ScrollRange {
             first: self.keyboard.first,
             page: list.height() as usize,
@@ -442,7 +442,7 @@ impl OptionsUi {
 
         let p = ui.painter().clone();
         p.rect_filled(list, 0.0, tc.palette.window_bg);
-        let inner = Rect::from_min_max(list.min + inset, list.max - Vec2::splat(1.0));
+        let inner = tracker_border_inside(rt, border, list);
         if scrolls {
             let bar = Rect::from_min_size(
                 Pos2::new(inner.left() + list.width() - bar_wide - 2.0, inner.top()),

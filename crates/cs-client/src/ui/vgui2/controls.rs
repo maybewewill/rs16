@@ -12,7 +12,7 @@ use egui::{
     Align, Color32, CornerRadius, FontId, Key, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2,
 };
 
-use super::focus::WindowFocus;
+use super::focus::{WindowFocus, take_key};
 use super::font_atlas::VguiTextDrawOpts;
 use super::runtime::{VguiRuntime, VguiUiSound};
 use super::scroll_bar::{ScrollRange, WHEEL_ROWS, draw_tracker_scroll_bar, wheel_notches};
@@ -1192,8 +1192,24 @@ pub struct TrackerListView<'a> {
     pub rows: &'a [Vec<String>],
     /// Shown while there are no rows.
     pub empty_text: &'a str,
-    /// The list has the keys of the window.
-    pub has_keys: bool,
+}
+
+/// Where the keys of a list go from the row `at` (0x1006c890). `top` is the first row on a page of
+/// `page` rows.
+fn list_key_target(key: egui::Key, at: Option<usize>, top: usize, page: usize) -> Option<usize> {
+    let at = at.unwrap_or(0);
+    let bottom = (top + page).saturating_sub(1);
+    Some(match key {
+        egui::Key::Home => 0,
+        egui::Key::End => usize::MAX,
+        egui::Key::PageUp if at > top => top,
+        egui::Key::PageUp => (at + 1).saturating_sub(page),
+        egui::Key::PageDown if at < bottom => bottom,
+        egui::Key::PageDown => (at + page).saturating_sub(1),
+        egui::Key::ArrowUp => at.saturating_sub(1),
+        egui::Key::ArrowDown => at + 1,
+        _ => return None,
+    })
 }
 
 /// A `vgui2::ListPanel` as GameUI.dll draws it (0x1006da10, 0x1006d670). Gives the row that was
@@ -1283,35 +1299,30 @@ pub fn draw_tracker_list_view(
 
     let order = list_sort_order(list.rows, sort);
     let at = |selected: Option<usize>| order.iter().position(|&row| Some(row) == selected);
-    if list.has_keys && !order.is_empty() {
-        let last = order.len() - 1;
-        let now = at(*selected_row);
-        let mut place = now;
-        tc.ctx.input(|i| {
-            let step = |from: Option<usize>, by: isize| {
-                Some(from.map_or(0, |v| v.saturating_add_signed(by).min(last)))
-            };
-            for event in &i.events {
-                let egui::Event::Key {
-                    key, pressed: true, ..
-                } = event
-                else {
-                    continue;
-                };
-                place = match key {
-                    egui::Key::ArrowDown => step(place, 1),
-                    egui::Key::ArrowUp => step(place, -1),
-                    egui::Key::PageDown => step(place, on_page as isize),
-                    egui::Key::PageUp => step(place, -(on_page as isize)),
-                    egui::Key::Home => Some(0),
-                    egui::Key::End => Some(last),
-                    _ => place,
-                };
+    let has_keys = tc.focus.is_some_and(|focus| {
+        let mut focus = focus.borrow_mut();
+        focus.stop(id_salt, false, true);
+        if hit.is_pointer_button_down_on() {
+            focus.give(id_salt);
+        }
+        focus.has(id_salt)
+    });
+    if has_keys && !order.is_empty() {
+        for key in [
+            egui::Key::Home,
+            egui::Key::End,
+            egui::Key::PageUp,
+            egui::Key::PageDown,
+            egui::Key::ArrowUp,
+            egui::Key::ArrowDown,
+        ] {
+            while take_key(tc.ctx, key) {
+                if let Some(row) = list_key_target(key, at(*selected_row), offset, on_page) {
+                    let row = row.min(order.len() - 1);
+                    *selected_row = Some(order[row]);
+                    offset = offset.clamp((row + 1).saturating_sub(on_page), row);
+                }
             }
-        });
-        if let Some(place) = place.filter(|_| place != now) {
-            *selected_row = Some(order[place]);
-            offset = offset.clamp((place + 1).saturating_sub(on_page), place);
         }
     }
 
@@ -1353,7 +1364,7 @@ pub fn draw_tracker_list_view(
         }
         let selected = *selected_row == Some(row);
         if selected {
-            let color = if list.has_keys {
+            let color = if has_keys {
                 tc.palette.selection_bg
             } else {
                 Color32::from_rgb(40, 46, 34)

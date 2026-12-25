@@ -37,19 +37,20 @@ impl ListPlaces {
     fn new(tc: &TrackerCtx<'_>, combo: Rect, rows: usize, page: usize) -> Self {
         let row_h = tc.t(22.0);
         let min = Pos2::new(combo.left(), combo.bottom() + tc.t(1.0));
-        let tall = row_h * rows.min(page) as f32 + 1.0;
+        // The insets of its border on the right and below; the original takes both for the height.
+        let tall = row_h * rows.min(page) as f32 + 2.0;
         let menu = Rect::from_min_size(min, Vec2::new(combo.width() + tc.t(5.0), tall));
         let wide = tc.t(15.0);
         let bar = (rows > page).then(|| {
             Rect::from_min_max(
-                Pos2::new(menu.right() - 1.0 - wide, menu.top() + 1.0),
-                menu.max,
+                Pos2::new(menu.right() - wide, menu.top() + 1.0),
+                Pos2::new(menu.right(), menu.bottom() - 1.0),
             )
         });
         let taken = if bar.is_some() { wide } else { 0.0 };
         Self {
             menu,
-            row: Vec2::new(combo.width() - 1.0 - taken, row_h),
+            row: Vec2::new(combo.width() - taken, row_h),
             bar,
         }
     }
@@ -116,11 +117,23 @@ pub fn draw_tracker_combo_box_with_rows(
         }
         open = !open;
     }
+    let plain_id = id.with("plain");
+    let mut plain = has_focus && tc.ctx.data(|d| d.get_temp(plain_id)).unwrap_or(false);
     if has_focus && !was_open {
         // The blank that SPACE types closes the list again at once.
-        take_key(tc.ctx, Key::Space);
+        if take_key(tc.ctx, Key::Space)
+            && let Some(focus) = tc.focus
+        {
+            focus.borrow_mut().flash_list();
+        }
         open |= take_key(tc.ctx, Key::Enter);
+        // These move the cursor in the text, which nobody sees, and nothing is marked any more
+        // (0x10064380).
+        for key in [Key::ArrowLeft, Key::ArrowRight, Key::Home, Key::End] {
+            plain |= take_key(tc.ctx, key);
+        }
     }
+    tc.ctx.data_mut(|d| d.insert_temp(plain_id, plain));
     open &= !items.is_empty();
 
     let p = ui.painter();
@@ -132,7 +145,7 @@ pub fn draw_tracker_combo_box_with_rows(
     let text = items.get(*selected).map_or("", String::as_str);
     let line = EntryLine {
         text,
-        selected: has_focus && !open,
+        selected: has_focus && !open && !plain,
         enabled,
     };
     paint_entry_line(ui, rt, tc, r, button.left(), &line);

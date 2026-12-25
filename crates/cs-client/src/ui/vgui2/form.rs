@@ -4,8 +4,10 @@ use cs_assets::scheme::LocalizationTable;
 use cs_assets::vgui_res::{TextAlignment, VguiControlSpec, VguiResDocument};
 use egui::{Color32, Pos2, Rect, Vec2};
 
+use super::border::{TrackerBorder, paint_tracker_border};
 use super::button::{
-    draw_tracker_button_rect, draw_tracker_check_button_rect, draw_tracker_radio_button_rect,
+    draw_tracker_button_rect, draw_tracker_check_button_rect, draw_tracker_icon_button_rect,
+    draw_tracker_radio_button_rect,
 };
 use super::combo::draw_tracker_combo_box_with_rows;
 use super::controls::{TrackerCtx, draw_tracker_text_entry_rect, paint_tracker_label_rect};
@@ -260,10 +262,62 @@ impl<'a> TrackerForm<'a> {
         enabled: bool,
     ) -> bool {
         let text = self.text(field, token);
+        self.button_with(ui, rt, field, &text, or, enabled)
+    }
+
+    /// A button with a text of the program.
+    pub fn button_with(
+        &self,
+        ui: &mut egui::Ui,
+        rt: &mut VguiRuntime,
+        field: &str,
+        text: &str,
+        or: [f32; 4],
+        enabled: bool,
+    ) -> bool {
         let align = (self.spec(field)).map_or(TextAlignment::West, |s| s.text_alignment);
         let rect = self.rect(field, or);
-        draw_tracker_button_rect(ui, rt, &self.tc, field, rect, &text, align, false, enabled)
+        draw_tracker_button_rect(ui, rt, &self.tc, field, rect, text, align, false, enabled)
             .clicked()
+    }
+
+    /// A button with a picture instead of a text.
+    pub fn icon_button(
+        &self,
+        ui: &mut egui::Ui,
+        rt: &mut VguiRuntime,
+        field: &str,
+        icon: &str,
+        or: [f32; 4],
+    ) -> bool {
+        let rect = self.rect(field, or);
+        draw_tracker_icon_button_rect(ui, rt, &self.tc, field, rect, icon)
+    }
+
+    /// A line across the window (`Divider`, 0x10083e10).
+    pub fn divider(&self, ui: &egui::Ui, rt: &VguiRuntime, field: &str, or: [f32; 4]) {
+        let line = TrackerBorder::ButtonDepressed;
+        let place = self.rect(field, or);
+        paint_tracker_border(ui.painter(), rt, &self.tc, line, place, None);
+    }
+
+    /// The picture of an `ImagePanel`, as large as the file says.
+    pub fn picture(&self, ui: &egui::Ui, rt: &mut VguiRuntime, field: &str, or: [f32; 4]) {
+        let Some(name) = self.spec(field).map(|s| s.image.trim()) else {
+            return;
+        };
+        let known = [".tga", ".bmp", ".png"];
+        let ends = |end: &&str| name.to_ascii_lowercase().ends_with(end);
+        let file = if known.iter().any(ends) {
+            name.to_string()
+        } else {
+            format!("{name}.tga")
+        };
+        if let Some(texture) = rt.ensure_texture(self.tc.ctx, self.tc.vfs, &file) {
+            let all = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            let place = self.rect(field, or);
+            ui.painter().image(texture.id(), place, all, Color32::WHITE);
+        }
     }
 
     /// The upper left corner.

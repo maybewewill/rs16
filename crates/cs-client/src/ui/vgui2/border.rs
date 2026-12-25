@@ -186,11 +186,15 @@ pub fn paint_tracker_border(
     }
 }
 
-/// How far a border moves what stands inside it.
-pub fn tracker_border_inset(rt: &VguiRuntime, tc: &TrackerCtx<'_>, border: TrackerBorder) -> Vec2 {
-    let [x, y, ..] = border.spec(&rt.tracker_scheme).inset;
-    let up = |v: i32| (v as f32 * tc.scale).ceil();
-    Vec2::new(up(x), up(y))
+/// What a border leaves of a control for its contents. The numbers of the file are pixels of the
+/// screen (vgui2.dll 0x100019e0, GameUI.dll 0x10048140).
+pub fn tracker_border_inside(rt: &VguiRuntime, border: TrackerBorder, rect: Rect) -> Rect {
+    let inset = border.spec(&rt.tracker_scheme).inset;
+    let [left, top, right, bottom] = inset.map(|n| n as f32);
+    Rect::from_min_max(
+        rect.min + Vec2::new(left, top),
+        rect.max - Vec2::new(right, bottom),
+    )
 }
 
 /// The dots of `Label::DrawDashedLine` (GameUI.dll 0x1004df50) for one line: they begin at the

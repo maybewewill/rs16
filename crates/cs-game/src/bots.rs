@@ -604,11 +604,11 @@ fn sync_settings_from_cvars(g: &mut GameState, eng: &EngineApi<'_>) {
         let s = val.trim();
         matches!(s, "1" | "true" | "TRUE" | "yes" | "on") || s.eq_ignore_ascii_case("true")
     });
-    if let Some(vfs) = g.vfs.clone()
-        && g.bots.settings.bot_profile_db != g.bots.loaded_profile_db_name
+    if g.bots.settings.bot_profile_db != g.bots.loaded_profile_db_name
+        && let Some(vfs) = &g.vfs
     {
         let db_name = g.bots.settings.bot_profile_db.clone();
-        g.bots.load_profile_db(&vfs, &db_name);
+        g.bots.load_profile_db(vfs, &db_name);
     }
 }
 

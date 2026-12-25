@@ -111,6 +111,12 @@ pub struct WindowFocus {
     listed: (Vec<Stop>, Vec<Stop>),
     /// Another window is in front and has the keys.
     asleep: bool,
+    /// The page has lost the black frame to the window until the focus moves.
+    no_default: bool,
+    /// The focus has moved since the window opened.
+    walked: bool,
+    /// A window of this one has taken the black frame.
+    frame_gone: bool,
 }
 
 impl WindowFocus {
@@ -150,6 +156,12 @@ impl WindowFocus {
     /// Another window is in front of this one, or no more.
     pub fn sleep(&mut self, asleep: bool) {
         self.asleep = asleep;
+    }
+
+    /// `child` is an open window that belongs to this one. As soon as the focus moves there, one of
+    /// its buttons takes the black frame.
+    pub fn share_frame(&mut self, child: Option<&WindowFocus>) {
+        self.frame_gone = child.is_some_and(|child| child.walked);
     }
 
     /// A control is drawn. Only those that are on are walked through.
@@ -202,6 +214,7 @@ impl WindowFocus {
     /// Gives the keyboard to a control, as a click on it does.
     pub fn give(&mut self, id: &str) {
         self.list = None;
+        self.has_moved();
         if self.frame_places.iter().any(|(name, _)| *name == id) {
             self.part = Part::Frame;
             self.frame.current = Some(id.into());
@@ -231,6 +244,11 @@ impl WindowFocus {
         self.list.take().is_some()
     }
 
+    /// A list that closes as soon as it opens takes the black frame from the button of the page.
+    pub fn flash_list(&mut self) {
+        self.no_default = true;
+    }
+
     /// A key goes down on the button that has the focus.
     pub fn hold(&mut self, id: &str, key: Key) {
         self.held = Some((id.into(), key));
@@ -251,8 +269,11 @@ impl WindowFocus {
     /// The button with the black frame. A button keeps it only while it has the focus itself; then
     /// it goes back to that of the page or of the window.
     pub fn default_button(&self) -> Option<&str> {
+        if self.frame_gone {
+            return None;
+        }
         // An open list has the focus, and it is no part of the page.
-        if self.list.is_some() || self.asleep {
+        if self.list.is_some() || self.asleep || self.no_default {
             return self.frame.default.as_deref();
         }
         match self.part {
@@ -298,7 +319,15 @@ impl WindowFocus {
         }
     }
 
+    fn has_moved(&mut self) {
+        self.no_default = false;
+        self.walked = true;
+    }
+
     fn step(&mut self, step: Step) {
+        if step != Step::Enter {
+            self.has_moved();
+        }
         match (step, self.part) {
             (Step::Enter, _) => {
                 self.pressed = self.default_button().map(str::to_string);

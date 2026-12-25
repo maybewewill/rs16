@@ -6,7 +6,7 @@ use egui::response::Flags;
 use egui::{Color32, Key, Pos2, Rect, Sense, Vec2};
 
 use super::border::{
-    TrackerBorder, paint_tracker_border, paint_tracker_focus_frame, tracker_border_inset,
+    TrackerBorder, paint_tracker_border, paint_tracker_focus_frame, tracker_border_inside,
     tracker_color,
 };
 use super::controls::{DISABLED_SHADOW, DISABLED_TEXT, TrackerCtx, paint_tracker_icon, whole};
@@ -177,35 +177,83 @@ pub fn draw_tracker_button_rect(
     default_btn: bool,
     enabled: bool,
 ) -> egui::Response {
+    let face = ButtonFace {
+        default: default_btn,
+        enabled,
+    };
+    draw_button(ui, rt, tc, id_salt, rect, face, |ui, rt, inside, color| {
+        let content = Content {
+            icon: None,
+            text: label,
+            align,
+            color,
+            enabled,
+        };
+        paint_content(ui, rt, tc, inside, &content);
+    })
+}
+
+/// A button with the picture `file` and no text. Gives whether it was pressed.
+pub fn draw_tracker_icon_button_rect(
+    ui: &mut egui::Ui,
+    rt: &mut VguiRuntime,
+    tc: &TrackerCtx<'_>,
+    id_salt: &str,
+    rect: Rect,
+    file: &str,
+) -> bool {
+    let face = ButtonFace {
+        default: false,
+        enabled: true,
+    };
+    draw_button(ui, rt, tc, id_salt, rect, face, |ui, rt, inside, _| {
+        let Some(texture) = rt.ensure_texture(tc.ctx, tc.vfs, file) else {
+            return;
+        };
+        let size = (texture.size_vec2() * tc.scale).floor();
+        let left = inside.left() + tc.t(TEXT_INSET);
+        let top = inside.top() + ((inside.height() - size.y) * 0.5).trunc();
+        paint_tracker_icon(ui.painter(), rt, tc, file, Pos2::new(left, top), size);
+    })
+    .clicked()
+}
+
+struct ButtonFace {
+    default: bool,
+    enabled: bool,
+}
+
+/// The ground, the frames and the presses of a button. `content` gets the place inside its border
+/// and the colour of its text.
+fn draw_button(
+    ui: &mut egui::Ui,
+    rt: &mut VguiRuntime,
+    tc: &TrackerCtx<'_>,
+    id_salt: &str,
+    rect: Rect,
+    face: ButtonFace,
+    content: impl FnOnce(&egui::Ui, &mut VguiRuntime, Rect, Color32),
+) -> egui::Response {
     let r = whole(rect);
-    let press = press_button(ui, tc, id_salt, r, enabled);
-    let default = press.default || (default_btn && tc.focus.is_none());
+    let press = press_button(ui, tc, id_salt, r, face.enabled);
+    let default = press.default || (face.default && tc.focus.is_none());
     // `Button::GetBorder` (0x1004f8e0).
     let border = if press.down {
         TrackerBorder::ButtonDepressed
-    } else if press.has_focus || (default && enabled) {
+    } else if press.has_focus || (default && face.enabled) {
         TrackerBorder::ButtonKeyFocus
     } else {
         TrackerBorder::Button
     };
     let (fg, bg) = button_colors(rt, tc, &press);
     ui.painter().rect_filled(r, 0.0, bg);
-    let inside = r.translate(tracker_border_inset(rt, tc, border));
-    paint_content(
-        ui,
-        rt,
-        tc,
-        inside,
-        &Content {
-            icon: None,
-            text: label,
-            align,
-            color: fg,
-            enabled,
-        },
-    );
+    let inside = tracker_border_inside(rt, border, r);
+    content(ui, rt, inside, fg);
     if press.has_focus {
-        paint_tracker_focus_frame(ui.painter(), tc, inside);
+        // It is as large as the button and goes with the contents.
+        let frame = r.translate(inside.min - r.min);
+        let clip = inside.intersect(ui.clip_rect());
+        paint_tracker_focus_frame(&ui.painter().with_clip_rect(clip), tc, frame);
     }
     paint_tracker_border(ui.painter(), rt, tc, border, r, None);
     press.response
@@ -298,18 +346,10 @@ fn press_choice(
     enabled: bool,
 ) -> (bool, bool) {
     let has = tc.focus.is_some_and(|focus| focus.borrow().has(name)) && enabled;
-    // Its own keys go before those of a button.
-    let space = has && take_key(tc.ctx, Key::Space);
-    if let Some(focus) = tc.focus.filter(|_| has)
-        && take_key(tc.ctx, Key::Enter)
-    {
-        focus.borrow_mut().hold(name, Key::Enter);
-    }
-    let enter = tc.focus.is_some_and(|focus| {
-        focus.borrow().held(name) == Some(Key::Enter) && !tc.ctx.input(|i| i.key_down(Key::Enter))
-    });
+    // Unlike a button it does not wait until the key is up again.
+    let key = has && (take_key(tc.ctx, Key::Space) || take_key(tc.ctx, Key::Enter));
     let press = press_button(ui, tc, name, rect, enabled);
-    (press.clicked() || space || enter, press.has_focus)
+    (press.clicked() || key, press.has_focus)
 }
 
 /// `vgui2::RadioButton` (0x10078270, 0x10078500). Gives whether it is chosen now.

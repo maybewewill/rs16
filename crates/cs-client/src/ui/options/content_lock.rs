@@ -84,7 +84,7 @@ impl OptionsUi {
         let screen = tc.ctx.content_rect();
         let middle = screen.min + ((screen.size() - size) * 0.5).floor();
         let window = Rect::from_min_size(middle, size);
-        let window = super::moved_window(screen, window, &mut self.lock.drag);
+        let window = crate::ui::vgui2::moved_window(screen, window, &mut self.lock.drag);
         let locked = self.content_locked;
         let (mut ok, mut cancel) = (false, false);
         let title = localized(o.loc, "#GameUI_ContentLock", "Content lock");

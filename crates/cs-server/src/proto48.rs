@@ -1949,7 +1949,6 @@ fn process_pending_http<G: GameDll + 'static>(
     load_map: &mut dyn FnMut(&str) -> Result<ServerMap, String>,
 ) -> bool {
     let mut quit_requested = false;
-    let studio_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     while let Ok(req) = rx.try_recv() {
         match req {
             PendingHttpRequest::ServersJson { host, reply } => {
@@ -1962,13 +1961,14 @@ fn process_pending_http<G: GameDll + 'static>(
             }
             PendingHttpRequest::Admin { head, body, reply } => {
                 let view = AdminHttpRequest::from_http_request(&head, &body);
+                let studio_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 let mut bridge = ServerAdminBridge {
                     server,
                     runtime,
                     now,
                     load_map,
                     quit_requested: &mut quit_requested,
-                    studio_root: studio_root.clone(),
+                    studio_root,
                 };
                 let resp = AdminRouter::handle(&view, &mut bridge);
                 let _ = reply.send(resp);
@@ -2071,6 +2071,33 @@ impl FramePacer {
                 std::hint::spin_loop();
             }
         }
+    }
+}
+
+/// When the next frame is due.
+///
+/// A frame counts from the moment it was due, not from the one the sleep ended at. A sleep ends up
+/// to half a millisecond late, now more and now less, and the engine passes over a frame that comes
+/// less than `1 / (sys_ticrate + 1)` after the last one (`Host_FilterTime`): 10 ms would be lost.
+struct FrameSchedule {
+    due: f64,
+}
+
+impl FrameSchedule {
+    /// The time of the frame that begins at `now`.
+    fn frame_time(&self, now: f64) -> f64 {
+        self.due.min(now)
+    }
+
+    /// Plans the frame after the one that ended at `now`; gives how long to wait for it, unless it
+    /// is due already. Then it counts from now on, and nothing is caught up.
+    fn plan(&mut self, now: f64, frame_secs: f64) -> Option<f64> {
+        self.due = (self.due + frame_secs).min(now + frame_secs);
+        if self.due <= now {
+            self.due = now;
+            return None;
+        }
+        Some(self.due)
     }
 }
 
@@ -2262,11 +2289,11 @@ fn serve<G: GameDll + 'static>(
     runtime.set_map_context(vfs.clone(), initial_collision, &map_name);
     runtime.begin_round_recording(&mut server, start_now);
 
-    let mut next_frame = start_now;
+    let mut schedule = FrameSchedule { due: start_now };
     let mut load_map = |name: &str| load_server_map(vfs, name);
     loop {
         let now = clock.now();
-        let sim_now = tick_clock.advance(now);
+        let sim_now = tick_clock.advance(schedule.frame_time(now));
         server.frame(&mut net, sim_now);
         runtime.step_from_server(&mut server, now);
         if server.is_shutting_down() {
@@ -2306,13 +2333,8 @@ fn serve<G: GameDll + 'static>(
             return Ok(());
         }
         let frame_secs = 1.0 / current_ticrate(&server);
-        let after = clock.now();
-        next_frame = (next_frame + frame_secs).min(after + frame_secs);
-        if next_frame > after {
-            pacer.sleep_until(&clock, next_frame);
-        } else {
-            // Behind schedule: start counting again from now instead of catching up.
-            next_frame = after;
+        if let Some(due) = schedule.plan(clock.now(), frame_secs) {
+            pacer.sleep_until(&clock, due);
         }
     }
 }
@@ -4048,6 +4070,30 @@ def on_hang(player, args):
         assert_eq!(FramePacer::margin(0.0006, Some(2)), 0.004);
         assert_eq!(FramePacer::margin(0.0006, Some(3)), f64::INFINITY);
         assert!((0.016..=0.020).contains(&FramePacer::margin(0.0146, None)));
+    }
+
+    #[test]
+    fn no_frame_is_lost_when_the_sleep_ends_unevenly() {
+        let mut server = stub_server();
+        let mut net = cs_transport::LoopbackHub::new();
+        let mut now = 1.0;
+        let mut tick_clock = ServerTickClock::new(now, 100.0);
+        let mut schedule = FrameSchedule { due: now };
+        let mut last = 0.0;
+        for late in [0.0, 0.0005, 0.0, 0.0008, 0.0001, 0.0012, 0.0, 0.0004] {
+            let at = tick_clock.advance(schedule.frame_time(now + late));
+            assert!((at - last - 0.01).abs() < 1e-9, "{at} after {last}");
+            let before = server.sv_time();
+            server.frame(&mut net, at);
+            assert!((server.sv_time() - before - 0.01).abs() < 1e-9, "{late}");
+            last = at;
+            // The work of the frame.
+            now = schedule.plan(now + late + 0.001, 0.01).unwrap();
+        }
+        // A frame that took too long: the next one comes at once and counts from then on.
+        assert_eq!(schedule.plan(now + 0.035, 0.01), None);
+        assert_eq!(schedule.frame_time(now + 0.036), now + 0.035);
+        assert_eq!(schedule.plan(now + 0.036, 0.01), Some(now + 0.045));
     }
 
     #[test]

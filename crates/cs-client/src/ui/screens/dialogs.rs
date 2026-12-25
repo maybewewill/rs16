@@ -8,19 +8,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cs_assets::scheme::LocalizationTable;
-use cs_assets::vgui_res::TextAlignment;
 use cs_vfs::Vfs;
-use egui::{Color32, CornerRadius, Key, Pos2, Rect, Sense, TextureHandle, Vec2};
+use egui::{Key, TextureHandle, Vec2};
 
-use crate::ui::SizedArea;
-use crate::ui::vgui_assets::{TrackerWindowCfg, show_tracker_window, show_tracker_window_ordered};
-use crate::ui::vgui_theme::{VguiPalette, paint_vgui_bevel};
-use crate::ui::vgui2::controls::{draw_tracker_text_entry_rect, draw_vgui_progress_bar};
+use super::menu_windows::{MenuWindow, has_keys};
+use crate::ui::vgui_theme::VguiPalette;
+use crate::ui::vgui2::controls::draw_vgui_progress_bar;
 use crate::ui::vgui2::{
-    TrackerCtx, TrackerListView, VguiRuntime, draw_tracker_button_rect, draw_tracker_close_button,
-    draw_tracker_list_panel_rect, draw_tracker_list_view, paint_tracker_bevel_rect,
-    paint_tracker_label_rect, paint_tracker_size_grip, paint_tracker_title,
-    tracker_close_button_rect,
+    DialogLook, DialogState, MessageTexts, TrackerCtx, TrackerForm, TrackerListView, VguiRuntime,
+    WindowParts, draw_tracker_list_view, draw_tracker_slider_rect, localized,
 };
 
 fn dialog_tracker_ctx<'a>(ctx: &'a egui::Context, d: &'a DialogRenderCtx<'a>) -> TrackerCtx<'a> {
@@ -33,6 +29,12 @@ fn dialog_tracker_ctx<'a>(ctx: &'a egui::Context, d: &'a DialogRenderCtx<'a>) ->
         scale: (screen.height() / 720.0).max(1.0),
         focus: None,
     }
+}
+
+/// The size of a window as its layout file has it, in pixels of the screen.
+fn window_size(rt: &VguiRuntime, tc: &TrackerCtx<'_>, file: &str, or: [f32; 2]) -> Vec2 {
+    let [wide, tall] = rt.doc_window_size(file, or);
+    Vec2::new(tc.t(wide), tc.t(tall))
 }
 
 /// Render context for modal `TrackerScheme.res` GameUI dialogs.
@@ -51,9 +53,11 @@ pub struct LoadingDialogUi {
     pub progress: f32,
     pub secondary_progress: Option<(String, f32)>,
     pub vac_secure: bool,
+    pub window: DialogState,
 }
 
 impl LoadingDialogUi {
+    /// Gives true when the player stops it.
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -63,219 +67,74 @@ impl LoadingDialogUi {
         if !self.visible {
             return false;
         }
-        let primary_res = match (self.secondary_progress.is_some(), self.vac_secure) {
-            (true, true) => "resource/LoadingDialogDualProgressVAC.res",
-            (true, false) => "resource/LoadingDialogDualProgress.res",
-            (false, true) => "resource/LoadingDialogVAC.res",
-            (false, false) => "resource/LoadingDialog.res",
-        };
-        let fallback_res = if self.secondary_progress.is_some() {
-            "resource/LoadingDialogDualProgress.res"
-        } else {
-            "resource/LoadingDialog.res"
+        let dual = self.secondary_progress.is_some();
+        let (file, plain, size) = match (dual, self.vac_secure) {
+            (true, true) => (LOADING_DUAL_VAC_RES, LOADING_DUAL_RES, [380.0, 256.0]),
+            (true, false) => (LOADING_DUAL_RES, LOADING_DUAL_RES, [380.0, 176.0]),
+            (false, true) => (LOADING_VAC_RES, LOADING_RES, [380.0, 215.0]),
+            (false, false) => (LOADING_RES, LOADING_RES, [380.0, 112.0]),
         };
         if let Some(v) = d.vfs {
-            runtime.load_res(v, primary_res);
-            if primary_res != fallback_res {
-                runtime.load_res(v, fallback_res);
-            }
+            runtime.load_res(v, file);
+            runtime.load_res(v, plain);
         }
-        let res_path = if runtime.doc(primary_res).is_some() {
-            primary_res
+        let file = if runtime.doc(file).is_some() {
+            file
         } else {
-            fallback_res
+            plain
         };
-        let default_sz = match (self.secondary_progress.is_some(), self.vac_secure) {
-            (true, true) => [380.0, 256.0],
-            (true, false) => [380.0, 176.0],
-            (false, true) => [380.0, 215.0],
-            (false, false) => [380.0, 112.0],
+        let tc = dialog_tracker_ctx(ctx, d);
+        let title = localized(d.loc, "#GameUI_Loading", "Loading...");
+        let look = DialogLook {
+            area: "cs16_vgui_loading",
+            order: egui::Order::Foreground,
+            title: &title,
+            icon: d.steam_icon,
+            size: window_size(runtime, &tc, file, size),
+            parts: WindowParts {
+                close: false,
+                grip: false,
+            },
+            asleep: false,
         };
-        let frame = runtime.doc_window_size(res_path, default_sz);
-        let cancel_lbl = runtime
-            .doc_label(res_path, "CancelButton", d.loc)
-            .unwrap_or_else(|| "Cancel".to_string());
         // `CLoadingDialog::OnKeyCodeTyped` (`GameUI.dll` `0x1002da90`): `KEY_ESCAPE` (70) runs
         // `OnCommand("Cancel")`, i.e. exactly what the Cancel button does.
-        let mut cancel_clicked = ctx.input(|i| i.key_pressed(Key::Escape));
-        let title = if self.vac_secure {
-            "Connecting (VAC Secure)..."
-        } else {
-            "Loading..."
-        };
-        let status = d
-            .loc
-            .map_or(self.status_text.as_str(), |l| l.resolve(&self.status_text))
-            .to_string();
-
-        // The window stands in the middle; its lengths follow the scale, cut to whole pixels.
-        let screen = ctx.content_rect();
-        let tc = dialog_tracker_ctx(ctx, d);
-        let scaled = |v: f32| (v * tc.scale).trunc();
-        let size = Vec2::new(scaled(frame[0]), scaled(frame[1]));
-        let centred = screen.min + ((screen.size() - size) / 2.0).max(Vec2::ZERO);
-        let origin = centred.floor();
-        let window = Rect::from_min_size(origin, size);
-
-        egui::Area::new(egui::Id::unique("cs16_vgui_loading"))
-            .fade_in(false)
-            .order(egui::Order::Foreground)
-            .fixed_pos(origin)
-            .show_sized(ctx, size, |ui| {
-                let rt = &mut *runtime;
-                ui.allocate_exact_size(size, Sense::hover());
-                let p = ui.painter();
-                p.rect_filled(window, CornerRadius::ZERO, tc.palette.control_bg);
-                paint_tracker_bevel_rect(p, window, true, tc.palette);
-                paint_tracker_title(p, rt, &tc, window, title, d.steam_icon);
-                let dual = self.secondary_progress.is_some();
-                let place = |rt: &VguiRuntime, field: &str, fb: [f32; 4]| -> Rect {
-                    let r = res_abs_rect(rt, res_path, field, fb);
-                    Rect::from_min_size(
-                        Pos2::new(origin.x + scaled(r[0]), origin.y + scaled(r[1])),
-                        Vec2::new(scaled(r[2]), scaled(r[3])),
-                    )
-                };
-                let (fb_info, fb_bar, fb_cancel) = if dual {
-                    (
-                        [20.0, 34.0, 340.0, 24.0],
-                        [20.0, 58.0, 260.0, 24.0],
-                        [288.0, 132.0, 72.0, 24.0],
-                    )
-                } else {
-                    (
-                        [20.0, 34.0, 340.0, 24.0],
-                        [20.0, 64.0, 260.0, 24.0],
-                        [288.0, 64.0, 72.0, 24.0],
-                    )
-                };
-                let info_r = place(rt, "InfoLabel", fb_info);
-                let bar_r = place(rt, "Progress", fb_bar);
-                let cancel_r = place(rt, "CancelButton", fb_cancel);
-                // `InfoLabel` is `dulltext`; its `.res` text is replaced by the status line.
-                paint_tracker_label_rect(
-                    ui.painter(),
-                    rt,
-                    &tc,
-                    info_r,
-                    &status,
-                    "Default",
-                    TextAlignment::West,
-                    d.palette.dim_text,
-                    false,
-                    true,
+        let mut cancelled = ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut state = std::mem::take(&mut self.window);
+        state.show(runtime, &tc, &look, |ui, rt, tc, window| {
+            let form = TrackerForm::new(rt, tc, d.loc, file, window);
+            let status = localized(d.loc, &self.status_text, &self.status_text);
+            form.label_with(ui, rt, "InfoLabel", &status, [20.0, 34.0, 340.0, 24.0]);
+            let bar = |ui: &egui::Ui, field: &str, or: [f32; 4], done: f32| {
+                let place = form.rect(field, or);
+                draw_vgui_progress_bar(ui.painter(), place, done, tc.scale, d.palette);
+            };
+            let top = if dual { 58.0 } else { 64.0 };
+            bar(ui, "Progress", [20.0, top, 260.0, 24.0], self.progress);
+            if let Some((label, done)) = &self.secondary_progress {
+                let at = [20.0, 90.0, 340.0, 24.0];
+                form.label_with(ui, rt, "SecondaryProgressLabel", label, at);
+                bar(ui, "Progress2", [20.0, 132.0, 260.0, 24.0], *done);
+            }
+            let top = if dual { 132.0 } else { 64.0 };
+            let at = [288.0, top, 72.0, 24.0];
+            cancelled |= form.button(ui, rt, "CancelButton", "#GameUI_Cancel", at, true);
+            // The files for a secured server have a shield and a note (`GameUI.dll` `0x1002de06`,
+            // `0x1002ded8`).
+            if self.vac_secure {
+                let down = if dual { 64.0 } else { 0.0 };
+                form.divider(ui, rt, "Divider1", [20.0, 104.0 + down, 340.0, 2.0]);
+                form.picture(ui, rt, "VACImage", [30.0, 130.0 + down, 64.0, 64.0]);
+                let (token, at) = (
+                    "#VAC_ConnectingToSecureServer",
+                    [90.0, 120.0 + down, 260.0, 74.0],
                 );
-                draw_vgui_progress_bar(ui.painter(), bar_r, self.progress, tc.scale, d.palette);
-                if draw_tracker_button_rect(
-                    ui,
-                    rt,
-                    &tc,
-                    "dlg_loading_cancel",
-                    cancel_r,
-                    &cancel_lbl,
-                    TextAlignment::West,
-                    false,
-                    true,
-                )
-                .clicked()
-                {
-                    cancel_clicked = true;
-                }
-                if let Some((ref label, frac)) = self.secondary_progress {
-                    let sub_r = place(rt, "SecondaryProgressLabel", [20.0, 90.0, 340.0, 24.0]);
-                    let bar2_r = place(rt, "Progress2", [20.0, 132.0, 260.0, 24.0]);
-                    paint_tracker_label_rect(
-                        ui.painter(),
-                        rt,
-                        &tc,
-                        sub_r,
-                        label,
-                        "Default",
-                        TextAlignment::West,
-                        d.palette.dim_text,
-                        false,
-                        true,
-                    );
-                    draw_vgui_progress_bar(ui.painter(), bar2_r, frac, tc.scale, d.palette);
-                }
-                // `LoadingDialogVAC.res` / `LoadingDialogDualProgressVAC.res` (`GameUI.dll`
-                // `0x1002de06`, `0x1002ded8`): render `Divider1`, `VACImage` (`resource/icon_vac`),
-                // and `VACInfoLabel` (`#VAC_ConnectingToSecureServer`).
-                if self.vac_secure {
-                    let (fb_div, fb_img, fb_vac_lbl) = if dual {
-                        (
-                            [20.0, 168.0, 340.0, 2.0],
-                            [30.0, 190.0, 64.0, 64.0],
-                            [90.0, 180.0, 260.0, 60.0],
-                        )
-                    } else {
-                        (
-                            [20.0, 104.0, 340.0, 2.0],
-                            [30.0, 130.0, 64.0, 64.0],
-                            [90.0, 120.0, 260.0, 74.0],
-                        )
-                    };
-                    let div_r = place(rt, "Divider1", fb_div);
-                    ui.painter()
-                        .rect_filled(div_r, CornerRadius::ZERO, d.palette.control_dark_bg);
-                    paint_vgui_bevel(ui.painter(), div_r, false, d.palette);
-
-                    let vac_img_r = place(rt, "VACImage", fb_img);
-                    let raw_img = rt
-                        .doc(res_path)
-                        .and_then(|doc| doc.find("VACImage"))
-                        .map(|s| s.image.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "resource/icon_vac".to_string());
-                    let img_lower = raw_img.to_ascii_lowercase();
-                    let vac_img_path = if img_lower.ends_with(".tga")
-                        || img_lower.ends_with(".bmp")
-                        || img_lower.ends_with(".png")
-                    {
-                        raw_img
-                    } else {
-                        format!("{raw_img}.tga")
-                    };
-                    if let Some(tex) = rt.ensure_texture(ctx, d.vfs, &vac_img_path) {
-                        ui.painter().image(
-                            tex.id(),
-                            vac_img_r,
-                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-                    }
-
-                    let vac_lbl_r = place(rt, "VACInfoLabel", fb_vac_lbl);
-                    let vac_text = rt
-                        .doc_label(res_path, "VACInfoLabel", d.loc)
-                        .or_else(|| {
-                            d.loc
-                                .map(|l| l.resolve("#VAC_ConnectingToSecureServer").to_string())
-                                .filter(|s| !s.is_empty() && !s.starts_with('#'))
-                        })
-                        .unwrap_or_else(|| {
-                            "Note: This server is VAC-secured.\n\nCheating will result in a permanent ban."
-                                .to_string()
-                        });
-                    paint_tracker_label_rect(
-                        ui.painter(),
-                        rt,
-                        &tc,
-                        vac_lbl_r,
-                        &vac_text,
-                        "Default",
-                        TextAlignment::West,
-                        d.palette.base_text,
-                        true,
-                        true,
-                    );
-                }
-            });
-        if cancel_clicked {
-            self.visible = false;
-            return true;
-        }
-        false
+                form.label(ui, rt, "VACInfoLabel", token, at);
+            }
+        });
+        self.window = state;
+        self.visible &= !cancelled;
+        cancelled
     }
 }
 
@@ -370,7 +229,7 @@ pub struct PlayerListDialogUi {
     slot_order: Vec<u8>,
     /// The rows belong to this opening of the window.
     listed: bool,
-    drag_offset: Vec2,
+    pub window: DialogState,
 }
 
 impl PlayerListDialogUi {
@@ -475,6 +334,7 @@ impl PlayerListDialogUi {
         format!("vban {:x}", self.muted_mask)
     }
 
+    /// Gives the new `vban` command when the button was pressed.
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -489,153 +349,70 @@ impl PlayerListDialogUi {
         if let Some(v) = d.vfs {
             runtime.load_res(v, PLAYER_LIST_RES);
         }
-        // The key that opened the window does nothing in it.
-        let opened_now = !self.listed;
-        if opened_now {
+        if !self.listed {
             self.list_players(players);
         }
-
-        let loc_or = |tok: &str, fb: &str| -> String {
-            if let Some(l) = d.loc {
-                let r = l.resolve(tok);
-                if !r.is_empty() && !r.starts_with('#') {
-                    return r.to_string();
-                }
-            }
-            fb.to_string()
-        };
-
+        let text = |token: &str, or: &str| localized(d.loc, token, or);
         let tc = dialog_tracker_ctx(ctx, d);
-        let scaled = |v: f32| (v * tc.scale).trunc();
-        let screen = ctx.content_rect();
-        let frame_base = runtime.doc_window_size(PLAYER_LIST_RES, [467.0, 388.0]);
-        let size = Vec2::new(scaled(frame_base[0]), scaled(frame_base[1]));
-        let free = (screen.size() - size).max(Vec2::ZERO);
-        let place = ((free * 0.5).floor() + self.drag_offset).clamp(Vec2::ZERO, free);
-        let dlg_rect = Rect::from_min_size(screen.min + place.round(), size);
-
-        let mut close_now = ctx.input(|i| i.key_pressed(Key::Escape));
-        let mut out_vban = None;
         let title = match players.server {
-            Some(server) => loc_or("#GameUI_PlayerListDialogTitle", "Current players - %s1")
+            Some(server) => text("#GameUI_PlayerListDialogTitle", "Current players - %s1")
                 .replace("%s1", server),
-            None => loc_or("#GameUI_CurrentPlayers", "Current players"),
+            None => text("#GameUI_CurrentPlayers", "Current players"),
         };
-        let col_name = loc_or("#GameUI_PlayerName", "Player name");
-        let col_props = loc_or("#GameUI_Properties", "Properties");
-        let empty_lbl = loc_or(
-            "#GameUI_NoOtherPlayersInGame",
-            "There are no other players in the game.",
-        );
-        let close_lbl = runtime
-            .doc_label(PLAYER_LIST_RES, "Button1", d.loc)
-            .unwrap_or_else(|| loc_or("#GameUI_Close", "Close"));
-
-        let place_of = |field: &str, fallback: [f32; 4]| {
-            let r = res_abs_rect(runtime, PLAYER_LIST_RES, field, fallback);
-            Rect::from_min_size(
-                dlg_rect.min + Vec2::new(scaled(r[0]), scaled(r[1])),
-                Vec2::new(scaled(r[2]), scaled(r[3])),
-            )
+        let has_keys = has_keys(ctx, MenuWindow::PlayerList);
+        let look = DialogLook {
+            area: "cs16_vgui_playerlist",
+            order: egui::Order::Foreground,
+            title: &title,
+            icon: d.steam_icon,
+            size: window_size(runtime, &tc, PLAYER_LIST_RES, [467.0, 388.0]),
+            parts: WindowParts {
+                close: true,
+                grip: true,
+            },
+            asleep: !has_keys,
         };
-        let list_r = place_of("PlayerList", [28.0, 38.0, 410.0, 279.0]);
-        let mute_r = place_of("MuteButton", [173.0, 326.0, 144.0, 24.0]);
-        let close_btn_r = place_of("Button1", [352.0, 352.0, 86.0, 24.0]);
+        let mut close = has_keys && ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut vban = None;
+        let mut state = std::mem::take(&mut self.window);
+        close |= state.show(runtime, &tc, &look, |ui, rt, tc, window| {
+            let form = TrackerForm::new(rt, tc, d.loc, PLAYER_LIST_RES, window);
+            let name = text("#GameUI_PlayerName", "Player name");
+            let props = text("#GameUI_Properties", "Properties");
+            let empty = text(
+                "#GameUI_NoOtherPlayersInGame",
+                "There are no other players in the game.",
+            );
+            let list = TrackerListView {
+                columns: &[(name.as_str(), 128.0), (props.as_str(), 80.0)],
+                rows: &self.rows,
+                empty_text: &empty,
+            };
+            let place = form.rect("PlayerList", [28.0, 38.0, 410.0, 279.0]);
+            let before = self.selected_row;
+            let row = &mut self.selected_row;
+            draw_tracker_list_view(ui, rt, tc, "PlayerList", place, &list, row);
+            if self.selected_row != before {
+                self.refresh_properties(players);
+            }
 
-        egui::Area::new(egui::Id::unique("cs16_vgui_playerlist"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(dlg_rect.min)
-            .show_sized(ctx, dlg_rect.size(), |ui| {
-                ui.allocate_exact_size(dlg_rect.size(), Sense::hover());
-                let p = ui.painter();
-                p.rect_filled(dlg_rect, CornerRadius::ZERO, tc.palette.control_bg);
-                paint_tracker_bevel_rect(p, dlg_rect, true, tc.palette);
-                let grip = (14.0 * tc.scale).trunc();
-                paint_tracker_size_grip(p, runtime, &tc, dlg_rect, grip);
-
-                let title_drag = Rect::from_min_size(
-                    dlg_rect.min,
-                    Vec2::new(dlg_rect.width() - scaled(28.0), scaled(28.0)),
-                );
-                let drag_resp = ui.interact(
-                    title_drag,
-                    ui.make_persistent_id("plist_title_drag"),
-                    Sense::drag(),
-                );
-                if drag_resp.dragged() {
-                    self.drag_offset += drag_resp.drag_delta();
-                }
-                paint_tracker_title(ui.painter(), runtime, &tc, dlg_rect, &title, d.steam_icon);
-                let close_r = tracker_close_button_rect(dlg_rect, tc.scale);
-                if draw_tracker_close_button(ui, runtime, &tc, "plist_close", close_r) {
-                    close_now = true;
-                }
-
-                // Another control or window that took the keys keeps them.
-                let has_keys = !opened_now && ctx.memory(|m| m.focused().is_none());
-                let before = self.selected_row;
-                draw_tracker_list_view(
-                    ui,
-                    runtime,
-                    &tc,
-                    "cs16_playerlist",
-                    list_r,
-                    &TrackerListView {
-                        columns: &[(col_name.as_str(), 128.0), (col_props.as_str(), 80.0)],
-                        rows: &self.rows,
-                        empty_text: &empty_lbl,
-                        has_keys: has_keys || opened_now,
-                    },
-                    &mut self.selected_row,
-                );
-                if self.selected_row != before {
-                    self.refresh_properties(players);
-                }
-
-                let target = self.mutable_slot(players);
-                let is_muted = target.is_some_and(|slot| self.muted_mask & (1u32 << slot) != 0);
-                let mute_lbl = if is_muted {
-                    loc_or("#GameUI_UnmuteIngameVoice", "Unmute in-game voice")
-                } else {
-                    loc_or("#GameUI_MuteIngameVoice", "Mute in-game voice")
-                };
-                let clicked = draw_tracker_button_rect(
-                    ui,
-                    runtime,
-                    &tc,
-                    "dlg_plist_mute",
-                    mute_r,
-                    &mute_lbl,
-                    TextAlignment::West,
-                    target.is_some(),
-                    target.is_some(),
-                )
-                .clicked();
-                // It is the default button of the window.
-                if clicked || has_keys && ctx.input(|i| i.key_pressed(Key::Enter)) {
-                    out_vban = self.toggle_mute_selected(players);
-                }
-
-                if draw_tracker_button_rect(
-                    ui,
-                    runtime,
-                    &tc,
-                    "dlg_plist_close",
-                    close_btn_r,
-                    &close_lbl,
-                    TextAlignment::West,
-                    false,
-                    true,
-                )
-                .clicked()
-                {
-                    close_now = true;
-                }
-            });
-        if close_now {
-            self.open = false;
-        }
-        out_vban
+            let target = self.mutable_slot(players);
+            let muted = target.is_some_and(|slot| self.muted_mask & (1u32 << slot) != 0);
+            let mute = if muted {
+                text("#GameUI_UnmuteIngameVoice", "Unmute in-game voice")
+            } else {
+                text("#GameUI_MuteIngameVoice", "Mute in-game voice")
+            };
+            let at = [173.0, 326.0, 144.0, 24.0];
+            if form.button_with(ui, rt, "MuteButton", &mute, at, target.is_some()) {
+                vban = self.toggle_mute_selected(players);
+            }
+            let at = [352.0, 352.0, 86.0, 24.0];
+            close |= form.button(ui, rt, "Button1", "#GameUI_Close", at, true);
+        });
+        self.window = state;
+        self.open &= !close;
+        vban
     }
 }
 
@@ -661,6 +438,20 @@ pub enum DemoUiAction {
     JumpEnd,
 }
 
+/// The buttons of the demo player: name, place and command, which names its picture, too.
+const DEMO_BUTTONS: [(&str, f32, &str); 10] = [
+    ("LoadButton", 12.0, "load"),
+    ("StartButton", 56.0, "start"),
+    ("SlowerButton", 84.0, "slower"),
+    ("StepBButton", 112.0, "stepb"),
+    ("PauseButton", 140.0, "pause"),
+    ("PlayButton", 168.0, "play"),
+    ("StepFButton", 196.0, "stepf"),
+    ("FasterButton", 224.0, "faster"),
+    ("EndButton", 252.0, "end"),
+    ("StopButton", 426.0, "stop"),
+];
+
 /// VGUI2 Demo Player dialog (`DemoPlayerDialog.res` / `DemoPlayerFileDialog.res`).
 #[derive(Debug, Clone)]
 pub struct DemoPlayerUi {
@@ -676,6 +467,8 @@ pub struct DemoPlayerUi {
     /// Modal `DemoPlayerFileDialog.res` child window (`GameUI.dll` `0x100270da`).
     pub file_dialog_open: bool,
     pub file_dialog_selected: Option<usize>,
+    pub window: DialogState,
+    pub file_window: DialogState,
 }
 
 impl Default for DemoPlayerUi {
@@ -692,6 +485,8 @@ impl Default for DemoPlayerUi {
             duration_secs: 0.0,
             file_dialog_open: false,
             file_dialog_selected: None,
+            window: DialogState::default(),
+            file_window: DialogState::default(),
         }
     }
 }
@@ -766,6 +561,7 @@ impl DemoPlayerUi {
             .replace("%s3", &state)
     }
 
+    /// `CDemoPlayerDialog` (`GameUI.dll` `0x10025720`).
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -778,252 +574,76 @@ impl DemoPlayerUi {
         }
         if let Some(v) = d.vfs {
             runtime.load_res(v, DEMO_PLAYER_RES);
-            runtime.load_res(v, "resource/DemoPlayerFileDialog.res");
+            runtime.load_res(v, DEMO_PLAYER_FILE_RES);
         }
-        // `CDemoPlayerDialog` ctor (`GameUI.dll` `0x100259c3..0x100259f8`): `464x96` (`0x1d0 x 0x60`)
-        // normally (`464x128` only when `IsMasterMode()` is active).
-        let frame = [464.0_f32, 96.0];
-        let mut still_open = self.open;
-        show_tracker_window(
-            ctx,
-            runtime,
-            &mut still_open,
-            &TrackerWindowCfg {
-                id: "cs16_vgui_demoplayer",
-                title: "Demo Player",
-                default_pos: Pos2::new(200.0, 340.0),
-                default_size: Vec2::new(frame[0] - 16.0, frame[1] - 16.0),
-                min_size: Vec2::new(frame[0] - 16.0, frame[1] - 16.0),
-                resizable: false,
-                palette: d.palette,
-                steam_icon: d.steam_icon,
-                vfs: d.vfs,
+        let tc = dialog_tracker_ctx(ctx, d);
+        let title = localized(d.loc, "#GameUI_DemoPlayer", "Demo Player");
+        let look = DialogLook {
+            area: "cs16_vgui_demoplayer",
+            order: egui::Order::Foreground,
+            title: &title,
+            icon: d.steam_icon,
+            size: Vec2::new(tc.t(464.0), tc.t(96.0)),
+            parts: WindowParts {
+                close: true,
+                grip: false,
             },
-            |ui, rt| {
-                let tc = dialog_tracker_ctx(ctx, d);
-                let origin = ui.min_rect().min - Vec2::splat(8.0);
-                let place = |rt: &VguiRuntime, field: &str, fb: [f32; 4]| -> Rect {
-                    let r = res_abs_rect(rt, DEMO_PLAYER_RES, field, fb);
-                    Rect::from_min_size(
-                        Pos2::new(origin.x + r[0], origin.y + r[1]),
-                        Vec2::new(r[2], r[3]),
-                    )
-                };
-                ui.allocate_rect(
-                    Rect::from_min_size(origin, Vec2::new(frame[0], frame[1])),
-                    Sense::hover(),
-                );
-                // `TimeSlider`: the port keeps tick resolution so seeking stays exact.
-                let slider_r = place(rt, "TimeSlider", [4.0, 32.0, 456.0, 32.0]);
-                let prev_tick = self.tick;
-                let mut slider_ui = ui.new_child(egui::UiBuilder::new().max_rect(slider_r));
-                slider_ui.spacing_mut().slider_width = slider_r.width() - 8.0;
-                if slider_ui
-                    .add(
-                        egui::Slider::new(&mut self.tick, 0..=self.total_ticks.max(1))
-                            .show_value(false),
-                    )
-                    .changed()
-                    && self.tick != prev_tick
-                    && self.duration_secs > 0.0
-                {
-                    let ratio = f64::from(self.tick) / f64::from(self.total_ticks.max(1));
-                    actions.push(DemoUiAction::Seek(ratio * self.duration_secs));
+            asleep: self.file_dialog_open || !has_keys(ctx, MenuWindow::DemoPlayer),
+        };
+        let mut state = std::mem::take(&mut self.window);
+        let mut pressed = None;
+        let closed = state.show(runtime, &tc, &look, |ui, rt, tc, window| {
+            let form = TrackerForm::new(rt, tc, d.loc, DEMO_PLAYER_RES, window);
+            let place = form.rect("TimeSlider", [4.0, 32.0, 456.0, 32.0]);
+            // The slider counts in hundredths.
+            let end = self.total_ticks.max(1) as f32 / 100.0;
+            let mut at = self.tick as f32 / 100.0;
+            if draw_tracker_slider_rect(ui, rt, tc, "TimeSlider", place, &mut at, 0.0, end, "", "")
+            {
+                self.tick = (at * 100.0).round() as u32;
+                if self.duration_secs > 0.0 {
+                    let part = f64::from(at / end);
+                    actions.push(DemoUiAction::Seek(part * self.duration_secs));
                 }
-                for (field, lbl, act, icon_path, fb) in [
-                    (
-                        "StartButton",
-                        "|<",
-                        "start",
-                        "resource/icon_start.tga",
-                        [56.0, 64.0, 24.0, 24.0],
-                    ),
-                    (
-                        "SlowerButton",
-                        "<<",
-                        "slower",
-                        "resource/icon_slower.tga",
-                        [84.0, 64.0, 24.0, 24.0],
-                    ),
-                    (
-                        "StepBButton",
-                        "<",
-                        "stepb",
-                        "resource/icon_stepb.tga",
-                        [112.0, 64.0, 24.0, 24.0],
-                    ),
-                    (
-                        "PauseButton",
-                        "||",
-                        "pause",
-                        "resource/icon_pause.tga",
-                        [140.0, 64.0, 24.0, 24.0],
-                    ),
-                    (
-                        "PlayButton",
-                        ">",
-                        "play",
-                        "resource/icon_play.tga",
-                        [168.0, 64.0, 24.0, 24.0],
-                    ),
-                    (
-                        "StepFButton",
-                        ">",
-                        "stepf",
-                        "resource/icon_stepf.tga",
-                        [196.0, 64.0, 24.0, 24.0],
-                    ),
-                    (
-                        "FasterButton",
-                        ">>",
-                        "faster",
-                        "resource/icon_faster.tga",
-                        [224.0, 64.0, 24.0, 24.0],
-                    ),
-                    (
-                        "EndButton",
-                        ">|",
-                        "end",
-                        "resource/icon_end.tga",
-                        [252.0, 64.0, 24.0, 24.0],
-                    ),
-                    (
-                        "StopButton",
-                        "[]",
-                        "stop",
-                        "resource/icon_stop.tga",
-                        [426.0, 64.0, 24.0, 24.0],
-                    ),
-                ] {
-                    let btn_r = place(rt, field, fb);
-                    let tex = rt.ensure_texture(ctx, d.vfs, icon_path);
-                    let resp = ui.interact(
-                        btn_r,
-                        ui.make_persistent_id(("cs16_demo_btn", act)),
-                        Sense::click(),
-                    );
-                    let down = resp.is_pointer_button_down_on();
-                    let bg = if down {
-                        d.palette.window_bg
-                    } else if resp.hovered() {
-                        d.palette.control_dark_bg
-                    } else {
-                        d.palette.control_bg
-                    };
-                    ui.painter().rect_filled(btn_r, CornerRadius::ZERO, bg);
-                    paint_vgui_bevel(ui.painter(), btn_r, !down, d.palette);
-                    if let Some(t) = tex {
-                        ui.painter().image(
-                            t.id(),
-                            btn_r.shrink(3.0),
-                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-                    } else {
-                        paint_tracker_label_rect(
-                            ui.painter(),
-                            rt,
-                            &tc,
-                            btn_r,
-                            lbl,
-                            "DefaultSmall",
-                            TextAlignment::Center,
-                            d.palette.base_text,
-                            false,
-                            true,
-                        );
-                    }
-                    if resp.clicked() {
-                        self.step_command(act);
-                        match act {
-                            "start" => actions.push(DemoUiAction::JumpStart),
-                            "end" => actions.push(DemoUiAction::JumpEnd),
-                            "slower" | "faster" => {
-                                actions.push(DemoUiAction::SetSpeed(self.speed));
-                            }
-                            "stepb" => actions.push(DemoUiAction::StepBack),
-                            "stepf" => actions.push(DemoUiAction::StepForward),
-                            "pause" | "play" => actions.push(DemoUiAction::TogglePause),
-                            "stop" => actions.push(DemoUiAction::Stop),
-                            _ => {}
-                        }
-                    }
+            }
+            for (field, x, command) in DEMO_BUTTONS {
+                let icon = format!("resource/icon_{command}.tga");
+                if form.icon_button(ui, rt, field, &icon, [x, 64.0, 24.0, 24.0]) {
+                    pressed = Some(command);
                 }
-                // `TimeLabel` (284,64,142x24, west-aligned, not dull).
-                let time_r = place(rt, "TimeLabel", [284.0, 64.0, 142.0, 24.0]);
-                paint_tracker_label_rect(
-                    ui.painter(),
-                    rt,
-                    &tc,
-                    time_r,
-                    &self.formatted_time_label(d.loc),
-                    "Default",
-                    TextAlignment::West,
-                    d.palette.base_text,
-                    false,
-                    true,
-                );
-                // `LoadButton` (12,64,24x24): uses `resource/icon_load.tga` when available and
-                // unconditionally opens `DemoPlayerFileDialog.res` (`GameUI.dll` `0x100270da`).
-                let load_r = place(rt, "LoadButton", [12.0, 64.0, 24.0, 24.0]);
-                let load_tex = rt.ensure_texture(ctx, d.vfs, "resource/icon_load.tga");
-                let load_clicked = if let Some(t) = load_tex {
-                    let resp = ui.interact(
-                        load_r,
-                        ui.make_persistent_id("dlg_demo_load"),
-                        Sense::click(),
-                    );
-                    let down = resp.is_pointer_button_down_on();
-                    let bg = if down {
-                        d.palette.window_bg
-                    } else if resp.hovered() {
-                        d.palette.control_dark_bg
-                    } else {
-                        d.palette.control_bg
-                    };
-                    ui.painter().rect_filled(load_r, CornerRadius::ZERO, bg);
-                    paint_vgui_bevel(ui.painter(), load_r, !down, d.palette);
-                    ui.painter().image(
-                        t.id(),
-                        load_r.shrink(3.0),
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                    resp.clicked()
-                } else {
-                    draw_tracker_button_rect(
-                        ui,
-                        rt,
-                        &tc,
-                        "dlg_demo_load",
-                        load_r,
-                        "...",
-                        TextAlignment::Center,
-                        true,
-                        true,
-                    )
-                    .clicked()
-                };
-                if load_clicked {
+            }
+            let at = [284.0, 64.0, 142.0, 24.0];
+            let time = self.formatted_time_label(d.loc);
+            form.label_with(ui, rt, "TimeLabel", &time, at);
+        });
+        self.window = state;
+        if let Some(command) = pressed {
+            self.step_command(command);
+            actions.extend(match command {
+                "load" => {
                     self.file_dialog_open = true;
-                    if self.available_demos.is_empty()
-                        && let Some(v) = d.vfs
-                    {
-                        self.available_demos = v.list_dir("", Some("dem"));
-                    }
+                    None
                 }
-            },
-        );
+                "start" => Some(DemoUiAction::JumpStart),
+                "end" => Some(DemoUiAction::JumpEnd),
+                "slower" | "faster" => Some(DemoUiAction::SetSpeed(self.speed)),
+                "stepb" => Some(DemoUiAction::StepBack),
+                "stepf" => Some(DemoUiAction::StepForward),
+                "pause" | "play" => Some(DemoUiAction::TogglePause),
+                _ => Some(DemoUiAction::Stop),
+            });
+        }
         if self.file_dialog_open {
             self.show_file_dialog(ctx, runtime, d, &mut actions);
         }
-        if !still_open {
+        if closed {
             self.open = false;
             self.file_dialog_open = false;
         }
         actions
     }
 
+    /// `CDemoPlayerFileDialog` (`GameUI.dll` `0x10027001`).
     fn show_file_dialog(
         &mut self,
         ctx: &egui::Context,
@@ -1036,124 +656,59 @@ impl DemoPlayerUi {
         {
             self.available_demos = v.list_dir("", Some("dem"));
         }
-        let loc_or = |tok: &str, fb: &str| -> String {
-            d.loc
-                .map(|l| l.resolve(tok))
-                .filter(|r| !r.is_empty() && !r.starts_with('#'))
-                .map_or_else(|| fb.to_string(), str::to_string)
+        let tc = dialog_tracker_ctx(ctx, d);
+        let title = localized(d.loc, "#GameUI_LoadDemo", "Choose Demo File");
+        let column = localized(d.loc, "#GameUI_DemoFile", "Demo File");
+        let names = self.available_demos.iter();
+        let rows: Vec<Vec<String>> = names.map(|name| vec![name.clone()]).collect();
+        let look = DialogLook {
+            area: "cs16_vgui_demo_file_dialog",
+            order: egui::Order::Foreground,
+            title: &title,
+            icon: d.steam_icon,
+            size: Vec2::new(tc.t(278.0), tc.t(380.0)),
+            parts: WindowParts {
+                close: true,
+                grip: false,
+            },
+            asleep: !has_keys(ctx, MenuWindow::DemoPlayer),
         };
-        let title = loc_or("#GameUI_LoadDemo", "Choose Demo File");
-        let load_lbl = runtime
-            .doc_label(DEMO_PLAYER_FILE_RES, "LoadButton", d.loc)
-            .unwrap_or_else(|| loc_or("#GameUI_Load", "Load"));
-        let cancel_lbl = runtime
-            .doc_label(DEMO_PLAYER_FILE_RES, "CancelButton", d.loc)
-            .unwrap_or_else(|| loc_or("#GameUI_Cancel", "Cancel"));
-        let col_demo = loc_or("#GameUI_DemoFile", "Demo File");
-        // `CDemoPlayerFileDialog` ctor (`GameUI.dll` `0x10027001`): 278 (`0x116`) wide, 380 tall.
-        let frame = [278.0_f32, 380.0];
-        let mut still_open = self.file_dialog_open;
-        let mut close_now = ctx.input(|i| i.key_pressed(Key::Escape));
-        let rows: Vec<Vec<String>> = self
-            .available_demos
-            .iter()
-            .map(|name| vec![name.clone()])
-            .collect();
-        show_tracker_window(
-            ctx,
-            runtime,
-            &mut still_open,
-            &TrackerWindowCfg {
-                id: "cs16_vgui_demo_file_dialog",
-                title: &title,
-                default_pos: Pos2::new(260.0, 140.0),
-                default_size: Vec2::new(frame[0] - 16.0, frame[1] - 16.0),
-                min_size: Vec2::new(frame[0] - 16.0, frame[1] - 16.0),
-                resizable: false,
-                palette: d.palette,
-                steam_icon: d.steam_icon,
-                vfs: d.vfs,
-            },
-            |ui, rt| {
-                let tc = dialog_tracker_ctx(ctx, d);
-                let origin = ui.min_rect().min - Vec2::splat(8.0);
-                let place = |rt: &VguiRuntime, field: &str, fb: [f32; 4]| -> Rect {
-                    let r = res_abs_rect(rt, DEMO_PLAYER_FILE_RES, field, fb);
-                    Rect::from_min_size(
-                        Pos2::new(origin.x + r[0], origin.y + r[1]),
-                        Vec2::new(r[2], r[3]),
-                    )
+        let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut load = false;
+        let row = &mut self.file_dialog_selected;
+        close |= self
+            .file_window
+            .show(runtime, &tc, &look, |ui, rt, tc, window| {
+                let form = TrackerForm::new(rt, tc, d.loc, DEMO_PLAYER_FILE_RES, window);
+                let list = TrackerListView {
+                    columns: &[(column.as_str(), 80.0)],
+                    rows: &rows,
+                    empty_text: "",
                 };
-                ui.allocate_rect(
-                    Rect::from_min_size(origin, Vec2::new(frame[0], frame[1])),
-                    Sense::hover(),
-                );
-                let list_r = place(rt, "DemoList", [10.0, 32.0, 258.0, 306.0]);
-                let load_r = place(rt, "LoadButton", [136.0, 346.0, 64.0, 24.0]);
-                let cancel_r = place(rt, "CancelButton", [204.0, 346.0, 64.0, 24.0]);
-                let cols = [(col_demo.as_str(), (list_r.width() - 20.0).max(80.0))];
-                let dbl = draw_tracker_list_panel_rect(
-                    ui,
-                    rt,
-                    &tc,
-                    "cs16_demo_file_list",
-                    list_r,
-                    &cols,
-                    &rows,
-                    &mut self.file_dialog_selected,
-                );
-                let picked_idx = dbl.or_else(|| {
-                    if draw_tracker_button_rect(
-                        ui,
-                        rt,
-                        &tc,
-                        "dlg_demo_file_load",
-                        load_r,
-                        &load_lbl,
-                        TextAlignment::West,
-                        true,
-                        self.file_dialog_selected.is_some(),
-                    )
-                    .clicked()
-                    {
-                        self.file_dialog_selected
-                    } else {
-                        None
-                    }
-                });
-                if let Some(idx) = picked_idx
-                    && let Some(name) = self.available_demos.get(idx).cloned()
-                {
-                    self.load_demo(&name);
-                    actions.push(DemoUiAction::Load(name));
-                    close_now = true;
-                }
-                if draw_tracker_button_rect(
-                    ui,
-                    rt,
-                    &tc,
-                    "dlg_demo_file_cancel",
-                    cancel_r,
-                    &cancel_lbl,
-                    TextAlignment::West,
-                    false,
-                    true,
-                )
-                .clicked()
-                {
-                    close_now = true;
-                }
-            },
-        );
-        if !still_open || close_now {
-            self.file_dialog_open = false;
+                let place = form.rect("DemoList", [10.0, 32.0, 258.0, 306.0]);
+                load = draw_tracker_list_view(ui, rt, tc, "DemoList", place, &list, row).is_some();
+                let at = [136.0, 346.0, 64.0, 24.0];
+                load |= form.button(ui, rt, "LoadButton", "#GameUI_Load", at, true);
+                let at = [204.0, 346.0, 64.0, 24.0];
+                close |= form.button(ui, rt, "CancelButton", "#GameUI_Cancel", at, true);
+            });
+        let picked = self.file_dialog_selected.filter(|_| load);
+        if let Some(name) = picked.and_then(|row| self.available_demos.get(row).cloned()) {
+            self.load_demo(&name);
+            actions.push(DemoUiAction::Load(name));
+            close = true;
         }
+        self.file_dialog_open &= !close;
     }
 }
 
 const PLAYER_LIST_RES: &str = "resource/PlayerListDialog.res";
 const DEMO_PLAYER_RES: &str = "resource/DemoPlayerDialog.res";
 const DEMO_PLAYER_FILE_RES: &str = "resource/DemoPlayerFileDialog.res";
+const LOADING_RES: &str = "resource/LoadingDialog.res";
+const LOADING_VAC_RES: &str = "resource/LoadingDialogVAC.res";
+const LOADING_DUAL_RES: &str = "resource/LoadingDialogDualProgress.res";
+const LOADING_DUAL_VAC_RES: &str = "resource/LoadingDialogDualProgressVAC.res";
 const LOADING_ERROR_RES: &str = "resource/LoadingDialogError.res";
 
 /// `"%02u:%02u:%02u"` clock of `GameUI.dll` `0x10026e75`: `(int)t / 60`, `(int)t % 60`, and
@@ -1170,31 +725,13 @@ pub struct ServerPasswordUi {
     pub open: bool,
     pub target_addr: String,
     pub password: String,
+    pub window: DialogState,
 }
 
 const SERVER_PASSWORD_RES: &str = "servers/DialogServerPassword.res";
 
-/// A control's `(x, y, w, h)` in the frame's pixel space from a loaded `.res` (absolute coords).
-fn res_abs_rect(
-    runtime: &VguiRuntime,
-    doc_path: &str,
-    field: &str,
-    fallback: [f32; 4],
-) -> [f32; 4] {
-    use cs_assets::vgui_res::VguiCoord;
-    let Some(spec) = runtime.doc(doc_path).and_then(|d| d.find(field)) else {
-        return fallback;
-    };
-    let abs = |c: VguiCoord, fb: f32| if let VguiCoord::Abs(v) = c { v } else { fb };
-    [
-        abs(spec.xpos, fallback[0]),
-        abs(spec.ypos, fallback[1]),
-        abs(spec.wide, fallback[2]),
-        abs(spec.tall, fallback[3]),
-    ]
-}
-
 impl ServerPasswordUi {
+    /// Gives the address and the password when the player connects.
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -1207,169 +744,44 @@ impl ServerPasswordUi {
         if let Some(v) = d.vfs {
             runtime.load_res(v, SERVER_PASSWORD_RES);
         }
-        let lbl = |rt: &VguiRuntime, field: &str, token: &str, fb: &str| -> String {
-            rt.doc_label(SERVER_PASSWORD_RES, field, d.loc)
-                .or_else(|| {
-                    d.loc
-                        .map(|l| l.resolve(token).to_string())
-                        .filter(|t| !t.is_empty() && !t.starts_with('#'))
-                })
-                .unwrap_or_else(|| fb.to_string())
-        };
-        let title = d
-            .loc
-            .map(|l| {
-                l.resolve("#ServerBrowser_ServerRequiresPasswordTitle")
-                    .to_string()
-            })
-            .filter(|t| !t.is_empty() && !t.starts_with('#'))
-            .unwrap_or_else(|| "Server Requires Password".to_string());
-        let frame = runtime.doc_window_size(SERVER_PASSWORD_RES, [290.0, 176.0]);
-        let mut open = self.open;
-        let mut submit = None;
-        let mut close_now = false;
-        let enter_pressed = ctx.input(|i| i.key_pressed(Key::Enter));
-        let esc_pressed = ctx.input(|i| i.key_pressed(Key::Escape));
-
-        show_tracker_window_ordered(
-            ctx,
-            runtime,
-            &mut open,
-            &TrackerWindowCfg {
-                id: "cs16_vgui_server_password",
-                title: &title,
-                default_pos: Pos2::new(260.0, 210.0),
-                default_size: Vec2::new(frame[0] - 16.0, frame[1] - 16.0),
-                min_size: Vec2::new(frame[0] - 16.0, frame[1] - 16.0),
-                resizable: false,
-                palette: d.palette,
-                steam_icon: d.steam_icon,
-                vfs: d.vfs,
-            },
+        let tc = dialog_tracker_ctx(ctx, d);
+        let token = "#ServerBrowser_ServerRequiresPasswordTitle";
+        let title = localized(d.loc, token, "Server Requires Password");
+        let has_keys = has_keys(ctx, MenuWindow::Password);
+        let look = DialogLook {
+            area: "cs16_vgui_server_password",
             // Above the `Foreground` Server Browser it was opened from.
-            egui::Order::Tooltip,
-            |ui, rt| {
-                let tc = dialog_tracker_ctx(ctx, d);
-                // `.res` coordinates are relative to the frame; the window content starts one
-                // 8px frame margin inside it.
-                let origin = ui.min_rect().min - Vec2::splat(8.0);
-                let place = |rt: &VguiRuntime, field: &str, fb: [f32; 4]| -> Rect {
-                    let r = res_abs_rect(rt, SERVER_PASSWORD_RES, field, fb);
-                    Rect::from_min_size(
-                        Pos2::new(origin.x + r[0], origin.y + r[1]),
-                        Vec2::new(r[2], r[3]),
-                    )
-                };
-                let game_r = place(rt, "GameLabel", [20.0, 42.0, 252.0, 24.0]);
-                let info_r = place(rt, "InfoLabel", [20.0, 68.0, 252.0, 24.0]);
-                let pwl_r = place(rt, "PasswordLabel", [20.0, 95.0, 66.0, 24.0]);
-                let ed_r = place(rt, "PasswordEntry", [86.0, 96.0, 186.0, 24.0]);
-                let con_r = place(rt, "ConnectButton", [116.0, 136.0, 74.0, 24.0]);
-                let can_r = place(rt, "CancelButton", [198.0, 136.0, 74.0, 24.0]);
-                ui.allocate_rect(
-                    Rect::from_min_size(origin, Vec2::new(frame[0], frame[1])),
-                    Sense::hover(),
-                );
-                // `GameLabel` is `dulltext`: the server being joined.
-                paint_tracker_label_rect(
-                    ui.painter(),
-                    rt,
-                    &tc,
-                    game_r,
-                    &self.target_addr,
-                    "Default",
-                    TextAlignment::NorthWest,
-                    d.palette.dim_text,
-                    false,
-                    true,
-                );
-                let info_txt = lbl(
-                    rt,
-                    "InfoLabel",
-                    "#ServerBrowser_PasswordRequired",
-                    "This server requires a password to join.",
-                );
-                paint_tracker_label_rect(
-                    ui.painter(),
-                    rt,
-                    &tc,
-                    info_r,
-                    &info_txt,
-                    "Default",
-                    TextAlignment::NorthWest,
-                    d.palette.base_text,
-                    false,
-                    true,
-                );
-                let pw_txt = lbl(
-                    rt,
-                    "PasswordLabel",
-                    "#ServerBrowser_PasswordLabel",
-                    "Password",
-                );
-                paint_tracker_label_rect(
-                    ui.painter(),
-                    rt,
-                    &tc,
-                    pwl_r,
-                    &pw_txt,
-                    "Default",
-                    TextAlignment::East,
-                    d.palette.base_text,
-                    false,
-                    true,
-                );
-                draw_tracker_text_entry_rect(
-                    ui,
-                    rt,
-                    &tc,
-                    "dlg_server_password",
-                    ed_r,
-                    &mut self.password,
-                    true,
-                    false,
-                    true,
-                );
-                let con_txt = lbl(rt, "ConnectButton", "#ServerBrowser_Connect", "Connect");
-                if draw_tracker_button_rect(
-                    ui,
-                    rt,
-                    &tc,
-                    "dlg_pw_connect",
-                    con_r,
-                    &con_txt,
-                    TextAlignment::West,
-                    true,
-                    true,
-                )
-                .clicked()
-                    || enter_pressed
-                {
-                    submit = Some((self.target_addr.clone(), self.password.clone()));
-                    close_now = true;
-                }
-                let can_txt = lbl(rt, "CancelButton", "#ServerBrowser_Cancel", "Cancel");
-                if draw_tracker_button_rect(
-                    ui,
-                    rt,
-                    &tc,
-                    "dlg_pw_cancel",
-                    can_r,
-                    &can_txt,
-                    TextAlignment::West,
-                    false,
-                    true,
-                )
-                .clicked()
-                {
-                    close_now = true;
-                }
+            order: egui::Order::Tooltip,
+            title: &title,
+            icon: d.steam_icon,
+            size: window_size(runtime, &tc, SERVER_PASSWORD_RES, [290.0, 176.0]),
+            parts: WindowParts {
+                close: true,
+                grip: false,
             },
-        );
-        if !open || close_now || esc_pressed {
-            self.open = false;
-        }
-        submit
+            asleep: !has_keys,
+        };
+        let (mut connect, mut cancel) = (false, false);
+        let mut state = std::mem::take(&mut self.window);
+        cancel |= state.show(runtime, &tc, &look, |ui, rt, tc, window| {
+            let form = TrackerForm::new(rt, tc, d.loc, SERVER_PASSWORD_RES, window);
+            let at = [20.0, 42.0, 252.0, 24.0];
+            form.label_with(ui, rt, "GameLabel", &self.target_addr, at);
+            let at = [20.0, 68.0, 252.0, 24.0];
+            form.label(ui, rt, "InfoLabel", "#ServerBrowser_PasswordRequired", at);
+            let at = [20.0, 95.0, 66.0, 24.0];
+            form.label(ui, rt, "PasswordLabel", "#ServerBrowser_PasswordLabel", at);
+            let at = [86.0, 96.0, 186.0, 24.0];
+            form.entry(ui, rt, "PasswordEntry", at, &mut self.password, true, false);
+            let at = [116.0, 136.0, 74.0, 24.0];
+            connect = form.button(ui, rt, "ConnectButton", "#ServerBrowser_Connect", at, true);
+            let at = [198.0, 136.0, 74.0, 24.0];
+            cancel |= form.button(ui, rt, "CancelButton", "#ServerBrowser_Cancel", at, true);
+        });
+        self.window = state;
+        cancel |= has_keys && ctx.input(|i| i.key_pressed(Key::Escape));
+        self.open = !connect && !cancel;
+        connect.then(|| (self.target_addr.clone(), self.password.clone()))
     }
 }
 
@@ -1379,6 +791,7 @@ pub struct DisconnectErrorDialog {
     pub open: bool,
     pub title: String,
     pub message: String,
+    pub window: DialogState,
 }
 
 impl DisconnectErrorDialog {
@@ -1396,6 +809,7 @@ impl DisconnectErrorDialog {
             .map_or_else(|| "Close".to_string(), str::to_string)
     }
 
+    /// The window of the loading with the layout for an error (`GameUI.dll` `0x1002d6b0`).
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -1408,82 +822,85 @@ impl DisconnectErrorDialog {
         if let Some(v) = d.vfs {
             runtime.load_res(v, LOADING_ERROR_RES);
         }
-        let frame = runtime.doc_window_size(LOADING_ERROR_RES, [380.0, 136.0]);
-        let close_lbl = Self::close_button_label(d.loc);
-        let mut still_open = self.open;
-        let mut close = ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Escape));
-        show_tracker_window(
-            ctx,
-            runtime,
-            &mut still_open,
-            &TrackerWindowCfg {
-                id: "cs16_vgui_disconnect_err",
-                title: if self.title.is_empty() {
-                    "Disconnected"
-                } else {
-                    &self.title
-                },
-                default_pos: Pos2::new(250.0, 210.0),
-                default_size: Vec2::new(frame[0] - 16.0, frame[1] - 16.0),
-                min_size: Vec2::new(frame[0] - 16.0, frame[1] - 16.0),
-                resizable: false,
-                palette: d.palette,
-                steam_icon: d.steam_icon,
-                vfs: d.vfs,
+        let tc = dialog_tracker_ctx(ctx, d);
+        let has_keys = has_keys(ctx, MenuWindow::DisconnectError);
+        let look = DialogLook {
+            area: "cs16_vgui_disconnect_err",
+            order: egui::Order::Foreground,
+            title: &self.title,
+            icon: d.steam_icon,
+            size: window_size(runtime, &tc, LOADING_ERROR_RES, [380.0, 136.0]),
+            parts: WindowParts {
+                close: false,
+                grip: false,
             },
-            |ui, rt| {
-                let tc = dialog_tracker_ctx(ctx, d);
-                let origin = ui.min_rect().min - Vec2::splat(8.0);
-                let place = |rt: &VguiRuntime, field: &str, fb: [f32; 4]| -> Rect {
-                    let r = res_abs_rect(rt, LOADING_ERROR_RES, field, fb);
-                    Rect::from_min_size(
-                        Pos2::new(origin.x + r[0], origin.y + r[1]),
-                        Vec2::new(r[2], r[3]),
-                    )
-                };
-                ui.allocate_rect(
-                    Rect::from_min_size(origin, Vec2::new(frame[0], frame[1])),
-                    Sense::hover(),
-                );
-                let msg_r = place(rt, "InfoLabel", [20.0, 32.0, 340.0, 62.0]);
-                let btn_r = place(rt, "CancelButton", [288.0, 98.0, 72.0, 24.0]);
-                paint_tracker_label_rect(
-                    ui.painter(),
-                    rt,
-                    &tc,
-                    msg_r,
-                    &self.message,
-                    "Default",
-                    TextAlignment::NorthWest,
-                    d.palette.dim_text,
-                    true,
-                    true,
-                );
-                if draw_tracker_button_rect(
-                    ui,
-                    rt,
-                    &tc,
-                    "dlg_err_ok",
-                    btn_r,
-                    &close_lbl,
-                    TextAlignment::West,
-                    false,
-                    true,
-                )
-                .clicked()
-                {
-                    close = true;
-                }
-            },
-        );
-        if !still_open || close {
-            self.open = false;
+            asleep: !has_keys,
+        };
+        let mut close = has_keys && ctx.input(|i| i.key_pressed(Key::Escape));
+        self.window.show(runtime, &tc, &look, |ui, rt, tc, window| {
+            let form = TrackerForm::new(rt, tc, d.loc, LOADING_ERROR_RES, window);
+            let at = [20.0, 32.0, 340.0, 62.0];
+            form.label_with(ui, rt, "InfoLabel", &self.message, at);
+            let at = [288.0, 98.0, 72.0, 24.0];
+            let label = Self::close_button_label(d.loc);
+            close |= form.button_with(ui, rt, "CancelButton", &label, at, true);
+        });
+        self.open &= !close;
+    }
+}
+
+/// What "Quit" in the menu asks (`GameUI.dll` `0x1003f7c0`).
+#[derive(Debug, Clone, Default)]
+pub struct QuitQuestion {
+    pub open: bool,
+    pub window: DialogState,
+}
+
+impl QuitQuestion {
+    /// Title, text and the two buttons.
+    pub fn texts(loc: Option<&LocalizationTable>) -> [String; 4] {
+        [
+            ("#GameUI_QuitConfirmationTitle", "Quit game"),
+            (
+                "#GameUI_QuitConfirmationText",
+                "Do you wish to stop playing now?",
+            ),
+            ("#GameUI_Quit", "Quit game"),
+            ("#QueryBox_Cancel", "Cancel"),
+        ]
+        .map(|(token, or)| localized(loc, token, or))
+    }
+
+    /// Gives true when the player wants to quit.
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        runtime: &mut VguiRuntime,
+        d: &DialogRenderCtx<'_>,
+    ) -> bool {
+        if !self.open {
+            return false;
         }
+        let tc = dialog_tracker_ctx(ctx, d);
+        let [title, text, ok, cancel] = Self::texts(d.loc);
+        let texts = MessageTexts {
+            title: &title,
+            text: &text,
+            ok: &ok,
+            cancel: Some(&cancel),
+        };
+        let area = "cs16_vgui_quit";
+        let answer = self.window.ask(runtime, &tc, area, d.steam_icon, &texts);
+        let escape = ctx.input(|i| i.key_pressed(Key::Escape));
+        self.open = answer.is_none() && !escape;
+        answer == Some(true)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use egui::{Pos2, Rect};
+
     #[test]
     fn voice_showbanned_prints_the_ids_as_the_original_does() {
         let mut low_sum = [0u8; 16];
@@ -1559,6 +976,14 @@ mod tests {
         let mut dlg = PlayerListDialogUi::default();
         let ctx = egui::Context::default();
         let mut rt = VguiRuntime::default();
+        rt.insert_res(
+            PLAYER_LIST_RES,
+            r#""Resource/PlayerListDialog.res"
+{
+    "MuteButton" { "ControlName" "Button" "fieldName" "MuteButton" "xpos" "173" "ypos" "326" "wide" "144" "tall" "24" "visible" "1" "enabled" "1" "tabPosition" "3" "Default" "1" }
+    "PlayerList" { "ControlName" "ListPanel" "fieldName" "PlayerList" "xpos" "28" "ypos" "38" "wide" "410" "tall" "279" "visible" "1" "enabled" "1" "tabPosition" "1" }
+}"#,
+        );
         let d = DialogRenderCtx {
             vfs: None,
             loc: None,
@@ -1567,23 +992,26 @@ mod tests {
         };
         let mut press = |dlg: &mut PlayerListDialogUi, players: &PlayerListSource<'_>, key| {
             let mut sent = None;
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
-                events: Option::into_iter(key)
-                    .map(|key| egui::Event::Key {
-                        key,
-                        physical_key: Some(key),
-                        pressed: true,
-                        repeat: false,
-                        modifiers: egui::Modifiers::NONE,
-                    })
-                    .collect(),
-                ..Default::default()
-            };
-            let mut out = ctx.run_ui(input, |ui| {
-                sent = dlg.show(ui.ctx(), &mut rt, players, &d);
-            });
-            out.textures_delta.clear();
+            // A button hears of a key that was pressed elsewhere in the picture after it.
+            for pressed in [true, false] {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                    events: Option::into_iter(key)
+                        .map(|key| egui::Event::Key {
+                            key,
+                            physical_key: Some(key),
+                            pressed,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        })
+                        .collect(),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    sent = sent.take().or(dlg.show(ui.ctx(), &mut rt, players, &d));
+                });
+                out.textures_delta.clear();
+            }
             sent
         };
         let properties =
@@ -1754,7 +1182,7 @@ mod tests {
             status_text: "Downloading...".into(),
             progress: 0.5,
             secondary_progress: Some(("maps/de_dust2.bsp".into(), 0.25)),
-            vac_secure: false,
+            ..Default::default()
         };
         let (_, rects) = run_loading(&mut loading, &mut rt, false, UNSCALED);
         let bar1 = rects
@@ -2145,6 +1573,7 @@ mod tests {
                 progress: 0.4,
                 secondary_progress: dual.then(|| ("maps/de_dust2.bsp".into(), 0.25)),
                 vac_secure: true,
+                ..Default::default()
             };
             let mut out = egui::FullOutput::default();
             for _ in 0..2 {
@@ -2180,9 +1609,11 @@ mod tests {
         };
 
         let (rects1, meshes1, texts1) = run_vac(vac_res, &vfs_mem, false, true);
+        // The line is a border: a dark row above a bright one.
+        let is_line = |r: &&Rect| r.height() == 1.0 && (339.0..=340.0).contains(&r.width());
         let div1 = rects1
             .iter()
-            .find(|r| (r.width(), r.height()) == (340.0, 2.0))
+            .find(is_line)
             .expect("LoadingDialogVAC must paint Divider1 (340x2)");
         let img1 = meshes1
             .iter()
@@ -2198,10 +1629,7 @@ mod tests {
         // Moving VACImage in the .res moves the painted texture quad by the exact delta.
         let moved_vac = vac_res.replace("\"ypos\" \"130\"", "\"ypos\" \"142\"");
         let (rects2, meshes2, _) = run_vac(&moved_vac, &vfs_mem, false, true);
-        let div2 = rects2
-            .iter()
-            .find(|r| (r.width(), r.height()) == (340.0, 2.0))
-            .unwrap();
+        let div2 = rects2.iter().find(is_line).unwrap();
         let img2 = meshes2
             .iter()
             .find(|r| (r.width(), r.height()) == (64.0, 64.0))
@@ -2221,9 +1649,7 @@ mod tests {
         for dual in [false, true] {
             let (r_rects, r_meshes, _) = run_vac("", &retail_vfs, dual, false);
             assert!(
-                r_rects
-                    .iter()
-                    .any(|r| (r.width(), r.height()) == (340.0, 2.0)),
+                r_rects.iter().any(|r| is_line(&r)),
                 "retail VAC loading dialog (dual={dual}) must paint Divider1"
             );
             assert!(

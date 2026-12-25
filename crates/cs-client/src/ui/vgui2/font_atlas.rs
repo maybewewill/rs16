@@ -994,14 +994,43 @@ impl VguiFontAtlas {
             TextAlignment::SouthWest | TextAlignment::South | TextAlignment::SouthEast => {
                 (rect.bottom() - total_h).max(rect.top())
             }
-            _ => {
-                if lines.len() == 1 {
-                    (rect.center().y - line_h * 0.5).floor()
-                } else {
-                    rect.top()
-                }
-            }
+            _ if lines.len() == 1 => (rect.center().y - line_h * 0.5).floor(),
+            _ if wrap => rect.top(),
+            _ => rect.top() + ((rect.height() - total_h) * 0.5).trunc(),
         };
+        // Lines the text itself breaks stay at the left of their block. The original counts the
+        // break as one more letter of its line (GameUI.dll 0x10059df0).
+        let mut rect = rect;
+        let mut align = align;
+        if lines.len() > 1 && !wrap {
+            let wide = (lines.iter().enumerate())
+                .map(|(i, line)| {
+                    let end = if i + 1 < lines.len() { "\n" } else { "" };
+                    let line = format!("{line}{end}");
+                    let (font, scale) = (font_name, tall_scale);
+                    self.measure_text_with_scale(
+                        ctx,
+                        vfs,
+                        scheme_fonts,
+                        scheme_tag,
+                        font,
+                        screen_h,
+                        &line,
+                        scale,
+                    )
+                    .x
+                })
+                .fold(0.0, f32::max);
+            let free = rect.width() - wide;
+            rect.min.x += match align {
+                TextAlignment::Center | TextAlignment::North | TextAlignment::South => {
+                    (free * 0.5).trunc()
+                }
+                TextAlignment::East | TextAlignment::NorthEast | TextAlignment::SouthEast => free,
+                _ => 0.0,
+            };
+            align = TextAlignment::West;
+        }
         let row_align = match align {
             TextAlignment::Center | TextAlignment::North | TextAlignment::South => {
                 TextAlignment::North

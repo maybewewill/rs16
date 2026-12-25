@@ -77,6 +77,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   smoke, other explosions or no blood need that.
 - Who says no to a server's mod now sees its plain text, as in the original client. Before, there was neither the panel
   nor the text.
+- An idle server took 1 ms for every frame, most of it for a copy of the list of game files that the bots' settings made.
+  The copies share the list now.
 - Options opens with the cursor in the box of the player's name, `0` leaves a team or class menu open that has no Cancel button, buttons that cannot be pressed have sunken text, and the windows of the game menu use the original's icons.
 - Every message window a server sends opens (`/top15` of a plugin), not only the first, and holds 1535 characters like the original's. What was said before the HUD starts is gone, as there.
 - A mod the player allows late starts with what the server has already told it.
