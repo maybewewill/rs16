@@ -2,19 +2,20 @@
 //! `Panel`, `Label`, `Button`/`MouseOverPanelButton`, `ImagePanel`, `Frame`, `ListPanel`,
 //! `RichText`, `ComboBox`, `Slider`, `CheckButton`, `TextEntry`, `PropertySheet` + `ProgressBar`.
 
+use std::cell::RefCell;
+
 use cs_assets::vgui_font::{MarlettGlyph, SchemeFontSet};
 use cs_assets::vgui_res::TextAlignment;
 use cs_vfs::Vfs;
 use egui::text::{CCursor, CCursorRange};
 use egui::{
-    Align, Color32, CornerRadius, FontId, Pos2, Rect, ScrollArea, Sense, Stroke, TextureHandle,
-    Vec2,
+    Align, Color32, CornerRadius, FontId, Key, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2,
 };
 
+use super::focus::WindowFocus;
 use super::font_atlas::VguiTextDrawOpts;
 use super::runtime::{VguiRuntime, VguiUiSound};
 use super::scroll_bar::{ScrollRange, WHEEL_ROWS, draw_tracker_scroll_bar, wheel_notches};
-use crate::ui::SizedArea;
 use crate::ui::vgui_theme::{VguiPalette, paint_vgui_bevel, paint_vgui_small_button_bevel};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,9 +332,56 @@ pub struct TrackerCtx<'a> {
     pub palette: VguiPalette,
     pub screen_h: u32,
     pub scale: f32,
+    /// The keyboard of the window the controls stand in. Without it they know the mouse alone.
+    pub focus: Option<&'a RefCell<WindowFocus>>,
+}
+
+/// What the keyboard of a window has for a control.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Keyboard {
+    pub has: bool,
+    /// ENTER presses the button.
+    pub default: bool,
+    /// ENTER has pressed it.
+    pub pressed: bool,
+}
+
+/// `rect` with its edges on whole pixels.
+pub(super) fn whole(rect: Rect) -> Rect {
+    Rect::from_min_max(
+        Pos2::new(rect.left().round(), rect.top().round()),
+        Pos2::new(rect.right().round(), rect.bottom().round()),
+    )
 }
 
 impl<'a> TrackerCtx<'a> {
+    /// `n` pixels of the layout files on this screen, cut off to whole ones like the original does
+    /// it (GameUI.dll 0x100483f0).
+    pub fn t(&self, n: f32) -> f32 {
+        // The scale is a height through 720, and `f32` has lost the end of it.
+        let tall = f64::from(self.scale) * 720.0;
+        let tall = if (tall - tall.round()).abs() < 1e-3 {
+            tall.round()
+        } else {
+            tall
+        };
+        (tall / 720.0 * f64::from(n)).trunc() as f32
+    }
+
+    /// Tells the window about a control that is drawn, and gives what its keys do with it.
+    pub(super) fn keyboard(&self, id: &str, button: bool, enabled: bool) -> Keyboard {
+        let Some(focus) = self.focus else {
+            return Keyboard::default();
+        };
+        let mut focus = focus.borrow_mut();
+        focus.stop(id, button, enabled);
+        Keyboard {
+            has: enabled && focus.has(id),
+            default: focus.default_button() == Some(id),
+            pressed: enabled && focus.take_press(id),
+        }
+    }
+
     pub fn fonts<'r>(&self, rt: &'r VguiRuntime) -> &'r SchemeFontSet {
         &rt.tracker_scheme.fonts
     }
@@ -424,116 +472,11 @@ pub fn paint_tracker_label_rect(
 }
 
 /// The two colours of the sunken text of a control that is off.
-const DISABLED_SHADOW: Color32 = Color32::from_rgb(117, 128, 111);
-const DISABLED_TEXT: Color32 = Color32::from_rgb(40, 46, 34);
-
-#[allow(clippy::too_many_arguments)]
-pub fn draw_tracker_button_rect(
-    ui: &mut egui::Ui,
-    rt: &mut VguiRuntime,
-    tc: &TrackerCtx<'_>,
-    id_salt: &str,
-    rect: Rect,
-    label: &str,
-    align: TextAlignment,
-    default_btn: bool,
-    enabled: bool,
-) -> egui::Response {
-    let r = Rect::from_min_max(
-        Pos2::new(rect.left().round(), rect.top().round()),
-        Pos2::new(rect.right().round(), rect.bottom().round()),
-    );
-    let id = ui.make_persistent_id(id_salt);
-    let resp = ui.interact(
-        r,
-        id,
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    let down = enabled && resp.is_pointer_button_down_on();
-    let bg = if !enabled {
-        tc.palette.control_bg
-    } else if down {
-        tc.palette.window_bg
-    } else if resp.hovered() {
-        tc.palette.control_dark_bg
-    } else {
-        tc.palette.control_bg
-    };
-    let p = ui.painter();
-    p.rect_filled(r, CornerRadius::ZERO, bg);
-    if default_btn && !down {
-        // Original `BorderSelection` (0,0,0) outer 1px + inner bevel (measured on Advanced...).
-        p.rect_filled(
-            Rect::from_min_max(r.min, Pos2::new(r.right(), r.top() + 1.0)),
-            0.0,
-            Color32::BLACK,
-        );
-        p.rect_filled(
-            Rect::from_min_max(r.min, Pos2::new(r.left() + 1.0, r.bottom())),
-            0.0,
-            Color32::BLACK,
-        );
-        p.rect_filled(
-            Rect::from_min_max(Pos2::new(r.left(), r.bottom() - 1.0), r.max),
-            0.0,
-            Color32::BLACK,
-        );
-        p.rect_filled(
-            Rect::from_min_max(Pos2::new(r.right() - 1.0, r.top()), r.max),
-            0.0,
-            Color32::BLACK,
-        );
-        paint_tracker_bevel_rect(p, r.shrink(1.0), true, tc.palette);
-    } else {
-        paint_tracker_bevel_rect(p, r, !down, tc.palette);
-    }
-    let inset = (6.0 * tc.scale).trunc();
-    let text_rect = r.shrink2(Vec2::new(inset, 0.0));
-    let fonts = rt.tracker_scheme.fonts.clone();
-    // Off, the text is drawn twice (GameUI.dll 0x1004e650).
-    let sunken = Vec2::splat(tc.scale.trunc());
-    let layers = if !enabled {
-        [
-            (Some(DISABLED_SHADOW), sunken),
-            (Some(DISABLED_TEXT), Vec2::ZERO),
-        ]
-    } else if resp.hovered() || down {
-        [
-            (None, sunken),
-            (Some(tc.palette.bright_control_text), Vec2::ZERO),
-        ]
-    } else {
-        [(None, sunken), (Some(tc.palette.bright_text), Vec2::ZERO)]
-    };
-    for (color, offset) in layers {
-        let Some(color) = color else {
-            continue;
-        };
-        rt.font_atlas.paint_text_with_scale(
-            p,
-            tc.ctx,
-            tc.vfs,
-            &fonts,
-            "tracker",
-            "Default",
-            tc.screen_h,
-            text_rect.translate(offset),
-            label,
-            color,
-            align,
-            true,
-            tc.scale,
-        );
-    }
-    resp
-}
+pub(super) const DISABLED_SHADOW: Color32 = Color32::from_rgb(117, 128, 111);
+pub(super) const DISABLED_TEXT: Color32 = Color32::from_rgb(40, 46, 34);
 
 /// A picture file of the menu's controls in whole pixels, scaled like the original does it.
-fn paint_tracker_icon(
+pub(super) fn paint_tracker_icon(
     painter: &egui::Painter,
     rt: &mut VguiRuntime,
     tc: &TrackerCtx<'_>,
@@ -891,298 +834,6 @@ pub fn paint_tracker_title(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn draw_tracker_check_button_rect(
-    ui: &mut egui::Ui,
-    rt: &mut VguiRuntime,
-    tc: &TrackerCtx<'_>,
-    id_salt: &str,
-    rect: Rect,
-    checked: &mut bool,
-    label: &str,
-    enabled: bool,
-) -> bool {
-    let r = Rect::from_min_max(
-        Pos2::new(rect.left().round(), rect.top().round()),
-        Pos2::new(rect.right().round(), rect.bottom().round()),
-    );
-    let id = ui.make_persistent_id(id_salt);
-    let resp = ui.interact(
-        r,
-        id,
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    let mut changed = false;
-    if enabled && resp.clicked() {
-        *checked = !*checked;
-        changed = true;
-    }
-
-    let box_sz = (14.0 * tc.scale).round().max(12.0);
-    let box_x = (r.left() + 3.0 * tc.scale).round();
-    let box_y = (r.center().y - box_sz * 0.5).round();
-    let box_rect = Rect::from_min_size(Pos2::new(box_x, box_y), Vec2::splat(box_sz));
-
-    let p = ui.painter();
-    let box_fill = if *checked {
-        Color32::from_rgb(98, 99, 92)
-    } else {
-        tc.palette.control_bg
-    };
-    p.rect_filled(box_rect, CornerRadius::ZERO, box_fill);
-    let border_col = Color32::from_rgb(112, 104, 95);
-    p.rect_filled(
-        Rect::from_min_max(
-            box_rect.min,
-            Pos2::new(box_rect.right(), box_rect.top() + 1.0),
-        ),
-        0.0,
-        border_col,
-    );
-    p.rect_filled(
-        Rect::from_min_max(
-            box_rect.min,
-            Pos2::new(box_rect.left() + 1.0, box_rect.bottom()),
-        ),
-        0.0,
-        border_col,
-    );
-    p.rect_filled(
-        Rect::from_min_max(
-            Pos2::new(box_rect.left(), box_rect.bottom() - 1.0),
-            box_rect.max,
-        ),
-        0.0,
-        border_col,
-    );
-    p.rect_filled(
-        Rect::from_min_max(
-            Pos2::new(box_rect.right() - 1.0, box_rect.top()),
-            box_rect.max,
-        ),
-        0.0,
-        border_col,
-    );
-
-    if *checked {
-        let chk_col = if enabled {
-            tc.palette.bright_text
-        } else {
-            Color32::from_rgb(160, 170, 149)
-        };
-        if !paint_tracker_marlett_glyph(p, rt, tc, box_rect, MarlettGlyph::CHECK, chk_col) {
-            p.line_segment(
-                [
-                    box_rect.left_top() + Vec2::new(box_sz * 0.22, box_sz * 0.52),
-                    box_rect.left_top() + Vec2::new(box_sz * 0.42, box_sz * 0.75),
-                ],
-                Stroke::new(2.0, chk_col),
-            );
-            p.line_segment(
-                [
-                    box_rect.left_top() + Vec2::new(box_sz * 0.42, box_sz * 0.75),
-                    box_rect.left_top() + Vec2::new(box_sz * 0.80, box_sz * 0.24),
-                ],
-                Stroke::new(2.0, chk_col),
-            );
-        }
-    }
-
-    let fg = if !enabled {
-        Color32::from_rgb(117, 128, 111)
-    } else if *checked {
-        tc.palette.bright_control_text
-    } else {
-        tc.palette.base_text
-    };
-    let text_x = (box_rect.right() + 7.0 * tc.scale).round();
-    let text_rect = Rect::from_min_max(Pos2::new(text_x, r.top()), r.max);
-    let fonts = rt.tracker_scheme.fonts.clone();
-    rt.font_atlas.paint_text_with_scale(
-        p,
-        tc.ctx,
-        tc.vfs,
-        &fonts,
-        "tracker",
-        "Default",
-        tc.screen_h,
-        text_rect,
-        label,
-        fg,
-        TextAlignment::West,
-        true,
-        tc.scale,
-    );
-    changed
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn draw_tracker_combo_box_rect(
-    ui: &mut egui::Ui,
-    rt: &mut VguiRuntime,
-    tc: &TrackerCtx<'_>,
-    id_salt: &str,
-    rect: Rect,
-    items: &[String],
-    selected: &mut usize,
-    enabled: bool,
-) -> bool {
-    let r = Rect::from_min_max(
-        Pos2::new(rect.left().round(), rect.top().round()),
-        Pos2::new(rect.right().round(), rect.bottom().round()),
-    );
-    let id = ui.make_persistent_id(id_salt);
-    let open_id = id.with("combo_open");
-    let mut is_open = tc
-        .ctx
-        .data(|d| d.get_temp::<bool>(open_id))
-        .unwrap_or(false);
-    let resp = ui.interact(
-        r,
-        id,
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    if enabled && resp.clicked() {
-        is_open = !is_open;
-    }
-
-    let p = ui.painter();
-    p.rect_filled(r, CornerRadius::ZERO, tc.palette.window_bg);
-    paint_tracker_bevel_rect(p, r, false, tc.palette);
-
-    let sel_text = items.get(*selected).map(String::as_str).unwrap_or("");
-    let inset = (6.0 * tc.scale).round();
-    let arrow_space = (18.0 * tc.scale).round();
-    let text_rect = Rect::from_min_max(
-        Pos2::new(r.left() + inset, r.top()),
-        Pos2::new((r.right() - arrow_space).max(r.left() + inset), r.bottom()),
-    );
-    let fg = if enabled {
-        tc.palette.base_text
-    } else {
-        Color32::from_rgb(117, 128, 111)
-    };
-    let fonts = rt.tracker_scheme.fonts.clone();
-    rt.font_atlas.paint_text_with_scale(
-        p,
-        tc.ctx,
-        tc.vfs,
-        &fonts,
-        "tracker",
-        "Default",
-        tc.screen_h,
-        text_rect,
-        sel_text,
-        fg,
-        TextAlignment::West,
-        false,
-        tc.scale,
-    );
-
-    // Retail GameUI ComboBox downward arrow (`Marlett` `'u'` / `'6'`), polygon fallback when `marlett.ttf` absent.
-    let arrow_r = Rect::from_min_max(
-        Pos2::new(r.right() - (18.0 * tc.scale).round(), r.top()),
-        r.max,
-    );
-    if !paint_tracker_marlett_glyph(p, rt, tc, arrow_r, MarlettGlyph::SMALL_ARROW_DOWN, fg) {
-        let ax = (r.right() - 10.0 * tc.scale).round();
-        let ay = r.center().y.round();
-        let ah = (2.5 * tc.scale).round().max(2.0);
-        let aw = (3.5 * tc.scale).round().max(3.0);
-        p.add(egui::Shape::convex_polygon(
-            vec![
-                Pos2::new(ax - aw, ay - ah * 0.5),
-                Pos2::new(ax + aw, ay - ah * 0.5),
-                Pos2::new(ax, ay + ah),
-            ],
-            fg,
-            Stroke::NONE,
-        ));
-    }
-
-    let mut changed = false;
-    if is_open && enabled && !items.is_empty() {
-        let row_h = (19.0 * tc.scale).round();
-        let list_h = (items.len().min(8) as f32 * row_h + 4.0).round();
-        let popup_rect = Rect::from_min_size(
-            Pos2::new(r.left(), r.bottom()),
-            Vec2::new(r.width(), list_h),
-        );
-        let area_resp = egui::Area::new(open_id.with("popup"))
-            .order(egui::Order::Tooltip)
-            .fixed_pos(popup_rect.min)
-            .show_sized(tc.ctx, popup_rect.size(), |ui| {
-                egui::Frame::NONE
-                    .fill(tc.palette.control_bg)
-                    .stroke(Stroke::new(1.0, tc.palette.border_dark))
-                    .inner_margin(egui::Margin::same(1))
-                    .show(ui, |ui| {
-                        ui.set_min_size(Vec2::new(r.width() - 2.0, list_h - 2.0));
-                        ScrollArea::vertical()
-                            .id_salt(open_id.with("scroll"))
-                            .max_height(list_h - 4.0)
-                            .show(ui, |ui| {
-                                for (idx, item) in items.iter().enumerate() {
-                                    let (row_r, row_resp) = ui.allocate_exact_size(
-                                        Vec2::new(r.width() - 4.0, row_h),
-                                        Sense::click(),
-                                    );
-                                    let hi = row_resp.hovered() || *selected == idx;
-                                    if hi {
-                                        ui.painter().rect_filled(
-                                            row_r,
-                                            0.0,
-                                            tc.palette.selection_bg,
-                                        );
-                                    }
-                                    let text_c = if hi {
-                                        tc.palette.bright_text
-                                    } else {
-                                        tc.palette.base_text
-                                    };
-                                    rt.font_atlas.paint_text_with_scale(
-                                        ui.painter(),
-                                        tc.ctx,
-                                        tc.vfs,
-                                        &fonts,
-                                        "tracker",
-                                        "Default",
-                                        tc.screen_h,
-                                        row_r.shrink2(Vec2::new(inset, 0.0)),
-                                        item,
-                                        text_c,
-                                        TextAlignment::West,
-                                        false,
-                                        tc.scale,
-                                    );
-                                    if row_resp.clicked() {
-                                        *selected = idx;
-                                        changed = true;
-                                        is_open = false;
-                                    }
-                                }
-                            });
-                    });
-            });
-        if tc.ctx.input(|i| i.pointer.any_pressed())
-            && !resp.hovered()
-            && !area_resp.response.contains_pointer()
-        {
-            is_open = false;
-        }
-    }
-    tc.ctx.data_mut(|d| d.insert_temp(open_id, is_open));
-    changed
-}
-
 /// The [`egui::TextEdit`] inside a [`draw_tracker_text_entry_rect`] of this `ui`.
 pub fn tracker_text_entry_id(ui: &egui::Ui, id_salt: &str) -> egui::Id {
     ui.make_persistent_id(id_salt).with("te")
@@ -1278,6 +929,10 @@ fn letters(text: &str, from: usize, to: usize) -> String {
         .collect()
 }
 
+fn is_press(event: &egui::Event, wanted: Key) -> bool {
+    matches!(event, egui::Event::Key { key, pressed: true, .. } if *key == wanted)
+}
+
 /// The word at the letter `at`: from the last blank before it to the next one.
 fn word_around(text: &str, at: usize) -> (usize, usize) {
     let chars: Vec<char> = text.chars().collect();
@@ -1286,6 +941,50 @@ fn word_around(text: &str, at: usize) -> (usize, usize) {
     let start = chars[..at].iter().rposition(blank).map_or(0, |i| i + 1);
     let len = chars[at..].iter().position(blank);
     (start, len.map_or(chars.len(), |len| at + len))
+}
+
+/// The text of a text entry without the cursor, or of a combo box.
+pub(super) struct EntryLine<'a> {
+    pub text: &'a str,
+    /// The text of a combo box with the keyboard is selected.
+    pub selected: bool,
+    pub enabled: bool,
+}
+
+/// Paints the line of the box `r` up to `right`. One that is too long ends in dots.
+pub(super) fn paint_entry_line(
+    ui: &egui::Ui,
+    rt: &mut VguiRuntime,
+    tc: &TrackerCtx<'_>,
+    r: Rect,
+    right: f32,
+    line: &EntryLine<'_>,
+) {
+    let font = EntryFont::new(rt, tc);
+    let start = Pos2::new(
+        r.left() + ENTRY_INDENT,
+        r.top() + (r.height() * 0.5).trunc() - (font.tall * 0.5).trunc(),
+    );
+    let room = right - r.left() - 2.0 * ENTRY_INDENT;
+    let inside = ui.painter_at(r.shrink(1.0).intersect(ui.clip_rect()));
+    let mut text = line.text.to_string();
+    if font.size(rt, &text).x > room {
+        while !text.is_empty() && font.size(rt, &text).x + font.size(rt, "...").x > room {
+            text.pop();
+        }
+        text.push_str("...");
+    }
+    let color = if !line.enabled {
+        DISABLED_SHADOW
+    } else if line.selected {
+        let size = Vec2::new(font.size(rt, &text).x, font.tall + 1.0);
+        let place = Rect::from_min_size(start, size);
+        inside.rect_filled(place, CornerRadius::ZERO, tc.palette.selection_bg);
+        tc.palette.bright_text
+    } else {
+        tc.palette.base_text
+    };
+    font.paint(rt, &inside, start, &text, color);
 }
 
 /// `vgui2::TextEntry` (GameUI.dll 0x100650e0). Gives whether something was typed.
@@ -1312,6 +1011,17 @@ pub fn draw_tracker_text_entry_rect(
     paint_tracker_bevel_rect(ui.painter(), r, false, tc.palette);
 
     let edit_id = tracker_text_entry_id(ui, id_salt);
+    if tc.focus.is_some() {
+        // The window says who has the keyboard, and egui follows.
+        let has = tc.keyboard(id_salt, false, enabled).has;
+        ui.memory_mut(|m| {
+            if has {
+                m.request_focus(edit_id);
+            } else {
+                m.surrender_focus(edit_id);
+            }
+        });
+    }
     let font = EntryFont::new(rt, tc);
     let start = Pos2::new(
         r.left() + ENTRY_INDENT,
@@ -1353,6 +1063,12 @@ pub fn draw_tracker_text_entry_rect(
                     }
                 }
                 changed = true;
+            }
+            if tc.focus.is_some() {
+                // These have moved the cursor, so they do not move the focus as well.
+                for key in [Key::ArrowLeft, Key::ArrowRight, Key::Home, Key::End] {
+                    ui.input_mut(|i| i.events.retain(|e| !is_press(e, key)));
+                }
             }
             let count = text.chars().count();
             cursor = out.cursor_range.map(|range| {
@@ -1397,6 +1113,9 @@ pub fn draw_tracker_text_entry_rect(
                 set_tracker_text_cursor(tc.ctx, edit_id, from, to);
             }
         }
+        if let Some(focus) = tc.focus.filter(|_| pressed && hit.contains_pointer()) {
+            focus.borrow_mut().give(id_salt);
+        }
         // egui takes the focus away when a click ends.
         if hit.is_pointer_button_down_on() || hit.clicked() || hit.drag_stopped() {
             ui.memory_mut(|m| m.request_focus(edit_id));
@@ -1404,20 +1123,12 @@ pub fn draw_tracker_text_entry_rect(
     }
 
     let Some((from, to)) = cursor else {
-        // Without the cursor a text that is too long ends in dots.
-        let mut line = shown;
-        if font.size(rt, &line).x > room {
-            while !line.is_empty() && font.size(rt, &line).x + font.size(rt, "...").x > room {
-                line.pop();
-            }
-            line.push_str("...");
-        }
-        let color = if enabled {
-            tc.palette.base_text
-        } else {
-            DISABLED_SHADOW
+        let line = EntryLine {
+            text: &shown,
+            selected: false,
+            enabled,
         };
-        font.paint(rt, &inside, start, &line, color);
+        paint_entry_line(ui, rt, tc, r, r.right(), &line);
         tc.ctx.data_mut(|d| d.insert_temp(state_id, state));
         return false;
     };
@@ -1471,126 +1182,6 @@ pub fn draw_tracker_text_entry_rect(
     tc.ctx
         .request_repaint_after(std::time::Duration::from_secs_f64(BLINK / 4.0));
     tc.ctx.data_mut(|d| d.insert_temp(state_id, state));
-    changed
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn draw_tracker_slider_rect(
-    ui: &mut egui::Ui,
-    rt: &mut VguiRuntime,
-    tc: &TrackerCtx<'_>,
-    id_salt: &str,
-    rect: Rect,
-    value: &mut f32,
-    min: f32,
-    max: f32,
-    left_text: &str,
-    right_text: &str,
-) -> bool {
-    let r = Rect::from_min_max(
-        Pos2::new(rect.left().round(), rect.top().round()),
-        Pos2::new(rect.right().round(), rect.bottom().round()),
-    );
-    let s = tc.scale;
-    let thumb_w = (7.0 * s).round().max(6.0);
-    let thumb_h = (15.0 * s).round().max(12.0);
-    let pad_x = (thumb_w * 0.5).ceil();
-    let track_x0 = (r.left() + pad_x).round();
-    let track_x1 = (r.right() - pad_x).max(track_x0 + 8.0).round();
-    let track_y = (r.top() + 8.0 * s).round();
-    let track_h = (3.0 * s).round().max(3.0);
-    let track_rect = Rect::from_min_max(
-        Pos2::new(track_x0, track_y),
-        Pos2::new(track_x1, track_y + track_h),
-    );
-
-    let hit_rect = Rect::from_min_max(
-        Pos2::new(r.left(), r.top()),
-        Pos2::new(r.right(), (track_y + thumb_h).min(r.bottom())),
-    );
-    let id = ui.make_persistent_id(id_salt);
-    let resp = ui.interact(hit_rect, id, Sense::click_and_drag());
-    let mut changed = false;
-    let span = (max - min).max(0.0001);
-    if (resp.clicked() || resp.dragged())
-        && let Some(pos) = resp.interact_pointer_pos()
-    {
-        let frac = ((pos.x - track_x0) / (track_x1 - track_x0).max(1.0)).clamp(0.0, 1.0);
-        let next = min + frac * span;
-        if (next - *value).abs() > 1e-5 {
-            *value = next;
-            changed = true;
-        }
-    }
-
-    let p = ui.painter();
-    // Track: dark outer/inner + SliderTrackColor (31,31,31)
-    p.rect_filled(track_rect, 0.0, Color32::from_rgb(31, 31, 31));
-    paint_tracker_bevel_rect(p, track_rect, false, tc.palette);
-
-    // 9 vertical tick marks (`SliderTickColor` 127,140,127) matching `OptionsSub*.res` captures.
-    let tick_col = Color32::from_rgb(127, 140, 127);
-    let tick_y0 = track_rect.bottom() + (3.0 * s).round();
-    let tick_h = (3.0 * s).round().max(2.0);
-    for i in 0..9 {
-        let frac = i as f32 / 8.0;
-        let tx = (track_x0 + frac * (track_x1 - track_x0)).round();
-        p.rect_filled(
-            Rect::from_min_size(Pos2::new(tx, tick_y0), Vec2::new(1.0, tick_h)),
-            0.0,
-            tick_col,
-        );
-    }
-
-    // Thumb (`ControlBG` + 1px raised bevel).
-    let frac = ((*value - min) / span).clamp(0.0, 1.0);
-    let thumb_cx = (track_x0 + frac * (track_x1 - track_x0)).round();
-    let thumb_rect = Rect::from_center_size(
-        Pos2::new(thumb_cx, track_rect.center().y),
-        Vec2::new(thumb_w, thumb_h),
-    );
-    p.rect_filled(thumb_rect, 0.0, tc.palette.control_bg);
-    paint_tracker_bevel_rect(p, thumb_rect, true, tc.palette);
-
-    if !left_text.is_empty() || !right_text.is_empty() {
-        let lbl_y = tick_y0 + tick_h + (2.0 * s).round();
-        let lbl_rect = Rect::from_min_max(Pos2::new(r.left(), lbl_y), r.max);
-        let fonts = rt.tracker_scheme.fonts.clone();
-        if !left_text.is_empty() {
-            rt.font_atlas.paint_text_with_scale(
-                p,
-                tc.ctx,
-                tc.vfs,
-                &fonts,
-                "tracker",
-                "DefaultSmall",
-                tc.screen_h,
-                lbl_rect,
-                left_text,
-                tc.palette.dim_text,
-                TextAlignment::NorthWest,
-                false,
-                s,
-            );
-        }
-        if !right_text.is_empty() {
-            rt.font_atlas.paint_text_with_scale(
-                p,
-                tc.ctx,
-                tc.vfs,
-                &fonts,
-                "tracker",
-                "DefaultSmall",
-                tc.screen_h,
-                lbl_rect,
-                right_text,
-                tc.palette.dim_text,
-                TextAlignment::NorthEast,
-                false,
-                s,
-            );
-        }
-    }
     changed
 }
 
@@ -2088,112 +1679,10 @@ pub fn draw_tracker_list_panel_rect(
     double_clicked
 }
 
-/// Steam 2003 VGUI2 `RadioButton` painted at an explicit `rect` (used in `New Game -> Bots`).
-#[allow(clippy::too_many_arguments)]
-pub fn draw_tracker_radio_button_rect(
-    ui: &mut egui::Ui,
-    rt: &mut VguiRuntime,
-    tc: &TrackerCtx<'_>,
-    id_salt: &str,
-    rect: Rect,
-    selected: bool,
-    label: &str,
-    enabled: bool,
-) -> bool {
-    let r = Rect::from_min_max(
-        Pos2::new(rect.left().round(), rect.top().round()),
-        Pos2::new(rect.right().round(), rect.bottom().round()),
-    );
-    let id = ui.make_persistent_id(id_salt);
-    let resp = ui.interact(
-        r,
-        id,
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    let clicked = enabled && resp.clicked();
-
-    let s = tc.scale;
-    let rad = (6.0 * s).round().max(5.0);
-    let center = Pos2::new((r.left() + rad + 2.0 * s).round(), r.center().y.round());
-    let icon_rect = Rect::from_center_size(center, Vec2::splat((14.0 * s).round().max(12.0)));
-    // Retail `GameUI.dll` (`0x100783db`, `0x100783f3`) loads `resource/icon_radiosel` and
-    // `resource/icon_radiounsel` first; otherwise use `MarlettGlyph::BULLET` (`'h'`) for the dot.
-    let radio_icon_path = if selected {
-        "resource/icon_radiosel.tga"
-    } else {
-        "resource/icon_radiounsel.tga"
-    };
-    let radio_tex = rt.ensure_texture(tc.ctx, tc.vfs, radio_icon_path);
-    let p = ui.painter();
-    if let Some(tex) = radio_tex {
-        let tint = if enabled {
-            Color32::WHITE
-        } else {
-            tc.palette.dim_text
-        };
-        p.image(
-            tex.id(),
-            icon_rect,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            tint,
-        );
-    } else {
-        p.circle_filled(center, rad, tc.palette.window_bg);
-        p.circle_stroke(center, rad, Stroke::new(1.0, tc.palette.border_dark));
-        p.circle_stroke(
-            center,
-            (rad - 1.0).max(2.0),
-            Stroke::new(1.0, tc.palette.border_bright),
-        );
-        if selected {
-            let dot_col = if enabled {
-                tc.palette.bright_control_text
-            } else {
-                tc.palette.dim_text
-            };
-            if !paint_tracker_marlett_glyph(p, rt, tc, icon_rect, MarlettGlyph::BULLET, dot_col) {
-                p.circle_filled(center, (rad * 0.48).round().max(2.0), dot_col);
-            }
-        }
-    }
-
-    let lbl_rect = Rect::from_min_max(
-        Pos2::new(center.x + rad + (6.0 * s).round(), r.top()),
-        r.max,
-    );
-    let fg = if !enabled {
-        tc.palette.dim_text
-    } else if selected || resp.hovered() {
-        tc.palette.bright_control_text
-    } else {
-        tc.palette.base_text
-    };
-    let fonts = rt.tracker_scheme.fonts.clone();
-    rt.font_atlas.paint_text_with_scale(
-        p,
-        tc.ctx,
-        tc.vfs,
-        &fonts,
-        "tracker",
-        "Default",
-        tc.screen_h,
-        lbl_rect,
-        label,
-        fg,
-        TextAlignment::West,
-        false,
-        s,
-    );
-    clicked
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::vgui2::{draw_tracker_check_button_rect, draw_tracker_combo_box_rect};
 
     fn rows() -> Vec<Vec<String>> {
         [("b", "10"), ("a", "9"), ("c", "100")]
@@ -2249,6 +1738,7 @@ mod tests {
                     palette,
                     screen_h: 480,
                     scale: 1.0,
+                    focus: None,
                 };
                 draw_tracker_list_panel_rect(
                     ui,
@@ -2390,6 +1880,7 @@ mod tests {
             palette,
             screen_h: 768,
             scale: 1.0,
+            focus: None,
         };
         let mut checked = true;
         let mut combo_sel = 0usize;

@@ -66,7 +66,7 @@ evidence = "crates/cs-engine/src/usercmd.rs::tests::budget_grants_only_accrued_t
 [[item]]
 id = "oob_rate_limit"
 status = "tested"
-evidence = "crates/cs-engine/src/oob.rs::tests::limiter_caps_burst, limiter_evicts_least_recently_touched_address, random_and_truncated_datagrams_never_panic_or_amplify, query_rate_limiter_enforces_per_ip_and_global_windows, connect_with_bad_or_missing_challenge_is_rejected, connect_with_wrong_protocol_is_rejected; crates/cs-engine/src/server.rs::tests::rejects_more_than_five_pending_connections_from_same_ip; crates/cs-engine/tests/connectionless.rs::random_connectionless_datagrams_from_many_addresses, challenge_burst_from_one_address_is_limited, challenges_from_many_addresses_share_a_global_budget; retail query limits (max_queries_sec=3.0, max_queries_sec_global=30, max_queries_window=60) and per-IP pending connection cap (5) match swds.dll:FUN_1020b250/FUN_10205640/FUN_10206040"
+evidence = "crates/cs-engine/src/oob.rs::tests::limiter_caps_burst, limiter_evicts_least_recently_touched_address, random_and_truncated_datagrams_never_panic_or_amplify, query_rate_limiter_enforces_per_ip_and_global_windows, connect_with_bad_or_missing_challenge_is_rejected, connect_with_wrong_protocol_is_rejected; crates/cs-engine/src/server.rs::tests::the_seventh_player_joining_from_one_address_gets_no_answer; crates/cs-engine/tests/connectionless.rs::random_connectionless_datagrams_from_many_addresses, challenge_burst_from_one_address_is_limited, challenges_from_many_addresses_share_a_global_budget; retail query limits (max_queries_sec=3.0, max_queries_sec_global=30, max_queries_window=60) and per-IP pending connection cap (5) match swds.dll:FUN_1020b250/FUN_10205640/FUN_10206040"
 
 [[item]]
 id = "pings"

@@ -9,6 +9,7 @@ use cs_cvar::CVarRegistry;
 use cs_engine::game::MOD_CAPABILITY_KEY;
 use cs_engine::{Server, ServerAssets, ServerConfig, ServerMap};
 use cs_game::CsGame;
+use cs_mod_api::CMD_MOD_REQUEST;
 use cs_mod_api::services::{AdminRegistry, MenuSelectOutcome};
 use cs_mod_host::{ModStatus, ModdedGame, ServerModHost, load_package_dir};
 use cs_mod_py::attach_python_runtime;
@@ -108,7 +109,12 @@ impl Bench {
         }
     }
 
+    /// A player with the original client, or with ours, which takes the panels of the mods.
     fn join(&mut self, name: &str, team: u8, client_mods: bool) -> usize {
+        self.join_with(name, team, client_mods, client_mods)
+    }
+
+    fn join_with(&mut self, name: &str, team: u8, client_mods: bool, takes_panel: bool) -> usize {
         let endpoint = self.hub.connect();
         let config = ProbeConfig {
             name: name.to_string(),
@@ -133,6 +139,10 @@ impl Bench {
             }
         }
         assert_eq!(self.players[who].probe.state(), &ProbeState::InGame);
+        if takes_panel {
+            self.send(who, &format!("{CMD_MOD_REQUEST} 0 0"));
+            self.players[who].seen.clear();
+        }
         self.send(who, &format!("jointeam {team}"));
         self.send(who, "joinclass 1");
         who
@@ -238,6 +248,19 @@ fn csdm_shows_its_box_as_a_text() {
 }
 
 #[test]
+fn our_client_shows_the_text_until_its_player_takes_the_panel() {
+    let mut b = Bench::new(&["mods/gamemodes/zombie_plague"]);
+    let who = b.join_with("Refuses", 2, true, false);
+    b.run(0.5);
+    b.expect_seen(who, "saying no", "hud 4", "HUMAN | AP: 25 | /shop");
+    b.players[who].seen.clear();
+    b.send(who, &format!("{CMD_MOD_REQUEST} 0 0"));
+    b.run(3.0);
+    assert_eq!(seen(&b, who, "hud 4"), ["hud 4 at -1.00 0.02: "], "gone");
+    b.finish();
+}
+
+#[test]
 fn zombie_plague_shows_its_box_as_a_text() {
     let mut b = Bench::new(&["mods/gamemodes/zombie_plague"]);
     let who = b.join("Tester", 1, false);
@@ -316,7 +339,7 @@ fn retakes_shows_menus_and_banners() {
     b.expect(who, "guns", "menu", "M4A1 Carbine \\y[ACTIVE]");
     b.players[who].seen.clear();
     b.run(8.0);
-    b.expect_seen(who, "the start", "hud 2 at -1.00 0.02: ", "BOMBSITE");
+    b.expect_seen(who, "the start", "dhud", "BOMBSITE");
     b.expect(who, "deagle", "center", "No buying here");
     b.expect(who, "shield", "center", "No buying here");
     b.expect(admin, "amx_retakes_site b", "chat", "B");

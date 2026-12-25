@@ -1,0 +1,337 @@
+//! Buttons, check boxes and radio buttons of the menu (`vgui2::Button`, `ToggleButton`,
+//! `CheckButton` and `RadioButton` of GameUI.dll).
+
+use cs_assets::vgui_res::TextAlignment;
+use egui::response::Flags;
+use egui::{Color32, Key, Pos2, Rect, Sense, Vec2};
+
+use super::border::{
+    TrackerBorder, paint_tracker_border, paint_tracker_focus_frame, tracker_border_inset,
+    tracker_color,
+};
+use super::controls::{DISABLED_SHADOW, DISABLED_TEXT, TrackerCtx, paint_tracker_icon, whole};
+use super::focus::take_key;
+use super::runtime::VguiRuntime;
+
+/// How far a text stands from the edge of its label, or from the picture before it.
+const TEXT_INSET: f32 = 6.0;
+
+/// What mouse and keyboard do with a button in this picture.
+pub struct Press {
+    pub response: egui::Response,
+    /// It is drawn pressed in.
+    pub down: bool,
+    /// It has the keyboard.
+    pub has_focus: bool,
+    /// ENTER presses it.
+    pub default: bool,
+}
+
+impl Press {
+    pub fn clicked(&self) -> bool {
+        self.response.clicked()
+    }
+}
+
+/// `Button::OnMousePressed` (0x1004ff10) and its keys (0x1004fe10, 0x1004fe80): a press takes the
+/// focus, and letting go over the button clicks it, however long that took.
+pub fn press_button(
+    ui: &egui::Ui,
+    tc: &TrackerCtx<'_>,
+    name: &str,
+    rect: Rect,
+    enabled: bool,
+) -> Press {
+    let id = ui.make_persistent_id(name);
+    let sense = if enabled {
+        Sense::CLICK
+    } else {
+        Sense::empty()
+    };
+    let mut response = ui.interact(rect, id, sense);
+    let keyboard = tc.keyboard(name, true, enabled);
+    let over = enabled && response.contains_pointer();
+    let (pressed, released) = tc
+        .ctx
+        .input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released()));
+    let mut caught: bool = tc.ctx.data(|d| d.get_temp(id)).unwrap_or(false);
+    let was = caught;
+    if pressed && over {
+        caught = true;
+        if let Some(focus) = tc.focus {
+            focus.borrow_mut().give(name);
+        }
+    }
+    let mut clicked = keyboard.pressed;
+    if caught && released {
+        clicked |= over;
+        caught = false;
+    }
+    if caught != was {
+        tc.ctx.data_mut(|d| d.insert_temp(id, caught));
+    }
+    let mut down = caught && over;
+    if let Some(focus) = tc.focus.filter(|_| keyboard.has) {
+        let mut focus = focus.borrow_mut();
+        if take_key(tc.ctx, Key::Space) {
+            focus.hold(name, Key::Space);
+        }
+        if let Some(key) = focus.held(name) {
+            down = tc.ctx.input(|i| i.key_down(key));
+            if !down {
+                // ENTER has pressed it when it went down.
+                clicked |= key == Key::Space;
+                focus.let_go();
+            }
+        }
+    }
+    response.flags.set(Flags::CLICKED, false);
+    response.flags.set(Flags::FAKE_PRIMARY_CLICKED, clicked);
+    Press {
+        response,
+        down,
+        has_focus: keyboard.has,
+        default: keyboard.default,
+    }
+}
+
+/// The text of a button or a check box, behind its picture.
+struct Content<'a> {
+    icon: Option<&'a str>,
+    text: &'a str,
+    align: TextAlignment,
+    color: Color32,
+    enabled: bool,
+}
+
+/// `Label::Paint` (0x1004e650) for the pictures of a button. `rect` is moved by its border.
+fn paint_content(
+    ui: &egui::Ui,
+    rt: &mut VguiRuntime,
+    tc: &TrackerCtx<'_>,
+    rect: Rect,
+    content: &Content<'_>,
+) {
+    let p = ui.painter();
+    let mut text = rect;
+    if let Some(icon) = content.icon {
+        let side = tc.t(21.0);
+        let tall = side.max(rt.tracker_font_tall(tc, "Default"));
+        let top =
+            rect.top() + ((rect.height() - tall) * 0.5).trunc() + ((tall - side) * 0.5).trunc();
+        paint_tracker_icon(
+            p,
+            rt,
+            tc,
+            icon,
+            Pos2::new(rect.left(), top),
+            Vec2::splat(side),
+        );
+        text.min.x += side;
+    }
+    text.min.x += tc.t(TEXT_INSET);
+    let text = if content.icon.is_none() && content.align != TextAlignment::West {
+        rect.shrink2(Vec2::new(tc.t(TEXT_INSET), 0.0))
+    } else {
+        text
+    };
+    let sunken = Vec2::splat(tc.t(1.0));
+    let layers = if content.enabled {
+        [None, Some((content.color, Vec2::ZERO))]
+    } else {
+        [
+            Some((DISABLED_SHADOW, sunken)),
+            Some((DISABLED_TEXT, Vec2::ZERO)),
+        ]
+    };
+    let fonts = rt.tracker_scheme.fonts.clone();
+    for (color, offset) in layers.into_iter().flatten() {
+        rt.font_atlas.paint_text_with_scale(
+            p,
+            tc.ctx,
+            tc.vfs,
+            &fonts,
+            "tracker",
+            "Default",
+            tc.screen_h,
+            text.translate(offset),
+            content.text,
+            color,
+            content.align,
+            true,
+            tc.scale,
+        );
+    }
+}
+
+/// `vgui2::Button`. Without the keyboard of a window `default_btn` gives it the black frame.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tracker_button_rect(
+    ui: &mut egui::Ui,
+    rt: &mut VguiRuntime,
+    tc: &TrackerCtx<'_>,
+    id_salt: &str,
+    rect: Rect,
+    label: &str,
+    align: TextAlignment,
+    default_btn: bool,
+    enabled: bool,
+) -> egui::Response {
+    let r = whole(rect);
+    let press = press_button(ui, tc, id_salt, r, enabled);
+    let default = press.default || (default_btn && tc.focus.is_none());
+    // `Button::GetBorder` (0x1004f8e0).
+    let border = if press.down {
+        TrackerBorder::ButtonDepressed
+    } else if press.has_focus || (default && enabled) {
+        TrackerBorder::ButtonKeyFocus
+    } else {
+        TrackerBorder::Button
+    };
+    let (fg, bg) = button_colors(rt, tc, &press);
+    ui.painter().rect_filled(r, 0.0, bg);
+    let inside = r.translate(tracker_border_inset(rt, tc, border));
+    paint_content(
+        ui,
+        rt,
+        tc,
+        inside,
+        &Content {
+            icon: None,
+            text: label,
+            align,
+            color: fg,
+            enabled,
+        },
+    );
+    if press.has_focus {
+        paint_tracker_focus_frame(ui.painter(), tc, inside);
+    }
+    paint_tracker_border(ui.painter(), rt, tc, border, r, None);
+    press.response
+}
+
+/// Text and ground of a button. The scheme of the original has no colours of its own for a button
+/// under the pointer or pressed (0x1004f6f0), but another may.
+fn button_colors(rt: &VguiRuntime, tc: &TrackerCtx<'_>, press: &Press) -> (Color32, Color32) {
+    let fg = tracker_color(rt, "ButtonFgColor", tc.palette.bright_text);
+    let bg = tracker_color(rt, "ButtonBgColor", tc.palette.control_bg);
+    let own = |fg_name, bg_name| {
+        (
+            tracker_color(rt, fg_name, fg),
+            tracker_color(rt, bg_name, bg),
+        )
+    };
+    if press.down {
+        own("ButtonDepressedFgColor", "ButtonDepressedBgColor")
+    } else if press.response.hovered() {
+        own("ButtonArmedFgColor", "ButtonArmedBgColor")
+    } else {
+        (fg, bg)
+    }
+}
+
+/// The picture and the text of a check box or a radio button.
+#[allow(clippy::too_many_arguments)]
+fn paint_choice(
+    ui: &egui::Ui,
+    rt: &mut VguiRuntime,
+    tc: &TrackerCtx<'_>,
+    rect: Rect,
+    icon: &str,
+    label: &str,
+    chosen: bool,
+    enabled: bool,
+    has_focus: bool,
+) {
+    let color = if chosen {
+        tc.palette.bright_control_text
+    } else {
+        tc.palette.base_text
+    };
+    let content = Content {
+        icon: Some(icon),
+        text: label,
+        align: TextAlignment::West,
+        color,
+        enabled,
+    };
+    paint_content(ui, rt, tc, rect, &content);
+    if has_focus {
+        paint_tracker_focus_frame(ui.painter(), tc, rect);
+    }
+}
+
+/// `vgui2::CheckButton` (0x100718e0, 0x10071ab0). SPACE turns it at once, ENTER when it is let go
+/// (0x100718a0).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tracker_check_button_rect(
+    ui: &mut egui::Ui,
+    rt: &mut VguiRuntime,
+    tc: &TrackerCtx<'_>,
+    id_salt: &str,
+    rect: Rect,
+    checked: &mut bool,
+    label: &str,
+    enabled: bool,
+) -> bool {
+    let r = whole(rect);
+    let turned = press_choice(ui, tc, id_salt, r, enabled);
+    if turned.0 {
+        *checked = !*checked;
+    }
+    let icon = if *checked {
+        "resource/icon_checked"
+    } else {
+        "resource/icon_emptybox"
+    };
+    paint_choice(ui, rt, tc, r, icon, label, *checked, enabled, turned.1);
+    turned.0
+}
+
+/// Whether a check box is pressed, and whether it has the keyboard.
+fn press_choice(
+    ui: &egui::Ui,
+    tc: &TrackerCtx<'_>,
+    name: &str,
+    rect: Rect,
+    enabled: bool,
+) -> (bool, bool) {
+    let has = tc.focus.is_some_and(|focus| focus.borrow().has(name)) && enabled;
+    // Its own keys go before those of a button.
+    let space = has && take_key(tc.ctx, Key::Space);
+    if let Some(focus) = tc.focus.filter(|_| has)
+        && take_key(tc.ctx, Key::Enter)
+    {
+        focus.borrow_mut().hold(name, Key::Enter);
+    }
+    let enter = tc.focus.is_some_and(|focus| {
+        focus.borrow().held(name) == Some(Key::Enter) && !tc.ctx.input(|i| i.key_down(Key::Enter))
+    });
+    let press = press_button(ui, tc, name, rect, enabled);
+    (press.clicked() || space || enter, press.has_focus)
+}
+
+/// `vgui2::RadioButton` (0x10078270, 0x10078500). Gives whether it is chosen now.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tracker_radio_button_rect(
+    ui: &mut egui::Ui,
+    rt: &mut VguiRuntime,
+    tc: &TrackerCtx<'_>,
+    id_salt: &str,
+    rect: Rect,
+    chosen: bool,
+    label: &str,
+    enabled: bool,
+) -> bool {
+    let r = whole(rect);
+    let (pressed, has_focus) = press_choice(ui, tc, id_salt, r, enabled);
+    let chosen_now = chosen || pressed;
+    let icon = if chosen_now {
+        "resource/icon_radiosel"
+    } else {
+        "resource/icon_radiounsel"
+    };
+    paint_choice(ui, rt, tc, r, icon, label, chosen_now, enabled, has_focus);
+    pressed && !chosen
+}

@@ -1066,6 +1066,7 @@ impl ServerBrowserUi {
             palette: s.palette,
             screen_h,
             scale: s_chrome,
+            focus: None,
         };
 
         // `ServerBrowser.dll:FUN_100102d0` & `DialogServerBrowser.res`: default first-run

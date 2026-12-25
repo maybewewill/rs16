@@ -29,6 +29,8 @@ use crate::docs_pages_v1::{self, V1_MODERN_GRAPHICS_CVARS};
 use crate::parity;
 use crate::syntax_hl::{self, HIGHLIGHTER_JS, Lang};
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Summary metrics returned by [`generate_docs_portal`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocsPortalStats {
@@ -350,7 +352,7 @@ pub(crate) fn render_docs_shell(
             "parity-architecture",
             "./parity-architecture.html",
             "1-to-1 Parity Architecture",
-            "27 crates, Proto48, Bip01, ZBots",
+            "Crates, Proto48, Bip01, ZBots",
         ),
         (
             "console-binds",
@@ -401,7 +403,11 @@ pub(crate) fn render_docs_shell(
         let _ = write!(scripts_html, "\n  <script src=\"{s}\"></script>");
     }
 
-    let navbar = render_top_navbar("docs", "Developer Portal · v1.0.0 · ABI v2", true);
+    let navbar = render_top_navbar(
+        "docs",
+        &format!("Developer Portal · v{VERSION} · ABI v2"),
+        true,
+    );
     format!(
         r#"<!doctype html>
 <html lang="en">
@@ -421,7 +427,7 @@ pub(crate) fn render_docs_shell(
     <aside class="portal-sidebar" id="portal-sidebar" aria-label="Documentation sections">
       <div class="sidebar-group-title">Modding &amp; SDK Reference</div>
       <nav class="sidebar-nav">{sidebar_modding}</nav>
-      <div class="sidebar-group-title">v1.0.0 Engine &amp; Platform</div>
+      <div class="sidebar-group-title">Engine &amp; Platform</div>
       <nav class="sidebar-nav">{sidebar_v1}</nav>
       <div class="sidebar-group-title">Language Preference</div>
       <div class="lang-switcher-box">
@@ -454,7 +460,7 @@ pub(crate) fn render_docs_shell(
       </div>
       {body_html}
       <footer class="portal-footer">
-        <div>cs16-rs v1.0.0 &middot; ABI v{abi} &middot; 27 Crates &middot; 100% <code>#![forbid(unsafe_code)]</code> &middot; Auto-verified from workspace sources</div>
+        <div>cs16-rs v{VERSION} &middot; ABI v{abi} &middot; <code>#![forbid(unsafe_code)]</code> &middot; Auto-verified from workspace sources</div>
         <div class="footer-nav">
           <a href="../">Play Web Client</a> &middot;
           <a href="../playground/">Playground</a> &middot;
@@ -473,7 +479,7 @@ pub(crate) fn render_docs_shell(
   <div class="search-backdrop hidden" id="search-modal" role="dialog" aria-modal="true" aria-label="Search documentation">
     <div class="search-dialog">
       <div class="search-header">
-        <input type="search" id="search-input" placeholder="Search v1.0.0 guides, 52 hooks, 110+ APIs, 740+ CVars, CLI flags, AMXX natives..." autocomplete="off">
+        <input type="search" id="search-input" placeholder="Search guides, 52 hooks, 110+ APIs, 740+ CVars, CLI flags, AMXX natives..." autocomplete="off">
         <button type="button" class="vgui-btn" id="btn-close-search">Esc</button>
       </div>
       <div class="search-cats" id="search-cats">
@@ -4072,7 +4078,7 @@ fn introspect_cvars(workspace_root: &Path) -> Result<Vec<CVarDoc>, String> {
                 category: categorize_cvar(lower),
                 status: "implemented",
                 description: if cv.description.trim().is_empty() {
-                    format!("cs16-rs v1.0.0 CVar `{}`.", cv.name)
+                    format!("cs16-rs CVar `{}`.", cv.name)
                 } else {
                     cv.description.clone()
                 },
@@ -4712,7 +4718,7 @@ public plugin_natives() {
 
     let body = format!(
         r#"<section class="hero-panel">
-  <div class="hero-kicker">cs16-rs v1.0.0 &middot; ABI v{abi} &middot; SAFE RUST</div>
+  <div class="hero-kicker">cs16-rs v{VERSION} &middot; ABI v{abi} &middot; SAFE RUST</div>
   <h1>cs16-rs Developer &amp; Engine Portal</h1>
   <p class="hero-lead">Reference for the Counter-Strike 1.6 Protocol 48 engine and sandboxed modding platform (Python 3, Rust, C++20, Go/WASI, and AMX Mod X <code>.amxx</code>) with <code>#![forbid(unsafe_code)]</code>.</p>
   <div class="stat-strip">

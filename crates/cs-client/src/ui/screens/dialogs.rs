@@ -31,6 +31,7 @@ fn dialog_tracker_ctx<'a>(ctx: &'a egui::Context, d: &'a DialogRenderCtx<'a>) ->
         palette: d.palette,
         screen_h: screen.height().round().max(480.0) as u32,
         scale: (screen.height() / 720.0).max(1.0),
+        focus: None,
     }
 }
 

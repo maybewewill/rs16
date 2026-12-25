@@ -75,6 +75,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Message hooks and events of AMX Mod X plugins (`register_message(SVC_TEMPENTITY, ...)`, `register_event("23", ...)`) see
   the effects, weapon animations and room sounds the game itself sends, and can change or stop them. Plugins for coloured
   smoke, other explosions or no blood need that.
+- Who says no to a server's mod now sees its plain text, as in the original client. Before, there was neither the panel
+  nor the text.
 - Options opens with the cursor in the box of the player's name, `0` leaves a team or class menu open that has no Cancel button, buttons that cannot be pressed have sunken text, and the windows of the game menu use the original's icons.
 - Every message window a server sends opens (`/top15` of a plugin), not only the first, and holds 1535 characters like the original's. What was said before the HUD starts is gone, as there.
 - A mod the player allows late starts with what the server has already told it.

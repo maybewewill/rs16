@@ -4140,7 +4140,9 @@ fn apply_ops_core(
                     let Some(owner) = core.mods.get(mod_id).filter(active) else {
                         continue;
                     };
-                    if owner.package.client_wasm.is_some() && eng.client_supports_mods(spec.slot) {
+                    if owner.package.client_wasm.is_some()
+                        && core.screens.has_panel(spec.slot, mod_id)
+                    {
                         continue;
                     }
                     core.screens.set_line(mod_id, spec, eng.time())
@@ -6002,9 +6004,16 @@ impl<G: GameDll + 'static> ModdedGame<G> {
             if !eng.client_supports_mods(slot) {
                 continue;
             }
-            let Some((_, bundle)) = catalog.get(usize::from(mod_index)) else {
+            let Some((entry, bundle)) = catalog.get(usize::from(mod_index)) else {
                 continue;
             };
+            let lines = {
+                let mut core = self.host.core.lock().unwrap_or_else(|e| e.into_inner());
+                core.screens.take_panel(slot, &entry.id)
+            };
+            for line in &lines {
+                send_line(eng, line);
+            }
             let off = offset as usize;
             if off >= bundle.len() {
                 continue;

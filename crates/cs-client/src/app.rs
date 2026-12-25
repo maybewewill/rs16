@@ -5659,6 +5659,12 @@ impl Cs16App {
             rt.renderer.rtx_supported(),
             rt.renderer.rtx_unavailable_reason(),
         );
+        if self.options_ui.open
+            && self.options_ui.video_modes.is_empty()
+            && let Some(monitor) = rt.window.as_ref().and_then(|win| win.current_monitor())
+        {
+            self.options_ui.video_modes = screen_sizes(&monitor);
+        }
         // They wait for the next menu while this one is hidden.
         let menu_shown = self.menu_ui.visible;
         if menu_shown {
@@ -5780,6 +5786,7 @@ impl Cs16App {
                                 screen_h: rt.egui_ctx.content_rect().height().round().max(480.0)
                                     as u32,
                                 scale: 1.0,
+                                focus: None,
                             };
                             draw_tracker_text_entry_rect(
                                 ui,
@@ -6970,6 +6977,16 @@ fn next_snapshot_path(dir: &Path, prefix: &str) -> Option<PathBuf> {
     (0..1000u32)
         .map(|n| dir.join(format!("{prefix}{n:04}.bmp")))
         .find(|p| !p.exists())
+}
+
+/// The screen sizes the options list: those of the monitor from 640x480 on.
+fn screen_sizes(monitor: &winit::monitor::MonitorHandle) -> Vec<(u32, u32)> {
+    let sizes = monitor.video_modes().map(|mode| mode.size());
+    let sizes = sizes.map(|size| (size.width, size.height));
+    let mut sizes: Vec<_> = sizes.filter(|(w, h)| *w >= 640 && *h >= 480).collect();
+    sizes.sort_unstable();
+    sizes.dedup();
+    sizes
 }
 
 /// `-freq <hz>`: the exclusive video mode of `monitor` at `w x h` closest to `hz`.

@@ -19,6 +19,7 @@ pub mod say_text;
 pub mod scoreboard;
 pub mod screen_text;
 pub mod screens;
+pub mod script_list;
 pub mod server_menu;
 pub mod vgui2;
 pub mod vgui_assets;

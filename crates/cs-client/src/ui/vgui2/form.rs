@@ -1,0 +1,273 @@
+//! A window or a page of the menu as its layout file has it.
+
+use cs_assets::scheme::LocalizationTable;
+use cs_assets::vgui_res::{TextAlignment, VguiControlSpec, VguiResDocument};
+use egui::{Color32, Pos2, Rect, Vec2};
+
+use super::button::{
+    draw_tracker_button_rect, draw_tracker_check_button_rect, draw_tracker_radio_button_rect,
+};
+use super::combo::draw_tracker_combo_box_with_rows;
+use super::controls::{TrackerCtx, draw_tracker_text_entry_rect, paint_tracker_label_rect};
+use super::runtime::VguiRuntime;
+use super::slider::draw_tracker_slider_rect;
+
+/// The text of a token, or `fallback` where no file has it.
+pub fn localized(loc: Option<&LocalizationTable>, token: &str, fallback: &str) -> String {
+    let text = loc.map_or("", |loc| loc.resolve(token));
+    if text.is_empty() || text.starts_with('#') {
+        fallback.to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+/// The controls of a layout file. Each has a place `[x, y, w, h]` and a text of its own for a game
+/// folder without the file.
+pub struct TrackerForm<'a> {
+    pub tc: TrackerCtx<'a>,
+    pub loc: Option<&'a LocalizationTable>,
+    doc: Option<VguiResDocument>,
+    /// The window or the page.
+    area: Rect,
+}
+
+/// The rows of a combo box.
+pub struct ComboRows<'a> {
+    pub items: &'a [String],
+    /// How many of them its list shows at once.
+    pub page: usize,
+}
+
+impl<'a> TrackerForm<'a> {
+    /// Tells the window's keyboard about the order of the controls, too.
+    pub fn new(
+        rt: &VguiRuntime,
+        tc: &TrackerCtx<'a>,
+        loc: Option<&'a LocalizationTable>,
+        file: &str,
+        area: Rect,
+    ) -> Self {
+        let doc = rt.doc(file).cloned();
+        if let (Some(doc), Some(focus)) = (&doc, tc.focus) {
+            let name = |c: &VguiControlSpec| c.field_name.clone();
+            let places = doc.controls.iter().map(|c| (name(c), c.tab_position));
+            let default = doc.controls.iter().find(|c| c.default_button).map(name);
+            focus.borrow_mut().page_layout(places.collect(), default);
+        }
+        Self {
+            tc: *tc,
+            loc,
+            doc,
+            area,
+        }
+    }
+
+    fn spec(&self, field: &str) -> Option<&VguiControlSpec> {
+        self.doc.as_ref()?.find(field)
+    }
+
+    /// The place `[x, y, w, h]` of a layout file on the screen.
+    pub fn at(&self, place: [f32; 4]) -> Rect {
+        let [x, y, w, h] = place.map(|n| self.tc.t(n));
+        Rect::from_min_size(self.area.min + Vec2::new(x, y), Vec2::new(w, h))
+    }
+
+    /// The place of a control.
+    pub fn rect(&self, field: &str, or: [f32; 4]) -> Rect {
+        let Some(spec) = self.spec(field) else {
+            return self.at(or);
+        };
+        let size = self.area.size() / self.tc.scale;
+        let pick = |given: bool, value: f32, or: f32| if given { value } else { or };
+        let x = spec.xpos.resolve_pos(0.0, size.x, 1.0);
+        let y = spec.ypos.resolve_pos(0.0, size.y, 1.0);
+        let w = pick(
+            spec.wide_specified,
+            spec.wide.resolve_size(0.0, size.x, 1.0),
+            or[2],
+        );
+        let h = pick(
+            spec.tall_specified,
+            spec.tall.resolve_size(0.0, size.y, 1.0),
+            or[3],
+        );
+        self.at([x, y, w, h])
+    }
+
+    /// The text of a control. `token` is for a file that has none.
+    pub fn text(&self, field: &str, token: &str) -> String {
+        let own = self.spec(field).map(|s| s.label_text.as_str());
+        let token = own.filter(|text| !text.is_empty()).unwrap_or(token);
+        localized(self.loc, token, token)
+    }
+
+    /// Whether the file shows a control. Without the file it is there.
+    pub fn visible(&self, field: &str) -> bool {
+        self.spec(field).is_none_or(|s| s.visible)
+    }
+
+    /// The colour of a label (0x1004d640): bright while the control it stands for has the keyboard.
+    fn label_color(&self, field: &str) -> Color32 {
+        let palette = &self.tc.palette;
+        let Some(spec) = self.spec(field) else {
+            return palette.base_text;
+        };
+        let focused = |id: &str| self.tc.focus.is_some_and(|f| f.borrow().stands_on(id));
+        if !spec.associate.is_empty() && focused(&spec.associate) {
+            palette.bright_control_text
+        } else if spec.dull_text {
+            palette.dim_text
+        } else if spec.bright_text {
+            palette.bright_control_text
+        } else {
+            palette.base_text
+        }
+    }
+
+    pub fn label(
+        &self,
+        ui: &egui::Ui,
+        rt: &mut VguiRuntime,
+        field: &str,
+        token: &str,
+        or: [f32; 4],
+    ) {
+        if self.visible(field) {
+            let text = self.text(field, token);
+            self.label_with(ui, rt, field, &text, or);
+        }
+    }
+
+    /// A label with a text of the program.
+    pub fn label_with(
+        &self,
+        ui: &egui::Ui,
+        rt: &mut VguiRuntime,
+        field: &str,
+        text: &str,
+        or: [f32; 4],
+    ) {
+        let spec = self.spec(field);
+        paint_tracker_label_rect(
+            ui.painter(),
+            rt,
+            &self.tc,
+            self.rect(field, or),
+            text,
+            spec.map_or("Default", |s| s.font.as_str()),
+            spec.map_or(TextAlignment::West, |s| s.text_alignment),
+            self.label_color(field),
+            spec.is_some_and(|s| s.wrap),
+            true,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn check(
+        &self,
+        ui: &mut egui::Ui,
+        rt: &mut VguiRuntime,
+        field: &str,
+        token: &str,
+        or: [f32; 4],
+        checked: &mut bool,
+        enabled: bool,
+    ) -> bool {
+        let text = self.text(field, token);
+        let rect = self.rect(field, or);
+        draw_tracker_check_button_rect(ui, rt, &self.tc, field, rect, checked, &text, enabled)
+    }
+
+    /// Gives whether it is chosen now.
+    #[allow(clippy::too_many_arguments)]
+    pub fn radio(
+        &self,
+        ui: &mut egui::Ui,
+        rt: &mut VguiRuntime,
+        field: &str,
+        token: &str,
+        or: [f32; 4],
+        chosen: bool,
+    ) -> bool {
+        let text = self.text(field, token);
+        let rect = self.rect(field, or);
+        draw_tracker_radio_button_rect(ui, rt, &self.tc, field, rect, chosen, &text, true)
+    }
+
+    pub fn combo(
+        &self,
+        ui: &mut egui::Ui,
+        rt: &mut VguiRuntime,
+        field: &str,
+        or: [f32; 4],
+        rows: &ComboRows<'_>,
+        selected: &mut usize,
+    ) -> bool {
+        let rect = self.rect(field, or);
+        draw_tracker_combo_box_with_rows(
+            ui, rt, &self.tc, field, rect, rows.items, selected, true, rows.page,
+        )
+    }
+
+    /// A slider with the texts of the file below its ends, or with its range.
+    #[allow(clippy::too_many_arguments)]
+    pub fn slider(
+        &self,
+        ui: &mut egui::Ui,
+        rt: &mut VguiRuntime,
+        field: &str,
+        or: [f32; 4],
+        value: &mut f32,
+        [min, max]: [f32; 2],
+        texts: [&str; 2],
+    ) -> bool {
+        let spec = self.spec(field);
+        let own = spec.map_or(["", ""], |s| [s.left_text.as_str(), s.right_text.as_str()]);
+        let text = |i: usize| {
+            let token = if own[i].is_empty() { texts[i] } else { own[i] };
+            localized(self.loc, token, token)
+        };
+        let (left, right) = (text(0), text(1));
+        let rect = self.rect(field, or);
+        draw_tracker_slider_rect(
+            ui, rt, &self.tc, field, rect, value, min, max, &left, &right,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn entry(
+        &self,
+        ui: &mut egui::Ui,
+        rt: &mut VguiRuntime,
+        field: &str,
+        or: [f32; 4],
+        text: &mut String,
+        password: bool,
+        numbers: bool,
+    ) -> bool {
+        let rect = self.rect(field, or);
+        draw_tracker_text_entry_rect(ui, rt, &self.tc, field, rect, text, password, numbers, true)
+    }
+
+    pub fn button(
+        &self,
+        ui: &mut egui::Ui,
+        rt: &mut VguiRuntime,
+        field: &str,
+        token: &str,
+        or: [f32; 4],
+        enabled: bool,
+    ) -> bool {
+        let text = self.text(field, token);
+        let align = (self.spec(field)).map_or(TextAlignment::West, |s| s.text_alignment);
+        let rect = self.rect(field, or);
+        draw_tracker_button_rect(ui, rt, &self.tc, field, rect, &text, align, false, enabled)
+            .clicked()
+    }
+
+    /// The upper left corner.
+    pub fn min(&self) -> Pos2 {
+        self.area.min
+    }
+}

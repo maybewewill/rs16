@@ -2,7 +2,7 @@
 //! client data update, which waits for a command of the player, closes the menu and empties every
 //! text slot. The ops of a spawn hook wait for it, and the status lines of clients without client mods come again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cs_mod_api::{HudMessageSpec, PlainHudSpec};
 
@@ -18,6 +18,8 @@ pub(crate) struct Screens {
     pub spawning: Option<u8>,
     waiting: Vec<(String, EngineOp)>,
     lines: BTreeMap<(u8, u8), Line>,
+    /// The mods whose own panel a player's client has taken; it draws what the lines would tell.
+    panels: BTreeSet<(u8, String)>,
 }
 
 struct Line {
@@ -88,7 +90,27 @@ impl Screens {
         Some(message)
     }
 
+    /// The client of a player has asked for the panel of a mod, so the lines of that mod go.
+    /// Before that, or when the player says no to the mod, they show as in the original client.
+    pub fn take_panel(&mut self, slot: u8, mod_id: &str) -> Vec<HudMessageSpec> {
+        if !self.panels.insert((slot, mod_id.to_string())) {
+            return Vec::new();
+        }
+        let theirs = |(s, _): &(u8, u8), line: &mut Line| *s == slot && line.mod_id == mod_id;
+        let gone = self.lines.extract_if(.., theirs);
+        gone.map(|(_, mut line)| {
+            line.spec.text.clear();
+            message(&line.spec)
+        })
+        .collect()
+    }
+
+    pub fn has_panel(&self, slot: u8, mod_id: &str) -> bool {
+        self.panels.contains(&(slot, mod_id.to_string()))
+    }
+
     pub fn clear_slot(&mut self, slot: u8) {
+        self.panels.retain(|(s, _)| *s != slot);
         self.lines.retain(|(s, _), _| *s != slot);
         self.waiting.retain(|(_, op)| screen_of(op) != Some(slot));
     }
@@ -181,6 +203,32 @@ mod tests {
         assert_eq!((gone.text.as_str(), gone.hold), ("", 0.0));
         assert!(s.set_line("m", line(0, ""), 2.0).is_none());
         assert!(texts(&mut s, 9.0).is_empty());
+    }
+
+    #[test]
+    fn a_taken_panel_replaces_the_lines_of_its_mod_only() {
+        let mut s = Screens::default();
+        for (mod_id, slot, channel) in [("m", 0, 1), ("other", 0, 2), ("m", 1, 1)] {
+            let spec = PlainHudSpec {
+                channel,
+                ..line(slot, mod_id)
+            };
+            assert!(s.set_line(mod_id, spec, 1.0).is_some());
+        }
+        assert!(!s.has_panel(0, "m"));
+        let gone = s.take_panel(0, "m");
+        assert_eq!(gone.len(), 1);
+        let cleared = (gone[0].slot, gone[0].channel, gone[0].text.as_str());
+        assert_eq!(cleared, (Some(0), 1, ""));
+        assert!(
+            s.take_panel(0, "m").is_empty(),
+            "the next piece of the file"
+        );
+        assert!(s.has_panel(0, "m") && !s.has_panel(1, "m"));
+        assert_eq!(texts(&mut s, 4.0), ["other", "m"]);
+        // The next player in the slot has not taken anything.
+        s.clear_slot(0);
+        assert!(!s.has_panel(0, "m"));
     }
 
     #[test]

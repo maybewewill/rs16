@@ -839,7 +839,7 @@ pub(crate) fn collect_v1_search_entries(out: &mut Vec<SearchEntry>) {
             "1-to-1 Retail Steam Build 10210 Parity Architecture",
             "./parity-architecture.html#crate-topology",
             "27-crate #![forbid(unsafe_code)] workspace topology, Protocol 48 wire/delta, pm_shared, StudioModel Bip01, skrifa, SND_Spatialize, CCSBot.",
-            "parity architecture 27 crates forbid unsafe protocol 48 delta pm_shared bip01 skrifa snd_spatialize ccsbot zbot",
+            "parity architecture crates forbid unsafe protocol 48 delta pm_shared bip01 skrifa snd_spatialize ccsbot zbot",
         ),
         (
             "Protocol 48 Wire (72 Opcodes) & Delta Codec",
@@ -1122,7 +1122,8 @@ pub(crate) fn render_parity_architecture_page() -> String {
         ),
     ];
 
-    let mut crate_rows = String::with_capacity(crates_table.len() * 180);
+    let crate_count = crates_table.len();
+    let mut crate_rows = String::with_capacity(crate_count * 180);
     for (name, layer, desc) in crates_table {
         let _ = write!(
             crate_rows,
@@ -1135,16 +1136,16 @@ pub(crate) fn render_parity_architecture_page() -> String {
         Lang::Toml,
         "Cargo.toml — Workspace Zero-Unsafe Enforcement",
         r#"[workspace]
-members = [ # 27 crates (26 runtime crates + xtask)
+members = [
     "crates/cs-vfs", "crates/cs-cvar", "crates/cs-assets", "crates/cs-proto48",
     "crates/cs-pm", "crates/cs-engine", "crates/cs-game", "crates/cs-bot",
     "crates/cs-client", "crates/cs-server", "crates/cs-web", "crates/cs-amxx",
-    "xtask",
+    "xtask", # and the others of the table below
 ]
 edition = "2024"
 
 [workspace.lints.rust]
-unsafe_code = "forbid" # Compile-time guarantee across all 27 crates!"#,
+unsafe_code = "forbid" # in every crate"#,
     );
 
     let proto48_rust = render_single_code(
@@ -1219,11 +1220,11 @@ cargo xtask visual-diff --map de_dust2 --resolution 1280x720 --ui none"#,
 
     let body = format!(
         r#"<section class="page-head">
-  <div class="hero-kicker">PROTOCOL 48 &middot; 27 CRATES &middot; <code>#![forbid(unsafe_code)]</code></div>
+  <div class="hero-kicker">PROTOCOL 48 &middot; <code>#![forbid(unsafe_code)]</code></div>
   <h1>Engine &amp; Parity Architecture</h1>
   <p class="hero-lead">Workspace layout and core subsystems implementing Counter-Strike 1.6 Protocol 48 (Steam Build 10210) across native desktop, dedicated server, and <code>wasm32</code>.</p>
   <div class="stat-strip">
-    <div class="stat-tile"><span class="stat-num">27</span><span class="stat-label">Workspace Crates</span></div>
+    <div class="stat-tile"><span class="stat-num">{crate_count}</span><span class="stat-label">Workspace Crates</span></div>
     <div class="stat-tile"><span class="stat-num">0</span><span class="stat-label">Unsafe Blocks</span></div>
     <div class="stat-tile"><span class="stat-num">72 / 78</span><span class="stat-label">Wire / UserMsg Codecs</span></div>
     <div class="stat-tile"><span class="stat-num">100 Hz</span><span class="stat-label">Tick, PM &amp; ZBot AI</span></div>
@@ -1231,7 +1232,7 @@ cargo xtask visual-diff --map de_dust2 --resolution 1280x720 --ui none"#,
 </section>
 
 <section class="doc-section" id="crate-topology">
-  <h2>1. Workspace Topology (27 Crates)</h2>
+  <h2>1. Workspace Topology</h2>
   <p>All crates inherit <code>unsafe_code = "forbid"</code> from <code>Cargo.toml</code> and compile for both native targets and <code>wasm32-unknown-unknown</code>:</p>
   {workspace_lint_toml}
   <div class="table-wrap">
@@ -1277,7 +1278,7 @@ cargo xtask visual-diff --map de_dust2 --resolution 1280x720 --ui none"#,
     render_docs_shell(
         "parity-architecture",
         "1-to-1 Retail Steam Build 10210 Parity Architecture",
-        "Deep technical architecture of cs16-rs: 27 zero-unsafe crates, Protocol 48 wire & delta codec, pm_shared 100 Hz prediction, StudioModel Bip01 split, skrifa hinting, SND_Spatialize, and CCSBot AI.",
+        "Deep technical architecture of cs16-rs: crates without unsafe code, Protocol 48 wire & delta codec, pm_shared 100 Hz prediction, StudioModel Bip01 split, skrifa hinting, SND_Spatialize, and CCSBot AI.",
         &toc,
         &body,
         &[],
@@ -1652,8 +1653,8 @@ pub(crate) fn render_modern_graphics_page() -> String {
 
     let vanilla_cfg = render_single_code(
         Lang::Cfg,
-        "Default v1.0.0 Launch State — 100% Pixel-Pure Vanilla Build 10210",
-        r#"r_fsr 0                  // Off by default: native 1:1 BSP/MDL OpenGL-style rendering
+        "Default Launch State — the Look of Build 10210",
+        r#"r_fsr 0                  // Off by default: the picture in its own size, as in the original
 r_rtx 0                  // Off by default: authentic GoldSrc BSP lightmaps & flat specular
 gl_widescreen_yfov 1     // Hor+ vertical FOV scaling on 16:9 / 21:9 displays
 cl_corpsestay 600        // Full 10-minute corpse persistence matching retail CS 1.6"#,

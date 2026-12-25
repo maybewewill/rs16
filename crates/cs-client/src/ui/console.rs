@@ -180,6 +180,7 @@ impl ConsoleUi {
             palette: c.palette,
             screen_h: screen.height().round().max(480.0) as u32,
             scale: s,
+            focus: None,
         };
         let window = self.window(screen);
         let area = egui::Id::unique("cs16_vgui_console");

@@ -1,40 +1,30 @@
-//! Classic Counter-Strike 1.6 VGUI2 `Options` dialog (`OptionsSub*.res` + `MultiplayerAdvancedDialog.res`
-//! + `ContentControlDialog.res` + `gfx/shell/kb_act.lst` + `logos/*.bmp`) bound live to `CVarRegistry`.
+//! The options of the menu (`COptionsDialog` of GameUI.dll): the seven pages of the original, the
+//! windows behind their buttons, and the page "Extras" with what the original does not have.
 //!
-//! Layout rules measured against the original Steam CS 1.6 client (build 10210, 2026-11-24) at
-//! 800x600, 1280x720, 1280x800, and 1280x1024:
-//! - Proportional scale `s = max(1.0, screen_h / 720.0)` (`TrackerScheme.res` `ProportionalBaseHeightHD`).
-//! - Outer `OptionsDialog` is centered on screen at `(522 * s) x (444 * s)`:
-//!   - 800x600 (`s = 1.000`): `522x444` at `(139, 78)`
-//!   - 1280x720 (`s = 1.000`): `522x444` at `(379, 138)`
-//!   - 1280x800 (`s = 1.111`): `580x493` at `(350, 153)`
-//!   - 1280x1024 (`s = 1.422`): `742x631` at `(269, 196)`
-//! - `PropertySheet` spans `(5, 55, 512, 352) * s` with tabs in order
-//!   `Multiplayer | Audio | Video | Aim | Keyboard | Voice | Content` and our own `Extras`; active tab sits at `y = 29..55 * s`
-//!   and merges into the sheet top border, inactive tabs sit at `y = 31..55 * s`, `tab_w = max(64*s, text_w + 16*s)`.
-//! - Subpages (`OptionsSub*.res`) resolve all child controls relative to `(dlg_x + 5*s, dlg_y + 55*s)` scaled by `s`.
-//! - Bottom buttons (`OK`, `Cancel`, `Apply`) sit at `(277, 411, 72, 24)*s`, `(357, 411, 72, 24)*s`, `(437, 411, 72, 24)*s`.
+//! The controls of a dialog write into a [`Draft`]; the game gets it with OK and Apply.
 
+mod advanced;
+mod content_lock;
 mod extras;
+mod keyboard;
+mod pages;
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use cs_assets::scheme::LocalizationTable;
-use cs_assets::vgui_res::{ControlKind, TextAlignment, VguiResDocument};
-use cs_assets::vgui_scripts::{ScrOptionKind, SettingsScript};
+use cs_assets::vgui_res::TextAlignment;
+use cs_assets::vgui_scripts::SettingsScript;
 use cs_cvar::CVarRegistry;
 use cs_vfs::Vfs;
-use egui::{Color32, CornerRadius, Pos2, Rect, ScrollArea, Sense, Stroke, TextureHandle, Vec2};
+use egui::{Color32, Pos2, Rect, Sense, TextureHandle, Vec2};
 
 use crate::ui::SizedArea;
-use crate::ui::parse_rgb;
+pub use crate::ui::script_list::{render_scr_options, render_scr_options_tracker};
 use crate::ui::vgui_theme::VguiPalette;
 use crate::ui::vgui2::{
-    TrackerCtx, VguiRuntime, VguiUiSound, draw_tracker_button_rect, draw_tracker_check_button_rect,
-    draw_tracker_close_button, draw_tracker_combo_box_rect, draw_tracker_list_panel_rect,
-    draw_tracker_slider_rect, draw_tracker_text_entry_rect, focus_tracker_text_entry,
-    paint_tracker_bevel_rect, paint_tracker_label_rect, paint_tracker_title,
-    tracker_close_button_rect,
+    PROPERTY_BUTTONS, PropertyPlaces, TrackerCtx, TrackerForm, VguiRuntime, WindowFocus,
+    draw_property_sheet, draw_tracker_button_rect, draw_tracker_window, localized,
 };
 
 /// Render context for [`OptionsUi`].
@@ -123,6 +113,12 @@ const VIDEO_BACKENDS: &[(&str, &str)] = &[
     ("gl", "OpenGL"),
 ];
 
+/// The two lists of screen sizes of the original's page Video.
+const ASPECT_NAMES: [(&str, &str); 2] = [
+    ("#GameUI_AspectNormal", "Normal"),
+    ("#GameUI_AspectWide", "Widescreen"),
+];
+
 const TEXTURE_STYLES: &[(&str, &str, &str)] = &[
     ("GL_LINEAR_MIPMAP_LINEAR", "0", "OpenGL 1.6 Trilinear"),
     ("GL_LINEAR", "0", "OpenGL Bilinear"),
@@ -136,10 +132,7 @@ const ASPECT_MODES: &[(&str, &str)] = &[
     ("4:3_bars", "Normal (4:3 Bars)"),
 ];
 
-const FSR_SHARPNESS_MIN: f32 = 0.0;
-const FSR_SHARPNESS_MAX: f32 = 2.0;
-
-/// `(r_fsr, r_fsr_quality, display_label)` entries for `Options -> Video -> Upscaling`.
+/// `(r_fsr, r_fsr_quality, display_label)` entries for Upscaling.
 const FSR_UPSCALING_PRESETS: &[(i32, i32, &str)] = &[
     (0, 0, "Native (1.0x)"),
     (1, 0, "FSR 1.0 - Ultra Quality (0.77x)"),
@@ -149,7 +142,7 @@ const FSR_UPSCALING_PRESETS: &[(i32, i32, &str)] = &[
 ];
 
 /// `(r_rtx, r_rtx_shadows, r_rtx_reflections, r_rtx_gi, display_label)` entries for
-/// `Options -> Video -> Ray Tracing (RTX BVH)`.
+/// Ray tracing.
 const RTX_PRESETS: &[(i32, i32, i32, i32, &str)] = &[
     (0, 1, 1, 1, "Off (Classic GoldSrc)"),
     (1, 1, 0, 1, "Shadows + Contact AO"),
@@ -182,6 +175,7 @@ const MANAGED_OPTION_CVARS: &[&str] = &[
     "vid_aspect_mode",
     "gl_texturemode",
     "r_software_mode",
+    "r_prefertexturefiltering",
     "r_fsr",
     "r_fsr_quality",
     "r_fsr_sharpness",
@@ -345,10 +339,6 @@ fn ensure_option_cvars(cvars: &mut CVarRegistry) {
     );
 }
 
-fn ensure_lowlatency_cvar(cvars: &mut CVarRegistry) {
-    ensure_cvar(cvars, LOW_LATENCY_CVAR, "0", "Lower input latency (0 or 1)");
-}
-
 const SPRAY_COLOR_PRESETS: &[(&str, Color32)] = &[
     ("Orange", Color32::from_rgb(255, 120, 24)),
     ("Yellow", Color32::from_rgb(245, 225, 48)),
@@ -378,17 +368,30 @@ const CROSSHAIR_COLOR_PRESETS: &[(&str, &str)] = &[
     ("Ltblue", "50 250 250"),
 ];
 
-const RESOLUTIONS: &[(u32, u32, &str)] = &[
-    (640, 480, "640 x 480"),
-    (800, 600, "800 x 600"),
-    (1024, 768, "1024 x 768"),
-    (1280, 720, "1280 x 720"),
-    (1280, 800, "1280 x 800"),
-    (1280, 1024, "1280 x 1024"),
-    (1600, 900, "1600 x 900"),
-    (1920, 1080, "1920 x 1080"),
-    (2560, 1440, "2560 x 1440"),
+const RESOLUTIONS: &[(u32, u32)] = &[
+    (640, 480),
+    (800, 600),
+    (1024, 768),
+    (1280, 720),
+    (1280, 800),
+    (1280, 1024),
+    (1600, 900),
+    (1920, 1080),
+    (2560, 1440),
 ];
+
+/// Whether a screen size stands in the list "Widescreen": all but those of 4:3 (0x10038bb0).
+fn is_wide((wide, tall): (u32, u32)) -> bool {
+    3 * wide != 4 * tall
+}
+
+fn without_bmp(name: &str) -> &str {
+    let end = name.len().saturating_sub(4);
+    match name.get(end..) {
+        Some(end_of) if end_of.eq_ignore_ascii_case(".bmp") => &name[..end],
+        _ => name,
+    }
+}
 
 fn backend_idx_from_cvar(raw: &str) -> usize {
     let lower = raw.trim().to_ascii_lowercase();
@@ -410,6 +413,15 @@ fn texture_style_idx_from_cvars(cvars: &CVarRegistry) -> usize {
     } else {
         0
     }
+}
+
+fn apply_texture_style(cvars: &mut CVarRegistry, idx: usize) {
+    let (mode, software, _) = TEXTURE_STYLES.get(idx).unwrap_or(&TEXTURE_STYLES[0]);
+    cvars.set("gl_texturemode", *mode);
+    cvars.set("r_software_mode", *software);
+    // As the engine keeps the two together (hw.dll 0x1023aa70).
+    let filter = if *mode == "GL_NEAREST" { "0" } else { "1" };
+    cvars.set("r_prefertexturefiltering", filter);
 }
 
 fn fsr_preset_idx_from_cvars(cvars: &CVarRegistry) -> usize {
@@ -493,6 +505,80 @@ impl OptionsTab {
     }
 }
 
+/// A page of the original.
+#[derive(Clone, Copy)]
+struct OptionsPage {
+    tab: OptionsTab,
+    token: &'static str,
+    name: &'static str,
+    file: &'static str,
+}
+
+const fn page(
+    tab: OptionsTab,
+    token: &'static str,
+    name: &'static str,
+    file: &'static str,
+) -> OptionsPage {
+    OptionsPage {
+        tab,
+        token,
+        name,
+        file,
+    }
+}
+
+/// In the order of their tabs.
+const PAGES: [OptionsPage; 7] = [
+    page(
+        OptionsTab::Multiplayer,
+        "#GameUI_Multiplayer",
+        "Multiplayer",
+        "resource/OptionsSubMultiplayer.res",
+    ),
+    page(
+        OptionsTab::Audio,
+        "#GameUI_Audio",
+        "Audio",
+        "resource/OptionsSubAudio.res",
+    ),
+    page(
+        OptionsTab::Video,
+        "#GameUI_Video",
+        "Video",
+        "resource/OptionsSubVideo.res",
+    ),
+    page(
+        OptionsTab::Mouse,
+        "#GameUI_Mouse",
+        "Aim",
+        "resource/OptionsSubMouse.res",
+    ),
+    page(
+        OptionsTab::Keyboard,
+        "#GameUI_Keyboard",
+        "Keyboard",
+        "resource/OptionsSubKeyboard.res",
+    ),
+    page(
+        OptionsTab::Voice,
+        "#GameUI_Voice",
+        "Voice",
+        "resource/OptionsSubVoice.res",
+    ),
+    page(
+        OptionsTab::Lock,
+        "#GameUI_Content",
+        "Content",
+        "resource/OptionsSubAdvanced.res",
+    ),
+];
+
+const DIALOG_FILES: [&str; 2] = [
+    "resource/ContentControlDialog.res",
+    "resource/MultiplayerAdvancedDialog.res",
+];
+
 #[derive(Default)]
 pub struct OptionsUi {
     pub open: bool,
@@ -514,28 +600,30 @@ pub struct OptionsUi {
     pub gpu_backend: String,
     /// `None` = GPU supports `r_rtx` BVH ray tracing; `Some(reason)` = disabled with tooltip.
     rtx_unavailable_reason: Option<String>,
+    /// The screen sizes the monitor has. Without them the page Video lists the usual ones.
+    pub video_modes: Vec<(u32, u32)>,
+    /// How loud the microphone is, from 0 to 1.
+    pub mic_level: f32,
     drag_offset: Vec2,
-    adv_drag_offset: Vec2,
-    content_dialog_open: bool,
-    content_pw2: String,
-    selected_bind_row: Option<usize>,
+    focus: WindowFocus,
+    advanced: advanced::AdvancedDialog,
+    lock: content_lock::LockDialog,
+    keyboard: keyboard::KeyboardPage,
     sens_text_buf: String,
     sens_last_val: f32,
-    zoom_sens_buf: String,
-    zoom_sens_last_val: f32,
     selected_res_w: u32,
     selected_res_h: u32,
     backend_idx: usize,
-    texture_style_idx: usize,
+    /// The page Video lists the wide screen sizes.
+    wide_modes: bool,
     windowed: bool,
     initial_video: Option<(u32, u32, bool, usize)>,
     was_open: bool,
-    /// The dialog opened in this frame; its name box gets the cursor in the next one, when the key
-    /// that opened the dialog is over.
-    focus_name_after: Option<u64>,
     draft: Option<Draft>,
-    adv_snapshot: Option<Vec<(String, String)>>,
     extras: extras::ExtrasPage,
+    /// Where the open page stands.
+    #[cfg(test)]
+    page_min: Pos2,
 }
 
 /// Parse Valve/CS 1.6 `gfx/shell/kb_def.lst` into default `(key, command)` bind pairs.
@@ -767,26 +855,15 @@ impl OptionsUi {
         ensure_option_cvars(cvars);
         self.windowed = !cvars.get_bool("fullscreen");
         self.backend_idx = backend_idx_from_cvar(cvars.get_str("r_refdll"));
-        self.texture_style_idx = texture_style_idx_from_cvars(cvars);
-        let cur_w = screen.width().round().max(640.0) as u32;
-        let cur_h = screen.height().round().max(480.0) as u32;
-        let cw = cvars.get_i32("width");
-        let ch = cvars.get_i32("height");
-        if cw >= 320 && ch >= 240 {
-            self.selected_res_w = cw as u32;
-            self.selected_res_h = ch as u32;
-        } else {
-            self.selected_res_w = cur_w;
-            self.selected_res_h = cur_h;
-        }
+        // The size the picture has now; the one that was saved may be another.
+        self.selected_res_w = screen.width().round().max(640.0) as u32;
+        self.selected_res_h = screen.height().round().max(480.0) as u32;
+        self.wide_modes = is_wide((self.selected_res_w, self.selected_res_h));
         let logo_cvar = cvars.get_str("cl_logofile").trim().to_ascii_lowercase();
         if !logo_cvar.is_empty()
             && let Some(found) = self.spray_logos.iter().find(|l| {
-                let stem = l
-                    .strip_suffix(".bmp")
-                    .or_else(|| l.strip_suffix(".BMP"))
-                    .unwrap_or(l);
-                stem.eq_ignore_ascii_case(&logo_cvar) || l.eq_ignore_ascii_case(&logo_cvar)
+                without_bmp(l).eq_ignore_ascii_case(&logo_cvar)
+                    || l.eq_ignore_ascii_case(&logo_cvar)
             })
         {
             self.selected_spray = found.clone();
@@ -806,9 +883,6 @@ impl OptionsUi {
         ));
     }
 
-    /// Commit pending options into `cvars`, emitting [`VideoApplyRequest`] ONLY when video
-    /// mode/backend settings actually changed, request `config.cfg` persistence, and refresh
-    /// the Cancel rollback snapshot.
     /// Stages a Video tab display mode change (resolution, fullscreen/windowed, GPU backend)
     /// so [`Self::apply_changes`] emits a [`VideoApplyRequest`] when the mode differs from the
     /// snapshot captured when Options opened.
@@ -822,6 +896,8 @@ impl OptionsUi {
             .unwrap_or(0);
     }
 
+    /// Hands the changed options to the game, asks for a new window only when its size or renderer
+    /// changed, and has `config.cfg` written.
     pub fn apply_changes(&mut self, cvars: &mut CVarRegistry) {
         ensure_option_cvars(cvars);
         let w = self.selected_res_w.max(640);
@@ -860,37 +936,36 @@ impl OptionsUi {
         self.save_requested = true;
     }
 
-    /// Escape closes the dialog in front: that of a button before the pages.
+    /// Escape closes what is in front: an open list, the window of a button, the options.
     pub fn close_front(&mut self, cvars: &mut CVarRegistry) {
-        if self.content_dialog_open {
-            self.content_dialog_open = false;
+        let front = if self.lock.open {
+            self.lock.focus()
         } else if self.advanced_open {
-            self.take_back_advanced();
+            &mut self.advanced.focus
+        } else {
+            &mut self.focus
+        };
+        if front.close_list() {
+            return;
+        }
+        if self.lock.open {
+            self.lock.open = false;
+        } else if self.advanced_open {
+            if let Some(mut draft) = self.draft.take() {
+                self.take_back_advanced(&mut draft.cvars);
+                self.draft = Some(draft);
+            }
+            self.advanced_open = false;
         } else {
             self.cancel_and_close(cvars);
         }
     }
 
-    fn take_back_advanced(&mut self) {
-        if let (Some(saved), Some(draft)) = (self.adv_snapshot.take(), &mut self.draft) {
-            for (name, value) in saved {
-                draft.cvars.set(&name, value);
-            }
-        }
-        self.advanced_open = false;
-    }
-
     /// Closes the dialog and ends its microphone test. What was not applied is lost.
     pub fn cancel_and_close(&mut self, cvars: &mut CVarRegistry) {
         cvars.set("voice_loopback", "0");
-        self.draft = None;
         self.open = false;
-        self.was_open = false;
-        self.advanced_open = false;
-        self.adv_snapshot = None;
-        self.content_dialog_open = false;
-        self.rebinding_cmd = None;
-        self.rebind_arm_frame = false;
+        self.forget();
     }
 
     fn turn_to(&mut self, tab: OptionsTab, cvars: &mut CVarRegistry) {
@@ -912,19 +987,15 @@ impl OptionsUi {
             self.extras.close();
         }
         if !self.open {
-            self.was_open = false;
-            self.draft = None;
-            self.rebinding_cmd = None;
-            self.rebind_arm_frame = false;
+            self.forget();
             return;
         }
         let screen = ctx.content_rect();
-        if !self.was_open {
+        let fresh = !self.was_open;
+        if fresh {
+            self.forget();
             self.was_open = true;
-            self.focus_name_after =
-                (self.tab == OptionsTab::Multiplayer).then(|| ctx.cumulative_frame_nr());
             self.sync_from_cvars(game, screen);
-            self.draft = None;
         }
         let mut draft = match self.draft.take() {
             Some(draft) => draft,
@@ -937,240 +1008,104 @@ impl OptionsUi {
                 .set(LOOPBACK_CVAR, game.get_str(LOOPBACK_CVAR).to_string());
         }
         let cvars = &mut draft.cvars;
-
-        if let Some(v) = o.vfs {
-            for res in [
-                "resource/OptionsSubMultiplayer.res",
-                "resource/OptionsSubKeyboard.res",
-                "resource/OptionsSubMouse.res",
-                "resource/OptionsSubAudio.res",
-                "resource/OptionsSubVideo.res",
-                "resource/OptionsSubVoice.res",
-                "resource/OptionsSubAdvanced.res",
-                "resource/ContentControlDialog.res",
-                "resource/MultiplayerAdvancedDialog.res",
-            ] {
-                runtime.load_res(v, res);
+        if let Some(vfs) = o.vfs {
+            for file in PAGES.map(|page| page.file).into_iter().chain(DIALOG_FILES) {
+                runtime.load_res(vfs, file);
             }
         }
-
         self.handle_rebind_input(ctx, cvars);
 
-        let s = (screen.height() / 720.0).max(1.0);
-        let screen_h = screen.height().round().max(480.0) as u32;
+        let focus = RefCell::new(std::mem::take(&mut self.focus));
         let tc = TrackerCtx {
             ctx,
             vfs: o.vfs,
             palette: o.palette,
-            screen_h,
-            scale: s,
+            screen_h: screen.height().round().max(480.0) as u32,
+            scale: (screen.height() / 720.0).max(1.0),
+            focus: Some(&focus),
         };
+        let active = PAGES.iter().position(|page| page.tab == self.tab);
+        {
+            let mut focus = focus.borrow_mut();
+            // The key that opened the dialog is not one for it.
+            focus.sleep(fresh || self.advanced_open || self.lock.open);
+            // A page of Extras is none of the tabs.
+            let page = active.unwrap_or(PAGES.len() + self.extras.number_of_page());
+            focus.begin(ctx, (PAGES.len(), page), &PROPERTY_BUTTONS);
+        }
+        let size = Vec2::new(tc.t(522.0), tc.t(444.0));
+        let middle = screen.min + ((screen.size() - size) * 0.5).floor();
+        let window = Rect::from_min_size(middle, size);
+        let window = moved_window(screen, window, &mut self.drag_offset);
 
-        let dlg_w = (522.0 * s).round();
-        let dlg_h = (444.0 * s).round();
-        let default_x = screen.left() + ((screen.width() - dlg_w) * 0.5).floor();
-        let default_y = screen.top() + ((screen.height() - dlg_h) * 0.5).floor();
-        let max_x = (screen.right() - dlg_w).max(screen.left());
-        let max_y = (screen.bottom() - dlg_h).max(screen.top());
-        let dlg_min = Pos2::new(
-            (default_x + self.drag_offset.x)
-                .clamp(screen.left(), max_x)
-                .round(),
-            (default_y + self.drag_offset.y)
-                .clamp(screen.top(), max_y)
-                .round(),
-        );
-        let dlg_rect = Rect::from_min_size(dlg_min, Vec2::new(dlg_w, dlg_h));
-
-        let mut close_cancel = false;
-        let mut close_ok = false;
-        let mut do_apply = false;
-        let title = loc_or(o.loc, "#GameUI_Options", "Options");
-
+        let mut closed = false;
+        let mut pressed = [false; 3];
+        let title = localized(o.loc, "#GameUI_Options", "Options");
         egui::Area::new(egui::Id::unique("cs16_vgui_options"))
             .order(egui::Order::Foreground)
-            .fixed_pos(dlg_rect.min)
-            .show_sized(ctx, dlg_rect.size(), |ui| {
-                ui.allocate_exact_size(dlg_rect.size(), Sense::hover());
-                let p = ui.painter();
-                p.rect_filled(dlg_rect, CornerRadius::ZERO, tc.palette.control_bg);
-                paint_tracker_bevel_rect(p, dlg_rect, true, tc.palette);
-
-                // Titlebar (`0..29*s`): `icon_steam.tga`, `DefaultBold` title, `[X]` close button.
-                let title_drag = Rect::from_min_size(
-                    dlg_min,
-                    Vec2::new((dlg_w - 28.0 * s).max(40.0), (29.0 * s).round()),
-                );
-                let drag_resp = ui.interact(
-                    title_drag,
-                    ui.make_persistent_id("opt_title_drag"),
-                    Sense::drag(),
-                );
-                if drag_resp.dragged() {
-                    self.drag_offset += drag_resp.drag_delta();
+            .fixed_pos(window.min)
+            .show_sized(ctx, window.size(), |ui| {
+                ui.allocate_exact_size(window.size(), Sense::hover());
+                let events = draw_tracker_window(ui, runtime, &tc, window, &title, o.steam_icon);
+                self.drag_offset += events.dragged;
+                closed = events.closed;
+                let places = PropertyPlaces::new(runtime, &tc, window);
+                let tabs = PAGES.map(|page| localized(o.loc, page.token, page.name));
+                let (page, turned) =
+                    draw_property_sheet(ui, runtime, &tc, places.sheet, &tabs, active);
+                #[cfg(test)]
+                {
+                    self.page_min = page.min;
                 }
-                paint_tracker_title(ui.painter(), runtime, &tc, dlg_rect, &title, o.steam_icon);
-
-                let close_rect = tracker_close_button_rect(dlg_rect, s);
-                if draw_tracker_close_button(ui, runtime, &tc, "opt_close", close_rect) {
-                    close_cancel = true;
+                if let Some(at) = active {
+                    let file = PAGES[at].file;
+                    let form = TrackerForm::new(runtime, &tc, o.loc, file, page);
+                    let (rt, form) = (&mut *runtime, &form);
+                    match self.tab {
+                        OptionsTab::Multiplayer => self.show_multiplayer(ui, rt, form, cvars, o),
+                        OptionsTab::Audio => self.show_audio(ui, rt, form, cvars, o),
+                        OptionsTab::Video => self.show_video(ui, rt, form, cvars, o),
+                        OptionsTab::Mouse => self.show_mouse(ui, rt, form, cvars),
+                        OptionsTab::Keyboard => self.show_keyboard(ui, rt, form, cvars, o),
+                        OptionsTab::Voice => self.show_voice(ui, rt, form, cvars, o),
+                        OptionsTab::Lock => self.show_content(ui, rt, form, cvars),
+                        OptionsTab::Extras => {}
+                    }
+                } else {
+                    let machine = extras::Machine::new(self);
+                    let extras = &mut self.extras;
+                    extras.show(ui, runtime, &tc, cvars, page.min, &machine);
                 }
-
-                // `PropertySheet`: `(5, 55, 512, 352) * s`
-                let sheet_rect = Rect::from_min_size(
-                    dlg_min + Vec2::new((5.0 * s).round(), (55.0 * s).round()),
-                    Vec2::new((512.0 * s).round(), (352.0 * s).round()),
-                );
-                ui.painter()
-                    .rect_filled(sheet_rect, CornerRadius::ZERO, tc.palette.control_bg);
-                paint_tracker_bevel_rect(ui.painter(), sheet_rect, true, tc.palette);
-
-                // Exact tab strip order measured on original CS 1.6:
-                // Multiplayer | Audio | Video | Aim | Keyboard | Voice | Content
-                let tab_specs = [
-                    (
-                        OptionsTab::Multiplayer,
-                        loc_or(o.loc, "#GameUI_Multiplayer", "Multiplayer"),
-                    ),
-                    (OptionsTab::Audio, loc_or(o.loc, "#GameUI_Audio", "Audio")),
-                    (OptionsTab::Video, loc_or(o.loc, "#GameUI_Video", "Video")),
-                    (OptionsTab::Mouse, loc_or(o.loc, "#GameUI_Mouse", "Aim")),
-                    (
-                        OptionsTab::Keyboard,
-                        loc_or(o.loc, "#GameUI_Keyboard", "Keyboard"),
-                    ),
-                    (OptionsTab::Voice, loc_or(o.loc, "#GameUI_Voice", "Voice")),
-                    (
-                        OptionsTab::Lock,
-                        loc_or(o.loc, "#GameUI_Content", "Content"),
-                    ),
-                ];
-                let mut tx = dlg_min.x + (5.0 * s).round();
-                let fonts = runtime.tracker_scheme.fonts.clone();
-                let tab_pad_w = (16.0 * s).round();
-                let min_tab_w = (64.0 * s).round();
-                let tab_gap = (1.0 * s).round().max(1.0);
-                for (tab_val, label) in &tab_specs {
-                    let tw = runtime
-                        .font_atlas
-                        .measure_text_with_scale(
-                            ctx, o.vfs, &fonts, "tracker", "Default", screen_h, label, s,
-                        )
-                        .x;
-                    let tab_w = (tw + tab_pad_w).round().max(min_tab_w);
-                    let active = self.tab == *tab_val;
-                    let top_y = dlg_min.y
-                        + if active {
-                            (29.0 * s).round()
-                        } else {
-                            (31.0 * s).round()
-                        };
-                    let tab_rect = Rect::from_min_max(
-                        Pos2::new(tx, top_y),
-                        Pos2::new(tx + tab_w, sheet_rect.top()),
-                    );
-                    let tid = ui.make_persistent_id(("opt_tab", label));
-                    let tresp = ui.interact(tab_rect, tid, Sense::click());
-
-                    let tp = ui.painter();
-                    tp.rect_filled(tab_rect, CornerRadius::ZERO, tc.palette.control_bg);
-                    tp.rect_filled(
-                        Rect::from_min_max(
-                            tab_rect.min,
-                            Pos2::new(tab_rect.right(), tab_rect.top() + 1.0),
-                        ),
-                        0.0,
-                        tc.palette.border_bright,
-                    );
-                    tp.rect_filled(
-                        Rect::from_min_max(
-                            tab_rect.min,
-                            Pos2::new(tab_rect.left() + 1.0, tab_rect.bottom()),
-                        ),
-                        0.0,
-                        tc.palette.border_bright,
-                    );
-                    tp.rect_filled(
-                        Rect::from_min_max(
-                            Pos2::new(tab_rect.right() - 1.0, tab_rect.top()),
-                            tab_rect.max,
-                        ),
-                        0.0,
-                        tc.palette.border_dark,
-                    );
-                    if active {
-                        // Erase the sheet's top bright bevel underneath the active tab so it merges seamlessly.
-                        tp.rect_filled(
-                            Rect::from_min_max(
-                                Pos2::new(tab_rect.left() + 1.0, sheet_rect.top()),
-                                Pos2::new(tab_rect.right() - 1.0, sheet_rect.top() + 1.0),
-                            ),
-                            0.0,
-                            tc.palette.control_bg,
-                        );
-                    }
-                    let fg = if active {
-                        tc.palette.bright_control_text
-                    } else {
-                        tc.palette.bright_text
-                    };
-                    let lbl_rect = Rect::from_min_max(
-                        Pos2::new(
-                            tab_rect.left() + (8.0 * s).round(),
-                            tab_rect.top() + (1.0 * s).round(),
-                        ),
-                        Pos2::new(tab_rect.right() - (2.0 * s).round(), tab_rect.bottom()),
-                    );
-                    paint_tracker_label_rect(
-                        tp,
-                        runtime,
-                        &tc,
-                        lbl_rect,
-                        label,
-                        "Default",
-                        TextAlignment::West,
-                        fg,
-                        false,
-                        true,
-                    );
-                    if tresp.clicked() {
-                        self.turn_to(*tab_val, cvars);
-                    }
-                    tx += tab_w + tab_gap;
+                if let Some(at) = turned {
+                    self.turn_to(PAGES[at].tab, cvars);
                 }
 
-                // Active subpage resolved relative to `(dlg_min.x + 5*s, dlg_min.y + 55*s)`.
-                let page_origin = sheet_rect.min;
-                match self.tab {
-                    OptionsTab::Multiplayer => {
-                        self.show_multiplayer(ui, runtime, &tc, cvars, o, page_origin);
-                    }
-                    OptionsTab::Audio => self.show_audio(ui, runtime, &tc, cvars, o, page_origin),
-                    OptionsTab::Video => self.show_video(ui, runtime, &tc, cvars, o, page_origin),
-                    OptionsTab::Mouse => self.show_mouse(ui, runtime, &tc, cvars, o, page_origin),
-                    OptionsTab::Keyboard => {
-                        self.show_keyboard(ui, runtime, &tc, cvars, o, page_origin);
-                    }
-                    OptionsTab::Voice => self.show_voice(ui, runtime, &tc, cvars, o, page_origin),
-                    OptionsTab::Lock => self.show_content(ui, runtime, &tc, cvars, o, page_origin),
-                    OptionsTab::Extras => self.extras.show(ui, runtime, &tc, cvars, page_origin),
+                for (i, (name, token)) in [
+                    ("OK", "#PropertyDialog_OK"),
+                    ("Cancel", "#PropertyDialog_Cancel"),
+                    ("Apply", "#PropertyDialog_Apply"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let (rect, text) = (places.button(2 - i), localized(o.loc, token, name));
+                    let align = TextAlignment::West;
+                    pressed[i] = draw_tracker_button_rect(
+                        ui, runtime, &tc, name, rect, &text, align, false, true,
+                    )
+                    .clicked();
                 }
-
-                // Bottom buttons: `OK` `(277,411,72,24)*s`, `Cancel` `(357,411,72,24)*s`, `Apply` `(437,411,72,24)*s`
-                let ok_lbl = loc_or(o.loc, "#GameUI_OK", "OK");
-                let cancel_lbl = loc_or(o.loc, "#GameUI_Cancel", "Cancel");
-                let apply_lbl = loc_or(o.loc, "#GameUI_Apply", "Apply");
-                let ok_rect = dlg_subrect(dlg_min, s, 277.0, 411.0, 72.0, 24.0);
-                let cancel_rect = dlg_subrect(dlg_min, s, 357.0, 411.0, 72.0, 24.0);
-                let apply_rect = dlg_subrect(dlg_min, s, 437.0, 411.0, 72.0, 24.0);
-                // The page the original does not have. Beside its tabs is no room for one more.
-                let [x, y, w, h] = extras::BUTTON;
+                // The page the original does not have. Beside its tabs is no room for one more, and
+                // TAB passes its button.
+                let mouse_only = TrackerCtx { focus: None, ..tc };
+                let ok = places.button(2);
+                let at = Pos2::new(window.left() + tc.t(5.0), ok.top());
                 if draw_tracker_button_rect(
                     ui,
                     runtime,
-                    &tc,
+                    &mouse_only,
                     "opt_extras",
-                    dlg_subrect(dlg_min, s, x, y, w, h),
+                    Rect::from_min_size(at, ok.size()),
                     "Extras",
                     TextAlignment::West,
                     false,
@@ -1180,63 +1115,28 @@ impl OptionsUi {
                 {
                     self.turn_to(OptionsTab::Extras, cvars);
                 }
-                if draw_tracker_button_rect(
-                    ui,
-                    runtime,
-                    &tc,
-                    "opt_ok",
-                    ok_rect,
-                    &ok_lbl,
-                    TextAlignment::West,
-                    false,
-                    true,
-                )
-                .clicked()
-                {
-                    close_ok = true;
-                }
-                if draw_tracker_button_rect(
-                    ui,
-                    runtime,
-                    &tc,
-                    "opt_cancel",
-                    cancel_rect,
-                    &cancel_lbl,
-                    TextAlignment::West,
-                    false,
-                    true,
-                )
-                .clicked()
-                {
-                    close_cancel = true;
-                }
-                if draw_tracker_button_rect(
-                    ui,
-                    runtime,
-                    &tc,
-                    "opt_apply",
-                    apply_rect,
-                    &apply_lbl,
-                    TextAlignment::West,
-                    false,
-                    true,
-                )
-                .clicked()
-                {
-                    do_apply = true;
-                }
             });
+        focus.borrow_mut().end(ctx);
+        let mut focus = focus.into_inner();
+        if let Some(at) = focus.take_turn() {
+            self.turn_to(PAGES[at.min(PAGES.len() - 1)].tab, cvars);
+        }
+        self.focus = focus;
 
-        if self.advanced_open
-            && self.show_multiplayer_advanced(ctx, runtime, &tc, &mut draft.cvars, o)
-        {
+        let tc = TrackerCtx {
+            ctx,
+            vfs: o.vfs,
+            palette: o.palette,
+            screen_h: screen.height().round().max(480.0) as u32,
+            scale: (screen.height() / 720.0).max(1.0),
+            focus: None,
+        };
+        if self.advanced_open && self.show_advanced(runtime, &tc, &mut draft.cvars, o) {
             let names = self.advanced_cvars();
             draft.give(game, |name| names.contains(&name));
             self.save_requested = true;
         }
-        if self.content_dialog_open
-            && self.show_content_control_dialog(ctx, runtime, &tc, &mut draft.cvars, o)
-        {
+        if self.lock.open && self.show_content_lock(runtime, &tc, &mut draft.cvars, o) {
             draft.give(game, |name| VIOLENCE_CVARS.contains(&name));
             self.save_requested = true;
         }
@@ -1245,14 +1145,25 @@ impl OptionsUi {
             game.set(LOOPBACK_CVAR, loopback);
         }
         self.draft = Some(draft);
-        if close_ok {
+        let [ok, cancel, apply] = pressed;
+        if ok || apply {
             self.apply_changes(game);
         }
-        if close_ok || close_cancel {
+        if ok || cancel || closed {
             self.cancel_and_close(game);
-        } else if do_apply {
-            self.apply_changes(game);
         }
+    }
+
+    /// What the dialog knows only while it is open.
+    fn forget(&mut self) {
+        self.was_open = false;
+        self.draft = None;
+        self.focus = WindowFocus::default();
+        self.keyboard = keyboard::KeyboardPage::default();
+        self.rebinding_cmd = None;
+        self.rebind_arm_frame = false;
+        self.advanced_open = false;
+        self.lock.open = false;
     }
 
     /// The Keyboard page waits for the key of an action.
@@ -1266,9 +1177,9 @@ impl OptionsUi {
         self.rebind_arm_frame = false;
         if let Some(command) = self.rebinding_cmd.take()
             && key != "escape"
-            && let Some(cvars) = self.draft_mut()
+            && let Some(draft) = &mut self.draft
         {
-            rebind(&command, key, cvars);
+            self.keyboard.bind(&mut draft.cvars, &command, key);
         }
     }
 
@@ -1280,11 +1191,21 @@ impl OptionsUi {
             self.rebind_arm_frame = false;
             return;
         }
-        let captured = ctx.input(|i| {
-            for ev in &i.events {
+        let captured = ctx.input_mut(|i| {
+            // The box that waits has all the keys.
+            let is_key = |event: &egui::Event| {
+                matches!(event, egui::Event::Key { .. } | egui::Event::Text(_))
+            };
+            let (keys, others) = std::mem::take(&mut i.events).into_iter().partition(is_key);
+            i.events = others;
+            let keys: Vec<egui::Event> = keys;
+            for ev in keys.iter().chain(&i.events) {
                 match ev {
                     egui::Event::Key {
-                        key, pressed: true, ..
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        ..
                     } => {
                         if *key == egui::Key::Escape {
                             return Some(None);
@@ -1322,2388 +1243,28 @@ impl OptionsUi {
         });
         if let Some(maybe_key) = captured {
             if let Some(new_key) = maybe_key {
-                rebind(&target_cmd, &new_key, cvars);
+                self.keyboard.bind(cvars, &target_cmd, &new_key);
             }
             self.rebinding_cmd = None;
         }
     }
-
-    fn show_multiplayer(
-        &mut self,
-        ui: &mut egui::Ui,
-        rt: &mut VguiRuntime,
-        tc: &TrackerCtx<'_>,
-        cvars: &mut CVarRegistry,
-        o: &OptionsRenderCtx<'_>,
-        origin: Pos2,
-    ) {
-        let doc = rt.doc("resource/OptionsSubMultiplayer.res").cloned();
-        let rect_or = |field: &str, fx: f32, fy: f32, fw: f32, fh: f32| -> Rect {
-            res_rect(doc.as_ref(), origin, tc.scale, field, fx, fy, fw, fh)
-        };
-        let label_or = |field: &str, fb: &str| -> (String, bool, bool, TextAlignment) {
-            res_label(doc.as_ref(), o.loc, field, fb)
-        };
-
-        // `NameLabel` (bright/associated with `NameEntry`, which has tabPosition 1)
-        let (name_txt, _, wrap, align) = label_or("NameLabel", "#GameUI_PlayerName");
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            rect_or("NameLabel", 40.0, 28.0, 150.0, 24.0),
-            &name_txt,
-            "Default",
-            align,
-            tc.palette.bright_control_text,
-            wrap,
-            true,
-        );
-
-        let mut player_name = cvars.get_str("name").to_string();
-        if self
-            .focus_name_after
-            .is_some_and(|opened| opened < tc.ctx.cumulative_frame_nr())
-        {
-            self.focus_name_after = None;
-            focus_tracker_text_entry(ui, "opt_mp_name");
-        }
-        if draw_tracker_text_entry_rect(
-            ui,
-            rt,
-            tc,
-            "opt_mp_name",
-            rect_or("NameEntry", 40.0, 52.0, 196.0, 24.0),
-            &mut player_name,
-            false,
-            false,
-            true,
-        ) {
-            cvars.set("name", player_name);
-        }
-
-        // `Label2`: `#GameUI_SpraypaintImage`
-        let (spray_lbl, dull, wrap, align) = label_or("Label2", "#GameUI_SpraypaintImage");
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            rect_or("Label2", 40.0, 94.0, 200.0, 24.0),
-            &spray_lbl,
-            "Default",
-            align,
-            if dull {
-                tc.palette.dim_text
-            } else {
-                tc.palette.base_text
-            },
-            wrap,
-            true,
-        );
-
-        // `LogoImage` (`40, 120, 64, 64` + 1px `InsetBorder` outside/inside)
-        let logo_rect = rect_or("LogoImage", 40.0, 120.0, 64.0, 64.0);
-        ui.painter()
-            .rect_filled(logo_rect, CornerRadius::ZERO, Color32::BLACK);
-        let tint = SPRAY_COLOR_PRESETS
-            .get(self.spray_color_idx)
-            .map_or(Color32::WHITE, |(_, c)| *c);
-        if !self.selected_spray.is_empty()
-            && let Some(tex) =
-                rt.ensure_texture(tc.ctx, o.vfs, &format!("logos/{}", self.selected_spray))
-        {
-            ui.painter().image(
-                tex.id(),
-                logo_rect.shrink(1.0),
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                tint,
-            );
-        }
-        paint_tracker_bevel_rect(ui.painter(), logo_rect.expand(1.0), false, tc.palette);
-
-        // `SpraypaintList`
-        let spray_names: Vec<String> = if self.spray_logos.is_empty() {
-            vec!["lambda".to_string()]
-        } else {
-            self.spray_logos
-                .iter()
-                .map(|s| {
-                    s.strip_suffix(".bmp")
-                        .or_else(|| s.strip_suffix(".BMP"))
-                        .unwrap_or(s)
-                        .to_string()
-                })
-                .collect()
-        };
-        let mut spray_idx = self
-            .spray_logos
-            .iter()
-            .position(|l| l == &self.selected_spray)
-            .unwrap_or(0);
-        if draw_tracker_combo_box_rect(
-            ui,
-            rt,
-            tc,
-            "opt_spray_list",
-            rect_or("SpraypaintList", 112.0, 120.0, 124.0, 24.0),
-            &spray_names,
-            &mut spray_idx,
-            true,
-        ) && let Some(chosen) = self.spray_logos.get(spray_idx)
-        {
-            self.selected_spray = chosen.clone();
-            let stem = chosen
-                .strip_suffix(".bmp")
-                .or_else(|| chosen.strip_suffix(".BMP"))
-                .unwrap_or(chosen);
-            cvars.set("cl_logofile", stem);
-        }
-
-        // `SpraypaintColor`
-        let color_items: Vec<String> = SPRAY_COLOR_PRESETS
-            .iter()
-            .map(|(n, _)| (*n).to_string())
-            .collect();
-        if draw_tracker_combo_box_rect(
-            ui,
-            rt,
-            tc,
-            "opt_spray_color",
-            rect_or("SpraypaintColor", 112.0, 160.0, 124.0, 24.0),
-            &color_items,
-            &mut self.spray_color_idx,
-            true,
-        ) && let Some((name, _)) = SPRAY_COLOR_PRESETS.get(self.spray_color_idx)
-        {
-            cvars.set("cl_logocolor", format!("#Valve_{name}"));
-        }
-
-        // `Label3`: `#GameUI_SpraypaintServerNote` (`wrap 1`, `dulltext 1`)
-        let (note_lbl, _, _, align) = label_or("Label3", "#GameUI_SpraypaintServerNote");
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            rect_or("Label3", 40.0, 187.0, 230.0, 64.0),
-            &note_lbl,
-            "Default",
-            align,
-            tc.palette.dim_text,
-            true,
-            true,
-        );
-
-        // `Advanced` button (`Default = 1`)
-        let (adv_lbl, _, _, adv_align) = label_or("Advanced", "#GameUI_AdvancedEllipsis");
-        if draw_tracker_button_rect(
-            ui,
-            rt,
-            tc,
-            "opt_mp_advanced",
-            rect_or("Advanced", 40.0, 260.0, 120.0, 24.0),
-            &adv_lbl,
-            adv_align,
-            true,
-            true,
-        )
-        .clicked()
-        {
-            self.adv_snapshot = Some(self.capture_advanced_snapshot(cvars));
-            self.advanced_open = true;
-            rt.push_ui_sound(VguiUiSound::DialogOpen);
-        }
-
-        // Right side: Crosshair appearance (`CrosshairLabel`, `CrosshairImage`, Size, Color, Translucent)
-        let (ch_lbl, _, wrap, align) = label_or("CrosshairLabel", "#GameUI_CrosshairDescription");
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            rect_or("CrosshairLabel", 281.0, 94.0, 181.0, 24.0),
-            &ch_lbl,
-            "Default",
-            align,
-            tc.palette.base_text,
-            wrap,
-            true,
-        );
-
-        let ch_rect = rect_or("CrosshairImage", 281.0, 120.0, 64.0, 64.0);
-        if let Some(bg) = rt.ensure_texture(tc.ctx, o.vfs, "gfx/vgui/crosshair.tga") {
-            ui.painter().image(
-                bg.id(),
-                ch_rect,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
-        } else {
-            ui.painter()
-                .rect_filled(ch_rect, CornerRadius::ZERO, Color32::from_rgb(72, 68, 56));
-        }
-        paint_tracker_bevel_rect(ui.painter(), ch_rect.expand(1.0), false, tc.palette);
-        paint_crosshair_preview(ui.painter(), ch_rect, cvars, tc.scale);
-
-        let size_items = vec![
-            loc_or(o.loc, "#GameUI_Auto", "Auto-size"),
-            loc_or(o.loc, "#GameUI_Small", "Small"),
-            loc_or(o.loc, "#GameUI_Medium", "Medium"),
-            loc_or(o.loc, "#GameUI_Large", "Large"),
-        ];
-        let size_vals = ["auto", "small", "medium", "large"];
-        let cur_sz = cvars.get_str("cl_crosshair_size").to_ascii_lowercase();
-        let mut sz_idx = size_vals.iter().position(|&v| v == cur_sz).unwrap_or(0);
-        if draw_tracker_combo_box_rect(
-            ui,
-            rt,
-            tc,
-            "opt_ch_size",
-            rect_or("CrosshairSizeComboBox", 354.0, 120.0, 108.0, 24.0),
-            &size_items,
-            &mut sz_idx,
-            true,
-        ) {
-            cvars.set("cl_crosshair_size", size_vals[sz_idx]);
-        }
-
-        let cur_ch_col = cvars.get_str("cl_crosshair_color").to_string();
-        let ch_col_items: Vec<String> = CROSSHAIR_COLOR_PRESETS
-            .iter()
-            .map(|(n, _)| (*n).to_string())
-            .collect();
-        let mut ch_col_idx = CROSSHAIR_COLOR_PRESETS
-            .iter()
-            .position(|(_, v)| *v == cur_ch_col)
-            .unwrap_or(0);
-        if draw_tracker_combo_box_rect(
-            ui,
-            rt,
-            tc,
-            "opt_ch_color",
-            rect_or("CrosshairColorComboBox", 354.0, 160.0, 108.0, 24.0),
-            &ch_col_items,
-            &mut ch_col_idx,
-            true,
-        ) {
-            cvars.set("cl_crosshair_color", CROSSHAIR_COLOR_PRESETS[ch_col_idx].1);
-        }
-
-        let (tr_lbl, _, _, _) = label_or("CrosshairTranslucencyCheckbox", "#GameUI_Translucent");
-        let mut translucent = cvars.get_bool("cl_crosshair_translucent");
-        if draw_tracker_check_button_rect(
-            ui,
-            rt,
-            tc,
-            "opt_ch_translucent",
-            rect_or("CrosshairTranslucencyCheckbox", 281.0, 188.0, 181.0, 24.0),
-            &mut translucent,
-            &tr_lbl,
-            true,
-        ) {
-            cvars.set(
-                "cl_crosshair_translucent",
-                if translucent { "1" } else { "0" },
-            );
-        }
-
-        let mut dyn_ch = cvars.get_bool("cl_dynamiccrosshair");
-        if draw_tracker_check_button_rect(
-            ui,
-            rt,
-            tc,
-            "opt_ch_dynamic",
-            dlg_subrect(origin, tc.scale, 281.0, 214.0, 181.0, 24.0),
-            &mut dyn_ch,
-            "Dynamic crosshair",
-            true,
-        ) {
-            cvars.set("cl_dynamiccrosshair", if dyn_ch { "1" } else { "0" });
-        }
-    }
-
-    fn show_audio(
-        &mut self,
-        ui: &mut egui::Ui,
-        rt: &mut VguiRuntime,
-        tc: &TrackerCtx<'_>,
-        cvars: &mut CVarRegistry,
-        o: &OptionsRenderCtx<'_>,
-        origin: Pos2,
-    ) {
-        let doc = rt.doc("resource/OptionsSubAudio.res").cloned();
-        let rect_or = |field: &str, fx: f32, fy: f32, fw: f32, fh: f32| -> Rect {
-            res_rect(doc.as_ref(), origin, tc.scale, field, fx, fy, fw, fh)
-        };
-        let label_or = |field: &str, fb: &str| -> (String, bool, bool, TextAlignment) {
-            res_label(doc.as_ref(), o.loc, field, fb)
-        };
-
-        let (sfx_lbl, _, wrap, align) = label_or("sfx label", "#GameUI_SoundEffectVolume");
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            rect_or("sfx label", 42.0, 14.0, 160.0, 24.0),
-            &sfx_lbl,
-            "Default",
-            align,
-            tc.palette.bright_control_text,
-            wrap,
-            true,
-        );
-        let mut vol = cvars
-            .get_f32("volume")
-            .clamp(VOLUME_SLIDER_MIN, VOLUME_SLIDER_MAX);
-        if draw_tracker_slider_rect(
-            ui,
-            rt,
-            tc,
-            "opt_audio_sfx",
-            rect_or("SFX Slider", 40.0, 37.0, 420.0, 36.0),
-            &mut vol,
-            VOLUME_SLIDER_MIN,
-            VOLUME_SLIDER_MAX,
-            "",
-            "",
-        ) {
-            cvars.set("volume", format!("{vol:.2}"));
-        }
-
-        let (mp3_lbl, _, wrap, align) = label_or("mp3 label", "#GameUI_MP3Volume");
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            rect_or("mp3 label", 40.0, 76.0, 140.0, 24.0),
-            &mp3_lbl,
-            "Default",
-            align,
-            tc.palette.base_text,
-            wrap,
-            true,
-        );
-        let mut mp3 = cvars.get_f32("mp3volume").clamp(0.0, 1.0);
-        if draw_tracker_slider_rect(
-            ui,
-            rt,
-            tc,
-            "opt_audio_mp3",
-            rect_or("MP3 Volume", 40.0, 98.0, 420.0, 36.0),
-            &mut mp3,
-            0.0,
-            1.0,
-            "",
-            "",
-        ) {
-            cvars.set("mp3volume", format!("{mp3:.2}"));
-        }
-
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            dlg_subrect(origin, tc.scale, 40.0, 138.0, 180.0, 22.0),
-            "HEV Suit / Radio volume",
-            "Default",
-            TextAlignment::West,
-            tc.palette.base_text,
-            false,
-            true,
-        );
-        let mut suit = cvars.get_f32("suitvolume").clamp(0.0, 1.0);
-        if draw_tracker_slider_rect(
-            ui,
-            rt,
-            tc,
-            "opt_audio_suit",
-            dlg_subrect(origin, tc.scale, 40.0, 160.0, 420.0, 34.0),
-            &mut suit,
-            0.0,
-            1.0,
-            "",
-            "",
-        ) {
-            cvars.set("suitvolume", format!("{suit:.2}"));
-        }
-
-        let (sq_lbl, _, wrap, align) = label_or("Label1", "#GameUI_SoundQuality");
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            rect_or("Label1", 40.0, 200.0, 179.0, 24.0),
-            &sq_lbl,
-            "Default",
-            align,
-            tc.palette.base_text,
-            wrap,
-            true,
-        );
-        let sq_items = vec![
-            loc_or(o.loc, "#GameUI_High", "High"),
-            loc_or(o.loc, "#GameUI_Low", "Low"),
-        ];
-        let mut sq_idx = if cvars.get_bool("hisound") { 0 } else { 1 };
-        if draw_tracker_combo_box_rect(
-            ui,
-            rt,
-            tc,
-            "opt_audio_quality",
-            rect_or("Sound Quality", 40.0, 226.0, 180.0, 24.0),
-            &sq_items,
-            &mut sq_idx,
-            true,
-        ) {
-            cvars.set("hisound", if sq_idx == 0 { "1" } else { "0" });
-        }
-
-        let mut room_off = cvars.get_bool("room_off");
-        if draw_tracker_check_button_rect(
-            ui,
-            rt,
-            tc,
-            "opt_audio_room_off",
-            dlg_subrect(origin, tc.scale, 240.0, 226.0, 220.0, 24.0),
-            &mut room_off,
-            "Disable room DSP / reverb",
-            true,
-        ) {
-            cvars.set("room_off", if room_off { "1" } else { "0" });
-        }
-
-        let (miles_lbl, _, _, align) = label_or(
-            "MilesAudioLabel",
-            "* MPEG Layer-3 playback supplied with the Miles Sound System.",
-        );
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            rect_or("MilesAudioLabel", 6.0, 270.0, 480.0, 72.0),
-            &miles_lbl,
-            "Default",
-            align,
-            tc.palette.dim_text,
-            true,
-            true,
-        );
-    }
-
-    fn show_video(
-        &mut self,
-        ui: &mut egui::Ui,
-        rt: &mut VguiRuntime,
-        tc: &TrackerCtx<'_>,
-        cvars: &mut CVarRegistry,
-        o: &OptionsRenderCtx<'_>,
-        origin: Pos2,
-    ) {
-        let doc = rt.doc("resource/OptionsSubVideo.res").cloned();
-        let label_or = |field: &str, fb: &str| -> (String, bool, bool, TextAlignment) {
-            res_label(doc.as_ref(), o.loc, field, fb)
-        };
-        let s = tc.scale;
-        let lay = VideoTabLayout::default();
-
-        // 1. Renderer Backend (`Auto / Best`, `Vulkan`, `Direct3D 12`, `Metal`, `OpenGL`) + live GPU info
-        let (r_lbl, _, wrap, align) = label_or("Label2", "#GameUI_Renderer");
-        let label_align = align;
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            lay.rect(origin, s, lay.renderer_lbl),
-            &r_lbl,
-            "Default",
-            label_align,
-            tc.palette.bright_control_text,
-            wrap,
-            true,
-        );
-        let backend_items: Vec<String> = VIDEO_BACKENDS
-            .iter()
-            .map(|(k, l)| {
-                if *k == "auto" && !self.gpu_backend.is_empty() {
-                    format!("Auto ({})", self.gpu_backend)
-                } else {
-                    (*l).to_string()
-                }
-            })
-            .collect();
-        draw_tracker_combo_box_rect(
-            ui,
-            rt,
-            tc,
-            "opt_vid_backend",
-            lay.rect(origin, s, lay.renderer_combo),
-            &backend_items,
-            &mut self.backend_idx,
-            true,
-        );
-        if !self.gpu_adapter.is_empty() {
-            let gpu_line = if self.gpu_backend.is_empty() {
-                self.gpu_adapter.clone()
-            } else {
-                format!("{} ({})", self.gpu_adapter, self.gpu_backend)
-            };
-            paint_tracker_label_rect(
-                ui.painter(),
-                rt,
-                tc,
-                lay.rect(origin, s, lay.gpu_info),
-                &gpu_line,
-                "DefaultSmall",
-                TextAlignment::NorthWest,
-                tc.palette.dim_text,
-                true,
-                true,
-            );
-        }
-
-        // 2. Resolution (live physical pixels on Apply/OK)
-        let (res_lbl, _, wrap, align) = label_or("Label1", "#GameUI_Resolution");
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            lay.rect(origin, s, lay.res_lbl),
-            &res_lbl,
-            "Default",
-            align,
-            tc.palette.base_text,
-            wrap,
-            true,
-        );
-        let mut res_items: Vec<String> = RESOLUTIONS
-            .iter()
-            .map(|(_, _, l)| (*l).to_string())
-            .collect();
-        let cur_sel = format!("{} x {}", self.selected_res_w, self.selected_res_h);
-        if !res_items.contains(&cur_sel) {
-            res_items.push(cur_sel.clone());
-        }
-        let mut res_idx = res_items.iter().position(|r| r == &cur_sel).unwrap_or(3);
-        if draw_tracker_combo_box_rect(
-            ui,
-            rt,
-            tc,
-            "opt_vid_res",
-            lay.rect(origin, s, lay.res_combo),
-            &res_items,
-            &mut res_idx,
-            true,
-        ) && let Some(chosen) = res_items.get(res_idx)
-            && let Some((w, h)) = parse_resolution_label(chosen)
-        {
-            self.selected_res_w = w;
-            self.selected_res_h = h;
-        }
-
-        // 3. Aspect Ratio (`Normal 4:3` / `Widescreen 16:9` / `16:10` / `4:3 Bars`)
-        let (dm_lbl, _, wrap, align) = label_or("Label4", "#GameUI_DisplayMode");
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            lay.rect(origin, s, lay.aspect_lbl),
-            &dm_lbl,
-            "Default",
-            align,
-            tc.palette.base_text,
-            wrap,
-            true,
-        );
-        let aspect_items: Vec<String> =
-            ASPECT_MODES.iter().map(|(_, l)| (*l).to_string()).collect();
-        let cur_aspect = cvars.get_str("vid_aspect_mode").to_string();
-        let mut aspect_idx = ASPECT_MODES
-            .iter()
-            .position(|(v, _)| v.eq_ignore_ascii_case(&cur_aspect))
-            .unwrap_or(1);
-        if draw_tracker_combo_box_rect(
-            ui,
-            rt,
-            tc,
-            "opt_vid_aspect",
-            lay.rect(origin, s, lay.aspect_combo),
-            &aspect_items,
-            &mut aspect_idx,
-            true,
-        ) {
-            cvars.set("vid_aspect_mode", ASPECT_MODES[aspect_idx].0);
-        }
-
-        // 4. Texture Filter Style (`OpenGL 1.6 Trilinear` / `OpenGL Bilinear` / `Software Retro Nearest`)
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            lay.rect(origin, s, lay.tex_lbl),
-            "Texture Style",
-            "Default",
-            label_align,
-            tc.palette.base_text,
-            false,
-            true,
-        );
-        let tex_items: Vec<String> = TEXTURE_STYLES
-            .iter()
-            .map(|(_, _, l)| (*l).to_string())
-            .collect();
-        self.texture_style_idx = texture_style_idx_from_cvars(cvars);
-        if draw_tracker_combo_box_rect(
-            ui,
-            rt,
-            tc,
-            "opt_vid_texstyle",
-            lay.rect(origin, s, lay.tex_combo),
-            &tex_items,
-            &mut self.texture_style_idx,
-            true,
-        ) {
-            let (mode, sw, _) = TEXTURE_STYLES[self.texture_style_idx];
-            cvars.set("gl_texturemode", mode);
-            cvars.set("r_software_mode", sw);
-        }
-
-        // 5. Classic Video checkboxes (right column beside dropdowns + bottom checkbox row)
-        let (win_lbl, _, _, _) = label_or("Windowed", "#GameUI_Windowed");
-        draw_tracker_check_button_rect(
-            ui,
-            rt,
-            tc,
-            "opt_vid_win",
-            lay.rect(origin, s, lay.cb_windowed),
-            &mut self.windowed,
-            &win_lbl,
-            true,
-        );
-
-        let (wfov_lbl, _, _, _) = label_or("WidescreenFOV", "#GameUI_WidescreenFOV");
-        let mut wfov = cvars.get_bool("gl_widescreen_yfov");
-        if draw_tracker_check_button_rect(
-            ui,
-            rt,
-            tc,
-            "opt_vid_wfov",
-            lay.rect(origin, s, lay.cb_wfov),
-            &mut wfov,
-            &wfov_lbl,
-            true,
-        ) {
-            cvars.set("gl_widescreen_yfov", if wfov { "1" } else { "0" });
-        }
-
-        let (vs_lbl, _, _, _) = label_or("VSync", "#GameUI_VSync");
-        let mut vsync = cvars.get_bool("gl_vsync");
-        if draw_tracker_check_button_rect(
-            ui,
-            rt,
-            tc,
-            "opt_vid_vsync",
-            lay.rect(origin, s, lay.cb_vsync),
-            &mut vsync,
-            &vs_lbl,
-            true,
-        ) {
-            cvars.set("gl_vsync", if vsync { "1" } else { "0" });
-        }
-
-        ensure_lowlatency_cvar(cvars);
-        let mut lowlat = cvars.get_bool(LOW_LATENCY_CVAR);
-        if draw_tracker_check_button_rect(
-            ui,
-            rt,
-            tc,
-            "opt_vid_lowlat",
-            lay.rect(origin, s, lay.cb_lowlat),
-            &mut lowlat,
-            "Low video latency",
-            true,
-        ) {
-            cvars.set(LOW_LATENCY_CVAR, if lowlat { "1" } else { "0" });
-        }
-
-        let (sh_lbl, _, _, _) = label_or("UseShaders", "#GameUI_UseShaders");
-        let mut shaders = cvars.get_bool("gl_use_shaders");
-        if draw_tracker_check_button_rect(
-            ui,
-            rt,
-            tc,
-            "opt_vid_shaders",
-            lay.rect(origin, s, lay.cb_shaders),
-            &mut shaders,
-            &sh_lbl,
-            true,
-        ) {
-            cvars.set("gl_use_shaders", if shaders { "1" } else { "0" });
-        }
-
-        let mut hd_models = cvars.get_bool("cl_hd_models");
-        if draw_tracker_check_button_rect(
-            ui,
-            rt,
-            tc,
-            "opt_vid_hd_models",
-            lay.rect(origin, s, lay.cb_hd_models),
-            &mut hd_models,
-            "Enable HD models",
-            true,
-        ) {
-            cvars.set("cl_hd_models", if hd_models { "1" } else { "0" });
-        }
-
-        // Etched divider above Modern Graphics (`FSR 1.0` + `RTX BVH`)
-        paint_etched_divider(ui.painter(), origin, s, 20.0, 140.0, 472.0, tc.palette);
-
-        // 6. AMD FidelityFX Super Resolution 1.0 (`Upscaling` dropdown + `FSR Sharpness` slider)
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            lay.rect(origin, s, lay.fsr_lbl),
-            "Upscaling",
-            "Default",
-            label_align,
-            tc.palette.base_text,
-            false,
-            true,
-        );
-        let fsr_items: Vec<String> = FSR_UPSCALING_PRESETS
-            .iter()
-            .map(|(_, _, l)| (*l).to_string())
-            .collect();
-        let mut fsr_idx = fsr_preset_idx_from_cvars(cvars);
-        if draw_tracker_combo_box_rect(
-            ui,
-            rt,
-            tc,
-            "opt_vid_fsr",
-            lay.rect(origin, s, lay.fsr_combo),
-            &fsr_items,
-            &mut fsr_idx,
-            true,
-        ) {
-            apply_fsr_preset(cvars, fsr_idx);
-        }
-
-        let fsr_active = cvars.get_bool("r_fsr");
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            lay.rect(origin, s, lay.fsr_sharp_lbl),
-            "FSR Sharpness",
-            "Default",
-            label_align,
-            tc.palette.base_text,
-            false,
-            fsr_active,
-        );
-        let raw_sharp = cvars.get_f32("r_fsr_sharpness");
-        let mut sharp = if raw_sharp.is_finite() {
-            raw_sharp.clamp(FSR_SHARPNESS_MIN, FSR_SHARPNESS_MAX)
-        } else {
-            0.2
-        };
-        let sharp_rect = lay.rect(origin, s, lay.fsr_sharp_slider);
-        if fsr_active {
-            if draw_tracker_slider_rect(
-                ui,
-                rt,
-                tc,
-                "opt_vid_fsr_sharp",
-                sharp_rect,
-                &mut sharp,
-                FSR_SHARPNESS_MIN,
-                FSR_SHARPNESS_MAX,
-                "Sharp (0.0)",
-                "Soft (2.0)",
-            ) {
-                cvars.set("r_fsr_sharpness", format!("{sharp:.2}"));
-            }
-        } else {
-            // Paint a disabled read-only preview of the slider when FSR is off.
-            let mut preview = sharp;
-            ui.add_enabled_ui(false, |ui| {
-                draw_tracker_slider_rect(
-                    ui,
-                    rt,
-                    tc,
-                    "opt_vid_fsr_sharp_dis",
-                    sharp_rect,
-                    &mut preview,
-                    FSR_SHARPNESS_MIN,
-                    FSR_SHARPNESS_MAX,
-                    "Sharp (0.0)",
-                    "Soft (2.0)",
-                );
-            });
-        }
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            lay.rect(origin, s, lay.fsr_sharp_val),
-            &format!("{sharp:.2}"),
-            "DefaultSmall",
-            TextAlignment::East,
-            tc.palette.base_text,
-            false,
-            fsr_active,
-        );
-
-        // 7. Real-Time GPU BVH Ray Tracing (`Ray Tracing (RTX BVH)` dropdown + unavailable tooltip)
-        let rtx_ok = self.rtx_supported();
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            lay.rect(origin, s, lay.rtx_lbl),
-            "Ray Tracing (RTX)",
-            "Default",
-            label_align,
-            tc.palette.base_text,
-            false,
-            rtx_ok,
-        );
-        let rtx_items: Vec<String> = if rtx_ok {
-            RTX_PRESETS
-                .iter()
-                .map(|(_, _, _, _, l)| (*l).to_string())
-                .collect()
-        } else {
-            vec!["Off (Unavailable on this GPU)".to_string()]
-        };
-        let mut rtx_idx = if rtx_ok {
-            rtx_preset_idx_from_cvars(cvars)
-        } else {
-            0
-        };
-        let rtx_rect = lay.rect(origin, s, lay.rtx_combo);
-        if draw_tracker_combo_box_rect(
-            ui,
-            rt,
-            tc,
-            "opt_vid_rtx",
-            rtx_rect,
-            &rtx_items,
-            &mut rtx_idx,
-            rtx_ok,
-        ) && rtx_ok
-        {
-            apply_rtx_preset(cvars, rtx_idx);
-        }
-        if !rtx_ok
-            && let Some(reason) = self.rtx_unavailable_reason.as_deref()
-            && ui.rect_contains_pointer(rtx_rect)
-        {
-            egui::Tooltip::always_open(
-                ui.ctx().clone(),
-                ui.layer_id(),
-                ui.make_persistent_id("opt_vid_rtx_tooltip"),
-                egui::PopupAnchor::Pointer,
-            )
-            .show(|ui| {
-                crate::ui::vgui2::fallback_text::label(ui, reason, 13.0, ui.visuals().text_color());
-            });
-        }
-
-        // Etched divider above Brightness & Gamma
-        paint_etched_divider(ui.painter(), origin, s, 20.0, 244.0, 472.0, tc.palette);
-
-        let (br_lbl, _, wrap, align) = label_or("brightness label", "#GameUI_Brightness");
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            lay.rect(origin, s, lay.bright_lbl),
-            &br_lbl,
-            "Default",
-            align,
-            tc.palette.base_text,
-            wrap,
-            true,
-        );
-        let mut bright = cvars.get_f32("brightness").clamp(0.0, 2.0);
-        let (dark_s, light_s) =
-            slider_edge_labels(doc.as_ref(), o.loc, "Brightness", "Dark", "Light");
-        if draw_tracker_slider_rect(
-            ui,
-            rt,
-            tc,
-            "opt_vid_bright",
-            lay.rect(origin, s, lay.bright_slider),
-            &mut bright,
-            0.0,
-            2.0,
-            &dark_s,
-            &light_s,
-        ) {
-            cvars.set("brightness", format!("{bright:.2}"));
-        }
-
-        let (gm_lbl, _, wrap, align) = label_or("Gamma label", "#GameUI_Gamma");
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            lay.rect(origin, s, lay.gamma_lbl),
-            &gm_lbl,
-            "Default",
-            align,
-            tc.palette.base_text,
-            wrap,
-            true,
-        );
-        let mut gamma = cvars
-            .get_f32("gamma")
-            .clamp(GAMMA_SLIDER_MIN, GAMMA_SLIDER_MAX);
-        let (low_s, high_s) = slider_edge_labels(doc.as_ref(), o.loc, "Gamma", "Low", "High");
-        if draw_tracker_slider_rect(
-            ui,
-            rt,
-            tc,
-            "opt_vid_gamma",
-            lay.rect(origin, s, lay.gamma_slider),
-            &mut gamma,
-            GAMMA_SLIDER_MIN,
-            GAMMA_SLIDER_MAX,
-            &low_s,
-            &high_s,
-        ) {
-            cvars.set("gamma", format!("{gamma:.2}"));
-        }
-
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            lay.rect(origin, s, lay.footer_note),
-            "FSR & Ray Tracing apply immediately; Resolution/Backend apply on Apply / OK.",
-            "DefaultSmall",
-            TextAlignment::NorthWest,
-            tc.palette.dim_text,
-            false,
-            true,
-        );
-    }
-
-    fn show_mouse(
-        &mut self,
-        ui: &mut egui::Ui,
-        rt: &mut VguiRuntime,
-        tc: &TrackerCtx<'_>,
-        cvars: &mut CVarRegistry,
-        o: &OptionsRenderCtx<'_>,
-        origin: Pos2,
-    ) {
-        let doc = rt.doc("resource/OptionsSubMouse.res").cloned();
-        let rect_or = |field: &str, fx: f32, fy: f32, fw: f32, fh: f32| -> Rect {
-            res_rect(doc.as_ref(), origin, tc.scale, field, fx, fy, fw, fh)
-        };
-        let label_or = |field: &str, fb: &str| -> (String, bool, bool, TextAlignment) {
-            res_label(doc.as_ref(), o.loc, field, fb)
-        };
-
-        let mut invert = cvars.get_f32("m_pitch") < 0.0;
-        let (rev_lbl, _, _, _) = label_or("ReverseMouse", "#GameUI_ReverseMouse");
-        if draw_tracker_check_button_rect(
-            ui,
-            rt,
-            tc,
-            "opt_m_rev",
-            rect_or("ReverseMouse", 30.0, 32.0, 160.0, 28.0),
-            &mut invert,
-            &rev_lbl,
-            true,
-        ) {
-            let mag = cvars.get_f32("m_pitch").abs().max(0.001);
-            cvars.set("m_pitch", format!("{}", if invert { -mag } else { mag }));
-        }
-        let (rev_desc, _, _, align) = label_or("Reverse Mouse label", "#GameUI_ReverseMouseLabel");
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            rect_or("Reverse Mouse label", 208.0, 32.0, 300.0, 24.0),
-            &rev_desc,
-            "Default",
-            align,
-            tc.palette.dim_text,
-            false,
-            true,
-        );
-
-        let mut mfilter = cvars.get_bool("m_filter");
-        let (mf_lbl, _, _, _) = label_or("MouseFilter", "#GameUI_MouseFilter");
-        if draw_tracker_check_button_rect(
-            ui,
-            rt,
-            tc,
-            "opt_m_filter",
-            rect_or("MouseFilter", 30.0, 56.0, 160.0, 28.0),
-            &mut mfilter,
-            &mf_lbl,
-            true,
-        ) {
-            cvars.set("m_filter", if mfilter { "1" } else { "0" });
-        }
-        let (mf_desc, _, _, align) = label_or("MouseFilterLabel", "#GameUI_MouseFilterLabel");
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            rect_or("MouseFilterLabel", 208.0, 56.0, 300.0, 24.0),
-            &mf_desc,
-            "Default",
-            align,
-            tc.palette.dim_text,
-            false,
-            true,
-        );
-
-        let (aa_lbl, _, _, _) = label_or("Auto-Aim", "#GameUI_AutoAim");
-        let mut auto_aim = cvars.get_bool("sv_aim");
-        if draw_tracker_check_button_rect(
-            ui,
-            rt,
-            tc,
-            "opt_m_autoaim",
-            rect_or("Auto-Aim", 30.0, 80.0, 160.0, 24.0),
-            &mut auto_aim,
-            &aa_lbl,
-            true,
-        ) {
-            cvars.set("sv_aim", if auto_aim { "1" } else { "0" });
-        }
-        let (aa_desc, _, _, align) = label_or("AutoaimLabel", "#GameUI_AutoaimLabel");
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            rect_or("AutoaimLabel", 208.0, 80.0, 300.0, 24.0),
-            &aa_desc,
-            "Default",
-            align,
-            tc.palette.dim_text,
-            false,
-            true,
-        );
-
-        let mut raw = cvars.get_bool("m_rawinput");
-        let (raw_lbl, _, _, _) = label_or("RawInput", "#GameUI_RawInput");
-        if draw_tracker_check_button_rect(
-            ui,
-            rt,
-            tc,
-            "opt_m_raw",
-            rect_or("RawInput", 30.0, 104.0, 160.0, 24.0),
-            &mut raw,
-            &raw_lbl,
-            true,
-        ) {
-            cvars.set("m_rawinput", if raw { "1" } else { "0" });
-        }
-        let (raw_desc, _, _, align) = label_or("RawInputLabel", "#GameUI_RawInputLabel");
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            rect_or("RawInputLabel", 208.0, 104.0, 300.0, 24.0),
-            &raw_desc,
-            "Default",
-            align,
-            tc.palette.dim_text,
-            false,
-            true,
-        );
-
-        // `GameUI.dll:FUN_10034f90`: LowLatency checkbox binds to `gl_lowlatency`.
-        ensure_lowlatency_cvar(cvars);
-        let mut low_latency = cvars.get_bool(LOW_LATENCY_CVAR);
-        let (ll_lbl, _, _, _) = label_or("LowLatency", "#GameUI_LowLatency");
-        if draw_tracker_check_button_rect(
-            ui,
-            rt,
-            tc,
-            "opt_m_lowlat",
-            rect_or("LowLatency", 30.0, 128.0, 280.0, 24.0),
-            &mut low_latency,
-            &ll_lbl,
-            true,
-        ) {
-            cvars.set(LOW_LATENCY_CVAR, if low_latency { "1" } else { "0" });
-        }
-        let (ll_desc, _, _, align) = label_or("LowLatencyLabel", "#GameUI_LowLatencyLabel");
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            rect_or("LowLatencyLabel", 208.0, 128.0, 300.0, 24.0),
-            &ll_desc,
-            "Default",
-            align,
-            tc.palette.dim_text,
-            false,
-            true,
-        );
-
-        let (sens_lbl, _, wrap, align) = label_or("Label3", "#GameUI_MouseSensitivity");
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            rect_or("Label3", 34.0, 200.0, 164.0, 24.0),
-            &sens_lbl,
-            "Default",
-            align,
-            tc.palette.base_text,
-            wrap,
-            true,
-        );
-        let mut sens = cvars.get_f32("sensitivity").clamp(0.20, 20.00);
-        if (sens - self.sens_last_val).abs() > 1e-4 || self.sens_text_buf.is_empty() {
-            self.sens_last_val = sens;
-            self.sens_text_buf = format!("{sens:.1}");
-        }
-        if draw_tracker_slider_rect(
-            ui,
-            rt,
-            tc,
-            "opt_m_sens",
-            rect_or("Slider", 34.0, 222.0, 272.0, 40.0),
-            &mut sens,
-            0.20,
-            20.00,
-            "0.20",
-            "20.00",
-        ) {
-            cvars.set("sensitivity", format!("{sens:.2}"));
-            self.sens_last_val = sens;
-            self.sens_text_buf = format!("{sens:.1}");
-        }
-        if draw_tracker_text_entry_rect(
-            ui,
-            rt,
-            tc,
-            "opt_m_sens_val",
-            rect_or("SensitivityLabel", 320.0, 222.0, 48.0, 24.0),
-            &mut self.sens_text_buf,
-            false,
-            true,
-            true,
-        ) && let Ok(v) = self.sens_text_buf.parse::<f32>()
-        {
-            let clamped = v.clamp(0.1, 20.0);
-            cvars.set("sensitivity", format!("{clamped:.2}"));
-            self.sens_last_val = clamped;
-        }
-
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            dlg_subrect(origin, tc.scale, 34.0, 266.0, 200.0, 22.0),
-            "Zoom sensitivity ratio",
-            "Default",
-            TextAlignment::West,
-            tc.palette.base_text,
-            false,
-            true,
-        );
-        let mut zsens = cvars.get_f32("zoom_sensitivity_ratio").clamp(0.20, 3.00);
-        if (zsens - self.zoom_sens_last_val).abs() > 1e-4 || self.zoom_sens_buf.is_empty() {
-            self.zoom_sens_last_val = zsens;
-            self.zoom_sens_buf = format!("{zsens:.2}");
-        }
-        if draw_tracker_slider_rect(
-            ui,
-            rt,
-            tc,
-            "opt_m_zsens",
-            dlg_subrect(origin, tc.scale, 34.0, 288.0, 272.0, 38.0),
-            &mut zsens,
-            0.20,
-            3.00,
-            "0.20",
-            "3.00",
-        ) {
-            cvars.set("zoom_sensitivity_ratio", format!("{zsens:.2}"));
-            self.zoom_sens_last_val = zsens;
-            self.zoom_sens_buf = format!("{zsens:.2}");
-        }
-        if draw_tracker_text_entry_rect(
-            ui,
-            rt,
-            tc,
-            "opt_m_zsens_val",
-            dlg_subrect(origin, tc.scale, 320.0, 288.0, 48.0, 24.0),
-            &mut self.zoom_sens_buf,
-            false,
-            true,
-            true,
-        ) && let Ok(v) = self.zoom_sens_buf.parse::<f32>()
-        {
-            let clamped = v.clamp(0.1, 5.0);
-            cvars.set("zoom_sensitivity_ratio", format!("{clamped:.2}"));
-            self.zoom_sens_last_val = clamped;
-        }
-    }
-
-    fn show_keyboard(
-        &mut self,
-        ui: &mut egui::Ui,
-        rt: &mut VguiRuntime,
-        tc: &TrackerCtx<'_>,
-        cvars: &mut CVarRegistry,
-        o: &OptionsRenderCtx<'_>,
-        origin: Pos2,
-    ) {
-        let doc = rt.doc("resource/OptionsSubKeyboard.res").cloned();
-        let rect_or = |field: &str, fx: f32, fy: f32, fw: f32, fh: f32| -> Rect {
-            res_rect(doc.as_ref(), origin, tc.scale, field, fx, fy, fw, fh)
-        };
-        let label_or = |field: &str, fb: &str| -> (String, bool, bool, TextAlignment) {
-            res_label(doc.as_ref(), o.loc, field, fb)
-        };
-
-        let mut row_cmds: Vec<Option<String>> = Vec::new();
-        let mut rows: Vec<Vec<String>> = Vec::new();
-        let keys_pair = |cmd: &str| -> (String, String) {
-            if self.rebinding_cmd.as_deref() == Some(cmd) {
-                return ("<press key>".to_string(), String::new());
-            }
-            let keys = cvars.keys_for_command(cmd);
-            let primary = keys.first().map(|k| pretty_key_name(k)).unwrap_or_default();
-            let alt = keys.get(1).map(|k| pretty_key_name(k)).unwrap_or_default();
-            (primary, alt)
-        };
-        if !self.kb_actions.is_empty() {
-            for entry in &self.kb_actions {
-                if entry.is_header {
-                    let hdr = loc_or(o.loc, &entry.label, &entry.label);
-                    row_cmds.push(None);
-                    rows.push(vec![format!("-- {hdr} --"), String::new(), String::new()]);
-                    continue;
-                }
-                let lbl = loc_or(o.loc, &entry.label, &entry.label);
-                let (bound, alt) = keys_pair(&entry.command);
-                row_cmds.push(Some(entry.command.clone()));
-                rows.push(vec![lbl, bound, alt]);
-            }
-        } else {
-            for &(lbl, cmd) in STANDARD_BIND_ACTIONS {
-                let (bound, alt) = keys_pair(cmd);
-                row_cmds.push(Some(cmd.to_string()));
-                rows.push(vec![lbl.to_string(), bound, alt]);
-            }
-        }
-        if self.selected_bind_row.is_none() {
-            self.selected_bind_row = row_cmds.iter().position(Option::is_some);
-        }
-
-        let col_action = loc_or(o.loc, "#GameUI_Action", "ACTION");
-        let col_key = loc_or(o.loc, "#GameUI_KeyButton", "KEY/BUTTON");
-        let col_alt = loc_or(o.loc, "#GameUI_Alternate", "ALTERNATE");
-        if let Some(dbl) = draw_tracker_list_panel_rect(
-            ui,
-            rt,
-            tc,
-            "opt_kb_list",
-            rect_or("listpanel_keybindlist", 12.0, 12.0, 480.0, 258.0),
-            &[(&col_action, 224.0), (&col_key, 120.0), (&col_alt, 114.0)],
-            &rows,
-            &mut self.selected_bind_row,
-        ) && let Some(Some(cmd)) = row_cmds.get(dbl)
-        {
-            self.rebinding_cmd = Some(cmd.clone());
-            self.rebind_arm_frame = true;
-        }
-
-        let (def_lbl, _, _, def_align) = label_or("Defaults", "#GameUI_UseDefaults");
-        if draw_tracker_button_rect(
-            ui,
-            rt,
-            tc,
-            "opt_kb_defaults",
-            rect_or("Defaults", 12.0, 278.0, 105.0, 24.0),
-            &def_lbl,
-            def_align,
-            false,
-            true,
-        )
-        .clicked()
-        {
-            cvars.unbind_all();
-            let loaded_kb_def = o
-                .vfs
-                .and_then(|v| v.read_string_lossy("gfx/shell/kb_def.lst").ok())
-                .map(|txt| parse_kb_def_list(&txt))
-                .filter(|pairs| !pairs.is_empty());
-            if let Some(pairs) = loaded_kb_def {
-                for (key, cmd) in pairs {
-                    cvars.bind(&key, &cmd);
-                }
-            } else {
-                cs_cvar::defaults::register_default_binds(cvars);
-            }
-            self.rebinding_cmd = None;
-        }
-
-        let (chg_lbl, _, _, chg_align) = label_or("ChangeKeyButton", "#GameUI_SetNewKey");
-        let selected_cmd = self
-            .selected_bind_row
-            .and_then(|idx| row_cmds.get(idx))
-            .and_then(Option::as_ref);
-        if draw_tracker_button_rect(
-            ui,
-            rt,
-            tc,
-            "opt_kb_edit",
-            rect_or("ChangeKeyButton", 310.0, 278.0, 84.0, 24.0),
-            &chg_lbl,
-            chg_align,
-            true,
-            selected_cmd.is_some(),
-        )
-        .clicked()
-            && let Some(cmd) = selected_cmd
-        {
-            self.rebinding_cmd = Some(cmd.clone());
-            self.rebind_arm_frame = true;
-        }
-
-        let (clr_lbl, _, _, clr_align) = label_or("ClearKeyButton", "#GameUI_ClearKey");
-        if draw_tracker_button_rect(
-            ui,
-            rt,
-            tc,
-            "opt_kb_clear",
-            rect_or("ClearKeyButton", 408.0, 278.0, 84.0, 24.0),
-            &clr_lbl,
-            clr_align,
-            false,
-            selected_cmd.is_some(),
-        )
-        .clicked()
-            && let Some(cmd) = selected_cmd
-            && let Some(old) = cvars.key_for_command(cmd).map(str::to_string)
-        {
-            cvars.unbind(&old);
-            self.rebinding_cmd = None;
-        }
-    }
-
-    fn show_voice(
-        &mut self,
-        ui: &mut egui::Ui,
-        rt: &mut VguiRuntime,
-        tc: &TrackerCtx<'_>,
-        cvars: &mut CVarRegistry,
-        o: &OptionsRenderCtx<'_>,
-        origin: Pos2,
-    ) {
-        let doc = rt.doc("resource/OptionsSubVoice.res").cloned();
-        let rect_or = |field: &str, fx: f32, fy: f32, fw: f32, fh: f32| -> Rect {
-            res_rect(doc.as_ref(), origin, tc.scale, field, fx, fy, fw, fh)
-        };
-        let label_or = |field: &str, fb: &str| -> (String, bool, bool, TextAlignment) {
-            res_label(doc.as_ref(), o.loc, field, fb)
-        };
-
-        let mut venable = cvars.get_bool("voice_modenable");
-        let (ve_lbl, _, _, _) = label_or("voice_modenable", "#GameUI_EnableVoice");
-        if draw_tracker_check_button_rect(
-            ui,
-            rt,
-            tc,
-            "opt_v_modenable",
-            rect_or("voice_modenable", 33.0, 32.0, 300.0, 28.0),
-            &mut venable,
-            &ve_lbl,
-            true,
-        ) {
-            cvars.set("voice_modenable", if venable { "1" } else { "0" });
-            cvars.set("voice_enable", if venable { "1" } else { "0" });
-        }
-
-        let (mb_lbl, _, _, _) = label_or("MicBoost", "#GameUI_BoostMicrophone");
-        let mut mic_boost = cvars.get_bool("voice_forcemicrecord");
-        if draw_tracker_check_button_rect(
-            ui,
-            rt,
-            tc,
-            "opt_v_micboost",
-            rect_or("MicBoost", 33.0, 66.0, 250.0, 28.0),
-            &mut mic_boost,
-            &mb_lbl,
-            true,
-        ) {
-            cvars.set("voice_forcemicrecord", if mic_boost { "1" } else { "0" });
-        }
-
-        let (tx_lbl, _, wrap, align) = label_or("Microphonelabel", "#GameUI_VoiceTransmitVolume");
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            rect_or("Microphonelabel", 42.0, 102.0, 180.0, 24.0),
-            &tx_lbl,
-            "Default",
-            align,
-            tc.palette.base_text,
-            wrap,
-            true,
-        );
-        let mut avg = cvars.get_f32("voice_avggain").clamp(0.0, 1.0);
-        if draw_tracker_slider_rect(
-            ui,
-            rt,
-            tc,
-            "opt_v_tx",
-            rect_or("VoiceVolume", 40.0, 122.0, 420.0, 42.0),
-            &mut avg,
-            0.0,
-            1.0,
-            "",
-            "",
-        ) {
-            cvars.set("voice_avggain", format!("{avg:.2}"));
-        }
-
-        let (rx_lbl, _, wrap, align) = label_or("ReceiveLabel", "#GameUI_VoiceReceiveVolume");
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            rect_or("ReceiveLabel", 40.0, 160.0, 180.0, 24.0),
-            &rx_lbl,
-            "Default",
-            align,
-            tc.palette.base_text,
-            wrap,
-            true,
-        );
-        let mut vscale = cvars.get_f32("voice_scale").clamp(0.0, 2.0);
-        if draw_tracker_slider_rect(
-            ui,
-            rt,
-            tc,
-            "opt_v_rx",
-            rect_or("VoiceReceive", 40.0, 180.0, 420.0, 42.0),
-            &mut vscale,
-            0.0,
-            2.0,
-            "",
-            "",
-        ) {
-            cvars.set("voice_scale", format!("{vscale:.2}"));
-        }
-
-        let meter_rect = rect_or("MicMeter", 40.0, 226.0, 158.0, 32.0);
-        let tex_path = if cvars.get_bool("voice_loopback") {
-            "resource/mic_meter_live.tga"
-        } else {
-            "resource/mic_meter_dead.tga"
-        };
-        if let Some(tex) = rt.ensure_texture(tc.ctx, o.vfs, tex_path) {
-            ui.painter().image(
-                tex.id(),
-                meter_rect,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
-        } else {
-            ui.painter()
-                .rect_filled(meter_rect, CornerRadius::ZERO, tc.palette.window_bg);
-            paint_tracker_bevel_rect(ui.painter(), meter_rect, false, tc.palette);
-        }
-
-        let (tm_lbl, _, _, tm_align) = label_or("TestMicrophone", "#GameUI_TestMicrophone");
-        if draw_tracker_button_rect(
-            ui,
-            rt,
-            tc,
-            "opt_v_test",
-            rect_or("TestMicrophone", 40.0, 258.0, 160.0, 24.0),
-            &tm_lbl,
-            tm_align,
-            false,
-            true,
-        )
-        .clicked()
-        {
-            let next = !cvars.get_bool("voice_loopback");
-            cvars.set("voice_loopback", if next { "1" } else { "0" });
-        }
-
-        let (mv_lbl, _, _, align) = label_or("MilesVoiceLabel", "* Uses Miles Sound System.");
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            rect_or("MilesVoiceLabel", 43.0, 296.0, 400.0, 48.0),
-            &mv_lbl,
-            "Default",
-            align,
-            tc.palette.dim_text,
-            true,
-            true,
-        );
-    }
-
-    fn show_content(
-        &mut self,
-        ui: &mut egui::Ui,
-        rt: &mut VguiRuntime,
-        tc: &TrackerCtx<'_>,
-        cvars: &mut CVarRegistry,
-        o: &OptionsRenderCtx<'_>,
-        origin: Pos2,
-    ) {
-        let doc = rt.doc("resource/OptionsSubAdvanced.res").cloned();
-        let rect_or = |field: &str, fx: f32, fy: f32, fw: f32, fh: f32| -> Rect {
-            res_rect(doc.as_ref(), origin, tc.scale, field, fx, fy, fw, fh)
-        };
-        let label_or = |field: &str, fb: &str| -> (String, bool, bool, TextAlignment) {
-            res_label(doc.as_ref(), o.loc, field, fb)
-        };
-
-        let mut orig_models = !cvars.get_bool("cl_hd_models");
-        let (om_lbl, _, _, _) = label_or("OriginalModels", "#GameUI_OriginalModels");
-        if draw_tracker_check_button_rect(
-            ui,
-            rt,
-            tc,
-            "opt_c_orig_models",
-            rect_or("OriginalModels", 40.0, 40.0, 280.0, 24.0),
-            &mut orig_models,
-            &om_lbl,
-            true,
-        ) {
-            cvars.set("cl_hd_models", if orig_models { "0" } else { "1" });
-        }
-
-        let (ad_lbl, _, _, _) = label_or("AddonsFolder", "#GameUI_AddonsFolder");
-        let mut addons = cvars.get_bool("_cl_addons_folder");
-        if draw_tracker_check_button_rect(
-            ui,
-            rt,
-            tc,
-            "opt_c_addons",
-            rect_or("AddonsFolder", 40.0, 64.0, 280.0, 24.0),
-            &mut addons,
-            &ad_lbl,
-            true,
-        ) {
-            // Retail GameUI issues `_setaddons_folder %d`.
-            cvars.execute_script(&format!("_setaddons_folder {}", i32::from(addons)));
-        }
-
-        // `DetailTextures` (OptionsSubAdvanced.res): enabled only where the renderer reports
-        // `r_detailtexturessupported`.
-        let (dt_lbl, _, _, _) = label_or("DetailTextures", "#GameUI_DetailTextures");
-        let mut detail = cvars.get_bool("r_detailtextures");
-        let detail_supported = cvars.get_bool("r_detailtexturessupported");
-        if draw_tracker_check_button_rect(
-            ui,
-            rt,
-            tc,
-            "opt_c_detail_textures",
-            rect_or("DetailTextures", 40.0, 88.0, 280.0, 24.0),
-            &mut detail,
-            &dt_lbl,
-            detail_supported,
-        ) && detail_supported
-        {
-            cvars.set("r_detailtextures", if detail { "1" } else { "0" });
-        }
-
-        let (cl_lbl, _, _, cl_align) = label_or("ContentLockButton", "#GameUI_ContentLock");
-        if draw_tracker_button_rect(
-            ui,
-            rt,
-            tc,
-            "opt_c_lock_btn",
-            rect_or("ContentLockButton", 40.0, 152.0, 120.0, 24.0),
-            &cl_lbl,
-            cl_align,
-            false,
-            true,
-        )
-        .clicked()
-        {
-            self.content_dialog_open = true;
-            rt.push_ui_sound(VguiUiSound::DialogOpen);
-        }
-
-        let (cl_desc, _, _, align) = label_or("ContentlockLabel", "#GameUI_ContentLockLabel");
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            rect_or("ContentlockLabel", 172.0, 124.0, 320.0, 80.0),
-            &cl_desc,
-            "Default",
-            align,
-            tc.palette.dim_text,
-            true,
-            true,
-        );
-
-        let (note_lbl, _, _, align) = label_or("Label5", "#GameUI_ContentRestart");
-        paint_tracker_label_rect(
-            ui.painter(),
-            rt,
-            tc,
-            rect_or("Label5", 32.0, 306.0, 450.0, 60.0),
-            &note_lbl,
-            "Default",
-            align,
-            tc.palette.dim_text,
-            true,
-            true,
-        );
-    }
-
-    fn advanced_cvars(&self) -> Vec<&str> {
-        let mut names: Vec<&str> = vec![
-            "cl_righthand",
-            "hud_fastswitch",
-            "hud_centerid",
-            "cl_radartype",
-            "mp_decals",
-            "cl_corpsestay",
-            "max_shells",
-            "cl_observercrosshair",
-        ];
-        if let Some(ref scr) = self.user_script {
-            for opt in &scr.options {
-                names.push(opt.cvar.as_str());
-            }
-        }
-        names
-    }
-
-    fn capture_advanced_snapshot(&self, cvars: &CVarRegistry) -> Vec<(String, String)> {
-        self.advanced_cvars()
-            .into_iter()
-            .filter_map(|name| cvars.get(name).map(|v| (name.to_string(), v.value.clone())))
-            .collect()
-    }
-
-    /// True when its OK was pressed.
-    fn show_multiplayer_advanced(
-        &mut self,
-        ctx: &egui::Context,
-        rt: &mut VguiRuntime,
-        tc: &TrackerCtx<'_>,
-        cvars: &mut CVarRegistry,
-        o: &OptionsRenderCtx<'_>,
-    ) -> bool {
-        if self.adv_snapshot.is_none() {
-            self.adv_snapshot = Some(self.capture_advanced_snapshot(cvars));
-        }
-        let doc = rt.doc("resource/MultiplayerAdvancedDialog.res").cloned();
-        let (rw, rh) = doc_frame_size(doc.as_ref(), 472.0, 376.0);
-        let s = tc.scale;
-        let screen = ctx.content_rect();
-        let w = (rw * s).round();
-        let h = (rh * s).round();
-        let def_pos = Pos2::new(
-            screen.left() + ((screen.width() - w) * 0.5).floor() + 24.0 * s,
-            screen.top() + ((screen.height() - h) * 0.5).floor() + 24.0 * s,
-        );
-        let dlg_min = Pos2::new(
-            (def_pos.x + self.adv_drag_offset.x).round(),
-            (def_pos.y + self.adv_drag_offset.y).round(),
-        );
-        let dlg_rect = Rect::from_min_size(dlg_min, Vec2::new(w, h));
-        let mut adv_ok = false;
-        let mut adv_cancel = false;
-        let adv_title = loc_or(o.loc, "#GameUI_MultiplayerAdvanced", "Multiplayer Advanced");
-
-        egui::Area::new(egui::Id::unique("cs16_vgui_options_advanced"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(dlg_min)
-            .show_sized(ctx, dlg_rect.size(), |ui| {
-                ui.allocate_exact_size(dlg_rect.size(), Sense::hover());
-                let p = ui.painter();
-                p.rect_filled(dlg_rect, CornerRadius::ZERO, tc.palette.control_bg);
-                paint_tracker_bevel_rect(p, dlg_rect, true, tc.palette);
-                let drag = ui.interact(
-                    Rect::from_min_size(dlg_min, Vec2::new(w - 28.0 * s, 28.0 * s)),
-                    ui.make_persistent_id("opt_adv_drag"),
-                    Sense::drag(),
-                );
-                if drag.dragged() {
-                    self.adv_drag_offset += drag.drag_delta();
-                }
-                paint_tracker_label_rect(
-                    p,
-                    rt,
-                    tc,
-                    Rect::from_min_size(
-                        dlg_min + Vec2::new(10.0 * s, 4.0 * s),
-                        Vec2::new(w - 40.0 * s, 22.0 * s),
-                    ),
-                    &adv_title,
-                    "DefaultBold",
-                    TextAlignment::West,
-                    tc.palette.bright_text,
-                    false,
-                    true,
-                );
-                let close_r = tracker_close_button_rect(dlg_rect, s);
-                if draw_tracker_close_button(ui, rt, tc, "opt_adv_x", close_r) {
-                    adv_cancel = true;
-                }
-
-                let list_r = res_rect(
-                    doc.as_ref(),
-                    dlg_min,
-                    s,
-                    "PanelListPanel",
-                    16.0,
-                    56.0,
-                    442.0,
-                    274.0,
-                );
-                ui.painter()
-                    .rect_filled(list_r, CornerRadius::ZERO, tc.palette.window_bg);
-                paint_tracker_bevel_rect(ui.painter(), list_r, false, tc.palette);
-                ui.scope_builder(egui::UiBuilder::new().max_rect(list_r.shrink(8.0)), |ui| {
-                    ScrollArea::vertical()
-                        .id_salt("opt_adv_scr")
-                        .show(ui, |ui| {
-                            if let Some(ref scr) = self.user_script {
-                                render_scr_options_tracker(ui, rt, tc, cvars, scr, o.loc);
-                            } else {
-                                for (cvar, lbl) in [
-                                    ("cl_righthand", "Right-handed weapon models"),
-                                    ("hud_fastswitch", "Fast weapon switch"),
-                                    ("hud_centerid", "Center player ID names"),
-                                    ("cl_radartype", "Solid radar type"),
-                                ] {
-                                    let row_h = (22.0 * tc.scale).round();
-                                    let (row_r, _) = ui.allocate_exact_size(
-                                        Vec2::new(ui.available_width().max(200.0), row_h),
-                                        Sense::hover(),
-                                    );
-                                    let mut val = cvars.get_bool(cvar);
-                                    if draw_tracker_check_button_rect(
-                                        ui,
-                                        rt,
-                                        tc,
-                                        &format!("adv_fb_{cvar}"),
-                                        row_r,
-                                        &mut val,
-                                        lbl,
-                                        true,
-                                    ) {
-                                        cvars.set(cvar, if val { "1" } else { "0" });
-                                    }
-                                }
-                            }
-                        });
-                });
-
-                let ok_lbl = loc_or(o.loc, "#GameUI_OK", "OK");
-                let cancel_lbl = loc_or(o.loc, "#GameUI_Cancel", "Cancel");
-                let ok_r = res_rect(doc.as_ref(), dlg_min, s, "OK", 308.0, 338.0, 72.0, 24.0);
-                let cancel_r =
-                    res_rect(doc.as_ref(), dlg_min, s, "Cancel", 388.0, 338.0, 72.0, 24.0);
-                if draw_tracker_button_rect(
-                    ui,
-                    rt,
-                    tc,
-                    "opt_adv_ok",
-                    ok_r,
-                    &ok_lbl,
-                    TextAlignment::West,
-                    true,
-                    true,
-                )
-                .clicked()
-                {
-                    adv_ok = true;
-                }
-                if draw_tracker_button_rect(
-                    ui,
-                    rt,
-                    tc,
-                    "opt_adv_cancel",
-                    cancel_r,
-                    &cancel_lbl,
-                    TextAlignment::West,
-                    false,
-                    true,
-                )
-                .clicked()
-                {
-                    adv_cancel = true;
-                }
-            });
-        if adv_cancel {
-            if let Some(saved) = self.adv_snapshot.take() {
-                for (k, v) in saved {
-                    cvars.set(&k, v);
-                }
-            }
-            self.advanced_open = false;
-        } else if adv_ok {
-            self.adv_snapshot = None;
-            self.advanced_open = false;
-        }
-        adv_ok
-    }
-
-    /// True when its OK was pressed with a password.
-    fn show_content_control_dialog(
-        &mut self,
-        ctx: &egui::Context,
-        rt: &mut VguiRuntime,
-        tc: &TrackerCtx<'_>,
-        cvars: &mut CVarRegistry,
-        o: &OptionsRenderCtx<'_>,
-    ) -> bool {
-        let doc = rt.doc("resource/ContentControlDialog.res").cloned();
-        let (rw, rh) = doc_frame_size(doc.as_ref(), 328.0, 250.0);
-        let s = tc.scale;
-        let screen = ctx.content_rect();
-        let w = (rw * s).round();
-        let h = (rh * s).round();
-        let dlg_min = Pos2::new(
-            (screen.left() + (screen.width() - w) * 0.5).round(),
-            (screen.top() + (screen.height() - h) * 0.5).round(),
-        );
-        let dlg_rect = Rect::from_min_size(dlg_min, Vec2::new(w, h));
-        let mut close_cc = false;
-        let mut ok = false;
-
-        egui::Area::new(egui::Id::unique("cs16_vgui_content_control"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(dlg_min)
-            .show_sized(ctx, dlg_rect.size(), |ui| {
-                ui.allocate_exact_size(dlg_rect.size(), Sense::hover());
-                let p = ui.painter();
-                p.rect_filled(dlg_rect, CornerRadius::ZERO, tc.palette.control_bg);
-                paint_tracker_bevel_rect(p, dlg_rect, true, tc.palette);
-                let title = loc_or(o.loc, "#GameUI_ContentLock", "Content lock");
-                paint_tracker_label_rect(
-                    p,
-                    rt,
-                    tc,
-                    Rect::from_min_size(
-                        dlg_min + Vec2::new(10.0 * s, 4.0 * s),
-                        Vec2::new(w - 40.0 * s, 22.0 * s),
-                    ),
-                    &title,
-                    "DefaultBold",
-                    TextAlignment::West,
-                    tc.palette.bright_text,
-                    false,
-                    true,
-                );
-                let status_tok = if self.content_locked {
-                    "#GameUI_ContentStatusEnabled"
-                } else {
-                    "#GameUI_ContentStatusDisabled"
-                };
-                let status_txt = loc_or(
-                    o.loc,
-                    status_tok,
-                    "Enter a password to enable the content lock.",
-                );
-                paint_tracker_label_rect(
-                    ui.painter(),
-                    rt,
-                    tc,
-                    res_rect(
-                        doc.as_ref(),
-                        dlg_min,
-                        s,
-                        "ContentStatus",
-                        30.0,
-                        30.0,
-                        280.0,
-                        36.0,
-                    ),
-                    &status_txt,
-                    "Default",
-                    TextAlignment::NorthWest,
-                    tc.palette.base_text,
-                    true,
-                    true,
-                );
-                let (_, _, _, _) = res_label(doc.as_ref(), o.loc, "PasswordPrompt", "");
-                let p1_lbl = loc_or(o.loc, "#GameUI_PasswordPrompt", "Enter a password");
-                paint_tracker_label_rect(
-                    ui.painter(),
-                    rt,
-                    tc,
-                    res_rect(
-                        doc.as_ref(),
-                        dlg_min,
-                        s,
-                        "PasswordPrompt",
-                        32.0,
-                        68.0,
-                        280.0,
-                        28.0,
-                    ),
-                    &p1_lbl,
-                    "Default",
-                    TextAlignment::West,
-                    tc.palette.base_text,
-                    false,
-                    true,
-                );
-                draw_tracker_text_entry_rect(
-                    ui,
-                    rt,
-                    tc,
-                    "opt_cc_pw1",
-                    res_rect(
-                        doc.as_ref(),
-                        dlg_min,
-                        s,
-                        "Password",
-                        32.0,
-                        98.0,
-                        166.0,
-                        24.0,
-                    ),
-                    &mut self.lock_password,
-                    true,
-                    false,
-                    true,
-                );
-                let p2_lbl = loc_or(o.loc, "#GameUI_PasswordReentryPrompt", "Re-enter password");
-                paint_tracker_label_rect(
-                    ui.painter(),
-                    rt,
-                    tc,
-                    res_rect(
-                        doc.as_ref(),
-                        dlg_min,
-                        s,
-                        "PasswordReentryPrompt",
-                        32.0,
-                        124.0,
-                        280.0,
-                        28.0,
-                    ),
-                    &p2_lbl,
-                    "Default",
-                    TextAlignment::West,
-                    tc.palette.base_text,
-                    false,
-                    true,
-                );
-                draw_tracker_text_entry_rect(
-                    ui,
-                    rt,
-                    tc,
-                    "opt_cc_pw2",
-                    res_rect(
-                        doc.as_ref(),
-                        dlg_min,
-                        s,
-                        "Password2",
-                        32.0,
-                        154.0,
-                        166.0,
-                        24.0,
-                    ),
-                    &mut self.content_pw2,
-                    true,
-                    false,
-                    true,
-                );
-
-                let ok_lbl = loc_or(o.loc, "#GameUI_OK", "OK");
-                let cancel_lbl = loc_or(o.loc, "#GameUI_Cancel", "Cancel");
-                if draw_tracker_button_rect(
-                    ui,
-                    rt,
-                    tc,
-                    "opt_cc_ok",
-                    res_rect(doc.as_ref(), dlg_min, s, "Ok", 166.0, 216.0, 72.0, 24.0),
-                    &ok_lbl,
-                    TextAlignment::West,
-                    true,
-                    true,
-                )
-                .clicked()
-                    && !self.lock_password.is_empty()
-                    && self.lock_password == self.content_pw2
-                {
-                    self.content_locked = !self.content_locked;
-                    let v = if self.content_locked { "0" } else { "1" };
-                    for cvar in VIOLENCE_CVARS {
-                        cvars.set(cvar, v);
-                    }
-                    ok = true;
-                    close_cc = true;
-                }
-                if draw_tracker_button_rect(
-                    ui,
-                    rt,
-                    tc,
-                    "opt_cc_cancel",
-                    res_rect(doc.as_ref(), dlg_min, s, "Cancel", 248.0, 216.0, 72.0, 24.0),
-                    &cancel_lbl,
-                    TextAlignment::West,
-                    false,
-                    true,
-                )
-                .clicked()
-                {
-                    close_cc = true;
-                }
-            });
-        if close_cc {
-            self.content_dialog_open = false;
-        }
-        ok
-    }
 }
 
-fn dlg_subrect(origin: Pos2, s: f32, x: f32, y: f32, w: f32, h: f32) -> Rect {
-    Rect::from_min_size(
-        origin + Vec2::new((x * s).round(), (y * s).round()),
-        Vec2::new((w * s).round(), (h * s).round()),
-    )
-}
-
-fn doc_frame_size(doc: Option<&VguiResDocument>, fb_w: f32, fb_h: f32) -> (f32, f32) {
-    if let Some(d) = doc
-        && let Some(root) = d
-            .controls
-            .iter()
-            .find(|c| matches!(c.kind, ControlKind::Frame))
-    {
-        return (root.wide.raw_or(fb_w), root.tall.raw_or(fb_h));
+/// The place of a window that may have been dragged, but not off the screen.
+fn moved_window(screen: Rect, window: Rect, drag: &mut Vec2) -> Rect {
+    let free = (screen.size() - window.size()).max(Vec2::ZERO);
+    let min = (window.min + *drag).round();
+    let min = min.clamp(screen.min, screen.min + free);
+    if min != (window.min + *drag).round() {
+        *drag = min - window.min;
     }
-    (fb_w, fb_h)
+    Rect::from_min_size(min, window.size())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn res_rect(
-    doc: Option<&VguiResDocument>,
-    origin: Pos2,
-    s: f32,
-    field: &str,
-    fx: f32,
-    fy: f32,
-    fw: f32,
-    fh: f32,
-) -> Rect {
-    let (x, y, w, h) = if let Some(spec) = doc.and_then(|d| d.find(field)) {
-        (
-            spec.xpos.resolve_pos(0.0, 512.0, 1.0),
-            spec.ypos.resolve_pos(0.0, 352.0, 1.0),
-            if spec.wide_specified {
-                spec.wide.resolve_size(0.0, 512.0, 1.0)
-            } else {
-                fw
-            },
-            if spec.tall_specified {
-                spec.tall.resolve_size(0.0, 352.0, 1.0)
-            } else {
-                fh
-            },
-        )
-    } else {
-        (fx, fy, fw, fh)
-    };
-    dlg_subrect(origin, s, x, y, w, h)
-}
-
-fn res_label(
-    doc: Option<&VguiResDocument>,
-    loc: Option<&LocalizationTable>,
-    field: &str,
-    fallback_tok: &str,
-) -> (String, bool, bool, TextAlignment) {
-    if let Some(spec) = doc.and_then(|d| d.find(field)) {
-        let raw = if spec.label_text.is_empty() {
-            fallback_tok
-        } else {
-            &spec.label_text
-        };
-        return (
-            loc_or(loc, raw, raw),
-            spec.dull_text,
-            spec.wrap,
-            spec.text_alignment,
-        );
-    }
-    (
-        loc_or(loc, fallback_tok, fallback_tok),
-        false,
-        false,
-        TextAlignment::West,
-    )
-}
-
-fn slider_edge_labels(
-    doc: Option<&VguiResDocument>,
-    loc: Option<&LocalizationTable>,
-    field: &str,
-    fb_left: &str,
-    fb_right: &str,
-) -> (String, String) {
-    let Some(spec) = doc.and_then(|d| d.find(field)) else {
-        return (fb_left.to_string(), fb_right.to_string());
-    };
-    let l = if spec.left_text.is_empty() {
-        fb_left.to_string()
-    } else {
-        loc_or(loc, &spec.left_text, fb_left)
-    };
-    let r = if spec.right_text.is_empty() {
-        fb_right.to_string()
-    } else {
-        loc_or(loc, &spec.right_text, fb_right)
-    };
-    (l, r)
-}
-
-fn paint_crosshair_preview(
-    painter: &egui::Painter,
-    preview_rect: Rect,
-    cvars: &CVarRegistry,
-    scale: f32,
-) {
-    let (cr, cg, cb) = parse_rgb(cvars.get_str("cl_crosshair_color"));
-    let ca = if cvars.get_bool("cl_crosshair_translucent") {
-        195
-    } else {
-        255
-    };
-    let ch_col = Color32::from_rgba_unmultiplied(cr, cg, cb, ca);
-    let (len, gap) = match cvars
-        .get_str("cl_crosshair_size")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "small" => (5.0 * scale, 3.0 * scale),
-        "large" => (10.0 * scale, 5.0 * scale),
-        _ => (7.5 * scale, 4.0 * scale),
-    };
-    let c = preview_rect.center();
-    let st = Stroke::new((1.0 * scale).max(1.0), ch_col);
-    painter.line_segment(
-        [Pos2::new(c.x, c.y - gap - len), Pos2::new(c.x, c.y - gap)],
-        st,
-    );
-    painter.line_segment(
-        [Pos2::new(c.x, c.y + gap), Pos2::new(c.x, c.y + gap + len)],
-        st,
-    );
-    painter.line_segment(
-        [Pos2::new(c.x - gap - len, c.y), Pos2::new(c.x - gap, c.y)],
-        st,
-    );
-    painter.line_segment(
-        [Pos2::new(c.x + gap, c.y), Pos2::new(c.x + gap + len, c.y)],
-        st,
-    );
-}
-
-fn pretty_key_name(raw: &str) -> String {
-    match raw.to_ascii_lowercase().as_str() {
-        "uparrow" => "Up".into(),
-        "downarrow" => "Down".into(),
-        "leftarrow" => "Left".into(),
-        "rightarrow" => "Right".into(),
-        "shift" | "lshift" => "Left Shift".into(),
-        "ctrl" | "lctrl" => "Left Ctrl".into(),
-        "alt" | "lalt" => "Left Alt".into(),
-        "space" => "Space".into(),
-        "pgup" => "PageUp".into(),
-        "pgdn" => "PageDown".into(),
-        "mouse1" => "Mouse1".into(),
-        "mouse2" => "Mouse2".into(),
-        "tab" => "Tab".into(),
-        "escape" => "Esc".into(),
-        other => {
-            if other.len() == 1 {
-                other.to_ascii_uppercase()
-            } else {
-                raw.to_string()
-            }
-        }
-    }
-}
-
-fn loc_or(loc: Option<&LocalizationTable>, token: &str, fallback: &str) -> String {
-    if let Some(l) = loc {
-        let res = l.resolve(token);
-        if !res.is_empty() && !res.starts_with('#') {
-            return res.to_string();
-        }
-    }
-    fallback.to_string()
-}
-
-pub fn render_scr_options(
-    ui: &mut egui::Ui,
-    cvars: &mut CVarRegistry,
-    scr: &SettingsScript,
-    loc: Option<&LocalizationTable>,
-) {
-    let mut rt = VguiRuntime::new();
-    let ctx = ui.ctx().clone();
-    let screen = ctx.content_rect();
-    let tc = TrackerCtx {
-        ctx: &ctx,
-        vfs: None,
-        palette: VguiPalette::from(cs_assets::scheme::VguiColors::default()),
-        screen_h: screen.height().round().max(480.0) as u32,
-        scale: (screen.height() / 720.0).max(1.0),
-    };
-    render_scr_options_tracker(ui, &mut rt, &tc, cvars, scr, loc);
-}
-
-pub fn render_scr_options_tracker(
-    ui: &mut egui::Ui,
-    rt: &mut VguiRuntime,
-    tc: &TrackerCtx<'_>,
-    cvars: &mut CVarRegistry,
-    scr: &SettingsScript,
-    loc: Option<&LocalizationTable>,
-) {
-    let row_h = (24.0 * tc.scale).round();
-    let row_w = ui.available_width().max(260.0);
-    let label_w = (row_w * 0.56).round().max(120.0);
-    let ctrl_w = (row_w - label_w - (8.0 * tc.scale).round()).max(90.0);
-
-    for (idx, opt) in scr.options.iter().enumerate() {
-        let prompt = loc.map_or(opt.prompt.as_str(), |l| l.resolve(&opt.prompt));
-        let (row_r, _) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
-        let id_base = format!("scr_{idx}_{}", opt.cvar);
-        match &opt.kind {
-            ScrOptionKind::Bool => {
-                let mut val = cvars.get_bool(&opt.cvar);
-                if draw_tracker_check_button_rect(
-                    ui, rt, tc, &id_base, row_r, &mut val, prompt, true,
-                ) {
-                    cvars.set(&opt.cvar, if val { "1" } else { "0" });
-                }
-            }
-            ScrOptionKind::String => {
-                let lbl_r = Rect::from_min_size(row_r.min, Vec2::new(label_w, row_h));
-                let ed_r = Rect::from_min_size(
-                    Pos2::new(
-                        row_r.left() + label_w + (6.0 * tc.scale).round(),
-                        row_r.top() + 1.0,
-                    ),
-                    Vec2::new(ctrl_w, (row_h - 2.0).max(18.0)),
-                );
-                paint_tracker_label_rect(
-                    ui.painter(),
-                    rt,
-                    tc,
-                    lbl_r,
-                    prompt,
-                    "Default",
-                    TextAlignment::West,
-                    tc.palette.base_text,
-                    false,
-                    true,
-                );
-                let mut v = cvars.get_str(&opt.cvar).to_string();
-                if draw_tracker_text_entry_rect(
-                    ui, rt, tc, &id_base, ed_r, &mut v, false, false, true,
-                ) {
-                    cvars.set(&opt.cvar, v);
-                }
-            }
-            ScrOptionKind::Number { min, max } => {
-                let lbl_r = Rect::from_min_size(row_r.min, Vec2::new(label_w, row_h));
-                let ed_r = Rect::from_min_size(
-                    Pos2::new(
-                        row_r.left() + label_w + (6.0 * tc.scale).round(),
-                        row_r.top() + 1.0,
-                    ),
-                    Vec2::new(ctrl_w, (row_h - 2.0).max(18.0)),
-                );
-                paint_tracker_label_rect(
-                    ui.painter(),
-                    rt,
-                    tc,
-                    lbl_r,
-                    prompt,
-                    "Default",
-                    TextAlignment::West,
-                    tc.palette.base_text,
-                    false,
-                    true,
-                );
-                let mut buf = cvars.get_str(&opt.cvar).to_string();
-                if draw_tracker_text_entry_rect(
-                    ui, rt, tc, &id_base, ed_r, &mut buf, false, true, true,
-                ) {
-                    if let Ok(parsed) = buf.trim().parse::<f32>() {
-                        let hi = if *max > *min {
-                            *max
-                        } else {
-                            (*min + 100.0).max(16000.0)
-                        };
-                        let clamped = parsed.clamp(*min, hi);
-                        cvars.set(&opt.cvar, format!("{clamped}"));
-                    } else if buf.trim().is_empty() {
-                        cvars.set(&opt.cvar, buf);
-                    }
-                }
-            }
-            ScrOptionKind::List(items) => {
-                let lbl_r = Rect::from_min_size(row_r.min, Vec2::new(label_w, row_h));
-                let cb_r = Rect::from_min_size(
-                    Pos2::new(
-                        row_r.left() + label_w + (6.0 * tc.scale).round(),
-                        row_r.top() + 1.0,
-                    ),
-                    Vec2::new(ctrl_w, (row_h - 2.0).max(18.0)),
-                );
-                paint_tracker_label_rect(
-                    ui.painter(),
-                    rt,
-                    tc,
-                    lbl_r,
-                    prompt,
-                    "Default",
-                    TextAlignment::West,
-                    tc.palette.base_text,
-                    false,
-                    true,
-                );
-                let cur = cvars.get_str(&opt.cvar).to_string();
-                let display_items: Vec<String> = items
-                    .iter()
-                    .map(|(lbl, _)| loc.map_or(lbl.as_str(), |l| l.resolve(lbl)).to_string())
-                    .collect();
-                let mut sel_idx = items.iter().position(|(_, v)| v == &cur).unwrap_or(0);
-                if draw_tracker_combo_box_rect(
-                    ui,
-                    rt,
-                    tc,
-                    &id_base,
-                    cb_r,
-                    &display_items,
-                    &mut sel_idx,
-                    true,
-                ) && let Some((_, val)) = items.get(sel_idx)
-                {
-                    cvars.set(&opt.cvar, val.clone());
-                }
-            }
-        }
-        ui.add_space(2.0);
-    }
+/// A place of the page Extras on the screen.
+fn dlg_subrect(origin: Pos2, tc: &TrackerCtx<'_>, [x, y, w, h]: [f32; 4]) -> Rect {
+    let size = Vec2::new(tc.t(w), tc.t(h));
+    Rect::from_min_size(origin + Vec2::new(tc.t(x), tc.t(y)), size)
 }
 
 fn egui_mouse_button_to_goldsrc(button: egui::PointerButton) -> &'static str {
@@ -3714,14 +1275,6 @@ fn egui_mouse_button_to_goldsrc(button: egui::PointerButton) -> &'static str {
         egui::PointerButton::Extra1 => "mouse4",
         egui::PointerButton::Extra2 => "mouse5",
     }
-}
-
-/// Gives `command` a new key in place of its first one.
-fn rebind(command: &str, key: &str, cvars: &mut CVarRegistry) {
-    if let Some(old) = cvars.key_for_command(command).map(str::to_string) {
-        cvars.unbind(&old);
-    }
-    cvars.bind(key, command);
 }
 
 fn egui_key_to_goldsrc(key: egui::Key) -> String {
@@ -3765,134 +1318,18 @@ fn egui_key_to_goldsrc(key: egui::Key) -> String {
     }
 }
 
-/// Unscaled control layout inside the `512 x 352` `Options -> Video` PropertySheet.
-/// Kept in one struct so both `show_video` and layout-geometry unit tests share exact coordinates.
-#[derive(Debug, Clone, Copy)]
-struct VideoTabLayout {
-    renderer_lbl: [f32; 4],
-    renderer_combo: [f32; 4],
-    gpu_info: [f32; 4],
-    res_lbl: [f32; 4],
-    res_combo: [f32; 4],
-    aspect_lbl: [f32; 4],
-    aspect_combo: [f32; 4],
-    tex_lbl: [f32; 4],
-    tex_combo: [f32; 4],
-    cb_windowed: [f32; 4],
-    cb_wfov: [f32; 4],
-    cb_vsync: [f32; 4],
-    cb_lowlat: [f32; 4],
-    cb_shaders: [f32; 4],
-    cb_hd_models: [f32; 4],
-    fsr_lbl: [f32; 4],
-    fsr_combo: [f32; 4],
-    fsr_sharp_lbl: [f32; 4],
-    fsr_sharp_slider: [f32; 4],
-    fsr_sharp_val: [f32; 4],
-    rtx_lbl: [f32; 4],
-    rtx_combo: [f32; 4],
-    bright_lbl: [f32; 4],
-    bright_slider: [f32; 4],
-    gamma_lbl: [f32; 4],
-    gamma_slider: [f32; 4],
-    footer_note: [f32; 4],
-}
-
-impl Default for VideoTabLayout {
-    fn default() -> Self {
-        Self {
-            renderer_lbl: [20.0, 10.0, 106.0, 22.0],
-            renderer_combo: [130.0, 10.0, 168.0, 22.0],
-            gpu_info: [306.0, 8.0, 192.0, 26.0],
-            res_lbl: [20.0, 36.0, 106.0, 22.0],
-            res_combo: [130.0, 36.0, 168.0, 22.0],
-            aspect_lbl: [20.0, 62.0, 106.0, 22.0],
-            aspect_combo: [130.0, 62.0, 168.0, 22.0],
-            tex_lbl: [20.0, 88.0, 106.0, 22.0],
-            tex_combo: [130.0, 88.0, 168.0, 22.0],
-            cb_windowed: [306.0, 36.0, 192.0, 20.0],
-            cb_wfov: [306.0, 62.0, 192.0, 20.0],
-            cb_vsync: [306.0, 88.0, 192.0, 20.0],
-            cb_lowlat: [20.0, 114.0, 152.0, 20.0],
-            cb_shaders: [176.0, 114.0, 126.0, 20.0],
-            cb_hd_models: [306.0, 114.0, 192.0, 20.0],
-            fsr_lbl: [20.0, 148.0, 124.0, 22.0],
-            fsr_combo: [148.0, 148.0, 344.0, 22.0],
-            fsr_sharp_lbl: [20.0, 176.0, 124.0, 22.0],
-            fsr_sharp_slider: [148.0, 174.0, 290.0, 34.0],
-            fsr_sharp_val: [444.0, 176.0, 48.0, 22.0],
-            rtx_lbl: [20.0, 214.0, 124.0, 22.0],
-            rtx_combo: [148.0, 214.0, 344.0, 22.0],
-            bright_lbl: [20.0, 250.0, 106.0, 22.0],
-            bright_slider: [130.0, 250.0, 362.0, 34.0],
-            gamma_lbl: [20.0, 288.0, 106.0, 22.0],
-            gamma_slider: [130.0, 288.0, 362.0, 34.0],
-            footer_note: [20.0, 328.0, 472.0, 18.0],
-        }
-    }
-}
-
-impl VideoTabLayout {
-    fn rect(&self, origin: Pos2, s: f32, r: [f32; 4]) -> Rect {
-        dlg_subrect(origin, s, r[0], r[1], r[2], r[3])
-    }
-
-    #[cfg(test)]
-    fn all_named(&self) -> Vec<(&'static str, [f32; 4])> {
-        vec![
-            ("renderer_lbl", self.renderer_lbl),
-            ("renderer_combo", self.renderer_combo),
-            ("gpu_info", self.gpu_info),
-            ("res_lbl", self.res_lbl),
-            ("res_combo", self.res_combo),
-            ("aspect_lbl", self.aspect_lbl),
-            ("aspect_combo", self.aspect_combo),
-            ("tex_lbl", self.tex_lbl),
-            ("tex_combo", self.tex_combo),
-            ("cb_windowed", self.cb_windowed),
-            ("cb_wfov", self.cb_wfov),
-            ("cb_vsync", self.cb_vsync),
-            ("cb_lowlat", self.cb_lowlat),
-            ("cb_shaders", self.cb_shaders),
-            ("cb_hd_models", self.cb_hd_models),
-            ("fsr_lbl", self.fsr_lbl),
-            ("fsr_combo", self.fsr_combo),
-            ("fsr_sharp_lbl", self.fsr_sharp_lbl),
-            ("fsr_sharp_slider", self.fsr_sharp_slider),
-            ("fsr_sharp_val", self.fsr_sharp_val),
-            ("rtx_lbl", self.rtx_lbl),
-            ("rtx_combo", self.rtx_combo),
-            ("bright_lbl", self.bright_lbl),
-            ("bright_slider", self.bright_slider),
-            ("gamma_lbl", self.gamma_lbl),
-            ("gamma_slider", self.gamma_slider),
-            ("footer_note", self.footer_note),
-        ]
-    }
-}
-
+/// A line across the page Extras (`vgui2::Divider`, 0x10083e10).
 fn paint_etched_divider(
     painter: &egui::Painter,
     origin: Pos2,
-    s: f32,
-    x: f32,
-    y: f32,
-    w: f32,
-    palette: VguiPalette,
+    tc: &TrackerCtx<'_>,
+    [x, y, w]: [f32; 3],
 ) {
-    let x0 = origin.x + (x * s).round();
-    let y0 = origin.y + (y * s).round();
-    let x1 = x0 + (w * s).round();
-    painter.rect_filled(
-        Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y0 + 1.0)),
-        0.0,
-        palette.border_dark,
-    );
-    painter.rect_filled(
-        Rect::from_min_max(Pos2::new(x0, y0 + 1.0), Pos2::new(x1, y0 + 2.0)),
-        0.0,
-        palette.border_bright,
-    );
+    let min = origin + Vec2::new(tc.t(x), tc.t(y));
+    let line = Rect::from_min_size(min, Vec2::new(tc.t(w), 1.0));
+    painter.rect_filled(line, 0.0, tc.palette.border_dark);
+    let below = line.translate(Vec2::new(0.0, 1.0));
+    painter.rect_filled(below, 0.0, tc.palette.border_bright);
 }
 
 #[cfg(test)]
@@ -4197,7 +1634,9 @@ mod tests {
         });
         let mut out = ctx.run_ui(raw_btn, |ui| opts.handle_rebind_input(ui.ctx(), &mut cvars));
         out.textures_delta.clear();
-        assert_eq!(cvars.key_for_command("+voicerecord"), Some("mouse4"));
+        assert_eq!(cvars.bind_for_key("mouse4"), Some("+voicerecord"));
+        // The key from before is the alternate one now.
+        assert_eq!(cvars.bind_for_key("k"), Some("+voicerecord"));
     }
 
     #[test]
@@ -4222,7 +1661,8 @@ mod tests {
         assert!(!opts.waits_for_key());
         opts.apply_changes(&mut cvars);
         assert_eq!(cvars.bind_for_key("kp_enter"), Some("+jump"));
-        assert_eq!(cvars.bind_for_key("space"), None);
+        // It has become the alternate key, as in the original.
+        assert_eq!(cvars.bind_for_key("space"), Some("+jump"));
         assert_ne!(cvars.bind_for_key("enter"), Some("+jump"));
     }
 
@@ -4240,30 +1680,6 @@ mod tests {
                 ("ESCAPE".into(), "cancelselect".into()),
             ]
         );
-    }
-
-    #[test]
-    fn video_tab_modern_graphics_layout_fits_sheet_with_zero_overlap() {
-        let lay = VideoTabLayout::default();
-        let rects = lay.all_named();
-        for &(name, [x, y, w, h]) in &rects {
-            assert!(x >= 0.0 && y >= 0.0, "{name} negative origin: {x}, {y}");
-            assert!(
-                x + w <= 512.0 && y + h <= 352.0,
-                "{name} exceeds 512x352 sheet: ({x}, {y}, {w}, {h})"
-            );
-        }
-        for i in 0..rects.len() {
-            let (na, [ax, ay, aw, ah]) = rects[i];
-            let ra = Rect::from_min_size(Pos2::new(ax, ay), Vec2::new(aw, ah));
-            for &(nb, [bx, by, bw, bh]) in &rects[(i + 1)..] {
-                let rb = Rect::from_min_size(Pos2::new(bx, by), Vec2::new(bw, bh));
-                assert!(
-                    !ra.intersects(rb),
-                    "Options -> Video controls `{na}` {ra:?} and `{nb}` {rb:?} overlap!"
-                );
-            }
-        }
     }
 
     #[test]
@@ -4323,93 +1739,152 @@ mod tests {
         assert!(run_options_frame(&mut opts, &mut cvars, &mut rt) > 0);
     }
 
-    fn click_lock_tab(
-        ctx: &egui::Context,
-        opts: &mut OptionsUi,
-        rt: &mut VguiRuntime,
-        cvars: &mut CVarRegistry,
-        x: f32,
-        y: f32,
-    ) {
-        // 1280x720 => dialog (379,138), sheet (384,193).
-        let pos = Pos2::new(384.0 + x, 193.0 + y);
-        let btn = |pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        let none = Vec::<egui::Event>::new();
-        for evs in [
-            none,
-            vec![egui::Event::PointerMoved(pos)],
-            vec![btn(true)],
-            vec![btn(false)],
-        ] {
+    /// The dialog on a screen of 1280x720.
+    struct Dialog {
+        ctx: egui::Context,
+        opts: OptionsUi,
+        rt: VguiRuntime,
+        cvars: CVarRegistry,
+    }
+
+    impl Dialog {
+        fn new(tab: OptionsTab) -> Self {
+            let mut dialog = Self {
+                ctx: egui::Context::default(),
+                opts: OptionsUi {
+                    open: true,
+                    tab,
+                    ..OptionsUi::default()
+                },
+                rt: VguiRuntime::new(),
+                cvars: CVarRegistry::new_with_defaults(),
+            };
+            dialog.frame(Vec::new());
+            dialog
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
             let raw = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
-                events: evs,
+                events,
                 ..Default::default()
             };
-            let mut out = ctx.run_ui(raw, |ui| {
-                opts.show(
-                    ui.ctx(),
-                    rt,
-                    cvars,
-                    &OptionsRenderCtx {
-                        vfs: None,
-                        loc: None,
-                        palette: VguiPalette::from(cs_assets::scheme::VguiColors::default()),
-                        steam_icon: None,
-                    },
-                );
+            let mut out = self.ctx.run_ui(raw, |ui| {
+                let o = OptionsRenderCtx {
+                    vfs: None,
+                    loc: None,
+                    palette: VguiPalette::from(cs_assets::scheme::VguiColors::default()),
+                    steam_icon: None,
+                };
+                self.opts.show(ui.ctx(), &mut self.rt, &mut self.cvars, &o);
             });
             out.textures_delta.clear();
+        }
+
+        /// Clicks on a place of the window.
+        fn click(&mut self, at: Pos2) {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(vec![egui::Event::PointerMoved(at)]);
+            self.frame(vec![button(true)]);
+            self.frame(vec![button(false)]);
+            self.frame(Vec::new());
+        }
+
+        fn click_page(&mut self, x: f32, y: f32) {
+            self.click(self.opts.page_min + Vec2::new(x, y));
+        }
+
+        fn press(&mut self, key: egui::Key) {
+            for pressed in [true, false] {
+                self.frame(vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            self.frame(Vec::new());
         }
     }
 
     #[test]
-    fn gap_169_detail_textures_and_addons_folder_checks_drive_their_cvars_and_cancel_reverts() {
-        let mut opts = OptionsUi {
-            open: true,
-            tab: OptionsTab::Lock,
-            ..OptionsUi::default()
-        };
-        let mut rt = VguiRuntime::new();
-        let mut cvars = CVarRegistry::new_with_defaults();
-        assert!(!cvars.get_bool("r_detailtextures"));
-        assert!(!cvars.get_bool("_cl_addons_folder"));
-        let ctx = egui::Context::default();
-        assert!(run_options_frame(&mut opts, &mut cvars, &mut rt) > 0);
-        click_lock_tab(&ctx, &mut opts, &mut rt, &mut cvars, 50.0, 100.0);
-        assert!(opts.draft_mut().unwrap().get_bool("r_detailtextures"));
-        click_lock_tab(&ctx, &mut opts, &mut rt, &mut cvars, 50.0, 76.0);
-        let draft = opts.draft_mut().unwrap();
+    fn gap_169_addons_folder_check_drives_its_cvar_and_cancel_reverts() {
+        let mut dialog = Dialog::new(OptionsTab::Lock);
+        assert!(!dialog.cvars.get_bool("_cl_addons_folder"));
+        dialog.click_page(50.0, 76.0);
+        let draft = dialog.opts.draft_mut().unwrap();
         assert!(draft.get_bool("_cl_addons_folder"));
         assert!(
             draft.get_bool("cl_allowdownload"),
             "addons check must not touch cl_allowdownload"
         );
-        opts.cancel_and_close(&mut cvars);
-        assert!(!cvars.get_bool("r_detailtextures"));
-        assert!(!cvars.get_bool("_cl_addons_folder"));
+        dialog.opts.cancel_and_close(&mut dialog.cvars);
+        assert!(!dialog.cvars.get_bool("_cl_addons_folder"));
     }
 
     #[test]
     fn gap_169_advanced_cancel_reverts_user_scr_cvars_and_loopback_resets() {
-        let mut opts = OptionsUi::default();
-        let mut cvars = CVarRegistry::new_with_defaults();
-        cvars.set("cl_righthand", "1");
-        opts.adv_snapshot = Some(opts.capture_advanced_snapshot(&cvars));
-        cvars.set("cl_righthand", "0");
-        cvars.set("voice_loopback", "1");
-        if let Some(saved) = opts.adv_snapshot.take() {
-            for (k, v) in saved {
-                cvars.set(&k, v);
-            }
+        let mut dialog = Dialog::new(OptionsTab::Multiplayer);
+        dialog.cvars.set("cl_righthand", "1");
+        dialog.cvars.set("voice_loopback", "1");
+        dialog.opts.draft_mut().unwrap().set("cl_righthand", "1");
+        dialog.click_page(50.0, 270.0);
+        assert!(dialog.opts.advanced_open);
+        dialog.opts.draft_mut().unwrap().set("cl_righthand", "0");
+        // Escape takes back what the window in front has changed, and leaves the dialog open.
+        dialog.opts.close_front(&mut dialog.cvars);
+        assert!(!dialog.opts.advanced_open && dialog.opts.open);
+        let draft = dialog.opts.draft_mut().unwrap();
+        assert_eq!(draft.get_str("cl_righthand"), "1");
+        dialog.opts.close_front(&mut dialog.cvars);
+        assert!(!dialog.opts.open);
+        assert!(!dialog.cvars.get_bool("voice_loopback"));
+    }
+
+    #[test]
+    fn the_keys_turn_the_pages_and_press_the_buttons() {
+        let mut dialog = Dialog::new(OptionsTab::Audio);
+        // Past the three controls of the page and the three buttons to the tab.
+        for _ in 0..6 {
+            dialog.press(egui::Key::Tab);
         }
-        assert_eq!(cvars.get_str("cl_righthand"), "1");
-        opts.cancel_and_close(&mut cvars);
-        assert!(!cvars.get_bool("voice_loopback"));
+        dialog.press(egui::Key::ArrowRight);
+        assert_eq!(dialog.opts.tab, OptionsTab::Video);
+        dialog.press(egui::Key::ArrowRight);
+        dialog.press(egui::Key::ArrowRight);
+        assert_eq!(dialog.opts.tab, OptionsTab::Keyboard);
+        // The tab is before the first button when it goes backwards.
+        dialog.press(egui::Key::ArrowUp);
+        dialog.press(egui::Key::ArrowUp);
+        dialog.press(egui::Key::Enter);
+        assert!(!dialog.opts.open, "Cancel");
+    }
+
+    #[test]
+    fn every_option_has_a_control() {
+        // What a page or a window sets by another control than one with its own name.
+        let pages = include_str!("options/pages.rs");
+        let extras: Vec<&str> = extras::cvars().collect();
+        let opts = OptionsUi::default();
+        let advanced = opts.advanced_cvars();
+        let video = ["r_refdll", "width", "height", "fullscreen"];
+        // Without a control since the original has none for them.
+        let none = ["cl_allowdownload"];
+        for cvar in MANAGED_OPTION_CVARS {
+            let there = pages.contains(&format!("\"{cvar}\""))
+                || extras.contains(cvar)
+                || advanced.contains(cvar)
+                || video.contains(cvar)
+                || VIOLENCE_CVARS.contains(cvar)
+                || none.contains(cvar)
+                || [LOOPBACK_CVAR, LOW_LATENCY_CVAR].contains(cvar);
+            assert!(there, "{cvar}");
+        }
     }
 }

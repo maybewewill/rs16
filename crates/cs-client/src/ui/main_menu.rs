@@ -640,6 +640,7 @@ impl MainMenuUi {
                 palette,
                 screen_h,
                 scale: s,
+                focus: None,
             };
 
             let dlg_w = (448.0 * s).floor();

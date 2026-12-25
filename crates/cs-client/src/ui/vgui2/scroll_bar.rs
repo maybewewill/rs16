@@ -69,7 +69,20 @@ pub fn draw_tracker_scroll_bar(
     tc: &TrackerCtx<'_>,
     id_salt: &str,
     bar: Rect,
+    range: ScrollRange,
+) -> usize {
+    draw_tracker_scroll_bar_by(ui, rt, tc, id_salt, bar, range, 1)
+}
+
+/// A bar that counts pixels: its arrows move by `step` of them.
+pub fn draw_tracker_scroll_bar_by(
+    ui: &mut egui::Ui,
+    rt: &mut VguiRuntime,
+    tc: &TrackerCtx<'_>,
+    id_salt: &str,
+    bar: Rect,
     mut range: ScrollRange,
+    step: isize,
 ) -> usize {
     /// An arrow held down moves on after 0.4 s, then every 0.05 s (0x100608d0).
     const HELD: (f64, f64) = (0.4, 0.05);
@@ -90,8 +103,8 @@ pub fn draw_tracker_scroll_bar(
     });
     let size = Vec2::new(track.width(), wide);
     let arrows = [
-        ("up", ScrollBarArrowDir::Up, bar.top(), -1),
-        ("down", ScrollBarArrowDir::Down, track.bottom(), 1),
+        ("up", ScrollBarArrowDir::Up, bar.top(), -step),
+        ("down", ScrollBarArrowDir::Down, track.bottom(), step),
     ];
     for (name, dir, top, by) in arrows {
         let salt = format!("{id_salt}_{name}");

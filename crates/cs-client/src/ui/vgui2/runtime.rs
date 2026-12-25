@@ -19,15 +19,17 @@ use egui::{
 
 use crate::ui::SizedArea;
 use crate::ui::vgui_theme::{VguiPalette, paint_vgui_bevel};
+use crate::ui::vgui2::button::draw_tracker_check_button_rect;
+use crate::ui::vgui2::combo::draw_tracker_combo_box_rect;
 use crate::ui::vgui2::controls::{
     TrackerCtx, VguiComboState, VguiControlState, VguiListPanelState, VguiPropertySheetState,
-    VguiRichTextState, VguiSliderState, draw_tracker_check_button_rect,
-    draw_tracker_combo_box_rect, draw_tracker_list_panel_rect, draw_tracker_rich_text_rect,
-    draw_tracker_slider_rect, draw_tracker_text_entry_rect, draw_vgui_image_panel, draw_vgui_panel,
-    draw_vgui_progress_bar, draw_vgui_property_sheet,
+    VguiRichTextState, VguiSliderState, draw_tracker_list_panel_rect, draw_tracker_rich_text_rect,
+    draw_tracker_text_entry_rect, draw_vgui_image_panel, draw_vgui_panel, draw_vgui_progress_bar,
+    draw_vgui_property_sheet,
 };
 use crate::ui::vgui2::font_atlas::{VguiFontAtlas, VguiTextDrawOpts};
 use crate::ui::vgui2::html::{paint_html_doc_vgui, parse_html_doc};
+use crate::ui::vgui2::slider::draw_tracker_slider_rect;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VguiSchemeKind {
@@ -278,6 +280,22 @@ pub fn paint_button_border(painter: &egui::Painter, r: Rect, colour: Color32) {
             );
         }
     }
+}
+
+/// The one picture of a control that is loaded without a filter (GameUI.dll 0x10071a1d).
+const UNFILTERED: &str = "resource/icon_emptybox";
+
+/// Scale RGBA pixels, each the one that stands at its middle.
+fn scale_nearest(src: &[u8], from: [usize; 2], to: [usize; 2]) -> Vec<u8> {
+    let at = |i: usize, axis: usize| (2 * i + 1) * from[axis] / (2 * to[axis]);
+    let mut out = Vec::with_capacity(to[0] * to[1] * 4);
+    for y in 0..to[1] {
+        for x in 0..to[0] {
+            let i = (at(y, 1) * from[0] + at(x, 0)) * 4;
+            out.extend_from_slice(&src[i..i + 4]);
+        }
+    }
+    out
 }
 
 /// Scale RGBA pixels with a bilinear filter, every channel by itself, clamped at the edges.
@@ -621,6 +639,29 @@ impl VguiRuntime {
         }
     }
 
+    /// How tall a line of a font of the menu's windows is.
+    pub fn tracker_font_tall(&mut self, tc: &TrackerCtx<'_>, font: &str) -> f32 {
+        self.tracker_text_size(tc, font, "").y
+    }
+
+    pub fn tracker_text_width(&mut self, tc: &TrackerCtx<'_>, font: &str, text: &str) -> f32 {
+        self.tracker_text_size(tc, font, text).x
+    }
+
+    fn tracker_text_size(&mut self, tc: &TrackerCtx<'_>, font: &str, text: &str) -> Vec2 {
+        let fonts = self.tracker_scheme.fonts.clone();
+        self.font_atlas.measure_text_with_scale(
+            tc.ctx,
+            tc.vfs,
+            &fonts,
+            "tracker",
+            font,
+            tc.screen_h,
+            text,
+            tc.scale,
+        )
+    }
+
     pub fn ensure_texture(
         &mut self,
         ctx: &egui::Context,
@@ -709,7 +750,11 @@ impl VguiRuntime {
             return None;
         };
         let source = [img.width as usize, img.height as usize];
-        let pixels = scale_bilinear(&img.rgba, source, [w, h]);
+        let pixels = if norm == UNFILTERED {
+            scale_nearest(&img.rgba, source, [w, h])
+        } else {
+            scale_bilinear(&img.rgba, source, [w, h])
+        };
         let col = egui::ColorImage::from_rgba_unmultiplied([w, h], &pixels);
         let tex = ctx.load_texture(format!("vgui_{key}"), col, egui::TextureOptions::NEAREST);
         self.textures.insert(key, tex.clone());
@@ -1295,6 +1340,7 @@ impl VguiRuntime {
             palette,
             screen_h,
             scale: 1.0,
+            focus: None,
         };
         let mut out = Vec::new();
         for n in &nodes {
