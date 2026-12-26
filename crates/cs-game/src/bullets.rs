@@ -30,6 +30,7 @@
 use cs_engine::collision::CONTENTS_WATER;
 use cs_engine::consts::{MOVETYPE_PUSHSTEP, SOLID_BSP};
 use cs_engine::{EdictId, EngineApi, EntTrace, MoveFilter, MsgDest};
+use cs_mod_api::HookId;
 #[cfg(feature = "test-hooks")]
 use cs_pm::pm::math::angle_vectors;
 use cs_pm::pm::pm_find_texture_type;
@@ -38,6 +39,7 @@ use glam::Vec3;
 
 use crate::GameState;
 use crate::entity;
+use crate::hit_hooks::{self, BulletHit, Landed, Pellet, Way};
 use crate::player::{self, HITGROUP_SHIELD, dmg, player_slot};
 use crate::weapons::{BulletType, WeaponId, shared_random_float};
 
@@ -622,7 +624,7 @@ pub fn fire_bullets3(
     {
         return Vec3::ZERO;
     }
-    let dir = bullet.dir + (x * bullet.spread) * v_right + (y * bullet.spread) * v_up;
+    let mut dir = bullet.dir + (x * bullet.spread) * v_right + (y * bullet.spread) * v_up;
     let mut end = src + dir * distance;
     let mut damage_modifier = 0.5_f32;
     let show_impacts = if eng.cvar_f32("sv_cheats") != 0.0 {
@@ -633,6 +635,8 @@ pub fn fire_bullets3(
     let shooter_slot = player_slot(g, eng, shooter).map(|s| s as u8);
     let mut walls_penetrated: u32 = 0;
     let mut step: u32 = 0;
+    // How often plugins sent it elsewhere, and how far it flew until then.
+    let (mut turns, mut flown) = (0, 0.0);
 
     while penetration != 0 {
         mm.clear();
@@ -641,6 +645,36 @@ pub fn fire_bullets3(
         let hit_is_bsp = hit == eng.world() || eng.ent(hit).is_some_and(|v| v.solid == SOLID_BSP);
         if tr.trace.all_solid || (tr.trace.start_solid && (step > 0 || hit_is_bsp)) {
             break;
+        }
+        if tr.trace.fraction != 1.0
+            && turns < hit_hooks::MAX_TURNS
+            && hit_hooks::listens(g, HookId::Bullet)
+        {
+            let gone = tr.trace.fraction * distance;
+            let falloff = f64::from(bullet.range_modifier).powf(f64::from(gone / 500.0));
+            let damage = (f64::from(current_damage) * falloff) as i32;
+            let told = BulletHit {
+                shooter,
+                weapon_id: weapon.map_or(0, |id| id as u8),
+                damage: damage as f32,
+                start: src,
+                end: tr.trace.end_pos,
+                normal: tr.trace.plane_normal,
+                hit,
+                hitgroup: tr.trace.hitgroup,
+            };
+            match hit_hooks::bullet(g, eng, &told) {
+                Way::Hits => {}
+                Way::Ends => break,
+                Way::From(from, way) => {
+                    (src, dir, current_damage) = (from, way, damage);
+                    turns += 1;
+                    flown += gone;
+                    distance -= gone;
+                    end = src + dir * distance;
+                    continue;
+                }
+            }
         }
         step += 1;
         let tex = texture_hit(g, eng, hit, src, end);
@@ -658,7 +692,7 @@ pub fn fire_bullets3(
             current_damage = (f64::from(current_damage)
                 * f64::from(bullet.range_modifier).powf(f64::from(current_distance / 500.0)))
                 as i32;
-            if current_distance > pen_distance {
+            if flown + current_distance > pen_distance {
                 penetration = 0;
             }
             if tr.trace.hitgroup == HITGROUP_SHIELD {
@@ -887,9 +921,23 @@ pub fn fire_bullets(
             }
         };
         let dir = dir_shooting + (x * spread.x) * v_right + (y * spread.y) * v_up;
-        let end = src + dir * distance;
-        let tr = eng.trace_line(src, end, MoveFilter::Normal, Some(shooter));
-        if tr.trace.fraction != 1.0 {
+        let pellet = Pellet {
+            shooter,
+            weapon_id: weapon.map_or(0, |id| id as u8),
+            damage,
+            src,
+            dir,
+            distance,
+        };
+        let Landed {
+            tr,
+            src,
+            dir,
+            distance,
+            fraction,
+            gone,
+        } = hit_hooks::fly(g, eng, &pellet);
+        if tr.trace.fraction != 1.0 && !gone {
             let hit = tr.ent.unwrap_or_else(|| eng.world());
             if damage != 0 {
                 let gib = if damage > 16 {
@@ -910,7 +958,7 @@ pub fn fire_bullets(
                 );
                 decal_gunshot();
             } else if kind == BulletType::PlayerBuckshot {
-                let d = (1.0 - tr.trace.fraction) * 20.0;
+                let d = (1.0 - fraction) * 20.0;
                 trace_attack(
                     g,
                     eng,
@@ -952,6 +1000,9 @@ pub fn trace_attack(
     if let Some(slot) = player_slot(g, eng, victim) {
         player::trace_attack(g, eng, slot, attacker, mm, damage, dir, tr, bits);
         return;
+    }
+    if !entity::entity_takes_damage(eng, victim) {
+        hit_hooks::unhurt(g, eng, victim, attacker, attacker, damage, bits);
     }
     entity::with_entity(g, eng, victim, |entity, g, eng| {
         entity.trace_attack(g, eng, victim, attacker, mm, damage, dir, tr, bits);

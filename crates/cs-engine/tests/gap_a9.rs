@@ -825,7 +825,7 @@ fn gap_254_rcon_base_ip_bounded_failures_filterban_and_empty_reply_ignored() {
     };
     assert_eq!(
         rcon.evaluate(admin, 100.1, empty_cmd, "secret", policy),
-        RconDecision::Execute(String::new())
+        RconDecision::Execute("   ".into())
     );
     assert_eq!(encode_rcon_reply(""), [b"\xFF\xFF\xFF\xFFl\0\0".to_vec()]);
     // Long answers break between two lines.
@@ -1151,7 +1151,8 @@ fn gap_295_console_semicolon_split_comments_quotes_and_rcon_unquoted_password() 
         }
     );
 
-    // End-to-end UDP RCON with unquoted password + quoted hostname + `;` second command.
+    // End-to-end UDP RCON with unquoted password + quoted hostname. A packet is one command, so
+    // what stands behind the `;` is a word too many for `hostname` (asked of hlds 10210).
     let mut net = Scripted::default();
     out(&mut h, "rcon_password secret");
     let admin = udp([198, 51, 100, 12], 27005);
@@ -1165,7 +1166,7 @@ fn gap_295_console_semicolon_split_comments_quotes_and_rcon_unquoted_password() 
     );
     let _ = net.run(&mut h, admin, &raw_cmd);
     assert_eq!(h.server.hostname(), "Live RCON Server");
-    assert_eq!(h.server.cvar_str("sv_gravity"), "555");
+    assert_eq!(h.server.cvar_str("sv_gravity"), "400");
 }
 
 /// `PF_SetClientKeyValue` (hw.dll `0x101e55a0`) clears `sendinfo_time`: what the game writes does

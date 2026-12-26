@@ -1088,7 +1088,7 @@ pub(crate) fn render_parity_architecture_page() -> String {
         (
             "cs-mod-api",
             "Modding ABI v2",
-            "Shared HookId (74), Permission (20), AdminFlags (a..z), CustomWeaponSpec, VfxOp, .csmod zip archive.",
+            "Shared HookId (76), Permission (20), AdminFlags (a..z), CustomWeaponSpec, VfxOp, .csmod zip archive.",
         ),
         (
             "cs-mod-host",

@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use cs_assets::bsp::{BspMap, BspModel, ClipNode, Entity, Leaf, LightmapAtlas, Node, Plane};
+use cs_engine::ServerMap;
 use cs_mod_host::natives::{EngineSnapshot, EntitySnap};
 use cs_mod_host::places::{BrushEnt, BrushKind, EntBox};
 use cs_pm::collision::{Hull, WorldCollision};
@@ -339,6 +340,14 @@ pub fn yard() -> (BspMap, Vec<Entity>) {
         }
     }
     (box_bsp(&solids, &models), entities)
+}
+
+/// The same for a server that runs.
+pub fn server_map(name: &str, (mut bsp, entities): (BspMap, Vec<Entity>)) -> ServerMap {
+    bsp.entities = entities;
+    let mut raw = vec![0u8; 4 + 15 * 8];
+    raw[0] = 30;
+    ServerMap::from_bsp(name, &raw, Arc::new(bsp)).unwrap()
 }
 
 /// A snapshot of `entities` on `bsp`, as the host takes it of a running map.

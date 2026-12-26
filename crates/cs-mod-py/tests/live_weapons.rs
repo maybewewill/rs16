@@ -1,9 +1,12 @@
 //! The weapons of players and the planted bomb.
 
 mod bench;
+#[path = "../../cs-mod-host/tests/place_truth/mod.rs"]
+mod place_truth;
 
-use bench::Bench;
+use bench::hand::{ATTACK, Hand};
 use bench::wasm::{host_with_wasm, rust_plugin};
+use bench::{Bench, host_with, plugin};
 
 use bench::said;
 
@@ -75,6 +78,46 @@ fn a_plugin_handles_the_weapons_a_player_carries_and_the_bomb() {
          99.0 \
          True"
     );
+}
+
+const HOLD: &str = r#"
+@mod.hook("weapon_primary_attack", 1)
+def shot(ev):
+    note("shot")
+
+@mod.chat_command("/arm")
+def arm(player, args):
+    player.strip_weapons()
+    player.give_item("weapon_ak47")
+
+@mod.chat_command("/hold")
+def hold(player, args):
+    player.hold_fire(1.0)
+"#;
+
+#[test]
+fn a_held_weapon_does_not_shoot() {
+    let mut b = Bench::with_host(host_with(&[("hold", &plugin("hold", HOLD))]));
+    // The player needs a floor.
+    b.server
+        .change_map(place_truth::server_map("yard", place_truth::yard()));
+    let mut hand = Hand::join(&mut b);
+    hand.say(&mut b, "/arm");
+    let shots = |b: &Bench| {
+        let said = b.stored("hold", "said").unwrap_or_default();
+        said.matches("shot").count()
+    };
+    hand.keys = ATTACK;
+    hand.run(&mut b, 0.5);
+    let before = shots(&b);
+    assert!(before > 0, "it shoots");
+    hand.probe.send_stringcmd("say /hold");
+    hand.run(&mut b, 0.1);
+    let held = shots(&b);
+    hand.run(&mut b, 0.8);
+    assert_eq!(shots(&b), held, "held");
+    hand.run(&mut b, 0.6);
+    assert!(shots(&b) > held, "it shoots again");
 }
 
 #[test]

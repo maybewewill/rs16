@@ -9,12 +9,13 @@
 
 use cs_engine::consts::{FL_KILLME, MOVETYPE_STEP, MOVETYPE_WALK, SOLID_NOT, SOLID_TRIGGER};
 use cs_engine::{EdictId, EngineApi, EntTrace};
-use cs_mod_api::{HookAction, HookPhase};
+use cs_mod_api::{HookAction, HookId, HookPhase};
 use glam::Vec3;
 
 use crate::GameState;
 use crate::bullets::{self, MultiDamage};
 use crate::buy::BuyZone;
+use crate::hit_hooks::{self, EntityDamage};
 use crate::mod_hooks;
 use crate::player::{DEAD_DEAD, DEAD_NO, player_slot};
 use crate::world::{
@@ -673,10 +674,27 @@ pub(crate) fn take_damage_of(
     if let Some(slot) = player_slot(g, eng, id) {
         return crate::player::take_damage(g, eng, slot as u8, inflictor, attacker, damage, bits);
     }
+    let told = hit_hooks::listens(g, HookId::EntityTakeDamage);
+    let event = told.then(|| EntityDamage {
+        entity: id,
+        inflictor,
+        attacker,
+        bits,
+        hurts: entity_takes_damage(eng, id),
+    });
+    let mut damage = damage;
+    if let Some(event) = &event
+        && !hit_hooks::entity_damage(g, eng, HookPhase::Pre, event, &mut damage)
+    {
+        return false;
+    }
     let mut hurt = false;
     with_entity(g, eng, id, |entity, g, eng| {
         hurt = entity.take_damage(g, eng, id, inflictor, attacker, damage, bits);
     });
+    if let Some(event) = event.filter(|event| event.hurts) {
+        hit_hooks::entity_damage(g, eng, HookPhase::Post, &event, &mut damage);
+    }
     hurt
 }
 

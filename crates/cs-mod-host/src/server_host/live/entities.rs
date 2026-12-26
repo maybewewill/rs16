@@ -14,6 +14,10 @@ pub(super) const FUNCTIONS: &[Function] = &[
     ("ent_valid", Permission::Entities, Live, |c| c.ent_valid()),
     ("ent_remove", Permission::Entities, Live, |c| c.ent_remove()),
     ("ent_spawn", Permission::Entities, Live, |c| c.ent_spawn()),
+    ("ent_tie", Permission::Entities, Live, |c| c.ent_tie()),
+    ("ent_goes_back", Permission::Entities, Live, |c| {
+        c.ent_goes_back()
+    }),
     ("ent_key_value", Permission::Entities, Live, |c| {
         c.ent_key_value()
     }),
@@ -31,7 +35,11 @@ pub(super) const FUNCTIONS: &[Function] = &[
     }),
     ("trace_line", Permission::Traces, Live, |c| c.trace_line()),
     ("trace_hull", Permission::Traces, Live, |c| c.trace_hull()),
+    ("redirect_bullet", Permission::Weapons, Live, |c| {
+        c.redirect_bullet()
+    }),
     ("trace_lines", Permission::Traces, Live, |c| c.trace_lines()),
+    ("contents_at", Permission::Traces, Live, |c| c.contents_at()),
 ];
 
 pub(super) fn vec3(v: Vec3) -> LiveValue {
@@ -67,6 +75,24 @@ impl Call<'_, '_> {
         self.touched.all = true;
         let game = self.game.as_deref_mut();
         remove_entity(self.core, game, self.eng, id);
+        Ok(LiveValue::None)
+    }
+
+    /// The entity goes when the plugin goes.
+    fn ent_tie(&mut self) -> Answer {
+        let id = self.entity(0)?;
+        if id.index <= u16::from(self.eng.max_clients()) {
+            return Err(LiveError::value("the world and players belong to nobody"));
+        }
+        let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+        core.classes.tie(self.mod_id, id, self.eng);
+        Ok(LiveValue::None)
+    }
+
+    /// The entity goes back in time with the game, like those the game made.
+    fn ent_goes_back(&mut self) -> Answer {
+        let id = self.entity(0)?;
+        self.eng.take_into_past(id);
         Ok(LiveValue::None)
     }
 
@@ -218,6 +244,29 @@ impl Call<'_, '_> {
             hits.push(trace_value(self.eng.trace_line(start, end, filter, skip)));
         }
         Ok(LiveValue::List(hits))
+    }
+
+    /// What is in each of many places: `CONTENTS_WATER` and so on.
+    fn contents_at(&mut self) -> Answer {
+        self.args = self.list(0)?;
+        let places = (0..self.args.len()).map(|at| self.vec3(at));
+        let kinds = places.map(|p| Ok(LiveValue::Int(self.eng.point_contents_ents(p?).into())));
+        kinds.collect::<Result<_, _>>().map(LiveValue::List)
+    }
+
+    /// In the hook `bullet`: where the bullet goes on, and in which direction.
+    fn redirect_bullet(&mut self) -> Answer {
+        let (start, direction) = (self.vec3(0)?, self.vec3(1)?);
+        let Some(direction) = direction.try_normalize() else {
+            return Err(self.wrong(1, "a direction"));
+        };
+        let game = self.game.as_deref_mut();
+        match game.is_some_and(|g| g.redirect_bullet(start, direction)) {
+            true => Ok(LiveValue::None),
+            false => Err(LiveError::Now(
+                "a bullet can be sent elsewhere only in the hook `bullet`".into(),
+            )),
+        }
     }
 
     /// What a trace goes through: 0 nothing, 1 players and all else that is no brush, 2 as a

@@ -113,6 +113,8 @@ class HookId:
     TEAM_CHANGE: int = 66
     SPAWN_POINT: int = 67
     WEAPON_BOX_DROPPED: int = 68
+    ENTITY_TAKE_DAMAGE: int = 69
+    BULLET: int = 70
     REWOUND: int = 71
     ENG_EMIT_SOUND: int = 100
     ENG_SEND_USERMSG: int = 101
@@ -377,6 +379,15 @@ class _ModEntities:
         skip: Optional[Union["Entity", "Player", int]] = None,
     ) -> list[Trace]:
         """Many lines of start and end at once, much cheaper than one after another."""
+        ...
+    def contents_at(self, places: Sequence[Vec3]) -> list[int]:
+        """What is in each of these places, as the numbers ``CONTENTS_*``: -1 is air, -2 solid, -3
+        water, -4 slime, -5 lava, -6 the sky."""
+        ...
+    def redirect_bullet(self, start: Vec3, direction: Vec3) -> None:
+        """In the hook ``bullet``: the bullet does not hit, it goes on from another place in this
+        direction with the distance it has left. The hook comes again for what it hits there, 8
+        times at most."""
         ...
 
 
@@ -894,6 +905,10 @@ class _PlayerWeapons:
     def weapon(self, id: Optional["builtins.int"] = None) -> Optional[Weapon]:
         """The carried weapon with this ``CSW_*`` number, or the one in the hands."""
         ...
+    def hold_fire(self, seconds: "builtins.float") -> None:
+        """The weapon in the hands does nothing for so long, on the server and in what the client of
+        the player foresees. 0 ends it."""
+        ...
 
 
 class _PlayerBots:
@@ -942,6 +957,17 @@ class Task:
     def left(self) -> Optional[float]:
         """The seconds until it runs next."""
         ...
+
+
+class Plugin:
+    """The functions of another plugin, in any language (`from cs16 import Plugin`):
+    ``physics = Plugin("physics")``, then ``physics.box((0, 0, 100), 32)`` calls the function
+    ``physics.box`` that it has exported. Needs the permission ``rpc``. A place is a tuple of three
+    numbers, a player or entity arrives as its number. A name that no plugin has is an
+    ``AttributeError``."""
+
+    def __init__(self, name: str) -> None: ...
+    def __getattr__(self, name: str) -> Callable[..., Any]: ...
 
 
 class Scheduler:
@@ -1211,6 +1237,13 @@ class Entity:
         """Lets the game start the entity; false if it did not want to live."""
         ...
     def remove(self) -> None: ...
+    def tie(self) -> None:
+        """The entity goes when the plugin goes: when it is unloaded, loaded anew or stopped by an
+        error."""
+    def goes_back(self) -> None:
+        """The entity goes back in time with the game (``Rewind``). What a plugin made stays as it
+        is without this."""
+        ...
     def maker(self) -> Optional[str]:
         """The plugin that made it; `None` for what is of the map or of the game."""
         ...
@@ -1558,6 +1591,12 @@ class Event:
     spot: Union["Entity", int, None]
     entity: "Entity"
     other: "Entity"
+    inflictor: Optional["Entity"]
+    shooter: "Entity"
+    takes_damage: bool
+    start: Vec3
+    end: Vec3
+    normal: Vec3
     authid: str
     request: int
     cvar: str

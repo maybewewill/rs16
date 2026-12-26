@@ -26,6 +26,12 @@ func (p Player) Weapon(id int32) (weapon Weapon, found bool, err error) {
 	return Weapon{Player{Slot: int32(slot)}, int32(held)}, true, nil
 }
 
+// HoldFire lets the weapon in the hands do nothing for so long.
+func (p Player) HoldFire(seconds float32) error {
+	_, err := Live("player_hold_fire", p, seconds)
+	return err
+}
+
 func (w Weapon) number(name string) (int32, error) {
 	n, err := liveAs[int64](name, w.Player, w.ID)
 	return int32(n), err

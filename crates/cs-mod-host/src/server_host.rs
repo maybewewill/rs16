@@ -30,6 +30,7 @@ use cs_engine::{
 };
 use cs_game::amxx_hooks::GameStateAmxxHooks;
 use cs_game::entity::EntityUse;
+use cs_game::hit_hooks::{BulletHit, EntityDamage};
 use cs_game::mod_hooks::{self as cs_hooks, CallValues, CsHookSink, PluginFile};
 use cs_game::player::{ArmorType, Team};
 use cs_game::{CsGame, GameState};
@@ -593,6 +594,11 @@ impl RpcDispatcher for HostRpcDispatcher {
                     ev.payload = b.clone();
                 }
             }
+        }
+        if ev.payload.is_empty() {
+            // All of them in their order, as many as there are.
+            let all = args.iter().filter_map(RpcValue::to_live);
+            all.for_each(|x| x.encode(&mut ev.payload));
         }
         let ctx = ModExecContext {
             snapshot: &snap,
@@ -6453,6 +6459,65 @@ impl CsHookSink for ServerModHostSink {
         }
     }
 
+    fn listens(&self, hook: HookId) -> bool {
+        self.wanted.has(hook)
+    }
+
+    fn on_bullet(
+        &mut self,
+        g: &mut GameState,
+        eng: &mut EngineApi<'_>,
+        hit: &BulletHit,
+    ) -> HookAction {
+        let (start, end) = (hit.start.to_array(), hit.end.to_array());
+        let event = || ActiveEvent {
+            i32_args: [
+                i32::from(hit.shooter.index),
+                i32::from(hit.hit.index),
+                i32::from(hit.weapon_id),
+                hit.hitgroup,
+                0,
+                0,
+            ],
+            f32_args: [hit.damage, start[0], start[1], start[2]],
+            more_f32: [end, hit.normal.to_array()].concat(),
+            ..Default::default()
+        };
+        self.tell(g, eng, HookId::Bullet, HookPhase::Pre, event)
+            .action
+    }
+
+    fn on_entity_take_damage(
+        &mut self,
+        g: &mut GameState,
+        eng: &mut EngineApi<'_>,
+        phase: HookPhase,
+        event: &EntityDamage,
+        damage: &mut f32,
+    ) -> HookAction {
+        let index = |id: Option<EdictId>| id.map_or(0, |id| i32::from(id.index));
+        let args = || ActiveEvent {
+            i32_args: [
+                index(Some(event.entity)),
+                index(event.inflictor),
+                index(event.attacker),
+                event.bits as i32,
+                event.hurts.into(),
+                0,
+            ],
+            f32_args: [*damage, 0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        let said = self.tell(g, eng, HookId::EntityTakeDamage, phase, args);
+        if phase == HookPhase::Pre
+            && said.action == HookAction::Override
+            && let Some(new) = said.override_f32.filter(|d| d.is_finite())
+        {
+            *damage = new.max(0.0);
+        }
+        said.action
+    }
+
     fn on_round_end_check(&mut self, g: &mut GameState, eng: &mut EngineApi<'_>) -> HookAction {
         if live::holds_round(&self.core, g) {
             return HookAction::Supercede;
@@ -8904,7 +8969,8 @@ fn parse_plugins_toml(src: &str) -> PluginsTomlConfig {
     cfg
 }
 
-fn is_python_manifest(manifest: &cs_mod_api::ModManifest) -> bool {
+/// Whether the plugin needs the Python runtime.
+pub fn is_python_manifest(manifest: &cs_mod_api::ModManifest) -> bool {
     manifest
         .entry_server
         .as_deref()

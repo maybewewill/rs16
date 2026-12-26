@@ -45,7 +45,7 @@ pub use runtime::{
 };
 pub use server_host::{
     CONSOLE_ID, ModInfo, ModStatus, ModdedGame, PluginResmon, PythonLines, RunningMod,
-    ServerModHost, TEST_FILE,
+    ServerModHost, TEST_FILE, is_python_manifest,
 };
 pub use storage::{LeaderboardEntry, LeaderboardStore, NVaultStore};
 pub use transfer::{

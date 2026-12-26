@@ -1008,15 +1008,24 @@ impl ModInstance for PyModInstance {
             self.runtime_kind,
             ctx,
         );
-        let mut args = Vec::new();
-        args.push(PyVal::Int(i64::from(ctx.event.i32_args[0])));
-        if !ctx.event.str_args[0].is_empty() {
-            args.push(PyVal::Str(ctx.event.str_args[0].clone()));
+        let mut args = LiveValue::decode_all(&ctx.event.payload).unwrap_or_default();
+        if args.is_empty() {
+            // Whoever fills only the plain fields has one number and one text.
+            args.push(LiveValue::Int(i64::from(ctx.event.i32_args[0])));
+            if !ctx.event.str_args[0].is_empty() {
+                args.push(LiveValue::Text(ctx.event.str_args[0].clone()));
+            }
         }
-        let ret = match self
-            .vm
-            .call_callback_flexible(func, args, Some(&mut bridge))
-        {
+        // Texts without a number in front of them come after a 0.
+        if !matches!(args.first(), Some(LiveValue::Int(_) | LiveValue::Float(_))) {
+            args.insert(0, LiveValue::Int(0));
+        }
+        let args = args.into_iter().map(|x| live::from_live(&mut self.vm, x));
+        let ret = args.collect::<Result<Vec<_>, _>>().and_then(|args| {
+            self.vm
+                .call_callback_flexible(func, args, Some(&mut bridge))
+        });
+        let ret = match ret {
             Ok(v) => v,
             Err(err) => {
                 let done = finish_outcome(&mut self.vm, bridge, HookAction::Continue, Vec::new());

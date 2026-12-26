@@ -506,6 +506,46 @@ fn a_plugin_s_own_entity_stays_out_of_it() {
 }
 
 #[test]
+fn a_plugin_s_entity_goes_back_when_it_is_asked_to() {
+    let mut b = Bench::new();
+    let mut p = b.join("A");
+    b.eng(|e| e.keep_past(20.0));
+    let make = |e: &mut EngineApi<'_>, name: &str| {
+        let id = e.create_entity(name).unwrap();
+        e.keep_out_of_past(id);
+        e.ent_mut(id).unwrap().health = 10.0;
+        id
+    };
+    let (removed, moved, own) = b.eng(|e| {
+        let all = (make(e, "removed"), make(e, "moved"), make(e, "own"));
+        e.take_into_past(all.0);
+        e.take_into_past(all.1);
+        all
+    });
+    b.run(&mut [&mut p], 2.0);
+    let made = b.eng(|e| {
+        e.remove_entity(removed);
+        e.remove_entity(own);
+        e.ent_mut(moved).unwrap().health = 5.0;
+        let made = make(e, "made");
+        e.take_into_past(made);
+        assert!(e.may_come_back(removed) && !e.may_come_back(own) && !e.may_come_back(made));
+        made
+    });
+    b.run(&mut [&mut p], 1.0);
+    assert!(b.eng(|e| e.go_back(2.0, 8.0)).is_some());
+    b.run(&mut [&mut p], 1.0);
+    b.eng(|e| {
+        assert_eq!(e.ent(removed).unwrap().health, 10.0);
+        assert_eq!(e.ent(moved).unwrap().health, 10.0);
+        assert!(e.ent(made).is_none() && e.ent(own).is_none());
+        e.remove_entity(removed);
+        e.close_past();
+        assert!(!e.may_come_back(removed), "nobody goes back past the wall");
+    });
+}
+
+#[test]
 fn it_can_stop_on_the_way_and_a_spectator_flies_on() {
     let mut b = Bench::new();
     let mut a = b.join("A");

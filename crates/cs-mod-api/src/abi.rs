@@ -216,7 +216,10 @@ hook_ids! {
     SpawnPoint = 67, "spawn_point";
     /// A weapon lies on the ground in its box, which has its model.
     WeaponBoxDropped = 68, "weapon_box_dropped";
-    // 69 and 70 are taken, too.
+    /// Something that is not a player takes damage, or would if the game hurt such entities.
+    EntityTakeDamage = 69, "entity_take_damage";
+    /// A bullet hit something, before that has an effect.
+    Bullet = 70, "bullet";
     /// The game went back in time, by so many seconds.
     Rewound = 71, "rewound";
     // EngineApi hooks (v1)
@@ -259,9 +262,11 @@ impl HookId {
             | Self::Rewound
             | Self::TeamChange
             | Self::WeaponBoxDropped => phase == HookPhase::Post,
-            Self::BuyAttempt | Self::MapKeyValues | Self::RoundEndCheck | Self::SpawnPoint => {
-                phase == HookPhase::Pre
-            }
+            Self::BuyAttempt
+            | Self::MapKeyValues
+            | Self::RoundEndCheck
+            | Self::SpawnPoint
+            | Self::Bullet => phase == HookPhase::Pre,
             _ => true,
         }
     }

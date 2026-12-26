@@ -106,6 +106,46 @@ fn a_player_sees_it() {
     b.finish();
 }
 
+/// The flight goes on when the game goes back, and ends with the player's own view.
+#[test]
+fn it_flies_on_when_the_game_goes_back() {
+    let body = r#"
+from cs16 import Camera, Rewind
+camera = Camera()
+past = Rewind(seconds=10)
+
+@mod.chat_command("/fly")
+def fly(player, args):
+    camera.fly(player, [(0, 0, 100), (300, 0, 100)], 4)
+
+@mod.chat_command("/back")
+def back(player, args):
+    player.chat(f"went back {past.back(1, speed=4) >= 1}")
+
+@mod.chat_command("/there")
+def there(player, args):
+    player.chat(f"cameras {[round(e.origin[2]) for e in mod.entities('info_target')]}")
+
+@camera.on_end
+def end(player):
+    player.chat(f"landed {len(mod.entities('info_target'))}")
+"#;
+    let host = host_with(&[("camera", &plugin("camera", body))]);
+    let mut b = plain::Bench::with_host(host, &[], ServerAssets::default());
+    let who = b.join("Tester", 1, false);
+    b.run(2.0);
+    b.send(who, "say /fly");
+    b.run(1.5);
+    b.expect(who, "say /back", "chat", "went back True");
+    b.run(1.0);
+    b.expect(who, "say /there", "chat", "cameras [100]");
+    b.run(3.0);
+    b.expect_seen(who, "the flight", "chat", "landed 0");
+    let own = format!("view: {}", who + 1);
+    assert_eq!(seen(&b, who, "view").last(), Some(&own.as_str()));
+    b.finish();
+}
+
 /// `fixtures/classes_rs` and `fixtures/classes_go`.
 #[test]
 fn rust_and_go_plugins_have_cameras() {

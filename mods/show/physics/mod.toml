@@ -1,0 +1,18 @@
+[mod]
+id = "physics"
+name = "Rigid bodies: crates, barrels and planks that fall, tumble and pile up"
+version = "1.0.0"
+api_version = 2
+side = "server"
+entry_server = "server.wasm"
+assets = [
+    "models/physics/crate.mdl",
+    "models/physics/crate_small.mdl",
+    "models/physics/crate_big.mdl",
+    "models/physics/plank.mdl",
+    "models/physics/domino.mdl",
+    "models/physics/barrel.mdl",
+]
+permissions = ["entities", "traces", "rpc", "cvars", "sound", "messages", "weapons"]
+fuel_per_frame = 10000000
+max_memory_bytes = 16777216

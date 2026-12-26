@@ -19,7 +19,7 @@ fn method_of(class_name: &str, name: &str) -> Option<&'static Method> {
 }
 
 pub(crate) fn has_method(class_name: &str, name: &str) -> bool {
-    method_of(class_name, name).is_some()
+    method_of(class_name, name).is_some() || plugins::is_function(class_name, name)
 }
 
 /// `Name(...)` in a script.
@@ -159,6 +159,12 @@ pub(crate) fn run_made(
         },
         _ => None,
     };
+    if let Some((class, LiveValue::Text(plugin))) = of
+        && plugins::is_function(class, name)
+    {
+        let name = format!("{plugin}.{name}");
+        return plugins::call_function(vm, &name, &args, &kwargs, host);
+    }
     let found = of.and_then(|(class, key)| Some((method_of(class, name)?, key.clone())));
     let Some((method, key)) = found else {
         return Err(vm.runtime_err("AttributeError", format!("no method '{name}'")));

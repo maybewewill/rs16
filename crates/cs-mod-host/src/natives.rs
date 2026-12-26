@@ -146,8 +146,17 @@ impl EngineSnapshot {
 pub struct ActiveEvent {
     pub i32_args: [i32; 6],
     pub f32_args: [f32; 4],
+    /// The fifth number and what follows, for the few events that have more.
+    pub more_f32: Vec<f32>,
     pub str_args: [String; 3],
     pub payload: Vec<u8>,
+}
+
+impl ActiveEvent {
+    pub fn f32_arg(&self, at: usize) -> Option<f32> {
+        let more = || self.more_f32.get(at.checked_sub(self.f32_args.len())?);
+        self.f32_args.get(at).or_else(more).copied()
+    }
 }
 
 /// Declarative hook registration emitted by a WASM mod during `cs_mod_init`.

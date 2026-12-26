@@ -145,6 +145,7 @@ fn event(dest: MsgDest, name: &str, args: &[AmxxMsgArg]) -> ActiveEvent {
         f32_args: [x, y, z, 0.0],
         str_args: [name.to_string(), String::new(), String::new()],
         payload,
+        ..Default::default()
     }
 }
 

@@ -1,0 +1,25 @@
+[workspace]
+
+[package]
+name = "physics"
+version = "1.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+cs-mod-sdk = { path = "../../../crates/cs-mod-sdk" }
+glam = "0.34"
+
+[profile.dev]
+opt-level = 3
+debug = false
+strip = "symbols"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

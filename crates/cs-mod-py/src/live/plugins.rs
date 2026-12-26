@@ -1,0 +1,91 @@
+//! The functions of other plugins, in any language: `Plugin("physics").box((0, 0, 100), 32)`.
+
+use cs_mod_api::{Permission, RpcValue};
+
+use super::*;
+use crate::bindings::{py_of_rpc, require_perm};
+
+const PLUGIN: &str = "Plugin";
+
+pub(super) const TOPIC: Topic = Topic {
+    classes: &[Class {
+        name: PLUGIN,
+        new: Some(named),
+        ..Class::EMPTY
+    }],
+    ..Topic::EMPTY
+};
+
+/// `Plugin("physics")`: what the names of its functions start with.
+fn named(
+    vm: &mut PyVm,
+    args: Vec<PyVal>,
+    kwargs: BTreeMap<String, PyVal>,
+    _: Option<&mut HostBridge<'_>>,
+) -> Result<LiveValue, PyError> {
+    match (args.as_slice(), kwargs.is_empty()) {
+        ([PyVal::Str(name)], true) if !name.is_empty() => Ok(name.as_str().into()),
+        _ => Err(vm.runtime_err("TypeError", "Plugin(name) takes the name of a plugin")),
+    }
+}
+
+/// Every name is a function of the plugin until it is called.
+pub(super) fn is_function(class_name: &str, name: &str) -> bool {
+    class_name == PLUGIN && !name.starts_with('_')
+}
+
+pub(super) fn call_function(
+    vm: &mut PyVm,
+    name: &str,
+    args: &[PyVal],
+    kwargs: &BTreeMap<String, PyVal>,
+    host: Option<&mut HostBridge<'_>>,
+) -> Result<PyVal, PyError> {
+    if !kwargs.is_empty() {
+        let why = format!("{name}() takes its arguments in their order, without names");
+        return Err(vm.runtime_err("TypeError", why));
+    }
+    let Some(h) = host else {
+        let why = "functions of other plugins cannot be called while the plugin is loaded";
+        return Err(vm.runtime_err("RuntimeError", why));
+    };
+    if h.services.lock().rpc.resolve_fn(name).is_none() {
+        let why = format!("no plugin has the function {name}()");
+        return Err(vm.runtime_err("AttributeError", why));
+    }
+    call_fn(vm, name, args, h)
+}
+
+/// Calls a function that some plugin has; `None` when there is none.
+pub(crate) fn call_fn(
+    vm: &mut PyVm,
+    name: &str,
+    args: &[PyVal],
+    h: &mut HostBridge<'_>,
+) -> Result<PyVal, PyError> {
+    require_perm(vm, h, Permission::Rpc)?;
+    let mut given = Vec::with_capacity(args.len());
+    for arg in args {
+        add_arg(vm, arg, &mut given);
+    }
+    let host_direct = h.services.lock().rpc.call_host_fn(name, &given);
+    let answer = host_direct.or_else(|| h.rpc_dispatcher?.call_rpc(name, &given));
+    Ok(answer.map_or(PyVal::None, py_of_rpc))
+}
+
+/// A place is three numbers, a player or entity the number of the entity, `None` is 0.
+fn add_arg(vm: &PyVm, arg: &PyVal, given: &mut Vec<RpcValue>) {
+    let value = match arg {
+        PyVal::Int(x) => RpcValue::Int(*x as i32),
+        PyVal::Float(x) => RpcValue::Float(*x as f32),
+        PyVal::Str(text) => RpcValue::Str(text.clone()),
+        other => match to_live(vm, other) {
+            Ok(LiveValue::None) => RpcValue::Int(0),
+            Ok(LiveValue::Int(x)) => RpcValue::Int(x as i32),
+            Ok(LiveValue::Entity(x)) => RpcValue::Int((x & 0xffff) as i32),
+            Ok(LiveValue::Vec3(v)) => return given.extend(v.map(RpcValue::Float)),
+            _ => RpcValue::Str(vm.val_to_str(other)),
+        },
+    };
+    given.push(value);
+}

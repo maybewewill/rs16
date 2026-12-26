@@ -169,6 +169,29 @@ path = "../mods/examples/camera.py"
 enabled = false
 runtime = "python"
 
+# --- Part G: Rigid bodies, a gravity gun and portals (docs/physics-and-portals.md) ---
+# `physics` (Rust -> WASM) lets crates and barrels fall and fly; `crates`, `gravity_gun` and
+# `portals` are commands for admins and work with it.
+[[plugins]]
+path = "../mods/show/physics"
+enabled = false
+runtime = "wasm"
+
+[[plugins]]
+path = "../mods/show/crates.py"
+enabled = false
+runtime = "python"
+
+[[plugins]]
+path = "../mods/show/gravity_gun.py"
+enabled = false
+runtime = "python"
+
+[[plugins]]
+path = "../mods/show/portals"
+enabled = false
+runtime = "python"
+
 # --- Legacy AMX Mod X (.amxx) Plugins ---
 # Drop compiled third-party .amxx plugins into `plugins/` or migrate with:
 #   cs-server --import-amxx <path/to/cstrike>

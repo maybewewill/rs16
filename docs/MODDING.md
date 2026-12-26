@@ -155,6 +155,8 @@ All hooks are listed in the generated documentation and in `cs16.pyi`. The newer
 | `spawn_point` | pre | `slot`, `team`; set `ev.spot` to an entity, or `Override` with its index | chosen |
 | `team_change` | post | `slot`, `old_team`, `team` | |
 | `weapon_box_dropped` | post | `entity`, `slot` of the owner (-1 none), `weapon_id`; the box has its model and may get another | |
+| `entity_take_damage` | both | `entity`, `inflictor`, `attacker` (none if there is none), `damage_bits`, `takes_damage`; `damage`. For everything that is not a player, by bullets, knives, blasts and the game itself. With `takes_damage` false the game does not hurt the entity (your own `info_target`, a dropped weapon): then only the pre phase comes, and it is for you to do something | stopped, `damage` changed |
+| `bullet` | pre | `shooter`, `entity` that is hit (none for the world), `weapon_id`, `hitgroup`; `damage`, `start`, `end`, `normal`. Once for each thing a bullet or pellet hits | stopped: the bullet is gone; or sent on with `mod.redirect_bullet` |
 | `client_authorized` | post | `slot`; `authid`, `BOT` for a bot; once for every player and map | |
 | `client_cvar_value` | post | `slot`, `request`; `cvar`, `value` | |
 | `entity_use` | both | `entity`, `activator` (-1 / `None` unknown), `caller`, `use_type` (0 off, 1 on, 2 set, 3 toggle); `value`; `classname` | stopped |
@@ -208,7 +210,23 @@ A model (`modelindex`, `weaponmodel`, `viewmodel`) can be given by its name. Wha
 
 `player.entity`, `mod.entity(index)`, `mod.entities("func_door")`, `mod.entities_in_sphere(origin, radius)` and `mod.create_entity("info_target")` give entities, whose attributes are all fields of the original's `entvars_t`, to read and to write. `mod.trace_line` and `mod.trace_hull` say where a line or a box stops and at what. In Rust it is `Entity` with `get` and `set`, `trace_line` and `trace_hull`, in Go `Entity`, `TraceLineFull` and `TraceHullFull`, in C++ `live.hpp`.
 
-Many at once: `mod.trace_lines([(start, end), ...])` gives a list of traces, and `mod.set_entities(["origin", "velocity"], [(e, origin, velocity), ...])` sets the same fields of many entities and gives back those that are gone. One call for all is much cheaper than one call for each: in a plugin in Rust, 480 traces in one frame cost 1.0 ms instead of 2.7, and two fields of 60 entities 0.1 ms instead of 1.0. Rust and C++ have the same names, Go `TraceLines` and `SetEntities`.
+Many at once: `mod.trace_lines([(start, end), ...])` gives a list of traces, and `mod.set_entities(["origin", "velocity"], [(e, origin, velocity), ...])` sets the same fields of many entities and gives back those that are gone. One call for all is much cheaper than one call for each: in a plugin in Rust, 480 traces in one frame cost 1.0 ms instead of 2.7, and two fields of 60 entities 0.1 ms instead of 1.0. Rust and C++ have the same names, Go `TraceLines` and `SetEntities`. `mod.contents_at([place, ...])` says where water is.
+
+`entity.tie()` lets an entity go together with the plugin: when it is unloaded, loaded anew or stopped by an error.
+
+`entity.goes_back()` lets an entity of a plugin go back in time with the game (`Rewind`, below): it is again where it was, with all its fields, and is there again if it was removed since. Without it, it stays as it is. Go: `GoesBack`.
+
+`mod.redirect_bullet(start, direction)` in the hook `bullet` lets the bullet go on from another place instead of hitting (permission `weapons`). It keeps the distance it has left and loses damage over the whole way. The hook comes again for what it hits there, at most 8 times for one bullet, so that two portals cannot hold it for ever. A mirror:
+
+```python
+@mod.hook("bullet", 0)
+def mirror(ev):
+    if ev.entity and ev.entity.targetname == "mirror":
+        flown = [b - a for a, b in zip(ev.start, ev.end)]
+        into = sum(f * n for f, n in zip(flown, ev.normal))
+        away = tuple(f - 2 * into * n for f, n in zip(flown, ev.normal))
+        mod.redirect_bullet(tuple(e + n for e, n in zip(ev.end, ev.normal)), away)
+```
 
 ```python
 @mod.chat_command("/lamp")
@@ -508,7 +526,7 @@ past.watching(dead); past.unwatch(dead)
 - On the way back all of them look through their own eyes: players walk backwards and get up, grenades fly back, and the money, the score and the round clock run back too. Then the game goes on from there with everything as it was. It works with the original client.
 - A point to go on from is kept every half a second, so `back` goes up to half a second further than asked and answers how far. A new round and a new map are walls: `kept()` starts from 0.
 - Who joined since then stays as they are, and who left does not come back. The votes and the chat stay, too.
-- What plugins know is their own: variables, `PlayerData` and entities that a plugin made do not go back, nor do classes of players and the sides of a `GameMode`: who became a zombie since then is one still; the hook `rewound` says when to put them right. `mod.time` is the time of the game and does; the tasks of `Scheduler` and `@mod.timer` have their own clock, which never does.
+- What plugins know is their own: variables, `PlayerData` and entities that a plugin made (but for those with `goes_back()`) do not go back, nor do classes of players and the sides of a `GameMode`: who became a zombie since then is one still; the hook `rewound` says when to put them right. `mod.time` is the time of the game and does; the tasks of `Scheduler` and `@mod.timer` have their own clock, which never does.
 - On the way back the game stands still: no hook of the game comes, and what players type, apart from chat, is dropped.
 - `watch` is for the dead and for spectators. Attack, jump and a respawn end it.
 - Rust: `Rewind::keep(host, 30.0)` while the module is loaded, then `Rewind::back(host, 6.0, 2.0)` and the other names. Go: `Rewind{}.Keep(30)`, `Rewind{}.Back(6, 2)`. C++: `Rewind::keep(30.0f)`, `Rewind::back(6.0f, 2.0f)`.
@@ -655,6 +673,7 @@ if bomb:
 | Python | What it tells or does |
 |---|---|
 | `player.weapon(id=None)` | a `Weapon` the player carries, by its `CSW_*` number, or `None` |
+| `player.hold_fire(seconds)` | the weapon in the hands does nothing for so long, also in what the client foresees; for tools that use the attack buttons for something else |
 | `weapon.id`, `clip`, `reserve` | the number, the rounds in the weapon and beside it; the last two can be set |
 | `weapon.silenced`, `burst` | silencer of the USP and M4A1, burst mode of the Glock and FAMAS; can be set |
 | `weapon.entity_number` | the number AMX Mod X plugins know the weapon by (not an `Entity`) |

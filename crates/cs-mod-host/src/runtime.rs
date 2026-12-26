@@ -907,7 +907,7 @@ fn register_v1_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::
         |caller: Caller<'_, HostCallState>, idx: i32| -> f32 {
             usize::try_from(idx)
                 .ok()
-                .and_then(|i| caller.data().active_event.f32_args.get(i).copied())
+                .and_then(|i| caller.data().active_event.f32_arg(i))
                 .unwrap_or(0.0)
         },
     )?;

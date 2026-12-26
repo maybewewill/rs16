@@ -7,6 +7,8 @@ use cs_mod_api::TeamKind;
 
 use super::classes::{Plugins, lock, player_value};
 use super::player_class;
+use cs_game::weapons::WeaponId;
+
 use super::*;
 
 pub(super) const FUNCTIONS: &[Function] = &[
@@ -282,19 +284,21 @@ fn kind(team: Team) -> TeamKind {
     }
 }
 
-fn set_team(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, team: Team) {
+/// True when the player was in another team.
+fn set_team(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, team: Team) -> bool {
     let player = g.players.get(usize::from(slot)).and_then(Option::as_ref);
     let Some(model) = player
         .filter(|p| p.team != team)
         .map(|p| p.custom_model.clone())
     else {
-        return;
+        return false;
     };
     cs_hooks::set_player_team(g, eng, slot, kind(team), None);
     // The new team came with its own model.
     if let Some(model) = model {
         cs_hooks::set_player_model(g, eng, slot, &model);
     }
+    true
 }
 
 /// Puts a player on a side of the mode that runs: into its team and its class.
@@ -329,10 +333,15 @@ fn put(
         }
         side.team
     };
-    if let Some(team) = team {
-        set_team(g, eng, slot, team);
-    }
+    let changed = team.is_some_and(|team| set_team(g, eng, slot, team));
     player_class::apply(core_arc, g, eng, slot);
+    let core = lock(core_arc);
+    let classes = &core.classes.player_classes;
+    let pistols = [WeaponId::Usp, WeaponId::Glock18].map(|id| classes.allows(slot, id as u8));
+    drop(core);
+    if changed && pistols == [true, true] {
+        cs_hooks::change_team_pistol(g, eng, slot);
+    }
 }
 
 /// Those who play: in a team, dead or alive.

@@ -56,7 +56,8 @@ pub fn create(
     let mut memory = lock(memory);
     memory.created.retain(|&old, _| eng.ent(old).is_some());
     memory.created.insert(id, (class.to_string(), keys));
-    memory.makers.retain(|&old, _| eng.ent(old).is_some());
+    let known = |id| eng.ent(id).is_some() || eng.may_come_back(id);
+    memory.makers.retain(|&old, _| known(old));
     memory.makers.insert(id, maker.to_string());
     Some(id)
 }

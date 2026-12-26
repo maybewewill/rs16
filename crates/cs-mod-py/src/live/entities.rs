@@ -29,9 +29,18 @@ pub(super) const TOPIC: Topic = Topic {
             &["lines", "ignore", "skip"],
             trace_results,
         ),
+        Method("contents_at", "contents_at", &["places"], from_live),
+        Method(
+            "redirect_bullet",
+            "redirect_bullet",
+            &["start", "direction"],
+            from_live,
+        ),
     ],
     entity: &[
         Method("spawn", "ent_spawn", &[], yes_no),
+        Method("tie", "ent_tie", &[], from_live),
+        Method("goes_back", "ent_goes_back", &[], from_live),
         Method("key_value", "ent_key_value", &["key", "value"], from_live),
         Method("set_size", "ent_set_size", &["mins", "maxs"], from_live),
     ],

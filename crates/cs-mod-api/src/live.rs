@@ -24,35 +24,44 @@ impl LiveValue {
     /// One tag byte, then the value, little endian: 0 nothing, 1 `i64`, 2 `f32`, 3 text (`u32`
     /// length, UTF-8), 4 three `f32`, 5 list (`u32` count, values), 6 entity (`i64`).
     pub fn encode(&self, out: &mut Vec<u8>) {
-        // In one go: the interpreter of the plugins pays for each step.
-        fn put<const N: usize>(out: &mut Vec<u8>, tag: u8, value: [u8; N]) {
-            out.push(tag);
-            out.extend_from_slice(&value);
-        }
         match self {
             Self::None => out.push(0),
-            Self::Int(x) => put(out, 1, x.to_le_bytes()),
-            Self::Float(x) => put(out, 2, x.to_le_bytes()),
+            Self::Int(x) => Self::encode_number(1, *x, out),
+            Self::Float(x) => Self::encode_word(2, x.to_bits(), out),
             Self::Text(text) => {
-                put(out, 3, (text.len() as u32).to_le_bytes());
+                Self::encode_word(3, text.len() as u32, out);
                 out.extend_from_slice(text.as_bytes());
             }
-            Self::Vec3([x, y, z]) => {
-                let [[a, b, c, d], [e, f, g, h], [i, j, k, l]] = [x, y, z].map(|x| x.to_le_bytes());
-                put(out, 4, [a, b, c, d, e, f, g, h, i, j, k, l]);
-            }
+            Self::Vec3(v) => Self::encode_vec3(*v, out),
             Self::List(list) => {
                 Self::encode_list(list.len(), out);
                 list.iter().for_each(|x| x.encode(out));
             }
-            Self::Entity(x) => put(out, 6, x.to_le_bytes()),
+            Self::Entity(x) => Self::encode_number(6, *x, out),
         }
+    }
+
+    // Each value in one go: the interpreter of the plugins pays for each step.
+
+    fn encode_word(tag: u8, x: u32, out: &mut Vec<u8>) {
+        let [a, b, c, d] = x.to_le_bytes();
+        out.extend_from_slice(&[tag, a, b, c, d]);
+    }
+
+    fn encode_number(tag: u8, x: i64, out: &mut Vec<u8>) {
+        let [a, b, c, d, e, f, g, h] = x.to_le_bytes();
+        out.extend_from_slice(&[tag, a, b, c, d, e, f, g, h]);
+    }
+
+    /// The same as a [`Self::Vec3`], for long lists.
+    pub fn encode_vec3(v: [f32; 3], out: &mut Vec<u8>) {
+        let [[a, b, c, d], [e, f, g, h], [i, j, k, l]] = v.map(f32::to_le_bytes);
+        out.extend_from_slice(&[4, a, b, c, d, e, f, g, h, i, j, k, l]);
     }
 
     /// The start of a list, whose `len` values follow.
     pub fn encode_list(len: usize, out: &mut Vec<u8>) {
-        out.push(5);
-        out.extend_from_slice(&(len as u32).to_le_bytes());
+        Self::encode_word(5, len as u32, out);
     }
 
     /// The values one after another in `bytes`; `None` when they are no values.

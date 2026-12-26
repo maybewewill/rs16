@@ -103,6 +103,17 @@ impl Entity {
         )
     }
 
+    /// The entity goes when the plugin goes: when it is unloaded, loaded anew or stopped by an error.
+    pub fn tie(self, host: &mut impl HostBridge) -> Answer<()> {
+        ask(host, "ent_tie", &[self.into()])
+    }
+
+    /// The entity goes back in time with the game, see [`Rewind`](super::Rewind). What a plugin made
+    /// stays as it is without this.
+    pub fn goes_back(self, host: &mut impl HostBridge) -> Answer<()> {
+        ask(host, "ent_goes_back", &[self.into()])
+    }
+
     /// Lets the game start the entity; `false` if it did not want to live.
     pub fn spawn(self, host: &mut impl HostBridge) -> Answer<bool> {
         ask(host, "ent_spawn", &[self.into()])
@@ -173,9 +184,32 @@ impl Trace {
         })
     }
 
+    /// The same from the bytes at once: a plugin may ask for hundreds of them in a frame.
     fn read(bytes: &mut &[u8]) -> Option<Self> {
+        fn take<const N: usize>(bytes: &mut &[u8], tag: u8) -> Option<[u8; N]> {
+            let (head, rest) = bytes.split_first()?;
+            let (value, rest) = rest.split_first_chunk().filter(|_| *head == tag)?;
+            *bytes = rest;
+            Some(*value)
+        }
+        fn vec3(bytes: &mut &[u8]) -> Option<[f32; 3]> {
+            let [a, b, c, d, e, f, g, h, i, j, k, l] = take(bytes, 4)?;
+            Some([[a, b, c, d], [e, f, g, h], [i, j, k, l]].map(f32::from_le_bytes))
+        }
+        let number = |bytes: &mut &[u8]| take(bytes, 1).map(i64::from_le_bytes);
         LiveValue::decode_list(bytes).filter(|len| *len == 7)?;
-        Self::from_values(|| LiveValue::decode(bytes))
+        Some(Self {
+            fraction: f32::from_le_bytes(take(bytes, 2)?),
+            end: vec3(bytes)?,
+            normal: vec3(bytes)?,
+            entity: match take(bytes, 6) {
+                Some(entity) => Some(Entity(i64::from_le_bytes(entity))),
+                None => take::<0>(bytes, 0).map(|_| None)?,
+            },
+            hitgroup: number(bytes)? as i32,
+            all_solid: number(bytes)? != 0,
+            start_solid: number(bytes)? != 0,
+        })
     }
 }
 
@@ -199,6 +233,16 @@ pub fn trace_line(
     ask(host, "trace_line", &args)
 }
 
+/// In the hook `bullet`: the bullet does not hit, it goes on from another place in this direction with
+/// the distance it has left. The hook comes again for what it hits there, 8 times at most.
+pub fn redirect_bullet(
+    host: &mut impl HostBridge,
+    start: [f32; 3],
+    direction: [f32; 3],
+) -> Answer<()> {
+    ask(host, "redirect_bullet", &[start.into(), direction.into()])
+}
+
 /// Many lines from start to end with one call, which is much cheaper than one call for each.
 pub fn trace_lines(
     host: &mut impl HostBridge,
@@ -210,8 +254,8 @@ pub fn trace_lines(
     LiveValue::encode_list(lines.len(), &mut args);
     for (start, end) in lines {
         LiveValue::encode_list(2, &mut args);
-        LiveValue::Vec3(*start).encode(&mut args);
-        LiveValue::Vec3(*end).encode(&mut args);
+        LiveValue::encode_vec3(*start, &mut args);
+        LiveValue::encode_vec3(*end, &mut args);
     }
     LiveValue::Int(ignore as i64).encode(&mut args);
     or_none(skip).encode(&mut args);
@@ -226,6 +270,18 @@ pub fn trace_lines(
         Some(hits)
     };
     read().ok_or_else(unreadable)
+}
+
+/// What is in each of these places, as the numbers `CONTENTS_*`: -1 is air, -2 solid, -3 water, -4
+/// slime, -5 lava, -6 the sky.
+pub fn contents_at(host: &mut impl HostBridge, places: &[[f32; 3]]) -> Answer<Vec<i32>> {
+    let mut args = Vec::with_capacity(16 * (places.len() + 1));
+    LiveValue::encode_list(places.len(), &mut args);
+    for place in places {
+        LiveValue::encode_vec3(*place, &mut args);
+    }
+    let kinds = decode(&host.live_bytes("contents_at", &args)?)?;
+    Vec::from_live(kinds).ok_or_else(unreadable)
 }
 
 /// The same with a box: `hull` 0 is a point, 1 a standing player, 2 a large monster, 3 a crouched

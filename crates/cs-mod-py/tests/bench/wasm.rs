@@ -21,15 +21,24 @@ fn built(command: &mut Command, wasm: &Path) -> Vec<u8> {
 }
 
 pub fn rust_plugin(name: &str) -> Vec<u8> {
-    let (dir, target) = (fixture(name), Path::new(env!("CARGO_TARGET_TMPDIR")));
-    let mut cargo = Command::new(env!("CARGO"));
-    cargo.args(["build", "--offline", "--jobs", "2", "--target"]);
-    cargo.args(["wasm32-unknown-unknown", "--target-dir"]);
-    cargo.arg(target).current_dir(&dir);
-    let wasm = target.join(format!("wasm32-unknown-unknown/debug/{name}.wasm"));
-    let wasm = built(&mut cargo, &wasm);
+    let dir = fixture(name);
+    let wasm = module(&dir, name, "dev");
     let _ = std::fs::remove_file(dir.join("Cargo.lock"));
     wasm
+}
+
+/// The module `name` in the folder `dir`, built with a profile of its own `Cargo.toml`.
+pub fn module(dir: &Path, name: &str, profile: &str) -> Vec<u8> {
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let mut cargo = Command::new(env!("CARGO"));
+    cargo.args(["build", "--lib", "--offline", "--jobs", "2", "--target"]);
+    cargo.args(["wasm32-unknown-unknown", "--profile", profile]);
+    cargo.arg("--target-dir").arg(target).current_dir(dir);
+    let out = if profile == "dev" { "debug" } else { profile };
+    built(
+        &mut cargo,
+        &target.join(format!("wasm32-unknown-unknown/{out}/{name}.wasm")),
+    )
 }
 
 pub fn go_plugin(name: &str) -> Vec<u8> {

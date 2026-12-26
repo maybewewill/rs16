@@ -14,10 +14,11 @@ use cs_engine::downloads::is_safe_server_download;
 use cs_engine::{EdictId, EngineApi, EntTrace, MoveFilter, MsgDest};
 use cs_mod_api::{
     ArmorKind, BarTimeSpec, BombEventCtx, CanBuyItemCtx, CanHavePlayerItemCtx, CustomWeaponSpec,
-    DhudMessageSpec, GrenadeThrowCtx, HookAction, HookPhase, HostageEventCtx, HudMessageSpec,
-    MenuSelectCtx, PlayerJumpCtx, PlayerKilledCtx, PlayerPostThinkCtx, PlayerPreThinkCtx,
-    PlayerSayCtx, PlayerSpawnCtx, PlayerTakeDamageCtx, PlayersShouldCollideCtx, RoundEndCtx,
-    RoundStartCtx, ScreenFadeSpec, ScreenShakeSpec, ShowMotdSpec, TeamKind, VfxOp, WeaponEventCtx,
+    DhudMessageSpec, GrenadeThrowCtx, HookAction, HookId, HookPhase, HostageEventCtx,
+    HudMessageSpec, MenuSelectCtx, PlayerJumpCtx, PlayerKilledCtx, PlayerPostThinkCtx,
+    PlayerPreThinkCtx, PlayerSayCtx, PlayerSpawnCtx, PlayerTakeDamageCtx, PlayersShouldCollideCtx,
+    RoundEndCtx, RoundStartCtx, ScreenFadeSpec, ScreenShakeSpec, ShowMotdSpec, TeamKind, VfxOp,
+    WeaponEventCtx,
 };
 use cs_pm::pm::math::angle_vectors;
 use cs_proto48::bitbuf::MsgWriter;
@@ -27,6 +28,7 @@ use cs_proto48::usermsg::CsUserMsg;
 use glam::Vec3;
 
 use crate::GameState;
+use crate::hit_hooks::{BulletHit, EntityDamage};
 use crate::inventory::{self, GRENADE_SLOT, KNIFE_SLOT, PISTOL_SLOT, PRIMARY_WEAPON_SLOT};
 use crate::messages;
 use crate::money;
@@ -67,6 +69,34 @@ pub struct CallValues {
 ///
 /// Vanilla `CsGame` leaves `hook_sink == None`, incurring zero overhead.
 pub trait CsHookSink: Send {
+    /// Whether anybody asked for the hook, for events that are work to put together.
+    fn listens(&self, _hook: HookId) -> bool {
+        false
+    }
+
+    /// A bullet hit something. `Supercede` ends it; a plugin may also send it elsewhere with
+    /// [`GameState::redirect_bullet`].
+    fn on_bullet(
+        &mut self,
+        _g: &mut GameState,
+        _eng: &mut EngineApi<'_>,
+        _hit: &BulletHit,
+    ) -> HookAction {
+        HookAction::Continue
+    }
+
+    /// Something that is not a player takes damage, or would if the game hurt such entities.
+    fn on_entity_take_damage(
+        &mut self,
+        _g: &mut GameState,
+        _eng: &mut EngineApi<'_>,
+        _phase: HookPhase,
+        _event: &EntityDamage,
+        _damage: &mut f32,
+    ) -> HookAction {
+        HookAction::Continue
+    }
+
     /// The game has put a bot into the server, which has no team yet. The engine only tells of
     /// people.
     fn on_bot_joined(&mut self, _g: &mut GameState, _eng: &mut EngineApi<'_>, _slot: u8) {}
@@ -1685,6 +1715,11 @@ pub fn give_item(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, item: &st
 /// What a player has who comes back to life after a death, by the entities of the map or by the team.
 pub fn give_spawn_items(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     inventory::on_spawn_equip(g, eng, slot, true);
+}
+
+/// The pistol of the old team becomes the one of the team that the player is in now.
+pub fn change_team_pistol(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
+    inventory::change_team_pistol(g, eng, slot);
 }
 
 pub fn strip_user_weapons(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {

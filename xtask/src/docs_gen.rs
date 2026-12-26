@@ -5,7 +5,7 @@
 //! `cs-server --web-dir dist/web`.
 //!
 //! All reference content is introspected directly from live workspace sources:
-//! - Every [`cs_mod_api::HookId`] variant (74 hooks across GameDll, ReAPI Gameplay, EngineApi)
+//! - Every [`cs_mod_api::HookId`] variant (76 hooks across GameDll, ReAPI Gameplay, EngineApi)
 //! - Every [`cs_mod_api::Permission`] capability and [`cs_mod_api::AdminFlags`] RBAC flag
 //! - Python SDK classes, methods, and signatures from `sdk/python/cs16.pyi`
 //! - AMX Mod X native dispatches from `crates/cs-amxx/src/natives.rs` and
@@ -271,7 +271,7 @@ pub(crate) fn render_top_navbar(active: &str, subtitle: &str, has_search: bool) 
         let _ = write!(nav_links, r#"<a class="{cls}" href="{href}">{label}</a>"#);
     }
     let search_btn = if has_search {
-        r#"<button type="button" class="vgui-btn search-trigger" id="btn-open-search" title="Search docs, 74 hooks, 110+ SDK APIs, 740+ CVars, CLI flags &amp; AMXX natives (Ctrl+K or /)">Search <kbd>Ctrl+K</kbd></button>"#
+        r#"<button type="button" class="vgui-btn search-trigger" id="btn-open-search" title="Search docs, 76 hooks, 110+ SDK APIs, 740+ CVars, CLI flags &amp; AMXX natives (Ctrl+K or /)">Search <kbd>Ctrl+K</kbd></button>"#
     } else {
         r#"<a class="vgui-btn search-trigger" href="../docs/#search" title="Open full Docs &amp; API search">Search Docs</a>"#
     };
@@ -319,7 +319,7 @@ pub(crate) fn render_docs_shell(
         (
             "hooks",
             "./hooks.html",
-            "Hooks Encyclopedia (74)",
+            "Hooks Encyclopedia (76)",
             "Pre/Post chains & overrides",
         ),
         (
@@ -479,7 +479,7 @@ pub(crate) fn render_docs_shell(
   <div class="search-backdrop hidden" id="search-modal" role="dialog" aria-modal="true" aria-label="Search documentation">
     <div class="search-dialog">
       <div class="search-header">
-        <input type="search" id="search-input" placeholder="Search guides, 74 hooks, 110+ APIs, 740+ CVars, CLI flags, AMXX natives..." autocomplete="off">
+        <input type="search" id="search-input" placeholder="Search guides, 76 hooks, 110+ APIs, 740+ CVars, CLI flags, AMXX natives..." autocomplete="off">
         <button type="button" class="vgui-btn" id="btn-close-search">Esc</button>
       </div>
       <div class="search-cats" id="search-cats">
@@ -2001,6 +2001,58 @@ fn describe_hook(hook: HookId) -> HookDoc {
             ],
             "Supercede: it keeps the model it had.",
         ),
+        HookId::EntityTakeDamage => plain_hook(
+            "EntityTakeDamage",
+            "Pre / Post",
+            "Ham_TakeDamage",
+            "Something that is not a player takes damage from a bullet, a knife, a blast or the map. If the game does not hurt it, only Pre comes, with takes_damage false.",
+            &[
+                ("arg_i32(0) / ev.entity", "Entity", "What takes damage"),
+                (
+                    "arg_i32(1) / ev.inflictor",
+                    "Entity",
+                    "What does it, 0 / None unknown",
+                ),
+                (
+                    "arg_i32(2) / ev.attacker",
+                    "Entity",
+                    "Who does it, 0 / None unknown",
+                ),
+                ("arg_i32(3) / ev.damage_bits", "i32", "DMG_* bits"),
+                (
+                    "arg_i32(4) / ev.takes_damage",
+                    "bool",
+                    "Whether the game hurts it",
+                ),
+                ("arg_f32(0) / ev.damage", "f32", "Damage"),
+            ],
+            "Return Supercede in Pre and it is not hurt, or Override with another damage.",
+        ),
+        HookId::Bullet => plain_hook(
+            "Bullet",
+            "Pre",
+            "Ham_TraceAttack",
+            "A bullet or a pellet has hit something, before that has an effect. Comes once for each thing it hits.",
+            &[
+                ("arg_i32(0) / ev.shooter", "i32 / Player", "Who fired"),
+                (
+                    "arg_i32(1) / ev.entity",
+                    "Entity",
+                    "What it hits, 0 / None the world",
+                ),
+                ("arg_i32(2) / ev.weapon_id", "i32", "The weapon"),
+                ("arg_i32(3) / ev.hitgroup", "i32", "Hit group"),
+                ("arg_f32(0) / ev.damage", "f32", "Damage"),
+                ("arg_f32(1..=3) / ev.start", "vec3", "Where it came from"),
+                ("arg_f32(4..=6) / ev.end", "vec3", "Where it hits"),
+                (
+                    "arg_f32(7..=9) / ev.normal",
+                    "vec3",
+                    "Which way the surface looks",
+                ),
+            ],
+            "Supercede: the bullet is gone. mod.redirect_bullet sends it on from another place.",
+        ),
         HookId::Rewound => plain_hook(
             "Rewound",
             "Post",
@@ -2381,7 +2433,7 @@ fn build_api_groups(py: &PyStubInfo) -> Vec<ApiGroupDoc> {
                     "#[cs_mod_hook(HookId, pre|post, prio)]",
                     "CS16_ON_HOOK(HookId, Phase, fn)",
                     "cs16mod.OnHook(hook, phase, prio, fn)",
-                    "Subscribes to any of the 74 ABI v1/v2 Pre or Post hooks.",
+                    "Subscribes to any of the 76 ABI v1/v2 Pre or Post hooks.",
                 ),
                 m(
                     "mod",
@@ -5025,7 +5077,7 @@ public plugin_natives() {
   <div class="arch-diagram"><pre class="arch-ascii">+--------------------------------------------------------------------------------+
 |             100 Hz Protocol 48 Engine (cs-server / cs-local / cs-web)          |
 +--------------------------------------------------------------------------------+
-         |  74 ReAPI / GameDll / EngineApi Hooks (Pre &amp; Post, Priority Chain)
+         |  76 ReAPI / GameDll / EngineApi Hooks (Pre &amp; Post, Priority Chain)
          v
 +-----------------------+  +------------------------+  +-------------------------+
 | cs-mod-py (Python 3)  |  | wasmi WASM Sandbox     |  | cs-amxx (Pawn 3.2 VM)   |
@@ -5285,7 +5337,7 @@ fn render_hooks_page(hooks: &[HookDoc]) -> String {
 
     let toc = [
         ("hook-semantics", "HookPhase & HookAction"),
-        ("hook-filter", "Filter All 74 Hooks"),
+        ("hook-filter", "Filter All 76 Hooks"),
         ("hooks-list", "Complete Hook Reference"),
     ];
 
@@ -5428,7 +5480,7 @@ fn render_hooks_page(hooks: &[HookDoc]) -> String {
 
     render_docs_shell(
         "hooks",
-        "All 74 Hooks Encyclopedia",
+        "All 76 Hooks Encyclopedia",
         "Complete ABI v2 Pre & Post hooks encyclopedia for cs16-rs with Mintlify/Rustdoc cards and 5-language syntax-highlighted examples.",
         &toc,
         &body,

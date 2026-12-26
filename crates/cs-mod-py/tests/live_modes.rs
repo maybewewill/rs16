@@ -95,7 +95,7 @@ def over():
 @mod.timer(16.5, repeat=False)
 def next_round():
     USP, GLOCK = 16, 17
-    humans = [p.has_weapon(USP) or p.has_weapon(GLOCK) for p in mode.players("humans")]
+    humans = [p.has_weapon(USP) and not p.has_weapon(GLOCK) for p in mode.players("humans")]
     one = mode.players("zombies")[0]
     note(f"{sides()} {humans} {one.has_weapon(USP) or one.has_weapon(GLOCK)}")
     mode.put(one, "humans")
@@ -103,8 +103,7 @@ def next_round():
 "#;
     let told = play(&format!("{START}{body}"), 17.0);
     // The second round is as the first one was, with nobody left over. All were zombies, and those
-    // who are human again have a pistol, of the team they were in before the sides were made; in the middle
-    // of the round it is the one of their side.
+    // who are human again have the pistol of their side, also in the middle of the round.
     let expected = "round in1 True None True begin 1:3:True infect2 2:2:True infect1 infect0 \
                     end-zombies 4:0:True 0 3 round in1 begin 1:3:True [True, True, True] False \
                     0:4:True True end-humans";

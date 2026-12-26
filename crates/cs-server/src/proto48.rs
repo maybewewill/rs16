@@ -384,13 +384,26 @@ fn load_mods_into_vfs(
         .ok_or_else(|| "expected unified mod host".to_string())
 }
 
+/// The packages that this server can run.
 #[cfg(not(feature = "mod-py"))]
-fn has_python_files(dir: &Path) -> bool {
-    std::fs::read_dir(dir).is_ok_and(|entries| {
+fn without_python(
+    mut packages: Vec<cs_mod_host::LoadedPackage>,
+    dir: &Path,
+) -> Vec<cs_mod_host::LoadedPackage> {
+    let all = packages.len();
+    packages.retain(|p| !cs_mod_host::is_python_manifest(&p.manifest));
+    let has_files = std::fs::read_dir(dir).is_ok_and(|entries| {
         entries
             .flatten()
             .any(|e| e.path().extension().is_some_and(|x| x == "py"))
-    })
+    });
+    if has_files || packages.len() < all {
+        tracing::warn!(
+            dir = %dir.display(),
+            "Python plugins left out: this server was built without --features mod-py"
+        );
+    }
+    packages
 }
 
 /// Where plugins' storage, vaults and leaderboards are kept, beside `configs/` and `logs/`.
@@ -446,6 +459,8 @@ fn build_unified_mod_host(
     if let Some(dir) = mods_dir {
         let packages = cs_mod_host::discover_packages(dir)
             .map_err(|e| format!("failed to scan mods dir `{}`: {e}", dir.display()))?;
+        #[cfg(not(feature = "mod-py"))]
+        let packages = without_python(packages, dir);
         host.set_mods_dir(dir);
         let mut loaded = 0usize;
         let mut loaded_ids = std::collections::BTreeSet::new();
@@ -473,13 +488,6 @@ fn build_unified_mod_host(
                 host.load_python_file(&py_mod.script_path)?;
                 loaded += 1;
             }
-        }
-        #[cfg(not(feature = "mod-py"))]
-        if has_python_files(dir) {
-            tracing::warn!(
-                dir = %dir.display(),
-                "Python plugins left out: this server was built without --features mod-py"
-            );
         }
         info!(dir = %dir.display(), count = loaded, "loaded server mods");
     }

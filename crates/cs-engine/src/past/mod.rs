@@ -377,6 +377,21 @@ impl EngineApi<'_> {
         past.outside.insert(id);
     }
 
+    /// Entity `id` is part of the past after all, like those the game made.
+    pub fn take_into_past(&mut self, id: EdictId) {
+        self.outbox.past.outside.remove(&id);
+    }
+
+    /// Whether `id` was there in the kept past, so that it can be there again.
+    pub fn may_come_back(&self, id: EdictId) -> bool {
+        let past = &self.outbox.past;
+        let had = |copy: &Copy| {
+            let at = copy.edicts.binary_search_by_key(&id.index, |e| e.id.index);
+            at.is_ok_and(|at| copy.edicts[at].id == id)
+        };
+        !past.outside.contains(&id) && past.copies.iter().any(|c| c.time >= past.wall && had(c))
+    }
+
     /// Sends the whole game back by about `seconds` (the copies are half a second apart). Every
     /// client sees the time run backwards, `speed` seconds in each, through its own eyes; then
     /// the game goes on from there. The answer is the number of seconds it goes back; `None`

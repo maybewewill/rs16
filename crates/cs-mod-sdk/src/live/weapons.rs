@@ -26,6 +26,12 @@ impl Player {
             _ => None,
         }))
     }
+
+    /// The weapon in the hands does nothing for so long.
+    pub fn hold_fire(self, host: &mut impl HostBridge, seconds: f32) -> Answer<()> {
+        let player = LiveValue::Entity(i64::from(self.0) + 1);
+        ask(host, "player_hold_fire", &[player, seconds.into()])
+    }
 }
 
 impl Weapon {

@@ -95,6 +95,8 @@ const (
 	HookTeamChange            HookID = 66
 	HookSpawnPoint            HookID = 67
 	HookWeaponBoxDropped      HookID = 68
+	HookEntityTakeDamage      HookID = 69
+	HookBullet                HookID = 70
 	HookRewound               HookID = 71
 
 	HookEngEmitSound    HookID = 100

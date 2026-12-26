@@ -26,6 +26,10 @@ pub(in crate::server_host) struct Classes {
     pub shops: shop::Shops,
     pub skins: skins::Skins,
     pub tasks: tasks::Tasks,
+    /// Entities that go with their plugin.
+    tied: Vec<(String, EdictId)>,
+    /// Those of plugins that are gone.
+    orphans: Vec<EdictId>,
     pub zones: zones::Zones,
     /// Functions that will not be called again; the plugins do not know it yet.
     unused: Vec<(String, i32)>,
@@ -52,6 +56,19 @@ impl Classes {
         self.tasks.forget_mod(mod_id);
         self.zones.forget_mod(mod_id);
         self.unused.retain(|(owner, _)| owner != mod_id);
+        let of_it = |(owner, id): &mut (String, EdictId)| (owner == mod_id).then_some(*id);
+        self.orphans.extend(self.tied.iter_mut().filter_map(of_it));
+        self.tied.retain(|(owner, _)| owner != mod_id);
+    }
+
+    /// The entity goes when the plugin goes, whatever ends it.
+    pub fn tie(&mut self, mod_id: &str, id: EdictId, eng: &EngineApi<'_>) {
+        // Now and then those that are gone for good are left out.
+        if self.tied.len() >= 256 && self.tied.len().is_power_of_two() {
+            self.tied
+                .retain(|(_, id)| eng.ent(*id).is_some() || eng.may_come_back(*id));
+        }
+        self.tied.push((mod_id.to_string(), id));
     }
 
     pub fn client_left(&mut self, slot: u8) {
@@ -71,6 +88,8 @@ impl Classes {
     }
 
     pub fn map_end(&mut self, now: f64) {
+        self.tied.clear();
+        self.orphans.clear();
         self.control.map_end();
         self.huds.map_end();
         self.looks.map_end();
@@ -164,10 +183,19 @@ pub(in crate::server_host) fn tick(
     camera::tick(core_arc, game.as_deref_mut(), eng);
     zones::tick(core_arc, game.as_deref_mut(), eng);
     huds::tick(core_arc, game.as_deref_mut(), eng);
-    let unused = {
+    let (unused, orphans) = {
         let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut core.classes.unused)
+        let classes = &mut core.classes;
+        (
+            std::mem::take(&mut classes.unused),
+            std::mem::take(&mut classes.orphans),
+        )
     };
+    for id in orphans {
+        if eng.ent(id).is_some() {
+            remove_entity(core_arc, game.as_deref_mut(), eng, id);
+        }
+    }
     if unused.is_empty() {
         return;
     }

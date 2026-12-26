@@ -1001,6 +1001,17 @@ pub(crate) fn give_default_items(g: &mut GameState, eng: &mut EngineApi<'_>, slo
     if playing && !g.no_knives {
         give_named_item(g, eng, slot, "weapon_knife");
     }
+    give_pistol(g, eng, slot, team, is_vip);
+}
+
+/// The pistol that a team begins with, and its rounds.
+fn give_pistol(
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+    slot: u8,
+    team: crate::player::Team,
+    is_vip: bool,
+) {
     match team {
         crate::player::Team::Ct => {
             give_named_item(g, eng, slot, "weapon_usp");
@@ -1018,6 +1029,31 @@ pub(crate) fn give_default_items(g: &mut GameState, eng: &mut EngineApi<'_>, slo
             give_ammo(g, eng, slot, 40, Some("9mm"), -1);
         }
         _ => {}
+    }
+}
+
+/// For a player who has come to another team in the middle of a life: the pistol that the old team
+/// begins with becomes the one of the new team. Nothing for who does not have it.
+pub(crate) fn change_team_pistol(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
+    let Some((team, is_vip)) = player_ref(g, slot).map(|p| (p.team, p.is_vip)) else {
+        return;
+    };
+    let (old, own) = match team {
+        crate::player::Team::Ct => (WeaponId::Glock18, WeaponId::Usp),
+        crate::player::Team::Terrorist => (WeaponId::Usp, WeaponId::Glock18),
+        _ => return,
+    };
+    if player_ref(g, slot).is_some_and(|p| p.active_item == Some(old)) {
+        with_weapon(g, eng, slot, old, |b, w| b.holster(w));
+    }
+    if remove_player_item(g, eng, slot, old).is_none() {
+        return;
+    }
+    if let Some(p) = player_mut(g, slot) {
+        p.weapons &= !old.bit();
+    }
+    if player_ref(g, slot).is_some_and(|p| p.find_item(own).is_none()) {
+        give_pistol(g, eng, slot, team, is_vip);
     }
 }
 

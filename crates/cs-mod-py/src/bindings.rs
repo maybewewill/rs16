@@ -1978,23 +1978,7 @@ fn call_mod_method(
                     vm.runtime_err("RuntimeError", "call_fn unavailable outside active call")
                 );
             };
-            require_perm(vm, h, Permission::Rpc)?;
-            let rpc_args: Vec<RpcValue> = args[1..].iter().map(|v| pyval_to_rpc(vm, v)).collect();
-            let host_direct = {
-                let svc = h.services.lock();
-                svc.rpc.call_host_fn(&fn_name, &rpc_args)
-            };
-            let res = host_direct.or_else(|| {
-                h.rpc_dispatcher
-                    .and_then(|d| d.call_rpc(&fn_name, &rpc_args))
-            });
-            Ok(match res {
-                Some(RpcValue::Int(n)) => PyVal::Int(i64::from(n)),
-                Some(RpcValue::Float(f)) => PyVal::Float(f64::from(f)),
-                Some(RpcValue::Str(s)) => PyVal::Str(s),
-                Some(RpcValue::Bytes(b)) => PyVal::Str(String::from_utf8_lossy(&b).into_owned()),
-                None => PyVal::None,
-            })
+            live::call_fn(vm, &fn_name, &args[1..], h)
         }
         "emit_event" => {
             let ev_name = args.first().map(|v| vm.val_to_str(v)).ok_or_else(|| {
@@ -4245,6 +4229,38 @@ pub fn build_hook_event(
                 PyVal::Int(i64::from(ev.i32_args[2])),
             );
         }
+        HookId::EntityTakeDamage => {
+            for (at, name) in ["entity", "inflictor", "attacker"].into_iter().enumerate() {
+                let entity = match ev.i32_args[at] {
+                    0 => PyVal::None,
+                    index => make_entity(vm, index)?,
+                };
+                fields.insert(name.to_string(), entity);
+            }
+            let bits = PyVal::Int(i64::from(ev.i32_args[3]));
+            fields.insert("damage_bits".to_string(), bits);
+            fields.insert("takes_damage".to_string(), PyVal::Bool(ev.i32_args[4] != 0));
+            let damage = PyVal::Float(f64::from(ev.f32_args[0]));
+            fields.insert("damage".to_string(), damage);
+        }
+        HookId::Bullet => {
+            fields.insert("shooter".to_string(), make_entity(vm, ev.i32_args[0])?);
+            let hit = match ev.i32_args[1] {
+                0 => PyVal::None,
+                index => make_entity(vm, index)?,
+            };
+            fields.insert("entity".to_string(), hit);
+            for (at, name) in [(2, "weapon_id"), (3, "hitgroup")] {
+                let value = PyVal::Int(i64::from(ev.i32_args[at]));
+                fields.insert(name.to_string(), value);
+            }
+            let number = |at| ev.f32_arg(at).unwrap_or(0.0);
+            fields.insert("damage".to_string(), PyVal::Float(f64::from(number(0))));
+            for (at, name) in [(1, "start"), (4, "end"), (7, "normal")] {
+                let place = py_vec3([number(at), number(at + 1), number(at + 2)]);
+                fields.insert(name.to_string(), place);
+            }
+        }
         HookId::ClientAuthorized => {
             fields.insert("slot".to_string(), PyVal::Int(i64::from(ev.i32_args[0])));
             fields.insert("player".to_string(), make_player(vm, ev.i32_args[0])?);
@@ -4447,7 +4463,11 @@ pub fn build_hook_event(
     })))
 }
 
-fn require_perm(vm: &PyVm, host: &HostBridge<'_>, perm: Permission) -> Result<(), PyError> {
+pub(crate) fn require_perm(
+    vm: &PyVm,
+    host: &HostBridge<'_>,
+    perm: Permission,
+) -> Result<(), PyError> {
     if host.has_perm(perm) {
         Ok(())
     } else {
@@ -4650,13 +4670,12 @@ fn extract_rgba(vm: &PyVm, val: &PyVal) -> Result<[u8; 4], PyError> {
     ])
 }
 
-fn pyval_to_rpc(vm: &PyVm, val: &PyVal) -> RpcValue {
-    match val {
-        PyVal::Int(n) => RpcValue::Int(*n as i32),
-        PyVal::Bool(b) => RpcValue::Int(i32::from(*b)),
-        PyVal::Float(f) => RpcValue::Float(*f as f32),
-        PyVal::Str(s) => RpcValue::Str(s.clone()),
-        other => RpcValue::Str(vm.val_to_str(other)),
+pub(crate) fn py_of_rpc(value: RpcValue) -> PyVal {
+    match value {
+        RpcValue::Int(n) => PyVal::Int(n.into()),
+        RpcValue::Float(f) => PyVal::Float(f.into()),
+        RpcValue::Str(s) => PyVal::Str(s),
+        RpcValue::Bytes(b) => PyVal::Str(String::from_utf8_lossy(&b).into_owned()),
     }
 }
 

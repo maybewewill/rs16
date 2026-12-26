@@ -9,7 +9,10 @@ use crate::vm::{HostBridge, PyVm};
 
 pub(super) const TOPIC: Topic = Topic {
     module: &[Method("bomb", "bomb", &[], from_live)],
-    player: &[Method("weapon", "player_weapon", &["id"], weapon)],
+    player: &[
+        Method("weapon", "player_weapon", &["id"], weapon),
+        Method("hold_fire", "player_hold_fire", &["seconds"], from_live),
+    ],
     entity: &[
         Method("explode_time", "c4_explode_time", &[], from_live),
         Method(

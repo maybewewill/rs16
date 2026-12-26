@@ -44,7 +44,10 @@ pub use call::Reply;
 pub use camera::Camera;
 pub use cvars::{Cvar, CvarInfo};
 pub use data::PlayerData;
-pub use entities::{Entity, Ignore, Trace, set_entities, trace_hull, trace_line, trace_lines};
+pub use entities::{
+    Entity, Ignore, Trace, contents_at, redirect_bullet, set_entities, trace_hull, trace_line,
+    trace_lines,
+};
 pub use huds::Hud;
 pub use looking::{CallTime, call_times, trace_texture};
 pub use messages::Message;

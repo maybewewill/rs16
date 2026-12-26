@@ -1,6 +1,7 @@
 //! A server on an empty map with plugins and bots, and what it writes into its log.
 #![allow(dead_code)] // Each test program uses a part of it.
 
+pub mod hand;
 pub mod wasm;
 
 use std::sync::{Arc, Mutex};
@@ -74,6 +75,10 @@ impl Bench {
     }
 
     pub fn on(map: ServerMap, game: CsGame, host: ServerModHost) -> Self {
+        // `SHOW_LOG=1 cargo test ... -- --nocapture NAME` prints what the server writes.
+        if std::env::var_os("SHOW_LOG").is_some() {
+            let _ = tracing::subscriber::set_global_default(Lines(Default::default()));
+        }
         let mut cvars = CVarRegistry::new_with_defaults();
         cvars.set("mp_freezetime", "0");
         let server = Server::new(
@@ -95,9 +100,14 @@ impl Bench {
 
     pub fn run(&mut self, seconds: f64) {
         for _ in 0..(seconds * 100.0).round() as u32 {
-            self.now += 0.01;
-            self.server.frame(&mut self.hub, self.now);
+            self.frame(0.01);
         }
+    }
+
+    /// One frame of the server that takes this long.
+    pub fn frame(&mut self, seconds: f64) {
+        self.now += seconds;
+        self.server.frame(&mut self.hub, self.now);
     }
 
     /// The same map again, as `changelevel` does it.
@@ -151,6 +161,9 @@ impl Subscriber for Lines {
     fn record_follows_from(&self, _: &Id, _: &Id) {}
     fn event(&self, event: &Event<'_>) {
         event.record(&mut Text(Arc::clone(&self.0)));
+        if std::env::var_os("SHOW_LOG").is_some() {
+            println!("log: {}", self.0.lock().unwrap().last().unwrap());
+        }
     }
     fn enter(&self, _: &Id) {}
     fn exit(&self, _: &Id) {}

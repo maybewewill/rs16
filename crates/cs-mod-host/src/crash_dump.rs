@@ -2376,7 +2376,11 @@ fn event_to_json(ev: &ActiveEvent) -> JsonValue {
     );
     obj.insert(
         "f32_args".into(),
-        JsonValue::Array(ev.f32_args.iter().map(|&f| JsonValue::f32_val(f)).collect()),
+        JsonValue::Array(
+            (ev.f32_args.iter().chain(&ev.more_f32))
+                .map(|&f| JsonValue::f32_val(f))
+                .collect(),
+        ),
     );
     obj.insert(
         "str_args".into(),
@@ -2406,6 +2410,8 @@ fn event_from_json(val: &JsonValue) -> Result<ActiveEvent, String> {
         for (dst, src) in ev.f32_args.iter_mut().zip(arr.iter()) {
             *dst = src.as_f64().map(|f| f as f32).unwrap_or(0.0);
         }
+        let more = arr.iter().skip(ev.f32_args.len());
+        ev.more_f32 = more.map(|x| x.as_f64().unwrap_or(0.0) as f32).collect();
     }
     if let Some(arr) = obj.get("str_args").and_then(JsonValue::as_array) {
         for (dst, src) in ev.str_args.iter_mut().zip(arr.iter()) {
@@ -3237,6 +3243,7 @@ mod tests {
                     String::new(),
                 ],
                 payload: vec![0xDE, 0xAD, 0xBE, 0xEF],
+                more_f32: vec![1.5, -20.25],
             },
             snapshot: EngineSnapshot {
                 time_secs: 123.45,

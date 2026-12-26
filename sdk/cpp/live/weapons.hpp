@@ -45,6 +45,11 @@ private:
     }
 };
 
+/// The weapon in the hands does nothing for so long.
+inline bool hold_fire(Player p, float seconds) {
+    return live::Answer("player_hold_fire", live::Args().entity(p.slot + 1).number(seconds)).ok;
+}
+
 /// The planted bomb and what is asked about it: `PlantedBomb::find().explode_time()`.
 struct PlantedBomb {
     /// The handle of the entity; 0 for none.

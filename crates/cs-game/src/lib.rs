@@ -31,6 +31,7 @@ pub mod fullpack;
 pub mod gibs;
 pub mod grenade;
 mod hint;
+pub mod hit_hooks;
 pub mod hl_items;
 pub mod hostage;
 pub mod hostage_localnav;
@@ -202,6 +203,8 @@ pub struct GameState {
     pub(crate) voice: voice::VoiceMgr,
     /// Optional ABI v2 ReAPI hook receiver installed by a mod host (`None` in vanilla).
     pub(crate) hook_sink: Option<Box<dyn mod_hooks::CsHookSink>>,
+    /// While a plugin is asked about a bullet: where it sends it.
+    pub(crate) bullet_turn: Option<Option<(Vec3, Vec3)>>,
     /// The values of the function whose hooks run now.
     pub call: mod_hooks::CallValues,
     /// Declarative custom weapons registered by mods and per-player active weapon bindings.
@@ -322,6 +325,7 @@ impl GameState {
             kz: boxed_kz_state(),
             voice: voice::VoiceMgr::default(),
             hook_sink: None,
+            bullet_turn: None,
             call: mod_hooks::CallValues::default(),
             custom_weapons: mod_hooks::CustomWeaponRegistry::default(),
             vehicle_drivers: std::collections::HashMap::new(),

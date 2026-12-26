@@ -1,0 +1,12 @@
+[mod]
+id = "portals"
+name = "Two portals on the walls that everything goes through"
+version = "1.0.0"
+api_version = 2
+side = "server"
+entry_server = "main.py"
+assets = [
+    "models/portals/portal_blue.mdl",
+    "models/portals/portal_orange.mdl",
+]
+permissions = ["entities", "weapons", "rpc", "traces", "messages", "raw_messages", "commands", "admins", "cvars", "sound", "vfx"]

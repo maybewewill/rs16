@@ -35,6 +35,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Commander,** a plugin that comes with the server: `/commander`, and a player leads the bots of the team from above, as in a strategy game. See [the showpieces](docs/SHOWPIECES.md).
 - `trace_lines` and `set_entities` for plugins: many traces, or the same fields of many entities, with one call, two to ten times as fast as one after another. Every other live call of a plugin in Rust is faster, too, and a server built without link time optimization no longer ends when a plugin has a long loop.
 - The log names a call of a plugin that took more than 100 ms, once a minute for each plugin: `[shop] timer pay took 312 ms`.
+- Python plugins call the functions of other plugins by name: `physics = Plugin("physics")`, then `physics.box((0, 0, 100), 32)`. New are also `mod.contents_at` (water, sky and walls at many places at once), `entity.tie()` for entities that go when their plugin goes, and `player.hold_fire(seconds)`.
+- Two hooks for plugins: `bullet`, for every bullet and pellet before it hits, with `redirect_bullet` to let it go on from another place, and `entity_take_damage`, for everything that is hurt and is no player, and for crates that only feel a blast.
+- **Rigid bodies for plugins**, as a module that is switched off: `physics` (`mods/show/physics`) makes crates, barrels, planks and dominoes fall, tumble, pile up, swim and fly, pushed by players, bullets and grenades, in the original client, too. `mods/show/crates.py` builds with them: `/tower 60`, `/dominoes`, `/boom`. See `docs/physics-and-portals.md`.
+- A gravity gun (`mods/show/gravity_gun.py`, switched off): `/gravity`, then pull, carry and throw crates, grenades and dropped weapons.
+- Portals (`mods/show/portals`, switched off): `/portal`, then a blue and an orange hole on walls, floors and ceilings. Players, bots, bullets, grenades, dropped weapons and crates go in at one and out at the other, with their speed.
+- `entity.goes_back()` for plugins: an entity that a plugin made goes back in time with the game (`Rewind`), too. The crates of `physics` do: `/rewind 6` after a blast, and the tower stands again.
 - What plugins store is put into its files by the thread that writes them, so that a large file no longer holds up a frame.
 - **A check for maps**: `cargo xtask map-check FILE|FOLDER...` loads each map in a process of its own, starts a server on it, lets bots of both teams play for half a minute and says in plain sentences what is wrong: missing textures, models, sounds and sky, entities nobody knows, too few places to start, light that is missing, and limits past which an original client cannot join.
 
@@ -55,8 +61,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- **Every rcon command is answered, also one that prints nothing**, so tools no longer wait for it in vain. As in the original a packet is one command: what stands behind a `;` belongs to it. `rcon` without a password is told `Bad rcon_password.`, and long answers break between two lines.
+- A server built without Python started not at all with a plugin folder that has a Python package in it. It leaves those plugins out and says so.
 - Timers of a plugin that is loaded, reloaded or started again in the middle of a map count from then. All of them were due in the next frame: "in 60 seconds" happened at once.
 - A player can drive a `func_tracktrain`, as in the original: the use key at the controls takes and leaves them, forward and back change the speed by a quarter, with the gear on the screen. Nothing happened before.
+- A timer of a plugin that comes again and again goes on after a change of the map. Before, it was silent until the new map was as old as the old one had been.
+- A function that a Python plugin offers to others gets every argument of the call, not only the first number and the first text.
 
 ## [2.0.0] - 2026-12-25
 

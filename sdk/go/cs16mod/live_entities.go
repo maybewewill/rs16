@@ -93,6 +93,18 @@ func (e Entity) Remove() error {
 	return err
 }
 
+// Tie lets the entity go when the plugin goes: when it is unloaded, loaded anew or stopped by an error.
+func (e Entity) Tie() error {
+	_, err := Live("ent_tie", e)
+	return err
+}
+
+// GoesBack lets the entity go back in time with the game (Rewind). What a plugin made stays as it is without this.
+func (e Entity) GoesBack() error {
+	_, err := Live("ent_goes_back", e)
+	return err
+}
+
 // What a trace goes through.
 const (
 	IgnoreNothing  int32 = 0
@@ -143,6 +155,29 @@ func TraceLines(lines []Line, ignore int32, skip Entity) ([]Trace, error) {
 		out = append(out, t)
 	}
 	return out, err
+}
+
+// ContentsAt says what is in each of these places, as the numbers CONTENTS_*: -1 is air, -2 solid, -3
+// water.
+func ContentsAt(places []Vec3) ([]int32, error) {
+	in := make([]any, len(places))
+	for i, place := range places {
+		in[i] = place
+	}
+	all, err := liveAs[[]any]("contents_at", in)
+	out := make([]int32, len(all))
+	for i, kind := range all {
+		number, _ := kind.(int64)
+		out[i] = int32(number)
+	}
+	return out, err
+}
+
+// RedirectBullet lets the bullet of the hook HookBullet go on from another place instead of hitting,
+// with the distance it has left. The hook comes again for what it hits there, 8 times at most.
+func RedirectBullet(start, direction Vec3) error {
+	_, err := Live("redirect_bullet", start, direction)
+	return err
 }
 
 func traceOf(all []any, err error) (Trace, error) {

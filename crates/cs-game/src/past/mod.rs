@@ -106,6 +106,7 @@ pub(crate) fn save(g: &GameState) -> Saved {
         plugin_texts: _,
         // Only set during a purchase or a call of a hook.
         call: _,
+        bullet_turn: _,
         quick_buying: _,
         shield_refused: _,
         // [`hud`] has taken those away that are not dead any more.

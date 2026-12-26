@@ -47,6 +47,55 @@ fn the_game_goes_back_and_the_tasks_go_on() {
     assert_eq!(words[0], "None True True None True None 1234 True True 2.0");
 }
 
+const OWN: &str = r#"
+from cs16 import Rewind
+past = Rewind(seconds=10)
+lamps = []
+
+@mod.timer(1.5, repeat=False)
+def start():
+    for name in ("moved", "gone", "stays"):
+        lamp = mod.create_entity("info_target")
+        lamp.targetname, lamp.origin = name, (1.0, 0.0, 0.0)
+        lamp.tie()
+        if name != "stays":
+            lamp.goes_back()
+        lamps.append(lamp)
+
+@mod.timer(4.0, repeat=False)
+def change():
+    lamps[0].origin = lamps[2].origin = (2.0, 0.0, 0.0)
+    lamps[1].remove()
+
+@mod.timer(4.5, repeat=False)
+def back():
+    note(f"{lamps[1].valid} {past.back(1.5, speed=4) is not None}")
+
+@mod.hook("rewound", phase="post")
+def there(ev):
+    note(" ".join(str(lamp.origin[0]) for lamp in lamps))
+    note(lamps[1].maker())
+"#;
+
+/// What a plugin made goes back when it is asked to, and is there again when it was removed.
+#[test]
+fn an_entity_of_a_plugin_goes_back_with_the_game() {
+    let mut b = Bench::new(&[("own", &bench::plugin("own", OWN))]);
+    b.add_bots(1);
+    b.run(6.0);
+    assert_eq!(
+        b.stored("own", "said").unwrap(),
+        "False True 1.0 1.0 2.0 own "
+    );
+    b.server.game_mut().host.unload_mod("own");
+    b.run(0.1);
+    let mut all = b.server.edicts().iter_live();
+    assert!(
+        all.all(|(_, e)| e.vars.targetname.is_empty()),
+        "is still tied"
+    );
+}
+
 const HEARD: &str = r#"
 @mod.hook("rewound", phase="post")
 def heard(ev):

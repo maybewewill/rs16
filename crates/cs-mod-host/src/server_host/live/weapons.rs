@@ -103,6 +103,14 @@ pub(super) const FUNCTIONS: &[Function] = &[
         c.with_hooks(|_, h| h.set_weapon_burst(slot, id, on));
         c.changed_weapon(slot)
     }),
+    weapon_fn!("player_hold_fire", "player.hold_fire", |c| {
+        let slot = c.known_player(0)?;
+        // The client gets this time, too, and does not foresee a shot in it.
+        let time = c.float(1)?.clamp(0.0, 60.0).to_bits() as i32;
+        let ent = u16::from(slot) + 1;
+        c.with_hooks(|eng, h| h.set_ent_data(ent, eng, "m_flNextAttack", 0, time));
+        c.changed_weapon(slot)
+    }),
     weapon_fn!("c4_set_explode_time", "bomb.explode_time", |c| {
         let id = c.c4(0)?;
         let time = c.float(1)?;

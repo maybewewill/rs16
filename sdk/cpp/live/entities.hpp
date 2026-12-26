@@ -47,6 +47,10 @@ struct Entity {
     /// Lets the game start the entity; false if it did not want to live.
     bool spawn() const { return live::Answer("ent_spawn", args()).integer() != 0; }
     bool remove() const { return live::Answer("ent_remove", args()).ok; }
+    /// It goes when the plugin goes: when that is unloaded, loaded anew or stopped by an error.
+    bool tie() const { return live::Answer("ent_tie", args()).ok; }
+    /// It goes back in time with the game (`Rewind`). What a plugin made stays as it is without this.
+    bool goes_back() const { return live::Answer("ent_goes_back", args()).ok; }
 };
 
 /// Calls `each(Entity)` for every entity of a class.
@@ -133,6 +137,14 @@ inline Trace trace_line(Vec3 start, Vec3 end, Ignore ignore = Ignore::Nothing, E
     return Trace(answer);
 }
 
+/// In the hook `Bullet`: the bullet does not hit, it goes on from another place in this direction with
+/// the distance it has left. The hook comes again for what it hits there, 8 times at most.
+inline bool redirect_bullet(Vec3 start, Vec3 direction) {
+    live::Args args;
+    args.vec3(start).vec3(direction);
+    return live::Answer("redirect_bullet", args).ok;
+}
+
 struct Line {
     Vec3 start;
     Vec3 end;
@@ -159,6 +171,14 @@ bool trace_lines(const Line *lines, uint32_t count, Ignore ignore, Entity skip, 
         }
     }
     return true;
+}
+
+/// What is at a place, as a number `CONTENTS_*`: -1 is air, -2 solid, -3 water; 0 for a wrong place.
+inline int32_t contents_at(Vec3 place) {
+    live::Args args;
+    args.list(1).vec3(place);
+    live::Answer all("contents_at", args);
+    return all.list() == 1 ? static_cast<int32_t>(all.integer()) : 0;
 }
 
 /// The same with a box: hull 0 is a point, 1 a standing player, 2 a large monster, 3 a crouched

@@ -29,6 +29,7 @@ mod modes;
 mod past;
 mod places;
 mod player_class;
+mod plugins;
 mod props;
 pub(crate) mod round;
 mod shop;
@@ -44,6 +45,7 @@ pub(crate) use fields::fields;
 pub(crate) use made::{
     classes, decorate, get_attr, get_item, has_method, make, run_made, set_attr,
 };
+pub(crate) use plugins::call_fn;
 
 const TOPICS: &[&Topic] = &[
     &bots::TOPIC,
@@ -64,6 +66,7 @@ const TOPICS: &[&Topic] = &[
     &player_class::TOPIC,
     &props::TOPIC,
     &places::TOPIC,
+    &plugins::TOPIC,
     &round::TOPIC,
     &shop::TOPIC,
     &skins::TOPIC,

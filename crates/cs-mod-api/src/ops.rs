@@ -467,6 +467,18 @@ pub enum RpcValue {
     Bytes(Vec<u8>),
 }
 
+impl RpcValue {
+    /// As a value of a live call; bytes have none.
+    pub fn to_live(&self) -> Option<crate::LiveValue> {
+        match self {
+            Self::Int(x) => Some((*x).into()),
+            Self::Float(x) => Some((*x).into()),
+            Self::Str(x) => Some(x.as_str().into()),
+            Self::Bytes(_) => None,
+        }
+    }
+}
+
 /// Request to export a named RPC function from a plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpcExportSpec {

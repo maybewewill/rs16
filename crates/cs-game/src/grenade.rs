@@ -49,6 +49,7 @@
 use cs_engine::collision::CONTENTS_WATER;
 use cs_engine::consts::{FL_ONGROUND, MOVETYPE_BOUNCE, MOVETYPE_TOSS, SOLID_BBOX, SOLID_NOT};
 use cs_engine::{EdictId, EngineApi, EntTrace, MoveFilter, MsgDest};
+use cs_mod_api::HookId;
 use cs_pm::pm::math::angle_vectors;
 use cs_proto48::bitbuf::MsgWriter;
 use cs_proto48::messages::SND_FL_STOP;
@@ -61,6 +62,7 @@ use crate::amxx_members::axis;
 use crate::bullets::{decal_trace, random_float};
 use crate::chat::{HUD_PRINTCENTER, client_print};
 use crate::entity::{FCAP_CONTINUOUS_USE, GameEntity, UseType, attach, use_entity, util_remove};
+use crate::hit_hooks;
 use crate::observer::{FADETOBLACK_STAY, FFADE_IN, screen_fade_color};
 use crate::player::{
     ATTN_NORM, CHAN_ITEM, CHAN_VOICE, DEAD_NO, EF_NODRAW, PITCH_NORM, Team, dmg, player_slot,
@@ -1965,12 +1967,14 @@ pub(crate) fn radius_damage(
     // In case grenade is lying on the ground.
     let src = Vec3::new(src.x, src.y, src.z + 1.0);
     let attacker = attacker.or(inflictor);
+    let told = hit_hooks::listens(g, HookId::EntityTakeDamage);
     // Iterate on all entities in the vicinity.
     for entity in eng.entities_in_sphere(src, radius) {
         let slot = player_slot(g, eng, entity);
         let takes_damage = match slot {
             Some(s) => g.players[s].as_ref().is_some_and(|p| p.takes_damage),
-            None => crate::entity::entity_takes_damage(eng, entity),
+            // Plugins hear of the others too.
+            None => told || crate::entity::entity_takes_damage(eng, entity),
         };
         if !takes_damage {
             continue;
@@ -2003,9 +2007,10 @@ pub(crate) fn radius_damage(
                     bits,
                 );
             }
-            None => {
+            None if crate::entity::entity_takes_damage(eng, entity) => {
                 crate::entity::take_damage_of(g, eng, entity, inflictor, attacker, adjusted, bits);
             }
+            None => hit_hooks::unhurt(g, eng, entity, inflictor, attacker, adjusted, bits),
         }
     }
 }
@@ -2035,11 +2040,13 @@ pub fn radius_damage2(
     // In case grenade is lying on the ground.
     let src = Vec3::new(src.x, src.y, src.z + 1.0);
     let attacker = attacker.or(inflictor);
+    let told = hit_hooks::listens(g, HookId::EntityTakeDamage);
     for entity in eng.entities_in_sphere(src, radius) {
         let slot = player_slot(g, eng, entity);
         let takes_damage = match slot {
             Some(s) => g.players[s].as_ref().is_some_and(|p| p.takes_damage),
-            None => crate::entity::entity_takes_damage(eng, entity),
+            // Plugins hear of the others too.
+            None => told || crate::entity::entity_takes_damage(eng, entity),
         };
         if !takes_damage {
             continue;
@@ -2065,6 +2072,10 @@ pub fn radius_damage2(
             let mut adjusted = damage - (src - origin).length() * falloff;
             // `< 0` gives 0, `> 75` gives 75 (a NaN passes both tests, as it does `clamp`).
             adjusted = adjusted.clamp(0.0, 75.0);
+            if slot.is_none() && !crate::entity::entity_takes_damage(eng, entity) {
+                hit_hooks::unhurt(g, eng, entity, inflictor, attacker, adjusted, bits);
+                continue;
+            }
             if tr.trace.fraction == 1.0 {
                 crate::entity::take_damage_of(g, eng, entity, inflictor, attacker, adjusted, bits);
             } else {

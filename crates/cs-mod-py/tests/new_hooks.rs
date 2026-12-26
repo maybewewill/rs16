@@ -239,3 +239,76 @@ fn a_hook_that_never_comes_is_named_in_the_log() {
     let told: Vec<_> = lines.iter().filter(|l| l.contains("never calls")).collect();
     assert_eq!(told.len(), 2, "{lines:#?}");
 }
+
+const BLAST: &str = r#"
+made = []
+
+@mod.timer(1.0, repeat=False)
+def blast():
+    lamp = mod.create_entity("info_target")
+    lamp.origin = (900.0, 900.0, 900.0)
+    lamp.set_size((-8, -8, -8), (8, 8, 8))
+    lamp.solid = 2
+    bomb = mod.create_entity("env_explosion")
+    bomb.origin = (940.0, 900.0, 900.0)
+    bomb.key_value("iMagnitude", "100")
+    bomb.targetname = "bomb"
+    bomb.spawn()
+    made.append(lamp)
+    fuse = mod.create_entity("trigger_auto")
+    fuse.key_value("target", "bomb")
+    fuse.spawn()
+
+@mod.hook("entity_take_damage", 0)
+def hurt(e):
+    if made and e.entity == made[0]:
+        note(f"{e.takes_damage}:{0 < e.damage < 100}:{e.damage_bits & 64}:{e.inflictor.classname}")
+"#;
+
+#[test]
+fn a_blast_tells_of_an_entity_that_takes_no_damage() {
+    let said = &said(&[("blast", BLAST)], 1, 1.5)[0];
+    assert_eq!(said, "False:True:64:env_explosion");
+}
+
+/// Bots shoot at each other; every bullet that hits one is sent up into the sky.
+const PORTAL: &str = r#"
+@mod.hook("bullet", 0)
+def hit(e):
+    if e.entity is None or e.start[2] > 2000:
+        return
+    first = "said" not in mod.storage
+    mod.redirect_bullet((e.end[0], e.end[1], 3000.0), (0.0, 0.0, 1.0))
+    if first:
+        flown = sum((b - a) ** 2 for a, b in zip(e.start, e.end)) ** 0.5
+        gun = e.shooter.origin
+        near = abs(gun[0] - e.start[0]) + abs(gun[1] - e.start[1])
+        size = sum(n * n for n in e.normal)
+        note(f"{e.shooter.classname}:{e.entity.classname}:{e.weapon_id > 0}:{e.damage > 0}")
+        note(f"{flown > 0}:{near < 1}:{0.99 < size < 1.01}")
+
+@mod.hook("player_take_damage", 1)
+def hurt(e):
+    if e.damage_bits & 2:
+        note("hurt")
+
+@mod.timer(1.0, repeat=False)
+def late():
+    try:
+        mod.redirect_bullet((0.0, 0.0, 0.0), (1.0, 0.0, 0.0))
+    except RuntimeError as wrong:
+        mod.storage.set("late", str(wrong))
+"#;
+
+#[test]
+fn a_bullet_is_told_and_sent_elsewhere() {
+    let source = plugin("portal", PORTAL).replace("\"entities\",", "\"entities\", \"weapons\",");
+    let mut b = Bench::with_host(host_with(&[("portal", &source)]));
+    b.add_bots(6);
+    b.run(20.0);
+    assert!(b.active("portal"));
+    let said = b.stored("portal", "said").unwrap_or_default();
+    assert_eq!(said.trim(), "player:player:True:True True:True:True");
+    let late = b.stored("portal", "late").unwrap_or_default();
+    assert!(late.contains("only in the hook"), "{late}");
+}
