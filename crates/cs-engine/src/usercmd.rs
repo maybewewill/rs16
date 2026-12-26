@@ -306,13 +306,29 @@ impl<G: GameDll> Server<G> {
         if !self.clients[index].state.is_in_game() {
             return;
         }
+        if let Some(newest) = cmds_newest_first.first() {
+            self.watch_buttons(slot, newest.buttons);
+        }
+        // While everybody watches the game go back no command does anything.
+        if self.outbox.past.is_going_back() && !self.outbox.past.flies_free(slot) {
+            let client = &mut self.clients[index];
+            let finite = cmds_newest_first.iter().find(|c| usercmd_is_finite(c));
+            if let Some(newest) = finite {
+                client.last_cmd = newest.clone();
+            }
+            client
+                .frames
+                .trim_ping(client.chan.incoming_acknowledged, 0.0);
+            client.bad_moves = 0;
+            return;
+        }
         // `SV_ParseMove` (ReHLDS `sv_user.cpp`, read 2026-11-22; hw.dll build 10210
         // `0x1021B249`): a frozen player, and every player while the server is paused
         // (`g_psv.paused`), gets no movement. `SV_ClearMoveCmds` strips the new commands (not
         // the backups) and keeps the view where it is, and `net_drop = 0` replays nothing, so
         // nobody walks, shoots, plants or defuses while paused. (The singleplayer console of
         // the same condition does not exist here.)
-        let paused = self.paused;
+        let paused = self.paused || self.outbox.past.is_watching(index);
         let frozen = self
             .edicts
             .get(self.edicts.client(slot))
@@ -336,7 +352,7 @@ impl<G: GameDll> Server<G> {
             if frozen.is_none() && newest.viewangles.is_finite() {
                 v.v_angle = newest.viewangles;
             }
-            v.button = i32::from(newest.buttons);
+            v.button = i32::from(newest.buttons & !self.outbox.hands.mask(slot));
         }
         let seeded = select_cmds_with_seeds(
             cmds_newest_first,
@@ -425,6 +441,9 @@ impl<G: GameDll> Server<G> {
     /// `EngineApi::frametime` of the call; then `SV_ProcessImpacts`, see
     /// [`finish_player_cmd`](Self::finish_player_cmd), then the game's `post_usercmd`.
     fn run_player_cmd(&mut self, slot: u8, step: &GoldSrcUserCmd, random_seed: u32, time: f64) {
+        let left = self.outbox.hands.take(slot, step);
+        let step = left.as_ref().unwrap_or(step);
+        self.clients[usize::from(slot)].moved(step.msec, time);
         let host_frametime = std::mem::replace(&mut self.frametime, f64::from(step.msec) * 0.001);
         // Touches reported outside a command are not this command's.
         self.world.player_impacts.clear();

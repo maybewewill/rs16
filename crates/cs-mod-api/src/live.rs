@@ -24,35 +24,35 @@ impl LiveValue {
     /// One tag byte, then the value, little endian: 0 nothing, 1 `i64`, 2 `f32`, 3 text (`u32`
     /// length, UTF-8), 4 three `f32`, 5 list (`u32` count, values), 6 entity (`i64`).
     pub fn encode(&self, out: &mut Vec<u8>) {
+        // In one go: the interpreter of the plugins pays for each step.
+        fn put<const N: usize>(out: &mut Vec<u8>, tag: u8, value: [u8; N]) {
+            out.push(tag);
+            out.extend_from_slice(&value);
+        }
         match self {
             Self::None => out.push(0),
-            Self::Int(x) => {
-                out.push(1);
-                out.extend(x.to_le_bytes());
-            }
-            Self::Float(x) => {
-                out.push(2);
-                out.extend(x.to_le_bytes());
-            }
+            Self::Int(x) => put(out, 1, x.to_le_bytes()),
+            Self::Float(x) => put(out, 2, x.to_le_bytes()),
             Self::Text(text) => {
-                out.push(3);
-                out.extend((text.len() as u32).to_le_bytes());
-                out.extend(text.as_bytes());
+                put(out, 3, (text.len() as u32).to_le_bytes());
+                out.extend_from_slice(text.as_bytes());
             }
-            Self::Vec3(v) => {
-                out.push(4);
-                v.iter().for_each(|x| out.extend(x.to_le_bytes()));
+            Self::Vec3([x, y, z]) => {
+                let [[a, b, c, d], [e, f, g, h], [i, j, k, l]] = [x, y, z].map(|x| x.to_le_bytes());
+                put(out, 4, [a, b, c, d, e, f, g, h, i, j, k, l]);
             }
             Self::List(list) => {
-                out.push(5);
-                out.extend((list.len() as u32).to_le_bytes());
+                Self::encode_list(list.len(), out);
                 list.iter().for_each(|x| x.encode(out));
             }
-            Self::Entity(x) => {
-                out.push(6);
-                out.extend(x.to_le_bytes());
-            }
+            Self::Entity(x) => put(out, 6, x.to_le_bytes()),
         }
+    }
+
+    /// The start of a list, whose `len` values follow.
+    pub fn encode_list(len: usize, out: &mut Vec<u8>) {
+        out.push(5);
+        out.extend_from_slice(&(len as u32).to_le_bytes());
     }
 
     /// The values one after another in `bytes`; `None` when they are no values.
@@ -62,36 +62,54 @@ impl LiveValue {
             if all.len() == MAX_LIST {
                 return None;
             }
-            all.push(Self::decode(&mut bytes, 0)?);
+            all.push(Self::decode(&mut bytes)?);
         }
         Some(all)
     }
 
-    fn decode(bytes: &mut &[u8], depth: usize) -> Option<Self> {
+    /// The next value in `bytes`.
+    pub fn decode(bytes: &mut &[u8]) -> Option<Self> {
+        Self::decode_in(bytes, 0)
+    }
+
+    /// The length of the list that is next in `bytes`; its values follow.
+    pub fn decode_list(bytes: &mut &[u8]) -> Option<usize> {
+        let (head, rest) = bytes.split_first_chunk::<5>()?;
+        let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        // A value has one byte or more.
+        let ok = head[0] == 5 && len <= MAX_LIST.min(rest.len());
+        ok.then(|| *bytes = rest)?;
+        Some(len)
+    }
+
+    fn decode_in(bytes: &mut &[u8], depth: usize) -> Option<Self> {
         fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
             let (head, rest) = bytes.split_first_chunk()?;
             *bytes = rest;
             Some(*head)
         }
         let float = |bytes: &mut &[u8]| take(bytes).map(f32::from_le_bytes);
-        let len = |bytes: &mut &[u8]| take(bytes).map(|b| u32::from_le_bytes(b) as usize);
+        if bytes.first() == Some(&5) && depth < MAX_DEPTH {
+            let len = Self::decode_list(bytes)?;
+            let mut values = Vec::with_capacity(len);
+            for _ in 0..len {
+                values.push(Self::decode_in(bytes, depth + 1)?);
+            }
+            return Some(Self::List(values));
+        }
         let [tag] = take(bytes)?;
         Some(match tag {
             0 => Self::None,
             1 => Self::Int(i64::from_le_bytes(take(bytes)?)),
             2 => Self::Float(float(bytes)?),
             3 => {
-                let len = len(bytes).filter(|len| *len <= MAX_TEXT)?;
+                let len = u32::from_le_bytes(take(bytes)?) as usize;
+                let len = Some(len).filter(|len| *len <= MAX_TEXT)?;
                 let (text, rest) = bytes.split_at_checked(len)?;
                 *bytes = rest;
                 Self::Text(String::from_utf8(text.to_vec()).ok()?)
             }
             4 => Self::Vec3([float(bytes)?, float(bytes)?, float(bytes)?]),
-            5 if depth < MAX_DEPTH => {
-                let len = len(bytes).filter(|len| *len <= MAX_LIST)?;
-                let values = (0..len).map(|_| Self::decode(bytes, depth + 1));
-                Self::List(values.collect::<Option<_>>()?)
-            }
             6 => Self::Entity(i64::from_le_bytes(take(bytes)?)),
             _ => return None,
         })

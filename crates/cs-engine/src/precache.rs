@@ -371,6 +371,16 @@ impl PrecacheTables {
         index >= 1 && usize::from(index) < self.events.names.len()
     }
 
+    /// The script of the event with number `index` (`events/ak47.sc`).
+    pub(crate) fn event_name(&self, index: u16) -> Option<&str> {
+        let name = self
+            .events
+            .names
+            .get(usize::from(index))
+            .filter(|_| index >= 1);
+        name.map(|n| n.as_ref())
+    }
+
     /// The models, sounds and other files of the map, each without the empty entry 0.
     pub fn model_names(&self) -> &[String] {
         &self.models.names[1..]

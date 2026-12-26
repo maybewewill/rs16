@@ -805,12 +805,18 @@ impl<G: GameDll> Server<G> {
             self.handle_datagram(net, from, &data);
         }
         if !self.paused {
-            self.check_client_clockwindows();
-            self.run_physics();
-            // The physics pass is the frame's game work: deliver what is still queued, and start a
-            // fresh touch budget, before the updates are built.
-            self.finish_frame_touches();
-            self.sv_time += self.frametime;
+            if self.outbox.past.is_going_back() {
+                self.step_back();
+            } else {
+                self.check_client_clockwindows();
+                self.run_physics();
+                // The physics pass is the frame's game work: deliver what is still queued, and
+                // start a fresh touch budget, before the updates are built.
+                self.finish_frame_touches();
+                self.sv_time += self.frametime;
+                self.record_past();
+                self.step_watches();
+            }
         }
         self.flush_reliable_datagram();
         self.drop_timed_out_clients();
@@ -1090,6 +1096,11 @@ impl<G: GameDll> Server<G> {
         self.sv_time
     }
 
+    /// The time as the clients are told it, see `EngineApi::clock`.
+    pub fn clock(&self) -> f64 {
+        self.sv_time + self.outbox.past.shift
+    }
+
     pub fn map_name(&self) -> &str {
         &self.map.name
     }
@@ -1207,13 +1218,13 @@ impl<G: GameDll> Server<G> {
             &self.deltas,
             self.cfg.max_clients,
             &self.baselines,
-            self.sv_time,
+            self.clock(),
             None,
         );
         write_spawn_stage(
             &mut w,
             glam::Vec3::ZERO,
-            self.sv_time,
+            self.clock(),
             &userinfos,
             &self.outbox.light_styles,
         );
@@ -1234,17 +1245,21 @@ impl<G: GameDll> Server<G> {
             .iter_live()
             .filter(|(id, edict)| id.index != 0 && edict.vars.modelindex != 0)
             .take(crate::frame::MAX_PACKET_ENTITIES)
-            .map(|(id, edict)| entity_state_from_vars(id.index, &edict.vars, max_clients))
+            .map(|(id, edict)| {
+                let mut state = entity_state_from_vars(id.index, &edict.vars, max_clients);
+                self.outbox.past.to_wire(&mut state);
+                state
+            })
             .collect();
         let mut w = MsgWriter::new();
-        cs_proto48::messages::write_svc_time(&mut w, self.sv_time as f32);
+        cs_proto48::messages::write_svc_time(&mut w, self.clock() as f32);
         cs_proto48::messages::write_svc_packetentities_full_encoded(
             &mut w,
             &self.deltas,
             max_clients,
             &self.baseline_records,
             &entities,
-            self.sv_time,
+            self.clock(),
             None,
         );
         if self.replay_svc_packets.len() < 1024 {
@@ -1486,7 +1501,7 @@ impl<G: GameDll> Server<G> {
                 std::mem::replace(&mut self.outbox.replay_reliable, MsgWriter::new());
             if self.replay_capture && self.replay_svc_packets.len() < 1024 {
                 let mut pkt = MsgWriter::with_capacity(replay_bytes.len() + 8);
-                cs_proto48::messages::write_svc_time(&mut pkt, self.sv_time as f32);
+                cs_proto48::messages::write_svc_time(&mut pkt, self.clock() as f32);
                 pkt.write_bytes(replay_bytes.as_slice());
                 self.replay_svc_packets.push(pkt.into_bytes());
             }
@@ -1498,7 +1513,7 @@ impl<G: GameDll> Server<G> {
         let bytes = std::mem::replace(&mut self.outbox.reliable_all, MsgWriter::new());
         if self.replay_capture && self.replay_svc_packets.len() < 1024 {
             let mut pkt = MsgWriter::with_capacity(bytes.len() + 8);
-            cs_proto48::messages::write_svc_time(&mut pkt, self.sv_time as f32);
+            cs_proto48::messages::write_svc_time(&mut pkt, self.clock() as f32);
             pkt.write_bytes(bytes.as_slice());
             self.replay_svc_packets.push(pkt.into_bytes());
         }
@@ -1590,7 +1605,7 @@ impl<G: GameDll> Server<G> {
                 &self.deltas,
                 max_clients,
                 &baselines[..count],
-                self.sv_time,
+                self.clock(),
                 None,
             );
             w.len() <= room
@@ -2171,6 +2186,7 @@ impl<G: GameDll> Server<G> {
             }
             self.edicts.reset_client(slot);
             self.world.forget(u16::from(slot) + 1);
+            self.outbox.client_left(slot);
             self.clients[index].put_in_server = false;
             self.views[index].active = false;
         }
@@ -2245,6 +2261,7 @@ impl<G: GameDll> Server<G> {
         let mut w = MsgWriter::new();
         w.write_bytes(&self.outbox.init);
         // The game's conditional encoders run on baselines as well (`DELTA_WriteDelta`).
+        let clock = self.clock();
         let has_encoder = self.game.has_delta_encoder();
         let game = &mut self.game;
         let mut encode = |name: &str,
@@ -2259,7 +2276,7 @@ impl<G: GameDll> Server<G> {
             &self.deltas,
             self.cfg.max_clients,
             &self.baselines,
-            self.sv_time,
+            clock,
             encode,
         );
 
@@ -2305,7 +2322,7 @@ impl<G: GameDll> Server<G> {
         write_spawn_stage(
             &mut w,
             view_angles,
-            self.sv_time,
+            self.clock(),
             &userinfos,
             &self.outbox.light_styles,
         );

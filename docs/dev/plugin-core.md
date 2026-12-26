@@ -244,6 +244,9 @@ ordinary Rust call.
 So the import stores its request and stops the module with a host error; `TypedFunc::call_resumable`
 gives control back to `call_hook`, which has the engine, runs the function and resumes the module at
 the same place with the answer. wasmi 2.0.2 has this; a module notices nothing and needs no change.
+
+Compiled modules are kept by the SHA-256 of their file (`compiled.rs`) until no plugin has it any
+more. Each has a `wasmi::Engine` of its own, because an engine frees code only when it goes away.
 Two new imports are enough for all functions: `live_call(name, args) -> length or -1` and
 `live_result(ptr, cap) -> length`. After -1 `live_result` gives the text of the error. The SDKs wrap
 them into typed functions.
@@ -340,6 +343,9 @@ everywhere, so that work on two topics does not meet.
    `self.touched.entity(index)`, `.client(slot)`, `.cvars = true`, `.all = true`.
 2. `Load` is for functions that make sense while the plugin is loaded: they run when the map starts
    and give no answer. All others are an error then.
+   What plugins do for many things in one frame gets a function that takes a list (`trace_lines`,
+   `ents_set`): most of the time of a live call goes into the call itself. Each byte of the arguments
+   costs fuel, and in Rust `live_bytes` reads a long answer without a value for each item.
 3. **Python**, `crates/cs-mod-py/src/live/<topic>.rs`: `Method("name", "live_name", &["param"],
    from_live)` under `module`, `player` or `entity`, or an `Attr` of the player; the types into the
    class of the topic in `sdk/python/cs16.pyi`.
@@ -404,6 +410,12 @@ Things AMX Mod X never had. The rules are the same for all of them:
   and the server says when it will not use it again, so nothing is left over.
 - Everything is shown with what the original client has: `ShowMenu`, `TE_BEAMPOINTS`, game texts,
   `models/player/<name>/<name>.mdl`.
+
+### Orders for bots (permission `entities`): have
+
+`player.bot_go(pos)`, `bot_hold(pos)`, `bot_attack(target)`, `bot_follow(leader)`, `bot_free()`,
+`bot_buy(item)` and `player.bot_task`. The order is kept in `crates/cs-game/src/bot_orders.rs`, above
+what the bot thinks itself, and reaches its legs and where it looks, not its aim.
 
 ### Scheduler (permission `timers`)
 

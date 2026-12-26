@@ -252,11 +252,11 @@ impl HookId {
     pub fn is_called(self, phase: HookPhase) -> bool {
         match self {
             // The number is taken; the event is not told yet.
-            Self::Rewound => false,
             Self::ClientAuthorized
             | Self::ClientCvarValue
             | Self::CvarChanged
             | Self::LogEvent
+            | Self::Rewound
             | Self::TeamChange
             | Self::WeaponBoxDropped => phase == HookPhase::Post,
             Self::BuyAttempt | Self::MapKeyValues | Self::RoundEndCheck | Self::SpawnPoint => {

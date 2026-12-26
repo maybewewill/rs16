@@ -659,6 +659,16 @@ impl WorldLinks {
         self.pending_touches.extend(touches.iter().copied());
     }
 
+    /// Forgets the touches queued and not yet taken.
+    pub(crate) fn clear_touches(&mut self) {
+        self.pending_touches.clear();
+        self.player_impacts.clear();
+    }
+
+    pub(crate) fn is_linked(&self, id: EdictId) -> bool {
+        self.link_of(id.index).is_some_and(|l| l.id == id)
+    }
+
     /// [`queue_touches`](Self::queue_touches) for one trigger touch.
     pub(crate) fn queue_touch(&mut self, trigger: EdictId, other: EdictId) {
         self.queue_touches(&[PendingTouch {

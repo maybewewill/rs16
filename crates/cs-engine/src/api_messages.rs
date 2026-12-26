@@ -224,14 +224,14 @@ impl EngineApi<'_> {
     /// within one call) is skipped; the message is dropped for it and counted in
     /// `NetStats::outbox_dropped`.
     pub fn send(&mut self, dest: MsgDest, bytes: &[u8]) {
-        self.send_except(dest, bytes, None);
+        self.send_except(dest, bytes, 0);
     }
 
-    /// [`send`](Self::send), skipping the client `except` where the destination is the
-    /// unreliable queue of many (`SV_Multicast` with `MSG_FL_ONE` skips `host_client`, ReHLDS
-    /// `rehlds/engine/sv_main.cpp`, read 2026-11-22). Only `Pas` honours it; the
-    /// other destinations are not used with it.
-    fn send_except(&mut self, dest: MsgDest, bytes: &[u8], except: Option<usize>) {
+    /// [`send`](Self::send), skipping the clients `except` (bit `n` for slot `n`) where the
+    /// destination is the unreliable queue of many (`SV_Multicast` with `MSG_FL_ONE` skips
+    /// `host_client`, ReHLDS `rehlds/engine/sv_main.cpp`, read 2026-11-22). Only `Pas` honours
+    /// it; the other destinations are not used with it.
+    fn send_except(&mut self, dest: MsgDest, bytes: &[u8], except: u32) {
         if bytes.is_empty() || bytes.len() > MAX_SEND_BYTES {
             return;
         }
@@ -275,7 +275,10 @@ impl EngineApi<'_> {
                 }
                 let row = self.map.pas_row(point);
                 for slot in 0..self.clients.len() {
-                    if !self.clients[slot].state.is_in_game() || Some(slot) == except {
+                    if !self.clients[slot].state.is_in_game()
+                        || except & (1 << slot) != 0
+                        || self.outbox.past.is_watching(slot)
+                    {
                         continue;
                     }
                     let origin = self
@@ -285,7 +288,7 @@ impl EngineApi<'_> {
                     let hears = origin.is_some_and(|origin| {
                         row.is_none_or(|row| self.map.pas_row_contains(row, origin))
                     });
-                    if hears {
+                    if hears || self.outbox.unseen.hears_all(slot) {
                         self.outbox.push_unreliable(slot, bytes);
                     }
                 }
@@ -315,7 +318,7 @@ impl EngineApi<'_> {
             None
         };
         for slot in 0..self.clients.len() {
-            if !self.clients[slot].state.is_in_game() {
+            if !self.clients[slot].state.is_in_game() || self.outbox.past.is_watching(slot) {
                 continue;
             }
             let origin = self
@@ -326,7 +329,7 @@ impl EngineApi<'_> {
                 row.as_ref()
                     .is_none_or(|row| self.map.pvs_row_contains(row, origin))
             });
-            if hears {
+            if hears || self.outbox.unseen.hears_all(slot) {
                 self.outbox.push_unreliable(slot, bytes);
             }
         }
@@ -336,9 +339,9 @@ impl EngineApi<'_> {
     /// `CHAN_STATIC` and `SND_STOP` sounds in multiplayer): the reliable stream of every client
     /// with `client->active`, which `SV_WriteSpawn` sets (`sv_main.cpp`, read 2026-11-22): the
     /// same set as [`MsgDest::All`] reaches ([`ClientState::is_in_game`]).
-    fn send_reliable_to_active(&mut self, bytes: &[u8], except: Option<usize>) {
+    fn send_reliable_to_active(&mut self, bytes: &[u8], except: u32) {
         for slot in 0..self.clients.len() {
-            if self.clients[slot].state.is_in_game() && Some(slot) != except {
+            if self.clients[slot].state.is_in_game() && except & (1 << slot) == 0 {
                 self.outbox.push_reliable(slot, bytes);
             }
         }
@@ -346,9 +349,9 @@ impl EngineApi<'_> {
 
     /// The same with `reliable` clear, as on a server with one slot: straight into the clients'
     /// datagrams.
-    fn send_unreliable_to_active(&mut self, bytes: &[u8], except: Option<usize>) {
+    fn send_unreliable_to_active(&mut self, bytes: &[u8], except: u32) {
         for slot in 0..self.clients.len() {
-            if self.clients[slot].state.is_in_game() && Some(slot) != except {
+            if self.clients[slot].state.is_in_game() && except & (1 << slot) == 0 {
                 self.outbox.push_unreliable(slot, bytes);
             }
         }
@@ -621,7 +624,7 @@ impl EngineApi<'_> {
     pub(crate) fn print_to_active(&mut self, text: &str) {
         let mut w = MsgWriter::new();
         write_svc_print(&mut w, clip_text(text));
-        self.send_reliable_to_active(w.as_slice(), None);
+        self.send_reliable_to_active(w.as_slice(), 0);
     }
 
     /// Shows `text` in the middle of the screen of `slot` (`svc_centerprint`); cut and
@@ -958,19 +961,22 @@ impl EngineApi<'_> {
             flags |= SND_FL_PITCH;
         }
         let mut w = MsgWriter::new();
-        write_svc_sound(
-            &mut w,
-            &SoundMsg {
-                flags: flags as u16,
-                volume,
-                attenuation,
-                channel,
-                entity: ent.index,
-                sound_index,
-                origin,
-                pitch,
-            },
-        );
+        let sound = SoundMsg {
+            flags: flags as u16,
+            volume,
+            attenuation,
+            channel,
+            entity: ent.index,
+            sound_index,
+            origin,
+            pitch,
+        };
+        write_svc_sound(&mut w, &sound);
+        if extra_flags & SND_FL_STOP == 0 {
+            let from = (channel != CHAN_STATIC).then_some(origin);
+            self.outbox.past.note_sound(self.sv_time, from, &sound);
+        }
+        let except = self.outbox.unseen.by(ent) | except.map_or(0, |slot| 1 << slot);
         if channel != CHAN_STATIC && extra_flags & SND_FL_STOP == 0 {
             self.send_except(MsgDest::Pas(origin), w.as_slice(), except);
         } else if self.clients.len() > 1 {
@@ -986,6 +992,7 @@ impl EngineApi<'_> {
     /// bytes is dropped.
     pub fn temp_entity(&mut self, dest: MsgDest, te_type: u8, payload: &[u8]) {
         let message = [&[te_type], payload].concat();
+        self.outbox.past.note_effect(self.sv_time, dest, &message);
         self.send_engine_message(dest, svc::TEMP_ENTITY, &message);
     }
 

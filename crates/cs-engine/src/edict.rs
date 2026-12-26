@@ -240,6 +240,30 @@ pub struct EntVars {
     pub fixangle: i32,
 }
 
+impl EntVars {
+    /// Everything here that is a time of the server becomes `seconds` earlier: the clock went
+    /// back, and this entity did not.
+    pub(crate) fn go_back(&mut self, seconds: f64) {
+        // A pusher thinks by its own clock (`ltime`).
+        if self.nextthink > 0.0 && self.movetype != crate::world::consts::MOVETYPE_PUSH {
+            self.nextthink = (self.nextthink - seconds).max(0.01);
+        }
+        for time in [
+            &mut self.animtime,
+            &mut self.starttime,
+            &mut self.impacttime,
+            &mut self.air_finished,
+            &mut self.pain_finished,
+            &mut self.dmgtime,
+            &mut self.radsuit_finished,
+        ] {
+            if *time > 0.0 {
+                *time = (*time - seconds as f32).max(0.01);
+            }
+        }
+    }
+}
+
 /// One entity slot: its variables plus the game's private data.
 pub struct Edict {
     pub vars: EntVars,
@@ -267,6 +291,16 @@ struct Slot {
     live: bool,
     /// Time of the last `free`; `None` for a slot that was never freed.
     freed_at: Option<f64>,
+    /// The highest serial the slot had before it was put back to an older one
+    /// ([`EdictPool::put_back`]): no id handed out since then may resolve again.
+    highest: u32,
+}
+
+impl Slot {
+    fn next_serial(&mut self) {
+        self.highest = self.highest.max(self.serial).wrapping_add(1);
+        self.serial = self.highest;
+    }
 }
 
 /// Fixed-size pool of edicts.
@@ -289,6 +323,7 @@ impl EdictPool {
                 serial: 0,
                 live: index < fixed,
                 freed_at: None,
+                highest: 0,
             })
             .collect();
         Self { slots, max_clients }
@@ -301,7 +336,7 @@ impl EdictPool {
         let next = self
             .slots
             .iter()
-            .map(|s| s.serial)
+            .map(|s| s.serial.max(s.highest))
             .max()
             .unwrap_or(0)
             .wrapping_add(1);
@@ -361,9 +396,33 @@ impl EdictPool {
         }
         let slot = &mut self.slots[usize::from(id.index)];
         slot.edict.clear();
-        slot.serial = slot.serial.wrapping_add(1);
+        slot.next_serial();
         slot.live = false;
         slot.freed_at = Some(now);
+    }
+
+    /// The clock says `now` again: nothing was freed later than that.
+    pub(crate) fn clock_went_back(&mut self, now: f64) {
+        for freed in self.slots.iter_mut().filter_map(|s| s.freed_at.as_mut()) {
+            *freed = freed.min(now);
+        }
+    }
+
+    /// Makes the edict of `id` again what it was: alive, with the same id, `vars` and `private`.
+    /// What holds its slot now is gone. Ignores an index outside of the pool.
+    pub(crate) fn put_back(
+        &mut self,
+        id: EdictId,
+        vars: EntVars,
+        private: Option<Box<dyn Any + Send>>,
+    ) {
+        if let Some(slot) = self.slots.get_mut(usize::from(id.index)) {
+            slot.highest = slot.highest.max(slot.serial);
+            slot.serial = id.serial;
+            slot.live = true;
+            slot.freed_at = None;
+            slot.edict = Edict { vars, private };
+        }
     }
 
     /// Clears player slot `slot` and changes its serial; the slot stays live.
@@ -374,7 +433,7 @@ impl EdictPool {
         }
         let slot = &mut self.slots[usize::from(slot) + 1];
         slot.edict.clear();
-        slot.serial = slot.serial.wrapping_add(1);
+        slot.next_serial();
     }
 
     pub fn get(&self, id: EdictId) -> Option<&Edict> {

@@ -79,6 +79,61 @@ fn texts_tell_the_kill_and_the_best() {
 }
 
 #[test]
+fn a_key_throws_the_player_forwards() {
+    let mut b = Bench::new(&["mods/examples/buttons.py"]);
+    let who = b.join("Admin", 1, false);
+    b.join("Other", 2, false);
+    b.run(4.0);
+    // The map of the test has no floor: everybody falls, but for the moment of the dash.
+    let flies_up = |b: &mut Bench| {
+        b.players[who].buttons = 32;
+        b.run(0.02);
+        b.players[who].buttons = 0;
+        b.run(0.15);
+        b.players[who].probe.client_data().unwrap().velocity.z > 0.0
+    };
+    assert!(!flies_up(&mut b));
+    b.send(who, "say /dash");
+    assert!(flies_up(&mut b));
+    b.run(0.8);
+    assert!(!flies_up(&mut b), "it takes two seconds");
+    b.run(1.5);
+    assert!(flies_up(&mut b));
+    b.send(who, "say /dash");
+    b.run(3.0);
+    assert!(!flies_up(&mut b));
+    b.finish();
+}
+
+#[test]
+fn a_player_hides_the_own_team() {
+    let mut b = Bench::new(&["mods/examples/hidden.py"]);
+    let who = b.join("Admin", 1, false);
+    let friend = b.join("Friend", 1, false);
+    let foe = b.join("Foe", 2, false);
+    b.run(5.0);
+    let sees = |b: &Bench, other: usize| {
+        let slot = b.players[other].probe.player_slot().unwrap();
+        let all = b.players[who].probe.entities();
+        all.contains_key(&(u16::from(slot) + 1))
+    };
+    assert!(sees(&b, friend) && sees(&b, foe));
+    b.expect(who, "say /hide", "chat", "Your team is hidden");
+    b.run(0.1);
+    assert!(!sees(&b, friend) && sees(&b, foe));
+    // Somebody else comes into the team.
+    b.leave(friend);
+    let new = b.join("New", 1, false);
+    let _ = b.server.console_command("sv_restart 1");
+    b.run(3.0);
+    assert!(!sees(&b, new) && sees(&b, foe));
+    b.expect(who, "say /hide", "chat", "You see everybody");
+    b.run(0.1);
+    assert!(sees(&b, new) && sees(&b, foe));
+    b.finish();
+}
+
+#[test]
 fn player_data_counts_points() {
     let mut b = with_helper("mods/examples/playerdata.py");
     let killer = b.join("Killer", 1, false);

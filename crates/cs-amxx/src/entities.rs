@@ -35,6 +35,9 @@ pub fn forget(memory: &SharedEntityMemory) {
     *lock(memory) = EntityMemory::default();
 }
 
+/// How the names of the classes begin that players pick up, throw or lead.
+const GAME_CLASSES: &[&str] = &["weapon", "item_", "armoury", "grenade", "hostage"];
+
 /// Makes an entity for the plugin `maker` and remembers it until it is spawned; `None` when there
 /// is no room.
 pub fn create(
@@ -44,6 +47,11 @@ pub fn create(
     maker: &str,
 ) -> Option<EdictId> {
     let id = eng.create_entity(class)?;
+    // When the game goes back in time a plugin does not: what it made to show something stays,
+    // what it gave to the game goes back with it.
+    if !GAME_CLASSES.iter().any(|start| class.starts_with(start)) {
+        eng.keep_out_of_past(id);
+    }
     let keys = vec![("classname".to_string(), class.to_string())];
     let mut memory = lock(memory);
     memory.created.retain(|&old, _| eng.ent(old).is_some());

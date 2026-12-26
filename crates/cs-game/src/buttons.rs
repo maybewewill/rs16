@@ -115,6 +115,7 @@ enum Think {
 
 /// `func_button` and `func_rot_button`: `CBaseButton` (vtable `0x100DA870`) and `CRotButton`
 /// (`0x100DADCC`), which only spawns differently.
+#[derive(Clone)]
 pub(crate) struct Button {
     class: &'static str,
     /// Where it is out and where it is pressed in: origins, or angles with [`Self::rotating`].
@@ -484,7 +485,7 @@ enum MomentaryThink {
 /// `momentary_rot_button` (`CMomentaryRotButton`, vtable `0x100DAEBC`): a wheel that turns while
 /// it is used, one way and at the next use the other, and tells its targets how far it is
 /// (`USE_SET`). Every wheel with the same `target` turns along.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct MomentaryRotButton {
     /// `m_start` and `m_end` (angles).
     start: Vec3,
@@ -702,7 +703,7 @@ impl GameEntity for MomentaryRotButton {
 
 /// `button_target` (`CButtonTarget`, vtable `0x100DB0E8`): a brush that is shot or used on and
 /// off; its `frame` is its state.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct ButtonTarget {
     use_enabled: bool,
 }

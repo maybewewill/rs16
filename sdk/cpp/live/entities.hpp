@@ -69,6 +69,29 @@ void entities_in_sphere(Vec3 origin, float radius, StrView classname, F each) {
     }
 }
 
+/// Sets the same fields of many entities, 8 with each call, which is much cheaper than one call for
+/// each value. `row(i, args)` appends the entity `i` and its value for each field:
+/// `args.entity(e.handle).vec3(origin)`. False if a value was wrong; what is gone is left out.
+template <size_t N, typename F>
+bool set_entities(const StrView (&fields)[N], uint32_t rows, F row) {
+    for (uint32_t from = 0; from < rows; from += 8) {
+        uint32_t n = rows - from < 8 ? rows - from : 8;
+        live::Args args;
+        args.list(N);
+        for (const StrView &field : fields) {
+            args.text(field);
+        }
+        args.list(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            row(from + i, args.list(N + 1));
+        }
+        if (!live::Answer("ents_set", args).ok) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /// What a trace goes through.
 enum class Ignore : int32_t {
     Nothing = 0,
@@ -88,7 +111,7 @@ struct Trace {
     bool all_solid = false;
     bool start_solid = false;
 
-    explicit Trace(live::Answer answer) {
+    explicit Trace(live::Answer &answer) {
         if (answer.list() != 7) {
             return;
         }
@@ -106,7 +129,36 @@ struct Trace {
 inline Trace trace_line(Vec3 start, Vec3 end, Ignore ignore = Ignore::Nothing, Entity skip = {}) {
     live::Args args;
     args.vec3(start).vec3(end).integer(static_cast<int64_t>(ignore)).entity(skip.handle);
-    return Trace(live::Answer("trace_line", args));
+    live::Answer answer("trace_line", args);
+    return Trace(answer);
+}
+
+struct Line {
+    Vec3 start;
+    Vec3 end;
+};
+
+/// Many lines, 16 with each call, which is much cheaper than one call for each. Calls
+/// `each(i, Trace)`; false if a line was wrong.
+template <typename F>
+bool trace_lines(const Line *lines, uint32_t count, Ignore ignore, Entity skip, F each) {
+    for (uint32_t from = 0; from < count; from += 16) {
+        uint32_t n = count - from < 16 ? count - from : 16;
+        live::Args args;
+        args.list(n);
+        for (uint32_t i = from; i < from + n; ++i) {
+            args.list(2).vec3(lines[i].start).vec3(lines[i].end);
+        }
+        args.integer(static_cast<int64_t>(ignore)).entity(skip.handle);
+        live::Answer all("trace_lines", args);
+        if (all.list() != n) {
+            return false;
+        }
+        for (uint32_t i = from; i < from + n; ++i) {
+            each(i, Trace(all));
+        }
+    }
+    return true;
 }
 
 /// The same with a box: hull 0 is a point, 1 a standing player, 2 a large monster, 3 a crouched
@@ -115,7 +167,8 @@ inline Trace trace_hull(Vec3 start, Vec3 end, int32_t hull, Ignore ignore = Igno
                         Entity skip = {}) {
     live::Args args;
     args.vec3(start).vec3(end).integer(hull).integer(static_cast<int64_t>(ignore)).entity(skip.handle);
-    return Trace(live::Answer("trace_hull", args));
+    live::Answer answer("trace_hull", args);
+    return Trace(answer);
 }
 
 } // namespace cs16

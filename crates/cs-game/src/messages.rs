@@ -160,7 +160,7 @@ fn entity_index(slot: usize) -> u8 {
 
 /// `gmsgScoreInfo` to `dest` (`CBasePlayer::Spawn`, `CHalfLifeMultiplay::InitHUD`): the
 /// scoreboard line of the player of edict index `index`.
-fn score_info_to(
+pub(crate) fn score_info_to(
     eng: &mut EngineApi<'_>,
     dest: MsgDest,
     index: u16,
@@ -224,13 +224,31 @@ pub(crate) fn set_fov(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, fov:
         .and_then(Option::as_mut)
         .is_some_and(Player::back_to_held_zoom);
     if !held {
-        eng.send_usermsg(MsgDest::One(slot), &CsUserMsg::SetFov(fov));
+        send_fov(eng, slot, fov);
     }
+}
+
+/// The same for what a client sees of the past, where no zoom of a plugin counts.
+pub(crate) fn send_fov(eng: &mut EngineApi<'_>, slot: u8, fov: u8) {
+    eng.send_usermsg(MsgDest::One(slot), &CsUserMsg::SetFov(fov));
 }
 
 /// `gmsgSendCorpse` to everyone (`CBasePlayer::SpawnClientSideCorpse`).
 pub(crate) fn corpse(eng: &mut EngineApi<'_>, msg: CsUserMsg) {
-    eng.send_usermsg(MsgDest::All, &msg);
+    let CsUserMsg::ClCorpse { player_id, .. } = &msg else {
+        return;
+    };
+    let whose = eng.client_edict(player_id.saturating_sub(1));
+    let all = 0..eng.max_clients();
+    if all.clone().all(|slot| eng.sees(slot, whose)) {
+        eng.send_usermsg(MsgDest::All, &msg);
+        return;
+    }
+    for slot in all {
+        if eng.is_client_active(slot) && eng.sees(slot, whose) {
+            eng.send_usermsg(MsgDest::One(slot), &msg);
+        }
+    }
 }
 
 /// `gmsgCurWeapon` of `CBasePlayer::Killed`: not active, weapon `0xFF`, clip `0xFF` (a byte of
@@ -358,7 +376,7 @@ fn shadow_idx(eng: &mut EngineApi<'_>, slot: u8) {
 }
 
 /// `gmsgTeamScore` to `slot`: the rounds `team` has won.
-fn team_score(eng: &mut EngineApi<'_>, slot: u8, team: Team, wins: i32) {
+pub(crate) fn team_score(eng: &mut EngineApi<'_>, slot: u8, team: Team, wins: i32) {
     eng.send_usermsg(
         MsgDest::One(slot),
         &CsUserMsg::TeamScore {
@@ -381,7 +399,7 @@ pub(crate) fn location(eng: &mut EngineApi<'_>, dest: MsgDest, index: u8, locati
 }
 
 /// `gmsgTeamInfo` to `dest_slot`: the team of the player of edict index `index`.
-fn team_info(eng: &mut EngineApi<'_>, dest_slot: u8, index: u8, team: Team) {
+pub(crate) fn team_info(eng: &mut EngineApi<'_>, dest_slot: u8, index: u8, team: Team) {
     eng.send_usermsg(
         MsgDest::One(dest_slot),
         &CsUserMsg::TeamInfo {
@@ -395,6 +413,11 @@ fn team_info(eng: &mut EngineApi<'_>, dest_slot: u8, index: u8, team: Team) {
 /// dead, the bomb, the VIP and the defuse kit, to whoever the caller names, with no team filter;
 /// the client hides what its team may not see).
 fn score_attrib(eng: &mut EngineApi<'_>, dest_slot: u8, index: u8, p: &Player) {
+    score_attrib_flags(eng, dest_slot, index, score_flags(p));
+}
+
+/// The flags [`score_attrib`] sends for `p`.
+pub(crate) fn score_flags(p: &Player) -> u8 {
     let mut flags = 0;
     if !p.alive {
         flags |= SCORE_STATUS_DEAD;
@@ -408,6 +431,11 @@ fn score_attrib(eng: &mut EngineApi<'_>, dest_slot: u8, index: u8, p: &Player) {
     if p.has_defuser {
         flags |= SCORE_STATUS_DEFKIT;
     }
+    flags
+}
+
+/// `gmsgScoreAttrib` with these flags.
+pub(crate) fn score_attrib_flags(eng: &mut EngineApi<'_>, dest_slot: u8, index: u8, flags: u8) {
     eng.send_usermsg(
         MsgDest::One(dest_slot),
         &CsUserMsg::ScoreAttrib {
@@ -419,6 +447,9 @@ fn score_attrib(eng: &mut EngineApi<'_>, dest_slot: u8, index: u8, p: &Player) {
 
 /// `gmsgRadar` to `dest_slot`: where the player of edict index `index` is.
 fn radar(eng: &mut EngineApi<'_>, dest_slot: u8, index: u8, origin: Vec3) {
+    if !eng.sees(dest_slot, eng.client_edict(index.saturating_sub(1))) {
+        return;
+    }
     eng.send_usermsg(
         MsgDest::One(dest_slot),
         &CsUserMsg::Radar {
@@ -790,6 +821,30 @@ fn out_of_ammo_hint(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) {
     }
 }
 
+/// The part of [`update_client_data`] that follows a `ResetHUD`: the money, the icons, the round
+/// clock, the hostages, the weather and the team scores.
+pub(crate) fn start_hud(g: &GameState, eng: &mut EngineApi<'_>, slot: u8) {
+    let player = g.players.get(usize::from(slot)).and_then(Option::as_ref);
+    let (account, has_defuser) = player.map_or((0, false), |p| (p.money, p.has_defuser));
+    money(eng, slot, account);
+    if has_defuser {
+        eng.send_usermsg(
+            MsgDest::One(slot),
+            &CsUserMsg::StatusIcon {
+                status: 1,
+                sprite_name: "defuser".to_string(),
+                color: Some([0, 160, 0]),
+            },
+        );
+    }
+    crate::buy::set_bomb_icon(g, eng, slot, false);
+    sync_round_timer(g, eng, slot);
+    crate::hostage::send_hostage_pos_to_player(g, eng, slot);
+    send_weather_info(g, eng, slot);
+    team_score(eng, slot, Team::Ct, g.num_ct_wins);
+    team_score(eng, slot, Team::Terrorist, g.num_terrorist_wins);
+}
+
 /// `CBasePlayer::UpdateClientData` for the player of `slot`: what the client does not know yet.
 /// Called from `PreThink` on every command (player.cpp:4831, read 2026-11-22) and from
 /// `RemoveAllItems`; not by the engine's `UpdateClientData` export.
@@ -848,26 +903,7 @@ pub(crate) fn update_client_data(g: &mut GameState, eng: &mut EngineApi<'_>, slo
             crate::entity::UseType::Toggle,
             0.0,
         );
-        let (account, has_defuser) = g.players[index]
-            .as_ref()
-            .map_or((0, false), |p| (p.money, p.has_defuser));
-        money(eng, slot, account);
-        if has_defuser {
-            eng.send_usermsg(
-                MsgDest::One(slot),
-                &CsUserMsg::StatusIcon {
-                    status: 1,
-                    sprite_name: "defuser".to_string(),
-                    color: Some([0, 160, 0]),
-                },
-            );
-        }
-        crate::buy::set_bomb_icon(g, eng, slot, false);
-        sync_round_timer(g, eng, slot);
-        crate::hostage::send_hostage_pos_to_player(g, eng, slot);
-        send_weather_info(g, eng, slot);
-        team_score(eng, slot, Team::Ct, g.num_ct_wins);
-        team_score(eng, slot, Team::Terrorist, g.num_terrorist_wins);
+        start_hud(g, eng, slot);
     }
 
     let origin = eng
@@ -922,7 +958,9 @@ pub(crate) fn update_client_data(g: &mut GameState, eng: &mut EngineApi<'_>, slo
         // Damage comes from inside the player if nothing is known to have caused it; a fall
         // shows no direction.
         let mut from = origin;
-        if let Some(v) = p.dmg_inflictor.and_then(|i| eng.ent(i)) {
+        // Nor does it from one that the player is not told of.
+        let inflictor = p.dmg_inflictor.filter(|i| eng.sees(slot, *i));
+        if let Some(v) = inflictor.and_then(|i| eng.ent(i)) {
             from = (v.absmin + v.absmax) * 0.5;
         }
         if p.dmg_inflictor == Some(eng.client_edict(slot)) && p.damage_bits & dmg::FALL != 0 {

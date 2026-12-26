@@ -232,6 +232,7 @@ struct ServerTimer {
     local_id: u32,
     mod_id: String,
     due_secs: f64,
+    delay_secs: f64,
     interval_secs: Option<f64>,
     cb_id: i32,
     arg: i32,
@@ -297,6 +298,8 @@ struct ServerModHostCore {
     /// Measures the calls while somebody wants to know.
     watch: Option<live::CallWatch>,
     clock: slow::CallClock,
+    /// The time of the last frame; a plugin can start between two frames. 0 before the first.
+    now_secs: f64,
     services: SharedPlatformServices,
     webhooks: WebhookClient,
     rpc_side_effects: Arc<Mutex<Vec<(String, ModCallOutcome)>>>,
@@ -343,6 +346,15 @@ struct ServerModHostCore {
 }
 
 impl ServerModHostCore {
+    /// The runtime keeps compiled modules for the plugins that are there, also for those that broke
+    /// and are about to start again.
+    fn forget_compiled(&self) {
+        let there = |m: &&HostedMod| m.status != ModStatus::Unloaded;
+        let used = self.mods.values().filter(there);
+        self.runtime
+            .keep_only(&used.map(|m| m.binary_sha256.as_str()).collect());
+    }
+
     /// Keeps a hook for a plugin that is waiting for a live call.
     fn come_back(&mut self, mod_id: &str, hook: HookId, event: &ActiveEvent) {
         let late = self.late.entry(mod_id.to_string()).or_default();
@@ -860,6 +872,7 @@ impl ServerModHost {
             classes: live::Classes::default(),
             watch: None,
             clock: slow::CallClock::default(),
+            now_secs: 0.0,
             services,
             webhooks: WebhookClient::new(),
             rpc_side_effects: Arc::new(Mutex::new(Vec::new())),
@@ -1574,6 +1587,18 @@ impl ServerModHost {
     }
 
     fn start_package(&mut self, pkg: LoadedPackage) -> Result<(), String> {
+        let sha256 = plugin_sha256_hex(pkg.server_wasm.as_deref());
+        self.start_known(pkg, sha256)
+    }
+
+    /// Starts a package whose file has this SHA-256.
+    fn start_known(&mut self, pkg: LoadedPackage, sha256: String) -> Result<(), String> {
+        let started = self.start_instance(pkg, sha256);
+        self.core().forget_compiled();
+        started
+    }
+
+    fn start_instance(&mut self, pkg: LoadedPackage, binary_sha256: String) -> Result<(), String> {
         let id = pkg.manifest.id.clone();
         let is_py = is_python_manifest(&pkg.manifest);
         let rpc_dispatcher = self.make_rpc_dispatcher();
@@ -1601,7 +1626,8 @@ impl ServerModHost {
                             .map_err(|e| e.to_string())?
                     } else {
                         core.runtime
-                            .instantiate(
+                            .instantiate_known(
+                                &binary_sha256,
                                 &id,
                                 payload,
                                 pkg.manifest.permissions,
@@ -1620,7 +1646,7 @@ impl ServerModHost {
             }
         };
 
-        self.unload_mod(&id);
+        unload_mod_core(&mut self.core(), &id);
 
         let (storage_cache, services, mut init_snap, init_rng_seed) = {
             let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
@@ -1644,7 +1670,6 @@ impl ServerModHost {
         };
         refresh_snapshot_services(&mut init_snap, &services);
 
-        let binary_sha256 = plugin_sha256_hex(pkg.server_wasm.as_deref());
         let display_language = detect_display_language(&pkg);
         let mut init_outcome = ModCallOutcome::default();
         let mut init_profiler = PluginProfiler::default();
@@ -1766,7 +1791,8 @@ impl ServerModHost {
         );
         core.load_order.push(id.clone());
         core.sync_hook_mask();
-        schedule_timers_core(&mut core, &id, 0.0, &init_outcome);
+        let now = core.now_secs;
+        schedule_timers_core(&mut core, &id, now, &init_outcome);
         persist_storage_writes_core(&mut core, &id, &init_outcome.storage_writes);
         core.persist_shared_services(false);
         Ok(())
@@ -1826,14 +1852,15 @@ impl ServerModHost {
             tell_left_out(&mut core, now);
             let ids = std::mem::take(&mut core.restart);
             let mut parts = |id: String| {
-                let package = core.mods.get(&id)?.package.clone();
+                let broken = core.mods.get(&id)?;
+                let (package, sha256) = (broken.package.clone(), broken.binary_sha256.clone());
                 let trouble = core.trouble.remove(&id)?;
-                Some((id, package, trouble))
+                Some((id, package, sha256, trouble))
             };
             ids.into_iter().filter_map(&mut parts).collect()
         };
-        for (id, package, trouble) in broken {
-            if let Err(err) = self.load_package(package) {
+        for (id, package, sha256, trouble) in broken {
+            if let Err(err) = self.start_known(package, sha256) {
                 warn!("[{id}] stopped, starting it again failed: {err}");
                 continue;
             }
@@ -1844,7 +1871,9 @@ impl ServerModHost {
 
     pub fn unload_mod(&mut self, mod_id: &str) -> bool {
         let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
-        unload_mod_core(&mut core, mod_id)
+        let known = unload_mod_core(&mut core, mod_id);
+        core.forget_compiled();
+        known
     }
 
     /// Hot-reloads one mod from disk (`source_path` or `<mods_dir>/<id>`).
@@ -2295,6 +2324,7 @@ fn schedule_timers_core(
             local_id,
             mod_id: mod_id.to_string(),
             due_secs: now_secs + delay,
+            delay_secs: delay,
             interval_secs: req.repeat.then_some(delay),
             cb_id: req.cb_id,
             arg: req.arg,
@@ -2617,7 +2647,7 @@ fn flush_rpc_side_effects_core(
     mut game: Option<&mut GameState>,
     eng: &mut EngineApi<'_>,
 ) {
-    let now_secs = eng.time();
+    let now_secs = eng.clock();
     let queued = {
         let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
         let side_effects = {
@@ -3690,6 +3720,8 @@ fn dispatch_to(
             break;
         } else if outcome.action == HookAction::Handled && combined.action == HookAction::Continue {
             combined.action = HookAction::Handled;
+            // The answer of a command, for who typed it.
+            combined.override_str = outcome.override_str;
         }
     }
 
@@ -3782,7 +3814,7 @@ fn call_once(
         let fuel = m.package.manifest.fuel_per_frame;
         (m.instance.clone()?, m.storage_cache.clone(), fuel, seed)
     };
-    let now = eng.time();
+    let now = eng.clock();
     let (res, elapsed_us, mem_bytes, mut touched) = {
         // Taken: the plugin is waiting for a live call, further up. It is never entered twice.
         let Ok(mut inst) = inst_arc.try_lock() else {
@@ -3954,9 +3986,10 @@ fn tick_timers_core(
     mut game: Option<&mut GameState>,
     eng: &mut EngineApi<'_>,
 ) {
-    let now = eng.time();
+    let now = eng.clock();
     let (due, services) = {
         let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
+        core.now_secs = now;
         let mut due = Vec::new();
         let timers = std::mem::take(&mut core.timers);
         let mut keep = Vec::with_capacity(timers.len());
@@ -3965,6 +3998,8 @@ fn tick_timers_core(
                 .mods
                 .get(&t.mod_id)
                 .is_some_and(|m| m.status == ModStatus::Active);
+            // The clock starts again with every map.
+            t.due_secs = t.due_secs.min(now + t.delay_secs);
             if t.due_secs <= now && active {
                 due.push((t.mod_id.clone(), t.local_id, t.cb_id, t.arg));
                 if let Some(interval) = t.interval_secs {
@@ -4178,7 +4213,7 @@ fn tick_screens_core(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .screens
-        .due(eng.time(), |slot| {
+        .due(eng.clock(), |slot| {
             game.as_deref().is_some_and(|g| g.hud_reset_pending(slot))
         });
     for (mod_id, op) in ops {
@@ -4763,7 +4798,7 @@ fn run_ops(
                     {
                         continue;
                     }
-                    core.screens.set_line(mod_id, spec, eng.time())
+                    core.screens.set_line(mod_id, spec, eng.clock())
                 };
                 if let Some(line) = line {
                     send_line(eng, &line);
@@ -5276,7 +5311,7 @@ fn execute_server_exec_single(
             }
             let added = {
                 let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
-                core.ban_list.add_id(minutes, &auth_id, eng.time()).is_ok()
+                core.ban_list.add_id(minutes, &auth_id, eng.clock()).is_ok()
             };
             if added && kick_after {
                 let mut to_kick = Vec::new();
@@ -5316,7 +5351,7 @@ fn execute_server_exec_single(
                 argv.get(2),
             ) {
                 let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = core.ban_list.add_ip(minutes, pattern, eng.time());
+                let _ = core.ban_list.add_ip(minutes, pattern, eng.clock());
             }
         }
         "removeip" => {
@@ -5389,6 +5424,7 @@ fn execute_server_exec_single(
             if let Some(target) = argv.get(1) {
                 let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
                 unload_mod_core(&mut core, target);
+                core.forget_compiled();
             }
         }
         _ => {
@@ -5552,7 +5588,7 @@ impl CsHookSink for ServerModHostSink {
         {
             let screens = &mut lock().screens;
             screens.spawning = outer;
-            screens.spawned(ctx.slot, eng.time());
+            screens.spawned(ctx.slot, eng.clock());
         }
         if phase == HookPhase::Pre && wasm_act == HookAction::Supercede {
             return HookAction::Supercede;
@@ -6815,6 +6851,25 @@ impl<G: GameDll + 'static> ModdedGame<G> {
             .unwrap_or(sent)
     }
 
+    /// Runs what the plugins wait for that is no hook: loads, web answers, timers, screens and
+    /// the classes for whole features.
+    fn tick_plugins(&mut self, eng: &mut EngineApi<'_>) {
+        let core_arc = self.host.core_arc();
+        {
+            let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
+            core.tracks.sync(eng);
+        }
+        run_load_ops(&core_arc, self.cs_state_mut(), eng);
+        poll_webhooks_core(&core_arc, self.cs_state_mut(), eng);
+        tick_timers_core(&core_arc, self.cs_state_mut(), eng);
+        self.tell_authorized_bots(eng);
+        self.tell_changed_cvars(eng);
+        self.tell_log_lines(eng);
+        tick_screens_core(&core_arc, self.cs_state_mut(), eng);
+        live::tick_classes(&core_arc, self.cs_state_mut(), eng);
+        live::tick_watch(&core_arc, eng.clock());
+    }
+
     /// Bots that a plugin has made join without the game.
     fn tell_authorized_bots(&mut self, eng: &mut EngineApi<'_>) {
         if !self.has_hook(HookId::ClientAuthorized) {
@@ -7041,7 +7096,7 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
             cs_game.precache_mod_resources(eng);
         }
 
-        self.host.core().classes.map_start(eng.time());
+        self.host.core().classes.map_start(eng.clock());
         run_load_ops(&core_arc, self.cs_state_mut(), eng);
         let _ = with_amxx_core(&core_arc, self.cs_state_mut(), eng, |amxx, eng, hooks| {
             amxx.on_server_activate_init(eng, hooks);
@@ -7088,7 +7143,7 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
             bridge.pending_post_hooks.clear();
             bridge.player_cache.clear();
         }
-        self.host.core().classes.map_end(eng.time());
+        self.host.core().classes.map_end(eng.clock());
         let pre = dispatch_hook_core(
             &core_arc,
             self.cs_state_mut(),
@@ -7214,7 +7269,7 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
         // Enforce server-exec ban list (`banid` / `addip`) before allowing entry.
         {
             let mut core = self.host.core.lock().unwrap_or_else(|e| e.into_inner());
-            let now = eng.time();
+            let now = eng.clock();
             let auth_id = eng.client_auth_id(slot);
             if !auth_id.is_empty() && core.ban_list.is_id_banned(auth_id, now) {
                 return Err(format!("STEAM UserID {auth_id} is banned"));
@@ -7235,7 +7290,7 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
         {
             let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
             core.tracks
-                .connect(slot, eng.client_userid(slot), eng.time());
+                .connect(slot, eng.client_userid(slot), eng.clock());
         }
         if let Some(Err(reason)) =
             with_amxx_core(&core_arc, self.cs_state_mut(), eng, |amxx, eng, hooks| {
@@ -7290,7 +7345,7 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
     fn client_put_in_server(&mut self, eng: &mut EngineApi<'_>, slot: u8) {
         {
             let mut core = self.host.core.lock().unwrap_or_else(|e| e.into_inner());
-            core.tracks.put_in(slot, eng.time());
+            core.tracks.put_in(slot, eng.clock());
             let mut svc = core.services.lock();
             sync_player_lang_from_userinfo(&mut svc.lang, eng, slot, &*core.storage);
             let _ = sync_player_admin(&mut svc.admins, eng, slot);
@@ -7543,6 +7598,11 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
                 .values()
                 .any(|m| m.status == ModStatus::Active && m.registered_commands.contains(&cmd))
         };
+        if pre.action == HookAction::Handled
+            && let Some(answer) = pre.override_str.filter(|a| !a.is_empty())
+        {
+            eng.client_print(slot, &format!("{answer}\n"));
+        }
         if pre.action != HookAction::Supercede && pre.action != HookAction::Handled {
             let amxx_handled =
                 with_amxx_core(&core_arc, self.cs_state_mut(), eng, |amxx, eng, hooks| {
@@ -7763,26 +7823,14 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
         }
         let core_arc = self.host.core_arc();
         if eng.cvar_f32("sv_mod_autoreload") >= 1.0 {
-            for (mod_id, res) in self.host.poll_autoreload(eng.time(), false) {
+            for (mod_id, res) in self.host.poll_autoreload(eng.clock(), false) {
                 if let Err(err) = res {
                     warn!(%mod_id, %err, "auto-reload of Python mod failed; keeping previous instance");
                 }
             }
         }
-        self.host.restart_broken(eng.time());
-        {
-            let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
-            core.tracks.sync(eng);
-        }
-        run_load_ops(&core_arc, self.cs_state_mut(), eng);
-        poll_webhooks_core(&core_arc, self.cs_state_mut(), eng);
-        tick_timers_core(&core_arc, self.cs_state_mut(), eng);
-        self.tell_authorized_bots(eng);
-        self.tell_changed_cvars(eng);
-        self.tell_log_lines(eng);
-        tick_screens_core(&core_arc, self.cs_state_mut(), eng);
-        live::tick_classes(&core_arc, self.cs_state_mut(), eng);
-        live::tick_watch(&core_arc, eng.time());
+        self.host.restart_broken(eng.clock());
+        self.tick_plugins(eng);
         let structs = with_amxx_core(&core_arc, self.cs_state_mut(), eng, |amxx, eng, hooks| {
             amxx.dispatch_server_frame(eng, hooks);
             amxx.tick_tasks(eng, hooks);
@@ -8331,6 +8379,64 @@ impl<G: GameDll + 'static> GameDll for ModdedGame<G> {
 
     fn has_delta_encoder(&self) -> bool {
         self.inner.has_delta_encoder()
+    }
+
+    fn copy_state(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        self.inner.copy_state()
+    }
+
+    fn copy_private(
+        &self,
+        private: &(dyn std::any::Any + Send),
+    ) -> Option<Box<dyn std::any::Any + Send>> {
+        self.inner.copy_private(private)
+    }
+
+    fn restore_state(
+        &mut self,
+        eng: &mut EngineApi<'_>,
+        state: &(dyn std::any::Any + Send),
+        seconds: f64,
+        kept: u32,
+    ) {
+        self.inner.restore_state(eng, state, seconds, kept);
+        let event = ActiveEvent {
+            f32_args: [seconds as f32, 0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        let core_arc = self.host.core_arc();
+        {
+            let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
+            core.classes.went_back(eng.time());
+        }
+        let game = self.cs_state_mut();
+        dispatch_hook_core(
+            &core_arc,
+            game,
+            eng,
+            HookId::Rewound,
+            HookPhase::Post,
+            &event,
+        );
+    }
+
+    fn keep_moment(&mut self, eng: &mut EngineApi<'_>, oldest: f64) {
+        self.inner.keep_moment(eng, oldest);
+    }
+
+    /// The game stands still, the plugins do not: their timers and what they show go on.
+    fn show_moment(&mut self, eng: &mut EngineApi<'_>, time: f64) {
+        self.inner.show_moment(eng, time);
+        self.tick_plugins(eng);
+        self.flush_amxx_post_call(eng);
+    }
+
+    fn watch_view(&mut self, eng: &mut EngineApi<'_>, slot: u8, eye: Option<&cs_engine::Eye>) {
+        self.inner.watch_view(eng, slot, eye);
+    }
+
+    fn sound_of_event(&self, script: &str) -> Option<&'static str> {
+        self.inner.sound_of_event(script)
     }
 
     fn manages_voice(&self) -> bool {

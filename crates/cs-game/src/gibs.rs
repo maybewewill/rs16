@@ -44,6 +44,7 @@ enum GibThink {
 }
 
 /// `CGib`: a bouncing chunk that lands, waits `m_lifeTime`, fades out and goes.
+#[derive(Clone)]
 pub(crate) struct Gib {
     think: GibThink,
     /// `m_bloodColor`.
@@ -191,6 +192,7 @@ fn spawn_gib(eng: &mut EngineApi<'_>, model: &str) -> Option<(EdictId, Gib)> {
 
 /// `gibshooter` (`CGibShooter`, human gibs) and `env_shooter` / `env_debris` (`CEnvShooter`,
 /// the mapper's model): throws `m_iGibs` gibs, one per `delay`, when used.
+#[derive(Clone)]
 pub(crate) struct GibShooter {
     class: &'static str,
     /// `m_iGibs`: what is left to throw; `m_iGibCapacity` is what a repeating shooter starts

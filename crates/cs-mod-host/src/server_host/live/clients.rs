@@ -222,8 +222,8 @@ impl PlayerTracks {
             if eng.is_fake_client(slot) && eng.is_client_active(slot) {
                 let userid = eng.client_userid(slot);
                 if self.of(slot).is_some_and(|t| t.userid != userid) {
-                    self.connect(slot, userid, eng.time());
-                    self.put_in(slot, eng.time());
+                    self.connect(slot, userid, eng.clock());
+                    self.put_in(slot, eng.clock());
                 }
             }
         }
@@ -350,7 +350,7 @@ impl Call<'_, '_> {
     }
 
     fn since(&self, start: f64) -> Answer {
-        Ok(LiveValue::Float((self.eng.time() - start).max(0.0) as f32))
+        Ok(LiveValue::Float((self.eng.clock() - start).max(0.0) as f32))
     }
 
     fn vars_of<R: Default>(&self, slot: u8, read: impl FnOnce(&cs_engine::EntVars) -> R) -> R {

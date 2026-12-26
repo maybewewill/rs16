@@ -14,8 +14,10 @@ use crate::live::{LiveError, LiveHost, LiveValue};
 use crate::natives::entity_handle;
 
 mod asks;
+mod bots;
 mod classes;
 mod clients;
+mod control;
 mod cvars;
 mod data;
 mod entities;
@@ -26,6 +28,7 @@ mod looks;
 pub(super) mod map;
 mod menus;
 pub(super) mod messages;
+mod past;
 mod places;
 mod round;
 mod skins;
@@ -39,8 +42,10 @@ pub(super) use cvars::PluginCvars;
 
 const TOPICS: &[&[Function]] = &[
     asks::FUNCTIONS,
+    bots::FUNCTIONS,
     clients::READS,
     clients::FUNCTIONS,
+    control::FUNCTIONS,
     cvars::FUNCTIONS,
     data::FUNCTIONS,
     entities::FUNCTIONS,
@@ -49,10 +54,11 @@ const TOPICS: &[&[Function]] = &[
     huds::FUNCTIONS,
     looking::FUNCTIONS,
     messages::FUNCTIONS,
+    past::FUNCTIONS,
     places::FUNCTIONS,
     round::FUNCTIONS,
-    sounds::FUNCTIONS,
     skins::FUNCTIONS,
+    sounds::FUNCTIONS,
     tasks::FUNCTIONS,
     weapons::READS,
     weapons::FUNCTIONS,
@@ -210,7 +216,7 @@ fn entity_value(id: Option<EdictId>) -> LiveValue {
     })
 }
 
-impl Call<'_, '_> {
+impl<'a> Call<'a, '_> {
     fn with_hooks<R>(
         &mut self,
         f: impl FnOnce(&mut EngineApi<'_>, &mut dyn AmxxCsHooks) -> R,
@@ -227,6 +233,13 @@ impl Call<'_, '_> {
 
     fn arg(&self, at: usize) -> &LiveValue {
         self.args.get(at).unwrap_or(&LiveValue::None)
+    }
+
+    fn list(&self, at: usize) -> Result<&'a [LiveValue], LiveError> {
+        match self.args.get(at) {
+            Some(LiveValue::List(all)) => Ok(all),
+            _ => Err(self.wrong(at, "a list")),
+        }
     }
 
     fn wrong(&self, at: usize, wanted: &str) -> LiveError {

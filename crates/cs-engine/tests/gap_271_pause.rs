@@ -107,6 +107,8 @@ fn gap_271_pausable_zero_refuses_pause_and_ignores_setpause_and_unpause() {
     let mut h = Harness::new(4);
     let mut a = joined(&mut h, "Alice");
     h.server.set_cvar("pausable", "0");
+    // Everybody is told of a changed cvar of the server; that line is not the answer.
+    h.step(&mut [&mut a], 8);
     a.clear_messages();
     a.send_stringcmd("pause");
     h.step(&mut [&mut a], 5);

@@ -6,10 +6,31 @@ mod bench;
 use std::path::Path;
 use std::time::Instant;
 
+use bench::wasm::{go_plugin, host_with_wasm};
 use bench::{Bench, host_with};
 use cs_engine::Operator;
 use cs_mod_host::{PythonLines, ServerModHost, load_package_dir};
 use cs_mod_py::attach_python_runtime;
+
+/// How long the server stands still when a module in Go never comes back, and when it starts again.
+#[test]
+#[ignore = "a measurement"]
+fn a_module_that_breaks_and_starts_again() {
+    let host = host_with_wasm(
+        "endless",
+        "\"timers\", \"storage\"",
+        go_plugin("endless_go"),
+    );
+    let mut b = Bench::with_host(host);
+    for frame in 0..400 {
+        let start = Instant::now();
+        b.run(0.01);
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        if ms > 1.0 {
+            println!("frame {frame}: {ms:.1} ms");
+        }
+    }
+}
 
 /// Asks every frame for every player, and looks at what all of them do.
 const EVERY_COMMAND: &str = r#"
@@ -38,6 +59,98 @@ def tick():
     for p in mod.players():
         p.set_armor(50)
 "#;
+
+const KEEPS: &str = r#"
+from cs16 import mod, Rewind
+
+@mod.info(id="keeps", version="1.0.0", permissions=["entities"])
+def _meta():
+    pass
+
+past = Rewind(seconds=30)
+"#;
+
+/// The memory of this program in megabytes.
+fn memory() -> f64 {
+    let id = std::process::id();
+    if let Ok(text) = std::fs::read_to_string("/proc/self/statm") {
+        let pages = text.split(' ').nth(1).and_then(|n| n.parse::<f64>().ok());
+        return pages.unwrap_or(0.0) * 4096.0 / 1e6;
+    }
+    let told = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {id}"), "/FO", "CSV", "/NH"])
+        .output();
+    let text = told.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    let text = text.unwrap_or_default();
+    let digits = text.rsplit("\",\"").next().unwrap_or_default();
+    let digits: String = digits.chars().filter(char::is_ascii_digit).collect();
+    digits.parse::<f64>().unwrap_or(0.0) * 1024.0 / 1e6
+}
+
+/// Runs `seconds` and gives the usual frame, the usual one of those in which the whole game is
+/// copied (one in fifty, always at the same distance), and the longest. The bots now and then need
+/// much longer than all the rest; a mean would show nothing else.
+fn frames(bench: &mut Bench, seconds: f64) -> [f64; 3] {
+    let all: Vec<f64> = (0..(seconds * 100.0) as u32)
+        .map(|_| {
+            let start = Instant::now();
+            bench.run(0.01);
+            start.elapsed().as_secs_f64() * 1000.0
+        })
+        .collect();
+    let usual = |of: &mut dyn Iterator<Item = &f64>| {
+        let mut of: Vec<f64> = of.copied().collect();
+        of.sort_by(f64::total_cmp);
+        of[of.len() / 2]
+    };
+    let nth = |n: usize| usual(&mut all.iter().skip(n).step_by(50));
+    let copied = (0..50).map(nth).fold(0.0, f64::max);
+    let longest = all.iter().copied().fold(0.0, f64::max);
+    [usual(&mut all.iter()), copied, longest]
+}
+
+/// On the map that is the largest file and on the one with the most entities.
+#[test]
+#[ignore = "a measurement"]
+fn the_past_with_32_bots() {
+    let Ok(vfs) = cs_vfs::Vfs::discover(None, cs_vfs::VfsConfig::default()) else {
+        println!("no game files");
+        return;
+    };
+    let size = |name: &String| {
+        vfs.read_bytes(&format!("maps/{name}.bsp"))
+            .map_or(0, |b| b.len())
+    };
+    let load = |name: &String| cs_assets::bsp::BspMap::load(&vfs, name).ok();
+    let maps = vfs.list_maps();
+    let largest = maps.iter().max_by_key(|name| size(name)).unwrap();
+    let fullest = maps
+        .iter()
+        .max_by_key(|name| load(name).map_or(0, |b| b.entities.len()));
+    for name in [largest, fullest.unwrap()] {
+        for (what, plugins) in [("off", &[][..]), ("30 seconds", &[("keeps", KEEPS)][..])] {
+            let raw = vfs.read_bytes(&format!("maps/{name}.bsp")).unwrap();
+            let bsp = std::sync::Arc::new(load(name).unwrap());
+            let map = cs_engine::ServerMap::from_bsp(name, &raw, bsp).unwrap();
+            let mut game = cs_game::CsGame::new();
+            game.load_bot_assets(&vfs);
+            let mut bench = Bench::on(map, game, host_with(plugins));
+            let _ = bench.server.console_command("mp_roundtime 9");
+            bench.add_bots(32);
+            bench.run(5.0);
+            let before = memory();
+            // The bots do the same in both, so the difference is the past.
+            let first = frames(&mut bench, 30.0);
+            let grown = memory() - before;
+            let then = frames(&mut bench, 10.0);
+            let kept = bench
+                .server
+                .outside_frame(|_, eng| (eng.past_kept(), eng.entity_ids().len()));
+            println!("{name}, {what}: {} entities, {:.1} s kept", kept.1, kept.0);
+            println!("  usual, with a copy, longest: {first:.3?} {then:.3?} ms; +{grown:.0} MB");
+        }
+    }
+}
 
 fn milliseconds(mut bench: Bench) -> f64 {
     bench.add_bots(32);

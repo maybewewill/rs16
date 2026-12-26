@@ -92,7 +92,7 @@ impl AmxxNativeDispatch<'_, '_> {
                 style.channel = channels.oldest();
             }
             let i = style.channel as usize - 1;
-            channels.used[i] = self.eng.time();
+            channels.used[i] = self.eng.clock();
             channels.object[i] = object;
         }
         let text = if style.dhud {

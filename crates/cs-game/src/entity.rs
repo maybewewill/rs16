@@ -83,9 +83,21 @@ pub const CLASS_VEHICLE: i32 = 14;
 /// `GIB_NORMAL` (`const.h`): the `iGib` of an ordinary death.
 pub const GIB_NORMAL: i32 = 0;
 
+/// The copy of an entity, for a game that goes back in time: every class that is `Clone` has it,
+/// and [`GameEntity`] asks for it, so a class that cannot be copied does not compile.
+pub trait CopyEntity {
+    fn copy(&self) -> Box<dyn GameEntity>;
+}
+
+impl<T: GameEntity + Clone> CopyEntity for T {
+    fn copy(&self) -> Box<dyn GameEntity> {
+        Box::new(self.clone())
+    }
+}
+
 /// What one class of map entity does. Every method but [`classname`](Self::classname) has a
 /// default that does nothing.
-pub trait GameEntity: Send + 'static {
+pub trait GameEntity: CopyEntity + Send + 'static {
     fn classname(&self) -> &'static str;
 
     /// Whether this is the stand-in of an entity that is out for a call; no game class says yes.
@@ -882,6 +894,7 @@ pub fn create_entity(classname: &str) -> Option<Box<dyn GameEntity>> {
 }
 
 /// Stands in an edict's private data while its entity is out for a call.
+#[derive(Clone)]
 struct Vacant;
 
 impl GameEntity for Vacant {
@@ -998,6 +1011,7 @@ enum ProbeMode {
 /// and some do something odd to themselves during the call. For tests only (feature
 /// `test-hooks`).
 #[cfg(feature = "test-hooks")]
+#[derive(Clone)]
 struct DispatchProbe(ProbeMode);
 
 #[cfg(feature = "test-hooks")]
@@ -1054,7 +1068,7 @@ impl GameEntity for DispatchProbe {
 /// give it (`caps`, `health`, `damageable`, `blood`, `fires`), whose `use` and death go to
 /// `GameState::dispatch_log`. For tests only (feature `test-hooks`).
 #[cfg(feature = "test-hooks")]
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct TestTarget {
     caps: i32,
     damageable: bool,

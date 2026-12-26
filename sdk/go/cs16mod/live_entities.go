@@ -39,6 +39,21 @@ func entityList(all []any, err error) ([]Entity, error) {
 	return out, err
 }
 
+// SetEntities sets the same fields of many entities with one call, which is much cheaper than one
+// call for each value. A row is an entity and its value for each of fields. It gives back the
+// entities that are not there any more.
+func SetEntities(fields []string, rows [][]any) ([]Entity, error) {
+	names := make([]any, len(fields))
+	for i, name := range fields {
+		names[i] = name
+	}
+	all := make([]any, len(rows))
+	for i, row := range rows {
+		all[i] = row
+	}
+	return entityList(liveAs[[]any]("ents_set", names, all))
+}
+
 func (e Entity) Index() int32 { return int32(e & 0xffff) }
 
 // Valid reports whether the entity is still there.
@@ -106,6 +121,28 @@ func TraceLineFull(start, end Vec3, ignore int32, skip Entity) (Trace, error) {
 // crouched player.
 func TraceHullFull(start, end Vec3, hull, ignore int32, skip Entity) (Trace, error) {
 	return traceOf(liveAs[[]any]("trace_hull", start, end, hull, ignore, skip))
+}
+
+// Line is where a trace starts and ends.
+type Line struct{ Start, End Vec3 }
+
+// TraceLines traces many lines with one call, which is much cheaper than one call for each.
+func TraceLines(lines []Line, ignore int32, skip Entity) ([]Trace, error) {
+	in := make([]any, len(lines))
+	for i, line := range lines {
+		in[i] = []any{line.Start, line.End}
+	}
+	all, err := liveAs[[]any]("trace_lines", in, ignore, skip)
+	out := make([]Trace, 0, len(all))
+	for _, item := range all {
+		values, _ := item.([]any)
+		t, wrong := traceOf(values, nil)
+		if wrong != nil {
+			return nil, wrong
+		}
+		out = append(out, t)
+	}
+	return out, err
 }
 
 func traceOf(all []any, err error) (Trace, error) {

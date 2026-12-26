@@ -70,6 +70,10 @@ impl Bench {
     }
 
     pub fn on_map(host: ServerModHost, map: ServerMap) -> Self {
+        Self::on(map, CsGame::new(), host)
+    }
+
+    pub fn on(map: ServerMap, game: CsGame, host: ServerModHost) -> Self {
         let mut cvars = CVarRegistry::new_with_defaults();
         cvars.set("mp_freezetime", "0");
         let server = Server::new(
@@ -78,7 +82,7 @@ impl Bench {
                 ..ServerConfig::default()
             },
             map,
-            ModdedGame::new(CsGame::new(), host),
+            ModdedGame::new(game, host),
             DeltaRegistry::cs16_default(),
             cvars,
         );

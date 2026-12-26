@@ -143,6 +143,24 @@ pub struct HudState {
     next_nightvision: f64,
 }
 
+impl HudState {
+    /// The client has nothing on its status bar (`ResetHUD`).
+    pub(crate) fn forget_status_bar(&mut self) {
+        self.sbar_string.clear();
+        self.sbar_state = [0; SBAR_END];
+        self.next_sbar_update = 0.0;
+    }
+
+    /// The time of the game went `seconds` back.
+    pub(crate) fn go_back(&mut self, seconds: f64) {
+        self.radio_time -= seconds;
+        self.next_radar_update -= seconds;
+        self.next_sbar_update -= seconds;
+        self.sbar_disappear -= seconds;
+        self.next_nightvision -= seconds;
+    }
+}
+
 impl Default for HudState {
     fn default() -> Self {
         Self {
@@ -655,7 +673,7 @@ pub(crate) fn update_radar(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8)
     let index = (usize::from(slot) + 1).min(usize::from(u8::MAX)) as u8;
     for (i, other) in g.players.iter().enumerate() {
         let Some(other) = other else { continue };
-        if i == usize::from(slot) || other.team != team {
+        if i == usize::from(slot) || other.team != team || !eng.sees(i as u8, id) {
             continue;
         }
         if eng
@@ -739,7 +757,11 @@ pub(crate) fn update_status_bar(g: &mut GameState, eng: &mut EngineApi<'_>, slot
 
     // Find an ID target.
     let end = src + forward_vector(view) * range;
-    let tr = eng.trace_line(src, end, MoveFilter::Normal, Some(trace_ignore));
+    let mut tr = eng.trace_line(src, end, MoveFilter::Normal, Some(trace_ignore));
+    if tr.ent.is_some_and(|hit| !eng.sees(slot, hit)) {
+        // Nobody stands there for one that is not told of it.
+        tr = eng.trace_line(src, end, MoveFilter::NoMonsters, Some(trace_ignore));
+    }
     if tr.trace.fraction != 1.0 {
         // `FNullEnt(tr.pHit)`: the world counts as none.
         let hit_player = tr

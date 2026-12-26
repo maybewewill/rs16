@@ -207,6 +207,7 @@ fn fire_now(
 
 /// The class `DelayedUse` (`CBaseDelay::DelayThink`): a temporary entity that uses its `target`
 /// (and removes its `killtarget`) when its think is due, then goes.
+#[derive(Clone)]
 struct DelayedUse {
     kill_target: Option<String>,
 }

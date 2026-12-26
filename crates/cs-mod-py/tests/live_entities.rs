@@ -71,6 +71,59 @@ fn a_trace_says_what_it_hit() {
     assert!((165.0..170.0).contains(&end), "{end}");
 }
 
+const MANY: &str = r#"
+@mod.timer(0.5, repeat=False)
+def many():
+    crates = [mod.create_entity("info_target") for _ in range(100)]
+    rows = [(e, (30.0 * i, 0, 500), 2, "crate %d" % i) for i, e in enumerate(crates)]
+    note(str(mod.set_entities(["origin", "solid", "netname"], rows)))
+    for e in crates:
+        e.set_size((-8, -8, -8), (8, 8, 8))
+    note(f"{crates[99].origin} {crates[7].netname}")
+
+    lines = [((30.0 * i, 0, 600), (30.0 * i, 0, 400)) for i in range(101)]
+    hits = mod.trace_lines(lines)
+    one = mod.trace_line(*lines[3])
+    note(str(all(t.entity == e and 508 <= t.end[2] < 508.1 for t, e in zip(hits, crates))))
+    note(f"{len(hits)} {hits[100].entity} {hits[3].fraction == one.fraction}")
+    note(str(mod.trace_lines(lines[:2], skip=crates[0])[0].entity))
+
+    crates[5].remove()
+    gone = mod.set_entities(["health"], [(e, 10 + i) for i, e in enumerate(crates)])
+    note(f"{gone == [crates[5]]} {crates[4].health} {crates[6].health}")
+
+    for call in (lambda: mod.set_entities(["health"], [(crates[0], 1, 2)]),
+                 lambda: mod.set_entities(["healt"], []),
+                 lambda: mod.set_entities(["origin"], [(crates[0], 7)]),
+                 lambda: mod.trace_lines([(1, 2, 3)]),
+                 lambda: mod.trace_lines([((1, 2, 3), 4)])):
+        try:
+            call()
+            note("done")
+        except ValueError as error:
+            note(str(error))
+"#;
+
+/// A plugin with many entities sets and traces them with one call, as if it did one after another.
+#[test]
+fn many_at_once_is_the_same_as_one_after_another() {
+    let seen = said(&[("many", MANY)], 0, 1.0);
+    let wanted = [
+        "[]",
+        "(2970.0, 0.0, 500.0) crate 7",
+        "True",
+        "101 None True",
+        "None",
+        "True 14.0 16.0",
+        "a row is an entity and 1 values",
+        "an entity has no field `healt`",
+        "argument 2 must be three numbers",
+        "argument 1 must be a list of starts and ends",
+        "argument 2 must be three numbers",
+    ];
+    assert_eq!(seen[0], wanted.join(" "));
+}
+
 /// The example of the modding guide, asked for by a timer instead of a player's chat.
 #[test]
 fn the_example_of_the_guide_works() {

@@ -101,6 +101,7 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[("set_view", |d, vm, p| {
     let Some(entity) = d.eng.create_entity("info_target") else {
         return Ok(0);
     };
+    d.eng.keep_out_of_past(entity);
     d.eng.set_model(entity, MODEL);
     if let Some(v) = d.eng.ent_mut(entity) {
         v.classname = "VexdCam".to_string();

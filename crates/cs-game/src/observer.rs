@@ -181,8 +181,9 @@ fn valid_target(
     }
     let target = g.players.get(usize::from(slot))?.as_ref()?;
     let own_team = g.players.get(usize::from(observer))?.as_ref()?.team;
-    let v = eng.ent(eng.client_edict(slot))?;
-    if v.iuser1 != OBS_NONE || v.effects & EF_NODRAW != 0 {
+    let id = eng.client_edict(slot);
+    let v = eng.ent(id)?;
+    if v.iuser1 != OBS_NONE || v.effects & EF_NODRAW != 0 || !eng.sees(observer, id) {
         return None;
     }
     if target.team == Team::Unassigned || (same_team && target.team != own_team) {
@@ -870,6 +871,56 @@ pub(crate) fn start_observer(
     crate::player::reset_max_speed(g, eng, slot);
     // Tell all clients this player is now a spectator.
     send_raw(eng, MsgDest::All, "Spectator", &[index_of(slot) as u8, 1]);
+}
+
+/// For plugins: the player of `slot`, alive or dead, leaves the body and flies about freely from
+/// `position` on, until the next spawn. With `keys` jump and attack change the view as they do for
+/// the dead. `false`: the player has not joined a team.
+pub fn fly_about(
+    g: &mut GameState,
+    eng: &mut EngineApi<'_>,
+    slot: u8,
+    position: Vec3,
+    view_angle: Vec3,
+    keys: bool,
+) -> bool {
+    let index = usize::from(slot);
+    let Some(p) = g.players.get_mut(index).and_then(Option::as_mut) else {
+        return false;
+    };
+    if p.joining != crate::teams::JoinState::Joined {
+        return false;
+    }
+    let lived = std::mem::replace(&mut p.alive, false);
+    let last_mode = std::mem::replace(&mut p.obs.last_mode, OBS_ROAMING);
+    let id = eng.client_edict(slot);
+    if lived {
+        if p.has_c4 {
+            crate::inventory::drop_player_item(g, eng, slot, Some("weapon_c4"));
+        }
+        crate::inventory::remove_all_items(g, eng, slot, true);
+        crate::player::set_progress_bar_time(g, eng, slot, 0);
+        crate::buy::buy_zone_icon_clear(g, eng, slot);
+        crate::messages::set_scoreboard_attributes(g, eng, index);
+    }
+    start_observer(g, eng, slot, position, view_angle);
+    set_target(g, slot, None);
+    if let Some(p) = g.players[index].as_mut() {
+        p.obs.last_mode = last_mode;
+        p.obs.can_switch = keys;
+    }
+    if let Some(v) = eng.ent_mut(id) {
+        v.deadflag = crate::player::DEAD_RESPAWNABLE;
+        v.velocity = Vec3::ZERO;
+        (v.iuser1, v.iuser2, v.iuser3) = (OBS_ROAMING, 0, 0);
+    }
+    send_raw(eng, MsgDest::One(slot), "Crosshair", &[1]);
+    // Outside the walls nothing would reach it.
+    eng.set_hears_all(slot, !keys);
+    if lived {
+        crate::rules::check_win_conditions(g, eng);
+    }
+    true
 }
 
 /// The part of `CBasePlayer::Killed` that concerns the camera: a dying player cannot switch

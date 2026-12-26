@@ -290,6 +290,7 @@ impl<G: GameDll> Server<G> {
         }
         self.edicts.reset_client(slot);
         self.world.forget(u16::from(slot) + 1);
+        self.outbox.client_left(slot);
         self.customizations.remove_slot(slot);
         if let Some(t) = self.next_pings_at.get_mut(index) {
             *t = 0.0;

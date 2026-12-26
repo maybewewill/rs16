@@ -98,7 +98,7 @@ const fn both(name: &'static str, get: &'static str, set: &'static str, answer: 
 }
 
 /// A list of the answer as a tuple.
-fn tuple(vm: &mut PyVm, value: LiveValue) -> Result<PyVal, PyError> {
+pub(super) fn tuple(vm: &mut PyVm, value: LiveValue) -> Result<PyVal, PyError> {
     let LiveValue::List(all) = value else {
         return from_live(vm, value);
     };

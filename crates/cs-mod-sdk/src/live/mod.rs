@@ -10,8 +10,10 @@ use cs_mod_api::LiveValue;
 use crate::bridge::HostBridge;
 use crate::player::Player;
 
+pub mod bots;
 pub mod call;
 pub mod clients;
+pub mod control;
 pub mod cvars;
 pub mod data;
 pub mod entities;
@@ -21,6 +23,7 @@ pub mod huds;
 pub mod looking;
 pub mod map;
 pub mod messages;
+pub mod past;
 pub mod places;
 pub mod round;
 pub mod skins;
@@ -32,10 +35,11 @@ pub mod zones;
 pub use call::Reply;
 pub use cvars::{Cvar, CvarInfo};
 pub use data::PlayerData;
-pub use entities::{Entity, Ignore, Trace, trace_hull, trace_line};
+pub use entities::{Entity, Ignore, Trace, set_entities, trace_hull, trace_line, trace_lines};
 pub use huds::Hud;
 pub use looking::{CallTime, call_times, trace_texture};
 pub use messages::Message;
+pub use past::Rewind;
 pub use places::{
     Place, Spot, add_place, change_place, note_place, place, place_in_view, places, places_near,
     places_revision, remove_place, save_places, unsaved_places,
@@ -55,8 +59,7 @@ pub trait FromLive: Sized {
 /// Calls `name` and reads the answer as `T`.
 pub fn ask<T: FromLive>(host: &mut impl HostBridge, name: &str, args: &[LiveValue]) -> Answer<T> {
     let value = host.live(name, args)?;
-    let what = format!("`{name}` answered with something else: {value:?}");
-    T::from_live(value).ok_or(what)
+    T::from_live(value).ok_or_else(|| format!("`{name}` answered with something else"))
 }
 
 /// An empty text stands for nothing.
@@ -132,16 +135,16 @@ impl<T: FromLive> FromLive for Vec<T> {
 
 /// The bytes of the arguments, for `live_call`.
 pub fn encode(args: &[LiveValue]) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(32 * args.len());
     args.iter().for_each(|x| x.encode(&mut out));
     out
 }
 
-/// What `live_result` wrote: the answer, or the text of an error.
-pub fn decode(ok: bool, bytes: &[u8]) -> Answer<LiveValue> {
-    if !ok {
-        return Err(String::from_utf8_lossy(bytes).into_owned());
-    }
-    let value = LiveValue::decode_all(bytes).and_then(|mut all| all.pop());
-    value.ok_or_else(|| "the answer cannot be read".to_string())
+/// The answer in what `live_result` wrote.
+pub fn decode(mut bytes: &[u8]) -> Answer<LiveValue> {
+    LiveValue::decode(&mut bytes).ok_or_else(unreadable)
+}
+
+pub(crate) fn unreadable() -> String {
+    "the answer cannot be read".to_string()
 }

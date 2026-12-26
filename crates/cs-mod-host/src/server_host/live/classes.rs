@@ -2,7 +2,7 @@
 //! plugins they call back, and when a map, a player or a plugin goes.
 
 use super::super::*;
-use super::{Call, data, huds, looks, menus, skins, tasks, zones};
+use super::{Call, control, data, huds, looks, menus, past, skins, tasks, zones};
 use crate::live::{LiveError, LiveValue};
 use crate::runtime::{CALL_DROP, CALL_LAST};
 use cs_mod_api::AdminFlags;
@@ -10,7 +10,9 @@ use glam::Vec3;
 
 #[derive(Default)]
 pub(in crate::server_host) struct Classes {
+    pub control: control::Control,
     pub data: data::Data,
+    pub past: past::Past,
     pub huds: huds::Huds,
     pub looks: looks::Looks,
     pub menus: menus::Menus,
@@ -27,8 +29,10 @@ pub(in crate::server_host) struct Classes {
 impl Classes {
     /// The plugin is gone, stopped or loaded anew: nothing of it stays.
     pub fn forget_mod(&mut self, mod_id: &str) {
+        self.control.forget_mod(mod_id);
         self.asks.forget_mod(mod_id);
         self.data.forget_mod(mod_id);
+        self.past.forget_mod(mod_id);
         self.huds.forget_mod(mod_id);
         self.skins.forget_mod(mod_id);
         self.looks.all_changed();
@@ -38,6 +42,7 @@ impl Classes {
     }
 
     pub fn client_left(&mut self, slot: u8) {
+        self.control.client_left(slot);
         self.data.client_left(slot);
         let asked = self.asks.client_left(slot);
         self.unused.extend(asked);
@@ -49,12 +54,19 @@ impl Classes {
     }
 
     pub fn map_end(&mut self, now: f64) {
+        self.control.map_end();
         self.huds.map_end();
         self.looks.map_end();
         self.menus.map_end();
         self.zones.map_end();
         let ended = self.tasks.map_end(now);
         self.unused.extend(ended);
+    }
+
+    /// The time of the game is an earlier one.
+    pub fn went_back(&mut self, now: f64) {
+        self.looks.all_changed();
+        self.zones.went_back(now);
     }
 
     pub fn map_start(&mut self, now: f64) {
@@ -96,6 +108,8 @@ pub(in crate::server_host) fn tick(
     mut game: Option<&mut GameState>,
     eng: &mut EngineApi<'_>,
 ) {
+    control::tick(core_arc, eng);
+    past::tick(core_arc, eng);
     menus::tick(core_arc, game.as_deref(), eng);
     tasks::tick(core_arc, game.as_deref_mut(), eng);
     super::asks::tick(core_arc, game.as_deref_mut(), eng);

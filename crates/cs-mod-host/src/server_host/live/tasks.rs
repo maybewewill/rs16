@@ -100,7 +100,7 @@ pub(super) fn tick(
     game: Option<&mut GameState>,
     eng: &mut EngineApi<'_>,
 ) {
-    let now = eng.time();
+    let now = eng.clock();
     let lock = || core_arc.lock().unwrap_or_else(|e| e.into_inner());
     let mut due: Vec<(f64, String, i32)> = {
         let core = lock();
@@ -181,7 +181,7 @@ impl Call<'_, '_> {
         name: Option<String>,
         keep: bool,
     ) -> Answer {
-        let now = self.eng.time();
+        let now = self.eng.clock();
         self.classes(|classes| {
             let every_map = classes.is_loading(self.mod_id) && player.is_none();
             let old = classes
@@ -239,7 +239,7 @@ impl Call<'_, '_> {
     /// `task, seconds`: runs after this time, and from then on in this distance.
     fn task_change(&mut self) -> Answer {
         self.which_task()?;
-        let (seconds, now) = (self.seconds(1)?, self.eng.time());
+        let (seconds, now) = (self.seconds(1)?, self.eng.clock());
         Ok(self
             .classes(|classes| {
                 let task = classes.tasks.find(self.mod_id, self.arg(0));
@@ -260,7 +260,7 @@ impl Call<'_, '_> {
     /// The seconds until it runs next, nothing when there is no such task.
     fn task_left(&mut self) -> Answer {
         self.which_task()?;
-        let now = self.eng.time();
+        let now = self.eng.clock();
         let left = self.classes(|classes| {
             let task = classes.tasks.find(self.mod_id, self.arg(0))?;
             task.waits().then(|| (task.due - now).max(0.0) as f32)

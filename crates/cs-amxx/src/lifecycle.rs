@@ -408,7 +408,7 @@ impl AmxxRuntime {
             self.queue_config(&path);
         }
         self.dispatch_forward_all(eng, hooks, "OnAutoConfigsBuffered", &[]);
-        self.state.configs = Configs::MapAt(eng.time() + MAP_CONFIG_DELAY);
+        self.state.configs = Configs::MapAt(eng.clock() + MAP_CONFIG_DELAY);
     }
 
     fn queue_config(&mut self, path: &str) {
@@ -471,8 +471,8 @@ impl AmxxRuntime {
         let id = i32::from(slot) + 1;
         self.state.arrivals[usize::from(slot)] = Arrival {
             connecting: true,
-            connected: eng.time(),
-            entered: eng.time(),
+            connected: eng.clock(),
+            entered: eng.clock(),
         };
         self.state.refresh_player(eng, hooks, slot);
         let mut refused = false;
@@ -532,10 +532,10 @@ impl AmxxRuntime {
         let arrival = &mut self.state.arrivals[i];
         if !arrival.connecting {
             // A bot is put in without connecting first.
-            arrival.connected = eng.time();
+            arrival.connected = eng.clock();
         }
         arrival.connecting = false;
-        arrival.entered = eng.time();
+        arrival.entered = eng.clock();
         self.state.map_stats.joined(i + 1);
         self.state.hud_channels[i] = Default::default();
         self.on_client_authorized(eng, hooks, slot);
@@ -628,7 +628,7 @@ impl AmxxRuntime {
                 self.state.weapon_seen(eng, slot, weapon, clip);
             }
         }
-        self.state.map_stats.frame(eng.time());
+        self.state.map_stats.frame(eng.clock());
         self.with_host(eng, hooks, |host, vm| host.sync_cvars(vm));
         self.read_log(eng, hooks);
         self.run_configs(eng, hooks);
@@ -662,7 +662,7 @@ impl AmxxRuntime {
 
     fn run_configs(&mut self, eng: &mut EngineApi<'_>, hooks: &mut dyn AmxxCsHooks) {
         match self.state.configs {
-            Configs::MapAt(time) if eng.time() >= time => {
+            Configs::MapAt(time) if eng.clock() >= time => {
                 let map = eng.map_name().to_string();
                 let dir = format!("{}/maps", self.info("amxx_configsdir"));
                 if self.install {

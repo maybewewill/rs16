@@ -222,7 +222,7 @@ pub(crate) const HOST_NATIVES: &[(&str, NativeFn)] = &[
         } else {
             a.connected
         };
-        Ok((d.eng.time() - since).max(0.0) as i32)
+        Ok((d.eng.clock() - since).max(0.0) as i32)
     }),
     ("engclient_print", |d, vm, p| {
         let to = d.targets(vm, p, 1)?;

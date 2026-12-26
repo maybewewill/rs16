@@ -3,7 +3,8 @@
 //! server natives, `.csmod` package/dep loading & hot reload, client HUD/usermsg/input mods,
 //! and SHA-256 verified auto-download skipping original CS 1.6 clients.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use cs_clientcore::{ConnState, Connection, ConnectionConfig};
 use cs_cvar::CVarRegistry;
@@ -12,14 +13,14 @@ use cs_engine::walk_game::WalkGame;
 use cs_engine::{Server, ServerConfig, ServerMap};
 use cs_mod_api::{
     CsModArchive, HookAction, HookId, HookPhase, HudDrawCmd, MOD_CAPABILITY_KEY, ModManifest,
-    Permissions,
+    Permissions, sha256_hex,
 };
 use cs_mod_host::natives::{EngineOp, HookRegistration};
 use cs_mod_host::package::topo_sort_packages;
 use cs_mod_host::runtime::{ModCallOutcome, ModExecContext, ModInstance, ModRuntime, RuntimeError};
 use cs_mod_host::{
     ApprovalPolicy, ClientModHost, ClientModStatus, ClientModTransfer, LoadedPackage, ModStatus,
-    ModdedGame, ServerModHost, TransferError, compile_wat_to_wasm, discover_packages,
+    ModdedGame, ServerModHost, TransferError, WasmiRuntime, compile_wat_to_wasm, discover_packages,
     load_package_csmod,
 };
 use cs_platform::MemoryStorage;
@@ -340,6 +341,89 @@ impl ModRuntime for MockRuntime {
     ) -> Result<Box<dyn ModInstance>, RuntimeError> {
         Ok(Box::new(MockInst))
     }
+}
+
+/// The runtime of a host that the test looks into, too.
+struct Shared(Arc<WasmiRuntime>);
+
+impl ModRuntime for Shared {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+    fn instantiate(
+        &self,
+        mod_id: &str,
+        wasm: &[u8],
+        permissions: Permissions,
+        max_memory_bytes: usize,
+    ) -> Result<Box<dyn ModInstance>, RuntimeError> {
+        self.0
+            .instantiate(mod_id, wasm, permissions, max_memory_bytes)
+    }
+    fn instantiate_known(
+        &self,
+        sha256: &str,
+        mod_id: &str,
+        wasm: &[u8],
+        permissions: Permissions,
+        max_memory_bytes: usize,
+    ) -> Result<Box<dyn ModInstance>, RuntimeError> {
+        self.0
+            .instantiate_known(sha256, mod_id, wasm, permissions, max_memory_bytes)
+    }
+    fn keep_only(&self, used: &BTreeSet<&str>) {
+        self.0.keep_only(used);
+    }
+}
+
+/// A plugin that breaks finds its compiled module when it starts again; that of a file that was
+/// replaced, and of a plugin that is gone, is not kept.
+#[test]
+fn compiled_modules_are_kept_as_long_as_a_plugin_has_them() {
+    let breaks = |message: &str| {
+        let wat = format!(
+            r#"(module
+                (import "cs16_mod" "hook_register" (func $reg (param i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 0) "{message}")
+                (func (export "cs_mod_init") (result i32)
+                    (drop (call $reg (i32.const 11) (i32.const 0) (i32.const 0)))
+                    (i32.const 0))
+                (func (export "cs_mod_hook") (param i32 i32) (result i32)
+                    unreachable))"#
+        );
+        make_pkg("breaks", "", Some(&wat), None)
+    };
+    let sha256 = |pkg: &LoadedPackage| sha256_hex(pkg.server_wasm.as_ref().unwrap());
+    let runtime = Arc::new(WasmiRuntime::new());
+    let shared = Box::new(Shared(Arc::clone(&runtime)));
+    let mut host = ServerModHost::with_runtime(shared, Box::new(MemoryStorage::default()));
+    let (one, two) = (breaks("one"), breaks("two"));
+    host.load_package(one.clone()).unwrap();
+    let mut server = Server::new(
+        ServerConfig::default(),
+        ServerMap::stub("de_dust2"),
+        ModdedGame::new(WalkGame::new(MoveParams::default()), host),
+        DeltaRegistry::cs16_default(),
+        CVarRegistry::new_with_defaults(),
+    );
+    let mut hub = LoopbackHub::new();
+    server.frame(&mut hub, 0.01);
+    let broken = |host: &ServerModHost| matches!(host.list_mods()[0].status, ModStatus::Faulted(_));
+    assert!(broken(&server.game().host));
+    assert_eq!(runtime.compiled(), [sha256(&one)]);
+    server.change_map(ServerMap::stub("de_inferno"));
+    assert_eq!(runtime.compiled(), [sha256(&one)]);
+
+    let host = &mut server.game_mut().host;
+    host.load_package(two.clone()).unwrap();
+    assert_eq!(runtime.compiled(), [sha256(&two)]);
+    let mut empty = two.clone();
+    empty.server_wasm = Some(b"no module".to_vec());
+    host.load_package(empty).unwrap_err();
+    assert_eq!(runtime.compiled(), [sha256(&two)], "the old one goes on");
+    host.unload_mod("breaks");
+    assert!(runtime.compiled().is_empty());
 }
 
 #[test]

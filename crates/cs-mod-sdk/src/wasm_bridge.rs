@@ -1044,7 +1044,11 @@ macro_rules! cs16_wasm_host_bridge {
                 name: &str,
                 args: &[$crate::LiveValue],
             ) -> Result<$crate::LiveValue, String> {
-                let args = $crate::live::encode(args);
+                let answer = self.live_bytes(name, &$crate::live::encode(args))?;
+                $crate::live::decode(&answer)
+            }
+
+            fn live_bytes(&mut self, name: &str, args: &[u8]) -> Result<Vec<u8>, String> {
                 let len = raw::live_call(
                     name.as_ptr() as i32,
                     name.len() as i32,
@@ -1055,7 +1059,10 @@ macro_rules! cs16_wasm_host_bridge {
                 let mut out = vec![0u8; usize::try_from(len).unwrap_or(512)];
                 let got = raw::live_result(out.as_mut_ptr() as i32, out.len() as i32);
                 out.truncate(usize::try_from(got).unwrap_or(0));
-                $crate::live::decode(len >= 0, &out)
+                match len >= 0 {
+                    true => Ok(out),
+                    false => Err(String::from_utf8_lossy(&out).into_owned()),
+                }
             }
 
             fn emit_sound(&mut self, ent_idx: u16, channel: u8, sample: &str, volume: f32) -> i32 {

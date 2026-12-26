@@ -77,6 +77,11 @@ impl HintQueue {
         self.messages.clear();
     }
 
+    /// The time of the game went `seconds` back.
+    pub(crate) fn go_back(&mut self, seconds: f32) {
+        self.message_end -= seconds;
+    }
+
     /// `CHintMessageQueue::AddMessage` (no arguments): always succeeds.
     fn add_message(&mut self, text: &str, duration: f32, is_hint: bool) -> bool {
         self.messages.push_back(QueuedHint {

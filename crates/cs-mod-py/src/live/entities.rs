@@ -10,6 +10,7 @@ pub(super) const TOPIC: Topic = Topic {
             &["origin", "radius", "classname"],
             from_live,
         ),
+        Method("set_entities", "ents_set", &["fields", "rows"], from_live),
         Method(
             "trace_line",
             "trace_line",
@@ -22,6 +23,12 @@ pub(super) const TOPIC: Topic = Topic {
             &["start", "end", "hull", "ignore", "skip"],
             trace_result,
         ),
+        Method(
+            "trace_lines",
+            "trace_lines",
+            &["lines", "ignore", "skip"],
+            trace_results,
+        ),
     ],
     entity: &[
         Method("spawn", "ent_spawn", &[], yes_no),
@@ -30,6 +37,15 @@ pub(super) const TOPIC: Topic = Topic {
     ],
     ..Topic::EMPTY
 };
+
+fn trace_results(vm: &mut PyVm, value: LiveValue) -> Result<PyVal, PyError> {
+    let LiveValue::List(all) = value else {
+        return Ok(PyVal::None);
+    };
+    let traces = all.into_iter().map(|one| trace_result(vm, one));
+    let traces = traces.collect::<Result<Vec<_>, _>>()?;
+    Ok(PyVal::Handle(vm.alloc(HeapObj::List(traces))?))
+}
 
 /// The object a trace gives back.
 fn trace_result(vm: &mut PyVm, value: LiveValue) -> Result<PyVal, PyError> {

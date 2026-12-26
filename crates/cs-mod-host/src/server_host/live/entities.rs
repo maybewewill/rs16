@@ -1,8 +1,8 @@
 //! Entities and traces.
 
 use cs_amxx::entities::{self, Value, Var};
-use cs_engine::MoveFilter;
 use cs_engine::collision::Hull;
+use cs_engine::{EntTrace, MoveFilter};
 use glam::Vec3;
 
 use super::*;
@@ -22,6 +22,7 @@ pub(super) const FUNCTIONS: &[Function] = &[
     ("ent_set_size", Permission::Entities, Live, |c| {
         c.ent_set_size()
     }),
+    ("ents_set", Permission::Entities, Live, |c| c.ents_set()),
     ("ents_by_class", Permission::Entities, Live, |c| {
         c.ents_by_class()
     }),
@@ -30,6 +31,7 @@ pub(super) const FUNCTIONS: &[Function] = &[
     }),
     ("trace_line", Permission::Traces, Live, |c| c.trace_line()),
     ("trace_hull", Permission::Traces, Live, |c| c.trace_hull()),
+    ("trace_lines", Permission::Traces, Live, |c| c.trace_lines()),
 ];
 
 pub(super) fn vec3(v: Vec3) -> LiveValue {
@@ -108,9 +110,41 @@ impl Call<'_, '_> {
 
     fn ent_set(&mut self) -> Answer {
         let (id, var) = (self.entity(0)?, self.field(1)?);
-        self.set(id, var)?;
+        self.set(id, var, 2)?;
         self.touched.entity(id.index);
         Ok(LiveValue::None)
+    }
+
+    /// Names of fields, and rows of an entity and its value for each of them. What is gone is left
+    /// out and comes back as a list.
+    fn ents_set(&mut self) -> Answer {
+        let names = self.list(0)?.iter().map(|name| match name {
+            LiveValue::Text(name) => field(name),
+            _ => Err(self.wrong(0, "a list of names")),
+        });
+        let fields = names.collect::<Result<Vec<_>, _>>()?;
+        let mut gone = Vec::new();
+        for row in self.list(1)? {
+            let LiveValue::List(row) = row else {
+                return Err(self.wrong(1, "a list of rows"));
+            };
+            if row.len() != fields.len() + 1 {
+                return Err(LiveError::value(format!(
+                    "a row is an entity and {} values",
+                    fields.len()
+                )));
+            }
+            self.args = row;
+            let Some(id) = self.find(0)? else {
+                gone.push(row[0].clone());
+                continue;
+            };
+            self.touched.entity(id.index);
+            for (at, var) in fields.iter().enumerate() {
+                self.set(id, *var, at + 1)?;
+            }
+        }
+        Ok(LiveValue::List(gone))
     }
 
     fn ent_set_size(&mut self) -> Answer {
@@ -161,38 +195,49 @@ impl Call<'_, '_> {
         self.trace(3, Some(hull))
     }
 
-    /// `start`, `end`, and from `at` on what to pass through: 0 nothing, 1 players and all else
-    /// that is no brush, 2 as a missile; an entity to leave out.
+    /// `start`, `end`, and from `at` on what to pass through.
     fn trace(&mut self, at: usize, hull: Option<Hull>) -> Answer {
         let (start, end) = (self.vec3(0)?, self.vec3(1)?);
+        let (filter, skip) = self.passes(at)?;
+        Ok(trace_value(match hull {
+            None => self.eng.trace_line(start, end, filter, skip),
+            Some(hull) => self.eng.trace_hull_ents(start, end, hull, filter, skip),
+        }))
+    }
+
+    /// Many lines, each a list of start and end, with the same things to pass through.
+    fn trace_lines(&mut self) -> Answer {
+        let (filter, skip) = self.passes(1)?;
+        let mut hits = Vec::new();
+        for line in self.list(0)? {
+            let LiveValue::List(line) = line else {
+                return Err(self.wrong(0, "a list of starts and ends"));
+            };
+            self.args = line;
+            let (start, end) = (self.vec3(0)?, self.vec3(1)?);
+            hits.push(trace_value(self.eng.trace_line(start, end, filter, skip)));
+        }
+        Ok(LiveValue::List(hits))
+    }
+
+    /// What a trace goes through: 0 nothing, 1 players and all else that is no brush, 2 as a
+    /// missile; and an entity to leave out.
+    fn passes(&self, at: usize) -> Result<(MoveFilter, Option<EdictId>), LiveError> {
         let filter = match self.arg(at) {
             LiveValue::None | LiveValue::Int(0) => MoveFilter::Normal,
             LiveValue::Int(1) => MoveFilter::NoMonsters,
             LiveValue::Int(2) => MoveFilter::Missile,
             _ => return Err(LiveError::value("what to ignore is 0, 1 or 2")),
         };
-        let skip = self.find(at + 1)?;
-        let hit = match hull {
-            None => self.eng.trace_line(start, end, filter, skip),
-            Some(hull) => self.eng.trace_hull_ents(start, end, hull, filter, skip),
-        };
-        let t = hit.trace;
-        Ok(LiveValue::List(vec![
-            LiveValue::Float(t.fraction),
-            vec3(t.end_pos),
-            vec3(t.plane_normal),
-            entity_value(hit.ent.filter(|_| t.fraction < 1.0 || t.start_solid)),
-            LiveValue::Int(t.hitgroup.into()),
-            LiveValue::Int(t.all_solid.into()),
-            LiveValue::Int(t.start_solid.into()),
-        ]))
+        Ok((filter, self.find(at + 1)?))
     }
 
-    fn set(&mut self, id: EdictId, var: Var) -> Result<(), LiveError> {
+    /// Sets a field to the argument `at`.
+    fn set(&mut self, id: EdictId, var: Var, at: usize) -> Result<(), LiveError> {
         let refuse = |why: &str| Err(LiveError::value(why));
         match var {
             Var::Model => {
-                let name = self.model(2)?;
+                let name = self.model(at)?;
                 if name.is_empty() {
                     if let Some(v) = self.eng.ent_mut(id) {
                         v.model.clear();
@@ -204,34 +249,34 @@ impl Call<'_, '_> {
                 return Ok(());
             }
             Var::Origin => {
-                let origin = self.vec3(2)?;
+                let origin = self.vec3(at)?;
                 self.eng.set_origin(id, origin);
                 return match self.eng.ent(id).is_some_and(|v| v.origin == origin) {
                     true => Ok(()),
                     false => refuse("this place is outside of the world"),
                 };
             }
-            Var::Viewmodel2 | Var::Weaponmodel2 => drop(self.model(2)?),
+            Var::Viewmodel2 | Var::Weaponmodel2 => drop(self.model(at)?),
             // A number that is in no table ends the game of everybody who sees the entity.
             Var::Modelindex => return refuse("`modelindex` is only read; set `model`"),
             Var::ContainingEntity => return refuse("`containing_entity` is only read"),
             Var::Solid => {
                 let brush = self.eng.ent(id).is_some_and(|v| v.model.starts_with('*'));
-                match self.int(2)? {
+                match self.int(at)? {
                     0..=3 => {}
                     4 if brush => {}
                     4 => return refuse("only an entity with a brush model (`*1`) can be solid 4"),
                     n => return refuse(&format!("there is no `solid` {n}: 0 to 4")),
                 }
             }
-            Var::Movetype if !(0..=13).contains(&self.int(2)?) => {
+            Var::Movetype if !(0..=13).contains(&self.int(at)?) => {
                 return refuse("`movetype` is 0 to 13");
             }
             _ => {}
         }
         let memory = self.memory;
         let old = self.with_hooks(|eng, hooks| entities::get(eng, hooks, memory, id, var));
-        let mut value = self.like(&old)?;
+        let mut value = self.like(&old, at)?;
         if let (Var::Flags, Value::Int(new), Value::Int(old)) = (var, &mut value, &old) {
             *new = allowed_flags(*old as u32, *new as u32) as i32;
         }
@@ -244,24 +289,24 @@ impl Call<'_, '_> {
     }
 
     /// The new value of a field, which has to be of the same kind as the old one.
-    fn like(&self, old: &Value) -> Result<Value, LiveError> {
+    fn like(&self, old: &Value, at: usize) -> Result<Value, LiveError> {
         Ok(match old {
             Value::Int(_) => {
-                let x = self.int(2)?;
+                let x = self.int(at)?;
                 // Bits of an unsigned number are all right too.
                 let bits = || u32::try_from(x).map(|x| x as i32);
                 let value = i32::try_from(x).or_else(|_| bits());
                 Value::Int(value.map_err(|_| LiveError::value(format!("{x} is too big")))?)
             }
-            Value::Byte(_) => Value::Byte(byte(self.arg(2))?),
-            Value::Float(_) => Value::Float(self.float(2)?),
-            Value::Vector(_) => Value::Vector(self.vec3(2)?),
-            Value::Text(_) => Value::Text(self.text(2)?),
-            Value::Edict(_) => Value::Edict(match self.arg(2) {
+            Value::Byte(_) => Value::Byte(byte(self.arg(at))?),
+            Value::Float(_) => Value::Float(self.float(at)?),
+            Value::Vector(_) => Value::Vector(self.vec3(at)?),
+            Value::Text(_) => Value::Text(self.text(at)?),
+            Value::Edict(_) => Value::Edict(match self.arg(at) {
                 LiveValue::None => None,
-                _ => Some(self.entity(2)?),
+                _ => Some(self.entity(at)?),
             }),
-            Value::Bytes(old) => match self.arg(2) {
+            Value::Bytes(old) => match self.arg(at) {
                 LiveValue::List(all) if all.len() == old.len() => {
                     Value::Bytes(all.iter().map(byte).collect::<Result<_, _>>()?)
                 }
@@ -276,10 +321,26 @@ impl Call<'_, '_> {
     }
 
     fn field(&self, at: usize) -> Result<Var, LiveError> {
-        let name = self.text(at)?;
-        entities::field(&name)
-            .ok_or_else(|| LiveError::value(format!("an entity has no field `{name}`")))
+        field(&self.text(at)?)
     }
+}
+
+fn field(name: &str) -> Result<Var, LiveError> {
+    let var = entities::field(name);
+    var.ok_or_else(|| LiveError::value(format!("an entity has no field `{name}`")))
+}
+
+fn trace_value(hit: EntTrace) -> LiveValue {
+    let t = hit.trace;
+    LiveValue::List(vec![
+        LiveValue::Float(t.fraction),
+        vec3(t.end_pos),
+        vec3(t.plane_normal),
+        entity_value(hit.ent.filter(|_| t.fraction < 1.0 || t.start_solid)),
+        LiveValue::Int(t.hitgroup.into()),
+        LiveValue::Int(t.all_solid.into()),
+        LiveValue::Int(t.start_solid.into()),
+    ])
 }
 
 fn byte(value: &LiveValue) -> Result<u8, LiveError> {

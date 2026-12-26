@@ -622,6 +622,23 @@ impl CustomWeaponRegistry {
         self.player_weapons.clear();
     }
 
+    /// Who carries which custom weapon.
+    pub(crate) fn bindings(&self) -> &BTreeMap<(u8, WeaponId), String> {
+        &self.player_weapons
+    }
+
+    /// Puts back what [`bindings`](Self::bindings) was, but for the slots that `keep` theirs.
+    pub(crate) fn go_back(
+        &mut self,
+        then: &BTreeMap<(u8, WeaponId), String>,
+        keep: impl Fn(u8) -> bool,
+    ) {
+        self.player_weapons.retain(|(slot, _), _| keep(*slot));
+        let then = then.iter().filter(|((slot, _), _)| !keep(*slot));
+        self.player_weapons
+            .extend(then.map(|(place, name)| (*place, name.clone())));
+    }
+
     pub fn active_for(&self, slot: u8, base: WeaponId) -> Option<&CustomWeaponSpec> {
         let name = self.player_weapons.get(&(slot, base))?;
         self.specs.get(name)

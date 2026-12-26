@@ -275,7 +275,7 @@ enum TrainThink {
 }
 
 /// `func_tracktrain` (`CFuncTrackTrain`, vtable `0x100E41D8`).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct FuncTrackTrain {
     /// `m_ppath`: the node it has passed last.
     path: Option<EdictId>,
@@ -887,7 +887,7 @@ pub(crate) fn drive(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8) -> boo
 }
 
 /// `func_traincontrols` (`CFuncTrainControls`): gives its box to the train it names and goes away.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct FuncTrainControls;
 
 impl GameEntity for FuncTrainControls {

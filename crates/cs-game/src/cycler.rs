@@ -39,7 +39,7 @@ fn anglemod(a: f32) -> f32 {
 
 /// `CBaseAnimating`'s `m_flFrameRate`, `m_fSequenceLoops` and `m_fSequenceFinished`, with
 /// `ResetSequenceInfo` and `StudioFrameAdvance`.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct StudioAnim {
     frame_rate: f32,
     loops: bool,
@@ -100,6 +100,7 @@ impl StudioAnim {
 }
 
 /// `cycler` and `cycler_prdroid`: a model that cycles through its sequences when shot.
+#[derive(Clone)]
 pub(crate) struct Cycler {
     probe: bool,
     animate: bool,
@@ -275,6 +276,7 @@ impl GameEntity for Cycler {
 }
 
 /// `cycler_sprite`: a sprite that animates, can be toggled by use, and steps a frame per hit.
+#[derive(Clone)]
 pub(crate) struct CyclerSprite {
     animate: bool,
     last_time: f32,
@@ -434,7 +436,7 @@ impl GameEntity for CyclerSprite {
 /// targets. The carried item is a [`CyclerWeaponItem`]. (A carried weapon has no edict of its own
 /// in this port, so the prop is removed where retail hides it with `EF_NODRAW` and
 /// `MOVETYPE_FOLLOW`.)
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct WeaponCycler;
 
 impl GameEntity for WeaponCycler {
@@ -594,7 +596,7 @@ impl WeaponBehavior for CyclerWeaponItem {
 
 /// `cycler_wreckage` (`CWreckage`): a burning wreck that puffs smoke inside its box, for
 /// `dmgtime` seconds when that is set, then removes itself.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Wreckage {
     start_time: i32,
     anim: StudioAnim,

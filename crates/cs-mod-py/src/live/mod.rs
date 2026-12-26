@@ -11,7 +11,9 @@ use crate::error::PyError;
 use crate::value::{HeapObj, NativeObjKind, PyVal};
 use crate::vm::{HostBridge, PyVm};
 
+mod bots;
 mod clients;
+mod control;
 pub(crate) mod cvars;
 mod data;
 mod entities;
@@ -21,6 +23,7 @@ mod looking;
 mod made;
 pub(crate) mod map;
 mod messages;
+mod past;
 mod places;
 pub(crate) mod round;
 mod skins;
@@ -34,7 +37,9 @@ pub(crate) use made::{
 };
 
 const TOPICS: &[&Topic] = &[
+    &bots::TOPIC,
     &clients::TOPIC,
+    &control::TOPIC,
     &cvars::TOPIC,
     &data::TOPIC,
     &entities::TOPIC,
@@ -43,6 +48,7 @@ const TOPICS: &[&Topic] = &[
     &huds::TOPIC,
     &looking::TOPIC,
     &messages::TOPIC,
+    &past::TOPIC,
     &places::TOPIC,
     &round::TOPIC,
     &skins::TOPIC,

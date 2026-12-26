@@ -162,6 +162,12 @@ impl Signals {
         self.signal = 0;
     }
 
+    /// The zones the player is in count as just entered, so their icons are sent again.
+    pub(crate) fn signal_again(&mut self) {
+        self.signal |= self.state;
+        self.state = 0;
+    }
+
     /// `GetSignal`: what was raised since the last update.
     pub fn pending(&self) -> u8 {
         self.signal
@@ -175,7 +181,7 @@ impl Signals {
 
 /// `func_buyzone` (`CBuyZone`): a trigger brush in which the players of its team (any team for
 /// `team 0`) may buy.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct BuyZone {
     /// `pev->team`: 0 any, 1 terrorists, 2 counter-terrorists.
     team: i32,
@@ -1752,6 +1758,11 @@ pub(crate) fn is_buy_command(name: &str) -> bool {
             | "cl_setrebuy"
     ) || EQUIPMENT_ALIASES.contains(&name)
         || weapon_alias(name).is_some()
+}
+
+/// Whether `name` is the command that buys one thing.
+pub(crate) fn buys_one_thing(name: &str) -> bool {
+    EQUIPMENT_ALIASES.contains(&name) || weapon_alias(name).is_some()
 }
 
 /// Whether the player stands where it can buy; `None` without a player.

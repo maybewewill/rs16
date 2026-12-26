@@ -18,6 +18,7 @@ use crate::weapons::max_ammo_carry;
 const AMMO_LIFE: f64 = 2.0;
 
 /// Ground ammo pickup (`ammo_9mm`, `ammo_556nato`, etc.).
+#[derive(Clone)]
 pub(crate) struct AmmoPickupEntity {
     class: &'static str,
     ammo_name: &'static str,
@@ -44,6 +45,7 @@ pub(crate) fn carried_item_sound(eng: &mut EngineApi<'_>, slot: u8, channel: u8,
     crate::entity::attach(eng, id, Box::new(CarriedSound));
 }
 
+#[derive(Clone)]
 struct CarriedSound;
 
 impl GameEntity for CarriedSound {
@@ -214,6 +216,7 @@ impl GameEntity for AmmoPickupEntity {
 }
 
 /// Armor vest (`item_kevlar`, `CItemKevlar`) or vest+helmet (`item_assaultsuit`, `CItemAssaultSuit`).
+#[derive(Clone)]
 pub(crate) struct ItemArmor {
     assault: bool,
     picked_up: bool,

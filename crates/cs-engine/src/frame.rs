@@ -748,7 +748,7 @@ impl<G: GameDll> Server<G> {
         {
             let deltas = &self.deltas;
             let baseline_records = &self.baseline_records;
-            let sv_time = self.sv_time;
+            let sv_time = self.clock();
             let real_time = self.real_time;
             #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
             let mut active_tasks: Vec<(
@@ -879,19 +879,26 @@ impl<G: GameDll> Server<G> {
         // `SV_SendClientDatagram`: `svc_time`, then `SV_WriteClientdataToMessage`: the choke
         // byte and the forced view first, and only then the game is asked for the client data.
         let mut header_payload = MsgWriter::new();
-        write_svc_time(&mut header_payload, self.sv_time as f32);
+        write_svc_time(&mut header_payload, self.clock() as f32);
         self.write_choke_and_fixangle(slot, &mut header_payload);
-        let client_data = self.call_game(|game, eng| game.update_client_data(eng, slot));
+        let mut client_data = self.call_game(|game, eng| game.update_client_data(eng, slot));
+        let shown = self.shown_to(slot);
+        if let Some(shown) = &shown {
+            self.past_client_data(shown, &mut client_data);
+        }
         // The weapon list is asked for only when the client has `cl_lw`, and sent only if the
         // game filled it.
-        let weapon_list = if self.client_has_lw(slot) {
+        let weapon_list = if shown.is_none() && self.client_has_lw(slot) {
             let mut list = Box::new([GoldSrcWeaponData::default(); 64]);
             self.call_game_synced(|game, eng| game.get_weapon_data(eng, slot, &mut list))
                 .then_some(list)
         } else {
             None
         };
-        let entities = self.visible_entities(slot);
+        let entities = match &shown {
+            Some(shown) => self.past_entities(slot, shown),
+            None => self.visible_entities(slot),
+        };
         let players = self.frame_players(&entities);
         self.drain_outbox();
         if self.clients[index].state != ClientState::Active {
@@ -1060,7 +1067,7 @@ impl<G: GameDll> Server<G> {
                 from: &no_weapons,
                 to: &weapondata,
             });
-        write_svc_clientdata_with_weapons(w, schema, None, &client_data, weapons, self.sv_time);
+        write_svc_clientdata_with_weapons(w, schema, None, &client_data, weapons, self.clock());
     }
 
     /// `host_client->lw`: the client's `cl_lw`, see `EngineApi::client_lw`.
@@ -1182,6 +1189,11 @@ impl<G: GameDll> Server<G> {
             let Some(edict) = self.edicts.get(ent_id) else {
                 continue;
             };
+            let unseen = &self.outbox.unseen;
+            let with = edict.vars.aiment.map_or(0, |id| unseen.by(id));
+            if (unseen.by(ent_id) | with) & (1 << slot) != 0 {
+                continue;
+            }
             let mut state = entity_state_from_vars(ent, &edict.vars, max_clients_u8);
             let ctx = FullPackCtx {
                 ent,
@@ -1193,6 +1205,7 @@ impl<G: GameDll> Server<G> {
                 viewer_leaves: &viewer_leaves,
             };
             if self.call_game_synced(|game, eng| game.add_to_full_pack(eng, &ctx, &mut state)) {
+                self.outbox.past.to_wire(&mut state);
                 accepted.push(state);
             }
         }

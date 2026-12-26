@@ -6,6 +6,7 @@
 //! queries, and dynamic per-team danger/blocked area costs.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use cs_assets::nav::{
     HidingSpotFlags, NAV_VERSION, NavArea, NavAttribute, NavDir, NavFile, NavLadder, SpotEncounter,
@@ -30,9 +31,17 @@ pub struct HidingSpotRef {
     pub flags: HidingSpotFlags,
 }
 
-/// Runtime navigation mesh with spatial grid indexing and dynamic tactical state.
+/// Runtime navigation mesh with spatial grid indexing and dynamic tactical state. A copy is cheap:
+/// the map is shared, and what the bots note on it is shared until one of the copies changes.
 #[derive(Debug, Clone)]
 pub struct NavMesh {
+    map: Arc<NavMap>,
+    state: Arc<NavState>,
+}
+
+/// What does not change while the map is played.
+#[derive(Debug, Clone)]
+struct NavMap {
     version: u32,
     bsp_size: u32,
     places: Vec<String>,
@@ -52,7 +61,11 @@ pub struct NavMesh {
     grid_size_x: usize,
     grid_size_y: usize,
     grid_cells: Vec<Vec<usize>>,
-    // Dynamic runtime state
+}
+
+/// What the bots note about the areas.
+#[derive(Debug, Clone)]
+struct NavState {
     blocked_areas: Vec<bool>,
     danger: Vec<[f32; NUM_NAV_TEAMS]>,
     danger_timestamp: Vec<[f64; NUM_NAV_TEAMS]>,
@@ -130,7 +143,7 @@ impl NavMesh {
             }
         }
 
-        Self {
+        let map = NavMap {
             version: file.version,
             bsp_size: file.bsp_size,
             places: file.places,
@@ -146,83 +159,92 @@ impl NavMesh {
             grid_size_x,
             grid_size_y,
             grid_cells,
+        };
+        let state = NavState {
             blocked_areas: vec![false; area_count],
             danger: vec![[0.0; NUM_NAV_TEAMS]; area_count],
             danger_timestamp: vec![[0.0; NUM_NAV_TEAMS]; area_count],
             cleared_timestamp: vec![[0.0; NUM_NAV_TEAMS]; area_count],
+        };
+        Self {
+            map: Arc::new(map),
+            state: Arc::new(state),
         }
     }
 
     /// Snapshot the current mesh back into a serializable [`NavFile`].
     pub fn to_nav_file(&self) -> NavFile {
         NavFile {
-            version: if self.version == 0 {
+            version: if self.map.version == 0 {
                 NAV_VERSION
             } else {
-                self.version
+                self.map.version
             },
-            bsp_size: self.bsp_size,
-            places: self.places.clone(),
-            areas: self.areas.clone(),
-            ladders: self.ladders.clone(),
+            bsp_size: self.map.bsp_size,
+            places: self.map.places.clone(),
+            areas: self.map.areas.clone(),
+            ladders: self.map.ladders.clone(),
         }
     }
 
     pub fn version(&self) -> u32 {
-        self.version
+        self.map.version
     }
 
     pub fn bsp_size(&self) -> u32 {
-        self.bsp_size
+        self.map.bsp_size
     }
 
     pub fn set_bsp_size(&mut self, bsp_size: u32) {
-        self.bsp_size = bsp_size;
+        Arc::make_mut(&mut self.map).bsp_size = bsp_size;
     }
 
     pub fn areas(&self) -> &[NavArea] {
-        &self.areas
+        &self.map.areas
     }
 
     pub fn area(&self, idx: usize) -> Option<&NavArea> {
-        self.areas.get(idx)
+        self.map.areas.get(idx)
     }
 
     pub fn area_index_by_id(&self, id: u32) -> Option<usize> {
-        self.area_id_to_idx.get(&id).copied()
+        self.map.area_id_to_idx.get(&id).copied()
     }
 
     pub fn area_by_id(&self, id: u32) -> Option<(usize, &NavArea)> {
         let idx = self.area_index_by_id(id)?;
-        Some((idx, &self.areas[idx]))
+        Some((idx, &self.map.areas[idx]))
     }
 
     pub fn ladders(&self) -> &[NavLadder] {
-        &self.ladders
+        &self.map.ladders
     }
 
     pub fn ladder(&self, idx: usize) -> Option<&NavLadder> {
-        self.ladders.get(idx)
+        self.map.ladders.get(idx)
     }
 
     pub fn ladder_index_by_id(&self, id: u32) -> Option<usize> {
-        self.ladder_id_to_idx.get(&id).copied()
+        self.map.ladder_id_to_idx.get(&id).copied()
     }
 
     pub fn adjacent_indices(&self, area_idx: usize, dir: NavDir) -> &[usize] {
-        self.adj_indices
+        self.map
+            .adj_indices
             .get(area_idx)
             .map_or(&[], |dirs| &dirs[dir.as_index()])
     }
 
     pub fn ladder_up_indices(&self, area_idx: usize) -> &[usize] {
-        self.ladder_up_indices
+        self.map
+            .ladder_up_indices
             .get(area_idx)
             .map_or(&[], Vec::as_slice)
     }
 
     pub fn ladder_down_indices(&self, area_idx: usize) -> &[usize] {
-        self.ladder_down_indices
+        self.map
+            .ladder_down_indices
             .get(area_idx)
             .map_or(&[], Vec::as_slice)
     }
@@ -232,18 +254,18 @@ impl NavMesh {
         if from_idx == to_idx {
             return true;
         }
-        let Some(dirs) = self.adj_indices.get(from_idx) else {
+        let Some(dirs) = self.map.adj_indices.get(from_idx) else {
             return false;
         };
         if dirs.iter().any(|list| list.contains(&to_idx)) {
             return true;
         }
-        let Some(to_area) = self.areas.get(to_idx) else {
+        let Some(to_area) = self.map.areas.get(to_idx) else {
             return false;
         };
         let to_id = to_area.id;
         for &l_idx in self.ladder_up_indices(from_idx) {
-            let l = &self.ladders[l_idx];
+            let l = &self.map.ladders[l_idx];
             if l.top_forward_area_id == Some(to_id)
                 || l.top_left_area_id == Some(to_id)
                 || l.top_right_area_id == Some(to_id)
@@ -253,7 +275,7 @@ impl NavMesh {
             }
         }
         for &l_idx in self.ladder_down_indices(from_idx) {
-            if self.ladders[l_idx].bottom_area_id == Some(to_id) {
+            if self.map.ladders[l_idx].bottom_area_id == Some(to_id) {
                 return true;
             }
         }
@@ -272,17 +294,17 @@ impl NavMesh {
     /// Spatial grid lookup returning the area immediately beneath `pos` (within `beneath_limit`).
     /// Matches `CNavAreaGrid::GetNavArea`.
     pub fn get_nav_area(&self, pos: Vec3, beneath_limit: f32) -> Option<usize> {
-        if self.areas.is_empty() || self.grid_cells.is_empty() {
+        if self.map.areas.is_empty() || self.map.grid_cells.is_empty() {
             return None;
         }
-        let gx = world_to_grid(pos.x, self.grid_min_x, self.grid_size_x);
-        let gy = world_to_grid(pos.y, self.grid_min_y, self.grid_size_y);
-        let cell = &self.grid_cells[gx + gy * self.grid_size_x];
+        let gx = world_to_grid(pos.x, self.map.grid_min_x, self.map.grid_size_x);
+        let gy = world_to_grid(pos.y, self.map.grid_min_y, self.map.grid_size_y);
+        let cell = &self.map.grid_cells[gx + gy * self.map.grid_size_x];
 
         let test_z = pos.z + 5.0;
         let mut best: Option<(usize, f32)> = None;
         for &idx in cell {
-            let area = &self.areas[idx];
+            let area = &self.map.areas[idx];
             if !area.is_overlapping_xy(pos) {
                 continue;
             }
@@ -303,11 +325,11 @@ impl NavMesh {
         if let Some(exact) = self.get_nav_area(pos, 120.0) {
             return Some(exact);
         }
-        if self.areas.is_empty() {
+        if self.map.areas.is_empty() {
             return None;
         }
         let mut best: Option<(usize, f32)> = None;
-        for (idx, area) in self.areas.iter().enumerate() {
+        for (idx, area) in self.map.areas.iter().enumerate() {
             let z = area.z_at(pos.x, pos.y);
             if !any_z && z > pos.z + 72.0 {
                 continue;
@@ -334,6 +356,7 @@ impl NavMesh {
             return Some(exact);
         }
         let mut candidates: Vec<(usize, f32, Vec3)> = self
+            .map
             .areas
             .iter()
             .enumerate()
@@ -361,7 +384,7 @@ impl NavMesh {
     // ---- Places ----
 
     pub fn places(&self) -> &[String] {
-        &self.places
+        &self.map.places
     }
 
     /// Resolve a 1-based `place_id` into its place name (`None` for `UNDEFINED_PLACE` `0`).
@@ -369,12 +392,16 @@ impl NavMesh {
         if place_id == UNDEFINED_PLACE {
             return None;
         }
-        self.places.get((place_id - 1) as usize).map(String::as_str)
+        self.map
+            .places
+            .get((place_id - 1) as usize)
+            .map(String::as_str)
     }
 
     /// Case-insensitive lookup for a place name's 1-based `place_id`.
     pub fn place_id(&self, name: &str) -> Option<u16> {
-        self.places
+        self.map
+            .places
             .iter()
             .position(|p| p.eq_ignore_ascii_case(name))
             .map(|i| (i + 1) as u16)
@@ -383,12 +410,13 @@ impl NavMesh {
     /// Resolve the place name at world position `pos`.
     pub fn get_place(&self, pos: Vec3) -> Option<&str> {
         let idx = self.get_nearest_nav_area(pos, true)?;
-        self.place_name(self.areas[idx].place_id)
+        self.place_name(self.map.areas[idx].place_id)
     }
 
     /// Return all area indices tagged with `place_id`.
     pub fn areas_in_place(&self, place_id: u16) -> Vec<usize> {
-        self.areas
+        self.map
+            .areas
             .iter()
             .enumerate()
             .filter_map(|(i, a)| (a.place_id == place_id).then_some(i))
@@ -397,75 +425,84 @@ impl NavMesh {
 
     /// Assign (and intern if needed) a place name onto `area_idx`. Returns the 1-based `place_id`.
     pub fn set_area_place(&mut self, area_idx: usize, place_name: &str) -> u16 {
-        let Some(area) = self.areas.get(area_idx) else {
+        let Some(area) = self.map.areas.get(area_idx) else {
             return UNDEFINED_PLACE;
         };
         let _ = area;
         if place_name.is_empty() {
-            self.areas[area_idx].place_id = UNDEFINED_PLACE;
+            Arc::make_mut(&mut self.map).areas[area_idx].place_id = UNDEFINED_PLACE;
             return UNDEFINED_PLACE;
         }
         let pid = if let Some(existing) = self.place_id(place_name) {
             existing
         } else {
-            self.places.push(place_name.to_string());
-            self.places.len() as u16
+            Arc::make_mut(&mut self.map)
+                .places
+                .push(place_name.to_string());
+            self.map.places.len() as u16
         };
-        self.areas[area_idx].place_id = pid;
+        Arc::make_mut(&mut self.map).areas[area_idx].place_id = pid;
         pid
     }
 
     // ---- Dynamic blocked & danger costs ----
 
     pub fn set_area_blocked(&mut self, area_idx: usize, blocked: bool) {
-        if let Some(slot) = self.blocked_areas.get_mut(area_idx) {
-            *slot = blocked;
+        if self.state.blocked_areas.get(area_idx) == Some(&!blocked) {
+            Arc::make_mut(&mut self.state).blocked_areas[area_idx] = blocked;
         }
     }
 
     pub fn is_area_blocked(&self, area_idx: usize) -> bool {
-        self.blocked_areas.get(area_idx).copied().unwrap_or(false)
+        self.state
+            .blocked_areas
+            .get(area_idx)
+            .copied()
+            .unwrap_or(false)
     }
 
     pub fn clear_blocked(&mut self) {
-        self.blocked_areas.fill(false);
+        if self.state.blocked_areas.contains(&true) {
+            Arc::make_mut(&mut self.state).blocked_areas.fill(false);
+        }
     }
 
     fn decay_danger_slot(&mut self, area_idx: usize, team: usize, now: f64) {
-        if team >= NUM_NAV_TEAMS || area_idx >= self.areas.len() {
+        if team >= NUM_NAV_TEAMS || area_idx >= self.map.areas.len() {
             return;
         }
-        let dt = (now - self.danger_timestamp[area_idx][team]).max(0.0) as f32;
-        let decayed = self.danger[area_idx][team] - DANGER_DECAY_RATE * dt;
-        self.danger[area_idx][team] = decayed.max(0.0);
-        self.danger_timestamp[area_idx][team] = now;
+        let state = Arc::make_mut(&mut self.state);
+        let dt = (now - state.danger_timestamp[area_idx][team]).max(0.0) as f32;
+        let decayed = state.danger[area_idx][team] - DANGER_DECAY_RATE * dt;
+        state.danger[area_idx][team] = decayed.max(0.0);
+        state.danger_timestamp[area_idx][team] = now;
     }
 
     /// Increase danger on `area_idx` for `team` (`0 = T, 1 = CT`) at simulation time `now`.
     pub fn increase_danger(&mut self, area_idx: usize, team: usize, amount: f32, now: f64) {
-        if team >= NUM_NAV_TEAMS || area_idx >= self.areas.len() || amount <= 0.0 {
+        if team >= NUM_NAV_TEAMS || area_idx >= self.map.areas.len() || amount <= 0.0 {
             return;
         }
         self.decay_danger_slot(area_idx, team, now);
-        self.danger[area_idx][team] += amount;
+        Arc::make_mut(&mut self.state).danger[area_idx][team] += amount;
     }
 
     /// Decay and return the current danger of `area_idx` for `team`.
     pub fn get_danger(&mut self, area_idx: usize, team: usize, now: f64) -> f32 {
-        if team >= NUM_NAV_TEAMS || area_idx >= self.areas.len() {
+        if team >= NUM_NAV_TEAMS || area_idx >= self.map.areas.len() {
             return 0.0;
         }
         self.decay_danger_slot(area_idx, team, now);
-        self.danger[area_idx][team]
+        self.state.danger[area_idx][team]
     }
 
     /// Non-mutating read of the decayed danger value at `now` (used during A* search).
     pub fn peek_danger(&self, area_idx: usize, team: usize, now: f64) -> f32 {
-        if team >= NUM_NAV_TEAMS || area_idx >= self.areas.len() {
+        if team >= NUM_NAV_TEAMS || area_idx >= self.map.areas.len() {
             return 0.0;
         }
-        let dt = (now - self.danger_timestamp[area_idx][team]).max(0.0) as f32;
-        (self.danger[area_idx][team] - DANGER_DECAY_RATE * dt).max(0.0)
+        let dt = (now - self.state.danger_timestamp[area_idx][team]).max(0.0) as f32;
+        (self.state.danger[area_idx][team] - DANGER_DECAY_RATE * dt).max(0.0)
     }
 
     /// Propagate danger outward via BFS up to `max_radius` (`IncreaseDangerNearby`).
@@ -478,7 +515,7 @@ impl NavMesh {
         max_radius: f32,
         now: f64,
     ) {
-        if team >= NUM_NAV_TEAMS || center_area_idx >= self.areas.len() || max_radius <= 0.0 {
+        if team >= NUM_NAV_TEAMS || center_area_idx >= self.map.areas.len() || max_radius <= 0.0 {
             return;
         }
         let mut visited = HashSet::new();
@@ -489,12 +526,12 @@ impl NavMesh {
 
         while let Some(curr) = queue.pop_front() {
             for dir in NavDir::ALL {
-                let adj_list = self.adj_indices[curr][dir.as_index()].clone();
+                let adj_list = self.map.adj_indices[curr][dir.as_index()].clone();
                 for adj_idx in adj_list {
                     if !visited.insert(adj_idx) {
                         continue;
                     }
-                    let dist = self.areas[adj_idx].center().distance(pos);
+                    let dist = self.map.areas[adj_idx].center().distance(pos);
                     if dist <= max_radius {
                         let falloff = (1.0 - dist / max_radius).clamp(0.1, 1.0);
                         self.increase_danger(adj_idx, team, amount * falloff, now);
@@ -506,15 +543,14 @@ impl NavMesh {
     }
 
     pub fn set_cleared_timestamp(&mut self, area_idx: usize, team: usize, now: f64) {
-        if let Some(slot) = self.cleared_timestamp.get_mut(area_idx)
-            && team < NUM_NAV_TEAMS
-        {
-            slot[team] = now;
+        if area_idx < self.map.areas.len() && team < NUM_NAV_TEAMS {
+            Arc::make_mut(&mut self.state).cleared_timestamp[area_idx][team] = now;
         }
     }
 
     pub fn get_cleared_timestamp(&self, area_idx: usize, team: usize) -> f64 {
-        self.cleared_timestamp
+        self.state
+            .cleared_timestamp
             .get(area_idx)
             .and_then(|s| s.get(team).copied())
             .unwrap_or(0.0)
@@ -538,7 +574,7 @@ impl NavMesh {
             None
         };
         let mut results = Vec::new();
-        for (area_idx, area) in self.areas.iter().enumerate() {
+        for (area_idx, area) in self.map.areas.iter().enumerate() {
             if self.is_area_blocked(area_idx) {
                 continue;
             }
@@ -684,7 +720,7 @@ impl NavMesh {
         from_id: u32,
         to_id: u32,
     ) -> Option<&SpotEncounter> {
-        let area = self.areas.get(area_idx)?;
+        let area = self.map.areas.get(area_idx)?;
         area.encounters
             .iter()
             .find(|e| e.from_id == from_id && e.to_id == to_id)
@@ -700,8 +736,8 @@ impl NavMesh {
         from_pos: Vec3,
     ) -> Vec3 {
         const MARGIN: f32 = 12.5; // GenerationStepSize / 2.0
-        let from = &self.areas[from_idx];
-        let to = &self.areas[to_idx];
+        let from = &self.map.areas[from_idx];
+        let to = &self.map.areas[to_idx];
         let mut close = from_pos;
 
         match dir {

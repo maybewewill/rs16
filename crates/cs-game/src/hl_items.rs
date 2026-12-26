@@ -100,6 +100,7 @@ impl HlItemKind {
 
 /// A Half-Life item on the ground (`CItem`): touched by a living player it is taken when the
 /// class's `MyTouch` accepts it, and then it uses its targets and goes away.
+#[derive(Clone)]
 pub(crate) struct HlItem {
     kind: HlItemKind,
 }
@@ -288,7 +289,7 @@ pub(crate) fn spawn_hl_item(
 /// `world_items` (`CWorldItems`): makes the item its `type` key names (42 antidote, 43 security,
 /// 44 battery, 45 suit) with its own target, targetname and spawnflags, then goes away. Any other
 /// `type` makes nothing.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct WorldItems {
     item_type: i32,
 }
@@ -334,6 +335,7 @@ enum ChargerThink {
 /// feeds from, one point per tenth of a second, until its juice runs out; it comes back after
 /// 60 s (health) or 30 s (suit), as `CHalfLifeMultiplay::FlHealthChargerRechargeTime` and
 /// `FlHEVChargerRechargeTime` say.
+#[derive(Clone)]
 pub(crate) struct Charger {
     suit: bool,
     juice: i32,
@@ -593,7 +595,7 @@ const CHAN_BODY: u8 = 4;
 /// `item_airtank` (`CAirtank`, retail mp.dll 0x10055860): a tank that gives a player twelve more
 /// seconds of air, refills 30 s later, and explodes (the flash explosion of
 /// `CGrenade::Explode`) when it is shot. It uses its targets when taken and when refilled.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Airtank {
     /// `m_state`: 1 when full.
     state: i32,
@@ -720,7 +722,7 @@ impl GameEntity for Airtank {
 /// `monster_mortar` (`CMortar`, retail mp.dll 0x10084c30): an invisible shell that, when its
 /// think comes, draws a beam from the sky to its origin, explodes there with the flash explosion
 /// (damage 200) and shakes the ground players within 1000 units.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Mortar {
     sprite: u16,
     exploded: bool,
@@ -787,7 +789,7 @@ impl GameEntity for Mortar {
 /// `monster_hevsuit_dead` (`CDeadHEV`, retail mp.dll 0x100a0c00 and `MonsterInitDead` 0x10085130):
 /// a dead scientist-in-a-suit prop with the `pose` key's sequence, 8 health, which the monster
 /// code then removes half a second later.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct DeadHev;
 
 /// `m_szPoses` of `CDeadHEV`.
@@ -843,7 +845,7 @@ impl GameEntity for DeadHev {
 
 /// `fireanddie` (`CFireAndDie`, retail mp.dll 0x100b4c10 and its `Precache` 0x100b4270): waits its
 /// `delay`, uses its targets, and goes away.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct FireAndDie;
 
 impl GameEntity for FireAndDie {
@@ -875,7 +877,7 @@ impl GameEntity for FireAndDie {
 /// `MessageThink` 0x1009a760, `LoadThink` 0x1009a410): on use the screen fades out for everybody,
 /// `messagetime` later the `message` is shown to everybody, and `loadtime` after the fade the
 /// saved game would reload, which a deathmatch server (every CS server) never does.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct RevertSaved {
     message: String,
     message_time: f32,
@@ -1002,7 +1004,7 @@ pub(crate) fn create_class_entity(
 /// solid and falls for half a second, then bounces (sound), becomes a trigger and waits; the
 /// first player to touch it gets 1 HP, frees the dispenser's latch (`owner.frags = 0`) and the
 /// can goes away.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct ItemSoda {
     state: SodaState,
 }
@@ -1088,7 +1090,7 @@ impl GameEntity for ItemSoda {
 /// debugging entity. Used, it grows one random lightning beam (`sprites/lgtning.spr`, orange,
 /// 100 wide, scrolling at 12) every tenth of a second, up to 24, each fading in over the three
 /// seconds the effect lasts; then the beams are removed.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct TestEffect {
     beams: Vec<EdictId>,
     beam_times: Vec<f64>,

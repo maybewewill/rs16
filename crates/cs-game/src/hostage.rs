@@ -74,6 +74,7 @@ pub enum State {
 }
 
 /// Classic `CHostage` entity (`hostage_entity` / `monster_scientist`).
+#[derive(Clone)]
 pub struct Hostage {
     state: State,
     index: u8,

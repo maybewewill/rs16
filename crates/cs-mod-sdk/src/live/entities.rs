@@ -2,7 +2,7 @@
 
 use cs_mod_api::LiveValue;
 
-use super::{Answer, FromLive, ask};
+use super::{Answer, FromLive, ask, decode, unreadable};
 use crate::bridge::HostBridge;
 use crate::player::Player;
 
@@ -113,6 +113,29 @@ impl Entity {
     }
 }
 
+/// Sets the same fields of many entities with one call, which is much cheaper than one call for each
+/// value: `set_entities(host, ["origin", "health"], [(e, [origin.into(), 100.0.into()])])`. Gives
+/// back the entities that are not there any more.
+pub fn set_entities<const N: usize>(
+    host: &mut impl HostBridge,
+    fields: [&str; N],
+    rows: &[(Entity, [LiveValue; N])],
+) -> Answer<Vec<Entity>> {
+    let mut args = Vec::with_capacity(32 * (rows.len() + 1) * (N + 1));
+    LiveValue::encode_list(N, &mut args);
+    for field in fields {
+        LiveValue::from(field).encode(&mut args);
+    }
+    LiveValue::encode_list(rows.len(), &mut args);
+    for (entity, values) in rows {
+        LiveValue::encode_list(N + 1, &mut args);
+        LiveValue::from(*entity).encode(&mut args);
+        values.iter().for_each(|value| value.encode(&mut args));
+    }
+    let gone = decode(&host.live_bytes("ents_set", &args)?)?;
+    Vec::from_live(gone).ok_or_else(unreadable)
+}
+
 /// What a trace goes through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Ignore {
@@ -137,10 +160,8 @@ pub struct Trace {
     pub start_solid: bool,
 }
 
-impl FromLive for Trace {
-    fn from_live(value: LiveValue) -> Option<Self> {
-        let mut all = Vec::<LiveValue>::from_live(value)?.into_iter();
-        let mut next = || all.next();
+impl Trace {
+    fn from_values(mut next: impl FnMut() -> Option<LiveValue>) -> Option<Self> {
         Some(Self {
             fraction: f32::from_live(next()?)?,
             end: FromLive::from_live(next()?)?,
@@ -150,6 +171,18 @@ impl FromLive for Trace {
             all_solid: bool::from_live(next()?)?,
             start_solid: bool::from_live(next()?)?,
         })
+    }
+
+    fn read(bytes: &mut &[u8]) -> Option<Self> {
+        LiveValue::decode_list(bytes).filter(|len| *len == 7)?;
+        Self::from_values(|| LiveValue::decode(bytes))
+    }
+}
+
+impl FromLive for Trace {
+    fn from_live(value: LiveValue) -> Option<Self> {
+        let mut all = Vec::<LiveValue>::from_live(value)?.into_iter();
+        Self::from_values(|| all.next())
     }
 }
 
@@ -164,6 +197,35 @@ pub fn trace_line(
     let ignore = LiveValue::Int(ignore as i64);
     let args = [start.into(), end.into(), ignore, or_none(skip)];
     ask(host, "trace_line", &args)
+}
+
+/// Many lines from start to end with one call, which is much cheaper than one call for each.
+pub fn trace_lines(
+    host: &mut impl HostBridge,
+    lines: &[([f32; 3], [f32; 3])],
+    ignore: Ignore,
+    skip: Option<Entity>,
+) -> Answer<Vec<Trace>> {
+    let mut args = Vec::with_capacity(32 * (lines.len() + 1));
+    LiveValue::encode_list(lines.len(), &mut args);
+    for (start, end) in lines {
+        LiveValue::encode_list(2, &mut args);
+        LiveValue::Vec3(*start).encode(&mut args);
+        LiveValue::Vec3(*end).encode(&mut args);
+    }
+    LiveValue::Int(ignore as i64).encode(&mut args);
+    or_none(skip).encode(&mut args);
+    let answer = host.live_bytes("trace_lines", &args)?;
+    let mut bytes = &answer[..];
+    let mut read = || {
+        let len = LiveValue::decode_list(&mut bytes)?;
+        let mut hits = Vec::with_capacity(len);
+        for _ in 0..len {
+            hits.push(Trace::read(&mut bytes)?);
+        }
+        Some(hits)
+    };
+    read().ok_or_else(unreadable)
 }
 
 /// The same with a box: `hull` 0 is a point, 1 a standing player, 2 a large monster, 3 a crouched
@@ -219,5 +281,34 @@ mod tests {
         assert_eq!((t.fraction, t.entity, t.hitgroup), (0.5, None, 2));
         assert!(!t.all_solid && t.start_solid);
         assert_eq!(Trace::from_live(LiveValue::List(all[1..].to_vec())), None);
+
+        let mut host = MockHostBridge::default();
+        let two = LiveValue::List(vec![LiveValue::List(all.to_vec()); 2]);
+        host.live_answers.insert("trace_lines".to_string(), Ok(two));
+        let lines = [([1.0; 3], [2.0; 3]), ([3.0; 3], [4.0; 3])];
+        let hits = trace_lines(&mut host, &lines, Ignore::Monsters, None).unwrap();
+        assert_eq!(hits, [t, t]);
+        let line = LiveValue::List(vec![[3.0; 3].into(), [4.0; 3].into()]);
+        let [LiveValue::List(sent), LiveValue::Int(1), LiveValue::None] = &host.live_calls[0].1[..]
+        else {
+            panic!("{:?}", host.live_calls);
+        };
+        assert_eq!(sent[1], line);
+    }
+
+    #[test]
+    fn a_row_is_an_entity_and_its_values() {
+        let mut host = MockHostBridge::default();
+        let gone = LiveValue::List(vec![LiveValue::Entity(5)]);
+        host.live_answers.insert("ents_set".to_string(), Ok(gone));
+        let rows = [(Entity(4), [[1.0; 3].into(), 2.into()])];
+        let gone = set_entities(&mut host, ["origin", "solid"], &rows);
+        assert_eq!(gone, Ok(vec![Entity(5)]));
+        let row = vec![Entity(4).into(), [1.0; 3].into(), 2.into()];
+        let sent = [
+            vec!["origin".into(), "solid".into()].into(),
+            vec![LiveValue::List(row)].into(),
+        ];
+        assert_eq!(host.live_calls[0].1, sent);
     }
 }

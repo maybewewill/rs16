@@ -511,6 +511,7 @@ pub(crate) const SF_WORLD_TITLE: u32 = 1 << 1;
 const SF_WORLD_FORCETEAM: u32 = 1 << 2;
 
 /// `worldspawn` (`CWorld`).
+#[derive(Clone)]
 pub(crate) struct World;
 
 impl World {
@@ -662,6 +663,7 @@ impl GameEntity for World {
 
 /// `info_player_start` (counter-terrorist) and `info_player_deathmatch` (terrorist): a point
 /// players spawn at. It has no model and nothing to do; `SelectSpawnPoint` finds it by class.
+#[derive(Clone)]
 pub(crate) struct InfoPlayer(pub(crate) &'static str);
 
 impl GameEntity for InfoPlayer {
@@ -674,6 +676,7 @@ impl GameEntity for InfoPlayer {
 /// with a name and nothing else to do. It is the default target of a `trigger_camera`, which the
 /// intro camera looks at ([`crate::intro`]); the entity is kept so the target can be found by
 /// its `targetname`.
+#[derive(Clone)]
 pub(crate) struct InfoTarget;
 
 impl GameEntity for InfoTarget {
@@ -686,7 +689,7 @@ impl GameEntity for InfoTarget {
 /// `FollowTarget` `0x100B2A80`, `Move` `0x100B3DE0`): takes over a player's view for `wait`
 /// seconds, looking at its target and moving along its `moveto` corners. The join screen looks
 /// through the cameras of the map as well (`crate::intro`), without using them.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct TriggerCamera {
     /// `m_hPlayer`, `m_hTarget`: whose view it has, and what it looks at.
     player: Option<EdictId>,
@@ -990,6 +993,7 @@ impl GameEntity for TriggerCamera {
 /// `func_ladder` (`CLadder`, ReGameDLL `triggers.cpp`, read 2026-11-22): a non-solid brush
 /// whose `skin` is `CONTENTS_LADDER`, invisible unless `showtriggers` is set. The movement finds
 /// it as a moveent of its physents (`SOLID_NOT` with this skin).
+#[derive(Clone)]
 pub(crate) struct FuncLadder;
 
 impl GameEntity for FuncLadder {
@@ -1055,6 +1059,7 @@ pub(crate) fn brush_model_number(model: &str) -> Option<usize> {
 /// (`CFuncWall::Spawn`), `func_illusionary` (`CFuncIllusionary::Spawn`, ReGameDLL `bmodels.cpp`,
 /// read 2026-11-22) and the doors, buttons, platforms, trains, breakables and pushables, which
 /// stand still as solid walls until their own tasks.
+#[derive(Clone)]
 pub(crate) struct StaticBrush {
     class: &'static str,
     kind: BrushKind,

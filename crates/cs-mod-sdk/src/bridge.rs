@@ -434,6 +434,12 @@ pub trait HostBridge: 'static {
     fn live(&mut self, name: &str, _args: &[LiveValue]) -> Result<LiveValue, String> {
         Err(format!("`{name}`: this host has no live calls"))
     }
+    /// The same with the arguments and the answer as bytes, for lists that are too long to make a
+    /// [`LiveValue`] of each item.
+    fn live_bytes(&mut self, name: &str, args: &[u8]) -> Result<Vec<u8>, String> {
+        let args = LiveValue::decode_all(args).ok_or("the arguments cannot be read")?;
+        Ok(crate::live::encode(&[self.live(name, &args)?]))
+    }
     fn emit_sound(&mut self, _ent_idx: u16, _channel: u8, _sample: &str, _volume: f32) -> i32 {
         0
     }

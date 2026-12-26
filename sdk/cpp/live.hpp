@@ -42,7 +42,6 @@ public:
     Args &entity(int64_t handle) {
         return handle == 0 ? none() : tag(6).raw(&handle, sizeof handle);
     }
-
     /// The next `n` values are one list.
     Args &list(uint32_t n) { return tag(5).raw(&n, sizeof n); }
 
@@ -195,8 +194,10 @@ private:
 } // namespace live
 } // namespace cs16
 
+#include "live/bots.hpp"
 #include "live/call.hpp"
 #include "live/clients.hpp"
+#include "live/control.hpp"
 #include "live/cvars.hpp"
 #include "live/data.hpp"
 #include "live/skins.hpp"
@@ -209,6 +210,7 @@ private:
 #include "live/messages.hpp"
 #include "live/places.hpp"
 #include "live/round.hpp"
+#include "live/past.hpp"
 #include "live/sounds.hpp"
 #include "live/tasks.hpp"
 #include "live/weapons.hpp"

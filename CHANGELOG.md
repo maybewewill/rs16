@@ -24,6 +24,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - `Skins`: player models and weapons in the hands and on the ground, chosen by each player in a menu (`/skins`), for a team or for admins only, and remembered.
   - `Zone`: boxes and round places on a map that tell who enters, leaves and is inside. A round one can shrink and wander.
   - `Hud`: texts on the screen with a name and a priority. The server gives out the four channels of the client, so that plugins do not overwrite each other's texts.
+- **The game can go back in time:** the class `Rewind` for plugins keeps the last seconds of the server, up to 60. `back(6)` lets everybody see them run backwards, and the game goes on from there; `watch(...)` shows one player the last seconds through the eyes of another. Both work with the original client.
+- **Orders for bots from plugins** in Python, Rust, Go and C++: `bot_go`, `bot_hold`, `bot_attack`, `bot_follow`, `bot_free` and `bot_buy`, and `bot_task`, which says what a bot is doing.
+- **Buttons and sight for plugins** in Python, Rust, Go and C++: `take_buttons` keeps buttons from the game and `taken_buttons` tells the plugin about them, `set_sees` hides an entity from one player, with its sounds, shots and texts, and `observe` lets a player look on from any place. See section 4 of [the modding guide](docs/MODDING.md).
+- `trace_lines` and `set_entities` for plugins: many traces, or the same fields of many entities, with one call, two to ten times as fast as one after another. Every other live call of a plugin in Rust is faster, too, and a server built without link time optimization no longer ends when a plugin has a long loop.
 - The log names a call of a plugin that took more than 100 ms, once a minute for each plugin: `[shop] timer pay took 312 ms`.
 - What plugins store is put into its files by the thread that writes them, so that a large file no longer holds up a frame.
 - **A check for maps**: `cargo xtask map-check FILE|FOLDER...` loads each map in a process of its own, starts a server on it, lets bots of both teams play for half a minute and says in plain sentences what is wrong: missing textures, models, sounds and sky, entities nobody knows, too few places to start, light that is missing, and limits past which an original client cannot join.
@@ -41,9 +45,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - The web admin (`/admin` and its `/api/*` routes) is there only with the start option `--admin`, as the documentation has always said. Until now `--web-port` alone served it, too, to whoever knew the rcon password. If you use the admin page with `--web-port` alone, add `--admin`. The web client, `/servers`, `/api/server-info` and the documentation pages stay as they are.
 - A server started with `--admin` says in its log that whoever knows the rcon password can change and load plugins.
 - A plugin in Go may do four times as much for the same `fuel_per_frame`: its code is longer than that of Rust for the same work.
+- A plugin in Rust, Go or C++ that breaks is started again without being compiled again. One in Go held the server up for 45 ms, now for 5.
 
 ### Fixed
 
+- Timers of a plugin that is loaded, reloaded or started again in the middle of a map count from then. All of them were due in the next frame: "in 60 seconds" happened at once.
 - A player can drive a `func_tracktrain`, as in the original: the use key at the controls takes and leaves them, forward and back change the speed by a quarter, with the gear on the screen. Nothing happened before.
 
 ## [2.0.0] - 2026-12-25
@@ -56,6 +62,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Plugins can tell bots from people: `player.is_bot`, `is_bot()`, `IsBot()`.
 - **Entities and traces for plugins, answered at once** in Python, Rust, Go and C++ (the C++ headers are checked by a compiler, but no module in C++ ran yet): make an entity and get it, read and set every field of `entvars_t`, find entities by class and within a radius, trace a line or a box and learn what it hit. Models and other files for the players to download: `precache_model`, `precache_generic`. See section 4 of [the modding guide](docs/MODDING.md).
+- **Cvars of plugins** with help text, limits and flags: `mod.register_cvar` gives an object that reads the value without asking the server. Limits now hold in the server's own table, for the console and for AMX Mod X plugins alike.
 - Sounds of plugins have an attenuation and a pitch: `emit_sound(..., attenuation=0.8, pitch=100)`, `Sound` in Rust, Go and C++.
 - Plugins hear when a bot of the game joins: `client_put_in_server` and `client_authorized`, in AMXX `client_putinserver` and `client_authorized`.
 - **More events for plugins:** `entity_use`, `set_model`, `log_event`. Hooks about entities can name the classes they are for, so that nothing is called for the others. `touch` is told once, no longer twice.

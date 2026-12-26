@@ -78,6 +78,7 @@ pub(crate) fn init_trigger(eng: &mut EngineApi<'_>, id: EdictId) -> bool {
 }
 
 /// `func_bomb_target` (`CBombTarget`): a bomb site.
+#[derive(Clone)]
 pub(crate) struct BombTarget;
 
 impl GameEntity for BombTarget {
@@ -119,6 +120,7 @@ impl GameEntity for BombTarget {
 }
 
 /// `func_hostage_rescue` (`CHostageRescue`): a zone the hostages are led to.
+#[derive(Clone)]
 pub(crate) struct HostageRescue;
 
 impl GameEntity for HostageRescue {
@@ -152,6 +154,7 @@ impl GameEntity for HostageRescue {
 }
 
 /// `func_escapezone` (`CEscapeZone`): where the terrorists of an `es_` map get away.
+#[derive(Clone)]
 pub(crate) struct EscapeZone;
 
 impl GameEntity for EscapeZone {
@@ -219,6 +222,7 @@ pub(crate) fn touching_player(g: &GameState, eng: &EngineApi<'_>, other: EdictId
 }
 
 /// `func_vip_safetyzone` (`CVIP_SafetyZone`): where the VIP of an `as_` map is safe.
+#[derive(Clone)]
 pub(crate) struct VipSafetyZone;
 
 impl GameEntity for VipSafetyZone {
@@ -258,6 +262,7 @@ impl GameEntity for VipSafetyZone {
 
 /// `info_bomb_target`, `info_hostage_rescue`, `info_vip_start` (`CPointEntity`,
 /// `CBaseDMStart`): a point the map names and the game looks for by class; it does nothing.
+#[derive(Clone)]
 pub(crate) struct PointMarker(pub(crate) &'static str);
 
 impl GameEntity for PointMarker {
@@ -268,6 +273,7 @@ impl GameEntity for PointMarker {
 
 /// `info_map_parameters` (`CMapInfo`): the keys are read by [`register_map_info`]; the entity
 /// itself is invisible and inert (`CMapInfo::Spawn`).
+#[derive(Clone)]
 pub(crate) struct InfoMapParameters;
 
 impl GameEntity for InfoMapParameters {
@@ -356,6 +362,7 @@ pub(crate) fn check_map_info(g: &mut GameState) {
 /// The class `test_use_counter`: counts the `Use` calls it receives in its `health`. For tests
 /// only (feature `test-hooks`).
 #[cfg(feature = "test-hooks")]
+#[derive(Clone)]
 pub(crate) struct UseCounter;
 
 #[cfg(feature = "test-hooks")]

@@ -212,7 +212,7 @@ pub(in crate::server_host) fn other_text(
 ) {
     let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
     let huds = &mut core.classes.huds;
-    huds.other_text(spec, eng.time(), eng.max_clients());
+    huds.other_text(spec, eng.clock(), eng.max_clients());
 }
 
 /// Sends the texts that are new, that have moved or that would end too early.
@@ -221,7 +221,7 @@ pub(super) fn tick(
     mut game: Option<&mut GameState>,
     eng: &mut EngineApi<'_>,
 ) {
-    let (now, slots) = (eng.time(), eng.max_clients());
+    let (now, slots) = (eng.clock(), eng.max_clients());
     let mut messages = Vec::new();
     {
         let mut core = core_arc.lock().unwrap_or_else(|e| e.into_inner());
@@ -298,7 +298,7 @@ impl Call<'_, '_> {
             x if x > 0.0 => x,
             _ => return Err(self.wrong(10, "a time above 0")),
         };
-        let now = self.eng.time();
+        let now = self.eng.clock();
         let mut slots: Vec<u8> = only
             .map_or(0..self.eng.max_clients(), |s| s..s + 1)
             .collect();

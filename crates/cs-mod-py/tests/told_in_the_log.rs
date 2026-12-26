@@ -157,8 +157,8 @@ fn a_go_loop_without_an_end_is_cut() {
         b.run(0.8);
         b
     });
-    let of_it: Vec<_> = lines.iter().filter(|l| l.contains("[endless]")).collect();
-    assert!(of_it.iter().any(|l| l.contains("fuel")), "{of_it:#?}");
+    let cut = |l: &String| l.contains("[endless] error in timer(") && l.contains("fuel");
+    assert!(lines.iter().any(cut), "{lines:#?}");
     assert_eq!(b.stored("endless", "ended"), None);
     // It is started again some times, and then it stays off.
     b.run(5.0);

@@ -69,7 +69,7 @@ pub(crate) fn spawn_brush_trigger(eng: &mut EngineApi<'_>, id: EdictId) -> bool 
 }
 
 /// Base `trigger` brush: `CBaseTrigger` has no `Spawn` of its own, so it does nothing at all.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct TriggerBase;
 
 impl GameEntity for TriggerBase {
@@ -84,7 +84,7 @@ impl GameEntity for TriggerBase {
 
 /// What `ActivateMultiTrigger` (`0x100B1DE0`) needs of a `trigger_multiple`, `trigger_once` or
 /// `trigger_counter`.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct MultiTrigger {
     master: String,
     /// `m_flWait`: seconds until it can fire again, 0 or less for a trigger that goes away.
@@ -180,6 +180,7 @@ impl MultiTrigger {
 /// `trigger_multiple` (`CTriggerMultiple`, `0x100B5020`) and `trigger_once` (`CTriggerOnce`,
 /// `0x100B5050`): use their targets when touched. They have no use, and no `Restart`: a
 /// `trigger_once` that has fired is gone for the rest of the map.
+#[derive(Clone)]
 pub(crate) struct TriggerMultiple {
     class: &'static str,
     trigger: MultiTrigger,
@@ -225,7 +226,7 @@ impl GameEntity for TriggerMultiple {
 /// `trigger_hurt` (`CTriggerHurt`) of retail `mp.dll`: `Spawn` 0x100b4f10, `KeyValue`
 /// (`CBaseTrigger`) 0x100b3370, `HurtTouch` 0x100b2ea0, `ToggleUse` 0x100b54e0 and
 /// `RadiationThink` 0x100b4300. The class has no `Restart`, so a new round does not reset it.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct TriggerHurt {
     /// `m_bitsDamageInflict` (`damagetype`).
     bits: u32,
@@ -430,7 +431,7 @@ impl GameEntity for TriggerHurt {
 }
 
 /// `trigger_push` (`CTriggerPush`): accelerates touching entities along `movedir * speed`.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct TriggerPush {
     speed: f32,
     active: bool,
@@ -564,7 +565,7 @@ impl GameEntity for TriggerPush {
 }
 
 /// `trigger_teleport` (`CTriggerTeleport`): teleports touching entities to `target` (`info_teleport_destination`).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct TriggerTeleport {
     master: String,
 }
@@ -639,7 +640,7 @@ impl GameEntity for TriggerTeleport {
 
 /// `trigger_gravity` (`CTriggerGravity`, `GravityTouch` `0x100B2D70`): gives any player that
 /// touches it its `gravity`; it has neither a master nor flags.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct TriggerGravity;
 
 impl GameEntity for TriggerGravity {
@@ -684,7 +685,7 @@ pub(crate) fn trigger_state(keys: &[(String, String)]) -> UseType {
 
 /// `trigger_relay` (`CTriggerRelay`, `Use` `0x100B5FB0`): uses its targets with its own use type,
 /// and as their activator.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct TriggerRelay {
     trigger_type: UseType,
 }
@@ -726,7 +727,7 @@ impl GameEntity for TriggerRelay {
 /// `trigger_counter` (`CTriggerCounter`, `mp.dll 0x100b4e70` / `CounterUse` `0x100b2690`):
 /// decrements `count` on each `use_`, logging via `at_aiconsole` (never `center_print`), and
 /// runs `ActivateMultiTrigger` (`0x100b1de0`, checking `master`) when reaching zero.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct TriggerCounter {
     /// `m_cTriggersLeft`.
     remaining: i32,
@@ -796,7 +797,7 @@ impl GameEntity for TriggerCounter {
 
 /// `trigger_changetarget` (`CChangeTarget`, `mp.dll 0x100b5f60..0x100b5fad`): rewrites `v.target`
 /// on the first entity matching `target`.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct TriggerChangeTarget {
     new_target: String,
 }
@@ -837,7 +838,7 @@ impl GameEntity for TriggerChangeTarget {
 /// `trigger_auto` (`CAutoTrigger`, think `0x100B5370`): uses its targets once, 0.1 s after the
 /// map has spawned, unless its `globalstate` is off at that moment. A new round does not do it
 /// again.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct TriggerAuto {
     globalstate: String,
     trigger_type: UseType,
@@ -879,7 +880,7 @@ impl GameEntity for TriggerAuto {
 /// `trigger_cdaudio` (`CTriggerCDAudio`, `mp.dll 0x100b5540`/`0x100b58e0`) and `target_cdaudio`
 /// (`CTargetCDAudio`, `mp.dll 0x100b4d90`/`0x100b53e0`/`0x100b58b0`): plays a CD audio track via
 /// `PlayCDTrack` (`mp.dll 0x100b41a0`, bounds `-1..=30`, client 1).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct TriggerCdAudio {
     class: &'static str,
     track: i32,
@@ -1001,6 +1002,7 @@ impl GameEntity for TriggerCdAudio {
 }
 
 /// `info_teleport_destination` (`CPointEntity`): destination marker for `trigger_teleport`.
+#[derive(Clone)]
 pub(crate) struct InfoTeleportDestination;
 impl GameEntity for InfoTeleportDestination {
     fn classname(&self) -> &'static str {
@@ -1009,6 +1011,7 @@ impl GameEntity for InfoTeleportDestination {
 }
 
 /// `info_intermission` (`CInfoIntermission`): intermission camera spot.
+#[derive(Clone)]
 pub(crate) struct InfoIntermission;
 impl GameEntity for InfoIntermission {
     fn classname(&self) -> &'static str {
@@ -1017,6 +1020,7 @@ impl GameEntity for InfoIntermission {
 }
 
 /// `info_null` (`CNullEntity`): removes itself immediately at spawn time (baked compile helper).
+#[derive(Clone)]
 pub(crate) struct InfoNull;
 impl GameEntity for InfoNull {
     fn classname(&self) -> &'static str {
@@ -1039,7 +1043,7 @@ const SF_DECAL_NOTINDEATHMATCH: u32 = 2048;
 /// Without a `targetname` it sprays itself on at its first think (`StaticDecal`, into the sign-on
 /// data) and goes; with one, `Use` sends it to everyone (`TriggerDecal`, `TE_BSPDECAL`) and it
 /// goes 0.1 s later.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct InfoDecal {
     /// `pev->skin`: the decal's index.
     decal: u16,
@@ -1131,6 +1135,7 @@ impl GameEntity for InfoDecal {
 /// `trigger_autosave` and `trigger_endsection` (`CTriggerSave`, `CTriggerEndSection`): single
 /// player triggers that remove themselves on spawn when the game rules are multiplayer (retail
 /// mp.dll 0x100b5110 and 0x100b4ea0 `REMOVE_ENTITY`; CS is always multiplayer).
+#[derive(Clone)]
 pub(crate) struct RemovedInMultiplayer(pub(crate) &'static str);
 
 impl GameEntity for RemovedInMultiplayer {
@@ -1150,6 +1155,7 @@ impl GameEntity for RemovedInMultiplayer {
 
 /// `trigger_transition` (`CTriggerVolume` as retail mp.dll 0x100b5170 spawns it): not solid, not
 /// moving, and it drops its model once the model has set its size. It does nothing else.
+#[derive(Clone)]
 pub(crate) struct TriggerTransition;
 
 impl GameEntity for TriggerTransition {
@@ -1179,7 +1185,7 @@ impl GameEntity for TriggerTransition {
 /// `trigger_changelevel` (`CChangeLevel`, retail mp.dll 0x100b4ae0): an ordinary trigger whose
 /// touch by a player (and use, when it has a targetname) calls `ChangeLevelNow`, which returns at
 /// once under multiplayer rules (`IsMultiplayer`), so in this game it changes nothing.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct TriggerChangeLevel {
     map_name: String,
     landmark: String,
@@ -1203,7 +1209,7 @@ impl GameEntity for TriggerChangeLevel {
 
 /// `trigger_monsterjump` (`CTriggerMonsterJump`, retail mp.dll 0x100b4fb0): a trigger that only
 /// monsters touch; with a targetname it starts off and `Use` toggles it.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct TriggerMonsterJump;
 
 impl GameEntity for TriggerMonsterJump {

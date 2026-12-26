@@ -255,7 +255,7 @@ pub(crate) fn update_location(g: &mut GameState, eng: &mut EngineApi<'_>, slot: 
     if !g.is_czero {
         return;
     }
-    let now = eng.time();
+    let now = eng.clock();
     let id = eng.client_edict(slot);
     let Some(p) = g.players.get(usize::from(slot)).and_then(Option::as_ref) else {
         return;
@@ -384,7 +384,7 @@ pub(crate) fn say_command(
             return;
         }
     }
-    let now = eng.time();
+    let now = eng.clock();
     let Some(p) = g
         .players
         .get_mut(usize::from(slot))
@@ -414,7 +414,7 @@ pub(crate) fn host_say(
     argv: &[String],
     team_only: bool,
 ) {
-    let now = eng.time();
+    let now = eng.clock();
     let sender_dead = is_dead(eng, slot);
     // `say` with a blank message: nothing to do.
     if argv.len() < 2 {

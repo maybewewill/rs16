@@ -200,6 +200,7 @@ pub(crate) fn create_object(
 
 /// Breakable map brush (`func_breakable`, `CBreakable`). Hidden on break and restored on
 /// round restart so subsequent rounds rebuild broken glass/vents/crates cleanly.
+#[derive(Clone)]
 pub(crate) struct FuncBreakable {
     pub(crate) material: i32,
     /// `m_flHealth`.
@@ -671,6 +672,7 @@ impl GameEntity for FuncBreakable {
 }
 
 /// Toggleable solid wall (`func_wall_toggle`, `CFuncWallToggle`).
+#[derive(Clone)]
 pub(crate) struct FuncWallToggle {
     start_off: bool,
     on: bool,
@@ -751,6 +753,7 @@ impl GameEntity for FuncWallToggle {
 }
 
 /// Low/high friction floor trigger brush (`func_friction`, `CFrictionModifier`).
+#[derive(Clone)]
 pub(crate) struct FuncFriction {
     friction_fraction: f32,
 }
@@ -813,7 +816,7 @@ enum RotatingThink {
 
 /// `func_rotating` (`CFuncRotating`, vtable `0x100DA2B0`): a brush that spins about one axis,
 /// with a fan sound that follows its speed. It has no `Restart`: it spins on across a round.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct FuncRotating {
     /// `pev->speed`; the brush is at full speed at `movedir * speed`.
     speed: f32,
@@ -1103,6 +1106,7 @@ enum PendulumThink {
 /// is capped at `speed`. `CPendulum::RopeTouch` (`SF_PENDULUM_SWING`) is set with `SetTouch`, but
 /// the class also overrides the virtual `Touch` (the damage touch), so the function pointer is
 /// never reached: nothing here implements it.
+#[derive(Clone)]
 pub(crate) struct FuncPendulum {
     /// `m_accel`.
     accel: f32,
@@ -1324,7 +1328,7 @@ impl GameEntity for FuncPendulum {
 }
 
 /// Grenade-catching trigger zone (`func_grencatch`, `CFuncGrenCatch`).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct FuncGrenCatch {
     grenade_type: String,
     trigger_on_grenade: String,
@@ -1404,7 +1408,7 @@ impl GameEntity for FuncGrenCatch {
 }
 
 /// Player inventory checking trigger (`func_weaponcheck`, `CFuncWeaponCheck`).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct FuncWeaponCheck {
     items: Vec<String>,
     required_count: usize,
@@ -1523,6 +1527,7 @@ impl GameEntity for FuncWeaponCheck {
 }
 
 /// Moving shooting-range target (`func_guntarget`, `CGunTarget`).
+#[derive(Clone)]
 pub(crate) struct FuncGunTarget {
     speed: f32,
     spawn_health: f32,

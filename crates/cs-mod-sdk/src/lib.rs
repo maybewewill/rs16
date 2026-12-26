@@ -28,7 +28,7 @@ pub use live::{
     CallTime, Cvar, CvarInfo, Entity, Hud, Ignore, Message, Place, PlayerData, Reply, Scheduler,
     Skin, Skins, Sound, Spot, Task, Trace, Zone, add_place, call_times, change_place, note_place,
     place, place_in_view, places, places_near, places_revision, remove_place, save_places,
-    trace_hull, trace_line, trace_texture, unsaved_places,
+    set_entities, trace_hull, trace_line, trace_lines, trace_texture, unsaved_places,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use mock::{MockEntity, MockHostBridge, MockPaginatedMenu, MockPlayer, MockTimer};

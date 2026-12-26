@@ -34,6 +34,10 @@ pub struct Player {
     pub buttons: u16,
     /// Where the player looks: pitch, yaw, roll.
     pub angles: [f32; 3],
+    /// How fast they want to walk to where they look.
+    pub forward: f32,
+    /// Everything the server sends, word for word, when a test wants it.
+    pub all: Option<Vec<String>>,
 }
 
 /// The way of the packets. Who joins while it is `afar` comes from the network, all from one house.
@@ -117,6 +121,17 @@ impl Bench {
     }
 
     pub fn on_map(
+        host: ServerModHost,
+        paths: &[&str],
+        files: ServerAssets,
+        map: ServerMap,
+        configs: &Path,
+    ) -> Self {
+        Self::with_game(CsGame::new(), host, paths, files, map, configs)
+    }
+
+    pub fn with_game(
+        game: CsGame,
         mut host: ServerModHost,
         paths: &[&str],
         files: ServerAssets,
@@ -154,7 +169,7 @@ impl Bench {
                 ..ServerConfig::default()
             },
             map,
-            ModdedGame::new(CsGame::new(), host),
+            ModdedGame::new(game, host),
             DeltaRegistry::cs16_default(),
             cvars,
             files,
@@ -215,6 +230,8 @@ impl Bench {
             seen: Vec::new(),
             buttons: 0,
             angles: [0.0; 3],
+            forward: 0.0,
+            all: None,
         });
         let who = self.players.len() - 1;
         for _ in 0..500 {
@@ -247,12 +264,22 @@ impl Bench {
                         msec: 10 * each,
                         buttons: p.buttons,
                         viewangles: p.angles.into(),
+                        forwardmove: p.forward,
                         ..GoldSrcUserCmd::default()
                     });
                 }
                 p.probe.pump(self.now);
+                if let Some(all) = &mut p.all {
+                    // The log of the client leaves these two out.
+                    let others = p.probe.entities().values();
+                    all.extend(others.map(|state| format!("Entity {state:?}")));
+                    all.push(format!("Own {:?}", p.probe.client_data()));
+                }
                 let plain = p.probe.core().userinfo().get(MOD_CAPABILITY_KEY).is_none();
                 for msg in p.probe.messages() {
+                    if let Some(all) = &mut p.all {
+                        all.push(format!("{msg:?}"));
+                    }
                     p.seen.extend(shown(msg));
                     if let SvcMessage::ResourceList { resources, .. } = msg {
                         let names = resources.iter().map(|r| format!("file {}", r.filename));

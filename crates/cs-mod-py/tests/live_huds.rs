@@ -107,6 +107,33 @@ fn a_text_goes_out_of_the_way_of_the_old_functions() {
     b.finish();
 }
 
+const BACK: &str = r#"
+from cs16 import Rewind
+past = Rewind(seconds=10)
+
+@mod.chat_command("/back")
+def back(player, args):
+    past.back(float(args), speed=4)
+"#;
+
+#[test]
+fn a_text_ends_on_time_when_the_game_goes_back() {
+    let mut b = server();
+    let host = &mut b.server.game_mut().host;
+    host.load_python_source("back", "back.py", &plugin("back", BACK), None)
+        .unwrap();
+    let who = b.join("Tester", 1, false);
+    b.run(4.0);
+    b.expect(who, "say /show a,0,3", "hud 4", "I am a");
+    // This takes half a second.
+    b.send(who, "say /back 2");
+    b.run(2.0);
+    b.expect(who, "say /show b,0,0", "hud 3", "I am b");
+    b.run(1.5);
+    b.expect(who, "say /show c,0,0", "hud 4", "I am c");
+    b.finish();
+}
+
 #[test]
 fn nonsense_is_refused() {
     let body = r#"

@@ -141,7 +141,7 @@ fn key_str<'a>(keys: &'a [(String, String)], name: &str) -> Option<&'a str> {
 /// running ignores `Use` until its last target has fired (retail `SetUse(NULL)`); one with
 /// `SF_MULTIMAN_THREAD` clones itself on every use (`SF_MULTIMAN_CLONE` marks the clone), runs the
 /// timeline on the clone and the clone removes itself when done. Retail has no loop flag.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct MultiManager {
     entries: Vec<(String, f32)>,
     index: usize,
@@ -290,7 +290,7 @@ const MULTISOURCE_REGISTER_DELAY: f64 = 0.1;
 /// 0.1 s after spawn by a think: the entities whose `target` is this one's `targetname`, then the
 /// `multi_manager`s that fire it (32 at most). Until then it is not triggered. Its `Restart` is
 /// empty in retail: a round restart keeps the inputs' state.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct MultiSource {
     globalstate: String,
     entities: Vec<EdictId>,
@@ -420,7 +420,7 @@ impl GameEntity for MultiSource {
 }
 
 /// `env_global` (`CEnvGlobal`): reads/writes persistent named global states in `GameState::global_states`.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct EnvGlobal {
     globalstate: String,
     triggermode: i32,
@@ -492,7 +492,7 @@ impl GameEntity for EnvGlobal {
 
 /// `game_counter` (`CGameCounter`): counts its uses in `pev->frags` and fires its targets when
 /// that is `pev->health`.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct GameCounter {
     /// `pev->dmg`: the count it starts with.
     initial_count: f32,
@@ -560,7 +560,7 @@ impl GameEntity for GameCounter {
 
 /// `game_counter_set` (`CGameCounterSet`): sets its `game_counter`s (`USE_SET`) to
 /// `pev->frags`.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct GameCounterSet {
     master: String,
     set_value: f32,
@@ -601,7 +601,7 @@ impl GameEntity for GameCounterSet {
 }
 
 /// `game_end` (`CGameEnd`): ends the current match and enters intermission.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct GameEnd {
     master: String,
 }
@@ -634,7 +634,7 @@ impl GameEntity for GameEnd {
 
 /// `game_player_hurt` (`CGamePlayerHurt`): hurts the player who uses it by `pev->dmg`, or heals
 /// one with a negative `dmg`.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct GamePlayerHurt {
     master: String,
     damage: f32,
@@ -692,7 +692,7 @@ fn remove_on_fire(eng: &mut EngineApi<'_>, id: EdictId, flag: u32) {
 /// `game_player_team` (`CGamePlayerTeam`, `Use` `0x10083A20`): asks the game rules to move the
 /// player to the team of a `game_team_master`. `CHalfLifeMultiplay::ChangePlayerTeam`
 /// (`0x1005AAF0`) is empty, so nothing but its own removal is left of it.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct GamePlayerTeam {
     master: String,
 }
@@ -726,7 +726,7 @@ impl GameEntity for GamePlayerTeam {
 
 /// `game_score` (`CGameScore`): adds `points` to the score of the player who uses it, or to those
 /// of the other players of the team.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct GameScore {
     master: String,
     points: i32,
@@ -790,7 +790,7 @@ impl GameEntity for GameScore {
 /// `game_team_master` (`CGameTeamMaster`). It was made to compare the team of its activator with
 /// `teamindex`, but `UTIL_TeamsMatch` (`0x100B98A0`) says yes to everybody when the game rules
 /// are not `IsTeamplay`, and those of Counter-Strike never are: it only asks for an activator.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct GameTeamMaster {
     master: String,
     team_index: i32,
@@ -857,7 +857,7 @@ impl GameEntity for GameTeamMaster {
 
 /// `game_team_set` (`CGameTeamSet`): uses its targets with `USE_SET`: 0 for the team of the
 /// activator, -1 to clear it.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct GameTeamSet {
     master: String,
 }
@@ -900,7 +900,7 @@ impl GameEntity for GameTeamSet {
 }
 
 /// `game_text` (`CGameText`): emits `TE_TEXTMESSAGE` (`te_type = 29`) to activator or all clients.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct GameText {
     master: String,
     message: String,
@@ -989,7 +989,7 @@ fn parse_color(text: &str) -> [u8; 4] {
 }
 
 /// `game_zone_player` (`CGamePlayerZone`): sorts every player by being in its brush or not.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct GameZonePlayer {
     master: String,
     in_target: String,
@@ -1072,7 +1072,7 @@ impl GameEntity for GameZonePlayer {
 }
 
 /// `player_weaponstrip` (`CStripWeapons`): strips all carried weapons from the activating player.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct PlayerWeaponStrip;
 
 impl GameEntity for PlayerWeaponStrip {

@@ -143,6 +143,12 @@ pub(crate) struct Outbox {
     pub(crate) active_cmd_slot: Option<u8>,
     /// Optional mod-host interceptor for outgoing user messages (`register_message`/`register_event`).
     pub(crate) usermsg_interceptor: Option<Box<dyn crate::api_messages::UserMsgInterceptor>>,
+    /// The last seconds of the game, when somebody wants them kept.
+    pub(crate) past: crate::past::Past,
+    /// The buttons that are taken from single clients.
+    pub(crate) hands: crate::hands::Hands,
+    /// The entities that are kept from single clients.
+    pub(crate) unseen: crate::unseen::Unseen,
 }
 
 /// One `PF_RunPlayerMove_I` waiting to run.
@@ -187,6 +193,9 @@ impl Outbox {
             infos: Default::default(),
             active_cmd_slot: None,
             usermsg_interceptor: None,
+            past: crate::past::Past::default(),
+            hands: crate::hands::Hands::default(),
+            unseen: crate::unseen::Unseen::default(),
         }
     }
 
@@ -247,6 +256,12 @@ impl Outbox {
         }
     }
 
+    /// Whoever takes `slot` next has all buttons, sees everything and is seen.
+    pub(crate) fn client_left(&mut self, slot: u8) {
+        self.hands.client_left(slot);
+        self.unseen.client_left(slot);
+    }
+
     /// Forgets what belonged to the previous map: the init buffer and the light styles.
     pub(crate) fn reset_map_state(&mut self) {
         self.init.clear();
@@ -255,6 +270,9 @@ impl Outbox {
         self.unreliable_all = MsgWriter::new();
         self.replay_reliable = MsgWriter::new();
         self.light_styles = default_light_styles();
+        self.past.new_map();
+        self.hands.clear();
+        self.unseen.clear();
     }
 }
 
@@ -983,6 +1001,58 @@ pub trait GameDll {
     /// other client in the game, minus the clients that muted the speaker with `vban`.
     fn manages_voice(&self) -> bool {
         false
+    }
+
+    /// A copy of everything the game keeps outside of the edicts and that belongs to the moment
+    /// (the rules, the players), for [`restore_state`](Self::restore_state) to put back later.
+    /// `None` (the default): this game cannot go back in time.
+    fn copy_state(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        None
+    }
+
+    /// A copy of what the game keeps in an edict ([`EngineApi::set_private`]). `None`: it cannot
+    /// be copied, and then no copy of the moment is made at all.
+    fn copy_private(
+        &self,
+        _private: &(dyn std::any::Any + Send),
+    ) -> Option<Box<dyn std::any::Any + Send>> {
+        None
+    }
+
+    /// The time went back by `seconds`: the edicts are again as they were when `state` came from
+    /// [`copy_state`](Self::copy_state), `eng.time()` is that moment, and the game puts back its
+    /// own part and tells the clients what changed for them. The players of the slots in `kept`
+    /// (bit `n` for slot `n`) stay as they are now: they came since then, or left, or flew about
+    /// as spectators meanwhile. The free slots are among them.
+    fn restore_state(
+        &mut self,
+        _eng: &mut EngineApi<'_>,
+        _state: &(dyn std::any::Any + Send),
+        _seconds: f64,
+        _kept: u32,
+    ) {
+    }
+
+    /// The past is being kept ([`EngineApi::keep_past`]) and this moment is part of it: the game
+    /// notes what its messages told the clients and [`show_moment`](Self::show_moment) will have
+    /// to tell them again. What is older than `oldest` is not needed any more.
+    fn keep_moment(&mut self, _eng: &mut EngineApi<'_>, _oldest: f64) {}
+
+    /// The game stands still and the clients are shown it going back ([`EngineApi::go_back`]);
+    /// now they see it as it was at `time`. Called once a frame, instead of
+    /// [`start_frame`](Self::start_frame) and everything else a frame does.
+    fn show_moment(&mut self, _eng: &mut EngineApi<'_>, _time: f64) {}
+
+    /// The client of `slot` looks through the eyes of another player ([`EngineApi::watch_past`])
+    /// and they see something new for its HUD: another weapon or field of view. `None`: it sees
+    /// the present again.
+    fn watch_view(&mut self, _eng: &mut EngineApi<'_>, _slot: u8, _eye: Option<&crate::past::Eye>) {
+    }
+
+    /// The sound a client makes when it plays the event `script` (`events/ak47.sc`), for playing
+    /// it without the event.
+    fn sound_of_event(&self, _script: &str) -> Option<&'static str> {
+        None
     }
 }
 

@@ -143,6 +143,15 @@ impl Zones {
         self.next_look = 0.0;
     }
 
+    /// What comes again and again must not wait until the time is where it was.
+    pub fn went_back(&mut self, now: f64) {
+        self.ways.clear();
+        self.last.clear();
+        self.next_look = 0.0;
+        let players = self.all.iter_mut().flat_map(|z| z.players.values_mut());
+        players.flatten().for_each(|due| *due = due.min(now));
+    }
+
     fn zone(&self, (mod_id, name): (&str, &str)) -> Option<&Zone> {
         let own = |z: &&Zone| z.name == name && z.mod_id == mod_id;
         self.all.iter().find(own)
@@ -836,6 +845,21 @@ mod tests {
         assert_eq!(told(&mut z, Some(at(120.0)), 5.0), [(1, 5.0)]);
         z.ways.push(way(700.0, 800.0, 5.0, 5.05));
         assert_eq!(told(&mut z, Some(at(800.0)), 5.05), [(2, 5.0)]);
+    }
+
+    #[test]
+    fn it_goes_on_when_the_time_goes_back() {
+        let mut z = zones(vec![wall(100.0, 50.0)]);
+        z.all[0].inside.push((3, 1.0));
+        z.ways.push(way(0.0, 120.0, 99.0, 100.0));
+        let entered = told(&mut z, Some(at(120.0)), 100.0);
+        assert_eq!(entered, [(1, 99.7), (3, 100.0)]);
+        z.went_back(90.0);
+        assert_eq!(told(&mut z, Some(at(120.0)), 90.0), [(3, 90.0)]);
+        assert_eq!(told(&mut z, Some(at(120.0)), 90.5), []);
+        z.ways.push(way(120.0, 320.0, 90.5, 91.5));
+        let left = told(&mut z, Some(at(320.0)), 91.5);
+        assert_eq!(left, [(2, 90.73)]);
     }
 
     #[test]

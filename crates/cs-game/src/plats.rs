@@ -168,7 +168,7 @@ enum PlatState {
 
 /// `func_plat` (`CFuncPlat`, vtable `0x100E44A8`) and, with angles, `func_platrot`
 /// (`CFuncPlatRot`, `0x100E46AC`).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct FuncPlat {
     /// `m_vecPosition1` (top) and `m_vecPosition2`.
     pos1: Vec3,
@@ -423,6 +423,7 @@ impl GameEntity for FuncPlat {
 }
 
 /// `CPlatTrigger` (vtable `0x100E45AC`): calls the plat it lies over.
+#[derive(Clone)]
 struct PlatTrigger {
     /// `m_pPlatform`.
     plat: EdictId,
@@ -449,7 +450,7 @@ impl GameEntity for PlatTrigger {
 }
 
 /// `func_platrot` (`CFuncPlatRot`): a plat that turns on its way.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct FuncPlatRot(FuncPlat);
 
 impl FuncPlatRot {
@@ -544,7 +545,7 @@ impl GameEntity for FuncPlatRot {
 }
 
 /// Waypoint for `func_train` (`path_corner`, `CPathCorner`).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct PathCorner {
     pub(crate) target: String,
     pub(crate) speed: f32,
@@ -581,7 +582,7 @@ impl GameEntity for PathCorner {
 }
 
 /// `func_train` (`CFuncTrain`, vtable `0x100E47C0`).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct FuncTrain {
     /// `m_pevCurrentTarget`: the corner it is at or heads for.
     current: Option<EdictId>,

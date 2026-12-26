@@ -15,8 +15,11 @@ fn root() -> PathBuf {
 fn sources() -> Vec<PathBuf> {
     let fixtures = root().join("crates/cs-mod-py/tests/fixtures");
     let mut found = vec![
+        fixtures.join("bots_cpp.cpp"),
+        fixtures.join("control_cpp.cpp"),
         fixtures.join("live_cpp.cpp"),
         fixtures.join("classes_cpp.cpp"),
+        fixtures.join("past_cpp.cpp"),
     ];
     for kind in ["std", "gamemodes", "community"] {
         for entry in std::fs::read_dir(root().join("mods").join(kind)).unwrap() {

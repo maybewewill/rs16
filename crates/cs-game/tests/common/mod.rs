@@ -2,6 +2,7 @@
 //! start of the next frame) with one probe client in slot 0. Shared by the integration tests.
 #![allow(dead_code)]
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -112,6 +113,30 @@ impl GameDll for Rig {
     }
     fn setup_visibility(&mut self, eng: &mut EngineApi<'_>, slot: u8) -> Option<glam::Vec3> {
         self.game.setup_visibility(eng, slot)
+    }
+    fn copy_private(&self, private: &(dyn Any + Send)) -> Option<Box<dyn Any + Send>> {
+        self.game.copy_private(private)
+    }
+    fn copy_state(&self) -> Option<Box<dyn Any + Send>> {
+        self.game.copy_state()
+    }
+    fn restore_state(
+        &mut self,
+        eng: &mut EngineApi<'_>,
+        state: &(dyn Any + Send),
+        seconds: f64,
+        kept: u32,
+    ) {
+        self.game.restore_state(eng, state, seconds, kept);
+    }
+    fn keep_moment(&mut self, eng: &mut EngineApi<'_>, oldest: f64) {
+        self.game.keep_moment(eng, oldest);
+    }
+    fn show_moment(&mut self, eng: &mut EngineApi<'_>, time: f64) {
+        self.game.show_moment(eng, time);
+    }
+    fn watch_view(&mut self, eng: &mut EngineApi<'_>, slot: u8, eye: Option<&cs_engine::Eye>) {
+        self.game.watch_view(eng, slot, eye);
     }
     fn add_to_full_pack(
         &mut self,

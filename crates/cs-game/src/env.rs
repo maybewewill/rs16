@@ -92,7 +92,7 @@ fn precache_nonempty_sound(eng: &mut EngineApi<'_>, sound: &str) {
 
 /// Animated / toggleable map sprite (`env_sprite`, `CSprite`, `mp.dll` Spawn 0x10073540, Use
 /// 0x10074d60).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct EnvSprite {
     /// `m_maxFrame`: `MODEL_FRAMES - 1`.
     max_frame: f32,
@@ -234,7 +234,7 @@ impl GameEntity for EnvSprite {
 }
 
 /// Static glowing sprite (`env_glow`, `CGlow`).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct EnvGlow {
     /// `m_lastTime` and `m_maxFrame`.
     last_time: f64,
@@ -287,7 +287,7 @@ impl GameEntity for EnvGlow {
 }
 
 /// Bomb LED glow sprite entity (`env_bombglow`).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct EnvBombGlow {
     active: bool,
 }
@@ -336,6 +336,7 @@ impl GameEntity for EnvBombGlow {
 }
 
 /// Corpse queue ring slot (`bodyque`, `CBodyQue`).
+#[derive(Clone)]
 pub(crate) struct BodyQue;
 
 impl GameEntity for BodyQue {
@@ -362,6 +363,7 @@ impl GameEntity for BodyQue {
 }
 
 /// Beam / lightning / laser entity (`beam`, `env_beam`, `env_lightning`, `env_laser`).
+#[derive(Clone)]
 pub(crate) struct BeamEntity {
     class: &'static str,
     texture: String,
@@ -842,7 +844,7 @@ enum SparkUse {
 /// 0x1005cab0, SparkThink 0x1005c660, SparkStart 0x1005c5d0, DoSpark 0x1005b550). A spark with
 /// `SF_SPARK_TOGGLE` (32) is switched by use and runs from the start only with
 /// `SF_SPARK_STARTON` (64); any other spark runs always.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct EnvSpark {
     /// `m_flDelay` (`MaxDelay`; 1.5 when not above 0).
     delay: f32,
@@ -951,7 +953,7 @@ impl GameEntity for EnvSpark {
 }
 
 /// Screen shake trigger (`env_shake`, `CShake`, vtable `0x100DEAB0`).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct EnvShake {
     amplitude: f32,
     radius: f32,
@@ -1008,7 +1010,7 @@ impl GameEntity for EnvShake {
 }
 
 /// Screen fade trigger (`env_fade`, `CFade`).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct EnvFade {
     duration: f32,
     hold_time: f32,
@@ -1088,7 +1090,7 @@ enum ExplosionThink {
 
 /// Explosion effect + radius damage trigger (`env_explosion`, `CEnvExplosion`, `mp.dll`
 /// Spawn 0x10075890, Use 0x10075b90, Smoke 0x100757e0).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct EnvExplosion {
     /// `m_iMagnitude` (`atoi` of `iMagnitude`).
     magnitude: i32,
@@ -1250,7 +1252,7 @@ impl GameEntity for EnvExplosion {
 }
 
 /// Entity render property mutator (`env_render`, `CRenderFxManager`).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct EnvRender;
 
 impl GameEntity for EnvRender {
@@ -1310,7 +1312,7 @@ impl GameEntity for EnvRender {
 }
 
 /// HUD text + optional sound trigger (`env_message`, `CMessage`).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct EnvMessage {
     message: String,
     sound: String,
@@ -1415,7 +1417,7 @@ impl GameEntity for EnvMessage {
 }
 
 /// Triggered blood burst emitter (`env_blood`, `CEnvBlood`).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct EnvBlood {
     color: u8,
     amount: u8,
@@ -1467,7 +1469,7 @@ impl GameEntity for EnvBlood {
 /// 0x10070b20, `Use` 0x10074900, `FizzThink` 0x10070860, `Precache` 0x100719d0 of retail
 /// `mp.dll`. The bubbles are not a temp entity of their own: the client's `TE_FIZZ` makes them
 /// rise inside the brush model named by the entity index.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct EnvBubbles {
     /// `m_state`.
     state: bool,
@@ -1578,7 +1580,7 @@ impl GameEntity for EnvBubbles {
 }
 
 /// Particle funnel (`env_funnel`, `CEnvFunnel`).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct EnvFunnel;
 
 impl GameEntity for EnvFunnel {
@@ -1616,7 +1618,7 @@ impl GameEntity for EnvFunnel {
 }
 
 /// Map fog controller (`env_fog`, `CFog`).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct EnvFog {
     color: [u8; 3],
     density: f32,
@@ -1672,6 +1674,7 @@ impl GameEntity for EnvFog {
 
 /// Map weather marker (`env_rain`, `func_rain`, `env_snow`, `func_snow`: all four are
 /// `CWeather`, vtable `0x100E9ABC`): a trigger brush (`InitTrigger`) with no touch of its own.
+#[derive(Clone)]
 pub(crate) struct EnvWeather {
     class: &'static str,
 }
@@ -1696,6 +1699,7 @@ impl GameEntity for EnvWeather {
 /// Map light (`light`, `light_spot`, `CLight`): static unnamed lights free their edict cleanly
 /// just like GoldSrc `CLight::Spawn` so large BSPs stay well within `MAX_EDICTS`; switchable
 /// named lights update engine `lightstyle` entries.
+#[derive(Clone)]
 pub(crate) struct Light {
     class: &'static str,
     style: u8,
@@ -1779,6 +1783,7 @@ impl GameEntity for Light {
 /// and `sv_skyvec_*` from `pitch`/`angles`. Unnamed entities remove themselves on `Spawn`
 /// (`0x100829f2`); named (`targetname != ""`) switchable entities survive and toggle lightstyle
 /// like `CLight` (`0x10082a0f..0x10082a62`, `Restart` `0x10082830`).
+#[derive(Clone)]
 pub(crate) struct LightEnvironment {
     light: Light,
 }
@@ -1874,7 +1879,7 @@ impl GameEntity for LightEnvironment {
 /// Soda can dispenser (`env_beverage`, `CEnvBeverage`, retail mp.dll `Spawn` 0x10072d40, `Use`
 /// 0x10074980). The map's `health` is the number of cans (10 when 0), `skin` the can skin (6:
 /// a random one of the first six). `frags` is the latch: a can is out until a player takes it.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct EnvBeverage {
     initial_health: f32,
     dispensed: Vec<EdictId>,
@@ -1965,7 +1970,7 @@ impl GameEntity for EnvBeverage {
 /// spread by `m_flSpread`; the shells explode 2.5 s and later after the use. It does not fire
 /// its targets. (The danger sound the first shell raises for the monsters is not made: the
 /// game has no sound list for monsters.)
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct FuncMortarField {
     x_controller: String,
     y_controller: String,
@@ -2246,7 +2251,7 @@ impl DynPitchVol {
 }
 
 /// Ambient map sound emitter (`ambient_generic`, `CAmbientGeneric`, mp.dll vtable `0x100E6A24`).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct AmbientGeneric {
     /// `pev->message`.
     sample: String,
@@ -2603,6 +2608,7 @@ pub(crate) fn find_client_in_pvs(
 /// Per-player room sound zone (`env_sound`, `CEnvSound`, `mp.dll` Think 0x100aeac0,
 /// `FEnvSoundInRange` 0x100ac370): in a `radius` with a clear line of sight the player's DSP
 /// room type becomes `roomtype`; the nearest zone wins per player.
+#[derive(Clone)]
 pub(crate) struct EnvSound {
     radius: f32,
     room_type: f32,
@@ -2717,7 +2723,7 @@ impl EnvSound {
 }
 
 /// Periodic announcement / intercom speaker (`speaker`, `CSpeaker`).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Speaker {
     message: String,
     volume: f32,
@@ -2809,6 +2815,7 @@ pub(crate) fn insert_sound(
 }
 
 /// World sound queue manager (`soundent`, `CSoundEnt`).
+#[derive(Clone)]
 pub(crate) struct SoundEnt;
 
 impl GameEntity for SoundEnt {

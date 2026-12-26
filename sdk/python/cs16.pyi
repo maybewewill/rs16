@@ -343,6 +343,13 @@ class _ModEntities:
     def entities_in_sphere(
         self, origin: Vec3, radius: float, classname: Optional[str] = None
     ) -> list["Entity"]: ...
+    def set_entities(
+        self, fields: Sequence[str], rows: Sequence[Sequence[Any]]
+    ) -> list["Entity"]:
+        """Sets the same fields of many entities at once, much cheaper than one after another:
+        ``mod.set_entities(["origin", "velocity"], [(e, origin, velocity), ...])``. Gives back the
+        entities that are not there any more."""
+        ...
     def trace_line(
         self,
         start: Vec3,
@@ -362,6 +369,14 @@ class _ModEntities:
         skip: Optional[Union["Entity", "Player", int]] = None,
     ) -> Trace:
         """``hull``: 0 a point, 1 a standing player, 2 a large monster, 3 a crouched player."""
+        ...
+    def trace_lines(
+        self,
+        lines: Sequence[tuple[Vec3, Vec3]],
+        ignore: int = 0,
+        skip: Optional[Union["Entity", "Player", int]] = None,
+    ) -> list[Trace]:
+        """Many lines of start and end at once, much cheaper than one after another."""
         ...
 
 
@@ -660,6 +675,39 @@ class _PlayerWeapons:
         ...
 
 
+class _PlayerBots:
+    """Orders for bots; for a human they are a ``ValueError``.
+
+    Under every order a bot still shoots at the enemies it sees. An order ends with ``bot_free``,
+    with the bot's death, with the round, and when the player it is about is dead or gone.
+    ``False``: the bot cannot, for it is dead or no way leads there.
+    """
+
+    bot_task: Optional[str]
+    """What the bot is doing; ``None`` for a human. With an order ``go``, ``hold``, ``attack``,
+    ``follow``; without ``idle``, ``hunt``, ``fight``, ``blind``, ``search``, ``move``, ``fetch``,
+    ``plant``, ``defuse``, ``guard``, ``escape``, ``rescue``, ``escort``, ``cover``, ``ambush``,
+    ``dead``."""
+
+    def bot_go(self, pos: Vec3) -> bool:
+        """Goes there and stays."""
+        ...
+    def bot_hold(self, pos: Optional[Vec3] = None) -> bool:
+        """Watches from there, or from where it is; no noise lures it away."""
+        ...
+    def bot_attack(self, target: "Player") -> bool:
+        """Goes after this player of the other team until they are dead."""
+        ...
+    def bot_follow(self, leader: "Player") -> bool: ...
+    def bot_free(self) -> bool:
+        """The bot thinks for itself again; whether it had an order."""
+        ...
+    def bot_buy(self, item: str) -> bool:
+        """Buys by the name of a buy command (``"ak47"``, ``"vesthelm"``), with the bot's money and
+        in its buy zone; the bot buys nothing itself this round. Whether it paid."""
+        ...
+
+
 class Task:
     """A function that waits (`Scheduler`)."""
 
@@ -709,6 +757,43 @@ class Scheduler:
     def change(self, task: Union[Task, str], seconds: float) -> bool: ...
     def exists(self, task: Union[Task, str]) -> bool: ...
     def left(self, task: Union[Task, str]) -> Optional[float]: ...
+
+
+class Rewind:
+    """The last seconds of the game (`from cs16 import Rewind`). The server keeps ``seconds`` of
+    them, at most 60, from the moment a plugin makes one of these."""
+
+    def __init__(self, seconds: float = 30) -> None: ...
+    def back(self, seconds: float, speed: float = 1) -> Optional[float]:
+        """Everybody sees the game run backwards, ``speed`` seconds in each (0.1 to 8), then it
+        goes on from there. Gives how far it goes back, up to half a second more than asked, or
+        ``None`` when it cannot: there is no past yet, or it is on its way back already."""
+        ...
+    def left(self) -> Optional[float]:
+        """The seconds that are left on the way back; ``None`` when the game runs forwards."""
+        ...
+    def kept(self) -> float:
+        """How far the game could go back now. A new round and a new map start from 0."""
+        ...
+    def stop(self) -> bool:
+        """The way back ends here, and the game goes on."""
+        ...
+    def watch(
+        self,
+        player: Union["Player", int],
+        through: Union["Player", int],
+        seconds: float,
+        ago: Optional[float] = None,
+        speed: float = 1,
+    ) -> bool:
+        """Shows ``player``, who should be dead or a spectator, ``seconds`` of the past through the
+        eyes of ``through``, beginning ``ago`` seconds before now; without ``ago`` they end now.
+        Attack, jump and a respawn end it. ``False`` for a bot and when nothing is kept."""
+        ...
+    def watching(self, player: Union["Player", int]) -> Optional[float]:
+        """The seconds ``player`` will still see; ``None`` for one who sees the present."""
+        ...
+    def unwatch(self, player: Union["Player", int]) -> bool: ...
 
 
 class PlayerData:
@@ -917,6 +1002,7 @@ class Entity:
 
 
 class Player(
+    _PlayerBots,
     _PlayerClients,
     _PlayerCvars,
     _PlayerEntities,
@@ -997,6 +1083,24 @@ class Player(
     def aiming_at(
         self, distance: "builtins.float" = 9999.0
     ) -> Tuple[Optional["Entity"], "builtins.int", "builtins.float"]: ...
+    def take_buttons(self, buttons: "builtins.int") -> None:
+        """Takes these buttons from the player before the game sees them; 0 gives them back.
+
+        Take `Button.ATTACK`, `ATTACK2`, `USE` and `RELOAD`. The player's own client does not know:
+        one whose jump, duck or walking keys are taken is pulled back all the time.
+        """
+
+    def taken_buttons(self) -> Tuple["builtins.int", "builtins.int"]:
+        """Of the taken buttons those that are down, and those pressed since the last question."""
+
+    def sees(self, entity: Union["Entity", "Player"]) -> bool: ...
+    def set_sees(self, entity: Union["Entity", "Player"], sees: bool = True) -> bool:
+        """Hides an entity from this player alone, with its sounds and shots, or shows it again."""
+
+    def observe(self, origin: Vec3, angles: Optional[Vec3] = None, keys: bool = False) -> bool:
+        """The player, alive or dead, leaves the body and flies about freely from there until the
+        next spawn. With ``keys`` jump and attack change the view as they do for the dead."""
+
     def hears(self, other: "Player") -> bool: ...
     def set_hears(self, other: "Player", listen: bool = True) -> bool: ...
     def info(self, key: str) -> str: ...
@@ -1178,6 +1282,8 @@ class Event:
     volume: float
     attenuation: float
     pitch: int
+    # `rewound`
+    seconds: float
     map_name: str
     max_clients: int
     classname: str
@@ -1418,8 +1524,9 @@ class Mod(
     def console_command(
         self, *commands: Union[str, Sequence[str]]
     ) -> Callable[[_F], _F]:
-        """The function gets `(player, args: list[str])`: the words after the command. `player` is
-        None at the console of the server."""
+        """A command of the server's console and of the players' consoles. The function gets the
+        player, ``None`` for the server, and the list of words after the command. A text it
+        returns is printed for who typed the command."""
         ...
 
     def timer(

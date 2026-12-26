@@ -44,6 +44,7 @@ use cs_proto48::usermsg::CsUserMsg;
 use glam::Vec3;
 
 use crate::GameState;
+use crate::bot_orders::TakenOrder;
 use crate::buy::{SIGNAL_BOMB, SIGNAL_BUY};
 use crate::entity::GameEntity;
 use crate::inventory::{KNIFE_SLOT, PISTOL_SLOT, PRIMARY_WEAPON_SLOT};
@@ -53,6 +54,9 @@ use crate::teams::{
     handle_menu_choose_team,
 };
 use crate::weapons::{AmmoType, WeaponId, item_info};
+
+mod state;
+pub use state::{BotsState, restore, snapshot};
 
 const MAX_SOUND_EVENTS: usize = 64;
 const MAX_RADIO_EVENTS: usize = 32;
@@ -227,6 +231,8 @@ const FULL_THINK_INTERVAL: f32 = 0.1;
 /// Per-bot ZBot personality, tactical brain, path state, per-command steering/look state, and buy tracking.
 #[derive(Debug, Clone)]
 struct BotSlot {
+    /// Another bot in the same slot has another one.
+    id: u64,
     profile: BotProfile,
     brain: BotTacticalBrain,
     path: Option<NavPath>,
@@ -237,6 +243,8 @@ struct BotSlot {
     /// Explicit destination set by `bot_goto_mark` (mp.dll `0x10023bce`), cleared upon arrival
     /// or round reset.
     goto_mark_goal: Option<Vec3>,
+    /// What a plugin or a commander told it.
+    order: Option<TakenOrder>,
     look_target_angles: Option<(f32, f32)>,
     look_attacking: bool,
     /// The enemy the look target is aimed at, and the yaw and pitch between them.
@@ -278,10 +286,11 @@ struct BotSlot {
 }
 
 impl BotSlot {
-    fn new(now: f64, profile: BotProfile, settings: &BotSettings, seed: u64) -> Self {
+    fn new(id: u64, now: f64, profile: BotProfile, settings: &BotSettings, seed: u64) -> Self {
         let mut brain = BotTacticalBrain::default();
         brain.on_round_reset(&profile, settings, seed);
         Self {
+            id,
             profile,
             brain,
             path: None,
@@ -290,6 +299,7 @@ impl BotSlot {
             path_replan_time: 0.0,
             move_goal: None,
             goto_mark_goal: None,
+            order: None,
             look_target_angles: None,
             look_attacking: false,
             look_enemy: None,
@@ -381,6 +391,7 @@ pub(crate) struct BotManager {
     voice_end: [f64; MAX_PLAYERS],
     next_quota_check: f64,
     slots: [Option<BotSlot>; MAX_PLAYERS],
+    next_bot_id: u64,
     path_scratch: PathScratch,
 }
 
@@ -416,6 +427,7 @@ impl Default for BotManager {
             voice_end: [0.0; MAX_PLAYERS],
             next_quota_check: 0.0,
             slots: std::array::from_fn(|_| None),
+            next_bot_id: 1,
             path_scratch: PathScratch::new(),
         }
     }
@@ -443,8 +455,23 @@ impl BotManager {
             .is_some_and(Option::is_some)
     }
 
+    pub(crate) fn order(&self, slot: u8) -> Option<TakenOrder> {
+        self.slots.get(usize::from(slot))?.as_ref()?.order
+    }
+
+    pub(crate) fn set_order(&mut self, slot: u8, order: Option<TakenOrder>) {
+        if let Some(bot) = self
+            .slots
+            .get_mut(usize::from(slot))
+            .and_then(Option::as_mut)
+        {
+            bot.order = order;
+        }
+    }
+
     pub(crate) fn reset(&mut self) {
         let quota_enabled = self.quota_enabled;
+        let next_bot_id = self.next_bot_id;
         let settings = self.settings.clone();
         let profile_db = self.profile_db.clone();
         let chatter_db = self.chatter_db.clone();
@@ -455,6 +482,7 @@ impl BotManager {
         let nav_cache_storage = self.nav_cache_storage.take();
         *self = Self::default();
         self.quota_enabled = quota_enabled;
+        self.next_bot_id = next_bot_id;
         self.settings = settings;
         self.profile_db = profile_db;
         self.chatter_db = chatter_db;
@@ -1125,7 +1153,9 @@ pub(crate) fn add_bot(
 
     let now = eng.time();
     let seed = u64::from(g.rng) ^ u64::from(slot);
-    g.bots.slots[usize::from(slot)] = Some(BotSlot::new(now, profile, &g.bots.settings, seed));
+    let id = g.bots.next_bot_id;
+    g.bots.next_bot_id += 1;
+    g.bots.slots[usize::from(slot)] = Some(BotSlot::new(id, now, profile, &g.bots.settings, seed));
     Some(slot)
 }
 
@@ -2612,6 +2642,7 @@ pub(crate) fn on_player_killed(
     let Some(pos) = eng.ent(eng.client_edict(victim_slot)).map(|v| v.origin) else {
         return;
     };
+    g.bots.set_order(victim_slot, None);
     let now = eng.time();
     if let Some(mesh) = g.bots.nav_mesh.as_mut()
         && let Some(area_idx) = mesh.get_nearest_nav_area(pos, true)
@@ -2951,6 +2982,9 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
     }
 
     let now_f32 = now as f32;
+    for bot in g.bots.slots.iter_mut().flatten() {
+        bot.live_again(now, &g.bots.settings);
+    }
     stop_finished_voices(g, eng, now);
     g.bots.sound_events.retain(|s| now_f32 - s.time <= 2.5);
     g.bots.incoming_radios.retain(|r| now_f32 - r.time <= 4.0);
@@ -3290,7 +3324,7 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
                 && (p.signals.state() & SIGNAL_BUY != 0)
                 && p.money >= 1250;
 
-            let decision: TacticalDecision = {
+            let mut decision: TacticalDecision = {
                 let ctx = TacticalContext {
                     self_id: slot as u32,
                     team: bot_team,
@@ -3346,6 +3380,10 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
                 };
                 brain.step(&ctx)
             };
+            let ordered = crate::bot_orders::think(&g.players[..], &mut g.bots, eng, slot_u8, now);
+            if let Some(ordered) = &ordered {
+                ordered.overrule(&mut decision);
+            }
 
             let is_blind = decision.state == BotTacticalState::Blind;
             let is_planting_c4 =
@@ -3433,6 +3471,13 @@ pub(crate) fn start_frame(g: &mut GameState, eng: &mut EngineApi<'_>) {
                     .and_then(|b| path_look_ahead_point(b.path.as_ref(), b.path_wp_idx, hv.origin))
             {
                 look_target_angles = cs_bot::tactics::yaw_pitch_to(eye, look_pt);
+            }
+            if !is_blind
+                && decision.visible_enemy_count == 0
+                && decision.heard_noise.is_none()
+                && let Some(look) = ordered.and_then(|o| o.look)
+            {
+                look_target_angles = look;
             }
 
             // Multi-hostage gathering & escort pacing (`cs_italy`, `cs_office`, `cs_assault`).
@@ -4084,6 +4129,7 @@ pub(crate) fn on_round_restart(g: &mut GameState) {
             b.path_replan_time = 0.0;
             b.move_goal = None;
             b.goto_mark_goal = None;
+            b.order = None;
             b.look_target_angles = None;
             b.look_attacking = false;
             b.look_enemy = None;

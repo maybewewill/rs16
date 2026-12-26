@@ -339,7 +339,7 @@ impl AmxxNativeDispatch<'_, '_> {
         if self.state.menus.get(shown.new_menu).is_none() {
             return false;
         }
-        let late = self.eng.time() > shown.expires;
+        let late = self.eng.clock() > shown.expires;
         self.state.menus.forget_client(slot);
         let status = if late { MENU_TIMEOUT } else { MENU_EXIT };
         let id = i32::from(slot) + 1;
@@ -399,7 +399,7 @@ impl AmxxNativeDispatch<'_, '_> {
         let menu = m.menu_id;
         let shown = &mut self.state.menus.shown[usize::from(slot)];
         (shown.keys, shown.menu, shown.new_menu, shown.page) = (keys, menu, id, page);
-        let time = match shown.expires - self.eng.time() {
+        let time = match shown.expires - self.eng.clock() {
             t if t.is_finite() => t.ceil() as i32,
             _ => -1,
         };
@@ -412,7 +412,7 @@ impl AmxxNativeDispatch<'_, '_> {
         self.state.menus.shown[usize::from(slot)].expires = if time < 0 {
             f64::INFINITY
         } else {
-            self.eng.time() + f64::from(time)
+            self.eng.clock() + f64::from(time)
         };
     }
 
@@ -425,7 +425,7 @@ impl AmxxNativeDispatch<'_, '_> {
         if shown.keys & bit == 0 {
             return false;
         }
-        if self.eng.time() > shown.expires {
+        if self.eng.clock() > shown.expires {
             if !self.close_menu(vm, slot) {
                 self.state.menus.forget_client(slot);
             }
@@ -825,7 +825,7 @@ pub(crate) const HOST_NATIVES: &[(&str, NativeFn)] = &[
     ("player_menu_info", |d, vm, p| {
         let slot = in_game(d, vm.param(p, 1)?)?;
         let mut shown = d.state.menus.shown[usize::from(slot)];
-        if d.eng.time() > shown.expires {
+        if d.eng.clock() > shown.expires {
             shown = Shown::default();
         }
         vm.write_cell(vm.param(p, 2)?, shown.menu)?;
@@ -838,7 +838,7 @@ pub(crate) const HOST_NATIVES: &[(&str, NativeFn)] = &[
     ("get_user_menu", |d, vm, p| {
         let slot = d.player(vm, p, 1)?;
         let mut shown = d.state.menus.shown[usize::from(slot)];
-        if d.eng.time() > shown.expires {
+        if d.eng.clock() > shown.expires {
             shown = Shown::default();
         }
         vm.write_cell(vm.param(p, 2)?, shown.menu)?;

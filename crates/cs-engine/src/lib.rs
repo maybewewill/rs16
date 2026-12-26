@@ -20,6 +20,7 @@ pub use rcon::{RconPolicy, RconState};
 pub mod events;
 pub mod frame;
 pub mod game;
+mod hands;
 mod lifecycle;
 pub mod map;
 pub mod mapents;
@@ -27,6 +28,7 @@ pub mod master;
 pub use master::{HeartbeatSnapshot, MasterRegistration};
 mod movestep;
 pub mod oob;
+mod past;
 mod physics;
 mod physics_move;
 mod physics_water;
@@ -40,6 +42,7 @@ mod texture;
 mod touch;
 mod trace_ents;
 mod unlag;
+mod unseen;
 pub mod usercmd;
 pub mod voice_bridge;
 pub mod walk_game;
@@ -65,6 +68,7 @@ pub use game::{
     EngineApi, FullPackCtx, GameDll, GameStatEvent, LogReader, Operator, baseline_state_from_vars,
     entity_state_from_vars,
 };
+pub use hands::TakenButtons;
 pub use lifecycle::{
     NAME_CHANGE_MIN_INTERVAL_SECS, PINGS_INTERVAL_SECS, SETINFO_BURST, SETINFO_RATE_PER_SEC,
 };
@@ -75,6 +79,7 @@ pub use oob::{
     CHALLENGE_BUCKET_SECS, ChallengeIssuer, ConnectRequest, MAX_INFO_STRING, MAX_NAME_BYTES,
     OOB_GLOBAL_REPLIES_PER_SEC, OobContext, OobLimiter, OobOutcome, handle_oob, sanitize_name,
 };
+pub use past::{Eye, MAX_PAST_SECONDS};
 pub use pm::{
     CONTENTS_LADDER, MAX_MOVEENTS, MAX_PHYSENTS, PM_GLASS_IGNORE, PM_NORMAL, PM_PLAYER_MAXS,
     PM_PLAYER_MINS, PM_STUDIO_BOX, PM_STUDIO_IGNORE, PM_TRACELINE_ANYVISIBLE,

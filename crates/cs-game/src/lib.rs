@@ -15,6 +15,7 @@ mod amxx_ham;
 pub mod amxx_hooks;
 mod amxx_members;
 mod bot_buy;
+pub mod bot_orders;
 pub mod bots;
 pub mod breakables;
 pub mod bullets;
@@ -47,6 +48,7 @@ pub mod mod_hooks;
 pub mod money;
 pub mod movers;
 pub mod observer;
+mod past;
 mod plats;
 pub mod player;
 mod player_anim;
@@ -169,6 +171,9 @@ pub struct GameState {
     /// `bodyque` corpse ring edicts and next slot index.
     pub(crate) bodyque: Vec<EdictId>,
     pub(crate) bodyque_head: usize,
+    /// The bodies the clients keep on the ground (`ClCorpse`) since they last cleaned it, and
+    /// when each was laid there.
+    pub(crate) corpses: Vec<(f64, cs_proto48::usermsg::CsUserMsg)>,
     /// Active world sounds tracked for `soundent`: origin, `bits_SOUND_*` type, expiry time and
     /// volume (`CSound`).
     pub(crate) world_sounds: Vec<(Vec3, i32, f64, i32)>,
@@ -303,6 +308,7 @@ impl GameState {
             client_check: (0, 0.0),
             bodyque: Vec::new(),
             bodyque_head: 0,
+            corpses: Vec::new(),
             world_sounds: Vec::new(),
             map_votes: [0; MAX_PLAYERS],
             kick_votes: [0; MAX_PLAYERS],
@@ -349,6 +355,7 @@ impl GameState {
         self.no_knives = false;
         self.bodyque.clear();
         self.bodyque_head = 0;
+        self.corpses.clear();
         self.world_sounds.clear();
         self.map_votes = [0; MAX_PLAYERS];
         self.kick_votes = [0; MAX_PLAYERS];
@@ -380,6 +387,8 @@ pub struct CsGame {
     state: Box<GameState>,
     /// `g_PVSStatus`: when each client last saw each entity ([`fullpack`]).
     pvs_history: fullpack::PvsHistory,
+    /// What the HUDs showed lately ([`past`]).
+    hud_past: Box<past::hud::HudPast>,
 }
 
 impl Default for CsGame {
@@ -396,6 +405,7 @@ impl CsGame {
         Self {
             state: GameState::new_boxed(),
             pvs_history: fullpack::PvsHistory::default(),
+            hud_past: Box::default(),
         }
     }
 
@@ -1455,6 +1465,7 @@ impl GameDll for CsGame {
         }
         self.state.reset_map();
         self.pvs_history.clear();
+        *self.hud_past = past::hud::HudPast::default();
     }
 
     fn spawn_entity(
@@ -1472,6 +1483,51 @@ impl GameDll for CsGame {
         // `CHalfLifeMultiplay::ClientConnected`: `g_VoiceGameMgr.ClientConnected`.
         voice::client_connected(&mut self.state, slot);
         Ok(())
+    }
+
+    fn copy_private(
+        &self,
+        private: &(dyn std::any::Any + Send),
+    ) -> Option<Box<dyn std::any::Any + Send>> {
+        let entity = private.downcast_ref::<Box<dyn entity::GameEntity>>()?;
+        Some(Box::new(entity.copy()))
+    }
+
+    fn copy_state(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        Some(Box::new(past::save(&self.state)))
+    }
+
+    fn restore_state(
+        &mut self,
+        eng: &mut EngineApi<'_>,
+        state: &(dyn std::any::Any + Send),
+        seconds: f64,
+        kept: u32,
+    ) {
+        let time = eng.time();
+        self.hud_past.show(&mut self.state, eng, time);
+        self.hud_past.arrived();
+        if let Some(saved) = state.downcast_ref::<past::Saved>() {
+            past::restore(&mut self.state, eng, saved, seconds, kept);
+        }
+        // The entities were relinked.
+        self.pvs_history.clear();
+    }
+
+    fn keep_moment(&mut self, eng: &mut EngineApi<'_>, oldest: f64) {
+        self.hud_past.keep(&self.state, eng, oldest);
+    }
+
+    fn show_moment(&mut self, eng: &mut EngineApi<'_>, time: f64) {
+        self.hud_past.show(&mut self.state, eng, time);
+    }
+
+    fn watch_view(&mut self, eng: &mut EngineApi<'_>, slot: u8, eye: Option<&cs_engine::Eye>) {
+        past::watch_view(&mut self.state, eng, slot, eye);
+    }
+
+    fn sound_of_event(&self, script: &str) -> Option<&'static str> {
+        past::sound_of_event(script)
     }
 
     /// The game keeps the voice masks (`CVoiceGameMgr`), see `voice.rs`.
@@ -1497,6 +1553,10 @@ impl GameDll for CsGame {
     fn client_command(&mut self, eng: &mut EngineApi<'_>, slot: u8, argv: &[String]) {
         // `g_VoiceGameMgr.ClientCommand`: `vban` and `VModEnable`.
         if voice::client_command(&mut self.state, eng, slot, argv) {
+            return;
+        }
+        let command = argv.first().map_or("", String::as_str);
+        if past::has_to_wait(&self.state, eng, slot, command) {
             return;
         }
         player::client_command(&mut self.state, eng, slot, argv);
@@ -1529,6 +1589,7 @@ impl GameDll for CsGame {
         // `CHalfLifeMultiplay::Think` starts with `g_VoiceGameMgr.Update(gpGlobals->frametime)`.
         voice::update(&mut self.state, eng, frametime);
         rules::think(&mut self.state, eng);
+        self.hud_past.lay_bodies(&self.state, eng);
     }
 
     fn server_command(&mut self, eng: &mut EngineApi<'_>, argv: &[String]) -> Option<String> {
@@ -1597,11 +1658,27 @@ impl GameDll for CsGame {
     /// `GetWeaponData`: what the client with `cl_lw` needs to predict its weapons.
     fn get_weapon_data(
         &mut self,
-        _eng: &mut EngineApi<'_>,
+        eng: &mut EngineApi<'_>,
         slot: u8,
         out: &mut [cs_proto48::delta::GoldSrcWeaponData; 64],
     ) -> bool {
-        player::weapon_data(&self.state, slot, out)
+        let sent = player::weapon_data(&self.state, slot, out);
+        // The client's clock is ahead when the game went back in time, and these three are times.
+        let ahead = (eng.clock() - eng.time()) as f32;
+        if ahead > 0.0 {
+            for weapon in out {
+                for time in [
+                    &mut weapon.m_f_aimed_damage,
+                    &mut weapon.fuser2,
+                    &mut weapon.fuser3,
+                ] {
+                    if *time > 0.0 {
+                        *time += ahead;
+                    }
+                }
+            }
+        }
+        sent
     }
 
     /// `SetupVisibility`: an observer sees what the player it follows sees.

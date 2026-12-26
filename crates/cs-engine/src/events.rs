@@ -300,13 +300,25 @@ impl EngineApi<'_> {
         // - `FEV_HOSTONLY` sends only to `client->edict == invoker`.
         let host_slot = self.outbox.active_cmd_slot.map(usize::from);
 
+        let now = self.sv_time;
+        let audible = invoker.is_some() && flags & FEV_GLOBAL == 0;
+        let from = audible.then_some(event_origin);
+        self.outbox
+            .past
+            .note_event(now, from, event_index, invoker_num, eargs);
         let row = self.map.pas_row(event_origin);
+        let unseen = invoker.map_or(0, |id| self.outbox.unseen.by(id));
         for slot in 0..max_clients {
-            if self.clients[slot].state != ClientState::Active || self.clients[slot].fake {
+            if self.clients[slot].state != ClientState::Active
+                || self.clients[slot].fake
+                || unseen & (1 << slot) != 0
+                || self.outbox.past.is_watching(slot)
+            {
                 continue;
             }
             let client_edict = self.edicts.client(slot as u8);
-            if invoker.is_some() && flags & FEV_GLOBAL == 0 {
+            let near = invoker.is_some() && flags & FEV_GLOBAL == 0;
+            if near && !self.outbox.unseen.hears_all(slot) {
                 let Some(listener) = self.edicts.get(client_edict).map(|e| e.vars.origin) else {
                     continue;
                 };
@@ -357,6 +369,7 @@ impl EngineApi<'_> {
         delay: f32,
         mut args: EventArgs,
     ) {
+        let now = self.wire_time();
         let Some(schema) = self.outbox.event_schema.as_ref() else {
             return;
         };
@@ -368,7 +381,7 @@ impl EngineApi<'_> {
             event_index,
             &args,
             (delay != 0.0).then(|| reliable_delay_wire(delay)),
-            self.sv_time,
+            now,
         );
         self.outbox.push_reliable(slot, w.as_slice());
     }

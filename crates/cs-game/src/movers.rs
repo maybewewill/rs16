@@ -54,7 +54,7 @@ fn mover_solid_kind(eng: &EngineApi<'_>, id: EdictId) -> Option<u8> {
 /// into it and drag with `+use`. With `SF_PUSH_BREAKABLE` it is a `func_breakable` as well. It
 /// has the breakable's `Restart`, but `CleanUpMap` does not call it: the crate stays where the
 /// last round left it.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct FuncPushable {
     breakable: crate::breakables::FuncBreakable,
     /// `m_maxSpeed`: 400 minus the `friction` key.
@@ -279,6 +279,7 @@ impl GameEntity for FuncPushable {
 }
 
 /// Moving conveyor belt (`func_conveyor`, `CFuncConveyor`).
+#[derive(Clone)]
 pub(crate) struct FuncConveyor {
     speed: f32,
 }
@@ -384,6 +385,7 @@ pub(crate) fn vehicle_sound_for_index(sounds: i32) -> &'static str {
 }
 
 /// CS 1.6 drivable brush vehicle (`func_vehicle`, `CFuncVehicle`, used on `cs_siege`, `de_jeepathon2k`).
+#[derive(Clone)]
 pub(crate) struct FuncVehicle {
     initial_target: String,
     max_speed: f32,
@@ -738,7 +740,7 @@ impl GameEntity for FuncVehicle {
 }
 
 /// Steering/throttle wheel brush for a `func_vehicle` (`func_vehiclecontrols`, `CFuncVehicleControls`).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct FuncVehicleControls {
     target: String,
 }
@@ -796,6 +798,7 @@ pub(crate) enum TankKind {
 }
 
 /// Mounted brush turret (`func_tank`, `func_tanklaser`, `func_tankmortar`, `func_tankrocket`).
+#[derive(Clone)]
 pub(crate) struct FuncTank {
     class: &'static str,
     kind: TankKind,
@@ -1043,7 +1046,7 @@ impl GameEntity for FuncTank {
 }
 
 /// Control console brush linked to a `func_tank*` (`func_tankcontrols`).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct FuncTankControls {
     target: String,
 }
@@ -1094,6 +1097,7 @@ impl GameEntity for FuncTankControls {
 /// Track-switching vertical/rotating platform (`func_trackchange` & `func_trackautochange`). An
 /// approximation: the original (`CFuncTrackChange`) also takes the train on it along and waits
 /// while one is half on it.
+#[derive(Clone)]
 pub(crate) struct FuncTrackChange {
     class: &'static str,
     plat: crate::plats::FuncPlatRot,

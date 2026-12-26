@@ -34,6 +34,16 @@ bool scenario() {
     bool miss = !cs16::trace_line(start, end, Ignore::Nothing, e).entity;
     bool box = cs16::trace_hull(start, end, 1).fraction < 1.0f;
 
+    cs16::Line lines[2] = {{start, end}, {end, start}};
+    int32_t hits = 0;
+    cs16::trace_lines(lines, 2, Ignore::Nothing, {},
+                      [&](uint32_t, const cs16::Trace &t) { hits += t.entity == e; });
+    box = box && hits == 2;
+    cs16::StrView fields[] = {"velocity", "iuser2"};
+    box = box && cs16::set_entities(fields, 1, [&](uint32_t, cs16::live::Args &row) {
+        row.entity(e.handle).vec3(Vec3{1, 2, 3}).integer(5);
+    });
+
     int32_t shops = 0;
     cs16::Place gate;
     gate.kind = "box";

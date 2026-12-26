@@ -463,6 +463,24 @@ fn sound_outside_the_pas_is_not_sent() {
 }
 
 #[test]
+fn who_hears_the_whole_map_does_not_hear_the_hidden() {
+    let Some(mut d) = dust2_two_players() else {
+        return;
+    };
+    let ct_spawn = d.ct_spawn;
+    // The T has slot 0. The sounds of channel 6 go to everybody, wherever they are.
+    let sounds_so_far = [(true, 1, 1), (true, 6, 2), (false, 1, 2), (false, 6, 2)];
+    for (n, (sees, channel, heard)) in sounds_so_far.into_iter().enumerate() {
+        d.sound_from(ct_spawn, move |eng, ent| {
+            eng.set_hears_all(0, true);
+            assert!(eng.set_sees(0, ent, sees));
+            assert!(eng.emit_sound(ent, channel, "weapons/ak47-1.wav", 1.0, 1.0, 100));
+        });
+        assert_eq!((sounds(&d.ct).len(), sounds(&d.t).len()), (n + 1, heard));
+    }
+}
+
+#[test]
 fn a_sound_in_solid_is_heard_by_everyone() {
     let Some(mut d) = dust2_two_players() else {
         return;

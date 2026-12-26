@@ -75,6 +75,8 @@ pub(crate) struct Client {
     pub(crate) ignorecmdtime: f64,
     /// Last user command selected to run; repeated for losses the backups do not cover.
     pub(crate) last_cmd: GoldSrcUserCmd,
+    /// The time of the game that its last command reached, see [`Client::moved`].
+    pub(crate) moved_at: f64,
     /// Unparsable payloads received in a row while `Active`.
     pub(crate) bad_moves: u32,
     /// Incoming streams the netchan refused in a row; see [`MAX_REFUSED_STREAMS`].
@@ -176,6 +178,7 @@ impl Client {
             cmdtime: 0.0,
             ignorecmdtime: 0.0,
             last_cmd: GoldSrcUserCmd::default(),
+            moved_at: 0.0,
             bad_moves: 0,
             refused_streams: 0,
             stringcmds: TokenBucket::stringcmds(),
@@ -268,6 +271,18 @@ impl Client {
         self.delta_seq = None;
     }
 
+    /// A command of this length ends at `time`. Commands wait for the next frame of the server,
+    /// so `moved_at` goes by their lengths and follows the clock slowly.
+    pub(crate) fn moved(&mut self, msec: u8, time: f64) {
+        let moved = self.moved_at + f64::from(msec) / 1000.0;
+        let late = time - moved;
+        self.moved_at = if msec > 0 && late.abs() < 0.1 {
+            moved + late * 0.05
+        } else {
+            time
+        };
+    }
+
     /// Forgets what belonged to the previous map and waits for `new` again, the sign-on
     /// starting at `now`. Reliable data still queued or in flight is discarded; the netchan
     /// session, the rate state, the limits, the pings and the last-heard time stay.
@@ -281,6 +296,7 @@ impl Client {
         self.cmdtime = 0.0;
         self.ignorecmdtime = 0.0;
         self.last_cmd = GoldSrcUserCmd::default();
+        self.moved_at = 0.0;
         self.bad_moves = 0;
         self.choke_count = 0;
         self.expected_consistency.clear();

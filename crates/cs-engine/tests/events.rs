@@ -496,6 +496,21 @@ fn events_follow_the_pas_unless_global() {
     assert_eq!(events_of(&ct).len(), 2);
     assert_eq!(events_of(&t).len(), 1, "a global event reaches everyone");
     assert_eq!(events_of(&t)[0].index, 2);
+
+    // Who looks at the map from outside is told all of it, but nothing of the hidden.
+    h.server.game_mut().act(|eng| {
+        eng.set_hears_all(0, true);
+        play(eng, 0, 1, 1);
+    });
+    h.step(&mut [&mut t, &mut ct], 30);
+    assert_eq!(events_of(&t).len(), 2);
+    h.server.game_mut().act(|eng| {
+        assert!(eng.set_sees(0, eng.client_edict(1), false));
+        play(eng, 0, 1, 1);
+        play(eng, FEV_GLOBAL, 1, 2);
+    });
+    h.step(&mut [&mut t, &mut ct], 30);
+    assert_eq!((events_of(&ct).len(), events_of(&t).len()), (5, 2));
 }
 
 #[test]

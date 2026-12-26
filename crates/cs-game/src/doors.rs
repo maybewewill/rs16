@@ -314,6 +314,7 @@ pub(crate) fn slide_end(v: &EntVars, lip: f32) -> Vec3 {
 }
 
 /// Sliding brush door (`func_door`) and non-solid water brush (`func_water`).
+#[derive(Clone)]
 pub(crate) struct FuncDoor {
     class: &'static str,
     pos1: Vec3,
@@ -675,6 +676,7 @@ impl GameEntity for FuncDoor {
 }
 
 /// Rotating brush door (`func_door_rotating`, `CRotDoor`).
+#[derive(Clone)]
 pub(crate) struct FuncDoorRotating {
     angle1: Vec3,
     angle2: Vec3,
@@ -1064,6 +1066,7 @@ impl GameEntity for FuncDoorRotating {
 /// `momentary_door` (`CMomentaryDoor`, vtable `0x100DDC04`): a door that a
 /// `momentary_rot_button` slides (`USE_SET`). It has no `Restart` and no arrival: nothing stops
 /// its moving sound.
+#[derive(Clone)]
 pub(crate) struct MomentaryDoor {
     pos1: Vec3,
     pos2: Vec3,

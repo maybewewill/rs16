@@ -1708,9 +1708,16 @@ pub(crate) fn clean_up_map(g: &mut GameState, eng: &mut EngineApi<'_>) {
             _ => {}
         }
     }
-    // `PLAYBACK_EVENT(flags, ent, idx)` is `PLAYBACK_EVENT_FULL` with a zero delay, origin,
-    // angles and parameters, and no invoker. `m_usResetDecals` is `PRECACHE_EVENT(1,
-    // "events/decal_reset.sc")` of `ClientPrecache`; asking again gives its index.
+    reset_decals(eng);
+    g.corpses.clear();
+}
+
+/// Every client takes the bullet holes, the blood and the bodies off the ground.
+///
+/// `PLAYBACK_EVENT(flags, ent, idx)` is `PLAYBACK_EVENT_FULL` with a zero delay, origin, angles
+/// and parameters, and no invoker. `m_usResetDecals` is `PRECACHE_EVENT(1,
+/// "events/decal_reset.sc")` of `ClientPrecache`; asking again gives its index.
+pub(crate) fn reset_decals(eng: &mut EngineApi<'_>) {
     let decal_reset = eng.precache_event("events/decal_reset.sc");
     eng.playback_event(
         FEV_GLOBAL | FEV_RELIABLE,
@@ -1733,6 +1740,7 @@ pub(crate) fn clean_up_map(g: &mut GameState, eng: &mut EngineApi<'_>) {
 /// `CWeaponBox`: the weapons and ammo that lie in the world, a dropped weapon or a dead
 /// player's. Whoever touches it (a living player standing on the ground) takes what the rules
 /// let the player have; what is left stays until the box is gone.
+#[derive(Clone)]
 pub(crate) struct WeaponBox {
     /// `m_rgpPlayerItems`: the weapons in the box, by inventory slot.
     items: [Vec<WeaponSlotItem>; MAX_ITEM_TYPES],
@@ -2086,7 +2094,7 @@ const ARMOURY_GUNS: [(&str, &str, i32, i32); 14] = [
 /// takes the item (a gun with its ammo when it has no primary weapon, a grenade it has room for,
 /// a vest or a suit it lacks), and the rack counts down; at 0 it is hidden until the round
 /// restarts.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Armoury {
     /// `m_iItem`.
     item: i32,
@@ -2331,7 +2339,7 @@ const EF_MUZZLEFLASH: u32 = 2;
 /// `has_defuser`, `#Got_defuser`, and `items/kevlar.wav` on `CHAN_VOICE`. Dropped kits
 /// (`SF_NORESPAWN`) are removed on pickup; map-placed kits (no `SF_NORESPAWN`) hide and
 /// materialize 30 s later (`CHalfLifeMultiplay::ItemShouldRespawn` `0x10089240`).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct ItemThighPack {
     respawning: bool,
 }
@@ -2427,6 +2435,7 @@ impl GameEntity for ItemThighPack {
 /// `DefaultTouch`): a weapon that falls to the floor, becomes a trigger once it lies there, and
 /// goes to the first living player to touch it. QUIRK of vanilla: in multiplayer
 /// `Materialize` makes it remove itself one second after it lands.
+#[derive(Clone)]
 pub(crate) struct WorldWeapon {
     class: &'static str,
     id: WeaponId,
@@ -2710,7 +2719,7 @@ impl GameEntity for WorldWeapon {
 const SHIELD_DROPPER_DELAY: f64 = 2.0;
 
 /// World tactical shield (`weapon_shield`, `CWShield`, `Touch` at `mp.dll 0x100a3400`).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct WorldShield {
     dropper: Option<EdictId>,
     ignore_dropper_until: f64,
@@ -2782,7 +2791,7 @@ const MAX_EQUIP: usize = 32;
 /// and its value how many to give (`max(1, atoi)`, 32 names at most). `Touch` (what
 /// `PlayerSpawn` calls) gives them unless the `master` is off or `SF_PLAYEREQUIP_USEONLY` is
 /// set; `Use` gives them to its activator.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct GamePlayerEquip {
     master: String,
     items: Vec<(String, i32)>,

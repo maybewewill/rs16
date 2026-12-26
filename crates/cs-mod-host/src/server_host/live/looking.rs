@@ -108,7 +108,7 @@ impl Call<'_, '_> {
     /// The calls of the last whole second, the most expensive first; nothing in the first second
     /// after somebody began to ask.
     fn call_times(&mut self) -> Answer {
-        let now = self.eng.time();
+        let now = self.eng.clock();
         let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
         let watch = core.watch.get_or_insert_with(|| CallWatch::new(now));
         watch.asked = now;

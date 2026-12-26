@@ -79,6 +79,9 @@ use crate::world::{select_join_spawn_point, select_spawn_point};
 /// Most players a server holds (the slots of [`GameState::players`]).
 pub const MAX_PLAYERS: usize = 32;
 
+/// So many bodies are remembered for a way back in time ([`crate::past`]).
+const MAX_CORPSES: usize = 64;
+
 /// `entvars_t::deadflag` values.
 pub const DEAD_NO: i32 = 0;
 pub const DEAD_DYING: i32 = 1;
@@ -577,6 +580,61 @@ pub struct Player {
 }
 
 impl Player {
+    /// The time of the game went `seconds` back and this player stays as it is: everything it
+    /// waits for comes as soon as it would have. 0 stands for "not set" and stays.
+    pub(crate) fn go_back(&mut self, seconds: f64) {
+        for time in [
+            &mut self.last_movement,
+            &mut self.idle_check_time,
+            &mut self.last_attacked_teammate,
+            &mut self.next_suicide_time,
+            &mut self.next_fullupdate,
+            &mut self.dead_time,
+            &mut self.intro_cam_time,
+            &mut self.next_handle_signals,
+            &mut self.next_listmaps,
+            &mut self.next_votemap,
+            &mut self.next_listplayers,
+            &mut self.next_vote_time,
+            &mut self.obs.next_follow_time,
+            &mut self.obs.next_input,
+        ] {
+            if *time != 0.0 {
+                *time -= seconds;
+            }
+        }
+        let weapons = self.items.iter_mut().flatten().map(|i| &mut i.weapon);
+        let weapon_times = weapons.flat_map(|w| {
+            [
+                &mut w.last_fire,
+                &mut w.last_fire_time,
+                &mut w.decrease_shots_fired,
+                &mut w.start_throw,
+                &mut w.release_throw,
+            ]
+        });
+        let own_times = [
+            &mut self.info_next_time,
+            &mut self.tbd_prev,
+            &mut self.progress_start,
+            &mut self.progress_end,
+            &mut self.blind_until_time,
+            &mut self.blind_start_time,
+            &mut self.flash_light_time,
+            &mut self.geiger_delay,
+            &mut self.next_decal_time,
+            &mut self.anim.last_fired,
+            &mut self.anim.last_event_check,
+        ];
+        for time in own_times.into_iter().chain(weapon_times) {
+            if *time > 0.0 {
+                *time -= seconds as f32;
+            }
+        }
+        self.hud.go_back(seconds);
+        self.hint_queue.go_back(seconds as f32);
+    }
+
     /// A player as `ClientPutInServer` leaves it: no team, nothing earned, `money` in the
     /// account.
     pub(crate) fn new(money: i32) -> Self {
@@ -1305,6 +1363,7 @@ pub(crate) fn spawn(
     p.clear_blindness();
     p.on_spawn_hud_extras(time as f32);
     observer::on_spawn(p);
+    eng.set_hears_all(slot, false);
     // `m_tmHandleSignals = 0`: the zones are looked at again with the first client data update.
     p.next_handle_signals = 0.0;
     // `Spawn` (player.cpp 5838, 5863, 5870, read 2026-11-23): no bomb, no bomb site, not escaped.
@@ -4189,7 +4248,12 @@ fn death_think(g: &mut GameState, eng: &mut EngineApi<'_>, slot: u8, now: f64) {
             team,
             player_id,
         };
-        messages::corpse(eng, corpse);
+        messages::corpse(eng, corpse.clone());
+        // The clients keep no more than that either.
+        if g.corpses.len() == MAX_CORPSES {
+            g.corpses.remove(0);
+        }
+        g.corpses.push((now, corpse));
         // Go to the dead camera.
         observer::start_death_cam(g, eng, slot);
     }

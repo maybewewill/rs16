@@ -98,7 +98,7 @@ fn set_task(d: &mut AmxxNativeDispatch<'_, '_>, vm: &PawnVm, p: i32) -> Result<i
     let when = match flags {
         f if f & AFTER_START != 0 => When::AfterStart,
         f if f & BEFORE_END != 0 => When::BeforeEnd,
-        _ => When::At(d.eng.time() + base),
+        _ => When::At(d.eng.clock() + base),
     };
     let handle = d.state.next_task_handle;
     d.state.next_task_handle += 1;
@@ -149,7 +149,7 @@ pub(crate) const NATIVES: &[(&str, NativeFn)] = &[
             0 | 1 => 1.0,
             _ => f64::from(vm.param_f32(p, 2)?),
         };
-        let now = d.eng.time();
+        let now = d.eng.clock();
         let mut n = 0;
         for t in d.state.tasks.iter_mut().filter(|t| asked(t)) {
             t.base = base;

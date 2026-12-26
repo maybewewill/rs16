@@ -86,6 +86,11 @@ impl BuyState {
     pub(crate) fn done(&self) -> bool {
         self.done
     }
+
+    /// Somebody else has bought for the bot.
+    pub(crate) fn finish(&mut self) {
+        (self.entered, self.done) = (true, true);
+    }
 }
 
 /// `RANDOM_FLOAT(0, 100) < percent`.

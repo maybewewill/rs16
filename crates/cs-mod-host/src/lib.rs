@@ -9,6 +9,7 @@
 pub mod admins;
 pub mod amxx_import;
 pub mod client_host;
+mod compiled;
 pub mod crash_dump;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod data_dir;

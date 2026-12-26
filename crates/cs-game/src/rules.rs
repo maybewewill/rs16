@@ -1861,6 +1861,8 @@ pub(crate) fn restart_round(g: &mut GameState, eng: &mut EngineApi<'_>) {
         g.rules.round_number = before;
         return;
     }
+    // Nobody goes back into the round before.
+    eng.close_past();
     let now = eng.time();
     tracing::info!(
         complete_reset = g.rules.complete_reset,

@@ -2,7 +2,7 @@
 //! deterministic `wasmi` 2.0 implementation ([`WasmiRuntime`]) supporting ABI v1 + v2
 //! `"cs16_mod"` natives and minimal safe `"wasi_snapshot_preview1"` shims (Go/C++ WASI).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use cs_game::mod_hooks::PluginFile;
@@ -18,16 +18,17 @@ use cs_mod_api::{
 use thiserror::Error;
 use tracing::{info, warn};
 use wasmi::{
-    Caller, Config, Engine, Instance, Linker, Module, Store, StoreLimitsBuilder, TrapCode,
-    TypedFunc, TypedResumableCall, Val, WasmParams, WasmResults,
+    Caller, Instance, Linker, Module, Store, StoreLimitsBuilder, TrapCode, TypedFunc,
+    TypedResumableCall, Val, WasmParams, WasmResults,
 };
 
+use crate::compiled::{CompiledModules, compile};
 use crate::live::{LiveError, LiveHost, LiveValue};
 use crate::natives::{
     ActiveEvent, EngineOp, EngineSnapshot, HookRegistration, HostCallState, LiveCall,
-    MAX_HOST_PAYLOAD_BYTES, MAX_HOST_STR_BYTES, RpcDispatcher, TimerRequest,
-    parse_custom_weapon_spec, parse_lang_args, read_guest_bytes, read_guest_str, read_guest_u32,
-    write_guest_bytes, write_guest_f32_array3, write_guest_u32, write_guest_u64,
+    MAX_HOST_PAYLOAD_BYTES, RpcDispatcher, TimerRequest, parse_custom_weapon_spec, parse_lang_args,
+    read_guest_bytes, read_guest_str, read_guest_u32, write_guest_bytes, write_guest_f32_array3,
+    write_guest_u32, write_guest_u64,
 };
 use crate::webhook::{WEBHOOK_MAX_REQUEST_BYTES, is_host_allowed, parse_webhook_url};
 
@@ -227,6 +228,20 @@ pub trait ModRuntime: Send + Sync {
         permissions: Permissions,
         max_memory_bytes: usize,
     ) -> Result<Box<dyn ModInstance>, RuntimeError>;
+    /// The same for a file whose SHA-256 is known. A runtime may keep what it has made of the file
+    /// for the next time.
+    fn instantiate_known(
+        &self,
+        _sha256: &str,
+        mod_id: &str,
+        file: &[u8],
+        permissions: Permissions,
+        max_memory_bytes: usize,
+    ) -> Result<Box<dyn ModInstance>, RuntimeError> {
+        self.instantiate(mod_id, file, permissions, max_memory_bytes)
+    }
+    /// Forgets what it has kept of all files but those with these SHA-256.
+    fn keep_only(&self, _used: &BTreeSet<&str>) {}
 }
 
 /// Extension of [`ModRuntime`] implemented by pure-Rust Python runtimes (`cs-mod-py`) so
@@ -242,23 +257,19 @@ pub trait PythonModRuntime: ModRuntime {
 }
 
 /// Deterministic `wasmi` interpreter runtime with per-call fuel accounting and memory caps.
+#[derive(Default)]
 pub struct WasmiRuntime {
-    engine: Engine,
-}
-
-impl Default for WasmiRuntime {
-    fn default() -> Self {
-        Self::new()
-    }
+    compiled: CompiledModules,
 }
 
 impl WasmiRuntime {
     pub fn new() -> Self {
-        let mut cfg = Config::default();
-        cfg.consume_fuel(true);
-        cfg.set_max_recursion_depth(256);
-        let engine = Engine::new(&cfg);
-        Self { engine }
+        Self::default()
+    }
+
+    /// The SHA-256 of the modules that are kept, for tools and tests.
+    pub fn compiled(&self) -> Vec<String> {
+        self.compiled.names()
     }
 }
 
@@ -274,8 +285,35 @@ impl ModRuntime for WasmiRuntime {
         permissions: Permissions,
         max_memory_bytes: usize,
     ) -> Result<Box<dyn ModInstance>, RuntimeError> {
-        let module = Module::new(&self.engine, wasm_or_wat)
-            .map_err(|e| RuntimeError::Compile(mod_id.to_string(), e.to_string()))?;
+        Self::start(mod_id, compile(wasm_or_wat), permissions, max_memory_bytes)
+    }
+
+    fn instantiate_known(
+        &self,
+        sha256: &str,
+        mod_id: &str,
+        wasm_or_wat: &[u8],
+        permissions: Permissions,
+        max_memory_bytes: usize,
+    ) -> Result<Box<dyn ModInstance>, RuntimeError> {
+        let module = self.compiled.get(sha256, wasm_or_wat);
+        Self::start(mod_id, module, permissions, max_memory_bytes)
+    }
+
+    fn keep_only(&self, used: &BTreeSet<&str>) {
+        self.compiled.keep_only(used);
+    }
+}
+
+impl WasmiRuntime {
+    fn start(
+        mod_id: &str,
+        module: Result<Module, wasmi::Error>,
+        permissions: Permissions,
+        max_memory_bytes: usize,
+    ) -> Result<Box<dyn ModInstance>, RuntimeError> {
+        let module =
+            module.map_err(|e| RuntimeError::Compile(mod_id.to_string(), e.to_string()))?;
 
         let limits = StoreLimitsBuilder::new()
             .memory_size(max_memory_bytes)
@@ -316,14 +354,14 @@ impl ModRuntime for WasmiRuntime {
             wasi_rng: 0x2545_F491_4F6C_DD1D,
         };
 
-        let mut store = Store::new(&self.engine, state);
+        let mut store = Store::new(module.engine(), state);
         store.limiter(|s| &mut s.limits);
         // Supply startup fuel so WASM start sections / WASI _initialize (including Go wasip1
         // reactor runtime initialization) succeed cleanly while still halting infinite loops.
         const STARTUP_FUEL: u64 = 25_000_000;
         let _ = store.set_fuel(STARTUP_FUEL);
 
-        let mut linker = <Linker<HostCallState>>::new(&self.engine);
+        let mut linker = <Linker<HostCallState>>::new(module.engine());
         register_host_natives(&mut linker)
             .map_err(|e| RuntimeError::Instantiate(mod_id.to_string(), e.to_string()))?;
         register_wasi_preview1(&mut linker)
@@ -744,6 +782,8 @@ fn opt_slot(slot: i32) -> Result<Option<u8>, ()> {
 
 /// What a live call costs beside the work of the module, so that a loop of them ends as any other.
 const LIVE_CALL_FUEL: u64 = 1_000;
+/// And for each byte of its arguments: a list of lines to trace is as much work as it is long.
+const LIVE_BYTE_FUEL: u64 = 4;
 
 fn register_live_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi::Error> {
     // The length of the answer, which `live_result` then gives, or -1 for an error, whose text
@@ -758,13 +798,13 @@ fn register_live_natives(linker: &mut Linker<HostCallState>) -> Result<(), wasmi
          args: i32,
          args_len: i32|
          -> Result<i32, wasmi::Error> {
-            let fuel = caller.get_fuel()?;
-            let cost = LIVE_CALL_FUEL * caller.data().instructions_per_fuel;
-            if fuel < cost {
+            let bytes = LIVE_BYTE_FUEL * u64::try_from(args_len).unwrap_or(0);
+            let work = (LIVE_CALL_FUEL + bytes) * caller.data().instructions_per_fuel;
+            let Some(fuel) = caller.get_fuel()?.checked_sub(work) else {
                 return Err(TrapCode::OutOfFuel.into());
-            }
-            caller.set_fuel(fuel - cost)?;
-            let bytes = read_guest_bytes(&caller, args, args_len, MAX_HOST_STR_BYTES);
+            };
+            caller.set_fuel(fuel)?;
+            let bytes = read_guest_bytes(&caller, args, args_len, MAX_HOST_PAYLOAD_BYTES);
             let args = bytes.and_then(|bytes| LiveValue::decode_all(&bytes));
             let (Some(name), Some(args)) = (read_guest_str(&caller, name, name_len), args) else {
                 let error = LiveError::value("the name or the arguments cannot be read");

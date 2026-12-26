@@ -113,7 +113,14 @@ path = "../mods/examples/hud.py"
 enabled = false
 runtime = "python"
 
-# --- Part E: Tools for admins with the flag `l`, see docs/MODDING-TOOLS.md ---
+# --- Part E: Showpieces, see docs/SHOWPIECES.md ---
+# /rewind 6: the round runs backwards for everybody. rewind_on_death 1: the dead look through the eyes of their killer.
+[[plugins]]
+path = "../mods/show/rewind.py"
+enabled = false
+runtime = "python"
+
+# --- Part F: Tools for admins with the flag `l`, see docs/MODDING-TOOLS.md ---
 # /inspect describes what you look at, /inspect hooks measures the plugins.
 [[plugins]]
 path = "../mods/tools/inspect.py"

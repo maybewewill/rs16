@@ -163,6 +163,7 @@ All hooks are listed in the generated documentation and in `cs16.pyi`. The newer
 | `map_key_values` | pre | `ent_index`; `classname`; `keys` (`map_keys`) | keys changed |
 | `user_message` | both | `player` (the slot, or -1 / `None` for several), `name`, `values` (`message_args`), `place` | stopped, `values` changed |
 | `cvar_changed` | post | `cvar`, `old`, `new`; once a frame, without passwords | |
+| `rewound` | post | `seconds`; the game went back in time by so many and goes on from there | |
 
 A plugin that asks for a hook or a phase that never comes is named in the log. When one thing sets off another, the `post` phase of the inner one comes first: a button that switches a camera is told after the camera.
 
@@ -177,6 +178,8 @@ The function of a command in the chat gets `(player, args)` with `args` as **one
 ### Entities, traces and the order of things
 
 `player.entity`, `mod.entity(index)`, `mod.entities("func_door")`, `mod.entities_in_sphere(origin, radius)` and `mod.create_entity("info_target")` give entities, whose attributes are all fields of the original's `entvars_t`, to read and to write. `mod.trace_line` and `mod.trace_hull` say where a line or a box stops and at what. In Rust it is `Entity` with `get` and `set`, `trace_line` and `trace_hull`, in Go `Entity`, `TraceLineFull` and `TraceHullFull`, in C++ `live.hpp`.
+
+Many at once: `mod.trace_lines([(start, end), ...])` gives a list of traces, and `mod.set_entities(["origin", "velocity"], [(e, origin, velocity), ...])` sets the same fields of many entities and gives back those that are gone. One call for all is much cheaper than one call for each: in a plugin in Rust, 480 traces in one frame cost 1.0 ms instead of 2.7, and two fields of 60 entities 0.1 ms instead of 1.0. Rust and C++ have the same names, Go `TraceLines` and `SetEntities`.
 
 ```python
 @mod.chat_command("/lamp")
@@ -346,13 +349,78 @@ score.clear(player)                             # None: all players
 - After a spawn, when the client empties its screen, the server sends them again. They end with the map and the plugin.
 - Rust: `Hud { y: 0.1, ..Hud::named("score") }`, Go: `NewHud("score")`, C++: `Hud{.name = "score", .y = 0.1f}`; there `ShowAll` and `show_all` are for all players.
 
+**`Rewind`** (permission `entities`): the last seconds of the game, to go back to and to see again. [`mods/show/rewind.py`](SHOWPIECES.md#rewind) is a whole plugin made with it.
+
+```python
+from cs16 import Rewind
+past = Rewind(seconds=30)                       # so much is kept from now on, at most 60
+
+past.back(6, speed=2)                           # everybody sees six seconds run backwards
+past.left()                                     # how many are still to go, None when it is over
+past.stop()                                     # it goes on from here
+past.watch(dead, through=killer, seconds=4)     # one player sees the last four seconds again
+past.watching(dead); past.unwatch(dead)
+```
+
+- On the way back all of them look through their own eyes: players walk backwards and get up, grenades fly back, and the money, the score and the round clock run back too. Then the game goes on from there with everything as it was. It works with the original client.
+- A point to go on from is kept every half a second, so `back` goes up to half a second further than asked and answers how far. A new round and a new map are walls: `kept()` starts from 0.
+- Who joined since then stays as they are, and who left does not come back. The votes and the chat stay, too.
+- What plugins know is their own: variables, `PlayerData` and entities that a plugin made do not go back; the hook `rewound` says when to put them right. `mod.time` is the time of the game and does; the tasks of `Scheduler` and `@mod.timer` have their own clock, which never does.
+- On the way back the game stands still: no hook of the game comes, and what players type, apart from chat, is dropped.
+- `watch` is for the dead and for spectators. Attack, jump and a respawn end it.
+- Rust: `Rewind::keep(host, 30.0)` while the module is loaded, then `Rewind::back(host, 6.0, 2.0)` and the other names. Go: `Rewind{}.Keep(30)`, `Rewind{}.Back(6, 2)`. C++: `Rewind::keep(30.0f)`, `Rewind::back(6.0f, 2.0f)`.
+
+### What a player may do and see
+
+| Python | |
+|---|---|
+| `player.take_buttons(Button.USE \| Button.RELOAD)` | the game does not hear of these buttons any more; 0 gives them back |
+| `player.taken_buttons()` | `(held, pressed)`: what is down now, and what was pressed since this plugin asked last, however short |
+| `player.set_sees(entity, False)` | this player alone is not told of the entity any more; `True` shows it again |
+| `player.sees(entity)` | |
+| `player.observe(origin, angles, keys=False)` | the player, alive or dead, leaves the body and flies about freely from there until the next spawn |
+
+The other languages have the same functions. The examples are `mods/examples/buttons.py` (a key that throws you forwards) and `mods/examples/hidden.py` (a player who hides the own team).
+
+- The original client does not know that a button is taken. That does not matter for attack, attack2, use and reload; whoever loses jump, duck or a walking key is pulled back all the time, because the own client still walks.
+- When two plugins take the same button, both hear of it, and it is back when the last one lets go. It is the same with what is hidden. All of it ends when the plugin is unloaded, when the player leaves and with the map.
+- Of a hidden player the client gets nothing: no body, no corpse, no weapon, no steps, shots and flashes, no name under the crosshair, no dot on the radar, no direction of a hit and no kill cam. What it still gets, because it belongs to the world and not to the player: marks of blood and bullets on the walls, grenades in the air, weapons and the bomb on the ground, the lines of the kill feed, the voice, and the push of a hit.
+- A hidden player is still solid: whoever walks into one is stopped, and the own client, which does not know why, shakes. Hide players who do not meet, or make them not solid for each other (the hook `players_should_collide`).
+- `observe` drops the bomb and takes the weapons, and the round counts the player as dead. Without `keys` jump and attack do not change the view, and the player hears the whole map, for nothing would reach a place outside of the walls.
+
+### Orders for bots
+
+With the permission `entities` a plugin commands bots:
+
+```python
+@mod.chat_command("/guard")
+def guard(player, args):
+    for bot in mod.players():
+        if bot.is_bot and bot != player and bot.team == player.team and bot.bot_follow(player):
+            player.chat(f"{bot.name} stays with you")
+```
+
+| Function | What the bot does |
+|---|---|
+| `bot_go(pos)` | goes there and stays |
+| `bot_hold(pos)`, `bot_hold()` | watches from there, or from where it is; no noise lures it away |
+| `bot_attack(target)` | goes after this player of the other team until they are dead |
+| `bot_follow(leader)` | stays near this player |
+| `bot_free()` | thinks for itself again; the answer is whether it had an order |
+| `bot_buy("ak47")` | buys by the name of a buy command, with its own money and in its buy zone, and nothing else this round; the answer is whether it paid |
+
+- An order is `True` when the bot takes it and `False` when it cannot: it is dead, the other player is dead, or no way leads there. A player who is not a bot, a place outside of the map, or an attack on a mate is a `ValueError`.
+- Under every order the bot still shoots at the enemies it sees. A new order takes the place of the old one. An order ends with `bot_free`, with the bot's death, with the round, and when the player it is about is dead or gone.
+- `player.bot_task` says what a bot is doing, in one word: with an order `go` (then `hold`, when it is there), `hold`, `attack`, `follow`; without one `idle`, `hunt`, `fight`, `blind`, `search`, `move`, `fetch`, `plant`, `defuse`, `guard`, `escape`, `rescue`, `escort`, `cover`, `ambush`, and also `follow` or `hold` when a player asked for it by radio; `dead`. For a human it is `None`.
+- Rust and C++ have the same names, C++ as functions: `bot_go(bot, pos)`. Go: `BotGo`, `BotHold`, `BotHoldHere`, `BotAttack`, `BotFollow`, `BotFree`, `BotBuy`, `BotTask`.
+
 ### What plugins keep
 
 `mod.storage` (up to 16 MB per plugin; a key has 1 to 128 bytes, so a Steam id is one), the vaults and the leaderboards are files in `data/storage/` of the folder `cs-server` runs in: `plugin-<id>.json`, `vaults.json`, `leaderboards.json`. They are read at the start and written at most every two seconds, at a map change and at the end; a server that is killed loses what came after the last write. A file that cannot be read is renamed to `.json.broken0` with a line in the log, and that part starts empty. Two servers need two working folders: while one runs, a second one in the same folder saves nothing and says so in its log. In a local game of `cs-client` and in the browser plugins keep things only until the game ends.
 
 What a plugin asks for while it is loaded (`on_init`, `cs_mod_init`: a cvar, a command of the server) is done when the map starts, or with the next frame if one runs.
 
-A WASM plugin (Rust, C++, Go) that panics or traps cannot go on with its memory: it is started again with the next frame, with its `cs_mod_init` and what it keeps in `storage`, but without its variables, and the console says so. After five times within a minute it stays stopped until `mod_reload <id>`.
+A WASM plugin (Rust, C++, Go) that panics or traps cannot go on with its memory: it is started again with the next frame, with its `cs_mod_init` and what it keeps in `storage`, but without its variables, and the console says so. Its timers count from then. It is not compiled again: the server keeps the compiled module as long as a plugin has the same file. After five times within a minute it stays stopped until `mod_reload <id>`.
 
 A WASM plugin that calls a function without the permission gets -1, and the server's console names the permission, once.
 

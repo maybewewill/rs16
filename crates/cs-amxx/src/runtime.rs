@@ -1178,7 +1178,7 @@ impl AmxxRuntime {
         if post && classname == "player" {
             self.state
                 .map_stats
-                .spawned(usize::from(edict_index), eng.time());
+                .spawned(usize::from(edict_index), eng.clock());
         }
         self.dispatch_ham(
             eng,
@@ -1426,7 +1426,7 @@ impl AmxxRuntime {
             bot: eng.is_fake_client(slot),
         });
         let to = to.filter(|_| matches!(msg_dest, MSG_ONE | MSG_ONE_UNRELIABLE));
-        let matching = callbacks(&mut self.state.events, eng.time(), event_name, to, args);
+        let matching = callbacks(&mut self.state.events, eng.clock(), event_name, to, args);
         if matching.is_empty() {
             return;
         }
@@ -1551,7 +1551,7 @@ impl AmxxRuntime {
         }
         let limited = eng.cvar_f32("mp_timelimit") > 0.0;
         let left = limited.then(|| f64::from(hooks.get_timeleft(eng)));
-        let now = eng.time();
+        let now = eng.clock();
         let due = self.state.tasks.iter().filter(|t| t.is_due(now, left));
         let due: Vec<i32> = due.map(|t| t.handle).collect();
         for handle in due {
@@ -2236,6 +2236,43 @@ impl<G: GameDll + AmxxCsHooks> GameDll for AmxxGame<G> {
 
     fn has_delta_encoder(&self) -> bool {
         self.inner.has_delta_encoder()
+    }
+
+    fn copy_state(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        self.inner.copy_state()
+    }
+
+    fn copy_private(
+        &self,
+        private: &(dyn std::any::Any + Send),
+    ) -> Option<Box<dyn std::any::Any + Send>> {
+        self.inner.copy_private(private)
+    }
+
+    fn restore_state(
+        &mut self,
+        eng: &mut EngineApi<'_>,
+        state: &(dyn std::any::Any + Send),
+        seconds: f64,
+        kept: u32,
+    ) {
+        self.inner.restore_state(eng, state, seconds, kept);
+    }
+
+    fn keep_moment(&mut self, eng: &mut EngineApi<'_>, oldest: f64) {
+        self.inner.keep_moment(eng, oldest);
+    }
+
+    fn show_moment(&mut self, eng: &mut EngineApi<'_>, time: f64) {
+        self.inner.show_moment(eng, time);
+    }
+
+    fn watch_view(&mut self, eng: &mut EngineApi<'_>, slot: u8, eye: Option<&cs_engine::Eye>) {
+        self.inner.watch_view(eng, slot, eye);
+    }
+
+    fn sound_of_event(&self, script: &str) -> Option<&'static str> {
+        self.inner.sound_of_event(script)
     }
 
     fn manages_voice(&self) -> bool {
